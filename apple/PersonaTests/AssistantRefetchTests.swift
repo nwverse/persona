@@ -254,10 +254,10 @@ struct AssistantRefetchTests {
         #expect(hub.listReads == afterFirst, "an id confirmed missing is not read for again")
     }
 
-    /// The owner's own read (a write's confirmation, a pull, a page coming up) does not start the cooldown, and the first
-    /// push after it reads at once even while busy pushes are cooling down: an Agent starting on what the owner just did
-    /// shows as soon as the hub says so. The push after that waits as any other.
-    @Test func afterTheOwnersOwnReadTheNextPushReadsAtOnce() async throws {
+    /// For a cooldown after the owner's own read (a write's confirmation, a pull, a page coming up), pushes read at once,
+    /// even while a busy hub's pushes are cooling down: the hub's echo of the owner's write, then an Agent starting on it,
+    /// both show as soon as the hub says so. After the window, pushes wait as any other.
+    @Test func forACooldownAfterTheOwnersReadPushesReadAtOnce() async throws {
         let hub = PushedHub(), clock = PushClock()
         let store = store(hub, clock: clock)
         defer { store.forget() }
@@ -267,29 +267,54 @@ struct AssistantRefetchTests {
         store.pushed(api: api)
         try await cooling(clock, store)
         clock.tick(.seconds(2))
-        // the owner acts at 2: its confirmation reads at once
+        // the owner acts at 2: its confirmation reads at once, and the hub echoes the write at once
+        let naps = clock.naps.count
         hub.version = 2
         await store.refresh(api: api)
-        #expect(hub.listReads == 2)
-        clock.tick(.seconds(1))
-        // the Agent starts at 3: read at once, not at 10
-        let naps = clock.naps.count
         hub.version = 3
         store.pushed(api: api)
         try await cooling(clock, store)
-        #expect(hub.listReads == 3, "the first push after the owner's read is read at once")
-        #expect(clock.naps.count == naps, "it did not wait")
-        #expect(store.todos.map(\.id) == ["v3"])
-        // the next push at 4 waits for the cooldown since that read: 14
-        clock.tick(.seconds(1))
+        #expect(hub.listReads == 3, "the echo of the owner's write is read at once")
+        // the Agent starts on it at 4: read at once too, not at 12
+        clock.tick(.seconds(2))
         hub.version = 4
         store.pushed(api: api)
         try await cooling(clock, store)
-        #expect(clock.sleeping == 1 && hub.listReads == 3, "the next one waits")
-        #expect(clock.naps.last == .seconds(9))
+        #expect(hub.listReads == 4, "the Agent starting on it is read at once")
+        #expect(clock.naps.count == naps, "nothing waited")
+        #expect(store.todos.map(\.id) == ["v4"])
+        // at 13 the window (to 12) is over: the push waits for the cooldown since the pushed read at 4, to 14
         clock.tick(.seconds(9))
+        hub.version = 5
+        store.pushed(api: api)
+        try await cooling(clock, store)
+        #expect(clock.sleeping == 1 && hub.listReads == 4, "after the window a push waits")
+        #expect(clock.naps.last == .seconds(1))
+        clock.tick(.seconds(1))
         await store.pushesSettled()
-        #expect(hub.listReads == 4 && store.todos.map(\.id) == ["v4"])
+        #expect(hub.listReads == 5 && store.todos.map(\.id) == ["v5"])
+    }
+
+    /// The owner acting while a push already waits out the cooldown: that push is read now as well.
+    @Test func theOwnersReadEndsAPushsWaitForTheCooldown() async throws {
+        let hub = PushedHub(), clock = PushClock()
+        let store = store(hub, clock: clock)
+        defer { store.forget() }
+        let api = FakeHub().client
+        hub.version = 1
+        store.pushed(api: api)
+        try await cooling(clock, store)
+        clock.tick(.seconds(1))
+        hub.version = 2
+        store.pushed(api: api)
+        try await cooling(clock, store)
+        #expect(clock.sleeping == 1, "the push waits for the cooldown")
+        clock.tick(.seconds(1))
+        await store.refresh(api: api) // the owner, at 2
+        try await waitForRefreshTest { !store.pushing && !store.loading } // fails here if the push still waited for 10
+        #expect(clock.now == .seconds(2), "the waiting push was read at 2, not at 10")
+        #expect(clock.sleeping == 0)
+        #expect(store.todos.map(\.id) == ["v2"])
     }
 
     /// Agents' approval, question and plan-approval cards come as `interaction` pushes: each is on the model as its push
