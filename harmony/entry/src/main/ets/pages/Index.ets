@@ -14,6 +14,8 @@ import { AgentStartPicker } from '../components/AgentStartPicker';
 import { LaunchChoice, RecentAgentSetup } from '../models/AgentLaunchChoices';
 import { WorktreeSheet } from '../components/WorktreeSheet';
 import { phonePlaceAtRoot } from '../models/PhoneNavigation';
+import { drawerPanTravel } from '../core/AssistantStripSwipe';
+import { KeyboardDockFilter, projectSwipeCommit } from '../core/GestureKeyboardPhysics';
 import { PhoneMoreOverlay } from '../components/PhoneMoreOverlay';
 import { computeMoreOverlayTranslateX } from '../core/AssistantStripSwipe';
 import { PhoneConversationSearch } from '../components/PhoneConversationSearch';
@@ -22,6 +24,9 @@ import { SessionSpaceTabs } from '../components/SessionSpaceTabs';
 import { PhoneSessionHeading } from '../components/PhoneSessionHeading';
 import { AgentReadingBar } from '../components/AgentReadingBar';
 import { AgentReadingHeader } from '../models/AgentReadingHeader';
+import { PersonaStatusPill } from '../design/NormalizedPrimitives';
+import { compactSwarmDigest, SwarmCompact } from '../models/SwarmCompact';
+import type { SwarmBoardCounts } from '../core/SwarmBoard';
 import { SessionSpace } from '../models/SessionSpace';
 import { HubDemoVideo } from '../components/HubDemoVideo';
 import { PhoneFirstRun } from '../components/PhoneFirstRun';
@@ -538,6 +543,7 @@ struct Index {
         .bindContextMenu(this.backHistory(), ResponseType.LongPress).id(this.phoneAtRoot ? 'shell.spaces' : 'shell.back')
       PhoneSessionHeading({ model: this.detailModel, space: this.phoneSessionSpace, heading: this.routes.phonePageName(), slim: true,
         expand: () => this.agentReadingHeader.reveal(this.readingHeaderOwner) }).layoutWeight(1)
+      this.swarmStatus()
       this.sessionMoreButton(true)
     }.width('100%').constraintSize({ minHeight: AgentReadingHeader.slimHeight }).padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: 2, bottom: 2 }).alignItems(VerticalAlign.Center).backgroundColor(Colors.canvas)
   }
@@ -644,10 +650,44 @@ struct Index {
         .onClick(action).id(identity)
     }
   }
+  @Local private compactSwarm: SwarmCompact = new SwarmCompact();
+  private swarmOwner(): ClientModel | undefined {
+    return this.environment.foreground && this.phoneChatActionsReady &&
+      (this.phoneTop === 'session' || this.phoneTop === 'conversation') && this.detailModel.selected.kind === this.phoneTop
+      ? this.detailModel : undefined;
+  }
+  @Computed get compactSwarmKey(): string { return compactSwarmDigest(this.swarmOwner()); }
+  @Monitor('compactSwarmKey', 'routes.detailModel')
+  syncCompactSwarm(): void { this.compactSwarm.bind(this.swarmOwner()); }
+  @Computed get compactSwarmStatus(): SwarmBoardCounts | undefined {
+    const owner = this.swarmOwner();
+    return owner ? this.compactSwarm.counts(owner) : undefined;
+  }
+  @Builder swarmStatus() {
+    if (this.compactSwarmStatus) {
+      PersonaStatusPill({
+        identity: 'chat.swarm.status', showDot: true, tone: this.compactSwarmStatus.active ? 'working' : 'neutral',
+        label: String(this.compactSwarmStatus.workerCount),
+        expansionLabel: tr('swarm_compact_status').replace('{count}', String(this.compactSwarmStatus.workerCount))
+          .replace('{state}', tr(this.compactSwarmStatus.active ? 'swarm_state_working' : 'swarm_state_stopped')),
+        onExpand: (): void => {
+          const owner = this.swarmOwner();
+          if (owner) this.compactSwarm.expand(owner);
+        }
+      })
+    }
+  }
+  private openSwarmWorker(row: ResourceRow): void {
+    const owner = this.swarmOwner();
+    if (!owner || row.group !== owner.profile.id || row.manager !== owner.profile.manager) return;
+    const generation = owner.connectionGeneration(), scope = owner.scope(), source = owner.target();
+    void this.openLinkedResource(row, (): boolean => this.swarmOwner() === owner && owner.owns(generation, scope) &&
+      owner.target() === source);
+  }
   @Local private phone: ShellPhoneNavigation = new ShellPhoneNavigation({
     model: this.model, look: this.look, environment: this.environment,
     detail: (): ClientModel => this.detailModel, phoneTop: (): string => this.phoneTop,
-    pinnedCount: (): number => this.pinnedChatActions(this.phoneTop, this.phoneParam).length,
+    pinnedCount: (): number => this.pinnedChatActions(this.phoneTop, this.phoneParam).length + (this.compactSwarmStatus ? 1 : 0),
     getUIContext: (): UIContext => this.windowUI(), wide: (): boolean => this.wide(),
     phoneAtRoot: (): boolean => this.phoneAtRoot, phonePeer: (): boolean => this.phonePeer(),
     overlayOpen: (): boolean => this.anyOverlayOpen(), spacesShown: (): boolean => this.spacesShown,
@@ -659,6 +699,30 @@ struct Index {
     menuTime: (): number => this.assistantMenuScope ? this.assistantMenuNow : Date.now()
   });
   @Computed get drawerFraction(): number { return this.phone.drawerFraction; }
+  private drawerDrag: boolean = false;
+  private drawerWasOpen: boolean = false;
+  private startShellPan(event: GestureEvent): void {
+    const before = this.phone.drawerFraction;
+    this.drawerWasOpen = this.spacesShown;
+    this.phone.startPhonePan(event);
+    // Probe with bounded travel. Only a drawer changes its fraction; peers need the raw offset.
+    const travel = drawerPanTravel(event.offsetX, this.phone.drawerWidth(), this.drawerWasOpen) || event.offsetX;
+    this.phone.movePhonePan(travel);
+    this.drawerDrag = this.phone.drawerFraction !== before;
+    if (!this.drawerDrag && travel !== event.offsetX) this.phone.movePhonePan(event.offsetX);
+  }
+  private finishShellPan(event: GestureEvent): void {
+    if (!this.drawerDrag) { this.phone.endPhonePan(event.offsetX,event.velocityX); return; }
+    this.drawerDrag = false;
+    const width = this.phone.drawerWidth(), open = this.drawerWasOpen;
+    const distance = (open ? -1 : 1) * event.offsetX;
+    if (open !== this.spacesShown || !(distance > 0)) { this.phone.endPhonePan(0,0); return; }
+    const decision = projectSwipeCommit((open ? width : 0) + event.offsetX, event.velocityX, width, open);
+    // Send an endpoint, not a second partially projected drag. The owner retains
+    // scope checks, tap blocking, haptics and Motion.drawer's critically damped spring.
+    const travel = decision.open === open ? 0 : (open ? -width : width);
+    this.phone.endPhonePan(travel, decision.velocity * width);
+  }
   @Monitor('routes.spacesShown') drawerStateChanged(): void {
     if (!this.spacesShown && !this.wide()) this.assistantMenuScope = '';
     this.phone.drawerStateChanged();
@@ -829,6 +893,7 @@ struct Index {
             .fontWeight(FontWeight.Bold).fontColor(Colors.ink)
             .textAlign(TextAlign.Center).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
         } else Blank().layoutWeight(1)
+        this.swarmStatus()
         if (this.compactPaletteOnRight()) {
           Row({ space: this.phone.compactChromeGap() }) {
             if (this.phonePeer() && this.compactPeerIndex() === 0 || this.phoneTop === 'conversation') {
@@ -1192,7 +1257,36 @@ struct Index {
       }
     }
   }
-  private phoneBottomBarRoom(): number { return !this.wide() ? computePhoneBottomBarRoomVp(this.look.phoneNavigation, this.environment.keyboardHeightPx, false) : 0; }
+  private readonly dockFilter: KeyboardDockFilter = new KeyboardDockFilter();
+  private dockTimer: number = -1;
+  private dockHidden: boolean = false;
+  @Local private dockHeightPx: number = 0;
+  @Local private heldViewportVp: number = 0;
+  @Monitor('environment.windowWidthPx', 'environment.windowHeightPx', 'environment.foldStatus', 'environment.foldDisplayMode', 'environment.foreground')
+  private resetDockViewport(): void {
+    this.dockFilter.reset(this.environment.windowHeightPx);
+    this.sampleDockHeight();
+  }
+  @Monitor('environment.keyboardHeightPx', 'environment.activeTextInputCount')
+  private sampleDockHeight(): void {
+    if (this.dockTimer !== -1) clearTimeout(this.dockTimer);
+    this.dockTimer = -1;
+    const env = this.environment, now = Date.now();
+    this.dockHeightPx = this.dockHidden || !env.foreground ? this.dockFilter.update(0, now, true) :
+      this.dockFilter.observe(env.keyboardHeightPx, now, env.activeTextInputCount > 0, this.getUIContext().px2vp(env.keyboardHeightPx));
+    this.heldViewportVp = this.dockFilter.heldViewportVp;
+    if (!this.dockFilter.pending) return;
+    this.dockTimer = setTimeout((): void => this.sampleDockHeight(), this.dockFilter.remainingMs(now));
+  }
+  private phoneBottomBarRoom(): number {
+    if (this.wide()) return 0;
+    const room = computePhoneBottomBarRoomVp(this.look.phoneNavigation, this.dockHeightPx, false);
+    // RESIZE already owns the IME inset. Hold only space actually returned by
+    // the window on either side of IME zero, never a second keyboard-height inset.
+    if (!this.heldViewportVp) return room;
+    const expansion = Math.max(0, this.phone.phoneHeight - this.heldViewportVp);
+    return room + Math.min(expansion, this.getUIContext().px2vp(this.dockHeightPx));
+  }
   private dismissTopOverlay(): boolean {
     if (this.extensionConversation.visible) { this.extensionConversation.dismiss(); return true; }
     if (this.routes.directionPermissionsVisible) { this.routes.directionPermissionsVisible = false; return true; }
@@ -1349,6 +1443,7 @@ struct Index {
   @Monitor('rootTheme') rootThemeChanged(): void { ThemeControl.setDefaultTheme(this.rootTheme); }
   aboutToAppear(): void {
     ThemeControl.setDefaultTheme(this.rootTheme);
+    this.resetDockViewport();
     this.sidebarMounted = true;
     this.derivedSidebar = isSidebarDerivedNavEnabled();
     this.unsubscribeSidebar = subscribeSidebarDerivedNav((enabled: boolean) => { this.derivedSidebar = enabled; this.derivedFilter = 0; });
@@ -1373,8 +1468,11 @@ struct Index {
       this.clipboardOffer.initialize(host).catch((): void => {});
     } catch (_) { /* Clipboard offers require a live window. */ }
     this.sheets.registerDocumentScanner();
+    this.syncCompactSwarm();
   }
   aboutToDisappear(): void {
+    this.dockHidden = true; this.sampleDockHeight();
+    this.compactSwarm.dispose();
     this.workstation.dispose();
     this.attachedUI = undefined;
     this.sidebarMounted = false;
@@ -1544,7 +1642,9 @@ struct Index {
     this.pairAccessID = ''; this.pairAccessSecret = ''; this.pairAccessExpanded = false;
   }
 
+  onPageShow(): void { this.dockHidden = false; this.resetDockViewport(); }
   onPageHide(): void {
+    this.dockHidden = true; this.sampleDockHeight();
     if (this.showSheet && this.sheetKind === 'connect') {
       this.pairSsh.cancelAttempt();
       if (!this.scanning && !this.passwordAuthorizing) {
@@ -3406,7 +3506,12 @@ struct Index {
       if (['projects','project','project_tree','machine_projects'].includes(name)) {
         this.projectPage(name, param as string)
       } else if (name === 'session' || name === 'conversation') {
-        if (this.targetReady(name, param)) Conversation({ onRelated:(row:ResourceRow,anchor?:RelatedReadingPosition) => this.routes.openRelated(name,param,row,anchor), takeReturnAnchor:() => this.routes.takeRelatedAnchor(name,param), onOpenComputer:(row:ResourceRow) => {
+        if (this.targetReady(name, param)) Conversation({
+          compactSwarm: this.compactSwarm,
+          onSwarmWorker: (row: ResourceRow): void => {
+            if (this.activeChild === this.childKey(name, param) && this.targetReady(name, param)) this.openSwarmWorker(row);
+          },
+          onRelated:(row:ResourceRow,anchor?:RelatedReadingPosition) => this.routes.openRelated(name,param,row,anchor), takeReturnAnchor:() => this.routes.takeRelatedAnchor(name,param), onOpenComputer:(row:ResourceRow) => {
           if (this.activeChild === this.childKey(name,param) && this.targetReady(name,param) && this.selectedComputer()?.key() === row.key()) this.openComputer(row);
         }, onOpenInChatScreen:(row:ResourceRow) => {
           if (this.activeChild === this.childKey(name,param) && this.targetReady(name,param) && this.selectedComputer()?.key() === row.key()) this.openInChatScreen(row);
@@ -3777,13 +3882,16 @@ struct Index {
       .blur(this.liftedBlur())
       .accessibilityLevel(this.messageLift.current ? 'no-hide-descendants' : 'auto')
       .onAreaChange((_old:Area,now:Area) => {
+        this.dockFilter.noteViewport(Number(now.height), Date.now(), this.environment.windowHeightPx);
+        this.sampleDockHeight();
         if (this.phone.updateSize(now)) this.workstation.updateBreakpoint();
       })
       .parallelGesture(PanGesture({fingers:1,direction:PanDirection.Horizontal,distance:12}).tag('phone.shell.pan')
-        .onActionStart((event:GestureEvent) => this.phone.startPhonePan(event))
-        .onActionUpdate((event:GestureEvent) => this.phone.movePhonePan(event.offsetX))
-        .onActionEnd((event:GestureEvent) => this.phone.endPhonePan(event.offsetX,event.velocityX))
-        .onActionCancel(() => this.phone.endPhonePan(0,0)))
+        .onActionStart((event:GestureEvent) => this.startShellPan(event))
+        .onActionUpdate((event:GestureEvent) => this.phone.movePhonePan(this.drawerDrag ?
+          drawerPanTravel(event.offsetX, this.phone.drawerWidth(), this.drawerWasOpen) : event.offsetX))
+        .onActionEnd((event:GestureEvent) => this.finishShellPan(event))
+        .onActionCancel(() => { this.drawerDrag = false; this.phone.endPhonePan(0,0); }))
       .onGestureRecognizerJudgeBegin((event: BaseGestureEvent, current: GestureRecognizer, peers: GestureRecognizer[]) =>
         this.phone.judgePhonePan(event, current, peers), true)
       .bindSheet(this.wide() && this.spacesShown, this.spacesSheetContentSystem(), { title: { title: tr('conversation_spaces') }, height: SheetSize.LARGE, showClose: true,

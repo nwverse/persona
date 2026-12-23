@@ -45,8 +45,8 @@ jobs:
             /android/settings.gradle.kts
             /server/internal/db/
             /server/internal/archguard/
-            /server/internal/agentexec/agy/turnfsm/trace.go
-            /server/internal/agentexec/agy/turnfsm/tla/
+            /server/internal/node/agentexec/agy/turnfsm/trace.go
+            /server/internal/node/agentexec/agy/turnfsm/tla/
             /server/go.mod
             /server/go.sum
             /CLAUDE.md
@@ -313,6 +313,7 @@ jobs:
             scripts/ci
             scripts/test
             docs/server
+            extensions
       - uses: actions/setup-go@v5
         with:
           go-version-file: server/go.mod

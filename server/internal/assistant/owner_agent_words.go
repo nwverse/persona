@@ -73,8 +73,8 @@ func (h ownerWordsHost) TellLeader(ctx context.Context, direction, key, detail s
 }
 
 // CreateTask is task_create's create path, with the triage's id for the task.
-func (h ownerWordsHost) CreateTask(ctx context.Context, id, title, notes, project string) error {
-	row := h.s.newTaskTodoRow(ctx, id, title, notes, "", "", project, "", "", "")
+func (h ownerWordsHost) CreateTask(ctx context.Context, id, title, notes, project, origin, directionID string) error {
+	row := h.s.newTaskTodoRow(ctx, id, title, notes, origin, "", project, "", "", directionID)
 	row.ItemType, row.OwnerRequested = db.ItemTypeTask, true
 	_, err := h.s.insertTodo(ctx, row)
 	return err
@@ -90,6 +90,14 @@ func (h ownerWordsHost) PersonaConversations(ctx context.Context, since time.Tim
 		}
 	}
 	return out
+}
+
+// searchOwnerLines hands the owner's words among freshly indexed rows to the owner-words queue under the same deletion
+// fence the index holds.
+func (s *Service) searchOwnerLines(ctx context.Context, c proto.Session, rows []db.SearchItemRow, items []proto.Item) {
+	s.ownerWords().ConversationLines(ctx, c,
+		func() string { return conversationName(c, s.settings(ctx).Main) },
+		rows, items, time.Now().Add(-workKeep))
 }
 
 func (h ownerWordsHost) AgentSessions(machine string, since time.Time) []proto.Session {

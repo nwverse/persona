@@ -136,7 +136,7 @@ func (h *Hub) moveMachineMoving(ctx context.Context, mid, to string) (from strin
 	if err := h.carryEngine(ctx, mid, from, to); err != nil {
 		return from, err
 	}
-	if err := h.retireShareMachine(ctx, mid); err != nil {
+	if err := h.sharing().RetireShareMachine(ctx, mid); err != nil {
 		return from, err
 	}
 	if h.keptBy(mid) != "" && h.cfgEntry(mid) == nil { // its manager keeps it (machines_kept.go)
@@ -242,11 +242,14 @@ func (h *Hub) machineHandedOver(mid, to string) {
 	defer h.pinsChanged()
 	defer h.deletedSessionsChanged()
 	if m := h.localMachine(mid); m != nil {
+		why := i18n.Localize(errAssistantOffline, h.userLang())
 		m.mu.Lock()
 		m.owner = to
+		mux := m.offlineLocked(why)
 		m.mu.Unlock()
-		why := i18n.Localize(errAssistantOffline, h.userLang())
-		h.offlineLocal(m, why)
+		if mux != nil {
+			mux.CloseAll()
+		}
 		h.connectionEnded(m, why)
 		h.broadcastMachines()
 		h.sessionsChanged(m)
@@ -357,7 +360,7 @@ func (h *Hub) withdrawCardsOn(mid, to string) {
 // forgetMachineOwner drops who carries machine mid, a hub.json entry removed (removeMachineLive): an entry added
 // again later starts at the carrier.
 func (h *Hub) forgetMachineOwner(ctx context.Context, mid string) {
-	_ = h.retireShareMachine(ctx, mid)
+	_ = h.sharing().RetireShareMachine(ctx, mid)
 	d := &h.devices
 	d.moving.Lock()
 	defer d.moving.Unlock()

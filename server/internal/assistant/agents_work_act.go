@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -232,6 +234,12 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 		}
 		return
 	}
+	if w.Closeout != nil && w.Link == nil { // supervisor holds it (#13191) or background work runs (#35740): no generic card
+		t, open := s.openTodoOfAgent(machine, c.SessionID)
+		if cardpolicy.CloseoutOwnerCardSuppressed(w.Closeout, w.Link, open && t.Supervision != nil && t.Supervision.Supervisor != "", runningInBackground(c) > 0) {
+			return
+		}
+	}
 	if len(w.Questions) == 0 {
 		w.Questions = []proto.Question{{Question: w.Line, Options: []proto.QuestionOption{{Label: answerLabel(l, answerOK)}, {Label: answerLabel(l, answerSkip)}}}}
 	}
@@ -251,7 +259,7 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 		return
 	}
 	if w.Link != nil {
-		w.Questions = append([]proto.Question{{Question: linkQuestion(w, s.location(ctx), l) + why, Header: workT(l, "header_auth"),
+		w.Questions = append([]proto.Question{{Question: cardpolicy.LinkQuestion(w, s.location(ctx), l) + why, Header: workT(l, "header_auth"),
 			Options: []proto.QuestionOption{{Label: answerLabel(l, answerAuthed)}, {Label: answerLabel(l, answerNotNow)}}}}, w.Questions...)
 		if len(w.Questions) > 4 {
 			w.Questions = w.Questions[:4]
@@ -282,13 +290,6 @@ func actOnLimit(c proto.Session, e *db.SessionWork, autoContinue bool, l i18n.La
 	at := limitContinueAt(w.ResetsAt, now)
 	e.WakeAt, w.WakeAt, w.Attempts, w.Max = &at, at, e.Retries, maxLimitContinues
 	return false
-}
-
-func linkQuestion(w *proto.WorkState, loc *time.Location, l i18n.Lang) string {
-	if !w.Link.ExpiresAt.IsZero() {
-		return workT(l, "auth_link_until", i18n.Args{"url": w.Link.URL, "time": w.Link.ExpiresAt.In(loc).Format("15:04")})
-	}
-	return workT(l, "auth_link", i18n.Args{"url": w.Link.URL})
 }
 
 // workCard is the card asking w's questions about c (shown and pushed like any question, answered with
@@ -516,7 +517,7 @@ func (s *Service) workAnswerCommit(ctx context.Context, id string, r proto.Resol
 		return false, nil
 	}
 	if r.Cancel && !r.IsQuestionCancel() {
-		return true, errInvalidQuestionCancel
+		return true, cardanswer.ErrInvalidQuestionCancel
 	}
 	if r.SelectedSender != "" {
 		return true, errInvalidSenderSelection
@@ -644,7 +645,23 @@ func (s *Service) workAnswerCommit(ctx context.Context, id string, r proto.Resol
 		text = render()
 	}
 	if err := s.sendWorkAnswer(ctx, ix, r, text); err != nil {
-		s.workAnswerFailed(ix, err)
+		// A transport failure reports to the responsible conversation: no owner permission evidence, and the answer
+		// is never resent.
+		fctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		to, _ := s.nonOwnerCardTarget(fctx, ix.MachineID, ix.SessionID)
+		if to != "" && to != ix.SessionID {
+			notice := workT(s.lang(fctx), "answer_delivery_failed", i18n.Args{
+				"card": ix.ID, "session": ix.SessionTitle, "error": clip(oneLine(err.Error()), 300),
+			})
+			msg := relayMsg{OnceID: "work-answer-failed:" + ix.ID, From: workCardTool, FromTitle: ix.SessionTitle,
+				Tool: workCardTool, Text: notice, At: time.Now().UTC(), Internal: true}
+			if _, qerr := s.queueRelayDurable(to, msg); qerr != nil {
+				s.logf("work card %s: could not record delivery failure notice: %v", ix.ID, qerr)
+			} else {
+				s.drainAfter(s.conversationMachine(fctx, to, ""), to, 0)
+			}
+		}
+		cancel()
 		if sessionNotFound(err) {
 			// Its computer has no such session any more (deleted there, or listed under another id since): put up again,
 			// the card could never be answered. It goes, and the answer with it (#6709).

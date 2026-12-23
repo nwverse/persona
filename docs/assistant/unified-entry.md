@@ -533,8 +533,20 @@ lines, and in the user's own color and alignment they read as something the user
   (dismiss the sheet, switch to Agents, and open this Agent with the normal tab bar).
 - If a task has multiple Agents, add ⌄ beside the title. Tapping the title lists the task's Agents for switching (plus "Session Info"; web does the same, #3333).
 - Without an Agent (starting or failed to start), there is no chat page; the sheet uses its own header: state, task name, ⋯, Close.
-- On the web, that header and the empty panel say Starting only for a pending dispatch, using the same rule as the task tray.
-  Without one, the panel explains that no Agent is currently working on the task; a start failure keeps its reason and retry controls.
+- **The task at a glance (web, #38647)**: the side panel and the Tasks page draw one card, `TaskGlanceCard`, right under the
+  title and the first two lines of the description. It answers, without labels: whether the task started and what holds it (one sentence, such as
+  "Not started: waits for … to finish"), who does it (Agent, model, computer and folder) and how far it is (criteria met of all, and the deadline).
+  `lib/task-glance.ts` words each state once for both; `features/tasks/glance.ts` reads a Core task into it. Rules of the card:
+  - A fact nobody sent is left out, never guessed: no model without a live session; "reported 5 min ago" rather than "active" without one.
+  - A task no Agent has yet names who will do it when its plan is loaded ("Claude Code · Sonnet will do it").
+  - Starting is said only for a pending dispatch, and never over a task it waits for. A failed start says why, with Retry.
+  - Over an Agent's chat the card is two lines; **Details** opens the whole of it with the Agent's latest report in full.
+  - Criteria are one line each, in the order the Agent reports them by; a click shows one whole with its evidence. The verification report,
+    where the owner judges the result, keeps unresolved evidence open.
+  - The brief and a wait's own facts (who was asked, when it looks again, its links) are folded under the criteria.
+  - The card names what holds the task in plain text; the way there is under it. The Tasks page lists it in **Blocked by**, the side panel in
+    the folded waiting details. A task whose supervisor waits for another one's result (a hand-off, no recorded prerequisite) is there too, with what is
+    asked of it and nothing to remove. Its name is a link only once that task was read: it may be gone.
 - **What a dispatch opens (#3700, #3711, contract in #3718, card since #5569, one card per Agent #5110)**: each Agent a dispatch started or a task took over is one hand-off card
   (iOS `DispatchHandoffCard`, in a `DispatchHandoffCards` list; no "Dispatched N" heading). These cards name only that dispatch's Agents,
   never the whole In Progress tray. The ids are already on the client: a standalone `task` feed item's `ref` is the
@@ -557,7 +569,7 @@ lines, and in the user's own color and alignment they read as something the user
   Tests: `DispatchedTasksTests`, `TaskCardsFusionTests`, `TaskSheetExpandTests`, `DispatchedTaskCardTests`; synthetic hub:
   `apple/PersonaUITests/Fixtures/dispatch_hub.py` (`PERSONA_MOCK_HUB`, screenshots with `PERSONA_SHOTS`).
 - On the web, where task details open is the browser's setting (#5424, "Where everything opens" below): the side panel
-  (`TaskPanel`, the task's Agent's chat under the task's title, its report and the question it waits on; the default), or
+  (`TaskPanel`, the task's Agent's chat under the task's title, its two lines at a glance and the question it waits on; the default), or
   the task's Agent's page. The verification report's ⋯ opens the existing to-do detail too. When that report has no open
   review round, an ordinary task offers Done directly through the same completion write and Undo as the to-do page;
   concerns keep their report-concern flow, and every hub completion guard still applies.
@@ -802,7 +814,7 @@ block directly following the canonical relay context counts (`prompts.ParseRelay
 `started_by` as `leader` or `assistant`, trigger `conversation`, and the conversation ids in `request.via`.
 A scope change requiring the owner's approval still needs a message they wrote in the conversation making it.
 
-**Hand-overs** (#11699, `server/internal/assistant/relay_handover.go`). A `conversation_send` that carries a verified
+**Hand-overs** (#11699, `server/internal/assistant/relayfold/handover.go`). A `conversation_send` that carries a verified
 quote and has a direction's lead conversation (`assistant.leaders`, not a task leader Agent) on either end is one
 hand-over: from the main conversation to a lead, from a lead back to it, or between a lead and any other conversation.
 The hub records it once the send is accepted, sent at once or queued (setting `assistant.handovers`, by id, kept like
@@ -1286,7 +1298,11 @@ Internal execution questions from `ask_user` declare `decision_scope: "internal"
 `experience_check`, or `spending`). An unclassified call is rejected before publishing a card. A personal unlock stays
 in the owner's own app: question cards never collect passwords or private keys. These rights are kept in the original
 tool input, including `wait: false`, so restart does not change who may answer. Internal expiry authorizes nothing,
-takes no recommended default and creates no owner decision. Internal held-card reminders emit only the work event and
+takes no recommended default and creates no owner decision. An internal question nobody reviewed (its hold ended, its
+reviewer takes no messages, or there is none) is answerable in the owner's app and rings nothing
+(`cardpolicy.InternalQuestion`). A call waiting on it lets go of its turn at once (`releaseUnreviewed`), and how it ends
+comes to the conversation as a message; one its reviewer passes up with `ask_escalate` rings, and the card ledger counts it as
+that escalation. Internal held-card reminders emit only the work event and
 supervisor signal; they never construct an owner notification. Ordinary owned-Agent sensitive delegation uses the same
 reviewer gate; isolated-track boundaries still require the owner and external connector writes keep their own gates.
 
@@ -1307,7 +1323,7 @@ permissions and questions go to its supervising conversation (the main conversat
   input keep their existing owner route. Internal cards raised by a direction lead now go to the main conversation. The main
   conversation's own internal cards use an independent background reviewer; if none is registered, the manager starts
   that reviewer through the existing audited conversation lifecycle. Failure to obtain a reviewer closes the request
-  unanswered. This does not grant a new task supervisor or authorize the source to answer its own card.
+  unanswered, except a question, which waits in the owner's app instead. This does not grant a new task supervisor or authorize the source to answer its own card.
   A supervising conversation's (main, background supervisor, leader) ordinary tool permission raised in a turn the owner
   started is the owner's at once in the app: shown with Allow/Deny (`delegating` false) and never routed to a reviewer,
   without pushing the owner's phone (`ownerStartedSupervisorPermission`, #18719, #20947); six-class permissions keep
@@ -1560,7 +1576,14 @@ every way the Agent was started (the unified dispatch and supervision design, se
    that lets its hold run out, ends its turn without acting, or hands it up (`ask_escalate`) passes it one rung up. Each
    rung's hold starts when the card is shown there, not when it was queued. **The chain stops at main**: there the card
    waits, reminded at most `askRemindMax` times, and no timeout hands it to the owner; only main's explicit
-   `ask_escalate` with `why_owner` does. Who may answer is custody (`custody.Chain.Covers`): the dispatching
+   `ask_escalate` with `why_owner` does. A rung whose conversation refuses every message the server sends it
+   (`channel_required`; never one that is only busy, slow, silent or gone, and never what a conversation says about
+   itself) is passed at once and never sent the card again until a message goes in; when no rung above can take it,
+   the owner gets the card with the reason (`supervisequeue.Unreachable`, `cardpolicy.RungLeft`, #38697). A to-do
+   ladder card still goes back to its task's supervisor past the top, and reaches the owner only when that supervisor
+   cannot take messages either. When a hook card the owner already had expires, the terminal dialog's card that
+   replaces it is the owner's at once, shown without a second push. Who may answer is custody
+   (`custody.Chain.Covers`): the dispatching
    conversation covers its own agents, a space's supervisor every agent in its space, main every agent. An open
    supervised to-do keeps its own routes, ahead of step 2: its ladder (whose first rung is the dispatching conversation,
    then its space's supervisor and main) delivers its cards, the owner's own included; a card the ladder declines (the
