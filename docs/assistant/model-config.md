@@ -385,6 +385,10 @@ only the prompt and the answer travel.
   open-plan overlap refreshes wait up to 50 s on a CLI launcher (inside their 2-minute refresh window). CLI launcher
   calls request `DisableThinking` so non-suffixed models lower to optional `low` effort, direct API calls keep their
   configured thinking behavior, and any unavailable check logs the underlying error reason.
+  The same question within 10 minutes (the instructions, the proposal, the candidates by task and text, and the models
+  it runs on) takes the answer it had, so a plan's check at its start, or `agent_start`'s second one, does not wait for
+  the model again (#39847). A task made in between is a new candidate and is asked about; a failed call, an answer that
+  names no candidate and one whose quotes do not hold are not kept.
 - **Purposes that call tools**: no API purpose uses the provider's native tool calling. Inbox event grouping
   (`inbox_group.go`) asks for its tools in its JSON answer and the manager runs them, so it works unchanged, each step
   within its 45 seconds; a step that runs out of time falls back to the rule grouping, as any failed model call does.
