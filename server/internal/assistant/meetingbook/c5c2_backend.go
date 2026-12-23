@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/recordinghost"
@@ -24,12 +25,14 @@ type C5c2Base interface {
 	MeetingPolicy(ctx context.Context) recordingwire.MeetingPolicy
 	Setting(ctx context.Context, key string, out any) (bool, error)
 	Start(ctx context.Context, p assistantwire.StartParams) (proto.Session, error)
+	StartSignedIn(ctx context.Context, p assistantwire.StartParams) (proto.Session, error)
 	SendParams(ctx context.Context, p assistantwire.SendParams) (map[string]any, error)
 	SendOnce(ctx context.Context, machine string, params map[string]any) error
 	UserSpoke(ctx context.Context, ref assistantwire.SessionRef)
 	Session(ctx context.Context, machine, id string) (proto.Session, bool)
 	AttendeeMachine(ctx context.Context, machine string) (ours, online bool)
 	AttendeeRow(ctx context.Context, machine, id string) (proto.Session, bool, error)
+	LastSeq(ctx context.Context, machine, session string) int
 	CanonicalMachine(machine string) string
 	MainSession(ctx context.Context) (machine, session string)
 	SameMachine(a, b string) bool
@@ -56,6 +59,9 @@ type c5c2Deps struct {
 	JustMeMarkE func(machine, session string) (func(), error)
 	EnsureTodo  func(ctx context.Context, sourceKey, title, notes, dueDate, priorID string) (db.TodoRow, bool, bool, error)
 	PublishTodo func(ctx context.Context, row db.TodoRow) error
+	ReadTurn    func(ctx context.Context, run *channel.Run) (channel.Reading, error)
+	RoomOf      func(ctx context.Context, machine, session string) (recording string, ok bool, err error)
+	GuestOf     func(ctx context.Context, machine, session string) (tools []string, ok bool, err error)
 }
 
 // C5c2Deps is the exported alias of the root dependency functions.
@@ -195,7 +201,7 @@ func (b *c5c2Backend) StartBound(ctx context.Context, req StartBoundRequest) (Se
 		if !ok {
 			return SessionRef{}, ErrOwnerActionRequired
 		}
-		if proof.RecordingID != req.DomainRef.RecordingID || proof.Purpose != "handoff" {
+		if proof.RecordingID != req.DomainRef.RecordingID || proof.Purpose != db.RecordingOwnerActionPurposeHandoff {
 			return SessionRef{}, ErrOwnerActionInvalid
 		}
 		target := SessionRef{MachineID: proof.MachineID, SessionID: proof.SessionID}
@@ -210,7 +216,7 @@ func (b *c5c2Backend) StartBound(ctx context.Context, req StartBoundRequest) (Se
 		if machine == "" {
 			return SessionRef{}, ErrBoundTargetForbidden
 		}
-		sess, err := a.Start(ctx, assistantwire.StartParams{
+		sess, err := a.StartSignedIn(ctx, assistantwire.StartParams{
 			Text: req.Text, Images: req.Images, ClientMsgID: req.ClientMessageID, MachineID: machine,
 			Origin: c5c2OriginFollowup, OriginRef: req.DomainRef.RecordingID,
 			NewSessionID: c5c2MeetingSessionID(req.DomainRef.RecordingID, "followup"),
@@ -262,10 +268,18 @@ func (b *c5c2Backend) startMain(ctx context.Context, a C5c2Assistant, req StartB
 	return SessionRef{MachineID: sess.MachineID, SessionID: sess.SessionID}, nil
 }
 
+func c5c2NodeSendParams(sessionID, text, clientMessageID string, images []proto.Image) map[string]any {
+	params := map[string]any{"session_id": sessionID, "text": text, "client_msg_id": clientMessageID}
+	if len(images) > 0 {
+		params["images"] = images
+	}
+	return params
+}
+
 func (b *c5c2Backend) sendToBound(ctx context.Context, a C5c2Assistant, req StartBoundRequest, target SessionRef,
 	justMe bool) (SessionRef, error) {
 	params, err := a.SendParams(ctx, assistantwire.SendParams{MachineID: target.MachineID, SessionID: target.SessionID,
-		Params: map[string]any{"session_id": target.SessionID, "text": req.Text, "client_msg_id": req.ClientMessageID}})
+		Params: c5c2NodeSendParams(target.SessionID, req.Text, req.ClientMessageID, req.Images)})
 	if err != nil {
 		return SessionRef{}, err
 	}
@@ -277,8 +291,9 @@ func (b *c5c2Backend) sendToBound(ctx context.Context, a C5c2Assistant, req Star
 		}
 		undo = rollback
 	}
-	a.UserSpoke(ctx, assistantwire.SessionRef{MachineID: target.MachineID, SessionID: target.SessionID})
-	if err := a.SendOnce(ctx, target.MachineID, params); err != nil {
+	if err := b.sendBoundOnce(ctx, a, req.DomainRef.RecordingID, req.Mode, target, req.ClientMessageID, params, func() {
+		a.UserSpoke(ctx, assistantwire.SessionRef{MachineID: target.MachineID, SessionID: target.SessionID})
+	}); err != nil {
 		if c5c2NotDelivered(err) {
 			undo()
 		}
@@ -297,7 +312,7 @@ func (b *c5c2Backend) SendBound(ctx context.Context, req SendBoundRequest) (Boun
 		if !ok {
 			return BoundSendResult{}, ErrOwnerActionRequired
 		}
-		if proof.RecordingID != req.DomainRef.RecordingID || proof.Purpose != "handoff" ||
+		if proof.RecordingID != req.DomainRef.RecordingID || proof.Purpose != db.RecordingOwnerActionPurposeHandoff ||
 			proof.MachineID != req.Target.MachineID || proof.SessionID != req.Target.SessionID {
 			return BoundSendResult{}, ErrOwnerActionInvalid
 		}
@@ -309,19 +324,27 @@ func (b *c5c2Backend) SendBound(ctx context.Context, req SendBoundRequest) (Boun
 	}
 	params, err := a.SendParams(ctx, assistantwire.SendParams{MachineID: req.Target.MachineID,
 		SessionID: req.Target.SessionID,
-		Params: map[string]any{"session_id": req.Target.SessionID, "text": req.Text,
-			"client_msg_id": req.ClientMessageID}})
+		Params:    c5c2NodeSendParams(req.Target.SessionID, req.Text, req.ClientMessageID, req.Images)})
 	if err != nil {
 		return BoundSendResult{State: BoundDeliveryNotSent}, nil
 	}
+	undo := func() {}
 	if req.Mode == BoundModeMain {
-		if _, markErr := a.SessionJustMeMarkE(req.Target.MachineID, req.Target.SessionID); markErr != nil {
-			return BoundSendResult{State: BoundDeliveryUnknown}, nil
+		rollback, markErr := a.SessionJustMeMarkE(req.Target.MachineID, req.Target.SessionID)
+		if markErr != nil {
+			return BoundSendResult{State: BoundDeliveryNotSent}, nil
 		}
+		undo = rollback
 	}
-	a.UserSpoke(ctx, assistantwire.SessionRef{MachineID: req.Target.MachineID, SessionID: req.Target.SessionID})
-	if err := a.SendOnce(ctx, req.Target.MachineID, params); err != nil {
+	err = b.sendBoundOnce(ctx, a, req.DomainRef.RecordingID, req.Mode, req.Target, req.ClientMessageID, params, func() {
+		a.UserSpoke(ctx, assistantwire.SessionRef{MachineID: req.Target.MachineID, SessionID: req.Target.SessionID})
+	})
+	if errors.Is(err, ErrRoomTurnSendUnknown) {
+		return BoundSendResult{State: BoundDeliveryUnknown}, nil
+	}
+	if err != nil {
 		if c5c2NotDelivered(err) {
+			undo()
 			return BoundSendResult{State: BoundDeliveryNotSent}, nil
 		}
 		return BoundSendResult{State: BoundDeliveryUnknown}, nil
@@ -427,7 +450,10 @@ func (b *c5c2Backend) EnsureSourceTodo(ctx context.Context, req EnsureSourceTodo
 		return EnsureSourceTodoResult{}, err
 	}
 	if deleted {
-		id := req.PriorTodoID
+		id := row.ID
+		if id == "" {
+			id = req.PriorTodoID
+		}
 		if id == "" {
 			id = recordingwire.MinutesTodoID(req.SourceRef, req.Revision, req.ItemKey)
 		}
@@ -547,10 +573,15 @@ func c5c2CardSource(kind string) string {
 }
 
 func c5c2NotDelivered(err error) bool {
-	var re *rpc.Error
-	if errors.As(err, &re) && (re.Code == assistantwire.CodeBadRequest ||
-		re.Code == assistantwire.CodeMachineOffline || re.Code == assistantwire.CodeNodeClosed) {
+	// ErrDropped also matches ErrClosed, but means the write may have reached the peer. Only an explicit pre-write
+	// refusal is safe to roll back: a mid-flight disconnect, node_closed or timeout leaves the turn outcome unknown.
+	if errors.Is(err, rpc.ErrDropped) {
+		return false
+	}
+	if errors.Is(err, rpc.ErrNotSent) || errors.Is(err, assistantwire.ErrNoDevice) {
 		return true
 	}
-	return errors.Is(err, assistantwire.ErrNoDevice) || errors.Is(err, rpc.ErrClosed)
+	var re *rpc.Error
+	return errors.As(err, &re) && (re.Code == assistantwire.CodeBadRequest ||
+		re.Code == assistantwire.CodeMachineOffline)
 }
