@@ -121,11 +121,6 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "off (the default): execution Agents keep their existing report and polling behavior. on: a verified Agent bound to its own open supervised task may call wait_until for a command watch, PR event or deployment containment; the hub checks without a model, resumes that exact session on a hit or timeout, and suppresses ordinary supervisor nudges while the wait is active. Command watches keep the existing exact-command approval rules",
 			Value: "true or false (default false)",
 		},
-		"assistant.larkx_guest_full_session_unrestricted": {
-			Title: "Run full Lark DM sessions with ordinary local permissions",
-			About: "off (the default): full private-DM sessions keep visitor isolation and the curated Persona tool boundary. on: only sessions that already requested full session access without a workspace revision run as ordinary local Persona sessions; the Lark reply tool, allowlist, review cards and full-turn prompt remain. Narrow, read-only and workspace-revision guests remain isolated.",
-			Value: "true or false (default false)",
-		},
 		"assistant.watch_stall_guard": {
 			Title: "Watch stall guard",
 			About: "on (the default): a command watch or parked external wait that runs past its maximum wait, or keeps returning the same reading past the no-change limit, wakes its supervisor with the elapsed time, bound and latest reading; if the supervisor does not act within the escalation window, the main conversation is told once. off: watches behave exactly as before (hit and repeated-failure wakes only). Per-watch max_wait_s / stall_after_s override the defaults; -1 disables one detector for that watch.",
