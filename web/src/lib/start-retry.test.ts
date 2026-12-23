@@ -47,15 +47,15 @@ describe("beingStarted: the server's word first, then a wait or a review, the pl
 
   it("is not one put off to Someday, though it keeps the plan that made it", () => {
     expect(beingStarted(task(view("someday", "deferred")), plan())).toBe(false);
-    expect(beingStarted(task({ phase: "idle" }), plan())).toBe(false); // a Core row: idle, with no reason
+    expect(beingStarted(task({ phase: "idle" }), plan())).toBe(false); // a Core row: idle
   });
 
   it("is one the server says is starting, with or without its plan", () => {
     expect(beingStarted(task({ plan_id: undefined, ...view("working", "starting") }), {})).toBe(true);
-    expect(beingStarted(task({ plan_id: undefined, phase: "idle", idle: { reason: "not_started" } }), plan())).toBe(true);
-    // the server says nobody works on it, or that its Agent stopped: the old plan does not bring the start back
+    // the server says nobody works on it: the old plan does not bring the start back. A Core row under way reads queued
+    // until its Agent is linked, so an idle one whose Agent was unlinked is not starting either
     expect(beingStarted(task(view("todo", "rest")), plan())).toBe(false);
-    expect(beingStarted(task({ phase: "idle", idle: { reason: "stopped" } }), plan())).toBe(false);
+    for (const reason of ["not_started", "stopped", "finished"]) expect(beingStarted(task({ plan_id: undefined, phase: "idle", idle: { reason } }), plan()), reason).toBe(false);
   });
 
   it("gives way to a wait and to a review, but not to work sent back", () => {

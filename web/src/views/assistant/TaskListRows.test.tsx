@@ -97,13 +97,14 @@ describe("conversation tasks draw the trays' row (#24888)", () => {
     expect(drawn("t-told")).toEqual([true, t("assistant-tasks.status_starting")]);
   });
 
-  it("reads a Core task's own reason the same way: only one not started yet can be starting", () => {
-    // a Core row carries no view; a task put off to Someday is idle with no reason
+  it("takes an idle Core task at its word, whatever plan still names it", () => {
+    // a Core row carries no view; one put off to Someday is idle with no reason, one never handed out says so
     const plans = { p1: { id: "p1", conversation, created_at: at, state: "started", tasks: [{ title: "Repaint the fence", prompt: "", machine: "m", cwd: "/demo", todo_id: "core" }] } } as unknown as Record<string, TaskPlan>;
     const look = (idle?: Todo["idle"]) => taskStateLook(makeTodo({ id: "core", title: "Repaint the fence", phase: "idle", idle }), "not_started", () => undefined, plans);
-    expect(look({ reason: "not_started" })).toMatchObject({ label: t("assistant-tasks.status_starting"), starting: true });
-    expect(look()).toMatchObject({ label: TODO_STATUS_INFO.not_started.label });
-    expect(look().starting).toBeUndefined();
+    for (const idle of [undefined, { reason: "not_started" as const }]) {
+      expect(look(idle).label).toBe(TODO_STATUS_INFO.not_started.label);
+      expect(look(idle).starting).toBeUndefined();
+    }
   });
 
   it("builds every status pill from the shared one, outlined labels included", () => {

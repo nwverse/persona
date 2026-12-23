@@ -31,13 +31,13 @@ export function planTaskOf(todo: Todo, plans: Record<string, TaskPlan>): PlanTas
 
 /** Whether an Agent is being started for a not-started task, the one rule of the task panel, the conversation's task
  *  lists and the In progress rows (#39633). What the hub says of the task goes first: a failed start, a wait, then its
- *  view's reason or a Core row's own (`idle`; one put off to Someday is idle with none), then a review that holds. Only
- *  a row that says none of these goes by the plan that made it (startInFlight): a task keeps that plan's id long after
- *  its start is over. */
+ *  view's reason, or that a Core row is idle (its start reads queued, then working), then a review that holds. Only a
+ *  row that says none of these goes by the plan that made it (startInFlight): a task keeps that plan's id long after its
+ *  start is over. */
 export function beingStarted(todo: Todo, plans: Record<string, TaskPlan>): boolean {
   if (todo.done_at || startFailure(todo, plans) || todo.wait != null) return false;
   if (todo.view) return todo.view.reason === "starting";
-  if (todo.phase === "idle" && todo.idle?.reason !== "not_started") return false;
+  if (todo.phase === "idle") return false;
   const review = reviewState(todo);
   return (!review || review === "rework") && startInFlight(todo, plans);
 }

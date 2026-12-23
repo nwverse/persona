@@ -209,7 +209,7 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
   const prNumber = pr ? /\/(\d+)\/?$/.exec(pr)?.[1] : undefined;
   const cardPlan = card.plan_id ? plans[card.plan_id] : undefined;
   const toStart = !todo && !!cardPlan && (cardPlan.state === "open" || hasDeferredPlanTasks(cardPlan));
-  // Starting only while an Agent is being started for it, by the one rule every task view reads.
+  // Starting only while an Agent is being started for it, by the rule the task panel and the task lists read too.
   const starting = !todo || beingStarted(todo, plans);
   const liveWork = !finished && state !== "cancelled" ? activity : undefined;
   const liveLine = backgroundWorkLine(liveWork);

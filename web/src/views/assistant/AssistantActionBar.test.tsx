@@ -637,7 +637,9 @@ describe("Assistant Needs you / In progress trays", () => {
 
   it("says Not started, with a still mark and no dock pill, on a to-do nobody dispatched (#7552)", async () => {
     // a to-do of this conversation (a leader's piece, a todo_create) with no Agent, no plan and no start: nothing is starting
-    moreTodos = [{ id: "own-todo", title: "Decide the release", origin: conversation, created_at: at, updated_at: at, agents: [] }];
+    moreTodos = [{ id: "own-todo", title: "Decide the release", origin: conversation, created_at: at, updated_at: at, agents: [] },
+      // made by a plan, and the hub says nobody works on it now (#39633): no pill either
+      { id: "over-todo", title: "Collect the quotes", origin: conversation, plan_id: "gone-plan", created_at: at, updated_at: at, agents: [], view: { phase: "todo", section: "todo", reason: "rest", rank: 0 } }];
     await act(async () => {
       await refreshTodos();
     });
@@ -648,6 +650,7 @@ describe("Assistant Needs you / In progress trays", () => {
     // still a row of In progress, counted open as the To-dos page counts it (#3331)
     expect(row.getAttribute("data-counts-open")).toBe("true");
     expect(dockTitles()).not.toContain("Decide the release");
+    expect(dockTitles()).not.toContain("Collect the quotes");
   });
 
   it("says Starting while a plan that took over a to-do starts its Agent, and moves it to Needs you once that start failed (#7552)", async () => {
