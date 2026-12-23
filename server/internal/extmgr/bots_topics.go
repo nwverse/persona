@@ -27,9 +27,11 @@ import (
 // group in (the /topics command in it, or the bot's settings), and from then on, in that group:
 //
 //   - a message reaches the assistant when five things all hold: the bot is paired, the sender is the owner, the chat
-//     is on the list, the message is in a topic (it has a thread_id), and it is not the command below. A message from
-//     anyone else is judged by the group access policy instead (bots_guest.go): allowed, it runs as a guest; otherwise
-//     it is dropped without a word. A chat on the blocklist is dropped for everyone, the owner included.
+//     is on the list, the message is either in a topic (it has a thread_id) or a top-level message in an ordinary
+//     group that explicitly @-mentions the bot (handed over marked assistantwire.FeishuFromGroupMention), and it is not
+//     the command below. A message from anyone else is judged by the group access policy instead (bots_guest.go):
+//     allowed, it runs as a guest; otherwise it is dropped without a word. A chat on the blocklist is dropped for
+//     everyone, the owner included.
 //   - the bot may send into the chat (botChatAllowed).
 //
 // A group message never changes where the owner's pushes go (BotOwner.ChatID), which stays the private chat.
@@ -446,13 +448,21 @@ func (h *Manager) botGroupMessage(api botport.Client, set FeishuBotSettings, ev 
 		h.botAIElsewhere(api, set, ev, raw, since, pass)
 		return
 	}
+	from, action := "", ""
 	if msg.ThreadID == "" {
-		return
+		// In an ordinary (non-topic) opted-in group, top-level messages carry no thread_id.
+		// Accept them only when the owner explicitly @-mentions the bot; replying with reply_in_thread
+		// turns that message into a thread for follow-up replies. Unmentioned messages stay silent.
+		if msg.MessageID == "" || !mentionsBot(msg.Mentions, h.botOpenID(api)) {
+			return
+		}
+		from = assistantwire.FeishuFromGroupMention
+	} else {
+		// Issue a question-only owner action so a typed reply in a topic can settle a waiting single-question card
+		// without broadening permissions to plans, tool permissions, or terminal dialogs.
+		action = h.issueMessageAction(channel.Feishu, proto.IxQuestion)
 	}
-	// Issue a question-only owner action so a typed reply in a topic can settle a waiting single-question card
-	// without broadening permissions to plans, tool permissions, or terminal dialogs.
-	action := h.issueMessageAction(channel.Feishu, proto.IxQuestion)
-	h.handToAssistant(api, ev, raw, action, "", since, pass, true)
+	h.handToAssistant(api, ev, raw, action, from, since, pass, true)
 }
 
 // topicAnswerOnlyCandidate reports whether an unmentioned owner message in a require_owner_mention group may be

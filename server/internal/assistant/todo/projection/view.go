@@ -543,8 +543,8 @@ func (r *reading) canWaitAsk(a *Ask) bool {
 	if !canWaitDecision(a) {
 		return false
 	}
-	duration, enabled := canWaitSLADuration(r.f)
-	return !enabled || r.now.Before(a.AskedAt.Add(duration))
+	held, _ := CanWaitHeld(a.AskedAt, r.now, r.f.CanWaitSLAHours, r.f.CanWaitSLADisabled)
+	return held
 }
 
 // pendingReviewWaiting reports whether f is in pending_review without an open owner ask.
@@ -606,6 +606,9 @@ func (r *reading) ownerDecides() (placement, bool) {
 // canWait keeps deferred owner decisions visible and counted, with their urgency marker intact.
 // A run awaiting a plain-text reply stays in the uncounted fold.
 func (r *reading) canWait() (placement, bool) {
+	if r.liveWork() {
+		return placement{}, false
+	}
 	if a, src := r.ownAsk(); src != nil && a.CanWait {
 		p := r.at(assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonCanWait)
 		p.CanWait = true
@@ -644,7 +647,11 @@ func (r *reading) externalRunAsks() (placement, bool) {
 // local execution axis that is not idle).
 func (r *reading) localRunActive() bool {
 	return slices.ContainsFunc(r.runs, func(rn run) bool {
-		return rn.kind == runRunning || rn.kind == runPersona || rn.kind == runStarting || rn.kind == runBackground
+		kind := rn.kind
+		if r.f.Canonical != nil {
+			kind = runReading(rn, r.now)
+		}
+		return kind == runRunning || kind == runPersona || kind == runStarting || kind == runBackground
 	})
 }
 
@@ -1025,10 +1032,11 @@ func withArg(l *assistantwire.TodoLine, name, value string) *assistantwire.TodoL
 	if l == nil {
 		return nil
 	}
-	args := map[string]string{name: value}
+	args := make(map[string]string, len(l.Args)+1)
 	for k, a := range l.Args {
 		args[k] = a
 	}
+	args[name] = value
 	return &assistantwire.TodoLine{Key: l.Key, Args: args}
 }
 
@@ -1101,12 +1109,7 @@ func nextChange(f *Facts, now time.Time, v assistantwire.TodoSummary) time.Time 
 // of a due day, when the board's due buckets move the to-do from later into today (DueMoments).
 func NextReadBoundary(facts *Facts, now time.Time) time.Time {
 	var next time.Time
-	if supervision := facts.Supervision; supervision != nil {
-		if parked := supervision.Parked; parked != nil && parked.FollowUpAt.After(now) {
-			next = parked.FollowUpAt
-		}
-	}
-	if _, day, _, ok := DueMoments(facts); ok && day.After(now) && (next.IsZero() || day.Before(next)) {
+	if _, day, _, ok := DueMoments(facts); ok && day.After(now) {
 		next = day
 	}
 	for _, at := range moments(facts, now) {
@@ -1160,6 +1163,9 @@ func moments(f *Facts, now time.Time) []time.Time {
 		add(u.Add(inactiveAfter))
 	}
 	add(f.DecisionLaterUntil)
+	if sv := f.Supervision; sv != nil && sv.Parked != nil {
+		add(sv.Parked.FollowUpAt)
+	}
 	add(lastActivity(f, now).Add(inactiveAfter))
 	if due, ok := dueEnd(f); ok {
 		add(due)
@@ -1172,8 +1178,8 @@ func moments(f *Facts, now time.Time) []time.Time {
 		}
 	}
 	if ask := openAsk(f); ask != nil && canWaitDecision(ask) {
-		if duration, ok := canWaitSLADuration(f); ok {
-			add(ask.AskedAt.Add(duration))
+		if _, until := CanWaitHeld(ask.AskedAt, now, f.CanWaitSLAHours, f.CanWaitSLADisabled); !until.IsZero() {
+			add(until)
 		}
 	}
 	for i := range f.Steps {

@@ -10,7 +10,7 @@ import { stateName } from "../../lib/state-labels";
 import { getState, reset } from "../../lib/store";
 import type { TaskSummary } from "../../lib/task-core-wire";
 import { taskSummaryToTodo } from "../../lib/todo-domain-wire";
-import type { Todo } from "../../lib/todos";
+import { TODO_STATUS_INFO, type Todo } from "../../lib/todos";
 import type { Session } from "../../lib/types";
 import { RelatedTasksPage, REREAD_AFTER_MS, REREAD_RETRY_MS, REREAD_WITHIN_MS } from "./RelatedTasksPage";
 
@@ -72,6 +72,16 @@ describe("a conversation's All tasks page (#32798)", () => {
     expect(titles()).toEqual(["ask"]);
     await act(async () => filter("done").click());
     expect(titles()).toEqual(["done"]);
+  });
+
+  it("turns a mark only while an Agent is being started", async () => {
+    await draw([todo("rest", "Book the venue"), todo("start", "Compare three caterers", { plan_id: "p1" })]);
+    const drawn = (id: string) => {
+      const row = host.querySelector(`[data-conversation-task="${id}"]`)!;
+      return [!!row.querySelector("[data-shape='arc']"), row.querySelector("[data-task-status]")!.textContent];
+    };
+    expect(drawn("rest")).toEqual([false, TODO_STATUS_INFO.not_started.label]);
+    expect(drawn("start")).toEqual([true, t("assistant-tasks.status_starting")]);
   });
 
   it("lists open work in the hub's order: its sections first, then its rank, whatever moved last", async () => {
@@ -164,6 +174,13 @@ describe("a conversation's All tasks page (#32798)", () => {
     const row = host.querySelector('[data-conversation-task="first"]')!;
     expect(row.textContent).toContain("Fix the crash, retitled");
     expect(row.textContent).toContain("Run the checks");
+  });
+
+  it("joins no Core summary on its own: its origin is its direction, and the page's re-read brings in new tasks", async () => {
+    getState().todos = [summary("filed", "File the receipts", "working", { effective_direction_id: conversation as never }), todo("later", "Write the notes")];
+    expect(getState().todos[0].origin).toBe(conversation);
+    await draw([going]);
+    expect(titles()).toEqual(["going", "later"]);
   });
 
   it("files Needs you as the Tasks page does: a task waiting for the owner's check and a quiet decision both count", async () => {

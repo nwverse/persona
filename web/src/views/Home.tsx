@@ -15,6 +15,7 @@ import { homeKey } from "../lib/folded-rows";
 import { agentKey } from "../lib/pins";
 import * as projection from "./overview/overview-actions";
 import { homeTasks } from "../lib/home-tasks";
+import { useDirectionOutlineLab } from "../lib/labs";
 import { lazyPage } from "../lib/lazy-page";
 import { disconnectExpected } from "../lib/machine-connection-state";
 import { stampedHeaders, chosenManager } from "../lib/manager-choice";
@@ -32,6 +33,7 @@ import { NARROW, useMedia } from "../lib/viewport";
 import { IconButton, Loading } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import { OverviewArrangeButton } from "./extensions/ExtensionPlaces";
+import { OVERVIEW_HEADER_CLASS, OverviewHeadlineAtom } from "./overview-atoms";
 import { projectOverviewHeader } from "./overview-header-placements";
 import { OverviewBody, type OverviewSections } from "./OverviewBody";
 // Keep the existing routines chunk in its original position in the first-screen preload map.
@@ -39,8 +41,11 @@ import { Computers, Knowledge, PersonaRunning, Tokens } from "./overview/Morning
 import { Today, Yesterday } from "./overview/MorningStory";
 import { AttentionCard } from "./overview/attention/AttentionCard.lazy";
 
-// The direction question outline (#38708) replaces the follow-up list and the Top-N digest: one outline by direction.
+// With its Labs switch on, the direction question outline (#38708) replaces the follow-up list and the Top-N digest.
 const OverviewOutline = lazyPage(() => import("../pages/direction-outline/OverviewOutline").then((m) => m.default));
+// Without the outline lab, Overview keeps the follow-up list and the Top-N digest it had before the outline.
+const FollowUps = lazyPage(() => import("./overview/MorningStory").then((m) => m.FollowUps));
+const OverviewDigest = lazyPage(() => import("./overview/digest/OverviewDigest").then((m) => m.OverviewDigest));
 const SupervisorProgress = lazyPage(() => import("./overview/SupervisorProgress").then((m) => m.default));
 
 const OverviewRequests = lazyPage(() => import("./overview/OverviewRequests").then((m) => m.default));
@@ -80,6 +85,7 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const taskRows = useStore((s) => s.taskRows);
   const routines = useRoutines();
   const main = useStore((s) => s.assistant?.main);
+  const directionOutlineOn = useDirectionOutlineLab();
 
   // the briefing routines' chats hold this morning's brief; the main chat holds today's card (made on the first ask)
   const briefChats = useMemo(() => briefConversations(routines ?? []), [routines]);
@@ -136,7 +142,7 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
 
   return (
     <div className="flex h-full flex-col" style={{ background: `radial-gradient(1000px 360px at 8% -10%, color-mix(in srgb, ${glow} 12%, transparent), transparent 72%)` }}>
-      <header className="flex h-14 shrink-0 items-center gap-2 px-3 sm:px-4">
+      <header className={OVERVIEW_HEADER_CLASS}>
         {/* keeps the sidebar reachable on narrow Overview screens */}
         <IconButton icon="sidebar" label={t("home.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         <span className="flex-1" />
@@ -155,15 +161,17 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
       <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex max-w-6xl flex-col px-5 pt-2 pb-16 sm:px-10">
           <Headline greeting={greeting(now)} date={now} done={done} meetings={meetings} follow={follow.rows.length} failed={failed} needs={needs} loading={loading || error} />
-          <div data-overview-outline className="pb-10">
-            <Suspense fallback={null}><OverviewOutline /></Suspense>
-          </div>
+          {directionOutlineOn && (
+            <div data-overview-outline className="pb-10">
+              <Suspense fallback={null}><OverviewOutline /></Suspense>
+            </div>
+          )}
           <div className="grid gap-x-10 gap-y-10 lg:grid-cols-5">
             <div className="flex min-w-0 flex-col gap-10 lg:col-span-3">
-              {/* drawn for Follow all too: with nothing waiting it still leads to every to-do */}
-              {(needs > 0 || loading || error || overviewHeaderPlacement.showFollowAll) && (
+              {/* with the outline on it is drawn for Follow all too: with nothing waiting it still leads to every to-do */}
+              {(needs > 0 || loading || error || (directionOutlineOn && overviewHeaderPlacement.showFollowAll)) && (
                 <Suspense fallback={<Loading />}>
-                  <OverviewRequests overview={overview} showFollowAll={overviewHeaderPlacement.showFollowAll}>
+                  <OverviewRequests overview={overview} showFollowAll={overviewHeaderPlacement.showFollowAll} outline={directionOutlineOn}>
                     {current.length > 0 && <OverviewNeedsYouDecisions todos={current} interactions={interactions} />}
                   </OverviewRequests>
                 </Suspense>
@@ -174,6 +182,11 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                 </Suspense>
               )}
               <Yesterday rows={recap} fromBrief={Boolean(brief)} now={now} />
+              {!directionOutlineOn && (
+                <Suspense fallback={null}>
+                  <FollowUps rows={follow.rows} moreOverdue={follow.moreOverdue} showFollowAll={overviewHeaderPlacement.showFollowAll} />
+                </Suspense>
+              )}
               <Today rows={agenda} now={now} />
             </div>
             <div className="@container flex min-w-0 flex-col gap-10 lg:col-span-2 lg:border-l lg:border-line lg:pl-10">
@@ -181,6 +194,7 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
             </div>
           </div>
           <Suspense fallback={null}><SupervisorProgress /></Suspense>
+          {!directionOutlineOn && <Suspense fallback={null}><OverviewDigest /></Suspense>}
           <Suspense fallback={null}>
             <AttentionCard />
           </Suspense>
@@ -206,17 +220,23 @@ function Headline({ greeting, date, done, meetings, follow, failed, needs, loadi
     follow > 0 && tRich("overview-morning.head_follow", { count: follow, n: n(follow, "text-attention") }),
   ].filter((x) => x !== false);
   return (
-    <div className="mb-10">
-      <p className="text-meta text-ink-3">{greeting} · {formatDate(date, { month: "long", day: "numeric", weekday: "long" })}</p>
-      <h1 className="mt-1.5 text-2xl leading-snug font-semibold tracking-tight text-ink">
-        {parts.length ? parts.map((p, i) => <span key={i}>{i > 0 && t("overview-morning.head_separator")}{p}</span>) : loading ? t("lib-state-labels.needs_you") : t("overview-morning.head_quiet")}
-      </h1>
-      {failed > 0 && (
-        <span className="mt-3 inline-flex items-center gap-1.5 text-meta text-ink-2">
-          <Icon name="x" size={13} stroke={2.6} className="text-red" />{t("overview-morning.failed", { count: failed })}
-        </span>
-      )}
-    </div>
+    <OverviewHeadlineAtom
+      eyebrow={<>{greeting} · {formatDate(date, { month: "long", day: "numeric", weekday: "long" })}</>}
+      headline={
+        parts.length
+          ? parts.map((p, i) => <span key={i}>{i > 0 && t("overview-morning.head_separator")}{p}</span>)
+          : loading
+            ? t("lib-state-labels.needs_you")
+            : t("overview-morning.head_quiet")
+      }
+      footnote={
+        failed > 0 ? (
+          <span className="mt-3 inline-flex items-center gap-1.5 text-meta text-ink-2">
+            <Icon name="x" size={13} stroke={2.6} className="text-red" />{t("overview-morning.failed", { count: failed })}
+          </span>
+        ) : undefined
+      }
+    />
   );
 }
 

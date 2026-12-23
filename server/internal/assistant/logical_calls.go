@@ -4,13 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
+	"github.com/nwverse/persona/server/internal/assistant/larkagentmodel"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/swarmboard"
@@ -31,6 +30,10 @@ type logicalRefusalError struct {
 	code string
 	rpc  *rpc.Error
 }
+
+// larkAgentInheritedModelKey marks a send's params whose model the Lark /agent purpose's binding set (start.go and
+// logical_calls.go read it).
+const larkAgentInheritedModelKey = larkagentmodel.InheritedModelKey
 
 func (e *logicalRefusalError) Error() string { return e.rpc.Error() }
 func (e *logicalRefusalError) Unwrap() error { return e.rpc }
@@ -176,7 +179,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	}
 	if method == DeviceSessionGet || method == DeviceSessionFollow || method == DeviceSessionUnfollow {
 		// Session lookup and fleet follow/unfollow are manager-side fleet methods
-		// (logicalDevices.Session and logicalDevices.Follow translate the public root
+		// (logicalhistory.LogicalDevices.Session and logicalhistory.LogicalDevices.Follow translate the public root
 		// to its active segment and call session.watch/session.unwatch on the node):
 		// nodes implement neither session.get nor session.follow/session.unfollow.
 		return nil, false, nil
@@ -203,6 +206,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	if c.Deleted {
 		return nil, true, db.ErrConversationDeleted
 	}
+	machine = s.logicalHistory().RootMachine(c, machine, id)
 	if c.MachineID != machine || c.SessionID != id {
 		return nil, true, logicalRefusal(ctx, "private_segment")
 	}
@@ -315,19 +319,9 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		if logicalhistory.ClearIntent(current.Switch) != nil && method == "session.interrupt" {
 			return logicalSwitchingRefusal(ctx, current)
 		}
-		if current.Switch != nil && (method == "session.modes" || method == "session.switch" || method == "session.resume" || method == DeviceAssistantWarm) {
-			return logicalRefusal(ctx, "busy")
-		}
-		if method == assistantwire.DeviceSessionRewind {
-			if current.Switch != nil && current.Switch.Phase != "active" {
-				return &rpc.Error{Code: "rewind_busy", Message: "Wait for the conversation switch to finish before rewinding."}
-			}
-			if queue, queued := s.store().(logicalhistory.LogicalSwitchStore); queued {
-				if pending, err := queue.ConversationInputPending(ctx, machine, id); err != nil {
-					return err
-				} else if pending {
-					return &rpc.Error{Code: "rewind_busy", Message: "Wait for queued messages before rewinding."}
-				}
+		if current.Switch != nil || method == assistantwire.DeviceSessionRewind {
+			if err := s.logicalHistory().CheckSwitchControl(ctx, current, method, s.convswitch(), s.conversationSwitchBusy); err != nil {
+				return err
 			}
 		}
 		var activeCarry *notesCarry
@@ -661,24 +655,7 @@ func (s *Service) logicalCaller(ctx context.Context, machine, session string) (s
 	return c.MachineID, c.SessionID, c, nil
 }
 
-func logicalNotTaken(err error) bool {
-	if err == nil || relayInDoubt(err) {
-		return false
-	}
-	switch nodeDelivered(callerror.WithStartupDelivery(err)) {
-	case "none":
-		return true
-	case "unknown", "yes":
-		return false
-	}
-	if errors.Is(err, apierr.ErrOffline) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) {
-		return true
-	}
-	// Older peers also signal some pre-dispatch refusals by code alone.
-	code, _ := relayErrCode(err)
-	return code == proto.CodeNotFound || code == CodeMachineOffline || code == devicewire.CodeNodeReconnecting ||
-		slices.Contains(relaySetupCodes, code)
-}
+func logicalNotTaken(err error) bool { return logicalhistory.LogicalNotTaken(err) }
 
 // A switched conversation has an explicit execution choice. Global new-chat
 // defaults cannot silently select its retired engine on the next internal send.

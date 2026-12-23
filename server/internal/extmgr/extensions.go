@@ -261,6 +261,8 @@ type extensions struct {
 	dir        string      // the hub's data directory
 	root       string      // where the extensions are kept: <dir>/extensions (extensionsRoot)
 	reg        *extension.Registry
+	// quickTickets are the short-lived scoped-action permits issued by this manager process.
+	quickTickets quickTicketVault
 	// loadFailed records that reg.Load failed at startup so installed extension settings cannot be trusted.
 	loadFailed atomic.Bool
 	// logf is the hub's log, each line about an extension kept with its log too; journal only the hub's (the host's
@@ -1690,6 +1692,13 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			Locale:       current.Locale,
 			Capabilities: append(extension.HubCapabilities(), current.Capabilities...)}, Extension: info,
 			Config: config, InboxVisibility: inboxVisibility, Secrets: secrets, Granted: p.Record.Granted, Active: map[string][]string{}}
+		if p.Record.Granted.Storage != nil && len(p.Record.Granted.Storage.Records) > 0 {
+			managerID := ""
+			if ps.h != nil {
+				managerID = ps.h.opts.ManagerID
+			}
+			params.Hub.OwnerRef, params.Hub.InstallationRef = recordInitializationRefs(managerID, p.Record.StorageKey())
+		}
 		if ps.h != nil && !ps.h.builtin() {
 			params.Hub.Manager = ps.h.opts.ManagerID
 		}
@@ -1761,6 +1770,9 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		}
 		if id == mailID && strings.HasPrefix(method, "mailstore.") {
 			return ps.mailStoreCall(ctx, hp, p, method, params)
+		}
+		if strings.HasPrefix(method, "storage.records.") {
+			return ps.recordsCall(ctx, p, method, params)
 		}
 		if strings.HasPrefix(method, "storage.") {
 			// Keep this process's captured epoch/grants. Re-resolving after the
@@ -1934,7 +1946,10 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		var secrets connector.Secrets
 		var kbase connector.KnowledgeBase
 		if ps.h != nil {
-			secrets, kbase = ps.h.secretsFor(c.ID), ps.h.kbFor(c.ID)
+			kbase = mailKnowledgeBase(c.ID, p, ps.h.kbFor(c.ID))
+			// connector.secrets is the legacy global store. Only the original built-in and a durable in-place
+			// successor receive it; a fresh Mail installation must use its scoped mailstore instead.
+			secrets = mailConnectorSecrets(c.ID, p, ps.h.secretsFor(c.ID))
 		}
 		for kind, d := range c.KindDescriptions {
 			extensionKinds.Store(c.ID+"/"+kind, d)
@@ -2298,8 +2313,6 @@ func (h *Manager) syncGitHubConnector() bool {
 	return true
 }
 
-const mailID = "mail"
-
 // The manager's stable service follows the currently admitted installation.
 // Connector actions and archive calls additionally pin their original runtime.
 func (h *Manager) mailClient(bound *hubExtension) hostedMail {
@@ -2365,9 +2378,9 @@ func (ps *extensions) mailStoreCall(ctx context.Context, hp *hubExtension, p *ex
 		MicrosoftClientID: sdkmail.OAuthClientID(h.cfg.Microsoft.ClientID),
 		MicrosoftRedirect: h.cfg.Microsoft.RedirectURI,
 	}
-	// Only the compiled built-in and a verified same-install predecessor keep the legacy global rows. A fresh
+	// The compiled built-in and a verified same-install predecessor keep the legacy global rows. A fresh
 	// marketplace package gets its own host-derived scope: its empty replacement can never wipe those accounts.
-	if !p.Record.TrustedBuiltin() {
+	if !mailLegacyHistory(p) {
 		provider, ok := store.(installationScopeStore)
 		if !ok || p.Record.InstalledAt.IsZero() {
 			return nil, extension.ErrIdentity

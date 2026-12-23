@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/compat"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -20,8 +19,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/hub/routeowner"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
@@ -210,7 +211,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			relay = h.withoutTerminalControls(relay)
 		}
 		if kind, ok := meetingReceiptRoutes[pattern]; ok {
-			relay = h.withBodyIDReceipt(kind, relay) // meeting_receipts.go
+			relay = clientop.OwnedReceipt(func(w http.ResponseWriter, r *http.Request) (string, bool) { return h.owner(w, r, by) }, withManager, func(next http.HandlerFunc) http.HandlerFunc { return h.withBodyIDReceipt(kind, next) }, func(w http.ResponseWriter, r *http.Request) { h.forwardHTTP(w, r, managerOfContext(r)) })
 		}
 		if todoReceipt {
 			relay = h.withTodoReceipt(todoKind, relay) // todo_receipts.go
@@ -324,7 +325,7 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	// receipts of recorded answers (todo.answer_delivery, todo_receipts.go).
 	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true,
 		SessionsPatch: proto.DecodeChangedSessions, ContextViewPush: true, QuestionBodyPush: true, TodoAnswerDelivery: true,
-		ModelOverrideWrites: true, ModelSwitchAll: true, NotifyOccurrences: true}
+		ModelOverrideWrites: true, ModelSwitchAll: true, NotifyOccurrences: true, UnverifiedP0Held: true}
 	if m, ok := h.mutesEvent(); ok { // the hub's mutes, before the manager pushes anything (fleet_link.go)
 		out.Mutes = m.Mutes
 	}
@@ -594,7 +595,11 @@ func (l assistantLink) keepSnapshot(c *busConn, s assistantwire.Snapshot) (assis
 	from := c.managerID()
 	a := h.assistantOf(from)
 	a.mu.Lock()
-	if a.got && s.Epoch == a.epoch && s.Seq <= a.seq {
+	// Commit under the same lock as the active connection swap. A request
+	// admitted before decoding can belong to a manager that has since left.
+	h.bus.mu.Lock()
+	if h.bus.current[from] != c || c.replaced || a.got && s.Epoch == a.epoch && s.Seq <= a.seq {
+		h.bus.mu.Unlock()
 		a.mu.Unlock()
 		return assistantwire.SnapshotResult{}, assistantwire.ErrStaleSnapshot
 	}
@@ -614,7 +619,8 @@ func (l assistantLink) keepSnapshot(c *busConn, s assistantwire.Snapshot) (assis
 	}
 	a.revokeMainExtension(a.profile)
 	c.extensionOwnerProfile.Store(s.Profile)
-	taskContractsChanged := h.updateManagerTasksKernel(c, s.TasksKernel)
+	taskContractsChanged := c.updateTasksKernelLocked(s.TasksKernel)
+	h.bus.mu.Unlock()
 	// Apply the projections in snapshot order. Only the built-in assistant's profile is kept in the database.
 	saveProfile := from == assistantwire.AssistantID && s.Profile != nil && !jsonSame(oldProfile, s.Profile)
 	if saveProfile {
@@ -682,7 +688,10 @@ func init() {
 				return assistantwire.NotifyResult{}, &rpc.Error{Code: bus.CodeStoreUnavailable, Message: "hub writes are paused"}
 			}
 			if !first {
-				res, ok := h.handedOver.Result(from+"\x00"+id, time.Now())
+				res, ok, rerr := h.handedOver.RecallResult(ctx, h.store, from, id, h.logf)
+				if rerr != nil {
+					return assistantwire.NotifyResult{}, &rpc.Error{Code: bus.CodeStoreUnavailable, Message: "handover result read failed"}
+				}
 				if !ok {
 					res = clientop.UnknownOutboxResult()
 				}
@@ -703,7 +712,7 @@ func init() {
 		}
 		res := notifyAnswer(out)
 		if id != "" {
-			h.handedOver.Settle(from+"\x00"+id, res)
+			h.handedOver.RememberResult(ctx, h.store, from, id, res, h.logf)
 		}
 		return res, nil
 	})
@@ -714,32 +723,15 @@ func init() {
 	// ws.broadcast is relayBroadcastFrom's (bus_forward.go).
 }
 
-// notifyAnswer is notify.request's answer for a push that went where out says (nil: not reported). held/reason mark
-// a grading, attention or structured-dedup hold. A mute or keyless cooldown has held=false with its own reason,
-// matching the delivery-drop distinction in POST /api/v1/notify. devices (always there when out is) counts selected
-// device routes, and with none, reason can also be "no_device" or "filtered"; kept counts offline devices that get it
-// on reconnect. A hub before devices answered only ok and held.
+// notifyAnswer adapts the root transport outcome to the pure answer rule in pushburst.
 func notifyAnswer(out *pushOutcome) assistantwire.NotifyResult {
-	res := assistantwire.NotifyResult{OK: true}
 	if out == nil {
-		return res
+		return pushburst.NotifyAnswer(nil)
 	}
-	devices := out.devices
-	res.Devices = &devices
-	res.GradingBasis = out.gradingBasis
-	if out.kept > 0 {
-		res.Kept = out.kept
-	}
-	switch {
-	case out.held != "":
-		res.Held = true
-		res.Reason = out.held
-	case out.dropped != "":
-		res.Reason = out.dropped
-	case out.devices == 0:
-		res.Reason = out.reason()
-	}
-	return res
+	return pushburst.NotifyAnswer(&pushburst.NotifyOutcome{
+		Devices: out.devices, Reachable: out.reachable, Kept: out.kept, Held: out.held, Dropped: out.dropped,
+		GradingBasis: out.gradingBasis,
+	})
 }
 
 // busCodedError puts what the assistant's code tells errors apart by on the wire as a code: a machine the hub does

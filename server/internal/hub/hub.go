@@ -21,11 +21,13 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/identity"
+	recoveryops "github.com/nwverse/persona/server/internal/operations/recovery"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/telemetry"
@@ -66,10 +68,10 @@ type Hub struct {
 	cfg        *Config
 	readOnlyMu sync.RWMutex // leaf lock guarding runtime toggles of cfg.Security.AllowReadOnlySessions
 	version    string
-	build      update.Build    // channel, build number, where updates come from (docs/operations/hub-update.md)
-	upd        *updater        // updating itself to the publisher's release (selfupdate.go)
-	recovery   recoveryService // read-only whole-install Recovery inventory (recovery_routes.go)
-	changelog  hubChangelog    // deployment history and derived highlights (changelog.go)
+	build      update.Build             // channel, build number, where updates come from (docs/operations/hub-update.md)
+	upd        *updater                 // updating itself to the publisher's release (selfupdate.go)
+	recovery   httpauth.RecoveryService // read-only whole-install Recovery inventory (httpauth/recovery_handlers.go)
+	changelog  hubChangelog             // deployment history and derived highlights (changelog.go)
 	// quiesce and assistantProc pause the hub's own writers for a Web
 	// development snapshot (quiesce.go).
 	quiesce       writeQuiescer
@@ -222,7 +224,7 @@ type Hub struct {
 	readonlyMu      sync.Mutex                          // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
 	viewLinks       viewLinkStore                       // short-lived read-only view link tokens (view_links.go)
 	shareIngress    shareIngress                        // anonymous admission limits; no sharing business state
-	sharingService  atomic.Pointer[publicshare.Sharing] // SHARE-1 stateful sharing/site takeover (lazy; see sharing_shell.go)
+	sharingService  atomic.Pointer[publicshare.Sharing] // SHARE-1 stateful sharing/site takeover (lazy; see sharing_host.go)
 	review          reviewRuntimeState                  // isolated external snapshot review rate limits & IP salt (review_shares.go)
 	artifacts       artifactsRuntimeState               // published static pages runtime state (artifacts_*.go)
 	shareTurnProofs turnStartProofBook                  // short-lived one-time start proofs for delegated sharing claims
@@ -468,8 +470,8 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	go h.artifactsMaintenanceLoop(ctx)
 	// The machines are the manager's to connect (devices_link.go); until it reports them they show as before a
 	// restart (what it handed over), before the assistant's process starts and takes that hand-over.
-	h.loadMachineTrust(ctx) // before the manager connects them and the assistant asks (machine_trust.go)
-	h.loadSharingSite(ctx)  // in the manager's first hand-over (sharing_site.go)
+	h.loadMachineTrust(ctx)          // before the manager connects them and the assistant asks (machine_trust.go)
+	h.sharing().LoadSharingSite(ctx) // in the manager's first hand-over (sharing_site.go)
 	h.startDevices(ctx)
 	go h.machineTrustLoop(ctx)
 	h.initMesh(ctx) // before the manager connects: a member leaves its computers to the center (mesh_group.go)
@@ -496,7 +498,11 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	if controlled == nil && h.slot == nil {
 		h.upd.start(ctx)
 	}
-	go h.adminStartup(ctx) // the admin UI's first-run setup code, while it has no password (admin_setupcode.go)
+	go func() { // the admin UI's first-run setup code, while it has no password (httpauth/admin_setupcode.go)
+		if store, ok := h.adminDB(); ok {
+			h.adminCore().Startup(ctx, store)
+		}
+	}()
 	if err := h.startPublic(ctx); err != nil {
 		return err
 	}
@@ -532,6 +538,14 @@ func (h *Hub) closeDatabaseAfterWorkers(cancel context.CancelFunc, closeDatabase
 }
 
 func (h *Hub) logf(format string, args ...any) { h.logger.Printf(format, args...) }
+
+// recoveryForRequest returns the test inventory when installed, otherwise the read-only service for this hub's data.
+func (h *Hub) recoveryForRequest() httpauth.RecoveryService {
+	if h.recovery != nil {
+		return h.recovery
+	}
+	return recoveryops.NewService(h.cfg.dir)
+}
 
 func (h *Hub) broadcastMachines() {
 	if h.pruneSessionListMachines() {

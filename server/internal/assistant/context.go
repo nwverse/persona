@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/clientapps"
 	"strings"
 	"sync"
 	"time"
@@ -102,7 +103,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		case direct: // memory and topics are read with the tools
 		case leaderDirect:
 			// The owner's rules and decisions for the direction stay; memory, project notes and topics are read with the tools.
-			snapshot = appendSnapshotSection(snapshot, s.leaderRulebooksSectionWith(ctx, p.MachineID, p.SessionID, dedup))
+			snapshot = appendSnapshotSection(snapshot, s.rulebooks().LeaderSection(ctx, p.MachineID, p.SessionID, dedup, s.ownersPersonal, normalizeMemoryLine))
 			snapshot = appendSnapshotSection(snapshot, s.leaderDecisionsSection(ctx, p.MachineID, p.SessionID))
 		default:
 			snapshot = s.withStandingMemoryWith(ctx, p.MachineID, p.SessionID, snapshot, dedup)
@@ -182,7 +183,7 @@ func (s *Service) directionClearSnapshotWith(ctx context.Context, machine, sessi
 	snapshot = livesnapshot.Visible(snapshot, s.privateSeats(ctx, session), nil)
 	text := livesnapshot.Fit(livesnapshot.Scope(snapshot, session), autonomy.SnapshotBudget(cfg.OrchestrationPolicy, snapshotBudget))
 	text = appendSnapshotSection(text, prompts.RenderDirectionNotes(s.directionPrompt(ctx, session)))
-	text = appendSnapshotSection(text, s.leaderRulebooksSectionWith(ctx, machine, session, dedup))
+	text = appendSnapshotSection(text, s.rulebooks().LeaderSection(ctx, machine, session, dedup, s.ownersPersonal, normalizeMemoryLine))
 	return appendSnapshotSection(text, s.leaderDecisionsSection(ctx, machine, session))
 }
 
@@ -432,7 +433,7 @@ const (
 	// snapshotBudget: characters of rendered snapshot one message may carry (#3203). The block stays in the
 	// conversation, so its size is what every message adds to the context until the next compaction; the node sends
 	// only the sections that changed, but after a compaction or a restart it sends all of them again.
-	snapshotBudget = 6000
+	snapshotBudget = livesnapshot.DefaultSnapshotBudget
 )
 
 // takeSnapshot reads the sources and keeps the result for contextSnapshot; done is closed when it is in.
@@ -443,7 +444,7 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 	loc := s.location(ctx)
 	now := time.Now().In(loc)
 	devices, phone, apps := s.devicesAndPhone(ctx)
-	snap := prompts.Snapshot{Now: now, Zone: loc.String(), PhoneOnline: phone, Apps: snapshotApps(apps)}
+	snap := prompts.Snapshot{Now: now, Zone: loc.String(), PhoneOnline: phone, Apps: clientapps.SnapshotApps(apps)}
 	var wg sync.WaitGroup
 	var connectors time.Duration
 	wg.Add(1)

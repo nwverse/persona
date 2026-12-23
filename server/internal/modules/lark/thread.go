@@ -1,6 +1,7 @@
 package lark
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -19,21 +20,24 @@ const threadHintEvery = 10 * time.Minute
 const threadHintsKeep = 200
 
 // threadMessage routes the owner's message by its topic and the group's to-do policy.
-func (s core) threadMessage(ctx context.Context, ev botcard.MessageEvent, st FeishuStatus, content botcard.Content, action string, answerOnly bool) {
+// allowTopLevel is true only when the hub explicitly verified a structured @bot mention on a
+// top-level message (empty thread_id) in an opted-in ordinary group; replying with in_thread
+// turns that message into a Feishu thread whose follow-up replies carry a real thread_id.
+func (s core) threadMessage(ctx context.Context, ev botcard.MessageEvent, st FeishuStatus, content botcard.Content, action string, allowTopLevel, answerOnly bool) {
 	msg := ev.Message
 	// The hub checks the sender before handoff. A topic may reach an Agent, so check again here.
 	if ev.Sender.SenderType != "user" || st.Owner == "" || ev.Sender.SenderID.OpenID != st.Owner {
 		s.logf("bots: a group message not from the owner was dropped")
 		return
 	}
-	if msg.ChatID == "" || msg.ThreadID == "" {
+	if msg.ChatID == "" || (msg.ThreadID == "" && (!allowTopLevel || msg.MessageID == "")) {
 		s.logf("bots: a message outside a topic of a group chat was left alone")
 		return // nowhere to answer in, and not a topic of a to-do
 	}
 	if answerOnly {
 		// Admitted solely to settle a waiting single-question card in a require_owner_mention group:
 		// never mutate topic state, open a to-do, start a turn, or post an unsolicited reply on a miss.
-		if !content.Forward && len(content.Media) == 0 && (msg.MessageType == "text" || msg.MessageType == "post") {
+		if msg.ThreadID != "" && !content.Forward && len(content.Media) == 0 && (msg.MessageType == "text" || msg.MessageType == "post") {
 			text := strings.TrimSpace(content.Text)
 			if text != "" && !strings.HasPrefix(text, "/") && !strings.HasPrefix(text, "／") { // i18n-ignore: command slash
 				s.botAnswerQuestionIn(ctx, topicAnswerScope{
@@ -50,9 +54,10 @@ func (s core) threadMessage(ctx context.Context, ev botcard.MessageEvent, st Fei
 		}
 		return
 	}
+	threadKey := cmp.Or(msg.ThreadID, msg.RootID, msg.MessageID)
 	// Where the bot's own lines into this topic reply to (a todo's posts, the lark module's thread_posts.go): any message of it will do.
-	s.rememberTopicMessage(ctx, msg.ChatID, msg.ThreadID, msg.MessageID)
-	if !content.Forward && len(content.Media) == 0 && (msg.MessageType == "text" || msg.MessageType == "post") {
+	s.rememberTopicMessage(ctx, msg.ChatID, threadKey, msg.MessageID)
+	if msg.ThreadID != "" && !content.Forward && len(content.Media) == 0 && (msg.MessageType == "text" || msg.MessageType == "post") {
 		answerText := strings.TrimSpace(content.StripLeadingMentions(msg.Mentions, nil))
 		if answerText != "" && !strings.HasPrefix(answerText, "/") && !strings.HasPrefix(answerText, "／") && // i18n-ignore: command slash
 			!s.h.NoReplyCommand(openingCommandWords(ev, content)) {
@@ -70,17 +75,28 @@ func (s core) threadMessage(ctx context.Context, ev botcard.MessageEvent, st Fei
 		}
 	}
 	l := s.botLang(ctx)
-	topic := &feishuTopic{Chat: msg.ChatID, Thread: msg.ThreadID}
+	topic := &feishuTopic{Chat: msg.ChatID, Thread: threadKey}
 	to := topic.target()
 	if err := s.h.EnsureTodosLoaded(ctx); err != nil {
 		s.logf("bots: topic message: todos not loaded: %v", err)
-		s.notifyInboundFailure(ctx, to, msg.ChatID, msg.ThreadID, msg.MessageID, "", false, err)
+		s.notifyInboundFailure(ctx, to, msg.ChatID, threadKey, msg.MessageID, "", false, err)
 		return
 	}
-	t, bound := s.h.TodoOfThread(msg.ChatID, msg.ThreadID)
+	t, bound := s.h.TodoOfThread(msg.ChatID, threadKey)
+	todoThread := threadKey
+	if !bound && msg.ThreadID != "" && msg.RootID != "" && msg.RootID != msg.ThreadID {
+		// A to-do opened from a top-level @bot message in an ordinary group was anchored by root message ID;
+		// once Feishu creates a thread on reply, follow-ups carry that thread_id plus root_id.
+		if rootTodo, ok := s.h.TodoOfThread(msg.ChatID, msg.RootID); ok {
+			t, bound, todoThread = rootTodo, true, msg.RootID
+		}
+	}
+	if bound && todoThread != threadKey {
+		s.rememberTopicMessage(ctx, msg.ChatID, todoThread, msg.MessageID)
+	}
 	mode := st.TopicTodoModes[msg.ChatID].Effective()
 	if !bound {
-		s.unboundTopicMessage(ctx, ev, st, content, topic, mode)
+		s.unboundTopicMessage(ctx, ev, st, content, topic, mode, allowTopLevel)
 		return
 	}
 	if !content.Forward && s.h.NoReplyCommand(openingCommandWords(ev, content)) {
@@ -90,7 +106,7 @@ func (s core) threadMessage(ctx context.Context, ev botcard.MessageEvent, st Fei
 		return
 	}
 	if t.Done {
-		if _, asked := topicTodoCommand(openingCommandWords(ev, content)); asked || s.threadHintDue(msg.ChatID+"/"+msg.ThreadID) {
+		if _, asked := topicTodoCommand(openingCommandWords(ev, content)); asked || s.threadHintDue(msg.ChatID+"/"+todoThread) {
 			s.botNoteTo(ctx, to, msg.MessageID, i18n.T(l, "assistant-feishu.thread_done"))
 		}
 		return
@@ -125,7 +141,7 @@ func (s core) threadMessage(ctx context.Context, ev botcard.MessageEvent, st Fei
 				s.botNoteTo(ctx, to, msg.MessageID, i18n.T(l, "assistant-feishu_cards.model_unsent"))
 				return
 			}
-			s.unboundTopicMessage(ctx, ev, st, content, topic, mode)
+			s.unboundTopicMessage(ctx, ev, st, content, topic, mode, allowTopLevel)
 			return
 		case assistantwire.DecisionSeen:
 			return // this message was handed over before: once is all
@@ -134,14 +150,14 @@ func (s core) threadMessage(ctx context.Context, ev botcard.MessageEvent, st Fei
 		}
 	}
 	notDelivered := func(err error) {
-		s.notifyInboundFailure(ctx, to, msg.ChatID, msg.ThreadID, msg.MessageID, "", recorded, err)
+		s.notifyInboundFailure(ctx, to, msg.ChatID, threadKey, msg.MessageID, "", recorded, err)
 	}
 	if text != "" {
-		label := msg.ThreadID
+		label := todoThread
 		if strings.TrimSpace(t.ThreadTitle) != "" {
 			label = t.ThreadTitle
 		}
-		s.h.TopicWake(ctx, t.ID, "feishu thread "+label, text, "feishu_thread:"+msg.ChatID+"/"+msg.ThreadID+"@"+msg.MessageID)
+		s.h.TopicWake(ctx, t.ID, "feishu thread "+label, text, "feishu_thread:"+msg.ChatID+"/"+todoThread+"@"+msg.MessageID)
 	}
 	if len(routes) == 0 {
 		s.logf("bots: topic message of todo %s: no one to give it to: %v", t.ID, routeErr)
@@ -182,7 +198,7 @@ func (s core) threadMessage(ctx context.Context, ev botcard.MessageEvent, st Fei
 	notDelivered(err)
 }
 
-func (s core) unboundTopicMessage(ctx context.Context, ev botcard.MessageEvent, st FeishuStatus, content botcard.Content, topic *feishuTopic, mode assistantwire.TopicTodoMode) {
+func (s core) unboundTopicMessage(ctx context.Context, ev botcard.MessageEvent, st FeishuStatus, content botcard.Content, topic *feishuTopic, mode assistantwire.TopicTodoMode, allowTopLevel bool) {
 	l := s.botLang(ctx)
 	note := func(text string) { s.botNoteTo(ctx, topic.target(), ev.Message.MessageID, text) }
 	// Explicit /todo, /ai, or "create a to-do" requests always open a to-do, even in a bound session topic.
@@ -206,12 +222,16 @@ func (s core) unboundTopicMessage(ctx context.Context, ev botcard.MessageEvent, 
 		}
 		if err := s.botSendIn(ctx, &ev, content, boundTarget, topic); err != nil {
 			s.logf("bots: answer in bound topic session: %v", err)
-			s.notifyInboundFailure(ctx, topic.target(), ev.Message.ChatID, ev.Message.ThreadID, ev.Message.MessageID, boundTarget.Space, false, err)
+			s.notifyInboundFailure(ctx, topic.target(), ev.Message.ChatID, topic.Thread, ev.Message.MessageID, boundTarget.Space, false, err)
 		}
 		return
 	}
 	if text, open := topicOpening(ev, content, mode); open {
 		s.openTopicTodo(ctx, ev, st, content, text, topic)
+		return
+	}
+	if allowTopLevel && mode == assistantwire.TopicAlwaysTodo && (ev.Message.RootID == "" || ev.Message.RootID == ev.Message.MessageID) {
+		s.openTopicTodo(ctx, ev, st, content, openingWords(ev, content), topic)
 		return
 	}
 	if mode == assistantwire.TopicAlwaysTodo {
@@ -237,7 +257,7 @@ func (s core) unboundTopicMessage(ctx context.Context, ev botcard.MessageEvent, 
 		}
 		if err := s.botSendIn(ctx, &ev, content, target, topic); err != nil {
 			s.logf("bots: answer in space topic: %v", err)
-			s.notifyInboundFailure(ctx, topic.target(), ev.Message.ChatID, ev.Message.ThreadID, ev.Message.MessageID, space, false, err)
+			s.notifyInboundFailure(ctx, topic.target(), ev.Message.ChatID, topic.Thread, ev.Message.MessageID, space, false, err)
 		}
 		return
 	}
@@ -253,7 +273,7 @@ func (s core) unboundTopicMessage(ctx context.Context, ev botcard.MessageEvent, 
 	}
 	if err := s.botSendIn(ctx, &ev, content, target, topic); err != nil {
 		s.logf("bots: answer in unbound topic: %v", err)
-		s.notifyInboundFailure(ctx, topic.target(), ev.Message.ChatID, ev.Message.ThreadID, ev.Message.MessageID, "", false, err)
+		s.notifyInboundFailure(ctx, topic.target(), ev.Message.ChatID, topic.Thread, ev.Message.MessageID, "", false, err)
 	}
 }
 

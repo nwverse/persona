@@ -1034,9 +1034,10 @@ adding another root-package cluster or file-name prefix. The target has four lay
    root-level catch-all.
 
 Do not add a first-level `internal/assistant/*test` or `internal/hub/*test` package containing production Go, and
-do not add one whose production files declare `//persona:layer testkit` under another name. The closed historical
-exceptions are `modeleval` for assistant and `setuproutestest`, `tunneltest` and `upgradetest` for hub; the allowlist
-may only shrink, and a new entry does not help because the guard compares it with the merge-base inventory.
+do not add one whose production files declare `//persona:layer testkit` under another name. The historical exception
+list is now empty: `modeleval` lives under `assistant/models/`, `upgradetest` under `hub/updateprogram/`,
+`tunneltest` under `hub/federation/` and `setuproutestest` under `hub/routeowner/`. The allowlist may only shrink,
+and a new entry does not help because the guard compares it with the merge-base inventory.
 `TestAssistantHubTestLayerGuard` and its planted cases enforce this.
 
 The root white-box export surface is bounded separately: `export_test.go` and `export_*_test.go` directly under
@@ -1487,7 +1488,9 @@ python3 scripts/diag/transcript_stats.py --compare before-upgrade.json
 The versioned JSON snapshot contains file and line totals and counts by record kind and runtime version. It omits
 sample paths and message bodies. The comparison marks kinds and versions as added (`+`), missing (`-`) or changed
 (`~`). An added kind is newly observed in the selected transcripts. Check its local sample before deciding whether
-the parser needs a new fixture or handling. Pass transcript directories to either command to limit the scan.
+the parser needs a new fixture or handling. By default the Codex scan reads `$CODEX_HOME/sessions`, falling back
+to `~/.codex/sessions` when `CODEX_HOME` is unset or empty. Pass transcript directories to either command to
+override discovery.
 
 To compare scans saved on different machines or review them later, create both snapshots with `--json`. Compare the
 saved counts without copying the transcripts or passing transcript directories:
