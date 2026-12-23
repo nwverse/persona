@@ -21,10 +21,11 @@ import (
 // asked about and the events told.
 type rotationHost struct {
 	*timelineCacheHost
-	most   int                     // the most turns one read reaches; 0: all it is asked for
-	words  string                  // added to every reason: a model that words the same judgment anew
-	asked  []proto.UserInputItemID // a single judgment names no turn: ""
-	prev   []string                // the last single judgment's prev
+	most   int                                // the most turns one read reaches; 0: all it is asked for
+	words  string                             // added to every reason: a model that words the same judgment anew
+	asked  []proto.UserInputItemID            // a single judgment names no turn: ""
+	prev   []string                           // the last single judgment's prev
+	prevs  map[proto.UserInputItemID][]string // each batched turn's latest prev
 	events chan struct{}
 }
 
@@ -60,6 +61,10 @@ func (h *rotationHost) TimelineImportancePurposeModel() *ai.Client {
 		var out TimelineBatchOutput
 		for _, v := range in.Turns {
 			h.asked = append(h.asked, v.Turn)
+			if h.prevs == nil {
+				h.prevs = map[proto.UserInputItemID][]string{}
+			}
+			h.prevs[v.Turn] = v.Prev
 			res := TimelineBatchItemOutput{Turn: v.Turn, Marks: []string{}}
 			var n int
 			if _, err := fmt.Sscanf(string(v.Turn), "u%d#0", &n); err != nil {
@@ -253,6 +258,33 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 		New(h).executeTimelineImportanceJob(ctx, job)
 		if want := ids(15, 35); !slices.Equal(h.asked, want) {
 			t.Errorf("after an edit where the read begins it asked %v, want %v", h.asked, want)
+		}
+	})
+	// The turns a bounded read begins with lend no summary of words they no longer have, also when nothing but them
+	// changed and the token is the same.
+	t.Run("an_edit_where_the_read_begins", func(t *testing.T) {
+		h := &rotationHost{timelineCacheHost: newTimelineCacheHost(0), events: make(chan struct{}, 8), most: 20}
+		h.Host = newComponent(t, newFakeHub().withMachine(), d).host
+		for n := range 30 {
+			h.say(n)
+		}
+		h.history = "agy:branch:::wake:1"
+		job := timelineImportanceJob{machine: "m", session: wireids.SessionID(prefix + "begins"), backfill: true, first: "u0#0"}
+		New(h).executeTimelineImportanceJob(ctx, job)
+		if want := []string{"U: question 10 | A: answer 10", "U: question 11 | A: answer 11"}; !slices.Equal(h.prevs["u12#0"], want) {
+			t.Fatalf("the fixture judged u12 with prev %q, want %q", h.prevs["u12#0"], want)
+		}
+		for _, tc := range []struct{ answer, summary string }{{"answer 11", "[decision] chose 11"}, {"another answer", "another answer"}} {
+			h.items[2*11+1].Text = tc.answer
+			row := db.TimelineTurnJudgment{MachineID: "m", SessionID: job.session, History: h.history, ItemID: "u13#0", Seq: 27, ContentHash: "gone", PromptVersion: TimelineImportancePromptVer, ModelFP: h.fp}
+			if err := d.UpsertTimelineTurnJudgments(ctx, []db.TimelineTurnJudgment{row}); err != nil {
+				t.Fatal(err)
+			}
+			job.missingIDs, h.prevs = []proto.UserInputItemID{"u13#0"}, nil
+			New(h).executeTimelineImportanceJob(ctx, job)
+			if got := h.prevs["u13#0"]; len(got) != 2 || got[0] != "U: question 11 | A: "+tc.summary {
+				t.Errorf("with %q, u13 was judged with prev %q, want the summary %q", tc.answer, got, tc.summary)
+			}
 		}
 	})
 	// A conversation whose first message has no words begins with it all the same: its first turn is judged like any.

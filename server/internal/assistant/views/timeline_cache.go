@@ -41,9 +41,9 @@ func timelineCacheRows(turns []timelineTurnMaterial, cached map[proto.UserInputI
 //
 // A backfill can begin in the middle of a conversation (cut: a read is bounded, and a busy turn is long). Its first two
 // turns then lack part of their window, and judging them without it would change the summaries the next turns were judged
-// with, at every step the window moves. Their judgments are taken over by item when the third turn's shows, by its own
-// source, that the words of both are what they were; what cannot be compared is only what no read reaches. Such turns are
-// not judged: lent holds them.
+// with, at every step the window moves. A judgment they have, under history or an earlier token, counts by item when the
+// third turn's shows, by its own source, that the words of both are what they were; what cannot be compared is only what
+// no read reaches. Such turns are not judged: lent holds them.
 //
 // Nothing is taken over from a store that cannot (a test's) or fails, and the turns are then judged as before.
 func (c *Component) takeOverTimelineJudgments(ctx context.Context, jst timelineTurnJudgmentStore, job timelineImportanceJob, history, modelFP string, turns []timelineTurnMaterial, from int, cut bool, cached, valid map[proto.UserInputItemID]db.TimelineTurnJudgment) (lent map[proto.UserInputItemID]bool) {
@@ -56,26 +56,22 @@ func (c *Component) takeOverTimelineJudgments(ctx context.Context, jst timelineT
 	var want []db.TimelineTurnJudgment
 	for i := max(0, from-2); i < len(turns); i++ {
 		t := turns[i]
-		r, ok := cached[t.item]
-		switch {
-		case !ok:
-			w := db.TimelineTurnJudgment{MachineID: job.machine, SessionID: job.session, History: history, ItemID: t.item,
-				PromptVersion: TimelineImportancePromptVer, ModelFP: modelFP}
-			if !partial(i) {
-				w.ContentHash = t.hash
-			}
-			want = append(want, w)
-		case partial(i) && r.PromptVersion == TimelineImportancePromptVer && r.ModelFP == modelFP:
-			valid[t.item], lent[t.item] = r, true
+		if _, ok := cached[t.item]; ok {
+			continue
 		}
+		w := db.TimelineTurnJudgment{MachineID: job.machine, SessionID: job.session, History: history, ItemID: t.item,
+			PromptVersion: TimelineImportancePromptVer, ModelFP: modelFP}
+		if !partial(i) {
+			w.ContentHash = t.hash
+		}
+		want = append(want, w)
 	}
-	if len(want) == 0 {
-		return lent
-	}
-	earlier, err := store.EarlierTimelineTurnJudgments(ctx, want)
-	if err != nil {
-		c.host.Logf("timeline importance: earlier judgments of %s: %v", textfmt.Short(string(job.session)), err)
-		return lent
+	var earlier map[proto.UserInputItemID]db.TimelineTurnJudgment
+	if len(want) > 0 {
+		var err error
+		if earlier, err = store.EarlierTimelineTurnJudgments(ctx, want); err != nil {
+			c.host.Logf("timeline importance: earlier judgments of %s: %v", textfmt.Short(string(job.session)), err)
+		}
 	}
 	sameStart := false // the words of the first two turns are those the third was judged after
 	if len(turns) > 2 {
@@ -87,6 +83,12 @@ func (c *Component) takeOverTimelineJudgments(ctx context.Context, jst timelineT
 	}
 	var taken []db.TimelineTurnJudgment
 	for i, t := range turns {
+		if r, ok := cached[t.item]; ok {
+			if partial(i) && sameStart && r.PromptVersion == TimelineImportancePromptVer && r.ModelFP == modelFP {
+				valid[t.item], lent[t.item] = r, true
+			}
+			continue
+		}
 		r, ok := earlier[t.item]
 		switch {
 		case !ok:
