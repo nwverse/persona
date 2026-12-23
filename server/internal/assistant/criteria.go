@@ -79,10 +79,10 @@ func (s *Service) recordCriterionReports(ctx context.Context, t Todo, machine, s
 		}
 		for _, r := range reports {
 			text := v.DoneWhen[r.Number-1]
-			if old := v.Criteria[r.Number-1]; old.State != r.State || old.Evidence != r.Evidence || !slices.Equal(old.Artifacts, r.Artifacts) {
+			if old := v.Criteria[r.Number-1]; old.State != string(r.State) || old.Evidence != r.Evidence || !slices.Equal(old.Artifacts, r.Artifacts) {
 				moved = true
 			}
-			v.Criteria[r.Number-1] = db.TodoCriterion{Criterion: text, State: r.State, Evidence: r.Evidence, Artifacts: slices.Clone(r.Artifacts),
+			v.Criteria[r.Number-1] = db.TodoCriterion{Criterion: text, State: string(r.State), Evidence: r.Evidence, Artifacts: slices.Clone(r.Artifacts),
 				At: &at, By: "agent:" + machine + "/" + session, ReturnPending: v.Criteria[r.Number-1].ReturnPending, ReturnReason: v.Criteria[r.Number-1].ReturnReason}
 			if len(r.Artifacts) > 0 {
 				v.Criteria[r.Number-1].EvidenceAt = &at

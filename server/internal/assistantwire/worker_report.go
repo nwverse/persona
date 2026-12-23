@@ -23,12 +23,15 @@ type WorkerReportArgs struct {
 	Watch      *AgentWatchRequest  `json:"watch"`
 }
 
+// CriterionReportState is the worker's assessment of one acceptance criterion.
+type CriterionReportState string
+
 // CriterionReport identifies evidence by its one-based position in done_when.
 type CriterionReport struct {
-	Artifacts []CriterionArtifact `json:"artifacts,omitempty"`
-	Number    int                 `json:"number"`
-	State     string              `json:"state"`
-	Evidence  string              `json:"evidence"`
+	Artifacts []CriterionArtifact  `json:"artifacts,omitempty"`
+	Number    int                  `json:"number"`
+	State     CriterionReportState `json:"state"`
+	Evidence  string               `json:"evidence"`
 }
 
 // TaskHandoffReceiptID identifies the confirmed send that the receipt answers.
