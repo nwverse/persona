@@ -566,6 +566,7 @@ type toolInvokeParams struct {
 	Arguments      json.RawMessage
 	ConversationID string
 	Via            assistantwire.MCPCallVia
+	CodeWriteHash  string
 	CompactSurface bool
 	Seen           schemaViews
 }
@@ -590,6 +591,9 @@ func resolveMetaConversationID(candidates ...string) string {
 // this exact path so every manager gate, visibility check, approval card and op_id
 // idempotency receipt applies identically with zero gate duplication.
 func invokeTool(ctx context.Context, in toolInvokeParams) (proto.ToolResult, bool, error) {
+	if in.CodeWriteHash != "" && (in.Name == clipboardSetTool || in.Name == fileTransferTool) {
+		return proto.ErrorResult("write_not_allowed", "This local tool is unavailable inside Code Mode.", 0), false, nil
+	}
 	args := in.Arguments
 	if in.Name == fileTransferTool { // a path on this computer relative to the agent's directory (file_transfer.go)
 		args = fileTransferArgs(args, workingDir())
@@ -619,6 +623,9 @@ func invokeTool(ctx context.Context, in toolInvokeParams) (proto.ToolResult, boo
 	}
 	if in.Via != "" {
 		call["via"] = string(in.Via)
+	}
+	if in.CodeWriteHash != "" {
+		call["code_write_hash"] = in.CodeWriteHash
 	}
 	if thread := os.Getenv("CODEX_THREAD_ID"); thread != "" {
 		call["codex_thread_id"] = thread
@@ -716,7 +723,9 @@ func callNode(ctx context.Context, req any) ([]byte, error) {
 	var redialUntil time.Time
 	hasOpID := hasCallOpID(req)
 	hotHandover := assistantwire.HotHandoverEnabled() && hasOpID
-	canResend := opIDDedupEnabled(ctx) && hasOpID
+	call, _ := req.(map[string]any)
+	_, codeWrite := call["code_write_hash"]
+	canResend := opIDDedupEnabled(ctx) && hasOpID && !codeWrite
 	for attempt := 0; ; attempt++ {
 		line, err := dialNode(ctx, req)
 		if ctx.Err() != nil {
@@ -983,7 +992,15 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 	// Read-only routine grants and reporting helpers use only direct names, including on the
 	// compatibility registration. An alias-only dispatcher cannot run them.
 	aliasMode := foldAliasMode() && !routine && !readonlyReports
-	codeMode := codeModeAllowed(res.CodeMode, routine, readonlyReports)
+	codeModeLevel := res.CodeModeLevel
+	if !codeModeLevel.Valid() {
+		if res.CodeMode {
+			codeModeLevel = codemode.LevelRead
+		} else {
+			codeModeLevel = codemode.LevelOff
+		}
+	}
+	codeMode := codeModeAllowed(res.CodeMode, routine, readonlyReports) && codemode.AllowsRead(codeModeLevel)
 	compact := res.Folding && res.SOTASurface && !aliasMode
 	scene := toolfold.SceneMain // Compact replies from older managers were main-only.
 	if res.SOTAScene != "" {
@@ -1079,7 +1096,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 			foldEntries = append(foldEntries, codeExecEntry())
 		}
 		return toolSnapshot{Tools: aliasTools,
-			Revision: res.Revision, Session: res.Session.String(), OpIDDedup: res.OpIDDedup, CodeMode: codeMode, CodeCatalog: codeCatalog,
+			Revision: res.Revision, Session: res.Session.String(), OpIDDedup: res.OpIDDedup, CodeMode: codeMode, CodeModeLevel: codeModeLevel, CodeCatalog: codeCatalog,
 			Fold: newFoldState(foldEntries, map[string]bool{}, res.ReadHints...)}, nil
 	}
 	// The advertised prefix has the same order after a reconnect. Folding adds its meta-tools after the sorted core.
@@ -1094,7 +1111,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 				state.setBudgets(res.SOTABudgets)
 			}
 			return sotaCatalog(ctx, toolSnapshot{Revision: res.Revision, Session: res.Session.String(),
-				OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: codeMode, CodeCatalog: codeCatalog}, scene, tools, res.SOTALoading), nil
+				OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: codeMode, CodeModeLevel: codeModeLevel, CodeCatalog: codeCatalog}, scene, tools, res.SOTALoading), nil
 		}
 		sortTools()
 		if routine {
@@ -1109,7 +1126,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 			foldEntries = append(foldEntries, codeExecEntry())
 		}
 		return toolSnapshot{Tools: tools, WorkGuide: work, Revision: res.Revision, Session: res.Session.String(),
-			OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: codeMode, CodeCatalog: codeCatalog, Fold: newFoldState(foldEntries, foldCore, res.ReadHints...)}, nil
+			OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: codeMode, CodeModeLevel: codeModeLevel, CodeCatalog: codeCatalog, Fold: newFoldState(foldEntries, foldCore, res.ReadHints...)}, nil
 	}
 	if len(work) > 0 {
 		cwd, err := os.Getwd()
@@ -1125,7 +1142,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 	}
 	sortTools()
 	return toolSnapshot{Tools: tools, WorkGuide: work, Revision: res.Revision, Session: res.Session.String(),
-		OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: codeMode, CodeCatalog: codeCatalog}, nil
+		OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: codeMode, CodeModeLevel: codeModeLevel, CodeCatalog: codeCatalog}, nil
 }
 
 // The assistant's processes start this server with PERSONA_ASSISTANT / PERSONA_SESSION_ID (node/assistant.go): it

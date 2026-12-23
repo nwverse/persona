@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -645,6 +646,12 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 		}
 	}
 	var e db.TodoEdit
+	if revision, err := ownercard.ClaimTodoUpdate(ctx, machine, self, args); err != nil {
+		return "", err
+	} else if revision != nil {
+		expected := time.Unix(0, *revision)
+		e.ExpectedUpdatedAt = &expected
+	}
 	changed := false
 	for _, f := range []struct {
 		name string
