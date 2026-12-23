@@ -10,16 +10,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
 func TestPrivateSocketDirEnforcesUserAndSystemProtectedDACL(t *testing.T) {
 	root := readonlySocketTestDir(t)
 	sockDir := PrivateSocketDir(root)
-	if err := EnsurePrivateDir(sockDir); err != nil {
+	if err := nodekit.EnsurePrivateDir(sockDir); err != nil {
 		t.Fatalf("EnsurePrivateDir: %v", err)
 	}
-	if err := VerifyPrivateDirDACL(sockDir); err != nil {
+	if err := nodekit.VerifyPrivateDirDACL(sockDir); err != nil {
 		t.Fatalf("VerifyPrivateDirDACL: %v", err)
 	}
 
@@ -122,7 +123,7 @@ func TestResidentUsesIsolatedWindowsSocketWithProtectedDACL(t *testing.T) {
 	if tr.sockets.binding(wantSock) == nil {
 		t.Fatal("the resident did not bind the isolated endpoint")
 	}
-	if err := VerifyPrivateDirDACL(filepath.Dir(wantSock)); err != nil {
+	if err := nodekit.VerifyPrivateDirDACL(filepath.Dir(wantSock)); err != nil {
 		t.Fatalf("VerifyPrivateDirDACL: %v", err)
 	}
 	if err := VerifyPrivateSocketDACL(wantSock); err != nil {

@@ -35,10 +35,6 @@ func PrivateSocketPath(dataDir, name string) string {
 	return filepath.Join(PrivateSocketDir(dataDir), name)
 }
 
-func EnsurePrivateDir(dir string) error { return nodekit.EnsurePrivateDir(dir) }
-
-func VerifyPrivateDirDACL(dir string) error { return nodekit.VerifyPrivateDirDACL(dir) }
-
 // VerifyPrivateSocketDACL fails closed if path's DACL grants access to any account other than the
 // current user and SYSTEM. A socket file created inside a protected PrivateSocketDir inherits
 // exclusively those two ACEs with zero bind-to-DACL TOCTOU window.
@@ -50,10 +46,10 @@ func VerifyPrivateSocketDACL(path string) error {
 // and the handover snapshot directory (run/handover) before the Windows resident node binds any
 // AF_UNIX socket or reads/writes handover state.
 func PrepareWindowsSocketDirs(dataDir string) error {
-	if err := EnsurePrivateDir(PrivateSocketDir(dataDir)); err != nil {
+	if err := nodekit.EnsurePrivateDir(PrivateSocketDir(dataDir)); err != nil {
 		return fmt.Errorf("prepare private socket directory: %w", err)
 	}
-	if err := EnsurePrivateDir(WindowsHandoverDir(dataDir)); err != nil {
+	if err := nodekit.EnsurePrivateDir(WindowsHandoverDir(dataDir)); err != nil {
 		return fmt.Errorf("prepare handover directory: %w", err)
 	}
 	return nil
@@ -62,7 +58,7 @@ func PrepareWindowsSocketDirs(dataDir string) error {
 // prepareNodeSocketDir creates and locks the parent directory of node.sock on Windows with a
 // protected current-user + SYSTEM DACL BEFORE bind() so there is zero bind-to-DACL TOCTOU window.
 func prepareNodeSocketDir(path string) error {
-	return EnsurePrivateDir(filepath.Dir(path))
+	return nodekit.EnsurePrivateDir(filepath.Dir(path))
 }
 
 // verifyNodeSocketDACL fails closed if a newly bound Windows node.sock exposes any ACE outside
@@ -75,7 +71,7 @@ func verifyNodeSocketDACL(path string) error {
 // listener at path, cleans any stale non-live socket file, and verifies the resulting socket's
 // DACL fails closed against foreign ACEs.
 func ListenPrivateUnixSocket(path string) (*osproc.UnixListener, error) {
-	if err := EnsurePrivateDir(filepath.Dir(path)); err != nil {
+	if err := nodekit.EnsurePrivateDir(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
 	if err := removeStaleUnixSocket(path); err != nil {

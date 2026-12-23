@@ -55,7 +55,7 @@ func testRuntimeEndpointPublishAndCleanup(t *testing.T, dir string) {
 		if err != nil || string(data) != name {
 			t.Fatalf("endpoint = %q, %v", data, err)
 		}
-		if err := VerifyPrivateDirDACL(openWorkspaceDirectory(dir)); err != nil {
+		if err := nodekit.VerifyPrivateDirDACL(openWorkspaceDirectory(dir)); err != nil {
 			t.Fatal(err)
 		}
 		sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
