@@ -398,9 +398,6 @@ struct AssistantModelChoiceTests {
         #expect(!AssistantModelChoice.switchNeeded(session: onAccount, target: account))
         #expect(AssistantModelChoice.switchNeeded(session: onAccount, target: wrapperA))
         #expect(AssistantModelChoice.switchNeeded(session: onAccount, target: agyTarget))
-        let unknownAgent = try JSON.decoder.decode(Session.self, from: Data(
-            #"{"machine_id":"box","session_id":"s-agy-u","source_kind":"runtime","source_instance_id":"agy"}"#.utf8))
-        #expect(AssistantModelChoice.switchNeeded(session: unknownAgent, target: wrapperA))
 
         // A default on another local command does not move a running conversation, so the sheet shows what it runs on, and
         // the default can still be picked or followed.
@@ -422,6 +419,10 @@ struct AssistantModelChoiceTests {
         #expect(routeNeedsSwitch(agyWrapper, channel: "shell:agy@work"))
         #expect(routeNeedsSwitch(onAccount, channel: "shell:work"))
         #expect(routeNeedsSwitch(agyWrapper, channel: "gw", runtime: "claude"))
+        let unknownAgent = try JSON.decoder.decode(Session.self, from: Data(
+            #"{"machine_id":"box","session_id":"s-agy-u","source_kind":"runtime","source_instance_id":"agy"}"#.utf8))
+        #expect(AssistantModelChoice.switchNeeded(session: unknownAgent, target: wrapperA))
+        #expect(routeNeedsSwitch(unknownAgent, channel: "shell:work"))
 
         // Main Chat default is Claude, but the running conversation is on AGY: effective stays on AGY (.own).
         let catalog = response(

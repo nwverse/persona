@@ -94,8 +94,8 @@ nonisolated enum AssistantModelChoice {
     ) -> Bool {
         if let actual = sessionActualLauncher(session), actual == defaultLauncher { return false }
         if let target = response?.launchers.first(where: { $0.name == defaultLauncher }) {
-            // A conversation stays on its own Antigravity command until another is picked: the hub does not move it with the
-            // default, even to a command that could take it in place.
+            // Another local Antigravity command as the default is not what the conversation runs on yet: the hub moves only
+            // Main chat with its own setting, on its next message, and the others not at all.
             return session.sourceInstanceID == "agy" || switchNeeded(session: session, target: target)
         }
         if let unavailable = response?.unavailable?.first(where: { $0.name == defaultLauncher }) {
@@ -370,7 +370,8 @@ nonisolated enum AssistantModelChoice {
         }
         if session.launcher?.hasPrefix("persona_ext_") == true { return true }
         if session.sourceKind == "runtime", (pick.runtime?.emptyAsNil != nil || pick.channel?.emptyAsNil != nil) {
-            if session.sourceInstanceID == "agy", agentID(engine) == "agy", !AgyAccountChoice.isManaged(session.launcher),
+            if session.sourceInstanceID == "agy", agentID(engine) == "agy", agentID(session.agent) == "agy",
+               !AgyAccountChoice.isManaged(session.launcher),
                pick.channel?.hasPrefix("shell:agy@") != true { return false }
             if let channel = pick.channel?.emptyAsNil, channel != session.sourceInstanceID {
                 return true
