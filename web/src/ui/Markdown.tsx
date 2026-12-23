@@ -48,7 +48,8 @@ import { MarkdownFileLinks, MarkdownOverride, MarkdownPartStart } from "./markdo
 import { MarkdownText } from "./markdown-text";
 import "./markdown-links.css";
 import "./stream/stream.css";
-import { ReplyQuote, ReplyStreaming, rehypeLinkedCode } from "./ReplyBlocks";
+import { ReplyQuote, rehypeLinkedCode } from "./ReplyBlocks";
+import { ReplyStreaming } from "./reply-streaming";
 import { rehypeAgentEmbeds, rehypePathLinks, rehypeTableBreaks } from "./markdown-rehype";
 import { applyOverrideRehype, compileMarkdownSync, markdownPrepKey, prepareMarkdown, type MarkdownCompileRequest } from "./markdown-compile";
 import type { RenderRoot } from "./markdown-ir";
