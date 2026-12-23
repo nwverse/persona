@@ -240,11 +240,27 @@ func (s *Service) countTodosLight(ctx context.Context) error {
 	}
 	cfg, _ := s.settingsLastGood(ctx)
 	now, loc := s.todoViewNow(), zoneOf(cfg.Timezone)
+	lister, _ := s.store().(traytell.CanonicalLifecycleLister)
+	stateLister, _ := s.store().(traytell.TodoStateLister)
+	nonClosed, err := traytell.LoadNonClosedLifecycles(ctx, lister, stateLister, func() []string {
+		s.todos.mu.RLock()
+		defer s.todos.mu.RUnlock()
+		return traytell.ColdLifecycleCandidates(len(s.todos.todos), now, func(yield func(string, bool, *time.Time)) {
+			for _, t := range s.todos.todos {
+				if t != nil {
+					yield(t.ID, t.closedForGood(), t.DoneAt)
+				}
+			}
+		})
+	})
+	if err != nil {
+		return err
+	}
 	s.todos.mu.RLock()
 	liveIDs, coldDone := traytell.SelectLiveIDs(len(s.todos.todos), now, func(yield func(string, bool, *time.Time, string, bool, string, []string)) {
 		for _, t := range s.todos.todos {
 			if t != nil {
-				yield(t.ID, t.closedForGood(), t.DoneAt, t.Origin, len(t.Agents) > 0, t.PartOf, t.After)
+				yield(t.ID, traytell.CanonicalClosed(nonClosed[t.ID], t.closedForGood()), t.DoneAt, t.Origin, len(t.Agents) > 0, t.PartOf, t.After)
 			}
 		}
 	})

@@ -949,3 +949,66 @@ func TestRoundNewListNoJSONRoundTripAllocationRegression(t *testing.T) {
 		t.Fatalf("rev did not increment across finish and reopen: %d -> %d", probeEv1.Tray.Rev, probeEv2.Tray.Rev)
 	}
 }
+
+func TestCanonicalClosedRetainsDeliveredOpenSomedayPastLiveWindow(t *testing.T) {
+	cases := []struct {
+		lifecycle    string
+		legacyClosed bool
+		wantClosed   bool
+	}{
+		{"closed", false, true},
+		{"cancelled", false, true},
+		{"delivered", true, false},
+		{"open", true, false},
+		{"someday", true, false},
+		{"", true, true},
+		{"", false, false},
+	}
+	for _, tc := range cases {
+		if got := CanonicalClosed(tc.lifecycle, tc.legacyClosed); got != tc.wantClosed {
+			t.Fatalf("CanonicalClosed(%q, %v) = %v, want %v", tc.lifecycle, tc.legacyClosed, got, tc.wantClosed)
+		}
+	}
+
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	oldDone := now.Add(-10 * 24 * time.Hour)
+
+	nonClosed := NonClosedCanonicalLifecycles(map[string]db.TodoStateRow{
+		"old_delivered": {State: db.TodoStateRecord{Lifecycle: "delivered"}},
+		"old_open":      {State: db.TodoStateRecord{Lifecycle: "open"}},
+		"old_someday":   {State: db.TodoStateRecord{Lifecycle: "someday"}},
+		"old_closed":    {State: db.TodoStateRecord{Lifecycle: "closed"}},
+		"old_cancelled": {State: db.TodoStateRecord{Lifecycle: "cancelled"}},
+	})
+	live, coldDone := SelectLiveIDs(6, now, func(yield func(string, bool, *time.Time, string, bool, string, []string)) {
+		yield("old_delivered", CanonicalClosed(nonClosed["old_delivered"], true), &oldDone, "main", false, "", nil)
+		yield("old_open", CanonicalClosed(nonClosed["old_open"], true), &oldDone, "main", false, "", nil)
+		yield("old_someday", CanonicalClosed(nonClosed["old_someday"], true), &oldDone, "main", false, "", nil)
+		yield("old_closed", CanonicalClosed(nonClosed["old_closed"], true), &oldDone, "main", false, "", nil)
+		yield("old_cancelled", CanonicalClosed(nonClosed["old_cancelled"], true), &oldDone, "main", false, "", nil)
+		yield("old_legacy_closed", CanonicalClosed(nonClosed["old_legacy_closed"], true), &oldDone, "main", false, "", nil)
+	})
+	if coldDone != 3 {
+		t.Fatalf("coldDone = %d, want 3 (closed + cancelled + legacy_closed)", coldDone)
+	}
+	for _, wantLive := range []string{"old_delivered", "old_open", "old_someday"} {
+		if !live[wantLive] {
+			t.Fatalf("expected %s to stay live beyond LiveWindow", wantLive)
+		}
+	}
+	for _, wantCold := range []string{"old_closed", "old_cancelled", "old_legacy_closed"} {
+		if live[wantCold] {
+			t.Fatalf("expected %s to be pruned as coldDone", wantCold)
+		}
+	}
+
+	// FromProjection must apply the same Canonical.Lifecycle rule when pruning facts.
+	facts := []projection.Facts{
+		{ID: "old_delivered", Title: "Delivered >48h", Origin: "main", DoneAt: &oldDone, Canonical: &assistantwire.TodoDisplayState{Lifecycle: "delivered"}},
+		{ID: "old_closed", Title: "Closed >48h", Origin: "main", DoneAt: &oldDone, Canonical: &assistantwire.TodoDisplayState{Lifecycle: "closed"}},
+	}
+	rows := FromProjection(facts, []assistantwire.TodoSummary{{Phase: assistantwire.TodoPhaseDone}, {Phase: assistantwire.TodoPhaseDone}}, nil, nil, now, nil)
+	if len(rows) != 1 || rows[0].ID != "old_delivered" {
+		t.Fatalf("FromProjection rows = %+v, want only old_delivered", rows)
+	}
+}

@@ -14,9 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/tray"
+	"github.com/nwverse/persona/server/internal/assistant/traytell"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
@@ -460,5 +462,130 @@ func TestTrayAndRecountEquivalenceWithFullList(t *testing.T) {
 	}
 	if resp.Counts.Sections.Done < 10 {
 		t.Fatalf("Sections.Done = %d, want >= 10 (8 cold + 2 old children + recent parent)", resp.Counts.Sections.Done)
+	}
+}
+
+// TestLightweightRecountRetainsDeliveredBeyondLiveWindow verifies against real Postgres that a to-do
+// with done_at older than LiveWindow (48h) and canonical lifecycle="delivered" is NOT pruned as
+// coldDone by countTodosLight / ListNonClosedCanonicalLifecycles, while closed and cancelled rows
+// beyond LiveWindow continue to be pruned as coldDone.
+func TestLightweightRecountRetainsDeliveredBeyondLiveWindow(t *testing.T) {
+	dsn := os.Getenv(dbtest.Env)
+	if dsn == "" {
+		t.Skip(dbtest.Env + " not set")
+	}
+	ctx := t.Context()
+	database, err := db.Open(ctx, dsn, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(database.Close)
+	if err := database.TruncateForTest(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store := &recountGuardStore{Store: repositorystore.New(database)}
+	if err := store.PutSetting(ctx, "assistant", map[string]any{"main": "main-chat"}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	oldDone := now.Add(-10 * 24 * time.Hour)
+	for _, row := range []db.TodoRow{
+		{ID: "todo_old_delivered", Title: "Delivered over 48h ago", Origin: "main-chat", DoneBy: "review", CreatedAt: oldDone.Add(-time.Hour), UpdatedAt: oldDone, DoneAt: &oldDone},
+		{ID: "todo_old_closed", Title: "Closed over 48h ago", Origin: "main-chat", DoneBy: "user", CreatedAt: oldDone.Add(-time.Hour), UpdatedAt: oldDone, DoneAt: &oldDone},
+		{ID: "todo_old_cancelled", Title: "Cancelled over 48h ago", Origin: "main-chat", DoneBy: "cancelled", CreatedAt: oldDone.Add(-time.Hour), UpdatedAt: oldDone, DoneAt: &oldDone},
+		{ID: "todo_active_need", Title: "Active owner ask", Origin: "main-chat", CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := database.CreateTodo(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := database.PutTodoSupervision(ctx, db.TodoSupervisionRow{
+		TodoID: "todo_active_need", Supervisor: "main-chat", State: "needs_user", UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Transaction(ctx, func(tx pgx.Tx) error {
+		for id, lc := range map[string]string{
+			"todo_old_delivered": "delivered",
+			"todo_old_closed":    "closed",
+			"todo_old_cancelled": "cancelled",
+		} {
+			if _, err := tx.Exec(ctx, `UPDATE todos SET lifecycle = $2, execution_state = 'idle' WHERE id = $1`, id, lc); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	nonClosed, err := store.ListNonClosedCanonicalLifecycles(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nonClosed["todo_old_delivered"] != "delivered" {
+		t.Fatalf("ListNonClosedCanonicalLifecycles missing todo_old_delivered: %+v", nonClosed)
+	}
+	if _, ok := nonClosed["todo_old_closed"]; ok {
+		t.Fatalf("closed row should not appear in ListNonClosedCanonicalLifecycles: %+v", nonClosed)
+	}
+	if _, ok := nonClosed["todo_old_cancelled"]; ok {
+		t.Fatalf("cancelled row should not appear in ListNonClosedCanonicalLifecycles: %+v", nonClosed)
+	}
+
+	liveIDs, coldDone := traytell.SelectLiveIDs(4, now, func(yield func(string, bool, *time.Time, string, bool, string, []string)) {
+		yield("todo_old_delivered", traytell.CanonicalClosed(nonClosed["todo_old_delivered"], true), &oldDone, "main-chat", false, "", nil)
+		yield("todo_old_closed", traytell.CanonicalClosed(nonClosed["todo_old_closed"], true), &oldDone, "main-chat", false, "", nil)
+		yield("todo_old_cancelled", traytell.CanonicalClosed(nonClosed["todo_old_cancelled"], true), &oldDone, "main-chat", false, "", nil)
+		yield("todo_active_need", traytell.CanonicalClosed(nonClosed["todo_active_need"], false), nil, "main-chat", false, "", nil)
+	})
+	if !liveIDs["todo_old_delivered"] {
+		t.Fatalf("todo_old_delivered (lifecycle=delivered, done_at>48h) was pruned from liveIDs: %+v", liveIDs)
+	}
+	if liveIDs["todo_old_closed"] || liveIDs["todo_old_cancelled"] || coldDone != 2 {
+		t.Fatalf("unexpected pruning result: liveIDs=%+v coldDone=%d want 2", liveIDs, coldDone)
+	}
+
+	// Verify live lightweight recount on real Postgres keeps counts identical to GET /api/v1/todos without touching cold stores.
+	hub := newRecountHub()
+	svc := assistant.New(assistant.Options{
+		ID:      "assistant",
+		Hub:     hub,
+		Devices: devices.New(devices.Options{}),
+		Store:   func() assistant.Store { return store },
+		Modules: []modapi.Module{},
+		Logf:    t.Logf,
+	})
+	runCtx, cancel := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		svc.Run(runCtx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-runDone
+	})
+
+	initial := hub.waitTodosNeedsYou(t, 1, 10*time.Second)
+	if store.detailsCalls.Load() != 0 || store.lifecycleCalls.Load() != 0 {
+		t.Fatalf("lightweight recount hit cold stores: details=%d lifecycle=%d", store.detailsCalls.Load(), store.lifecycleCalls.Load())
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/todos", nil)
+	req.Header.Set(assistant.RoleHeader, "full")
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/todos = %d %s", rec.Code, rec.Body)
+	}
+	var out struct {
+		Counts assistantwire.TodoCounts `json:"counts"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Counts.NeedsYou != initial.Counts.TodosNeedsYou.N {
+		t.Fatalf("GET /api/v1/todos NeedsYou=%d != lightweight recount=%d", out.Counts.NeedsYou, initial.Counts.TodosNeedsYou.N)
 	}
 }

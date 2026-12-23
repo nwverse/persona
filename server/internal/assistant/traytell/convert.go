@@ -1,12 +1,14 @@
 package traytell
 
 import (
+	"context"
 	"maps"
 	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -15,6 +17,84 @@ import (
 // It exceeds both the 24-hour Just Finished / Finished window and traytell's 25-hour liveFor window
 // so wall-clock jitter never drops a recently closed row while keeping cold history out of recounts.
 const LiveWindow = 48 * time.Hour
+
+// CanonicalClosed reports whether a to-do is closed for cold-row pruning. When a canonical
+// lifecycle is present, only "closed" and "cancelled" qualify; "delivered", "open", and "someday"
+// remain live. When lifecycle is empty, it falls back to legacyClosed.
+func CanonicalClosed(lifecycle string, legacyClosed bool) bool {
+	if lifecycle != "" {
+		return lifecycle == "closed" || lifecycle == "cancelled"
+	}
+	return legacyClosed
+}
+
+// CanonicalLifecycleLister returns persisted non-closed canonical lifecycle values in one narrow query.
+type CanonicalLifecycleLister interface {
+	ListNonClosedCanonicalLifecycles(context.Context) (map[string]string, error)
+}
+
+// TodoStateLister reads canonical todo state rows by ID when a store lacks CanonicalLifecycleLister.
+type TodoStateLister interface {
+	ListTodoStates(context.Context, []string) (map[string]db.TodoStateRow, error)
+}
+
+// ColdLifecycleCandidates returns IDs that look cold-closed under legacy columns and therefore need
+// canonical lifecycle verification before pruning.
+func ColdLifecycleCandidates(total int, now time.Time, visit func(yield func(id string, legacyClosed bool, doneAt *time.Time))) []string {
+	cutoff := now.Add(-LiveWindow)
+	var ids []string
+	visit(func(id string, legacyClosed bool, doneAt *time.Time) {
+		if id != "" && legacyClosed && doneAt != nil && (now.IsZero() || doneAt.Before(cutoff)) {
+			if ids == nil {
+				ids = make([]string, 0, min(total, 64))
+			}
+			ids = append(ids, id)
+		}
+	})
+	return ids
+}
+
+// LoadNonClosedLifecycles loads non-closed canonical lifecycle values ("delivered", "open",
+// "someday"), preferring CanonicalLifecycleLister and falling back to TodoStateLister over coldIDs.
+func LoadNonClosedLifecycles(ctx context.Context, lister CanonicalLifecycleLister, stateLister TodoStateLister, coldIDs func() []string) (map[string]string, error) {
+	if lister != nil {
+		return lister.ListNonClosedCanonicalLifecycles(ctx)
+	}
+	if stateLister == nil {
+		return nil, nil
+	}
+	ids := coldIDs()
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	states, err := stateLister.ListTodoStates(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	return NonClosedCanonicalLifecycles(states), nil
+}
+
+// NonClosedCanonicalLifecycles extracts non-closed canonical lifecycle values from raw todo state rows.
+func NonClosedCanonicalLifecycles(rows map[string]db.TodoStateRow) map[string]string {
+	var out map[string]string
+	for id, row := range rows {
+		if lc := row.State.Lifecycle; lc != "" && !CanonicalClosed(lc, true) {
+			if out == nil {
+				out = make(map[string]string)
+			}
+			out[id] = lc
+		}
+	}
+	return out
+}
+
+func factClosedForGood(f *projection.Facts) bool {
+	legacy := f.DoneAt != nil && f.StartError == ""
+	if f.Canonical != nil {
+		return CanonicalClosed(f.Canonical.Lifecycle, legacy)
+	}
+	return legacy
+}
 
 // SelectLiveIDs returns the subset of to-do IDs that can affect live badge counts or conversation trays
 // at now, plus the number of excluded old-closed to-dos that belong strictly to Sections.Done.
@@ -264,7 +344,7 @@ func selectProjectionIndices(facts []projection.Facts, now time.Time) []int {
 		if f.PartOf != "" && f.PartOf != f.ID {
 			children[f.PartOf] = append(children[f.PartOf], i)
 		}
-		if f.DoneAt == nil || f.StartError != "" || !f.DoneAt.Before(cutoff) || (f.Origin == "" && len(f.Agents) > 0) {
+		if !factClosedForGood(f) || f.DoneAt == nil || !f.DoneAt.Before(cutoff) || (f.Origin == "" && len(f.Agents) > 0) {
 			enqueue(i)
 		}
 	}
@@ -281,7 +361,7 @@ func selectProjectionIndices(facts []projection.Facts, now time.Time) []int {
 				enqueue(dIdx)
 			}
 		}
-		if f.DoneAt == nil || f.StartError != "" || !f.DoneAt.Before(cutoff) {
+		if !factClosedForGood(f) || f.DoneAt == nil || !f.DoneAt.Before(cutoff) {
 			for _, cIdx := range children[f.ID] {
 				enqueue(cIdx)
 			}
