@@ -1,6 +1,7 @@
 package persona.spacepro.state
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -10,6 +11,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import persona.core.contracts.Machine
 import persona.core.contracts.api.AgentLauncher
+import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.HerdrState
 import persona.core.contracts.api.LauncherQuotaAnswer
 import persona.core.contracts.api.MachineRemoveResult
@@ -55,8 +57,10 @@ private class HttpMachineManagementWireAdapter(
  *   (`machine_remove`, respecting `restartRequired`),
  * - `herdr` / `startHerdr`,
  * - `launchers`, per-launcher `launcherQuota`, and hub-wide `gatewayQuotas`,
- * with strict `hubGen` + connection + monotonic sequence fencing, `finally` lock releases,
- * orphan pruning on `MachinesEvent`, and stateful Demo mode parity.
+ * with atomic lazy job registration under `hubStorageLock`, pre-dispatch authority revalidation,
+ * revocation isolation, bidirectional roster authority fencing across WS/HTTP/local mutations,
+ * complete orphan pruning (including `selectedMachineFilterId`), `finally` cleanup without orphan
+ * resurrection, and localized Demo mode parity.
  */
 internal class SpatialMachineManagementCoordinator(
     private val hubStorageLock: Any,
@@ -66,11 +70,14 @@ internal class SpatialMachineManagementCoordinator(
     private val activeScopeLocked: () -> CoroutineScope?,
     private val activeLiveConnectionLocked: () -> OkHttpHubConnection?,
     private val activeDemoHubLocked: () -> DemoHub?,
-    private val currentMachinesEventSeqLocked: () -> Long = { 0L },
+    private val currentMachinesRosterAuthoritySeqLocked: () -> Long = { 0L },
+    private val advanceMachinesRosterAuthoritySeqLocked: () -> Unit = {},
     private val onReconcileMachinesLocked: (SpatialUiState, List<Machine>) -> SpatialUiState = { current, machines ->
         current.copy(machines = machines)
     },
     private val onMachinesChanged: (Long) -> Unit = {},
+    private val demoStringsProvider: () -> SpatialMachineDemoStrings = { SpatialMachineDemoStrings() },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     @Volatile
     internal var wireOverride: SpatialMachineManagementWire? = null
@@ -109,19 +116,20 @@ internal class SpatialMachineManagementCoordinator(
     private val trackedJobsLock = Any()
     private val trackedJobsForTest = LinkedHashSet<Job>()
 
-    private fun CoroutineScope.launchTracked(
+    /**
+     * Creates a `CoroutineStart.LAZY` job tracked for tests without starting it yet, so callers
+     * can register the job atomically under [hubStorageLock] before calling `job.start()` outside
+     * the lock (eliminating any cancel/invalidation window before job registration).
+     */
+    private fun CoroutineScope.createLazyTrackedJob(
         block: suspend CoroutineScope.() -> Unit,
-    ): Job {
-        val job = synchronized(trackedJobsLock) {
-            val created = launch(Dispatchers.IO, start = CoroutineStart.LAZY, block = block)
-            trackedJobsForTest.add(created)
-            created.invokeOnCompletion {
-                synchronized(trackedJobsLock) { trackedJobsForTest.remove(created) }
-            }
-            created
+    ): Job = synchronized(trackedJobsLock) {
+        val created = launch(ioDispatcher, start = CoroutineStart.LAZY, block = block)
+        trackedJobsForTest.add(created)
+        created.invokeOnCompletion {
+            synchronized(trackedJobsLock) { trackedJobsForTest.remove(created) }
         }
-        job.start()
-        return job
+        created
     }
 
     internal suspend fun awaitActiveJobsForTest() {
@@ -135,7 +143,22 @@ internal class SpatialMachineManagementCoordinator(
     private fun isDemoLocked(): Boolean =
         activeDemoHubLocked() != null || state.value.workspaceMode == WorkspaceMode.Demo
 
+    private fun isRevokedOrUnpairedLiveLocked(): Boolean {
+        if (isDemoLocked()) return false
+        val mode = state.value.workspaceMode
+        return mode == WorkspaceMode.Unpaired ||
+            (mode as? WorkspaceMode.Live)?.connectionState == ConnectionState.Revoked
+    }
+
+    private fun isLiveAuthorityValidLocked(
+        hubGen: Long,
+        conn: OkHttpHubConnection?,
+    ): Boolean = currentGenLocked() == hubGen &&
+        activeLiveConnectionLocked() === conn &&
+        !isRevokedOrUnpairedLiveLocked()
+
     private fun activeWireLocked(): SpatialMachineManagementWire? {
+        if (isRevokedOrUnpairedLiveLocked()) return null
         wireOverride?.let { return it }
         val conn = activeLiveConnectionLocked() ?: return null
         if (cachedLiveConnection !== conn || cachedLiveWire == null) {
@@ -160,15 +183,41 @@ internal class SpatialMachineManagementCoordinator(
         }
     }
 
-    /** Cancels all in-flight machine management jobs and clears per-hub tracking on teardown/switch. */
+    /** Updates an existing management row only — never resurrects a pruned machine entry during cleanup. */
+    private fun updateExistingMachineLocked(
+        machineId: String,
+        transform: (SpatialMachineDetailManagementState) -> SpatialMachineDetailManagementState,
+    ) {
+        state.update { current ->
+            val mm = current.machineManagement
+            val prev = mm.byMachine[machineId] ?: return@update current
+            current.copy(
+                machineManagement = mm.copy(
+                    byMachine = mm.byMachine + (machineId to transform(prev)),
+                ),
+            )
+        }
+    }
+
+    /**
+     * Cancels all in-flight machine management jobs and advances every sequence fence on hub
+     * teardown, hub switch, or `ConnectionState.Revoked` so late completions can never restore
+     * cleared state.
+     */
     fun clearLocked() {
         gatewayQuotasJob?.cancel(); gatewayQuotasJob = null; gatewayQuotasSeq++
-        herdrJobByMachine.values.forEach { it.cancel() }; herdrJobByMachine.clear(); herdrSeqByMachine.clear()
-        herdrStartJobByMachine.values.forEach { it.cancel() }; herdrStartJobByMachine.clear(); herdrStartSeqByMachine.clear()
-        launchersJobByMachine.values.forEach { it.cancel() }; launchersJobByMachine.clear(); launchersSeqByMachine.clear()
-        quotaJobByKey.values.forEach { it.cancel() }; quotaJobByKey.clear(); quotaSeqByKey.clear()
-        reconnectJobByMachine.values.forEach { it.cancel() }; reconnectJobByMachine.clear(); reconnectSeqByMachine.clear()
-        deployJobByMachine.values.forEach { it.cancel() }; deployJobByMachine.clear(); deploySeqByMachine.clear()
+        herdrJobByMachine.values.forEach { it.cancel() }; herdrJobByMachine.clear()
+        herdrSeqByMachine.keys.toList().forEach { herdrSeqByMachine[it] = (herdrSeqByMachine[it] ?: 0L) + 1L }
+        herdrStartJobByMachine.values.forEach { it.cancel() }; herdrStartJobByMachine.clear()
+        herdrStartSeqByMachine.keys.toList().forEach { herdrStartSeqByMachine[it] = (herdrStartSeqByMachine[it] ?: 0L) + 1L }
+        launchersJobByMachine.values.forEach { it.cancel() }; launchersJobByMachine.clear()
+        launchersSeqByMachine.keys.toList().forEach { launchersSeqByMachine[it] = (launchersSeqByMachine[it] ?: 0L) + 1L }
+        quotaJobByKey.values.forEach { it.cancel() }; quotaJobByKey.clear()
+        quotaSeqByKey.keys.toList().forEach { quotaSeqByKey[it] = (quotaSeqByKey[it] ?: 0L) + 1L }
+        reconnectJobByMachine.values.forEach { it.cancel() }; reconnectJobByMachine.clear()
+        reconnectSeqByMachine.keys.toList().forEach { reconnectSeqByMachine[it] = (reconnectSeqByMachine[it] ?: 0L) + 1L }
+        deployJobByMachine.values.forEach { it.cancel() }; deployJobByMachine.clear()
+        deploySeqByMachine.keys.toList().forEach { deploySeqByMachine[it] = (deploySeqByMachine[it] ?: 0L) + 1L }
         renameJob?.cancel(); renameJob = null; renameSeq++
         removeJob?.cancel(); removeJob = null; removeSeq++
         removeConfirmSeq++
@@ -179,20 +228,34 @@ internal class SpatialMachineManagementCoordinator(
     }
 
     /**
-     * Reconciles per-machine management drafts/prompts/jobs when an authoritative [MachinesEvent]
-     * arrives under [hubStorageLock]: prunes state and cancels orphaned jobs for machines that left
-     * the live list while keeping `restartRequired` markers for machines still present.
+     * Reconciles per-machine management drafts, prompts, in-flight jobs, and `selectedMachineFilterId`
+     * whenever an authoritative roster arrives (`MachinesEvent` or accepted HTTP snapshot) under
+     * [hubStorageLock].
      */
     fun onMachinesUpdatedLocked(expectedHubGen: Long, machines: List<Machine>) {
         if (currentGenLocked() != expectedHubGen) return
         val liveById = LinkedHashMap<String, Machine>(machines.size)
         for (row in machines) liveById.putIfAbsent(row.id, row)
         val liveIds = liveById.keys
-        val mm = state.value.machineManagement
-        val staleIds = mm.byMachine.keys.filter { it !in liveIds }
-        for (staleId in staleIds) {
+        val curState = state.value
+        val mm = curState.machineManagement
+
+        val knownTrackedIds = LinkedHashSet<String>().apply {
+            addAll(mm.byMachine.keys)
+            addAll(herdrJobByMachine.keys); addAll(herdrSeqByMachine.keys)
+            addAll(herdrStartJobByMachine.keys); addAll(herdrStartSeqByMachine.keys)
+            addAll(launchersJobByMachine.keys); addAll(launchersSeqByMachine.keys)
+            addAll(reconnectJobByMachine.keys); addAll(reconnectSeqByMachine.keys)
+            addAll(deployJobByMachine.keys); addAll(deploySeqByMachine.keys)
+            quotaJobByKey.keys.forEach { add(it.first) }
+            quotaSeqByKey.keys.forEach { add(it.first) }
+        }
+        val staleTrackedIds = knownTrackedIds.filter { it !in liveIds }
+        for (staleId in staleTrackedIds) {
             cancelJobsForMachineLocked(staleId)
         }
+        val staleStateIds = mm.byMachine.keys.filter { it !in liveIds }
+
         val clearRename = mm.renameDraft != null && mm.renameDraft.machineId !in liveIds
         if (clearRename) {
             renameJob?.cancel(); renameJob = null; renameSeq++
@@ -201,12 +264,13 @@ internal class SpatialMachineManagementCoordinator(
         if (clearRemove) {
             removeJob?.cancel(); removeJob = null; removeSeq++; removeConfirmSeq++
         }
+        val clearFilter = curState.selectedMachineFilterId?.let { it !in liveIds } == true
         val updatedRemoveDisplayName = if (!clearRemove && mm.removePrompt != null) {
             liveById[mm.removePrompt.machineId]?.displayName?.takeIf { it != mm.removePrompt.displayName }
         } else {
             null
         }
-        if (staleIds.isNotEmpty() || clearRename || clearRemove || updatedRemoveDisplayName != null) {
+        if (staleStateIds.isNotEmpty() || clearRename || clearRemove || clearFilter || updatedRemoveDisplayName != null) {
             state.update { current ->
                 val curMm = current.machineManagement
                 val nextPrompt = when {
@@ -216,8 +280,9 @@ internal class SpatialMachineManagementCoordinator(
                     else -> curMm.removePrompt
                 }
                 current.copy(
+                    selectedMachineFilterId = if (clearFilter) null else current.selectedMachineFilterId,
                     machineManagement = curMm.copy(
-                        byMachine = if (staleIds.isEmpty()) curMm.byMachine else curMm.byMachine - staleIds.toSet(),
+                        byMachine = if (staleStateIds.isEmpty()) curMm.byMachine else curMm.byMachine - staleStateIds.toSet(),
                         renameDraft = if (clearRename) null else curMm.renameDraft,
                         removePrompt = nextPrompt,
                     ),
@@ -237,7 +302,10 @@ internal class SpatialMachineManagementCoordinator(
         reconnectSeqByMachine[machineId] = (reconnectSeqByMachine[machineId] ?: 0L) + 1L
         deployJobByMachine.remove(machineId)?.cancel()
         deploySeqByMachine[machineId] = (deploySeqByMachine[machineId] ?: 0L) + 1L
-        val quotaKeys = quotaJobByKey.keys.filter { it.first == machineId }
+        val quotaKeys = LinkedHashSet<Pair<String, String>>().apply {
+            quotaJobByKey.keys.filterTo(this) { it.first == machineId }
+            quotaSeqByKey.keys.filterTo(this) { it.first == machineId }
+        }
         for (key in quotaKeys) {
             quotaJobByKey.remove(key)?.cancel()
             quotaSeqByKey[key] = (quotaSeqByKey[key] ?: 0L) + 1L
@@ -264,22 +332,13 @@ internal class SpatialMachineManagementCoordinator(
     ) {
         val cleanId = machineId.trim()
         if (cleanId.isEmpty()) return
-        val hubGen: Long
-        val isDemo: Boolean
-        val conn: OkHttpHubConnection?
-        val wire: SpatialMachineManagementWire
-        val scope: CoroutineScope
-        val seq: Long
-        val machine: Machine?
-        synchronized(hubStorageLock) {
-            hubGen = currentGenLocked()
+        val jobToStart: Job = synchronized(hubStorageLock) {
+            val hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
-            machine = state.value.deduplicatedMachines.firstOrNull { it.id == cleanId }
-            if (machine == null) return
-            isDemo = isDemoLocked()
+            val machine = state.value.deduplicatedMachines.firstOrNull { it.id == cleanId } ?: return
             val cur = state.value.machineManagement.forMachine(cleanId)
             if (!forceRefresh && (cur.herdrLoading || cur.herdr != null || cur.herdrUnsupported)) return
-            if (isDemo) {
+            if (isDemoLocked()) {
                 val demoState = demoHerdrByMachine[cleanId] ?: SpatialMachineManagementModel.demoHerdr(machine)
                 demoHerdrByMachine[cleanId] = demoState
                 updateMachineLocked(cleanId) {
@@ -288,66 +347,76 @@ internal class SpatialMachineManagementCoordinator(
                         herdrLoading = false,
                         herdrUnsupported = false,
                         herdrError = null,
+                        herdrFailed = false,
                     )
                 }
                 return
             }
-            conn = activeLiveConnectionLocked()
-            wire = activeWireLocked() ?: return
-            scope = activeScopeLocked() ?: defaultScope
+            val conn = activeLiveConnectionLocked()
+            val wire = activeWireLocked() ?: return
+            val scope = activeScopeLocked() ?: defaultScope
             herdrJobByMachine.remove(cleanId)?.cancel()
-            seq = (herdrSeqByMachine[cleanId] ?: 0L) + 1L
+            val seq = (herdrSeqByMachine[cleanId] ?: 0L) + 1L
             herdrSeqByMachine[cleanId] = seq
             updateMachineLocked(cleanId) {
-                it.copy(herdrLoading = true, herdrError = null, herdrUnsupported = false)
+                it.copy(herdrLoading = true, herdrError = null, herdrFailed = false, herdrUnsupported = false)
             }
-        }
-        val job = scope.launchTracked {
-            try {
-                val res = runCatching { wire.herdr(cleanId) }
-                val err = res.exceptionOrNull()
-                if (err is CancellationException) throw err
-                synchronized(hubStorageLock) {
-                    if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== conn || herdrSeqByMachine[cleanId] != seq) {
-                        return@launchTracked
+            val created = scope.createLazyTrackedJob {
+                try {
+                    val stillValid = synchronized(hubStorageLock) {
+                        isLiveAuthorityValidLocked(hubGen, conn) &&
+                            herdrSeqByMachine[cleanId] == seq &&
+                            state.value.deduplicatedMachines.any { it.id == cleanId }
                     }
-                    res.onSuccess { herdrState ->
-                        updateMachineLocked(cleanId) {
-                            it.copy(
-                                herdr = herdrState,
-                                herdrLoading = false,
-                                herdrUnsupported = false,
-                                herdrError = null,
-                            )
+                    if (!stillValid) return@createLazyTrackedJob
+                    val res = runCatching { wire.herdr(cleanId) }
+                    val err = res.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    synchronized(hubStorageLock) {
+                        if (!isLiveAuthorityValidLocked(hubGen, conn) ||
+                            herdrSeqByMachine[cleanId] != seq ||
+                            state.value.deduplicatedMachines.none { it.id == cleanId }
+                        ) {
+                            return@createLazyTrackedJob
                         }
-                    }.onFailure { failure ->
-                        val unsupported = SpatialMachineManagementModel.isUnsupportedRoute(failure)
-                        val (_, detail) = SpatialMachineManagementModel.classifyFailure(failure, treat404AsNotFound = false)
-                        updateMachineLocked(cleanId) {
-                            it.copy(
-                                herdrLoading = false,
-                                herdrUnsupported = unsupported,
-                                herdrError = if (unsupported) null else detail ?: "failed",
-                            )
+                        res.onSuccess { herdrState ->
+                            updateMachineLocked(cleanId) {
+                                it.copy(
+                                    herdr = herdrState,
+                                    herdrLoading = false,
+                                    herdrUnsupported = false,
+                                    herdrError = null,
+                                    herdrFailed = false,
+                                )
+                            }
+                        }.onFailure { failure ->
+                            val unsupported = SpatialMachineManagementModel.isUnsupportedRoute(failure)
+                            val (_, detail) = SpatialMachineManagementModel.classifyFailure(failure, treat404AsNotFound = false)
+                            updateMachineLocked(cleanId) {
+                                it.copy(
+                                    herdrLoading = false,
+                                    herdrUnsupported = unsupported,
+                                    herdrError = if (unsupported) null else detail,
+                                    herdrFailed = !unsupported,
+                                )
+                            }
+                        }
+                    }
+                } finally {
+                    synchronized(hubStorageLock) {
+                        if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && herdrSeqByMachine[cleanId] == seq) {
+                            herdrJobByMachine.remove(cleanId)
+                            if (state.value.machineManagement.byMachine[cleanId]?.herdrLoading == true) {
+                                updateExistingMachineLocked(cleanId) { it.copy(herdrLoading = false) }
+                            }
                         }
                     }
                 }
-            } finally {
-                synchronized(hubStorageLock) {
-                    if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && herdrSeqByMachine[cleanId] == seq) {
-                        herdrJobByMachine.remove(cleanId)
-                        if (state.value.machineManagement.forMachine(cleanId).herdrLoading) {
-                            updateMachineLocked(cleanId) { it.copy(herdrLoading = false) }
-                        }
-                    }
-                }
             }
+            herdrJobByMachine[cleanId] = created
+            created
         }
-        synchronized(hubStorageLock) {
-            if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && herdrSeqByMachine[cleanId] == seq && !job.isCompleted) {
-                herdrJobByMachine[cleanId] = job
-            }
-        }
+        jobToStart.start()
     }
 
     fun startHerdr(
@@ -356,26 +425,19 @@ internal class SpatialMachineManagementCoordinator(
     ) {
         val cleanId = machineId.trim()
         if (cleanId.isEmpty()) return
-        val hubGen: Long
-        val conn: OkHttpHubConnection?
-        val wire: SpatialMachineManagementWire
-        val scope: CoroutineScope
-        val seq: Long
-        synchronized(hubStorageLock) {
-            hubGen = currentGenLocked()
+        val jobToStart: Job = synchronized(hubStorageLock) {
+            val hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             val machine = state.value.deduplicatedMachines.firstOrNull { it.id == cleanId } ?: return
             val cur = state.value.machineManagement.forMachine(cleanId)
             if (cur.herdrStarting || cur.removing) return
-            if (!machine.online) {
-                updateMachineLocked(cleanId) {
-                    it.copy(
-                        feedback = SpatialMachineFeedback(errorKind = SpatialMachineErrorKind.Offline),
-                    )
-                }
-                return
-            }
             if (isDemoLocked()) {
+                if (!machine.online) {
+                    updateMachineLocked(cleanId) {
+                        it.copy(feedback = SpatialMachineFeedback(errorKind = SpatialMachineErrorKind.Offline))
+                    }
+                    return
+                }
                 val prev = demoHerdrByMachine[cleanId] ?: SpatialMachineManagementModel.demoHerdr(machine)
                 val next = prev.copy(running = true, known = true)
                 demoHerdrByMachine[cleanId] = next
@@ -384,71 +446,87 @@ internal class SpatialMachineManagementCoordinator(
                         herdr = next,
                         herdrStarting = false,
                         herdrError = null,
+                        herdrFailed = false,
                         feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.HerdrStarted),
                     )
                 }
                 return
             }
-            conn = activeLiveConnectionLocked()
-            wire = activeWireLocked() ?: return
-            scope = activeScopeLocked() ?: defaultScope
+            val conn = activeLiveConnectionLocked()
+            val wire = activeWireLocked() ?: return
+            if (!machine.online) {
+                updateMachineLocked(cleanId) {
+                    it.copy(feedback = SpatialMachineFeedback(errorKind = SpatialMachineErrorKind.Offline))
+                }
+                return
+            }
+            val scope = activeScopeLocked() ?: defaultScope
             herdrStartJobByMachine.remove(cleanId)?.cancel()
-            seq = (herdrStartSeqByMachine[cleanId] ?: 0L) + 1L
+            val seq = (herdrStartSeqByMachine[cleanId] ?: 0L) + 1L
             herdrStartSeqByMachine[cleanId] = seq
             updateMachineLocked(cleanId) {
-                it.copy(herdrStarting = true, herdrError = null, feedback = null)
+                it.copy(herdrStarting = true, herdrError = null, herdrFailed = false, feedback = null)
             }
-        }
-        val job = scope.launchTracked {
-            try {
-                val res = runCatching { wire.startHerdr(cleanId) }
-                val err = res.exceptionOrNull()
-                if (err is CancellationException) throw err
-                synchronized(hubStorageLock) {
-                    if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== conn || herdrStartSeqByMachine[cleanId] != seq) {
-                        return@launchTracked
+            val created = scope.createLazyTrackedJob {
+                try {
+                    val stillValid = synchronized(hubStorageLock) {
+                        isLiveAuthorityValidLocked(hubGen, conn) &&
+                            herdrStartSeqByMachine[cleanId] == seq &&
+                            state.value.deduplicatedMachines.firstOrNull { it.id == cleanId }?.online == true &&
+                            !state.value.machineManagement.forMachine(cleanId).removing
                     }
-                    res.onSuccess { started ->
-                        // Advance read seq so any lagging earlier GET /herdr cannot overwrite the freshly started state!
-                        herdrJobByMachine.remove(cleanId)?.cancel()
-                        herdrSeqByMachine[cleanId] = (herdrSeqByMachine[cleanId] ?: 0L) + 1L
-                        updateMachineLocked(cleanId) {
-                            it.copy(
-                                herdr = started,
-                                herdrLoading = false,
-                                herdrStarting = false,
-                                herdrUnsupported = false,
-                                herdrError = null,
-                                feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.HerdrStarted),
-                            )
+                    if (!stillValid) return@createLazyTrackedJob
+                    val res = runCatching { wire.startHerdr(cleanId) }
+                    val err = res.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    synchronized(hubStorageLock) {
+                        if (!isLiveAuthorityValidLocked(hubGen, conn) ||
+                            herdrStartSeqByMachine[cleanId] != seq ||
+                            state.value.deduplicatedMachines.none { it.id == cleanId }
+                        ) {
+                            return@createLazyTrackedJob
                         }
-                    }.onFailure { failure ->
-                        val (kind, detail) = SpatialMachineManagementModel.classifyFailure(failure, treat404AsNotFound = false)
-                        updateMachineLocked(cleanId) {
-                            it.copy(
-                                herdrStarting = false,
-                                herdrUnsupported = kind == SpatialMachineErrorKind.Unsupported,
-                                feedback = SpatialMachineFeedback(errorKind = kind, detail = detail),
-                            )
+                        res.onSuccess { started ->
+                            // Advance read seq so any lagging earlier GET /herdr cannot overwrite the freshly started state!
+                            herdrJobByMachine.remove(cleanId)?.cancel()
+                            herdrSeqByMachine[cleanId] = (herdrSeqByMachine[cleanId] ?: 0L) + 1L
+                            updateMachineLocked(cleanId) {
+                                it.copy(
+                                    herdr = started,
+                                    herdrLoading = false,
+                                    herdrStarting = false,
+                                    herdrUnsupported = false,
+                                    herdrError = null,
+                                    herdrFailed = false,
+                                    feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.HerdrStarted),
+                                )
+                            }
+                        }.onFailure { failure ->
+                            val (kind, detail) = SpatialMachineManagementModel.classifyFailure(failure, treat404AsNotFound = false)
+                            updateMachineLocked(cleanId) {
+                                it.copy(
+                                    herdrStarting = false,
+                                    herdrUnsupported = kind == SpatialMachineErrorKind.Unsupported,
+                                    feedback = SpatialMachineFeedback(errorKind = kind, detail = detail),
+                                )
+                            }
+                        }
+                    }
+                } finally {
+                    synchronized(hubStorageLock) {
+                        if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && herdrStartSeqByMachine[cleanId] == seq) {
+                            herdrStartJobByMachine.remove(cleanId)
+                            if (state.value.machineManagement.byMachine[cleanId]?.herdrStarting == true) {
+                                updateExistingMachineLocked(cleanId) { it.copy(herdrStarting = false) }
+                            }
                         }
                     }
                 }
-            } finally {
-                synchronized(hubStorageLock) {
-                    if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && herdrStartSeqByMachine[cleanId] == seq) {
-                        herdrStartJobByMachine.remove(cleanId)
-                        if (state.value.machineManagement.forMachine(cleanId).herdrStarting) {
-                            updateMachineLocked(cleanId) { it.copy(herdrStarting = false) }
-                        }
-                    }
-                }
             }
+            herdrStartJobByMachine[cleanId] = created
+            created
         }
-        synchronized(hubStorageLock) {
-            if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && herdrStartSeqByMachine[cleanId] == seq && !job.isCompleted) {
-                herdrStartJobByMachine[cleanId] = job
-            }
-        }
+        jobToStart.start()
     }
 
     fun loadLaunchers(
@@ -458,90 +536,98 @@ internal class SpatialMachineManagementCoordinator(
     ) {
         val cleanId = machineId.trim()
         if (cleanId.isEmpty()) return
-        val hubGen: Long
-        val conn: OkHttpHubConnection?
-        val wire: SpatialMachineManagementWire
-        val scope: CoroutineScope
-        val seq: Long
-        synchronized(hubStorageLock) {
-            hubGen = currentGenLocked()
+        val jobToStart: Job = synchronized(hubStorageLock) {
+            val hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             val machine = state.value.deduplicatedMachines.firstOrNull { it.id == cleanId } ?: return
             val cur = state.value.machineManagement.forMachine(cleanId)
             if (!forceRefresh && (cur.launchersLoading || cur.launchersLoaded)) return
             if (isDemoLocked()) {
-                val demoList = SpatialMachineManagementModel.demoLaunchers(machine)
+                val demoList = SpatialMachineManagementModel.demoLaunchers(machine, demoStringsProvider())
                 updateMachineLocked(cleanId) {
                     it.copy(
                         launchers = demoList,
                         launchersLoaded = true,
                         launchersLoading = false,
                         launchersError = null,
+                        launchersFailed = false,
                     )
                 }
                 return
             }
-            conn = activeLiveConnectionLocked()
-            wire = activeWireLocked() ?: return
-            scope = activeScopeLocked() ?: defaultScope
+            val conn = activeLiveConnectionLocked()
+            val wire = activeWireLocked() ?: return
+            val scope = activeScopeLocked() ?: defaultScope
             launchersJobByMachine.remove(cleanId)?.cancel()
-            seq = (launchersSeqByMachine[cleanId] ?: 0L) + 1L
+            val seq = (launchersSeqByMachine[cleanId] ?: 0L) + 1L
             launchersSeqByMachine[cleanId] = seq
             updateMachineLocked(cleanId) {
-                it.copy(launchersLoading = true, launchersError = null)
+                it.copy(launchersLoading = true, launchersError = null, launchersFailed = false)
             }
-        }
-        val job = scope.launchTracked {
-            try {
-                val res = runCatching { wire.launchers(cleanId) }
-                val err = res.exceptionOrNull()
-                if (err is CancellationException) throw err
-                synchronized(hubStorageLock) {
-                    if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== conn || launchersSeqByMachine[cleanId] != seq) {
-                        return@launchTracked
+            val created = scope.createLazyTrackedJob {
+                try {
+                    val stillValid = synchronized(hubStorageLock) {
+                        isLiveAuthorityValidLocked(hubGen, conn) &&
+                            launchersSeqByMachine[cleanId] == seq &&
+                            state.value.deduplicatedMachines.any { it.id == cleanId }
                     }
-                    res.onSuccess { list ->
-                        val validNames = list.mapTo(HashSet(list.size)) { it.name }
-                        val staleQuotaKeys = quotaJobByKey.keys.filter { it.first == cleanId && it.second !in validNames }
-                        for (key in staleQuotaKeys) {
-                            quotaJobByKey.remove(key)?.cancel()
-                            quotaSeqByKey[key] = (quotaSeqByKey[key] ?: 0L) + 1L
+                    if (!stillValid) return@createLazyTrackedJob
+                    val res = runCatching { wire.launchers(cleanId) }
+                    val err = res.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    synchronized(hubStorageLock) {
+                        if (!isLiveAuthorityValidLocked(hubGen, conn) ||
+                            launchersSeqByMachine[cleanId] != seq ||
+                            state.value.deduplicatedMachines.none { it.id == cleanId }
+                        ) {
+                            return@createLazyTrackedJob
                         }
-                        updateMachineLocked(cleanId) {
-                            it.copy(
-                                launchers = list,
-                                launchersLoaded = true,
-                                launchersLoading = false,
-                                launchersError = null,
-                                quotaByLauncher = it.quotaByLauncher.filterKeys { name -> name in validNames },
-                            )
+                        res.onSuccess { list ->
+                            val validNames = list.mapTo(HashSet(list.size)) { it.name }
+                            val staleQuotaKeys = LinkedHashSet<Pair<String, String>>().apply {
+                                quotaJobByKey.keys.filterTo(this) { it.first == cleanId && it.second !in validNames }
+                                quotaSeqByKey.keys.filterTo(this) { it.first == cleanId && it.second !in validNames }
+                            }
+                            for (key in staleQuotaKeys) {
+                                quotaJobByKey.remove(key)?.cancel()
+                                quotaSeqByKey[key] = (quotaSeqByKey[key] ?: 0L) + 1L
+                            }
+                            updateMachineLocked(cleanId) {
+                                it.copy(
+                                    launchers = list,
+                                    launchersLoaded = true,
+                                    launchersLoading = false,
+                                    launchersError = null,
+                                    launchersFailed = false,
+                                    quotaByLauncher = it.quotaByLauncher.filterKeys { name -> name in validNames },
+                                )
+                            }
+                        }.onFailure { failure ->
+                            val (_, detail) = SpatialMachineManagementModel.classifyFailure(failure)
+                            updateMachineLocked(cleanId) {
+                                it.copy(
+                                    launchersLoading = false,
+                                    launchersError = detail,
+                                    launchersFailed = true,
+                                )
+                            }
                         }
-                    }.onFailure { failure ->
-                        val (_, detail) = SpatialMachineManagementModel.classifyFailure(failure)
-                        updateMachineLocked(cleanId) {
-                            it.copy(
-                                launchersLoading = false,
-                                launchersError = detail ?: "failed",
-                            )
+                    }
+                } finally {
+                    synchronized(hubStorageLock) {
+                        if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && launchersSeqByMachine[cleanId] == seq) {
+                            launchersJobByMachine.remove(cleanId)
+                            if (state.value.machineManagement.byMachine[cleanId]?.launchersLoading == true) {
+                                updateExistingMachineLocked(cleanId) { it.copy(launchersLoading = false) }
+                            }
                         }
                     }
                 }
-            } finally {
-                synchronized(hubStorageLock) {
-                    if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && launchersSeqByMachine[cleanId] == seq) {
-                        launchersJobByMachine.remove(cleanId)
-                        if (state.value.machineManagement.forMachine(cleanId).launchersLoading) {
-                            updateMachineLocked(cleanId) { it.copy(launchersLoading = false) }
-                        }
-                    }
-                }
             }
+            launchersJobByMachine[cleanId] = created
+            created
         }
-        synchronized(hubStorageLock) {
-            if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && launchersSeqByMachine[cleanId] == seq && !job.isCompleted) {
-                launchersJobByMachine[cleanId] = job
-            }
-        }
+        jobToStart.start()
     }
 
     fun loadLauncherQuota(
@@ -554,19 +640,16 @@ internal class SpatialMachineManagementCoordinator(
         val cleanName = launcherName.trim()
         if (cleanId.isEmpty() || cleanName.isEmpty()) return
         val key = cleanId to cleanName
-        val hubGen: Long
-        val conn: OkHttpHubConnection?
-        val wire: SpatialMachineManagementWire
-        val scope: CoroutineScope
-        val seq: Long
-        synchronized(hubStorageLock) {
-            hubGen = currentGenLocked()
+        val jobToStart: Job = synchronized(hubStorageLock) {
+            val hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             if (state.value.deduplicatedMachines.none { it.id == cleanId }) return
-            val existing = state.value.machineManagement.forMachine(cleanId).quotaByLauncher[cleanName]
+            val detail = state.value.machineManagement.forMachine(cleanId)
+            if (detail.launchersLoaded && detail.launchers.none { it.name == cleanName }) return
+            val existing = detail.quotaByLauncher[cleanName]
             if (!forceRefresh && existing?.loading == true) return
             if (isDemoLocked()) {
-                val answer = SpatialMachineManagementModel.demoLauncherQuota(cleanId, cleanName)
+                val answer = SpatialMachineManagementModel.demoLauncherQuota(cleanId, cleanName, demoStringsProvider())
                 updateMachineLocked(cleanId) { cur ->
                     cur.copy(
                         quotaByLauncher = cur.quotaByLauncher + (
@@ -574,80 +657,100 @@ internal class SpatialMachineManagementCoordinator(
                                 loading = false,
                                 answer = answer,
                                 error = null,
+                                failed = false,
                             )
                             ),
                     )
                 }
                 return
             }
-            conn = activeLiveConnectionLocked()
-            wire = activeWireLocked() ?: return
-            scope = activeScopeLocked() ?: defaultScope
+            val conn = activeLiveConnectionLocked()
+            val wire = activeWireLocked() ?: return
+            val scope = activeScopeLocked() ?: defaultScope
             quotaJobByKey.remove(key)?.cancel()
-            seq = (quotaSeqByKey[key] ?: 0L) + 1L
+            val seq = (quotaSeqByKey[key] ?: 0L) + 1L
             quotaSeqByKey[key] = seq
             updateMachineLocked(cleanId) { cur ->
                 val prev = cur.quotaByLauncher[cleanName] ?: SpatialLauncherQuotaState()
                 cur.copy(
-                    quotaByLauncher = cur.quotaByLauncher + (cleanName to prev.copy(loading = true, error = null)),
+                    quotaByLauncher = cur.quotaByLauncher + (cleanName to prev.copy(loading = true, error = null, failed = false)),
                 )
             }
-        }
-        val job = scope.launchTracked {
-            try {
-                val res = runCatching { wire.launcherQuota(cleanId, cleanName, refresh = forceRefresh) }
-                val err = res.exceptionOrNull()
-                if (err is CancellationException) throw err
-                synchronized(hubStorageLock) {
-                    if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== conn || quotaSeqByKey[key] != seq) {
-                        return@launchTracked
+            val created = scope.createLazyTrackedJob {
+                try {
+                    val stillValid = synchronized(hubStorageLock) {
+                        isLiveAuthorityValidLocked(hubGen, conn) &&
+                            quotaSeqByKey[key] == seq &&
+                            state.value.deduplicatedMachines.any { it.id == cleanId } &&
+                            state.value.machineManagement.forMachine(cleanId).let { d ->
+                                !d.launchersLoaded || d.launchers.any { it.name == cleanName }
+                            }
                     }
-                    res.onSuccess { answer ->
-                        updateMachineLocked(cleanId) { cur ->
-                            cur.copy(
-                                quotaByLauncher = cur.quotaByLauncher + (
-                                    cleanName to SpatialLauncherQuotaState(
-                                        loading = false,
-                                        answer = answer,
-                                        error = SpatialMachineManagementModel.redactErrorText(answer.error),
-                                    )
-                                    ),
-                            )
+                    if (!stillValid) return@createLazyTrackedJob
+                    val res = runCatching { wire.launcherQuota(cleanId, cleanName, refresh = forceRefresh) }
+                    val err = res.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    synchronized(hubStorageLock) {
+                        if (!isLiveAuthorityValidLocked(hubGen, conn) ||
+                            quotaSeqByKey[key] != seq ||
+                            state.value.deduplicatedMachines.none { it.id == cleanId }
+                        ) {
+                            return@createLazyTrackedJob
                         }
-                    }.onFailure { failure ->
-                        val (_, detail) = SpatialMachineManagementModel.classifyFailure(failure, treat404AsNotFound = false)
-                        updateMachineLocked(cleanId) { cur ->
-                            val prev = cur.quotaByLauncher[cleanName] ?: SpatialLauncherQuotaState()
-                            cur.copy(
-                                quotaByLauncher = cur.quotaByLauncher + (
-                                    cleanName to prev.copy(
-                                        loading = false,
-                                        error = detail ?: "failed",
-                                    )
-                                    ),
-                            )
+                        val currentDetail = state.value.machineManagement.forMachine(cleanId)
+                        if (currentDetail.launchersLoaded && currentDetail.launchers.none { it.name == cleanName }) {
+                            return@createLazyTrackedJob
                         }
-                    }
-                }
-            } finally {
-                synchronized(hubStorageLock) {
-                    if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && quotaSeqByKey[key] == seq) {
-                        quotaJobByKey.remove(key)
-                        val q = state.value.machineManagement.forMachine(cleanId).quotaByLauncher[cleanName]
-                        if (q?.loading == true) {
+                        res.onSuccess { answer ->
+                            val answerErr = SpatialMachineManagementModel.redactErrorText(answer.error)
                             updateMachineLocked(cleanId) { cur ->
-                                cur.copy(quotaByLauncher = cur.quotaByLauncher + (cleanName to q.copy(loading = false)))
+                                cur.copy(
+                                    quotaByLauncher = cur.quotaByLauncher + (
+                                        cleanName to SpatialLauncherQuotaState(
+                                            loading = false,
+                                            answer = answer,
+                                            error = answerErr,
+                                            failed = answer.quota == null && !answer.unsupported && !answerErr.isNullOrBlank(),
+                                        )
+                                        ),
+                                )
+                            }
+                        }.onFailure { failure ->
+                            val (_, detailErr) = SpatialMachineManagementModel.classifyFailure(failure, treat404AsNotFound = false)
+                            updateMachineLocked(cleanId) { cur ->
+                                val prev = cur.quotaByLauncher[cleanName] ?: SpatialLauncherQuotaState()
+                                cur.copy(
+                                    quotaByLauncher = cur.quotaByLauncher + (
+                                        cleanName to prev.copy(
+                                            loading = false,
+                                            error = detailErr,
+                                            failed = true,
+                                        )
+                                        ),
+                                )
+                            }
+                        }
+                    }
+                } finally {
+                    synchronized(hubStorageLock) {
+                        if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && quotaSeqByKey[key] == seq) {
+                            quotaJobByKey.remove(key)
+                            val row = state.value.machineManagement.byMachine[cleanId]
+                            val q = row?.quotaByLauncher?.get(cleanName)
+                            if (q?.loading == true) {
+                                updateExistingMachineLocked(cleanId) { cur ->
+                                    val latest = cur.quotaByLauncher[cleanName] ?: return@updateExistingMachineLocked cur
+                                    cur.copy(quotaByLauncher = cur.quotaByLauncher + (cleanName to latest.copy(loading = false)))
+                                }
                             }
                         }
                     }
                 }
             }
+            quotaJobByKey[key] = created
+            created
         }
-        synchronized(hubStorageLock) {
-            if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && quotaSeqByKey[key] == seq && !job.isCompleted) {
-                quotaJobByKey[key] = job
-            }
-        }
+        jobToStart.start()
     }
 
     // ---- Hub-wide Gateway Quotas ----
@@ -658,6 +761,7 @@ internal class SpatialMachineManagementCoordinator(
         synchronized(hubStorageLock) {
             val hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
+            if (isRevokedOrUnpairedLiveLocked()) return
             loadHubGen = hubGen
             val cur = state.value.machineManagement.gatewayQuotas
             val nextExpanded = !cur.expanded
@@ -679,18 +783,16 @@ internal class SpatialMachineManagementCoordinator(
         forceRefresh: Boolean = true,
         expectedHubGen: Long? = null,
     ) {
-        val hubGen: Long
-        val conn: OkHttpHubConnection?
-        val wire: SpatialMachineManagementWire
-        val scope: CoroutineScope
-        val seq: Long
-        synchronized(hubStorageLock) {
-            hubGen = currentGenLocked()
+        val jobToStart: Job = synchronized(hubStorageLock) {
+            val hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             val cur = state.value.machineManagement.gatewayQuotas
             if (!forceRefresh && (cur.loading || cur.loaded)) return
             if (isDemoLocked()) {
-                val demoGateways = SpatialMachineManagementModel.demoGatewayQuotas(state.value.deduplicatedMachines)
+                val demoGateways = SpatialMachineManagementModel.demoGatewayQuotas(
+                    state.value.deduplicatedMachines,
+                    demoStringsProvider(),
+                )
                 state.update {
                     it.copy(
                         machineManagement = it.machineManagement.copy(
@@ -700,17 +802,18 @@ internal class SpatialMachineManagementCoordinator(
                                 unsupported = false,
                                 gateways = demoGateways,
                                 error = null,
+                                failed = false,
                             ),
                         ),
                     )
                 }
                 return
             }
-            conn = activeLiveConnectionLocked()
-            wire = activeWireLocked() ?: return
-            scope = activeScopeLocked() ?: defaultScope
+            val conn = activeLiveConnectionLocked()
+            val wire = activeWireLocked() ?: return
+            val scope = activeScopeLocked() ?: defaultScope
             gatewayQuotasJob?.cancel(); gatewayQuotasJob = null
-            seq = ++gatewayQuotasSeq
+            val seq = ++gatewayQuotasSeq
             state.update {
                 it.copy(
                     machineManagement = it.machineManagement.copy(
@@ -718,72 +821,77 @@ internal class SpatialMachineManagementCoordinator(
                             loading = true,
                             unsupported = false,
                             error = null,
+                            failed = false,
                         ),
                     ),
                 )
             }
-        }
-        val job = scope.launchTracked {
-            try {
-                val res = runCatching { wire.gatewayQuotas() }
-                val err = res.exceptionOrNull()
-                if (err is CancellationException) throw err
-                synchronized(hubStorageLock) {
-                    if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== conn || gatewayQuotasSeq != seq) {
-                        return@launchTracked
+            val created = scope.createLazyTrackedJob {
+                try {
+                    val stillValid = synchronized(hubStorageLock) {
+                        isLiveAuthorityValidLocked(hubGen, conn) && gatewayQuotasSeq == seq
                     }
-                    res.onSuccess { answers ->
-                        state.update {
-                            it.copy(
-                                machineManagement = it.machineManagement.copy(
-                                    gatewayQuotas = it.machineManagement.gatewayQuotas.copy(
-                                        loading = false,
-                                        loaded = true,
-                                        unsupported = false,
-                                        gateways = answers,
-                                        error = null,
-                                    ),
-                                ),
-                            )
+                    if (!stillValid) return@createLazyTrackedJob
+                    val res = runCatching { wire.gatewayQuotas() }
+                    val err = res.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    synchronized(hubStorageLock) {
+                        if (!isLiveAuthorityValidLocked(hubGen, conn) || gatewayQuotasSeq != seq) {
+                            return@createLazyTrackedJob
                         }
-                    }.onFailure { failure ->
-                        val unsupported = SpatialMachineManagementModel.isUnsupportedRoute(failure)
-                        val (_, detail) = SpatialMachineManagementModel.classifyFailure(failure, treat404AsNotFound = false)
-                        state.update {
-                            it.copy(
-                                machineManagement = it.machineManagement.copy(
-                                    gatewayQuotas = it.machineManagement.gatewayQuotas.copy(
-                                        loading = false,
-                                        unsupported = unsupported,
-                                        error = if (unsupported) null else detail ?: "failed",
-                                    ),
-                                ),
-                            )
-                        }
-                    }
-                }
-            } finally {
-                synchronized(hubStorageLock) {
-                    if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && gatewayQuotasSeq == seq) {
-                        gatewayQuotasJob = null
-                        if (state.value.machineManagement.gatewayQuotas.loading) {
+                        res.onSuccess { answers ->
                             state.update {
                                 it.copy(
                                     machineManagement = it.machineManagement.copy(
-                                        gatewayQuotas = it.machineManagement.gatewayQuotas.copy(loading = false),
+                                        gatewayQuotas = it.machineManagement.gatewayQuotas.copy(
+                                            loading = false,
+                                            loaded = true,
+                                            unsupported = false,
+                                            gateways = answers,
+                                            error = null,
+                                            failed = false,
+                                        ),
+                                    ),
+                                )
+                            }
+                        }.onFailure { failure ->
+                            val unsupported = SpatialMachineManagementModel.isUnsupportedRoute(failure)
+                            val (_, detail) = SpatialMachineManagementModel.classifyFailure(failure, treat404AsNotFound = false)
+                            state.update {
+                                it.copy(
+                                    machineManagement = it.machineManagement.copy(
+                                        gatewayQuotas = it.machineManagement.gatewayQuotas.copy(
+                                            loading = false,
+                                            unsupported = unsupported,
+                                            error = if (unsupported) null else detail,
+                                            failed = !unsupported,
+                                        ),
                                     ),
                                 )
                             }
                         }
                     }
+                } finally {
+                    synchronized(hubStorageLock) {
+                        if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && gatewayQuotasSeq == seq) {
+                            gatewayQuotasJob = null
+                            if (state.value.machineManagement.gatewayQuotas.loading) {
+                                state.update {
+                                    it.copy(
+                                        machineManagement = it.machineManagement.copy(
+                                            gatewayQuotas = it.machineManagement.gatewayQuotas.copy(loading = false),
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
+            gatewayQuotasJob = created
+            created
         }
-        synchronized(hubStorageLock) {
-            if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && gatewayQuotasSeq == seq && !job.isCompleted) {
-                gatewayQuotasJob = job
-            }
-        }
+        jobToStart.start()
     }
 
     // ---- Lifecycle Actions: Reconnect, Deploy, Rename, 2-Step Remove ----
@@ -794,13 +902,8 @@ internal class SpatialMachineManagementCoordinator(
     ) {
         val cleanId = machineId.trim()
         if (cleanId.isEmpty()) return
-        val hubGen: Long
-        val conn: OkHttpHubConnection?
-        val wire: SpatialMachineManagementWire
-        val scope: CoroutineScope
-        val seq: Long
-        synchronized(hubStorageLock) {
-            hubGen = currentGenLocked()
+        val jobToStart: Job = synchronized(hubStorageLock) {
+            val hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             if (state.value.deduplicatedMachines.none { it.id == cleanId }) return
             val cur = state.value.machineManagement.forMachine(cleanId)
@@ -820,63 +923,71 @@ internal class SpatialMachineManagementCoordinator(
                 }
                 return
             }
-            conn = activeLiveConnectionLocked()
-            wire = activeWireLocked() ?: return
-            scope = activeScopeLocked() ?: defaultScope
+            val conn = activeLiveConnectionLocked()
+            val wire = activeWireLocked() ?: return
+            val scope = activeScopeLocked() ?: defaultScope
             reconnectJobByMachine.remove(cleanId)?.cancel()
-            seq = (reconnectSeqByMachine[cleanId] ?: 0L) + 1L
+            val seq = (reconnectSeqByMachine[cleanId] ?: 0L) + 1L
             reconnectSeqByMachine[cleanId] = seq
             updateMachineLocked(cleanId) {
                 it.copy(reconnecting = true, feedback = null)
             }
-        }
-        val job = scope.launchTracked {
-            var succeeded = false
-            try {
-                val res = runCatching { wire.reconnect(cleanId) }
-                val err = res.exceptionOrNull()
-                if (err is CancellationException) throw err
-                synchronized(hubStorageLock) {
-                    if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== conn || reconnectSeqByMachine[cleanId] != seq) {
-                        return@launchTracked
+            val created = scope.createLazyTrackedJob {
+                var succeeded = false
+                try {
+                    val stillValid = synchronized(hubStorageLock) {
+                        isLiveAuthorityValidLocked(hubGen, conn) &&
+                            reconnectSeqByMachine[cleanId] == seq &&
+                            state.value.deduplicatedMachines.any { it.id == cleanId } &&
+                            !state.value.machineManagement.forMachine(cleanId).removing
                     }
-                    res.onSuccess {
-                        succeeded = true
-                        updateMachineLocked(cleanId) {
-                            it.copy(
-                                reconnecting = false,
-                                feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.Reconnecting),
-                            )
+                    if (!stillValid) return@createLazyTrackedJob
+                    val res = runCatching { wire.reconnect(cleanId) }
+                    val err = res.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    synchronized(hubStorageLock) {
+                        if (!isLiveAuthorityValidLocked(hubGen, conn) ||
+                            reconnectSeqByMachine[cleanId] != seq ||
+                            state.value.deduplicatedMachines.none { it.id == cleanId }
+                        ) {
+                            return@createLazyTrackedJob
                         }
-                    }.onFailure { failure ->
-                        val (kind, detail) = SpatialMachineManagementModel.classifyFailure(failure)
-                        updateMachineLocked(cleanId) {
-                            it.copy(
-                                reconnecting = false,
-                                feedback = SpatialMachineFeedback(errorKind = kind, detail = detail),
-                            )
+                        res.onSuccess {
+                            succeeded = true
+                            updateMachineLocked(cleanId) {
+                                it.copy(
+                                    reconnecting = false,
+                                    feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.Reconnecting),
+                                )
+                            }
+                        }.onFailure { failure ->
+                            val (kind, detail) = SpatialMachineManagementModel.classifyFailure(failure)
+                            updateMachineLocked(cleanId) {
+                                it.copy(
+                                    reconnecting = false,
+                                    feedback = SpatialMachineFeedback(errorKind = kind, detail = detail),
+                                )
+                            }
                         }
                     }
-                }
-                if (succeeded) {
-                    onMachinesChanged(hubGen)
-                }
-            } finally {
-                synchronized(hubStorageLock) {
-                    if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && reconnectSeqByMachine[cleanId] == seq) {
-                        reconnectJobByMachine.remove(cleanId)
-                        if (state.value.machineManagement.forMachine(cleanId).reconnecting) {
-                            updateMachineLocked(cleanId) { it.copy(reconnecting = false) }
+                    if (succeeded) {
+                        onMachinesChanged(hubGen)
+                    }
+                } finally {
+                    synchronized(hubStorageLock) {
+                        if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && reconnectSeqByMachine[cleanId] == seq) {
+                            reconnectJobByMachine.remove(cleanId)
+                            if (state.value.machineManagement.byMachine[cleanId]?.reconnecting == true) {
+                                updateExistingMachineLocked(cleanId) { it.copy(reconnecting = false) }
+                            }
                         }
                     }
                 }
             }
+            reconnectJobByMachine[cleanId] = created
+            created
         }
-        synchronized(hubStorageLock) {
-            if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && reconnectSeqByMachine[cleanId] == seq && !job.isCompleted) {
-                reconnectJobByMachine[cleanId] = job
-            }
-        }
+        jobToStart.start()
     }
 
     fun deployMachine(
@@ -885,13 +996,8 @@ internal class SpatialMachineManagementCoordinator(
     ) {
         val cleanId = machineId.trim()
         if (cleanId.isEmpty()) return
-        val hubGen: Long
-        val conn: OkHttpHubConnection?
-        val wire: SpatialMachineManagementWire
-        val scope: CoroutineScope
-        val seq: Long
-        synchronized(hubStorageLock) {
-            hubGen = currentGenLocked()
+        val jobToStart: Job = synchronized(hubStorageLock) {
+            val hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             val machine = state.value.deduplicatedMachines.firstOrNull { it.id == cleanId } ?: return
             val cur = state.value.machineManagement.forMachine(cleanId)
@@ -905,63 +1011,74 @@ internal class SpatialMachineManagementCoordinator(
                 }
                 return
             }
-            conn = activeLiveConnectionLocked()
-            wire = activeWireLocked() ?: return
-            scope = activeScopeLocked() ?: defaultScope
+            val conn = activeLiveConnectionLocked()
+            val wire = activeWireLocked() ?: return
+            val scope = activeScopeLocked() ?: defaultScope
             deployJobByMachine.remove(cleanId)?.cancel()
-            seq = (deploySeqByMachine[cleanId] ?: 0L) + 1L
+            val seq = (deploySeqByMachine[cleanId] ?: 0L) + 1L
             deploySeqByMachine[cleanId] = seq
             updateMachineLocked(cleanId) {
                 it.copy(deploying = true, feedback = null)
             }
-        }
-        val job = scope.launchTracked {
-            var succeeded = false
-            try {
-                val res = runCatching { wire.deploy(cleanId) }
-                val err = res.exceptionOrNull()
-                if (err is CancellationException) throw err
-                synchronized(hubStorageLock) {
-                    if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== conn || deploySeqByMachine[cleanId] != seq) {
-                        return@launchTracked
+            val created = scope.createLazyTrackedJob {
+                var succeeded = false
+                try {
+                    val stillValid = synchronized(hubStorageLock) {
+                        val latestMachine = state.value.deduplicatedMachines.firstOrNull { it.id == cleanId }
+                        isLiveAuthorityValidLocked(hubGen, conn) &&
+                            deploySeqByMachine[cleanId] == seq &&
+                            latestMachine != null &&
+                            !latestMachine.deploying &&
+                            latestMachine.canDeploy != false &&
+                            !state.value.machineManagement.forMachine(cleanId).removing
                     }
-                    res.onSuccess {
-                        succeeded = true
-                        updateMachineLocked(cleanId) {
-                            it.copy(
-                                deploying = false,
-                                feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.DeployStarted),
-                            )
+                    if (!stillValid) return@createLazyTrackedJob
+                    val res = runCatching { wire.deploy(cleanId) }
+                    val err = res.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    synchronized(hubStorageLock) {
+                        if (!isLiveAuthorityValidLocked(hubGen, conn) ||
+                            deploySeqByMachine[cleanId] != seq ||
+                            state.value.deduplicatedMachines.none { it.id == cleanId }
+                        ) {
+                            return@createLazyTrackedJob
                         }
-                    }.onFailure { failure ->
-                        val (kind, detail) = SpatialMachineManagementModel.classifyFailure(failure)
-                        updateMachineLocked(cleanId) {
-                            it.copy(
-                                deploying = false,
-                                feedback = SpatialMachineFeedback(errorKind = kind, detail = detail),
-                            )
+                        res.onSuccess {
+                            succeeded = true
+                            updateMachineLocked(cleanId) {
+                                it.copy(
+                                    deploying = false,
+                                    feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.DeployStarted),
+                                )
+                            }
+                        }.onFailure { failure ->
+                            val (kind, detail) = SpatialMachineManagementModel.classifyFailure(failure)
+                            updateMachineLocked(cleanId) {
+                                it.copy(
+                                    deploying = false,
+                                    feedback = SpatialMachineFeedback(errorKind = kind, detail = detail),
+                                )
+                            }
                         }
                     }
-                }
-                if (succeeded) {
-                    onMachinesChanged(hubGen)
-                }
-            } finally {
-                synchronized(hubStorageLock) {
-                    if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && deploySeqByMachine[cleanId] == seq) {
-                        deployJobByMachine.remove(cleanId)
-                        if (state.value.machineManagement.forMachine(cleanId).deploying) {
-                            updateMachineLocked(cleanId) { it.copy(deploying = false) }
+                    if (succeeded) {
+                        onMachinesChanged(hubGen)
+                    }
+                } finally {
+                    synchronized(hubStorageLock) {
+                        if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && deploySeqByMachine[cleanId] == seq) {
+                            deployJobByMachine.remove(cleanId)
+                            if (state.value.machineManagement.byMachine[cleanId]?.deploying == true) {
+                                updateExistingMachineLocked(cleanId) { it.copy(deploying = false) }
+                            }
                         }
                     }
                 }
             }
+            deployJobByMachine[cleanId] = created
+            created
         }
-        synchronized(hubStorageLock) {
-            if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && deploySeqByMachine[cleanId] == seq && !job.isCompleted) {
-                deployJobByMachine[cleanId] = job
-            }
-        }
+        jobToStart.start()
     }
 
     fun openRename(
@@ -973,6 +1090,7 @@ internal class SpatialMachineManagementCoordinator(
         synchronized(hubStorageLock) {
             val hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
+            if (isRevokedOrUnpairedLiveLocked()) return
             if (!SpatialMachineManagementModel.canRename(isDemoLocked(), state.value.hubFeatures)) return
             val machine = state.value.deduplicatedMachines.firstOrNull { it.id == cleanId } ?: return
             if (state.value.machineManagement.renameDraft?.saving == true) return
@@ -1006,6 +1124,7 @@ internal class SpatialMachineManagementCoordinator(
         synchronized(hubStorageLock) {
             val hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
+            if (isRevokedOrUnpairedLiveLocked()) return
             val cur = state.value.machineManagement.renameDraft ?: return
             if (cur.machineId != machineId || cur.saving) return
             state.update { current ->
@@ -1042,17 +1161,11 @@ internal class SpatialMachineManagementCoordinator(
     ) {
         val cleanId = machineId.trim()
         if (cleanId.isEmpty()) return
-        val hubGen: Long
-        val conn: OkHttpHubConnection?
-        val wire: SpatialMachineManagementWire
-        val scope: CoroutineScope
-        val seq: Long
-        val normalizedName: String
-        val startMachinesEventSeq: Long
-        synchronized(hubStorageLock) {
-            hubGen = currentGenLocked()
+        val jobToStart: Job = synchronized(hubStorageLock) {
+            val hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             val isDemo = isDemoLocked()
+            if (!isDemo && isRevokedOrUnpairedLiveLocked()) return
             if (!SpatialMachineManagementModel.canRename(isDemo, state.value.hubFeatures)) return
             val curDraft = state.value.machineManagement.renameDraft
             if (curDraft == null || curDraft.machineId != cleanId || curDraft.saving) return
@@ -1074,8 +1187,9 @@ internal class SpatialMachineManagementCoordinator(
                 }
                 return
             }
-            normalizedName = validated.normalizedName
+            val normalizedName = validated.normalizedName
             if (isDemo) {
+                advanceMachinesRosterAuthoritySeqLocked()
                 state.update { current ->
                     val mm = current.machineManagement
                     val prev = mm.byMachine[cleanId] ?: SpatialMachineDetailManagementState()
@@ -1096,12 +1210,12 @@ internal class SpatialMachineManagementCoordinator(
                 }
                 return
             }
-            conn = activeLiveConnectionLocked()
-            wire = activeWireLocked() ?: return
-            scope = activeScopeLocked() ?: defaultScope
-            startMachinesEventSeq = currentMachinesEventSeqLocked()
+            val conn = activeLiveConnectionLocked()
+            val wire = activeWireLocked() ?: return
+            val scope = activeScopeLocked() ?: defaultScope
+            val startRosterAuthoritySeq = currentMachinesRosterAuthoritySeqLocked()
             renameJob?.cancel(); renameJob = null
-            seq = ++renameSeq
+            val seq = ++renameSeq
             state.update { current ->
                 current.copy(
                     machineManagement = current.machineManagement.copy(
@@ -1114,84 +1228,99 @@ internal class SpatialMachineManagementCoordinator(
                     ),
                 )
             }
-        }
-        val job = scope.launchTracked {
-            var succeeded = false
-            try {
-                val res = runCatching { wire.rename(cleanId, normalizedName) }
-                val err = res.exceptionOrNull()
-                if (err is CancellationException) throw err
-                synchronized(hubStorageLock) {
-                    if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== conn || renameSeq != seq) {
-                        return@launchTracked
+            val created = scope.createLazyTrackedJob {
+                var succeeded = false
+                try {
+                    val stillValid = synchronized(hubStorageLock) {
+                        val draft = state.value.machineManagement.renameDraft
+                        isLiveAuthorityValidLocked(hubGen, conn) &&
+                            renameSeq == seq &&
+                            draft != null &&
+                            draft.machineId == cleanId &&
+                            draft.saving &&
+                            !state.value.machineManagement.forMachine(cleanId).removing &&
+                            state.value.deduplicatedMachines.any { it.id == cleanId }
                     }
-                    res.onSuccess { serverName ->
-                        succeeded = true
-                        val canOptimisticallyApply = currentMachinesEventSeqLocked() == startMachinesEventSeq
-                        state.update { current ->
-                            val mm = current.machineManagement
-                            val prev = mm.byMachine[cleanId] ?: SpatialMachineDetailManagementState()
-                            val base = if (canOptimisticallyApply) {
-                                val nextMachines = current.machines.map { row ->
-                                    if (row.id == cleanId) row.copy(name = serverName) else row
-                                }
-                                onReconcileMachinesLocked(current, nextMachines)
-                            } else {
-                                current
+                    if (!stillValid) return@createLazyTrackedJob
+                    val res = runCatching { wire.rename(cleanId, normalizedName) }
+                    val err = res.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    synchronized(hubStorageLock) {
+                        if (!isLiveAuthorityValidLocked(hubGen, conn) ||
+                            renameSeq != seq ||
+                            state.value.deduplicatedMachines.none { it.id == cleanId }
+                        ) {
+                            return@createLazyTrackedJob
+                        }
+                        res.onSuccess { serverName ->
+                            succeeded = true
+                            val canOptimisticallyApply = currentMachinesRosterAuthoritySeqLocked() == startRosterAuthoritySeq
+                            if (canOptimisticallyApply) {
+                                advanceMachinesRosterAuthoritySeqLocked()
                             }
-                            base.copy(
-                                machineManagement = mm.copy(
-                                    renameDraft = null,
-                                    byMachine = mm.byMachine + (
-                                        cleanId to prev.copy(
-                                            feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.Renamed),
-                                        )
-                                        ),
-                                ),
-                            )
-                        }
-                    }.onFailure { failure ->
-                        val (kind, detail) = SpatialMachineManagementModel.classifyFailure(failure)
-                        state.update { current ->
-                            val curDraft = current.machineManagement.renameDraft
-                            current.copy(
-                                machineManagement = current.machineManagement.copy(
-                                    renameDraft = curDraft?.takeIf { it.machineId == cleanId }?.copy(
-                                        saving = false,
-                                        errorKind = kind,
-                                        errorDetail = detail,
-                                    ),
-                                ),
-                            )
-                        }
-                    }
-                }
-                if (succeeded) {
-                    onMachinesChanged(hubGen)
-                }
-            } finally {
-                synchronized(hubStorageLock) {
-                    if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && renameSeq == seq) {
-                        renameJob = null
-                        val curDraft = state.value.machineManagement.renameDraft
-                        if (curDraft?.machineId == cleanId && curDraft.saving) {
                             state.update { current ->
+                                val mm = current.machineManagement
+                                val prev = mm.byMachine[cleanId] ?: SpatialMachineDetailManagementState()
+                                val base = if (canOptimisticallyApply) {
+                                    val nextMachines = current.machines.map { row ->
+                                        if (row.id == cleanId) row.copy(name = serverName) else row
+                                    }
+                                    onReconcileMachinesLocked(current, nextMachines)
+                                } else {
+                                    current
+                                }
+                                base.copy(
+                                    machineManagement = mm.copy(
+                                        renameDraft = null,
+                                        byMachine = mm.byMachine + (
+                                            cleanId to prev.copy(
+                                                feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.Renamed),
+                                            )
+                                            ),
+                                    ),
+                                )
+                            }
+                        }.onFailure { failure ->
+                            val (kind, detail) = SpatialMachineManagementModel.classifyFailure(failure)
+                            state.update { current ->
+                                val draft = current.machineManagement.renameDraft
                                 current.copy(
                                     machineManagement = current.machineManagement.copy(
-                                        renameDraft = curDraft.copy(saving = false),
+                                        renameDraft = draft?.takeIf { it.machineId == cleanId }?.copy(
+                                            saving = false,
+                                            errorKind = kind,
+                                            errorDetail = detail,
+                                        ),
                                     ),
                                 )
                             }
                         }
                     }
+                    if (succeeded) {
+                        onMachinesChanged(hubGen)
+                    }
+                } finally {
+                    synchronized(hubStorageLock) {
+                        if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && renameSeq == seq) {
+                            renameJob = null
+                            val draft = state.value.machineManagement.renameDraft
+                            if (draft?.machineId == cleanId && draft.saving) {
+                                state.update { current ->
+                                    current.copy(
+                                        machineManagement = current.machineManagement.copy(
+                                            renameDraft = draft.copy(saving = false),
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
+            renameJob = created
+            created
         }
-        synchronized(hubStorageLock) {
-            if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && renameSeq == seq && !job.isCompleted) {
-                renameJob = job
-            }
-        }
+        jobToStart.start()
     }
 
     fun openRemoveConfirm(
@@ -1203,6 +1332,7 @@ internal class SpatialMachineManagementCoordinator(
         synchronized(hubStorageLock) {
             val hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
+            if (isRevokedOrUnpairedLiveLocked()) return
             if (!SpatialMachineManagementModel.canRemove(isDemoLocked(), state.value.hubFeatures)) return
             val machine = state.value.deduplicatedMachines.firstOrNull { it.id == cleanId } ?: return
             if (state.value.machineManagement.removePrompt?.removing == true) return
@@ -1249,16 +1379,11 @@ internal class SpatialMachineManagementCoordinator(
     ) {
         val cleanId = machineId.trim()
         if (cleanId.isEmpty()) return
-        val hubGen: Long
-        val conn: OkHttpHubConnection?
-        val wire: SpatialMachineManagementWire
-        val scope: CoroutineScope
-        val seq: Long
-        val startMachinesEventSeq: Long
-        synchronized(hubStorageLock) {
-            hubGen = currentGenLocked()
+        val jobToStart: Job = synchronized(hubStorageLock) {
+            val hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             val isDemo = isDemoLocked()
+            if (!isDemo && isRevokedOrUnpairedLiveLocked()) return
             if (!SpatialMachineManagementModel.canRemove(isDemo, state.value.hubFeatures)) return
             val prompt = state.value.machineManagement.removePrompt
             if (prompt == null || prompt.machineId != cleanId || prompt.confirmToken != expectedConfirmToken || prompt.removing) {
@@ -1274,12 +1399,12 @@ internal class SpatialMachineManagementCoordinator(
                 applyRemoveSuccessLocked(cleanId, restartRequired = restartRequired, canEvictMachine = true)
                 return
             }
-            conn = activeLiveConnectionLocked()
-            wire = activeWireLocked() ?: return
-            scope = activeScopeLocked() ?: defaultScope
-            startMachinesEventSeq = currentMachinesEventSeqLocked()
+            val conn = activeLiveConnectionLocked()
+            val wire = activeWireLocked() ?: return
+            val scope = activeScopeLocked() ?: defaultScope
+            val startRosterAuthoritySeq = currentMachinesRosterAuthoritySeqLocked()
             removeJob?.cancel(); removeJob = null
-            seq = ++removeSeq
+            val seq = ++removeSeq
             state.update { current ->
                 val mm = current.machineManagement
                 val prev = mm.byMachine[cleanId] ?: SpatialMachineDetailManagementState()
@@ -1290,79 +1415,91 @@ internal class SpatialMachineManagementCoordinator(
                     ),
                 )
             }
-        }
-        val job = scope.launchTracked {
-            var succeeded = false
-            try {
-                val res = runCatching { wire.remove(cleanId) }
-                val err = res.exceptionOrNull()
-                if (err is CancellationException) throw err
-                synchronized(hubStorageLock) {
-                    if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== conn || removeSeq != seq) {
-                        return@launchTracked
+            val created = scope.createLazyTrackedJob {
+                var succeeded = false
+                try {
+                    val stillValid = synchronized(hubStorageLock) {
+                        val activePrompt = state.value.machineManagement.removePrompt
+                        isLiveAuthorityValidLocked(hubGen, conn) &&
+                            removeSeq == seq &&
+                            activePrompt != null &&
+                            activePrompt.machineId == cleanId &&
+                            activePrompt.confirmToken == expectedConfirmToken &&
+                            activePrompt.removing &&
+                            state.value.deduplicatedMachines.any { it.id == cleanId }
                     }
-                    res.onSuccess { removeResult ->
-                        succeeded = true
-                        val canEvict = currentMachinesEventSeqLocked() == startMachinesEventSeq
-                        applyRemoveSuccessLocked(
-                            machineId = cleanId,
-                            restartRequired = removeResult.restartRequired,
-                            canEvictMachine = canEvict,
-                        )
-                    }.onFailure { failure ->
-                        val (kind, detail) = SpatialMachineManagementModel.classifyFailure(failure)
-                        state.update { current ->
-                            val mm = current.machineManagement
-                            val prev = mm.byMachine[cleanId] ?: SpatialMachineDetailManagementState()
-                            current.copy(
-                                machineManagement = mm.copy(
-                                    removePrompt = mm.removePrompt?.takeIf { it.machineId == cleanId }?.copy(
-                                        removing = false,
-                                        errorKind = kind,
-                                        errorDetail = detail,
-                                    ),
-                                    byMachine = mm.byMachine + (cleanId to prev.copy(removing = false)),
-                                ),
-                            )
+                    if (!stillValid) return@createLazyTrackedJob
+                    val res = runCatching { wire.remove(cleanId) }
+                    val err = res.exceptionOrNull()
+                    if (err is CancellationException) throw err
+                    synchronized(hubStorageLock) {
+                        if (!isLiveAuthorityValidLocked(hubGen, conn) || removeSeq != seq) {
+                            return@createLazyTrackedJob
                         }
-                    }
-                }
-                if (succeeded) {
-                    onMachinesChanged(hubGen)
-                }
-            } finally {
-                synchronized(hubStorageLock) {
-                    if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && removeSeq == seq) {
-                        removeJob = null
-                        val curMm = state.value.machineManagement
-                        val needPromptReset = curMm.removePrompt?.machineId == cleanId && curMm.removePrompt.removing
-                        val needRowReset = curMm.byMachine[cleanId]?.removing == true
-                        if (needPromptReset || needRowReset) {
+                        res.onSuccess { removeResult ->
+                            succeeded = true
+                            val canEvict = currentMachinesRosterAuthoritySeqLocked() == startRosterAuthoritySeq
+                            applyRemoveSuccessLocked(
+                                machineId = cleanId,
+                                restartRequired = removeResult.restartRequired,
+                                canEvictMachine = canEvict,
+                            )
+                        }.onFailure { failure ->
+                            val (kind, detail) = SpatialMachineManagementModel.classifyFailure(failure)
                             state.update { current ->
                                 val mm = current.machineManagement
-                                val nextBy = if (needRowReset) {
-                                    val prev = mm.byMachine[cleanId] ?: SpatialMachineDetailManagementState()
-                                    mm.byMachine + (cleanId to prev.copy(removing = false))
+                                val nextBy = if (cleanId in mm.byMachine) {
+                                    mm.byMachine + (cleanId to mm.byMachine.getValue(cleanId).copy(removing = false))
                                 } else {
                                     mm.byMachine
                                 }
                                 current.copy(
                                     machineManagement = mm.copy(
-                                        removePrompt = if (needPromptReset) mm.removePrompt?.copy(removing = false) else mm.removePrompt,
+                                        removePrompt = mm.removePrompt?.takeIf { it.machineId == cleanId }?.copy(
+                                            removing = false,
+                                            errorKind = kind,
+                                            errorDetail = detail,
+                                        ),
                                         byMachine = nextBy,
                                     ),
                                 )
                             }
                         }
                     }
+                    if (succeeded) {
+                        onMachinesChanged(hubGen)
+                    }
+                } finally {
+                    synchronized(hubStorageLock) {
+                        if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && removeSeq == seq) {
+                            removeJob = null
+                            val curMm = state.value.machineManagement
+                            val needPromptReset = curMm.removePrompt?.machineId == cleanId && curMm.removePrompt.removing
+                            val needRowReset = curMm.byMachine[cleanId]?.removing == true
+                            if (needPromptReset || needRowReset) {
+                                state.update { current ->
+                                    val mm = current.machineManagement
+                                    val nextBy = if (needRowReset && cleanId in mm.byMachine) {
+                                        mm.byMachine + (cleanId to mm.byMachine.getValue(cleanId).copy(removing = false))
+                                    } else {
+                                        mm.byMachine
+                                    }
+                                    current.copy(
+                                        machineManagement = mm.copy(
+                                            removePrompt = if (needPromptReset) mm.removePrompt?.copy(removing = false) else mm.removePrompt,
+                                            byMachine = nextBy,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
+            removeJob = created
+            created
         }
-        synchronized(hubStorageLock) {
-            if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && removeSeq == seq && !job.isCompleted) {
-                removeJob = job
-            }
-        }
+        jobToStart.start()
     }
 
     private fun applyRemoveSuccessLocked(
@@ -1372,6 +1509,18 @@ internal class SpatialMachineManagementCoordinator(
     ) {
         removeConfirmSeq++
         if (restartRequired) {
+            if (state.value.deduplicatedMachines.none { it.id == machineId }) {
+                state.update { current ->
+                    val mm = current.machineManagement
+                    current.copy(
+                        machineManagement = mm.copy(
+                            removePrompt = mm.removePrompt?.takeUnless { it.machineId == machineId },
+                            globalFeedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.RemovedRestartRequired),
+                        ),
+                    )
+                }
+                return
+            }
             state.update { current ->
                 val mm = current.machineManagement
                 val prev = mm.byMachine[machineId] ?: SpatialMachineDetailManagementState()
@@ -1390,6 +1539,9 @@ internal class SpatialMachineManagementCoordinator(
             }
         } else {
             val stillPresentAfterNewerEvent = !canEvictMachine && state.value.deduplicatedMachines.any { it.id == machineId }
+            if (canEvictMachine) {
+                advanceMachinesRosterAuthoritySeqLocked()
+            }
             if (!stillPresentAfterNewerEvent) {
                 cancelJobsForMachineLocked(machineId)
                 if (state.value.machineManagement.renameDraft?.machineId == machineId) {
@@ -1436,7 +1588,7 @@ internal class SpatialMachineManagementCoordinator(
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             val cur = state.value.machineManagement.byMachine[machineId] ?: return
             if (cur.feedback == null) return
-            updateMachineLocked(machineId) { it.copy(feedback = null) }
+            updateExistingMachineLocked(machineId) { it.copy(feedback = null) }
         }
     }
 

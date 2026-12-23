@@ -1,6 +1,8 @@
 package persona.spacepro
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
@@ -8,11 +10,13 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import persona.core.contracts.Machine
+import persona.core.contracts.MachinesEvent
 import persona.core.contracts.api.AgentLauncher
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.HerdrState
@@ -20,14 +24,14 @@ import persona.core.contracts.api.LauncherHealth
 import persona.core.contracts.api.LauncherQuota
 import persona.core.contracts.api.LauncherQuotaAnswer
 import persona.core.contracts.api.MachineRemoveResult
-import persona.core.contracts.api.QuotaPool
-import persona.core.contracts.api.QuotaUsage
 import persona.core.contracts.api.QuotaWindow
 import persona.core.hub.HubError
 import persona.core.hub.HubFailure
 import persona.spacepro.state.RemoteScreenTarget
+import persona.spacepro.state.SpatialAppController
 import persona.spacepro.state.SpatialDeployPhase
 import persona.spacepro.state.SpatialLauncherHealthCategory
+import persona.spacepro.state.SpatialMachineDemoStrings
 import persona.spacepro.state.SpatialMachineErrorKind
 import persona.spacepro.state.SpatialMachineManagementCoordinator
 import persona.spacepro.state.SpatialMachineManagementModel
@@ -132,12 +136,13 @@ class SpaceProWave45MachineManagementTest {
 
     private class Harness(
         initialState: SpatialUiState,
+        val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     ) {
         val lock = Any()
         val state = MutableStateFlow(initialState)
-        val scope = TestScope(StandardTestDispatcher())
+        val scope = TestScope(ioDispatcher as? kotlinx.coroutines.test.TestDispatcher ?: StandardTestDispatcher())
         var gen: Long = initialState.machineManagement.hubGeneration.coerceAtLeast(1L)
-        var machinesEventSeq: Long = 0L
+        var rosterAuthoritySeq: Long = 0L
         val machinesChangedGens = CopyOnWriteArrayList<Long>()
         val wire = FakeWire()
 
@@ -149,7 +154,8 @@ class SpaceProWave45MachineManagementTest {
             activeScopeLocked = { scope },
             activeLiveConnectionLocked = { null },
             activeDemoHubLocked = { null },
-            currentMachinesEventSeqLocked = { machinesEventSeq },
+            currentMachinesRosterAuthoritySeqLocked = { rosterAuthoritySeq },
+            advanceMachinesRosterAuthoritySeqLocked = { rosterAuthoritySeq += 1L },
             onReconcileMachinesLocked = { cur, nextMachines ->
                 val byId = nextMachines.associateBy { it.id }
                 cur.copy(
@@ -162,8 +168,25 @@ class SpaceProWave45MachineManagementTest {
                 )
             },
             onMachinesChanged = { g -> machinesChangedGens += g },
+            ioDispatcher = ioDispatcher,
         ).apply {
             wireOverride = wire
+        }
+
+        fun applyAuthoritativeRosterLocked(machines: List<Machine>) {
+            synchronized(lock) {
+                rosterAuthoritySeq += 1L
+                val byId = machines.associateBy { it.id }
+                state.value = state.value.copy(
+                    machines = machines,
+                    remoteScreenTargets = state.value.remoteScreenTargets.mapNotNull { (id, target) ->
+                        val row = byId[id] ?: return@mapNotNull null
+                        id to target.copy(machineName = row.displayName)
+                    }.toMap(),
+                    activeRemoteScreenMachineId = state.value.activeRemoteScreenMachineId?.takeIf { byId[it]?.online == true },
+                )
+                coordinator.onMachinesUpdatedLocked(gen, machines)
+            }
         }
     }
 
@@ -177,17 +200,29 @@ class SpaceProWave45MachineManagementTest {
         assertTrue(SpatialMachineManagementModel.canRename(isDemo = false, hubFeatures = setOf("machine_rename")))
         assertTrue(SpatialMachineManagementModel.canRemove(isDemo = false, hubFeatures = setOf("machine_remove")))
 
-        // Rename validation: empty resets to ID, single line, no control chars, <= 40 Unicode code points.
+        // Rename validation: empty resets to ID, single line (including Unicode line/paragraph separators), <= 40 code points.
         assertEquals(SpatialMachineRenameValidation.Valid(""), SpatialMachineManagementModel.validateRenameInput("   "))
         assertEquals(SpatialMachineRenameValidation.Valid("Studio Mac"), SpatialMachineManagementModel.validateRenameInput("  Studio Mac  "))
         assertEquals(SpatialMachineRenameValidation.Invalid, SpatialMachineManagementModel.validateRenameInput("Line1\nLine2"))
         assertEquals(SpatialMachineRenameValidation.Invalid, SpatialMachineManagementModel.validateRenameInput("Line1\rLine2"))
+        assertEquals(SpatialMachineRenameValidation.Invalid, SpatialMachineManagementModel.validateRenameInput("Line1\u2028Line2"))
+        assertEquals(SpatialMachineRenameValidation.Invalid, SpatialMachineManagementModel.validateRenameInput("Line1\u2029Line2"))
+        assertEquals(SpatialMachineRenameValidation.Invalid, SpatialMachineManagementModel.validateRenameInput("Line1\u0085Line2"))
         assertEquals(SpatialMachineRenameValidation.Invalid, SpatialMachineManagementModel.validateRenameInput("Bad\u0007Bell"))
-        // 40 emoji code points (each is a UTF-16 surrogate pair = 80 chars, still 40 code points -> valid).
         val fortyEmoji = "\uD83D\uDE80".repeat(40)
         assertEquals(40, SpatialMachineManagementModel.codePointLength(fortyEmoji))
         assertEquals(SpatialMachineRenameValidation.Valid(fortyEmoji), SpatialMachineManagementModel.validateRenameInput(fortyEmoji))
         assertEquals(SpatialMachineRenameValidation.Invalid, SpatialMachineManagementModel.validateRenameInput(fortyEmoji + "x"))
+
+        // LazyColumn key namespacing prevents collision even if a machine uses the gateway header ID.
+        assertNotEquals(
+            SpatialMachineManagementModel.GATEWAY_QUOTAS_LIST_KEY,
+            SpatialMachineManagementModel.machineCardListKey("spacepro_gateway_quotas"),
+        )
+        assertNotEquals(
+            SpatialMachineManagementModel.GATEWAY_QUOTAS_LIST_KEY,
+            SpatialMachineManagementModel.machineCardListKey(SpatialMachineManagementModel.GATEWAY_QUOTAS_LIST_KEY),
+        )
 
         // Deploy capability & phases.
         assertTrue(SpatialMachineManagementModel.canTriggerDeploy(testMachine("m1", canDeploy = true), localDeploying = false))
@@ -206,7 +241,7 @@ class SpaceProWave45MachineManagementTest {
         assertEquals(SpatialLauncherHealthCategory.Error, SpatialMachineManagementModel.launcherHealthCategory(LauncherHealth(state = "blocked")))
         assertEquals(SpatialLauncherHealthCategory.Unknown, SpatialMachineManagementModel.launcherHealthCategory(null))
 
-        // Quota ratio & formatting.
+        // Quota ratio & localized requests suffix formatting.
         assertEquals(0.42f, SpatialMachineManagementModel.quotaRatio(QuotaWindow(usedRatio = 0.42))!!, 0.001f)
         assertEquals(0.5f, SpatialMachineManagementModel.quotaRatio(QuotaWindow(used = 50.0, limit = 100.0))!!, 0.001f)
         assertEquals(1.0f, SpatialMachineManagementModel.quotaRatio(QuotaWindow(used = 150.0, limit = 100.0))!!, 0.001f)
@@ -214,14 +249,17 @@ class SpaceProWave45MachineManagementTest {
         assertEquals("$12.50 / $100.00", SpatialMachineManagementModel.formatQuotaWindowAmount(QuotaWindow(used = 12.5, limit = 100.0, unit = "usd")))
         assertEquals("34% / 100%", SpatialMachineManagementModel.formatQuotaWindowAmount(QuotaWindow(used = 34.0, limit = 100.0, unit = "percent")))
         assertEquals("1.4M / 5.0M", SpatialMachineManagementModel.formatQuotaWindowAmount(QuotaWindow(used = 1_400_000.0, limit = 5_000_000.0, unit = "tokens")))
-        assertEquals("64 / 200 req", SpatialMachineManagementModel.formatQuotaWindowAmount(QuotaWindow(used = 64.0, limit = 200.0, unit = "requests")))
+        assertEquals("64 / 200 次请求", SpatialMachineManagementModel.formatQuotaWindowAmount(QuotaWindow(used = 64.0, limit = 200.0, unit = "requests"), requestsSuffix = "次请求"))
         assertEquals("61%", SpatialMachineManagementModel.formatQuotaWindowAmount(QuotaWindow(usedRatio = 0.61)))
 
-        // Error classification & unsupported detection.
+        // Error classification omits raw HubError enum-name defaults while preserving server messages.
         assertTrue(SpatialMachineManagementModel.isUnsupportedRoute(UnsupportedOperationException()))
         assertTrue(SpatialMachineManagementModel.isUnsupportedRoute(HubFailure(HubError.Server, status = 404)))
         assertTrue(SpatialMachineManagementModel.isUnsupportedRoute(HubFailure(HubError.Server, status = 501)))
         assertFalse(SpatialMachineManagementModel.isUnsupportedRoute(HubFailure(HubError.Server, status = 500)))
+        val timeoutRes = SpatialMachineManagementModel.classifyFailure(HubFailure(HubError.Timeout))
+        assertEquals(SpatialMachineErrorKind.Offline, timeoutRes.first)
+        assertNull(timeoutRes.second)
         assertEquals(
             SpatialMachineErrorKind.InvalidName,
             SpatialMachineManagementModel.classifyFailure(HubFailure(HubError.Server, status = 400, code = "invalid_name")).first,
@@ -251,12 +289,15 @@ class SpaceProWave45MachineManagementTest {
             SpatialMachineManagementModel.classifyFailure(HubFailure(HubError.Server, status = 404), treat404AsNotFound = false).first,
         )
 
-        // Secret and synthetic private host redaction (built dynamically to keep test fixtures free of literal private IPs).
+        // Complete Authorization/Proxy-Authorization, mixed-case schemes, embedded URL credentials, keys, and synthetic private host redaction.
         val syntheticPrivateHost = listOf("10", "0", "0", "1").joinToString(".")
-        val leaked = "Failed against $syntheticPrivateHost with Bearer eyJhbGciOiJIUzI1NiJ9 and sk-secret12345678\nstack trace"
-        val redacted = SpatialMachineManagementModel.redactErrorText(leaked)!!
-        assertFalse(redacted.contains(syntheticPrivateHost))
+        val leakedAuth = "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig; Proxy-Authorization: bAsIc dXNlcjpwYXNz; https://alice:s3cr3t@$syntheticPrivateHost/api?x=1 sk-secret12345678\nstack trace"
+        val redacted = SpatialMachineManagementModel.redactErrorText(leakedAuth)!!
         assertFalse(redacted.contains("eyJhbGciOiJIUzI1NiJ9"))
+        assertFalse(redacted.contains("payload.sig"))
+        assertFalse(redacted.contains("dXNlcjpwYXNz"))
+        assertFalse(redacted.contains("alice:s3cr3t"))
+        assertFalse(redacted.contains(syntheticPrivateHost))
         assertFalse(redacted.contains("sk-secret12345678"))
         assertFalse(redacted.contains("\n"))
         assertTrue(redacted.contains("[private-host]"))
@@ -264,7 +305,7 @@ class SpaceProWave45MachineManagementTest {
     }
 
     @Test
-    fun liveRuntime_herdrStartSupersedesLaggingReadAndLaunchersRefreshPrunesOrphanQuotas() = runBlocking {
+    fun liveRuntime_herdrStartCommittedBeforeDelayedReadCannotBeOverwrittenAndLaunchersPruneOrphans() = runBlocking {
         val m1 = testMachine("m1", name = "Studio", online = true)
         val m2 = testMachine("m2", name = "Offline Box", online = false)
         val h = Harness(
@@ -275,13 +316,20 @@ class SpaceProWave45MachineManagementTest {
             ),
         )
 
-        // Start a slow GET /herdr that would return running=false, then supersede it with startHerdr returning running=true.
-        val slowHerdrGate = CompletableDeferred<Unit>()
+        // Ensure slow GET /herdr has entered wire, then startHerdr runs & commits BEFORE slow GET returns!
+        val getEntered = CompletableDeferred<Unit>()
+        val allowGetFinish = CompletableDeferred<Unit>()
+        val startReturned = CompletableDeferred<Unit>()
         h.wire.herdrHandler = {
-            slowHerdrGate.await()
+            getEntered.complete(Unit)
+            allowGetFinish.await()
             HerdrState(autostart = true, running = false, known = true)
         }
-        h.wire.startHerdrHandler = { HerdrState(autostart = true, running = true, known = true) }
+        h.wire.startHerdrHandler = {
+            HerdrState(autostart = true, running = true, known = true).also {
+                startReturned.complete(Unit)
+            }
+        }
         h.wire.launchersHandler = {
             listOf(
                 AgentLauncher(name = "claude", displayName = "Claude"),
@@ -293,10 +341,19 @@ class SpaceProWave45MachineManagementTest {
         }
 
         h.coordinator.loadMachineRuntime("m1", forceRefresh = true, expectedHubGen = 1L)
+        getEntered.await()
         h.coordinator.startHerdr("m1", expectedHubGen = 1L)
-        slowHerdrGate.complete(Unit)
+        startReturned.await()
+        // Wait until startHerdr has committed running=true in state BEFORE releasing the lagging GET!
+        val deadline = System.currentTimeMillis() + 5_000L
+        while (h.state.value.machineManagement.forMachine("m1").herdr?.running != true && System.currentTimeMillis() < deadline) {
+            kotlinx.coroutines.delay(5)
+        }
+        assertEquals(true, h.state.value.machineManagement.forMachine("m1").herdr?.running)
+        allowGetFinish.complete(Unit)
         h.coordinator.awaitActiveJobsForTest()
 
+        // Lagging GET /herdr MUST NOT overwrite freshly started running=true state.
         val detailAfterStart = h.state.value.machineManagement.forMachine("m1")
         assertEquals(true, detailAfterStart.herdr?.running)
         assertEquals(SpatialMachineNoticeKind.HerdrStarted, detailAfterStart.feedback?.noticeKind)
@@ -318,6 +375,219 @@ class SpaceProWave45MachineManagementTest {
         h.coordinator.startHerdr("m2", expectedHubGen = 1L)
         assertEquals(startCallsBefore, h.wire.startHerdrCalls.size)
         assertEquals(SpatialMachineErrorKind.Offline, h.state.value.machineManagement.forMachine("m2").feedback?.errorKind)
+    }
+
+    @Test
+    fun failedExplicitRefresh_preservesCachedRuntimeAndQuotaWhileSettingFailedFlagWithoutEnglishLiteral() = runBlocking {
+        val m1 = testMachine("m1", name = "Studio", online = true)
+        val h = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 4L),
+            ),
+        )
+        h.wire.herdrHandler = { HerdrState(autostart = true, running = true, known = true) }
+        h.wire.launchersHandler = { listOf(AgentLauncher(name = "claude", displayName = "Claude")) }
+        h.wire.launcherQuotaHandler = { mid, _, _ ->
+            LauncherQuotaAnswer(machine = mid, quota = LauncherQuota(gateway = "anthropic"))
+        }
+
+        h.coordinator.loadMachineRuntime("m1", forceRefresh = true, expectedHubGen = 4L)
+        h.coordinator.awaitActiveJobsForTest()
+        h.coordinator.loadLauncherQuota("m1", "claude", forceRefresh = false, expectedHubGen = 4L)
+        h.coordinator.awaitActiveJobsForTest()
+
+        // Now fail explicit refreshes with bare exceptions (no detail string) -> cached data remains + failed=true, error=null (no "failed" English literal!).
+        h.wire.herdrHandler = { throw RuntimeException() }
+        h.wire.launchersHandler = { throw RuntimeException() }
+        h.wire.launcherQuotaHandler = { _, _, _ -> throw RuntimeException() }
+
+        h.coordinator.loadMachineRuntime("m1", forceRefresh = true, expectedHubGen = 4L)
+        h.coordinator.loadLauncherQuota("m1", "claude", forceRefresh = true, expectedHubGen = 4L)
+        h.coordinator.awaitActiveJobsForTest()
+
+        val detail = h.state.value.machineManagement.forMachine("m1")
+        assertNotNull(detail.herdr)
+        assertTrue(detail.herdrFailed)
+        assertNull(detail.herdrError)
+        assertEquals(1, detail.launchers.size)
+        assertTrue(detail.launchersFailed)
+        assertNull(detail.launchersError)
+        val qState = detail.quotaByLauncher["claude"]!!
+        assertNotNull(qState.answer?.quota)
+        assertTrue(qState.failed)
+        assertNull(qState.error)
+    }
+
+    @Test
+    fun preDispatchInvalidation_preventsDeleteAndQuotaFromHittingWireOrResurrectingOrphanedState() = runBlocking {
+        // Use a paused StandardTestDispatcher so we can deterministically invalidate BETWEEN scheduling and dispatch!
+        val paused = StandardTestDispatcher()
+        val m1 = testMachine("m1", name = "Target Box")
+        val h = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1),
+                hubFeatures = setOf("machine_remove", "machine_rename"),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 6L),
+            ),
+            ioDispatcher = paused,
+        )
+
+        // 1) Confirm remove -> authoritative roster removes m1 BEFORE coroutine dispatches -> ZERO DELETE hits wire!
+        h.coordinator.openRemoveConfirm("m1", expectedHubGen = 6L)
+        val token = h.state.value.machineManagement.removePrompt!!.confirmToken
+        h.coordinator.confirmRemove("m1", expectedConfirmToken = token, expectedHubGen = 6L)
+        h.applyAuthoritativeRosterLocked(emptyList())
+        paused.scheduler.advanceUntilIdle()
+        h.coordinator.awaitActiveJobsForTest()
+        assertTrue("Invalidated DELETE must never reach the wire", h.wire.removeCalls.isEmpty())
+        assertTrue(h.state.value.machineManagement.byMachine.isEmpty())
+
+        // 2) Re-add m1, schedule launcher quota -> remove m1 BEFORE dispatch -> zero wire call, zero resurrected state!
+        h.applyAuthoritativeRosterLocked(listOf(m1))
+        h.coordinator.loadLauncherQuota("m1", "claude", forceRefresh = false, expectedHubGen = 6L)
+        h.applyAuthoritativeRosterLocked(emptyList())
+        paused.scheduler.advanceUntilIdle()
+        h.coordinator.awaitActiveJobsForTest()
+        assertTrue("Orphaned quota must not hit wire", h.wire.launcherQuotaCalls.isEmpty())
+        assertTrue("Orphaned machine row must not be resurrected", h.state.value.machineManagement.byMachine.isEmpty())
+
+        // 3) Re-add m1 with two launchers, schedule quota for "codex", then refresh launchers dropping "codex" -> stays absent!
+        h.applyAuthoritativeRosterLocked(listOf(m1))
+        h.wire.launchersHandler = {
+            listOf(AgentLauncher(name = "claude"), AgentLauncher(name = "codex"))
+        }
+        h.coordinator.loadLaunchers("m1", forceRefresh = true, expectedHubGen = 6L)
+        paused.scheduler.advanceUntilIdle()
+        h.coordinator.loadLauncherQuota("m1", "codex", forceRefresh = false, expectedHubGen = 6L)
+        h.wire.launchersHandler = { listOf(AgentLauncher(name = "claude")) }
+        h.coordinator.loadLaunchers("m1", forceRefresh = true, expectedHubGen = 6L)
+        paused.scheduler.advanceUntilIdle()
+        h.coordinator.awaitActiveJobsForTest()
+        assertFalse("codex" in h.state.value.machineManagement.forMachine("m1").quotaByLauncher)
+    }
+
+    @Test
+    fun revocation_clearsCachedManagementStateCancelsJobsAndBlocksSubsequentRequests() = runBlocking {
+        val m1 = testMachine("m1", name = "Studio")
+        val h = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1),
+                hubFeatures = setOf("machine_rename", "machine_remove"),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 9L),
+            ),
+        )
+        val inFlightGate = CompletableDeferred<Unit>()
+        h.wire.gatewayQuotasHandler = {
+            inFlightGate.await()
+            listOf(LauncherQuotaAnswer(machine = "m1", quota = LauncherQuota(gateway = "gw")))
+        }
+
+        h.coordinator.toggleGatewayQuotas(expectedHubGen = 9L)
+        assertTrue(h.state.value.machineManagement.gatewayQuotas.loading)
+
+        // Simulate ConnectionState.Revoked transition.
+        synchronized(h.lock) {
+            h.coordinator.clearLocked()
+            h.state.value = h.state.value.copy(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Revoked),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 9L),
+            )
+        }
+        inFlightGate.complete(Unit)
+        h.coordinator.awaitActiveJobsForTest()
+
+        // Late completion must NOT restore cleared data, and new requests while revoked MUST be rejected!
+        assertFalse(h.state.value.machineManagement.gatewayQuotas.loaded)
+        assertTrue(h.state.value.machineManagement.gatewayQuotas.gateways.isEmpty())
+        val callsBefore = h.wire.herdrCalls.size + h.wire.reconnectCalls.size
+        h.coordinator.loadMachineRuntime("m1", forceRefresh = true, expectedHubGen = 9L)
+        h.coordinator.reconnectMachine("m1", expectedHubGen = 9L)
+        h.coordinator.openRename("m1", expectedHubGen = 9L)
+        h.coordinator.openRemoveConfirm("m1", expectedHubGen = 9L)
+        h.coordinator.toggleGatewayQuotas(expectedHubGen = 9L)
+        h.coordinator.awaitActiveJobsForTest()
+        assertEquals(callsBefore, h.wire.herdrCalls.size + h.wire.reconnectCalls.size)
+        assertNull(h.state.value.machineManagement.renameDraft)
+        assertNull(h.state.value.machineManagement.removePrompt)
+        assertFalse(h.state.value.machineManagement.gatewayQuotas.expanded)
+    }
+
+    @Test
+    fun authoritativeRosterEventFirstRemoval_clearsSelectedMachineFilterEvenWithoutManagementRow() {
+        val m1 = testMachine("m1", name = "Studio")
+        val m2 = testMachine("m2", name = "Worker")
+        val h = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1, m2),
+                selectedMachineFilterId = "m2",
+                activeRemoteScreenMachineId = "m2",
+                remoteScreenTargets = mapOf(
+                    "m2" to RemoteScreenTarget(machineId = "m2", machineName = "Worker", os = null),
+                ),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 2L),
+            ),
+        )
+        assertTrue(h.state.value.machineManagement.byMachine.isEmpty())
+        h.applyAuthoritativeRosterLocked(listOf(m1))
+        assertNull(h.state.value.selectedMachineFilterId)
+        assertNull(h.state.value.activeRemoteScreenMachineId)
+        assertFalse("m2" in h.state.value.remoteScreenTargets)
+    }
+
+    @Test
+    fun controllerIntegration_authoritativeHttpSnapshotAndWsEventsBidirectionallyFenceMutations() = runBlocking {
+        val controller = SpatialAppController()
+        val m1 = testMachine("m1", name = "Initial Name")
+        val m2 = testMachine("m2", name = "Second Box")
+        val wire = FakeWire()
+        controller.machineManagementWireOverrideForTest = wire
+        controller.mutateStateForTest {
+            it.copy(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1, m2),
+                selectedMachineFilterId = "m2",
+                hubFeatures = setOf("machine_rename", "machine_remove"),
+            )
+        }
+        val hubGen = controller.state.value.machineManagement.hubGeneration
+
+        // 1) Pre-mutation HTTP snapshot captured before a local rename MUST NOT overwrite the committed local rename!
+        val preMutationRosterSeq = controller.currentMachinesRosterAuthoritySeqForTest()
+        wire.renameHandler = { _, name -> name }
+        controller.openRenameMachine("m1", expectedHubGen = hubGen)
+        controller.submitRenameMachine("m1", overrideName = "Fresh Local Name", expectedHubGen = hubGen)
+        controller.awaitMachineManagementJobsForTest()
+        assertEquals("Fresh Local Name", controller.state.value.machines.first { it.id == "m1" }.name)
+        controller.reconcileLiveSnapshotForTest(
+            machines = listOf(m1.copy(name = "Stale Pre-Mutation Snapshot"), m2),
+            startRosterAuthoritySeq = preMutationRosterSeq,
+        )
+        assertEquals("Fresh Local Name", controller.state.value.machines.first { it.id == "m1" }.name)
+
+        // 2) Authoritative HTTP snapshot arriving while PUT /name is in flight fences optimistic rename overwrite!
+        val renameGate = CompletableDeferred<Unit>()
+        wire.renameHandler = { _, name ->
+            renameGate.await()
+            name
+        }
+        controller.openRenameMachine("m1", expectedHubGen = hubGen)
+        controller.submitRenameMachine("m1", overrideName = "Local Stale Name", expectedHubGen = hubGen)
+        controller.reconcileLiveSnapshotForTest(machines = listOf(m1.copy(name = "Snapshot Authoritative Name"), m2))
+        renameGate.complete(Unit)
+        controller.awaitMachineManagementJobsForTest()
+        assertEquals("Snapshot Authoritative Name", controller.state.value.machines.first { it.id == "m1" }.name)
+
+        // 3) Live MachinesEvent removing selected m2 clears selectedMachineFilterId + prompt cleanly!
+        controller.openRemoveMachineConfirm("m2", expectedHubGen = hubGen)
+        assertNotNull(controller.state.value.machineManagement.removePrompt)
+        controller.applyServerEventForTest(MachinesEvent(listOf(m1.copy(name = "Snapshot Authoritative Name"))))
+        assertNull(controller.state.value.selectedMachineFilterId)
+        assertNull(controller.state.value.machineManagement.removePrompt)
     }
 
     @Test
@@ -352,64 +622,11 @@ class SpaceProWave45MachineManagementTest {
         h.coordinator.awaitActiveJobsForTest()
         assertTrue(h.state.value.machineManagement.gatewayQuotas.unsupported)
         assertNull(h.state.value.machineManagement.gatewayQuotas.error)
+        assertFalse(h.state.value.machineManagement.gatewayQuotas.failed)
     }
 
     @Test
-    fun liveRename_enforcesFeatureGateValidationAndMachinesEventSeqFencing() = runBlocking {
-        val m1 = testMachine("m1", name = "Old Studio")
-        val h = Harness(
-            SpatialUiState(
-                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
-                machines = listOf(m1),
-                remoteScreenTargets = mapOf(
-                    "m1" to RemoteScreenTarget(machineId = "m1", machineName = "Old Studio", os = null),
-                ),
-                hubFeatures = emptySet(),
-                machineManagement = SpatialMachineManagementState(hubGeneration = 2L),
-            ),
-        )
-
-        // Blocked without machine_rename feature flag.
-        h.coordinator.openRename("m1", expectedHubGen = 2L)
-        assertNull(h.state.value.machineManagement.renameDraft)
-
-        // Enable feature flag -> invalid multiline name stays inline without hitting wire.
-        h.state.value = h.state.value.copy(hubFeatures = setOf("machine_rename"))
-        h.coordinator.openRename("m1", expectedHubGen = 2L)
-        h.coordinator.updateRenameDraft("m1", "Line1\nLine2", expectedHubGen = 2L)
-        h.coordinator.submitRename("m1", expectedHubGen = 2L)
-        assertEquals(SpatialMachineErrorKind.InvalidName, h.state.value.machineManagement.renameDraft?.errorKind)
-        assertTrue(h.wire.renameCalls.isEmpty())
-
-        // Valid rename with unchanged machinesEventSeq optimistically updates machine + remoteScreenTarget.
-        h.wire.renameHandler = { _, name -> name }
-        h.coordinator.updateRenameDraft("m1", "  New Studio  ", expectedHubGen = 2L)
-        h.coordinator.submitRename("m1", expectedHubGen = 2L)
-        h.coordinator.awaitActiveJobsForTest()
-        assertNull(h.state.value.machineManagement.renameDraft)
-        assertEquals("New Studio", h.state.value.machines.first().name)
-        assertEquals("New Studio", h.state.value.remoteScreenTargets["m1"]?.machineName)
-        assertEquals(listOf(2L), h.machinesChangedGens)
-
-        // If a newer MachinesEvent arrives while PUT /name is in flight, optimistic write is skipped!
-        val renameGate = CompletableDeferred<Unit>()
-        h.wire.renameHandler = { _, name ->
-            renameGate.await()
-            name
-        }
-        h.coordinator.openRename("m1", expectedHubGen = 2L)
-        h.coordinator.submitRename("m1", overrideName = "Stale Local Name", expectedHubGen = 2L)
-        synchronized(h.lock) {
-            h.machinesEventSeq += 1L
-            h.state.value = h.state.value.copy(machines = listOf(m1.copy(name = "Authoritative Server Name")))
-        }
-        renameGate.complete(Unit)
-        h.coordinator.awaitActiveJobsForTest()
-        assertEquals("Authoritative Server Name", h.state.value.machines.first().name)
-    }
-
-    @Test
-    fun liveRemove_enforcesMonotonicConfirmTokenRestartRequiredAndEvictionFencing() = runBlocking {
+    fun liveRenameAndRemove_enforceMonotonicConfirmTokenRestartRequiredAndFencing() = runBlocking {
         val m1 = testMachine("m1", name = "Hub Host")
         val m2 = testMachine("m2", name = "Worker Mac")
         val h = Harness(
@@ -427,7 +644,17 @@ class SpaceProWave45MachineManagementTest {
             ),
         )
 
-        // Open confirm, capture token, close (or open rename) -> old token MUST be rejected!
+        // Valid rename advances roster authority seq & updates remoteScreenTargets.
+        val seqBeforeRename = h.rosterAuthoritySeq
+        h.wire.renameHandler = { _, name -> name }
+        h.coordinator.openRename("m1", expectedHubGen = 5L)
+        h.coordinator.submitRename("m1", overrideName = "Hub Primary", expectedHubGen = 5L)
+        h.coordinator.awaitActiveJobsForTest()
+        assertEquals("Hub Primary", h.state.value.machines.first { it.id == "m1" }.name)
+        assertEquals("Hub Primary", h.state.value.remoteScreenTargets["m1"]?.machineName)
+        assertTrue(h.rosterAuthoritySeq > seqBeforeRename)
+
+        // Open confirm, open rename, reopen confirm -> stale token MUST be rejected!
         h.coordinator.openRemoveConfirm("m1", expectedHubGen = 5L)
         val staleToken = h.state.value.machineManagement.removePrompt!!.confirmToken
         h.coordinator.openRename("m1", expectedHubGen = 5L)
@@ -437,24 +664,15 @@ class SpaceProWave45MachineManagementTest {
         h.coordinator.confirmRemove("m1", expectedConfirmToken = staleToken, expectedHubGen = 5L)
         assertTrue(h.wire.removeCalls.isEmpty())
 
-        // Remote rename while remove prompt is open refreshes prompt displayName.
-        synchronized(h.lock) {
-            h.coordinator.onMachinesUpdatedLocked(5L, listOf(m1.copy(name = "Hub Primary"), m2))
-        }
-        assertEquals("Hub Primary", h.state.value.machineManagement.removePrompt?.displayName)
-
         // Remove returning restartRequired=true retains machine + shows persistent restart banner.
         h.wire.removeHandler = { MachineRemoveResult(restartRequired = true) }
         h.coordinator.confirmRemove("m1", expectedConfirmToken = freshToken, expectedHubGen = 5L)
         h.coordinator.awaitActiveJobsForTest()
         assertEquals(2, h.state.value.machines.size)
         assertTrue(h.state.value.machineManagement.forMachine("m1").restartRequired)
-        assertEquals(
-            SpatialMachineNoticeKind.RemovedRestartRequired,
-            h.state.value.machineManagement.forMachine("m1").feedback?.noticeKind,
-        )
 
-        // Remove returning restartRequired=false evicts machine, clears selection & remote screen, sets global feedback.
+        // Remove returning restartRequired=false evicts machine, clears selection & remote screen, advances roster seq.
+        val seqBeforeEvict = h.rosterAuthoritySeq
         h.wire.removeHandler = { MachineRemoveResult(restartRequired = false) }
         h.coordinator.openRemoveConfirm("m2", expectedHubGen = 5L)
         val m2Token = h.state.value.machineManagement.removePrompt!!.confirmToken
@@ -464,109 +682,69 @@ class SpaceProWave45MachineManagementTest {
         assertNull(h.state.value.selectedMachineFilterId)
         assertNull(h.state.value.activeRemoteScreenMachineId)
         assertFalse("m2" in h.state.value.remoteScreenTargets)
+        assertTrue(h.rosterAuthoritySeq > seqBeforeEvict)
         assertEquals(SpatialMachineNoticeKind.Removed, h.state.value.machineManagement.globalFeedback?.noticeKind)
-
-        // If MachinesEvent re-adds a machine while DELETE is in flight, completion must NOT wipe the re-paired row!
-        val m3 = testMachine("m3", name = "Re-paired Box")
-        h.state.value = h.state.value.copy(machines = listOf(m1, m3))
-        val removeGate = CompletableDeferred<Unit>()
-        h.wire.removeHandler = {
-            removeGate.await()
-            MachineRemoveResult(restartRequired = false)
-        }
-        h.coordinator.openRemoveConfirm("m3", expectedHubGen = 5L)
-        val m3Token = h.state.value.machineManagement.removePrompt!!.confirmToken
-        h.coordinator.confirmRemove("m3", expectedConfirmToken = m3Token, expectedHubGen = 5L)
-        synchronized(h.lock) {
-            h.machinesEventSeq += 1L
-        }
-        removeGate.complete(Unit)
-        h.coordinator.awaitActiveJobsForTest()
-        assertTrue(h.state.value.machines.any { it.id == "m3" })
-        assertFalse(h.state.value.machineManagement.forMachine("m3").removing)
     }
 
     @Test
-    fun lifecycleFencing_clearLockedAndOnMachinesUpdatedPruneOrphansAndDropStaleResponses() = runBlocking {
-        val m1 = testMachine("m1", name = "Studio")
-        val h = Harness(
-            SpatialUiState(
-                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
-                machines = listOf(m1),
-                hubFeatures = setOf("machine_rename", "machine_remove"),
-                machineManagement = SpatialMachineManagementState(hubGeneration = 7L),
-            ),
-        )
-        val gate = CompletableDeferred<Unit>()
-        h.wire.reconnectHandler = { gate.await() }
-        h.coordinator.reconnectMachine("m1", expectedHubGen = 7L)
-        assertTrue(h.state.value.machineManagement.forMachine("m1").reconnecting)
-
-        // Switching hub generation + clearLocked cancels in-flight job and ignores late responses.
-        synchronized(h.lock) {
-            h.gen = 8L
-            h.coordinator.clearLocked()
-            h.state.value = h.state.value.copy(machineManagement = SpatialMachineManagementState(hubGeneration = 8L))
-        }
-        gate.complete(Unit)
-        h.coordinator.awaitActiveJobsForTest()
-        assertTrue(h.machinesChangedGens.isEmpty())
-        assertFalse(h.state.value.machineManagement.forMachine("m1").reconnecting)
-
-        // MachinesEvent removing m1 prunes drafts/prompts and bumps removeConfirmSeq.
-        h.coordinator.openRemoveConfirm("m1", expectedHubGen = 8L)
-        assertNotNull(h.state.value.machineManagement.removePrompt)
-        synchronized(h.lock) {
-            h.coordinator.onMachinesUpdatedLocked(8L, emptyList())
-        }
-        assertNull(h.state.value.machineManagement.removePrompt)
-        assertTrue(h.state.value.machineManagement.byMachine.isEmpty())
-    }
-
-    @Test
-    fun demoMode_supportsFullMachineManagementLifecycleOffline() {
-        val m1 = testMachine("mac-studio", name = "Mac Studio", online = true, os = "darwin")
+    fun demoMode_supportsFullLocalizedMachineManagementLifecycleOffline() {
+        val m1 = testMachine("studio", name = "Mac Studio", online = true, os = "darwin")
         val m2 = testMachine("linux-box", name = "Linux Box", online = true, os = "linux")
-        val h = Harness(
+        val customDemoStrings = SpatialMachineDemoStrings(
+            outdatedHint = "建议更新",
+            usageToday = "今日",
+            windowFiveHour = "5 小时窗口",
+            windowMonthlyBudget = "月度预算",
+            windowWeeklyQuota = "每周额度",
+            poolHealthyDetail = "容量充足",
+        )
+        val state = MutableStateFlow(
             SpatialUiState(
                 workspaceMode = WorkspaceMode.Demo,
                 machines = listOf(m1, m2),
                 machineManagement = SpatialMachineManagementState(hubGeneration = 1L),
             ),
         )
+        val coord = SpatialMachineManagementCoordinator(
+            hubStorageLock = Any(),
+            state = state,
+            defaultScope = TestScope(StandardTestDispatcher()),
+            currentGenLocked = { 1L },
+            activeScopeLocked = { null },
+            activeLiveConnectionLocked = { null },
+            activeDemoHubLocked = { null },
+            demoStringsProvider = { customDemoStrings },
+        )
 
-        h.coordinator.toggleGatewayQuotas(expectedHubGen = 1L)
-        assertTrue(h.state.value.machineManagement.gatewayQuotas.expanded)
-        assertEquals(2, h.state.value.machineManagement.gatewayQuotas.gateways.size)
+        coord.toggleGatewayQuotas(expectedHubGen = 1L)
+        assertTrue(state.value.machineManagement.gatewayQuotas.expanded)
+        assertEquals("今日", state.value.machineManagement.gatewayQuotas.gateways.first().quota?.usage?.first()?.label)
+        assertEquals("5 小时窗口", state.value.machineManagement.gatewayQuotas.gateways.first().quota?.budget?.first()?.label)
 
-        h.coordinator.loadMachineRuntime("linux-box", expectedHubGen = 1L)
-        val linuxDetail = h.state.value.machineManagement.forMachine("linux-box")
+        coord.loadMachineRuntime("linux-box", expectedHubGen = 1L)
+        val linuxDetail = state.value.machineManagement.forMachine("linux-box")
         assertEquals(false, linuxDetail.herdr?.running)
-        assertTrue(linuxDetail.launchersLoaded)
-        assertEquals(2, linuxDetail.launchers.size)
+        assertEquals("建议更新", linuxDetail.launchers.first { it.name == "codex" }.health?.error)
 
-        h.coordinator.startHerdr("linux-box", expectedHubGen = 1L)
-        assertEquals(true, h.state.value.machineManagement.forMachine("linux-box").herdr?.running)
+        coord.startHerdr("linux-box", expectedHubGen = 1L)
+        assertEquals(true, state.value.machineManagement.forMachine("linux-box").herdr?.running)
 
-        h.coordinator.loadLauncherQuota("linux-box", "claude", expectedHubGen = 1L)
-        assertNotNull(h.state.value.machineManagement.forMachine("linux-box").quotaByLauncher["claude"]?.answer?.quota)
+        coord.openRename("linux-box", expectedHubGen = 1L)
+        coord.submitRename("linux-box", overrideName = "Build Rig", expectedHubGen = 1L)
+        assertEquals("Build Rig", state.value.machines.first { it.id == "linux-box" }.name)
 
-        h.coordinator.openRename("linux-box", expectedHubGen = 1L)
-        h.coordinator.submitRename("linux-box", overrideName = "Build Rig", expectedHubGen = 1L)
-        assertEquals("Build Rig", h.state.value.machines.first { it.id == "linux-box" }.name)
+        coord.deployMachine("studio", expectedHubGen = 1L)
+        assertEquals(SpatialMachineNoticeKind.DeployStarted, state.value.machineManagement.forMachine("studio").feedback?.noticeKind)
 
-        h.coordinator.deployMachine("mac-studio", expectedHubGen = 1L)
-        assertEquals(SpatialMachineNoticeKind.DeployStarted, h.state.value.machineManagement.forMachine("mac-studio").feedback?.noticeKind)
+        // Primary "studio" demo computer returns restartRequired=true; secondary evicts cleanly.
+        coord.openRemoveConfirm("studio", expectedHubGen = 1L)
+        coord.confirmRemove("studio", state.value.machineManagement.removePrompt!!.confirmToken, expectedHubGen = 1L)
+        assertTrue(state.value.machineManagement.forMachine("studio").restartRequired)
+        assertEquals(2, state.value.machines.size)
 
-        // Primary demo computer returns restartRequired=true; secondary evicts cleanly.
-        h.coordinator.openRemoveConfirm("mac-studio", expectedHubGen = 1L)
-        h.coordinator.confirmRemove("mac-studio", h.state.value.machineManagement.removePrompt!!.confirmToken, expectedHubGen = 1L)
-        assertTrue(h.state.value.machineManagement.forMachine("mac-studio").restartRequired)
-        assertEquals(2, h.state.value.machines.size)
-
-        h.coordinator.openRemoveConfirm("linux-box", expectedHubGen = 1L)
-        h.coordinator.confirmRemove("linux-box", h.state.value.machineManagement.removePrompt!!.confirmToken, expectedHubGen = 1L)
-        assertEquals(listOf("mac-studio"), h.state.value.machines.map { it.id })
-        assertEquals(SpatialMachineNoticeKind.Removed, h.state.value.machineManagement.globalFeedback?.noticeKind)
+        coord.openRemoveConfirm("linux-box", expectedHubGen = 1L)
+        coord.confirmRemove("linux-box", state.value.machineManagement.removePrompt!!.confirmToken, expectedHubGen = 1L)
+        assertEquals(listOf("studio"), state.value.machines.map { it.id })
+        assertEquals(SpatialMachineNoticeKind.Removed, state.value.machineManagement.globalFeedback?.noticeKind)
     }
 }

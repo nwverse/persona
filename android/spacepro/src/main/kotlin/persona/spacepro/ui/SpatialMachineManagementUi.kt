@@ -37,6 +37,7 @@ import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import persona.core.contracts.Machine
 import persona.core.contracts.api.AgentLauncher
+import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.LauncherQuotaAnswer
 import persona.core.contracts.api.QuotaWindow
 import persona.spacepro.R
@@ -158,9 +159,10 @@ internal fun SpatialGatewayQuotasSection(
                     color = palette.secondaryInk,
                 )
             }
-            !quotas.error.isNullOrBlank() && quotas.gateways.isEmpty() -> {
+            (quotas.failed || !quotas.error.isNullOrBlank()) && quotas.gateways.isEmpty() -> {
                 Text(
-                    text = quotas.error,
+                    text = quotas.error?.takeIf(String::isNotBlank)
+                        ?: stringResource(R.string.spacepro_machine_mgmt_err_failed),
                     style = spatialMetaStyle(),
                     color = palette.dangerAccent,
                 )
@@ -173,9 +175,11 @@ internal fun SpatialGatewayQuotasSection(
                 )
             }
             else -> {
-                if (!quotas.error.isNullOrBlank()) {
+                if (quotas.failed || !quotas.error.isNullOrBlank()) {
+                    val errText = quotas.error?.takeIf(String::isNotBlank)
+                        ?: stringResource(R.string.spacepro_machine_mgmt_err_failed)
                     Text(
-                        text = quotas.error,
+                        text = stringResource(R.string.spacepro_machine_mgmt_cached_refresh_failed_fmt, errText),
                         style = spatialMetaStyle(),
                         color = palette.dangerAccent,
                     )
@@ -207,13 +211,17 @@ internal fun SpatialMachineManagementSection(
     val mm = state.machineManagement
     val detail = mm.forMachine(mid)
     val isDemo = state.workspaceMode == WorkspaceMode.Demo
+    val isRevokedLive = !isDemo && (
+        state.workspaceMode == WorkspaceMode.Unpaired ||
+            (state.workspaceMode as? WorkspaceMode.Live)?.connectionState == ConnectionState.Revoked
+        )
     val canRename = SpatialMachineManagementModel.canRename(isDemo, state.hubFeatures)
     val canRemove = SpatialMachineManagementModel.canRemove(isDemo, state.hubFeatures)
     val activeRenameDraft = mm.renameDraft?.takeIf { it.machineId == mid }
     val activeRemovePrompt = mm.removePrompt?.takeIf { it.machineId == mid }
 
     LaunchedEffect(expanded, mid, state.workspaceMode, state.machineManagement.hubGeneration) {
-        if (expanded) {
+        if (expanded && !isRevokedLive) {
             callbacks.onLoadRuntime(mid, false)
         }
     }
@@ -675,7 +683,7 @@ private fun SpatialMachineHerdrCard(
             val herdr = detail.herdr
             if (herdr != null && !detail.herdrUnsupported) {
                 val (statusLabel, accent) = when {
-                    herdr.running -> stringResource(R.string.spacepro_machine_mgmt_herdr_running) to palette.unreadDot
+                    herdr.running -> stringResource(R.string.spacepro_machine_mgmt_herdr_running) to palette.positiveText
                     herdr.known -> stringResource(R.string.spacepro_machine_mgmt_herdr_stopped) to palette.workingText
                     else -> stringResource(R.string.spacepro_machine_mgmt_herdr_unknown) to palette.secondaryInk
                 }
@@ -705,36 +713,48 @@ private fun SpatialMachineHerdrCard(
                     color = palette.secondaryInk,
                 )
             }
-            !detail.herdrError.isNullOrBlank() && detail.herdr == null -> {
+            (detail.herdrFailed || !detail.herdrError.isNullOrBlank()) && detail.herdr == null -> {
                 Text(
-                    text = detail.herdrError,
+                    text = detail.herdrError?.takeIf(String::isNotBlank)
+                        ?: stringResource(R.string.spacepro_machine_mgmt_err_failed),
                     style = spatialMetaStyle(),
                     color = palette.dangerAccent,
                 )
             }
-            detail.herdr != null && !detail.herdr.running -> {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Button(
-                        onClick = onStartHerdr,
-                        enabled = machine.online && !detail.herdrStarting && !detail.removing,
-                        size = ButtonDefaults.Regular,
-                        modifier = Modifier.spatialCompactHitTarget(),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = palette.controlFill,
-                            contentColor = palette.primaryInk,
-                        ),
+            detail.herdr != null -> {
+                if (detail.herdrFailed || !detail.herdrError.isNullOrBlank()) {
+                    val errText = detail.herdrError?.takeIf(String::isNotBlank)
+                        ?: stringResource(R.string.spacepro_machine_mgmt_err_failed)
+                    Text(
+                        text = stringResource(R.string.spacepro_machine_mgmt_cached_refresh_failed_fmt, errText),
+                        style = spatialMetaStyle(),
+                        color = palette.dangerAccent,
+                    )
+                }
+                if (!detail.herdr.running) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = stringResource(
-                                if (detail.herdrStarting) R.string.spacepro_machine_mgmt_herdr_starting
-                                else R.string.spacepro_machine_mgmt_herdr_start,
+                        Button(
+                            onClick = onStartHerdr,
+                            enabled = machine.online && !detail.herdrStarting && !detail.removing,
+                            size = ButtonDefaults.Regular,
+                            modifier = Modifier.spatialCompactHitTarget(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = palette.controlFill,
+                                contentColor = palette.primaryInk,
                             ),
-                            style = spatialMetaStyle(),
-                            maxLines = 1,
-                        )
+                        ) {
+                            Text(
+                                text = stringResource(
+                                    if (detail.herdrStarting) R.string.spacepro_machine_mgmt_herdr_starting
+                                    else R.string.spacepro_machine_mgmt_herdr_start,
+                                ),
+                                style = spatialMetaStyle(),
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             }
@@ -771,9 +791,10 @@ private fun SpatialMachineLaunchersCard(
                     color = palette.secondaryInk,
                 )
             }
-            !detail.launchersError.isNullOrBlank() && detail.launchers.isEmpty() -> {
+            (detail.launchersFailed || !detail.launchersError.isNullOrBlank()) && detail.launchers.isEmpty() -> {
                 Text(
-                    text = detail.launchersError,
+                    text = detail.launchersError?.takeIf(String::isNotBlank)
+                        ?: stringResource(R.string.spacepro_machine_mgmt_err_failed),
                     style = spatialMetaStyle(),
                     color = palette.dangerAccent,
                 )
@@ -786,6 +807,15 @@ private fun SpatialMachineLaunchersCard(
                 )
             }
             else -> {
+                if (detail.launchersFailed || !detail.launchersError.isNullOrBlank()) {
+                    val errText = detail.launchersError?.takeIf(String::isNotBlank)
+                        ?: stringResource(R.string.spacepro_machine_mgmt_err_failed)
+                    Text(
+                        text = stringResource(R.string.spacepro_machine_mgmt_cached_refresh_failed_fmt, errText),
+                        style = spatialMetaStyle(),
+                        color = palette.dangerAccent,
+                    )
+                }
                 detail.launchers.forEach { launcher ->
                     SpatialMachineLauncherRow(
                         machineId = machineId,
@@ -885,13 +915,27 @@ private fun SpatialMachineLauncherRow(
         }
 
         if (quotaState != null) {
+            val hasQuotaError = quotaState.failed || !quotaState.error.isNullOrBlank()
+            val quotaErrText = quotaState.error?.takeIf(String::isNotBlank)
+                ?: stringResource(R.string.spacepro_machine_mgmt_err_failed)
+            val answerAlreadyDisplaysSameError = quotaState.answer != null &&
+                quotaState.answer.quota == null &&
+                !quotaState.answer.unsupported &&
+                SpatialMachineManagementModel.redactErrorText(quotaState.answer.error) == quotaState.error
+            if (hasQuotaError && quotaState.answer != null && !answerAlreadyDisplaysSameError) {
+                Text(
+                    text = stringResource(R.string.spacepro_machine_mgmt_cached_refresh_failed_fmt, quotaErrText),
+                    style = spatialMetaStyle(),
+                    color = palette.dangerAccent,
+                )
+            }
             when {
                 quotaState.answer != null -> SpatialQuotaAnswerCard(
                     answer = quotaState.answer,
                     fallbackMachineId = machineId,
                 )
-                !quotaState.error.isNullOrBlank() -> Text(
-                    text = quotaState.error,
+                hasQuotaError -> Text(
+                    text = quotaErrText,
                     style = spatialMetaStyle(),
                     color = palette.dangerAccent,
                 )
@@ -949,13 +993,17 @@ private fun SpatialQuotaAnswerCard(
             SpatialQuotaWindowBar(window = window)
         }
         quota.pools.forEach { pool ->
+            val redactedDetail = SpatialMachineManagementModel.redactErrorText(pool.detail)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = listOfNotNull(pool.name.takeIf(String::isNotBlank), pool.detail?.takeIf(String::isNotBlank)).joinToString(" — "),
+                    text = listOfNotNull(
+                        pool.name.takeIf(String::isNotBlank),
+                        redactedDetail?.takeIf(String::isNotBlank),
+                    ).joinToString(" — "),
                     style = spatialMetaStyle(),
                     color = palette.secondaryInk,
                     modifier = Modifier.weight(1f),
@@ -963,13 +1011,16 @@ private fun SpatialQuotaAnswerCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 pool.state?.takeIf(String::isNotBlank)?.let { st ->
-                    val poolAccent = when (st.lowercase()) {
-                        "ok", "available" -> palette.positiveText
-                        "cooldown", "partial" -> palette.workingText
-                        "exhausted", "error", "restricted", "unavailable" -> palette.dangerAccent
-                        else -> palette.secondaryInk
+                    val lower = st.trim().lowercase()
+                    val (poolLabel, poolAccent) = when (lower) {
+                        "ok", "available" -> stringResource(R.string.spacepro_machine_mgmt_pool_available) to palette.positiveText
+                        "cooldown" -> stringResource(R.string.spacepro_machine_mgmt_pool_cooldown) to palette.workingText
+                        "partial" -> stringResource(R.string.spacepro_machine_mgmt_pool_partial) to palette.workingText
+                        "exhausted" -> stringResource(R.string.spacepro_machine_mgmt_pool_exhausted) to palette.dangerAccent
+                        "error", "restricted", "unavailable" -> stringResource(R.string.spacepro_machine_mgmt_pool_unavailable) to palette.dangerAccent
+                        else -> st to palette.secondaryInk
                     }
-                    WorkbenchTag(label = st, accent = poolAccent)
+                    WorkbenchTag(label = poolLabel, accent = poolAccent)
                 }
             }
             pool.windows.forEach { window ->
@@ -980,7 +1031,7 @@ private fun SpatialQuotaAnswerCard(
             Text(
                 text = stringResource(
                     R.string.spacepro_machine_mgmt_quota_usage_fmt,
-                    u.label.ifBlank { "Usage" },
+                    u.label.ifBlank { stringResource(R.string.spacepro_machine_mgmt_quota_usage_default_label) },
                     u.requests,
                     SpatialMachineManagementModel.formatCompactCount(u.tokens),
                 ),
@@ -990,7 +1041,7 @@ private fun SpatialQuotaAnswerCard(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        quota.note?.takeIf(String::isNotBlank)?.let { note ->
+        SpatialMachineManagementModel.redactErrorText(quota.note)?.takeIf(String::isNotBlank)?.let { note ->
             Text(text = note, style = spatialMetaStyle(), color = palette.secondaryInk)
         }
     }
@@ -1000,7 +1051,10 @@ private fun SpatialQuotaAnswerCard(
 private fun SpatialQuotaWindowBar(window: QuotaWindow) {
     val palette = LocalSpatialPalette.current
     val ratio = SpatialMachineManagementModel.quotaRatio(window)
-    val amount = SpatialMachineManagementModel.formatQuotaWindowAmount(window)
+    val amount = SpatialMachineManagementModel.formatQuotaWindowAmount(
+        window = window,
+        requestsSuffix = stringResource(R.string.spacepro_machine_mgmt_quota_unit_requests),
+    )
     val fill = when {
         window.exhausted || (ratio != null && ratio >= 0.9f) -> palette.dangerAccent
         ratio != null && ratio >= 0.7f -> palette.workingDot

@@ -69,6 +69,7 @@ data class SpatialLauncherQuotaState(
     val loading: Boolean = false,
     val answer: LauncherQuotaAnswer? = null,
     val error: String? = null,
+    val failed: Boolean = false,
 )
 
 /** Per-machine management, Herdr runtime, launcher roster, and quota state. */
@@ -78,10 +79,12 @@ data class SpatialMachineDetailManagementState(
     val herdrStarting: Boolean = false,
     val herdrUnsupported: Boolean = false,
     val herdrError: String? = null,
+    val herdrFailed: Boolean = false,
     val launchers: List<AgentLauncher> = emptyList(),
     val launchersLoaded: Boolean = false,
     val launchersLoading: Boolean = false,
     val launchersError: String? = null,
+    val launchersFailed: Boolean = false,
     val quotaByLauncher: Map<String, SpatialLauncherQuotaState> = emptyMap(),
     val reconnecting: Boolean = false,
     val deploying: Boolean = false,
@@ -98,6 +101,17 @@ data class SpatialGatewayQuotasState(
     val unsupported: Boolean = false,
     val gateways: List<LauncherQuotaAnswer> = emptyList(),
     val error: String? = null,
+    val failed: Boolean = false,
+)
+
+/** Localized strings bundle for Demo machine management fixtures (English defaults for pure JVM tests). */
+data class SpatialMachineDemoStrings(
+    val outdatedHint: String = "Update recommended for full tool streaming",
+    val usageToday: String = "Today",
+    val windowFiveHour: String = "5-hour window",
+    val windowMonthlyBudget: String = "Monthly budget",
+    val windowWeeklyQuota: String = "Weekly quota",
+    val poolHealthyDetail: String = "Healthy capacity",
 )
 
 /** Root Wave 45 Native Machine Management slice stored in [SpatialUiState]. */
@@ -145,9 +159,24 @@ object SpatialMachineManagementModel {
     const val FEATURE_MACHINE_REMOVE = "machine_remove"
     const val MAX_MACHINE_NAME_LENGTH = 40
     const val MAX_ERROR_DETAIL_CHARS = 180
+    const val GATEWAY_QUOTAS_LIST_KEY = "infra:gateway_quotas"
 
-    private val secretPattern = Regex(
-        """(?i)(bearer\s+[a-z0-9._\-+/=]+|authorization\s*[:=]\s*\S+|token\s*[:=]\s*["']?[a-z0-9._\-+/=]{6,}["']?|sk-[a-z0-9_\-]{8,})""",
+    fun machineCardListKey(machineId: String): String = "machine:$machineId"
+
+    private val authHeaderPattern = Regex(
+        """(?i)(?:proxy-)?authorization\s*[:=]\s*(?:(?:bearer|basic|token|digest|negotiate|aws4-hmac-sha256)\s+)?[^\s,;]+""",
+    )
+    private val schemeSecretPattern = Regex(
+        """(?i)\b(?:bearer|basic)\s+[a-z0-9._\-+/=:]{4,}""",
+    )
+    private val kvSecretPattern = Regex(
+        """(?i)\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|x-api-key|token|secret|password|passwd|cookie|set-cookie)\s*[:=]\s*["']?[^\s"',;]+["']?""",
+    )
+    private val prefixedKeyPattern = Regex(
+        """(?i)\b(?:sk-[a-z0-9_\-]{6,}|gh[pousr]_[a-z0-9]{10,}|pk_[a-z0-9_\-]{8,}|xox[baprs]-[a-z0-9\-]{8,})""",
+    )
+    private val urlUserinfoPattern = Regex(
+        """(?i)\b([a-z][a-z0-9+.\-]*://)[^/\s@]+@""",
     )
     private val privateIpPattern = Regex(
         """\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b""",
@@ -165,15 +194,19 @@ object SpatialMachineManagementModel {
      * - Otherwise must be single-line, contain no ISO control characters, and be at most 40 Unicode code points.
      */
     fun validateRenameInput(raw: String): SpatialMachineRenameValidation {
-        if (raw.contains('\n') || raw.contains('\r')) return SpatialMachineRenameValidation.Invalid
+        if (raw.any { isDisallowedLineBreak(it) }) return SpatialMachineRenameValidation.Invalid
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return SpatialMachineRenameValidation.Valid("")
-        if (trimmed.any { it.isISOControl() }) return SpatialMachineRenameValidation.Invalid
+        if (trimmed.any { it.isISOControl() || isDisallowedLineBreak(it) }) return SpatialMachineRenameValidation.Invalid
         if (trimmed.codePointCount(0, trimmed.length) > MAX_MACHINE_NAME_LENGTH) {
             return SpatialMachineRenameValidation.Invalid
         }
         return SpatialMachineRenameValidation.Valid(trimmed)
     }
+
+    private fun isDisallowedLineBreak(ch: Char): Boolean =
+        ch == '\n' || ch == '\r' || ch == '\u0085' || ch == '\u2028' || ch == '\u2029' ||
+            Character.getType(ch).let { it == Character.LINE_SEPARATOR.toInt() || it == Character.PARAGRAPH_SEPARATOR.toInt() }
 
     fun codePointLength(text: String): Int =
         text.trim().let { if (it.isEmpty()) 0 else it.codePointCount(0, it.length) }
@@ -209,7 +242,7 @@ object SpatialMachineManagementModel {
         return ratio?.coerceIn(0.0, 1.0)?.toFloat()
     }
 
-    fun formatQuotaWindowAmount(window: QuotaWindow): String? {
+    fun formatQuotaWindowAmount(window: QuotaWindow, requestsSuffix: String = "req"): String? {
         val used = window.used?.takeIf(Double::isFinite)
         val limit = window.limit?.takeIf { it.isFinite() && it > 0.0 }
         val unit = window.unit?.trim()?.lowercase(Locale.ROOT).orEmpty()
@@ -218,7 +251,7 @@ object SpatialMachineManagementModel {
                 "usd" -> String.format(Locale.US, "$%.2f / $%.2f", used, limit)
                 "percent" -> "${used.roundToInt().coerceIn(0, 100)}% / ${limit.roundToInt()}%"
                 "tokens" -> "${formatCompactCount(used.toLong())} / ${formatCompactCount(limit.toLong())}"
-                "requests" -> "${formatCompactCount(used.toLong())} / ${formatCompactCount(limit.toLong())} req"
+                "requests" -> "${formatCompactCount(used.toLong())} / ${formatCompactCount(limit.toLong())} $requestsSuffix"
                 "credits" -> String.format(Locale.US, "%.1f / %.1f", used, limit)
                 else -> "${formatCompactNumber(used)} / ${formatCompactNumber(limit)}"
             }
@@ -259,7 +292,10 @@ object SpatialMachineManagementModel {
         val hf = error as? HubFailure
         if (hf != null) {
             val code = hf.code?.trim()?.lowercase(Locale.ROOT).orEmpty()
-            val detail = redactErrorText(hf.message)
+            val rawDetail = hf.userMessage?.takeIf(String::isNotBlank)
+                ?: hf.detail?.takeIf(String::isNotBlank)
+                ?: hf.message.takeUnless { it == hf.kind.name }
+            val detail = redactErrorText(rawDetail)
             val kind = when {
                 hf.kind == HubError.NoNetwork ||
                     hf.kind == HubError.Timeout ||
@@ -283,7 +319,11 @@ object SpatialMachineManagementModel {
         val firstLine = raw?.lineSequence()?.firstOrNull { it.isNotBlank() }?.trim() ?: return null
         if (firstLine.isEmpty()) return null
         val cleaned = firstLine
-            .replace(secretPattern, "[redacted]")
+            .replace(urlUserinfoPattern, "$1[redacted]@")
+            .replace(authHeaderPattern, "[redacted]")
+            .replace(schemeSecretPattern, "[redacted]")
+            .replace(kvSecretPattern, "[redacted]")
+            .replace(prefixedKeyPattern, "[redacted]")
             .replace(privateIpPattern, "[private-host]")
             .replace(Regex("""\s+"""), " ")
             .trim()
@@ -304,7 +344,10 @@ object SpatialMachineManagementModel {
         else -> HerdrState(autostart = true, running = true, known = true)
     }
 
-    fun demoLaunchers(machine: Machine): List<AgentLauncher> {
+    fun demoLaunchers(
+        machine: Machine,
+        strings: SpatialMachineDemoStrings = SpatialMachineDemoStrings(),
+    ): List<AgentLauncher> {
         val isSecondary = machine.id.contains("linux", ignoreCase = true) ||
             machine.os?.contains("linux", ignoreCase = true) == true
         return buildList {
@@ -332,7 +375,7 @@ object SpatialMachineManagementModel {
                     health = LauncherHealth(
                         state = if (isSecondary) "degraded" else "ok",
                         kind = if (isSecondary) "cli_outdated" else null,
-                        error = if (isSecondary) "Update recommended for full tool streaming" else null,
+                        error = if (isSecondary) strings.outdatedHint else null,
                     ),
                 ),
             )
@@ -351,7 +394,11 @@ object SpatialMachineManagementModel {
         }
     }
 
-    fun demoLauncherQuota(machineId: String, launcherName: String): LauncherQuotaAnswer = when (launcherName.lowercase(Locale.ROOT)) {
+    fun demoLauncherQuota(
+        machineId: String,
+        launcherName: String,
+        strings: SpatialMachineDemoStrings = SpatialMachineDemoStrings(),
+    ): LauncherQuotaAnswer = when (launcherName.lowercase(Locale.ROOT)) {
         "claude" -> LauncherQuotaAnswer(
             machine = machineId,
             checkedAt = "2026-12-23T17:00:00Z",
@@ -360,14 +407,14 @@ object SpatialMachineManagementModel {
                 gatewayName = "Anthropic API",
                 keyName = "studio-team-primary",
                 usage = listOf(
-                    QuotaUsage(label = "Today", requests = 148, tokens = 1_420_000, costUsd = 4.82),
+                    QuotaUsage(label = strings.usageToday, requests = 148, tokens = 1_420_000, costUsd = 4.82),
                 ),
                 budget = listOf(
-                    QuotaWindow(label = "5-hour window", usedRatio = 0.34, used = 34.0, limit = 100.0, unit = "percent"),
-                    QuotaWindow(label = "Monthly budget", usedRatio = 0.42, used = 84.0, limit = 200.0, unit = "usd"),
+                    QuotaWindow(label = strings.windowFiveHour, usedRatio = 0.34, used = 34.0, limit = 100.0, unit = "percent"),
+                    QuotaWindow(label = strings.windowMonthlyBudget, usedRatio = 0.42, used = 84.0, limit = 200.0, unit = "usd"),
                 ),
                 pools = listOf(
-                    QuotaPool(name = "Claude Pro Max", state = "available", detail = "Healthy capacity"),
+                    QuotaPool(name = "Claude Pro Max", state = "available", detail = strings.poolHealthyDetail),
                 ),
             ),
         )
@@ -379,10 +426,10 @@ object SpatialMachineManagementModel {
                 gatewayName = "OpenAI Gateway",
                 keyName = "codex-workspace",
                 usage = listOf(
-                    QuotaUsage(label = "Today", requests = 64, tokens = 580_000, costUsd = 2.15),
+                    QuotaUsage(label = strings.usageToday, requests = 64, tokens = 580_000, costUsd = 2.15),
                 ),
                 budget = listOf(
-                    QuotaWindow(label = "Weekly quota", usedRatio = 0.61, used = 61.0, limit = 100.0, unit = "percent"),
+                    QuotaWindow(label = strings.windowWeeklyQuota, usedRatio = 0.61, used = 61.0, limit = 100.0, unit = "percent"),
                 ),
                 pools = listOf(
                     QuotaPool(name = "Codex Plus", state = "ok"),
@@ -396,11 +443,14 @@ object SpatialMachineManagementModel {
         )
     }
 
-    fun demoGatewayQuotas(machines: List<Machine>): List<LauncherQuotaAnswer> {
+    fun demoGatewayQuotas(
+        machines: List<Machine>,
+        strings: SpatialMachineDemoStrings = SpatialMachineDemoStrings(),
+    ): List<LauncherQuotaAnswer> {
         val primaryId = machines.firstOrNull()?.id ?: "mac-studio"
         return listOf(
-            demoLauncherQuota(primaryId, "claude"),
-            demoLauncherQuota(primaryId, "codex"),
+            demoLauncherQuota(primaryId, "claude", strings),
+            demoLauncherQuota(primaryId, "codex", strings),
         )
     }
 }

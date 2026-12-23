@@ -381,6 +381,12 @@ internal class SpatialHubRuntime(
     /** Monotonic counter bumped on every live `MachinesEvent` under [hubStorageLock]. */
     var machinesEventSeq: Long = 0L
 
+    /**
+     * Monotonic roster authority counter bumped on every accepted `MachinesEvent`, accepted HTTP
+     * snapshot machines commit, and locally committed machine rename/remove under [hubStorageLock].
+     */
+    var machinesRosterAuthoritySeq: Long = 0L
+
     /** Monotonic counter bumped on every live `SessionsEvent` / `SessionRowEvent` under [hubStorageLock]. */
     var sessionsEventSeq: Long = 0L
 

@@ -165,6 +165,7 @@ internal class SpatialServerEventDispatcher(
             is MachinesEvent -> synchronized(runtime.hubStorageLock) {
                 if (runtime.lifecycleGen != hubGen) return
                 runtime.machinesEventSeq += 1L
+                runtime.machinesRosterAuthoritySeq += 1L
                 state.update { current ->
                     runtime.reconcileMachinesForRemoteScreenLocked(current, event.machines)
                 }

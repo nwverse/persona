@@ -632,7 +632,8 @@ class SpatialAppController(
         activeScopeLocked = { runtime.hubCoroutineScope },
         activeLiveConnectionLocked = { runtime.activeLiveConnection },
         activeDemoHubLocked = { runtime.activeDemoHub },
-        currentMachinesEventSeqLocked = { runtime.machinesEventSeq },
+        currentMachinesRosterAuthoritySeqLocked = { runtime.machinesRosterAuthoritySeq },
+        advanceMachinesRosterAuthoritySeqLocked = { runtime.machinesRosterAuthoritySeq += 1L },
         onReconcileMachinesLocked = runtime::reconcileMachinesForRemoteScreenLocked,
         onMachinesChanged = { hubGen ->
             if (runtime.isCurrentHubGen(hubGen)) {
@@ -642,6 +643,21 @@ class SpatialAppController(
                 } else {
                     connectionCoordinator.requestLiveSnapshotRefresh(hubGen, null)
                 }
+            }
+        },
+        demoStringsProvider = {
+            val ctx = runtime.appContext?.let { SpatialLocale.wrapContext(it, _state.value.selectedLanguageTag) }
+            if (ctx == null) {
+                SpatialMachineDemoStrings()
+            } else {
+                SpatialMachineDemoStrings(
+                    outdatedHint = ctx.getString(persona.spacepro.R.string.spacepro_machine_mgmt_demo_outdated_hint),
+                    usageToday = ctx.getString(persona.spacepro.R.string.spacepro_machine_mgmt_demo_usage_today),
+                    windowFiveHour = ctx.getString(persona.spacepro.R.string.spacepro_machine_mgmt_demo_window_5h),
+                    windowMonthlyBudget = ctx.getString(persona.spacepro.R.string.spacepro_machine_mgmt_demo_window_monthly),
+                    windowWeeklyQuota = ctx.getString(persona.spacepro.R.string.spacepro_machine_mgmt_demo_window_weekly),
+                    poolHealthyDetail = ctx.getString(persona.spacepro.R.string.spacepro_machine_mgmt_demo_pool_healthy),
+                )
             }
         },
     )
@@ -4075,6 +4091,10 @@ class SpatialAppController(
         runtime.machinesEventSeq
     }
 
+    internal fun currentMachinesRosterAuthoritySeqForTest(): Long = synchronized(runtime.hubStorageLock) {
+        runtime.machinesRosterAuthoritySeq
+    }
+
     internal fun applyDashboardMetricsForTest(
         fullMetrics: Map<String, persona.core.contracts.MachineMetrics>?,
         dashboardOrderSeq: Long? = null,
@@ -4097,9 +4117,12 @@ class SpatialAppController(
         interactions: List<Interaction>? = null,
         mainAssistantId: String? = null,
         startMachinesEventSeq: Long? = null,
+        startRosterAuthoritySeq: Long? = null,
     ) {
         val (hubGen, confirmedRemovals, promotedTerminals) = synchronized(runtime.hubStorageLock) {
-            val authoritativeMachines = if (startMachinesEventSeq == null || runtime.machinesEventSeq == startMachinesEventSeq) {
+            val eventsMatch = startMachinesEventSeq == null || runtime.machinesEventSeq == startMachinesEventSeq
+            val rosterMatch = startRosterAuthoritySeq == null || runtime.machinesRosterAuthoritySeq == startRosterAuthoritySeq
+            val authoritativeMachines = if (eventsMatch && rosterMatch) {
                 machines
             } else {
                 null

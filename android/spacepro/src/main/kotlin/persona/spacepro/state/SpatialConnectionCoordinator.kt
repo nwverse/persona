@@ -1684,6 +1684,7 @@ internal class SpatialConnectionCoordinator(
                     val revoked = connState == ConnectionState.Revoked
                     if (revoked) {
                         serverSettingsCoordinator.clearLocked()
+                        machineManagementCoordinator?.clearLocked()
                     }
                     // R31-P1-1: Advance listing-specific authority generation on connection loss so any in-flight
                     // pre-disconnect listing cannot restore extensionsAuthoritative=true when it later finishes!
@@ -1723,6 +1724,7 @@ internal class SpatialConnectionCoordinator(
                                 current.hubParity
                             },
                             serverSettings = if (revoked) SpatialServerSettingsState(hubGeneration = hubGen) else current.serverSettings,
+                            machineManagement = if (revoked) SpatialMachineManagementState(hubGeneration = hubGen) else current.machineManagement,
                         )
                     }
                 }
@@ -1858,6 +1860,7 @@ internal class SpatialConnectionCoordinator(
             updated
         }
         if (machines != null) {
+            runtime.machinesRosterAuthoritySeq += 1L
             machineManagementCoordinator?.onMachinesUpdatedLocked(runtime.lifecycleGen, machines)
         }
         val departed = departedReviewerKey?.let { sessionStreamCoordinator.buildCleanupDeltaLocked(listOf(it)) }
@@ -1898,12 +1901,14 @@ internal class SpatialConnectionCoordinator(
     ): Boolean {
         val fetchSnapshotSeq: Long
         val startMachinesSeq: Long
+        val startRosterAuthoritySeq: Long
         val startInteractionsSeq: Long
         synchronized(runtime.hubStorageLock) {
             if (runtime.lifecycleGen != hubGen || runtime.activeLiveConnection !== connection) return false
             snapshotSeq += 1L
             fetchSnapshotSeq = snapshotSeq
             startMachinesSeq = runtime.machinesEventSeq
+            startRosterAuthoritySeq = runtime.machinesRosterAuthoritySeq
             startInteractionsSeq = runtime.interactionsEventSeq
         }
         // Parallel snapshot hydration cuts reconnect latency up to 4x vs sequential fetches.
@@ -2010,8 +2015,15 @@ internal class SpatialConnectionCoordinator(
                 replayed
             }
             sessionsReconciled = authoritativeSessions != null
-            // Skip older HTTP machines list if a newer live MachinesEvent already arrived while the fetch was in flight.
-            val authoritativeMachines = if (runtime.machinesEventSeq == startMachinesSeq) machines else null
+            // Skip older HTTP machines list if a newer live MachinesEvent, snapshot, or local mutation already committed while the fetch was in flight.
+            val authoritativeMachines = if (
+                runtime.machinesEventSeq == startMachinesSeq &&
+                runtime.machinesRosterAuthoritySeq == startRosterAuthoritySeq
+            ) {
+                machines
+            } else {
+                null
+            }
             val previousSessionKeys = state.value.sessions.mapTo(HashSet(state.value.sessions.size)) { it.key }
             val result = reconcileLiveSnapshotLocked(
                 machines = authoritativeMachines,

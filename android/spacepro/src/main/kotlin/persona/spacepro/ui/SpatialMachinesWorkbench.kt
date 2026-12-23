@@ -34,6 +34,7 @@ import persona.core.contracts.Machine
 import persona.core.contracts.MetricRange
 import persona.spacepro.R
 import persona.spacepro.state.GlanceLoad
+import persona.spacepro.state.SpatialMachineManagementModel
 import persona.spacepro.state.SpatialUiState
 
 @Composable
@@ -77,7 +78,9 @@ internal fun SpatialMachinesWorkbench(
     }
     var expandedTerminalsMachineId by rememberSaveable { mutableStateOf<String?>(null) }
     var expandedWorktreesMachineId by rememberSaveable { mutableStateOf<String?>(null) }
-    var expandedManagementMachineId by rememberSaveable { mutableStateOf<String?>(null) }
+    var expandedManagementMachineId by rememberSaveable(state.machineManagement.hubGeneration) {
+        mutableStateOf<String?>(null)
+    }
 
     Column(
         modifier = modifier,
@@ -111,14 +114,14 @@ internal fun SpatialMachinesWorkbench(
             contentPadding = PaddingValues(bottom = 140.dp),
             verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
         ) {
-            item(key = "spacepro_gateway_quotas") {
+            item(key = SpatialMachineManagementModel.GATEWAY_QUOTAS_LIST_KEY) {
                 SpatialGatewayQuotasSection(
                     quotas = state.machineManagement.gatewayQuotas,
                     onToggleExpanded = machineManagementCallbacks.onToggleGatewayQuotas,
                     onRefresh = machineManagementCallbacks.onRefreshGatewayQuotas,
                 )
             }
-            items(cards, key = { it.machine.id }) { card ->
+            items(cards, key = { SpatialMachineManagementModel.machineCardListKey(it.machine.id) }) { card ->
                 val machine = card.machine
                 Column(
                     modifier = Modifier
