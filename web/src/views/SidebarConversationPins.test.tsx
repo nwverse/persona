@@ -27,7 +27,7 @@ import { initI18n, t } from "../i18n";
 import { resetConversationPinMutations } from "../lib/assistant-conversation-pin-actions";
 import { resetDirectionNames } from "../lib/direction-names";
 import { resetManagerChoice } from "../lib/manager-choice";
-import { resetSidebarRowDisplay, setSidebarRowDisplayOption } from "../lib/sidebar-display-settings";
+import { resetSidebarRowDisplay, setSidebarRowDisplayOption } from "../lib/sidebar-display";
 import { connect, flushPushes, refresh, reset } from "../lib/store";
 import type { ConversationPin, Session } from "../lib/types";
 import { Sidebar } from "./shell/navigation/Sidebar";

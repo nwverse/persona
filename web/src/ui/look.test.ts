@@ -5,12 +5,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { contrast, pageToken } from "./extension-theme";
 import {
   ACCENT_PRESETS, accentChoice, accentCSS, accentTokens, applyLook, DEFAULT_GLASS_TRANSLUCENCY, glassTranslucency, personaAccent,
-  PRESET_COLORS, replyHighlight, REPLY_HIGHLIGHT_KEY, REPLY_HIGHLIGHTS, savedPersonaAccent, setExtensionThemeActive, setPersonaAccent,
-  surfaceStyle, textSize, UI_PRESET_KEY, uiPreset,
-  trayHeight, TRAY_HEIGHT_KEY,
+  PRESET_COLORS, replyHighlight, REPLY_HIGHLIGHT_KEY, REPLY_HIGHLIGHTS, savedPersonaAccent, setAccentChoice, setExtensionThemeActive, setGlassTranslucency, setPersonaAccent,
+  setReplyHighlight, setSurfaceStyle, setTextSize, setUiPreset, surfaceStyle, textSize, UI_PRESET_KEY, uiPreset,
+  setTrayHeight, trayHeight, TRAY_HEIGHT_KEY,
   CHAT_WIDTH_KEY, CHAT_COMPOSER_WIDTH_KEY,
 } from "./look";
-import { setAccentChoice, setGlassTranslucency, setReplyHighlight, setSurfaceStyle, setTextSize, setTrayHeight, setUiPreset } from "./look-controls";
 import { chatComposerWidth, chatWidth, cycleChatWidth, setChatComposerWidth, setChatWidth } from "./look-chat";
 
 

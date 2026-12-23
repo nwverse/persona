@@ -6,19 +6,17 @@ import {
   chatWidths,
   replyHighlight,
   saveLook,
-  surfaceStyle,
-  textSize,
-  trayHeight,
-  uiPreset,
-} from "../../ui/look";
-import {
   setAccentChoice,
   setReplyHighlight,
   setSurfaceStyle,
   setTextSize,
   setTrayHeight,
   setUiPreset,
-} from "../../ui/look-controls";
+  surfaceStyle,
+  textSize,
+  trayHeight,
+  uiPreset,
+} from "../../ui/look";
 import { setTone, tone } from "../../ui/tone";
 import { setTheme, themePreference } from "../../views/theme";
 import { devicePrefReceiver } from "./device-prefs";

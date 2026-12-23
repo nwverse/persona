@@ -1,7 +1,25 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { DEFAULT_ROW_DISPLAY, getHiddenNavPages, getSidebarRowDisplay, HIDDEN_NAV_PAGES_KEY, isNavPageHidden, isProtectedNavPage, parseHiddenNavPages, parseRowDisplay, ROW_DISPLAY_KEY } from "./sidebar-display";
-import { isDefaultRowDisplay, resetHiddenNavPages, resetSidebarRowDisplay, restoreHiddenNavPages, restoreSidebarRowDisplay, setNavPageHidden, setSidebarRowDisplayOption, toggleNavPageHidden, toggleSidebarRowDisplayOption } from "./sidebar-display-settings";
+import {
+  DEFAULT_ROW_DISPLAY,
+  getHiddenNavPages,
+  getSidebarRowDisplay,
+  HIDDEN_NAV_PAGES_KEY,
+  isDefaultRowDisplay,
+  isNavPageHidden,
+  isProtectedNavPage,
+  parseHiddenNavPages,
+  parseRowDisplay,
+  resetHiddenNavPages,
+  resetSidebarRowDisplay,
+  restoreHiddenNavPages,
+  restoreSidebarRowDisplay,
+  ROW_DISPLAY_KEY,
+  setNavPageHidden,
+  setSidebarRowDisplayOption,
+  toggleNavPageHidden,
+  toggleSidebarRowDisplayOption,
+} from "./sidebar-display";
 
 beforeEach(() => {
   localStorage.clear();

@@ -4,8 +4,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { applyLook, DEFAULT_GLASS_TRANSLUCENCY } from "./look";
-import { useAccentChoice, useGlassTranslucency, useSurfaceStyle, useTextSize } from "./look-controls";
+import { applyLook, DEFAULT_GLASS_TRANSLUCENCY, useAccentChoice, useGlassTranslucency, useSurfaceStyle, useTextSize } from "./look";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

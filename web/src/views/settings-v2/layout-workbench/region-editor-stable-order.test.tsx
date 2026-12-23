@@ -31,7 +31,7 @@ import { setPairedToken } from "../../../lib/api";
 import { UI_PLACEMENTS_FEATURE } from "../../../lib/early-contract";
 import { resetManagerChoice } from "../../../lib/manager-choice";
 import { resetRoster } from "../../../lib/managers";
-import { resetHiddenNavPages, resetSidebarRowDisplay } from "../../../lib/sidebar-display-settings";
+import { resetHiddenNavPages, resetSidebarRowDisplay } from "../../../lib/sidebar-display";
 import { adoptSidebarOmitted, adoptSidebarPrefs, getSidebarPrefs, resetSidebarPrefs } from "../../../lib/sidebar-pages";
 import { connect, reset as resetStore } from "../../../lib/store";
 import { publicPlacementsSnapshot, type PrivatePlacements, type PublicPlacements } from "../../../lib/ui-placements-client";

@@ -14,22 +14,20 @@ import {
   isDefaultTimeSort,
   parseDirectionsOrder,
   parseTimeSortMode,
+  resetDirectionsOrder,
+  resetSidebarTimeSort,
   serializeTimeSortMode,
+  setDirectionsOrder,
+  setSidebarTimeSort,
   sortStabilizedByTime,
   TIME_SORT_DEBOUNCE_MS,
   TIME_SORT_DEFAULT,
   TIME_SORT_KEY,
+  TIME_SORT_MODES,
   timeBucketMs,
   useStabilizedTimeOrder,
   type SidebarTimeSortMode,
 } from "./sidebar-time-sort";
-import {
-  resetDirectionsOrder,
-  resetSidebarTimeSort,
-  setDirectionsOrder,
-  setSidebarTimeSort,
-  TIME_SORT_MODES,
-} from "./sidebar-time-sort-settings";
 import type { Session } from "./types";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

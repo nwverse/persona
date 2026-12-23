@@ -10,8 +10,15 @@ import { setPairedToken } from "../../../lib/api";
 import * as extensionSlots from "../../../lib/extension-slots";
 import { resetManagerChoice } from "../../../lib/manager-choice";
 import { resetRoster } from "../../../lib/managers";
-import { getHiddenNavPages, getSidebarRowDisplay } from "../../../lib/sidebar-display";
-import { isDefaultRowDisplay, resetHiddenNavPages, resetSidebarRowDisplay, setNavPageHidden, setSidebarRowDisplayOption } from "../../../lib/sidebar-display-settings";
+import {
+  getHiddenNavPages,
+  getSidebarRowDisplay,
+  isDefaultRowDisplay,
+  resetHiddenNavPages,
+  resetSidebarRowDisplay,
+  setNavPageHidden,
+  setSidebarRowDisplayOption,
+} from "../../../lib/sidebar-display";
 import {
   adoptSidebarOmitted,
   adoptSidebarPrefs,

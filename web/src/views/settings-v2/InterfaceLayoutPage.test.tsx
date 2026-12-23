@@ -35,7 +35,7 @@ import { resetRoster, setRoster, type Manager } from "../../lib/managers";
 import { adoptOverview, getOverviewPrefs, onOverviewSaved, type OverviewEntry } from "../../lib/overview-cards";
 import { resetSavedPrompts } from "../../lib/saved-prompts";
 import { SETTINGS_CATEGORY_GROUPS } from "../../lib/settings/compat-routes";
-import { resetHiddenNavPages, setNavPageHidden } from "../../lib/sidebar-display-settings";
+import { resetHiddenNavPages, setNavPageHidden } from "../../lib/sidebar-display";
 import { adoptSidebarPrefs, getSidebarPrefs, resetSidebarPrefs } from "../../lib/sidebar-pages";
 import { connect, reset as resetStore } from "../../lib/store";
 import {

@@ -6,17 +6,15 @@ import {
   activeDirectionId,
   DIRECTIONS_MAX_VISIBLE_DEFAULT,
   DIRECTIONS_MAX_VISIBLE_KEY,
+  DIRECTIONS_MAX_VISIBLE_PRESETS,
   directionFoldedCounts,
   directionRowKey,
   getDirectionsMaxVisible,
   parseDirectionsMaxVisible,
   partitionVisibleDirections,
-} from "./sidebar-directions";
-import {
-  DIRECTIONS_MAX_VISIBLE_PRESETS,
   resetDirectionsMaxVisible,
   setDirectionsMaxVisible,
-} from "./sidebar-directions-settings";
+} from "./sidebar-directions";
 import type { Session } from "./types";
 
 const conv = (session_id: string, extra: Partial<Session> = {}): Session => ({

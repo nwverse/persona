@@ -4,8 +4,15 @@ import { useMemo, useState, type CSSProperties } from "react";
 import { t } from "../../../../i18n";
 import { ApiError } from "../../../../lib/api";
 import { conversationPinsOrthogonal } from "../../../../lib/assistant-conversation-pins";
-import { isProtectedNavPage, useHiddenNavPages, useSidebarRowDisplay } from "../../../../lib/sidebar-display";
-import { isDefaultRowDisplay, resetSidebarRowDisplay, restoreSidebarRowDisplay, setNavPageHidden } from "../../../../lib/sidebar-display-settings";
+import {
+  isDefaultRowDisplay,
+  isProtectedNavPage,
+  resetSidebarRowDisplay,
+  restoreSidebarRowDisplay,
+  setNavPageHidden,
+  useHiddenNavPages,
+  useSidebarRowDisplay,
+} from "../../../../lib/sidebar-display";
 import {
   pageKey as canonicalPageKey,
   readSidebarOmitted,

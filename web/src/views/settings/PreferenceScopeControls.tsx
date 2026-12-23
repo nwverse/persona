@@ -11,7 +11,7 @@ import {
 } from "../../lib/pref-scope";
 import { readSettingsScrollMode, subscribeSettingsScrollMode } from "../../lib/settings/scroll-mode";
 import { Button, cx, Loading, toast } from "../../ui/atoms";
-import { useTextSize } from "../../ui/look-controls";
+import { useTextSize } from "../../ui/look";
 import { useTheme } from "../theme";
 import { CompactRowHints, Group, Pill, Row, RowFailed, settingsFieldClass, SettingsHint, Switch } from "./SettingsParts";
 

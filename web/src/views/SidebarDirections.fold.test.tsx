@@ -22,15 +22,13 @@ vi.hoisted(() => {
 import { t } from "../i18n";
 import { resetDirectionNames } from "../lib/direction-names";
 import { resetDirectionTree, type DirectionTree } from "../lib/direction-tree";
-import { resetSidebarRowDisplay } from "../lib/sidebar-display-settings";
+import { resetSidebarRowDisplay } from "../lib/sidebar-display";
 import {
   DIRECTIONS_MAX_VISIBLE_KEY,
   getDirectionsMaxVisible,
-} from "../lib/sidebar-directions";
-import {
   resetDirectionsMaxVisible,
   setDirectionsMaxVisible,
-} from "../lib/sidebar-directions-settings";
+} from "../lib/sidebar-directions";
 import { refresh, reset } from "../lib/store";
 import type { Session } from "../lib/types";
 import { Toasts } from "../ui/atoms";

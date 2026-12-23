@@ -24,7 +24,7 @@ import { resetDirectionTree, type DirectionTree } from "../lib/direction-tree";
 import { writeSidebarConversationTreeEnabled } from "../lib/sidebar-conversation-tree";
 import { getFeedState, type TaskPlan } from "../lib/feed";
 import { setRecentCount } from "../lib/sidebar-recent";
-import { setSidebarTimeSort } from "../lib/sidebar-time-sort-settings";
+import { setSidebarTimeSort } from "../lib/sidebar-time-sort";
 import { connect, disconnect, getState, patchAssistant, refresh, refreshAssistant, reset, upsertSession } from "../lib/store";
 import type { AssistantInfo, Session } from "../lib/types";
 import { Toasts } from "../ui/atoms";

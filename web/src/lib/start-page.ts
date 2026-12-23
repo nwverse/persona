@@ -15,7 +15,7 @@ import { useChosenManager } from "./manager-choice";
 import { NAV_PAGES } from "./persona-nav";
 import { adoptOverview, getOverviewPrefs, isSection, keepSections, noteOverviewKept, noteSectionsLocal, onOverviewSaved, overviewChosen, overviewElsewhere, overviewKept, readOverview, sectionsLocal, type CardEntry, type SectionEntry } from "./overview-cards";
 import { adoptSidebarOmitted, adoptSidebarPrefs, chosen, getSidebarOmitted, getSidebarPrefs, onSidebarPrefsSaved, pageKey, readPrefs, type SidebarEdit } from "./sidebar-pages";
-import { getHiddenNavPages, hasSidebarVisibility, isProtectedNavPage } from "./sidebar-display";
+import { getHiddenNavPages, hasSidebarVisibility, isProtectedNavPage, setNavPageHidden } from "./sidebar-display";
 import { isResumed } from "./reconnect";
 import { navigate, parse, type Route } from "./router";
 import { enabledNavItems } from "../core/module-host";
@@ -156,11 +156,7 @@ export async function patchSidebarVisibility(op: "omit_page" | "restore_page", k
   const result = await api<{ sidebar_omitted?: unknown }>("/navigation", { method: "PATCH", json: { op, page } });
   if (!Array.isArray(result.sidebar_omitted)) throw new Error("Missing sidebar_omitted");
   if (hello === helloOverview && scope === feedCacheScope()) {
-    const matches = [...getHiddenNavPages()].filter((k) => pageKey(k) === page);
-    if (matches.length) {
-      const { setNavPageHidden } = await import("./sidebar-display-settings");
-      for (const k of matches) setNavPageHidden(k, false);
-    }
+    for (const key of getHiddenNavPages()) if (pageKey(key) === page) setNavPageHidden(key, false);
     if (version === omissionVersion) adoptSidebarOmitted(result.sidebar_omitted);
   }
   return "saved";

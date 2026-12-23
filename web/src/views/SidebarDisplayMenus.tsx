@@ -1,25 +1,26 @@
 import { t } from "../i18n";
 import { errorText } from "../lib/api";
 import { saveConversationOrder } from "../lib/conversation-order-save";
-import { DIRECTIONS_MAX_VISIBLE_DEFAULT, useDirectionsMaxVisible } from "../lib/sidebar-directions";
-import { DIRECTIONS_MAX_VISIBLE_PRESETS, setDirectionsMaxVisible } from "../lib/sidebar-directions-settings";
-import { DEFAULT_ROW_DISPLAY, useSidebarRowDisplay } from "../lib/sidebar-display";
-import { isDefaultRowDisplay, resetSidebarRowDisplay, restoreSidebarRowDisplay, toggleSidebarRowDisplayOption } from "../lib/sidebar-display-settings";
+import {
+  DIRECTIONS_MAX_VISIBLE_DEFAULT, DIRECTIONS_MAX_VISIBLE_PRESETS, setDirectionsMaxVisible, useDirectionsMaxVisible,
+} from "../lib/sidebar-directions";
+import {
+  DEFAULT_ROW_DISPLAY, isDefaultRowDisplay, resetSidebarRowDisplay, restoreSidebarRowDisplay,
+  toggleSidebarRowDisplayOption, useSidebarRowDisplay,
+} from "../lib/sidebar-display";
 import {
   DIRECTIONS_ORDER_DEFAULT,
   DIRECTIONS_ORDER_OPTIONS,
   isDefaultTimeSort,
+  setDirectionsOrder,
+  setSidebarTimeSort,
   TIME_SORT_DEFAULT,
+  TIME_SORT_MODES,
   useDirectionsOrder,
   useSidebarTimeSort,
   type DirectionsOrder,
   type SidebarTimeSortMode,
 } from "../lib/sidebar-time-sort";
-import {
-  setDirectionsOrder,
-  setSidebarTimeSort,
-  TIME_SORT_MODES,
-} from "../lib/sidebar-time-sort-settings";
 import { getState, useStore } from "../lib/store";
 import { publicPlacementsSnapshot } from "../lib/ui-placements-client";
 import { Menu, toast, type MenuItem } from "../ui/atoms";

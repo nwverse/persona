@@ -19,6 +19,7 @@ export const DIRECTIONS_FOLD_KEY = "directions";
 const PINNED_ORDER_PREFIX = "persona.sidebar-pinned-order:";
 export const DIRECTIONS_MAX_VISIBLE_KEY = "persona.sidebar-directions-max-visible";
 export const DIRECTIONS_MAX_VISIBLE_DEFAULT = 0;
+export const DIRECTIONS_MAX_VISIBLE_PRESETS = [0, 3, 5, 8, 10] as const;
 
 export function parseDirectionsMaxVisible(raw: string | null): number {
   if (!raw) return DIRECTIONS_MAX_VISIBLE_DEFAULT;
@@ -28,8 +29,13 @@ export function parseDirectionsMaxVisible(raw: string | null): number {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : DIRECTIONS_MAX_VISIBLE_DEFAULT;
 }
 
+function normalizeDirectionsMaxVisible(value: number): number {
+  return Number.isSafeInteger(value) && value > 0 ? value : DIRECTIONS_MAX_VISIBLE_DEFAULT;
+}
+
 const listeners = new Set<() => void>();
 let cached: { raw: string | null; value: number } = { raw: null, value: DIRECTIONS_MAX_VISIBLE_DEFAULT };
+let volatileValue: number | null = null;
 
 const notify = () => listeners.forEach((l) => l());
 const subscribe = (l: () => void) => {
@@ -39,6 +45,7 @@ const subscribe = (l: () => void) => {
 
 /** Configured maximum number of visible Directions before overflow folding (`0` = no limit). */
 export function getDirectionsMaxVisible(): number {
+  if (volatileValue !== null) return volatileValue;
   let raw: string | null = null;
   try {
     raw = localStorage.getItem(DIRECTIONS_MAX_VISIBLE_KEY);
@@ -47,6 +54,26 @@ export function getDirectionsMaxVisible(): number {
   }
   if (raw !== cached.raw) cached = { raw, value: parseDirectionsMaxVisible(raw) };
   return cached.value;
+}
+
+export function setDirectionsMaxVisible(value: number): void {
+  const normalized = normalizeDirectionsMaxVisible(value);
+  const raw = normalized === DIRECTIONS_MAX_VISIBLE_DEFAULT ? null : String(normalized);
+  try {
+    if (raw !== null) localStorage.setItem(DIRECTIONS_MAX_VISIBLE_KEY, raw);
+    else localStorage.removeItem(DIRECTIONS_MAX_VISIBLE_KEY);
+    volatileValue = null;
+  } catch {
+    volatileValue = normalized;
+  }
+  cached = { raw, value: normalized };
+  notify();
+}
+
+export function resetDirectionsMaxVisible(): number {
+  const before = getDirectionsMaxVisible();
+  setDirectionsMaxVisible(DIRECTIONS_MAX_VISIBLE_DEFAULT);
+  return before;
 }
 
 export function useDirectionsMaxVisible(): number {
@@ -268,6 +295,7 @@ export function useOrderedSidebarDirections(
 if (typeof window !== "undefined") {
   window.addEventListener("storage", (e) => {
     if (e.key === null || e.key === DIRECTIONS_MAX_VISIBLE_KEY) {
+      volatileValue = null;
       cached = { raw: null, value: DIRECTIONS_MAX_VISIBLE_DEFAULT };
       notify();
     }

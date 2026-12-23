@@ -82,8 +82,7 @@ import { clearGroupPreview, groupPreview, previewGroupWrite } from "../lib/conve
 import { applyLeadersEvent, resetDirectionNames } from "../lib/direction-names";
 import type { AssistantInfo } from "../lib/types";
 import { resetDirectionTree } from "../lib/direction-tree";
-import { DEFAULT_ROW_DISPLAY } from "../lib/sidebar-display";
-import { resetSidebarRowDisplay, setSidebarRowDisplayOption } from "../lib/sidebar-display-settings";
+import { DEFAULT_ROW_DISPLAY, resetSidebarRowDisplay, setSidebarRowDisplayOption } from "../lib/sidebar-display";
 import { setRecentCount } from "../lib/sidebar-recent";
 import { HOME_FEATURE, setShellEntry } from "../lib/shell-entry";
 import * as store from "../lib/store";

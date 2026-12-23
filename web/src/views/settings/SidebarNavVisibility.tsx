@@ -6,8 +6,12 @@
 import { useState } from "react";
 import { t } from "../../i18n";
 import { feedCacheScope } from "../../lib/feed-cache";
-import { isProtectedNavPage } from "../../lib/sidebar-display";
-import { resetHiddenNavPages, restoreHiddenNavPages, toggleNavPageHidden } from "../../lib/sidebar-display-settings";
+import {
+  isProtectedNavPage,
+  resetHiddenNavPages,
+  restoreHiddenNavPages,
+  toggleNavPageHidden,
+} from "../../lib/sidebar-display";
 import { setPageShown, sidebarPageEnabled, useSidebarPrefs } from "../../lib/sidebar-pages";
 import { patchSidebarVisibility } from "../../lib/start-page";
 import { Button, cx, toast } from "../../ui/atoms";
