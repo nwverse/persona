@@ -101,9 +101,14 @@ final class ComposerDraftBehaviorTests: XCTestCase {
         XCTAssertTrue(collapse.exists)
         XCTAssertGreaterThanOrEqual(page.frame.minY, collapse.frame.maxY, "text overlaps the controls")
         XCTAssertLessThan(collapse.frame.midX, app.frame.midX)
+        // Start away from the top: at the top a downward swipe can dismiss the sheet itself.
+        let original = page.value as? String ?? ""
+        XCTAssertFalse(original.isEmpty)
+        let extra = String(repeating: "\nx", count: 24)
+        page.typeText(extra)
+        let draft = original + extra
+        XCTAssertEqual(page.value as? String, draft)
         capture("expanded")
-        let draft = page.value as? String
-        XCTAssertFalse(draft?.isEmpty ?? true)
         let start = page.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
         let end = keyboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.9))
         start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .default, thenHoldForDuration: 0)

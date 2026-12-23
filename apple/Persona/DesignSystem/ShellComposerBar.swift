@@ -380,6 +380,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
             ComposerPageEditor(placeholder: placeholder, text: $text, selection: $selection, focusRequest: pageFocusRequest,
                                canSend: canSend, stop: stop.map { stop in { endDictation(then: stop) } }, quotes: quotes,
                                collapse: { enlarged = false }, send: sendFromPage)
+                .presentationContentInteraction(.scrolls)
                 .presentationSizing(.page) // the iPad's too: a page's height, not the small form
         }
         #endif
