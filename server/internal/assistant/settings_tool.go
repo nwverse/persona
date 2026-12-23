@@ -39,6 +39,7 @@ import (
 	"github.com/nwverse/persona/server/internal/outboundcompose"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/workflowbudget"
 )
 
 // persona_settings routes reads and changes to their owner. Manager writes use an approval card
@@ -777,24 +778,17 @@ func (s *Service) watchStallSettings(a []string) []ownSetting {
 
 func (s *Service) labsOwnSettings() []ownSetting {
 	catalog := settings.NewLabCatalog(s.settingsLastGood, s.savedSettings, s.autoApproveReversibleSettings, s.prepareLabsChange, errAssistantSettingsUnread)
-	entries := catalog.UI(func(v *Settings) *assistantwire.UILabs { return &v.UILabs })
-	entries = append(entries,
-		catalog.Bool("timeline_highlights", func(v *Settings) **bool { return &v.TimelineHighlights }, false),
-		catalog.Bool("agents_highlights", func(v *Settings) **bool { return &v.AgentsHighlights }, false),
-		catalog.Density(func(v *Settings) *string { return &v.VisualAnswersDensity }),
-		catalog.Bool("intelligent_ui_v1", func(v *Settings) **bool { return &v.IntelligentUIV1 }, false),
-		catalog.Bool("visual_answers_lane2b", func(v *Settings) **bool { return &v.VisualAnswersLane2B }, false),
-		catalog.Bool("workspace_checkpoint_rewind", func(v *Settings) **bool { return &v.WorkspaceCheckpointRewind }, false),
-		catalog.Approval(func(v *Settings) **bool { return &v.AutoApproveReversibleSettings }),
+	entries := catalog.AllLabsWithProfile(func(v *Settings) *assistantwire.UILabs { return &v.UILabs },
+		func(name string, v *Settings) **bool { return map[string]**bool{"timeline_highlights": &v.TimelineHighlights, "agents_highlights": &v.AgentsHighlights, "intelligent_ui_v1": &v.IntelligentUIV1, "visual_answers_lane2b": &v.VisualAnswersLane2B, "workspace_checkpoint_rewind": &v.WorkspaceCheckpointRewind, "collaboration_roles": &v.CollaborationRoles, "worktree_build_cache": &v.WorktreeBuildCache, "readable_work_rows": &v.ReadableWorkRows, "covered_by_task": &v.CoveredByTask, "health_strength_atlas": &v.HealthStrengthAtlas, "auto_approve_reversible_settings": &v.AutoApproveReversibleSettings, "timezone_picked": &v.TimezonePicked, "next_suggestions": &v.NextSuggestions, "work_guide": &v.WorkGuide, "restart_auto_resume": &v.RestartAutoResume, "approval_inline_preview": &v.ApprovalInlinePreview, "agent_auto_naming": &v.AgentAutoNaming, "inbox_triage_enabled": &v.InboxTriageEnabled, "inbox_translate_enabled": &v.InboxTranslateEnabled, "schedules_paused": &v.SchedulesPaused, "supervision_digest_enabled": &v.SupervisionDigestEnabled, "supervision_direction_denoise": &v.SupervisionDirectionDenoise}[name] },
+		func(name string, v *Settings) *string { return map[string]*string{"visual_answers_density": &v.VisualAnswersDensity, "feature_channel": &v.FeatureChannel, "timezone": &v.Timezone}[name] },
+		func(name string, v *Settings) **int { return map[string]**int{"idle_close_hours": &v.IdleCloseHours, "archive_closed_days": &v.ArchiveClosedDays, "stale_todo_unstarted_after_minutes": &v.StaleTodoUnstartedAfterMinutes, "approval_inline_preview_max_chars": &v.ApprovalInlinePreviewMaxChars}[name] },
 	)
-	result := make([]ownSetting, 0, len(entries))
+	result := make([]ownSetting, 0, len(entries)+2)
 	for _, entry := range entries {
-		result = append(result, settings.BindLab(entry, func(spec assistantwire.Setting, title func(i18n.Lang) string,
-			value func(Settings) string, get func(context.Context) (string, error), set func(context.Context, json.RawMessage) (*ownChange, error)) ownSetting {
-			return ownSetting{Setting: spec, cardTitle: title, catalogValue: value, get: get, set: set}
-		}))
+		result = append(result, settings.BindLab(entry, func(spec assistantwire.Setting, title func(i18n.Lang) string, value func(Settings) string, get func(context.Context) (string, error), set func(context.Context, json.RawMessage) (*ownChange, error)) ownSetting { return ownSetting{Setting: spec, cardTitle: title, catalogValue: value, get: get, set: set} }))
 	}
-	return result
+	getSet := []string{"get", "set"}
+	return append(result, ownSetting{Setting: settings.ManagerEntry(settings.SpendingCapSettingToolKey, getSet), get: settings.SpendingCapGet(nil), set: settings.SpendingCapSet(s.Store, nil, adaptSettingsChange)}, ownSetting{Setting: settings.ManagerEntry(settings.WorkflowBudgetSettingToolKey, getSet), get: settings.WorkflowBudgetGet(func() *workflowbudget.Controller { return budgetCtrl(s) }), set: settings.WorkflowBudgetSet(s.Store, func() *workflowbudget.Controller { return budgetCtrl(s) }, adaptSettingsChange)})
 }
 
 func (s *Service) updateApprovedSetting(ctx context.Context, assign func(*Settings) error, check func(Settings) error, menu *settings.MenuIntent) error {
