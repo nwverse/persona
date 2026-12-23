@@ -284,8 +284,13 @@ func cleanMailTextPreserveSpace(text string) string {
 
 // MailContextSegment identifies a stored context segment and its source.
 type MailContextSegment struct {
-	Text     string
-	FromMail bool
+	text     string
+	fromMail bool
+}
+
+// NewMailContextSegment records a stored context segment and its source.
+func NewMailContextSegment(text string, fromMail bool) MailContextSegment {
+	return MailContextSegment{text: text, fromMail: fromMail}
 }
 
 // CleanMailContext cleans only source-known mail segments in a merged context.
@@ -299,15 +304,15 @@ func CleanMailContext(text string, segments []MailContextSegment, survivorFromMa
 	located := make([]locatedSegment, 0, len(segments))
 	allResolved := true
 	for _, segment := range segments {
-		if segment.Text == "" {
+		if segment.text == "" {
 			continue
 		}
-		if strings.Count(text, segment.Text) != 1 {
+		if strings.Count(text, segment.text) != 1 {
 			allResolved = false
 			continue
 		}
-		start := strings.Index(text, segment.Text)
-		end := start + len(segment.Text)
+		start := strings.Index(text, segment.text)
+		end := start + len(segment.text)
 		overlaps := false
 		for _, existing := range located {
 			if start < existing.end && end > existing.start {
@@ -319,7 +324,7 @@ func CleanMailContext(text string, segments []MailContextSegment, survivorFromMa
 			allResolved = false
 			continue
 		}
-		located = append(located, locatedSegment{start: start, end: end, text: segment.Text, fromMail: segment.FromMail})
+		located = append(located, locatedSegment{start: start, end: end, text: segment.text, fromMail: segment.fromMail})
 	}
 	sort.SliceStable(located, func(i, j int) bool { return located[i].start < located[j].start })
 	cleanSurvivor := allResolved && survivorFromMail

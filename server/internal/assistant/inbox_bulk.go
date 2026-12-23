@@ -477,7 +477,7 @@ func inboxReadContextLocked(b *inboxBook, it *InboxItem) string {
 		if member == nil || member.Context == "" {
 			continue
 		}
-		segments = append(segments, inboxreconcile.MailContextSegment{Text: member.Context, FromMail: member.sourcePreviewFromMail()})
+		segments = append(segments, inboxreconcile.NewMailContextSegment(member.Context, member.sourcePreviewFromMail()))
 	}
 	return inboxreconcile.CleanMailContext(it.Context, segments, it.sourcePreviewFromMail())
 }
