@@ -92,7 +92,8 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 	// that lock) cannot race this walk's reads of p.Record/p.Manifest. The returned per-p copy is private to the
 	// walk; the manifest it points at is published immutable.
 	for _, p := range ps.reg.Snapshots() {
-		if !p.Record.Enabled || p.Problem != "" || p.Manifest == nil || extension.DeclaresMemorySources(p) {
+		if !p.Record.Enabled || p.Problem != "" || p.Manifest == nil || extension.DeclaresMemorySources(p) ||
+			!h.claimedModuleContributes(p.Record.ID) {
 			continue
 		}
 		for _, item := range p.Manifest.MCPTools() {
@@ -215,6 +216,9 @@ func (h *Manager) ExternalDataTool(name string) bool {
 // held and woken (Hold + Wait) before the call; the call itself is bounded by mcpToolCallTimeout. Errors are mapped
 // to model-facing text with the tool name, as connector errors are; nothing here retries.
 func (h *Manager) callMCPTool(ctx context.Context, by asker, t offeredTool, args json.RawMessage, assistant bool) proto.ToolResult {
+	if !h.moduleCallAllowed(ctx, t.ext, false) {
+		return proto.TextResult(string(t.item.ID)+": the module provider is not active for this installation", true)
+	}
 	res := h.extensions.get(t.ext.Record.ID).invokeMCPTool(ctx, by, t, args, assistant)
 	if !res.IsError {
 		observeMCPToolWrite(string(t.ext.Record.ID), string(t.item.ID), t.item, t.item.Access != wire.MCPToolAccessRead, args, h.logf)

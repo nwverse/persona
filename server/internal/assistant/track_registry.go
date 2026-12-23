@@ -320,6 +320,7 @@ func (s *Service) invalidateTracks(slug, kind string) {
 		}
 	}
 	r.mu.Unlock()
+	s.fleet.told.RulesChanged(toldHost{s})
 }
 
 // trackEntryOf is the registered track slug, archived or not.
@@ -353,6 +354,11 @@ func (s *Service) trackPolicy(ctx context.Context, space string) TrackPolicy {
 		return policyOf(infoUse{SourceTrack: space})
 	}
 	return e.policy()
+}
+
+// denyMainRead: space's track keeps its conversations' pages from the main conversation (TrackPolicy.DenyMainRead).
+func (s *Service) denyMainRead(ctx context.Context, space string) bool {
+	return s.trackPolicy(ctx, space).DenyMainRead
 }
 
 func (e trackEntry) policy() TrackPolicy {

@@ -1497,15 +1497,17 @@ freezes and the rolling-upgrade gates — is recorded in
   their health, fit and repair, the execution channels and declarations, key rotation and the launch catalog, moved
   with the same codemod (`server/scripts/assistant_extract/models.map` has the replay command). Its state (the model
   configuration, the launcher and purpose health books, the model picks, the execution channels) is the component's;
-  the root reaches it through `s.models()` (`models_wire.go`, with its `Host`), which makes it for a `Service` a test
-  builds as a literal too. It still registers its routes itself through `Host.Handle`, as they were before the move.
+  the root reaches it through `s.models()` (constructed in `agents_start.go`; `kernel/assembly/models.go` supplies its
+  `Host` over narrow function ports), which makes it for a `Service` a test builds as a literal too. It still registers
+  its routes itself through `Host.Handle`, as they were before the move.
   The start routes joined it later (#7891): the Agent presets a computer can start
   (`GET /api/v1/assistant/worker-presets`, `server/internal/assistant/models/start_preset_routes.go`), and a
   launcher's start options (`server/internal/assistant/models/session_start_options.go`); the root's `New` registers
   both through `s.models()`. So did the Agent presets Agents read before they start one
   (`server/internal/assistant/models/agent_presets.go`): `dispatch_read`'s overview and `a2a_sessions`' computers,
-  read through `MachinePresets`, and where an `a2a_send` launch's card says it goes. The root keeps the forwarders
-  `dispatch.go` calls and passes `a2a_sessions` its own check of which computers Agent-to-Agent may reach.
+  read through `MachinePresets`, and where an `a2a_send` launch's card says it goes. `dispatch.go` calls `PresetsOn`
+  and `models.WritePresets` directly, `a2a_tools.go` keeps the `a2aComputer` alias the root's fixtures name, and the
+  root passes `a2a_sessions` its own check of which computers Agent-to-Agent may reach.
   The root's integration tests of these clusters stay in the root while they need the root's own code or state; the
   hooks they seed and read its state through, and the two rediscovery waits the root's `TestMain` shortens, are its
   `hooks.go`. The 147 tests of those clusters that need no root production code are internal tests of the component,
@@ -1520,9 +1522,12 @@ freezes and the rolling-upgrade gates — is recorded in
   (`server/scripts/assistant_extract/views.map` has the replay command). Its state (the pages' events, taps and
   refreshes, the card notifications and memo, the card actions waiting for their conversation, the inline views'
   books, the importance judge's workers) is the component's; the root reaches it through `s.viewsComp()`
-  (`views_wire.go`, with its `Host`; `Service.views` is the managed rulebooks' copies). The pages' routines, which are
-  the schedule's, are `assistant/pageroutine` (below). The root answers what the views ask of its settings, fleet, task
-  plans and conversation history in `views_wire.go`, so the views name none of the root's types. Two neighbours in the
+  (`bus.go` constructs it from `kernel/assembly/views.go`, whose Host adapter is the only one; `Service.views` is the
+  managed rulebooks' copies). The pages' routines, which are the schedule's, are `assistant/pageroutine` (below). The
+  root answers what the views ask of its settings, fleet, task plans and conversation history through typed function
+  ports in `kernel/assembly/views.go`, so the views name none of the root's types; the surviving root helpers live
+  beside their settings, fleet, plan and history work in `settings_tool.go`, `fleet_snapshot.go`, `plan_owner_step.go`
+  and `logical_calls.go`. Two neighbours in the
   `cards_views` test shard are not views and stay in the root too: the approval cards' routing (`card_*.go`, who answers
   an agent's permission card through custody, ask ladders, delegation and the to-dos' supervisors) and the information
   categories (`info_*.go`, the exit and privacy policy that 29 other root source files ask; the views ask it only for a
@@ -1535,7 +1540,7 @@ freezes and the rolling-upgrade gates — is recorded in
   under the `eval` tag, the feed snapshot's memo) are the component's own, on a `platformtest.FakeBase`. The view
   errors a conversation's next message tells (`server/internal/assistant/views/view_errors.go`) joined the component
   later (`server/scripts/assistant_extract/viewerrors.map`): the root's `Context` reads and acks them through two
-  forwarders in `views_wire.go`, and the test of their scrubbing is the component's too.
+  forwarders in `context.go`, and the test of their scrubbing is the component's too.
 - **The schedule component** is `assistant/schedule` (#23799): the scheduler, its tasks, routines, follow-ups and runs,
   the delayed waits that outlive a restart, a task's execution, delivery, grant and consent, quiet runs, streaks and
   failure notices, the `run_if` checks, the wake-ons and the linked to-do's assessment, 27 files moved with the same
@@ -1612,19 +1617,19 @@ freezes and the rolling-upgrade gates — is recorded in
   `conversation_history.go` and `conversation_history_archive.go` moved with the codemod
   (`server/scripts/assistant_extract/durablehistory.map` has the replay command). Its book (the change counts, probes,
   retries, settled revisions, last looks and the stores in flight) is the component's; the root reaches it through
-  `s.durableHistory()` (`durablehistory_wire.go`), made on first use, and `New` binds its routes itself
-  (`s.durableHistory().Routes()`). The shared read marks (a source read, a logical
-  conversation's physical source, a logical-only sweep, an inline view's read) and the page meta's channel are
-  `histguard`'s, so both sides set and read the same context keys and the component imports no other component; the
-  page meta itself stays in the root, since files of #19908's lane read its fields. What the component reads of the
-  rest stays behind its `Host` in its own words (a machine's listed sessions, the shadowed assistants, the logical
-  conversation store), and `historyLoop` stays in the root, since it also runs the logical, conversation-switch and
-  machine-fallback sweeps. The rest of the package keeps the names it had: the wire file forwards them (`historyWake`,
-  `historyCall`, `historyPage`, `conversationHistoryStore`…), so no file of #19908's lane changed; of the other callers
-  only `conversation_branches.go` did (its rewind mark goes through `historyChanged`), and the root's history tests,
-  which stay in the root and set the book through `hooks.go`. Those forwarders are the move's debt, listed in the map's
-  header: the ones #19908's files read go when that lane can name the component, the others as their callers are next
-  edited.
+  `s.durableHistory()` (constructed in `logicalhistory_compat.go`; `kernel/assembly/durablehistory.go` supplies its
+  `Host`), made on first use, and `New` binds its routes itself (`s.durableHistory().Routes()`). The shared read marks
+  (a source read, a logical conversation's physical source, a logical-only sweep, an inline view's read) and the page
+  meta's channel are `histguard`'s, so both sides set and read the same context keys and the component imports no other
+  component; the page meta itself stays in the root, since files of #19908's lane read its fields. What the component
+  reads of the rest stays behind its `Host` in its own words (a machine's listed sessions, the shadowed assistants, the
+  logical conversation store), and `kernel/assembly/durablehistory.go` runs the history loop, since it also drives the
+  logical, conversation-switch and machine-fallback sweeps. The rest of the package keeps the names it had:
+  `logicalhistory_compat.go` forwards them (`historyWake`, `historyCall`, `historyPage`, `conversationHistoryStore`…),
+  so no file of #19908's lane changed; of the other callers only `conversation_branches.go` did (its rewind mark goes
+  through `historyChanged`), and the root's history tests, which stay in the root and set the book through `hooks.go`.
+  Those forwarders are the move's debt, listed in the map's header: the ones #19908's files read go when that lane can
+  name the component, the others as their callers are next edited.
 - **The urgent calls' component** is `assistant/urgentcall` (#7891): the owner's urgent-call settings and their
   routes, the `urgent_call` tool and its gates, the ring through the hub's `call.ring`, what the phones report, and
   the loop that rings a missed matter once more and then pushes and reminds, `urgent_call.go`, `urgent_call_loop.go`
@@ -1721,8 +1726,10 @@ freezes and the rolling-upgrade gates — is recorded in
   read-only copies a computer's node keeps, four files moved with the same codemod
   (`server/scripts/assistant_extract/rulebooks.map` has the replay command). Its state (the copies' timers, what each
   computer confirmed and the pushes waiting for a computer) is the component's; the root reaches it through
-  `s.rulebooks()` (`rulebooks_wire.go`, with its `Host` over `platform.Base`), which makes it on first use in the
-  `Service` field that held that state, so the move adds no field. The `Host` asks in narrow words (the saved books,
+  `s.rulebooks()` (`settings_tool.go`), which makes it on first use in the `Service` field that held that state, so the
+  move adds no field. `kernel/assembly/rulebooks.go` supplies its `Host` over `platform.Base` and registers its module;
+  the same file adapts the tone cards' `Host` and `Chats`, while their lazy construction and proposal-card approval
+  live in `settings_tool.go` and `outbound_settings_approval.go`. The `Host` asks in narrow words (the saved books,
   the owner's computer, the main conversation, whether a reader is the owner's own, a direction's project, the hub's
   entries events), so no root type is in its signatures. A leader's rulebooks in its context are the component's too
   (`LeaderSection`, moved later with `server/scripts/assistant_extract/rulebooksleader.map`): the `Host`'s
@@ -1769,7 +1776,7 @@ freezes and the rolling-upgrade gates — is recorded in
   to-dos. The root keeps what a deletion takes along besides the index (`finishDeletedConversation` in
   `conversation_delete.go`). The command that empties the index lives in `managercli/database_commands.go`
   (`searchReindexCommand`, which reads `hub.json` through `managerhost.ReadHubConfigAt`; the emptying itself moved on
-  to `assistant/owndb`). The `searchKey` in `durablehistory_wire.go` keeps the spelling
+  to `assistant/owndb`). The `searchKey` in `logicalhistory_compat.go` keeps the spelling
   `supervise_owner_result.go` needs, and `searchTitleOf` in `investigation_findings.go` stays beside its only root
   caller, so the files #19908's lane owns remain unchanged. The root's integration tests of the index stay
   in the root while they build a `Service`, and take its fakes, sweeps, reads, cursors, retries and lock through
@@ -1797,8 +1804,9 @@ freezes and the rolling-upgrade gates — is recorded in
   `external_sources_read` and `external_sources_write` tools and the write's durable approval, and the watch rules with
   the `watch_source` tool and their routes, five files moved with the codemod
   (`server/scripts/assistant_extract/externalsources.map` has the replay command and the hand edits). The component
-  holds no state, so the root makes it at each use through `s.externalSources()` (`externalsources_wire.go`, with its
-  `Host` over `platform.Base` and `platform.Request`) and the move adds no `Service` field. The `Host` asks in narrow
+  holds no state, so the root makes it at each use through `s.externalSources()` (`fleet_tools.go`);
+  `kernel/assembly/externalsources.go` supplies its `Host` over `platform.Base` and `platform.Request` and registers
+  its source and watch route modules, and the move adds no `Service` field. The `Host` asks in narrow
   words (a direction's name and existence, the leaders and the main conversation's computer rather than the
   settings, a to-do's or a tracked item's title rather than the books, the owner's verified turns, the tools by name,
   the card's wait), so no root type is in its signatures. The root keeps the Inbox's delivery of a watch's matches
@@ -1866,8 +1874,8 @@ freezes and the rolling-upgrade gates — is recorded in
   conversations, whether it may read a feed, and which of the feed's items, the plans they name, their digests' rows and
   the task cards worked out from them, failing closed), `feed_scope.go` and `feed_pagination.go` moved with the codemod
   (`server/scripts/assistant_extract/feed.map` has the replay command and the hand edits). It holds no state, so the
-  `Service` gains no field: the root makes it on each use through `feedOf(s)` (`feed_wire.go`, with its `Host` over
-  `platform.Base`), a function, so the `Service` gains no method either. The `Host` asks for values and single steps in
+  `Service` gains no field: the root makes it on each use through `feedOf(s)` (`interruptions.go`), a function, so the
+  `Service` gains no method either; `kernel/assembly/feed.go` supplies its `Host` over `platform.Base`. The `Host` asks for values and single steps in
   its own words (the settings' machine check, the hidden and open to-dos, the to-dos an Agent session works on, the
   later asks' to-dos, the routines' conversations, the feed kept without a database, handed to the component's predicate
   under its lock), so no root type is in its signatures; a plan is read through the caller's type, which a plan card

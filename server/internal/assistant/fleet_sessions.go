@@ -241,8 +241,8 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 		s.inOrder(func() { s.a2aRecipientIdle(context.Background(), ref) })
 	}
 	s.sessionsChanged(machine)
-	s.searchIndex().Wake() // the chat search index reads what changed (searchindex)
-	s.historyWake()
+	s.searchIndex().ObserveSessions(machine, list) // the chat search index reads what changed (searchindex)
+	s.durableHistory().ObserveSessions(machine, list)
 	// Messages from other conversations, for those no longer running; the todos' links and herdr marks (newest list only).
 	s.fleet.q.lists.Put(machine, DeviceSessions{MachineID: machine, Sessions: list, Connected: connected}, s.inOrder, func(d DeviceSessions) { s.SessionsChanged(context.Background(), d) })
 }
@@ -307,7 +307,7 @@ func (s *Service) reconnectedTurnEnd(machine string, sess proto.Session, observe
 func (s *Service) reconnectedTaskEnd(machine, todo string, conn time.Time, group []proto.Session, observedAt time.Time) {
 	ctx, now := context.Background(), time.Now()
 	for _, sess := range group {
-		if taskapp.SessionSettleVeto(sess, now) || taskapp.SessionPendingWorkVeto(sess) {
+		if taskapp.SessionSettleVeto(sess, now) || taskapp.SessionPendingWorkVeto(sess) || s.queuedFor(sess.SessionID) > 0 {
 			return
 		}
 	}
@@ -507,6 +507,7 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	}
 	tagsKnownBefore := f.rep.tagsKnown()
 	list = s.decorateSessionSnapshot(machine, list, complete, markPublishedStates)
+	f.told.Listed(toldHost{s}, machine, list)
 	var archived archiveread.Part
 	if apart {
 		list, archived = s.splitArchivedList(machine, list, mark)
@@ -549,7 +550,11 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	}
 	f.shown[machine] = fleetstate.AwaitingReply(s.withoutHubDeleted(machine, list))
 	f.shownMu.Unlock()
-	event, payload := f.sent.Prepare(s.toldList(machine, list, &f.spaces), hello.SessionsPatch)
+	msg := s.toldList(machine, list, &f.spaces)
+	if hello.TodosTold { // an older hub does not ask
+		msg.TodosTold = f.told.Named(toldHost{s}, machine, fleetinventory.RowTodos(list), fleetinventory.RowTodos(archived.Rows))
+	}
+	event, payload := f.sent.Prepare(msg, hello.SessionsPatch)
 	if event == "" {
 		if tagsKnownBefore {
 			f.rep.clearUnknownTag(machine)
