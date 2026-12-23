@@ -87,6 +87,16 @@ func TestGitHubSoftFailureCooldownThrottlesAuthAndLogs(t *testing.T) {
 	if forge.calls != 2 || len(logs) != 2 || !strings.Contains(logs[1], "suppressed 1 repeats") {
 		t.Fatalf("expired cooldown calls=%d logs=%q", forge.calls, logs)
 	}
+
+	s.deploy.mu.Lock()
+	s.deploy.githubSoft["auth"] = githubSoftFailure{until: time.Now().Add(-time.Second), err: errGitHubUnconfigured}
+	s.deploy.mu.Unlock()
+	if got := s.compareGitHub(context.Background(), "o/r", 12, oldHub); got.State != deployUnknown {
+		t.Fatalf("second expired auth cooldown result = %+v", got)
+	}
+	if forge.calls != 3 || len(logs) != 3 || strings.Contains(logs[2], "suppressed") {
+		t.Fatalf("second cooldown cycle calls=%d logs=%q", forge.calls, logs)
+	}
 }
 
 func TestGitHubPermissionCooldownIsScopedToRepository(t *testing.T) {
@@ -115,6 +125,36 @@ func TestGitHubSoftCooldownExpiresForNormalVerification(t *testing.T) {
 	got := s.compareGitHub(context.Background(), "o/r", 9, oldHub)
 	if got.State != deployIn || forge.calls != 2 {
 		t.Fatalf("verification after cooldown = %+v calls=%d", got, forge.calls)
+	}
+}
+
+func TestGitHubSoftFailureSuccessClearsHistory(t *testing.T) {
+	s, _, _, _, forge := deployService(t)
+	forge.err = errGitHubUnconfigured
+	var logs []string
+	s.logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+
+	s.compareGitHub(context.Background(), "o/r", 9, oldHub)
+	s.compareGitHub(context.Background(), "o/r", 10, oldHub)
+	s.deploy.mu.Lock()
+	s.deploy.githubSoft["auth"] = githubSoftFailure{until: time.Now().Add(-time.Second), err: errGitHubUnconfigured, suppressed: 1}
+	s.deploy.mu.Unlock()
+
+	forge.err = nil
+	forge.contains[oldHub] = true
+	if got := s.compareGitHub(context.Background(), "o/r", 11, oldHub); got.State != deployIn {
+		t.Fatalf("verification after cooldown = %+v", got)
+	}
+	if _, ok := s.deploy.githubSoft["auth"]; ok {
+		t.Fatal("successful verification retained auth cooldown state")
+	}
+
+	forge.err = errGitHubUnconfigured
+	if got := s.compareGitHub(context.Background(), "o/r", 12, oldHub); got.State != deployUnknown {
+		t.Fatalf("failure after successful verification = %+v", got)
+	}
+	if len(logs) != 2 || strings.Contains(logs[1], "suppressed") {
+		t.Fatalf("historical suppression leaked into next failure: logs=%q", logs)
 	}
 }
 

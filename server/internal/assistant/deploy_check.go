@@ -210,10 +210,13 @@ func (s *Service) checkPRDeployment(ctx context.Context, pr string, checkMerge b
 			if !cacheable {
 				s.noteGitHubSoftFailure(repo, err)
 			}
-		} else if merged {
-			r.Merge = sha
 		} else {
-			r.NotMerged = true
+			s.clearGitHubSoftFailures(repo)
+			if merged {
+				r.Merge = sha
+			} else {
+				r.NotMerged = true
+			}
 		}
 	} else {
 		r = s.compareGitHub(ctx, repo, number, hub)
@@ -277,6 +280,13 @@ func githubSoftFailureKey(repo string, err error) string {
 	}
 }
 
+func (s *Service) clearGitHubSoftFailures(repo string) {
+	s.deploy.mu.Lock()
+	delete(s.deploy.githubSoft, "auth")
+	delete(s.deploy.githubSoft, "permission:"+repo)
+	s.deploy.mu.Unlock()
+}
+
 func (s *Service) githubAuthAvailable(ctx context.Context) bool {
 	if s.deploy.forge != nil {
 		if _, ok := s.deploy.forge.(githubForge); !ok {
@@ -322,7 +332,7 @@ func (s *Service) noteGitHubSoftFailure(repo string, err error) {
 	}
 	now := time.Now()
 	s.deploy.mu.Lock()
-	if s.deploy.githubSoft == nil {
+	if s.deploy.githubSoft == nil || len(s.deploy.githubSoft) > 500 {
 		s.deploy.githubSoft = map[string]githubSoftFailure{}
 	}
 	previous := s.deploy.githubSoft[key]
@@ -332,15 +342,16 @@ func (s *Service) noteGitHubSoftFailure(repo string, err error) {
 		s.deploy.mu.Unlock()
 		return
 	}
-	s.deploy.githubSoft[key] = githubSoftFailure{until: now.Add(githubSoftPause), err: err, suppressed: previous.suppressed}
+	suppressedCount := previous.suppressed
+	s.deploy.githubSoft[key] = githubSoftFailure{until: now.Add(githubSoftPause), err: err}
 	s.deploy.mu.Unlock()
 	reason := "no global pause for permission errors"
 	if errors.Is(err, errGitHubUnconfigured) {
 		reason = "no global pause for unconfigured authentication"
 	}
 	suppressed := ""
-	if previous.suppressed > 0 {
-		suppressed = fmt.Sprintf("; suppressed %d repeats", previous.suppressed)
+	if suppressedCount > 0 {
+		suppressed = fmt.Sprintf("; suppressed %d repeats", suppressedCount)
 	}
 	s.logf("deploy verification unavailable: %v; %s; retry after %s%s", err, reason, now.Add(githubSoftPause).UTC().Format(time.RFC3339), suppressed)
 }
@@ -349,6 +360,9 @@ func (s *Service) compareGitHubNow(ctx context.Context, repo string, number int,
 	f := s.forge()
 	r := deployResult{Hub: hub}
 	merged, sha, err := f.PRMerge(ctx, repo, number)
+	if err == nil {
+		s.clearGitHubSoftFailures(repo)
+	}
 	switch {
 	case err != nil:
 		r.State, r.Err = deployUnknown, fmt.Errorf("the PR: %w", err)
