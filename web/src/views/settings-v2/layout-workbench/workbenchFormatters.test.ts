@@ -49,6 +49,12 @@ describe("workbenchFormatters", () => {
     expect(files.limitConfig?.options).toEqual([0, 1, 2, 3, 4, 5, 6]);
   });
 
+  it("does not offer truncation limits for cross-surface history and board action groups", () => {
+    for (const id of ["core/agents.history-actions", "core/agents.workspace-board-toolbar"]) {
+      expect(getWorkbenchRegion(id)?.limitConfig, id).toBeUndefined();
+    }
+  });
+
   it("formats history relative times, reasons, and multi-source summaries", () => {
     const now = 1_700_000_000_000;
     expect(formatHistoryRelativeTime(now - 20_000, now)).toBeTruthy();

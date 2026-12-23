@@ -129,7 +129,6 @@ export function projectAgentsHistory(
     showResume: visibility[AGENTS_HISTORY_RESUME] !== "hidden",
     showRefresh: visibility[AGENTS_HISTORY_REFRESH] !== "hidden",
     showRestore: visibility[AGENTS_HISTORY_RESTORE] !== "hidden",
-    // Compare review lives on each run card, so "more" keeps it available there rather than hiding the capability.
     showCompareRuns: visibility[AGENTS_HISTORY_COMPARE_RUNS] !== "hidden",
   };
 }

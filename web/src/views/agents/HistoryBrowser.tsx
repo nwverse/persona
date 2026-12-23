@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { formatDate, t } from "../../i18n";
 import { credentialOwner } from "../../lib/api";
 import { withoutBotmux } from "../../lib/agent-filter";
@@ -36,21 +36,6 @@ interface ResumeTarget {
   accepted: boolean;
 }
 
-function ActionDisclosure({ spilled, label, block = false, children }: {
-  spilled: boolean; label: string; block?: boolean; children: ReactNode;
-}) {
-  if (!spilled) return children;
-  return <details className={block ? "relative flex flex-col items-end" : "relative inline-flex shrink-0"}>
-    <summary aria-label={label} title={label}
-      className="touch-hit inline-flex size-7 cursor-pointer list-none items-center justify-center rounded-[8px] text-base leading-none text-ink-3 hover:bg-hover hover:text-ink">
-      <span aria-hidden="true">⋯</span>
-    </summary>
-    <div className={block ? "w-full pt-2" : "absolute right-0 z-40 mt-1 min-w-44 rounded-card border border-line bg-surface p-1.5 shadow-overlay"}>
-      {children}
-    </div>
-  </details>;
-}
-
 function stillAtResumeOrigin(origin: string) {
   if (location.href === origin) return true;
   const before = routeAt(origin), now = routeAt(location.href);
@@ -85,26 +70,23 @@ function ResumeDestination({ target, listed, lookup, finish }: {
   return null;
 }
 
-function HistoryRow({ session, machines, active, now, pending, showResume, moreResume, onResume, onSelect }: {
-  session: Session; machines: Machine[]; active: boolean; now: number; pending: boolean; showResume: boolean; moreResume: boolean;
+function HistoryRow({ session, machines, active, now, pending, showResume, onResume, onSelect }: {
+  session: Session; machines: Machine[]; active: boolean; now: number; pending: boolean; showResume: boolean;
   onResume: (s: Session) => void; onSelect: (s: Session) => void;
 }) {
   const machine = machines.find(m => m.id === session.machine_id);
   const resume = useResume(session.machine_id, session.session_id);
   const available = showResume && terminalResume(session, machine) === "available" && machine?.online;
-  const resumeLabel = t("session-history.resume_named", { title: sessionTitle(session) });
   return <div data-history-row={session.session_id}>
     <div className="flex min-w-0 items-center gap-1">
       <div className="min-w-0 flex-1"><WorkSessionRow session={{ ...session, harness_name: sessionAgentName(session) }} name={machineWithHub(session.machine_id, machines)} active={active} now={now} depth={0}
         onSelect={() => onSelect(session)} /></div>
       {available && (
-        <ActionDisclosure spilled={moreResume} label={t("settings-ui-layout.item_header_more")}>
-          {/* projected core/agents.history-resume action */}
-          <Button tone="quiet" busy={pending || resume.phase === "resuming"} data-ui-placement={AGENTS_HISTORY_RESUME} aria-label={resumeLabel}
-            onClick={() => onResume(session)}>
-            {t("session-terminalpanel.resume")}
-          </Button>
-        </ActionDisclosure>
+        /* projected core/agents.history-resume action */
+        <Button tone="quiet" busy={pending || resume.phase === "resuming"} data-ui-placement={AGENTS_HISTORY_RESUME} aria-label={t("session-history.resume_named", { title: sessionTitle(session) })}
+          onClick={() => onResume(session)}>
+          {t("session-terminalpanel.resume")}
+        </Button>
       )}
     </div>
     {resume.phase === "failed" && <p role="alert" className="px-2 text-xs text-red">{resume.error}</p>}
@@ -145,7 +127,6 @@ export function HistoryBrowser({ activeSession }: { activeSession?: { machineId:
   const publicPlacements = usePublicUIPlacements();
   const formFactor = useMedia(PHONE) ? "compact" : "regular";
   const historyPlacements = useMemo(() => projectAgentsHistory(publicPlacements, formFactor), [publicPlacements, formFactor]);
-  const filterMore = historyPlacements.visibility[AGENTS_HISTORY_FILTER] === "more";
   const effectiveQuery = historyPlacements.showFilter ? query : "";
   const effectiveMachine = historyPlacements.showFilter ? machine : "";
   const effectiveAgent = historyPlacements.showFilter ? agent : "";
@@ -187,22 +168,20 @@ export function HistoryBrowser({ activeSession }: { activeSession?: { machineId:
   const error = full.error || (effectiveQuery.trim() && capable && current ? search.error || search.moreError : "");
   return <section aria-label={copy("title")} data-history-browser className="@container/work-sessions min-w-0">
     {historyPlacements.showFilter && (
-      <ActionDisclosure spilled={filterMore} block label={t("settings-ui-layout.item_header_more")}>
-        <div className="space-y-2 px-2 py-2" data-ui-placement={AGENTS_HISTORY_FILTER}>
-          <SearchField value={query} onChange={setQuery} placeholder={copy("search")} />
-          <div className="flex flex-wrap gap-2">
-            <select aria-label={copy("computer")} className={selectClass} value={machine} onChange={e => setMachine(e.target.value)}>
-              <option value="">{copy("all_computers")}</option>
-              {machines.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}
-            </select>
-            <select aria-label={copy("agent")} className={selectClass} value={agent} onChange={e => setAgent(e.target.value)}>
-              <option value="">{copy("all_agents")}</option>
-              {[...new Set([...agents.keys(), ...(agent ? [agent] : [])])].map(id => <option key={id} value={id}>{agents.get(id) || agent}</option>)}
-            </select>
-          </div>
-          {!capable && effectiveQuery.trim() && <p className="text-xs text-ink-3">{copy("older_search")}</p>}
+      <div className="space-y-2 px-2 py-2" data-ui-placement={AGENTS_HISTORY_FILTER}>
+        <SearchField value={query} onChange={setQuery} placeholder={copy("search")} />
+        <div className="flex flex-wrap gap-2">
+          <select aria-label={copy("computer")} className={selectClass} value={machine} onChange={e => setMachine(e.target.value)}>
+            <option value="">{copy("all_computers")}</option>
+            {machines.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}
+          </select>
+          <select aria-label={copy("agent")} className={selectClass} value={agent} onChange={e => setAgent(e.target.value)}>
+            <option value="">{copy("all_agents")}</option>
+            {[...new Set([...agents.keys(), ...(agent ? [agent] : [])])].map(id => <option key={id} value={id}>{agents.get(id) || agent}</option>)}
+          </select>
         </div>
-      </ActionDisclosure>
+        {!capable && effectiveQuery.trim() && <p className="text-xs text-ink-3">{copy("older_search")}</p>}
+      </div>
     )}
     {pending?.accepted && <ResumeDestination key={runtimeIdentity(pending.session)} target={pending}
       listed={scoped.find(s => s.machine_id === pending.session.machine_id && s.session_id === pending.session.session_id)}
@@ -219,7 +198,6 @@ export function HistoryBrowser({ activeSession }: { activeSession?: { machineId:
       </h2>
       <WindowedRows items={group.sessions} holds={s => activeSession?.machineId === s.machine_id && activeSession.sessionId === s.session_id}
         render={s => <HistoryRow key={runtimeIdentity(s)} session={s} machines={machines} now={now} showResume={historyPlacements.showResume}
-          moreResume={historyPlacements.visibility[AGENTS_HISTORY_RESUME] === "more"}
           pending={!!pending && runtimeIdentity(pending.session) === runtimeIdentity(s)} onResume={startResume} onSelect={selectSession}
           active={activeSession?.machineId === s.machine_id && activeSession.sessionId === s.session_id} />} />
     </section>)}

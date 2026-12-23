@@ -9,16 +9,10 @@ import { HistoryBrowser } from "./HistoryBrowser";
 import { clearResume } from "../../lib/agent-resume";
 import { getState, applyCompleteSessions, reset } from "../../lib/store";
 import { navigate } from "../../lib/router";
-import { uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope } from "../../lib/ui-placements-wire";
-import { AGENTS_HISTORY_FILTER, AGENTS_HISTORY_RESUME } from "./agents-history-placements";
-const env = vi.hoisted(() => ({ rows: [] as Session[], features: [] as string[], search: vi.fn(), more: vi.fn(), placements: undefined as import("../../lib/ui-placements-client").PublicPlacements | undefined, state: { query: "", hits: [] as { session: Session }[], loaded: true, loading: false, loadingMore: false, error: "", moreError: "", hasMore: false } }));
+const env = vi.hoisted(() => ({ rows: [] as Session[], features: [] as string[], search: vi.fn(), more: vi.fn(), state: { query: "", hits: [] as { session: Session }[], loaded: true, loading: false, loadingMore: false, error: "", moreError: "", hasMore: false } }));
 vi.mock("../../lib/sessions", () => ({ useFullAgentSessions: () => ({ sessions: env.rows, loaded: true, error: "" }), retryFullAgentSessions: vi.fn() }));
 vi.mock("../../lib/current-assistant", () => ({ useScoped: (rows: Session[]) => rows, useScope: () => ({ several: false, id: "main", has: () => true }), useScopedMachines: () => [{ id: "one", name: "Computer one", online: true }, { id: "two", name: "Computer two", online: true }] }));
 vi.mock("../../lib/store", async original => ({ ...await original<typeof import("../../lib/store")>(), rememberSessionRow: vi.fn() }));
-vi.mock("../../lib/ui-placements-client", async original => ({
-  ...await original<typeof import("../../lib/ui-placements-client")>(),
-  usePublicUIPlacements: () => env.placements,
-}));
 vi.mock("../../lib/runtime-search", () => ({ RUNTIME_SEARCH_FEATURE: "sessions_search", RuntimeSearchModel: class { subscribe = () => () => {}; snapshot = () => env.state; search = env.search; retry = vi.fn(); more = env.more; dispose = vi.fn(); } }));
 vi.mock("../../lib/router", async original => ({ ...await original<typeof import("../../lib/router")>(), navigate: vi.fn() }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -33,7 +27,7 @@ async function render() {
 }
 beforeEach(() => {
   env.rows = [row("resume", { agent: "codex", capabilities: { read: true, terminal: true }, space_id: "old", slot_id: "old-tab" }), row("readonly", { agent: "claude", machine_id: "two" }), row("live", { state: "working", status: "working" }), row("waiting", { state: "needs_you" })];
-  localStorage.clear(); env.features = []; env.placements = undefined; env.state = { ...env.state, query: "", hits: [], hasMore: false }; vi.clearAllMocks();
+  localStorage.clear(); env.features = []; env.state = { ...env.state, query: "", hits: [], hasMore: false }; vi.clearAllMocks();
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
 });
 afterEach(() => { act(() => root.unmount()); clearResume("one", "resume"); reset(); host.remove(); resetAgentsDisplay(); vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); });
@@ -46,43 +40,6 @@ describe("HistoryBrowser", () => {
     expect(ids()).toEqual(["resume"]); expect(host.querySelector("[data-history-count]")?.textContent).toBe("1");
   });
   const resumeButton = (title = "resume") => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("session-history.resume_named", { title })}"]`)!;
-
-  it("tucks the filter and row resume action into native disclosures at limit 0", async () => {
-    const scope = uIPlacementScope("web:regular");
-    const regionId = uIPlacementRegionID("core/agents.history-actions");
-    const bucket = {
-      scope,
-      region_id: regionId,
-      limit: 0,
-      entries: [AGENTS_HISTORY_FILTER, AGENTS_HISTORY_RESUME].map((id) => ({
-        id: uIPlacementID(id), visibility: "pinned" as const, binding: { hosts: ["web"] },
-      })),
-    };
-    env.placements = {
-      layout: {
-        owner: { kind: "hub_public", hub_scope: "test", manager_id: uIPlacementManagerID("manager") },
-        revision: uIPlacementRevision("rev-history-zero"),
-        baseline: [bucket],
-        overrides: [],
-      },
-      recommendation: { digest: "history-zero", baseline: [bucket] },
-    };
-    await render();
-    const filter = host.querySelector<HTMLElement>(`[data-ui-placement="${AGENTS_HISTORY_FILTER}"]`)!;
-    expect(filter).not.toBeNull();
-    expect(filter.closest("details")?.open).toBe(false);
-    const resume = host.querySelector<HTMLElement>(`[data-ui-placement="${AGENTS_HISTORY_RESUME}"]`)!;
-    expect(resume).not.toBeNull();
-    expect(resume.closest("details")?.open).toBe(false);
-
-    const moreLabel = t("settings-ui-layout.item_header_more");
-    const filterSummary = filter.closest("details")!.querySelector<HTMLElement>(`summary[aria-label="${moreLabel}"]`)!;
-    await act(async () => { filterSummary.click(); });
-    expect(filter.closest("details")!.open).toBe(true);
-    const rowSummary = resume.closest("details")!.querySelector<HTMLElement>(`summary[aria-label="${moreLabel}"]`)!;
-    await act(async () => { rowSummary.click(); });
-    expect(resume.closest("details")!.open).toBe(true);
-  });
   const live = (extra: Partial<Session> = {}) => row("resume", {
     state: "idle", status: "idle", space_id: "new-space", slot_id: "new-tab", ...extra,
   });

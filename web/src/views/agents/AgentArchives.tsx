@@ -1,7 +1,7 @@
 // "Archived agents" (`/agents/archived`, docs/web/web.md "Archived agents"; Android's AgentArchivesScreen): every agent
 // archived from the Agents list, newest activity first. Search and filter locally, then reveal matches in batches.
 // A row opens its transcript. Restore returns it to Agents, as does new activity on its computer.
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { appArchiveDeps, AGENT_ARCHIVES_FEATURE, listArchived, noteArchivedList, restoreAgent } from "../../lib/agent-archives";
 import { formatArchiveSource } from "../../lib/archive-source";
@@ -28,21 +28,6 @@ import {
 
 const BATCH_SIZE = 40;
 const selectClass = "min-h-11 min-w-0 grow basis-36 rounded-control bg-inset px-2 py-1 text-xs text-ink shadow-hairline focus-visible:outline-accent";
-
-function ActionDisclosure({ spilled, label, block = false, children }: {
-  spilled: boolean; label: string; block?: boolean; children: ReactNode;
-}) {
-  if (!spilled) return children;
-  return <details className={block ? "relative flex flex-col items-end" : "relative inline-flex shrink-0"}>
-    <summary aria-label={label} title={label}
-      className="touch-hit inline-flex size-7 cursor-pointer list-none items-center justify-center rounded-[8px] text-base leading-none text-ink-3 hover:bg-hover hover:text-ink">
-      <span aria-hidden="true">⋯</span>
-    </summary>
-    <div className={block ? "w-full pt-2" : "absolute right-0 z-40 mt-1 min-w-44 rounded-card border border-line bg-surface p-1.5 shadow-overlay"}>
-      {children}
-    </div>
-  </details>;
-}
 
 function runtimeId(s: Session): string {
   return agentId(sessionAgent(s).agent);
@@ -72,9 +57,6 @@ export function AgentArchives({ onToggleSidebar }: { onToggleSidebar: () => void
   const publicPlacements = usePublicUIPlacements();
   const formFactor = useMedia(PHONE) ? "compact" : "regular";
   const historyPlacements = useMemo(() => projectAgentsHistory(publicPlacements, formFactor), [publicPlacements, formFactor]);
-  const filterMore = historyPlacements.visibility[AGENTS_HISTORY_FILTER] === "more";
-  const refreshMore = historyPlacements.visibility[AGENTS_HISTORY_REFRESH] === "more";
-  const restoreMore = historyPlacements.visibility[AGENTS_HISTORY_RESTORE] === "more";
   const effectiveQuery = historyPlacements.showFilter ? query : "";
   const effectiveMachine = historyPlacements.showFilter ? machine : "";
   const effectiveRuntime = historyPlacements.showFilter ? runtime : "";
@@ -157,12 +139,10 @@ export function AgentArchives({ onToggleSidebar }: { onToggleSidebar: () => void
           {rows && rows.length > 0 && <span className="ml-2 text-[12px] font-normal text-ink-3 tabular-nums">{rows.length}</span>}
         </h1>
         {supported && historyPlacements.showRefresh && (
-          <ActionDisclosure spilled={refreshMore} label={t("settings-ui-layout.item_header_more")}>
-            <span data-ui-placement={AGENTS_HISTORY_REFRESH} className="inline-flex shrink-0 items-center">
-              {/* projected core/agents.history-refresh button */}
-              <IconButton icon="retry" label={t("agents-archives.refresh")} onClick={() => void load()} disabled={loading} />
-            </span>
-          </ActionDisclosure>
+          <span data-ui-placement={AGENTS_HISTORY_REFRESH} className="inline-flex shrink-0 items-center">
+            {/* projected core/agents.history-refresh button */}
+            <IconButton icon="retry" label={t("agents-archives.refresh")} onClick={() => void load()} disabled={loading} />
+          </span>
         )}
       </header>
 
@@ -175,23 +155,21 @@ export function AgentArchives({ onToggleSidebar }: { onToggleSidebar: () => void
           ) : (
             <>
               {historyPlacements.showFilter && (
-                <ActionDisclosure spilled={filterMore} block label={t("settings-ui-layout.item_header_more")}>
-                  <div data-ui-placement={AGENTS_HISTORY_FILTER}>
-                    <SearchField value={query} onChange={(value) => changeFilter("query", value)} size="md" className="mb-2" placeholder={t("agents-archives.search_placeholder")} />
-                    {rows && (rows.length > 0 || machine || runtime) && (
-                      <div className="mb-2 flex flex-wrap gap-2">
-                        <select aria-label={t("agents-archives.computer")} className={selectClass} value={machine} onChange={(e) => changeFilter("machine", e.target.value)}>
-                          <option value="">{t("agents-archives.all_computers")}</option>
-                          {[...machineIds].map((id) => <option key={id} value={id}>{machineWithHub(id, machines)}</option>)}
-                        </select>
-                        <select aria-label={t("agents-archives.runtime")} className={selectClass} value={runtime} onChange={(e) => changeFilter("runtime", e.target.value)}>
-                          <option value="">{t("agents-archives.all_runtimes")}</option>
-                          {[...runtimes].map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-                        </select>
-                      </div>
-                    )}
-                  </div>
-                </ActionDisclosure>
+                <div data-ui-placement={AGENTS_HISTORY_FILTER}>
+                  <SearchField value={query} onChange={(value) => changeFilter("query", value)} size="md" className="mb-2" placeholder={t("agents-archives.search_placeholder")} />
+                  {rows && (rows.length > 0 || machine || runtime) && (
+                    <div className="mb-2 flex flex-wrap gap-2">
+                      <select aria-label={t("agents-archives.computer")} className={selectClass} value={machine} onChange={(e) => changeFilter("machine", e.target.value)}>
+                        <option value="">{t("agents-archives.all_computers")}</option>
+                        {[...machineIds].map((id) => <option key={id} value={id}>{machineWithHub(id, machines)}</option>)}
+                      </select>
+                      <select aria-label={t("agents-archives.runtime")} className={selectClass} value={runtime} onChange={(e) => changeFilter("runtime", e.target.value)}>
+                        <option value="">{t("agents-archives.all_runtimes")}</option>
+                        {[...runtimes].map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+                      </select>
+                    </div>
+                  )}
+                </div>
               )}
               <p className="mb-5 px-1 text-[11.5px] leading-relaxed text-ink-3">{t("agents-archives.description")}</p>
 
@@ -222,7 +200,7 @@ export function AgentArchives({ onToggleSidebar }: { onToggleSidebar: () => void
               {hits.length > 0 && (
                 <div ref={list} data-agent-archives className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
                   {visible.map((s) => (
-                    <ArchivedRow key={keyOf(s)} s={s} now={nowMs} machine={machineWithHub(s.machine_id, machines)} busy={restoring.has(keyOf(s))} showRestore={historyPlacements.showRestore} moreRestore={restoreMore} onRestore={() => void restore(s)} />
+                    <ArchivedRow key={keyOf(s)} s={s} now={nowMs} machine={machineWithHub(s.machine_id, machines)} busy={restoring.has(keyOf(s))} showRestore={historyPlacements.showRestore} onRestore={() => void restore(s)} />
                   ))}
                 </div>
               )}
@@ -240,7 +218,7 @@ export function AgentArchives({ onToggleSidebar }: { onToggleSidebar: () => void
   );
 }
 
-function ArchivedRow({ s, now, machine, busy, showRestore, moreRestore, onRestore }: { s: Session; now: number; machine: string; busy: boolean; showRestore: boolean; moreRestore: boolean; onRestore: () => void }) {
+function ArchivedRow({ s, now, machine, busy, showRestore, onRestore }: { s: Session; now: number; machine: string; busy: boolean; showRestore: boolean; onRestore: () => void }) {
   const route: Route = { name: "session", mid: s.machine_id, sid: s.session_id };
   const title = sessionTitle(s);
   const where = [machine, baseName(s.cwd), sessionAgentName(s)].filter(Boolean).join(" · ");
@@ -260,12 +238,10 @@ function ArchivedRow({ s, now, machine, busy, showRestore, moreRestore, onRestor
         </span>
       </a>
       {showRestore && (
-        <ActionDisclosure spilled={moreRestore} label={t("settings-ui-layout.item_header_more")}>
-          {/* projected core/agents.history-restore action */}
-          <Button tone="secondary" icon="undo" busy={busy} data-ui-placement={AGENTS_HISTORY_RESTORE} onClick={onRestore} title={t("agents-archives.restore_label", { title })}>
-            {t("agents-archives.restore")}
-          </Button>
-        </ActionDisclosure>
+        /* projected core/agents.history-restore action */
+        <Button tone="secondary" icon="undo" busy={busy} data-ui-placement={AGENTS_HISTORY_RESTORE} onClick={onRestore} title={t("agents-archives.restore_label", { title })}>
+          {t("agents-archives.restore")}
+        </Button>
       )}
     </div>
   );

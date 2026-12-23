@@ -108,7 +108,6 @@ export interface CompareRunCardViewProps {
   onReviewSession?: (session: Session) => void;
   onRetryRun?: (run: CompareRun) => void;
   onOpenLaunch?: (run: CompareRun) => void;
-  reviewMore?: boolean;
 }
 
 export interface CompareRunsViewProps {
@@ -121,8 +120,6 @@ export interface CompareRunsViewProps {
   onRefresh?: () => void;
   showRefresh?: boolean;
   showCompareReview?: boolean;
-  moreRefresh?: boolean;
-  compareReviewMore?: boolean;
   onGoAgents: () => void;
   onOpenSession?: (session: Session) => void;
   onReviewSession?: (session: Session) => void;
@@ -198,7 +195,6 @@ export function CompareRunCardView({
   onReviewSession,
   onRetryRun,
   onOpenLaunch,
-  reviewMore = false,
 }: CompareRunCardViewProps) {
   const session = status.kind === "started" ? status.session : undefined;
   return (
@@ -236,25 +232,9 @@ export function CompareRunCardView({
         onReviewSession={onReviewSession}
         onRetryRun={onRetryRun}
         onOpenLaunch={onOpenLaunch}
-        reviewMore={reviewMore}
       />
     </section>
   );
-}
-
-function ActionDisclosure({ spilled, label, children }: {
-  spilled: boolean; label: string; children: ReactNode;
-}) {
-  if (!spilled) return children;
-  return <details className="relative inline-flex shrink-0">
-    <summary aria-label={label} title={label}
-      className="touch-hit inline-flex size-7 cursor-pointer list-none items-center justify-center rounded-[8px] text-base leading-none text-ink-3 hover:bg-hover hover:text-ink">
-      <span aria-hidden="true">⋯</span>
-    </summary>
-    <div className="absolute right-0 z-40 mt-1 min-w-44 rounded-card border border-line bg-surface p-1.5 shadow-overlay">
-      {children}
-    </div>
-  </details>;
 }
 
 /** Pure presentational view for the Compare runs page. */
@@ -268,8 +248,6 @@ export function CompareRunsView({
   onRefresh,
   showRefresh = true,
   showCompareReview = true,
-  moreRefresh = false,
-  compareReviewMore = false,
   onGoAgents,
   onOpenSession,
   onReviewSession,
@@ -284,12 +262,10 @@ export function CompareRunsView({
         <IconButton icon="sidebar" label={t("assistant-history.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         <h1 className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">{t("compare-runs.title")}</h1>
         {group && onRefresh && showRefresh && (
-          <ActionDisclosure spilled={moreRefresh} label={t("settings-ui-layout.item_header_more")}>
-            <span data-ui-placement={AGENTS_HISTORY_REFRESH} className="inline-flex shrink-0 items-center">
-              {/* projected core/agents.history-refresh button */}
-              <IconButton icon="retry" label={t("compare-runs.refresh")} onClick={onRefresh} />
-            </span>
-          </ActionDisclosure>
+          <span data-ui-placement={AGENTS_HISTORY_REFRESH} className="inline-flex shrink-0 items-center">
+            {/* projected core/agents.history-refresh button */}
+            <IconButton icon="retry" label={t("compare-runs.refresh")} onClick={onRefresh} />
+          </span>
         )}
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto">
@@ -325,7 +301,6 @@ export function CompareRunsView({
                       onReviewSession={onReviewSession}
                       onRetryRun={onRetryRun}
                       onOpenLaunch={onOpenLaunch}
-                      reviewMore={compareReviewMore}
                     />
                   );
                 })}
@@ -661,8 +636,6 @@ function RunsBody({
       onRefresh={onRefresh}
       showRefresh={historyPlacements.showRefresh}
       showCompareReview={historyPlacements.showCompareRuns}
-      moreRefresh={historyPlacements.visibility[AGENTS_HISTORY_REFRESH] === "more"}
-      compareReviewMore={historyPlacements.live && historyPlacements.visibility[AGENTS_HISTORY_COMPARE_RUNS] === "more"}
       onGoAgents={onGoAgents}
       onOpenSession={handleOpenSession}
       onReviewSession={handleReviewSession}
@@ -745,7 +718,6 @@ function Actions({
   onReviewSession,
   onRetryRun,
   onOpenLaunch,
-  reviewMore,
 }: {
   run: CompareRun;
   status: RunStatus;
@@ -755,7 +727,6 @@ function Actions({
   onReviewSession?: (session: Session) => void;
   onRetryRun?: (run: CompareRun) => void;
   onOpenLaunch?: (run: CompareRun) => void;
-  reviewMore: boolean;
 }) {
   if (status.kind === "started") {
     const s = status.session;
@@ -764,12 +735,10 @@ function Actions({
         {/* host-protected open action for started run */}
         <Button tone="secondary" icon="chat" onClick={() => onOpenSession?.(s)}>{t("compare-runs.open")}</Button>
         {reviews && (
-          <ActionDisclosure spilled={reviewMore} label={t("settings-ui-layout.item_header_more")}>
-            {/* projected core/agents.history-compare-runs review action */}
-            <Button tone="quiet" icon="fileDiff" data-ui-placement={AGENTS_HISTORY_COMPARE_RUNS} onClick={() => onReviewSession?.(s)}>
-              {t("compare-runs.review")}
-            </Button>
-          </ActionDisclosure>
+          /* projected core/agents.history-compare-runs review action */
+          <Button tone="quiet" icon="fileDiff" data-ui-placement={AGENTS_HISTORY_COMPARE_RUNS} onClick={() => onReviewSession?.(s)}>
+            {t("compare-runs.review")}
+          </Button>
         )}
       </div>
     );
