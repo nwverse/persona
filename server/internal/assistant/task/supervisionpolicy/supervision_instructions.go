@@ -9,7 +9,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole/supervisionroleadapt"
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/codemode"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -151,7 +150,7 @@ func (s *Component) PutInstructions(ctx context.Context, machine, id string, p m
 			wireRole = assistantwire.SupervisionRole(supervisionroleadapt.Store(role).Role)
 		}
 	}
-	if codemode.Resolve(codeModeLevel, codeMode).AllowsRead() && s.codeModeGuidanceAllowed(ctx, machine, id, p, wireRole) {
+	if assistantwire.ResolveCodeModeLevel(codeModeLevel, codeMode).AllowsRead() && s.codeModeGuidanceAllowed(ctx, machine, id, p, wireRole) {
 		text = prompts.WithCodeModeGuidance(text)
 	}
 	p["supervision_instructions"] = text

@@ -5,7 +5,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/codemode"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -164,8 +163,8 @@ type MCPToolsReply struct {
 	Folding     bool              `json:"folding,omitempty"`
 	// CodeMode announces local code execution for this session. Older nodes use
 	// the boolean as a read-only capability. The effective level is session-scoped.
-	CodeMode      bool           `json:"code_mode,omitempty"`
-	CodeModeLevel codemode.Level `json:"code_mode_level,omitempty"`
+	CodeMode      bool          `json:"code_mode,omitempty"`
+	CodeModeLevel CodeModeLevel `json:"code_mode_level,omitempty"`
 	// SOTABudgets carries the manager's saved compact-surface byte budgets; absent keeps the shipped defaults.
 	SOTABudgets    *SOTAToolBudgets        `json:"sota_budgets,omitempty"`
 	Error          MCPDiscoveryFailure     `json:"error,omitempty"`

@@ -1,6 +1,10 @@
 package prompts
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+)
 
 // RenderCodeModeGuidance is the short selection rule shared by discovery and
 // the conversation's runtime instructions, including resumed turns.
@@ -32,4 +36,11 @@ func SameRoleCodeModeRevision(before, after string) bool {
 	oldPolicy, oldEnabled := SplitCodeModeGuidance(before)
 	newPolicy, newEnabled := SplitCodeModeGuidance(after)
 	return oldPolicy == newPolicy && oldEnabled != newEnabled
+}
+
+// SameRolePolicyRevision recognizes policy text revisions that can wait until
+// the current turn settles, including Code Mode changes on ordinary chats.
+func SameRolePolicyRevision(before, after string, beforeRole, afterRole assistantwire.SupervisionRole) bool {
+	return before != after && beforeRole == afterRole &&
+		(beforeRole != assistantwire.SupervisionRoleNone || SameRoleCodeModeRevision(before, after))
 }

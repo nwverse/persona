@@ -3,7 +3,7 @@ package settings
 import (
 	"maps"
 
-	"github.com/nwverse/persona/server/internal/codemode"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
@@ -12,7 +12,7 @@ type MCPToolSettings struct {
 	toolFolding, loadAllTools, workGuide, dashboards          bool
 	ownerReplyApproval, waitUntil, externalDeploymentWaits    bool
 	codeMode                                                  bool
-	codeModeLevel                                             codemode.Level
+	codeModeLevel                                             assistantwire.CodeModeLevel
 	machine, main, mainMachine, background, backgroundMachine string
 	leaders                                                   map[string]struct{}
 	toolStartup, toolDiscovery, skillSummary, skillItem       int
@@ -27,14 +27,14 @@ func (s MCPToolSettings) WithBudgets(toolStartup, toolDiscovery, skillSummary, s
 // WithCodeMode records the assistant.code_mode projection, so toggling the switch rotates the discovery cursor.
 func (s MCPToolSettings) WithCodeMode(on bool) MCPToolSettings {
 	s.codeMode = on
-	s.codeModeLevel = codemode.Resolve("", &on)
+	s.codeModeLevel = assistantwire.ResolveCodeModeLevel("", &on)
 	return s
 }
 
 // WithCodeModeLevel records the V2 level while retaining the legacy effective
 // boolean used by older discovery callers.
-func (s MCPToolSettings) WithCodeModeLevel(level codemode.Level) MCPToolSettings {
-	s.codeModeLevel = codemode.Resolve(string(level), nil)
+func (s MCPToolSettings) WithCodeModeLevel(level assistantwire.CodeModeLevel) MCPToolSettings {
+	s.codeModeLevel = assistantwire.ResolveCodeModeLevel(string(level), nil)
 	s.codeMode = s.codeModeLevel.AllowsRead()
 	return s
 }
@@ -60,7 +60,7 @@ func NewMCPToolSettings(toolFolding, loadAllTools, workGuide, dashboards, ownerR
 		toolFolding: toolfold.ToolFoldingEnabled(toolFolding), loadAllTools: BoolOn(loadAllTools), workGuide: workGuide == nil || *workGuide,
 		dashboards: BoolOn(dashboards), ownerReplyApproval: BoolOn(ownerReplyApproval),
 		waitUntil: waitUntil, externalDeploymentWaits: waitUntil && externalDeploy,
-		codeModeLevel: codemode.LevelOff,
+		codeModeLevel: assistantwire.CodeModeOff,
 		machine:       machine, main: main, mainMachine: mainMachine,
 		background: background, backgroundMachine: backgroundMachine, leaders: leaderSet,
 	}

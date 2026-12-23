@@ -3,6 +3,8 @@ package prompts
 import (
 	"path/filepath"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 func TestGoldenCodeModeGuidance(t *testing.T) {
@@ -20,6 +22,11 @@ func TestGoldenCodeModeGuidance(t *testing.T) {
 		}
 		if !SameRoleCodeModeRevision(policy, with) || !SameRoleCodeModeRevision(with, policy) || SameRoleCodeModeRevision(policy, policy) {
 			t.Fatal("incorrect same-role revision decision")
+		}
+		if !SameRolePolicyRevision(policy, with, assistantwire.SupervisionRoleNone, assistantwire.SupervisionRoleNone) ||
+			SameRolePolicyRevision(policy, with, assistantwire.SupervisionRoleNone, assistantwire.SupervisionRoleMain) ||
+			SameRolePolicyRevision(policy, "different policy", assistantwire.SupervisionRoleNone, assistantwire.SupervisionRoleNone) {
+			t.Fatal("Code Mode guidance changed the conversation's role semantics")
 		}
 	}
 }

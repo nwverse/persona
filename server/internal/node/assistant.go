@@ -1674,9 +1674,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		supervisionSwitch := (execution.supervision || p.model.supervision) && (p.launcher != launcher || !sameTurn(p.model, execution))
 		visitorChanged := p.visitor != visitor || p.model.Visitor != visitor
 		policyChanged := p.model.SupervisionInstructions != execution.SupervisionInstructions
-		sameRoleRevision := policyChanged &&
-			execution.SupervisionRole == p.model.SupervisionRole &&
-			(p.model.SupervisionRole != assistantwire.SupervisionRoleNone || prompts.SameRoleCodeModeRevision(p.model.SupervisionInstructions, execution.SupervisionInstructions))
+		sameRoleRevision := prompts.SameRolePolicyRevision(p.model.SupervisionInstructions, execution.SupervisionInstructions, p.model.SupervisionRole, execution.SupervisionRole)
 		roleChanged := policyChanged && !sameRoleRevision
 		styleWas := p.model.StyleInstructions
 		// A compaction is work of its own that sets neither p.busy nor a task inventory (the compaction's init is
