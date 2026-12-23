@@ -219,6 +219,7 @@ func (s *Service) SetExtensions(e ExtensionTools) {
 	s.knowledge.BindExtensions(e)
 	aliases, _ := e.(settings.ModuleAliases)
 	s.moduleChanges.BindAliases(aliases)
+	s.moduleChanges.InvalidateHealthProjection()
 	s.integrationReads, _ = e.(integrationReads)
 	s.trackKindsExt, _ = e.(domainTrackKinds)
 	s.heard, _ = e.(ownerHeard)
