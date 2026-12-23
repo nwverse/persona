@@ -254,6 +254,24 @@ it("leaves a picture of the page's own (data:) to its placeholder at once, witho
   expect(probes).toBe(0);
 });
 
+it("treats a probe that never answers as no answer and goes on to the next round", async () => {
+  inventory([machine]);
+  act(() => root.render(renderers.MessagePictures.draw()));
+  await flush();
+  vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith("/api/v1/auth/url-sign")) {
+      return Promise.resolve(new Response(JSON.stringify(mockUrlSignResponse(init)), { status: 200, headers: { "Content-Type": "application/json" } }));
+    }
+    return new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError"))));
+  });
+  await failLoads();
+  expect(loading()).toEqual([]);
+  await advance(30_000); // the probe gives up
+  await advance(2_000);
+  expect(loading()[0]?.getAttribute("src")).toBe(signed(preview()));
+});
+
 it("waits for the browser to be online before the next round, and goes at once when it is", async () => {
   fileStatus = 502;
   inventory([machine]);

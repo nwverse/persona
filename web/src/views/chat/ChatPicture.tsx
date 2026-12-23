@@ -76,14 +76,24 @@ export function resetPictureReports() {
   reported.clear();
 }
 
-/** The status of `url` with the page's own credential, the body left unread; 0 when no answer came. */
+/** How long a probe waits for its answer's headers (a computer's slow live read answers within about 25 s). */
+export const PROBE_TIMEOUT_MS = 30_000;
+
+/** The status of `url` with the page's own credential, the body left unread; 0 when no answer came in time. */
 async function probe(url: string, signal: AbortSignal): Promise<number> {
+  const ac = new AbortController();
+  const stop = () => ac.abort();
+  signal.addEventListener("abort", stop, { once: true });
+  const timer = setTimeout(stop, PROBE_TIMEOUT_MS);
   try {
-    const res = await fetchWithAuth(url, { signal, cache: "no-store" });
+    const res = await fetchWithAuth(url, { signal: ac.signal, cache: "no-store" });
     void res.body?.cancel().catch(() => {});
     return res.status;
   } catch {
     return 0;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", stop);
   }
 }
 
