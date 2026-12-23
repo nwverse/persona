@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -18,15 +20,16 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-// listsBuilt counts the lists built: each reads the to-dos' states once.
-type listsBuilt struct {
+// versionReads counts how often a list compares its version with the database: once when the kept one holds, and at the
+// start and at the end of building one.
+type versionReads struct {
 	*repositorystore.Store
 	n atomic.Int32
 }
 
-func (l *listsBuilt) ListTodoStateChanges(ctx context.Context, ids []string, known map[string]string) (map[string]db.TodoStateRow, map[string]string, error) {
-	l.n.Add(1)
-	return l.Store.ListTodoStateChanges(ctx, ids, known)
+func (v *versionReads) TodoListSourceVersion(ctx context.Context) (string, error) {
+	v.n.Add(1)
+	return v.Store.TodoListSourceVersion(ctx)
 }
 
 // The reads of the task list there are: the two of a refresh of the page, a phone's, that of the pages without the
@@ -39,39 +42,87 @@ const (
 	chatTasksRead   = "/api/v1/tasks?filter=closed&limit=50&include=owner_rows&related_conversation_id="
 )
 
-type listReader struct {
-	do    func(method, target, body, role string) *httptest.ResponseRecorder
-	built *listsBuilt
+// pushesNode is cardsNode that tells of each push that has the apps read the to-dos again.
+type pushesNode struct {
+	cardsNode
+	sent chan struct{}
 }
 
+func (p pushesNode) Broadcast(_ context.Context, push w.Broadcast) {
+	if strings.Contains(string(push.Message), `"`+string(w.TodosChanged)+`"`) {
+		select {
+		case p.sent <- struct{}{}:
+		default:
+		}
+	}
+}
+
+type listReader struct {
+	do     func(method, target, body, role string) *httptest.ResponseRecorder
+	store  *versionReads
+	pushed chan struct{}
+}
+
+// newListReader is a manager with waiting tasks that wait on the owner and working others, each with a brief, and with a
+// concern of the owner's, which only a list with the owner-only rows has.
 func newListReader(t testing.TB, waiting, working int) listReader {
 	t.Helper()
-	r := listReader{}
-	r.do = cardsHubOn(t, waiting, working, func(store *repositorystore.Store) assistant.Store {
-		r.built = &listsBuilt{Store: store}
-		return r.built
+	r := listReader{pushed: make(chan struct{}, 1)}
+	r.do = cardsHubOn(t, waiting, working, pushesNode{sent: r.pushed}, func(store *repositorystore.Store) assistant.Store {
+		at := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
+		if err := store.CreateTodo(t.Context(), db.TodoRow{ID: "todo_concern", Kind: db.KindConcern, Title: "An example concern", CreatedAt: at, UpdatedAt: at}); err != nil {
+			t.Fatal(err)
+		}
+		for i := range waiting + working {
+			id := fmt.Sprintf("todo_%03d", i)
+			raw, err := json.Marshal(map[string]any{"id": "brief_" + id, "created_at": at, "started_by": "owner", "goal": "The example works", "done_when": []string{"The example works"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.CreateTaskBrief(t.Context(), db.TaskBriefRow{ID: "brief_" + id, Brief: raw, CreatedAt: at, UpdatedAt: at}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.LinkTaskBriefTodo(t.Context(), db.TaskBriefTodoRow{TodoID: id, BriefID: "brief_" + id, LinkedAt: at}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r.store = &versionReads{Store: store}
+		return r.store
 	})
 	return r
 }
 
 // read answers the bodies of the reads, and how many lists were built for them.
-func (r listReader) read(t testing.TB, targets ...string) (bodies []string, built int32) {
+func (r listReader) read(t testing.TB, targets ...string) (bodies []string, built int) {
 	t.Helper()
-	r.built.n.Store(0)
 	for _, target := range targets {
+		r.store.n.Store(0)
 		res := r.do(http.MethodGet, target, "", "full")
 		if res.Code != http.StatusOK {
 			t.Fatalf("%s: %d %s", target, res.Code, res.Body)
 		}
 		bodies = append(bodies, res.Body.String())
+		if r.store.n.Load() > 1 {
+			built++
+		}
 	}
-	return bodies, r.built.n.Load()
+	return bodies, built
 }
 
+// retitle changes a task and waits for the push of it, which ends the kept lists as the write itself does.
 func (r listReader) retitle(t testing.TB, title string) {
 	t.Helper()
+	select {
+	case <-r.pushed: // of an earlier write
+	default:
+	}
 	if res := r.do(http.MethodPatch, "/api/v1/tasks/todo_003", fmt.Sprintf(`{"title":%q}`, title), "full"); res.Code != http.StatusOK {
 		t.Fatalf("retitle: %d %s", res.Code, res.Body)
+	}
+	select {
+	case <-r.pushed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no push came after the write")
 	}
 }
 
@@ -81,7 +132,7 @@ func TestReadsInTurnKeepEachOthersLists(t *testing.T) {
 	r := newListReader(t, 2, 3)
 	touch := func() {
 		t.Helper()
-		if err := r.built.Transaction(t.Context(), func(tx pgx.Tx) error { // the manager learns of it from the database alone
+		if err := r.store.Transaction(t.Context(), func(tx pgx.Tx) error { // the manager learns of it from the database alone
 			_, err := tx.Exec(t.Context(), `UPDATE todos SET title = title WHERE id = 'todo_004'`)
 			return err
 		}); err != nil {
@@ -93,7 +144,7 @@ func TestReadsInTurnKeepEachOthersLists(t *testing.T) {
 		what   string
 		before func()
 		reads  []string
-		built  int32
+		built  int
 	}{
 		{"the first refresh", nil, refresh, 1},
 		{"a refresh without a change", nil, refresh, 0},
@@ -116,8 +167,8 @@ func TestReadsInTurnKeepEachOthersLists(t *testing.T) {
 	}
 }
 
-// A read that does not ask for cards gets none, also from the list kept for the page: the answer it gets alone, byte for
-// byte.
+// A read that does not ask for cards gets none, also from the list kept for the page: the tasks, counts and cursor it
+// gets alone.
 func TestKeptCardsAreLeftOutForWhoDidNotAsk(t *testing.T) {
 	r := newListReader(t, 2, 3)
 	for _, target := range []string{phoneTasksRead, closedTasksRead} {
@@ -168,7 +219,7 @@ func BenchmarkTaskListRefresh(b *testing.B) {
 	for _, changed := range []bool{false, true} {
 		b.Run(fmt.Sprintf("changed=%v", changed), func(b *testing.B) {
 			r.read(b, openTasksRead, closedTasksRead)
-			var built int32
+			var built int
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := range b.N {
@@ -216,9 +267,9 @@ func BenchmarkKeptTaskLists(b *testing.B) {
 	for _, tasks := range []int{1000, 3000} {
 		b.Run(fmt.Sprintf("tasks=%d", tasks), func(b *testing.B) {
 			r := newListReader(b, 30, tasks-30)
-			r.read(b, closedTasksRead)
-			r.retitle(b, "Nothing kept")
 			for range b.N {
+				r.retitle(b, "Nothing of this is kept")
+				r.read(b, chatTasksRead+"nobody") // the first read after a write lets go of the lists before it
 				before := heap()
 				r.read(b, openTasksRead)
 				first := heap()
@@ -226,7 +277,6 @@ func BenchmarkKeptTaskLists(b *testing.B) {
 				all := heap()
 				b.ReportMetric(first-before, "MB-first")
 				b.ReportMetric((all-first)/2, "MB-each")
-				r.retitle(b, "Nothing kept again")
 				runtime.KeepAlive(r)
 			}
 		})

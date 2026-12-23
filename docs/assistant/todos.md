@@ -348,11 +348,12 @@ and a scoped device get no `cards`, and a server that does not know the paramete
 details of up to 30 waiting tasks one by one.
 
 **The lists the manager keeps (#39998).** The manager answers a read of the task list from one it built before, for as
-long as that one holds. It keeps the last four (`todolist.Projection`), since they are read in turn: the list with the
-owner-only rows, for the page and the phones; the one without them; and those of the last two conversations. Filter,
-search, page and cards are not part of what is kept: every list has the cards, and an answer leaves them out for who did
-not ask. So a refresh of the page, which reads the open tasks and then the closed ones, builds one list at most. A write
-of the manager's own ends all of them, and the next read lets go of them.
+long as that one holds. It keeps the four lists read last, by language (`todolist.Projection`). They are read in turn:
+the list with the owner-only rows, for the page and the phones; the one without them; and one for each conversation
+asked about. Every list has the cards, and an answer leaves them out for a reader who has not asked for them. So a
+refresh of the page, which reads the open tasks and then the closed ones, builds the list once, unless something is
+written between the two reads. A write of the manager's own ends all of them, and the next read lets go of them. Until
+then they can hold up to four copies of closed tasks' notes, beside the limits of "Older closed tasks".
 
 **Older closed tasks (#36104, #39522).** The manager's book holds every to-do, but of a task that closed more than seven
 days before the manager started it holds only a header: its notes, reviews and brief stay in the database. A list reads

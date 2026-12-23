@@ -167,8 +167,8 @@ func (s Source) Serve(w http.ResponseWriter, r *http.Request, role string, tag b
 	response = reply
 }
 
-// keptLists is how many lists a Projection keeps. The task list is read in turn as the page and the phones ask for it, as
-// a page without the owner-only rows does, and for one conversation: that is those two and the last two conversations.
+// keptLists is how many lists a Projection keeps, the ones read last. The task list is read in turn as the page and the
+// phones ask for it, as the pages without the owner-only rows do, and for one conversation at a time.
 const keptLists = 4
 
 // Projection keeps the lists of one view that were read last, each an immutable result for its query and language and
