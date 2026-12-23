@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"strconv"
 
+	"github.com/nwverse/persona/server/internal/procinfo"
 	"golang.org/x/sys/unix"
 )
 
@@ -23,24 +24,7 @@ func readProcArgv(root string, uid uint32) map[int][]string {
 // complete knowledge; any other process whose arguments cannot be read makes the walk incomplete. The map is nil when
 // the process table cannot be listed at all: the scans then ask ps, as they did before.
 func readProcArgvChecked(_ string, uid uint32) (map[int][]string, bool) {
-	kps, err := unix.SysctlKinfoProcSlice("kern.proc.uid", int(uid))
-	if err != nil {
-		return nil, false
-	}
-	out := make(map[int][]string, len(kps))
-	complete := true
-	for i := range kps {
-		pid := int(kps[i].Proc.P_pid)
-		if pid <= 0 || kps[i].Proc.P_stat == darwinZombie {
-			continue
-		}
-		if argv, err := updateProcessArgv(pid); err == nil {
-			out[pid] = argv
-		} else if processLive(pid) {
-			complete = false
-		}
-	}
-	return out, complete
+	return procinfo.UserArgv(uid, updateProcessArgv, processLive)
 }
 
 // readProcEnviron is pid's environment, NAME=value strings each ending in a NUL as Linux's /proc/<pid>/environ holds
@@ -57,8 +41,9 @@ func readProcEnviron(pid int) (string, error) {
 	return procargsEnviron(data)
 }
 
-// processLive: pid is a process that has not exited (a zombie has).
+// An unreadable process table cannot prove exit. The slice form distinguishes
+// an empty result from a failed sysctl (both surface as errors on a fixed buffer).
 func processLive(pid int) bool {
-	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
-	return err == nil && int(kp.Proc.P_pid) == pid && kp.Proc.P_stat != darwinZombie
+	rows, err := unix.SysctlKinfoProcSlice("kern.proc.pid", pid)
+	return err != nil || len(rows) > 0 && rows[0].Proc.P_stat != darwinZombie
 }
