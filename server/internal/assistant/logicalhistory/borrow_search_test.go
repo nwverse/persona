@@ -152,7 +152,7 @@ func TestATurnWithNoStartInReachNeedsTheStoredHistory(t *testing.T) {
 				var log []string
 				store := tc.store
 				store.sessions = stored
-				host := segmentPageHost{turnPageHost{fakeHost: fakeHost{platformtest.NewBase(t)}, store: &store, log: &log}, stored}
+				host := segmentPageHost{handoffPageHost{fakeHost: fakeHost{platformtest.NewBase(t)}, store: &store, log: &log}, stored}
 				if tc.none {
 					host.store = nil
 				}
@@ -191,19 +191,19 @@ func TestTheSearchRunsOnlyWithNoStartInReach(t *testing.T) {
 	out := slices.Repeat([]proto.Item{relayed("a report"), answer}, 1500)
 	for _, tc := range []struct {
 		name     string
-		host     turnPageHost
+		host     handoffPageHost
 		searches int
 		kept     int
 	}{
-		{"ordinary", turnPageHost{items: ordinary}, 0, 40},
-		{"the start one page back", turnPageHost{items: within}, 0, 40},
-		{"a borrow one page back", turnPageHost{items: held}, 0, 0},
-		{"not the main conversation", turnPageHost{items: out, aside: true}, 0, 40},
-		{"the start of the conversation in reach", turnPageHost{items: background}, 0, 40},
-		{"out of reach", turnPageHost{items: out}, 1, 40},
-		{"an older page with a hole", turnPageHost{items: within, partial: true}, 1, 40},
-		{"the source away", turnPageHost{items: within, unreadable: 1390}, 1, 40},
-		{"a source that hangs", turnPageHost{items: within, slow: time.Hour}, 1, 40},
+		{"ordinary", handoffPageHost{items: ordinary}, 0, 40},
+		{"the start one page back", handoffPageHost{items: within}, 0, 40},
+		{"a borrow one page back", handoffPageHost{items: held}, 0, 0},
+		{"not the main conversation", handoffPageHost{items: out, aside: true}, 0, 40},
+		{"the start of the conversation in reach", handoffPageHost{items: background}, 0, 40},
+		{"out of reach", handoffPageHost{items: out}, 1, 40},
+		{"an older page with a hole", handoffPageHost{items: within, partial: true}, 1, 40},
+		{"the source away", handoffPageHost{items: within, unreadable: 1390}, 1, 40},
+		{"a source that hangs", handoffPageHost{items: within, slow: time.Hour}, 1, 40},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			items, stored, conv := numbered(tc.host.items)
@@ -230,7 +230,7 @@ func TestTheSearchRunsOnlyWithNoStartInReach(t *testing.T) {
 func TestTheBorrowBudgetIsShared(t *testing.T) {
 	items, stored, conv := numbered(slices.Repeat([]proto.Item{relayed("a report"), words("assistant", "Noted.")}, 1500))
 	store := &storedTurns{sessions: stored, fail: func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }}
-	component := New(turnPageHost{fakeHost: fakeHost{platformtest.NewBase(t)}, items: items, store: store}, nil)
+	component := New(handoffPageHost{fakeHost: fakeHost{platformtest.NewBase(t)}, items: items, store: store}, nil)
 	ctx := context.WithValue(t.Context(), borrowBudgetKey{}, &borrowBudget{back: time.Minute, search: 100 * time.Millisecond})
 	began := time.Now()
 	for range 3 {
@@ -265,7 +265,7 @@ func TestTheSearchReadsAgyRowsUnwrapped(t *testing.T) {
 	_, stored, conv := numbered(slices.Concat([]proto.Item{words("user", "Check the report."), envelope}, slices.Repeat([]proto.Item{wrapped, words("assistant", "Noted.")}, 1100)))
 	conv.Segments[0].Engine = "agy"
 	var log []string
-	host := segmentPageHost{turnPageHost{fakeHost: fakeHost{platformtest.NewBase(t)}, store: &storedTurns{sessions: stored}, log: &log}, stored}
+	host := segmentPageHost{handoffPageHost{fakeHost: fakeHost{platformtest.NewBase(t)}, store: &storedTurns{sessions: stored}, log: &log}, stored}
 	page, err := New(host, nil).HandoffPage(t.Context(), &narrowLogicalStore{conv: conv}, conv, durablehistory.Params{Limit: 40, LazyImages: true})
 	if err != nil || len(page.Items) != 0 || !page.BorrowSkipped {
 		t.Fatalf("a wrapped relay ended the owner's turn: %d items, %v", len(page.Items), err)
@@ -278,7 +278,7 @@ func TestACancelledHandoffIsNoTimeout(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	store := &storedTurns{sessions: stored, fail: func(ctx context.Context) error { cancel(); <-ctx.Done(); return ctx.Err() }}
 	var log []string
-	host := segmentPageHost{turnPageHost{fakeHost: fakeHost{platformtest.NewBase(t)}, store: store, log: &log}, stored}
+	host := segmentPageHost{handoffPageHost{fakeHost: fakeHost{platformtest.NewBase(t)}, store: store, log: &log}, stored}
 	_, err := New(host, nil).HandoffPage(ctx, &narrowLogicalStore{conv: conv}, conv, durablehistory.Params{Limit: 40, LazyImages: true})
 	if !errors.Is(err, context.Canceled) || len(log) != 0 {
 		t.Fatalf("%v, log %q", err, log)
@@ -295,7 +295,7 @@ func TestAHandoffWithNothingSaidLeftIsPartial(t *testing.T) {
 		[]proto.Item{words("user", "Check the report."), envelope, words("assistant", "It says so.")})
 	_, stored, conv := numbered(items)
 	var log []string
-	host := segmentPageHost{turnPageHost{fakeHost: fakeHost{platformtest.NewBase(t)}, store: &storedTurns{sessions: stored}, log: &log}, stored}
+	host := segmentPageHost{handoffPageHost{fakeHost: fakeHost{platformtest.NewBase(t)}, store: &storedTurns{sessions: stored}, log: &log}, stored}
 	raw, err := New(host, nil).Call(t.Context(), &narrowLogicalStore{conv: conv}, conv, assistantwire.DeviceAssistantHandoff, json.RawMessage(`{"skip_background":true}`))
 	if err != nil || !strings.Contains(string(raw), `"partial":true`) {
 		t.Fatalf("%.200s %v", raw, err)
@@ -304,7 +304,7 @@ func TestAHandoffWithNothingSaidLeftIsPartial(t *testing.T) {
 
 // segmentPageHost answers for more than one physical session.
 type segmentPageHost struct {
-	turnPageHost
+	handoffPageHost
 	sessions map[string][]proto.Item
 }
 
@@ -315,7 +315,7 @@ func (h segmentPageHost) HistoryAnswer(ctx context.Context, machine, method stri
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, true, err
 	}
-	one := h.turnPageHost
+	one := h.handoffPageHost
 	one.items = h.sessions[p.SessionID]
 	return one.HistoryAnswer(ctx, machine, method, raw)
 }
