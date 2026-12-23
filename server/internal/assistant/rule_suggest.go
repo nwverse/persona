@@ -478,10 +478,7 @@ func (s *Service) ruleCount(ctx context.Context, now time.Time) (map[string]*rul
 	if err != nil {
 		return nil, err
 	}
-	plans := make([]*TaskPlan, 0, len(rows))
-	for _, row := range rows {
-		plans = append(plans, planFromRow(row))
-	}
+	plans := plansFromRows(rows)
 	withdrawn, err := ev.WorkEventsBetween(ctx, since, now, []string{taskPlanWithdrawnEvent})
 	if err != nil {
 		return nil, err

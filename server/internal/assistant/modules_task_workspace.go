@@ -59,7 +59,7 @@ func applyWorkspaceTerminalSection(row *listedTodo, phase assistantwire.CoreTask
 
 func (port briefTodoPort) WorkspaceBoard(ctx context.Context, query modapi.WorkspaceBoardQuery) (*modapi.WorkspaceBoard, error) {
 	key, _ := json.Marshal(query)
-	return port.s.todoListResponses.board.Read(permconfirm.OfferRound(todolist.WithRunDeadline(ctx)), port.s.todoListSource(ctx), string(key), func(ctx context.Context) (*modapi.WorkspaceBoard, error) {
+	return port.s.todoListResponses.board.Read(permconfirm.ShareOffers(todolist.WithRunDeadline(ctx)), port.s.todoListSource(ctx), string(key), func(ctx context.Context) (*modapi.WorkspaceBoard, error) {
 		return port.buildWorkspaceBoard(ctx, query)
 	})
 }

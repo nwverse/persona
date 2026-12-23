@@ -26,11 +26,7 @@ func (s *Service) automaticReleasePlans(ctx context.Context, conversation string
 	if err != nil {
 		return nil, err
 	}
-	plans := make([]*TaskPlan, 0, len(rows))
-	for _, row := range rows {
-		plans = append(plans, planFromRow(row))
-	}
-	return plans, nil
+	return plansFromRows(rows), nil
 }
 
 // Leader dispatches are internal attempts, never owner confirmation cards.

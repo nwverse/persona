@@ -881,7 +881,7 @@ func (s *Service) decoratedSession(machine, sid string) (proto.Session, bool) {
 	return s.decoratedSessionIn(context.Background(), machine, sid)
 }
 
-// decoratedSessionIn is decoratedSession, its deletion record read in ctx, which may hold a round of reads (roundread).
+// decoratedSessionIn is decoratedSession, its deletion record read in ctx, which may have it (permconfirm.ReadOffers).
 func (s *Service) decoratedSessionIn(ctx context.Context, machine, sid string) (proto.Session, bool) {
 	if row, ok, err := s.deletedConversation(ctx, machine, sid); err == nil && ok {
 		return s.deletedRow(context.Background(), row), true

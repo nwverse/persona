@@ -1159,7 +1159,7 @@ func findListedChannelModel(ch proto.ChannelSupply, m proto.AgentModel) (proto.C
 // CachedLauncherList reads machine's launchers.list through the cache (assistant/launcherlist): shared by machine and
 // host, a stale answer while it refreshes, a recent failure at once; explicit refreshes and bypass reads ask the node.
 func (c *Component) CachedLauncherList(ctx context.Context, machine string, opts launcherlist.ReadOpts, out any) error {
-	return c.models.LauncherLists.Read(c.host.WithoutRequestDeviceMemo(ctx), launcherListHost{c}, machine, opts, out)
+	return c.models.LauncherLists.Read(withoutSettingsMemo(c.host.WithoutRequestDeviceMemo(ctx)), launcherListHost{c}, machine, opts, out)
 }
 
 // launcherListHost is the launcher list cache's Host.

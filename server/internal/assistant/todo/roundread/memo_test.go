@@ -46,33 +46,3 @@ func TestDoWithoutRoundDoesNotCache(t *testing.T) {
 		t.Fatalf("calls = %d, want 2 without a round", calls)
 	}
 }
-
-func TestKeepAnswersWithoutAFetch(t *testing.T) {
-	never := func() (*int, error) { t.Error("a kept value was fetched"); return nil, nil }
-	ctx := With(t.Context())
-	if Has(ctx, "a") {
-		t.Error("an empty round has a value")
-	}
-	one, two := 1, 2
-	Keep(ctx, "a", &one)
-	Keep(ctx, "a", &two) // the first stays
-	Keep[*int](ctx, "none", nil)
-	if got, err := Do(ctx, "a", never); err != nil || got != &one || !Has(ctx, "a") {
-		t.Errorf("Do = %v, %v", got, err)
-	}
-	if got, err := Do(ctx, "none", never); err != nil || got != nil {
-		t.Errorf("Do = %v, %v; want the kept nil", got, err)
-	}
-	if got, _ := Do(ctx, "read", func() (*int, error) { return &one, nil }); got != &one || !Has(ctx, "read") {
-		t.Error("a read name is not held")
-	}
-	Keep(ctx, "read", &two)
-	if got, _ := Do(ctx, "read", never); got != &one {
-		t.Error("Keep replaced a value already read")
-	}
-
-	Keep(t.Context(), "a", &one) // no round: nothing to keep it in
-	if got, _ := Do(t.Context(), "a", func() (*int, error) { return &two, nil }); got != &two || Has(t.Context(), "a") {
-		t.Error("a value was kept without a round")
-	}
-}

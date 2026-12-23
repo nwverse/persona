@@ -4,35 +4,29 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistant/todo/roundread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-// Working out the execution offer of one open decision looks up four stored records: whether its Agent's conversation
-// was deleted, that Agent's custody, the task's latest dispatch and the started plans that name it. A list words every
-// open decision, so ReadOffers reads them for all of its decisions first, one statement for each kind, into the ctx's
-// round of reads (roundread). DeletedConversation, StoredLaunch, LatestDispatch and StartedPlans answer from that round,
-// and read the store themselves for a record it does not hold and in any ctx without a round (a dispatch, an answer).
+// Working out the execution offer of one open decision looks up the launch settings and some stored records: whether
+// its Agent's conversation was deleted, that Agent's custody, the to-do's latest dispatch, the started plans that name
+// it and its own plan. A list words every open decision, so ReadOffers reads all of that first, for all of them, one
+// statement for each kind.
+//
+// Only the ctx ReadOffers answers holds what it read, and only the wording of the decisions gets that ctx. What a list
+// read sets off besides (a stage of a pipeline whose time is up) starts Agents, and reads the store itself.
 
-// dispatchReadTimeout bounds a read of the latest dispatches: without them an offer only loses the candidate it keeps.
-const dispatchReadTimeout = 500 * time.Millisecond
-
-// OfferRound is ctx for a read that shows decisions and changes nothing: their offers share what they read, the
-// settings (models.WithPreviewReads) and the records of ReadOffers. A ctx that has a round already keeps it, so checking
-// a kept list and building it again in one request read each once.
-func OfferRound(ctx context.Context) context.Context {
-	return models.WithPreviewReads(roundread.With(ctx))
-}
-
-// OfferOf is what the offer of one decision is about: its to-do, and the Agent that would go on with it.
+// OfferOf is what the offer of one decision is about. Session is empty for a decision that offers no execution: then
+// only Plan is read, for the rule it may suggest.
 type OfferOf struct {
-	Todo, Session string
-	Machine       string   // the Agent's computer by its current id, as custody records name it
-	Aliases       []string // every id that computer has had, as deletion records name it
+	Todo, Plan string
+	Session    string   // the Agent that would go on with the to-do (Predecessor)
+	Machine    string   // its computer by its current id, as custody records name it
+	Aliases    []string // every id that computer has had, as deletion records name it
 }
 
 // offerStore reads each kind of record for several offers at once.
@@ -41,91 +35,147 @@ type offerStore interface {
 	Custodies(ctx context.Context, machines, sessions []string) ([]db.CustodyRow, error)
 	LatestModelRoutings(ctx context.Context, todoIDs []string) (map[string]db.ModelRoutingRow, error)
 	StartedTaskPlansForTodos(ctx context.Context, todoIDs []string) (map[string][]db.TaskPlanRow, error)
+	TaskPlansByID(ctx context.Context, ids []string) ([]db.TaskPlanRow, error)
 }
 
-// WantsOffer says the options of an open decision carry an execution offer, which is worked out anew for each read.
-func WantsOffer(options []assistantwire.TodoDecisionOption) bool {
-	return slices.ContainsFunc(options, func(o assistantwire.TodoDecisionOption) bool { return o.ExecutionPermission != nil })
+type agentKey struct{ machine, session string }
+
+// offerReads is what was read for the offers of one request. A nil row is a record that is known not to be there; a key
+// that is missing was not read, or its read failed.
+type offerReads struct {
+	settings   *models.PreviewReads
+	mu         sync.Mutex
+	deletions  map[agentKey]json.RawMessage
+	custodies  map[agentKey]*db.CustodyRow
+	dispatches map[string]*db.ModelRoutingRow
+	started    map[string][]db.TaskPlanRow
+	plans      map[string]*db.TaskPlanRow
 }
 
-// deletion is one conversation's deletion record; found is false when it has none.
-type deletion struct {
-	raw   json.RawMessage
-	found bool
+func newOfferReads() *offerReads {
+	return &offerReads{settings: models.NewPreviewReads(), deletions: map[agentKey]json.RawMessage{}, custodies: map[agentKey]*db.CustodyRow{},
+		dispatches: map[string]*db.ModelRoutingRow{}, started: map[string][]db.TaskPlanRow{}, plans: map[string]*db.TaskPlanRow{}}
 }
 
-func deletionRead(machine, session string) string {
-	return "offer-deletion:" + machine + "\x00" + session
-}
-func custodyRead(machine, session string) string {
-	return "offer-custody:" + machine + "\x00" + session
-}
-func dispatchRead(todo string) string { return "offer-dispatch:" + todo }
-func plansRead(todo string) string    { return "offer-plans:" + todo }
+type (
+	sharedOffersKey struct{} // a request's reads, which only ReadOffers looks at
+	offerReadsKey   struct{} // the reads the lookups below answer from
+)
 
-// ReadOffers reads what the offers of these decisions look up into ctx's round, leaving out what it already holds. A
-// read that fails puts nothing there: each offer then reads, and answers a failure, as it does alone.
-func ReadOffers(ctx context.Context, store any, offers []OfferOf) {
-	st, ok := store.(offerStore)
-	if !ok || len(offers) == 0 {
-		return
+// ShareOffers is ctx for one request that may word its decisions twice, to check the answer it kept and to build a new
+// one: ReadOffers then reads each thing once. Nothing else in ctx reads from it.
+func ShareOffers(ctx context.Context) context.Context {
+	return context.WithValue(ctx, sharedOffersKey{}, newOfferReads())
+}
+
+// ReadOffers reads what these decisions look up and answers ctx for wording them. A read that fails is left out: each
+// offer then makes it, and answers its failure, on its own.
+func ReadOffers(ctx context.Context, store any, offers []OfferOf) context.Context {
+	r, ok := ctx.Value(sharedOffersKey{}).(*offerReads)
+	if !ok {
+		r = newOfferReads()
 	}
-	var machines, sessions, dispatches, plans []string
-	deletions := map[string][]string{}
+	if st, ok := store.(offerStore); ok {
+		r.mu.Lock()
+		r.readLocked(ctx, st, offers)
+		r.mu.Unlock()
+	}
+	return context.WithValue(r.settings.In(ctx), offerReadsKey{}, r)
+}
+
+func (r *offerReads) readLocked(ctx context.Context, st offerStore, offers []OfferOf) {
+	sessions, custodies := map[string][]string{}, agentsMissing{}
+	var dispatches, started, plans []string
 	for _, o := range offers {
+		if _, read := r.plans[o.Plan]; !read && o.Plan != "" && !slices.Contains(plans, o.Plan) {
+			plans = append(plans, o.Plan)
+		}
+		if o.Session == "" {
+			continue
+		}
 		for _, alias := range o.Aliases {
-			if !roundread.Has(ctx, deletionRead(alias, o.Session)) {
-				deletions[alias] = append(deletions[alias], o.Session)
+			if _, read := r.deletions[agentKey{alias, o.Session}]; !read {
+				sessions[alias] = append(sessions[alias], o.Session)
 			}
 		}
-		if !roundread.Has(ctx, custodyRead(o.Machine, o.Session)) {
-			machines, sessions = append(machines, o.Machine), append(sessions, o.Session)
+		if _, read := r.custodies[agentKey{o.Machine, o.Session}]; !read {
+			custodies.add(o.Machine, o.Session)
 		}
-		if !roundread.Has(ctx, dispatchRead(o.Todo)) {
+		if _, read := r.dispatches[o.Todo]; !read {
 			dispatches = append(dispatches, o.Todo)
 		}
-		if !roundread.Has(ctx, plansRead(o.Todo)) {
-			plans = append(plans, o.Todo)
+		if _, read := r.started[o.Todo]; !read {
+			started = append(started, o.Todo)
 		}
 	}
-	for machine, ids := range deletions {
+	for machine, ids := range sessions {
 		if rows, err := st.ConversationDeletions(ctx, machine, ids); err == nil {
 			for _, id := range ids {
-				raw, found := rows[id]
-				roundread.Keep(ctx, deletionRead(machine, id), deletion{raw, found})
+				r.deletions[agentKey{machine, id}] = rows[id]
 			}
 		}
 	}
-	if len(sessions) > 0 {
-		if rows, err := st.Custodies(ctx, machines, sessions); err == nil {
-			for i := range rows {
-				roundread.Keep(ctx, custodyRead(rows[i].ChildMachine, rows[i].ChildSession), &rows[i])
+	if len(custodies.sessions) > 0 {
+		if rows, err := st.Custodies(ctx, custodies.machines, custodies.sessions); err == nil {
+			for i, session := range custodies.sessions {
+				r.custodies[agentKey{custodies.machines[i], session}] = nil
 			}
-			for i := range sessions { // the ones that have none
-				roundread.Keep[*db.CustodyRow](ctx, custodyRead(machines[i], sessions[i]), nil)
+			for i := range rows {
+				r.custodies[agentKey{rows[i].ChildMachine, rows[i].ChildSession}] = &rows[i]
 			}
 		}
 	}
 	if len(dispatches) > 0 {
 		short, cancel := context.WithTimeout(ctx, dispatchReadTimeout)
-		defer cancel()
 		if rows, err := st.LatestModelRoutings(short, dispatches); err == nil {
 			for _, id := range dispatches {
-				var row *db.ModelRoutingRow
-				if r, found := rows[id]; found {
-					row = &r
+				r.dispatches[id] = nil
+				if row, found := rows[id]; found {
+					r.dispatches[id] = &row
 				}
-				roundread.Keep(ctx, dispatchRead(id), row)
+			}
+		}
+		cancel()
+	}
+	if len(started) > 0 {
+		if rows, err := st.StartedTaskPlansForTodos(ctx, started); err == nil {
+			for _, id := range started {
+				r.started[id] = rows[id]
 			}
 		}
 	}
 	if len(plans) > 0 {
-		if rows, err := st.StartedTaskPlansForTodos(ctx, plans); err == nil {
+		if rows, err := st.TaskPlansByID(ctx, plans); err == nil {
 			for _, id := range plans {
-				roundread.Keep(ctx, plansRead(id), rows[id])
+				r.plans[id] = nil
+			}
+			for i := range rows {
+				r.plans[rows[i].ID] = &rows[i]
 			}
 		}
 	}
+}
+
+// agentsMissing are Agents' sessions and their computers, in the two lists a statement takes.
+type agentsMissing struct{ machines, sessions []string }
+
+func (a *agentsMissing) add(machine, session string) {
+	a.machines, a.sessions = append(a.machines, machine), append(a.sessions, session)
+}
+
+// offerRead is what ReadOffers read under key, for the ctx it answered; false in every other ctx.
+func offerRead[K comparable, V any](ctx context.Context, of func(*offerReads) map[K]V, key K) (row V, read bool) {
+	if r, ok := ctx.Value(offerReadsKey{}).(*offerReads); ok {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		row, read = of(r)[key]
+	}
+	return row, read
+}
+
+// WantsOffer says the options of an open decision carry an execution offer, which is worked out anew for each read.
+func WantsOffer(options []assistantwire.TodoDecisionOption) bool {
+	return slices.ContainsFunc(options, func(o assistantwire.TodoDecisionOption) bool { return o.ExecutionPermission != nil })
 }
 
 // Predecessor is the Agent of agents that goes on with their to-do: the one linked last of those at work, else of all.
@@ -148,15 +198,15 @@ func DeletedConversation[T any](ctx context.Context, st interface {
 	ConversationDeletion(ctx context.Context, machine, session string) (json.RawMessage, bool, error)
 }, aliases []string, session string) (row T, found bool, err error) {
 	for _, alias := range aliases {
-		d, err := roundread.Do(ctx, deletionRead(alias, session), func() (deletion, error) {
-			raw, found, err := st.ConversationDeletion(ctx, alias, session)
-			return deletion{raw, found}, err
-		})
-		if err != nil {
-			return row, false, err
+		raw, read := offerRead(ctx, func(r *offerReads) map[agentKey]json.RawMessage { return r.deletions }, agentKey{alias, session})
+		deleted := raw != nil
+		if !read {
+			if raw, deleted, err = st.ConversationDeletion(ctx, alias, session); err != nil {
+				return row, false, err
+			}
 		}
-		if d.found {
-			err := json.Unmarshal(d.raw, &row)
+		if deleted {
+			err = json.Unmarshal(raw, &row)
 			return row, err == nil, err
 		}
 	}
@@ -167,7 +217,11 @@ func DeletedConversation[T any](ctx context.Context, st interface {
 func StoredLaunch(ctx context.Context, st interface {
 	Custody(ctx context.Context, machine, session string) (*db.CustodyRow, error)
 }, machine, session string) (assistantwire.ResolvedLaunchWire, bool) {
-	row, err := roundread.Do(ctx, custodyRead(machine, session), func() (*db.CustodyRow, error) { return st.Custody(ctx, machine, session) })
+	row, read := offerRead(ctx, func(r *offerReads) map[agentKey]*db.CustodyRow { return r.custodies }, agentKey{machine, session})
+	var err error
+	if !read {
+		row, err = st.Custody(ctx, machine, session)
+	}
 	var out assistantwire.ResolvedLaunchWire
 	if err != nil || row == nil || len(row.ResolvedLaunch) == 0 || json.Unmarshal(row.ResolvedLaunch, &out) != nil || out.Runtime == "" {
 		return assistantwire.ResolvedLaunchWire{}, false
@@ -178,15 +232,22 @@ func StoredLaunch(ctx context.Context, st interface {
 	return out, true
 }
 
+// dispatchReadTimeout bounds a read of the latest dispatches: without them an offer only loses the candidate it keeps.
+const dispatchReadTimeout = 500 * time.Millisecond
+
 // LatestDispatch is what the latest dispatch of a to-do ran on; nil when there was none.
 func LatestDispatch(ctx context.Context, st models.ModelRoutingLatest, todo string) (*models.TaskDispatch, error) {
-	row, err := roundread.Do(ctx, dispatchRead(todo), func() (*db.ModelRoutingRow, error) {
+	row, read := offerRead(ctx, func(r *offerReads) map[string]*db.ModelRoutingRow { return r.dispatches }, todo)
+	if !read {
 		short, cancel := context.WithTimeout(ctx, dispatchReadTimeout)
 		defer cancel()
-		return st.LatestModelRouting(short, todo)
-	})
-	if err != nil || row == nil {
-		return nil, err
+		var err error
+		if row, err = st.LatestModelRouting(short, todo); err != nil {
+			return nil, err
+		}
+	}
+	if row == nil {
+		return nil, nil
 	}
 	var detail models.ModelRoutingDetail
 	_ = json.Unmarshal(row.Detail, &detail)
@@ -197,5 +258,22 @@ func LatestDispatch(ctx context.Context, st models.ModelRoutingLatest, todo stri
 func StartedPlans(ctx context.Context, st interface {
 	StartedTaskPlansForTodo(ctx context.Context, todoID string) ([]db.TaskPlanRow, error)
 }, todo string) ([]db.TaskPlanRow, error) {
-	return roundread.Do(ctx, plansRead(todo), func() ([]db.TaskPlanRow, error) { return st.StartedTaskPlansForTodo(ctx, todo) })
+	if rows, read := offerRead(ctx, func(r *offerReads) map[string][]db.TaskPlanRow { return r.started }, todo); read {
+		return rows, nil
+	}
+	return st.StartedTaskPlansForTodo(ctx, todo)
+}
+
+// StoredPlan is the plan with this id; db.ErrTaskPlanNotFound when there is none.
+func StoredPlan(ctx context.Context, st interface {
+	TaskPlan(ctx context.Context, id string) (*db.TaskPlanRow, error)
+}, id string) (*db.TaskPlanRow, error) {
+	row, read := offerRead(ctx, func(r *offerReads) map[string]*db.TaskPlanRow { return r.plans }, id)
+	if !read {
+		return st.TaskPlan(ctx, id)
+	}
+	if row == nil {
+		return nil, db.ErrTaskPlanNotFound
+	}
+	return row, nil
 }

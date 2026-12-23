@@ -670,7 +670,7 @@ func (s *Service) loadPlan(ctx context.Context, id string) (*TaskPlan, error) {
 		}
 		return clonePlan(p), nil
 	}
-	row, err := st.TaskPlan(ctx, id)
+	row, err := permconfirm.StoredPlan(ctx, st, id)
 	if errors.Is(err, db.ErrTaskPlanNotFound) {
 		return nil, errPlanNotFound
 	}
@@ -724,6 +724,15 @@ func marshalPlanTasks(tasks []PlanTask) json.RawMessage {
 	}
 	raw, _ := json.Marshal(stored)
 	return raw
+}
+
+// plansFromRows are the plans of rows, in their order.
+func plansFromRows(rows []db.TaskPlanRow) []*TaskPlan {
+	plans := make([]*TaskPlan, 0, len(rows))
+	for _, row := range rows {
+		plans = append(plans, planFromRow(row))
+	}
+	return plans
 }
 
 func planFromRow(row db.TaskPlanRow) *TaskPlan {

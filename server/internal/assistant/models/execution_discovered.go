@@ -222,12 +222,13 @@ func (c *Component) seedGrandfatheredDiscovered(ctx context.Context) discoveredO
 		return normalizeDiscoveredStore(existing)
 	}
 
-	refs := c.discoveredActiveReferences(ctx)
+	fresh := withoutSettingsMemo(ctx) // what is found here is stored for good
+	refs := c.discoveredActiveReferences(fresh)
 	managed := map[string]bool{}
-	for _, m := range c.StoredLaunchers(ctx) {
+	for _, m := range c.StoredLaunchers(fresh) {
 		managed[m.Name] = true
 	}
-	seenByMachine := c.discoveredSeenSnapshot(ctx)
+	seenByMachine := c.discoveredSeenSnapshot(fresh)
 
 	now := time.Now().UTC()
 	entries := []discoveredOptInEntry{}

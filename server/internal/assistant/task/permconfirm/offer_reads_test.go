@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -87,53 +88,110 @@ func (s *offerRecords) StartedTaskPlansForTodos(context.Context, []string) (map[
 	return map[string][]db.TaskPlanRow{"todo_a": {{ID: "plan_a"}}}, s.fail
 }
 
-// Two decisions' records are read once, together; each then finds its own, the ones that have none included. A second
-// ReadOffers in the round reads nothing again, also after the first one failed. A dispatch has no round: it reads the
-// store each time.
-func TestReadOffersOnceForAll(t *testing.T) {
-	aliases := []string{"new", "old"}
-	offers := []permconfirm.OfferOf{{Todo: "todo_a", Session: "gone", Machine: "new", Aliases: aliases}, {Todo: "todo_b", Session: "here", Machine: "new", Aliases: aliases}}
-	type tombstone struct {
-		ID string `json:"session_id"`
+func (s *offerRecords) TaskPlan(_ context.Context, id string) (*db.TaskPlanRow, error) {
+	s.single++
+	if id != "plan_a" {
+		return nil, db.ErrTaskPlanNotFound
 	}
-	for name, tc := range map[string]struct {
-		ctx           func() context.Context
-		fail          error
-		batch, single int
-	}{
-		"in a round":            {func() context.Context { return permconfirm.OfferRound(t.Context()) }, nil, 5, 0},
-		"a failed batch":        {func() context.Context { return permconfirm.OfferRound(t.Context()) }, errors.New("unavailable"), 5, 10},
-		"no round (a dispatch)": {t.Context, nil, 0, 20},
-	} {
-		t.Run(name, func(t *testing.T) {
-			st, ctx := &offerRecords{fail: tc.fail}, tc.ctx()
-			for range 2 { // the check of a kept list, then its build
-				if tc.batch > 0 {
-					permconfirm.ReadOffers(ctx, st, offers)
-				}
-				for _, o := range offers {
-					row, found, err := permconfirm.DeletedConversation[tombstone](ctx, st, o.Aliases, o.Session)
-					if err != nil || found != (o.Todo == "todo_a") || found && row.ID != "gone" {
-						t.Errorf("%s: deletion %+v %v %v", o.Todo, row, found, err)
-					}
-					launch, ok := permconfirm.StoredLaunch(ctx, st, o.Machine, o.Session)
-					if ok != (o.Todo == "todo_a") || ok && (launch.Runtime != "claude" || string(launch.Todo) != "todo_a") {
-						t.Errorf("%s: launch %+v %v", o.Todo, launch, ok)
-					}
-					last, err := permconfirm.LatestDispatch(ctx, st, o.Todo)
-					if err != nil || (last != nil) != (o.Todo == "todo_a") || last != nil && last.Tier != "dev" {
-						t.Errorf("%s: dispatch %+v %v", o.Todo, last, err)
-					}
-					plans, err := permconfirm.StartedPlans(ctx, st, o.Todo)
-					if err != nil || (len(plans) == 1) != (o.Todo == "todo_a") {
-						t.Errorf("%s: plans %+v %v", o.Todo, plans, err)
-					}
-				}
-			}
-			if st.batch != tc.batch || st.single != tc.single {
-				t.Errorf("%d reads of several records and %d of one, want %d and %d", st.batch, st.single, tc.batch, tc.single)
-			}
-		})
+	return &db.TaskPlanRow{ID: id}, nil
+}
+
+func (s *offerRecords) TaskPlansByID(_ context.Context, ids []string) ([]db.TaskPlanRow, error) {
+	s.batch++
+	return []db.TaskPlanRow{{ID: "plan_a"}}, s.fail
+}
+
+type tombstone struct {
+	ID string `json:"session_id"`
+}
+
+var twoOffers = []permconfirm.OfferOf{
+	{Todo: "todo_a", Plan: "plan_a", Session: "gone", Machine: "new", Aliases: []string{"new", "old"}},
+	{Todo: "todo_b", Plan: "plan_b", Session: "here", Machine: "new", Aliases: []string{"new", "old"}},
+}
+
+// lookUp makes each lookup of twoOffers in ctx; every one of them has an answer of its own, some that there is nothing.
+func lookUp(t *testing.T, ctx context.Context, st *offerRecords) {
+	t.Helper()
+	for i, o := range twoOffers {
+		first := i == 0
+		row, found, err := permconfirm.DeletedConversation[tombstone](ctx, st, o.Aliases, o.Session)
+		if err != nil || found != first || found && row.ID != "gone" {
+			t.Errorf("%s: deletion %+v %v %v", o.Todo, row, found, err)
+		}
+		launch, ok := permconfirm.StoredLaunch(ctx, st, o.Machine, o.Session)
+		if ok != first || ok && (launch.Runtime != "claude" || string(launch.Todo) != "todo_a") {
+			t.Errorf("%s: launch %+v %v", o.Todo, launch, ok)
+		}
+		last, err := permconfirm.LatestDispatch(ctx, st, o.Todo)
+		if err != nil || (last != nil) != first || last != nil && last.Tier != "dev" {
+			t.Errorf("%s: dispatch %+v %v", o.Todo, last, err)
+		}
+		plans, err := permconfirm.StartedPlans(ctx, st, o.Todo)
+		if err != nil || (len(plans) == 1) != first {
+			t.Errorf("%s: plans %+v %v", o.Todo, plans, err)
+		}
+		plan, err := permconfirm.StoredPlan(ctx, st, o.Plan)
+		if first && (err != nil || plan.ID != "plan_a") || !first && !errors.Is(err, db.ErrTaskPlanNotFound) {
+			t.Errorf("%s: plan %+v %v", o.Todo, plan, err)
+		}
+	}
+}
+
+// reads runs f and checks how many reads of several records and of one it made.
+func (s *offerRecords) reads(t *testing.T, what string, several, one int, f func()) {
+	t.Helper()
+	s.batch, s.single = 0, 0
+	f()
+	if s.batch != several || s.single != one {
+		t.Errorf("%s: %d reads of several records and %d of one, want %d and %d", what, s.batch, s.single, several, one)
+	}
+}
+
+const (
+	batches = 6  // one for each kind, deletions for each of the two ids of the computer
+	alone   = 12 // the two offers' lookups, one by one
+)
+
+// What two decisions look up is read once, for both. A request that words them twice reads it once too.
+func TestReadOffersOnceForAll(t *testing.T) {
+	st := &offerRecords{}
+	st.reads(t, "one wording", batches, 0, func() { lookUp(t, permconfirm.ReadOffers(t.Context(), st, twoOffers), st) })
+	st.reads(t, "another wording", batches, 0, func() { lookUp(t, permconfirm.ReadOffers(t.Context(), st, twoOffers), st) })
+	request := permconfirm.ShareOffers(t.Context())
+	st.reads(t, "two wordings in a request", batches, 0, func() {
+		for range 2 {
+			lookUp(t, permconfirm.ReadOffers(request, st, twoOffers), st)
+		}
+	})
+	st.reads(t, "a decision without an offer", 1, 0, func() {
+		if _, err := permconfirm.StoredPlan(permconfirm.ReadOffers(t.Context(), st, []permconfirm.OfferOf{{Todo: "todo_a", Plan: "plan_a"}, {Todo: "todo_b", Plan: "plan_a"}}), st, "plan_a"); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// A read of several that fails answers nothing: each lookup is made alone, and the next wording tries again.
+func TestReadOffersAfterAFailure(t *testing.T) {
+	st, request := &offerRecords{fail: errors.New("unavailable")}, permconfirm.ShareOffers(t.Context())
+	st.reads(t, "failing", batches, alone, func() { lookUp(t, permconfirm.ReadOffers(request, st, twoOffers), st) })
+	st.fail = nil
+	st.reads(t, "working again", batches, 0, func() { lookUp(t, permconfirm.ReadOffers(request, st, twoOffers), st) })
+}
+
+// A list may start an Agent, for a stage whose time is up. The request's ctx answers it nothing that was read for the
+// offers, before and after they were worded, and no setting either.
+func TestOnlyTheWordingReadsWhatOffersShare(t *testing.T) {
+	st, request := &offerRecords{}, permconfirm.ShareOffers(t.Context())
+	for range 2 {
+		st.reads(t, "beside the wording", 0, alone, func() { lookUp(t, request, st) })
+		if request.Value(models.SettingsMemoKey{}) != nil {
+			t.Error("the request reads its settings from a memo")
+		}
+		wording := permconfirm.ReadOffers(request, st, twoOffers)
+		if wording.Value(models.SettingsMemoKey{}) == nil {
+			t.Error("the wording reads every setting anew")
+		}
 	}
 }
 

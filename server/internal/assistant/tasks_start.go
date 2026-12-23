@@ -2090,11 +2090,7 @@ func (s *Service) planExecutionHistory(ctx context.Context, hot ...time.Time) ([
 		if err != nil {
 			return nil, err
 		}
-		plans := make([]*TaskPlan, 0, len(rows))
-		for _, row := range rows {
-			plans = append(plans, planFromRow(row))
-		}
-		return plans, nil
+		return plansFromRows(rows), nil
 	}
 	s.tasks.mu.Lock()
 	defer s.tasks.mu.Unlock()
@@ -2148,11 +2144,7 @@ func (s *Service) planAssignmentCandidates(ctx context.Context, todoID string) (
 	if err != nil {
 		return nil, err
 	}
-	plans := make([]*TaskPlan, 0, len(rows))
-	for _, row := range rows {
-		plans = append(plans, planFromRow(row))
-	}
-	return plans, nil
+	return plansFromRows(rows), nil
 }
 
 // currentPlanAssignment resolves the execution binding, which is not the to-do's historical PlanID after a same-to-do

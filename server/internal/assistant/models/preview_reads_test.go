@@ -51,11 +51,9 @@ func newBatchStore() *batchStore {
 // However many starts a view works out, their settings are one statement, and one more for a key outside previewKeys.
 func TestPreviewReadsAreOneStatement(t *testing.T) {
 	st := newBatchStore()
-	ctx := WithPreviewReads(WithSettingsMemo(t.Context()))
-	if WithPreviewReads(ctx) != ctx || WithSettingsMemo(ctx) != ctx {
-		t.Fatal("a second memo was started")
-	}
-	for range 3 {
+	reads := NewPreviewReads()
+	for range 3 { // a request's own memo does not stand in the way, and one started below it is this one
+		ctx := WithSettingsMemo(reads.In(WithSettingsMemo(t.Context())))
 		var hidden, other, missing []string
 		var state ModelProfileState
 		for key, out := range map[string]any{LaunchersHiddenKey: &hidden, "other": &other, LaunchersMachineKeysKey: &missing} {
@@ -74,6 +72,7 @@ func TestPreviewReadsAreOneStatement(t *testing.T) {
 	if len(st.batches) != 1 || !maps.Equal(st.single, map[string]int{"other": 1}) {
 		t.Fatalf("%d batches, single reads %v", len(st.batches), st.single)
 	}
+	ctx := reads.In(t.Context())
 	evictMemoSetting(ctx, LaunchersHiddenKey) // written in this ctx: read again
 	st.values[LaunchersHiddenKey] = `["home"]`
 	var hidden []string
@@ -85,7 +84,7 @@ func TestPreviewReadsAreOneStatement(t *testing.T) {
 // A refresh that goes on after the view it began in reads the store, not what that view had read.
 func TestDetachedWorkReadsTheStore(t *testing.T) {
 	st := newBatchStore()
-	ctx := WithPreviewReads(t.Context())
+	ctx := NewPreviewReads().In(t.Context())
 	var hidden []string
 	if _, err := MemoSetting(ctx, st, LaunchersHiddenKey, &hidden); err != nil {
 		t.Fatal(err)
@@ -107,7 +106,7 @@ func TestDetachedWorkReadsTheStore(t *testing.T) {
 func TestPreviewReadsGoOnAfterAFailedBatch(t *testing.T) {
 	st := newBatchStore()
 	st.fail = errors.New("database unavailable")
-	ctx := WithPreviewReads(t.Context())
+	ctx := NewPreviewReads().In(t.Context())
 	for range 2 {
 		var hidden []string
 		if found, err := MemoSetting(ctx, st, LaunchersHiddenKey, &hidden); err != nil || !found || !slices.Equal(hidden, []string{"work"}) {

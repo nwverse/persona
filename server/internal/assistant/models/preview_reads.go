@@ -11,21 +11,31 @@ import (
 // is still read once, in a statement of its own.
 var previewKeys = []string{
 	executionSettingsKey, discoveredOptInKey, LaunchersHiddenKey, LaunchersMachineKeysKey, LaunchersZshrcKey,
-	LaunchersDefaultPermissionModesKey, ModelProfilesKey, ModelProfileStateKey, ModelTerminalCooldownKey, PurposeDisabledKey,
-	ModelRecordKey("agent.new"),
+	ModelProfilesKey, ModelProfileStateKey, DirectionPinsKey, ModelRecordKey("agent.new"),
 }
 
-// WithPreviewReads is ctx for a view that shows what one or more starts would use, and starts and writes nothing: each
-// setting is read once for all of them, the model profiles' too, and the first read brings previewKeys in one
-// statement. Under WithSettingsMemo alone the profiles are read every time, since an edit reads them before it writes.
-func WithPreviewReads(ctx context.Context) context.Context {
-	if m, ok := ctx.Value(SettingsMemoKey{}).(*settingsMemo); ok && m.preview {
-		return ctx
-	}
-	return context.WithValue(ctx, SettingsMemoKey{}, &settingsMemo{vals: map[string]memoVal{}, preview: true})
+// PreviewReads are the settings read to show what one or more starts would use: each is read once for all of them, the
+// model profiles' and the direction leads' pins too, and the first read brings previewKeys in one statement. Only for
+// working out what is shown: what starts an Agent or edits a setting reads the store itself.
+type PreviewReads struct{ memo *settingsMemo }
+
+func NewPreviewReads() *PreviewReads {
+	return &PreviewReads{&settingsMemo{vals: map[string]memoVal{}, preview: true}}
 }
 
-// withoutSettingsMemo is ctx for work that goes on after the request it began in: that request's reads are not its own.
+// In is ctx reading the settings through p.
+func (p *PreviewReads) In(ctx context.Context) context.Context {
+	return context.WithValue(ctx, SettingsMemoKey{}, p.memo)
+}
+
+// previewing says ctx reads the settings through a PreviewReads.
+func previewing(ctx context.Context) bool {
+	m, ok := ctx.Value(SettingsMemoKey{}).(*settingsMemo)
+	return ok && m.preview
+}
+
+// withoutSettingsMemo is ctx for work that outlasts what ctx has read: a refresh that goes on after the request, a
+// setting made from others.
 func withoutSettingsMemo(ctx context.Context) context.Context {
 	if _, ok := ctx.Value(SettingsMemoKey{}).(*settingsMemo); !ok {
 		return ctx
@@ -33,9 +43,10 @@ func withoutSettingsMemo(ctx context.Context) context.Context {
 	return context.WithValue(ctx, SettingsMemoKey{}, nil)
 }
 
-// previewSetting is MemoSetting under WithPreviewReads, and st.Setting in every other ctx.
+// previewSetting is MemoSetting in a preview, and st.Setting in every other ctx: an edit reads a setting before it
+// writes it, also in a request that keeps its other settings (WithSettingsMemo).
 func previewSetting(ctx context.Context, st platform.Store, key string, out any) (bool, error) {
-	if m, ok := ctx.Value(SettingsMemoKey{}).(*settingsMemo); ok && m.preview {
+	if previewing(ctx) {
 		return MemoSetting(ctx, st, key, out)
 	}
 	return st.Setting(ctx, key, out)

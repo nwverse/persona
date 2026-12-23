@@ -78,7 +78,7 @@ func (c *todoListResponseCache) begin(ctx context.Context, key todoListQuery) (*
 }
 
 func (s *Service) serveCachedTodoList(w http.ResponseWriter, r *http.Request, key todoListQuery, build func(http.ResponseWriter, context.Context)) {
-	r = r.WithContext(permconfirm.OfferRound(r.Context()))
+	r = r.WithContext(permconfirm.ShareOffers(r.Context()))
 	key.language = i18n.From(r.Context())
 	cache := &s.todoListResponses
 	source := s.todoListSource(r.Context())

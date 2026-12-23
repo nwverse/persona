@@ -261,7 +261,7 @@ type settingsMemo struct {
 	mu      sync.Mutex
 	vals    map[string]memoVal
 	managed *managedLaunchersSnapshot
-	// preview: WithPreviewReads made it; primed: its first read brought previewKeys.
+	// preview: it is a PreviewReads'; primed: its first read brought previewKeys.
 	preview, primed bool
 }
 

@@ -139,21 +139,23 @@ func (s *Service) todoAsks(ctx context.Context) map[string]todoAsk {
 	return s.todoAsksInZone(ctx, s.location(ctx), nil)
 }
 
-// withOfferReads is ctx in a round where the execution offers of rounds' decisions share what they look up.
+// withOfferReads is ctx for wording rounds, with what their decisions look up read at once.
 func (s *Service) withOfferReads(ctx context.Context, rounds []awaitingAccept) context.Context {
-	ctx = permconfirm.OfferRound(ctx)
 	var offers []permconfirm.OfferOf
-	for _, w := range rounds {
-		if w.ask.Answer != nil || !permconfirm.WantsOffer(w.ask.Options) {
+	for i := range rounds {
+		w := &rounds[i]
+		if !decideAsk(&w.ask) {
 			continue
 		}
 		task, _ := s.todoNow(w.todo)
-		if a, found := permconfirm.Predecessor(task.Agents, TodoAgent.linked); found {
-			offers = append(offers, permconfirm.OfferOf{Todo: task.ID, Session: a.SessionID, Machine: s.canonical(a.MachineID), Aliases: s.physicalAliases(a.MachineID)})
+		offer := permconfirm.OfferOf{Todo: w.todo, Plan: task.PlanID}
+		if w.ask.Answer == nil && permconfirm.WantsOffer(w.ask.Options) {
+			a, _ := permconfirm.Predecessor(task.Agents, TodoAgent.linked)
+			offer.Session, offer.Machine, offer.Aliases = a.SessionID, s.canonical(a.MachineID), s.physicalAliases(a.MachineID)
 		}
+		offers = append(offers, offer)
 	}
-	permconfirm.ReadOffers(ctx, s.store(), offers)
-	return ctx
+	return permconfirm.ReadOffers(ctx, s.store(), offers)
 }
 
 func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids map[string]bool) map[string]todoAsk {
