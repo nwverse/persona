@@ -53,7 +53,12 @@ func CanReceiveOwnerAnswer(row proto.Session) bool {
 	return row.Status != proto.StatusOffline && row.Status != proto.StatusInterrupted && (row.Capabilities == nil || row.Capabilities.Send)
 }
 
-func OwnerAnswerSendableAgents(live []proto.Session, last proto.Session) ([]proto.Session, proto.Session) {
+// OwnerAnswerSendableAgents treats an offline, non-sendable row as a
+// possible resume target only for explicitly owner-initiated task answers.
+func OwnerAnswerSendableAgents(live []proto.Session, last proto.Session, explicitAnswer bool) ([]proto.Session, proto.Session) {
+	if !explicitAnswer {
+		return live, last
+	}
 	sendable := live[:0]
 	for _, row := range live {
 		if CanReceiveOwnerAnswer(row) {
@@ -107,6 +112,17 @@ func ObserveDecisionResume(ctx context.Context) error {
 	return p.saveResume(resume)
 }
 
+// BindLiveDecisionResume verifies a pending binding before remembering a live wake.
+func BindLiveDecisionResume(ctx context.Context, worker proto.Session) error {
+	if p, ok := ctx.Value(probeKey{}).(decisionProbe); ok {
+		r := p.receipt
+		if err := PrepareDecisionResume(ctx, r.ProbeMachine, r.ProbeSession, DecisionEntity(worker), r.ProbeID); err != nil {
+			return err
+		}
+	}
+	return ObserveDecisionResume(ctx)
+}
+
 // StartDecisionSession commits the wake before the first resume RPC. It can
 // retry an explicit non-execution, or reconcile an unresolved start by a live
 // observation of the exact linked session. A start never submits the answer.
@@ -141,6 +157,7 @@ func StartDecisionSession(ctx context.Context, machine string, params map[string
 			resume.Key = proto.ResumeIdempotencyKey(proto.NewStartIdempotencyKey(time.Now()))
 		}
 	}
+	prior := *p.receipt
 	// A previous save may have committed without returning a receipt.
 	if err := p.saveResume(resume); err != nil {
 		return afterWrite(method, err)
@@ -149,6 +166,9 @@ func StartDecisionSession(ctx context.Context, machine string, params map[string
 	params["resume_session_id"] = p.receipt.recipientEntity()
 	keyed := maps.Clone(params)
 	keyed["resume_key"] = resume.Key
+	if err := p.dispatchStillCurrent(ctx, prior); err != nil {
+		return err
+	}
 	err := call(ctx, machine, devicewire.MethodResumeSessionOnce, keyed, &reply)
 	if first && decisionWakeKeyRefused(err) {
 		// The node can reach the age boundary first. Its refusal also
@@ -158,6 +178,9 @@ func StartDecisionSession(ctx context.Context, machine string, params map[string
 			return afterWrite(method, err)
 		}
 		keyed["resume_key"] = resume.Key
+		if err := p.dispatchStillCurrent(ctx, prior); err != nil {
+			return err
+		}
 		err = call(ctx, machine, devicewire.MethodResumeSessionOnce, keyed, &reply)
 	}
 	if first && resumeMethodMissing(err) {
@@ -167,6 +190,9 @@ func StartDecisionSession(ctx context.Context, machine string, params map[string
 		resume.Key = ""
 		if err := p.saveResume(resume); err != nil {
 			return afterWrite(method, err)
+		}
+		if err := p.dispatchStillCurrent(ctx, prior); err != nil {
+			return err
 		}
 		err = call(ctx, machine, method, params, &reply)
 	}

@@ -246,7 +246,7 @@ func (s *Service) resumeRolePipelineForDecisionReceipt(ctx context.Context, id s
 		ctx = context.WithoutCancel(ctx)
 		r := *a.Answer
 		if r.RequiresRecipientCheck() {
-			if _, found := s.decisionRecipient(ctx, r); !found {
+			if _, found := s.decisionRecipient(ctx, id, r); !found {
 				return
 			}
 		}

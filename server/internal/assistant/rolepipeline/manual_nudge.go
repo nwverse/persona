@@ -68,11 +68,31 @@ func manualNudgeExhausted(op *assistantwire.RolePipelineRecoveryOp) bool {
 		!op.NudgeDispatching && !manualNudgeAwaitingReceipt(op) && (op.NudgeChecks >= receiptNudgeAttemptsMax || op.NudgeAttempts >= receiptNudgeAttemptsMax)
 }
 
+// Retire an exhausted owner and its exact automatic reservation in the
+// same write. A preflight check limit is not evidence about a device call.
+func closeExhaustedNudge(p *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp, now time.Time) {
+	op.Pending, op.Stale = false, true
+	op.ClaimedAt, op.ClaimUntil, op.NudgeRetryAt = time.Time{}, time.Time{}, time.Time{}
+	if op.NudgeDelivery != proto.SessionDeliveryRejected &&
+		(op.NudgeDelivery != proto.SessionDeliveryNotSent || op.NudgeAttempts < receiptNudgeAttemptsMax) {
+		return
+	}
+	if prior := interruptedAutomaticNudge(p); prior != nil && prior.LastKey == op.EffectKey {
+		n := manualReminder(p, *op, now)
+		n.Delivery, n.NextAt = op.NudgeDelivery, now
+		p.ReceiptNudge = n
+	}
+}
+
 // Charge observations against their own backoff. Once the reminder may be
 // inside the device, an unavailable echo never exhausts the send budget.
 func prepareManualNudge(p *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp, readFacts func() TaskFacts, now time.Time) error {
 	op.ClaimedAt, op.ClaimUntil = time.Time{}, time.Time{}
-	if recoveryTargetMatches(p, *op) && !manualNudgeExhausted(op) {
+	if recoveryTargetMatches(p, *op) {
+		if manualNudgeExhausted(op) {
+			closeExhaustedNudge(p, op, now)
+			return errRecoveryStale
+		}
 		if op.NudgeDispatching || manualNudgeAwaitingReceipt(op) {
 			op.NudgeRetryAt = now.Add(ReceiptNudgeDelay * time.Duration(max(1, op.NudgeAttempts)))
 			return nil
@@ -195,6 +215,10 @@ func sendManualReceiptNudge(ctx context.Context, h DeliveryHost, op assistantwir
 			return recordManualNudge(ctx, h, op, now, status)
 		case proto.SessionDeliveryNotSent:
 			if op.NudgeAttempts >= receiptNudgeAttemptsMax {
+				// Only authoritative absence resolves the final uncertain write.
+				if err := recordManualNudge(context.WithoutCancel(ctx), h, op, now, status); err != nil {
+					return err
+				}
 				return errRecoveryStale
 			}
 			retryUnseen = true
@@ -289,7 +313,7 @@ func recordManualNudge(ctx context.Context, h DeliveryHost, op assistantwire.Rol
 			claim.NudgeDelivery = status
 			claim.NudgeSubmitted = status != proto.SessionDeliveryNotSent && status != proto.SessionDeliveryRejected
 			if manualNudgeExhausted(claim) {
-				claim.NudgeRetryAt = time.Time{}
+				closeExhaustedNudge(next, claim, now)
 			} else {
 				claim.NudgeRetryAt = now.Add(ReceiptNudgeDelay * time.Duration(claim.NudgeAttempts))
 			}

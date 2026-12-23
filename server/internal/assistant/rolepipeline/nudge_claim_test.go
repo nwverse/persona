@@ -19,6 +19,7 @@ import (
 type fencedReminder struct {
 	*reminderNode
 	afterClaim                       func(*assistantwire.RolePipeline)
+	afterSave                        func(*assistantwire.RolePipeline)
 	preparedCut, failWrites, inDoubt bool
 	failedWrites, admissions         int
 	admissionErr                     error
@@ -39,6 +40,9 @@ func (h *fencedReminder) Save(ctx context.Context, p *assistantwire.RolePipeline
 	saved, err := h.reminderNode.Save(ctx, p, rev, now)
 	if err != nil {
 		return nil, err
+	}
+	if h.afterSave != nil {
+		h.afterSave(saved)
 	}
 	claimed := saved.ReceiptNudge != nil && saved.ReceiptNudge.Dispatching
 	if len(saved.RecoveryOps) != 0 {

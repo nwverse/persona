@@ -67,12 +67,20 @@ func RefuseDecisionResume(ctx context.Context, machine, session, entity, id stri
 		return nil
 	}
 	next := *p.receipt
-	if next.Resume.Submitted || next.Resume.Ready || next.ProbeID != "" && (!next.Resume.Required ||
-		machine != next.ProbeMachine || session != next.ProbeSession || entity != next.recipientEntity() || id != next.ProbeID) {
+	link, _ := ctx.Value(decisionLinkKey{}).(decisionLink)
+	agy := IsAGYDecisionAddress(session)
+	if agy && (link.linkedAt.IsZero() || !link.current()) ||
+		next.Resume.Submitted || next.Resume.Ready || next.ProbeID != "" && (!next.Resume.Required ||
+		machine != next.ProbeMachine || session != next.ProbeSession || id != next.ProbeID ||
+		!next.checkLink(ctx) || next.Resume.Entity != "" && entity != string(next.Resume.Entity)) {
 		return ErrDecisionResumePending
+	}
+	if agy && next.BindingPending && next.Resume.Entity == "" {
+		entity = "" // Disposition of the original ask cannot bind it to an unproven replacement.
 	}
 	next.ProbeMachine, next.ProbeSession, next.ProbeID = machine, session, id
 	next.Resume.Required, next.Resume.Entity = true, wireids.SessionID(entity)
+	next.BindingPending, next.ProbeLinkedAt = false, link.linkedAt
 	return p.handback(next, "resume_not_allowed")
 }
 
@@ -93,4 +101,18 @@ func (p decisionProbe) handback(next decisionAnswerReceipt, reason string) error
 		next.Delivery = "pending"
 	}
 	return p.commit(next)
+}
+
+// CanTakeOverResume accepts a definitive refusal before a write, while leaving
+// local store/round failures with the original decision.
+func CanTakeOverResume(err error, uncertain bool, localFailures ...error) bool {
+	if err == nil || uncertain || ResumeFailedAfterStart(err) || errors.Is(err, ErrDecisionResumePending) {
+		return false
+	}
+	for _, e := range localFailures {
+		if errors.Is(err, e) {
+			return false
+		}
+	}
+	return true
 }

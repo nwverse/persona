@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
@@ -29,6 +30,7 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 	// that alias on session.start; keeping the stored id also makes supervision lookup and rollback exact.
 	entity := agentdelivery.DecisionEntity(c)
 	c = agentdelivery.PinDecisionSession(c, link.SessionID)
+	ctx = s.withDecisionLink(ctx, t.ID, c, link)
 	preflight := func(cause error) (FeedItem, bool, error) {
 		if at, ok := taskDecisionSend(ctx); ok && answerResumeCanTakeOver(cause) {
 			key := decisionSendClientMsgID(t.ID, at, c.SessionID, text)
@@ -118,17 +120,6 @@ func (s *Service) checkAnswerResumeGuard(id string, guard func(Todo) bool) error
 	return nil
 }
 
-// ownerAnswerSendableAgents keeps only rows that can actually take a direct send for an explicit owner answer.
-// Some runtime rows (notably codex_app_server) are offline yet do not satisfy stoppedAgent. They become resume
-// candidates instead of going to session.send and failing with agent_stopped. Automatic routes are untouched.
-func ownerAnswerSendableAgents(ctx context.Context, live []proto.Session, last proto.Session, relay string,
-	guard func(Todo) bool) ([]proto.Session, proto.Session) {
-	if _, ok := ownerAnswerContext(ctx); !ok || relay == "" && guard == nil {
-		return live, last
-	}
-	return agentdelivery.OwnerAnswerSendableAgents(live, last)
-}
-
 // ownerAnswerResumeCandidate resolves the latest non-dismissed task link even after the active link was released or
 // omitted from the machine's list. It never chooses a subagent. The node's own resume guards remain authoritative.
 func (s *Service) ownerAnswerResumeCandidate(ctx context.Context, t Todo) (proto.Session, bool) {
@@ -158,15 +149,52 @@ func (s *Service) ownerAnswerResumeCandidate(ctx context.Context, t Todo) (proto
 func ownerAnswerLink(t Todo, c proto.Session) (TodoAgent, bool) {
 	var alias TodoAgent
 	aliases := 0
+	agy := agentdelivery.IsAGYDecisionAddress(c.SessionID)
 	for _, a := range t.Agents {
-		if a.DismissedAt == nil && a.MachineID == c.MachineID && sessionNamesID(c, a.SessionID) {
-			if a.SessionID == c.SessionID {
-				return a, true
-			}
-			alias, aliases = a, aliases+1
+		if a.DismissedAt != nil || a.MachineID != c.MachineID || !sessionNamesID(c, a.SessionID) {
+			continue
 		}
+		if a.SessionID == c.SessionID && (!agy || a.active()) {
+			return a, true
+		}
+		if !agy || alias.SessionID == "" || a.active() && (!alias.active() || a.LinkedAt.After(alias.LinkedAt)) {
+			alias = a
+		}
+		aliases++
 	}
-	return alias, aliases == 1
+	return alias, aliases == 1 || agy && aliases > 0
+}
+
+func decisionAddressLinked(t Todo, c proto.Session, matches func(time.Time) bool) bool {
+	a, ok := ownerAnswerLink(t, c)
+	return ok && a.active() && matches(a.LinkedAt)
+}
+
+func (s *Service) withDecisionLink(ctx context.Context, id string, c proto.Session, a TodoAgent) context.Context {
+	if !agentdelivery.IsAGYDecisionAddress(c.SessionID) || !agentdelivery.HasDecisionProbe(ctx) {
+		return ctx
+	}
+	address := proto.Session{SessionID: c.SessionID, MachineID: c.MachineID}
+	return agentdelivery.WithDecisionLink(ctx, a.LinkedAt, func() bool {
+		t, _ := s.todoNow(id)
+		return decisionAddressLinked(t, address, func(at time.Time) bool { return rolepipeline.SameLinkTime(a.LinkedAt, at) })
+	}, s.decisionRecipientSessions)
+}
+
+// Keep the decision on an existing address even if the inventory has no uniquely routable row.
+func (s *Service) rememberUnlistedDecision(ctx context.Context, t Todo, text string) error {
+	at, ok := taskDecisionSend(ctx)
+	if !ok || !agentdelivery.HasDecisionProbe(ctx) {
+		return nil
+	}
+	i := slices.IndexFunc(t.Agents, func(a TodoAgent) bool { return a.active() && agentdelivery.IsAGYDecisionAddress(a.SessionID) })
+	if i < 0 {
+		return nil
+	}
+	a := t.Agents[i]
+	address := proto.Session{MachineID: a.MachineID, SessionID: a.SessionID}
+	ctx = s.withDecisionLink(ctx, t.ID, address, a)
+	return cmp.Or(agentdelivery.PrepareDecisionRecipient(ctx, address, decisionSendClientMsgID(t.ID, at, address.SessionID, text)), agentdelivery.ErrDecisionResumePending)
 }
 
 // otherRunningOwnerAnswerAgent returns another linked Agent that can actually receive a send. An unreleased link is
@@ -216,19 +244,7 @@ func answerResumeUncertain(err error) bool {
 }
 
 func answerResumeCanTakeOver(err error) bool {
-	if err == nil || answerResumeUncertain(err) {
-		return false
-	}
 	var notKept errSendNotKept
-	if errors.As(err, &notKept) {
-		return false
-	}
-	if agentdelivery.ResumeFailedAfterStart(err) {
-		return false
-	}
-	if errors.Is(err, db.ErrTodoCompleted) || errors.Is(err, db.ErrTodoNotFound) || errors.Is(err, errAcceptStore) ||
-		errors.Is(err, errOwnerAnswerActiveAgent) || errors.Is(err, errAskStale) || errors.Is(err, agentdelivery.ErrDecisionResumePending) {
-		return false
-	}
-	return true
+	return !errors.As(err, &notKept) && agentdelivery.CanTakeOverResume(err, answerResumeUncertain(err),
+		db.ErrTodoCompleted, db.ErrTodoNotFound, errAcceptStore, errOwnerAnswerActiveAgent, errAskStale)
 }

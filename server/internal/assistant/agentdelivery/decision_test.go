@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -119,13 +120,13 @@ func TestObservedAnswerRequiresProofForEachSendPhase(t *testing.T) {
 				persisted = *next
 				return nil
 			})
-			if err := agentdelivery.PrepareDecisionRecipient(ctx, proto.Session{MachineID: "server", SessionID: "other"}, "answer-key", nil); err == nil {
+			if err := agentdelivery.PrepareDecisionRecipient(ctx, proto.Session{MachineID: "server", SessionID: "other"}, "answer-key"); err == nil {
 				t.Fatal("retargeted the answer")
 			}
-			if err := agentdelivery.PrepareDecisionRecipient(ctx, proto.Session{MachineID: "server", SessionID: "worker"}, "other-key", nil); err == nil {
+			if err := agentdelivery.PrepareDecisionRecipient(ctx, proto.Session{MachineID: "server", SessionID: "worker"}, "other-key"); err == nil {
 				t.Fatal("replaced the original send key")
 			}
-			if err := agentdelivery.PrepareDecisionRecipient(ctx, proto.Session{MachineID: "server", SessionID: "worker"}, "answer-key", nil); err != nil {
+			if err := agentdelivery.PrepareDecisionRecipient(ctx, proto.Session{MachineID: "server", SessionID: "worker"}, "answer-key"); err != nil {
 				t.Fatal(err)
 			}
 			pending := errors.New("pending")
@@ -168,7 +169,7 @@ func TestObservedAnswerRetryNeverDowngradesAfterRefusal(t *testing.T) {
 			t.Fatalf("restart %d: %+v", i, r)
 		}
 		ctx := r.WithProbe(t.Context(), func(_, next *agentdelivery.DecisionAnswerReceipt) error { stored = *next; return nil })
-		if err := agentdelivery.PrepareDecisionRecipient(ctx, proto.Session{MachineID: "server", SessionID: "worker"}, "answer", nil); err != nil {
+		if err := agentdelivery.PrepareDecisionRecipient(ctx, proto.Session{MachineID: "server", SessionID: "worker"}, "answer"); err != nil {
 			t.Fatal(err)
 		}
 		err := agentdelivery.SendTaskMessage(ctx, "server", assistantwire.DeviceSessionSend, nil, call, func(_ string, e error) error { return e })
@@ -178,5 +179,60 @@ func TestObservedAnswerRetryNeverDowngradesAfterRefusal(t *testing.T) {
 	}
 	if writes != 2 || probes != 2 || stored.ProbePhase != proto.SessionDeliveryDelivered {
 		t.Fatalf("calls=%d probes=%d receipt=%+v", writes, probes, stored)
+	}
+}
+
+func TestDecisionDispatchRechecksOriginalLinkAfterClaim(t *testing.T) {
+	const machine, address, key = "box", "agy-w1-p1", "original-answer"
+	const entity = "agy-188d8b74-0e65-4660-8392-be7c5d414db4"
+	row := proto.Session{MachineID: machine, SessionID: entity}
+	row.SetAliases([]string{address})
+	for _, method := range []string{"answer", "wake", "handback"} {
+		t.Run(method, func(t *testing.T) {
+			r := agentdelivery.DecisionAnswerReceipt{Delivery: "pending"}
+			at := time.Now().UTC().Truncate(time.Microsecond)
+			current := true
+			persist := func(_, next *agentdelivery.DecisionAnswerReceipt) error {
+				if next.ProbePhase == proto.SessionDeliverySubmitted || next.Resume.Submitted {
+					current = false // Replacement commits while the claim is being saved.
+				}
+				return nil
+			}
+			withLink := func(ctx context.Context, linkedAt time.Time) context.Context {
+				return agentdelivery.WithDecisionLink(ctx, linkedAt, func() bool { return current },
+					func(context.Context, string) []proto.Session { return []proto.Session{row} })
+			}
+			ctx := withLink(r.WithProbe(t.Context(), persist), at)
+			pinned := agentdelivery.PinDecisionSession(row, address)
+			var err error
+			if method == "answer" {
+				err = agentdelivery.PrepareDecisionRecipient(ctx, pinned, key)
+			} else {
+				err = agentdelivery.PrepareDecisionResume(ctx, machine, address, entity, key)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx = withLink(r.WithProbe(t.Context(), persist), at)
+			calls := 0
+			call := func(context.Context, string, string, any, any) error { calls++; return nil }
+			afterWrite := func(_ string, err error) error { return err }
+			switch method {
+			case "answer":
+				err = agentdelivery.SendTaskMessage(ctx, machine, assistantwire.DeviceSessionSend,
+					map[string]any{"session_id": address, "client_msg_id": key}, call, afterWrite)
+			case "wake":
+				err = agentdelivery.StartDecisionSession(ctx, machine, map[string]any{"resume_session_id": address},
+					false, call, func(error) bool { return false }, afterWrite)
+			case "handback":
+				ctx = withLink(r.WithProbe(t.Context(), persist), at.Add(time.Second))
+				err = agentdelivery.RefuseDecisionResume(ctx, machine, address, entity, key)
+			}
+			if !errors.Is(err, agentdelivery.ErrDecisionResumePending) || calls != 0 || r.ProbeID != key ||
+				r.ProbePhase != proto.SessionDeliveryPrepared || r.Resume.Submitted || !r.ProbeLinkedAt.Equal(at) ||
+				r.HandbackPending() {
+				t.Fatalf("replacement changed or used original claim: err=%v calls=%d receipt=%+v", err, calls, r)
+			}
+		})
 	}
 }

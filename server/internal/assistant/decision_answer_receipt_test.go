@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -453,29 +452,12 @@ func TestConfirmedDecisionSettlesLocallyAfterRestart(t *testing.T) {
 
 type interruptedDecisionResume struct {
 	database *db.DB
-	fail     string
-	cut      atomic.Bool
-	key      proto.ResumeIdempotencyKey
+	deliverytest.WakeFault
 }
 
 func (st *interruptedDecisionResume) PutAcceptanceSettings(ctx context.Context, asks, outside any) error {
-	for _, a := range asks.(map[string]*acceptAsk) {
-		if a == nil || a.Answer == nil {
-			continue
-		}
-		if st.fail == "before-rpc" && a.Answer.Resume.Key != "" && a.Answer.Resume.Submitted && !a.Answer.Resume.Ready && st.cut.CompareAndSwap(false, true) {
-			st.key = a.Answer.Resume.Key
-			if err := st.database.PutAcceptanceSettings(ctx, asks, outside); err != nil {
-				return err
-			}
-			return errors.New("interrupted after persisting the wake and before sending it")
-		}
-		if a.Answer.Resume.Ready &&
-			(st.fail == "wake" || st.fail == "queue" && a.Answer.ProbePhase == proto.SessionDeliveryQueued) && st.cut.CompareAndSwap(false, true) {
-			return errors.New("interrupted before saving the resume or queue receipt")
-		}
-	}
-	return st.database.PutAcceptanceSettings(ctx, asks, outside)
+	return deliverytest.PutWakeSettings(&st.WakeFault, asks.(map[string]*acceptAsk), func(a *acceptAsk) *decisionAnswerReceipt { return a.Answer },
+		func() error { return st.database.PutAcceptanceSettings(ctx, asks, outside) })
 }
 
 func TestRecordedStoppedDecisionConfirmsDeliveryAfterRestart(t *testing.T) {
@@ -490,7 +472,7 @@ func TestRecordedStoppedDecisionConfirmsDeliveryAfterRestart(t *testing.T) {
 func TestRecordedDecisionAGYIdentityAcrossRestart(t *testing.T) {
 	deliverytest.CheckAGYDecisionIdentity(t, func(t *testing.T, pane string) deliverytest.AGYDecisionFixture {
 		database := todoTestDB(t)
-		store := &interruptedDecisionResume{database: database, fail: "wake"}
+		store := &interruptedDecisionResume{database: database, WakeFault: deliverytest.WakeFault{Mode: "wake"}}
 		s, f := newQuietServiceTimed(t, overrideDB(database, store), superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour})
 		todo := onBoxTask(t, s, pane, "conv1", false, "The change is reviewed")
 		if _, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *Supervision) bool { v.State = reviewPending; return true }); err != nil {
@@ -511,16 +493,21 @@ func TestRecordedDecisionAGYIdentityAcrossRestart(t *testing.T) {
 			Receipt:         func() *decisionAnswerReceipt { return askOf(s, todo.ID).Answer },
 			Blocked:         func() bool { return mustRolePipeline(t, s, todo.ID).State == assistantwire.RolePipelineNeedsUser },
 			Restart:         func() { s = newServiceOn(t, f, database); setCollaborationRoles(t, s, true) },
-			WakeReceiptLost: store.cut.Load,
+			WakeReceiptLost: store.Cut.Load,
 			SupervisorAnswer: func(t *testing.T) {
 				deliveredSupervisorChoice(t, s, supervisorRef(), askOf(s, todo.ID).Options[1].Label, "agy-pending-answer")
 			},
-			LinkOther: func(t *testing.T, session string) {
-				if err := s.linkTodoAgent(t.Context(), todo.ID, "box", session, todo.Title, "/code/example", "agy"); err != nil {
-					t.Fatal(err)
+			SetLink: func(t *testing.T, session string, add bool) {
+				if add {
+					mustDo(t, s.linkTodoAgent(t.Context(), todo.ID, "box", session, todo.Title, "/code/example", "agy"))
+				} else if a, ok := ownerAnswerLink(todoNow(s, todo.ID), proto.Session{MachineID: "box", SessionID: session}); ok {
+					mustDo(t, s.releaseStoppedAgents(t.Context(), todo.ID, []TodoAgent{a}))
+				} else {
+					t.Fatalf("no link to release for %s", session)
 				}
 			},
-			Retry: func() error { return s.deliverRecordedDecision(t.Context(), todo.ID, askOf(s, todo.ID).AskedAt) },
+			SupervisorMessages: func() []string { wakeRound(s); drainQueuedDigest(t, s, f); return idleDigestSends(f, "conv1") },
+			Retry:              func() error { return s.deliverRecordedDecision(t.Context(), todo.ID, askOf(s, todo.ID).AskedAt) },
 		}
 	})
 }
@@ -528,7 +515,7 @@ func TestRecordedDecisionAGYIdentityAcrossRestart(t *testing.T) {
 func testStoppedDecisionWake(t *testing.T, mode, fault string, alias bool) {
 	t.Helper()
 	database := todoTestDB(t)
-	store := &interruptedDecisionResume{database: database, fail: fault}
+	store := &interruptedDecisionResume{database: database, WakeFault: deliverytest.WakeFault{Mode: fault}}
 	s, f, todo := newDecisionAnswerServiceOn(t, overrideDB(database, store))
 	askRyokanDecision(t, s, f, todo.ID)
 	link := todo.Agents[0]
@@ -540,7 +527,7 @@ func testStoppedDecisionWake(t *testing.T, mode, fault string, alias bool) {
 	live.SetAliases(stopped.Aliases())
 	live.Status, live.State = proto.StatusWorking, proto.StateWorking
 	wire := deliverytest.InstallWakeNode(t, link.MachineID, live, mode != "plain", fault,
-		func() string { return string(store.key) },
+		func() string { return string(store.Key) },
 		func(fn func(string, json.RawMessage) (any, error)) {
 			f.answerNodeLoopback(devicewire.MethodResumeSessionOnce, fn)
 		},
@@ -555,7 +542,7 @@ func testStoppedDecisionWake(t *testing.T, mode, fault string, alias bool) {
 		Receipt: func() *decisionAnswerReceipt { return askOf(s, todo.ID).Answer },
 		Restart: func() { s = newServiceOn(t, f, database); setCollaborationRoles(t, s, true) },
 		List:    func(rows ...proto.Session) { f.setSessions(link.MachineID, rows...) },
-		Cut:     store.cut.Load,
+		Cut:     store.Cut.Load,
 	})
 }
 

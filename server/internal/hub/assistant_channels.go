@@ -76,23 +76,17 @@ func (h *Hub) sendOnce(ctx context.Context, m *Machine, method string, p map[str
 	interactionID, _ := p[assistantwire.ClarificationInteractionParam].(string)
 	delete(p, assistantwire.ClarificationProofParam)
 	delete(p, assistantwire.ClarificationInteractionParam)
+	var settle func(error) error
 	if h.store != nil {
 		if !h.quiesce.begin() {
 			return nil, rpc.NotSent(i18n.Err("hub-selfupdate.err_quiesced"))
 		}
 		defer h.quiesce.end()
-		state, err := clientop.SendReceipt(ctx, h.store, id, m.cfg.ID, sid, true)
-		switch {
-		case errors.Is(err, clientop.ErrSendTarget):
-			return nil, &rpc.Error{Code: "client_msg_id_reused", Message: err.Error(), Data: json.RawMessage(`{"delivered":"none"}`)}
-		case err != nil:
-			return nil, rpc.NotSent(err)
-		case state == sendDelivered: // sent before, nothing now
-			return json.RawMessage(`{"sent_before":true}`), nil
-		case state == sendSending || state == sendUnknown:
-			return nil, &rpc.Error{Code: assistantwire.CodeChannelSendInDoubt, Message: i18n.T(i18n.From(ctx), "hub-assistant_channels.send_in_doubt"),
-				Data: json.RawMessage(`{"delivered":"unknown"}`)}
+		finish, prior, err := clientop.BeginChannelSend(ctx, h.store, id, m.cfg.ID, sid)
+		if finish == nil {
+			return prior, err
 		}
+		settle = finish
 	}
 	if token != "" {
 		proof, err := h.takeClarificationProof(ctx, manager, token)
@@ -103,10 +97,9 @@ func (h *Hub) sendOnce(ctx context.Context, m *Machine, method string, p map[str
 			}
 		}
 		if err != nil {
-			if h.store != nil {
-				// Validation happened before any node call: this is a definite failed
-				// claim, never an uncertain delivery.
-				if serr := h.store.SettleSend(context.WithoutCancel(ctx), id, ""); serr != nil {
+			if settle != nil {
+				// The proof lookup may have failed ambiguously, but no send was attempted.
+				if serr := settle(rpc.ErrNotSent); serr != nil {
 					h.logf("channels: settle unverified clarification: %v", serr)
 				}
 			}
@@ -120,8 +113,8 @@ func (h *Hub) sendOnce(ctx context.Context, m *Machine, method string, p map[str
 	}
 	out := json.RawMessage(`{}`)
 	err := m.call(ctx, method, p, &out)
-	if h.store != nil {
-		if serr := h.store.SettleSend(context.WithoutCancel(ctx), id, sendOutcome(err)); serr != nil {
+	if settle != nil {
+		if serr := settle(err); serr != nil {
 			h.logf("channels: settle send: %v", serr)
 		}
 	}

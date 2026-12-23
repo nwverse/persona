@@ -1452,20 +1452,26 @@ func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text,
 		return FeedItem{}, i18n.Err("assistant-tasks.route_no_task")
 	}
 	restricted := relay != "" || guard != nil
+	_, ownerAnswer := ownerAnswerContext(ctx)
 	live, last := filterTaskRouteAgents(s.taskAgents(ctx, t), restricted)
-	live, last = ownerAnswerSendableAgents(ctx, live, last, relay, guard)
+	live, last = agentdelivery.OwnerAnswerSendableAgents(live, last, ownerAnswer && restricted)
 	if len(live) == 0 && (restricted || last.SessionID == "") {
 		// A stopped Agent on one machine cannot establish whether a worker on another machine can take the decision.
 		reachedAgents, reached := s.taskAgentsReached(ctx, t)
 		var currentLast proto.Session
 		live, currentLast = filterTaskRouteAgents(reachedAgents, restricted)
-		live, currentLast = ownerAnswerSendableAgents(ctx, live, currentLast, relay, guard)
+		live, currentLast = agentdelivery.OwnerAnswerSendableAgents(live, currentLast, ownerAnswer && restricted)
 		if !reached && (!restricted || len(live) == 0) {
-			return FeedItem{}, i18n.Err("assistant-tasks.route_offline")
+			return FeedItem{}, cmp.Or(s.rememberUnlistedDecision(ctx, t, text), i18n.Err("assistant-tasks.route_offline"))
 		}
 		// A checked route can still use the stopped Agent's launch settings if its row disappeared on the recheck.
 		if currentLast.SessionID != "" || relay != "" {
 			last = currentLast
+		}
+	}
+	if len(live) == 0 && last.SessionID == "" {
+		if err := s.rememberUnlistedDecision(ctx, t, text); err != nil {
+			return FeedItem{}, err
 		}
 	}
 	if len(live) == 0 { // every agent has stopped (read-only, #4754): the user's message starts a new one (tasks_successor.go)
@@ -1482,7 +1488,6 @@ func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text,
 		if !claimed {
 			return s.routeAfterStart(ctx, conversation, todoID, text, relay, answer, guard, st)
 		}
-		_, ownerAnswer := ownerAnswerContext(ctx)
 		if last.SessionID == "" && ownerAnswer && (relay != "" || guard != nil) {
 			last, _ = s.ownerAnswerResumeCandidate(ctx, t)
 		}
@@ -1531,11 +1536,7 @@ func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text,
 		if err != nil {
 			return FeedItem{}, err
 		}
-		body := map[string]string{"text": text, "new_agent": started.SessionID, "new_agent_machine": started.MachineID}
-		if started.SessionID != "" { // the run it reached (#10465); a start that named no session leaves it unknown
-			body["machine_id"], body["session_id"] = started.MachineID, started.SessionID
-		}
-		it, err := s.appendFeed(ctx, conversation, feedRouted, todoID, body)
+		it, err := s.appendFeed(ctx, conversation, feedRouted, todoID, taskapp.RoutedSuccessorBody(text, started))
 		if err != nil { // the new agent has the text as its first message
 			return FeedItem{}, wordsSent{err}
 		}
@@ -1550,15 +1551,8 @@ func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text,
 // relay/answer identify an owner's decision relayed by the hub: such an answer never starts another Agent, but it
 // does wait for a handoff that is already bringing the replacement up.
 func (s *Service) routeAfterStart(ctx context.Context, conversation, todoID, text, relay, answer string, guard func(Todo) bool, st *taskStart) (FeedItem, error) {
-	timer := time.NewTimer(taskStartWait())
-	defer timer.Stop()
-	select {
-	case <-st.done:
-	case <-timer.C:
-		if relay != "" {
-			return FeedItem{}, agentUnavailable("assistant-tasks.route_starting")
-		}
-		return FeedItem{}, i18n.Err("assistant-tasks.route_starting")
+	if err := taskapp.WaitForRoutedStart(st.done, taskStartWait(), relay != ""); err != nil {
+		return FeedItem{}, err
 	}
 	if st.uncertain {
 		return FeedItem{}, i18n.Err("assistant-tasks.route_waited_unconfirmed")
@@ -1624,7 +1618,38 @@ func ownerAnswerContext(ctx context.Context) (*ownerDecisionAnswer, bool) {
 
 // sendToTaskAgent sends text to c, an agent of task todoID, and keeps it in conversation's feed (routeToTaskAs).
 func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID string, c proto.Session, text, relay, answer string, guard func(Todo) bool) (FeedItem, error) {
-	if _, ok := s.device(ctx, c.MachineID); !ok {
+	_, machineKnown := s.device(ctx, c.MachineID)
+	if !machineKnown && (!agentdelivery.IsAGYDecisionAddress(c.SessionID) || !agentdelivery.HasDecisionProbe(ctx)) {
+		return FeedItem{}, agentUnavailable("assistant-tasks.route_offline")
+	}
+	target := c
+	if guard != nil {
+		cur, ok := s.todoNow(todoID)
+		if !ok {
+			return FeedItem{}, db.ErrTodoNotFound
+		}
+		if !guard(cur) {
+			return FeedItem{}, db.ErrTodoCompleted
+		}
+		if agentdelivery.IsAGYDecisionAddress(c.SessionID) && agentdelivery.HasDecisionProbe(ctx) {
+			link, _ := ownerAnswerLink(cur, c)
+			target = agentdelivery.PinDecisionSession(c, cmp.Or(link.SessionID, c.SessionID))
+			ctx = s.withDecisionLink(ctx, todoID, target, link)
+		}
+	}
+	params := map[string]any{"session_id": target.SessionID, "text": text, "message_source": prompts.SentSource(conversation, text)}
+	if agentdelivery.DecisionResumeCompaction(ctx) {
+		params["compact_if_full"] = true
+	}
+	var clientMsgID string
+	if askedAt, ok := taskDecisionSend(ctx); ok {
+		clientMsgID = decisionSendClientMsgID(todoID, askedAt, target.SessionID, text)
+		if err := agentdelivery.PrepareDecisionRecipient(ctx, target, clientMsgID); err != nil {
+			return FeedItem{}, err
+		}
+		params["client_msg_id"] = clientMsgID
+	}
+	if !machineKnown {
 		return FeedItem{}, agentUnavailable("assistant-tasks.route_offline")
 	}
 	// An offline row a node before #4754 lists is resumed first: that can take minutes, and goes on when the phone
@@ -1635,35 +1660,6 @@ func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID stri
 	}
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
 	defer cancel()
-	target := c
-	if guard != nil {
-		cur, ok := s.todoNow(todoID)
-		if !ok {
-			return FeedItem{}, db.ErrTodoNotFound
-		}
-		if !guard(cur) {
-			return FeedItem{}, db.ErrTodoCompleted
-		}
-		if agentdelivery.HasDecisionProbe(ctx) && strings.HasPrefix(c.SessionID, "agy-") {
-			link, found := ownerAnswerLink(cur, c)
-			if !found || !link.active() {
-				return FeedItem{}, agentdelivery.ErrDecisionResumePending
-			}
-			target = agentdelivery.PinDecisionSession(c, link.SessionID)
-		}
-	}
-	params := map[string]any{"session_id": target.SessionID, "text": text, "message_source": prompts.SentSource(conversation, text)}
-	if agentdelivery.DecisionResumeCompaction(ctx) {
-		params["compact_if_full"] = true
-	}
-	var clientMsgID string
-	if askedAt, ok := taskDecisionSend(ctx); ok {
-		clientMsgID = decisionSendClientMsgID(todoID, askedAt, target.SessionID, text)
-		if err := agentdelivery.PrepareDecisionRecipient(ctx, target, clientMsgID, s.decisionRecipientSessions); err != nil {
-			return FeedItem{}, err
-		}
-		params["client_msg_id"] = clientMsgID
-	}
 	// The owner's words to the task reopen it (#6726, #7539): this task only, should its agent have gone to another one
 	// since its agents were read (routeToTaskAs).
 	note, err := s.noteAgentSend(sctx, conversation, c.MachineID, c.SessionID, todoID, text)

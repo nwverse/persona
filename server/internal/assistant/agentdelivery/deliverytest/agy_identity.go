@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,17 +15,18 @@ import (
 )
 
 type AGYDecisionFixture struct {
-	OnNode           func(string, func(string, json.RawMessage) (any, error))
-	OnWake           func(func(string, json.RawMessage) (any, error))
-	List             func(...proto.Session)
-	Answer           func() (int, string)
-	Receipt          func() *agentdelivery.DecisionAnswerReceipt
-	Blocked          func() bool
-	Restart          func()
-	WakeReceiptLost  func() bool
-	SupervisorAnswer func(*testing.T)
-	LinkOther        func(*testing.T, string)
-	Retry            func() error
+	OnNode             func(string, func(string, json.RawMessage) (any, error))
+	OnWake             func(func(string, json.RawMessage) (any, error))
+	List               func(...proto.Session)
+	Answer             func() (int, string)
+	Receipt            func() *agentdelivery.DecisionAnswerReceipt
+	Blocked            func() bool
+	Restart            func()
+	WakeReceiptLost    func() bool
+	SupervisorAnswer   func(*testing.T)
+	SetLink            func(*testing.T, string, bool)
+	SupervisorMessages func() []string
+	Retry              func() error
 }
 
 func CheckAGYDecisionIdentity(t *testing.T, setup func(*testing.T, string) AGYDecisionFixture) {
@@ -120,9 +122,8 @@ func CheckAGYDecisionIdentity(t *testing.T, setup func(*testing.T, string) AGYDe
 	}
 	t.Run("supervisor-answer-awaits-original-pane-binding", func(t *testing.T) {
 		h := setup(t, pane)
-		unbound := row(pane, entityA)
-		unbound.SetAliases([]string{entityA, entityB})
-		h.List(unbound)
+		// The chosen pane reports A but a second row also claims its address.
+		h.List(row(pane, entityA), row(entityB, pane))
 		var sends, wakes, probes atomic.Int32
 		var expectedKey atomic.Pointer[string]
 		for _, method := range []string{assistantwire.DeviceSessionSend, proto.MethodSessionSendUnseen} {
@@ -147,7 +148,7 @@ func CheckAGYDecisionIdentity(t *testing.T, setup func(*testing.T, string) AGYDe
 		r := h.Receipt()
 		if r == nil || r.Observed == nil || r.Observed.ID == "" || r.Observed.AskID == "" ||
 			r.DecisionAskedAt.IsZero() || r.DecisionBlock == "" || r.ProbeMachine != machine ||
-			r.ProbeSession != pane || r.ProbeID == "" || !r.BindingPending || r.Resume.Entity != "" ||
+			r.ProbeSession != pane || r.ProbeID == "" || !r.BindingPending || r.ProbeLinkedAt.IsZero() || string(r.Resume.Entity) != entityA ||
 			r.ProbePhase != proto.SessionDeliveryPrepared || r.RelayText == "" || r.Delivery != agentdelivery.Verifying ||
 			!h.Blocked() || sends.Load()+wakes.Load()+probes.Load() != 0 {
 			t.Fatalf("unresolved answer was not persisted safely: %+v", r)
@@ -156,7 +157,7 @@ func CheckAGYDecisionIdentity(t *testing.T, setup func(*testing.T, string) AGYDe
 		h.Restart()
 		other := row("agy-w1-p2", entityB)
 		h.List(other) // only the other, newly linked seat is visible
-		h.LinkOther(t, other.SessionID)
+		h.SetLink(t, other.SessionID, true)
 		if err := h.Retry(); err != nil {
 			t.Fatal(err)
 		}
@@ -175,4 +176,121 @@ func CheckAGYDecisionIdentity(t *testing.T, setup func(*testing.T, string) AGYDe
 			t.Fatalf("the original pane did not settle once: %+v", got)
 		}
 	})
+	for _, scenario := range []string{"released-exact-address", "shared-active-row", "ambiguous-unlisted-address", "relinked-unbound-pane", "relinked-pane-with-candidate"} {
+		t.Run(scenario, func(t *testing.T) {
+			h := setup(t, pane)
+			zero := noAGYEffects(t, h)
+			want := pane
+			switch scenario {
+			case "released-exact-address":
+				h.SetLink(t, entityA, true)
+				h.SetLink(t, entityA, false)
+				companion := row(entityA, pane)
+				companion.SetAliases([]string{pane, entityB})
+				h.List(companion)
+			case "shared-active-row":
+				want = "agy-w1-p2"
+				h.SetLink(t, want, true)
+				ambiguous := row(entityA, pane)
+				ambiguous.SetAliases([]string{pane, want, entityB})
+				h.List(ambiguous)
+			case "ambiguous-unlisted-address":
+				h.List(row(entityA, pane), row(entityB, pane))
+			case "relinked-unbound-pane":
+				h.List(row(pane, ""))
+			case "relinked-pane-with-candidate":
+				h.List(row(pane, entityA), row(entityB, pane))
+			}
+			h.SupervisorAnswer(t)
+			original := h.Receipt()
+			if original == nil || original.ProbeSession != want || original.ProbeMachine != machine ||
+				original.ProbeID == "" || original.ProbeLinkedAt.IsZero() || original.DecisionAskedAt.IsZero() ||
+				original.DecisionBlock == "" || original.Observed == nil || !original.BindingPending || !h.Blocked() {
+				t.Fatalf("selected original membership was not retained: %+v", original)
+			}
+			h.Restart()
+			if scenario == "relinked-unbound-pane" {
+				h.List(row(pane, entityB)) // A unique name alone is no proof, even before membership changes.
+				if err := h.Retry(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if strings.HasPrefix(scenario, "relinked-") {
+				h.SetLink(t, pane, false)
+				h.SetLink(t, pane, true)
+				h.Restart()
+			}
+			if scenario == "relinked-pane-with-candidate" {
+				h.List(row(entityA, pane)) // Even matching evidence cannot revive a released link generation.
+			}
+			if err := h.Retry(); err != nil {
+				t.Fatal(err)
+			}
+			if got := h.Receipt(); !got.SameAttempt(original) || !h.Blocked() || zero.Load() != 0 {
+				t.Fatalf("restart changed or used the original link: %+v, node effects=%d", got, zero.Load())
+			}
+		})
+	}
+	for _, check := range []struct{ name, entity string }{{"unbound", ""}, {"original-candidate", entityA}} {
+		t.Run("stopped-pane-local-refusal-hands-back/"+check.name, func(t *testing.T) {
+			h := setup(t, pane)
+			effects := noAGYEffects(t, h)
+			stopped := row(pane, "")
+			stopped.Status, stopped.State = proto.StatusOffline, ""
+			stopped.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopIdle}
+			if check.entity != "" {
+				stopped.SetAliases([]string{entityA})
+				ambiguous := row(entityB, pane)
+				ambiguous.Status, ambiguous.State, ambiguous.Capabilities = stopped.Status, stopped.State, stopped.Capabilities
+				h.List(stopped, ambiguous)
+			} else {
+				h.List(stopped)
+			}
+			if code, body := h.Answer(); code != http.StatusAccepted {
+				t.Fatalf("unbound wake: HTTP %d %s", code, body)
+			}
+			original := h.Receipt()
+			if original == nil || !original.BindingPending || string(original.Resume.Entity) != check.entity || !original.Resume.Required ||
+				original.ProbeLinkedAt.IsZero() || original.ProbeID == "" || effects.Load() != 0 {
+				t.Fatalf("unbound recall did not reserve the original ask: %+v", original)
+			}
+			h.Restart()
+			refused := row(entityA, pane)
+			refused.Status, refused.State = proto.StatusOffline, ""
+			refused.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopUser}
+			h.List(refused)
+			for range 2 {
+				if err := h.Retry(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := h.Receipt()
+			if r == nil || r.Delivery != "none" || r.ProbeID != original.ProbeID || r.ProbeSession != pane ||
+				string(r.Resume.Entity) != check.entity || !r.ProbeLinkedAt.Equal(original.ProbeLinkedAt) || r.BindingPending || effects.Load() != 0 {
+				t.Fatalf("local refusal did not settle the original answer without waking it: %+v, node effects=%d", r, effects.Load())
+			}
+			for range 2 {
+				messages := h.SupervisorMessages()
+				if len(messages) != 1 || !strings.Contains(messages[0], r.Answer) {
+					t.Fatalf("supervisor didn't receive the original decision exactly once: %v", messages)
+				}
+			}
+		})
+	}
+
+}
+
+func noAGYEffects(t *testing.T, h AGYDecisionFixture) *atomic.Int32 {
+	t.Helper()
+	effects := new(atomic.Int32)
+	unexpected := func(string, json.RawMessage) (any, error) {
+		effects.Add(1)
+		return nil, errors.New("unproven decision recipient was contacted")
+	}
+	h.OnWake(unexpected)
+	for _, method := range []string{assistantwire.DeviceSessionStart,
+		assistantwire.DeviceSessionSend, proto.MethodSessionSendUnseen, proto.MethodSessionEchoStatus} {
+		h.OnNode(method, unexpected)
+	}
+	return effects
 }

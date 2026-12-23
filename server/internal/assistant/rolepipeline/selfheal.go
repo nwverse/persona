@@ -82,7 +82,8 @@ func planReceiptNudge(p *assistantwire.RolePipeline, ss assistantwire.RolePipeli
 		n.Max = ReceiptNudgeMax
 	}
 	reserved := n.LastKey != "" && n.SentAt.IsZero()
-	if reserved && n.Attempts >= receiptNudgeAttemptsMax || !reserved && n.Count >= n.Max {
+	if reserved && (n.Delivery == proto.SessionDeliveryRejected || n.Attempts >= receiptNudgeAttemptsMax) ||
+		!reserved && n.Count >= n.Max {
 		escalateNudge(p, n, now)
 		return receiptNudgeEscalate, true
 	}

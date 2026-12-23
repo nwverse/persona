@@ -147,3 +147,31 @@ func CheckStoppedWakeRestart(t *testing.T, mode, fault string, alias bool, live 
 		t.Fatalf("confirmation did not settle one delivery: %+v, wakes=%d sends=%d echoes=%d", r, wakes.Load(), sends.Load(), echoes.Load())
 	}
 }
+
+// WakeFault interrupts a durable wake or answer at the selected write boundary.
+type WakeFault struct {
+	Mode string
+	Cut  atomic.Bool
+	Key  proto.ResumeIdempotencyKey
+}
+
+func PutWakeSettings[A any](fault *WakeFault, asks map[string]*A, answer func(*A) *agentdelivery.DecisionAnswerReceipt, persist func() error) error {
+	for _, ask := range asks {
+		if ask == nil || answer(ask) == nil {
+			continue
+		}
+		r := answer(ask)
+		if fault.Mode == "before-rpc" && r.Resume.Key != "" && r.Resume.Submitted && !r.Resume.Ready && fault.Cut.CompareAndSwap(false, true) {
+			fault.Key = r.Resume.Key
+			if err := persist(); err != nil {
+				return err
+			}
+			return errors.New("interrupted after persisting the wake and before sending it")
+		}
+		if r.Resume.Ready && (fault.Mode == "wake" || fault.Mode == "queue" && r.ProbePhase == proto.SessionDeliveryQueued) &&
+			fault.Cut.CompareAndSwap(false, true) {
+			return errors.New("interrupted before saving the resume or queue receipt")
+		}
+	}
+	return persist()
+}

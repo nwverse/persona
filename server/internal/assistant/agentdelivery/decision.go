@@ -35,6 +35,7 @@ type decisionAnswerReceipt struct {
 	ProbeID               string                     `json:"probe_id,omitempty"`
 	ProbePhase            proto.SessionDeliveryState `json:"probe_phase,omitempty"`
 	BindingPending        bool                       `json:"binding_pending,omitempty"`
+	ProbeLinkedAt         time.Time                  `json:"probe_linked_at,omitzero"`
 	Resume                decisionResume             `json:"resume,omitzero"`
 	GuardedRetry          bool                       `json:"guarded_retry,omitempty"`
 	DecisionAskedAt       time.Time                  `json:"decision_asked_at,omitzero"`
@@ -102,22 +103,8 @@ func (r *decisionAnswerReceipt) WithHandbackProbe(ctx context.Context, persist f
 	return context.WithValue(ctx, probeKey{}, decisionProbe{receipt: r, persist: persist, retry: r.ProbeID != "", handbackReason: handbackReason})
 }
 
-func PrepareDecisionRecipient(ctx context.Context, row proto.Session, msgID string,
-	list func(context.Context, string) []proto.Session) error {
-	entity := DecisionEntity(row)
-	if p, ok := ctx.Value(probeKey{}).(decisionProbe); ok {
-		if p.receipt.BindingPending && entity != "" {
-			if list == nil {
-				return ErrDecisionResumePending
-			}
-			if _, found := OriginalDecisionSession(list(ctx, row.MachineID), row.MachineID, row.SessionID, entity); !found {
-				return ErrDecisionResumePending
-			}
-		} else if p.receipt.Resume.Required && !p.receipt.BindingPending {
-			entity = p.receipt.recipientEntity() // the already-verified wake is routed under its original address
-		}
-	}
-	return prepareDecisionProbe(ctx, row.MachineID, row.SessionID, msgID, wireids.SessionID(entity), false)
+func PrepareDecisionRecipient(ctx context.Context, row proto.Session, msgID string) error {
+	return prepareDecisionProbe(ctx, row.MachineID, row.SessionID, msgID, wireids.SessionID(DecisionEntity(row)), false)
 }
 
 func prepareDecisionProbe(ctx context.Context, machine, session, msgID string, entity wireids.SessionID, resume bool) error {
@@ -129,27 +116,35 @@ func prepareDecisionProbe(ctx context.Context, machine, session, msgID string, e
 		return errors.New("decision relay is missing its target or message ID")
 	}
 	r := p.receipt
+	link, _ := ctx.Value(decisionLinkKey{}).(decisionLink)
+	agy := IsAGYDecisionAddress(session)
+	if p.retry && r.Resume.Required && !agy && !resume {
+		entity = wireids.SessionID(r.recipientEntity())
+	}
+	ready := entity != "" && (!agy || link.confirms(ctx, machine, session, string(entity)))
 	if p.retry {
 		if r.HandbackPending() || r.phase() == proto.SessionDeliveryDelivered || r.phase() == proto.SessionDeliveryQueued ||
 			machine != r.ProbeMachine || session != r.ProbeSession || msgID != r.ProbeID ||
-			resume && !r.Resume.Required || !r.BindingPending && string(entity) != r.recipientEntity() {
+			resume && !r.Resume.Required {
 			return errors.New("decision relay target changed")
+		}
+		if !r.checkLink(ctx) || !ready || string(entity) != r.originalEntity() {
+			return ErrDecisionResumePending
 		}
 		if !r.BindingPending {
 			return nil
 		}
-		if entity == "" {
-			return ErrDecisionResumePending
-		}
+		// An unresolved address may be confirmed only by the same entity
+		// observed before the first submission and in the same link generation.
 		bound := *r
-		bound.Resume.Entity, bound.BindingPending = entity, false
+		bound.BindingPending = false
 		return p.commit(bound)
 	}
 	intent := *r
 	intent.ProbeMachine, intent.ProbeSession, intent.ProbeID = machine, session, msgID
 	intent.Resume.Required, intent.Resume.Entity = resume, entity
 	intent.ProbePhase, intent.NeedsReconcile = proto.SessionDeliveryPrepared, true
-	intent.BindingPending = entity == ""
+	intent.BindingPending, intent.ProbeLinkedAt = !ready, link.linkedAt
 	var prior *decisionAnswerReceipt
 	if r.Delivery != Verifying { // a card already committed the answer and its pending receipt together
 		prior = r
@@ -158,7 +153,7 @@ func prepareDecisionProbe(ctx context.Context, machine, session, msgID string, e
 		return err
 	}
 	*r = intent
-	if intent.BindingPending {
+	if !ready {
 		return ErrDecisionResumePending
 	}
 	return nil
@@ -321,7 +316,7 @@ func (r *decisionAnswerReceipt) SameAttempt(prev *DecisionAnswerReceipt) bool {
 	if !r.DecisionAskedAt.Equal(prev.DecisionAskedAt) || r.GuardedRetry != prev.GuardedRetry || r.HandbackReason != prev.HandbackReason || r.Resume != prev.Resume ||
 		r.Choice != prev.Choice || r.Delivery != prev.Delivery || r.DecisionBlock != prev.DecisionBlock ||
 		r.PipelineResumePending != prev.PipelineResumePending || r.ProbeID != prev.ProbeID || r.ProbePhase != prev.ProbePhase ||
-		r.ProbeMachine != prev.ProbeMachine || r.ProbeSession != prev.ProbeSession || r.BindingPending != prev.BindingPending || !r.UpdatedAt.Equal(prev.UpdatedAt) {
+		r.ProbeMachine != prev.ProbeMachine || r.ProbeSession != prev.ProbeSession || r.BindingPending != prev.BindingPending || !r.ProbeLinkedAt.Equal(prev.ProbeLinkedAt) || !r.UpdatedAt.Equal(prev.UpdatedAt) {
 		return false
 	}
 	if prev.Observed != nil || r.Observed != nil {
@@ -345,7 +340,7 @@ func (r *decisionAnswerReceipt) CanFinish(next *decisionAnswerReceipt) bool {
 	}
 	return r.Delivery == Verifying && next != nil && r.Observed != nil && next.Observed != nil && r.Observed.ID == next.Observed.ID &&
 		r.ProbePhase == next.ProbePhase && r.ProbeMachine == next.ProbeMachine && r.ProbeSession == next.ProbeSession && r.ProbeID == next.ProbeID &&
-		r.BindingPending == next.BindingPending && r.Resume.Entity == next.Resume.Entity
+		r.BindingPending == next.BindingPending && r.Resume.Entity == next.Resume.Entity && r.ProbeLinkedAt.Equal(next.ProbeLinkedAt)
 }
 
 // AnsweredAt preserves the original owner action even when its ledger entry
@@ -531,23 +526,17 @@ func (r *decisionAnswerReceipt) Confirm(persist func(previous, next *DecisionAns
 
 // OriginalTarget restricts a prepared retry to the worker still linked to the task.
 func (r decisionAnswerReceipt) OriginalTarget(agents []proto.Session) (proto.Session, bool) {
-	entity := r.recipientEntity()
-	if r.BindingPending && r.phase() == proto.SessionDeliveryPrepared {
-		if row, found := proto.UniqueSessionNamed(agents, r.ProbeMachine, r.ProbeSession); found {
-			entity = DecisionEntity(row)
-		}
-	}
-	return OriginalDecisionSession(agents, r.ProbeMachine, r.ProbeSession, entity)
+	return OriginalDecisionSession(agents, r.ProbeMachine, r.ProbeSession, r.originalEntity())
 }
 
 func (r decisionAnswerReceipt) RequiresRecipientCheck() bool {
-	return r.Resume.Required || r.Resume.Entity != "" || strings.HasPrefix(r.ProbeSession, "agy-")
+	return r.Resume.Required || r.Resume.Entity != "" || IsAGYDecisionAddress(r.ProbeSession)
 }
 
 // DecisionEntity returns the native conversation ID even when a pane is the
 // primary row. A pane with no unique native ID cannot be bound durably.
 func DecisionEntity(row proto.Session) string {
-	if !strings.HasPrefix(row.SessionID, "agy-") {
+	if !IsAGYDecisionAddress(row.SessionID) {
 		return row.SessionID
 	}
 	entity := ""
@@ -577,10 +566,10 @@ func OriginalDecisionSession(agents []proto.Session, machine, address, entity st
 func CheckDecisionRecipient(ctx context.Context, list func(context.Context, string) []proto.Session) error {
 	if p, ok := ctx.Value(probeKey{}).(decisionProbe); ok {
 		r := p.receipt
-		if r.BindingPending {
+		if r.BindingPending || !r.checkLink(ctx) {
 			return ErrDecisionResumePending
 		}
-		if r.recipientEntity() != r.ProbeSession || strings.HasPrefix(r.ProbeSession, "agy-") {
+		if r.recipientEntity() != r.ProbeSession || IsAGYDecisionAddress(r.ProbeSession) {
 			if _, found := r.OriginalTarget(list(ctx, r.ProbeMachine)); !found {
 				return ErrDecisionResumePending
 			}
@@ -649,7 +638,11 @@ func SendTaskMessageWithReceipt(ctx context.Context, machine, method string, par
 		// Have the node verify the same proof again at the write boundary.
 		wireMethod = proto.MethodSessionSendUnseen
 	}
+	prior := *p.receipt
 	if err := p.advance(proto.SessionDeliverySubmitted, nil); err != nil {
+		return err
+	}
+	if err := p.dispatchStillCurrent(ctx, prior); err != nil {
 		return err
 	}
 	if reply == nil {
