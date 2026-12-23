@@ -904,6 +904,7 @@ func (c *Component) HealthLines(ctx context.Context, machine string) string {
 type LauncherWithHealth struct {
 	assistantwire.ConfiguredLauncher
 	Health                *launcherHealthView `json:"health,omitempty"`
+	AuthStatus            string              `json:"auth_status,omitempty"`
 	DefaultPermissionMode string              `json:"default_permission_mode,omitempty"`
 }
 
@@ -939,6 +940,9 @@ func (c *Component) WithHealth(ctx context.Context, machine string, list []assis
 			}
 			if r.State == HealthOK || r.Unusable() { // not a failure too old to count
 				v.Health = &launcherHealthView{State: r.State, Kind: r.Kind, Error: r.Error, CheckedAt: r.CheckedAt}
+				if r.State == HealthNotLoggedIn {
+					v.AuthStatus = assistantwire.LauncherAuthNotLoggedIn
+				}
 				if reset, limited := r.LimitReset(); limited {
 					v.Health.ResetsAt = &reset
 				}
@@ -1018,12 +1022,16 @@ type UnhealthyLauncher struct {
 func UnhealthyUnavailable(lang i18n.Lang, where string, left []UnhealthyLauncher) []UnavailableLauncher {
 	out := make([]UnavailableLauncher, 0, len(left))
 	for _, l := range left {
+		notLoggedIn := l.Record.State == HealthNotLoggedIn || l.Record.Kind == ErrKindNotLoggedIn
 		reason := i18n.T(lang, UnhealthyReasonKey(l.Record.Kind), i18n.Args{"machine": where})
-		if line := textfmt.Clip(textfmt.OneLine(l.Record.Error), unhealthyLineMax); line != "" {
+		if line := textfmt.Clip(textfmt.OneLine(l.Record.Error), unhealthyLineMax); line != "" && !(notLoggedIn && strings.EqualFold(line, "not logged in")) {
 			reason = i18n.T(lang, "assistant-model_pick.unhealthy_with_error", i18n.Args{"reason": reason, "error": line})
 		}
 		v := UnavailableLauncher{Name: l.Name, DisplayName: l.DisplayName, Kind: "launcher",
 			Agent: cmp.Or(l.AgentType, l.Agent), Code: UnavailableUnhealthy, Reason: reason}
+		if notLoggedIn {
+			v.AuthStatus = assistantwire.LauncherAuthNotLoggedIn
+		}
 		if reset, limited := l.Record.LimitReset(); limited {
 			v.ResetsAt = &reset
 		}

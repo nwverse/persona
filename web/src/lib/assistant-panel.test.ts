@@ -908,4 +908,30 @@ describe("unavailable providers in assistantPillView", () => {
       model: "Grok 4",
     });
   });
+
+  it("marks not_logged_in launchers from unavailable or auth_status while keeping gateway channels selectable and existing session display intact", () => {
+    const catalog: AssistantLaunchers = {
+      launchers: [
+        { name: "gw_claude", display_name: "Gateway Claude", agent: "claude", source: "persona" },
+        { name: "codex", display_name: "Codex", agent: "codex", auth_status: "not_logged_in" },
+      ],
+      unavailable: [
+        { name: "claude", display_name: "Claude Code", kind: "launcher", agent: "claude", code: "launcher_unhealthy", auth_status: "not_logged_in", reason: "Not signed in on box" },
+      ],
+    };
+    const projection = assistantPanel({ provider: "claude", model: "claude-sonnet-4-6", source: "own" }, catalog, listOf);
+    const nativeClaude = projection.providers.find((p) => p.id === "claude")!;
+    const nativeCodex = projection.providers.find((p) => p.id === "codex")!;
+    const gateway = projection.providers.find((p) => p.id === "gw_claude")!;
+
+    expect(nativeClaude.notLoggedIn).toBe(true);
+    expect(nativeClaude.unavailable).toBe("Not signed in on box");
+    expect(nativeCodex.notLoggedIn).toBe(true);
+    expect(nativeCodex.unavailable).toBe(t("lib-launcher-health.not_logged_in"));
+    expect(gateway.notLoggedIn).toBeUndefined();
+    expect(gateway.unavailable).toBeUndefined();
+    // Existing session display/readback stays intact while recommended excludes unavailable providers.
+    expect(projection.state.current).toMatchObject({ provider: "claude", model: "claude-sonnet-4-6" });
+    expect(projection.state.recommended).toEqual([]);
+  });
 });
