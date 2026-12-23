@@ -64,9 +64,9 @@ func AccountLanguageMeta(lang i18n.Lang) (title, about, value string) {
 }
 
 // AccountLanguageGet reads the current Hub account-wide language for persona_settings.
-func AccountLanguageGet(read func(context.Context) (i18n.Lang, error)) func(context.Context) (string, error) {
+func AccountLanguageGet(read func(context.Context) (i18n.Lang, bool, error)) func(context.Context) (string, error) {
 	return func(ctx context.Context) (string, error) {
-		lang, err := read(ctx)
+		lang, _, err := read(ctx)
 		return string(lang), err
 	}
 }
@@ -74,7 +74,7 @@ func AccountLanguageGet(read func(context.Context) (i18n.Lang, error)) func(cont
 // AccountLanguageSet validates and prepares a phone-confirmed account-language change.
 func AccountLanguageSet(
 	userLang func() i18n.Lang,
-	read func(context.Context) (i18n.Lang, error),
+	read func(context.Context) (i18n.Lang, bool, error),
 	write func(context.Context, i18n.Lang) (bool, error),
 	onChanged func(),
 ) func(context.Context, json.RawMessage) (string, func(context.Context) (string, error), error) {
@@ -87,11 +87,11 @@ func AccountLanguageSet(
 		if !i18n.Valid(next) {
 			return "", nil, errors.New(`value must be "en", "zh-Hans", or "ja"`)
 		}
-		before, err := read(ctx)
+		before, configured, err := read(ctx)
 		if err != nil {
 			return "", nil, err
 		}
-		if before == next {
+		if configured && before == next {
 			return fmt.Sprintf("account.language is already %s: nothing changed.", next), nil, nil
 		}
 		l := userLang()
