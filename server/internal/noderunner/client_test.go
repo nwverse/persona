@@ -8,7 +8,7 @@ import (
 )
 
 // A client attaches again after a drop only when it sent no stop and the host wrote exactly its inputs, and to a host
-// that does not refuse a replaced controller only when it was away for controlWriteWait.
+// that does not refuse a replaced controller only when it was behind for controlWriteWait.
 func TestClientAttachesAgainOnlyWhenDropped(t *testing.T) {
 	for name, tc := range map[string]struct {
 		before func(c *Client)
@@ -51,11 +51,11 @@ func TestClientAttachesAgainOnlyWhenDropped(t *testing.T) {
 				}
 				return
 			}
-			for err := error(nil); err == nil; { // what came before the end is still read
-				_, err = c.Next()
+			for range 2 { // what came before the end is still read, and the end is final
+				waitEnded(t, ended(c), 5*time.Second)
 			}
-			if _, err := c.Next(); err == nil || c.conn != conn {
-				t.Fatalf("attached again (%v)", err)
+			if c.conn != conn {
+				t.Fatal("attached again")
 			}
 		})
 	}

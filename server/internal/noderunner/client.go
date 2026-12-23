@@ -20,7 +20,7 @@ import (
 // Client serializes writes. The owner reads Events and persists its last applied
 // sequence, then uses that cursor when dialing a replacement control connection.
 type Client struct {
-	conn   net.Conn // guarded by connMu: reattach replaces it
+	conn   *controlConn // guarded by connMu: reattach replaces it
 	scan   *bufio.Scanner
 	mu     sync.Mutex // one write at a time, and none while reattach replaces the connection
 	connMu sync.Mutex
@@ -32,7 +32,6 @@ type Client struct {
 	id     string                // this client's Handshake.Controller
 	last   uint64                // the last output Next returned
 	back   time.Time             // when Next last returned (at first, when the client attached)
-	slow   bool                  // Next was away for controlWriteWait since the client attached
 	inSeq  uint64                // guarded by mu: the input watermark the host must report
 	final  bool                  // guarded by mu: a stop or an unnumbered input was sent, so never attach again
 }
@@ -86,7 +85,8 @@ func connect(ctx context.Context, m runnerproto.Metadata) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	client := &Client{conn: c, scan: bufio.NewScanner(c)}
+	conn := &controlConn{Conn: c}
+	client := &Client{conn: conn, scan: bufio.NewScanner(conn)}
 	client.scan.Buffer(make([]byte, 4096), maxFrame)
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 	return client, nil
@@ -170,10 +170,11 @@ func (c *Client) Send(r runnerproto.Request) error {
 // runner, its child and its journal go on: Next then attaches again and goes on after the last output it returned. It
 // fails when that is not possible (reattach), so a caller may take an error for the end of the runner.
 func (c *Client) Next() (runnerproto.Event, error) {
-	c.slow = c.slow || time.Since(c.back) >= controlWriteWait
+	away := time.Since(c.back)
+	c.conn.away += away
+	c.conn.pause += away
 	e, err := c.read()
 	if err != nil && c.reattach() {
-		c.slow = false
 		e, err = c.read()
 	}
 	c.back = time.Now()
@@ -190,15 +191,15 @@ func (c *Client) Next() (runnerproto.Event, error) {
 
 // reattach replaces a control connection the host dropped with a new one to the same runner. Its failure is final. It
 // does not dial after Close or a stop. When another controller took this one's place the host refuses it. A host that
-// does not (Event.Reattach) is dialed only when this client did not read for controlWriteWait: one that was reading was
-// not dropped for it but replaced. False too when the runner is gone, or when the host did not write exactly the
+// does not (Event.Reattach) is dialed only when this client was behind for controlWriteWait (controlConn): one that kept
+// up was not dropped for it but replaced. False too when the runner is gone, or when the host did not write exactly the
 // inputs sent here: one may have been lost.
 func (c *Client) reattach() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	m := c.runner
 	c.runner = nil
-	if m == nil || !c.slow && !c.ready.Reattach || c.final || c.isClosed() {
+	if m == nil || c.conn.away < controlWriteWait && !c.ready.Reattach || c.final || c.isClosed() {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -235,6 +236,28 @@ func (c *Client) isClosed() bool {
 	c.connMu.Lock()
 	defer c.connMu.Unlock()
 	return c.closed
+}
+
+// controlConn is a control connection that knows how long its client was behind: away from Next while the host may have
+// been waiting for room to write. A Read that leaves space in its buffer emptied the socket, and when more comes after
+// that the host was still writing, so it had not dropped the client by then: only the time since counts. Its fields
+// belong to Next.
+type controlConn struct {
+	net.Conn
+	away    time.Duration // how long the client was behind
+	pause   time.Duration // the part of away since the last Read
+	emptied bool          // the last Read emptied the socket
+}
+
+func (c *controlConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 {
+		if c.emptied {
+			c.away = c.pause
+		}
+		c.pause, c.emptied = 0, n < len(b)
+	}
+	return n, err
 }
 
 func (c *Client) read() (runnerproto.Event, error) {

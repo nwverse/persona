@@ -33,6 +33,30 @@ func waitDropped(t *testing.T, c *Client) {
 	}
 }
 
+type dialer func(t *testing.T, m runnerproto.Metadata, last uint64) *Client
+
+// eachHost runs f against a host that refuses a replaced controller and against one from before Handshake.Reattach.
+func eachHost(t *testing.T, f func(t *testing.T, dial dialer)) {
+	t.Run("host", func(t *testing.T) { f(t, dial) })
+	t.Run("old host", func(t *testing.T) { f(t, dialOld) })
+}
+
+// dialOld is dial to a host from before Handshake.Reattach, which attaches any controller and does not say otherwise:
+// here all of them have one name.
+func dialOld(t *testing.T, m runnerproto.Metadata, last uint64) *Client {
+	t.Helper()
+	hs := m.Handshake(last)
+	hs.Controller = "any"
+	c, err := dialHandshake(context.Background(), m, hs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	c.runner, c.id, c.last, c.inSeq, c.back = &m, hs.Controller, last, c.ready.InSeq, time.Now()
+	c.ready.Reattach = false
+	return c
+}
+
 // holds fails unless c keeps the runner for d: its heartbeats are answered on the connection it has.
 func holds(t *testing.T, c *Client, d time.Duration) {
 	t.Helper()
@@ -165,40 +189,60 @@ func isTimeout(err error) bool {
 
 // A handover closes the old controller while it reads and attaches a new one at once, which keeps the runner.
 func TestHandoverKeepsTheNewController(t *testing.T) {
-	m, _, _ := startHost(t, 0)
-	for range 40 {
-		old := dial(t, m, 0)
-		done := ended(old)
-		old.Close()
-		c := dial(t, m, 0)
-		holds(t, c, 20*time.Millisecond)
-		waitEnded(t, done, time.Second)
-		c.Close()
-	}
+	eachHost(t, func(t *testing.T, dial dialer) {
+		m, _, _ := startHost(t, 0)
+		for range 40 {
+			old := dial(t, m, 0)
+			done := ended(old)
+			old.Close()
+			c := dial(t, m, 0)
+			holds(t, c, 20*time.Millisecond)
+			waitEnded(t, done, time.Second)
+			c.Close()
+		}
+	})
 }
 
 // The same with an old controller that the host dropped and that attaches again just then.
 func TestHandoverOfADroppedController(t *testing.T) {
-	m, _, _ := startHost(t, 0)
-	old := dial(t, m, 0)
-	burst(t, old, 1, 3000)
-	waitDropped(t, old)
-	done := ended(old)
-	time.Sleep(time.Duration(time.Now().UnixNano()%3000) * time.Microsecond)
-	old.Close()
-	c := dial(t, m, 0)
-	holds(t, c, 300*time.Millisecond)
-	waitEnded(t, done, time.Second)
+	eachHost(t, func(t *testing.T, dial dialer) {
+		m, _, _ := startHost(t, 0)
+		old := dial(t, m, 0)
+		burst(t, old, 1, 3000)
+		waitDropped(t, old)
+		done := ended(old)
+		time.Sleep(time.Duration(time.Now().UnixNano()%3000) * time.Microsecond)
+		old.Close()
+		c := dial(t, m, 0)
+		holds(t, c, 300*time.Millisecond)
+		waitEnded(t, done, time.Second)
+	})
 }
 
 // Of two live controllers the last to attach keeps the runner; the other ends and does not come back.
 func TestTwoControllersDoNotReplaceEachOther(t *testing.T) {
-	m, _, _ := startHost(t, 0)
-	first := dial(t, m, 0)
-	done := ended(first)
-	second := dial(t, m, 0)
-	holds(t, second, 300*time.Millisecond)
-	waitEnded(t, done, time.Second)
+	eachHost(t, func(t *testing.T, dial dialer) {
+		m, _, _ := startHost(t, 0)
+		first := dial(t, m, 0)
+		done := ended(first)
+		second := dial(t, m, 0)
+		holds(t, second, 300*time.Millisecond)
+		waitEnded(t, done, time.Second)
+	})
+}
+
+// A stall that did not cost the first its connection is over once it caught up: it does not take the runner back later.
+func TestControllerReplacedAfterAStall(t *testing.T) {
+	eachHost(t, func(t *testing.T, dial dialer) {
+		m, _, _ := startHost(t, 0)
+		first := dial(t, m, 0)
+		first.back = time.Now().Add(-2 * controlWriteWait) // it was away, and the host had nothing to write
+		holds(t, first, 50*time.Millisecond)
+		done := ended(first)
+		second := dial(t, m, 0)
+		holds(t, second, 300*time.Millisecond)
+		waitEnded(t, done, time.Second)
+	})
 }
 
 // So it does when the first was not reading, was dropped for it, and only finds out after the second attached.
@@ -229,40 +273,44 @@ func readBurst(t *testing.T, c *Client, from, to int) {
 
 // One that reads all the time, but too slowly for the host to get rid of its output, is dropped and comes back too.
 func TestSlowControllerComesBack(t *testing.T) {
-	m, _, _ := startHost(t, 0)
-	c := dial(t, m, 0)
-	const lines = 3000
-	burst(t, c, 1, lines)
-	i := 1
-	for ; !dropped(c) && i < 30; i++ {
-		readBurst(t, c, i, i)
-		time.Sleep(time.Second)
-	}
-	if !dropped(c) {
-		t.Fatal("the host did not drop the client")
-	}
-	readBurst(t, c, i, lines)
+	eachHost(t, func(t *testing.T, dial dialer) {
+		m, _, _ := startHost(t, 0)
+		c := dial(t, m, 0)
+		const lines = 3000
+		burst(t, c, 1, lines)
+		i := 1
+		for ; !dropped(c) && i < 30; i++ {
+			readBurst(t, c, i, i)
+			time.Sleep(time.Second)
+		}
+		if !dropped(c) {
+			t.Fatal("the host did not drop the client")
+		}
+		readBurst(t, c, i, lines)
+	})
 }
 
 // A controller the host dropped because it did not read goes on after the last output it returned, without a gap or a
 // repeat, and its next input reaches the child once.
 func TestDroppedControllerComesBack(t *testing.T) {
-	m, done, _ := startHost(t, 0)
-	c := dial(t, m, 0)
-	const lines = 3000
-	burst(t, c, 1, lines)
-	waitDropped(t, c)
-	readBurst(t, c, 1, lines)
-	send(t, c, runnerproto.Request{Type: runnerproto.RequestInput, Seq: 2, Data: []byte("after\n")})
-	if e := next(t, c); e.Seq != lines+1 || string(e.Data) != "after" {
-		t.Fatalf("output after the input: %+v", e)
-	}
-	send(t, c, runnerproto.Request{Type: runnerproto.RequestInput, Seq: 3, Data: []byte("quit\n")})
-	if e := next(t, c); e.Type != runnerproto.EventExit {
-		t.Fatalf("exit: %+v", e)
-	}
-	waitExit(t, done)
-	if e, err := c.Next(); err == nil {
-		t.Fatalf("after the end: %+v", e)
-	}
+	eachHost(t, func(t *testing.T, dial dialer) {
+		m, done, _ := startHost(t, 0)
+		c := dial(t, m, 0)
+		const lines = 3000
+		burst(t, c, 1, lines)
+		waitDropped(t, c)
+		readBurst(t, c, 1, lines)
+		send(t, c, runnerproto.Request{Type: runnerproto.RequestInput, Seq: 2, Data: []byte("after\n")})
+		if e := next(t, c); e.Seq != lines+1 || string(e.Data) != "after" {
+			t.Fatalf("output after the input: %+v", e)
+		}
+		send(t, c, runnerproto.Request{Type: runnerproto.RequestInput, Seq: 3, Data: []byte("quit\n")})
+		if e := next(t, c); e.Type != runnerproto.EventExit {
+			t.Fatalf("exit: %+v", e)
+		}
+		waitExit(t, done)
+		if e, err := c.Next(); err == nil {
+			t.Fatalf("after the end: %+v", e)
+		}
+	})
 }
