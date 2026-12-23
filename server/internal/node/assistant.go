@@ -1661,7 +1661,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if err := preDeliveryErr(); err != nil {
 			return "", err
 		}
-		runningSubagent := p.agent == "claude" && p.alive() && n.hasRunningSubagent(id)
+		runningSubagent, editHeldElsewhere := p.agent == "claude" && p.alive() && n.hasRunningSubagent(id), keepSettings && n.conversationEditBlocked(id, nil)
 		p.mu.Lock()
 		var turnRunning, pendingAsks bool
 		if p.cx != nil {
@@ -1705,11 +1705,11 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			// may have gone quiet by now. A round kept for another reason (no anchor) needs every tool like any message.
 			active = p.workingLocked() || runningSubagent || joins
 		}
-		if roleChanged && p.cx != nil && !p.busy && !p.compacting && !p.manual && !turnRunning && !pendingAsks && !slices.ContainsFunc(p.written, p.holdsLocked) && !(otherTools && joins) && len(p.tasks) > 0 {
-			// Codex background terminals never wake the conversation on completion, and the session is already reported
-			// idle once its turn ends. Refusing a supervision role change while a background terminal lingers leaves
-			// the conversation permanently deadlocked (HTTP 409) with no Stop action and no way to send a turn to end it.
-			active = false
+		if roleChanged && p.cx != nil && !p.busy && !p.compacting && !p.manual && !turnRunning && !pendingAsks && !slices.ContainsFunc(p.written, p.holdsLocked) && !(otherTools && joins) {
+			// Codex background terminals never wake the conversation, which is reported idle once its turn ends: refusing a role
+			// change for them, or for settings kept (#38984) only for them (stale before the refresh above too), deadlocks it for
+			// good (HTTP 409, no Stop). It restarts and cleans the terminals left, a long one the user left running too.
+			active, keepSettings = active && len(p.tasks) == 0, keepSettings && (editHeldElsewhere || p.releaseCompaction || len(p.controls) > 0)
 		}
 		active = active || keepSettings && (executionChanged || p.needsRestartForLocked(want)) || mcpSchemaStale && (p.workingLocked() || p.releaseCompaction) || roleChanged && (pendingAsks || turnRunning)
 		cleanCodexTasks := p.cx != nil && len(p.tasks) > 0
