@@ -1,7 +1,7 @@
 // Paths in messages as links (docs/web/web.md "File paths in messages"): images open full screen, HTML reports in a tab,
 // and other paths in the file panel at their line. Plain text (a user's message) through PathText; Markdown (an answer) through
 // rehypePathLinks, which also links a code span that is a whole path (`src/a.ts:12`).
-import { Children, cloneElement, isValidElement, memo, useMemo, useState, type ReactElement, type ReactNode } from "react";
+import { Children, cloneElement, isValidElement, memo, useContext, useMemo, useState, type ReactElement, type ReactNode } from "react";
 import { fileDownloadURL } from "../lib/api";
 import { BASE } from "../lib/base";
 import { isImagePath, resolveRef, windowsFilePath } from "../lib/files";
@@ -9,6 +9,7 @@ import { htmlFileViewPath, isHtmlFilePath, machinePath } from "../lib/machine-ro
 import { openPanel, useReadOnlyFile, type Panel } from "../lib/panel";
 import { decodeURIComponentSafe } from "../lib/uri";
 import { fileOpenRoutePath } from "../lib/url-sign-reads";
+import { ReplyStreaming } from "./ReplyBlocks";
 import { useReviewSourceContext } from "./review-source-context";
 import { PATH_LINE_END, findPathRefs, splitAtRefs, uniquePaths, type PathRef } from "../lib/path-refs";
 import { pathStat, usePathLinks } from "../lib/path-presence";
@@ -62,11 +63,14 @@ export function pathHref(mid: string, cwd: string | undefined, path: string, lin
 /** What a file link shows before and as its label, the same for every kind of file (MachinePathLink here, and Markdown.tsx's
  *  MarkdownReviewLink): the file's glyph, once the computer says the file is there. `path` is the link's address.
  *  A path found in the text was asked about before it became a link (`detected`). A written link asks for itself: its
- *  address is percent-encoded and may hold spaces, so what the text's own paths were asked as need not match it (#39882). */
+ *  address is percent-encoded and may hold spaces, so what the text's own paths were asked as need not match it (#39882).
+ *  It does not ask while the reply is being written, when the address may be half there, nor about a network share, which
+ *  only a click opens. */
 export function useFileLabel({ mid, cwd, path, detected, children }: { mid: string; cwd?: string; path: string; detected?: boolean; children: ReactNode }) {
   const written = path.split(/[?#]/, 1)[0].replace(PATH_LINE_END, "");
   const asked = detected ? path : windowsFilePath(written) || decodeURIComponentSafe(written);
-  usePathLinks(detected ? undefined : mid, cwd, [asked]);
+  const streaming = useContext(ReplyStreaming);
+  usePathLinks(detected || streaming || asked.startsWith("\\\\") ? undefined : mid, cwd, [asked]);
   const kind = pathStat(mid, cwd ?? "", asked)?.kind;
   const marked = detected || kind === "file" || kind === "dir";
   return {
