@@ -56,6 +56,17 @@ func PushGradingSet(
 	}
 }
 
+// AccountLanguageSetting builds the meta, get, and set closures for account.language in one call.
+func AccountLanguageSetting(
+	userLang func() i18n.Lang,
+	read func(context.Context) (i18n.Lang, bool, error),
+	write func(context.Context, i18n.Lang) (bool, error),
+	onChanged func(),
+) (title, about, value string, get func(context.Context) (string, error), set func(context.Context, json.RawMessage) (string, func(context.Context) (string, error), error)) {
+	title, about, value = AccountLanguageMeta(userLang())
+	return title, about, value, AccountLanguageGet(read), AccountLanguageSet(userLang, read, write, onChanged)
+}
+
 // AccountLanguageMeta returns the title, about prose, and value hint for account.language.
 func AccountLanguageMeta(lang i18n.Lang) (title, about, value string) {
 	return i18n.T(lang, "hub-self_settings.title_account_language"),
