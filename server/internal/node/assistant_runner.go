@@ -132,22 +132,6 @@ func (r *runnerProcess) start(ctx context.Context, child runnerproto.Child) erro
 	return nil
 }
 
-// reattach dials the runner again after its control connection was lost, with its output from after last. The runner
-// drops a controller that does not read for 5 seconds, which a node whose hub is gone does for up to the resume
-// window; its CLI and journal go on. False when the runner is gone or stopping, or when an input may have been lost.
-func (r *runnerProcess) reattach(last uint64) bool {
-	if r.conv == "" || r.childFinished() || r.retiring.Load() {
-		return false
-	}
-	r.inputMu.Lock() // no input is numbered between the runner's watermark and the comparison
-	defer r.inputMu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	written, err := r.client.Reattach(ctx, r.meta, last)
-	// retiring again: a stop sent meanwhile went to the connection that was lost.
-	return err == nil && written == runnerInputs.Written(sessionhost.ConvID(r.conv)) && !r.retiring.Load()
-}
-
 // attach makes c the runner's control connection and reads its events, the first one after cursor base.
 func (r *runnerProcess) attach(c *noderunner.Client, meta runnerproto.Metadata, base uint64) {
 	r.client = c
@@ -203,20 +187,11 @@ func (r *runnerProcess) attach(c *noderunner.Client, meta runnerproto.Metadata, 
 				}
 			}
 		}()
-		last, reattached := base, false // the last output handed over; no event since the last reattach
 		for {
 			event, err := c.Next()
 			if r.handedOff.Load() {
 				return
 			}
-			if err != nil && !reattached && r.reattach(last) {
-				reattached = true
-				continue
-			}
-			if r.handedOff.Load() {
-				return
-			}
-			reattached = false
 			if err != nil {
 				r.mu.Lock()
 				if !r.childFinished() {
@@ -254,7 +229,6 @@ func (r *runnerProcess) attach(c *noderunner.Client, meta runnerproto.Metadata, 
 					}
 					return
 				}
-				last = event.Seq
 			case runnerproto.EventExit:
 				r.mu.Lock()
 				r.exitCode = event.ExitCode

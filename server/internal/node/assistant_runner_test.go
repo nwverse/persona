@@ -24,7 +24,6 @@ import (
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/sessionhost"
 )
 
 // Every Claude conversation runs in a detached runner (the local switch and direct spawn path are gone):
@@ -96,60 +95,6 @@ func TestAssistantRunnerHostingAndResume(t *testing.T) {
 	}
 	if strings.Contains(f.log.String(), "fixture runner stderr error") {
 		t.Fatal("runner stderr leaked into node log")
-	}
-}
-
-// A lost control connection does not end a conversation whose runner still runs: the node dials it again, and its
-// output goes on without a gap or a repeat. It ends as before when an input may have been lost with the connection.
-func TestAssistantRunnerReattachesALostControlConnection(t *testing.T) {
-	f := cliTestBash(t)
-	dir, err := os.MkdirTemp("", "pr4-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
-	f.n.dir = dir
-	writeNodeClaudeSettings(t, f.n.dir, f.n.bin)
-	p, err := f.n.spawnClaude(newUUID(), t.TempDir(), "claude", false, false, cliExec())
-	if err != nil {
-		t.Fatal(err)
-	}
-	turns := func() int {
-		f.fh.mu.Lock()
-		defer f.fh.mu.Unlock()
-		return strings.Count(strings.Join(f.fh.deltas, "\n"), "hello")
-	}
-	// drop makes the runner close the node's control connection: it keeps one controller, the last to attach.
-	drop := func() {
-		c, err := noderunner.Dial(context.Background(), p.runner.meta, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { c.Close() })
-	}
-	send := func() error {
-		_, err := p.stdin.Write([]byte("{\"type\":\"user\"}\n"))
-		return err
-	}
-	if err := send(); err != nil {
-		t.Fatal(err)
-	}
-	cliWait(t, "the first turn", func() bool { return turns() > 0 })
-	once := turns()
-	drop()
-	cliWait(t, "an input after the connection was lost", func() bool { return send() == nil })
-	cliWait(t, "the second turn", func() bool { return turns() >= 2*once })
-	if got := turns(); got != 2*once || !p.alive() {
-		t.Fatalf("deltas = %d, want %d; alive = %v", got, 2*once, p.alive())
-	}
-
-	conv := sessionhost.ConvID(p.runner.conv)
-	runnerInputs.Restore(conv, runnerInputs.Written(conv)+1) // an input the runner never got
-	drop()
-	select {
-	case <-p.exited:
-	case <-time.After(15 * time.Second):
-		t.Fatal("kept a conversation that lost an input")
 	}
 }
 
