@@ -20,12 +20,14 @@ func TestManifestIsReadOnlyAndDeclaresOnlyTheHomePage(t *testing.T) {
 		t.Fatalf("identity fields: %+v", source)
 	}
 	permissions, _ := source["permissions"].(map[string]any)
-	if len(permissions) != 0 {
-		t.Fatalf("package root requests permissions: %+v", permissions)
+	storage, _ := permissions["storage"].(map[string]any)
+	records, _ := storage["records"].([]any)
+	if len(permissions) != 1 || len(records) != 3 || records[0] != "entries" || records[1] != "operations" || records[2] != "state" {
+		t.Fatalf("package root record grants = %+v, want entries/operations/state only", permissions)
 	}
 	contributes, _ := source["contributes"].(map[string]any)
-	if len(contributes) != 1 {
-		t.Fatalf("contributions = %+v, want only ui.home", contributes)
+	if len(contributes) != 2 {
+		t.Fatalf("contributions = %+v, want ui.home and scoped shortcuts", contributes)
 	}
 	ui, _ := contributes["ui"].([]any)
 	if len(ui) != 1 {
@@ -35,7 +37,11 @@ func TestManifestIsReadOnlyAndDeclaresOnlyTheHomePage(t *testing.T) {
 	if page["id"] != homeUI || page["placement"] != "nav_page" {
 		t.Fatalf("home contribution = %+v", page)
 	}
-	for _, point := range []string{"mcp_tools", "shortcuts", "schedules", "tools", "device_relay", "app_endpoints"} {
+	shortcuts, _ := contributes["shortcuts"].([]any)
+	if len(shortcuts) != 7 {
+		t.Fatalf("shortcut contributions = %+v", shortcuts)
+	}
+	for _, point := range []string{"mcp_tools", "schedules", "tools", "device_relay", "app_endpoints"} {
 		if _, exists := contributes[point]; exists {
 			t.Fatalf("package root declares executable contribution %q", point)
 		}
@@ -131,8 +137,8 @@ func TestDisableAndUninstallStopWithoutPackageState(t *testing.T) {
 	})
 
 	// The hub closes stdin when it disables or stops an extension. Uninstall
-	// then removes the package; this root requested no storage, so neither
-	// transition may leave files behind.
+	// then removes the package; this test never enables record capabilities or
+	// performs a write, so neither transition may leave local files behind.
 	if err := run.ToProgram.Close(); err != nil {
 		t.Fatalf("close stdin: %v", err)
 	}
