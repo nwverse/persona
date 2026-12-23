@@ -118,6 +118,7 @@
   "sandbox_os": "Sandboxes are not available on this system ({os})",
   "sandbox_probe_dir": "Cannot create the sandbox probe’s temporary directory: {err}",
   "sandbox_mount": "bwrap cannot set up the sandbox mounts: {err}",
+  "sandbox_scope": "systemd-run could not finish the resource limit check: {err}",
   "git_timeout": "Timed out",
   "market_warning": "The extension market has a warning",
   "sandbox_checking": "The sandbox check is still running",

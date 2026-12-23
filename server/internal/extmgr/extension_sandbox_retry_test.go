@@ -5,12 +5,17 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/denohost"
 	"github.com/nwverse/persona/server/internal/extension/host"
@@ -39,9 +44,14 @@ func useSandboxProbe(t *testing.T, probe func() sandbox.Support) {
 // installBoxed installs the boxed package from its directory with the sandbox's default on.
 func installBoxed(t *testing.T, h *Manager) http.Handler {
 	t.Helper()
+	return installBoxedFrom(t, h, boxedPackage(t))
+}
+
+func installBoxedFrom(t *testing.T, h *Manager, dir string) http.Handler {
+	t.Helper()
 	h.extensions.sandboxes.noDefault = false
 	mux := h.routes()
-	code, pv := call(t, mux, "POST", "/api/v1/extensions/-/preview", h.cfg.Token, `{"source": "dir:`+boxedPackage(t)+`"}`)
+	code, pv := call(t, mux, "POST", "/api/v1/extensions/-/preview", h.cfg.Token, `{"source": "dir:`+dir+`"}`)
 	if code != 200 {
 		t.Fatalf("preview: %d %v", code, pv)
 	}
@@ -105,6 +115,142 @@ func TestSandboxedExtensionStartsAfterCutShortProbe(t *testing.T) {
 		defer th.mu.Unlock()
 		return len(th.reports) > 0 && slices.ContainsFunc(th.reports[len(th.reports)-1].APIs, func(a extwire.APIPrefix) bool { return a.Prefix == "boxedx" })
 	})
+}
+
+// The clients are told once the pages of an extension that waited are there: the places they read meanwhile lack them.
+func TestSandboxRetryTellsClientsOfPages(t *testing.T) {
+	sup, real := workingSandbox()
+	var works atomic.Bool
+	useSandboxProbe(t, func() sandbox.Support {
+		if works.Load() {
+			return sup
+		}
+		return killedProbe
+	})
+	dir := boxedPackage(t)
+	file := filepath.Join(dir, extension.ManifestFile)
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = []byte(strings.Replace(string(raw), `"contributes": {`, `"contributes": {"ui": [{"id": "home", "title": "Boxed Home", "placement": "nav_page"}], `, 1))
+	if err := os.WriteFile(file, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h, _ := extensionTestHub(t)
+	mux := installBoxedFrom(t, h, dir)
+	places := func() int {
+		code, d := call(t, mux, "GET", "/api/v1/extensions/-/ui", h.cfg.Token, "")
+		ui, ok := d["ui"].([]any)
+		if code != 200 || !ok {
+			t.Fatalf("places: %d %v", code, d)
+		}
+		return len(ui)
+	}
+	told := func() int { return len(hubOf(h).broadcastsOf(string(assistantwire.AssistantPagesChanged))) }
+	before := told()
+	if n := places(); n != 0 {
+		t.Fatalf("%d places while it waits", n)
+	}
+	works.Store(true)
+	checkStarted(t, h, real)
+	waitLong(t, "the clients hearing of its pages", func() bool { return told() == before+1 })
+	if n := places(); n != 1 {
+		t.Fatalf("%d places once the clients were told", n)
+	}
+}
+
+// A restart, a sandbox switched off or an upgrade that comes as the retry ends keeps the runtime it started.
+func TestSandboxRetryLeavesNewerRuntime(t *testing.T) {
+	sup, _ := workingSandbox()
+	var works atomic.Bool
+	useSandboxProbe(t, func() sandbox.Support {
+		if works.Load() {
+			return sup
+		}
+		return killedProbe
+	})
+	h, _ := extensionTestHub(t)
+	installBoxed(t, h)
+	ps := h.extensions
+	works.Store(true)
+
+	// The retry's probe has answered and it waits for the lock another change holds, which has not replaced hp yet.
+	asked, ended := make(chan struct{}), make(chan struct{})
+	hp := &hubExtension{id: "boxed", status: host.StateStarting}
+	hp.sandboxRetry = func() bool { close(asked); return false }
+	unlock := ps.lockRuntime("boxed")
+	ps.mu.Lock()
+	ps.byID["boxed"] = hp
+	ps.mu.Unlock()
+	go func() { defer close(ended); ps.retrySandboxed(t.Context(), "boxed", hp) }()
+	select {
+	case <-asked:
+	case <-time.After(15 * time.Second):
+		unlock()
+		t.Fatal("the retry never probed")
+	}
+	waitLong(t, "the retry reaching the runtime lock", func() bool {
+		ps.mu.Lock()
+		defer ps.mu.Unlock()
+		return ps.runtimeLocks["boxed"].refs > 1
+	})
+	_, newer := ps.applyRuntime(t.Context(), "boxed", nil)
+	unlock()
+	<-ended
+	if newer == nil || newer.proc == nil || ps.get("boxed") != newer {
+		t.Fatalf("the retry replaced the runtime started meanwhile: %p, now %p", newer, ps.get("boxed"))
+	}
+}
+
+// Extensions waiting for the sandbox share one probe at a time, and none is tried again at once.
+func TestSandboxRetriesShareOneProbe(t *testing.T) {
+	for _, source := range []bool{false, true} {
+		t.Run(fmt.Sprintf("source %v", source), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls, running, most atomic.Int32
+				probe := func() {
+					calls.Add(1)
+					most.Store(max(most.Load(), running.Add(1)))
+					<-time.After(sandboxProbeWait / 2)
+					running.Add(-1)
+				}
+				useSandboxProbe(t, func() sandbox.Support { probe(); return killedProbe })
+				old := sourceResources
+				t.Cleanup(func() { sourceResources = old })
+				sourceResources = func(string) (bool, error) {
+					probe()
+					return false, sandbox.Transient(i18n.Err("extension-status.sandbox_unavailable"))
+				}
+				ps := &extensions{byID: map[string]*hubExtension{}}
+				_, retry := ps.sandboxSupportSoon()
+				if source {
+					calls.Store(0)
+					_, retry = ps.sourceSupportSoon()
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				var wg sync.WaitGroup
+				defer wg.Wait()
+				defer cancel()
+				for i := range 5 {
+					id := fmt.Sprintf("waiting-%d", i)
+					hp := &hubExtension{id: id, status: host.StateStarting, sandboxRetry: retry}
+					ps.mu.Lock()
+					ps.byID[id] = hp
+					ps.mu.Unlock()
+					wg.Go(func() { ps.retrySandboxed(ctx, id, hp) })
+				}
+				<-time.After(sandboxRetryFirst - time.Millisecond)
+				if n := calls.Load(); n != 1 {
+					t.Fatalf("%d probes before the first retry is due, want the first one alone", n)
+				}
+				<-time.After(sandboxRetryFirst)
+				if n := calls.Load(); n != 2 || most.Load() != 1 {
+					t.Fatalf("%d probes, %d at once; want one retry for all", n, most.Load())
+				}
+			})
+		})
+	}
 }
 
 // A retry that finds the machine has no sandbox ends there: stopped, with that reason.

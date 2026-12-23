@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -44,9 +45,10 @@ type probeRun[T any] struct {
 	out   T         // once done is closed
 }
 
-// soon is probe's answer, or false when it is not there within sandboxProbeWait of the probe's start; it goes on then.
-func (p *pendingProbe[T]) soon(probe func() T) (T, bool) {
+// start is the run under way, or a new one of probe.
+func (p *pendingProbe[T]) start(probe func() T) *probeRun[T] {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	run := p.run
 	if run == nil {
 		run = &probeRun[T]{done: make(chan struct{}), until: time.Now().Add(sandboxProbeWait)}
@@ -59,7 +61,19 @@ func (p *pendingProbe[T]) soon(probe func() T) (T, bool) {
 			close(run.done)
 		}()
 	}
-	p.mu.Unlock()
+	return run
+}
+
+// wait is probe's answer, however long it takes.
+func (p *pendingProbe[T]) wait(probe func() T) T {
+	run := p.start(probe)
+	<-run.done
+	return run.out
+}
+
+// soon is probe's answer, or false when it is not there within sandboxProbeWait of the probe's start; it goes on then.
+func (p *pendingProbe[T]) soon(probe func() T) (T, bool) {
+	run := p.start(probe)
 	late := time.NewTimer(time.Until(run.until))
 	defer late.Stop()
 	select {
@@ -81,7 +95,7 @@ func (ps *extensions) sandboxSupportSoon() (sup sandbox.Support, retry func() bo
 	if sup.Available() || !sup.Transient {
 		return sup, nil
 	}
-	return sup, func() bool { return probe().Transient }
+	return sup, func() bool { return ps.sandboxes.probe.wait(probe).Transient }
 }
 
 // sourceSupportSoon is sandboxSupportSoon for a source runtime.
@@ -98,13 +112,13 @@ func (ps *extensions) sourceSupportSoon() (sup sourceSupport, retry func() bool)
 	if !sandbox.IsTransient(sup.err) {
 		return sup, nil
 	}
-	return sup, func() bool { return sandbox.IsTransient(probe().err) }
+	return sup, func() bool { return sandbox.IsTransient(ps.sandboxes.source.wait(probe).err) }
 }
 
 // retrySandboxed starts extension id, left stopped as hp by a probe that was cut short or slow, once a probe settles:
 // a machine that turns out to have no sandbox leaves it stopped with that reason. It gives up when hp was replaced.
 func (ps *extensions) retrySandboxed(ctx context.Context, id string, hp *hubExtension) {
-	for wait := sandboxRetryFirst; hp.sandboxRetry(); wait = min(2*wait, sandboxRetryMost) {
+	for wait := sandboxRetryFirst; ; wait = min(2*wait, sandboxRetryMost) {
 		select {
 		case <-ctx.Done():
 			return
@@ -113,14 +127,22 @@ func (ps *extensions) retrySandboxed(ctx context.Context, id string, hp *hubExte
 		if ps.runtimeAt(id) != hp {
 			return
 		}
+		if !hp.sandboxRetry() {
+			break
+		}
 	}
-	if ctx.Err() != nil || ps.runtimeAt(id) != hp {
+	p, now := ps.applyOver(ctx, id, hp)
+	if now == nil {
 		return
 	}
-	ps.logf("extension %s: the sandbox check finished, starting it again", id)
-	ps.apply(ctx, id)
-	if ps.h != nil {
-		ps.h.sendReport() // the hub relays the API of a running extension only
+	ps.logf("extension %s: the sandbox check finished, it was started again", id)
+	if ps.h == nil {
+		return
+	}
+	ps.h.sendReport() // the hub relays the API of a running extension only
+	// The UI places read while it waited have none of its own: the clients read them again, as after a change.
+	if now.proc != nil && hasUIPlaces(p) {
+		ps.h.broadcast(assistantwire.ChangedEvent{Type: assistantwire.AssistantPagesChanged})
 	}
 }
 

@@ -3916,8 +3916,11 @@ is not evidence of isolation.
 
 A probe killed by its own deadline is not a refusal: on a loaded machine it kept every sandboxed extension stopped
 until someone restarted it. Keep "cut short" apart from "no", retry it, and never keep it for the process's life
-(`sync.Once`). The manager serves no route before every extension was applied, so a slow check in one extension's start
-holds every extension endpoint, also those that never run the check.
+(`sync.Once`). Nor keep a success of which one part was cut short: extensions then ran without their resource limits.
+Only the deadline, SIGKILL and SIGTERM are "cut short"; SIGSYS or a crash comes again on every try. A retry that waited
+must check that it is still current under the same lock it acts under. The manager serves no route before every
+extension was applied, so a slow check in one extension's start holds every extension endpoint, also those that never
+run the check.
 
 ## Shared runner mirrors
 

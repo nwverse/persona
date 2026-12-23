@@ -128,7 +128,7 @@ type Support struct {
 	SandboxExec bool
 	Why         string        // why there is no sandbox, when there is none
 	Reason      *StatusReason `json:"reason,omitempty"` // structured form of Persona-owned Why, when available
-	// Transient: the probe was cut short (its deadline, or a signal), so Why says nothing about the machine. Try again.
+	// Transient: the probe was cut short (cutShort), so Why says nothing about the machine. Try again.
 	Transient bool
 }
 
@@ -164,6 +164,9 @@ var (
 // (see Probe): LookPath is cheap, so it is tried on every call and recovers the moment bwrap is installed.
 const probeRetryInterval = 2 * time.Second
 
+// probeTime is how long the probe's sandbox checks may take together, and then its systemd-run (tests shorten it).
+var probeTime = 10 * time.Second
+
 // Probe finds out what this machine can do. A machine that can sandbox is probed once. A machine that cannot is
 // probed again at most every probeRetryInterval (a broken mount stays cached so list endpoints do not spawn bwrap over
 // and over), except that a missing bwrap is checked on every call: LookPath costs microseconds and one installed a
@@ -184,7 +187,7 @@ func Probe() Support {
 
 func probe() Support {
 	s := Support{OS: runtime.GOOS}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), probeTime)
 	defer cancel()
 	switch runtime.GOOS {
 	case "linux":
@@ -222,12 +225,20 @@ func probe() Support {
 			s.Why, s.Reason, s.Transient = reason.Error(), reason, transient
 			return s
 		}
-		s.Bwrap = path
 		if p, err := exec.LookPath("systemd-run"); err == nil {
-			if exec.CommandContext(ctx, p, "--user", "--scope", "--quiet", "--collect", "--", "true").Run() == nil {
-				s.Scope = true
+			// Its own time, or a slow bwrap would leave it none. Cut short, it says nothing about scopes: a success kept
+			// without one would run every extension without its memory and CPU limits until the manager restarts.
+			ctx, cancel := context.WithTimeout(context.Background(), probeTime)
+			defer cancel()
+			err := exec.CommandContext(ctx, p, "--user", "--scope", "--quiet", "--collect", "--", "true").Run()
+			if err != nil && cutShort(ctx, err) {
+				s.setReason("extension-status.sandbox_scope", i18n.Args{"err": err.Error()})
+				s.Transient = true
+				return s
 			}
+			s.Scope = err == nil
 		}
+		s.Bwrap = path
 	case "darwin":
 		if _, err := os.Stat("/usr/bin/sandbox-exec"); err != nil {
 			s.setReason("extension-status.sandbox_no_exec", nil)
@@ -269,8 +280,9 @@ func probeMounts(ctx context.Context, bwrap string) (*StatusReason, bool) {
 	return nil, false
 }
 
-// cutShort says whether a probe's command failed because ctx's deadline passed or a signal killed it, as happens on a
-// busy machine, rather than because the machine refused it.
+// cutShort says whether a probe's command failed because ctx's deadline passed or it was killed from outside (SIGKILL,
+// SIGTERM), as happens on a busy machine, rather than because the machine refused it. Any other signal is the program's
+// own end, such as a seccomp filter's SIGSYS or a crash, and comes again on every try.
 func cutShort(ctx context.Context, err error) bool {
 	if ctx.Err() != nil {
 		return true
@@ -280,7 +292,7 @@ func cutShort(ctx context.Context, err error) bool {
 		return false
 	}
 	st, ok := exit.Sys().(syscall.WaitStatus)
-	return ok && st.Signaled()
+	return ok && st.Signaled() && (st.Signal() == syscall.SIGKILL || st.Signal() == syscall.SIGTERM)
 }
 
 func firstLine(out []byte, err error) string {

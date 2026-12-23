@@ -15,15 +15,16 @@ import (
 
 // ProbeStrict tests real namespaces/mounts and independent memory/CPU delegation,
 // including cgroup v1. A working systemd bus or accepted unit properties is not proof.
-var strictProbes sync.Map // executable -> capability probe, kept once settled; starts verify their fresh scope again
+var strictProbes sync.Map // executable -> capability probe, a Transient one for probeRetryInterval; starts verify their fresh scope again
 
 type strictProbeResult struct {
-	mu      sync.Mutex
-	settled bool
-	err     error
+	mu  sync.Mutex
+	at  time.Time // when err was found; zero before the first probe
+	err error
 }
 
-// transientError is a strict probe that was cut short (Support.Transient): it is not kept, so the next one tries again.
+// transientError is a strict probe that was cut short (Support.Transient): it is kept only
+// for probeRetryInterval, as Probe keeps a failure.
 type transientError struct{ cause error }
 
 func (e *transientError) Error() string { return e.cause.Error() }
@@ -51,9 +52,9 @@ func ProbeStrict(self string) error {
 	result := value.(*strictProbeResult)
 	result.mu.Lock()
 	defer result.mu.Unlock()
-	if !result.settled {
+	if result.at.IsZero() || IsTransient(result.err) && time.Since(result.at) >= probeRetryInterval {
 		result.err = probeStrict(self)
-		result.settled = !IsTransient(result.err)
+		result.at = time.Now()
 	}
 	return result.err
 }

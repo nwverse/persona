@@ -139,13 +139,8 @@ func TestSourceRuntimeReasonsAreShown(t *testing.T) {
 func TestExtensionSandboxStartupFailureText(t *testing.T) {
 	for _, source := range []Lang{En, ZhHans, Ja} {
 		for _, target := range []Lang{En, ZhHans, Ja} {
-			for _, mount := range []bool{false, true} {
-				cause := func(l Lang) string {
-					if mount {
-						return T(l, "extension-status.sandbox_mount", Args{"err": "operation not permitted"})
-					}
-					return T(l, "extension-status.sandbox_no_bwrap")
-				}
+			for _, reason := range []string{"extension-status.sandbox_no_bwrap", "extension-status.sandbox_mount", "extension-status.sandbox_scope"} {
+				cause := func(l Lang) string { return T(l, reason, Args{"err": "operation not permitted"}) }
 				for _, key := range []string{"hub-extension_sandbox.start_blocked", "hub-extension_sandbox.start_retrying"} {
 					text := T(source, key, Args{"why": cause(source)})
 					want := T(target, key, Args{"why": cause(target)})
