@@ -49,9 +49,16 @@ struct HTMLFileView: View {
         }
         .task(id: [html, String(open)]) {
             let scope = open ? HTMLReadScope(page: path, cwd: cwd, home: home) : nil
-            let result = await HTMLResources.inline(html, dir: dir, scope: scope, fetch: fetch(scope?.folders ?? []))
+            guard let result = await Self.readIn(html, dir: dir, scope: scope, fetch: fetch(scope?.folders ?? [])) else { return }
             page = Shown(result: result, open: scope != nil)
         }
+    }
+
+    /// The page with its files read in, or nil when this read was cancelled meanwhile (a switch turned, the page
+    /// changed): a newer read is under way, and an older one finishing last must not replace it.
+    static func readIn(_ html: String, dir: String, scope: HTMLReadScope?, fetch: @escaping HTMLResources.Fetch) async -> HTMLResources.Result? {
+        let result = await HTMLResources.inline(html, dir: dir, scope: scope, fetch: fetch)
+        return Task.isCancelled ? nil : result
     }
 
     private var dir: String { (path as NSString).deletingLastPathComponent }
@@ -61,7 +68,7 @@ struct HTMLFileView: View {
         let name = (path as NSString).lastPathComponent
         // What the page itself asks for is held to its own folder only (not the conversation's), by the same scope.
         let scope = open ? HTMLReadScope(page: path, cwd: nil, home: home) : nil
-        return HTMLPageSite.address(of: (folder == "/" ? "" : folder) + "/" + name)
+        return HTMLPageSite.address(of: (folder.hasSuffix("/") ? String(folder.dropLast()) : folder) + "/" + name)
             .map { .init(address: $0, folder: folder, fetch: fetch(open ? [folder] : []), scope: scope) }
     }
 
