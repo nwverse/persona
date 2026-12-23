@@ -109,6 +109,7 @@ func (s Source) Serve(w http.ResponseWriter, r *http.Request, role string, tag b
 		}
 		return
 	}
+	ctx = s.withSharedWork(ctx)
 	looked := telemetry.ListLookup(ctx, telemetry.ListTodos)
 	cached, finish := begin(ctx)
 	if finish == nil {
@@ -196,6 +197,7 @@ func (cache *Projection[T]) Read(ctx context.Context, s Source, query string, bu
 		var zero T
 		return zero, err
 	}
+	ctx = s.withSharedWork(ctx)
 	// The counters of this process only go up, so a list from before a write never holds again and makes room at once.
 	now := s.local()
 	cache.kept = slices.DeleteFunc(cache.kept, func(k keptList[T]) bool { return CheapVersionReason(true, k.guard.version, now) != "" })
