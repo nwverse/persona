@@ -1825,6 +1825,9 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		case "hub.context":
 			return ps.h.runtimeInfo(), nil
 		case "notify.compat":
+			if !ps.h.moduleCallAllowed(ctx, p, true) {
+				return nil, &rpc.Error{Code: extension.CodePermissionDenied, Message: "module provider is not active"}
+			}
 			return ps.notifyCompat(ctx, p, hubToken.current(), params)
 		case assistantwire.MethodAppointmentsAvailability, assistantwire.MethodAppointmentsBook,
 			assistantwire.MethodAppointmentsCancel, assistantwire.MethodAppointmentsFinish,
