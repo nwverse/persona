@@ -126,7 +126,7 @@ export function UndeliveredBubble({ mid, sid, m, compacting, work }: { mid: stri
   const waiting = queued && !backgroundBlocked;
   const expired = m.reason === "receipt_expired";
   // a logical input still on its way goes by itself: nothing to delete until it expires
-  const canDelete = !(m.reason && !failed);
+  const canDelete = failed || !m.reason;
   const now = useNow(m.reason === "awaiting_receipt");
   // kept until the current work ends (or behind one that is): what that work is, and Send now where it can be stopped
   const waitsForWork = waiting && !m.reason && !m.computer && !compacting;
