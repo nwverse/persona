@@ -73,7 +73,7 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, role := assistantwire.WithOwnerRows(r.Context(), page.OwnerRows()), r.Header.Get(RoleHeader)
 	ext := role == roleExtension
-	cards := page.Cards() && fullRole(r)
+	cards := fullRole(r) // also for a page that did not ask: the lists it is read in turn with do (TaskPage.CacheKey)
 	var partial bool
 	build := func(ctx context.Context) (routes.ListSnapshot, error) {
 		cfg := s.todoListSettings(ctx)
