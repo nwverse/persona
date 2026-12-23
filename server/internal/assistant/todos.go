@@ -1873,6 +1873,7 @@ func (s *Service) todoRoutes() {
 		if fullRole(r) {
 			s.decorateTodoCategory(ctx, &resTodo)
 		}
+		resTodo = s.writtenTodo(r, resTodo)
 		reply := s.todoWriteReply(ctx, id, observation, &resTodo)
 		reply.StillRunning = stillRunning.stillRunning()
 		apierr.WriteJSON(w, reply)
@@ -2594,6 +2595,7 @@ type todoAgentLinkMode struct {
 	planID      string
 	beforeWrite func() error
 	storeLink   func(time.Time) ([]string, error)
+	linkedAt    *time.Time // Returns the committed link time for cleanup after an asynchronous start.
 }
 
 var errTodoLinksChanged = errors.New("the to-do's Agents changed since this was decided")
@@ -2809,6 +2811,9 @@ func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid
 		}
 		if target.DoneAt == nil { // as loadTodosLocked has it: only an open todo's agents work for it
 			s.todos.activeBySession[[2]string{mid, sid}] = todoID
+		}
+		if mode.linkedAt != nil {
+			*mode.linkedAt = linkedAt
 		}
 	}
 	s.todos.unlockMutated()

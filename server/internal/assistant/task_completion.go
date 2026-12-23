@@ -122,7 +122,7 @@ func taskAgentSettled(c proto.Session) bool {
 
 // taskAgentSettledReported is taskAgentSettled; reportedDone/reportAt: c reported its task done in this round at
 // reportAt, so background commands left behind from before that report that only wait, were moved from the foreground
-// or stalled do not hold it (backgroundLeftOver). A turn that stopped on a person also settles with its background
+// or stalled do not hold it (taskapp.BackgroundLeftOver). A turn that stopped on a person also settles with its background
 // work left running (#14899). A structured wait on a single-worker task serves the same purpose.
 func taskAgentSettledReported(c proto.Session, reportedDone bool, reportAt time.Time, reportedWait bool) bool {
 	return taskapp.AgentSettled(c, reportedDone, reportAt, reportedWait || stoppedOnPerson(c))
@@ -156,10 +156,6 @@ func (s *Service) withPersonWait(agents []proto.Session) []proto.Session {
 		}
 	}
 	return agents
-}
-
-func backgroundLeftOver(c proto.Session, reportedDone bool, reportAt time.Time) bool {
-	return taskapp.BackgroundLeftOver(c, reportedDone, reportAt)
 }
 
 func taskReportedDone(t Todo, c proto.Session) (time.Time, bool) {
@@ -225,14 +221,7 @@ func (s *Service) taskRuntimeSettled(ctx context.Context, t Todo) bool {
 	cur := currentTaskAgents(agents, gone)
 	if reached {
 		cur = s.stoppedHistory(ctx, t, cur, gone)
-		if c, missing := s.missingPendingTurnAgent(ctx, t, cur); missing {
-			items, read := s.lastTurnItems(ctx, c.MachineID, c.SessionID)
-			end, closed := turnEndOf(items)
-			e, known := s.turnOf(ctx, t.ID)
-			if read && closed && known && e.of(c, end) {
-				cur = append(cur, c) // fresh transcript proof, never absence alone
-			}
-		}
+		cur = s.restoreUnlistedPendingAgents(ctx, t, cur, gone)
 	}
 	return reached && taskAgentsSettledCurrent(t, s.proveStoppedAgents(ctx, t, cur), gone)
 }

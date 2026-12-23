@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { ApiError, HubTimeoutError, READ_TIMEOUT_MS, api, credentialOwner, isNetworkFailure, subscribeCredentialOwner } from "./api";
+import { ApiError, READ_TIMEOUT_MS, api, credentialOwner, subscribeCredentialOwner } from "./api";
 import { whenFirstMessages } from "./first-screen-gate";
 import { onDefaultManager, onManagerChoice, shownManager } from "./manager-choice";
 import { currentRoster, managerOf, onRoster } from "./managers";
@@ -10,13 +10,15 @@ import { webUIPlacementScope, type UIPlacementFormFactor } from "./ui-placements
 import {
   uIPlacementManagerID, uIPlacementScope, type UIPlacementBucket, type UIPlacementLayout, type UIPlacementOp, type UIPlacementOwnerRef,
   type UIPlacementPatch, type UIPlacementPresetID, type UIPlacementProtectedUndo, type UIPlacementReceipt, type UIPlacementRecommendation,
-  type UIPlacementRevision, type UIPlacementScope,
+  type UIPlacementRevision, type UIPlacementScope, type UIPlacementTimelineBucket,
 } from "./ui-placements-wire";
 
 export type PublicPlacements = {
   layout: UIPlacementLayout;
   recommendation: UIPlacementRecommendation;
   effective?: UIPlacementBucket[];
+  /** Already-resolved timeline scopes, present only after ?timeline=1 and a supporting owner. */
+  effective_timeline?: UIPlacementTimelineBucket[];
   protected_undo?: UIPlacementProtectedUndo;
 };
 export type PrivatePlacements = PublicPlacements;
@@ -42,6 +44,7 @@ type Connection = {
 };
 
 const PUBLIC_PATH = "/navigation/placements";
+const loadEdits = () => import("./ui-placements-edits");
 
 function ownerKey(owner: UIPlacementOwnerRef): string {
   return JSON.stringify([owner.kind, owner.hub_scope, owner.manager_id]);
@@ -58,37 +61,16 @@ function blocked(reason: ReadOnly): PublicPlacementPatchResult {
   return { status: "read_only", reason };
 }
 
-function patchConflict(error: unknown): Conflict | undefined {
-  if (error instanceof ApiError) {
-    switch (error.code) {
-      case "revision_conflict":
-      case "recommendation_conflict":
-      case "anchor_unavailable":
-        return error.code;
-    }
-    if (error.status === 409) return "conflict";
-    if (error.status >= 500) return "outcome_unknown";
-  }
-  if (error instanceof HubTimeoutError || isNetworkFailure(error)) return "outcome_unknown";
-}
-
 function previewConflict(
   base: PublicPlacements, current: PublicPlacements, operations: readonly UIPlacementOp[], presetId?: UIPlacementPresetID,
 ): PublicPlacementPatchResult | undefined {
-  if (presetId) {
-    if (base.layout.revision !== current.layout.revision) {
-      return { status: "conflict", reason: "revision_conflict" };
-    }
-    if (base.recommendation.digest !== current.recommendation.digest) {
-      return { status: "conflict", reason: "recommendation_conflict" };
-    }
-  }
+  const revMismatch = base.layout.revision !== current.layout.revision;
+  const digMismatch = base.recommendation.digest !== current.recommendation.digest;
+  if (presetId && (revMismatch || digMismatch)) return { status: "conflict", reason: revMismatch ? "revision_conflict" : "recommendation_conflict" };
   for (const op of operations) {
     if (op.op !== "adopt_recommendation" && op.op !== "undo_grouped_adoption") continue;
-    if (op.revision !== base.layout.revision || op.revision !== current.layout.revision) {
-      return { status: "conflict", reason: "revision_conflict" };
-    }
-    if (op.op === "adopt_recommendation" && (op.recommendation_digest !== base.recommendation.digest || op.recommendation_digest !== current.recommendation.digest)) {
+    if (op.revision !== base.layout.revision || revMismatch) return { status: "conflict", reason: "revision_conflict" };
+    if (op.op === "adopt_recommendation" && (op.recommendation_digest !== base.recommendation.digest || digMismatch)) {
       return { status: "conflict", reason: "recommendation_conflict" };
     }
   }
@@ -157,8 +139,9 @@ function createPlacementStore(config: PlacementStoreConfig) {
         signal, priority: "low", skipManagerSelection: true, isAuthContextCurrent: current,
       });
       if (!current()) return;
+      const entryView = connection.view.startsWith("?view=");
       if (!boundLayout(answer.layout, key) || !Array.isArray(answer.recommendation?.baseline)
-        || (connection.view && !Array.isArray(answer.effective))
+        || (entryView && !Array.isArray(answer.effective))
         || typeof answer.recommendation.digest !== "string" || answer.recommendation.digest === "") {
         throw new Error(`Invalid ${config.label} UI placements response`);
       }
@@ -167,7 +150,8 @@ function createPlacementStore(config: PlacementStoreConfig) {
       const next: PublicPlacements = {
         layout: answer.layout,
         recommendation: answer.recommendation,
-        effective: connection.view ? answer.effective : undefined,
+        effective: entryView ? answer.effective : undefined,
+        effective_timeline: answer.effective_timeline,
         ...(undo?.revision === answer.layout.revision
           ? {
               protected_undo: {
@@ -226,6 +210,7 @@ function createPlacementStore(config: PlacementStoreConfig) {
         setReadOnly(ro);
         return blocked(ro);
       }
+      const { patchConflict } = await loadEdits();
       const reason = patchConflict(error);
       if (reason) return { status: "conflict", reason };
       throw error;
@@ -246,15 +231,12 @@ function createPlacementStore(config: PlacementStoreConfig) {
     if (readOnly || !connection || !base || !snapshot) return blocked(readOnly ?? "not_ready");
     const baseOwner = config.parseOwner(base.layout.owner);
     if (!isCurrent(connection) || !baseOwner || ownerKey(baseOwner) !== ownerKey(connection.owner)) return blocked("owner_changed");
-    if (Boolean(base.effective) !== Boolean(connection.view)) return blocked("owner_changed");
+    if (Boolean(base.effective) !== connection.view.startsWith("?view=")) return blocked("owner_changed");
 
     const target = scope === undefined ? webUIPlacementScope(formFactor) : uIPlacementScope(scope);
     const scoped: UIPlacementOp[] = operations.map((edit) =>
       edit.op === "adopt_recommendation"
-        ? {
-            ...edit,
-            confirmed: edit.confirmed.map((row) => ({ ...row, target: { ...row.target, scope: row.target.scope ?? target } })),
-          }
+        ? { ...edit, confirmed: edit.confirmed.map((row) => ({ ...row, target: { ...row.target, scope: row.target.scope ?? target } })) }
         : edit.op === "undo_grouped_adoption"
           ? edit
           : { ...edit, target: { ...edit.target, scope: edit.target.scope ?? target } },
@@ -265,29 +247,14 @@ function createPlacementStore(config: PlacementStoreConfig) {
       operations: scoped,
       ...(presetId ? { preset_id: presetId } : {}),
     };
-    let result = previewConflict(base, snapshot, scoped, presetId) ?? await sendPatch(connection, req);
-    for (let replays = 0; result.status === "conflict"; replays++) {
-      let latest: PublicPlacements | undefined;
-      try {
-        latest = await read(connection);
-      } catch (refreshError) {
-        if (!isCurrent(connection)) return blocked("owner_changed");
-        const ro = readOnlyFromError(refreshError);
-        if (ro) return blocked(ro);
-        return { ...result, refreshError };
-      }
-      if (!isCurrent(connection)) return blocked("owner_changed");
-      if (readOnly || !latest) return blocked(readOnly ?? "not_ready");
-      if (replays > 0 || Boolean(presetId) || result.reason === "outcome_unknown" || result.reason === "recommendation_conflict") {
-        return { ...result, latest };
-      }
-      const { canReplayPlacementEdits } = await import("./ui-placements-edits");
-      if (!isCurrent(connection)) return blocked("owner_changed");
-      if (readOnly) return blocked(readOnly);
-      if (!canReplayPlacementEdits(base, latest, scoped)) return { ...result, latest };
-      result = await sendPatch(connection, { ...req, revision: latest.layout.revision });
-    }
-    return result;
+    const result = previewConflict(base, snapshot, scoped, presetId) ?? await sendPatch(connection, req);
+    if (result.status !== "conflict") return result;
+    const { resolveConflict } = await loadEdits();
+    return resolveConflict(
+      result, base, scoped, presetId,
+      () => isCurrent(connection), () => readOnly, () => read(connection), readOnlyFromError,
+      (revision) => sendPatch(connection, { ...req, revision }),
+    );
   }
 
   function activate(owner: UIPlacementOwnerRef | undefined, readable: boolean, reason: ReadOnly, generation: number, view = "") {
@@ -359,14 +326,7 @@ function privateSourceFor(managerId: string): { owner?: UIPlacementOwnerRef; rea
     manager_id: uIPlacementManagerID(managerId),
   };
   const m = managerOf(currentRoster(), managerId);
-  let readable: boolean;
-  if (m) {
-    if (!m.online) readable = false;
-    else if (typeof m.ui_placements_v1 === "boolean") readable = m.ui_placements_v1;
-    else readable = hubReadable;
-  } else {
-    readable = hubReadable;
-  }
+  const readable = m ? (m.online && (typeof m.ui_placements_v1 === "boolean" ? m.ui_placements_v1 : hubReadable)) : hubReadable;
   return { owner, readable, reason: readable ? "not_ready" : "owner_unavailable" };
 }
 
