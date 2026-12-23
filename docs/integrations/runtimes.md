@@ -549,9 +549,10 @@ name its sessions wherever it can:
   `session_id` its start was given with `starting: true`. List each session's tools for itself: they differ.
 - `rt.sessionPid(sessionId, pid)` for a session with a process of its own (Kiro, Hermes), `0` when it is gone. This is how a
   `personad mcp` or a command of that session is told.
-- `agentPids: []` among the options of `createRuntime` when every session runs in the runtime's process or below it, else
-  `rt.agentPids([pid])` with the daemon that runs them (Paseo). Without it the node takes any process on the computer it
-  cannot place for one that may be of a visitor's session there.
+- `ownProcess: true` among the options of `createRuntime` when every session runs in the runtime's process or below it, else
+  `rt.agentPids([pid])` with the daemon that runs them (Paseo), and `rt.agentPids([])` when it is not known. Without it, or
+  once one of those processes has ended, the node takes any process on the computer it cannot place for one that may be of a
+  visitor's session there.
 - `PERSONA_SESSION_TICKET` (above) where one process runs several sessions and starts their MCP servers.
 
 An integration installed before these keeps working. While a visitor's session is on its runtime, those of the owner's

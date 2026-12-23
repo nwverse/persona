@@ -284,6 +284,7 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 }
 
 func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list []proto.Session, moved []string, rewatch map[string]runtimeWatchAttempt, live []string) {
+	n.markLostVisitorStarts(h)
 	if n.peer != nil {
 		observedModes := runtimeextras.ObservedModes(params)
 		for _, s := range list {

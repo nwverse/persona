@@ -90,8 +90,13 @@ type sessionState struct {
 	OriginKnown       bool   `json:"origin_known,omitempty"`        // manager explicitly decided origin; false on pre-upgrade records
 	Visitor           bool   `json:"visitor,omitempty"`             // manager-vouched visitor-tree session; sticky across reloads/restarts
 	VisitorOpen       bool   `json:"visitor_open,omitempty"`        // a visitor's on a runtime without isolation: what it runs may ask as anyone (whoasks.go)
-	ConfigDir         string `json:"config_dir,omitempty"`
-	Cwd               string `json:"cwd"`
+	// VisitorOn is the runtime a visitor's session is on. VisitorAt is when a message last went to it, VisitorLeft when it
+	// was last shown over: archived, closed, or its terminal gone (whoasks.go visitorAt).
+	VisitorOn   string    `json:"visitor_on,omitempty"`
+	VisitorAt   time.Time `json:"visitor_at,omitzero"`
+	VisitorLeft time.Time `json:"visitor_left,omitzero"`
+	ConfigDir   string    `json:"config_dir,omitempty"`
+	Cwd         string    `json:"cwd"`
 	// MCPPolicy is the third-party MCP exposure this Agent started with. Nil on a row written before the policy keeps
 	// the legacy inheritance behavior on resume; a non-nil policy is retained across restarts and launcher switches.
 	MCPPolicy      *agentMCPPolicy `json:"mcp_policy,omitempty"`
@@ -400,6 +405,9 @@ func (v *sessionState) keepLaunchMetadata(previous sessionState) {
 	v.InheritedTitle = cmp.Or(v.InheritedTitle, previous.InheritedTitle)
 	if v.StartedAt.IsZero() {
 		v.StartedAt = previous.StartedAt
+	}
+	if v.StartedAt.Equal(previous.StartedAt) {
+		v.VisitorOn, v.VisitorAt, v.VisitorLeft = cmp.Or(v.VisitorOn, previous.VisitorOn), cmp.Or(v.VisitorAt, previous.VisitorAt), cmp.Or(v.VisitorLeft, previous.VisitorLeft)
 	}
 	if v.MCPPolicy == nil {
 		v.MCPPolicy = cloneAgentMCPPolicy(previous.MCPPolicy)
@@ -866,6 +874,9 @@ func (s *stateFile) storeLocked(id string, v sessionState) {
 	v.paneRun = nil
 	if v.Pane != "" && old.Pane == v.Pane && old.StartedAt.Equal(v.StartedAt) && old.Incarnation == v.Incarnation {
 		v.paneRun = old.paneRun
+	}
+	if v.VisitorOpen && old.Pane != "" && v.Pane == "" && old.StartedAt.Equal(v.StartedAt) { // the terminal is gone, or another session's
+		v.VisitorLeft = time.Now().UTC()
 	}
 	if old.GuestRoomID != v.GuestRoomID {
 		s.guestRooms = nil

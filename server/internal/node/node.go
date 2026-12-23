@@ -65,6 +65,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/quota"
@@ -733,6 +734,8 @@ func New(version string, args ...any) (*Node, error) {
 		agents:  map[string]host.Agent{},
 		panes:   map[string]string{},
 
+		starts: startLog{computerBootAt: procinfo.Booted()},
+
 		metas:    map[string]quickMeta{},
 		bgScans:  map[string]*bgScan{},
 		panePIDs: map[string]panePID{},
@@ -1267,7 +1270,10 @@ func (n *Node) handle(ctx context.Context, method string, params json.RawMessage
 	if method == "session.image" {
 		return n.handleSessionImage(ctx, params)
 	}
-	result, resultErr = n.handleMethod(ctx, method, params)
+	n.noteVisitor(method, params, false)
+	if result, resultErr = n.handleMethod(ctx, method, params); resultErr == nil {
+		n.noteVisitor(method, params, true)
+	}
 	if resultErr == nil {
 		n.markHubServing(method)
 	} else if method == "session.screen" || method == "session.screen.before" || method == "session.keys" {

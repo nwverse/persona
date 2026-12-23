@@ -39,6 +39,7 @@ type VisitorStart struct {
 	open         bool
 	pane         string    // the terminal it opened, whose Agent may run on after the start failed
 	lost         time.Time // its answer was lost then: its session may come still, on its runtime
+	cwd          string    // the folder its session works in
 }
 
 // lostStartFor is how long a start whose answer was lost is held under way on its runtime: as long as the hub holds one.
@@ -54,6 +55,32 @@ func (v *VisitorStarts) Begin(scope, given string, before map[string]bool, open 
 	}
 	v.under[s] = struct{}{}
 	return s
+}
+
+// In says the folder s's session works in.
+func (s *VisitorStart) In(cwd string) *VisitorStart {
+	s.all.mu.Lock()
+	defer s.all.mu.Unlock()
+	s.cwd = cwd
+	return s
+}
+
+// Made says whether session, which runtime scope lists in folder cwd, is taken for what a visitor's start whose answer was
+// lost made there: one the node did not know before that start, in its folder, while no owner's start there may have made it.
+// It has to be told while the start is held, as afterwards nothing would.
+func (v *VisitorStarts) Made(scope, session, cwd string) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	made := false
+	for s := range v.under {
+		if s.scope != scope {
+			continue
+		} else if s.before == nil {
+			return false
+		}
+		made = made || !s.lost.IsZero() && s.cwd == cwd && !s.before[session]
+	}
+	return made
 }
 
 // With is ctx of the visitor's start s; StartOf is it (nil: no visitor's start).

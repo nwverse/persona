@@ -61,6 +61,19 @@ func (id ProcIdentity) StillIs(pid int) bool {
 	return identify(pid) == want
 }
 
+// GoneFrom says whether that exact process instance is known to have ended: pid is another's or nobody's now. It is false
+// while it runs, for an identity that was never taken, and where the platform does not tell.
+func (id ProcIdentity) GoneFrom(pid int) bool {
+	want := id.Canonical()
+	if pid < 1 || want.Start == "" {
+		return false
+	}
+	if now, known := identifyKnown(pid); known {
+		return now != want
+	}
+	return !Alive(pid)
+}
+
 // KillIfStill ends the process pid, but only when it is still the exact
 // instance this identity was taken from. Where the platform can pin an
 // instance (a pidfd on Linux, a process handle on Windows) the check and the

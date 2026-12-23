@@ -211,7 +211,8 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			}
 			resp = n.handleDecision(ctx, req) // personad decision: non-blocking, never spooled
 		case assistantwire.MethodKBSearch, assistantwire.MethodKBList, assistantwire.MethodKBGet, nodeclient.KBPutDocKind: // personad kb read commands and put-doc
-			if !n.localOwner(ctx, c) {
+			owner := n.localOwner(ctx, c) // first: it waits for the records
+			if _, visitor := n.whoAsks(ctx, c, req, "", nil); visitor || !owner {
 				resp = kbCLISockReply{OK: false, Code: "unavailable", Error: asideScriptRefusal}
 				break
 			}
@@ -531,7 +532,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			// socket (runtimehost.go): through the gate (larkCheck), then the skill's script.
 			if rt != nil && !guest && req.ToolSet == "" && n.runtimeAssistantChat(rt, sid) && n.runtimeWorkerCaller(c, rt, sid) {
 				if g := n.gateTool(req.Name); g != nil {
-					if !n.localToolVisible(ctx, sid, req.Name) {
+					if visitor || !n.localToolVisible(ctx, sid, req.Name) {
 						resp = toolVisibilityDenied()
 						break
 					}

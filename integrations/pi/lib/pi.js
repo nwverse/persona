@@ -146,7 +146,7 @@ export function createPiHost(deps, options = {}) {
     hasLocalClient,
     ...(agent === 'pi' && !listDisk ? { models, modes } : {}),
   }, {
-    ...(web || listDisk ? {} : { agentPids: [] }), // its one session runs in this process
+    ...(web || listDisk ? {} : { ownProcess: true }), // its one session runs in this process
     runtime: options.runtime ?? (listDisk ? 'pi-files' : web ? 'pi-web' : `${instancePrefix}-${pid}`),
     name: options.name ?? (web ? 'Pi Web' : 'pi'),
     agent,

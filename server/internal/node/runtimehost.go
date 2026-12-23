@@ -1250,8 +1250,12 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 		if !h.isDaemon() {
 			var p struct {
 				PIDs []int `json:"pids"`
+				Own  bool  `json:"own"` // agent_pids: its own process runs them, or what that starts
 			}
 			if json.Unmarshal(params, &p) == nil {
+				if p.Own {
+					p.PIDs = append(p.PIDs, runtimeConnPID(h))
+				}
 				map[bool]func(*runtimeConn, []int){true: rh.reg.setHostPIDs, false: rh.reg.setAgentPIDs}[event == "runtime.host_pids"](h, p.PIDs)
 			}
 		}

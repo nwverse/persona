@@ -359,7 +359,7 @@ export function createOpencodeCompanion(options = {}) {
     check,
     hasLocalClient: () => false,
   }, {
-    agentPids: [], // every session runs in this process or below it
+    ownProcess: true, // every session runs in this process or below it
     runtime: runtimeId,
     name: label,
     agent: 'opencode',

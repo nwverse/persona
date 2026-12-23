@@ -53,16 +53,37 @@ func IdentifyPIDs(pids []int, prev map[int]osproc.ProcIdentity, identify func(in
 	return out
 }
 
-// PIDMatches reports whether pid still matches its captured identity, or is
-// accepted without a captured identity.
-func PIDMatches(pid int, procIDs map[int]osproc.ProcIdentity, stillIs func(osproc.ProcIdentity, int) bool) bool {
+// WholeHostPIDs says whether every reported PID is one CleanHostPIDs keeps: a
+// list with one it drops says less than the runtime meant to, and an empty one
+// says nothing.
+func WholeHostPIDs(pids []int, self int) bool {
+	unique := slices.Compact(slices.Sorted(slices.Values(pids)))
+	return len(unique) > 0 && len(CleanHostPIDs(pids, self)) == len(unique)
+}
+
+// Current says whether each of pids is, right now, the very process that was
+// reported. One that had ended by then, or whose identity cannot be read, is
+// not known to be.
+func Current(pids []int, procIDs map[int]osproc.ProcIdentity, stillIs func(osproc.ProcIdentity, int) bool) bool {
+	return len(pids) > 0 && !slices.ContainsFunc(pids, func(pid int) bool { return !stillIs(procIDs[pid], pid) })
+}
+
+// Gone says whether each of pids was identified and has ended since.
+func Gone(pids []int, procIDs map[int]osproc.ProcIdentity) bool {
+	return len(pids) > 0 && !slices.ContainsFunc(pids, func(pid int) bool { return !procIDs[pid].GoneFrom(pid) })
+}
+
+// PIDMatches reports whether pid still matches its captured identity. One that
+// could not be identified when it was reported is accepted while it still
+// cannot be: identified now, it is a process that began since.
+func PIDMatches(pid int, procIDs map[int]osproc.ProcIdentity, identify func(int) osproc.ProcIdentity, stillIs func(osproc.ProcIdentity, int) bool) bool {
 	if pid <= 1 {
 		return false
 	}
 	if id, ok := procIDs[pid]; ok && id.Start != "" {
 		return stillIs(id, pid)
 	}
-	return true
+	return identify(pid).Start == ""
 }
 
 // CleanSessionPIDs validates a runtime's reported per-session worker PIDs

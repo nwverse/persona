@@ -41,12 +41,13 @@ function sessionPid(sessionId, pid) {
   else sessionPids.delete(sessionId)
   return reportSessionPids()
 }
-// Processes outside this one's that run its sessions (a daemon's; []: it runs them all itself): what they start is one of
-// its sessions', and what none of these starts is not. Unknown to the node until it is said (options.agentPids).
+// The processes that run its sessions: this one (options.ownProcess), others (a daemon's), or both. What they start is one
+// of its sessions', and what none of these starts is not. Unknown to the node until it is said, and again with [].
+const ownProcess = options.ownProcess === true
 let currentAgentPids = cleanHostPids(options.agentPids)
-let agentPidsSet = Array.isArray(options.agentPids)
+let agentPidsSet = ownProcess || Array.isArray(options.agentPids)
 function reportAgentPids() {
-  return dialing && peer && peer === readyPeer && !peer.closed ? peer.notify('runtime.agent_pids', { pids: currentAgentPids }) : false
+  return dialing && peer && peer === readyPeer && !peer.closed ? peer.notify('runtime.agent_pids', { pids: currentAgentPids, ...(ownProcess && { own: true }) }) : false
 }
 function agentPids(pids) {
   const next = cleanHostPids(pids)

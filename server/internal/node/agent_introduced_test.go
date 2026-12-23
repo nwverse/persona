@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -64,9 +65,9 @@ func TestAgentIntroducedDetectorsAndCodexStartedAt(t *testing.T) {
 		t.Fatal(">256KB line-1 sidechain must be detected")
 	}
 	list := []proto.Session{{SessionID: "p", PaneID: "w:1"}, {SessionID: "c", PaneID: "w:2"}}
-	linkHostChildren(list, map[string]host.Agent{"p": {PaneID: "w:1"}, "c": {PaneID: "w:2", ParentPaneID: "w:1"}})
+	nodekit.LinkHostChildren(list, map[string]host.Agent{"p": {PaneID: "w:1"}, "c": {PaneID: "w:2", ParentPaneID: "w:1"}})
 	if list[0].AgentIntroduced() || !list[1].AgentIntroduced() || list[1].ParentAgentID() != "p" {
-		t.Fatalf("linkHostChildren: %+v", list)
+		t.Fatalf("LinkHostChildren: %+v", list)
 	}
 	a, b := proto.Session{SessionID: "s1", Status: proto.StatusDone}, proto.Session{SessionID: "s1", Status: proto.StatusDone}
 	b.SetAgentIntroduced(true)

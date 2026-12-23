@@ -150,7 +150,7 @@ export function createOpencodeHost(deps, options = {}) {
     modes,
     hasLocalClient: (id) => !isAssistant(id), // assistant chats always ask phone first; TUI sessions default to local client
   }, {
-    agentPids: [], // every session runs in this process or below it
+    ownProcess: true, // every session runs in this process or below it
     runtime: options.runtime ?? `opencode-${deps.pid ?? process.pid}`,
     name: options.name ?? 'opencode',
     agent: 'opencode',

@@ -57,7 +57,7 @@ export function createHermesRuntime({
   let stopped = false
 
   const rt = createRuntime({ listSessions, listHistory, items, item, cursor, start, send, interrupt }, {
-    agentPids: [], // every session runs in this process or below it
+    ownProcess: true, // every session runs in this process or below it
     runtime: RUNTIME, name: LABEL, launcher: RUNTIME,
     launchers: [{ name: RUNTIME, agent: RUNTIME, display_name: LABEL, prompt_optional: true }],
     socketPath, retryMs, log,

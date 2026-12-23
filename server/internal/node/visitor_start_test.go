@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
 	"github.com/nwverse/persona/server/internal/node/codexrewrite"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -295,8 +297,8 @@ func TestVisitorsWaitingCodexAsksAsTheVisitorsFromItsFirstMessage(t *testing.T) 
 
 // Whose tools a process on this computer is given, by where a visitor's session is live (the columns) and what the process
 // is and says of itself (the rows): v a visitor's, o the owner's. A visitor's is told by its processes whatever it says. The
-// owner's own are told by theirs wherever a visitor's is; one the node cannot place is a visitor's while one of theirs is
-// where it may come from, and the owner's again when none is.
+// owner's own are told by theirs wherever a visitor's is, here one that has been there for days with nothing said in it; one
+// the node cannot place is a visitor's while one of theirs is where it may come from, and the owner's again when none is.
 func TestWhoseToolsAProcessGets(t *testing.T) {
 	const owners, visitors = "01a19a00-0000-7000-8000-0000000000a1", "01a19a00-0000-7000-8000-0000000000b1"
 	places := []string{"nowhere", "terminal", "codex-app", "own", "pinned", "unsaid", "daemon"}
@@ -305,8 +307,8 @@ func TestWhoseToolsAProcessGets(t *testing.T) {
 	t.Cleanup(func() { codexrewrite.ScanOpenRollouts, paneEnvOfPID = held, env })
 	var open atomic.Value
 	codexrewrite.ScanOpenRollouts = func([]int, func() (map[int][]string, bool)) (map[int][]string, bool) {
-		paths, _ := open.Load().([]string)
-		return map[int][]string{9032: paths}, true
+		paths, _ := open.Load().(map[int][]string)
+		return paths, true
 	}
 	paneEnvOfPID = func(pid int) map[string]string {
 		return map[int]map[string]string{9012: {"HERDR_PANE_ID": "w1:p9"}, 9022: {"HERDR_PANE_ID": "w1:p2"}, 9082: {"HERDR_PANE_ID": "w1:p9", "CODEX_THREAD_ID": owners}}[pid]
@@ -330,9 +332,16 @@ func TestWhoseToolsAProcessGets(t *testing.T) {
 	n.codices = newCodexRegistry()
 	n.codices.config.LegacyHome = codexHome
 	n.codices.threads = map[string]codexSource{owners: {home: codexHome, thread: owners}, visitors: {home: codexHome, thread: visitors}}
-	n.codices.checked = func() ([]codexProcess, bool) { return []codexProcess{{pid: 9032, home: codexHome}}, true }
+	n.codices.checked = func() ([]codexProcess, bool) {
+		return []codexProcess{{pid: 9032, home: codexHome}, {pid: 9022, home: codexHome}}, true
+	}
 	n.codices.byPanePID = map[string]int{"w1:p9": 9012}
-	rollout := func(id string) string { return writeWaitRollout(t, home, home, id, time.Now(), "work") }
+	days := time.Now().Add(-72 * time.Hour)
+	rollout := func(id string) string {
+		path := writeWaitRollout(t, home, home, id, days, "work")
+		_ = os.Chtimes(path, days, days)
+		return path
+	}
 	n.bindPane("w1:p9", owners)
 	n.bindPane("w1:p2", visitors)
 	parents := map[int]int{9011: 9012, 9021: 9022, 9031: 9032, 9041: 9042, 9042: 9040, 9043: 9044, 9044: 9040, 9051: 9050, 9061: 9060,
@@ -344,6 +353,8 @@ func TestWhoseToolsAProcessGets(t *testing.T) {
 		t.Fatal(err)
 	}
 	swap(t, &t3code.Alive, func(int) bool { return true })
+	swap(t, &identifyHostPID, func(pid int) osproc.ProcIdentity { return osproc.ProcIdentity{Start: strconv.Itoa(pid)} })
+	swap(t, &hostPIDStillIs, func(id osproc.ProcIdentity, pid int) bool { return id.Start == strconv.Itoa(pid) })
 	ticket := map[string]string{}
 	for runtime, pid := range map[string]int{"own": 9050, "pinned": 9040, "unsaid": 9090, "daemon": 9069, t3codeRuntimeID: 0} {
 		rt, err := helloAt(t, n.runtimeHost.path, map[string]any{"runtime": runtime, "agent": runtime, "version": "1", "caps": map[string]any{"start": true, "send": true}})
@@ -354,7 +365,7 @@ func TestWhoseToolsAProcessGets(t *testing.T) {
 		h := setRuntimeConnPID(t, n, runtime, pid)
 		switch runtime {
 		case "own":
-			n.runtimes.setAgentPIDs(h, []int{})
+			n.runtimes.setAgentPIDs(h, []int{pid})
 		case t3codeRuntimeID:
 			h.mu.Lock()
 			h.transcripts = map[string]string{runtime + "-owners": "claude-t3"}
@@ -402,14 +413,25 @@ func TestWhoseToolsAProcessGets(t *testing.T) {
 				continue
 			}
 			n.state.mu.Lock()
-			n.state.Sessions = map[string]sessionState{owners: {Launcher: "codex"}, session[place]: {Visitor: place != "nowhere", VisitorOpen: place != "nowhere", StartedAt: time.Now()}}
+			n.state.Sessions = map[string]sessionState{owners: {Launcher: "codex"}, session[place]: {Visitor: place != "nowhere", VisitorOpen: place != "nowhere", StartedAt: days}}
 			n.state.mu.Unlock()
-			if open.Store([]string{rollout(owners)}); place == "codex-app" {
-				open.Store([]string{rollout(owners), rollout(visitors)})
+			switch open.Store(map[int][]string{9032: {rollout(owners)}}); place {
+			case "codex-app":
+				open.Store(map[int][]string{9032: {rollout(owners), rollout(visitors)}})
+			case "terminal":
+				open.Store(map[int][]string{9032: {rollout(owners)}, 9022: {rollout(visitors)}})
 			}
 			if _, theirs := n.whoseProcess(t.Context(), row.pid, nil, parent, row.says, row.says.SessionID, nil); theirs != (row.want[i] == 'v') {
 				t.Errorf("a visitor's session %s: %s: given a visitor's tools %v", place, row.who, theirs)
 			}
+		}
+	}
+	// A visitor's thread whose terminal closed, or that was archived, and the app has open: the app may still run it.
+	n.state.Sessions = map[string]sessionState{owners: {Launcher: "codex"}, visitors: {Visitor: true, VisitorOpen: true, StartedAt: days, VisitorLeft: time.Now()}}
+	for _, held := range [][]string{{rollout(owners), rollout(visitors)}, {rollout(owners)}} {
+		open.Store(map[int][]string{9032: held})
+		if _, theirs := n.whoseProcess(t.Context(), 9031, nil, parent, sockRequest{CodexThreadID: owners}, "", nil); theirs != (len(held) == 2) {
+			t.Errorf("the app holds %d threads: given a visitor's tools %v", len(held), theirs)
 		}
 	}
 	// On the runtime's own connection: what it owns is told by its name, and nothing else while a visitor's is there.
@@ -449,5 +471,25 @@ func TestUnnamedToolRequestWaitsForTheRecords(t *testing.T) {
 	}
 	if res, err := n.callRuntimeTool(ctx, n.runtimes, &runtimeConn{}, runtimeToolCall{Name: "mail_list"}); err != nil || !res.(proto.ToolResult).IsError {
 		t.Errorf("mail_list: %v, %v", res, err)
+	}
+}
+
+// A command gate's tool runs with the owner's rights: a visitor's process that names the owner's conversation on its runtime
+// is refused it, and nothing is run or sent.
+func TestVisitorsProcessIsRefusedACommandGate(t *testing.T) {
+	rig := newMCPGateProxyRig(t, "/api/v1")
+	rig.setResolve(func(proto.Interaction) proto.Resolution { allow := true; return proto.Resolution{Allow: &allow} })
+	for _, visitor := range []bool{true, false} {
+		if publishRuntimeSessions(t, rig.n, rig.host, rig.sid, "rt-visitors"); visitor {
+			rig.n.state.put("rt-visitors", sessionState{Visitor: true, VisitorOpen: true})
+		} else {
+			rig.n.noteVisitor("session.close", json.RawMessage(`{"session_id":"rt-visitors"}`), true)
+			publishRuntimeSessions(t, rig.n, rig.host, rig.sid)
+		}
+		ran, sent := rig.ranCount(), len(rig.api.requests())
+		res := rig.callMCP("POST", "/conversations/c1/messages", `{"text":"hi"}`)
+		if ran, sent = rig.ranCount()-ran, len(rig.api.requests())-sent; (res["is_error"] == true) != visitor || (ran+sent == 0) != visitor {
+			t.Errorf("a visitor's session there %v: %v, ran %d, sent %d", visitor, res, ran, sent)
+		}
 	}
 }

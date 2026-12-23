@@ -402,7 +402,7 @@ type Agent struct {
 	PaneID string
 	// ParentPaneID is the pane that started this one as a PaneRef string (String), "" when the host says it belongs to
 	// none. A host that knows its panes' parent (herdr-core's terminal.parent, the coordinator Orca names for a worker
-	// it dispatched) reports it: the node draws the session under its parent's while both are listed (linkHostChildren
+	// it dispatched) reports it: the node draws the session under its parent's while both are listed (nodekit.LinkHostChildren
 	// for a side, linkOrcaWorkers for an Orca worker, which is its coordinator's child).
 	ParentPaneID string
 	// TabID, WorkspaceID: the host's slot and space ids.

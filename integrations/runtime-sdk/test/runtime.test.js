@@ -2873,11 +2873,11 @@ test('a session\'s process and the processes that run a runtime\'s sessions are 
 
 test('a runtime that runs its sessions itself says so at once', async (t) => {
   const node = await startFakeNode(t)
-  const rt = createRuntime(minimal(), { runtime: 'toy', socketPath: node.path, refreshMs: 0, agentPids: [] })
+  const rt = createRuntime(minimal(), { runtime: 'toy', socketPath: node.path, refreshMs: 0, ownProcess: true })
   t.after(() => rt.stop())
   await rt.start()
   await until('said', () => node.last('runtime.agent_pids'))
-  assert.deepEqual(node.last('runtime.agent_pids'), { pids: [] })
+  assert.deepEqual(node.last('runtime.agent_pids'), { pids: [], own: true })
 })
 
 for (const known of [true, false]) {

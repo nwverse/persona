@@ -1,4 +1,4 @@
-package node
+package nodekit
 
 import (
 	"testing"
@@ -7,7 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// linkHostChildren links a child to its agent parent when that parent has a listed session, leaves a child without a
+// LinkHostChildren links a child to its agent parent when that parent has a listed session, leaves a child without a
 // listed ancestor alone, never makes two rows each other's side, and never links a pane to another host's. An Orca
 // worker is no side (linkOrcaWorkers lists it as its coordinator's child).
 func TestLinkHostChildren(t *testing.T) {
@@ -45,7 +45,7 @@ func TestLinkHostChildren(t *testing.T) {
 		"orca-other-host": {PaneID: orca("t10"), ParentPaneID: orca("t1")},
 		"orca-lead":       {PaneID: orca("t11")},
 	}
-	linkHostChildren(list, agents)
+	LinkHostChildren(list, agents)
 	got := map[string]string{}
 	for i := range list {
 		got[list[i].SessionID] = list[i].ParentAgentID()

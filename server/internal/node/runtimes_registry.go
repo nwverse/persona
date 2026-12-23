@@ -58,6 +58,9 @@ type runtimeRegistry struct {
 	// away: runtime id -> the rows of its last list whose conversation is a Claude transcript here, listed as not
 	// running for a while after it left (runtimeaway.go).
 	away map[string]awayOf
+	// last: runtime id -> the processes its last connection, now closed, had said run its sessions, and no more of that
+	// connection (visitorOn).
+	last map[string]*runtimeConn
 	// rejoins: when the runtime socket opened and when each built-in companion the node relaunches last left, to tell
 	// a runtime that is coming back from one that is away (runtimeextras.Rejoins). Set when made, then only read.
 	rejoins *runtimeextras.Rejoins
@@ -951,14 +954,18 @@ func identifyHostPIDs(pids []int, prev map[int]osproc.ProcIdentity) map[int]ospr
 }
 
 func hostPIDMatches(pid int, procIDs map[int]osproc.ProcIdentity) bool {
-	return runtimereg.PIDMatches(pid, procIDs, hostPIDStillIs)
+	return runtimereg.PIDMatches(pid, procIDs, identifyHostPID, hostPIDStillIs)
 }
 
 func (b *runtimeRegistry) setHostPIDs(h *runtimeConn, pids []int) {
 	b.setPIDs(h, pids, func() (*[]int, *map[int]osproc.ProcIdentity) { return &h.hostPIDs, &h.hostProcIDs })
 }
 
+// setAgentPIDs keeps the processes h says run its sessions; a list that is empty or not whole is as if it had not said.
 func (b *runtimeRegistry) setAgentPIDs(h *runtimeConn, pids []int) {
+	if !runtimereg.WholeHostPIDs(pids, os.Getpid()) {
+		pids = nil
+	}
 	b.setPIDs(h, pids, func() (*[]int, *map[int]osproc.ProcIdentity) { return &h.agentPIDs, &h.agentProcIDs })
 }
 
@@ -2281,6 +2288,12 @@ func (b *runtimeRegistry) remove(h *runtimeConn) []string {
 	if h.superseded {
 		return nil
 	}
+	if b.last == nil {
+		b.last = map[string]*runtimeConn{}
+	}
+	h.mu.Lock()
+	b.last[id] = &runtimeConn{agentPIDs: h.agentPIDs, agentProcIDs: h.agentProcIDs, sessionPIDs: h.sessionPIDs, sessionProcIDs: h.sessionProcIDs}
+	h.mu.Unlock()
 	drop := map[string]struct{}{}
 	for _, sid := range owned {
 		if b.owner[sid] == nil {

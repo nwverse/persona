@@ -1,18 +1,18 @@
-package node
+package nodekit
 
 import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// linkHostChildren draws each session running in a host's pane that another pane started under the session of the
+// LinkHostChildren draws each session running in a host's pane that another pane started under the session of the
 // nearest listed ancestor pane (host.Agent.ParentPaneID): a herdr-core terminal another terminal started (its
 // terminal.parent). They are side sessions (ParentAgentID): each keeps its own state, unread and sends, and the
 // manager folds it under that session's row. A chain with no listed agent session above it (another machine's
 // terminal, or only shells) links nothing, and a loop links nothing. Pane ids carry their host (host.PaneRef), so a
 // pane never links across hosts. An Orca worker its coordinator dispatched (worktree.ps's parentPaneKey) is no side:
 // linkOrcaWorkers lists it as its coordinator's child (orcaworkers.go, #25242).
-func linkHostChildren(list []proto.Session, agents map[string]host.Agent) {
+func LinkHostChildren(list []proto.Session, agents map[string]host.Agent) {
 	if len(list) == 0 || len(agents) == 0 {
 		return
 	}
@@ -36,7 +36,7 @@ func linkHostChildren(list []proto.Session, agents map[string]host.Agent) {
 	}
 	for i := range list {
 		s := &list[i]
-		if s.PaneID == "" || s.ParentAgentID() != "" || loopsBack(s.PaneID, parent) {
+		if s.PaneID == "" || s.ParentAgentID() != "" || paneLoops(s.PaneID, parent) {
 			continue
 		}
 		seen := map[string]bool{s.PaneID: true}
@@ -49,4 +49,16 @@ func linkHostChildren(list []proto.Session, agents map[string]host.Agent) {
 			}
 		}
 	}
+}
+
+// paneLoops: following parents up from pane comes back to it.
+func paneLoops(pane string, parents map[string]string) bool {
+	seen := map[string]bool{}
+	for p := parents[pane]; p != "" && !seen[p]; p = parents[p] {
+		if p == pane {
+			return true
+		}
+		seen[p] = true
+	}
+	return false
 }

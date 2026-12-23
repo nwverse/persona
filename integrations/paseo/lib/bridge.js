@@ -771,7 +771,8 @@ export function createPaseoBridge(deps = {}, options = {}) {
   // ---- connecting ----
 
   paseo.on('connected', (info) => {
-    rt.agentPids(paseo.pid ? [paseo.pid] : [])
+    // The daemon runs every Agent. Kept while it is away: the node looks itself whether that process is still there.
+    rt.agentPids(paseo.pid ? [paseo.pid] : []) // []: not known
     void onPaseo(info)
   })
   paseo.on('disconnected', (why) => {

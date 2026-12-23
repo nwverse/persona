@@ -51,6 +51,9 @@ type startLog struct {
 	running sync.WaitGroup // the start workers and their initial session-list notifications
 
 	visitors nodekit.VisitorStarts // whose sessions the node does not know, or has not marked, yet
+	exits    nodekit.Exits         // of the processes visitors' sessions were seen in
+
+	computerBootAt time.Time // when the computer started, with nothing left running from before (zero: not known)
 }
 
 // get returns the live start or recent failure, removing a failure once its display window has elapsed.

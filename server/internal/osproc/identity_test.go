@@ -104,3 +104,16 @@ func TestProcIdentityCanonicalAndMatches(t *testing.T) {
 		})
 	}
 }
+
+func TestGoneFrom(t *testing.T) {
+	cmd := startSleeper(t)
+	id := Identify(cmd.Process.Pid)
+	if id.GoneFrom(cmd.Process.Pid) || (ProcIdentity{}).GoneFrom(cmd.Process.Pid) {
+		t.Error("one that runs, or was never identified, is gone")
+	}
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
+	if !id.GoneFrom(cmd.Process.Pid) || (ProcIdentity{}).GoneFrom(cmd.Process.Pid) {
+		t.Error("one that ended is not gone, or one never identified is")
+	}
+}

@@ -910,6 +910,9 @@ func (n *Node) markVisitorStart(before map[string]bool, s *proto.Session) error 
 				return false
 			}
 			st.Visitor, st.VisitorOpen = true, true
+			if h, _, _ := n.runtimes.belongs(s.SessionID); h != nil {
+				st.VisitorOn = h.id()
+			}
 			return true
 		})
 		if conflict {

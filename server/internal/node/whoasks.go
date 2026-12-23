@@ -4,14 +4,16 @@ import (
 	"cmp"
 	"context"
 	"crypto/hmac"
+	"encoding/json"
 	"iter"
-	"maps"
 	"net"
 	"os"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 )
 
@@ -24,10 +26,6 @@ import (
 //
 // An Agent with a shell runs as the owner's own user: a process that leaves its tree, or takes a session's secrets from
 // another process, cannot be told apart.
-
-// visitorLiveFor is how long a visitor's session no process, terminal or runtime shows (a desktop app's) counts as one
-// that may still ask, from its start or the last line of its transcript.
-const visitorLiveFor = time.Hour
 
 // whoAsks is the session a tool request on node.sock is by, and whether a visitor's: session is what the request and its
 // pane or thread name, kept unless the caller is found in one of a visitor's. rt is the runtime whose conversation it says
@@ -52,7 +50,7 @@ func (n *Node) whoseProcess(ctx context.Context, pid int, err error, parent func
 		h, at = rt, len(line)
 	}
 	id, theirs := nodekit.WhoseRequest(n.sessionsIn(line, thread, parent), n.sessionsNamed(req, session, thread), n.isVisitorSession,
-		func() bool { return n.visitorHere(h) }, func() bool {
+		func() bool { return n.visitorHere(h) || h == nil && n.codexHoldsVisitors(line) }, func() bool {
 			switch {
 			case err != nil: // the system does not tell who asks: what it says of itself is all there is
 				return n.ownersNamed(req, session)
@@ -136,29 +134,146 @@ func (n *Node) visitorHere(h *runtimeConn) bool {
 		return false
 	}
 	return slices.ContainsFunc(n.state.openVisitors(), func(id string) bool {
-		owner, _, _ := n.runtimes.belongs(id)
-		if h != nil {
-			return owner == h
-		} else if owner != nil {
-			return n.untraced(id)
-		}
-		st, _ := n.state.get(id)
-		return n.visitorLive(id, st)
+		at, _, traced, may := n.visitorAt(id)
+		return may && (h == nil && !traced || h != nil && at == h)
 	})
 }
 
-// untraced says whether id is live on a runtime and the node cannot tell which processes run it.
-func (n *Node) untraced(id string) bool {
-	h, _, _ := n.runtimes.belongs(id)
-	return h != nil && n.runtimes.ownsLive(h, id) && !h.runs(id)
+// visitorAt says where visitor's session id is: on a runtime or not, h when that is connected; traced, when the node can
+// tell now which of its processes run it; and whether it may still ask (nodekit.VisitorMayAsk): until something shows it
+// over, which the node having started since, a runtime being away or a list not read yet does not.
+func (n *Node) visitorAt(id string) (h *runtimeConn, on, traced, may bool) {
+	st, _ := n.state.get(id)
+	last := st.StartedAt
+	for _, at := range []time.Time{st.VisitorAt, time.Unix(st.RanAt, 0)} {
+		if at.After(last) {
+			last = at
+		}
+	}
+	rollout := n.codexPath(id)
+	if info, err := os.Stat(cmp.Or(rollout, n.transcriptPath(id))); err == nil && info.ModTime().After(last) {
+		last = info.ModTime()
+	}
+	h, on, live, over, unlisted := n.runtimes.visitorOn(id, cmp.Or(st.VisitorOn, st.EngineRuntime))
+	n.mu.Lock()
+	p := n.processes.Session(id)
+	_, listed := n.agents[id]
+	if l, ok := n.layouts[host.ParsePane(st.Pane).Kind]; st.Pane != "" && ok && !slices.ContainsFunc(l.panes, func(p host.Agent) bool { return p.PaneID == st.Pane }) {
+		over = l.at // its terminal is gone
+	}
+	n.mu.Unlock()
+	gone := func() bool {
+		if on {
+			return unlisted
+		} else if rollout != "" || st.Launcher == codexAppLauncher || n.startAgentType(st.Launcher, "") == "codex" {
+			held, whole := n.openCodexThreads(nil)
+			return whole && !slices.Contains(held, id)
+		}
+		c, _ := n.liveClaudeByIDIn(id, nil)
+		return n.starts.exits.Exited(id, c.pid)
+	}
+	may = nodekit.VisitorMayAsk(live || listed || p != nil && p.alive() || n.codexWaitByID(id) != nil, last, time.Now(), gone, st.VisitorLeft, n.starts.computerBootAt, over)
+	return h, on, h != nil && h.runs(id), may
 }
 
-// runs says whether the node can tell which processes run h's session id: the one h pinned it to, or all of h's, its own
-// and those it says run its sessions. What is in none of these is not of that session.
+// visitorOn is the runtime visitor's session id is on (on: there is one, said or known; h: it is connected), and what
+// that shows: live, listed as such; over, when it said it is not, or when the processes that ran it there were found to
+// have ended with its connection; unlisted, when the runtime has listed its sessions and not this one.
+func (b *runtimeRegistry) visitorOn(id, said string) (h *runtimeConn, on, live bool, over time.Time, unlisted bool) {
+	if b == nil {
+		return nil, said != "", false, time.Time{}, false
+	}
+	h, _, _ = b.belongs(id)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	runtime := cmp.Or(b.known[id].runtime, said)
+	if h == nil && runtime != "" {
+		h = b.byRuntime(runtime)
+	}
+	if h == nil {
+		if last := b.last[runtime]; last != nil && last.ended(id) {
+			over = time.Now()
+		}
+		return nil, runtime != "", false, over, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	row, has := h.rowLocked(id)
+	if live = has && !h.closed[id] && isLiveRuntimeSessionRow(row); has && !live {
+		over = time.Now()
+	}
+	return h, true, live, over, h.sessionsListed && !has
+}
+
+// markLostVisitorStarts marks those of runtime h's sessions that a visitor's start whose answer was lost made as the
+// visitors': the book stops holding such a start after a time, and they go on.
+func (n *Node) markLostVisitorStarts(h *runtimeConn) {
+	h.mu.Lock()
+	list := slices.Clone(h.sessions)
+	h.mu.Unlock()
+	for i := range list {
+		if s := &list[i]; n.starts.visitors.Made(h.id(), s.SessionID, realPath(s.Cwd)) {
+			if st, had := n.state.get(s.SessionID); !had || st.Visitor {
+				_ = n.markVisitorStart(nil, s)
+			}
+		}
+	}
+}
+
+// processes are those h said run its session id: the one it pinned it to, or all that run its sessions.
+func (h *runtimeConn) processes(id string) (pinned, agents []int) {
+	for pid, session := range h.sessionPIDs {
+		if session == id {
+			pinned = append(pinned, pid)
+		}
+	}
+	return pinned, h.agentPIDs
+}
+
+// runs says whether the node can tell now which processes run h's session id: those h said do are still the same ones.
+// What is in none of these is not of that session.
 func (h *runtimeConn) runs(id string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.pid > 0 && (h.agentPIDs != nil || slices.Contains(slices.Collect(maps.Values(h.sessionPIDs)), id))
+	pinned, agents := h.processes(id)
+	return h.pid > 0 && (runtimereg.Current(pinned, h.sessionProcIDs, hostPIDStillIs) || runtimereg.Current(agents, h.agentProcIDs, hostPIDStillIs))
+}
+
+// ended says whether every process h said runs session id has ended; false when it said none.
+func (h *runtimeConn) ended(id string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	pinned, agents := h.processes(id)
+	return len(pinned)+len(agents) > 0 && (len(pinned) == 0 || runtimereg.Gone(pinned, h.sessionProcIDs)) && (len(agents) == 0 || runtimereg.Gone(agents, h.agentProcIDs))
+}
+
+// noteVisitor keeps what a call says of a visitor's session that can run commands: that a message goes to it, or, once the
+// call is done, that it was archived or closed. An archive the tool refused is one in Persona still.
+func (n *Node) noteVisitor(method string, params json.RawMessage, done bool) {
+	sent := strings.HasPrefix(method, "session.send") || method == "assistant.send"
+	archived := strings.HasPrefix(method, "session.archive")
+	if (done || !sent && !archived && method != "session.unarchive") && (!done || method != "session.close") {
+		return
+	}
+	var p struct {
+		SessionID string `json:"session_id"`
+	}
+	if json.Unmarshal(params, &p) != nil || p.SessionID == "" || n.state == nil {
+		return
+	}
+	n.state.update(p.SessionID, func(st *sessionState) bool {
+		switch now := time.Now().UTC(); {
+		case !st.VisitorOpen:
+			return false
+		case sent:
+			st.VisitorAt = now
+		case method == "session.unarchive":
+			st.VisitorLeft = time.Time{}
+		default:
+			st.VisitorLeft = now
+		}
+		return true
+	})
 }
 
 // openVisitors are the visitors' sessions that can run commands.
@@ -171,18 +286,6 @@ func (s *stateFile) openVisitors() (ids []string) {
 		}
 	}
 	return ids
-}
-
-func (n *Node) visitorLive(id string, st sessionState) bool {
-	n.mu.Lock()
-	p := n.processes.Session(id)
-	_, listed := n.agents[id]
-	n.mu.Unlock()
-	if p != nil && p.alive() || listed || n.codexWaitByID(id) != nil || time.Since(st.StartedAt) < visitorLiveFor {
-		return true
-	}
-	info, err := os.Stat(cmp.Or(n.codexPath(id), n.transcriptPath(id)))
-	return err == nil && time.Since(info.ModTime()) < visitorLiveFor
 }
 
 // sessionsIn are the sessions the processes of line are in, the caller first: by the process itself, or by the environment
@@ -293,41 +396,61 @@ func (n *Node) ownersIn(ctx context.Context, line []int, parent func(int) (int, 
 			}
 		}
 	}
-	return owners && !slices.ContainsFunc(n.state.openVisitors(), n.untraced) // theirs may run a Codex too
+	return owners && !slices.ContainsFunc(n.state.openVisitors(), func(id string) bool { // theirs may run a Codex too
+		_, on, traced, may := n.visitorAt(id)
+		return on && !traced && may
+	})
 }
 
-// codexIn says whether the Codex processes of line hold threads open, all of them the owner's, or any that is, or may be, a
-// visitor's: an app's one process runs them all.
+// codexIn says whether the Codex processes of line hold threads open, all of them read and the owner's, or any that is, or
+// may be, a visitor's: an app's one process runs them all.
 func (n *Node) codexIn(line []int) (owners, visitors bool) {
+	held, whole := n.openCodexThreads(line)
+	visitors = slices.ContainsFunc(held, func(id string) bool { return !n.knownOwners(id) })
+	return len(held) > 0 && whole && !visitors, visitors
+}
+
+// codexHoldsVisitors says whether a Codex process of line holds a visitor's thread open, one shown over elsewhere (its
+// terminal gone, archived) included: an app may have opened it.
+func (n *Node) codexHoldsVisitors(line []int) bool {
+	if n.state == nil || len(n.state.openVisitors()) == 0 {
+		return false
+	}
+	held, _ := n.openCodexThreads(line)
+	return slices.ContainsFunc(held, n.isVisitorSession)
+}
+
+// openCodexThreads are the sessions ("" one not known) of the threads Codex processes, those of line alone if given, hold open,
+// and whether all of them could be read.
+func (n *Node) openCodexThreads(line []int) (held []string, whole bool) {
 	if n.codices == nil {
-		return false, false
+		return nil, false
 	}
 	n.codices.mu.Lock()
 	scan, checked := n.codices.scan, n.codices.checked
 	n.codices.mu.Unlock()
 	var procs []codexProcess
-	switch {
+	switch whole = true; {
 	case checked != nil:
-		procs, _ = checked()
+		procs, whole = checked()
 	case scan != nil:
 		procs = scan()
 	default:
-		procs, _ = scanCodexProcessesChecked()
+		procs, whole = scanCodexProcessesChecked()
 	}
-	procs = slices.DeleteFunc(procs, func(p codexProcess) bool { return !slices.Contains(line, p.pid) })
-	open, _ := scanOpenRollouts(procs)
+	if line != nil {
+		procs = slices.DeleteFunc(procs, func(p codexProcess) bool { return !slices.Contains(line, p.pid) })
+	}
+	open, read := scanOpenRollouts(procs)
 	for _, p := range procs {
 		home := canonicalCodexHome(cmp.Or(p.home, n.codexHome()), n.home)
 		for _, path := range open[p.pid] {
-			if thread := cmp.Or(rolloutThreadID(home, path), rolloutID(path)); !pathWithin(path, home) || thread == "" || metaOf(home, path).sub {
-				continue
-			} else if !n.knownOwners(n.taskCodexCaller(thread)) {
-				return false, true
+			if thread := cmp.Or(rolloutThreadID(home, path), rolloutID(path)); pathWithin(path, home) && thread != "" && !metaOf(home, path).sub {
+				held = append(held, n.taskCodexCaller(thread))
 			}
-			owners = true
 		}
 	}
-	return owners, false
+	return held, whole && read
 }
 
 // ownersNamed says whether the request names a session, thread or pane, and each it names is one the node knows as the

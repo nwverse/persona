@@ -84,13 +84,16 @@ func (n *Node) scopedA2AMCP(ctx context.Context, req sockRequest) any {
 		// Guest sessions never expose owner A2A MCP tools or call owner A2A endpoints.
 		return unavailable()
 	}
+	_, visitor := n.runtimeVisitor(h, req.SessionID, guest)
 	if list {
 		// During startup, the Manager can list declarations from machine enrollment.
 		session := req.SessionID
 		if owner == nil {
 			session = ""
 		}
-		res, err := n.discoverMCP(ctx, mcpToolsParams(req.Input, session, false, guest))
+		params := mcpToolsParams(req.Input, session, false, guest)
+		params.Visitor = visitor
+		res, err := n.discoverMCP(ctx, params)
 		if err != nil || res.Error != "" {
 			return map[string]any{"error": "A2A is temporarily unavailable"}
 		}
@@ -105,7 +108,7 @@ func (n *Node) scopedA2AMCP(ctx context.Context, req sockRequest) any {
 	if !assistantwire.IsA2ATool(req.Name) && req.Name != assistantwire.ExpandEventTool {
 		return proto.TextResult("This MCP server exposes only A2A tools", true)
 	}
-	meta := map[string]any{"session_id": req.SessionID, "guest": guest, "name": req.Name, "args": req.Args}
+	meta := map[string]any{"session_id": req.SessionID, "guest": guest, "visitor": visitor, "name": req.Name, "args": req.Args}
 	if req.Name == assistantwire.ExpandEventTool {
 		meta["verified_event_caller"] = true
 	}

@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 )
@@ -79,6 +80,15 @@ func WithCodexScanForTest(complete func() bool) NodeOption {
 	return func(n *Node) {
 		if testing.Testing() {
 			n.codices.checked = func() ([]codexProcess, bool) { return nil, complete() }
+		}
+	}
+}
+
+// WithComputerBootForTest says when one test node's computer started, whatever this one says of itself.
+func WithComputerBootForTest(at time.Time) NodeOption {
+	return func(n *Node) {
+		if testing.Testing() {
+			n.starts.computerBootAt = at
 		}
 	}
 }

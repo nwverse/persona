@@ -161,7 +161,7 @@ export function createKiroRuntime({
   }
 
   const rt = createRuntime({ listSessions, listHistory, items, item, image, cursor, start, send, interrupt, modes, models }, {
-    agentPids: [], // every session runs in this process or below it
+    ownProcess: true, // every session runs in this process or below it
     runtime: RUNTIME, name: LABEL, launcher: RUNTIME,
     launchers: launcherList(catalog),
     modelSwitch: true, assistant: true, socketPath, retryMs, log, instance,

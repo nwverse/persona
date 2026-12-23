@@ -141,7 +141,7 @@ done
 `
 }
 
-func newVisitorNodeHarness(t *testing.T, existingHome string, initialStates map[string]json.RawMessage) *visitorNodeHarness {
+func newVisitorNodeHarness(t *testing.T, existingHome string, initialStates map[string]json.RawMessage, opts ...any) *visitorNodeHarness {
 	t.Helper()
 	var home string
 	if existingHome != "" {
@@ -192,9 +192,9 @@ func newVisitorNodeHarness(t *testing.T, existingHome string, initialStates map[
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", filepath.Join(home, "plugin-skills"))
 
 	logBuf := &syncLogBuffer{}
-	n, err := node.New("0.15.0-test", func(_ *node.Methods, _, _ string, l *log.Logger) {
+	n, err := node.New("0.15.0-test", append(opts, func(_ *node.Methods, _, _ string, l *log.Logger) {
 		l.SetOutput(logBuf)
-	})
+	})...)
 	if err != nil {
 		t.Fatalf("node.New: %v", err)
 	}
