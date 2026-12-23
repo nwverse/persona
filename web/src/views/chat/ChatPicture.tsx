@@ -1,6 +1,7 @@
 // A chat picture that keeps trying until it shows or is known to be gone (#39379). Every picture the chat draws from the
 // hub (a message's own images and its `<attached_images>` photos, a work step's thumbnail, a turn's viewed images, a
-// queued message's photos) goes through here, so none is left as the browser's broken-image icon:
+// queued message's photos, a web picture inside a line of text) goes through here, so none is left as the browser's
+// broken-image icon:
 // - its sources in order (the thumbnail or preview, then the original): a failed one is signed once more before the
 //   next is tried (a signature that ran out while a lazy picture waited off screen), and a sign that failed counts as a
 //   failed load (no `src` would otherwise wait for ever);
@@ -19,8 +20,8 @@ import { Icon } from "../../ui/icons";
 import { fetchWithAuth, hasSigParam, isHubApiURL, peekSignedURL, signURL, toHubApiPath } from "../../lib/url-sign-reads";
 
 /** Which picture of the chat: a message's own (message), its attached photo (attached), a work step's (step), a turn's
- *  (turn), a queued message's (queue). */
-export type PictureKind = "message" | "attached" | "step" | "turn" | "queue";
+ *  (turn), a queued message's (queue), a web picture inside a line of text, through the hub (web). */
+export type PictureKind = "message" | "attached" | "step" | "turn" | "queue" | "web";
 /** Which request: the page's own copy (local), the hub's thumbnail, the computer's preview, the file itself. */
 export type PictureStage = "local" | "thumb" | "preview" | "original";
 export type PictureSource = { url: string; stage: PictureStage };
