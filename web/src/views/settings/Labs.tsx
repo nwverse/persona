@@ -25,6 +25,7 @@ import { verifyDrawerLabsSource } from "../../lib/labs-verify-drawer";
 import { uiLabSource } from "../../lib/ui-lab-source";
 import { reviewReportLabsSource } from "../../lib/labs-review-report";
 import { sessionInsightsLabsSource } from "../../lib/labs-session-insights";
+import { stagedNewAgentLabsSource } from "../../lib/labs-staged-new-agent";
 import { graphNarrowLabsSource } from "../../lib/labs-graph-narrow";
 import { readableWorkRowsLabsSource } from "../../lib/labs-readable-work-rows";
 import { timelineHighlightsLabsSource } from "../../lib/labs-timeline-highlights";
@@ -38,6 +39,7 @@ import { MODEL_ROLES_FEATURE } from "../../lib/model-profiles";
 import { useStore } from "../../lib/store";
 import { workspaceLabsSource } from "../../lib/labs-workspace";
 import { selectionAutofocusLabsSource } from "../../lib/labs-selection-autofocus";
+import { directionOutlineLabsSource } from "../../lib/labs-direction-outline";
 import { selectionMenuLabsSource } from "../../lib/labs-selection-menu";
 import { meetingAutoJoinLabsSource } from "./labs-meeting-auto-join";
 import { onlineMeetingsLabsSource } from "./labs-online-meetings";
@@ -66,9 +68,11 @@ const terminalLocalOutput = terminalLocalOutputLabsSource();
 const kbTopicTree = kbTopicTreeLabsSource();
 const sideWorkspace = workspaceLabsSource();
 const sessionInsights = sessionInsightsLabsSource();
+const stagedNewAgent = stagedNewAgentLabsSource();
 const graphNarrow = graphNarrowLabsSource();
 const selectionMenu = selectionMenuLabsSource();
 const selectionAutofocus = selectionAutofocusLabsSource();
+const directionOutline = directionOutlineLabsSource();
 const meetingAutoJoin = meetingAutoJoinLabsSource();
 const onlineMeetings = onlineMeetingsLabsSource();
 function labTocTitle(doc: ConfigurationDocument, group: ConfigurationGroup): string | undefined {
@@ -499,9 +503,11 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
     side_workspace: anchored("side-workspace-lab", form(sideWorkspace)),
     review_report: anchored("review-report-lab", form(reviewReportLabsSource(manager), { fieldBadge: badge("review_report") })),
     session_insights: anchored("session-insights-lab", form(sessionInsights)),
+    staged_new_agent: anchored("staged-new-agent-lab", form(stagedNewAgent)),
     graph_narrow: anchored("graph-narrow-lab", <GraphNarrowLab labCard={labCard} />),
     selection_menu: anchored("selection-menu-lab", form(selectionMenu)),
     selection_autofocus: anchored("selection-autofocus-lab", form(selectionAutofocus)),
+    direction_outline: anchored("direction-outline-lab", form(directionOutline)),
   };
 
   if (!labCard) {
@@ -516,10 +522,10 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
   const categoryCards: Partial<Record<V2CategoryId, readonly (keyof typeof cards)[]>> = {
     appearance: ["rpg_role_icons", "visual_answers", "readable_work_rows", "graph_narrow"],
     "interface-layout": ["focused_directions", "sidebar_keep_place", "code_projects", "sidebar_derived_nav", "side_workspace", "task_detail_tabs", "verify_drawer"],
-    assistant: ["timeline_highlights", "main_context_menu", "session_insights", "selection_menu", "selection_autofocus"],
+    assistant: ["timeline_highlights", "main_context_menu", "session_insights", "selection_menu", "selection_autofocus", "direction_outline"],
     knowledge: ["kb_topic_tree"],
     automation: ["collaboration_workspace", "covered_by_task", "review_report"],
-    agents: ["agents_highlights", "terminal_local_output"],
+    agents: ["agents_highlights", "staged_new_agent", "terminal_local_output"],
     integrations: ["meeting_auto_join", "online_meetings", "health_main_chat", "health_workspace", "health_dashboard", "health_strength_atlas"],
   };
   return (

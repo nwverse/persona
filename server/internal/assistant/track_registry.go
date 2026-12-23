@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/infotagcap"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/spacestore"
 	"github.com/nwverse/persona/server/internal/assistant/trackdispatch"
@@ -69,6 +70,12 @@ const (
 
 var infoCategories = []string{categoryHealth, categoryFinance, categoryRelationships, categoryEmotion, categoryLegalID}
 
+// normalCategories are cats as the manager keeps them: known ones only, each once, in order. ok is false when one was
+// not a known category (it is left out). The tagging normalizes the same way, on the list its Host hands over.
+func normalCategories(cats []string) (out []string, ok bool) {
+	return infotagcap.Normalize(cats, infoCategories)
+}
+
 // validCategories: every one of cats is a known information category.
 func validCategories(cats []string) bool {
 	for _, c := range cats {
@@ -116,6 +123,9 @@ type trackEntry struct {
 	Config assistantwire.TrackKindConfig
 	// Override is what the track sets apart from its kind (config_override), as stored.
 	Override []byte
+	// BoundExtension and BoundInstallation pin the verified extension installation for an extension-kind space.
+	BoundExtension    string
+	BoundInstallation string
 }
 
 // builtinTracks are the tracks every manager has whatever its store holds: the health space, of kind space, with the
@@ -264,7 +274,8 @@ func (s *Service) registry(ctx context.Context) ([]trackEntry, trackdispatch.Kin
 		}
 		e := trackEntry{Supervisor: row.Supervisor, Slug: row.Slug, Kind: row.Kind, Title: row.Title, Icon: row.Icon, Description: row.Description,
 			DefaultCategories: row.DefaultCategories, Template: row.Template, DirName: row.DirName,
-			Archived: row.ArchivedAt != nil, ArchivedAt: row.ArchivedAt, Revision: row.Revision, Override: row.ConfigOverride}
+			Archived: row.ArchivedAt != nil, ArchivedAt: row.ArchivedAt, Revision: row.Revision, Override: row.ConfigOverride,
+			BoundExtension: row.BoundExtension, BoundInstallation: row.BoundInstallation}
 		if e.Kind == "" {
 			e.Kind = trackKindSpace // a row from before kinds were told
 		}
@@ -296,6 +307,7 @@ func (s *Service) tracksChanged() { s.invalidateTracks("", "") }
 // Invalidate and detach the waiting readers together, before a fresh listing
 // can subscribe to the new revision. A failed write only drops cached rows.
 func (s *Service) invalidateTracks(slug, kind string) {
+	s.prefs.profileFlight.Invalidate()
 	s.directionTreeSoon()
 	s.directions.seats.Invalidate()
 	r := &s.trackReg
@@ -321,6 +333,12 @@ func (s *Service) trackEntryOf(ctx context.Context, slug string) (trackEntry, bo
 		}
 	}
 	return trackEntry{}, false
+}
+
+// trackFocus is the registered track entry's default categories and effective tag focus.
+func (s *Service) trackFocus(ctx context.Context, space string) ([]string, []string, bool) {
+	e, ok := s.trackEntryOf(ctx, space)
+	return e.DefaultCategories, e.Config.TagFocus, ok
 }
 
 // trackPolicy is the policy of track space, from what its information carries at least: the main space's (none) has

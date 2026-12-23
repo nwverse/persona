@@ -97,6 +97,10 @@ func (h scheduleHost) DefaultPermissionMode(ctx context.Context) string {
 	return h.s.defaultPermissionMode(ctx)
 }
 
+func (h scheduleHost) DeviceWithErr(ctx context.Context, id string) (assistantwire.Device, bool, error) {
+	return h.s.deviceWithErr(ctx, id)
+}
+
 func (h scheduleHost) DirectionClearInProgress(ctx context.Context, machine string, id string) bool {
 	return h.s.logicalHistory().DirectionClearInProgress(ctx, machine, id)
 }
@@ -253,6 +257,10 @@ func (h scheduleHost) RetargetFormerMainTask(ctx context.Context, t *schedule.Ta
 }
 
 func (h scheduleHost) RunRetry() time.Duration { return h.s.runRetry }
+
+func (h scheduleHost) SpaceDisabled(space string) bool {
+	return space == SpaceHealth && !h.s.healthOn()
+}
 
 func (h scheduleHost) ScheduleConclusionRelay(ctx context.Context) (string, *bool) {
 	v, _ := h.s.settingsLastGood(ctx) // not settings: its hello would ask the nodes after every run

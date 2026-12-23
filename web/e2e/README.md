@@ -653,6 +653,21 @@ opens the long Inbox and records how many rows were there at the first draw (at 
 end, the elements under `main` and the long tasks. Screenshots and `results.json` go to the artifact directory; a
 four-minute watchdog ends the run, and it prints a final pass / fail / timeout line.
 
+## Long tasks with chats side by side (#39416)
+
+```sh
+node web/e2e/split-stream-long-tasks.mjs <web origin> <artifact-directory> [--secs <s>] [--items <n>] [--panes <1-3>] [--slow <cpu x>] [--away <s>] [--plain] [--chromium <executable>]
+```
+
+Opens the split stage with `--panes` Agent chats (3) of `--items` items (2,500) each, as the check below does: invented
+data, no hub. For `--secs` seconds (600) each chat gets five tool calls a second for seven seconds and then an answer
+written over three, a large output now and then, and somebody types in the first one. It prints for every minute how
+many tasks took 50 ms or more, the longest and their sum, how long a key waited to be drawn, and the memory in use. It
+fails when one task takes over a second. What to look at is whether the minutes grow: a page that falls behind does so
+slowly. `--slow 6` stands for a slower computer. `--away 60` stops the page halfway for that long,
+as a computer that sleeps does while the hub goes on, and tells what its return cost. `--plain` leaves the subagents out of the history, so that the page cuts
+each chat to about its newest 128 items, as it does with most chats.
+
 ## Long tasks in a long conversation (#9795)
 
 ```sh
@@ -746,6 +761,22 @@ MOCK_NOTIFICATIONS=1 MOCK_ANSWERED_VIA=1 web/e2e/capture/before-after.sh <before
 Three moments on each side, from the first row with the hands on the keyboard: ↓ ↓ (the row that takes focus), Enter
 (the record's details), Esc (the details closed and the focus back on the row). Before the change the arrows move
 nothing and Esc leaves the panel open, which is what the pair of each shot shows.
+
+## An open main chat catches up after an empty reply (#33472)
+
+```sh
+MOCK_MANAGERS=1 MOCK_ASSISTANT_WORKING=1 web/e2e/capture/before-after.sh <before worktree> <after worktree> web/e2e/chat-catchup.mjs <out directory>
+```
+
+For the merged #33472 comparison, use `dc8f56a563` before and `da55b11c79` after. Append `--skip-build` to reuse
+existing builds of the two revisions. The switches select the mock hub's built-in manager and start its main chat
+working. The script presses Shift after the chat mounts to let IndexedDB hydration finish. The browser supplies one
+unanswered turn with narration, then an idle update. Once the chat confirms **No response returned**, only a newest-page
+read can reveal the final reply and a later owner message.
+After 20 seconds, the before run requires the warning to remain visible with zero newest-page reads during the wait.
+The after run requires both messages, the warning gone, and one to six newest-page reads. The chat stays open
+throughout the wait and the hub receives no writes. Each side adds light and dark desktop transcript crops at
+confirmation and after the wait, plus its checks and read counts in `results.json`.
 
 ## The Terminal page and My terminals (#24421)
 
