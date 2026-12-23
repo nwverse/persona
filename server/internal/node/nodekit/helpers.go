@@ -101,3 +101,11 @@ func LoginShellCmd(ctx context.Context, script string, windowsFn func() (string,
 	cmd.Stdin = nil
 	return cmd
 }
+
+// ComparableMode is a permission mode for comparing: no mode is the default one.
+func ComparableMode(m string) string {
+	if m == "" {
+		return "default"
+	}
+	return m
+}

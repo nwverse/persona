@@ -1661,7 +1661,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if err := preDeliveryErr(); err != nil {
 			return "", err
 		}
-		runningSubagent, editHeldElsewhere := p.agent == "claude" && p.alive() && n.hasRunningSubagent(id), keepSettings && n.conversationEditBlocked(id, nil)
+		runningSubagent := p.agent == "claude" && p.alive() && n.hasRunningSubagent(id)
+		editHeldElsewhere := keepSettings && n.conversationEditBlocked(id, nil)
 		p.mu.Lock()
 		var turnRunning, pendingAsks bool
 		if p.cx != nil {
@@ -1709,7 +1710,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			// Codex background terminals never wake the conversation, which is reported idle once its turn ends: refusing a role
 			// change for them, or for settings kept (#38984) only for them (stale before the refresh above too), deadlocks it for
 			// good (HTTP 409, no Stop). It restarts and cleans the terminals left, a long one the user left running too.
-			active, keepSettings = active && len(p.tasks) == 0, keepSettings && (editHeldElsewhere || p.releaseCompaction || len(p.controls) > 0)
+			active = active && len(p.tasks) == 0
+			keepSettings = keepSettings && (editHeldElsewhere || p.releaseCompaction || len(p.controls) > 0)
 		}
 		active = active || keepSettings && (executionChanged || p.needsRestartForLocked(want)) || mcpSchemaStale && (p.workingLocked() || p.releaseCompaction) || roleChanged && (pendingAsks || turnRunning)
 		cleanCodexTasks := p.cx != nil && len(p.tasks) > 0
@@ -2798,7 +2800,7 @@ func (p *assistantProc) needsRestartForLocked(mode string) bool {
 	}
 	if p.agent == "claude" && p.tui && p.tuiNote == "" {
 		// Interactive Claude Code takes its permission mode as a start flag only (assistant_tui.go).
-		return mode != "" && cmpMode(mode) != cmpMode(p.mode)
+		return mode != "" && nodekit.ComparableMode(mode) != nodekit.ComparableMode(p.mode)
 	}
 	return p.agent == "claude" && mode == proto.ModeBypass && !p.canBypass
 }
@@ -2815,14 +2817,6 @@ func effectiveNoteEffort(effort string, execution modelExecution) string {
 		return execution.Exec.Spec.Effort
 	}
 	return ""
-}
-
-// cmpMode is a permission mode for comparing: no mode is the default one.
-func cmpMode(m string) string {
-	if m == "" {
-		return "default"
-	}
-	return m
 }
 
 // effortNeedsRestartLocked: an interactive process takes its effort as a start flag only, so another one needs a new
