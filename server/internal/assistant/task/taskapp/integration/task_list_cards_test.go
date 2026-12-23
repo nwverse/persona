@@ -65,6 +65,13 @@ func cardsHub(t testing.TB, waiting, working int) func(method, target, body, rol
 			t.Fatal(err)
 		}
 	}
+	// the last waiting task's review also left a question with options, as most decisions do
+	if err := store.PutSetting(ctx, "assistant.acceptance", map[string]any{fmt.Sprintf("todo_%03d", waiting-1): map[string]any{
+		"asked_at": at, "no_card": true, "conclusion": true, "outcome": "decide", "headline": "Which example?", "reason": "Pick one.",
+		"recommend": "Option A", "options": []map[string]string{{"label": "Option A"}, {"label": "Option B"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
 	svc := assistant.New(assistant.Options{Hub: &inboxHub{}, Store: func() assistant.Store { return store }, Logf: t.Logf})
 	return func(method, target, body, role string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, target, strings.NewReader(body))
@@ -149,44 +156,73 @@ func TestTaskListCardsAreForWaitingTasksAlone(t *testing.T) {
 	}
 }
 
-// Another task's change leaves a card's version as it was, so nobody reads its detail again; its own change, Later
-// pressed on another device included, moves its version and the list's revision.
+// Another task's change leaves a card's version as it was, so nobody reads its detail again; its own moves it.
 func TestTaskCardVersionFollowsItsOwnTask(t *testing.T) {
 	do := cardsHub(t, 2, 1)
-	before, res := readCards(t, do, cardsList+"&cards=waiting")
-	if res := do(http.MethodPatch, "/api/v1/tasks/todo_002", `{"title":"Another title"}`, "full"); res.Code != http.StatusOK {
-		t.Fatalf("rename: %d %s", res.Code, res.Body)
-	}
-	other, moved := readCards(t, do, cardsList+"&cards=waiting")
-	for _, id := range []w.TaskID{"todo_000", "todo_001"} {
-		if a, b := cardOf(t, before, id), cardOf(t, other, id); a.Version != b.Version {
-			t.Errorf("%s: another task's change moved its version", id)
+	rename := func(id, title string) {
+		t.Helper()
+		if res := do(http.MethodPatch, "/api/v1/tasks/"+id, fmt.Sprintf(`{"title":%q}`, title), "full"); res.Code != http.StatusOK {
+			t.Fatalf("rename: %d %s", res.Code, res.Body)
 		}
 	}
-	if moved.Header().Get(w.TaskRevisionHeader) == res.Header().Get(w.TaskRevisionHeader) {
-		t.Error("the rename did not move the list's revision")
+	before, _ := readCards(t, do, cardsList+"&cards=waiting")
+	rename("todo_002", "Another title")
+	other, _ := readCards(t, do, cardsList+"&cards=waiting")
+	rename("todo_000", "Its own title")
+	own, _ := readCards(t, do, cardsList+"&cards=waiting")
+	for _, id := range []w.TaskID{"todo_000", "todo_001"} {
+		if cardOf(t, before, id).Version != cardOf(t, other, id).Version {
+			t.Errorf("%s: another task's change moved its version", id)
+		}
+		if moved := cardOf(t, own, id).Version != cardOf(t, other, id).Version; moved != (id == "todo_000") {
+			t.Errorf("%s after todo_000's rename: version moved %v", id, moved)
+		}
 	}
+}
 
-	var round struct {
-		DecisionReview struct {
-			ReviewAt time.Time `json:"review_at"`
-		} `json:"decision_review"`
-	}
-	if err := json.Unmarshal(cardOf(t, other, "todo_000").Task, &round); err != nil {
-		t.Fatal(err)
-	}
-	if res := do(http.MethodPut, "/api/v1/tasks/todo_000/decision-later", fmt.Sprintf(`{"round_at":%q}`, round.DecisionReview.ReviewAt.Format(time.RFC3339Nano)), "full"); res.Code != http.StatusOK {
-		t.Fatalf("later: %d %s", res.Code, res.Body)
-	}
-	after, later := readCards(t, do, cardsList+"&cards=waiting")
-	if card := cardOf(t, after, "todo_000"); card.Version == cardOf(t, other, "todo_000").Version || !strings.Contains(string(card.Task), `"decision_later"`) {
-		t.Errorf("Later is not on the card: %s", card.Task)
-	}
-	if cardOf(t, after, "todo_001").Version != cardOf(t, other, "todo_001").Version {
-		t.Error("Later moved the other card's version")
-	}
-	if later.Header().Get(w.TaskRevisionHeader) == moved.Header().Get(w.TaskRevisionHeader) {
-		t.Error("Later did not move the list's revision: the pages would keep the old list")
+// Later pressed on another device moves the list's revision, so the pages read the list, and what they read says it: a
+// task with a question keeps its card, with the time it was put off to; one without waits on the owner no more.
+func TestLaterOnAnotherDeviceReachesTheList(t *testing.T) {
+	do := cardsHub(t, 2, 1)
+	list, res := readCards(t, do, cardsList+"&cards=waiting")
+	for _, id := range []w.TaskID{"todo_000", "todo_001"} {
+		var row struct {
+			Ask *struct {
+				AskedAt time.Time `json:"asked_at"`
+			}
+			DecisionReview struct {
+				ReviewAt time.Time `json:"review_at"`
+			} `json:"decision_review"`
+		}
+		card := cardOf(t, list, id)
+		if err := json.Unmarshal(card.Task, &row); err != nil {
+			t.Fatal(err)
+		}
+		round := row.DecisionReview.ReviewAt
+		if asks := id == "todo_001"; (row.Ask != nil) != asks {
+			t.Fatalf("%s: a question on the card: %v, want %v: %s", id, row.Ask != nil, asks, card.Task)
+		} else if asks {
+			round = row.Ask.AskedAt
+		}
+		if put := do(http.MethodPut, "/api/v1/tasks/"+id.String()+"/decision-later", fmt.Sprintf(`{"round_at":%q}`, round.Format(time.RFC3339Nano)), "full"); put.Code != http.StatusOK {
+			t.Fatalf("later: %d %s", put.Code, put.Body)
+		}
+		after, later := readCards(t, do, cardsList+"&cards=waiting")
+		if later.Header().Get(w.TaskRevisionHeader) == res.Header().Get(w.TaskRevisionHeader) {
+			t.Errorf("%s: Later did not move the list's revision: the pages would keep the old list", id)
+		}
+		i := slices.IndexFunc(after.Tasks, func(task w.TaskSummary) bool { return task.ID == id })
+		if after.Tasks[i].Phase == w.CoreTaskPhaseNeedsYou {
+			t.Errorf("%s still needs the owner after Later", id)
+		}
+		if row.Ask != nil {
+			if now := cardOf(t, after, id); now.Version == card.Version || !strings.Contains(string(now.Task), `"later_until"`) {
+				t.Errorf("Later is not on the card: %s", now.Task)
+			}
+		} else if slices.ContainsFunc(after.Cards, func(c w.WaitingCard) bool { return c.ID == id }) {
+			t.Errorf("%s keeps a card though it waits on nobody", id)
+		}
+		list, res = after, later
 	}
 }
 
