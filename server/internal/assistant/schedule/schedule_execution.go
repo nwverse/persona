@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"reflect"
 	"slices"
@@ -219,9 +220,12 @@ func (c *Component) taskExecutionOn(ctx context.Context, t Task, machine string,
 		}
 		return ex, nil
 	}
-	d, ok := c.host.Device(ctx, machine)
 	if machine == "" {
 		return ex, c.host.MissingAssistantMachine(ctx)
+	}
+	d, ok, err := c.deviceWithErr(ctx, machine)
+	if err != nil {
+		return ex, deviceInventoryLookupError(err)
 	}
 	if !ok || !d.Online {
 		return ex, i18n.Err("assistant-schedule.execution_offline")
@@ -280,6 +284,25 @@ func (c *Component) taskExecutionOn(ctx context.Context, t Task, machine string,
 		ex.Cwd = ""
 	}
 	return ex, nil
+}
+
+func (c *Component) deviceWithErr(ctx context.Context, id string) (assistantwire.Device, bool, error) {
+	if h, ok := c.host.(interface {
+		DeviceWithErr(context.Context, string) (assistantwire.Device, bool, error)
+	}); ok {
+		return h.DeviceWithErr(ctx, id)
+	}
+	d, ok := c.host.Device(ctx, id)
+	return d, ok, nil
+}
+
+// deviceInventoryLookupError wraps transient inventory query errors so pre-delivery retry recognizes them
+// without misclassifying a failed lookup as execution_offline. Context cancellations stay unretried.
+func deviceInventoryLookupError(err error) error {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return err
+	}
+	return fmt.Errorf("device inventory temporarily unavailable: %w", err)
 }
 
 type taskExecutionEdit struct {

@@ -35,6 +35,8 @@ const (
 	// Grace is how long (minutes) after the morning briefing's time the acceptance reminders wait when that briefing
 	// lists the tasks to verify itself: if it has not gone out by then they are sent one by one as before.
 	Grace = 60
+	// setupTimeout bounds optional weekly setup-suggestion gathering so it cannot stall briefing delivery.
+	setupTimeout = 10 * time.Second
 
 	// Inbox follow-up states (matching internal/assistant/inbox_follow.go).
 	inboxNowWaiting     = "waiting"
@@ -123,7 +125,18 @@ func (r *Runner) Prepare(ctx context.Context, task modapi.BriefTaskInfo, now tim
 	f.Contributions = task.Contributions
 	if r.tasks != nil {
 		// The week's block is marked told when the run ends normally (Reached).
-		f.Setup = r.tasks.SetupFor(ctx, now, f.Loc, f.Lang, f.Web)
+		setupCtx, cancelSetup := context.WithTimeout(ctx, setupTimeout)
+		setup := r.tasks.SetupFor(setupCtx, now, f.Loc, f.Lang, f.Web)
+		setupErr := setupCtx.Err()
+		cancelSetup()
+		if setupErr != nil {
+			if r.logf != nil {
+				r.logf("briefing: setup suggestions skipped: %v", setupErr)
+			}
+			f.Setup = nil
+		} else {
+			f.Setup = setup
+		}
 	}
 	decision, err := call.prepare(ctx, f, false, truncated)
 	if err != nil {

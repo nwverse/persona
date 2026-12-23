@@ -168,7 +168,7 @@ type setupEvidence struct {
 //     started before within setupLookback, never dismissed, and tasks.trust does not hold.
 //   - independent_review: reworks a supervisor sent after the judge had called the work done (review_rework,
 //     judged_done).
-func setupCount(ev setupEvidence, since, now time.Time) map[string]setupNumber {
+func setupCount(ctx context.Context, ev setupEvidence, since, now time.Time) map[string]setupNumber {
 	out := map[string]setupNumber{}
 	add := func(id string, seconds float64) {
 		c := out[id]
@@ -178,27 +178,13 @@ func setupCount(ev setupEvidence, since, now time.Time) map[string]setupNumber {
 	}
 	in := func(at time.Time) bool { return !at.Before(since) && at.Before(now) }
 
-	for _, e := range ev.events {
-		if !in(e.At) {
-			continue
-		}
-		str := func(k string) string { v, _ := e.Detail[k].(string); return v }
-		flag := func(k string) bool { v, _ := e.Detail[k].(bool); return v }
-		switch e.Kind {
-		case "resumed":
-			switch str("hand") { // a row without it does not say the stop was one a switch would have gone on with
-			case handAutoContinue:
-				add(setupAutoContinue, 0)
-			case handDecide:
-				add(setupDecide, 0)
-			case handWake:
-				add(setupWake, 0)
-			}
-		case reviewReworkEvent:
-			if flag("judged_done") {
-				add(setupReview, 0)
-			}
-		}
+	for id, n := range availability.SetupCountEvents(ctx, ev.events, since, now,
+		map[string]string{handAutoContinue: setupAutoContinue, handDecide: setupDecide, handWake: setupWake},
+		reviewReworkEvent, setupReview) {
+		out[id] = setupNumber{n: n}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return out
 	}
 
 	passed, decided := ruleEscalations(ev.events), ruleOwnerDecisions(ev.events)
@@ -211,6 +197,9 @@ func setupCount(ev setupEvidence, since, now time.Time) map[string]setupNumber {
 	}
 	scopes := map[string]*goAheads{}
 	for _, row := range ev.decisions {
+		if ctx != nil && ctx.Err() != nil {
+			return out
+		}
 		if !ruleOwnAnswer(row, passed, decided) {
 			continue
 		}
@@ -252,44 +241,40 @@ func setupCount(ev setupEvidence, since, now time.Time) map[string]setupNumber {
 	}
 
 	// A kind the owner dismissed a plan of is not one they always start.
-	dismissed := map[string]bool{}
-	for _, p := range ev.plans {
-		if p.State != planDismissed {
-			continue
-		}
-		for _, t := range p.Tasks {
-			if ruleStartable(t) {
-				dismissed[trustKey(t)] = true
+	if n := availability.SetupCountPlans(ctx, ev.plans,
+		func(p *TaskPlan) []string {
+			if p.State != planDismissed {
+				return nil
 			}
-		}
-	}
-	started := map[string]bool{} // the kinds the owner started before
-	for _, p := range ev.plans {
-		if p.State != planStarted || ev.health != nil && ev.health(p.Conversation) {
-			continue
-		}
-		kinds := map[string]bool{}
-		owner := true
-		for _, t := range p.Tasks {
-			if !ruleStartable(t) {
-				continue
+			var keys []string
+			for _, t := range p.Tasks {
+				if ruleStartable(t) {
+					keys = append(keys, trustKey(t))
+				}
 			}
-			kinds[trustKey(t)] = true
-			owner = owner && t.OwnerStarted
-		}
-		if len(kinds) == 0 || !owner {
-			continue // nothing in it waited for Start, or the hub started it without asking
-		}
-		repeat := true
-		for k := range kinds {
-			repeat = repeat && started[k] && !dismissed[k] && !trustCovers(ev.trusted, ev.homes, k)
-		}
-		if repeat && in(p.CreatedAt) {
-			add(setupTrust, 0)
-		}
-		for k := range kinds {
-			started[k] = true
-		}
+			return keys
+		},
+		func(p *TaskPlan) (string, time.Time, []string, bool) {
+			if p.State != planStarted {
+				return "", time.Time{}, nil, false
+			}
+			var keys []string
+			for _, t := range p.Tasks {
+				if !ruleStartable(t) {
+					continue
+				}
+				if !t.OwnerStarted {
+					return "", time.Time{}, nil, false
+				}
+				keys = append(keys, trustKey(t))
+			}
+			return p.Conversation, p.CreatedAt, keys, len(keys) > 0
+		},
+		ev.health,
+		func(k string) bool { return trustCovers(ev.trusted, ev.homes, k) },
+		in,
+	); n > 0 {
+		out[setupTrust] = setupNumber{n: n}
 	}
 
 	return out
@@ -395,7 +380,7 @@ func (s *Service) setupRead(ctx context.Context, now time.Time) (setupEvidence, 
 		}
 		return s.ruleTodoScope(ctx, t, seen)
 	}
-	ev.health = func(conversation string) bool { return s.selfPolicy(ctx, conversation).ConfirmOutbound }
+	ev.health = availability.MemoizeConversationBool(func(conversation string) bool { return s.selfPolicy(ctx, conversation).ConfirmOutbound })
 	return ev, nil
 }
 
@@ -425,7 +410,11 @@ func (s *Service) setupFor(ctx context.Context, now time.Time, loc *time.Locatio
 		s.logf("setup suggestions: %v", err)
 		return nil
 	}
-	counts, state := setupCount(ev, now.Add(-setupWindow), now), s.setupStateNow(ctx)
+	counts := setupCount(ctx, ev, now.Add(-setupWindow), now)
+	if ctx.Err() != nil {
+		return nil
+	}
+	state := s.setupStateNow(ctx)
 	cfg := s.settings(ctx)
 	model, name, lowerName, ok := s.availability().SupervisorTier(ctx,
 		s.backgroundOn(cfg) && cfg.BackgroundSupervisor != "" && cfg.BackgroundSupervisor != cfg.Main)

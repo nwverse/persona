@@ -22,8 +22,17 @@ type Briefing interface {
 	Fallback(ctx context.Context, run ScheduleRun, task Task, device assistantwire.Device)
 }
 
+// routineFactsTimeout bounds optional routine fact preparation so it cannot consume the outer dispatch context
+// needed for execution validation and delivery.
+const routineFactsTimeout = 30 * time.Second
+
 func (c *Component) prepareRoutineFacts(ctx context.Context, task *Task, at time.Time, skip func() bool) bool {
-	return c.briefing != nil && task.isBriefing() && c.briefing.Prepare(ctx, task, at, skip)
+	if c.briefing == nil || !task.isBriefing() {
+		return false
+	}
+	factsCtx, cancel := context.WithTimeout(ctx, routineFactsTimeout)
+	defer cancel()
+	return c.briefing.Prepare(factsCtx, task, at, skip)
 }
 
 func (task Task) isBriefing() bool {

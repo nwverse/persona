@@ -51,6 +51,20 @@ func IsInventoryTransient(err error) bool {
 	return botcard.IsInboundTransient(err)
 }
 
+// FindWithErr returns the device matching id from list, preserving a non-nil fetch error instead of
+// collapsing a failed inventory lookup into a missing device.
+func FindWithErr(list []assistantwire.Device, id string, err error) (assistantwire.Device, bool, error) {
+	if err != nil {
+		return assistantwire.Device{}, false, err
+	}
+	for _, d := range list {
+		if d.ID == id {
+			return d, true, nil
+		}
+	}
+	return assistantwire.Device{}, false, nil
+}
+
 // Lookup resolves machine id preferring an online/reachable in-process device before falling back
 // to the hub inventory. When the local summary exists but reports offline/unreachable, Lookup checks
 // the hub inventory in case the machine is connected elsewhere and falls back to the local summary

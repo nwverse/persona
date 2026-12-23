@@ -68,6 +68,20 @@ func TestLookupLocalOfflineChecksHubAndFallsBackToLocal(t *testing.T) {
 	}
 }
 
+func TestFindWithErrPreservesLookupErrors(t *testing.T) {
+	list := []assistantwire.Device{{ID: "box-1", Name: "Box One", Online: true}}
+
+	if _, ok, err := FindWithErr(nil, "box-1", context.DeadlineExceeded); ok || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("FindWithErr on error = (ok=%v, err=%v), want (false, DeadlineExceeded)", ok, err)
+	}
+	if d, ok, err := FindWithErr(list, "box-1", nil); err != nil || !ok || d.ID != "box-1" {
+		t.Fatalf("FindWithErr hit = (%+v, ok=%v, err=%v), want box-1", d, ok, err)
+	}
+	if _, ok, err := FindWithErr(list, "box-missing", nil); err != nil || ok {
+		t.Fatalf("FindWithErr miss = (ok=%v, err=%v), want (false, nil)", ok, err)
+	}
+}
+
 func TestResolveTargetMachinePreservesBindingsAndTransientErrors(t *testing.T) {
 	inventory := map[string]assistantwire.Device{
 		"box-1": {ID: "box-1", Name: "Box One", Online: false, Reachable: false},
