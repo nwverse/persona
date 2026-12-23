@@ -488,6 +488,40 @@ func TestAutoUpdateWaitsWhileAnInterruptedRowIsInDoubt(t *testing.T) {
 	}
 }
 
+// A Resume the node has yet to answer holds the update: the session's row still reads as stopped, and the reconnect
+// would cut the call before its message is typed. The update goes once the node has answered.
+func TestAutoUpdateWaitsForAResumeUnderWay(t *testing.T) {
+	ctx, shutdown := context.WithCancel(context.Background())
+	defer shutdown()
+	logs := &benchLog{}
+	answer := make(chan struct{})
+	_, m, n, calls := stdioMachineWith(t, ctx, false, []proto.Session{stoppedRow("0123456789abcdef")}, func(d *Devices, _ *Machine) {
+		d.logf = func(f string, a ...any) { logs.add(fmt.Sprintf(f, a...)) }
+	})
+	n.mu.Lock()
+	n.onStart = func() { <-answer }
+	n.mu.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		done <- m.call(ctx, "session.start", map[string]any{"resume_session_id": "0123456789abcdef"}, nil)
+	}()
+	eventually(t, 5*time.Second, "the Resume at the node", func() bool { return n.seen("session.start") > 0 })
+	holders, err := m.stdioRestartHolders(ctx)
+	if err != nil || !holders.busy() || holders.describe().text != "1 session is being started or resumed" {
+		t.Fatalf("during the Resume: %+v %v", holders, err)
+	}
+	if got := len(sshCalls(t, calls)); got != 0 {
+		t.Fatalf("the build was sent (%d ssh calls)", got)
+	}
+	close(answer)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if holders, err := m.stdioRestartHolders(ctx); err != nil || holders.busy() {
+		t.Fatalf("after the Resume: %+v %v", holders, err)
+	}
+}
+
 // A wait whose holders stay the same is logged again now and then: it has no time limit.
 func TestLongWaitForIdleIsLoggedAgain(t *testing.T) {
 	var lines []string

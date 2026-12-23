@@ -32,6 +32,7 @@ type buildNode struct {
 	updates int
 	rows    []proto.Session
 	onList  func(context.Context) ([]proto.Session, error)
+	onStart func() // session.start answers once this returns
 }
 
 func (n *buildNode) dial(context.Context) (net.Conn, error) {
@@ -42,7 +43,7 @@ func (n *buildNode) dial(context.Context) (net.Conn, error) {
 		n.calls = append(n.calls, method)
 		info := n.info
 		rows := n.rows
-		onList := n.onList
+		onList, onStart := n.onList, n.onStart
 		if method == "node.update.begin" {
 			n.updates++
 		}
@@ -63,6 +64,10 @@ func (n *buildNode) dial(context.Context) (net.Conn, error) {
 				rows = []proto.Session{}
 			}
 			return map[string]any{"sessions": rows}, nil
+		case "session.start":
+			if onStart != nil {
+				onStart()
+			}
 		case "node.update.begin":
 			return map[string]any{"id": "update-one", "offset": 0}, nil
 		}

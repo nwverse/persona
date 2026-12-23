@@ -44,12 +44,15 @@ func (m *Machine) nodeUpdateBusy(ctx context.Context, handoff bool) (bool, error
 // restartCutsWork rather than by the legacy commit rule, which waits on every Agent at work: a computer with a dozen
 // Agents in herdr panes was never idle by it, and its update never went (#24458). A row that does not say whether its
 // session is at work holds the update too, except one the node marked as a stopped terminal Agent (stoppedInTerminal).
+// So does a start or Resume the node has yet to answer: the restart would cut the call, and a resumed session's row
+// still reads as stopped meanwhile.
 func (m *Machine) stdioRestartHolders(ctx context.Context) (updateHolders, error) {
 	list, err := m.listForUpdate(ctx, false)
 	if err != nil {
 		return updateHolders{}, err
 	}
-	h := updateHolders{unread: list.unread}
+	// Read after the list: a start answered by now has its Agent in its own terminal, or a row that says it starts.
+	h := updateHolders{unread: list.unread, starts: int(m.startsOut.Load())}
 	if list.unread {
 		return h, nil // its rows are not evidence of anything
 	}
@@ -76,10 +79,11 @@ type updateHolders struct {
 	unknown     int             // sessions in a state this hub cannot read
 	unread      bool            // the node's session list was incomplete, or a newer one superseded it
 	own         bool            // the node says itself that a restart would cut work (update_busy)
+	starts      int             // sessions being started or resumed that the node has yet to answer for
 }
 
 func (h updateHolders) busy() bool {
-	return len(h.cuts) > 0 || h.interrupted > 0 || h.unknown > 0 || h.unread || h.own
+	return len(h.cuts) > 0 || h.interrupted > 0 || h.unknown > 0 || h.unread || h.own || h.starts > 0
 }
 
 // updateList is one look at a node's sessions for an update's idle check.
@@ -256,6 +260,13 @@ func (h updateHolders) describe() idleHolders {
 	if h.own {
 		const own = "the node says a restart would cut work (update_busy)"
 		add(own, own)
+	}
+	if h.starts > 0 {
+		text := "1 session is being started or resumed"
+		if h.starts > 1 {
+			text = fmt.Sprintf("%d sessions are being started or resumed", h.starts)
+		}
+		add(text, text)
 	}
 	if h.interrupted > 0 {
 		text := "1 interrupted session shows no proof that it ended"
