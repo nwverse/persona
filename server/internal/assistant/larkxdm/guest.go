@@ -34,18 +34,19 @@ const (
 // record is one sender+chat conversation. Draft and question are stored only for a pending owner decision;
 // terminal records keep metadata and hashes, not the message body.
 type record struct {
-	Key           string `json:"key"`
-	ChatID        string `json:"chat_id"`
-	SenderID      string `json:"sender_id"`
-	MachineID     string `json:"machine_id"`
-	SessionID     string `json:"session_id"`
-	RequestID     string `json:"request_id"`
-	State         string `json:"state"`
-	Started       bool   `json:"started,omitempty"`
-	Answering     bool   `json:"-"`
-	Mode          string `json:"mode"`
-	Review        string `json:"review,omitempty"`
-	OnReviewError string `json:"on_review_error,omitempty"`
+	Key               string `json:"key"`
+	ChatID            string `json:"chat_id"`
+	SenderID          string `json:"sender_id"`
+	MachineID         string `json:"machine_id"`
+	SessionID         string `json:"session_id"`
+	PreboundSessionID string `json:"prebound_session_id,omitempty"`
+	RequestID         string `json:"request_id"`
+	State             string `json:"state"`
+	Started           bool   `json:"started,omitempty"`
+	Answering         bool   `json:"-"`
+	Mode              string `json:"mode"`
+	Review            string `json:"review,omitempty"`
+	OnReviewError     string `json:"on_review_error,omitempty"`
 	// OwnerBoundary is the resolved owner answer boundary for this request (per-visitor rules win over the global
 	// note); it is passed to the review model as data and can only relax business-boundary judgments.
 	OwnerBoundary string `json:"owner_boundary,omitempty"`
@@ -214,6 +215,9 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 			rec.Mode = "auto"
 		}
 	}
+	if isNew {
+		rec.PreboundSessionID = rec.SessionID
+	}
 	rec.At, rec.ExpiresAt = time.Now().UTC(), turn.ExpiresAt
 	rec.Question, rec.Draft, rec.DecisionID, rec.DraftHash, rec.Reason, rec.Error = turn.Question, "", "", "", "", ""
 	if err := b.save(ctx, h); err != nil {
@@ -284,6 +288,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 			b.mu.Lock()
 			if current := b.records[k]; current == rec && current.RequestID == requestID {
 				current.SessionID = freshID
+				current.PreboundSessionID = freshID
 				current.MachineID = machine
 				current.Started = false
 				_ = b.save(ctx, h)

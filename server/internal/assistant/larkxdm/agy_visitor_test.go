@@ -138,6 +138,56 @@ func TestBuiltinAgyDMVisitorStartAndAnswerBinding(t *testing.T) {
 	}
 }
 
+func TestFullSessionPreboundReplyWithoutVisitorStartsBook(t *testing.T) {
+	ctx := context.Background()
+	s, h, _ := newTestService("auto")
+	s.newID = func() string { return "prebound-unrestricted-1" }
+	h.startReturnID = func(testStartCall) string { return "agy-unrestricted-rt-1" }
+
+	turn := basePhase1Turn()
+	turn.Mode = "auto"
+	turn.Review = "rules"
+	turn.FullSession = true
+	turn.RequestID = "om_unrestricted_1"
+	k := key(string(turn.SenderID), string(turn.ChatID))
+	delete(s.book.records, k)
+
+	// Start full session without recording anything in assistant.larkx_dm_visitor_starts
+	// (mirrors unrestricted full-session mode where Visitor=false / DMVisitor="" skips KeepStart).
+	if err := s.Start(ctx, turn); err != nil {
+		t.Fatalf("Start err = %v", err)
+	}
+	if got := s.keptRoot(ctx, "agy-unrestricted-rt-1"); got != "" {
+		t.Fatalf("expected empty visitor_starts book, got %q", got)
+	}
+	rec := s.book.records[k]
+	if rec == nil || rec.SessionID != "agy-unrestricted-rt-1" || rec.PreboundSessionID != "prebound-unrestricted-1" {
+		t.Fatalf("record = %+v, want SessionID=agy-unrestricted-rt-1 PreboundSessionID=prebound-unrestricted-1", rec)
+	}
+
+	// Unrelated sessions and child sessions must still be rejected.
+	for _, bad := range []string{"other-session", "agy-unrestricted-rt-1::child", "prebound-unrestricted-1::child"} {
+		if res := s.ReplyCallBySession(ctx, bad, ReplyTool, json.RawMessage(`{"request_id":"om_unrestricted_1","text":"hijack"}`)); !res.IsError {
+			t.Fatalf("ReplyCallBySession(%q) unexpectedly succeeded: %+v", bad, res)
+		}
+	}
+
+	// Prebound ID (rewritten by node PreboundMCP.Resolve) succeeds on turn 1 even without visitor_starts.
+	if res := s.ReplyCallBySession(ctx, "prebound-unrestricted-1", ReplyTool, json.RawMessage(`{"request_id":"om_unrestricted_1","text":"turn 1 answer"}`)); res.IsError {
+		t.Fatalf("ReplyCallBySession(prebound) failed: %+v", res)
+	}
+
+	// Follow-up turn succeeds with the runtime session ID as well.
+	turn.RequestID = "om_unrestricted_2"
+	turn.Question = "second question?"
+	if err := s.Start(ctx, turn); err != nil {
+		t.Fatalf("follow-up Start err = %v", err)
+	}
+	if res := s.ReplyCallBySession(ctx, "agy-unrestricted-rt-1", ReplyTool, json.RawMessage(`{"request_id":"om_unrestricted_2","text":"turn 2 answer"}`)); res.IsError {
+		t.Fatalf("ReplyCallBySession(runtime) failed: %+v", res)
+	}
+}
+
 func TestStartFailureLogsAndPersistsErrorDetail(t *testing.T) {
 	s, baseHost, _ := newTestService("auto")
 	store := baseHost.store
