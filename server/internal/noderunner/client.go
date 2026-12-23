@@ -3,6 +3,7 @@ package noderunner
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"net"
@@ -23,20 +24,25 @@ type Client struct {
 	scan   *bufio.Scanner
 	mu     sync.Mutex // one write at a time, and none while reattach replaces the connection
 	connMu sync.Mutex
+	next   net.Conn          // guarded by connMu: the connection reattach waits on, for Close to end
 	closed bool              // guarded by connMu
 	ready  runnerproto.Event // the host's ready answer: its output and input watermarks
 
-	runner *runnerproto.Metadata // the runner Next may attach to again; nil for dialControl's client and once the child ended
+	runner *runnerproto.Metadata // the runner Next may attach to again; nil for dialControl's client, once the child ended and once reattach failed
+	id     string                // this client's Handshake.Controller
 	last   uint64                // the last output Next returned
-	spent  bool                  // Next attached again and no event came since
+	back   time.Time             // when Next last returned (at first, when the client attached)
+	slow   bool                  // Next was away for controlWriteWait since the client attached
 	inSeq  uint64                // guarded by mu: the input watermark the host must report
 	final  bool                  // guarded by mu: a stop or an unnumbered input was sent, so never attach again
 }
 
 func Dial(ctx context.Context, m runnerproto.Metadata, last uint64) (*Client, error) {
-	c, err := dialHandshake(ctx, m, m.Handshake(last))
+	hs := m.Handshake(last)
+	hs.Controller = rand.Text()
+	c, err := dialHandshake(ctx, m, hs)
 	if err == nil {
-		c.runner, c.last, c.inSeq = &m, last, c.ready.InSeq
+		c.runner, c.id, c.last, c.inSeq, c.back = &m, hs.Controller, last, c.ready.InSeq, time.Now()
 	}
 	return c, err
 }
@@ -60,6 +66,22 @@ func dialControl(ctx context.Context, m runnerproto.Metadata) (*Client, error) {
 }
 
 func dialHandshake(ctx context.Context, m runnerproto.Metadata, hs runnerproto.Handshake) (*Client, error) {
+	c, err := connect(ctx, m)
+	if err != nil {
+		return nil, err
+	}
+	if err = json.NewEncoder(c.conn).Encode(hs); err == nil {
+		err = c.awaitReady()
+	}
+	if err != nil {
+		c.conn.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+// connect opens a connection to m's host, which does nothing before it reads a handshake.
+func connect(ctx context.Context, m runnerproto.Metadata) (*Client, error) {
 	c, err := (&net.Dialer{}).DialContext(ctx, "unix", m.Socket)
 	if err != nil {
 		return nil, err
@@ -67,20 +89,20 @@ func dialHandshake(ctx context.Context, m runnerproto.Metadata, hs runnerproto.H
 	client := &Client{conn: c, scan: bufio.NewScanner(c)}
 	client.scan.Buffer(make([]byte, 4096), maxFrame)
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-	if err = json.NewEncoder(c).Encode(hs); err == nil {
-		var e runnerproto.Event
-		e, err = client.Next()
-		if err == nil && e.Type != runnerproto.EventReady {
-			err = errors.New(e.Message)
-		}
-		client.ready = e
-	}
-	if err != nil {
-		c.Close()
-		return nil, err
-	}
-	_ = c.SetDeadline(time.Time{})
 	return client, nil
+}
+
+// awaitReady reads the host's answer to the handshake.
+func (c *Client) awaitReady() error {
+	e, err := c.read()
+	if err == nil && e.Type != runnerproto.EventReady {
+		err = errors.New(e.Message)
+	}
+	c.ready = e
+	if err == nil {
+		_ = c.conn.SetDeadline(time.Time{})
+	}
+	return err
 }
 
 // latestJournalSeq returns a retained sequence cursor from the newest segment in eventsDir
@@ -144,17 +166,18 @@ func (c *Client) Send(r runnerproto.Request) error {
 	return err
 }
 
-// Next is the runner's next event. The host drops a controller that does not read for 5 seconds, while the runner, its
-// child and its journal go on: Next then attaches again and goes on after the last output it returned. It fails when
-// that is not possible (reattach), so a caller may take an error for the end of the runner.
+// Next is the runner's next event. The host drops a controller that does not read for controlWriteWait, while the
+// runner, its child and its journal go on: Next then attaches again and goes on after the last output it returned. It
+// fails when that is not possible (reattach), so a caller may take an error for the end of the runner.
 func (c *Client) Next() (runnerproto.Event, error) {
+	c.slow = c.slow || time.Since(c.back) >= controlWriteWait
 	e, err := c.read()
 	if err != nil && c.reattach() {
-		c.spent = true
+		c.slow = false
 		e, err = c.read()
 	}
+	c.back = time.Now()
 	if err == nil {
-		c.spent = false
 		switch e.Type {
 		case runnerproto.EventOutput:
 			c.last = e.Seq
@@ -165,29 +188,53 @@ func (c *Client) Next() (runnerproto.Event, error) {
 	return e, err
 }
 
-// reattach replaces a lost control connection with a new one to the same runner. False when the runner is gone, after
-// Close or a stop, or when the host did not write exactly the inputs sent here: one may have been lost.
+// reattach replaces a control connection the host dropped with a new one to the same runner. Its failure is final. It
+// does not dial after Close or a stop. When another controller took this one's place the host refuses it. A host that
+// does not (Event.Reattach) is dialed only when this client did not read for controlWriteWait: one that was reading was
+// not dropped for it but replaced. False too when the runner is gone, or when the host did not write exactly the
+// inputs sent here: one may have been lost.
 func (c *Client) reattach() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.runner == nil || c.spent || c.final {
+	m := c.runner
+	c.runner = nil
+	if m == nil || !c.slow && !c.ready.Reattach || c.final || c.isClosed() {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	next, err := Dial(ctx, *c.runner, c.last)
+	next, err := connect(ctx, *m)
 	if err != nil {
 		return false
 	}
+	hs := m.Handshake(c.last)
+	hs.Controller, hs.Reattach = c.id, true
+	// Under connMu: once Close returned, no handshake is sent.
+	c.connMu.Lock()
+	c.next = next.conn
+	if err = net.ErrClosed; !c.closed {
+		err = json.NewEncoder(next.conn).Encode(hs)
+	}
+	c.connMu.Unlock()
+	if err == nil {
+		err = next.awaitReady()
+	}
 	c.connMu.Lock()
 	defer c.connMu.Unlock()
-	if c.closed || next.inSeq != c.inSeq {
-		_ = next.Close()
+	c.next = nil
+	if err != nil || c.closed || next.InSeq() != c.inSeq {
+		_ = next.conn.Close()
 		return false
 	}
 	_ = c.conn.Close()
-	c.conn, c.scan = next.conn, next.scan
+	c.conn, c.scan, c.runner = next.conn, next.scan, m
 	return true
+}
+
+func (c *Client) isClosed() bool {
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	return c.closed
 }
 
 func (c *Client) read() (runnerproto.Event, error) {
@@ -205,6 +252,9 @@ func (c *Client) Close() error {
 	c.connMu.Lock()
 	defer c.connMu.Unlock()
 	c.closed = true
+	if c.next != nil {
+		_ = c.next.Close()
+	}
 	return c.conn.Close()
 }
 

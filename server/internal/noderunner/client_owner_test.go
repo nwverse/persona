@@ -1,0 +1,268 @@
+package noderunner
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
+)
+
+// burst makes the child write lines of output, far more than a socket holds.
+func burst(t *testing.T, c *Client, seq uint64, lines int) {
+	t.Helper()
+	send(t, c, runnerproto.Request{Type: runnerproto.RequestInput, Seq: seq, Data: fmt.Appendf(nil, "burst:%d:%s\n", lines, filepath.Join(t.TempDir(), "written"))})
+}
+
+// dropped reports whether the host closed c's connection, without reading from it.
+func dropped(c *Client) bool {
+	return c.Send(runnerproto.Request{Type: runnerproto.RequestHeartbeat}) != nil
+}
+
+// waitDropped returns once the host dropped c, which does not read.
+func waitDropped(t *testing.T, c *Client) {
+	t.Helper()
+	for end := time.Now().Add(30 * time.Second); !dropped(c); time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the host did not drop the client")
+		}
+	}
+}
+
+// holds fails unless c keeps the runner for d: its heartbeats are answered on the connection it has.
+func holds(t *testing.T, c *Client, d time.Duration) {
+	t.Helper()
+	conn := c.conn
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		if err := c.Send(runnerproto.Request{Type: runnerproto.RequestHeartbeat}); err != nil {
+			t.Fatalf("lost the runner: %v", err)
+		}
+		for {
+			_ = c.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+			e, err := c.Next()
+			if err != nil || c.conn != conn {
+				t.Fatalf("lost the runner: %v, same connection %v", err, c.conn == conn)
+			}
+			if e.Type == runnerproto.EventHeartbeat {
+				break
+			}
+		}
+	}
+}
+
+// ended reads c in the background until it fails.
+func ended(c *Client) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		for {
+			if _, err := c.Next(); err != nil {
+				done <- err
+				return
+			}
+		}
+	}()
+	return done
+}
+
+func waitEnded(t *testing.T, done <-chan error, within time.Duration) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(within):
+		t.Fatal("the client did not end")
+	}
+}
+
+// fakeHost accepts control connections and hands each over once its handshake is read.
+func fakeHost(t *testing.T) (runnerproto.Metadata, <-chan net.Conn) {
+	t.Helper()
+	m := runnerproto.Metadata{Conv: "fake", Socket: filepath.Join(runnerDir(t), "s")}
+	ln, err := net.Listen("unix", m.Socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	conns := make(chan net.Conn, 16)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			var hs runnerproto.Handshake
+			if json.NewDecoder(c).Decode(&hs) == nil {
+				conns <- c
+			}
+		}
+	}()
+	return m, conns
+}
+
+func dialFake(t *testing.T, m runnerproto.Metadata, conns <-chan net.Conn) (*Client, net.Conn) {
+	t.Helper()
+	host := make(chan net.Conn, 1)
+	go func() {
+		c := <-conns
+		_, _ = c.Write([]byte(`{"type":"ready","reattach":true}` + "\n"))
+		host <- c
+	}()
+	c, err := Dial(context.Background(), m, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := <-host
+	t.Cleanup(func() { conn.Close() }) // held until then: a collected connection is a closed one
+	return c, conn
+}
+
+func noDial(t *testing.T, conns <-chan net.Conn) {
+	t.Helper()
+	select {
+	case <-conns:
+		t.Fatal("the client dialed again")
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// Close is final for a client blocked in Next, and for one that was away long enough to be dropped.
+func TestClosedClientDoesNotDial(t *testing.T) {
+	for _, away := range []time.Duration{0, 5500 * time.Millisecond} {
+		m, conns := fakeHost(t)
+		c, _ := dialFake(t, m, conns)
+		time.Sleep(away)
+		done := ended(c)
+		time.Sleep(20 * time.Millisecond)
+		c.Close()
+		waitEnded(t, done, time.Second)
+		noDial(t, conns)
+	}
+}
+
+// Close ends an attempt to attach again that waits for the host's answer, and nothing dials after it.
+func TestClientClosedWhileDialing(t *testing.T) {
+	m, conns := fakeHost(t)
+	c, host := dialFake(t, m, conns)
+	host.Close()
+	done := ended(c)
+	second := <-conns
+	c.Close()
+	waitEnded(t, done, time.Second)
+	_ = second.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := second.Read(make([]byte, 1)); err == nil || isTimeout(err) {
+		t.Fatalf("the attempt is still open: %v", err)
+	}
+	noDial(t, conns)
+}
+
+func isTimeout(err error) bool {
+	ne, ok := err.(net.Error)
+	return ok && ne.Timeout()
+}
+
+// A handover closes the old controller while it reads and attaches a new one at once, which keeps the runner.
+func TestHandoverKeepsTheNewController(t *testing.T) {
+	m, _, _ := startHost(t, 0)
+	for range 40 {
+		old := dial(t, m, 0)
+		done := ended(old)
+		old.Close()
+		c := dial(t, m, 0)
+		holds(t, c, 20*time.Millisecond)
+		waitEnded(t, done, time.Second)
+		c.Close()
+	}
+}
+
+// The same with an old controller that the host dropped and that attaches again just then.
+func TestHandoverOfADroppedController(t *testing.T) {
+	m, _, _ := startHost(t, 0)
+	old := dial(t, m, 0)
+	burst(t, old, 1, 3000)
+	waitDropped(t, old)
+	done := ended(old)
+	time.Sleep(time.Duration(time.Now().UnixNano()%3000) * time.Microsecond)
+	old.Close()
+	c := dial(t, m, 0)
+	holds(t, c, 300*time.Millisecond)
+	waitEnded(t, done, time.Second)
+}
+
+// Of two live controllers the last to attach keeps the runner; the other ends and does not come back.
+func TestTwoControllersDoNotReplaceEachOther(t *testing.T) {
+	m, _, _ := startHost(t, 0)
+	first := dial(t, m, 0)
+	done := ended(first)
+	second := dial(t, m, 0)
+	holds(t, second, 300*time.Millisecond)
+	waitEnded(t, done, time.Second)
+}
+
+// So it does when the first was not reading, was dropped for it, and only finds out after the second attached.
+func TestControllerReplacedWhileAway(t *testing.T) {
+	m, _, _ := startHost(t, 0)
+	first := dial(t, m, 0)
+	burst(t, first, 1, 3000)
+	waitDropped(t, first)
+	second := dial(t, m, 0)
+	done := ended(first)
+	holds(t, second, 300*time.Millisecond)
+	waitEnded(t, done, time.Second)
+}
+
+// readBurst reads the outputs from..to of a burst, in order.
+func readBurst(t *testing.T, c *Client, from, to int) {
+	t.Helper()
+	for i := from; i <= to; i++ {
+		e := next(t, c)
+		for e.Type == runnerproto.EventHeartbeat { // an answer to dropped
+			e = next(t, c)
+		}
+		if e.Seq != uint64(i) || string(e.Data) != fmt.Sprintf("offline-%d", i-1) {
+			t.Fatalf("output %d: %+v", i, e)
+		}
+	}
+}
+
+// One that reads all the time, but too slowly for the host to get rid of its output, is dropped and comes back too.
+func TestSlowControllerComesBack(t *testing.T) {
+	m, _, _ := startHost(t, 0)
+	c := dial(t, m, 0)
+	const lines = 3000
+	burst(t, c, 1, lines)
+	i := 1
+	for ; !dropped(c) && i < 30; i++ {
+		readBurst(t, c, i, i)
+		time.Sleep(time.Second)
+	}
+	if !dropped(c) {
+		t.Fatal("the host did not drop the client")
+	}
+	readBurst(t, c, i, lines)
+}
+
+// A controller the host dropped because it did not read goes on after the last output it returned, without a gap or a
+// repeat, and its next input reaches the child once.
+func TestDroppedControllerComesBack(t *testing.T) {
+	m, done, _ := startHost(t, 0)
+	c := dial(t, m, 0)
+	const lines = 3000
+	burst(t, c, 1, lines)
+	waitDropped(t, c)
+	readBurst(t, c, 1, lines)
+	send(t, c, runnerproto.Request{Type: runnerproto.RequestInput, Seq: 2, Data: []byte("after\n")})
+	if e := next(t, c); e.Seq != lines+1 || string(e.Data) != "after" {
+		t.Fatalf("output after the input: %+v", e)
+	}
+	send(t, c, runnerproto.Request{Type: runnerproto.RequestInput, Seq: 3, Data: []byte("quit\n")})
+	if e := next(t, c); e.Type != runnerproto.EventExit {
+		t.Fatalf("exit: %+v", e)
+	}
+	waitExit(t, done)
+	if e, err := c.Next(); err == nil {
+		t.Fatalf("after the end: %+v", e)
+	}
+}
