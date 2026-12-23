@@ -170,9 +170,7 @@ func (c *Client) Send(r runnerproto.Request) error {
 // runner, its child and its journal go on: Next then attaches again and goes on after the last output it returned. It
 // fails when that is not possible (reattach), so a caller may take an error for the end of the runner.
 func (c *Client) Next() (runnerproto.Event, error) {
-	away := time.Since(c.back)
-	c.conn.away += away
-	c.conn.pause += away
+	c.conn.pause += time.Since(c.back)
 	e, err := c.read()
 	if err != nil && c.reattach() {
 		e, err = c.read()
@@ -199,7 +197,7 @@ func (c *Client) reattach() bool {
 	defer c.mu.Unlock()
 	m := c.runner
 	c.runner = nil
-	if m == nil || c.conn.away < controlWriteWait && !c.ready.Reattach || c.final || c.isClosed() {
+	if m == nil || c.conn.behind() < controlWriteWait && !c.ready.Reattach || c.final || c.isClosed() {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -240,22 +238,32 @@ func (c *Client) isClosed() bool {
 
 // controlConn is a control connection that knows how long its client was behind: away from Next while the host may have
 // been waiting for room to write. A Read that leaves space in its buffer emptied the socket, and when more comes after
-// that the host was still writing, so it had not dropped the client by then: only the time since counts. Its fields
+// that the host had not dropped the client by then. One write can span the Read that emptied the socket, but not two:
+// once its first bytes are here the client reads the rest without a pause. So the last two stretches count. The fields
 // belong to Next.
 type controlConn struct {
 	net.Conn
-	away    time.Duration // how long the client was behind
-	pause   time.Duration // the part of away since the last Read
+	before  time.Duration // away between the last two Reads that emptied the socket, once more came after them
+	since   time.Duration // away from then to the last Read
+	pause   time.Duration // away since the last Read
 	emptied bool          // the last Read emptied the socket
 }
 
+func (c *controlConn) behind() time.Duration { return c.before + c.since + c.pause }
+
 func (c *controlConn) Read(b []byte) (int, error) {
+	start := time.Now()
 	n, err := c.Conn.Read(b)
 	if n > 0 {
 		if c.emptied {
-			c.away = c.pause
+			c.before, c.since = c.since, 0
 		}
-		c.pause, c.emptied = 0, n < len(b)
+		c.since, c.pause, c.emptied = c.since+c.pause, 0, n < len(b)
+	} else if time.Since(start) >= time.Second {
+		// The connection ended while this Read waited on an empty socket, and the host drops a client only when the
+		// socket is full. A Read that was slow to return with output says nothing: this process may have been stuck.
+		// One stuck for a second right in the Read that finds the end of a dropped connection is taken for replaced.
+		c.before, c.since, c.pause = 0, 0, 0
 	}
 	return n, err
 }

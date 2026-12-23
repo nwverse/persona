@@ -213,6 +213,9 @@ func TestHandoverOfADroppedController(t *testing.T) {
 		done := ended(old)
 		time.Sleep(time.Duration(time.Now().UnixNano()%3000) * time.Microsecond)
 		old.Close()
+		if !old.ready.Reattach {
+			time.Sleep(50 * time.Millisecond) // an old host may still take the handshake old sent before Close
+		}
 		c := dial(t, m, 0)
 		holds(t, c, 300*time.Millisecond)
 		waitEnded(t, done, time.Second)
@@ -243,6 +246,26 @@ func TestControllerReplacedAfterAStall(t *testing.T) {
 		holds(t, second, 300*time.Millisecond)
 		waitEnded(t, done, time.Second)
 	})
+}
+
+// Nor does it when it caught up and then waited for output, however little came since the stall.
+func TestControllerReplacedWhileWaiting(t *testing.T) {
+	for outputs := range 3 {
+		t.Run(fmt.Sprint(outputs), func(t *testing.T) {
+			m, _, _ := startHost(t, 0)
+			first := dialOld(t, m, 0)
+			first.back = time.Now().Add(-2 * controlWriteWait)
+			done := ended(first)
+			for range outputs {
+				time.Sleep(100 * time.Millisecond)
+				send(t, first, runnerproto.Request{Type: runnerproto.RequestHeartbeat})
+			}
+			time.Sleep(3 * time.Second)
+			second := dialOld(t, m, 0)
+			holds(t, second, 300*time.Millisecond)
+			waitEnded(t, done, time.Second)
+		})
+	}
 }
 
 // So it does when the first was not reading, was dropped for it, and only finds out after the second attached.
@@ -313,4 +336,73 @@ func TestDroppedControllerComesBack(t *testing.T) {
 			t.Fatalf("after the end: %+v", e)
 		}
 	})
+}
+
+// The host drops a client for one output that it could not write in time, also when the client emptied the socket once
+// in that time and neither pause was as long.
+func TestLargeOutputAcrossTwoPauses(t *testing.T) {
+	eachHost(t, func(t *testing.T, dial dialer) {
+		m, _, _ := startHost(t, 0)
+		c := dial(t, m, 0)
+		conn := c.conn
+		read := func(seq uint64) {
+			t.Helper()
+			e := next(t, c)
+			for e.Type == runnerproto.EventHeartbeat { // an answer to dropped
+				e = next(t, c)
+			}
+			if e.Seq != seq {
+				t.Fatalf("output %d, want %d", e.Seq, seq)
+			}
+		}
+		send(t, c, runnerproto.Request{Type: runnerproto.RequestInput, Seq: 1, Data: []byte("large:60000\n")})
+		read(1) // from here on one Read takes all that a small socket holds
+		send(t, c, runnerproto.Request{Type: runnerproto.RequestInput, Seq: 2, Data: []byte("a\n")})
+		read(2) // nothing else is on its way: the socket is empty
+		send(t, c, runnerproto.Request{Type: runnerproto.RequestInput, Seq: 3, Data: []byte("b\nc\nlarge:600000\nend\n")})
+		time.Sleep(3 * time.Second) // the large output fills the socket behind b and c
+		read(3)                     // takes the start of the large output too, and the host writes on
+		waitDropped(t, c)
+		time.Sleep(time.Second)
+		for seq := uint64(4); seq <= 6; seq++ {
+			read(seq)
+		}
+		if c.conn == conn {
+			t.Fatal("the host did not drop the client")
+		}
+	})
+}
+
+// slowConn is a connection whose next Read takes a while, as in a process that is stuck.
+type slowConn struct {
+	net.Conn
+	delay time.Duration
+}
+
+func (c *slowConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	time.Sleep(c.delay)
+	return n, err
+}
+
+// A Read that is slow to return with output does not make up for the pause before it: the host may have dropped the
+// client by then.
+func TestStuckReadKeepsThePause(t *testing.T) {
+	here, host := net.Pipe()
+	defer here.Close()
+	c := &controlConn{Conn: &slowConn{here, 1100 * time.Millisecond}, pause: controlWriteWait}
+	go func() {
+		_, _ = host.Write([]byte("output"))
+		host.Close()
+	}()
+	if n, err := c.Read(make([]byte, 6)); n != 6 || err != nil {
+		t.Fatal(n, err)
+	}
+	c.Conn = here
+	if n, err := c.Read(make([]byte, 6)); n != 0 || err == nil {
+		t.Fatal(n, err)
+	}
+	if c.behind() < controlWriteWait {
+		t.Fatalf("behind for %v", c.behind())
+	}
 }
