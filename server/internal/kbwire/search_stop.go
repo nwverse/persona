@@ -32,10 +32,32 @@ const (
 // SearchStopIsIncomplete reports whether a reason prevents the ordinary completed-empty wording. Result-limit
 // truncation still has hits and is not an interrupted empty search.
 func SearchStopIsIncomplete(reason string) bool {
-	switch reason {
+	switch NormalizeSearchStop(reason) {
 	case SearchStopQueueTimeout, SearchStopScanTruncated, SearchStopPartialResults, SearchStopCanceled, SearchStopIncomplete:
 		return true
 	default:
 		return false
+	}
+}
+
+// NormalizeSearchStop folds an empty or unrecognized value to incomplete so adapters cannot echo arbitrary text or
+// accidentally treat an unknown stop as complete.
+func NormalizeSearchStop(reason string) string {
+	switch reason {
+	case SearchStopComplete, SearchStopQueueTimeout, SearchStopScanTruncated, SearchStopPartialResults,
+		SearchStopResultLimit, SearchStopCanceled, SearchStopIncomplete:
+		return reason
+	default:
+		return SearchStopIncomplete
+	}
+}
+
+// NormalizeSearchCause folds an unrecognized cause to unknown; it never derives a cause from an error string.
+func NormalizeSearchCause(cause string) string {
+	switch cause {
+	case SearchCauseNone, SearchCauseDeadline, SearchCauseCanceled, SearchCauseResultLimit, SearchCauseUnknown:
+		return cause
+	default:
+		return SearchCauseUnknown
 	}
 }

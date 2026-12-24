@@ -519,6 +519,7 @@ func (c *Component) kbSearchRPC(ctx context.Context, search assistantwire.KBSear
 			}
 			return nil, kbRPCError(searchErr)
 		}
+		stopReason = kbwire.NormalizeSearchStop(stopReason)
 		switch stopReason {
 		case kbwire.SearchStopScanTruncated, kbwire.SearchStopPartialResults:
 			if stopCause == kbwire.SearchCauseDeadline {

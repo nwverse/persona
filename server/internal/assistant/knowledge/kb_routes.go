@@ -550,6 +550,10 @@ func (s *Component) routes() {
 				messages := r.URL.Query().Get("messages") != "0"
 				searchCtx, cancelSearch := s.searchContext(r.Context())
 				res, stopReason, stopCause, searchErr := e.SearchTieredResultsContextOutcome(searchCtx, q, kind, messages, 80, skipPath)
+				stopReason = kbwire.NormalizeSearchStop(stopReason)
+				if stopCause != "" {
+					stopCause = kbwire.NormalizeSearchCause(stopCause)
+				}
 				cancelSearch()
 				if r.Context().Err() != nil {
 					return
@@ -604,6 +608,10 @@ func (s *Component) routes() {
 		} else {
 			hits, stopReason, stopCause, searchErr = e.SearchKindFilteredContextOutcome(searchCtx, q, kind, messages, 60, skipPath)
 		}
+		stopReason = kbwire.NormalizeSearchStop(stopReason)
+		if stopCause != "" {
+			stopCause = kbwire.NormalizeSearchCause(stopCause)
+		}
 		cancelSearch()
 		if r.Context().Err() != nil {
 			return
@@ -648,6 +656,8 @@ func writeKBSearchIncomplete(w http.ResponseWriter, reason, cause string) {
 			cause = kbwire.SearchCauseUnknown
 		}
 	}
+	reason = kbwire.NormalizeSearchStop(reason)
+	cause = kbwire.NormalizeSearchCause(cause)
 	message := i18n.Err("assistant-kb_tools.search_incomplete_empty")
 	if reason == kbwire.SearchStopQueueTimeout {
 		message = i18n.Err("assistant-kb_tools.search_queue_timeout")

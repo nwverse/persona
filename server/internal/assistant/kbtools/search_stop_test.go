@@ -108,6 +108,21 @@ func TestSearchToolOnlyUsesCompletedEmptyWording(t *testing.T) {
 			t.Fatalf("result cap should keep its existing truncated_by_limit meaning: %+v", header)
 		}
 	})
+
+	t.Run("unknown reason fails closed without echoing it", func(t *testing.T) {
+		const unexpected = "unclassified-internal-stop-text"
+		out, err := c.formatSearchToolOutput(ctx, query, "", 0, nil, false, false, false, true, unexpected, unexpected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		header := stopSearchHeader(t, out)
+		if header["stop_reason"] != kbwire.SearchStopIncomplete || header["stop_cause"] != kbwire.SearchCauseUnknown {
+			t.Fatalf("unknown stop was not normalized: %+v", header)
+		}
+		if strings.Contains(out, unexpected) {
+			t.Fatalf("adapter echoed an unclassified reason:\n%s", out)
+		}
+	})
 }
 
 func TestScopedSearchEmptyIsIndistinguishableFromCompletedEmpty(t *testing.T) {

@@ -370,15 +370,15 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 func (c *Component) formatSearchToolOutput(ctx context.Context, query, out string, total int, ids []string,
 	truncated, aliasExpanded, partial, indexReady bool, stopReason, stopCause string,
 ) (string, error) {
-	if stopReason == "" {
-		stopReason = kbwire.SearchStopIncomplete
-	}
+	stopReason = kbwire.NormalizeSearchStop(stopReason)
 	if stopCause == "" {
 		if stopReason == kbwire.SearchStopComplete {
 			stopCause = kbwire.SearchCauseNone
 		} else {
 			stopCause = kbwire.SearchCauseUnknown
 		}
+	} else {
+		stopCause = kbwire.NormalizeSearchCause(stopCause)
 	}
 	incomplete := kbwire.SearchStopIsIncomplete(stopReason)
 	partial = partial || incomplete
