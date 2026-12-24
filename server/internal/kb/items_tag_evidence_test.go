@@ -74,8 +74,8 @@ func TestTagItemsPromptUsesCurrentBatchBodyEvidence(t *testing.T) {
 	if view.BodyBytes < 500 {
 		t.Fatalf("BodyBytes = %d, want the stored decoded size", view.BodyBytes)
 	}
-	if n := utf8.RuneCountInString(view.BodyPreview); n < 400 || n > 600 {
-		t.Fatalf("preview runes = %d, want 400..600", n)
+	if n := utf8.RuneCountInString(view.BodyPreview); n != tagItemBodyPreviewRunes {
+		t.Fatalf("preview runes = %d, want exactly %d for a long body", n, tagItemBodyPreviewRunes)
 	}
 	if !strings.HasPrefix(view.BodyPreview, "Opening synthetic evidence") {
 		t.Fatalf("preview does not start with the opening text: %q", view.BodyPreview)

@@ -31,7 +31,8 @@ func (e *Engine) tagPromptItem(it *Item, key string, at time.Time, where string)
 		}
 	}
 	if body != "" {
-		view.BodyPreview = clipRunes(body, tagItemBodyPreviewRunes)
+		// Reserve one rune for the ellipsis appended by clipRunes when the body is longer than the budget.
+		view.BodyPreview = clipRunes(body, tagItemBodyPreviewRunes-1)
 		view.BodyBytes = max(view.BodyBytes, len(body))
 	}
 	return view
