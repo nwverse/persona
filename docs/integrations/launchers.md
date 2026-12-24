@@ -575,6 +575,7 @@ Persona-managed entries swipe to “Delete,” removing the stored key too, with
 | `PUT /api/v1/launchers/{name}` | Edit (`api_key` / `api_key_reference` unchanged if omitted; either replaces the other); Persona-managed only. Fields under “Provider model and gateway parameters” below retain their old values if omitted; so do `display_name` (`""` clears it) and the scope fields (“Device scope and on-demand delivery”). The rest is the provider as `POST` takes it and is sent in full: `base_url` and `model` are required on every `PUT` (a body of `{"own_service":"use"}` alone is refused for its missing Base URL), so a client changes one setting by sending the provider as `GET` returned it with that field changed. The ID is the path's: `name` in the body is ignored |
 | `POST /api/v1/launchers/test` | Test connection (without node, see below): `{name?, base_url?, api?, auth?, api_key?, headers?, model, preset?}` → `{ok, ms, model, error?, code?, auth?}` (`model_not_found` means the gateway is reachable but the selected model is missing or unavailable to this key, unlike a missing endpoint's `not_found`; `quota_exhausted` means HTTP 402 used up the key's budget / quota; `region_blocked` means Anthropic blocked the region and changing keys will not help, see `docs/protocol/protocol.md`). With `preset`, missing address, protocol and model use preset defaults. `auth` is `api_key`, `bearer` or `auto`, and only that header is sent; the answer's `auth` is the method `auto` found (“Authentication method” above) |
 | `POST /api/v1/launchers/discover` | Fetch models: `{name?, base_url?, auth?, api_key?, headers?, agent?}` (`agent`: the agent a provider not saved yet runs, which picks the protocol its gateway's capability report is asked about) → `{models:[{id, name?, context_window?, max_output_tokens?, efforts?, all_efforts?, default_effort?, no_effort?, image_input?, tool_calls?, inherited_from?, price?}], error?, code?}` (the fields under "Connection tests and model discovery"); `auth` as for the test, though the answer never names the method found |
+| `GET` / `PUT /api/v1/launchers/{name}/harnesses` | The harnesses the provider's gateway runs, its own first: `{harnesses: [{runtime, name, launcher?, state, reason?, model?, models?}]}`. `PUT {harnesses: [{runtime, model?}], recheck?}` replaces the ones beside its own; 400 with the reason when the gateway can't run one, 409 when one is still in use or the provider changed meanwhile |
 | `POST /api/v1/launchers/{name}/refresh-models` | Use the saved gateway connection to refresh its catalog and return `{launcher}` with the resulting optional `model_sync` state. The request has no draft fields. |
 | `POST /api/v1/launchers/catalog` | What the built-in catalog knows of model IDs typed by hand (#4975), matched as discovery matches them: `{ids:[…]}` (at most 100, each up to 200 bytes) → `{models:[{id, name?, context_window?, efforts?, default_effort?, inherited_from?, price?}]}`, IDs it knows nothing of left out (an unlisted ID ending in `[1m]` comes back with the 1M window, as discovery gives it). `price` is the model's reference price ("Reference prices" below), so a model only OpenRouter's list prices comes back with its price alone. Reads no gateway, key or stored provider (`assistant/models/models_catalog_routes.go`), so it never answers what only a gateway reports (`max_output_tokens`, `all_efforts`, `no_effort`, `image_input`, `tool_calls`) |
 | `POST /api/v1/launchers/import/parse` | Read a pasted configuration into provider drafts (#5193, feature `launcher_import_parse`): `{text}` (at most 256 KiB) → `{format, drafts:[{label?, aliases?, provider, env_names?, skipped_env?, skipped_headers?, matches?, notes?}], notes:[{code, line?, name?}]}`. Saves nothing and reads no computer; `provider` is a `POST /api/v1/launchers` body carrying the pasted key, never another secret; `matches` are the stored providers on the same Base URL, each with whether its key is the pasted one (`assistant/models/models_import_parse.go`; rules in `docs/assistant/model-config.md`, “Starting a provider from a pasted configuration”). With `launcher_import_link` it also reads import links (`format: "link"`, “Import links” below) |
@@ -648,6 +649,39 @@ A Codex provider (`agent` `codex`) reaches its gateway as a model provider of Pe
   - **Matching.** An id matches an entry when both have the same key: the catalog's (case, the vendor path, `[1m]` and a trailing date dropped) with a dot between two digits written as a dash, so `claude-opus-5-5` is `anthropic/claude-opus-5.5` and `gpt-5.5` is `openai/gpt-5.5`. Two entries with the same key and different prices are both left out. Nothing else is guessed: `-highspeed`, `-mini` or a newer generation is a model of its own.
   - **Thinking levels in the id.** When neither the catalog nor the list prices an id ending in `-low`, `-medium`, `-high` or `-xhigh` (Antigravity's `gemini-4-neon-high`, `claude-opus-5-5-high`), it takes the price of the id without it, if that one has a price. `-max` is not stripped: it is also part of model names (`qwen3.8-max`, `gpt-5.1-codex-max`).
   - **Terms.** The data is OpenRouter's (`THIRD_PARTY_NOTICES.md`, "OpenRouter"); each hub reads it for its own use and nothing of it is kept in this repository.
+
+## Several harnesses on one gateway
+
+Audience: people who reach models through a gateway they added in Settings › Models. A provider runs one agent program,
+its harness (the apps say "engine"): Claude Code unless it names another. Others can be turned on for the same gateway
+in the provider's page (`web/src/views/settings/LauncherHarnesses.tsx`), with nothing entered again.
+
+- **The provider's record does not change.** `harnesses` on the stored launcher names each one turned on, its launcher
+  name (`<provider>-<runtime>`), default model and the models it can use. Every read of the launchers makes each a
+  managed launcher of its own (`launcher_harnesses.go`, `withLauncherHarnesses`) with the provider's address, sealed key,
+  headers, proxy, device scope and computers' own keys, so conversations, Agents, roles and fallbacks run it as they run
+  any launcher. The provider's environment, arguments, tiers and windows stay with its own harness. An older hub ignores
+  the field; an older client lists each launcher in a row of its own.
+- **The gateway is asked first, and no model is run.** Codex needs the Responses API, Claude Code and Oh My Pi the
+  Messages API: the capability report (`GET /v1/model-capabilities`) says so, else an empty request the endpoint must
+  refuse as malformed. Antigravity needs the native Gemini API: `GET /v1beta/models`. A refusal is said in plain words
+  and nothing is saved. Only models of the family the harness is made for are offered.
+- **Cursor** runs only on its own account, so it can't be turned on.
+- Changing the harness of a conversation that has started is a `handoff` (`docs/assistant/execution-spec.md`, "Switch
+  levels"): the app asks first, and a summary goes to a new segment. It is not lossless.
+
+### The matrix
+
+When a gateway has two or more harnesses, the pickers' answer (`GET /api/v1/machines/{mid}/launchers`) lists it in
+`gateways`: its harnesses, its models and, per pair, `ready`, `unavailable` or `unknown` with a reason
+(`launcher_matrix.go`). A computer that is offline or never synced, and a model the gateway said nothing about, are
+`unknown`, never `ready`. The Web's model panel shows it as a grid, a row a harness and a column a model; one cell picks
+both. Columns sort by:
+
+- **Usage** (default): requests by Agents on every computer in the last 30 days (`machine_usage`, by model id without
+  date, window marker or level), whichever provider they went through. Counted at most every ten minutes.
+- **AA index**: the Artificial Analysis Intelligence Index. The hub has no source for it, so `aa_index` is never sent
+  and every model reads "No data"; models without a figure always come last.
 
 ## Direct-API providers
 

@@ -521,6 +521,7 @@ launchers.read       GET /api/v1/launchers
 -                    GET /api/v1/launchers/presets
 -                    GET /api/v1/launchers/quotas
 -                    GET /api/v1/launchers/{name}
+-                    GET /api/v1/launchers/{name}/harnesses
 -                    GET /api/v1/launchers/{name}/quota
 -                    GET /api/v1/launchers/{name}/uses
 -                    GET /api/v1/looks
@@ -1603,6 +1604,7 @@ kb.write             PUT /api/v1/kb/docs/{id}/content
 -                    PUT /api/v1/kb/topics/{id}/organizing
 kb.write             PUT /api/v1/kb/{kind}/{id}
 -                    PUT /api/v1/launchers/{name}
+-                    PUT /api/v1/launchers/{name}/harnesses
 -                    PUT /api/v1/looks/current
 -                    PUT /api/v1/machines/persona-session-filter
 -                    PUT /api/v1/machines/{id}/name
