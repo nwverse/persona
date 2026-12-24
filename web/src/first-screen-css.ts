@@ -5,6 +5,10 @@
 // Build time only.
 import postcss, { type AtRule } from "postcss";
 
+/** The frames of what opens beside or over the conversation (under src/). They draw with the part too, when the whole
+ *  file cannot be had: without their rules the side panel takes the conversation's place. */
+export const FRAMES = ["views/shell/overlays/SidePanel.tsx", "views/shell/overlays/Palette.tsx"];
+
 const NESTED = /^:(?:not|is|where|has|matches|-webkit-any|-moz-any)\(/;
 const CLASS = /\.((?:\\[0-9a-fA-F]{1,6}\s?|\\.|[\w-]|[^\0-\x7F])+)/g;
 const unescape = (name: string) => name.replace(/\\(?:([0-9a-fA-F]{1,6})\s?|(.))/g, (_, hex: string | undefined, char: string) => (hex ? String.fromCodePoint(parseInt(hex, 16)) : char));

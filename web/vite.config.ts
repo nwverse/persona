@@ -8,7 +8,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { brotliCopies, earlyCatalogBytes, EARLY_CATALOG_BUDGET, firstScreenBytes, firstScreenOverBudget, firstScreenRoom, fontStartupScript, gzipBytes, IDLE_TIER_BUDGET, idleImports, localeDirs, preloadAfterBase, preloadScript, standalonePages, startupGaps, startupSurplus, stylesheetScript, type PreloadFiles } from "./src/startup-preload";
 import { codeSplitting } from "./src/chunk-groups";
-import { firstScreenCss } from "./src/first-screen-css";
+import { firstScreenCss, FRAMES } from "./src/first-screen-css";
 import { textScale } from "./src/lib/text-scale";
 import { hasSelectors } from "./src/lib/has-selectors";
 import { classicWorkerProblem } from "./src/sw-entry-check";
@@ -271,12 +271,10 @@ function startupPreload(idle: Set<string>): Plugin {
         if (sheet?.type !== "asset" || others.length) throw new Error(`startup-preload: expected one stylesheet for the page, found ${[whole, ...others].filter(Boolean).join(", ") || "none"}`);
         const direct = group(ctx.chunk.dynamicImports.flatMap((file) => chunks.find((c) => c.fileName === file) ?? []), new Set());
         const before = new Set([...first, ...early, ...direct]);
-        // The frames of what opens over or beside the conversation, which draws with the part too when the whole file
-        // cannot be had: without their rules the side panel takes the conversation's place.
-        const frames = ["SidePanel", "Palette"].map((name) => {
-          const id = normalizePath(fileURLToPath(new URL(`./src/views/shell/overlays/${name}.tsx`, import.meta.url)));
+        const frames = FRAMES.map((file) => {
+          const id = normalizePath(fileURLToPath(new URL(`./src/${file}`, import.meta.url)));
           const code = chunks.map((c) => c.modules[id]?.code).find(Boolean);
-          if (!code) throw new Error(`startup-preload: ${id} is not in the bundle, so the classes of its frame are unknown`);
+          if (!code) throw new Error(`startup-preload: ${id} is not in the bundle, so the classes it draws with are unknown`);
           return code;
         });
         const worker = Object.values(ctx.bundle).filter((f) => f.fileName.includes("markdown.worker"));

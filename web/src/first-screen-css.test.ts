@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
-import { firstScreenCss, neededClasses } from "./first-screen-css";
+import { readFileSync } from "node:fs";
+import { firstScreenCss, FRAMES, neededClasses } from "./first-screen-css";
 
 const strip = (css: string) => css.replace(/\s+/g, "");
 
@@ -24,6 +25,13 @@ describe("the first screen's part of the stylesheet", () => {
 
   it("keeps a rule whose class a script writes with its own escapes", () => {
     expect(firstScreenCss(".content-\\[\\'\\\\201c\\'\\]{color:red}", "content-['\\\\201c']")).toContain("color:red");
+  });
+
+  it("keeps the rules that hold the side panel beside the chat and the search dialog on the screen", () => {
+    const code = FRAMES.map((file) => readFileSync(new URL(`./${file}`, import.meta.url), "utf8")).join("\n");
+    const css = ".lg\\:w-\\(--panel-w\\){width:var(--panel-w)}.lg\\:inset-auto{inset:auto}.lg\\:h-auto{height:auto}.lg\\:shrink-0{flex-shrink:0}.max-h-\\[52vh\\]{max-height:52vh}";
+    expect(strip(firstScreenCss(css, code))).toBe(strip(css));
+    expect(firstScreenCss(css, "")).toBe("");
   });
 
   it("keeps every rule when the code names every class", () => {
