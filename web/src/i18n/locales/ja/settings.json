@@ -76,6 +76,8 @@
   "test_again": "再テスト",
   "test": "接続テスト",
   "managed": "Persona が管理",
+  "builtin_launcher": "組み込みランチャー",
+  "unknown_launcher_source": "提供元不明",
   "zshrc_function": "{file} の関数",
   "path_script": "PATH 上のスクリプト",
   "hidden": "非表示",

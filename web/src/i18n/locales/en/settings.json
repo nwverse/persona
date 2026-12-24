@@ -76,6 +76,8 @@
   "test_again": "Test again",
   "test": "Test",
   "managed": "Managed by Persona",
+  "builtin_launcher": "Built-in launcher",
+  "unknown_launcher_source": "Unknown source",
   "zshrc_function": "Function in {file}",
   "path_script": "Script on PATH",
   "hidden": "Hidden",
