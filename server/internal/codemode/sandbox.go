@@ -20,6 +20,7 @@ import (
 	"github.com/dop251/goja"
 	"github.com/dop251/goja/ast"
 	"github.com/dop251/goja/parser"
+	"github.com/dop251/goja/token"
 )
 
 // Hard guardrails enforced by Executor.
@@ -1238,63 +1239,176 @@ func validateWriteIntents(code string, run *sandboxRun) error {
 		// Syntax errors are reported by the VM with its existing parser message.
 		return nil
 	}
-	var coded error
-	functionDepth := 0
-	var visit func(reflect.Value)
-	visit = func(v reflect.Value) {
-		if coded != nil || !v.IsValid() {
-			return
-		}
-		switch v.Kind() {
-		case reflect.Ptr, reflect.Interface:
-			if v.IsNil() {
-				return
-			}
-			visit(v.Elem())
-		case reflect.Struct:
-			if v.CanAddr() {
-				if node, ok := v.Addr().Interface().(ast.Node); ok {
-					// The VM wraps the source in an immediately invoked async
-					// function. Skip nested function bodies because they may never
-					// execute; the runtime gate checks calls when they are invoked.
-					if _, function := node.(*ast.FunctionLiteral); function && functionDepth > 0 {
-						return
-					}
-					if _, arrow := node.(*ast.ArrowFunctionLiteral); arrow && functionDepth > 0 {
-						return
-					}
-					if _, function := node.(*ast.FunctionLiteral); function {
-						functionDepth++
-						defer func() { functionDepth-- }()
-					}
-					if call, ok := node.(*ast.CallExpression); ok {
-						if _, ok := writeCallName(call.Callee); ok && len(call.ArgumentList) > 0 {
-							if literal, ok := call.ArgumentList[0].(*ast.StringLiteral); ok {
-								tool := literal.Value.String()
-								if reason := run.writeUnsupportedReason(tool); reason != "" {
-									run.recordError(tool, "write_not_allowed", reason)
-									coded = NewCodedError("write_not_allowed", reason)
-									return
-								}
-							}
-						}
-					}
-				}
-			}
-			for i := 0; i < v.NumField(); i++ {
-				field := v.Field(i)
-				if field.CanInterface() {
-					visit(field)
-				}
-			}
-		case reflect.Slice, reflect.Array:
-			for i := 0; i < v.Len(); i++ {
-				visit(v.Index(i))
+
+	// The parsed program is the wrapper IIFE. Validate only the wrapper's
+	// direct statements; the function itself executes immediately, while nested
+	// function bodies may be deferred. Calls inside branches, loops, handlers,
+	// ternaries, or short-circuit expressions are checked when reached by the
+	// runtime write gate.
+	body := program.Body
+	if expression, ok := firstExpression(program.Body); ok {
+		if call, ok := expression.(*ast.CallExpression); ok {
+			if function, ok := call.Callee.(*ast.FunctionLiteral); ok && function.Body != nil {
+				body = function.Body.List
 			}
 		}
 	}
-	visit(reflect.ValueOf(program))
-	return coded
+	for _, statement := range body {
+		if err := checkInevitableWriteStatement(statement, run); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func firstExpression(statements []ast.Statement) (ast.Expression, bool) {
+	if len(statements) != 1 {
+		return nil, false
+	}
+	expression, ok := statements[0].(*ast.ExpressionStatement)
+	if !ok {
+		return nil, false
+	}
+	return expression.Expression, true
+}
+
+func checkInevitableWriteStatement(statement ast.Statement, run *sandboxRun) error {
+	switch s := statement.(type) {
+	case *ast.BlockStatement:
+		for _, child := range s.List {
+			if err := checkInevitableWriteStatement(child, run); err != nil {
+				return err
+			}
+		}
+	case *ast.ExpressionStatement:
+		return checkInevitableWriteExpression(s.Expression, run)
+	case *ast.ReturnStatement:
+		return checkInevitableWriteExpression(s.Argument, run)
+	case *ast.ThrowStatement:
+		return checkInevitableWriteExpression(s.Argument, run)
+	case *ast.VariableStatement:
+		for _, binding := range s.List {
+			if err := checkInevitableWriteExpression(binding.Initializer, run); err != nil {
+				return err
+			}
+		}
+	case *ast.LexicalDeclaration:
+		for _, binding := range s.List {
+			if err := checkInevitableWriteExpression(binding.Initializer, run); err != nil {
+				return err
+			}
+		}
+	case *ast.EmptyStatement:
+		// Nothing to execute.
+	case *ast.IfStatement, *ast.WhileStatement, *ast.DoWhileStatement,
+		*ast.ForStatement, *ast.ForInStatement, *ast.ForOfStatement,
+		*ast.SwitchStatement, *ast.TryStatement, *ast.WithStatement,
+		*ast.LabelledStatement, *ast.FunctionDeclaration, *ast.ClassDeclaration:
+		// Control flow and deferred function/class bodies are not guaranteed to
+		// run. The runtime gate validates their write calls when reached.
+	default:
+		// Keep syntax we do not model conservative: do not preflight possible
+		// writes inside an unknown statement shape.
+	}
+	return nil
+}
+
+func checkInevitableWriteExpression(expr ast.Expression, run *sandboxRun) error {
+	if expr == nil {
+		return nil
+	}
+
+	switch e := expr.(type) {
+	case *ast.CallExpression:
+		if err := checkWriteCall(e, run); err != nil {
+			return err
+		}
+		return checkInevitableWriteExpression(e.Callee, run)
+	case *ast.NewExpression:
+		return checkInevitableWriteExpression(e.Callee, run)
+	case *ast.AwaitExpression:
+		return checkInevitableWriteExpression(e.Argument, run)
+	case *ast.YieldExpression:
+		return checkInevitableWriteExpression(e.Argument, run)
+	case *ast.UnaryExpression:
+		return checkInevitableWriteExpression(e.Operand, run)
+	case *ast.AssignExpression:
+		return checkInevitableWriteExpression(e.Left, run)
+	case *ast.BinaryExpression:
+		// &&, || and ?? can skip the right operand; only the left operand is
+		// guaranteed to execute. Other binary operators evaluate both sides.
+		if e.Operator == token.LOGICAL_AND || e.Operator == token.LOGICAL_OR || e.Operator == token.COALESCE {
+			return checkInevitableWriteExpression(e.Left, run)
+		}
+		if err := checkInevitableWriteExpression(e.Left, run); err != nil {
+			return err
+		}
+		return checkInevitableWriteExpression(e.Right, run)
+	case *ast.ConditionalExpression:
+		return checkInevitableWriteExpression(e.Test, run)
+	case *ast.SequenceExpression:
+		for _, child := range e.Sequence {
+			if err := checkInevitableWriteExpression(child, run); err != nil {
+				return err
+			}
+		}
+	case *ast.DotExpression:
+		return checkInevitableWriteExpression(e.Left, run)
+	case *ast.BracketExpression:
+		if err := checkInevitableWriteExpression(e.Left, run); err != nil {
+			return err
+		}
+		return checkInevitableWriteExpression(e.Member, run)
+	case *ast.ObjectLiteral:
+		for _, property := range e.Value {
+			if err := checkInevitableWriteExpression(property, run); err != nil {
+				return err
+			}
+		}
+	case *ast.PropertyShort:
+		return checkInevitableWriteExpression(e.Initializer, run)
+	case *ast.PropertyKeyed:
+		if err := checkInevitableWriteExpression(e.Key, run); err != nil {
+			return err
+		}
+		return checkInevitableWriteExpression(e.Value, run)
+	case *ast.ArrayLiteral:
+		for _, child := range e.Value {
+			if err := checkInevitableWriteExpression(child, run); err != nil {
+				return err
+			}
+		}
+	case *ast.SpreadElement:
+		return checkInevitableWriteExpression(e.Expression, run)
+	case *ast.TemplateLiteral:
+		for _, child := range e.Expressions {
+			if err := checkInevitableWriteExpression(child, run); err != nil {
+				return err
+			}
+		}
+	case *ast.FunctionLiteral, *ast.ArrowFunctionLiteral:
+		// Deferred; runtime gate handles calls when invoked.
+	default:
+		// Identifiers and literals contain no calls. Unknown expression shapes
+		// are not preflighted rather than guessed.
+	}
+	return nil
+}
+
+func checkWriteCall(call *ast.CallExpression, run *sandboxRun) error {
+	if _, ok := writeCallName(call.Callee); !ok || len(call.ArgumentList) == 0 {
+		return nil
+	}
+	literal, ok := call.ArgumentList[0].(*ast.StringLiteral)
+	if !ok {
+		return nil
+	}
+	tool := literal.Value.String()
+	if reason := run.writeUnsupportedReason(tool); reason != "" {
+		run.recordError(tool, "write_not_allowed", reason)
+		return NewCodedError("write_not_allowed", reason)
+	}
+	return nil
 }
 
 func writeCallName(expr ast.Expression) (string, bool) {

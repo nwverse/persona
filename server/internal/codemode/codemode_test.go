@@ -965,4 +965,32 @@ func TestWritePreflightBeforeToolCalls(t *testing.T) {
 	if err != nil || unknown.OK() || !strings.Contains(unknown.Error(), "not_a_tool") {
 		t.Fatalf("unknown target preflight = %+v err=%v", unknown, err)
 	}
+
+	for _, tc := range []struct {
+		code    string
+		wantErr bool
+	}{
+		{`if (false) { await requestWrite("kb_update", {id: "x"}, "x"); } return "ok";`, false},
+		{`if (false && await tools.kb_search({})) { requestWrite("kb_update", {}); } return "ok";`, false},
+		{`false && requestWrite("kb_update", {}); return "ok";`, false},
+		{`true ? requestWrite("kb_update", {}) : null; return "ok";`, true},
+		{`for (let i = 0; i < 0; i++) { requestWrite("kb_update", {}); } return "ok";`, false},
+		{`try { requestWrite("kb_update", {}); } catch (e) {} return "ok";`, true},
+	} {
+		before := calls.Load()
+		outcome, execErr := exec.Execute(context.Background(), NewRequest(tc.code))
+		if execErr != nil {
+			t.Fatalf("execution error for code=%s: %v", tc.code, execErr)
+		}
+		if tc.wantErr {
+			if outcome.OK() || !strings.Contains(outcome.Error(), "kb_update") {
+				t.Fatalf("runtime gate must reject conditionally executed write: code=%s outcome=%+v", tc.code, outcome)
+			}
+		} else if !outcome.OK() {
+			t.Fatalf("non-inevitable write must not trigger preflight: code=%s outcome=%+v", tc.code, outcome)
+		}
+		if got := calls.Load() - before; got != 0 {
+			t.Fatalf("non-inevitable branch executed tool calls: code=%s calls=%d", tc.code, got)
+		}
+	}
 }

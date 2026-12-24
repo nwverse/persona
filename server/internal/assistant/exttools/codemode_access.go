@@ -138,6 +138,19 @@ type accessRegistry interface {
 	ToolAccess(name string) (known, readOnly bool)
 }
 
+// connectorAccess combines connector ownership with authoritative access.
+type connectorAccess interface {
+	ConnectorOwner
+	accessRegistry
+}
+
+// codeWriteNameAllowed keeps the discovery projection and offer check aligned.
+func codeWriteNameAllowed(name string, p accessRegistry) bool {
+	connector, ok := p.(connectorAccess)
+	return ownercard.IsTodoUpdateTool(name) || name == "message_send" || ownercard.BuiltinWrite(name) ||
+		(ok && ConnectorWrite(connector, name))
+}
+
 // AccessFor classifies one tool from the authoritative registry first and the
 // conservative built-in read table second; unknown/unclassified fail closed to write.
 // The production extmgr.Manager.ToolAccess already contains its own panic guard.
@@ -156,7 +169,7 @@ func AccessFor(name string, p accessRegistry) proto.ToolAccess {
 	return proto.ToolAccessWrite
 }
 
-func ConnectorWrite(p Provider, name string) bool {
+func ConnectorWrite(p connectorAccess, name string) bool {
 	if p == nil || !p.ConnectorTool(name) {
 		return false
 	}
@@ -164,14 +177,10 @@ func ConnectorWrite(p Provider, name string) bool {
 	return known && !readOnly
 }
 
-func codeWriteNameAllowed(name string, p Provider) bool {
-	return ownercard.IsTodoUpdateTool(name) || name == "message_send" || ownercard.BuiltinWrite(name) || ConnectorWrite(p, name)
-}
-
 // CodeWriteTargetNames returns the visible tools this session can pass to
 // code_exec requestWrite/plan.add. It is only a discovery projection; every
 // call still passes through the manager's approval and audit chain.
-func CodeWriteTargetNames(p Provider, tools []proto.Tool) []string {
+func CodeWriteTargetNames(p accessRegistry, tools []proto.Tool) []string {
 	names := make([]string, 0)
 	for _, tool := range tools {
 		if codeWriteNameAllowed(tool.Name, p) && AccessFor(tool.Name, p) == proto.ToolAccessWrite {
@@ -184,7 +193,7 @@ func CodeWriteTargetNames(p Provider, tools []proto.Tool) []string {
 
 // CodeWriteTargetsForReply adds the target list to a write-capable discovery
 // reply. Read and worker replies intentionally omit it.
-func CodeWriteTargetsForReply(out map[string]any, p Provider, tools []proto.Tool) {
+func CodeWriteTargetsForReply(out map[string]any, p accessRegistry, tools []proto.Tool) {
 	level, _ := out[CodeModeLevelWireKey].(codemode.Level)
 	if !level.AllowsWrite() {
 		return
@@ -250,5 +259,6 @@ func DiscoveryToolsWithLevel(out map[string]any, raw any, p accessRegistry, leve
 	}
 	out[CodeModeWireKey] = effective.AllowsRead()
 	out[CodeModeLevelWireKey] = effective
+	CodeWriteTargetsForReply(out, p, tools)
 	return tools, ok, guest
 }

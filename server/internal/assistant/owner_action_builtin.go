@@ -166,51 +166,11 @@ func (s *Service) finishOwnerBuiltin(ctx context.Context, execution ownerActionE
 }
 
 func (s *Service) codeWriteDenialReason(ctx context.Context, machine string, p mcpdedup.Request) string {
-	session := p.SessionID()
-	if !p.ValidCodeWrite() {
-		return "The Code Mode write request is invalid or not bound to this assistant session; call the write tool directly with a fresh op id."
-	}
-	level := s.CodeModeLevel(ctx)
-	if !level.AllowsWrite() {
-		return fmt.Sprintf("Code Mode is %q in this conversation, so requestWrite is unavailable; use the normal write tool directly.", level)
-	}
-	if toolSetOf(ctx) != "" {
-		return "Code Mode writes are unavailable in this restricted tool set; use the normal write tool directly."
-	}
-	if origin := p.Origin(); origin != "" && origin != OriginUser {
-		return "Code Mode writes from this conversation origin are not allowed; use the normal write tool directly."
-	}
-	if s.isBackgroundSession(ctx, session) {
-		return "Code Mode writes are unavailable in a background supervisor conversation; use the normal write tool directly."
-	}
-	if s.isRoom(session) {
-		return "Code Mode writes are unavailable in a meeting room; use the normal write tool directly."
-	}
-	if s.isGuest(ctx, machine, session) {
-		return "Code Mode writes are unavailable for guests; use the normal guest tool path."
-	}
-	if s.visitor(ctx, machine, session) != "" {
-		return "Code Mode writes are unavailable for visitor conversations; use the normal tool path."
-	}
-	if !s.assistantCaller(ctx, machine, session) {
-		return "This process is not the attested owner assistant for this session; use the normal write tool from that conversation."
-	}
-	if p.Name() != ownerActionPrepareTool {
-		if _, err := s.codeWriteOffer(ctx, machine, session, p.Name()); err != nil {
-			message := err.Error()
-			if !strings.Contains(message, "not supported for Code Mode writes") &&
-				!strings.Contains(message, "not in the current conversation") {
-				message = "this tool is not available for Code Mode writes in the current session"
-			}
-			return fmt.Sprintf("Tool %q cannot be written through code_exec: %s. Use the normal tool outside code_exec, or the session’s offered tool-search/dispatch path.", p.Name(), message)
-		}
-	}
-	return ""
-}
-
-func (s *Service) codeWriteTarget(ctx context.Context, machine, session, name string) bool {
-	_, err := s.codeWriteOffer(ctx, machine, session, name)
-	return err == nil
+	return exttools.DenyCodeWrite(ctx, machine, p, exttools.CodeWriteFacts{
+		Level: s.CodeModeLevel(ctx), ToolSet: toolSetOf(ctx), Background: s.isBackgroundSession(ctx, p.SessionID()),
+		Room: s.isRoom(p.SessionID()), Guest: s.isGuest(ctx, machine, p.SessionID()), Visitor: s.visitor(ctx, machine, p.SessionID()),
+		Assistant: s.assistantCaller(ctx, machine, p.SessionID()), Catalog: s.sessionMCPToolsChecked,
+	}, s.ext)
 }
 
 func (s *Service) codeWriteOffer(ctx context.Context, machine, session, name string) (string, error) {
