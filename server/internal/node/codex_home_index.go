@@ -6,8 +6,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -329,9 +329,9 @@ func (i *codexHomeIndex) logUnavailable(home string, failure codexHomeFailure) {
 	if failure.refresh == nil {
 		failure.refresh = c.refresh.Load()
 	}
-	var refreshMS int64
+	var refreshStarted time.Time
 	if refresh := failure.refresh; refresh != nil {
-		refreshMS = max(0, now.Sub(refresh.started).Milliseconds())
+		refreshStarted = refresh.started
 		if failure.scan == nil {
 			failure.scan = refresh.indexRun
 		}
@@ -340,15 +340,17 @@ func (i *codexHomeIndex) logUnavailable(home string, failure codexHomeFailure) {
 			rows = len(refresh.previous.rollouts)
 		}
 	}
-	var scanMS, probeMS int64
+	var scanStarted, probeStarted time.Time
 	if failure.scan != nil {
-		scanMS = max(0, now.Sub(failure.scan.started).Milliseconds())
+		scanStarted = failure.scan.started
 	}
 	if failure.probe != nil {
-		probeMS = max(0, now.Sub(failure.probe.started).Milliseconds())
+		probeStarted = failure.probe.started
 	}
-	i.logf("codex home unavailable home=%q reason=%s snapshot_rows=%d scan_ms=%d probe_ms=%d refresh_ms=%d suppressed=%d holder=%s held_ms=%d",
-		home, failure.reason, rows, scanMS, probeMS, refreshMS, suppressed, firstNonEmpty(failure.holder, "-"), failure.held.Milliseconds())
+	i.logf("%s", codexhome.UnavailableLogLine(codexhome.NewUnavailableLogInfo(
+		home, failure.reason, failure.holder, failure.held, rows, suppressed, now,
+		scanStarted, probeStarted, refreshStarted,
+	)))
 }
 
 // codexHomeStalled reports whether home already has a scan or probe that overran its wait

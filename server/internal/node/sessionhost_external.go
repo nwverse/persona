@@ -361,12 +361,12 @@ type agyCompanion struct {
 func (c *agyCompanion) binPath() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.bin.path
+	return c.bin.Path
 }
 
 func (c *agyCompanion) updateBin(bin agyBinary) {
 	c.mu.Lock()
-	changed := c.bin.path != bin.path
+	changed := c.bin.Path != bin.Path
 	c.bin = bin
 	c.mu.Unlock()
 	if !changed || c.runner == nil || !runnerHandoverPossible() {
@@ -469,6 +469,7 @@ func (rh *RuntimeHost) expectAgyCompanion() {
 		rh.agy().expected = string(e.Conv)
 		rh.agy().instance, rh.agy().pid, rh.agy().bin = state.Instance, e.ChildPID, state.AgyBin
 		rh.agy().hello = companionHello{}
+		rh.agy().childStart, rh.agy().reconnectBy = e.ChildStart, time.Now().Add(companionHelloGrace)
 		rh.agy().mu.Unlock()
 		return
 	}
@@ -505,7 +506,7 @@ func (rh *RuntimeHost) takeAdoptedAgy(ctx context.Context) (*agyCompanion, bool)
 			if expected != "" {
 				rh.agy().mu.Lock()
 				if rh.agy().expected == expected {
-					rh.agy().expected, rh.agy().instance, rh.agy().pid, rh.agy().bin = "", "", 0, ""
+					rh.agy().expected, rh.agy().instance, rh.agy().pid, rh.agy().bin, rh.agy().childStart = "", "", 0, "", ""
 				}
 				rh.agy().mu.Unlock()
 			}

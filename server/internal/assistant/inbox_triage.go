@@ -565,14 +565,15 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 			return "", err
 		}
 		text = strings.TrimSpace(text)
-		hit := quotesAny(text, neverQuote)
+		hit := inboxcontext.QuotesAny(text, neverQuote)
 		if hit == "" {
+			defer func() { s.outboundComposers().RecordFrozenRenderAborted(authorization.compose) }()
 			if composeMode == outboundcompose.ModeEnforce {
 				if res, ran := s.enforceComposeInboxReply(cctx, composeSnapBase.WithDraft(text)); ran {
-					if res.PendingActionID() != "" {
+					if res.PendingActionID() != "" || res.EventID() != "" {
 						authorization.compose = &res
 					}
-					if res.Composed() && strings.TrimSpace(res.FinalText()) != "" && res.FinalText() != text && quotesAny(res.FinalText(), neverQuote) == "" {
+					if res.Composed() && strings.TrimSpace(res.FinalText()) != "" && res.FinalText() != text && inboxcontext.QuotesAny(res.FinalText(), neverQuote) == "" {
 						text, authorization.composeApplied = res.FinalText(), true
 					}
 				}
@@ -626,7 +627,11 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 					authorization.textPolicy = snap
 				}
 			}
-			return s.finishOnDemandDraft(cctx, id, text, authorization, publishedVersion)
+			out, fErr := s.finishOnDemandDraft(cctx, id, text, authorization, publishedVersion)
+			if fErr == nil {
+				s.outboundComposers().RecordFrozenRendered(authorization.compose, out)
+			}
+			return out, fErr
 		}
 		if d.Rewrite {
 			s.logf("inbox: draft for %s withheld: the rewrite still repeats a sentence an extension marked never to quote", id)
@@ -772,7 +777,7 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 		composeAnnotated = authorization.composeApplied || missingDec || dialectRes
 	}
 	g := &InboxSuggestion{Version: nextSeq + 1, Kind: SuggestReply, Text: text, Note: composeNote, At: now,
-		SourceOf: suggestionReplyTarget(it), MailTarget: mailTarget(*it), OnDemand: publishedBy == "",
+		SourceOf: suggestionReplyTarget(it), MailTarget: mailTargetOf(it.Mail), OnDemand: publishedBy == "",
 		PublishedByExtension: publishedBy, PublishedByExtensionName: publishedByName,
 		ReplyPublicationPending: true, LintReport: wireLint, TelemetryLintReport: rawLint, ComposeAnnotated: composeAnnotated, ToneCard: authorization.card,
 		DraftSeq: authorization.draftSeq, DraftSeqKnown: authorization.draftSeqKnown}

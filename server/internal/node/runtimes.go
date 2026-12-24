@@ -18,10 +18,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -120,6 +122,9 @@ type runtimeHello struct {
 		// GuestIsolation: verified runtime enforces Guest isolation (stripped tools, isolated setup, strict MCP allowlist,
 		// clean teardown) for guest conversations such as meeting.room (#20011). Opt-in; default false.
 		GuestIsolation bool `json:"guest_isolation,omitempty"`
+		// RouterIsolation: runtime enforces router session isolation (empty builtin_tools, default permission_mode,
+		// and explicit router_isolated confirmation on session.start/session.send). Opt-in; default false.
+		RouterIsolation bool `json:"router_isolation,omitempty"`
 		// AssistantEnvironment: the local runtime applies the generic Assistant env (session-scoped gate proxy
 		// addresses, never Auth credentials/raw sockets) only to dedicated Assistant workers and replacements.
 		AssistantEnvironment   bool `json:"assistant_environment"`
@@ -180,10 +185,11 @@ type runtimeConn struct {
 
 	mu sync.Mutex
 	// drop ends the connection (RuntimeHost.serve's); nil in tests that make connections by hand.
-	drop     func()
-	hello    runtimeHello
-	ready    bool            // runtime.hello arrived
-	sessions []proto.Session // its last runtime.sessions
+	drop        func()
+	hello       runtimeHello
+	ready       bool            // runtime.hello arrived
+	sessions    []proto.Session // its last runtime.sessions
+	sessionsGen atomic.Uint64   // incremented on each runtime.sessions delivery; guards stale local cache clears
 	// observedModes suppresses unchanged observed_mode reports, read only by this connection's event loop.
 	observedModes runtimeextras.ModeBaseline
 	// sessionsListed is true once this connection has pushed its first runtime.sessions list.
@@ -262,7 +268,8 @@ type runtimeConn struct {
 	// An assistant runtime vouches for descendants' MCP servers (mcpAssistantOf); hostPIDs records verified sibling desktop PIDs.
 	pid            int
 	procID         osproc.ProcIdentity
-	sameUser       bool // the process at the other end of the runtime socket runs as this node's user
+	proc           nodekit.RuntimeProcess // pid and its parents, as it connected
+	sameUser       bool                   // the process at the other end of the runtime socket runs as this node's user
 	hostPIDs       []int
 	hostProcIDs    map[int]osproc.ProcIdentity
 	sessionPIDs    map[int]string              // live worker PID -> session ID (reported via runtime.session_pids)
@@ -512,6 +519,12 @@ func (h *runtimeConn) supervisionPolicyRotates() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.hello.Caps.Assistant && h.hello.Caps.SupervisionPolicy && h.hello.Caps.SupervisionPolicyRotates
+}
+
+func (h *runtimeConn) routerIsolation() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hello.Caps.Assistant && h.hello.Caps.RouterIsolation
 }
 
 // inboxPolicyLocked reports whether h is a verified built-in Antigravity companion that satisfies Persona's full Inbox

@@ -26,12 +26,11 @@ func packedJS(rel string, data []byte) []byte {
 // Apply the spacing pass only to bridge libraries and selected runtime scripts.
 func compactJS(rel string) bool {
 	switch path.Dir(rel) {
-	case "opencode/lib", "paseo/lib", "kiro/lib", "pi/lib":
+	case "opencode/lib", "paseo/lib", "kiro/lib", "pi/lib", "runtime-sdk/lib", "dsh/lib":
 		return path.Ext(rel) == ".js"
 	}
 	switch rel {
-	case "antigravity/lib/runtime.js", "antigravity/lib/map.js", "antigravity/mcp-proxy.mjs",
-		"runtime-sdk/lib/runtime.js", "runtime-sdk/lib/shell-gates.js", "runtime-sdk/lib/package.js", "runtime-sdk/lib/queue-journal.js":
+	case "antigravity/lib/runtime.js", "antigravity/lib/map.js", "antigravity/mcp-proxy.mjs":
 		return true
 	}
 	return false

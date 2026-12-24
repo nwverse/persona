@@ -12,6 +12,7 @@ import { when } from "../lib/format";
 import { stateCount, stateName } from "../lib/state-labels";
 import type { RowHoverDetail } from "./SidebarRowHover";
 import { AgentRow, PersonaRow, SessionRow } from "./shell/navigation/Sidebar";
+import { ROW_TITLE_MIN } from "./SidebarParts";
 import { InSidebarRoot, isSplitStagePath, unreadShown } from "./shell/navigation/SidebarRows";
 import { conversationMenuItems } from "./ConversationMenuItems";
 
@@ -122,6 +123,38 @@ describe("an agent's row", () => {
   });
 });
 
+describe("a herdr tab and its Agent session in the running-now list (#16898)", () => {
+  const named: Session = { ...session, slot_id: "w1:t1", slot_name: "bugfix-codex-fork-home-isolation", pane_id: "w1:p1" };
+  const props = { ...rowProps, s: named, prefix: "bugfix-codex-fork-home-isolation", prefixClass: "min-w-0 truncate text-ink-3" };
+
+  it("gives each name its own line when stacked, and draws each once", () => {
+    const html = renderToStaticMarkup(<SessionRow {...props} stackPrefix active={false} />);
+    expect(html).toContain("data-herdr-tab-line");
+    expect(html).toContain('title="bugfix-codex-fork-home-isolation"');
+    expect(html.match(/>bugfix-codex-fork-home-isolation</g)).toHaveLength(1);
+    expect(html.match(/>整理文档</g)).toHaveLength(1);
+    expect(html).not.toContain("标签页 bugfix-codex-fork-home-isolation");
+  });
+
+  it("keeps the default's inline prefix and minimum title width", () => {
+    const html = renderToStaticMarkup(<SessionRow {...props} active={false} />);
+    expect(html).not.toContain("data-herdr-tab-line");
+    expect(html).toContain(ROW_TITLE_MIN);
+    expect(html.match(/>bugfix-codex-fork-home-isolation</g)).toHaveLength(1);
+    expect(html.match(/>整理文档</g)).toHaveLength(1);
+  });
+
+  it("preserves UltraMark on prefixed rows in both default inline and stacked modes (#16898)", () => {
+    const ultraSession: Session = { ...named, ultracode: true };
+    const inlineHtml = renderToStaticMarkup(<SessionRow {...props} s={ultraSession} active={false} />);
+    const stackedHtml = renderToStaticMarkup(<SessionRow {...props} s={ultraSession} stackPrefix active={false} />);
+    expect(inlineHtml).toContain('data-ultracode-mark="true"');
+    expect(inlineHtml).toContain(">bugfix-codex-fork-home-isolation<");
+    expect(stackedHtml).toContain('data-ultracode-mark="true"');
+    expect(stackedHtml).toContain("data-herdr-tab-line");
+  });
+});
+
 // the row's end is <When> (#23321): its words in an aria-hidden span, the exact time for screen readers after it
 const time = (html: string) => html.match(/<time [^>]*><span aria-hidden="true">([^<]*)<\/span>/)?.[1];
 
@@ -170,7 +203,7 @@ describe("where an agent was opened, as a mark at its row's end (#2526)", () => 
     expect(awaiting).toMatch(new RegExp(`text-green[^"]*">${stateName("awaits_reply")}</span></a>`));
     expect(time(awaiting)).toBeUndefined();
     // nothing waits: the Lark group keeps its mark, a link to its topic, then the time
-    expect(render(lark)).toMatch(/data-source="feishu" role="link"[\s\S]*<time [^>]*>(?:<span[^>]*>[^<]+<\/span>)+<\/time><\/a>/);
+    expect(render(lark)).toMatch(/<\/a>[\s\S]*<span data-source="feishu" role="link"[\s\S]*<time [^>]*>(?:<span[^>]*>[^<]+<\/span>)+<\/time>/);
     expect(render({ pane_id: "w1:p1" })).not.toContain("data-row-age");
   });
   it("draws none for other sources, Persona's conversations and a tab with several panes", () => {

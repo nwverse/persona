@@ -74,6 +74,9 @@ func (s *Service) recordCustodyResolvedLaunch(ctx context.Context, machine, sess
 	if machine == "" || session == "" {
 		return
 	}
+	if r.Todo == "" && meta.TodoID != "" {
+		r.Todo = meta.TodoID
+	}
 	toolscope.Bind(&r, meta.TodoID, meta.A2ATaskID)
 	machine, cp := s.canonical(machine), r
 	s.fleet.subagentsMu.Lock()
@@ -109,15 +112,23 @@ func (s *Service) recordCustodyResolvedLaunch(ctx context.Context, machine, sess
 }
 
 func (s *Service) resolvedLaunchFor(ctx context.Context, machine, session string) (assistantwire.ResolvedLaunchWire, bool) {
+	w, _, ok := s.resolvedLaunchWithOrigin(ctx, machine, session)
+	return w, ok
+}
+
+func (s *Service) resolvedLaunchWithOrigin(ctx context.Context, machine, session string) (assistantwire.ResolvedLaunchWire, string, bool) {
 	if machine == "" || session == "" {
-		return assistantwire.ResolvedLaunchWire{}, false
+		return assistantwire.ResolvedLaunchWire{}, "", false
 	}
 	machine = s.canonical(machine)
 	if st, ok := s.store().(custodyStore); ok && st != nil {
 		if row, err := st.Custody(ctx, machine, session); err == nil && row != nil && len(row.ResolvedLaunch) > 0 {
 			var out assistantwire.ResolvedLaunchWire
 			if json.Unmarshal(row.ResolvedLaunch, &out) == nil && out.Runtime != "" {
-				return out, true
+				if out.Todo == "" && row.TodoID != "" {
+					out.Todo = row.TodoID
+				}
+				return out, row.Origin, true
 			}
 		}
 	}
@@ -125,7 +136,7 @@ func (s *Service) resolvedLaunchFor(ctx context.Context, machine, session string
 	link, ok := s.fleet.subagents[[2]string{machine, session}]
 	s.fleet.subagentsMu.RUnlock()
 	if ok && link.ResolvedLaunch != nil && link.ResolvedLaunch.Runtime != "" {
-		return *link.ResolvedLaunch, true
+		return *link.ResolvedLaunch, link.Origin, true
 	}
-	return assistantwire.ResolvedLaunchWire{}, false
+	return assistantwire.ResolvedLaunchWire{}, "", false
 }

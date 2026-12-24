@@ -9,8 +9,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 )
 
 // ModelSourceBinEnv is the environment variable naming the model-source launch
@@ -52,6 +52,14 @@ func SourceSession(source modelhttp.Source, id string) modelhttp.Source {
 		source.Session = id
 	}
 	return source.Safe()
+}
+
+// ProcessSource is the part of a model source that changes how a process behaves: the role, and the routine whose tool
+// scope it runs under. The to-do, the purpose and the session only attribute spend, and the manager re-derives the
+// to-do from its links on every send, so letting them into a process or turn key made a same-model, same-effort
+// send fail the live switch and restart the process for nothing.
+func ProcessSource(source modelhttp.Source) modelhttp.Source {
+	return modelhttp.Source{Role: source.Role, Routine: source.Routine}
 }
 
 // ResolveAssistantModelSource returns explicit.Safe() when Role is set, or falls back to AssistantModelSource.

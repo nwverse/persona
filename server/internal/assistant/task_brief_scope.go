@@ -12,7 +12,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -155,6 +157,7 @@ type scopeChange struct {
 	Expect                int
 	Approval              *BriefRequest
 	DecisionID            string
+	executionSummary      *string
 	preservePendingAnchor bool   // anchor legacy pending_review tasks with PendingSince==nil to their prior UpdatedAt (#12648)
 	eventID               string // in-memory identity of an aborted continuation's own event
 	afterCommit           func() // test synchronization after the brief commit and before ledger propagation; nil in production
@@ -212,11 +215,15 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (TaskBr
 			return TaskBrief{}, errors.New("decision_id requires work_mode=execute")
 		}
 		pred, ok := s.todoPredecessor(ctx, t)
-		if _, valid := s.continuationDecision(ctx, t, pred, c.DecisionID, scopeAt); !ok || !pred.executionNeedsApproval() || !valid {
+		grant, valid := s.continuationDecision(ctx, t, pred, c.DecisionID, scopeAt)
+		if !ok || !pred.executionNeedsApproval() || !valid {
 			return TaskBrief{}, handoffBlockerError{
 				code: "permission_escalation",
-				msg:  "permission_escalation: decision_id must name a current owner card decision granting execution after this to-do's read-only predecessor started",
+				msg:  permconfirm.EscalationMessage(ctx, s.todoDB(), t.ID, c.DecisionID, pred.executionNeedsApproval(), pred.agent.LinkedAt, scopeAt),
 			}
+		}
+		if c.executionSummary != nil {
+			*c.executionSummary = permconfirm.ExecutionSummary(grant)
 		}
 		contract.WorkMode = c.WorkMode
 	}
@@ -493,7 +500,9 @@ func (s *Service) toolTaskScope(ctx context.Context, machine, self string, args 
 	if err := s.planExistingTaskInbox(ctx, machine, self, &source, t); err != nil {
 		return "", err
 	}
+	var executionSummary string
 	c := scopeChange{
+		executionSummary:      &executionSummary,
 		taskContract:          contract,
 		By:                    self,
 		Change:                a.Change,
@@ -578,7 +587,8 @@ func (s *Service) toolTaskScope(ctx context.Context, machine, self string, args 
 			fmt.Fprintf(&b, " Title updated: %q -> %q.", last.TitleFrom, last.TitleTo)
 		}
 	}
-	b.WriteString(" To replace the agent against this scope, pass scope_revision to task_plan with continues. To notify the same live agent, send the change with agent_send.")
+	b.WriteString(" To replace the agent against this scope, pass scope_revision to task_plan with continues. ")
+	b.WriteString(cmp.Or(executionSummary, "To notify the same live agent, send the change with agent_send."))
 	return b.String(), nil
 }
 
@@ -605,29 +615,29 @@ func (s *Service) recordBriefCompletion(ctx context.Context, t Todo, source stri
 		return // a late report from a superseded leg is not this brief's completion
 	}
 	roundID, start, ok := tb.RoundFor(t.ID, t.ReopenedAt)
-	if !ok || tb.CompletionFor(roundID, t.ID) != nil {
+	if !ok {
 		return
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
+	var prevAt *time.Time
+	if prev := tb.CompletionFor(roundID, t.ID); prev != nil {
+		prevAt = &prev.At
 	}
-	actual := 1 // sub-minute work and an equal timestamp both remain a real, nonzero sample
-	if elapsed := now.Sub(start); elapsed > 0 {
-		actual = int((elapsed + time.Minute - 1) / time.Minute)
+	now = cmp.Or(now, time.Now().UTC())
+	var skip bool
+	if roundID, start, skip = roundbind.BriefCompletionRoundLazy(roundID, start, prevAt, source, t.Supervision.ResumedAt, func() bool { _, u := unconfirmedStart(ctx, s, t.ID, "", false, false); return u }, now); skip || tb.CompletionFor(roundID, t.ID) != nil {
+		return
 	}
+	actual := max(1, int((now.Sub(start)+time.Minute-1)/time.Minute)) // sub-minute work and an equal timestamp both remain a real, nonzero sample
 	ev := BriefEvent{At: now.UTC(), Kind: briefEventCompletion, Todo: t.ID, Source: source, RoundID: roundID, ActualMinutes: actual}
-	_, changed, err := s.changeBrief(ctx, brief.ID, func(current *taskBrief) bool {
+	if _, changed, err := s.changeBrief(ctx, brief.ID, func(current *taskBrief) bool {
 		if current.CompletionFor(roundID, t.ID) != nil {
 			return false
 		}
 		current.st.Log = append(current.st.Log, ev)
 		return true
-	})
-	if err != nil {
+	}); err != nil {
 		s.logf("task %s: completion duration: %v", t.ID, err)
-		return
-	}
-	if changed {
+	} else if changed {
 		s.clearEstimateDue(t.ID) // a queued deadline must not arrive after the active done report
 		s.todosChanged(ctx)
 		s.learnAcceptedEstimate(ctx, t.ID)
@@ -645,9 +655,9 @@ func estimateDueKey(brief TaskBrief) string {
 // estimateDueCurrent says whether key still names an eligible, unanswered explicit checkpoint deadline on t.
 // Only explicit expect_minutes overrides (from task_plan or task_scope) wake supervisors on estimate_due; automatic
 // (system_default / learned) estimates stay passive metadata for calibration and the fallback overdue clock (#21126).
-func (s *Service) estimateDueCurrent(t Todo, brief TaskBrief, key string) bool {
+func (s *Service) estimateDueCurrent(t Todo, brief TaskBrief, key string, queuedCopy bool) bool {
 	if t.Supervision == nil || t.DoneAt != nil || brief.EstimateSourceNow != briefEstimateOverride || brief.EstimateDueAt.IsZero() ||
-		brief.EstimateDueToldAt != nil || key == "" || key != estimateDueKey(brief) {
+		brief.EstimateDueToldAt != nil && !queuedCopy || key == "" || key != estimateDueKey(brief) {
 		return false
 	}
 	if tip := s.briefTip(brief.ID); tip != "" && tip != t.ID {
@@ -678,12 +688,9 @@ func (s *Service) estimateDueSignal(ctx context.Context, t Todo, now time.Time) 
 	if !ok || now.Before(brief.EstimateDueAt) {
 		return
 	}
-	key := estimateDueKey(brief)
-	if !s.estimateDueCurrent(t, brief, key) {
-		return
+	if key := estimateDueKey(brief); s.estimateDueCurrent(t, brief, key, false) {
+		s.signalAgain(ctx, superviseSignal{Todo: t.ID, Kind: sigEstimateDue, Key: key, At: now, Minutes: int(now.Sub(brief.EstimateClockAt).Minutes())}, now)
 	}
-	s.signal(superviseSignal{Todo: t.ID, Kind: sigEstimateDue, Key: key, At: now,
-		Minutes: int(now.Sub(brief.EstimateClockAt).Minutes())})
 }
 
 // estimateDueTold persists accepted delivery for every supervisor route (conversation, direct leader, resumed leader).

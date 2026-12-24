@@ -68,7 +68,7 @@ type Manifest struct {
 var NodePrograms = []string{"persona-node"}
 
 // HelperPrograms are the programs in Manifest.Helpers: <name>-<os>-<arch>.gz.
-var HelperPrograms = []string{"persona-iphone-bridge", "persona-screen"}
+var HelperPrograms = []string{"persona-iphone-bridge", "persona-screen", "persona-sandbox-init"}
 
 // ProgramNames are the programs released with personad, each built from server/cmd/<name>: the
 // hub's and the manager's own programs (personad runs the same code: docs/server/server.md "Programs").

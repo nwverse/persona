@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"slices"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -148,6 +148,7 @@ func (n *Node) removeCodexHomesLocked(shouldRemove func(string) bool) ([]string,
 		delete(r.unknownDesktopAsks, id)
 		delete(r.config.Joined, id)
 	}
+	codexhome.DropHomeKeys(r.listedHomes, shouldRemove)
 	codexhome.DropHomeKeys(r.appThreadsGen, shouldRemove)
 	codexhome.DropHomeKeys(r.rolloutSnaps, shouldRemove)
 	codexhome.DropHomeKeys(r.stdioHomes, shouldRemove)

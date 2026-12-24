@@ -38,7 +38,7 @@ import {
 import { sourceKey, sourceOf, userSourceSentinel } from "./message-source";
 import { canonicalMcpToolName, isPersonaMcpServer, readPersonaToolCall } from "./persona-tool-call";
 import { isNoopReviewReceipt, parseInternalCardReview, REVIEW_CLOSURE_TOOL_BARE_NAMES } from "./internal-card-review";
-import { stabilizeById } from "./stable-lines";
+import { sameValue, stabilizeById } from "./stable-lines";
 import { attachedAgentNotices, taskCalls } from "./task-association";
 import { addUsage, countUsage, itemUsage, markFirstUsage, type TurnUsage } from "./turn-usage";
 import type { Botmux, Injected, Item, MessageSource, ModelRefusal, Session, TokenUsage } from "./types";
@@ -154,6 +154,8 @@ export interface Segment {
   /** The exchange ended in a model API error or an interruption after everything in it (turnLines, lineError): its last
    *  words are not a finished reply, and say so (cindy's "This reply did not complete", #5314). */
   cut?: boolean;
+  /** The latest explicit close or idle wake within this segment. Foreground work starts after this record. */
+  foregroundBoundary?: Item;
   /** The turn is still running and a later segment owns its live activity. */
   turnContinues?: true;
   /** The turn is still running and no later segment has work or a reply yet. */
@@ -374,20 +376,109 @@ const foldCoversSpan = (outer: Item, span?: ProtectedSpan) =>
 // An item that comes out the same keeps its old object, and a batch that changes nothing returns `have` itself: a new
 // array re-renders the whole chat and re-runs every effect on its items, and in production one chat merged the same
 // items again eight to ten times a second, each time laying the page out (docs/lessons/web.md).
+//
+// A running chat brings its items a few at a time and always at the end. Those are put there (appendLive) without
+// sorting and scanning the whole conversation again, which took longer the longer it was: with several long chats open,
+// one merge after another held the page for up to 26 s (docs/lessons/web.md, "A chat's live items"). Both ways give the
+// same result, item for item and object for object.
 export function mergeItems(have: Item[], batch: Item[]): Item[] {
-  return stabilizeById(have, mergeBatch(have, batch));
+  const next = appendLive(have, batch) ?? stabilizeById(have, mergeBatch(have, batch));
+  mergedLists.add(next);
+  return next;
+}
+
+/** The lists mergeItems made: in order, an id once, and no fold beside the work it stands for. */
+const mergedLists = new WeakSet<Item[]>();
+
+/** Where each item of a merged list is, by id (`from` more than its place now, as the oldest are cut), and the last line
+ *  any of its folds reaches. It moves on to the list made from this one; a list merged into twice (React runs an updater
+ *  again after an interrupted render) has it counted anew. */
+type ListIndex = { at: Map<string, number>; from: number; foldedThrough: number };
+const listIndexes = new WeakMap<Item[], ListIndex>();
+
+function indexOfList(items: Item[]): ListIndex {
+  const kept = listIndexes.get(items);
+  if (kept) return kept;
+  const index: ListIndex = { at: new Map(), from: 0, foldedThrough: -Infinity };
+  items.forEach((it, i) => {
+    index.at.set(it.id, i);
+    if (it.fold) index.foldedThrough = Math.max(index.foldedThrough, it.fold.through_seq);
+  });
+  return index;
+}
+
+/** mergeBatch and stabilizeById for a batch that only goes on from the end of a merged list or renews items in place;
+ *  undefined when it may do more than that: a fold, a person's message (it bounds the folds before it), an item that
+ *  belongs further up or inside a fold, or one whose place or kind changed. */
+function appendLive(have: Item[], batch: Item[]): Item[] | undefined {
+  if (!mergedLists.has(have) || batch.some((it) => it.kind === "fold" || it.fold || isUserInput(it))) return undefined;
+  const index = indexOfList(have);
+  const added = new Map<string, number>();
+  let next = have;
+  for (const it of batch) {
+    const place = index.at.get(it.id);
+    const at = place === undefined ? added.get(it.id) : place - index.from;
+    if (at === undefined) {
+      const last = next[next.length - 1];
+      if (it.seq <= index.foldedThrough || (last && blockOrder(it, last) < 0)) return undefined;
+      if (next === have) next = have.slice();
+      added.set(it.id, next.length);
+      next.push(it);
+      continue;
+    }
+    const old = next[at];
+    if (isUserInput(old) || old.seq !== it.seq || old.kind !== it.kind || old.role !== it.role) return undefined;
+    const renewed = carryOver(old, it);
+    if (sameValue(have[at], renewed)) {
+      if (old !== have[at]) next[at] = have[at];
+      continue;
+    }
+    if (next === have) next = have.slice();
+    next[at] = renewed;
+  }
+  if (!added.size && next.every((it, i) => it === have[i])) {
+    listIndexes.set(have, index);
+    return have;
+  }
+  for (const [id, at] of added) index.at.set(id, at + index.from);
+  listIndexes.delete(have);
+  listIndexes.set(next, index);
+  return next;
+}
+
+/** `items` without the ones before `start`: a merged list cut so is still one, unless the cut goes
+ *  through one line: a message left behind there may have bounded a fold that stays. */
+export function withoutOldest(items: Item[], start: number): Item[] {
+  if (start <= 0) return items;
+  const rest = items.slice(start);
+  if (!mergedLists.has(items) || !rest.length || items[start - 1].seq === rest[0].seq) return rest;
+  mergedLists.add(rest);
+  const index = listIndexes.get(items);
+  if (index) {
+    for (let i = 0; i < start; i++) index.at.delete(items[i].id);
+    index.from += start;
+    listIndexes.delete(items);
+    listIndexes.set(rest, index);
+  }
+  return rest;
+}
+
+/** `it` with what the item it replaces was marked with. */
+function carryOver(old: Item | undefined, it: Item): Item {
+  let next = old?.supervisionUser ? { ...it, supervisionUser: true } : it;
+  if (old?.ownerAlertAttempt) next = { ...next, ownerAlertAttempt: true };
+  if (old?.unrecoveredError) next = { ...next, unrecoveredError: true };
+  const inheritedSpan = unionSpan(old?.protectedSpan, next.protectedSpan);
+  if (inheritedSpan) next = { ...next, protectedSpan: inheritedSpan };
+  if (old?.branch_group && !next.branch_group) next = { ...next, branch_group: old.branch_group };
+  return next;
 }
 
 function mergeBatch(have: Item[], batch: Item[]): Item[] {
   const byId = new Map(have.map((i) => [i.id, i]));
   for (const it of batch) {
     const old = byId.get(it.id);
-    let next = old?.supervisionUser ? { ...it, supervisionUser: true } : it;
-    if (old?.ownerAlertAttempt) next = { ...next, ownerAlertAttempt: true };
-    if (old?.unrecoveredError) next = { ...next, unrecoveredError: true };
-    const inheritedSpan = unionSpan(old?.protectedSpan, next.protectedSpan);
-    if (inheritedSpan) next = { ...next, protectedSpan: inheritedSpan };
-    if (old?.branch_group && !next.branch_group) next = { ...next, branch_group: old.branch_group };
+    let next = carryOver(old, it);
     const oldFold = old?.fold, nextFold = next.fold;
     if (old && oldFold && nextFold) {
       const oldSpan = unionSpan(foldSpanOf(old), old.protectedSpan)!;
@@ -703,7 +794,8 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
   };
 
   for (const it of withoutReplayedInputs(items)) {
-    if (attached.has(it.id)) continue; // what its subagent used: chatLines counts it where it was launched
+    const attachedNotice = attached.has(it.id);
+    if (attachedNotice && !isWake(it)) continue;
     const entry = it.id.split("#")[0];
     if (viewFeedbackOnly(it)) continue;
     if (isUserMessage(it)) {
@@ -767,6 +859,8 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
       cur = open(`seg:${it.id}`);
       cur.start = it.ts;
     }
+    if (isWake(it) || isInterruptNotice(it) || (it.kind as string) === "turn_duration") cur.foregroundBoundary = it;
+    if (attachedNotice) continue; // chatLines counts this notice with its launching tool
     if (it.ts) cur.end = it.ts;
     countUsage(cur, it);
     if (cur.ttftMs === undefined && typeof it.ttft_ms === "number" && Number.isFinite(it.ttft_ms) && it.ttft_ms >= 0) {
@@ -854,6 +948,29 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
     previous = continueSourceLabel(s, previous);
   }
   return out;
+}
+
+export interface ForegroundTurn {
+  input?: Pick<Item, "id" | "ts">;
+  steps: readonly Step[];
+  answer?: Item;
+}
+
+/** A segment can contain work from several turns. Older steps remain inspectable, even when a close or wake
+ *  leaves an unresolved call behind. Only steps after the latest boundary can describe the current foreground. */
+export function foregroundTurnOf(seg: Segment | undefined): ForegroundTurn | undefined {
+  if (!seg) return undefined;
+  const boundary = seg.foregroundBoundary;
+  if (!boundary) return { input: seg.user, steps: seg.steps, answer: seg.answer };
+
+  const steps = seg.steps.filter((step) => blockOrder(step.kind === "tool" ? step.use : step.item, boundary) > 0);
+  const firstWork = steps.find((step) => step.kind === "tool" || step.kind === "thinking");
+  const firstWorkItem = firstWork?.kind === "tool" ? firstWork.use : firstWork?.item;
+  const input = isWake(boundary) ? boundary : firstWorkItem;
+  const answer = seg.answer;
+  const answered = answer && blockOrder(answer, boundary) > 0 &&
+    !steps.some((step) => step.kind === "thinking" && step.item.text?.trim() && blockOrder(step.item, answer) > 0);
+  return { input, steps, answer: answered ? answer : undefined };
 }
 
 /** Keep consecutive provenance labels quiet without hiding any individual message. */

@@ -65,7 +65,7 @@
   "contract_summary": "要約",
   "mini_title": "パイプラインのステージ",
   "swap_short": "交代",
-  "pulse": "{count} 本のパイプライン",
+  "pulse_other": "{count} 本のパイプライン",
   "pulse_rework": " · 手戻り {reworks} 回",
   "direction_title": "{name}のパイプライン",
   "direction_summary": "並行パイプライン {count} 本 · 手戻り {reworks} 回",
@@ -83,7 +83,7 @@
   "single_agent": "単一エージェント",
   "role_pipeline": "ロールパイプライン",
   "plan_choice_hint": "ステージは順番に実行され、契約を次へ渡します。",
-  "stages_summary": "{count} ステージ · {chain}",
+  "stages_summary_other": "{count} ステージ · {chain}",
   "default_stages": "既定のステージ",
   "customize": "カスタマイズ",
   "customize_done": "完了",
@@ -115,5 +115,7 @@
   "dock_pulse_queued": "開始待ちで待機中",
   "dock_pulse_review": "全ステージ完了、確認待ち",
   "dock_pulse_completed": "全ステージ完了",
-  "receipt_stage_ratio": "{current}/{total}"
+  "receipt_stage_ratio": "{current}/{total}",
+  "resume_rework": "やり直しを再開",
+  "resume_stage": "この段階を再実行"
 }

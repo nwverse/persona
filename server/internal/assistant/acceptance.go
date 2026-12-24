@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptexpiry"
 	"github.com/nwverse/persona/server/internal/assistant/acceptfeedback"
+	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -78,7 +79,7 @@ type acceptAsk struct {
 	// A decision's own (#3804, decision.go). WhyOwner: why only the owner can decide; Options: what they choose from, the
 	// recommended first, each with what it leads to; CostOfWaiting: what waiting costs. From and Stands are the hub's:
 	// where the task came from and where it stood when the decision was asked. RecheckAt: when it went back to its
-	// supervisor for having waited long; RaisedAt: when one never taken by default was last raised to the owner again;
+	// supervisor for having waited long; RaisedAt: when it came back to the owner because the supervisor let it lie;
 	// Response: the fixed answer the owner gave instead of an option (ownerResponses).
 	WhyOwner          string                 `json:"why_owner,omitempty"`
 	Options           []DecisionOption       `json:"options,omitempty"`
@@ -113,10 +114,13 @@ type acceptAsk struct {
 	// (checkDecided).
 	Check string `json:"check,omitempty"`
 	// ForBriefing: a decision that can wait (#4930, decision_wait.go), raised without a push and without a card, while
-	// it waits for a briefing to bring it to the owner; cleared once one did, or once it was pushed after all, at
-	// PushedAt: its card is due from then (retryAcceptance).
+	// it waits for a briefing to bring it to the owner; cleared once one did, or once it was pushed after all, either way
+	// at PushedAt: a pushed one's card is due from then (retryAcceptance), and it stays the owner's for a while (WithOwner).
 	ForBriefing bool      `json:"for_briefing,omitempty"`
 	PushedAt    time.Time `json:"pushed_at,omitzero"`
+	// Unpushed: its push when it was raised did not go out, or the attention mode held it back (markUnpushed). It stays
+	// the owner's, and the sweep pushes it.
+	Unpushed bool `json:"unpushed,omitempty"`
 	// RaisedBy: while a decision is held for a briefing, the conversation that raised it when the main conversation is
 	// to hear of it once it is pushed after all: the task's leader conversation, or the background supervisor, whose
 	// tasks' ledgers name the main conversation (heldEscalates, supervise_background.go).
@@ -183,6 +187,7 @@ type acceptBook struct {
 	loaded  bool
 	asks    map[string]*acceptAsk       // by todo id
 	outside map[string]*outsideDecision // by outside decision id
+	unsent  directionwake.Said          // the pushes that did not go out, as logged
 }
 
 // loadAcceptLocked reads persisted asks once; failed reads stay unloaded so a later write cannot replace stored cards.
@@ -216,6 +221,7 @@ func (s *Service) loadAcceptLocked(ctx context.Context) bool {
 		}
 	}
 	b.asks, b.outside, b.loaded = asks, outside, true
+	s.todos.workCache.Invalidate() // work counted before the book was read held nothing for a briefing
 	return true
 }
 
@@ -236,10 +242,16 @@ func (s *Service) saveAcceptErrLocked(ctx context.Context) error {
 
 // saveOutsideLocked writes through the gate of task supervision's writes: none once stopped for good (stopTasks).
 func (s *Service) saveOutsideLocked(ctx context.Context, decisionID string, create bool) error {
-	return s.tasks.turns.judging.Write(ctx, func(ctx context.Context) error { return s.writeOutsideLocked(ctx, decisionID, create) })
+	defer s.todos.workCache.Invalidate() // a decision held for a briefing may have changed: work is counted again (#39237)
+	return s.tasks.turns.judging.Write(ctx, func(ctx context.Context) error { return s.writeOutsideLocked(ctx, decisionID, create, false) })
 }
 
-func (s *Service) writeOutsideLocked(ctx context.Context, decisionID string, create bool) error {
+func (s *Service) rollbackOutsideLocked(ctx context.Context, decisionID string) error {
+	defer s.todos.workCache.Invalidate()
+	return s.tasks.turns.judging.Write(ctx, func(ctx context.Context) error { return s.writeOutsideLocked(ctx, decisionID, false, true) })
+}
+
+func (s *Service) writeOutsideLocked(ctx context.Context, decisionID string, create, restoreAction bool) error {
 	if !s.accept.loaded {
 		return nil
 	}
@@ -264,7 +276,13 @@ func (s *Service) writeOutsideLocked(ctx context.Context, decisionID string, cre
 	}
 	st := s.store()
 	if rec := outsideCopy[decisionID]; rec != nil && rec.Action != nil {
-		if err := s.commitOutsideAction(ctx, rec, create, asks, outsideCopy); err != nil {
+		var err error
+		if restoreAction {
+			err = s.restoreOutsideAction(ctx, rec, asks, outsideCopy)
+		} else {
+			err = s.commitOutsideAction(ctx, rec, create, asks, outsideCopy)
+		}
+		if err != nil {
 			return err
 		}
 		s.accept.outside = outsideCopy
@@ -431,4 +449,41 @@ func (s *Service) commitOutsideAction(ctx context.Context, rec *outsideDecision,
 		s.setTodoRow(row.ID, *row, func(current *Todo) bool { return current.UpdatedAt.UnixMicro() <= row.UpdatedAt.UnixMicro() })
 	}
 	return nil
+}
+
+func (s *Service) restoreOutsideAction(ctx context.Context, rec *outsideDecision, asks map[string]*acceptAsk, outside map[string]*outsideDecision) error {
+	store, ok := s.store().(interface {
+		RestoreOutsideAction(context.Context, db.OutsideActionWrite, any, any) error
+	})
+	if !ok {
+		return errOutsideStore
+	}
+	return store.RestoreOutsideAction(ctx, db.OutsideActionWrite{ID: rec.ID, Caller: rec.Caller, Key: rec.Ref}, asks, outside)
+}
+
+// reworkedSinceAccepted is how many times the task was sent back since it was last accepted (by anyone: a
+// conversation, a task leader, the independent reviewer), the review just written counted when it is a rework and
+// passed over when it is the acceptance being recorded. Out of the ledger's reviews, of which it keeps the last 20.
+func (v Supervision) reworkedSinceAccepted() int {
+	n := 0
+	for i := len(v.Reviews) - 1; i >= 0; i-- {
+		switch r := v.Reviews[i]; {
+		case r.Verdict == reviewRework:
+			n++
+		case r.Verdict == reviewAccepted && i < len(v.Reviews)-1:
+			return n
+		}
+	}
+	return n
+}
+
+// taskReviewed records conversation self's review of task todo: verdict as written, kind the round's rework_kind, v the ledger after it.
+func (s *Service) taskReviewed(ctx context.Context, self, todo, verdict, kind string, v Supervision) {
+	s.availability().TaskReviewed(ctx, self, todo, verdict, v.Round, v.reworkedSinceAccepted(), kind)
+}
+
+// leaderTaskReviewed records task leader agent lead's review of its worker task todo, by what the agent's node lists
+// it running on, kind the round's rework_kind.
+func (s *Service) leaderTaskReviewed(ctx context.Context, lead TodoAgent, todo, verdict, kind string, v Supervision) {
+	s.availability().LeaderTaskReviewed(ctx, lead.MachineID, lead.SessionID, todo, verdict, v.Round, v.reworkedSinceAccepted(), kind)
 }

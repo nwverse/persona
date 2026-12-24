@@ -59,6 +59,7 @@ spec/
     chat-search/      what search in chat and the assistant's chat index find of each item, checked by web (Go and Android later)
     screen-link/      the live screen's session wire, checked by the node (Go) and the iPhone (PersonaScreenKit)
     runtime-policy-rotation/ when a rotating runtime starts a new native session for a changed policy and the node resends the full context, checked by the node (Go) and the OpenCode companion
+    file-kinds/       the kind of file a name says it is, for its icon and color, on the web and the iPhone
     file-types/       a .ts file's type from its bytes, TypeScript or an MPEG transport stream, checked by the node and the hub (Go)
     screen-udp/       the live screen's video over UDP: sealing, packets, Reed-Solomon blocks, checked by the node (Go) and the iPhone
     token-count/      how a count of model tokens reads (K / M / B / T) in every language, checked by the hub, the web and iOS
@@ -66,6 +67,8 @@ spec/
     review/           what the node's git.review answers (empty fields left out), written by the node and decoded by iOS
     look-colors/      automatic theme color seed extraction from avatar pixels, checked by the hub (Go), web (TypeScript) and Apple (Swift)
     markdown/         shared Markdown dialect fixtures (double-tilde-only strikethrough across web, Apple, Android, Go and Harmony)
+    counterexamples/  minimized cross-client MBT counterexamples for shared UX invariants, replayed by Web and Go
+    html-preview-reads/ which files beside an HTML page its preview reads with scripts and network on, checked by iOS and the web
     tokens/           设计 token 的校验夹具（如该领域提供）
   tokens/             设计 token 的来源文件，见 D7
 ```
@@ -118,6 +121,7 @@ spec/
 | speakers-align | [README](fixtures/speakers-align/README.md): speaker timeline rules (#17674), first-time numbering, overlap pairing, recording trimming, two-layer alignment, line eligibility (`spread` / holes / echo), original and merged stats, minor threshold and the four quality checks, checked by the hub (`server/internal/recordingspeakers/recordingspeakersadapt`) |
 | speakers-names | [README](fixtures/speakers-names/README.md): speaker display-name four-row table (including `also`) and roster edit rules (#17674), name trimming and length limits, duplicate-name auto-merge and server `undo`, manual merge chain flattening, unmerge returning unnamed, and `clear`, checked by the hub (`server/internal/recordingspeakers/recordingspeakersadapt`) |
 | screen-link | [README](fixtures/screen-link/README.md): the live screen's session wire (#6398), every message framed byte for byte alike by the node and the iPhone's client |
+| file-kinds | [README](fixtures/file-kinds/README.md): the extensions of each kind of file and the named color of its icon, one list for the web's and the iPhone's tables (#39885) |
 | file-types | [README](fixtures/file-types/README.md): a `.ts` / `.mts` / `.cts` file typed by its first bytes (#7974), a real TypeScript module and a real MPEG-TS segment, checked by the node and the hub (Go) |
 | graph-layout | [README](fixtures/graph-layout/README.md): an extension view's `graph` (UI version 10, #9727), each node's place in slots, the edges drawn, the reading order with depths, fold counts and group frames, written by the reference `scripts/gen/graph_layout.py` and checked by the web, iOS, Android and the hub |
 | organization-snapshot | [README](fixtures/organization-snapshot/README.md): the owner-only runtime tree, three-state availability mapping, open to-dos, concurrency, dated model observations, and complete or incomplete P0 lineage, replayed by the Go server and reserved for later client implementations |
@@ -125,6 +129,8 @@ spec/
 | token-count | [README](fixtures/token-count/README.md): how a count of model tokens reads on every client and in every language (#19299, `docs/design/DESIGN_SYSTEM.md` "Token counts"): the number under 1,000, then K / M / B / T with three significant digits, checked by the hub (`i18n.TokenCount`), the web (`formatTokens`) and iOS (`TokenFormat.count`) |
 | time-rule | [README](fixtures/time-rule/README.md): how a past moment reads on every client (`docs/design/DESIGN_SYSTEM.md` "5.8 Times"): Just now, minutes and hours within today, the date before it, split by the calendar day; replayed by iOS (`WhenText.form`) and the web |
 | markdown | [README](fixtures/markdown/README.md): shared Markdown dialect rules (`#23667`: double-tilde-only `~~...~~` strikethrough, keeping single-tilde approximations and ranges literal), replayed by Web, Server (Go), Android, Apple, and Harmony |
+| counterexamples | [README](fixtures/counterexamples/README.md): minimized cross-client MBT counterexamples for the shared UX review invariants (`docs/review/ux-invariants.md`), produced by the seeded MBT engine (`web/src/test/mbt-engine.ts`), checked by `scripts/test/test_counterexample_fixtures.py` and replayed by both the Go permission confirmation tests and the Web plan card tests (#40625) |
+| html-preview-reads | [README](fixtures/html-preview-reads/README.md): which files beside an `.html` page its preview reads when the page's scripts and network are both on: below the page's folder or the conversation's folder (not the home folder or above it), no hidden name, a web file type |
 | tokens | 见各自 [README](tokens/README.md)；校验夹具如放在 `fixtures/tokens/`，结构由该领域 README 说明 |
 
 ## 夹具约定

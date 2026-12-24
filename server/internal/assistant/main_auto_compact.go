@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/autocompact"
-	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
+	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
 	"github.com/nwverse/persona/server/internal/db"
@@ -30,7 +30,7 @@ type autoCompactHost struct{ s *Service }
 var _ autocompact.Host = (*autoCompactHost)(nil)
 
 func (h *autoCompactHost) Call(ctx context.Context, device, method string, params, out any) error {
-	return h.s.call(ctx, device, method, params, out)
+	return h.s.topics().BeforeCall(ctx, device, method, params, out, h.s.call)
 }
 func (h *autoCompactHost) Logf(format string, args ...any) { h.s.logf(format, args...) }
 
@@ -51,7 +51,7 @@ func (h *autoCompactHost) HasNonPreemptibleQueuedRelay(id string) bool {
 }
 func (h *autoCompactHost) QueuedFor(id string) int { return h.s.queuedFor(id) }
 func (h *autoCompactHost) MeetingTurnNow(machine, session string) bool {
-	return h.s.meetingTurnNow(machine, session)
+	return h.s.meetingHooks().TurnNow(machine, session)
 }
 func (h *autoCompactHost) PendingQuestions() []proto.Interaction    { return h.s.pendingQuestions() }
 func (h *autoCompactHost) FleetOn() bool                            { return h.s.fleetOn() }
@@ -101,20 +101,11 @@ func (s *Service) compactSpaces(ctx context.Context, machine, sid string) []stri
 }
 
 func (s *Service) compactRole(ctx context.Context, cfg Settings, machine, sid string) string {
-	if sid == "" || machine == "" {
-		return ""
-	}
-	if isMainSession(cfg, machine, sid) {
-		return "main"
-	}
 	leader := slices.Contains(cfg.Leaders, sid)
-	if leader && s.directionMachine(ctx, cfg, sid) == machine {
-		return "leader"
-	}
-	if sid != cfg.Main && !leader && len(s.compactSpaces(ctx, machine, sid)) != 0 {
-		return "space"
-	}
-	return ""
+	pinned := !leader && convpins.HasPin(cfg.PinnedConversations, sid)
+	onMachine := (leader || pinned) && s.directionMachine(ctx, cfg, sid) == machine
+	isSpace := !leader && !pinned && sid != cfg.Main && len(s.compactSpaces(ctx, machine, sid)) != 0
+	return convpins.ResolveCompactRole(machine, sid, cfg.Main, cfg.BackgroundSupervisor, isMainSession(cfg, machine, sid), leader, pinned, onMachine, isSpace)
 }
 
 func (s *Service) mainAutoCompactSessions(ctx context.Context, machine string, list []proto.Session) {
@@ -122,16 +113,8 @@ func (s *Service) mainAutoCompactSessions(ctx context.Context, machine string, l
 	if machine == "" {
 		return
 	}
-	leaders := cfg.Leaders
-	sids := slices.DeleteFunc(s.compactSpaces(ctx, machine, ""), func(id string) bool { return id == cfg.Main || slices.Contains(leaders, id) })
-	if isMainSession(cfg, machine, cfg.Main) {
-		sids = append(sids, cfg.Main)
-	}
-	for _, id := range leaders {
-		if id != "" && id != cfg.Main && s.directionMachine(ctx, cfg, id) == machine {
-			sids = append(sids, id)
-		}
-	}
+	sids := convpins.TrackedCompactSessions(machine, cfg.Main, cfg.BackgroundSupervisor, isMainSession(cfg, machine, cfg.Main),
+		cfg.Leaders, cfg.PinnedConversations, s.compactSpaces(ctx, machine, ""), func(id string) bool { return s.directionMachine(ctx, cfg, id) == machine })
 	s.autoCompact().ObserveSessions(ctx, machine, sids, list)
 }
 
@@ -201,11 +184,7 @@ func (h *autoCompactHost) AuditWaits(ctx context.Context, machine, sid, summary 
 }
 
 func (h *autoCompactHost) AuditConversation(ctx context.Context, machine, sid string) (*db.LogicalConversation, error) {
-	st, ok := h.s.store().(logicalhistory.LogicalConversationStore)
-	if !ok {
-		return nil, db.ErrConversationDeleted
-	}
-	return h.s.physicalLogicalConversation(ctx, st, machine, sid)
+	return h.s.historyLogicalConversation(ctx, machine, sid)
 }
 func (h *autoCompactHost) AuditRead(ctx context.Context, machine, method string, params, out any) error {
 	return h.s.physicalHistoryCall(withLiveHistoryRead(ctx), machine, method, params, out)

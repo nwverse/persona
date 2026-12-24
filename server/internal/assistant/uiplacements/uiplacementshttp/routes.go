@@ -41,10 +41,12 @@ type handler struct {
 	initialPublic func() []assistantwire.UIPlacementBucket
 	public        assistantwire.UIPlacementRecommendation
 	presentation  assistantwire.UIPlacementRecommendation
+	composerSlots assistantwire.UIPlacementRecommendation
 	// backgroundActivity bridges the core/message.background-activity leaf to the canonical
 	// assistant.main_background_folded setting. Nil in unit tests and deployments without the
 	// assistant profile seam; the catalog and generic placement behavior still work without it.
 	backgroundActivity *BackgroundActivityBridge
+	usagePool          func(context.Context) context.Context
 }
 
 // RouteOption configures optional handler seams.
@@ -60,7 +62,8 @@ func WithBackgroundActivityBridge(bridge *BackgroundActivityBridge) RouteOption 
 func Routes(bind func(string, http.HandlerFunc), manager string, store func() Store, publish func(context.Context, assistantwire.UIPlacementInvalidation), initialPublic func() []assistantwire.UIPlacementBucket, options ...RouteOption) {
 	h := handler{manager: assistantwire.UIPlacementManagerID(manager), store: store, publish: publish,
 		initialPublic: initialPublic, public: publicRecommendation()}
-	h.presentation = presentationRecommendation(h.public)
+	h.presentation = presentationRecommendation(h.public, false)
+	h.composerSlots = presentationRecommendation(h.public, true)
 	for _, option := range options {
 		option(&h)
 	}
@@ -68,9 +71,16 @@ func Routes(bind func(string, http.HandlerFunc), manager string, store func() St
 	bind(assistantwire.RouteUIPlacementsPatch, h.serve)
 	bind(assistantwire.RoutePrivatePlacementsGet, h.serve)
 	bind(assistantwire.RoutePrivatePlacementsPatch, h.serve)
+	for _, pattern := range assistantwire.UIPlacementUsageRoutes() {
+		bind(pattern, func(w http.ResponseWriter, r *http.Request) { h.resource(w, r, true) })
+	}
 }
 
 func (h handler) serve(w http.ResponseWriter, r *http.Request) {
+	h.resource(w, r, false)
+}
+
+func (h handler) resource(w http.ResponseWriter, r *http.Request, usageRequest bool) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	if !requestrole.Full(r) {
 		apierr.Write(w, http.StatusForbidden, requestrole.ErrAnswerOnly)
@@ -89,7 +99,12 @@ func (h handler) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	query := r.URL.Query()
 	timelineRequested := query.Has(assistantwire.UIPlacementTimelineQuery)
+	composerSlotsRequested := query.Has(assistantwire.UIPlacementComposerSlotsQuery)
 	if timelineRequested && (owner.Kind != assistantwire.UIPlacementOwnerKindHubPublic || !assistantwire.ValidUIPlacementTimelineQuery(query)) {
+		reject(w, assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation})
+		return
+	}
+	if composerSlotsRequested && (owner.Kind != assistantwire.UIPlacementOwnerKindHubPublic || !assistantwire.ValidUIPlacementComposerSlotsQuery(query)) {
 		reject(w, assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation})
 		return
 	}
@@ -98,13 +113,25 @@ func (h handler) serve(w http.ResponseWriter, r *http.Request) {
 		unavailable(w)
 		return
 	}
+	if usageRequest {
+		h.serveUsage(w, r, owner, st)
+		return
+	}
 	view := placementView{recommendation: h.public}
-	if values, requested := r.URL.Query()["view"]; requested {
+	if values, requested := query["view"]; requested {
 		if owner.Kind != assistantwire.UIPlacementOwnerKindHubPublic || len(values) != 1 || values[0] != assistantwire.CapabilityUIPlacementsEntryPresentationV1 {
 			reject(w, assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation})
 			return
 		}
 		view = placementView{recommendation: h.presentation, unified: true}
+		if composerSlotsRequested {
+			view.recommendation = h.composerSlots
+			view.composerSlots = true
+		}
+	} else if composerSlotsRequested {
+		// The composer vocabulary is an increment of the entry-presentation view, never of the original V1 view.
+		reject(w, assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation})
+		return
 	} else if owner.Kind == assistantwire.UIPlacementOwnerKindAssistantPrivate {
 		var err error
 		view.recommendation, err = privateRecommendation(r.Context(), st)
@@ -127,11 +154,12 @@ func (h handler) serve(w http.ResponseWriter, r *http.Request) {
 type placementView struct {
 	recommendation assistantwire.UIPlacementRecommendation
 	unified        bool
+	composerSlots  bool
 	timeline       bool
 }
 
 func (view placementView) record(raw json.RawMessage) uiplacementsadapt.Record {
-	return uiplacementsadapt.Record{Stored: raw, EntryPresentation: view.unified, IncludeTimeline: view.timeline}
+	return uiplacementsadapt.Record{Stored: raw, EntryPresentation: view.unified, ComposerSlots: view.composerSlots, IncludeTimeline: view.timeline}
 }
 
 // backgroundScopeVisibilityMap resolves the managed leaf's effective visibility in a committed placement row for

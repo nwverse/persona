@@ -85,13 +85,13 @@ describe("Settings › Labs", () => {
     expect(cards).toEqual([
       ["rpg_role_icons", "assistant-visual-answers", "assistant-readable-work-rows", "graph-narrow"],
       ["focused_directions", "sidebar-keep-place", "code-projects", "sidebar-derived-nav", "side-workspace", "task_detail_tabs", "verify-drawer"],
-      ["assistant-timeline-highlights", "assistant-main-context-menu", "session-insights", "selection-menu", "selection-autofocus"],
+      ["assistant-timeline-highlights", "assistant-switch-reference-handoff", "assistant-main-context-menu", "session-insights", "selection-menu", "selection-autofocus", "direction-outline"],
       ["kb-topic-tree"],
       ["assistant-collaboration-workspace", "assistant-covered-by-task", "review-report"],
-      ["assistant-agents-highlights", "staged-new-agent", "terminal-local-output"],
+      ["assistant-agents-highlights", "terminal-local-output"],
       ["meeting-auto-join", "online-meetings", "health-main-chat", "health-workspace", "health-dashboard", "assistant-health-strength-atlas"],
     ]);
-    expect(host.querySelectorAll("[data-configuration]")).toHaveLength(29);
+    expect(host.querySelectorAll("[data-configuration]")).toHaveLength(30);
     expect(host.querySelectorAll("[data-configuration] h2")).toHaveLength(0);
     expect([...host.querySelectorAll("[data-configuration] h3")].map((heading) => heading.textContent)).toEqual([
       t("settings-labs.visual_answers_group"),
@@ -104,8 +104,12 @@ describe("Settings › Labs", () => {
 
     const disclosures = [...host.querySelectorAll<HTMLElement>("[data-configuration-details]")];
     // Phase 3B retired the leader-timeline lab card and the hide-leader-view-bar card (#35466), removing two disclosures;
-    // #36568 removed the terminal renderer and to-do detail cards, two more.
-    expect(disclosures).toHaveLength(33);
+    // #36568 removed the terminal renderer and to-do detail cards, two more;
+    // #40162 graduated staged_new_agent and removed its Labs card, one more.
+    expect(disclosures).toHaveLength(34);
+    expect(host.querySelector('[data-settings-group="staged-new-agent-lab"]')).toBeNull();
+    expect(host.querySelector('[data-configuration="staged-new-agent"]')).toBeNull();
+    expect(SEARCH_INDEX.some((group) => group.anchor === "staged-new-agent-lab")).toBe(false);
     expect(disclosures.every((item) => item.querySelector('button[aria-expanded="false"]'))).toBe(true);
     expect(host.querySelector("details, [data-configuration] dl")).toBeNull();
     act(() => disclosures.forEach((item) => item.querySelector("button")!.click()));
@@ -648,6 +652,7 @@ describe("Settings › Labs", () => {
 
   it.each([
     ["timeline_highlights", "assistant-timeline-highlights"],
+    ["switch_reference_handoff", "assistant-switch-reference-handoff"],
   ])("mounts the assistant-scoped %s toggle and persists compare-and-swap updates", async (field, id) => {
     let enabled = false;
     const writes: unknown[] = [];
@@ -970,6 +975,15 @@ describe("Settings › Labs", () => {
       });
       await settle();
       expect(toggle().getAttribute("aria-checked")).toBe("false");
+      // An inherited layout choice wins over Labs, including when a more specific bucket only sets a limit.
+      snapshot.layout.overrides = [
+        { scope: uIPlacementScope("global"), region_id, variant: "three-column" as never },
+        { scope: uIPlacementScope("web:compact"), region_id, limit: 5 },
+      ];
+      await act(async () => { mediaListeners.forEach((fn) => fn()); });
+      await settle();
+      expect(toggle().getAttribute("aria-checked")).toBe("true");
+      expect(toggle().disabled).toBe(true);
     } finally {
       act(() => chooseManager(null));
     }

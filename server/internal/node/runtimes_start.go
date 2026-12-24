@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -96,24 +98,21 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	if h.quarantined() {
 		return nil, nil, runtimeextras.ErrRuntimeQuarantined(h.label())
 	}
-	if p.Resume != "" || p.SessionID != "" {
-		if err := n.awaitStateLoaded(ctx); err != nil {
-			return nil, nil, err
-		}
+	visitor, checkErr := n.checkAgentVisitor(ctx, p.Resume, p.SessionID, p.Cwd, p.Visitor)
+	if checkErr != nil {
+		return nil, nil, checkErr
 	}
-	if isGuest, isRoom, _, _, _ := n.guestSessionInfo(p.Resume, p.Cwd); isGuest {
-		if isRoom {
-			return nil, nil, errRoomRecord
-		}
-		return nil, nil, errGuestAgent
+	piStart := visitor && p.Resume == "" && (p.Launcher == "pi-web" || p.Launcher == piAgent || h.agent() == piAgent)
+	if piStart && (!h.canPreparePiVisitor(p.Launcher) || p.Prompt != "" || len(p.Images) > 0) {
+		return nil, nil, nodekit.ErrVisitorMismatch
 	}
-	if p.SessionID != "" {
-		if isGuest, isRoom, _, _, _ := n.guestSessionInfo(p.SessionID, p.Cwd); isGuest {
-			if isRoom {
-				return nil, nil, errRoomRecord
-			}
-			return nil, nil, errGuestAgent
-		}
+	visitorIsolated := visitor && n.runtimeSupportsGuest(h)
+	if !visitorIsolated && (nodekit.VisitorBinding(ctx) != "" || visitor && h.agent() == agyAgent) {
+		return nil, nil, nodekit.ErrVisitorMismatch
+	}
+	before := n.sessionsBefore(visitor)
+	if visitorIsolated {
+		p.PermissionMode, p.EnforceReadonly, p.Orchestrator = proto.ModeDefault, false, nil
 	}
 	if h.agent() == agyAgent && (p.EnforceReadonly || (p.Resume != "" && n.isDispatchReadonly(p.Resume))) {
 		_, isDiscoveredWrapper := discoveredAgyWrapperEnv(p.Launcher)
@@ -236,10 +235,18 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	if ms := runtimeextras.RuntimeStartTimeoutMS(ctx); ms > 0 {
 		params["timeout_ms"] = ms
 	}
+	var pendingGuest *pendingGuestStart
+	if visitorIsolated {
+		visitorTools := n.visitorRuntimeToolsFor(ctx, cmp.Or(p.Resume, p.SessionID), false)
+		pendingGuest = n.beginRuntimeGuestPolicy(h, params, guestVisitor, visitorTools, cmp.Or(p.Launcher, agyAgent), p.Cwd, guestVisitorAgentRoom, p.Resume, true)
+		pendingGuest.SetVisitorBinding(nodekit.ConfirmVisitor(ctx, n.peer))
+		defer n.runtimes.abortGuestStart(pendingGuest)
+	}
 	// A workspace retry relies on the durable launch receipt. Keep its lock
 	// briefly after cancellation so a crossed success or refusal can settle it.
 	grace := runtimeextras.BackendStartGrace(localws.LaunchFrom(ctx) != nil)
 	if err := h.peer.CallWithCancelGrace(ctx, "session.start", params, &res, grace); err != nil {
+		n.abortUnattestedGuest(ctx, h, pendingGuest, "")
 		if startScope != "" && startSID != p.SessionID && startSID != p.Resume {
 			n.existingSourceProxy().ReleaseScope(startScope)
 		}
@@ -261,6 +268,24 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 			return nil, nil, fmt.Errorf("%s: the started session: %w", h.label(), err)
 		}
 		_ = json.Unmarshal(res.Session, &row)
+	}
+	if visitorIsolated {
+		if err := n.verifyAttestedGuestStart(ctx, h, pendingGuest, s, ""); err != nil {
+			return nil, nil, err
+		}
+	}
+	if piStart {
+		if err := n.claimPiVisitor(before, s.SessionID); err != nil {
+			return nil, nil, err
+		}
+	}
+	if visitor && s.SessionID != "" && before[s.SessionID] && !n.isVisitorSession(s.SessionID) {
+		return nil, nil, nodekit.ErrVisitorMismatch
+	}
+	if visitor && !visitorIsolated {
+		if err := n.noteUnisolatedVisitorStart(before, true, &s, nil, cmp.Or(h.agent(), p.Launcher, "runtime")); err != nil {
+			return nil, nil, err
+		}
 	}
 	if startScope != "" && s.SessionID != "" && s.SessionID != startSID {
 		n.existingSourceProxy().RebindSession(startScope, s.SessionID)
@@ -484,12 +509,13 @@ func (n *Node) listStartedAtGenWith(h *runtimeConn, startGen uint64, started pro
 		h.transcripts[s.SessionID] = transcript
 	}
 	h.mu.Unlock()
+	b.recordProcessesLocked(h, sessions)
 	b.recomputeOwners()
 	h.mu.Lock()
 	if h.hello.Caps.Assistant && h.hello.Caps.RemoteAgent {
 		b.markRemoteLocked(s.SessionID)
 	}
-	if startedHere(s) { // not while it is only starting: a takeover that fails leaves the session this machine's (#8130)
+	if runtimereg.StartedHere(s) { // not while it is only starting: a takeover that fails leaves the session this machine's (#8130)
 		b.remember(h, s.SessionID, time.Now())
 	}
 	h.mu.Unlock()

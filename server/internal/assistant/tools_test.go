@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -1212,21 +1213,17 @@ func TestStartResultUnknown(t *testing.T) {
 }
 
 func TestTracksNodeWriteClassification(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		method string
-		want   bool
-	}{
-		{"session send", DeviceSessionSend, true},
-		{"session start", DeviceSessionStart, true},
-		{"task terminal close", devicewire.MethodCloseTaskTerminal, true},
-		{"unrelated method", DeviceSessionItems, false},
+	for _, method := range []string{
+		DeviceSessionSend, DeviceSessionSendOnce, proto.MethodSessionSendUnseen, DeviceSessionStart,
+		devicewire.MethodResumeSessionOnce, devicewire.MethodStartWorkSession, devicewire.MethodStartBackendSession,
+		assistantwire.DeviceAssistantAnswerAgain, assistantwire.DeviceAssistantResumeTurn, devicewire.MethodCloseTaskTerminal,
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := tracksNodeWrite(tc.method); got != tc.want {
-				t.Fatalf("tracksNodeWrite(%q) = %t, want %t", tc.method, got, tc.want)
-			}
-		})
+		if !tracksNodeWrite(method) {
+			t.Errorf("tracksNodeWrite(%q) = false, want true", method)
+		}
+	}
+	if tracksNodeWrite(DeviceSessionItems) {
+		t.Error("tracksNodeWrite(DeviceSessionItems) = true, want false")
 	}
 }
 
@@ -1361,54 +1358,6 @@ func TestAdoptStartedSessionFilters(t *testing.T) {
 	}
 }
 
-func TestParseAskUserQuestionBody(t *testing.T) {
-	for _, tc := range []struct {
-		name, bodyJSON, format, wantBody, wantFormat, wantError string
-	}{
-		{name: "omitted"},
-		{name: "plain", bodyJSON: `"A draft\nSecond line."`, format: " plain ", wantBody: "A draft\nSecond line."},
-		{name: "markdown", bodyJSON: `"**A draft**"`, format: " markdown\t", wantBody: "**A draft**", wantFormat: "markdown"},
-		{name: "other format", bodyJSON: `"<b>A draft</b>"`, format: "html", wantBody: "<b>A draft</b>"},
-		{name: "literal escape", bodyJSON: `"Example: \\u0000"`, wantBody: `Example: \u0000`},
-		{name: "paired surrogate", bodyJSON: `"\ud83d\ude80"`, wantBody: "\U0001f680"},
-		{name: "replacement character", bodyJSON: `"\ufffd"`, wantBody: "\ufffd"},
-		{name: "invalid UTF-8", bodyJSON: "\"\xff\"", wantError: "UTF-8"},
-		{name: "NUL", bodyJSON: `"A\u0000draft"`, wantError: "NUL"},
-		{name: "unpaired high surrogate", bodyJSON: `"\ud83dA"`, wantError: "paired UTF-16"},
-		{name: "unpaired low surrogate", bodyJSON: `"\ude80"`, wantError: "paired UTF-16"},
-		{name: "wrong type", bodyJSON: `42`, wantError: "body"},
-		{name: "byte limit", bodyJSON: "\"" + strings.Repeat("\u00e9", 8192) + "\"", wantBody: strings.Repeat("\u00e9", 8192)},
-		{name: "above byte limit", bodyJSON: "\"" + strings.Repeat("\u00e9", 8192) + "x\"", wantError: "16384 UTF-8 bytes"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			body := ""
-			if tc.bodyJSON != "" {
-				body = `,"body":` + tc.bodyJSON
-			}
-			format, err := json.Marshal(tc.format)
-			if err != nil {
-				t.Fatal(err)
-			}
-			args := json.RawMessage(`{"why_owner":"priority","questions":[{"question":"Review the draft?"` + body +
-				`,"body_format":` + string(format) + `}]}`)
-			got, _, _, err := parseAskUserArgs(args, time.Now())
-			if tc.wantError != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
-					t.Fatalf("parse error = %v, want %q", err, tc.wantError)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			q := got.Questions[0]
-			if q.Question != "Review the draft?" || q.Body != tc.wantBody || q.BodyFormat != tc.wantFormat {
-				t.Fatalf("question = %q, body length = %d, format = %q", q.Question, len(q.Body), q.BodyFormat)
-			}
-		})
-	}
-}
-
 func TestOwnerAskUserRefusesMissingDecisionBrief(t *testing.T) {
 	// Irreversible redline owner decisions still enforce the full decision brief.
 	raw := []byte(`{"why_owner":"irreversible","questions":[{"question":"Proceed?","options":[{"label":"Yes"},{"label":"No"}]}]}`)
@@ -1423,8 +1372,8 @@ func TestOwnerAskUserRefusesMissingDecisionBrief(t *testing.T) {
 func TestBareAskUserStillRefusedDuringPrivateJustMeTurn(t *testing.T) {
 	needsRecordingModule(t)
 	s := newTestService(t, newFakeHub())
-	s.justMeSent("server", "s-priv")
-	s.justMeStarted("server", "s-priv", true, false)
+	s.meetingHooks().JustMeSent("server", "s-priv")
+	s.meetingHooks().JustMeStarted("server", "s-priv", true, false)
 	raw := []byte(`{"questions":[{"question":"Pick option?","options":[{"label":"A"},{"label":"B"}]}]}`)
 	_, err := s.toolAskUser(context.Background(), "server", "s-priv", raw)
 	if err == nil || !strings.Contains(err.Error(), "private (Just me)") {

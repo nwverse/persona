@@ -72,7 +72,7 @@ const SIX_CONTROLS: readonly {
   variants: readonly string[];
 }[] = [
   { id: "core/composer.context-meter", slot: "bottom-bar", variants: ["bar", "ring", "percent"] },
-  { id: "core/composer.model", slot: "in-composer", variants: ["full", "compact"] },
+  { id: "core/composer.model", slot: "in-composer", variants: ["full", "model", "compact"] },
   { id: "core/composer.status-quota", slot: "bottom-bar", variants: ["summary", "percent"] },
   { id: "core/composer.status-workspace", slot: "bottom-bar", variants: ["workspace-branch", "branch", "compact"] },
   { id: "core/composer.status-source", slot: "bottom-bar", variants: ["label", "icon"] },
@@ -528,8 +528,8 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
         slot: "in-composer",
       },
     ]);
-    // Canvas IMMEDIATELY reflects ContextMeter inside in-composer slot!
-    const inBoxSlot = host.querySelector<HTMLElement>('[data-composer-slot="in-composer"]')!;
+    // Canvas IMMEDIATELY reflects ContextMeter inside in-composer-right slot!
+    const inBoxSlot = host.querySelector<HTMLElement>('[data-composer-slot="in-composer-right"]')!;
     expect(inBoxSlot.querySelector('[data-ui-placement="core/composer.context-meter"]')).not.toBeNull();
 
     // 4. Switch ContextMeter to Ring, then Percent from FloatBar -> immediate canvas update!
@@ -538,7 +538,7 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
     });
     await flush(4);
     expect(
-      host.querySelector('[data-composer-slot="in-composer"] [data-ui-placement="core/composer.context-meter"]')
+      host.querySelector('[data-composer-slot="in-composer-right"] [data-ui-placement="core/composer.context-meter"]')
         ?.getAttribute("data-context-variant"),
     ).toBe("ring");
 
@@ -547,7 +547,7 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
     });
     await flush(4);
     expect(
-      host.querySelector('[data-composer-slot="in-composer"] [data-ui-placement="core/composer.context-meter"]')
+      host.querySelector('[data-composer-slot="in-composer-right"] [data-ui-placement="core/composer.context-meter"]')
         ?.getAttribute("data-context-variant"),
     ).toBe("percent");
 
@@ -568,6 +568,7 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
 
     // 6. Verify all 5 other controls expose exact server variants in RegionEditorBody and update preview live.
     const variantChecks: readonly [string, string][] = [
+      ["core/composer.model", "model"],
       ["core/composer.model", "compact"],
       ["core/composer.status-quota", "percent"],
       ["core/composer.status-workspace", "branch"],
@@ -623,7 +624,7 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
 
     // While in-flight, ChatScene immediately reflects the optimistic move.
     expect(
-      host.querySelector('[data-composer-slot="in-composer"] [data-ui-placement="core/composer.context-meter"]'),
+      host.querySelector('[data-composer-slot="in-composer-right"] [data-ui-placement="core/composer.context-meter"]'),
     ).not.toBeNull();
 
     // Simulate server error -> optimistic preview reverts cleanly, error banner displays, controls re-enable.
@@ -636,7 +637,7 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
       host.querySelector('[data-composer-slot="bottom-bar"] [data-ui-placement="core/composer.context-meter"]'),
     ).not.toBeNull();
     expect(
-      host.querySelector('[data-composer-slot="in-composer"] [data-ui-placement="core/composer.context-meter"]'),
+      host.querySelector('[data-composer-slot="in-composer-right"] [data-ui-placement="core/composer.context-meter"]'),
     ).toBeNull();
     const banner = host.querySelector<HTMLElement>('[data-testid="uil-conflict-banner"]');
     expect(banner).not.toBeNull();

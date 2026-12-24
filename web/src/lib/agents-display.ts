@@ -11,8 +11,8 @@ const PATH = "/agents/display-settings";
 /** `botmux_owner_union_id` is the BotMux Owner Union ID ("" for none), absent from a hub without it. */
 /** `grouping` and `sort` are the Agents list's, one choice every client follows (#18750): "" while nobody chose one,
  *  absent from an older hub, where this browser keeps its own. */
-export interface AgentsDisplay { show_botmux: boolean; configured: boolean; use_herdr_tab_name?: boolean; sort_by_activity?: boolean; show_filter?: boolean; keep_seen_unread?: boolean; botmux_owner_union_id?: string; grouping?: string; sort?: string; row_style?: string; hide_agent_introduced_unread?: boolean; hide_background_unread?: boolean; hide_routine_task_unread?: boolean; unread_quiet_origins?: string[]; unread_quiet_prefixes?: string[]; unread_settle_hours?: number }
-export type DisplayChange = { show_botmux: boolean } | { use_herdr_tab_name: boolean } | { sort_by_activity: boolean } | { keep_seen_unread: boolean } | { botmux_owner_union_id: string } | { grouping: string } | { sort: AgentSort } | { row_style: AgentRowStyle } | { hide_agent_introduced_unread: boolean } | { hide_background_unread: boolean } | { hide_routine_task_unread: boolean } | { unread_quiet_origins: string[] } | { unread_quiet_prefixes: string[] } | { unread_settle_hours: number };
+export interface AgentsDisplay { show_botmux: boolean; configured: boolean; use_herdr_tab_name?: boolean; sort_by_activity?: boolean; show_filter?: boolean; keep_seen_unread?: boolean; botmux_owner_union_id?: string; grouping?: string; sort?: string; row_style?: string; hide_agent_introduced_unread?: boolean; hide_dispatched_agents?: boolean; hide_background_unread?: boolean; hide_routine_task_unread?: boolean; unread_quiet_origins?: string[]; unread_quiet_prefixes?: string[]; unread_settle_hours?: number }
+export type DisplayChange = { show_botmux: boolean } | { use_herdr_tab_name: boolean } | { sort_by_activity: boolean } | { keep_seen_unread: boolean } | { botmux_owner_union_id: string } | { grouping: string } | { sort: AgentSort } | { row_style: AgentRowStyle } | { hide_agent_introduced_unread: boolean } | { hide_dispatched_agents: boolean } | { hide_background_unread: boolean } | { hide_routine_task_unread: boolean } | { unread_quiet_origins: string[] } | { unread_quiet_prefixes: string[] } | { unread_settle_hours: number };
 interface State { value: AgentsDisplay | null; saving: boolean; error?: unknown; change?: DisplayChange }
 let state: State = { value: null, saving: false };
 let revision = 0;
@@ -35,6 +35,7 @@ function checked(value: AgentsDisplay): AgentsDisplay {
     (value.row_style !== undefined && typeof value.row_style !== "string") ||
     (value.hide_background_unread !== undefined && typeof value.hide_background_unread !== "boolean") ||
     (value.hide_agent_introduced_unread !== undefined && typeof value.hide_agent_introduced_unread !== "boolean") ||
+    (value.hide_dispatched_agents !== undefined && typeof value.hide_dispatched_agents !== "boolean") ||
     (value.hide_routine_task_unread !== undefined && typeof value.hide_routine_task_unread !== "boolean") ||
     (value.unread_quiet_origins !== undefined && (!Array.isArray(value.unread_quiet_origins) || value.unread_quiet_origins.some((x) => typeof x !== "string"))) ||
     (value.unread_quiet_prefixes !== undefined && (!Array.isArray(value.unread_quiet_prefixes) || value.unread_quiet_prefixes.some((x) => typeof x !== "string"))) ||
@@ -84,7 +85,7 @@ export function refreshAgentsDisplay(fromActivity = false): Promise<void> {
 
 interface PendingSave { change: DisplayChange; waiters: Array<(ok: boolean) => void> }
 const pendingSaves: PendingSave[] = [];
-const QUIET_KEYS = new Set(["hide_agent_introduced_unread", "hide_background_unread", "hide_routine_task_unread", "unread_quiet_origins", "unread_quiet_prefixes", "unread_settle_hours"]);
+const QUIET_KEYS = new Set(["hide_agent_introduced_unread", "hide_dispatched_agents", "hide_background_unread", "hide_routine_task_unread", "unread_quiet_origins", "unread_quiet_prefixes", "unread_settle_hours"]);
 let quietSavedHook: (() => void) | undefined;
 /** Registers a cycle-safe callback invoked after saving any Unread quiet preference. */
 export function onQuietSettingsSaved(fn: () => void) { quietSavedHook = fn; }
@@ -137,6 +138,7 @@ export function resetAgentsDisplay() {
   while (pendingSaves.length > 0) pendingSaves.shift()!.waiters.forEach((w) => w(false));
   localSort = undefined;
   localRowStyle = undefined;
+  sharing = undefined;
   reading = undefined;
   lastReadAt = -Infinity;
   set({ value: null, saving: false });
@@ -253,15 +255,27 @@ export function chooseAgentRowStyle(style: AgentRowStyle) {
   if (state.value?.row_style !== undefined) void saveAgentsDisplay({ row_style: style });
 }
 
+/** A grouping on its way to the hub: shown until the hub answers, so a choice shows at once and the next one starts from it. */
+let sharing: { grouping: string } | undefined;
 /** The hub's grouping for the Agents list ("" or undefined: none, or an older hub). */
-const hubGrouping = () => state.value?.grouping || undefined;
+const hubGrouping = () => (sharing?.grouping ?? state.value?.grouping) || undefined;
+/** The hub's grouping now, read once (the switch-grouping shortcut); a view follows it with useHubGrouping. */
+export const currentHubGrouping = (): string | undefined => hubGrouping();
 export function useHubGrouping(): string | undefined {
   return useSyncExternalStore(subscribe, hubGrouping, hubGrouping);
 }
 
 /** Saves the Agents list's grouping on the hub, when it keeps one, so every device follows it. */
 export function shareGrouping(grouping: string) {
-  if (state.value?.grouping !== undefined && state.value.grouping !== grouping) void saveAgentsDisplay({ grouping });
+  if (state.value?.grouping === undefined || hubGrouping() === grouping) return;
+  const mine = { grouping };
+  sharing = mine;
+  set({ ...state });
+  void saveAgentsDisplay({ grouping }).finally(() => {
+    if (sharing !== mine) return;
+    sharing = undefined;
+    set({ ...state });
+  });
 }
 
 const sortByActivity = () => state.value?.sort_by_activity === true;

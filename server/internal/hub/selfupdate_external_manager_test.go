@@ -71,19 +71,19 @@ func TestCommittedReleaseResumesConfirmationOnRestart(t *testing.T) {
 					if _, err := h.upd.boot(); !errors.Is(err, installupgrade.ErrInstallState) {
 						t.Fatalf("build %d bypassed the commit fence: %v", unrelated, err)
 					}
-					if _, err := admitEdgeStart(dir, p.RunPath(), unrelated); !errors.Is(err, installupgrade.ErrInstallState) {
+					if _, err := updateprogram.AdmitEdgeStart(dir, p.RunPath(), unrelated); !errors.Is(err, installupgrade.ErrInstallState) {
 						t.Fatalf("Edge admitted unrelated build %d: %v", unrelated, err)
 					}
 				}
-				if _, err := admitEdgeStart(dir, filepath.Join(dir, "other"), 0); !errors.Is(err, installupgrade.ErrInstallState) {
+				if _, err := updateprogram.AdmitEdgeStart(dir, filepath.Join(dir, "other"), 0); !errors.Is(err, installupgrade.ErrInstallState) {
 					t.Fatalf("Edge admitted a different executable: %v", err)
 				}
 				h.build.Number = p.ToBuild
-				if controlled, err := admitEdgeStart(dir, p.RunPath(), 0); err != nil || controlled {
+				if controlled, err := updateprogram.AdmitEdgeStart(dir, p.RunPath(), 0); err != nil || controlled {
 					t.Fatalf("Edge did not admit a confirmation-only restart: controlled=%t, %v", controlled, err)
 				}
 				u := newUpdater(h)
-				u.dir = dir
+				u.dir, u.exec = dir, h.upd.exec // newTestHub's: a rollback must fail the test, not exec
 				h.upd = u
 				if updating, err := u.boot(); err != nil || !updating || u.controlledBoot != nil {
 					t.Fatalf("boot did not resume confirmation: updating=%t controlled=%v err=%v", updating, u.controlledBoot, err)

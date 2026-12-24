@@ -19,9 +19,11 @@ const PAGES = [
   "./AccountLanguageRow.tsx",
   "./TranslationSettings.tsx",
   "./AgentOpenSetting.tsx",
+  "./AgentDefaultViewSetting.tsx",
   "./TerminalModeSetting.tsx",
   "./SidebarPages.tsx",
   "./AssistantSettings.tsx",
+  "./AssistantTimezone.tsx",
   "./PromptSlimSwitches.tsx",
   "./WorkspaceCleanupRetention.tsx",
   "./InboxTwinSettings.tsx",
@@ -152,6 +154,13 @@ describe("the settings search's index", () => {
     }
   });
 
+  it.each(languages)("finds Reply highlighting by its name and by each palette's in $lang", ({ t, searchSettings }) => {
+    for (const key of ["", "_off", "_auto", "_soft", "_warm", "_cool", "_accent"]) {
+      const query = t(`ui-look.reply_highlight${key}`);
+      expect(searchSettings(query).groups, query).toContainEqual(expect.objectContaining({ tab: "appearance", anchor: "reply-highlight" }));
+    }
+  });
+
   it("reads the pages' row labels (the scan finds what it should)", () => {
     expect(labels).toEqual(expect.arrayContaining([
       "settings-assistantsettings.timezone", "settings-triagesettings.auto_continue", "settings-notifications.quiet",
@@ -176,6 +185,7 @@ describe("the settings search's index", () => {
     finds(t("lib-agent-settings.setting_model_reasoning_effort"), "agents", "settings-codex");
     finds(t("settings-modelconfiguration.effort"), "models", "settings-model-config");
     finds(t("settings-assistantsettings.timezone"), "persona", "runs-on");
+    finds(t("settings-assistantsettings.timezone_follow"), "persona", "runs-on");
     finds(t("settings-assistantsettings.recent_task_chats"), "persona", "recent-task-chats");
     finds(t("settings-assistantsettings.workspace_preference"), "persona", "workspace-preference");
     finds(t("settings-assistantsettings.workspace_cleanup_retention"), "persona", "workspace-cleanup-retention");
@@ -189,6 +199,7 @@ describe("the settings search's index", () => {
     finds(t("settings-hubsettings.auto_update"), "hub", "hub-auto-update");
     finds(t("settings-hubsettings.hide_update_notice"), "hub", "hub-hide-update-notice");
     finds(t("settings-hubsettings.channel"), "hub", "hub-channel");
+    finds(t("settings-hubsettings.check_interval"), "hub", "hub-check-interval");
     finds(t("approval-impact.setting"), "general", "outward-confirmation");
     for (const key of ["mirrors", "registry_mirror", "catalog_mirror"]) {
       const result = searchSettings(t(`settings-hubsettings.${key}`)).groups;
@@ -286,6 +297,14 @@ describe("the settings search's index", () => {
     expect(searchSettings(forward, false).groups).toEqual([expect.objectContaining({ tab: "persona" })]);
     for (const key of ["settings-nav.tab_sources", "settings-integrations.view_sources", "external-sources.flows"]) {
       expect(searchSettings(t(key), false).groups.filter((g) => g.sub === "-sources" || g.sub?.startsWith("-sources:"))).toEqual([]);
+    }
+  });
+
+  it.each(languages)("finds realtime voice setup without requiring a module route in $lang", ({ t, searchSettings }) => {
+    for (const query of ["voice", t("settings-modelconfiguration.voice_extension"), t("settings-modelconfiguration.voice_model")]) {
+      const match = searchSettings(query).groups.find(({ anchor }) => anchor === "settings-voice-model");
+      expect(match?.tab).toBe("models");
+      expect(match?.sub).toBeUndefined();
     }
   });
 

@@ -11,9 +11,9 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"github.com/nwverse/persona/server/internal/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 )
 
@@ -75,8 +75,10 @@ func herdrCoreClaudeVersion(ctx context.Context) string {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, path, "--version").Output()
-	if err != nil {
+	cmd := exec.CommandContext(ctx, path, "--version")
+	cmd.WaitDelay = 2 * time.Second // for a child that keeps the output open
+	out, err := cmd.Output()
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		return ""
 	}
 	return parseClaudeVersion(string(out))

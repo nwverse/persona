@@ -24,6 +24,8 @@ import { SCENARIO_TEMPLATES, type ScenarioDefinition } from "../../lib/scenario-
 import { acceptBackgroundSeen, maxISO } from "../../lib/background-seen";
 import { getState, liveAssistantProfile, onHubEvent, useStore } from "../../lib/store";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { recordPlacementUse } from "../../lib/ui-placement-activation";
+import { placementAction, placementMenuItem } from "../../lib/ui-placement-menu";
 import { Button, cx, IconButton, Loading, Menu, toast, useMenu, useNow, type MenuItem } from "../../ui/atoms";
 import { askConfirm } from "../../ui/confirm";
 import { contextMenuProps } from "../../ui/context-menu";
@@ -33,6 +35,7 @@ import { Icon, type IconName } from "../../ui/icons";
 import { useRpgRoleIcons } from "../../ui/RpgRoleIcon";
 import { Pill } from "../settings/SettingsParts";
 import { Empty, IconTile, SectionTitle, Switch } from "./parts";
+import { ROUTINES_HEADER_CLASS, UpcomingRunRowAtom } from "./RoutinesAtoms";
 import { lazyOverlay } from "../LazyOverlay";
 import { ExternalWatchesSection } from "./ExternalWatches";
 import { RunLine } from "./RunLine";
@@ -181,13 +184,14 @@ function RoutinesPage({
   const headerMoreMenu = useMenu();
   const publicPlacements = usePublicUIPlacements();
   const narrow = useMedia(NARROW);
+  const formFactor = narrow ? "compact" : "regular";
   const toolbarPlacement = useMemo(
-    () => projectSchedulesAutomationToolbar(publicPlacements, narrow ? "compact" : "regular"),
-    [publicPlacements, narrow],
+    () => projectSchedulesAutomationToolbar(publicPlacements, formFactor),
+    [publicPlacements, formFactor],
   );
   const attentionPlacement = useMemo(
-    () => projectRoutinesAttention(publicPlacements, narrow ? "compact" : "regular"),
-    [publicPlacements, narrow],
+    () => projectRoutinesAttention(publicPlacements, formFactor),
+    [publicPlacements, formFactor],
   );
   const newRoutineVis = toolbarPlacement.visibility[SCHEDULES_NEW_ROUTINE];
   const changingSkip = useRef(false);
@@ -449,6 +453,7 @@ function RoutinesPage({
       confirmLabel: t("assistant-routines.menu_delete"),
       destructive: true,
     }))) return;
+    recordPlacementUse(formFactor, "core/schedules.automation-toolbar", SCHEDULES_DELETE_ROUTINE, "direct");
     await remove(task);
   };
   const rowItems = (task: Task): MenuItem[] => {
@@ -484,7 +489,16 @@ function RoutinesPage({
         );
       }
     }
-    return out;
+    const rowId: Record<string, string> = {
+      run: SCHEDULES_RUN_ROUTINE,
+      "skip-next": SCHEDULES_SKIP_NEXT,
+      edit: SCHEDULES_EDIT_ROUTINE,
+      delete: SCHEDULES_DELETE_ROUTINE,
+    };
+    return out.map((item) => {
+      const pid = rowId[item.key];
+      return pid ? placementMenuItem(formFactor, "core/schedules.automation-toolbar", pid, "overflow", item) : item;
+    });
   };
   const openRowMenu = (task: Task) => (at: MenuAt) => {
     if (rowItems(task).length > 0) setRowMenu({ task, at });
@@ -502,6 +516,9 @@ function RoutinesPage({
     // blank routine option inside the projected new-routine template menu
     { key: "blank", label: t("assistant-routines.blank"), icon: "pencil" as IconName, onSelect: () => setEditing(blankTask()) },
   ];
+  for (let i = 0; i < items.length; i++) {
+    items[i] = placementMenuItem(formFactor, "core/schedules.automation-toolbar", SCHEDULES_NEW_ROUTINE, newRoutineVis === "more" ? "overflow" : "direct", items[i]);
+  }
 
   const tags = [...new Set((tasks ?? []).flatMap((task) => task.tags ?? []))];
   const activeTag = tags.includes(tag) ? tag : "";
@@ -539,7 +556,7 @@ function RoutinesPage({
 
   return (
     <div className="flex h-full flex-col">
-      <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
+      <header className={ROUTINES_HEADER_CLASS}>
         {/* host-owned sidebar navigation toggle */}
         <IconButton icon="sidebar" label={t("assistant-routines.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         {rpgIcons && <rpgIcons.RpgRoleIcon role="courier" size={24} decorative />}
@@ -573,7 +590,14 @@ function RoutinesPage({
         )}
         {newRoutineVis === "pinned" && menu.anchor && (
           /* template menu for projected new-routine action */
-          <Menu anchor={menu.anchor} onClose={menu.close} items={items} align="right" header={t("assistant-routines.from_template")} width={220} />
+          <Menu
+            anchor={menu.anchor}
+            onClose={menu.close}
+            items={items}
+            align="right"
+            header={t("assistant-routines.from_template")}
+            width={220}
+          />
         )}
       </header>
 
@@ -653,9 +677,9 @@ function RoutinesPage({
                       hasMoreActions={rowItems(task).length > 0}
                       skipBusy={skipBusy}
                       onOpen={() => setEditing(task)}
-                      onRun={() => void runNow(task)}
-                      onSkip={(target) => void changeSkip(task, target)}
-                      onEdit={() => setEditing(task)}
+                      onRun={placementAction(formFactor, "core/schedules.automation-toolbar", SCHEDULES_RUN_ROUTINE, "direct", () => void runNow(task))}
+                      onSkip={placementAction(formFactor, "core/schedules.automation-toolbar", SCHEDULES_SKIP_NEXT, "direct", (target: SkipNextTarget) => void changeSkip(task, target))}
+                      onEdit={placementAction(formFactor, "core/schedules.automation-toolbar", SCHEDULES_EDIT_ROUTINE, "direct", () => setEditing(task))}
                       onDelete={() => void confirmAndRemove(task)}
                       onMenu={openRowMenu(task)}
                       onToggle={(on) => void toggle(task, on)}
@@ -687,9 +711,9 @@ function RoutinesPage({
                       hasMoreActions={rowItems(task).length > 0}
                       skipBusy={skipBusy}
                       onOpen={() => setEditing(task)}
-                      onRun={() => void runNow(task)}
-                      onSkip={(target) => void changeSkip(task, target)}
-                      onEdit={() => setEditing(task)}
+                      onRun={placementAction(formFactor, "core/schedules.automation-toolbar", SCHEDULES_RUN_ROUTINE, "direct", () => void runNow(task))}
+                      onSkip={placementAction(formFactor, "core/schedules.automation-toolbar", SCHEDULES_SKIP_NEXT, "direct", (target: SkipNextTarget) => void changeSkip(task, target))}
+                      onEdit={placementAction(formFactor, "core/schedules.automation-toolbar", SCHEDULES_EDIT_ROUTINE, "direct", () => setEditing(task))}
                       onDelete={() => void confirmAndRemove(task)}
                       onMenu={openRowMenu(task)}
                       onToggle={(on) => void toggle(task, on)}
@@ -716,19 +740,14 @@ function RoutinesPage({
                 <SectionTitle>{t("assistant-routines.section_upcoming")}</SectionTitle>
                 <div className="divide-y divide-line overflow-hidden rounded-card bg-surface shadow-card">
                   {next.map((u) => (
-                    <div key={u.id} className="flex items-center gap-3 px-3.5 py-2.5">
-                      <div className="w-[52px] shrink-0">
-                        <div className="text-[15px] leading-tight font-semibold text-ink tabular-nums">{hm(u.at)}</div>
-                        <div className="text-[11px] text-ink-3">{dayLabel(u.at, now)}</div>
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <Icon name={u.repeating ? "loop" : "bell"} size={12} stroke={2.2} className="shrink-0 text-accent-ink" />
-                          <span className="truncate text-[13px] font-medium text-ink">{u.title}</span>
-                        </div>
-                        <div className="truncate text-[11.5px] text-ink-3">{u.detail} · {untilLabel(u.at, now)}</div>
-                      </div>
-                    </div>
+                    <UpcomingRunRowAtom
+                      key={u.id}
+                      time={hm(u.at)}
+                      day={dayLabel(u.at, now)}
+                      title={u.title}
+                      detail={`${u.detail} · ${untilLabel(u.at, now)}`}
+                      repeating={u.repeating}
+                    />
                   ))}
                 </div>
               </section>

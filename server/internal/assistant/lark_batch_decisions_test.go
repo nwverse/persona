@@ -14,7 +14,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
@@ -1314,43 +1313,6 @@ func TestLarkBatchDecisionSharedBlockerGrouping(t *testing.T) {
 	}
 	if !foundBlocker {
 		t.Fatalf("todos_v2=true should group by shared_blocker: %+v", onGroups.Groups)
-	}
-}
-
-// TestLarkBatchDecisionCollapsiblePreservesValidTagsAndMarkdown verifies that decisionformat.AppendBoundedCollapsible
-// drops whole sections/lines first and sanitizes any single-line clip so CardKit <text_tag>, links,
-// and bold markers never break under tight byte budgets.
-func TestLarkBatchDecisionCollapsiblePreservesValidTagsAndMarkdown(t *testing.T) {
-	// Case 1: multiple sections exceed budget -> trailing section dropped whole, kept sections intact.
-	c := botcard.NewCard("Pending", botcard.Orange, "Pending")
-	c.Markdown(strings.Repeat("x", botcard.MaxBytes-1300))
-	sec1 := "**Task A**\n" + botcard.InlineTag("Irreversible", botcard.Red) + "\n[Take a look](https://example.com/a)"
-	sec2 := "**Task B**\n" + botcard.InlineTag("Visible to others", botcard.Red) + "\n" + strings.Repeat("details ", 160)
-	decisionformat.AppendBoundedCollapsible(c, i18n.En, []string{sec1, sec2})
-	js := c.JSON()
-	if len(js) > botcard.MaxBytes {
-		t.Fatalf("card exceeds MaxBytes: %d > %d", len(js), botcard.MaxBytes)
-	}
-	_, _, panels, _ := inspectBatchCardJSON(t, js)
-	if len(panels) != 1 {
-		t.Fatalf("expected 1 collapsible panel, got %d", len(panels))
-	}
-	assertStyledBatchPanel(t, panels[0])
-	if !strings.Contains(panels[0].markdown, sec1) || strings.Contains(panels[0].markdown, "Task B") {
-		t.Fatalf("expected sec1 intact and sec2 dropped whole:\n%s", panels[0].markdown)
-	}
-
-	// Case 2: single line with trailing <text_tag> and markdown link clipped under tight budget -> tags stay balanced.
-	sanitized := decisionformat.SanitizeTruncatedMarkdown("**Important** context <text_tag color='red'>Irrevers")
-	if strings.Count(sanitized, "<text_tag") != strings.Count(sanitized, "</text_tag>") {
-		t.Fatalf("unbalanced text_tag after sanitize: %q", sanitized)
-	}
-	if strings.Count(sanitized, "**")%2 != 0 {
-		t.Fatalf("unbalanced bold markers after sanitize: %q", sanitized)
-	}
-	sanitizedLink := decisionformat.SanitizeTruncatedMarkdown("**Note** details [Open](https://example.com/very/long")
-	if strings.Contains(sanitizedLink, "[Open](") {
-		t.Fatalf("broken markdown link survived sanitize: %q", sanitizedLink)
 	}
 }
 

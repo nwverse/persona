@@ -1,6 +1,7 @@
 package larkxdm
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -39,6 +40,7 @@ type record struct {
 	SenderID      string `json:"sender_id"`
 	MachineID     string `json:"machine_id"`
 	SessionID     string `json:"session_id"`
+	ToolSession   string `json:"tool_session,omitempty"` // the original process can still ask under the prebound id
 	RequestID     string `json:"request_id"`
 	State         string `json:"state"`
 	Started       bool   `json:"started,omitempty"`
@@ -131,7 +133,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	b.mu.Lock()
 	if err := b.load(ctx, h); err != nil {
 		b.mu.Unlock()
-		return err
+		return tellRefusal(ctx, h, turn, "", RecordsUnavailable(err))
 	}
 	rec := b.records[k]
 	if rec != nil && rec.RequestID == requestID && rec.Started && (rec.State == stateAsked || rec.State == stateSent) {
@@ -217,7 +219,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	rec.Question, rec.Draft, rec.DecisionID, rec.DraftHash, rec.Reason = turn.Question, "", "", "", ""
 	if err := b.save(ctx, h); err != nil {
 		b.mu.Unlock()
-		return err
+		return tellRefusal(ctx, h, turn, "", RecordsUnavailable(err))
 	}
 	session := rec.SessionID
 	rec.MachineID = machine
@@ -234,18 +236,21 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		// question would mislabel it as zh-Hans. This owner-visible placeholder follows the owner/bot locale.
 		emptyBody = i18n.T(h.Lang(ctx), "assistant-feishu.larkx_dm_empty_question_body")
 	}
+	renderFullPrompt := func(continuing bool) string {
+		return prompts.RenderLarkxDMFullTurn(prompts.LarkxDMFullTurn{Owner: h.Owner(ctx),
+			Language: answerlang.Of(h.Locale(ctx)), Max: turn.MaxAnswer, RequestID: requestID,
+			Question: turn.Question, Empty: empty, EmptyBody: emptyBody, OwnerNote: ownerNote,
+			Continuing: continuing, CustomPrompt: rec.GuestPrompt})
+	}
 	var prompt string
 	var err error
 	if fullSession {
-		prompt = prompts.RenderLarkxDMFullTurn(prompts.LarkxDMFullTurn{Owner: h.Owner(ctx),
-			Language: answerlang.Of(h.Locale(ctx)), Max: turn.MaxAnswer, RequestID: requestID,
-			Question: turn.Question, Empty: empty, EmptyBody: emptyBody, OwnerNote: ownerNote,
-			Continuing: !isNew, CustomPrompt: rec.GuestPrompt})
+		prompt = renderFullPrompt(!isNew)
 	} else {
 		ref, refErr := s.loadReference(ctx, turn)
 		if refErr != nil {
 			h.Audit(ctx, "context_refused", "selected_source_unavailable", turn, session)
-			return refErr
+			return tellRefusal(ctx, h, turn, session, refErr)
 		}
 		prompt = prompts.RenderLarkxDMGuestTurn(prompts.LarkxDMGuestTurn{Owner: h.Owner(ctx),
 			Language: answerlang.Of(h.Locale(ctx)), Max: turn.MaxAnswer, Sender: "visitor", RequestID: requestID,
@@ -256,6 +261,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 			Workspace: turn.WorkspaceRevision != "", WorkspaceTools: turn.WorkspaceTools})
 	}
 	actualSession := session
+	rotated := false
 	if isNew {
 		var tools []string
 		var purpose string
@@ -269,7 +275,25 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		}
 		actualSession, err = h.StartGuest(ctx, machine, session, k, prompt, tools, purpose, fullSession)
 	} else {
-		err = h.SendOnce(ctx, machine, session, prompt, "larkxdm:"+requestID)
+		err = h.SendOnce(ctx, machine, map[string]any{"session_id": session, "text": prompt, "client_msg_id": "larkxdm:" + requestID})
+		var mismatch *rpc.Error
+		if fullSession && errors.As(err, &mismatch) && mismatch.Code == "visitor_session_mismatch" {
+			// Pre-upgrade visitor full session lacks the persisted visitor mark on the node; rotate once to a
+			// fresh visitor session instead of staying stuck on visitor_session_mismatch.
+			h.Logf("larkx dm: visitor session %s predates visitor isolation; rotating to a fresh session", session)
+			freshID := s.nextSessionID()
+			b.mu.Lock()
+			if current := b.records[k]; current == rec && current.RequestID == requestID {
+				current.SessionID, current.ToolSession = freshID, ""
+				current.MachineID = machine
+				current.Started = false
+				_ = b.save(ctx, h)
+			}
+			b.mu.Unlock()
+			session = freshID
+			rotated = true
+			actualSession, err = h.StartGuest(ctx, machine, freshID, k, renderFullPrompt(false), nil, models.PurposeLarkxGuest, true)
+		}
 	}
 	if err != nil {
 		b.mu.Lock()
@@ -279,24 +303,39 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 			// (for example, SendOnce timed out during a pre-input auto-compact and later delivered the turn).
 			// Keeping MachineID lets HasFullSession and ReplyCallBySession stay valid and lets the next Start
 			// check SessionReusable before deciding whether to reuse or rebind.
-			if isNew {
+			if isNew || rotated {
 				current.MachineID = ""
 			}
 			_ = b.save(ctx, h)
 		}
 		b.mu.Unlock()
-		return err
-	}
-	if actualSession != "" {
-		session = actualSession
+		return tellRefusal(ctx, h, turn, session, err)
 	}
 	b.mu.Lock()
-	if current := b.records[k]; current != nil && current.RequestID == requestID {
-		current.SessionID = session
+	// A prepared session can already have switched its reply target before the first turn.
+	changed := fullSession && actualSession != "" && actualSession != session && rec.SessionID != actualSession
+	if current := b.records[k]; current == rec && current.RequestID == requestID {
+		if changed {
+			current.ToolSession = session
+		}
+		current.SessionID = cmp.Or(actualSession, session)
 		current.Started = true
-		_ = b.save(ctx, h)
+		if err = b.save(ctx, h); err != nil && changed {
+			err = RecordsUnavailable(err)
+			current.SessionID, current.ToolSession, current.MachineID, current.Started = session, "", "", false
+			current.State = "failed"
+		}
+	} else if changed {
+		err = errors.New("visitor start superseded before thread binding")
 	}
 	b.mu.Unlock()
+	if changed && err != nil {
+		if wh, ok := h.(WorkspaceHost); !ok || !wh.StopGuestSession(context.WithoutCancel(ctx), machine, actualSession) {
+			h.Logf("larkx dm: could not stop an unbound visitor thread: %v", err)
+		}
+		return tellRefusal(ctx, h, turn, session, err)
+	}
+	session = cmp.Or(actualSession, session)
 	h.Audit(ctx, "triggered", "", turn, session)
 	return nil
 }
@@ -314,6 +353,11 @@ func (s *Service) HasFullSession(ctx context.Context, session string) bool {
 	return full
 }
 
+// fullSession matches only this DM's own two ids, never another member of its visitor tree.
+func (r *record) fullSession(id string) bool {
+	return r != nil && r.FullSession && id != "" && (id == r.SessionID || id == r.ToolSession)
+}
+
 // FullSession is HasFullSession, and the error when the book cannot be read: a caller keeping the owner's data from a
 // visitor takes the session for one then. Without a store there is no book, and no full session.
 func (s *Service) FullSession(ctx context.Context, session string) (bool, error) {
@@ -327,7 +371,7 @@ func (s *Service) FullSession(ctx context.Context, session string) (bool, error)
 		return false, err
 	}
 	for _, rec := range b.records {
-		if rec != nil && rec.FullSession && rec.SessionID == session {
+		if rec.fullSession(session) {
 			return true, nil
 		}
 	}

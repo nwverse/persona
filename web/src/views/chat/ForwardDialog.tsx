@@ -21,7 +21,9 @@ import type { ForwardBatch, ForwardDraft } from "../../lib/forward";
 import { forwardDraftOf } from "../../lib/forward-draft";
 import { forwardRuns } from "../../lib/forward-group";
 import { forwardLimit, forwardRef, forwardRoute } from "../../lib/forward-block";
-import { forwardBlocks, keyOf, targetDetail, targetTitle, type TargetBlock, type TargetGroup } from "../../lib/forward-targets";
+import { forwardBlocks, keyOf, orderKey, targetDetail, targetTitle, type TargetBlock, type TargetGroup } from "../../lib/forward-targets";
+import { useHubAgentSearch } from "../palette/hub-agent-search";
+import { HubSearchStatus, hubSettled } from "../palette/HubSearchStatus";
 import { agentRowOrder } from "../../lib/agent-row-order";
 import { byUpdated, priorityOrder } from "../../lib/agent-sort";
 import { currentAgentSort } from "../../lib/agents-display";
@@ -64,7 +66,7 @@ import { readPhoto } from "./queue-restore";
 
 type Target = { kind: "persona" } | { kind: "new" } | { kind: "session"; s: Session };
 
-const targetId = (x: Target) => (x.kind === "session" ? keyOf(x.s) : x.kind);
+const targetId = (x: Target) => (x.kind === "session" ? orderKey(x.s) : x.kind);
 
 /** Every chat this page holds: the Agents list's rows and the chats opened here, and Persona's conversations. Send To
  *  (views/settings/DevExportDialog.tsx) lists the same. */
@@ -192,9 +194,9 @@ function ForwardPicker({ batch, open, onClose }: { batch: ForwardBatch; open: bo
   const draft = drafts[0];
   // what the page holds as it opens (iOS reads the list once): rows don't move under the pointer while it is open
   const held = useMemo(() => ({ sessions: heldSessions(), machines: getState().machines, assistant: getState().assistant, order: sidebarOrderNow() }), [batch]);
-  const from = `${draft.source.mid}/${draft.source.sid}`;
+  const from = orderKey({ machine_id: draft.source.mid, session_id: draft.source.sid });
   const a = held.assistant;
-  const main = a?.main ? `${a.machine_id}/${a.main}` : undefined;
+  const main = a?.main ? orderKey({ machine_id: a.machine_id, session_id: a.main }) : undefined;
   const preview = useMemo(() => {
     const refs = drafts.map((d) => forwardRef(d.raw, d.source, forwardLimit(drafts.length)));
     return forwardRuns(refs).map((run) => run.map((i) => refs[i]));
@@ -202,6 +204,9 @@ function ForwardPicker({ batch, open, onClose }: { batch: ForwardBatch; open: bo
   // Select messages… (#3838): one message of a chat that can pick more
   const canPick = useCanPickMessages();
   const select = drafts.length === 1 && canPick ? batch.select : undefined;
+  // what is typed also asks the hub for the Agents the page does not hold; they come after the rows shown
+  const hub = useHubAgentSearch({ query, on: open, loaded: held.sessions });
+  const found = useMemo(() => hub.finds.map((f) => f.s), [hub.finds]);
   const blocks = useMemo(
     () =>
       forwardBlocks({
@@ -211,8 +216,10 @@ function ForwardPicker({ batch, open, onClose }: { batch: ForwardBatch; open: bo
         ...held.order,
         query,
         online: (mid) => held.machines.find((m) => m.id === mid)?.online === true,
+        found,
+        foundTitle: t("chat-forwardto.other_agents"),
       }),
-    [held, from, main, query],
+    [held, from, main, query, found],
   );
   const machineOf = rowMachine(held.machines);
 
@@ -285,7 +292,7 @@ function ForwardPicker({ batch, open, onClose }: { batch: ForwardBatch; open: bo
             <Block key={block.id} block={block}>
               {(group) => group.sessions.map((s) => (
                 <TargetRow
-                  key={keyOf(s)}
+                  key={orderKey(s)}
                   s={s}
                   title={targetTitle(s, held.order.conversationTitle)}
                   machine={machineOf(s, group)}
@@ -296,7 +303,8 @@ function ForwardPicker({ batch, open, onClose }: { batch: ForwardBatch; open: bo
               ))}
             </Block>
           ))}
-          {query.trim() && !blocks.length && (
+          {query.trim() && <HubSearchStatus search={hub} />}
+          {query.trim() && !blocks.length && hubSettled(hub) && (
             <p className="px-2.5 py-6 text-center text-meta text-ink-3" data-forward-none>
               {t("chat-forwardto.no_match")}
             </p>
@@ -362,7 +370,7 @@ export function FixedRow({ icon, title, detail, busy, disabled, onClick, id }: {
 export function TargetRow({ s, title, machine, busy, disabled, onClick }: { s: Session; title?: string; machine?: string; busy: boolean; disabled: boolean; onClick: () => void }) {
   const st = stateOf(s);
   return (
-    <button type="button" className={ROW} disabled={disabled && !busy} onClick={onClick} data-forward-target={keyOf(s)}>
+    <button type="button" className={ROW} disabled={disabled && !busy} onClick={onClick} data-forward-target={orderKey(s)}>
       <span aria-hidden className={cx("flex size-7 shrink-0 items-center justify-center rounded-control", s.assistant ? "bg-accent-tint text-accent-ink" : "bg-field shadow-hairline")}>
         {s.assistant ? <Icon name="spark" size={14} /> : <SessionMark s={s} size={14} decorative />}
       </span>

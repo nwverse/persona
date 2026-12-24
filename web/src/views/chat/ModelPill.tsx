@@ -12,8 +12,10 @@
 // (#5033): the same pill over what the assistant's computer can run Persona chats on, its panel saying whether the chat
 // follows the default.
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
+import { countUse } from "../../lib/ui-placement-activation";
 import { ComposerLayout } from "../shell/chat/composer-layout/host";
 import { catalogSnapshot, subscribeCatalogs, t } from "../../i18n";
+import { safeguardsError } from "../../lib/api-errors";
 import { agentName } from "../../lib/agent-kind";
 import { onModelPicker, requestModelPicker, sessionLauncher, type ModelPickerIntent } from "../../lib/model-switch";
 import { effortVariantBase, withoutEffortQualifier } from "../../lib/launcher-model-reads";
@@ -79,6 +81,14 @@ export function pillShortName(name: string): string {
   return size ? `${base} ${size[1]}${size[2].toUpperCase()}` : base;
 }
 
+/** The name for the deduplicated `model` variant: drops bracketed qualifiers (keeping context size) and omits
+ *  redundant leading "Claude " next to the Claude mark. */
+export function pillModelOnlyName(name: string, engine: string): string {
+  const short = pillShortName(name);
+  if (engine === "claude") return short.replace(/^Claude\s+(?=(?:Opus|Sonnet|Haiku)\b)/i, "");
+  return short;
+}
+
 export function ModelPill({
   current,
   variant: previewVariant,
@@ -87,8 +97,9 @@ export function ModelPill({
   failed,
   disabled,
   open,
-  onOpen,
+  onOpen: rawOnOpen,
   onPreload,
+  effortControl,
   workflow,
   buttonRef,
 }: {
@@ -105,9 +116,10 @@ export function ModelPill({
   disabled?: boolean;
   open?: boolean;
   /** Opens (or closes) the panel at the pill; absent: the pill is a label. */
-  onOpen?: (anchor: HTMLElement) => void;
+  onOpen?: (anchor: HTMLElement, effortOnly?: boolean) => void;
   /** Prefetches panel code/catalog on hover or focus without bloating initial first-screen bundles. */
   onPreload?: () => void;
+  effortControl?: { error?: string };
   /** The workflow mark after the effort (ultracode on, a Codex thread on its "ultra" effort; #3428). */
   workflow?: { label?: string; title?: string };
   buttonRef?: Ref<HTMLButtonElement>;
@@ -118,6 +130,7 @@ export function ModelPill({
   const layout = useContext(ComposerLayout);
   const variant = previewVariant ?? layout?.variants["core/composer.model"];
   const compact = variant === "compact";
+  const modelOnly = variant === "model";
   const full = variant === "full";
   const launcher = shown.launcherName;
   const speedLabel = pillSpeedLabel(shown.speed);
@@ -133,6 +146,7 @@ export function ModelPill({
     ? t(pending.queued ? "chat-modelpill.current_and_queued" : "chat-modelpill.current_and_next", { current: describe(current), next: describe(pending) })
     : [describe(current), failed && !unknown ? t("chat-modelpill.failed") : ""].filter(Boolean).join(" · ");
   const short = pillShortName(name);
+  const modelText = modelOnly ? pillModelOnlyName(name, shown.engine) : name;
   const effort = effortTitle(shown.effort);
   // An explicit Agent launcher matches the panel even across engines; other pills keep the existing pending label.
   const target = launcher || (pending && !pending.queued ? (pending.engine !== current.engine ? agentName(pending.engine, pending.engineLabel) : pending.provider) : "");
@@ -146,6 +160,9 @@ export function ModelPill({
   );
   const accessibleLabel = speedLabel ? `${label} · ${speedLabel}` : label;
 
+  const level = effort || t("ui-modelpanel.effort_default");
+  const direct = Boolean(effortControl && !compact);
+  const showTarget = !compact && !modelOnly && Boolean(launcher || (pending && !pending.queued));
   const body: ReactNode = (
     <>
       {pending && <Icon name="clock" stroke={2} className="size-[12px] shrink-0 text-ink-3 @max-[520px]/composer:size-[11px]" />}
@@ -154,23 +171,29 @@ export function ModelPill({
       <span aria-hidden data-pill-engine={shown.engine} className="mr-1 flex shrink-0 items-center @max-[520px]/composer:scale-[0.933]">
         <ProviderMark engine={shown.engine} label={shown.engineLabel} className={failed && !unknown ? "text-red" : "text-ink-2"} />
       </span>
-      {!compact && (launcher || (pending && !pending.queued)) && (
+      {showTarget && (
         <>
-          <span data-pill-target title={target} className={cx("max-w-[96px] truncate text-ink-3", launcher ? "min-w-[3ch] shrink" : "shrink-0 @max-[600px]/composer:hidden")}>{target}</span>
-          <span aria-hidden className={cx("shrink-0 text-ink-3", !launcher && "@max-[600px]/composer:hidden")}>·</span>
+          <span data-pill-target title={target} className={cx("max-w-[96px] truncate text-ink-3 @max-[600px]/composer:hidden", launcher ? "min-w-0 shrink" : "shrink-0")}>{target}</span>
+          <span aria-hidden className="shrink-0 text-ink-3 @max-[600px]/composer:hidden">·</span>
         </>
       )}
       {/* the name gives way first (a far larger shrink than the effort's): narrow, the effort truncates only once the
           name has no room left */}
-      {!compact && <span title={name} className={cx("shrink-[1000] truncate text-ink @max-[600px]/composer:max-w-[108px]", launcher ? "min-w-[3ch]" : "min-w-0", !launcher && !full && ULTRA_HIDDEN)}>
-        {short === name ? name : (
+      {!compact && <span title={name} className={cx("min-w-0 shrink-[1000] truncate text-ink @max-[600px]/composer:max-w-[108px]", ULTRA_HIDDEN)}>
+        {modelOnly || short === name ? modelText : (
           <>
             <span className="@max-[600px]/composer:hidden">{name}</span>
             <span data-pill-short className="hidden @max-[600px]/composer:inline">{short}</span>
           </>
         )}
       </span>}
-      {!compact && shown.effort && (
+      {direct && (
+        <span data-effort-picker data-pill-effort title={effortControl?.error || t("ui-modelpanel.desc_effort", { level })}
+          className={cx("flex h-full shrink-0 items-center gap-1 rounded-full px-1.5 whitespace-nowrap hover:bg-hover @max-md/composer:px-1", ULTRA_HIDDEN, effortControl?.error ? "text-red" : "text-ink")}>
+          {effortControl?.error && <Icon name="warning" className="size-3" />}{level}
+        </span>
+      )}
+      {!compact && !effortControl && shown.effort && (
         <span title={effort} data-pill-effort className={cx("ml-1 shrink-0 whitespace-nowrap text-ink @max-[600px]/composer:min-w-0 @max-[600px]/composer:shrink @max-[600px]/composer:truncate", ULTRA_HIDDEN)}>
           {effort}
         </span>
@@ -183,22 +206,25 @@ export function ModelPill({
       {workflow && !pending && <UltraMark size={12} label={workflow.label} title={workflow.title} className={cx("ml-0.5", ULTRA_HIDDEN)} />}
       {!unknown && loading && <span className="ml-0.5 flex shrink-0"><Spinner size={12} /></span>}
       {!unknown && failed && !loading && <Icon name="warning" stroke={2} className="ml-0.5 size-[12px] shrink-0 text-red @max-[520px]/composer:size-[11px]" />}
-      {onOpen && <Icon name="chevron" stroke={2} className="size-[14px] shrink-0 text-ink-2 @max-[520px]/composer:size-[13px]" />}
+      {rawOnOpen && <Icon name="chevron" stroke={2} className="size-[14px] shrink-0 text-ink-2 @max-[520px]/composer:size-[13px]" />}
     </>
   );
   const shell = cx(
     // Cindy's bare toolbar pill: no frame at rest, the capsule shows on hover and while its panel is open
-    "flex h-[30px] max-w-[min(320px,100%)] min-w-[72px] shrink items-center rounded-full border border-transparent px-2.5 text-[13px] leading-normal whitespace-nowrap transition-colors duration-150",
+    "flex h-[30px] max-w-[min(320px,100%)] shrink items-center rounded-full border border-transparent px-2 text-[13px] leading-normal whitespace-nowrap transition-colors duration-150",
     // narrow, it still takes the width its words need (a fixed width cut "Opus 5.5" to "Opus …" beside free room) and
     // shrinks, the name first, only when the row is short of room
-    "@max-[520px]/composer:text-[12px] @max-[420px]/composer:min-w-[64px]",
-    // Under 420 px the fixed width fits the engine and chevron. A launcher or speed mark needs its own width.
-    compact ? "min-w-0! w-auto px-1.5" : full ? "@max-[420px]/composer:min-w-28! @max-[420px]/composer:px-1.5" :
-      (pending || launcher || speedLabel) ? "@max-[420px]/composer:w-auto" : "@max-[420px]/composer:w-[64px]",
+    "@max-[520px]/composer:text-[12px] @max-[420px]/composer:px-1.5",
+    // Under 420 px the compact pill keeps the engine, speed mark and chevron.
+    compact
+      ? "min-w-0! w-auto px-1.5"
+      : (full || modelOnly || effortControl || pending || launcher || speedLabel)
+        ? "min-w-0 @max-[420px]/composer:w-auto"
+        : "min-w-[72px] @max-[420px]/composer:min-w-[64px] @max-[420px]/composer:w-[64px]",
   );
   // the clip is inside, so the touch target (touch-hit) can reach past the pill's 30 px
-  const inner = "flex min-w-0 flex-1 items-center gap-1 overflow-hidden";
-  if (!onOpen) {
+  const inner = "flex h-full min-w-0 flex-1 items-center gap-1 overflow-hidden";
+  if (!rawOnOpen) {
     return (
       <span data-model-pill="label" title={title} data-ui-placement="core/composer.model" className={shell}>
         <span className="sr-only">{accessibleLabel}</span>
@@ -206,14 +232,19 @@ export function ModelPill({
       </span>
     );
   }
+  const onOpen = (anchor: HTMLElement, effortOnly: boolean) => {
+    if (!open && !previewVariant) countUse("core/composer.model", layout?.visibility["core/composer.model"] === "more");
+    rawOnOpen(anchor, effortOnly);
+  };
   return (
     <button
       ref={buttonRef}
       type="button"
       data-model-pill={pending ? "pending" : failed ? "failed" : unknown && loading ? "loading" : "ready"}
-      aria-haspopup="listbox"
+      aria-haspopup="dialog"
       aria-expanded={Boolean(open) && !disabled}
       aria-label={accessibleLabel}
+      aria-keyshortcuts={direct ? "ArrowDown" : undefined}
       data-ui-placement="core/composer.model"
       title={title}
       disabled={disabled}
@@ -221,7 +252,12 @@ export function ModelPill({
       onMouseDown={(e) => e.preventDefault()}
       onPointerEnter={onPreload}
       onFocus={onPreload}
-      onClick={(e) => onOpen(e.currentTarget)}
+      onKeyDown={(e) => {
+        if (!direct || e.key !== "ArrowDown" || e.repeat) return;
+        e.preventDefault();
+        onOpen(e.currentTarget, true);
+      }}
+      onClick={(e) => onOpen(e.currentTarget, direct && e.target instanceof Element && Boolean(e.target.closest("[data-effort-picker]")))}
       className={cx(
         shell,
         "touch-hit hover:border-line-strong hover:bg-hover focus-visible:rounded-full! aria-expanded:border-line-strong aria-expanded:bg-hover",
@@ -231,6 +267,15 @@ export function ModelPill({
       <span className={inner}>{body}</span>
     </button>
   );
+}
+
+// Both views belong to the same button, including focus restoration and slash-command opens.
+function usePillPanel() {
+  const [panel, setPanel] = useState<{ anchor: HTMLElement; effortOnly: boolean } | null>(null);
+  const setAnchor = useCallback((anchor: HTMLElement | null) => setPanel(anchor && { anchor, effortOnly: false }), []);
+  const toggle = (anchor: HTMLElement, effortOnly = false) => setPanel((old) =>
+    old?.anchor === anchor && old.effortOnly === effortOnly ? null : { anchor, effortOnly });
+  return { anchor: panel?.anchor, effortOnly: panel?.effortOnly, toggle, setAnchor };
 }
 
 /** An Agent's pill: what the session runs, and its panel. Loads the session's own model list once, for the name its list
@@ -249,15 +294,15 @@ export const AgentModelPill = memo(function AgentModelPill({ session }: { sessio
   useEffect(() => {
     if (opens) void readModels(mid, own, { first: true, host: ownHost });
   }, [opens, mid, own, ownHost, scope]);
-  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  const { anchor, effortOnly, toggle, setAnchor } = usePillPanel();
   const button = useRef<HTMLButtonElement>(null);
   const key = `${mid}/${session.session_id}`;
   // `/model` Enter in the composer opens it where the agent switches models (the composer sends the text otherwise)
-  useEffect(() => (switches.model ? onModelPicker(key, () => setAnchor(button.current)) : undefined), [switches.model, key]);
+  useEffect(() => (switches.model ? onModelPicker(key, () => setAnchor(button.current)) : undefined), [switches.model, key, setAnchor]);
   useEffect(() => {
     if (!opens) setAnchor(null);
-  }, [opens]);
-  const close = useCallback(() => setAnchor(null), []);
+  }, [opens, setAnchor]);
+  const close = useCallback(() => setAnchor(null), [setAnchor]);
   useEffect(close, [close, scope]);
   const shown = Boolean(anchor) && opens;
   // every list again behind the one shown, once per opening (while the panel's code loads, the first time)
@@ -278,23 +323,27 @@ export const AgentModelPill = memo(function AgentModelPill({ session }: { sessio
   const launchers = machineLauncherList(mid);
   // the session's own launcher is read on its host (a model that waits for the turn is named from that list)
   const waiting = pendingView(session, (name) => (name === own ? modelList(mid, own, undefined, ownHost) : modelList(mid, name)));
-  const pending = waiting ? { ...waiting, launcherName: !waiting.queued || session.launcher ? launcherTitle(waiting.provider, launchers) : undefined } : null;
+  const current = { ...view, launcherName: session.launcher ? launcherTitle(session.launcher, launchers) : undefined };
+  const pending = waiting ? { ...waiting, launcherName: !waiting.queued || session.launcher ? launcherTitle(waiting.provider, launchers) : undefined }
+    : session.pending_effort && !session.effort_change_failed ? { ...current, queued: view.engine !== "codex", effort: session.pending_effort } : null;
+  const effortError = session.pending_effort && session.effort_change_failed ? t("chat-modelpanel.effort_failed", { effort: effortTitle(session.pending_effort) }) : undefined;
   if (!opens && !view.model) return null;
   const workflow = ultracodeOn(session) ? {} : view.engine === "codex" && session.effort === CODEX_ULTRA ? { label: t("ultracode.codex_ultra_title"), title: t("ultracode.codex_ultra_title") } : undefined;
   return (
     <>
       {opens && <LazyComposerQuotaRing machineId={mid} selection={pending ?? view} />}
       <ModelPill
-        current={{ ...view, launcherName: session.launcher ? launcherTitle(session.launcher, launchers) : undefined }}
+        current={current}
         pending={pending}
         loading={view.loading}
         failed={view.failed}
         open={Boolean(anchor)}
-        onOpen={opens ? (el) => setAnchor((a) => (a ? null : el)) : undefined}
+        onOpen={opens ? toggle : undefined}
+        effortControl={opens && ["codex", "claude"].includes(view.engine) ? { error: effortError } : undefined}
         workflow={workflow}
         buttonRef={button}
       />
-      {shown && anchor && <SessionModelPanel session={session} displayModel={launchModel} anchor={anchor} onClose={close} />}
+      {shown && anchor && <SessionModelPanel effortOnly={effortOnly} session={session} displayModel={launchModel} anchor={anchor} onClose={close} />}
     </>
   );
 });
@@ -318,11 +367,12 @@ function followsDefaultOf(assistant: AssistantInfo | null, session: Session): bo
 export function useAssistantTurnFix(session: Session | undefined, on: boolean): TurnFix | null {
   const assistant = useStore((s) => s.assistant);
   const kept = useStore((s) => hubHas(s.features, ASSISTANT_MODEL_PICK_FEATURE));
-  const fix = on ? turnErrorFix(session?.turn_error_code, session?.launcher) : null;
+  // the hub has no code for a safeguards refusal: its words say it (#38992), over a code read off the rest of them (a 429)
+  const fix = on ? turnErrorFix(safeguardsError(session?.turn_error) ? "safeguards" : session?.turn_error_code, session?.launcher) : null;
   if (!fix || !session || fix.action !== "pick_model") return fix;
   const { machine_id: mid, session_id: sid } = session;
   fix.onPickModel = () => requestModelPicker(assistantPickerKey(mid, sid));
-  if (fix.retry) return fix; // a refusal that may pass (upstream_invalid_argument): Switch model and Retry, nothing to undo
+  if (fix.retry) return fix; // one refused request (upstream_invalid_argument, safeguards): Switch model and Retry, nothing to undo
   if (kept) {
     // the four dimensions' last working setup (#17368); the hub says when it keeps none
     fix.restore = {
@@ -445,7 +495,7 @@ export const AssistantModelPill = memo(function AssistantModelPill({
   const setup = assistantSetup(chat, info);
   // The panel unmounts on acceptance. Keep the request beside the confirmed setup until the conversation updates.
   const source = JSON.stringify([key, setup.provider, setup.runtime, setup.channel, setup.model, setup.effort]);
-  const [request, setRequest] = useState<{ source: string; target: PillSetup }>();
+  const [request, setRequest] = useState<{ source: string; target?: PillSetup }>();
   const pendingSwitch = request?.source === source ? request.target : undefined;
   useEffect(() => {
     if (request && request.source !== source) setRequest(undefined);
@@ -472,17 +522,17 @@ export const AssistantModelPill = memo(function AssistantModelPill({
       void readModels(mid, catalogLauncher, { purpose: "assistant", first: true, host: modelHost, ...(useDefaultManager ? { defaultManagerOnly: true } : {}) });
     });
   }, [mid, scope, catalogLauncher, realCatalogLauncher, modelHost, useDefaultManager]);
-  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  const { anchor, effortOnly, toggle, setAnchor } = usePillPanel();
   const [intent, setIntent] = useState<ModelPickerIntent>();
   const button = useRef<HTMLButtonElement>(null);
-  const close = useCallback(() => { setAnchor(null); setIntent(undefined); }, []);
+  const close = useCallback(() => { setAnchor(null); setIntent(undefined); }, [setAnchor]);
   useEffect(close, [close, scope]);
   // a model error's "Fix it" opens it (useAssistantTurnFix): the chat's own pick, not a new provider
   const sid = session?.session_id;
   useEffect(() => (sid && logicalMid ? onModelPicker(assistantPickerKey(logicalMid, sid), request => {
     setIntent(request);
     setAnchor(button.current);
-  }) : undefined), [logicalMid, sid]);
+  }) : undefined), [logicalMid, sid, setAnchor]);
   const shown = Boolean(anchor) && Boolean(mid);
   // every list again behind the one shown, once per opening
   useEffect(() => {
@@ -508,14 +558,20 @@ export const AssistantModelPill = memo(function AssistantModelPill({
   }, [mid]);
   if (!mid) return null;
   const view = assistantPillView(chat, setup, info, realCatalogLauncher ? (useDefaultManager ? modelList(mid, catalogLauncher, "assistant", modelHost, true) : modelList(mid, catalogLauncher, "assistant", modelHost)) : {});
+  const split = session && ["claude", "codex"].includes(view.engine);
+  const actual = split && session.model_pick && (session.requested_model || session.model) ? pillView(session, modelList(mid, sessionLauncher(session), "assistant", modelHost)) : undefined;
+  const waiting = actual && (actual.model !== view.model || actual.effort !== view.effort || actual.engine !== view.engine) ? view : undefined;
   const workflow = view.engine === "codex" && view.effort === CODEX_ULTRA ? { label: t("ultracode.codex_ultra_title"), title: t("ultracode.codex_ultra_title") } : undefined;
   return (
     <>
       <LazyComposerQuotaRing machineId={mid} selection={pendingSwitch ?? { ...view, provider: catalogLauncher }} />
-      <ModelPill current={view} pending={pendingSwitch} loading={view.loading} failed={view.failed} open={Boolean(anchor)} onOpen={(el) => setAnchor((a) => (a ? null : el))} onPreload={preloadPanel} workflow={workflow} buttonRef={button} />
+      <ModelPill current={waiting && actual ? actual : view} pending={pendingSwitch ?? waiting} loading={view.loading} failed={view.failed}
+        open={Boolean(anchor)} onOpen={toggle} onPreload={preloadPanel} workflow={workflow} buttonRef={button}
+        effortControl={split ? {} : undefined} />
       {shown && anchor && (
         <AssistantModelPanel
           key={`${mid}:${intent?.launcher ?? ""}`}
+          effortOnly={effortOnly}
           intent={intent}
           chat={chat}
           pendingSwitch={pendingSwitch}

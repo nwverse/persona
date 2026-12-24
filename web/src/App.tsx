@@ -38,6 +38,7 @@ import { ago, sessionTitle, shortPath } from "./lib/format";
 import type { Session } from "./lib/types";
 import { useTabLookup } from "./lib/tab-lookup";
 import { ConnectionPill } from "./views/ConnectionPill";
+import { watchEdgeAuthPreservation } from "./lib/edge-auth-notice";
 import { NARROW, useKeyboardFrame, useMedia } from "./lib/viewport";
 import { usePhoneNavMode } from "./lib/phone-nav";
 import { connect, disconnect, getState, reset, subscribe, type State, useHubUnreachable, useStore } from "./lib/store";
@@ -58,9 +59,9 @@ import { CloseAgentLauncher } from "./views/shell/overlays/CloseAgentLauncher";
 import { CloseSpaceHost } from "./views/shell/overlays/CloseSpaceHost";
 import { WorktreeActionsHost } from "./views/WorktreeActions";
 import { openWorktreeActions } from "./lib/worktree-actions";
-import { stagedNewAgentLabOn, stagedNewAgentRouteNode } from "./pages/staged-new-agent/StagedNewAgentEntry";
+import { stagedNewAgentRouteNode } from "./pages/staged-new-agent/StagedNewAgentEntry";
 import { selectWorkspace } from "./lib/workspace-selection";
-import { locateInSidebar, onSidebarLocate, setAgentGrouping, sidebarLocateTarget } from "./lib/sidebar-api";
+import { locateInSidebar, onSidebarLocate, setWorkspaceTree, sidebarLocateTarget } from "./lib/sidebar-api";
 import type { WorkspaceTarget } from "./lib/workspace-target";
 import { ForwardHost } from "./views/shell/chat/ForwardHost";
 import { onOpenNewAgent, type NewAgentPreset } from "./lib/new-agent-open";
@@ -72,6 +73,7 @@ import { useSidebarTransition, type MacContourDriver, type SidebarMode, preloadS
 import { MacBayTools, MacMainContour } from "./views/shell/overlays/MacChrome";
 import { SIDEBAR_LABEL, useShortcuts } from "./lib/use-shortcuts";
 import { Sidebar, SidebarRail } from "./views/shell/navigation/Sidebar";
+import { startConversationWaitObserver } from "./views/use-conversation-subtask-status";
 import { ShellLive } from "./core/ShellSlots";
 import { IncomingCallHost } from "./views/shell/overlays/IncomingCallHost";
 import { NodePrompt } from "./views/shell/overlays/NodePrompt";
@@ -148,9 +150,9 @@ const FileOpenPage = lazyPage(() => import("./views/FileOpenPage").then((m) => m
 const ReportPage = lazyPage(() => import("./views/ReportPage").then((m) => m.ReportPage));
 const Knowledge = lazyPage(() => import("./views/knowledge/Knowledge").then((m) => m.Knowledge), { routes: ["kb"] });
 const TasksBasicPage = lazyPage(() => import("./views/tasks/TasksBasicPage").then((m) => m.TasksBasicPage), { routes: ["tasks"] });
-const ScopedTasksPage = lazyPage(() => import("./views/TodosLinkPages").then((m) => m.ScopedTasksPage), { listed: false });
+const ScopedTasksPage = lazyPage(() => import("./views/TodosLinkPages").then((m) => m.ScopedTasksPage), { listed: false, page: true });
 // an address that is no page (lib/router.ts "not-found"): loaded only by one
-const NotFound = lazyPage(() => import("./views/NotFound").then((m) => m.NotFound));
+const NotFound = lazyPage(() => import("./views/NotFound").then((m) => m.NotFound), { page: true });
 
 // A closed side panel is not part of startup. Keep it mounted after first use so its hooks preserve focus and layout.
 function SidePanelHost() {
@@ -229,7 +231,7 @@ if (typeof window !== "undefined") window.addEventListener("hashchange", takeImp
 const workspaceActions = { onWorkspaceMenu: openWorktreeActions };
 function openWorkspaceInTree(target: WorkspaceTarget) {
   selectWorkspace(target);
-  setAgentGrouping("repo");
+  setWorkspaceTree(true);
   navigate({ name: "agent-list" });
 }
 
@@ -329,6 +331,7 @@ export function App() {
 
   useEffect(() => {
     if (!authed || isArtifactSignIn || isFileOpen) return;
+    startConversationWaitObserver();
     connect();
     // the managers' roster from the start (docs/assistant/managers.md "Clients"): what goes by the default waits for it
     watchRoster();
@@ -527,6 +530,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   const route = useRoute();
   // an error report's breadcrumb: the kind of page only (its name), never the ids or the query in its address
   useEffect(() => navigationCrumb(route.name), [route.name]);
+  useEffect(() => watchEdgeAuthPreservation(), []);
   const conn = useStore((s) => s.conn);
   const readOnlySession = useStore((s) => s.readOnlySession);
   const readOnlyExpiresAt = useStore((s) => s.readOnlyExpiresAt);
@@ -581,7 +585,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   const [drawer, setDrawer] = useState(false);
   const openAgentLauncher = useCallback((p: NewAgentPreset | null = null) => {
     setPreset(p);
-    if (stagedNewAgentLabOn() && !p?.workSession) {
+    if (!p?.workSession) {
       setDrawer(false);
       setStagedRev((n) => n + 1);
       navigate({ name: "agent-new" });

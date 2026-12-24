@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -606,6 +606,9 @@ func (f *BgFlow) SessionsIn(procs []BgProc, rows []proto.Session, seen map[strin
 			} else if status == proto.StatusBlocked {
 				s.AttentionReason = f.h.DialogOn(id, pane)
 			}
+		}
+		if source == proto.SourceClaudeTerminal && s.Capabilities != nil && f.h.CanStopOutsideClaude(c) {
+			s.Capabilities.Close = proto.Bool(true)
 		}
 		if endAsk != "" && s.AttentionReason == "" {
 			s.AttentionReason = endAsk

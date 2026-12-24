@@ -26,15 +26,6 @@ import (
 // The channels' pipeline end to end (the hub's transport, the bus, the assistant) is the hub's channels_test.go and
 // bots_test.go; these are the assistant's own parts.
 
-func TestBotStep(t *testing.T) {
-	if s := turnread.BotStep("", proto.Item{Kind: proto.KindToolUse, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"go test ./...\nmore"}`)}); s != "运行 `go test ./...`" {
-		t.Fatalf("bash step %q", s)
-	}
-	if s := turnread.BotStep("", proto.Item{Kind: proto.KindText}); s != "" {
-		t.Fatalf("text step %q", s)
-	}
-}
-
 // Commands run before the normal message's feature gate, so /stop and /status must check botAllowed against the
 // target they resolve: a feature that is off can neither be interrupted nor shown in a status (#3903).
 func TestBotCommandFeatureGate(t *testing.T) {
@@ -130,29 +121,6 @@ func TestBotStopFollowsTheRepliedThread(t *testing.T) {
 		if len(got) != 1 || got[0] != c.want {
 			t.Fatalf("%s: interrupted %v, want [%s]", c.name, got, c.want)
 		}
-	}
-}
-
-// The snapshot says which channels each conversation's messages came from (newest first) and where a channel's turn is
-// followed or was just answered: the hub draws the first and leaves the finished push out for the second.
-func TestChannelsReportMarksAndTurns(t *testing.T) {
-	s := newTestService(t, newFakeHub().withMachine())
-	now := time.Date(2026, 11, 4, 10, 0, 0, 0, time.UTC)
-	s.chans.now = func() time.Time { return now }
-	s.noteChannelConversation("wechat", "server", "c1")
-	time.Sleep(2 * time.Millisecond)
-	s.noteChannelConversation(channel.Feishu, "server", "c1")
-	s.chans.mu.Lock()
-	s.loadChannelStateLocked(context.Background())
-	s.chans.st.Runs = append(s.chans.st.Runs, &channel.Run{ID: "r1", Channel: "wechat", MachineID: "server", SessionID: "c2"})
-	s.chans.answered = map[[2]string]time.Time{{"server", "c3"}: now.Add(-time.Minute), {"server", "old"}: now.Add(-2 * time.Hour)}
-	s.chans.mu.Unlock()
-	r := s.channelsReport()
-	if r == nil || len(r.Marks) != 1 || r.Marks[0].SessionID != "c1" || len(r.Marks[0].Channels) != 2 || r.Marks[0].Channels[0] != channel.Feishu {
-		t.Fatalf("marks %+v", r)
-	}
-	if len(r.Turns) != 2 || r.Turns[0].SessionID != "c2" || !r.Turns[0].Answered.IsZero() || r.Turns[1].SessionID != "c3" || r.Turns[1].Answered.IsZero() {
-		t.Fatalf("turns %+v", r.Turns)
 	}
 }
 

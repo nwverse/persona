@@ -45,10 +45,12 @@ import (
 // Clients hold items they were already sent. A branch is abandoned when the next message or system line is written (or
 // when the node itself rewound, File.Rewound), so the history token (Span.History) carries how many abandoned branches the file has:
 // it changes then, and a client that sees it change starts over (docs/protocol/protocol.md "Continuity of items"), as it does for a
-// file that was rewritten. The token is a function of the file, so it is the same across node restarts.
+// file that was rewritten. The token is a function of the file, so it is the same across node restarts, and for a big
+// file opened by its end once the file was read whole (branch_record.go).
 
 // treeLine is what parseLine saw of a line's place in the tree.
 type treeLine struct {
+	seq          int
 	uuid, parent string
 	sidechain    bool
 	assistant    bool // the line is the assistant's (a reply, a tool call): the message it grew from was answered
@@ -71,6 +73,7 @@ type treeLine struct {
 // visible-record replay; hasOutcome is false for a structural-only skipped tool result or compact summary.
 // round: it is a supervision message sent as a round of the background supervisor (prompts.IsSuperviseRound, #7315).
 type treeRec struct {
+	seq          int // the line's number in the file (0: Tail's, which does not know it)
 	uuid, parent string
 	prompt       bool
 	reply        bool
@@ -525,6 +528,7 @@ func (tl treeLine) rec(items []proto.Item) treeRec {
 		}
 	}
 	return treeRec{
+		seq:     tl.seq,
 		uuid:    tl.uuid,
 		parent:  tl.parent,
 		prompt:  prompt,

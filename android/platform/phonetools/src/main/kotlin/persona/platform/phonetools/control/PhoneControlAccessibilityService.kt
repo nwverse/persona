@@ -42,6 +42,8 @@ class PhoneControlAccessibilityService : AccessibilityService() {
         _instance.value = this
         syncEditorFlag()
         TaskStatusOverlay.recheckActiveWindow()
+        PhoneControlAccessibilityRecovery.startWatching(this)
+        PhoneControlAccessibilityRecovery.onServiceConnected(this)
         PrivacySafePauseStore.onAccessibilityServiceConnected(this)
     }
 
@@ -70,6 +72,8 @@ class PhoneControlAccessibilityService : AccessibilityService() {
     override fun onUnbind(intent: Intent?): Boolean {
         val _ = _instance.compareAndSet(this, null)
         TaskStatusOverlay.recheckActiveWindow()
+        // A service can unbind before the system-list observer runs. Use the same recovery and Safe Pause checks.
+        PhoneControlAccessibilityRecovery.onServiceUnbound(this)
         PrivacySafePauseStore.onAccessibilityServiceDisconnected()
         return super.onUnbind(intent)
     }
@@ -95,7 +99,13 @@ class PhoneControlAccessibilityService : AccessibilityService() {
 
     fun windowsOnDisplay(displayId: Int): List<AccessibilityWindowInfo> {
         if (!PhoneControlGateState.isMasterEnabled()) return emptyList()
-        return windowsOnAllDisplays[displayId].orEmpty()
+        val fromAll = windowsOnAllDisplays[displayId].orEmpty()
+        if (displayId != Display.DEFAULT_DISPLAY) return fromAll
+        // Some OEM builds (observed on Xiaomi/HyperOS Android 16 with an IME up) return an empty
+        // all-displays array while getWindows() still enumerates the default-display windows. Merge
+        // the latter so ownership/focus checks and IME bounds do not collapse to an empty list.
+        if (fromAll.isNotEmpty()) return fromAll
+        return runCatching { windows }.getOrNull().orEmpty()
     }
 
     // The keyboard can appear or move between observe and gesture dispatch.

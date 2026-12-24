@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/schedulebackoff"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/schedulewatch"
@@ -89,14 +90,20 @@ type Task struct {
 	PageHeader     string `json:"-"`
 	DirectionTodos string `json:"-"`
 	AgedDecisions  string `json:"-"`
+	// Owner marks a task created through a built-in module schedule slot. It is
+	// persisted for the reverse binding but never projected to clients, and
+	// generic task APIs cannot change the task or its owner.
+	Owner *taskOwner `json:"owner,omitempty"`
 
-	WorkoutID        string   `json:"workout_id,omitempty"`
-	ID               string   `json:"id"`
-	Title            string   `json:"title"`
-	Tags             []string `json:"tags"`
-	Prompt           string   `json:"prompt"`
-	PromptSelections bool     `json:"prompt_selections,omitempty"` // owner-approved envelope, never copied from a client Task
-	Repeat           string   `json:"repeat"`                      // once / daily / interval / cron
+	WorkoutID        string                     `json:"workout_id,omitempty"`
+	ID               string                     `json:"id"`
+	Title            string                     `json:"title"`
+	Tags             []string                   `json:"tags"`
+	Mode             string                     `json:"mode,omitempty"`   // Empty preserves the original Agent execution contract; "script" runs an owner-approved script without models or sessions.
+	Script           *proto.ScheduledScriptSpec `json:"script,omitempty"` // Present only when Mode == "script".
+	Prompt           string                     `json:"prompt"`
+	PromptSelections bool                       `json:"prompt_selections,omitempty"` // owner-approved envelope, never copied from a client Task
+	Repeat           string                     `json:"repeat"`                      // once / daily / interval / cron
 	// At is the task's next run.
 	At           time.Time `json:"at,omitempty"`
 	Time         string    `json:"time,omitempty"`     // daily: "HH:MM" in the user's time zone
@@ -202,6 +209,9 @@ type Task struct {
 	// Set by the hub. DisabledAt is when Enabled last became false (or when a routine was created disabled). Zero on a
 	// routine saved before this transition was recorded: briefings say the disable time was not recorded, never LastRun.
 	DisabledAt time.Time `json:"disabled_at,omitempty"`
+	// CalendarCursor is set only while a manual run has moved LastRun past the last
+	// automatic start. A non-nil zero preserves the first outstanding calendar slot.
+	CalendarCursor *time.Time `json:"calendar_cursor,omitempty"`
 	// LastRun is when the latest run started (the scheduler's own mark, saved before the run goes); LastStatus and
 	// LastError are set when a run is recorded. The views show them with their own run's time (lastShown).
 	LastRun       time.Time                      `json:"last_run,omitempty"`
@@ -1765,6 +1775,11 @@ func (c *Component) DeleteTaskFrom(ctx context.Context, id, sessionID string) (b
 	i := sc.IndexLocked(id)
 	deletedPageID := ""
 	if i >= 0 {
+		if sc.Tasks[i].owned() {
+			// Module-owned tasks are retired only through the ownership port; generic delete is absent.
+			sc.Mu.Unlock()
+			return false, nil
+		}
 		deletedPageID = sc.Tasks[i].PageID
 		if err := c.host.KeepWorkoutReceipt(ctx, sc.Tasks[i]); err != nil {
 			sc.Mu.Unlock()
@@ -1903,6 +1918,8 @@ type RoutinePage interface {
 func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
 	var a struct {
 		taskInboxDestination
+		ExecutionMachineID *string `json:"execution_machine_id"`
+
 		TodoID       *string         `json:"todo_id"`
 		PageID       *string         `json:"page_id"`
 		FreshEachRun *bool           `json:"fresh_each_run"`
@@ -1936,6 +1953,12 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	}
 	if a.AckAlert != "" || a.AckNote != "" {
 		return s.ackRadarAlert(ctx, self, args)
+	}
+	if a.ExecutionMachineID != nil {
+		if strings.ContainsAny(*a.ExecutionMachineID, "\x00\r\n") {
+			return "", i18n.Err("assistant-models.err_field_invalid")
+		}
+		*a.ExecutionMachineID = strings.TrimSpace(*a.ExecutionMachineID)
 	}
 	if err := a.taskInboxDestination.validate(); err != nil {
 		return "", err
@@ -2008,7 +2031,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		}
 	}
 	needsOwn := hasTaskModel(a.Launcher, a.Model, a.Effort) || nonEmpty(tier)
-	changesRun := needsOwn || a.Tier != nil || a.Time != "" || a.Weekdays != nil || a.Cron != "" || a.Until != nil ||
+	changesRun := a.ExecutionMachineID != nil || needsOwn || a.Tier != nil || a.Time != "" || a.Weekdays != nil || a.Cron != "" || a.Until != nil ||
 		a.FreshEachRun != nil || a.Push != nil || a.Inbox != nil || a.taskInboxDestination.present() ||
 		a.Report != nil || a.RunIf != nil || a.TodoID != nil || a.PageID != nil || hasDelivery || a.CatchUp != nil
 	title := strings.TrimSpace(a.Title)
@@ -2034,7 +2057,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 			}
 		}
 	}
-	if a.ID != "" && (changesRun || a.Enabled != nil || a.Title != "") {
+	if a.ExecutionMachineID == nil && a.ID != "" && (changesRun || a.Enabled != nil || a.Title != "") {
 		// Refuse before model validation or pre-run command approval. Recheck
 		// under the schedule lock in case the owner edits the task meanwhile.
 		if prev, ok := s.TaskView(ctx, a.ID); ok && !s.host.CrossSpaceDenied(ctx, space, prev.Space) {
@@ -2060,7 +2083,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	if a.ID == "" && a.Launcher != nil && *a.Launcher != "" && !launcherName.MatchString(*a.Launcher) {
 		return "", i18n.Err("assistant-schedule.bad_launcher", i18n.Args{"launcher": strconv.Quote(*a.Launcher)})
 	}
-	isPurePause := a.ID != "" && a.Enabled != nil && !*a.Enabled &&
+	isPurePause := a.ExecutionMachineID == nil && a.ID != "" && a.Enabled != nil && !*a.Enabled &&
 		a.Title == "" && a.Tags == nil && a.Prompt == "" && a.Time == "" && a.Weekdays == nil && a.Cron == "" &&
 		a.Report == nil && a.Push == nil && a.Inbox == nil && !a.taskInboxDestination.present() && len(a.Until) == 0 && len(a.RunIf) == 0 &&
 		a.FreshEachRun == nil && a.Launcher == nil && a.Model == nil && a.Effort == nil && a.CatchUp == nil &&
@@ -2069,6 +2092,9 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	approveNotice := a.Push != nil && *a.Push == "every"
 	applyRoutineArgs := func(applyCtx context.Context, base Task, creating bool, applyNow time.Time, mayBeMain func(string) bool) (Task, error) {
 		t := base
+		if a.ExecutionMachineID != nil {
+			t.ExecutionMachineID = *a.ExecutionMachineID
+		}
 		t.markNotOwner(ctx) // who asked, not who approved a card
 		if a.Title != "" {
 			t.Title = title
@@ -2218,12 +2244,29 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 			return "", err
 		}
 	}
-	if !hasOld && hasTaskModel(a.Launcher, a.Model, a.Effort) {
+	// Validate the destination and model together, before approval, against the
+	// same model revision we will commit. Never resolve against the old machine.
+	var execution taskExecutionEdit
+	if a.ExecutionMachineID != nil {
+		raw := make(map[string]json.RawMessage)
+		for key, value := range map[string]*string{
+			"execution_machine_id": a.ExecutionMachineID, "launcher": a.Launcher,
+			"model": a.Model, "effort": a.Effort, "tier": tier,
+		} {
+			if value != nil {
+				raw[key], _ = json.Marshal(*value)
+			}
+		}
+		execution, err = s.prepareTaskExecutionEdit(ctx, old, &candidate, raw)
+		if err != nil {
+			return "", err
+		}
+	} else if !hasOld && hasTaskModel(a.Launcher, a.Model, a.Effort) {
 		if err := s.validateDraftTaskModel(ctx, s.TaskMachine(ctx, candidate), a.Launcher, a.Model); err != nil {
 			return "", err
 		}
 	}
-	if nonEmpty(tier) {
+	if a.ExecutionMachineID == nil && nonEmpty(tier) {
 		if _, err := s.ResolveTaskTier(ctx, *tier, s.TaskMachine(ctx, candidate), true); err != nil {
 			return "", err
 		}
@@ -2262,7 +2305,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 				return "", fmt.Errorf("no task %q (list_followups lists them)", a.ID)
 			}
 			prev = sc.Tasks[i]
-			if checkStale && !sameTaskDefinition(prev, old) {
+			if (checkStale || a.ExecutionMachineID != nil) && !sameTaskDefinition(prev, old) {
 				sc.Mu.Unlock()
 				return "", approvalops.ErrStale
 			}
@@ -2326,13 +2369,20 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 			tasks[i] = t
 		}
 		var saveErr error
-		if nonEmpty(tier) {
+		if a.ExecutionMachineID != nil || nonEmpty(tier) {
 			sc.Mu.Unlock()
 			var before *Task
 			if i >= 0 {
 				before = &prev
 			}
-			saveErr = s.saveToolTier(applyCtx, before, t)
+			if a.ExecutionMachineID != nil {
+				if execution.record != nil && candidate.StartGrant == nil {
+					t.StartGrant = nil
+				}
+				saveErr = s.commitTaskExecutionEdit(applyCtx, before, t, execution)
+			} else {
+				saveErr = s.saveToolTier(applyCtx, before, t)
+			}
 		} else {
 			saveErr = s.SaveLocked(sc, tasks)
 			sc.Mu.Unlock()
@@ -2343,7 +2393,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 			}
 			return "", saveErr
 		}
-		if !nonEmpty(tier) {
+		if a.ExecutionMachineID == nil && !nonEmpty(tier) {
 			saveErr = s.SetTaskModel(applyCtx, t.ID, a.Launcher, a.Model, a.Effort)
 		}
 		if saveErr != nil {
@@ -2382,6 +2432,9 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 				rule = cronReply(r, loc, time.Now()) // its next runs, to check against what was asked
 			}
 		}
+		if t.ExecutionMachineID != "" {
+			state += ", computer " + t.ExecutionMachineID
+		}
 		return fmt.Sprintf("Saved %s「%s」: %s, %s; %s. The user sees and edits it in the app (Persona › 定时任务).",
 			t.ID, t.Label(), rule, state, pushText(t)) + stopsAt(t, loc), nil
 	}
@@ -2399,9 +2452,11 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		prevCopy = &c
 		targetTitle = old.Label()
 	}
+	// A schedule request alone does not authorize moving a shell check.
+	movesCheck := candidate.RunIf != nil && candidate.ExecutionMachineID != old.ExecutionMachineID
 	var newRunIf *RoutineCheck
-	if runIf != nil && !unchangedRunIf {
-		newRunIf = runIf
+	if movesCheck || (runIf != nil && !unchangedRunIf) {
+		newRunIf = candidate.RunIf
 	}
 	consentReq := recurringConsentRequest{
 		ToolName:      "schedule_routine",
@@ -2418,7 +2473,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	// One server-side reading of this turn answers both cards below: a change the owner asked for in so many words
 	// (the check user_requested needs to skip the consent card) needs neither, and push "every" then records the
 	// low-distraction notice grant as an approved card would (applyRoutineArgs).
-	ownerAsked := (needsConsent || approveNotice) && s.ownerExplicitlyRequestedRecurring(ctx, consentReq)
+	ownerAsked := !movesCheck && (needsConsent || approveNotice) && s.ownerExplicitlyRequestedRecurring(ctx, consentReq)
 	if approveNotice && !ownerAsked {
 		if allowed, err := s.askBriefingNotice(ctx, machine, self, args, prevCopy); err != nil {
 			return "", err
@@ -2428,7 +2483,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	}
 	if !needsConsent || ownerAsked {
 		if newRunIf != nil {
-			approved, err := s.ApproveRoutineCheck(ctx, machine, self, runIf)
+			approved, err := s.ApproveRoutineCheck(ctx, machine, self, newRunIf)
 			if err != nil {
 				return "", err
 			}
@@ -2484,13 +2539,25 @@ var (
 // CheckTask validates what the app or a tool set and tidies it (weekdays sorted, every day = none); the messages
 // are for the app.
 func CheckTask(t *Task, now time.Time) error {
+	if !t.supportedMode() {
+		return errUnsupportedTaskMode
+	}
 	var err error
 	if t.Tags, err = normalizeTaskTags(t.Tags); err != nil {
 		return err
 	}
 	t.Title, t.Prompt = strings.TrimSpace(t.Title), strings.TrimSpace(t.Prompt)
-	if t.Prompt == "" {
-		return i18n.Err("assistant-schedule.prompt_empty")
+	if t.scriptMode() {
+		if err := checkScriptTask(t); err != nil {
+			return err
+		}
+	} else {
+		if t.Script != nil {
+			return errUnsupportedTaskMode
+		}
+		if t.Prompt == "" {
+			return i18n.Err("assistant-schedule.prompt_empty")
+		}
 	}
 	if t.Repeat != RepeatCron {
 		t.Cron = ""
@@ -2744,6 +2811,19 @@ func spaceDisabled(host any, space string) bool {
 	return ok && gate.SpaceDisabled(space)
 }
 
+// taskSpaceDisabled also holds legacy-only workout report work when the module feature itself is available through a
+// claimed external provider. Ordinary tasks in the same space remain admitted by the feature-level space gate.
+func taskSpaceDisabled(host any, task Task) bool {
+	if spaceDisabled(host, task.Space) {
+		return true
+	}
+	if !task.HealthWorkoutReport() {
+		return false
+	}
+	gate, ok := host.(interface{ HealthWorkoutsDisabled() bool })
+	return ok && gate.HealthWorkoutsDisabled()
+}
+
 var errTaskSpaceDisabled = errors.New("task space module is disabled")
 
 func (c *Component) RunDue(ctx context.Context, now time.Time) {
@@ -2759,7 +2839,7 @@ func (c *Component) RunDue(ctx context.Context, now time.Time) {
 	batch := sc.planDue(now, loc, dueChecks{
 		lang: func() i18n.Lang { return c.lang(ctx) },
 		blocked: func(task Task) bool {
-			return spaceDisabled(c.host, task.Space) || task.ContinuesSource() && c.host.DirectionClearInProgress(ctx, task.MachineID, task.SessionID)
+			return taskSpaceDisabled(c.host, task) || task.ContinuesSource() && c.host.DirectionClearInProgress(ctx, task.MachineID, task.SessionID)
 		},
 		backoff:   func(task Task) (bool, bool) { return c.emptyHoldOf(ctx, task, now) },
 		busy:      func(task *Task, held map[string]time.Time) bool { return c.runDueBusyHold(ctx, task, now, held) },
@@ -3926,7 +4006,10 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 	case !streak: // the streak notice already said it failed, with this reason
 		failureDelivered = c.NotifyScheduleFailed(ctx, t, run, &m, text)
 	}
-	reran, escalated := c.fallBackOrEscalate(ctx, t, run, m.ID, text, !hasPendingWake && rec.ok && rec.usageLimit && !rec.resumes)
+	usageLimitFallback := rec.ok && rec.usageLimit
+	launcherFallback := isLauncherFallbackTurnFailure(failedSession, sessionCode, textCode, full)
+	fallbackEligible := !hasPendingWake && !rec.resumes && !failedSession.TurnErrorResumes && !alreadyNotified && (usageLimitFallback || launcherFallback)
+	reran, escalated := c.fallBackOrEscalate(ctx, t, run, m.ID, text, fallbackEligible)
 	delivered := true
 	if reran || escalated {
 		if c.host.Store() != nil {
@@ -3994,6 +4077,10 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		}
 		// Keep this watcher (and its state-draft ownership) until the retry finishes, just as the old in-memory wait did.
 		c.RunScheduledLimitRetry(c.host.RunCtx(), w, persisted)
+		return
+	}
+	if safetyrefusal.BlocksAutoRetry(failedSession, cmp.Or(sessionCode, textCode)) || safetyrefusal.Text(full) {
+		c.host.Logf("task %s run %s: the provider refused the turn on safeguards; not sent again", t.ID, run.ID)
 		return
 	}
 	if !briefing && (alreadyNotified || (!transientTurn && isNonRetryableTurnFailure(failedSession, sessionCode, textCode, full))) {
@@ -4246,15 +4333,28 @@ func (c *Component) scheduledRunBaseline(ctx context.Context, machine, sid strin
 // right before a run is failed as silent: a turn that went on meanwhile (the model was slow to its first token) is
 // not failed, its task not run again over it.
 func (s *Component) stillEnded(ctx context.Context, machine, sid string, items []proto.Item) bool {
+	return s.endRecheckFailure(ctx, machine, sid, items) == ""
+}
+
+func (s *Component) endRecheckFailure(ctx context.Context, machine, sid string, items []proto.Item) string {
 	if len(items) == 0 {
-		return false
+		return "empty_turn"
 	}
 	c, ok := s.ownSession(ctx, machine, sid)
-	if !ok || schedulewatch.SessionInProgress(c) {
-		return false
+	if !ok {
+		return "session_unreadable"
+	}
+	if schedulewatch.SessionInProgress(c) {
+		return "session_resumed"
 	}
 	id, ok := s.lastItemID(ctx, machine, sid)
-	return ok && id == items[len(items)-1].ID
+	if !ok {
+		return "tail_unreadable"
+	}
+	if id != items[len(items)-1].ID {
+		return "tail_changed"
+	}
+	return ""
 }
 
 // LastTurnAPIError is the text of the turn's last answer when it is a model API error; "" otherwise.
@@ -4367,6 +4467,10 @@ func (c *Component) ForgetConversation(ctx context.Context, id string) (Task, bo
 		return Task{}, false, err
 	}
 	i := sc.IndexLocked(id)
+	if i >= 0 && sc.Tasks[i].owned() {
+		sc.Mu.Unlock()
+		return Task{}, false, nil
+	}
 	if i >= 0 {
 		tasks := slices.Clone(sc.Tasks)
 		t := &tasks[i]
@@ -4454,6 +4558,9 @@ func (c *Component) TaskViews(ctx context.Context) []assistantwire.TaskView {
 	defer sc.Mu.Unlock()
 	out := make([]assistantwire.TaskView, 0, len(sc.Tasks))
 	for _, t := range sc.Tasks {
+		if t.owned() {
+			continue // module-owned tasks are never projected through generic views
+		}
 		at := t.At
 		if t.Repeat == RepeatInterval || t.Repeat == RepeatCron {
 			at = t.Next(now, loc)
@@ -4485,7 +4592,7 @@ func (c *Component) TasksView(ctx context.Context, keep func(Task) bool) []Task 
 	ctx, projected := telemetry.ListPhase(ctx, telemetry.ListTasks, telemetry.PhaseProject)
 	out := []Task{}
 	for _, t := range tasks {
-		if t.Done() || (keep != nil && !keep(t)) {
+		if t.owned() || !t.agentMode() || t.Done() || (keep != nil && !keep(t)) {
 			continue
 		}
 		t.Tags = append([]string{}, t.Tags...)
@@ -4525,6 +4632,7 @@ func (c *Component) TasksView(ctx context.Context, keep func(Task) bool) []Task 
 		}
 		// The apps show last_run with last_status: the time of the run that status is of, not of one still starting.
 		t.LastRun, t.StatusRun = t.LastShown(), time.Time{}
+		t.CalendarCursor = nil
 		out = append(out, t)
 	}
 	projected(len(out))
@@ -4550,8 +4658,10 @@ func keepLegacyCronRule(saved Task, draft *Task, hasCron bool) {
 
 // decodeTaskEdit fills sparse requests from the editable fields of the saved task.
 func decodeTaskEdit(raw map[string]json.RawMessage, old Task) (Task, error) {
+	// Ownership is server-assigned and never accepted from a client payload.
+	delete(raw, "owner")
 	fields := map[string]any{
-		"title": old.Title, "tags": old.Tags, "prompt": old.Prompt, "repeat": old.Repeat, "enabled": old.Enabled,
+		"mode": old.Mode, "title": old.Title, "tags": old.Tags, "prompt": old.Prompt, "repeat": old.Repeat, "enabled": old.Enabled,
 		"at": old.At, "time": old.Time, "weekdays": old.Weekdays, "every_minutes": old.EveryMinutes,
 		"cron": old.Cron, "permission_mode": old.PermissionMode, "session_id": old.SessionID,
 		"catch_up_window_minutes": old.CatchUpMinutes,
@@ -4584,6 +4694,9 @@ func decodeTaskEdit(raw map[string]json.RawMessage, old Task) (Task, error) {
 // body has them. A missing Until unmarshals as zero and would wipe a stored end time; null clears it.
 func editTask(old, in Task, now time.Time) Task {
 	t := old
+	if old.agentMode() {
+		t.Mode = in.Mode
+	}
 	t.Title, t.Tags, t.Repeat, t.Enabled = in.Title, slices.Clone(in.Tags), in.Repeat, in.Enabled
 	// An old client may echo the approved prompt when saving metadata. Any
 	// replacement is literal unless the owner uses the structured route.
@@ -4654,6 +4767,10 @@ func (c *Component) ScheduleRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
+		if err := checkAgentInput(raw); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
 		push, hasPush, err := pushIn(raw)
 		if err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
@@ -4686,6 +4803,7 @@ func (c *Component) ScheduleRoutes() {
 		}
 		delete(raw, "run_if")
 		delete(raw, "until") // not a time.Time: "30m" and a local clock time would not unmarshal
+		delete(raw, "owner") // ownership is assigned only through the module schedule port
 		ignoreTaskStateNote(raw)
 		if err := readStructuredTaskPrompt(raw); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
@@ -4762,6 +4880,10 @@ func (c *Component) ScheduleRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
+		if err := checkAgentInput(raw); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
 		// The end time does not depend on the task list. Read it before the lock, so a bad value never
 		// waits on the scheduler, and a settings read never holds that lock.
 		now := time.Now()
@@ -4798,7 +4920,16 @@ func (c *Component) ScheduleRoutes() {
 			return
 		}
 		old := sc.Tasks[i]
+		if old.owned() {
+			sc.Mu.Unlock()
+			apierr.Write(w, http.StatusNotFound, i18n.Err("assistant-schedule.gone"))
+			return
+		}
 		sc.Mu.Unlock()
+		if !old.agentMode() {
+			apierr.Write(w, http.StatusBadRequest, errUnsupportedTaskMode)
+			return
+		}
 		if hasRunIf && routinecheck.RefuseWrite(w, r, runIf != nil, sameRoutineCheck(old.RunIf, runIf)) {
 			return
 		}
@@ -4977,9 +5108,13 @@ func (c *Component) ScheduleRoutes() {
 		var out []Task
 		old := map[string]Task{}
 		for _, t := range sc.Tasks {
-			if t.Repeat == RepeatDaily {
+			switch {
+			case t.owned():
+				// The legacy routine list can never edit or drop a module-owned task.
+				out = append(out, t)
+			case t.Repeat == RepeatDaily:
 				old[t.ID] = t
-			} else {
+			default:
 				out = append(out, t)
 			}
 		}
@@ -5092,7 +5227,19 @@ func (c *Component) RunTaskNow(ctx context.Context, id string, now time.Time) (p
 	var pending []DelayedWait
 	if i >= 0 {
 		t = sc.Tasks[i]
-		if spaceDisabled(c.host, t.Space) {
+		if t.owned() {
+			sc.Mu.Unlock()
+			return proto.Session{}, errTaskNotFound
+		}
+		if !t.supportedMode() {
+			sc.Mu.Unlock()
+			return proto.Session{}, errUnsupportedTaskMode
+		}
+		if t.scriptMode() && (t.Script == nil || !t.Script.AllowManual) {
+			sc.Mu.Unlock()
+			return proto.Session{}, errScriptManualDenied
+		}
+		if taskSpaceDisabled(c.host, t) {
 			sc.Mu.Unlock()
 			return proto.Session{}, errTaskSpaceDisabled
 		}
@@ -5104,13 +5251,19 @@ func (c *Component) RunTaskNow(ctx context.Context, id string, now time.Time) (p
 				return existing, err
 			}
 		}
+		// Ordinary calendar launches and script runs have their own durable occurrence.
+		// Briefings may instead claim an existing slot, and disabled tasks retain the legacy path.
+		if (t.Calendar() && !t.isBriefing() || t.scriptMode()) && t.Enabled && (t.Until.IsZero() || now.Before(t.Until)) {
+			slot = now.UTC()
+		}
 		tasks := slices.Clone(sc.Tasks)
-		schedulebackoff.Reset(&tasks[i].DeterministicFails, &tasks[i].FailureBackoffUntil) // Run-now clears the backoff
-		// and the empty-answer streak: Run now is the owner's explicit retry (#26235).
+		// A manual launch is a separate attempt, not a re-arm of the schedule: it keeps the automatic failure
+		// backoff so the outstanding cadence is not released early (#40514). Only the empty-answer streak is an
+		// explicit owner retry and is cleared here (#26235); the manual outcome settles the deterministic backoff.
 		tasks[i].resetEmpty()
 		// A manual run is admitted durably too, including repeating tasks: its result must own the latest
 		// status, and a storage outage must not dispatch work from an unpersisted run marker.
-		tasks[i].Started(now)
+		tasks[i].startManual(now)
 		if t.Repeat == RepeatOnce {
 			tasks[i].Enabled = false
 		}

@@ -202,6 +202,8 @@ func TestPutTaskQuiet(t *testing.T) {
 			wantCode: http.StatusNotFound, wantError: assistantwire.CodeTaskNotFound, wantEdit: true},
 		{name: "a completed task", body: `{"quiet":true}`, editErr: db.ErrTodoCompleted,
 			wantCode: http.StatusConflict, wantEdit: true},
+		{name: "a catch-up claim", body: `{"quiet":true}`, editErr: db.ErrCatchupInProgress,
+			wantCode: http.StatusConflict, wantError: "catchup_in_progress", wantEdit: true},
 		{name: "another failure", body: `{"quiet":true}`, editErr: errors.New("boom"),
 			wantCode: http.StatusInternalServerError, wantError: "boom", wantEdit: true},
 		{name: "set", body: `{"quiet":true}`, wantCode: http.StatusOK, wantEdit: true},
@@ -334,8 +336,8 @@ func TestWriteLinkError(t *testing.T) {
 func TestCapabilitiesAreTheCoreTaskContracts(t *testing.T) {
 	want := []string{assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskReadRoutes,
 		assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskInbox, assistantwire.CapabilityTaskSearch,
-		assistantwire.CapabilityTaskSummaryV2, assistantwire.CapabilityTaskRounds,
-		assistantwire.CapabilityTaskWriteAckV2}
+		assistantwire.CapabilityTaskSummaryV2, assistantwire.CapabilityTaskConversationFilter,
+		assistantwire.CapabilityTaskRounds, assistantwire.CapabilityTaskWriteAckV2}
 	if got := Capabilities(); !slices.Equal(got, want) {
 		t.Fatalf("capabilities %v, want %v", got, want)
 	}

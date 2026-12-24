@@ -2,7 +2,6 @@ package node
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,15 +12,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"time"
 	// Embed IANA time zones so /usage reset lines parse on platforms without a system zone database.
 	_ "time/tzdata"
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/nwverse/persona/server/internal/agentexec/usagequota"
-	"github.com/nwverse/persona/server/internal/agentexec/usagequota/orchestrator"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -57,8 +55,8 @@ const (
 	claudeUsageExitGrace    = 5 * time.Second  // for the control probe's claude to exit on end of input (about 0.5 s)
 	claudeUsageMinInterval  = 5 * time.Minute  // minimum interval between probes for one config dir
 	claudeUsagePrefix       = "claude-cli:"
-	claudeUsageBeginMarker  = "__PERSONA_CLAUDE_USAGE_BEGIN__"
-	claudeUsageEndMarker    = "__PERSONA_CLAUDE_USAGE_END__"
+	claudeUsageBeginMarker  = usagequota.ClaudeUsageBeginMarker
+	claudeUsageEndMarker    = usagequota.ClaudeUsageEndMarker
 )
 
 var (
@@ -253,17 +251,10 @@ func (n *Node) claudeDirActiveSince(dir, real string, since time.Time) bool {
 // On macOS, Claude Code derives the Keychain service name from CLAUDE_CONFIG_DIR whenever that variable is set, so
 // explicitly setting CLAUDE_CONFIG_DIR=~/.claude misses the default Keychain login. Keep CLAUDE_CONFIG_DIR unset for
 // the default ~/.claude directory unless the node's own inherited CLAUDE_CONFIG_DIR points at that same directory.
+//
+// The pure filter lives in usagequota.ClaudeUsageEnv; the root supplies the desktop-seeded inherited environment.
 func claudeUsageEnv(configDir string) []string {
-	env := withoutEnv(desktopSeedEnv(os.Environ()), []string{
-		"CLAUDECODE",
-		"CLAUDE_CODE_ENTRYPOINT",
-		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
-		"CLAUDE_CONFIG_DIR",
-	})
-	if configDir != "" {
-		env = append(env, "CLAUDE_CONFIG_DIR="+configDir)
-	}
-	return env
+	return usagequota.ClaudeUsageEnv(desktopSeedEnv(os.Environ()), configDir)
 }
 
 // claudeUsageSettings is the --settings JSON the probe's claude gets for the config directory dir: hooks off, since a
@@ -289,19 +280,9 @@ func claudeUsageSettings(dir, home string) []byte {
 
 // claudeUsageShellScript builds the interactive login-shell command that runs the built-in `claude` launcher (matching
 // shell functions, aliases, and PATH wrappers) with explicit CLAUDE_CONFIG_DIR handling and output framing markers.
+// The pure builder lives in usagequota.ClaudeUsageShellScript; scriptPath is the root platform-aware quoting port.
 func claudeUsageShellScript(configDir string, withEndMarker bool) string {
-	var b strings.Builder
-	b.WriteString("builtin printf '\\n" + claudeUsageBeginMarker + "\\n'; ")
-	if configDir == "" {
-		b.WriteString("unset CLAUDE_CONFIG_DIR; ")
-	} else {
-		b.WriteString("export CLAUDE_CONFIG_DIR=" + scriptPath(configDir) + "; ")
-	}
-	b.WriteString(`claude "$@"`)
-	if withEndMarker {
-		b.WriteString("; __persona_rc=$?; builtin printf '\\n" + claudeUsageEndMarker + "\\n'; exit $__persona_rc")
-	}
-	return b.String()
+	return usagequota.ClaudeUsageShellScript(configDir, withEndMarker, scriptPath)
 }
 
 func defaultClaudeUsageCommand(ctx context.Context, configDir string, env []string, args []string, withEndMarker bool) (*exec.Cmd, error) {
@@ -322,176 +303,51 @@ func defaultClaudeUsageCommand(ctx context.Context, configDir string, env []stri
 	return cmd, nil
 }
 
+// claudeUsageDeps binds the orchestrator driver's narrow host ports to the root
+// seams. The closures dereference the package vars on every call so tests that
+// swap claudeUsageCommand/claudeUsageNow keep working.
+func claudeUsageDeps() orchestrator.ClaudeUsageDeps {
+	return orchestrator.NewClaudeUsageDeps(
+		func() time.Time { return claudeUsageNow() },
+		func(ctx context.Context, configDir string, env []string, args []string, withEndMarker bool) (*exec.Cmd, error) {
+			return claudeUsageCommand(ctx, configDir, env, args, withEndMarker)
+		},
+		writeTempFile,
+		killGroupOnCancel,
+		msysCmdLine,
+	)
+}
+
 // readClaudeCLIUsage reads Claude Code's subscription windows from the structured stream-json `get_usage` control
 // request, falling back to `claude -p /usage --output-format json --verbose` when the CLI rejects `get_usage` as
 // unsupported or reports `rate_limits_available: true` with no windows (for example `rate_limits: null` in a fresh
 // process). Each subprocess step gets its own claudeUsagePollTimeout derived from ctx so slow wrappers can complete
 // both steps while disable/shutdown cancels immediately. settings is claudeUsageSettings of that directory.
+//
+// The process state machine lives in orchestrator.ReadClaudeCLIUsage behind the root-bound ports.
 func readClaudeCLIUsage(ctx context.Context, configDir string, env []string, settings []byte, allowPrintFallback bool) (proto.UsageAccount, bool, bool) {
-	ctrlCtx, cancelCtrl := context.WithTimeout(ctx, claudeUsagePollTimeout)
-	acct, available, err := readClaudeControlUsage(ctrlCtx, configDir, env, settings)
-	cancelCtrl()
-	fallbackPlan := acct.Plan
-	if err == nil {
-		if !available {
-			return proto.UsageAccount{}, false, false
-		}
-		if len(acct.Windows) > 0 {
-			return acct, true, false
-		}
-		if !allowPrintFallback || ctx.Err() != nil {
-			return proto.UsageAccount{}, false, false
-		}
-	} else if !allowPrintFallback || !errors.Is(err, errClaudeControlUnsupported) || ctx.Err() != nil {
-		return proto.UsageAccount{}, false, false
-	}
-	printCtx, cancelPrint := context.WithTimeout(ctx, claudeUsagePollTimeout)
-	defer cancelPrint()
-	printAcct, ok, modelTurn := readClaudePrintUsage(printCtx, configDir, env, settings)
-	if ok && printAcct.Plan == "" && fallbackPlan != "" {
-		printAcct.Plan = fallbackPlan
-		printAcct.Name = claudeAccountName(fallbackPlan)
-	}
-	return printAcct, ok, modelTurn
+	return orchestrator.ReadClaudeCLIUsage(claudeUsageDeps(), ctx, configDir, env, settings, allowPrintFallback)
 }
 
 func readClaudeControlUsage(ctx context.Context, configDir string, env []string, settings []byte) (proto.UsageAccount, bool, error) {
-	tmp, err := os.MkdirTemp("", "persona-claude-usage-")
-	if err != nil {
-		return proto.UsageAccount{}, false, err
-	}
-	defer os.RemoveAll(tmp)
-	settingsPath, err := writeTempFile(tmp, "settings.json", string(settings))
-	if err != nil {
-		return proto.UsageAccount{}, false, err
-	}
-
-	cmd, err := claudeUsageCommand(ctx, configDir, env, []string{
-		"-p",
-		"--input-format", "stream-json",
-		"--output-format", "stream-json",
-		"--verbose",
-		"--tools", "",
-		"--strict-mcp-config",
-		"--setting-sources", "",
-		"--settings", settingsPath,
-		"--no-session-persistence",
-	}, false)
-	if err != nil {
-		return proto.UsageAccount{}, false, err
-	}
-	cmd.Dir = tmp
-	killGroupOnCancel(cmd)
-	msysCmdLine(cmd)
-	in, err := cmd.StdinPipe()
-	if err != nil {
-		return proto.UsageAccount{}, false, err
-	}
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		return proto.UsageAccount{}, false, err
-	}
-	stopGroup := cmd.Cancel
-	cmd.Cancel = sync.OnceValue(func() error {
-		_ = in.Close()
-		_ = out.Close()
-		if err := stopGroup(); err != nil && cmd.Process != nil {
-			return cmd.Process.Kill()
-		}
-		return nil
-	})
-	if err := cmd.Start(); err != nil {
-		return proto.UsageAccount{}, false, err
-	}
-	defer func() {
-		// The end of its input ends Claude Code, which then removes its sessions/<pid>.json and key file. Killed at once,
-		// it left both behind, a pair per probe in each config directory every few minutes (#19447): the group is killed
-		// only when it has not closed its output within claudeUsageExitGrace, or at once when ctx ends.
-		_ = in.Close()
-		closed := make(chan struct{})
-		go func() { _, _ = io.Copy(io.Discard, out); close(closed) }()
-		select {
-		case <-closed:
-		case <-time.After(claudeUsageExitGrace):
-		case <-ctx.Done():
-		}
-		_ = cmd.Cancel()
-		_ = cmd.Wait()
-	}()
-
-	reader := bufio.NewReaderSize(out, 1<<20)
-	initSub, err := sendClaudeControl(in, reader, "1", map[string]any{"subtype": "initialize"})
-	if err != nil {
-		if ctx.Err() != nil {
-			return proto.UsageAccount{}, false, ctx.Err()
-		}
-		return proto.UsageAccount{}, false, err
-	}
-	var initInfo struct {
-		Account *struct {
-			SubscriptionType string `json:"subscriptionType"`
-		} `json:"account"`
-	}
-	_ = json.Unmarshal(initSub, &initInfo)
-	initPlan := ""
-	if initInfo.Account != nil {
-		initPlan = initInfo.Account.SubscriptionType
-	}
-
-	usageRaw, err := sendClaudeControl(in, reader, "2", map[string]any{"subtype": "get_usage", "skip_behaviors": true})
-	if err != nil {
-		if ctx.Err() != nil {
-			return proto.UsageAccount{}, false, ctx.Err()
-		}
-		return proto.UsageAccount{Plan: normalizeClaudePlan(initPlan)}, false, err
-	}
-	acct, available, ok := parseClaudeGetUsage(usageRaw, initPlan, claudeUsageNow().UTC())
-	if !ok {
-		return proto.UsageAccount{}, false, errors.New("unexpected claude get_usage response")
-	}
-	return acct, available, nil
+	return orchestrator.ReadClaudeControlUsage(claudeUsageDeps(), ctx, configDir, env, settings)
 }
 
+// sendClaudeControl is the retained root signature over the typed pure protocol
+// core. It keeps the historical root sentinel wrapping for any root caller.
 func sendClaudeControl(in io.Writer, reader *bufio.Reader, reqID string, req map[string]any) (json.RawMessage, error) {
-	payload, err := json.Marshal(map[string]any{
-		"type":       "control_request",
-		"request_id": reqID,
-		"request":    req,
-	})
+	subtype, _ := req["subtype"].(string)
+	skipBehaviors, _ := req["skip_behaviors"].(bool)
+	typed := usagequota.NewClaudeControlRequest(subtype, skipBehaviors)
+	raw, err := usagequota.SendClaudeControl(in, reader, reqID, typed)
 	if err != nil {
+		var unsupported *usagequota.ClaudeControlUnsupportedError
+		if errors.As(err, &unsupported) {
+			return nil, fmt.Errorf("%w: %s", errClaudeControlUnsupported, unsupported.Message())
+		}
 		return nil, err
 	}
-	if _, err := in.Write(append(payload, '\n')); err != nil {
-		return nil, err
-	}
-	for {
-		line, readErr := reader.ReadBytes('\n')
-		line = bytes.TrimSpace(line)
-		if len(line) > 0 && line[0] == '{' {
-			var env struct {
-				Type     string `json:"type"`
-				Response struct {
-					Subtype   string          `json:"subtype"`
-					RequestID string          `json:"request_id"`
-					Response  json.RawMessage `json:"response"`
-					Error     string          `json:"error"`
-				} `json:"response"`
-			}
-			if json.Unmarshal(line, &env) == nil && env.Type == "control_response" && env.Response.RequestID == reqID {
-				if env.Response.Subtype != "success" {
-					msg := strings.ToLower(env.Response.Error)
-					if strings.Contains(msg, "unsupported") || strings.Contains(msg, "unknown") || strings.Contains(msg, "not supported") {
-						return nil, fmt.Errorf("%w: %s", errClaudeControlUnsupported, env.Response.Error)
-					}
-					return nil, errors.New(env.Response.Error)
-				}
-				return env.Response.Response, nil
-			}
-		}
-		if readErr != nil {
-			return nil, readErr
-		}
-	}
+	return raw, nil
 }
 
 func parseClaudeGetUsage(data []byte, fallbackPlan string, now time.Time) (acct proto.UsageAccount, available, ok bool) {
@@ -499,7 +355,7 @@ func parseClaudeGetUsage(data []byte, fallbackPlan string, now time.Time) (acct 
 }
 
 // The .claude.json stat-sensitive read cache and size gate live in
-// agentexec/usagequota/orchestrator/claude_plan_file.go (W10-1b6, #33387).
+// node/agentexec/usagequota/orchestrator/claude_plan_file.go (W10-1b6, #33387).
 // This root record keeps the historical white-box fields for node call sites;
 // readClaudeLocalPlan maps the orchestrator record onto it.
 
@@ -661,42 +517,7 @@ func claudeAccountName(plan string) string {
 }
 
 func readClaudePrintUsage(ctx context.Context, configDir string, env []string, settings []byte) (proto.UsageAccount, bool, bool) {
-	tmp, err := os.MkdirTemp("", "persona-claude-usage-")
-	if err != nil {
-		return proto.UsageAccount{}, false, false
-	}
-	defer os.RemoveAll(tmp)
-	settingsPath, err := writeTempFile(tmp, "settings.json", string(settings))
-	if err != nil {
-		return proto.UsageAccount{}, false, false
-	}
-
-	cmd, err := claudeUsageCommand(ctx, configDir, env, []string{
-		"-p", "/usage",
-		"--output-format", "json",
-		"--verbose",
-		"--tools", "",
-		"--strict-mcp-config",
-		"--setting-sources", "",
-		"--settings", settingsPath,
-		"--no-session-persistence",
-	}, true)
-	if err != nil {
-		return proto.UsageAccount{}, false, false
-	}
-	cmd.Dir = tmp
-	cmd.Stdin = nil
-	killGroupOnCancel(cmd)
-	msysCmdLine(cmd)
-	out, _ := cmd.Output()
-	if ctx.Err() != nil {
-		return proto.UsageAccount{}, false, false
-	}
-	out = extractClaudeUsageOutput(out)
-	if len(out) == 0 {
-		return proto.UsageAccount{}, false, false
-	}
-	return parseClaudePrintUsage(out, claudeUsageNow().UTC())
+	return orchestrator.ReadClaudePrintUsage(claudeUsageDeps(), ctx, configDir, env, settings)
 }
 
 // extractClaudeUsageOutput strips interactive login-shell rc banners and exit lines outside our framing markers.

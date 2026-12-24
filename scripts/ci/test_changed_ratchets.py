@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -1202,6 +1203,10 @@ class CoreUIGovernanceTests(CommandCase):
             "StoppedAgentLine.tsx": ("busy={resume.phase", "hidden={hideTools} busy={resume.phase"),
             "MessageStream.tsx": ("<PendingCards {...props} />", "{optional && <PendingCards {...props} />}"),
         }
+        # #40706 deletes StoppedAgentLine.tsx with its slots in the product change; the retirement
+        # ledger tests cover that deletion, so drop the case on trees where the file is already gone.
+        edits = {file: pair for file, pair in edits.items()
+                 if (ROOT / chat_host_path(file)).is_file()}
 
         def seed():
             self.seed_header()
@@ -1212,9 +1217,10 @@ class CoreUIGovernanceTests(CommandCase):
         self.on_main(seed)
         self.git("merge", "-q", "main")
         self.edit(chat_host_path("ComposerPinnedTool.tsx"), "title={label}", 'title="Attach"')
-        self.edit(chat_host_path("AgentStatusLine.tsx"), "gap-1 whitespace-nowrap", "gap-2 whitespace-nowrap")
+        self.edit(chat_host_path("AgentStatusLine.tsx"), "gap-2 whitespace-nowrap", "gap-3 whitespace-nowrap")
         self.edit(chat_host_path("RunningStatusBar.tsx"), "<span>{stopLabel}</span>", "<strong>{stopLabel}</strong>")
-        self.edit(chat_host_path("StoppedAgentLine.tsx"), 'icon="terminal"', 'title="Open" icon="terminal"')
+        if "StoppedAgentLine.tsx" in edits:
+            self.edit(chat_host_path("StoppedAgentLine.tsx"), 'icon="terminal"', 'title="Open" icon="terminal"')
         self.commit("Keep projected tools and change only copy and styling")
         code, _, error = self.ui()
         self.assertEqual(code, 0, error)
@@ -1535,6 +1541,166 @@ class CoreUIGovernanceTests(CommandCase):
                 code, _, error = self.ui()
                 self.assertEqual(code, 1, error)
                 self.assertIn(path + ":", error)
+
+    ROWS = "web/src/views/shell/navigation/SidebarRows.tsx"
+    ROW_LIST = "web/src/views/shell/navigation/AllChatsPopover.tsx"
+    ROW_FILE = """import { cx } from "../../../ui/atoms";
+        function RowNote({ line, className = "truncate" }) {
+          return <span data-note className={cx(className)}>{line.lead && <span>{line.lead}</span>}{line.text}</span>; }
+        function RowTools({ s }) { return <span><button onClick={() => archive(s)}>Archive</button></span>; }
+        function Unused({ line }) { return <span>{line.text}</span>; }
+        export const SessionRow = memo(function SessionRow({ s, to, go, line }) {
+          const link = <RowTag>{title}<RowNote line={line} /><RowTools s={s} /></RowTag>; return link; });
+        """
+
+    def reuse_base(self):
+        """A registered row and its list as they are on main: the list draws a copy of the row by hand."""
+        def seed():
+            for file in (web.SIDEBAR, placement.parity.WEB):
+                self.write(file, (ROOT / file).read_text(encoding="utf-8"))
+            self.write(self.ROWS, self.ROW_FILE)
+            self.write(self.ROW_LIST, 'export function AllChatsPopover() { return <div role="listbox">'
+                                      '{chats.map((s) => <a key={s.id} role="option" href={to(s)}>{s.title}</a>)}</div>; }')
+            self.write("web/src/views/Other.tsx", "export function Other() { return <p>{title}</p>; }")
+
+        self.on_main(seed)
+        self.git("merge", "-q", "main")
+
+    def reuse_verdicts(self, accepted, refused):
+        """Each case is its files, and for a refused one the file and the entry its failure names.
+
+        Files left out go back to the base's.
+        """
+        base = {path: (self.repo / path).read_text(encoding="utf-8")
+                for path in (self.ROWS, self.ROW_LIST, "web/src/views/Other.tsx")}
+        for want, cases in ((0, accepted), (1, refused)):
+            for name, (files, *finding) in cases.items():
+                with self.subTest(case=name, refused=bool(want)):
+                    for path, text in {**base, **files}.items():
+                        self.write(path, text)
+                    self.commit("Reuse a row: " + name)
+                    code, _, error = self.ui()
+                    self.assertEqual(code, want, error)
+                    if want:
+                        where, entry = finding
+                        self.assertRegex(error, rf"(?m)^{re.escape(where)}:\d+: .*\b{entry}\b")
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_a_registered_row_drawn_by_a_registered_list_is_not_a_new_mark(self):
+        # #39098: the list draws the row the sidebar has instead of a copy of it. Every near miss is still an entry.
+        self.reuse_base()
+        call = "<SessionRow s={s} to={to(s)} go={go} active={s.id === at} />"
+        option = '<div key={s.id} role="option" aria-selected={s.id === at} onMouseMove={() => setAt(s)}>%s</div>'
+        head = 'import { SessionRow } from "./SidebarRows";\n'
+
+        def listed(option_text, extra="", head=head, name="AllChatsPopover"):
+            return {self.ROW_LIST: head + "export function " + name + '() { return <div role="listbox">{chats.map((s) => '
+                    + option_text + ")}" + extra + "</div>; }"}
+
+        plain = option % call
+        here = self.ROW_LIST
+        self.reuse_verdicts({
+            "the list's option holds the row": (listed(plain),),
+            "under another local name": (listed(option % call.replace("SessionRow", "Row"),
+                                                head='import { SessionRow as Row } from "./SidebarRows";\n'),),
+        }, {
+            "an icon beside the row": (listed(option % (call + '<Icon name="target" />')), here, "Icon"),
+            "a button beside the row": (listed(option % (call + "<button onClick={() => archive(s)}>Archive</button>")), here, "button"),
+            "a button after the list": (listed(plain, "<button onClick={exportAll}>Export</button>"), here, "button"),
+            "the row given a menu": (listed(option % call.replace(" />", " onMenu={openMenu} />")), here, "SessionRow"),
+            "the row given a click": (listed(option % call.replace(" />", " onRowClick={openTasks} />")), here, "SessionRow"),
+            "the row given an action": (listed(option % call.replace(" />", " hintAction={tasks} />")), here, "SessionRow"),
+            "the row given an element": (listed(option % call.replace(" />", " prefix={<PrioritySignal />} />")), here, "SessionRow"),
+            "the row given an inline handler": (listed(option % call.replace("go={go}", "go={() => exportAll}")), here, "SessionRow"),
+            "the row given spread props": (listed(option % call.replace(" />", " {...tools} />")), here, "SessionRow"),
+            "the row given children": (listed(option % call.replace(" />", ">{extra}</SessionRow>")), here, "SessionRow"),
+            "the row under a placement of its own": (
+                listed(option % call.replace(" />", ' data-ui-placement="core/navigation.conversation-row-new" />')), here, "conversation-row-new"),
+            "an option that is itself a control": (listed(plain.replace("onMouseMove", "onDoubleClick")), here, "SessionRow"),
+            "a second list of the row": (listed(plain, "{pinned.map((s) => " + plain + ")}"), here, "SessionRow"),
+            "one row outside the list": (listed(plain, call.replace("s={s} to={to(s)}", "s={main} to={home}")), here, "SessionRow"),
+            "a fixed option": (listed('<a key={s.id} role="option" href={to(s)}>{s.title}</a>',
+                                      option.replace("key={s.id}", 'key="main"') % call), here, "SessionRow"),
+            "options that share one written key": (listed(plain.replace("key={s.id}", 'key="chat"')), here, "SessionRow"),
+            "options keyed by their place": (listed(plain.replace("key={s.id}", "key={i}").replace("(s)", "(s, i)", 1)), here, "SessionRow"),
+            "a component of the same name from elsewhere": (listed(plain, head='import { SessionRow } from "./Copy";\n'), here, "SessionRow"),
+            "a component of the same name in the list's file": (
+                listed(plain, head="function SessionRow({ s }) { return <a onClick={exportAll}>{s.title}</a>; }\n"), here, "SessionRow"),
+            "a row this change invents": ({**listed(option % call.replace("SessionRow", "NewRow"),
+                                                   head='import { NewRow } from "./SidebarRows";\n'),
+                                           self.ROWS: self.ROW_FILE + "export function NewRow({ s }) { return <a>{s.title}</a>; }"}, here, "NewRow"),
+            "the row's name given to another component": ({**listed(plain), self.ROWS: self.ROW_FILE.replace(
+                "export const SessionRow", "const SessionRow") + "export { RowTools as SessionRow };"}, here, "SessionRow"),
+            "another of the row file's components": (listed(option % "<RowTools s={s} />",
+                                                            head='import { RowTools } from "./SidebarRows";\n'), here, "RowTools"),
+            "a list that is not registered": ({"web/src/views/Other.tsx": listed(
+                plain, head='import { SessionRow } from "./shell/navigation/SidebarRows";\n', name="Other")[self.ROW_LIST]},
+                "web/src/views/Other.tsx", "SessionRow"),
+            "a control added to the row itself": ({**listed(plain), self.ROWS: self.ROW_FILE.replace(
+                "{title}<RowNote", "{title}<button onClick={exportAll}>Export</button><RowNote")}, self.ROWS, "button"),
+        })
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_a_registration_in_the_same_change_does_not_make_a_row_reusable(self):
+        # #39098: rows and lists are the base's. Registering one here cannot pay for mounting it here.
+        self.reuse_base()
+        catalog = json.loads((self.repo / slots.PATH).read_text(encoding="utf-8"))
+        rows = next(row for row in catalog["slots"] if row["surface"] == "conversation-row" and row["client"] == "web")
+        rows["binding"][self.ROWS]["bindings"].append("RowTools")
+        rows["binding"]["web/src/views/Other.tsx"] = {"containers": ["Other"]}
+        self.write(slots.PATH, json.dumps(catalog))
+        body = ('import {{ {0} }} from "{1}";\nexport function {2}() {{ return <div>{{chats.map((s) => '
+                '<div key={{s.id}} role="option"><{0} s={{s}} /></div>)}}</div>; }}')
+        self.write(self.ROW_LIST, body.format("RowTools", "./SidebarRows", "AllChatsPopover"))
+        self.write("web/src/views/Other.tsx", body.format("SessionRow", "./shell/navigation/SidebarRows", "Other"))
+        self.commit("Register a row and a list beside their first use")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn(self.ROW_LIST + ":", error)
+        self.assertIn("web/src/views/Other.tsx:", error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_a_rows_own_words_shown_elsewhere_are_not_a_new_slot(self):
+        # #39098: a part of the row that is only text, already drawn by the row on main.
+        self.reuse_base()
+        other = "web/src/views/Other.tsx"
+        call = '<RowNote line={note} className="detail" />'
+
+        # the list draws the row too, so the row's file has two callers and its own entries are not charged to one
+        rows = {self.ROW_LIST: 'import { SessionRow } from "./SidebarRows";\nexport function AllChatsPopover() { return '
+                               '<div role="listbox">{chats.map((s) => <div key={s.id} role="option"><SessionRow s={s} />'
+                               '</div>)}</div>; }'}
+
+        def shown(content, name="RowNote"):
+            return {**rows, other: "import { " + name + ' } from "./shell/navigation/SidebarRows";\n'
+                    "export function Other() { return <p>{note ? " + content + " : title}</p>; }"}
+
+        def note(old, new):
+            changed = self.ROW_FILE.replace(old, new, 1)
+            self.assertNotEqual(changed, self.ROW_FILE)
+            return {self.ROWS: changed}
+
+        self.reuse_verdicts({
+            "the row's note in another list": (shown(call),),
+            "with the note's own text restyled": ({**shown(call), **note("data-note", 'data-note title="note"')},),
+        }, {
+            "a new button beside the note": (shown("<>" + call + "<button onClick={exportAll}>Export</button></>"), other, "button"),
+            "the note given a click": (shown(call.replace(" />", " onClick={exportAll} />")), other, "RowNote"),
+            "the note given an element": (shown(call.replace("line={note}", "line={{ text: <PrioritySignal /> }}")), other, "RowNote"),
+            "the note given spread props": (shown(call.replace(" />", " {...tools} />")), other, "RowNote"),
+            "the note given children": (shown(call.replace(" />", ">{tools}</RowNote>")), other, "RowNote"),
+            "a button put into the note": ({**shown(call), **note("{line.text}", "{line.text}<button onClick={open}>Open</button>")}, other, "RowNote"),
+            "a click put on the note": ({**shown(call), **note("data-note", "data-note onClick={open}")}, other, "RowNote"),
+            "a mark put into the note": ({**shown(call), **note("{line.text}", '{line.text}<Icon name="target" />')}, other, "RowNote"),
+            "a call that could draw anything in the note": ({**shown(call), **note("{line.text}", "{tools(line)}")}, other, "RowNote"),
+            "a part of the row with a control": (shown("<RowTools s={s} />", "RowTools"), other, "RowTools"),
+            "words the row does not draw": (shown("<Unused line={note} />", "Unused"), other, "Unused"),
+            "the whole row, outside a list": (shown("<SessionRow s={s} to={to} go={go} />", "SessionRow"), other, "SessionRow"),
+            "the note as one more mark on a conversation row": ({self.ROW_LIST:
+                'import { RowNote } from "./SidebarRows";\nexport function AllChatsPopover() { return <div role="listbox">'
+                '{chats.map((s) => <a key={s.id} role="option" href={to(s)}>{s.title}<RowNote line={s.note} /></a>)}</div>; }'},
+                self.ROW_LIST, "RowNote"),
+        })
 
     @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
     def test_registered_text_marks_keep_their_binding_and_visibility(self):
@@ -2134,7 +2300,7 @@ class CoreUIGovernanceTests(CommandCase):
         source = (ROOT / path).read_text(encoding="utf-8")
         self.on_main(lambda: self.write(path, source))
         self.git("merge", "-q", "main")
-        self.edit(path, "badge(TERMINAL_LABS_ID,", 'badge("new_trial",')
+        self.edit(path, "badge(TERMINAL_LOCAL_OUTPUT_LABS_ID,", 'badge("new_trial",')
         self.commit("Edit the experiment identifier on an existing page")
         self.assertEqual(self.ui()[0], 0)
 
@@ -2345,9 +2511,11 @@ class CoreUIGovernanceTests(CommandCase):
             'if (compact && item.id === CONVERSATION_CHAT_WIDTH) continue;', '')
         shared = ('    case CONVERSATION_DIRECTION_HANDOFF:\n'
                   '    case CONVERSATION_CHAT_WIDTH:\n'
+                  '    case CONVERSATION_GROUP:\n'
                   '    case CONVERSATION_AUTO_RENAME:\n'
                   '      return "hidden";')
         separate = ('    case CONVERSATION_DIRECTION_HANDOFF:\n'
+                    '    case CONVERSATION_GROUP:\n'
                     '    case CONVERSATION_AUTO_RENAME:\n'
                     '      return "hidden";\n'
                     '    case CONVERSATION_CHAT_WIDTH:\n'
@@ -3059,9 +3227,110 @@ class SlotRetirementLedgerTests(CommandCase):
         self.assertIn("source still exists in the merge", error)
 
 
+class WebSlotRetirementTests(CommandCase):
+    """A ledger-retired web host is skipped by the trusted base-catalog pass (#40706).
+
+    The base catalog still pins the deleted component until the same change removes its entries;
+    without the retirement path plumbing the base host comparison reports the lost essential
+    filters even though the candidate catalog and ledger agree.
+    """
+
+    RET_PATH = "web/src/views/shell/chat/StoppedAgentLine.tsx"
+
+    def ui(self):
+        return self.run_main("--head", "change", "--ui-only")
+
+    def _source(self):
+        return '''
+export function StoppedAgentLine({ mid, sid, onTerminal, session }) {
+  return (
+    <div role="status" data-stopped-agent>
+      <Button tone="quiet" onClick={onTerminal}>Terminal</Button>
+      <Button tone="secondary" onClick={resumeInTerminal}>Resume</Button>
+    </div>
+  );
+}
+export default StoppedAgentLine;
+'''
+
+    def _record(self):
+        return {
+            "path": self.RET_PATH,
+            "slots": [
+                {"client": "web", "surface": "composer", "adapter": "react",
+                 "role": "containers", "symbol": "StoppedAgentLine"},
+                {"client": "web", "surface": "composer-essential", "adapter": "react",
+                 "role": "bindings", "symbol": "onTerminal"},
+                {"client": "web", "surface": "composer-essential", "adapter": "react",
+                 "role": "bindings", "symbol": "resumeInTerminal"},
+            ],
+            "reason": "Stopped resumable Agents render the standard Composer and resume on send (#40706).",
+            "issue": "#40706",
+        }
+
+    def _normalized_base_catalog(self):
+        # The product PR drops these entries and adds the ledger record. Normalize the checked-in
+        # catalog back to the pre-retirement shape so this test exercises the same base->candidate
+        # transition on both the guard-prep branch and the later product branch.
+        data = json.loads((ROOT / slots.PATH).read_text(encoding="utf-8"))
+        data["retirements"] = [record for record in data.get("retirements", [])
+                               if record.get("path") != self.RET_PATH]
+        for row in data.get("slots", []):
+            binding = row.get("binding")
+            if not isinstance(binding, dict):
+                continue
+            if row.get("surface") == "composer":
+                binding.setdefault(self.RET_PATH, {"containers": ["StoppedAgentLine"]})
+            elif row.get("surface") == "composer-essential":
+                binding.setdefault(self.RET_PATH,
+                                   {"bindings": ["onTerminal", "resumeInTerminal"]})
+        return json.dumps(data)
+
+    def _install_base(self):
+        def install():
+            self.write(slots.PATH, self._normalized_base_catalog())
+            self.write(self.RET_PATH, self._source())
+        self.on_main(install)
+        self.git("merge", "-q", "main")
+
+    def _retire_catalog(self, *, with_record):
+        # Read the merged base catalog from the throwaway repository, not the checkout's own spec:
+        # on the product branch that spec already contains the retirement.
+        data = json.loads((self.repo / slots.PATH).read_text(encoding="utf-8"))
+        for row in data.get("slots", []):
+            binding = row.get("binding")
+            if isinstance(binding, dict):
+                binding.pop(self.RET_PATH, None)
+        data["migrations"] = [entry for entry in data.get("migrations", [])
+                              if entry.get("from") != self.RET_PATH and entry.get("to") != self.RET_PATH]
+        if with_record:
+            data.setdefault("retirements", []).append(self._record())
+        self.write(slots.PATH, json.dumps(data))
+        (self.repo / self.RET_PATH).unlink()
+        self.commit("Retire the stopped-agent line with its slots")
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_deleted_web_host_with_valid_ledger_passes_the_base_catalog_pass(self):
+        self._install_base()
+        self._retire_catalog(with_record=True)
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        self.assertNotIn(self.RET_PATH, error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_removing_web_slots_without_a_ledger_is_still_rejected(self):
+        self._install_base()
+        self._retire_catalog(with_record=False)
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn(self.RET_PATH, error)
+
+
 class RenamesCommandTests(unittest.TestCase):
     def repo(self):
-        return changed_ratchets.Repository(tempfile.mkdtemp(prefix="renames-"))
+        root = tempfile.mkdtemp(prefix="renames-")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        return changed_ratchets.Repository(root)
 
     def test_every_rename_call_passes_l0_to_avoid_limit_truncation(self):
         # #34353 left -l0 only on the under= branch; the global move-smuggling scan needs it too.

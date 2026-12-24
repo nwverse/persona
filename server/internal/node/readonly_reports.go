@@ -17,7 +17,7 @@ func readonlyReportArgs(binary string) []string { return readonlyreport.Args(bin
 func (n *Node) readonlyReportsReasonOn(goos, launcher string, argv []string, mode string) string {
 	managed, _ := n.managedLauncher(launcher)
 	return readonlyreport.UnavailableReason(goos, codexModeIsReadOnly(mode), n.bin,
-		codexOnRemote(argv), codexOnRemote(managed.Args), launchhook.Configured(os.Environ()))
+		codexOnRemote(argv) || n.codexScriptRemote(launcher, argv), codexOnRemote(managed.Args), launchhook.Configured(os.Environ()))
 }
 
 func (n *Node) readonlyRegistryLocked() *readonlyreport.Registry {
@@ -83,7 +83,7 @@ func (n *Node) readonlyReportSocketRPC(ctx context.Context, req sockRequest, pee
 	n.mu.Lock()
 	reg, bin := n.readonlyReports, n.bin
 	n.mu.Unlock()
-	if reg == nil || !reg.PeerTrusted(req.ReadonlyReportToken, peerPID, bin, processExecPath, updateProcessArgv) {
+	if reg == nil || !reg.PeerTrusted(req.ReadonlyReportToken, peerPID, bin, readonlyreport.NodePeer(processExecPath, updateProcessArgv)) {
 		return readonlyreport.FailureResult(req.Kind, readonlyreport.PeerRefusalMessage)
 	}
 	return n.readonlyReportRPC(ctx, req)

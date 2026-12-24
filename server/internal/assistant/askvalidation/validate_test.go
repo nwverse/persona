@@ -3,6 +3,7 @@ package askvalidation
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -97,6 +98,14 @@ func TestParseDeadlineAndDefaultConflictsAggregate(t *testing.T) {
 	_, r := parseForTest(t, `{"decision_scope":"owner","owner_action":"login","deadline":"2h","reversible":true,`+
 		`"questions":[{"question":"Q?","recommend":"a","options":[{"label":"a"},{"label":"b"}]}]}`)
 	wantAll(t, r.Err(), "cannot take a default")
+
+	// Nor does a recommended option that grants execution; one beside it that grants nothing may.
+	grant := `{"why_owner":"priority","deadline":"2h","reversible":true,"prior_decision":"none","new_context":"new","questions":[{"question":"Q?","recommend":"%s","options":[{"label":"Run","grants_execute":true},{"label":"Read"}]}]}`
+	_, r = parseForTest(t, fmt.Sprintf(grant, "Run"))
+	wantAll(t, r.Err(), "never taken by default: reversible must be false")
+	if _, r = parseForTest(t, fmt.Sprintf(grant, "Read")); r.Err() != nil {
+		t.Fatalf("a default that grants nothing was refused: %v", r.Err())
+	}
 
 	// A legal deadline without reversibility is refused (ReadDeadline stops at the missing flag).
 	_, r = parseForTest(t, `{"decision_scope":"internal","deadline":"2h","questions":[{"question":"Q?"}]}`)
@@ -193,5 +202,54 @@ func TestAggregateUnwrapPreservesLeaves(t *testing.T) {
 	}
 	if len(agg.Unwrap()) != r.Len() {
 		t.Fatalf("unwrap leaves %d != findings %d", len(agg.Unwrap()), r.Len())
+	}
+}
+
+func TestParseAskUserQuestionBody(t *testing.T) {
+	for _, tc := range []struct {
+		name, bodyJSON, format, wantBody, wantFormat, wantError string
+	}{
+		{name: "omitted"},
+		{name: "plain", bodyJSON: `"A draft\nSecond line."`, format: " plain ", wantBody: "A draft\nSecond line."},
+		{name: "markdown", bodyJSON: `"**A draft**"`, format: " markdown\t", wantBody: "**A draft**", wantFormat: "markdown"},
+		{name: "other format", bodyJSON: `"<b>A draft</b>"`, format: "html", wantBody: "<b>A draft</b>"},
+		{name: "literal escape", bodyJSON: `"Example: \\u0000"`, wantBody: `Example: \u0000`},
+		{name: "paired surrogate", bodyJSON: `"\ud83d\ude80"`, wantBody: "\U0001f680"},
+		{name: "replacement character", bodyJSON: `"\ufffd"`, wantBody: "\ufffd"},
+		{name: "invalid UTF-8", bodyJSON: "\"\xff\"", wantError: "UTF-8"},
+		{name: "NUL", bodyJSON: `"A\u0000draft"`, wantError: "NUL"},
+		{name: "unpaired high surrogate", bodyJSON: `"\ud83dA"`, wantError: "paired UTF-16"},
+		{name: "unpaired low surrogate", bodyJSON: `"\ude80"`, wantError: "paired UTF-16"},
+		{name: "wrong type", bodyJSON: `42`, wantError: "body"},
+		{name: "byte limit", bodyJSON: "\"" + strings.Repeat("\u00e9", 8192) + "\"", wantBody: strings.Repeat("\u00e9", 8192)},
+		{name: "above byte limit", bodyJSON: "\"" + strings.Repeat("\u00e9", 8192) + "x\"", wantError: "16384 UTF-8 bytes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := ""
+			if tc.bodyJSON != "" {
+				body = `,"body":` + tc.bodyJSON
+			}
+			format, err := json.Marshal(tc.format)
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := json.RawMessage(`{"why_owner":"priority","questions":[{"question":"Review the draft?"` + body +
+				`,"body_format":` + string(format) + `}]}`)
+			got, _, _, report := Parse(args, time.Now())
+			err = report.Err()
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("parse error = %v, want %q", err, tc.wantError)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := got.Questions[0]
+			if q.Question != "Review the draft?" || q.Body != tc.wantBody || q.BodyFormat != tc.wantFormat {
+				t.Fatalf("question = %q, body length = %d, format = %q", q.Question, len(q.Body), q.BodyFormat)
+			}
+		})
 	}
 }

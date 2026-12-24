@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,9 +16,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdesktop"
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -509,26 +508,13 @@ func (s *codexStdio) call(ctx context.Context, method string, params, into any) 
 	stop := context.AfterFunc(ctx, s.cancel)
 	defer stop()
 	s.next++
-	id := s.next
-	b, err := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
+	reply, matched, err := codexstart.Request(s.in, s.lines, s.next, method, params, into)
 	if err != nil {
 		return err
 	}
-	if _, err := s.in.Write(append(b, '\n')); err != nil {
-		return err
-	}
-	for s.lines.Scan() {
-		reply, ok := codexstart.ParseReply(s.lines.Bytes(), id)
-		if !ok {
-			continue
-		}
+	if matched {
 		if reply.IsError() {
 			return &codexAppServerError{Method: method, Code: reply.Code(), Message: reply.Message()}
-		}
-		if into != nil {
-			if err := reply.DecodeResult(into); err != nil {
-				return fmt.Errorf("%s: invalid response: %w", method, err)
-			}
 		}
 		return nil
 	}

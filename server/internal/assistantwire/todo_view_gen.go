@@ -346,8 +346,15 @@ type TodoExecutionPermission struct {
 	Source       string   `json:"source"`
 	AllowedModes []string `json:"allowed_modes"`
 	Reason       string   `json:"reason,omitempty"`
-	Workspace    string   `json:"workspace,omitempty"`
-	RoleLabel    string   `json:"role_label,omitempty"`
+	// Why an offer whose reason is unverified could not be verified, so the card can say what to do: agent_unknown (its
+	// computer, launcher and workspace resolved but nothing proves which agent the launcher runs), agent_settings (the
+	// agent's own settings decide its permission, so there is no mode Persona could grant), computer_offline (its
+	// computer is not connected), target_unresolved (its computer, folder or launcher could not be settled),
+	// card_outdated (the task's conversation or folder is no longer the one the card was raised for). Omitted for any
+	// other reason; a client shows its generic sentence for a value it does not know.
+	UnverifiedCause string `json:"unverified_cause,omitempty"`
+	Workspace       string `json:"workspace,omitempty"`
+	RoleLabel       string `json:"role_label,omitempty"`
 }
 
 // OwnerAskOption: one option of a decision, as its card lists it.
@@ -357,6 +364,16 @@ type OwnerAskOption struct {
 	// What choosing it leads to, in one line; absent when the ask did not say.
 	LeadsTo             string                   `json:"leads_to,omitempty"`
 	ExecutionPermission *TodoExecutionPermission `json:"execution_permission,omitempty"`
+}
+
+// OwnerAskLink: one validated external http(s) link attached to an owner ask.
+type OwnerAskLink struct {
+	// Human-readable label for the link.
+	Label string `json:"label"`
+	// Validated http(s) URL.
+	URL string `json:"url"`
+	// Optional link kind (preview, recording, report, dashboard, diff).
+	Kind string `json:"kind,omitempty"`
 }
 
 // OwnerAsk: one ask that holds the to-do in Needs you or Can wait: the to-do's own (home todo) or one of its runs'
@@ -387,6 +404,10 @@ type OwnerAsk struct {
 	Chosen string `json:"chosen,omitempty"`
 	// A decision's options, the recommended one first; absent when the ask has none.
 	Options []OwnerAskOption `json:"options,omitempty"`
+	// Validated external http(s) link for this ask, excluding self to-do links; absent when none.
+	Link string `json:"link,omitempty"`
+	// Validated external http(s) links for this ask; absent when none.
+	Links []OwnerAskLink `json:"links,omitempty"`
 	// It can wait for the briefing: listed under Can wait, not counted. Written only when true.
 	CanWait bool `json:"can_wait,omitempty"`
 	// When Persona takes the recommendation unless the owner answers first; absent when it never does.
@@ -399,6 +420,23 @@ type OwnerAsk struct {
 	// oldest), answered through POST /api/v1/interactions/{id}/resolve; only on a run's ask, and absent while the hub
 	// holds no card for the run (its kind is then question).
 	Interaction wireids.InteractionID `json:"interaction,omitempty"`
+}
+
+// TodoCloseGuardCode: server guard blocking completion of an open to-do. Open: a newer hub may send other values.
+const (
+	TodoCloseGuardCodeOutsideDecisionPending      = "outside_decision_pending"
+	TodoCloseGuardCodeInvestigationReviewRequired = "investigation_review_required"
+	TodoCloseGuardCodeInvestigationFindingsOpen   = "investigation_findings_open"
+	TodoCloseGuardCodeInvestigationHandoffOpen    = "investigation_handoff_open"
+)
+
+// TodoCloseGuardCodes are the values of TodoCloseGuardCode, in order.
+var TodoCloseGuardCodes = []string{"outside_decision_pending", "investigation_review_required", "investigation_findings_open", "investigation_handoff_open"}
+
+// TodoCloseGuard: A server guard blocking completion of an open to-do; absent when completion is allowed or closed.
+type TodoCloseGuard struct {
+	// Machine-readable reason code matching the server close guard.
+	Code string `json:"code"`
 }
 
 // TodoSummary: the view of a to-do: the row's `view` on GET /api/v1/todos and GET /api/v1/todos/{id}. The manager
@@ -430,6 +468,8 @@ type TodoSummary struct {
 	Asks []OwnerAsk `json:"asks,omitempty"`
 	// Its steps; absent when it has none.
 	Steps *TodoStepCount `json:"steps,omitempty"`
+	// Server close blocker; absent when completion is allowed or the to-do is closed.
+	CloseGuard *TodoCloseGuard `json:"close_guard,omitempty"`
 }
 
 // TodoPlaceKind: what kind of place a To-dos place is (proposal 3.3): all (All To-dos), today, upcoming, or a
@@ -765,6 +805,8 @@ type TodoDecidePush struct {
 	// aps.mutable-content so the app's notification service extension can offer them. The hub drops both rather than cut
 	// the alert under 500 characters when the push would not fit otherwise, never the category, lockscreen or ask.
 	Options []string `json:"options,omitempty"`
+	// Validated external http(s) link for the decision, excluding self to-do links; absent when none or redacted.
+	Link string `json:"link,omitempty"`
 }
 
 // TodoAskOutcome: what came of an answer to one of a to-do's asks (TodoAskAnswered): answered, the answer was taken
@@ -907,7 +949,9 @@ var todoViewDefs = map[string]func() any{
 	"TodoRunRef":              func() any { return new(TodoRunRef) },
 	"TodoExecutionPermission": func() any { return new(TodoExecutionPermission) },
 	"OwnerAskOption":          func() any { return new(OwnerAskOption) },
+	"OwnerAskLink":            func() any { return new(OwnerAskLink) },
 	"OwnerAsk":                func() any { return new(OwnerAsk) },
+	"TodoCloseGuard":          func() any { return new(TodoCloseGuard) },
 	"TodoSummary":             func() any { return new(TodoSummary) },
 	"TodoPlace":               func() any { return new(TodoPlace) },
 	"TodoCounts":              func() any { return new(TodoCounts) },

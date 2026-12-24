@@ -24,6 +24,51 @@ Build/vet, cross-platform checks, full tests and main failures are handled separ
 (`docs/operations/main-verification.md`). Do not switch those repositories back to the full PR profiles to compensate
 for a missing main verifier. Other repositories retain their configured verification behavior.
 
+## Shared review standard
+
+Read the root `REVIEW.md` from the trusted checkout (loaded from the PR's trusted base commit, never from
+the candidate head). Review standards are colocated: apply the root guide plus every `REVIEW.md` in the
+changed path's ancestor chain (root → shallow → deep), applying every guide whose scope matches. Use
+`native/app-core/REVIEW.md` for `native/app-core/**`, `server/REVIEW.md` for `server/**` and its
+package-local guides, and the single cross-client UX source `docs/review/ux-invariants.md` (U1–U6, R4–R5,
+boundaries). Its controlled block is synced into `web/`, `apple/`, `android/`, `harmony/`, `desktop/`,
+`browser-extension/` and `site/` `REVIEW.md` files and the server UI-projection guides under
+`server/internal/linktray/`, `server/internal/assistant/uiplacements/` and
+`server/internal/assistant/navprefs/`; apply it to every client/UX change and to server changes to cards,
+projections, placements or counted state. Zero drift is the L1 guard
+`scripts/hooks/sync_review_ux.py --check`, run by the verification lane on its exact object and never
+re-run inside the read-only semantic review. The former flat app-core/server/ux guides under
+`docs/review/` were removed. Keep the L1/L2/L3 split: existing fast mechanical
+guards (L1) are not mechanically re-run or re-checked, and L2 local verification is not repeated or
+claimed in semantic review. Keep the three L2 verification objects distinct and attribute each result only
+to what it verified: author checks on the exact PR HEAD, `scripts/ci/merge_verify.py` on the temporary
+pre-merge merge tree (it skips pure Rust changes), and `main-verify-fix-loop` `extra_lanes` on the merged
+`main` SHA; a pass on the temporary merge tree or on merged `main` is never evidence for the original PR
+HEAD. None of those limits narrows L3: semantic review still covers correctness, concurrency, lifecycle,
+security, rolling-upgrade compatibility and domain invariants in full, including ordinary logic defects
+such as duplicate delivery on retry, even when no guard was bypassed and no test changed, and also looks
+for semantic bypasses and diff-visible test credibility and coverage gaps. Under the shared standard P0
+blocks merge with bounded repair and P1 blocks automatic merge. `pr_watch_review.py` loads the root and
+applicable ancestor `REVIEW.md` guides from the trusted base commit and fails closed when an applicable
+guide is unavailable or exceeds the guide budget. Its semantic review runs a `Scan → Verify → Rank`
+pipeline: Stage 1 deterministically routes changed paths to specialist `correctness`, `security`, `ux`
+and `architecture` lenses (ordinary single-domain PRs run one lens; high-risk paths add the relevant
+lens) and skips lockfiles and generated files; Stage 2 runs an independent read-only adversarial verifier
+only when Stage 1 produced a candidate P0/P1 (zero calls for clean or P2-only PRs), shares the single
+review deadline and fails closed by retaining unverified candidates as their original P0/P1 and category
+when budget, timeout, output or category validation fails; Stage 3 deduplicates across lenses and
+chunks using an optional internal `root_cause` identifier or the normalized summary (with conflict
+protection so distinct root causes at the same path and line are verified independently), then
+merges distinct root causes that still share one publication anchor `(path, line, severity)` into
+one finding that keeps every distinct summary and suggestion and the conservative manual-parking
+category (`architecture` > `admission` > `product`), validates changed-line anchors, orders
+`P0 → P1 → P2` and enforces `P2 <= 2` including downgraded P2s. The shipped `pr_watch.py` blocks on P0 and P1 findings
+and publishes P2 findings as notes (at most two per PR), matching `ma-review`'s blocking policy;
+automatic repair is limited to P0 findings and local code/test P1 findings, while architecture,
+admission or product P1 findings stop for the author or maintainers, are never sent to automatic
+repair, and are never waived.
+Report at most two non-blocking P2 suggestions per PR (`P2 <= 2`).
+
 ## Persona Core UI review
 
 Use `docs/architecture/core-ui-governance.md` from the trusted checkout. Name the audience and compare what
@@ -125,7 +170,12 @@ They never contain a real username, host, token, proxy, repository checkout or r
 
 - `python3 -I <trusted-checkout>/.claude/skills/pr-review-merge-loop/scripts/herdr_review.py CONFIG -- <watcher CLI args>` runs one read-only reviewer in its own tab of the configured existing
   Herdr session, inside a uniquely named `systemd-run --user` scope, and returns only the reviewer's final marked result.
-  It never starts or stops Herdr and closes only its own tab and scope. Its transport bounds, result acceptance, startup
+  It never starts or stops Herdr and closes only its own tab and scope. It accepts the watcher's current read-only
+  flags including `--tools Read,Grep,Glob` and `--settings {"verbose":false}`, and rejects duplicate, missing or
+  option-like values and unknown or wider options. Before allocating a slot it validates the JSON Schema object
+  (a required `findings` array plus recursive nested-schema meta validation: schema-object `items`, legal
+  `type`/`properties`/`required`, non-negative count constraints) and requires an empty `--setting-sources`.
+  Its transport bounds, result acceptance, startup
   grace, blocked-state allowance and scope ownership are defined in the script's docstrings and pinned by
   `scripts/test_helpers.py` (command below); transcript text is transport, never approval by itself.
   Config keys are those in `herdr-review.example.json`; the script rejects out-of-range values and wrong units.
@@ -140,8 +190,10 @@ They never contain a real username, host, token, proxy, repository checkout or r
   `PR_WATCH_REPAIR_ENV_FOO=bar` reaches the child as `FOO=bar`. Set one variable per required value. Never put
   credentials in these environment variables or tracked JSON files.
 
-Keep the repository's existing watcher as the only review, repair and merge policy. P0 findings block and enter bounded
-semantic repair; P1/P2 remain published notes. In an explicitly configured `semantic_only` repository, verification is
+Keep the repository's existing watcher as the only review, repair and merge policy. P0 and P1 findings block automatic
+merge and enter bounded semantic repair; review-only configurations stop after publishing them, and P2 remains
+published notes (`P2 <= 2`). In an explicitly
+configured `semantic_only` repository, verification is
 limited to those lightweight repository guards: do not repeat full build/vet, cross-platform, build-tag or full-test
 lanes, and do not start CI failure repair. Success comments must disclose that full CI was not run. In the other
 profiles, verification failures continue only when the same failed lane and concrete signature reproduce independently

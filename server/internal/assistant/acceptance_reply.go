@@ -465,6 +465,7 @@ func (s *Service) answeredInWordsErr(ctx context.Context, id string, askedAt tim
 		return fmt.Errorf("%w: %w", errAcceptStore, err)
 	}
 	b.mu.Unlock()
+	s.askChanged(ctx) // answered: no longer held for a briefing
 	if decision {
 		s.todoPushOver(id) // answered: its next push may ring
 	}
@@ -584,7 +585,7 @@ func (s *Service) applyAcceptanceLocked(ctx context.Context, id, card string, as
 	if !ok || a.AskedAt.IsZero() || !askedAt.IsZero() && !a.AskedAt.Equal(askedAt) ||
 		!a.AcceptedAt.IsZero() && !resumeOwnerPass || (todoOK && acceptAskStale(a, t)) || (card != "" && card != a.MessageID && !slices.Contains(a.Messages, card)) ||
 		decideAsk(a) && (a.Recommend == "" || todoOK && acceptAskEnded(a, t) || !a.RecheckAt.IsZero() || todoOK && ownerDecisionReturned(t.Supervision)) ||
-		byDefault && (findingDrop || !(decideAsk(a) && a.Reversible && !a.Deadline.IsZero() && a.DueAt.IsZero() && !time.Now().Before(a.Deadline))) {
+		byDefault && (findingDrop || grantsByPress(a.Options, a.Recommend) || !(decideAsk(a) && a.Reversible && !a.Deadline.IsZero() && a.DueAt.IsZero() && !time.Now().Before(a.Deadline))) {
 		b.mu.Unlock()
 		return acceptResult{}, nil
 	}

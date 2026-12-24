@@ -608,7 +608,8 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		return false
 	}
 	defer s.tasks.turns.judging.Add("", -1) // drain waits through rollback/ack of the reservation begun before Stop
-	entries, kept, rollback, err := s.reserveSupervision(ctx, entries, kept, now)
+	dir := supervisequeue.NewDirectionReserveTarget[superviseSignal](to)
+	entries, kept, rollback, err := s.reserveSupervision(ctx, entries, kept, now, &dir)
 	if err != nil {
 		s.tasks.turns.judging.LogErr(err, s.logf, "supervise: deduplication unavailable; retrying: %v")
 		s.releaseFailedStartBatches(ctx, kept)
@@ -652,7 +653,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	defer func() {
 		if !accepted {
 			rollback()
-			s.releaseFailedStartBatches(ctx, kept)
+			s.releaseFailedStartBatches(ctx, dir.RetryOr(kept))
 			return
 		}
 		if background {
@@ -680,7 +681,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		s.finishFailedStartBatches(ctx, to, kept, settled, now)
 		s.noteDigestRoutineTodos(to, delivered, now, digestPolicy)
 	}()
-	if !s.supervisePendingDurably(kept) {
+	if !s.supervisePendingDurably(dir.RetryOr(kept)) {
 		// A daily parked summary is derived from the durable parking ledger, so reconstruction can present its next day
 		// before that replacement reached the outbox. Persist it before sending, without letting an older summary replace
 		// a newer pending one. The second check below still blocks the send if any outbox write failed (#5732).
@@ -702,10 +703,10 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 			r.mu.Unlock()
 		}
 	}
-	if !s.supervisePendingDurably(kept) {
+	if !s.supervisePendingDurably(dir.RetryOr(kept)) {
 		// The initial outbox write failed or the exact stretch was replaced before this delivery. Restore the in-memory
 		// retry and let restoreDigest retry persistence first; neither a direct send nor queue admission may be acknowledged.
-		s.restoreDigest(kept, now, prev)
+		s.restoreDigest(dir.RetryOr(kept), now, prev)
 		return false
 	}
 	s.attachDriftChecks(ctx, here, to, entries, kept)
@@ -775,13 +776,13 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	msg.Interject = msg.Interject && !relaypriority.SuppressInterject(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(to, now), msg.Interject, msg.Owner)
 	blocked := s.directRelayBlocked(ctx, toMachine, c, ok, to, msg)
 	if blocked && slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
-		if s.restoreDeferred(kept, now, prev, supervisequeue.InTurn(c, ok, to)) {
+		if s.restoreDeferred(dir.RetryOr(kept), now, prev, supervisequeue.InTurn(c, ok, to)) {
 			s.logf("supervise: %d signal(s) put back until conversation %s can take them", len(entries), short(to))
 		}
 		return false
 	}
 	if managed || blocked || result {
-		if !s.queueDigest(to, msg, kept, now, prev) {
+		if !s.queueDigest(to, msg, kept, now, prev, dir.RetryOr(kept)) {
 			return false
 		}
 		logSent()
@@ -813,7 +814,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 				func(g superviseSignal) bool { return g.Kind == sigDecisionReply },
 				func(g *superviseSignal) { g.InterruptAttempted = true })
 		}
-		if s.queueDigest(to, msg, kept, now, prev) {
+		if s.queueDigest(to, msg, kept, now, prev, dir.RetryOr(kept)) {
 			logSent()
 			accepted = true
 			s.publish(ctx)
@@ -895,14 +896,23 @@ func supervisionSignalNeedsRevalidation(g superviseSignal) bool {
 // queued (false): the signals wait again, no longer marked told (a newer one of the same task and kind keeps its
 // place), the message still queued for it (supervise.queued) stays as it was, the last message is prev again (nothing went
 // out), and the digest is tried again in the urgent gap, or later when the gap after prev has not passed yet.
-func (s *Service) queueDigest(to string, msg relayMsg, kept []superviseSignal, at, prev time.Time) bool {
+func (s *Service) queueDigest(to string, msg relayMsg, kept []superviseSignal, at, prev time.Time, retrySignals ...[]superviseSignal) bool {
+	restore := supervisequeue.FirstOrFallback(retrySignals, kept)
 	tried := !msg.TriedAt.IsZero() || !msg.DoubtedAt.IsZero()
 	if !tried && msg.TodoDeliveryID == "" && slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
 		// Rendered relays cannot recheck PR facts, a source acknowledgment or a decision round. Keep untried signals
 		// pending so the next dispatch revalidates them; deliverDigest releases the unaccepted dedup reservation.
 		// Once tryDirectRelay has attempted the send, retain the exact rendered payload, OnceID, and attempt state in
 		// the durable queue so reconciliation settles or retries under the same delivery identity (#12567).
-		s.restoreDeferred(kept, at, prev, "")
+		if msg.LookAfter.After(at) {
+			restore = slices.Clone(restore)
+			for i := range restore {
+				if restore[i].NotBefore.Before(msg.LookAfter) {
+					restore[i].NotBefore = msg.LookAfter
+				}
+			}
+		}
+		s.restoreDeferred(restore, at, prev, "")
 		return false
 	}
 	wasInterject := msg.Interject
@@ -922,14 +932,14 @@ func (s *Service) queueDigest(to string, msg relayMsg, kept []superviseSignal, a
 		return false // switched off since the digest was gathered: nothing waits, and nothing is retried
 	}
 	retry := s.superviseTimings().urgent
-	s.logf("supervise: the relay queue can't be read; %d signal(s) wait, trying again in %s", len(kept), retry)
+	s.logf("supervise: the relay queue can't be read; %d signal(s) wait, trying again in %s", len(restore), retry)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.init()
 	if b.last.Equal(at) { // no later message went out meanwhile
 		b.last = prev
 	}
-	for _, g := range kept {
+	for _, g := range restore {
 		id := g.id()
 		if b.sent[id] != g.Key {
 			continue // a newer one of its kind went out meanwhile
@@ -949,7 +959,7 @@ func (s *Service) queueDigest(to string, msg relayMsg, kept []superviseSignal, a
 		}
 	}
 	s.updateSupervisePending(func(pending map[string]superviseSignal) {
-		for _, g := range kept {
+		for _, g := range restore {
 			if cur, ok := b.pending[g.id()]; ok {
 				pending[g.id()] = cur
 			}
@@ -1375,7 +1385,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		}
 	case sigDecisionReply:
 		a, ok := s.askCopy(t.ID)
-		if !ok || a.AgentReply == nil || !triedQueued && !a.AgentReply.ToldAt.IsZero() || agentDecisionReplyKey(a) != g.Key || acceptAskStale(&a, t) {
+		if !ok || a.AgentReply == nil || !triedQueued && !g.queuedCopy && !a.AgentReply.ToldAt.IsZero() || agentDecisionReplyKey(a) != g.Key || acceptAskStale(&a, t) {
 			return prompts.SuperviseEntry{}, false, false
 		}
 		if a.AgentReply.Handled {
@@ -1441,8 +1451,15 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			return prompts.SuperviseEntry{}, false, false // decided meanwhile
 		}
 	case sigEscalated:
-		if st != reviewNeedsUser && len(g.Cards) == 0 { // a leader's escalated cards are told as they were
-			return prompts.SuperviseEntry{}, false, false // decided meanwhile
+		// Older managers queued owner-facing cards as informational escalations.
+		if len(g.Cards) != 0 || st != reviewNeedsUser || ownerDecisionReturned(v) {
+			return prompts.SuperviseEntry{}, false, false
+		}
+		a, readable, found := s.askCopyReadable(t.ID)
+		pending := found && decisionOpen(&a, t) && a.AgentReply == nil && a.RecheckAt.IsZero()
+		decision := supervisequeue.NewDecision(a.AskedAt, pending, a.MessageID, a.ForBriefing)
+		if !readable || !decision.NeedsMain(g.DecisionAskedAt, g.At, g.Held) {
+			return prompts.SuperviseEntry{}, false, !readable
 		}
 	case sigOverdue:
 		if b, ok := s.briefOfTodo(t.ID); !ok || b.Overdue == nil || st == reviewNeedsUser || st == reviewParked {
@@ -1450,7 +1467,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		}
 	case sigEstimateDue:
 		b, ok := s.briefOfTodo(t.ID)
-		if !ok || !s.estimateDueCurrent(t, b, g.Key) {
+		if !ok || !s.estimateDueCurrent(t, b, g.Key, g.queuedCopy) {
 			return prompts.SuperviseEntry{}, false, false // completed, reviewed, re-scoped or already told meanwhile
 		}
 		estimateBrief = &b
@@ -1613,7 +1630,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			if needsUserWakeEligible(t) && !s.agentSupervised(t) && g.Inbox.ToAgent != "unhandled" {
 				// Task entered reviewNeedsUser while this inbox signal waited: deliver it as non-destructive external info
 				// alongside the pending needs_user summary rather than silently dropping it (#13112).
-				source, summary := formatInboxExternalInfo(*g.Inbox)
+				source, summary := prompts.FormatInboxExternalInfo(*g.Inbox)
 				e := prompts.SuperviseEntry{
 					ID:           t.ID,
 					Title:        t.Title,
@@ -1701,7 +1718,6 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	s.briefEntry(ctx, t.ID, &e) // what was asked, in the owner's words (task_brief_digest.go)
 	if g.Kind == sigEscalated {
 		e.Recommend = g.Ask // the leader's recommendation (escalate)
-		e.Asks = g.Cards
 		e.Held, e.HeldTimeout = g.Held, g.HeldTimeout
 		e.Background = !s.supervisionRoleOf(ctx, v.Supervisor).IsLeader() && !s.sideSupervisor(ctx, v.Supervisor) // only the background supervisor escalates a task neither a leader nor a side conversation supervises
 	}
@@ -1886,7 +1902,8 @@ func (s *Service) originDisplayName(ctx context.Context, cfg Settings, id string
 		return ""
 	}
 	machine := s.directionMachine(ctx, cfg, id)
-	if c, ok := s.session(ctx, machine, id); ok {
+	c, ok := s.session(ctx, machine, id)
+	if ok {
 		if title := strings.TrimSpace(c.Title); title != "" {
 			return title
 		}
@@ -1901,7 +1918,7 @@ func (s *Service) originDisplayName(ctx context.Context, cfg Settings, id string
 			return title
 		}
 	}
-	if c, ok := s.session(ctx, machine, id); ok {
+	if ok {
 		if name := strings.TrimSpace(conversationName(c, cfg.Main)); name != "" {
 			return name
 		}
@@ -1927,69 +1944,11 @@ func (s *Service) setEntryTaskContext(ctx context.Context, t Todo, web string, e
 
 // ---- the main conversation's pushes ----
 
-// shouldHoldSupervisionPushes reports whether a supervision or internal card-review relay to conversation to should
-// hold the turn's finish push. Internal routed card reviews always hold pushes so the turn stays silent unless the
-// reviewer explicitly escalates or notifies the owner. Main chat, direction leads, and the background supervisor always
-// hold supervision pushes; a side conversation holds info-level and routine monitoring rounds, and lets user-level
-// supervision rounds push the owner.
+// shouldHoldSupervisionPushes reports whether a supervision or internal card-review relay holds the turn's finish push.
+// All supervision rounds across main, direction leads, space supervisors, background supervisor, and ordinary
+// conversations stay quietly folded unless the supervisor raises a decision card, failure, or notify_user.
 func (s *Service) shouldHoldSupervisionPushes(ctx context.Context, to string, msg relayMsg) bool {
-	if msg.standalonePermission() {
-		return true
-	}
-	if msg.Tool != superviseTool {
-		return false
-	}
-	if !s.sideSupervisor(ctx, to) {
-		return true
-	}
-	signals, ok := decodeDigestSignals(msg.Signals)
-	if !ok || len(signals) == 0 {
-		return true
-	}
-	return !slices.ContainsFunc(signals, func(g superviseSignal) bool { return g.userLevel() })
-}
-
-// noteSideSupervisionPush records the task and conversation links to attach when a side conversation's user-level
-// supervision round finishes and pushes the owner.
-func (s *Service) noteSideSupervisionPush(ctx context.Context, to string, msg relayMsg) error {
-	if err := s.discardSupervisionHold(ctx, to); err != nil {
-		return err
-	}
-	cfg := s.settings(ctx)
-	web := s.webBase(ctx)
-	var links []string
-	seen := map[string]bool{}
-	add := func(u string) {
-		if u != "" && !seen[u] {
-			seen[u] = true
-			links = append(links, u)
-		}
-	}
-	if signals, ok := decodeDigestSignals(msg.Signals); ok {
-		for _, g := range signals {
-			if g.userLevel() && g.Todo != "" {
-				add(todoLink(web, g.Todo))
-			}
-		}
-	}
-	add(sessionLink(web, s.directionMachine(ctx, cfg, to), to, true))
-	b := &s.supervise
-	b.mu.Lock()
-	b.init()
-	b.sideLinks[to] = links
-	b.mu.Unlock()
-	return nil
-}
-
-// consumeSideSupervisionLinks returns and clears any pending task/conversation links recorded for conversation id's
-// user-level supervision push.
-func (s *Service) consumeSideSupervisionLinks(id string) []string {
-	b := &s.supervise
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	links := b.sideLinks[id]
-	delete(b.sideLinks, id)
-	return links
+	return msg.standalonePermission() || msg.Tool == superviseTool
 }
 
 // holdPushesParam marks an assistant.send whose supervision turn holds the conversation's pushes (holdPushes).

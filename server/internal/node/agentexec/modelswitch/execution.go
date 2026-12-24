@@ -82,10 +82,22 @@ type execution struct {
 	// conversation without a card keeps every fingerprint it had; a change alone never refuses a send.
 	StyleInstructions string `json:",omitempty"`
 	StyleResolved     bool   `json:"-"`
+	// SystemPrompt is the manager-attested optional custom system prompt for an explicit router session
+	// (system_prompt), joined after supervision and style into the single appended system layer. Omitted when empty
+	// so non-router execution fingerprints stay byte-identical.
+	SystemPrompt         string `json:",omitempty"`
+	SystemPromptResolved bool   `json:"-"`
+	// SessionProfile is the manager-attested session profile (empty default or "router"). Included in the execution
+	// fingerprint when non-empty so router and non-router processes never share keys or warm spares.
+	SessionProfile assistantwire.SessionProfile `json:",omitempty"`
 	// Origin is the conversation's manager-recorded source. It is authorization metadata, not a model choice, but its
 	// Inbox/ordinary class changes Claude's built-in tool list. The fingerprint uses that class so a real policy change
 	// gets a new process while ordinary aliases (for example user and empty) do not restart an identical tool policy.
 	Origin string `json:",omitempty"`
+	// Visitor marks a private-DM visitor's full session or spawned Agent as vouched by the hub. It enters the execution
+	// fingerprint and process key so visitor and owner processes never share keys; omitted when false so owner
+	// fingerprints are byte-identical to main.
+	Visitor bool `json:",omitempty"`
 	// OriginKnown distinguishes a manager's explicit ordinary (empty-origin) decision from a pre-upgrade record whose
 	// origin is unknown. It is likewise authorization metadata and never changes the execution fingerprint.
 	OriginKnown             bool `json:"-"`

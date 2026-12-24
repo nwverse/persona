@@ -13,8 +13,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -32,7 +33,8 @@ type runtimeRegistry struct {
 	// Only a node-directed start can bind protected command input to a session.
 	inputBindings map[string]*runtimeInputBinding
 	// owner: session id -> the runtime listing it (the newest connection wins when two list the same id).
-	owner map[string]*runtimeConn
+	owner     map[string]*runtimeConn
+	processes nodekit.SessionProcesses // where each listed session runs, recorded before the list is seen
 	// watching: sessions the hub watches -> the last seq pushed for each, so a runtime that reconnects is asked to
 	// watch them again from where the phone is.
 	watching    map[string]int
@@ -216,7 +218,7 @@ func (b *runtimeRegistry) withShell(runtime, shell []proto.Launcher) []proto.Lau
 			cp := l
 			agyRuntime = &cp
 		}
-		if i, exists := names[l.Name]; exists && !shell[i].RuntimeFallback && !pathWrapperOf(shell[i], l) {
+		if i, exists := names[l.Name]; exists && !shell[i].RuntimeFallback && !runtimereg.PathWrapperOf(shell[i], l) {
 			b.mu.Lock()
 			b.warnOnce("shell launcher "+l.Name, "runtime %s: launcher %q has the name of a launcher in the login shell, which a start in a terminal host "+
 				"runs instead; a start whose host is %s runs its own", l.Source, l.Name, l.Source)
@@ -240,15 +242,6 @@ func (b *runtimeRegistry) withShell(runtime, shell []proto.Launcher) []proto.Lau
 		}
 	}
 	return out
-}
-
-// pathWrapperOf: shell is a wrapper script found on PATH (pathlaunchers.go) for the same agent as the runtime's launcher
-// of that name. The runtime was told that name (a companion's --launcher), while the script was only discovered: the
-// hub lists a discovered launcher only once it is allowed in Settings, so letting the script keep the name would
-// leave neither in the list, and a conversation on the runtime's launcher could no longer send (#25149). The
-// script still runs from a terminal as before.
-func pathWrapperOf(shell, runtime proto.Launcher) bool {
-	return runtimereg.PathWrapperOf(shell, runtime)
 }
 
 // shellLauncherNames are explicit shell launchers, excluding discovered CLI fallbacks that connected runtimes may
@@ -283,7 +276,7 @@ func (b *runtimeRegistry) registerHello(h *runtimeConn, hello runtimeHello, rese
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	h.mu.Lock()
-	daemon := h.daemon
+	daemon, proc := h.daemon, h.proc
 	h.mu.Unlock()
 	switch {
 	case daemon != "" && hello.Runtime != daemon:
@@ -307,11 +300,12 @@ func (b *runtimeRegistry) registerHello(h *runtimeConn, hello runtimeHello, rese
 		same := o.ready && o.hello.Runtime == hello.Runtime
 		instance := o.hello.Instance
 		oDir := strings.TrimSpace(o.hello.DataDir)
-		onSocket := o.daemon == ""
+		onSocket, was, agent := o.daemon == "", o.proc, o.hello.Agent
 		o.mu.Unlock()
 		if !same {
 			continue
 		}
+		proc = proc.InPlaceOf(was, agent, hello.Runtime)
 		if daemon != "" && onSocket {
 			return nil, nil, &rpc.Error{Code: "runtime_conflict",
 				Message: fmt.Sprintf("runtime id %q is in use by a runtime on this machine's socket", hello.Runtime)}
@@ -406,7 +400,7 @@ func (b *runtimeRegistry) registerHello(h *runtimeConn, hello runtimeHello, rese
 	}
 	b.drainConnWorkersLocked(h)
 	h.mu.Lock()
-	h.hello, h.ready = hello, true
+	h.hello, h.ready, h.proc = hello, true, proc
 	h.mu.Unlock()
 	if isAgyDesktopRuntimeHello(hello) {
 		for sid := range b.unclaimed {
@@ -453,14 +447,6 @@ func (b *runtimeRegistry) unownedSessions(sessions []string) []string {
 		}
 	}
 	return out
-}
-
-// startedHere: a row of a session the runtime has, not one it lists only while it is starting it or after that start
-// failed (#8130). Only the former is remembered as the runtime's (remember): a Claude session whose takeover failed is
-// this machine's own again once its row leaves the list, so its next message takes it over again and its pages are
-// its transcript's, rather than everything going on to a runtime that has no such session.
-func startedHere(s proto.Session) bool {
-	return runtimereg.StartedHere(s)
 }
 
 // markRemoteLocked latches id (or its parent for a subagent) as having belonged to a remote assistant runtime.
@@ -615,11 +601,6 @@ func (b *runtimeRegistry) owns(h *runtimeConn, id string) bool {
 	return got != nil && got == h
 }
 
-// isLiveRuntimeSessionRow reports whether a runtime session row represents an active, non-archived conversation.
-func isLiveRuntimeSessionRow(s proto.Session) bool {
-	return runtimereg.LiveSessionRow(s)
-}
-
 // ownsLive reports whether h currently owns id as an active live session in b.owner (not archived, deleted,
 // offline, or closed). Unlike owns, it never falls back to historical b.known records.
 func (b *runtimeRegistry) ownsLive(h *runtimeConn, id string) bool {
@@ -647,7 +628,7 @@ func (b *runtimeRegistry) ownsLive(h *runtimeConn, id string) bool {
 		return false
 	}
 	row, ok := h.rowLocked(id)
-	return ok && isLiveRuntimeSessionRow(row)
+	return ok && runtimereg.LiveSessionRow(row)
 }
 
 // isRemoteSession reports whether id (or any listing/claimed metadata for it) has been associated with a remote
@@ -1015,6 +996,41 @@ func (b *runtimeRegistry) sessionForPID(h *runtimeConn, pid int) string {
 	return sid
 }
 
+// recordProcessesLocked records where h's sessions run, before its list is seen. Callers hold b.mu.
+func (b *runtimeRegistry) recordProcessesLocked(h *runtimeConn, rows []proto.Session) {
+	h.mu.Lock()
+	pid, proc, own := h.pid, h.proc, nodekit.OwnPi(h.hello.Agent, h.hello.Runtime)
+	h.mu.Unlock()
+	b.processes.List(proc, own, func(add func([]proto.Session)) {
+		if h.mu.Lock(); !h.guestIsolationLocked() { // else each of its sessions has a process of its own, which it attests
+			add(rows)
+		}
+		h.mu.Unlock()
+		for _, o := range b.conns {
+			if o.mu.Lock(); o != h && !o.superseded && o.pid == pid {
+				add(o.sessions)
+			}
+			o.mu.Unlock()
+		}
+	})
+}
+
+// runsIn is the process session id runs in, as nodekit.SessionProcesses.Where says; kept is what its record says.
+func (b *runtimeRegistry) runsIn(id, kept string) string {
+	if b == nil {
+		return ""
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.processes.Where(id, kept)
+}
+
+func (b *runtimeRegistry) pidOf(runtime string) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return runtimeConnPID(b.byRuntime(runtime))
+}
+
 // localIn is the connected local (non-daemon) runtime whose process (or verified sibling host PID
 // or per-session worker PID) is a strict ancestor of pids[0], along with its index in pids,
 // or (nil, -1) when none is.
@@ -1167,7 +1183,7 @@ func (b *runtimeRegistry) uniqueLiveSessionWithSuffix(h *runtimeConn, suffix str
 			continue
 		}
 		row, ok := h.rowLocked(id)
-		if !ok || !isLiveRuntimeSessionRow(row) {
+		if !ok || !runtimereg.LiveSessionRow(row) {
 			continue
 		}
 		if found != "" && found != id {
@@ -1378,10 +1394,6 @@ func (b *runtimeRegistry) originQueueTTLLocked() time.Duration {
 	return runtimereg.DefaultOriginQueuedTTL
 }
 
-func (b *runtimeRegistry) pruneExpiredOriginStartsLocked(now time.Time) {
-	runtimereg.PruneExpired(b.originStarts, now)
-}
-
 func (b *runtimeRegistry) pruneIdleOriginEpochsLocked() {
 	if len(b.originEpoch) <= runtimereg.MaxOriginEpochs {
 		return
@@ -1570,10 +1582,6 @@ func (b *runtimeRegistry) attestedSessionOf(rec *pendingOriginStart) (string, bo
 // canonicalGuestTools is the node-local spelling of the runtimereg normalizer.
 func canonicalGuestTools(tools []string) []string {
 	return runtimereg.CanonicalTools(tools)
-}
-
-func (b *runtimeRegistry) pruneExpiredGuestStartsLocked(now time.Time) {
-	runtimereg.PruneExpired(b.guestStarts, now)
 }
 
 func (b *runtimeRegistry) revokeGuestStartsForSessionLocked(h *runtimeConn, sessionID string) {
@@ -2375,8 +2383,10 @@ func (b *runtimeRegistry) takeSessionList(h *runtimeConn, list []proto.Session, 
 	if b.conns[h.serial] != h || h.superseded {
 		return nil, nil
 	}
+	b.recordProcessesLocked(h, list)
 	h.mu.Lock()
 	h.sessions = list
+	h.sessionsGen.Add(1)
 	if !h.sessionsListed {
 		b.initialListGen++
 		b.lastFirstListed = cmp.Or(h.hello.Name, h.hello.Runtime)
@@ -2433,7 +2443,7 @@ func (b *runtimeRegistry) takeSessionList(h *runtimeConn, list []proto.Session, 
 		if b.owner[s.SessionID] != h {
 			continue // another runtime has it running (recomputeOwners)
 		}
-		if startedHere(s) {
+		if runtimereg.StartedHere(s) {
 			b.remember(h, s.SessionID, now)
 		}
 		if compact := b.compactions[s.SessionID]; compact != nil {
@@ -3063,6 +3073,9 @@ func (b *runtimeRegistry) markClosedAtGen(h *runtimeConn, id string, expectGen u
 		}
 		h.closed[id] = true
 		h.closeGen[id]++
+		if c := b.compactions[id]; c != nil && c.runtime == h && c.generation != "" {
+			c.settle("the session closed during compaction")
+		}
 		return true
 	})
 }
@@ -3072,7 +3085,7 @@ func (b *runtimeRegistry) setSessionManualTitleAtGen(h *runtimeConn, id string, 
 		return false
 	}
 	return b.mutateConnAtGen(h, expectGen, checkGen, false, func() bool {
-		h.setSessionManualTitleLocked(id, title)
+		h.sessions = runtimeextras.SetRowManualTitle(h.sessions, id, title)
 		return true
 	})
 }
@@ -3154,25 +3167,21 @@ func (b *runtimeRegistry) clearCloseStateAtGen(h *runtimeConn, id string, expect
 	})
 }
 
-// setSessionManualTitle updates h's cached row title after session.rename succeeds so list reads reflect it immediately
-// without waiting for the runtime's next asynchronous runtime.sessions push.
+// setSessionManualTitle updates h's cached row title immediately after session.rename succeeds.
 func (h *runtimeConn) setSessionManualTitle(id, title string) {
 	if h == nil || id == "" || title == "" {
 		return
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.setSessionManualTitleLocked(id, title)
+	h.sessions = runtimeextras.SetRowManualTitle(h.sessions, id, title)
+	h.mu.Unlock()
 }
 
-func (h *runtimeConn) setSessionManualTitleLocked(id, title string) {
-	for i := range h.sessions {
-		if h.sessions[i].SessionID == id {
-			next := slices.Clone(h.sessions)
-			next[i].Title, next[i].TitleManual, next[i].TitleSource = title, true, proto.TitleSourceManual
-			h.sessions = next
-			return
-		}
+func (h *runtimeConn) clearSessionQueueIfUnchanged(id string, gen uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.sessionsGen.Load() == gen {
+		h.sessions, _ = runtimeextras.ClearRowQueue(h.sessions, id)
 	}
 }
 
@@ -3617,7 +3626,7 @@ func (b *runtimeRegistry) ownsLiveAtGen(h *runtimeConn, id string, expectGen uin
 	row, ok := h.rowLocked(id)
 	closed := h.closed[id]
 	h.mu.Unlock()
-	return ok && !closed && isLiveRuntimeSessionRow(row) && (!isDesktop || b.owner[id] == h)
+	return ok && !closed && runtimereg.LiveSessionRow(row) && (!isDesktop || b.owner[id] == h)
 }
 
 func (b *runtimeRegistry) checkDispatch(h *runtimeConn, id string, isDesktop bool, expectGen uint64, checkGen, leased bool) (uint64, error) {

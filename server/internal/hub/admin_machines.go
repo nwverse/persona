@@ -18,8 +18,9 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// Machines admin page + hub.json machine-entry helpers moved to hub/httpauth/admin_handlers_machines.go. The root
-// keeps the exact route literals here and the lowercase helpers the other root call sites/tests use.
+// Machines admin page + hub.json machine-entry helpers live in hub/httpauth/admin_handlers_machines.go; route
+// registration is httpauth.Admin.RegisterMachineRoutes. The root keeps the lowercase helpers its other call sites
+// and white-box tests use.
 
 var adminMachineID = httpauth.AdminMachineID
 
@@ -38,30 +39,9 @@ func setMachineField(o *jsonObject, id, key string, v any) error {
 
 func (h *Hub) adminMachines() []adminMachine { return h.adminCore().Machines() }
 
-func (h *Hub) adminMachineRoutes(mux *http.ServeMux) {
-	a := h.adminCore()
-	mux.HandleFunc("GET /api/v1/admin/machines", a.HandleMachines)
-	mux.HandleFunc("POST /api/v1/admin/machines/ssh/test", a.HandleMachinesSSHTest)
-	mux.HandleFunc("POST /api/v1/admin/machines", a.HandleCreateMachine)
-	mux.HandleFunc("PUT /api/v1/admin/machines/{id}", a.HandleRenameMachine)
-	mux.HandleFunc("DELETE /api/v1/admin/machines/{id}", a.HandleDeleteMachine)
-	mux.HandleFunc("POST /api/v1/admin/machines/{id}/connector", a.HandleMachineConnector)
-	mux.HandleFunc("POST /api/v1/admin/machines/{id}/reconnect", a.HandleMachineReconnect)
-	mux.HandleFunc("POST /api/v1/admin/machines/{id}/link-pair", a.HandleMachineLinkPair)
-	mux.HandleFunc("POST /api/v1/admin/machines/{id}/revoke", func(w http.ResponseWriter, r *http.Request) {
-		httpauth.ServeMachineRevoke(w, r, h.machineRevokeDeps(), "admin", "admin")
-	})
-	mux.HandleFunc("POST /api/v1/admin/machines/{id}/unrevoke", func(w http.ResponseWriter, r *http.Request) {
-		httpauth.ServeMachineUnrevoke(w, r, h.machineRevokeDeps(), "admin", "admin")
-	})
-	mux.HandleFunc("GET /api/v1/admin/machines/revoked", func(w http.ResponseWriter, r *http.Request) {
-		httpauth.ServeMachineRevokedList(w, r, h.machineRevokeDeps())
-	})
-}
-
-// Devices page + owner-sharing projection moved to hub/httpauth/admin_handlers_devices.go. The root keeps the exact
-// route literals, the store-adapter accessors owner_subjects.go uses, qrRows for pairing.go and the memberRefuses
-// method the other admin route files call.
+// Devices page + owner-sharing projection live in hub/httpauth/admin_handlers_devices.go; route registration is
+// httpauth.Admin.RegisterDeviceRoutes. The root keeps the store-adapter accessors owner_subjects.go uses, qrRows for
+// pairing.go and the memberRefuses method the other admin route files call.
 
 type ownerBindingsStore = httpauth.OwnerBindingStore
 type ownerAutoEnrollmentsStore = httpauth.OwnerAutoStore
@@ -94,49 +74,8 @@ func (h *Hub) memberRefuses(w http.ResponseWriter) bool {
 	return h.adminCore().MemberRefuses(w)
 }
 
-func (h *Hub) adminDeviceRoutes(mux *http.ServeMux) {
-	a := h.adminCore()
-	mux.HandleFunc("GET /api/v1/admin/devices", a.HandleDevices)
-	mux.HandleFunc("DELETE /api/v1/admin/devices/{id}", a.HandleDeleteDevice)
-	mux.HandleFunc("POST /api/v1/admin/devices/pair", a.HandlePairDevice)
-}
-
-type adminManagerView struct {
-	ID       string     `json:"id"`
-	Name     string     `json:"name"`
-	Online   bool       `json:"online"`
-	Default  bool       `json:"default,omitempty"`
-	Builtin  bool       `json:"builtin,omitempty"`
-	Host     string     `json:"host,omitempty"`
-	Version  string     `json:"version,omitempty"`
-	LastSeen *time.Time `json:"last_seen,omitempty"`
-}
-
-type adminManagersView struct {
-	Managers []adminManagerView `json:"managers"`
-	Default  string             `json:"default"`
-}
-
-func (h *Hub) getAdminManagers(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	def := h.defaultOwner(ctx)
-	list, err := h.adminManagerList(ctx, def)
-	if writeClientClosedRequest(w, r) {
-		return
-	}
-	if err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	managers := make([]adminManagerView, len(list))
-	for i, m := range list {
-		managers[i] = adminManagerView{
-			ID: m.ID, Name: m.Name, Online: m.Online, Default: m.ID == def, Builtin: m.Builtin,
-			Host: m.Host, Version: m.Version, LastSeen: m.LastSeen,
-		}
-	}
-	writeJSON(w, adminManagersView{Managers: managers, Default: def})
-}
+// The GET /api/v1/admin/managers response record and handler live in hub/httpauth/admin_hub_routes.go; the roster
+// core below is what the hub still owns.
 
 func (h *Hub) adminManagerList(ctx context.Context, def string) ([]managerInfo, error) {
 	if h.managerStore() != nil {

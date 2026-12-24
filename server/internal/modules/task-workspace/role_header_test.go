@@ -115,13 +115,15 @@ func (p *spyWordsPort) CorrectOwnerUtterance(context.Context, modapi.OwnerUttera
 
 type customHost struct {
 	modapi.Host
-	mux      *http.ServeMux
-	tasks    modapi.TaskPort
-	todos    modapi.TodoPort
-	words    modapi.OwnerUtterancePort
-	jobs     map[string]func(context.Context) error
-	settings []modapi.Setting
-	tools    []modapi.MCPTool
+	mux       *http.ServeMux
+	tasks     modapi.TaskPort
+	todos     modapi.TodoPort
+	words     modapi.OwnerUtterancePort
+	jobs      map[string]func(context.Context) error
+	settings  []modapi.Setting
+	tools     []modapi.MCPTool
+	records   modapi.RecordsPort
+	schedules modapi.SchedulePort
 }
 
 func (h *customHost) AddSetting(s modapi.Setting) error {
@@ -148,6 +150,8 @@ func (h *customHost) AddHubRoute(pattern string, handler http.HandlerFunc) error
 	h.mux.HandleFunc(pattern, handler)
 	return nil
 }
+func (h *customHost) Records() modapi.RecordsPort    { return h.records }
+func (h *customHost) Schedules() modapi.SchedulePort { return h.schedules }
 
 func TestRoleHeaderRejectsMultiValueAndMalformedHeaders(t *testing.T) {
 	var calls atomic.Int64
@@ -169,13 +173,13 @@ func TestRoleHeaderRejectsMultiValueAndMalformedHeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	patterns := (Module{}).Info().HubRoutes
-	if len(patterns) != 30 {
-		t.Fatalf("manifest declares %d hub routes, want 30", len(patterns))
+	if len(patterns) != 42 {
+		t.Fatalf("manifest declares %d hub routes, want 42", len(patterns))
 	}
 
 	send := func(pattern string, setHeader func(http.Header)) *httptest.ResponseRecorder {
 		method, path, _ := strings.Cut(pattern, " ")
-		path = strings.NewReplacer("{id}", "example", "{task_id}", "example").Replace(path)
+		path = strings.NewReplacer("{id}", "example", "{task_id}", "example", "{proposal_id}", "proposal-1", "{cycle_id}", "cycle-1").Replace(path)
 		req := httptest.NewRequest(method, path, strings.NewReader(`{}`))
 		if setHeader != nil {
 			setHeader(req.Header)
@@ -344,8 +348,8 @@ func TestNilPortsGuardBoardHistoryAndProgressRegistration(t *testing.T) {
 		if err := (Module{}).Register(h); err != nil {
 			t.Fatalf("Register: %v", err)
 		}
-		if len(h.jobs) != 0 || len(h.tools) != 0 {
-			t.Fatalf("without ports: jobs=%d tools=%d, want 0 and 0", len(h.jobs), len(h.tools))
+		if len(h.jobs) != 0 || len(h.tools) != 8 {
+			t.Fatalf("without ports: jobs=%d tools=%d, want 0 and 8 OKR tools", len(h.jobs), len(h.tools))
 		}
 		for _, path := range []string{
 			modapi.TaskWorkspacePath + "/board",

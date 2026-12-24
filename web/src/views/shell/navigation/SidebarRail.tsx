@@ -9,8 +9,11 @@ import { useTagGroupFolds } from "../../../lib/use-tag-group-folds";
 import { useGroupPreview } from "../../../lib/conversation-groups";
 import { useRecentCount } from "../../../lib/sidebar-recent";
 import { useSidebarDerivedNav } from "../../../lib/labs";
+import { isExtensionPageGroupId, useAgentsSidebar } from "../../../lib/looks";
 import { useShownManager } from "../../../lib/manager-choice";
-import { personaChatOrder } from "../../sidebar-persona-order";
+import { storedValue } from "../../../lib/compatibility";
+import { useTaskChatFallback } from "../../../lib/task-chat-origins";
+import { personaChatOrder, SIDEBAR_PRIMARY_TAB_KEY, visibleChatIds } from "../../sidebar-persona-order";
 import { activityOf } from "../../../lib/format";
 import { href, type Route } from "../../../lib/router";
 import { pickMainChat } from "../../../lib/handoff";
@@ -31,8 +34,9 @@ import type { UIColor } from "../../../lib/extension-ui-v6";
 import { ShellLive } from "../../../core/ShellSlots";
 import { usePublicUIPlacements } from "../../../lib/ui-placements-client";
 import { NAV_SEARCH_CHATS, NAV_SIDEBAR_AGENTS_ADD, projectSidebarAgents, projectSidebarConversations, projectSidebarHeader } from "../../sidebar-placements";
-
-export const SIDEBAR_CONTROL = "touch-hit relative z-10 flex shrink-0 items-center justify-center rounded-control text-ink-3 transition-[background-color,color,transform] duration-150 hover:bg-hover hover:text-ink active:scale-[0.94]";
+import { countUse, withUse } from "../../../lib/ui-placement-activation";
+import { SIDEBAR_CONTROL } from "../../SidebarAtoms";
+export { SIDEBAR_CONTROL };
 
 /** The button that folds the sidebar to the rail and opens it again (⌘⌥B by default; the hint follows a rebinding). */
 export function CollapseButton({ collapsed, chord, size = "md", onToggle }: { collapsed: boolean; chord?: string; size?: "sm" | "md"; onToggle?: (keepFocus: boolean) => void }) {
@@ -85,11 +89,18 @@ const RAIL_ITEM = `touch-hit relative flex size-9 shrink-0 items-center justify-
  * the way back is on screen, so the fold can be kept across reloads (lib/layout.ts). The Agents' list and the
  * conversations are what fold away; ⌘K finds any of them.
  */
-export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false, onPeek }: { route: Route; onSearch: () => void; onNewAgent: () => void; hideCollapse?: boolean; /** A mouse or a pen came onto it (true) or left it (false): it may unfold over the page (SidebarPeek). */ onPeek?: (on: boolean) => void }) {
-  const { phase, online, total, main, more: allMore, sections } = useNavPages();
+export function SidebarRail({ route, onSearch: rawOnSearch, onNewAgent: rawOnNewAgent, hideCollapse = false, onPeek }: { route: Route; onSearch: () => void; onNewAgent: () => void; hideCollapse?: boolean; /** A mouse or a pen came onto it (true) or left it (false): it may unfold over the page (SidebarPeek). */ onPeek?: (on: boolean) => void }) {
+  const onSearch = withUse(NAV_SEARCH_CHATS, rawOnSearch);
+  const onNewAgent = withUse(NAV_SIDEBAR_AGENTS_ADD, rawOnNewAgent);
+  const { phase, online, total, main, more: allMore, sections: allSections } = useNavPages();
+  const agentsSidebar = useAgentsSidebar();
+  const sections = useMemo(
+    () => (agentsSidebar ? allSections.filter((g) => isExtensionPageGroupId(g.id)) : allSections),
+    [agentsSidebar, allSections],
+  );
   // the open sidebar's order, standing up: the assistant, search, the main chat and a new chat, then the pages in the
   // open sidebar's groups, a line between groups (P-D4); a folded group's pages and More wait behind the rail's More
-  const list = arrangePageList(sections, allMore);
+  const list = arrangePageList(sections, agentsSidebar ? [] : allMore);
   const { runs, tucked: more } = railPageRuns(list);
   const assistant = useStore((s) => s.assistant);
   const hasAssistant = Boolean(assistant);
@@ -111,27 +122,24 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false,
   const manager = useShownManager();
   const live = useStore((s) => assistant && s.sessions[assistant.machine_id]);
   const mutes = useStore((s) => s.mutes);
+  const derived = useSidebarDerivedNav();
+  const chats = useMemo(() => sidebarConversations(assistant?.conversations ?? [], live ?? [], manager), [assistant, live, manager]);
+  const taskChats = useTaskChatFallback(chats, assistant?.main, assistant?.background_supervisor);
   const preview = useGroupPreview(assistant);
   const order = useMemo(() => personaChatOrder({
-    assistant, conversations: sidebarConversations(assistant?.conversations ?? [], live ?? [], manager),
+    assistant, conversations: chats, taskChats, derivedKey: derived ? activeKey : undefined,
     preview, mutes, recentCount: convPlacement.recentLimit, sections: convPlacement,
     treeRunningIds: new Set(conversations.filter((c) => c.running).map((c) => c.id)),
     treeNeedsYouIds: new Set(tree?.directions.filter((d) => d.counts.needs_you).map((d) => d.id)),
-  }), [assistant, live, manager, preview, mutes, convPlacement, conversations, tree]);
+  }), [assistant, chats, taskChats, derived, activeKey, preview, mutes, convPlacement, conversations, tree]);
   const { isFolded } = useTagGroupFolds(order.tagGroups, activeKey);
   const [recentFolded] = useFolded("recent-chats", false, { holds: order.plan.recent.some((c) => activeKey === `j:${c.session_id}`) });
-  const derived = useSidebarDerivedNav();
   const directions = convPlacement.showPinnedSection ? order.directions.filter((d) => !order.orthogonal || !d.conversation) : [];
-  // A saved fold only hides rows when the expanded sidebar draws a Recent heading.
-  const hasSubgroups = directions.length || order.displayedPins.length || order.tagGroups.length ||
-    (!derived && order.plan.waiting.length);
-  const visible = new Set([
-    ...directions.map((d) => d.id),
-    ...order.displayedPins.map((c) => c.session_id),
-    ...order.tagGroups.flatMap((g) => isFolded(g.tag) ? [] : g.items.map((c) => c.session_id)),
-    ...order.plan.waiting.map((c) => c.session_id),
-    ...(convPlacement.showRecentSection && !(hasSubgroups && recentFolded) ? order.plan.recent.map((c) => c.session_id) : []),
-  ]);
+  // Expanding the rail restores the saved primary tab and starts the Chats panel on Mine.
+  const tab = derived && agentsPlacement.showSection ? storedValue(SIDEBAR_PRIMARY_TAB_KEY) : null;
+  const visible = tab === "local" || tab === "dispatched" ? new Set<string>()
+    : visibleChatIds(directions, order.displayedPins, order.tagGroups, isFolded, order.plan.waiting,
+      convPlacement.showRecentSection ? order.plan.recent : [], recentFolded);
   const homes = sidebarHomes(tree, conversations, visible, assistant?.background_supervisor);
   const background = mainDirectionCounts(secretaryDirection(unifiedTree, main?.session_id), mainWaiting, homes);
   const pending = background.needs_you;
@@ -190,7 +198,7 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false,
           undefined,
           () => { if (main && mainWaiting.count > 0 && needsYouAutoOpen()) requestDirectWaiting(main.session_id); },
         )}
-        {hasAssistant && convPlacement.showCreate && link("j:new", { name: "persona-new" }, t("sidebar.new_chat"), <Icon name="compose" size={15} stroke={1.8} />)}
+        {hasAssistant && convPlacement.showCreate && link("j:new", { name: "persona-new" }, t("sidebar.new_chat"), <Icon name="compose" size={15} stroke={1.8} />, undefined, undefined, undefined, () => countUse("core/navigation.conversation-create"))}
       </div>
       <span aria-hidden className="my-2 h-px w-6 shrink-0 bg-line" />
       <nav aria-label={t("sidebar.pages")} className="flex min-h-0 w-full flex-1 flex-col items-center gap-0.5 overflow-y-auto overscroll-contain">

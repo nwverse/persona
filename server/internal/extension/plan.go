@@ -142,6 +142,7 @@ func (r *Registry) dropPlanTools(plans []plannedRecord) {
 		}
 		if len(keep) == 0 {
 			_ = os.RemoveAll(r.toolsDir(slot))
+			_ = os.RemoveAll(r.machineToolsDir(slot))
 			continue
 		}
 		r.pruneTools(slot, keep...)
@@ -543,6 +544,7 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 			}
 			if pv.builtinHandoff && old.Record.freshBuiltinShell() {
 				row.NewInstallation = true
+				row.LegacyDataOwner = false
 				row.clearBaseline()
 			} else if row.BuiltinPredecessor {
 				if err := r.guardHandoff(ctx, old, &row); err != nil {

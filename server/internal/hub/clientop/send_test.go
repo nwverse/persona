@@ -1,16 +1,24 @@
 package clientop
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestKeepableConflictAndLauncher(t *testing.T) {
+	p := map[string]any{"text": "hi", "visitor": true, "Visitor": true}
+	StripReservedSendFields(p)
+	if _, has := p["visitor"]; has || p["Visitor"] != nil || p["text"] != "hi" {
+		t.Fatalf("StripReservedSendFields did not strip visitor: %+v", p)
+	}
 	for _, code := range []string{
 		assistantwire.CodeConversationBusy,
 		assistantwire.CodeConversationCompacting,
@@ -118,6 +126,25 @@ func TestSentSession(t *testing.T) {
 		got, ok := SentSession(c.status, []byte(c.body))
 		if ok != (c.want != "") || got.SessionID != c.want {
 			t.Errorf("SentSession(%d, %s) = %q %v, want %q", c.status, c.body, got.SessionID, ok, c.want)
+		}
+	}
+}
+
+func TestSendOutcomeDispatchBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{rpc.NotSent(context.DeadlineExceeded), ""},
+		{rpc.ErrNotWritten, ""},
+		{context.DeadlineExceeded, db.SendStateUnknown},
+		{rpc.NotSent(rpc.ErrDropped), db.SendStateUnknown},
+		{rpc.NotSent(&rpc.Error{Data: json.RawMessage(`{"delivered":"unknown"}`)}), db.SendStateUnknown},
+		{rpc.NotSent(&rpc.Error{Code: rpc.CodeLimitExceeded, Data: json.RawMessage(`{"delivered":"none","not_dispatched":true}`)}), ""},
+		{&rpc.Error{Code: rpc.CodeLimitExceeded, Message: "rpc: outgoing reply is too large"}, db.SendStateUnknown},
+	} {
+		if got := SendOutcome(tc.err); got != tc.want {
+			t.Errorf("%v: got %q, want %q", tc.err, got, tc.want)
 		}
 	}
 }

@@ -19,6 +19,7 @@ import { adoptSidebarOmitted, getSidebarPrefs, setPageGroup, setPageShown } from
 import { addPageGroup } from "../lib/sidebar-page-more";
 import { startRoute } from "../lib/start-page";
 import { getState, refresh, reset } from "../lib/store";
+import { optInModuleFeatures, optInModules } from "../test/opt-in-modules";
 import type { AssistantInfo, Session } from "../lib/types";
 import { eventChord, getBindings, matchShortcut } from "../lib/shortcuts";
 import { checkBinding } from "../lib/shortcut-catalog";
@@ -63,6 +64,7 @@ const withAgent = async () => {
 };
 
 beforeEach(() => {
+  optInModules("health");
   localStorage.clear();
   writeSidebarDerivedNav(false);
   setSidebarCollapsed(false);
@@ -199,7 +201,7 @@ describe("localized page names in the drawer and desktop sidebar (#3579)", { tim
   afterEach(() => initI18n("zh-Hans"), 30_000);
 
   it("masks entries in the list, groups and More without changing routes, modules or saved destinations", async () => {
-    Object.assign(getState(), { conn: "online", features: ["navigation_sidebar_visibility_v1"] });
+    Object.assign(getState(), { conn: "online", features: [...optInModuleFeatures("health"), "navigation_sidebar_visibility_v1"] });
     const group = addPageGroup([""], "Work");
     setPageGroup("kb", group);
     setPageShown("routines", false);
@@ -597,8 +599,8 @@ describe("the main conversation: Persona chats' first row, pinned (the owner, 20
     expect(rows.slice(1).some((a) => a.textContent?.includes("整理周报"))).toBe(true);
     // the pages come before it
     expect(host.querySelector('a[href="/overview"]')!.compareDocumentPosition(mainRow()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    // a row: its name, then its pending count, in its name too
-    expect(mainRow().textContent).toBe("主对话2");
+    // a row: its name, then its pending count (direction hint with conversation trees enabled by default), in its name too
+    expect(mainRow().textContent).toBe(`主对话${t("sidebar.leader_needs_you", { count: 2 })}`);
     expect(mainRow().getAttribute("data-main-waiting")).toBe("2");
     expect(mainRow().getAttribute("aria-label")).toBe(t("sidebar.main_waiting_badge_title", { count: 2 }));
     expect(mainRow().title).toContain("主对话");

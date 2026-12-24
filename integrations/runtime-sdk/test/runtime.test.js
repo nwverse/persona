@@ -995,6 +995,45 @@ test('live text is throttled to the latest whole text, and ends empty', async (t
   await until('end', () => n.last('session.delta')?.text === '')
 })
 
+test('a hub switch restores the live preview once across repeated watches', async (t) => {
+  const n = await startFakeNode(t)
+  const rt = createRuntime(minimal(), { runtime: 'toy', socketPath: n.path })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  const session = { session_id: 's1' }
+  await n.peer.call('session.watch', session)
+  rt.stream('s1', 'Checking')
+  await until('first preview', () => n.last('session.delta')?.text === 'Checking')
+
+  n.peer.notify('runtime.hub', { connected: false })
+  n.peer.notify('runtime.hub', { connected: true })
+  await n.peer.call('session.watch', session)
+  assert.deepEqual(n.all('session.delta').map(d => d.text), ['Checking', 'Checking'])
+  await n.peer.call('session.watch', session)
+  assert.equal(n.all('session.delta').length, 2)
+})
+
+test('a replacement node gets the active stream once, even before another token', async (t) => {
+  const n = await startFakeNode(t)
+  const rt = createRuntime(minimal({ close: async () => {} }), { runtime: 'toy', socketPath: n.path, retryMs: 20 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  const session = { session_id: 's1' }
+  await n.peer.call('session.watch', session)
+  rt.stream('s1', 'first')
+  await until('first snapshot', () => n.last('session.delta')?.text === 'first')
+  n.peer.close(new Error('node restarting'))
+  await until('runtime reconnects', () => n.hellos === 2)
+  rt.stream('s1', 'first part')
+  await n.peer.call('session.watch', { ...session, transcript: true })
+  await n.peer.call('session.watch', session)
+  await n.peer.call('session.close', session)
+  await n.peer.call('session.watch', session)
+  assert.deepEqual(n.all('session.delta').map(d => d.text), ['first', 'first part', 'first part', ''])
+})
+
 test('a stream ending after unwatch clears the published text and cancels its pending batch', async (t) => {
   const n = await startFakeNode(t)
   const rt = createRuntime(minimal(), { runtime: 'toy', socketPath: n.path, retryMs: 20 })

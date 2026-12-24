@@ -1,11 +1,11 @@
-// Pre-session computer selector pill, popover, and adjacent dispatch recommendation notice strip.
+// Pre-session computer selector button, compact popover, and actionable dispatch notice line.
 import { t } from "../../i18n";
 import { hubLabel } from "../../lib/mesh";
 import { AUTO_MACHINE } from "../../lib/plan-edits";
 import type { PlacementRecommendation } from "../../lib/machine-resources";
 import type { PlacementLoadState } from "../../lib/placement-recommend";
 import type { Machine } from "../../lib/types";
-import { Button, cx, Pill, Spinner } from "../../ui/atoms";
+import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { AnchoredPopover } from "./AnchoredPopover";
 import { AGENTS_LAUNCH_MACHINE } from "./launch-bar-layout";
@@ -31,8 +31,8 @@ export interface MachineSelectorProps {
   autoMachine: boolean;
   showAutoChoice: boolean;
   autoTargetName: string;
-  hubFallback: boolean;
   selectedRec: PlacementRecommendation | undefined;
+  headroomSummary?: string;
   workspaceLocked: boolean;
   onSelectMachine: (id: string) => void;
 }
@@ -51,14 +51,14 @@ export function MachineSelector({
   autoMachine,
   showAutoChoice,
   autoTargetName,
-  hubFallback,
   selectedRec,
+  headroomSummary,
   workspaceLocked,
   onSelectMachine,
 }: MachineSelectorProps) {
   const autoActive = showAutoChoice && autoMachine;
   const dotClass = autoActive
-    ? (hubFallback ? "bg-orange" : "bg-accent")
+    ? "bg-accent"
     : !pickedMachine?.online
       ? "bg-ink-3"
       : selectedRec?.eligible === false
@@ -68,6 +68,8 @@ export function MachineSelector({
   const pillLabel = autoActive
     ? (autoTargetName ? t("newagent.machine_auto_recommended", { name: autoTargetName }) : t("newagent.machine_auto"))
     : (pickedMachine?.name ?? t("newagent.computer"));
+
+  const triggerTitle = headroomSummary ? `${pillLabel} · ${headroomSummary}` : pillLabel;
 
   return (
     <>
@@ -79,13 +81,13 @@ export function MachineSelector({
           data-ui-placement={AGENTS_LAUNCH_MACHINE}
           aria-haspopup="dialog"
           aria-expanded={open}
-          title={pillLabel}
+          title={triggerTitle}
           onClick={onToggle}
           className={cx(
-            "touch-hit inline-flex h-8 max-w-52 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-label font-medium whitespace-nowrap transition-colors duration-150",
+            "touch-hit inline-flex h-7 max-w-52 shrink-0 items-center gap-1.5 rounded-lg px-2 text-label font-medium whitespace-nowrap transition-colors duration-150",
             open
-              ? "border-line-strong bg-hover text-ink"
-              : "border-line bg-surface text-ink-2 hover:border-line-strong hover:bg-hover hover:text-ink",
+              ? "bg-hover text-ink"
+              : "text-ink-2 hover:bg-hover hover:text-ink",
           )}
         >
           <span className={cx("size-2 shrink-0 rounded-full", dotClass)} />
@@ -99,18 +101,18 @@ export function MachineSelector({
         anchor={anchor}
         onClose={onClose}
         label={t("newagent.computer")}
-        width={320}
+        width={288}
         testId="new-agent-machine-popover"
         className="p-1.5"
       >
-        <div className="px-2 pt-1 pb-1.5 text-submeta font-medium text-ink-3">
+        <div className="px-2 pt-0.5 pb-1 text-submeta font-medium text-ink-3">
           {t("newagent.computer")}
         </div>
         <div className="flex flex-col gap-0.5">
           {machineChips.map((m) => {
             const pressed = m.isAutoChoice ? autoMachine : (showAutoChoice ? (!autoMachine && mid === m.id) : mid === m.id);
             const itemDot = m.isAutoChoice
-              ? (hubFallback ? "bg-orange" : "bg-accent")
+              ? "bg-accent"
               : !m.online
                 ? "bg-ink-3"
                 : m.eligible === false
@@ -132,7 +134,7 @@ export function MachineSelector({
                   onClose();
                 }}
                 className={cx(
-                  "touch-hit flex w-full items-center gap-2 rounded-control px-2.5 py-2 text-left transition-colors duration-150",
+                  "touch-hit flex w-full items-center gap-2 rounded-control px-2 py-1.5 text-left transition-colors duration-150",
                   workspaceLocked && mid === m.id ? "disabled:opacity-100" : "disabled:opacity-45",
                   pressed ? "bg-hover text-ink" : "text-ink-2 enabled:hover:bg-hover enabled:hover:text-ink",
                 )}
@@ -140,7 +142,7 @@ export function MachineSelector({
                 <span className={cx("size-2 shrink-0 rounded-full", itemDot)} />
                 <span className="min-w-0 flex-1">
                   <span className="flex items-baseline gap-1.5">
-                    <span className={cx("truncate text-meta", pressed ? "font-medium text-ink" : "text-ink")}>{m.name}</span>
+                    <span className={cx("truncate text-meta leading-snug", pressed ? "font-medium text-ink" : "text-ink")}>{m.name}</span>
                     {!m.isAutoChoice && hubLabel(m, machines) && (
                       <span className="shrink-0 text-submeta text-ink-3">{hubLabel(m, machines)}</span>
                     )}
@@ -149,7 +151,7 @@ export function MachineSelector({
                     )}
                   </span>
                   {m.headroom && (
-                    <span className={cx("mt-0.5 block truncate text-submeta", m.eligible === false ? "text-orange" : "text-ink-3")}>
+                    <span className={cx("block truncate text-submeta leading-tight", m.eligible === false ? "text-orange" : "text-ink-3")}>
                       {m.headroom}
                     </span>
                   )}
@@ -171,7 +173,6 @@ export interface MachineRecommendationStripProps {
   autoTargetId: string;
   autoTargetName: string;
   mid: string;
-  activeAutoSummary: string;
   selectedRec: PlacementRecommendation | undefined;
   selectedRecSummary: string;
   workspaceLocked: boolean;
@@ -185,7 +186,6 @@ export function MachineRecommendationStrip({
   autoTargetId,
   autoTargetName,
   mid,
-  activeAutoSummary,
   selectedRec,
   selectedRecSummary,
   workspaceLocked,
@@ -195,71 +195,83 @@ export function MachineRecommendationStrip({
   const canSwitchToRecommended = Boolean(
     autoTargetId && autoTargetId !== mid && !workspaceLocked,
   );
+  const selectedIneligible = selectedRec?.eligible === false;
+
+  if (dispatchState.status === "error") {
+    return (
+      <div
+        data-testid="new-agent-machine-recommendation"
+        aria-live="polite"
+        role="status"
+        className="flex items-center gap-x-2 px-1 text-submeta text-ink-3"
+      >
+        <Icon name="info" size={12} className="shrink-0 text-ink-3" />
+        <span className="min-w-0 truncate">{t("newagent.machine_rec_unavailable")}</span>
+        <button
+          type="button"
+          onClick={dispatchState.retry}
+          className="touch-hit ml-auto shrink-0 whitespace-nowrap font-medium text-accent-ink hover:underline"
+        >
+          {t("newagent.retry")}
+        </button>
+      </div>
+    );
+  }
+
+  if (dispatchState.status !== "ready" || !dispatchData) return null;
+
+  if (!autoTargetId) {
+    return (
+      <div
+        data-testid="new-agent-machine-recommendation"
+        aria-live="polite"
+        role="status"
+        className="flex items-center gap-x-1.5 px-1 text-submeta text-orange"
+      >
+        <Icon name="warning" size={12} className="shrink-0 text-orange" />
+        <span className="min-w-0 truncate">{t("newagent.machine_rec_no_match")}</span>
+      </div>
+    );
+  }
+
+  if (showAutoChoice && autoMachine) {
+    return null;
+  }
+
+  if (!selectedIneligible && !canSwitchToRecommended) return null;
+
+  const manualHint = autoTargetId !== mid ? t("newagent.machine_rec_manual_hint", { name: autoTargetName }) : "";
+  const detailText = [selectedIneligible ? selectedRecSummary : "", manualHint].filter(Boolean).join(" · ");
+  if (!detailText && !canSwitchToRecommended) return null;
 
   return (
     <div
       data-testid="new-agent-machine-recommendation"
       aria-live="polite"
-      className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-control bg-inset px-2.5 py-1.5 text-submeta shadow-hairline"
+      className="flex items-center gap-x-2 px-1 text-submeta"
     >
-      {dispatchState.status === "loading" && (
-        <span className="flex items-center gap-1.5 text-ink-3" role="status">
-          <Spinner size={12} />
-          <span>{t("newagent.machine_rec_checking")}</span>
+      <Icon
+        name={selectedIneligible ? "warning" : "info"}
+        size={12}
+        className={cx("shrink-0", selectedIneligible ? "text-orange" : "text-ink-3")}
+      />
+      {detailText && (
+        <span
+          className={cx("min-w-0 truncate", selectedIneligible ? "text-orange" : "text-ink-3")}
+          title={detailText}
+        >
+          {detailText}
         </span>
       )}
-      {dispatchState.status === "ready" && dispatchData && showAutoChoice && autoMachine && (
-        <>
-          <Pill tone={dispatchData.hub_fallback ? "orange" : "accent"} size="sm">
-            {t("newagent.machine_auto")}
-          </Pill>
-          <span className={cx("min-w-0 flex-1 leading-snug [overflow-wrap:anywhere]", dispatchData.hub_fallback ? "text-orange" : "text-ink-2")}>
-            {dispatchData.hub_fallback
-              ? (activeAutoSummary
-                  ? t("newagent.machine_rec_hub_fallback_detail", { name: autoTargetName, summary: activeAutoSummary })
-                  : t("newagent.machine_rec_hub_fallback", { name: autoTargetName }))
-              : (activeAutoSummary
-                  ? t("newagent.machine_rec_auto_detail", { name: autoTargetName, summary: activeAutoSummary })
-                  : t("newagent.machine_rec_auto_bare", { name: autoTargetName }))}
-          </span>
-        </>
-      )}
-      {dispatchState.status === "ready" && dispatchData && !autoTargetId && (
-        <span role="status" className="leading-snug text-orange [overflow-wrap:anywhere]">
-          {t("newagent.machine_rec_no_match")}
-        </span>
-      )}
-      {dispatchState.status === "ready" && dispatchData && (!showAutoChoice || !autoMachine) && autoTargetId && (
-        <>
-          {selectedRecSummary && (
-            <span className={cx("min-w-0 leading-snug [overflow-wrap:anywhere]", selectedRec && !selectedRec.eligible ? "text-orange" : "text-ink-2")}>
-              {selectedRecSummary}
-            </span>
-          )}
-          {autoTargetId !== mid && (
-            <span className="text-ink-3">
-              {t("newagent.machine_rec_manual_hint", { name: autoTargetName })}
-            </span>
-          )}
-          {canSwitchToRecommended && (
-            <button
-              type="button"
-              data-testid="new-agent-machine-rec-switch"
-              onClick={onSelectAuto}
-              className="touch-hit ml-auto shrink-0 whitespace-nowrap font-medium text-accent-ink hover:underline"
-            >
-              {t("newagent.machine_rec_switch", { name: autoTargetName || AUTO_MACHINE })}
-            </button>
-          )}
-        </>
-      )}
-      {dispatchState.status === "error" && (
-        <span className="flex w-full items-center justify-between gap-2 text-ink-3" role="status">
-          <span className="min-w-0 flex-1 leading-snug">{t("newagent.machine_rec_unavailable")}</span>
-          <Button size="sm" tone="quiet" onClick={dispatchState.retry} className="shrink-0 whitespace-nowrap">
-            {t("newagent.retry")}
-          </Button>
-        </span>
+      {canSwitchToRecommended && (
+        <button
+          type="button"
+          data-testid="new-agent-machine-rec-switch"
+          onClick={onSelectAuto}
+          className="touch-hit ml-auto shrink-0 whitespace-nowrap font-medium text-accent-ink hover:underline"
+        >
+          {t("newagent.machine_rec_switch", { name: autoTargetName || AUTO_MACHINE })}
+        </button>
       )}
     </div>
   );

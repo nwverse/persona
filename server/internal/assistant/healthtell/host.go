@@ -20,7 +20,7 @@ import (
 
 // Host is what Tell Health takes from the rest of the assistant: the platform's base and its routes, and what it asks
 // of the settings, the conversations and the starts in its own words (docs/server/architecture.md "The assistant root
-// package"). The root's healthtell_wire.go implements it.
+// package"). kernel/assembly implements it with narrow root callbacks.
 type Host interface {
 	platform.Base
 	platform.Routes
@@ -56,7 +56,8 @@ type Host interface {
 // Component is Tell Health on a Host, with the delivery loop's wake and the training chat's lock the Service held
 // before the move.
 type Component struct {
-	host Host
+	host  Host
+	claim ClaimHost
 
 	healthTells wake // wakes the delivery loop when a sentence comes in
 	// mainChatLock is a one-token semaphore serializing main-chat selection, delivery and adoption. A channel lets

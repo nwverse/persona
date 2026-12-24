@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/larkfamily"
+	"github.com/nwverse/persona/server/internal/assistant/outboundreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -40,6 +41,7 @@ type AsyncPublishRequest struct {
 	onAbort    func(context.Context)
 	eventID    string
 	identity   string
+	intent     *outboundcompose.OutboundIntent
 }
 
 // AsyncPublishOption configures optional fields on AsyncPublishRequest.
@@ -100,6 +102,26 @@ func WithAsyncIdentity(identity string) AsyncPublishOption {
 	return func(r *AsyncPublishRequest) { r.identity = normalizeFunnelIdentity(identity) }
 }
 
+// WithAsyncIntent attaches a first-class OutboundIntent to the async compose request.
+func WithAsyncIntent(intent outboundcompose.OutboundIntent) AsyncPublishOption {
+	return func(r *AsyncPublishRequest) {
+		if intent.HasContent() {
+			cp := intent
+			r.intent = &cp
+		}
+	}
+}
+
+// WithAsyncGroupOptions propagates non-KB group chat shape from prepared sender options so
+// non-KB group chats are classified as im_group instead of im_dm.
+func WithAsyncGroupOptions(prepOptions []assistantwire.InboxOutboundOption, defaultSender proto.SenderKey) AsyncPublishOption {
+	return func(r *AsyncPublishRequest) {
+		if primary := outboundvoice.PrimaryOption(prepOptions, defaultSender); primary != nil && primary.ChatScope == connectorwire.OutboundChatScopeGroup {
+			r.contextReq.isGroup = true
+		}
+	}
+}
+
 // NewAsyncPublishRequest constructs an immutable AsyncPublishRequest.
 func NewAsyncPublishRequest(actionID string, env visiblewrite.Envelope, ctxReq ContextRequest, opts ...AsyncPublishOption) AsyncPublishRequest {
 	id := strings.TrimSpace(actionID)
@@ -135,6 +157,12 @@ func (r AsyncPublishRequest) UserEdited() bool                { return r.userEdi
 func (r AsyncPublishRequest) Mode() outboundcompose.Mode      { return r.mode }
 func (r AsyncPublishRequest) EventID() string                 { return r.eventID }
 func (r AsyncPublishRequest) Identity() string                { return r.identity }
+func (r AsyncPublishRequest) Intent() (outboundcompose.OutboundIntent, bool) {
+	if r.intent == nil {
+		return outboundcompose.OutboundIntent{}, false
+	}
+	return *r.intent, true
+}
 
 // WithEventID returns a copy of r with the normalized opaque outbound event ID set.
 func (r AsyncPublishRequest) WithEventID(id string) AsyncPublishRequest {
@@ -151,16 +179,22 @@ func (r AsyncPublishRequest) WithOnAbort(fn func(context.Context)) AsyncPublishR
 // FrozenPublishResult is the immutable, hash-bound payload handed once to the card publisher after
 // background compose or baseline fallback completes (Invariant I1: never mutated after publication).
 type FrozenPublishResult struct {
-	pendingActionID      string
-	finalText            string
-	baselineText         string
-	composed             bool
-	usedBaseline         bool
-	missingDecisionAsk   bool
-	dialectResidual      bool
-	rendererVersion      string
-	canonicalPayloadHash string
-	outcome              composeOutcome
+	pendingActionID        string
+	actionToken            string
+	finalText              string
+	baselineText           string
+	adopted                bool
+	composed               bool
+	usedBaseline           bool
+	degraded               bool
+	degradedExplicitIntent bool
+	candidateHash          string
+	preSendWarnings        []string
+	missingDecisionAsk     bool
+	dialectResidual        bool
+	rendererVersion        string
+	canonicalPayloadHash   string
+	outcome                composeOutcome
 	// hookAnnotations/hookGuardCodes carry the legal, classified signals from the
 	// outboundhook provider whose candidate was screened. They are advisory
 	// hints only; the Core visiblewrite airlock stays authoritative for adoption.
@@ -186,13 +220,18 @@ func (a HookAnnotation) Code() string { return a.code }
 // Severity returns the closed severity token (for example "soft").
 func (a HookAnnotation) Severity() string { return a.severity }
 
-func (f FrozenPublishResult) PendingActionID() string  { return f.pendingActionID }
-func (f FrozenPublishResult) FinalText() string        { return f.finalText }
-func (f FrozenPublishResult) BaselineText() string     { return f.baselineText }
-func (f FrozenPublishResult) Composed() bool           { return f.composed }
-func (f FrozenPublishResult) UsedBaseline() bool       { return f.usedBaseline }
-func (f FrozenPublishResult) DialectResidual() bool    { return f.dialectResidual }
-func (f FrozenPublishResult) HasDialectResidual() bool { return f.dialectResidual }
+func (f FrozenPublishResult) PendingActionID() string      { return f.pendingActionID }
+func (f FrozenPublishResult) EventID() string              { return f.actionToken }
+func (f FrozenPublishResult) FinalText() string            { return f.finalText }
+func (f FrozenPublishResult) BaselineText() string         { return f.baselineText }
+func (f FrozenPublishResult) Composed() bool               { return f.composed }
+func (f FrozenPublishResult) UsedBaseline() bool           { return f.usedBaseline }
+func (f FrozenPublishResult) Degraded() bool               { return f.degraded }
+func (f FrozenPublishResult) DegradedExplicitIntent() bool { return f.degradedExplicitIntent }
+func (f FrozenPublishResult) CandidateHash() string        { return f.candidateHash }
+func (f FrozenPublishResult) PreSendWarnings() []string    { return slices.Clone(f.preSendWarnings) }
+func (f FrozenPublishResult) DialectResidual() bool        { return f.dialectResidual }
+func (f FrozenPublishResult) HasDialectResidual() bool     { return f.dialectResidual }
 
 // EffectiveAnnotations returns (missingDecisionAsk, dialectResidual) for the text
 // that actually reached the card. When a composed result was rejected by the
@@ -205,6 +244,24 @@ func (f FrozenPublishResult) EffectiveAnnotations(applied bool) (missingDecision
 		return false, false
 	}
 	return f.missingDecisionAsk, f.dialectResidual
+}
+
+// EffectivePreSendWarnings returns defensive-copied sender-only warnings for the
+// text that actually reached the card:
+//   - Returns nil when !f.adopted (blocks degraded, fallback, airlock-rejected,
+//     timeout, breaker-open, and shadow candidates from leaking warnings).
+//   - Returns nil when f.composed && !applied (blocks candidates rejected by
+//     post-compose guards such as ApplyComposedMessageSendText or
+//     ApplyComposedInboxMentions).
+//   - Otherwise returns slices.Clone(f.preSendWarnings), covering both an
+//     adopted rewrite that applied and an adopted verbatim-baseline result
+//     carrying legitimate sender warnings (for example a missing URL or
+//     undefined term).
+func (f FrozenPublishResult) EffectivePreSendWarnings(applied bool) []string {
+	if !f.adopted || (f.composed && !applied) {
+		return nil
+	}
+	return slices.Clone(f.preSendWarnings)
 }
 
 func (f FrozenPublishResult) RendererVersion() string      { return f.rendererVersion }
@@ -242,11 +299,10 @@ func WithTelemetrySink(sink *LogAndFileSink) ComponentOption {
 	}
 }
 
-// MessageSendShadowEligible enforces full shadow-vs-enforce privacy and identity parity for
-// message_send drafts: skips owner privacy-review drafts, bot identity sends, and bot DMs.
-// Because Lark supports cross-tenant/external groups and OutboundChatScopeGroup does not verify
-// same-tenant membership, all targets fail closed with internalWorkspace=false
-// (PrivacyExternalShared) until verified same-tenant metadata exists.
+// MessageSendShadowEligible evaluates orthogonal external-human audience eligibility for
+// message_send drafts: eligibility depends strictly on whether the target is an external human
+// (excluding privacy-review and self-chat targets), decoupled from BotDM options or defaultSender.
+// All eligible targets fail closed with internalWorkspace=false (PrivacyExternalShared).
 func MessageSendShadowEligible(
 	identity string,
 	protoOpts []proto.SenderOption,
@@ -259,60 +315,28 @@ func MessageSendShadowEligible(
 }
 
 func messageSendShadowEligibility(
-	identity string,
-	protoOpts []proto.SenderOption,
+	_ string,
+	_ []proto.SenderOption,
 	prepOptions []assistantwire.InboxOutboundOption,
-	defaultSender proto.SenderKey,
+	_ proto.SenderKey,
 	needsPrivacyReview bool,
 ) (eligible bool, internalWorkspace bool, skipReason string) {
 	if needsPrivacyReview {
 		return false, false, FunnelReasonPrivacyBlocked
 	}
-	if !outboundvoice.ShouldApplyStyleAndAutoFix(identity, protoOpts, false) {
-		return false, false, FunnelReasonBotIdentity
-	}
 	for _, opt := range prepOptions {
-		if opt.ChatScope == connectorwire.OutboundChatScopeBotDM {
-			return false, false, FunnelReasonBotIdentity
-		}
 		if isSelfChatOption(opt) {
 			return false, false, FunnelReasonSelfChat
 		}
 	}
-	var chosen *assistantwire.InboxOutboundOption
-	for i := range prepOptions {
-		opt := &prepOptions[i]
-		if defaultSender != "" && opt.Key == defaultSender {
-			chosen = opt
-			break
-		}
-	}
-	if chosen != nil && !chosen.Disabled {
-		if chosen.Identity == connectorwire.OutboundIdentityBot {
-			return false, false, FunnelReasonBotIdentity
-		}
-		// Fail closed: external groups can be cross-tenant and OutboundChatScopeGroup
-		// does not attest same-tenant membership.
-		return true, false, ""
-	}
-	if chosen == nil && outboundvoice.IsBotSenderKey(string(defaultSender)) {
-		return false, false, FunnelReasonBotIdentity
-	}
-	hasEnabledUser := false
-	for _, opt := range prepOptions {
-		if !opt.Disabled && opt.Identity == connectorwire.OutboundIdentityUser {
-			hasEnabledUser = true
-			break
-		}
-	}
-	if len(prepOptions) > 0 && !hasEnabledUser {
-		return false, false, FunnelReasonBotIdentity
-	}
+	// External human eligibility is orthogonal to sender identity (bot vs user) and BotDM option
+	// presence: a 1:1 DM with a human colleague often carries [botOpt(BotDM), userOpt(OwnerDM)]
+	// with defaultSender=bot and must still run the Core communication primitive.
 	return true, false, ""
 }
 
-// MessageSendComposeEligible enforces full shadow-vs-enforce privacy, identity, and self-chat
-// parity for message_send drafts, including local KB self-chat and bot-chat exclusion.
+// MessageSendComposeEligible enforces orthogonal external-human audience eligibility for
+// message_send drafts, including local KB self-chat and pure bot-chat exclusion.
 // All eligible targets fail closed to PrivacyExternalShared (internalWorkspace=false).
 func (c *Component) MessageSendComposeEligible(
 	identity string,
@@ -338,18 +362,83 @@ func (c *Component) messageSendComposeEligibility(
 	if !ok {
 		return false, false, reason
 	}
-	if c.isSelfChatTarget(channel, target, chatTitle, ownerName, prepOptions, defaultSender) {
+	switch c.classifyMessageSendAudience(channel, target, chatTitle, ownerName, prepOptions, defaultSender) {
+	case outboundreceipt.AudienceSelf:
 		return false, false, FunnelReasonSelfChat
+	case outboundreceipt.AudienceBot:
+		return false, false, FunnelReasonBotIdentity
+	default:
+		return true, false, ""
 	}
-	return true, false, ""
+}
+
+func (c *Component) classifyMessageSendAudience(
+	channel, target, chatTitle, ownerName string,
+	prepOptions []assistantwire.InboxOutboundOption,
+	defaultSender proto.SenderKey,
+) outboundreceipt.RecipientAudience {
+	for _, opt := range prepOptions {
+		if isSelfChatOption(opt) {
+			return outboundreceipt.AudienceSelf
+		}
+	}
+	if outboundvoice.IsSelfChatIdentifier(target) || outboundvoice.IsSelfChatLabel(chatTitle) {
+		return outboundreceipt.AudienceSelf
+	}
+	isGroup := false
+	if primary := outboundvoice.PrimaryOption(prepOptions, defaultSender); primary != nil {
+		isGroup = primary.ChatScope == connectorwire.OutboundChatScopeGroup
+	}
+	if !isGroup && strings.TrimSpace(ownerName) != "" && strings.TrimSpace(chatTitle) != "" &&
+		strings.EqualFold(strings.TrimSpace(ownerName), strings.TrimSpace(chatTitle)) {
+		return outboundreceipt.AudienceSelf
+	}
+	if c != nil && c.host != nil {
+		if eng, _ := c.host.Knowledge(); eng != nil && eng.Store != nil {
+			targets := []string{target}
+			for _, opt := range prepOptions {
+				for _, cand := range []string{opt.ResolvedTarget, opt.DispatchTarget} {
+					if cand != "" && !slices.Contains(targets, cand) {
+						targets = append(targets, cand)
+					}
+				}
+			}
+			for _, cand := range targets {
+				if chat := lookupSameChatLocal(eng.Store, channel, cand); chat != nil {
+					if chat.Kind == "bot" {
+						return outboundreceipt.AudienceBot
+					}
+					if outboundvoice.IsSelfChatLabel(chat.Name) ||
+						outboundvoice.IsSelfChatIdentifier(chat.SourceID) ||
+						outboundvoice.IsSelfChatIdentifier(chat.ID) {
+						return outboundreceipt.AudienceSelf
+					}
+					if chat.Kind == "dm" && len(chat.People) > 0 {
+						allSelf := true
+						for _, pid := range chat.People {
+							p, ok := eng.Store.Person(pid)
+							if !ok || p == nil || p.Status != "self" {
+								allSelf = false
+								break
+							}
+						}
+						if allSelf {
+							return outboundreceipt.AudienceSelf
+						}
+					}
+				}
+			}
+		}
+	}
+	return outboundreceipt.AudienceExternalHuman
 }
 
 func isSelfChatOption(opt assistantwire.InboxOutboundOption) bool {
-	if strings.EqualFold(strings.TrimSpace(opt.ResolvedTarget), "self") ||
-		strings.EqualFold(strings.TrimSpace(opt.DispatchTarget), "self") {
+	if outboundvoice.IsSelfChatIdentifier(opt.ResolvedTarget) ||
+		outboundvoice.IsSelfChatIdentifier(opt.DispatchTarget) {
 		return true
 	}
-	if isSelfChatLabel(opt.ResolvedName) || isSelfChatLabel(opt.Detail) {
+	if outboundvoice.IsSelfChatLabel(opt.ResolvedName) || outboundvoice.IsSelfChatLabel(opt.Detail) {
 		return true
 	}
 	if opt.ChatScope == connectorwire.OutboundChatScopeOwnerDM {
@@ -366,56 +455,8 @@ func (c *Component) isSelfChatTarget(
 	prepOptions []assistantwire.InboxOutboundOption,
 	defaultSender proto.SenderKey,
 ) bool {
-	if strings.EqualFold(strings.TrimSpace(target), "self") || isSelfChatLabel(chatTitle) {
-		return true
-	}
-	isGroup := false
-	if primary := outboundvoice.PrimaryOption(prepOptions, defaultSender); primary != nil {
-		if isSelfChatOption(*primary) {
-			return true
-		}
-		isGroup = primary.ChatScope == connectorwire.OutboundChatScopeGroup
-	}
-	if !isGroup && strings.TrimSpace(ownerName) != "" && strings.TrimSpace(chatTitle) != "" &&
-		strings.EqualFold(strings.TrimSpace(ownerName), strings.TrimSpace(chatTitle)) {
-		return true
-	}
-	if c != nil && c.host != nil {
-		if eng, _ := c.host.Knowledge(); eng != nil && eng.Store != nil {
-			if chat := lookupSameChatLocal(eng.Store, channel, target); chat != nil {
-				if chat.Kind == "bot" {
-					return true
-				}
-				if chat.Kind == "dm" && len(chat.People) > 0 {
-					allSelf := true
-					for _, pid := range chat.People {
-						p, ok := eng.Store.Person(pid)
-						if !ok || p == nil || p.Status != "self" {
-							allSelf = false
-							break
-						}
-					}
-					if allSelf {
-						return true
-					}
-				}
-			}
-		}
-	}
-	return false
-}
-
-func isSelfChatLabel(raw string) bool {
-	low := strings.ToLower(strings.TrimSpace(raw))
-	if low == "" {
-		return false
-	}
-	switch low {
-	case "self", "myself", "self chat", "self-chat", "note to self", "saved messages", "file helper",
-		"文件传输助手", "发给自己", "自己", "我（自己）", "我(自己)": // i18n-ignore: matches real Lark/WeChat self-chat display titles
-		return true
-	}
-	return false
+	aud := c.classifyMessageSendAudience(channel, target, chatTitle, ownerName, prepOptions, defaultSender)
+	return aud == outboundreceipt.AudienceSelf || aud == outboundreceipt.AudienceBot
 }
 
 func extractMeLabelName(label string) string {
@@ -473,16 +514,21 @@ type inFlightPublishEntry struct {
 // outboundhook dispatcher (the optional document-brief module supplies
 // candidates); Core retains the authoritative doc airlock and the I6 ledger.
 type Component struct {
-	host            Host
-	docLedger       *DocWriteLedger
-	sink            *LogAndFileSink
-	now             func() time.Time
-	asyncCap        int
-	asyncSem        chan struct{}
-	inFlightMu      sync.Mutex
-	inFlightPublish map[string]*inFlightPublishEntry
-	hook            *HookShadow
-	bridge          modeBridgeState
+	host               Host
+	docLedger          *DocWriteLedger
+	sink               *LogAndFileSink
+	now                func() time.Time
+	asyncCap           int
+	asyncSem           chan struct{}
+	asyncWG            sync.WaitGroup
+	inFlightMu         sync.Mutex
+	inFlightPublish    map[string]*inFlightPublishEntry
+	hook               *HookShadow
+	legacyHookFallback bool
+	completer          outboundcompose.Completer
+	ownerStyleSamples  OwnerStyleSamplesFunc
+	actionLedger       *outboundreceipt.ActionLedger
+	bridge             modeBridgeState
 	// bridgeContributors is the optional installed-extension lister used by the
 	// mode bridge when the static composition-root target is absent (trimmed
 	// builds). Nil in tests/embeddings.
@@ -515,6 +561,16 @@ func New(host Host, opts ...ComponentOption) *Component {
 	}
 	c.asyncSem = make(chan struct{}, c.asyncCap)
 	c.docLedger = NewDocWriteLedger(kbDir, c.now)
+	if c.actionLedger == nil {
+		var logf func(string, ...any)
+		if host != nil {
+			logf = host.Logf
+		}
+		c.actionLedger = outboundreceipt.NewActionLedger(
+			outboundreceipt.WithLedgerClock(c.now),
+			outboundreceipt.WithBreakerLogf(logf),
+		)
+	}
 	return c
 }
 
@@ -618,6 +674,9 @@ func (s InboxShadowSnapshot) WithEventID(id string) InboxShadowSnapshot {
 // Revision=expectedVersion. It uses the outboundhook enforce route with the
 // Core airlock re-screen and strict deterministic-baseline fail-open.
 func (c *Component) ComposeInboxReply(ctx context.Context, snap InboxShadowSnapshot) FrozenPublishResult {
+	if c != nil && snap.eventID == "" {
+		snap.eventID = c.BeginMessageSendIngress()
+	}
 	if c == nil || !snap.valid || strings.TrimSpace(snap.draft) == "" {
 		c.RecordFunnelEvent(NewFunnelEvent(
 			FunnelCheckerCompose, FunnelStageSkipped,
@@ -656,12 +715,25 @@ func (c *Component) ComposeInboxReply(ctx context.Context, snap InboxShadowSnaps
 		WithFunnelOrigin(visiblewrite.OriginInboxAgent.String()),
 		WithFunnelMode(FunnelModeEnforce),
 	))
+	return c.ComposeSync(ctx, buildInboxComposeRequest(snap, target, internalWS, outboundcompose.ModeEnforce))
+}
+
+func buildInboxComposeRequest(
+	snap InboxShadowSnapshot,
+	target string,
+	internalWS bool,
+	mode outboundcompose.Mode,
+	extraOpts ...AsyncPublishOption,
+) AsyncPublishRequest {
 	ch, scope := resolveShadowChannelAndScope(snap.source, internalWS)
 	policy, ok := visiblewrite.LookupBuiltin("inbox_suggest")
 	if !ok {
 		policy = visiblewrite.NewToolPolicy("inbox_suggest", visiblewrite.AudienceHumanExternal)
 	}
 	actionID := "inbox:" + strings.TrimSpace(snap.itemID)
+	if strings.TrimSpace(snap.itemID) == "" {
+		actionID = snap.eventID
+	}
 	envOpts := []visiblewrite.EnvelopeOption{
 		visiblewrite.WithActionID(actionID),
 		visiblewrite.WithRevision(uint64(max(1, snap.version))),
@@ -688,12 +760,13 @@ func (c *Component) ComposeInboxReply(ctx context.Context, snap InboxShadowSnaps
 		WithIncomingContext(snap.incomingCtx),
 		WithConversationShape(0, snap.larkIsGroup),
 	)
-	return c.ComposeSync(ctx, NewAsyncPublishRequest(
-		actionID, env, ctxReq,
-		WithAsyncMode(outboundcompose.ModeEnforce),
+	reqOpts := []AsyncPublishOption{
+		WithAsyncMode(mode),
 		WithAsyncDeadline(outboundcompose.DefaultInboxDeadline),
 		WithAsyncEventID(snap.eventID),
-	))
+	}
+	reqOpts = append(reqOpts, extraOpts...)
+	return NewAsyncPublishRequest(actionID, env, ctxReq, reqOpts...)
 }
 
 // BuildMessageSendAsyncRequest builds a fail-closed PrivacyExternalShared AsyncPublishRequest for
@@ -799,16 +872,14 @@ func (c *Component) ComposeSync(ctx context.Context, req AsyncPublishRequest) Fr
 	runCtx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
 	pack := c.AssembleContextPack(runCtx, req.contextReq)
-	// Enforce main route: when an outboundhook dispatcher is wired (always in
-	// production via WithHookProviders, including core-only with zero providers),
-	// candidates come from providers and are re-screened by the visiblewrite
-	// airlock. Any failure fails open to the deterministic baseline. There is no
-	// legacy Core Composer fallback on any route; a nil hook (test/embedding
-	// seam) likewise freezes the deterministic baseline directly.
-	if req.mode == outboundcompose.ModeEnforce && c.hook != nil {
-		return c.composeEnforceViaHook(runCtx, pendingID, env, pack, req)
+	switch req.mode {
+	case outboundcompose.ModeEnforce:
+		return c.dispatchEnforce(runCtx, pendingID, env, pack, req)
+	case outboundcompose.ModeShadow:
+		return c.dispatchShadow(runCtx, pendingID, env, pack, req)
+	default:
+		return freezeDirectBaseline(pendingID, env)
 	}
-	return freezeDirectBaseline(pendingID, env)
 }
 
 func resolveShadowChannelAndScope(channel string, internalWorkspace bool) (visiblewrite.Channel, visiblewrite.PrivacyScope) {
@@ -832,8 +903,8 @@ func resolveShadowChannelAndScope(channel string, internalWorkspace bool) (visib
 }
 
 // RunAsyncDetached immediately returns pendingActionID without blocking the caller, runs
-// Prepare + ContextPack + Dialect + Compose + Guard in a bounded background goroutine within the
-// deadline (IM 8s / cap 10s; Inbox 30s), freezes the immutable payload with its canonical SHA-256
+// Prepare + ContextPack + Compose + Guard in a bounded background goroutine within the
+// deadline (IM 10s / cap 12s; Inbox 30s), freezes the immutable payload with its canonical SHA-256
 // hash, and invokes publishFn strictly ONCE.
 // Mode semantics:
 //   - ModeOff (or invalid): bypasses KB & LLM and publishes deterministic baseline directly.
@@ -984,7 +1055,9 @@ func (c *Component) runAsyncDetachedInternal(
 	if !req.mode.Valid() || req.mode == outboundcompose.ModeOff {
 		launched = true
 		finishReady(nil)
+		c.asyncWG.Add(1)
 		go func() {
+			defer c.asyncWG.Done()
 			defer releaseInFlight()
 			safePublishBaseline()
 		}()
@@ -1006,7 +1079,9 @@ func (c *Component) runAsyncDetachedInternal(
 		))
 		launched = true
 		finishReady(nil)
+		c.asyncWG.Add(1)
 		go func() {
+			defer c.asyncWG.Done()
 			defer releaseInFlight()
 			safePublishBaseline()
 		}()
@@ -1015,9 +1090,11 @@ func (c *Component) runAsyncDetachedInternal(
 
 	launched = true
 	finishReady(nil)
+	c.asyncWG.Add(1)
 	go func() {
-		// Register releaseInFlight as the outermost defer so even a panic inside logPanic or
-		// safePublishBaseline cannot leak the inFlightPublish reservation.
+		// Register asyncWG.Done and releaseInFlight as the outermost defers so even a panic
+		// inside logPanic or safePublishBaseline cannot leak the reservation or stall tests.
+		defer c.asyncWG.Done()
 		defer releaseInFlight()
 		published := false
 		defer func() {
@@ -1036,20 +1113,24 @@ func (c *Component) runAsyncDetachedInternal(
 		defer cancel()
 		pack := c.AssembleContextPack(runCtx, req.contextReq)
 		var frozen FrozenPublishResult
-		if req.mode == outboundcompose.ModeEnforce && c.hook != nil {
-			// Authoritative provider route with Core airlock re-screening and
-			// strict fail-open baseline (never the legacy LLM engine).
-			frozen = c.composeEnforceViaHook(runCtx, pendingID, env, pack, req)
-		} else {
-			// No dispatcher (test/embedding seam) or non-enforce mode: publish
-			// the deterministic baseline. Shadow fan-out is driven separately by
-			// the *WithHook shadow entrypoints and never by this publish path.
+		switch req.mode {
+		case outboundcompose.ModeEnforce:
+			frozen = c.dispatchEnforce(runCtx, pendingID, env, pack, req)
+		case outboundcompose.ModeShadow:
+			frozen = c.dispatchShadow(runCtx, pendingID, env, pack, req)
+		default:
 			frozen = freezeDirectBaseline(pendingID, env)
 		}
 		published = true
 		publishFn(baseCtx, frozen)
 	}()
 	return pendingID, false, nil
+}
+
+func (c *Component) waitAsync() {
+	if c != nil {
+		c.asyncWG.Wait()
+	}
 }
 
 func (c *Component) logPanic(scope string, r any) {
@@ -1074,7 +1155,7 @@ func boundDeadline(ch visiblewrite.Channel, origin visiblewrite.Origin, requeste
 		}
 		return requested
 	}
-	// Interactive IM & default channels: 8s default, hard cap 10s (Invariant I5).
+	// Interactive IM & default channels: 10s default, hard cap 12s (Invariant I5).
 	if requested <= 0 {
 		return outboundcompose.DefaultIMDeadline
 	}
@@ -1143,6 +1224,7 @@ func freezeHookResult(
 		pendingActionID:      pendingID,
 		finalText:            finalText,
 		baselineText:         baseline,
+		adopted:              composed && strings.TrimSpace(composedText) != "",
 		composed:             composed && finalText != baseline,
 		usedBaseline:         !composed || finalText == baseline,
 		missingDecisionAsk:   missingDecision,

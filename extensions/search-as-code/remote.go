@@ -139,8 +139,14 @@ func projectsForKey(sessions []*SessionRecord, key string) map[string]bool {
 
 func projectsForKeyFn(sessions []*SessionRecord, key string, keyOf func(string) string) map[string]bool {
 	names := map[string]bool{}
+	var workspace string
 	for _, s := range sessions {
 		if keyOf(s.Project) == key {
+			id := workspaceID(s)
+			if len(names) != 0 && workspace != id {
+				return nil
+			}
+			workspace = id
 			names[s.Project] = true
 		}
 	}
@@ -148,6 +154,14 @@ func projectsForKeyFn(sessions []*SessionRecord, key string, keyOf func(string) 
 		return nil
 	}
 	return names
+}
+
+func workspaceID(s *SessionRecord) string {
+	if s.CWD == "" {
+		return s.WorkspaceID
+	}
+	sum := sha256.Sum256([]byte(filepath.Clean(s.CWD)))
+	return hex.EncodeToString(sum[:16])
 }
 
 // hashLetters is n letters of a hash of s.
@@ -273,6 +287,9 @@ type fleet struct {
 	selected []string
 	known    []hubMachine
 	knownAt  time.Time
+
+	// pacer gives way to the host's foreground in the periodic sync loop (pressure.go); nil: no hub, L0.
+	pacer *hostPacer
 
 	cacheMu sync.Mutex
 	syncMu  sync.Mutex
@@ -821,16 +838,28 @@ type machineCache struct {
 }
 
 func (f *fleet) cachePath(machine string) string {
+	return filepath.Join(f.dir, "machines", cacheFileName(machine))
+}
+
+func cacheFileName(machine string) string {
 	sum := sha256.Sum256([]byte(machine))
-	return filepath.Join(f.dir, "machines", hex.EncodeToString(sum[:8])+".json")
+	return hex.EncodeToString(sum[:8]) + ".json"
+}
+
+// A sync can finish after its fleet has been replaced. Retire its access
+// before the new settings remove any offline copies.
+func (f *fleet) detachCache() {
+	f.cacheMu.Lock()
+	defer f.cacheMu.Unlock()
+	f.dir = ""
 }
 
 func (f *fleet) loadCache(machine string) *machineCache {
+	f.cacheMu.Lock()
+	defer f.cacheMu.Unlock()
 	if f.dir == "" || machine == "" {
 		return nil
 	}
-	f.cacheMu.Lock()
-	defer f.cacheMu.Unlock()
 	raw, err := os.ReadFile(f.cachePath(machine))
 	if err != nil {
 		return nil
@@ -843,11 +872,11 @@ func (f *fleet) loadCache(machine string) *machineCache {
 }
 
 func (f *fleet) saveCache(c *machineCache) error {
+	f.cacheMu.Lock()
+	defer f.cacheMu.Unlock()
 	if f.dir == "" {
 		return errors.New("no data directory")
 	}
-	f.cacheMu.Lock()
-	defer f.cacheMu.Unlock()
 	path := f.cachePath(c.MachineID)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -865,16 +894,31 @@ func (f *fleet) saveCache(c *machineCache) error {
 
 // syncAll brings the synced index of every picked computer that is online up to date (one sync at a time).
 func (f *fleet) syncAll(ctx context.Context) {
+	f.syncAllAt(ctx, pace{})
+}
+
+// syncAllAt is syncAll at the given host pressure pace: at L1 it pauses pc.SyncGap between computers.
+func (f *fleet) syncAllAt(ctx context.Context, pc pace) {
 	if !f.hasRemote() {
 		return
 	}
 	f.syncMu.Lock()
 	defer f.syncMu.Unlock()
+	synced := 0
 	for _, t := range f.targets(ctx) {
 		if t.Local || !t.Online {
 			continue
 		}
+		if synced > 0 && pc.SyncGap > 0 {
+			if err := pc.wait(ctx, pc.SyncGap); err != nil {
+				return
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
 		_ = f.syncOne(ctx, t)
+		synced++
 	}
 }
 
@@ -888,40 +932,46 @@ func (f *fleet) syncOne(ctx context.Context, t target) error {
 	if c == nil {
 		c = &machineCache{MachineID: t.ID}
 	}
-	byID := map[string]int{}
-	for i, s := range c.Sessions {
-		byID[s.SessionID] = i
+	byID := make(map[string]*SessionRecord, len(c.Sessions))
+	params := indexParams{After: c.Cursor, Limit: indexPageSessions}
+	for _, s := range c.Sessions {
+		byID[s.SessionID] = compactSession(s)
+		params.Known = append(params.Known, s.SessionID)
 	}
-	cursor := c.Cursor
 	for range maxIndexPages {
 		cctx, cancel := context.WithTimeout(ctx, nodeSearchTimeout)
 		var page indexPage
-		err := f.nodes.Call(cctx, t.ID, "sac.index", indexParams{After: cursor, Limit: indexPageSessions}, &page)
+		err := f.nodes.Call(cctx, t.ID, "sac.index", params, &page)
 		cancel()
 		if err != nil {
 			return err
+		}
+		params.Known = nil
+		for _, id := range page.Removed {
+			delete(byID, id)
 		}
 		for _, s := range page.Sessions {
 			if s == nil || s.SessionID == "" {
 				continue
 			}
-			if i, ok := byID[s.SessionID]; ok {
-				c.Sessions[i] = s
-			} else {
-				byID[s.SessionID] = len(c.Sessions)
-				c.Sessions = append(c.Sessions, s)
-			}
+			byID[s.SessionID] = compactSession(s)
 		}
-		if page.Cursor.after(cursor) {
-			cursor = page.Cursor
+		if page.Cursor.after(params.After) {
+			params.After = page.Cursor
 		}
 		if !page.More {
 			break
 		}
 	}
-	slices.SortFunc(c.Sessions, func(a, b *SessionRecord) int { return b.UpdatedAt.Compare(a.UpdatedAt) })
+	c.Sessions = c.Sessions[:0]
+	for _, s := range byID {
+		c.Sessions = append(c.Sessions, s)
+	}
+	slices.SortFunc(c.Sessions, func(a, b *SessionRecord) int {
+		return cmp.Or(b.UpdatedAt.Compare(a.UpdatedAt), cmp.Compare(a.SessionID, b.SessionID))
+	})
 	c.Sessions = c.Sessions[:min(len(c.Sessions), maxCachedSessions)]
-	c.Cursor, c.SyncedAt, c.Name = cursor, f.now().UTC(), t.Name
+	c.Cursor, c.SyncedAt, c.Name = params.After, f.now().UTC(), t.Name
 	return f.saveCache(c)
 }
 
@@ -947,11 +997,17 @@ func (f *fleet) runSyncLoop(stop chan struct{}, first, every <-chan time.Time) {
 		select {
 		case <-stop:
 			return
+		case <-ctx.Done():
+			return
 		case <-first:
 			first = nil // a timer fires once; never select it again
 		case <-every:
 		}
-		f.syncAll(ctx)
+		pc := f.pacer.decide(ctx)
+		if pc.Skip {
+			continue // L2: skip this sync, and ask again no sooner than retry_after_ms
+		}
+		f.syncAllAt(ctx, pc)
 	}
 }
 

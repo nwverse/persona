@@ -9,7 +9,12 @@
 // This file holds only pure, side-effect-free adapters and the capability predicate so the mapping is unit-testable
 // without a DOM or a network. Transport orchestration lives in store.ts (which owns the credential/numbering fences).
 import type { TaskDetailRow, TaskSummary } from "../features/tasks/types";
-import type { Todo } from "./todos";
+import type { CoreTaskWait } from "./task-wait-wire";
+import type { TodoWait, TodoWaitKind } from "./todo-wait-wire";
+import { sessionKey } from "./child-sessions";
+import { sameManager } from "./manager-choice";
+import type { Todo, TodoAgent } from "./todos";
+import type { Session } from "./types";
 
 /** The hub hello feature that advertises the Core Task contract for the merged read. */
 export const TASK_CONTRACTS_FEATURE = "tasks_contracts_v1";
@@ -28,6 +33,38 @@ export const TASK_INCLUDE_OWNER_ROWS = "owner_rows";
  * to the full legacy `/todos` ledger. Matches `assistantwire.TaskOwnerRowsHeader`.
  */
 export const TASK_OWNER_ROWS_HEADER = "X-Persona-Tasks-Owner-Rows";
+/**
+ * Response header set to `1` when a `/tasks` answer authoritatively carries `close_guard` on every summary
+ * (omitting `close_guard` means no server close blocker). Older hubs aggregating `/tasks` omit this header.
+ */
+export const TASK_CLOSE_GUARD_HEADER = "X-Persona-Tasks-Close-Guard";
+
+/** The one value of `/tasks`'s `cards` parameter: the cards of the page's tasks that wait on the owner come with the
+ *  list (#39368). Matches `assistantwire.TaskCardsWaiting`; an older hub ignores it and sends none. */
+export const TASK_CARDS_WAITING = "waiting";
+
+/** One waiting task's card beside the list's summaries (`assistantwire.WaitingCard`). */
+export interface WaitingCard {
+  id: string;
+  manager?: string;
+  /** Changes whenever something of the task's detail does. */
+  version: string;
+  /** The detail's `task`, its long parts cut as `/todos?fields=list` cuts them. */
+  task: TaskDetailRow;
+}
+
+/** The rich rows the cards give, by task: what a detail read gives, less the long parts. `card_version` tells a card on
+ *  screen when its own detail is worth another read. */
+export function waitingCardRows(summaries: readonly TaskSummary[], cards: readonly WaitingCard[]): Map<string, Todo> {
+  const byTask = new Map(cards.map((card) => [`${card.manager ?? ""}/${card.id}`, card]));
+  const rows = new Map<string, Todo>();
+  for (const summary of summaries) {
+    const card = byTask.get(`${summary.manager ?? ""}/${summary.id}`);
+    const row = card && taskDetailToTodoRow({ ...card.task, manager: summary.manager });
+    if (card && row) rows.set(summary.id, { ...row, card_version: card.version });
+  }
+  return rows;
+}
 
 /** Structural roster shape the closed-window fan-out needs (kept structural to avoid a type cycle). */
 export interface StrictClosedRoster {
@@ -83,28 +120,135 @@ function phaseLifecycle(summary: TaskSummary): Pick<Todo, "done_at" | "cancelled
   };
 }
 
+/** The Core wait kinds the To-dos wait names otherwise; the manager folds those into these (task/projection waitOf). */
+const CORE_WAIT_AS_TODO: Readonly<Record<string, TodoWaitKind>> = { user: "person_reply", external: "external_event", dependency: "todo_handoff" };
+
+/** A Core summary's wait in the To-dos wait's words, so every reader of `Todo.wait` reads one shape: its kind, its
+ *  reason, its clocks, and the first task it waits for. A kind neither knows stays as it came (it then reads as a wait). */
+export function coreWaitToTodoWait(wait: CoreTaskWait): TodoWait {
+  const first = wait.blocked_by?.find((p) => p?.title?.trim());
+  return {
+    kind: CORE_WAIT_AS_TODO[wait.kind] ?? (wait.kind as TodoWaitKind),
+    ...(wait.reason ? { reason: wait.reason } : {}),
+    ...(wait.wake_at ? { wake_at: wait.wake_at } : {}),
+    ...(wait.until ? { until: wait.until } : {}),
+    ...(first ? { waiting_on: first.title.trim(), handoff_todo_id: first.id as unknown as TodoWait["handoff_todo_id"] } : {}),
+  };
+}
+
+/** What a Core summary and a Core detail give a row alike: the scalars they share with it, a creation time, closed clocks
+ *  from the phase, the plain priority and the wait in the To-dos wait's words, with every task it names. Detail start_error
+ *  diagnostics stay on the row; failedToStart lets the authoritative current phase/idle reason keep a prior round's headline. */
+function coreRow(row: TaskSummary): Todo {
+  const { wait } = row;
+  const priority = row.priority === "normal" ? "" : (row.priority ?? undefined);
+  return {
+    ...(row as unknown as Todo),
+    id: row.id,
+    title: row.title,
+    manager: row.manager,
+    created_at: row.created_at ?? row.updated_at,
+    updated_at: row.updated_at,
+    ...phaseLifecycle(row),
+    ...(priority !== undefined ? { priority } : {}),
+    ...(wait ? { wait: coreWaitToTodoWait(wait), waits_for: wait.blocked_by } : {}),
+  };
+}
+
 /**
  * Adapt one narrow Core Task summary to the wide legacy `Todo` row the store/UI cache consumes. TaskSummary overlaps
  * Todo's scalar fields by wire construction (id/manager/title/clocks/due/project/priority/direction/…), so the
- * overlap is spread rather than re-listed; only the required created_at default and phase-derived closed clocks are
- * normalized. Rich projections (notes, supervision, view, agents, blockers) are absent from the list summary and are
- * filled by the existing on-demand detail/lookup reads, exactly as the `/tasks` Tasks page already does.
+ * overlap is spread rather than re-listed; only the required created_at default, phase-derived closed clocks and the
+ * wait's words are normalized. Rich projections (notes, view, agents, blockers) are absent from the list summary: the
+ * session lists' own task links supply the Agents (`withLinkedAgents`), waiting rows get a detail read, and what the
+ * summary already says stands in for the rest. A narrow summary without a detail read uses its resolved direction as
+ * its home, and a working task its supervisor is reviewing reads as that review, as its supervision says.
  */
 export function taskSummaryToTodo(summary: TaskSummary): Todo {
   if (!summary || typeof summary.id !== "string" || !summary.id) {
     throw new Error("taskSummaryToTodo requires a TaskSummary with an id");
   }
-  const priority = summary.priority === "normal" ? "" : (summary.priority ?? undefined);
+  const direction = summary.effective_direction_id?.trim() || "";
   return {
-    ...(summary as unknown as Todo),
-    id: summary.id,
-    title: summary.title,
-    manager: summary.manager,
-    created_at: summary.created_at ?? summary.updated_at,
-    updated_at: summary.updated_at,
-    ...phaseLifecycle(summary),
-    ...(priority !== undefined ? { priority } : {}),
+    ...coreRow(summary),
+    ...(direction ? { origin: direction } : {}),
+    ...(summary.phase === "working" && summary.working?.reason === "reviewing" ? { supervision: { supervisor: direction, state: "pending_review" } } : {}),
+    ...(summary.phase === "pending_review" ? narrowWaitingFallback(summary) : {}),
   };
+}
+
+/** Agents lists withLinkedAgents made, so the next session list redoes them and Agents a manager sent (a detail read)
+ *  are never touched. A row copied with a spread keeps the same list, and stays this module's to redo. */
+const linkedAgents = new WeakSet<readonly TodoAgent[]>();
+
+type LinkSession = Pick<Session, "machine_id" | "session_id" | "manager" | "todo" | "completed_todo" | "deleted" | "started_at" | "title" | "cwd" | "agent">;
+
+/** A linked session as the Agent of the task its own link names. */
+function linkedAgent(s: LinkSession): TodoAgent {
+  return {
+    machine_id: s.machine_id, session_id: s.session_id, linked_at: s.started_at ?? "",
+    ...(s.title ? { title: s.title } : {}), ...(s.cwd ? { cwd: s.cwd } : {}), ...(s.agent ? { agent: s.agent } : {}),
+  };
+}
+
+function sameAgents(a: readonly TodoAgent[] | undefined, b: readonly TodoAgent[] | undefined): boolean {
+  if (!a || !b) return a === b;
+  return a.length === b.length && a.every((x, i) => x.machine_id === b[i].machine_id && x.session_id === b[i].session_id &&
+    x.linked_at === b[i].linked_at && x.title === b[i].title && x.cwd === b[i].cwd && x.agent === b[i].agent);
+}
+
+/**
+ * The Agents of each Core summary row, from the session lists' own task links (`Session.todo` for open tasks, and
+ * `Session.completed_todo` as well for closed tasks whose ownership moved off `Session.todo` when they closed): the
+ * summary names none, and a detail read only comes for the rows waiting on the owner. A released Agent's
+ * `completed_todo` is never linked onto an open task; a session of another manager, or a deleted one, is never linked.
+ * Rows with the Agents a manager sent, a view, or no Core phase stay as they are. Pure, and the list and each row keep
+ * their identity while the links stay the same, however often the session lists are pushed; returns `todos` itself then.
+ */
+export function withLinkedAgents(todos: readonly Todo[], sessions: Iterable<LinkSession>): Todo[] {
+  let byTodo: Map<string, Map<string, LinkSession>> | undefined;
+  let byCompletedTodo: Map<string, Map<string, LinkSession>> | undefined;
+  let out: Todo[] | undefined;
+  todos.forEach((todo, i) => {
+    const ours = todo.agents !== undefined && linkedAgents.has(todo.agents);
+    if (!ours && (todo.agents !== undefined || todo.view !== undefined || todo.phase === undefined)) return;
+    if (!byTodo) {
+      byTodo = new Map();
+      byCompletedTodo = new Map();
+      const index = (target: Map<string, Map<string, LinkSession>>, id: string | undefined, s: LinkSession) => {
+        if (!id) return;
+        const rows = target.get(id) ?? new Map<string, LinkSession>();
+        target.set(id, rows);
+        const key = sessionKey(s.machine_id, s.session_id);
+        if (!rows.has(key)) rows.set(key, s);
+      };
+      for (const s of sessions) {
+        if (s.deleted) continue;
+        index(byTodo, s.todo?.id, s);
+        index(byCompletedTodo, s.completed_todo?.id, s);
+      }
+    }
+    const closed = Boolean(todo.done_at) || todo.phase === "done" || todo.phase === "cancelled";
+    const candidates = closed
+      ? new Map<string, LinkSession>([...(byCompletedTodo?.get(todo.id) ?? []), ...(byTodo.get(todo.id) ?? [])])
+      : (byTodo.get(todo.id) ?? new Map<string, LinkSession>());
+    const found = [...candidates.entries()]
+      .filter(([, s]) => sameManager(s.manager, todo.manager))
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([, s]) => linkedAgent(s));
+    const next = found.length ? found : undefined;
+    if (sameAgents(todo.agents, next)) return;
+    let row: Todo;
+    if (next) {
+      linkedAgents.add(next);
+      row = { ...todo, agents: next };
+    } else {
+      row = { ...todo };
+      delete row.agents;
+    }
+    (out ??= todos.slice())[i] = row;
+  });
+  return out ?? (todos as Todo[]);
 }
 
 /**
@@ -128,17 +272,7 @@ export function taskDetailEnrichmentNeeded(summary: Pick<TaskSummary, "phase" | 
  */
 export function taskDetailToTodoRow(detail: TaskDetailRow | undefined | null): Todo | undefined {
   if (!detail || typeof detail.id !== "string" || !detail.id) return undefined;
-  const priority = detail.priority === "normal" ? "" : (detail.priority ?? undefined);
-  return {
-    ...(detail as unknown as Todo),
-    id: detail.id,
-    title: detail.title,
-    manager: detail.manager,
-    created_at: detail.created_at ?? detail.updated_at,
-    updated_at: detail.updated_at,
-    ...phaseLifecycle(detail as unknown as TaskSummary),
-    ...(priority !== undefined ? { priority } : {}),
-  };
+  return coreRow(detail as unknown as TaskSummary);
 }
 
 /**
@@ -159,24 +293,11 @@ export function narrowWaitingFallback(summary: Pick<TaskSummary, "phase" | "effe
 }
 
 /**
- * Last-resort conversation home for a merged detail row. The shared membership rule
- * (`todoBelongsToConversation`, #35045) homes a task by `origin` or `supervision.supervisor`; a Core detail can
- * carry the resolved `effective_direction_id` without either membership field (the narrow summary carries it too).
- * When neither home field is present, stamp the resolved direction onto `origin` so direction conversations and the
- * workspace roster attribute the row correctly without touching `task-cards.ts`. Returns undefined when no fallback
- * is needed (a real origin/supervisor exists, or no direction is known).
- */
-export function directionOriginFallback(summary: Pick<TaskSummary, "effective_direction_id">, detail: Todo): Pick<Todo, "origin"> | undefined {
-  const direction = detail.effective_direction_id?.trim() || summary.effective_direction_id?.trim();
-  if (!direction) return undefined;
-  if (detail.origin?.trim() || detail.supervision?.supervisor?.trim()) return undefined;
-  return { origin: direction };
-}
-
-/**
- * Fold an enriched detail row back over its narrow summary row. The detail's rich fields win; a waiting row without a
- * detail (read failure or the bounded cap) keeps the summary scalars plus the conservative classification floor so
- * the Needs-you / To-verify surfaces still place it. Pure and id-keyed; returns a new array.
+ * Fold an enriched detail row back over its narrow summary row. The detail's rich fields and real `origin` win (never
+ * forging `origin` from direction), while the resolved `effective_direction_id` is preserved from detail or summary so
+ * `taskInConversation` attributes direction membership directly. A waiting row without a detail (read failure or the
+ * bounded cap) keeps the summary scalars plus the conservative classification floor so the Needs-you / To-verify
+ * surfaces still place it. Pure and id-keyed; returns a new array.
  */
 export function enrichDomainTaskRows(
   summaries: readonly TaskSummary[],
@@ -186,7 +307,14 @@ export function enrichDomainTaskRows(
     const base = taskSummaryToTodo(summary);
     const detail = details.get(summary.id);
     if (detail) {
-      return { ...base, ...detail, ...directionOriginFallback(summary, detail) };
+      const effectiveDirection = detail.effective_direction_id?.trim() || summary.effective_direction_id?.trim();
+      return {
+        ...base,
+        ...detail,
+        origin: detail.origin?.trim() || undefined,
+        supervision: detail.supervision,
+        ...(effectiveDirection ? { effective_direction_id: effectiveDirection } : {}),
+      };
     }
     if (taskDetailEnrichmentNeeded(summary)) {
       return { ...base, ...narrowWaitingFallback(summary) };

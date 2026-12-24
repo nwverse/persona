@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/supervisionpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -42,7 +43,12 @@ func (s *Service) supervisionInstructions(ctx context.Context, machine, id strin
 }
 
 func (s *Service) putSupervisionInstructions(ctx context.Context, machine, id string, p map[string]any) error {
-	return s.supervisionPolicyOf().PutInstructions(ctx, machine, id, p)
+	cfg := s.settings(ctx)
+	if err := s.supervisionPolicyOf().PutInstructions(ctx, machine, id, p, cfg.CodeMode, string(cfg.CodeModeLevel)); err != nil {
+		return err
+	}
+	return s.startingAssistants.Profiles().ApplySendParams(ctx, s.store(), s.canonical(machine), id, p,
+		s.nodeAnnounced(machine, nodeproto.AssistantSystemPrompt), s.sameMachine, s.queryStartOpStatus)
 }
 
 func (s *Service) toneSessionBlock(ctx context.Context, machine, id string, p map[string]any, placed bool) (block, owner string, carries bool) {
@@ -103,19 +109,21 @@ func (h *supervisionPolicyHost) IsBackgroundSession(ctx context.Context, id stri
 }
 
 // OwnsOpenSupervision reads the to-do book under its read lock, so todos.go is not edited.
+// A non-leader conversation with saved active conversation notes also carries its side role policy so notes take effect.
 func (h *supervisionPolicyHost) OwnsOpenSupervision(ctx context.Context, id string) (bool, error) {
 	s := h.s
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return false, err
 	}
 	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
 	for _, todo := range s.todos.todos {
 		if todo.DoneAt == nil && todo.Supervision != nil && todo.Supervision.Supervisor == id {
+			s.todos.mu.RUnlock()
 			return true, nil
 		}
 	}
-	return false, nil
+	s.todos.mu.RUnlock()
+	return s.hasActiveConversationNotes(ctx, id), nil
 }
 
 func (h *supervisionPolicyHost) GuestOf(ctx context.Context, machine, session string) (bool, error) {

@@ -214,7 +214,7 @@ func (c *Component) applyBinding(ctx context.Context, id string, p ModelPurpose,
 			b.Model = "" // the parent explicitly ran without a model override
 		}
 	}
-	if id != "agent.new" {
+	if id != "agent.new" && id != PurposeLarkxGuestAgent {
 		if rt, _ := params["runtime"].(string); rt == "agentsdk" || rt == "cli" {
 			delete(params, "runtime")
 		}
@@ -232,7 +232,7 @@ func (c *Component) applyBinding(ctx context.Context, id string, p ModelPurpose,
 	}
 	if effort, _ := params["effort"].(string); strings.TrimSpace(effort) != "" {
 		b.Effort = strings.TrimSpace(effort)
-	} else if native, _ := params["launcher_default_effort"].(bool); id == "agent.new" && native && launcher != "" {
+	} else if native, _ := params["launcher_default_effort"].(bool); (id == "agent.new" || id == PurposeLarkxGuestAgent) && native && launcher != "" {
 		b.Effort = ""
 	} else if modelOverridden {
 		// An explicit model override different from the purpose's configured model must not inherit that
@@ -431,7 +431,12 @@ func (c *Component) FinishModel(ctx context.Context, id string, params map[strin
 	for _, provider := range c.StoredLaunchers(ctx) {
 		if provider.Name == name && b.Model == "" {
 			if model, unlisted := UnlistedGatewayModel(provider, ""); unlisted {
-				return i18n.Err("assistant-model_profiles.err_tier_model_not_listed", i18n.Args{"launcher": provider.Name, "model": model})
+				if refreshed := c.refreshExpiredGatewayCatalog(ctx, provider); refreshed.GatewayCatalog != provider.GatewayCatalog {
+					model, unlisted = UnlistedGatewayModel(refreshed, "")
+				}
+				if unlisted {
+					return i18n.Err("assistant-model_profiles.err_tier_model_not_listed", i18n.Args{"launcher": provider.Name, "model": model})
+				}
 			}
 		}
 		// A direct API provider speaking Messages starts Claude on its gateway (node, contract #2455 §2);

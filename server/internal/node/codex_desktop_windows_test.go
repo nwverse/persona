@@ -12,12 +12,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/focusbox"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/focusbox"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
 
 	"golang.org/x/sys/windows"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -102,7 +102,7 @@ func TestCodexHolderHelper(t *testing.T) {
 	}
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0)
 	if err != nil {
-		os.Exit(3)
+		exitNodeTest(3)
 	}
 	defer f.Close()
 	os.WriteFile(path+".ready", nil, 0o600)

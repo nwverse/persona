@@ -42,6 +42,14 @@ that configures a provider's stdio MCP server can request a ticket with
 `PERSONA_SESSION_ID`, to a private `personad mcp` process. The ticket grants
 that provider A2A tools for its own session and should stay in its MCP environment.
 
+A runtime that runs each session in a process of its own, and does not isolate a
+visitor's, asks `await rt.visitorRun(sessionId)` each time before it starts such a
+process, and puts the answer in front of the program and its arguments. It is
+empty for a session that is not a visitor's. On Linux it is
+`personad visitor-run <session> --`: whatever leaves the program stays that
+session's for as long as it runs (`server/internal/node/nodekit/visitor_left.go`).
+Exit code, signals, input and output are the program's own. Hermes and Kiro do this.
+
 A runtime that releases idle sessions and can safely wake them with an
 ordinary send may set `capabilities.a2a_wake_on_send` on those rows. The
 node passes `a2a_wake_on_send: true` to `send` when delivering a task update
@@ -635,7 +643,7 @@ end to end in `integrations/dsh/e2e/assistant.mjs`.
 | opencode (`opencode` / `opencode-<pid>`) | `integrations/opencode`: embedded `persona-opencode-runtime` ACP companion (`companion.mjs`, auto-supervised by `personad` via `server/internal/node/opencodebridge.go` when `opencode` is installed and no external companion or `opencode serve` plugin is connected; `start`, `models`, `modes`, `assistant: true` with loopback HTTP MCP proxy, lazy/idle ACP cleanup, reads 1.x & 2.x `opencode.db`) and opencode server plugin (`index.js`, one connection per `opencode serve` process, merges with herdr TUI panes) | `docs/integrations/opencode.md` |
 | Grok CLI (`grok-chat`) | `integrations/grok/companion.mjs`: optional standalone ACP companion with assistant tools, permission hooks, native renaming and restart recovery; also lists conversations started in a terminal (read-only while the terminal holds them). Outside the assistant's directories it lists only those and the conversations it started or continued, so a session another client opened through ACP (an Orca chat, a Paseo agent or one of Paseo's helper calls) is left to that client (#20079) | `integrations/grok/README.md` |
 | Hermes Agent (`hermes`) | `integrations/hermes/companion.mjs` provides an opt-in workspace launcher via the official `hermes acp` transport | `integrations/hermes/README.md` |
-| Kiro CLI (`kiro`) | `integrations/kiro/companion.mjs`: embedded `persona-kiro-runtime` companion, supervised by the node when `kiro-cli` is installed and no external Kiro companion is connected (`server/internal/node/kirobridge.go`, `PERSONA_BUILTIN_KIRO=0` turns it off); workspace launcher over `kiro-cli acp --agent-engine v2`; lists saved v2 sessions through `kiro-cli chat --list-sessions`, models through `--list-models`, switches models in chat, and offers Launcher default / Allow all (Allow once, never Allow always) | `integrations/kiro/README.md` |
+| Kiro CLI (`kiro`) | `integrations/kiro/companion.mjs`: embedded `persona-kiro-runtime` companion, supervised by the node when `kiro-cli` is installed and no external Kiro companion is connected (`server/internal/node/kirobridge.go`, `PERSONA_BUILTIN_KIRO=0` turns it off); workspace launcher over `kiro-cli acp --agent-engine v2`; lists saved v2 sessions through `kiro-cli chat --list-sessions`, models through `--list-models`, switches models in chat, and offers Launcher default / Allow all (Allow once, never Allow always); declares `caps.supervision_policy`: a supervised conversation runs on its own agent `~/.kiro/agents/persona-sup-<native id>.json` (a full copy of `chat.defaultAgent` with the policy appended to its prompt), started with `--agent` and moved there with `session/set_mode` when `session/load` restores the session's previously saved agent; declares `caps.readonly`: a plan start runs on its own read-only agent `~/.kiro/agents/persona-ro-<id>.json` (read, search and web tools only, no shell, no MCP); declares `caps.keep_always`: Kiro is only ever answered Allow once, and a write card carries its single absolute `path` as `file_path` too, for directory-scoped hub rules; declares `caps.assistant_environment`: the node's `env` goes to the conversation's dedicated worker, which runs on `~/.kiro/agents/persona-assistant.json`, a copy of `chat.defaultAgent` without local auto-approvals (an allowed-command prefix becomes a deny rule for every other command), so every write and command is asked of Persona; renames a conversation in the `title` of Kiro's session file (`caps.rename`) and closes one by ending its turn and worker and clearing its policy and read-only agent files (`caps.close`, not reversible); no message queue, fork or rewind | `integrations/kiro/README.md` |
 | Antigravity CLI (`antigravity`) | `integrations/antigravity/companion.mjs`: companion process; reads CLI transcripts and runs terminal-less Agent and assistant sessions through `agy acp` | "Antigravity CLI" below |
 | Antigravity Desktop (`antigravity-desktop`) | `integrations/antigravity/desktop.mjs`: embedded `persona-antigravity-runtime` desktop companion, auto-supervised on macOS by `personad` via `server/internal/node/agydesktopbridge.go` while Antigravity Desktop is running and no external desktop companion is connected | "Antigravity Desktop (macOS)" below |
 | Managed Agents (`managed-agents`, configurable) | `integrations/managed-agents/companion.mjs`: standalone companion for Volcengine Ark Managed Agents and compatible endpoints (cloud or self-hosted, the user's own key); reads sessions over the REST API, sends, interrupts, starts, and answers tool confirmations and question / plan tools on the phone; `--listen` makes it a daemon | `docs/integrations/managed-agents.md` |
@@ -1225,7 +1233,7 @@ the ordinary probe. The foreground limit still applies. Open approval and questi
 
 At the limit a verified final export completes the turn. A coordinator explicitly parked in `swarm_wait` can return
 the foreground to idle while its rostered workers continue. A worker must be running in the native summary and
-have recent writes to its own conversation files. Otherwise an unresolved turn gives the user an unknown-result
+have recent writes to its own conversation files or background task logs. Otherwise an unresolved turn gives the user an unknown-result
 notice with a prompt to reconcile the conversation before retrying. The notice follows the companion's locale.
 An exported report becomes visible through the existing transcript cursor. Subsequent model work can open another
 foreground segment. Transport updates, a steer write, and background log growth leave the deadline in place.
@@ -1647,6 +1655,33 @@ the checkpoint. A runtime without checkpoint notifications releases waiting inpu
 a compaction close to the model's hard limit: one the node starts at an Assistant conversation's turn end below it
 lets input reach the queue at once, before the checkpoint (#35565;
 see `docs/assistant/assistant.md`, "Antigravity idle compaction").
+
+For a task already loaded on a local Antigravity ACP worker, `capabilities.idle_compact_if_full` lets
+`agent_send` and wait wakes request checked compaction with both `compact_if_full: true` and
+`require_idle_compact: true` on `session.send`. Without that announcement, managers send ordinary task input.
+Older managers send only `compact_if_full` on nearly full wakes. That flag alone remains best effort on Agy,
+including terminal panes and busy tasks. The companion confirms it has the worker and the node checks
+ownership and safe idle state. Older nodes or companions, remote agents, terminal panes, unmanaged
+sessions, tasks with a pending model change or a remapped rewind history, and busy or stopped tasks
+omit the capability. Ordinary sends keep their existing behavior.
+This capability grants neither a deferred send nor a resume.
+
+Under the input lock the node checks usage again. Below 85% or without a known window it sends directly.
+At 85% or above, it shares the idle compaction quota, cooldown and concurrency limit but skips the idle timer.
+The silent maintenance prompt carries a fresh `compaction_generation`. Only its matching
+`session.compaction.settled` with `generation`, `checkpoint: true` and no error allows delivery.
+Before writing the prompt, the companion reads the native trajectory tail on the loaded worker with
+`disableRehydration`. It starts at the last exported step so it can count native steps still waiting for
+export. An empty or partial response fails closed. Polling and settlement both require a completed checkpoint
+on the same history branch, past both boundaries, with a creation time at or after the prompt write began.
+A missing or ambiguous timestamp cannot authorize delivery.
+
+Both requests pin the worker, child process and loaded session through the actual ACP write. The final
+`session.send` carries `require_idle: true`, the original client message ID and, after compaction,
+`require_compaction_generation`. Only the loaded session that proved that generation can consume it.
+Compaction invalidates the Persona tool receipt. The companion can renew it with `session/resume` on
+that same live process with unchanged settings. It cannot start a replacement, reload an evicted session
+or replay a rejected prompt. A refusal before the write returns `compact_failed` with `delivered: "none"`.
 
 The prompt can stay open after the checkpoint, for example when a restart notice wakes the model and it leaves a
 background command running. Once exported work follows the checkpoint, the queued messages are steered into

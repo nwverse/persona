@@ -1,7 +1,9 @@
 package kb
 
 import (
+	"context"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -79,7 +81,22 @@ func (it Item) taggingChanged(old *Item) bool {
 		// The list copy never carried Content; compare a fingerprint of the decoded body and the body metadata.
 		contentChanged = it.contentSum != old.contentSum || it.BodyHash != old.BodyHash || it.BodyBytes != old.BodyBytes
 	}
-	return it.Title != old.Title || contentChanged || it.BodyState != old.BodyState || !it.At.Equal(old.At)
+	return it.Title != old.Title || contentChanged || it.BodyState != old.BodyState || !it.At.Equal(old.At) ||
+		taggingSignalUpgrade(it.Signals, old.Signals)
+}
+
+// taggingSignalUpgrade reports a newly added signal that changes how the item concerns the owner. Viewed-only
+// changes and signal removals do not invalidate an existing tag result.
+func taggingSignalUpgrade(next, old []string) bool {
+	for _, signal := range next {
+		switch signal {
+		case kbwire.SignalAuthored, kbwire.SignalMentions, kbwire.SignalCommentMentions:
+			if !slices.Contains(old, signal) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (it Item) bodyChanged(old *Item) bool {
@@ -142,7 +159,49 @@ func (e *Engine) SearchCoverageText(query, kind string, messages bool, limit int
 // SearchCoverage runs one search and returns its rendered text, coverage counters, truncation state and whether
 // alias OR groups were active. The multiple return values avoid adding an exported legacy-package record type.
 func (e *Engine) SearchCoverage(query, kind string, messages bool, limit int, skipPath func(string) bool, skip ...func(string) bool) (string, int, []string, bool, bool) {
+	text, total, ids, truncated, alias, _, _ := e.SearchCoverageContext(context.Background(), query, kind, messages, limit, skipPath, skip...)
+	return text, total, ids, truncated, alias
+}
+
+// SearchCoverageContext is SearchCoverage with foreground admission, a caller deadline and a partial result. partial
+// is true when the context ended before every candidate was visited; the returned hits are only those found before
+// the stop. err is set only when the call could not acquire a scan slot before its context ended.
+func (e *Engine) SearchCoverageContext(ctx context.Context, query, kind string, messages bool, limit int, skipPath func(string) bool, skip ...func(string) bool) (string, int, []string, bool, bool, bool, error) {
+	start := time.Now()
+	release, err := e.beginSearch(ctx)
+	if err != nil {
+		return "", 0, nil, false, false, false, err
+	}
+	defer release()
 	c := &searchCoverage{maxCount: max(10*limit, 500), ids: []string{}}
-	report := e.searchTieredCovered(c, query, kind, messages, limit, skipPath, skip...)
-	return formatScopedSearch(report, kind), c.total, c.ids, c.full() || c.total > len(report.Hits), report.AliasExpanded
+	report := e.searchTieredCovered(ctx, c, query, kind, messages, limit, skipPath, skip...)
+	partial := ctx.Err() != nil
+	truncated := c.full() || c.total > len(report.Hits)
+	e.logSlowSearch(start, len(report.Hits), partial)
+	return formatScopedSearch(report, kind), c.total, c.ids, truncated, report.AliasExpanded, partial, nil
+}
+
+// SearchCoverageScoped is SearchCoverage with an optional per-file text scrubber applied before matching
+// (used by scoped guest readers to strip excluded metadata fields and timeline sources before scanning,
+// and skip probing extraDirs).
+func (e *Engine) SearchCoverageScoped(query, kind string, messages bool, limit int, skipPath func(string) bool, scrubText func(rel, raw string) string, skip ...func(string) bool) (string, int, []string, bool, bool) {
+	text, total, ids, truncated, alias, _, _ := e.SearchCoverageScopedContext(context.Background(), query, kind, messages, limit, skipPath, scrubText, skip...)
+	return text, total, ids, truncated, alias
+}
+
+// SearchCoverageScopedContext is SearchCoverageContext with an optional per-file text scrubber applied
+// before matching and extraDirs probing disabled (for scoped guest readers).
+func (e *Engine) SearchCoverageScopedContext(ctx context.Context, query, kind string, messages bool, limit int, skipPath func(string) bool, scrubText func(rel, raw string) string, skip ...func(string) bool) (string, int, []string, bool, bool, bool, error) {
+	start := time.Now()
+	release, err := e.beginSearch(ctx)
+	if err != nil {
+		return "", 0, nil, false, false, false, err
+	}
+	defer release()
+	c := &searchCoverage{maxCount: max(10*limit, 500), ids: []string{}}
+	report := e.searchTieredCoveredWithScrub(ctx, c, query, kind, messages, limit, skipPath, scrubText, true, skip...)
+	partial := ctx.Err() != nil
+	truncated := c.full() || c.total > len(report.Hits)
+	e.logSlowSearch(start, len(report.Hits), partial)
+	return formatScopedSearch(report, kind), c.total, c.ids, truncated, report.AliasExpanded, partial, nil
 }

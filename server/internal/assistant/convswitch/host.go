@@ -48,7 +48,7 @@ type RotationPolicy interface {
 
 // Host is what the switch book takes from the rest of the assistant: the platform's base and routes, and what it asks
 // of the other parts, each the root Service's member it names (docs/server/architecture.md "The assistant root
-// package"). The root's convswitch_wire.go implements it.
+// package"). kernel/assembly implements it with narrow root callbacks.
 type Host interface {
 	platform.Base
 	platform.Routes
@@ -60,7 +60,7 @@ type Host interface {
 	ConversationSwitch() ConversationSwitch
 	// ConfirmOutbound is Service.confirmOutbound: the owner's confirmation of the tool's batch on the phone (1 uses).
 	ConfirmOutbound(ctx context.Context, machine string, self string, tool string, text string, summary string, input json.RawMessage) (bool, string, error)
-	// ConversationSwitchBlocked is Service.conversationSwitchBlocked: work other than the active turn
+	// ConversationSwitchBlocked reports whether work other than the active turn
 	// prevents a switch. needsYou separately identifies a pending question, approval or interaction so a fresh
 	// segment asks the person to answer it first instead of reporting generic background blockage.
 	ConversationSwitchBlocked(machine string, id string, row proto.Session, fresh bool) (blocked, needsYou bool)
@@ -97,9 +97,18 @@ type Policy func(context.Context, *ConversationSwitchState, time.Time) bool
 // Component coordinates batch progress and schedules background checks.
 type Component struct {
 	host                 Host
+	sameMachine          func(a, b string) bool
 	policies             []Policy
 	conversationSwitches conversationSwitchBook
 }
 
 // New runs policies in order on each working copy.
-func New(h Host, policies ...Policy) *Component { return &Component{host: h, policies: policies} }
+func New(h Host, policies ...Policy) *Component {
+	return NewWithMachines(h, func(a, b string) bool { return a == b }, policies...)
+}
+
+// NewWithMachines lets the journal recognize a computer after its id changes.
+// Keep the original item intact for receipt and version checks.
+func NewWithMachines(h Host, sameMachine func(a, b string) bool, policies ...Policy) *Component {
+	return &Component{host: h, sameMachine: sameMachine, policies: policies}
+}

@@ -423,6 +423,7 @@ class HttpAssistantManagement private constructor(
         val _ = request(
             method = "DELETE",
             segments = listOf("api", "v1", "assistant", "conversations", session.sessionId, "model"),
+            query = buildMap { if (session.machineId.isNotBlank()) put("machine_id", session.machineId) },
             client = modelPickHttp,
         )
     }
@@ -923,6 +924,15 @@ class HttpAssistantManagement private constructor(
         assistant("GET", "leaders").list("leaders")
     } catch (failure: HubFailure) {
         if (failure.status == 404 || failure.status == 405) throw GovernanceUnsupportedException("Leaders unavailable") else throw failure
+    }
+
+    override suspend fun directionNotes(id: String): DirectionLeader? {
+        require(id.isNotBlank() && '/' !in id && '\\' !in id)
+        return try {
+            JsonCodec.decodeFromJsonElement<DirectionLeader>(assistant("GET", "directions", id))
+        } catch (failure: HubFailure) {
+            if (failure.status == 404 || failure.status == 405) null else throw failure
+        }
     }
 
     override suspend fun updateDirectionNotes(id: String, notes: String, notesAt: String?): DirectionNotesResult {

@@ -4,12 +4,21 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"net/http"
+
+	"github.com/nwverse/persona/server/internal/assistant/healthtell"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/trackdispatch"
+	"github.com/nwverse/persona/server/internal/assistant/views"
+	"github.com/nwverse/persona/server/internal/assistant/workouts"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/healthhost"
 	"path"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/privacy"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
@@ -18,6 +27,75 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// healthTell constructs Tell Health lazily, including for services built as test literals.
+func (s *Service) healthTell() *healthtell.Component {
+	if c := s.healthTells.Load(); c != nil {
+		return c
+	}
+	s.healthTells.CompareAndSwap(nil, assembly.NewHealthTell(s, s, s, assembly.HealthTellPorts{
+		AnswerOnly: func(r *http.Request) bool { return r.Header.Get(RoleHeader) == roleAnswer },
+		ClaudeHealthStart: func(ctx context.Context, machine string) bool {
+			return trackdispatch.IsClaudeHealthStart(ctx, s.models(), machine, s.spaceConversationDispatch(ctx, SpaceHealth))
+		},
+		HealthDisabled: func() bool { return !s.healthOn() },
+		MachineID:      func(ctx context.Context) string { return s.settings(ctx).MachineID },
+		NoteReportTurn: s.noteReportTurn,
+		SendText: func(ctx context.Context, ref SessionRef, text, clientMsgID string) error {
+			params, err := s.SendParams(ctx, SendParams{MachineID: ref.MachineID, SessionID: ref.SessionID,
+				Params: map[string]any{"session_id": ref.SessionID, "text": text, "client_msg_id": clientMsgID}})
+			if err != nil {
+				return err
+			}
+			return s.sendOnce(ctx, ref.MachineID, params)
+		},
+		SendUnknown: sendUnknown,
+		StartUserSignedIn: func(ctx context.Context, p StartParams) (proto.Session, error) {
+			return s.startUserWith(ctx, p, s.startSignedIn)
+		},
+		TrainingChatOpen: s.healthTrainingChatOpen,
+		UserSpoke:        s.UserSpoke,
+	}))
+	return s.healthTells.Load()
+}
+
+// workouts makes the stateless workout-upload component on each use; its ports read the current Health layer and
+// schedule.
+func (s *Service) workouts() *workouts.Component {
+	return assembly.NewWorkouts(s, s, assembly.WorkoutsPorts{
+		HealthWorkoutReceived: s.healthWorkoutReceived,
+		HealthWorkoutReport:   s.healthTell().WorkoutReport,
+		HealthClaimed:         s.healthClaimed,
+		HealthWorkoutsBlocked: func(ctx context.Context) bool { return healthhost.WorkoutsBlocked(s.healthProjection(ctx, false)) },
+		HealthExtensions:      healthhost.NewClaimedWorkouts(s.ext),
+		LockedSchedule:        func(ctx context.Context) (*schedule.Schedule, error) { return s.schedule().LockedSchedule(ctx) },
+		SaveLocked:            func(sc *schedule.Schedule, tasks []schedule.Task) error { return s.schedule().SaveLocked(sc, tasks) },
+	})
+}
+
+// healthBridge builds the CLAIMED plugin's host-action bridge on demand; it owns no Service field.
+func (s *Service) healthBridge() *healthtell.Bridge {
+	return healthtell.NewBridge(s.healthTell(), s.workouts(), func(ctx context.Context) assistantwire.HealthStateResult {
+		hello := s.hello(ctx)
+		return assistantwire.HealthStateResult{Enabled: s.healthOn(), Claimed: s.healthClaimed(ctx), Standby: hello.Assistant.Standby, Quiet: hello.QuietPush, Timezone: s.settings(ctx).Timezone}
+	})
+}
+
+func (s *Service) healthTrainingChatOpen(ctx context.Context, machine, session string, ongoing bool) bool {
+	if s.conversationAvailable(ctx, machine, session) != nil {
+		return false
+	}
+	if ongoing {
+		row, ok := s.session(ctx, machine, session)
+		target := cmp.Or(string(row.ExecutionMachineID()), machine)
+		_, installed := s.device(ctx, target)
+		archived, err := s.archiveSnapshot(ctx)
+		return ok && installed && err == nil && archived[session] == nil &&
+			row.Assistant && row.Space == SpaceHealth && !row.Archived && !row.IsDeleted()
+	}
+	_, ok := s.schedule().TaskSourceCwd(ctx, schedule.Task{Space: SpaceHealth, MachineID: machine, SessionID: session})
+	return ok
+}
 
 // The health space (docs/assistant/health.md, #2691): conversations about health run in a directory of their own so
 // their instructions, memory, and default privacy categories stay scoped to the space.
@@ -211,7 +289,6 @@ func (s *Service) todoPolicyBlocked(ctx context.Context, hintMachine string, t T
 		return s.trackPolicy(ctx, noted[id]).blocksTaskTransfer(toMain...)
 	})
 }
-
 func liveAssistant(row proto.Session, manager string) bool {
 	return row.Assistant && !row.IsDeleted() && !row.HiddenByDirectory() && (row.Manager == "" || row.Manager == manager)
 }
@@ -243,7 +320,7 @@ func (s *Service) internalAgentSendSafe(ctx context.Context, machine, self strin
 	if !known || !liveAssistant(source, s.id) {
 		return proto.Session{}, false
 	}
-	if _, guest, err := s.guestOf(ctx, home, self); err != nil || guest || s.justMeNow(home, self) {
+	if _, guest, err := s.guestOf(ctx, home, self); err != nil || guest || s.meetingHooks().JustMeNow(home, self) {
 		return proto.Session{}, false
 	}
 	targetID := s.canonical(target.ID)
@@ -263,7 +340,7 @@ func (s *Service) internalAgentSendSafe(ctx context.Context, machine, self strin
 	if liveTarget.SourceKind == proto.SourceRuntime && !liveTarget.StartedByPersona {
 		return proto.Session{}, false
 	}
-	if _, guest, err := s.guestOf(ctx, targetID, liveTarget.SessionID); err != nil || guest || s.justMeNow(targetID, liveTarget.SessionID) {
+	if _, guest, err := s.guestOf(ctx, targetID, liveTarget.SessionID); err != nil || guest || s.meetingHooks().JustMeNow(targetID, liveTarget.SessionID) {
 		return proto.Session{}, false
 	}
 	sourceSpace := runSpace(source)
@@ -320,15 +397,8 @@ func (s *Service) ownedAgentFollowUp(ctx context.Context, machine, self string, 
 // sameOwnerInternalAgentSend reports whether an agent_send from (machine, self) to (target, agent)
 // stays strictly inside the owner's own managed workspace on a non-isolated, non-redacting track.
 func (s *Service) sameOwnerInternalAgentSend(ctx context.Context, machine, self string, target Device, agent proto.Session) bool {
-	_, ok := s.internalAgentSendSafe(ctx, machine, self, target, agent)
-	return ok
-}
-
-func (s *Service) confirmAgentSend(ctx context.Context, internalDelegation bool, machine, self string, target Device, agent proto.Session, text, summary string, input json.RawMessage) (bool, string, error) {
-	if internalDelegation {
-		return true, "", nil
-	}
-	return s.confirmOutboundTo(ctx, machine, self, target.ID, agent.SessionID, false, "agent_send", text, summary, input)
+	live, ok := s.internalAgentSendSafe(ctx, machine, self, target, agent)
+	return ok && !outboundonce.IndependentDesktop(live)
 }
 
 // custodyBoundaryInside says whether handing outbound text from conversation (callerMachine, self) to target stays
@@ -350,7 +420,7 @@ func (s *Service) custodyBoundaryInside(ctx context.Context, callerMachine, self
 		home = s.canonical(cfg.MachineID)
 	}
 	if home != "" {
-		if s.outwardReader(ctx, home, self) || s.justMeNow(home, self) {
+		if s.outwardReader(ctx, home, self) || s.meetingHooks().JustMeNow(home, self) {
 			return false
 		}
 		if _, guest, err := s.guestOf(ctx, home, self); err != nil || guest {
@@ -374,7 +444,7 @@ func (s *Service) custodyBoundaryInside(ctx context.Context, callerMachine, self
 			return false
 		}
 	}
-	if _, guest, err := s.guestOf(ctx, targetID, targetSession); err != nil || guest || s.justMeNow(targetID, targetSession) {
+	if _, guest, err := s.guestOf(ctx, targetID, targetSession); err != nil || guest || s.meetingHooks().JustMeNow(targetID, targetSession) {
 		return false
 	}
 	liveTarget, ok := s.session(ctx, targetID, targetSession)
@@ -436,10 +506,9 @@ func (s *Service) confirmOutbound(ctx context.Context, machine, self, tool, text
 // descendant being launched when newDescendant is true). Handing work to one's own custody descendant stays inside the
 // boundary; a source space whose default categories require confirmation (such as health) still confirms every time.
 func (s *Service) confirmOutboundTo(ctx context.Context, machine, self, targetMachine, targetSession string, newDescendant bool, tool, text, summary string, input json.RawMessage) (allowed bool, outcome string, err error) {
-	space, known := s.selfSpace(ctx, self)
-	if _, ok := ctx.Value(ownerConfirmedKey{}).(bool); ok && known && !s.trackPolicy(ctx, space).ConfirmOutbound {
-		return true, "", nil // fresh confirmation covers these words, never an isolated track boundary
-	}
+	return s.confirmOutboundHandoff(ctx, machine, self, targetMachine, targetSession, newDescendant, nil, tool, text, summary, input)
+}
+func (s *Service) outboundAllowed(ctx context.Context, machine, self, targetMachine, targetSession string, newDescendant bool, tool, text, space string, known bool) bool {
 	boundary := privacy.BoundaryOutside()
 	// Empty targets are outside by default. Only local task storage and a verified
 	// managed workspace have an implicit destination on the same machine.
@@ -458,7 +527,17 @@ func (s *Service) confirmOutboundTo(ctx context.Context, machine, self, targetMa
 	}
 	verdict, _ := s.privacyDecide(ctx, text, self, space, boundary)
 	unverifiedMainRelay := !known && tool == "conversation_send" && s.isMain(ctx, targetSession)
-	if verdict.Allows() && !unverifiedMainRelay {
+	return verdict.Allows() && !unverifiedMainRelay
+}
+
+// A new desktop assignment needs the owner's decision even for ordinary text. Use the same
+// card, exact-proposal cache and live source checks when privacy also requires confirmation.
+func (s *Service) confirmOutboundHandoff(ctx context.Context, machine, self, targetMachine, targetSession string, newDescendant bool, desktop *proto.Session, tool, text, summary string, input json.RawMessage) (allowed bool, outcome string, err error) {
+	space, known := s.selfSpace(ctx, self)
+	if _, ok := ctx.Value(ownerConfirmedKey{}).(bool); ok && desktop == nil && known && !s.trackPolicy(ctx, space).ConfirmOutbound {
+		return true, "", nil // fresh confirmation covers these words, never an isolated track boundary
+	}
+	if desktop == nil && s.outboundAllowed(ctx, machine, self, targetMachine, targetSession, newDescendant, tool, text, space, known) {
 		return true, "", nil
 	}
 	home := machine
@@ -469,20 +548,14 @@ func (s *Service) confirmOutboundTo(ctx context.Context, machine, self, targetMa
 	if self != "" && home != "" {
 		_, wasPresent = s.session(ctx, home, self)
 	}
-	source := cardSecretForm
-	// Approval belongs to this exact proposal, track and decision authority, including cache hits.
-	key := outboundonce.Key(self, tool, text, summary, space, source, string(input))
-	allowed, outcome, err = s.outbound.Confirm(ctx, key, func() (bool, string, error) {
+	proposal := outboundonce.NewProposal(self, tool, text, summary, input, desktop)
+	return s.outbound.ConfirmProposal(ctx, proposal, space, cardSecretForm, targetMachine, targetSession, func() (bool, string, error) {
 		l := s.lang(ctx)
-		now := time.Now().UTC()
-		ix := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: home, SessionID: self, Kind: proto.IxPermission, ToolName: tool,
-			Summary: s.outboundSummary(ctx, l, space, summary), ToolInput: input, SessionTitle: "Persona",
-			OwnerProposal: true, Reason: "only_owner_knows: authorize sensitive information across this data boundary",
-			CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute)}
+		ix := proposal.Permission("ix_"+randomHex(6), home, l, s.outboundSummary(ctx, l, space, summary), desktop != nil && (!known || s.trackPolicy(ctx, space).ConfirmOutbound))
 		if c, ok := s.session(ctx, home, self); ok {
 			ix.Cwd = c.Cwd
 		}
-		r, err := s.ask(withCard(ctx, source), ix)
+		r, err := s.ask(withCard(ctx, cardSecretForm), ix)
 		if err != nil {
 			return false, "", err
 		}
@@ -501,7 +574,6 @@ func (s *Service) confirmOutboundTo(ctx context.Context, machine, self, targetMa
 		}
 		return true, r.Outcome(), nil
 	})
-	return allowed, outcome, err
 }
 
 // outboundNotDone is what a tool tells the model when confirmOutbound did not let it go (outcome: how its card ended):
@@ -531,4 +603,32 @@ func (s *Service) outboundSummary(ctx context.Context, l i18n.Lang, space, what 
 		return i18n.T(l, "assistant-health.outbound", i18n.Args{"what": what})
 	}
 	return i18n.T(l, "assistant-health.sensitive_outbound", i18n.Args{"what": what})
+}
+
+func (s *Service) Claimed(ctx context.Context) bool { return s.healthClaimed(ctx) }
+func (s *Service) ClaimSpaceKnown(ctx context.Context, m, n string) (string, bool) {
+	return s.callerSpaceKnown(ctx, m, n, false)
+}
+func (s *Service) ClaimGuest(ctx context.Context, m, n string) (bool, error) {
+	_, g, e := s.guestOf(ctx, m, n)
+	return g, e
+}
+func (s *Service) ClaimVisitor(ctx context.Context, m, n string) string { return s.visitor(ctx, m, n) }
+func (s *Service) ClaimViewStore() views.ViewStore                      { st, _ := s.store().(views.ViewStore); return st }
+func (s *Service) ClaimToolSource() any                                 { return s.ext }
+func (s *Service) ClaimConversationEvent(ctx context.Context, c string, ev assistantwire.AssistantViewEvent) {
+	s.conversationEvent(ctx, c, ev)
+}
+func (s *Service) ClaimCardShown(ctx context.Context, card assistantwire.StrengthCard) {
+	healthHost{s: s}.CardShown(ctx, card)
+}
+func (s *Service) LegacyHealthOn(ctx context.Context) bool { return s.legacyHealthOn() }
+func (s *Service) LegacyTool(ctx context.Context, call healthhost.ToolCall) (string, error) {
+	return s.healthMod.Tool(ctx, call)
+}
+func (s *Service) LegacyWorkoutReport(ctx context.Context, id, language string) (assistantwire.StrengthReportPrompt, bool, error) {
+	return s.healthMod.WorkoutReport(ctx, id, language)
+}
+func (s *Service) LegacyCardAction(ctx context.Context, in healthhost.CardAction) (healthhost.CardResult, error) {
+	return s.healthMod.CardAction(ctx, in)
 }

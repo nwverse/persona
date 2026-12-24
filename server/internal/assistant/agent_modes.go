@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -19,9 +20,7 @@ import (
 
 const agentModesWait = 90 * time.Second
 
-type agentModesArgs struct {
-	Machine, SessionID, Model, Effort, PermissionMode string
-}
+type agentModesArgs struct{ Machine, SessionID, Model, Effort, PermissionMode string }
 
 func (s *Service) toolAgentModes(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
 	m, sid, model, effort, perm, err := agentwait.DecodeAgentModesArgs(args)
@@ -102,10 +101,12 @@ func (s *Service) toolAgentModes(ctx context.Context, machine, self string, args
 
 	appliedChanges := agentwait.FormatAgentModesChanges(c.PermissionMode, a.Model, a.Effort, effPerm)
 	s.logf("agent_modes %s on %s: %s (from %s)", short(c.SessionID), am.ID, appliedChanges, short(self))
-	if reply.Changed != nil && !*reply.Changed && reply.Applied != "restart" && reply.PendingEffort == "" && !reply.Queued {
+	if reply.Changed != nil && !*reply.Changed && reply.Applied != "restart" && reply.Applied != "queued" && reply.PendingEffort == "" && !reply.Queued {
 		return fmt.Sprintf("%s on %s already matched (%s): nothing changed.", agentLabel(c), am.Name, appliedChanges), nil
 	}
-	if notes := agentwait.AgentModesNotes(reply.Applied, reply.PendingEffort, reply.Queued); len(notes) > 0 {
+	// A Codex pane can acknowledge a next-turn selection with applied alone.
+	queuedPick := reply.Queued || (reply.Applied == "queued" && effPerm == "" && c.Agent == "codex")
+	if notes := agentwait.AgentModesNotes(reply.Applied, reply.PendingEffort, queuedPick); len(notes) > 0 {
 		return fmt.Sprintf("Updated %s on %s: %s (%s).", agentLabel(c), am.Name, appliedChanges, strings.Join(notes, "; ")), nil
 	}
 	return fmt.Sprintf("Updated %s on %s: %s.", agentLabel(c), am.Name, appliedChanges), nil
@@ -154,8 +155,7 @@ func stoppedClaudeModesTarget(c proto.Session) bool {
 	return !c.Assistant && c.SourceKind == "" && c.AgentSurface != "desktop" && (c.Agent == "" || c.Agent == "claude")
 }
 
-// isReadonlyTaskSession reports whether machine/sid is currently executing an open read-only task from a started plan.
-// Any store error fails closed so permission_mode changes cannot bypass read-only enforcement during an outage.
+// isReadonlyTaskSession reports an open read-only started-plan task; store errors fail closed against permission changes.
 func (s *Service) isReadonlyTaskSession(ctx context.Context, machine, sid string) (bool, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return false, err
@@ -169,7 +169,9 @@ func (s *Service) isReadonlyTaskSession(ctx context.Context, machine, sid string
 		return false, err
 	}
 	for _, plan := range plans {
-		if plan.State == planStarted && slices.ContainsFunc(plan.Tasks, func(t PlanTask) bool { return t.TodoID == todo.ID && t.Readonly }) {
+		if plan.State == planStarted && slices.ContainsFunc(plan.Tasks, func(t PlanTask) bool {
+			return t.TodoID == todo.ID && assistantwire.TaskEnforcesReadonly(t.Readonly, t.Resolved)
+		}) {
 			return true, nil
 		}
 	}

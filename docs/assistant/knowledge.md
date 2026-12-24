@@ -285,6 +285,27 @@ so no two write the same files at once:
 - **index**: the search index ("Search index" below; `.search/`, which only this lane writes). A run reads the files changed since the
   last one and calls no model; its first run on an existing archive reads every file, which is why it does not share a lane.
 
+The archive, topics, organize, titles, minutes and recap lanes share a global heavy-work limit (two runs ordinarily, one while the
+foreground database pool is waiting or full, IO pressure/load is high, or a KB read is recent). A deferred lane stays due and starts at a
+later round, so no scheduled work is dropped; ordinary concurrency returns after a stable quiet window. The index lane uses the same
+signals: its periodic full stat scan is spaced further apart while restricted, a first build waits for a quiet moment, and a running update
+pauses between file batches and index merges while a search is active. Searches take at most two concurrent scan slots, honor their
+caller's cancellation between files, and honor that cancellation while waiting for the index-state lock; an interactive query returns the matches found inside
+its read budget with a partial marker instead of continuing after the caller's deadline. One-time open maintenance also runs from the
+archive lane after the engine is published, so a cold open does not hold the first search behind project and index-file housekeeping.
+
+Heavy disk work also coordinates with host tools that load the same disk, such as a scheduled backup of the data directory (#39909).
+Before it touches the disk, it takes the data directory's heavy-disk lock (`<data dir>/.heavy-disk.lock`, or the path in
+`PERSONA_HEAVY_DISK_LOCK`) with `flock(2)` `LOCK_EX | LOCK_NB`. This covers the one-time open maintenance, the archive lane's
+full-archive scan (compression, project rewrites, finished projects), recording retention, the daily prune, the index lane and the
+`kb/stats` entry-count scan and disk walk. A host tool takes the same lock on the same file. Persona never truncates, renames, recreates or removes the file,
+and never changes its mode, because both sides must lock the same inode; an existing read-only file owned by the same user is enough.
+Taking the lock never waits. When another process holds it, the step stays due, logs one
+`kb: heavy-disk: step=<step> action=yield reason=lock_held` line, and retries in a later round. The index update, count scan and disk walk give
+the lock back while they wait out pressure at a yield point. If a host tool takes the lock meanwhile, they end early as a deferral, not a
+failure. The archive-lane steps above also defer to host resource pressure, for at most 30 minutes in a row so they cannot starve.
+Holders inside the Manager share one hold, so the heavy-lane limit still decides how much runs at once. A lock file that cannot be
+opened at all does not stop the knowledge base: the step runs as before, and the log says `action=run_unlocked` once.
 Before starting lanes a round only checks, quickly, that the knowledge base is writable and the user's zone readable;
 moving the archive into the user's zone ("Time zones") is the archive lane's first step, so the loop never waits behind a
 lane's writes. The steps' backoffs (a failed source put off, `retryWait`) live with the manager's knowledge base, not the
@@ -328,7 +349,7 @@ the failure times and notice receipt in `assistant.kb_outage` so they survive a 
    Any other failure puts the chat off for 10 minutes, doubled with each failure in a row up to 6 hours (`compress_failures` / `compress_retry_at` in `meta.json`, cleared on success);
    a paused model connection, or no model set up for it, does not count: the chat stays due without a log line of its own, and the round's compression stops there (#10435; before, no model counted as a failure of each chat, put it off up to 6 hours and logged a line for each). Before this, a chat whose batch the model refused was sent again every round, every two minutes for days.
 3. **Evolution (evo)**: merge projects mentioned in compression into `projects/` (names or aliases equal after stripping punctuation and case are merged; otherwise create), append progress to `log.md`
-   and mark dirty. A chat the user holds to no project (`held_off_projects` in its `meta.json`, below) is not linked into any of them, nor are its people; its progress is still logged (before, it was linked again into every project it named that had not excluded it). Only aliases belonging to this project are accepted: names / aliases of other unmerged projects, single characters or two-letter abbreviations, and generic terms are rejected; at most 12 automatic aliases per project
+   and mark dirty. The progress line is dated by the messages the compression read, not by when it ran (#38893): the newest minute its window read, else the chat's last message, never later than now. A backlog compressed late (a model that failed for days, a knowledge base switched on over old history) keeps each update on its own day, so lines are appended in the order they are written, not always by date; topic distillation takes a stretch's date floor from its earliest line. A chat the user holds to no project (`held_off_projects` in its `meta.json`, below) is not linked into any of them, nor are its people; its progress is still logged (before, it was linked again into every project it named that had not excluded it). Only aliases belonging to this project are accepted: names / aliases of other unmerged projects, single characters or two-letter abbreviations, and generic terms are rejected; at most 12 automatic aliases per project
    (#2546: previously, several projects accumulated hundreds of aliases after a week and crossed into each other). Manual aliases from `kb_update` have no limit; `remove_aliases` deletes them. If several unmerged projects match a name,
    exact names outrank aliases; ties use most recently updated, not directory order.
    Aliases collected before these rules are pruned when the knowledge base opens (`PruneProjectAliases`): another unmerged project's name or slug, the project's own name, repeats, generic ones,
@@ -1055,6 +1076,10 @@ The same work often has different names in different groups. Previously the mode
 
 - **At the source**: "known projects" during compression includes each project's one-line description (`kb/known_projects`); prompts require recognizing the same work by that description, using its original name,
   and adding this group's name to aliases.
+- **Which aliases these prompts list** (#39846): the names of merged projects stay aliases beyond the bound of 12, so a project merged many times would make every known-projects list and duplicate check longer.
+  Both list all of a project's aliases up to 12; past that, every alias the prompt's text mentions (compared without case, spaces or punctuation; in a duplicate check, the other project's side is the text)
+  and then the ones added last, up to 12 (`promptAliases`). Nothing stored changes, and a name the model writes is looked up among all of them, so an old name still finds its project.
+  The prompts about one project (`kb/project`, `kb/moments_link`) list all of its aliases.
 - **The shown form is not a name** (#5824): known projects are listed as 「名字（别名、…）：一句话」 and models sometimes copied the whole line as the name, so lookups
   found nothing and a new project 「X（a、b）」 appeared; dedupe then merged the real X into it, and the copy's name was shown and copied again (2026-11-06: about 15 such projects in a day).
   The compression prompt now says the name is only the name; `FindProject` retries without the one line and trailing bracket groups (not when what is left is too generic, like 「无」);
@@ -1805,19 +1830,23 @@ and a disabled knowledge base (`kb.enabled: false`) returns 503 as before.
 
 ### Stats
 
-`GET /api/v1/kb/stats` answers `{entries, disk, search_index}` (`assistantwire.KBStats`), worked out in the manager so
-every client shows the same numbers:
+`GET /api/v1/kb/stats` answers `{entries, counts_ready, counts_pending, disk, search_index}` (`assistantwire.KBStats`),
+worked out in the manager so every client shows the same numbers:
 
-- **`entries`**: how many entries each kind's list shows (`Engine.List`, as `GET /api/v1/kb/{kind}`: a person marked
-  ignored, a document, meeting or event without a title and a merged project are in none), one field per kind, and
-  `total`, their sum. A recording counts under `recordings` whether or not an imported meeting is its too.
+- **`entries`**: how many entries each kind's list shows (`Engine.EntryCounts`, the same count as
+  `len(Engine.List(kind, ""))`: a person marked ignored, a document, meeting or event without a title and a merged
+  project are in none), one field per kind, and `total`, their sum. A recording counts under `recordings` whether or
+  not an imported meeting is its too. The scan runs in the background at most once a minute; requests return the last
+  completed snapshot. Until the first scan finishes, `counts_ready` is false, `counts_pending` is true and `entries`
+  holds zeros that mean "still counting", not a real empty knowledge base. The web Overview shows a counting state
+  until ready; older hubs omit these two fields and computed `entries` synchronously.
 - **`disk`**: the size of the files in the data directory in bytes (`kb.Store.DiskUse`: what the files hold, not the
   blocks they take; links are not followed). `bytes` leaves the search index out, since `.search/` is a cache worked
   out from the files that can be removed at any time, and `index_bytes` is the index's own, so the two add up to the
   directory. Notes directories outside it (`kb.extra_dirs`) and the history import's backups beside it
   (`kb-backups/`) are not counted. The walk stats every file, about a second at a few hundred thousand files, so the
   manager keeps a measure for 10 minutes (`kbStatsDiskEvery`) and says when it took it (`measured_at`); requests
-  during a walk wait for its answer.
+  return the last completed snapshot immediately and omit `disk` until the first walk finishes.
 - **`search_index`**: `ready` once the index's first build finished (`kb.Store.SearchIndexReady`), and `updated_at`
   when it last took in a change: the time its manifest was written, which an update does whenever it read, dropped
   or merged anything (`kb.Store.SearchIndexUpdated`; "Search index" below). Absent while there is no index; an index

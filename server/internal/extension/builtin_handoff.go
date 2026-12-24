@@ -69,6 +69,13 @@ func (row Record) VerifiedBuiltinPredecessor() bool {
 	return row.BuiltinPredecessor && row.hasOfficialMarketKey()
 }
 
+// VerifiedLegacyDataOwner authorizes the predecessor's global, pre-isolation data. The persistent bit is set only
+// by guardHandoff after it found and pinned the authentic old row; NewInstallation is process state and can never
+// prove it. ID == StorageKey keeps this authority in the original installation slot.
+func (row Record) VerifiedLegacyDataOwner() bool {
+	return row.LegacyDataOwner && row.ID == row.StorageKey() && !row.InstalledAt.IsZero() && row.VerifiedBuiltinPredecessor()
+}
+
 // Stored provenance alone cannot authorize a new handoff. The host also
 // checks the identity and signature of the market before superseding a package.
 func (row Record) hasOfficialMarketKey() bool {
@@ -111,7 +118,7 @@ func (r *Registry) checkAutoHandoffPreview(ctx context.Context, old *Extension, 
 		return err
 	}
 	id := old.Record.ID
-	if !r.autoHandoffs[id] || !old.Record.Enabled || old.bootstrapFailed || old.PendingBuiltin != nil ||
+	if !r.autoHandoffs[id] || old.Record.MemoryOnlyBuiltin() || !old.Record.Enabled || old.bootstrapFailed || old.PendingBuiltin != nil ||
 		old.Record.SupersedesPackage() || old.Record.InstalledAt.IsZero() || old.Record.UpdatedAt.IsZero() {
 		return ErrIdentity
 	}
@@ -189,16 +196,29 @@ func (r *Registry) guardHandoff(ctx context.Context, old *Extension, row *Record
 			!slices.Equal(saved.DisabledContributions, want.DisabledContributions) || !slices.Equal(saved.PackOff, want.PackOff) {
 			return ErrSettingsMoved
 		}
+		// Only this persisted row can prove continuity. A real built-in row is the original owner; an installed
+		// successor keeps the proof its own verified predecessor committed. The in-memory `want` bit is not enough.
+		row.LegacyDataOwner = want.Source == SourceBuiltin || saved.LegacyDataOwner
 		row.pinBaseline(saved)
 		row.InstalledAt = saved.InstalledAt
 		return nil
 	}
-	if want.Source != SourceBuiltin || !want.InstalledAt.IsZero() {
+	if want.Source != SourceBuiltin || !want.InstalledAt.IsZero() && !want.MemoryOnlyBuiltin() {
 		return ErrIdentity
 	}
+	// No stored predecessor: this is a new installation even when a compiled built-in is serving the slot.
+	row.LegacyDataOwner = false
 	row.ExpectedID, row.ExpectedVersion = "", ""
+	row.ExpectedSource, row.ExpectedOrigin = "", nil
+	row.ExpectedConfig = nil
 	row.NewInstallation = true
-	row.InstalledAt = r.now()
+	if want.InstalledAt.IsZero() {
+		row.InstalledAt = r.now()
+	} else {
+		// A memory-only built-in keeps the runtime generation it started with; the signed package is inserted
+		// as the first real installation row, never as an update to a row that is not there.
+		row.InstalledAt = want.InstalledAt
+	}
 	return nil
 }
 

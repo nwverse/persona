@@ -102,6 +102,9 @@ type Options struct {
 	// NodeCalls are the manager's own calls to a node right after the hub's part of its connection (the launchers
 	// added in Persona, with their keys: the assistant holds those); nil: none.
 	NodeCalls func(ctx context.Context, machine string) []devicewire.NodeCall
+	// LocalLaunchers says whether machine has a launcher registered as the computer's own CLI: a node not yet sent it
+	// would run its shell launcher of the same name, so a call that runs a launcher waits for the catalog. nil: none.
+	LocalLaunchers func(ctx context.Context, machine string) bool
 	// DialRelay opens the hub's relay channel (devicewire.RelayPath) with query.
 	DialRelay func(ctx context.Context, query string) (Relay, error)
 	// Connected says whether the connection to the hub is up now (nil: always).
@@ -812,6 +815,20 @@ func (d *Devices) forward(machine, event string, params any) {
 	}
 }
 
+// Keep admission refusals distinct from a timeout after the RPC began.
+// Both the hub relay and direct manager calls pass these checkpoints.
+func markNodePreflight(method string, invoked *bool, result *error) {
+	if !*invoked && *result != nil && assistantwire.TracksSessionWrite(method) {
+		if re, ok := errors.AsType[*rpc.Error](*result); ok {
+			switch re.Code {
+			case devicewire.CodeHeld, codeHeldAhead, codeHeldFull:
+				return // Preserve the queue's explicit acceptance or refusal.
+			}
+		}
+		*result = rpc.NotSent(*result)
+	}
+}
+
 // Call is devices.call: a call to a machine's node, coded for the hub (no_device, machine_offline, node_closed;
 // the node's own coded errors as they are; held for a session.send that may be, held.go). A read of a computer being
 // updated says so instead of waiting (deploy_reads.go).
@@ -822,13 +839,15 @@ func (d *Devices) Call(ctx context.Context, p devicewire.NodeCall) (json.RawMess
 	}
 	out, err := d.callNode(ctx, p)
 	if err = settle(err); err != nil {
-		return nil, wireError(err)
+		return nil, buswire.EncodeDispatchError(err, wireError(err))
 	}
 	return out, nil
 }
 
 // callNode is Call with its errors as they are: a held message's delivery tells what wrote nothing apart (held.go).
-func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.RawMessage, error) {
+func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (_ json.RawMessage, resultErr error) {
+	invoked := false
+	defer markNodePreflight(p.Method, &invoked, &resultErr)
 	if strings.HasPrefix(p.Method, "terminal.output.") {
 		return nil, errReservedTerminalOutput
 	}
@@ -946,7 +965,6 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 	var out json.RawMessage
 	var err error
 	var routeMeta routeWriteMeta
-	invoked := false
 	if p.Method == "session.items" && isBackfillItemsParams(params) {
 		release, acqErr := d.acquireBackfillRead(ctx, m)
 		if acqErr != nil {
@@ -997,6 +1015,7 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 	if err != nil {
 		return nil, err
 	}
+	d.observeQuotaCheck(p.Method, out)
 	if p.Method == "sessions.list" { // the hub had the node list them again (its agent filters): the manager's list
 		var list struct {
 			Sessions   []proto.Session `json:"sessions"`
@@ -1359,7 +1378,9 @@ func (d *Devices) NodeAnnounced(id, capability string) bool {
 
 // CallNode is a call to a machine's node from the manager itself (the assistant's device.call): errors as the
 // hub's were (apierr.ErrOffline, rpc.ErrClosed, the node's *rpc.Error).
-func (d *Devices) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
+func (d *Devices) CallNode(ctx context.Context, id, method string, params json.RawMessage) (_ json.RawMessage, resultErr error) {
+	invoked := false
+	defer markNodePreflight(method, &invoked, &resultErr)
 	if strings.HasPrefix(method, "terminal.output.") {
 		return nil, errReservedTerminalOutput
 	}
@@ -1461,6 +1482,7 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	d.handedTrace(m.cfg.ID, handedTP)
 	var out json.RawMessage
 	_, routeMeta, err := m.callWithSessionLane(ctx, method, params, func(callParams json.RawMessage) error {
+		invoked = true
 		out = nil
 		return m.call(ctx, method, callParams, &out)
 	})
@@ -1476,10 +1498,22 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	if record {
 		m.recordModeSet(actor, sid, from, to, out)
 	}
+	d.observeQuotaCheck(method, out)
 	if method == "node.doctor" || method == "node.doctor.fix" {
 		out = m.enrichDoctor(ctx, method, params, out)
 	}
 	return out, nil
+}
+
+// Both a direct check and one relayed by the hub can publish a new snapshot on this manager's node.
+func (d *Devices) observeQuotaCheck(method string, out json.RawMessage) {
+	if method != assistantwire.DeviceLaunchersCheck {
+		return
+	}
+	var check proto.LauncherCheck
+	if json.Unmarshal(out, &check) == nil && check.QuotaRefreshed {
+		d.usageWin.invalidateQuota()
+	}
 }
 
 // ErrNoMachine: no machine has the id.

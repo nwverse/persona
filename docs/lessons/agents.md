@@ -1,5 +1,18 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## A partial Cursor login line can follow a ready composer (#39457)
+
+Cursor can leave its composer text in the PTY output before drawing a login prompt. A quiet period can end after
+only `Pr` has arrived. Treat a partial login prompt on the last visible line as pending before sending `/usage`,
+and cover the pause in a PTY fixture that records every byte. The composer shortcut `Ctrl+P` is a separate readiness case.
+
+## An agy prompt can finish before its checkpoint reaches disk (#38891)
+
+An export index can advance during the next prompt even if that prompt produced nothing. Use the
+loaded worker's native tail to include steps awaiting export when establishing the checkpoint boundary.
+The runtime socket also survives an ACP process exit. Pin the child and loaded record before asynchronous
+setup, and acknowledge a guarded send only when ACP has accepted the write.
+
 ## Codex starts MCP servers after `thread/start` returns (#38637)
 
 A `turn/start` sent right away runs with none of that server's tools. Wait with `mcpServerStatus/list`, which answers

@@ -20,8 +20,9 @@ import (
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 )
 
-// Authorizing a bot's app to read as the owner (OAuth with PKCE and offline_access, so the refresh token lasts a year),
-// on the same page right after the registration. The redirect URL (the web app's /lark-oauth) must be on the app:
+// Authorizing a bot's app to read as the owner (OAuth with offline_access, so the refresh token lasts a year; S256
+// PKCE when the hub holds the app secret, omitted when an extension supplies the app's tokens and exchanges at
+// Feishu's v3 token endpoint, which rejects PKCE with 20049), on the same page right after the registration. The redirect URL (the web app's /lark-oauth) must be on the app:
 // the module adds it with the application/v7 config patch. An app without the patch permission falls back to the
 // device flow (a QR code, no redirect needed), and when that is not offered either, to the owner pasting the redirect
 // URL into the app's security settings (the page links straight there) and then the browser. Whatever the mode, the
@@ -74,10 +75,10 @@ func (s *Service) authorize(ctx context.Context, botID, redirect, tier string) (
 	return s.authorizeWith(ctx, botID, redirect, tier, "", nil)
 }
 
-// authorizeWith runs browser/device authorization for botID. When scopeOnly is non-empty (AskOwnerInBrowser), it asks
-// only for scopeOnly + offline_access + the owner's own already-granted scopes (matching device-flow AskOwner), without
-// setting a sync tier or enabling daily sync on callback.
-func (s *Service) authorizeWith(ctx context.Context, botID, redirect, tier, owner string, scopeOnly []string) (authorizeAnswer, error) {
+// authorizeWith runs browser/device authorization for botID. When sets is non-empty (AskOwnerInBrowser), it asks
+// for one of those scope sets, offline_access and the owner's own already-granted scopes (matching device-flow
+// AskOwner), without setting a sync tier or enabling daily sync on callback.
+func (s *Service) authorizeWith(ctx context.Context, botID, redirect, tier, owner string, sets [][]string) (authorizeAnswer, error) {
 	if !validRedirect(redirect) {
 		return authorizeAnswer{}, errRedirect
 	}
@@ -93,14 +94,22 @@ func (s *Service) authorizeWith(ctx context.Context, botID, redirect, tier, owne
 	if err != nil {
 		return authorizeAnswer{}, err
 	}
-	scopedGrant := len(scopeOnly) > 0
+	scopedGrant := len(sets) > 0
 	var scopes []string
 	var missingScopes bool
 	if scopedGrant {
 		tier = ""
-		var ownerGranted []string
-		scopes, ownerGranted = s.ownerGrantScopes(&st, owner, scopeOnly)
-		missingScopes = slices.ContainsFunc(scopeOnly, func(sc string) bool { return sc != "" && !slices.Contains(ownerGranted, sc) })
+		bp := st.binding(pendingKey(botID))
+		if !bp.browserReady(st.prefs.PrimaryRedirect) || (app.Tokens != nil && bp.AuthVerifierEnc != "") {
+			bp = nil
+		}
+		grant := s.planOwnerGrant(ctx, &st, app, owner, sets, st.binding(ownerAskKey), bp)
+		if !grant.replaceCoarse && (bp == nil || bp.AuthRedirect == redirect) {
+			if link, ok := s.OwnerAskLink(ctx, owner, sets); ok {
+				return authorizeAnswer{URL: link}, nil
+			}
+		}
+		scopes, missingScopes = grant.ownerGrantScopes(sets, true)
 	} else {
 		if !larksyncwire.ValidTier(tier) {
 			tier = st.tierOf(botID)
@@ -170,6 +179,8 @@ func (s *Service) authorizeWith(ctx context.Context, botID, redirect, tier, owne
 			if err := setApproval(redirect, approval); err != nil {
 				return authorizeAnswer{}, err
 			}
+		case rep.Transient || rep.Detail == "unreachable":
+			return authorizeAnswer{}, &larksyncwire.Error{Kind: larksyncwire.ErrKindTransient, Op: "configure", Msg: rep.Detail}
 		case rep.MissingPatch:
 			mode, consoleURL = modeDevice, rep.ConsoleURL
 		default:
@@ -214,6 +225,11 @@ func (s *Service) authorizeWith(ctx context.Context, botID, redirect, tier, owne
 		}
 	}
 	verifier, state := newVerifier()
+	if app.Tokens != nil {
+		// Token-source extensions exchange authorization codes at Feishu's v3 token endpoint, which currently
+		// rejects valid S256 PKCE with 20049; omit PKCE on both ends while keeping single-use state and owner checks.
+		verifier = ""
+	}
 	sealed, err := s.seal(verifier)
 	if err != nil {
 		return authorizeAnswer{}, err
@@ -268,9 +284,12 @@ func (s *Service) putPending(ctx context.Context, p syncBinding) error {
 	return err
 }
 
-func (s *Service) dropBinding(ctx context.Context, key string) {
-	_, _ = s.change(ctx, func(st *syncState) error {
-		st.deleteBinding(key)
+func (s *Service) dropPendingState(ctx context.Context, key, state string) {
+	// Only drop this authorization, even when the request was cancelled: the owner may have started a newer one.
+	_, _ = s.change(context.WithoutCancel(ctx), func(st *syncState) error {
+		if b := st.binding(key); b != nil && (state == "" || b.AuthState == state) {
+			st.deleteBinding(key)
+		}
 		return nil
 	})
 }
@@ -350,13 +369,14 @@ func (s *Service) callbackWithPurpose(ctx context.Context, state, code string) (
 	}
 	tok, err := ua.Exchange(ctx, app, code, p.AuthRedirect, verifier)
 	if err != nil {
+		s.dropPendingState(ctx, p.Key, p.AuthState)
 		s.host.Logf("lark sync: %s: exchange: %v", p.BotID, err)
 		return "", errExchange
 	}
 	scopedGrant := len(p.AuthScopes) > 0
 	if scopedGrant && tok.OpenID != p.AuthOwner {
 		// Someone else opened the page (it was forwarded): their grant is not the owner's, and is not kept.
-		s.dropBinding(ctx, p.Key)
+		s.dropPendingState(ctx, p.Key, p.AuthState)
 		s.host.Logf("lark sync: the calendar authorization was given by someone other than the owner; not kept")
 		return "", errExchange
 	}
@@ -386,7 +406,7 @@ func (s *Service) pollDevice(ctx context.Context, botID string) (connectorwire.P
 	}
 	l := s.host.BotLang(ctx)
 	drop := func(key string) (connectorwire.Prompt, error) {
-		s.dropBinding(ctx, p.Key)
+		s.dropPendingState(ctx, p.Key, "")
 		return connectorwire.Prompt{Step: stepAuthorize, Error: i18n.T(l, key)}, nil
 	}
 	if !s.clock().Before(p.AuthExpiresAt) {

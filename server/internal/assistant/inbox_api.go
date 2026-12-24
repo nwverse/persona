@@ -2,8 +2,6 @@ package assistant
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -54,7 +52,6 @@ func (s *Service) inboxRoutes() {
 	s.inboxHandoffRoutes()
 	s.inboxHistoryRoutes()
 	s.inboxTaskLinkRoutes()
-	s.inboxtranslate().Routes()
 	s.inboxScopeRoutes()
 	s.inboxSourceRoutes()
 	inboxrun.NewHTTP(s.Store(), inboxrun.NewCardStore(s.CreateAutomationCard, s.AutomationCardOutcome)).Register(s)
@@ -306,18 +303,16 @@ func writeInboxFiltered(
 	if !ok {
 		return
 	}
+	r, collected := inboxview.StartList(r)
 	items, asOf := s.inboxListWhere(all, func(it *InboxItem) bool {
 		if (omitFolded && !it.keepWithoutFoldedNoise()) || (filtered && !filter.Matches(it.Source, it.SourceLabel)) {
 			return false
 		}
 		return !aiVisible || inboxVisibilityAllowedLocked(&s.inbox, it, visCfg, providerAllowed)
 	})
+	collected(len(items))
 	if lean {
-		for i := range items {
-			if l := leanListed(&items[i]); l != nil {
-				items[i] = *l
-			}
-		}
+		inboxview.ReplaceItems(items, leanListed)
 	}
 	if s.projectInboxItems(w, r, items) {
 		apierr.WriteJSON(w, inboxListResponse{AsOf: asOf, Items: items, Triage: s.inboxTriage(), AIVisible: aiVisible})
@@ -388,14 +383,15 @@ type inboxMailTarget struct {
 
 var errMailReplyTargetChanged = i18n.ErrEnglish("inbox-errors.mail_target_changed")
 
-func mailTarget(it InboxItem) *inboxMailTarget {
-	if it.Mail == nil || len(it.Mail.UIDs) == 0 {
+func mailTarget(it InboxItem) *inboxMailTarget { return mailTargetOf(it.Mail) }
+func mailTargetOf(mail *InboxMail) *inboxMailTarget {
+	if mail == nil {
 		return nil
 	}
-	// Bind the version to the account, mailbox, message and recipient, not read/triage state.
-	raw, _ := json.Marshal(it.Mail)
-	sum := sha256.Sum256(raw)
-	return &inboxMailTarget{UID: it.Mail.UIDs[len(it.Mail.UIDs)-1], Version: hex.EncodeToString(sum[:])}
+	if uid, version, ok := inboxreconcile.ComputeMailTargetVersion(mail, mail.UIDs); ok {
+		return &inboxMailTarget{UID: uid, Version: version}
+	}
+	return nil
 }
 
 // replyInboxChecked is the direct /reply route with the mail the app saw (expected_uid / expected_version), if it gave
@@ -435,7 +431,7 @@ func (s *Service) replyInboxCheckedDoModeRole(ctx context.Context, id, text, cli
 	it := b.items[id]
 	var target *inboxMailTarget
 	if it != nil {
-		target = mailTarget(*it)
+		target = mailTargetOf(it.Mail)
 	}
 	b.mu.Unlock()
 	if it == nil {
@@ -540,6 +536,7 @@ func (s *Service) InboxItemJSON(ctx context.Context, id string) (json.RawMessage
 	if s.inboxReady(ctx) != nil {
 		return nil, false
 	}
+	s.syncInboxMainHandoff(ctx)
 	b := &s.inbox
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -640,7 +637,9 @@ func (s *Service) writeInboxSince(w http.ResponseWriter, r *http.Request, shape 
 	shape.owner, shape.lang = fullRole(r), inboxResponseLang(w, r).Or(i18n.Default)
 	shape.read = inboxview.StartRead(since == "0" && shape.all && !shape.lean && !shape.omitFolded && r.URL.Query().Get("first") == "50")
 	var hints inboxview.Hints
+	r, collected := inboxview.StartList(r)
 	raws, ids, asOf, ok := s.inboxListBytes(shape, true, &hints)
+	collected(len(raws))
 	if !inboxListMemoOn || !ok {
 		s.writeInboxList(w, r, shape.all, shape.omitFolded)
 		return

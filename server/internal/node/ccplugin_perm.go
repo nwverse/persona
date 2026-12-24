@@ -287,11 +287,7 @@ func (n *Node) askCCPluginPermission(ctx context.Context, claude claudeProc, in 
 	}
 	switch in.ToolName {
 	case "ExitPlanMode":
-		var p struct {
-			Plan string `json:"plan"`
-		}
-		_ = json.Unmarshal(in.ToolInput, &p)
-		ix.Kind, ix.Plan, ix.PlanThen = proto.IxPlan, p.Plan, n.exitPlanThen(sid)
+		n.prepareExitPlan(sid, in.ToolInput, &ix)
 		ctx, answered, stop := n.decided.Watch(ctx, in)
 		defer stop()
 		if n.decided.Grace(ctx, answered) {
@@ -305,36 +301,13 @@ func (n *Node) askCCPluginPermission(ctx context.Context, claude claudeProc, in 
 			return nil, false
 		}
 		if !*res.Approve {
-			msg := res.ReceiptMessage
-			if msg == "" {
-				// Older manager: keep the legacy composition; current managers send the unified actor-attributed receipt.
-				msg = "用户在手机上打回了这个计划。"
-				if strings.TrimSpace(res.Feedback) != "" {
-					msg += "修改意见：" + res.Feedback
-				}
-			}
-			return map[string]any{"behavior": "deny", "message": msg}, false
+			return map[string]any{"behavior": "deny", "message": secgate.PlanDenyMessage(res)}, false
 		}
-		mode := secgate.ResolvedPlanAfterMode(ix.PlanThen, res.Mode, proto.ModeBypass, n.isDispatchReadonly(sid))
-		if desktopEntrypoint(claude.Entrypoint) {
-			mode = desktopStartMode(mode) // Desktop drops bypassPermissions, including a saved plan_then choice.
-		}
-		if n.peer != nil && res.ModeActor != nil {
-			_ = n.peer.Notify(proto.EventModeSet, proto.ModeSetEvent{SessionID: sid, From: in.PermissionMode, To: mode, Actor: res.ModeActor})
-		}
-		var input map[string]any
-		_ = json.Unmarshal(in.ToolInput, &input)
-		if input == nil {
-			input = map[string]any{}
-		}
-		return map[string]any{
-			"behavior":           "allow",
-			"updatedInput":       input,
-			"updatedPermissions": []any{map[string]any{"type": "setMode", "mode": mode, "destination": "session"}},
-		}, false
+		mode := n.resolvePlanApproval(sid, in.PermissionMode, ix, res, desktopEntrypoint(claude.Entrypoint))
+		return secgate.PlanAllowDecision(in.ToolInput, mode), false
 
 	case askTool:
-		if !questionInteraction(in, &ix) {
+		if !hooks.QuestionInteraction(in, &ix) {
 			return nil, false
 		}
 		if proto.HasDuplicateQuestionText(ix.Questions) {

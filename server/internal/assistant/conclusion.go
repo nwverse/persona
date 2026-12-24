@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/cardreport"
 	"slices"
 	"strings"
 	"time"
@@ -192,7 +194,7 @@ func (s *Service) conclusionCard(ctx context.Context, t Todo, a acceptAsk) *botc
 	if len(a.Links) == 0 && a.Link != "" {
 		c.Markdown(i18n.T(l, "assistant-reports.verdict_link", i18n.Args{"link": "[" + botcard.EscapeMarkdown(clip(a.Link, 80)) + "](" + a.Link + ")"}))
 	} else {
-		for _, link := range normalizedCardLinks(a.Link, a.Links) {
+		for _, link := range cardreport.NormalizeWithLegacy(a.Link, a.Links) {
 			c.Markdown("[" + botcard.EscapeMarkdown(link.Label) + "](" + link.URL + ")")
 		}
 	}
@@ -200,7 +202,7 @@ func (s *Service) conclusionCard(ctx context.Context, t Todo, a acceptAsk) *botc
 		return c.Note(acceptedNote(l, &a))
 	}
 	bs := []botcard.Button{botcard.Btn(i18n.T(l, "assistant-reports.verdict_ack"), botcard.Primary, map[string]any{"a": "accept", "id": t.ID})}
-	for _, link := range normalizedCardLinks(a.Link, a.Links) {
+	for _, link := range cardreport.NormalizeWithLegacy(a.Link, a.Links) {
 		label := link.Label
 		if len(a.Links) == 0 {
 			label = i18n.T(l, "assistant-reports.accept_open")
@@ -285,7 +287,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	if a.AcceptedAt.IsZero() {
 		if d := a.deadlineText(l, loc, time.Now(), t.Agents); d != "" && a.AgentReply == nil {
 			deadlineLine = d
-		} else if (findingDropCard(a.Reason, a.Options) || neverDefault(a.WhyOwner) || optionFollowUpMessage(&a, 0) != nil || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero() {
+		} else if neverTaken(&a) {
 			deadlineLine = i18n.T(l, "assistant-reports.decision_never_default")
 		}
 	}
@@ -398,7 +400,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	appendLinksTo := func(dst *botcard.Card) {
 		todoBtn, todoURL := s.todoPageButton(ctx, t.ID)
 		dst.AppendToLinks(todoBtn)
-		for _, link := range normalizedCardLinks(a.Link, a.Links) {
+		for _, link := range cardreport.NormalizeWithLegacy(a.Link, a.Links) {
 			if !outboundtext.SameWebURL(link.URL, todoURL) {
 				label := link.Label
 				if len(a.Links) == 0 {
@@ -573,7 +575,7 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 		EvidenceDetail: evidenceDetail, Recommend: clipWordSafe(oneLine(in.Recommend), 120), NoCard: in.KeepOffChat,
 		Link: s.conclusionLink(ctx, t, in), AskedAt: askedAt, Earlier: earlier}
 	if len(in.Links) > 0 {
-		a.Links = normalizedCardLinks(in.Link, in.Links)
+		a.Links = cardreport.NormalizeWithLegacy(in.Link, in.Links)
 	}
 	if in.Outcome == outcomeDecide && a.Recommend != "" {
 		a.Deadline, a.Reversible = in.Deadline, in.Reversible
@@ -781,7 +783,7 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptAsk
 		Source: db.DecisionManual, SourceMachine: relayedDecisionRef(ctx).MachineID, SourceSession: relayedDecisionRef(ctx).SessionID}
 	if a.ByDefault {
 		// The hub's call at the deadline, not the owner's: an agent's source, with the reason saying so.
-		row.Reason, row.Source = defaultReason(l, s.location(ctx), a.Deadline), db.DecisionAgent
+		row.Reason, row.Source = askround.DefaultReason(l, s.location(ctx), a.Deadline), db.DecisionAgent
 	}
 	var sendErr error
 	if a.Check == "" && a.OutsideID == "" && !a.ByDefault && !a.AskedAt.IsZero() {

@@ -1,5 +1,26 @@
 # Lessons: web UI and interactions
 
+## A task's plan says how it started, not what it does now (#40216)
+
+- A row from `GET /tasks` has no `view` and no Agents, but its `phase` says what the task is doing. A task keeps the
+  plan that started it, so a reader that finds the plan and no Agent calls finished work "Starting". `startInFlight`
+  asks the phase first; use it, and do not test `plan_id` or the plans on their own.
+- Test a list against the same tasks written both ways, with their old plans still on the page
+  (`narrow-task-rows.test.ts`). Without the plans the wrong rows look right.
+- The manager counts In progress and the web draws the rows it does not list at the foot. When the two file a task
+  differently, the number and the rows disagree, so add the case to `spec/fixtures/entries/tray/cases.json`, which both
+  sides replay.
+
+## Saving a chat copies what is new (#39469)
+
+- A chat at work is saved for switching back about once a second. The save sent all of it (up to 2,000 items) through
+  JSON and walked the result to measure it, in the page's main thread, and over 4 MiB it did so for about eleven tails to
+  find one that fits. In three chats side by side it became the most expensive thing the page did.
+- `cleanCacheItems` and the size counts now keep an item's copy and its size with the item (`WeakMap`), in memory and for
+  IndexedDB. That is safe because items and their copies are never written to: whoever changes one makes a new object.
+- An idle callback is no excuse for work that grows with the page: with a timeout it runs in the middle of typing, and
+  once it has begun nothing can interrupt it.
+
 ## An overlay over the macOS titlebar drags the window, whatever its z-index (#32694)
 
 Under the unified titlebar the window's top 44 px is a drag region (`-webkit-app-region: drag` on the sidebar's
@@ -292,6 +313,18 @@ Writing SVG path numbers as short as they go drops the separator before a number
 commit. The icon library's path writer (`web/src/ui/icon-library/path-data.mjs`) puts a space before every third number
 of such a run. A generator that compacts numbers needs the same guard, or the commit hook stops it on the first icon
 that happens to spell an address.
+
+## A module that arrives between a drawing and its effect is missed for good (#39882)
+
+`LaterNodes` drew an empty frame while the later icons loaded, and subscribed in an effect that began with
+`if (later) return`. When the icons came after the drawing and before the effect, nothing drew them again and the
+frame stayed empty. It was rare while only one module loaded late; once the table of file icons loaded on demand too,
+both modules landed together and most file links in a reply kept an empty icon in four runs of six.
+
+Use `onDemand(...).useModule()` (`web/src/lib/on-demand.ts`): `useSyncExternalStore` reads the value again when it
+subscribes, and a failed load is asked for again. A hand-written effect has to draw again when the value is already
+there. `Icon.later.test.tsx` holds React's scheduler tasks back (`setImmediate`, stubbed before `react-dom` loads) to
+put the arrival between the two every time.
 
 ## The first screen's icon list comes from what it draws, not from what its code names (#31830)
 
@@ -789,11 +822,40 @@ changes: merge it, keep its note, and append yours with a new pair.
 - Skip the read when it cannot change anything: while the box holds one line, keep the line's room (font and width, read right after a measurement, when the page is already laid out) and measure the words on a canvas, which lays nothing out. And give derived lists the same identity when their entries are the same: `CommentMarks` rebuilt its marks from the quote list on every key and measured every mark's range again, though none had moved.
 - Measure with the dev server and a trace with JS stacks (`disabled-by-default-devtools.timeline.stack`): count the `Layout` events that carry a stack, per key, by the source line on top.
 
+## A chat's live items go on its end, not through all of it (#39416)
+
+- `mergeItems` went through the whole conversation for each batch: a map of it, two sorts, the folds and the messages
+  that bound them, and a comparison with the list before. One item in a chat of 2,500 took 1 to 2 ms, on every version
+  since at least 2026-12-15, and nobody saw it with one chat open.
+- It runs in a state updater, so React does it while it draws, and again for each waiting update when a draw is
+  interrupted. With three such chats in the split stage the merges took longer than the items took to come. The waiting
+  ones piled up, each draw had more to do than the last, and one frame reached 26 s.
+- A chat the page follows is cut to about its newest 128 items, but was kept whole once an older item had started a
+  subagent or was queued. The chats that do the most were the ones that only grew. `followingWindowStart` now lets a
+  finished subagent go (#39468): what still needs its place keeps its own turn and all after it, never a hole, because
+  an older page is read from the window's first item.
+- `appendLive` (`web/src/lib/turns.ts`) now puts a batch at the end, or renews its items in place, and gives up for the
+  whole merge when the batch may do anything else. `turns.live-merge.test.ts` holds both to the same result over
+  thousands of made-up conversations, has one case for each condition, and counts how much of the chat is read.
+- Cutting the oldest items off keeps this only through `withoutOldest`: a plain `slice` is a list `mergeItems` does not
+  know, and the next item goes the long way.
+- Measure a page that stays open for minutes: `web/e2e/split-stream-long-tasks.mjs`. In its first half minute the page
+  was fine.
+
 ## A merge that changes nothing returns what it was given (#36534)
 
 - `mergeItems` built a new array on every call, so a batch that only repeated what the chat had still gave React new items. Every line was then recomputed, every effect keyed on the items ran again, and the scroll effect read `scrollHeight` (a forced page layout). In production, after a switch into some chats, the page did this eight to ten times a second for over a minute: React's scheduler ran each round, with no input, request or socket message behind it.
 - A merge keeps an unchanged item's object and returns `have` when nothing changed (`stabilizeById` in `lib/stable-lines.ts`), so the same batch merged again is dropped before any render. Any loop that repeats such a batch then ends by itself.
 - An effect that runs on every items change must stay cheap. `restoreOutbox` read every localStorage key on each update; it now reads them only when the kept copies, the store's list or the sends in flight changed. Another tab's writes reach the page as `storage` events.
+
+## A check that can fail must say so where its feature is offered (#39511)
+
+The sidebar's groups bind each menu and drag to the exact profile object it started on, which is right before a write.
+The same check also decided whether to draw the menu items and whether a drop did anything, and it answered only
+"nothing". So the feature vanished without a word while a change was being saved, on a saved copy of the profile, and
+whenever a push replaced the profile with the same content (the chat count alone did). Keep the two apart: offer the
+feature when the hub has it, give the reason when it cannot be used now, and compare again just before the write. A
+push that touches none of what an edit depends on carries the snapshot over (`withSidebarCount`).
 
 ## A new top-level function moves the first screen by more than its own bytes (#36378)
 
@@ -1055,6 +1117,7 @@ The supervision feed's `body.evidence` is a separate array, not part of `body.te
 - A flex child with `overflow-hidden` has a `min-height:auto` of 0, so flex squeezes it below its content when the box above the input is full. The card's footer (the answer buttons) then sits below the fold, and a receipt can be squeezed to a fraction of its content. Give every card in that box `shrink-0`, not only the one that was reported (`Card`, `AnsweredCard`, `DelegatedCard`).
 - An `overflow-hidden` ancestor is the scroll container a sticky footer sticks to; clip with `overflow-clip` instead (`scripts/ci/web_token_ratchet.py` refuses both in one class list). The sticky offset also has to cancel the scroller's padding (`-bottom-1` for the dock's `p-1`), or the body shows under the footer.
 - The same holds for a box's own child: a code block that hid its overflow for its rounded corners (`.prose-j .code-block` in `styles.css`) was the scroll container of its sticky title bar, so the bar never left the block's top while a long block scrolled (#25133). `overflow: clip` keeps the corners; a sticky child with an opaque fill (`background: inherit` from the block) keeps the code from showing through it.
+- **A header can't stick inside a box that scrolls sideways** (#40436): `overflow-x: auto` makes the box a scroll container both ways, so a wide table's `position: sticky` header sticks to the table and never moves (`overflow: auto clip` frees it in Chrome 156 and later only). A scroll-driven animation (`view-timeline` on the table, `translateY` on its `<thead>`) works in every current engine. Three traps: put it inside `@supports (animation-timeline: …)`, or an older browser plays it once and leaves the header at the table's bottom; Chromium keeps an animation that starts out finished on the main thread for good, where it trails the scroll, and a chat opens at its end with the table already past, so run the range far beyond the distance and hold the last keyframe; and the page reads the header's rectangle a few frames behind what the compositor draws, so a browser test polls it. Check the compositor by scrolling (CDP `Input.synthesizeScrollGesture`) while the page's script is blocked and comparing screencast frames.
 - jsdom has no layout; check it in a browser with `scripts/test/web_card_actions_e2e.py`, which asserts the button row's box is inside the viewport and the dock's visible area.
 - The assistant's Pending tray is itself the scroller, so cards inside it must not open a second scroll box (`PendingCards narrow`): the sticky answer row then sticks to the inner box and sits below the tray's fold. The action bar holding the tray also has to `shrink` with the dock (`min-h-0`), or on a short window it stands taller than the dock and the card's answer row ends up under the composer (#3083). Check with `web/e2e/ask-card-dock.mjs`.
 
@@ -1714,6 +1777,7 @@ Writes without items (titles, modes) also advance `updated_at`, returning empty 
 - **React listens for `animationiteration` and other animation events at the root**, so every `infinite` CSS animation emits an event each cycle, triggering whole-page style recalculation (and layout for SVG), even offscreen or unwatched. Measured in production Chrome over 30 idle seconds: 6 spinning Working markers on `/` used 0.64 s TaskDuration and 668 recalculations; five avatars in `/settings` used 1.68 s, 646 recalculations and layouts each.
 - **Spinners**: `spin-long` turns 100 rotations per cycle, duration ×100 (`SPIN_TURNS` / `spinStyle(ms)` in `lib/busy-motion.ts`; state markers do the same in `styles.css`). Same visual speed, 100× fewer events. Reduced motion uses `--busy-cycles` (noninherited `@property`) to scale 2.4 seconds back up, keeping 2.4 seconds per rotation. Do not add `spin 700ms linear infinite`; `busy-motion.test.ts` rejects it.
 - **Nonlinear loops** (avatar blinks, sways, pulses) cannot be stretched this way. Use Web Animations (`el.animate(…, { iterations: Infinity })`, `views/assistant/face-motion.ts`), which emits no CSS animation events, dropping style / layout counts to 0. Put easing on each keyframe (CSS timing applies segment by segment; WAAPI overall `easing` does not). Start in `useLayoutEffect` for the same initial frame.
+- **A loop the compositor cannot run costs a main-thread frame 60 times a second, and each frame restyles every other running animation too**, the spinners the compositor turns included. The `chat-shimmer` label animated `background-position`: with 60 working Agents in the sidebar an idle chat page used about 260 ms of main thread a second, 11 ms with the label paused. `steps()` does not help, the frames still run. Animate `transform` or `opacity`: the light is now a masked band with a brighter copy of the words, and the copy slides back as far as the band moves (`ShimmerBand`, `ui/atoms.tsx`). To find such a loop, let one of `document.getAnimations()` run at a time and read `RecalcStyleCount`.
 - Verify unchanged appearance by pausing both versions' `document.getAnimations()` at the same `currentTime`, taking screenshots, and comparing byte-for-byte. Measure cost through CDP `Performance.getMetrics` differences in TaskDuration / RecalcStyleCount / LayoutCount.
 
 ## Wrap horizontal rows when they do not fit; do not rely on horizontal scrolling (#3594)
@@ -2250,6 +2314,10 @@ waiting. Propagate readback failures to the check button instead of swallowing t
 shared reading sequence and credential fence so stale polls or another sign-in cannot overwrite the new result. Regress
 both a successful native check followed by changed readings and a successful check followed by a failed readback.
 
+A browser's `no-store` does not invalidate the manager's merged usage cache (#33701). When an explicit check
+publishes a new snapshot, invalidate the merge even if another machine is still answering the collector round.
+Test both completion orders and distinguish a successful request from a current reading for each sign-in.
+
 ## New Agent directory labels are not launch paths (#21085)
 
 Inbox forwards context without a directory preset. New Agent restores the computer's last folder from browser storage;
@@ -2342,6 +2410,22 @@ and the face fell back to the dumpling until the page reloaded. A hook that hand
 it has shown, and a component that falls back on a load error signs the file again (`signURL(url, { fresh: true })`)
 and tries once more first. The mock signs like the hub with `MOCK_URL_SIGN=1` (and `MOCK_URL_SIGN_TTL=<seconds>` for
 short lives in a shot run); without it, the web takes the blob path and never meets this.
+
+## An `<img>` without its own failure path keeps the browser's broken icon (#39379)
+
+A chat picture drawn by a bare `SignedImg` (a message's own images, a work step's thumbnail) had no `onError`: one failed
+load left Chromium's broken-image icon in a 200 px square (an `<img alt="">` sized by CSS draws the icon once its `src`
+failed, and nothing while it has none). Opening it full screen worked, because the viewer asks for the original with a
+new signature. `AttachedPhotos` did fall back, but counted failures for the life of the component, so a passing failure
+of both its sources was final, and a failed `POST /auth/url-sign` left every one of them an empty box with no error
+event at all. Every chat picture from the hub goes through `views/chat/ChatPicture.tsx`: its sources in order, a
+failed one signed afresh once, a failed sign counted as a failed load, a probe for the status, rounds with growing
+delays for passing failures, its own placeholder only for a picture that is gone. Image loads do not pass through
+`lib/api.ts`, so they leave no breadcrumb of their own; the component records them itself. Reproduce such a failure in
+real Chromium (`web/e2e/ui/chat-picture-retry.spec.ts`): jsdom draws no broken icon. A `SignedImg` whose caller has a
+failure path of its own (a file card, a glyph, a tile whose click retries) passes `errorOnSignFailure`, so a failed sign
+fires the `<img>`'s `error` event and that path runs (#39424). It is opt-in: an `onError` that tries the same URL again at
+once would sign in a loop.
 
 ## Scan what the card shows, not the addresses the app made (#31897)
 

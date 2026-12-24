@@ -5,11 +5,11 @@
 // dock and the tasks' questions are in TaskRows.tsx, which only lazy parts load: the chat reaches this file from the
 // first screen, so nothing here may import it.
 import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, Component, type ErrorInfo, type ReactNode } from "react";
-import { isOpenPipelineState, rolePipelineEffectiveState } from "./role-pipeline-status";
-import { assistantEntries, entryStatus } from "../../lib/assistant-entries";
+import { isOpenPipelineState, rolePipelineEffectiveState } from "./role-pipeline-open";
+import { assistantEntries, entryStatus, isRunningItemActive } from "../../lib/assistant-entries";
 import { withTrayFinished, withTrayRunning } from "../../lib/conversation-tray";
 import { tellHubOfKeptRestores } from "../../lib/todo-restore";
-import {  type TaskCardMetadata } from "../../lib/task-cards";
+import { taskInConversation, type TaskCardMetadata } from "../../lib/task-cards";
 import { directUserInteraction, directUserWaiting, projectDirectWaiting, takeDirectWaitingRequest } from "../../lib/direct-waiting";
 import { useRestoredTodos } from "../../lib/todo-restore";
 import { parkedTaskRoots } from "../../lib/parked-task-roots";
@@ -128,11 +128,12 @@ export class AssistantCardBoundary extends Component<{ kind: "plan" | "today"; i
 export function useTaskLookup() {
   const sessions = useStore((s) => s.sessions);
   const sessionSummaries = useStore((s) => s.sessionSummaries);
+  const agentSummaries = useStore((s) => s.agentSummaries);
   const taskRows = useStore((s) => s.taskRows);
   const interactions = useStore((s) => s.interactions);
   const answered = useStore((s) => s.answered);
-  return useMemo(() => answeredLookup(taskSessionLookup({ sessions, sessionSummaries, taskRows }), interactions, answered),
-    [sessions, sessionSummaries, taskRows, interactions, answered]);
+  return useMemo(() => answeredLookup(taskSessionLookup({ sessions, sessionSummaries, agentSummaries, taskRows }), interactions, answered),
+    [sessions, sessionSummaries, agentSummaries, taskRows, interactions, answered]);
 }
 
 // The cards in the conversation do not take the whole session list, the pending cards or the machines: their store
@@ -168,8 +169,8 @@ export function useTodo(id: string | undefined, manager?: string): Todo | undefi
 export const statusOf = entryStatus;
 
 /** The task's state as an agent state, for its dot and tone. `starting`: a not-started task's Agent is being started
- *  (startInFlight); one nobody dispatched is still, as on the To-dos page (#7552). */
-function dotState(st: TodoStatus, starting = true): AgentState {
+ *  (lib/start-retry beingStarted); one nobody dispatched is still, as on the To-dos page (#7552), and so is one nobody says it of. */
+function dotState(st: TodoStatus, starting = false): AgentState {
   return st === "needs_you" || st === "interrupted" ? "needs_you" : st === "usage_limit" ? "idle" : st === "working" || st === "waiting" || (st === "not_started" && starting) ? "working" : st === "unread" ? "unread" : st === "follow_up" ? "idle" : "offline"; // done, failed, not started
 }
 
@@ -605,7 +606,8 @@ export type AssistantTray = "needs" | "verify" | "running" | "parked" | "review"
  *  To verify (`user_check`) is calm orange apart from red Needs you; Persona reviewing is neutral, since nothing in it
  *  is the user's (#8678); Finished is the green of a finished row's check (#10922). An open entry keeps its mark
  *  (#24551). */
-const TRAY_DOT: Record<AssistantTray, string> = { needs: "bg-status-needs", verify: "bg-orange", running: "bg-orange", parked: "bg-ink-3", review: "bg-ink-3", finished: "bg-green", wrapup: "bg-ink-3", summary: "bg-(--hue-purple)" };
+export const TRAY_VISUAL_DOT: Record<AssistantTray, string> = { needs: "bg-status-needs", verify: "bg-orange", running: "bg-orange", parked: "bg-ink-3", review: "bg-ink-3", finished: "bg-green", wrapup: "bg-ink-3", summary: "bg-(--hue-purple)" };
+const TRAY_DOT = TRAY_VISUAL_DOT;
 const EMPTY_FEED: FeedItem[] = [];
 const EMPTY_CARDS: TaskCardMetadata[] = [];
 
@@ -620,12 +622,15 @@ const LazyAssistantTray: RootOverlay<"core/shell.assistant-tray"> =
 const LazyMainPipelineDock = lazyPage(() => import("./MainPipelineDock").then((module) => module.default));
 
 export const AssistantActionBar = memo(function AssistantActionBar({ conversation, ownAsks = NO_ASKS, turnAsks = NO_ASKS,
-  taskDecisions = NO_DECISIONS, turnItems, focusDecision, inCall = false, openDecisionSource = () => {}, sourceOpen = false, decisionScroll, jump, replying, onDecisionCardShownChange, onTrayOpenChange }: {
+  taskDecisions = NO_DECISIONS, turnItems, focusDecision, inCall = false, openDecisionSource = () => {}, sourceOpen = false, decisionScroll, jump, replying, onDecisionCardShownChange, onTrayOpenChange, plain = false }: {
   conversation: string; ownAsks?: Interaction[]; turnAsks?: readonly Interaction[]; taskDecisions?: readonly DecisionCard[]; focusDecision?: string; inCall?: boolean;
   turnItems?: readonly Item[]; openDecisionSource?: (card: DecisionCard, target?: string) => void; sourceOpen?: boolean;
   decisionScroll?: React.RefObject<DecisionScroll | null>; jump?: ReactNode; replying?: boolean;
   onDecisionCardShownChange?: (shown: boolean) => void;
   onTrayOpenChange?: (open: boolean) => void;
+  /** The plain main chat (#16898, lib/looks.ts): only what waits on the owner (decisions, next unanswered question),
+   *  no to-do tray entries, pipeline dock or tray. */
+  plain?: boolean;
 }) {
   const [tray, setTrayNow] = useState<AssistantTray | null>(null);
   const [pipelineOpen, setPipelineOpen] = useState(false);
@@ -647,8 +652,8 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
     setOpenRows(new Set());
   }, []);
   const trayAllowed = useCallback(
-    (candidate: AssistantTray) => trayPlacements.showBar && trayPlacements.capsuleOrder.includes(candidate),
-    [trayPlacements],
+    (candidate: AssistantTray) => !plain && trayPlacements.showBar && trayPlacements.capsuleOrder.includes(candidate),
+    [plain, trayPlacements],
   );
   const trayAllowedRef = useRef(trayAllowed);
   trayAllowedRef.current = trayAllowed;
@@ -740,13 +745,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
       if (!todo.role_pipeline || !isOpenPipelineState(state)) return false;
       if (todo.done_at && state !== "failed") return false;
       if (manager && !sameManager(todo.manager, manager)) return false;
-      if (directWaiting) return true;
-      return (
-        todo.effective_direction_id === conversation ||
-        todo.direction_id === conversation ||
-        todo.supervision?.supervisor === conversation ||
-        todo.origin === conversation
-      );
+      return taskInConversation(todo, conversation, directWaiting);
     }),
   );
   const [pipelineMounted, setPipelineMounted] = useState(false);
@@ -773,7 +772,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
     });
   }, [clearTray]);
   const closePipeline = useCallback(() => setPipelineOpen(false), []);
-  const shouldRenderPipeline = rolesOn && (hasOpenPipeline || pipelineMounted || pipelineHasItems || pipelineOpen);
+  const shouldRenderPipeline = !plain && rolesOn && (hasOpenPipeline || pipelineMounted || pipelineHasItems || pipelineOpen);
   const waiting = useMemo(() => directWaiting ? directUserWaiting(entries.needsYou, deferred) : entries.needsYou, [directWaiting, entries.needsYou, deferred]);
   const direct = useMemo(() => directWaiting ? projectDirectWaiting(waiting, ownAsks) : undefined, [directWaiting, waiting, ownAsks]);
   const countedOwnAsks = useMemo(() => directWaiting ? ownAsks.filter(directUserInteraction) : ownAsks, [directWaiting, ownAsks]);
@@ -858,10 +857,12 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   if (entries.finished.length > 0 || tray === "finished") eligible.add("finished");
   if (directWaiting && (wrapUp.length > 0 || tray === "wrapup")) eligible.add("wrapup");
   if (summary || tray === "summary") eligible.add("summary");
-  const entryKeys: AssistantTray[] = trayPlacements.showBar
+  const entryKeys: AssistantTray[] = !plain && trayPlacements.showBar
     ? trayPlacements.capsuleOrder.filter((key) => eligible.has(key))
     : [];
-  const activeTray = tray && trayAllowed(tray) ? tray : null;
+  // Keep openTray derived through `plain` so container sizing, Back/Esc handling, trayPanel and callbacks stay in sync.
+  const openTray = plain ? null : tray;
+  const activeTray = openTray && trayAllowed(openTray) ? openTray : null;
   const anyPanelOpen = Boolean(activeTray || (shouldRenderPipeline && pipelineOpen));
   useLayoutEffect(() => {
     onTrayOpenChange?.(anyPanelOpen);
@@ -913,6 +914,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
     </Suspense>
   );
   const showNextOwn = stackedAsks.length > 0 && !directWaiting;
+  const runningActive = entries.running.some((item) => isRunningItemActive(item, lookup, plans));
   const capsules = (
     <>
       {showNextOwn && (
@@ -930,11 +932,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
       )}
       {entryKeys.map((key) => {
         const open = activeTray === key;
-        // An empty entry is drawn quiet (grey), Needs you and In progress alike, and still opens its "nothing here" line.
-        // Against a hub without trays In progress has no number; it is quiet only while none of its rows is at work
-        // (#25810 D5, the owner chose B: the number goes, the mark stays).
-        const quiet = key === "running" && runningCount === undefined ? !entries.running.some((item) => item.kind === "agent" || item.status !== "not_started") : !counts[key];
-        // the summary is new while the hub says it still needs the owner's look (needs_look, #24076): a ring and a dot
+        const quiet = key === "running" && runningCount === undefined ? !runningActive : !counts[key];
         const fresh = key === "summary" && summaryIsNew(summary);
         return (
           <button
@@ -948,13 +946,10 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
             onPointerEnter={() => void LazyAssistantTray.preload().catch(() => {})}
             onFocus={() => void LazyAssistantTray.preload().catch(() => {})}
             onClick={() => setTray(open ? null : key)}
-            // the open entry is the selected segment of the site's segmented control (the raised surface and its
-            // hairline, #24551); what waits on you stands out by its mark and its count, on the same field as the rest
             className={cx(DOCK_CAPSULE, "gap-2 font-medium", open ? "bg-surface text-ink shadow-btn" : quiet ? "bg-inset/80 text-ink-3 shadow-hairline hover:bg-hover hover:text-ink-2" : key === "verify" || key === "review" || key === "parked" || key === "finished" || key === "summary" ? "bg-field text-ink-2 hover:bg-hover" : "bg-field text-ink hover:bg-hover",
               fresh && !open && "shadow-ring-new")}
           >
-            {/* In progress is the sidebar's Working mark (shape and color), so the same state reads the same in both */}
-            {key === "running" && !quiet ? <StatusMark state="working" size="sm" label={false} /> : <span aria-hidden className={cx("size-2 shrink-0 rounded-full", quiet ? "bg-ink-3 opacity-40" : TRAY_DOT[key])} />}
+            {key === "running" && !quiet ? (runningActive ? <StatusMark state="working" size="sm" label={false} /> : <span aria-hidden className={cx("size-2 shrink-0 rounded-full", TRAY_DOT[key])} />) : <span aria-hidden className={cx("size-2 shrink-0 rounded-full", quiet ? "bg-ink-3 opacity-40" : TRAY_DOT[key])} />}
             <span>{labels[key]}</span>
             {counts[key] > 0 && <span data-tray-entry-count className={cx("tabular-nums", key === "needs" ? "font-semibold text-status-needs-ink" : "text-ink-2")}>{counts[key]}</span>}
             {fresh && <span data-summary-new className="size-1.5 shrink-0 rounded-full bg-accent"><span className="sr-only">{t("assistant-tasks.summary_new")}</span></span>}

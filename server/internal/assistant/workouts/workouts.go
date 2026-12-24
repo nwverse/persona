@@ -1,9 +1,11 @@
 package workouts
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"slices"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -105,10 +108,23 @@ func (v WorkoutReport) validate(now time.Time) error {
 	return nil
 }
 
+// claimedWorkoutHost is implemented by the production composition when Health ownership has moved to the plugin.
+// The schedule task remains Manager-owned; the plugin receipt is committed only after that task is durable.
+type claimedWorkoutHost interface {
+	HealthClaimed(context.Context) bool
+	ClaimedWorkoutReceipt(ctx context.Context, workoutID string) (bool, error)
+	// CommitClaimedWorkout reports whether the plugin already had this receipt.
+	CommitClaimedWorkout(ctx context.Context, report []byte, taskID string) (duplicate bool, err error)
+}
+
 // KeepReceipt writes the receipt of t's workout, so an upload of it again is acknowledged without a new task; a task
-// that reports no workout has none.
+// that reports no workout has none. CLAIMED receipts are committed with the upload before acceptance, so the later
+// schedule execution must not write the old protected setting.
 func (c *Component) KeepReceipt(ctx context.Context, t schedule.Task) error {
 	if t.WorkoutID == "" {
+		return nil
+	}
+	if claimed, ok := c.host.(claimedWorkoutHost); ok && claimed.HealthClaimed(ctx) {
 		return nil
 	}
 	st := c.host.Store()
@@ -120,43 +136,95 @@ func (c *Component) KeepReceipt(ctx context.Context, t schedule.Task) error {
 
 // The task and receipt are written before acknowledgment. A failed receipt write leaves the durable task
 // as a second deduplication key; pruning and deletion must preserve its receipt first.
-func (c *Component) acceptWorkout(ctx context.Context, v WorkoutReport) error {
+func (c *Component) acceptWorkout(ctx context.Context, v WorkoutReport, raw []byte) error {
+	if gate, ok := c.host.(interface{ HealthWorkoutsBlocked(context.Context) bool }); ok && gate.HealthWorkoutsBlocked(ctx) {
+		return errors.New("Health workout writes are unavailable")
+	}
 	sc, err := c.host.LockedSchedule(ctx)
 	if err != nil {
 		return err
 	}
 	defer sc.Mu.Unlock()
-	st := c.host.Store()
-	if st == nil {
-		return errors.New("workout storage unavailable")
-	}
+	claimed, claimPort := c.claimed(ctx)
 	v.ID = strings.ToLower(v.ID)
-	var accepted bool
-	if _, err := st.Setting(ctx, "health.workout.receipt."+v.ID, &accepted); err != nil {
-		return err
+	id := "workout-" + v.ID // models.WorkoutTaskIDPrefix routes its model (#38845)
+	if claimed {
+		// The plugin receipt outlives the Manager task. Check it before recreating a task after deletion or pruning.
+		found, err := claimPort.ClaimedWorkoutReceipt(ctx, v.ID)
+		if err != nil {
+			return err
+		}
+		if found {
+			return nil
+		}
+	} else {
+		st := c.host.Store()
+		if st == nil {
+			return errors.New("workout storage unavailable")
+		}
+		var accepted bool
+		if _, err := st.Setting(ctx, "health.workout.receipt."+v.ID, &accepted); err != nil {
+			return err
+		}
+		if accepted {
+			return nil
+		}
 	}
-	if accepted {
-		return nil
+	if len(raw) == 0 {
+		raw, err = json.Marshal(v)
+		if err != nil {
+			return err
+		}
 	}
-	id := "workout-" + v.ID
+	if claimed {
+		// The legacy decoder accepts one report followed by other data. Keep only that first valid value for the
+		// plugin's raw JSON receipt so json.Marshal cannot reject a multi-value RawMessage later.
+		var first json.RawMessage
+		if decodeErr := json.NewDecoder(bytes.NewReader(raw)).Decode(&first); decodeErr != nil {
+			return decodeErr
+		}
+		raw = first
+	}
 	if i := sc.IndexLocked(id); i >= 0 {
+		if claimed {
+			_, err := claimPort.CommitClaimedWorkout(ctx, raw, id)
+			return err
+		}
 		return c.KeepReceipt(ctx, sc.Tasks[i])
 	}
-	data, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	if v.Activity == assistantwire.WorkoutActivityStrength {
-		if err := c.host.HealthWorkoutReceived(ctx, assistantwire.StrengthWorkout{ID: v.ID, Start: v.Start, End: v.End, Report: data}); err != nil {
+	if v.Activity == assistantwire.WorkoutActivityStrength && !claimed {
+		if err := c.host.HealthWorkoutReceived(ctx, assistantwire.StrengthWorkout{ID: v.ID, Start: v.Start, End: v.End, Report: raw}); err != nil {
 			return err
 		}
 	}
 	now := time.Now().UTC()
-	task := schedule.Task{ID: id, WorkoutID: v.ID, Title: v.Title, Prompt: prompts.RenderWorkoutReport(prompts.WorkoutReport{Data: string(data)}), Repeat: schedule.RepeatOnce, At: now, Enabled: true, Space: identity.SpaceHealth, CreatedBy: "device", CreatedAt: now}
+	task := schedule.Task{ID: id, WorkoutID: v.ID, Title: v.Title, Prompt: prompts.RenderWorkoutReport(prompts.WorkoutReport{Data: string(raw)}), Repeat: schedule.RepeatOnce, At: now, Enabled: true, Space: identity.SpaceHealth, CreatedBy: "device", CreatedAt: now}
 	if err := c.host.SaveLocked(sc, append(slices.Clone(sc.Tasks), task)); err != nil {
 		return err
 	}
+	if claimed {
+		duplicate, err := claimPort.CommitClaimedWorkout(ctx, raw, id)
+		if err != nil {
+			return err
+		}
+		if duplicate {
+			// We created this task after the receipt lookup, but another writer won the receipt race. Remove only
+			// this new task; an already existing task belongs to the accepted workout and must still run.
+			if i := sc.IndexLocked(id); i >= 0 {
+				return c.host.SaveLocked(sc, slices.Delete(slices.Clone(sc.Tasks), i, i+1))
+			}
+		}
+		return nil
+	}
 	return c.KeepReceipt(ctx, task)
+}
+
+func (c *Component) claimed(ctx context.Context) (bool, claimedWorkoutHost) {
+	port, ok := c.host.(claimedWorkoutHost)
+	if !ok || !port.HealthClaimed(ctx) {
+		return false, nil
+	}
+	return true, port
 }
 
 // PromptNow is t with the Health module's strength report prompt assembled now, and the report's local start day
@@ -178,14 +246,28 @@ func (c *Component) PromptNow(ctx context.Context, t schedule.Task) (schedule.Ta
 }
 
 // Routes serves the upload's route, which only a device that may do everything (requestrole.Full) may use.
-func (c *Component) Routes() {
-	c.host.Handle("POST /api/v1/assistant/health/workouts", func(w http.ResponseWriter, r *http.Request) {
+func (c *Component) Routes() { c.RoutesOn(c.host) }
+
+// RoutesOn registers the workout routes through r. Production supplies the kernel-backed route port; component tests
+// supply their fake Host.
+func (c *Component) RoutesOn(r platform.Routes) {
+	r.Handle("POST /api/v1/assistant/health/workouts", func(w http.ResponseWriter, r *http.Request) {
 		if !requestrole.Full(r) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
 		var v WorkoutReport
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&v); err != nil {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+		if err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				apierr.Write(w, http.StatusRequestEntityTooLarge, err)
+			} else {
+				apierr.Write(w, http.StatusBadRequest, err)
+			}
+			return
+		}
+		if err := json.NewDecoder(bytes.NewReader(body)).Decode(&v); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
@@ -193,11 +275,50 @@ func (c *Component) Routes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if err := c.acceptWorkout(r.Context(), v); err != nil {
+		if err := c.acceptWorkout(r.Context(), v, body); err != nil {
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"accepted":true}`))
 	})
+}
+
+// EnsureClaimedTask is the WorkoutTaskPort implementation for the claimed plugin: it creates or returns the
+// deterministic workout-<id> schedule task in the Health space. The plugin owns its durable business receipt and
+// commits it only after this call succeeds; the Manager never replays history and never routes the task to main chat.
+func (c *Component) EnsureClaimedTask(ctx context.Context, taskID, workoutID, title, activity string) (string, bool, error) {
+	if taskID == "" || workoutID == "" {
+		return "", false, errors.New("workout task identity is required")
+	}
+	if gate, ok := c.host.(interface{ HealthWorkoutsBlocked(context.Context) bool }); ok && gate.HealthWorkoutsBlocked(ctx) {
+		return "", false, errors.New("Health workout writes are unavailable")
+	}
+	sc, err := c.host.LockedSchedule(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	defer sc.Mu.Unlock()
+	if i := sc.IndexLocked(taskID); i >= 0 {
+		t := sc.Tasks[i]
+		if t.Space != identity.SpaceHealth || t.WorkoutID != workoutID {
+			return "", false, errors.New("workout task identity belongs to another space")
+		}
+		return taskID, false, nil
+	}
+	now := time.Now().UTC()
+	task := schedule.Task{
+		ID: taskID, WorkoutID: workoutID, Title: title,
+		Prompt:    prompts.RenderWorkoutReport(prompts.WorkoutReport{Data: ""}),
+		Repeat:    schedule.RepeatOnce,
+		At:        now,
+		Enabled:   true,
+		Space:     identity.SpaceHealth,
+		CreatedBy: "device",
+		CreatedAt: now,
+	}
+	if err := c.host.SaveLocked(sc, append(slices.Clone(sc.Tasks), task)); err != nil {
+		return "", false, err
+	}
+	return taskID, true, nil
 }

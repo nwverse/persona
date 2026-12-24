@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory/contextbudget"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -27,8 +28,8 @@ import (
 )
 
 // Host is what logical history takes from the rest of the assistant: the platform's base and routes, and what it asks
-// of the other parts in its own words (docs/server/architecture.md "The assistant root package"). The root's
-// logicalhistory_wire.go implements it.
+// of the other parts in its own words (docs/server/architecture.md "The assistant root package"). The kernel/assembly
+// logical-history adapter implements it.
 type Host interface {
 	platform.Base
 	platform.Routes
@@ -134,6 +135,7 @@ type Component struct {
 	openPlanIDs         OpenPlanIDsFunc
 	replyMarksOn        OwnerSettingFunc
 	replyMarks          replyMarkBook
+	contexts            contextbudget.Book // each conversation's last assistant.context answer
 }
 
 // New is logical history on h and the write port w, with empty books. A history-only test may pass a nil w.

@@ -1,25 +1,45 @@
 import type { PastedBlock } from "../../lib/composer-pasted";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createPortal, flushSync } from "react-dom";
 import { t } from "../../i18n";
+import { countUse } from "../../lib/ui-placement-activation";
 import { base64File } from "../../lib/attachments";
 import { useCloseOnBack } from "../../lib/back-close";
+import { focusComposerInput, isComposerTypingKey, registerPreviewEditor } from "../../lib/dock-focus";
 import { addFiles, MAX_FILES } from "../../lib/composer-files";
 import { setCommentImages, type CommentImagePicker, type DraftImage } from "../../lib/drafts";
 import { composerEntryDrop, parseEntry } from "../../lib/entry-drag";
 import { uuid } from "../../lib/format";
-import type { SlicedImage } from "../../lib/composer-images";
+import {
+  canMarkUp,
+  cancelPreparingComposerImage,
+  finishPreparingComposerImage,
+  fromDraftImage,
+  getComposerImages,
+  preparingComposerImageKey,
+  setComposerImages,
+  stageOnAdd,
+  startPreparingComposerImage,
+  withMarkedUp,
+  type SlicedImage,
+} from "../../lib/composer-images";
+import type { EditState } from "../../lib/image-edit";
 import { MAX_PICTURE_SOURCE, type ImageLimits } from "../../lib/image-limits";
 import { fittingPrefix, type SliceRoom } from "../../lib/image-slices";
 import { enterSends, hasFinePointer, NARROW, useMedia } from "../../lib/viewport";
 import { useComposition } from "../../lib/ime";
-import { editorText, type InlineDocument, type InlineSelection } from "../../lib/inline-mentions";
+import { editorText, visibleInlineText, type InlineDocument, type InlineSelection } from "../../lib/inline-mentions";
 import { Button, cx, Dialog, EASE, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { placeBeside } from "../../ui/place-beside";
 import { useHoverPopover } from "../../ui/useHoverPopover";
 import { useModalFocus } from "../../ui/overlay";
 import { ComposerField } from "./ComposerField";
+import { COMPOSER_DRAFT_PREVIEW, projectComposerDraftTools } from "./composer-draft-placements";
+import type { ComposerLayoutPlan } from "./composer-layout/resolve";
+import { ComposerDraftPreview } from "../../ui/reply-pictures-context";
+import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
+import { INPUT_MAX } from "./dock";
 import { ComposerImageStage, type ComposerImageStageProps } from "./ComposerImageStage";
 import type { InlineMentionInputHandle } from "./InlineMentionInput";
 
@@ -109,25 +129,34 @@ export interface PickedEntry {
 export async function addPickedFiles(picked: readonly (File | PickedEntry)[], target: ImageTarget, {
   current,
   roomForImage,
-  startPreparing,
+  startPreparing = (file, key = target.draftKey) => startPreparingComposerImage(key, file),
   attachPreparing,
-  cancelPreparing,
-  preparingKey,
+  onAttached,
+  cancelPreparing = cancelPreparingComposerImage,
+  preparingKey = preparingComposerImageKey,
   resolveKey,
   imageScale,
   sliceRoom,
 }: {
   current: () => boolean;
   roomForImage: (size: number, excludePreparing?: number, key?: string) => "ok" | ImageOverflow;
-  startPreparing: (file: File, key?: string) => { id: string } | null;
-  attachPreparing: (id: string, image: SlicedImage, original: File) => boolean;
-  cancelPreparing: (id: string) => void;
-  preparingKey: (id: string) => string | undefined;
+  startPreparing?: (file: File, key?: string) => { id: string } | null;
+  attachPreparing?: (id: string, image: SlicedImage, original: File) => boolean;
+  onAttached?: (targetKey: string | undefined, stageId: string | undefined) => void;
+  cancelPreparing?: (id: string) => void;
+  preparingKey?: (id: string) => string | undefined;
   resolveKey?: () => string;
   imageScale?: Promise<typeof import("../../lib/image-scale")>;
   /** The room a message has left, as roomForImage counts it: given, a long picture is cut into slices (#35106). */
   sliceRoom?: (excludePreparing: number, key: string) => SliceRoom;
 }) {
+  const finishAttach = attachPreparing ?? ((id: string, image: SlicedImage, original: File) => {
+    const targetKey = preparingComposerImageKey(id);
+    const ready = finishPreparingComposerImage(id, image, original);
+    if (!ready) return false;
+    onAttached?.(targetKey, stageOnAdd(ready));
+    return true;
+  });
   const { draftKey, machineId, uploadDest, limits } = target;
   let activeKey = draftKey;
   const currentTargetKey = () => resolveKey?.() ?? activeKey;
@@ -222,14 +251,14 @@ export async function addPickedFiles(picked: readonly (File | PickedEntry)[], ta
       }
       const slices = image.slices.slice(0, kept);
       const total = image.sliceTotal ?? slices.length;
-      if (attachPreparing(activePreparingId, { ...image, ...slices[0], slices }, file) && kept < total) {
+      if (finishAttach(activePreparingId, { ...image, ...slices[0], slices }, file) && kept < total) {
         toast(t("chat-composeroverlays.long_image_partial", { count: kept, total }));
       }
       continue;
     }
     const room = roomForImage(image.data.length, 1, key);
     if (room === "ok") {
-      attachPreparing(activePreparingId, image, file);
+      finishAttach(activePreparingId, image, file);
     } else {
       cancelPreparing(activePreparingId);
       pushSpill(key, room, file);
@@ -262,29 +291,29 @@ export function resolveEntryDrop(raw: string, target: { mid?: string; cwd?: stri
   else onPaste(drop.text.slice(1, -1));
 }
 
-export async function runCommentImagePicker({
-  target,
-  files,
-  signal,
-  draftKey,
-  limits,
-  roomForImage,
-  imageRoomError,
-  commentReads,
-  releaseLoader,
-  current,
-}: {
-  target: Parameters<CommentImagePicker>[0];
-  files: File[];
-  signal: AbortSignal;
-  draftKey: string;
-  limits: () => ImageLimits;
-  roomForImage: (size: number) => "ok" | "count" | "bytes";
-  imageRoomError: (why: "count" | "bytes") => void;
-  commentReads: Set<object>;
-  releaseLoader: () => void;
-  current: (id: string | undefined) => boolean;
-}) {
+export const pickComposerFiles = (
+  picked: readonly (File | PickedEntry)[],
+  target: ImageTarget,
+  current: () => boolean,
+  roomForImage: (size: number, excludePreparing?: number, key?: string) => "ok" | ImageOverflow,
+  onAttached: (targetKey: string | undefined, stageId: string | undefined) => void,
+  resolveKey: () => string,
+  imageScale: Promise<typeof import("../../lib/image-scale")> | undefined,
+  sliceRoom: (excludePreparing: number, key: string) => SliceRoom,
+) => addPickedFiles(picked, target, { current, roomForImage, onAttached, resolveKey, imageScale, sliceRoom });
+
+export async function runCommentImagePicker(
+  target: Parameters<CommentImagePicker>[0],
+  files: File[],
+  signal: AbortSignal,
+  draftKey: string,
+  limits: () => ImageLimits,
+  roomForImage: (size: number) => "ok" | "count" | "bytes",
+  commentReads: Set<object>,
+  releaseLoader: () => void,
+  current: (id: string | undefined) => boolean,
+) {
+  const imageRoomError = (why: "count" | "bytes") => showImageRoomError(why, limits());
   releaseLoader();
   let id = typeof target === "string" ? target : undefined;
   for (const file of files) {
@@ -346,7 +375,31 @@ type PasteProps = {
   onRemove: (id: string) => void;
   onExpand: (id: string, text: string) => void;
 };
-type ImageStageOverlayProps = { imageStage: ComposerImageStageProps };
+export function updateMarkedUpAttachment(
+  draftKey: string,
+  canWrite: () => boolean,
+  id: string,
+  img: DraftImage,
+  state: EditState,
+) {
+  if (!canWrite()) return;
+  const images = getComposerImages(draftKey);
+  const old = images.find((a) => a.id === id);
+  // a long picture is never marked up: the edit would send it whole, without its slices (#35218)
+  if (!old || !canMarkUp(old)) return;
+  // the picture as it came stays the source (the first edit's tile URL, kept); the earlier result goes
+  const source = old.edited?.source ?? old.url;
+  const updated = fromDraftImage(img, old.id, { source, ...state }, old.original);
+  setComposerImages(draftKey, withMarkedUp(images, id, updated));
+}
+
+type ImageStageOverlayProps = {
+  imageStage: Omit<ComposerImageStageProps, "onUpdateAttachment"> & {
+    onUpdateAttachment?: ComposerImageStageProps["onUpdateAttachment"];
+    draftKey?: string;
+    canWriteDraft?: () => boolean;
+  };
+};
 type ConfirmOverlayProps = {
   confirm: {
     word: string;
@@ -356,10 +409,120 @@ type ConfirmOverlayProps = {
   onClose: () => void;
 };
 
+type PreviewProps = {
+  placements: ComposerLayoutPlan["draftTools"];
+  preview: boolean;
+  input: React.RefObject<InlineMentionInputHandle | null>;
+  ime: ReturnType<typeof useComposition>;
+  showExpand: boolean;
+  draft: InlineDocument;
+  mid?: string;
+  cwd?: string;
+  onSend: React.KeyboardEventHandler<HTMLElement>;
+  onPaste: React.ClipboardEventHandler<HTMLElement>;
+  onPreview: () => void;
+};
+
+export function DraftPreview({ placements, preview, input, ime, showExpand, draft, mid, cwd, onSend, onPaste, onPreview }: PreviewProps) {
+  const tools = projectComposerDraftTools(placements);
+  const id = useId();
+  const pane = useRef<HTMLDivElement>(null);
+  const toggleExpanded = () => {
+    if (ime.tracker.current.active) return;
+    if (preview) input.current?.focus({ preventScroll: true });
+    else {
+      countUse(COMPOSER_DRAFT_PREVIEW);
+      onPreview();
+    }
+  };
+  const onKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
+    if (!preview || e.defaultPrevented || ime.busy(e.nativeEvent)) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleExpanded();
+    } else if (e.currentTarget !== pane.current || e.currentTarget.closest("[hidden],[inert],[aria-hidden=true]")) {
+      return;
+    } else if (enterSends(e, false)) {
+      // Plain Enter still activates a focused link. Only the explicit send chord belongs to the draft.
+      onSend(e);
+    } else if (isComposerTypingKey(e.nativeEvent)) {
+      // Reopen this editor before the browser inserts the character. Window shortcuts must not reuse the key.
+      e.stopPropagation();
+      focusComposerInput(e.currentTarget);
+    }
+  };
+  const paste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    if (e.defaultPrevented || ime.tracker.current.active || e.currentTarget.closest("[hidden],[inert],[aria-hidden=true]")) return;
+    focusComposerInput(e.currentTarget);
+    const field = input.current;
+    const el = field?.element;
+    if (!field || !el || el !== document.activeElement) return;
+    // Files and large text go through the same staging path as a paste in the field.
+    onPaste(e);
+    if (e.defaultPrevented) return;
+    const text = e.clipboardData.getData("text/plain").replace(/\r\n?/g, "\n");
+    if (!text) return;
+    e.preventDefault();
+    // The paste targeted the read-only pane. Use a native edit for textarea undo, or the field's
+    // logical selection for inline references and browsers without insertText.
+    if (el instanceof HTMLTextAreaElement && document.execCommand?.("insertText", false, text)) return;
+    field.replaceRange(field.selection(), [text]);
+  };
+  useLayoutEffect(() => {
+    const region = pane.current;
+    if (!region) return;
+    region.focus({ preventScroll: true });
+    return registerPreviewEditor(region, () => {
+      const field = input.current;
+      if (!field?.element || field.element.matches(":disabled,[aria-disabled=true],[readonly],[aria-readonly=true]")) {
+        region.focus();
+        return;
+      }
+      // The browser's next key action and callers placing the caret need the visible editor before we return.
+      flushSync(() => field.focus({ preventScroll: true }));
+    });
+  }, [preview, input]);
+
+  const label = t(preview ? "chat-composeroverlays.back_to_edit" : "chat-composeroverlays.message_preview");
+  return (
+    <>
+      {preview && (
+        <div ref={pane} id={id} data-composer-input="" role="region" aria-label={t("chat-composeroverlays.message_preview")}
+          tabIndex={0} onKeyDown={onKeyDown} onPaste={paste} style={{ maxHeight: INPUT_MAX }}
+          className="mr-10 overflow-auto overscroll-contain px-2 py-1.5 text-ink [overflow-wrap:anywhere]">
+          <ComposerDraftPreview.Provider value>
+            <MarkdownOnDemand text={visibleInlineText(draft)} mid={mid} cwd={cwd} readOnly sharePreview />
+          </ComposerDraftPreview.Provider>
+        </div>
+      )}
+      {tools.showPreview && (
+        <button type="button" data-ui-placement={COMPOSER_DRAFT_PREVIEW}
+          disabled={ime.composing} aria-expanded={preview} aria-controls={preview ? id : undefined}
+          aria-label={label} title={label} onClick={toggleExpanded} onKeyDown={onKeyDown}
+          className={cx("touch-hit absolute top-0.5 flex size-7 items-center justify-center rounded-control text-ink-2 hover:bg-hover hover:text-ink disabled:opacity-50",
+            showExpand ? "right-11" : "right-0", preview && "bg-hover text-ink")}>
+          <Icon name={preview ? "pencil" : "eye"} size={15} />
+        </button>
+      )}
+    </>
+  );
+}
+
+function imageStageProps(stage: ImageStageOverlayProps["imageStage"]): ComposerImageStageProps {
+  const { draftKey, canWriteDraft, onUpdateAttachment, ...rest } = stage;
+  return {
+    ...rest,
+    onUpdateAttachment:
+      onUpdateAttachment ??
+      ((id, img, state) => draftKey && canWriteDraft && updateMarkedUpAttachment(draftKey, canWriteDraft, id, img, state)),
+  };
+}
+
 /** Conditional composer extras share one chunk and one first-screen loader. */
 export function ComposerOverlay(props: ExpandedProps | SuggestionProps | PasteProps | ImageStageOverlayProps | ConfirmOverlayProps | { dropHint: true }) {
   if ("dropHint" in props) return <DropHint />;
-  if ("imageStage" in props) return <ComposerImageStage {...props.imageStage} />;
+  if ("imageStage" in props) return <ComposerImageStage {...imageStageProps(props.imageStage)} />;
   if ("confirm" in props) return <ConfirmDialog {...props} />;
   if ("pastedBlocks" in props) return <PastedBlocks {...props} />;
   return "value" in props ? <ExpandedComposer {...props} /> : <SuggestionPill {...props} />;

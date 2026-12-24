@@ -88,8 +88,8 @@ func TestHealthFollowsItsModule(t *testing.T) {
 			}
 			f, st := healthHub(), &healthTellModuleTestStore{intakeTestStore: &intakeTestStore{}, TellStore: &healthTellMemStore{}}
 			s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), ModulesOff: modulesOff}))
-			if s.healthOn() == absent {
-				t.Fatalf("Health layer loaded = %v with the module off = %v", s.healthOn(), off)
+			if s.healthOn() == absent || (scheduleHost{s: s}).SpaceDisabled(SpaceHealth) == s.healthOn() || (scheduleHost{s: s}).HealthWorkoutsDisabled() == s.healthOn() {
+				t.Fatalf("Health layer or schedule gate mismatch with the module off = %v", off)
 			}
 			for _, pattern := range []string{"GET /api/v1/assistant", "GET /api/v1/assistant/memory"} {
 				if !slices.Contains(s.Routes(), pattern) {
@@ -149,7 +149,7 @@ func TestHealthFollowsItsModule(t *testing.T) {
 				if got := s.healthPrompt(context.Background(), "server").Render(); strings.Contains(got, "`health_intake`") {
 					t.Error("intake instructions remained without the module")
 				}
-				if _, err := s.healthTool(context.Background(), healthhost.ToolCall{Name: healthhost.Tool, Args: json.RawMessage(`{"action":"list"}`)}); err == nil {
+				if _, err := s.healthTell().Tool(context.Background(), healthhost.ToolCall{Name: healthhost.Tool, Args: json.RawMessage(`{"action":"list"}`)}); err == nil {
 					t.Error("health_intake ran without the module")
 				}
 				ctx, cancel := context.WithCancel(context.Background())

@@ -6,6 +6,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExt
 import { moduleOn, useModuleStates } from "../../core/module-host";
 import { t } from "../../i18n";
 import { BASE } from "../../lib/base";
+import { AssistantTimezone, useAssistantTimezone } from "./AssistantTimezone";
 import { settingsHref } from "./nav";
 import { integrationHref } from "../../lib/settings-href";
 import { githubAuthSettingsHref } from "../../lib/delivery-verification";
@@ -36,6 +37,7 @@ import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { Disclosure, Group, Pill, Row, settingsFieldClass, settingsInputClass, Switch, SettingMetaBadge } from "./SettingsParts";
 import { MeetingGlossaryRow, MeetingServiceRow } from "./MeetingTranscriptionRows";
+import { hasMeetingCompanionFields, MeetingCompanionRows, type MeetingCompanionPatch } from "./MeetingCompanionRows";
 import { SettingsChapter } from "./SettingsToc";
 import { SkillsGroup } from "./Skills";
 import { lazyPage } from "../../lib/lazy-page";
@@ -74,6 +76,7 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, Todos
   launcher?: string;
   cwd?: string;
   timezone?: string;
+  timezone_picked?: boolean;
   /** Effective legacy values, still persisted by the hub; their defaults are true, 55, 24 and true. */
   cache_keepalive?: boolean;
   cache_keepalive_minutes?: number;
@@ -109,6 +112,10 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, Todos
   meeting_transcription_extension?: string;
   meeting_glossary?: string[];
   meeting_transcription_ready?: boolean;
+  meeting_live_explainer?: boolean;
+  meeting_live_explainer_context?: string;
+  meeting_private_ask_enabled?: boolean;
+  meeting_private_ask_mode?: string;
   /** The reminders while a meeting records (#22603): minutes (0: never) and the auto-end; only from a hub that has them. */
   meeting_quiet_minutes?: number;
   meeting_limit_minutes?: number;
@@ -301,6 +308,8 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   const machines = useAssistantMachines(manager);
   const readOnlySession = useStore((s) => s.readOnlySession);
   const [info, setInfo] = useState<AssistantState | null>(null);
+  const loadGeneration = useRef(0);
+  const timezone = useAssistantTimezone(manager, scopedApi, setInfo);
   const githubAuthStatus = useDeliveryGateAuthStatus(manager, info, scopedApi);
   const workspaceSettingsInModule = info?.tasks_kernel === true && moduleOn("task-workspace", undefined, manager);
   const taskWorkspaceHref = integrationHref({ kind: "builtin_module", id: "task-workspace" }, manager);
@@ -559,7 +568,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   const [digestBusy, setDigestBusy] = useState(false);
   const saveDigest = async (patch: SupervisionDigestPatch) => {
     if (!info) return;
-    const previous = info;
+    const previous = Object.fromEntries(Object.keys(patch).map(key => [key, info[key as keyof AssistantState]]));
     setInfo((i) => i ? { ...i, ...patch } : i);
     setDigestBusy(true);
     try {
@@ -567,9 +576,9 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
       if (r.manager !== manager || Object.entries(patch).some(([key, value]) => r[key as keyof AssistantState] !== value)) {
         throw new Error(t("settings-assistantsettings.supervision_digest_unconfirmed"));
       }
-      setInfo((i) => i ? { ...i, ...r } : i);
+      setInfo((i) => i ? { ...i, ...patch } : i);
     } catch (e) {
-      setInfo(previous);
+      setInfo((i) => i ? { ...i, ...previous } : i);
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setDigestBusy(false); }
   };
@@ -586,7 +595,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
     stale_todo_owner_after_minutes?: number;
   }) => {
     if (!info) return;
-    const previous = info;
+    const previous = Object.fromEntries(Object.keys(patch).map(key => [key, info[key as keyof AssistantState]]));
     setInfo((i) => i ? { ...i, ...patch } : i);
     setStaleTodoBusy(true);
     try {
@@ -594,9 +603,9 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
       if (r.manager !== manager || Object.entries(patch).some(([key, value]) => r[key as keyof AssistantState] !== value)) {
         throw new Error(t("settings-assistantsettings.stale_todo_unconfirmed"));
       }
-      setInfo((i) => i ? { ...i, ...r } : i);
+      setInfo((i) => i ? { ...i, ...patch } : i);
     } catch (e) {
-      setInfo(previous);
+      setInfo((i) => i ? { ...i, ...previous } : i);
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setStaleTodoBusy(false); }
   };
@@ -626,6 +635,47 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
     } catch (e) {
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setMeetingBusy(false); }
+  };
+
+  const [meetingCompanionBusy, setMeetingCompanionBusy] = useState(false);
+  const saveMeetingCompanion = async (patch: MeetingCompanionPatch): Promise<boolean> => {
+    setMeetingCompanionBusy(true);
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: patch });
+      if (r.manager !== manager) throw new Error(t("settings-assistantsettings.meeting_attendance_unconfirmed"));
+      if (patch.meeting_live_explainer !== undefined && r.meeting_live_explainer !== patch.meeting_live_explainer) {
+        throw new Error(t("settings-assistantsettings.meeting_attendance_unconfirmed"));
+      }
+      if (
+        patch.meeting_live_explainer_context !== undefined &&
+        (r.meeting_live_explainer_context ?? "") !== patch.meeting_live_explainer_context
+      ) {
+        throw new Error(t("settings-assistantsettings.meeting_attendance_unconfirmed"));
+      }
+      if (patch.meeting_private_ask_enabled !== undefined && r.meeting_private_ask_enabled !== patch.meeting_private_ask_enabled) {
+        throw new Error(t("settings-assistantsettings.meeting_attendance_unconfirmed"));
+      }
+      if (patch.meeting_private_ask_mode !== undefined && r.meeting_private_ask_mode !== patch.meeting_private_ask_mode) {
+        throw new Error(t("settings-assistantsettings.meeting_attendance_unconfirmed"));
+      }
+      setInfo((i) =>
+        i
+          ? {
+              ...i,
+              meeting_live_explainer: r.meeting_live_explainer,
+              meeting_live_explainer_context: r.meeting_live_explainer_context,
+              meeting_private_ask_enabled: r.meeting_private_ask_enabled,
+              meeting_private_ask_mode: r.meeting_private_ask_mode,
+            }
+          : i,
+      );
+      return true;
+    } catch (e) {
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+      return false;
+    } finally {
+      setMeetingCompanionBusy(false);
+    }
   };
 
   const [standingBusy, setStandingBusy] = useState(false);
@@ -970,25 +1020,44 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
     }
   };
 
-  const loadMemory = async () => {
+  const loadMemory = async (generation?: number) => {
+    const current = () => generation === undefined || loadGeneration.current === generation;
     try {
       const r = await scopedApi<{ files: MemoryFile[] }>("/assistant/memory?view=cards");
+      if (!current()) return;
       setFiles(r.files ?? []);
       setMemoryError("");
     } catch (e) {
+      if (!current()) return;
       setMemoryError(errorText(e));
       setFiles((f) => f ?? []);
     }
   };
 
   const load = () => {
+    const generation = ++loadGeneration.current;
+    const current = () => loadGeneration.current === generation;
     setError("");
-    scopedApi<AssistantState>("/assistant").then(r => { setInfo(r); if (r.manager === manager && manager === defaultId && owner === credentialOwner()) applyAssistantDictationConfig(r); }, (e) => setError(errorText(e)));
-    scopedApi<MainExecution>("/assistant?view=main-runtime").then(setExecution, () => setExecution(null));
-    scopedApi<{ tasks: Task[] }>("/assistant/tasks").then((r) => setTasks(r.tasks ?? []), () => setTasks([]));
-    void loadMemory();
+    const accept = timezone.startProfileRead();
+    scopedApi<AssistantState>("/assistant").then(r => {
+      if (!current()) return;
+      accept(r);
+      if (r.manager === manager && manager === defaultId && owner === credentialOwner()) applyAssistantDictationConfig(r);
+    }, (e) => { if (current()) setError(errorText(e)); });
+    scopedApi<MainExecution>("/assistant?view=main-runtime").then(
+      (r) => { if (current()) setExecution(r); },
+      () => { if (current()) setExecution(null); },
+    );
+    scopedApi<{ tasks: Task[] }>("/assistant/tasks").then(
+      (r) => { if (current()) setTasks(r.tasks ?? []); },
+      () => { if (current()) setTasks([]); },
+    );
+    void loadMemory(generation);
   };
-  useEffect(load, []);
+  useEffect(() => {
+    load();
+    return () => { loadGeneration.current++; };
+  }, []);
 
   const machineSave = useAssistantMachine({ manager, info, setInfo, scopedApi, setError, onSaved: load });
   const machine = machines.find((m) => m.id === info?.machine_id);
@@ -1004,6 +1073,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   const hasMeetingsOrRecordings =
     typeof info?.dictation_transcription_mode === "string" || typeof info?.meeting_attendance_default === "string" ||
     typeof info?.meeting_transcription_extension === "string" || Array.isArray(info?.meeting_glossary) ||
+    hasMeetingCompanionFields(info) ||
     (typeof info?.recording_text_days === "number" && typeof info.recording_audio_days === "number") ||
     typeof info?.recording_days === "number";
   const cacheKeepaliveCustomized = info?.cache_keepalive === true ||
@@ -1565,6 +1635,18 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
               )}
             </Group>
           )}
+          {hasMeetingCompanionFields(info) && (
+            <Group anchor="meeting-companion" title={t("settings-assistantsettings.meeting_companion_title")} footer={t("settings-assistantsettings.meeting_companion_models_hint")}>
+              <MeetingCompanionRows
+                liveExplainer={info?.meeting_live_explainer}
+                liveExplainerContext={info?.meeting_live_explainer_context}
+                privateAskEnabled={info?.meeting_private_ask_enabled}
+                privateAskMode={info?.meeting_private_ask_mode}
+                disabled={info?.manager !== manager || meetingCompanionBusy}
+                onSave={saveMeetingCompanion}
+              />
+            </Group>
+          )}
           {/* the reminders while a meeting records (#22603): hub transcription bills by the second */}
           {typeof info?.meeting_quiet_minutes === "number" && typeof info.meeting_limit_minutes === "number" && (
             <Group anchor="meeting-reminders" title={t("settings-assistantsettings.meeting_reminders_title")} footer={t("settings-assistantsettings.meeting_reminders_footer")}>
@@ -1748,7 +1830,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
         <Row label={t("settings-assistantsettings.cwd")} mono anchor="runs-on-cwd">
           <span className="max-w-[300px] truncate" title={info?.cwd}>{info?.cwd || "~/.persona/assistant"}</span>
         </Row>
-        {info?.timezone && <Row label={t("settings-assistantsettings.timezone")}>{info.timezone}</Row>}
+        {info && <AssistantTimezone profile={info} timezone={timezone} />}
       </Group>
 
       </SettingsChapter>

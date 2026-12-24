@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
@@ -64,7 +66,7 @@ func isPhysicalSecretOrForm(ix proto.Interaction) bool {
 		return true
 	}
 	switch strings.ToLower(canonicalInnerTool(ix.ToolName)) {
-	case proto.SecretRunTool, proto.SecretHandoffTool, proto.CommandInputTool,
+	case proto.SecretRunTool, proto.SecretHandoffTool, proto.CommandInputTool, proto.ScheduledScriptApprovalTool,
 		"secret_store", "personal_unlock", "auth_relay", "ask_user", "ui_confirm", "urgent_call":
 		return true
 	}
@@ -72,10 +74,14 @@ func isPhysicalSecretOrForm(ix proto.Interaction) bool {
 }
 
 // credentialOrLockWrite reports an extension write whose action name touches credentials
-// (connectorwire.SensitiveWriteName: secret, token, password, key, login, pin…) or opens a physical lock or alarm
-// (unlock, disarm). Autonomous mode keeps the owner's card for it whatever the extension's manifest (confirm_always or
-// not) or its SKILL.md says, as EvaluatePhoneWrite does for phone_home_control locks.
-func credentialOrLockWrite(inner string) bool {
+// (connectorwire.SensitiveWriteName: secret, password, oauth…, or a token or key it creates, rotates, sets or deletes)
+// or opens a physical lock or alarm (unlock, disarm). Autonomous mode keeps the owner's card for it whatever the
+// extension's manifest (confirm_always or not) or its SKILL.md says, as EvaluatePhoneWrite does for
+// phone_home_control locks. toolName is the card's tool name as it came (ix.ToolName); it is canonicalized here with
+// its case kept (credentialToolName), so callers cannot hand it a lowercased name that hides camelCase words.
+// The lock and alarm check also recognizes unlock and disarm in camelCase names.
+func credentialOrLockWrite(toolName string) bool {
+	inner := credentialToolName(toolName)
 	if connectorwire.SensitiveWriteName(inner) {
 		return true
 	}
@@ -84,7 +90,24 @@ func credentialOrLockWrite(inner string) bool {
 			return true
 		}
 	}
-	return false
+	words := connectorwire.ActionWords(inner)
+	return slices.Contains(words, "unlock") || slices.Contains(words, "disarm")
+}
+
+// credentialToolName is canonicalInnerTool(toolName) with the letters' case of toolName kept: SensitiveWriteName splits
+// camelCase words (createApiToken), which the lowercased canonical name loses. canonicalInnerTool only trims the name
+// and cuts a Persona namespace off its front, so its result is the end of toolName lowercased, rune for rune
+// (strings.ToLower keeps the number of runes, not of bytes); a name it maps to another one (the settings tool) has no
+// camelCase words and stays as canonicalInnerTool gives it.
+func credentialToolName(toolName string) string {
+	raw := []rune(strings.TrimSpace(toolName))
+	inner := canonicalInnerTool(string(raw))
+	if n := utf8.RuneCountInString(inner); n <= len(raw) {
+		if end := string(raw[len(raw)-n:]); strings.ToLower(end) == inner {
+			return end
+		}
+	}
+	return inner
 }
 
 // HasAuthLink reports whether ix represents a structured login, second-factor, or interactive
@@ -106,10 +129,10 @@ func isLowRiskInternalInteraction(ix proto.Interaction) bool {
 	}
 	inner := strings.ToLower(canonicalInnerTool(ix.ToolName))
 	switch inner {
-	case "", "message_send", "mail_send", "schedule_routine", "watch_source", "external_sources_write", "subscription_save", "todo_delete":
+	case "", "message_send", "mail_send", "schedule_routine", proto.ScheduledScriptApprovalTool, "watch_source", "external_sources_write", "subscription_save", "todo_delete":
 		return false
 	}
-	return !credentialOrLockWrite(inner) && !IsPhoneWriteTool(inner)
+	return !credentialOrLockWrite(ix.ToolName) && !IsPhoneWriteTool(inner)
 }
 
 // EvaluatePreparedCard decides whether a prepared confirmation card in waitPreparedCard may execute
@@ -170,6 +193,11 @@ func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpa
 		}
 		return evaluatePersonaSettingsCard(ix, !caller.Allowed())
 	case "schedule_followup":
+		if hasScript, err := schedulePayloadHasScript(ix.ToolInput); err != nil {
+			return denyGate("unparseable_schedule_payload")
+		} else if hasScript {
+			return denyGate("scheduled_script_owner_only")
+		}
 		return allowGate(assistantwire.AutonomousActionScheduleFollowup, extractScheduleTarget(ix.ToolInput), "autonomous_schedule_followup")
 	case "schedule_routine":
 		return evaluateScheduleRoutineCard(ix, routineCommandRisk)
@@ -193,7 +221,7 @@ func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpa
 		if IsPhoneWriteTool(inner) {
 			return EvaluatePhoneWrite(caller, inner, ix.ToolInput, privacySpaceOutbound)
 		}
-		if credentialOrLockWrite(inner) {
+		if credentialOrLockWrite(ix.ToolName) {
 			return denyGate("credential_or_lock_write_protected")
 		}
 		kind := ClassifyCardAction(ix, assistantwire.AutonomousActionExtensionWrite)
@@ -239,10 +267,17 @@ func EvaluateHubCard(caller TrustDecision, ix proto.Interaction, hasAuthLink boo
 	if inner == "schedule_routine" {
 		return evaluateScheduleRoutineCard(ix, defaultRoutineCommandRisk)
 	}
+	if inner == "schedule_followup" {
+		if hasScript, err := schedulePayloadHasScript(ix.ToolInput); err != nil {
+			return denyGate("unparseable_schedule_payload")
+		} else if hasScript {
+			return denyGate("scheduled_script_owner_only")
+		}
+	}
 	if IsPhoneWriteTool(inner) {
 		return EvaluatePhoneWrite(caller, inner, ix.ToolInput, privacySpaceOutbound)
 	}
-	if credentialOrLockWrite(inner) {
+	if credentialOrLockWrite(ix.ToolName) {
 		return denyGate("credential_or_lock_write_protected")
 	}
 	kind := ClassifyCardAction(ix, assistantwire.AutonomousActionExtensionWrite)
@@ -265,6 +300,11 @@ func defaultRoutineCommandRisk(cmd string) string {
 }
 
 func evaluateScheduleRoutineCard(ix proto.Interaction, routineCommandRisk func(string) string) GateDecision {
+	if hasScript, err := schedulePayloadHasScript(ix.ToolInput); err != nil {
+		return denyGate("unparseable_routine_payload")
+	} else if hasScript {
+		return denyGate("scheduled_script_owner_only")
+	}
 	cmds, err := extractRoutineRunIfCommands(ix.ToolInput)
 	if err != nil {
 		return denyGate("unparseable_routine_payload")
@@ -334,6 +374,9 @@ func evaluatePersonaSettingsCard(ix proto.Interaction, tainted bool) GateDecisio
 			}
 			if settings.BatchConflictGroup(strings.ToLower(key)) == settings.ParkWatchAutoApproveKey {
 				return "", "park_watch_auto_approve_owner_approval_required"
+			}
+			if strings.EqualFold(key, settings.OutboundUserConfirmKey) {
+				return "", "outbound_user_confirm_owner_approval_required"
 			}
 		}
 		if strings.EqualFold(key, settings.OrchestrationPolicyKey) {
@@ -416,6 +459,9 @@ func evaluatePersonaSettingsCard(ix proto.Interaction, tainted bool) GateDecisio
 //   - DecisionInPerson (including password-manager / keychain / secure_text_field device control)
 //   - Privacy-space cross-boundary confirmation (privacyConfirmOutbound, asked as EvaluatePreparedCard asks it)
 //   - Sensitive settings keys and orchestration_policy self-escalation to autonomous
+//
+// A gated command that sends as the owner is held too, unless the owner turned settings.OutboundUserConfirmKey off and
+// the command is one message the card shows in full (isPreviewedUserMessageSend).
 func EvaluateAgentCard(
 	caller TrustDecision,
 	ix proto.Interaction,
@@ -447,7 +493,7 @@ func EvaluateAgentCard(
 			return denyGate(reason)
 		}
 	}
-	if isGatedCommandUserMessageSend(ix) {
+	if isGatedCommandUserMessageSend(ix) && !(caller.userSends && isPreviewedUserMessageSend(ix)) {
 		return denyGate("outbound_user_identity_owner_approval_required")
 	}
 	if ix.Kind == proto.IxPlan {
@@ -662,6 +708,54 @@ func extractRoutineRunIfCommands(raw json.RawMessage) ([]string, error) {
 		cmds = append(cmds, c)
 	}
 	return cmds, nil
+}
+
+// schedulePayloadHasScript reports whether a schedule tool card carries a
+// script mode or script payload at the top level or under task/changes.
+func schedulePayloadHasScript(raw json.RawMessage) (bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false, nil
+	}
+	if trimmed[0] != '{' {
+		return false, errors.New("schedule payload must be a JSON object")
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &top); err != nil {
+		return false, err
+	}
+	var inspect func(map[string]json.RawMessage) (bool, error)
+	inspect = func(obj map[string]json.RawMessage) (bool, error) {
+		for k, v := range obj {
+			switch {
+			case strings.EqualFold(k, "script"):
+				if !bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+					return true, nil
+				}
+			case strings.EqualFold(k, "mode"):
+				var mode string
+				if err := json.Unmarshal(v, &mode); err != nil {
+					return true, nil
+				}
+				if strings.TrimSpace(mode) != "" && !strings.EqualFold(strings.TrimSpace(mode), proto.TaskModeAgent) {
+					return true, nil
+				}
+			case strings.EqualFold(k, "task") || strings.EqualFold(k, "changes"):
+				sub := bytes.TrimSpace(v)
+				if len(sub) > 0 && sub[0] == '{' {
+					var nested map[string]json.RawMessage
+					if err := json.Unmarshal(sub, &nested); err != nil {
+						return false, err
+					}
+					if found, err := inspect(nested); err != nil || found {
+						return found, err
+					}
+				}
+			}
+		}
+		return false, nil
+	}
+	return inspect(top)
 }
 
 func extractWatchTarget(raw json.RawMessage) string {

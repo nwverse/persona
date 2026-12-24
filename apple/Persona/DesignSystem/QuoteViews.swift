@@ -29,9 +29,13 @@ nonisolated extension ContextRef {
 
     /// A row picked in the @ menu, or nil when it is already over the box. Workspaces have an empty URL like an
     /// ordinary quote, so their dedupe is kind + URL + body. A direction is keyed by its ID and canonical session URL,
-    /// separately from an Agent at the same address. Other mention kinds keep their existing URL-only behavior.
+    /// separately from an Agent at the same address. A skill (#6171), whose URL is empty too, by its reference alone.
+    /// Other mention kinds keep their existing URL-only behavior.
     static func addingMention(_ ref: ContextRef, to refs: [ContextRef]) -> [ContextRef]? {
         let there = refs.contains { old in
+            if ref.kind == skillKind || old.kind == skillKind {
+                return ref.skillRef != nil && old.skillRef == ref.skillRef
+            }
             if ref.directionID != nil || old.directionID != nil {
                 return old.directionID == ref.directionID && old.canonicalMentionURL == ref.canonicalMentionURL
             }
@@ -51,7 +55,7 @@ nonisolated extension ContextRef {
 
     /// What the user picked to go with a message (a message, a page's text, a workspace, a session, a recording…),
     /// shown as a quote.
-    var isQuote: Bool { ["quote", "context", "edit", "workspace", ForwardMessage.kind].contains(kind) }
+    var isQuote: Bool { ["quote", "context", "edit", "workspace", Self.skillKind, ForwardMessage.kind].contains(kind) }
 
     var isForward: Bool { kind == ForwardMessage.kind }
 
@@ -102,6 +106,7 @@ nonisolated extension ContextRef {
             return String(localized: "Quoting \(who)")
         case "edit": return String(localized: "Text to change · \(label)")
         case "workspace": return String(localized: "Workspace · \(label)")
+        case Self.skillKind: return String(localized: "Skill · \(label)", comment: "A skill picked to go with a message (#6171), in the sent bubble")
         case ForwardMessage.kind: return ForwardMessage.heading(self)
         default:
             if directionID != nil { return String(localized: "Quoting direction \(label) [Mention Menu]") }
@@ -117,6 +122,7 @@ nonisolated extension ContextRef {
         var flat = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         if directionID != nil, flat.count <= 1 { return "" }
         if isSession || kind == "workspace", flat.count > 1 { flat.removeFirst() } // the heading names it already
+        if kind == Self.skillKind, flat.count > 1 { flat.removeFirst() } // where the skill lives, before what it does
         let joined = flat.joined(separator: " ")
         return joined.isEmpty ? String(localized: "No content") : String(joined.prefix(240))
     }
@@ -252,10 +258,15 @@ struct QuoteBar: View {
                     }
                     .transition(transition)
                 } else {
-                    QuoteBarRow(heading: r.quoteHeading, summary: r.quoteSummary, lines: refs.count == 1 ? 2 : 1, tint: tint,
-                                icon: r.isForward ? Theme.Icon.forwardMessage : nil, note: r.route,
-                                removeLabel: r.isForward ? String(localized: "Remove Forward") : String(localized: "Remove Quote"),
-                                compact: compactReplies && r.kind == "quote" && r.route == nil) {
+                    // A picked skill (#6171) is one line: its name, which is what goes; × takes it back.
+                    let skill = r.kind == ContextRef.skillKind
+                    QuoteBarRow(heading: skill ? r.label : r.quoteHeading, summary: skill ? "" : r.quoteSummary,
+                                lines: refs.count == 1 ? 2 : 1, tint: tint,
+                                icon: r.isForward ? Theme.Icon.forwardMessage : skill ? Theme.Icon.skills : nil, note: r.route,
+                                removeLabel: r.isForward ? String(localized: "Remove Forward")
+                                    : skill ? String(localized: "Remove Skill", comment: "Takes a picked skill off the next message (#6171)")
+                                    : String(localized: "Remove Quote"),
+                                compact: skill || (compactReplies && r.kind == "quote" && r.route == nil)) {
                         withAnimation(reduceMotion ? nil : Theme.Motion.state) { refs.removeAll { $0.id == r.id } }
                     }
                     .transition(transition)
@@ -291,8 +302,11 @@ struct QuoteBarRow: View {
         HStack(spacing: Theme.Space.xs) {
             if compact {
                 HStack(spacing: Theme.Space.s) {
+                    if let icon { ThemedIcon(icon).font(Theme.Font.captionStrong).foregroundStyle(tint).accessibilityHidden(true) }
                     Text(heading).font(Theme.Font.captionStrong).foregroundStyle(tint)
-                    Text(summary).font(Theme.Font.caption).foregroundStyle(bui ? theme.colors.ink2 : Color.secondary)
+                    if !summary.isEmpty {
+                        Text(summary).font(Theme.Font.caption).foregroundStyle(bui ? theme.colors.ink2 : Color.secondary)
+                    }
                 }
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -606,52 +620,79 @@ struct QuoteFlashMark: Equatable {
 }
 
 /// Plain text (a message you sent) with the paths that are there on the conversation's machine as underlined links
-/// (docs/apple/ios.md「File viewer」); a tap opens the file viewer at the path's line (`PathLinkURL`, the chat's `openURL`). Until
-/// the machine answers, and outside a chat, the text as it is: the same words in the same place. In the chat's bubbles
+/// (docs/apple/ios.md「File viewer」), a file as its name with its icon (#40074); a tap opens the file viewer at the path's line
+/// (`PathLinkURL`, the chat's `openURL`). Until the machine answers, and outside a chat, the text as it is. In the chat's bubbles
 /// its web addresses (`http(s)://`, `www.`, where `Links` finds them) are links too, opened in the app as a reply's
 /// are, and a long press on one shows its address (#26211).
 struct PathText: View {
     @Environment(AppModel.self) private var model: AppModel?
     @Environment(\.fileScope) private var scope
+    @Environment(\.chatPin) private var pin
     var text: String
     var refs: [PathRef]
     var link: Color
     /// Its web addresses as links (your bubble in a chat).
     var webLinks = false
+    /// A path stays as it was written, without an icon: where the system selects the words (`textSelection`), which copies all
+    /// that is drawn, an icon's room too.
+    var asWritten = false
 
     var body: some View {
-        if let linked {
-            Text(linked).tint(link).pressableLinks(plain: text)
+        if let linked = Self.linked(text, refs, web: webLinks, link: link, model: model, scope: scope, pin: pin, asWritten: asWritten) {
+            Group {
+                if linked.icons.isEmpty {
+                    Text(linked.words).tint(link)
+                } else {
+                    Text(linked.words).tint(link).textRenderer(InlineFileIconRenderer(icons: linked.icons, words: DrawnWords(linked.words), formulas: false))
+                }
+            }
+            .pressableLinks(linked.words)
+            .transformEnvironment(\.pressesLinks) { $0 = $0 || linked.files } // a long press on one shows its whole path
         } else {
             Text(text)
         }
     }
 
-    private var linked: AttributedString? {
+    /// The words with their links, the icons of the files among them and whether there are any; nil with nothing to link. Also how your own message
+    /// is laid out to select its words (`SelectableInLift`).
+    static func linked(_ text: String, _ refs: [PathRef], web webLinks: Bool, link: Color, model: AppModel?,
+                       scope: FileScope?, pin: ChatPin?, asWritten: Bool = false) -> (words: AttributedString, icons: [Int: InlineFileIcon], files: Bool)? {
         let web = webLinks ? WebLinks.spans(in: text) : []
         // Only a message with paths reads the presence (and is drawn again when an answer comes).
         var picked: [PathRef] = []
         if !refs.isEmpty, let model, let scope { picked = PathRefs.pick(refs) { model.filePresence.linkable($0, in: scope) } }
-        return picked.isEmpty && web.isEmpty ? nil : Self.attributed(text, picked, web: web, link: link)
+        guard !picked.isEmpty || !web.isEmpty else { return nil }
+        // As a reply's (`LinkedMarkdown`): a file is its name with its icon, a folder its path with a folder's.
+        let kinds = Dictionary(picked.map { ref in (ref.path, scope.flatMap { model?.filePresence.kind(ref.path, in: $0) }) }) { a, _ in a }
+        let drawn = asWritten ? [] : LinkedMarkdown.settled(Array(kinds.keys), model: model, scope: scope, pin: pin)
+        let nameable = refs.filter { !PathMarkdown.isOptionValue(text as NSString, before: $0.range.location) }.map(\.path)
+        let names = PathMarkdown.names(of: PathRefs.unique(nameable, limit: 40)).filter { drawn.contains($0.key) && kinds[$0.key] == .file }
+        let words = attributed(text, picked, web: web, link: link, names: names, marks: drawn)
+        return (words, InlineFileIcons.icons(in: DrawnWords(words), folders: Set(kinds.filter { $0.value == .dir }.keys), link: link), !picked.isEmpty && !asWritten)
     }
 
     /// `text` with `refs` (in order, none overlapping) and its web links as links; a path inside a web address is
     /// the address's.
-    static func attributed(_ text: String, _ refs: [PathRef], web: [WebLinks.Span] = [], link: Color) -> AttributedString {
+    static func attributed(_ text: String, _ refs: [PathRef], web: [WebLinks.Span] = [], link: Color, names: [String: String] = [:],
+                           marks: Set<String> = []) -> AttributedString {
         let ns = text as NSString
-        var spans: [(range: NSRange, url: URL)] = web.map { ($0.range, $0.url) }
+        var spans: [(range: NSRange, url: URL, mark: String, words: String)] = web.map { ($0.range, $0.url, "", ns.substring(with: $0.range)) }
         for r in refs where !web.contains(where: { NSIntersectionRange($0.range, r.range).length > 0 }) {
-            if let url = PathLinkURL.make(r.path, line: r.line) { spans.append((r.range, url)) }
+            guard let url = PathLinkURL.make(r.path, line: r.line) else { continue }
+            let written = ns.substring(with: r.range)
+            let words = names[r.path].flatMap { PathMarkdown.isOptionValue(ns, before: r.range.location) ? nil : $0 + written.dropFirst(r.path.count) } ?? written
+            spans.append((r.range, url, marks.contains(r.path) ? PathMarkdown.mark : "", words))
         }
         spans.sort { $0.range.location < $1.range.location }
         var out = AttributedString()
         var at = 0
         for s in spans where s.range.location >= at {
             out += AttributedString(ns.substring(with: NSRange(location: at, length: s.range.location - at)))
-            var a = AttributedString(ns.substring(with: s.range))
+            var a = AttributedString(s.words)
+            a.underlineStyle = .single // the words, not the icon
+            a = AttributedString(s.mark) + a
             a.link = s.url
             a.foregroundColor = link
-            a.underlineStyle = .single
             out += a
             at = NSMaxRange(s.range)
         }

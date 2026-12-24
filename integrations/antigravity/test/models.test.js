@@ -1547,6 +1547,24 @@ test('session.modes clears stale effort on orchestrator rollback when prior mode
   )
 })
 
+for (const [source, reply] of [
+  ['currentModeId', { modeResult: { currentModeId: 'default' } }],
+  ['modes', { modeResult: { modes: { currentModeId: 'accept-edits' } } }],
+  ['config option', { modeResult: { currentModeId: 'plan', configOptions: [{ id: 'mode', currentValue: 'default' }] } }],
+  ['mode category', { modeResult: { configOptions: [{ id: 'agent_mode', category: 'mode', currentValue: 'auto' }] } }],
+  ['mode notification', { modeUpdateBeforeResponse: { mode: 'default' } }],
+]) {
+  test(`readonly plan rejects a conflicting ${source} before the first prompt`, async t => {
+    const { n, home, calls } = await fixture(t, { noStart: true, initialCatalog: { models: entries, ...reply } })
+    await assert.rejects(n.peer.call('session.start', {
+      cwd: home, permission_mode: 'plan', readonly: true, prompt: 'Review this change',
+    }), { code: 'readonly_unsupported' })
+    assert.ok(calls().some(call => call.method === 'session/set_mode' && call.params.modeId === 'plan'))
+    assert.ok(calls().some(call => call.method === 'session/close'))
+    assert.ok(!calls().some(call => call.method === 'session/prompt'))
+  })
+}
+
 test('same-value current_mode_update during set_mode confirms the request instead of downgrading bypassPermissions', async (t) => {
   const f = await modePermissionFixture(t, {}, { permission_mode: 'acceptEdits' })
   const rawId = toAgyId(f.sessionId)
@@ -1601,4 +1619,14 @@ test('different-value current_mode_update during set_mode keeps the native state
   assert.equal(f.row()?.permission_mode, 'bypassPermissions')
   assert.equal(readFileSync(modeFile, 'utf8').trim(), 'bypassPermissions')
   assert.equal(f.n.asked.length, 0)
+})
+
+test('the next explicit main pick replaces a supervision model on the same session', async (t) => {
+  const { n, calls } = await fixture(t, { noStart: true })
+  const picks = [entries[1].modelId, entries[0].modelId, entries[1].modelId]
+  for (const [i, model] of picks.entries()) {
+    await n.peer.call('session.send', { session_id: resumedSession, text: 'Turn ' + i, model })
+    await until('prompt sent', () => calls().filter(call => call.method === 'session/prompt').length === i + 1)
+  }
+  assert.deepEqual(calls().filter(call => call.method === 'session/set_model').map(call => call.params.modelId), picks)
 })

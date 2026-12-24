@@ -2,6 +2,16 @@
 
 Pitfalls, unusual behavior, and the trade-offs made at the time (originally in "Lessons" in `CLAUDE.md`; see the index in `docs/lessons/README.md`). Add new lessons to the relevant section, or start a section if none fits.
 
+## A history token must not depend on how much of the file was read
+
+A big Claude transcript is opened by its end, and the token names its branches and its latest withdrawn message. With
+one of those before the window, a cold open and a whole read of the same file gave different tokens. The durable history
+sync took that for a rewrite, read page one (which parses the whole file and gives the first token back), stored it and
+asked for the end again. With more live sessions than parsed transcripts the node keeps, each of those reads was a cold
+open, so the rounds went on for minutes at a time: about four seconds of parsing every few seconds for a file nobody had written to in days.
+Keep whatever the token is made of for the whole file (`branch_record.go`), test the token of a cold open against that of
+a whole read, and let a cache that pins some entries still hold a few of the others.
+
 ## Anchor trailers belong to the wire body (#15410)
 
 An inline reference's trailer ends one text item. A forward can join another item after it, and a paged transcript
@@ -331,6 +341,11 @@ A view that fetches once per id cannot recover when the store puts the same id b
 
 ## A rollout line is told by its own top-level type (#3159)
 
+- Codex rollouts can include `cache_write_input_tokens` in the last request's usage. Counting those tokens as
+  fresh input inflated the Assistant report. Check the same request against `CodexCounts.Tokens` and distinguish
+  an explicit zero from an omitted count (#39675).
+- Resolve the Codex home once for both diagnostics. Ignoring `CODEX_HOME` counted the wrong profile's versions,
+  while joining an empty value with `sessions` counted rollouts under the working directory (#39281).
 - Check every explicit input before scanning transcripts. Silently skipping a missing path made partial token
   totals look complete. Report the argument position so the error can be shared without local paths (#38756).
 - Open UTF-8 exports with `utf-8-sig` so the decoder consumes an optional byte order mark at the start of each file.
