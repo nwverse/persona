@@ -484,7 +484,7 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 	}
 	// Detach a verified reclaimed pane from this run or across a personad hot restart on the same host epoch.
 	if h, ok := c.h.(*herdrHost); ok && validID(c.id) && st.Pane == p.PaneID && st.OrcaTerminal == nil &&
-		nodekit.CanDetachReclaimedHerdrPane(st.StartedAt, st.RanAt, st.paneRun, st.StopCause, st.StopCauseAt, n.bootAt, n.restartBoundaryForPane(p.PaneID)) &&
+		nodekit.CanDetachReclaimedHerdrPane(st.StartedAt, st.RanAt, st.paneRun, st.StopCause, st.StopCauseAt, n.boot.node, n.restartBoundaryForPane(p.PaneID)) &&
 		!n.startingSession(c.id) && h.ReclaimedPaneGone(ctx, p.PaneID) && n.confirmHerdrPaneGone(ctx, c.id, p.PaneID) == nil && !n.startingSession(c.id) {
 		n.state.persistMu.Lock()
 		n.mu.Lock()

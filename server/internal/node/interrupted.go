@@ -10,7 +10,7 @@ import (
 
 // A machine or terminal-host restart takes herdr's panes with it (#1879). A restart of personad alone (an update)
 // leaves the host and its panes running, so restart classification compares against the actual host/herdr boundary
-// (restartBoundaryForPane) rather than only n.bootAt, and exempts explicit clean stops.
+// (restartBoundaryForPane) rather than only n.boot.node, and exempts explicit clean stops.
 
 func (n *Node) markInterrupted(rows []proto.Session, live map[string]bool) {
 	n.markInterruptedIn(rows, live, nil)
@@ -28,7 +28,7 @@ func (n *Node) markInterruptedIn(rows []proto.Session, live map[string]bool, pas
 			continue
 		}
 		hostStart := n.paneHostStartTime(st.Pane)
-		interrupted, recordRestart, boundary := nodekit.ClassifyRestartInterruption(st.StartedAt, st.RanAt, st.StopCause, st.StopCauseAt, n.bootAt, n.hostBootAt, hostStart, restartWindow)
+		interrupted, recordRestart, boundary := nodekit.ClassifyRestartInterruption(st.StartedAt, st.RanAt, st.StopCause, st.StopCauseAt, n.boot.node, n.boot.host, hostStart, restartWindow)
 		if !interrupted {
 			continue
 		}
@@ -62,7 +62,7 @@ func (n *Node) paneHostStartTime(pane string) time.Time {
 }
 
 func (n *Node) restartBoundaryForPane(pane string) time.Time {
-	return nodekit.RestartBoundary(n.bootAt, n.hostBootAt, n.paneHostStartTime(pane))
+	return nodekit.RestartBoundary(n.boot.node, n.boot.host, n.paneHostStartTime(pane))
 }
 
 func (n *Node) paneHostAnswered(pane string) bool {
