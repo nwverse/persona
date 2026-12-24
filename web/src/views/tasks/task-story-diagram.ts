@@ -293,6 +293,16 @@ export function deriveTaskStoryDiagram(
     const relation = relations.get(pair(from, to));
     edges.push({ from, to, kind: relation ?? "inferred" });
   }
+  // A real record relation may skip a semantic slot (for example request → current worker
+  // alongside request → merged PR). Preserve that direct evidence instead of pretending the
+  // intermediate change caused the worker. Sequential edges still provide the reading order.
+  const sequential = new Set(edges.map((edge) => pair(edge.from, edge.to)));
+  const layer = new Map(TASK_STORY_DIAGRAM_SLOTS.map((slot, index) => [slot, index]));
+  const direct = [...relations].filter(([key]) => !sequential.has(key)).map(([key, kind]) => {
+    const [from, to] = key.split("\u0000") as [TaskStoryDiagramSlot, TaskStoryDiagramSlot];
+    return { from, to, kind };
+  }).sort((a, b) => (layer.get(a.from)! - layer.get(b.from)!) || (layer.get(a.to)! - layer.get(b.to)!));
+  edges.push(...direct);
   const recorded = edges.filter((edge) => edge.kind === "recorded").length;
   if (recorded * 2 < edges.length) return asText("mostly-inferred");
 
@@ -317,17 +327,35 @@ export function deriveTaskStoryDiagram(
     padding: 16,
   });
   const edgeKind = new Map(edges.map((edge) => [pair(edge.from, edge.to), edge.kind]));
+  const positioned = new Map(full.nodes.map((node) => [node.id, node]));
+  let arcDepth = 0;
+  const routedEdges = full.edges.map((edge) => {
+    const kind = edgeKind.get(pair(edge.from, edge.to)) ?? "inferred";
+    const from = positioned.get(edge.from);
+    const to = positioned.get(edge.to);
+    const span = from && to ? Math.abs(layer.get(edge.from as TaskStoryDiagramSlot)! - layer.get(edge.to as TaskStoryDiagramSlot)!) : 0;
+    if (!from || !to || span <= 1) return { ...edge, kind };
+    // Skip-level evidence arcs below the node row; it never shares a straight path with
+    // inferred neighbour links or passes behind an intermediate node.
+    const depth = 36 + (span - 1) * 28;
+    arcDepth = Math.max(arcDepth, depth);
+    const sx = from.x + from.w / 2, sy = from.y + from.h;
+    const tx = to.x + to.w / 2, ty = to.y + to.h;
+    return { ...edge, kind,
+      path: `M ${sx} ${sy} C ${sx} ${sy + depth}, ${tx} ${ty + depth}, ${tx} ${ty}`,
+      arrow: `M ${tx - 4} ${ty + 6} L ${tx} ${ty} L ${tx + 4} ${ty + 6} Z`,
+    };
+  });
   return {
     kind: "diagram",
     ...base,
     edges,
     layout: {
       ...full,
+      height: full.height + arcDepth,
+      viewBox: [full.viewBox[0], full.viewBox[1], full.viewBox[2], full.viewBox[3] + arcDepth],
       nodes: full.nodes.filter((node) => groups.has(node.id as TaskStoryDiagramSlot)),
-      edges: full.edges.map((edge) => ({
-        ...edge,
-        kind: edgeKind.get(pair(edge.from, edge.to)) ?? "inferred",
-      })),
+      edges: routedEdges,
     },
   };
 }

@@ -730,6 +730,19 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		own = append(own, bindModuleSetting(s, key))
 	}
 	own = append(own, ownSetting{Setting: settings.ManagerEntry(settings.RecordingDayAudioUploadKey, getSet), get: settings.RecordingDayAudioUploadGet(s.Store), set: settings.RecordingDayAudioUploadSet(s.Store, adaptSettingsChange, s.settingsChanged)}, ownSetting{Setting: settings.ManagerEntry(settings.MemoryDreamLeadersKey, getSet), get: settings.MemoryDreamLeadersGet(s.Store), set: settings.MemoryDreamLeadersSet(s.Store, adaptSettingsChange, s.settingsChanged)})
+	readCompanion := func(ctx context.Context) settings.MeetingCompanionSettings {
+		return s.settings(ctx).MeetingCompanionSettings
+	}
+	saveCompanion := func(ctx context.Context, mutate func(*settings.MeetingCompanionSettings)) error {
+		if _, err := s.updateSettings(ctx, func(v *Settings) error { mutate(&v.MeetingCompanionSettings); return nil }); err != nil {
+			return err
+		}
+		s.settingsChanged(ctx)
+		return nil
+	}
+	for _, key := range settings.MeetingCompanionSettingKeys() {
+		own = append(own, ownSetting{Setting: settings.ManagerEntry(key, getSet), get: settings.MeetingCompanionSettingGet(key, readCompanion), set: settings.MeetingCompanionSettingSet(key, readCompanion, func() bool { return s.store() != nil }, saveCompanion, adaptSettingsChange)})
+	}
 	own = append(own, s.inboxRunSettings()...)
 	if layout := s.layoutSetting(); layout.Available(ctx) {
 		own = append(own, ownSetting{Setting: settings.ManagerEntry(settings.UIPlacementsKey, []string{"get", "set", "reset"}), get: layout.Get,

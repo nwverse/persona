@@ -417,19 +417,49 @@ def blocking_findings(findings):
 
 
 def finding_category(finding):
-    """The trusted action category; legacy findings without one stay local code."""
+    """The explicit trusted action category, or None for legacy findings.
+
+    Persisted findings written before categories existed carry no category;
+    callers that route work must treat that absence fail-closed instead of
+    inferring a local ``code`` repair category.
+    """
     if isinstance(finding, dict):
         category = finding.get("category")
         if isinstance(category, str) and category in FINDING_CATEGORIES:
             return category
-    return "code"
+    return None
 
 
 def manual_repair_blocking_findings(findings):
-    """P1 findings that stop for author or maintainer resolution, never auto-repair."""
-    return [finding for finding in blocking_findings(findings)
-            if finding.get("severity") == "P1"
-            and finding_category(finding) in MANUAL_REPAIR_CATEGORIES]
+    """P1 findings that stop for author or maintainer resolution, never auto-repair.
+
+    Only an explicit local ``code`` or ``test`` category may enter bounded
+    automatic repair. Legacy P1 findings without a category fail closed to
+    manual resolution so an architecture, admission or product defect is never
+    repaired by default.
+    """
+    manual = []
+    for finding in blocking_findings(findings):
+        if finding.get("severity") != "P1":
+            continue
+        category = finding_category(finding)
+        if category is None or category in MANUAL_REPAIR_CATEGORIES:
+            manual.append(finding)
+    return manual
+
+
+def published_manual_blocking(item, head=None, evidence_key=None):
+    """True for a published blocking verdict that is parked on manual P1s."""
+    if not isinstance(item, dict):
+        return False
+    if head is not None and item.get("head") != head:
+        return False
+    if evidence_key is not None and item.get("evidence_key") != evidence_key:
+        return False
+    return (item.get("outcome") == "findings"
+            and item.get("semantic") == "findings"
+            and bool(item.get("review_posted"))
+            and bool(manual_repair_blocking_findings(item.get("findings", []))))
 
 
 def finding_anchor(finding):
@@ -1146,9 +1176,11 @@ class Watcher:
                 or old.get("outcome") in ("merged", "continuation", "repair_published")
                 or merge_blocked
                 or bool(old.get("repair_exhausted") and old.get("failure_posted"))
-                or old.get("outcome") == "findings" and not self.repositories[repo]["merge"]
-                and old.get("semantic") == "findings" and old.get("review_posted")
-                and blocking_findings(old.get("findings", [])))
+                or (old.get("outcome") == "findings" and not self.repositories[repo]["merge"]
+                    and old.get("semantic") == "findings" and old.get("review_posted")
+                    and blocking_findings(old.get("findings", [])))
+                or (published_manual_blocking(old, head=sha)
+                    and not self.human_reviews_allowed(repo)))
 
     def enqueue(self, repo, number, sha, source):
         if repo not in self.repositories or not isinstance(number, int) or number < 1:
@@ -2124,6 +2156,7 @@ query($owner: String!, $name: String!, $number: Int!, $pageSize: Int!,
             isinstance(current.get("pending_findings"), list)
             or bool(current_pending and current_pending.get("head") == head
                     and guide_evidence_current(current)))
+        manual_block = published_manual_blocking(current, head=head, evidence_key=evidence_key)
         if (current.get("head") == head and current.get("evidence_key") == evidence_key
                 and current.get("format") == FORMAT_VERSION
                 and has_inherited_human_source(current)):
@@ -2134,9 +2167,12 @@ query($owner: String!, $name: String!, $number: Int!, $pageSize: Int!,
                 and current.get("format") == FORMAT_VERSION
                 and current.get("semantic_source") != "human"
                 and current.get("semantic") in ("passed", "findings")
-                and not has_explicit_pending):
+                and not has_explicit_pending
+                and not manual_block):
             # Valid exact-head watcher evidence already exists; never override it.
-            # Human evidence instead tracks later reviews on the same head.
+            # Human evidence instead tracks later reviews on the same head. A
+            # published manual-resolution block is still rechecked so a trusted
+            # exact-head human decision can park or approve it.
             return False
         if decision is None:
             decision = self.human_review_decision_for_pr(repo, number, pr)
@@ -2439,6 +2475,7 @@ query($owner: String!, $name: String!, $number: Int!, $pageSize: Int!,
             pending = None
         pending_head = None
         pending_same_head = False
+        pending_old_failed = False
         if pending:
             if self.dry_run:
                 return False
@@ -2463,7 +2500,6 @@ query($owner: String!, $name: String!, $number: Int!, $pageSize: Int!,
             planned_findings = self.filter_findings_for_publication(
                 repo, number, pending_head, pending["findings"], inline=inline)
             posted_result = []
-            pending_old_failed = False
             if planned_findings:
                 try:
                     if inline:
@@ -2576,7 +2612,7 @@ query($owner: String!, $name: String!, $number: Int!, $pageSize: Int!,
                 and self.merge_retry_locked(latest, pr)):
             return
         evidence_key = repo + "#" + str(number) + "@" + pr["baseRefOid"] + ".." + head
-        if old.get("evidence_key") != evidence_key:
+        if not pending_old_failed and old.get("evidence_key") != evidence_key:
             previous = old
             history = self.state.data.get("finding_publications", {}).get(repo + "#" + str(number), {}).get(previous.get("head"), {})
             published_anchors = {finding_anchor(f) for f in history.get("published_findings") or [] if valid_finding(f)}
@@ -3003,6 +3039,12 @@ query($owner: String!, $name: String!, $number: Int!, $pageSize: Int!,
                     return False
                 old = self.state.get(repo, number)
                 phase = "preparing"
+            parked = self.state.get(repo, number)
+            if published_manual_blocking(parked, head=head, evidence_key=evidence_key):
+                # The published manual-resolution block is parked for the
+                # author or maintainer; a same-head poll must not create a
+                # throwaway checkout merely to rediscover the same findings.
+                return False
             self.phase(key, "preparing isolated checkout")
             worktree = self.worktree(repo, number, pr)
             phase = "semantic"

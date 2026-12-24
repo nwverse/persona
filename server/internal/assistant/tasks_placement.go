@@ -185,12 +185,12 @@ func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, ow
 	if err != nil {
 		return models.StartAgent{}, err
 	}
-	cp := resolved
+	cp := resolved.WithReadonlyMode(readonlyModeOf(s.settings(ctx)))
 	t.Resolved = &cp
 	if pick != nil {
 		t.tierChoice = pick
 	}
-	s.models().ApplyResolvedToParams(ctx, resolved, params)
+	s.models().ApplyResolvedToParams(ctx, cp, params)
 	if err := checkAliasAgent(t.ModelAliases, agent); err != nil {
 		return agent, err
 	}
@@ -944,7 +944,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		params["session_id"] = expectID
 	}
 	s.setPlanThen(ctx, m.ID, params, t.Capability)
-	if t.Readonly {
+	if assistantwire.TaskEnforcesReadonly(t.Readonly, t.Resolved) {
 		params["enforce_readonly"] = true
 	}
 	deferredImages, _ := params["images"].([]proto.Image)
@@ -1470,8 +1470,8 @@ func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func
 	if t.Resolved != nil && !t.Resolved.SameExplicitChoices(resolved) {
 		return assistantwire.ResolvedLaunchWire{}, pick, models.StartAgent{}, nil, errors.New("resolved launch drifted from explicit preflight choices")
 	}
-	cp, params := resolved, map[string]any{}
+	cp, params := resolved.WithReadonlyMode(readonlyModeOf(s.settings(ctx))), map[string]any{}
 	t.Resolved = &cp
-	s.models().ApplyResolvedToParams(ctx, resolved, params)
-	return resolved, pick, agent, params, nil
+	s.models().ApplyResolvedToParams(ctx, cp, params)
+	return cp, pick, agent, params, nil
 }

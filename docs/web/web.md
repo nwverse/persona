@@ -2294,6 +2294,7 @@ Two-column pages (Inbox, Knowledge) switch to one column according to their own 
     Images use data URLs (docx-preview `useBase64URL`) because the iframe cannot read this page's blob URLs; remove non-http(s) links. Lay out at the document's own page width, then shrink the entire iframe to the panel width (never enlarge).
   - **Why not pptx-preview**: the npm package is ISC, but source is not public, its README adds source-use restrictions, and it writes `innerHTML` directly into the page, preventing review. Our renderer only emits escaped text, validated colors and numbers, and self-generated data URLs.
 - **Code blocks, inline code and quotes** (#2984, as Telegram draws them; `ui/ReplyBlocks.tsx`, iOS the same): a fenced block has a title bar on top (`CodeBar`) with its language on the left (none when the fence names none) and Copy on the right, which copies the whole block and says "Copied"; it is always shown (the corner button that appeared on hover is gone). The bar, with Put in terminal's notice under it, is the block's head (`data-code-head`): while a block taller than the window scrolls, the head stays at the top of the area that scrolls, filled with the block's own color, and leaves with the block's bottom edge, so Copy is in reach wherever the block is read (#25133). CSS only (`position: sticky` at `top: var(--sticky-top, 0px)`; the block clips rather than hides its overflow, which would make it the head's scroll box). A scroll area with a sticky header of its own inside it sets `--sticky-top` to that header's height. Inline code has no background, border or padding (#9477): the system's monospaced face, then the body's CJK families before the generic `monospace` (which would draw Chinese in NSimSun on Windows) at 0.94 em in `--ink` and `--ink-2` mixed 55:45, a step quieter than `--ink`. A side that meets a CJK letter directly gets 0.12 em of margin (`rehypeLinkedCode` marks it `data-gap`), none beside a space or CJK punctuation. A click copies it (Enter or Space when focused; not at the end of a drag that selected words), and a pale wash shows under the pointer; inside a link (a path that opens, a written link) it is the link's and stays blue (`rehypeLinkedCode` marks it). A quote is the accent bar on a faint accent card with a quote mark at its top right; one taller than about four lines folds, fading out: a click opens it, its chevron folds it again. A reply still being written never folds its quotes (`ReplyStreaming`).
+- **A tall table's header row** (#40436; `ui/table-head.css`, `TableBlock` in `ui/Markdown.tsx`): while a Markdown table taller than the chat (or the fold or box in it that the table scrolls in; on a page with neither, the window) passes under the top of the area it scrolls in, its header row stays there, under a sticky bar already at the top (`--sticky-top`, as for a code block), and leaves with the table's last row; a table that is not taller is as it was. It is the table's own `<thead>`, moved by a CSS scroll-driven animation: `position: sticky` would stick to the table, which is the box that scrolls sideways. So the columns stay in line scrolled sideways, and a copy, a selection, a screen reader and an exported image find one header in its place. `TableBlock` marks the table and sets the distance from the ResizeObserver report that places its buttons; nothing runs on scroll. A selection dragged up to the header goes to the row behind it, and a comment on the header's words is marked, and jumped to, where the header is at rest. Chrome and Edge 115, Safari 26 and Firefox 159 and later; in an older browser the header scrolls away. Browser check: `web/e2e/ui/table-sticky-head.spec.ts`.
 - **Mermaid** (#1376, `ui/Mermaid.tsx`, `lib/mermaid.ts`; iOS / Mac #1295): ```mermaid blocks in chat and file-viewer Markdown render as diagrams, supporting all Mermaid diagram types (flow, sequence, class, state, Gantt, pie, ER, mind map, and so on).
   The Markdown block releases the deferred translation catalog when it mounts and loads its component (`ui/Mermaid.tsx`) on demand. The renderer waits until a block is near the viewport and gives visible diagrams first choice. Matching source and theme share one render.
   Mermaid (MIT) loads in a layout-capable frame with `securityLevel: "strict"`. The scheduler draws one diagram at a time and discards the frame after a 15-second timeout so Mermaid's internal queue cannot trap later diagrams. The browser keeps 60 recent results in memory and up to 80 in IndexedDB, scoped to source, theme, and renderer version. Stored SVG is revalidated before display and a cache hit skips the renderer.
@@ -2830,9 +2831,9 @@ set of configuration in one step. A template (`schema/template.schema.json`, `pe
 (at most 80 characters) and description (one string or one per language) and up to four parts, each applied where it
 belongs:
 
-- `browser`: this browser's looks: `phone_nav` (`switch` / `tabs`), `sidebar_icons`, and `modules_off`, the whole list
-  of optional web modules switched off (every other one is switched on); native iOS console templates (#17129) also
-  read `main_chat`, `agents_view`, `settings_view`, and `sidebar_view`;
+- `browser`: this browser's looks: `phone_nav` (`switch` / `tabs`), `sidebar_icons`, the lean looks below
+  (`main_chat`, `agents_view`, `settings_view`, `sidebar_view`), and `modules_off`, the whole list of optional web
+  modules switched off (every other one is switched on);
 - `navigation`: the hub's start page (`start`) and sidebar arrangement (`pages`, only `order`, `shown`, `hidden`, and
   `more`; `null` puts the default back), sent with the start page's and the sidebar's own writers, so every device
   follows;
@@ -2842,9 +2843,9 @@ belongs:
   goes through its own setter (`docs/protocol/protocol.md` "Templates"); a hub without the route skips them.
 
 A template never carries secrets. The group lists the one built-in, **Default** (Persona as it comes: the top switch,
-every optional feature on, the sidebar's default pages); any other setup is a template of one's own, imported or opened
-from a link. For example, a lean Agent console on phones:
-`{"persona_template":1,"id":"my-console","name":"My console","browser":{"phone_nav":"tabs","modules_off":["health"]},"navigation":{"pages":{"order":[],"shown":[],"hidden":["home","todos","routines","kb","machines"]}}}`.
+the full main chat, Agents and Settings, every optional feature on, the sidebar's default pages); any other setup is a
+template of one's own, imported or opened from a link. For example, a lean Agent console:
+`{"persona_template":1,"id":"my-console","name":"My console","browser":{"phone_nav":"tabs","main_chat":"plain","agents_view":"active","settings_view":"short","sidebar_view":"agents","modules_off":["health"]},"navigation":{"pages":{"order":[],"shown":[],"hidden":["home","todos","routines","kb","machines"]}}}`.
 **Use** opens a preview: every item with its current and new value, what is already set, and what is skipped or
 refused and why (the settings part is a dry run on the manager); **Apply** writes them in order, each item on its own,
 and the dialog then shows what happened to each. **Share** copies a link, `/settings?tab=general&template=<id>` for a
@@ -2855,6 +2856,34 @@ the JSON. The last template applied in this browser is remembered (`persona.temp
 Nothing is applied without the preview, and Default or another template is the way back. Checks:
 `web/src/lib/templates.test.ts`, `web/src/views/settings-v2/GeneralPage.test.tsx`, `scripts/test/test_template_schema.py`,
 `desktop/test/urls.test.ts`.
+
+### Lean looks (#16898)
+
+Four looks (`web/src/lib/looks.ts`) make a page leaner for someone who uses Persona mainly as a console for their
+Agents. Only a template sets them; each is kept in this browser like the phone navigation, its default (`full`) stores
+nothing and draws the page as it always was, and Default puts it back.
+
+- `main_chat: "plain"`: the main conversation is questions and replies. The composer has no tray entries (Needs you,
+  In progress, To verify…), permission pill or context meter; the feed has no finished background round
+  (supervision, another conversation's relay, a scheduled task) and no briefing, day summary or inbox suggestion
+  (`web/src/lib/plain-chat.ts`). What waits on the owner stays: the decisions and the next unanswered question over the
+  composer, an active task route chip (so routed sends stay visible and can be handed back), pending cards, plans, live
+  cards, urgent calls, and a background round while it runs. Other conversations are unchanged.
+- `agents_view: "active"`: the Agents list (the page, the sidebar's block, and the phone's drawer, where a hub with the
+  work browser would show only Pending) shows only the Agents running now (`runningNow` in `web/src/lib/looks.ts`):
+  those herdr or another terminal engine still has a pane for, on an online computer, not stopped by a restart. A
+  session with no pane (a desktop app's chat, a Feishu topic, a runtime's history, even with cards still waiting) is left
+  out, and so are terminals with no Agent in them (plain shell panes). Grouped by computer, without the grouping choice
+  and without Recent; the quick filters stay. A herdr tab's name and its Agent session's name each get their own line,
+  rather than truncating one another as an inline prefix and title.
+- `settings_view: "short"`: Settings (`web/src/views/settings-v2/SettingsV2Shell.tsx`) lists General, Assistant, Models,
+  Agents, Integrations, and Hub, and a **More settings** row expands the rest. Search still finds every category, an
+  open category stays listed, and toggling `short` resets the expansion immediately.
+- `sidebar_view: "agents"`: the sidebar and the phone's drawer hold the main chat and the Agents only, without the
+  Pages and Persona chats sections (an extension's own page group stays). Settings stays in the assistant menu at the
+  sidebar's top, ⌘, and the phone's tab bar; every chat is still in search and History.
+
+Checks: `web/src/lib/looks.test.ts`, `web/src/lib/plain-chat.test.ts`, `web/src/views/settings-v2/SettingsV2Shell.test.tsx`.
 
 ## Labs
 
