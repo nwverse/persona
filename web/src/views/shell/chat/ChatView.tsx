@@ -350,6 +350,8 @@ const AgyQuotaNotice = lazy(() => import("../../chat/AgyQuotaNotice").then((m) =
 // a conversation that holds one (#10357). Until they are in it shows as the owner's bubble alone, so it never blinks out.
 const SessionReviewMenuItem = lazyPage(() => import("../../chat/SessionReviewMenuItem").then((m) => m.SessionReviewMenuItem));
 const TimelineHighlightsMenuItem = lazyPage(() => import("../../chat/TimelineHighlightsMenuItem").then((m) => m.default));
+const RewindMenuItem = lazyPage(() => import("../../chat/RewindMenuItem").then((m) => m.default));
+const RewindDialog = lazyPage(() => import("../../chat/RewindDialog").then((m) => m.default));
 const FormerMainMenuLoader = lazyPage(() => import("../../chat/FormerMainMenuLoader").then((m) => m.FormerMainMenuLoader));
 const UndeliveredBubble = lazyPage(() => import("../../chat/UndeliveredBubbles").then((m) => m.UndeliveredBubble));
 const DeliveryBanner = lazyPage(() => import("../../chat/UndeliveredBubbles").then((m) => m.DeliveryBanner));
@@ -548,6 +550,13 @@ async function forkAt(mid: string, sid: string, itemId: string, assistant: boole
   } catch (e) {
     toast(t("chat-chatview.fork_failed", { error: errorText(e) }), "error");
   }
+}
+
+/** The item "Rewind to before this turn" names under a refusal: the refusal's own, else (the error is known from the session only)
+ *  what started the last turn. */
+function refusedTurnItem(error: Item, items: readonly Item[]): string | undefined {
+  if (items.some((it) => it.id === error.id)) return error.id;
+  return items.findLast((it) => (isUserInput(it) || it.wake) && !it.queued && !it.withdrawn)?.id;
 }
 
 /** Fast first-screen check for whether the newest user turn can open the quick ↑ / Esc Esc in-place editor (#18238). */
@@ -1369,6 +1378,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     setReIntent(next);
   }, []);
   const viewingHistory = Boolean(reCtl?.viewingHistory);
+  // The list of turns and the confirmation (RewindDialog): one entry in ⋯, and every "Rewind to here" where any point can be chosen.
+  const [rewindAt, setRewindAt] = useState<{ chat: string; item?: string } | null>(null);
+  const openRewind = useCallback((item?: string) => setRewindAt({ chat: draftKey, item }), [draftKey]);
+  const openRewindList = useCallback(() => openRewind(), [openRewind]);
+  const rewindListOn = isAssistantChat && canRewind && !viewingHistory;
+  const rewindPoint = useMemo(() => (rewindListOn && session?.capabilities?.rewind_any_point === true ? { open: openRewind } : undefined),
+    [rewindListOn, session?.capabilities?.rewind_any_point, openRewind]);
   const composerLockedByHistory = Boolean(reCtl?.composerLocked);
   const editingLast = Boolean(reCtl?.editingSubmitting);
   const startInPlaceEdit = useCallback((msg: UserMessage, editText?: string) => {
@@ -1486,6 +1502,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           );
         },
       } : undefined,
+      rewindPoint,
       inPlaceEdit: inPlaceEditActions,
       viewingHistory,
       branchSwitchers: reCtl?.branchSwitchers,
@@ -1495,7 +1512,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       publishReview: ({ markdown, itemId }: { markdown: string; itemId?: string }) =>
         setReviewShare({ open: true, draft: { markdown, itemId, mid, sid, cwd: session?.cwd, defaultTitle: title } }),
     }),
-    [parentChat, draftKey, title, session?.manager, session?.cwd, canSideQuestion, openSelectionSide, promoteSelectionSide, mainCache?.manager, canCompose, canFork, canRewind, detached, viewingHistory, rewindCode, editInPlaceCap, rewindLive, inPlaceEditActions, reCtl?.branchSwitchers, reCtl?.retrySendLabel, dispatchReIntent, mid, sid, assistant, isAssistantChat, persona.name, forwardFrom, picker],
+    [parentChat, draftKey, title, session?.manager, session?.cwd, canSideQuestion, openSelectionSide, promoteSelectionSide, mainCache?.manager, canCompose, canFork, canRewind, detached, viewingHistory, rewindCode, editInPlaceCap, rewindLive, rewindPoint, inPlaceEditActions, reCtl?.branchSwitchers, reCtl?.retrySendLabel, dispatchReIntent, mid, sid, assistant, isAssistantChat, persona.name, forwardFrom, picker],
   );
   // the assistant works on any computer, so its @ menu offers workspaces too
   const skillLauncher = usePickedLauncher(conversationKey(mid, sid));
@@ -5366,6 +5383,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         onSearch={openSearch}
         onManageReviews={externalReviewOn ? manageReviews : undefined}
         onImportantTurns={timelineHighlightsOn && !embedded ? openImportant : undefined}
+        onRewind={rewindListOn && !embedded ? openRewindList : undefined}
         onActivity={isMain ? openActivity : undefined}
         topCenter={topCenter}
         view={switchable ? view : undefined}
@@ -5475,6 +5493,24 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             deliver={deliver}
             scroller={scroller}
             composerBox={composerBox}
+          />
+        </Suspense>
+      )}
+      {rewindAt?.chat === draftKey && rewindListOn && session && (
+        <Suspense fallback={null}>
+          <RewindDialog
+            key={rewindAt.item ?? "list"}
+            mid={mid}
+            sid={sid}
+            session={session}
+            speaker={persona.name}
+            start={rewindAt.item}
+            liveItems={live.items}
+            onRewind={(r) => new Promise<void>((resolve, reject) => dispatchReIntent(r.anyPoint
+              ? { kind: "rewind_point", itemId: r.itemId, text: r.text, stop: r.stop, resolve, reject }
+              : { kind: "rewind_to", messageId: r.itemId, text: r.text, restore: "conversation", resolve, reject }))}
+            onFork={actions.fork}
+            onClose={() => setRewindAt(null)}
           />
         </Suspense>
       )}
@@ -5939,6 +5975,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             onEditLastMessage={onEditLastMessage}
             onCompactAndResend={canOfferCompactResend ? () => void compactAndResend() : undefined}
             compactingToResend={compactingToResend || (isAssistant && compacting)}
+            refusedAt={bannerError.info.code === "safeguards" ? refusedTurnItem(bannerError.item, live.items) : undefined}
+            rewind={rewindPoint}
             onDismiss={dismissBanner}
           />
         )}
@@ -6290,6 +6328,7 @@ export const Header = memo(function Header({
   onSearch,
   onManageReviews,
   onImportantTurns,
+  onRewind,
   onActivity,
   topCenter: navigation,
   view,
@@ -6345,6 +6384,8 @@ export const Header = memo(function Header({
   onManageReviews?: () => void;
   /** Opens the Important turns drawer when timeline_highlights Labs toggle is enabled (#18867). */
   onImportantTurns?: () => void;
+  /** Opens the list of turns to rewind to (a Persona conversation that can be rewound). */
+  onRewind?: () => void;
   /** Background supervision, with its full transcript and feed records. */
   onActivity?: () => void;
   topCenter?: React.ReactNode;
@@ -6573,6 +6614,7 @@ export const Header = memo(function Header({
   const reviews = useStore((s) => hubHas(s.features, REVIEW_FEATURE));
   const [sessionReviewItems, setSessionReviewItems] = useState<MenuItem[]>([]);
   const [importantItems, setImportantItems] = useState<MenuItem[]>([]);
+  const [rewindItems, setRewindItems] = useState<MenuItem[]>([]);
   // the comparison this Agent is a run of (#8916, kept in this browser): its module and words load after the first screen,
   // long before ⋯ opens; re-read with the header
   const [compareOf, setCompareOf] = useState<null | ((s: Session) => { id: string; label: string } | undefined)>(null);
@@ -7092,6 +7134,7 @@ export const Header = memo(function Header({
         ...(allowed.includes("stop") ? [{ key: "stop", label: t("chat-chatview.interrupt"), icon: "stop" as const, hint: "Esc", onSelect: onInterrupt }] : []),
         ...(feishu ? [{ key: "feishu", label: t("chat-chatview.open_in_lark"), icon: "external" as const, onSelect: () => openLink(feishu) }] : []),
         ...importantItems,
+        ...rewindItems,
         { key: "info", label: t("chat-chatview.session_info"), icon: "info", onSelect: () => setDialog("info") },
         // an Orca native chat's space is its Orca worktree, renamed there like a terminal's (#17053)
         ...(!assistant && session.space_id && !homeSession(session) && (!session.source_kind || orcaChatRenamesSpace(session)) ? [{ key: "space", label: t("chat-chatview.rename_space"), icon: "folder" as const, onSelect: () => setDialog("space") }] : []),
@@ -7186,6 +7229,11 @@ export const Header = memo(function Header({
       {menu.anchor && onImportantTurns && fixed.menu.has("important-turns") && (
         <Suspense fallback={null}>
           <TimelineHighlightsMenuItem onItem={setImportantItems} onOpen={onImportantTurns} />
+        </Suspense>
+      )}
+      {menu.anchor && onRewind && fixed.menu.has("rewind") && (
+        <Suspense fallback={null}>
+          <RewindMenuItem onItem={setRewindItems} onOpen={onRewind} />
         </Suspense>
       )}
       {menu.anchor && mainContextMenuOn && (

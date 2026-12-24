@@ -237,7 +237,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       "core/conversation.review-session",
       "core/conversation.review-session-with", "core/conversation.compare-runs", "core/conversation.preview",
       "core/conversation.open-in-lark",
-      "core/conversation.important-turns", "core/conversation.session-info",
+      "core/conversation.important-turns", "core/conversation.rewind", "core/conversation.session-info",
       "core/conversation.rename-space",
       "core/conversation.copy-folder", "core/conversation.copy-resume-command",
       "core/conversation.restore", "core/conversation.close",

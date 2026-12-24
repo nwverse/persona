@@ -6,6 +6,7 @@ import { useStore } from "../../lib/store";
 import { errorText } from "../../lib/api";
 import { normalizeBranchFeed, projectBranchView, selectBranchVersion, slicePrefix, type BranchSelection } from "../../lib/branch-view";
 import { COMPOSER_INPUT, focusComposerInput } from "../../lib/dock-focus";
+import { sendDraft } from "../../lib/drafts";
 import { EDIT_SEND_SETTLE_MS } from "../../lib/edit-last-key";
 import type { FeedItem } from "../../lib/feed";
 import { uuid } from "../../lib/format";
@@ -26,6 +27,7 @@ import {
 import { getSession } from "../../lib/store";
 import { isUserInput, type UserMessage } from "../../lib/turns";
 import type { BranchPayload, BranchRef, BranchSummary, Item, Session } from "../../lib/types";
+import { toast } from "../../ui/atoms";
 import { scrollBehavior } from "../../ui/stream/motion";
 import { BranchSwitcherPill, HistoryBranchBanner, HistoryReadOnlyComposer, RewoundTailRow } from "./BranchHistoryViewer";
 import { InPlaceEditBubble } from "./InPlaceEditBubble";
@@ -36,6 +38,7 @@ export type RewindEditIntent =
   | { kind: "edit"; msg: UserMessage; editText?: string }
   | { kind: "edit_last" }
   | { kind: "open_branch"; ref: BranchRef; resolve?: (ok: boolean) => void }
+  | { kind: "rewind_point"; itemId: string; text: string; stop: boolean; resolve: () => void; reject: (err: unknown) => void }
   | { kind: "rewind_to"; messageId: string; text: string; restore: RewindRestore; resolve: () => void; reject: (err: unknown) => void };
 
 export type DeliverWithMeta = (
@@ -460,6 +463,21 @@ export default function RewindEditController({
         break;
       case "open_branch":
         void openBranch({ group_id: intent.ref.group_id, branch_id: intent.ref.branch_id }).then((ok) => intent.resolve?.(ok));
+        break;
+      case "rewind_point":
+        void import("../../lib/rewind-points").then((m) => m.rewindToPoint(mid, sid, intent.itemId, { stop: intent.stop, history: historyRef.current || undefined })).then((res) => {
+          if (chatKeyRef.current === draftKey) {
+            // what went leaves the screen now, not when the rewritten transcript arrives
+            const cut = itemsRef.current.find((it) => it.id === intent.itemId);
+            if (cut) setOptimisticCut({ key: draftKey, fromSeq: cut.seq, targetEntry: cut.id.split("#")[0], hideTarget: true, history: historyRef.current, replaceEpoch: replaceEpochRef.current });
+            if (res.branch_id) setPendingSync({ key: draftKey, kind: "tail", branchId: res.branch_id });
+            else liveRefreshRef.current?.();
+          }
+          // `prompt` is there only when the message was the owner's own
+          if (res.prompt && intent.text.trim()) sendDraft(draftKey, { type: "replace", text: intent.text });
+          toast(t("chat-rewind-list.done"), "ok");
+          intent.resolve();
+        }).catch(intent.reject);
         break;
       case "rewind_to":
         void runRewindTo({

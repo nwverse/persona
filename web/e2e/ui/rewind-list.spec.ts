@@ -1,0 +1,190 @@
+// Rewinding a Persona conversation to any point: the list from the chat's ⋯ menu, the confirmation, a turn nobody typed, a refused
+// last turn, and a conversation that offers only the owner's messages. PERSONA_REWIND_SHOTS=<directory> keeps the screenshots.
+import { mkdirSync } from "node:fs";
+import type { Page } from "@playwright/test";
+import { expect, MACHINE, MAIN_ID, MAIN_SESSION, test } from "./fixtures/mock-hub";
+
+const OUT = process.env.PERSONA_REWIND_SHOTS;
+const DESKTOP = { width: 1280, height: 860 };
+const PHONE = { width: 390, height: 844 };
+const SUPERVISED = { kind: "supervision", title: "Fix the flaky retry loop" };
+const at = (minute: number) => new Date(Date.UTC(2026, 10, 28, 7, minute)).toISOString();
+
+type Row = Record<string, unknown> & { id: string; seq: number };
+const turn = (seq: number, id: string, text: string, reply: string, extra: Record<string, unknown> = {}): Row[] => [
+  { id: `${id}#0`, seq, role: "user", kind: "text", text, ts: at(seq), ...extra },
+  { id: `${id}A#0`, seq: seq + 1, role: "assistant", kind: "text", text: reply, ts: at(seq + 1), ...(extra.before_compact ? { before_compact: true } : {}) },
+];
+
+const EARLIER: Row[] = [
+  ...turn(1, "trip", "Plan a weekend trip to the coast.", "Two quiet towns fit the dates.", { before_compact: true }),
+  ...turn(3, "budget", "Keep it under 300.", "Both stay under 300.", { before_compact: true }),
+];
+const LATEST: Row[] = [
+  { id: "compact#0", seq: 9, role: "system", kind: "notice", text: "Conversation summarized", ts: at(9), compact: { trigger: "auto" } },
+  ...turn(10, "news", "Daily news: anything about rail strikes?", "No strikes announced for that weekend.", { source: { kind: "patrol", title: "Morning news check" } }),
+  ...turn(20, "relay", "The hotel moved the check-in to 16:00.", "Noted, I will plan the first afternoon around it.", { source: { kind: "conversation", conversation_id: "other-chat", title: "Hotel booking" } }),
+  ...turn(30, "sup", "Two tasks need a look.", "I checked the first one and sent it back.", { source: SUPERVISED }),
+  ...turn(40, "ask", "Book the second hotel, please.", "I can book it once you confirm the dates."),
+];
+const REFUSED: Row[] = [
+  { id: "bad#0", seq: 50, role: "user", kind: "text", text: "And check the ferry times.", ts: at(50) },
+  { id: "badA#0", seq: 51, role: "assistant", kind: "text", is_error: true, ts: at(51), text: "API Error: The model can't help with this. Start a new session to continue.\n\nMessage ID: msg_1" },
+];
+
+interface Hub { posts: Record<string, unknown>[]; pages: string[] }
+
+function hubFor({ capabilities = {}, session = {}, refused = false, preview = {} }: {
+  capabilities?: Record<string, unknown>; session?: Record<string, unknown>; refused?: boolean; preview?: Record<string, unknown>;
+}) {
+  const state: Hub = { posts: [], pages: [] };
+  const row = {
+    ...MAIN_SESSION, agent: "claude", can_fork: true, ...session,
+    capabilities: { read: true, send: true, interrupt: true, approve: true, rewind: true, rewind_code: false, edit_in_place: true, rewind_any_point: true, ...capabilities },
+  };
+  let gone: string | undefined;
+  const latest = () => {
+    const all = refused ? [...LATEST, ...REFUSED] : LATEST;
+    const cut = gone ? all.findIndex((it) => it.id === gone) : -1;
+    return cut < 0 ? all : all.slice(0, cut);
+  };
+  const items = `/sessions/${MACHINE.id}/${MAIN_ID}`;
+  const api = ({ path, method, body, search }: { path: string; method: string; body: unknown; search: string }) => {
+    if (path === "/assistant") return { body: { machine_id: MACHINE.id, main: MAIN_ID, conversations: [row], tasks: [], memory: [] } };
+    if (path === "/sessions") return { body: { sessions: [row] } };
+    if (path === items) return { body: { session: row } };
+    if (path === `${items}/items`) {
+      const query = new URLSearchParams(search);
+      if (query.get("turns") === "20") state.pages.push(search);
+      if (query.get("user_inputs")) return { body: { total: 0, inputs: [], history: gone ? "h2" : "h1" } };
+      return query.get("before_seq")
+        ? { body: { items: EARLIER, has_more: false, history: gone ? "h2" : "h1", from_seq: 0, to_seq: 9 } }
+        : { body: { items: latest(), has_more: true, history: gone ? "h2" : "h1", from_seq: 8, to_seq: 52 } };
+    }
+    if (path === `${items}/rewind` && method === "POST") {
+      const b = body as Record<string, unknown>;
+      state.posts.push(b);
+      if (b.restore === "preview") return { body: { target_item_id: b.target_item_id, turns: 1, ...preview } };
+      gone = String(b.target_item_id);
+      return { body: { prompt: "", restore: "conversation", code_restored: false, input_cleared: true, history: "h2" } };
+    }
+    return undefined;
+  };
+  return { state, api };
+}
+
+async function shot(page: Page, name: string) {
+  if (!OUT) return;
+  mkdirSync(OUT, { recursive: true });
+  await page.evaluate(() => document.fonts.ready);
+  await page.screenshot({ path: `${OUT}/${name}.png` });
+}
+
+async function openList(page: Page) {
+  await page.locator("[data-chat-header]").getByRole("button", { name: "More actions", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Rewind…", exact: true }).click();
+  await expect(page.locator("[data-rewind-list]")).toBeVisible();
+}
+
+for (const v of [
+  { mode: "desktop-light", viewport: DESKTOP, theme: "light" }, { mode: "desktop-dark", viewport: DESKTOP, theme: "dark" },
+  { mode: "phone-light", viewport: PHONE, theme: "light" }, { mode: "phone-dark", viewport: PHONE, theme: "dark" },
+] as const) {
+  test(`the list, its older turns and the confirmation, ${v.mode}`, async ({ openApp }) => {
+    const { state, api } = hubFor({ preview: { turns: 2, supervision: 1 } });
+    const page = await openApp({ theme: v.theme, viewport: v.viewport, api });
+    await expect(page.getByText("Book the second hotel, please.")).toBeVisible();
+    await openList(page);
+    const rows = page.locator("[data-rewind-row]");
+    await expect(rows).toHaveCount(6); // the older page came by itself: its end was in view
+    expect(await rows.evaluateAll((all) => all.map((el) => `${el.getAttribute("data-source")}:${el.getAttribute("data-blocked") ?? ""}`)))
+      .toEqual(["you:", "supervision:", "conversation:", "scheduled:", "you:before_compact", "you:before_compact"]);
+    await shot(page, `list-${v.mode}`);
+    await rows.last().scrollIntoViewIfNeeded();
+    await expect(rows.nth(4).getByRole("button", { name: "Branch to new chat from here" })).toBeVisible();
+    await expect(rows.nth(5).getByRole("button")).toHaveCount(0);
+    await shot(page, `list-before-summary-${v.mode}`);
+    // the dialog stays within the screen
+    const box = await page.getByRole("dialog").boundingBox();
+    expect(box!.x).toBeGreaterThanOrEqual(0);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(v.viewport.width);
+    // by keyboard: down to the supervision turn, and in
+    await page.keyboard.press("Home");
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("Enter");
+    const confirm = page.locator("[data-rewind-confirm]");
+    await expect(confirm.locator("[data-rewind-count]")).toHaveText("Removes 2 turns, this one included.");
+    await expect(confirm.locator("[data-rewind-delivered]")).toHaveText("That includes 1 task supervision message. Messages already delivered are not sent again.");
+    await expect(confirm).toContainText("messages sent, task decisions and file changes stay");
+    await shot(page, `confirm-${v.mode}`);
+    await page.getByTestId("rewind-confirm").click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(page.getByText("Chat rewound")).toBeVisible();
+    expect(state.posts).toEqual([
+      { target_item_id: "sup#0", restore: "preview" },
+      { target_item_id: "sup#0", restore: "conversation", reason: "rewind", expected_history: "h1" },
+    ]);
+    expect(state.pages[1]).toContain("before_seq=9");
+    // somebody else's words never land in the composer
+    await expect(page.getByText("Book the second hotel, please.")).toHaveCount(0);
+    await expect(page.getByText("Noted, I will plan the first afternoon around it.")).toBeVisible();
+    if (v.viewport === PHONE) return; // an empty composer is a button there
+    const composer = page.getByRole("textbox", { name: "Message" });
+    await expect(composer).toBeVisible();
+    expect(await composer.evaluate((el) => (el as HTMLTextAreaElement).value ?? el.textContent)).toBe("");
+  });
+
+  test(`a refused last turn offers the way out, ${v.mode}`, async ({ openApp }) => {
+    const { state, api } = hubFor({ refused: true });
+    const page = await openApp({ theme: v.theme, viewport: v.viewport, api });
+    const back = page.getByTestId("rewind-refused").last();
+    await expect(back).toBeVisible();
+    await expect(page.getByTestId("rewind-refused-more").last()).toBeVisible();
+    await shot(page, `refused-${v.mode}`);
+    await back.click();
+    await expect(page.getByTestId("rewind-confirm")).toBeEnabled();
+    expect(state.posts[0]).toEqual({ target_item_id: "badA#0", restore: "preview" });
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    await page.getByTestId("rewind-refused-more").last().click();
+    await expect(page.locator("[data-rewind-row]").first()).toBeVisible();
+  });
+}
+
+test("a running turn is stopped by the rewind, and what waits is named", async ({ openApp }) => {
+  const { state, api } = hubFor({ session: { state: "working", status: "working" }, preview: { working: true, waiting: 1 } });
+  const page = await openApp({ viewport: DESKTOP, api });
+  await openList(page);
+  await page.locator('[data-rewind-row="relay#0"] button').click();
+  await expect(page.getByTestId("rewind-confirm")).toHaveText("Stop and rewind");
+  await expect(page.locator("[data-rewind-confirm]")).toContainText("1 waiting message stays queued");
+  await shot(page, "stop-and-rewind-desktop-light");
+  await page.getByTestId("rewind-confirm").click();
+  await expect.poll(() => state.posts.at(-1)).toEqual({ target_item_id: "relay#0", restore: "conversation", reason: "rewind", stop: true, expected_history: "h1" });
+});
+
+test("a relayed message and a reply have Rewind to here of their own", async ({ openApp }) => {
+  const { state, api } = hubFor({});
+  const page = await openApp({ viewport: DESKTOP, api });
+  const relayed = page.locator('[data-items~="relay#0"]').first();
+  await relayed.hover();
+  await shot(page, "relayed-message-hover-desktop-light");
+  await page.locator(".group\\/rewind", { has: relayed }).getByTestId("rewind-here").click();
+  await expect(page.getByTestId("rewind-confirm")).toBeEnabled();
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.getByText("I can book it once you confirm the dates.").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Rewind to here", exact: true }).click();
+  await expect.poll(() => state.posts.map((p) => p.target_item_id)).toEqual(["relay#0", "askA#0"]);
+});
+
+test("without the capability only the owner's messages can be chosen, and the rest say why", async ({ openApp }) => {
+  const { state, api } = hubFor({ session: { agent: "codex", can_fork: false }, capabilities: { rewind_any_point: undefined } });
+  const page = await openApp({ viewport: PHONE, api });
+  await openList(page);
+  await expect(page.locator('[data-rewind-row="sup#0"]')).toHaveAttribute("data-blocked", "not_yours");
+  await expect(page.locator('[data-rewind-row="sup#0"]')).toContainText("Only your own messages can be rewound in this chat. Pick one before this.");
+  await shot(page, "older-or-codex-phone-light");
+  await page.locator('[data-rewind-row="ask#0"] button').click();
+  await expect(page.getByTestId("rewind-confirm")).toBeEnabled();
+  expect(state.posts).toEqual([]);
+  await expect(page.getByTestId("rewind-here")).toHaveCount(0);
+});

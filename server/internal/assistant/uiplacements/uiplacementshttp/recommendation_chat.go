@@ -118,6 +118,7 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				web("core/conversation.preview", hidden),
 				web("core/conversation.open-in-lark", hidden),
 				web("core/conversation.important-turns", hidden),
+				web("core/conversation.rewind", more),
 				web("core/conversation.session-info", hidden),
 				web("core/conversation.rename-space", hidden),
 				web("core/conversation.copy-folder", hidden),

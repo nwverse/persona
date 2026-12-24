@@ -1,0 +1,293 @@
+package transcript
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+func openRewindFixture(t *testing.T, name string) (*File, string) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", "rewind", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(t.TempDir(), "conversation.jsonl")
+	if err := os.WriteFile(p, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return openRewound(t, p), p
+}
+
+func openRewound(t *testing.T, path string) *File {
+	t.Helper()
+	f := NewFile(path)
+	if _, _, err := f.RefreshSpan(); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// lineOf is the full uuid of the fixture line whose uuid starts with prefix.
+func lineOf(t *testing.T, f *File, prefix string) string {
+	t.Helper()
+	for _, r := range f.tree.recs {
+		if strings.HasPrefix(r.uuid, prefix) {
+			return r.uuid
+		}
+	}
+	t.Fatalf("no line %s", prefix)
+	return ""
+}
+
+func planPoint(t *testing.T, f *File, item string) RewindPlan {
+	t.Helper()
+	plan, err := f.PlanRewindPoint(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return plan
+}
+
+// Where the conversation is cut for each kind of point, on lines Claude Code wrote.
+func TestRewindPointsOnRecordedTranscripts(t *testing.T) {
+	for _, tc := range []struct {
+		name, file, target string
+		cut, anchor        string
+		moved, midTurn     bool
+		turns              int
+	}{
+		{"an owner's message", "refusal.jsonl", "f034441f", "f034441f", "f11ea41c", false, false, 3},
+		{"the text of a message that also calls a tool", "refusal.jsonl", "946edfeb", "946edfeb", "f034441f", false, true, 2},
+		{"a tool call after text of the same message", "refusal.jsonl", "2650ca6b", "946edfeb", "f034441f", true, true, 2},
+		{"a tool's result", "refusal.jsonl", "6062411d", "946edfeb", "f034441f", true, true, 2},
+		{"the reply after a tool step", "refusal.jsonl", "264919d6", "264919d6", "6062411d", false, true, 2},
+		{"the refused message", "refusal.jsonl", "f40aec32", "f40aec32", "264919d6", false, false, 2},
+		{"the refusal itself goes back before the refused message", "refusal.jsonl", "36db6527", "f40aec32", "264919d6", true, false, 2},
+		{"the refusal's own record", "refusal.jsonl", "b6040915", "f40aec32", "264919d6", true, false, 2},
+		{"a message after a refused turn does not leave the refused one", "refusal.jsonl", "9ebffdf9", "f40aec32", "264919d6", true, false, 2},
+		{"the second of two parallel calls", "parallel-tools.jsonl", "e87cea83", "90b77456", "824d2d36", true, true, 1},
+		{"the first result of two parallel calls", "parallel-tools.jsonl", "f1321cf4", "90b77456", "824d2d36", true, true, 1},
+		{"the text after thinking", "parallel-tools.jsonl", "d8d5dc22", "90b77456", "824d2d36", false, true, 1},
+		{"the reply after two parallel results", "parallel-tools.jsonl", "4b1535ac", "4b1535ac", "cb139463", false, true, 1},
+		{"the first message after a compaction", "compact.jsonl", "26cb77e4", "26cb77e4", "ae00c991", false, false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := openRewindFixture(t, tc.file)
+			plan := planPoint(t, f, lineOf(t, f, tc.target)+"#0")
+			if !plan.Found() || plan.BeforeCompact() || plan.FirstMessage() {
+				t.Fatalf("plan %+v", plan)
+			}
+			if plan.TargetUUID() != lineOf(t, f, tc.cut) || plan.AnchorUUID() != lineOf(t, f, tc.anchor) {
+				t.Fatalf("cut %.8s at %.8s, want %s at %s", plan.TargetUUID(), plan.AnchorUUID(), tc.cut, tc.anchor)
+			}
+			if plan.Moved() != tc.moved || plan.MidTurn() != tc.midTurn || plan.Turns() != tc.turns {
+				t.Fatalf("moved %v midTurn %v turns %d, want %v %v %d", plan.Moved(), plan.MidTurn(), plan.Turns(), tc.moved, tc.midTurn, tc.turns)
+			}
+		})
+	}
+}
+
+func TestRewindPointFirstMessageAndBeforeCompaction(t *testing.T) {
+	f, _ := openRewindFixture(t, "refusal.jsonl")
+	if plan := planPoint(t, f, lineOf(t, f, "bb98caff")+"#0"); !plan.Found() || !plan.FirstMessage() || plan.AnchorUUID() != "" || plan.Turns() != 4 {
+		t.Fatalf("first message: %+v", plan)
+	}
+	f, _ = openRewindFixture(t, "compact.jsonl")
+	for _, line := range []string{"f06d7f7e", "a448fb7f", "0a3a1f20"} {
+		if plan := planPoint(t, f, lineOf(t, f, line)+"#0"); !plan.Found() || !plan.BeforeCompact() || plan.AnchorUUID() != "" {
+			t.Fatalf("%s before the compaction: %+v", line, plan)
+		}
+	}
+	if plan := planPoint(t, f, "not-here#0"); plan.Found() {
+		t.Fatalf("an unknown item: %+v", plan)
+	}
+}
+
+// turnsBySource is a conversation whose turns were started by the owner, a supervision message, another conversation and a
+// schedule, in the words Persona sends them.
+func turnsBySource(round bool) *tline {
+	supervise := prompts.RenderSupervise(prompts.Supervise{Level: "info", Leader: true, Background: round, Fresh: round,
+		Entries: []prompts.SuperviseEntry{{ID: "t1", Title: "Check 1", Kind: "idle"}}})
+	relay := prompts.RenderRelay(prompts.Relay{FromID: "conv-2", FromTitle: "Other", Tool: "conversation_send", Hop: 1, MaxHops: 3, Text: "please look at this"})
+	l := &tline{}
+	for i, text := range []string{"an owner's question", supervise, relay, prompts.RenderTaskRun(prompts.TaskRun{Label: "Daily check", Prompt: "look at the news"}), "a later question"} {
+		n := 10 * i
+		u, parent := []string{"owner", "sup", "relay", "sched", "later"}[i], ""
+		if i > 0 {
+			parent = []string{"owner", "sup", "relay", "sched"}[i-1] + "T"
+		}
+		l.user(u, parent, text, n+1)
+		l.attachment(u+"P", u, "prompt_snapshot", n+2)
+		l.reply(u+"A", u+"P", "answer to "+u, n+3)
+		l.turnEnd(u+"T", u+"A", n+4)
+	}
+	return l
+}
+
+func TestRewindPointForTurnsNobodyTyped(t *testing.T) {
+	for i, target := range []string{"sup", "relay", "sched"} {
+		f := NewFile(writeLines(t, turnsBySource(false)))
+		if _, _, err := f.RefreshSpan(); err != nil {
+			t.Fatal(err)
+		}
+		before := allItems(f)
+		plan := planPoint(t, f, target+"#0")
+		anchor := []string{"ownerA", "supA", "relayA"}[i]
+		if !plan.Found() || plan.AnchorUUID() != anchor || plan.Turns() != 4-i || plan.Moved() || plan.MidTurn() {
+			t.Fatalf("%s: %+v", target, plan)
+		}
+		if plan.Authored() || plan.Prompt() != "" {
+			t.Fatalf("%s: the words of a message the owner did not write are handed back: %q", target, plan.Prompt())
+		}
+		supervision, relayed := plan.Delivered()
+		if want := [][2]int{{1, 1}, {0, 1}, {0, 0}}[i]; [2]int{supervision, relayed} != want {
+			t.Fatalf("%s: %d supervision, %d relayed, want %v", target, supervision, relayed, want)
+		}
+		from, last, _ := plan.Cut()
+		if _, ok := f.RewoundFrom(from, last); !ok {
+			t.Fatalf("%s: not cut", target)
+		}
+		for _, it := range allItems(f) {
+			if it.Seq >= before[0].Seq+4*(i+1) {
+				t.Fatalf("%s: item %s is still there", target, it.ID)
+			}
+		}
+		// Editing stays the owner's own.
+		if edit := NewFile(writeLines(t, turnsBySource(false))); true {
+			_, _, _ = edit.RefreshSpan()
+			if p := edit.PlanRewind(target+"#0", "", 0, nil); !p.NonUser() {
+				t.Fatalf("%s can be edited: %+v", target, p)
+			}
+		}
+	}
+	f := NewFile(writeLines(t, turnsBySource(false)))
+	_, _, _ = f.RefreshSpan()
+	if plan := planPoint(t, f, "later#0"); !plan.Authored() || plan.Prompt() != "a later question" {
+		t.Fatalf("the owner's message: %+v", plan)
+	}
+	// An older client names a message by its words, and counts the relayed one among those after it, as it always did.
+	after := 2
+	if plan := f.PlanRewind("", "an owner's question", 1, &after); !plan.Found() || plan.TargetUUID() != "owner" {
+		t.Fatalf("counting by words moved: %+v", plan)
+	}
+}
+
+// Rounds of the background supervisor hang beside each other: the later ones go too, though none grew from the target.
+func TestRewindToASupervisionRoundTakesTheLaterRounds(t *testing.T) {
+	l := &tline{}
+	l.user("u0", "", "start", 1)
+	l.reply("a0", "u0", "ok", 2)
+	l.turnEnd("t0", "a0", 3)
+	for i := 1; i <= 4; i++ {
+		r := fmt.Sprintf("r%d", i)
+		l.user(r, "a0", roundText(i, true), 10*i)
+		l.reply(r+"a", r, "done", 10*i+1)
+		l.turnEnd(r+"t", r+"a", 10*i+2)
+	}
+	p := writeLines(t, l)
+	f := openRewound(t, p)
+	plan := planPoint(t, f, "r2#0")
+	if plan.AnchorUUID() != "a0" || plan.Turns() != 3 {
+		t.Fatalf("%+v", plan)
+	}
+	from, last, keep := plan.Cut()
+	if !keep {
+		t.Fatal("the file alone does not show that rounds were cut")
+	}
+	if _, ok := f.RewoundFrom(from, last); !ok {
+		t.Fatal("not cut")
+	}
+	words := strings.Join(roundWords(allItems(f)), "|")
+	if strings.Count(words, "📋") != 1 {
+		t.Fatalf("left: %q", words)
+	}
+	if pts := f.BranchPoints(); len(pts) != 1 || pts[0].RootUUID != "r2" {
+		t.Fatalf("one cut is one branch: %+v", pts)
+	}
+	if items, _, err := f.BranchSubtree("r2", false); err != nil || len(roundWords(items)) != 6 {
+		t.Fatalf("the branch holds %q (%v)", roundWords(items), err)
+	}
+}
+
+// A cut stays out of the conversation for a reader that opens the file again, before and after the next message, with the
+// same history token; the next message is not taken for part of it.
+func TestRewindCutSurvivesReopeningAndTheNextMessage(t *testing.T) {
+	for _, tc := range []struct{ name, file, target, parent string }{
+		{"in the middle of a turn", "refusal.jsonl", "264919d6", "6062411d"},
+		{"before the first reply of a turn", "parallel-tools.jsonl", "d8d5dc22", "824d2d36"},
+		{"before a refused turn", "refusal.jsonl", "36db6527", "264919d6"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, path := openRewindFixture(t, tc.file)
+			plan := planPoint(t, f, lineOf(t, f, tc.target)+"#0")
+			from, last, _ := plan.Cut()
+			parent := lineOf(t, f, tc.parent)
+			span, ok := f.RewoundFrom(from, last)
+			if !ok {
+				t.Fatal("not cut")
+			}
+			left := ids(allItems(f))
+			again := openRewound(t, path)
+			if !again.RestoreCuts([][2]string{{from, last}}) || ids(allItems(again)) != left || again.End().History != span.History {
+				t.Fatalf("opened again: %s (%s), want %s (%s)", ids(allItems(again)), again.End().History, left, span.History)
+			}
+			more := &tline{}
+			more.user("next", parent, "go on from here", 100)
+			more.reply("nextA", "next", "going on", 101)
+			appendLines(t, path, more)
+			for name, g := range map[string]*File{"following": f, "opened again": openRewound(t, path)} {
+				if name == "following" {
+					if _, _, err := g.RefreshSpan(); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					g.RestoreCuts([][2]string{{from, last}})
+				}
+				if got := ids(allItems(g)); got != left+" next#0 nextA#0" || g.End().History != span.History {
+					t.Fatalf("%s after the next message: %s (%s), want %s (%s)", name, got, g.End().History, left+" next#0 nextA#0", span.History)
+				}
+			}
+		})
+	}
+}
+
+func TestRestoreCutsLeavesALineClaudeWentOnFrom(t *testing.T) {
+	f, path := openRewindFixture(t, "refusal.jsonl")
+	from, last := lineOf(t, f, "264919d6"), lineOf(t, f, "f3d5eaf0")
+	more := &tline{}
+	more.user("next", last, "it went on after all", 100)
+	appendLines(t, path, more)
+	g := openRewound(t, path)
+	all := ids(allItems(g))
+	if g.RestoreCuts([][2]string{{from, last}}) || ids(allItems(g)) != all {
+		t.Fatalf("left out: %s of %s", ids(allItems(g)), all)
+	}
+}
+
+// A file cut short since (a refused turn pruned) no longer has the last line: what comes after stays.
+func TestRestoreCutsWithoutTheLastLineKeepsLaterTurns(t *testing.T) {
+	l := &tline{}
+	l.user("u1", "", "one", 1)
+	l.reply("a1", "u1", "first", 2)
+	l.user("u2", "a1", "two", 3)
+	l.reply("a2", "u2", "second", 4)
+	l.user("u3", "a1", "three", 5)
+	l.reply("a3", "u3", "third", 6)
+	f := openRewound(t, writeLines(t, l))
+	f.RestoreCuts([][2]string{{"u2", "gone"}})
+	want(t, allItems(f), "one", "first", "three", "third")
+}
+
+func ids(items []proto.Item) string {
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = it.ID
+	}
+	return strings.Join(out, " ")
+}

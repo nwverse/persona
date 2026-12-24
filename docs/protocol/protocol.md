@@ -952,6 +952,11 @@ context only and show a single plain-language notice that already-issued tasks, 
 automatically undone. All four clients share the eligibility and branch-view fixtures in
 `spec/fixtures/rewind-edit/eligibility.json` and `spec/fixtures/rewind-edit/branch_view.json`.
 
+`capabilities.rewind_any_point` says that the conversation can be rewound to any item, whoever wrote it, that a running turn is
+stopped when asked, and that a preview is answered ("Rewinding to any point" below). The node sets it on Claude Code Assistant
+conversations it can rewind; runtime rows, Codex conversations, older nodes and older hubs do not carry it, and clients then offer
+only the owner's own messages of an idle conversation, as before. `spec/fixtures/rewind-edit/rewind_points.json` holds the rule.
+
 `capabilities.model` permits model changes through `POST …/modes`. Runtime rows explicitly report whether the runtime
 advertised `caps.model`, excluding sub-Agent rows. Absent values preserve older clients' model-switch heuristics.
 A runtime row may narrow `modes` and `model` for its own session the same way it narrows `rewind` (#8133): `false` in
@@ -5859,6 +5864,41 @@ When Claude Code answers an upstream refusal with another model and keeps the se
 - Rejections (409, `code` plus an explanation, nothing changed): `dialog_open`, `input_draft` (as in "Sending messages"), `rewind_busy` (working, switching segments, pending queued/logical input, or waiting for an answer), `rewind_unsupported` (session or launcher does not support the requested rewind, or Assistant rewind disabled), `rewind_before_compact` (message is earlier than the latest context compaction), `rewind_retired_segment` (message belongs to a retired logical segment),
   `rewind_nothing` (no messages to rewind to), `rewind_mismatch` (the message isn't in the list, `expected_history` changed, the position doesn't match, or the confirmation page shows something else), `rewind_failed` (the screen or anchor didn't match what the next step needed, or the result couldn't be confirmed).
   Old nodes return 409 `node_outdated`. If the terminal panel doesn't close after confirming, the node presses no more keys (the rewind may already have happened, and Esc can't undo it).
+
+#### Rewinding to any point
+
+Claude Code Assistant conversations with `capabilities.rewind_any_point: true`. The request is the one above, with these differences:
+
+- `target_item_id` names any item: a message whoever sent it (the owner, task supervision, another conversation, a schedule), the
+  notice of a background task that woke Persona, one reply, or one tool step. A message is rewound to before it, a reply to before
+  that reply. `prompt` and `occurrence` are not needed. `reason: "edit"` still takes only the owner's own messages, and so does a
+  request without `target_item_id`, whose counting did not change.
+- `restore: "preview"` changes nothing and answers what the rewind would do: `{target_item_id, moved?, mid_turn?, turns,
+  first_message?, supervision?, relayed?, working?, waiting?}`. `target_item_id` is the first item that goes; `moved` says it is earlier
+  than the one asked for; `mid_turn` that the turn it is in keeps its beginning; `turns` how many turns start in what goes, `supervision`
+  and `relayed` how many of them a task supervision message or a message from another conversation started; `waiting` how many
+  messages wait. It is a value of `restore` so that a hub from before it answers 400 instead of rewinding, and a node method of its
+  own (`session.rewind_preview`), so that an older node answers `node_outdated`.
+- `stop: true` stops a running turn first. The node holds the conversation's locks from before the stop until the rewind is recorded, so
+  no message starts in between. It takes the messages Claude Code still held back with `cancel_async_message` and sends them again
+  after the rewind, in order; one that had started is not sent again. In a logical conversation, inputs that only wait
+  (`queued`) stay behind the rewind, while one that is on its way or may have arrived (`sending`, `in_doubt`) still answers `rewind_busy`.
+- `prompt` in the answer is empty unless the target is the owner's own message; clients put nothing in the composer then.
+
+**Where the conversation is cut** (`transcript/rewind_point.go`; measured on Claude Code 2.1.353): only where a model message starts, after a
+user line whose tool results are complete. A tool call or its result moves to the start of the model message that made the call, and
+the record of a refusal to the start of the refused turn. A cut inside a model message resumes correctly once, but the next plain
+`--resume` joins that message's lines again and the removed calls return. A point before the last `compact_boundary` cannot be
+resumed at all (`No message found with message.uuid`), so it stays `rewind_before_compact`, and clients offer a branch instead.
+
+**What the node remembers**: the pending rewind (`pending_rewind_cut`: its first and last line) until the next message resumed at the anchor,
+and after that (`rewind_cuts`) the cuts a later reader could not see in the file: a turn the owner did not type, a point inside a turn,
+supervision rounds. A file cut short by the pruning of a refused turn keeps what is left of them. While a rewind is pending that
+pruning does not run: the refused turn is already left out, and the resume point may lie inside it.
+
+**Delivered messages**: a supervision or relayed message counts as delivered when its send was accepted and its line was seen. Rewinding its
+turn away changes no delivery record: it is not delivered again and nothing waits for it. A task signal it carried is not raised
+again as such; what the task's own state triggers later (stalled, deadline, waiting for review) still is.
 
 #### History branches and in-place edit projection (#18238)
 

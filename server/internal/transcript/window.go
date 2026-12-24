@@ -193,6 +193,9 @@ func (f *File) openWindow(fh *os.File, st os.FileInfo, strict bool) (fresh []pro
 	f.refs = nil
 	f.tree = f.freshTree()
 	f.parseLines(data, parseAt, b, &meta, f.tree, &kept, &fresh)
+	if gone := setOf(f.tree.settleCuts()); len(gone) > 0 { // the window starts inside a cut (rewind_point.go)
+		kept, fresh = withoutLines(kept, gone), withoutLines(fresh, gone)
+	}
 	tail := make([]byte, size-lastNL)
 	nr, err := fh.ReadAt(tail, lastNL)
 	if err != nil && err != io.EOF {

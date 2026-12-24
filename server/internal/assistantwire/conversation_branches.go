@@ -19,6 +19,7 @@ const RouteSessionContextDetail = "GET /api/v1/sessions/{mid}/{sid}/context-deta
 // Node RPC methods invoked by the Assistant Manager for conversation rewind and history branches (#18238).
 const (
 	DeviceSessionRewind        = "session.rewind"
+	DeviceSessionRewindPreview = "session.rewind_preview" // what a rewind to an item would do; changes nothing
 	DeviceSessionItem          = "session.item"
 	DeviceSessionBranches      = "session.branches"
 	DeviceSessionBranchSubtree = "session.branch_subtree"

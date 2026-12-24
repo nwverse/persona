@@ -1529,7 +1529,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	// on clean history. Skip during immediate model-switch recovery (recovery != nil): sendAssistantRecovery sends only
 	// prompts.RenderModelRetry(), which relies on the interrupted request still being in the transcript for the
 	// fallback model to answer.
-	if agent == "claude" && id != "" && recovery == nil && (hasInput || resume) {
+	// A pending rewind already leaves the refused turn out, and may go on from a line inside it: cutting the file would take
+	// that line away and leave the conversation nothing to resume at.
+	if agent == "claude" && id != "" && recovery == nil && (hasInput || resume) && !n.rewindPending(id) {
 		canHeal := p == nil || !p.alive()
 		if !canHeal {
 			subagentBusy := n.hasRunningSubagent(id)

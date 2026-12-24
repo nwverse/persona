@@ -881,7 +881,8 @@ func (s *Component) IdleSwitchTarget(ctx context.Context, c *db.LogicalConversat
 
 // CheckSwitchControl runs on the conversation read under the execution lease.
 // An idle mode change keeps the first-turn receipt and rollback path intact.
-func (s *Component) CheckSwitchControl(ctx context.Context, c *db.LogicalConversation, method string, book *convswitch.Component, busy func(string, string, proto.Session) bool) error {
+// stop: a rewind that stops a running turn first.
+func (s *Component) CheckSwitchControl(ctx context.Context, c *db.LogicalConversation, method string, stop bool, book *convswitch.Component, busy func(string, string, proto.Session) bool) error {
 	switch method {
 	case "session.switch", "session.resume", assistantwire.DeviceAssistantWarm:
 		if c.Switch != nil {
@@ -905,13 +906,32 @@ func (s *Component) CheckSwitchControl(ctx context.Context, c *db.LogicalConvers
 		if c.Switch != nil && c.Switch.Phase != "active" {
 			return &rpc.Error{Code: "rewind_busy", Message: "Wait for the conversation switch to finish before rewinding."}
 		}
-		if queue, ok := s.host.Store().(LogicalSwitchStore); ok {
-			if pending, err := queue.ConversationInputPending(ctx, c.MachineID, c.SessionID); err != nil {
-				return err
-			} else if pending {
-				return &rpc.Error{Code: "rewind_busy", Message: "Wait for queued messages before rewinding."}
-			}
-		}
+		return s.rewindInputGate(ctx, c.MachineID, c.SessionID, stop)
+	}
+	return nil
+}
+
+// UnsettledInputStore tells a message on its way to a conversation, or one that may have arrived, from messages that wait.
+type UnsettledInputStore interface {
+	ConversationInputUnsettled(ctx context.Context, machine, session string) (bool, error)
+}
+
+// rewindInputGate refuses a rewind over a conversation's own input. With stop (a client that stops the turn first) messages
+// that only wait are no reason: they stay queued behind the rewind, which holds the conversation's lease, and go in after it.
+// One that may have arrived still is: whether it did is read off the transcript, which the rewind would cut.
+func (s *Component) rewindInputGate(ctx context.Context, machine, session string, stop bool) error {
+	queue, ok := s.host.Store().(LogicalSwitchStore)
+	if !ok {
+		return nil
+	}
+	ask := queue.ConversationInputPending
+	if u, ok := s.host.Store().(UnsettledInputStore); ok && stop {
+		ask = u.ConversationInputUnsettled
+	}
+	if waits, err := ask(ctx, machine, session); err != nil {
+		return err
+	} else if waits {
+		return &rpc.Error{Code: "rewind_busy", Message: "Wait for queued messages before rewinding."}
 	}
 	return nil
 }

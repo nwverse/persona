@@ -590,7 +590,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		if a2aMachine != "" && active.MachineID != a2aMachine {
 			return logicalRefusal(ctx, "busy")
 		}
-		if method == "session.interrupt" {
+		if method == "session.interrupt" || method == assistantwire.DeviceSessionRewind && p["stop"] == true {
 			if err := turnresume.RecordStop(ctx, s.turnResumeHost(), machine, id); err != nil {
 				return err
 			}
@@ -599,7 +599,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 			return logicalSwitchingRefusal(ctx, current)
 		}
 		if current.Switch != nil || method == assistantwire.DeviceSessionRewind {
-			if err := s.logicalHistory().CheckSwitchControl(ctx, current, method, s.convswitch(), s.conversationSwitchBusy); err != nil {
+			if err := s.logicalHistory().CheckSwitchControl(ctx, current, method, p["stop"] == true, s.convswitch(), s.conversationSwitchBusy); err != nil {
 				return err
 			}
 		}
@@ -723,7 +723,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 				physical[key] = source
 			}
 		}
-		if method == assistantwire.DeviceSessionRewind {
+		if method == assistantwire.DeviceSessionRewind || method == assistantwire.DeviceSessionRewindPreview {
 			if ref, _ := physical["target_item_id"].(string); ref != "" {
 				source, err := logicalhistory.ActiveItemID(active, ref)
 				if err != nil {
@@ -850,6 +850,9 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	if method == "session.fork" || method == DeviceAssistantAside {
 		// The response identifies the newly created branch (or side chat), not its source.
 		return out, true, nil
+	}
+	if method == assistantwire.DeviceSessionRewindPreview {
+		return logicalhistory.PublicRewindPreview(active, out), true, nil
 	}
 	if method == proto.MethodSessionSwarm {
 		return swarmboard.RewriteLogicalBoard(out, c.MachineID, c.SessionID, active.MachineID, active.SessionID), true, nil

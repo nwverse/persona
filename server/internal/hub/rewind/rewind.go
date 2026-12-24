@@ -43,7 +43,13 @@ const (
 	// Listing checkpoints is a read of hidden refs; restoring waits for the snapshot it writes first.
 	checkpointListTimeout    = 15 * time.Second
 	checkpointRestoreTimeout = 3 * time.Minute
+	// A preview reads the transcript and changes nothing.
+	previewTimeout = 30 * time.Second
 )
+
+// restorePreview asks what a rewind to target_item_id would do, without rewinding. It is a value of restore, not a field
+// of its own, because a hub from before it refuses the value, where it would skip a field it does not know and rewind.
+const restorePreview = "preview"
 
 // request is the rewind body.
 type request struct {
@@ -54,6 +60,8 @@ type request struct {
 	TargetItemID    proto.ItemID       `json:"target_item_id"`
 	ExpectedHistory string             `json:"expected_history"`
 	Reason          proto.RewindReason `json:"reason"`
+	// Stop asks to stop a turn that is still running first (capabilities.rewind_any_point).
+	Stop bool `json:"stop"`
 	// CheckpointTurn is the turn whose captured working tree goes back with the conversation (the atomic
 	// checkpoint path); 0 is the node's own code rewind, as before.
 	CheckpointTurn int64 `json:"checkpoint_turn"`
@@ -131,7 +139,10 @@ func Handler(d Port) http.HandlerFunc {
 		case body.PromptsAfter != nil && (*body.PromptsAfter < 0 || *body.PromptsAfter > MaxCount):
 			d.WriteErr(w, http.StatusBadRequest, errors.New("prompts_after is out of range"))
 			return
-		case body.Restore != "conversation" && body.Restore != "code_and_conversation":
+		case body.Restore == restorePreview && !hasTargetID:
+			d.WriteErr(w, http.StatusBadRequest, errors.New("a preview needs target_item_id"))
+			return
+		case body.Restore != "conversation" && body.Restore != "code_and_conversation" && body.Restore != restorePreview:
 			d.WriteErr(w, http.StatusBadRequest, errors.New("restore is conversation or code_and_conversation"))
 			return
 		case !body.Reason.Valid():
@@ -145,6 +156,14 @@ func Handler(d Port) http.HandlerFunc {
 			return
 		case body.CheckpointTurn > 0 && body.Restore != "code_and_conversation":
 			d.WriteErr(w, http.StatusBadRequest, errors.New("checkpoint_turn goes with code_and_conversation"))
+			return
+		}
+		if body.Restore == restorePreview {
+			out, ok := d.CallNode(w, r, assistantwire.DeviceSessionRewindPreview,
+				map[string]any{"session_id": sid, "target_item_id": strings.TrimSpace(string(body.TargetItemID))}, previewTimeout, "hub-rewind.outdated", nil)
+			if ok {
+				d.WriteRawJSON(w, out)
+			}
 			return
 		}
 		if body.CheckpointTurn > 0 {
@@ -265,6 +284,9 @@ func conversationParams(sid string, body request) map[string]any {
 	}
 	if body.Reason != "" {
 		params["reason"] = string(body.Reason)
+	}
+	if body.Stop {
+		params["stop"] = true
 	}
 	return params
 }

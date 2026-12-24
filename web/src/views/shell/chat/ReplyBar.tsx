@@ -288,6 +288,18 @@ export function rewindActions(
   ];
 }
 
+/** "Rewind to here" where the conversation goes back to any point: one row that opens the confirmation, which says what goes and
+ *  stops a running turn itself. Off only where the point is out of reach. */
+export function rewindPointAction(itemId: string | undefined, chat: ChatActions | null, unreachable: "" | "before_compact" | "retired_segment"): Action[] {
+  const rewind = chat?.viewingHistory ? undefined : chat?.rewindPoint;
+  if (!rewind || !itemId || itemId.startsWith("line") || !itemId.includes("#")) return [];
+  const hint = unreachable ? rewindBlockReasonText(unreachable) : undefined;
+  return [
+    // opens the rewind confirmation for the current message
+    { key: "rewind", label: t("rewind.menu"), icon: "undo", hint, disabled: Boolean(hint), onSelect: () => rewind.open(itemId) },
+  ];
+}
+
 const NO_STORE = () => () => {};
 
 /** `live`'s value while `open` (a menu that shows it), `closed` otherwise: a closed menu does not render again when it
@@ -512,7 +524,8 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
     placements, chat, text, isUser, itemId, load: loadStar, pick,
     side: sideReadAction(pin, text, ts, loadStar, chat), surface: more ? "side" : "context",
   });
-  const rewind = isUser && !chat?.viewingHistory ? chat?.rewind : undefined;
+  const pointAction = rewindPointAction(messageId ?? itemId, chat, retiredSegment ? "retired_segment" : beforeCompact ? "before_compact" : "")[0];
+  const rewind = isUser && !pointAction && !chat?.viewingHistory ? chat?.rewind : undefined;
   useCheckpointsOnRequest(chat?.draftKey, Boolean(rewind && messageId));
   const liveBlock = useWhileOpen(rewind?.block, true, "");
   const rewindBlock = retiredSegment ? "retired_segment" : beforeCompact ? "before_compact" : liveBlock;
@@ -579,9 +592,10 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
         return Boolean(pid && orderIndex.has(pid));
       })
       .sort((a, b) => (orderIndex.get(rewindChildPlacement(a.key)!) ?? 0) - (orderIndex.get(rewindChildPlacement(b.key)!) ?? 0));
-    const rewindSubmenu: Action | undefined = rewindBase && rewindChildren.length > 0
-      ? { ...rewindBase, children: rewindChildren }
-      : undefined;
+    const rewindSubmenu: Action | undefined = pointAction && orderIndex.has("core/message.rewind-conversation") ? pointAction
+      : rewindBase && rewindChildren.length > 0
+        ? { ...rewindBase, children: rewindChildren }
+        : undefined;
     const selectAdopted = placements.adopted.has("core/message.select-text");
     const managedOrdered: Action[] = [];
     let rewindEmitted = false;
@@ -618,6 +632,7 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
       ...starActions,
       ...forkActions,
       ...replyActions,
+      ...(pointAction ? [pointAction] : []),
       ...rewindActions(messageId, rewindText, rewind && { block: rewindBlock, code: rewind.code, assistant: rewind.assistant ?? chat?.assistant, allowImageOnly: Boolean(imageOnly && rewind.editInPlace),
         checkpoint: messageId && chat?.draftKey ? checkpointInSession(chat.draftKey, messageId) : null,
         checkpointsUnreadable: Boolean(chat?.draftKey && checkpointsUnreadable(chat.draftKey)),
@@ -749,8 +764,8 @@ export function SideBarExtraButton({
         data-ui-placement={id}
         aria-label={label}
         title={rewindBlockText || label}
-        disabled={Boolean(rewindBlockText)}
-        onClick={() => void rewind.run(messageId, rewindText, "conversation")}
+        disabled={Boolean(rewindBlockText) && !(chat?.rewindPoint && !beforeCompact && !retiredSegment)}
+        onClick={() => { if (chat?.rewindPoint) chat.rewindPoint.open(messageId); else void rewind.run(messageId, rewindText, "conversation"); }}
         className="flex size-6 items-center justify-center rounded-chip text-ink-3 transition-colors hover:bg-hover-2 hover:text-ink-2 disabled:opacity-50"
       >
         <Icon name="undo" size={14} />

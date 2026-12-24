@@ -251,11 +251,15 @@ type sessionState struct {
 	InheritedTitle string `json:"inherited_title,omitempty"`
 	// PendingRewindAnchor, PendingRewindCutUUID, and PendingRewindReset persist an assistant conversation
 	// rewind until the next user message opens the replacement branch (assistant_rewind.go, #18238).
-	PendingRewindAnchor  string              `json:"pending_rewind_anchor,omitempty"`
-	PendingRewindCutUUID string              `json:"pending_rewind_cut_uuid,omitempty"`
-	PendingRewindReset   bool                `json:"pending_rewind_reset,omitempty"`
-	ContentTaint         *proto.ContentTaint `json:"content_taint,omitzero"`
-	contentTaintCleared  bool                `json:"-"`
+	PendingRewindAnchor  string `json:"pending_rewind_anchor,omitempty"`
+	PendingRewindCutUUID string `json:"pending_rewind_cut_uuid,omitempty"`
+	PendingRewindReset   bool   `json:"pending_rewind_reset,omitempty"`
+	// PendingRewindCut is what a rewind waiting for its next message left out; RewindCuts the ones already followed by one
+	// whose transcript does not show it by itself (transcript/rewind_point.go).
+	PendingRewindCut    *rewindCut          `json:"pending_rewind_cut,omitempty"`
+	RewindCuts          []rewindCut         `json:"rewind_cuts,omitempty"`
+	ContentTaint        *proto.ContentTaint `json:"content_taint,omitzero"`
+	contentTaintCleared bool                `json:"-"`
 }
 
 func newState() *stateFile { return &stateFile{Sessions: map[string]sessionState{}} }

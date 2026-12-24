@@ -1624,6 +1624,14 @@ func (d *DB) ConversationInputPending(ctx context.Context, machine, session stri
 	return conversationInputPending(ctx, d.pool, machine, session)
 }
 
+// ConversationInputUnsettled is whether a message of the conversation is on its way to the computer, or may have arrived.
+// Messages that only wait in the queue do not count (ConversationInputPending counts them too).
+func (d *DB) ConversationInputUnsettled(ctx context.Context, machine, session string) (bool, error) {
+	var unsettled bool
+	err := d.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversation_inputs WHERE logical_machine=$1 AND logical_session=$2 AND state IN ('sending','in_doubt'))`, machine, session).Scan(&unsettled)
+	return unsettled, err
+}
+
 // ConversationsWithPendingInput is every logical conversation, by machine and session, for which ConversationInputPending
 // is true, in one read (the conversation_inputs_undelivered index covers it) instead of one for each conversation (#22290).
 func (d *DB) ConversationsWithPendingInput(ctx context.Context) (map[[2]string]bool, error) {

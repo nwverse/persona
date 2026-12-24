@@ -1,5 +1,40 @@
 schema_version: 1
 items:
+  - id: rewind-any-point
+    title: Rewind a Persona conversation to any turn, reply or step
+    priority: P2
+    kind: feature
+    client_changes:
+      - Read capabilities.rewind_any_point and replay spec/fixtures/rewind-edit/rewind_points.json beside eligibility.json.
+      - Offer rewind on every turn, reply and tool step, with a preview before confirming and Stop and rewind on a running turn.
+      - Add the list of turns to the conversation menu, and the two actions under a refused turn.
+    impact: A conversation whose turns are refused can be brought back from any point, not only from a message the owner typed.
+    rollout: Clients without the change keep rewinding the owner's own messages of an idle conversation.
+    clients:
+      server:
+        status: shipped
+        note: Claude Code conversations. Codex and Antigravity do not advertise the capability yet.
+      web:
+        status: shipped
+        note: List, confirmation, message menus, folded turns and the refusal's actions.
+      ios:
+        status: gap
+        note: Keeps the eligibility.json rule.
+      android:
+        status: gap
+        note: Keeps the eligibility.json rule.
+      harmony:
+        status: gap
+        note: Keeps the eligibility.json rule.
+    exit_bar: Every client replays rewind_points.json.
+    evidence:
+      issues: [40310]
+      paths:
+        - server/internal/transcript/rewind_point.go
+        - server/internal/node/assistant_rewind_stop.go
+        - web/src/lib/rewind-points.ts
+        - web/src/views/chat/RewindDialog.tsx
+        - spec/fixtures/rewind-edit/rewind_points.json
   - id: selective-background-unread
     title: Selective background results in Agents Unread
     priority: P2

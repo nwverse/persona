@@ -19,6 +19,7 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| [rewind-any-point](#rewind-any-point) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
 | [selective-background-unread](#selective-background-unread) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [extension-page-uploads](#extension-page-uploads) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [extension-side-panel](#extension-side-panel) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
@@ -92,6 +93,27 @@
 | [queued-model-change](#queued-model-change) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 
 ## Item profiles
+
+### rewind-any-point
+
+**Title:** Rewind a Persona conversation to any turn, reply or step · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Read capabilities.rewind_any_point and replay spec/fixtures/rewind-edit/rewind_points.json beside eligibility.json.
+   - Offer rewind on every turn, reply and tool step, with a preview before confirming and Stop and rewind on a running turn.
+   - Add the list of turns to the conversation menu, and the two actions under a refused turn.
+2. **Impact**: A conversation whose turns are refused can be brought back from any point, not only from a message the owner typed.
+3. **Rollout**: Clients without the change keep rewinding the owner's own messages of an idle conversation.
+4. **Client status**:
+   - **Server** (`shipped`): Claude Code conversations. Codex and Antigravity do not advertise the capability yet.
+   - **Web** (`shipped`): List, confirmation, message menus, folded turns and the refusal's actions.
+   - **iOS** (`gap`): Keeps the eligibility.json rule.
+   - **Android** (`gap`): Keeps the eligibility.json rule.
+   - **Harmony** (`gap`): Keeps the eligibility.json rule.
+5. **Exit bar**: Every client replays rewind_points.json.
+6. **Evidence**:
+   - Issues: [#40310](https://github.com/nwverse/persona/issues/40310)
+   - Paths: `server/internal/transcript/rewind_point.go`, `server/internal/node/assistant_rewind_stop.go`, `web/src/lib/rewind-points.ts`, `web/src/views/chat/RewindDialog.tsx`, `spec/fixtures/rewind-edit/rewind_points.json`
 
 ### selective-background-unread
 

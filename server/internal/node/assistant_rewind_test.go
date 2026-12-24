@@ -361,10 +361,11 @@ func TestClaudeAssistantRewindBusyQueuedMismatchSupervisionAndVersion(t *testing
 	n, _, _ := claudeRewindTestNode(t, l, false)
 	n.claudeV.set("2.1.322")
 
-	// Supervision round target is rejected as unsupported.
+	// A supervision round can be rewound to, but not edited: only the owner's own messages are.
 	_, err := n.rewind(context.Background(), roundConversation, rewindOpts{
 		TargetItemID: "sup1#0",
 		Restore:      RestoreConversation,
+		Reason:       proto.RewindReasonEdit,
 	})
 	if code := rewindRPCErrorCode(t, err); code != rewindUnsupported || !strings.Contains(err.Error(), "Only your own messages") {
 		t.Fatalf("expected %s for supervision round, got %q (%v)", rewindUnsupported, code, err)
