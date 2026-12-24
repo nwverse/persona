@@ -1043,8 +1043,10 @@ class RegionBudgetTests(unittest.TestCase):
         self.assertEqual(low.scopes["web:regular"], 1)
 
     def test_parse_accepts_the_repository_manifest(self):
-        table = budgets.parse((ROOT / budgets.PATH).read_bytes())
-        self.assertEqual(len(table.regions), 69)
+        data = (ROOT / budgets.PATH).read_bytes()
+        table = budgets.parse(data)
+        # Every row is kept; no hard-coded count, which each new region would break.
+        self.assertEqual(sorted(table.regions), sorted(row["region"] for row in json.loads(data)["regions"]))
         self.assertIsNone(budgets.parse(None).budget_for("core/x", "web:compact"))
 
     def test_parse_rejects_malformed_and_illegal_manifests(self):
