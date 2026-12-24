@@ -1,11 +1,13 @@
 package supervisepure_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"pgregory.net/rapid"
 
+	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 )
 
@@ -40,4 +42,29 @@ func TestDecisionDefault(t *testing.T) {
 			r.Fatalf("taken %v for reversible %v, deadline named %v", taken, reversible, !asked.IsZero())
 		}
 	})
+}
+
+// What task_review answers about a card that grants execution never says a default is taken or that it cannot be undone,
+// held for a briefing or not; a card that grants nothing keeps its words.
+func TestReplyAboutAGrant(t *testing.T) {
+	const why = "only the user's own press grants execution"
+	reply := func(deadline, notHeld string, grants, held bool) string {
+		return supervisepure.NeedsUserReviewReply("todo_1", deadline, why, notHeld, "", "", false, grants, false, false, held, false, false, false, false, true, false, 0, 0, 0)
+	}
+	const later, taken = "12-25 09:00", "a reversible default is taken"
+	if got := reply("", "", true, true); strings.Contains(got, taken) || !strings.Contains(got, why) {
+		t.Errorf("held: %q", got)
+	}
+	if got := reply(later, directionwake.NoWaitNeverDefault, true, false); strings.Contains(got, "cannot be undone") || strings.Count(got, why) != 2 {
+		t.Errorf("not held: %q", got)
+	}
+	if got := reply(later, directionwake.NoWaitDeadline, true, false); !strings.Contains(got, directionwake.NoWaitDeadline) {
+		t.Errorf("another reason was replaced: %q", got)
+	}
+	if got := reply(later, directionwake.NoWaitNeverDefault, false, false); strings.Count(got, "cannot be undone") != 2 {
+		t.Errorf("a card that grants nothing: %q", got)
+	}
+	if got := reply("", "", false, true); !strings.Contains(got, taken) {
+		t.Errorf("held without a grant: %q", got)
+	}
 }
