@@ -149,6 +149,13 @@ func (b *visitorStarts) gave(h Host, id string) (bool, error) {
 	return ok && time.Since(at) <= givenFor, err
 }
 
+// startedAs says whether id was kept as root's for a start of root's (keepStart), and not stopped since; the books are read.
+func (b *visitorStarts) startedAs(root, id string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.book[id] == root && time.Since(b.Stopped[id]) > givenFor
+}
+
 // ownerStarting notes o, an owner's start sent now, and answers its key.
 func (b *visitorStarts) ownerStarting(h Host, o ownerStart) (key int) {
 	b.owners(h, func(now time.Time) bool {
@@ -244,7 +251,8 @@ func startIDField(method string) (key string, agentStart bool) {
 // new_session_id), kept as root's before the computer is asked, and answers the root it is kept under ("" none: no
 // visitor's start). Claude Code takes that id. Pi starts empty and takes its first input
 // only after the id it returns is kept too. Hermes and Kiro take the id (visitor_runtime names the one asked, for
-// its node), and a session they answer under another id is stopped, and the start refused. Built-in Codex on a capable node uses the
+// its node; the same start may be asked again under it), and a session they answer under another id is stopped, and the
+// start refused. Built-in Codex on a capable node uses the
 // assigned id for tools until KeepAnswer can also verify and keep the native thread.
 // The verified Antigravity companion must bind its native ID before loading tools.
 // A resume makes no session, and a guest's start is held by the guest's own record.
@@ -331,7 +339,10 @@ func (s *Service) KeepStart(ctx context.Context, root, from, machine, method str
 		if missing != nil || unread != nil || owners != nil {
 			return "", nil, ErrOwnershipUnavailable
 		}
-		if reserved || kept != "" && kept != root || seen {
+		// The same start asked again: it was refused before anything ran, or its answer was lost. The id is root's since the
+		// first time, so what is known under it by now is root's too.
+		again := given && s.starts.startedAs(root, id)
+		if !again && (reserved || kept != "" && kept != root || seen) {
 			return "", nil, unconfirmed("the assigned session is already known")
 		}
 	}

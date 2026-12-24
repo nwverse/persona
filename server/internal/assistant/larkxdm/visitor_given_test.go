@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -134,6 +135,91 @@ func TestAVisitorsStartThatTheSystemRefusesSaysWhy(t *testing.T) {
 			}
 			if key := startRefusalKey(refusalCode(err)); i18n.T(lang, key) == key || key == "" {
 				t.Errorf("the visitor is told %q in %s", key, lang)
+			}
+		}
+	}
+}
+
+// The same start asked again under its id goes on: whether the computer refused it before anything ran, or it runs there and
+// only its answer was lost, also once the manager started again. Under that id nothing else is started: not another
+// visitor's, not one whose session was stopped, nor one of an id that was given to the owner's start or is known already.
+func TestAVisitorsStartIsAskedAgain(t *testing.T) {
+	ctx, send, start := t.Context(), assistantwire.DeviceAssistantSend, assistantwire.DeviceSessionStart
+	runs := func(_ context.Context, _, launcher string) (string, string, bool) { return launcher, "", false }
+	for _, c := range []struct {
+		name, method, launcher, id string // id: as the caller names it ("" none)
+	}{
+		{"an Agent on Hermes", start, "hermes", "chosen-1"}, {"an Agent on Kiro", start, "kiro", "chosen-1"}, {"an Agent under the hub's id", start, "hermes", ""},
+		{"a conversation on Kiro", send, "kiro", "chosen-1"}, {"a conversation under the hub's id", send, "kiro", ""},
+	} {
+		h := &stopHost{testHost: &testHost{store: &testStore{}}, stopped: &[]string{}}
+		s := &Service{}
+		s.Bind(h)
+		there := map[string]bool{"owner": true}
+		before := func(context.Context, string) (func(string) (bool, error), error) {
+			return func(id string) (bool, error) { return there[id], nil }, nil
+		}
+		key, _ := startIDField(c.method)
+		request := func(id string) map[string]any {
+			p := map[string]any{"launcher": c.launcher}
+			if id != "" {
+				p[key] = id
+			}
+			return p
+		}
+		keep := func(s *Service, root string, p map[string]any) (func(string) (bool, error), error) {
+			got, known, err := s.KeepStart(ctx, root, "", "box", c.method, p, runs, before)
+			if err == nil && got != root {
+				t.Fatalf("%s: kept under %q", c.name, got)
+			}
+			return known, err
+		}
+		p := request(c.id)
+		if _, err := keep(s, "root", p); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		given, _ := p[key].(string)
+		again := func(when string, s *Service, id string) {
+			t.Helper()
+			p := request(id)
+			known, err := keep(s, "root", p)
+			if err != nil || p[key] != given {
+				t.Errorf("%s, %s: under %v, %v", c.name, when, p[key], err)
+				return
+			}
+			answer := map[string]string{start: `{"session":{"session_id":"` + given + `"}}`, send: `{"session_id":"` + given + `","existed":true}`}[c.method]
+			if res, err := s.KeepAnswer(ctx, "root", "box", c.method, p, json.RawMessage(answer), nil, known); err != nil || res == nil {
+				t.Errorf("%s, %s: its answer was refused: %v", c.name, when, err)
+			}
+		}
+		again("refused before it ran", s, given)
+		if c.id != "" {
+			again("named as at first", s, c.id)
+		}
+		there[given] = true
+		again("its answer was lost", s, given)
+		later := &Service{}
+		later.Bind(h)
+		again("after the manager started again", later, given)
+		if _, err := keep(s, "another", request(given)); err == nil {
+			t.Errorf("%s: another visitor's start went on under its id", c.name)
+		}
+		if len(*h.stopped) > 0 {
+			t.Errorf("%s: stopped %v", c.name, *h.stopped)
+		}
+		s.starts.owners(h, func(now time.Time) bool { made(&s.starts.Stopped)[given] = now; return true })
+		if _, err := keep(s, "root", request(given)); err == nil {
+			t.Errorf("%s: went on under the id of a session that was stopped", c.name)
+		}
+		if _, _, err := s.KeepStart(ctx, "", "", "box", c.method, request("kiro-owners"), runs, before); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"kiro-owners", "owner"} {
+			if there["kiro-owner"] = true; c.method == send && id == "owner" {
+				id = "kiro-owner"
+			}
+			if _, err := keep(s, "root", request(id)); err == nil {
+				t.Errorf("%s: went on under %s, which is the owner's", c.name, id)
 			}
 		}
 	}

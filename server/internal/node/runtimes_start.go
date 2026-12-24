@@ -245,6 +245,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	// A workspace retry relies on the durable launch receipt. Keep its lock
 	// briefly after cancellation so a crossed success or refusal can settle it.
 	grace := runtimeextras.BackendStartGrace(localws.LaunchFrom(ctx) != nil)
+	defer n.runtimes.underWay.Begin(h.id(), p.SessionID)()
 	answered, err := n.startVisitorAs(ctx, h, before, p.SessionID, p.Cwd, p.Launcher)
 	if err != nil {
 		return nil, nil, err

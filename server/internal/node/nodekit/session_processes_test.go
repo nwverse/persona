@@ -3,6 +3,7 @@ package nodekit
 import (
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -219,4 +220,74 @@ func TestSessionsOwnProcess(t *testing.T) {
 	if len(s.own) != 1 {
 		t.Errorf("keeps %d, of which one runs", len(s.own))
 	}
+}
+
+// What a start made under another id counts as the visitor's for as long as its process runs, until the session it
+// answered with is listed as theirs, or it was stopped.
+func TestSessionProcessOfAStartAnsweredAsAnother(t *testing.T) {
+	now := time.Now()
+	others, answered := listOf([]proto.Session{{SessionID: "other", Status: proto.StatusIdle}}), listOf([]proto.Session{{SessionID: "answered", Status: proto.StatusIdle}})
+	for _, c := range []struct {
+		name           string
+		theirs         bool
+		then           func(s *SessionProcesses, bridge RuntimeProcess)
+		counts, astray bool
+	}{
+		{"for long", true, func(*SessionProcesses, RuntimeProcess) {}, true, false},
+		{"for long, of someone's perhaps", false, func(*SessionProcesses, RuntimeProcess) {}, true, true},
+		{"after lists without it", true, func(s *SessionProcesses, b RuntimeProcess) { s.List(b, false, others) }, true, false},
+		{"listed", true, func(s *SessionProcesses, b RuntimeProcess) { s.List(b, false, answered) }, false, false},
+		{"listed, of someone's perhaps", false, func(s *SessionProcesses, b RuntimeProcess) { s.List(b, false, answered) }, true, true},
+		{"stopped", true, func(s *SessionProcesses, _ RuntimeProcess) { s.Stopped("s") }, false, false},
+		{"asked for again, and refused", true, func(s *SessionProcesses, b RuntimeProcess) { s.Start(b, "s"); s.NotStarted("s") }, true, false},
+	} {
+		pid := testProcess(t)
+		bridge, s := NewRuntimeProcess([]int{pid, os.Getpid()}), SessionProcesses{now: func() time.Time { return now }}
+		s.Start(bridge, "s")
+		s.Astray("s", "answered", c.theirs)
+		if in, _ := VisitorProcessRunning(s.Where("s", "")); in != pid {
+			t.Errorf("%s: at first in %d", c.name, in)
+		}
+		c.then(&s, bridge)
+		now = now.Add(24 * time.Hour)
+		if in, _ := VisitorProcessRunning(s.Where("s", "")); (in == pid) != c.counts {
+			t.Errorf("%s: a day later in %d", c.name, in)
+		}
+		if got := s.StrayOf("answered"); (got == "s") != c.astray {
+			t.Errorf("%s: the session it answered with stands for %q", c.name, got)
+		}
+	}
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Skip(err)
+	}
+	var s SessionProcesses
+	s.Astray("unknown", "answered", true)
+	s.Start(NewRuntimeProcess([]int{cmd.Process.Pid, os.Getpid()}), "s")
+	s.Astray("s", "answered", true)
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
+	if in := s.Where("s", "") + s.Where("unknown", ""); in != "" {
+		t.Errorf("in %q, which ended", in)
+	}
+}
+
+func TestStartsUnderWay(t *testing.T) {
+	var u StartsUnderWay
+	check := func(when string, want ...bool) {
+		t.Helper()
+		if got := []bool{u.MayBe("kiro", "a"), u.MayBe("hermes", "a"), u.MayBe("kiro", "b")}; !slices.Equal(got, want) {
+			t.Errorf("%s: %v, want %v", when, got, want)
+		}
+	}
+	check("with none", false, false, false)
+	one, two := u.Begin("kiro", "a"), u.Begin("kiro", "a")
+	check("one named, on either", true, true, false)
+	one()
+	check("asked twice, answered once", true, true, false)
+	two()
+	unnamed := u.Begin("kiro", "")
+	check("one its runtime names", true, false, true)
+	unnamed()
+	check("all answered", false, false, false)
 }

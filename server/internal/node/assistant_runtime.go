@@ -1188,9 +1188,9 @@ func (n *Node) interruptRuntimeTurn(ctx context.Context, h *runtimeConn, id stri
 
 // closeUnattestedRuntimeSession immediately terminates a runtime session that failed origin attestation or
 // self-escalated permissions, clearing any bound worker PID so no turn or MCP call can use it.
-func (n *Node) closeUnattestedRuntimeSession(ctx context.Context, h *runtimeConn, id string) {
+func (n *Node) closeUnattestedRuntimeSession(ctx context.Context, h *runtimeConn, id string) (err error) {
 	if id == "" {
-		return
+		return nil
 	}
 	if n.runtimes != nil {
 		n.runtimes.revokeOriginStartsForSession(h, id)
@@ -1199,11 +1199,12 @@ func (n *Node) closeUnattestedRuntimeSession(ctx context.Context, h *runtimeConn
 	if h != nil && h.peer != nil {
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		_ = h.peer.Call(cctx, "session.close", map[string]any{"session_id": id}, nil)
+		err = h.peer.Call(cctx, "session.close", map[string]any{"session_id": id}, nil)
 	}
 	if n.runtimes != nil {
 		n.runtimes.clearAttestedWorker(h, id)
 	}
+	return err
 }
 
 // runtimeStartWith starts a session on h with params (cwd and the rest) and lists it right away (runtimeStart).
@@ -1225,6 +1226,7 @@ func (n *Node) runtimeStartWithAck(ctx context.Context, h *runtimeConn, params m
 	startGen := h.currentProfileGen()
 	given, _ := callParams["session_id"].(string)
 	cwd, _ := callParams["cwd"].(string)
+	defer n.runtimes.underWay.Begin(h.id(), given)()
 	answered, err := n.startVisitorAs(ctx, h, visitorBefore, given, cwd, "")
 	if err != nil {
 		return nil, false, err

@@ -15,6 +15,7 @@ type SessionProcesses struct {
 	heard map[string]bool // the processes whose lists were, as visitorProcess of several sessions
 	turn  int             // of the last list
 	own   map[int]ownProcess
+	stray map[string]strayStart // by the session that was asked for
 	now   func() time.Time
 }
 
@@ -178,6 +179,9 @@ func (s *SessionProcesses) List(p RuntimeProcess, own bool, lists func(add func(
 		s.sweep()
 		s.heard[shared] = true
 	}
+	maps.DeleteFunc(s.stray, func(_ string, stray strayStart) bool { // listed from now on as the visitor's it is
+		return stray.theirs && s.at[stray.answer].turn == s.turn
+	})
 	for id, was := range s.at {
 		if was.pid != pid {
 			continue
@@ -204,6 +208,7 @@ func (s *SessionProcesses) sweep() {
 	}
 	maps.DeleteFunc(s.at, func(_ string, at sessionProcess) bool { return ended(at.kept) })
 	maps.DeleteFunc(s.heard, func(kept string, _ bool) bool { return ended(kept) })
+	maps.DeleteFunc(s.stray, func(_ string, stray strayStart) bool { return ended(stray.kept) })
 }
 
 // Where is the process session runs in, as visitorProcess says it ("" none known). kept is what its record says from
@@ -222,6 +227,11 @@ func (s *SessionProcesses) Where(session, kept string) string {
 			s.at, s.heard = map[string]sessionProcess{}, map[string]bool{}
 		}
 		s.at[session] = now
+	}
+	if stray := s.stray[session].kept; !now.live && stray != "" {
+		if pid, _ := VisitorProcessRunning(stray); pid > 0 {
+			return stray
+		}
 	}
 	if !now.live {
 		return ""

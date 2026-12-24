@@ -138,7 +138,7 @@ export function createKiroRuntime({
     const done = rt.tools({ assistant: true }).then((tools) => {
       if (!rt.hubConnected || gates.epoch !== epoch) return null
       gates.shell = extractShellGates(tools)
-      gates.ready = true
+      gates.ready = tools.length > 0 // none while the node does not tell this runtime: asked again
       return gates.shell
     }, (error) => {
       if (gates.epoch === epoch) {

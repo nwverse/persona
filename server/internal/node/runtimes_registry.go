@@ -35,6 +35,7 @@ type runtimeRegistry struct {
 	// owner: session id -> the runtime listing it (the newest connection wins when two list the same id).
 	owner     map[string]*runtimeConn
 	processes nodekit.SessionProcesses // where each listed session runs, recorded before the list is seen
+	underWay  nodekit.StartsUnderWay
 	// watching: sessions the hub watches -> the last seq pushed for each, so a runtime that reconnects is asked to
 	// watch them again from where the phone is.
 	watching    map[string]int
@@ -1006,11 +1007,21 @@ func (b *runtimeRegistry) startsVisitor(h *runtimeConn, id string) bool {
 	return h.daemon == "" && !h.hello.Caps.RemoteAgent && !h.superseded && b.processes.Start(h.proc, id)
 }
 
-// visitorNotStarted takes back startsVisitor.
-func (b *runtimeRegistry) visitorNotStarted(id string) {
+// visitorsStart records with note what became of visitor's start id, which startsVisitor recorded.
+func (b *runtimeRegistry) visitorsStart(note func(s *nodekit.SessionProcesses, id string), id string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.processes.NotStarted(id)
+	note(&b.processes, id)
+}
+
+// strayOf is nodekit.SessionProcesses.StrayOf.
+func (b *runtimeRegistry) strayOf(session string) string {
+	if b == nil || session == "" {
+		return ""
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.processes.StrayOf(session)
 }
 
 // ownerOfProcess is the session that process pid alone runs, and its runtime's process, as nodekit.SessionProcesses says.

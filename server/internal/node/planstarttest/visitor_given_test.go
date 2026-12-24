@@ -327,6 +327,227 @@ func TestAVisitorsStartWhereItsProcessIsNotKnownSaysWhy(t *testing.T) {
 	}
 }
 
+// A visitor's start is kept with the process its session runs in before the runtime is asked, so a node that starts again
+// before the runtime has listed the session tells its commands all the same.
+func TestAVisitorsStartIsKeptWithItsProcess(t *testing.T) {
+	const conversation = "kiro-01a20000-0000-7000-8000-0000000000a5"
+	for _, c := range []struct {
+		name, runtime, method, id string
+		answered                  bool // before the node starts again
+	}{
+		{"asked", "hermes", "session.start", givenVisitor, false}, {"asked", "kiro", "session.start", givenVisitor, false},
+		{"answered", "hermes", "session.start", givenVisitor, true}, {"answered", "kiro", "session.start", givenVisitor, true},
+		{"conversation asked", "kiro", "assistant.send", conversation, false}, {"conversation answered", "kiro", "assistant.send", conversation, true},
+	} {
+		t.Run(c.runtime+" "+c.name, func(t *testing.T) {
+			home := realHome(t)
+			w, procs := watchTools(newVisitorNodeHarness(t, home, nil)), newTestProcs(t)
+			bridge, terminal := procs.start("bridge"), procs.start("terminal")
+			rt := w.givenRuntime(bridge, c.runtime)
+			command := bridge.child("worker").child("command")
+			asked, answer := make(chan struct{}), make(chan struct{})
+			rt.onStart(func(map[string]any) string {
+				close(asked)
+				<-answer
+				return c.id
+			})
+			p := givenStart(w, c.runtime, c.id)
+			if c.method == "assistant.send" {
+				p = map[string]any{"launcher": c.runtime, "visitor": true, "visitor_runtime": c.runtime, "cwd": filepath.Join(w.h.dir, "assistant"),
+					"new_session_id": c.id, "text": "hello", "origin": "channel", "origin_known": true}
+			}
+			done := make(chan error, 1)
+			go func(h *visitorNodeHarness) { _, err := h.call(c.method, p); done <- err }(w.h)
+			<-asked
+			if st := string(w.h.state(c.id)); !strings.Contains(st, `"visitor":true`) || !strings.Contains(st, `"visitor_process":"`) {
+				t.Errorf("kept as %s when the runtime is asked", st)
+			}
+			if c.answered {
+				close(answer)
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+			}
+			w = watchTools(newVisitorNodeHarness(t, home, restarted(t, w.h)))
+			if !c.answered {
+				close(answer)
+				<-done
+			}
+			if as := w.calls(command, "", givenOwners, piMadeUp); !all(as, "refused") {
+				t.Errorf("a command of the visitor's asked as %q", as)
+			}
+			w.checkLocal(command, true, "after the node started again")
+			if as := w.calls(terminal, givenOwners, ""); slices.Contains(as, "refused") {
+				t.Errorf("the owner's terminal asked as %q", as)
+			}
+		})
+	}
+}
+
+// An answer that names a session of someone else leaves that session as it is: one that was started meanwhile, one whose
+// start is not answered yet, and one that the runtime alone knows of. What the runtime started for the visitor stays the
+// visitor's, and the owner's session keeps its tools.
+func TestAVisitorsStartAnsweredAsAnotherSessionLeavesIt(t *testing.T) {
+	const owners = "01a20000-0000-7000-8000-0000000000a6"
+	for _, c := range []struct {
+		name     string
+		given    bool // the owner's start names its session
+		answered bool // before the visitor's is
+		listed   bool // by the runtime, with no start
+	}{{"started meanwhile", true, true, false}, {"being started", true, false, false}, {"being started, not named", false, false, false}, {"listed alone", false, false, true}} {
+		for _, runtime := range []string{"hermes", "kiro"} {
+			t.Run(runtime+" "+c.name, func(t *testing.T) {
+				w, procs := watchTools(newVisitorNodeHarness(t, realHome(t), nil)), newTestProcs(t)
+				bridge := procs.start("bridge")
+				rt := w.givenRuntime(bridge, runtime)
+				stray, theirs := bridge.child("stray").child("strays-command"), bridge.child("owners-worker")
+				ownersCommand := theirs.child("owners-command")
+				asked, answers := make(chan bool, 2), map[bool]chan struct{}{true: make(chan struct{}), false: make(chan struct{})}
+				rt.onStart(func(p map[string]any) string {
+					visitors := p["session_id"] == givenVisitor
+					asked <- visitors
+					<-answers[visitors]
+					return owners
+				})
+				call := func(p map[string]any) chan error {
+					done := make(chan error, 1)
+					go func() { _, err := w.h.call("session.start", p); done <- err }()
+					<-asked
+					return done
+				}
+				visitors := call(givenStart(w, runtime, givenVisitor))
+				var ownersStart chan error
+				if c.listed {
+					w.runs(rt.Peer, proto.StatusWorking, time.Now(), owners)
+				} else {
+					p := map[string]any{"launcher": runtime, "cwd": w.h.cwd, "prompt": "the owner's"}
+					if c.given {
+						p["session_id"] = owners
+					}
+					ownersStart = call(p)
+				}
+				if c.answered {
+					close(answers[false])
+					if err := <-ownersStart; err != nil {
+						t.Fatal(err)
+					}
+				}
+				close(answers[true])
+				if err := <-visitors; err == nil {
+					t.Error("the visitor's start was taken")
+				}
+				if !c.answered && !c.listed {
+					close(answers[false])
+					if err := <-ownersStart; err != nil {
+						t.Fatal(err)
+					}
+				}
+				if st := string(w.h.state(owners)); strings.Contains(st, `"visitor":true`) {
+					t.Errorf("the other session is the visitor's: %s", st)
+				}
+				if got := rt.askedOf(owners); len(got) > 0 {
+					t.Errorf("the other session was asked %q", got)
+				}
+				if as := w.calls(stray, "", owners, piMadeUp); !all(as, "refused") {
+					t.Errorf("a command of what was started for the visitor asked as %q", as)
+				}
+				w.checkLocal(stray, true, "beside the other session")
+				w.runs(rt.Peer, proto.StatusWorking, time.Now(), owners)
+				rt.tell(t, "runtime.session_pids", map[string]any{"pids": map[string]int{owners: theirs.pid}})
+				_ = rt.Call(t.Context(), "test.taken", nil, nil)
+				want := owners
+				if c.listed { // nothing but the visitor's start tells of it
+					want = givenVisitor
+				}
+				if as := w.calls(ownersCommand, owners); !all(as, want) {
+					t.Errorf("a command of the other session asked as %q, want %q", as, want)
+				}
+				if as := w.calls(stray, "", owners); !all(as, "refused") {
+					t.Errorf("once the other session's process is told, a command of what was started for the visitor asked as %q", as)
+				}
+			})
+		}
+	}
+}
+
+// What a runtime started for a visitor under another id stays the visitor's for as long as it runs: before it is listed,
+// after a list without it, once its process is told, and once it is listed no more.
+func TestWhatAVisitorsStartMadeUnderAnotherIDStaysTheVisitors(t *testing.T) {
+	const answered = "hermes-01a20000-0000-7000-8000-0000000000a7"
+	w, procs := watchTools(newVisitorNodeHarness(t, realHome(t), map[string]json.RawMessage{givenOwners: json.RawMessage(`{"launcher":"hermes"}`)})), newTestProcs(t)
+	bridge := procs.start("bridge")
+	rt := w.givenRuntime(bridge, "hermes")
+	worker, owners := bridge.child("worker"), bridge.child("owners-worker")
+	command, ownersCommand := worker.child("command"), owners.child("owners-command")
+	rows := func(ids ...string) { w.runs(rt.Peer, proto.StatusWorking, time.Now(), ids...) }
+	workers := func(pids map[string]int) {
+		rt.tell(t, "runtime.session_pids", map[string]any{"pids": pids})
+		_ = rt.Call(t.Context(), "test.taken", nil, nil)
+	}
+	rows(givenOwners)
+	workers(map[string]int{givenOwners: owners.pid})
+	rt.onStart(func(map[string]any) string { return answered })
+	if _, err := w.h.call("session.start", givenStart(w, "hermes", givenVisitor)); err == nil {
+		t.Fatal("taken")
+	}
+	check := func(when, as string) {
+		t.Helper()
+		if got := w.calls(command, "", givenOwners); !all(got, as) {
+			t.Errorf("%s: a command of what was started asked as %q, want %q", when, got, as)
+		}
+		w.checkLocal(command, true, when)
+		if got := w.calls(ownersCommand, givenOwners); !all(got, givenOwners) {
+			t.Errorf("%s: the owner's command asked as %q", when, got)
+		}
+	}
+	check("once it is answered", "refused")
+	rows(givenOwners)
+	check("after a list without it", "refused")
+	rows(givenOwners, answered)
+	check("once it is listed", "refused")
+	workers(map[string]int{givenOwners: owners.pid, answered: worker.pid})
+	check("once its process is told", answered)
+	rows(givenOwners)
+	workers(map[string]int{givenOwners: owners.pid})
+	check("once it is listed no more", answered)
+}
+
+// A visitor's conversation is not taken for one that is there already, unless it is that one, asked for again.
+func TestAVisitorsConversationIsNoOtherThatIsThere(t *testing.T) {
+	const owners, visitors, written = "kiro-01a20000-0000-7000-8000-0000000000a8", "kiro-01a20000-0000-7000-8000-0000000000a9", "01a20000-0000-7000-8000-0000000000aa"
+	w, procs := watchTools(newVisitorNodeHarness(t, realHome(t), map[string]json.RawMessage{owners: json.RawMessage(`{"launcher":"kiro","runtime_assistant":true}`)})), newTestProcs(t)
+	rt := w.givenRuntime(procs.start("bridge"), "kiro")
+	rt.onStart(func(map[string]any) string { return visitors })
+	w.runs(rt.Peer, proto.StatusIdle, time.Now(), owners)
+	send := func(id string) (json.RawMessage, error) {
+		return w.h.call("assistant.send", map[string]any{"launcher": "kiro", "visitor": true, "visitor_runtime": "kiro", "cwd": filepath.Join(w.h.dir, "assistant"),
+			"new_session_id": id, "text": "hello", "origin": "channel", "origin_known": true, "client_msg_id": "to " + id})
+	}
+	// One the runtime lists, and one of Claude Code's that only its transcript tells of.
+	project := filepath.Join(w.h.home, ".claude", "projects", "project")
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	line := `{"type":"user","sessionId":"` + written + `","uuid":"u1","cwd":"` + w.h.cwd + `","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"hello"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(project, written+".jsonl"), []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{owners, written} {
+		if raw, err := send(id); err == nil {
+			t.Errorf("the owner's conversation %s was answered: %s", id, raw)
+		}
+	}
+	for i := range 2 {
+		if raw, err := send(visitors); err != nil || i == 1 && !strings.Contains(string(raw), visitors) {
+			t.Fatalf("send %d: %s %v, asked %q, kept %s", i, raw, err, rt.askedOf(visitors), w.h.state(visitors))
+		}
+		w.runs(rt.Peer, proto.StatusWorking, time.Now(), owners, visitors)
+	}
+	if got := rt.askedOf(owners); len(got) > 0 {
+		t.Errorf("the owner's conversation was asked %q", got)
+	}
+}
+
 // kill ends p.
 func (p *testProc) kill() {
 	p.procs.t.Helper()

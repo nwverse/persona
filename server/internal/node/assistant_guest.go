@@ -773,7 +773,7 @@ func (n *Node) isVisitorSession(id string) bool {
 func (n *Node) visitorIn(line []int, self int) (session string, unsure []string) {
 	at, live := n.visitorsNow()
 	if !live && !slices.ContainsFunc(line, func(pid int) bool {
-		id, _ := n.runtimes.ownerOfProcess(pid)
+		id, _ := n.sessionOfProcess(pid)
 		return n.isVisitorSession(id)
 	}) {
 		return "", nil
@@ -807,7 +807,7 @@ func (n *Node) visitorIn(line []int, self int) (session string, unsure []string)
 		}
 	}
 	for i := len(line) - 1; i >= 0; i-- { // from the outside: a runtime inside a visitor's session does not say whose a process is
-		id, runtime := n.runtimes.ownerOfProcess(line[i])
+		id, runtime := n.sessionOfProcess(line[i])
 		if in, unsure := at.Of(line[slices.Index(line, runtime)+1:]); id == "" || in != "" || len(unsure) > 0 {
 			continue
 		} else if n.isVisitorSession(id) {
@@ -862,7 +862,7 @@ func (n *Node) noteVisitorProcesses() {
 
 // startVisitorAs readies a visitor's start on h under id, which the hub gives and h is to answer with (VisitorRuntime; no
 // other start is held to it): it is kept as the visitor's, with the process it will run in, before h is asked. The func
-// takes h's answer: a session under another id is stopped, and the start refused.
+// takes h's answer: one that names another session is refused (visitorAstray).
 func (n *Node) startVisitorAs(ctx context.Context, h *runtimeConn, before map[string]bool, id, cwd, launcher string) (func(answer string, err error) error, error) {
 	if nodekit.VisitorRuntime(ctx) == "" {
 		return func(_ string, err error) error { return err }, nil
@@ -873,26 +873,56 @@ func (n *Node) startVisitorAs(ctx context.Context, h *runtimeConn, before map[st
 	} else if !n.runtimes.startsVisitor(h, id) {
 		return nil, nodekit.ErrVisitorSystem
 	}
+	st := sessionState{Launcher: launcher, Cwd: cwd, StartedAt: time.Now().UTC(), EngineRuntime: engineRuntimes[h.id()], VisitorProcess: n.runtimes.runsIn(id, "")}
 	if !known {
-		if err := n.claimVisitor(before, id, sessionState{Launcher: launcher, Cwd: cwd, StartedAt: time.Now().UTC(), EngineRuntime: engineRuntimes[h.id()]}); err != nil {
-			n.runtimes.visitorNotStarted(id)
+		if err := n.claimVisitor(before, id, st); err != nil {
+			n.runtimes.visitorsStart((*nodekit.SessionProcesses).NotStarted, id)
 			return nil, err
 		}
 	}
+	n.noteVisitorProcesses()
 	return func(answer string, err error) error {
 		if err == nil && answer != id {
-			if err = nodekit.ErrVisitorMismatch; answer != "" && !before[answer] && n.noteUnisolatedVisitorStart(before, true, &proto.Session{SessionID: answer, Cwd: cwd, Launcher: launcher}, nil, h.id()) == nil {
-				stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				_ = h.peer.Call(stop, "session.interrupt", nodekit.InterruptParams(answer, false), nil) // for a runtime that closes none
-				cancel()
-				n.closeUnattestedRuntimeSession(ctx, h, answer)
-			}
+			n.visitorAstray(ctx, h, before, id, answer, st)
+			err = nodekit.ErrVisitorMismatch
+		} else if runtimeextras.StartRefused(err) {
+			n.runtimes.visitorsStart((*nodekit.SessionProcesses).NotStarted, id) // the id stays the visitor's
 		}
-		if runtimeextras.StartRefused(err) {
-			n.runtimes.visitorNotStarted(id) // the id stays the visitor's
-		}
+		n.noteVisitorProcesses()
 		return err
 	}, nil
+}
+
+// visitorAstray takes the answer of h to visitor's start id when it names another session. What h started stays the
+// visitor's (SessionProcesses.Astray). A session nothing was known of is noted as the visitor's and stopped; one that was
+// there, or that another start may have made meanwhile, is left as it is.
+func (n *Node) visitorAstray(ctx context.Context, h *runtimeConn, before map[string]bool, id, answer string, st sessionState) {
+	theirs := answer != "" && !before[answer] && !n.runtimes.underWay.MayBe(h.id(), answer) && n.claimVisitor(n.sessionsBefore(true), answer, st) == nil
+	n.runtimes.visitorsStart(func(s *nodekit.SessionProcesses, id string) {
+		s.Astray(id, map[bool]string{false: answer}[before[answer]], theirs)
+	}, id)
+	if !theirs {
+		return
+	}
+	n.logVisitorWithoutIsolation(answer, h.id())
+	stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = h.peer.Call(stop, "session.interrupt", nodekit.InterruptParams(answer, false), nil) // for a runtime that closes none
+	if n.closeUnattestedRuntimeSession(ctx, h, answer) == nil && h.closes() {
+		n.runtimes.visitorsStart((*nodekit.SessionProcesses).Stopped, id)
+	}
+}
+
+// sessionOfProcess is runtimeRegistry.ownerOfProcess; a session that only a visitor's start was answered with, and that no
+// record tells of, stands for the visitor's (visitorAstray).
+func (n *Node) sessionOfProcess(pid int) (session string, runtime int) {
+	session, runtime = n.runtimes.ownerOfProcess(pid)
+	if asked := n.runtimes.strayOf(session); asked != "" {
+		if _, recorded := n.state.get(session); !recorded {
+			return asked, runtime
+		}
+	}
+	return session, runtime
 }
 
 // visitors are the records of the visitors' sessions.

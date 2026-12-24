@@ -2883,4 +2883,9 @@ test('the processes sessions run in are told when they change, and again to a no
   const hellos = n.hellos
   n.peer.close(new Error('drop for reconnect'))
   await until('told again', () => n.hellos > hellos && n.last('runtime.session_pids')?.pids?.late === 5001)
+  await rt.stop()
+  n.events.length = 0
+  rt.start()
+  await until('ready after a stop', () => rt.ready)
+  assert.equal(n.last('runtime.session_pids'), undefined, 'none run after a stop')
 })

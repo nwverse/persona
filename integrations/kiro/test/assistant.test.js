@@ -306,6 +306,18 @@ test('a gated shell command is refused in bypassPermissions and names the Person
   assert.equal(f.node.asked.length, 0, 'a non-gated shell command still runs in bypassPermissions')
 })
 
+test('command gates that the node did not tell at first are asked for again', async (t) => {
+  const f = await setup(t)
+  const sessionID = await startAssistant(f)
+  f.node.resolve = () => ({ allow: true })
+  await sendAndReply(f, sessionID, { text: 'permission execute mail-gate send', mode: 'bypassPermissions' }, 'once')
+  assert.equal(f.node.asked.length, 1, 'with no list the command is asked about')
+  f.node.tools.push({ name: 'mail_send', shell: ['mail-gate', '/skills/mail.sh'] })
+  await sendAndReply(f, sessionID, { text: 'permission execute mail-gate send', mode: 'bypassPermissions' }, 'deny')
+  await sendAndReply(f, sessionID, { text: 'permission execute printf allowed', mode: 'bypassPermissions' }, 'once')
+  assert.equal(f.node.asked.length, 1, 'once it is told, a gate refuses and other commands run')
+})
+
 test('any tool input carrying a command meets the gates, whatever its kind', async (t) => {
   const f = await setup(t, { tools: [{ name: 'mail_send', shell: ['mail-gate', '/skills/mail.sh'] }] })
   const sessionID = await startAssistant(f)
