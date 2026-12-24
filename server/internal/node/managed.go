@@ -136,7 +136,6 @@ func (n *Node) managedCatalog(name string) (proto.ManagedLauncher, bool) {
 	return l, ok
 }
 
-// errManagerAway: a withheld provider's secrets were never fetched and the manager cannot be asked now.
 // localLauncher says whether name is a launcher that is this computer's own CLI (proto.ManagedLauncher.Local):
 // Persona adds no environment or settings of its own to it.
 func (n *Node) localLauncher(name string) bool {
@@ -161,6 +160,7 @@ func (n *Node) readyLocalLauncher(ctx context.Context, name string) error {
 	return nil
 }
 
+// errManagerAway: a withheld provider's secrets were never fetched and the manager cannot be asked now.
 func errManagerAway(name string) error {
 	return fmt.Errorf("cannot reach the hub to fetch the settings of %s; they come when it is back "+
 		"(for launches while the hub is away, turn on “Keep a copy on each computer” in the provider's Devices)", name)

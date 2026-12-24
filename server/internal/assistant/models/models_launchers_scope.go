@@ -192,9 +192,9 @@ func (c *Component) ManagedNamed(ctx context.Context, name string) (StoredLaunch
 }
 
 // LauncherScopeErr refuses launcher name on machine when it is a Persona-managed provider out of the computer's scope,
-// a local launcher the computer's Persona is too old for, or one that skips a computer with its own service where the node said it has one (known only from what was asked
-// before: the node's own pull is the last word). nil for every other launcher, a local one on a computer it is not
-// registered for included.
+// a local launcher the computer's Persona is too old for, or one that skips a computer with its own service where the
+// node said it has one (known only from what was asked before: the node's own pull is the last word). nil for every
+// other launcher, a local one on a computer it is not registered for included.
 func (c *Component) LauncherScopeErr(ctx context.Context, machine, name string) error {
 	l, ok := c.ManagedOn(ctx, machine, name)
 	if !ok {

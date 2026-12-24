@@ -106,7 +106,8 @@ func TestLocalLauncherSaveRules(t *testing.T) {
 				`"headers":"X-A: b"`, `"auth":"bearer"`, `"proxy":"http://proxy.example.com"`, `"no_proxy":"example.com"`,
 				`"remote_base_url":"https://gw.example.com"`, `"machine_base_urls":{"server":"https://gw.example.com"}`,
 				`"via_machine":"server"`, `"preset":"example"`, `"kind":"api"`, `"agent":"codex"`, `"api":"responses"`,
-				`"args":["run"]`, `"env":"NOT A LINE"`} {
+				`"args":["run"]`, `"env":"NOT A LINE"`, `"subagent_model":"` + strings.Repeat("m", 201) + `"`,
+				`"custom_model":"` + strings.Repeat("m", 201) + `"`, `"custom_model_description":"no name for it"`} {
 				refused("POST", "/api/v1/launchers", `{`+scoped+`,`+extra+`}`, 400)
 			}
 			for _, program := range []string{"bin/tool", "./tool", "tool\\nrm", "a\\u0000b"} {

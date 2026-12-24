@@ -81,6 +81,8 @@ done
 echo '{"type":"system","subtype":"init"}'
 while IFS= read -r line; do
   case "$line" in
+    *'"request_id":"persona-models"'*)
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"persona-models","response":{"models":[{"value":"opus","displayName":"Opus"}]}}}' ;;
     *'"type":"control_request"'*)
       id=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$id" ;;
@@ -117,6 +119,7 @@ exec "$BIN/claude" "$@"
 type harness struct {
 	t       *testing.T
 	name    string
+	shell   string
 	home    string
 	fakeDir string
 	script  string // the wrapper's real file
@@ -153,6 +156,12 @@ func start(t *testing.T, name string, launchers ...proto.ManagedLauncher) *harne
 // stored sessions.
 func startWith(t *testing.T, name string, seed func(*harness) map[string]any, launchers ...proto.ManagedLauncher) *harness {
 	t.Helper()
+	return startShell(t, "/bin/bash", name, seed, launchers...)
+}
+
+// startShell is startWith on a computer whose login shell is shell (bash or zsh).
+func startShell(t *testing.T, shell, name string, seed func(*harness) map[string]any, launchers ...proto.ManagedLauncher) *harness {
+	t.Helper()
 	root, err := os.MkdirTemp("", "lc-*") // short: the node's socket lives under it
 	if err != nil {
 		t.Fatal(err)
@@ -161,7 +170,7 @@ func startWith(t *testing.T, name string, seed func(*harness) map[string]any, la
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
-	h := &harness{t: t, name: name, home: filepath.Join(root, "h"), fakeDir: filepath.Join(root, "fake"), full: map[string]proto.ManagedLauncher{}}
+	h := &harness{t: t, name: name, shell: shell, home: filepath.Join(root, "h"), fakeDir: filepath.Join(root, "fake"), full: map[string]proto.ManagedLauncher{}}
 	bin, real := filepath.Join(h.home, "bin"), filepath.Join(h.home, "real")
 	h.script = filepath.Join(real, "bin", name)
 	for _, dir := range []string{h.fakeDir, bin, filepath.Join(real, "bin")} {
@@ -181,9 +190,10 @@ func startWith(t *testing.T, name string, seed func(*harness) map[string]any, la
 		"function " + name + " { command " + name + " \"$@\"; }\n"
 	write(t, filepath.Join(h.home, ".bashrc"), rc, 0o600)
 	write(t, filepath.Join(h.home, ".bash_profile"), ". ~/.bashrc\n", 0o600)
+	write(t, filepath.Join(h.home, ".zshrc"), rc, 0o600)
 
 	t.Setenv("HOME", h.home)
-	t.Setenv("SHELL", "/bin/bash")
+	t.Setenv("SHELL", shell)
 	t.Setenv("PERSONA_HOME", filepath.Join(h.home, ".p"))
 	t.Setenv("PATH", bin+":/usr/bin:/bin")
 	t.Setenv("FAKE_DIR", h.fakeDir)
@@ -330,14 +340,18 @@ func (h *harness) chat(launcher string) string {
 	return id
 }
 
-func (h *harness) send(launcher string) (string, error) {
+func (h *harness) send(launcher string, extra ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(h.t.Context(), time.Minute)
 	defer cancel()
 	var res struct {
 		SessionID string `json:"session_id"`
 	}
-	err := h.manager.Call(ctx, "assistant.send", map[string]any{"launcher": launcher,
-		"cwd": filepath.Join(h.home, ".p", "assistant"), "text": "hello", "model_fingerprint": "local-1"}, &res)
+	params := map[string]any{"launcher": launcher, "cwd": filepath.Join(h.home, ".p", "assistant"), "text": "hello",
+		"model_fingerprint": "local-1"}
+	for i := 0; i+1 < len(extra); i += 2 {
+		params[extra[i]] = extra[i+1]
+	}
+	err := h.manager.Call(ctx, "assistant.send", params, &res)
 	return res.SessionID, err
 }
 
@@ -369,7 +383,7 @@ func (h *harness) launch(launcher string, args ...string) {
 	}
 	ctx, cancel := context.WithTimeout(h.t.Context(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/bin/bash", append([]string{"-ic", `exec "$0" launch "$@"`, exe, launcher}, args...)...)
+	cmd := exec.CommandContext(ctx, h.shell, append([]string{"-ic", `exec "$0" launch "$@"`, exe, launcher}, args...)...)
 	cmd.Stdin = strings.NewReader("")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		h.t.Fatalf("personad launch %s: %v\n%s", launcher, err, out)
@@ -640,6 +654,44 @@ func TestLocalLauncherThatMovesTheConfigDirectory(t *testing.T) {
 	}
 }
 
+// The first turn's record is looked for where this conversation was started, which a profile picked for it decides over
+// the registered directory.
+func TestLocalLauncherChecksTheChosenDirectory(t *testing.T) {
+	name := names[0]
+	l := local(name)
+	l.Env = "CLAUDE_CONFIG_DIR=~/.claude-registered"
+	h := start(t, name, l)
+	chosen := filepath.Join(h.home, ".claude-chosen")
+	id, err := h.send(name, "config_dir", chosen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := h.waitRuns(1)[0].env["CLAUDE_CONFIG_DIR"]; got != chosen {
+		t.Fatalf("CLAUDE_CONFIG_DIR = %q, want %q", got, chosen)
+	}
+	if got := h.ended(id); got != "" {
+		t.Fatalf("turn error %q", got)
+	}
+}
+
+// Nothing runs a local launcher's shell function to learn about it, its own --settings naming a model included.
+func TestLocalLauncherModelListProbesNothing(t *testing.T) {
+	name := names[0]
+	l := local(name)
+	l.Args = []string{`--settings={"model":"m-own"}`}
+	h := start(t, name, l)
+	write(t, filepath.Join(h.home, ".bashrc"), "export PATH="+filepath.Join(h.home, "bin")+":/usr/bin:/bin\n"+
+		"function "+name+" { touch \"$FAKE_DIR/probed\"; command "+name+" \"$@\"; }\n", 0o600)
+	var res proto.LauncherModels
+	h.call("launchers.models", map[string]any{"name": name, "refresh": true, "configured": true}, &res)
+	if len(res.Models) == 0 {
+		t.Fatalf("models: %+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(h.fakeDir, "probed")); err == nil {
+		t.Fatal("the shell function of the launcher's name ran")
+	}
+}
+
 // A registered program that is not there is the launcher's refusal, naming it: nothing runs.
 func TestLocalLauncherProgramMissing(t *testing.T) {
 	name := names[0]
@@ -735,6 +787,26 @@ func TestLocalLauncherCheckNamesTheModelThatAnswered(t *testing.T) {
 		h.call("launchers.check", map[string]any{"name": name, "model": model}, &res)
 		if res.OK != ok || !ok && (!strings.Contains(res.Error, "claude-opus-9-20261201") || !strings.Contains(res.Error, model)) {
 			t.Fatalf("%q: %+v", model, res)
+		}
+	}
+}
+
+// The same under zsh, a Mac's shell: its function of the name is not what runs, so nothing recurses.
+func TestLocalLauncherUnderZsh(t *testing.T) {
+	zsh, err := exec.LookPath("zsh")
+	if err != nil {
+		t.Skip("no zsh here")
+	}
+	name := names[0]
+	h := startShell(t, zsh, name, nil, local(name))
+	if got := h.ended(h.chat(name)); got != "" {
+		t.Fatalf("turn error %q", got)
+	}
+	h.launch(name, "--verbose")
+	for _, r := range h.waitRuns(2) {
+		if want := filepath.Join(h.home, "real", "bin", "claude"); r.args[0] != want || r.env["MYCC_SCRIPT"] != "first" ||
+			r.env["ANTHROPIC_AUTH_TOKEN"] != "shell-token" {
+			t.Fatalf("ran %q with script %q", r.args, r.env["MYCC_SCRIPT"])
 		}
 	}
 }

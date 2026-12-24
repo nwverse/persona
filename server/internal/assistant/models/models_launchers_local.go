@@ -127,6 +127,9 @@ func (in LauncherInput) checkLocal() error {
 	if in.Program != nil && !validProgram(strings.TrimSpace(*in.Program)) {
 		return i18n.Err("assistant-models_launchers.err_program")
 	}
+	if err := in.checkModelFields(); err != nil {
+		return err
+	}
 	if err := in.CheckProvider(); err != nil {
 		return err
 	}

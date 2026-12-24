@@ -637,7 +637,10 @@ func (n *Node) launcherOwnSettings(ctx context.Context, launcher string) string 
 	if launcher == "" || launcher == "claude" {
 		return ""
 	}
-	if _, ok := n.managedLauncher(launcher); ok {
+	if l, ok := n.managedLauncher(launcher); ok {
+		if l.Local {
+			return settingsArg(l.Args) // registered: ours would replace it unless merged (its script's is not seen)
+		}
 		return "" // personad launch sets its environment and execs claude: no settings of its own
 	}
 	launcherCache.Lock()

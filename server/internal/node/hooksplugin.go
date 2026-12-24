@@ -147,7 +147,7 @@ func (n *Node) claudeStartSettings(ctx context.Context, launcher, kind, cwd stri
 		} else {
 			settings = path
 		}
-	} else if worktreeCwd != "" && (launcher == "" || launcher == "claude" || n.localLauncher(launcher)) {
+	} else if worktreeCwd != "" && (launcher == "" || launcher == "claude") {
 		if path, err := n.plainPluginWorktreeSettings("", worktreeCwd); err != nil {
 			n.logf("Claude plugin worktree settings not written: %v", err)
 		} else {

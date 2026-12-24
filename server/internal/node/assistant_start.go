@@ -821,7 +821,7 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	local, isLocal := n.managedLauncher(launcher)
 	isLocal = isLocal && local.Local && !tui
 	if isLocal && !resume {
-		p.localFirstTurn = n.localFirstTurnOf(startCtx, local, configDir)
+		p.localFirstTurn = n.localFirstTurnOf(startCtx, launcher, configDir)
 	}
 	n.bindOwner(p)
 	liveAssistants.Store(p, struct{}{})
@@ -1025,11 +1025,11 @@ type localFirstTurn struct {
 }
 
 // localFirstTurnOf is the check for a new conversation of launcher whose process was given configDir ("" for Claude
-// Code's default); the directory the launcher is registered with wins, as `personad launch` sets it over ours.
-func (n *Node) localFirstTurnOf(ctx context.Context, l proto.ManagedLauncher, configDir string) *localFirstTurn {
-	dir := cmp.Or(providerEnv(l, "", "", true)["CLAUDE_CONFIG_DIR"], configDir, filepath.Join(n.home, ".claude"))
+// Code's default): the directory this conversation was started in, whatever the launcher is registered with.
+func (n *Node) localFirstTurnOf(ctx context.Context, launcher, configDir string) *localFirstTurn {
+	dir := cmp.Or(configDir, filepath.Join(n.home, ".claude"))
 	return &localFirstTurn{dir: dir, note: i18n.T(i18n.From(ctx), "node-assistant-start.local_config_dir",
-		i18n.Args{"launcher": l.Name, "dir": dir})}
+		i18n.Args{"launcher": launcher, "dir": dir})}
 }
 
 // awaitLocalLauncher asks a local launcher's program to initialize. One that does not answer is not Claude Code, or

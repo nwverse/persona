@@ -238,7 +238,7 @@ type assistantProc struct {
 
 	turnError     string // the latest turn failed on the model service, as Codex's app-server said it (#2571)
 	turnErrorKind string // proto.TurnErrorTransient, User or UsageLimit
-	// localFirstTurn: what a new conversation on a local launcher owes after its first turn (assistant_local_launcher.go)
+	// localFirstTurn: what a new conversation on a local launcher owes after its first turn (assistant_start.go)
 	localFirstTurn *localFirstTurn
 
 	// written: the user's messages written to Claude, in order, until its command_lifecycle says it started, cancelled

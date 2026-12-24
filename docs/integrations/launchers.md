@@ -527,7 +527,15 @@ A gateway or credential field (`base_url`, `api_key`, key references, `headers`,
 
 **Where it applies.** Only on the computers in its scope: elsewhere the name is that computer's own launcher, as if nothing were stored, so lists can carry two entries of one name (`?machine=` on `GET /api/v1/launchers/{name}` picks). A computer's node must announce `local_launchers_v1`; one that is connected and does not is refused with `node_outdated` (update Persona there), never started as a gateway launcher and never replaced by another launcher. An offline computer is asked again once it is back.
 
-**How it runs** (`node/managed.go` `Launch`, `node/assistant_start.go`): `personad launch <name>` finds the program on the start's PATH and execs it in the shell's environment plus `env`. Persona writes no gateway, key or model tiers, no managed settings file (only its hooks and worktree exclusions, as for plain claude), does not rewrite model aliases, keeps the shell's proxies, and does not use the cache proxy unless `env` names an `ANTHROPIC_BASE_URL`. Editing the script needs no new registration. A conversation started on the same name before it was registered resumes where its record is, and switching between launchers treats a local one as a shell launcher.
+**How it runs** (`node/managed.go` `Launch`, `node/assistant_start.go`): `personad launch <name>` finds the program on the start's PATH and execs it in the shell's environment plus `env`. Persona writes no gateway, key or model tiers and no managed settings file (its `--settings`, when it passes one, holds its own hooks and switches, merged with the `--settings` in `args`), does not rewrite model aliases, keeps the shell's proxies, and does not use the cache proxy unless `env` names an `ANTHROPIC_BASE_URL`. Editing the script needs no new registration. A conversation started on the same name before it was registered resumes where its record is, and switching between launchers treats a local one as a shell launcher.
+
+**A script with its own `--settings`.** Claude Code reads only the last `--settings`, and Persona cannot see the one a script passes, so Persona's replaces it, with whatever gateway or key it holds, whenever Persona passes one:
+
+- the main chat, on every start;
+- an Agent in a terminal (and herdr's resume of it) when Claude Code cannot load hooks as a plugin (too old, or its version unknown), in fast mode, for a task with a Space workspace, and for a guest or visitor;
+- “Test”, the sign-in check, the model list and background model runs on the launcher.
+
+Have such a script set environment variables instead, or register the file in `args` (`--settings=<file>`), which Persona merges with its own.
 
 **What a start checks**, since only running the program tells what it is:
 

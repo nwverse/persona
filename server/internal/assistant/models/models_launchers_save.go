@@ -200,6 +200,19 @@ var exportPrefix = lazyre.New(`^export\s+`)
 
 var envName = lazyre.New(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
+// checkModelFields are the sub-agent and custom model fields, checked for every launcher that launches Claude Code.
+func (in LauncherInput) checkModelFields() error {
+	for _, v := range []struct{ name, value string }{{"err_subagent_model_long", in.SubagentModel}, {"err_custom_model_long", in.CustomModel}} {
+		if len(strings.TrimSpace(v.value)) > 200 {
+			return i18n.Err("assistant-models_launchers." + v.name)
+		}
+	}
+	if in.CustomModelName == "" && in.CustomModelDescription != "" {
+		return i18n.Err("assistant-models_launchers.err_custom_model_name")
+	}
+	return nil
+}
+
 func (in LauncherInput) CheckProvider() error {
 	if in.Models != nil {
 		seen := map[string]bool{}
@@ -404,13 +417,8 @@ func (in LauncherInput) Check() error {
 	if in.Kind == "api" && (len(in.Args) != 0 || in.SmallModel != "" || in.SubagentModel != "" || in.CustomModel != "") {
 		return i18n.Err("assistant-models_launchers.err_api_launch_fields")
 	}
-	for _, v := range []struct{ name, value string }{{"err_subagent_model_long", in.SubagentModel}, {"err_custom_model_long", in.CustomModel}} {
-		if len(strings.TrimSpace(v.value)) > 200 {
-			return i18n.Err("assistant-models_launchers." + v.name)
-		}
-	}
-	if in.CustomModelName == "" && in.CustomModelDescription != "" {
-		return i18n.Err("assistant-models_launchers.err_custom_model_name")
+	if err := in.checkModelFields(); err != nil {
+		return err
 	}
 	if !managedLauncherName.MatchString(in.Name) || slices.Contains(ReservedLauncherNames, in.Name) {
 		return i18n.Err("assistant-models_launchers.err_name")
