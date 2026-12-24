@@ -389,6 +389,17 @@ type Entry struct {
 	Object    string `json:"object,omitempty"`    // ②: the machine, tool or runtime; ④⑤: the project
 	Pitfall   string `json:"pitfall,omitempty"`   // ②: what fails
 	Fix       string `json:"fix,omitempty"`       // ②: how it was got around
+
+	// Structured workflow process (④). All fields are optional so entries written
+	// by older versions decode unchanged. WorkflowKind and TaskType use the closed
+	// sets in workflow.go; TaskHint stays open. Steps are 2–5 ordered actions and
+	// AntiPatterns at most two skipped-step or rework warnings.
+	WorkflowKind string   `json:"workflow_kind,omitempty"`
+	TaskType     string   `json:"task_type,omitempty"`
+	TaskHint     string   `json:"task_hint,omitempty"`
+	Steps        []string `json:"steps,omitempty"`
+	AntiPatterns []string `json:"anti_patterns,omitempty"`
+	ExitCriteria string   `json:"exit_criteria,omitempty"`
 	// Default is what a capable person who does not know the user would do: required to lift to Abstract (5.3).
 	Default    string   `json:"default,omitempty"`
 	Situations []string `json:"situations,omitempty"` // Abstract: the ≥2 situation types it governs

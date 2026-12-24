@@ -644,7 +644,7 @@ func selfCheck(u *Unit, ev []obsEvidence) ([]obsEvidence, string) {
 func obsFields(o *schema.Observation) map[string]*string {
 	return map[string]*string{"text": &o.Text, "situation": &o.Situation, "choice": &o.Choice, "rejected": &o.Rejected,
 		"why": &o.Why, "exception": &o.Exception, "pitfall": &o.Pitfall, "fix": &o.Fix, "action": &o.Impact.Action,
-		"principle": &o.Principle, "hint": &o.Hint}
+		"principle": &o.Principle, "hint": &o.Hint, "task_hint": &o.TaskHint, "exit_criteria": &o.ExitCriteria}
 }
 
 func factFields(it *schema.Item) map[string]*string {
@@ -875,6 +875,16 @@ func inferObservationDomain(u *Unit, f entry.Facet, sessionCls entry.SessionClas
 func (c *Curator) checkObservation(w *verify.Window, u *Unit, k *known, tier string, o schema.Observation) observation {
 	f := entry.Facet(strings.TrimSpace(o.Facet))
 	bad := func(code string) observation { return observation{rej: code} }
+	if f == entry.Workflow {
+		if !normalizeWorkflowObservation(&o) {
+			return bad(verify.Schema)
+		}
+		applyWorkflowFallbacks(&o)
+	} else {
+		// The structure belongs to process observations only.
+		o.WorkflowKind, o.TaskType, o.TaskHint, o.ExitCriteria = "", "", "", ""
+		o.Steps, o.AntiPatterns = nil, nil
+	}
 	if o.Confidence == "" {
 		o.Confidence = "medium" // a smaller model leaves it out now and then; the schema count still says so
 	}
@@ -924,9 +934,11 @@ func (c *Curator) checkObservation(w *verify.Window, u *Unit, k *known, tier str
 		(f == entry.Persona || f == entry.Workflow || f == entry.People || f == entry.Judgement):
 		// Dispatched tasks and meta-dev sessions block supervisor hallucination and software-spec bleed.
 		return bad(obsFacetNotAllowed)
-	case isAgentOrTools && sessionCls != entry.SessionDirectHuman && (f == entry.Persona || f == entry.Workflow || f == entry.People):
-		// Coding-agent / tool-segment sessions may never write persona, workflow, or people cards;
-		// SessionDirectHuman S3 sessions are allowed and still enforce selfCheck / speaker attribution below.
+	case isAgentOrTools && sessionCls != entry.SessionDirectHuman &&
+		(f == entry.Persona || f == entry.Workflow && sessionCls != entry.SessionCodingAgent || f == entry.People):
+		// Coding-agent workflow has a narrow direct-user-demonstration exception,
+		// applied after attribution below. Persona and people cards, and workflow
+		// from every other non-direct session class, stay blocked.
 		return bad(obsFacetNotAllowed)
 	case tier == triage.TierBackground && f != entry.People && f != entry.Persona:
 		return bad(verify.TierNotAllowed)
@@ -939,6 +951,8 @@ func (c *Curator) checkObservation(w *verify.Window, u *Unit, k *known, tier str
 	if o.Commitment != nil {
 		all = append(all, o.Commitment.What)
 	}
+	all = append(all, o.Steps...)
+	all = append(all, o.AntiPatterns...)
 	if slices.ContainsFunc(all, verify.Secret) {
 		return bad(verify.SecretFound)
 	}
@@ -971,6 +985,8 @@ func (c *Curator) checkObservation(w *verify.Window, u *Unit, k *known, tier str
 		Situation: strings.TrimSpace(o.Situation), Choice: strings.TrimSpace(o.Choice), Rejected: strings.TrimSpace(o.Rejected),
 		Why: strings.TrimSpace(o.Why), Exception: strings.TrimSpace(o.Exception), Object: strings.TrimSpace(o.Object),
 		Pitfall: strings.TrimSpace(o.Pitfall), Fix: strings.TrimSpace(o.Fix), Inferred: o.Inferred, Domain: o.Domain,
+		WorkflowKind: o.WorkflowKind, TaskType: o.TaskType, TaskHint: o.TaskHint,
+		Steps: slices.Clone(o.Steps), AntiPatterns: slices.Clone(o.AntiPatterns), ExitCriteria: o.ExitCriteria,
 		Impact: entry.Impact{Moment: strings.TrimSpace(o.Impact.Moment), Action: strings.TrimSpace(o.Impact.Action), Object: strings.TrimSpace(o.Impact.Object)},
 		Origin: origin, OriginVersion: schema.DailyPrompt + "@" + schema.Ruleset,
 		Scopes: scopesOf(f, o.Scope, o.Object, k), Flags: flags}
@@ -1001,6 +1017,21 @@ func (c *Curator) checkObservation(w *verify.Window, u *Unit, k *known, tier str
 			if !directCorrection || (sessionCls == entry.SessionMetaDev && isMetaDevSoftwareSpec(o)) {
 				return bad(obsFacetNotAllowed)
 			}
+		}
+		if f == entry.Workflow {
+			if sessionCls == entry.SessionCodingAgent {
+				if !codingAgentWorkflowAllowed(w, kept, o) {
+					return bad(obsFacetNotAllowed)
+				}
+				e.Flags = appendFlag(e.Flags, entry.FlagWorkflowDirectDemo)
+			}
+			// A discussion may cite the proposal from another person or the
+			// assistant as stimulus, but the user's own modification or ruling
+			// must remain substantive primary evidence.
+			if len(ev) > len(kept) && !hasSubstantiveWorkflowRuling(w, kept, o) {
+				return bad(obsNotSelf)
+			}
+			kept = withWorkflowStimulus(kept, ev)
 		}
 		if f != entry.Persona {
 			if (f == entry.Judgement || f == entry.Workflow || f == entry.Interaction) && e.Choice == "" {
