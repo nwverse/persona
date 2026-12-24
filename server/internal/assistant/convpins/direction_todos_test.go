@@ -196,9 +196,9 @@ func TestSuperviseClaimedDirectionTasksFiltersEligibility(t *testing.T) {
 			st, ok := states[id]
 			return st.hasSup, st.closed, st.cancelled, st.hasActive, st.reporting, ok
 		},
-		func(_ context.Context, tid, dir string) error {
+		func(_ context.Context, tid, dir string) (bool, error) {
 			supervised = append(supervised, tid+"="+dir)
-			return nil
+			return true, nil
 		},
 		func(_ context.Context, tid string) {
 			watched = append(watched, tid)
@@ -208,14 +208,30 @@ func TestSuperviseClaimedDirectionTasksFiltersEligibility(t *testing.T) {
 		t.Fatalf("supervised=%v watched=%v, want [t_eligible=dir-a] and [t_eligible]", supervised, watched)
 	}
 
+	// When supervise reports attached=false (e.g. concurrent explicit transfer already created a ledger),
+	// watch must be skipped so the transferred task is left untouched.
+	supervised, watched = nil, nil
+	convpins.SuperviseClaimedDirectionTasks(
+		t.Context(), "dir-a", []string{"t_eligible"}, false,
+		func(string) (bool, bool, bool, bool, bool, bool) { return false, false, false, true, false, true },
+		func(_ context.Context, tid, dir string) (bool, error) {
+			supervised = append(supervised, tid+"="+dir)
+			return false, nil
+		},
+		func(_ context.Context, tid string) { watched = append(watched, tid) },
+	)
+	if len(supervised) != 1 || len(watched) != 0 {
+		t.Fatalf("guarded skip supervised=%v watched=%v, want 1 call and 0 watches", supervised, watched)
+	}
+
 	// Unsupported direction runtime skips all tasks.
 	supervised, watched = nil, nil
 	convpins.SuperviseClaimedDirectionTasks(
 		t.Context(), "dir-a", []string{"t_eligible"}, true,
 		func(string) (bool, bool, bool, bool, bool, bool) { return false, false, false, true, false, true },
-		func(_ context.Context, tid, dir string) error {
+		func(_ context.Context, tid, dir string) (bool, error) {
 			supervised = append(supervised, tid+"="+dir)
-			return nil
+			return true, nil
 		},
 		func(_ context.Context, tid string) { watched = append(watched, tid) },
 	)

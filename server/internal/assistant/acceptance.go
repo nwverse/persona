@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptexpiry"
 	"github.com/nwverse/persona/server/internal/assistant/acceptfeedback"
+	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -78,7 +79,7 @@ type acceptAsk struct {
 	// A decision's own (#3804, decision.go). WhyOwner: why only the owner can decide; Options: what they choose from, the
 	// recommended first, each with what it leads to; CostOfWaiting: what waiting costs. From and Stands are the hub's:
 	// where the task came from and where it stood when the decision was asked. RecheckAt: when it went back to its
-	// supervisor for having waited long; RaisedAt: when one never taken by default was last raised to the owner again;
+	// supervisor for having waited long; RaisedAt: when it came back to the owner because the supervisor let it lie;
 	// Response: the fixed answer the owner gave instead of an option (ownerResponses).
 	WhyOwner          string                 `json:"why_owner,omitempty"`
 	Options           []DecisionOption       `json:"options,omitempty"`
@@ -117,6 +118,9 @@ type acceptAsk struct {
 	// at PushedAt: a pushed one's card is due from then (retryAcceptance), and it stays the owner's for a while (WithOwner).
 	ForBriefing bool      `json:"for_briefing,omitempty"`
 	PushedAt    time.Time `json:"pushed_at,omitzero"`
+	// Unpushed: its push when it was raised did not go out, or the attention mode held it back (markUnpushed). It stays
+	// the owner's, and the sweep pushes it.
+	Unpushed bool `json:"unpushed,omitempty"`
 	// RaisedBy: while a decision is held for a briefing, the conversation that raised it when the main conversation is
 	// to hear of it once it is pushed after all: the task's leader conversation, or the background supervisor, whose
 	// tasks' ledgers name the main conversation (heldEscalates, supervise_background.go).
@@ -183,6 +187,7 @@ type acceptBook struct {
 	loaded  bool
 	asks    map[string]*acceptAsk       // by todo id
 	outside map[string]*outsideDecision // by outside decision id
+	unsent  directionwake.Said          // the pushes that did not go out, as logged
 }
 
 // loadAcceptLocked reads persisted asks once; failed reads stay unloaded so a later write cannot replace stored cards.

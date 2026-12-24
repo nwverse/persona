@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -56,7 +57,7 @@ func TestDecisionThatCanWaitIsNotPushed(t *testing.T) {
 // can_wait is ignored for a decision that is never taken by default, one whose deadline is near, and when the daily
 // briefing on is not due while the owner would still have 12 hours to answer (the answer says why:
 // testdata/prompts/tool_results/task_review.golden); without can_wait nothing changes. (With no briefing on at all it is
-// held: TestDecisionThatCanWaitIsPushedBeforeItGoesBack.)
+// held: TestUnansweredDecisionReachesTheOwner.)
 func TestDecisionThatCannotWaitIsPushedAsBefore(t *testing.T) {
 	needsLarkLayer(t)
 	on := func(s *Service) { briefingOn(s, true) }
@@ -329,55 +330,126 @@ func TestHeldDecisionIsPushedBeforeItsDefaultIsTaken(t *testing.T) {
 	}
 }
 
-// A decision that can wait is in Needs you at once and leaves it for its supervisor only after the owner was told of it
-// and had WaitNotice to answer, whatever its deadline and recommendation, with the briefing on, off or switched
-// meanwhile, with pushes the hub does not take, and with immersive mode, which holds a push back for good. It is pushed
-// once at most, and not in its first 13 hours.
-func TestDecisionThatCanWaitIsPushedBeforeItGoesBack(t *testing.T) {
-	rapid.Check(t, func(rt *rapid.T) {
-		s, f, todo, posts, _ := conclusionServiceOn(t, planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}, false)
-		on := rapid.Bool().Draw(rt, "a briefing is on")
-		briefingOn(s, on)
-		waitsForReview(t, s, f, todo.ID, "两种走法。")
-		args, days := waitingDecision(), rapid.IntRange(0, 4).Draw(rt, "days to its own deadline")
-		if grant := rapid.Bool().Draw(rt, "recommends a grant"); grant { // never taken by default
-			args["options"] = []map[string]any{{"label": "先灰度 10%", "leads_to": "x", "grants_execute": true}, {"label": "直接全量", "leads_to": "y"}}
-		} else if days > 0 {
-			args["deadline"], args["reversible"] = fmt.Sprint(24*days, "h"), true
+// ageDecision makes task id's decision by older, as if that time had passed: the sweeps read the clock themselves.
+func ageDecision(s *Service, id string, by time.Duration) {
+	s.tasks.turns.mu.Lock()
+	turn := s.tasks.turns.doc.Turns[id]
+	turn.At, turn.RecoveredEndAt = turn.At.Add(-by), time.Time{}
+	s.tasks.turns.doc.Turns[id] = turn
+	s.tasks.turns.mu.Unlock()
+	s.accept.mu.Lock()
+	defer s.accept.mu.Unlock()
+	s.todos.mu.Lock()
+	defer s.todos.mu.Unlock()
+	a, reviews := s.accept.asks[id], s.todos.todos[id].Supervision.Reviews
+	r := &reviews[len(reviews)-1]
+	for _, at := range []*time.Time{&a.AskedAt, &a.Deadline, &a.DueAt, &a.PushedAt, &a.RecheckAt, &a.RaisedAt, &r.At, &r.RecheckAt} {
+		if !at.IsZero() {
+			*at = at.Add(-by)
 		}
-		reviewTask(t, s, todo.ID, args)
-		var told time.Time
-		for h := range 24 * 5 {
-			now := askOf(s, todo.ID).AskedAt.Add(time.Duration(h) * time.Hour)
-			if rapid.IntRange(0, 9).Draw(rt, "the briefing is switched") == 0 {
-				on = !on
-				briefingOn(s, on)
-			}
-			f.mu.Lock()
-			f.failNotify = rapid.IntRange(0, 1).Draw(rt, "the hub does not take a push")
-			f.mu.Unlock()
+	}
+}
+
+// Until the owner answers it, a decision is in Needs you or a push or a briefing brought it to them, whatever its deadline
+// and recommendation, held or not, with the briefing on, off or switched, with pushes the hub does not take, and with
+// immersive mode, which holds a push back for good. It goes to its supervisor only after the owner was told of it, with
+// WaitNotice to answer one that waited; let lie there, it is back in Needs you a day later, without a default, and
+// pushed, at most once in RemindEvery until it is answered.
+func TestUnansweredDecisionReachesTheOwner(t *testing.T) {
+	const never, day, notice, remind = -1, int(directionwake.RaiseAgainAfter / time.Hour), int(directionwake.WaitNotice / time.Hour), int(directionwake.RemindEvery / time.Hour)
+	rapid.Check(t, func(rt *rapid.T) {
+		s, f, todo, _, _ := conclusionServiceOn(t, planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}, false)
+		immersive := func() bool { // and whether the hub takes the next push
 			mode := rapid.SampledFrom([]string{assistantwire.AttentionNormal, assistantwire.AttentionImmersive}).Draw(rt, "attention")
 			if err := s.attentionMode().PutMode(t.Context(), assistantwire.Attention{Mode: mode, Until: time.Now().Add(time.Hour)}); err != nil {
 				rt.Fatal(err)
 			}
-			s.sweepDecisionDeadlines(now)
-			a, pushes := askOf(s, todo.ID), deadlinePushes(f, todo.ID)
-			if pushes > 0 && told.IsZero() && mode == assistantwire.AttentionNormal {
-				told = now
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.failNotify = rapid.IntRange(0, 1).Draw(rt, "the hub does not take a push")
+			return mode == assistantwire.AttentionImmersive
+		}
+		on := rapid.Bool().Draw(rt, "a briefing is on")
+		briefingOn(s, on)
+		waitsForReview(t, s, f, todo.ID, "两种走法。")
+		args, days := rolloutDecision(), rapid.IntRange(0, 4).Draw(rt, "days to its own deadline")
+		args["can_wait"] = rapid.Bool().Draw(rt, "can wait")
+		if rapid.Bool().Draw(rt, "recommends a grant") { // never taken by default
+			args["options"] = []map[string]any{{"label": "先灰度 10%", "leads_to": "x", "grants_execute": true}, {"label": "直接全量", "leads_to": "y"}}
+		} else if days > 0 {
+			args["deadline"], args["reversible"] = fmt.Sprint(24*days, "h"), true
+		}
+		unheard := immersive()
+		reviewTask(t, s, todo.ID, args)
+		first, pushes := askOf(s, todo.ID), deadlinePushes(f, todo.ID)
+		waits, told, last, back, raised := first.ForBriefing || first.Unpushed, never, never, never, never // the hours
+		if heard := pushes == 1 && !unheard; heard == waits {
+			rt.Fatalf("held %v, unpushed %v after %d pushes, immersive mode %v", first.ForBriefing, first.Unpushed, pushes, unheard)
+		} else if heard {
+			told, last = 0, 0
+		}
+		answered := rapid.IntRange(0, 14*day).Draw(rt, "the hour the owner looks and answers")
+		for h := range 14 * day {
+			if rapid.IntRange(0, 9).Draw(rt, "the briefing is switched") == 0 {
+				on = !on
+				briefingOn(s, on)
 			}
+			if a := askOf(s, todo.ID); (a.ForBriefing || a.Unpushed || !a.RaisedAt.IsZero()) && rapid.IntRange(0, 29).Draw(rt, "a briefing brings it") == 0 {
+				facts := &briefFacts{Accept: []modapi.BriefBoardRow{{ID: todo.ID, Asked: a.AskedAt}}}
+				if rapid.Bool().Draw(rt, "on its card") {
+					s.briefAsked(facts, []string{todo.ID})
+				} else {
+					s.briefListed(facts)
+				}
+				if last = h; told == never { // it counts as the push that was due
+					told = h
+				}
+			}
+			unheard = immersive()
+			s.sweepDecisionDeadlines(time.Now())
+			a, n := askOf(s, todo.ID), deadlinePushes(f, todo.ID)
 			_, listed := s.todoAsks(context.Background())[todo.ID]
-			switch back := !a.RecheckAt.IsZero(); {
-			case !a.AcceptedAt.IsZero():
-				return // its default was taken
-			case back == listed, back && (told.IsZero() || now.Sub(told) < directionwake.WaitNotice):
-				rt.Fatalf("hour %d: back with its supervisor %v, in Needs you %v, the owner told at %v", h, back, listed, told)
-			case pushes > 1, h < 13 && (pushes > 0 || len(cardsWith(posts(), rolloutReason)) > 0):
-				rt.Fatalf("hour %d: %d pushes", h, pushes)
-			case back:
+			if a.ByDefault {
+				if raised != never || first.Deadline.IsZero() || h < max(day, 24*days) {
+					rt.Fatalf("hour %d: a default was taken, raised again at %d", h, raised)
+				}
 				return
 			}
+			if n > pushes {
+				if n != pushes+1 || unheard || first.ForBriefing && h < day-notice || raised != never && last >= raised && h-last < remind {
+					rt.Fatalf("hour %d: %d pushes more, the last at %d, raised again at %d, immersive mode %v", h, n-pushes, last, raised, unheard)
+				}
+				if pushes, last = n, h; told == never {
+					told = h
+				}
+			}
+			switch returned := !a.RecheckAt.IsZero(); {
+			case returned == listed, !listed && told == never:
+				rt.Fatalf("hour %d: with its supervisor %v, in Needs you %v, the owner told at %d", h, returned, listed, told)
+			case returned && back == never:
+				if back = h; h < day || waits && h-told < notice {
+					rt.Fatalf("hour %d: back with its supervisor, the owner told at %d", h, told)
+				}
+			case returned && (raised != never || h-back >= day):
+				rt.Fatalf("hour %d: with its supervisor since %d, raised again at %d", h, back, raised)
+			case !returned && back != never && raised == never:
+				raised = h
+			case raised != never && last < raised && h-raised > 4*day:
+				rt.Fatalf("hour %d: raised again at %d and not pushed", h, raised)
+			}
+			if h >= answered && listed {
+				if rec := answerAsk(s, todo.ID, map[string]string{"option": "直接全量"}); rec.Code != http.StatusOK {
+					rt.Fatalf("hour %d: not answerable: %d %s", h, rec.Code, rec.Body.String())
+				}
+				ageDecision(s, todo.ID, 10*24*time.Hour)
+				s.sweepDecisionDeadlines(time.Now())
+				if _, listed := s.todoAsks(context.Background())[todo.ID]; listed || deadlinePushes(f, todo.ID) != pushes {
+					rt.Fatal("still in Needs you or pushed after the answer")
+				}
+				return
+			}
+			ageDecision(s, todo.ID, time.Hour)
 		}
-		rt.Fatal("nobody answered it for five days and it never went back")
 	})
 }
 

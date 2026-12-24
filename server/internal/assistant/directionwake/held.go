@@ -1,6 +1,11 @@
 package directionwake
 
-import "time"
+import (
+	"cmp"
+	"slices"
+	"strings"
+	"time"
+)
 
 // Held-decision wait policy (#4930, decision_wait.go). These are pure rules over the facts the
 // root acceptance ledger holds; the root Service keeps the store and delivery.
@@ -18,6 +23,14 @@ const (
 	// FallbackAfter: with no facts briefing on, a held decision is told to main once after this
 	// long (#33596 B), still without a phone push.
 	FallbackAfter = 2 * time.Hour
+	// RaiseAgainAfter: a decision sent back to its supervisor for its age is the owner's again when the supervisor
+	// neither raised it anew nor ended it for this long. This and RemindEvery are defaults to tune here, nowhere else.
+	RaiseAgainAfter = 24 * time.Hour
+	// RemindEvery: a decision that is the owner's again is pushed once, then at most once in this long until answered.
+	RemindEvery = 3 * 24 * time.Hour
+	// RemindGap: two decisions that are the owner's again are not pushed closer together than this, so that however
+	// many came back at once, the phone rings for them three times a day at most.
+	RemindGap = 8 * time.Hour
 )
 
 // Why a can_wait decision is pushed all the same, in the words task_review answers with.
@@ -85,8 +98,9 @@ func Waits(deadline time.Time, reversible, neverDefaultWhy bool, briefingDue, no
 	return true, ""
 }
 
-// NoWaitReason is reason (Waits) for a decision that recommends granting execution when grants: a deadline of its own is
-// not one that cannot be undone, it only reminds. Without a deadline its why_owner is what keeps it from waiting.
+// NoWaitReason is reason (Waits) for a decision whose recommendation only the owner's press can grant (grants) and that
+// is not irreversible or visible to others besides: its own deadline does not keep it from waiting because it cannot be
+// undone, but because it only reminds. Without a deadline its why_owner is what keeps it from waiting.
 func NoWaitReason(reason string, deadline time.Time, grants bool) string {
 	if grants && !deadline.IsZero() && reason == NoWaitNeverDefault {
 		return NoWaitGrant
@@ -108,6 +122,45 @@ func WaitOver(d DecisionFacts, briefed bool, now time.Time) string {
 		return "no briefing brought it to the owner within 13 hours and nothing is taken for them"
 	case !d.deadline.IsZero() && d.dueAt.IsZero() && !now.Before(d.deadline.Add(-WaitNotice)):
 		return "no briefing brought it to the owner and its deadline is within 11 hours"
+	}
+	return ""
+}
+
+// RaiseAgain says a decision its supervisor has had back since returnedAt (zero: it was not sent back) is the owner's
+// again at now, though its facts were not confirmed: nobody else is going to bring it up. An Agent of the task that went
+// on may have settled the question: while one works it does not come back, and the day starts anew at turnEnd, the end
+// of the last turn (zero: none known). It comes back after RemindEvery in any case, so that an Agent that never rests
+// does not keep the question from the owner.
+func RaiseAgain(returnedAt, turnEnd time.Time, working bool, now time.Time) bool {
+	switch waited := now.Sub(returnedAt); {
+	case returnedAt.IsZero() || waited < RaiseAgainAfter:
+		return false
+	case waited >= RemindEvery:
+		return true
+	}
+	return !working && now.Sub(turnEnd) >= RaiseAgainAfter
+}
+
+// PushOrder sorts the decisions ids for their pushes: the one least recently pushed (putAt; zero: never) first, so that
+// with RemindGap between two of them each gets its turn.
+func PushOrder(ids []string, putAt func(id string) time.Time) {
+	slices.SortFunc(ids, func(a, b string) int { return cmp.Or(putAt(a).Compare(putAt(b)), strings.Compare(a, b)) })
+}
+
+// PutOff says the owner put the decision's task off until a time after now (nil: they did not): a decision neither
+// comes back nor is pushed again meanwhile.
+func PutOff(until *time.Time, now time.Time) bool { return until != nil && until.After(now) }
+
+// RemindDue says why a decision that is the owner's again since raisedAt (zero: it is not) is pushed at now ("": it is
+// not due). putAt is its last push that went out, last the last one of any such decision.
+func RemindDue(raisedAt, putAt, last, now time.Time) string {
+	switch {
+	case raisedAt.IsZero() || !last.IsZero() && now.Sub(last) < RemindGap:
+		return ""
+	case putAt.Before(raisedAt):
+		return "its supervisor had it back for a day and did not raise it again"
+	case now.Sub(putAt) >= RemindEvery:
+		return "the owner has not answered it for 3 days"
 	}
 	return ""
 }

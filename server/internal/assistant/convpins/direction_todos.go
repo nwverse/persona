@@ -248,14 +248,15 @@ func PriorEndedAt(before, next []string, endedAt func(string) (time.Time, bool))
 
 // SuperviseClaimedDirectionTasks attaches direction supervision to claimed open unsupervised Agent tasks and
 // triggers turn-end recovery for each newly supervised task. Plain checklist to-dos without active linked Agents
-// and active reporting-conversation tasks are left untouched.
+// and active reporting-conversation tasks are left untouched. When supervise reports attached=false (for example
+// because a concurrent explicit transfer already attached a ledger), watch is skipped.
 func SuperviseClaimedDirectionTasks(
 	ctx context.Context,
 	dirID string,
 	claimed []string,
 	runtimeUnsupported bool,
 	inspect func(id string) (hasSupervision, closed, cancelled, hasActiveAgent, reporting, ok bool),
-	supervise func(context.Context, string, string) error,
+	supervise func(context.Context, string, string) (bool, error),
 	watch func(context.Context, string),
 ) {
 	if dirID == "" || runtimeUnsupported || len(claimed) == 0 {
@@ -266,7 +267,7 @@ func SuperviseClaimedDirectionTasks(
 		if !ok || hasSup || closed || cancelled || !hasActive || reporting {
 			continue
 		}
-		if err := supervise(ctx, tid, dirID); err != nil {
+		if attached, err := supervise(ctx, tid, dirID); err != nil || !attached {
 			continue
 		}
 		watch(ctx, tid)

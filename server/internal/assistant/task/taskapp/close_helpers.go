@@ -3,6 +3,7 @@ package taskapp
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -156,20 +157,22 @@ const (
 //
 // Rules:
 //   - Cancelled tasks, tasks without an origin, or tasks with no active linked agent are never touched.
+//   - When ledgerReadable is false (a transient turn-ledger read error), no-entry recovery is skipped so an
+//     already judged or settled task cannot have its ownership changed on a failed read; the next sweep retries.
 //   - Reporting-conversation tasks keep no supervision ledger; they recover when a turn is unsettled on the
-//     ledger OR when every active linked agent is cleanly stopped with no ledger entry (e.g. a restart missed
-//     the turn-end edge).
+//     ledger OR when ledgerReadable is true, no ledger entry exists, and every active linked agent is cleanly
+//     stopped (e.g. a restart missed the turn-end edge).
 //   - Non-reporting tasks with a configured fallback supervisor (the task's direction when it is a current
 //     leader, else main) attach that supervisor and watch their turn when:
 //     (a) the turn ledger has an unjudged done turn, OR
-//     (b) there is no ledger entry yet (or no settled judgment) and every active linked agent is cleanly stopped.
+//     (b) ledgerReadable is true, no ledger entry exists yet, and every active linked agent is cleanly stopped.
 func ClassifyUnsupervisedRecovery(
 	origin, directionID string,
 	cancelled, reporting, directionIsLeader, directionRuntimeUnsupported bool,
 	mainID string,
 	activeAgentCount int,
 	listedAgents []proto.Session,
-	hasLedger, ledgerDone, ledgerJudged, ledgerSettled bool,
+	ledgerReadable, hasLedger, ledgerDone, ledgerJudged, ledgerSettled bool,
 ) (mode int, supervisor string) {
 	if cancelled || origin == "" || activeAgentCount == 0 {
 		return UnsupervisedRecoveryNone, ""
@@ -183,8 +186,12 @@ func ClassifyUnsupervisedRecovery(
 			}
 		}
 	}
+	if !ledgerReadable {
+		return UnsupervisedRecoveryNone, ""
+	}
+	noLedgerEntry := !hasLedger
 	if reporting {
-		if (hasLedger && ledgerDone && !ledgerSettled) || (!hasLedger && allCleanlyStopped) {
+		if (hasLedger && ledgerDone && !ledgerSettled) || (noLedgerEntry && allCleanlyStopped) {
 			return UnsupervisedRecoveryReporting, ""
 		}
 		return UnsupervisedRecoveryNone, ""
@@ -200,7 +207,7 @@ func ClassifyUnsupervisedRecovery(
 	if hasLedger && ledgerDone && !ledgerJudged {
 		return UnsupervisedRecoveryAttachSupervisor, supervisor
 	}
-	if !hasLedger && allCleanlyStopped {
+	if noLedgerEntry && allCleanlyStopped {
 		return UnsupervisedRecoveryAttachSupervisor, supervisor
 	}
 	return UnsupervisedRecoveryNone, ""
@@ -302,8 +309,29 @@ func DropQueuedMatching[T any](queues map[string][]T, draining map[string]bool, 
 	return changed
 }
 
+// CountActiveItems returns the number of elements in items for which active returns true.
+func CountActiveItems[T any](items []T, active func(T) bool) int {
+	n := 0
+	for _, item := range items {
+		if active(item) {
+			n++
+		}
+	}
+	return n
+}
+
+// MarshalOptionalJSON marshals ptr when non-nil; returns nil otherwise.
+func MarshalOptionalJSON[T any](ptr *T) json.RawMessage {
+	if ptr == nil {
+		return nil
+	}
+	raw, _ := json.Marshal(ptr)
+	return raw
+}
+
 // RecoverUnsupervisedTask orchestrates superviseWatch recovery for an open unsupervised task, delegating
-// classification to ClassifyUnsupervisedRecovery.
+// classification to ClassifyUnsupervisedRecovery. When ledgerReadable is false, no-entry recovery is skipped
+// without even fetching machine agent inventories.
 func RecoverUnsupervisedTask(
 	ctx context.Context,
 	origin, directionID string,
@@ -311,17 +339,20 @@ func RecoverUnsupervisedTask(
 	mainID string,
 	activeAgentCount int,
 	fetchAgents func() []proto.Session,
-	hasLedger, ledgerDone, ledgerJudged, ledgerSettled bool,
+	ledgerReadable, hasLedger, ledgerDone, ledgerJudged, ledgerSettled bool,
 	watchOnly func([]proto.Session),
 	attachAndWatch func(string, []proto.Session),
 ) {
+	if !ledgerReadable {
+		return
+	}
 	var agents []proto.Session
 	if activeAgentCount > 0 {
 		agents = fetchAgents()
 	}
 	mode, sup := ClassifyUnsupervisedRecovery(origin, directionID, cancelled, reporting,
 		directionIsLeader, directionRuntimeUnsupported, mainID, activeAgentCount, agents,
-		hasLedger, ledgerDone, ledgerJudged, ledgerSettled)
+		ledgerReadable, hasLedger, ledgerDone, ledgerJudged, ledgerSettled)
 	switch mode {
 	case UnsupervisedRecoveryReporting:
 		watchOnly(agents)

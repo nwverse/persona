@@ -1827,21 +1827,16 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 		t = s.reconcileContinuationPark(ctx, t) // heal post-park replacement binds an older build left stuck
 		if t.Supervision == nil && t.DoneAt == nil {
 			_, rep := s.reporterOf(ctx, t.Origin)
-			e, hasTurn := s.turnOf(ctx, t.ID)
+			e, hasTurn, readable := s.turnLookup(ctx, t.ID)
 			cfg, dirLeader := s.settings(ctx), s.isLeader(ctx, t.DirectionID)
-			activeCount := 0
-			for _, a := range t.Agents {
-				if a.active() {
-					activeCount++
-				}
-			}
 			taskapp.RecoverUnsupervisedTask(ctx, t.Origin, t.DirectionID, t.Cancelled(), rep, dirLeader,
 				dirLeader && s.runtimeWithoutSupervisionPolicy(ctx, s.directionMachine(ctx, cfg, t.DirectionID), t.DirectionID),
-				cfg.Main, activeCount, func() []proto.Session { return s.taskAgentsIn(ctx, t, lists) },
-				hasTurn, hasTurn && e.State == turnDone, hasTurn && e.Judged != nil, hasTurn && e.settled(),
+				cfg.Main, taskapp.CountActiveItems(t.Agents, func(a TodoAgent) bool { return a.active() }),
+				func() []proto.Session { return s.taskAgentsIn(ctx, t, lists) },
+				readable, hasTurn, hasTurn && e.State == turnDone, hasTurn && e.Judged != nil, hasTurn && e.settled(),
 				func(agents []proto.Session) { s.watchTurn(ctx, t, agents) },
 				func(sup string, agents []proto.Session) {
-					if err := s.superviseTodo(ctx, t.ID, sup, nil, 0); err == nil {
+					if attached, err := s.superviseTodoGuarded(ctx, t.ID, sup, nil, 0, true); err == nil && attached {
 						if cur, ok := s.todoNow(t.ID); ok && cur.DoneAt == nil {
 							s.watchTurn(ctx, cur, agents)
 						}

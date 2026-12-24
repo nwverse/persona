@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Stale decisions and their origins (#3804, acceptance AC1 and AC2). All names, ids and texts are placeholders.
@@ -226,7 +228,7 @@ func TestDecisionRefreshRecheckCannotTakeDefault(t *testing.T) {
 	}
 }
 
-// The grace after a recheck is not permission to re-push the facts being checked. A genuinely fresh needs_user review
+// The day after a recheck is not permission to re-push the facts being checked. A genuinely fresh needs_user review
 // replaces that round and becomes answerable, while the old recheck signal stays one-shot across manager restarts.
 func TestDecisionRefreshGraceDoesNotPushAndFreshReviewAnswers(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
@@ -243,6 +245,26 @@ func TestDecisionRefreshGraceDoesNotPushAndFreshReviewAnswers(t *testing.T) {
 	}
 	if a := askOf(s, todo.ID); a == nil || !a.RaisedAt.IsZero() {
 		t.Errorf("the unrefreshed round was raised to the owner: %+v", a)
+	}
+	// Nothing for a day: the owner has it back as it was, and it is pushed once; neither while they put the task off.
+	putOff := func(until *time.Time) {
+		if _, err := s.setTodoSomeday(t.Context(), todo.ID, until); err != nil {
+			t.Fatal(err)
+		}
+	}
+	due, reminded := recheckedAt.Add(directionwake.RaiseAgainAfter), recheckedAt.Add(directionwake.RaiseAgainAfter+directionwake.RemindEvery+time.Hour)
+	later := reminded.Add(time.Minute)
+	putOff(&later)
+	s.sweepDecisionDeadlines(due)
+	requireRefreshNotOwnerFacing(t, s, todo.ID)
+	putOff(nil)
+	s.sweepDecisionDeadlines(due)
+	requireRefreshOwnerFacing(t, s, todo.ID)
+	putOff(&later)
+	s.sweepDecisionDeadlines(reminded)
+	putOff(nil)
+	if got := len(decidePushes(t, f)); got != pushes+1 || slices.Contains(pendingKinds(s, todo.ID), sigRecheck) {
+		t.Errorf("%d pushes, want %d, and no second recheck: %v", got, pushes+1, pendingKinds(s, todo.ID))
 	}
 
 	again := dropTableDecision()
@@ -261,6 +283,65 @@ func TestDecisionRefreshGraceDoesNotPushAndFreshReviewAnswers(t *testing.T) {
 	}
 	if rec := answerAsk(s, todo.ID, map[string]string{"option": "删掉旧表"}); rec.Code != http.StatusOK {
 		t.Fatalf("the fresh round is not answerable: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// An Agent that went on after the hand-back may have settled the question: the decision does not come back while it works
+// nor for a day after its turn ended.
+func TestDecisionRefreshWaitsForTheAgentsTurn(t *testing.T) {
+	s, f, todo := newSupervisedService(t)
+	recheckPendingDecision(t, s, f, todo, dropTableDecision())
+	ageDecision(s, todo.ID, 2*decisionRecheckAfter+time.Hour) // it went back a day ago
+	back := func(when string, want bool) {
+		t.Helper()
+		s.sweepDecisionDeadlines(time.Now())
+		if got := askOf(s, todo.ID).RecheckAt.IsZero(); got != want {
+			t.Fatalf("%s: back with the owner %v, want %v", when, got, want)
+		}
+	}
+	agentTurn(s, f, proto.StatusWorking, "", 0)
+	back("while its Agent works", false)
+	agentTurn(s, f, proto.StatusDone, "The export is ready.", 0)
+	waitFor(t, "the turn's end", func() bool { e, _ := s.turnOf(t.Context(), todo.ID); return time.Since(e.At) < time.Hour })
+	back("as its turn ended", false)
+	ageDecision(s, todo.ID, decisionRecheckAfter)
+	back("a day after its turn", true)
+}
+
+// A connected computer that has not said yet what runs on it, as after a restart, may have the Agent at work; one that is
+// off has not.
+func TestDecisionRefreshWaitsForTheSessionList(t *testing.T) {
+	s, _, d := boxInventory()
+	now, task := time.Now(), Todo{ID: "todo_1", Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}}
+	for _, c := range []struct {
+		name                 string
+		unlisted, away, want bool
+	}{{"listed", false, false, true}, {"not listed yet", true, false, false}, {"off", true, true, true}} {
+		d.mu.Lock()
+		d.machines["box"].unlisted, d.machines["box"].away = c.unlisted, c.away
+		d.mu.Unlock()
+		if got := s.raiseAgain(t.Context(), task, now.Add(-directionwake.RaiseAgainAfter), now); got != c.want {
+			t.Errorf("%s: comes back %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// Let lie by its supervisor, a round is the owner's again in the stored state too, and takes their answer.
+func TestDecisionRefreshLetLieIsAnsweredOnPostgres(t *testing.T) {
+	s, f, todo := newSupervisedServiceOn(t, todoTestDB(t))
+	args := rolloutDecision()
+	args["deadline"], args["reversible"] = "48h", true
+	_, recheckedAt := recheckPendingDecision(t, s, f, todo, args)
+	s.sweepDecisionDeadlines(recheckedAt.Add(directionwake.RaiseAgainAfter))
+	requireRefreshOwnerFacing(t, s, todo.ID)
+	if card := s.acceptCard(t.Context(), todoNow(s, todo.ID), *askOf(s, todo.ID), false).JSON(); !strings.Contains(card, "不会默认执行") {
+		t.Errorf("its card still promises a default: %s", card)
+	}
+	if rec := answerAsk(s, todo.ID, map[string]string{"option": "直接全量"}); rec.Code != http.StatusOK {
+		t.Fatalf("not answerable: %d %s", rec.Code, rec.Body.String())
+	}
+	if state := todoNow(s, todo.ID).Supervision.State; state == reviewNeedsUser {
+		t.Fatal("still waits for the owner after the answer")
 	}
 }
 

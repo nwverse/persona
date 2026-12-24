@@ -235,7 +235,8 @@ nonisolated struct ConversationNotesEntry: Identifiable, Hashable, Sendable {
 
 nonisolated enum ConversationNotesLogic {
     /// Whether an assistant conversation may edit standing notes and knowledge-base project binding:
-    /// any active, non-deleted, non-archived, non-main, non-background-supervisor, non-built-in conversation.
+    /// any active, non-deleted, non-archived, non-main, non-background-supervisor, non-built-in conversation,
+    /// plus active non-health space supervisors (`isSpaceSupervisor == true`).
     static func isEligible(
         sessionID: String,
         assistant: Bool,
@@ -243,18 +244,29 @@ nonisolated enum ConversationNotesLogic {
         archived: Bool = false,
         space: String? = nil,
         origin: String? = nil,
+        isSpaceSupervisor: Bool = false,
         mainID: String?,
         backgroundSupervisor: String?
     ) -> Bool {
         let trimmed = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard assistant, !deleted, !archived, !trimmed.isEmpty,
               trimmed != mainID, trimmed != backgroundSupervisor else { return false }
-        if let space, !space.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
+        if let space {
+            let cleanSpace = space.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanSpace.isEmpty {
+                guard isSpaceSupervisor, cleanSpace != Session.healthSpace else { return false }
+            }
+        }
         if let origin, ["aside", "inbox", "reporter", "task"].contains(origin) { return false }
         return true
     }
 
-    static func isEligible(_ row: Session, mainID: String?, backgroundSupervisor: String?) -> Bool {
+    static func isEligible(
+        _ row: Session,
+        mainID: String?,
+        backgroundSupervisor: String?,
+        isSpaceSupervisor: Bool = false
+    ) -> Bool {
         isEligible(
             sessionID: row.sessionID,
             assistant: row.assistant,
@@ -262,6 +274,7 @@ nonisolated enum ConversationNotesLogic {
             archived: row.archived == true,
             space: row.assistantSpace,
             origin: row.origin,
+            isSpaceSupervisor: isSpaceSupervisor,
             mainID: mainID,
             backgroundSupervisor: backgroundSupervisor
         )

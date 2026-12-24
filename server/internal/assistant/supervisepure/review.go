@@ -166,7 +166,7 @@ func NeedsUserReviewReply(
 	switch {
 	case deadlineStr == "":
 		pushed = " It is never taken by default (" + whyOwner + "): if the user has not answered after a day, the hub hands it back " +
-			"to you to confirm its facts still hold, and it leaves their Needs you until you raise it again."
+			"to you to confirm its facts still hold, and it leaves their Needs you until you raise it again. If you leave it for a day, it comes back to them as it is."
 	case reversible:
 		pushed = fmt.Sprintf(" If the user has not answered by %s, the hub takes the recommendation by default (it goes to the agent and is "+
 			"recorded on the to-do as taken at the deadline). Their answer on the card, the push or the to-do ends that; if they answer you "+
