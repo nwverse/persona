@@ -37,6 +37,30 @@ func TestProvenStoppedRow(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "archived unknown session with no active evidence",
+			row: proto.Session{
+				SessionID: "arch2", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true,
+			},
+			want: true,
+		},
+		{
+			name: "archived unknown session with queued input",
+			row: proto.Session{
+				SessionID: "arch3", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, QueuedRelayed: 1,
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session awaiting a reply",
+			row: proto.Session{
+				SessionID: "arch4", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, AwaitsReply: true,
+			},
+			want: false,
+		},
+		{
 			name: "node stopped terminal agent",
 			row: proto.Session{
 				SessionID: "stop1", Status: proto.StatusOffline, State: proto.StateOffline,

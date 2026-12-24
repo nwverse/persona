@@ -154,6 +154,14 @@ func ReviewResumedNoNewWork(
 		at  time.Time
 	}
 	connections, lists, observed, matched, now := ParkConnections{}, map[string][]proto.Session{}, map[[2]string]obsRow{}, make([]proto.Session, 0, count), time.Now()
+	matchedAt := make([]time.Time, 0, count)
+	var latestLinkedAt time.Time
+	for i := range count {
+		_, _, linkedAt := link(i)
+		if linkedAt.After(latestLinkedAt) {
+			latestLinkedAt = linkedAt
+		}
+	}
 	for i := range count {
 		m, id, linkedAt := link(i)
 		if m == "" || id == "" || linkedAt.After(resumedAt) || !fresh(m) || queued(id) > 0 {
@@ -179,6 +187,7 @@ func ReviewResumedNoNewWork(
 				c.MachineID = m
 			}
 			found, matched = true, append(matched, c)
+			matchedAt = append(matchedAt, linkedAt)
 			obs := obsRow{rev: c.Rev, at: c.UpdatedAt}
 			observed[[2]string{m, id}], observed[[2]string{m, c.SessionID}] = obs, obs
 		}
@@ -186,8 +195,15 @@ func ReviewResumedNoNewWork(
 			return nil
 		}
 	}
-	for _, c := range matched {
-		if !settledIn(matched, c) || !noNewWork(c) {
+	for i, c := range matched {
+		if !settledIn(matched, c) {
+			return nil
+		}
+		// A closed archived predecessor is history, not another worker whose round has to be read again.
+		// The current link still proves its own round, and every row is rechecked for new activity below.
+		historicalArchive := count > 1 && matchedAt[i].Before(latestLinkedAt) &&
+			c.Archived && c.Status == proto.StatusUnknown && ProvenStoppedRow(c)
+		if !historicalArchive && !noNewWork(c) {
 			return nil
 		}
 	}

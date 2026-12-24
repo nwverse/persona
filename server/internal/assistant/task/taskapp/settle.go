@@ -220,10 +220,13 @@ func IsLateNativeAbortAfterTurnEnd(items []proto.Item) bool {
 
 // ProvenStoppedRow reports whether c carries positive node/runtime evidence that the session is
 // stopped, history-only, or archived and not running, waiting, or stopped for a recoverable cause.
-// Bare offline, unknown, working, blocked, pane-attached, compacting, queued, or background-active
-// rows return false. Callers still verify that its last transcript turn closed cleanly.
+// An archived row may report unknown after its terminal is gone; the archive mark supplies the missing
+// stopped evidence only when no active or recoverable-work signal remains. Bare offline, unarchived
+// unknown, working, blocked, pane-attached, compacting, queued, or background-active rows return false.
+// Callers still verify that its last transcript turn closed cleanly where automatic settlement needs it.
 func ProvenStoppedRow(c proto.Session) bool {
-	if c.Status != proto.StatusOffline || SessionSettleVeto(c, time.Time{}) || SessionPendingWorkVeto(c) ||
+	if (c.Status != proto.StatusOffline && !(c.Archived && c.Status == proto.StatusUnknown)) ||
+		SessionSettleVeto(c, time.Time{}) || SessionPendingWorkVeto(c) ||
 		c.TurnErrorResumes || (c.Capabilities != nil && RecoverableStopCause(c.Capabilities.StopCause)) ||
 		c.AwaitsReply || c.Loop != nil || c.PaneID != "" ||
 		c.BackgroundWorking || c.BackgroundWaiting || todoruntime.BackgroundRunning(c) {
@@ -623,9 +626,13 @@ func AllStoppedBackground(c proto.Session, now time.Time) (latest time.Time, wai
 }
 
 // AgentSettled checks the turn and any remaining background work. Only a
-// verified wait can waive the background check independently of a report.
+// verified wait can waive the background check independently of a report. An
+// archived unknown row with no active or recoverable-work evidence is settled
+// too: its missing runtime status must not hold the task forever.
 func AgentSettled(c proto.Session, reportedDone bool, reportAt time.Time, waiting bool) bool {
-	if SessionSettleVeto(c, time.Now()) || SessionPendingWorkVeto(c) || c.Status != proto.StatusDone && c.Status != proto.StatusIdle {
+	archivedUnknown := c.Archived && c.Status == proto.StatusUnknown && ProvenStoppedRow(c)
+	if SessionSettleVeto(c, time.Now()) || SessionPendingWorkVeto(c) ||
+		c.Status != proto.StatusDone && c.Status != proto.StatusIdle && !archivedUnknown {
 		return false
 	}
 	if (c.State == proto.StateWorking || todoruntime.BackgroundRunning(c)) &&
@@ -693,6 +700,7 @@ func SupersededAgents(
 		key := [2]string{machine, session}
 		c, ok := listed[key]
 		if !ok || c.Status == proto.StatusOffline || c.State == proto.StateOffline ||
+			c.Archived && ProvenStoppedRow(c) ||
 			StaleUnknownSession(c) && !c.UpdatedAt.After(latest) {
 			if gone == nil {
 				gone = map[[2]string]bool{}

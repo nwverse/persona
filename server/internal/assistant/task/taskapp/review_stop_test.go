@@ -21,7 +21,8 @@ func TestStoppedForReview(t *testing.T) {
 		{"archived", archived, true},
 		{"read-only terminal exit", proto.Session{Status: proto.StatusOffline, Capabilities: &proto.SessionCapabilities{Read: true, StopCause: proto.StopExit}}, true},
 		{"network loss", proto.Session{Status: proto.StatusOffline}, false},
-		{"unknown runtime", proto.Session{Status: proto.StatusUnknown, Archived: true}, false},
+		{"unknown archived runtime", proto.Session{Status: proto.StatusUnknown, Archived: true}, true},
+		{"unknown unarchived runtime", proto.Session{Status: proto.StatusUnknown}, false},
 		{"interactive idle", proto.Session{Status: proto.StatusIdle, Archived: true}, false},
 		{"working", proto.Session{Status: proto.StatusWorking, Archived: true}, false},
 		{"conflicting state", proto.Session{Status: proto.StatusOffline, Archived: true, State: proto.StateWorking}, false},
@@ -258,5 +259,90 @@ func TestReviewResumedNoNewWork(t *testing.T) {
 	cancel()
 	if mk(false, false, t0) != nil {
 		t.Fatal("cancelled context must refuse")
+	}
+}
+
+func TestReviewResumedNoNewWorkSkipsAnArchivedPredecessorOnly(t *testing.T) {
+	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	resumed := t0.Add(20 * time.Minute)
+	oldAt, newAt := t0.Add(time.Minute), t0.Add(2*time.Minute)
+	newRow := proto.Session{
+		MachineID: "box", SessionID: "current", Title: "Current worker",
+		Status: proto.StatusDone, State: proto.StateIdle, UpdatedAt: t0,
+	}
+	for _, tc := range []struct {
+		name      string
+		oldRow    proto.Session
+		oldLinkAt time.Time
+		wantProof bool
+	}{
+		{
+			name: "archived unknown predecessor need not be read again",
+			oldRow: proto.Session{
+				MachineID: "box", SessionID: "old", Title: "Previous worker",
+				Status: proto.StatusUnknown, State: proto.StateUnknown, Archived: true, UpdatedAt: t0,
+			},
+			oldLinkAt: oldAt,
+			wantProof: true,
+		},
+		{
+			name: "unarchived unknown predecessor still blocks",
+			oldRow: proto.Session{
+				MachineID: "box", SessionID: "old", Title: "Previous worker",
+				Status: proto.StatusUnknown, State: proto.StateUnknown, UpdatedAt: t0,
+			},
+			oldLinkAt: oldAt,
+		},
+		{
+			name: "same-time archived link is not assumed historical",
+			oldRow: proto.Session{
+				MachineID: "box", SessionID: "old", Title: "Previous worker",
+				Status: proto.StatusUnknown, State: proto.StateUnknown, Archived: true, UpdatedAt: t0,
+			},
+			oldLinkAt: newAt,
+		},
+		{
+			name: "archived predecessor with a pending question still blocks",
+			oldRow: proto.Session{
+				MachineID: "box", SessionID: "old", Title: "Previous worker",
+				Status: proto.StatusUnknown, State: proto.StateUnknown, Archived: true,
+				PendingInteractions: 1, UpdatedAt: t0,
+			},
+			oldLinkAt: oldAt,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := []proto.Session{tc.oldRow, newRow}
+			linkAt := []time.Time{tc.oldLinkAt, newAt}
+			proof := ReviewResumedNoNewWork(t.Context(), 2, resumed, false, func() bool { return false },
+				func(i int) (string, string, time.Time) {
+					return "box", []string{"old", "current"}[i], linkAt[i]
+				},
+				func(context.Context, string) ([]proto.Session, map[string]bool, bool, error) {
+					return rows, nil, true, nil
+				},
+				func(_, sid string) (proto.Session, bool, error) {
+					for _, c := range rows {
+						if c.SessionID == sid {
+							return c, true, nil
+						}
+					}
+					return proto.Session{}, false, nil
+				},
+				func(string) bool { return true },
+				func(string) (uint64, time.Time) { return 1, time.Time{} },
+				func(string) int { return 0 },
+				func(proto.Session) bool { return false },
+				func(proto.Session) bool { return false },
+				func([]proto.Session, proto.Session) bool { return true },
+				func(c proto.Session) bool { return c.SessionID == "current" },
+			)
+			if tc.wantProof && (proof == nil || !proof()) {
+				t.Fatal("archived predecessor held review despite the settled current link")
+			}
+			if !tc.wantProof && proof != nil {
+				t.Fatal("unsafe predecessor was skipped")
+			}
+		})
 	}
 }
