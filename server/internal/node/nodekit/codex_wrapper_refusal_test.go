@@ -24,7 +24,7 @@ func writeWrapper(t *testing.T, path, body string) string {
 }
 
 func refusalOfWrapper(path, home string) (reason, where string) {
-	return CodexWrapperRefusal(path, home, 64<<10, codexdiscovery.IsCLIExecutable)
+	return CodexWrapperRefusal(path, home, filepath.Join(home, "path", "codex"), 64<<10, codexdiscovery.IsCLIExecutable)
 }
 
 // The wrappers people get from a package manager, as the managers wrote them, and small hand-written ones.
@@ -93,6 +93,7 @@ asdf_cmd() {
 asdf_cmd "$@"
 `)
 	native := writeWrapper(t, filepath.Join(home, "codex-wrapped"), "\x7fELF")
+	writeWrapper(t, filepath.Join(home, "path", "codex"), "#!/bin/sh\n. ~/.env\nexec codex \"$@\"\n") // the one on PATH
 	for name, body := range map[string]string{
 		"asdf shim":          "#!/usr/bin/env bash\n# asdf-plugin: codex 1.0.0\nexec " + asdf + " exec \"codex\" \"$@\" # asdf_allow: ' asdf '\n",
 		"asdf 0.11 shim":     "#!/usr/bin/env bash\nexec " + oldAsdf + " exec \"codex\" \"$@\"\n",
@@ -106,6 +107,10 @@ asdf_cmd "$@"
 		"key from a command": "#!/bin/sh\nexport OPENAI_API_KEY=\"$(cat ~/.key)\"\nexec /opt/native/codex \"$@\"\n",
 		"project directory":  "#!/bin/sh\n. ~/.env\ncd \"$PROJECT\" || exit $?\nexec /opt/native/codex \"$@\"\n",
 		"renamed binary":     "#!/bin/sh\nexec " + native + " \"$@\"\n",
+		"helper twice":       "#!/bin/sh\nif [ -t 1 ]; then\n  exec " + asdf + " exec codex --search \"$@\"\nelse\n  exec " + asdf + " exec codex \"$@\"\nfi\n",
+		"option with =":      "#!/bin/sh\n. ~/.env\nexec /opt/native/codex --model=\"$CODEX_MODEL\" \"$@\"\n",
+		"env for the call":   "#!/bin/sh\n. ~/.env\nexec env OPENAI_API_KEY=\"$KEY\" /opt/native/codex \"$@\"\n",
+		"own name":           "#!/bin/bash\n. ~/.env\nexec -a \"$0\" /opt/native/codex \"$@\"\n",
 		"option value":       "#!/bin/sh\n. ~/.env\nexec /opt/native/codex --model \"$CODEX_MODEL\" -c \"model_provider=$P\" \"$@\"\n",
 		"known arguments":    "#!/bin/sh\n. ~/.env\nS=--search\nexec /opt/native/codex $S --model o3 \"$@\"\n",
 		"remote in comment":  "#!/bin/sh\n# never pass --remote here\n. ~/.env\nexec /opt/native/codex \"$@\"\n",
@@ -138,6 +143,7 @@ func TestCodexWrapperRefusalNamesReasonAndPlace(t *testing.T) {
 		}
 		return first, fifth
 	}
+	pathCodex := writeWrapper(t, filepath.Join(home, "path", "codex"), "#!/bin/sh\nexec /opt/native/codex --remote ws://example.invalid \"$@\"\n")
 	envChain, envChainEnd := chain("env-chain", ". /dev/null\n")
 	plainChain, plainChainEnd := chain("plain-chain", "")
 	pnpm, err := os.ReadFile(filepath.Join("testdata", "codex_wrappers", "pnpm-12.sh"))
@@ -158,6 +164,9 @@ func TestCodexWrapperRefusalNamesReasonAndPlace(t *testing.T) {
 		{"through a function", "#!/usr/bin/env bash\nrun() { exec /opt/native/codex \"$@\"; }\nA=\"--rem\"; B=\"ote\"\nrun \"$A$B\" ws://example.invalid \"$@\"\n", remote, ":4"},
 		{"alias", "#!/usr/bin/env bash\nshopt -s expand_aliases\nalias r=\"--rem\"\"ote\"\nexec /opt/native/codex r ws://example.invalid \"$@\"\n", remote, ":3"},
 		{"in eval", "#!/bin/sh\neval \"exec /opt/native/codex --remote $R\"\n", remote, ":2"},
+		{"codex on PATH, from a branch", "#!/bin/sh\nif [ -f ~/.env ]; then exec codex --profile work \"$@\"; else exec codex \"$@\"; fi\n", remote, pathCodex + ":2"},
+		{"codex on PATH, from a function", "#!/bin/sh\nrun() { exec codex \"$@\"; }\nrun \"$@\"\n", remote, pathCodex + ":2"},
+		{"codex on PATH, from one branch", "#!/bin/sh\nif [ -t 1 ]; then exec codex \"$@\"; fi\nexec /opt/native/codex \"$@\"\n", remote, pathCodex + ":2"},
 		// Arguments and commands without a value.
 		{"ANSI-C quoting", "#!/usr/bin/env bash\nexec /opt/native/codex $'\\x2d\\x2dremote' ws://example.invalid \"$@\"\n", arguments, ":2"},
 		{"flag with an open end", "#!/bin/sh\n. \"$HOME/.codex.env\"\nexec /opt/native/codex --\"$FLAG\" ws://example.invalid \"$@\"\n", arguments, ":3"},
@@ -166,6 +175,11 @@ func TestCodexWrapperRefusalNamesReasonAndPlace(t *testing.T) {
 		{"appended text", "#!/usr/bin/env bash\nF=\"--rem\"\nF+=\"ote\"\nexec /opt/native/codex \"$F\" ws://example.invalid \"$@\"\n", arguments, ":4"},
 		{"sh -c", "#!/bin/sh\nexec /bin/sh -c 'exec \"$0\" --\"remote\" ws://example.invalid \"$@\"' /opt/native/codex \"$@\"\n", arguments, ":2"},
 		{"env -S", "#!/bin/sh\nexec env -S '/opt/native/codex --\"remote\" ws://example.invalid' \"$@\"\n", arguments, ":2"},
+		{"env --split-string=", "#!/bin/sh\nexec env --split-string='/opt/native/codex --\"remote\" ws://example.invalid' \"$@\"\n", arguments, ":2"},
+		{"env -S attached", "#!/bin/sh\nexec env -S'/opt/native/codex --\"remote\" ws://example.invalid' \"$@\"\n", arguments, ":2"},
+		{"unquoted name for exec", "#!/bin/bash\n. ~/.env\nexec -a $NAME /opt/native/codex \"$@\"\n", arguments, ":3"},
+		{"unquoted value for env", "#!/bin/sh\n. ~/.env\nexec env FOO=$VAL /opt/native/codex \"$@\"\n", arguments, ":3"},
+		{"unquoted value with =", "#!/bin/sh\n. ~/.env\nexec /opt/native/codex --model=$MODEL \"$@\"\n", arguments, ":3"},
 		{"eval of quoted text", "#!/bin/sh\neval 'exec \"/opt/native/codex\" --\"remote\" ws://example.invalid \"$@\"'\n", arguments, ":2"},
 		{"eval of a variable", "#!/bin/sh\neval \"$HIDDEN_CMD\"\n", arguments, ":2"},
 		{"args from the env file", "#!/bin/sh\n. ~/.env\nexec /opt/native/codex $CODEX_ARGS \"$@\"\n", arguments, ":3"},

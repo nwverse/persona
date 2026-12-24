@@ -962,6 +962,11 @@ func codexScriptStaticAuditWithCLI(
 	if path != "" {
 		seen[filepath.Clean(path)] = true
 	}
+	type audited struct {
+		file         string
+		pathModified bool
+	}
+	done := map[audited]bool{} // a script two branches call is read once
 	// unread: the audit did not read target. A program that is no script, or is not there, has nothing to read.
 	unread := func(target string) {
 		unverified = true
@@ -1296,6 +1301,12 @@ func codexScriptStaticAuditWithCLI(
 
 	auditFile = func(target string, depth int, inheritedPathModified bool) {
 		clean := filepath.Clean(target)
+		call := audited{clean, inheritedPathModified}
+		if done[call] {
+			unverified = true
+			return
+		}
+		defer func() { done[call] = true }()
 		if seen[clean] {
 			unread(clean)
 			return

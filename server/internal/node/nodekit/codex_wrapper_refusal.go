@@ -27,6 +27,8 @@ const (
 	CodexWrapperUnverified  = "wrapper_unverified"  // it does more than the static audit can follow
 	CodexWrapperHook        = "wrapper_hook"        // any of them while a launch hook must see the process that runs the agent
 	CodexWrapperResume      = "wrapper_resume"      // any of them on a resume, which must find the thread's home
+
+	codexWrapperBare = "bare" // no refusal: it names a plain codex, so the one on PATH is read too
 )
 
 // CodexWrapperDoubt is what keeps the node from vouching for the wrapper scripts launcher's argv runs and where, as the
@@ -57,7 +59,7 @@ func CodexWrapperDoubt(
 		probeProgram, cachedScript, canonicalBin)
 	if hasRemote || unverified {
 		for _, p := range scripts {
-			if reason, at := CodexWrapperRefusal(p, home, maxSize, isCLI); reason == CodexWrapperRemote || reason != "" && (!readonly || conflict == "") {
+			if reason, at := CodexWrapperRefusal(p, home, canonicalBin, maxSize, isCLI); reason == CodexWrapperRemote || reason != "" && (!readonly || conflict == "") {
 				return reason, ScriptShown(at, home)
 			}
 		}
@@ -128,7 +130,8 @@ func CodexResumeSafeArgv(argv []string, target func() (unsafe bool, nativeBin st
 // CodexWrapperRefusal runs the static audit over all of the wrapper script at path, and of the scripts it calls, and
 // returns the first reason that rules it out for every session with the place ("<script>:<line>"), or two empty strings.
 // Whether the script is certain to be safe is another question, which the audit answers from the head of the file.
-func CodexWrapperRefusal(path, home string, maxSize int64, isCLI func(string) bool) (reason, where string) {
+// canonicalBin is the codex on PATH, read as well when a script names a plain codex; "" when there is none to read.
+func CodexWrapperRefusal(path, home, canonicalBin string, maxSize int64, isCLI func(string) bool) (reason, where string) {
 	found := map[string]string{}
 	note := func(reason, where string) {
 		if found[reason] == "" {
@@ -152,14 +155,18 @@ func CodexWrapperRefusal(path, home string, maxSize int64, isCLI func(string) bo
 			return reason, where
 		}
 	}
+	if found[codexWrapperBare] != "" && canonicalBin != "" && !isCLI(canonicalBin) && !SameAnyFile(canonicalBin, []string{path}) {
+		return CodexWrapperRefusal(canonicalBin, home, "", maxSize, isCLI)
+	}
 	return "", ""
 }
 
 // codexCodeRunners run a command given to them as text, which the audit does not look into.
-var codexCodeRunners = []string{"eval", "alias", "sh", "bash", "dash", "zsh", "ksh", "python", "python3", "perl", "ruby", "-S", "--split-string"}
+var codexCodeRunners = []string{"eval", "alias", "sh", "bash", "dash", "zsh", "ksh", "python", "python3", "perl", "ruby"}
 
 // noteCall notes what in one call rules the script out. Every word is judged by its value. A word without one is
-// refused, except the script's own "$@" and the double-quoted value of a Codex option. In a script the wrapper calls
+// refused, except the script's own "$@", the double-quoted value of a Codex option and quoted words before the program
+// (exec -a "$0", env KEY="$VAL"). In a script the wrapper calls
 // (depth > 0: a version manager's own) that holds for the calls that run Codex or hand "$@" on, and a program not named
 // codex may get a quoted value the script itself worked out.
 func (s *codexASTState) noteCall(call *syntax.CallExpr, depth int, pathModified bool) {
@@ -193,6 +200,7 @@ func (s *codexASTState) noteCall(call *syntax.CallExpr, depth int, pathModified 
 	isCodex, value := false, false // a codex was named before this word; the word is the value of its option
 	for i, w := range words {
 		v, exact, glob := s.evalWord(w, false, false)
+		flag, _, hasValue := strings.Cut(v, "=") // --model="$MODEL"
 		if strings.Contains(v, "--remote") {
 			s.refuse(CodexWrapperRemote, call)
 		}
@@ -200,13 +208,16 @@ func (s *codexASTState) noteCall(call *syntax.CallExpr, depth int, pathModified 
 		case quiet || handsOnScriptArgs(w):
 		case exact && !glob:
 			relative := strings.Contains(v, "/") && !filepath.IsAbs(v)
-			if slices.Contains(codexCodeRunners, filepath.Base(v)) {
+			if slices.Contains(codexCodeRunners, filepath.Base(v)) || strings.HasPrefix(v, "-S") || strings.HasPrefix(v, "--split-string") { // env -S
 				s.refuse(CodexWrapperArguments, call)
+			}
+			if v == "codex" {
+				s.refuse(codexWrapperBare, call)
 			}
 			if i >= at && (v == "codex" && pathModified || relative && (i == at || filepath.Base(v) == "codex" && !value)) {
 				s.refuse(CodexWrapperLookup, call)
 			}
-		case i > at && i != script && strict && !(oneQuotedWord(w) && (value || depth > 0 && !runsCodex && s.assignedAll(w))):
+		case i != at && i != script && strict && !(oneQuotedWord(w) && (i < at || value || isCodex && hasValue && codexWrapperValueFlags[flag] || depth > 0 && !runsCodex && s.assignedAll(w))):
 			s.refuse(CodexWrapperArguments, call)
 		}
 		value = exact && !value && isCodex && codexWrapperValueFlags[v]
