@@ -413,7 +413,7 @@
       "surface": "card-actions",
       "adapter": "react",
       "binding": {
-        "web/src/views/settings-v2/PlacementUsageRows.tsx": {"containers": ["PlacementUsageRows", "UsageControls"]},
+        "web/src/views/settings-v2/PlacementUsageRows.tsx": {"bindings": ["PlacementUsageRows", "UsageControls"]},
         "web/src/views/OverviewNeedsYouDecisions.tsx": {"bindings": ["OverviewDecisionRow"]},
         "web/src/views/artifacts/PublishedPages.tsx": {"bindings": ["ArtifactCard"]},
         "web/src/views/artifacts/ArtifactDraftCard.tsx": {"bindings": ["ArtifactDraftCard"]},

@@ -20,9 +20,9 @@ var errUsageUnavailable = errors.New("control counts unavailable on this manager
 // Match an affirmative, complete request from the verified owner. A mention, negation,
 // quoted example or model-provided flag is insufficient. Private prompts require their own request.
 var sharedUsageRequest = lazyre.New(
-	`(?i)^(?:(?:please )?(?:show|check|read|tell me|let me see) (?:me )?(?:my |the )?(?:ui )?(?:control|button) (?:usage|usage counts|counts|frequency)|which (?:controls|buttons) do i use(?: most)?|how often do i use (?:these |my |the )?(?:controls|buttons)|` +
-		`(?:请)?(?:帮我|给我|让我)?(?:查看|看看|看下|看一下|显示|统计|告诉我)(?:一下)?(?:我的|我)?(?:界面|UI)?(?:控件|按钮)(?:的)?(?:使用次数|使用频次|交互频次|使用频率)|我(?:最)?常用哪些(?:控件|按钮)|` + // i18n-ignore: matches direct owner requests
-		`(?:私の)?(?:コントロール|ボタン)の使用回数を(?:表示|確認|教えて|見せて)(?:して)?(?:ください)?)[.!?。！？]?$`, // i18n-ignore: matches direct owner requests
+	`(?i)^(?:(?:please )?(?:show|check|read|tell me|let me see) (?:me )?(?:my |the )?(?:ui )?(?:control|button) (?:usage|usage counts|counts|frequency)|which (?:controls|buttons) do i use(?: most)?|(?:please )?use my (?:control|button) usage (?:counts )?to suggest (?:a |my )?layout|how often do i use (?:these |my |the )?(?:controls|buttons)|` +
+		`(?:请)?(?:帮我|给我|让我)?(?:查看|看看|看下|看一下|显示|统计|告诉我)(?:一下)?(?:我的|我)?(?:界面|UI)?(?:控件|按钮)(?:的)?(?:使用次数|使用频次|交互频次|使用频率)|我(?:最)?常用哪些(?:控件|按钮)|(?:请)?(?:根据|参考)(?:我的)?(?:控件|按钮)(?:的)?(?:使用次数|使用频次|交互频次)(?:帮我|给我)?(?:推荐|建议|调整|优化)(?:一下)?布局|` + // i18n-ignore: matches direct owner requests
+		`(?:私の)?(?:コントロール|ボタン)の使用回数を(?:表示|確認|教えて|見せて|もとにレイアウトを提案)(?:して)?(?:ください)?)[.!?。！？]?$`, // i18n-ignore: matches direct owner requests
 )
 var privateUsageRequest = lazyre.New(
 	`(?i)^(?:(?:please )?(?:show|check|read) (?:me )?(?:my |the )?saved prompt (?:usage|usage counts|counts)|how often do i use (?:my )?saved prompts|` +

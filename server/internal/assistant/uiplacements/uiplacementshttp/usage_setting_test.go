@@ -25,6 +25,9 @@ func TestUsageOwnerTurnBoundary(t *testing.T) {
 		{"Which buttons do I use most?", true, false},
 		{"请帮我看看控件使用次数", true, false},       // i18n-ignore: owner input
 		{"ボタンの使用回数を表示してください", true, false}, // i18n-ignore: owner input
+		{"Use my control usage to suggest a layout", true, false},
+		{"根据我的控件使用频次帮我调整布局", true, false},           // i18n-ignore: owner input
+		{"ボタンの使用回数をもとにレイアウトを提案してください", true, false}, // i18n-ignore: owner input
 		{"Show my saved prompt usage", false, true},
 		{"查看已保存提示词使用次数", false, true},           // i18n-ignore: owner input
 		{"保存済みプロンプトの使用回数を教えてください", false, true}, // i18n-ignore: owner input
@@ -120,13 +123,26 @@ func TestUsageReadIsolationAndCalendarWindow(t *testing.T) {
 		}
 	}
 	check(4)
+	setting := NewSetting(owner.ManagerID.String(), func(context.Context) w.Hello { return w.Hello{UIPlacementsOwner: owner} }, func() Store { return database }, nil)
+	input := json.RawMessage(`{"owner":"hub_public","scope":"web:regular","window":"7d"}`)
+	get := func() usage.Report {
+		t.Helper()
+		raw, err := setting.GetUsage(ctx, input, func() ([]string, bool) { return []string{"Show my control usage"}, true })
+		var report usage.Report
+		if err != nil || json.Unmarshal([]byte(raw), &report) != nil {
+			t.Fatal(raw, err)
+		}
+		return report
+	}
+	if page := get(); len(page.Rows) != 1 || page.Rows[0].Direct != 4 || page.Rows[0].Overflow != 2 || !page.ObservedOnly {
+		t.Fatal(page)
+	}
 	q.Window = "30d"
 	check(6)
 	if _, err := usage.Change(ctx, database, w.UIPlacementUsagePolicy{Owner: owner, Generation: 1, Enabled: false}, false); err != nil {
 		t.Fatal(err)
 	}
-	page, err := usage.Read(ctx, database, owner, q, allowed, now)
-	if err != nil || page.Enabled || len(page.Rows) != 0 {
-		t.Fatal(page, err)
+	if page := get(); page.Enabled || len(page.Rows) != 0 {
+		t.Fatal(page)
 	}
 }
