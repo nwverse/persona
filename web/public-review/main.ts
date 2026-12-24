@@ -5,6 +5,7 @@ import en from "../src/i18n/locales/en/public-review.json";
 import zh from "../src/i18n/locales/zh-Hans/public-review.json";
 import ja from "../src/i18n/locales/ja/public-review.json";
 import { resolveInviteToken } from "./api";
+import { reviewText } from "./text";
 import {
   applyQuoteHighlights,
   extractSelectionQuote,
@@ -12,7 +13,6 @@ import {
   type RenderedSection,
   type SelectionQuote,
 } from "./markdown";
-import { reviewText } from "./text";
 import { ReviewViewerController, threadsForSection, type CommentThreadNode, type ReviewViewerState } from "./viewer";
 
 // The public review page (/r/<token>, #25936; reworked in #29513): the frozen document in a readable column with each
