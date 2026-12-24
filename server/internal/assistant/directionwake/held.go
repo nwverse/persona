@@ -93,8 +93,9 @@ func Waits(deadline time.Time, reversible, neverDefaultWhy bool, briefingDue, no
 	return true, ""
 }
 
-// NoWaitReason is reason (Waits) for a decision that recommends granting execution when grants: a deadline of its own is
-// not one that cannot be undone, it only reminds. Without a deadline its why_owner is what keeps it from waiting.
+// NoWaitReason is reason (Waits) for a decision whose recommendation only the owner's press can grant (grants) and that
+// is not irreversible or visible to others besides: its own deadline does not keep it from waiting because it cannot be
+// undone, but because it only reminds. Without a deadline its why_owner is what keeps it from waiting.
 func NoWaitReason(reason string, deadline time.Time, grants bool) string {
 	if grants && !deadline.IsZero() && reason == NoWaitNeverDefault {
 		return NoWaitGrant
