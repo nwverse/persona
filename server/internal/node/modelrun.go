@@ -61,7 +61,7 @@ func (n *Node) modelRun(ctx context.Context, params json.RawMessage) (any, error
 	if err != nil {
 		return nil, errors.New("model.run: bad params") // the decoder's error is not repeated: it may quote them
 	}
-	if p.Launcher != "claude" && !validNodeLauncherName(p.Launcher) {
+	if !n.validModelLauncherName(p.Launcher) {
 		return nil, fmt.Errorf("model.run: invalid launcher %q", p.Launcher)
 	}
 	if err := n.runnableLauncher(ctx, p.Launcher, p.Configured); err != nil {

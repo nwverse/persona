@@ -85,8 +85,9 @@ func cleanLauncherModels(in []proto.AgentModel) []proto.AgentModel {
 	return models
 }
 
-// cleanLaunchers keeps the launchers a runtime may offer: names a launcher may have (shellcmd.NameRe, the shell's
-// rule), each once, agents that are ids, text clipped, the lists bounded. Its permission modes are Persona's once read
+// cleanLaunchers keeps the launchers a runtime may offer. Ordinary launcher names follow the shell rule; a runtime
+// only entry may also use the runtime-id namespace (dots), because it is never executed as a local shell command.
+// Names are unique, agents are ids, text is clipped and the list is bounded. Permission modes are Persona's once read
 // (proto.PermissionModeSet).
 func cleanLaunchers(list []runtimeLauncher) []runtimeLauncher {
 	out := make([]runtimeLauncher, 0, len(list))
@@ -95,7 +96,7 @@ func cleanLaunchers(list []runtimeLauncher) []runtimeLauncher {
 		if len(out) == maxRuntimeLaunchers {
 			break
 		}
-		if !shellcmd.NameRe.MatchString(l.Name) || seen[l.Name] || l.Agent != "" && !runtimeIDRe.MatchString(l.Agent) {
+		if (!shellcmd.NameRe.MatchString(l.Name) && !runtimeIDRe.MatchString(l.Name)) || seen[l.Name] || l.Agent != "" && !runtimeIDRe.MatchString(l.Agent) {
 			continue
 		}
 		seen[l.Name] = true

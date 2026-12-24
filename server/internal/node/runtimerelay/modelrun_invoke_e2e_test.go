@@ -113,7 +113,7 @@ func TestDynamicModelRunReachesDriverInvoke(t *testing.T) {
 			return nil, err
 		}
 		invokes <- req
-		return map[string]any{"ok": true, "text": "dynamic answer", "model": "acme-model"}, nil
+		return map[string]any{"ok": true, "text": "dynamic answer", "model": "ext.acme.myagent"}, nil
 	}
 	go func() { _ = runtimePeer.Serve(ctx, runtimeConn) }()
 
@@ -121,18 +121,18 @@ func TestDynamicModelRunReachesDriverInvoke(t *testing.T) {
 		Version:      1,
 		DisplayName:  "Acme Model Driver",
 		ExtID:        "acme",
-		RuntimeID:    "ext.acme.model",
+		RuntimeID:    "ext.acme.myagent",
 		EffortLevels: []proto.DriverEffortLevel{proto.DriverEffortHigh},
 		Uses:         &proto.DriverUsesWire{ModelInvocation: true},
 		Behaviors:    &proto.DriverBehaviorsWire{ModelRun: true},
 	}
 	hello := map[string]any{
-		"runtime":  "ext.acme.model",
+		"runtime":  "ext.acme.myagent",
 		"agent":    "acme",
 		"name":     "Acme Model Runtime",
-		"launcher": "acme-model",
+		"launcher": "ext.acme.myagent",
 		"launchers": []map[string]any{
-			{"name": "acme-model", "agent": "acme", "display_name": "Acme Model"},
+			{"name": "ext.acme.myagent", "agent": "acme", "display_name": "Acme Model"},
 		},
 		"caps":   map[string]any{"start": true, "send": true, "interrupt": true, "close": true, "driver_spi": true},
 		"driver": descriptor,
@@ -146,7 +146,7 @@ func TestDynamicModelRunReachesDriverInvoke(t *testing.T) {
 	callCancel()
 
 	listed := listLaunchers(t, ctx, hub)
-	launcher := findLauncher(listed, "acme-model")
+	launcher := findLauncher(listed, "ext.acme.myagent")
 	if launcher == nil || !launcher.ModelRun {
 		t.Fatalf("verified dynamic launcher ModelRun = %v, want true: %+v", launcher, listed)
 	}
@@ -154,8 +154,8 @@ func TestDynamicModelRunReachesDriverInvoke(t *testing.T) {
 	callCtx, callCancel = context.WithTimeout(ctx, 20*time.Second)
 	var answer proto.ModelRunAnswer
 	err = hub.Call(callCtx, "model.run", map[string]any{
-		"launcher": "acme-model",
-		"model":    "acme-model",
+		"launcher": "ext.acme.myagent",
+		"model":    "ext.acme.myagent",
 		"prompt":   "hello driver",
 		"system":   "be concise",
 		"effort":   "high",
@@ -164,12 +164,12 @@ func TestDynamicModelRunReachesDriverInvoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("model.run: %v", err)
 	}
-	if answer.Text != "dynamic answer" || answer.Model != "acme-model" {
+	if answer.Text != "dynamic answer" || answer.Model != "ext.acme.myagent" {
 		t.Fatalf("model.run answer = %+v", answer)
 	}
 	select {
 	case req := <-invokes:
-		if req.Model != "acme-model" || req.Prompt != "hello driver" || req.System != "be concise" || req.Effort != "high" {
+		if req.Model != "ext.acme.myagent" || req.Prompt != "hello driver" || req.System != "be concise" || req.Effort != "high" {
 			t.Fatalf("driver.invoke request = %+v", req)
 		}
 	case <-time.After(5 * time.Second):
@@ -178,7 +178,7 @@ func TestDynamicModelRunReachesDriverInvoke(t *testing.T) {
 
 	callCtx, callCancel = context.WithTimeout(ctx, 10*time.Second)
 	err = hub.Call(callCtx, "model.run", map[string]any{
-		"launcher": "acme-model",
+		"launcher": "ext.acme.myagent",
 		"prompt":   "unsupported effort",
 		"effort":   "low",
 	}, &answer)
@@ -193,8 +193,8 @@ func TestDynamicModelRunReachesDriverInvoke(t *testing.T) {
 	}
 
 	_ = runtimeConn.Close()
-	waitForRegistryDescriptor(t, registry, "ext.acme.model", false)
-	if _, _, _, ok := agentexec.LookupDynamicModelInvoker(registry, "ext.acme.model", "acme"); ok {
+	waitForRegistryDescriptor(t, registry, "ext.acme.myagent", false)
+	if _, _, _, ok := agentexec.LookupDynamicModelInvoker(registry, "ext.acme.myagent", "acme"); ok {
 		t.Fatal("dynamic model invoker remained admitted after runtime disconnect")
 	}
 }

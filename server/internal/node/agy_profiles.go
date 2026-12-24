@@ -44,6 +44,12 @@ func validNodeLauncherName(name string) bool {
 	return shellcmd.NameRe.MatchString(name)
 }
 
+// validModelLauncherName also accepts a namespaced launcher owned by a connected runtime. Model discovery and
+// execution never run that name through a local shell; every other launcher keeps the shell-name rule.
+func (n *Node) validModelLauncherName(name string) bool {
+	return validNodeLauncherName(name) || n.runtimeOf(name) != nil
+}
+
 func agyProfileScope(id string) string { return profile.Scope(id) }
 
 func openAgyProfileRegistry(home string, create bool) (*os.Root, error) {
