@@ -49,7 +49,7 @@ import { useCodexThread, waitsForFirstMessage } from "../../../lib/codex-waiting
 import { useManualRead } from "../../../lib/manual-read";
 import { foldRows } from "../../../lib/folded-rows";
 import { PREVIEW_FEATURE } from "../../../lib/preview-link";
-import { buildTaskIndex, loopCadence, loopNext, stableSubagents, STOP_LOOP_MESSAGE, subagentCall, subagentCardKey, subagentTitle, terminalCalls, type TaskIndex } from "../../../lib/tasks";
+import { buildSessionTaskIndex, loopCadence, loopNext, stableSubagents, subagentCall, subagentCardKey, subagentTitle, terminalCalls, type TaskIndex } from "../../../lib/tasks";
 import { runStep, sameStep, turnDone, type RunStep } from "../../../lib/run-step";
 import { stabilizeLines, stableValue } from "../../../lib/stable-lines";
 import { spawnedChild, workLineStyle } from "../../../lib/work-groups";
@@ -3918,7 +3918,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     [revealTargetItem, lines, tr.items]);
   const limitOn = limitLine ? lines.reduce((id, line) => (line.kind === "apiError" ? line.id : id), "") : "";
   const lastTasks = useRef<TaskIndex | undefined>(undefined);
-  const tasks = useMemo(() => stableValue(lastTasks.current, buildTaskIndex(tr.items)), [tr.items]);
+  const tasks = useMemo(() => stableValue(lastTasks.current, buildSessionTaskIndex(tr.items, mid, sid, session)), [tr.items, mid, sid, session]);
   lastTasks.current = tasks;
   // Only lightweight positions are fetched for navigation; older transcript bodies wait for a selection.
   // Persona's chats mark each question's state on the rail (#13021), which then also works on touch screens
@@ -4908,7 +4908,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   ) : null;
   // the header and the composer are memoized (a transcript push changes neither): what they get stays the same object
   // until it changes. The assistant's face reads only the last item's role and kind (lib/persona.ts personaState).
-  const stopLoop = useCallback(() => void deliver({ text: STOP_LOOP_MESSAGE, images: [] }, uuid()), [deliver]);
+  const stopLoop = useCallback((text: string) => void deliver({ text, images: [] }, uuid()), [deliver]);
   // Only report real launching tool_use calls in the parent transcript (exclude synthetic timestamp-placed child cards).
   const hasCall = useCallback((call: string) => itemsNow.current.some((it) => it.kind === "tool_use" && it.tool_use_id === call), []);
   // the Background tasks panel stops the /loop and shows a workflow's or subagent's call through the page showing the chat (#5421, #14323)
