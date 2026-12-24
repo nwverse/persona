@@ -124,6 +124,15 @@ describe("templates: links", () => {
     expect(readTemplateInput(JSON.stringify(mine.template), builtIns)).toEqual({ template: mine.template, builtIn: false });
   });
 
+  it("includes the reverse-proxy base path in shared links", () => {
+    expect(templateLink("https://hub.example", builtIns[0], true, "/persona")).toBe(
+      "https://hub.example/persona/settings?tab=general&template=default",
+    );
+    const prefixed = templateLink("https://hub.example", mine.template, false, "/persona");
+    expect(prefixed.startsWith("https://hub.example/persona/settings?tab=general&template=")).toBe(true);
+    expect(readTemplateInput(prefixed, builtIns)).toEqual({ template: mine.template, builtIn: false });
+  });
+
   it("says why an input is not a template", () => {
     for (const bad of ["", "   ", "{nope", "https://hub.example/settings", "not-a-template", JSON.stringify({ id: "x" })]) {
       expect("error" in readTemplateInput(bad, builtIns), bad).toBe(true);
@@ -179,11 +188,56 @@ describe("templates: plan and apply", () => {
 
   it("puts the sidebar back for a template that resets it, and skips settings a hub cannot take", async () => {
     const { host, state } = fakeHost({ settings: "missing" });
-    state.prefs = { order: [], shown: [], hidden: ["todos"] };
+    state.prefs = {
+      order: [], shown: [], hidden: ["todos"],
+      groups: [{ id: "u:1", title: "Work" }], assign: { todos: "u:1" }, removed: ["ext:1"],
+    };
     const done = await applyTemplate({ persona_template: 1, id: "d", name: "D", navigation: { pages: null }, settings: [{ key: "k", value: 1 }] }, host);
     expect(state.prefs).toEqual(NONE);
     expect(done.map((i) => i.status)).toEqual(["applied", "skipped"]);
     expect(done[1].detail).toBe("old hub");
+  });
+
+  it("preserves existing sidebar groups, assign, and removed when applying non-null navigation.pages", async () => {
+    const { host, state } = fakeHost();
+    state.prefs = {
+      order: ["home"],
+      shown: ["kb"],
+      hidden: ["todos"],
+      more: true,
+      groups: [{ id: "u:1", title: "Work" }],
+      assign: { kb: "u:1" },
+      removed: ["ext:legacy"],
+    };
+    const tpl: PersonaTemplate = {
+      persona_template: 1,
+      id: "pages-only",
+      name: "Pages only",
+      navigation: { pages: { order: ["inbox", "home"], shown: ["inbox"], hidden: ["routines"] } },
+    };
+
+    const plan = await planTemplate(tpl, host);
+    expect(plan).toEqual([{ part: "navigation", label: "Sidebar pages", detail: "custom → custom", status: "change" }]);
+    expect(state.writes).toBe(0);
+
+    const done = await applyTemplate(tpl, host);
+    expect(done[0].status).toBe("applied");
+    expect(state.prefs).toEqual({
+      order: ["inbox", "home"],
+      shown: ["inbox"],
+      hidden: ["routines"],
+      groups: [{ id: "u:1", title: "Work" }],
+      assign: { kb: "u:1" },
+      removed: ["ext:legacy"],
+    });
+
+    // Re-planning with the same template reports unchanged and performs no write even when groups/assign/removed exist.
+    const again = await planTemplate(tpl, host);
+    expect(again[0].status).toBe("unchanged");
+    const writesBefore = state.writes;
+    const secondApply = await applyTemplate(tpl, host);
+    expect(secondApply[0].status).toBe("unchanged");
+    expect(state.writes).toBe(writesBefore);
   });
 
   it("reports a failing part and goes on with the rest", async () => {
