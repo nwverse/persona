@@ -22,6 +22,7 @@ type app struct {
 	receipts *writeStore
 	lastOK   time.Time
 	lastErr  error
+	timezone string // the hub's time zone, for the times in tool output
 }
 
 type hubNotifier interface{ Invalidate(string) error }
@@ -39,7 +40,14 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.client, a.hub, a.receipts = newClient("https://api.clickup.com/api/v2", in.Secrets["api_token"]), hub, store
+	a.timezone = in.Hub.Timezone
 	return nil, nil
+}
+
+func (a *app) zone() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.timezone
 }
 
 func (a *app) record(err error) {
