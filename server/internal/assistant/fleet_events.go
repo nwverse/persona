@@ -593,7 +593,20 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if err != nil {
 			return nil, true, err
 		}
-		ctx = withNodeCallerCwd(sessionauth.WithRouterAttestation(ctx, p.SessionProfile(), p.RouterStartOpID(), p.RouterPreassignedSession()), machine, p.SessionID(), p.CallerCwd())
+		ctx = sessionauth.WithRouterAttestation(ctx, p.SessionProfile(), p.RouterStartOpID(), p.RouterPreassignedSession())
+		name := compat.MCPToolIdentity(p.Name())
+		if candidate := p.ReadScopeSessionID().String(); candidate != "" && p.SessionID() == "" && !p.Assistant() && !p.Guest() && !p.VisibilityUnattributed() {
+			scoped := withNodeCallerCwd(ctx, machine, candidate, p.CallerCwd())
+			if _, ok := readAccess(s).ForCall(scoped, s.canonical(machine), candidate, name, false); ok {
+				// Logical callers must enter with their session ID so the outer route can verify
+				// the active segment before dispatch.
+				if _, _, logical, err := s.logicalCaller(ctx, machine, candidate); err != nil || logical != nil {
+					return proto.TextResult("unknown tool "+name, true), true, nil
+				}
+				p = p.WithReadScopeSession()
+			}
+		}
+		ctx = withNodeCallerCwd(ctx, machine, p.SessionID(), p.CallerCwd())
 		ctx = devicewire.WithSourcePermission(ctx, proto.SourcePermission{})
 		if sp := p.SourcePermission(); sp.Matches(p.SessionID(), p.Name(), p.Args()) {
 			ctx = devicewire.WithSourcePermission(ctx, sp)

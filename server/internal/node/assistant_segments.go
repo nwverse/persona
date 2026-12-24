@@ -17,14 +17,6 @@ const segmentInputReceiptCap = assistant.ReceiptCap
 
 type segmentTitleKey struct{}
 
-// isSyntheticSegmentMsgID reports whether id was synthesized by the logical
-// conversation queue (logical_calls.go) solely to track segment delivery and
-// reconciliation; it must never be forwarded to runtimes or tagged onto
-// transcript lines as an owner-authored client_msg_id.
-func isSyntheticSegmentMsgID(id string) bool {
-	return strings.HasPrefix(id, "segment-once:") || strings.HasPrefix(id, "segment-input:")
-}
-
 // recordSegmentInput records a positively accepted logical client_msg_id on
 // sessionID so assistant.segment.input can reconcile a lost RPC reply without
 // tagging relay or internal transcript items as owner messages.
@@ -252,21 +244,6 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 
 func missingSegmentGeneration(ctx context.Context) error {
 	return refusal("missing_generation", i18n.T(i18n.From(ctx), "assistant-conversation_segments.missing_generation"), nil)
-}
-
-// segmentEpochParam reads an optional epoch parameter; anything but a positive whole number is none.
-func segmentEpochParam(v any) int64 {
-	switch n := v.(type) {
-	case float64:
-		if n > 0 && n == float64(int64(n)) {
-			return int64(n)
-		}
-	case json.Number:
-		if i, err := n.Int64(); err == nil && i > 0 {
-			return i
-		}
-	}
-	return 0
 }
 
 func (n *Node) assistantSegmentRetire(ctx context.Context, id string, epoch, superseded int64) (any, error) {

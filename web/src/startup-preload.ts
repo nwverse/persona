@@ -792,7 +792,17 @@ export function earlyCatalogBytes(dir: string, catalogs: [string, string][]): Pr
 // (up to ~64 B between GitHub Windows and Linux): 491,610 -> 492,500 (+890). Accounting
 // only; the counting rule and every other threshold are unchanged. #18108 still owns
 // broader first-screen reclamation.
-export const FIRST_SCREEN_BUDGET = 492_500;
+// 2026-12-24 re-baseline at main 55d3092c99: cumulative first-screen additions after
+// #40493 (en 489,019 / ja 490,869 / zh-Hans 489,609), primarily #40488 (sign-in expiry
+// payload preservation, draft/outbox IndexedDB recovery and sticky notice) plus #40601
+// (/goal slash completion and assistant GoalBar), #40600, #40611 and #40560, pushed
+// clean Linux Node v22.16.0 production builds over 492,500:
+//   - clean npm ci + build at main 55d3092c99: en 492,399 / ja 494,259 / zh-Hans 493,014
+// Move the ceiling above measured ja with headroom for observed cross-runner variance
+// (matching #38784's ~100 B margin): 492,500 -> 494,400 (+1,900). Accounting only;
+// the counting rule and every other threshold are unchanged. #18108 still owns broader
+// first-screen reclamation.
+export const FIRST_SCREEN_BUDGET = 494_400;
 // The hash in a built file's name: the 8 characters of Rollup's [hash] (url-safe base64) between "-" and the
 // extension, as vite.config.ts names every chunk and asset ("assets/[name]-[hash].js", "[name]-[hash][extname]").
 const NAME_HASH = /-([A-Za-z0-9_-]{8})\.[^./]+$/;

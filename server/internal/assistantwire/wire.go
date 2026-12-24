@@ -22,7 +22,9 @@ import (
 type Hello struct {
 	// UIPlacementsOwner is present only on the manager serving the hub's shared Interface Layout.
 	UIPlacementsOwner UIPlacementOwnerRef `json:"ui_placements_owner,omitzero"`
-	Owner             string              `json:"owner"`
+	// UIPlacementHubScope binds private usage reads to this Manager connection.
+	UIPlacementHubScope string `json:"ui_placement_hub_scope,omitempty"`
+	Owner               string `json:"owner"`
 	// OwnerNotes is manager.json's assistant.notes: what the assistant knows about the user until "About me" is edited.
 	OwnerNotes string `json:"owner_notes"`
 	// AssistantName is what the owner calls this assistant (a custom name, else the chosen look's), which its prompts

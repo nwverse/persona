@@ -183,7 +183,7 @@ func (n *Node) collectAgyWrapperUsage(
 					return nil
 				}
 				if forceIdentity || previous[target.name].failed {
-					agyWrapperState.invalidateIdentity(agyWrapperStateKey(target))
+					agyWrapperState.InvalidateIdentity(agyWrapperStateKey(target))
 				}
 				started := agyUsageNow()
 				probeCtx, cancel := context.WithTimeout(ctx, agyUsageProbeTimeout)
@@ -201,7 +201,7 @@ func (n *Node) collectAgyWrapperUsage(
 				defer mu.Unlock()
 				sourceKey := target.sourceKey()
 				if probeCtx.Err() != nil || len(account.Windows) == 0 {
-					agyWrapperState.invalidateIdentity(agyWrapperStateKey(target))
+					agyWrapperState.InvalidateIdentity(agyWrapperStateKey(target))
 					updates[target.name] = agyUsageProbe{next: started.Add(agyUsageErrorBackoff), failed: true}
 					failedSources[sourceKey] = true
 					delete(found, sourceKey)
@@ -365,45 +365,46 @@ func agyUsageEmail(name string) string {
 // process per round, not two.
 func probeAgyWrapperUsage(ctx context.Context, launcher agyUsageLauncher) proto.UsageNodeAccount {
 	key := agyWrapperStateKey(launcher)
-	id, idFresh := agyWrapperState.identity(key, agyUsageNow())
+	now := agyUsageNow()
+	id, idFresh := agyWrapperState.Identity(key, now, agyWrapperIdentityTTL, agyWrapperIdentityRetry)
 	if launcher.gemini == "" {
-		launcher.gemini = agyWrapperState.dirs.Gemini(key)
+		launcher.gemini = agyWrapperState.Gemini(key)
 	}
-	cli := agyWrapperState.cliSupported(key, agyUsageNow())
+	cli := agyWrapperState.CLISupported(key, now)
 	if cli && idFresh {
 		account, result := agyUsageCLIProbe(ctx, launcher)
 		switch result {
 		case agyUsageCLIRead:
 			if len(account.Windows) == 0 {
-				agyWrapperState.invalidateIdentity(key)
+				agyWrapperState.InvalidateIdentity(key)
 				return account
 			}
 			return withAgyWrapperIdentity(account, id)
 		case agyUsageCLIUnsupported:
-			agyWrapperState.markCLIUnsupported(key, agyUsageNow())
+			agyWrapperState.MarkCLIUnsupported(key, now, agyUsageCLIRetry)
 		}
 		if ctx.Err() != nil {
-			agyWrapperState.invalidateIdentity(key)
+			agyWrapperState.InvalidateIdentity(key)
 			return proto.UsageNodeAccount{}
 		}
 		cli = false // Tried this round: fall back to the ACP worker.
 	}
 	account, id, ok := agyUsageACPProbe(ctx, launcher)
 	if ctx.Err() != nil {
-		agyWrapperState.invalidateIdentity(key)
+		agyWrapperState.InvalidateIdentity(key)
 		return proto.UsageNodeAccount{}
 	}
 	if len(account.Windows) > 0 {
-		agyWrapperState.storeIdentity(key, id, ok, agyUsageNow())
+		agyWrapperState.StoreIdentity(key, id, ok, agyUsageNow())
 		return account
 	}
 	if !cli {
-		agyWrapperState.invalidateIdentity(key)
+		agyWrapperState.InvalidateIdentity(key)
 		return account
 	}
 	cliAccount, result := agyUsageCLIProbe(ctx, launcher)
 	if ctx.Err() != nil {
-		agyWrapperState.invalidateIdentity(key)
+		agyWrapperState.InvalidateIdentity(key)
 		return proto.UsageNodeAccount{}
 	}
 	switch result {
@@ -411,18 +412,18 @@ func probeAgyWrapperUsage(ctx context.Context, launcher agyUsageLauncher) proto.
 		if len(cliAccount.Windows) > 0 {
 			// The ACP worker gave no quota while the subcommand succeeded. Wait agyWrapperIdentityRetry before
 			// another ACP start so an agy whose ACP worker keeps failing still reports quota meanwhile.
-			agyWrapperState.storeIdentity(key, agyUserIdentity{}, false, agyUsageNow())
+			agyWrapperState.StoreIdentity(key, agyUserIdentity{}, false, agyUsageNow())
 			return cliAccount
 		}
 	case agyUsageCLIUnsupported:
-		agyWrapperState.markCLIUnsupported(key, agyUsageNow())
+		agyWrapperState.MarkCLIUnsupported(key, agyUsageNow(), agyUsageCLIRetry)
 	}
-	agyWrapperState.invalidateIdentity(key)
+	agyWrapperState.InvalidateIdentity(key)
 	return account
 }
 
 func withAgyWrapperIdentity(account proto.UsageNodeAccount, id agyUserIdentity) proto.UsageNodeAccount {
-	return usagequota.ApplyAgyWrapperIdentity(account, id.name, id.plan, id.accountKey)
+	return usagequota.ApplyAgyWrapperIdentity(account, id.Name, id.Plan, id.AccountKey)
 }
 
 // agyUsageCLIResult is what one `usage` probe settled, as the facts it learned rather than a numbered state. Neither
@@ -438,86 +439,16 @@ var (
 	agyUsageCLIUnsupported = agyUsageCLIResult{unsupported: true}
 )
 
-type agyWrapperIdentityEntry struct {
-	value agyUserIdentity
-	ok    bool
-	at    time.Time
-}
-
-// agyWrapperState is what the wrapper probes remember between rounds, keyed by launcher name and path. It lives as
-// long as the node and holds one entry per discovered wrapper.
-var agyWrapperState = &agyWrapperMemory{}
-
-type agyWrapperMemory struct {
-	mu                  sync.Mutex
-	ids                 map[string]agyWrapperIdentityEntry
-	cliUnsupportedUntil map[string]time.Time
-	dirs                usagedir.Memory // a wrapper's ~/.gemini goes with its identity
-}
-
-// identity returns the cached account and whether it is still fresh. A failed read is fresh for
-// agyWrapperIdentityRetry, with no account, so the subcommand reports the quota anonymously meanwhile.
-func (m *agyWrapperMemory) identity(key string, now time.Time) (agyUserIdentity, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	e, seen := m.ids[key]
-	if !seen {
-		return agyUserIdentity{}, false
-	}
-	ttl := agyWrapperIdentityTTL
-	if !e.ok {
-		ttl = agyWrapperIdentityRetry
-	}
-	return e.value, usagequota.Fresh(e.at, now, ttl)
-}
-
-func (m *agyWrapperMemory) storeIdentity(key string, id agyUserIdentity, ok bool, now time.Time) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.ids == nil {
-		m.ids = map[string]agyWrapperIdentityEntry{}
-	}
-	if !ok {
-		id = agyUserIdentity{}
-	}
-	m.ids[key] = agyWrapperIdentityEntry{value: id, ok: ok, at: now}
-}
-
-func (m *agyWrapperMemory) invalidateIdentity(key string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.ids, key)
-	m.dirs.Learn(key, "")
-}
-
-func (m *agyWrapperMemory) cliSupported(key string, now time.Time) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return !now.Before(m.cliUnsupportedUntil[key])
-}
-
-func (m *agyWrapperMemory) markCLIUnsupported(key string, now time.Time) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.cliUnsupportedUntil == nil {
-		m.cliUnsupportedUntil = map[string]time.Time{}
-	}
-	m.cliUnsupportedUntil[key] = now.Add(agyUsageCLIRetry)
-}
-
-func (m *agyWrapperMemory) reset() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.ids, m.cliUnsupportedUntil = nil, nil
-	m.dirs.Reset()
-}
+// agyWrapperState is what the wrapper probes remember between rounds, keyed by launcher name and path. The
+// state machine itself lives in agentexec/usagequota; the node keeps the process and TTL policy here.
+var agyWrapperState = usagequota.NewAgyWrapperMemory()
 
 // probeAgyWrapperUsageCLI runs `<wrapper> usage --json` in a private directory with the same environment as the ACP
 // worker, in a session of its own whose whole group is killed on timeout or cancel; where the launcher's ~/.gemini is
 // known, on its usage-only directory first (usagedir.Read).
 func probeAgyWrapperUsageCLI(ctx context.Context, launcher agyUsageLauncher) (account proto.UsageNodeAccount, result agyUsageCLIResult) {
 	key, source := agyWrapperStateKey(launcher), ""
-	if agyWrapperState.dirs.UsageOnly(key, agyUsageNow()) {
+	if agyWrapperState.UsageOnly(key, agyUsageNow()) {
 		source = launcher.gemini
 	}
 	if usagedir.Read(launcher.usageRoot, source, agyUsageNow(), func(gemini string) (bool, bool) {
@@ -525,7 +456,7 @@ func probeAgyWrapperUsageCLI(ctx context.Context, launcher agyUsageLauncher) (ac
 		account, result = runAgyUsageCLI(ctx, launcher, gemini)
 		return result == agyUsageCLIRead && len(account.Windows) > 0, ctx.Err() != nil || time.Since(started) >= agyUsageCLITimeout
 	}) {
-		agyWrapperState.dirs.SourceOnly(key, agyUsageNow().Add(agyUsageCLIRetry))
+		agyWrapperState.SourceOnly(key, agyUsageNow().Add(agyUsageCLIRetry))
 	}
 	return account, result
 }
@@ -700,14 +631,14 @@ func probeAgyWrapperUsageACP(ctx context.Context, launcher agyUsageLauncher) (pr
 		return empty, none, false
 	}
 	if launcher.profileEnv == nil {
-		agyWrapperState.dirs.Learn(agyWrapperStateKey(launcher), gemini)
+		agyWrapperState.Learn(agyWrapperStateKey(launcher), gemini)
 	}
 	return proto.UsageNodeAccount{
 		UsageAccount: proto.UsageAccount{
-			Provider: agyAgent, Name: cmp.Or(id.plan, "Antigravity"), Plan: id.plan, AccountLabel: id.name,
+			Provider: agyAgent, Name: cmp.Or(id.Plan, "Antigravity"), Plan: id.Plan, AccountLabel: id.Name,
 			SampledAt: sampledAt, Windows: windows,
 		},
-		AccountKey: id.accountKey,
+		AccountKey: id.AccountKey,
 	}, id, ok
 }
 
@@ -796,11 +727,8 @@ func parseAgyQuotaWindows(payload []byte, now time.Time) []proto.UsageWindow {
 	return quota.ParseQuotaWindows(payload, now)
 }
 
-type agyUserIdentity struct {
-	name       string
-	plan       string
-	accountKey string
-}
+// agyUserIdentity is the exported account identity owned by usagequota; the root keeps the white-box name.
+type agyUserIdentity = usagequota.AgyIdentity
 
 type agyUsageOrigin struct {
 	companion, worker int
@@ -813,9 +741,9 @@ type agyUsageIdentity struct {
 }
 
 func applyAgyIdentity(a *proto.UsageAccount, id agyUserIdentity) {
-	a.AccountLabel = id.name
+	a.AccountLabel = id.Name
 	if a.Plan == "" {
-		a.Plan = id.plan
+		a.Plan = id.Plan
 	}
 }
 
@@ -825,7 +753,7 @@ func (n *Node) backfillAgyUsage(probe *agyUsageIdentity, sampledAt time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), agyStatusTimeout)
 	defer cancel()
 	id, ok := agyLocalUserStatus(ctx, probe.origin)
-	if !ok || ctx.Err() != nil || id.name == "" && id.accountKey == "" {
+	if !ok || ctx.Err() != nil || id.Name == "" && id.AccountKey == "" {
 		return
 	}
 	st := &n.usageWin
@@ -838,8 +766,8 @@ func (n *Node) backfillAgyUsage(probe *agyUsageIdentity, sampledAt time.Time) {
 	}
 	probe.value = id
 	applyAgyIdentity(&a.UsageAccount, id)
-	if id.accountKey != "" {
-		a.AccountKey, a.SourceKey = id.accountKey, base+":"+id.accountKey
+	if id.AccountKey != "" {
+		a.AccountKey, a.SourceKey = id.AccountKey, base+":"+id.AccountKey
 	}
 	accounts := st.copyAccounts()
 	delete(accounts, base)
@@ -896,7 +824,7 @@ func parseAgyUserStatusJSON(payload []byte) (agyUserIdentity, bool) {
 		return agyUserIdentity{}, false
 	}
 	return agyUserIdentity{
-		name: us.Name, plan: us.Plan, accountKey: usagequota.AgyAccountKey(us.Email),
+		Name: us.Name, Plan: us.Plan, AccountKey: usagequota.AgyAccountKey(us.Email),
 	}, true
 }
 

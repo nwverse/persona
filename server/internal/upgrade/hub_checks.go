@@ -294,15 +294,30 @@ func ApplyAppBuildFloor(platform string) bool {
 }
 
 func (p HubPolicy) CheckClient(hubProtocol, build, clientProtocol, minHubProtocol int, applyAppBuildFloor bool) ClientCompatibility {
+	return p.checkClient(hubProtocol, NewClientIdentity("", "", int64(build), clientProtocol, minHubProtocol), applyAppBuildFloor)
+}
+
+// CheckClientIdentity is the single admission decision for one client identity.
+// HTTP, WebSocket and the post-hello re-check all build the same ClientIdentity
+// and call this, so a missing build, a >32-bit Apple build and a per-channel
+// floor cannot be judged differently across surfaces. The native build
+// comparison is skipped for Web and the CLI (protocol-only clients).
+func (p HubPolicy) CheckClientIdentity(hubProtocol int, identity ClientIdentity) ClientCompatibility {
+	return p.checkClient(hubProtocol, identity, IsNativeBuildPlatform(identity.identity.platform))
+}
+
+func (p HubPolicy) checkClient(hubProtocol int, identity ClientIdentity, applyAppBuildFloor bool) ClientCompatibility {
 	floors := p.rules.Client
+	id := identity.identity
+	buildFloor := floors.BuildFloor(id.platform, id.channel)
 	switch {
 	// Either floor requires both declarations; ApplyAppBuildFloor exempts Web
 	// and the CLI from the native build comparison.
-	case (floors.MinClientProtocol > 0 || floors.MinAppBuild > 0) && (clientProtocol <= 0 || minHubProtocol <= 0),
-		floors.MinClientProtocol > 0 && clientProtocol < floors.MinClientProtocol,
-		applyAppBuildFloor && floors.MinAppBuild > 0 && build < floors.MinAppBuild:
+	case (floors.MinClientProtocol > 0 || floors.HasBuildFloor()) && (id.clientProtocol <= 0 || id.minHubProtocol <= 0),
+		floors.MinClientProtocol > 0 && id.clientProtocol < floors.MinClientProtocol,
+		applyAppBuildFloor && buildFloor > 0 && id.build < buildFloor:
 		return ClientTooOld()
-	case hubProtocol < minHubProtocol:
+	case hubProtocol < id.minHubProtocol:
 		return HubTooOld()
 	default:
 		return ClientCompatible()

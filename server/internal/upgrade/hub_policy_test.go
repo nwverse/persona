@@ -3,6 +3,7 @@ package upgrade
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -198,7 +199,7 @@ func TestCompiledHubPolicySource(t *testing.T) {
 	}
 	policy, err := ParseHubPolicy(declaration)
 	if err != nil || !policy.ReadsExtensions() || !policy.ReadsHubConfig() ||
-		policy.rules.Client != (clientRule{MinAppBuild: proto.MinAppBuild, MinClientProtocol: proto.MinClientProtocol}) {
+		!reflect.DeepEqual(policy.rules.Client, clientRule{MinAppBuild: proto.MinAppBuild, MinClientProtocol: proto.MinClientProtocol}) {
 		t.Fatalf("compiled policy: %+v, %v", policy, err)
 	}
 }
