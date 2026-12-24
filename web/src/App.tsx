@@ -38,6 +38,7 @@ import { ago, sessionTitle, shortPath } from "./lib/format";
 import type { Session } from "./lib/types";
 import { useTabLookup } from "./lib/tab-lookup";
 import { ConnectionPill } from "./views/ConnectionPill";
+import { watchEdgeAuthPreservation } from "./lib/edge-auth-notice";
 import { NARROW, useKeyboardFrame, useMedia } from "./lib/viewport";
 import { usePhoneNavMode } from "./lib/phone-nav";
 import { connect, disconnect, getState, reset, subscribe, type State, useHubUnreachable, useStore } from "./lib/store";
@@ -529,6 +530,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   const route = useRoute();
   // an error report's breadcrumb: the kind of page only (its name), never the ids or the query in its address
   useEffect(() => navigationCrumb(route.name), [route.name]);
+  useEffect(() => watchEdgeAuthPreservation(), []);
   const conn = useStore((s) => s.conn);
   const readOnlySession = useStore((s) => s.readOnlySession);
   const readOnlyExpiresAt = useStore((s) => s.readOnlyExpiresAt);

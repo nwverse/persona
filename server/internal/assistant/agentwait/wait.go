@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -80,7 +81,11 @@ func Wait(ctx context.Context, base platform.Base, receipt, inputID string, wait
 			}
 		}
 		var page struct {
-			Items []proto.Item `json:"items"`
+			Items      []proto.Item `json:"items"`
+			History    string       `json:"history"`
+			HasMore    bool         `json:"has_more"`
+			MoreBefore bool         `json:"more_before"`
+			More       bool         `json:"more"`
 		}
 		// Read bounded recent exchanges, without folding away the input correlator.
 		// If an older input has fallen outside this window, report unknown/timeout,
@@ -93,7 +98,8 @@ func Wait(ctx context.Context, base platform.Base, receipt, inputID string, wait
 		c, ok := base.Session(pollCtx, machine, session)
 		if ok {
 			result.AgentState = c.Status
-			if state, reply, detail, found := Observe(page.Items, inputID, c); found {
+			items := turnread.ResolveNeutralServerRestart(pollCtx, base, machine, session, &c, page.Items, page.HasMore || page.MoreBefore || page.More, page.History)
+			if state, reply, detail, found := Observe(items, inputID, c); found {
 				observed := Result{State: state, Reply: reply, Detail: detail}
 				observed.InputID, observed.Machine, observed.Session, observed.Link = inputID, machine, session, result.Link
 				observed.AgentState = c.Status

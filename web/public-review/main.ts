@@ -12,6 +12,7 @@ import {
   type RenderedSection,
   type SelectionQuote,
 } from "./markdown";
+import { reviewText } from "./text";
 import { ReviewViewerController, threadsForSection, type CommentThreadNode, type ReviewViewerState } from "./viewer";
 
 // The public review page (/r/<token>, #25936; reworked in #29513): the frozen document in a readable column with each
@@ -22,16 +23,12 @@ import { ReviewViewerController, threadsForSection, type CommentThreadNode, type
 const primary = navigator.language.split("-")[0];
 const lang = primary === "zh" ? "zh-Hans" : primary === "ja" ? "ja" : "en";
 const strings = lang === "zh-Hans" ? zh : lang === "ja" ? ja : en;
-type Key = `public-review.${keyof typeof en}`;
-const t = (key: Key, vars?: Record<string, string | number>) => {
-  let out = strings[key.slice("public-review.".length) as keyof typeof en];
-  if (vars) {
-    for (const [k, v] of Object.entries(vars)) {
-      out = out.replace(`{${k}}`, String(v));
-    }
-  }
-  return out;
-};
+/** A text's name without the plural form it may end in: `comments_count_one` and `comments_count_other` are asked for as
+ *  `comments_count`. */
+type Base<K> = K extends `${infer B}_one` | `${infer B}_other` ? B : K;
+type Key = `public-review.${Base<keyof typeof en>}`;
+const plural = new Intl.PluralRules(lang);
+const t = (key: Key, vars?: Record<string, string | number>) => reviewText(strings, plural, key.slice("public-review.".length), vars);
 
 document.documentElement.lang = lang;
 const scheme = matchMedia("(prefers-color-scheme: dark)");

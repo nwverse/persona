@@ -242,9 +242,12 @@ session it names. The node tells it by the command's process and its parents
 A terminal's Pi runs one session. pi-web runs many in one process, so a command
 there cannot be told apart: while pi-web lists a visitor's session, a command
 that does not name that session gets no Persona tools, the owner's commands
-included. Once it lists none, they work again. The node keeps the process a
-visitor's session runs in (`visitor_process`), so this holds while Pi is
-disconnected and after the node restarts. The owner's sessions in pi-web ask
+included. Once it lists none, they work again. The node records the process a
+session runs in as a runtime lists it, before anything else sees the session
+(`nodekit/session_processes.go`), and keeps a visitor's (`visitor_process`). So
+this holds while Pi or the hub is disconnected, when another connection takes
+the runtime's id, and after the node restarts. Any runtime that lists a
+visitor's session and does not isolate it counts as one it runs in. The owner's sessions in pi-web ask
 through Pi's connection, which names them, and keep their tools. So do the
 owner's other sessions, terminals, timers and Agents.
 
