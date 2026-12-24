@@ -13,6 +13,30 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 )
 
+type inputReportWakeKey struct{}
+
+// WithInputReportWake binds wakeups to one serving connection. The journal
+// keeps outcomes safe when the connection is replaced or the channel fills.
+func WithInputReportWake(ctx context.Context) context.Context {
+	return context.WithValue(ctx, inputReportWakeKey{}, make(chan string, 32))
+}
+
+func inputReportWake(ctx context.Context) chan string {
+	if ctx == nil {
+		return nil
+	}
+	wake, _ := ctx.Value(inputReportWakeKey{}).(chan string)
+	return wake
+}
+
+// ScheduleInputReport wakes the reporter for a session with a journal update.
+func ScheduleInputReport(ctx context.Context, id string) {
+	select {
+	case inputReportWake(ctx) <- id:
+	default: // the periodic scan picks up a missed wake
+	}
+}
+
 // ForEachInputJournal visits the session IDs with journal snapshots on disk.
 func ForEachInputJournal(ctx context.Context, dir string, visit func(string)) {
 	entries, _ := os.ReadDir(dir)
@@ -28,8 +52,9 @@ func ForEachInputJournal(ctx context.Context, dir string, visit func(string)) {
 
 // RunInputReports uses one sender for the connection. Journal updates wake it
 // immediately, and the scan retries failures and wakes that did not fit.
-func RunInputReports(ctx context.Context, dir string, wake <-chan string, send func(context.Context, devicewire.ModelInputReport) error,
+func RunInputReports(ctx context.Context, dir string, send func(context.Context, devicewire.ModelInputReport) error,
 	result func(string, bool, error)) {
+	wake := inputReportWake(ctx)
 	flush := func(id string) {
 		notice, err := FlushInputReports(ctx, filepath.Join(dir, id+".json"), send)
 		if errors.Is(err, os.ErrNotExist) || ctx.Err() != nil {

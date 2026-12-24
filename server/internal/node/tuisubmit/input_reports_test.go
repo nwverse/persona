@@ -109,6 +109,39 @@ func TestTUIInputReportFlushesShareOneRPC(t *testing.T) {
 	}
 }
 
+func TestTUIInputReportWakeAfterStartup(t *testing.T) {
+	dir := t.TempDir()
+	writeReportFixture(t, filepath.Join(dir, "initial.json"), []tuiPendingInput{{ID: "first", Status: tuiInputUnconfirmed}})
+	ctx, cancel := context.WithTimeout(WithInputReportWake(t.Context()), 3*time.Second)
+	type outcome struct {
+		session string
+		err     error
+	}
+	results := make(chan outcome, 2)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RunInputReports(ctx, dir, func(context.Context, devicewire.ModelInputReport) error { return nil },
+			func(session string, _ bool, err error) { results <- outcome{session, err} })
+	}()
+	defer func() { cancel(); <-done }()
+	check := func(want string) {
+		t.Helper()
+		select {
+		case got := <-results:
+			if got.session != want || got.err != nil {
+				t.Fatalf("report for %s: %+v", want, got)
+			}
+		case <-ctx.Done():
+			t.Fatalf("did not report %s before the periodic scan", want)
+		}
+	}
+	check("initial")
+	writeReportFixture(t, filepath.Join(dir, "next.json"), []tuiPendingInput{{ID: "second", Status: tuiInputUnconfirmed}})
+	ScheduleInputReport(ctx, "next")
+	check("next")
+}
+
 func writeReportFixture(t *testing.T, path string, inputs []tuiPendingInput) {
 	t.Helper()
 	data, err := json.Marshal(inputs)

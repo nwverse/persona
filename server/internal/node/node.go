@@ -62,6 +62,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+	"github.com/nwverse/persona/server/internal/node/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
@@ -315,7 +316,6 @@ type Node struct {
 	layouts             map[string]layout       // host kind -> space / slot names from its last snapshot
 	processes           assistant.Processes[*assistantProc]
 	exitErrors          map[string]assistantExitError     // unexpected mid-turn assistant exits (assistant_turn_failure.go)
-	tuiInputReportWake  chan string                       // coalesced by the durable input journal
 	assistantCategories map[string]sessionCategoriesState // session id -> last manager-attested categories (categories_env.go)
 	spare               *assistantProc                    // warm process waiting for the next new conversation
 
@@ -722,19 +722,18 @@ func New(version string, args ...any) (*Node, error) {
 		return nil, err
 	}
 	n := &Node{
-		Version:            version,
-		bootAt:             time.Now().UTC(), // sessions started before this were the previous herdr server's (interrupted.go)
-		home:               home,
-		dir:                dir,
-		exe:                exe,
-		bin:                bin,
-		logger:             log.New(errreport.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
-		tuiInputReportWake: make(chan string, 32),
-		files:              map[string]*transcript.File{},
-		paths:              map[string]string{},
-		watches:            map[string]*watch{},
-		agents:             map[string]host.Agent{},
-		panes:              map[string]string{},
+		Version: version,
+		bootAt:  time.Now().UTC(), // sessions started before this were the previous herdr server's (interrupted.go)
+		home:    home,
+		dir:     dir,
+		exe:     exe,
+		bin:     bin,
+		logger:  log.New(errreport.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
+		files:   map[string]*transcript.File{},
+		paths:   map[string]string{},
+		watches: map[string]*watch{},
+		agents:  map[string]host.Agent{},
+		panes:   map[string]string{},
 
 		metas:    map[string]quickMeta{},
 		bgScans:  map[string]*bgScan{},
@@ -870,7 +869,7 @@ func (n *Node) prepareAgentFiles() {
 
 // Serve runs the manager protocol for one session using injected local services.
 func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *localServices) error {
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(tuisubmit.WithInputReportWake(ctx))
 	defer cancel()
 	n.serveCtx = ctx
 	defer n.releaseReadonlyReports() // standalone ends grants; resident shares them through carry

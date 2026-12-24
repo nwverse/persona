@@ -283,15 +283,12 @@ func (n *Node) recoverTUIInputs(ctx context.Context, id string) {
 }
 
 func (n *Node) scheduleTUIInputReports(session string) {
-	select {
-	case n.tuiInputReportWake <- session:
-	default: // the next scan picks up any journal whose wake did not fit
-	}
+	tuisubmit.ScheduleInputReport(n.serveCtx, session)
 }
 
 func (n *Node) retryTUIInputReports(ctx context.Context) {
 	if n.dir != "" {
-		tuisubmit.RunInputReports(ctx, filepath.Join(n.dir, "claude-inputs"), n.tuiInputReportWake,
+		tuisubmit.RunInputReports(ctx, filepath.Join(n.dir, "claude-inputs"),
 			func(ctx context.Context, proof devicewire.ModelInputReport) error {
 				return n.peer.Call(ctx, "session.model_input", proof, nil)
 			}, n.noteTUIInputReport)
