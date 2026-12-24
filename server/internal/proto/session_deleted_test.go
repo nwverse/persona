@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 )
 
 func TestSessionIsUnanswerableClaudeBg(t *testing.T) {
@@ -33,6 +35,124 @@ func TestSessionIsUnanswerableClaudeBg(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSessionIsUnanswerableExternalClaudeRapid(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		src := rapid.SampledFrom([]string{
+			"", SourceClaudeBg, SourceClaudeTerminal, SourceClaudeDesktop, SourceRuntime, "custom",
+		}).Draw(rt, "sourceKind")
+		status := rapid.SampledFrom([]string{
+			"", StatusBlocked, StatusWorking, StatusIdle, StatusDone, StatusOffline, StatusUnknown, StatusInterrupted,
+		}).Draw(rt, "status")
+		state := rapid.SampledFrom([]string{
+			"", StateNeedsYou, StateWorking, StateIdle, StateOffline, StateUnknown,
+		}).Draw(rt, "state")
+		pending := rapid.IntRange(0, 3).Draw(rt, "pendingInteractions")
+
+		hasCaps := rapid.Bool().Draw(rt, "hasCaps")
+		var caps *SessionCapabilities
+		if hasCaps {
+			caps = &SessionCapabilities{
+				Read:     rapid.Bool().Draw(rt, "capRead"),
+				Send:     rapid.Bool().Draw(rt, "capSend"),
+				Terminal: rapid.Bool().Draw(rt, "capTerminal"),
+				Approve:  rapid.Bool().Draw(rt, "capApprove"),
+				Close:    Bool(rapid.Bool().Draw(rt, "capClose")),
+			}
+		}
+
+		starting := rapid.Bool().Draw(rt, "starting")
+		bgWorking := rapid.Bool().Draw(rt, "bgWorking")
+		bgWaiting := rapid.Bool().Draw(rt, "bgWaiting")
+		bgTasks := rapid.SliceOfN(rapid.Custom(func(rt *rapid.T) BackgroundTask {
+			return BackgroundTask{Daemon: rapid.Bool().Draw(rt, "daemon")}
+		}), 0, 3).Draw(rt, "background")
+		subagents := rapid.SliceOfN(rapid.Custom(func(rt *rapid.T) Subagent {
+			return Subagent{Running: rapid.Bool().Draw(rt, "subagentRunning")}
+		}), 0, 3).Draw(rt, "subagents")
+		workflows := rapid.SliceOfN(rapid.Custom(func(rt *rapid.T) Workflow {
+			return Workflow{Running: rapid.Bool().Draw(rt, "workflowRunning")}
+		}), 0, 3).Draw(rt, "workflows")
+
+		s := Session{
+			SessionID:           "ext-rapid",
+			SourceKind:          src,
+			Status:              status,
+			State:               state,
+			PendingInteractions: pending,
+			Capabilities:        caps,
+			Starting:            starting,
+			BackgroundWorking:   bgWorking,
+			BackgroundWaiting:   bgWaiting,
+			Background:          bgTasks,
+			Subagents:           subagents,
+			Workflows:           workflows,
+		}
+
+		hasBlockingBg := false
+		for _, bg := range bgTasks {
+			if !bg.Daemon {
+				hasBlockingBg = true
+				break
+			}
+		}
+		hasRunningSubagent := false
+		for _, sub := range subagents {
+			if sub.Running {
+				hasRunningSubagent = true
+				break
+			}
+		}
+		hasRunningWorkflow := false
+		for _, wf := range workflows {
+			if wf.Running {
+				hasRunningWorkflow = true
+				break
+			}
+		}
+		canAnswer := caps != nil && (caps.Terminal || caps.Approve)
+		outsideOK := status == StatusBlocked &&
+			pending == 0 &&
+			!canAnswer &&
+			!starting &&
+			state != StateWorking &&
+			!bgWorking &&
+			!bgWaiting &&
+			!hasBlockingBg &&
+			!hasRunningSubagent &&
+			!hasRunningWorkflow
+
+		wantExternal := (src == SourceClaudeBg || src == SourceClaudeTerminal) && outsideOK
+		if got := s.IsUnanswerableExternalClaude(); got != wantExternal {
+			rt.Fatalf("IsUnanswerableExternalClaude = %v, want %v (s=%+v)", got, wantExternal, s)
+		}
+
+		wantBg := src == SourceClaudeBg && outsideOK
+		if got := s.IsUnanswerableClaudeBg(); got != wantBg {
+			rt.Fatalf("IsUnanswerableClaudeBg = %v, want %v (s=%+v)", got, wantBg, s)
+		}
+
+		// Verify deletion-tombstone hiding honors IsUnanswerableExternalClaude alongside
+		// timestamp, assistant, starting, pending, and explicit ArchiveChangedAt restore.
+		at := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+		deltaSec := rapid.IntRange(-2, 2).Draw(rt, "updatedDeltaSec")
+		s.UpdatedAt = at.Add(time.Duration(deltaSec) * time.Second)
+		s.Assistant = rapid.Bool().Draw(rt, "assistant")
+		if rapid.Bool().Draw(rt, "hasArchiveChangedAt") {
+			changedDelta := rapid.IntRange(-2, 2).Draw(rt, "archiveChangedDeltaSec")
+			ts := at.Add(time.Duration(changedDelta) * time.Second)
+			s.ArchiveChangedAt = &ts
+		}
+		deleted := map[string]time.Time{s.ConversationID(): at}
+		finished := status == StatusOffline || status == StatusDone || status == StatusIdle ||
+			status == StatusUnknown || status == StatusInterrupted || wantExternal
+		restored := s.ArchiveChangedAt != nil && s.ArchiveChangedAt.After(at)
+		wantHidden := !restored && finished && !starting && !s.Assistant && pending == 0 && !s.UpdatedAt.After(at)
+		if got := SessionHiddenByDeletion(s, deleted); got != wantHidden {
+			rt.Fatalf("SessionHiddenByDeletion = %v, want %v (s=%+v)", got, wantHidden, s)
+		}
+	})
 }
 
 func TestSessionIsUnanswerableExternalClaude(t *testing.T) {
