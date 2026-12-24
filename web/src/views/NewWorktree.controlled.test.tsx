@@ -291,7 +291,7 @@ describe("NewWorktree controlled mode", () => {
     // the Enter that accepts an input method's candidate does not search
     const sourceField = [...document.querySelectorAll("label")].find((l) => l.textContent === t("worktree-composer.search_source"))!;
     const sourceInput = document.getElementById(sourceField.htmlFor)!;
-    await acceptCandidate(sourceInput);
+    expect(await acceptCandidate(sourceInput)).toBe(true); // nor does it submit the form
     expect(onSearchSources).not.toHaveBeenCalled();
     await act(async () => {
       sourceInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));

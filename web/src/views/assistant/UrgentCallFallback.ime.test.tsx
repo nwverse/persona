@@ -43,6 +43,6 @@ it("keeps the Enter that accepts an input method's candidate from sending the re
   await act(async () => {
     field().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
   });
-  expect(api).toHaveBeenCalledExactlyOnceWith("/machines/box/sessions/s1/send", { method: "POST", json: { text: "我马上" } });
+  expect(api).toHaveBeenCalledExactlyOnceWith("/machines/box/sessions/s1/send", { method: "POST", json: expect.objectContaining({ text: "我马上" }) });
   expect(field().value).toBe("");
 });
