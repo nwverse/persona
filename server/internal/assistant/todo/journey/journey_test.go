@@ -386,7 +386,7 @@ func TestBuildStoryTaskFixtures(t *testing.T) {
 				if !story.RelationsKnown || story.RelationsTruncated {
 					t.Fatalf("complete Story topology is marked truncated: %+v", story)
 				}
-				for _, relation := range []assistantwire.TodoJourneyRelation{assistantwire.TodoJourneyRelationPlanOrigin, assistantwire.TodoJourneyRelationPartOf} {
+				for _, relation := range []assistantwire.TodoJourneyRelation{assistantwire.TodoJourneyRelationPlanOrigin, assistantwire.TodoJourneyRelationPartOf, assistantwire.TodoJourneyRelationCriterion} {
 					if !slices.ContainsFunc(story.Relations, func(candidate assistantwire.TodoStoryRelation) bool { return candidate.Relation == relation }) {
 						t.Errorf("typed relation %s missing from %+v", relation, story.Relations)
 					}
@@ -433,6 +433,13 @@ func TestBuildStoryTaskFixtures(t *testing.T) {
 				if len(story.PriorDecisions) != 2 || story.PriorDecisions[0].InEffect || !story.PriorDecisions[1].InEffect ||
 					story.PriorDecisions[0].Verification != assistantwire.TodoStoryVerificationReported || story.PriorDecisions[1].Verification != assistantwire.TodoStoryVerificationRecorded {
 					t.Fatalf("prior decisions = %+v", story.PriorDecisions)
+				}
+				for _, id := range []string{"decision-1", "decision-2"} {
+					if !slices.ContainsFunc(story.Relations, func(relation assistantwire.TodoStoryRelation) bool {
+						return relation.Relation == assistantwire.TodoJourneyRelationDecision && relation.To == assistantwire.TodoJourneyNodeID("decision:"+id)
+					}) {
+						t.Fatalf("decision record relation %s missing: %+v", id, story.Relations)
+					}
 				}
 			}},
 		{name: "decision pending", input: decision, status: "open", action: assistantwire.TodoJourneyActionAnswerDecision,
