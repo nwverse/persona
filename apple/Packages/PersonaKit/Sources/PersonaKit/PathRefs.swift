@@ -515,20 +515,25 @@ public nonisolated struct PathMarkdown: Sendable {
         let ns = source as NSString, limit = 1000, room = 2 * limit
         /// What reading a stretch costs, in characters: marks, code, links and lines cost the parser more than plain words.
         func weight(_ r: NSRange) -> Int { ns.substring(with: r).utf8.reduce(r.length) { $0 + ("*_~`[<\n".utf8.contains($1) ? 15 : 0) } }
-        func scalar(_ at: Int) -> Unicode.Scalar? { at >= 0 && at < ns.length ? ns.substring(with: ns.rangeOfComposedCharacterSequence(at: at)).unicodeScalars.first : nil }
+        /// The code point the parser sees at `at`, right after a mark or (`last`) right before one.
+        func scalar(_ at: Int, last: Bool = false) -> Unicode.Scalar? {
+            guard at >= 0, at < ns.length else { return nil }
+            let scalars = ns.substring(with: ns.rangeOfComposedCharacterSequence(at: at)).unicodeScalars
+            return last ? scalars.last : scalars.first
+        }
         func mark(_ at: Int) -> Bool { at >= 0 && at < ns.length && "*_~".utf16.contains(ns.character(at: at)) }
         /// Neither a space nor a sign, as the parser tells them.
-        func letter(_ at: Int) -> Bool {
-            scalar(at).map { $0.isASCII ? CharacterSet.alphanumerics.contains($0) : $0.properties.generalCategory != .spaceSeparator && !CharacterSet.punctuationCharacters.contains($0) } ?? false
+        func letter(_ at: Int, last: Bool = false) -> Bool {
+            scalar(at, last: last).map { $0.isASCII ? CharacterSet.alphanumerics.contains($0) : $0.properties.generalCategory != .spaceSeparator && !CharacterSet.punctuationCharacters.contains($0) } ?? false
         }
         func space(_ at: Int) -> Bool { scalar(at).map { "\t\n\u{0C}\r".unicodeScalars.contains($0) || $0.properties.generalCategory == .spaceSeparator } ?? true }
-        /// The far sides of the marks beside a path that a link there may make read otherwise.
-        func far(_ s: Spot) -> [Int] {
+        /// The far sides of the marks beside a path that a link there may make read otherwise: whether each is a letter.
+        func far(_ s: Spot) -> [Bool] {
             var before = s.range.location - 1, after = NSMaxRange(s.range)
             if mark(before) { let c = ns.character(at: before); while before >= 0, ns.character(at: before) == c { before -= 1 } }
             if mark(after) { let c = ns.character(at: after); while after < ns.length, ns.character(at: after) == c { after += 1 } }
-            return (before < s.range.location - 1 && letter(s.range.location) && !space(before) ? [before] : [])
-                + (after > NSMaxRange(s.range) && letter(NSMaxRange(s.range) - 1) && !space(after) ? [after] : [])
+            return (before < s.range.location - 1 && letter(s.range.location) && !space(before) ? [letter(before, last: true)] : [])
+                + (after > NSMaxRange(s.range) && letter(NSMaxRange(s.range) - 1) && !space(after) ? [letter(after)] : [])
         }
         func asks(_ s: Spot) -> Bool { !s.code && (!far(s).isEmpty || mark(s.range.location) || mark(NSMaxRange(s.range) - 1)) }
         guard spots.contains(where: asks) else { return spots }
@@ -572,12 +577,12 @@ public nonisolated struct PathMarkdown: Sendable {
                     kept = asked
                 } else if shared || asked.count > 1 {
                     for s in asked {
-                        guard left >= cost else { if !far(s).contains(where: letter) { kept.append(s) }; continue }
+                        guard left >= cost else { if !far(s).contains(true) { kept.append(s) }; continue }
                         if (!shared || emphasis([s]) == written) && emphasis(kept + [s]) == written { kept.append(s) }
                     }
                 }
             } else {
-                kept = asked.filter { !far($0).contains(where: letter) }
+                kept = asked.filter { !far($0).contains(true) }
             }
             out += here.filter { s in !asks(s) || kept.contains { $0.range == s.range } }
         }
@@ -592,8 +597,11 @@ public nonisolated struct PathMarkdown: Sendable {
         guard !u.contains(0x5C), !u.contains(0x3C) else { return nil } // an escape, a tag
         let code = codeSpans(u).map(\.whole), links = protectedRanges(in: text)
         enum Side { case space, sign, letter }
-        func side(_ at: Int) -> Side {
-            guard at >= 0, at < u.count, let c = (text as NSString).substring(with: (text as NSString).rangeOfComposedCharacterSequence(at: at)).unicodeScalars.first else { return .space }
+        /// What is beside a mark; `last`: before it, where the parser sees the last code point of a character (an emoji's selector).
+        func side(_ at: Int, last: Bool = false) -> Side {
+            guard at >= 0, at < u.count else { return .space }
+            let scalars = (text as NSString).substring(with: (text as NSString).rangeOfComposedCharacterSequence(at: at)).unicodeScalars
+            guard let c = last ? scalars.last : scalars.first else { return .space }
             if c.isASCII { return c.properties.isWhitespace ? .space : CharacterSet.alphanumerics.contains(c) ? .letter : .sign }
             return c.properties.generalCategory == .spaceSeparator ? .space : CharacterSet.punctuationCharacters.contains(c) ? .sign : .letter
         }
@@ -602,7 +610,8 @@ public nonisolated struct PathMarkdown: Sendable {
         while i < u.count {
             if let span = code.first(where: { $0.location == i }) { i = NSMaxRange(span); continue }
             guard "*_~".utf16.contains(u[i]) else { i += 1; continue }
-            if u[i] == 0x5F, side(i - 1) == .letter, side(i + 1) == .letter { i += 1; continue } // `a_b` is a word
+            if u[i] == 0x5F, side(i - 1, last: true) == .letter, side(i + 1) == .letter { i += 1; continue } // `a_b` is a word
+            if u[i] == 0x2A, i + 1 < u.count, [0x20, 0x09].contains(u[i + 1]), u[..<i].reversed().prefix(while: { $0 != 0x0A }).allSatisfy({ $0 == 0x20 }) { i += 1; continue } // a bullet
             guard u[i] == 0x2A, !links.contains(where: { NSLocationInRange(i, $0) }) else { return nil }
             let start = i
             while i < u.count, u[i] == 0x2A { i += 1 }
@@ -611,7 +620,7 @@ public nonisolated struct PathMarkdown: Sendable {
         }
         /// Whether run `n` still does its part, with a link's bracket on the sides given.
         func works(_ n: Int, before: Side? = nil, after: Side? = nil) -> Bool {
-            let b = before ?? side(runs[n].location - 1), a = after ?? side(NSMaxRange(runs[n]))
+            let b = before ?? side(runs[n].location - 1, last: true), a = after ?? side(NSMaxRange(runs[n]))
             return n % 2 == 0 ? opens(b, a) : opens(a, b)
         }
         guard runs.count % 2 == 0, runs.indices.allSatisfy({ works($0) }) else { return nil }

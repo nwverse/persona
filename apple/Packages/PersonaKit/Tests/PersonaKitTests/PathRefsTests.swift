@@ -324,6 +324,8 @@ struct ProtectedRangesTests {
                 }
             }
         }
+        // An emoji's selector is what stands beside the marks after it, the emoji's sign beside the ones before it.
+        #expect(PathMarkdown("‼️**src/a.ts** 改了").paths.isEmpty && PathMarkdown("**看 src/a.ts**‼️").paths == ["src/a.ts"])
         // The path is a link wherever else it stands.
         #expect(PathMarkdown("- **src/f1.ts**说明\n- **src/f2.ts**：说明").paths == ["src/f2.ts"])
         #expect(PathMarkdown("**见 /work/a.md**里，再看 /work/a.md。").linked { _ in true }.markdown == "**见 /work/a.md**里，再看 [/work/a.md](persona-path:/work/a.md)。")
@@ -354,7 +356,7 @@ struct ProtectedRangesTests {
 
     /// Every item of a list has its links by the same rule, the last as the first.
     @Test func aListIsLinkedAllTheWayDown() {
-        for (item, links) in [("- **修改**src/f$.ts 的入口", 1), ("- **src/f$.ts**说明", 0), ("- **src/f$.ts**：说明", 1), ("$. 跑 `make x`，**看 src/f$.ts**，再停", 1)] {
+        for (item, links) in [("- **修改**src/f$.ts 的入口", 1), ("* **修改**src/f$.ts 的入口", 1), ("*   **修改**src/f$.ts 的入口", 1), ("- **src/f$.ts**说明", 0), ("- **src/f$.ts**：说明", 1), ("$. 跑 `make x`，**看 src/f$.ts**，再停", 1)] {
             let list = (1...30).map { item.replacing("$", with: "\($0)") }.joined(separator: "\n")
             #expect(PathMarkdown(list).spots.count == 30 * links, "\(item)")
         }
