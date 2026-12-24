@@ -8,15 +8,13 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
 func listTodoDecisions(ctx context.Context, s *Service, id string) ([]db.TodoDecisionRow, error) {
-	if st := s.todoDB(); st != nil {
-		return st.ListTodoDecisions(ctx, id, false)
-	}
-	return nil, errNoDecisionStore
+	return lifecycleapi.LiveDecisions(ctx, s.todoDB(), id, errNoDecisionStore)
 }
 
 // ownerCancellationDecision verifies an existing owner answer. The supervisor

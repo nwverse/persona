@@ -87,6 +87,7 @@ import { usePublicUIPlacements, usePublicUIPlacementsReadOnly } from "../../../l
 import {
   DEFAULT_SIDEBAR_AGENTS,
   DEFAULT_SIDEBAR_CONVERSATION_INDENT,
+  NAV_CONVERSATION_CREATE_DIRECTION,
   NAV_CONVERSATION_DISPLAY,
   NAV_CONVERSATION_PINNED_SECTION,
   NAV_CONVERSATION_RECENT_SECTION,
@@ -134,6 +135,7 @@ const SidebarUsage = drawnWhenIn(lazyPage(() => import("../../UsageBars").then((
 
 const AllChatsPopover = lazyDialog(() => import("./AllChatsPopover").then((m) => m.AllChatsPopover));
 const DerivedChatsPopover = lazyDialog(() => import("../../assistant/DerivedChatsPopover").then((m) => m.DerivedChatsPopover));
+const CreateDirectionDialog = memo(lazyDialog(() => import("../../CreateDirectionDialog").then((m) => m.CreateDirectionDialog)));
 const LocalAgentsTab = lazy(() => import("../../agents/LocalAgentsTab").then((m) => ({ default: m.LocalAgentsTab })));
 // A conversation row's menu: its code is fetched once the pointer reaches the rows, so the first ⋯ or right click opens
 // it at once rather than a beat later (#23823); a lazyPage draws it on that click without a round through Suspense.
@@ -476,7 +478,11 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   }, [derivedPopover, resolvedDerivedTarget, closeDerivedPopover]);
   const chats = !!assistant && !agentsSidebar;
   const todosSupported = useStore((s) => s.todosSupported);
+  const readOnlySession = useStore((s) => s.readOnlySession);
   const hubUnreachable = useHubUnreachable();
+  const [createDirectionOpen, setCreateDirectionOpen] = useState(false);
+  const openCreateDirection = useCallback(() => setCreateDirectionOpen(true), []);
+  const closeCreateDirection = useCallback(() => setCreateDirectionOpen(false), []);
   const dimFilters = useAgentListFilters();
   const hasDimFilter = hasActiveDimensionFilters(dimFilters);
   const [includeDispatched, setIncludeDispatched] = useState(false);
@@ -589,8 +595,9 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   }, [locate.request, locate.contextValue, botmuxHidden]);
   const { convMenu, setConvMenu, onConvMenu, onMainMenu } = groups;
   if (convMenu?.main && convMenu.s.session_id !== assistant?.main) setConvMenu(null);
-  const hasDirections = !orthogonal && convPlacement.showPinnedSection && directions.length > 0;
-  const hasPinnedChats = convPlacement.showPinnedSection && (displayedPinnedChats.length > 0 || externalDirections.length > 0);
+  const canCreateDirection = convPlacement.showCreateDirection && !readOnlySession && !hubUnreachable;
+  const hasDirections = !orthogonal && convPlacement.showPinnedSection && (directions.length > 0 || canCreateDirection);
+  const hasPinnedChats = convPlacement.showPinnedSection && (displayedPinnedChats.length > 0 || externalDirections.length > 0 || (orthogonal && canCreateDirection));
   const hasPinnedSection = hasDirections || hasPinnedChats;
   const showTagGroups = convPlacement.showTagGroups && hasPinnedTags;
   const showRecent = convPlacement.showRecentSection;
@@ -930,6 +937,8 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                                       activeId={activeDirectionId(orthogonalPinnedEntries, revealKey)}
                                       counts={counts}
                                       maxVisible={0}
+                                      onCreateDirection={canCreateDirection ? openCreateDirection : undefined}
+                                      createPlacementId={NAV_CONVERSATION_CREATE_DIRECTION}
                                     />
                                   ) : (
                                     <>
@@ -947,6 +956,8 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                                           isHiddenFiledSession={isHiddenFiledSession}
                                           activeId={activeDirectionId(directions, revealKey)}
                                           counts={counts}
+                                          onCreateDirection={canCreateDirection ? openCreateDirection : undefined}
+                                          createPlacementId={NAV_CONVERSATION_CREATE_DIRECTION}
                                         />
                                       )}
                                       {hasPinnedChats && (
@@ -1183,6 +1194,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
           <ConversationGroupEditor key={groups.editor.action.opId} source={groups.editor} conversations={groupableChats} onClose={groups.closeEditor} />
         </Suspense>
       )}
+      <CreateDirectionDialog open={createDirectionOpen} onClose={closeCreateDirection} onNavigate={onNavigate} />
       {/* what a module keeps live away from its page (a voice call, #20622): nothing is drawn while nothing is */}
       <ShellLive place="sidebar" />
       {/* hub update notice (#30097): quiet single-line footer strip, outside every fold */}

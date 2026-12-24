@@ -86,13 +86,21 @@ func TestTemplateSettingsDryRunThenApply(t *testing.T) {
 }
 
 // Items a template may not change are answered one by one and the rest still run: a key this manager does not write,
-// a setting that grants permissions or alters outbound safeguards (standing authorizations, outbound identity,
-// outbound_user_confirm, outbound_privacy, agent_communication, inbox_automation, tasks.trust, direction prompts),
+// a Tier3HardRedLine setting (outbound safeguards, autonomy/delivery/spend/retention/module red lines) or dedicated
+// owner-approval setting (standing authorizations, outbound identity, outbound_user_confirm, outbound_privacy,
+// outbound_compose_mode, outbound_doc_brief_mode, agent_communication, inbox_automation, tasks.trust, direction prompts),
 // or a value or action its setter refuses.
 func TestTemplateSettingsStatuses(t *testing.T) {
 	hub := newBatchTestHub("en", false)
 	store := &platformtest.MemStore{}
 	s := newBatchService(t, hub, store)
+
+	// Pre-enable outbound_compose_mode and outbound_doc_brief_mode so non-dry-run apply below proves stored
+	// owner-enabled safeguards remain unmodified when a template attempts to switch them off.
+	if rec := assistantHTTPRequest(t, s, http.MethodPut, "/api/v1/assistant", "assistant", "full",
+		`{"outbound_compose_mode":"enforce","outbound_doc_brief_mode":"enforce"}`); rec.Code != http.StatusOK {
+		t.Fatalf("seed outbound compose/doc_brief modes: %d %s", rec.Code, rec.Body.String())
+	}
 
 	body := `{"dry_run":true,"settings":[
 		{"key":"no.such.setting","value":1},
@@ -100,8 +108,19 @@ func TestTemplateSettingsStatuses(t *testing.T) {
 		{"key":"assistant.outbound_identity","value":"user"},
 		{"key":"assistant.outbound_user_confirm","value":false},
 		{"key":"assistant.outbound_privacy","value":"off"},
+		{"key":"assistant.outbound_compose_mode","value":"off"},
+		{"key":"assistant.outbound_doc_brief_mode","value":"off"},
 		{"key":"assistant.agent_communication","value":true},
 		{"key":"assistant.inbox_automation","value":{}},
+		{"key":"assistant.orchestration_policy","value":"autonomous"},
+		{"key":"assistant.delivery_gate","value":"off"},
+		{"key":"assistant.spending_cap","value":{"enabled":false}},
+		{"key":"assistant.workflow_budget","value":{"mode":"off"}},
+		{"key":"assistant.modules","value":{}},
+		{"key":"modules","value":{}},
+		{"key":"assistant.recording_audio_days","value":1},
+		{"key":"assistant.recording_text_days","value":1},
+		{"key":"assistant.minutes_days","value":1},
 		{"key":"tasks.trust","action":"add","value":{"machine":"server","directory":"/tmp/project"}},
 		{"key":"direction.demo.prompt","value":"override"},
 		{"key":"assistant.main_tasks_quiet","value":"loud"},
@@ -111,6 +130,17 @@ func TestTemplateSettingsStatuses(t *testing.T) {
 	code, got := callTemplateSettings(t, s, body, "full")
 	want := []string{
 		settings.TemplateStatusUnsupported,
+		settings.TemplateStatusNotAllowed,
+		settings.TemplateStatusNotAllowed,
+		settings.TemplateStatusNotAllowed,
+		settings.TemplateStatusNotAllowed,
+		settings.TemplateStatusNotAllowed,
+		settings.TemplateStatusNotAllowed,
+		settings.TemplateStatusNotAllowed,
+		settings.TemplateStatusNotAllowed,
+		settings.TemplateStatusNotAllowed,
+		settings.TemplateStatusNotAllowed,
+		settings.TemplateStatusNotAllowed,
 		settings.TemplateStatusNotAllowed,
 		settings.TemplateStatusNotAllowed,
 		settings.TemplateStatusNotAllowed,
@@ -131,18 +161,26 @@ func TestTemplateSettingsStatuses(t *testing.T) {
 			t.Errorf("item %d (%s): %s, want %s (%+v)", i, got[i].Key, got[i].Status, status, got[i])
 		}
 	}
-	if got[9].Error == "" || got[10].Error == "" {
-		t.Errorf("refused items say why: %+v %+v", got[9], got[10])
+	if got[20].Error == "" || got[21].Error == "" {
+		t.Errorf("refused items say why: %+v %+v", got[20], got[21])
 	}
 
-	// Verify none of the excluded outbound safeguards can be written via non-dry-run apply either.
+	// Verify none of the excluded outbound safeguards or Tier3 red-line settings can be written via non-dry-run apply either.
 	applyBody := `{"settings":[
 		{"key":"assistant.outbound_user_confirm","value":false},
 		{"key":"assistant.outbound_privacy","value":"off"},
-		{"key":"assistant.agent_communication","value":true}
+		{"key":"assistant.outbound_compose_mode","value":"off"},
+		{"key":"assistant.outbound_doc_brief_mode","value":"off"},
+		{"key":"assistant.agent_communication","value":true},
+		{"key":"assistant.orchestration_policy","value":"autonomous"},
+		{"key":"assistant.delivery_gate","value":"off"},
+		{"key":"assistant.spending_cap","value":{"enabled":false}},
+		{"key":"assistant.workflow_budget","value":{"mode":"off"}},
+		{"key":"assistant.recording_audio_days","value":1},
+		{"key":"modules","value":{"disabled":["briefing"]}}
 	]}`
 	code, got = callTemplateSettings(t, s, applyBody, "full")
-	if code != http.StatusOK || len(got) != 3 {
+	if code != http.StatusOK || len(got) != 11 {
 		t.Fatalf("apply excluded: %d %+v", code, got)
 	}
 	for i, item := range got {
@@ -160,6 +198,38 @@ func TestTemplateSettingsStatuses(t *testing.T) {
 	var agentComm bool
 	if found, _ := store.Setting(t.Context(), "assistant.agent_communication", &agentComm); found {
 		t.Fatalf("excluded assistant.agent_communication was written: %v", agentComm)
+	}
+	rec := assistantHTTPRequest(t, s, http.MethodGet, "/api/v1/assistant", "assistant", "full", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/assistant: %d %s", rec.Code, rec.Body.String())
+	}
+	var profileView struct {
+		OutboundComposeMode  string `json:"outbound_compose_mode"`
+		OutboundDocBriefMode string `json:"outbound_doc_brief_mode"`
+		OrchestrationPolicy  string `json:"orchestration_policy"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &profileView); err != nil {
+		t.Fatal(err)
+	}
+	if profileView.OutboundComposeMode != "enforce" {
+		t.Fatalf("excluded assistant.outbound_compose_mode was modified: got %q, want enforce", profileView.OutboundComposeMode)
+	}
+	if profileView.OutboundDocBriefMode != "enforce" {
+		t.Fatalf("excluded assistant.outbound_doc_brief_mode was modified: got %q, want enforce", profileView.OutboundDocBriefMode)
+	}
+	if profileView.OrchestrationPolicy == "autonomous" {
+		t.Fatalf("excluded assistant.orchestration_policy was escalated to %q", profileView.OrchestrationPolicy)
+	}
+	for _, untouched := range []string{
+		settings.DeliveryGateKey,
+		settings.SpendingCapSettingToolKey,
+		settings.WorkflowBudgetSettingToolKey,
+		"modules",
+	} {
+		var raw json.RawMessage
+		if found, _ := store.Setting(t.Context(), untouched, &raw); found {
+			t.Fatalf("excluded key %s was written: %s", untouched, raw)
+		}
 	}
 }
 
