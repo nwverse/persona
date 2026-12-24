@@ -837,3 +837,76 @@ func TestSyncWaitsWhenTheModuleOnlyFails(t *testing.T) {
 		srv.Close()
 	}
 }
+
+func TestSyncReopeningAnOldIssueReopensItsTodo(t *testing.T) {
+	w := newSyncWorld(t)
+	w.on(syncAuto, false, false)
+	w.todo("todo_1", "Renew the lease", nil)
+	w.mustRun()
+	w.set("todo_1", "done_at", w.now.Format(time.RFC3339))
+	w.mustRun()
+	w.now = w.now.Add(60 * 24 * time.Hour)
+	w.mustRun()
+	w.each(func(it *syncIssue) { it.State, it.UpdatedAt = syncStates["st-todo"], w.now.Format(time.RFC3339) })
+	w.mustRun()
+	if w.get("todo_1", "done_at") != nil {
+		t.Fatal("reopening the issue was missed")
+	}
+	w.quiet()
+}
+
+// However many pairs were settled long ago, a run asks for one page of them, and each has its turn.
+func TestSyncLooksAtOldPairsInTurn(t *testing.T) {
+	w := newSyncWorld(t)
+	w.on(syncAuto, false, false)
+	const pairs = 2*syncPageSize + 7
+	old, at := w.now.Add(-90*24*time.Hour).Format(time.RFC3339), w.now
+	w.press(func(st *syncState) {
+		for i := range pairs {
+			id, todo := fmt.Sprintf("issue-%03d", i), fmt.Sprintf("todo_%03d", i)
+			side := syncSide{Title: "Old " + id, Status: statusDone, Version: old}
+			st.Links[id] = syncLink{IssueID: id, TodoID: todo, Identifier: id, From: fromPersona, TeamID: "team-eng", Persona: side, Linear: side, Attached: true, Noted: true, CreatedAt: at}
+		}
+	})
+	for i := range pairs {
+		id, todo := fmt.Sprintf("issue-%03d", i), fmt.Sprintf("todo_%03d", i)
+		w.todo(todo, "Old "+id, map[string]any{"done_at": old})
+		w.issue(id, "Old "+id, "st-done")
+		w.edit(func() { w.issues[id].CreatedAt, w.issues[id].UpdatedAt = old, old })
+	}
+	w.each(func(it *syncIssue) { it.State, it.UpdatedAt = syncStates["st-todo"], w.now.Format(time.RFC3339) })
+	open := func() (n int) {
+		w.edit(func() {
+			for _, row := range w.todos {
+				if row["done_at"] == nil {
+					n++
+				}
+			}
+		})
+		return n
+	}
+	for run, want := range []int{syncPageSize, 2 * syncPageSize, pairs} {
+		w.mustRun()
+		if got := open(); got != want {
+			t.Fatalf("run %d: %d reopened, want %d", run+1, got, want)
+		}
+	}
+	w.quiet()
+}
+
+// Nothing is said about an old pair whose issue is gone: both sides were closed long ago.
+func TestSyncAnOldPairWhoseIssueIsGoneStaysQuiet(t *testing.T) {
+	w := newSyncWorld(t)
+	w.on(syncAuto, false, false)
+	w.todo("todo_1", "Renew the lease", nil)
+	w.mustRun()
+	w.set("todo_1", "done_at", w.now.Format(time.RFC3339))
+	w.mustRun()
+	w.now = w.now.Add(60 * 24 * time.Hour)
+	w.edit(func() { clear(w.issues) })
+	w.mustRun()
+	if l := w.link(); l.Ended || l.Notice != "" {
+		t.Fatalf("%+v", l)
+	}
+	w.quiet()
+}

@@ -123,6 +123,8 @@ you pick it. Everything else goes on.
 
 It runs every five minutes, and within half a minute of a to-do changing. Polling needs no
 public address, which a Linear webhook would. A rate limit doubles the wait, up to an hour.
+A pair closed on both sides whose issue has not changed for a month is looked at in turn, 50 of
+them a run, so reopening one of many in Linear can take longer to arrive.
 An item that keeps failing is stepped over; three in a row end the run. Links wait while the
 key cannot see their team, and the sync pauses when the key belongs to another workspace.
 After you choose another team, new items go there; pairs already linked stay in step where they
