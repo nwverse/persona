@@ -1026,6 +1026,7 @@ var codexWrapperKeys = map[string]string{
 	"wrapper_remote":      "node-codex-start.wrapper_remote",
 	"wrapper_arguments":   "node-codex-start.wrapper_arguments",
 	"wrapper_lookup":      "node-codex-start.wrapper_lookup",
+	"wrapper_unreadable":  "node-codex-start.wrapper_unreadable",
 	"wrapper_permissions": "node-codex-start.wrapper_permissions",
 	"wrapper_unverified":  "node-codex-start.wrapper_unverified",
 	"wrapper_hook":        "node-codex-start.wrapper_hook",
