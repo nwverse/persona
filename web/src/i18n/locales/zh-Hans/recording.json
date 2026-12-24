@@ -387,6 +387,7 @@
   "companion_review_jump": "跳转到 {time} 处的字幕",
   "companion_review_pending": "正在生成回答…",
   "companion_review_failed": "这次提问没能获得回答。",
+  "companion_review_main_chat": "已发往主对话查看回复。",
   "meet_screenshot": "截图",
   "meet_add_image": "添加图片",
   "meet_photos": "会议照片",

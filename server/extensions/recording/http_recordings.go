@@ -795,9 +795,13 @@ func (a *recordingAPI) buildLiveResponse(ctx context.Context, id string, lc *doc
 			at := lc.Live.HighlightsAt
 			out.HighlightsAt = &at
 		}
-		snap := a.app.readCompanionPolicy(ctx, id)
-		expView := resolveExplainerView(lc.Live.Explainer, snap)
-		out.Explainer = &expView
+		snap, policyErr := a.app.readCompanionPolicy(ctx, id)
+		if policyErr == nil && snap.LiveExplainerSupported {
+			expView := resolveExplainerView(lc.Live.Explainer, snap)
+			out.Explainer = &expView
+		} else {
+			delete(out.Revs, "explainer")
+		}
 		explanations := lc.Live.Explanations
 		if explanations == nil {
 			explanations = []docwriter.LiveExplanation{}
@@ -812,9 +816,11 @@ func (a *recordingAPI) buildLiveResponse(ctx context.Context, id string, lc *doc
 			privateAsks = []docwriter.PrivateAsk{}
 		}
 		out.PrivateAsks = &privateAsks
-		paEnabled := privateAskEnabledFromPolicy(snap)
-		out.PrivateAskEnabled = &paEnabled
-		out.PrivateAskMode = privateAskModeFromPolicy(snap)
+		if policyErr == nil {
+			paEnabled := privateAskEnabledFromPolicy(snap)
+			out.PrivateAskEnabled = &paEnabled
+			out.PrivateAskMode = privateAskModeFromPolicy(snap)
+		}
 		if lc.Transcription != nil && lc.Transcription.Mode == "hub" && a.app.capture != nil {
 			if in := a.app.capture.Interim(id); in != nil && time.Since(in.At) <= 10*time.Second {
 				out.Interim = &interimView{Start: in.Start, Text: in.Text}

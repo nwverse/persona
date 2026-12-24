@@ -396,8 +396,11 @@ export interface LiveExplanation {
 export interface PrivateAsk {
   id: string;
   question: string;
+  mode?: "direct" | "main_chat" | string;
   at?: number;
   clock?: string;
+  conversation?: { machine_id: string; session_id: string };
+  client_msg_id?: string;
   ref_explanation_id?: string;
   ref_term?: string;
   ref_at?: number;
