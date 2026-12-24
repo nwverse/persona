@@ -223,9 +223,9 @@ export interface TodoExecutionPermission {
    * Why an offer whose reason is unverified could not be verified, so the card can say what to do: agent_unknown (its
    * computer, launcher and workspace resolved but nothing proves which agent the launcher runs), agent_settings (the
    * agent's own settings decide its permission, so there is no mode Persona could grant), computer_offline (its
-   * computer is not connected), target_unresolved (its computer, folder, launcher or conversation could not be
-   * settled, or changed since the card). Omitted for any other reason; a client shows its generic sentence for a
-   * value it does not know.
+   * computer is not connected), target_unresolved (its computer, folder or launcher could not be settled),
+   * card_outdated (the task's conversation or folder is no longer the one the card was raised for). Omitted for any
+   * other reason; a client shows its generic sentence for a value it does not know.
    */
   unverified_cause?: string;
   workspace?: string;

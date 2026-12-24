@@ -49,6 +49,8 @@ function restrictionCopy(offer: TodoExecutionPermission, machine: string): { why
       return { why: t("assistant-tasks.plan_permission_offline", { name: machine }), next: t("assistant-decisionrow.execution_offline_next") };
     case "target_unresolved":
       return { why: t("assistant-tasks.plan_permission_target"), next: t("assistant-decisionrow.execution_target_next") };
+    case "card_outdated":
+      return { why: t("assistant-decisionrow.execution_outdated"), next: t("assistant-decisionrow.execution_outdated_next") };
   }
   return { why: t("assistant-decisionrow.execution_unverified") };
 }

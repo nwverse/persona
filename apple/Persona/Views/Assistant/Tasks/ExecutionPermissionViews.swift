@@ -72,13 +72,16 @@ nonisolated enum AgentPermissionCopy {
                     String(localized: "To go on: have Persona close this read-only task and start a new one, and confirm the permission yourself on its Start card. Or switch to a launcher it recognizes, such as Claude Code or Codex. [Agent Permissions]"))
         case (_, "agent_settings"):
             return (String(localized: "This Agent’s own settings decide its permission, so Persona can’t allow it here. [Agent Permissions]"),
-                    String(localized: "Tell Persona to close this read-only task and start a new one. [Agent Permissions]"))
+                    String(localized: "To go on: have Persona close this read-only task and start a new one. [Agent Permissions]"))
         case (_, "computer_offline"):
             return (String(localized: "\(machine) isn’t connected right now. [Agent Permissions]"),
-                    String(localized: "Choose this once the computer is back, or ask Persona to use another one. [Agent Permissions]"))
+                    String(localized: "Choose this once the computer is back. To use another one, have Persona start a new task. [Agent Permissions]"))
         case (_, "target_unresolved"):
             return (String(localized: "Persona couldn’t settle ahead of time the computer, folder or launcher this task needs. [Agent Permissions]"),
-                    String(localized: "Tell Persona which computer and folder to use, and ask it for a new card. [Agent Permissions]"))
+                    String(localized: "To go on: have Persona close this read-only task and start a new one that names the computer and folder. [Agent Permissions]"))
+        case (_, "card_outdated"):
+            return (String(localized: "This card no longer matches the task’s current conversation or folder. [Agent Permissions]"),
+                    String(localized: "Ask Persona for a new card. [Agent Permissions]"))
         default:
             return (String(localized: "Couldn’t verify permissions. Refresh and try again. [Agent Permissions]"), nil)
         }

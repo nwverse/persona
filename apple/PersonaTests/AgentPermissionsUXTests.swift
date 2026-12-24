@@ -70,7 +70,7 @@ import PersonaWire
         #expect(copy("agent_unknown").why.contains("cc-wrap"))
         #expect(copy("agent_unknown", launcher: nil).why != copy("agent_unknown").why)
         #expect(copy("computer_offline").why.contains("Build box"))
-        let causes = ["agent_unknown", "agent_settings", "computer_offline", "target_unresolved"]
+        let causes = ["agent_unknown", "agent_settings", "computer_offline", "target_unresolved", "card_outdated"]
         #expect(Set(causes.map { copy($0).why }).count == causes.count)
         #expect(Set(causes.compactMap { copy($0).next }).count == causes.count)
         #expect(!causes.contains { copy($0).why == generic.why })

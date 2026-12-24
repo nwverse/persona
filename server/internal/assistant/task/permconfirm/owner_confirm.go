@@ -22,6 +22,7 @@ const (
 	CauseComputerOffline  = "computer_offline"  // its computer is not connected
 	CauseTargetUnresolved = "target_unresolved" // its computer, folder, launcher or role steps could not be settled
 	CauseAgentSettings    = "agent_settings"    // on a decision card only: the agent's own settings decide its permission
+	CauseCardOutdated     = "card_outdated"     // on a decision card only: the task's conversation or folder is another now
 )
 
 // Unverified is p blocked as unverified for cause.

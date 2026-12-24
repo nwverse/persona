@@ -283,6 +283,7 @@ describe("a decision in the Needs you tray", () => {
     ["agent_settings", () => t("assistant-decisionrow.execution_agent_settings"), "assistant-decisionrow.execution_new_task_next"],
     ["computer_offline", () => t("assistant-tasks.plan_permission_offline", { name: "demo" }), "assistant-decisionrow.execution_offline_next"],
     ["target_unresolved", () => t("assistant-tasks.plan_permission_target"), "assistant-decisionrow.execution_target_next"],
+    ["card_outdated", () => t("assistant-decisionrow.execution_outdated"), "assistant-decisionrow.execution_outdated_next"],
   ] as const)("says why an unverified offer is blocked and what to do: %s", async (cause, why, next) => {
     ask = repairDecision([]);
     Object.assign(ask.options![0].execution_permission!, { reason: "unverified", unverified_cause: cause, launcher: "cc-wrap" });

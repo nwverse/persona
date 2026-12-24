@@ -223,7 +223,7 @@ func RefreshAskOptionOffers(ctx context.Context, todo string, options []assistan
 	for i, o := range cloned {
 		if o.ExecutionPermission != nil {
 			if offer == nil || offer.Workspace != o.ExecutionPermission.Workspace {
-				cloned[i].ExecutionPermission = &assistantwire.TodoExecutionPermission{Mode: proto.ModeDefault, Source: "device", Reason: "unverified", UnverifiedCause: CauseTargetUnresolved, AllowedModes: []string{}}
+				cloned[i].ExecutionPermission = &assistantwire.TodoExecutionPermission{Mode: proto.ModeDefault, Source: "device", Reason: "unverified", UnverifiedCause: CauseCardOutdated, AllowedModes: []string{}}
 			} else {
 				cloned[i].ExecutionPermission = offer
 			}
