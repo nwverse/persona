@@ -26,8 +26,8 @@ func ciWaitIntent(w *proto.WorkState) bool { return agentdelivery.CIWaitIntent(w
 func startCIWatch(c proto.Session, e *db.SessionWork, now time.Time, ask, reply string) {
 	agentdelivery.StartCIWatch(c, e, now, ask, reply)
 }
-func ciCheckNames(names []string) string          { return agentdelivery.CICheckNames(names) }
-func sameCIWatch(a, b db.SessionWork) bool        { return agentdelivery.SameCIWatch(a, b) }
+func ciCheckNames(names []string) string   { return agentdelivery.CICheckNames(names) }
+func sameCIWatch(a, b db.SessionWork) bool { return agentdelivery.SameCIWatch(a, b) }
 func keepCIWatch(e *db.SessionWork, now time.Time, repo string, number int) {
 	agentdelivery.KeepCIWatch(e, now, repo, number)
 }
