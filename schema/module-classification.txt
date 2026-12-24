@@ -802,6 +802,7 @@ go server/internal/hub/httpauth/healthstatus core
 go server/internal/hub/hubttft core
 go server/internal/hub/inboxdelta core
 go server/internal/hub/inboxdelta/deltatest core
+go server/internal/hub/jsoncut core
 go server/internal/hub/keptentry core
 go server/internal/hub/lookupload core
 go server/internal/hub/machinecards core
