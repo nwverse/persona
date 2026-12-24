@@ -6972,6 +6972,28 @@ type SyncHealth struct {
 	LastP1At time.Time `json:"last_p1_at,omitzero"`
 }
 
+// ConnectorToolAccess: domain-neutral read/write classification projected by Persona's manager on the tool list from
+// extmgr.ToolAccess plus the built-in read-only table (empty/omitted means unknown, treated fail-closed as write).
+// A value this side does not know keeps its raw string and is not Valid.
+type ConnectorToolAccess string
+
+const (
+	ConnectorToolAccessRead  ConnectorToolAccess = "read"
+	ConnectorToolAccessWrite ConnectorToolAccess = "write"
+)
+
+// ConnectorToolAccesses are the values of ConnectorToolAccess, in order.
+var ConnectorToolAccesses = []ConnectorToolAccess{ConnectorToolAccessRead, ConnectorToolAccessWrite}
+
+// Valid reports whether v is one of ConnectorToolAccesses.
+func (v ConnectorToolAccess) Valid() bool {
+	switch v {
+	case ConnectorToolAccessRead, ConnectorToolAccessWrite:
+		return true
+	}
+	return false
+}
+
 // ConnectorTool: A read tool (tools.list) or a write (actions.list): its name starts with <connector id>_.
 type ConnectorTool struct {
 	Name        string `json:"name"`
@@ -6991,10 +7013,8 @@ type ConnectorTool struct {
 	// demand through the guide (#11078). A connector does not need to send it; the manager sets it on every list
 	// whatever a connector sent.
 	WorkGuideTool bool `json:"work_guide_tool,omitempty"`
-	// Domain-neutral read/write classification projected by Persona's manager on the tool list from extmgr.ToolAccess
-	// plus the built-in read-only table (empty/omitted means unknown, treated fail-closed as write). A connector does
-	// not need to send it; the manager sets it on every list.
-	Access string `json:"access,omitempty"`
+	// A connector does not need to send it; the manager sets it on every list.
+	Access ConnectorToolAccess `json:"access,omitempty"`
 }
 
 // ConnectorTools: tools.list and actions.list.
@@ -8723,6 +8743,7 @@ type ChannelTargetOverride struct {
 	Kind      string           `json:"kind"`
 	MachineID ChannelMachineID `json:"machine_id,omitempty"`
 	SessionID string           `json:"session_id,omitempty"`
+	Title     string           `json:"title,omitempty"`
 }
 
 // ChannelGuestIdentity: an opt-in private-DM visitor identity reported by larkx. The manager verifies it against
@@ -12415,7 +12436,7 @@ type StorageBlobReadResult struct {
 	Eof    bool   `json:"eof"`
 }
 
-type Record struct {
+type StorageRecord struct {
 	Key        string `json:"key"`
 	Revision   string `json:"revision"`
 	Seq        string `json:"seq"`
@@ -12424,9 +12445,9 @@ type Record struct {
 }
 
 type RecordLookup struct {
-	Key    string  `json:"key"`
-	Found  bool    `json:"found"`
-	Record *Record `json:"record,omitempty"`
+	Key    string         `json:"key"`
+	Found  bool           `json:"found"`
+	Record *StorageRecord `json:"record,omitempty"`
 }
 
 type RecordsGetParams struct {
@@ -12451,10 +12472,10 @@ type RecordsScanParams struct {
 }
 
 type RecordsScanResult struct {
-	HighSeq    string   `json:"high_seq"`
-	Records    []Record `json:"records"`
-	NextCursor string   `json:"next_cursor,omitempty"`
-	HasMore    bool     `json:"has_more"`
+	HighSeq    string          `json:"high_seq"`
+	Records    []StorageRecord `json:"records"`
+	NextCursor string          `json:"next_cursor,omitempty"`
+	HasMore    bool            `json:"has_more"`
 }
 
 type RecordGuard struct {
@@ -17437,7 +17458,7 @@ var newDef = map[string]func() any{
 	"StorageBlobFinishResult":             func() any { return new(StorageBlobFinishResult) },
 	"StorageBlobReadParams":               func() any { return new(StorageBlobReadParams) },
 	"StorageBlobReadResult":               func() any { return new(StorageBlobReadResult) },
-	"Record":                              func() any { return new(Record) },
+	"StorageRecord":                       func() any { return new(StorageRecord) },
 	"RecordLookup":                        func() any { return new(RecordLookup) },
 	"RecordsGetParams":                    func() any { return new(RecordsGetParams) },
 	"RecordsGetResult":                    func() any { return new(RecordsGetResult) },

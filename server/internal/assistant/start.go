@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/missingreply"
-	"io"
 	"net/http"
 	"path"
 	"slices"
@@ -28,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
+	"github.com/nwverse/persona/server/internal/assistant/sessionauth/sessionprofile"
 	assistantsettings "github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/startops"
@@ -546,7 +546,7 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 	}
 	if p.GuestTools != nil {
 		// The node starts it with no built-in tools and only these of Persona's (node/assistant_guest.go).
-		params["guest"] = larkxdm.StartGuestParam(p.GuestLarkxDM, p.GuestTools)
+		params["guest"] = larkxdm.StartGuestParamFor(p.GuestLarkxDM, p.GuestGroup, p.GuestTools)
 	}
 	if p.NewSessionID != "" {
 		params["new_session_id"] = p.NewSessionID // node/assistant_guest.go: under this id, once
@@ -616,6 +616,12 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 		params["permission_mode"] = mode
 	case p.GuestTools != nil:
 		params["permission_mode"] = ""
+	case sessionprofile.IsRouterContext(ctx):
+		mode, _, modeErr := sessionprofile.ResolveStartPermissionMode(ctx, explicitPermission)
+		if modeErr != nil {
+			return proto.Session{}, false, modeErr
+		}
+		params["permission_mode"] = mode
 	default:
 		mode, _ := params["permission_mode"].(string)
 		if mode == "" {
@@ -691,6 +697,7 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 	}
 	s.readiness().StartRefused(ctx, machine, used, err) // Claude Code or the launcher missing: the readiness's claude step
 	if err != nil {
+		s.models().NoteAssistantSignInRefusal(ctx, machine, used, params, err)
 		if d, ok := s.device(ctx, machine); ok {
 			err = apierr.OnMachine(err, d.Name) // claude_missing on a sample user's MacBook (docs/assistant/onboarding.md 4.6)
 		}
@@ -789,13 +796,10 @@ func (s *Service) startPurposePermissionModeSupported(ctx context.Context, machi
 	return true
 }
 
-// start starts a conversation: on p.MachineID ("" the assistant's machine), or the main conversation.
+// start is assistant.start's core entry: on p.MachineID ("" the assistant's machine), or the main conversation.
 func (s *Service) start(ctx context.Context, p StartParams) (proto.Session, error) {
-	if p.Main && p.Space != "" {
-		return proto.Session{}, badRequest(errors.New("a space has no main conversation"))
-	}
-	if p.GuestTools != nil && (p.Main || p.Space != "") {
-		return proto.Session{}, badRequest(errors.New("a guest conversation is neither the main one nor in a space"))
+	if err := startops.ValidateStart("", p.Space, "", p.Main, p.GuestTools != nil, nil, nil, nil); err != nil {
+		return proto.Session{}, badRequest(err)
 	}
 	if p.Space == SpaceHealth && !s.healthOn() {
 		return proto.Session{}, badRequest(errHealthDisabled)
@@ -806,9 +810,21 @@ func (s *Service) start(ctx context.Context, p StartParams) (proto.Session, erro
 	return s.startConversationOn(ctx, p, false)
 }
 
+func (s *Service) beginPageRoutineStart(ctx context.Context, machine string, p StartParams, main bool) string {
+	if p.Origin != OriginTask {
+		return ""
+	}
+	source := s.startModelSource(ctx, p, main)
+	return s.pageRoutine().Begin(ctx, machine, source.Routine, p.OriginRef, p.NewSessionID)
+}
+
 func (s *Service) startConversationOn(ctx context.Context, p StartParams, main bool) (sess proto.Session, err error) {
 	if p.Space == SpaceHealth && !s.healthOn() {
 		return proto.Session{}, badRequest(errHealthDisabled)
+	}
+	spec, err := sessionprofile.ValidateStart(p.SessionProfile, p.SystemPrompt, main, p.GuestTools != nil, p.Task, p.Space)
+	if err != nil {
+		return proto.Session{}, badRequest(err)
 	}
 	machine := p.MachineID
 	if machine == "" {
@@ -827,10 +843,20 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 	}
 	// MCP discovery and the first assistant.context can arrive before assistant.send returns its session ID.
 	// Keep the manager's authorization and in-flight start space until origin and space are recorded.
+	var finishProfile func(string, string, error) error
+	p.NewSessionID, finishProfile, err = s.startingAssistants.Profiles().PrepareStart(ctx, s.store(), s.canonical(machine), p.NewSessionID, p.StartOpID.String(), spec, newGuestSessionID)
+	if err != nil {
+		return proto.Session{}, err
+	}
+	defer func() {
+		err = sessionprofile.JoinFinishError(err, finishProfile(s.canonical(sess.MachineID), sess.SessionID, err))
+	}()
 	origin := convOrigin{MachineID: machine, Origin: firstNonEmpty(p.Origin, OriginUser), Ref: p.OriginRef, Ext: p.OpenedBy, Visitor: p.Visitor, DM: p.DMVisitor}
 	ownerStart := origin.Origin == OriginUser && origin.Ext == "" && p.GuestTools == nil && !origin.Visitor && origin.DM == ""
 	catalog := sessionauth.NewStartCatalog(p.Space, origin.Origin, ownerStart, outwardOrigin(&origin) || origin.DM != "")
 	defer s.startingAssistants.Begin(s.canonical(machine), p.NewSessionID, catalog)()
+	defer s.startingAssistants.Profiles().BeginStart(s.canonical(machine), p.NewSessionID, spec)()
+	ctx = sessionprofile.WithStartSpec(ctx, spec)
 	pendingPageStart := s.beginPageRoutineStart(ctx, machine, p, main)
 	defer func() { s.pageRoutine().Finish(ctx, pendingPageStart, err) }()
 	if p.Origin == OriginAside { // a runtime side picks its id before originSet can hold it (aside_policy.go)
@@ -897,19 +923,23 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 	if err = s.noteOrigin(ctx, sess.SessionID, origin); err != nil && p.DMVisitor != "" {
 		return sess, err // a visitor's is noted theirs, or its start fails
 	}
+	if err = finishProfile(s.canonical(sess.MachineID), sess.SessionID, nil); err != nil {
+		return sess, err
+	}
 	// Its space, for when no computer lists it (conversation_space.go).
 	s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: sess.MachineID, SessionID: sess.SessionID, Space: p.Space}})
 	s.setConversationOriginDevice(sess.SessionID, string(p.OriginDeviceID))
 	return sess, nil
 }
 
-// startRuns is the agent launcher runs on machine, the machine's engine, and whether a start there picks its own session
-// id (Claude's desktop app, an external or a runtime's launcher, a node before nodeproto.StartSessionID): larkxdm KeepStart.
+// startRuns reports the agent, engine and whether the session ID could escape visitor attribution.
 func (s *Service) startRuns(ctx context.Context, machine, launcher string) (string, string, bool) {
 	m, _ := s.device(ctx, machine)
 	nodes, announces := s.logicalHistory().PhysicalDevices().(nodeAnnouncer)
-	return s.models().LauncherAgent(ctx, machine, launcher), m.Engine, launcher == models.ClaudeDesktopLauncher || proto.IsExternalLauncher(launcher) ||
-		s.models().LauncherRuntimeSource(ctx, machine, launcher) != "" || announces && s.devs.Has(machine) && !nodes.NodeAnnounced(machine, nodeproto.StartSessionID)
+	old := announces && s.devs.Has(machine) && !nodes.NodeAnnounced(machine, nodeproto.StartSessionID)
+	old = old || launcher == "codex" && !s.nodeAnnounced(machine, nodeproto.VisitorCodex)
+	return s.models().VisitorStartLauncher(ctx, machine, launcher, m.Engine, old, announces && nodes.NodeAnnounced(machine, nodeproto.VisitorPiStart),
+		announces && nodes.NodeAnnounced(machine, nodeproto.VisitorBinding))
 }
 
 // startConversation starts a new conversation of the assistant's own (the background supervisor's, a scheduled task's,
@@ -988,6 +1018,7 @@ type mainHandoff struct {
 		Role string `json:"role"`
 		Text string `json:"text"`
 	} `json:"recent,omitempty"`
+	Older []prompts.EngineHandoffTranscript `json:"older,omitempty"`
 	// Pick: model pick of a cleared main conversation (model_pick.go); nil for newMain.
 	Pick *models.ModelPick `json:"pick,omitempty"`
 }
@@ -1061,6 +1092,26 @@ func (s *Service) commitMain(ctx context.Context, sess proto.Session, op proto.S
 		return nil
 	})
 	return err
+}
+
+// handoffMain keeps its name in the root: archguard's start paths opt it out by that name.
+func (s *Service) handoffMain(ctx context.Context) (string, error) {
+	if main := s.settings(ctx).Main; main != "" {
+		return main, nil
+	}
+	s.main.mu.Lock()
+	defer s.main.mu.Unlock()
+	if main := s.settings(ctx).Main; main != "" {
+		return main, nil
+	}
+	// Reserve the main chat on a fresh installation without sending a turn to its model.
+	if _, err := s.startMainLocked(ctx, StartParams{}); err != nil {
+		return "", err
+	}
+	if main := s.settings(ctx).Main; main != "" {
+		return main, nil
+	}
+	return "", errors.New("main conversation was not saved")
 }
 
 func (s *Service) startMainLocked(ctx context.Context, p StartParams) (proto.Session, error) {
@@ -1397,7 +1448,7 @@ func (s *Service) findSession(ctx context.Context, id, preferred string) (string
 	}
 	for _, m := range machines {
 		if c, ok := s.session(ctx, m, id); ok {
-			return m, c, true
+			return s.rootMachine(m, id), c, true
 		}
 	}
 	return "", proto.Session{}, false
@@ -1467,8 +1518,7 @@ type appConversationStart struct {
 
 // The owner's Lark /agent or mention has the same fallback policy as the app.
 func (app appConversationStart) ownerStart() bool {
-	origin := app.Start.Origin
-	return !app.Guest && app.Start.GuestTools == nil && (origin == "" || origin == OriginUser || origin == OriginLarkAgent)
+	return startops.OwnerStart(app.Start.Origin, app.Guest, app.Start.GuestTools)
 }
 
 type appConversationStarted struct {
@@ -1540,7 +1590,7 @@ func (s *Service) launchAppConversation(ctx context.Context, app appConversation
 }
 
 func (s *Service) reconcileAppConversationStart(ctx context.Context, lang i18n.Lang, app appConversationStart, opID proto.StartOpID, target wireids.MachineID) (startops.Outcome, bool) {
-	var taskErr error
+	var taskErr, profileErr error
 	var taskSession proto.Session
 	outcome, found := startops.ReconcileNodeStart(ctx, lang, target.String(), opID,
 		app.Start.Space, firstNonEmpty(app.Start.Origin, OriginUser), app.Start.OriginRef, app.OpenedBy,
@@ -1548,6 +1598,7 @@ func (s *Service) reconcileAppConversationStart(ctx context.Context, lang i18n.L
 			return startops.UntilConnected(cctx, func() error { return s.call(cctx, m, proto.MethodStartStatus, params, out) })
 		}, validSessionID, s.session, func(cctx context.Context, sess proto.Session) proto.Session {
 			s.originSet(cctx, sess.MachineID, sess.SessionID, sess.Origin, sess.OriginRef, sess.OpenedBy)
+			profileErr = s.startingAssistants.Profiles().CommitReconciledStart(cctx, s.store(), s.canonical(sess.MachineID), sess.SessionID, app.Start.NewSessionID, opID.String(), app.Start.SessionProfile, app.Start.SystemPrompt, app.Start.Main, app.Guest, app.Start.Task, app.Start.Space)
 			s.noteConversationSpaces(cctx, []db.ConversationSpace{{MachineID: sess.MachineID, SessionID: sess.SessionID, Space: app.Start.Space}})
 			s.setConversationOriginDevice(sess.SessionID, string(app.Device))
 			if app.Start.Task {
@@ -1584,6 +1635,9 @@ func (s *Service) reconcileAppConversationStart(ctx context.Context, lang i18n.L
 			}
 			return result
 		})
+	if profileErr != nil {
+		return startops.ProfileFailure(lang, profileErr), true
+	}
 	if taskErr != nil {
 		return taskapp.ConversationFailure(lang, taskSession, taskErr), true
 	}
@@ -1650,9 +1704,9 @@ func (s *Service) startRoutes() {
 			return
 		}
 		in.Model = strings.TrimSpace(in.Model)
-		if err := startops.ValidateStart(in.Model, in.Space, string(in.MachineID), in.Main, in.Guest != nil, in.Orchestrator,
+		if status, err := startops.ValidateConversationStart(fullRole(r), in.ConversationInput, in.Guest != nil, in.Task,
 			models.CheckModelID, func(id string) bool { _, ok := s.device(ctx, id); return ok }); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
+			apierr.Write(w, status, err)
 			return
 		}
 		if err := s.checkGuest(ctx, in.Guest); err != nil {
@@ -1668,11 +1722,11 @@ func (s *Service) startRoutes() {
 		p := appConversationStart{
 			Start: StartParams{Task: in.Task, Text: in.Prompt, Images: in.Images, Launcher: in.Launcher, Runtime: in.Runtime, Channel: in.Channel, Model: in.Model,
 				PermissionMode: in.PermissionMode, Effort: in.Effort, ServiceTier: in.ServiceTier, Orchestrator: in.Orchestrator,
-				Purpose: in.Purpose, MachineID: string(in.MachineID), Main: in.Main, Space: in.Space, Origin: origin, OriginRef: ref, GuestTools: guestTools},
+				Purpose: in.Purpose, MachineID: string(in.MachineID), Main: in.Main, Space: in.Space, SessionProfile: in.SessionProfile, SystemPrompt: in.SystemPrompt, Origin: origin, OriginRef: ref, GuestTools: guestTools},
 			OpenedBy: startops.RequestOpener(r), Device: wireids.DeviceID(originDevice), Via: in.Via, Guest: in.Guest != nil, ReportTasks: in.ReportTasks,
 			HumanStart: assistantwire.HumanStartOf(r.Context()), ReplyInput: assistantwire.ReplyInputOf(r.Context()),
 		}
-		if id := r.URL.Query().Get("defer_start"); id != "" && fullRole(r) && in.Guest == nil && in.Purpose == "" && in.Space == "" && in.Via == "" {
+		if id := r.URL.Query().Get("defer_start"); id != "" && fullRole(r) && in.Guest == nil && in.Purpose == "" && in.Space == "" && in.SessionProfile == "" && in.Via == "" {
 			if !s.admitInteractiveTurn(w, r, id, interactiveTurnInput{Start: &p}) {
 				apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
 			}
@@ -1696,62 +1750,43 @@ func (s *Service) startRoutes() {
 		})
 	})
 	s.handle("POST /api/v1/assistant/conversations/{id}/compact", func(w http.ResponseWriter, r *http.Request) {
-		var in struct {
-			MachineID string `json:"machine_id"` // "" is the assistant's machine
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
+		machineID, err := startops.DecodeCompactMachine(w, r)
+		if err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if in.MachineID == "" {
-			in.MachineID = s.directionMachine(r.Context(), s.settings(r.Context()), r.PathValue("id"))
+		if machineID == "" {
+			machineID = s.directionMachine(r.Context(), s.settings(r.Context()), r.PathValue("id"))
 		}
-		if _, ok := s.device(r.Context(), in.MachineID); !ok {
-			apierr.Write(w, http.StatusBadRequest, fmt.Errorf("no machine %q", in.MachineID))
+		if _, ok := s.device(r.Context(), machineID); !ok {
+			apierr.Write(w, http.StatusBadRequest, fmt.Errorf("no machine %q", machineID))
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), time.Minute) // a process may have to start first
 		defer cancel()
-		if err := s.topics().BeforeCall(ctx, in.MachineID, DeviceAssistantCompact, map[string]any{"session_id": r.PathValue("id"), "lang": s.requestLang(r)}, nil, s.call); err != nil {
+		if err := s.topics().BeforeCall(ctx, machineID, DeviceAssistantCompact, map[string]any{"session_id": r.PathValue("id"), "lang": s.requestLang(r)}, nil, s.call); err != nil {
 			apierr.Call(w, err)
 			return
 		}
 		apierr.WriteJSON(w, map[string]any{"ok": true})
 	})
 	s.handle("POST /api/v1/assistant/main/new", func(w http.ResponseWriter, r *http.Request) {
-		var in struct {
-			Carry  string `json:"carry"`  // summary (default) | none
-			Expect string `json:"expect"` // the main conversation the app shows: refused when it is another by now
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
+		if carry, expect, err := startops.DecodeMainNew(w, r); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
-			return
-		}
-		if in.Carry != "" && in.Carry != "summary" && in.Carry != "none" {
-			apierr.Write(w, http.StatusBadRequest, fmt.Errorf("carry %q: summary or none", in.Carry))
-			return
-		}
-		old, carried, err := s.newMain(r.Context(), in.Carry != "none", in.Expect)
-		if err != nil {
+		} else if old, carried, err := s.newMain(r.Context(), carry, expect); err != nil {
 			apierr.Call(w, err)
-			return
+		} else {
+			apierr.WriteJSON(w, map[string]any{"ok": true, "archived": old, "carried": carried})
 		}
-		apierr.WriteJSON(w, map[string]any{"ok": true, "archived": old, "carried": carried})
 	})
 	s.handle("POST /api/v1/assistant/main/clear", func(w http.ResponseWriter, r *http.Request) {
-		var in struct {
-			Expect string `json:"expect"` // the main conversation the app shows: refused when it is another by now
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
+		if expect, err := startops.DecodeMainExpect(w, r); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
-			return
-		}
-		old, err := s.clearMain(r.Context(), in.Expect)
-		if err != nil {
+		} else if old, err := s.clearMain(r.Context(), expect); err != nil {
 			apierr.Call(w, err)
-			return
+		} else {
+			apierr.WriteJSON(w, map[string]any{"ok": true, "archived": old})
 		}
-		apierr.WriteJSON(w, map[string]any{"ok": true, "archived": old})
 	})
 }
 
@@ -2105,7 +2140,7 @@ func (s *Service) sendModel(ctx context.Context, machine, sid string, p map[stri
 }
 
 func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p map[string]any, lang i18n.Lang, supervisor bool) error {
-	if handled, err := s.larkAgentFollowsCurrentModel(ctx, machine, sid, p, lang); handled {
+	if handled, err := s.larkAgentModel().FollowsCurrentModel(ctx, machine, sid, p); handled {
 		return err
 	}
 	// A conversation Switch all models made follow the defaults does too, until a model is picked for it again.
@@ -2248,7 +2283,7 @@ func (s *Service) conversationModelPurpose(ctx context.Context, machine, sid str
 		return models.PurposeSupervise
 	}
 	if s.larkAgentConversation(ctx, machine, sid) &&
-		(!s.larkAgentChannelOrigin(ctx, machine, sid) || s.larkAgentOverrideSaved(ctx)) {
+		(!s.larkAgentChannelOrigin(ctx, machine, sid) || s.larkAgentModel().OverrideSaved(ctx)) {
 		return models.PurposeLarkAgent
 	}
 	return "assistant"

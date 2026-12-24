@@ -76,9 +76,59 @@ func ReviewStops(ctx context.Context, count int, link func(int) (string, string)
 	}
 }
 
+// ReviewNoActiveAgents reports whether an explicit acceptance may proceed past
+// a stale resumed_at marker when every previously linked agent has already been
+// released or dismissed, leaving no active worker that could ever produce a
+// completion judgment. It refuses when no agent was ever linked, any active
+// link remains, a start or judgment is in flight, an unconfirmed start is
+// pending, the latest resumed round was interrupted, or ctx is done.
+func ReviewNoActiveAgents(
+	ctx context.Context,
+	totalLinks, activeLinks int,
+	startInFlight, settling, unconfirmedStart, roundInterrupted bool,
+) func() bool {
+	if totalLinks == 0 || activeLinks > 0 || startInFlight || settling || unconfirmedStart || roundInterrupted || ctx.Err() != nil {
+		return nil
+	}
+	return func() bool {
+		return ctx.Err() == nil
+	}
+}
+
+// ReviewResumedStops chooses between ReviewNoActiveAgents (when all previously
+// linked agents have been released or dismissed) and ReviewStops (when active
+// links remain and each must be proven offline and non-runnable).
+//
+// A round that refuses (RoundStop: interrupted since resumed_at, unfinished, or
+// its workers could not be read) never stands on an earlier round's end, whether
+// or not agents are still linked and however they stopped: it is run again, or
+// the owner decides. A round whose runtime was lost before the agent wrote
+// anything stays reviewable on the stop proof (#38776).
+func ReviewResumedStops(
+	ctx context.Context,
+	totalLinks, activeLinks int,
+	startInFlight, settling, unconfirmedStart bool, roundRefuses func() bool,
+	link func(int) (string, string),
+	list func(context.Context, string) ([]proto.Session, map[string]bool, bool, error),
+	lookup func(string, string) (proto.Session, bool, error),
+	fresh func(string) bool, epoch func(string) (uint64, time.Time), queued func(string) int,
+	blocked func(proto.Session) bool,
+) func() bool {
+	var check func() bool
+	if activeLinks == 0 {
+		check = ReviewNoActiveAgents(ctx, totalLinks, 0, startInFlight, settling, unconfirmedStart, false)
+	} else {
+		check = ReviewStops(ctx, activeLinks, link, list, lookup, fresh, epoch, queued, blocked)
+	}
+	if check == nil || roundRefuses() { // the round's transcripts are read only when the stop proof would let it pass
+		return nil
+	}
+	return check
+}
+
 // ResumedReviewError names the worker still running or awaiting judgment
 // even when an offline peer is the only holder of automatic settlement.
-func ResumedReviewError(id string, raw, rows []proto.Session, interrupted bool, count int,
+func ResumedReviewError(id string, raw, rows []proto.Session, stop func() RoundStop, count int,
 	link func(int) (machine, sid, title string, unreachable bool),
 	state func(proto.Session) (settled, limited, rateLimited bool),
 ) error {
@@ -99,7 +149,7 @@ func ResumedReviewError(id string, raw, rows []proto.Session, interrupted bool, 
 			override = "rate_limited"
 		}
 		return m, sid, title, true, false, settled && override == "", SessionActiveWork(c), override, c
-	}, interrupted)
+	}, stop)
 	// A later live link can supersede the offline link, leaving just one
 	// worker. Use the original status before proof promotion to idle.
 	peers := FormatSettleHolders(count, func(i int) (string, string, string, bool, bool, bool, proto.Session) {

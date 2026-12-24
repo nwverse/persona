@@ -192,15 +192,36 @@ export function useSelectionAutofocusLab(): boolean {
   return useSyncExternalStore(subscribeSelectionAutofocusLab, selectionAutofocusLab, () => false);
 }
 
-// Settings › Labs › "Right-hand workspace" (#30419, docs/web/web.md "Side panels"), as the chat header reads it while it
-// draws (the switch is changed on the Labs page, away from any chat). The side panel's tabs (lib/workspace.ts) and the
-// Labs page that writes it (lib/labs-workspace.ts) spell the same key in their lazy parts; a test holds the three equal.
-export const WORKSPACE_LAB_KEY = "persona.labs.side_workspace";
+export const WORKSPACE_LAB_KEY = uiLabStorageKey("side_workspace");
+const workspacePreference = uiLabPreference("side_workspace");
+export const workspaceLab = workspacePreference.read;
+export function useWorkspaceLab(): boolean {
+  return useSyncExternalStore(workspacePreference.subscribe, workspaceLab, () => false);
+}
 
-export function workspaceLab(): boolean {
+// Settings › Labs › Direction question outline (#38708). Local to this browser and off by default: off, Overview keeps
+// its follow-up list and digest, and no conversation, direction page or message bar draws the outline or asks the hub
+// for it. lib/labs-direction-outline.ts draws the switch.
+export const DIRECTION_OUTLINE_LAB_KEY = "persona.labs.direction_outline";
+const directionOutlineListeners = new Set<() => void>();
+
+/** Whether the direction outline lab is on in this browser; unset, unknown or unreadable values read as off. */
+export function directionOutlineLab(): boolean {
   try {
-    return localStorage.getItem(WORKSPACE_LAB_KEY) === "1";
+    return localStorage.getItem(DIRECTION_OUTLINE_LAB_KEY) === "1";
   } catch {
     return false;
   }
+}
+
+export function writeDirectionOutlineLab(on: boolean): boolean {
+  return storePreference(DIRECTION_OUTLINE_LAB_KEY, on ? "1" : null, directionOutlineListeners);
+}
+
+export function subscribeDirectionOutlineLab(listener: () => void): () => void {
+  return subscribePreference(DIRECTION_OUTLINE_LAB_KEY, directionOutlineListeners, () => listener());
+}
+
+export function useDirectionOutlineLab(): boolean {
+  return useSyncExternalStore(subscribeDirectionOutlineLab, directionOutlineLab, () => false);
 }

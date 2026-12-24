@@ -34,7 +34,19 @@ The web settings editor exposes the independent translation row. Native SwiftUI 
 
 The background supervisor follows Conversation defaults. It can choose its own launcher, model or effort with a sparse,
 revision-checked `PATCH /api/v1/model-config/purposes/assistant.supervise`. Its record is `model_config.assistant.supervise`.
-The choice applies when the supervisor's conversation starts and to each new message. See [Background supervisor](unified-entry.md#background-supervisor-4927).
+The background conversation uses this default unless the owner has picked a model for that chat.
+See [Background supervisor](unified-entry.md#background-supervisor-4927).
+
+For an automatic supervision message, an explicit supervision provider, model, pool or backup chain takes priority
+for that turn, even when the main chat or a leader receives it. Without one, the recipient keeps its own choice.
+A custom role prompt alone never selects a different model. The owner's next message retains the conversation's pick.
+If the selected model cannot run in the existing profile, delivery waits. The node also waits if a busy process
+would have to run the message on a different model.
+
+The manager checks the selected account and model before dispatch. During a known quota wait, a queued message
+keeps its delivery ID and a pending decision stays available for revalidation. Both wait until the reset.
+An interrupted turn that the runtime will resume keeps its existing grace period. Unrelated models and accounts
+remain eligible. An ordinary rate limit never starts a node-side search through the model catalog.
 
 ### The background supervisor in the catalog
 
@@ -373,6 +385,11 @@ only the prompt and the answer travel.
   open-plan overlap refreshes wait up to 50 s on a CLI launcher (inside their 2-minute refresh window). CLI launcher
   calls request `DisableThinking` so non-suffixed models lower to optional `low` effort, direct API calls keep their
   configured thinking behavior, and any unavailable check logs the underlying error reason.
+  The same question within 10 minutes (the instructions, the proposal, the candidates by task and text, and the models
+  it runs on) takes the answer it had, so a plan's check at its start, or `agent_start`'s second one, does not wait for
+  the model again (#39847). A task made in between is a new candidate and is asked about. Not kept: a failed call, an
+  answer that names no candidate or whose quotes do not hold, and the answer of a fallback standing in for the model.
+  A check set to run on a chain (a fallback provider, or the user's own candidates) is asked every time.
 - **Purposes that call tools**: no API purpose uses the provider's native tool calling. Inbox event grouping
   (`inbox_group.go`) asks for its tools in its JSON answer and the manager runs them, so it works unchanged, each step
   within its 45 seconds; a step that runs out of time falls back to the rule grouping, as any failed model call does.

@@ -67,6 +67,7 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				web("core/conversation.clear", more),
 				web("core/conversation.new-main", more),
 				web("core/conversation.pin", more),
+				web("core/conversation.group", hidden),
 				web("core/conversation.mute", more),
 				web("core/conversation.git", more),
 				web("core/conversation.review-changes", more),
@@ -269,6 +270,12 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				hostedPlacement("core/composer.extension-prompts", hidden, "ios"),
 				hostedPlacement("module/voice/call", hidden, "ios"),
 				hostedPlacement("core/composer.pin-conversation-model", hidden, "ios"),
+			},
+		},
+		{
+			Scope: "global", RegionID: "core/composer.draft-tools",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/composer.draft-preview", hidden),
 			},
 		},
 		{

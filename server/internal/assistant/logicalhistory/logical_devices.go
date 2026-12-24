@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -171,7 +172,7 @@ func (s *Component) NodeSessionNoDB(machine, session string) (proto.Session, boo
 	_, index := s.LogicalIndexCached()
 	if index != nil {
 		if c, err := s.w.PhysicalLogicalIndex(index, machine, session); err == nil && c != nil {
-			if machine != c.MachineID || session != c.SessionID {
+			if !ld.namesRoot(c, machine, session) {
 				return proto.Session{}, false
 			}
 			return ld.logicalRow(c, false)
@@ -181,13 +182,16 @@ func (s *Component) NodeSessionNoDB(machine, session string) (proto.Session, boo
 }
 
 // logicalDevices is s.devs when the store keeps logical conversations. Embedding the Devices interface promotes only
-// its methods, so an optional capability (nodeAnnouncer, mcpWaitNotifier, machineRedeployer, ReportState) is asked of
-// physicalDevices(): asked of s.devs it would never be found (#12928). It is unexported; LogicalDevices is its
-// exported alias so the application package declares no exported record with an exported field.
+// its methods, so optional capabilities (nodeAnnouncer, mcpWaitNotifier, machineRedeployer, ReportState) are asked of
+// PhysicalDevices(): asked of s.devs they would never be found (#12928). QueryNodeTraces is explicitly forwarded so
+// bus.NodeTraceQuerier assertions through BusOptions.Devices keep working (#39717). It is unexported; LogicalDevices is
+// its exported alias so the application package declares no exported record with an exported field.
 type logicalDevices struct {
 	ports.Devices
 	s *Component
 }
+
+var _ bus.NodeTraceQuerier = (*logicalDevices)(nil)
 
 // LogicalDevices is the exported name for the logical device wrapper the root builds and type-asserts.
 type LogicalDevices = logicalDevices
@@ -197,11 +201,55 @@ func NewLogicalDevices(devices ports.Devices, c *Component) *LogicalDevices {
 	return &logicalDevices{Devices: devices, s: c}
 }
 
+// QueryNodeTraces delegates node-level causal trace fan-out to the wrapped physical devices so
+// bus.NodeTraceQuerier assertions through logicalDevices preserve node spans and source statuses.
+func (d *logicalDevices) QueryNodeTraces(ctx context.Context, q assistantwire.TraceQuery) ([]assistantwire.TraceSpan, []assistantwire.TraceSourceStatus, bool) {
+	if d == nil {
+		return nil, nil, false
+	}
+	if tq, ok := d.Devices.(bus.NodeTraceQuerier); ok {
+		return tq.QueryNodeTraces(ctx, q)
+	}
+	return nil, nil, false
+}
+
 func (c *Component) PhysicalDevices() ports.Devices {
 	if d, ok := c.w.DeviceLayer().(*LogicalDevices); ok {
 		return d.Devices
 	}
 	return c.w.DeviceLayer()
+}
+
+// RootMachine is the id c is registered under when machine names the same computer (conversationhistory.RootMachine).
+func (c *Component) RootMachine(root *db.LogicalConversation, machine, session string) string {
+	return conversationhistory.RootMachine(c.PhysicalDevices(), root, machine, session)
+}
+
+// SessionRoot maps a physical segment on machines to its public root; ordinary or unreadable ids stay as-is.
+func (c *Component) SessionRoot(machines []string, session string) string {
+	d := c.PhysicalDevices()
+	aliases := func(machine string) []string { return conversationhistory.PhysicalAliases(d, machine) }
+	same := func(a, b string) bool { return conversationhistory.SamePhysicalMachine(d, a, b) }
+	if _, index, err := c.ReadLogicalIndex(false); err == nil {
+		root, err := conversationhistory.ResolveLogicalRoot(conversationhistory.IndexLookup(index, aliases), same, machines, session)
+		if err == nil && root != nil {
+			return root.SessionID
+		}
+	}
+	return session
+}
+
+// LinkMachine is the id a link names machine by: the computer's current one. Opening either id reaches the conversation.
+func (c *Component) LinkMachine(machine string) string {
+	if d := c.PhysicalDevices(); d != nil {
+		return d.Canonical(machine)
+	}
+	return machine
+}
+
+// ConversationLink is manager's link to a conversation, by its computer's current id.
+func (c *Component) ConversationLink(session, machine, manager string) string {
+	return deeplink.ConversationOf(session, c.LinkMachine(machine), manager)
 }
 
 func (d *logicalDevices) Has(machine string) bool {
@@ -457,6 +505,12 @@ func (d *logicalDevices) logicalRow(c *db.LogicalConversation, resolveSpace bool
 	return row, true
 }
 
+// namesRoot says whether machine, by any id of its computer, and session name root c itself, not one of its private
+// segments.
+func (d *logicalDevices) namesRoot(c *db.LogicalConversation, machine, session string) bool {
+	return conversationhistory.RootMachine(d.Devices, c, machine, session) == c.MachineID && c.SessionID == session
+}
+
 func (d *logicalDevices) Session(machine, session string) (proto.Session, bool) {
 	row, found, err := d.ReadSession(machine, session, false)
 	return row, found && err == nil
@@ -473,7 +527,7 @@ func (d *logicalDevices) ReadSession(machine, session string, useLastGood bool) 
 		return proto.Session{}, false, err
 	}
 	if c != nil {
-		if machine != c.MachineID || session != c.SessionID {
+		if !d.namesRoot(c, machine, session) {
 			return proto.Session{}, false, nil
 		}
 		row, ok := d.logicalRow(c, true)
@@ -629,7 +683,7 @@ func (d *logicalDevices) Follow(ctx context.Context, machine, session string, on
 	if c.Deleted {
 		return db.ErrConversationDeleted
 	}
-	if c.MachineID != machine || c.SessionID != session {
+	if !d.namesRoot(c, machine, session) {
 		return d.s.host.Refusal(ctx, "private_segment")
 	}
 	a, ok := c.Active()

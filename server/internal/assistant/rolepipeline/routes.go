@@ -3,6 +3,7 @@ package rolepipeline
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -27,11 +28,12 @@ type RouteHost interface {
 	CreateDocument(ctx context.Context, todoID string, in assistantwire.RolePipelineStartRequest, now time.Time) (*assistantwire.RolePipeline, error)
 	BeginPersonal(ctx context.Context, todoID string, p *assistantwire.RolePipeline, device string) (*assistantwire.RolePipeline, error)
 	Dispatch(ctx context.Context, todoID string, p *assistantwire.RolePipeline) error
-	MarkReview(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time)
+	MarkReview(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error
 	Save(ctx context.Context, p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error)
 	ReleaseSeats(ctx context.Context, todoID string, seats []assistantwire.RolePipelineVerifySeat)
 	ApplyReceipt(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error)
 	HotSwap(ctx context.Context, todoID string, in assistantwire.RolePipelineHotSwapRequest, now time.Time) (*assistantwire.RolePipeline, error)
+	Resume(ctx context.Context, todoID string, now time.Time) (*assistantwire.RolePipeline, error)
 	CollaborationRoles(ctx context.Context) []assistantwire.CollaborationRole
 	PersonalAgents(ctx context.Context) []assistantwire.RolePersonalAgent
 	CurrentMachine(todoID string) string
@@ -151,18 +153,30 @@ func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
+		if err := s.EnsureTodosLoaded(ctx); err != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, err)
+			return
+		}
 		id := r.PathValue("id")
 		saved, decision, err := s.ApplyReceipt(ctx, id, in.Receipt, in.ExpectedRevision, time.Now())
+		// Only a matching, already committed receipt may retry the ledger write. Keep revision conflicts intact.
+		if errors.Is(err, ErrInvalid) && matchesFinalReport(saved, in.Receipt) {
+			decision = assistantwire.RolePipelineDecision{Accepted: true, WaitReview: true, State: saved.State, NextStage: saved.Current}
+			err = nil
+		}
 		if err != nil {
 			WriteHTTPError(w, err)
 			return
 		}
 		if decision.WaitReview {
-			s.MarkReview(ctx, id, saved, time.Now())
+			if err := s.MarkReview(ctx, id, saved, time.Now()); err != nil {
+				WriteHTTPError(w, fmt.Errorf("receipt recorded, but review could not be started: %w", err))
+				return
+			}
 		}
 		if decision.Rework || (decision.Accepted && !decision.Waiting && decision.State == assistantwire.RolePipelineRunning) {
 			if err := s.Dispatch(ctx, id, saved); err != nil {
-				WriteHTTPError(w, err)
+				WriteHTTPError(w, fmt.Errorf("receipt recorded, but the next stage could not be dispatched: %w", err))
 				return
 			}
 		}
@@ -183,7 +197,37 @@ func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
+		if err := s.EnsureTodosLoaded(ctx); err != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, err)
+			return
+		}
 		p, err := s.HotSwap(ctx, r.PathValue("id"), in, time.Now())
+		if err != nil {
+			WriteHTTPError(w, err)
+			return
+		}
+		apierr.WriteJSON(w, assistantwire.RolePipelineResponse{Pipeline: p})
+	})
+	s.HandleTodoAndTask(assistantwire.RouteTodoRolePipelineResume, assistantwire.RouteTaskRolePipelineResume, func(w http.ResponseWriter, r *http.Request) {
+		if !s.FullRole(r) {
+			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot change a pipeline"))
+			return
+		}
+		ctx := r.Context()
+		if !s.Enabled(ctx) {
+			apierr.WriteCode(w, http.StatusConflict, "collaboration_roles_off", ErrOff)
+			return
+		}
+		if err := s.EnsureTodosLoaded(ctx); err != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		id := r.PathValue("id")
+		if !s.TodoOpen(ctx, id) {
+			apierr.WriteCode(w, http.StatusConflict, "todo_not_open", errors.New("the to-do is not open"))
+			return
+		}
+		p, err := s.Resume(ctx, id, time.Now())
 		if err != nil {
 			WriteHTTPError(w, err)
 			return
@@ -198,6 +242,10 @@ func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
 		ctx := r.Context()
 		if !s.Enabled(ctx) {
 			apierr.WriteCode(w, http.StatusConflict, "collaboration_roles_off", ErrOff)
+			return
+		}
+		if err := s.EnsureTodosLoaded(ctx); err != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
 		}
 		id := r.PathValue("id")

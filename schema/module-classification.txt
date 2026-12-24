@@ -33,6 +33,7 @@ module knowledge-history
 module office
 module screen-share
 module execution-pools
+module external-review
 module phone-extra
 module computer-use
 module engines-extra
@@ -737,6 +738,8 @@ go server/internal/extension/denohost core
 go server/internal/extension/egress core
 go server/internal/extension/host core
 go server/internal/extension/hostmodule core
+go server/internal/extension/hostpressure core
+go server/internal/extension/hostpressure/pressurewire core
 go server/internal/extension/hubrelay core
 go server/internal/extension/negotiation core
 go server/internal/extension/sandbox core
@@ -784,11 +787,12 @@ go server/internal/hub/inboxdelta/deltatest core
 go server/internal/hub/keptentry core
 go server/internal/hub/lookupload core
 go server/internal/hub/machinecards core
-go server/internal/hub/machineid core
 go server/internal/hub/machineremove core
 go server/internal/hub/peercount core
+go server/internal/hub/personas core
 go server/internal/hub/previeworigin core
 go server/internal/hub/publicshare core
+go server/internal/hub/push core
 go server/internal/hub/push/app core
 go server/internal/hub/push/rules core
 go server/internal/hub/pushburst core
@@ -806,7 +810,6 @@ go server/internal/hub/storeguard core
 go server/internal/hub/swarmhttp core
 go server/internal/hub/swarmhttptest core
 go server/internal/hub/taskcaps core
-go server/internal/hub/todocreate core
 go server/internal/hub/todoids core
 go server/internal/hub/transcripttext core
 go server/internal/hub/updateprogram core
@@ -820,6 +823,7 @@ go server/internal/identity core
 go server/internal/imageorient core
 go server/internal/jsonsubset core
 go server/internal/kb core
+go server/internal/kb/heavydisk core
 go server/internal/kb/historyconsent core
 go server/internal/kb/historyconsent/historyconsentadapt core
 go server/internal/kb/kbdocadapt core

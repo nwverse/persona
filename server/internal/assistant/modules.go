@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -47,7 +48,8 @@ func readModuleSwitchFor(ctx context.Context, st Store, mods []modapi.Module, lo
 	return settings.StartupSwitch(ctx, st, func(ctx context.Context) (bool, error) {
 		var profile Settings
 		_, err := st.Setting(ctx, settingsKey, &profile)
-		return profile.hasTaskWorkspaceSettings(), err
+		on, _ := profile.hasTaskWorkspaceSettings()
+		return on, err
 	}, logf).Off(mods)
 }
 
@@ -62,8 +64,8 @@ func (host settingsHost) CurrentModuleSnapshot() settings.ModuleSnapshot {
 // loadModules seals the Core route bindings and supplies the ports once per Manager.
 func (s *Service) loadModules(mods []modapi.Module, off []string) {
 	s.backgroundComponents.briefing = s.newBriefing(briefingadapt.Installed(func() any { return s.ext }))
-	s.origins.publishing = webpublishadapt.Bind(webPublishHost{viewsHost{s, s, s, s}}, func() any { return s.ext }, s.appCall)
-	s.moduleChanges = settings.NewModuleChanges(func(ctx context.Context, sw ModuleSwitch) error {
+	s.origins.publishing = webpublishadapt.Bind(webPublishHost{s, s, s, s}, func() any { return s.ext }, s.appCall).WithExternalReviews(func(ctx context.Context) bool { return s.moduleKernel(ctx).Loaded("external-review") })
+	s.moduleChanges.SetPublish(func(ctx context.Context, sw ModuleSwitch) error {
 		before := s.moduleRuntime.Current()
 		return s.moduleRuntime.Publish(sw, func(toolsChanged bool) {
 			if ext, ok := s.ext.(interface{ SyncModules(moduleswitch.Set) }); ok {
@@ -129,16 +131,18 @@ func (weekly weeklySettings) PrepareChange(ctx context.Context, raw json.RawMess
 func (s *Service) moduleFeatures() []string {
 	features := s.moduleRuntime.Current().Features()
 	if s.ext == nil && knowledgeuihost.InBuild(s.moduleSwitch) {
-		return append(features, "module."+knowledgeuihost.ModuleID)
+		features = append(features, "module."+knowledgeuihost.ModuleID)
+	} else {
+		features = s.moduleChanges.Features(s.runCtx(), features)
 	}
-	return s.moduleChanges.Features(s.runCtx(), features)
+	return healthhost.ProjectModuleFeatures(features, s.healthProjection(s.runCtx(), true))
 }
 
 // moduleTools are the loaded modules' MCP definitions. Off modules and unavailable tools contribute none.
 func (s *Service) moduleTools(ctx context.Context) []proto.Tool {
 	var out []proto.Tool
 	for _, tool := range s.moduleKernel(ctx).MCPTools() {
-		if tool.Available != nil && !tool.Available(ctx) {
+		if !healthhost.LegacyToolAvailable(tool.Name, s.legacyHealthOn()) || tool.Available != nil && !tool.Available(ctx) {
 			continue
 		}
 		out = append(out, proto.Tool{Name: tool.Name, Description: tool.Description, InputSchema: json.RawMessage(tool.InputSchema)})
@@ -159,7 +163,7 @@ func (s *Service) runModuleTool(ctx context.Context, machine, self, name string,
 		return out, err, true
 	}
 	tool, ok := s.moduleKernel(ctx).MCPTool(name)
-	if !ok || (tool.Available != nil && !tool.Available(ctx)) {
+	if !healthhost.LegacyToolAvailable(name, s.legacyHealthOn()) || !ok || (tool.Available != nil && !tool.Available(ctx)) {
 		return "", nil, false
 	}
 	tooltelemetry.RecognizeTool(ctx, name)
