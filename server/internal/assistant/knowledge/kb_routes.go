@@ -149,6 +149,9 @@ func (s *Component) routes() {
 			return
 		}
 		kb.FilterDetail(d, hidden)
+		if d.Kind == kb.KindRecording && s.full(r) {
+			d.Explanations, d.PrivateAsks = e.Store.ReadPrivateLive(d.ID)
+		}
 		out := map[string]any{"detail": d}
 		if d.Kind == kb.KindRecording {
 			out["supports_expected_pinned"] = true
