@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -50,7 +51,10 @@ func TestAnEstimateCueThatQueuedIsTold(t *testing.T) {
 			if w.told()[cue] != 0 {
 				t.Error("told while the supervisor was at work")
 			}
-			time.Sleep(300 * time.Millisecond) // whatever is written of a cue the queue took is written by now
+			if !pollUntil(20*time.Second, func() bool { return cueMarked(t, w, cue) }) {
+				stop()
+				t.Fatal("the cue that the queue took was not marked as told")
+			}
 			if restart {
 				stop()
 				s, stop = start()
@@ -81,4 +85,21 @@ func TestAnEstimateCueThatQueuedIsTold(t *testing.T) {
 			}
 		})
 	}
+}
+
+// cueMarked says whether the estimate cue of a task is marked as told in its stored brief.
+func cueMarked(t *testing.T, w watchedTasks, todo string) bool {
+	t.Helper()
+	rows, _, err := w.store.ListTaskBriefs(t.Context())
+	if err != nil {
+		t.Error(err)
+		return false
+	}
+	return slices.ContainsFunc(rows, func(row db.TaskBriefRow) bool {
+		var state struct {
+			Log []struct{ Kind string }
+		}
+		return row.ID == "brief_"+todo && json.Unmarshal(row.State, &state) == nil &&
+			slices.ContainsFunc(state.Log, func(event struct{ Kind string }) bool { return event.Kind == "estimate_due" })
+	})
 }
