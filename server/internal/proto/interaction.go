@@ -396,8 +396,8 @@ type Interaction struct {
 	// GatedCommand is set by the node gate from the submitted command. Runtime-supplied values are discarded.
 	GatedCommand *GatedCommandSummary `json:"gated_command,omitempty"`
 	// MessagePreview is the outgoing message of a single recognized send/reply call, set by the node gate so the
-	// card can show the target, mentions and full body up front. It is display-only and grants nothing; runtime-
-	// supplied values are discarded.
+	// card can show the target, mentions and full body up front. It decides nothing in the node's gate, but the manager
+	// may let the send go with no card because of it (see ApprovalMessagePreview). Runtime-supplied values are discarded.
 	MessagePreview *ApprovalMessagePreview `json:"message_preview,omitempty"`
 	// LoopPathsVerified confirms the executing node checked fixed loop operands.
 	LoopPathsVerified bool `json:"loop_paths_verified,omitempty"`
@@ -407,6 +407,10 @@ type Interaction struct {
 	// ReadPathsVerified is set only by the executing node when every path a Bash
 	// inspection names stays in its workspace once links resolve. Older nodes leave it false.
 	ReadPathsVerified bool `json:"read_paths_verified,omitempty"`
+	// ExternalReadVerified is the executing node's proof that a native read-only dispatch
+	// contains a configured external command and every segment is read-only on this exact input.
+	// Older nodes and untrusted runtime-originated cards leave it false.
+	ExternalReadVerified bool `json:"external_read_verified,omitempty"`
 	// ReadOnlyCommand is the manager's proof that the shell command a permission card asks to run only reads
 	// (shellread): clients title it as an inspection and allow it in one step. Only the manager sets it, on a node's
 	// or Codex's permission card; values from nodes, runtimes and extensions are discarded.

@@ -178,15 +178,20 @@ func (b *c5c2Backend) PolicySnapshot(ctx context.Context, _ DomainRef) (PolicySn
 		return PolicySnapshot{}, err
 	}
 	policy := a.MeetingPolicy(ctx)
+	privateAskEnabled := policy.PrivateAskEnabled
 	out := PolicySnapshot{
 		Guard: GuardPolicySnapshot{
 			QuietSeconds: int(policy.GuardQuiet / time.Second), LimitSeconds: int(policy.GuardLimit / time.Second),
 			AutoEnd: policy.GuardAutoEnd,
 		},
-		DebugSpeakerImport: policy.SpeakerTurnsImport,
-		RoomReadPolicy:     policy.RoomWebRead,
-		Glossary:           append([]string{}, policy.Glossary...),
-		DayStaging:         DayStagingSnapshot{WindowSeconds: 36 * 60 * 60},
+		DebugSpeakerImport:   policy.SpeakerTurnsImport,
+		RoomReadPolicy:       policy.RoomWebRead,
+		Glossary:             append([]string{}, policy.Glossary...),
+		DayStaging:           DayStagingSnapshot{WindowSeconds: 36 * 60 * 60},
+		LiveExplainerEnabled: policy.LiveExplainerEnabled,
+		LiveExplainerContext: policy.LiveExplainerContext,
+		PrivateAskEnabled:    &privateAskEnabled,
+		PrivateAskMode:       policy.PrivateAskMode,
 	}
 	var upload bool
 	if _, err := a.Setting(ctx, settings.RecordingDayAudioUploadKey, &upload); err != nil {

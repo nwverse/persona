@@ -1,0 +1,272 @@
+package settings
+
+import (
+	"encoding/json"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
+)
+
+// Manager catalog keys for meeting companion settings.
+const (
+	MeetingLiveExplainerKey        = "assistant.meeting_live_explainer"
+	MeetingLiveExplainerContextKey = "assistant.meeting_live_explainer_context"
+	MeetingPrivateAskEnabledKey    = "assistant.meeting_private_ask_enabled"
+	MeetingPrivateAskModeKey       = "assistant.meeting_private_ask_mode"
+)
+
+// Meeting companion defaults, bounds and validation error codes.
+const (
+	MaxMeetingExplainerContextRunes = 600
+
+	DefaultMeetingQuietMinutes = 20
+	DefaultMeetingLimitMinutes = 180
+	MinMeetingQuietMinutes     = 5
+	MaxMeetingQuietMinutes     = 240
+	MinMeetingLimitMinutes     = 30
+	MaxMeetingLimitMinutes     = 720
+
+	CodeBadMeetingGuard      = "bad_meeting_guard"
+	CodeBadMeetingExplainer  = "bad_meeting_explainer"
+	CodeBadMeetingPrivateAsk = "bad_meeting_private_ask"
+)
+
+// MeetingCompanionSettings aliases the contract shape so callers keep concise signatures
+// without introducing an exported application record.
+type MeetingCompanionSettings = assistantwire.MeetingCompanionSettings
+
+// MeetingCompanionView aliases the effective view projection.
+type MeetingCompanionView = assistantwire.MeetingCompanionView
+
+func MeetingTranscriptionDefault(v *string) string {
+	if v != nil && *v == "hub" {
+		return "hub"
+	}
+	return "device"
+}
+
+func MeetingTranscriptionExtension(v *string) string {
+	if v != nil {
+		return *v
+	}
+	return ""
+}
+
+// CleanMeetingGlossary keeps spellings, not instructions: one line per term,
+// keeping the first spelling of any case-insensitive repeat.
+func CleanMeetingGlossary(terms []string) ([]string, error) {
+	out := make([]string, 0, min(len(terms), 200))
+	for _, term := range terms {
+		term = strings.Join(strings.Fields(term), " ")
+		if utf8.RuneCountInString(term) > 40 {
+			return nil, i18n.Err("assistant-meeting.bad_glossary")
+		}
+		if term == "" || slices.ContainsFunc(out, func(old string) bool { return strings.EqualFold(old, term) }) {
+			continue
+		}
+		out = append(out, term)
+		if len(out) > 200 {
+			return nil, i18n.Err("assistant-meeting.bad_glossary")
+		}
+	}
+	return out, nil
+}
+
+func MeetingGlossary(v *[]string) []string {
+	if v != nil {
+		if terms, err := CleanMeetingGlossary(*v); err == nil {
+			return terms
+		}
+	}
+	return []string{}
+}
+
+func MeetingMinutesOK(m, lo, hi int) bool { return m == 0 || m >= lo && m <= hi }
+
+func MeetingQuietMinutes(v *int) int {
+	if v != nil && MeetingMinutesOK(*v, MinMeetingQuietMinutes, MaxMeetingQuietMinutes) {
+		return *v
+	}
+	return DefaultMeetingQuietMinutes
+}
+
+func MeetingLimitMinutes(v *int) int {
+	if v != nil && MeetingMinutesOK(*v, MinMeetingLimitMinutes, MaxMeetingLimitMinutes) {
+		return *v
+	}
+	return DefaultMeetingLimitMinutes
+}
+
+func CheckMeetingGuard(quiet, limit *int) error {
+	if quiet != nil && !MeetingMinutesOK(*quiet, MinMeetingQuietMinutes, MaxMeetingQuietMinutes) {
+		return i18n.Err("assistant-meeting.bad_quiet_minutes", i18n.Args{"min": MinMeetingQuietMinutes, "max": MaxMeetingQuietMinutes})
+	}
+	if limit != nil && !MeetingMinutesOK(*limit, MinMeetingLimitMinutes, MaxMeetingLimitMinutes) {
+		return i18n.Err("assistant-meeting.bad_limit_minutes", i18n.Args{"min": MinMeetingLimitMinutes, "max": MaxMeetingLimitMinutes})
+	}
+	return nil
+}
+
+// MeetingLiveExplainerOn returns whether real-time auto-explanation defaults to on (default false).
+func MeetingLiveExplainerOn(c MeetingCompanionSettings) bool {
+	return c.MeetingLiveExplainer != nil && *c.MeetingLiveExplainer
+}
+
+// MeetingLiveExplainerContext returns the cleaned default context/filter guidance (default empty).
+func MeetingLiveExplainerContext(c MeetingCompanionSettings) string {
+	if c.MeetingLiveExplainerContext == nil {
+		return ""
+	}
+	cleaned, err := CleanMeetingExplainerContext(*c.MeetingLiveExplainerContext)
+	if err != nil {
+		return ""
+	}
+	return cleaned
+}
+
+// MeetingPrivateAskEnabled returns whether in-meeting private questions are enabled (default true).
+func MeetingPrivateAskEnabled(c MeetingCompanionSettings) bool {
+	return c.MeetingPrivateAskEnabled == nil || *c.MeetingPrivateAskEnabled
+}
+
+// MeetingPrivateAskMode returns the effective private-question channel ("direct" by default, or "main_chat").
+func MeetingPrivateAskMode(c MeetingCompanionSettings) string {
+	if c.MeetingPrivateAskMode != nil && *c.MeetingPrivateAskMode == assistantwire.PrivateAskModeMainChat {
+		return assistantwire.PrivateAskModeMainChat
+	}
+	return assistantwire.PrivateAskModeDirect
+}
+
+// MeetingCompanionProjection resolves persisted companion settings to their effective view values.
+func MeetingCompanionProjection(c MeetingCompanionSettings) MeetingCompanionView {
+	return MeetingCompanionView{
+		MeetingLiveExplainer:        MeetingLiveExplainerOn(c),
+		MeetingLiveExplainerContext: MeetingLiveExplainerContext(c),
+		MeetingPrivateAskEnabled:    MeetingPrivateAskEnabled(c),
+		MeetingPrivateAskMode:       MeetingPrivateAskMode(c),
+	}
+}
+
+// CleanMeetingExplainerContext trims whitespace, normalizes newlines, and enforces the rune limit.
+func CleanMeetingExplainerContext(raw string) (string, error) {
+	s := strings.ReplaceAll(raw, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	s = strings.TrimSpace(s)
+	if utf8.RuneCountInString(s) > MaxMeetingExplainerContextRunes {
+		return "", i18n.Err("assistant-meeting.bad_explainer_context", i18n.Args{"max": MaxMeetingExplainerContextRunes})
+	}
+	return s, nil
+}
+
+// ValidMeetingPrivateAskMode reports whether mode is a supported private-question channel.
+func ValidMeetingPrivateAskMode(mode string) bool {
+	return mode == assistantwire.PrivateAskModeDirect || mode == assistantwire.PrivateAskModeMainChat
+}
+
+// DecodeMeetingCompanionPatch strictly validates and decodes raw JSON patch fields into dst.
+// Missing fields are left nil/unchanged; explicit null or wrong JSON types return an error code.
+func DecodeMeetingCompanionPatch(dst *MeetingCompanionSettings, explainer, explainerCtx, privateAskEnabled, privateAskMode json.RawMessage) (string, error) {
+	if explainer != nil {
+		var b *bool
+		if err := json.Unmarshal(explainer, &b); err != nil || b == nil {
+			return CodeBadMeetingExplainer, i18n.Err("assistant-meeting.bad_live_explainer")
+		}
+		dst.MeetingLiveExplainer = b
+	}
+	if explainerCtx != nil {
+		var s *string
+		if err := json.Unmarshal(explainerCtx, &s); err != nil || s == nil {
+			return CodeBadMeetingExplainer, i18n.Err("assistant-meeting.bad_explainer_context", i18n.Args{"max": MaxMeetingExplainerContextRunes})
+		}
+		cleaned, err := CleanMeetingExplainerContext(*s)
+		if err != nil {
+			return CodeBadMeetingExplainer, err
+		}
+		dst.MeetingLiveExplainerContext = &cleaned
+	}
+	if privateAskEnabled != nil {
+		var b *bool
+		if err := json.Unmarshal(privateAskEnabled, &b); err != nil || b == nil {
+			return CodeBadMeetingPrivateAsk, i18n.Err("assistant-meeting.bad_private_ask_enabled")
+		}
+		dst.MeetingPrivateAskEnabled = b
+	}
+	if privateAskMode != nil {
+		var s *string
+		if err := json.Unmarshal(privateAskMode, &s); err != nil || s == nil {
+			return CodeBadMeetingPrivateAsk, i18n.Err("assistant-meeting.bad_private_ask_mode")
+		}
+		mode := strings.TrimSpace(*s)
+		if !ValidMeetingPrivateAskMode(mode) {
+			return CodeBadMeetingPrivateAsk, i18n.Err("assistant-meeting.bad_private_ask_mode")
+		}
+		dst.MeetingPrivateAskMode = &mode
+	}
+	return "", nil
+}
+
+// ApplyMeetingCompanionPatch copies non-nil fields from patch into dst.
+func ApplyMeetingCompanionPatch(dst *MeetingCompanionSettings, patch MeetingCompanionSettings) {
+	if patch.MeetingLiveExplainer != nil {
+		dst.MeetingLiveExplainer = patch.MeetingLiveExplainer
+	}
+	if patch.MeetingLiveExplainerContext != nil {
+		dst.MeetingLiveExplainerContext = patch.MeetingLiveExplainerContext
+	}
+	if patch.MeetingPrivateAskEnabled != nil {
+		dst.MeetingPrivateAskEnabled = patch.MeetingPrivateAskEnabled
+	}
+	if patch.MeetingPrivateAskMode != nil {
+		dst.MeetingPrivateAskMode = patch.MeetingPrivateAskMode
+	}
+}
+
+// DecodeMeetingTranscriptionModeGlossary validates the mode and glossary raw JSON fields.
+func DecodeMeetingTranscriptionModeGlossary(modeOut **string, glossaryOut **[]string, mode, glossary json.RawMessage) string {
+	if mode != nil {
+		if err := json.Unmarshal(mode, modeOut); err != nil || *modeOut == nil ||
+			(**modeOut != "device" && **modeOut != "hub") {
+			return "bad_transcription_mode"
+		}
+	}
+	if glossary != nil {
+		var terms []*string
+		if err := json.Unmarshal(glossary, &terms); err != nil || terms == nil {
+			return "bad_glossary"
+		}
+		values := make([]string, 0, len(terms))
+		for _, term := range terms {
+			if term == nil {
+				return "bad_glossary"
+			}
+			values = append(values, *term)
+		}
+		clean, err := CleanMeetingGlossary(values)
+		if err != nil {
+			return "bad_glossary"
+		}
+		*glossaryOut = &clean
+	}
+	return ""
+}
+
+// ParseMeetingExplainerContextSetting decodes and validates persona_settings input for assistant.meeting_live_explainer_context.
+func ParseMeetingExplainerContextSetting(raw json.RawMessage) (string, error) {
+	var text *string
+	if err := json.Unmarshal(raw, &text); err != nil || text == nil {
+		return "", i18n.Err("assistant-meeting.bad_explainer_context", i18n.Args{"max": MaxMeetingExplainerContextRunes})
+	}
+	return CleanMeetingExplainerContext(*text)
+}
+
+// ParseMeetingPrivateAskModeSetting decodes and validates persona_settings input for assistant.meeting_private_ask_mode.
+func ParseMeetingPrivateAskModeSetting(raw json.RawMessage) (string, error) {
+	var mode string
+	if err := json.Unmarshal(raw, &mode); err != nil || !ValidMeetingPrivateAskMode(strings.TrimSpace(mode)) {
+		return "", i18n.Err("assistant-meeting.bad_private_ask_mode")
+	}
+	return strings.TrimSpace(mode), nil
+}

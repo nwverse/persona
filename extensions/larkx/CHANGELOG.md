@@ -1,5 +1,10 @@
 # larkx changelog
 
+## 0.9.4 - 2026-12-24
+
+- Add `fail_closed` (default `false`) and an optional one-line `fail_closed_text` to a route's `outbound_hook`. With `fail_closed`, a hook that times out, exits nonzero, writes more than 64 KiB, answers invalid or empty output, fails the trust checks, was loaded from a `routes.json` that could not be reloaded, is no longer private, or changed while sending, or meets an unknown chat kind no longer lets the original reply out: the reply becomes `fail_closed_text` (plain, without the suffix) or is suppressed. An unsendable native post or image takes the same path unless `fallback_to_inner` applies. Without the option nothing changes.
+- Let a `command_hook_targets` entry with `"reply": true` list `forward_from` chat ids. Its answer `{"forward": {"message_id": "…"}}` then forwards that known message natively (Feishu's single-message forward) into the command's own chat or topic, once per command. Only messages of the listed chats qualify, never system, recalled or deleted ones, and the destination cannot be chosen.
+
 ## 0.9.3 - 2026-12-24
 
 - Reload `routes.json` when it changes, without restarting the extension. Only a private regular file (owned by you or root, no group or world write) is reloaded. A file that fails to load or is no longer private is logged once and the last loaded routes stay; a reply on a route whose `outbound_hook` came from the older file then fails and can be retried, instead of going out as unrendered text. A pending reply whose route was reloaded uses the reloaded hook.
