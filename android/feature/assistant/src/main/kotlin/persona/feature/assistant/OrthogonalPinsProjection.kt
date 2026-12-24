@@ -137,9 +137,9 @@ internal fun orthogonalConversationGroups(
 
 private fun eligibleOrthogonalRecent(snapshot: AssistantSnapshot, pinned: List<Session>): List<Session> {
     val pinnedKeys = pinned.mapTo(HashSet()) { it.key }
-    return snapshot.conversations.distinctBy { it.key }
+    return snapshot.conversations.withoutSideChats().distinctBy { it.key }
         .filter {
-            !it.deleted && !it.isSideChat && it.key != snapshot.mainSession && it.key !in pinnedKeys && !it.archived &&
+            !it.deleted && it.key != snapshot.mainSession && it.key !in pinnedKeys && !it.archived &&
                 (snapshot.recentTaskChats == true || (it.sessionId != snapshot.backgroundSupervisor &&
                     automaticConversationOrigin(it.origin) != AssistantConversationOrigin.Task))
         }

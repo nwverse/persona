@@ -166,8 +166,8 @@ internal fun pinnedConversations(snapshot: AssistantSnapshot): List<Session> {
 internal fun eligibleRecentConversations(snapshot: AssistantSnapshot): List<Session> {
     val leaders = snapshot.leaders.toSet()
     val pinnedKeys = pinnedConversations(snapshot).mapTo(HashSet()) { it.key }
-    return snapshot.conversations.distinctBy { it.key }
-        .filter { !it.deleted && !it.isSideChat && it.key != snapshot.mainSession && it.sessionId !in leaders && it.key !in pinnedKeys && !it.archived &&
+    return snapshot.conversations.withoutSideChats().distinctBy { it.key }
+        .filter { !it.deleted && it.key != snapshot.mainSession && it.sessionId !in leaders && it.key !in pinnedKeys && !it.archived &&
             (snapshot.recentTaskChats == true || (it.sessionId != snapshot.backgroundSupervisor &&
                 automaticConversationOrigin(it.origin) != AssistantConversationOrigin.Task)) }
         .map { it to it.updated }
