@@ -57,7 +57,7 @@ func TestReadListsSubpagesAndDatabasesByTitleAndID(t *testing.T) {
 	for _, want := range []string{
 		"Start here",
 		"[Subpage: Reading list] ID: sub-1",
-		"[Database: Tasks] ID: db-1",
+		"[Database: Tasks]\n",
 		"[Subpage: Untitled] ID: sub-2",
 	} {
 		if !strings.Contains(text, want) {

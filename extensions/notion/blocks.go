@@ -70,9 +70,9 @@ func blockText(b block) string {
 	case "code":
 		text = plain(b.Code.RichText)
 	case "child_page":
-		return childLine("Subpage", b.ChildPage.Title, b.ID)
-	case "child_database":
-		return childLine("Database", b.ChildDB.Title, b.ID)
+		return "[Subpage: " + childTitle(b.ChildPage.Title) + "] ID: " + b.ID
+	case "child_database": // named only: notion_read reads pages, and a database is not one
+		return "[Database: " + childTitle(b.ChildDB.Title) + "]"
 	case "to_do":
 		text = "- [ ] " + plain(b.Todo.RichText)
 		if b.Todo.Checked {
@@ -86,14 +86,13 @@ func blockText(b block) string {
 	return text
 }
 
-// childLine names a subpage or an inline database with its ID. It is a page of its own, read on request by that ID
-// instead of being inlined into its parent.
-func childLine(kind, title, id string) string {
-	title = strings.Join(strings.Fields(title), " ")
-	if title == "" {
-		title = "Untitled"
+// childTitle is the one-line title of a subpage or an inline database. Either is an object of its own that is named
+// in its parent's text instead of being inlined into it; a subpage is read on request by its ID.
+func childTitle(title string) string {
+	if title = strings.Join(strings.Fields(title), " "); title != "" {
+		return title
 	}
-	return "[" + kind + ": " + title + "] ID: " + id
+	return "Untitled"
 }
 
 // ownPage reports whether b is a page or database of its own rather than content of the page being read.
