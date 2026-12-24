@@ -331,7 +331,7 @@ extension AppModel {
         let cardRow = cardSessionResolver()
         let byKey = Dictionary(sessions.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
         let names = Dictionary(machines.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        let tasks = TasksStore.shared
+        let taskAgents = TasksStore.shared.taskAgents()
         func place(_ key: SessionKey) -> TabBadges.Place {
             TabBadges.place(key, session: byKey[key], quiet: isQuiet(key), mutes: pinsStore(key.group)?.mutes)
         }
@@ -339,7 +339,7 @@ extension AppModel {
             // waiting sessions through the cards' projection, as the Agents badge counts them (`countBadges`)
             needsYou: AgentsNeedsYou.rows(cards: scopedInteractions, waiting: AgentsNeedsYou.waiting(waitingRows(sessions, reading: cardRow))),
             sessions: sessions, place: place, session: { byKey[$0] }, machineName: { names[$0] },
-            isTask: { tasks.task(of: $0) != nil })
+            isTask: { taskAgents.contains($0) })
         // Persona answering in one of its own conversations: the face thinks (`FleetPersona`'s `assistant`).
         s.agents.assistantAnswering = sessions.contains { $0.assistant && $0.agentView.phase == .working }
         let loads = Dictionary(mergedFleet().stats?.loads.map { ($0.id, $0.percent) } ?? [], uniquingKeysWith: { a, _ in a })
