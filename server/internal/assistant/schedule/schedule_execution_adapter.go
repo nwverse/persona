@@ -40,10 +40,6 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	if !t.agentMode() {
 		return taskAttemptResult{task: t, err: errUnsupportedTaskMode, handled: true}
 	}
-	return c.runAgentTaskOnce(t, due, now, manual, retried, transientAttempt, dispatch)
-}
-
-func (c *Component) runAgentTaskOnce(t Task, due, now time.Time, manual, retried bool, transientAttempt int, dispatch *scheduledDispatchTracker) taskAttemptResult {
 	policy := taskExecutionPolicyOf(c.host.Hello(context.Background()))
 	ctx := devicewire.WithTaskExecutionWait(devicewire.WithTaskExecutionEvidence(dispatch.ctx))
 	workload := quotaroute.WorkloadBackgroundRoutine
