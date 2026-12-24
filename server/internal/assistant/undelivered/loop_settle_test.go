@@ -24,6 +24,25 @@ func seenCompaction(state string) assistantwire.DeviceSessions {
 	}}}
 }
 
+// waitFor polls condition on a timer channel without time.Sleep (the sleep ratchet starts a new test file at zero).
+func waitFor(t *testing.T, timeout time.Duration, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if ok() {
+			return
+		}
+		select {
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for %s", what)
+		case <-tick.C:
+		}
+	}
+}
+
 // Run the real Loop with a very long poll tick and a short settle interval: the short retry must be woken by its
 // own deadline, not by the 15s/global tick (the reviewer's finding #1).
 func TestLoopWakesOnShortSettleDeadline(t *testing.T) {
@@ -73,16 +92,11 @@ func TestLoopWakesOnShortSettleDeadline(t *testing.T) {
 		}
 	}()
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	waitFor(t, 3*time.Second, "the short-deadline retry to deliver", func() bool {
 		mu.Lock()
-		n := tries
-		mu.Unlock()
-		if n >= 2 {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		defer mu.Unlock()
+		return tries >= 2
+	})
 	mu.Lock()
 	n := tries
 	mu.Unlock()
@@ -226,7 +240,7 @@ func TestLoopFallsBackToLowFrequencyAfterSettleWindow(t *testing.T) {
 	}()
 
 	// Run past the window plus one low-frequency retry, then inspect the spacing of the last attempts.
-	time.Sleep(1500 * time.Millisecond)
+	time.Sleep(1500 * time.Millisecond) // sleep-ok: wall-clock window needed to measure real retry spacing
 	mu.Lock()
 	got := append([]time.Time(nil), attempts...)
 	mu.Unlock()
@@ -282,16 +296,11 @@ func TestLoopDeliversQueuedMessagesInOrderOnce(t *testing.T) {
 	go func() { c.Loop(ctx); close(done) }()
 	defer cancel()
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	waitFor(t, 3*time.Second, "both queued messages to go out", func() bool {
 		mu.Lock()
-		n := len(sent)
-		mu.Unlock()
-		if n == 2 {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		defer mu.Unlock()
+		return len(sent) == 2
+	})
 	mu.Lock()
 	got := append([]string(nil), sent...)
 	mu.Unlock()
@@ -305,3 +314,161 @@ func TestLoopDeliversQueuedMessagesInOrderOnce(t *testing.T) {
 		t.Fatal("Loop did not stop")
 	}
 }
+
+// A conversation disabled by health settings keeps its expired NextAt and is not sent, but the loop must not treat
+// that stale deadline as a zero-interval wake: it keeps the global tick cadence until the conversation is enabled
+// again and the message goes out (review finding: busy spin).
+func TestLoopDisabledConversationDoesNotSpin(t *testing.T) {
+	oldTick, oldMin := undeliveredTick, undeliveredLoopMinWait
+	undeliveredTick = 100 * time.Millisecond
+	undeliveredLoopMinWait = 10 * time.Millisecond
+	t.Cleanup(func() { undeliveredTick, undeliveredLoopMinWait = oldTick, oldMin })
+
+	c, h := newBook(t)
+	var mu sync.Mutex
+	sent := 0
+	h.HandleCalls(func(_ context.Context, _, method string, _ any) (any, error) {
+		if method != assistantwire.DeviceSessionSend {
+			return nil, nil
+		}
+		mu.Lock()
+		sent++
+		mu.Unlock()
+		return nil, nil
+	})
+	_, err := c.KeepUndelivered(context.Background(), assistantwire.KeepUndeliveredParams{
+		MachineID: "server", SessionID: "conv1",
+		Params: map[string]any{"text": "disabled", "client_msg_id": "msg-disabled"},
+		Human:  true, Lang: "en", Code: assistantwire.CodeConversationCompacting,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.setConversationDisabled(true)
+	b := &c.undelivered
+	b.mu.Lock()
+	b.st["conv1"][0].NextAt = time.Now().Add(-time.Second)
+	b.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { c.Loop(ctx); close(done) }()
+
+	time.Sleep(400 * time.Millisecond) // sleep-ok: wall-clock window needed to detect a zero-interval busy loop
+	checks := h.conversationDisabledChecks()
+	if checks > 12 {
+		cancel()
+		<-done
+		t.Fatalf("disabled conversation evaluated %d times in 400ms, want at most the tick cadence (~4)", checks)
+	}
+
+	// Enabling it again delivers the still-kept message without any state change or wake.
+	h.setConversationDisabled(false)
+	waitFor(t, 2*time.Second, "the message to be sent after re-enable", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return sent >= 1
+	})
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Loop did not stop after ctx cancellation")
+	}
+	mu.Lock()
+	n := sent
+	mu.Unlock()
+	if n != 1 {
+		t.Fatalf("send calls after re-enable = %d, want 1", n)
+	}
+	if c.HasKept(context.Background(), "conv1", "msg-disabled") {
+		t.Fatal("message still kept after delivery")
+	}
+}
+
+// When saving a refusal's new NextAt fails (database write error), the deadline stays in the past and the loop must
+// not spin on it: the in-doubt look repeats only at the global tick cadence. Once writes recover, the look saves its
+// next deadline and the loop settles to that future time instead of iterating continuously.
+func TestLoopSaveFailureDoesNotSpinAndRecovers(t *testing.T) {
+	oldTick, oldMin := undeliveredTick, undeliveredLoopMinWait
+	undeliveredTick = 100 * time.Millisecond
+	undeliveredLoopMinWait = 10 * time.Millisecond
+	t.Cleanup(func() { undeliveredTick, undeliveredLoopMinWait = oldTick, oldMin })
+
+	c, h := newBook(t)
+	var mu sync.Mutex
+	items := 0
+	h.HandleCalls(func(_ context.Context, _, method string, _ any) (any, error) {
+		switch method {
+		case assistantwire.DeviceSessionSend:
+			// The try mark was saved before the call; fail every later write so the refusal/look updates roll back
+			// and NextAt stays in the past.
+			h.MemStore().FailPuts(errSyntheticSaveFailure)
+			return nil, compactionRefusal()
+		case assistantwire.DeviceSessionItems:
+			mu.Lock()
+			items++
+			mu.Unlock()
+		}
+		return nil, nil
+	})
+
+	_, err := c.KeepUndelivered(context.Background(), assistantwire.KeepUndeliveredParams{
+		MachineID: "server", SessionID: "conv1",
+		Params: map[string]any{"text": "save fail", "client_msg_id": "msg-savefail"},
+		Human:  true, Lang: "en", Code: assistantwire.CodeConversationCompacting,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &c.undelivered
+	b.mu.Lock()
+	b.st["conv1"][0].NextAt = time.Now().Add(-time.Second)
+	b.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { c.Loop(ctx); close(done) }()
+
+	time.Sleep(400 * time.Millisecond) // sleep-ok: wall-clock window needed to detect a zero-interval busy loop
+	mu.Lock()
+	n := items
+	mu.Unlock()
+	if n > 8 {
+		cancel()
+		<-done
+		t.Fatalf("transcript look calls %d in 400ms while saves fail, want at most the tick cadence", n)
+	}
+
+	// Writes recover: the next look persists a future NextAt, so the loop stops looking on every iteration.
+	h.MemStore().FailPuts(nil)
+	time.Sleep(400 * time.Millisecond) // sleep-ok: observation window for the cadence to settle after recovery
+	mu.Lock()
+	recovered := items
+	mu.Unlock()
+	if recovered-n > 3 {
+		cancel()
+		<-done
+		t.Fatalf("look calls grew from %d to %d after writes recovered, want the cadence to settle", n, recovered)
+	}
+	q, ok := c.Views(context.Background())
+	if !ok || len(q["conv1"]) != 1 {
+		t.Fatalf("kept row missing after recovery: %v", q)
+	}
+	if !q["conv1"][0].NextAt.After(time.Now()) {
+		t.Fatalf("NextAt %v not in the future after a successful look", q["conv1"][0].NextAt)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Loop did not stop after ctx cancellation")
+	}
+}
+
+var errSyntheticSaveFailure = errSynthetic("synthetic settings write failure")
+
+type errSynthetic string
+
+func (e errSynthetic) Error() string { return string(e) }

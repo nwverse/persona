@@ -80,7 +80,7 @@ var undeliveredCompactionFallback = time.Minute
 // undeliveredCompactionSettleWait is the short retry after the session list already reports compaction done but the
 // node still answers busy/compacting for a moment: its process clears the compaction flag only when the command's
 // result event arrives, which can lag the compact_boundary record (or be delayed by a process recycle). Retrying on
-// the fallback minute would leave the message waiting for no reason (#incident); the short interval drains it within
+// the fallback minute would leave the message waiting for no reason (#40659); the short interval drains it within
 // seconds once the node accepts input again.
 var undeliveredCompactionSettleWait = 3 * time.Second
 
@@ -88,6 +88,10 @@ var undeliveredCompactionSettleWait = 3 * time.Second
 // the compaction ended before falling back to the low-frequency interval, so a node stuck reporting compacting does
 // not get a 3s poll forever.
 var undeliveredCompactionSettleWindow = 30 * time.Second
+
+// undeliveredLoopMinWait is the floor for any deadline-driven wait between passes, so a deadline already due by the
+// time a pass finishes (one that expired while the pass ran, for example) cannot produce a zero-interval loop.
+var undeliveredLoopMinWait = 100 * time.Millisecond
 
 // undeliveredMaxBytes bounds one kept message (its words and pictures as the app sent them): a bigger one is not kept
 // and the app gets the failure as before.
@@ -291,7 +295,7 @@ func (c *Component) KeepUndelivered(ctx context.Context, p assistantwire.KeepUnd
 	}
 	// The session list can report compaction done before the node's process clears its flag (the result event lags
 	// the compact_boundary record). A refusal that arrives after such a recent ended list must enter the short settle
-	// window on its first keep instead of parking for the fallback minute (#incident).
+	// window on its first keep instead of parking for the fallback minute (#40659).
 	var settleEndedAt time.Time
 	if waitCompaction {
 		if last, ok := b.sessions[p.MachineID+"\x00"+p.SessionID]; ok &&
@@ -551,15 +555,18 @@ func (c *Component) Loop(ctx context.Context) {
 	timer := time.NewTimer(undeliveredTick)
 	defer timer.Stop()
 	for {
-		c.undeliveredPass(ctx, time.Now())
+		// The pass start, not the time after it: a short retry whose deadline falls during the pass is considered
+		// due by this pass and is not used to spin the next iteration at once.
+		started := time.Now()
+		c.undeliveredPass(ctx, started)
 		wait := undeliveredTick
-		if next, ok := c.nextDeadline(); ok {
-			if d := time.Until(next); d < wait {
-				if d < 0 {
-					d = 0
-				}
+		if next, ok := c.nextDeadline(started); ok {
+			if d := next.Sub(started); d > 0 && d < wait {
 				wait = d
 			}
+		}
+		if wait < undeliveredLoopMinWait {
+			wait = undeliveredLoopMinWait
 		}
 		if !timer.Stop() {
 			select {
@@ -577,8 +584,11 @@ func (c *Component) Loop(ctx context.Context) {
 	}
 }
 
-// nextDeadline reports the earliest NextAt among waiting messages that can still be tried automatically.
-func (c *Component) nextDeadline() (time.Time, bool) {
+// nextDeadline reports the earliest NextAt strictly after the pass started among waiting messages that can still be
+// tried automatically. A deadline already due at the start (a disabled conversation, or a retry whose mark could not
+// be saved and so was not pushed) is deliberately excluded: the global tick decides when it is looked at again,
+// instead of a zero-interval loop.
+func (c *Component) nextDeadline(passStart time.Time) (time.Time, bool) {
 	b := &c.undelivered
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -588,7 +598,7 @@ func (c *Component) nextDeadline() (time.Time, bool) {
 			continue
 		}
 		for _, k := range q {
-			if k.State != proto.UndeliveredWaiting || k.NextAt.IsZero() {
+			if k.State != proto.UndeliveredWaiting || k.NextAt.IsZero() || !k.NextAt.After(passStart) {
 				continue
 			}
 			if earliest.IsZero() || k.NextAt.Before(earliest) {
