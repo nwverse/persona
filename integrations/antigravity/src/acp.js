@@ -512,7 +512,7 @@ _prepareMcp(params, child, probe, replaceReceipt = false) {
     // replaces it only for terminal proxy states.
     const retryPrepare = probe.receiptPrepared === true;
     if (!retryPrepare) removeMcpReceipt(previous?.mcpReceipt);
-    else if (replaceReceipt) removeMcpReceipt(receipt);
+    else if (replaceReceipt && mcpReceiptIssue(receipt)) removeMcpReceipt(receipt);
     // A history read can finish before this resume is recorded. Its cleanup
     // must no longer own the path when we create the replacement receipt.
     if (previous?.inspectOnly) previous.mcpReceipt = undefined;

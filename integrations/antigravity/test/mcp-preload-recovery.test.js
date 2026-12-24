@@ -51,15 +51,15 @@ function send(msg) {
 }
 
 const proxies = new Map()
-async function preload(msg, sessionId, config) {
-  const server = msg.params?.mcpServers?.find(({ name }) => name === 'persona')
-  if (!config.preload || !server) return
-  proxies.get(sessionId)?.stdin.end()
+const readyServers = new Set()
+async function preloadServer(server, key, config) {
+  if (config.preloadAll && readyServers.has(key)) return false
+  proxies.get(key)?.stdin.end()
   const proxy = spawn(server.command, server.args, {
-    env: { ...process.env, ...Object.fromEntries(server.env.map(({ name, value }) => [name, value])) },
+    env: { ...process.env, ...Object.fromEntries((server.env || []).map(({ name, value }) => [name, value])) },
     stdio: ['pipe', 'pipe', 'ignore'],
   })
-  proxies.set(sessionId, proxy)
+  proxies.set(key, proxy)
   const listed = new Promise((resolve) => {
     let settled = false
     let timedOut = false
@@ -81,7 +81,10 @@ async function preload(msg, sessionId, config) {
           jsonrpc: '2.0', id: 2, method: 'tools/list', params: { fail: config.failList },
         }) + '\\n')
       }
-      if (response.id === 2) done(false)
+      if (response.id === 2) {
+        if (config.preloadAll) readyServers.add(key)
+        done(false)
+      }
     })
     if (Number(config.preloadTimeoutMs) > 0) {
       timer = setTimeout(() => {
@@ -98,6 +101,17 @@ async function preload(msg, sessionId, config) {
   })
   proxy.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize' }) + '\\n')
   return await listed
+}
+async function preload(msg, sessionId, config) {
+  const list = msg.params?.mcpServers || []
+  if (!config.preload || !list.length) return false
+  if (config.preloadAll) {
+    const outcomes = await Promise.all(list.map((server) => preloadServer(server, sessionId + ':' + server.name, config)))
+    return outcomes.some(Boolean)
+  }
+  const server = list.find(({ name }) => name === 'persona')
+  if (!server) return false
+  return await preloadServer(server, sessionId, config)
 }
 
 createInterface({ input: process.stdin, crlfDelay: Infinity }).on('close', () => {
@@ -1296,6 +1310,43 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     assert.ok(resumes.length >= 4, `expected >= 4 resumes past the old limit of 2, got ${resumes.length}`)
     assert.equal(client.mcpPromptIssue('s-real-proxy-timeout'), undefined)
   })
+
+  for (const [label, personaReadyMs, a2aReadyMs] of [
+    ['persona early, persona_a2a late', 0, 500],
+    ['persona_a2a early, persona late', 500, 0],
+  ]) {
+    it(`preserves a live persona proxy receipt across preload_timeout retries with two servers (${label})`, TIMEOUT, async (t) => {
+      const dir = mkdtempSync(join(tmpdir(), 'agy-two-servers-'))
+      const timedUpstream = join(dir, 'timed-upstream.mjs')
+      writeFileSync(timedUpstream, `import { createInterface } from 'node:readline'
+const t0 = Number(process.argv[2]), readyMs = Number(process.argv[3]), toolName = process.argv[4]
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n')
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const m = JSON.parse(line)
+  if (m.id === undefined) return
+  if (m.method === 'initialize') return send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: toolName, version: '1' } } })
+  if (m.method === 'tools/list') {
+    const wait = Math.max(10, t0 + readyMs - Date.now())
+    setTimeout(() => send({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: toolName, inputSchema: { type: 'object' } }] } }), wait)
+  }
+}).on('close', () => process.exit(0))
+`)
+      const { client } = makeHarness(
+        t,
+        { preload: true, preloadAll: true, preloadTimeoutMs: 180, waitProxyExitOnTimeout: true },
+        { verifyPersonaMcp: true, mcpPreloadRecoveryBudgetMs: 5_000, mcpPreloadTimeoutBackoffMs: [0] },
+        dir,
+      )
+      await client.ensureStarted()
+      const t0 = Date.now()
+      const servers = [
+        { name: 'persona', command: process.execPath, args: [PROXY, process.execPath, timedUpstream, String(t0), String(personaReadyMs), 'ask_user'], env: [] },
+        { name: 'persona_a2a', command: process.execPath, args: [timedUpstream, String(t0), String(a2aReadyMs), 'a2a_send'], env: [] },
+      ]
+      await client.ensureSessionLoaded('s-two-servers', dir, servers)
+      assert.equal(client.mcpPromptIssue('s-two-servers'), undefined)
+    })
+  }
 
   it('keeps bounded 2 retries for proxy_exited without timeout marker and recovers from a one-shot proxy crash', TIMEOUT, async (t) => {
     // 1. Continuous proxy_exited without timeout marker retries twice (3 resumes total), then reports proxy_exited.
