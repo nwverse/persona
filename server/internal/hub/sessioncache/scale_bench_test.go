@@ -34,7 +34,7 @@ func hotPathCatalogSize(tb testing.TB) int {
 }
 
 type hotPathCatalogFixture struct {
-	index   sessionlist.Index
+	index   *sessionlist.Index
 	counts  sessionlist.PlaceCounts
 	rows    []spaceRow
 	origins map[sessionlist.Place]string
@@ -75,7 +75,7 @@ func newHotPathCatalogFixture(tb testing.TB, n int) *hotPathCatalogFixture {
 	for place := range counts.Project {
 		origins[place] = "https://example.invalid/org/" + strings.ReplaceAll(place.Key, "/", "-")
 	}
-	return &hotPathCatalogFixture{index: index, counts: counts, rows: rows, origins: origins}
+	return &hotPathCatalogFixture{index: &index, counts: counts, rows: rows, origins: origins}
 }
 
 func (f *hotPathCatalogFixture) attrs() map[sessionlist.Place]SpaceAttr {
