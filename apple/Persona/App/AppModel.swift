@@ -8860,7 +8860,8 @@ nonisolated struct AssistantLists: Equatable {
     init(_ sessions: [Session], group: String, shown: Shown? = nil) {
         self.group = group
         self.shown = shown
-        let all = sessions.filter { $0.assistant && $0.deleted != true && $0.group == group }
+        // A side chat is its conversation's, in no list of its own, as on the web (lib/side-chat.ts).
+        let all = sessions.filter { $0.assistant && !$0.isAsideChat && $0.deleted != true && $0.group == group }
             .sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
         func owned(_ s: Session, by manager: (Shown) -> String) -> Bool { shown.map { $0.roster.owner(s.manager) == manager($0) } ?? true }
         let mine = all.filter { !$0.inSpace && owned($0, by: \.manager) }
