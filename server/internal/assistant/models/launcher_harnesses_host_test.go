@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -22,6 +24,7 @@ import (
 type harnessGateway struct {
 	report    bool
 	responses int
+	gemini    bool
 	paths     []string
 }
 
@@ -41,6 +44,12 @@ func (g *harnessGateway) serve(t *testing.T) string {
 			}
 			fmt.Fprint(w, `{"data":[{"model_id":"claude-opus-5-5","protocols":["responses","messages"]},{"model_id":"gpt-6.1-sol","protocols":["responses"]},
 				{"model_id":"gpt-6-luna","protocols":["chat_completions"]}]}`)
+		case "/v1beta/models":
+			if !g.gemini {
+				w.WriteHeader(404)
+				return
+			}
+			fmt.Fprint(w, `{"models":[{"name":"models/gemini-4-neon","displayName":"Gemini 4 Neon","supportedGenerationMethods":["generateContent"]},{"name":"models/embed-1","supportedGenerationMethods":["embedContent"]}]}`)
 		case "/v1/responses":
 			w.WriteHeader(g.responses)
 		default:
@@ -138,13 +147,14 @@ func TestHarnessRefusedInPlainWordsAndNothingSaved(t *testing.T) {
 		"no responses endpoint": {harnessGateway{responses: 404}, codexOn, "err_harness_protocol"},
 		"key refused":           {harnessGateway{responses: 401}, codexOn, "err_harness_key"},
 		"server trouble":        {harnessGateway{responses: 503}, codexOn, "err_harness_unconfirmed"},
-		"unknown to check":      {harnessGateway{report: true}, `{"harnesses":[{"runtime":"agy"}]}`, "err_harness_unsupported"},
+		"unknown to check":      {harnessGateway{report: true}, `{"harnesses":[{"runtime":"agy"}]}`, "err_harness_protocol"},
+		"cursor":                {harnessGateway{report: true}, `{"harnesses":[{"runtime":"cursor"}]}`, "err_harness_unsupported"},
 		"model not served":      {harnessGateway{report: true}, `{"harnesses":[{"runtime":"codex","model":"claude-opus-5-5"}]}`, "err_harness_model"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, f, before := harnessService(t, &tc.g)
 			code, raw := putHarnesses(t, f, tc.body)
-			want := i18n.T(i18n.ZhHans, "assistant-models_launchers."+tc.key, i18n.Args{"harness": channelRuntimeTitle(map[bool]string{true: "agy", false: "codex"}[strings.Contains(tc.body, "agy")]),
+			want := i18n.T(i18n.ZhHans, "assistant-models_launchers."+tc.key, i18n.Args{"harness": channelRuntimeTitle(strings.Split(tc.body, `"`)[5]),
 				"gateway": "Team Gateway", "model": "claude-opus-5-5"})
 			var out struct {
 				Error string `json:"error"`
@@ -212,8 +222,11 @@ func TestHarnessPickerGroupsAndSaysWhy(t *testing.T) {
 	if h := got["omp"]; h.State != HarnessOff || h.Reason == "" {
 		t.Errorf("omp %+v", h)
 	}
-	if h := got["agy"]; h.State != HarnessUnavailable || h.Reason == "" {
+	if h := got["agy"]; h.State != HarnessOff || h.Reason == "" {
 		t.Errorf("agy %+v", h)
+	}
+	if h := got["cursor"]; h.State != HarnessUnavailable || h.Reason == "" || h.Cells != nil {
+		t.Errorf("cursor %+v", h)
 	}
 	// a computer without Codex says so, and nothing runs instead
 	got = harnessPicker(t, true, claude)
@@ -317,5 +330,98 @@ func TestHarnessBase(t *testing.T) {
 		if got := [2]string{harnessBase("claude", in), harnessBase("codex", in)}; got != want {
 			t.Errorf("%q: %v, want %v", in, got, want)
 		}
+	}
+}
+
+// usesStore counts requests by model.
+type usesStore struct {
+	*platformtest.MemStore
+	spans []db.UsageSpan
+}
+
+func (s usesStore) UsageSpans(_ context.Context, bounds []time.Time, by db.UsageBy) ([]db.UsageSpan, error) {
+	if by != db.UsageByModel || bounds[1].Sub(bounds[0]) < 29*24*time.Hour {
+		return nil, fmt.Errorf("asked %v by %v", bounds, by)
+	}
+	return s.spans, nil
+}
+
+func pickerGateway(t *testing.T, f *serviceHost, query string) LauncherGateway {
+	t.Helper()
+	code, raw := launcherCall(t, f, "GET", "/api/v1/machines/server/launchers?purpose=assistant"+query, "")
+	var out struct {
+		Gateways []LauncherGateway `json:"gateways"`
+	}
+	if err := json.Unmarshal([]byte(raw), &out); code != 200 || err != nil || len(out.Gateways) != 1 {
+		t.Fatal(code, raw)
+	}
+	return out.Gateways[0]
+}
+
+func rowOf(g LauncherGateway, runtime string) GatewayHarness {
+	i := slices.IndexFunc(g.Harnesses, func(h GatewayHarness) bool { return h.Runtime == runtime })
+	return g.Harnesses[i]
+}
+
+func TestMatrixJudgesEveryCell(t *testing.T) {
+	s, f, _ := harnessService(t, &harnessGateway{report: true, gemini: true})
+	f.SetStore(usesStore{s.host.Store().(*platformtest.MemStore), []db.UsageSpan{{Model: "gpt-6.1-sol", Requests: 7}, {Model: "gpt-6.1-sol-high", Requests: 5}, {Requests: 9}}})
+	if code, raw := putHarnesses(t, f, `{"harnesses":[{"runtime":"codex"},{"runtime":"agy"}]}`); code != 200 {
+		t.Fatal(code, raw)
+	}
+	f.launcherList = []proto.Launcher{{Name: "claude"}, {Name: "codex", Agent: "codex"}, {Name: "agy", Agent: "agy"}}
+	s.RefreshZshrcLaunchers(context.Background()) // the sync a computer's connection and a manual refresh run
+	g := pickerGateway(t, f, "")
+	uses := map[string]int64{}
+	for _, m := range g.Models {
+		if m.Uses == nil || m.AAIndex != nil {
+			t.Fatalf("column %+v", m)
+		}
+		uses[m.ID] = *m.Uses
+	}
+	if want := map[string]int64{"claude-opus-5-5": 0, "gpt-6.1-sol": 12, "gemini-4-neon": 0}; !reflect.DeepEqual(uses, want) || g.UseDays != 30 {
+		t.Errorf("columns %v", uses)
+	}
+	for runtime, own := range map[string]string{"claude": "claude-opus-5-5", "codex": "gpt-6.1-sol"} {
+		row := rowOf(g, runtime)
+		for id, cell := range row.Cells {
+			if ready := id == own; ready != (cell.State == HarnessReady) || ready == (cell.Reason != "") {
+				t.Errorf("%s × %s: %+v", runtime, id, cell)
+			}
+		}
+		if len(row.Cells) != 3 {
+			t.Errorf("%s has %d cells", runtime, len(row.Cells))
+		}
+	}
+	// Codex goes from the computer: the next read says so for the whole row, and Claude Code stays
+	f.launcherList = []proto.Launcher{{Name: "claude"}}
+	s.RefreshZshrcLaunchers(context.Background())
+	g = pickerGateway(t, f, "")
+	if h := rowOf(g, "codex"); h.State != HarnessUnavailable || h.Reason == "" || h.Cells != nil {
+		t.Errorf("codex removed from the computer: %+v", h)
+	}
+	if h := rowOf(g, "claude"); h.State != HarnessReady {
+		t.Errorf("claude %+v", h)
+	}
+}
+
+func TestMatrixNeverShowsUnknownAsReady(t *testing.T) {
+	s, f := scopeService(t)
+	f.launcherList = []proto.Launcher{{Name: "claude"}, {Name: "codex", Agent: "codex"}}
+	key, _ := s.SealKey(fakeKey)
+	l := StoredLauncher{KeySealed: key, Harnesses: []LauncherHarness{{Runtime: "codex", Name: "team-codex", Model: "gpt-6.1-sol", Models: []proto.ProviderModel{{ID: "gpt-6.1-sol"}}}}}
+	l.ManagedLauncher = proto.ManagedLauncher{Name: "team", BaseURL: "https://gw.example.com", Model: "claude-opus-5-5"} // lists no models
+	putLaunchers(t, s, l)
+	g := pickerGateway(t, f, "&refresh=1")
+	if c := rowOf(g, "claude").Cells["gpt-6.1-sol"]; c.State != HarnessUnknown || c.Reason == "" {
+		t.Errorf("a model the gateway said nothing about for Claude Code: %+v", c)
+	}
+	// a computer that is offline: nothing is known to run
+	f.devices = []assistantwire.Device{{ID: "server", Name: "Server"}}
+	d := s.buildExecDecl(context.Background(), true, false, "", nil)
+	row := GatewayHarness{Runtime: "claude", Launcher: "team"}
+	spec, _ := d.specOfLauncher(row.Launcher, "", "")
+	if why := unreadyWhy(d.Judge(spec, "server"), i18n.En); why == "" {
+		t.Error("an offline computer reads as ready")
 	}
 }

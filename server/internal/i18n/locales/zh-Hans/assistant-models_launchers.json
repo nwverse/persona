@@ -97,5 +97,9 @@
   "err_harness_no_models": "{gateway} 上没有 {harness} 能用的模型。没有做任何更改",
   "err_harness_model": "{model} 不在 {harness} 能用的模型里",
   "err_harness_changed": "这个网关的设置刚刚变了，请重新打开后再试",
-  "err_harness_list": "缺少 harnesses"
+  "err_harness_list": "缺少 harnesses",
+  "harness_own_account": "{harness} 只能用自己的账号，不能接到 {gateway} 上",
+  "cell_not_offered": "{gateway} 没有给 {harness} 提供 {model}",
+  "cell_quota": "{harness} 的 {model} 额度已用尽",
+  "cell_unknown": "{gateway} 没有说明 {harness} 能不能运行 {model}"
 }

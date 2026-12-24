@@ -39,16 +39,17 @@ type LauncherHarness struct {
 }
 
 // harnessProtocols are the harnesses a launcher's gateway can take beside its own, with the protocol each speaks as a
-// gateway's capability report names it, and the endpoint that serves it. Antigravity is not among them: nothing a
-// gateway answers for free says it serves what that program needs.
+// gateway's capability report names it, and the endpoint that serves it. Antigravity's Gemini protocol has no such report: the gateway's
+// native Gemini model list says what it serves.
 var harnessProtocols = map[string]struct{ report, path string }{
 	"claude": {"messages", "messages"},
 	"omp":    {"messages", "messages"},
 	"codex":  {"responses", "responses"},
+	"agy":    {"gemini", "models"},
 }
 
 // harnessOrder is how harnesses are listed; any other runtime follows by name.
-var harnessOrder = []string{"claude", "codex", "agy", "omp"}
+var harnessOrder = []string{"claude", "codex", "agy", "cursor", "omp"}
 
 // derived says l is made on read (a channel's alias, or a harness of another launcher): never stored or edited itself.
 func (l StoredLauncher) derived() bool { return l.ChannelAlias != "" || l.HarnessOf != "" }
@@ -132,7 +133,8 @@ func onlyHarnessModels(l StoredLauncher, res proto.LauncherModels) proto.Launche
 	}
 	res.Models = slices.DeleteFunc(slices.Clone(res.Models), func(m proto.AgentModel) bool {
 		return !m.Custom && !strings.EqualFold(m.ID, "default") && !slices.ContainsFunc(l.Models, func(o proto.ProviderModel) bool {
-			return o.ID == m.ID || o.ID == m.Resolved
+			key := matrixKey(o.ID) // a program may list a model once per level
+			return key == matrixKey(m.ID) || key == matrixKey(m.Resolved)
 		})
 	})
 	return res
@@ -150,6 +152,9 @@ func (c *Component) harnessModels(ctx context.Context, list []StoredLauncher, ca
 	}
 	ctx, cancel := context.WithTimeout(ctx, ProbeTimeout)
 	defer cancel()
+	if runtime == "agy" {
+		return t.geminiModels(ctx, args)
+	}
 	served, reported, err := t.reportedModels(ctx, harnessProtocols[runtime].report)
 	if err != nil {
 		return nil, i18n.Err("assistant-models_launchers.err_harness_unreachable", args)
@@ -206,6 +211,46 @@ func (t *probeTarget) reportedModels(ctx context.Context, protocol string) (serv
 		}
 	}
 	return served, true, nil
+}
+
+// geminiModels are the Gemini models the gateway lists on its native Gemini API, which Antigravity speaks.
+func (t *probeTarget) geminiModels(ctx context.Context, args i18n.Args) ([]proto.ProviderModel, error) {
+	res, err := t.send(ctx, http.MethodGet, proto.MessagesBaseURL(t.base)+"/v1beta/models", nil)
+	if err != nil {
+		return nil, i18n.Err("assistant-models_launchers.err_harness_unreachable", args)
+	}
+	defer res.Body.Close()
+	switch res.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return nil, i18n.Err("assistant-models_launchers.err_harness_key", args)
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return nil, i18n.Err("assistant-models_launchers.err_harness_protocol", args)
+	default:
+		return nil, i18n.Err("assistant-models_launchers.err_harness_unconfirmed", args)
+	}
+	var list struct {
+		Models []struct {
+			Name    string   `json:"name"`
+			Title   string   `json:"displayName"`
+			Input   int      `json:"inputTokenLimit"`
+			Methods []string `json:"supportedGenerationMethods"`
+		} `json:"models"`
+	}
+	if json.NewDecoder(io.LimitReader(res.Body, 8<<20)).Decode(&list) != nil || list.Models == nil {
+		return nil, i18n.Err("assistant-models_launchers.err_harness_protocol", args)
+	}
+	var out []proto.ProviderModel
+	for _, m := range list.Models {
+		id := strings.TrimPrefix(m.Name, "models/")
+		if proto.ValidModelID(id) && proto.ModelFamily(proto.ChannelModel{}, id) == "gemini" && slices.Contains(m.Methods, "generateContent") {
+			out = append(out, proto.ProviderModel{ID: id, Name: m.Title, ContextWindow: max(m.Input, 0)})
+		}
+	}
+	if len(out) == 0 {
+		return nil, i18n.Err("assistant-models_launchers.err_harness_no_models", args)
+	}
+	return out, nil
 }
 
 // servesEndpoint asks path with an empty object, which names no model and so runs none: an endpoint that is there
@@ -353,6 +398,8 @@ const (
 	HarnessOff HarnessState = "off"
 	// HarnessUnavailable can't run; Reason says why.
 	HarnessUnavailable HarnessState = "unavailable"
+	// HarnessUnknown: the hub can't tell now; Reason says why. Never offered as ready.
+	HarnessUnknown HarnessState = "unknown"
 )
 
 // GatewayHarness is one harness of a gateway, as a picker offers it.
@@ -368,6 +415,8 @@ type GatewayHarness struct {
 	// Model is its default model, and Models the ids it can use (Settings only).
 	Model  string   `json:"model,omitempty"`
 	Models []string `json:"models,omitempty"`
+	// Cells are, by GatewayModel.ID, whether it runs each model; absent when the whole row can't run.
+	Cells map[string]HarnessCell `json:"cells,omitempty"`
 }
 
 // LauncherGateway is one gateway that several harnesses run on, so a picker shows it once with its harnesses. It only
@@ -376,6 +425,9 @@ type LauncherGateway struct {
 	ID        string           `json:"id"`
 	Name      string           `json:"name"`
 	Harnesses []GatewayHarness `json:"harnesses"`
+	// Models are the matrix's columns, and UseDays how many days their Uses count.
+	Models  []GatewayModel `json:"models,omitempty"`
+	UseDays int            `json:"use_days,omitempty"`
 }
 
 // gatewayMembers are the launchers of each gateway by the runtime they run, for gateways with more than one.
@@ -417,15 +469,6 @@ func (c *Component) launcherGateways(ctx context.Context, machine, purpose strin
 			runtimes = append(runtimes, r)
 		}
 	}
-	why := func(v ExecVerdict) string {
-		var out []string
-		for _, r := range v.ProtoVerdict(lang).Reasons {
-			if r.Code.Blocks() {
-				out = append(out, r.Text)
-			}
-		}
-		return strings.Join(out, " ")
-	}
 	out := make([]LauncherGateway, 0, len(ids))
 	for _, id := range ids {
 		g := LauncherGateway{ID: id, Name: names[id]}
@@ -443,24 +486,30 @@ func (c *Component) launcherGateways(ctx context.Context, machine, purpose strin
 				case i >= 0:
 					h.Reason = left[i].Reason
 				case v.Blocked():
-					h.Reason = why(v)
+					h.Reason = verdictWhy(v, lang, true)
+				case unreadyWhy(v, lang) != "":
+					h.State, h.Reason = HarnessUnknown, unreadyWhy(v, lang)
 				case slices.Contains(shown, h.Launcher):
 					h.State = HarnessReady
 				default:
 					h.Reason = i18n.T(lang, "assistant-models_launchers.harness_not_listed", args)
 				}
+			case !d.Runtimes[r].Managed:
+				h.Reason = i18n.T(lang, "assistant-models_launchers.harness_own_account", args)
 			case shared && harnessProtocols[r].path != "":
 				h.State, h.Reason = HarnessOff, i18n.T(lang, "assistant-models_launchers.harness_off", args)
 			case shared:
 				h.Reason = i18n.T(lang, "assistant-models_launchers.harness_unsupported", args)
 			case channel:
-				h.Reason = why(d.Judge(proto.ExecutionSpec{Runtime: r, Channel: id}, machine))
+				h.Reason = verdictWhy(d.Judge(proto.ExecutionSpec{Runtime: r, Channel: id}, machine), lang, true)
 			}
 			if h.State != HarnessReady && h.Reason == "" {
 				h.Reason = i18n.T(lang, "assistant-models_launchers.harness_not_listed", args)
 			}
 			g.Harnesses = append(g.Harnesses, h)
 		}
+		g.UseDays = ModelUseDays
+		c.fillMatrix(ctx, d, machine, lang, &g)
 		out = append(out, g)
 	}
 	return out

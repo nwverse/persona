@@ -97,5 +97,9 @@
   "err_harness_no_models": "{gateway} には {harness} が使えるモデルがありません。何も変更していません",
   "err_harness_model": "{model} は {harness} が使えるモデルではありません",
   "err_harness_changed": "このゲートウェイの設定が変更されました。開き直してからやり直してください",
-  "err_harness_list": "harnesses が必要です"
+  "err_harness_list": "harnesses が必要です",
+  "harness_own_account": "{harness} は自身のアカウントでしか動かないため、{gateway} は使えません",
+  "cell_not_offered": "{gateway} は {harness} に {model} を提供していません",
+  "cell_quota": "{harness} の {model} の利用枠を使い切りました",
+  "cell_unknown": "{gateway} では {harness} で {model} が動くか分かっていません"
 }

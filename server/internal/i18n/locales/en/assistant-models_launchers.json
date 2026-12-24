@@ -97,5 +97,9 @@
   "err_harness_no_models": "{gateway} has no model that {harness} can use. Nothing was changed",
   "err_harness_model": "{model} is not one of the models {harness} can use on this gateway",
   "err_harness_changed": "This gateway’s settings changed in the meantime. Open it again and retry",
-  "err_harness_list": "harnesses is required"
+  "err_harness_list": "harnesses is required",
+  "harness_own_account": "{harness} runs only on its own account, so it can’t use {gateway}",
+  "cell_not_offered": "{gateway} doesn’t offer {model} to {harness}",
+  "cell_quota": "The quota of {model} is used up for {harness}",
+  "cell_unknown": "{gateway} hasn’t said whether {harness} can run {model}"
 }

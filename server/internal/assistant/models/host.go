@@ -187,6 +187,7 @@ type Component struct {
 	dirPins            dirPinCache // the direction pins as the snapshot reads them (model_pick_pins.go)
 	models             modelsState
 	gatewayModels      gatewayModelRefreshes
+	modelUse           modelUsesBook // the pickers' use counts (launcher_matrix.go)
 	purposeHealth      PurposeHealthBook
 	terminalCooldown   terminalCooldownBook
 	canary             modelCanaryBook
