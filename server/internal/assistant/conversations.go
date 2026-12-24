@@ -427,6 +427,7 @@ func (s *Service) relayLocked(ctx context.Context) bool {
 	if s.relayLaterStore() != nil {
 		persisted.Later, persisted.LaterSends = nil, nil
 	}
+	b.rows.SetExcludedHead(s.relayLaterStore() != nil, "later", "later_sends")
 	b.st, b.rev, b.persisted, b.loaded = rs, rev, persisted, true
 	if len(rs.Fanout) > 0 {
 		s.sendFanout.Merge(rs.Fanout, time.Now())
@@ -843,25 +844,8 @@ func (s *Service) admitRelay(to string, msg relayMsg, durable bool) (int, error)
 				rs.SupervisePending = nil
 			}
 		}
-		rs.Fanout = mergeFanoutDelta(b.persisted.Fanout, s.sendFanout.Snapshot(now), rs.Fanout)
 	}
-	if msg.Tool == "conversation_send" && b.rows.Ready() {
-		return s.admitRelayRowsLocked(to, msg.From, durable, applyAdmit)
-	}
-	bound := s.boundWriterLease()
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(s.runCtx()), relayWriteTimeout)
-	defer cancel()
-	if _, err := s.commitRelayUpdateLocked(writeCtx, applyAdmit); err != nil {
-		s.logf("save conversation relay: %v", err)
-		if !durable {
-			applyAdmit(&b.st)
-			s.scheduleRelayRetryLocked(bound, err)
-			return len(b.st.Queue[to]), nil
-		}
-		return 0, err
-	}
-	b.retry.Clear()
-	return len(b.st.Queue[to]), nil
+	return s.admitRelayLocked(to, msg.From, msg.Tool, durable, now, applyAdmit)
 }
 
 // queueRelayDurable is the supervision delivery boundary. Unlike best-effort conversation relays, a supervision
@@ -898,7 +882,7 @@ func (s *Service) queuedRelays() (map[string][]string, bool) {
 	out := map[string][]string{}
 	for id, q := range b.st.Later { // kept without waking it (relay_later.go): they go in with its next message
 		for _, msg := range q {
-			if msg.Internal {
+			if msg.Internal || msg.Tool == superviseTool {
 				continue
 			}
 			if msg.DeferredWake {
@@ -910,15 +894,11 @@ func (s *Service) queuedRelays() (map[string][]string, bool) {
 	}
 	for id, q := range b.st.Queue {
 		for _, msg := range q {
-			if msg.Internal {
+			if msg.Internal || msg.Tool == superviseTool {
 				continue
 			}
 			if msg.standalonePermission() || msg.Tool == noticeTool || msg.Tool == askAnswerTool || msg.Tool != chatReplyTool && slices.Contains(relayNoticeSourceTools, msg.Tool) { // a quiet task's notice (quiet.go), a question's answer (ask_todo.go): its title is enough
 				out[id] = append(out[id], msg.FromTitle+"的通知")
-				continue
-			}
-			if msg.Tool == superviseTool { // the tasks to follow up (supervise_digest.go)
-				out[id] = append(out[id], "督办消息")
 				continue
 			}
 			if msg.Tool == chatReplyTool { // a chat's new messages (chat_reply.go): their words stay out of the label
@@ -1032,7 +1012,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	}
 	if msg.Private {
 		// Just me covers the original turn, not a later terminal-result turn.
-		s.justMeSent(machine, to)
+		s.meetingHooks().JustMeSent(machine, to)
 	}
 	if len(cardWakes) > 0 {
 		if err := s.keepCardWakes(ctx, cardWakes); err != nil {

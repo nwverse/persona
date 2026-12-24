@@ -67,6 +67,7 @@ type investigationFindings struct {
 	Stale      bool                    `json:"stale,omitempty"`
 	Required   bool                    `json:"required,omitempty"`
 	ReportedAt time.Time               `json:"reported_at,omitzero"`
+	RestartAt  time.Time               `json:"user_check_restart_at,omitzero"`
 	Worker     SessionRef              `json:"worker,omitzero"`
 	Items      []recordedFinding       `json:"items"`
 	Rejections *closeoutgate.Rejection `json:"closeout_rejections,omitempty"`
@@ -158,7 +159,10 @@ func (d findingDisposition) followUpIDs() []string {
 	return nil
 }
 func (r *investigationFindings) currentGeneration(t Todo, v *Supervision) bool {
-	if r.Version == 0 || r.Round != v.Round || t.ReopenedAt != nil && r.ReportedAt.Before(*t.ReopenedAt) {
+	if r.Version == 0 || r.Round != v.Round {
+		return false
+	}
+	if at := t.ReopenedAt; at != nil && r.ReportedAt.Before(*at) && !at.Equal(r.RestartAt) && !at.Equal(r.RestartAt.Truncate(time.Microsecond)) {
 		return false
 	}
 	for _, a := range t.Agents {
@@ -230,6 +234,7 @@ func (s *Service) recordInvestigationFindings(ctx context.Context, t Todo, worke
 			return false
 		}
 		version++
+		r.RestartAt = time.Time{}
 		r.Version, r.Round, r.ReportedAt, r.Worker, r.Stale = version, v.Round, now.UTC(), worker, false
 		// A later empty array cannot erase or confirm an earlier finding.
 		if len(r.Items) == 0 {
@@ -454,17 +459,18 @@ func followUpFact(parent, target Todo) closeoutgate.FollowUp {
 }
 func (s *Service) investigationActionCovered(ctx context.Context, parent Todo, f recordedFinding, closing bool) bool {
 	ids := f.Disposition.followUpIDs()
-	if len(ids) == 0 {
-		return false
-	}
 	for _, id := range ids {
 		target, ok := s.todoNow(id)
-		if !ok || (!followUpFact(parent, target).OpenCovered(closing || parent.DoneAt != nil, f.Next) &&
-			!s.ownerAbandonedFollowUp(ctx, target, f)) {
+		abandoned := ok && s.ownerAbandonedFollowUp(ctx, target, f)
+		if !ok || (abandoned && target.DoneAt == nil) {
+			return false
+		}
+		if !followUpFact(parent, target).OpenCovered(closing || parent.DoneAt != nil, f.Next) &&
+			!(target.Cancelled() && abandoned) {
 			return false
 		}
 	}
-	return true
+	return len(ids) > 0
 }
 
 // A pending finding can open a decision on a linked piece without starting another Agent.
@@ -667,12 +673,8 @@ func (s *Service) findingCloseoutFacts(ctx context.Context, t Todo, v *Supervisi
 	case len(d.followUpIDs()) > 0:
 		for _, id := range d.followUpIDs() {
 			target, ok := s.todoNow(id)
-			if !ok {
-				b.FollowUp(id, false, false, false, false, false, false)
-				continue
-			}
-			fu := followUpFact(t, target)
-			b.FollowUp(id, true, target.DoneAt == nil, target.Supervision != nil && target.Supervision.Supervisor != "", gate.Linked(t.ID, t.PartOf, target.PartOf, target.After), fu.HandoffBound(f.Next), fu.CompletedMet(f.Next))
+			abandoned := ok && s.ownerAbandonedFollowUp(ctx, target, f)
+			b.FollowUp(id, ok, followUpFact(t, target), abandoned)
 		}
 	case d.NeedsUser != "":
 		b.Decision(s.investigationDecisionMatches(ctx, t, f, true))
@@ -932,8 +934,11 @@ func (s *Service) reviewInvestigationFindings(ctx context.Context, t Todo, in *f
 		}
 		return "", problem
 	}
-	for _, next := range boundNotes {
-		_, _ = s.appendFeed(ctx, cmp.Or(t.Origin, supervisorOf(t)), feedRouted, t.ID, map[string]string{"text": i18n.T(i18n.From(ctx), "assistant-tasks.investigation_closeout_acceptance_prefix") + next, "from": routedFromAssistant})
+	if summary := formatCloseoutBoundCriteria(boundNotes); summary != "" {
+		_, _ = s.appendFeed(ctx, cmp.Or(t.Origin, supervisorOf(t)), feedRouted, t.ID, map[string]string{
+			"text": i18n.T(i18n.From(ctx), "assistant-tasks.investigation_closeout_acceptance_prefix") + summary,
+			"from": routedFromAssistant,
+		})
 	}
 	if in == nil {
 		if report.unreportedEmpty() {
@@ -944,6 +949,24 @@ func (s *Service) reviewInvestigationFindings(ctx context.Context, t Todo, in *f
 	}
 	s.dismissAgentSendReplyWaitsForTodo(reviewer, t.ID, time.Now(), t.Agents...)
 	return closeoutgate.FindingsReviewReply(in.Version, current.DoneAt != nil), nil
+}
+
+// formatCloseoutBoundCriteria coalesces newly bound closeout criteria into a single feed summary
+// so closing a finding batch emits at most one timeline entry instead of one per criterion.
+func formatCloseoutBoundCriteria(notes []string) string {
+	var cleaned []string
+	for _, note := range notes {
+		if s := oneLine(note); s != "" {
+			cleaned = append(cleaned, s)
+		}
+	}
+	if len(cleaned) == 0 {
+		return ""
+	}
+	if len(cleaned) == 1 {
+		return clip(cleaned[0], 600)
+	}
+	return clip(fmt.Sprintf("(%d) %s", len(cleaned), strings.Join(cleaned, "; ")), 600)
 }
 
 type receivedFinding struct {

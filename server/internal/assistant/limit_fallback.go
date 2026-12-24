@@ -139,7 +139,7 @@ func (s *Service) limitFallbackStillStopped(ctx context.Context, machine, sid st
 
 // Initial admission and gateway retries require a stopped conversation.
 func (s *Service) limitFallbackEligible(ctx context.Context, machine, sid string, sess proto.Session) bool {
-	return !sess.Starting && sess.Status != proto.StatusWorking && !s.meetingTurnNow(machine, sid) &&
+	return !sess.Starting && sess.Status != proto.StatusWorking && !s.meetingHooks().TurnNow(machine, sid) &&
 		s.limitFallbackInScope(ctx, machine, sid, sess)
 }
 
@@ -276,7 +276,11 @@ func (s *Service) limitFallbackStart(ctx context.Context, machine, sid string, n
 		return
 	}
 	fb.PickRevision = version.Revision + 1
-	fb.ReturnRepeats = leaderdown.ReturnRepeats(ctx, st, state, source, now)
+	fb.ReturnRepeats, err = leaderdown.ReturnRepeats(ctx, st, state, source, now, s.logicalHistory().SwitchMachine)
+	if err != nil {
+		s.logf("limit fallback %s/%s: resolve return: %v", machine, short(sid), err)
+		return
+	}
 	fb.RestoreAt = fb.Deadline(now)
 	if fb.FailedTurnAt.IsZero() || fb.ReturnRepeats > 0 {
 		fb.RestoreAt = leaderdown.ReturnAt(fb.RestoreAt, now, fb.ReturnRepeats)
@@ -387,7 +391,7 @@ func (s *Service) limitFallbackContinue(ctx context.Context, b *convswitch.Conve
 		return
 	}
 	if st, ok := s.store().(logicalhistory.LogicalSwitchStore); ok {
-		pending, err := st.ConversationInputPending(ctx, item.Machine, item.ConversationID)
+		pending, err := s.logicalHistory().SwitchInputPending(ctx, st, item.Machine, item.ConversationID)
 		if err != nil || pending {
 			fb.Continued = pending
 			return

@@ -199,7 +199,8 @@
           }
         }
       }
-    }
+    },
+    "access": "write"
   },
   {
     "name": "task_review",
@@ -405,6 +406,7 @@
           "description": "needs_user: the option you recommend"
         }
       }
-    }
+    },
+    "access": "write"
   }
 ]

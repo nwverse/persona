@@ -120,6 +120,7 @@ type MachineResourceSummary struct {
 	SampleAgeSeconds     *float64             `json:"sample_age_seconds"`
 	WorkingAgents        *int                 `json:"working_agents"`
 	FailingLaunchers     []string             `json:"failing_launchers"`
+	NotLoggedInLaunchers []string             `json:"not_logged_in_launchers,omitempty"`
 	IsHub                bool                 `json:"is_hub"`
 }
 
@@ -211,7 +212,8 @@ type PlacementRecommendRequest struct {
 }
 
 // PlacementRecommendResponse is the ranked, read-only recommendation answer. AutoMachineID is empty when no computer
-// satisfies every constraint. PinnedLocal reports an explicit hub pin rather than an automatic hub fallback.
+// satisfies every constraint. HubFallback is kept false for wire compatibility with older clients; PinnedLocal reports
+// an explicit hub pin (require_hub=true).
 type PlacementRecommendResponse struct {
 	AutoMachineID   wireids.MachineID                `json:"auto_machine_id"`
 	AutoMachineName string                           `json:"auto_machine_name"`

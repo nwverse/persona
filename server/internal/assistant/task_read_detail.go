@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
@@ -63,6 +64,22 @@ type taskDetailRow struct {
 	ExternalRun     *assistantwire.TaskExternalRun   `json:"external_run,omitempty"`
 }
 
+// waitingCardRow is a detail row with its long parts cut as fields=list cuts them (todoListRow).
+type waitingCardRow struct {
+	taskDetailRow
+	Notes        struct{}             `json:"notes,omitzero"`
+	NotesPreview string               `json:"notes_preview,omitempty"`
+	Brief        *todoListBrief       `json:"brief,omitempty"`
+	Supervision  *todoListSupervision `json:"supervision,omitempty"`
+}
+
+// waitingCard is row's whole detail row and the short one its card carries in the list (assistantwire.WaitingCard).
+func (s *Service) waitingCard(ctx context.Context, row listedTodo) (taskDetailRow, waitingCardRow) {
+	row.Todo, row.ResultReport = s.withBrief(row.Todo), s.taskResultReport(ctx, row.Todo)
+	detail, short := taskDetailOf(row, false), row.listRow()
+	return detail, waitingCardRow{taskDetailRow: detail, NotesPreview: short.NotesPreview, Brief: short.Brief, Supervision: short.Supervision}
+}
+
 // taskStartFailureOf is t's start failure for the task page (startfailure) and the launchers suggested instead, or nil.
 func (s *Service) taskStartFailureOf(ctx context.Context, t Todo) (*startfailure.Failure, []string) {
 	if t.StartError == "" {
@@ -97,8 +114,8 @@ func (s *Service) extensionTaskAllowed(w http.ResponseWriter, r *http.Request, t
 	if r.Header.Get(RoleHeader) != roleExtension {
 		return true
 	}
-	v, decided, err := s.extensionTodoVerdict(r.Context(), task.ID, &task, sessionsReadMap(sessions))
-	return !writeTaskSubjectRefusal(w, v, decided, err, assistantwire.CodeTaskNotFound, i18n.Err("assistant-task_reads.not_found"))
+	v, decided, err := s.extensionTodoVerdict(r.Context(), task.ID, &task, fleetinventory.BySession(sessions))
+	return !taskRefusal().Refuse(w, !decided || v == todoHidden, v == todoUntold, err)
 }
 
 func (s *Service) readTaskDetail(w http.ResponseWriter, r *http.Request) {

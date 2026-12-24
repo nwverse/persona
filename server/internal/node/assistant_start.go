@@ -133,7 +133,7 @@ func (p *assistantProc) refusedSessionID() bool {
 		return false
 	}
 	select {
-	case <-p.stdoutDone:
+	case <-p.stdoutDone.Done():
 		return !p.hasStarted()
 	case <-time.After(500 * time.Millisecond):
 		return false
@@ -368,18 +368,7 @@ func (n *Node) claudeAssistantMCPFlags(id, cwd string, legacyMCP bool, toolSet s
 	return toolFlags, privateConfig
 }
 
-func claudeShellBuiltins(goos, tools string) string {
-	if goos != "windows" {
-		return tools
-	}
-	names := strings.Split(tools, ",")
-	for i, name := range names {
-		if name == "Bash" {
-			names[i] = "PowerShell,Bash"
-		}
-	}
-	return strings.Join(names, ",")
-}
+func claudeShellBuiltins(goos, tools string) string { return nodekit.ClaudeShellBuiltins(goos, tools) }
 
 // assistantCLICommand is the command that runs the conversation's claude on the CLI: an interactive shell so ~/.zshrc
 // defines the launcher function, "$@" passing our flags through; itself: Claude Code's executable past a `claude` alias
@@ -465,8 +454,12 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	}
 	isGuest, isRoom, guestKind, guestTools, _ := n.guestSessionInfo(id, cwd)
 	visitor := !isGuest && (execution.Visitor || n.isVisitorSession(id))
+	router := !isGuest && !visitor && (execution.IsRouter() || n.isRouterSession(id))
 	if visitor && (spare || round.anchor != "") {
 		return nil, nodekit.ErrVisitorWarm
+	}
+	if router && (spare || round.anchor != "") {
+		return nil, refusal(assistantwire.CodeRouterRuntimeUnsupported, "router session cannot use a warm spare or supervision round", nil)
 	}
 	if visitor && proto.IsExternalLauncher(launcher) {
 		n.logVisitorWithoutIsolation(id, launcher)
@@ -535,7 +528,7 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	if procOrigin == "" && !execution.OriginKnown && id != "" {
 		procOrigin = n.assistantOrigin(id)
 	}
-	compaction.direct = nodekit.DirectRole(execution.IsMain, execution.SupervisionRole, execution.DirectLeader, procOrigin == originInbox) && !isolated && round.toolSet == "" && n.preparedPrompt(cwd).direct
+	compaction.direct = nodekit.DirectRole(execution.IsMain, execution.SupervisionRole, execution.DirectLeader, procOrigin == originInbox) && !isolated && !router && round.toolSet == "" && n.preparedPrompt(cwd).direct
 	if hooks == "" && n.launcherOwnSettings(startCtx, launcher) != "" {
 		compaction.ownSettings = ""
 	}
@@ -636,6 +629,8 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 		args = append(args, turnresume.ClaudeToolArgs()...)
 	} else if visitor {
 		args = append(args, n.visitorMCPAndTools(id, legacyMCP)...)
+	} else if router {
+		args = append(args, nodekit.RouterMCPFlags(n.bin, nodekit.AssistantMCPEnv(id, n.dir), n.assistantTools(legacyMCP), legacyMCP)...)
 	} else {
 		mounts = n.preparedMCPMounts(cwd)
 		var mcpFlags []string
@@ -653,7 +648,7 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	}
 	// bypassPermissions only takes as a flag at start; the other modes are set with a control request (syncAssistantModes).
 	var startMode, wantMode string
-	if !spare && !isolated {
+	if !spare && !isolated && !router {
 		if wantMode, _ = n.modesOf(id); wantMode == proto.ModeBypass {
 			startMode = wantMode
 			args = append(args, "--permission-mode", wantMode)
@@ -795,22 +790,25 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	processExecution := execution
 	processExecution.StartupContext = nil // a live or resident process must never keep the completed RPC's context
 	processExecution.Visitor = visitor
+	if router {
+		processExecution.SessionProfile = assistantwire.SessionProfileRouter
+	}
 	procKey := n.processKey(launcher, processExecution)
-	if visitor {
-		procKey = "" // visitor sessions never enter process reuse keys
+	if visitor || router {
+		procKey = "" // visitor and router sessions never enter shared process reuse keys
 	}
 	// Effort is deliberately unconfirmed here: --effort cannot express auto and
 	// launcher environment/policy can override a flag. syncAssistantModes must
 	// receive its ACK before the user's first input, just as for live changes.
 	p := &assistantProc{fixedEffort: fixedEffort, runner: runner, cacheProxy: cacheProxy, id: id, agent: "claude", launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}), exitDone: make(chan struct{}), ready: make(chan struct{}),
-		stderrDone: make(chan struct{}), stdoutDone: make(chan struct{}), born: time.Now(), lastActive: time.Now(), mode: startMode, canBypass: startMode == proto.ModeBypass, model: processExecution, fingerprint: n.executionFingerprint(launcher, processExecution), procKey: procKey,
+		stderrDone: make(chan struct{}), stdoutDone: nodekit.NewDoneOnce(), born: time.Now(), lastActive: time.Now(), mode: startMode, canBypass: startMode == proto.ModeBypass, model: processExecution, fingerprint: n.executionFingerprint(launcher, processExecution), procKey: procKey,
 		catalogDigest: catalog, instructions: instructions, noAskSkills: noAskSkills, noAsk: noAsk, personaMCPOnly: !legacyMCP, categories: categories, guest: guest, visitor: visitor, direct: compaction.direct, origin: procOrigin, compactIdleAt: compaction.idle(), declaredWindow: compaction.declared(),
 		writeLaunchPolicy: writePolicy,
 		mcpRevision:       mounts.Revision,
 		round:             round.anchor != "" && !round.rewind, requireInit: round.anchor != "", toolSet: round.toolSet, toolSearch: toolSearch, endpoint: compaction.endpoint, tui: tui, tuiNote: tuiNote,
 		pidStart: assistantPIDStart(cmd)}
 	startedCacheProxy = true
-	if cacheProxy != nil && !visitor {
+	if cacheProxy != nil && !visitor && !router {
 		n.cacheWarmPool().put(id, cacheProxy, launcher, processExecution, n.executionFingerprint(launcher, modelExecution{}))
 	}
 	if tui {

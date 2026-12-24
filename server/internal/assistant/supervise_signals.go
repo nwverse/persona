@@ -141,6 +141,8 @@ type superviseSignal struct {
 	WakeDelivery    *stuckWakeDelivery `json:"wake_delivery,omitempty"`
 	WorkerSet       string             `json:"worker_set,omitempty"` // accepted child generation of an orphaned leader
 	Todo, Kind, Key string
+	// DecisionAskedAt identifies the decision even when a newer signal inherits an older queue position.
+	DecisionAskedAt time.Time `json:"decision_asked_at,omitzero"`
 	// Held marks a sigEscalated whose decision is still held for the briefing (can_wait, no phone
 	// push and no card yet): the main digest renders the not-pushed variant (#33596). HeldTimeout
 	// marks the 2h no-briefing fallback rather than a decision blocking the direction's only work.
@@ -219,7 +221,7 @@ type superviseSignal struct {
 	// OriginOnly records that this signal reached its dispatcher through the no-main fallback. The queue preserves
 	// that delivery provenance so restoring it after main returns cannot turn it into a legacy closeout grant.
 	OriginOnly bool `json:",omitempty"`
-	// Cards: the exact rendered cards in an ask delivery, or the cards handed to the owner by ask_escalate.
+	// Cards: the exact rendered cards in an ask delivery, or legacy ask_escalate receipts already handed to the owner.
 	Cards []prompts.SuperviseAsk
 	// Decision: the decision a recheck or an owner_cannot_answer signal is about, as it was asked (decision.go); for
 	// owner_cannot_answer Detail is the owner's answer (decide_yourself, not_what_i_asked, explain_first).
@@ -1813,6 +1815,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	}
 	lists := machineSessions{}                 // each machine listed once for all the supervised tasks (#3029)
 	history := s.planHistoryOnce()             // and the plans read once, when a task's start needs them (start_remedy.go)
+	_, _ = loadTodoPlans(ctx, s, tasks)        // batch open tasks' plans once for remedyWatch and stuckWatch
 	sentinelDoc := s.loadSentinelRecovery(ctx) // #18675: the sentinel budget is one shared settings row; read once per sweep
 	var remediedPlans []string                 // plan ids remedied this sweep, so the stuck watch sees post-remedy history
 	s.backfillBriefs(ctx, tasks)               // tasks from before briefs get one from what they still have (task_brief.go)

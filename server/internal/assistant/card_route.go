@@ -311,7 +311,7 @@ func (s *Service) routeDispatchedCard(ix proto.Interaction) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), askOwnerLookup)
 	defer cancel()
 	dispatch, ownerOnly := s.dispatchForCard(ctx, ix)
-	if ownerOnly || dispatch != "" && s.agentCardsToOwner(ctx) {
+	if ownerOnly || dispatch != "" && s.agentCardsToOwner(ctx) && !cardpolicy.InternalQuestion(ix) { // ask_owner.go: never an ask_user
 		if !s.ownersOwnCard(ctx, ix) {
 			s.stampOwnerAgentCard(ix)
 		}
@@ -513,7 +513,7 @@ func (s *Service) ownerCardScreenReason(ctx context.Context, ix proto.Interactio
 // hardOwnerOnlyDirect reports whether card ix is a hard owner-only card that must go straight to the owner instead of
 // waiting on a supervision ladder.
 func (s *Service) hardOwnerOnlyDirect(ctx context.Context, ix proto.Interaction) bool {
-	if s.releaseWithinCustody(ctx, ix) {
+	if s.releaseWithinCustody(ctx, ix) || ix.Kind == proto.IxPermission && s.inputCardSource(ix, false) == cardConfirmOutbound && s.internalCard(ix) {
 		return false
 	}
 	return cardpolicy.HardOwnerOnlyDirect(ix, s.ownerCardScreenReason(ctx, ix))

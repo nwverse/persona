@@ -764,17 +764,23 @@ pathlib.Path({str(resumed)!r}).touch()
             "task-workspaces/stores/repo.git/objects/pack/pack-fixture.pack",
             "runtime-packages/bridge/assets", "cache/thumb", "logs/old", "run/pid", "hub.log.1",
             "finished-terminal-tails/example.txt",
-            "node-attach.sock", "runtime.pipe", "runtime.pipe.tmp-fixture", "shell.lock", "resident.run", "backups/old.tar", "releases/dist",
+            "node-attach.sock", "runtime.pipe", "runtime.pipe.tmp-fixture", ".heavy-disk-pressure.json",
+            ".heavy-disk-pressure.json.tmp-fixture", "shell.lock", "resident.run", "backups/old.tar", "releases/dist",
             "update/development/repo-cache.git/objects/pack/fixture.pack", "update/development/repo-cache.lock",
             "future-feature/large-file", "unknown.json", "docker/unrelated/state",
             "controlled-upgrade/attempt.json", "managers/assistant/controlled-upgrade/attempt.json",
             "assistant-m-added-feature/unrelated", "tracks-m-abcdex/unrelated",
             "extensions/cache/packages/cached", "extensions/run/worker/state", "data/.search/index",
             "managers/assistant/cache/remote-images/image", "managers/assistant/manager.log",
-            "managers/assistant/.manager-update.lock", "data/.lock",
+            "managers/assistant/.manager-update.lock", "data/.lock", "data/.heavy-disk.lock",
+            "managers/m-0a1b2c/node-attach.sock.run", "managers/m-0a1b2c/node.sock", "managers/m-0a1b2c/runtime.sock",
+            "managers/m-0a1b2c/run/perm-occurrences.json", "managers/m-0a1b2c/bin/node/personad",
+            "managers/m-0a1b2c/node-spool.jsonl", "managers/m-0a1b2c/node-spool.jsonl.sending",
+            "managers/m-0a1b2c/owner-lines.json", "managers/m-0a1b2c/report-outbox/report.json",
+            "managers/m-0a1b2c/start-requests/request.json", "managers/m-0a1b2c/finished-terminal-tails/tail.txt",
             "managers/assistant/update/development-manager/retry.json",
             "uploads/terminal/expired", "uploads/snapshots/earlier-backup", "net-expose.json",
-            "kiro-runtime/identities/native.json",
+            "kiro-runtime/identities/native.json", "cursor-usage.off",
         )
         for name in excluded:
             path = runtime / name
@@ -805,6 +811,7 @@ pathlib.Path({str(resumed)!r}).touch()
         self.assertIn(".search/", manifest["backup_scope"]["knowledge_exclusions"])
         self.assertIn("outbound_compose.jsonl*", manifest["backup_scope"]["knowledge_exclusions"])
         self.assertIn("outbound_doc_writes.jsonl*", manifest["backup_scope"]["knowledge_exclusions"])
+        self.assertIn(".heavy-disk.lock", manifest["backup_scope"]["knowledge_exclusions"])
         with tarfile.open(snapshot / "files.tar.gz") as archive:
             names = set(archive.getnames())
             self.assertEqual(archive.extractfile("root-0/uploads/image").read(), b"stored upload")

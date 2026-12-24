@@ -290,6 +290,36 @@ func (n *Node) awaitStateLoaded(ctx context.Context) error {
 	return nodekit.AwaitStateChannels(ctx, n.stateReady, n.stateMissed)
 }
 
+// checkAgentVisitor applies the same ownership checks on dispatch and at
+// the runtime boundary. A guest or meeting room cannot become an Agent.
+func (n *Node) checkAgentVisitor(ctx context.Context, resume, given, cwd string, marked bool) (bool, error) {
+	if resume != "" || given != "" || marked {
+		if err := n.awaitStateLoaded(ctx); err != nil {
+			return false, err
+		}
+	}
+	if marked && (n.state == nil || resume != "" && !n.isVisitorSession(resume)) {
+		return false, nodekit.ErrVisitorMismatch
+	}
+	if marked && resume == "" && given != "" {
+		if st, ok := n.state.get(given); ok && (!st.Visitor || nodekit.VisitorBinding(ctx) != "") {
+			return false, nodekit.ErrVisitorMismatch
+		}
+	}
+	for _, id := range []string{resume, given} {
+		if guest, room, _, _, _ := n.guestSessionInfo(id, cwd); guest {
+			if room {
+				return false, errRoomRecord
+			}
+			return false, errGuestAgent
+		}
+		if given == "" {
+			break
+		}
+	}
+	return resume == "" && marked || n.isVisitorSession(resume) || n.isVisitorSession(given), nil
+}
+
 // guestDirMemo keeps guest-directory answers by working directory and root spellings by kind for one list pass.
 // A nil memo uses current filesystem results.
 type guestDirMemo struct {
@@ -406,10 +436,6 @@ func guestPathCandidatesIn(p string, pass *codexListPass) []string {
 	return assistant.GuestPathCandidates(p, guestPathResolver(pass))
 }
 
-func isOwnerStateDirCaseFolded(dir string) bool {
-	return assistant.IsOwnerStateDirCaseFolded(dir)
-}
-
 // isOwnerAssistantOrSpacePath reports whether cwd (or any of its ancestors, before or after symlink/case resolution) is an
 // owner assistant directory, multi-manager assistant directory, or space/track directory.
 func (n *Node) isOwnerAssistantOrSpacePath(cwd string) bool {
@@ -437,8 +463,6 @@ func pathEqualOrUnder(candidate, target string) bool {
 func guestRootSpellings(dirs []string, name string, pass *codexListPass) []string {
 	return assistant.GuestRootSpellings(dirs, name, guestPathResolver(pass))
 }
-
-func splitGuestPath(p string) []string { return assistant.SplitGuestPath(p) }
 
 // anyFoldPrefix: some path of cands is one of roots or under it, each component compared with strings.EqualFold.
 func anyFoldPrefix(cands, roots [][]string) bool {
@@ -702,24 +726,45 @@ func (n *Node) isolatedSettingsFile(id, cwd, configDir, settings string, persona
 	return writeSettings(cmp.Or(n.dir, filepath.Join(n.home, ".persona")), nodekit.IsolatedSettingsName(id, visitor, n.guestKindOf(id) == guestMeeting), b)
 }
 
-// isVisitorSession reports whether session id is marked as a private-DM visitor's session in persisted state or live processes.
-func (n *Node) isVisitorSession(id string) bool {
+func (n *Node) sessionFlag(id string, fromState func(sessionState) bool, fromProc func(*assistantProc) bool) bool {
 	if n == nil || id == "" {
 		return false
 	}
 	id, _, _ = strings.Cut(id, subagentSep)
 	if n.state != nil {
-		if st, ok := n.state.get(id); ok && st.Visitor {
+		if st, ok := n.state.get(id); ok && fromState(st) {
 			return true
 		}
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if p := n.processes.Session(id); p != nil && p.visitor {
+	if p := n.processes.Session(id); p != nil && fromProc(p) {
 		return true
 	}
+	for _, p := range n.processes.Keys() {
+		if p.cx != nil && p.cx.visitorID == id {
+			return true
+		}
+	}
 	p := n.processes.Provisional(id)
-	return p != nil && p.visitor
+	return p != nil && fromProc(p)
+}
+
+func (n *Node) isVisitorSession(id string) bool {
+	return n.sessionFlag(id, func(st sessionState) bool { return st.Visitor }, func(p *assistantProc) bool { return p.visitor })
+}
+
+func (n *Node) isRouterSession(id string) bool {
+	return n.sessionFlag(id, func(st sessionState) bool { return st.SessionProfile != "" }, func(p *assistantProc) bool { return p.model.SessionProfile != assistantwire.SessionProfileDefault })
+}
+
+func (n *Node) routerMCPAttestation(id string) nodekit.RouterMCPAttestation {
+	base, _, _ := strings.Cut(id, subagentSep)
+	var st sessionState
+	if n.state != nil {
+		st, _ = n.state.get(base)
+	}
+	return nodekit.NewSessionProfileAttestation(st.SessionProfile, n.isRouterSession(id), st.StartOpID, st.RouterPreassignedID)
 }
 
 // guestOf is conversation id's guest tools (nil: not a guest).

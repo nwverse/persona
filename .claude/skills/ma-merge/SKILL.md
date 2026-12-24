@@ -29,6 +29,12 @@ configuration change. Read `docs/SUPER_RULES.md`, `CLAUDE.md`, `CONTRIBUTING.md`
    exact base/head: `overall_correctness` is `patch is correct` and there are **zero P0/P1 findings**.
    P2/P3 notes remain visible and non-blocking. A stale review, timeout, denied tool, malformed JSON, self-written
    approval, ordinary comment claiming a pass, or the legacy watcher's P1-as-note policy cannot satisfy this gate.
+   The review must apply the root `REVIEW.md` plus every colocated `REVIEW.md` in the changed paths' ancestor
+   chain, including `docs/review/ux-invariants.md` and its synced block for client/UX and server
+   projection changes; require the trusted exact-head verification result of
+   `scripts/hooks/sync_review_ux.py --check` to be green when the diff touches those files (run it from
+   the trusted maintainer checkout as part of the gates below, never from PR-controlled content).
+   The shipped `pr_watch.py` P0-only gate is not a substitute for this ma-review result.
 5. Record commands, results, and artifact provenance against the exact head and tested merge base. A new head
    invalidates all review and verification evidence. If the base moves, stop and re-establish review and gates
    for the new merge result; do not reuse an exception or silently merge a different tree.
@@ -39,10 +45,10 @@ Apply `.claude/skills/ma-review/SKILL.md`'s complete first-fitting-rung ladder t
 `docs/extensions/capability-map.md` supplies the existing extension points/scopes. Do not merge if any rung
 is unsupported or review evidence does not establish it:
 
-- **External first:** new vertical features, single-channel/vendor integrations, and independent business
-  workflows belong in `nwverse/persona-extensions`. A deliverable external feature placed in Core, a new
+- **Extension first:** new vertical features, single-channel/vendor integrations, and independent business
+  workflows belong in standalone extensions under top-level `extensions/<id>/`. A deliverable extension feature placed in Core, a new
   vertical package under `server/internal/`, or vertical/single-channel functionality smuggled into existing
-  Core packages/files blocks automatic merge; return it for external-extension refactoring.
+  Core packages/files blocks automatic merge; return it for standalone-extension refactoring.
 - **Thin seam only:** retain business logic/data externally. Stable SDK/RPC/permission/contribution additions
   need two independent production domains, checked against
   `server/internal/archguard/public_contract_two_domain_test.go` and
@@ -93,7 +99,9 @@ block merging. Use the existing trusted verification path and preserve any stric
   preserve required reachability.
 - `scripts/ci/merge_wire_types.py --base <base> --head <head>` and relevant architecture guards, including
   `scripts/ci/merge_assistant_root.py`, Core/Panel no-module-reference checks, and the two-domain contract guard.
-  No new assistant root files/`Service` fields outside explicit verified allowances; no new internal vertical package.
+  Judge assistant root files and `Service` fields by the trusted ratchet's net counts: equal-count component
+  wiring is allowed, while unauthorized net growth, manufactured allowance rows and raised baselines block;
+  no new internal vertical package.
 - The helper's applicable doc, formatting, build/test, and other repository checks; do not replace affected-area
   local verification with a clean mergeability indicator or an empty hosted-check list.
 - Mandatory dedicated runner attestation for automatic Persona merges: the latest exact-head
