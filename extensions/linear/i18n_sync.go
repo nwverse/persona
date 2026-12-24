@@ -5,6 +5,7 @@ import "maps"
 // The To-do sync tab's words, by locale.
 var syncWords = map[string]map[string]string{
 	"en": {
+		"sync.n.unknownTodo":     "Persona has not confirmed the to-do for this issue. It is looked for in every run. A checklist item that may be it (same title, or edited and added at that moment) waits until then; after unlinking you can pick it.",
 		"sync.e.missing":         "The API key cannot see the team of some linked issues. Their links wait until it can; you can also unlink them.",
 		"tab.sync":               "To-do sync",
 		"sync.settings":          "Settings",
@@ -56,6 +57,7 @@ var syncWords = map[string]map[string]string{
 		"sync.e.linear":          "Linear could not be reached or did not answer clearly. It is tried again later.",
 	},
 	"zh-Hans": {
+		"sync.n.unknownTodo":     "Persona 还没确认为这个工作项建的待办，每轮同步都会再查。在此之前，个人清单里可能就是它的条目（同名，或恰在那时新增又改过）会等待；解除关联后可以手动选择它。",
 		"sync.e.missing":         "API Key 看不到部分已关联工作项所在的团队。这些关联会保留并等待，你也可以逐条解除。",
 		"tab.sync":               "待办同步",
 		"sync.settings":          "设置",
@@ -107,6 +109,7 @@ var syncWords = map[string]map[string]string{
 		"sync.e.linear":          "连不上 Linear 或没有得到明确结果，稍后重试。",
 	},
 	"ja": {
+		"sync.n.unknownTodo":     "この課題の ToDo を Persona がまだ確認していません。同期のたびに確認します。それまで、該当しうる個人リスト項目（同じタイトル、またはその時に追加され編集されたもの）は待機します。リンクを解除すれば手動で選べます。",
 		"sync.e.missing":         "API キーから一部のリンク済み課題のチームが見えません。見えるようになるまでリンクを保留します。解除もできます。",
 		"tab.sync":               "ToDo 同期",
 		"sync.settings":          "設定",

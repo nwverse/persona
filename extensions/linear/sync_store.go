@@ -92,6 +92,7 @@ type syncLink struct {
 	Linear  syncSide `json:"linear"`
 
 	Pending *syncPending `json:"pending,omitempty"`
+	Tries   []time.Time  `json:"tries,omitempty"` // when the hub was asked for its to-do, until it answers
 	// Conflicts: fields both sides changed. Hints: fields Linear changed on a task.
 	Conflicts map[string]syncDiffer `json:"conflicts,omitempty"`
 	Hints     map[string]syncDiffer `json:"hints,omitempty"`

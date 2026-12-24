@@ -27,6 +27,7 @@ const (
 	syncEventGap    = 30 * time.Second
 	// A run steps over an item it cannot write, but takes this many in a row for an outage.
 	syncFailuresMost = 3
+	syncTriesMost    = 2000 // a week of asking for one to-do
 
 	choicePersona = "persona" // keep Persona's value; followed by ":" and the field
 	choiceLinear  = "linear"  // take Linear's value; likewise
@@ -443,6 +444,14 @@ func (c *syncRun) link(ctx context.Context, l syncLink) error {
 		return nil // waits for the owner
 	}
 	if l.TodoID == "" {
+		if row, ok := c.madeFor(l); ok { // the answer was lost, the to-do is there: nothing to ask again
+			l.TodoID, l.Pending, l.Tries = row.ID, nil, nil
+			l.Persona = syncSide{Title: l.Linear.Title, Status: statusOpen}
+			if err := cmp.Or(c.save(l), c.answered(l.IssueID)); err != nil {
+				return err
+			}
+			return c.note(ctx, l) // what differs is carried over from the next run on
+		}
 		return cmp.Or(c.makeTodo(ctx, l), c.answered(l.IssueID)) // the hub makes one to-do per issue, however often it is asked
 	}
 
@@ -747,22 +756,81 @@ func (s *todoSync) record(ctx context.Context, l syncLink, what, text string) {
 	}
 }
 
+// issueNotes are the notes of a to-do made for an issue. They also tell it from the owner's own.
+func issueNotes(l syncLink) string { return strings.TrimSpace("Linear " + l.Identifier + "\n" + l.URL) }
+
+// madeFor finds the to-do the hub made for a link when its answer was lost.
+func (c *syncRun) madeFor(l syncLink) (found todoRow, ok bool) {
+	if l.Identifier == "" {
+		return todoRow{}, false
+	}
+	for _, row := range c.rows {
+		if !row.OwnerRequested && strings.TrimSpace(row.Notes) == issueNotes(l) && !c.taken(row.ID) &&
+			(!ok || row.CreatedAt.Before(found.CreatedAt)) {
+			found, ok = row, true
+		}
+	}
+	return found, ok
+}
+
+func (c *syncRun) taken(todoID string) bool {
+	for _, l := range c.st.Links {
+		if l.TodoID == todoID {
+			return true
+		}
+	}
+	return false
+}
+
+// waiting reports a link whose to-do the hub has not confirmed.
+func (c *syncRun) waiting() bool {
+	for _, l := range c.st.Links {
+		if l.TodoID == "" && !l.Ended {
+			return true
+		}
+	}
+	return false
+}
+
+// ours reports a to-do this sync made, or may have made, for an issue: it is no new idea. The
+// notes say so. While an answer is missing the owner may have rewritten them; then it is taken
+// for ours if it still has the title, or if it was edited and appeared just as the hub was
+// asked. An item of the owner's that fits waits, too, until the hub answers or the owner takes
+// the link apart and picks it: better late than twice.
+func (c *syncRun) ours(row todoRow) bool {
+	if row.OwnerRequested {
+		return false // the hub never marks what an extension made
+	}
+	for _, l := range c.st.Links {
+		if l.Identifier != "" && strings.TrimSpace(row.Notes) == issueNotes(l) {
+			return true
+		}
+		if l.TodoID != "" || l.Ended && l.Notice != noticeUnlinked {
+			continue
+		}
+		asked := slices.ContainsFunc(l.Tries, func(at time.Time) bool {
+			return row.CreatedAt.After(at.Add(-5*time.Second)) && row.CreatedAt.Before(at.Add(time.Minute))
+		})
+		if asked && row.UpdatedAt.After(row.CreatedAt) || !l.Ended && row.side().Title == l.Linear.Title && !row.CreatedAt.Before(l.CreatedAt.Add(-time.Minute)) {
+			return true
+		}
+	}
+	return false
+}
+
 // makeTodo creates the to-do of a link that has only its issue. Linear's title is kept as
 // plain data; its description and comments are not copied.
 func (c *syncRun) makeTodo(ctx context.Context, l syncLink) error {
-	notes := "Linear " + l.Identifier
-	if l.URL != "" {
-		notes += "\n" + l.URL
-	}
 	id := ""
+	l.Tries = append(l.Tries[max(0, len(l.Tries)-syncTriesMost+1):], c.s.now().UTC())
 	done, err := c.send(ctx, &l, syncPending{Side: fromPersona, Value: l.Linear.Title}, func() (err error) {
-		id, err = c.s.hub.CreateFromIssue(ctx, l.IssueID, l.Linear.Title, notes)
+		id, err = c.s.hub.CreateFromIssue(ctx, l.IssueID, l.Linear.Title, issueNotes(l))
 		return err
 	})
 	if !done || err != nil {
 		return err
 	}
-	l.TodoID, l.Persona = id, syncSide{Title: l.Linear.Title, Status: statusOpen}
+	l.TodoID, l.Tries, l.Persona = id, nil, syncSide{Title: l.Linear.Title, Status: statusOpen}
 	if err := c.save(l); err != nil {
 		return err
 	}
@@ -859,7 +927,7 @@ func (c *syncRun) added(ctx context.Context, list []todoRow, fresh []syncIssue) 
 	var ideas []todoRow
 	titles := map[string]int{}
 	for _, row := range list {
-		if _, linked := byTodo[row.ID]; !linked && row.ownersIdea(c.st.Since, c.st.Checklist) && row.side().Title != "" {
+		if _, linked := byTodo[row.ID]; !linked && row.ownersIdea(c.st.Since, c.st.Checklist) && !c.ours(row) && row.side().Title != "" {
 			ideas = append(ideas, row)
 			titles[row.side().Title]++
 		}
@@ -928,6 +996,9 @@ func (c *syncRun) pick(ctx context.Context, id string, l syncLink) (done bool, e
 		} else if err != nil {
 			return false, err
 		}
+	}
+	if l.IssueID == "" && c.waiting() && c.ours(row) {
+		return false, nil // its issue is known, its link is about to be
 	}
 	if l.IssueID != "" { // linked before: its issue may be there still, or again
 		_, err := c.s.client().syncIssue(ctx, l.IssueID)

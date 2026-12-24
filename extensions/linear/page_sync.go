@@ -128,6 +128,8 @@ func attentionSection(t *texts, cur syncState, links []syncLink) wire.Section {
 			row(l, "held", t.s("sync.n.held"))
 		case l.Notice == noticeRefused:
 			row(l, "refused", t.s("sync.n.refused"), answer(l, choiceRetry, "sync.retry"), answer(l, choiceUnlink, "sync.unlink"))
+		case l.Pending != nil && l.TodoID == "":
+			row(l, "unknown", t.s("sync.n.unknownTodo"), answer(l, choiceUnlink, "sync.unlink"))
 		case l.Pending != nil:
 			row(l, "unknown", t.s("sync.n.unknown"))
 		}

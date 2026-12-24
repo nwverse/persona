@@ -355,3 +355,80 @@ func TestWritesAskFirstWhenOnlyLinearTextWantsThem(t *testing.T) {
 }
 
 func hubError(code int) error { return &ext.HubHTTPError{StatusCode: code} }
+
+// However often the hub's answer to making a to-do is lost, that to-do is never taken for a new
+// idea of the owner's: one issue, one link. Other new items are not held up meanwhile.
+func TestSyncLostTodoAnswersNeverDoubleTheIssue(t *testing.T) {
+	for name, meanwhile := range map[string]func(w *syncWorld, id string){
+		"untouched":     func(*syncWorld, string) {},
+		"title changed": func(w *syncWorld, id string) { w.set(id, "title", "Reworded in Persona") },
+		"notes changed": func(w *syncWorld, id string) { w.set(id, "notes", "My own words") },
+		"both changed": func(w *syncWorld, id string) {
+			w.set(id, "title", "Reworded in Persona")
+			w.set(id, "notes", "My own words")
+			w.set(id, "updated_at", w.now.Add(time.Minute).Format(time.RFC3339))
+		},
+		"not listed": func(w *syncWorld, id string) { w.edit(func() { w.untold[id] = true }) },
+		"restarted":  func(w *syncWorld, _ string) { w.restart() },
+	} {
+		for _, losses := range []int{1, 2, 3, 7} {
+			t.Run(fmt.Sprintf("%s/%d lost", name, losses), func(t *testing.T) {
+				w := newSyncWorld(t)
+				w.on(syncAuto, false, true)
+				w.issue("issue-1", "Only once", "st-todo")
+				w.hubLoseAt = "/from-source"
+				for i := range losses {
+					_ = w.run()
+					if len(w.issues) != 1 || len(w.sources) != 1 || len(w.state().Links) != 1 {
+						t.Fatalf("after %d: %d issues, %d links", i+1, len(w.issues), len(w.state().Links))
+					}
+					meanwhile(w, "todo_from_1")
+				}
+				w.todo("todo_new", "Something else", map[string]any{"owner_requested": false})
+				_ = w.run()
+				if len(w.issues) != 2 {
+					t.Fatalf("%d issues: the other new item waits", len(w.issues))
+				}
+				w.edit(func() { w.hubLoseAt = ""; clear(w.untold) })
+				w.mustRun()
+				w.mustRun()
+				if len(w.issues) != 2 || len(w.sources) != 1 || len(w.state().Links) != 2 || w.state().Links["issue-1"].TodoID != "todo_from_1" {
+					t.Fatalf("%d issues, %+v", len(w.issues), w.state().Links)
+				}
+				w.quiet()
+			})
+		}
+	}
+}
+
+// Picked by hand while its answer is still missing, that to-do does not get a second issue.
+func TestSyncPickingATodoWhoseAnswerWasLost(t *testing.T) {
+	w := newSyncWorld(t)
+	w.on(syncAuto, false, true)
+	w.issue("issue-1", "Only once", "st-todo")
+	w.hubLoseAt = "/from-source"
+	_ = w.run()
+	w.set("todo_from_1", "notes", "My own words")
+	w.press(func(st *syncState) { st.Picks = []string{"todo_from_1"} })
+	for range 3 {
+		_ = w.run()
+	}
+	w.hubLoseAt = ""
+	w.mustRun()
+	w.mustRun()
+	if w.only(); w.link().TodoID != "todo_from_1" || len(w.state().Picks) != 0 {
+		t.Fatalf("%+v", w.state())
+	}
+}
+
+// Unlinked while the answer is missing, the to-do that was made is still not a new idea.
+func TestSyncUnlinkingAnUnansweredTodo(t *testing.T) {
+	w := newSyncWorld(t)
+	w.on(syncAuto, false, true)
+	w.issue("issue-1", "Only once", "st-todo")
+	w.hubLoseAt = "/from-source"
+	_ = w.run()
+	w.choose(choiceUnlink)
+	w.quiet()
+	w.only()
+}

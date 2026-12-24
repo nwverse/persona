@@ -41,6 +41,7 @@ type syncWorld struct {
 	outcomes  map[string]string
 	hubWrites []string
 	hubLose   bool
+	hubLoseAt string // lose every answer to a write whose path holds this
 	hubDown   bool
 	untold    map[string]bool
 
@@ -342,7 +343,7 @@ func (w *syncWorld) serveHub(rw http.ResponseWriter, r *http.Request) {
 		w.hubWrites = append(w.hubWrites, r.Method+" "+r.URL.Path)
 	}
 	answer := func(v any) {
-		if w.hubLose && r.Method != http.MethodGet {
+		if r.Method != http.MethodGet && (w.hubLose || w.hubLoseAt != "" && strings.Contains(r.URL.Path, w.hubLoseAt)) {
 			w.hubLose = false
 			rw.WriteHeader(http.StatusBadGateway)
 			return

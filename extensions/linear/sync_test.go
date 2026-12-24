@@ -728,6 +728,8 @@ func TestSyncViewsCheck(t *testing.T) {
 			x := l
 			x.IssueID, x.Pending = id+"p", &syncPending{Side: fromLinear, Field: fieldTitle}
 			st.Links[x.IssueID] = x
+			x.IssueID, x.TodoID = id+"t", ""
+			st.Links[x.IssueID] = x
 		}
 		st.Picks = []string{"todo_p"}
 	}); err != nil {
@@ -735,7 +737,7 @@ func TestSyncViewsCheck(t *testing.T) {
 	}
 	for _, code := range []string{"token", "rate", "workspace", "missing", "full", "record", "persona", "linear"} {
 		_ = w.a.sync.store.update(func(st *syncState) { st.LastErr = code })
-		check("In progress", "refused", "no answer yet")
+		check("In progress", "refused", "no answer yet", "has not confirmed the to-do")
 	}
 }
 
