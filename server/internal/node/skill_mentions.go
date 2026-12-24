@@ -29,6 +29,11 @@ func withSkillOwner(ctx context.Context, owner string) context.Context {
 	return context.WithValue(ctx, skillOwnerKey{}, owner)
 }
 
+func skillOwnerFrom(ctx context.Context) string {
+	owner, _ := ctx.Value(skillOwnerKey{}).(string)
+	return owner
+}
+
 // skillCatalog uses the same launcher/profile selection as assistantSend. The manager supplies cwd,
 // not a request's arbitrary filesystem path. External runtimes need their own inventory contract.
 func (n *Node) skillCatalog(ctx context.Context, in skillCatalogRequest) (assistantskills.Catalog, error) {
@@ -150,11 +155,10 @@ func (n *Node) selectedSkills(ctx context.Context, id, cwd, launcher, text strin
 	if len(refs) == 0 {
 		return nil, nil
 	}
-	owner, _ := ctx.Value(skillOwnerKey{}).(string)
 	n.mu.Lock()
 	machine := n.machineID
 	n.mu.Unlock()
-	catalog, err := n.skillCatalog(ctx, skillCatalogRequest{Owner: owner, Machine: machine, SessionID: id, Cwd: cwd,
+	catalog, err := n.skillCatalog(ctx, skillCatalogRequest{Owner: skillOwnerFrom(ctx), Machine: machine, SessionID: id, Cwd: cwd,
 		Launcher: launcher, ConfigDir: execution.ConfigDir})
 	if err != nil {
 		return nil, skillSelectionError(err)

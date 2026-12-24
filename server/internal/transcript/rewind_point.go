@@ -523,11 +523,9 @@ func (f *File) RestoreCuts(cuts []assistantwire.RewindCut) bool {
 		if from == "" || f.tree.wentOnFrom(from, last) {
 			continue
 		}
-		if f.tree.hasRec(from) && !f.tree.hasRec(last) {
-			last = from // the file was cut short since: what grew from the first line is what is left of it
-		}
 		f.tree.keepCut(from, last)
 	}
+	f.tree.endCuts(f.tree.recs)
 	gone := f.tree.settleCuts()
 	f.items = withoutLines(f.items, setOf(gone))
 	return len(gone) > 0
@@ -546,6 +544,24 @@ func (t *branchTree) keepCut(from, last string) {
 		t.cuts = map[string]string{}
 	}
 	t.manual[from], t.cuts[from] = true, last
+}
+
+// endCuts ends every cut that starts in recs, lines up to the end of the file, and does not end in them: the file was cut short
+// since (a refused turn is taken off its end). What grew from the cut's first line is what is left of it. Waiting for its last
+// line would leave out everything after.
+func (t *branchTree) endCuts(recs []treeRec) {
+	if len(t.cuts) == 0 {
+		return
+	}
+	in := make(map[string]bool, len(recs))
+	for _, r := range recs {
+		in[r.uuid] = true
+	}
+	for from, last := range t.cuts {
+		if in[from] && !in[last] {
+			t.cuts[from] = from
+		}
+	}
 }
 
 // cutLines are the lines read so far that lie in the cut starting at from, and what grew from them. A cut whose first line is

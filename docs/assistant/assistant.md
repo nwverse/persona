@@ -2597,6 +2597,10 @@ operation then read as accepted and the bubble waited for the transcript and wen
   the Retry and the look), and the look always goes from the first try in doubt: `tried_at` is never moved later, so a
   line that try wrote before the node forgot its id is still found by its words. If the Retry's own try ends in doubt,
   it is again only looked for and then left to the owner.
+- **Refused after a rewind** (#40310). A message that was waiting when the conversation was rewound, and that the conversation then
+  refuses for good, is kept as failed at once, with why (`assistant.held_refused` from the node; [protocol.md](../protocol/protocol.md)
+  "Rewinding to any point"). It is never sent by itself. Retry sends the owner's own message under a new id; a task supervision message or
+  one from another conversation offers Delete only, since a Retry would send it as the owner's.
 - **Device signed out** (#10708). The hub gives the manager the sending device's credential ID when it keeps a
   message. Signing out that device fails its kept messages. Their rows say why and offer Delete. Messages kept
   before the hub recorded the sending credential have no device to match.

@@ -75,7 +75,7 @@ func argAfter(argv []string, flag string) string {
 // children of the line it resumed at. With a "hold" file in home, a run without a rewind point leaves its first message running, so
 // the ones after it wait, as they do in Claude Code's queue. While it runs, "late" has a line written just before the first cancel is
 // answered, which is then too late: that very message ("waiting") or one Claude Code started itself ("other"); and with "deaf" it
-// says nothing of a message that arrives and answers no cancel.
+// says nothing of a message that arrives and answers no cancel. A run that finds "slow" does not start before it is gone.
 func fakeClaude(home string, argv []string) int {
 	if slices.Contains(argv, "--version") {
 		fmt.Println(claudeVersion + " (Claude Code)")
@@ -89,6 +89,12 @@ func fakeClaude(home string, argv []string) int {
 		return 0 // a probe
 	}
 	appendLine(filepath.Join(home, "starts"), argv)
+	for {
+		if _, err := os.Stat(filepath.Join(home, "slow")); err != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	path := transcriptPath(home)
 	parent := argAfter(argv, "--resume-session-at")
 	_, err := os.Stat(filepath.Join(home, "hold"))
@@ -191,6 +197,24 @@ func transcriptPath(home string) string {
 	return filepath.Join(home, ".claude", "projects", sessionexec.AssistantProjectName(home), conversation+".jsonl")
 }
 
+// storedRewind is what the hub's copy of the conversation's state says of its rewind.
+type storedRewind struct {
+	Anchor string `json:"pending_rewind_anchor"`
+	Held   []struct {
+		Text string `json:"text"`
+	} `json:"rewind_held"`
+}
+
+// keptMessage is a message the node gave the manager because the conversation refused it for good.
+type keptMessage struct {
+	SessionID string `json:"session_id"`
+	Message   struct {
+		Text        string `json:"text"`
+		ClientMsgID string `json:"client_msg_id"`
+	} `json:"message"`
+	Reason string `json:"reason"`
+}
+
 // computer is a home whose node can be started again; the hub's copy of its state lives here.
 type computer struct {
 	t    *testing.T
@@ -200,6 +224,9 @@ type computer struct {
 	stored map[string]json.RawMessage
 	rows   map[string]proto.Session
 	gate   chan struct{} // when set, the hub answers assistant.model once it is closed
+	puts   []storedRewind
+	kept   []keptMessage // the messages the node said the conversation refused
+	deaf   bool          // the manager keeps none of them
 
 	peer *rpc.Peer
 	stop func()
@@ -249,7 +276,7 @@ func (c *computer) start() {
 	loaded := make(chan struct{})
 	var once sync.Once
 	c.peer = rpc.New("hub", cHub)
-	c.peer.OnRequest = func(ctx context.Context, method string, _ json.RawMessage) (any, error) {
+	c.peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
 		switch method {
 		case "state.load":
 			defer once.Do(func() { close(loaded) })
@@ -272,6 +299,16 @@ func (c *computer) start() {
 				}
 			}
 			return map[string]any{"launcher": "claude", "origin": "user", "origin_known": true, "supervision_role_known": true, "supervision_resolved": true}, nil
+		case "assistant.held_refused":
+			var q keptMessage
+			_ = json.Unmarshal(params, &q)
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.deaf {
+				return nil, errors.New("not now")
+			}
+			c.kept = append(c.kept, q)
+			return struct{}{}, nil
 		case "assistant.context":
 			return map[string]any{"context": ""}, nil
 		}
@@ -291,6 +328,9 @@ func (c *computer) start() {
 		switch method {
 		case "state.put":
 			c.stored[p.SessionID] = p.State
+			var st storedRewind
+			_ = json.Unmarshal(p.State, &st)
+			c.puts = append(c.puts, st)
 		case "sessions.changed":
 			for _, s := range p.Sessions {
 				c.rows[s.SessionID] = s

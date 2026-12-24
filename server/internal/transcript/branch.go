@@ -357,6 +357,7 @@ func (t *branchTree) prepend(older []treeRec) []string {
 	was := t.hidden
 	recs := append(append([]treeRec(nil), older...), t.recs...)
 	*t = t.kept()
+	t.endCuts(recs)
 	for _, r := range recs {
 		t.add(r)
 	}

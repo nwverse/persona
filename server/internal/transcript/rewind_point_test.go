@@ -289,6 +289,52 @@ func TestRestoreCutsWithoutTheLastLineKeepsLaterTurns(t *testing.T) {
 	want(t, allItems(f), "one", "first", "three", "third")
 }
 
+// The same for a conversation opened at its end, where the cut's first line is only read later: by scrolling back, or by the scan
+// that lists what the owner wrote. Everything after the cut stays.
+func TestACutWithoutItsLastLineBeforeTheOpenedPart(t *testing.T) {
+	defer func(w int64) { windowBytes = w }(windowBytes)
+	windowBytes = 4096
+	l := &tline{}
+	l.user("u1", "", "one", 1)
+	l.reply("a1", "u1", "first", 2)
+	l.user("u2", "a1", "two", 3)
+	l.reply("a2", "u2", "second", 4)
+	parent, whole := "a1", []string{"u1#0", "a1#0"}
+	for i := range 40 {
+		u, a := fmt.Sprintf("n%d", i), fmt.Sprintf("n%dA", i)
+		l.user(u, parent, strings.Repeat("x", 500), 10+i*2)
+		l.reply(a, u, strings.Repeat("y", 500), 11+i*2)
+		parent, whole = a, append(whole, u+"#0", a+"#0")
+	}
+	path := writeLines(t, l)
+	for name, readOn := range map[string]func(*File){
+		"scrolling back": func(*File) {},
+		"the scan": func(f *File) {
+			if _, err := f.CompactUserInputs(t.Context(), 0); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := openRewound(t, path)
+			if f.base < 4 {
+				t.Fatalf("the cut is in the part opened: %d", f.base)
+			}
+			shown := ids(f.items)
+			f.RestoreCuts([]assistantwire.RewindCut{{From: "u2", Last: "gone", Keep: true}})
+			readOn(f)
+			if got := ids(f.items); got != shown {
+				t.Fatalf("shows %s, want %s", got, shown)
+			}
+			for f.loadOlder() > 0 {
+			}
+			if got := ids(allItems(f)); got != strings.Join(whole, " ") {
+				t.Fatalf("read back to the start: %s", got)
+			}
+		})
+	}
+}
+
 // Rewinding twice before the next message: the second cut starts earlier and takes the first one's lines with it. A reader of the
 // file alone would find neither, since the supervision round hangs beside the owner's turn, so it has to be remembered.
 func TestSecondRewindBeforeTheNextMessageIsRemembered(t *testing.T) {

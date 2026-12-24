@@ -48,5 +48,6 @@
   "done": "Chat rewound",
   "refused_action": "Rewind to before this turn",
   "error_changed": "The chat changed in the meantime. Check again.",
+  "error_not_stopped": "The running turn did not stop in time, so nothing was rewound. Try again.",
   "check_again": "Check again"
 }

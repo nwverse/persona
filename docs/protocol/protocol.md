@@ -5895,8 +5895,14 @@ Claude Code Assistant conversations with `capabilities.rewind_any_point: true`. 
   no message starts in between. It takes the messages Claude Code still held back with `cancel_async_message` and sends them again
   after the rewind, in order. One that started before its cancel came is sent again too when the rewind cuts it; one that was already the
   running turn is not. Until they went in, the session state keeps them (`rewind_held`), and every other send waits behind them, also after a
-  restart. A process that does not exit in time answers `rewind_busy`: nothing is rewound, it stays the conversation's process, and what was
-  taken back goes in once it is gone.
+  restart. They go in on the connection that is there: one that ends sends no more, and the next one goes on from the state. The write
+  that settles the rewind also takes its first message off the list, so no restart sends one twice. Persona's own automatic "Continue"
+  for a failed turn is not sent again: the turn it is for was stopped. A process that does not exit in time answers `rewind_busy` with
+  `reason: "not_stopped"`: nothing is rewound, it stays the conversation's process, and what was taken back goes in once it is gone.
+- A held message that the conversation refuses for good (its file or skill is gone, the segment is retired, or the refusal says
+  `retryable: false`) does not hold up the ones behind it. The node hands it to the manager with `assistant.held_refused`
+  (`{session_id, message, reason}`) and forgets it once the manager has it. The manager lists it in the conversation's `undelivered` as
+  failed ([assistant.md](../assistant/assistant.md) "Messages that could not go in"). Any other failure keeps it for the next send or connection.
 - In a logical conversation, inputs that only wait (`queued`) stay behind the rewind, with or without `stop`, while one that is on its way
   or may have arrived (`sending`, `in_doubt`) still answers `rewind_busy`.
 - `prompt` in the answer is empty unless the target is the owner's own message; clients put nothing in the composer then.

@@ -2050,7 +2050,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			return "", err
 		}
 	}
-	if len(files) > 0 {
+	if len(files) > 0 && !runtimeextras.SendingHeld(ctx) { // a held message names them already
 		text += "\n\n" + prompts.RenderAssistantSelectedFiles(files, agentPromptLanguage(ctx))
 	}
 	retryMode, retryEffort := n.modesOf(id) // retain the request before an unconfirmed control can roll it back
@@ -2131,7 +2131,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 			return "", fmt.Errorf("send to %s: %w", p.agent, err)
 		}
-		n.state.clearStopAfterAssistantInput(id, previousStopAt)
+		n.inputAccepted(ctx, id, previousStopAt, false)
 		n.commitModelChoice(id, execution)
 		commit()
 		awaitList(n.notifySessionsSoon())
@@ -2166,7 +2166,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	if strings.TrimSpace(text) != "" || len(images) == 0 {
 		content = append(content, map[string]any{"type": "text", "text": text})
 	}
-	in := assistantInput{text: text, images: images, content: content, supervision: ctx.Value(supervisionDeliveryKey{}) == true, beforeWrite: turnresume.BeforeWriteHook(ctx, n, id), turn: runtimeextras.InputOf(ctx, clientMsgIDFrom(ctx))}
+	in := assistantInput{text: text, images: images, content: content, supervision: ctx.Value(supervisionDeliveryKey{}) == true, skillOwner: skillOwnerFrom(ctx), beforeWrite: turnresume.BeforeWriteHook(ctx, n, id), turn: runtimeextras.InputOf(ctx, clientMsgIDFrom(ctx))}
 	startAttemptsAt := time.Now()
 	if fresh && !p.born.IsZero() {
 		startAttemptsAt = p.born
@@ -2360,13 +2360,13 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		}
 		n.noteAssistantRecoveryProcess(ctx, p) // the replacement is the process the recovery follows now (#3495)
 	}
-	if round.rewind || forceFreshRewind {
-		n.clearPendingRewind(id, rewindBackupPath)
-	}
 	if err := finishExternalStartup(ctx); err != nil {
 		return "", err
 	}
-	n.state.clearStopAfterAssistantInput(id, previousStopAt)
+	if rewindBackupPath != "" {
+		_ = os.Remove(rewindBackupPath)
+	}
+	n.inputAccepted(ctx, id, previousStopAt, round.rewind || forceFreshRewind)
 	commit()
 	awaitList(n.notifySessionsSoon())
 	return id, nil

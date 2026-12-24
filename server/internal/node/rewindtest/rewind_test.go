@@ -4,6 +4,7 @@ package rewindtest_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -182,6 +184,16 @@ func running(t *testing.T, waiting ...string) *computer {
 	return c
 }
 
+// last is what the hub was told last.
+func (c *computer) last() (st storedRewind) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.puts) > 0 {
+		st = c.puts[len(c.puts)-1]
+	}
+	return st
+}
+
 // got waits for the model to have as many messages as want has, and checks each holds its words.
 func (c *computer) got(want ...string) {
 	c.t.Helper()
@@ -312,6 +324,162 @@ func TestHeldMessagesGoInFirst(t *testing.T) {
 	next.got("the first one", "the second one", "a newer one")
 	if starts := next.starts(); argAfter(starts[0], "--resume-session-at") != "relA" {
 		t.Fatalf("starts %v", starts)
+	}
+}
+
+// The messages go in on the connection that is there: one that ended starts nothing and sends nothing more, and the next one sends
+// each of them once. It ends while the hub is asked what to run, or while Claude Code starts with the first one.
+func TestHeldMessagesFollowTheConnection(t *testing.T) {
+	for _, starting := range []bool{false, true} {
+		t.Run(fmt.Sprintf("starting %v", starting), func(t *testing.T) {
+			c := running(t, "the first one", "the second one")
+			release, runs := func() {}, 1
+			if starting {
+				c.put("slow", "")
+				runs = 2
+			} else {
+				release = c.hold()
+			}
+			defer release()
+			if _, err := c.rewind("sch", true, c.preview("sch").Boundary); err != nil {
+				t.Fatal(err)
+			}
+			c.until("the hub to have them", func() bool { st := c.last(); return len(st.Held) == 2 && st.Anchor == "relA" })
+			c.until("the start", func() bool { return len(c.starts()) == runs })
+			c.stop()
+			release()
+			_ = os.Remove(filepath.Join(c.home, "slow"))
+			c.stays("nothing sent without a connection", func() bool { return len(c.taken()) == 1 && len(c.starts()) == runs })
+			c.start()
+			c.got("the running question", "the first one", "the second one")
+			c.until("none to be held", func() bool { return len(c.last().Held) == 0 })
+			if starts := c.starts(); len(starts) != runs+1 || argAfter(starts[runs], "--resume-session-at") != "relA" {
+				t.Fatalf("starts %v", starts)
+			}
+		})
+	}
+}
+
+// The rewind is settled and its first message forgotten in one write: a node that dies after any of them sends none twice.
+func TestAHeldMessageAndItsRewindSettleInOneWrite(t *testing.T) {
+	c := running(t, "the first one", "the second one")
+	if _, err := c.rewind("sch", true, c.preview("sch").Boundary); err != nil {
+		t.Fatal(err)
+	}
+	c.got("the running question", "the first one", "the second one")
+	c.until("none to be held", func() bool { return len(c.last().Held) == 0 })
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cut := false
+	for i, st := range c.puts {
+		cut = cut || st.Anchor != ""
+		if first := len(st.Held) > 0 && st.Held[0].Text == "the first one"; cut && first != (st.Anchor != "") {
+			t.Fatalf("write %d: rewind to go on from %q, held %v", i, st.Anchor, st.Held)
+		}
+	}
+	if !cut {
+		t.Fatal("no write told of the rewind")
+	}
+}
+
+// A message that names a file goes in again with it. When the file is gone meanwhile, the conversation will never take it: the
+// manager gets it to show the owner, and only then the ones behind it go in, in their order and ahead of a newer one.
+func TestAHeldMessageRefusedForGoodIsKeptForTheOwner(t *testing.T) {
+	for _, gone := range []bool{false, true} {
+		t.Run(fmt.Sprintf("file gone %v", gone), func(t *testing.T) {
+			c := running(t)
+			dir := identity.AssistantDir(c.home)
+			notes := filepath.Join(dir, "notes.txt")
+			if err := os.WriteFile(notes, []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			named := fmt.Sprintf(`<persona-context kind="file" path="notes.txt" machine="test-box" cwd="%s" launcher="claude" runtime="">notes.txt</persona-context>`, dir) + "\nread the notes"
+			c.call("assistant.send", map[string]any{"session_id": conversation, "launcher": "claude", "text": named, "origin_known": true, "client_msg_id": "msg-1", "task_input": true}, nil)
+			c.send("the second one")
+			c.until("the messages to wait", func() bool { return c.preview("sch").Waiting == 2 })
+			if gone {
+				if err := os.Remove(notes); err != nil {
+					t.Fatal(err)
+				}
+				c.mu.Lock()
+				c.deaf = true
+				c.mu.Unlock()
+			}
+			if _, err := c.rewind("sch", true, c.preview("sch").Boundary); err != nil {
+				t.Fatal(err)
+			}
+			if !gone {
+				c.got("the running question", "read the notes", "the second one")
+				if n := strings.Count(c.taken()[1], notes); n != 1 {
+					t.Fatalf("it names the file %d times: %s", n, c.taken()[1])
+				}
+				return
+			}
+			c.stays("both while the manager does not take the refused one", func() bool { return len(c.taken()) == 1 && len(c.last().Held) == 2 })
+			c.mu.Lock()
+			c.deaf = false
+			c.mu.Unlock()
+			c.call("assistant.send", newer, nil)
+			c.got("the running question", "the second one", "a newer one")
+			c.until("none to be held", func() bool { return len(c.last().Held) == 0 })
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if len(c.kept) != 1 || c.kept[0].SessionID != conversation || c.kept[0].Message.ClientMsgID != "msg-1" ||
+				!strings.Contains(c.kept[0].Message.Text, "read the notes") || c.kept[0].Reason == "" {
+				t.Fatalf("the manager was given %+v", c.kept)
+			}
+		})
+	}
+}
+
+// So does one that picks a skill, which the node finds only for the owner of the manager that sent the message.
+func TestAHeldMessageKeepsItsSkill(t *testing.T) {
+	c := running(t)
+	dir := filepath.Join(identity.AssistantDir(c.home), ".claude", "skills", "tidy")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("---\nname: tidy\ndescription: tidies up\n---\nTidy up.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var catalog struct {
+		Skills []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"skills"`
+	}
+	c.call("skills.list", map[string]any{"catalog": true, "skill_owner": "someone", "machine_id": "test-box", "session_id": conversation, "cwd": identity.AssistantDir(c.home), "launcher": "claude"}, &catalog)
+	ref := ""
+	for _, s := range catalog.Skills {
+		if s.Name == "tidy" {
+			ref = s.ID
+		}
+	}
+	text := fmt.Sprintf(`<persona-context kind="skill" title="tidy" ref="%s">tidy</persona-context>`, ref) + "\ntidy the notes"
+	c.call("assistant.send", map[string]any{"session_id": conversation, "launcher": "claude", "text": text, "origin_known": true, "skill_owner": "someone"}, nil)
+	c.until("the message to wait", func() bool { return c.preview("sch").Waiting == 1 })
+	if _, err := c.rewind("sch", true, c.preview("sch").Boundary); err != nil {
+		t.Fatal(err)
+	}
+	c.got("the running question", "tidy the notes")
+	if !strings.Contains(c.taken()[1], filepath.Join(dir, "SKILL.md")) {
+		t.Fatalf("it lost its skill: %s", c.taken()[1])
+	}
+}
+
+// Persona's own automatic Continue is for the turn that was stopped: it is not sent after the rewind, and holds up nothing.
+func TestAnAutomaticContinueIsNotSentAfterARewind(t *testing.T) {
+	c := running(t)
+	c.call("assistant.send", map[string]any{"session_id": conversation, "launcher": "claude", "text": "Continue", "origin_known": true, "client_msg_id": "model-retry:" + conversation + ":1:1"}, nil)
+	c.send("the second one")
+	c.until("the messages to wait", func() bool { return c.preview("sch").Waiting == 2 })
+	if _, err := c.rewind("sch", true, c.preview("sch").Boundary); err != nil {
+		t.Fatal(err)
+	}
+	c.got("the running question", "the second one")
+	c.until("none to be held", func() bool { return len(c.last().Held) == 0 })
+	if len(c.kept) != 0 {
+		t.Fatalf("the owner is told of %+v", c.kept)
 	}
 }
 

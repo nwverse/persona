@@ -48,5 +48,6 @@
   "done": "对话已回退",
   "refused_action": "回退到这一轮之前",
   "error_changed": "对话在此期间有变化，请重新查看。",
+  "error_not_stopped": "正在运行的这一轮没能及时停下，还没有回退，可以再试一次。",
   "check_again": "重新查看"
 }

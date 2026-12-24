@@ -88,6 +88,8 @@ export async function rewindToPoint(mid: string, sid: string, itemId: string, op
 }
 
 export function rewindPointFailure(e: unknown): string {
+  // the running turn did not stop in time: the chat is as it was, and the same press may do next time
+  if (e instanceof ApiError && e.code === "rewind_busy" && e.body.reason === "not_stopped") return t("chat-rewind-list.error_not_stopped");
   if (e instanceof ApiError && (e.code === "rewind_mismatch" || e.code === "rewind_busy")) return t("chat-rewind-list.error_changed");
   if (e instanceof ApiError && e.code === "rewind_before_compact") return t("chat-rewind-list.blocked_before_compact");
   if (e instanceof ApiError && e.code === "rewind_retired_segment") return t("chat-rewind-list.blocked_retired");

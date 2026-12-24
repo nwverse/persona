@@ -44,6 +44,12 @@ describe("the calls", () => {
     ]);
   });
 
+  it("says that the turn did not stop in time, not that the chat changed", async () => {
+    capture(409, { code: "rewind_busy", reason: "not_stopped", error: "busy" });
+    await expect(rewindToPoint("m1", "s1", "u2#0", { stop: true })).rejects.toThrow(t("chat-rewind-list.error_not_stopped"));
+    expect(t("chat-rewind-list.error_not_stopped")).not.toBe(t("chat-rewind-list.error_changed"));
+  });
+
   it("says that the chat changed when the point moved or a turn began", async () => {
     capture(409, { code: "rewind_busy", error: "busy" });
     await expect(rewindToPoint("m1", "s1", "u2#0", { stop: false })).rejects.toThrow(t("chat-rewind-list.error_changed"));

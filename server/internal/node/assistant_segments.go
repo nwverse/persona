@@ -301,6 +301,7 @@ func (n *Node) assistantSegmentRetire(ctx context.Context, id string, epoch, sup
 		return nil, err
 	}
 	n.cancelAssistantRecovery(id)
+	go n.sendHeld(ctx, id) // it takes none any more: the owner is told of those that still waited
 	return map[string]bool{"ok": true}, nil
 }
 

@@ -86,6 +86,19 @@ type RewindHeld struct {
 	Supervision bool                `json:"supervision,omitempty"`
 	ClientMsgID wireids.ClientMsgID `json:"client_msg_id,omitempty"`
 	OnceID      RelayOnceID         `json:"once_id,omitempty"`
+	// SkillOwner: whose skills Text picks from. The manager says it with a send, and a picked skill is not found without it.
+	SkillOwner string `json:"skill_owner,omitempty"`
+}
+
+// NodeHeldRefused: HeldRefused → {}. A node's word that a conversation refuses for good a message a rewind took back; the manager
+// keeps it with the owner's undelivered messages (proto.Session.Undelivered), and only then the node forgets it.
+const NodeHeldRefused = "assistant.held_refused"
+
+// HeldRefused is NodeHeldRefused's params; Reason is why, in words.
+type HeldRefused struct {
+	SessionID wireids.SessionID `json:"session_id"`
+	Message   RewindHeld        `json:"message"`
+	Reason    string            `json:"reason"`
 }
 
 // RewindPreviewParams names the item a preview is asked for.
