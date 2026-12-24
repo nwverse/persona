@@ -76,19 +76,27 @@ type fakeHub struct {
 	msgErrBody     map[string]any
 	stopStatus     int
 	stopResp       map[string]any
-	sessions       []hubSession
-	itemsBySession map[string][]hubTurnItem
-	fullByItemID   map[string]hubTurnItem
-	reporters      []map[string]any
-	todos          []map[string]any
-	onStart        func(body map[string]any) (int, map[string]any)
+	sessions          []hubSession
+	itemsBySession    map[string][]hubTurnItem
+	fullByItemID      map[string]hubTurnItem
+	rawSessions       []json.RawMessage
+	rawItemsBySession map[string][]json.RawMessage
+	rawFullByItemID   map[string]json.RawMessage
+	rawTodos          []json.RawMessage
+	kbContextByChat   map[string]string
+	reporters         []map[string]any
+	todos             []map[string]any
+	onStart           func(body map[string]any) (int, map[string]any)
 }
 
 func newFakeHub(t *testing.T) *fakeHub {
 	t.Helper()
 	fh := &fakeHub{
-		itemsBySession: map[string][]hubTurnItem{},
-		fullByItemID:   map[string]hubTurnItem{},
+		itemsBySession:    map[string][]hubTurnItem{},
+		fullByItemID:      map[string]hubTurnItem{},
+		rawItemsBySession: map[string][]json.RawMessage{},
+		rawFullByItemID:   map[string]json.RawMessage{},
+		kbContextByChat:   map[string]string{},
 	}
 	fh.srv = httptest.NewServer(http.HandlerFunc(fh.handle))
 	t.Cleanup(fh.srv.Close)
@@ -189,15 +197,25 @@ func (fh *fakeHub) handle(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/sessions":
 		fh.mu.Lock()
+		rawSess := append([]json.RawMessage(nil), fh.rawSessions...)
 		sessions := append([]hubSession(nil), fh.sessions...)
 		fh.mu.Unlock()
+		if len(rawSess) > 0 {
+			_ = json.NewEncoder(w).Encode(map[string]any{"sessions": rawSess})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"sessions": sessions})
 	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/full"):
 		parts := strings.Split(r.URL.Path, "/")
 		itemID := parts[len(parts)-2]
 		fh.mu.Lock()
+		rawFull, rawOK := fh.rawFullByItemID[itemID]
 		full, ok := fh.fullByItemID[itemID]
 		fh.mu.Unlock()
+		if rawOK {
+			_, _ = w.Write(rawFull)
+			return
+		}
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": "not found"})
@@ -208,9 +226,25 @@ func (fh *fakeHub) handle(w http.ResponseWriter, r *http.Request) {
 		parts := strings.Split(r.URL.Path, "/")
 		sid := parts[len(parts)-2]
 		fh.mu.Lock()
+		rawItems, rawOK := fh.rawItemsBySession[sid]
 		items := append([]hubTurnItem(nil), fh.itemsBySession[sid]...)
 		fh.mu.Unlock()
+		if rawOK {
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": rawItems})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/kb/chats/") && strings.HasSuffix(r.URL.Path, "/context"):
+		key := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/kb/chats/"), "/context")
+		fh.mu.Lock()
+		summary, ok := fh.kbContextByChat[key]
+		fh.mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "not found"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"summary": summary})
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/assistant/reporters":
 		fh.mu.Lock()
 		reps := append([]map[string]any(nil), fh.reporters...)
@@ -218,8 +252,13 @@ func (fh *fakeHub) handle(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"reporters": reps})
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/todos":
 		fh.mu.Lock()
+		rawTodos := append([]json.RawMessage(nil), fh.rawTodos...)
 		todos := append([]map[string]any(nil), fh.todos...)
 		fh.mu.Unlock()
+		if len(rawTodos) > 0 {
+			_ = json.NewEncoder(w).Encode(map[string]any{"todos": rawTodos})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"todos": todos})
 	default:
 		w.WriteHeader(http.StatusNotFound)
@@ -655,7 +694,9 @@ func TestAgentContinuationAndResumeGate(t *testing.T) {
 	conn.cfg.AgentContinueGate = true
 	conn.cfg.AgentContinueMaxTokens = 100000
 	fh.mu.Lock()
-	fh.sessions = []hubSession{{MachineID: "mac-default", SessionID: "sess_1", Status: "done", ContextTokens: 120000, ContextWindow: 200000}}
+	fh.rawSessions = []json.RawMessage{
+		json.RawMessage(`{"machine_id":"mac-default","session_id":"sess_1","status":"done","state":"unread","context_tokens":120000,"context_window":200000}`),
+	}
 	fh.mu.Unlock()
 	*now = now.Add(10 * time.Minute)
 	deliverLive(conn, Message{ChatJID: chat, ID: "C5", SenderJID: conn.selfJID, Mine: true, Type: "TEXT", Text: "/agent gated", ReplyToID: reply1ID, At: *now}, Chat{Kind: "dm"})
@@ -738,10 +779,10 @@ func TestAgentLauncherMachinePickAndPermissionMode(t *testing.T) {
 		t.Fatalf("expected launcher fallback notice, got %+v", be.sentTexts)
 	}
 
-	// Follow-up in same chat sets permission_mode via POST /modes; 403 not_opened triggers replacement.
+	// Follow-up in same chat sets permission_mode via POST /modes; 403 permission_mode_refused (reason not_opened) triggers replacement.
 	fh.mu.Lock()
 	fh.modesErrStatus = http.StatusForbidden
-	fh.modesErrBody = map[string]any{"reason": "not_opened", "error": "not opened by extension"}
+	fh.modesErrBody = map[string]any{"code": "permission_mode_refused", "reason": "not_opened", "error": "not opened by extension"}
 	fh.mu.Unlock()
 	*now = now.Add(time.Minute)
 	deliverLive(conn, Message{ChatJID: chat, ID: "PK2", SenderJID: conn.selfJID, Mine: true, Type: "TEXT", Text: "/agent follow up", At: *now}, Chat{Kind: "dm"})
@@ -763,7 +804,9 @@ func TestAgentLiveProgressEditAndFallback(t *testing.T) {
 	deliverLive(conn, Message{ChatJID: chat, ID: "LP1", SenderJID: conn.selfJID, Mine: true, Type: "TEXT", Text: "/agent analyze repo", At: *now}, Chat{Kind: "dm"})
 
 	fh.mu.Lock()
-	fh.sessions = []hubSession{{MachineID: "mac-default", SessionID: "sess_1", Status: "working"}}
+	fh.rawSessions = []json.RawMessage{
+		json.RawMessage(`{"machine_id":"mac-default","session_id":"sess_1","status":"working","state":"working"}`),
+	}
 	fh.mu.Unlock()
 
 	// After 15s -> posts initial live progress bubble.
@@ -791,7 +834,9 @@ func TestAgentLiveProgressEditAndFallback(t *testing.T) {
 	chat2 := "12025550102@s.whatsapp.net"
 	deliverLive(conn, Message{ChatJID: chat2, ID: "LP2", SenderJID: conn.selfJID, Mine: true, Type: "TEXT", Text: "/agent fallback edit", At: now.Add(2 * time.Minute)}, Chat{Kind: "dm"})
 	fh.mu.Lock()
-	fh.sessions = append(fh.sessions, hubSession{MachineID: "mac-default", SessionID: "sess_2", Status: "working"})
+	fh.rawSessions = append(fh.rawSessions,
+		json.RawMessage(`{"machine_id":"mac-default","session_id":"sess_2","status":"working","state":"working"}`),
+	)
 	fh.mu.Unlock()
 	conn.agent.sweep(context.Background(), now.Add(2*time.Minute+15*time.Second))
 	be.mu.Lock()
@@ -831,28 +876,38 @@ func TestAgentLongReplyChunkingSweepFullAndVisibleErrors(t *testing.T) {
 	// 2. Sweep fallback fetches full truncated item via /items/{id}/full and posts quoted answer.
 	chat := "12025550101@s.whatsapp.net"
 	deliverLive(conn, Message{ChatJID: chat, ID: "SW1", SenderJID: conn.selfJID, Mine: true, Type: "TEXT", Text: "/agent sweep me", At: *now}, Chat{Kind: "dm"})
+	const fullSweepText = "Complete full answer from sweep."
 	fh.mu.Lock()
-	fh.sessions = []hubSession{{MachineID: "mac-default", SessionID: "sess_1", Status: "done"}}
-	fh.itemsBySession["sess_1"] = []hubTurnItem{
-		{ID: "u1", Seq: 1, Role: "user", Kind: "text", Text: "request 填 SW1"},
-		{ID: "a1", Seq: 2, Role: "assistant", Kind: "text", Text: "preview...", FullSize: 5000},
+	fh.rawSessions = []json.RawMessage{
+		json.RawMessage(`{"machine_id":"mac-default","session_id":"sess_1","status":"done","state":"unread","rev":2}`),
 	}
-	fh.fullByItemID["a1"] = hubTurnItem{ID: "a1", Seq: 2, Role: "assistant", Kind: "text", Text: "Complete full answer from sweep."}
+	fh.rawItemsBySession["sess_1"] = []json.RawMessage{
+		json.RawMessage(`{"id":"u1","seq":1,"role":"user","kind":"text","text":"... request 填 SW1 ..."}`),
+		json.RawMessage(fmt.Sprintf(`{"id":"a1","seq":2,"role":"assistant","kind":"text","text":"preview...","full_size":%d}`, len(fullSweepText))),
+	}
+	fh.rawFullByItemID["a1"] = json.RawMessage(fmt.Sprintf(`{"id":"a1","seq":2,"role":"assistant","kind":"text","text":%q,"full_size":0}`, fullSweepText))
 	fh.mu.Unlock()
-	conn.agent.sweep(context.Background(), now.Add(10*time.Second))
-	if len(be.sentTexts) != 1 || !strings.Contains(be.sentTexts[0].text, "Complete full answer from sweep.") {
+	conn.agent.sweep(context.Background(), now.Add(40*time.Second))
+	if len(be.sentTexts) != 1 || !strings.Contains(be.sentTexts[0].text, fullSweepText) {
 		t.Fatalf("expected sweep full answer, got %+v", be.sentTexts)
 	}
 
-	// 3. Hub start refusal posts a visible Chinese error explanation (never silent).
+	// 3. Hub start refusal with real server code (launcher_missing) posts specific Chinese guidance (never silent).
 	chat2 := "12025550102@s.whatsapp.net"
 	fh.mu.Lock()
 	fh.startStatus = http.StatusConflict
-	fh.startResp = map[string]any{"code": "launcher_unavailable", "launcher": "missing-cli", "error": "not found"}
+	fh.startResp = map[string]any{
+		"code":                "launcher_missing",
+		"launcher":            "missing-cli",
+		"available_launchers": []string{"claude", "codex"},
+		"error":               "launcher not found",
+	}
 	fh.mu.Unlock()
-	deliverLive(conn, Message{ChatJID: chat2, ID: "ERR1", SenderJID: conn.selfJID, Mine: true, Type: "TEXT", Text: "/agent fail visibly", At: now.Add(20 * time.Second)}, Chat{Kind: "dm"})
-	if len(be.sentTexts) != 2 || be.sentTexts[1].replyTo != "ERR1" || !strings.Contains(be.sentTexts[1].text, "指定的启动器「missing-cli」不可用") {
-		t.Fatalf("expected visible error reply, got %+v", be.sentTexts)
+	deliverLive(conn, Message{ChatJID: chat2, ID: "ERR1", SenderJID: conn.selfJID, Mine: true, Type: "TEXT", Text: "/agent fail visibly", At: now.Add(50 * time.Second)}, Chat{Kind: "dm"})
+	if len(be.sentTexts) != 2 || be.sentTexts[1].replyTo != "ERR1" ||
+		!strings.Contains(be.sentTexts[1].text, "指定的启动器「missing-cli」不存在或当前不可用") ||
+		!strings.Contains(be.sentTexts[1].text, "claude、codex") {
+		t.Fatalf("expected visible launcher_missing error reply, got %+v", be.sentTexts)
 	}
 
 	// 4. WhatsApp send failure on initial delivery is retried by sweep (never silently dropped).

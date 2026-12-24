@@ -2,6 +2,9 @@ package wa
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,77 +39,97 @@ const (
 	agentContextMsgs       = 40
 
 	agentPostTries      = 8
-	agentPostBackoff    = 30 * time.Second
+	agentPostBackoff    = 15 * time.Second
 	agentPostBackoffMax = 30 * time.Minute
 
 	agentSweepInterval    = 5 * time.Second
 	agentStateFile        = "agent-state.json"
-	agentStartUnconfirmed = "扩展刚重启，无法确认这条请求是否已送达助手；请在 Persona 应用查看，避免重复执行。"
-	agentFailedTurnNotice = "这次处理遇到错误，未能完成回复。请在 Persona 应用中查看会话详情。"
+	agentStartUnconfirmed = "助手重启后无法确认这条请求的执行状态。请先核对原任务的进展，避免重复执行。"
+	agentWorkingText      = "正在工作中，进展和结果会回复在这里。要停下来，发 /stop。"
+	agentWaitingText      = "请求已收到，还在等处理结果。进展和结果会回复在这里，请勿重复提交。要停下来，发 /stop。"
+	agentFailedTurnNotice = "这次处理没能完成，请稍后再试。"
 	agentIncompleteAnswer = "暂时没能取回完整答复。请在原会话查看任务进展，避免重复执行。"
 	agentEmptyAnswer      = "这次没有得出结论。"
-	agentNotDeliveredText = "这条请求未能送达助手会话，请稍后重试。"
 )
 
 var (
 	agentEmptyGrace        = 90 * time.Second
 	agentNotDeliveredGrace = 10 * time.Minute
 
-	errReadsAsRequest = errors.New("refused: reply text matches a configured trigger prefix")
+	errReadsAsRequest = errors.New("refused: reply text matches a configured trigger prefix or command")
+	errSendAmbiguous  = errors.New("reply delivery timed out; delivery unconfirmed")
 
 	leadingMentionsRe = regexp.MustCompile(`^(?:@\S+\s+)+`)
 )
 
 // AgentRun tracks one WhatsApp /agent request and its lifecycle (persisted for 72h).
 type AgentRun struct {
-	MessageID            string     `json:"message_id"`
-	ChatJID              string     `json:"chat_jid"`
-	Chat                 string     `json:"chat,omitempty"`
-	ChatKind             string     `json:"chat_kind,omitempty"` // dm | group
-	SenderJID            string     `json:"sender_jid,omitempty"`
-	SenderName           string     `json:"sender_name,omitempty"`
-	RequestMine          bool       `json:"request_mine,omitempty"`
-	RequestText          string     `json:"request_text,omitempty"`
-	EphemeralExpiration  uint32     `json:"ephemeral_expiration,omitempty"`
-	ReplyID              string     `json:"reply_id,omitempty"`
-	ReplyIDs             []string   `json:"reply_ids,omitempty"`
-	Task                 string     `json:"task"`
-	State                string     `json:"state"` // running, waiting, replied, failed, stopped
-	Replies              int        `json:"replies,omitempty"`
-	Working              bool       `json:"working,omitempty"`
-	LiveMessageID        string     `json:"live_message_id,omitempty"`
-	LiveCreatedAt        *time.Time `json:"live_created_at,omitempty"`
-	LiveDigest           string     `json:"live_digest,omitempty"`
-	LiveUpdatedAt        *time.Time `json:"live_updated_at,omitempty"`
-	LiveEdits            int        `json:"live_edits,omitempty"`
-	MachineID            string     `json:"machine_id,omitempty"`
-	SessionID            string     `json:"session_id,omitempty"`
-	JoinedAt             *time.Time `json:"joined_at,omitempty"`
-	ClientMsgID          string     `json:"client_msg_id,omitempty"`
-	DeliveryPending      bool       `json:"delivery_pending,omitempty"`
-	AnchorSeen           bool       `json:"anchor_seen,omitempty"`
-	EmptySince           *time.Time `json:"empty_since,omitempty"`
-	NotDeliveredSince    *time.Time `json:"not_delivered_since,omitempty"`
-	PostTries            int        `json:"post_tries,omitempty"`
-	PostRetryAt          *time.Time `json:"post_retry_at,omitempty"`
-	PendingFallbackBody  string     `json:"pending_fallback_body,omitempty"`
-	PendingFallbackError string     `json:"pending_fallback_error,omitempty"`
-	Error                string     `json:"error,omitempty"`
-	StartedAt            time.Time  `json:"started_at"`
-	EndedAt              *time.Time `json:"ended_at,omitempty"`
-	Replaces             string     `json:"replaces,omitempty"`
-	NamedLauncher        string     `json:"named_launcher,omitempty"`
-	NamedMachine         string     `json:"named_machine,omitempty"`
-	MatchedPrefix        string     `json:"matched_prefix,omitempty"`
-	RoutePrefix          string     `json:"route_prefix,omitempty"`
-	RouteTarget          string     `json:"route_target,omitempty"`
-	RouteSource          string     `json:"route_source,omitempty"`
-	RouteKey             string     `json:"route_key,omitempty"`
-	RouteLauncher        string     `json:"route_launcher,omitempty"`
-	RouteModel           string     `json:"route_model,omitempty"`
-	RouteEffort          string     `json:"route_effort,omitempty"`
-	RouteCandidateKey    string     `json:"route_candidate_key,omitempty"`
-	MainSession          bool       `json:"main_session,omitempty"`
+	MessageID              string           `json:"message_id"`
+	ChatJID                string           `json:"chat_jid"`
+	Chat                   string           `json:"chat,omitempty"`
+	ChatKind               string           `json:"chat_kind,omitempty"` // dm | group
+	SenderJID              string           `json:"sender_jid,omitempty"`
+	SenderName             string           `json:"sender_name,omitempty"`
+	RequestMine            bool             `json:"request_mine,omitempty"`
+	RequestText            string           `json:"request_text,omitempty"`
+	EphemeralExpiration    uint32           `json:"ephemeral_expiration,omitempty"`
+	ReplyID                string           `json:"reply_id,omitempty"`
+	ReplyIDs               []string         `json:"reply_ids,omitempty"`
+	Task                   string           `json:"task"`
+	State                  string           `json:"state"` // running, waiting, replied, failed, stopped
+	Replies                int              `json:"replies,omitempty"`
+	Working                bool             `json:"working,omitempty"`
+	ProgressTries          int              `json:"progress_tries,omitempty"`
+	ProgressRetryAt        *time.Time       `json:"progress_retry_at,omitempty"`
+	ProgressWaiting        bool             `json:"progress_waiting,omitempty"`
+	ProgressSendID         string           `json:"progress_send_id,omitempty"`
+	LiveSendID             string           `json:"live_send_id,omitempty"`
+	LiveMessageID          string           `json:"live_message_id,omitempty"`
+	LiveCreatedAt          *time.Time       `json:"live_created_at,omitempty"`
+	LiveDigest             string           `json:"live_digest,omitempty"`
+	LiveUpdatedAt          *time.Time       `json:"live_updated_at,omitempty"`
+	LiveEdits              int              `json:"live_edits,omitempty"`
+	MachineID              string           `json:"machine_id,omitempty"`
+	SessionID              string           `json:"session_id,omitempty"`
+	JoinedAt               *time.Time       `json:"joined_at,omitempty"`
+	ClientMsgID            string           `json:"client_msg_id,omitempty"`
+	DeliveryPending        bool             `json:"delivery_pending,omitempty"`
+	AnchorSeen             bool             `json:"anchor_seen,omitempty"`
+	EmptySince             *time.Time       `json:"empty_since,omitempty"`
+	BackgroundWaitSince    *time.Time       `json:"background_wait_since,omitempty"`
+	WaitBaselinePending    bool             `json:"wait_baseline_pending,omitempty"`
+	WaitRev                int64            `json:"wait_rev,omitempty"`
+	WaitUpdatedAt          *time.Time       `json:"wait_updated_at,omitempty"`
+	WaitObservedBusy       bool             `json:"wait_observed_busy,omitempty"`
+	WaitOpenTodos          bool             `json:"wait_open_todos,omitempty"`
+	LastObservedRev        int64            `json:"last_observed_rev,omitempty"`
+	LastObservedSeq        int              `json:"last_observed_seq,omitempty"`
+	FullRead               *answerReadRetry `json:"full_read,omitempty"`
+	MergedInto             string           `json:"merged_into,omitempty"`
+	PostTries              int              `json:"post_tries,omitempty"`
+	PostRetryAt            *time.Time       `json:"post_retry_at,omitempty"`
+	PendingBodyDigest      string           `json:"pending_body_digest,omitempty"`
+	PendingChunkIDs        []string         `json:"pending_chunk_ids,omitempty"`
+	PendingSentChunks      int              `json:"pending_sent_chunks,omitempty"`
+	PendingDispatchedChunk int              `json:"pending_dispatched_chunk,omitempty"` // 1-based index of chunk in flight on wire
+	PendingFallbackBody    string           `json:"pending_fallback_body,omitempty"`
+	PendingFallbackError   string           `json:"pending_fallback_error,omitempty"`
+	Error                  string           `json:"error,omitempty"`
+	StartedAt              time.Time        `json:"started_at"`
+	EndedAt                *time.Time       `json:"ended_at,omitempty"`
+	Replaces               string           `json:"replaces,omitempty"`
+	NamedLauncher          string           `json:"named_launcher,omitempty"`
+	NamedMachine           string           `json:"named_machine,omitempty"`
+	MatchedPrefix          string           `json:"matched_prefix,omitempty"`
+	RoutePrefix            string           `json:"route_prefix,omitempty"`
+	RouteTarget            string           `json:"route_target,omitempty"`
+	RouteSource            string           `json:"route_source,omitempty"`
+	RouteKey               string           `json:"route_key,omitempty"`
+	RouteLauncher          string           `json:"route_launcher,omitempty"`
+	RouteModel             string           `json:"route_model,omitempty"`
+	RouteEffort            string           `json:"route_effort,omitempty"`
+	RouteCandidateKey      string           `json:"route_candidate_key,omitempty"`
+	MainSession            bool             `json:"main_session,omitempty"`
 }
 
 func (r AgentRun) isOpen() bool { return r.State == "running" || r.State == "waiting" }
@@ -150,6 +173,10 @@ type agentRunner struct {
 
 	persist sync.Mutex
 	sendMu  sync.Mutex
+	sweepMu sync.Mutex
+
+	todoCache  map[string]bool
+	todoReadAt time.Time
 
 	mu         sync.Mutex
 	runs       []*AgentRun
@@ -230,9 +257,25 @@ func (a *agentRunner) load() {
 	if st.HandledIDs != nil {
 		a.handledIDs = st.HandledIDs
 	}
-	// Recover any run whose start was interrupted by a process restart without duplicating start.
+	// Recover any run interrupted by a process restart without duplicating a start or an in-flight reply.
+	now := a.now().UTC()
 	for _, r := range a.runs {
 		if r == nil {
+			continue
+		}
+		if r.isOpen() && r.PendingDispatchedChunk > 0 {
+			for _, id := range r.PendingChunkIDs {
+				if id != "" {
+					a.sentIDs[a.msgKey(r.ChatJID, id)] = now
+					a.sentIDs[id] = now
+				}
+			}
+			r.State = "failed"
+			r.EndedAt = &now
+			r.Error = "reply delivery unconfirmed after restart"
+			r.PendingDispatchedChunk = 0
+			r.PendingFallbackBody, r.PendingFallbackError = "", ""
+			r.PostRetryAt = nil
 			continue
 		}
 		if r.isOpen() && r.SessionID == "" && r.PendingFallbackBody == "" {
@@ -435,18 +478,34 @@ func (a *agentRunner) soleRunInSession(run *AgentRun) bool {
 	return count <= 1
 }
 
-func (a *agentRunner) supersededByNewerRun(run *AgentRun) bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	for _, r := range a.runs {
-		if r == nil || r == run {
-			continue
-		}
-		if r.MachineID == run.MachineID && r.SessionID == run.SessionID && r.StartedAt.After(run.StartedAt) {
-			return true
+func (a *agentRunner) newMessageID() string {
+	if a != nil && a.conn != nil && a.conn.backend != nil {
+		if id := strings.TrimSpace(a.conn.backend.GenerateMessageID()); id != "" {
+			return id
 		}
 	}
-	return false
+	var b [9]byte
+	_, _ = rand.Read(b[:])
+	return "3EB0" + strings.ToUpper(hex.EncodeToString(b[:]))
+}
+
+// agentCandidateText returns the user-authored trigger text for m: media captions without the
+// display-only "[图片] " / "[视频] " / "[文件] ...：" prefix, or m.Text for ordinary text messages.
+func agentCandidateText(m Message) string {
+	if c := strings.TrimSpace(m.Caption); c != "" {
+		return c
+	}
+	switch m.Type {
+	case "IMAGE":
+		if strings.HasPrefix(m.Text, "[图片] ") {
+			return strings.TrimSpace(strings.TrimPrefix(m.Text, "[图片] "))
+		}
+	case "VIDEO":
+		if strings.HasPrefix(m.Text, "[视频] ") {
+			return strings.TrimSpace(strings.TrimPrefix(m.Text, "[视频] "))
+		}
+	}
+	return m.Text
 }
 
 func stripLeadingMentions(s string) string {
@@ -532,15 +591,16 @@ func (a *agentRunner) matchAgentMessage(m Message, chatKind string) (task, match
 	if a.isSentID(m.ChatJID, m.ID) {
 		return "", "", false
 	}
-	suffix := cfg.agentReplySuffix()
-	if agentReplyText(m.Text, suffix) {
-		return "", "", false
-	}
 	if !m.Mine {
 		// Non-owner messages never trigger in PR 1 (trusted sender rules are added in PR 2).
 		return "", "", false
 	}
-	text := m.Text
+	suffix := cfg.agentReplySuffix()
+	rawText := agentCandidateText(m)
+	if agentReplyText(m.Text, suffix) || agentReplyText(rawText, suffix) {
+		return "", "", false
+	}
+	text := rawText
 	if m.MentionsSelf {
 		text = stripStructuredSelfMentions(text, m.SelfMentionTokens)
 	}
@@ -548,7 +608,7 @@ func (a *agentRunner) matchAgentMessage(m Message, chatKind string) (task, match
 		return "", "", false
 	}
 	if cfg.agentPrefixOn() {
-		// Strip any leading @mention tokens before matching trigger prefixes (matching Feishu behavior).
+		// Strip any leading @mention tokens before matching trigger prefixes.
 		candidate := stripLeadingMentions(text)
 		if t, p, matched := matchDefaultPrefix(candidate, cfg); matched {
 			return t, p, true
@@ -560,91 +620,71 @@ func (a *agentRunner) matchAgentMessage(m Message, chatKind string) (task, match
 	return "", "", false
 }
 
-// shouldSkipInbox reports whether an incoming message belongs to /agent traffic and must not
-// create an inbox unread/mention item when /agent is enabled.
-func (a *agentRunner) shouldSkipInbox(m Message, chatKind string) bool {
+// prepareIncoming is the single source of truth for both /agent dispatch and inbox filtering.
+// Only assistant replies (by recorded sent ID, or owner-sent messages carrying the reply suffix)
+// and requests/commands actually accepted for /agent execution return skipInbox=true.
+// Caller persists the message with UpsertMessageWithOptions(..., skipInbox) and then invokes launch.
+func (a *agentRunner) prepareIncoming(m Message, chatHint Chat, isLive bool) (skipInbox bool, launch func()) {
 	if a == nil || !a.cfg().Agent {
-		return false
-	}
-	suffix := a.cfg().agentReplySuffix()
-	if a.isSentID(m.ChatJID, m.ID) || agentReplyText(m.Text, suffix) {
-		return true
-	}
-	if whatsappAgentStop(m, suffix) {
-		return true
-	}
-	if _, _, ok := a.matchAgentMessage(m, chatKind); ok {
-		return true
-	}
-	return false
-}
-
-// isAgentMessageID reports whether msgID in chatJID is a known /agent request, /stop, or assistant reply.
-func (a *agentRunner) isAgentMessageID(chatJID, msgID string) bool {
-	if a == nil || !a.cfg().Agent || strings.TrimSpace(msgID) == "" {
-		return false
-	}
-	if a.isSentID(chatJID, msgID) {
-		return true
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.isHandledLocked(chatJID, msgID) {
-		return true
-	}
-	for _, r := range a.runs {
-		if r != nil && a.sameChatID(r.ChatJID, chatJID) && r.MessageID == msgID {
-			return true
-		}
-	}
-	return false
-}
-
-// onMessage handles every incoming message observed by Conn.
-// History sync (isLive == false), edits, view-once messages, old/replayed messages,
-// assistant-authored replies, and already-handled IDs are strictly ignored.
-// Live disappearing (ephemeral) messages are handled normally and replies carry the chat's expiration timer.
-func (a *agentRunner) onMessage(m Message, chatHint Chat, isLive bool) {
-	if a == nil || !a.cfg().Agent || !isLive {
-		return
-	}
-	if m.Edited || m.ViewOnce || m.Type == "SYSTEM" {
-		return
-	}
-	if strings.TrimSpace(m.ID) == "" || !IsSupportedChatJID(m.ChatJID) {
-		return
+		return false, nil
 	}
 	chatJID := m.ChatJID
 	if a.conn != nil && a.conn.store != nil {
-		chatJID = CanonicalizeChatJID(chatJID, a.conn.store)
+		if canon := CanonicalizeChatJID(chatJID, a.conn.store); canon != "" {
+			chatJID = canon
+		}
 	}
 	m.ChatJID = chatJID
+
+	if a.isSentID(chatJID, m.ID) {
+		return true, nil
+	}
+	suffix := a.cfg().agentReplySuffix()
+	if m.Mine && agentReplyText(m.Text, suffix) {
+		return true, nil
+	}
+	if !isLive || m.Edited || m.ViewOnce || m.Type == "SYSTEM" {
+		return false, nil
+	}
+	if strings.TrimSpace(m.ID) == "" || !IsSupportedChatJID(chatJID) {
+		return false, nil
+	}
 	chatKind := chatHint.Kind
 	if chatKind == "" {
 		chatKind = ChatKind(chatJID)
 	}
-	if a.isSentID(chatJID, m.ID) {
-		return
-	}
-	if a.stopEvent(chatJID, m) {
-		return
+	if accepted, stopLaunch := a.prepareStopEvent(chatJID, m); accepted {
+		return true, stopLaunch
 	}
 	task, matchedPrefix, ok := a.matchAgentMessage(m, chatKind)
 	if !ok {
-		return
+		return false, nil
 	}
 	now := a.now()
 	if m.At.Before(a.since) || now.Sub(m.At) > agentMaxMessageAge {
-		return
+		return false, nil
 	}
 	if !a.claim(chatJID, m, chatKind, now) {
-		return
+		// Already accepted earlier (e.g., duplicate delivery of the same message ID): keep out of inbox.
+		a.mu.Lock()
+		already := a.isHandledLocked(chatJID, m.ID)
+		a.mu.Unlock()
+		return already, nil
 	}
-	a.wg.Add(1)
-	go func() {
-		defer a.wg.Done()
-		a.runChat(a.bgCtx(), chatJID, chatKind, m, task, matchedPrefix)
-	}()
+	return true, func() {
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			a.runChat(a.bgCtx(), chatJID, chatKind, m, task, matchedPrefix)
+		}()
+	}
+}
+
+// onMessage handles a message directly (used by unit tests that invoke onMessage outside OnMessage).
+func (a *agentRunner) onMessage(m Message, chatHint Chat, isLive bool) {
+	if _, launch := a.prepareIncoming(m, chatHint, isLive); launch != nil {
+		launch()
+	}
 }
 
 func (a *agentRunner) claim(chatJID string, m Message, chatKind string, now time.Time) bool {
@@ -860,7 +900,7 @@ func (a *agentRunner) finishStart(ctx context.Context, run *AgentRun, chat strin
 		run.Error = safeHubMessage(err)
 		if !stopped && run.ChatJID != "" && run.SessionID == "" && run.Replies == 0 {
 			run.State = "running"
-			run.PendingFallbackBody = formatStartError(run, err)
+			run.PendingFallbackBody = waStartErrorForRun(run, err)
 			run.PendingFallbackError = run.Error
 			retryNotice = true
 		}
@@ -872,7 +912,7 @@ func (a *agentRunner) finishStart(ctx context.Context, run *AgentRun, chat strin
 		run.DeliveryPending = s.deliveryPending
 		run.AnchorSeen = false
 		run.EmptySince = nil
-		run.NotDeliveredSince = nil
+		run.BackgroundWaitSince = nil
 		run.PendingFallbackBody = ""
 		run.PendingFallbackError = ""
 	}
@@ -900,7 +940,7 @@ func (a *agentRunner) finishStart(ctx context.Context, run *AgentRun, chat strin
 		if retryNotice {
 			a.postPendingFallback(ctx, run, a.now())
 		} else {
-			_ = a.postReplyOpts(ctx, run, formatStartError(run, err), true, false, "failed", run.Error, nil)
+			_ = a.postReplyOpts(ctx, run, waStartErrorForRun(run, err), true, false, "failed", run.Error, nil)
 		}
 		return
 	}
@@ -947,7 +987,7 @@ func (a *agentRunner) chatContext(ctx context.Context, chatJID string, m Message
 	var b strings.Builder
 	// Optional KB context for this chat (best effort).
 	if kbText := a.fetchKBChatContext(ctx, chatJID); kbText != "" {
-		fmt.Fprintf(&b, "<persona-context kind=\"kb\" title=\"聊天知识库背景\">\n%s\n</persona-context>\n", kbText)
+		fmt.Fprintf(&b, "<persona-context kind=\"kb\" title=\"聊天知识库背景\">\n%s\n</persona-context>\n", prompts.ContextBody(kbText))
 	}
 
 	if m.ReplyToID != "" {
@@ -969,8 +1009,8 @@ func (a *agentRunner) chatContext(ctx context.Context, chatJID string, m Message
 			if quotedFrom == "" {
 				quotedFrom = "对方"
 			}
-			fmt.Fprintf(&b, "<persona-context kind=\"quote\" title=\"引用的消息\">\n%s：%s\n</persona-context>\n",
-				quotedFrom, clipRunes(quotedText, 1200))
+			quoteBody := prompts.ContextBody(fmt.Sprintf("%s：%s", prompts.ContextBody(quotedFrom), prompts.ContextBody(clipRunes(quotedText, 1200))))
+			fmt.Fprintf(&b, "<persona-context kind=\"quote\" title=\"引用的消息\">\n%s\n</persona-context>\n", quoteBody)
 		}
 	}
 
@@ -982,7 +1022,7 @@ func (a *agentRunner) chatContext(ctx context.Context, chatJID string, m Message
 				kindLabel = "WhatsApp 群聊"
 			}
 			var lines strings.Builder
-			fmt.Fprintf(&lines, "%s（%s，chat_id: %s）\n", chatTitle, kindLabel, chatJID)
+			fmt.Fprintf(&lines, "%s（%s，chat_id: %s）\n", prompts.ContextBody(chatTitle), kindLabel, prompts.ContextBody(chatJID))
 			for _, msg := range msgs {
 				if msg.ID == m.ID {
 					continue
@@ -994,10 +1034,10 @@ func (a *agentRunner) chatContext(ctx context.Context, chatJID string, m Message
 				if from == "" {
 					from = msg.SenderJID
 				}
-				fmt.Fprintf(&lines, "%s %s：%s\n", a.conn.when(msg.At), from, clipRunes(oneLine(formatMessageText(msg)), lineCap))
+				fmt.Fprintf(&lines, "%s %s：%s\n", a.conn.when(msg.At), prompts.ContextBody(from), prompts.ContextBody(clipRunes(oneLine(formatMessageText(msg)), lineCap)))
 			}
 			if lines.Len() > 0 {
-				fmt.Fprintf(&b, "<persona-context kind=\"chat\" title=\"最近的 WhatsApp 聊天记录\">\n%s</persona-context>\n", strings.TrimSpace(lines.String()))
+				fmt.Fprintf(&b, "<persona-context kind=\"chat\" title=\"最近的 WhatsApp 聊天记录\">\n%s</persona-context>\n", prompts.ContextBody(strings.TrimSpace(lines.String())))
 			}
 		}
 	}
@@ -1052,6 +1092,7 @@ func (a *agentRunner) toolAgentReply(ctx context.Context, args json.RawMessage) 
 		return "", err
 	}
 	if !final {
+		a.captureWaitBaseline(ctx, run)
 		return "Posted quoted reply in WhatsApp. Kept the request open while work continues; call whatsapp_agent_reply again with final=true when the final result is ready.", nil
 	}
 	return "Posted quoted reply in WhatsApp. Call it again only with a meaningful update or final result, not for every step.", nil
@@ -1059,19 +1100,38 @@ func (a *agentRunner) toolAgentReply(ctx context.Context, args json.RawMessage) 
 
 func (a *agentRunner) readsAsRequest(body string) bool {
 	cfg := a.cfg()
-	if !cfg.Agent || !cfg.agentPrefixOn() {
+	if !cfg.Agent {
 		return false
 	}
-	if agentReplyText(body, cfg.agentReplySuffix()) {
+	suffix := cfg.agentReplySuffix()
+	if agentReplyText(body, suffix) {
 		return false
 	}
-	_, _, ok := matchDefaultPrefix(stripLeadingMentions(body), cfg)
-	return ok
+	req := false
+	if cfg.agentPrefixOn() {
+		_, _, req = matchDefaultPrefix(stripLeadingMentions(body), cfg)
+	}
+	return req || whatsappAgentStop(Message{Mine: true, Type: "TEXT", Text: body}, suffix)
 }
 
 type sweepReplySnapshot struct {
 	state   string
 	replies int
+}
+
+func (a *agentRunner) recordSentIDLocked(chatJID, msgID string, now time.Time) {
+	msgID = strings.TrimSpace(msgID)
+	if msgID == "" {
+		return
+	}
+	ts := now.UTC()
+	a.sentIDs[a.msgKey(chatJID, msgID)] = ts
+	a.sentIDs[msgID] = ts
+}
+
+func chunksDigest(chunks []string) string {
+	sum := sha256.Sum256([]byte(strings.Join(chunks, "\x00")))
+	return hex.EncodeToString(sum[:])
 }
 
 func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text string, final, byModel bool, finalState, finalErr string, observed *sweepReplySnapshot) error {
@@ -1100,8 +1160,8 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 		}
 	}
 
+	bodyDigest := chunksDigest(chunks)
 	var sentIDs []string
-	var err error
 	reusedLive := false
 	if len(chunks) == 1 && liveID != "" && canEditLive && a.conn != nil && a.conn.backend != nil && a.conn.backend.IsConnected() {
 		editCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -1120,9 +1180,101 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 		}
 	}
 	if !reusedLive {
-		sentIDs, err = a.sendRawQuotedChunks(ctx, run, chunks)
-		if err != nil {
-			return err
+		now := a.now()
+		a.mu.Lock()
+		// An automatic failure notice cannot replace an answer that may already have been accepted.
+		if observed != nil && finalState == "failed" && len(run.PendingChunkIDs) > 0 && run.PendingBodyDigest != bodyDigest {
+			a.mu.Unlock()
+			return errors.New("a different reply is still unconfirmed")
+		}
+		if run.PendingBodyDigest != bodyDigest || len(run.PendingChunkIDs) != len(chunks) {
+			ids := make([]string, len(chunks))
+			for i := range chunks {
+				ids[i] = a.newMessageID()
+				a.recordSentIDLocked(chatJID, ids[i], now)
+			}
+			run.PendingBodyDigest = bodyDigest
+			run.PendingChunkIDs = ids
+			run.PendingSentChunks = 0
+			run.PendingDispatchedChunk = 0
+		}
+		startIdx := run.PendingSentChunks
+		if startIdx < 0 || startIdx > len(chunks) {
+			startIdx = 0
+		}
+		chunkIDs := append([]string(nil), run.PendingChunkIDs...)
+		quote := run.quoteMessage()
+		a.mu.Unlock()
+
+		if a.conn != nil && a.conn.store != nil {
+			if m, ok, err := a.conn.store.GetMessage(chatJID, run.MessageID); err == nil && ok {
+				if m.EphemeralExpiration == 0 {
+					m.EphemeralExpiration = run.EphemeralExpiration
+				}
+				quote = m
+			}
+		}
+
+		for i := startIdx; i < len(chunks); i++ {
+			if a.conn == nil || a.conn.backend == nil || !a.conn.backend.IsConnected() {
+				return errNotConnected
+			}
+			msgID := chunkIDs[i]
+			a.mu.Lock()
+			run.PendingDispatchedChunk = i + 1
+			a.recordSentIDLocked(chatJID, msgID, a.now())
+			a.mu.Unlock()
+			// Persist the stable stanza ID and in-flight marker before WhatsApp can accept the message,
+			// so a crash or timeout right after transmission never resends this chunk blindly.
+			if err := a.saveChecked(); err != nil {
+				a.mu.Lock()
+				run.PendingDispatchedChunk = 0
+				a.mu.Unlock()
+				return fmt.Errorf("persisting the reply identity before sending: %w", err)
+			}
+
+			rec, err := a.conn.backend.SendTextWithID(ctx, chatJID, msgID, chunks[i], &quote)
+			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					nowUTC := a.now().UTC()
+					a.mu.Lock()
+					run.PendingDispatchedChunk = 0
+					if run.isOpen() {
+						run.State = "failed"
+						run.EndedAt = &nowUTC
+						run.Error = errSendAmbiguous.Error()
+						run.PendingFallbackBody, run.PendingFallbackError = "", ""
+						run.PostRetryAt = nil
+					}
+					a.mu.Unlock()
+					a.save()
+					return errSendAmbiguous
+				}
+				a.mu.Lock()
+				run.PendingDispatchedChunk = 0
+				a.mu.Unlock()
+				a.save()
+				return err
+			}
+			if rec.ID == "" {
+				rec.ID = msgID
+			}
+			a.recordLocalSent(chatJID, rec, chunks[i], &quote)
+			a.mu.Lock()
+			a.recordSentIDLocked(chatJID, rec.ID, a.now())
+			run.PendingSentChunks = i + 1
+			run.PendingDispatchedChunk = 0
+			if run.ReplyID == "" {
+				run.ReplyID = rec.ID
+			}
+			if !slices.Contains(run.ReplyIDs, rec.ID) {
+				run.ReplyIDs = append(run.ReplyIDs, rec.ID)
+			}
+			a.mu.Unlock()
+			if err := a.saveChecked(); err != nil {
+				a.logf("whatsapp agent: persist chunk progress for %s: %v", run.MessageID, err)
+			}
+			sentIDs = append(sentIDs, rec.ID)
 		}
 	}
 
@@ -1131,6 +1283,13 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 	if reusedLive {
 		run.LiveMessageID, run.LiveCreatedAt, run.LiveDigest, run.LiveUpdatedAt, run.LiveEdits = "", nil, "", nil, 0
 	}
+	run.PendingBodyDigest = ""
+	run.PendingChunkIDs = nil
+	run.PendingSentChunks = 0
+	run.PendingDispatchedChunk = 0
+	run.FullRead = nil
+	run.AnchorSeen = true
+	wasOpen := run.isOpen()
 	run.Replies++
 	for _, id := range sentIDs {
 		if id == "" {
@@ -1148,13 +1307,32 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 	run.PendingFallbackBody = ""
 	run.PendingFallbackError = ""
 	if final {
-		run.State = finalState
-		run.EndedAt = &nowUTC
-		if finalErr != "" {
-			run.Error = finalErr
+		if finalState == "" {
+			finalState = "replied"
 		}
-	} else if run.isOpen() {
+		if wasOpen {
+			run.State = finalState
+			if finalState == "failed" {
+				if finalErr != "" {
+					run.Error = finalErr
+				}
+				run.DeliveryPending = false
+				run.EmptySince = nil
+				run.BackgroundWaitSince = nil
+			} else {
+				run.Error = ""
+			}
+		}
+		run.WaitBaselinePending = false
+		run.WaitRev = 0
+		run.WaitUpdatedAt = nil
+		run.WaitObservedBusy = false
+		run.WaitOpenTodos = false
+		run.EndedAt = &nowUTC
+	} else if wasOpen {
 		run.State = "waiting"
+		run.WaitBaselinePending = true
+		run.WaitObservedBusy = false
 	}
 	hadLiveLeft := run.LiveMessageID != ""
 	a.mu.Unlock()
@@ -1182,6 +1360,10 @@ func (a *agentRunner) replyInChat(ctx context.Context, run *AgentRun, text, suff
 }
 
 func (a *agentRunner) sendRawQuotedChunks(ctx context.Context, run *AgentRun, chunks []string) ([]string, error) {
+	return a.sendRawQuotedChunksWithIDs(ctx, run, chunks, nil)
+}
+
+func (a *agentRunner) sendRawQuotedChunksWithIDs(ctx context.Context, run *AgentRun, chunks, ids []string) ([]string, error) {
 	if a.conn == nil || a.conn.backend == nil || !a.conn.backend.IsConnected() {
 		return nil, errNotConnected
 	}
@@ -1195,10 +1377,17 @@ func (a *agentRunner) sendRawQuotedChunks(ctx context.Context, run *AgentRun, ch
 		}
 	}
 	out := make([]string, 0, len(chunks))
-	for _, chunk := range chunks {
-		rec, err := a.conn.backend.SendText(ctx, run.ChatJID, chunk, &quote)
+	for i, chunk := range chunks {
+		msgID := ""
+		if i < len(ids) {
+			msgID = ids[i]
+		}
+		rec, err := a.conn.backend.SendTextWithID(ctx, run.ChatJID, msgID, chunk, &quote)
 		if err != nil {
 			return out, err
+		}
+		if rec.ID == "" {
+			rec.ID = msgID
 		}
 		a.recordSentID(run.ChatJID, rec.ID)
 		a.recordLocalSent(run.ChatJID, rec, chunk, &quote)
@@ -1248,138 +1437,99 @@ func (a *agentRunner) postPendingFallback(ctx context.Context, r *AgentRun, now 
 	}
 }
 
+func agentPostWait(tries int) time.Duration {
+	d := agentPostBackoff
+	for i := 1; i < tries && d < agentPostBackoffMax; i++ {
+		d *= 2
+	}
+	return min(d, agentPostBackoffMax)
+}
+
 func (a *agentRunner) postFailed(ctx context.Context, run *AgentRun, err error, now time.Time) {
 	a.mu.Lock()
 	run.PostTries++
 	tries := run.PostTries
-	if tries >= agentPostTries {
-		ended := now.UTC()
-		run.State = "failed"
-		run.EndedAt = &ended
-		run.Error = fmt.Sprintf("reply delivery failed after %d attempts: %s", tries, scrubError(err))
+	ended := run.State == "failed"
+	if !ended && run.isOpen() {
+		if errors.Is(err, errReadsAsRequest) || errors.Is(err, errSendAmbiguous) || tries >= agentPostTries {
+			end := now.UTC()
+			run.State, run.EndedAt, run.PostRetryAt, ended = "failed", &end, nil, true
+			run.Error = fmt.Sprintf("reply delivery failed after %d attempts: %s", tries, scrubError(err))
+		} else {
+			at := now.Add(agentPostWait(tries)).UTC()
+			run.PostRetryAt = &at
+		}
+	}
+	if ended {
 		run.PendingFallbackBody = ""
 		run.PendingFallbackError = ""
 		run.PostRetryAt = nil
-		a.mu.Unlock()
-		a.logf("whatsapp agent: giving up reply to %s after %d attempts: %v", run.MessageID, tries, err)
-		a.save()
+	}
+	a.mu.Unlock()
+	a.save()
+	if ended {
+		a.logf("whatsapp agent: gave up posting the answer to %s (try %d of %d): %s", run.MessageID, tries, agentPostTries, scrubError(err))
 		a.retireLiveProgress(ctx, run)
 		return
 	}
-	wait := min(agentPostBackoff<<(tries-1), agentPostBackoffMax)
-	next := now.Add(wait).UTC()
-	run.PostRetryAt = &next
-	a.mu.Unlock()
-	a.logf("whatsapp agent: reply to %s failed (try %d/%d): %v; retry in %s", run.MessageID, tries, agentPostTries, err, wait)
-	a.save()
+	a.logf("whatsapp agent: posting the answer to %s failed (try %d of %d, again in %s): %s", run.MessageID, tries, agentPostTries, agentPostWait(tries), scrubError(err))
 }
 
+// working sends one status note with a fixed message ID, bounded retries, and exponential backoff,
+// independent of the final answer's retry identity.
 func (a *agentRunner) working(ctx context.Context, run *AgentRun, now time.Time, waiting bool) {
+	if !a.sendMu.TryLock() {
+		return
+	}
+	defer a.sendMu.Unlock()
 	a.mu.Lock()
-	if run.Working || !run.isOpen() || run.LiveMessageID != "" {
+	if !run.isOpen() || run.Working || run.Replies != 0 || run.LiveMessageID != "" ||
+		len(run.PendingChunkIDs) > 0 || run.ProgressTries >= agentPostTries ||
+		(run.ProgressRetryAt != nil && now.Before(*run.ProgressRetryAt)) ||
+		a.supersededByNewerRunLocked(run) {
 		a.mu.Unlock()
 		return
 	}
-	run.Working = true
+	if run.ProgressTries == 0 {
+		run.ProgressWaiting = waiting
+	}
+	if run.ProgressSendID == "" {
+		run.ProgressSendID = a.newMessageID()
+	}
+	sendID := run.ProgressSendID
+	chatJID := run.ChatJID
+	text := agentWorkingText
+	if run.ProgressWaiting {
+		text = agentWaitingText
+	}
+	run.ProgressTries++
+	retry := now.Add(agentPostWait(run.ProgressTries)).UTC()
+	run.ProgressRetryAt = &retry
+	a.recordSentIDLocked(chatJID, sendID, now)
 	a.mu.Unlock()
-	text := "正在工作中，完成后会回复在这里。"
-	if waiting {
-		text = "请求已排队，正在等待处理，完成后会回复在这里。"
-	}
-	ids, err := a.replyInChat(ctx, run, text, a.cfg().agentReplySuffix())
-	if err != nil {
-		a.mu.Lock()
-		run.Working = false
-		a.mu.Unlock()
-		a.logf("whatsapp agent: working note for %s: %v", run.MessageID, err)
+	if a.saveChecked() != nil {
 		return
 	}
+
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	body := whatsappAgentReply(text, a.cfg().agentReplySuffix())
+	ids, err := a.sendRawQuotedChunksWithIDs(cctx, run, []string{body}, []string{sendID})
 	a.mu.Lock()
-	for _, id := range ids {
-		if id != "" && !slices.Contains(run.ReplyIDs, id) {
-			run.ReplyIDs = append(run.ReplyIDs, id)
+	if err == nil {
+		run.Working = true
+		run.ProgressRetryAt = nil
+		for _, id := range ids {
+			if id != "" && !slices.Contains(run.ReplyIDs, id) {
+				run.ReplyIDs = append(run.ReplyIDs, id)
+			}
 		}
 	}
 	a.mu.Unlock()
 	a.save()
-}
-
-// --- Background sweep loop and Hub session transcript inspection ---
-
-type hubUndelivered struct {
-	ClientMsgID string `json:"client_msg_id"`
-	State       string `json:"state"`
-	Error       string `json:"error"`
-}
-
-type hubSession struct {
-	MachineID     string           `json:"machine_id"`
-	SessionID     string           `json:"session_id"`
-	Status        string           `json:"status"`
-	State         string           `json:"state"`
-	Starting      bool             `json:"starting"`
-	Rev           int64            `json:"rev"`
-	UpdatedAt     time.Time        `json:"updated_at"`
-	ContextTokens int              `json:"context_tokens"`
-	ContextWindow int              `json:"context_window"`
-	TurnError     string           `json:"turn_error"`
-	WokeByTask    bool             `json:"woke_by_task"`
-	Undelivered   []hubUndelivered `json:"undelivered"`
-	Queued        []hubUndelivered `json:"queued"`
-	QueuedRelayed int              `json:"queued_relayed"`
-}
-
-func (s hubSession) busy() bool {
-	if s.Starting || s.Status == "working" || s.Status == "running" || s.Status == "starting" || s.State == "working" {
-		return true
+	if err != nil {
+		a.logf("whatsapp agent: working note for %s: %s", run.MessageID, scrubError(err))
 	}
-	return false
-}
-
-func (s hubSession) hasPendingDelivery(clientMsgID string) (waiting bool, failedErr string) {
-	if clientMsgID == "" {
-		return false, ""
-	}
-	for _, u := range append(append([]hubUndelivered(nil), s.Undelivered...), s.Queued...) {
-		if u.ClientMsgID == clientMsgID {
-			if u.State == "failed" || u.Error != "" {
-				return false, firstNonEmpty(u.Error, "delivery failed")
-			}
-			return true, ""
-		}
-	}
-	return false, ""
-}
-
-type hubStoredItem struct {
-	Complete bool `json:"complete"`
-}
-
-type hubTurnItem struct {
-	ID                string         `json:"id"`
-	Seq               int            `json:"seq"`
-	Role              string         `json:"role"`
-	Kind              string         `json:"kind"`
-	Text              string         `json:"text"`
-	ClientMsgID       string         `json:"client_msg_id"`
-	TS                time.Time      `json:"ts"`
-	Narration         bool           `json:"narration"`
-	Quiet             bool           `json:"quiet"`
-	Withdrawn         bool           `json:"withdrawn"`
-	Wake              bool           `json:"wake"`
-	IsError           bool           `json:"is_error"`
-	FullSize          int            `json:"full_size"`
-	SourceFingerprint string         `json:"source_fingerprint"`
-	Stored            *hubStoredItem `json:"stored"`
-}
-
-func (it *hubTurnItem) finalText() bool {
-	return it.Role == "assistant" && it.Kind == "text" && !it.Narration && !it.Quiet &&
-		!it.Withdrawn && !it.IsError && strings.TrimSpace(it.Text) != ""
-}
-
-func isSweepUserPrompt(it hubTurnItem) bool {
-	return it.Role == "user" && !it.Withdrawn && !it.Wake
 }
 
 func (a *agentRunner) loop(ctx context.Context) {
@@ -1397,321 +1547,5 @@ func (a *agentRunner) loop(ctx context.Context) {
 				a.sweep(ctx, a.now())
 			}
 		}
-	}
-}
-
-func (a *agentRunner) fetchSession(ctx context.Context, r *AgentRun) (hubSession, bool) {
-	if a.hub == nil || r == nil || r.MachineID == "" || r.SessionID == "" {
-		return hubSession{}, false
-	}
-	var list struct {
-		Sessions []hubSession `json:"sessions"`
-	}
-	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	q := url.Values{"machine_id": {r.MachineID}, "session_id": {r.SessionID}}
-	if err := a.hub.call(cctx, http.MethodGet, "/api/v1/sessions", q, &list); err != nil {
-		return hubSession{}, false
-	}
-	for _, s := range list.Sessions {
-		if s.MachineID == r.MachineID && s.SessionID == r.SessionID {
-			return s, true
-		}
-	}
-	return hubSession{}, false
-}
-
-func (a *agentRunner) fetchItems(ctx context.Context, r *AgentRun, turns int) ([]hubTurnItem, error) {
-	if a.hub == nil {
-		return nil, errors.New("hub unavailable")
-	}
-	var out struct {
-		Items []hubTurnItem `json:"items"`
-	}
-	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	path := fmt.Sprintf("/api/v1/sessions/%s/%s/items", url.PathEscape(r.MachineID), url.PathEscape(r.SessionID))
-	q := url.Values{"turns": {fmt.Sprintf("%d", turns)}}
-	if err := a.hub.call(cctx, http.MethodGet, path, q, &out); err != nil {
-		return nil, err
-	}
-	return out.Items, nil
-}
-
-func (a *agentRunner) fetchFullItemText(ctx context.Context, r *AgentRun, item hubTurnItem) (string, bool) {
-	if a.hub == nil || strings.TrimSpace(item.ID) == "" {
-		return "", false
-	}
-	var full hubTurnItem
-	path := fmt.Sprintf("/api/v1/sessions/%s/%s/items/%s/full", url.PathEscape(r.MachineID), url.PathEscape(r.SessionID), url.PathEscape(item.ID))
-	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	if err := a.hub.call(cctx, http.MethodGet, path, nil, &full); err != nil || !full.finalText() || full.ID != item.ID || full.FullSize != 0 {
-		return "", false
-	}
-	return full.Text, true
-}
-
-func (a *agentRunner) openTodoSessions(ctx context.Context) map[string]bool {
-	if a.hub == nil {
-		return nil
-	}
-	var out struct {
-		Todos []struct {
-			SessionID string `json:"session_id"`
-			Status    string `json:"status"`
-			DoneAt    string `json:"done_at"`
-		} `json:"todos"`
-	}
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if err := a.hub.call(cctx, http.MethodGet, "/api/v1/todos", nil, &out); err != nil {
-		return nil
-	}
-	busy := map[string]bool{}
-	for _, td := range out.Todos {
-		if td.SessionID != "" && td.DoneAt == "" && td.Status != "done" && td.Status != "cancelled" {
-			busy[td.SessionID] = true
-		}
-	}
-	return busy
-}
-
-type sweepTurnResult struct {
-	anchored        bool
-	turnHasInput    bool
-	hasNextUserTurn bool
-	answer          string
-	answerItem      *hubTurnItem
-}
-
-func extractSweepTurn(items []hubTurnItem, r *AgentRun, soleRun bool) sweepTurnResult {
-	var res sweepTurnResult
-	if len(items) == 0 {
-		return res
-	}
-	turnStart := -1
-	for i := len(items) - 1; i >= 0; i-- {
-		it := items[i]
-		if !isSweepUserPrompt(it) {
-			continue
-		}
-		if r.ClientMsgID != "" && it.ClientMsgID == r.ClientMsgID {
-			turnStart = i + 1
-			res.anchored = true
-			res.turnHasInput = true
-			break
-		}
-		if strings.Contains(it.Text, "request 填 "+r.MessageID) {
-			turnStart = i + 1
-			res.anchored = true
-			res.turnHasInput = true
-			break
-		}
-	}
-	if turnStart < 0 && soleRun {
-		for i := len(items) - 1; i >= 0; i-- {
-			if isSweepUserPrompt(items[i]) {
-				turnStart = i + 1
-				res.turnHasInput = true
-				break
-			}
-		}
-	}
-	if turnStart < 0 || turnStart > len(items) {
-		return res
-	}
-	turnEnd := len(items)
-	for i := turnStart; i < len(items); i++ {
-		if isSweepUserPrompt(items[i]) {
-			turnEnd = i
-			res.hasNextUserTurn = true
-			break
-		}
-	}
-	for i := turnEnd - 1; i >= turnStart; i-- {
-		it := &items[i]
-		if it.finalText() {
-			res.answer = it.Text
-			res.answerItem = it
-			break
-		}
-	}
-	return res
-}
-
-// sweep checks all open /agent runs, refreshes live progress, delivers fallback answers when a
-// session finishes without calling whatsapp_agent_reply, and retries failed deliveries.
-func (a *agentRunner) sweep(ctx context.Context, now time.Time) {
-	a.stoppedInApp(ctx)
-
-	a.mu.Lock()
-	open := make([]*AgentRun, 0, len(a.runs))
-	for _, r := range a.runs {
-		if r != nil && (r.isOpen() || r.PendingFallbackBody != "") {
-			open = append(open, r)
-		}
-	}
-	a.mu.Unlock()
-	if len(open) == 0 {
-		return
-	}
-
-	var openTodos map[string]bool
-	todosLoaded := false
-
-	for _, r := range open {
-		a.mu.Lock()
-		if r.PendingFallbackBody != "" {
-			a.mu.Unlock()
-			a.postPendingFallback(ctx, r, now)
-			continue
-		}
-		if !r.isOpen() || r.SessionID == "" {
-			a.mu.Unlock()
-			continue
-		}
-		if r.PostRetryAt != nil && now.Before(*r.PostRetryAt) {
-			a.mu.Unlock()
-			continue
-		}
-		age := now.Sub(r.StartedAt)
-		if age > agentKeep {
-			ended := now.UTC()
-			r.State = "failed"
-			r.EndedAt = &ended
-			r.Error = "timed out after 72h"
-			a.mu.Unlock()
-			a.save()
-			a.retireLiveProgress(ctx, r)
-			continue
-		}
-		observed := sweepReplySnapshot{state: r.State, replies: r.Replies}
-		mainSession := r.MainSession
-		a.mu.Unlock()
-
-		superseded := a.supersededByNewerRun(r)
-		sess, ok := a.fetchSession(ctx, r)
-		if !ok {
-			continue
-		}
-		waitingDelivery, deliveryErr := sess.hasPendingDelivery(r.ClientMsgID)
-		if deliveryErr != "" {
-			a.mu.Lock()
-			r.PendingFallbackBody = agentFailedTurnNotice
-			r.PendingFallbackError = deliveryErr
-			a.mu.Unlock()
-			a.save()
-			a.postPendingFallback(ctx, r, now)
-			continue
-		}
-		if sess.busy() || waitingDelivery {
-			a.updateLiveProgress(ctx, r, now, mainSession, superseded)
-			if !r.Working {
-				if waitingDelivery && age >= agentBusyFeedbackAfter {
-					a.working(ctx, r, now, true)
-				} else if age >= agentWorkingAfter {
-					a.working(ctx, r, now, false)
-				}
-			}
-			continue
-		}
-
-		turns := 6
-		if mainSession {
-			turns = 10
-		}
-		items, err := a.fetchItems(ctx, r, turns)
-		if err != nil {
-			continue
-		}
-		soleRun := !mainSession && a.soleRunInSession(r)
-		tr := extractSweepTurn(items, r, soleRun)
-
-		if !tr.turnHasInput {
-			if r.ClientMsgID != "" {
-				a.mu.Lock()
-				if r.NotDeliveredSince == nil {
-					t := now.UTC()
-					r.NotDeliveredSince = &t
-					a.mu.Unlock()
-					a.save()
-					continue
-				}
-				waited := now.Sub(*r.NotDeliveredSince)
-				if waited >= agentNotDeliveredGrace {
-					r.PendingFallbackBody = agentNotDeliveredText
-					r.PendingFallbackError = "message not delivered"
-					a.mu.Unlock()
-					a.save()
-					a.postPendingFallback(ctx, r, now)
-					continue
-				}
-				a.mu.Unlock()
-			}
-			continue
-		}
-
-		if tr.answer != "" {
-			answer := tr.answer
-			if tr.answerItem != nil && tr.answerItem.FullSize > 0 {
-				full, ok := a.fetchFullItemText(ctx, r, *tr.answerItem)
-				if !ok {
-					continue
-				}
-				answer = full
-			}
-			if err := a.postReplyOpts(ctx, r, answer, true, true, "replied", "", &observed); err != nil {
-				a.postFailed(ctx, r, err, now)
-			}
-			continue
-		}
-
-		// No answer text yet: check if delegated todos are still running on this session.
-		if !todosLoaded {
-			openTodos = a.openTodoSessions(ctx)
-			todosLoaded = true
-		}
-		if openTodos[r.SessionID] {
-			a.updateLiveProgress(ctx, r, now, mainSession, superseded)
-			if !r.Working && age >= agentBusyFeedbackAfter {
-				a.working(ctx, r, now, false)
-			}
-			continue
-		}
-
-		if sess.TurnError != "" {
-			a.mu.Lock()
-			r.PendingFallbackBody = agentFailedTurnNotice
-			r.PendingFallbackError = sess.TurnError
-			a.mu.Unlock()
-			a.save()
-			a.postPendingFallback(ctx, r, now)
-			continue
-		}
-
-		a.mu.Lock()
-		if r.State == "waiting" {
-			// Run already posted an interim reply and is waiting on async work; don't overwrite with empty notice.
-			a.mu.Unlock()
-			continue
-		}
-		if r.EmptySince == nil {
-			t := now.UTC()
-			r.EmptySince = &t
-			a.mu.Unlock()
-			a.save()
-			continue
-		}
-		waited := now.Sub(*r.EmptySince)
-		if waited >= agentEmptyGrace {
-			r.PendingFallbackBody = agentEmptyAnswer
-			r.PendingFallbackError = "empty turn answer"
-			a.mu.Unlock()
-			a.save()
-			a.postPendingFallback(ctx, r, now)
-			continue
-		}
-		a.mu.Unlock()
 	}
 }

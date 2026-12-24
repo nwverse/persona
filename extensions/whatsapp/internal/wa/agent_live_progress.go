@@ -117,7 +117,27 @@ func (a *agentRunner) updateLiveProgress(ctx context.Context, r *AgentRun, now t
 	a.mu.Unlock()
 
 	if liveID == "" {
-		ids, err := a.sendRawQuotedChunks(ctx, r, []string{body})
+		a.mu.Lock()
+		if !r.isOpen() || r.Working || r.Replies != replies || len(r.PendingChunkIDs) > 0 ||
+			r.ProgressTries >= agentPostTries || (r.ProgressRetryAt != nil && now.Before(*r.ProgressRetryAt)) ||
+			a.supersededByNewerRunLocked(r) {
+			a.mu.Unlock()
+			return
+		}
+		if r.LiveSendID == "" {
+			r.LiveSendID = a.newMessageID()
+		}
+		sendID := r.LiveSendID
+		r.ProgressTries++
+		retry := now.Add(agentPostWait(r.ProgressTries)).UTC()
+		r.ProgressRetryAt = &retry
+		a.mu.Unlock()
+		a.recordSentID(chatJID, sendID)
+		if a.saveChecked() != nil {
+			return
+		}
+
+		ids, err := a.sendRawQuotedChunksWithIDs(ctx, r, []string{body}, []string{sendID})
 		if err != nil || len(ids) == 0 {
 			if err != nil {
 				a.logf("whatsapp agent: live progress for %s: %v", r.MessageID, err)
@@ -134,6 +154,7 @@ func (a *agentRunner) updateLiveProgress(ctx context.Context, r *AgentRun, now t
 			r.LiveUpdatedAt = &nowUTC
 			r.LiveEdits = 0
 			r.Working = true
+			r.ProgressRetryAt = nil
 			if !slices.Contains(r.ReplyIDs, id) {
 				r.ReplyIDs = append(r.ReplyIDs, id)
 			}

@@ -55,15 +55,17 @@ type fakeBackend struct {
 	startLoginErr error
 	cb            BackendCallbacks
 
-	sentTexts   []fakeSent
-	sentEdits   []fakeEdit
-	sentReacts  []fakeReact
-	sentReads   []fakeRead
-	sendSeq     int
-	sendErr     error
-	editErr     error
-	onSendText  func(chatJID, text string, replyTo *Message) (SendReceipt, error)
-	onEditText  func(chatJID, messageID, text string) error
+	sentTexts      []fakeSent
+	sentEdits      []fakeEdit
+	sentReacts     []fakeReact
+	sentReads      []fakeRead
+	sendSeq        int
+	genSeq         int
+	sendErr        error
+	editErr        error
+	onSendText     func(chatJID, text string, replyTo *Message) (SendReceipt, error)
+	onSendTextWith func(chatJID, messageID, text string, replyTo *Message) (SendReceipt, error)
+	onEditText     func(chatJID, messageID, text string) error
 	backfillReq []BackfillAnchor
 	onBackfill  func(anchor BackfillAnchor, count int)
 	avatars     map[string]*AvatarData
@@ -156,21 +158,50 @@ func (f *fakeBackend) StartLogin(context.Context) (LoginSession, error) {
 	return f.nextLogin, nil
 }
 
-func (f *fakeBackend) SendText(_ context.Context, chatJID, text string, replyTo *Message) (SendReceipt, error) {
+func (f *fakeBackend) GenerateMessageID() string {
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.genSeq++
+	return fmt.Sprintf("3EB0FAKE%010X", f.genSeq)
+}
+
+func (f *fakeBackend) SendText(ctx context.Context, chatJID, text string, replyTo *Message) (SendReceipt, error) {
+	return f.SendTextWithID(ctx, chatJID, "", text, replyTo)
+}
+
+func (f *fakeBackend) SendTextWithID(_ context.Context, chatJID, messageID, text string, replyTo *Message) (SendReceipt, error) {
+	f.mu.Lock()
+	cbWith := f.onSendTextWith
 	cb := f.onSendText
 	sendErr := f.sendErr
-	if cb == nil && sendErr != nil {
+	if cbWith == nil && cb == nil && sendErr != nil {
 		f.mu.Unlock()
 		return SendReceipt{}, sendErr
 	}
 	f.sendSeq++
-	id := fmt.Sprintf("SENT_%d", f.sendSeq)
+	id := messageID
+	if id == "" {
+		id = fmt.Sprintf("SENT_%d", f.sendSeq)
+	}
 	rid := ""
 	var exp uint32
 	if replyTo != nil {
 		rid = replyTo.ID
 		exp = replyTo.EphemeralExpiration
+	}
+	if cbWith != nil {
+		f.mu.Unlock()
+		rec, err := cbWith(chatJID, messageID, text, replyTo)
+		if err != nil {
+			return SendReceipt{}, err
+		}
+		if rec.ID == "" {
+			rec.ID = id
+		}
+		f.mu.Lock()
+		f.sentTexts = append(f.sentTexts, fakeSent{id: rec.ID, chat: chatJID, text: text, replyTo: rid, ephemeralExpiration: exp})
+		f.mu.Unlock()
+		return rec, nil
 	}
 	if cb != nil {
 		f.mu.Unlock()

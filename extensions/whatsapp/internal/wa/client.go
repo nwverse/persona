@@ -591,7 +591,20 @@ func buildSendTextMessage(chatJID, selfJID, text string, replyTo *Message) *waE2
 	}
 }
 
+func (w *waClient) GenerateMessageID() string {
+	if cli, err := w.activeClient(); err == nil && cli != nil {
+		if id := string(cli.GenerateMessageID()); id != "" {
+			return id
+		}
+	}
+	return string(whatsmeow.GenerateMessageID())
+}
+
 func (w *waClient) SendText(ctx context.Context, chatJID, text string, replyTo *Message) (SendReceipt, error) {
+	return w.SendTextWithID(ctx, chatJID, "", text, replyTo)
+}
+
+func (w *waClient) SendTextWithID(ctx context.Context, chatJID, messageID, text string, replyTo *Message) (SendReceipt, error) {
 	cli, err := w.activeClient()
 	if err != nil {
 		return SendReceipt{}, err
@@ -602,7 +615,11 @@ func (w *waClient) SendText(ctx context.Context, chatJID, text string, replyTo *
 	}
 	selfJID := CanonicalJIDFromTypes(cli.Store.GetJID())
 	msg := buildSendTextMessage(chatJID, selfJID, text, replyTo)
-	resp, err := cli.SendMessage(ctx, to, msg)
+	var extra []whatsmeow.SendRequestExtra
+	if id := strings.TrimSpace(messageID); id != "" {
+		extra = append(extra, whatsmeow.SendRequestExtra{ID: types.MessageID(id)})
+	}
+	resp, err := cli.SendMessage(ctx, to, msg, extra...)
 	if err != nil {
 		return SendReceipt{}, err
 	}
@@ -610,7 +627,11 @@ func (w *waClient) SendText(ctx context.Context, chatJID, text string, replyTo *
 	if ts.IsZero() {
 		ts = time.Now().UTC()
 	}
-	return SendReceipt{ID: resp.ID, At: ts.UTC()}, nil
+	id := resp.ID
+	if id == "" {
+		id = strings.TrimSpace(messageID)
+	}
+	return SendReceipt{ID: id, At: ts.UTC()}, nil
 }
 
 func (w *waClient) EditText(ctx context.Context, chatJID, messageID, text string) error {

@@ -56,14 +56,22 @@ func TestManifestIsWhatTheProgramDeclares(t *testing.T) {
 		}
 	}
 	// Verify every declared MCP tool and action has a valid embedded schema.
-	if got := len(conn.Tools()); got != len(spec.ReadTools)+1 {
-		t.Fatalf("tools: got %d, want %d", got, len(spec.ReadTools)+1)
+	// With /agent off (default), Tools() matches the read-only tool list; with /agent on,
+	// whatsapp_agent_reply is added while Catalog() remains strictly read-only.
+	if got := len(conn.Tools()); got != len(spec.ReadTools) {
+		t.Fatalf("tools (agent off): got %d, want %d", got, len(spec.ReadTools))
+	}
+	onCfg := wa.DefaultConfig()
+	onCfg.Agent = true
+	connOn := wa.NewWithDeps(nil, nil, nil, onCfg)
+	if got := len(connOn.Tools()); got != len(spec.ReadTools)+1 {
+		t.Fatalf("tools (agent on): got %d, want %d", got, len(spec.ReadTools)+1)
 	}
 	if got := len(conn.Actions()); got != len(spec.WriteActions) {
 		t.Fatalf("write actions: got %d, want %d", got, len(spec.WriteActions))
 	}
-	// Verify whatsapp_agent_reply is NOT exposed in the read-only catalog.
-	sources, err := conn.Catalog(t.Context())
+	// Verify whatsapp_agent_reply is NOT exposed in the read-only catalog even when /agent is on.
+	sources, err := connOn.Catalog(t.Context())
 	if err != nil || len(sources) != 1 || len(sources[0].Tools) != len(spec.ReadTools) {
 		t.Fatalf("catalog: err=%v sources=%+v", err, sources)
 	}
