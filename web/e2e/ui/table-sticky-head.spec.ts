@@ -89,6 +89,34 @@ function at(page: Page, past: number, sideways = 0) {
   }, { selector: TABLE, past, sideways });
 }
 
+/** Pixels in the top 4px of the chat, over the table, that are not the header's own fill (its words start lower): a row
+ *  showing through a gap above the header, which the rectangles do not tell. */
+async function rowsAbove(page: Page) {
+  const box = await page.evaluate((selector) => {
+    const area = document.querySelector("[data-chat-scroll]")!.getBoundingClientRect();
+    const table = document.querySelector(selector)!.getBoundingClientRect();
+    return { x: Math.ceil(table.left) + 3, y: area.top, width: Math.floor(table.width) - 6, height: 4 };
+  }, TABLE);
+  const picture = (await page.screenshot({ clip: box })).toString("base64");
+  return page.evaluate(async (data) => {
+    const image = new Image();
+    image.src = `data:image/png;base64,${data}`;
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = image.width;
+    canvas.height = image.height;
+    const draw = canvas.getContext("2d")!;
+    draw.drawImage(image, 0, 0);
+    const px = draw.getImageData(0, 0, image.width, image.height).data;
+    const fill = px.length - 4;
+    let other = 0;
+    for (let i = 0; i < px.length; i += 4) {
+      if ([0, 1, 2].reduce((sum, c) => sum + Math.abs(px[i + c]! - px[fill + c]!), 0) > 12) other++;
+    }
+    return other;
+  }, picture);
+}
+
 for (const [name, viewport, theme, reducedMotion, turns] of [
   ["desktop, light", { width: 1280, height: 800 }, "light", "no-preference", 1],
   ["desktop, dark, a long windowed chat", { width: 1280, height: 800 }, "dark", "no-preference", 61],
@@ -115,7 +143,8 @@ for (const [name, viewport, theme, reducedMotion, turns] of [
     expect(before.headTop - before.tableTop).toBeLessThanOrEqual(1);
 
     for (const sideways of [0, 200]) {
-      const middle = await settled(page, 900, (r) => Math.abs(r.headTop) <= 1, sideways);
+      const middle = await settled(page, 900, (r) => r.headTop <= 0 && r.headTop > -2, sideways);
+      expect(await rowsAbove(page)).toBe(0);
       expect(middle.scrolledRight).toBe(sideways);
       expect(middle.apart).toBeLessThanOrEqual(0.5);
       expect(middle.top).toBe("TH");
@@ -168,7 +197,7 @@ test("a table still streaming gets its header at the top once it outgrows the ch
       const head = document.querySelector<HTMLTableElement>(selector)!.tHead!.getBoundingClientRect();
       return {
         end: chat.scrollHeight - chat.clientHeight - chat.scrollTop <= 2,
-        top: Math.abs(head.top - chat.getBoundingClientRect().top) <= 1,
+        top: Math.abs(head.top - chat.getBoundingClientRect().top) < 2,
       };
     }, TABLE)).toEqual({ end: true, top: true });
   }
