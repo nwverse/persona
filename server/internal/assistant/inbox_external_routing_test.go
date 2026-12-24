@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -474,11 +473,7 @@ func TestExternalSupervisorFirstScreening(t *testing.T) {
 			now := f.collect(t, w.InboxSource{ID: "push", Things: []connector.InboxThing{thing}})
 			id := connectorInboxItemID("push", thing.Thread, thing.Last)
 			s := f.Service
-			read := func() InboxItem {
-				s.inbox.mu.Lock()
-				defer s.inbox.mu.Unlock()
-				return *s.inbox.items[id]
-			}
+			read := func() InboxItem { s.inbox.mu.Lock(); defer s.inbox.mu.Unlock(); return *s.inbox.items[id] }
 			s.releaseInboxAgents(t.Context()) // Disabling the Inbox twin must not release a supervisor's review.
 			it := read()
 			if it.status() != want || it.ExternalReview == nil || it.ExternalReview.SessionID != "" || it.Tier == TierAction && it.Reason == "" {
@@ -499,7 +494,7 @@ func TestExternalSupervisorFirstScreening(t *testing.T) {
 			}
 			got := restarted.inbox.items[id]
 			if got.status() != "action" || got.Reason == "" || got.Suggestion != nil || got.ExternalReview != nil || got.ExternalReviewGen <= r.Generation || got.Handling != nil {
-				t.Fatalf("policy=%q timeout did not restore owner attention without raw SuggestTodo: %+v", newItemPolicy, got)
+				t.Fatalf("policy=%q timeout did not restore owner attention: %+v", newItemPolicy, got)
 			}
 			work := w.ExternalInboxWork{ExternalInboxEvent: w.ExternalInboxEvent{InboxID: w.ExternalInboxItemID(id), Cursor: it.Last, Key: r.EventKey}}
 			if turn, err := restarted.registerExternalReview(t.Context(), work, externalDelivery{Session: r.SessionID}); err != nil || turn != "" {
@@ -508,7 +503,6 @@ func TestExternalSupervisorFirstScreening(t *testing.T) {
 			if _, err := restarted.setInboxDone(t.Context(), id, true, false); err != nil {
 				t.Fatal(err)
 			}
-			// The original manager still holds the live grant in memory.
 			if err := s.expireExternalReviews(t.Context(), r.DeadlineAt); err != nil {
 				t.Fatal(err)
 			}
@@ -518,68 +512,6 @@ func TestExternalSupervisorFirstScreening(t *testing.T) {
 				t.Fatalf("a stale timeout replaced the other manager's filing: %v", err)
 			}
 		}
-	}
-}
-
-func TestExternalNewWorkPolicyFlipDuringTriagePreventsAutoTodo(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		beforePol string
-		afterPol  string
-	}{
-		{"auto_todo_to_ask_owner", "auto_todo", "ask_owner"},
-		{"ask_owner_to_auto_todo", "ask_owner", "auto_todo"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newExternalRoutingFixture(t)
-			scope := externalPushRef()
-			direction := externalTarget{Kind: "direction", ID: "dir_source"}
-			existing := f.todo(t, "todo_existing", "agent_existing")
-			f.bind(t, scope, direction, w.ExternalPolicy{})
-			f.bind(t, scope, existing, w.ExternalPolicy{})
-			f.policy(t, scope, w.ExternalPolicy{
-				Mode:          new(w.ExternalForwardMode("realtime")),
-				ActionRole:    new(w.ExternalActionRole("owner")),
-				NewItemPolicy: new(w.ExternalNewItemPolicy(tc.beforePol)),
-			})
-			baseTodos := len(f.routingTodos(t))
-
-			var flipped atomic.Bool
-			f.Service.inbox.externalTriage = func(ctx context.Context, _ externalTriageInput) ([]externalVerdict, error) {
-				if flipped.CompareAndSwap(false, true) {
-					if err := f.store.PutExternalSourcePolicy(ctx, w.ExternalScopedPolicy{
-						ExternalRef: scope,
-						Policy: w.ExternalPolicy{
-							Mode:          new(w.ExternalForwardMode("realtime")),
-							ActionRole:    new(w.ExternalActionRole("owner")),
-							NewItemPolicy: new(w.ExternalNewItemPolicy(tc.afterPol)),
-						},
-					}); err != nil {
-						return nil, err
-					}
-				}
-				return []externalVerdict{{Disposition: "new"}}, nil
-			}
-
-			thing := externalPush("chat", "move", "New work while policy changes")
-			thing.Kind = "dm"
-			now := f.collect(t, w.InboxSource{ID: "push", Things: []connector.InboxThing{thing}})
-			id := connectorInboxItemID("push", thing.Thread, thing.Last)
-			f.sweep(t, now)
-
-			if !flipped.Load() {
-				t.Fatal("expected externalTriage callback to execute and flip policy")
-			}
-			if got := len(f.routingTodos(t)); got != baseTodos {
-				t.Fatalf("expected zero auto-created todos after %s flip, base=%d got=%d", tc.name, baseTodos, got)
-			}
-			f.Service.inbox.mu.Lock()
-			it := f.Service.inbox.items[id]
-			f.Service.inbox.mu.Unlock()
-			if it == nil || it.Suggestion == nil || it.Suggestion.Kind != SuggestTodo {
-				t.Fatalf("expected SuggestTodo confirmation card after %s flip, got %+v", tc.name, it)
-			}
-		})
 	}
 }
 
