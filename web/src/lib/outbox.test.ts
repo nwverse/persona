@@ -51,6 +51,7 @@ import { getState } from "./store";
 import { toast } from "../ui/atoms";
 import { t } from "../i18n";
 import { skillContext, skillDraft, splitSkillDraft } from "./skill-mentions";
+import { dismissSignInRequired, preserveForSignInReload } from "./sign-in-preservation";
 
 function response(body: unknown, status = 200) {
   return { ok: status < 400, status, text: async () => JSON.stringify(body) };
@@ -1171,6 +1172,16 @@ describe("messages kept across a reload", () => {
     } finally {
       clock.mockRestore();
     }
+  });
+
+  it("counts a kept ChatView flight as unsent work before it enters the outbox store", () => {
+    store.clear();
+    delete outbox()["m/s"];
+    keepOutgoing("m/s", { id: "chat-flight", text: "Synthetic in-flight words", images: [], at: Date.now() });
+    expect(outbox()["m/s"]).toBeUndefined();
+    expect(preserveForSignInReload()).toBe(false);
+    forgetOutgoing("m/s", "chat-flight");
+    dismissSignInRequired();
   });
 
   it("reconciles via checkOutbox before resending: never re-posts when applied or pending, only re-posts on not_applied or missing", async () => {

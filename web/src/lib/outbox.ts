@@ -695,6 +695,19 @@ export function resetRestoredForTests() {
 
 // Before an edge-auth reload, make every live outbox entry's metadata durable and wait for its picture writes. Any
 // entry at all counts as unsent work: even a failed bubble with retry text must not be rushed into a document reload.
+function hasKeptOutgoingWork(): boolean {
+  if (keptImages.size > 0 || keptImageOnly.size > 0) return true;
+  if (typeof localStorage === "undefined") return false;
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      if (localStorage.key(i)?.startsWith(KEPT_PREFIX)) return true;
+    }
+  } catch {
+    return true; // unreadable durable state: do not risk a reload
+  }
+  return false;
+}
+
 registerSignInPreserver({
   flush() {
     for (const [key, entries] of Object.entries(getState().outbox)) {
@@ -702,7 +715,7 @@ registerSignInPreserver({
     }
   },
   hasWork() {
-    return Object.values(getState().outbox).some((entries) => entries.length > 0);
+    return Object.values(getState().outbox).some((entries) => entries.length > 0) || hasKeptOutgoingWork();
   },
   pending: flushPayloadImages,
 });
