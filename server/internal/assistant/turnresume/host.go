@@ -22,6 +22,7 @@ type Ledger interface {
 	ConversationTurnControls(context.Context, string, string) (int64, int64, string, error)
 	MarkTurnCheckpoint(context.Context, db.TurnExecution, int64, string, string, string) (bool, error)
 	ClaimTurnResume(context.Context, db.TurnResumeFence, string, time.Duration) (*db.TurnResumeClaim, error)
+	ReopenRefusedTurn(context.Context, db.TurnExecution) (bool, error)
 	TurnResumeDispatchCurrent(context.Context, db.TurnResumeFence, string) (bool, error)
 	TurnResumeCheckByToken(context.Context, string, string, string, string) (bool, error)
 	FinishTurnExecution(context.Context, string, string, string, string, string, string) (bool, error)

@@ -67,6 +67,8 @@ export interface LineProps {
   /** The chat's last exchange while the chat is still at work (SegmentView `busy`). */
   busy?: boolean;
   retryEmpty?: (user: UserMessage, signal: AbortSignal) => Promise<boolean>;
+  /** A restart notice below already explains the missing reply (EmptyResponse `explained`). */
+  emptyExplained?: boolean;
   /** Only the live line: the dock owns its foreground elapsed clock (#12380). Kept out of ChatContext so a turn
    *  starting or ending does not invalidate finished exchanges (#12446). */
   dockTurnClock?: boolean;
@@ -86,7 +88,7 @@ export const ChatLineView = memo(function ChatLineView(props: LineProps) {
   return props.bare ? body : <div className="contents" data-line={props.line.id}>{body}</div>;
 });
 
-function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, fix, turnErrorCode, limit, exhausted, trace, renderTraceInput, busy, retryEmpty, dockTurnClock, liveLabel, plan }: LineProps) {
+function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, fix, turnErrorCode, limit, exhausted, trace, renderTraceInput, busy, retryEmpty, emptyExplained, dockTurnClock, liveLabel, plan }: LineProps) {
   switch (line.kind) {
     case "supervision":
       return <SupervisionLine line={line} mid={mid} sid={sid} launcher={launcher} streaming={streaming} expandFold={expandFold} assistant={assistant} trace={trace} dockTurnClock={dockTurnClock} liveLabel={liveLabel} />;
@@ -108,7 +110,7 @@ function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, 
           expandFold={expandFold}
           busy={busy}
           beforeWords={line.seg.emptyResponse && !busy && !streaming?.trim() && line.seg.user && (
-            <Suspense fallback={null}><EmptyResponse user={line.seg.user} onRetry={retryEmpty} /></Suspense>
+            <Suspense fallback={null}><EmptyResponse user={line.seg.user} explained={emptyExplained} onRetry={retryEmpty} /></Suspense>
           )}
           dockTurnClock={dockTurnClock}
           liveLabel={line.live ? liveLabel : undefined}

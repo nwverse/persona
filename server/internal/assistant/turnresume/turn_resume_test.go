@@ -440,11 +440,28 @@ func (s *fakeTurnStore) MarkTurnCheckpoint(_ context.Context, t db.TurnExecution
 func (s *fakeTurnStore) ClaimTurnResume(_ context.Context, f db.TurnResumeFence, token string, _ time.Duration) (*db.TurnResumeClaim, error) {
 	s.claimCalls++
 	r := s.rows[f.ClientMsgID]
-	if r == nil || r.AutoResumeCount >= 1 {
+	if r == nil || r.ResumeSpent() {
 		return &db.TurnResumeClaim{Reason: db.TurnClaimBudget, Permanent: true}, nil
 	}
-	r.State, r.AutoResumeCount, r.ClaimToken = db.TurnResuming, r.AutoResumeCount+1, token
+	claimRow(r, token)
 	return &db.TurnResumeClaim{Turn: r}, nil
+}
+
+// claimRow is what the ledger's claim leaves in the row.
+func claimRow(r *db.TurnExecution, token string) {
+	r.Reason = ""
+	if r.AutoResumeCount >= 1 {
+		r.Reason = db.TurnResumeLastTry
+	}
+	r.State, r.AutoResumeCount, r.ClaimToken = db.TurnResuming, 1, token
+}
+func (s *fakeTurnStore) ReopenRefusedTurn(_ context.Context, t db.TurnExecution) (bool, error) {
+	r := s.rows[t.ClientMsgID]
+	if r.State != db.TurnResuming || r.ClaimToken != t.ClaimToken || r.Reason == db.TurnResumeLastTry {
+		return false, nil
+	}
+	r.State, r.Reason, r.ClaimToken, r.UpdatedAt = db.TurnRecoverable, db.TurnResumeRefused, "", time.Now()
+	return true, nil
 }
 func (s *fakeTurnStore) TurnResumeDispatchCurrent(_ context.Context, f db.TurnResumeFence, token string) (bool, error) {
 	r := s.rows[f.ClientMsgID]

@@ -182,7 +182,7 @@ func (l *rapidFenceLedger) ClaimTurnResume(ctx context.Context, f db.TurnResumeF
 	if r == nil {
 		return &db.TurnResumeClaim{Reason: db.TurnClaimNotReady}, nil
 	}
-	if r.State == db.TurnResuming || r.AutoResumeCount >= 1 {
+	if r.State == db.TurnResuming || r.ResumeSpent() {
 		return &db.TurnResumeClaim{Turn: r, Reason: db.TurnClaimBudget}, nil
 	}
 	if r.State == db.TurnCancelled || r.State == db.TurnDone || r.State == db.TurnNeedsManual {
@@ -197,9 +197,7 @@ func (l *rapidFenceLedger) ClaimTurnResume(ctx context.Context, f db.TurnResumeF
 	if r.State != db.TurnRecoverable {
 		return &db.TurnResumeClaim{Turn: r, Reason: db.TurnClaimNotReady}, nil
 	}
-	r.State = db.TurnResuming
-	r.AutoResumeCount++
-	r.ClaimToken = token
+	claimRow(r, token)
 	return &db.TurnResumeClaim{Turn: r}, nil
 }
 

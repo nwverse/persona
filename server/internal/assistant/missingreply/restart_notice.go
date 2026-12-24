@@ -158,7 +158,7 @@ func RestartNotice(h platform.Base, publish func(context.Context, string, assist
 			id = replyNoticeID(turn.Machine, turn.Session, "restart:"+turn.ClientMsgID)
 		}
 		settled, _, err := finishTurnNotice(ctx, store, publish, turn, reason, id, itemID,
-			assistantwire.FeedNoticeBody{Text: i18n.T(h.Lang(ctx), "injected.restart_interrupted")})
+			assistantwire.FeedNoticeBody{Text: i18n.T(h.Lang(ctx), "injected.restart_interrupted"), Cause: assistantwire.NoticeCauseRestart})
 		return settled, err
 	}
 }

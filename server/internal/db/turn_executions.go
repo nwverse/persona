@@ -75,7 +75,19 @@ const (
 	TurnClaimBudget       = "automatic resume budget exhausted"
 	TurnClaimNotReady     = "turn is not waiting for recovery"
 	TurnClaimNoCheckpoint = "verified transcript checkpoint missing"
+
+	// TurnResumeRefused marks a turn whose continuation the node refused before starting or
+	// sending anything. It is the only reason that allows another automatic attempt.
+	TurnResumeRefused = "the continuation was refused before delivery"
+	// TurnResumeLastTry marks the claim of that further attempt, which allows no other.
+	TurnResumeLastTry = "last attempt after a refusal before delivery"
 )
+
+// ResumeSpent reports whether the turn may not be continued automatically any more: one
+// continuation, sent again once only after it was refused before delivery.
+func (t TurnExecution) ResumeSpent() bool {
+	return t.AutoResumeCount >= 1 && t.Reason != TurnResumeRefused
+}
 
 func scanTurnExecution(row pgx.Row) (*TurnExecution, error) {
 	var t TurnExecution
@@ -350,7 +362,22 @@ func (d *DB) ConversationTurnControls(ctx context.Context, machine, session stri
 	return
 }
 
-// ClaimTurnResume atomically consumes the one automatic continuation budget.
+// ReopenRefusedTurn returns a claimed turn to recovery after the node refused its continuation
+// before delivery, for the one further attempt. Nothing changes when this was that attempt or
+// the claim is gone.
+func (d *DB) ReopenRefusedTurn(ctx context.Context, t TurnExecution) (bool, error) {
+	tag, err := d.pool.Exec(ctx, `UPDATE conversation_turn_executions
+	 SET state='recoverable',reason=$5,claim_token='',claim_expires_at=NULL,updated_at=now()
+	 WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3
+	   AND state='resuming' AND claim_token=$4 AND claim_token<>'' AND reason<>$6`,
+		t.Machine, t.Session, t.ClientMsgID, t.ClaimToken, TurnResumeRefused, TurnResumeLastTry)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// ClaimTurnResume atomically consumes one automatic continuation (TurnExecution.ResumeSpent).
 // The conversation root and turn row are locked for the check and update; no
 // transaction is held across the node RPC.
 func (d *DB) ClaimTurnResume(ctx context.Context, f TurnResumeFence, token string, ttl time.Duration) (*TurnResumeClaim, error) {
@@ -404,9 +431,9 @@ func (d *DB) ClaimTurnResume(ctx context.Context, f TurnResumeFence, token strin
 		if ownerGen != f.OwnerGeneration || row.OwnerGeneration != ownerGen {
 			return decline(TurnClaimNewInput, TurnCancelled)
 		}
-		if row.State == TurnResuming || row.State == TurnRecoverable && row.AutoResumeCount >= 1 {
-			// The one automatic attempt has already been consumed, including when
-			// its sender crashed before a conclusive dispatch receipt. Only
+		if row.State == TurnResuming || row.State == TurnRecoverable && row.ResumeSpent() {
+			// The automatic attempt has already been consumed, including when its
+			// sender crashed before a conclusive dispatch receipt. Only
 			// reconciliation may finish the winning claim.
 			return decline(TurnClaimBudget, "")
 		}
@@ -451,15 +478,19 @@ func (d *DB) ClaimTurnResume(ctx context.Context, f TurnResumeFence, token strin
 			return decline(TurnClaimApproval, "")
 		}
 		expires := time.Now().Add(ttl)
+		claimed := "" // the count stays at one: a refused continuation reached nobody
+		if row.AutoResumeCount >= 1 {
+			claimed = TurnResumeLastTry
+		}
 		_, err = tx.Exec(ctx, `UPDATE conversation_turn_executions
-		 SET state='resuming',auto_resume_count=auto_resume_count+1,attempt=attempt+1,
-		     claim_token=$4,claim_expires_at=$5,updated_at=now(),reason=''
+		 SET state='resuming',auto_resume_count=1,attempt=attempt+1,
+		     claim_token=$4,claim_expires_at=$5,updated_at=now(),reason=$6
 		 WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3`,
-			f.Machine, f.Session, f.ClientMsgID, token, expires)
+			f.Machine, f.Session, f.ClientMsgID, token, expires, claimed)
 		if err != nil {
 			return err
 		}
-		row.State, row.AutoResumeCount, row.Attempt = TurnResuming, row.AutoResumeCount+1, row.Attempt+1
+		row.State, row.Reason, row.AutoResumeCount, row.Attempt = TurnResuming, claimed, 1, row.Attempt+1
 		row.ClaimToken, row.ClaimExpiresAt = token, &expires
 		result = &TurnResumeClaim{Turn: row}
 		return nil

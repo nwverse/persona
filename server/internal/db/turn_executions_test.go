@@ -316,3 +316,35 @@ func TestInterruptedTurnsPagesUnfinishedRowsBeforeStart(t *testing.T) {
 		t.Fatalf("rows recorded after the start: %d err=%v", len(rows), err)
 	}
 }
+
+// A refusal before delivery allows one further claim; the count and the reason are the row's,
+// so any later manager reads the same budget.
+func TestReopenRefusedTurnAllowsOneMoreClaim(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	turn, fence := turnResumeTestRow(t, d, "owner-1")
+	for attempt, token := range []string{"token-1", "token-2"} {
+		claim, err := d.ClaimTurnResume(ctx, fence, token, time.Minute)
+		if err != nil || claim == nil || claim.Reason != TurnClaimOK || claim.Turn.AutoResumeCount != 1 || claim.Turn.Attempt != attempt+1 {
+			t.Fatalf("claim %d: %+v %v", attempt+1, claim, err)
+		}
+		stale := turn
+		stale.ClaimToken = "another-token"
+		if ok, err := d.ReopenRefusedTurn(ctx, stale); err != nil || ok {
+			t.Fatalf("a stale claim reopened the turn: %v %v", ok, err)
+		}
+		turn.ClaimToken = token
+		if ok, err := d.ReopenRefusedTurn(ctx, turn); err != nil || ok != (attempt == 0) {
+			t.Fatalf("reopen after attempt %d = %v %v", attempt+1, ok, err)
+		}
+	}
+	if claim, err := d.ClaimTurnResume(ctx, fence, "token-3", time.Minute); err != nil || claim.Reason != TurnClaimBudget {
+		t.Fatalf("third claim: %+v %v", claim, err)
+	}
+	if err := d.RecordTurnStop(ctx, turn.Machine, turn.Session); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := d.ReopenRefusedTurn(ctx, turn); err != nil || ok {
+		t.Fatalf("a stopped turn was reopened: %v %v", ok, err)
+	}
+}

@@ -6,16 +6,19 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/turnerr"
@@ -343,7 +346,11 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 	}
 	publicLastItemID := active.ItemID(boundary.LastItemID())
 	ref := fmt.Sprintf("%s#%d", publicLastItemID, boundary.LastSeq())
-	changed, err := ledger.MarkTurnCheckpoint(ctx, t, int64(boundary.LastSeq()), ref, db.TurnRecoverable, "")
+	kept := "" // only a refused first attempt matters to the claim below
+	if t.Reason == db.TurnResumeRefused {
+		kept = t.Reason
+	}
+	changed, err := ledger.MarkTurnCheckpoint(ctx, t, int64(boundary.LastSeq()), ref, db.TurnRecoverable, kept)
 	if err != nil || !changed {
 		return
 	}
@@ -400,13 +407,47 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 	}
 	callErr := c.host.Call(ctx, t.Machine, assistantwire.DeviceSessionSendOnce, params, nil)
 	if callErr != nil {
-		// An uncertain transport error may still have reached the node. The claim
-		// is never retried automatically; terminal reconciliation decides whether
-		// the continuation produced an answer.
 		c.host.Logf("turn resume %s: continuation send failed: %v", shortID(t.Session), callErr)
+		t.State, t.ClaimToken = db.TurnResuming, token
+		c.sendRefused(ctx, t, boundary.OwnerItemID(), callErr)
 		return
 	}
 	c.host.Logf("turn resume %s: sent one tooled continuation after %d verified tool calls", shortID(t.Session), boundary.ToolCalls()-len(boundary.DanglingCalls()))
+}
+
+// sendRefused decides what follows a failed send of the claimed continuation. Only an answer
+// that says nothing was delivered is acted on. A passing cause puts the turn back for one more
+// attempt, which a later sweep makes after judging the turn afresh; any other gets its notice.
+// Every other error may still have reached the node: the claim stays, and reconciliation
+// decides whether the continuation produced an answer.
+func (c *Component) sendRefused(ctx context.Context, t db.TurnExecution, ownerItemID string, sendErr error) {
+	var re *rpc.Error
+	if callerror.Delivered(sendErr) != "none" || !errors.As(sendErr, &re) {
+		return
+	}
+	var data struct {
+		Retryable bool                     `json:"retryable"`
+		Reason    assistantwire.BusyReason `json:"reason"`
+	}
+	_ = json.Unmarshal(re.Data, &data)
+	busy := re.Code == assistantwire.CodeConversationBusy
+	if busy && data.Reason == assistantwire.BusyReasonBackgroundTasks {
+		return // the hub may keep this message and send it when the tasks end
+	}
+	// The node says when a refusal can pass by itself, and a busy conversation frees up. A
+	// sign-in, usage limit or model problem does neither.
+	if busy || data.Retryable {
+		reopened, err := c.ledger().ReopenRefusedTurn(ctx, t)
+		if err != nil {
+			c.host.Logf("turn resume %s: could not keep the refused continuation for another attempt: %v", shortID(t.Session), err)
+			return
+		}
+		if reopened {
+			c.host.Logf("turn resume %s: %s; one more attempt follows", shortID(t.Session), db.TurnResumeRefused)
+			return
+		}
+	}
+	c.manual(ctx, t, db.TurnResumeRefused, ownerItemID)
 }
 
 // lastActivity is when the turn last did anything. The admission of its input is itself an
@@ -525,7 +566,7 @@ func (c *Component) SettleLedger(ctx context.Context, machine string, sess proto
 
 func (c *Component) resumeBlocker(ctx context.Context, t db.TurnExecution, conv *db.LogicalConversation, items []proto.Item, b transcript.TurnResumeBoundary) string {
 	switch {
-	case t.AutoResumeCount >= 1 || b.ContinuationSeen():
+	case t.ResumeSpent() || b.ContinuationSeen():
 		return db.TurnClaimBudget
 	case len(t.ConfigFingerprint) == 32 && string(t.ConfigFingerprint) != string(turnConfigFingerprint(conv)):
 		return "execution configuration changed since the interrupted turn"
