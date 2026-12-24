@@ -156,6 +156,8 @@ func decisionResolvedNote(l i18n.Lang, loc *time.Location, a *acceptAsk) string 
 	}
 	whoKey := "decision_resolved_by_owner"
 	switch {
+	case !a.WithdrawnAt.IsZero():
+		whoKey = "decision_resolved_withdrawn"
 	case a.ByDefault:
 		whoKey = "decision_resolved_by_default"
 	case a.Superseded, a.BySupervisor:
@@ -257,12 +259,20 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	delivery := currentDelivery(t)
 	story := a.Story
 	if story == nil {
-		story = s.decisionStoryNoticeFor(ctx, t, &a)
+		story = s.decisionStoryNoticeChecked(ctx, t, &a)
+	} else if !story.PolicyKnown {
+		// Upgrade an older persisted snapshot once without mutating the shared ask copy.
+		story = ownCopy(story)
+		policyAsk := a
+		policyAsk.Story = story
+		story.PolicyBlocked = s.askPolicyBlocked(ctx, t, &policyAsk)
+		story.PolicyKnown = true
 	}
-	policyAsk := a
-	policyAsk.Story = story
-	policyBlocked := s.askPolicyBlocked(ctx, t, &policyAsk)
-	if policyBlocked {
+	policyKnown, policyBlocked := false, false
+	if story != nil {
+		policyKnown, policyBlocked = story.PolicyKnown, story.PolicyBlocked
+	}
+	if story != nil && story.PolicyBlocked {
 		story = nil
 	}
 	c := botcard.NewCard(title, color, clipWordSafe(oneLine(verdictText(l, &a, delivery)), decisionSummaryMaxRunes)).
@@ -330,6 +340,11 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	}
 	var visualCue string
 	visual := a.VisualEvidence
+	if visual.HasAny() && !policyKnown {
+		policyAsk := a
+		policyAsk.Story = story
+		policyBlocked = s.askPolicyBlocked(ctx, t, &policyAsk)
+	}
 	if visual.HasAny() && policyBlocked {
 		visual = nil
 	}
@@ -616,6 +631,9 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 	if in.Outcome == outcomeDecide && a.Recommend != "" {
 		a.Deadline, a.Reversible = in.Deadline, in.Reversible
 	}
+	if ag := lastAgent(t); ag.SessionID != "" {
+		a.MachineID, a.SessionID = ag.MachineID, ag.SessionID
+	}
 	if in.Outcome == outcomeDecide {
 		if in.Check == "" && in.Reviewer != "" {
 			a.ResumeTerminal = s.todos.takeResumeTerminal(t.ID, in.Reviewer, a.AskedAt)
@@ -644,16 +662,13 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 		if a.ForBriefing {
 			a.RaisedBy = in.RaisedBy
 		}
-		a.Story = s.decisionStoryNoticeFor(ctx, t, &a)
+		a.Story = s.decisionStoryNoticeChecked(ctx, t, &a)
 	}
 	if a.Reason == "" && in.Outcome == outcomeDone {
 		a.Reason = i18n.T(l, "assistant-reports.verdict_done_default")
 	}
 	if in.Verified && in.Outcome != outcomeDecide {
 		a.AcceptedAt, a.BySupervisor = a.AskedAt, true
-	}
-	if ag := lastAgent(t); ag.SessionID != "" {
-		a.MachineID, a.SessionID = ag.MachineID, ag.SessionID
 	}
 	return s.postAsk(ctx, t, a)
 }

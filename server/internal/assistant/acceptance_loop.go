@@ -213,24 +213,25 @@ func (s *Service) retryAcceptance(now time.Time) {
 			b.mu.Unlock()
 			s.prepareDecisionTodoImages(t, &cp)
 			visualUpdated := s.prepareVisualEvidence(ctx, t, &cp)
-			if decideAsk(&cp) && visualUpdated {
-				cp.Story = s.decisionStoryNoticeFor(ctx, t, &cp)
+			storyUpdated := decideAsk(&cp)
+			if storyUpdated {
+				cp.Story = s.decisionStoryNoticeChecked(ctx, t, &cp)
 			}
 			mid, err := s.chat().Post(ctx, larkhost.Target{}, "", s.acceptCard(ctx, t, cp, false), askSummary(s.botLang(ctx), &cp), acceptCardKey(id, cp.AskedAt))
 			if err != nil {
-				if visualUpdated {
-					// Persist newly uploaded img_keys even when card post fails transiently so the
-					// next retry tick reuses them instead of re-uploading to Feishu.
-					b.mu.Lock()
-					if cur := b.asks[id]; cur != nil && cur.AskedAt.Equal(cp.AskedAt) {
+				// Persist newly uploaded img_keys and the refreshed story even when the card post
+				// fails transiently, so the next retry uses the same evidence and current context.
+				b.mu.Lock()
+				if cur := b.asks[id]; cur != nil && cur.AskedAt.Equal(cp.AskedAt) {
+					if visualUpdated {
 						cur.VisualEvidence = cp.VisualEvidence.Clone()
-						if decideAsk(&cp) {
-							cur.Story = ownCopy(cp.Story)
-						}
-						s.saveAcceptLocked(ctx)
 					}
-					b.mu.Unlock()
+					if storyUpdated {
+						cur.Story = ownCopy(cp.Story)
+					}
+					s.saveAcceptLocked(ctx)
 				}
+				b.mu.Unlock()
 				s.logf("task %s: acceptance: %v (tried again on the next tick)", id, err)
 				continue
 			}
@@ -239,9 +240,9 @@ func (s *Service) retryAcceptance(now time.Time) {
 			if a := b.asks[id]; a != nil && a.AskedAt.Equal(cp.AskedAt) {
 				if visualUpdated {
 					a.VisualEvidence = cp.VisualEvidence.Clone()
-					if decideAsk(&cp) {
-						a.Story = ownCopy(cp.Story)
-					}
+				}
+				if storyUpdated {
+					a.Story = ownCopy(cp.Story)
 				}
 				a.MessageID, a.Messages = mid, append(a.Messages, mid)
 				if cp.AcceptedAt.IsZero() && !a.AcceptedAt.IsZero() {

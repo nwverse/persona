@@ -105,6 +105,7 @@
   "decision_resolved_by_default": "已按默认规则处理",
   "decision_resolved_by_supervisor": "由督办者决定",
   "decision_resolved_by_agent": "已在 Agent 对话中回答",
+  "decision_resolved_withdrawn": "发起人已撤回",
   "goal_now_failed": "卡住了，没开起来",
   "goal_now_cut": "卡住了，连续 {n} 次被打断",
   "goal_open": "去看看",

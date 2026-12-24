@@ -483,7 +483,7 @@ func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bo
 		}
 	}
 
-	var visualText string
+	var visualText, storyText string
 	var parts []string
 	if title := strings.TrimSpace(t.Title); title != "" {
 		parts = append(parts, title)
@@ -502,7 +502,7 @@ func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bo
 			parts = append(parts, c)
 		}
 		if a.Story != nil {
-			parts = append(parts, a.Story.Goal, a.Story.WhyNow, a.Story.Impact)
+			storyText = strings.Join([]string{a.Story.Goal, a.Story.WhyNow, a.Story.Impact}, "\n")
 		}
 		for _, o := range a.Options {
 			parts = append(parts, o.Label, o.LeadsTo)
@@ -522,10 +522,12 @@ func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bo
 		sessionID = t.Supervision.Supervisor
 	}
 	checkExit := func(sid, space string) bool {
-		// Inspect visual evidence text directly first so long task notes cannot clip it past infoTagTurnText.
-		if visualText != "" {
-			if pol := s.exitPolicy(ctx, visualText, sid, space); pol.Redact || pol.ConfirmOutbound {
-				return true
+		// Inspect story and visual evidence directly so long task notes cannot clip either past infoTagTurnText.
+		for _, text := range []string{storyText, visualText} {
+			if text != "" {
+				if pol := s.exitPolicy(ctx, text, sid, space); pol.Redact || pol.ConfirmOutbound {
+					return true
+				}
 			}
 		}
 		if pol := s.exitPolicy(ctx, combinedText, sid, space); pol.Redact || pol.ConfirmOutbound {

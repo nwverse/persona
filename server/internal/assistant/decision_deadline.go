@@ -202,13 +202,22 @@ func (s *Service) remindOverdue(ctx context.Context, id string, asked time.Time)
 	}
 	s.prepareDecisionTodoImages(t, a)
 	visualUpdated := s.prepareVisualEvidence(ctx, t, a)
+	storyUpdated := decideAsk(a)
+	if storyUpdated {
+		a.Story = s.decisionStoryNoticeChecked(ctx, t, a)
+	}
 	mid, err := s.chat().Post(ctx, larkhost.Target{}, "", s.acceptCard(ctx, t, *a, true), askSummary(s.botLang(ctx), a), "")
 	if err != nil {
-		if visualUpdated {
+		if visualUpdated || storyUpdated {
 			b := &s.accept
 			b.mu.Lock()
 			if cur := b.asks[id]; cur != nil && cur.AskedAt.Equal(a.AskedAt) {
-				cur.VisualEvidence = a.VisualEvidence.Clone()
+				if visualUpdated {
+					cur.VisualEvidence = a.VisualEvidence.Clone()
+				}
+				if storyUpdated {
+					cur.Story = ownCopy(a.Story)
+				}
 				s.saveAcceptLocked(ctx)
 			}
 			b.mu.Unlock()
@@ -221,6 +230,9 @@ func (s *Service) remindOverdue(ctx context.Context, id string, asked time.Time)
 	if cur := b.asks[id]; cur != nil && cur.AskedAt.Equal(a.AskedAt) {
 		if visualUpdated {
 			cur.VisualEvidence = a.VisualEvidence.Clone()
+		}
+		if storyUpdated {
+			cur.Story = ownCopy(a.Story)
 		}
 		cur.Messages = append(cur.Messages, mid)
 		s.saveAcceptLocked(ctx)

@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/todo/journey"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
@@ -548,8 +549,11 @@ func TestDecisionStoryNoticeSurvivesRetry(t *testing.T) {
 	s.accept.mu.Unlock()
 	s.retryAcceptance(a.AskedAt.Add(10 * time.Minute))
 	restored := askOf(s, todo.ID)
-	if restored == nil || restored.Story == nil || *restored.Story != wantStory || restored.MessageID != "om_decision_retry" {
-		t.Fatalf("restored decision = %+v, want unchanged story and one delivered retry", restored)
+	if restored == nil || restored.Story == nil || restored.MessageID != "om_decision_retry" ||
+		restored.Story.SourceRevision != wantStory.SourceRevision || restored.Story.Goal != wantStory.Goal ||
+		restored.Story.WhyNow != wantStory.WhyNow || restored.Story.Impact != wantStory.Impact ||
+		!restored.Story.DecisionAskedAt.Equal(wantStory.DecisionAskedAt) {
+		t.Fatalf("restored decision = %+v, want the same story semantics and one delivered retry", restored)
 	}
 	s.retryAcceptance(a.AskedAt.Add(20 * time.Minute))
 	if len(attempts) != 2 || attempts[0].uuid != attempts[1].uuid {
@@ -604,6 +608,105 @@ func TestTaskStoryNoticeLegacyFallback(t *testing.T) {
 	decision := s.decisionStoryNoticeFor(context.Background(), legacy, &ask)
 	if decision == nil || decision.Impact != "Legacy impact" || decision.SourceRevision != "12" || !decision.DecisionAskedAt.Equal(at) {
 		t.Fatalf("legacy decision fallback = %+v", decision)
+	}
+}
+
+func TestDecisionResolvedNoteDoesNotCreditWithdrawalToOwner(t *testing.T) {
+	at := time.Unix(1_700_000_275, 0).UTC()
+	note := decisionResolvedNote(i18n.En, time.UTC, &acceptAsk{Conclusion: true, Outcome: outcomeDecide, AcceptedAt: at, WithdrawnAt: at})
+	if !strings.Contains(note, "Withdrawn by the requester") || strings.Contains(note, "Decided by you") {
+		t.Fatalf("withdrawn decision note = %q", note)
+	}
+}
+
+func TestDecisionStoryPreparedRoundMatchesPersistedProjectionWithoutDatabase(t *testing.T) {
+	needsLarkLayer(t)
+	s, f, todo, _, _ := conclusionService(t, false)
+	waitsForReview(t, s, f, todo.ID, "The owner needs to choose.")
+	ctx := context.Background()
+	at := time.Now().UTC()
+	s.todos.mu.Lock()
+	cur := s.todos.todos[todo.ID]
+	cur.Brief = &TaskBrief{briefRecord: briefRecord{Goal: "Keep the rollout safe", Reason: "The release window is open"}}
+	cur.StateRevision = 42
+	cur.Supervision.State = reviewNeedsUser
+	s.todos.todos[todo.ID] = cur
+	s.todos.mu.Unlock()
+	ask := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: at, Headline: "Hold the release?",
+		EvidenceDetail: "Full evidence detail", Recommend: "Hold", CostOfWaiting: "One window",
+		CostOfWaitingFull: "One full release window", Deadline: at.Add(time.Hour), Reversible: true,
+		Options: []DecisionOption{{Label: "Hold", LeadsTo: "Wait"}, {Label: "Ship", LeadsTo: "Release"}}}
+	prepared := s.decisionStoryNoticeFor(ctx, *cur, &ask)
+	if prepared == nil || prepared.SourceRevision == "" {
+		t.Fatalf("prepared story = %+v", prepared)
+	}
+	s.accept.mu.Lock()
+	s.accept.asks = map[string]*acceptAsk{todo.ID: &ask}
+	s.accept.loaded = true
+	s.accept.mu.Unlock()
+	projected, ok := s.todoAsksInZone(ctx, s.location(ctx), map[string]bool{todo.ID: true})[todo.ID]
+	if !ok {
+		current, _ := s.todoNow(todo.ID)
+		t.Fatalf("persisted decision missing from owner projection: decide=%t open=%t stale=%t waits=%t state=%+v ask=%+v",
+			decideAsk(&ask), decisionOpen(&ask, current), acceptAskStale(&ask, current),
+			acceptRoundWaits(&ask, current, false, s.settings(ctx).OrchestrationPolicy), current.Supervision, ask)
+	}
+	shared, err := taskWorkspaceOf(s).TodoStory(ctx, todo.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shared == nil || shared.SourceRevision != prepared.SourceRevision {
+		t.Fatalf("prepared/persisted revisions diverged: prepared=%+v persisted=%+v", prepared, shared)
+	}
+	gotPending, _ := json.Marshal(shared.PendingDecision.Ask)
+	wantPending, _ := json.Marshal(journey.PendingDecision(projected).Ask)
+	if string(gotPending) != string(wantPending) {
+		t.Fatalf("route pending decision diverged from owner projection: got=%s want=%s", gotPending, wantPending)
+	}
+	if shared.PendingDecision == nil || shared.PendingDecision.Ask.Detail != ask.EvidenceDetail ||
+		shared.PendingDecision.Ask.CostOfWaiting != ask.CostOfWaitingFull || shared.PendingDecision.Ask.Default != defaultTaken ||
+		len(shared.PendingDecision.Ask.Responses) == 0 || shared.PendingDecision.Ask.Risk == "" {
+		t.Fatalf("persisted route lost full ask projection: %+v", shared.PendingDecision)
+	}
+}
+
+func TestDecisionStoryPrivacyChecksTextBeyondLongNotes(t *testing.T) {
+	needsLarkLayer(t)
+	s, f, todo, _, _ := conclusionService(t, false)
+	s.noInfoTag = false
+	f.mu.Lock()
+	f.infoTag = `{"categories":[]}`
+	f.mu.Unlock()
+	cur := todoNow(s, todo.ID)
+	cur.Notes = strings.Repeat("Ordinary project notes. ", 100)
+	const goal = "Story goal after the combined-text clipping boundary"
+	ask := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: time.Now().UTC(),
+		Story: &taskStoryNotice{Goal: goal, WhyNow: "Story why", Impact: "Story impact"}}
+	_ = s.askPolicyBlocked(context.Background(), cur, &ask)
+	f.mu.Lock()
+	calls := append([]modelCall(nil), f.infoTagAsked...)
+	f.mu.Unlock()
+	for _, call := range calls {
+		if strings.Contains(call.User, goal) {
+			return
+		}
+	}
+	t.Fatalf("story goal was not independently presented to the content policy model after %d notes bytes: %+v", len(cur.Notes), calls)
+}
+
+func TestDecisionStoryRedrawReusesPolicySnapshot(t *testing.T) {
+	needsLarkLayer(t)
+	s, f, todo, _, _ := conclusionService(t, false)
+	s.noInfoTag = false
+	ask := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: time.Now().UTC(), Headline: "Proceed?",
+		Story: &taskStoryNotice{Goal: "Safe goal", PolicyKnown: true}}
+	for i := 0; i < 2; i++ {
+		if js := s.decisionConclusionCard(context.Background(), todo, ask).JSON(); !strings.Contains(js, "Safe goal") {
+			t.Fatalf("redraw %d lost safe story: %s", i, js)
+		}
+	}
+	if got := f.infoTagCalls(); got != 0 {
+		t.Fatalf("unchanged policy-checked story invoked tagging model %d times", got)
 	}
 }
 

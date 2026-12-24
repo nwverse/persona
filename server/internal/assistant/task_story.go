@@ -23,6 +23,11 @@ type taskStoryNotice struct {
 	SourceRevision  string    `json:"source_revision,omitempty"`
 	DecisionAskedAt time.Time `json:"decision_asked_at,omitzero"`
 	Scene           string    `json:"scene"`
+	// PolicyKnown/PolicyBlocked snapshot the outbound check for this immutable story text. Reusing
+	// it while redrawing the same round keeps card edits off the tagging model; retries and reminders
+	// refresh both the story and this decision before another outbound send.
+	PolicyKnown   bool `json:"policy_known,omitempty"`
+	PolicyBlocked bool `json:"policy_blocked,omitempty"`
 }
 
 // taskStoryNoticeFromShared is the only shared-to-notification mapping. Goal/title fallback and
@@ -64,7 +69,12 @@ func (s *Service) taskStoryNoticeFor(ctx context.Context, t Todo) *taskStoryNoti
 // decisionStoryNoticeFor injects the just-prepared round into the route builder before its durable
 // in-flight claim becomes readable. Once saved, the Web route reads that same round from the ledger.
 func (s *Service) decisionStoryNoticeFor(ctx context.Context, t Todo, a *acceptAsk) *taskStoryNotice {
-	current := journey.PendingDecision(a)
+	round := awaitingAccept{todo: t.ID, title: t.Title, machine: a.MachineID, session: a.SessionID,
+		since: a.AskedAt, ask: *a, delivery: currentDelivery(t)}
+	if r := triageLatestReview(t.Supervision); t.Supervision.state(t) == reviewUserCheck && r != nil && r.Verdict == reviewAccepted {
+		round.review = r
+	}
+	current := journey.PendingDecision(s.projectTodoAsk(ctx, s.location(ctx), round))
 	if shared, err := taskWorkspaceOf(s).TodoStory(ctx, t.ID, current); err == nil {
 		if notice := taskStoryNoticeFromShared(shared); notice != nil {
 			// A resolved/closed legacy round is not pending in the shared projection. Preserve its
@@ -77,6 +87,20 @@ func (s *Service) decisionStoryNoticeFor(ctx context.Context, t Todo, a *acceptA
 		}
 	}
 	return decisionStoryNoticeOf(s.withBrief(t), a)
+}
+
+// decisionStoryNoticeChecked builds and privacy-checks one story snapshot before an outbound send.
+// decisionConclusionCard may therefore redraw an unchanged round without invoking the tagging model.
+func (s *Service) decisionStoryNoticeChecked(ctx context.Context, t Todo, a *acceptAsk) *taskStoryNotice {
+	story := s.decisionStoryNoticeFor(ctx, t, a)
+	if story == nil {
+		return nil
+	}
+	policyAsk := *a
+	policyAsk.Story = story
+	story.PolicyBlocked = s.askPolicyBlocked(ctx, t, &policyAsk)
+	story.PolicyKnown = true
+	return story
 }
 
 // taskStoryNoticeOf is the legacy fallback from an owner-facing Todo and its brief.

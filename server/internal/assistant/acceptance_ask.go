@@ -169,7 +169,7 @@ func (s *Service) postAsk(ctx context.Context, t Todo, a acceptAsk) bool {
 		s.prepareDecisionTodoImages(t, &a)
 		visualUpdated := s.prepareVisualEvidence(ctx, t, &a)
 		if decideAsk(&a) && visualUpdated {
-			a.Story = s.decisionStoryNoticeFor(ctx, t, &a)
+			a.Story = s.decisionStoryNoticeChecked(ctx, t, &a)
 		}
 		mid, err := s.chat().Post(ctx, larkhost.Target{}, "", s.acceptCard(ctx, t, a, false), askSummary(s.botLang(ctx), &a), acceptCardKey(t.ID, a.AskedAt))
 		if err != nil {
