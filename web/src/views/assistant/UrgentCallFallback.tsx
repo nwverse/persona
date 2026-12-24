@@ -4,7 +4,6 @@
 import { useEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { api, ApiError, errorText } from "../../lib/api";
-import { uuid } from "../../lib/format";
 import { Icon } from "../../ui/icons";
 import { isConfirmedUndeliveredError } from "../inbox/outbound-senders";
 import type { IncomingCallView } from "./IncomingCall";
@@ -17,8 +16,6 @@ export function UrgentCallFallback({ call, onDone }: { call: IncomingCallView; o
   });
   const [sending, setSending] = useState(false);
   const [failure, setFailure] = useState("");
-  // the reply being tried: sent again unchanged, it keeps its id, so the hub adds it to the conversation once
-  const attempt = useRef({ text: "", id: "" });
   const startedAt = useRef(Date.now());
 
   useEffect(() => {
@@ -45,21 +42,18 @@ export function UrgentCallFallback({ call, onDone }: { call: IncomingCallView; o
     if (!text || sending) return;
     setSending(true);
     setFailure("");
-    if (attempt.current.text !== text) attempt.current = { text, id: uuid() };
     try {
       if (call.machine_id && call.conversation_id) {
         await api(`/machines/${encodeURIComponent(call.machine_id)}/sessions/${encodeURIComponent(call.conversation_id)}/send`, {
           method: "POST",
-          json: { text, client_msg_id: attempt.current.id },
+          json: { text },
         });
       }
       setLines((prev) => [...prev, { who: "owner", text }]);
       setReply((now) => (now.trim() === text ? "" : now));
-      attempt.current = { text: "", id: "" };
     } catch (e) {
       // The draft stays in the field. A reply that may have arrived (no answer in time) is not called unsent.
       const unsent = isConfirmedUndeliveredError(e) && !(e instanceof ApiError && e.status === 408);
-      if (unsent) attempt.current = { text: "", id: "" };
       setFailure(unsent
         ? t("assistant-urgentcall.fallback_send_failed", { error: errorText(e) })
         : t("assistant-urgentcall.fallback_send_unconfirmed"));
