@@ -1,17 +1,14 @@
 // Package dayaudio contains the retention-window parsing and privacy-safe outcome metadata of day-audio uploads.
 // It never sees audio bytes or transcript text.
-//
-//persona:layer library
 package dayaudio
 
 import (
+	"encoding/json"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/apierr"
 )
 
 const defaultTTL = 36 * time.Hour
@@ -67,7 +64,8 @@ func (o *Outcome) Logf(logf func(string, ...any)) {
 // WriteJSON writes the unchanged held spans plus the authoritative staging deadline.
 func (o *Outcome) WriteJSON(w http.ResponseWriter, held [][2]float64) {
 	o.heldSpans = len(held)
-	apierr.WriteJSON(w, map[string]any{
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(map[string]any{
 		"held":        held,
 		"audio_until": o.until.UTC().Format(time.RFC3339Nano),
 	})
@@ -81,7 +79,23 @@ type statusWriter struct {
 func (w *statusWriter) NoteError(status int, body map[string]any) {
 	w.outcome.status = status
 	w.outcome.code, _ = body["code"].(string)
-	apierr.NoteError(w.ResponseWriter, status, body)
+	noteError(w.ResponseWriter, status, body)
 }
 
 func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// noteError preserves the hub's own error noting through nested response writers without importing a server-internal
+// package into this standalone extension module.
+func noteError(w http.ResponseWriter, status int, body map[string]any) {
+	for range 16 {
+		if n, ok := w.(interface{ NoteError(int, map[string]any) }); ok {
+			n.NoteError(status, body)
+			return
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return
+		}
+		w = u.Unwrap()
+	}
+}

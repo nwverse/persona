@@ -5,7 +5,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/modules/recordingdayaudio"
+	"github.com/nwverse/persona/server/extensions/recording/dayaudio"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
