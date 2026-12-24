@@ -603,6 +603,7 @@ func (n *Node) agyHeldCall(ctx context.Context, method, id, pane string, a host.
 		}
 	}
 	if pane != "" && (method == "session.send" || method == "session.interrupt") {
+		msg.EchoSession = id
 		if res, err, handled := n.workAgentCalls(ctx, method, pane, a, params, msg); handled {
 			return res, err
 		}

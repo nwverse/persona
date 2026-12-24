@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -29,6 +30,13 @@ func TestReviewLeftWaitingByASideConversationGoesToTheMainConversation(t *testin
 	if got := supervisor(); got != "side1" {
 		t.Fatalf("handed to %q after 10 minutes: the side conversation still has time to review", got)
 	}
+	setSettings(t, s, func(v *Settings) { v.PinnedConversations = []assistantwire.ConversationPin{{ConversationID: "side1", MachineID: "server"}} })
+	listSide(f, proto.StatusIdle)
+	s.superviseWatch(ctx, time.Now().Add(time.Hour))
+	if got := supervisor(); got != "side1" {
+		t.Fatalf("handed pinned side conversation to %q", got)
+	}
+	setSettings(t, s, func(v *Settings) { v.PinnedConversations = nil })
 	listSide(f, proto.StatusWorking)
 	s.superviseWatch(ctx, time.Now().Add(time.Hour))
 	if got := supervisor(); got != "side1" {

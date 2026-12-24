@@ -149,17 +149,7 @@ var kiroBridgeCommand = func(ctx context.Context, rh *RuntimeHost, kiroBin, inst
 }
 
 func kiroBridgeArgs(dir, socket, kiroBin, instance string) []string {
-	args := []string{filepath.Join(dir, "kiro", "companion.mjs"),
-		"--socket", socket, "--kiro-bin", kiroBin, "--parent-stdin"}
-	if instance != "" {
-		args = append(args, "--instance", instance)
-	}
-	// The companion attaches `<this program> mcp` to its chats for Persona's tools, and is told which program that is:
-	// a Persona Link install calls it persona-node, which a lookup for personad does not find (#14582, #35857).
-	if bin := ownProgram(); bin != "" {
-		args = append(args, "--personad-bin", bin)
-	}
-	return args
+	return light.KiroBridgeArgs(dir, socket, kiroBin, instance, ownProgram())
 }
 
 func isKiroRuntimeHello(hello runtimeHello) bool { return hello.Runtime == kiroRuntimeID }
