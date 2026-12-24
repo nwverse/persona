@@ -8,6 +8,13 @@ import { finishSignInPreservation, signInPreservationState, subscribeSignInPrese
 
 let shown = false;
 
+function recover() {
+  void (async () => {
+    await finishSignInPreservation();
+    reloadForSignIn(Date.now(), undefined, undefined, true);
+  })();
+}
+
 export function watchEdgeAuthPreservation(): () => void {
   const update = () => {
     const state = signInPreservationState();
@@ -21,12 +28,7 @@ export function watchEdgeAuthPreservation(): () => void {
     toast(t("app.edge_auth_required"), "info", {
       label: t("app.edge_auth_sign_in"),
       sticky: true,
-      run: () => {
-        void (async () => {
-          await finishSignInPreservation();
-          reloadForSignIn(Date.now(), undefined, undefined, true);
-        })();
-      },
+      run: recover,
     });
   };
   update();
