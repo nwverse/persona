@@ -222,9 +222,10 @@ func IsLateNativeAbortAfterTurnEnd(items []proto.Item) bool {
 // ProvenStoppedRow reports whether c carries positive node/runtime evidence that the session is
 // stopped, history-only, or archived and not running, waiting, or stopped for a recoverable cause.
 // An archived row may report unknown after its terminal is gone; the archive mark supplies the missing
-// stopped evidence only when no active or recoverable-work signal remains. Bare offline, unarchived
-// unknown, working, blocked, pane-attached, compacting, queued, or background-active rows return false.
-// Callers still verify that its last transcript turn closed cleanly where automatic settlement needs it.
+// stopped evidence only when no active or recoverable-work signal remains.
+// In the next sentence, "unknown" means an unarchived row.
+// Bare offline, unknown, working, blocked, pane-attached, compacting, queued, or background-active
+// rows return false. Callers still verify that its last transcript turn closed cleanly.
 func ProvenStoppedRow(c proto.Session) bool {
 	archivedUnknown := c.Archived && c.Status == proto.StatusUnknown
 	archivedWork := archivedUnknown && (todoruntime.SessionActive(c) || logicalrow.HasPendingInput(&c) ||
@@ -630,8 +631,8 @@ func AllStoppedBackground(c proto.Session, now time.Time) (latest time.Time, wai
 }
 
 // AgentSettled checks the turn and any remaining background work. Only a
-// verified wait can waive the background check independently of a report. An
-// archived unknown row with no active or recoverable-work evidence is settled
+// verified wait can waive the background check independently of a report.
+// An archived unknown row with no active or recoverable-work evidence is settled
 // too: its missing runtime status must not hold the task forever.
 func AgentSettled(c proto.Session, reportedDone bool, reportAt time.Time, waiting bool) bool {
 	archivedUnknown := c.Archived && c.Status == proto.StatusUnknown && ProvenStoppedRow(c)
