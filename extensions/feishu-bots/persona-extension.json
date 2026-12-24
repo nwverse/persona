@@ -66,6 +66,7 @@
             "app_id": {"type": "string", "maxLength": 80},
             "enable_group_all_msg": {"type": "boolean"},
             "enable_meeting": {"type": "boolean"},
+            "enable_calendar": {"type": "boolean"},
             "meeting_auto_join": {"type": "boolean"},
             "meeting_accept_invites": {"type": "boolean"},
             "meeting_title_keywords": {
