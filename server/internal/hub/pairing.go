@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -380,7 +381,7 @@ func (h *Hub) notifyPairing(name, credential string) {
 		return
 	}
 	h.push.sendLocalized(func(l i18n.Lang) map[string]any {
-		return devicePairedPayload(l, name, credential)
+		return pushburst.DevicePairedPayload(l, name, credential)
 	}, "", nil)
 }
 
