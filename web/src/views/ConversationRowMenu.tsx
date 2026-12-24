@@ -1,5 +1,6 @@
 // Loaded when a sidebar conversation menu opens; the first screen does not carry its delete and arrange controls (#12017).
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { placementMenuItem } from "../lib/ui-placement-menu";
 import { canStartFreshSession, COMPACT_FEATURE, NEW_MAIN_FEATURE } from "../lib/compaction";
 import { canConvertDirectionToPin, canPinConversation, endDirectionAndPin, setConversationPinned } from "../lib/assistant-conversation-pin-actions";
 import { conversationPinsOrthogonal, isConversationPinned } from "../lib/assistant-conversation-pins";
@@ -728,22 +729,38 @@ function ConversationRowMenuBody({
     [priorMainSessions, s.manager],
   );
   const projectedItems = applySidebarConversationMenuPlacements(baseItems, menuPlacements);
+  const pinnedKeys = new Set(
+    projectedItems
+      .filter((item) => {
+        const id = placementIDForConversationMenuKey(item.key);
+        return Boolean(id && menuPlacements.pinned.includes(id));
+      })
+      .map((item) => item.key),
+  );
+  const menuFormFactor = menuPlacements.formFactor ?? "regular";
+  const countedItems = projectedItems.map((item) => {
+    const id = placementIDForConversationMenuKey(item.key);
+    if (id) {
+      const surface = (mainContextMenuOn || sideChat) && !pinnedKeys.has(item.key) ? "overflow" : "direct";
+      return placementMenuItem(menuFormFactor, "core/navigation.sidebar-conversation-menu", id, surface, item);
+    }
+    if (item.key === CONVERSATION_NEW_SEGMENT || item.key === "new-segment") {
+      return placementMenuItem(menuFormFactor, "core/conversation.header", CONVERSATION_NEW_SEGMENT, "overflow", item);
+    }
+    if (item.key === "conversation-project") {
+      return placementMenuItem(menuFormFactor, "core/conversation.header-overflow", "core/conversation.project", "overflow", item);
+    }
+    return item;
+  });
   const groupedItems = mainContextMenuOn || sideChat
     ? groupMainSidebarMenu(
-        projectedItems,
-        new Set(
-          projectedItems
-            .filter((item) => {
-              const id = placementIDForConversationMenuKey(item.key);
-              return Boolean(id && menuPlacements.pinned.includes(id));
-            })
-            .map((item) => item.key),
-        ),
+        countedItems,
+        pinnedKeys,
         mainContextMenuOn ? priorMainItems : [],
         mainContextMenuOn && priorMainsLoading,
         mainContextMenuOn,
       )
-    : projectedItems;
+    : countedItems;
   const items = fenceMenuItems(groupedItems, effectiveEpoch, pendingActionsRef.current, isMenuCurrent, isOpCurrent);
   const viewProps: ConversationRowMenuViewProps = {
     s,

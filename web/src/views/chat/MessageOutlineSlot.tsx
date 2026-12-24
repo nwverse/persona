@@ -4,6 +4,7 @@
 // assistant's, so a conversation of another manager draws nothing and reads nothing (multi-assistant hubs).
 import { useEffect, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
+import { countUse } from "../../lib/ui-placement-activation";
 import { navigate } from "../../lib/router";
 import { outlineClient, type OutlineClient } from "../../lib/overview-outline";
 import { AddToOutlineForm, outlineAnchorsRead, useInOutline } from "../../pages/direction-outline/AddToOutline";
@@ -35,7 +36,8 @@ export interface MessageOutlineSlotProps {
 export function MessageOutlineSlot({ placementId, conversation, anchor, text, manager, opened, onClose, children, client = outlineClient }: MessageOutlineSlotProps) {
   const direction = useMessageOutlineDirection(conversation, manager);
   const usable = direction !== undefined && Boolean(conversation && anchor && text.trim());
-  const outline = projectMessageOutline(useMessageFooter());
+  const footer = useMessageFooter();
+  const outline = projectMessageOutline(footer);
   const [adding, setAdding] = useState(false);
   const inOutline = useInOutline(usable ? direction : undefined, anchor ?? "", client);
   const read = usable && outlineAnchorsRead(direction);
@@ -62,6 +64,7 @@ export function MessageOutlineSlot({ placementId, conversation, anchor, text, ma
   }
   if (opened || !children) return null;
   const open = () => {
+    countUse(MESSAGE_ADD_TO_OUTLINE);
     if (!inOutline) { setAdding(true); return; }
     if (direction) openOutlineDirection(direction, undefined, manager);
     else navigate({ name: "home" });
