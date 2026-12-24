@@ -269,6 +269,9 @@ func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, st
 		return
 	}
 	a.warmMemoryPoolForSnapshot(st)
+	// Rebuild the bounded unified-recall hot projection after every published
+	// snapshot. This is a read-only O(N) gate projection and swaps atomically.
+	a.rebuildRecallIndexAfterPublish(st)
 }
 
 func (a *app) reloadOverviewChanged() bool {
