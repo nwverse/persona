@@ -435,7 +435,9 @@ final class TodoStore {
     /// `TodoTriageLogic.supersededFailedStarts(todos, now:, views:)`, worked out once per list and views (#40471): the
     /// action bar, the widget snapshot, the badge and the to-do page ask for the same set. The clock only counts for a
     /// to-do put off until a date (`somedayUntil`), so a set holds from the last such date at or before the moment it was
-    /// worked out until the next one after it.
+    /// worked out until the next one after it. A set it reuses reads nothing a view observes: a caller that must follow the
+    /// list reads `todos` / `byID` and `views` itself, as the action bar and the badge do; the widget snapshot is written on
+    /// `hubListChanged`, and the to-do page asks from an action.
     func supersededFailedStarts(now: Date = .now) -> Set<String> {
         if let m = supersededMemo, m.todos == todosRevision, m.views == viewsRevision, m.from <= now, now < m.until {
             return m.ids
