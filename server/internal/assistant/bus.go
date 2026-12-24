@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projecttodo"
 	placementusage "github.com/nwverse/persona/server/internal/assistant/uiplacements/usage"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
@@ -1510,15 +1511,7 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 			s.noteOwnerInstruction(ctx, p.SessionRef, p.Text, p.Source, p.ClientMsgID.String(), p.At)
 			s.noteOwnerAgentInput(p.SessionRef, p.Text, p.Source, p.ClientMsgID.String(), p.At)
 		}
-		spokeCtx := autonomy.MarkIndirectCtx(ctx, p.Indirect || !p.CountsAsPersonInput())
-		// Sender=person is set only on the hub-authenticated full-device route, for Agent and
-		// supervisor/direction conversations alike (Source=app is attached only to the Agent route).
-		// The event reaches the manager before SendParams adds the paste guard, so this identity
-		// lets an owner quote a system template without being mistaken for an automated forward.
-		// Older hubs omit Sender and keep the text provenance checks.
-		if p.Sender == assistantwire.UserSpokeSenderPerson {
-			spokeCtx = withOwnerAttestedInput(spokeCtx)
-		}
+		spokeCtx := autonomy.MarkIndirectCtx(taskapp.OwnerSpokeContext(ctx, p.Sender), p.Indirect || !p.CountsAsPersonInput())
 		s.UserSpokeMessage(spokeCtx, p.SessionRef, p.Text, p.ClientMsgID.String(), p.CountsAsPersonInput())
 	case assistantwire.EventInputQueued: // the hub's report of a send the node answered queued, as the node's own (autonomy/taint)
 		s.InputQueued(ev.params)
