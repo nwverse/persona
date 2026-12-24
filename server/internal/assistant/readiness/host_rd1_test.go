@@ -807,6 +807,10 @@ func sessionTurnErrorCodeRD1(c proto.Session) string {
 	if code == "" && runtimeStepDesyncRD1(c) {
 		return proto.TurnErrorRuntimeStepDesync
 	}
+	// Preserve the runtime's own foreground_unconfirmed (#39600): an unknown outcome is not a model failure.
+	if c.TurnErrorCode == proto.TurnErrorForegroundUnconfirmed && c.TurnErrorKind == proto.TurnErrorUser {
+		return proto.TurnErrorForegroundUnconfirmed
+	}
 	// turn_error_desync.go's upstreamInvalidArgument: the runtime's bare 400 keeps its code over a 400's words.
 	if c.TurnErrorCode == proto.TurnErrorUpstreamInvalidArgument && c.TurnErrorKind == proto.TurnErrorTransient &&
 		turnrecovery.InvalidArgumentWords(c.TurnError) {

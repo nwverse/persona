@@ -91,7 +91,7 @@ func (n *Node) codexArgvScriptReadonlyUnsupported(launcher string, argv []string
 	if _, managed := n.managedLauncher(launcher); managed {
 		return false
 	}
-	return nodekit.CodexArgvScriptReadonlyUnsupported(launcher, argv, n.bin, codexCLIExecutable, codexPathReadonlyUnsupported,
+	return nodekit.CodexArgvScriptReadonlyUnsupported(launcher, nodekit.CodexShimArgv(argv, n.cachedScriptLauncher("codex")), n.bin, codexCLIExecutable, codexPathReadonlyUnsupported,
 		func(p string) (bool, bool, bool, bool) { return codexScriptStaticAudit(p, n.home) },
 		n.codexScriptProgram, n.cachedScriptLauncher(launcher), n.cachedCodexReadonlyUnsupported("codex"), n.codexCanonicalBin())
 }
@@ -112,7 +112,7 @@ func (n *Node) codexReadonlyArgs(launcher string, argv []string, mode string) ([
 	}
 	// Codex 0.167 no longer accepts the thread API's legacy "untrusted" CLI policy.
 	// "never" disallows approval-based escalation out of the read-only sandbox.
-	return append(slices.Clone(argv), codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs()...), nil
+	return append(slices.Clone(nodekit.CodexShimArgv(argv, n.cachedScriptLauncher("codex"))), codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs()...), nil
 }
 
 // codexReadonlyRefusal lists alternatives whose discovered arguments can accept the same read-only constraint.

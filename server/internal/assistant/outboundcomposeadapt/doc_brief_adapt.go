@@ -70,6 +70,13 @@ func WithDocBriefActionID(id string) DocBriefRequestOption {
 	return func(r *DocBriefRequest) { r.actionID = strings.TrimSpace(id) }
 }
 
+func WithDocBriefMachineSession(machine, session string) DocBriefRequestOption {
+	return func(r *DocBriefRequest) {
+		r.machine = strings.TrimSpace(machine)
+		r.session = strings.TrimSpace(session)
+	}
+}
+
 func WithDocBriefRevision(rev uint64) DocBriefRequestOption {
 	return func(r *DocBriefRequest) {
 		if rev > 0 {
@@ -405,6 +412,12 @@ func (c *Component) PrepareControlledDoc(ctx context.Context, req DocBriefReques
 		// Fresh request, or direct Go caller supplying a foreign-channel / existing-doc ID for a
 		// non-readback compose: allocate a brand-new doc action_id so prior receipts stay intact.
 		actionID = c.BeginMessageSendIngress()
+	}
+
+	if !isPhase2Readback && c.actionLedger != nil && actionID != "" {
+		if targetHash := hashDocTargetForClaim(req.docKey); targetHash != "" {
+			c.actionLedger.SetDocTargetHash(actionID, targetHash)
+		}
 	}
 
 	targetDest := req.docKey
