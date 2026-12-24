@@ -56,6 +56,16 @@ func TestMemoryEngineFixtureProgram(t *testing.T) {
 				}
 				e.Text, e.OriginSpace = "scoped v2 pool", p.Space
 			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &fields); err != nil {
+				return nil, err
+			}
+			if flag, ok := fields["include_assistant_only"]; ok {
+				if string(flag) != "true" || p.ContractVersion != memoryContractVersion {
+					return nil, errors.New("assistant-only flag must be omitted unless enabled on a v2 read")
+				}
+				e.Text = "assistant-only v2 pool"
+			}
 			return struct {
 				wire.MemoryEntriesResult
 				Version int    `json:"contract_version,omitempty"`
@@ -147,6 +157,13 @@ func TestMemoryEngineRollingUpgrade(t *testing.T) {
 				t.Fatalf("scoped grant populated the shared pool: %+v", reads)
 			}
 			p := wire.MemoryEntriesParams{Query: "private question", Projects: []string{"private-project"}}
+			assertMemoryText(t, h.MemorySceneReads(ctx, b, p), tc.text)
+			assertMemoryText(t, h.PrimaryMemorySceneReads(ctx, b, p, false), tc.text)
+			privateText := tc.text
+			if tc.mode == "v2" {
+				privateText = "assistant-only v2 pool"
+			}
+			assertMemoryText(t, h.PrimaryMemorySceneReads(ctx, b, p, true), privateText)
 			assertMemoryText(t, h.MemorySceneReads(ctx, b, p), tc.text)
 			p.Space = "ungranted"
 			if reads := h.MemorySceneReads(ctx, b, p); len(reads) != 1 || !errors.Is(reads[0].Err, errMemoryReadNotGranted) {
@@ -513,7 +530,7 @@ func TestMemoryEngineRejectsUnexpectedDataset(t *testing.T) {
 	})
 	binding := memoryEngineBinding{Contribution: "memory", Dataset: "allowed", AllowLegacyPool: true}
 	var read MemorySourceRead
-	readMemoryEngine(t.Context(), caller, capabilities, false, memoryTestBounds(), binding, wire.MemoryEntriesParams{}, &read)
+	readMemoryEngine(t.Context(), caller, capabilities, false, memoryTestBounds(), binding, memorySceneRead{}, &read)
 	if read.Err == nil || len(read.Pages) != 0 || calls != 1 {
 		t.Fatalf("wrong dataset admitted or downgraded: %+v, calls=%d", read, calls)
 	}

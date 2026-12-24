@@ -100,7 +100,7 @@ func (c *memoryEngineConfig) validate() error {
 	return nil
 }
 
-func (b memoryEngineBinding) allows(p *extension.Extension, scene *wire.MemoryEntriesParams) bool {
+func (b memoryEngineBinding) allows(p *extension.Extension, scene *memorySceneRead) bool {
 	return b.matches(p) && scene != nil && slices.Contains(b.Spaces, scene.Space)
 }
 

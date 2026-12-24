@@ -13,17 +13,17 @@ import (
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
 )
 
-type semanticReadFunc func(wire.MemoryEntriesParams) []wire.MemoryEntriesResult
+type semanticReadFunc func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult
 
 func (semanticReadFunc) PrimaryMemoryConfigured() bool { return true }
-func (f semanticReadFunc) PrimaryMemorySceneReads(_ context.Context, _ extmgr.MemoryReadBounds, params wire.MemoryEntriesParams) []extmgr.MemorySourceRead {
-	return []extmgr.MemorySourceRead{{Extension: "example-memory", Contribution: "memory", Dataset: "notes", SceneMatched: true, Pages: f(params)}}
+func (f semanticReadFunc) PrimaryMemorySceneReads(_ context.Context, _ extmgr.MemoryReadBounds, params wire.MemoryEntriesParams, includeAssistantOnly bool) []extmgr.MemorySourceRead {
+	return []extmgr.MemorySourceRead{{Extension: "example-memory", Contribution: "memory", Dataset: "notes", SceneMatched: true, Pages: f(params, includeAssistantOnly)}}
 }
 
 type semanticMemoryReader struct{}
 
 func (semanticMemoryReader) PrimaryMemoryConfigured() bool { return true }
-func (semanticMemoryReader) PrimaryMemorySceneReads(context.Context, extmgr.MemoryReadBounds, wire.MemoryEntriesParams) []extmgr.MemorySourceRead {
+func (semanticMemoryReader) PrimaryMemorySceneReads(context.Context, extmgr.MemoryReadBounds, wire.MemoryEntriesParams, bool) []extmgr.MemorySourceRead {
 	return []extmgr.MemorySourceRead{{Extension: "hindsight-memory", Contribution: "memory", Dataset: "notes", SceneMatched: true,
 		Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
 			{ID: "semantic-1", Text: "Hindsight semantic result", SourceRef: "docs/semantic.json", Status: "active"},
@@ -37,19 +37,82 @@ func (semanticMemoryReader) PrimaryMemorySceneReads(context.Context, extmgr.Memo
 
 func TestKBSearchIncludesPrimarySemanticResults(t *testing.T) {
 	h := newHost(t)
-	out, err := NewWithSync(h, semanticMemoryReader{}).Tool(context.Background(), "kb_search", []byte(`{"query":"semantic"}`))
+	if _, err := h.e.ApplyUser(kb.KindProject, "warehouse", kb.UserUpdate{}); err != nil {
+		t.Fatal(err)
+	}
+	reader := semanticReadFunc(func(_ wire.MemoryEntriesParams, includeAssistantOnly bool) []wire.MemoryEntriesResult {
+		if !includeAssistantOnly {
+			return nil
+		}
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
+			{ID: "chat", Text: "The warehouse sign-off arrived Tuesday.", SourceRef: "doc-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", Status: "active"},
+			{ID: "summary", Text: "The warehouse project has started field testing.", SourceRef: "project:warehouse", Status: "active"},
+		}}}
+	})
+	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
+	out, err := NewWithSync(h, reader).Tool(ctx, "kb_search", []byte(`{"query":"warehouse"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, `"semantic_results"`) || !strings.Contains(out, "Hindsight semantic result") {
-		t.Fatalf("semantic result missing: %s", out)
+	matches := semanticResults(t, out)
+	if len(matches) != 2 || !strings.HasSuffix(string(matches[0].ID), "/chat") || !strings.HasSuffix(string(matches[1].ID), "/summary") {
+		t.Fatalf("assistant-only chat and project summary did not reach search: %+v", matches)
+	}
+}
+
+func TestKBSearchRequestsAssistantOnlyForKnownPersonalMain(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		caller      *kbrel.Caller
+		personal    bool
+		unmarked    bool
+		outward     bool
+		wantRead    bool
+		wantPrivate bool
+	}{
+		{name: "main space", caller: &kbrel.Caller{Known: true}, personal: true, wantRead: true, wantPrivate: true},
+		{name: "explicit main space", caller: &kbrel.Caller{Known: true, Space: "main"}, personal: true, wantRead: true, wantPrivate: true},
+		{name: "other space", caller: &kbrel.Caller{Known: true, Space: "studio"}, personal: true, wantRead: true},
+		{name: "unmarked personal permission", caller: &kbrel.Caller{Known: true}, unmarked: true, wantRead: true},
+		{name: "missing caller", personal: true, wantRead: true},
+		{name: "unknown caller", caller: &kbrel.Caller{}, personal: true},
+		{name: "guest", caller: &kbrel.Caller{Known: true, Guest: true}, personal: true},
+		{name: "outward", caller: &kbrel.Caller{Known: true}, personal: true, outward: true},
+		{name: "personal memory denied", caller: &kbrel.Caller{Known: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHost(t)
+			h.outward = tc.outward
+			ctx, space := t.Context(), ""
+			if tc.caller != nil {
+				ctx = kbrel.WithCaller(ctx, *tc.caller)
+				space = tc.caller.Space
+			}
+			if !tc.unmarked {
+				ctx = WithMemoryPersonal(ctx, tc.personal)
+			}
+			calls := 0
+			reader := semanticReadFunc(func(params wire.MemoryEntriesParams, includeAssistantOnly bool) []wire.MemoryEntriesResult {
+				calls++
+				if params.Query != "milestone" || params.Space != space || includeAssistantOnly != tc.wantPrivate {
+					t.Fatalf("read has query %q, space %q, assistant-only %t, want milestone, %q, %t", params.Query, params.Space, includeAssistantOnly, space, tc.wantPrivate)
+				}
+				return nil
+			})
+			if _, err := NewWithSync(h, reader).Tool(ctx, "kb_search", []byte(`{"query":" milestone "}`)); err != nil {
+				t.Fatal(err)
+			}
+			if (tc.wantRead && calls != 1) || (!tc.wantRead && calls != 0) {
+				t.Fatalf("provider called %d times, want one call: %t", calls, tc.wantRead)
+			}
+		})
 	}
 }
 
 func TestKBSearchPreservesSemanticOrderWithinEncodedBudget(t *testing.T) {
 	h := newHost(t)
 	const second = "The warehouse sign-off arrived Tuesday."
-	reader := semanticReadFunc(func(wire.MemoryEntriesParams) []wire.MemoryEntriesResult {
+	reader := semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
 			{ID: "decision", Text: strings.Repeat("Use the west gate. ", 26), Rank: 1000, SourceRef: "docs/decision.json", Status: "active"},
 			{ID: "escaped", Text: strings.Repeat(`"`, 1600), Rank: 999, SourceRef: "docs/big.json", Status: "active"},
@@ -83,10 +146,10 @@ func TestKBSearchSemanticKeepsSpaceAndSourcePermissions(t *testing.T) {
 	}
 	const space = "studio"
 	reads := 0
-	reader := semanticReadFunc(func(params wire.MemoryEntriesParams) []wire.MemoryEntriesResult {
+	reader := semanticReadFunc(func(params wire.MemoryEntriesParams, includeAssistantOnly bool) []wire.MemoryEntriesResult {
 		reads++
-		if params.Space != space {
-			t.Fatalf("provider queried in space %q, want %q", params.Space, space)
+		if params.Space != space || includeAssistantOnly {
+			t.Fatalf("provider queried in space %q with assistant-only %t, want %q with shared entries only", params.Space, includeAssistantOnly, space)
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
 			{ID: "other-space", Text: "Other space", SourceRef: "projects/ordinary/summary.md", OriginSpace: "outside", Status: "active"},
@@ -100,7 +163,7 @@ func TestKBSearchSemanticKeepsSpaceAndSourcePermissions(t *testing.T) {
 	})
 	component := NewWithSync(h, reader)
 	ctx := kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true, Space: space})
-	args := []byte(`{"query":"studio notes","kind":"projects","limit":1}`)
+	args := []byte(`{"query":"studio notes","kind":"projects"}`)
 	out, err := component.Tool(ctx, "kb_search", args)
 	if err != nil {
 		t.Fatal(err)
@@ -132,21 +195,22 @@ func TestKBSearchBackfillChecksCurrentEntitySensitivity(t *testing.T) {
 	if _, err := h.e.ApplyUser(kb.KindProject, "warehouse", kb.UserUpdate{}); err != nil {
 		t.Fatal(err)
 	}
-	reader := semanticReadFunc(func(wire.MemoryEntriesParams) []wire.MemoryEntriesResult {
+	reader := semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
 			{ID: "backfill", Text: "Old project archive excerpt", SourceRef: "kb-backfill:projects:warehouse:c03", Status: "active"},
 		}}}
 	})
 	tool := NewWithSync(h, reader)
 	args := []byte(`{"query":"archive excerpt","kind":"projects"}`)
-	out, err := tool.Tool(t.Context(), "kb_search", args)
+	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
+	out, err := tool.Tool(ctx, "kb_search", args)
 	if err != nil || len(semanticResults(t, out)) != 1 {
 		t.Fatalf("ordinary project backfill did not resolve: %s, %v", out, err)
 	}
 	if _, err := h.e.ApplyUser(kb.KindProject, "warehouse", kb.UserUpdate{SensitiveCategories: []string{"finance"}}); err != nil {
 		t.Fatal(err)
 	}
-	out, err = tool.Tool(t.Context(), "kb_search", args)
+	out, err = tool.Tool(ctx, "kb_search", args)
 	if err != nil || len(semanticResults(t, out)) != 0 {
 		t.Fatalf("backfill exposed a project after classification: %s, %v", out, err)
 	}

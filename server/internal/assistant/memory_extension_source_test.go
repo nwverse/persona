@@ -831,18 +831,18 @@ func TestMemorySceneProviderAndTool(t *testing.T) {
 	if !strings.Contains(text, "verify assumptions") || strings.Contains(text, "private example") || strings.Contains(text, "outside project") {
 		t.Fatal(text)
 	}
-	if len(r.asked) != 1 || r.asked[0].Space != "qa-plain" || r.asked[0].Domain != "work" || r.asked[0].Query != "checkpoint" || !slices.Contains(r.asked[0].Layers, "stance") {
-		t.Fatal(r.asked)
-	}
 	// Start a new turn without the topic. A tool can now retrieve the same item.
-	p.Query = ""
-	s.Context(t.Context(), p)
+	s.Context(t.Context(), ContextParams{MachineID: p.MachineID, SessionID: p.SessionID})
 	got, err := s.toolEntries(t.Context(), p.MachineID, p.SessionID, "decisions_query", json.RawMessage(`{"domain":"work","layers":["stance"],"project":"demo","tag":"checkpoint"}`))
 	if err != nil || !strings.Contains(got, "verify assumptions") || strings.Contains(got, "outside project") || strings.Contains(got, "private example") {
 		t.Fatal(err, got)
 	}
-	if len(r.asked) != 2 || !slices.Equal(r.asked[1].Projects, []string{"demo"}) || !slices.Equal(r.asked[1].Layers, []string{"stance"}) {
-		t.Fatal(r.asked)
+	s.handOffMemory(t.Context(), PlanTask{Title: "checkpoint", Origin: "qa-main", OwnerStarted: true}, p.MachineID)
+	if len(r.asked) != 3 ||
+		r.asked[0].Space != "qa-plain" || r.asked[0].Domain != "work" || r.asked[0].Query != "checkpoint" || !slices.Contains(r.asked[0].Layers, "stance") ||
+		!slices.Equal(r.asked[1].Projects, []string{"demo"}) || !slices.Equal(r.asked[1].Layers, []string{"stance"}) ||
+		r.asked[2].Space != "" || r.asked[2].Query != "checkpoint" {
+		t.Fatalf("unexpected scene reads for recall, decisions query, and worker handoff: %+v", r.asked)
 	}
 }
 

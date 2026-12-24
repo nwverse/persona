@@ -64,19 +64,24 @@ func (t *memorySourcesTracker) processCaller(hp *hubExtension, id string, ctx co
 // private to the host experiment pending public contract admission.
 type memoryEntriesV2 struct {
 	wire.MemoryEntriesParams
-	ContractVersion int    `json:"contract_version"`
-	Dataset         string `json:"dataset_id"`
+	ContractVersion      int    `json:"contract_version"`
+	Dataset              string `json:"dataset_id"`
+	IncludeAssistantOnly bool   `json:"include_assistant_only,omitempty"`
 }
 
 type memoryV2Caller struct {
 	memoryCaller
-	dataset    string
-	answerMost int
+	dataset              string
+	answerMost           int
+	includeAssistantOnly bool
 }
 
 func (c memoryV2Caller) Call(ctx context.Context, method string, params, out any) error {
 	p := params.(wire.MemoryEntriesParams)
-	err := c.memoryCaller.Call(ctx, method, memoryEntriesV2{p, memoryContractVersion, c.dataset}, out)
+	err := c.memoryCaller.Call(ctx, method, memoryEntriesV2{
+		MemoryEntriesParams: p, ContractVersion: memoryContractVersion, Dataset: c.dataset,
+		IncludeAssistantOnly: c.includeAssistantOnly,
+	}, out)
 	if err != nil {
 		var remote *rpc.Error
 		if p.After == "" && errors.As(err, &remote) &&
@@ -107,7 +112,7 @@ func (c memoryV2Caller) Call(ctx context.Context, method string, params, out any
 	return nil
 }
 
-func readMemoryEngine(ctx context.Context, caller memoryCaller, capabilities negotiation.Set, legacy bool, b MemoryReadBounds, binding memoryEngineBinding, p wire.MemoryEntriesParams, r *MemorySourceRead) (tried, downgraded bool) {
+func readMemoryEngine(ctx context.Context, caller memoryCaller, capabilities negotiation.Set, legacy bool, b MemoryReadBounds, binding memoryEngineBinding, scene memorySceneRead, r *MemorySourceRead) (tried, downgraded bool) {
 	n := capabilities.Negotiate(negotiation.Request{
 		Capability: negotiation.MemoryEntriesContract, Contribution: binding.Contribution, Method: extwire.MethodMemoryEntries,
 		MaxVersion: memoryContractVersion, MaxDeadlineMS: b.CallTimeout.Milliseconds(),
@@ -116,11 +121,13 @@ func readMemoryEngine(ctx context.Context, caller memoryCaller, capabilities neg
 		if n.DeadlineMS > 0 {
 			b.CallTimeout = min(b.CallTimeout, time.Duration(n.DeadlineMS)*time.Millisecond)
 		}
+		p := scene.MemoryEntriesParams
 		p.Contribution = binding.Contribution
 		if !binding.ShareQuery {
 			p.Query, p.Projects = "", nil
 		}
-		r.Pages, r.Err = readMemoryQuery(ctx, memoryV2Caller{caller, binding.Dataset, b.AnswerMost}, &p, b, &r.Drops)
+		v2 := memoryV2Caller{memoryCaller: caller, dataset: binding.Dataset, answerMost: b.AnswerMost, includeAssistantOnly: scene.includeAssistantOnly}
+		r.Pages, r.Err = readMemoryQuery(ctx, v2, &p, b, &r.Drops)
 		if !errors.Is(r.Err, errMemoryLegacyContract) {
 			r.SceneMatched = r.Err == nil && strings.TrimSpace(p.Query) != ""
 			return true, false

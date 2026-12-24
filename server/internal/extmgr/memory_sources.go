@@ -429,6 +429,11 @@ var (
 
 const memoryFailuresBeforeBackoff = 2
 
+type memorySceneRead struct {
+	wire.MemoryEntriesParams
+	includeAssistantOnly bool
+}
+
 // MemorySourceReads reads the active unfiltered v1 pools, ordered by extension id. When
 // triggered by a live memory.changed event, unchanged healthy sibling sources whose cached read is still within the
 // periodic freshness window are reused so only the invalidated source(s) are re-read; periodic polling and config
@@ -441,15 +446,15 @@ func (h *Manager) MemorySourceReads(ctx context.Context, b MemoryReadBounds) []M
 // MemorySceneReads asks for candidates. Only unfiltered reads can populate the shared cache.
 // The assembler checks visibility for both paths and matches the unfiltered fallback locally.
 func (h *Manager) MemorySceneReads(ctx context.Context, b MemoryReadBounds, scene wire.MemoryEntriesParams) []MemorySourceRead {
-	return h.memoryReads(ctx, b, &scene, false)
+	return h.memoryReads(ctx, b, &memorySceneRead{MemoryEntriesParams: scene}, false)
 }
 
 // PrimaryMemorySceneReads sends a query only to the selected primary engine.
-func (h *Manager) PrimaryMemorySceneReads(ctx context.Context, b MemoryReadBounds, scene wire.MemoryEntriesParams) []MemorySourceRead {
-	return h.memoryReads(ctx, b, &scene, true)
+func (h *Manager) PrimaryMemorySceneReads(ctx context.Context, b MemoryReadBounds, scene wire.MemoryEntriesParams, includeAssistantOnly bool) []MemorySourceRead {
+	return h.memoryReads(ctx, b, &memorySceneRead{MemoryEntriesParams: scene, includeAssistantOnly: includeAssistantOnly}, true)
 }
 
-func (h *Manager) memoryReads(ctx context.Context, b MemoryReadBounds, scene *wire.MemoryEntriesParams, primaryOnly bool) []MemorySourceRead {
+func (h *Manager) memoryReads(ctx context.Context, b MemoryReadBounds, scene *memorySceneRead, primaryOnly bool) []MemorySourceRead {
 	if !h.startedNow() {
 		return []MemorySourceRead{{Err: errMemoryNotStarted}}
 	}
@@ -568,7 +573,7 @@ func (ps *extensions) validMemoryRead(r memoryReadResult) bool {
 	return r.lease.ctx != nil && r.lease.ctx.Err() == nil && ps.memorySourceCurrent(r.read.Extension, r.hp, r.epoch, r.generation)
 }
 
-func (ps *extensions) readMemorySource(ctx context.Context, b MemoryReadBounds, scene *wire.MemoryEntriesParams, cfg *memoryEngineConfig, target memoryEngineTarget, targeted bool) (out memoryReadResult) {
+func (ps *extensions) readMemorySource(ctx context.Context, b MemoryReadBounds, scene *memorySceneRead, cfg *memoryEngineConfig, target memoryEngineTarget, targeted bool) (out memoryReadResult) {
 	src, binding := target.source, target.binding
 	r := &out.read
 	*r = MemorySourceRead{Extension: src.Extension, Contribution: src.Contribution, Name: src.ExtensionName}
@@ -630,7 +635,7 @@ func (ps *extensions) readMemorySource(ctx context.Context, b MemoryReadBounds, 
 	switch {
 	case binding != nil:
 		tried, legacy = readMemoryEngine(readCtx, caller, capabilities, lease.legacy, b, *binding, *scene, r)
-	case scene != nil && out.hp != nil && ps.memory.readScene(readCtx, out.hp, gen, caller, b, *scene, r):
+	case scene != nil && out.hp != nil && ps.memory.readScene(readCtx, out.hp, gen, caller, b, scene.MemoryEntriesParams, r):
 		tried = true
 	case lease.reuse:
 		*r = lease.cached

@@ -2105,6 +2105,11 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
 
 ## Knowledge base (docs/assistant/knowledge.md)
 
+- Retained records can be absent from semantic search even when retention succeeds. The v2 `memory.entries`
+  request needs `include_assistant_only` when the hub verifies a personal `kb_search` caller in the main space.
+  Check both the JSON request and the returned records. Worker reads use the default scope. Personal search still
+  checks each record's origin space and current source sensitivity.
+
 - A saturated match counter says nothing about the rank of unread files (#33752). Check a late title and a
   missing-body document after the count fills, both with and without the index. Budget navigation rows in encoded
   bytes including line endings, reserving structured status before clipping free text.

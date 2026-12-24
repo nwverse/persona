@@ -30,7 +30,7 @@ func memoryPersonal(ctx context.Context) bool {
 
 type memorySearchReader interface {
 	PrimaryMemoryConfigured() bool
-	PrimaryMemorySceneReads(context.Context, extmgr.MemoryReadBounds, wire.MemoryEntriesParams) []extmgr.MemorySourceRead
+	PrimaryMemorySceneReads(ctx context.Context, bounds extmgr.MemoryReadBounds, scene wire.MemoryEntriesParams, includeAssistantOnly bool) []extmgr.MemorySourceRead
 }
 
 func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind string, messages bool, limit int) []assistantwire.KBSemanticMatch {
@@ -53,9 +53,12 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	if caller != nil {
 		space = caller.Space
 	}
+	// The private read requires an explicit personal-memory grant and a known caller.
+	personal, _ := ctx.Value(memoryPersonalKey{}).(bool)
+	includeAssistantOnly := personal && caller != nil && (space == "" || space == "main")
 	readCtx, cancel := context.WithTimeout(ctx, semanticSearchTimeout)
 	defer cancel()
-	reads := reader.PrimaryMemorySceneReads(readCtx, extmgr.DefaultMemoryReadBounds(), wire.MemoryEntriesParams{Query: query, Space: space})
+	reads := reader.PrimaryMemorySceneReads(readCtx, extmgr.DefaultMemoryReadBounds(), wire.MemoryEntriesParams{Query: query, Space: space}, includeAssistantOnly)
 	if readCtx.Err() != nil {
 		return nil
 	}
