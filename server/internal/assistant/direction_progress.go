@@ -82,7 +82,9 @@ func normalizeLeaderProgress(a directionProgressInput, at time.Time) (leaderProg
 
 func (s *Service) toolLeaderProgress(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	return convpins.ToolLeaderProgress(ctx, self, args,
-		func(ctx context.Context, id string) bool { return s.supervisionRoleOf(ctx, id).IsLeader() },
+		func(ctx context.Context, id string) bool {
+			return convpins.CanReportProgress(ctx, id, func(ctx context.Context, id string) bool { return s.supervisionRoleOf(ctx, id).IsLeader() }, s.ordinarySideEligible)
+		},
 		normalizeLeaderProgress, s.leaderProgressReport,
 	)
 }
@@ -121,8 +123,8 @@ func (s *Service) leaderProgressReport(ctx context.Context, lead string, p leade
 		}
 		d := b.m[lead]
 		created := d == nil
-		if created { // a leader the sync has not recorded yet
-			d = &direction{MachineID: leadMachine, By: directionByAssistant, At: p.At}
+		if created { // a leader the sync has not recorded yet, or an ordinary conversation reporting progress
+			d = &direction{MachineID: leadMachine, By: directionByAssistant, At: p.At, ConversationOnly: !s.supervisionRoleOf(ctx, lead).IsLeader()}
 			b.m[lead] = d
 		} else if d.Outside == nil && d.MachineID == "" && leadMachine != "" {
 			d.MachineID = leadMachine
@@ -140,6 +142,7 @@ func (s *Service) leaderProgressReport(ctx context.Context, lead string, p leade
 			return false, err
 		}
 		b.mu.Unlock()
+		s.directionTreeSoon()
 	}
 	if !s.todoEventsOn() {
 		return false, nil
