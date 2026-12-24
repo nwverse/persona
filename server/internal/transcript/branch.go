@@ -1182,9 +1182,6 @@ func (p RewindPlan) MidTurn() bool  { return p.midTurn }
 func (p RewindPlan) Authored() bool { return p.authored }
 func (p RewindPlan) Turns() int     { return p.turns }
 
-// Delivered counts the task supervision messages and the messages relayed from another conversation among what goes.
-func (p RewindPlan) Delivered() (supervision, relayed int) { return p.supervision, p.relayed }
-
 // authoredUserLine reports whether items on one transcript line constitute an editable/rewindable authored user turn.
 func authoredUserLine(items []proto.Item) (raw string, authored bool, imageOnly bool) {
 	hasText := false

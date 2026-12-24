@@ -851,15 +851,12 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		// The response identifies the newly created branch (or side chat), not its source.
 		return out, true, nil
 	}
-	if method == assistantwire.DeviceSessionRewindPreview {
-		return logicalhistory.PublicRewindPreview(active, out), true, nil
-	}
 	if method == proto.MethodSessionSwarm {
 		return swarmboard.RewriteLogicalBoard(out, c.MachineID, c.SessionID, active.MachineID, active.SessionID), true, nil
 	}
 	// Control replies may contain the physical session row. Only the public root
 	// is returned to the application; source references stay inside the manager.
-	return publicLogicalReply(out, c), true, nil
+	return logicalhistory.PublicRewindPreview(method, active, publicLogicalReply(out, c)), true, nil
 }
 
 func (s *Service) applyPreparedPolicyToDirectInput(ctx context.Context, st logicalhistory.LogicalSwitchStore, c *db.LogicalConversation, segment string, params map[string]any) (bool, error) {

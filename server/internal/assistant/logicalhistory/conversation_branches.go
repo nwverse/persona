@@ -341,11 +341,11 @@ func (s *Component) Rewind(ctx context.Context, machine string, call devicewire.
 }
 
 // PublicRewindPreview names the item a preview answers as the conversation shows it: the computer knows it by the id of its own
-// transcript, the conversation by that id under the active segment.
-func PublicRewindPreview(active logwire.Segment, raw json.RawMessage) json.RawMessage {
+// transcript, the conversation by that id under the active segment. An answer to any other method is left as it is.
+func PublicRewindPreview(method string, active logwire.Segment, raw json.RawMessage) json.RawMessage {
 	var doc map[string]json.RawMessage
 	var item string
-	if active.Ordinal <= 1 || json.Unmarshal(raw, &doc) != nil || json.Unmarshal(doc["target_item_id"], &item) != nil || item == "" {
+	if method != assistantwire.DeviceSessionRewindPreview || active.Ordinal <= 1 || json.Unmarshal(raw, &doc) != nil || json.Unmarshal(doc["target_item_id"], &item) != nil || item == "" {
 		return raw
 	}
 	named, err := json.Marshal(proto.SegmentItemID(active.ID, item))

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -145,7 +146,7 @@ func TestRewindPointForTurnsNobodyTyped(t *testing.T) {
 		if plan.Authored() || plan.Prompt() != "" {
 			t.Fatalf("%s: the words of a message the owner did not write are handed back: %q", target, plan.Prompt())
 		}
-		supervision, relayed := plan.Delivered()
+		supervision, relayed := plan.supervision, plan.relayed
 		if want := [][2]int{{1, 1}, {0, 1}, {0, 0}}[i]; [2]int{supervision, relayed} != want {
 			t.Fatalf("%s: %d supervision, %d relayed, want %v", target, supervision, relayed, want)
 		}
@@ -234,7 +235,7 @@ func TestRewindCutSurvivesReopeningAndTheNextMessage(t *testing.T) {
 			}
 			left := ids(allItems(f))
 			again := openRewound(t, path)
-			if !again.RestoreCuts([][2]string{{from, last}}) || ids(allItems(again)) != left || again.End().History != span.History {
+			if !again.RestoreCuts([]assistantwire.RewindCut{{From: from, Last: last}}) || ids(allItems(again)) != left || again.End().History != span.History {
 				t.Fatalf("opened again: %s (%s), want %s (%s)", ids(allItems(again)), again.End().History, left, span.History)
 			}
 			more := &tline{}
@@ -247,7 +248,7 @@ func TestRewindCutSurvivesReopeningAndTheNextMessage(t *testing.T) {
 						t.Fatal(err)
 					}
 				} else {
-					g.RestoreCuts([][2]string{{from, last}})
+					g.RestoreCuts([]assistantwire.RewindCut{{From: from, Last: last}})
 				}
 				if got := ids(allItems(g)); got != left+" next#0 nextA#0" || g.End().History != span.History {
 					t.Fatalf("%s after the next message: %s (%s), want %s (%s)", name, got, g.End().History, left+" next#0 nextA#0", span.History)
@@ -265,7 +266,7 @@ func TestRestoreCutsLeavesALineClaudeWentOnFrom(t *testing.T) {
 	appendLines(t, path, more)
 	g := openRewound(t, path)
 	all := ids(allItems(g))
-	if g.RestoreCuts([][2]string{{from, last}}) || ids(allItems(g)) != all {
+	if g.RestoreCuts([]assistantwire.RewindCut{{From: from, Last: last}}) || ids(allItems(g)) != all {
 		t.Fatalf("left out: %s of %s", ids(allItems(g)), all)
 	}
 }
@@ -280,7 +281,7 @@ func TestRestoreCutsWithoutTheLastLineKeepsLaterTurns(t *testing.T) {
 	l.user("u3", "a1", "three", 5)
 	l.reply("a3", "u3", "third", 6)
 	f := openRewound(t, writeLines(t, l))
-	f.RestoreCuts([][2]string{{"u2", "gone"}})
+	f.RestoreCuts([]assistantwire.RewindCut{{From: "u2", Last: "gone"}})
 	want(t, allItems(f), "one", "first", "three", "third")
 }
 

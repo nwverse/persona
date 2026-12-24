@@ -767,3 +767,20 @@ func TestAssistantRewindCapabilitiesHideNonRewindableInboxAndRuntimeRows(t *test
 		assertCaps(guestWorkID, false, false, false)
 	})
 }
+
+func TestRewindAnyPointIsClaudeOnly(t *testing.T) {
+	n, _, _ := claudeRewindTestNode(t, rewindAssistantTranscript("2.1.353"), false)
+	n.claudeV.set("2.1.353")
+	st, _ := n.state.get(roundConversation)
+	for _, tc := range []struct {
+		agent    string
+		archived bool
+		want     bool
+	}{{"claude", false, true}, {"codex", false, false}, {"claude", true, false}} {
+		s := proto.Session{SessionID: roundConversation, Agent: tc.agent, Archived: tc.archived, Cwd: st.Cwd, Assistant: true}
+		n.assistantRewindCaps(&s, st, nil)
+		if s.Capabilities == nil || s.Capabilities.RewindAnyPoint != tc.want {
+			t.Fatalf("%+v: %+v", tc, s.Capabilities)
+		}
+	}
+}

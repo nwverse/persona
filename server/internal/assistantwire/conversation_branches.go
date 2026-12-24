@@ -68,3 +68,29 @@ type ConversationBranchResponse struct {
 	Items              []proto.Item        `json:"items"`
 	Feed               []FeedItem          `json:"feed"`
 }
+
+// RewindCut is what one rewind left out of a Claude transcript: its first and last line. Keep: the file alone does not show a
+// later reader the same (transcript/rewind_point.go), so the node remembers it for the life of the file.
+type RewindCut struct {
+	From string `json:"from"`
+	Last string `json:"last"`
+	Keep bool   `json:"keep,omitempty"`
+}
+
+// RewindPreviewParams names the item a preview is asked for.
+type RewindPreviewParams struct {
+	TargetItemID proto.ItemID `json:"target_item_id"`
+}
+
+// RewindPreview is what a rewind to an item would do, as the client shows it before asking for it.
+type RewindPreview struct {
+	TargetItemID proto.ItemID `json:"target_item_id"`          // the first item that goes
+	Moved        bool         `json:"moved,omitempty"`         // that is earlier than the item asked for
+	MidTurn      bool         `json:"mid_turn,omitempty"`      // the turn it is in keeps its beginning
+	Turns        int          `json:"turns"`                   // how many turns start in what goes
+	FirstMessage bool         `json:"first_message,omitempty"` // nothing is left
+	Working      bool         `json:"working,omitempty"`       // a turn is running: the rewind has to stop it
+	Supervision  int          `json:"supervision,omitempty"`   // of what goes: task supervision messages, not sent again
+	Relayed      int          `json:"relayed,omitempty"`       // and messages relayed from another conversation
+	Waiting      int          `json:"waiting,omitempty"`       // messages not started yet, sent again after the rewind
+}

@@ -151,6 +151,13 @@ func ReadTurns[T any](ctx context.Context, c Caller, threadID string, missing Me
 // occurrence and prompts_after count user inputs, while legacy rollback counts
 // turns. The match ignores all whitespace.
 func PlanTarget(turns []Turn, o Options) (int, string, error) {
+	return planTarget(turns, o, func(text string) (string, bool) { return text, squash(text) == squash(o.prompt) })
+}
+
+func squash(s string) string { return strings.Join(strings.Fields(s), "") }
+
+// planTarget is PlanTarget with match saying whether an input is the prompt, and the words it goes back as.
+func planTarget(turns []Turn, o Options, match func(text string) (prompt string, same bool)) (int, string, error) {
 	type input struct {
 		turn, inTurn int
 		text         string
@@ -164,11 +171,11 @@ func PlanTarget(turns []Turn, o Options) (int, string, error) {
 			inputs = append(inputs, input{ti, n, text})
 		}
 	}
-	squash := func(s string) string { return strings.Join(strings.Fields(s), "") }
 	occurrence := 0
 	for i := len(inputs) - 1; i >= 0; i-- {
 		p := inputs[i]
-		if squash(p.text) != squash(o.prompt) {
+		prompt, same := match(p.text)
+		if !same {
 			continue
 		}
 		occurrence++
@@ -181,7 +188,7 @@ func PlanTarget(turns []Turn, o Options) (int, string, error) {
 		if p.inTurn != 0 {
 			return 0, "", rewindError(CodeUnsupported, "Codex can rewind to the first message of a turn. Select that message to rewind this turn.")
 		}
-		return p.turn, p.text, nil
+		return p.turn, prompt, nil
 	}
 	return 0, "", rewindError(CodeMismatch, "The selected message moved. Reload the conversation before rewinding.")
 }

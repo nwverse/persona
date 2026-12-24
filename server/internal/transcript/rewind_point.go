@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -398,17 +399,40 @@ func (f *File) RewoundFrom(from, last string) (Span, bool) {
 	return Span{History: f.history(), From: f.lines, To: f.lines}, true
 }
 
+// RestoreRewinds applies the rewinds a node remembers to f, just read: the kept ones, then the one that still waits for its next
+// message. pendingUUID names that one's first line and is all a node from before cuts had a last line wrote. It says whether
+// anything was left out.
+func (f *File) RestoreRewinds(kept []assistantwire.RewindCut, pending *assistantwire.RewindCut, pendingUUID string) bool {
+	applied := len(kept) > 0 && f.RestoreCuts(kept)
+	if pendingUUID == "" {
+		return applied
+	}
+	var ok bool
+	if pending != nil {
+		_, ok = f.RewoundFrom(pending.From, pending.Last)
+	} else {
+		_, ok = f.RewoundAt(pendingUUID)
+	}
+	return ok || applied
+}
+
+// Preview is what the plan leaves out; whether a turn runs and what waits is the caller's to add.
+func (p RewindPlan) Preview() assistantwire.RewindPreview {
+	return assistantwire.RewindPreview{TargetItemID: proto.ItemID(p.targetItemID), Moved: p.moved, MidTurn: p.midTurn, Turns: p.turns, FirstMessage: p.firstMessage,
+		Supervision: p.supervision, Relayed: p.relayed}
+}
+
 // RestoreCuts tells a file just opened of the cuts RewoundFrom made in an earlier life of the node (each its first and
 // last line). Lines not read yet are left out as they are read: nothing older is loaded for this. A cut Claude went on
 // from after all is not restored.
-func (f *File) RestoreCuts(cuts [][2]string) bool {
+func (f *File) RestoreCuts(cuts []assistantwire.RewindCut) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.tree == nil {
 		f.tree = &branchTree{}
 	}
 	for _, c := range cuts {
-		from, last := c[0], c[1]
+		from, last := c.From, c.Last
 		if from == "" || f.tree.wentOnFrom(from, last) {
 			continue
 		}
