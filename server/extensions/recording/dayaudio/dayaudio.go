@@ -1,5 +1,7 @@
 // Package dayaudio contains the retention-window parsing and privacy-safe outcome metadata of day-audio uploads.
 // It never sees audio bytes or transcript text.
+//
+//persona:layer library
 package dayaudio
 
 import (
