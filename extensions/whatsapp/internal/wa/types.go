@@ -138,10 +138,10 @@ type Message struct {
 	Media         *MediaMeta
 
 	// Transient live-event metadata used by /agent triggers and safety guards (not persisted in SQLite).
-	MentionsSelf      bool     // structured ContextInfo.MentionedJID includes self PN or LID
-	SelfMentionTokens []string // "@<user>" tokens matching self JIDs in MentionedJID
-	Ephemeral         bool     // disappearing/ephemeral message wrapper or expiration > 0
-	ViewOnce          bool     // view-once message wrapper or media viewOnce flag
+	MentionsSelf        bool     // structured ContextInfo.MentionedJID includes self PN or LID
+	SelfMentionTokens   []string // "@<user>" tokens matching self JIDs in MentionedJID
+	EphemeralExpiration uint32   // disappearing chat timer in seconds (0 = normal non-disappearing message)
+	ViewOnce            bool     // view-once message wrapper or media viewOnce flag
 }
 
 // SearchHit pairs a matched message with its chat metadata.

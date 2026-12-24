@@ -549,30 +549,7 @@ func TestAgentNonTriggerGuardsAndRestartDeduplication(t *testing.T) {
 		At:        *now,
 	}, Chat{Kind: "dm"})
 
-	// 4. Ephemeral (disappearing) message via ExtractMessageEvent.
-	ephEvt := &events.Message{
-		Info: types.MessageInfo{
-			MessageSource: types.MessageSource{
-				Chat:     types.NewJID("12025550101", ServerUser),
-				Sender:   types.NewJID("12025550199", ServerUser),
-				IsFromMe: true,
-			},
-			ID:        "EPH1",
-			Timestamp: *now,
-		},
-		Message: &waE2E.Message{
-			EphemeralMessage: &waE2E.FutureProofMessage{
-				Message: &waE2E.Message{Conversation: proto.String("/agent ephemeral task")},
-			},
-		},
-	}
-	ephExt := ExtractMessageEvent(ephEvt, conn.selfJID, conn.selfLID, conn.store)
-	if !ephExt.Message.Ephemeral {
-		t.Fatalf("expected Ephemeral=true")
-	}
-	deliverLive(conn, ephExt.Message, Chat{Kind: "dm"})
-
-	// 5. View-once message via ExtractMessageEvent.
+	// 4. View-once message via ExtractMessageEvent must NOT trigger.
 	voEvt := &events.Message{
 		Info: types.MessageInfo{
 			MessageSource: types.MessageSource{
@@ -595,7 +572,7 @@ func TestAgentNonTriggerGuardsAndRestartDeduplication(t *testing.T) {
 	}
 	deliverLive(conn, voExt.Message, Chat{Kind: "dm"})
 
-	// 6. Stale message (older than since / >10 minutes old).
+	// 5. Stale message (older than since / >10 minutes old).
 	deliverLive(conn, Message{
 		ChatJID:   "12025550101@s.whatsapp.net",
 		ID:        "OLD1",
@@ -610,7 +587,7 @@ func TestAgentNonTriggerGuardsAndRestartDeduplication(t *testing.T) {
 		t.Fatalf("none of the blocked cases should trigger, got %d starts", got)
 	}
 
-	// 7. Trigger a valid message, then restart Conn with same dataDir and verify no duplicate processing.
+	// 6. Trigger a valid message, then restart Conn with same dataDir and verify no duplicate processing.
 	deliverLive(conn, Message{
 		ChatJID:   "12025550101@s.whatsapp.net",
 		ID:        "VALID1",
@@ -960,5 +937,128 @@ func TestAgentSettingsValidation(t *testing.T) {
 		if err := ValidateConfigJSON(json.RawMessage(tc.raw)); err == nil {
 			t.Errorf("%s: expected validation error, got nil", tc.name)
 		}
+	}
+}
+
+func TestAgentDisappearingMessagesWorkAndCarryExpiration(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Agent = true
+	conn, be, fh, _, now := setupAgentTest(t, cfg, "")
+
+	const chatTTL uint32 = 86400 // 24h disappearing chat
+
+	// 1. Live disappearing message (EphemeralMessage wrapper + ContextInfo.Expiration) triggers /agent normally.
+	ephEvt := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:     types.NewJID("12025550101", ServerUser),
+				Sender:   types.NewJID("12025550199", ServerUser),
+				IsFromMe: true,
+			},
+			ID:        "EPH1",
+			Timestamp: *now,
+		},
+		Message: &waE2E.Message{
+			EphemeralMessage: &waE2E.FutureProofMessage{
+				Message: &waE2E.Message{
+					ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+						Text: proto.String("/agent check disappearing chat"),
+						ContextInfo: &waE2E.ContextInfo{
+							Expiration: proto.Uint32(chatTTL),
+						},
+					},
+				},
+			},
+		},
+	}
+	ext := ExtractMessageEvent(ephEvt, conn.selfJID, conn.selfLID, conn.store)
+	if ext.Kind != "message" || ext.Message.EphemeralExpiration != chatTTL {
+		t.Fatalf("expected extracted disappearing message with expiration %d, got %+v", chatTTL, ext)
+	}
+	deliverLive(conn, ext.Message, Chat{Kind: "dm", Name: "Alice"})
+	if fh.countPath(http.MethodPost, "/api/v1/assistant/conversations") != 1 {
+		t.Fatalf("live disappearing message must trigger /agent")
+	}
+
+	// 2. Reply quotes EPH1 and carries the exact same disappearing expiration timer.
+	if _, err := conn.Call(context.Background(), spec.AgentReplyTool, json.RawMessage(`{"request":"EPH1","text":"Done in disappearing chat."}`)); err != nil {
+		t.Fatalf("reply to disappearing message failed: %v", err)
+	}
+	if len(be.sentTexts) != 1 || be.sentTexts[0].replyTo != "EPH1" || be.sentTexts[0].ephemeralExpiration != chatTTL {
+		t.Fatalf("expected reply to quote EPH1 with expiration=%d, got %+v", chatTTL, be.sentTexts)
+	}
+	replyID := be.sentTexts[0].id
+
+	// Verify wire protobuf builder sets ContextInfo.Expiration for disappearing quoted replies.
+	wireMsg := buildSendTextMessage("12025550101@s.whatsapp.net", conn.selfJID, "hello", &ext.Message)
+	if wireMsg.GetExtendedTextMessage().GetContextInfo().GetExpiration() != chatTTL {
+		t.Fatalf("wire protobuf missing disappearing expiration=%d: %+v", chatTTL, wireMsg)
+	}
+
+	// 3. Quoting the reply in the disappearing chat continues the same session.
+	followEvt := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:     types.NewJID("12025550101", ServerUser),
+				Sender:   types.NewJID("12025550199", ServerUser),
+				IsFromMe: true,
+			},
+			ID:        "EPH2",
+			Timestamp: now.Add(time.Minute),
+		},
+		Message: &waE2E.Message{
+			EphemeralMessage: &waE2E.FutureProofMessage{
+				Message: &waE2E.Message{
+					ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+						Text: proto.String("/agent follow up"),
+						ContextInfo: &waE2E.ContextInfo{
+							StanzaID:    proto.String(replyID),
+							Participant: proto.String(conn.selfJID),
+							Expiration:  proto.Uint32(chatTTL),
+						},
+					},
+				},
+			},
+		},
+	}
+	followExt := ExtractMessageEvent(followEvt, conn.selfJID, conn.selfLID, conn.store)
+	deliverLive(conn, followExt.Message, Chat{Kind: "dm"})
+	if fh.countPath(http.MethodPost, "/sess_1/messages") != 1 {
+		t.Fatalf("expected quoting disappearing reply to continue sess_1")
+	}
+
+	// 4. /stop in disappearing chat stops the session and replies with the same disappearing expiration.
+	stopEvt := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:     types.NewJID("12025550101", ServerUser),
+				Sender:   types.NewJID("12025550199", ServerUser),
+				IsFromMe: true,
+			},
+			ID:        "EPH_STOP",
+			Timestamp: now.Add(2 * time.Minute),
+		},
+		Message: &waE2E.Message{
+			EphemeralMessage: &waE2E.FutureProofMessage{
+				Message: &waE2E.Message{
+					ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+						Text: proto.String("/stop"),
+						ContextInfo: &waE2E.ContextInfo{
+							StanzaID:    proto.String("EPH2"),
+							Participant: proto.String(conn.selfJID),
+							Expiration:  proto.Uint32(chatTTL),
+						},
+					},
+				},
+			},
+		},
+	}
+	stopExt := ExtractMessageEvent(stopEvt, conn.selfJID, conn.selfLID, conn.store)
+	deliverLive(conn, stopExt.Message, Chat{Kind: "dm"})
+	if fh.countPath(http.MethodPost, "/api/v1/assistant/conversations/sess_1/stop") != 1 {
+		t.Fatalf("expected /stop in disappearing chat to stop sess_1")
+	}
+	if len(be.sentTexts) != 2 || be.sentTexts[1].replyTo != "EPH_STOP" || be.sentTexts[1].ephemeralExpiration != chatTTL {
+		t.Fatalf("expected /stop reply to carry expiration=%d, got %+v", chatTTL, be.sentTexts)
 	}
 }

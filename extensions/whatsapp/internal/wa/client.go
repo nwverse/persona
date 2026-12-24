@@ -548,6 +548,49 @@ func (w *waClient) activeClient() (*whatsmeow.Client, error) {
 	return cli, nil
 }
 
+func buildSendTextMessage(chatJID, selfJID, text string, replyTo *Message) *waE2E.Message {
+	if replyTo != nil && replyTo.ID != "" {
+		participant := replyTo.SenderJID
+		if replyTo.Mine && selfJID != "" {
+			participant = selfJID
+		}
+		if participant == "" && !IsGroupJID(chatJID) {
+			participant = chatJID
+		}
+		quotedText := replyTo.Text
+		if quotedText == "" {
+			quotedText = "[消息]"
+		}
+		ci := &waE2E.ContextInfo{
+			StanzaID:      proto.String(replyTo.ID),
+			Participant:   proto.String(participant),
+			QuotedMessage: &waE2E.Message{Conversation: proto.String(quotedText)},
+		}
+		if replyTo.EphemeralExpiration > 0 {
+			ci.Expiration = proto.Uint32(replyTo.EphemeralExpiration)
+		}
+		return &waE2E.Message{
+			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+				Text:        proto.String(text),
+				ContextInfo: ci,
+			},
+		}
+	}
+	if replyTo != nil && replyTo.EphemeralExpiration > 0 {
+		return &waE2E.Message{
+			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+				Text: proto.String(text),
+				ContextInfo: &waE2E.ContextInfo{
+					Expiration: proto.Uint32(replyTo.EphemeralExpiration),
+				},
+			},
+		}
+	}
+	return &waE2E.Message{
+		Conversation: proto.String(text),
+	}
+}
+
 func (w *waClient) SendText(ctx context.Context, chatJID, text string, replyTo *Message) (SendReceipt, error) {
 	cli, err := w.activeClient()
 	if err != nil {
@@ -557,34 +600,8 @@ func (w *waClient) SendText(ctx context.Context, chatJID, text string, replyTo *
 	if err != nil {
 		return SendReceipt{}, err
 	}
-	var msg *waE2E.Message
-	if replyTo != nil && replyTo.ID != "" {
-		participant := replyTo.SenderJID
-		if replyTo.Mine {
-			participant = CanonicalJIDFromTypes(cli.Store.GetJID())
-		}
-		if participant == "" && !IsGroupJID(chatJID) {
-			participant = chatJID
-		}
-		quotedText := replyTo.Text
-		if quotedText == "" {
-			quotedText = "[消息]"
-		}
-		msg = &waE2E.Message{
-			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
-				Text: proto.String(text),
-				ContextInfo: &waE2E.ContextInfo{
-					StanzaID:      proto.String(replyTo.ID),
-					Participant:   proto.String(participant),
-					QuotedMessage: &waE2E.Message{Conversation: proto.String(quotedText)},
-				},
-			},
-		}
-	} else {
-		msg = &waE2E.Message{
-			Conversation: proto.String(text),
-		}
-	}
+	selfJID := CanonicalJIDFromTypes(cli.Store.GetJID())
+	msg := buildSendTextMessage(chatJID, selfJID, text, replyTo)
 	resp, err := cli.SendMessage(ctx, to, msg)
 	if err != nil {
 		return SendReceipt{}, err

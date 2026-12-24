@@ -313,7 +313,7 @@ func trustedScopeRank(scope string) int {
 }
 
 func (a *agentRunner) matchTrustedAgent(m Message, cfg Config, chatJID, chatKind string) (task, matchedPrefix string, route *agentPrefixRoute, ok bool) {
-	if m.Mine || m.Edited || m.Ephemeral || m.ViewOnce || m.Type == "SYSTEM" || chatJID == "" {
+	if m.Mine || m.Edited || m.ViewOnce || m.Type == "SYSTEM" || chatJID == "" {
 		return "", "", nil, false
 	}
 	if len(cfg.AgentTrustedRules) == 0 {

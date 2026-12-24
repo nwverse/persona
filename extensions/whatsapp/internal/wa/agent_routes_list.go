@@ -52,7 +52,7 @@ func whatsappAgentRoutesList(m Message, cfg Config) bool {
 		return false
 	}
 	prefix := cfg.agentRoutesListPrefix()
-	if prefix == "" || !m.Mine || m.Edited || m.Ephemeral || m.ViewOnce || m.Type == "SYSTEM" {
+	if prefix == "" || !m.Mine || m.Edited || m.ViewOnce || m.Type == "SYSTEM" {
 		return false
 	}
 	if agentReplyText(m.Text, cfg.agentReplySuffix()) {

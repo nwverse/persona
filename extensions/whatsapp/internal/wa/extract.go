@@ -112,8 +112,9 @@ func ExtractMessageEvent(evt *events.Message, selfPN, selfLID string, r JIDResol
 	if hasInnerViewOnce(msg) {
 		flags.viewOnce = true
 	}
-	if ctxInfo != nil && ctxInfo.GetExpiration() > 0 {
-		flags.ephemeral = true
+	var ephemeralExpiration uint32
+	if ctxInfo != nil {
+		ephemeralExpiration = ctxInfo.GetExpiration()
 	}
 
 	var replyID, replySender, replyText string
@@ -147,25 +148,25 @@ func ExtractMessageEvent(evt *events.Message, selfPN, selfLID string, r JIDResol
 	}
 
 	rec := Message{
-		ChatJID:           chatJID,
-		ID:                info.ID,
-		SenderJID:         senderJID,
-		SenderAltJID:      senderAlt,
-		SenderName:        strings.TrimSpace(info.PushName),
-		Mine:              info.IsFromMe,
-		Type:              msgType,
-		Text:              text,
-		At:                info.Timestamp.UTC(),
-		ReplyToID:         replyID,
-		ReplyToSender:     replySender,
-		ReplyToText:       replyText,
-		MentionedMe:       mentionedMe,
-		MentionsSelf:      mentionsSelf,
-		SelfMentionTokens: selfMentionTokens,
-		Ephemeral:         flags.ephemeral,
-		ViewOnce:          flags.viewOnce,
-		Edited:            evt.IsEdit || flags.edited,
-		Media:             media,
+		ChatJID:             chatJID,
+		ID:                  info.ID,
+		SenderJID:           senderJID,
+		SenderAltJID:        senderAlt,
+		SenderName:          strings.TrimSpace(info.PushName),
+		Mine:                info.IsFromMe,
+		Type:                msgType,
+		Text:                text,
+		At:                  info.Timestamp.UTC(),
+		ReplyToID:           replyID,
+		ReplyToSender:       replySender,
+		ReplyToText:         replyText,
+		MentionedMe:         mentionedMe,
+		MentionsSelf:        mentionsSelf,
+		SelfMentionTokens:   selfMentionTokens,
+		EphemeralExpiration: ephemeralExpiration,
+		ViewOnce:            flags.viewOnce,
+		Edited:              evt.IsEdit || flags.edited,
+		Media:               media,
 	}
 	return ExtractedEvent{
 		Kind:     "message",
