@@ -102,7 +102,7 @@ test "the Agents title and each of its buttons do their own thing" {
     expect(state("agentFilter") == "needs_you" && state("current") == "inbox")
     expectEvent("navigate", count: 0)
     tap("agents-new")
-    expectEvent("openPath", args: ["/agents"], count: 1)
+    expectEvent("openPath", args: ["/agents/new"], count: 1)
     expectEvent("navigate", count: 0)
     tap("agents-title")
     expect(state("current") == "agent-list")
@@ -264,7 +264,7 @@ test "the Persona and Agents titles carry the web's new chat and new agent butto
     tap("chats-new")
     expectEvent("openPath", args: ["/persona/new"], count: 1)
     tap("agents-new")
-    expectEvent("openPath", args: ["/agents"], count: 1)
+    expectEvent("openPath", args: ["/agents/new"], count: 1)
 }
 
 test "the usage row opens the subscription limits popover and closes it again" {
