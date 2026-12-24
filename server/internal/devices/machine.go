@@ -951,7 +951,7 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		return err
 	}
 	// A peer is reported online for the handshake before it has received its managed launcher catalog.
-	if method == assistantwire.DeviceLaunchersModels && launchersReady != nil {
+	if runsLauncher(method) && launchersReady != nil && m.awaitsCatalog(ctx, method, launchersReady) {
 		select {
 		case <-launchersReady:
 		case <-p.Done():
@@ -1737,4 +1737,38 @@ func legacyRunnerCount(info proto.NodeInfo, online bool) int {
 		}
 	}
 	return len(sessions)
+}
+
+// runsLauncher: method has the node run a launcher, or say what one is. A new node method that does either belongs
+// here, or in devicewire.LauncherParam when the node reads the name from `launcher` or `name`.
+func runsLauncher(method string) bool {
+	if devicewire.IsSessionStart(method) || devicewire.LauncherParam(method) != "" {
+		return true
+	}
+	switch method {
+	// These name a launcher too.
+	case "session.switch", "session.modes", "session.a2a.send", "panes.agent", "model.run", "launchers.show",
+		"launchers.repair", "assistant.content", "assistant.segment.check", "assistant.segment.prepare",
+		assistantwire.DeviceAssistantAnswerAgain, assistantwire.DeviceAssistantResumeTurn, assistantwire.DeviceChannelStart,
+		assistantwire.DeviceCLICapabilities, assistantwire.DeviceSkillInspect, "skills.list",
+		// These name none, and run or read the one on the session's record.
+		"session.a2a.wake", "session.fork", "session.skills", "assistant.compact", proto.ClaudeTakeoverPrepare, proto.ClaudeTakeoverCommit:
+		return true
+	}
+	return false
+}
+
+// awaitsCatalog: method waits until this connection has its launcher catalog (sent). Model discovery always does; the
+// others only where the computer has a launcher of its own CLI registered (#4406), which its node would run as its
+// shell launcher of the same name until told. That is asked only while the catalog is still on its way.
+func (m *Machine) awaitsCatalog(ctx context.Context, method string, sent <-chan struct{}) bool {
+	if method == assistantwire.DeviceLaunchersModels {
+		return true
+	}
+	select {
+	case <-sent:
+		return false
+	default:
+	}
+	return m.d.opts.LocalLaunchers != nil && m.d.opts.LocalLaunchers(ctx, m.cfg.ID)
 }

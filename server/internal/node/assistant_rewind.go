@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -536,29 +537,19 @@ func (n *Node) runtimeRewindCaps(s *proto.Session, st sessionState, isAssistant 
 
 // sessionBranches returns read-only Claude JSONL branch summaries for session id (session.branches RPC).
 func (n *Node) sessionBranches(id string) ([]proto.BranchPoint, error) {
-	f, err := n.file(id)
-	if err != nil {
-		return nil, nil
-	}
-	_, _, _ = f.RefreshSpan()
-	return f.BranchPoints(), nil
+	return nodeassistant.SessionBranches(w12BranchDeps{n: n}, id)
 }
 
 // sessionBranchSubtree returns the items of one abandoned Claude JSONL subtree (session.branch_subtree RPC).
 func (n *Node) sessionBranchSubtree(id, rootUUID string, foldWork bool) (map[string]any, error) {
-	f, err := n.file(id)
-	if err != nil {
-		return nil, err
-	}
-	_, _, _ = f.RefreshSpan()
-	items, partial, err := f.BranchSubtree(rootUUID, foldWork)
+	subtree, err := nodeassistant.BranchSubtree(w12BranchDeps{n: n}, id, rootUUID, foldWork)
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{
-		"root_uuid": rootUUID,
-		"items":     items,
-		"partial":   partial,
+		"root_uuid": subtree.RootUUID(),
+		"items":     subtree.Items(),
+		"partial":   subtree.Partial(),
 	}, nil
 }
 
@@ -734,3 +725,17 @@ func init() {
 		})
 	})
 }
+
+// ---- W12-2 adapters merged from assistant_w12_2_rewind_forward.go ----
+
+// Wave 12-2 adapter for the read-only rewind branch cores moved into
+// internal/node/assistant. Transcript file lookup stays on the Node; the
+// subpackage works with the returned transcript.File and typed proto items.
+
+type w12BranchDeps struct{ n *Node }
+
+func (d w12BranchDeps) OpenTranscript(id string) (*transcript.File, error) {
+	return d.n.file(id)
+}
+
+var _ nodeassistant.BranchDeps = w12BranchDeps{}

@@ -138,9 +138,8 @@ type Node struct {
 	// desktopSeen: when someone was found attending a session in Claude's desktop app (claudedesktop_unread.go).
 	desktopSeen desktopSeenStore
 
-	// bootAt: when this node started; hostBootAt: OS boot time when known (zero in unit tests without node.New).
-	bootAt     time.Time
-	hostBootAt time.Time
+	// boot: when this node and, when known, its computer started (zero in unit tests without node.New).
+	boot struct{ node, host time.Time }
 
 	// claudeStart, claudeReady: when set, how long a start waits for the shell to run claude, then for claude's
 	// input box, in place of claudeStartWait and claudeReadyWait (tests; claudeready.go). readyPoll replaces only
@@ -722,19 +721,17 @@ func New(version string, args ...any) (*Node, error) {
 		return nil, err
 	}
 	n := &Node{
-		Version:    version,
-		bootAt:     time.Now().UTC(),
-		hostBootAt: sysmon.BootTime(),
-		home:       home,
-		dir:        dir,
-		exe:        exe,
-		bin:        bin,
-		logger:     log.New(errreport.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
-		files:      map[string]*transcript.File{},
-		paths:      map[string]string{},
-		watches:    map[string]*watch{},
-		agents:     map[string]host.Agent{},
-		panes:      map[string]string{},
+		Version: version,
+		home:    home,
+		dir:     dir,
+		exe:     exe,
+		bin:     bin,
+		logger:  log.New(errreport.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
+		files:   map[string]*transcript.File{},
+		paths:   map[string]string{},
+		watches: map[string]*watch{},
+		agents:  map[string]host.Agent{},
+		panes:   map[string]string{},
 
 		metas:    map[string]quickMeta{},
 		bgScans:  map[string]*bgScan{},
@@ -751,6 +748,7 @@ func New(version string, args ...any) (*Node, error) {
 		codices:             newCodexRegistry(),
 		runtimes:            newRuntimeRegistry(),
 	}
+	n.boot.node, n.boot.host = time.Now().UTC(), sysmon.BootTime()
 	// The screen-share module's per-node media service (live video, Phone Screen, RFB login). The host reads n's mux,
 	// logger, awake hold and screen sessions lazily (n.streams is built when the node starts serving), so it is safe to
 	// construct here. Nil in a build without the module; the switch is applied at each use via screenMedia().

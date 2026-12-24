@@ -1163,7 +1163,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 				// Codex may come up behind its own update offer, whose default is Update now: the next Enter (a
 				// message, a /compact) would install it and quit Codex (#11316). Skipped as a new start skips it.
 				n.settleCodexStartup(wait, pane)
-				n.state.confirmPaneRun(id, pane, n.bootAt)
+				n.state.confirmPaneRun(id, pane, n.boot.node)
 				keepReports = true
 				return nil
 			}

@@ -654,6 +654,7 @@ go server/internal/assistant/turnresume core
 go server/internal/assistant/uiplacements core
 go server/internal/assistant/uiplacements/uiplacementsadapt core
 go server/internal/assistant/uiplacements/uiplacementshttp core
+go server/internal/assistant/uiplacements/usage core
 go server/internal/assistant/undelivered core
 go server/internal/assistant/undeliveredbg core
 go server/internal/assistant/urgentcall core
@@ -831,6 +832,7 @@ go server/internal/hub/swarmhttptest core
 go server/internal/hub/taskcaps core
 go server/internal/hub/todoids core
 go server/internal/hub/transcripttext core
+go server/internal/hub/uiplacements/usagetest core
 go server/internal/hub/updateprogram core
 go server/internal/hub/updateprogram/upgradetest core
 go server/internal/hubcli core
