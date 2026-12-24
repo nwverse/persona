@@ -69,12 +69,18 @@ type part struct {
 
 var (
 	boxChips = lazyre.New(`\[(Image|Pasted text) #\d+[^\]]*\]`)
-	dropped  = []*lazyre.Regexp{
+	// tuiImageMarkers is the assistant terminal bridge's own "[Image attached: <temp path>]" line
+	// (assistant_tui_run.go): it types each image as that path text, and the transcript keeps the line without an
+	// image item. Only the bridge's generated form (its private persona-tui temp directory and image-N-I file) is
+	// dropped; a person typing a similar note keeps its words.
+	tuiImageMarkers = lazyre.New(`\[Image attached: [^\]]*persona-tui-[^\]]*image-\d+-\d+\.(?:png|jpe?g|gif|webp)\]`)
+	dropped         = []*lazyre.Regexp{
 		transcript.ViewErrorsRe,                                  // the assistant's view feedback before the message
 		lazyre.New(`(?s)<system-reminder>.*?</system-reminder>`), // a hook's context on the user's line
 		lazyre.New(`(?s)<attached_images>.*?</attached_images>`),
 		lazyre.New(`<[\\/]*pasted_content[^>]*>`),
-		boxChips, // [Image #1], [Pasted text #2 …]
+		boxChips,        // [Image #1], [Pasted text #2 …]
+		tuiImageMarkers, // [Image attached: …/persona-tui-…/image-1-0.png]
 	}
 )
 
