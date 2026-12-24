@@ -2239,6 +2239,7 @@ func (s *Service) setOutboundChoice(ctx context.Context, v json.RawMessage, key,
 			}
 			s.settingsChanged(ctx)
 			if invalidateLark {
+				s.mcpChanges.Notify()
 				_, _ = s.invalidateAssistantLark(ctx)
 			}
 			return fmt.Sprintf("%s is %s from the next outbound message on.", key, after), nil
@@ -2264,7 +2265,7 @@ func (s *Service) setOutboundDocBriefMode(ctx context.Context, v json.RawMessage
 	return s.setOutboundChoice(ctx, v, outboundDocBriefModeKey, "assistant-settings_tool.change_outbound_doc_brief_mode",
 		"value must be off, shadow or enforce", outboundDocBriefMode(s, ctx).String(),
 		func(r string) (string, bool) { m, ok := outboundcompose.ParseMode(r); return m.String(), ok },
-		func(st *Settings, val string) { st.OutboundDocBriefMode = &val }, false)
+		func(st *Settings, val string) { st.OutboundDocBriefMode = &val }, true)
 }
 
 // setMemoryEntityNonMain opens entity-mentioned memory outside the main chat.

@@ -441,7 +441,7 @@
   "cap_inspect_skill_source_extension": "扩展",
   "cap_inspect_skill_source_user": "用户",
   "cap_inspect_skill_source_cli": "本地 CLI",
-  "cap_inspect_files_total": "{count} 个文件 · {size}",
+  "cap_inspect_files_total_other": "{count} 个文件 · {size}",
   "cap_inspect_files_label": "技能文件列表",
   "cap_inspect_view_mode_label": "内容视图模式",
   "cap_inspect_view_rendered": "渲染视图",

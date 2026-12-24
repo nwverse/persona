@@ -129,7 +129,7 @@
   "revoke": "取り消し",
   "revoke_other_browsers": "ほかのブラウザーを取り消し",
   "confirm_revoke_other_browsers": "すべて取り消す",
-  "revoked_other_browsers_toast": "{count}件のブラウザーを取り消しました",
+  "revoked_other_browsers_toast_other": "{count}件のブラウザーを取り消しました",
   "devices_title": "デバイス {count}",
   "devices_group_browsers": "ブラウザー {count}",
   "devices_group_links": "コンピューター {count}",
