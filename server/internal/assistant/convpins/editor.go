@@ -150,6 +150,21 @@ func DirectionLimitError(maxLeaders int) error {
 	return i18n.Err("assistant-conversations.direction_limit", i18n.Args{"max": maxLeaders})
 }
 
+type localizedSentinelError struct {
+	sentinel error
+	message  error
+}
+
+func (e localizedSentinelError) Error() string           { return e.message.Error() }
+func (e localizedSentinelError) Text(l i18n.Lang) string { return i18n.Localize(e.message, l) }
+func (e localizedSentinelError) Unwrap() []error         { return []error{e.sentinel, e.message} }
+
+// WrapLocalized attaches a localized message to sentinel while preserving errors.Is(err, sentinel)
+// and per-request i18n.Localize translation.
+func WrapLocalized(sentinel, message error) error {
+	return localizedSentinelError{sentinel: sentinel, message: message}
+}
+
 // Promote defaults a new direction to pinned. Repeated requests respect an
 // explicit unpin, and a full list never prevents promotion.
 func Promote(ctx context.Context, write settings.ProfileEdit, pins *[]assistantwire.ConversationPin, leaders *[]string,

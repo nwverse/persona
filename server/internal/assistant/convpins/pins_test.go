@@ -125,10 +125,19 @@ func TestPromoteDirectionLimitLocalized(t *testing.T) {
 	if added || err == nil {
 		t.Fatalf("Promote at limit = (%v, %v), want error", added, err)
 	}
+	sentinel := errors.New("conflict")
+	wrapped := WrapLocalized(sentinel, DirectionLimitError(100))
+	if !errors.Is(wrapped, sentinel) {
+		t.Fatal("WrapLocalized dropped sentinel")
+	}
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		want := i18n.T(lang, "assistant-conversations.direction_limit", i18n.Args{"max": 2})
 		if got := i18n.Localize(err, lang); got != want {
 			t.Fatalf("%s Promote limit error = %q, want %q", lang, got, want)
+		}
+		want100 := i18n.T(lang, "assistant-conversations.direction_limit", i18n.Args{"max": 100})
+		if got := i18n.Localize(wrapped, lang); got != want100 {
+			t.Fatalf("%s WrapLocalized error = %q, want %q", lang, got, want100)
 		}
 	}
 }

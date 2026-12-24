@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // Outside directions (#8236) have an ordinary direction record and current-leader membership, but deliberately no
@@ -25,14 +24,6 @@ var (
 	errDirectionInvalid  = errors.New("invalid direction")
 	errDirectionConflict = errors.New("direction conflict")
 )
-
-type directionConflictError struct {
-	msg error
-}
-
-func (e directionConflictError) Error() string           { return e.msg.Error() }
-func (e directionConflictError) Text(l i18n.Lang) string { return i18n.Localize(e.msg, l) }
-func (e directionConflictError) Unwrap() []error         { return []error{errDirectionConflict, e.msg} }
 
 type directionCreateInput struct {
 	Name      string `json:"name"`
@@ -92,7 +83,7 @@ func (s *Service) createOutsideDirection(ctx context.Context, in directionCreate
 		var fenceWait chan struct{}
 		_, err = s.updateSettingsSave(ctx, func(v *Settings) error {
 			if len(v.Leaders) >= leadersMost {
-				return directionConflictError{msg: convpins.DirectionLimitError(leadersMost)}
+				return convpins.WrapLocalized(errDirectionConflict, convpins.DirectionLimitError(leadersMost))
 			}
 			if slices.Contains(v.Leaders, id) {
 				return fmt.Errorf("%w: direction id already exists", errDirectionConflict)

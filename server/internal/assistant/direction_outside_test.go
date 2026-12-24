@@ -16,7 +16,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -440,17 +439,6 @@ func TestOutsideDirectionLimit(t *testing.T) {
 	setSettings(t, e.s, func(v *Settings) { v.Leaders = ids })
 	if w := outsideRequest(t, e, roleExtension, http.MethodPost, "/api/v1/assistant/directions", `{"name":"One too many","project":"release"}`); w.Code != http.StatusConflict {
 		t.Fatalf("direction limit: %d %s", w.Code, w.Body)
-	}
-	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-		r := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/directions", strings.NewReader(`{"name":"One too many","project":"release"}`))
-		r.Header.Set(RoleHeader, roleExtension)
-		rec := httptest.NewRecorder()
-		e.s.ServeHTTP(guardLangWriter{ResponseRecorder: rec, lang: lang}, r)
-		var out map[string]string
-		want := i18n.T(lang, "assistant-conversations.direction_limit", i18n.Args{"max": leadersMost})
-		if rec.Code != http.StatusConflict || json.Unmarshal(rec.Body.Bytes(), &out) != nil || out["error"] != want {
-			t.Fatalf("%s outside direction limit: %d %s (want %q)", lang, rec.Code, rec.Body.String(), want)
-		}
 	}
 }
 

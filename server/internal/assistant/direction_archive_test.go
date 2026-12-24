@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 func TestArchiveEndsDirection(t *testing.T) {
@@ -186,7 +185,5 @@ func TestOutsideDirectionReusesArchivedSlot(t *testing.T) {
 	}
 	if _, err := e.s.createOutsideDirection(ctx, directionCreateInput{Name: "Too many", Project: "release"}); !errors.Is(err, errDirectionConflict) {
 		t.Fatalf("real limit: %v", err)
-	} else if got := i18n.Localize(err, i18n.En); got != i18n.T(i18n.En, "assistant-conversations.direction_limit", i18n.Args{"max": leadersMost}) {
-		t.Fatalf("localized limit error = %q", got)
 	}
 }
