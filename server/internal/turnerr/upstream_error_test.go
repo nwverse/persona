@@ -231,3 +231,27 @@ func TestClassifyUpstreamErrorPrecedenceAndBoundaries(t *testing.T) {
 		t.Fatalf("TurnErrorCode(503 no_account) = %q, want %q", got, proto.TurnErrorUpstreamUnavailable)
 	}
 }
+
+// A row with no error text is answered before any text is read (every session of a list round is asked): the answers
+// are the ones reading the empty text gave.
+func TestTransientWithoutErrorText(t *testing.T) {
+	if turnerr.TransientError("") {
+		t.Error("TransientError(\"\") = true")
+	}
+	for _, kind := range []string{"", proto.TurnErrorTransient, proto.TurnErrorUser, proto.TurnErrorUsageLimit} {
+		for _, code := range []string{"", proto.TurnErrorRateLimited, proto.TurnErrorAuthFailed} {
+			c := proto.Session{SessionID: "s1", Status: proto.StatusDone, TurnErrorKind: kind, TurnErrorCode: code}
+			wantLimited := code == proto.TurnErrorRateLimited && (kind == "" || kind == proto.TurnErrorTransient)
+			if got := turnerr.TransientRateLimited(c); got != wantLimited {
+				t.Errorf("TransientRateLimited(kind %q, code %q) = %v, want %v", kind, code, got, wantLimited)
+			}
+			if got, want := turnerr.TurnErrorTransient(c), kind == proto.TurnErrorTransient || wantLimited; got != want {
+				t.Errorf("TurnErrorTransient(kind %q, code %q) = %v, want %v", kind, code, got, want)
+			}
+		}
+	}
+	resets := proto.Session{SessionID: "s1", TurnErrorCode: proto.TurnErrorRateLimited, TurnErrorResumes: true}
+	if turnerr.TransientRateLimited(resets) {
+		t.Error("a limit that resumes by itself is not a throttle to back off from")
+	}
+}
