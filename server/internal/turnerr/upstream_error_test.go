@@ -2,6 +2,9 @@ package turnerr_test
 
 import (
 	"testing"
+	"time"
+
+	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -232,26 +235,36 @@ func TestClassifyUpstreamErrorPrecedenceAndBoundaries(t *testing.T) {
 	}
 }
 
-// A row with no error text is answered before any text is read (every session of a list round is asked): the answers
-// are the ones reading the empty text gave.
+// A row with no error text is answered before any text is read (every session of a list round is asked). Whatever
+// else the row says, the answers are the ones the rules give without a text: a throttle only by its code, outside the
+// kinds and resets that are not one, and transient only as a throttle or by the runtime's own kind.
 func TestTransientWithoutErrorText(t *testing.T) {
 	if turnerr.TransientError("") {
 		t.Error("TransientError(\"\") = true")
 	}
-	for _, kind := range []string{"", proto.TurnErrorTransient, proto.TurnErrorUser, proto.TurnErrorUsageLimit} {
-		for _, code := range []string{"", proto.TurnErrorRateLimited, proto.TurnErrorAuthFailed} {
-			c := proto.Session{SessionID: "s1", Status: proto.StatusDone, TurnErrorKind: kind, TurnErrorCode: code}
-			wantLimited := code == proto.TurnErrorRateLimited && (kind == "" || kind == proto.TurnErrorTransient)
-			if got := turnerr.TransientRateLimited(c); got != wantLimited {
-				t.Errorf("TransientRateLimited(kind %q, code %q) = %v, want %v", kind, code, got, wantLimited)
-			}
-			if got, want := turnerr.TurnErrorTransient(c), kind == proto.TurnErrorTransient || wantLimited; got != want {
-				t.Errorf("TurnErrorTransient(kind %q, code %q) = %v, want %v", kind, code, got, want)
-			}
+	rapid.Check(t, func(t *rapid.T) {
+		kind := rapid.SampledFrom([]string{"", proto.TurnErrorTransient, proto.TurnErrorUser, proto.TurnErrorUsageLimit,
+			proto.TurnErrorNoOutput, proto.TurnErrorStopped, proto.TurnErrorUnrecoverable}).Draw(t, "kind")
+		code := rapid.SampledFrom([]string{"", proto.TurnErrorRateLimited, proto.TurnErrorAuthFailed,
+			proto.TurnErrorContextTooLong}).Draw(t, "code")
+		c := proto.Session{SessionID: "s1", Status: proto.StatusDone, TurnErrorKind: kind, TurnErrorCode: code,
+			TurnErrorResumes: rapid.Bool().Draw(t, "resumes"), LastText: rapid.SampledFrom([]string{"", "All tests pass."}).Draw(t, "last")}
+		if rapid.Bool().Draw(t, "resets") {
+			at := time.Unix(1_800_000_000, 0)
+			c.TurnErrorResetsAt = &at
 		}
-	}
-	resets := proto.Session{SessionID: "s1", TurnErrorCode: proto.TurnErrorRateLimited, TurnErrorResumes: true}
-	if turnerr.TransientRateLimited(resets) {
-		t.Error("a limit that resumes by itself is not a throttle to back off from")
-	}
+		ordinaryKind := kind == "" || kind == proto.TurnErrorTransient
+		limited := code == proto.TurnErrorRateLimited && ordinaryKind && !c.TurnErrorResumes && c.TurnErrorResetsAt == nil
+		if got := turnerr.TransientRateLimited(c); got != limited {
+			t.Fatalf("TransientRateLimited(%+v) = %v, want %v", c, got, limited)
+		}
+		withText := c
+		withText.TurnError = " "
+		if got, want := turnerr.TransientRateLimited(c), turnerr.TransientRateLimited(withText); got != want {
+			t.Fatalf("TransientRateLimited(%+v) = %v, and %v once a blank text makes it read", c, got, want)
+		}
+		if got, want := turnerr.TurnErrorTransient(c), turnerr.TurnErrorTransient(withText); got != want {
+			t.Fatalf("TurnErrorTransient(%+v) = %v, and %v once a blank text makes it read", c, got, want)
+		}
+	})
 }

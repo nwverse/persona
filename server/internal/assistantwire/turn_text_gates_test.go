@@ -4,6 +4,10 @@ import (
 	"strings"
 	"testing"
 	"unicode"
+
+	"pgregory.net/rapid"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // gateTexts are error lines each classifier takes, near misses, and ordinary last words: every one is read both through
@@ -75,9 +79,7 @@ func TestClassifierGatesAnswerAsTheirPatterns(t *testing.T) {
 		{"InlineMediaBudgetCanonicalLine", InlineMediaBudgetCanonicalLine, func(s string) bool {
 			return inlineMediaBudgetCanonicalLineRe().MatchString(canonicalMedia(s))
 		}},
-		{"unsupportedAccountModel", func(s string) bool {
-			return strings.HasPrefix(s, "The '") && unsupportedAccountModel().MatchString(s)
-		}, func(s string) bool { return unsupportedAccountModel().MatchString(s) }},
+		{"CutOff", CutOff, cutOffByPatterns},
 	} {
 		matched := 0
 		for _, text := range gateTexts {
@@ -97,6 +99,63 @@ func TestClassifierGatesAnswerAsTheirPatterns(t *testing.T) {
 	}
 }
 
+// cutOffByPatterns is CutOff with every pattern run on its own, no literal looked for first.
+func cutOffByPatterns(answer string) bool {
+	answer = strings.TrimSpace(answer)
+	const sealedPrefix = "this conversation was compacted natively by "
+	if len(answer) >= len(sealedPrefix) && strings.EqualFold(answer[:len(sealedPrefix)], sealedPrefix) &&
+		proto.UnrecoverableTurnErrorCode(answer) != "" {
+		return true
+	}
+	media := answer
+	if rest, ok := strings.CutPrefix(media, "API Error:"); ok {
+		media = strings.TrimSpace(rest)
+	} else if rest, ok := strings.CutPrefix(media, "API 错误："); ok { // i18n-ignore: hub notice prefix
+		media = strings.TrimSpace(rest)
+	}
+	return startsWithAny(answer, APIErrorMarkers) || startsWithAny(answer, refusalMarkers) ||
+		usageLimitLine().MatchString(answer) || GatewayQuotaText(answer) || agyQuotaLine().MatchString(answer) ||
+		contextTooLongCanonicalLineRe().MatchString(answer) || inlineMediaBudgetCanonicalLineRe().MatchString(media) ||
+		unsupportedAccountModel().MatchString(answer)
+}
+
+// gateWords are the patterns' own words, in the spellings a fold or a near miss could take, and what stands around them.
+var gateWords = []string{"You've hit your ", "You’ve hit your ", "you", "session limit", " limit", " · resets 4pm", "Individual ",
+	"Third-party ", "quota reached", "QUOTA REACHED", "RESOURCE_EXHAUSTED (code 429): ", "⚠️ ", "⚠ ", "Prompt is too long",
+	"prompt iſ too long", "PROMPT IS TOO LONG", " · automatic compaction failed", ": no summary", " (timeout)", ".", "mediaResolve: ",
+	"MEDIARESOLVE:", "mediareſolve: ", "pre-invocation hook: x: ", "resolving message[3] media: ", "request inline media budget exceeded",
+	"Request Inline Media Budget Exceeded", "inline media budget exceeded", "request media exceeds limit", " 25165824", "API Error: ",
+	"API 错误：", "The '", "the '", "gpt-5", "' model is not supported when using ", "Codex", " ", "\n", "\t", "\r", "K", "ſ", "M", "p", "r", "'"} // i18n-ignore: hub notice prefix
+
+// Whatever the patterns' words are joined into, in either case and between other text, a classifier answers as its
+// pattern alone does: the literal looked for first never drops a line the pattern takes.
+func TestClassifierGatesNeverDropAMatch(t *testing.T) {
+	trimmed := strings.TrimSpace
+	rapid.Check(t, func(t *rapid.T) {
+		parts := rapid.SliceOfN(rapid.OneOf(rapid.SampledFrom(gateWords), rapid.StringN(0, 6, 24)), 0, 8).Draw(t, "parts")
+		s := strings.Join(parts, "")
+		switch rapid.IntRange(0, 3).Draw(t, "case") {
+		case 1:
+			s = strings.ToUpper(s)
+		case 2:
+			s = strings.ToLower(s)
+		}
+		for name, c := range map[string][2]func(string) bool{
+			"CutOff": {CutOff, cutOffByPatterns},
+			"UsageLimitText": {UsageLimitText, func(s string) bool {
+				return usageLimitLine().MatchString(trimmed(s)) || GatewayQuotaText(s) || agyQuotaLine().MatchString(trimmed(s))
+			}},
+			"AgyQuotaText":                {AgyQuotaText, func(s string) bool { return agyQuotaLine().MatchString(trimmed(s)) }},
+			"ContextTooLongCanonicalLine": {ContextTooLongCanonicalLine, func(s string) bool { return contextTooLongCanonicalLineRe().MatchString(trimmed(s)) }},
+			"InlineMediaBudgetErrorText":  {InlineMediaBudgetErrorText, func(s string) bool { return inlineMediaBudgetRe().MatchString(trimmed(s)) }},
+		} {
+			if got, want := c[0](s), c[1](s); got != want {
+				t.Fatalf("%s(%q) = %v, its pattern says %v", name, s, got, want)
+			}
+		}
+	})
+}
+
 // The checks by first letter read one byte, so the letters must fold only to their ASCII capitals: a pattern under (?i)
 // takes every rune of a letter's fold orbit ("s" is also U+017F).
 func TestGateLettersFoldWithinASCII(t *testing.T) {
@@ -105,17 +164,6 @@ func TestGateLettersFoldWithinASCII(t *testing.T) {
 			if f >= 0x80 {
 				t.Errorf("%q folds to %q, which a byte check misses", r, f)
 			}
-		}
-	}
-}
-
-// BenchmarkCutOff: CutOff on an agent's ordinary last words, as the manager asks it of every session of a list round.
-func BenchmarkCutOff(b *testing.B) {
-	text := strings.Repeat("the last words of the turn ", 8)
-	b.ReportAllocs()
-	for b.Loop() {
-		if CutOff(text) {
-			b.Fatal("ordinary words read as a cut-off turn")
 		}
 	}
 }
