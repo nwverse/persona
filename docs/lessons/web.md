@@ -1560,6 +1560,14 @@ Six parallel lanes (chat rendering, message actions, Agents list / Machines, Ter
 
 - Local storage is shared across tabs (#2792). Restoring accepted messages on every conversation visit is safe, but unconfirmed or failed entries need the original once-per-page, per-conversation guard: an entry written after this page opened may still be sending in another tab. Test both the initial restoration and later transcript updates, and reset the guard only when simulating a fresh page.
 
+## A delivered message must not depend on finding its copy
+
+A sent bubble goes once the transcript shows its copy, but the copy can be on a page that is not loaded, or written
+differently (the terminal runner types a picture as `[Image attached: <path>]`). The hub's receipt then turned the bubble
+back into a fresh send at every focus and reconnect, so it stayed under every newer turn, and the running turn above it was
+drawn as finished (`outgoing > 0`). A receipt plus a later message of the owner's in the transcript is enough to let the
+bubble go; without a receipt it always stays (`settle` in `web/src/lib/outbox.ts`).
+
 ## Composer cleared only after delivery (#1176)
 
 - Chat first shows a Sending bubble, then waits for `POST …/messages` (hub delivers to the Agent on that computer; cold start takes seconds). Previously the composer cleared only on success, leaving the same text in bubble and composer, looking unsent.
@@ -2544,11 +2552,3 @@ worker protocol plain structured-clone data (a compact HAST render IR, token IR,
 as page override rehype plugins stay on the main thread and run on the returned tree. Tests without `Worker` take the
 synchronous same-pipeline fallback; test the worker protocol with a fake `Worker` and the service directly
 (`createMarkdownWorkerService`), never by moving Mermaid into the worker — it needs layout in its isolated iframe.
-
-## A delivered message must not depend on finding its copy
-
-A sent bubble goes once the transcript shows its copy, but the copy can be on a page that is not loaded, or written
-differently (the terminal runner types a picture as `[Image attached: <path>]`). The hub's receipt then turned the bubble
-back into a fresh send at every focus and reconnect, so it stayed under every newer turn, and the running turn above it was
-drawn as finished (`outgoing > 0`). A receipt plus a later message of the owner's in the transcript is enough to let the
-bubble go; without a receipt it always stays (`settle` in `web/src/lib/outbox.ts`).
