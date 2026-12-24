@@ -126,6 +126,8 @@ func ServeDelete(
 		case isOutsidePending(err):
 			notifyBlocked(r.Context(), id, err)
 			apierr.WriteCode(w, http.StatusConflict, "outside_decision_pending", err)
+		case errors.Is(err, db.ErrCatchupInProgress):
+			apierr.WriteCode(w, http.StatusConflict, "catchup_in_progress", i18n.Err("assistant-todos.catchup_in_progress"))
 		default:
 			apierr.Write(w, http.StatusInternalServerError, err)
 		}
@@ -530,6 +532,8 @@ func WriteCancelError(w http.ResponseWriter, r *http.Request, err error) {
 		apierr.Write(w, http.StatusBadRequest, err)
 	case errors.Is(err, db.ErrConcernUnreported):
 		apierr.Write(w, http.StatusConflict, err)
+	case errors.Is(err, db.ErrCatchupInProgress):
+		apierr.WriteCode(w, http.StatusConflict, "catchup_in_progress", i18n.Err("assistant-todos.catchup_in_progress"))
 	case errors.Is(err, db.ErrTodoWorkspaceReclaiming):
 		apierr.WriteCode(w, http.StatusConflict, "todo_workspace_reclaiming", i18n.Err("http-status.conflict"))
 	case errors.Is(err, db.ErrTodoStateConflict):
@@ -558,6 +562,8 @@ func WriteEditCommonError(w http.ResponseWriter, r *http.Request, err error) boo
 		routes.WriteTaskItemNotFound(w, r)
 	case errors.Is(err, db.ErrConcernUnreported):
 		apierr.Write(w, http.StatusConflict, err)
+	case errors.Is(err, db.ErrCatchupInProgress):
+		apierr.WriteCode(w, http.StatusConflict, "catchup_in_progress", i18n.Err("assistant-todos.catchup_in_progress"))
 	case errors.Is(err, db.ErrTodoWorkspaceReclaiming):
 		apierr.WriteCode(w, http.StatusConflict, "todo_workspace_reclaiming", i18n.Err("http-status.conflict"))
 	case errors.Is(err, db.ErrInvalidExpectedVersion), errors.Is(err, db.ErrInvalidTodoWaitingKind),

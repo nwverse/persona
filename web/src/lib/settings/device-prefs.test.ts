@@ -65,7 +65,7 @@ it.each([
   ["device.sidebar_icons", "monochrome"],
   ["device.phone_nav", "switch"],
   ["device.nav_rail_side", "right"],
-  ["device.sidebar_conversation_tree", "off"],
+  ["device.sidebar_conversation_tree", "on"],
   ["device.sidebar_directions_order", "manual"],
   ["device.sidebar_time_sort", "off"],
   ["device.sidebar_usage_mode", "attention"],

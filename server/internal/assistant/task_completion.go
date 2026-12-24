@@ -149,10 +149,14 @@ func (s *Service) takeTaskAnswerRetry(machine, sid string) bool {
 	return ok
 }
 
-func (s *Service) taskWorkCurrent(id string, work time.Time) bool {
+func taskWorkAt(s *Service, id string) time.Time {
 	s.tasks.mu.Lock()
 	defer s.tasks.mu.Unlock()
-	return !s.tasks.working[id].After(work)
+	return s.tasks.working[id]
+}
+
+func (s *Service) taskWorkCurrent(id string, work time.Time) bool {
+	return !taskWorkAt(s, id).After(work)
 }
 
 // Model calls and transcript reads can outlive a turn. Check both the observed
