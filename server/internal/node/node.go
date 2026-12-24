@@ -2698,12 +2698,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if finish == nil {
 				return replay, nil
 			}
-			defer func() {
-				if err := finish(result, &resultErr); err != nil {
-					n.logf("could not finalize Agent start receipt: %v", err)
-					result, resultErr = nil, startreceipt.UnknownOutcome()
-				}
-			}()
+			defer startreceipt.Finish(finish, &result, &resultErr, n.logf)
 		}
 		var modelAliases *proto.ModelAliases
 		if err := p.ModelAliases.Validate(); err != nil {
@@ -3349,6 +3344,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		_ = json.Unmarshal(params, &to)
 		return ok(n.switchIdle(ctx, p.SessionID, p.Launcher, to.From, p.Model))
 	case proto.MethodSessionEchoStatus:
+		if conv, ok := agyConversationID(p.SessionID); ok && n.echoes.known(p.SessionID) {
+			_, _, _ = n.agyServeConversation(ctx, "session.items", p.SessionID, "", conv, json.RawMessage(`{"limit":1}`))
+		}
 		check := n.checkEcho(ctx, p.SessionID, p.ClientMsgID)
 		return proto.SessionEchoStatus{State: check.state}, nil
 	case "session.send", proto.MethodSessionSendUnseen:
@@ -3788,13 +3786,16 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := json.Unmarshal(params, &in); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
+		if err := in.ValidateWorkspaceKey(); err != nil {
+			return nil, err
+		}
 		if in.ForAgent {
 			if err := n.guardAgentDirectory(ctx, in.Cwd); err != nil {
 				return nil, err
 			}
 		}
 		if in.Composer {
-			return n.worktreeCompose(worktreeComposerContext(ctx, params), in.Kind, in.WorkspaceID, params)
+			return n.worktreeCompose(worktreeComposerContext(ctx, params), in.Kind, in.WorkspaceID.String(), params)
 		}
 		if err := rejectComposerFields(ctx, params); err != nil {
 			return nil, err
@@ -3803,9 +3804,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if strings.TrimSpace(in.Branch) != "" || strings.TrimSpace(in.Path) != "" {
 				return nil, errors.New("Choose automatic naming or an explicit branch and path")
 			}
-			return n.worktreeCreateAutomatic(withAgentWorktree(worktreeComposerContext(ctx, params), in.ForAgent), in.Kind, in.WorkspaceID, in.Cwd, in.ParentWorkspaceID)
+			return n.worktreeCreateAutomatic(withAgentWorktree(worktreeComposerContext(ctx, params), in.ForAgent), in.Kind, in.WorkspaceID.String(), in.Cwd, in.ParentWorkspaceID.String())
 		}
-		return n.worktreeCreate(withAgentWorktree(worktreeComposerContext(ctx, params), in.ForAgent), in.Kind, in.WorkspaceID, in.Cwd, in.Branch, in.Path, in.ParentWorkspaceID, in.OpenWorkspace)
+		ctx = withAgentWorktree(worktreeComposerContext(ctx, params), in.ForAgent)
+		return n.worktreeCreateFixed(ctx, in)
 	case methodWorktreeSource, methodWorktreePreset, methodWorktreeDelete:
 		var in worktreeSourceParams
 		if err := json.Unmarshal(params, &in); err != nil {

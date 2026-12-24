@@ -672,5 +672,8 @@ if __name__ == "__main__":
         main()
     except (ValueError, OSError, TypeError, KeyError, oci.Missing, subprocess.SubprocessError) as error:
         # Subprocess diagnostics/registry responses must not leak credentials.
-        detail = str(error) if not isinstance(error, subprocess.SubprocessError) else "external operation failed"
+        if isinstance(error, subprocess.SubprocessError):
+            detail = "external operation failed"
+        else:
+            detail = str(error) or type(error).__name__
         sys.exit("publisher: failed: " + detail)

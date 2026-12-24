@@ -388,7 +388,7 @@ func (s *Service) actionUI(ctx context.Context, r *ext.UIRequest) (*wire.ActionR
 		if saved.Meeting.AutoJoin {
 			if !saved.Meeting.HasCalendarAuth() {
 				return &wire.ActionResult{
-					Toast: fmt.Sprintf("已为「%s」开启自动入会与自动接受会议邀请。请先点击「一键开通飞书会议能力 (tp=vc)」确认开通；如需按日历自动扫会，可在下方可选授权日历（企业禁用日历权限时直接邀请机器人入会即可）。", saved.Name),
+					Toast: fmt.Sprintf("已为「%s」开启自动入会与自动接受会议邀请。请先点击「一键开通飞书会议能力 (tp=vc)」确认开通；支持由外部触发器或可选的飞书日历授权按规则自动入会。", saved.Name),
 					View:  s.buildView(nextState),
 				}, nil
 			}
@@ -1740,7 +1740,7 @@ func (s *Service) renderBotMeetingConfigSection(
 					Type:  wire.ComponentText,
 					Key:   "mt-vc-launcher-hint-" + b.ID,
 					Style: wire.TextStyleSecondary,
-					Text:  "企业安全策略若禁止日历权限，只需点击下方官方 tp=vc 链接开通飞书会议能力并开启「自动接受飞书会议邀请」，即可在会议中直接邀请机器人或按会议号入会；日历自动扫描为可选能力（仅对允许日历权限的租户开放）。",
+					Text:  "开启「自动加入会议」后，支持由外部触发器（经 Hub HTTP 转发）或可选的飞书日历扫描按标题关键词规则自动入会。若企业策略禁用日历权限，只需点击下方官方 tp=vc 链接开通飞书会议能力，即可配合外部触发器、会议邀请或会议号自动入会。",
 				},
 				wire.Component{
 					Type:  wire.ComponentLink,
@@ -1752,7 +1752,7 @@ func (s *Service) renderBotMeetingConfigSection(
 		}
 	}
 	items = append(items,
-		wire.Component{Type: wire.ComponentField, Key: "f-mt-auto", Kind: wire.FieldKindToggle, Name: "meeting_auto_join", Label: "按日历标题关键词自动入会", Value: boolStr(m.AutoJoin)},
+		wire.Component{Type: wire.ComponentField, Key: "f-mt-auto", Kind: wire.FieldKindToggle, Name: "meeting_auto_join", Label: "自动加入会议（支持外部触发器或飞书日历按规则自动入会）", Value: boolStr(m.AutoJoin)},
 		wire.Component{Type: wire.ComponentField, Key: "f-mt-invite", Kind: wire.FieldKindToggle, Name: "meeting_accept_invites", Label: "自动接受飞书会议邀请", Value: boolStr(m.AcceptInvites)},
 		wire.Component{Type: wire.ComponentField, Key: "f-mt-kw", Kind: wire.FieldKindText, Name: "meeting_keywords", Label: "自动入会标题关键词（逗号分隔）", Value: strings.Join(m.TitleKeywords, ", "), Placeholder: "例如 评审, 复盘, 周会"},
 		wire.Component{Type: wire.ComponentField, Key: "f-mt-exkw", Kind: wire.FieldKindText, Name: "meeting_exclude_keywords", Label: "自动入会排除关键词（逗号分隔）", Value: strings.Join(m.ExcludeKeywords, ", "), Placeholder: "例如 1v1, 面试"},
@@ -2100,5 +2100,8 @@ func calendarAuthDisplay(b store.BotConfig, calAuth store.PendingCalendarAuth, h
 	if strings.TrimSpace(b.AppID) == "" || strings.TrimSpace(b.AppSecret) == "" {
 		return "待绑定应用", wire.ToneCaution, "请先绑定机器人的 App ID 与 App Secret，然后点击「一键授权飞书日历」。"
 	}
-	return "未授权", wire.ToneCaution, "尚未授权飞书日历；开启自动入会后点击「一键授权飞书日历」扫码即可，免手工复制 2 小时过期令牌。"
+	if b.Meeting.AutoJoin {
+		return "未授权（可选）", wire.ToneCaution, "尚未授权飞书日历（可选）；已开启自动加入会议时，仍可由外部触发器按标题规则自动入会，如需定时扫日历可点击「一键授权飞书日历」。"
+	}
+	return "未授权", wire.ToneCaution, "尚未授权飞书日历（可选）；如需定时扫描日历会议，点击「一键授权飞书日历」扫码即可，也可直接配合外部触发器按规则自动入会。"
 }

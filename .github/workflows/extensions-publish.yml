@@ -72,7 +72,8 @@ jobs:
             echo "Manual publication requires confirm_cutover=true." >&2
             exit 1
           fi
-      - name: Require the checked-out commit to be the current main tip
+      - name: Check whether the checked-out commit is already the current main tip
+        id: main-tip
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -82,8 +83,38 @@ jobs:
             echo "Unexpected refs/heads/main tip SHA: '$main_sha'." >&2
             exit 1
           fi
-          if [ "$GITHUB_SHA" != "$main_sha" ]; then
-            echo "Publication must run from the current refs/heads/main tip ($main_sha), got $GITHUB_SHA." >&2
+          echo "main_sha=$main_sha" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_SHA" = "$main_sha" ]; then
+            echo "exact_match=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exact_match=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.main-tip.outputs.exact_match != 'true'
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Verify extension publish paths match the current main tip
+        if: steps.main-tip.outputs.exact_match != 'true'
+        env:
+          MAIN_SHA: ${{ steps.main-tip.outputs.main_sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --filter=blob:none origin "$MAIN_SHA"
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "$MAIN_SHA"; then
+            echo "Publication commit $GITHUB_SHA is not an ancestor of refs/heads/main ($MAIN_SHA)." >&2
+            exit 1
+          fi
+          changed="$(git diff --name-only "$GITHUB_SHA" "$MAIN_SHA" -- \
+            extensions \
+            pluginkit \
+            catalog/l10n.json \
+            scripts/extensions \
+            .github/workflows/extensions-publish.yml)"
+          if [ -n "$changed" ]; then
+            echo "Extension publication paths changed between $GITHUB_SHA and refs/heads/main ($MAIN_SHA):" >&2
+            printf '%s\n' "$changed" >&2
             exit 1
           fi
 

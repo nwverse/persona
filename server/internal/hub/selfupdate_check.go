@@ -441,7 +441,7 @@ func upgradeRequestedBy(ctx context.Context) upgradeRequester {
 	c := requestClientOf(ctx)
 	version, build, _ := strings.Cut(c.Version, "+")
 	if c.Build > 0 {
-		build = strconv.Itoa(c.Build)
+		build = strconv.FormatInt(c.Build, 10)
 	}
 	return updateprogram.NewRequester(principalOf(ctx).ID, assistantwire.ClientApp{
 		Platform: clientAppPlatform(c.Platform), Version: versionToken(version), Build: versionToken(build),

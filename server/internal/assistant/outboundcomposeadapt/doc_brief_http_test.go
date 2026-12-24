@@ -557,6 +557,12 @@ func TestHandleDocBriefPrepareControlledDocIntentConflictAndReadbackHTTP(t *test
 		{RawBody: "ok", CurrentRevision: "rev/1"},
 		{RawBody: "ok", WrittenContent: "bad\x00content"},
 		{RawBody: "ok", WrittenContent: "   \n\t  "},
+		{ActionID: resp1.ActionID, WrittenContent: "## Rollout Plan\nClean remote content."}, // Phase 2 without raw_body or intent
+		{ActionID: resp1.ActionID, RawBody: "   \n\t  ", WrittenContent: "## Rollout Plan\nClean remote content."},
+		{ActionID: resp1.ActionID, WrittenContent: "## Rollout Plan\nClean remote content.", Intent: &assistantwire.OutboundDocIntent{}},
+		{ActionID: connectorwire.OutboundEventID("obe_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"), WrittenContent: "## Rollout Plan\nClean remote content.", Intent: &assistantwire.OutboundDocIntent{Purpose: assistantwire.OutboundDocIntentPurposeReview, DisclosableFacts: []string{"fact"}}},
+		{Verbatim: true, WrittenContent: "## Rollout Plan\nClean remote content.", Intent: &assistantwire.OutboundDocIntent{Purpose: assistantwire.OutboundDocIntentPurposeReview, DisclosableFacts: []string{"fact"}}},
+		{UserEdited: true, WrittenContent: "## Rollout Plan\nClean remote content.", Intent: &assistantwire.OutboundDocIntent{Purpose: assistantwire.OutboundDocIntentPurposeReview, DisclosableFacts: []string{"fact"}}},
 		{Intent: &assistantwire.OutboundDocIntent{Purpose: "bogus", DisclosableFacts: []string{"fact"}}},
 		{Intent: &assistantwire.OutboundDocIntent{Purpose: assistantwire.OutboundDocIntentPurposeInform, DisclosableFacts: []string{"fact"}, Refs: tooManyEmptyRefs}},
 		{Intent: &assistantwire.OutboundDocIntent{Purpose: assistantwire.OutboundDocIntentPurposeInform, DisclosableFacts: []string{"fact"}, Refs: []assistantwire.OutboundDocIntentRef{{URL: " https://docs.example.com/a"}}}},
@@ -1177,5 +1183,26 @@ func TestDocBriefProductionModeShadowCoreComposeBreakerAndTelemetry(t *testing.T
 		if respRB.ReadbackVerdict == nil || respRB.ReadbackVerdict.Status != assistantwire.DocReadbackStatusPassed || !respRB.ReadbackVerdict.OK {
 			t.Fatalf("ModeShadow Phase-2 readback verdict = %+v, want passed/OK", respRB.ReadbackVerdict)
 		}
+
+		// (d) ModeShadow & ModeOff MUST reject explicit intent + written_content + empty raw_body
+		//     with HTTP 400 and 0 LLM calls so readback never verifies against an empty FinalDoc.
+		shadowEmptyRB, _ := json.Marshal(assistantwire.OutboundDocBriefRequest{
+			Title:          "Shadow Empty Readback",
+			WrittenContent: writtenMD,
+			ReadbackFormat: assistantwire.DocReadbackFormatMarkdown,
+			Intent: &assistantwire.OutboundDocIntent{
+				Purpose:          assistantwire.OutboundDocIntentPurposeReview,
+				DisclosableFacts: []string{"Rollout stays at 10~20ms."},
+			},
+		})
+		for _, mode := range []outboundcompose.Mode{outboundcompose.ModeShadow, outboundcompose.ModeOff} {
+			host.docBriefMode = mode
+			recBad := httptest.NewRecorder()
+			handler(recBad, httptest.NewRequest(http.MethodPost, "/api/v1/assistant/outbound/doc-brief", bytes.NewReader(shadowEmptyRB)))
+			if recBad.Code != http.StatusBadRequest || calls.Load() != 1 {
+				t.Fatalf("mode=%s intent+written_content+empty raw_body: status=%d calls=%d body=%s", mode, recBad.Code, calls.Load(), recBad.Body.String())
+			}
+		}
+		host.docBriefMode = outboundcompose.ModeShadow
 	})
 }

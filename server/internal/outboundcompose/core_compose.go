@@ -22,17 +22,6 @@ const (
 	coreMaxWarningRunes    = 200
 )
 
-const coreComposeSystemPrompt = `You compose clear, natural human communication grounded strictly in the provided structured JSON intent (disclosable_facts, requested_action, refs, decision_evidence, and any same-thread snippets).
-
-Rules:
-1. Language & grounding: Write in the same language as the provided facts and ask. Ground every claim strictly in the provided input. Never invent URLs, metrics, dates, names, or unverified claims.
-2. References & empty fields: Only note a missing link in text when a ref explicitly has an empty url and a missing_url_reason—refer only to its id/title and state no link is available. When refs or decision_evidence is omitted or empty, say nothing about missing links or missing evidence.
-3. Opaque terms & uncertainty: Never silently drop part of an undefined compound term or substitute a guessed synonym to sound simpler. If an opaque abbreviation, internal jargon, or missing detail has no verified plain equivalent in the provided facts or snippets, preserve its literal term boundary without inventing an explanation and add a brief sender-only note in pre_send_warnings.
-4. Natural prose & anti-structural-echo: Merge and deduplicate across disclosable_facts, decision_evidence, and refs so each metric, entity, or point appears once—never echo JSON keys or meta-labels (such as "requested action:" or "known facts:") and never mirror input field sections. Treat recipient role/relationship descriptors strictly as tone calibration; never copy them or internal reference titles verbatim into external text. Keep tone natural and colloquial rather than stiff or bureaucratic, and never invent formal document titles when unconfirmed.
-5. Format & microstructure: For im_dm/im_group, open with the recipient name if given in tone_cue, keep 2-3 sentence chats as one paragraph, and use compact bullets for >2 distinct points or >150-char updates (never a dangling colon). For doc, use concise Markdown headings/bullets (never IM-style closings and never use "~" for numeric ranges).
-6. Protected tokens: Preserve every required placeholder token (⟦rN⟧) intact. Never add unapproved URLs, raw <at> tags, or unapproved @mentions.
-7. Output format: Respond with a single JSON object {"text":"<recipient message>","pre_send_warnings":["<optional concise sender-only note>"]}. Keep pre_send_warnings empty ([]) when there are no sender caveats, never place sender-only warnings or meta-commentary inside text, and move sender-perspective record-freshness caveats (e.g. "based only on local records") out of text into pre_send_warnings.`
-
 // RecipientProfile describes target audience shape and tone calibration.
 type RecipientProfile struct {
 	audience         AudienceKind
@@ -257,8 +246,9 @@ func CoreCompose(ctx context.Context, completer Completer, intent OutboundIntent
 	runCtx, cancel := context.WithTimeout(ctx, effBudget)
 	defer cancel()
 
+	register := resolveCoreAudienceRegister(intent.Recipient(), screenEnv, pack)
 	start := nowFn()
-	resp, err := completer.Complete(runCtx, CompletionRequest{coreComposeSystemPrompt, buildCoreUserPrompt(intent, prep.SlotTable(), pack), maxTokens, coreDefaultTemperature})
+	resp, err := completer.Complete(runCtx, CompletionRequest{coreSystemPrompt(isDoc), buildCoreUserPrompt(intent, register, prep.SlotTable(), pack), maxTokens, coreDefaultTemperature})
 	base := CoreComposeResult{
 		text: degradedText, degraded: true, modelCalled: true, modelName: resp.ModelName(),
 		inputTokens: resp.InputTokens(), outputTokens: resp.OutputTokens(), truncated: resp.Truncated(),
@@ -282,10 +272,17 @@ func CoreCompose(ctx context.Context, completer Completer, intent OutboundIntent
 		return base
 	}
 	base.candidateText = candText
-	return screenCoreCandidate(base, screenEnv, prep, intent, pack, candText, degradedText)
+	return screenCoreCandidate(base, screenEnv, prep, intent, pack, register, candText, degradedText)
 }
 
-func buildCoreUserPrompt(intent OutboundIntent, table visiblewrite.SlotTable, pack ContextPack) string {
+func resolveCoreAudienceRegister(rec RecipientProfile, env visiblewrite.Envelope, pack ContextPack) visiblewrite.AudienceRegister {
+	if rec.RegisterExplicit() {
+		return MergeAudienceRegister(rec.Register(), env.AudienceRegister(), pack.AudienceRegister())
+	}
+	return effectiveAudienceRegister(env, pack)
+}
+
+func buildCoreUserPrompt(intent OutboundIntent, register visiblewrite.AudienceRegister, table visiblewrite.SlotTable, pack ContextPack) string {
 	type factWire struct {
 		Text       string `json:"text"`
 		Epistemic  string `json:"epistemic,omitempty"`
@@ -326,7 +323,7 @@ func buildCoreUserPrompt(intent OutboundIntent, table visiblewrite.SlotTable, pa
 		RequestedAction: intent.RequestedAction(), DecisionEvidence: intent.DecisionEvidence(), ThreadSnippets: pack.AllowedSnippetTexts(),
 	}
 	p.Recipient.Surface, p.Recipient.ExternalHuman, p.Recipient.RecipientCount = rec.Audience().String(), rec.ExternalHuman(), rec.RecipientCount()
-	p.Recipient.Register, p.Recipient.Privacy, p.Recipient.ToneCue = rec.Register().String(), rec.Privacy().String(), rec.Cue()
+	p.Recipient.Register, p.Recipient.Privacy, p.Recipient.ToneCue = register.String(), rec.Privacy().String(), rec.Cue()
 	for _, f := range intent.DisclosableFacts() {
 		p.DisclosableFacts = append(p.DisclosableFacts, factWire{f.Text(), f.Epistemic().String(), f.Provenance()})
 	}
@@ -439,7 +436,7 @@ func prepareIntentEnvelope(env visiblewrite.Envelope, intent OutboundIntent) (vi
 	return updated, prep, prep.BaselineBody()
 }
 
-func screenCoreCandidate(res CoreComposeResult, env visiblewrite.Envelope, prep visiblewrite.PreparedWrite, intent OutboundIntent, pack ContextPack, candidateText, degradedText string) CoreComposeResult {
+func screenCoreCandidate(res CoreComposeResult, env visiblewrite.Envelope, prep visiblewrite.PreparedWrite, intent OutboundIntent, pack ContextPack, register visiblewrite.AudienceRegister, candidateText, degradedText string) CoreComposeResult {
 	if hasUngroundedHTTPURL(candidateText, prep, intent) {
 		res.safetyRejected, res.rejectCode, res.guardCodes = true, "fabricated_url", []string{visiblewrite.DiagUnauthorizedFreeTextURL.String()}
 		res.outcome, res.fallback = OutcomeFallbackGuard, FallbackGuard
@@ -456,12 +453,6 @@ func screenCoreCandidate(res CoreComposeResult, env visiblewrite.Envelope, prep 
 	}
 	if intent.UsesExplicitIntent() {
 		sourceText = strings.Join(append(factLines, intent.RequestedAction()), "\n")
-	}
-	register := effectiveAudienceRegister(env, pack)
-	if intent.Recipient().Register() == visiblewrite.RegisterExecutive {
-		register = visiblewrite.RegisterExecutive
-	} else if register != visiblewrite.RegisterExecutive && intent.Recipient().RegisterExplicit() {
-		register = intent.Recipient().Register()
 	}
 	screen := screenCandidate(env, prep, pack, sourceText, degradedText, snippets, register, pack.ColdStart() || GroupReviewRequired(env, pack) || intent.UsesExplicitIntent(), candidateText)
 	if !screen.Adopted() {

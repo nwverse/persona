@@ -66,18 +66,7 @@ func (n *Node) cursorSnapshotAt(key, native, path string) (*cursor.ECursorSnapsh
 }
 
 func (n *Node) cursorOfflineRows(seen map[string]bool) []proto.Session {
-	var out []proto.Session
-	since := time.Now().Add(-cursor.ECursorRecentDays * 24 * time.Hour)
-	for _, ch := range n.cursorChats() {
-		if len(out) >= cursor.ECursorRecentMax || ch.Modified.Before(since) {
-			break // newest first
-		}
-		if seen[ch.ID] {
-			continue
-		}
-		out = append(out, cursor.ECursorRow(ch))
-	}
-	return out
+	return cursor.OfflineRows(n.cursorChats(), seen, time.Now())
 }
 
 func (n *Node) cursorHistory(q historywire.Query, ownedOnly bool, runtimeIDs map[string]bool) []sessionhistory.Item[historywire.Row] {

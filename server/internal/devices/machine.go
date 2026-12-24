@@ -686,7 +686,9 @@ func (m *Machine) open(ctx context.Context, via string) (*nodePipe, error) {
 	}, nil
 }
 
-func (m *Machine) callOnce(ctx context.Context, method string, params any, out any, snapshot *sessionSnapshot) error {
+func (m *Machine) callOnce(ctx context.Context, method string, params any, out any, snapshot *sessionSnapshot) (resultErr error) {
+	invoked := false
+	defer markNodePreflight(method, &invoked, &resultErr)
 	m.mu.Lock()
 	p := m.peer
 	info := m.info
@@ -1017,6 +1019,7 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		}
 		defer releaseGate()
 	}
+	invoked = true
 	if dial, ok := params.(devicewire.PortDial); method == devicewire.MethodPortDial && ok && dial.ID != "" {
 		return m.callPortDial(ctx, p, dial, out)
 	}

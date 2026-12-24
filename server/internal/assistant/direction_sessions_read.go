@@ -494,7 +494,10 @@ func (s *Service) toolDirectionGet(ctx context.Context, self string, args json.R
 		}
 	}
 	names := s.todoDirectionLabels(ctx, cfg)
-	out := convpins.NewDirectionOverview(id, names[id], d.Project, d.Notes, d.AutoReviewPolicy, d.EndedAt)
+	project := cmp.Or(d.Project, s.archived.projects.Project(ctx, s.store(), id))
+	name := cmp.Or(names[id], s.leaderNames(ctx, []string{id})[id])
+	out := convpins.NewDirectionOverview(id, name, project, d.Notes, d.AutoReviewPolicy, d.EndedAt)
+	out.SetProgress(d.Progress)
 	out.ProjectDirs(workspaces, private)
 	sessions, err := s.directionReadSessions(ctx, cfg, id, false, private)
 	if err != nil {

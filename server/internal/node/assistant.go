@@ -3089,7 +3089,8 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 			}
 			record.set(&s)
 		}
-		if p.agent == "codex" && p.cx != nil {
+		liveCodex := p.agent == "codex" && p.cx != nil
+		if liveCodex {
 			s.Plan = m.plan
 			p.cx.mu.Lock()
 			checklist := p.cx.checklist
@@ -3102,13 +3103,13 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 			if threadID != "" {
 				s.Queued = assistantCodexDisplayTexts(n.codexQueuedTexts(threadID))
 			}
-			if s.Capabilities == nil {
-				s.Capabilities = &proto.SessionCapabilities{}
-			}
+		}
+		// A queue-only capability set would suppress the headless defaults in assistantRewindCaps.
+		n.decorateIn(&s, pass)
+		if liveCodex && s.Capabilities != nil {
 			s.Capabilities.QueueEdit = proto.Bool(true)
 			s.Capabilities.QueueSendNow = proto.Bool(true)
 		}
-		n.decorateIn(&s, pass)
 		if s.RequestedModel == nil {
 			model := procModel
 			s.RequestedModel = &model
