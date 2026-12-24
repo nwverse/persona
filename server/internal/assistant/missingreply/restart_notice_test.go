@@ -35,6 +35,10 @@ func TestMissingReplyLedgerAndNoticeReload(t *testing.T) {
 	h := &fakeHost{FakeBase: platformtest.NewBase(t)}
 	h.SetStore(d)
 	h.SetHello(assistantwire.Hello{Locale: "en"})
+	// One follow-up spends the budget here, also where the owner can configure it.
+	if err := d.PutSetting(ctx, "assistant", map[string]any{"empty_turn_nudge_max_attempts": 1}); err != nil {
+		t.Fatal(err)
+	}
 	const machine = "server"
 	const input = "owner-1"
 	const item = "u1#0"
