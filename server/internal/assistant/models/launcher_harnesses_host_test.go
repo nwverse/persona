@@ -176,7 +176,7 @@ func TestHarnessRefusedInPlainWordsAndNothingSaved(t *testing.T) {
 }
 
 // harnessPicker is the assistant picker's gateway on a computer that has launchers, by runtime.
-func harnessPicker(t *testing.T, on bool, launchers ...proto.Launcher) map[string]GatewayHarness {
+func harnessPicker(t *testing.T, on bool, launchers ...proto.Launcher) map[string]assistantwire.GatewayHarness {
 	t.Helper()
 	s, f, _ := harnessService(t, &harnessGateway{report: true})
 	f.launcherList = launchers
@@ -190,12 +190,12 @@ func harnessPicker(t *testing.T, on bool, launchers ...proto.Launcher) map[strin
 	}
 	code, raw := launcherCall(t, f, "GET", "/api/v1/machines/server/launchers?purpose=assistant", "")
 	var out struct {
-		Gateways []LauncherGateway `json:"gateways"`
+		Gateways []assistantwire.LauncherGateway `json:"gateways"`
 	}
 	if err := json.Unmarshal([]byte(raw), &out); code != 200 || err != nil {
 		t.Fatal(code, raw)
 	}
-	got := map[string]GatewayHarness{}
+	got := map[string]assistantwire.GatewayHarness{}
 	for _, g := range out.Gateways {
 		if g.ID != "team" || g.Name != "Team Gateway" {
 			t.Errorf("gateway %+v", g)
@@ -213,27 +213,27 @@ func TestHarnessPickerGroupsAndSaysWhy(t *testing.T) {
 		t.Fatalf("a gateway with one harness is listed as before, got %+v", got)
 	}
 	got := harnessPicker(t, true, claude, codex)
-	if h := got["claude"]; h.Launcher != "team" || h.State != HarnessReady {
+	if h := got["claude"]; h.Launcher != "team" || h.State != assistantwire.HarnessReady {
 		t.Errorf("claude %+v", h)
 	}
-	if h := got["codex"]; h.Launcher != "team-codex" || h.State != HarnessReady {
+	if h := got["codex"]; h.Launcher != "team-codex" || h.State != assistantwire.HarnessReady {
 		t.Errorf("codex %+v", h)
 	}
-	if h := got["omp"]; h.State != HarnessOff || h.Reason == "" {
+	if h := got["omp"]; h.State != assistantwire.HarnessOff || h.Reason == "" {
 		t.Errorf("omp %+v", h)
 	}
-	if h := got["agy"]; h.State != HarnessOff || h.Reason == "" {
+	if h := got["agy"]; h.State != assistantwire.HarnessOff || h.Reason == "" {
 		t.Errorf("agy %+v", h)
 	}
-	if h := got["cursor"]; h.State != HarnessUnavailable || h.Reason == "" || h.Cells != nil {
+	if h := got["cursor"]; h.State != assistantwire.HarnessUnavailable || h.Reason == "" || h.Cells != nil {
 		t.Errorf("cursor %+v", h)
 	}
 	// a computer without Codex says so, and nothing runs instead
 	got = harnessPicker(t, true, claude)
-	if h := got["codex"]; h.State != HarnessUnavailable || h.Reason == "" {
+	if h := got["codex"]; h.State != assistantwire.HarnessUnavailable || h.Reason == "" {
 		t.Errorf("codex on a computer without it %+v", h)
 	}
-	if h := got["claude"]; h.State != HarnessReady {
+	if h := got["claude"]; h.State != assistantwire.HarnessReady {
 		t.Errorf("claude there %+v", h)
 	}
 }
@@ -346,11 +346,11 @@ func (s usesStore) UsageSpans(_ context.Context, bounds []time.Time, by db.Usage
 	return s.spans, nil
 }
 
-func pickerGateway(t *testing.T, f *serviceHost, query string) LauncherGateway {
+func pickerGateway(t *testing.T, f *serviceHost, query string) assistantwire.LauncherGateway {
 	t.Helper()
 	code, raw := launcherCall(t, f, "GET", "/api/v1/machines/server/launchers?purpose=assistant"+query, "")
 	var out struct {
-		Gateways []LauncherGateway `json:"gateways"`
+		Gateways []assistantwire.LauncherGateway `json:"gateways"`
 	}
 	if err := json.Unmarshal([]byte(raw), &out); code != 200 || err != nil || len(out.Gateways) != 1 {
 		t.Fatal(code, raw)
@@ -360,7 +360,7 @@ func pickerGateway(t *testing.T, f *serviceHost, query string) LauncherGateway {
 
 // syncedGateway syncs the computer's launchers, as its connection and a manual refresh do, until the picker shows want:
 // a refresh asked for while another runs in the background is left to the next one.
-func syncedGateway(t *testing.T, s *Component, f *serviceHost, want func(LauncherGateway) bool) (g LauncherGateway) {
+func syncedGateway(t *testing.T, s *Component, f *serviceHost, want func(assistantwire.LauncherGateway) bool) (g assistantwire.LauncherGateway) {
 	t.Helper()
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		s.RefreshZshrcLaunchers(context.Background())
@@ -371,8 +371,8 @@ func syncedGateway(t *testing.T, s *Component, f *serviceHost, want func(Launche
 	return g
 }
 
-func rowOf(g LauncherGateway, runtime string) GatewayHarness {
-	i := slices.IndexFunc(g.Harnesses, func(h GatewayHarness) bool { return h.Runtime == runtime })
+func rowOf(g assistantwire.LauncherGateway, runtime string) assistantwire.GatewayHarness {
+	i := slices.IndexFunc(g.Harnesses, func(h assistantwire.GatewayHarness) bool { return h.Runtime == runtime })
 	return g.Harnesses[i]
 }
 
@@ -385,7 +385,9 @@ func TestMatrixJudgesEveryCell(t *testing.T) {
 	f.mu.Lock()
 	f.launcherList = []proto.Launcher{{Name: "claude"}, {Name: "codex", Agent: "codex"}, {Name: "agy", Agent: "agy"}}
 	f.mu.Unlock()
-	g := syncedGateway(t, s, f, func(g LauncherGateway) bool { return rowOf(g, "codex").State == HarnessReady })
+	g := syncedGateway(t, s, f, func(g assistantwire.LauncherGateway) bool {
+		return rowOf(g, "codex").State == assistantwire.HarnessReady
+	})
 	uses := map[string]int64{}
 	for _, m := range g.Models {
 		if m.Uses == nil || m.AAIndex != nil {
@@ -399,7 +401,7 @@ func TestMatrixJudgesEveryCell(t *testing.T) {
 	for runtime, own := range map[string]string{"claude": "claude-opus-5-5", "codex": "gpt-6.1-sol"} {
 		row := rowOf(g, runtime)
 		for id, cell := range row.Cells {
-			if ready := id == own; ready != (cell.State == HarnessReady) || ready == (cell.Reason != "") {
+			if ready := id == own; ready != (cell.State == assistantwire.HarnessReady) || ready == (cell.Reason != "") {
 				t.Errorf("%s × %s: %+v", runtime, id, cell)
 			}
 		}
@@ -411,11 +413,13 @@ func TestMatrixJudgesEveryCell(t *testing.T) {
 	f.mu.Lock()
 	f.launcherList = []proto.Launcher{{Name: "claude"}}
 	f.mu.Unlock()
-	g = syncedGateway(t, s, f, func(g LauncherGateway) bool { return rowOf(g, "codex").State == HarnessUnavailable })
-	if h := rowOf(g, "codex"); h.State != HarnessUnavailable || h.Reason == "" || h.Cells != nil {
+	g = syncedGateway(t, s, f, func(g assistantwire.LauncherGateway) bool {
+		return rowOf(g, "codex").State == assistantwire.HarnessUnavailable
+	})
+	if h := rowOf(g, "codex"); h.State != assistantwire.HarnessUnavailable || h.Reason == "" || h.Cells != nil {
 		t.Errorf("codex removed from the computer: %+v", h)
 	}
-	if h := rowOf(g, "claude"); h.State != HarnessReady {
+	if h := rowOf(g, "claude"); h.State != assistantwire.HarnessReady {
 		t.Errorf("claude %+v", h)
 	}
 }
@@ -424,17 +428,17 @@ func TestMatrixNeverShowsUnknownAsReady(t *testing.T) {
 	s, f := scopeService(t)
 	f.launcherList = []proto.Launcher{{Name: "claude"}, {Name: "codex", Agent: "codex"}}
 	key, _ := s.SealKey(fakeKey)
-	l := StoredLauncher{KeySealed: key, Harnesses: []LauncherHarness{{Runtime: "codex", Name: "team-codex", Model: "gpt-6.1-sol", Models: []proto.ProviderModel{{ID: "gpt-6.1-sol"}}}}}
+	l := StoredLauncher{KeySealed: key, Harnesses: []launcherHarness{{Runtime: "codex", Name: "team-codex", Model: "gpt-6.1-sol", Models: []proto.ProviderModel{{ID: "gpt-6.1-sol"}}}}}
 	l.ManagedLauncher = proto.ManagedLauncher{Name: "team", BaseURL: "https://gw.example.com", Model: "claude-opus-5-5"} // lists no models
 	putLaunchers(t, s, l)
 	g := pickerGateway(t, f, "&refresh=1")
-	if c := rowOf(g, "claude").Cells["gpt-6.1-sol"]; c.State != HarnessUnknown || c.Reason == "" {
+	if c := rowOf(g, "claude").Cells["gpt-6.1-sol"]; c.State != assistantwire.HarnessUnknown || c.Reason == "" {
 		t.Errorf("a model the gateway said nothing about for Claude Code: %+v", c)
 	}
 	// a computer that is offline: nothing is known to run
 	f.devices = []assistantwire.Device{{ID: "server", Name: "Server"}}
 	d := s.buildExecDecl(context.Background(), true, false, "", nil)
-	row := GatewayHarness{Runtime: "claude", Launcher: "team"}
+	row := assistantwire.GatewayHarness{Runtime: "claude", Launcher: "team"}
 	spec, _ := d.specOfLauncher(row.Launcher, "", "")
 	if why := unreadyWhy(d.Judge(spec, "server"), i18n.En); why == "" {
 		t.Error("an offline computer reads as ready")

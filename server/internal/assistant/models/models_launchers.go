@@ -87,7 +87,7 @@ type StoredLauncher struct {
 	ChannelAlias string `json:"-"`
 	// Harnesses are the other harnesses turned on for this launcher's gateway (launcher_harnesses.go); an older hub
 	// ignores them and runs the launcher as before.
-	Harnesses []LauncherHarness `json:"harnesses,omitempty"`
+	Harnesses []launcherHarness `json:"harnesses,omitempty"`
 	// HarnessOf is the launcher this one is a harness of: made on every read, never stored.
 	HarnessOf string `json:"-"`
 }

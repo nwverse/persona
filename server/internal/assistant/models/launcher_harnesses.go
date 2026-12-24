@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -24,8 +25,8 @@ import (
 // launcher, made here on every read from the launcher's address, sealed key, headers, proxy and device scope, so
 // starts, conversations, roles and fallbacks run it as they run any launcher. Nothing is copied into a second record.
 
-// LauncherHarness is one more harness turned on for a managed launcher's gateway, as stored with that launcher.
-type LauncherHarness struct {
+// launcherHarness is one more harness turned on for a managed launcher's gateway, as stored with that launcher.
+type launcherHarness struct {
 	// Runtime is the agent program ("codex", "claude", "omp").
 	Runtime string `json:"runtime"`
 	// Name is the launcher name it runs under; kept, so what names it goes on working.
@@ -80,7 +81,7 @@ func harnessBase(runtime, base string) string {
 
 // harness is h of l as the managed launcher it runs as. What tunes l's own agent (its environment, tiers, arguments,
 // windows) stays l's.
-func (l StoredLauncher) harness(h LauncherHarness) StoredLauncher {
+func (l StoredLauncher) harness(h launcherHarness) StoredLauncher {
 	agent := h.Runtime
 	if agent == "claude" {
 		agent = "" // as a launcher made by hand names Claude Code
@@ -277,16 +278,16 @@ var (
 	errHarnessInUse   = errors.New("harness in use")
 )
 
-// HarnessChoice is one harness a save turns on.
-type HarnessChoice struct {
+// harnessChoice is one harness a save turns on.
+type harnessChoice struct {
 	Runtime string `json:"runtime"`
 	// Model is its default model; empty keeps the one it has, else takes the gateway's first for it.
 	Model string `json:"model,omitempty"`
 }
 
-// SaveLauncherHarnesses makes want the harnesses launcher name's gateway runs beside its own. One turned on now, or
+// saveLauncherHarnesses makes want the harnesses launcher name's gateway runs beside its own. One turned on now, or
 // every one with recheck, is first asked of the gateway; nothing is saved when one can't run there.
-func (c *Component) SaveLauncherHarnesses(ctx context.Context, name string, want []HarnessChoice, recheck bool) error {
+func (c *Component) saveLauncherHarnesses(ctx context.Context, name string, want []harnessChoice, recheck bool) error {
 	list, err := c.ReadStoredLaunchers(ctx)
 	if err != nil {
 		return err
@@ -302,15 +303,15 @@ func (c *Component) SaveLauncherHarnesses(ctx context.Context, name string, want
 	if l.Kind != "" && l.Kind != "launcher" || checkGateway(l.BaseURL) != nil || proto.AnthropicAPI(l.BaseURL) || harnessProtocols[l.AgentType()].path == "" {
 		return i18n.Err("assistant-models_launchers.err_harness_kind", i18n.Args{"gateway": cmp.Or(l.DisplayName, l.Name)})
 	}
-	next := make([]LauncherHarness, 0, len(want))
+	next := make([]launcherHarness, 0, len(want))
 	for _, w := range want {
 		runtime, model := strings.TrimSpace(w.Runtime), strings.TrimSpace(w.Model)
 		if harnessProtocols[runtime].path == "" || runtime == l.AgentType() ||
-			slices.ContainsFunc(next, func(h LauncherHarness) bool { return h.Runtime == runtime }) {
+			slices.ContainsFunc(next, func(h launcherHarness) bool { return h.Runtime == runtime }) {
 			return i18n.Err("assistant-models_launchers.err_harness_unsupported", i18n.Args{"harness": channelRuntimeTitle(runtime)})
 		}
-		h := LauncherHarness{Runtime: runtime, Name: l.Name + "-" + runtime}
-		j := slices.IndexFunc(l.Harnesses, func(o LauncherHarness) bool { return o.Runtime == runtime })
+		h := launcherHarness{Runtime: runtime, Name: l.Name + "-" + runtime}
+		j := slices.IndexFunc(l.Harnesses, func(o launcherHarness) bool { return o.Runtime == runtime })
 		if j >= 0 {
 			h = l.Harnesses[j]
 		} else if slices.ContainsFunc(list, func(o StoredLauncher) bool { return o.Name == h.Name }) {
@@ -360,7 +361,7 @@ func (c *Component) SaveLauncherHarnesses(ctx context.Context, name string, want
 		}
 	}
 	for _, h := range l.Harnesses {
-		if slices.ContainsFunc(next, func(o LauncherHarness) bool { return o.Runtime == h.Runtime }) {
+		if slices.ContainsFunc(next, func(o launcherHarness) bool { return o.Runtime == h.Runtime }) {
 			continue
 		}
 		if err := c.harnessUnused(WithManagedSnapshot(ctx, now), h.Name); err != nil {
@@ -371,7 +372,7 @@ func (c *Component) SaveLauncherHarnesses(ctx context.Context, name string, want
 	return c.storeManagedLaunchers(ctx, now)
 }
 
-func sameHarness(a, b LauncherHarness) bool {
+func sameHarness(a, b launcherHarness) bool {
 	return a.Runtime == b.Runtime && a.Name == b.Name && a.Model == b.Model && a.Checked.Equal(b.Checked)
 }
 
@@ -386,48 +387,6 @@ func (c *Component) harnessUnused(ctx context.Context, name string) error {
 	}
 	return errors.Join(errHarnessInUse, i18n.Err("assistant-models_launchers.err_in_use",
 		i18n.Args{"uses": strings.Join(uses, i18n.T(c.RequestCtxLang(ctx), "assistant-models_launchers.list_sep"))}))
-}
-
-// HarnessState is whether a harness can be used on a gateway.
-type HarnessState string
-
-const (
-	// HarnessReady runs.
-	HarnessReady HarnessState = "ready"
-	// HarnessOff could run, but the owner has not turned it on for this gateway.
-	HarnessOff HarnessState = "off"
-	// HarnessUnavailable can't run; Reason says why.
-	HarnessUnavailable HarnessState = "unavailable"
-	// HarnessUnknown: the hub can't tell now; Reason says why. Never offered as ready.
-	HarnessUnknown HarnessState = "unknown"
-)
-
-// GatewayHarness is one harness of a gateway, as a picker offers it.
-type GatewayHarness struct {
-	Runtime string `json:"runtime"`
-	// Name is what people call it.
-	Name string `json:"name"`
-	// Launcher is the launcher that runs it on this gateway; empty when none does.
-	Launcher string       `json:"launcher,omitempty"`
-	State    HarnessState `json:"state"`
-	// Reason is, unless ready, why it can't be picked, in the request's language.
-	Reason string `json:"reason,omitempty"`
-	// Model is its default model, and Models the ids it can use (Settings only).
-	Model  string   `json:"model,omitempty"`
-	Models []string `json:"models,omitempty"`
-	// Cells are, by GatewayModel.ID, whether it runs each model; absent when the whole row can't run.
-	Cells map[string]HarnessCell `json:"cells,omitempty"`
-}
-
-// LauncherGateway is one gateway that several harnesses run on, so a picker shows it once with its harnesses. It only
-// groups launchers the same answer lists; a client that does not know it goes on listing each launcher.
-type LauncherGateway struct {
-	ID        string           `json:"id"`
-	Name      string           `json:"name"`
-	Harnesses []GatewayHarness `json:"harnesses"`
-	// Models are the matrix's columns, and UseDays how many days their Uses count.
-	Models  []GatewayModel `json:"models,omitempty"`
-	UseDays int            `json:"use_days,omitempty"`
 }
 
 // gatewayMembers are the launchers of each gateway by the runtime they run, for gateways with more than one.
@@ -453,7 +412,7 @@ func gatewayMembers(stored []StoredLauncher) (ids []string, names map[string]str
 
 // launcherGateways are the gateways of a picker's answer on machine: shown are the launchers it offers and left the
 // ones it lists as unavailable. A harness that can't be picked says why; none is replaced by another.
-func (c *Component) launcherGateways(ctx context.Context, machine, purpose string, lang i18n.Lang, shown []string, left []UnavailableLauncher) []LauncherGateway {
+func (c *Component) launcherGateways(ctx context.Context, machine, purpose string, lang i18n.Lang, shown []string, left []UnavailableLauncher) []assistantwire.LauncherGateway {
 	stored := c.StoredLaunchers(ctx)
 	ids, names, members := gatewayMembers(stored)
 	ids = slices.DeleteFunc(ids, func(id string) bool {
@@ -469,13 +428,13 @@ func (c *Component) launcherGateways(ctx context.Context, machine, purpose strin
 			runtimes = append(runtimes, r)
 		}
 	}
-	out := make([]LauncherGateway, 0, len(ids))
+	out := make([]assistantwire.LauncherGateway, 0, len(ids))
 	for _, id := range ids {
-		g := LauncherGateway{ID: id, Name: names[id]}
+		g := assistantwire.LauncherGateway{ID: id, Name: names[id]}
 		_, channel := d.Channels[id]
 		shared := slices.ContainsFunc(stored, func(l StoredLauncher) bool { return l.Name == id && len(l.Harnesses) > 0 })
 		for _, r := range runtimes {
-			h := GatewayHarness{Runtime: r, Name: channelRuntimeTitle(r), Launcher: members[id][r], State: HarnessUnavailable}
+			h := assistantwire.GatewayHarness{Runtime: r, Name: channelRuntimeTitle(r), Launcher: members[id][r], State: assistantwire.HarnessUnavailable}
 			args := i18n.Args{"harness": h.Name, "gateway": g.Name}
 			switch {
 			case h.Launcher != "":
@@ -488,27 +447,27 @@ func (c *Component) launcherGateways(ctx context.Context, machine, purpose strin
 				case v.Blocked():
 					h.Reason = verdictWhy(v, lang, true)
 				case unreadyWhy(v, lang) != "":
-					h.State, h.Reason = HarnessUnknown, unreadyWhy(v, lang)
+					h.State, h.Reason = assistantwire.HarnessUnknown, unreadyWhy(v, lang)
 				case slices.Contains(shown, h.Launcher):
-					h.State = HarnessReady
+					h.State = assistantwire.HarnessReady
 				default:
 					h.Reason = i18n.T(lang, "assistant-models_launchers.harness_not_listed", args)
 				}
 			case !d.Runtimes[r].Managed:
 				h.Reason = i18n.T(lang, "assistant-models_launchers.harness_own_account", args)
 			case shared && harnessProtocols[r].path != "":
-				h.State, h.Reason = HarnessOff, i18n.T(lang, "assistant-models_launchers.harness_off", args)
+				h.State, h.Reason = assistantwire.HarnessOff, i18n.T(lang, "assistant-models_launchers.harness_off", args)
 			case shared:
 				h.Reason = i18n.T(lang, "assistant-models_launchers.harness_unsupported", args)
 			case channel:
 				h.Reason = verdictWhy(d.Judge(proto.ExecutionSpec{Runtime: r, Channel: id}, machine), lang, true)
 			}
-			if h.State != HarnessReady && h.Reason == "" {
+			if h.State != assistantwire.HarnessReady && h.Reason == "" {
 				h.Reason = i18n.T(lang, "assistant-models_launchers.harness_not_listed", args)
 			}
 			g.Harnesses = append(g.Harnesses, h)
 		}
-		g.UseDays = ModelUseDays
+		g.UseDays = modelUseDays
 		c.fillMatrix(ctx, d, machine, lang, &g)
 		out = append(out, g)
 	}
@@ -516,18 +475,18 @@ func (c *Component) launcherGateways(ctx context.Context, machine, purpose strin
 }
 
 // harnessSettings is what Settings shows of launcher l: its own harness first, then the ones its gateway could run.
-func harnessSettings(l StoredLauncher, lang i18n.Lang) []GatewayHarness {
+func harnessSettings(l StoredLauncher, lang i18n.Lang) []assistantwire.GatewayHarness {
 	own := l.AgentType()
-	out := []GatewayHarness{{Runtime: own, Name: channelRuntimeTitle(own), Launcher: l.Name, State: HarnessReady, Model: l.Model}}
+	out := []assistantwire.GatewayHarness{{Runtime: own, Name: channelRuntimeTitle(own), Launcher: l.Name, State: assistantwire.HarnessReady, Model: l.Model}}
 	for _, r := range harnessOrder {
 		if r == own || harnessProtocols[r].path == "" {
 			continue
 		}
-		h := GatewayHarness{Runtime: r, Name: channelRuntimeTitle(r), State: HarnessOff,
+		h := assistantwire.GatewayHarness{Runtime: r, Name: channelRuntimeTitle(r), State: assistantwire.HarnessOff,
 			Reason: i18n.T(lang, "assistant-models_launchers.harness_off", i18n.Args{"harness": channelRuntimeTitle(r), "gateway": cmp.Or(l.DisplayName, l.Name)})}
-		if i := slices.IndexFunc(l.Harnesses, func(x LauncherHarness) bool { return x.Runtime == r }); i >= 0 {
+		if i := slices.IndexFunc(l.Harnesses, func(x launcherHarness) bool { return x.Runtime == r }); i >= 0 {
 			on := l.Harnesses[i]
-			h.State, h.Reason, h.Launcher, h.Model = HarnessReady, "", on.Name, on.Model
+			h.State, h.Reason, h.Launcher, h.Model = assistantwire.HarnessReady, "", on.Name, on.Model
 			for _, m := range on.Models {
 				h.Models = append(h.Models, m.ID)
 			}
@@ -550,7 +509,7 @@ func (c *Component) launcherHarnessRoutes() {
 	c.host.Handle("GET /api/v1/launchers/{name}/harnesses", write)
 	c.host.Handle("PUT /api/v1/launchers/{name}/harnesses", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
-			Harnesses *[]HarnessChoice `json:"harnesses"`
+			Harnesses *[]harnessChoice `json:"harnesses"`
 			Recheck   bool             `json:"recheck,omitempty"`
 		}
 		if err := decodeBody(w, r, &in, 1<<14); err != nil {
@@ -561,7 +520,7 @@ func (c *Component) launcherHarnessRoutes() {
 			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-models_launchers.err_harness_list"))
 			return
 		}
-		if err := c.SaveLauncherHarnesses(r.Context(), r.PathValue("name"), *in.Harnesses, in.Recheck); err != nil {
+		if err := c.saveLauncherHarnesses(r.Context(), r.PathValue("name"), *in.Harnesses, in.Recheck); err != nil {
 			status := http.StatusBadRequest
 			if errors.Is(err, errHarnessChanged) {
 				status = http.StatusConflict

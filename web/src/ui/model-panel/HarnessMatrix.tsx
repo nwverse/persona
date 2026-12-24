@@ -85,11 +85,11 @@ export function HarnessMatrix({ gateway, current, frozen, busy, reveal, blocked,
           <input type="search" value={query} data-matrix-search onChange={(e) => setQuery(e.target.value)} placeholder={t("ui-modelpanel.matrix_search")} aria-label={t("ui-modelpanel.matrix_search")}
             spellCheck={false} autoComplete="off" className="min-w-0 flex-1 bg-transparent text-label text-ink outline-none placeholder:text-ink-3" />
         </label>
-        <SegmentedTrack role="radiogroup" label={t("ui-modelpanel.matrix_sort")} className="flex gap-0.5 rounded-control p-0.5" thumbClassName="rounded-[6px]">
+        <SegmentedTrack role="radiogroup" label={t("ui-modelpanel.matrix_sort")} className="flex gap-0.5 rounded-control p-0.5" thumbClassName="rounded-chip">
           {SORTS.map((v, i) => (
             <button key={v} type="button" role="radio" tabIndex={sort === v ? 0 : -1} aria-checked={sort === v} data-selected={sort === v} data-matrix-sort={v}
               onClick={() => setSort(v)} onKeyDown={(e) => { e.stopPropagation(); onSegmentKey(e, i, SORTS.length, (n) => setSort(SORTS[n]!)); }}
-              className={cx("relative z-[1] min-h-7 rounded-[6px] px-2.5 py-1 text-label whitespace-nowrap transition-colors duration-150 [@media(pointer:coarse)]:min-h-9", sort === v ? "font-medium text-ink" : "text-ink-3 hover:text-ink-2")}>
+              className={cx("relative z-[1] min-h-7 rounded-chip px-2.5 py-1 text-label whitespace-nowrap transition-colors duration-150 [@media(pointer:coarse)]:min-h-9", sort === v ? "font-medium text-ink" : "text-ink-3 hover:text-ink-2")}>
               {t(v === "uses" ? "ui-modelpanel.matrix_sort_uses" : "ui-modelpanel.matrix_sort_aa")}
             </button>
           ))}
@@ -180,7 +180,7 @@ export function HarnessMatrix({ gateway, current, frozen, busy, reveal, blocked,
       <div aria-hidden className="flex flex-wrap gap-x-3 gap-y-1 px-1 text-submeta text-ink-3">
         {(["current", "ready", "unavailable", "unknown"] as const).map((s) => (
           <span key={s} className="inline-flex items-center gap-1">
-            <span className={cx("inline-flex size-4 items-center justify-center rounded-[4px]", s === "current" && "bg-accent-ink text-surface")}><Mark state={s} small /></span>
+            <span className={cx("inline-flex size-4 items-center justify-center rounded-chip", s === "current" && "bg-accent-ink text-surface")}><Mark state={s} small /></span>
             {t(s === "current" ? "ui-modelpanel.matrix_current" : s === "ready" ? "ui-modelpanel.matrix_ready" : s === "unknown" ? "ui-modelpanel.matrix_unknown" : "ui-modelpanel.matrix_off")}
           </span>
         ))}
