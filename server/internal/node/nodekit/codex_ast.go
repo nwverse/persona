@@ -927,19 +927,22 @@ func CodexScriptStaticAudit(
 	maxSize int64,
 	headSize int,
 ) (readonlyConflict, hasRemote, setsHome, unverified bool) {
-	return codexScriptStaticAuditWithCLI(path, head, home, readHead, maxSize, headSize, nil)
+	readonlyConflict, hasRemote, setsHome, unverified, _ = codexScriptStaticAuditWithCLI(path, head, home, readHead, maxSize, headSize, nil)
+	return readonlyConflict, hasRemote, setsHome, unverified
 }
 
+// codexScriptStaticAuditWithCLI also returns the scripts it met: path first, then those it calls.
 func codexScriptStaticAuditWithCLI(
 	path, head, home string,
 	readHead func(string) (string, error),
 	maxSize int64,
 	headSize int,
 	isCLI func(string) bool,
-) (readonlyConflict, hasRemote, setsHome, unverified bool) {
+) (readonlyConflict, hasRemote, setsHome, unverified bool, files []string) {
 	seen := map[string]bool{}
 	if path != "" {
 		seen[filepath.Clean(path)] = true
+		files = append(files, filepath.Clean(path))
 	}
 
 	var auditFile func(target string, depth int, inheritedPathModified bool)
@@ -1147,9 +1150,14 @@ func codexScriptStaticAuditWithCLI(
 			}
 			if filepath.IsAbs(cmdVal) && readHead != nil && depth < 4 {
 				if st, err := os.Stat(cmdVal); err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0 && st.Size() <= maxSize {
-					if nextHead, err := readHead(cmdVal); err == nil && len(codexShellStatements(nextHead)) > 0 {
-						auditFile(cmdVal, depth+1, callState.pathModified)
-						return
+					if nextHead, err := readHead(cmdVal); err == nil {
+						if len(codexShellStatements(nextHead)) > 0 {
+							auditFile(cmdVal, depth+1, callState.pathModified)
+							return
+						}
+						if isCLI == nil || !isCLI(cmdVal) {
+							files = append(files, filepath.Clean(cmdVal))
+						}
 					}
 				}
 			}
@@ -1247,6 +1255,7 @@ func codexScriptStaticAuditWithCLI(
 			return
 		}
 		seen[clean] = true
+		files = append(files, clean)
 		if readHead == nil || depth > 4 {
 			unverified = true
 			return
@@ -1301,6 +1310,7 @@ func codexScriptStaticAuditWithCLI(
 		}
 		if len(codexShellStatements(nextHead)) == 0 {
 			unverified = true
+			files = append(files, filepath.Clean(target))
 			return
 		}
 		auditFile(target, depth, inheritedPathModified)
@@ -1321,20 +1331,21 @@ func codexScriptStaticAuditWithCLI(
 		}
 		if fhelper != "" {
 			seen[filepath.Clean(fhelper)] = true
+			files = append(files, filepath.Clean(fhelper))
 		}
 		if filepath.IsAbs(fprog) {
 			auditAbsCodexTarget(fprog, 1, false)
 		} else if fprog != "" {
 			unverified = true
 		}
-		return readonlyConflict, hasRemote, setsHome, unverified
+		return readonlyConflict, hasRemote, setsHome, unverified, files
 	}
 
 	auditHead(head, 0, false)
 	if target := forwardedWrapperHelperPath(path, head, home); target != "" && !seen[filepath.Clean(target)] {
 		auditFile(target, 1, false)
 	}
-	return readonlyConflict, hasRemote, setsHome, unverified
+	return readonlyConflict, hasRemote, setsHome, unverified, files
 }
 
 // PeelCodexWrapperChain audits and strips up to 4 layers of Codex PATH wrapper scripts
@@ -1966,7 +1977,7 @@ func AuditCodexScriptFile(
 		}
 		return false, false, false, true
 	}
-	readonlyConflict, hasRemote, setsHome, unverified = codexScriptStaticAuditWithCLI(path, head, home, readHead, maxSize, headSize, isCLI)
+	readonlyConflict, hasRemote, setsHome, unverified, _ = codexScriptStaticAuditWithCLI(path, head, home, readHead, maxSize, headSize, isCLI)
 	if !hasRemote && CodexScriptHasRemote(path, head, home, readHead, maxSize, headSize) {
 		hasRemote = true
 	}

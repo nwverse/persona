@@ -203,16 +203,23 @@ func codexExecutionArgs(argv []string, e modelExecution) []string {
 // given (adoptedPane: a switch from Claude Code, engine_switch.go) it starts there, and a start that fails leaves that
 // pane open: what it left in front is for the caller to clear.
 func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launcher string, argv []string, execution modelExecution, prompt, ws, tabName, mode string) (*proto.Session, error) {
-	scriptRemote, scriptUnverified := n.codexScriptRemoteAudit(launcher, argv)
-	remote := codexOnRemote(argv) || scriptRemote || scriptUnverified
-	if runtime.GOOS == "windows" && codexModeIsReadOnly(mode) && remote {
+	remote := codexOnRemote(argv)
+	readOnly := codexModeIsReadOnly(mode)
+	doubt, script := n.codexWrapperDoubt(launcher, argv)
+	if runtime.GOOS == "windows" && readOnly && (remote || doubt != "") {
 		return nil, fmt.Errorf("%s", i18n.T(i18n.From(ctx), "node-codex-start.readonly_remote"))
 	}
-	if launchhook.Configured(os.Environ()) && remote {
+	hooked := launchhook.Configured(os.Environ())
+	if hooked && remote {
 		return nil, fmt.Errorf("codex --remote connects to an external app-server and cannot run while %s is active", launchhook.EnvVar)
 	}
-	if scriptRemote || scriptUnverified {
-		return nil, errors.New("codex wrapper script with --remote or unverified command invocation is not supported")
+	if hooked && doubt != "" {
+		doubt = "wrapper_hook" // the hook must see the process that runs the agent
+	}
+	// An ordinary session starts through a script that only could not be verified (pnpm's and asdf's shims, a wrapper
+	// that loads an env file); a restricted one needs the script understood in full.
+	if doubt != "" && (doubt != nodekit.CodexWrapperUnverified || readOnly || execution.EnforceReadonly || execution.Visitor) {
+		return nil, codexWrapperRefusal("codex_launcher", doubt, script, nil)
 	}
 	if execution.Source.Role == "" {
 		execution.Source.Role = "task_agent"
@@ -577,18 +584,59 @@ func codexOnRemote(argv []string) bool { return codexstart.OnRemote(argv) }
 // codexScriptRemote reports whether launcher (or an absolute script path in argv) is a
 // wrapper script that passes remote flags or contains an invocation that cannot be statically audited.
 func (n *Node) codexScriptRemote(launcher string, argv []string) bool {
-	hasRemote, unverified := n.codexScriptRemoteAudit(launcher, argv)
+	hasRemote, unverified, _ := n.codexScriptRemoteAudit(launcher, argv)
 	return hasRemote || unverified
 }
 
-func (n *Node) codexScriptRemoteAudit(launcher string, argv []string) (hasRemote, unverified bool) {
+// codexScriptRemoteAudit also returns the wrapper scripts it read.
+func (n *Node) codexScriptRemoteAudit(launcher string, argv []string) (hasRemote, unverified bool, scripts []string) {
 	if _, managed := n.managedLauncher(launcher); managed {
-		return false, false
+		return false, false, nil
 	}
-	return nodekit.CodexScriptRemoteAudit(launcher, argv, n.bin, codexCLIExecutable,
-		func(p string) (bool, bool, bool, bool) { return codexScriptStaticAudit(p, n.home) },
+	hasRemote, unverified = nodekit.CodexScriptRemoteAudit(launcher, argv, n.bin, codexCLIExecutable,
+		func(p string) (bool, bool, bool, bool) {
+			scripts = append(scripts, p)
+			return codexScriptStaticAudit(p, n.home)
+		},
 		func(p string) bool { return codexScriptHasRemote(p, n.home) },
 		n.codexScriptProgram, n.cachedScriptLauncher(launcher), n.codexCanonicalBin())
+	return hasRemote, unverified, scripts
+}
+
+// codexWrapperDoubt is what keeps the node from vouching for the wrapper script launcher runs (nodekit.CodexWrapper…)
+// and where, as the apps show it ("~/bin/codex:3"); "" for none, or no wrapper.
+func (n *Node) codexWrapperDoubt(launcher string, argv []string) (reason, where string) {
+	hasRemote, unverified, scripts := n.codexScriptRemoteAudit(launcher, argv)
+	if !hasRemote && !unverified {
+		return "", ""
+	}
+	for _, p := range scripts {
+		if reason, where := nodekit.CodexWrapperRefusal(p, n.home, scriptMaxSize, codexCLIExecutable); reason != "" {
+			return reason, scriptShown(where, n.home)
+		}
+	}
+	if nodekit.CodexArgvUsesUnsafeLookup(argv) {
+		return nodekit.CodexWrapperLookup, launcher
+	}
+	return nodekit.CodexWrapperUnverified, n.codexWrapperShown(launcher, scripts)
+}
+
+// codexWrapperShown names the wrapper script a refusal is about: the first one read, else the launcher.
+func (n *Node) codexWrapperShown(launcher string, scripts []string) string {
+	if len(scripts) == 0 {
+		return launcher
+	}
+	return scriptShown(scripts[0], n.home)
+}
+
+// codexWrapperRefusal refuses a start for what its wrapper script does. The hub words it by data's reason and script in
+// the user's language (apierr reasonKeys); an older hub shows this message.
+func codexWrapperRefusal(code, reason, script string, data map[string]any) error {
+	if data == nil {
+		data = map[string]any{}
+	}
+	data["reason"], data["script"] = reason, script
+	return refusal(code, i18n.T(i18n.Default, "node-codex-start."+reason, i18n.Args{"script": script}), data)
 }
 
 func (n *Node) codexScriptProgram(path string) (string, string, bool) {

@@ -6,5 +6,12 @@
   "no_box_here": "選んだペインで Codex を起動しましたが、{seconds} 秒以内に入力欄が表示されませんでした。ペインはそのままです。",
   "not_logged_in": "コンピューターの Codex にサインインしていません。Codex がサインイン画面で止まったため、エージェントは起動していません。そのコンピューターのターミナルで codex login を実行してから、エージェントをもう一度起動してください。",
   "paste_unconfirmed": "Codex の入力欄で最初のメッセージを確認できませんでした（{view}）。Enter は押していません。",
-  "session_cleanup_failed": "起動に失敗したペインは閉じましたが、セッションをアーカイブできませんでした：{reason}"
+  "session_cleanup_failed": "起動に失敗したペインは閉じましたが、セッションをアーカイブできませんでした：{reason}",
+  "wrapper_remote": "Codex は起動していません：{script} が --remote を渡しており、セッションが Persona から追跡できない別の app-server で動きます。スクリプトから --remote を削除して、もう一度起動してください。",
+  "wrapper_arguments": "Codex は起動していません：{script} は実行時まで分からない引数を Codex に渡しており、--remote が含まれる可能性があります。引数をスクリプトに直接書いて、もう一度起動してください。",
+  "wrapper_lookup": "Codex は起動していません：{script} は相対パス、変更された PATH、または変数で codex を探すため、実際にどれが動くのか Persona には分かりません。codex のフルパスを書いて、もう一度起動してください。",
+  "wrapper_permissions": "読み取り専用モードを適用できません：{script} が Codex の権限オプションを独自に設定しています。スクリプトからそのオプションを削除するか、npm install -g @openai/codex で Codex をインストールしてスクリプトの代わりに使ってください。",
+  "wrapper_unverified": "読み取り専用モードを適用できません：{script} が Codex を実行する前に行う処理を、Persona はすべて確認できません。npm install -g @openai/codex で Codex をインストールしてスクリプトの代わりに使うか、スクリプトを exec /フルパス/codex \"$@\" だけにしてください。",
+  "wrapper_hook": "Codex は起動していません：PERSONA_LAUNCH_EXEC_HOOK の設定中、Persona は確認できるコマンドからのみ Codex を実行しますが、{script} は --remote を渡しているか、確認できない処理を行っています。npm install -g @openai/codex で Codex をインストールしてスクリプトの代わりに使うか、スクリプトを exec /フルパス/codex \"$@\" だけにしてください。",
+  "wrapper_resume": "Codex はこのセッションを再開できません：{script} はすべてを確認できないか、別の CODEX_HOME または --remote を使っているため、セッションが見つからない可能性があります。npm install -g @openai/codex で Codex をインストールしてから、もう一度再開してください。"
 }

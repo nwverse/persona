@@ -15,6 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/launchhook"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -1017,12 +1019,19 @@ func (n *Node) resumeOtherWith(ctx context.Context, id string, st sessionState, 
 	if !ok {
 		return fmt.Errorf("启动器「%s」不再运行 Codex，没法接着这个会话", st.Launcher)
 	}
-	argv, err = n.codexResumeSafeArgv(argv)
-	if err != nil {
-		return err
-	}
-	if n.codexScriptRemote(st.Launcher, argv) {
-		return refusal(codexResumeRefused, "Cannot resume Codex thread through a wrapper script that sets --remote.", nil)
+	// An ordinary session Persona started through a wrapper that could not be verified goes back through the same
+	// wrapper: it finds the thread in the home it made it in. Any other thread may be in a home the wrapper leaves.
+	doubt, _ := n.codexWrapperDoubt(st.Launcher, argv)
+	sameWrapper := doubt == nodekit.CodexWrapperUnverified && n.state.ownsLaunch(id) && !st.Visitor && !st.DispatchReadonly &&
+		!codexModeIsReadOnly(st.AppMode) && !launchhook.Configured(os.Environ())
+	if !sameWrapper {
+		argv, err = n.codexResumeSafeArgv(argv)
+		if err != nil {
+			return err
+		}
+		if doubt, script := n.codexWrapperDoubt(st.Launcher, argv); doubt != "" {
+			return codexWrapperRefusal(codexResumeRefused, "wrapper_resume", script, nil)
+		}
 	}
 	if st.Visitor {
 		st.AppMode = proto.ModePlan

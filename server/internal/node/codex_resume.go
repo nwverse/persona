@@ -232,7 +232,7 @@ func (n *Node) codexResumeSafeArgv(argv []string) ([]string, error) {
 		return argv, nil
 	}
 	if nativeBin == "" {
-		return nil, refusal(codexResumeRefused, "Cannot resume Codex thread safely: the codex wrapper cannot be verified or overrides CODEX_HOME/--remote and no verified native Codex binary was found.", nil)
+		return nil, codexWrapperRefusal(codexResumeRefused, "wrapper_resume", scriptShown(n.codexCanonicalBin(), n.home), nil)
 	}
 	return nodekit.CodexArgvReplaceCommand(argv, nativeBin), nil
 }
@@ -337,7 +337,7 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 		}
 		st.Launcher = n.codexResumeLauncher(ctx, launcher)
 		if st.Launcher == "" {
-			return refusal(codexResumeRefused, "Cannot resume Codex thread safely: the codex wrapper overrides CODEX_HOME or --remote and no verified native Codex binary was found.", nil)
+			return codexWrapperRefusal(codexResumeRefused, "wrapper_resume", scriptShown(n.codexCanonicalBin(), n.home), nil)
 		}
 		st.Cwd = metaOf(src.home, path).cwd
 	}

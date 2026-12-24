@@ -107,16 +107,49 @@ func (n *Node) codexReadonlyArgs(launcher string, argv []string, mode string) ([
 			return nil, n.codexReadonlyRefusal(launcher)
 		}
 	}
-	if codexReadonlyConflict(argv) || n.codexArgvScriptReadonlyUnsupported(launcher, argv) {
+	if codexReadonlyConflict(argv) {
 		return nil, n.codexReadonlyRefusal(launcher)
+	}
+	if n.codexArgvScriptReadonlyUnsupported(launcher, argv) {
+		var data map[string]any
+		if names := n.codexReadonlyLaunchers(launcher); names != "" {
+			data = map[string]any{"launchers": names}
+		}
+		reason, script := n.codexReadonlyWrapperDoubt(launcher, argv)
+		return nil, codexWrapperRefusal("readonly_unsupported", reason, script, data)
 	}
 	// Codex 0.167 no longer accepts the thread API's legacy "untrusted" CLI policy.
 	// "never" disallows approval-based escalation out of the read-only sandbox.
 	return append(slices.Clone(argv), codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs()...), nil
 }
 
+// codexReadonlyWrapperDoubt is codexWrapperDoubt for a script a read-only session was refused: never "".
+func (n *Node) codexReadonlyWrapperDoubt(launcher string, argv []string) (reason, where string) {
+	reason, where = n.codexWrapperDoubt(launcher, argv)
+	if reason != "" && reason != nodekit.CodexWrapperUnverified {
+		return reason, where
+	}
+	_, _, scripts := n.codexScriptRemoteAudit(launcher, argv)
+	for _, p := range scripts {
+		if conflict, _, _, _ := codexScriptStaticAudit(p, n.home); conflict {
+			return nodekit.CodexWrapperPermissions, scriptShown(p, n.home)
+		}
+	}
+	return nodekit.CodexWrapperUnverified, n.codexWrapperShown(launcher, scripts)
+}
+
 // codexReadonlyRefusal lists alternatives whose discovered arguments can accept the same read-only constraint.
 func (n *Node) codexReadonlyRefusal(launcher string) error {
+	names := n.codexReadonlyLaunchers(launcher)
+	if names == "" {
+		return readonlyStartUnsupported()
+	}
+	return refusal("readonly_unsupported", i18n.T(i18n.Default, "rpc-errors.readonly_unsupported"),
+		map[string]any{"launchers": names})
+}
+
+// codexReadonlyLaunchers are the other Codex launchers a read-only session can start on, comma-separated.
+func (n *Node) codexReadonlyLaunchers(launcher string) string {
 	launcherCache.Lock()
 	discovered := maps.Clone(launcherCache.codex)
 	launcherCache.Unlock()
@@ -142,11 +175,7 @@ func (n *Node) codexReadonlyRefusal(launcher string) error {
 	if plain {
 		names = append([]string{"codex"}, names...)
 	}
-	if len(names) == 0 {
-		return readonlyStartUnsupported()
-	}
-	return refusal("readonly_unsupported", i18n.T(i18n.Default, "rpc-errors.readonly_unsupported"),
-		map[string]any{"launchers": strings.Join(names, ",")})
+	return strings.Join(names, ",")
 }
 
 // withManagedCodexReadonly reports managed conflicts from the node's catalog without pulling credentials.
