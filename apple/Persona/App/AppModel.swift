@@ -8411,8 +8411,25 @@ final class AppModel {
         let settings = ownedState ?? heldAssistant(key.group) ?? defaultState
         // A conversation may have moved computers since the assistant settings were read.
         guard key.sessionID != defaultState?.main, key.sessionID != defaultState?.backgroundSupervisor else { return false }
+        let isShownScope = key.group == (hub?.group ?? "") && (owner == nil || owner == assistantManagerID)
+        var leaderIDs = Set((settings?.leaders ?? []).filter { !$0.isEmpty })
+        if isShownScope {
+            leaderIDs = Set(assistantLeaders)
+        } else if let defaultLeaders = defaultState?.leaders {
+            leaderIDs.formUnion(defaultLeaders.filter { !$0.isEmpty })
+        }
+        var pinnedIDs: Set<String>
+        if isShownScope {
+            pinnedIDs = Set(pinnedConversationIDs)
+        } else {
+            pinnedIDs = Set((settings?.pinnedConversations ?? []).map(\.conversationId).filter { !$0.isEmpty })
+            if let defaultPins = defaultState?.pinnedConversations {
+                pinnedIDs.formUnion(defaultPins.map(\.conversationId).filter { !$0.isEmpty })
+            }
+        }
         return RemovalRules.conversation(row, features: features(key.group), mainID: settings?.main,
-                                         backgroundSupervisor: settings?.backgroundSupervisor)
+                                         backgroundSupervisor: settings?.backgroundSupervisor,
+                                         pinnedIDs: pinnedIDs, leaderIDs: leaderIDs)
     }
 
     func deleteAssistantConversation(_ row: Session) async throws {
