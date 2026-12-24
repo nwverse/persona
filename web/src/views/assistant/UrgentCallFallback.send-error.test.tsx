@@ -74,7 +74,7 @@ it("keeps what is typed while a reply is on its way", async () => {
 
 it("says why a reply was not sent, keeps it in the field, and clears the message on the next attempt", async () => {
   type("On my way");
-  api.mockRejectedValueOnce(new ApiError(503, "This computer is offline", { delivered: "none" }));
+  api.mockRejectedValueOnce(new ApiError(503, "This computer is offline", { error: "This computer is offline", code: "machine_offline", delivered: "none" }));
   await act(async () => send().click());
   expect(alertText()).toBe(t("assistant-urgentcall.fallback_send_failed", { error: "This computer is offline" }));
   expect(field().value).toBe("On my way");
