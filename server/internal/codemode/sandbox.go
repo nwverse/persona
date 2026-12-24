@@ -18,6 +18,8 @@ import (
 	"unicode"
 
 	"github.com/dop251/goja"
+	"github.com/dop251/goja/ast"
+	"github.com/dop251/goja/parser"
 )
 
 // Hard guardrails enforced by Executor.
@@ -62,6 +64,7 @@ var (
 		"async":        {},
 		"requestWrite": {},
 		"plan":         {},
+		"writeTargets": {},
 		"__proto__":    {},
 		"constructor":  {},
 		"prototype":    {},
@@ -74,15 +77,18 @@ var (
 // An Executor is safe for concurrent use by multiple goroutines; each Execute
 // call creates a fresh goja VM and isolated call budget.
 type Executor struct {
-	caller          Caller
-	catalog         map[string]ToolSpec
-	readTools       []ToolSpec
-	blocked         map[string]struct{}
-	writeHook       WriteHook
-	planHook        PlanHook
-	maxWrites       int
-	maxInputBytes   int
-	defaultMaxCalls int
+	caller           Caller
+	catalog          map[string]ToolSpec
+	readTools        []ToolSpec
+	blocked          map[string]struct{}
+	writeTargets     map[string]struct{}
+	writeTargetNames []string
+	writeTargetsSet  bool
+	writeHook        WriteHook
+	planHook         PlanHook
+	maxWrites        int
+	maxInputBytes    int
+	defaultMaxCalls  int
 }
 
 // NewExecutor builds an Executor for one session's tool catalog.
@@ -96,6 +102,18 @@ func NewExecutor(caller Caller, catalog []ToolSpec, opts ...Option) *Executor {
 			opt(&cfg)
 		}
 	}
+
+	writeTargets := make(map[string]struct{}, len(cfg.writeTargets))
+	for _, name := range cfg.writeTargets {
+		if name = strings.TrimSpace(name); name != "" {
+			writeTargets[name] = struct{}{}
+		}
+	}
+	writeTargetNames := make([]string, 0, len(writeTargets))
+	for name := range writeTargets {
+		writeTargetNames = append(writeTargetNames, name)
+	}
+	sort.Strings(writeTargetNames)
 
 	blocked := make(map[string]struct{}, len(builtinMetaTools)+len(cfg.extraBlocked))
 	for k := range builtinMetaTools {
@@ -131,15 +149,18 @@ func NewExecutor(caller Caller, catalog []ToolSpec, opts ...Option) *Executor {
 	}
 
 	return &Executor{
-		caller:          caller,
-		catalog:         byName,
-		readTools:       readList,
-		blocked:         blocked,
-		writeHook:       cfg.writeHook,
-		planHook:        cfg.planHook,
-		maxWrites:       maxWrites,
-		maxInputBytes:   cfg.maxInputBytes,
-		defaultMaxCalls: cfg.defaultMaxCalls,
+		caller:           caller,
+		catalog:          byName,
+		readTools:        readList,
+		blocked:          blocked,
+		writeTargets:     writeTargets,
+		writeTargetNames: writeTargetNames,
+		writeTargetsSet:  cfg.writeTargetsSet,
+		writeHook:        cfg.writeHook,
+		planHook:         cfg.planHook,
+		maxWrites:        maxWrites,
+		maxInputBytes:    cfg.maxInputBytes,
+		defaultMaxCalls:  cfg.defaultMaxCalls,
 	}
 }
 
@@ -147,6 +168,30 @@ func NewExecutor(caller Caller, catalog []ToolSpec, opts ...Option) *Executor {
 func (e *Executor) ReadTools() []ToolSpec {
 	out := make([]ToolSpec, len(e.readTools))
 	copy(out, e.readTools)
+	return out
+}
+
+func (e *Executor) readToolNames() []string {
+	names := make([]string, 0, len(e.readTools))
+	for _, spec := range e.readTools {
+		names = append(names, spec.name)
+	}
+	return names
+}
+
+func (e *Executor) readToolMap() map[string]ToolSpec {
+	out := make(map[string]ToolSpec, len(e.readTools))
+	for _, spec := range e.readTools {
+		out[spec.name] = spec
+	}
+	return out
+}
+
+func (e *Executor) catalogToolMap() map[string]ToolSpec {
+	out := make(map[string]ToolSpec, len(e.catalog))
+	for name, spec := range e.catalog {
+		out[name] = spec
+	}
 	return out
 }
 
@@ -188,20 +233,23 @@ type batchItemResult struct {
 }
 
 type sandboxRun struct {
-	ctx           context.Context
-	exec          *Executor
-	maxCalls      int
-	maxWrites     int
-	maxInputBytes int
-	planMu        sync.Mutex
-	planItems     []WriteRequest
-	planBytes     int
-	planPrepared  bool
-	writeMu       sync.Mutex
-	writeIntents  map[string]struct{}
-	stopped       bool
-	stopResult    any
-	stopError     error
+	ctx              context.Context
+	exec             *Executor
+	writeTargets     map[string]struct{}
+	writeTargetNames []string
+	writeTargetsSet  bool
+	maxCalls         int
+	maxWrites        int
+	maxInputBytes    int
+	planMu           sync.Mutex
+	planItems        []WriteRequest
+	planBytes        int
+	planPrepared     bool
+	writeMu          sync.Mutex
+	writeIntents     map[string]struct{}
+	stopped          bool
+	stopResult       any
+	stopError        error
 
 	callsUsed   atomic.Int64
 	failedCalls atomic.Int64
@@ -427,7 +475,7 @@ func (r *sandboxRun) invokeRead(name string, params map[string]any) (any, string
 	}
 	spec, ok := r.exec.catalog[tool]
 	if !ok {
-		code, msg := "unknown_tool", fmt.Sprintf("tool %q is not in this session's catalog", tool)
+		code, msg := "unknown_tool", unknownToolMessage(tool, r.exec.readToolMap())
 		r.recordError(tool, code, msg)
 		return nil, code, msg
 	}
@@ -477,7 +525,7 @@ func (r *sandboxRun) invokeWrite(name string, params map[string]any, reason stri
 	}
 	spec, ok := r.exec.catalog[tool]
 	if !ok {
-		code, msg := "unknown_tool", fmt.Sprintf("tool %q is not in this session's catalog", tool)
+		code, msg := "unknown_tool", unknownToolMessage(tool, r.exec.catalogToolMap())
 		r.recordError(tool, code, msg)
 		return nil, code, msg
 	}
@@ -486,8 +534,13 @@ func (r *sandboxRun) invokeWrite(name string, params map[string]any, reason stri
 		r.recordError(tool, code, msg)
 		return nil, code, msg
 	}
+	if reason := r.writeUnsupportedReason(tool); reason != "" {
+		code, msg := "write_not_allowed", reason
+		r.recordError(tool, code, msg)
+		return nil, code, msg
+	}
 	if r.exec.writeHook == nil || r.maxWrites <= 0 {
-		code, msg := "write_not_allowed", fmt.Sprintf("write requests are not enabled for tool %q", tool)
+		code, msg := "write_not_allowed", fmt.Sprintf("write requests are not enabled for tool %q; this session is read-only or write approval is unavailable", tool)
 		r.recordError(tool, code, msg)
 		return nil, code, msg
 	}
@@ -807,11 +860,24 @@ func exportBounded(vm *goja.Runtime, v goja.Value, depth int, b *exportBudget) (
 				return []any{}, nil
 			}
 			n := lenVal.ToInteger()
-			if n < 0 || n > MaxExportElements {
-				return nil, fmt.Errorf("array length %d exceeds maximum (%d)", n, MaxExportElements)
+			if n < 0 {
+				return nil, errors.New("invalid array length in result")
 			}
-			out := make([]any, n)
-			for i := int64(0); i < n; i++ {
+			if n > MaxExportElements {
+				ownNames := x.GetOwnPropertyNames()
+				indexed := 0
+				for _, key := range ownNames {
+					if isArrayIndexKey(key) {
+						indexed++
+					}
+				}
+				if missing := int(n) - indexed; missing > MaxExportElements {
+					return nil, fmt.Errorf("sparse array length %d has %d missing indices; export a compact array or object", n, missing)
+				}
+			}
+			limit := minInt(int(n), MaxExportElements)
+			out := make([]any, limit)
+			for i := int64(0); i < int64(limit); i++ {
 				if b.ctx != nil {
 					if err := b.ctx.Err(); err != nil {
 						return nil, err
@@ -822,6 +888,9 @@ func exportBounded(vm *goja.Runtime, v goja.Value, depth int, b *exportBudget) (
 					return nil, err
 				}
 				out[i] = elem
+			}
+			if n > MaxExportElements {
+				return truncatedCollection(int(n), out, "items"), nil
 			}
 			return out, nil
 
@@ -843,17 +912,16 @@ func exportBounded(vm *goja.Runtime, v goja.Value, depth int, b *exportBudget) (
 			sizeVal, err := b.builtins.setSizeGetter(x)
 			if err == nil && sizeVal != nil && !goja.IsUndefined(sizeVal) {
 				size := sizeVal.ToInteger()
-				if size < 0 || size > MaxExportElements {
-					return nil, fmt.Errorf("Set size %d exceeds maximum (%d)", size, MaxExportElements)
+				if size < 0 {
+					return nil, errors.New("invalid Set size in result")
 				}
-				out := make([]any, 0, size)
+				out := make([]any, 0, minInt(int(size), MaxExportElements))
 				var iterErr error
 				cb := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 					if iterErr != nil {
 						return goja.Undefined()
 					}
 					if len(out) >= MaxExportElements {
-						iterErr = fmt.Errorf("Set size exceeds maximum (%d)", MaxExportElements)
 						return goja.Undefined()
 					}
 					var elemVal goja.Value
@@ -874,6 +942,9 @@ func exportBounded(vm *goja.Runtime, v goja.Value, depth int, b *exportBudget) (
 				if iterErr != nil {
 					return nil, iterErr
 				}
+				if size > MaxExportElements {
+					return truncatedCollection(int(size), out, "items"), nil
+				}
 				return out, nil
 			}
 
@@ -881,17 +952,16 @@ func exportBounded(vm *goja.Runtime, v goja.Value, depth int, b *exportBudget) (
 			sizeVal, err := b.builtins.mapSizeGetter(x)
 			if err == nil && sizeVal != nil && !goja.IsUndefined(sizeVal) {
 				size := sizeVal.ToInteger()
-				if size < 0 || size > MaxExportElements {
-					return nil, fmt.Errorf("Map size %d exceeds maximum (%d)", size, MaxExportElements)
+				if size < 0 {
+					return nil, errors.New("invalid Map size in result")
 				}
-				out := make([]any, 0, size)
+				out := make([]any, 0, minInt(int(size), MaxExportElements))
 				var iterErr error
 				cb := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 					if iterErr != nil {
 						return goja.Undefined()
 					}
 					if len(out) >= MaxExportElements {
-						iterErr = fmt.Errorf("Map size exceeds maximum (%d)", MaxExportElements)
 						return goja.Undefined()
 					}
 					var valArg, keyArg goja.Value
@@ -920,6 +990,9 @@ func exportBounded(vm *goja.Runtime, v goja.Value, depth int, b *exportBudget) (
 				if iterErr != nil {
 					return nil, iterErr
 				}
+				if size > MaxExportElements {
+					return truncatedCollection(int(size), out, "items"), nil
+				}
 				return out, nil
 			}
 
@@ -928,11 +1001,9 @@ func exportBounded(vm *goja.Runtime, v goja.Value, depth int, b *exportBudget) (
 		}
 
 		keys := x.Keys()
-		if len(keys) > MaxExportElements {
-			return nil, fmt.Errorf("object key count %d exceeds maximum (%d)", len(keys), MaxExportElements)
-		}
-		out := make(map[string]any, len(keys))
-		for _, k := range keys {
+		keyLimit := minInt(len(keys), MaxExportElements)
+		out := make(map[string]any, keyLimit)
+		for _, k := range keys[:keyLimit] {
 			if b.ctx != nil {
 				if err := b.ctx.Err(); err != nil {
 					return nil, err
@@ -947,6 +1018,14 @@ func exportBounded(vm *goja.Runtime, v goja.Value, depth int, b *exportBudget) (
 				return nil, err
 			}
 			out[k] = val
+		}
+		if len(keys) > MaxExportElements {
+			return map[string]any{
+				"_truncated": true,
+				"total":      len(keys),
+				"returned":   keyLimit,
+				"object":     out,
+			}, nil
 		}
 		return out, nil
 
@@ -977,6 +1056,15 @@ func exportBounded(vm *goja.Runtime, v goja.Value, depth int, b *exportBudget) (
 	}
 }
 
+func truncatedCollection(total int, items []any, key string) map[string]any {
+	return map[string]any{
+		"_truncated": true,
+		"total":      total,
+		"returned":   len(items),
+		key:          items,
+	}
+}
+
 func exportUint8Array(x *goja.Object, b *exportBudget) (any, error) {
 	if b.builtins == nil || b.builtins.byteLenGetter == nil {
 		return nil, errors.New("Uint8Array byteLength getter unavailable")
@@ -1001,35 +1089,303 @@ func exportUint8Array(x *goja.Object, b *exportBudget) (any, error) {
 	return encoded, nil
 }
 
+var legacyNamespaces = map[string]string{
+	"persona": "persona tool names are exposed directly under tools (for example tools.task_update); use tools.list() to see this session's tools",
+	"kb":      "knowledge tools are exposed directly under tools (for example tools.kb_search); use tools.list() to see this session's tools",
+	"todos":   "task tools are exposed directly under tools (for example tools.task_list); use tools.list() to see this session's tools",
+	"todo":    "task tools are exposed directly under tools (for example tools.task_list); use tools.list() to see this session's tools",
+}
+
+func explainRejection(vm *goja.Runtime, b *pristineBuiltins, v goja.Value, names []string) string {
+	msg := safeRejectionMessage(vm, b, v)
+	if strings.HasPrefix(msg, "ReferenceError: ") {
+		name := strings.TrimPrefix(msg, "ReferenceError: ")
+		name = strings.TrimSuffix(name, " is not defined")
+		if _, ok := legacyNamespaces[name]; ok {
+			return msg + "; " + legacyNamespaceHint(name, names)
+		}
+	}
+	if strings.HasPrefix(msg, "TypeError: Object has no member '") {
+		member := strings.TrimPrefix(msg, "TypeError: Object has no member '")
+		member = strings.TrimSuffix(member, "'")
+		if suggestion := closestToolName(member, names); suggestion != "" {
+			return msg + "; did you mean tools." + suggestion + "? Call tools.list() for available names"
+		}
+		return msg + "; call tools.list() for available names"
+	}
+	return msg
+}
+
+func legacyNamespaceHint(name string, names []string) string {
+	var matches []string
+	for _, candidate := range names {
+		lower := normalizeToolName(candidate)
+		switch name {
+		case "kb":
+			if strings.Contains(lower, "kb") {
+				matches = append(matches, candidate)
+			}
+		case "persona", "todo", "todos":
+			if name == "persona" {
+				if strings.Contains(lower, "task") || strings.Contains(lower, "todo") {
+					matches = append(matches, candidate)
+				}
+			} else if strings.Contains(lower, "todo") || strings.Contains(lower, "task") {
+				matches = append(matches, candidate)
+			}
+		}
+		if len(matches) >= 3 {
+			break
+		}
+	}
+	if len(matches) > 0 {
+		return "expose these tools directly under tools (for example tools." + matches[0] + "); call tools.list() for the full list"
+	}
+	return "expose tools directly under tools; call tools.list() for available names"
+}
+
+func catalogNames(catalog map[string]ToolSpec) []string {
+	names := make([]string, 0, len(catalog))
+	for name := range catalog {
+		if !IsMetaTool(name) {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+func unknownToolMessage(tool string, catalog map[string]ToolSpec) string {
+	names := catalogNames(catalog)
+	if suggestion := closestToolName(tool, names); suggestion != "" {
+		return fmt.Sprintf("tool %q is not in this session's catalog; did you mean %q? Call tools.list() for available names", tool, suggestion)
+	}
+	return fmt.Sprintf("tool %q is not in this session's catalog; call tools.list() for available names", tool)
+}
+
+func closestToolName(tool string, names []string) string {
+	if tool == "" {
+		return ""
+	}
+	needle := normalizeToolName(tool)
+	best, bestDistance := "", 1<<30
+	for _, candidate := range names {
+		distance := levenshtein(needle, normalizeToolName(candidate))
+		if distance < bestDistance {
+			best, bestDistance = candidate, distance
+		}
+	}
+	if bestDistance <= 3 {
+		return best
+	}
+	return ""
+}
+
+func levenshtein(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+	prev := make([]int, len(rb)+1)
+	cur := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		cur[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			cur[j] = minInt(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+		}
+		prev, cur = cur, prev
+	}
+	return prev[len(rb)]
+}
+
+func minInt(values ...int) int {
+	best := values[0]
+	for _, v := range values[1:] {
+		if v < best {
+			best = v
+		}
+	}
+	return best
+}
+
+func isArrayIndexKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	n, err := strconv.ParseUint(key, 10, 32)
+	if err != nil || n >= uint64(^uint32(0)) {
+		return false
+	}
+	return strconv.FormatUint(n, 10) == key
+}
+
+func validateWriteIntents(code string, run *sandboxRun) error {
+	// The VM wraps the source in an async function; parse it in the same shape so
+	// top-level await is accepted before the scan.
+	wrapped := "(async function() {\n" + code + "\n})()"
+	program, err := parser.ParseFile(nil, "code_exec.js", wrapped, 0)
+	if err != nil {
+		// Syntax errors are reported by the VM with its existing parser message.
+		return nil
+	}
+	var coded error
+	functionDepth := 0
+	var visit func(reflect.Value)
+	visit = func(v reflect.Value) {
+		if coded != nil || !v.IsValid() {
+			return
+		}
+		switch v.Kind() {
+		case reflect.Ptr, reflect.Interface:
+			if v.IsNil() {
+				return
+			}
+			visit(v.Elem())
+		case reflect.Struct:
+			if v.CanAddr() {
+				if node, ok := v.Addr().Interface().(ast.Node); ok {
+					// The VM wraps the source in an immediately invoked async
+					// function. Skip nested function bodies because they may never
+					// execute; the runtime gate checks calls when they are invoked.
+					if _, function := node.(*ast.FunctionLiteral); function && functionDepth > 0 {
+						return
+					}
+					if _, arrow := node.(*ast.ArrowFunctionLiteral); arrow && functionDepth > 0 {
+						return
+					}
+					if _, function := node.(*ast.FunctionLiteral); function {
+						functionDepth++
+						defer func() { functionDepth-- }()
+					}
+					if call, ok := node.(*ast.CallExpression); ok {
+						if _, ok := writeCallName(call.Callee); ok && len(call.ArgumentList) > 0 {
+							if literal, ok := call.ArgumentList[0].(*ast.StringLiteral); ok {
+								tool := literal.Value.String()
+								if reason := run.writeUnsupportedReason(tool); reason != "" {
+									run.recordError(tool, "write_not_allowed", reason)
+									coded = NewCodedError("write_not_allowed", reason)
+									return
+								}
+							}
+						}
+					}
+				}
+			}
+			for i := 0; i < v.NumField(); i++ {
+				field := v.Field(i)
+				if field.CanInterface() {
+					visit(field)
+				}
+			}
+		case reflect.Slice, reflect.Array:
+			for i := 0; i < v.Len(); i++ {
+				visit(v.Index(i))
+			}
+		}
+	}
+	visit(reflect.ValueOf(program))
+	return coded
+}
+
+func writeCallName(expr ast.Expression) (string, bool) {
+	switch e := expr.(type) {
+	case *ast.Identifier:
+		if e.Name.String() == "requestWrite" {
+			return "requestWrite", true
+		}
+	case *ast.DotExpression:
+		if e.Identifier.Name.String() == "requestWrite" {
+			return "requestWrite", true
+		}
+		if e.Identifier.Name.String() == "add" {
+			if left, ok := e.Left.(*ast.Identifier); ok && left.Name.String() == "plan" {
+				return "plan.add", true
+			}
+			if left, ok := e.Left.(*ast.DotExpression); ok &&
+				left.Identifier.Name.String() == "plan" {
+				if root, ok := left.Left.(*ast.Identifier); ok && root.Name.String() == "tools" {
+					return "plan.add", true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func (r *sandboxRun) writeUnsupportedReason(tool string) string {
+	if !r.writeTargetsSet {
+		return ""
+	}
+	if _, ok := r.exec.catalog[tool]; !ok {
+		return unknownToolMessage(tool, r.exec.catalogToolMap())
+	}
+	if _, ok := r.writeTargets[tool]; !ok {
+		return fmt.Sprintf("tool %q is not supported for code_exec writes; use the normal tool outside code_exec or the offered dispatch tool. Accepted code_exec write tools: %s", tool, strings.Join(r.writeTargetNames, ", "))
+	}
+	return ""
+}
+
 func (b *pristineBuiltins) errorMessage(vm *goja.Runtime, obj *goja.Object) string {
-	if obj.ExportType() == reflect.TypeFor[goja.Proxy]() || obj.ClassName() != "Error" {
+	if obj.ExportType() == reflect.TypeFor[goja.Proxy]() {
 		return "promise rejected"
 	}
-	name := b.errorNames[obj.Prototype()]
-	if name == "" {
-		return "promise rejected"
-	}
-	// Never read the script's name, stack, cause or message accessor.
-	if b.getOwnDesc == nil || b.hasOwn == nil {
+	className := obj.ClassName()
+	if className == "Error" {
+		name := b.errorNames[obj.Prototype()]
+		if name == "" {
+			name = "Error"
+		}
+		message := b.ownString(vm, obj, "message")
+		code := b.ownString(vm, obj, "code")
+		if code != "" {
+			if message != "" {
+				return name + " [" + code + "]: " + message
+			}
+			return name + " [" + code + "]"
+		}
+		if message != "" {
+			return name + ": " + message
+		}
 		return name
 	}
-	descriptor, err := b.getOwnDesc(goja.Undefined(), obj, vm.ToValue("message"))
+	if className == "Object" {
+		// A script-supplied rejection object is untrusted: surface only an
+		// explicitly safe code, never its message or other properties.
+		if code := b.ownString(vm, obj, "code"); code != "" {
+			return code
+		}
+	}
+	return "promise rejected"
+}
+
+func (b *pristineBuiltins) ownString(vm *goja.Runtime, obj *goja.Object, propName string) string {
+	if b.getOwnDesc == nil || b.hasOwn == nil {
+		return ""
+	}
+	descriptor, err := b.getOwnDesc(goja.Undefined(), obj, vm.ToValue(propName))
 	prop, ok := descriptor.(*goja.Object)
 	if err != nil || !ok {
-		return name
+		return ""
 	}
 	own, err := b.hasOwn(goja.Undefined(), prop, vm.ToValue("value"))
 	if err != nil || !own.ToBoolean() {
-		return name
+		return ""
 	}
-	message, ok := prop.Get("value").(goja.String)
-	if !ok || message.Length() > 512 {
-		return name
+	value, ok := prop.Get("value").(goja.String)
+	if !ok || value.Length() > 512 {
+		return ""
 	}
-	if text := sanitizePublicText(message.String(), "", 200); text != "" {
-		return name + ": " + text
-	}
-	return name
+	return sanitizePublicText(value.String(), "", 200)
 }
 
 // safeRejectionMessage extracts bounded text without coercing JS objects.
@@ -1116,11 +1472,30 @@ func (e *Executor) Execute(ctx context.Context, req Request) (Outcome, error) {
 	defer cancel()
 
 	run := &sandboxRun{
-		ctx:           execCtx,
-		exec:          e,
-		maxCalls:      maxCalls,
-		maxWrites:     e.maxWrites,
-		maxInputBytes: e.maxInputBytes,
+		ctx:              execCtx,
+		exec:             e,
+		writeTargets:     e.writeTargets,
+		writeTargetNames: e.writeTargetNames,
+		writeTargetsSet:  e.writeTargetsSet,
+		maxCalls:         maxCalls,
+		maxWrites:        e.maxWrites,
+		maxInputBytes:    e.maxInputBytes,
+	}
+
+	if run.writeTargetsSet {
+		if err := validateWriteIntents(req.code, run); err != nil {
+			resp := execResponse{
+				OK:    false,
+				Error: err.Error(),
+				Stats: execStats{
+					FailedCalls:    int(run.failedCalls.Load()),
+					MaxCalls:       maxCalls,
+					MaxOutputBytes: maxOut,
+					DurationMS:     time.Since(start).Milliseconds(),
+				},
+			}
+			return finalizeOutcome(resp, maxOut)
+		}
 	}
 
 	resultVal, execErr := runInVM(execCtx, run, argsJSON, req.code)
@@ -1221,7 +1596,7 @@ func runInVM(execCtx context.Context, run *sandboxRun, argsJSON string, code str
 		return nil, errors.New("JSON.parse unavailable in VM")
 	}
 	formatErr := func(err error) error {
-		return errors.New(formatRunError(err, execCtx, vm, builtins))
+		return errors.New(formatRunError(err, execCtx, vm, builtins, run.exec.catalog))
 	}
 
 	argsJS, err := builtins.jsonParse(goja.Undefined(), vm.ToValue(argsJSON))
@@ -1292,7 +1667,19 @@ func runInVM(execCtx context.Context, run *sandboxRun, argsJSON string, code str
 			}
 			items = append(items, entry)
 		}
-		return toJSValue(items)
+		jsItems := toJSValue(items)
+		if arr, ok := jsItems.(*goja.Object); ok && arr.ClassName() == "Array" {
+			for i := 0; i < len(items); i++ {
+				item := arr.Get(strconv.Itoa(i))
+				if obj, ok := item.(*goja.Object); ok {
+					name := items[i]["name"].(string)
+					_ = obj.DefineDataProperty("toString", vm.ToValue(func(goja.FunctionCall) goja.Value {
+						return vm.ToValue(name)
+					}), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_TRUE)
+				}
+			}
+		}
+		return jsItems
 	}
 
 	requestWriteFn, planObj := run.writeAPI(vm, builtins, toJSValue)
@@ -1317,6 +1704,11 @@ func runInVM(execCtx context.Context, run *sandboxRun, argsJSON string, code str
 	_ = toolsObj.Set("list", listFn)
 	_ = toolsObj.Set("requestWrite", requestWriteFn)
 	_ = toolsObj.Set("plan", planObj)
+	if run.writeTargetsSet {
+		_ = toolsObj.Set("writeTargets", vm.ToValue(func(goja.FunctionCall) goja.Value {
+			return toJSValue(run.writeTargetNames)
+		}))
+	}
 	_ = toolsObj.Set("batch", batchFn)
 	_ = toolsObj.Set("parallel", batchFn)
 
@@ -1369,7 +1761,7 @@ func runInVM(execCtx context.Context, run *sandboxRun, argsJSON string, code str
 			case goja.PromiseStateFulfilled:
 				targetVal = p.Result()
 			case goja.PromiseStateRejected:
-				return nil, fmt.Errorf("script rejected: %s", safeRejectionMessage(vm, builtins, p.Result()))
+				return nil, fmt.Errorf("script rejected: %s", explainRejection(vm, builtins, p.Result(), run.exec.readToolNames()))
 			default:
 				return nil, errors.New("script returned an unsettled promise")
 			}
@@ -1402,7 +1794,7 @@ func isSafeJSIdentifier(s string) bool {
 	return true
 }
 
-func formatRunError(err error, execCtx context.Context, vm *goja.Runtime, builtins *pristineBuiltins) string {
+func formatRunError(err error, execCtx context.Context, vm *goja.Runtime, builtins *pristineBuiltins, catalog map[string]ToolSpec) string {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(execCtx.Err(), context.DeadlineExceeded) {
 		return "execution timed out"
 	}
@@ -1415,7 +1807,7 @@ func formatRunError(err error, execCtx context.Context, vm *goja.Runtime, builti
 	}
 	var jsEx *goja.Exception
 	if errors.As(err, &jsEx) {
-		return safeRejectionMessage(vm, builtins, jsEx.Value())
+		return explainRejection(vm, builtins, jsEx.Value(), catalogNames(catalog))
 	}
 	return truncateUTF8(err.Error(), 240)
 }

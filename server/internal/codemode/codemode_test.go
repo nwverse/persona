@@ -785,3 +785,184 @@ func TestMaliciousScriptsAndSanitization(t *testing.T) {
 		})
 	}
 }
+
+func TestToolsListObjectsSupportNameFilter(t *testing.T) {
+	exec := NewExecutor(CallerFunc(func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+		return json.RawMessage(`{}`), nil
+	}), testCatalog())
+	out, err := exec.Execute(context.Background(), NewRequest(`
+		const all = tools.list();
+		const kb = all.filter(n => /kb/i.test(n)).map(n => n.name);
+		const mapped = all.map(t => t.name);
+		return {count: all.length, kb, mapped, first: all[0]};
+	`))
+	if err != nil || !out.OK() {
+		t.Fatalf("Execute failed: err=%v out=%s", err, out.JSON())
+	}
+	var env struct {
+		Result struct {
+			Count  int `json:"count"`
+			KB     []string
+			Mapped []string
+			First  struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+			} `json:"first"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(out.JSON(), &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.Result.Count != 4 || len(env.Result.KB) != 1 || env.Result.KB[0] != "kb_search" {
+		t.Fatalf("name filter failed: %+v", env.Result)
+	}
+	if len(env.Result.Mapped) != 4 || env.Result.Mapped[0] != "kb_search" {
+		t.Fatalf("name map failed: %+v", env.Result.Mapped)
+	}
+	if env.Result.First.Name != "kb_search" || env.Result.First.Description == "" {
+		t.Fatalf("list item lost object shape: %+v", env.Result.First)
+	}
+}
+
+func TestExportLargeCollectionIsRecoverableEnvelope(t *testing.T) {
+	exec := NewExecutor(CallerFunc(func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+		return json.RawMessage(`{}`), nil
+	}), testCatalog())
+	code := `
+		const items = [];
+		for (let i = 0; i < 2365; i++) items.push({id: i, title: "x".repeat(20)});
+		return items.map(x => ({id: x.id, title: x.title}));
+	`
+	out, err := exec.Execute(context.Background(), NewRequest(code).WithMaxOutputBytes(MaxOutputBytesCap))
+	if err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if !out.OK() {
+		t.Fatalf("large result should be truncated, not failed: %s", out.JSON())
+	}
+	var env struct {
+		Result struct {
+			Truncated bool  `json:"_truncated"`
+			Total     int   `json:"total"`
+			Returned  int   `json:"returned"`
+			Items     []any `json:"items"`
+		} `json:"result"`
+		Stats struct {
+			Truncated bool `json:"truncated"`
+		} `json:"stats"`
+	}
+	if err := json.Unmarshal(out.JSON(), &env); err != nil {
+		t.Fatal(err)
+	}
+	if !env.Result.Truncated || env.Result.Total != 2365 || env.Result.Returned <= 0 ||
+		env.Result.Returned > MaxExportElements || len(env.Result.Items) != env.Result.Returned {
+		t.Fatalf("bad truncation envelope: %+v", env.Result)
+	}
+	if !env.Stats.Truncated || !out.Truncated() {
+		t.Fatalf("stats not marked truncated: %s", out.JSON())
+	}
+}
+
+func TestRejectionIncludesControlledCodeAndLegacyNamespace(t *testing.T) {
+	exec := NewExecutor(CallerFunc(func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+		return json.RawMessage(`{}`), nil
+	}), testCatalog())
+	for _, tc := range []struct {
+		name string
+		code string
+		want []string
+	}{
+		{
+			name: "error code",
+			code: `const e = new Error("bad"); e.code = "tool_error"; throw e;`,
+			want: []string{"Error", "bad", "tool_error"},
+		},
+		{
+			name: "plain rejection code only",
+			code: `return Promise.reject({code: "tool_error", message: "secret payload"});`,
+			want: []string{"tool_error"},
+		},
+		{
+			name: "legacy kb namespace",
+			code: `return kb.search({query: "x"});`,
+			want: []string{"kb_search", "tools.list"},
+		},
+		{
+			name: "legacy persona namespace",
+			code: `return persona.todo_list({});`,
+			want: []string{"todo_list", "tools.list"},
+		},
+		{
+			name: "legacy todos namespace",
+			code: `return todos.list({});`,
+			want: []string{"todo_list", "tools.list"},
+		},
+		{
+			name: "unknown direct member suggests catalog",
+			code: `return tools.todo_lst({});`,
+			want: []string{"todo_list", "tools.list"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := exec.Execute(context.Background(), NewRequest(tc.code))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.OK() {
+				t.Fatalf("expected failure, got %s", out.JSON())
+			}
+			msg := out.Error()
+			for _, want := range tc.want {
+				if !strings.Contains(msg, want) {
+					t.Fatalf("error %q does not contain %q (json=%s)", msg, want, out.JSON())
+				}
+			}
+			if strings.Contains(msg, "secret payload") {
+				t.Fatalf("rejection leaked object message: %s", msg)
+			}
+		})
+	}
+}
+
+func TestWritePreflightBeforeToolCalls(t *testing.T) {
+	var calls atomic.Int64
+	caller := CallerFunc(func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+		calls.Add(1)
+		return json.RawMessage(`{}`), nil
+	})
+	hookCalls := atomic.Int64{}
+	hook := WriteHookFunc(func(context.Context, WriteRequest) (WriteResult, error) {
+		hookCalls.Add(1)
+		return WriteExecuted(json.RawMessage(`{}`)), nil
+	})
+	catalog := append(testCatalog(), NewToolSpec("kb_update", AccessWrite, "Update knowledge base"))
+	exec := NewExecutor(caller, catalog,
+		WithWriteHook(hook), WithPlanHook(PlanHookFunc(func(context.Context, PlanRequest) (PlanResult, error) {
+			return PlanPrepared(json.RawMessage(`{}`)), nil
+		})), WithWriteTargets("task_update"))
+
+	readOnly, err := NewExecutor(caller, testCatalog()).Execute(context.Background(),
+		NewRequest(`await requestWrite("task_update", {id: "todo_1"}, "x"); return "done";`))
+	if err != nil || readOnly.OK() || !strings.Contains(readOnly.Error(), "write requests are not enabled") {
+		t.Fatalf("read-only runtime denial = %+v err=%v", readOnly, err)
+	}
+
+	unsupported, err := exec.Execute(context.Background(),
+		NewRequest(`const r = await tools.kb_search({}); await requestWrite("kb_update", {id: "x"}, "x"); return r;`))
+	if err != nil || unsupported.OK() || !strings.Contains(unsupported.Error(), "kb_update") ||
+		!strings.Contains(unsupported.Error(), "not supported for code_exec writes") {
+		t.Fatalf("unsupported target preflight = %+v err=%v", unsupported, err)
+	}
+	if hookCalls.Load() != 0 {
+		t.Fatalf("preflight ran write hook: writes=%d", hookCalls.Load())
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("preflight must reject an unsupported write before any tool call, got calls=%d", calls.Load())
+	}
+
+	unknown, err := exec.Execute(context.Background(),
+		NewRequest(`requestWrite("not_a_tool", {});`))
+	if err != nil || unknown.OK() || !strings.Contains(unknown.Error(), "not_a_tool") {
+		t.Fatalf("unknown target preflight = %+v err=%v", unknown, err)
+	}
+}

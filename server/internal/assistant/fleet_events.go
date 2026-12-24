@@ -543,6 +543,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		cfg := s.settings(ctx)
 		tools, full, guest := exttools.DiscoveryToolsWithLevel(out, out["tools"], s.ext, exttools.CodeModeLevel(string(cfg.CodeModeLevel), cfg.CodeMode),
 			p.Assistant && s.assistantDiscovery(ctx, machine, session), p.Guest || s.isGuest(ctx, machine, session), toolSetOf(ctx), exttools.WorkerCodeModeCheck(ctx, machine, session, s.conversationAgyRestriction, s.conversationOriginOf, s.session))
+		exttools.CodeWriteTargetsForReply(out, s.ext, tools)
 		if p.ToolSet == assistantwire.ToolSetDesktop || p.ToolSet == assistantwire.ReadonlyReportsToolSet {
 			return out, true, nil
 		}
@@ -598,8 +599,10 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			ctx = devicewire.WithSourcePermission(ctx, sp)
 		}
 		p = p.WithName(compat.MCPToolIdentity(p.Name()))
-		if p.CodeWriteHash() != "" && !s.codeWriteAllowed(ctx, machine, p) {
-			return proto.ErrorResult("write_not_allowed", "This tool is unavailable for Code Mode writes in this conversation.", 0), true, nil
+		if p.CodeWriteHash() != "" {
+			if reason := s.codeWriteDenialReason(ctx, machine, p); reason != "" {
+				return proto.ErrorResult("write_not_allowed", reason, 0), true, nil
+			}
 		}
 		// Check the attested role before consulting receipts. A former main
 		// conversation cannot replay its board after the owner switches chats.
