@@ -22,6 +22,7 @@ import type { FoldedCounts } from "../../lib/folded-counts";
 import { buildMachineTree, machineSessionOrder, machineSessionPresentation } from "../../lib/herdr-tree";
 import { followHinted } from "../../lib/hinted-read";
 import { isInFlightLaunch } from "../../lib/launch-handoff";
+import { runningNow, useActiveAgentsView } from "../../lib/looks";
 import { machineWithHub } from "../../lib/mesh";
 import { launchDisplayEngine } from "../../lib/new-agent-open";
 import type { MenuNode } from "../../lib/node-actions";
@@ -359,7 +360,8 @@ export function LocalAgentsTab(props: LocalAgentsTabProps) {
   const chatList = useChatList();
   const displayValue = useAgentsDisplay().value;
   const { grouping: rawGrouping } = useShownGrouping();
-  const grouping: AgentGrouping = rawGrouping === "todo" ? "machine" : rawGrouping;
+  const activeOnly = useActiveAgentsView();
+  const grouping: AgentGrouping = activeOnly ? "machine" : rawGrouping === "todo" ? "machine" : rawGrouping;
   const display: AgentsDisplayProps = { dimFilters, chatList, displayValue };
   const chooseGrouping = useCallback((g: AgentGrouping) => {
     chooseAgentGrouping(g);
@@ -372,8 +374,8 @@ export function LocalAgentsTab(props: LocalAgentsTabProps) {
   const snapshot = useAgentsSnapshot();
 
   if (snapshot) {
-    const kept: OrdinaryAgentGrouping = grouping === "highlights" ? "machine" : grouping;
-    return <LegacyAgentsBlock {...props} {...display} grouping={kept} chooseGrouping={chooseGrouping} snapshot={snapshot} />;
+    const kept: OrdinaryAgentGrouping = activeOnly || grouping === "highlights" ? "machine" : grouping;
+    return <LegacyAgentsBlock {...props} {...display} grouping={kept} chooseGrouping={chooseGrouping} snapshot={snapshot} activeOnly={activeOnly} />;
   }
   if (grouping === "highlights") {
     return (
@@ -384,10 +386,10 @@ export function LocalAgentsTab(props: LocalAgentsTabProps) {
       />
     );
   }
-  const paged = props.localOnly.includeDispatched && grouping !== "state" && pagedAgentList({ bounded, byTodo, todosSupported, pins, stored: rawGrouping, several }) && !chatList && pagedFilterOf(dimFilters) !== null;
+  const paged = !activeOnly && props.localOnly.includeDispatched && grouping !== "state" && pagedAgentList({ bounded, byTodo, todosSupported, pins, stored: rawGrouping, several }) && !chatList && pagedFilterOf(dimFilters) !== null;
   return paged && grouping !== "repo" && !props.hubUnreachable
     ? <BoundedAgentsBlock {...props} {...display} grouping={grouping} todosUnread={false} chooseGrouping={chooseGrouping} />
-    : <LegacyAgentsBlock {...props} {...display} grouping={grouping} chooseGrouping={chooseGrouping} />;
+    : <LegacyAgentsBlock {...props} {...display} grouping={grouping} chooseGrouping={chooseGrouping} activeOnly={activeOnly} />;
 }
 
 function HighlightsAgentsBlock({
@@ -861,7 +863,9 @@ function retainedActiveSpaces(): ReadonlySet<string> | undefined {
   } catch { return undefined; }
 }
 
-function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, workspaceActions, add = true, grouping, hubUnreachable, chooseGrouping, dimFilters, chatList, displayValue, snapshot, localOnly, agentsPlacement = DEFAULT_SIDEBAR_AGENTS }: InternalBlockProps & AgentsDisplayProps & { grouping: OrdinaryAgentGrouping; snapshot?: AgentsSnapshot }) {
+const NO_SESSIONS: Session[] = [];
+
+function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, workspaceActions, add = true, grouping, hubUnreachable, chooseGrouping, dimFilters, chatList, displayValue, snapshot, localOnly, agentsPlacement = DEFAULT_SIDEBAR_AGENTS, activeOnly = false }: InternalBlockProps & AgentsDisplayProps & { grouping: OrdinaryAgentGrouping; snapshot?: AgentsSnapshot; activeOnly?: boolean }) {
   const { InGroupFill, NavRow, SessionRow } = useSidebarRows();
   const locateCtx = useSidebarLocateContext();
   const locateReq = locateCtx.request;
@@ -961,10 +965,12 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
     () => applyDimensionFilters(listed, dimFilters, evalCtx, facets),
     [listed, dimFilters, evalCtx, facets],
   );
-  const { live, recent: offline } = useMemo(() => splitAgentSessions(dimFiltered, machines,
-    chatList ? undefined : shownGrouping === "machine" || shownGrouping === "space" ? isAtsTaskSession
-      : shownGrouping === "repo" && agentRepos.mod ? (s) => agentRepos.mod!.hasWorkspacePin(s, catalog.workspaces, catalog.manager) : undefined),
-  [dimFiltered, machines, shownGrouping, chatList, catalog, agentRepos.mod]);
+  const { live, recent: offline } = useMemo(() => {
+    const split = splitAgentSessions(dimFiltered, machines,
+      chatList ? undefined : shownGrouping === "machine" || shownGrouping === "space" ? isAtsTaskSession
+        : shownGrouping === "repo" && agentRepos.mod ? (s) => agentRepos.mod!.hasWorkspacePin(s, catalog.workspaces, catalog.manager) : undefined);
+    return activeOnly ? { live: runningNow(split.live, machines), recent: NO_SESSIONS } : split;
+  }, [dimFiltered, machines, shownGrouping, chatList, catalog, agentRepos.mod, activeOnly]);
   const filter = savedFilter === "feishu" && !live.some((s) => matchesFilter(s, "feishu", mutes)) ? "all" : savedFilter;
   const visit = useSeenVisit();
   const heldOrder = useMemo(() => heldOrderFor(visit), [visit]);
@@ -988,7 +994,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   }, [loaded, filter, matching, visit.generation, effectiveHideAgentIntroduced]);
   const filtered = filter !== "all" || dimActive;
   const sidebarTerminals = useSidebarTerminals();
-  const wantsShells = sidebarTerminals && !chatList && filter === "all" && (shownGrouping === "machine" || shownGrouping === "space");
+  const wantsShells = sidebarTerminals && !activeOnly && !chatList && filter === "all" && (shownGrouping === "machine" || shownGrouping === "space");
   const { listing: panes, refresh: refreshPanes } = usePanes(machines, wantsShells);
   const visibleShellTrees = useMemo(() => {
     if (!wantsShells) return undefined;
@@ -1167,7 +1173,10 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const listButton = useRef<HTMLButtonElement>(null);
   const publicPlacements = usePublicUIPlacements();
   const formFactor = useMedia(PHONE) ? "compact" : "regular";
-  const dirPlacements = useMemo(() => projectAgentsDirectory(publicPlacements, formFactor), [publicPlacements, formFactor]);
+  const dirPlacements = useMemo(() => {
+    const projected = projectAgentsDirectory(publicPlacements, formFactor);
+    return activeOnly ? { ...projected, groupingVisibility: "hidden" as const } : projected;
+  }, [publicPlacements, formFactor, activeOnly]);
   const foldItem = useGroupFoldItem({ groups: groupsRef, onAction: () => hover(null), flat: chatList });
   const tree = { machines, reg, hover, activeKey, go, mutes, onSpaceMenu, onRowMenu, onNodeMenu, onNavigate, held: engaged, stale: Boolean(snapshot) };
   const listItems = [

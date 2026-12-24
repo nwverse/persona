@@ -107,18 +107,49 @@ export default function TaskPanelDetails({ todo, verification = false, hideOrigi
           prStatus={todo.pr_status} otherPRs={todo.other_prs} legacyPRs={legacyPR ? [legacyPR] : []}
           version={todo.updated_at} hideWhenEmpty compactEmpty />
       </ExternalSourcesEntry>
-      <div className="flex flex-wrap gap-2">
-        {!verification && (!open || todo.kind !== "concern") && (
-          <Button size="sm" className="touch-hit" icon={open ? "check" : "undo"} onClick={() => void toggleDone(todo, open)}>
-            {t(open ? "todos.complete" : "todos.reopen")}
-          </Button>
+      <div className="space-y-2">
+        {!verification && open && closeGuardOf(todo) && (
+          <p
+            data-testid="task-panel-close-guard"
+            data-close-guard-code={closeGuardOf(todo)!.code}
+            className="flex items-start gap-1.5 text-meta text-ink-2"
+          >
+            <Icon name="triangle-alert" size={13} stroke={2} className="mt-0.5 shrink-0 text-orange" />
+            <span>{t(closeGuardMessageKey(closeGuardOf(todo)!.code))}</span>
+          </p>
         )}
-        <Button size="sm" className="touch-hit" tone="quiet" icon="external" href={href({ name: "todos", id: todo.id, manager: todo.manager })}>
-          {t("assistant-taskpanel.open_todo")}
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          {!verification && (!open || todo.kind !== "concern") && ((!open || !closeGuardOf(todo)) ? (
+            <Button size="sm" className="touch-hit" icon={open ? "check" : "undo"} onClick={() => void toggleDone(todo, open)}>
+              {t(open ? "todos.complete" : "todos.reopen")}
+            </Button>
+          ) : null)}
+          <Button size="sm" className="touch-hit" tone="quiet" icon="external" href={href({ name: "todos", id: todo.id, manager: todo.manager })}>
+            {t("assistant-taskpanel.open_todo")}
+          </Button>
+        </div>
       </div>
     </div>
   );
+}
+
+function closeGuardOf(todo: Todo) {
+  return todo.close_guard ?? todo.view?.close_guard;
+}
+
+function closeGuardMessageKey(code: string): string {
+  switch (code) {
+    case "outside_decision_pending":
+      return "assistant-taskpanel.close_guard_outside_decision";
+    case "investigation_review_required":
+      return "assistant-taskpanel.close_guard_investigation_review";
+    case "investigation_findings_open":
+      return "assistant-taskpanel.close_guard_investigation_findings";
+    case "investigation_handoff_open":
+      return "assistant-taskpanel.close_guard_investigation_handoff";
+    default:
+      return "assistant-taskpanel.close_guard_generic";
+  }
 }
 
 /** A folded section's one line: its name, with room for a finger. */

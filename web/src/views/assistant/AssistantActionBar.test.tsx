@@ -128,6 +128,26 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(entry("running").getAttribute("aria-expanded")).toBe("true");
   });
 
+  it("hides tray entries and closes an already-open tray consistently when plain flips on (#16898)", async () => {
+    const onTrayOpenChange = vi.fn();
+    await act(async () => {
+      root.render(<StrictMode><AssistantActionBar conversation={conversation} onTrayOpenChange={onTrayOpenChange} /></StrictMode>);
+    });
+    await act(async () => {
+      entry("running").click();
+    });
+    expect(entry("running").getAttribute("aria-expanded")).toBe("true");
+    expect(onTrayOpenChange).toHaveBeenLastCalledWith(true);
+
+    // Switching to plain hides the tray, removes tray capsules, and reports tray closed.
+    await act(async () => {
+      root.render(<StrictMode><AssistantActionBar conversation={conversation} plain onTrayOpenChange={onTrayOpenChange} /></StrictMode>);
+    });
+    expect(entries()).toHaveLength(0);
+    expect(host.querySelector("[data-assistant-actionbar]")).toBeNull();
+    expect(onTrayOpenChange).toHaveBeenLastCalledWith(false);
+  });
+
   it("shows the same held result and send outcome on the task card and In Progress row", async () => {
     const report = { id: "report-1", state: "waiting", can_send: true } as const;
     await act(async () => {

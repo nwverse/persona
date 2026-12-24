@@ -319,6 +319,10 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			h.securityError(w, r, http.StatusUnauthorized, "", failures)
 			return
 		}
+		if p.ptc != nil && httpauth.PTCRouteRefused(h.apiMux, r) { // a ptc_ credential reaches the integration routes only
+			h.securityError(w, r, http.StatusForbidden, "route_forbidden", 0)
+			return
+		}
 		if public && p.ID == "" {
 			h.securityError(w, r, http.StatusForbidden, "master_token_local_only", 0)
 			return
@@ -381,7 +385,7 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			if !h.authorizeReadOnly(w, r, p) {
 				return
 			}
-		} else if !allowed(p, r.Method, r.URL.Path) {
+		} else if p.ptc == nil && !allowed(p, r.Method, r.URL.Path) { // ptc_: already held to its routes above
 			msg := "this device can only read and answer"
 			if p.Role == roleLink || p.Role == roleLinkPair {
 				msg = "a Persona Link credential only opens its machine's link"

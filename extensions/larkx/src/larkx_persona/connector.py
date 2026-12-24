@@ -93,6 +93,8 @@ LINK_WAIT_SECONDS = 5
 CHANNEL = "channel."
 CANNOT_SEND = "cannot_send"
 SUPPRESSED_SEND_RESULT = "__larkx_suppressed__"
+# A command hook's forward that Feishu confirmed without naming the new message's id.
+HOOK_FORWARDED = "__larkx_forwarded__"
 PUSH = "push"
 # /agent: the user's own message starting with it goes to the assistant; the answer comes back in that chat.
 AGENT_PREFIX = "/agent"
@@ -384,6 +386,8 @@ class Connector:
         self.routes = {}
         self.chat_filters = {}
         self._sending = set()
+        # Un-ID'd forwarded echoes kept until their live copy arrives (or expires), so echoed commands never loop.
+        self._pending_forward_echoes = []
         self.retention_days = normalize_retention_days(retention_days)
         self.inbox_triage_chats = frozenset()
         self.inbox_exclude_chats = frozenset()
@@ -834,7 +838,32 @@ class Connector:
         if self.routes and (text in self._acks or text.endswith(self._suffixes)):
             return True
         return (any((message["chat"], source.rstrip()) in self._sending for source in _command_texts(message))
-                or self.store.sent_message(message["id"], message.get("sender")))
+                or self.store.sent_message(message["id"], message.get("sender"))
+                or self._consume_forward_echo(message))
+
+    def _consume_forward_echo(self, message):
+        """Recognize an echoed copy of a forwarded message whose id Feishu did not report, and record its id durably."""
+        sender = message.get("sender")
+        chat = message.get("chat")
+        texts = {source.rstrip() for source in _command_texts(message) if source.rstrip()}
+        if not sender or not chat or not texts:
+            return False
+        now = time.time()
+        matched = False
+        with self._lock:
+            kept = []
+            for entry in self._pending_forward_echoes:
+                if entry["expires"] is not None and entry["expires"] <= now:
+                    continue
+                if not matched and entry["account"] == sender and entry["chat"] == chat and (texts & entry["texts"]):
+                    entry["matched"] = True
+                    matched = True
+                    continue
+                kept.append(entry)
+            self._pending_forward_echoes = kept
+        if matched and message.get("id"):
+            self.store.record_sent_message("forward-echo:" + str(message["id"]), str(message["id"]), sender)
+        return matched
 
     def _external_request(self, source, direct=False):
         for rule in self.routes.values():
@@ -866,9 +895,8 @@ class Connector:
         before it read the file, so an edit racing with startup is still picked up by the next reload check."""
         sig, ok = signature if signature is not None else route_file_signature(self._routes_path())
         with self._routes_lock:
-            if ok:
-                self._routes_stat = sig
-                self._routes_stat_ready = True
+            self._routes_stat = sig if ok else ("untrusted",)
+            self._routes_stat_ready = True
             self._routes_rejected = None
 
     def _refresh_routes_if_changed(self):
@@ -913,7 +941,8 @@ class Connector:
     def _current_route_hook(self, route):
         """The outbound hook to run for a reply on route. A hook bound to an older routes.json is replaced by the
         reloaded route's hook (or by none when the reloaded file dropped the hook or the route); when the file could
-        not be reloaded the reply fails, so it can be retried rather than going out as raw text."""
+        not be reloaded a fail_closed hook is returned so _render_reply closes the reply, otherwise the reply fails
+        so it can be retried rather than going out as raw text."""
         hook = route.hook
         if hook is None or hook.current():
             return hook
@@ -922,6 +951,8 @@ class Connector:
         if not isinstance(fresh, Route):
             return None
         if fresh.hook is None or fresh.hook.current():
+            return fresh.hook
+        if fresh.hook.fail_closed:
             return fresh.hook
         raise RpcError(ROUTES_CHANGED_ERROR, CANNOT_SEND)
 
@@ -1421,6 +1452,10 @@ class Connector:
         root = (m.get("root") or "").strip()
         root = "" if root == "0" else root
         in_topic = self._in_topic(m, root)
+        if isinstance(answer, dict) and "forward" in answer:
+            if self._hook_forward(m, me, answer, in_topic):
+                return
+            answer = answer["failed"]
         if isinstance(answer, dict) and "post" in answer:
             text, render = answer["text"], (lambda post=answer["post"]: {"post": post})
         else:
@@ -1430,6 +1465,68 @@ class Connector:
                               reply_in_thread=in_topic, account=me, render=render)
         except (RpcError, sqlite3.Error) as error:
             self._log("command hook answer not posted (%s)" % type(error).__name__)
+
+    def _hook_forward(self, m, me, answer, in_topic):
+        """Forwards the known message a command hook target asked for into the command's own chat (into its topic when
+        the command was in one), as the user, at most once per command (its send key). Only a target that lists the
+        message's chat in forward_from may ask, never for a system, recalled or deleted message, and never to another
+        chat. False when nothing was forwarded for certain: the caller then posts the target's failure line."""
+        row = self.store.message(answer["forward"])
+        if (row is None or row["chat"] not in answer["forward_from"] or row["type"] == "SYSTEM"
+                or row.get("recalled") or row.get("deleted")):
+            self._log("command hook forward refused: not a known message of an allowed chat")
+            return False
+        key = HOOK_REPLY_KEY + m["id"]
+        owner = secrets.token_hex(16)
+        claimed, _ = self.store.claim_send(key, account=me, owner=owner)
+        if not claimed:
+            return True
+        thread = None
+        if in_topic:
+            thread = str(m.get("topic_id") or m.get("root") or "").strip() or None
+        # The copy that comes back is the user's own message: it must not start a command (_is_outgoing).
+        texts = frozenset(source.rstrip() for source in _command_texts(row) if source.rstrip())
+        echo_entry = {"account": me, "chat": m["chat"], "texts": texts, "matched": False, "expires": None} if texts else None
+        with self._session_lock:
+            if not self._signed_in or self._account_id != me:
+                self.store.release_send(key, owner=owner)
+                self._log("command hook forward not sent: signed out")
+                return True
+            if echo_entry is not None:
+                now = time.time()
+                with self._lock:
+                    self._pending_forward_echoes = [
+                        e for e in self._pending_forward_echoes if e["expires"] is None or e["expires"] > now
+                    ][-255:]
+                    self._pending_forward_echoes.append(echo_entry)
+            try:
+                out = self.forward_message(row["id"], m["chat"], thread_id=thread)
+            except (SendPreparationError, SendRejectedError) as error:
+                if echo_entry is not None:
+                    with self._lock:
+                        self._pending_forward_echoes = [e for e in self._pending_forward_echoes if e is not echo_entry]
+                self.store.release_send(key, owner=owner)
+                self._log("command hook forward not sent (%s)" % type(error).__name__)
+                return False
+            except Exception as error:
+                # The gateway may have forwarded it (including a zero-status response without payload): keep the claim
+                # so it is never forwarded twice, and keep echo suppression active in case a copy arrives.
+                if echo_entry is not None:
+                    with self._lock:
+                        if not echo_entry["matched"]:
+                            echo_entry["expires"] = time.time() + AGENT_FRESH_SECONDS
+                self._log("command hook forward result unknown (%s)" % type(error).__name__)
+                return True
+            ident = str((out or {}).get("message_id") or "").strip()
+            self.store.finish_send(key, ident or HOOK_FORWARDED, owner=owner)
+            if echo_entry is not None:
+                with self._lock:
+                    if ident:
+                        self._pending_forward_echoes = [e for e in self._pending_forward_echoes if e is not echo_entry]
+                    elif not echo_entry["matched"]:
+                        echo_entry["expires"] = time.time() + AGENT_FRESH_SECONDS
+        self._dirty.set()
+        return True
 
     def _hook_payload(self, m, hooks, command, request, raw_text):
         chat = self.store.chat(m["chat"]) or {}
@@ -1766,23 +1863,38 @@ class Connector:
         if kind in DIRECT_KINDS:
             kind = "dm"
         elif kind != "group":
-            return {}
+            return self._hook_failed(hook, payload, "unknown chat kind")
         generation = self._account_gen
         try:
             own = kind == "dm" and self._own_chat(account) == request["chat"]
         except RpcError:
-            return {}
+            return self._hook_failed(hook, payload, "own chat unknown")
         if not self._signed_in or self._account_gen != generation or self._account_id != account:
             raise RpcError(SIGNED_OUT_ERROR, CANNOT_SEND)
         payload.update(chat_kind=kind, chat_name=chat.get("name", ""), is_own_chat=own)
         pending = (request["chat"], payload["reply_text"])
         self._sending.add(pending)
         try:
-            return hook.deliver(payload)
+            result = hook.deliver(payload)
         except HookConfigChanged:
+            if hook.fail_closed:
+                return self._hook_failed(hook, payload, "routes.json changed")
             raise RpcError(ROUTES_CHANGED_ERROR, CANNOT_SEND) from None
         finally:
             self._sending.discard(pending)
+        if result.pop("failed", False):
+            self._log_hook_closed(payload)
+        return result
+
+    def _hook_failed(self, hook, payload, why):
+        """A reply whose hook cannot even be asked: sent as it is, or closed when the hook has fail_closed."""
+        result = hook.failed()
+        if result.pop("failed", False):
+            self._log_hook_closed(payload, why)
+        return result
+
+    def _log_hook_closed(self, payload, why="no usable answer"):
+        self._log("outbound hook for %s failed (%s); reply closed by fail_closed" % (payload.get("route_prefix"), why))
 
     def _guest_channel_send(self, p, ref, raw, guest, signed_in, me):
         """A hub-authorized answer to a reported visitor request: text only, in that exact DM, under the request's
@@ -1895,15 +2007,23 @@ class Connector:
                         self.store.finish_send(key, ident, owner=owner)
                         return {"message_id": ident}
                     post = result.get("post", {})
+                    inner = None
                     if post.get("fallback_to_inner") is True:
                         try:
-                            text = _post_blocks(post)[2]
+                            inner = _post_blocks(post)[2]
                         except (TypeError, ValueError):
                             pass
-                        else:
-                            mentions = None
-                            pending.add((chat, text.rstrip()))
-                            self._sending.update(pending)
+                    closed = result.get("fail_closed")
+                    if inner is None and isinstance(closed, dict) and closed:
+                        # The hook has fail_closed: an unsendable native delivery never falls back to the raw reply.
+                        if closed.get("suppress") is True:
+                            self.store.finish_send(key, SUPPRESSED_SEND_RESULT, owner=owner)
+                            return {"suppressed": True}
+                        inner, result = closed["fallback_text"], dict(result, plain=True)
+                    if inner is not None:
+                        text, mentions = inner, None
+                        pending.add((chat, text.rstrip()))
+                        self._sending.update(pending)
                 return self._send_channel_claim(key, owner, chat, text, root, mentions, reply_in_thread, parent,
                                                 generation, plain=result.get("plain") is True)
             finally:
