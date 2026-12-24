@@ -71,7 +71,7 @@ func (s *Service) sweepWaitingDecisions(now time.Time) {
 	if len(held) == 0 {
 		return // nothing is held: the schedule is not even read
 	}
-	briefed := s.laterBriefed(ctx)
+	briefed, unheard := s.laterBriefed(ctx), s.attentionMode().HoldsDecisions(ctx)
 	ids := make([]string, 0, len(held))
 	for id := range held {
 		ids = append(ids, id)
@@ -97,6 +97,9 @@ func (s *Service) sweepWaitingDecisions(now time.Time) {
 		if dismissed {
 			s.endWait(ctx, id, a.AskedAt, time.Time{})
 			continue
+		}
+		if unheard {
+			continue // it goes out when the attention mode is over
 		}
 		if cur, ok := s.askCopy(id); !ok || !heldForBriefing(&cur) || !cur.AskedAt.Equal(a.AskedAt) {
 			continue // answered, or a briefing brought it to the owner, while the others were pushed

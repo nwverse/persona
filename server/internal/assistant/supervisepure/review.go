@@ -200,7 +200,7 @@ func NeedsUserReviewReply(
 			if !grants {
 				where += ", and a reversible default is taken at its deadline"
 			}
-			where += "; one still open after that is pushed once"
+			where += "; one still open after those 24 hours is pushed once"
 		case deadlineStr == "":
 			where += "with it within 13 hours, the hub pushes it after all"
 		default:

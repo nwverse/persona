@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -64,6 +65,7 @@ func TestDecisionThatCannotWaitIsPushedAsBefore(t *testing.T) {
 		briefing func(*Service)
 	}{
 		{"cannot be undone", func() map[string]any { a := dropTableDecision(); a["can_wait"] = true; return a }, on},
+		{"cannot be undone, no briefing on", func() map[string]any { a := dropTableDecision(); a["can_wait"] = true; return a }, func(s *Service) { briefingOn(s, false) }},
 		{"others will see it", func() map[string]any { a := waitingDecision(); a["why_owner"] = whyVisible; return a }, on},
 		{"a deadline that is not taken by default", func() map[string]any {
 			a := waitingDecision()
@@ -328,7 +330,8 @@ func TestHeldDecisionIsPushedBeforeItsDefaultIsTaken(t *testing.T) {
 
 // A decision that can wait is in Needs you at once and leaves it for its supervisor only after the owner was told of it
 // and had WaitNotice to answer, whatever its deadline and recommendation, with the briefing on, off or switched
-// meanwhile, and with pushes the hub does not take. It is pushed once at most, and not in its first 13 hours.
+// meanwhile, with pushes the hub does not take, and with immersive mode, which holds a push back for good. It is pushed
+// once at most, and not in its first 13 hours.
 func TestDecisionThatCanWaitIsPushedBeforeItGoesBack(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		s, f, todo, posts, _ := conclusionService(t, false)
@@ -352,9 +355,11 @@ func TestDecisionThatCanWaitIsPushedBeforeItGoesBack(t *testing.T) {
 			f.mu.Lock()
 			f.failNotify = rapid.IntRange(0, 1).Draw(rt, "the hub does not take a push")
 			f.mu.Unlock()
+			mode := rapid.SampledFrom([]string{assistantwire.AttentionNormal, assistantwire.AttentionImmersive}).Draw(rt, "attention")
+			_ = s.attentionMode().PutMode(t.Context(), assistantwire.Attention{Mode: mode, Until: time.Now().Add(time.Hour)})
 			s.sweepDecisionDeadlines(now)
 			a, pushes := askOf(s, todo.ID), deadlinePushes(f, todo.ID)
-			if pushes > 0 && told.IsZero() {
+			if pushes > 0 && told.IsZero() && mode == assistantwire.AttentionNormal {
 				told = now
 			}
 			_, listed := s.todoAsks(context.Background())[todo.ID]
@@ -371,22 +376,6 @@ func TestDecisionThatCanWaitIsPushedBeforeItGoesBack(t *testing.T) {
 		}
 		rt.Fatal("nobody answered it for five days and it never went back")
 	})
-}
-
-// With no briefing on, a decision that cannot be undone is still pushed as before.
-func TestIrreversibleDecisionWithoutABriefingIsPushed(t *testing.T) {
-	s, f, todo, _, _ := conclusionService(t, false)
-	briefingOn(s, false)
-	waitsForReview(t, s, f, todo.ID, "两种走法。")
-	a := dropTableDecision()
-	a["can_wait"] = true
-	reviewTask(t, s, todo.ID, a)
-	if ask := askOf(s, todo.ID); ask == nil || ask.ForBriefing {
-		t.Fatalf("held: %+v", ask)
-	}
-	if n := deadlinePushes(f, todo.ID); n != 1 {
-		t.Fatalf("%d pushes, want 1", n)
-	}
 }
 
 // Answered from Needs you while it waits, a held decision is taken as any other and never pushed.
