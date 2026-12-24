@@ -104,6 +104,58 @@ type Live struct {
 	Highlights    []LiveHighlight `json:"highlights,omitempty"`
 	HighlightsAt  time.Time       `json:"highlights_at,omitzero"`
 	HighlightsRev int64           `json:"highlights_rev,omitempty"`
+	// Explainer holds per-meeting real-time auto-explainer overrides (owner-private).
+	Explainer    *ExplainerConfig `json:"explainer,omitempty"`
+	ExplainerRev int64            `json:"explainer_rev,omitempty"`
+	// Explanations are owner-private concept explanations generated asynchronously during the meeting.
+	Explanations       []LiveExplanation `json:"explanations,omitempty"`
+	ExplanationsRev    int64             `json:"explanations_rev,omitempty"`
+	ExplanationsCursor int               `json:"explanations_cursor,omitempty"`
+	ExplanationsAt     time.Time         `json:"explanations_at,omitzero"`
+	// PrivateAsks are owner-private questions asked during the meeting (direct model or main_chat record).
+	PrivateAsks    []PrivateAsk `json:"private_asks,omitempty"`
+	PrivateAsksRev int64        `json:"private_asks_rev,omitempty"`
+}
+
+// ExplainerConfig holds optional per-meeting overrides for the real-time auto-explainer.
+type ExplainerConfig struct {
+	Enabled    *bool     `json:"enabled,omitempty"`
+	Context    string    `json:"context,omitempty"`
+	ContextSet bool      `json:"context_set,omitempty"`
+	UpdatedAt  time.Time `json:"updated_at,omitzero"`
+}
+
+// ExplanationID identifies one auto-explained concept card on a recording's live document.
+type ExplanationID string
+
+// PrivateAskID identifies one owner-private question recorded on a recording's live document.
+type PrivateAskID string
+
+// LiveExplanation is one auto-explained concept or difficult term spotted in the live transcript.
+type LiveExplanation struct {
+	ID          ExplanationID `json:"id"`
+	Term        string        `json:"term"`
+	NormKey     string        `json:"norm_key,omitempty"`
+	At          float64       `json:"at"`
+	Clock       string        `json:"clock,omitempty"`
+	Explanation string        `json:"explanation"`
+	CreatedAt   time.Time     `json:"created_at,omitzero"`
+}
+
+// PrivateAsk is one owner-private question asked during a meeting (never shared with the meeting room).
+type PrivateAsk struct {
+	ID               PrivateAskID  `json:"id"`
+	Question         string        `json:"question"`
+	Mode             string        `json:"mode"`  // "direct" | "main_chat"
+	State            string        `json:"state"` // "pending" | "answered" | "failed"
+	Answer           string        `json:"answer,omitempty"`
+	Error            string        `json:"error,omitempty"`
+	Model            string        `json:"model,omitempty"`
+	RefExplanationID ExplanationID `json:"ref_explanation_id,omitempty"`
+	RefTerm          string        `json:"ref_term,omitempty"`
+	RefAt            *float64      `json:"ref_at,omitempty"`
+	AskedAt          time.Time     `json:"asked_at,omitzero"`
+	AnsweredAt       *time.Time    `json:"answered_at,omitempty"`
 }
 
 // LiveTopic is one topic of the meeting: its title, its state, the seconds from the start when it began (nil: not

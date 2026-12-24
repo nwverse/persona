@@ -6,11 +6,14 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -40,13 +43,98 @@ const (
 	TemplateStatusInvalid     = "invalid"
 )
 
-// templateExcludedKeys are settings a template may not carry: they grant permissions or speak for the owner, and stay
-// changes the owner makes one by one (standing authorizations only from the main conversation; the outward-message
-// identity because it decides who messages are sent as; tasks.trust because it lets plans run without asking).
+// templateExcludedKeys are settings a template may not carry: they grant permissions, alter outbound safeguards,
+// change spend/retention/autonomy hard red lines, or require dedicated owner approval cards / explicit confirmation,
+// so they stay changes the owner makes one by one. IsTemplateExcluded also rejects every Tier3HardRedLine key
+// (from SettingRiskTier) so future Tier 3 additions cannot be bypassed through templates.
 var templateExcludedKeys = map[string]bool{
+	DeliveryGateKey:                     true,
+	DoneNeedsDeliveryKey:                true,
+	ParkWatchAutoApproveKey:             true,
+	OrchestrationPolicyKey:              true,
+	CrossSpaceBorrowKey:                 true,
+	DiscoveredOptInKey:                  true,
+	LaunchersHiddenKey:                  true,
+	AutoApproveReversibleSettingsKey:    true,
+	SpendingCapSettingToolKey:           true,
+	WorkflowBudgetSettingToolKey:        true,
 	"assistant.standing_authorizations": true,
 	"assistant.outbound_identity":       true,
+	OutboundUserConfirmKey:              true,
+	"assistant.outbound_privacy":        true,
+	"assistant.outbound_compose_mode":   true,
+	"assistant.outbound_doc_brief_mode": true,
+	"assistant.agent_communication":     true,
+	"assistant.inbox_automation":        true,
+	"assistant.modules":                 true,
+	db.ModulesSettingKey:                true,
+	"assistant.recording_audio_days":    true,
+	"assistant.recording_days":          true,
+	"assistant.recording_text_days":     true,
+	"assistant.minutes_days":            true,
 	trustSettingKey:                     true,
+}
+
+// templateStoreError wraps a store/infrastructure error observed while preparing a template setting so
+// IsTemplatePrepareFailure classifies it as failed rather than invalid.
+type templateStoreError struct{ err error }
+
+func (e templateStoreError) Error() string { return e.err.Error() }
+func (e templateStoreError) Unwrap() error { return e.err }
+
+// TemplateStoreError returns err wrapped as a storage/infrastructure failure during template setting preparation.
+func TemplateStoreError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return templateStoreError{err: err}
+}
+
+// IsTemplatePrepareFailure reports whether err from preparing a setting action is a storage, context, or
+// infrastructure failure (status "failed") rather than a rejected setting value or action (status "invalid").
+// It checks typed/sentinel failures first, then known store-unavailable diagnostics, and finally probes st for the
+// target key or profile row so arbitrary underlying database errors stay classified as failed.
+func IsTemplatePrepareFailure(ctx context.Context, st platform.Store, key string, err error, extraSentinels ...error) bool {
+	if err == nil {
+		return false
+	}
+	var storeErr templateStoreError
+	if errors.As(err, &storeErr) {
+		return true
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrProfileConflict) {
+		return true
+	}
+	for _, sentinel := range extraSentinels {
+		if sentinel != nil && errors.Is(err, sentinel) {
+			return true
+		}
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "no database on this ") ||
+		strings.Contains(msg, "needs persistent settings") ||
+		strings.Contains(msg, "need persistent settings") ||
+		strings.Contains(msg, "need a database") ||
+		strings.Contains(msg, "needs a database") ||
+		strings.Contains(msg, "durable storage") ||
+		strings.Contains(msg, "atomic settings storage") ||
+		strings.Contains(msg, "atomic settings store") {
+		return true
+	}
+	// If the setter failed because the backing store could not read this key (or the profile row),
+	// a direct probe reproduces the same underlying store error and classifies it as failed rather than invalid.
+	if st != nil && key != "" {
+		var raw json.RawMessage
+		if _, readErr := st.Setting(ctx, key, &raw); readErr != nil && (errors.Is(err, readErr) || readErr.Error() == msg) {
+			return true
+		}
+		if key != ProfileKey {
+			if _, readErr := st.Setting(ctx, ProfileKey, &raw); readErr != nil && (errors.Is(err, readErr) || readErr.Error() == msg) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type templateSettingItem struct {
@@ -145,10 +233,22 @@ func MissingManagedSettingError(key string, errUIUnavailable, errNoDirection err
 }
 
 // IsTemplateExcluded reports whether a template may never carry key.
+// It rejects explicit denylist keys, direction prompts, and every Tier3HardRedLine key from SettingRiskTier
+// (including aliases and sensitive keys) so future Tier 3 safeguards cannot be bypassed through templates.
 func IsTemplateExcluded(key string) bool {
-	canonical := ManagerKey(key)
-	_, directionPrompt := DirectionPromptID(canonical)
-	return templateExcludedKeys[canonical] || directionPrompt
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" {
+		return false
+	}
+	canonical := ManagerKey(trimmed)
+	lower := strings.ToLower(canonical)
+	if _, directionPrompt := DirectionPromptID(lower); directionPrompt {
+		return true
+	}
+	if templateExcludedKeys[canonical] || templateExcludedKeys[lower] || templateExcludedKeys[BatchConflictGroup(lower)] {
+		return true
+	}
+	return SettingRiskTier(canonical, "set", false, true) == Tier3HardRedLine
 }
 
 func runTemplateSetting(ctx context.Context, h TemplateHost, item templateSettingItem, dryRun bool, l i18n.Lang) templateSettingResult {
@@ -175,6 +275,7 @@ func runTemplateSetting(ctx context.Context, h TemplateHost, item templateSettin
 	plan, found, invalid, err := h.PrepareTemplateSetting(ctx, item.Key, res.Action, item.Value, l)
 	switch {
 	case err != nil && !invalid:
+		res.Title = plan.title
 		res.Status, res.Error = TemplateStatusFailed, err.Error()
 	case !found:
 		res.Status = TemplateStatusUnsupported

@@ -2830,9 +2830,9 @@ set of configuration in one step. A template (`schema/template.schema.json`, `pe
 (at most 80 characters) and description (one string or one per language) and up to four parts, each applied where it
 belongs:
 
-- `browser`: this browser's looks: `phone_nav` (`switch` / `tabs`), `sidebar_icons`, and `modules_off`, the whole list
-  of optional web modules switched off (every other one is switched on); native iOS console templates (#17129) also
-  read `main_chat`, `agents_view`, `settings_view`, and `sidebar_view`;
+- `browser`: this browser's looks: `phone_nav` (`switch` / `tabs`), `sidebar_icons`, the lean looks below
+  (`main_chat`, `agents_view`, `settings_view`, `sidebar_view`), and `modules_off`, the whole list of optional web
+  modules switched off (every other one is switched on);
 - `navigation`: the hub's start page (`start`) and sidebar arrangement (`pages`, only `order`, `shown`, `hidden`, and
   `more`; `null` puts the default back), sent with the start page's and the sidebar's own writers, so every device
   follows;
@@ -2842,9 +2842,9 @@ belongs:
   goes through its own setter (`docs/protocol/protocol.md` "Templates"); a hub without the route skips them.
 
 A template never carries secrets. The group lists the one built-in, **Default** (Persona as it comes: the top switch,
-every optional feature on, the sidebar's default pages); any other setup is a template of one's own, imported or opened
-from a link. For example, a lean Agent console on phones:
-`{"persona_template":1,"id":"my-console","name":"My console","browser":{"phone_nav":"tabs","modules_off":["health"]},"navigation":{"pages":{"order":[],"shown":[],"hidden":["home","todos","routines","kb","machines"]}}}`.
+the full main chat, Agents and Settings, every optional feature on, the sidebar's default pages); any other setup is a
+template of one's own, imported or opened from a link. For example, a lean Agent console:
+`{"persona_template":1,"id":"my-console","name":"My console","browser":{"phone_nav":"tabs","main_chat":"plain","agents_view":"active","settings_view":"short","sidebar_view":"agents","modules_off":["health"]},"navigation":{"pages":{"order":[],"shown":[],"hidden":["home","todos","routines","kb","machines"]}}}`.
 **Use** opens a preview: every item with its current and new value, what is already set, and what is skipped or
 refused and why (the settings part is a dry run on the manager); **Apply** writes them in order, each item on its own,
 and the dialog then shows what happened to each. **Share** copies a link, `/settings?tab=general&template=<id>` for a
@@ -2855,6 +2855,34 @@ the JSON. The last template applied in this browser is remembered (`persona.temp
 Nothing is applied without the preview, and Default or another template is the way back. Checks:
 `web/src/lib/templates.test.ts`, `web/src/views/settings-v2/GeneralPage.test.tsx`, `scripts/test/test_template_schema.py`,
 `desktop/test/urls.test.ts`.
+
+### Lean looks (#16898)
+
+Four looks (`web/src/lib/looks.ts`) make a page leaner for someone who uses Persona mainly as a console for their
+Agents. Only a template sets them; each is kept in this browser like the phone navigation, its default (`full`) stores
+nothing and draws the page as it always was, and Default puts it back.
+
+- `main_chat: "plain"`: the main conversation is questions and replies. The composer has no tray entries (Needs you,
+  In progress, To verify…), route chip, permission pill or context meter; the feed has no finished background round
+  (supervision, another conversation's relay, a scheduled task) and no briefing, day summary or inbox suggestion
+  (`web/src/lib/plain-chat.ts`). What waits on the owner stays: the decisions and the next unanswered question over the
+  composer, pending cards, plans, live cards, urgent calls, and a background round while it runs. Other conversations
+  are unchanged.
+- `agents_view: "active"`: the Agents list (the page, the sidebar's block, and the phone's drawer, where a hub with the
+  work browser would show only Pending) shows only the Agents running now (`runningNow` in `web/src/lib/looks.ts`):
+  those herdr or another terminal engine still has a pane for, on an online computer, not stopped by a restart. A
+  session with no pane (a desktop app's chat, a Feishu topic, a runtime's history, even with cards still waiting) is left
+  out, and so are terminals with no Agent in them (plain shell panes). Grouped by computer, without the grouping choice
+  and without Recent; the quick filters stay. A herdr tab's name and its Agent session's name each get their own line,
+  rather than truncating one another as an inline prefix and title.
+- `settings_view: "short"`: Settings (`web/src/views/settings-v2/SettingsV2Shell.tsx`) lists General, Assistant, Models,
+  Agents, Integrations, and Hub, and a **More settings** row expands the rest. Search still finds every category, an
+  open category stays listed, and toggling `short` resets the expansion immediately.
+- `sidebar_view: "agents"`: the sidebar and the phone's drawer hold the main chat and the Agents only, without the
+  Pages and Persona chats sections (an extension's own page group stays). Settings stays in the assistant menu at the
+  sidebar's top, ⌘, and the phone's tab bar; every chat is still in search and History.
+
+Checks: `web/src/lib/looks.test.ts`, `web/src/lib/plain-chat.test.ts`, `web/src/views/settings-v2/SettingsV2Shell.test.tsx`.
 
 ## Labs
 
