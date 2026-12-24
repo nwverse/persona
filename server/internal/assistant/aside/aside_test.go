@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -285,6 +286,29 @@ func TestOpenACopyWhoseSendFails(t *testing.T) {
 	}
 	if parent, side, _, _ := h.AsideParent(t.Context(), "box", "picked"); !side || parent != "main1" {
 		t.Fatalf("the node's own id was not noted as a side chat of main1: %q %v", parent, side)
+	}
+}
+
+// TestOpenCopyMarksOwnerSafetyBypass verifies that an owner's side question sends its first message with the owner
+// safety-refusal bypass on ctx so a copy of a refused conversation is never blocked by the automatic-update hold.
+func TestOpenCopyMarksOwnerSafetyBypass(t *testing.T) {
+	h := newFakeHost(t)
+	var sawBypass bool
+	h.HandleCalls(func(ctx context.Context, _, method string, _ any) (any, error) {
+		if method == DeviceAssistantAside {
+			return map[string]any{"session_id": "side_copy"}, nil
+		}
+		if method == assistantwire.DeviceAssistantSend {
+			sawBypass = supervisequeue.HasOwnerSafetyBypass(ctx)
+		}
+		return map[string]any{}, nil
+	})
+	res, err := New(h).openAside(t.Context(), "box", "main1", asideRequest{Text: "Owner side question"}, "en")
+	if err != nil || res.SessionID != "side_copy" || res.SendError != "" {
+		t.Fatalf("openAside: res=%+v err=%v", res, err)
+	}
+	if !sawBypass {
+		t.Fatal("expected aside DeviceAssistantSend to carry supervisequeue.WithOwnerSafetyBypass(ctx)")
 	}
 }
 

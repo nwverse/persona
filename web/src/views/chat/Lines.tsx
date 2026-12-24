@@ -33,7 +33,7 @@ import { summarizeBackgroundRound } from "./background-round-summary";
 
 export const APIErrorDetails = lazyPage(() => import("./APIErrorDetails").then((m) => m.APIErrorDetails));
 export const RefusalNotice = lazyPage(() => import("./RefusalNotice").then((m) => m.RefusalNotice));
-const RefusalUpdatesPausedLine = lazyPage(() => import("./RefusalUpdatesPausedLine").then((m) => m.RefusalUpdatesPausedLine));
+export const RefusalUpdatesPausedLine = lazyPage(() => import("./RefusalUpdatesPausedLine").then((m) => m.RefusalUpdatesPausedLine));
 const EmptyResponse = lazy(() => import("./EmptyResponse"));
 const SupervisionTrace = lazy(() => import("./SupervisionTrace"));
 
@@ -354,7 +354,7 @@ export const errorKey = (line: APIErrorLine) => `${line.id}#${line.count}`;
 /** The error the chat stopped on, over the composer (cindy's ErrorBanner, #5313): the card the chat would draw, with what
  *  can be done about it now (Fix it, Retry, Edit last message) and ✕. While it is here the chat leaves the line out. */
 export function ErrorBanner({ line, assistant, launcher, limit, fix, turnErrorCode, exhausted, onRetry, onEditLastMessage, onCompactAndResend, compactingToResend, onDismiss, pausedUpdates }: {
-  line?: APIErrorLine | null;
+  line: APIErrorLine;
   assistant?: boolean;
   /** The session's launcher keeps a text-derived fallback fix scoped when the hub has no turn_error_code. */
   launcher?: string;
@@ -384,7 +384,6 @@ export function ErrorBanner({ line, assistant, launcher, limit, fix, turnErrorCo
       <RefusalUpdatesPausedLine session={pausedUpdates.session} canEdit={pausedUpdates.canEdit} offline={pausedUpdates.offline} />
     </Suspense>
   ) : null;
-  if (!line) return pausedLine;
   const limitText = limit || quotaLimitLabel(line.info.raw, line.item.ts);
   if (limitText) return <>{<UsageLimitLine text={limitText} onDismiss={onDismiss} />}{pausedLine}</>;
   // Image-limit (#13045) and context-too-long (#24951) failures share the Compact-and-send-again recovery: no Fix-it

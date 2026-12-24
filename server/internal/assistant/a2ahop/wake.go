@@ -240,7 +240,7 @@ func (s *Engine) A2APlanDelivery(ctx context.Context, t *a2aTask, sess proto.Ses
 	if s.A2ATargetMachineOffline(ctx, to) {
 		return a2aComputerOfflineWaitingReason, true, nil
 	}
-	if s.d.SafetyRefusalHeld(ctx, to.Machine, sess, false) {
+	if sess.Assistant && s.d.SafetyRefusalHeld(ctx, to.Machine, sess, false) {
 		return a2aSafetyRefusalWaitingReason, false, nil
 	}
 	if sess.Assistant && s.A2AOwnerTurnActive(to.Session, now) && !(t.UrgentInterrupt && t.Interrupt && relaypriority.OwnerTurnPreemptAllowed(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), true, t.OwnerAuthorized)) {

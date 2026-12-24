@@ -1,15 +1,18 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
+	"github.com/nwverse/persona/server/internal/assistant/safetyhold"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/undeliveredbg"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -159,7 +162,7 @@ func (s *Service) relayRefused(machine, to string, head *relayMsg, err error) (s
 	return false, push
 }
 
-// moveRelay queues msg, which another conversation refused, for conversation to instead, once.
+// moveRelay queues msg, which another conversation refused, for conversation to instead, once: a copy already
 func (s *Service) moveRelay(to string, msg relayMsg) bool {
 	b := &s.relays
 	b.mu.Lock()
@@ -167,14 +170,23 @@ func (s *Service) moveRelay(to string, msg relayMsg) bool {
 	if !s.relayLocked(context.Background()) {
 		return false
 	}
-	msg.clearAttemptState()
+	msg.clearAttemptState() // no try of it went to to
+	id := relayMsgID(to, msg)
 	q := b.st.Queue[to]
-	msg.QueuedAt, msg.Depth = time.Now().UTC(), len(q)+1
-	inserted, ok := supervisequeue.MoveRelayIntoQueue(b.st.Queue, to, msg, b.draining[to], len(q) > 0 && isRelayHeadPinned(q[0]), relayMsgID, relayQueueTier, s.saveRelayLocked)
-	if inserted {
-		go s.releaseHeldAsks(to)
+	if slices.ContainsFunc(q, func(m relayMsg) bool { return relayMsgID(to, m) == id }) {
+		return true
 	}
-	return ok
+	msg.QueuedAt, msg.Depth = time.Now().UTC(), len(q)+1
+	b.st.Queue[to] = supervisequeue.InsertQueued(q, msg, b.draining[to] || len(q) > 0 && isRelayHeadPinned(q[0]), relayQueueTier)
+	if s.saveRelayLocked() != nil {
+		b.st.Queue[to] = q
+		if len(q) == 0 {
+			delete(b.st.Queue, to)
+		}
+		return false
+	}
+	go s.releaseHeldAsks(to) // as queueRelay: a turn to holds with its own question lets go of it for the answer
+	return true
 }
 
 // reportRelayRefused pushes the owner that conversation to refused a message of kind tool for good (code): it was not
@@ -299,6 +311,128 @@ func (s *Service) quietNoticeRefused(ctx context.Context, msg relayMsg) {
 			}
 		}
 		s.notifyTaskFailed(ctx, t, machine, reason)
+	}
+}
+
+func (s *Service) safetyHold() *safetyhold.Component { return safetyhold.New(safetyHoldHost{s: s}) }
+func (s *Service) isAssistantSessionRow(machine string, c proto.Session) bool {
+	if s.isAssistantRow(c) {
+		return true
+	}
+	m, ok := s.fleetMachine(machine)
+	return ok && m.isAssistant(c)
+}
+func (s *Service) safetyRefusalSession(ctx context.Context, machine, id string) (proto.Session, bool) {
+	if id == "" {
+		return proto.Session{}, false
+	}
+	if s.devs != nil {
+		return s.nodeSession(machine, id)
+	}
+	return s.session(ctx, machine, id)
+}
+func (s *Service) waitingUpdatesCount(ctx context.Context, id string) int {
+	return s.safetyHold().WaitingCount(ctx, id)
+}
+func (s *Service) releaseSafetyRefusalHold(ctx context.Context, machine, id string) {
+	s.safetyHold().Release(ctx, machine, id)
+}
+func (s *Service) safetyRefusalHeldRow(ctx context.Context, machine string, sess proto.Session, notify bool) bool {
+	return s.safetyHold().HeldRow(ctx, machine, sess, notify)
+}
+func isOwnerRelay(msg relayMsg) bool { return msg.Owner }
+
+type safetyHoldHost struct{ s *Service }
+
+func (h safetyHoldHost) Tracker() *supervisequeue.SafetyHoldTracker {
+	return h.s.relays.setup.SafetyHold()
+}
+func (h safetyHoldHost) IsAssistantRow(machine string, c proto.Session) bool {
+	return h.s.isAssistantSessionRow(machine, c)
+}
+func (h safetyHoldHost) RawSession(ctx context.Context, machine, id string) (proto.Session, bool) {
+	return h.s.safetyRefusalSession(ctx, machine, id)
+}
+func (h safetyHoldHost) MainAndBackground(ctx context.Context) (string, string) {
+	here := h.s.settings(ctx)
+	return here.Main, here.BackgroundSupervisor
+}
+func (h safetyHoldHost) WaitingCount(ctx context.Context, id string) int {
+	b := &h.s.relays
+	b.mu.Lock()
+	n := 0
+	if h.s.relayLocked(ctx) {
+		n = safetyhold.CountWaitingRelays(b.st.Queue[id], len(b.st.Later[id]), func(m relayMsg) int {
+			if m.Withdrawn {
+				return 0
+			}
+			if sigs, ok := decodeDigestSignals(m.Signals); m.Tool == superviseTool && ok && len(sigs) > 0 {
+				return len(sigs)
+			}
+			return 1 + m.CoalescedCount
+		})
+	}
+	b.mu.Unlock()
+	if sched := h.s.backgroundComponents.schedule.Load(); sched != nil {
+		n += sched.HeldDueForConversation(ctx, id, b.clock())
+	}
+	return n
+}
+func (h safetyHoldHost) RecordNotice(ctx context.Context, to, code string) bool {
+	b := &h.s.relays
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !h.s.relayLocked(ctx) {
+		return false
+	}
+	next, newly := supervisequeue.MarkSetupNotice(b.st.SetupNotified, to, code)
+	if !newly {
+		return false
+	}
+	b.st.SetupNotified = next
+	h.s.saveRelayBestEffortLocked()
+	return true
+}
+func (h safetyHoldHost) PushHeldNotice(ctx context.Context, machine, to string, c proto.Session, listed bool) {
+	nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	lang := h.s.lang(nctx)
+	h.s.push(withCard(nctx, cardRelayRefusal), safetyhold.Notice(lang, machine, to, supervisequeue.OwnerConversationName(lang, to, h.s.settings(nctx).Main, short(to), c, listed)))
+}
+func (h safetyHoldHost) OnObserved(ctx context.Context, _ string, entered, left bool, recoveredIDs, escalateIDs []string) {
+	if len(recoveredIDs) > 0 {
+		b := &h.s.relays
+		b.mu.Lock()
+		if h.s.relayLocked(ctx) {
+			if next, ok := supervisequeue.ClearSetupNoticeCodes(b.st.SetupNotified, recoveredIDs, supervisequeue.SafetyRefusalNoticeCode); ok {
+				b.st.SetupNotified = next
+				h.s.saveRelayBestEffortLocked()
+			}
+		}
+		b.mu.Unlock()
+	}
+	if left {
+		h.s.schedule().WakeSchedule()
+		h.s.a2aSignal()
+	}
+	if entered {
+		go h.s.askTick(time.Now())
+	}
+	for _, id := range escalateIDs {
+		h.s.escalateHeldSupervisorRelays(ctx, id)
+	}
+	if entered || left {
+		h.s.publish(ctx)
+	}
+}
+func (h safetyHoldHost) WakeAfterRelease(ctx context.Context, machine, id string, publish bool) {
+	h.s.schedule().WakeSchedule()
+	h.s.a2aSignal()
+	if publish {
+		h.s.publish(ctx)
+	}
+	if m := cmp.Or(machine, h.s.conversationMachine(ctx, id, ""), h.s.settings(ctx).MachineID); m != "" && h.s.queuedFor(id) > 0 {
+		go h.s.drainConversations(m, []string{id})
 	}
 }
 

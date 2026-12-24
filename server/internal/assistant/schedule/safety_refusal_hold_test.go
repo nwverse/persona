@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -120,5 +121,73 @@ func TestNotDueScheduleNotCountedAndFreshEachRunNotHeld(t *testing.T) {
 	}
 	if !c.sched.Tasks[1].At.After(now) {
 		t.Fatalf("FreshEachRun recurring task must not be held by its previous refused run; At=%v", c.sched.Tasks[1].At)
+	}
+}
+
+func TestDailyAndCronRearmOnSafetyRefusalGate(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 5, 0, 0, time.UTC)
+	due := now.Add(-2 * time.Minute)
+	okRow := proto.Session{SessionID: "conv-source", MachineID: "mac", Assistant: true, Status: proto.StatusDone, Cwd: "/repo", UpdatedAt: now}
+
+	for _, tc := range []struct {
+		name string
+		task Task
+	}{
+		{
+			name: "daily",
+			task: Task{
+				ID: "daily-1", Title: "Daily check", Prompt: "DAILY-PROMPT",
+				MachineID: "mac", SessionID: "conv-source", Repeat: RepeatDaily,
+				Time: due.Format("15:04"), Enabled: true, ArmedAt: now.Add(-time.Hour),
+			},
+		},
+		{
+			name: "cron",
+			task: Task{
+				ID: "cron-1", Title: "Cron check", Prompt: "CRON-PROMPT",
+				MachineID: "mac", SessionID: "conv-source", Repeat: RepeatCron,
+				Cron: due.Format("04 15 * * *"), Enabled: true, ArmedAt: now.Add(-time.Hour),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, h, _ := newBusyScheduleHarness(t, tc.task.ID, okRow)
+			c.sched.Tasks = []Task{tc.task}
+
+			// Simulate a safety refusal landing between planning and sending: the central gate returns ErrSafetyRefusalHeld.
+			h.sendFn = func(busyCallRecord) error {
+				return supervisequeue.ErrSafetyRefusalHeld
+			}
+			c.RunDue(context.Background(), now)
+			c.sched.Inflight.Wait()
+
+			if !c.sched.Tasks[0].LastRun.IsZero() {
+				t.Fatalf("task %s LastRun=%v was not restored after ErrSafetyRefusalHeld", tc.task.ID, c.sched.Tasks[0].LastRun)
+			}
+
+			// Recovery within catch-up runs the rearmed task (1 rejected gate attempt + 1 delivered recovery run = 2 calls).
+			h.sendFn = nil
+			c.RunDue(context.Background(), now.Add(time.Minute))
+			c.sched.Inflight.Wait()
+			if got := countAssistantSends(h); got != 2 {
+				t.Fatalf("expected rearmed %s task to run within catch-up (2 total calls: 1 held + 1 sent), got %d", tc.name, got)
+			}
+
+			// Recovery past catch-up records RunSkipped in history so it is never lost silently.
+			c2, _, _ := newBusyScheduleHarness(t, tc.task.ID, okRow)
+			c2.sched.Tasks = []Task{tc.task}
+			c2.RunDue(context.Background(), due.Add(dailyCatchUp+5*time.Minute))
+			c2.sched.Inflight.Wait()
+			_, history, _, _ := c2.PeekSchedule(context.Background())
+			foundSkip := false
+			for _, run := range history {
+				if run.RefID == tc.task.ID && run.Status == RunSkipped {
+					foundSkip = true
+				}
+			}
+			if !foundSkip {
+				t.Fatalf("expected past-catch-up %s task to be recorded as skipped, history=%+v", tc.name, history)
+			}
+		})
 	}
 }

@@ -419,15 +419,6 @@ const UsageLimitUnknownRecheck = 5 * time.Minute
 // HoldForSessionInto applies HoldForSessionAt and records the earliest retry wait in held when bounded by a usage
 // limit reset (or UsageLimitUnknownRecheck when the reset timestamp is absent/unparseable).
 func HoldForSessionInto(held map[string]time.Duration, id string, row *proto.Session, supervision, continuation bool, now time.Time) bool {
-	return HoldForSessionIntoWithOwner(held, id, row, supervision, continuation, false, now)
-}
-
-// HoldForSessionIntoWithOwner is HoldForSessionInto with owner-message awareness: owner answers and quoted owner words
-// are never held by a provider safety refusal, while continuation-on-blocked and non-safety rules still apply.
-func HoldForSessionIntoWithOwner(held map[string]time.Duration, id string, row *proto.Session, supervision, continuation, owner bool, now time.Time) bool {
-	if owner && row != nil && safetyrefusal.SessionRefused(*row) {
-		return continuation && row.Status == proto.StatusBlocked
-	}
 	if !HoldForSessionAt(row, supervision, continuation, now) {
 		return false
 	}

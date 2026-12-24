@@ -2800,11 +2800,6 @@ func taskSpaceDisabled(host any, task Task) bool {
 
 var errTaskSpaceDisabled = errors.New("task space module is disabled")
 
-type safetyRefusalHoldHost interface {
-	SafetyRefusalBlocks(ctx context.Context, machine, id string) bool
-	NotifySafetyRefusalHeld(ctx context.Context, machine, id string)
-}
-
 func taskSafetyRefusalTarget(task Task) (machine, sid string, ok bool) {
 	if task.startsFresh() {
 		return "", "", false
@@ -2823,20 +2818,14 @@ func taskSafetyRefusalBlocked(ctx context.Context, host Host, task Task) (machin
 	if !ok {
 		return "", "", false
 	}
-	if h, ok := host.(safetyRefusalHoldHost); ok {
-		if h.SafetyRefusalBlocks(ctx, machine, sid) {
-			return machine, sid, true
-		}
-		return "", "", false
-	}
-	if sess, found := host.Session(ctx, machine, sid); found && safetyrefusal.SessionRefused(sess) {
+	if host.SafetyRefusalBlocks(ctx, machine, sid) {
 		return machine, sid, true
 	}
 	return "", "", false
 }
 
 // rearmSafetyHeldTask restores an already-admitted scheduled task whose delivery was refused pre-write by the central
-// safety-refusal hold gate, so it stays waiting cleanly instead of failing as busy.
+// safety-refusal hold gate, so one-off, interval, daily, and cron runs are never silently lost.
 func (c *Component) rearmSafetyHeldTask(ctx context.Context, t Task, due time.Time) {
 	sc, err := c.LockedSchedule(ctx)
 	if err != nil {
@@ -2848,6 +2837,11 @@ func (c *Component) rearmSafetyHeldTask(ctx context.Context, t Task, due time.Ti
 		return
 	}
 	changed := false
+	if !t.LastRun.IsZero() && sc.Tasks[i].LastRun.Truncate(time.Millisecond).Equal(t.LastRun.Truncate(time.Millisecond)) &&
+		!sc.Tasks[i].LastRun.Equal(sc.Tasks[i].StatusRun) {
+		sc.Tasks[i].LastRun = sc.Tasks[i].StatusRun
+		changed = true
+	}
 	switch sc.Tasks[i].Repeat {
 	case RepeatOnce:
 		if !sc.Tasks[i].Enabled {
@@ -2962,8 +2956,7 @@ func (c *Component) RunDue(ctx context.Context, now time.Time) {
 }
 
 func (c *Component) notifySafetyHeldTargets(ctx context.Context, targets [][2]string) {
-	h, ok := c.host.(safetyRefusalHoldHost)
-	if !ok || len(targets) == 0 {
+	if len(targets) == 0 {
 		return
 	}
 	seen := map[string]bool{}
@@ -2972,7 +2965,7 @@ func (c *Component) notifySafetyHeldTargets(ctx context.Context, targets [][2]st
 			continue
 		}
 		seen[t[1]] = true
-		h.NotifySafetyRefusalHeld(ctx, t[0], t[1])
+		c.host.NotifySafetyRefusalHeld(ctx, t[0], t[1])
 	}
 }
 

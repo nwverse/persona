@@ -1156,6 +1156,21 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 			return json.Unmarshal(result, out)
 		}
 	}
+	claimedSafetyRelease := ""
+	defer func() {
+		if claimedSafetyRelease != "" && supervisequeue.ShouldRefundSafetyRelease(retErr) {
+			s.relays.setup.SafetyHold().Refund(claimedSafetyRelease)
+		}
+	}()
+	if p, ok := params.(map[string]any); ok && (method == DeviceAssistantSend || a2aDeliveryMethod(method)) {
+		if id, _ := p["session_id"].(string); id != "" {
+			if blocked, claimed := s.safetyHold().Gate(ctx, device, id, p); blocked {
+				return beforeNodeWrite(method, supervisequeue.ErrSafetyRefusalHeld)
+			} else if claimed {
+				claimedSafetyRelease = id
+			}
+		}
+	}
 	taken := false // the node took this send (or may have): a direction's notes block it carried counts as given
 	if p, ok := params.(map[string]any); ok && agentnaming.StartsSession(method) {
 		models.SessionStartModelSource(p, func(id string) modelhttp.Source { return s.conversationModelSource(ctx, device, id) })
@@ -1214,21 +1229,6 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 				if id != "" && id == cfg.Main && device == cfg.mainRouteMachine() {
 					p["is_main"] = true // internal sends must not restart main on ordinary-chat compaction settings
 				}
-			}
-		}
-	}
-	claimedSafetyRelease := ""
-	defer func() {
-		if claimedSafetyRelease != "" && supervisequeue.ShouldRefundSafetyRelease(retErr) {
-			s.relays.setup.SafetyHold().RefundRelease(claimedSafetyRelease)
-		}
-	}()
-	if p, ok := params.(map[string]any); ok && (method == DeviceAssistantSend || a2aDeliveryMethod(method)) {
-		if id, _ := p["session_id"].(string); id != "" {
-			if blocked, claimed := s.checkSafetyRefusalGate(ctx, device, id, p); blocked {
-				return beforeNodeWrite(method, supervisequeue.ErrSafetyRefusalHeld)
-			} else if claimed {
-				claimedSafetyRelease = id
 			}
 		}
 	}
@@ -1461,6 +1461,15 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		}
 	}
 	laterTaken(err == nil)
+	if err != nil && sendNotTaken(err) {
+		if sent, ok := params.(map[string]any); ok && method == DeviceAssistantSend {
+			if id, _ := sent["session_id"].(string); id != "" {
+				if once, _ := sent["once_id"].(string); once != "" {
+					s.finishCarryQueueSend(context.WithoutCancel(ctx), id, once, false)
+				}
+			}
+		}
+	}
 	if sent, ok := params.(map[string]any); ok && method == DeviceAssistantSend {
 		s.northStar().RecordManagerSend(device, sent, res, err) // the north star's availability (northstar/north_star.go)
 		s.autonomyEngine().TrackSendAnswer(s.canonical(device), sent, res, err == nil, err != nil && (sendNotTaken(err) || refusedForGood(err) || supervisequeue.IsConversationBusy(err)), time.Now())

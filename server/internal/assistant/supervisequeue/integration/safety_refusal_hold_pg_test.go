@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
@@ -149,11 +150,12 @@ func TestSafetyRefusalHoldsTenAutomaticMessagesPostgres(t *testing.T) {
 
 	hub := newSetupTestHub(clock)
 	hub.sessions = []proto.Session{
-		{SessionID: "conv_main", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Title: "Main"},
+		{SessionID: "conv_main", MachineID: "server", Assistant: true, Cwd: "/home/u/.persona/assistant", Status: proto.StatusIdle, Title: "Main"},
 		{
 			SessionID: "conv_refused",
 			MachineID: "server",
 			Assistant: true,
+			Cwd:       "/home/u/.persona/assistant",
 			Status:    proto.StatusDone,
 			State:     proto.StateIdle,
 			Title:     "Refused Chat",
@@ -207,11 +209,12 @@ func TestSafetyRefusalOwnerMessageAlwaysGoesThroughAndNormalTurnReleasesPostgres
 
 	hub := newSetupTestHub(clock)
 	hub.sessions = []proto.Session{
-		{SessionID: "conv_main", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Title: "Main"},
+		{SessionID: "conv_main", MachineID: "server", Assistant: true, Cwd: "/home/u/.persona/assistant", Status: proto.StatusIdle, Title: "Main"},
 		{
 			SessionID: "conv_refused",
 			MachineID: "server",
 			Assistant: true,
+			Cwd:       "/home/u/.persona/assistant",
 			Status:    proto.StatusDone,
 			State:     proto.StateIdle,
 			Title:     "Refused Chat",
@@ -351,9 +354,9 @@ func TestSafetyRefusalReleaseByRewindPostgres(t *testing.T) {
 }
 
 // TestSafetyRefusalResumeButtonAndRepeatedRefusalNoLoopPostgres verifies:
-// - clicking "Resume updates" (POST .../relays/deliver) releases ONE folded digest attempt,
-// - if that released digest is refused again, the conversation holds immediately after that single attempt
-//   with no loop and no timed retry even as new automatic messages arrive.
+//   - clicking "Resume updates" (POST .../relays/deliver) releases ONE folded digest attempt,
+//   - if that released digest is refused again, the conversation holds immediately after that single attempt
+//     with no loop and no timed retry even as new automatic messages arrive.
 func TestSafetyRefusalResumeButtonAndRepeatedRefusalNoLoopPostgres(t *testing.T) {
 	pg := openSafetyHoldPG(t)
 	clock := newFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
@@ -440,6 +443,9 @@ func TestSafetyRefusalResumeButtonAndRepeatedRefusalNoLoopPostgres(t *testing.T)
 	}
 	if qLen := pgQueueLen(t, pg, "conv_refused"); qLen != 2 {
 		t.Fatalf("expected 2 new messages held after repeated refusal, got %d", qLen)
+	}
+	if pushes := len(hub.pushSnapshot()); pushes != 1 {
+		t.Fatalf("owner must be alerted once until a turn completes normally; got %d pushes", pushes)
 	}
 }
 
@@ -827,5 +833,157 @@ func TestSafetyRefusalDoesNotMisclassifyNonSafetyErrorsPostgres(t *testing.T) {
 				return hub.attemptCount("conv_chat") == 1 && pgQueueLen(t, pg, "conv_chat") == 0
 			})
 		})
+	}
+}
+
+// TestSafetyRefusalQuotedOwnerWordsBypassBacklogPostgres verifies that owner-marked messages (such as quoted owner
+// words) go in during a hold even when older automatic messages wait ahead of them, and also rank first after recovery.
+func TestSafetyRefusalQuotedOwnerWordsBypassBacklogPostgres(t *testing.T) {
+	pg := openSafetyHoldPG(t)
+	clock := newFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	seedPGSetting(t, pg, "assistant", map[string]any{"machine_id": "server", "main": "conv_main"})
+
+	hub := newSetupTestHub(clock)
+	hub.sessions = []proto.Session{
+		{SessionID: "conv_main", MachineID: "server", Assistant: true, Cwd: "/home/u/.persona/assistant", Status: proto.StatusIdle, Title: "Main"},
+		{
+			SessionID: "conv_refused", MachineID: "server", Assistant: true, Cwd: "/home/u/.persona/assistant",
+			Status: proto.StatusDone, Title: "Refused Chat",
+			TurnError: "The model's safeguards flagged this request.", UpdatedAt: clock.Now(), Rev: 10,
+		},
+	}
+	seedPGSetting(t, pg, relaySettingKey, map[string]any{
+		"queue": map[string]any{"conv_refused": []map[string]any{
+			{"from": "todo_1", "from_title": "Task", "tool": "task_notice", "state": "done", "text": "AUTO-OLD-NOTICE", "at": clock.Now().Add(-5 * time.Second), "queued_at": clock.Now().Add(-5 * time.Second)},
+			{"from": "conv_main", "from_title": "Main", "tool": "conversation_send", "text": "OWNER-QUOTED-WORDS", "owner": true, "at": clock.Now().Add(-1 * time.Second), "queued_at": clock.Now().Add(-1 * time.Second)},
+		}},
+	})
+	svc := assistant.New(assistant.Options{
+		Hub: hub, Store: func() assistant.Store { return pg }, Modules: []modapi.Module{}, RelayNow: clock.Now, Logf: func(string, ...any) {},
+	})
+	t.Cleanup(func() { svc.Close() })
+
+	svc.SessionsChanged(context.Background(), assistant.DeviceSessions{MachineID: "server", Sessions: hub.cloneSessions()})
+	waitUntil(t, "quoted owner message delivered during hold", func() bool {
+		return hub.attemptCount("conv_refused") == 1 && pgQueueLen(t, pg, "conv_refused") == 1
+	})
+	if got := hub.attemptsFor("conv_refused")[0].Text; !strings.Contains(got, "OWNER-QUOTED-WORDS") {
+		t.Fatalf("expected owner message delivered first during hold, got:\n%s", got)
+	}
+}
+
+// TestSafetyRefusalBusyHeadWithdrawnStillDeliversSiblingsPostgres verifies that when the first send after recovery is
+// rejected as busy and the queue head is then withdrawn, trailing siblings were never demoted out of the queue and are
+// still delivered on the next drain.
+func TestSafetyRefusalBusyHeadWithdrawnStillDeliversSiblingsPostgres(t *testing.T) {
+	pg := openSafetyHoldPG(t)
+	clock := newFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	seedPGSetting(t, pg, "assistant", map[string]any{"machine_id": "server", "main": "conv_main"})
+
+	hub := newSetupTestHub(clock)
+	hub.sessions = []proto.Session{
+		{SessionID: "conv_main", MachineID: "server", Assistant: true, Cwd: "/home/u/.persona/assistant", Status: proto.StatusIdle, Title: "Main"},
+		{
+			SessionID: "conv_refused", MachineID: "server", Assistant: true, Cwd: "/home/u/.persona/assistant",
+			Status: proto.StatusDone, Title: "Refused Chat",
+			TurnError: "The model's safeguards flagged this request.", UpdatedAt: clock.Now(), Rev: 10,
+		},
+	}
+	seedPGSetting(t, pg, relaySettingKey, map[string]any{
+		"queue": map[string]any{"conv_refused": []map[string]any{
+			{"from": "todo_head", "from_title": "Head", "tool": "task_notice", "state": "done", "text": "HEAD-NOTICE", "at": clock.Now().Add(-3 * time.Second), "queued_at": clock.Now().Add(-3 * time.Second)},
+			{"from": "conv_a", "from_title": "Other", "tool": "conversation_send", "text": "SIBLING-ONE", "at": clock.Now().Add(-2 * time.Second), "queued_at": clock.Now().Add(-2 * time.Second)},
+			{"from": "conv_b", "from_title": "Other", "tool": "conversation_send", "text": "SIBLING-TWO", "at": clock.Now().Add(-1 * time.Second), "queued_at": clock.Now().Add(-1 * time.Second)},
+		}},
+	})
+	svc := assistant.New(assistant.Options{
+		Hub: hub, Store: func() assistant.Store { return pg }, Modules: []modapi.Module{}, RelayNow: clock.Now, Logf: func(string, ...any) {},
+	})
+	t.Cleanup(func() { svc.Close() })
+
+	ctx := context.Background()
+	svc.SessionsChanged(ctx, assistant.DeviceSessions{MachineID: "server", Sessions: hub.cloneSessions()})
+	waitUntil(t, "hold observed", func() bool { return len(hub.pushSnapshot()) == 1 })
+
+	// First recovery try returns busy (delivered:"none").
+	hub.setFail("conv_refused", &rpc.Error{Code: assistantwire.CodeConversationBusy, Message: "busy", Data: json.RawMessage(`{"delivered":"none"}`)})
+	recovered := hub.cloneSessions()
+	recovered[1].TurnError = ""
+	recovered[1].LastText = "Ready."
+	recovered[1].Rev = 11
+	recovered[1].UpdatedAt = clock.Advance(10 * time.Second)
+	sessions := hub.replaceSessions(recovered)
+	svc.SessionsChanged(ctx, assistant.DeviceSessions{MachineID: "server", Sessions: sessions})
+	waitUntil(t, "first recovery try hit busy", func() bool { return hub.attemptCount("conv_refused") == 1 })
+
+	// All 3 messages must remain in Postgres queue (siblings were not demoted to Later before acceptance).
+	if qLen := pgQueueLen(t, pg, "conv_refused"); qLen != 3 {
+		t.Fatalf("expected all 3 messages to remain queued after busy try, got %d", qLen)
+	}
+
+	// Simulate the head being withdrawn (e.g. its to-do closed) before retry, then clear busy and restart service to pick up queue.
+	svc.Close()
+	seedPGSetting(t, pg, relaySettingKey, map[string]any{
+		"queue": map[string]any{"conv_refused": []map[string]any{
+			{"from": "todo_head", "from_title": "Head", "tool": "task_notice", "state": "done", "text": "HEAD-NOTICE", "withdrawn": true, "at": clock.Now().Add(-3 * time.Second), "queued_at": clock.Now().Add(-3 * time.Second)},
+			{"from": "conv_a", "from_title": "Other", "tool": "conversation_send", "text": "SIBLING-ONE", "at": clock.Now().Add(-2 * time.Second), "queued_at": clock.Now().Add(-2 * time.Second)},
+			{"from": "conv_b", "from_title": "Other", "tool": "conversation_send", "text": "SIBLING-TWO", "at": clock.Now().Add(-1 * time.Second), "queued_at": clock.Now().Add(-1 * time.Second)},
+		}},
+	})
+	hub.setFail("conv_refused", nil)
+	svc2 := assistant.New(assistant.Options{
+		Hub: hub, Store: func() assistant.Store { return pg }, Modules: []modapi.Module{}, RelayNow: clock.Now, Logf: func(string, ...any) {},
+	})
+	t.Cleanup(func() { svc2.Close() })
+
+	waitUntil(t, "siblings delivered after withdrawn head", func() bool {
+		clock.Advance(15 * time.Second)
+		svc2.SessionsChanged(ctx, assistant.DeviceSessions{MachineID: "server", Sessions: sessions})
+		return pgQueueLen(t, pg, "conv_refused") == 0
+	})
+	var delivered strings.Builder
+	for _, d := range hub.deliveredTo("conv_refused") {
+		delivered.WriteString(d.Text)
+		delivered.WriteByte('\n')
+	}
+	got := delivered.String()
+	if !strings.Contains(got, "SIBLING-ONE") || !strings.Contains(got, "SIBLING-TWO") {
+		t.Fatalf("siblings behind withdrawn head were not delivered:\n%s", got)
+	}
+}
+
+// TestSafetyRefusalExpiredApprovalHeldWhileAnsweredGoesInPostgres verifies that an expired/cancelled approval result
+// (Owner=false) stays held during a safety refusal while an owner-answered approval (Owner=true) goes in immediately.
+func TestSafetyRefusalExpiredApprovalHeldWhileAnsweredGoesInPostgres(t *testing.T) {
+	pg := openSafetyHoldPG(t)
+	clock := newFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	seedPGSetting(t, pg, "assistant", map[string]any{"machine_id": "server", "main": "conv_main"})
+
+	hub := newSetupTestHub(clock)
+	hub.sessions = []proto.Session{
+		{SessionID: "conv_main", MachineID: "server", Assistant: true, Cwd: "/home/u/.persona/assistant", Status: proto.StatusIdle, Title: "Main"},
+		{
+			SessionID: "conv_refused", MachineID: "server", Assistant: true, Cwd: "/home/u/.persona/assistant",
+			Status: proto.StatusDone, Title: "Refused Chat",
+			TurnError: "The model's safeguards flagged this request.", UpdatedAt: clock.Now(), Rev: 10,
+		},
+	}
+	seedPGSetting(t, pg, relaySettingKey, map[string]any{
+		"queue": map[string]any{"conv_refused": []map[string]any{
+			{"from": "approval-result-expired", "from_title": "Approval result", "tool": "ask_answer", "text": "APPROVAL-EXPIRED", "owner": false, "at": clock.Now().Add(-3 * time.Second), "queued_at": clock.Now().Add(-3 * time.Second)},
+			{"from": "approval-result-approved", "from_title": "Approval result", "tool": "ask_answer", "text": "APPROVAL-APPROVED", "owner": true, "at": clock.Now().Add(-1 * time.Second), "queued_at": clock.Now().Add(-1 * time.Second)},
+		}},
+	})
+	svc := assistant.New(assistant.Options{
+		Hub: hub, Store: func() assistant.Store { return pg }, Modules: []modapi.Module{}, RelayNow: clock.Now, Logf: func(string, ...any) {},
+	})
+	t.Cleanup(func() { svc.Close() })
+
+	svc.SessionsChanged(context.Background(), assistant.DeviceSessions{MachineID: "server", Sessions: hub.cloneSessions()})
+	waitUntil(t, "owner-answered approval goes in while expired stays held", func() bool {
+		return hub.attemptCount("conv_refused") == 1 && pgQueueLen(t, pg, "conv_refused") == 1
+	})
+	if got := hub.attemptsFor("conv_refused")[0].Text; !strings.Contains(got, "APPROVAL-APPROVED") || strings.Contains(got, "APPROVAL-EXPIRED") {
+		t.Fatalf("unexpected approval delivery during hold:\n%s", got)
 	}
 }

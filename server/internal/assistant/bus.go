@@ -1364,6 +1364,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 						SessionID string `json:"session_id"`
 					}
 					if json.Unmarshal(p.Params, &rp) == nil && rp.SessionID != "" {
+						s.userSpoke(rp.SessionID)
 						s.releaseSafetyRefusalHold(pre, machine, rp.SessionID)
 					}
 				}

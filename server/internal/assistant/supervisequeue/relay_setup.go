@@ -361,12 +361,21 @@ func (t *SetupTracker) Delivered(notified map[string][]string, conv string, supe
 	} else {
 		t.Clear(conv)
 	}
+	var keep []string
 	if !supervision && SetupNoticeRecorded(notified, conv, mismatch) {
-		if len(notified[conv]) == 1 {
+		keep = append(keep, mismatch)
+	}
+	// SafetyRefusalNoticeCode stays recorded until a turn completes normally (cleared on settled non-refused rows),
+	// so repeated Resume clicks that end in another refusal do not alert the owner again.
+	if SetupNoticeRecorded(notified, conv, SafetyRefusalNoticeCode) {
+		keep = append(keep, SafetyRefusalNoticeCode)
+	}
+	if len(keep) > 0 {
+		if slices.Equal(notified[conv], keep) {
 			return notified, false
 		}
 		next := maps.Clone(notified)
-		next[conv] = []string{mismatch}
+		next[conv] = keep
 		return next, true
 	}
 	return ClearSetupNotice(notified, conv)

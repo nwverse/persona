@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"
+	"github.com/nwverse/persona/server/internal/assistant/safetyhold"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/undelivered"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -30,9 +31,10 @@ import (
 // retry of a send that originally carried nothing does not consume newly arrived quiet messages; owner sends only
 // store a reservation when quiet messages are actually carried and delete it once delivery is confirmed.
 type relayLaterSend struct {
-	At    time.Time  `json:"at"`
-	Text  string     `json:"text,omitempty"`
-	Items []relayMsg `json:"items,omitempty"`
+	At         time.Time  `json:"at"`
+	Text       string     `json:"text,omitempty"`
+	Items      []relayMsg `json:"items,omitempty"`
+	CarryQueue bool       `json:"carry_queue,omitempty"`
 }
 
 // conversation_send with wake: false (#11614, #12867). Every turn of a supervising conversation re-reads its whole
@@ -350,7 +352,20 @@ func (s *Service) relayLaterSendFor(ctx context.Context, to, once string) (relay
 	}
 	carry, reserved := b.st.LaterSends[key]
 	if once == "" || !reserved {
-		carry = buildRelayLaterSend(b.st.Later[to], loc, language)
+		items := slices.Clone(b.st.Later[to])
+		carryQueue := false
+		if safetyhold.HasSafetyCarry(ctx) {
+			if siblings := safetyhold.CollectCarryQueued(b.st.Queue[to], len(b.st.Later[to]), relayLaterMax, func(m relayMsg) bool {
+				return !m.Withdrawn && !m.Owner && m.TriedAt.IsZero() && m.DoubtedAt.IsZero() && m.Looks == 0 && m.LookAfter.IsZero() &&
+					!m.DeliveryQueued && m.Card == "" && m.TodoDeliveryID == "" && m.Handover == "" && !m.standalonePermission() &&
+					m.Tool != superviseTool && m.Tool != prFollowupTool
+			}); len(siblings) > 0 {
+				items = append(items, siblings...)
+				carryQueue = true
+			}
+		}
+		carry = buildRelayLaterSend(items, loc, language)
+		carry.CarryQueue = carryQueue
 		if once != "" {
 			if err := s.saveRelayLaterSendLocked(ls, key, carry); err != nil {
 				b.mu.Unlock()
@@ -364,7 +379,11 @@ func (s *Service) relayLaterSendFor(ctx context.Context, to, once string) (relay
 	b.mu.Unlock()
 	return carry, func(taken bool) {
 		if taken {
-			s.dropRelayLater(context.WithoutCancel(ctx), to, carry.Items)
+			dropKey := ""
+			if carry.CarryQueue {
+				dropKey = key
+			}
+			s.settleRelayLaterWithQueue(context.WithoutCancel(ctx), to, carry.CarryQueue, dropKey, carry.Items)
 		}
 	}, nil
 }
@@ -510,6 +529,10 @@ func (s *Service) settleWithConclusionEvidenceLocked(to, dropKey string, items [
 }
 
 func (s *Service) settleRelayLater(ctx context.Context, to, dropKey string, items []relayMsg) bool {
+	return s.settleRelayLaterWithQueue(ctx, to, false, dropKey, items)
+}
+
+func (s *Service) settleRelayLaterWithQueue(ctx context.Context, to string, dropQueue bool, dropKey string, items []relayMsg) bool {
 	if len(items) == 0 && dropKey == "" {
 		return false
 	}
@@ -523,18 +546,56 @@ func (s *Service) settleRelayLater(ctx context.Context, to, dropKey string, item
 		return false
 	}
 	laterChanged, dropWakeSenders := s.settleWithConclusionEvidenceLocked(to, dropKey, items, failedOnce)
+	queueChanged := false
+	if dropQueue {
+		if kept, changed := safetyhold.DropCarriedQueueTail(b.st.Queue[to], items, sameRelayValue); changed {
+			b.st.Queue[to] = kept
+			s.saveRelayRowsLocked(to)
+			queueChanged = true
+		}
+	}
 	b.mu.Unlock()
 	if len(dropWakeSenders) > 0 {
 		s.cancelFanoutWakes(context.WithoutCancel(ctx), to, dropWakeSenders)
 	}
-	if laterChanged && s.hub != nil {
+	if (laterChanged || queueChanged) && s.hub != nil {
 		s.publish(context.WithoutCancel(ctx))
 	}
-	return laterChanged
+	return laterChanged || queueChanged
 }
 
 func (s *Service) dropRelayLater(ctx context.Context, to string, items []relayMsg) bool {
 	return s.settleRelayLater(ctx, to, "", items)
+}
+
+func (s *Service) finishCarryQueueSend(ctx context.Context, to, once string, landed bool) {
+	if to == "" || once == "" {
+		return
+	}
+	key := keptwatch.CarryKey(to, once)
+	b := &s.relays
+	b.mu.Lock()
+	if !s.relayLocked(ctx) {
+		b.mu.Unlock()
+		return
+	}
+	carry, ok := b.st.LaterSends[key]
+	if !ok || !carry.CarryQueue {
+		b.mu.Unlock()
+		return
+	}
+	if !landed {
+		delete(b.st.LaterSends, key)
+		if ls := s.relayLaterStore(); ls != nil {
+			s.deleteRelayLaterBestEffortLocked(ls, nil, []string{key}, false)
+		} else {
+			s.saveRelayBestEffortLocked()
+		}
+		b.mu.Unlock()
+		return
+	}
+	b.mu.Unlock()
+	s.settleRelayLaterWithQueue(ctx, to, true, key, carry.Items)
 }
 
 // undeliveredSide is the Service's field for the owner's messages that could not go in: the component, and the lock

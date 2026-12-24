@@ -480,7 +480,7 @@ func (s *Engine) A2ADeliver(ctx context.Context, st a2aStore, cfg assistantwire.
 	now := s.a2aWakes.clock()
 	urgent := relaypriority.IsUrgent(t.Priority, t.OwnerAuthorized)
 	allowBusy, canInterrupt := relaypriority.A2ABusyEligible(e.Kind == "message", cfg.PriorityQueueEnabled(), cfg.UrgentInterruptEnabled(), t.Interrupt, urgent, sess.Assistant, sess.Agent, sess.Status, sess.Starting)
-	if s.d.SafetyRefusalHeld(ctx, to.Machine, sess, true) {
+	if sess.Assistant && s.d.SafetyRefusalHeld(ctx, to.Machine, sess, true) {
 		if _, err := s.A2ASetWaitingReason(ctx, st, t, i, a2aSafetyRefusalWaitingReason); err != nil {
 			return false, err
 		}

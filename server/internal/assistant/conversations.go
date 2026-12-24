@@ -798,6 +798,9 @@ func (p conversationPatrolSource) SendQueuedNow(ctx context.Context, machine, co
 func (p conversationPatrolSource) Logf(format string, args ...any) { p.s.logf(format, args...) }
 
 func (s *Service) admitRelay(to string, msg relayMsg, durable bool) (int, error) {
+	if msg.Quote != nil {
+		msg.Owner = true
+	}
 	b := &s.relays
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1034,7 +1037,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	}
 	steerIssuedAt := time.Now().UTC()
 	callCtx := ctx
-	if isOwnerRelay(msg) {
+	if msg.Owner || msg.Quote != nil {
 		callCtx = supervisequeue.WithOwnerSafetyBypass(ctx)
 	}
 	if err := s.call(callCtx, machine, DeviceAssistantSend, params, &res); err != nil {
@@ -1805,7 +1808,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		return "", err
 	}
 	hop, answer := adm.hop, adm.answer
-	msg := relayMsg{From: self, FromTitle: from, Tool: "conversation_send", Text: a.Text, Hop: hop, Answer: answer, At: time.Now().UTC(), Quote: quote, ContentTaint: ct}
+	msg := relayMsg{From: self, FromTitle: from, Tool: "conversation_send", Text: a.Text, Hop: hop, Answer: answer, At: time.Now().UTC(), Quote: quote, Owner: quote != nil, ContentTaint: ct}
 	if effectiveUrgent {
 		msg.Priority = normPriority
 	}

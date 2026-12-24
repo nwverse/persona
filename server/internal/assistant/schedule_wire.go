@@ -97,10 +97,10 @@ func (h scheduleHost) DirectionClearInProgress(ctx context.Context, machine stri
 }
 func (h scheduleHost) SafetyRefusalBlocks(ctx context.Context, machine, id string) bool {
 	c, ok := h.s.safetyRefusalSession(ctx, machine, id)
-	return ok && h.s.relays.setup.SafetyHold().Blocks(c)
+	return ok && h.s.safetyRefusalHeldRow(ctx, machine, c, false)
 }
 func (h scheduleHost) NotifySafetyRefusalHeld(ctx context.Context, machine, id string) {
-	h.s.notifySafetyRefusalHold(ctx, machine, id)
+	h.s.safetyHold().Notify(ctx, machine, id)
 	h.s.publish(ctx)
 }
 func (h scheduleHost) DirectionTaskPrompt(ctx context.Context, t schedule.Task, due time.Time, now time.Time, loc *time.Location, manual bool, kb bool) string {

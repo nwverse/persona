@@ -139,6 +139,10 @@ type Host interface {
 	RetargetFormerMainTask(ctx context.Context, t *Task, run *ScheduleRun)
 	// RunRetry is Service.runRetry (4 uses).
 	RunRetry() time.Duration
+	// SafetyRefusalBlocks reports whether automatic deliveries into sid on machine are currently held after a provider safety refusal.
+	SafetyRefusalBlocks(ctx context.Context, machine string, sid string) bool
+	// NotifySafetyRefusalHeld alerts the owner at most once per hold that automatic updates are paused for sid.
+	NotifySafetyRefusalHeld(ctx context.Context, machine string, sid string)
 	// ScheduleFailureTarget is Service.scheduleFailureTarget (2 uses).
 	ScheduleFailureTarget(ctx context.Context, t Task) (string, bool)
 	// ScheduledTodoSnapshot is Service.scheduledTodoSnapshot (2 uses).
