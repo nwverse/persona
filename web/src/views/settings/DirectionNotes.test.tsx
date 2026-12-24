@@ -98,20 +98,50 @@ describe("DirectionNotes", () => {
     expect(host.textContent).toContain("hub down");
   });
 
-  it("calls the hub's routes", async () => {
+  it("calls the hub's routes and merges pinned ordinary conversations with 404 fallback", async () => {
     const calls: { path: string; init?: { method?: string; json?: unknown } }[] = [];
+    const { ApiError } = await import("../../lib/api");
     const fake = (async (path: string, init?: { method?: string; json?: unknown }) => {
       calls.push({ path, init });
+      if (path === "/assistant/leaders") return { leaders: LEADERS };
+      if (path === "/assistant") {
+        return {
+          main: "main-1",
+          background_supervisor: "bg-1",
+          pinned_conversations: [
+            { conversation_id: "conv_a", machine_id: "hub" },
+            { conversation_id: "pin_notes", machine_id: "hub" },
+            { conversation_id: "pin_legacy_404", machine_id: "hub" },
+            { conversation_id: "main-1", machine_id: "hub" },
+          ],
+          conversations: [
+            { session_id: "pin_notes", machine_id: "hub", title: "Release checklist", status: "idle", assistant: true },
+            { session_id: "pin_legacy_404", machine_id: "hub", title: "Legacy pinned chat", status: "idle", assistant: true },
+          ],
+        };
+      }
+      if (path === "/assistant/directions/pin_notes") {
+        return { name: "Release checklist", project: "ops", notes: "Verify staging", notes_at: "2026-12-25T00:00:00Z" };
+      }
+      if (path === "/assistant/directions/pin_legacy_404") {
+        throw new ApiError(404, "not found", { code: "direction_not_found" });
+      }
       if (path.endsWith("/auto-review-policy")) return { auto_review_policy: "before_leader" };
-      return path.endsWith("/notes") ? { notes: "kept" } : { leaders: LEADERS };
+      return path.endsWith("/notes") ? { notes: "kept" } : {};
     }) as unknown as Parameters<typeof directionNotesDeps>[0];
     const deps = directionNotesDeps(fake);
-    expect(await deps.list()).toHaveLength(3);
+    const listed = await deps.list();
+    // 3 leader entries (conv_a, conv_b, ended conv_c) + 2 deduplicated pinned chats (conv_a deduped, main-1 excluded)
+    expect(listed.map((d) => d.id)).toEqual(["conv_a", "conv_b", "conv_c", "pin_notes", "pin_legacy_404"]);
+    expect(listed.find((d) => d.id === "pin_notes")).toMatchObject({ name: "Release checklist", project: "ops", notes: "Verify staging" });
+    expect(listed.find((d) => d.id === "pin_legacy_404")).toMatchObject({ title: "Legacy pinned chat", notes: "" });
+
     expect(await deps.save("conv a", "x")).toBe("kept");
-    expect(calls[1]).toMatchObject({ path: "/assistant/directions/conv%20a/notes", init: { method: "PUT", json: { notes: "x" } } });
+    expect(calls.find((c) => c.path === "/assistant/directions/conv%20a/notes")).toMatchObject({
+      init: { method: "PUT", json: { notes: "x" } },
+    });
     expect(await deps.savePolicy!("conv a", "before_leader")).toBe("before_leader");
-    expect(calls[2]).toMatchObject({
-      path: "/assistant/directions/conv%20a/auto-review-policy",
+    expect(calls.find((c) => c.path === "/assistant/directions/conv%20a/auto-review-policy")).toMatchObject({
       init: { method: "PUT", json: { auto_review_policy: "before_leader" } },
     });
   });
