@@ -823,7 +823,10 @@ func TestDistBudget(t *testing.T) {
 	// Kiro's supervision policy channel (`caps.supervision_policy`: per-session policy agents in
 	// `integrations/kiro/lib/policy.js`, with `acp.js` and `runtime.js`) adds 3,738 B packed
 	// (553,298 B at a20eca250d -> 557,036 B, measured with Go 1.27.5), under the unchanged 561,062 B ceiling.
-	const budget = 561_062
+	// Budget-driven Antigravity MCP preload_timeout recovery, definite receipt failure precedence, wakeable recovery
+	// sleep, and redacted native error / receipt state logging (`integrations/antigravity/{src,lib}/acp.js`) bring the
+	// packed tree from 561,060 B on a73591716f to 562,269 B (+1,209 B, exact measured size with Go 1.27.4).
+	const budget = 562_269
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

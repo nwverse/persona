@@ -125,3 +125,27 @@ func TestClaudePrewarmQueryJoinsTheRealToolsListDiscovery(t *testing.T) {
 		t.Fatal("tool set must remain part of the snapshot key")
 	}
 }
+
+func TestAgyAssistantPrewarmQueryJoinsTheRealToolsListDiscovery(t *testing.T) {
+	warm := PrewarmQuery("chat", true, AgyAssistantPrewarmQuery("raw-session"))
+	actual := assistantwire.MCPToolsQuery{
+		SessionID:            "chat",
+		Assistant:            true,
+		WithVisibility:       true,
+		WithSOTASurface:      true,
+		WithSOTASurfaceScene: true,
+		SOTAClient: &assistantwire.SOTAClientBudget{
+			Client:      assistantwire.CapabilityBudgetAntigravity,
+			BudgetBytes: 26_000,
+		},
+	}
+	warmKey, warmOK := CacheKey(warm)
+	actualKey, actualOK := CacheKey(actual)
+	if !warmOK || !actualOK || warmKey != actualKey {
+		t.Fatalf("agy assistant prewarm key %+v (%v) does not match real list key %+v (%v)", warmKey, warmOK, actualKey, actualOK)
+	}
+	bareKey, _ := CacheKey(PrewarmQuery("chat", true))
+	if bareKey == actualKey {
+		t.Fatal("bare PrewarmQuery unexpectedly matched the compact Antigravity assistant key")
+	}
+}

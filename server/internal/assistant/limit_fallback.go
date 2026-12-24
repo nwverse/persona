@@ -399,7 +399,7 @@ func (s *Service) limitFallbackContinue(ctx context.Context, b *convswitch.Conve
 	}
 	params := map[string]any{"session_id": item.ConversationID, "text": text,
 		"client_msg_id": fb.ContinueID, "message_source": autoContinueSource()}
-	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, s.workSendWait(item.Machine, item.ConversationID))
 	err := s.call(cctx, item.Machine, DeviceSessionSend, params, nil)
 	cancel()
 	// A lost reply may already have started the turn. Only proven non-delivery

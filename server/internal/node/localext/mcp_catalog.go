@@ -32,6 +32,9 @@ func Query(input json.RawMessage, session string, assistant, guest bool) assista
 // claudeDiscoveryBudgetBytes is the default Claude Code discovery budget negotiated by the MCP connection.
 const claudeDiscoveryBudgetBytes = 40_000
 
+// agyDiscoveryBudgetBytes is the discovery budget injected by integrations/antigravity/mcp-proxy.mjs (AGENT_BUDGET).
+const agyDiscoveryBudgetBytes = 26_000
+
 // PrewarmQuery builds the ordinary discovery snapshot a runtime launch can warm before its first MCP list.
 // An override carries the exact query shape of a specific runtime; the canonical session always wins.
 func PrewarmQuery(session string, assistant bool, override ...assistantwire.MCPToolsQuery) assistantwire.MCPToolsQuery {
@@ -58,6 +61,23 @@ func ClaudePrewarmQuery(session, cwd, toolSet string) assistantwire.MCPToolsQuer
 		SOTAClient: &assistantwire.SOTAClientBudget{
 			Client:      assistantwire.CapabilityBudgetClaudeCode,
 			BudgetBytes: claudeDiscoveryBudgetBytes,
+		},
+	}
+}
+
+// AgyAssistantPrewarmQuery matches the query local_routes builds for a non-guest Antigravity assistant MCP process
+// (mcp-proxy.mjs injects persona/toolBudgetBytes=26000 and personad mcp sends the compact-surface flags with client
+// antigravity). Without these fields, prewarmMCPDiscovery caches under a different key than the real tools/list call.
+func AgyAssistantPrewarmQuery(session string) assistantwire.MCPToolsQuery {
+	return assistantwire.MCPToolsQuery{
+		SessionID:            wireids.SessionID(session),
+		Assistant:            true,
+		WithVisibility:       true,
+		WithSOTASurface:      true,
+		WithSOTASurfaceScene: true,
+		SOTAClient: &assistantwire.SOTAClientBudget{
+			Client:      assistantwire.CapabilityBudgetAntigravity,
+			BudgetBytes: agyDiscoveryBudgetBytes,
 		},
 	}
 }

@@ -132,7 +132,13 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on('close', () =>
         if (receiptPath) setTimeout(() => writeFileSync(receiptPath, process.pid + '\\n'), Number(c.lateReceiptMs))
         return
       } else await preload(msg, msg.params.sessionId, c)
-      if (logFile && resumeCount <= warnCount) appendFileSync(logFile, ${JSON.stringify(PRELOAD_WARN)})
+      if (c.receiptStatus) {
+        const server = msg.params?.mcpServers?.find(({ name }) => name === 'persona')
+        const receiptName = server?.args?.[server.args.indexOf('--receipt') + 1]
+        const receiptPath = receiptName ? join(dirname(logFile), receiptName) : ''
+        if (receiptPath) writeFileSync(receiptPath, String(c.receiptStatus) + '\\n')
+      }
+      if (logFile && resumeCount <= warnCount) appendFileSync(logFile, c.warnLine || ${JSON.stringify(PRELOAD_WARN)})
       send({
         jsonrpc: '2.0',
         id: msg.id,
@@ -192,10 +198,10 @@ function proxiedMcp(dir, tools) {
 const preloadLogs = (logs) => logs.filter((line) => line.startsWith('{"event":"agy_mcp_preload"')).map(JSON.parse)
 
 describe('required Persona MCP discovery', () => {
-  for (const [name, config, reason, retryable] of [
-    ['server never started', {}, 'discovery_unconfirmed', true],
-    ['discovery returned an empty catalog', { preload: true }, 'empty_catalog', false],
-    ['discovery returned an error', { preload: true, failList: true }, 'discovery_failed', false],
+  for (const [name, config, reason, retryable, wantResumes] of [
+    ['server never started', {}, 'discovery_unconfirmed', true, 3],
+    ['discovery returned an empty catalog', { preload: true }, 'empty_catalog', false, 1],
+    ['discovery returned an error', { preload: true, failList: true }, 'discovery_failed', false, 1],
   ]) {
     it(`rejects a successful ACP resume when ${name}`, TIMEOUT, async (t) => {
       const { dir, client, calls, logs } = makeHarness(t, config, { verifyPersonaMcp: true })
@@ -208,7 +214,7 @@ describe('required Persona MCP discovery', () => {
         assert.deepEqual(error.data, { delivered: 'none', retryable, reason })
         return true
       })
-      assert.equal(calls().filter((call) => call.method === 'session/resume').length, 3)
+      assert.equal(calls().filter((call) => call.method === 'session/resume').length, wantResumes)
       assert.equal(calls().some((call) => call.method === 'session/prompt'), false)
       assert.equal(preloadLogs(logs).at(-1)?.reason, reason)
     })
@@ -513,9 +519,11 @@ describe('agy acp MCP preload timeout detection and recovery', () => {
   })
 
   it('blocks the first prompt when session/new cannot recover MCP preload', TIMEOUT, async (t) => {
-    const { dir, client, calls } = makeHarness(t, {
-      warnOnNew: true, warnOnResumeCount: 5, sessionId: 's-new-exhaust',
-    })
+    const { dir, client, calls } = makeHarness(
+      t,
+      { warnOnNew: true, warnOnResumeCount: 5, sessionId: 's-new-exhaust' },
+      { mcpPreloadRetryLimit: 2 },
+    )
     await assert.rejects(async () => {
       const { sessionId } = await client.newSession({ cwd: dir, mcpServers: MCP_SERVERS })
       await client.prompt(sessionId, [{ type: 'text', text: 'First input' }])
@@ -1180,6 +1188,144 @@ describe('mcpPromptIssue', () => {
       assert.equal(guest.mcpPromptIssue('g'), undefined, 'guest MCP is not receipt-verified')
     } finally {
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('budget-driven preload_timeout retries, definite receipt failures, and failure diagnostics', () => {
+  it('retries preload_timeout past the old count of 2 when no explicit retry limit is set and recovers within the budget', TIMEOUT, async (t) => {
+    const { dir, client, calls, logs } = makeHarness(
+      t,
+      { warnOnResumeCount: 4, resumeDelayMs: 40 },
+      { mcpPreloadRecoveryBudgetMs: 3_000 },
+    )
+    const res = await client.ensureSessionLoaded('s-budget-retries', dir, MCP_SERVERS)
+    const resumes = calls().filter((c) => c.method === 'session/resume')
+    assert.equal(resumes.length, 5, 'initial resume + 4 retries within budget')
+    assert.equal(res?.models?.availableModels?.[0]?.id, 'm-resume-5')
+    assert.equal(client.isSessionLoaded('s-budget-retries'), true)
+    assert.equal(preloadLogs(logs).at(-1)?.outcome, 'recovered')
+  })
+
+  it('honours an explicit mcpPreloadRetryLimit even for preload_timeout', TIMEOUT, async (t) => {
+    const { dir, client, calls } = makeHarness(
+      t,
+      { warnOnResumeCount: 10, resumeDelayMs: 20 },
+      { mcpPreloadRetryLimit: 2, mcpPreloadRecoveryBudgetMs: 10_000 },
+    )
+    await assert.rejects(client.ensureSessionLoaded('s-explicit-limit', dir, MCP_SERVERS), { code: 'agy_mcp_unavailable' })
+    assert.equal(calls().filter((c) => c.method === 'session/resume').length, 3, 'initial + 2 explicit retries')
+  })
+
+  for (const [receiptStatus, cfg] of [
+    ['discovery_failed', { preload: true, failList: true, warnOnResumeCount: 10 }],
+    ['empty_catalog', { preload: true, warnOnResumeCount: 10 }],
+    ['proxy_exited', { receiptStatus: 'proxy_exited', warnOnResumeCount: 10 }],
+  ]) {
+    it(`reports definite receipt failure ${receiptStatus} immediately without mistaking it for preload_timeout`, TIMEOUT, async (t) => {
+      const { dir, client, calls, logs } = makeHarness(t, cfg, { verifyPersonaMcp: true, mcpPreloadRecoveryBudgetMs: 5_000 })
+      const servers = proxiedMcp(dir, [])
+      await assert.rejects(client.ensureSessionLoaded(`s-definite-${receiptStatus}`, dir, servers), (err) => {
+        assert.equal(err.code, 'agy_mcp_unavailable')
+        assert.deepEqual(err.data, { delivered: 'none', retryable: false, reason: receiptStatus })
+        return true
+      })
+      assert.equal(calls().filter((c) => c.method === 'session/resume').length, 1, 'definite receipt failure must not be retried blindly')
+      const failed = preloadLogs(logs).at(-1)
+      assert.equal(failed?.outcome, 'failed')
+      assert.equal(failed?.reason, receiptStatus)
+      assert.equal(failed?.receiptState, receiptStatus)
+    })
+  }
+
+  it('paces fast-failing preload_timeout retries so they cannot spin in a tight loop until the budget ends', TIMEOUT, async (t) => {
+    const { dir, client, calls } = makeHarness(
+      t,
+      { warnOnResumeCount: 1000, resumeDelayMs: 0 },
+      { mcpPreloadRecoveryBudgetMs: 900 },
+    )
+    const started = Date.now()
+    await assert.rejects(client.ensureSessionLoaded('s-fast-fail', dir, MCP_SERVERS), { code: 'agy_mcp_unavailable' })
+    const elapsed = Date.now() - started
+    const resumes = calls().filter((c) => c.method === 'session/resume').length
+    assert.ok(resumes >= 2 && resumes <= 6, `expected paced retries (2..6), got ${resumes} in ${elapsed}ms`)
+    assert.ok(elapsed < 2_000, `bounded within budget, took ${elapsed}ms`)
+  })
+
+  it('stops preload retries immediately on cancel or stop during backoff without leaving a process behind', TIMEOUT, async (t) => {
+    // 1. Abort during backoff sleep stops immediately.
+    {
+      const { dir, client, calls } = makeHarness(
+        t,
+        { warnOnResumeCount: 1000, resumeDelayMs: 0 },
+        { mcpPreloadRecoveryBudgetMs: 15_000 },
+      )
+      const ac = new AbortController()
+      const p = client.ensureSessionLoaded('s-abort-backoff', dir, MCP_SERVERS, [], { signal: ac.signal })
+      const waitDeadline = Date.now() + 5_000
+      while (calls().filter((c) => c.method === 'session/resume').length < 2) {
+        if (Date.now() > waitDeadline) throw new Error('second resume did not start')
+        await new Promise((r) => setTimeout(r, 10))
+      }
+      // Now inside the backoff sleep before attempt 3.
+      const abortAt = Date.now()
+      ac.abort(new Error('cancelled during backoff'))
+      await assert.rejects(p, /cancelled during backoff/)
+      assert.ok(Date.now() - abortAt < 250, 'abort during backoff must wake immediately')
+      assert.equal(calls().filter((c) => c.method === 'session/resume').length, 2)
+    }
+
+    // 2. client.stop() during backoff sleep stops immediately and kills the child process.
+    {
+      const { dir, client, calls } = makeHarness(
+        t,
+        { warnOnResumeCount: 1000, resumeDelayMs: 0 },
+        { mcpPreloadRecoveryBudgetMs: 15_000 },
+      )
+      const p = client.ensureSessionLoaded('s-stop-backoff', dir, MCP_SERVERS)
+      const waitDeadline = Date.now() + 5_000
+      while (calls().filter((c) => c.method === 'session/resume').length < 2) {
+        if (Date.now() > waitDeadline) throw new Error('second resume did not start')
+        await new Promise((r) => setTimeout(r, 10))
+      }
+      const childPid = client.proc?.pid
+      assert.ok(childPid > 0)
+      const stopAt = Date.now()
+      const stopping = client.stop()
+      await assert.rejects(p, /stopped/)
+      await stopping
+      assert.ok(Date.now() - stopAt < 500, 'stop during backoff must wake immediately')
+      assert.equal(client.proc, null)
+      // Verify the child process is actually gone.
+      let alive = true
+      try { process.kill(childPid, 0) } catch (err) { if (err?.code === 'ESRCH') alive = false }
+      assert.equal(alive, false, 'stopped client must not leave agy process behind')
+    }
+  })
+
+  it('logs shortened native preload error with URL credentials and secrets redacted alongside receipt state', TIMEOUT, async (t) => {
+    const rawWarn =
+      "W1224 01:02:03.000000 120 session_handlers.go:401] Failed to preload the session's MCP servers: " +
+      'server "persona" at https://alice:super-secret-pw@hub.example.com:8443/mcp?token=tok_secret_123&api_key=k_secret_456#frag ' +
+      'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signatureSecret999 ' +
+      'x-api-key=rawApiSecret777 context deadline exceeded ' + 'z'.repeat(300) + '\n'
+    const { dir, client, logs } = makeHarness(
+      t,
+      { warnOnResumeCount: 10, warnLine: rawWarn },
+      { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 },
+    )
+    const servers = proxiedMcp(dir, [{ name: 'agents_list', inputSchema: { type: 'object' } }])
+    await assert.rejects(client.ensureSessionLoaded('s-sanitize', dir, servers), { code: 'agy_mcp_unavailable' })
+    const failed = preloadLogs(logs).at(-1)
+    assert.equal(failed?.outcome, 'failed')
+    assert.equal(failed?.reason, 'preload_timeout')
+    assert.equal(failed?.receiptState, 'empty')
+    assert.equal(typeof failed?.nativeError, 'string')
+    assert.ok(failed.nativeError.length > 0 && failed.nativeError.length <= 240, `length=${failed.nativeError.length}`)
+    assert.ok(failed.nativeError.includes('server "persona"'), failed.nativeError)
+    assert.ok(failed.nativeError.includes('https://[REDACTED]@hub.example.com:8443/mcp?[REDACTED]'), failed.nativeError)
+    for (const secret of ['super-secret-pw', 'tok_secret_123', 'k_secret_456', 'eyJhbGciOiJIUzI1NiJ9', 'signatureSecret999', 'rawApiSecret777']) {
+      assert.equal(failed.nativeError.includes(secret), false, `secret leaked: ${secret} in ${failed.nativeError}`)
     }
   })
 })

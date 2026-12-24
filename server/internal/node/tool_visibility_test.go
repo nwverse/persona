@@ -804,14 +804,24 @@ func TestAgyAssistantDispatchPrewarmsMCPDiscovery(t *testing.T) {
 		t.Fatal("antigravity assistant dispatch did not trigger MCP prewarm")
 	}
 
-	// Wait until the snapshot lands in cache, then confirm discoverMCP serves it without a second hub RPC.
+	// Wait until the snapshot lands in cache, then confirm discoverMCP with the real Antigravity assistant
+	// query shape (WithSOTASurface + WithSOTASurfaceScene + Antigravity 26KB SOTAClient budget) serves it
+	// without a second hub RPC.
 	waitFor(t, "prewarmed snapshot cached", func() bool {
 		n.toolVisibility.Mu.Lock()
 		defer n.toolVisibility.Mu.Unlock()
 		return n.toolVisibility.Snapshots.Len() > 0
 	})
 	got, err := n.discoverMCP(t.Context(), assistantwire.MCPToolsQuery{
-		SessionID: sid, Assistant: true, WithVisibility: true,
+		SessionID:            sid,
+		Assistant:            true,
+		WithVisibility:       true,
+		WithSOTASurface:      true,
+		WithSOTASurfaceScene: true,
+		SOTAClient: &assistantwire.SOTAClientBudget{
+			Client:      assistantwire.CapabilityBudgetAntigravity,
+			BudgetBytes: 26_000,
+		},
 	})
 	if err != nil || got.Revision != "prewarm-rev" || mcpCalls.Load() != 1 {
 		t.Fatalf("discoverMCP after prewarm = (%+v, %v, calls=%d), want cached prewarm-rev with 1 hub RPC", got, err, mcpCalls.Load())
