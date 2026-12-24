@@ -113,7 +113,7 @@
 5. **Exit bar**: Every client replays rewind_points.json.
 6. **Evidence**:
    - Issues: [#40310](https://github.com/nwverse/persona/issues/40310)
-   - Paths: `server/internal/transcript/rewind_point.go`, `server/internal/node/assistant_rewind_stop.go`, `web/src/lib/rewind-points.ts`, `web/src/pages/rewind/RewindPicker.tsx`, `spec/fixtures/rewind-edit/rewind_points.json`
+   - Paths: `server/internal/transcript/rewind_point.go`, `server/internal/node/assistant_rewind.go`, `web/src/lib/rewind-points.ts`, `web/src/pages/rewind/RewindPicker.tsx`, `spec/fixtures/rewind-edit/rewind_points.json`
 
 ### selective-background-unread
 

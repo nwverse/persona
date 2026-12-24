@@ -31,7 +31,7 @@ items:
       issues: [40310]
       paths:
         - server/internal/transcript/rewind_point.go
-        - server/internal/node/assistant_rewind_stop.go
+        - server/internal/node/assistant_rewind.go
         - web/src/lib/rewind-points.ts
         - web/src/pages/rewind/RewindPicker.tsx
         - spec/fixtures/rewind-edit/rewind_points.json
