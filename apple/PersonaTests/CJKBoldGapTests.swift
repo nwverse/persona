@@ -21,7 +21,9 @@ struct CJKBoldGapTests {
     /// on both sides, and the copy has no gap.
     @Test func aCopyIsTheWordsAsWritten() throws {
         for (text, strong) in [(Self.reply, "第三个通道（编号 B2）"), ("这是**（重要）说明**的", "（重要）说明"),
-                               ("而**通道 #3 (代号 A1)**在", "通道 #3 (代号 A1)")] {
+                               ("而**通道 #3 (代号 A1)**在", "通道 #3 (代号 A1)"), ("这是**“重要”说明**的", "“重要”说明"),
+                               ("成功率**达到 100%**左右", "达到 100%"), ("**(全部)**完成了", "(全部)"), ("很**%的**比例", "%的"),
+                               ("**注意\\!**后", "注意!")] {
             let html = RichClipboard.markdownHTML(text)
             #expect(html.contains("<strong>\(strong)</strong>"), "\(text): \(html)")
             #expect(!html.contains(Self.gap), "\(text)")

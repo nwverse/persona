@@ -72,8 +72,9 @@ struct CJKEmphasisTests {
     }
 
     /// The web's reading of the same sentences (remark-parse, remark-gfm, remark-math and remark-cjk-friendly, as
-    /// `web/src/ui/markdown-compile.ts` reads a reply): what it bolds, the phone bolds; what it does not, the phone does
-    /// not. Where the phone moves punctuation out instead, its bold is the web's words without that punctuation.
+    /// `web/src/ui/markdown-compile.ts` reads a reply, written down from its output): what it bolds, the phone bolds; what
+    /// it does not, the phone does not. Where the phone moves punctuation out instead, its bold is the web's words without
+    /// that punctuation (`movedOut`).
     private static let webStrong: [(String, [String])] = [
         ("而**异常子通道 #3 (代号 SIG0804_1MS)**在 SSE 帧上同时暴露了异常", ["异常子通道 #3 (代号 SIG0804_1MS)"]),
         ("而**第三个通道（编号 PH-27）**的问题集中在三处", ["第三个通道（编号 PH-27）"]),
@@ -103,14 +104,25 @@ struct CJKEmphasisTests {
         ("**注意\\!**后", ["注意!"]),
     ]
 
+    /// The sentences of `webStrong` whose edge punctuation moves outside the bold, and the phone's bold for each.
+    private static let movedOut: [String: [String]] = [
+        "这是**“引号里的话”**之后的内容": ["引号里的话"],
+        "日本語の**「重要な点」**です": ["重要な点"],
+        "版本号是**v1.2.3.**之后的那一版": ["v1.2.3"],
+        "**注意：**后面的文字": ["注意"],
+        "a**「强调」**b": ["强调"],
+    ]
+
     @Test func readsBoldAsTheWebDoesOnTheSameSentences() throws {
         for (text, web) in Self.webStrong {
             // In the chat's order: CJK emphasis, then formulas made formulas (`MathMarkdown`), then the parser.
             let phone = try runs(MathMarkdown.rewrite(CJKEmphasis.apply(text)), .stronglyEmphasized)
-            #expect(phone.count == web.count, "\(text): phone \(phone), web \(web)")
-            for (p, w) in zip(phone, web) {
-                #expect(w.contains(p.trimmingCharacters(in: .whitespaces)), "\(text): phone \(p), web \(w)")
-            }
+            #expect(phone == (Self.movedOut[text] ?? web), "\(text): phone \(phone), web \(web)")
+        }
+        // A moved bold is the web's words without their edge punctuation.
+        for (text, phone) in Self.movedOut {
+            let web = try #require(Self.webStrong.first { $0.0 == text }?.1, "\(text) is not one of the web's sentences")
+            #expect(phone.count == web.count && zip(phone, web).allSatisfy { $1.contains($0) && $1 != $0 }, "\(text)")
         }
     }
 

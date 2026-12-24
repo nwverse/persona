@@ -1517,9 +1517,9 @@ Use an invalidation revision as the task key and handle the flag after completio
   `这是**「强调」**的` keep their asterisks, because a `**` after full-width punctuation closes only before a space or punctuation (#3863; the web uses
   remark-cjk-friendly). `CJKEmphasis` moves the punctuation outside such a pair before parsing, in the reply memo pipeline and in `ReplyText`, never
   inside code (fences under list items and in quotes included) or a formula, and a bracket only with its partner: moving the `）` of
-  `**方案（推荐）：**` alone bolded half a bracket. Where nothing can move (`而**通道 (代号 A1)**在`, `**通道（编号 B2）**的`,
-  `这是**（重要）说明**的`), a hair space (U+200A, Unicode whitespace to cmark) goes on the `**`'s CJK side so it opens or closes with
-  the brackets inside, as on the web (#39811); it is only parsed, so the HTML copy strips it (`CJKEmphasis.withoutGaps`) and a
+  `**方案（推荐）：**` alone bolded half a bracket. Where nothing can move (a bracket whose partner is inside, an ASCII `)` or `%`,
+  next to a Chinese or Japanese letter), a hair space (U+200A, Unicode whitespace to cmark) goes on the `**`'s CJK side so it opens
+  or closes with the brackets inside, as on the web (#39811); it is only parsed, so the HTML copy strips it (`CJKEmphasis.withoutGaps`) and a
   selection copies it as nothing (`ReplyText.unmarkEmphasisGaps`). Check a parsing claim against cmark-gfm itself (the swift-cmark
   checkout builds `cmark-gfm-bin`, and `RichClipboard.markdownHTML` renders through MarkdownUI's), not against the spec from memory.
 - Link endings have one rule (`Links`): stop at whitespace or any non-ASCII (Chinese / fullwidth punctuation), strip trailing `.,;:!?` and unmatched `)` / `]`.

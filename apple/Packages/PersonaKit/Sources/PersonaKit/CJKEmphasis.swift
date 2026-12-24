@@ -17,9 +17,9 @@ import Foundation
 /// A `**` that nothing can be moved across, where the web (remark-cjk-friendly) still reads it, gets a hair space (`gap`)
 /// on its CJK side, which CommonMark reads as the space that lets it open or close, the punctuation staying inside the
 /// bold: a closer right after punctuation that cannot move out (a bracket or quote whose partner is inside, or a mark
-/// such as `)` or `%`) and right before a Chinese or Japanese letter (`而**通道 #3 (代号 A1)**在`, `**通道（编号 B2）**的`),
-/// and an opener right after such a letter and right before such punctuation (`这是**（重要）说明**的`). The gap is only
-/// parsed: copies, selections, exports and read-aloud take the words as written (`withoutGaps`).
+/// such as `)` or `%`) and right before a Chinese or Japanese letter, and an opener right after such a letter and right
+/// before such punctuation (both in Chinese in `CJKEmphasisTests`). The gap is only parsed: copies, selections, exports
+/// and read-aloud take the words as written (`withoutGaps`).
 public nonisolated enum CJKEmphasis {
     public static func apply(_ text: String) -> String {
         // Nothing to mend without an asterisk and something beyond ASCII and Latin. A CRLF text is left as it is: "\r\n"
