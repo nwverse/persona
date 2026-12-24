@@ -77,7 +77,7 @@ internal class ConversationHistory(private val management: AssistantManagement?,
 
     /** The archived conversations to show: the last read, less deleted tombstones, restoring ones, and open ones. */
     fun shownArchived(open: Set<SessionKey>): List<Session> =
-        archived.orEmpty().filter { !it.deleted && it.key !in deleted && it.key !in restoring && it.key !in open }
+        archived.orEmpty().filter { !it.deleted && !it.isSideChat && it.key !in deleted && it.key !in restoring && it.key !in open }
 
     /** [sessions] with the titles renamed here. */
     fun titled(sessions: List<Session>): List<Session> =
