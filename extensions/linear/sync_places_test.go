@@ -716,6 +716,31 @@ func TestBindingViewsCheck(t *testing.T) {
 	check("consent")
 }
 
+// A direction's name is the owner's own wording, and the project's name is seen by a team. The
+// form, both confirmations and the settings say that it goes there, in every language.
+func TestTheTabSaysThatADirectionsNameIsSent(t *testing.T) {
+	w := newPlaces(t)
+	w.do("bind-off", map[string]string{"id": "proj-a"})
+	for locale, say := range map[string][]string{
+		"en":      {"project name your Linear team sees: when a project is created", "A new project gets the direction's name, which your Linear team can see", "the new name becomes the project name your Linear team sees", "it also receives the direction's name"},
+		"fr":      {"project name your Linear team sees: when a project is created", "A new project gets the direction's name, which your Linear team can see", "the new name becomes the project name your Linear team sees", "it also receives the direction's name"},
+		"zh-Hans": {"方向名会成为 Linear 上团队可见的项目名", "新项目会用方向名，Linear 上的团队可以看到", "新名称会成为 Linear 上团队可见的项目名", "绑定项目后，还有方向名"},
+		"zh-Hant": {"方向名会成为 Linear 上团队可见的项目名", "新项目会用方向名，Linear 上的团队可以看到", "新名称会成为 Linear 上团队可见的项目名", "绑定项目后，还有方向名"},
+		"ja":      {"Linear でチームに見えるプロジェクト名になります。方向に", "新しいプロジェクトには方向の名前が付き", "新しい名前が Linear でチームに見えるプロジェクト名", "方向の名前も送ります"},
+	} {
+		v, err := w.a.render(t.Context(), uiReq(locale, 18, pageState{Tab: tabSync}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := viewJSON(t, v)
+		for _, s := range say {
+			if !strings.Contains(text, s) {
+				t.Errorf("%s: the tab does not say %q", locale, s)
+			}
+		}
+	}
+}
+
 func TestBindingEventsStartARun(t *testing.T) {
 	w := newPlaces(t)
 	for id, want := range map[string]bool{"dir-other": false, "dir-a": true} {

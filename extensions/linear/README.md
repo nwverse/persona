@@ -89,7 +89,7 @@ configuration, so the assistant's settings tool cannot turn the sync on.
 | Canceled | the team's first canceled state | shown; you decide |
 | Deleted | link ends, issue stays | link ends, to-do stays |
 
-**What never leaves.** Only the fields above are sent. A task's notes (its instructions),
+**What never leaves.** Only the fields above are sent, and the names of directions you bind. A task's notes (its instructions),
 conversations, computer names and paths are not among them. The note switch covers personal
 to-dos, sends the first paragraph (280 characters) and sends nothing if any part of the notes
 looks sensitive. A title that looks like it holds a key, a local path, a private address or a
@@ -141,13 +141,21 @@ ones your directions already use.
 - **New items** go to the counterpart: a to-do of the direction becomes an issue in the
   project, an issue of the project a to-do of the direction. A to-do filed this way is marked
   personal, so the direction's lead does not pull it and start an Agent on it.
-- **Moves** between bound places, or out of one, are followed. A move to a place that is not
-  bound is shown, as is Linear's move of a task or of handed-over work. When both sides moved,
-  you choose.
+- **Moves** between bound places are followed, as is an issue's move out of its project. A
+  teammate's move in Linear counts like your own: the to-do goes to that direction and is marked
+  personal. (A teammate's rename is only shown.) A move to a place that is not bound is shown, as
+  is Linear's move of a task or of handed-over work. When both sides moved, you choose.
+- **A to-do left without a direction** is only shown: its issue stays in the project until you
+  move it out. Ending a direction clears its to-dos the same way, and once the direction is
+  current again the two cannot be told apart.
+- **A refused move** stops only the move. Title and status go on, and the tab offers to try again.
 - **Nothing is migrated.** Pairs linked before, and what a pause or an unbinding leaves apart,
   start from where they are.
-- **Names decide nothing.** Persona's new name for a direction is carried to the project, after
-  the same check as titles. A rename in Linear is shown: an extension cannot rename a direction.
+- **Names decide nothing**, but a direction's name leaves Persona: it becomes the name of a
+  project made for it, and each later rename becomes the project's name, which the Linear team
+  sees. A rename made while a binding is off goes out when it is turned on. Names pass the same
+  check as titles. A rename in Linear is shown: an extension cannot rename a direction. "Leave as
+  is" writes neither name until one of them changes again.
 - **Ending a direction, archiving a project or unbinding** takes nothing with it. The hub clears
   the label of a direction's open to-dos when it ends; that is not carried to Linear.
 - **Lost access** pauses a binding. New to-dos of its direction wait rather than land in the team
@@ -155,9 +163,6 @@ ones your directions already use.
 
 A lost answer is looked up. A project is made under an ID chosen first. The hub has no such key
 for a direction, so one that cannot be found afterwards is only made again when you say so.
-
-Should a direction end and be made current again while the extension is not running, its cleared
-labels look like moves; its issues then leave the project.
 
 ## Assistant tools
 
