@@ -1,6 +1,7 @@
 package proto
 
 import (
+	"cmp"
 	"net/url"
 	"slices"
 	"strings"
@@ -457,6 +458,14 @@ type ManagedLauncher struct {
 	// Base URL, headers, proxy and scope are the channel's, shared by every runtime the channel runs. "" is a launcher
 	// of its own, as before channels.
 	Channel string `json:"channel,omitempty"`
+	// Local: the launcher is this computer's own Claude Code (docs/integrations/launchers.md "This computer's CLI"):
+	// Program signs in and reaches its gateway by itself, so Persona adds only what the launcher sets and clears nothing
+	// else. A node from before it would run plain claude on the computer's own sign-in: only a node that announces
+	// local_launchers_v1 is told of one.
+	Local bool `json:"local,omitempty"`
+	// Program is what a Local launcher runs: a name on PATH, an absolute path or a "~/" path, never a command line;
+	// "" is claude.
+	Program string `json:"program,omitempty"`
 }
 
 // The values of ManagedLauncher.Delivery and OwnService.
@@ -472,6 +481,9 @@ func (l ManagedLauncher) Pushed() bool { return l.Delivery == "" || l.Delivery =
 
 // SkipsOwnService: the provider is not used on a computer whose harness already has a usable service of its own.
 func (l ManagedLauncher) SkipsOwnService() bool { return l.OwnService == OwnServiceSkip }
+
+// ProgramName is what a Local launcher runs.
+func (l ManagedLauncher) ProgramName() string { return cmp.Or(l.Program, "claude") }
 
 // Public is the provider without its secrets, as launchers.catalog names it to a node that pulls them.
 func (l ManagedLauncher) Public() ManagedLauncher {
@@ -567,9 +579,10 @@ func (l ManagedLauncher) CustomHeadersSupported() bool {
 // "Persona's model providers"): "anthropic-messages" for a Messages provider that runs Claude Code (or Oh My Pi, which
 // takes the same gateway), "openai-responses" for a Codex one; "" for the rest (Antigravity, a direct API connection
 // that speaks Responses or Chat Completions, which the node is never sent), and for a provider with a proxy of its
-// own: pi sends straight to the gateway, and one reachable only through that proxy would fail every turn.
+// own: pi sends straight to the gateway, and one reachable only through that proxy would fail every turn. A Local
+// launcher names no gateway at all.
 func (l ManagedLauncher) PiAPI() string {
-	if l.Proxy != "" || l.Kind == KindFallback {
+	if l.Proxy != "" || l.Local || l.Kind == KindFallback {
 		return ""
 	}
 	if l.Kind == "api" {
