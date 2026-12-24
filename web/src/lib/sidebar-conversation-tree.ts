@@ -36,7 +36,19 @@ function resolveStoredValue(): boolean {
     localStorage.setItem(MIGRATED_KEY, "1");
     return false;
   }
+  // Pin fresh profiles as migrated right away so subsequent sign-in (writing persona.token) or theme edits
+  // never reclassify this new profile as a pre-upgrade browser.
+  localStorage.setItem(MIGRATED_KEY, "1");
   return true;
+}
+
+/** Settles the v2 profile migration before sign-in writes new credentials (safe no-op if already migrated). */
+export function settleSidebarConversationTreeMigration(): void {
+  try {
+    resolveStoredValue();
+  } catch {
+    // Storage may be unavailable.
+  }
 }
 
 export function readSidebarConversationTreeEnabled(): boolean {
