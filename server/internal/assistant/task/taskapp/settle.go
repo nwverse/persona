@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
+	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -225,7 +226,10 @@ func IsLateNativeAbortAfterTurnEnd(items []proto.Item) bool {
 // unknown, working, blocked, pane-attached, compacting, queued, or background-active rows return false.
 // Callers still verify that its last transcript turn closed cleanly where automatic settlement needs it.
 func ProvenStoppedRow(c proto.Session) bool {
-	if (c.Status != proto.StatusOffline && !(c.Archived && c.Status == proto.StatusUnknown)) ||
+	archivedUnknown := c.Archived && c.Status == proto.StatusUnknown
+	archivedWork := archivedUnknown && (todoruntime.SessionActive(c) || logicalrow.HasPendingInput(&c) ||
+		c.Work != nil && c.Work.Running > 0)
+	if (c.Status != proto.StatusOffline && !archivedUnknown) || archivedWork ||
 		SessionSettleVeto(c, time.Time{}) || SessionPendingWorkVeto(c) ||
 		c.TurnErrorResumes || (c.Capabilities != nil && RecoverableStopCause(c.Capabilities.StopCause)) ||
 		c.AwaitsReply || c.Loop != nil || c.PaneID != "" ||
