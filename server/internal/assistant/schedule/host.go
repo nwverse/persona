@@ -272,6 +272,12 @@ type Component struct {
 	// fleetAutonomyAllowed and fleetAutonomyAudit are wired by schedule_wire.go without widening Host.
 	fleetAutonomyAllowed func(ctx context.Context, callerMachine, callerSession, targetMachine string) bool
 	fleetAutonomyAudit   func(ctx context.Context, machine, session, toolName, op, setting, summary string, before, after json.RawMessage, restoreTool string, restoreArgs json.RawMessage, save func(context.Context) error) error
+
+	// scriptNodeCapable, scriptManagerID and scriptConsumers are wired without widening Host.
+	scriptNodeCapable func(machine string) bool
+	scriptManagerID   string
+	scriptConsumersMu sync.RWMutex
+	scriptConsumers   map[string]func(ctx context.Context, owner, taskID, runID string, payload json.RawMessage) (string, error)
 }
 
 // SetFleetAutonomy wires the fail-closed confirmed-fleet caller check and write-ahead audit recorder.
@@ -281,6 +287,30 @@ func (c *Component) SetFleetAutonomy(
 ) {
 	c.fleetAutonomyAllowed = allowed
 	c.fleetAutonomyAudit = audit
+}
+
+// SetScriptNodeCapable wires the fail-closed nodeproto.ScheduledScript capability check without widening Host.
+func (c *Component) SetScriptNodeCapable(fn func(machine string) bool) {
+	c.scriptNodeCapable = fn
+}
+
+// SetScriptManagerID sets the stable manager identity bound into scheduled script approval digests.
+func (c *Component) SetScriptManagerID(id string) {
+	c.scriptManagerID = id
+}
+
+// RegisterScriptConsumer binds a trusted internal artifact consumer for json_v1 scheduled scripts.
+func (c *Component) RegisterScriptConsumer(name string, fn func(ctx context.Context, owner, taskID, runID string, payload json.RawMessage) (string, error)) {
+	c.scriptConsumersMu.Lock()
+	defer c.scriptConsumersMu.Unlock()
+	if c.scriptConsumers == nil {
+		c.scriptConsumers = map[string]func(ctx context.Context, owner, taskID, runID string, payload json.RawMessage) (string, error){}
+	}
+	if fn == nil {
+		delete(c.scriptConsumers, name)
+		return
+	}
+	c.scriptConsumers[name] = fn
 }
 
 // New is the schedule component on h, its books empty as the Service's were.

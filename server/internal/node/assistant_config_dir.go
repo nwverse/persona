@@ -68,6 +68,10 @@ func (n *Node) assistantProfileSelection(ctx context.Context, id, launcher, aske
 	held := false // a live process has the conversation: runs it on this launcher, or works in it (signedInResume)
 	if resume {
 		st, _ := n.state.get(id)
+		// The conversation's launcher may be what names its directory: a failure to read it is one, not "none".
+		if err := n.readyLocalLauncher(ctx, st.Launcher); err != nil {
+			return "", err
+		}
 		selected = st.ConfigDir
 		n.mu.Lock()
 		p := n.processes.Session(id)
@@ -177,7 +181,7 @@ func (n *Node) assistantProfileSelection(ctx context.Context, id, launcher, aske
 		// rely on OAuth sign-in state in the profile directory. Reusing the transcript's configDir then lets
 		// `claude --resume` continue the full conversation across same-protocol managed channels with zero compaction
 		// or handoff while `personad launch` injects only the target channel's base URL and key in memory.
-		if _, managed := n.managedCatalog(owner); managed && owner != launcher &&
+		if l, managed := n.managedCatalog(owner); managed && !l.Local && owner != launcher &&
 			n.privateProfile(profile) && sameScopePath(profile, filepath.Join(n.assistantProfilesRoot(), owner)) {
 			if !n.canResumeAcrossManagedClaudeProfile(owner, launcher, profile) {
 				return "", refusal("assistant_launcher_profile_switch", i18n.T(i18n.From(ctx), "rpc-errors.assistant_launcher_profile_switch"), nil)
@@ -345,7 +349,7 @@ func (n *Node) assistantAuthProfile(ctx context.Context, launcher, conversation,
 			sel, err := newProfile()
 			return sel, false, err
 		}
-		if _, managed := n.managedLauncher(launcher); !managed && n.isOtherShellLauncherProfile(ctx, conversation, launcher, selected, nil) {
+		if !n.gatewayManaged(launcher) && n.isOtherShellLauncherProfile(ctx, conversation, launcher, selected, nil) {
 			sel, err := newProfile()
 			return sel, false, err
 		}
@@ -412,6 +416,9 @@ func (n *Node) assistantLauncherProfile(ctx context.Context, launcher string) (s
 		return "", nil // the adapter owns startup; no local shell launcher runs
 	}
 	var env map[string]string
+	if err := n.readyLocalLauncher(ctx, launcher); err != nil {
+		return "", err
+	}
 	if l, managed := n.managedLauncher(launcher); managed {
 		env = providerEnv(l, "", "", true)
 	} else {
@@ -549,7 +556,7 @@ func (n *Node) canResumeAcrossManagedClaudeProfile(owner, launcher, profile stri
 // isManagedAPIKeyClaude reports whether l is a managed Claude Messages gateway launcher whose credentials come
 // exclusively from providerEnv (ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN) without pinning a custom config/OAuth dir.
 func isManagedAPIKeyClaude(l proto.ManagedLauncher) bool {
-	if l.AgentType() != "claude" || !l.MessagesBase() {
+	if l.Local || l.AgentType() != "claude" || !l.MessagesBase() {
 		return false
 	}
 	env := providerEnv(l, "", "", true)

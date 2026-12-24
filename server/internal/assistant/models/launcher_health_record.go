@@ -640,14 +640,20 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 		b.wakeForRecovery()
 	}
 	b.Mu.Unlock()
-	if r.Ok && out.State == HealthOK {
+	if r.Ok {
 		successAt := at
 		if !r.At.IsZero() {
 			successAt = r.At.UTC()
 		}
-		c.purposeHealth.RecordObservedProviderSuccess(LauncherProvider(launcher), r.Model, successAt, c.hostLogf())
+		if out.State == HealthOK {
+			c.purposeHealth.RecordObservedProviderSuccess(LauncherProvider(launcher), r.Model, successAt, c.hostLogf())
+		}
 		if r.Model != "" {
-			c.ClearModelCapacityCooldown(ctx, machine, launcher, cmp.Or(r.Scope, out.QuotaScope), r.Model, successAt)
+			clearScope := cmp.Or(r.Scope, out.QuotaScope)
+			if target.multiProto && target.protocol != "" {
+				clearScope = r.Scope
+			}
+			c.ClearModelCapacityCooldown(ctx, machine, launcher, clearScope, r.Model, successAt)
 		}
 	}
 	if healthChangeDue(before, old, out) {
@@ -825,7 +831,8 @@ func (c *Component) RecordTestPassed(ctx context.Context, machine, launcher stri
 // of it now.
 func launcherSetupChanged(old, saved StoredLauncher) bool {
 	return old.KeySealed != saved.KeySealed || old.BaseURL != saved.BaseURL || old.Auth != saved.Auth || old.Model != saved.Model ||
-		old.HeadersSealed != saved.HeadersSealed || old.EnvSealed != saved.EnvSealed || old.ViaMachine != saved.ViaMachine
+		old.HeadersSealed != saved.HeadersSealed || old.EnvSealed != saved.EnvSealed || old.ViaMachine != saved.ViaMachine ||
+		old.Program != saved.Program
 }
 
 // forgetLauncherFailures drops launcher's failure records on every machine after its setup changed (#1838): it counts

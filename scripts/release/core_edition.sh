@@ -37,6 +37,7 @@ build)
   for t in "$@"; do
     programs="personad persona-link persona-node persona-hub persona-manager" ext=""
     if [ "${t%/*}" = windows ]; then programs="personad persona-link persona-node" ext=.exe; fi
+    if [ "${t%/*}" = linux ]; then programs="$programs persona-sandbox-init"; fi
     for p in $programs; do
       (cd server && GOOS=${t%/*} GOARCH=${t#*/} CGO_ENABLED=0 go build -tags "$tags" -trimpath -ldflags "${LDFLAGS:?}" \
         -o "$out/bin/$p-${t%/*}-${t#*/}$ext" "./cmd/$p")
@@ -71,7 +72,7 @@ pack)
   if [ -n "$full" ]; then
     [ "$("$full/personad-$plat" version -v)" = "$("$host" version -v)" ] \
       || { echo "the core edition is not the same build as the full release in $full" >&2; exit 1; }
-    for f in "$full"/personad-* "$full"/persona-link-* "$full"/persona-node-* "$full"/persona-hub-* "$full"/persona-manager-*; do
+    for f in "$full"/personad-* "$full"/persona-link-* "$full"/persona-node-* "$full"/persona-hub-* "$full"/persona-manager-* "$full"/persona-sandbox-init-*; do
       case "$f" in *.gz) continue ;; esac
       [ -f "$f" ] || continue
       if built_with_core "$f"; then echo "$f of the full release was built with $CORE_TAG" >&2; exit 1; fi

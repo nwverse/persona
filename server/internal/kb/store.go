@@ -289,9 +289,10 @@ type Store struct {
 	prompt                  atomic.Pointer[promptSnapshot]
 	readOnly                bool
 	Dir                     string
-	projectList, peopleList entryIndex    // immutable rows, published under metaMu
-	meta                    metaCache     // decoded chats' and projects' meta.json (meta_cache.go)
-	itemMeta                itemMetaCache // item JSON metadata without Content (items_meta_cache.go)
+	projectList, peopleList entryIndex       // immutable rows, published under metaMu
+	entryBudget             entryIndexBudget // shared byte ceiling for both indexes
+	meta                    metaCache        // decoded chats' and projects' meta.json (meta_cache.go)
+	itemMeta                itemMetaCache    // item JSON metadata without Content (items_meta_cache.go)
 	// itemAliases is the lazily loaded canonical-name lookup used by link-stub ingestion.
 	itemAliases itemAliasIndex
 	mu          sync.Mutex
@@ -409,10 +410,7 @@ func NewStore(dir string) (*Store, error) {
 		}
 	}
 	s := &Store{Dir: dir}
-	s.meta.configureFromEnv()
-	s.itemMeta.configureFromEnv()
-	s.projectList.configureFromEnv()
-	s.peopleList.configureFromEnv()
+	s.configureCacheLimits()
 	if err := s.recoverRecordings(); err != nil {
 		return nil, err
 	}
@@ -421,6 +419,21 @@ func NewStore(dir string) (*Store, error) {
 	}
 	_ = writeIfMissing(filepath.Join(dir, "README.md"), prompts.RenderKBReadme)
 	return s, nil
+}
+
+// configureCacheLimits applies the environment overrides shared by writable and read-only stores. Calling it more
+// than once before use is harmless; indexes keep pointing at the same shared budget.
+func (s *Store) configureCacheLimits() {
+	s.meta.configureFromEnv()
+	s.itemMeta.configureFromEnv()
+	s.entryBudget.maxBytes.Store(itemMetaEnvLimit(entryIndexEnvBytes, defaultEntryIndexCacheBytes))
+	s.projectList.budget = &s.entryBudget
+	s.peopleList.budget = &s.entryBudget
+	s.chatFactsIdx.configureFromEnv()
+	s.itemAliases.configureFromEnv()
+	s.topicMarks.configureFromEnv()
+	s.distillHashes.configureFromEnv()
+	s.distillLogCounts.configureFromEnv()
 }
 
 // SafeID turns a source id into a directory name.

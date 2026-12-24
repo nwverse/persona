@@ -26,6 +26,7 @@ import { getFeedState } from "../../../lib/feed";
 import { isBackgroundSupervisor } from "../../../lib/background-supervisor";
 import { conversationTitle } from "../../../lib/conversations";
 import { hasFinePointer } from "../../../lib/viewport";
+import { countUse } from "../../../lib/ui-placement-activation";
 import { prefetchSessionItems } from "../../../lib/early-reads";
 import { draftLine, rowLine } from "../../../lib/row-line";
 import { usageLimitLabel } from "../../../lib/usage-limit";
@@ -229,7 +230,7 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
 
 /** A subgroup title with a tally for folded rows and optional scope help when expanded. */
 const SUB_HEADING_TYPE = "text-[11px] font-semibold text-ink-3";
-export function SubHeading({ label, folded, onToggle, help, tally }: { label: string; folded?: boolean; onToggle?: () => void; help?: string; tally?: ReactNode }) {
+export function SubHeading({ label, folded, onToggle, help, tally, action, trailing }: { label: string; folded?: boolean; onToggle?: () => void; help?: string; tally?: ReactNode; action?: ReactNode; trailing?: ReactNode }) {
   return (
     <div data-conv-heading="" className="flex items-center gap-1 px-2 py-0.5">
       <div role="heading" aria-level={3} className={cx("min-w-0 flex-1", !onToggle && "truncate", SUB_HEADING_TYPE)}>
@@ -242,6 +243,7 @@ export function SubHeading({ label, folded, onToggle, help, tally }: { label: st
       </div>
       {tally}
       {!folded && help && <InfoTip name={label} text={help} className="justify-end [@media(pointer:coarse)]:size-11 [@media(pointer:coarse)]:justify-center" />}
+      {trailing ?? action}
     </div>
   );
 }
@@ -278,10 +280,17 @@ function stripeOf(st: string, phase: string, working: boolean): Stripe {
 }
 
 export const NavRow = memo(function NavRow(props: NavRowProps) {
-  const { k, reg, hover, active, to, go, title, onMenu, menuLabel, placementId } = props;
+  const { k, reg, hover, active, to, go: rawGo, title, onMenu, menuLabel, placementId } = props;
   const inFill = useContext(InGroupFill);
   // one ref for the row's life, so a re-render does not let go of it and register it again (useGlide's reg)
   const ref = useMemo(() => reg(k), [reg, k]);
+  const go: GoFn = (target, open) => {
+    const h = rawGo(target, open);
+    return (e) => {
+      if (placementId === "core/navigation.sidebar-history" || placementId === "core/navigation.sidebar-terminal") countUse(placementId);
+      h(e);
+    };
+  };
   const link = (
     <a
       ref={ref}
@@ -541,6 +550,8 @@ type SessionRowProps = { spawned?: boolean; menuLabel?: string; /** The mark at 
   alignDirectionEnd?: boolean;
   /** Allow dragging this eligible Lark-originated conversation from Persona chats into Agents (#37843). */
   moveToAgents?: boolean;
+  /** Running now (#16898): draw the herdr tab name on its own line above the Agent session name. */
+  stackPrefix?: boolean;
   /** What waits on you here when the list counts it itself, in place of the row's own cards: the main chat's count also
    *  takes in what is asked of you outside it, as on its sidebar row (PersonaRow `badge`). */
   waiting?: number };
@@ -589,7 +600,7 @@ function RowTitleEditor({ session, title, onDone }: { session: Session; title: s
   );
 }
 
-export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, hover, active, to: rawTo, go, tab, tabFallback, label, prefix, prefixClass, arrangeId, groupRowId, hint, hintFull, host, showState = true, showTodoTag, onMenu, menuLabel = t("sidebar.agent_actions"), endRoom, icon = "chat", workingMark = false, subtask, keepTrailing = false, hideTitleDetail, leading, directionId, subline, onRowClick, hasPopover = false, popoverOpen = false, hintAction, pinned = false, isDirection = false, noNativeDrag = false, background, taskChats, alignDirectionEnd = false, moveToAgents = false, waiting }: SessionRowProps) {
+export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, hover, active, to: rawTo, go, tab, tabFallback, label, prefix, prefixClass, arrangeId, groupRowId, hint, hintFull, host, showState = true, showTodoTag, onMenu, menuLabel = t("sidebar.agent_actions"), endRoom, icon = "chat", workingMark = false, subtask, keepTrailing = false, hideTitleDetail, leading, directionId, subline, onRowClick, hasPopover = false, popoverOpen = false, hintAction, pinned = false, isDirection = false, noNativeDrag = false, background, taskChats, alignDirectionEnd = false, moveToAgents = false, stackPrefix = false, waiting }: SessionRowProps) {
   // a parent of child sessions in its folded state (#5120): one of them waiting makes it need you, one working makes it
   // work; the rows of the paged list come as the hub sends them, the other lists' folded already (lib/folded-rows.ts)
   // its side sessions' part from their rows when an open chat holds them (#7944): a side seen here shows at once
@@ -675,7 +686,7 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   // (the Agents page, wide) keep it at the end.
   const hoverCard = useContext(InSidebarRoot);
   const tabIdentity = associatedTab && !hoverCard ? t("sidebar.tab_named", { label: associatedTab }) : "";
-  const tail = [hintFull ? hint : "", tabIdentity || structuralTabHint].filter(Boolean).join(" · ");
+  const tail = [hintFull ? hint : "", stackPrefix ? "" : tabIdentity || structuralTabHint].filter(Boolean).join(" · ");
   // Settings › Appearance › show details on agent rows (#2430): a second line under an agent's title — folder · model · context · age
   const details = useAgentDetails();
   const withDetail = details && showState && !s.assistant;
@@ -824,8 +835,9 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
   const inlineTitleClass = hasInlineTitleMark ? "min-w-0 @max-[264px]:flex-1" : "flex-1";
   // a tab's name or a pane's code (#2, perf) after the title, not before it: the title is what a row is read by. A long
   // title no longer squeezes the name away (the owner, 2026-12-02): the name keeps its width up to 40% of the line,
-  // truncated past that, and the title gives way
-  const after = prefix ? <span className={cx(prefixClass, "shrink-0")} style={{ maxWidth: "40%" }}>{prefix}</span> : null;
+  // truncated past that, and the title gives way. In stacked mode (#16898), the tab name sits on its own line above.
+  const stackedTab = stackPrefix && prefix ? <span data-herdr-tab-line title={prefix} className={prefixClass}>{prefix}</span> : null;
+  const after = !stackPrefix && prefix ? <span className={cx(prefixClass, "shrink-0")} style={{ maxWidth: "40%" }}>{prefix}</span> : null;
   // the title, or while it is renamed in place (#36309) the field in its place
   const named = (className: string) => editing
     ? <RowTitleEditor session={row} title={displayTitle} onDone={() => setEditing(false)} />
@@ -1078,6 +1090,7 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
       {holdSides && <HoldSides mid={row.machine_id} sid={row.session_id} />}
       {ultra || detail.length > 0 || stall || undelivered || style !== "list" || (thin && subline) || !thin && (workflow || line || sideLine || childLine || plan) ? (
         <span className={cx("flex flex-col", inlineTitleClass, titleMin, titleFirst)}>
+          {stackedTab}
           {ultra ? (
             <span className="flex min-w-0 items-center gap-1">
               {named(cx("min-w-0 truncate text-[13px]", active ? "font-medium text-ink" : "text-ink-2", st === "unread" && !active && !usageLimitLabel(s) && "font-medium text-ink"))}
@@ -1168,6 +1181,11 @@ export const SessionRow = memo(function SessionRow({ s: row, spawned, k, reg, ho
         <span className={cx("flex items-baseline gap-1.5", inlineTitleClass, titleMin, titleFirst)}>
           {named(cx("min-w-0 truncate text-meta", active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", ((st === "unread" && !usageLimitLabel(s)) || st === "needs_you") && !active && "font-medium text-ink"))}
           {after}
+        </span>
+      ) : stackedTab ? (
+        <span className={cx("flex flex-col", inlineTitleClass, titleMin, titleFirst)}>
+          {stackedTab}
+          {named(cx("min-w-0 truncate text-meta", active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", ((st === "unread" && !usageLimitLabel(s)) || st === "needs_you") && !active && "font-medium text-ink"))}
         </span>
       ) : (
         named(cx(inlineTitleClass, "truncate text-meta", titleMin, titleFirst, active ? "font-medium text-ink" : st === "offline" ? "text-ink-3" : "text-ink", ((st === "unread" && !usageLimitLabel(s)) || st === "needs_you") && !active && "font-medium text-ink"))

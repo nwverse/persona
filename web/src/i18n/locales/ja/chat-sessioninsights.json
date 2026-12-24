@@ -104,7 +104,7 @@
   "inspector_scope_builtin": "内蔵",
   "inspector_scope_runtime": "ランタイム",
   "inspector_view_order": "送信順",
-  "inspector_order_count": "{count} 件",
+  "inspector_order_count_other": "{count} 件",
   "inspector_inj_handoff": "セグメント引き継ぎ",
   "inspector_inj_snapshot": "ライブスナップショット",
   "inspector_inj_channel": "チャネル経由のリクエスト",

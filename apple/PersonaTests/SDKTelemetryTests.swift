@@ -157,6 +157,78 @@ struct SDKTelemetryTests {
 
     // MARK: Requests, files and the network (#36371)
 
+    /// A file the system reads or writes (the keyboard's haptic patterns, text services' settings), or a document the user
+    /// picked in Files (in iCloud Drive, or in another app's folder, read where it is), is not sent; the app's own files,
+    /// in its container, its App Group's or its bundle, are, however the system names them (`/private` or not) and after
+    /// an update has moved the bundle to a new UUID. Another app's container and bundle, the system's own App Groups and
+    /// another kind of container are not the app's. A file span with no path, and every other span, stay.
+    @Test func onlyTheAppsOwnFileSpansLeave() throws {
+        let app = "11111111-1111-1111-1111-111111111111", moved = "22222222-2222-2222-2222-222222222222"
+        let group = "33333333-3333-3333-3333-333333333333", other = "44444444-4444-4444-4444-444444444444"
+        let own = SDKEnvelope.OwnFiles(roots: ["/private/var/mobile/Containers/Data/Application/\(app)",
+                                               "/private/var/mobile/Containers/Shared/AppGroup/\(group)"],
+                                       anyUUID: ["/private/var/containers/Bundle/Application/\(app)/Persona.app"])
+        func file(_ op: String, _ path: String?) -> [String: Any] {
+            var s: [String: Any] = ["op": op, "description": (path as NSString?)?.lastPathComponent ?? ""]
+            if let path { s["data"] = ["file.path": path, "file.size": 0] }
+            return s
+        }
+        let spans: [[String: Any]] = [
+            file("file.read", "/System/Library/Haptics/Library/hapticpatternlibrary.plist"),
+            file("file.read", "/var/mobile/Containers/Data/Application/\(app)/Library/Caches/state/todos.json"),
+            file("file.write", "/private/var/mobile/Containers/Data/Application/\(app)/Documents/drafts.json"),
+            file("file.read", "/private/var/mobile/Containers/Shared/AppGroup/\(group)/Pet/face-idle.png"),
+            file("file.read", "/var/containers/Bundle/Application/\(app)/Persona.app/Info.plist"),
+            file("file.read", "/private/var/containers/Bundle/Application/\(moved)/Persona.app/Assets.car"),
+            file("file.read", "/private/var/Managed Preferences/mobile/com.apple.SystemConfiguration.plist"),
+            file("file.read", "/private/var/mobile/Containers/Shared/AppGroup/\(other)/Library/Preferences/settings.plist"),
+            file("file.read", "/private/var/containers/Bundle/Application/\(other)/Other.app/Info.plist"),
+            file("file.read", "/private/var/mobile/Containers/Data/PluginKitPlugin/\(app)/Library/state.plist"),
+            file("file.read", "/private/var/mobile/Containers/Data/Application/\(other)/Documents/report.pdf"),
+            file("file.read", "/private/var/containers/Bundle/Application/zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz/Persona.app/Info.plist"),
+            file("file.read", "/private/var/mobile/Library/Mobile Documents/com~apple~CloudDocs/Trip.pdf"),
+            file("file.read", nil),
+            ["op": "http.client", "description": "GET https://hub.example.com/api/v1/tasks"],
+            ["op": "db.sql.query", "description": "SELECT 1"],
+        ]
+        let transaction: [String: Any] = ["type": "transaction", "transaction": "UITextSelectionInteraction", "spans": spans]
+        let data = envelope(["event_id": "e"], [(["type": "transaction"], json(transaction), true)])
+        let scrubbed = try #require(SDKEnvelope.scrubbed(data, bundleID: bundleID, ownFiles: own))
+        let left = try #require(try read(scrubbed).items.first?.1["spans"] as? [[String: Any]])
+        #expect(left.map { $0["op"] as? String } == ["file.read", "file.write", "file.read", "file.read", "file.read", "file.read",
+                                                     "http.client", "db.sql.query"])
+        #expect(left.prefix(6).map { $0["description"] as? String } == ["*.json", "*.json", "*.png", "*.plist", "*.car", "file.read"],
+                "the app's container (with or without /private), its App Group, its bundle, also after an update, a file with no path")
+        #expect(left.count == spans.count - 8, """
+            the system's haptic patterns, settings and App Groups, another app's bundle and container (a document picked \
+            from its folder), another kind of container, a bundle not named by a UUID and a document in iCloud Drive are not sent
+            """)
+    }
+
+    /// The roots the app works out for itself, in the app: its container and its bundle are its own, the bundle after an
+    /// update too, and so is the App Group folder it writes the home-screen widgets' snapshot in (when the build is signed
+    /// with the group); another app's container and a system framework's file are not.
+    @Test func theAppsOwnRootsAreWhereItKeepsItsFiles() throws {
+        let own = SDKEnvelope.OwnFiles.app
+        func keeps(_ path: String) -> Bool { own.keeps(["op": "file.read", "data": ["file.path": path]]) }
+        func moved(_ path: String) throws -> String {
+            var parts = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            let at = try #require(parts.lastIndex { UUID(uuidString: $0) != nil }, "\(path) is in a container named by a UUID")
+            parts[at] = UUID().uuidString
+            return parts.joined(separator: "/")
+        }
+        #expect(keeps(NSHomeDirectory() + "/Library/Caches/io.sentry/envelopes/1.envelope"))
+        #expect(keeps(Bundle.main.bundlePath + "/Info.plist"))
+        let other = try moved(NSHomeDirectory()), bundle = try moved(Bundle.main.bundlePath)
+        #expect(!keeps(other + "/Documents/report.pdf"), "another app's container, where a picked document may be read")
+        #expect(keeps(bundle + "/Info.plist"), "the bundle after an update")
+        if let widgets = HomeSnapshotStore.shared.root {
+            #expect(keeps(widgets.appending(path: HomeSnapshotStore.fileName).path), "the App Group the widgets' snapshot is written in")
+        }
+        let system = Bundle(for: JSONSerialization.self).bundlePath
+        #expect(!system.hasPrefix(Bundle.main.bundlePath) && !keeps(system + "/Info.plist"))
+    }
+
     @Test func aRequestLeavesAsItsMethodRouteStatusAndSizesOnly() throws {
         let transaction: [String: Any] = [
             "type": "transaction", "transaction": "ChatView", "contexts": ["trace": ["op": "ui.load"]],
@@ -180,7 +252,8 @@ struct SDKTelemetryTests {
             ],
         ]
         let data = envelope(["event_id": "e"], [(["type": "transaction"], json(transaction), true)])
-        let scrubbed = try #require(SDKEnvelope.scrubbed(data, bundleID: bundleID))
+        // the picture is the app's own file (its container, here `/private/var/mobile/x`)
+        let scrubbed = try #require(SDKEnvelope.scrubbed(data, bundleID: bundleID, ownFiles: .init(roots: ["/private/var/mobile/x"])))
         let t = try #require(try read(scrubbed).items.first?.1)
         let spans = try #require(t["spans"] as? [[String: Any]])
         #expect(spans[0]["description"] as? String == "POST /api/v1/sessions/:id/:id/messages")

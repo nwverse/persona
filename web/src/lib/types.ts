@@ -627,6 +627,8 @@ export interface Session {
   opened_by?: string;
   /** Eligible Lark-originated assistant conversation moved from Persona chats into the Agents sidebar section (#37843). */
   listed_in_agents?: boolean;
+  /** Conversation-dispatched Agent hidden from the Agents list while remaining under its owning conversation and task (#40686). */
+  hidden_in_agents?: boolean;
   /** The channels messages came into it from, newest first (docs/extensions/channels.md "Source markers"). */
   channels?: string[];
   todo?: { id: string; title: string };
@@ -991,6 +993,7 @@ export interface Item {
    *  as the switch named it (proto.Item.ModelSwitch, #26534). Drawn as a marker on the next reply, never as a message;
    *  absent from older hubs, which reported a switch as a user message "/model <id>". */
   model_switch?: string;
+  turn_model?: string;
   /** The language an assistant reply is written in, "zh", "ja" or "en" (proto.Item.TextLang, #21695): set by the hub,
    *  absent when it can't tell and from older hubs. A reply already in the interface language gets no Translate button
    *  (lib/reply-translation.ts offersTranslation). */

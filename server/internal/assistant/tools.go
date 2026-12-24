@@ -1543,10 +1543,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			params["effort"] = ""
 		}
 		intent.Readonly = resolved.Capability == "readonly"
-		intent.Host = strings.TrimSpace(a.Host)
-		if companion {
-			intent.Host = proto.HostAgy
-		}
+		intent.Host = models.TaskEntryHost(am, params, false)
 		params["prompt"] = params["prompt"].(string) + "\n\n" + s.taskHandoff(sctx, am.ID, fit, &intent)
 		if note != "" {
 			note = " Note: " + note + "."
@@ -1980,11 +1977,11 @@ func noSendAnswer(message string) bool {
 // Keep the original error for diagnostics without turning it into permission to send again.
 type completedNodeWriteError struct{ error }
 
-func (e *completedNodeWriteError) Unwrap() error { return e.error }
+func (e *completedNodeWriteError) Unwrap() error             { return e.error }
+func (*completedNodeWriteError) SessionWriteCompleted() bool { return true }
 
 func tracksNodeWrite(method string) bool {
-	return method == DeviceSessionSend || method == DeviceSessionStart || method == devicewire.MethodCloseTaskTerminal ||
-		method == "session.a2a.send" || method == "session.a2a.wake"
+	return assistantwire.TracksSessionWrite(method) || a2aDeliveryMethod(method)
 }
 
 func beforeNodeWrite(method string, err error) error {
@@ -2130,7 +2127,11 @@ func (s *Service) reserveDecision(ctx context.Context, id, todo string, i *decis
 	}
 	err = i.History(len(v.Reviews), v.State == reviewNeedsUser, time.Now(), func(j int) decisionbrief.Round {
 		r := v.Reviews[j]
-		return decisionbrief.ReviewRound(r.DecisionKey, r.At, r.OwnerResponseAt, r.RecheckAt, r.RestateAt,
+		recheck := r.RecheckAt
+		if a, ok := s.askCopy(todo); ok && j == len(v.Reviews)-1 && decisionOpen(&a, t) {
+			recheck = maxTime(recheck, a.RaisedAt) // back from its supervisor: asking the same again confirms it
+		}
+		return decisionbrief.ReviewRound(r.DecisionKey, r.At, r.OwnerResponseAt, recheck, r.RestateAt,
 			r.OwnerResponse, r.Verdict == reviewNeedsUser, r.WithdrewNeedsUser)
 	})
 	if err != nil {

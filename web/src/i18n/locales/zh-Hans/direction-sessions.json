@@ -29,6 +29,7 @@
   "show_all": "展开全部 {count} 条",
   "show_first": "只看前 {count} 条",
   "assign_title": "方向归属",
+  "assign_unified_hint": "所有对话均已自带任务跟进、项目关联与专属说明能力。只需置顶即可常驻顶部并受防误删保护，取消置顶后可删除。",
   "assign_role_group": "对话方向归属方式",
   "assign_standalone": "独立对话",
   "assign_standalone_desc": "保持普通独立对话，不作为方向，也不归入任何方向。",
@@ -59,5 +60,18 @@
   "handoff_busy": "当前对话仍在处理中，请等它完成后再新建方向对话。",
   "handoff_not_found": "这个对话已不再是活跃方向。",
   "handoff_failed": "未能新建方向对话：{error}",
-  "handoff_refresh_failed": "新方向对话已创建，但刷新状态时遇到问题：{error}"
+  "handoff_refresh_failed": "新方向对话已创建，但刷新状态时遇到问题：{error}",
+  "create_title": "新建方向",
+  "create_name_label": "方向名称",
+  "create_name_placeholder": "例如：上线准备、旅行计划",
+  "create_name_required": "请先填写方向名称。",
+  "create_prompt_label": "初始说明（可选）",
+  "create_prompt_placeholder": "写下目标或第一步安排，创建后会自动发送",
+  "create_prompt_hint": "留空时会直接创建空白方向对话，不会消耗首轮回复。",
+  "create_submit": "创建方向",
+  "create_done": "已创建方向「{name}」",
+  "create_start_failed": "未能创建对话：{error}",
+  "create_make_failed": "对话已创建，但设为方向失败：{error}",
+  "create_open_chat": "先打开这个对话",
+  "create_limit_reached": "活跃方向已达上限（{used}/{limit}），请先在下方结束不需要的方向，再创建新方向。"
 }

@@ -231,6 +231,59 @@ describe("the pill's states", () => {
     expect(html.match(/<svg/g)).toBeNull(); // no chevron (Claude's mark is an image)
   });
 
+  it("model variant omits redundant engine/launcher prefix while preserving full tooltip and short model + effort", () => {
+    const claudeHtml = markup(
+      <ModelPill
+        variant="model"
+        current={{ engine: "claude", provider: "claude", launcherName: "Claude Code", model: "Claude Opus 4.6 (1M context)", effort: "high" }}
+        onOpen={() => {}}
+      />,
+    );
+    expect(claudeHtml).not.toContain("data-pill-target");
+    expect(claudeHtml.replace(/<[^>]+>/g, "|").split("|").filter(Boolean)).toEqual(["Opus 4.6 1M", "High"]);
+    expect(claudeHtml).toContain('data-agent-mark="claude"');
+    expect(claudeHtml).toContain('data-pill-effort');
+    expect(claudeHtml).toContain('title="Claude Code · Claude Opus 4.6 (1M context) · High"');
+
+    const codexHtml = markup(
+      <ModelPill
+        variant="model"
+        current={{ engine: "codex", provider: "codex", launcherName: "Codex", model: "GPT-5.4 (recommended)", effort: "medium" }}
+        onOpen={() => {}}
+      />,
+    );
+    expect(codexHtml).not.toContain("data-pill-target");
+    expect(codexHtml).toContain('data-agent-mark="codex"');
+    expect(codexHtml).toContain(">GPT-5.4<");
+    expect(codexHtml).toContain('title="Codex · GPT-5.4 (recommended) · Medium"');
+
+    const geminiHtml = markup(
+      <ModelPill
+        variant="model"
+        current={{ engine: "gemini", provider: "gemini", launcherName: "Gemini CLI", model: "Gemini 2.5 Pro", effort: "high" }}
+        onOpen={() => {}}
+      />,
+    );
+    expect(geminiHtml).not.toContain("data-pill-target");
+    expect(geminiHtml).toContain(">Gemini 2.5 Pro<");
+    expect(geminiHtml).toContain('title="Gemini CLI · Gemini 2.5 Pro · High"');
+  });
+
+  it("progressively hides launcher prefix under 600px and compresses name + effort under 420px even with launcher and effortControl", () => {
+    const html = markup(
+      <ModelPill
+        variant="full"
+        current={{ engine: "claude", provider: "claude", launcherName: "Claude Code", model: "Opus 4.6 (1M context)", effort: "high" }}
+        effortControl={{}}
+        onOpen={() => {}}
+      />,
+    );
+    expect(classOf(html, "data-pill-target")).toContain("@max-[600px]/composer:hidden");
+    expect(classOf(html, "data-effort-picker")).toContain("@max-[420px]/composer:hidden");
+    expect(html).toContain("@max-[420px]/composer:w-auto");
+    expect(html).toContain("min-w-0");
+  });
+
 });
 
 // ── an Agent's pill and its panel ──

@@ -10,7 +10,6 @@ import {
   formatHighlightGroupTitle,
   formatHighlightReason,
   HighlightsUnsupportedError,
-  itemKey,
   lockHighlightGroupsOrder,
   resolveHighlightSession,
   visibleHighlightSessions,
@@ -18,6 +17,7 @@ import {
   type HighlightsGroup,
   type HighlightsItem,
 } from "../../lib/agent-highlights";
+import { sessionRowKey } from "../../lib/child-sessions";
 import { baseName } from "../../lib/format";
 import { machineWithHub } from "../../lib/mesh";
 import { useChosenManager, useKnownDefault } from "../../lib/manager-choice";
@@ -89,7 +89,7 @@ function HighlightsSection({
   onRowMenu: RowMenuFn;
 }) {
   const { SessionRow } = useSidebarRows();
-  const holds = group.items.some((it) => `s:${it.machine_id}/${it.session_id}` === activeKey);
+  const holds = group.items.some((it) => sessionRowKey(it.machine_id, it.session_id) === activeKey);
   const [folded, toggleFolded] = useFolded(`highlights:${group.id}`, group.default_folded, { follow: true, holds });
 
   const isNeedsYou = group.kind === "needs_you";
@@ -122,7 +122,7 @@ function HighlightsSection({
     const subline = formatHighlightReason(it, nowMs);
     return (
       <SessionRow
-        key={itemKey(it)}
+        key={k}
         s={s}
         k={k}
         reg={reg}
