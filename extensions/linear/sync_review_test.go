@@ -500,3 +500,58 @@ func TestSyncUnreadablePicksHoldUpOnlyThemselves(t *testing.T) {
 		t.Fatalf("%d issues, %v", len(w.issues), w.state().Picks)
 	}
 }
+
+func TestSyncLedgerHasEachWriteOnce(t *testing.T) {
+	rows := func(w *syncWorld) *[]string {
+		var out []string
+		w.a.sync.sent = func(_ context.Context, _ syncLink, what, _ string) { out = append(out, what) }
+		return &out
+	}
+	t.Run("the to-do cannot be read after a lost create", func(t *testing.T) {
+		w := newSyncWorld(t)
+		w.on(syncAuto, false, false)
+		got := rows(w)
+		w.todo("todo_1", "One", nil)
+		w.lose = "SyncCreate"
+		_ = w.run()
+		w.edit(func() { w.untold["todo_1"] = true })
+		for range 4 {
+			_ = w.run()
+		}
+		w.edit(func() { clear(w.untold) })
+		w.mustRun()
+		if !slices.Equal(*got, []string{"create"}) || w.count("SyncCreate") != 1 {
+			t.Fatalf("%v", *got)
+		}
+	})
+	t.Run("the hub's note keeps failing after the link was added", func(t *testing.T) {
+		w := newSyncWorld(t)
+		w.on(syncAuto, false, false)
+		got := rows(w)
+		w.todo("todo_1", "Same idea", nil)
+		w.issue("issue-1", "Same idea", "st-todo")
+		w.hubLoseAt = "/decisions"
+		for range 4 {
+			_ = w.run()
+		}
+		w.hubLoseAt = ""
+		w.mustRun()
+		if !slices.Equal(*got, []string{"link"}) || w.count("SyncAttach") != 1 || !w.link().Noted {
+			t.Fatalf("%v, %d attachments sent", *got, w.count("SyncAttach"))
+		}
+		w.quiet()
+	})
+	t.Run("nothing is recorded before it is saved", func(t *testing.T) {
+		w := newSyncWorld(t)
+		w.on(syncAuto, false, false)
+		w.todo("todo_1", "One", nil)
+		w.a.sync.sent = func(_ context.Context, l syncLink, what, _ string) {
+			if saved := w.state().Links[l.IssueID]; saved.Pending != nil || saved.Identifier == "" || what == fieldTitle && saved.Linear.Title != "Two" {
+				t.Errorf("%s recorded over %+v", what, saved)
+			}
+		}
+		w.mustRun()
+		w.set("todo_1", "title", "Two")
+		w.mustRun()
+	})
+}

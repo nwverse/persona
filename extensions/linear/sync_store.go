@@ -98,8 +98,9 @@ type syncLink struct {
 	Hints     map[string]syncDiffer `json:"hints,omitempty"`
 	Notice    string                `json:"notice,omitempty"`
 	Ended     bool                  `json:"ended,omitempty"`
-	Paired    bool                  `json:"paired,omitempty"` // both sides were there before the link
-	Noted     bool                  `json:"noted,omitempty"`  // the other side carries the link back
+	Paired    bool                  `json:"paired,omitempty"`   // both sides were there before the link
+	Attached  bool                  `json:"attached,omitempty"` // the issue was given its link to the to-do
+	Noted     bool                  `json:"noted,omitempty"`    // the other side carries the link back
 	CreatedAt time.Time             `json:"created_at"`
 }
 

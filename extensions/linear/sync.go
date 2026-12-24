@@ -489,6 +489,9 @@ func (c *syncRun) link(ctx context.Context, l syncLink) error {
 		// point: an edit made in Linear since then is a change like any other.
 		c.adopt(&l, it)
 		l.Linear = syncSide{Title: l.Persona.Title, Status: statusOpen}
+		if err := c.save(l); err != nil {
+			return err
+		}
 		c.s.record(ctx, l, "create", l.Persona.Title)
 	}
 	linear := issueSide(it)
@@ -524,6 +527,10 @@ func (c *syncRun) link(ctx context.Context, l syncLink) error {
 		if cur.get(p.Field) == p.Value {
 			base.set(p.Field, p.Value)
 			source.set(p.Field, p.Source)
+			l.Pending = nil
+			if err := c.save(l); err != nil {
+				return err
+			}
 			if p.Side == fromLinear {
 				c.s.record(ctx, l, p.Field, p.Value)
 			}
@@ -635,8 +642,11 @@ func (c *syncRun) toLinear(ctx context.Context, l *syncLink, field, value, linea
 	}
 	settled()
 	l.Linear.set(field, issueSide(got).get(field)) // as Linear keeps it
+	if err := c.save(*l); err != nil {
+		return err
+	}
 	c.s.record(ctx, *l, field, value)
-	return c.save(*l)
+	return nil
 }
 
 // toPersona writes to the owner's checklist only. done is false when the to-do turned out to
@@ -756,13 +766,15 @@ func (c *syncRun) makeIssue(ctx context.Context, l syncLink) error {
 		return err
 	}
 	c.adopt(&l, it)
-	c.s.record(ctx, l, "create", title+"\n\n"+text)
 	if err := c.save(l); err != nil {
 		return err
 	}
+	c.s.record(ctx, l, "create", title+"\n\n"+text)
 	return c.note(ctx, l)
 }
 
+// record adds a write to the ledger, after the link's new state is saved: a write is then
+// recorded once, and in the worst case, a stop between the two, not at all.
 func (s *todoSync) record(ctx context.Context, l syncLink, what, text string) {
 	if s.sent != nil {
 		s.sent(ctx, l, what, text)
@@ -860,8 +872,15 @@ func (c *syncRun) note(ctx context.Context, l syncLink) error {
 		return errSyncStopped
 	}
 	var err error
-	if l.From == fromLinear || l.Paired { // an issue made in Linear does not name the to-do yet
-		if err = c.s.client().syncAttach(ctx, l.IssueID, todoLink(l.TodoID)); err == nil {
+	if (l.From == fromLinear || l.Paired) && !l.Attached { // an issue made in Linear does not name the to-do yet
+		err = c.s.client().syncAttach(ctx, l.IssueID, todoLink(l.TodoID))
+		if err == nil || errors.Is(err, errRejected) {
+			l.Attached = true // done, or refused for good
+			if err := c.save(l); err != nil {
+				return err
+			}
+		}
+		if err == nil {
 			c.s.record(ctx, l, "link", todoLink(l.TodoID))
 		}
 	}
