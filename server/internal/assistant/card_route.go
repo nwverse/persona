@@ -58,12 +58,12 @@ func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction, un
 		return proto.Resolution{}, false, nil
 	}
 	sess, ok := s.nodeSession(s.canonical(ix.MachineID), ix.SessionID)
-	loop, write, read := dispatchcap.NativeClaims(ix)
+	loop, write, read, externalRead := dispatchcap.NativeClaims(ix)
 	bound := ok && !persona && sess.Cwd != "" && sess.Cwd == ix.Cwd
 	safe := false
 	if ix.Kind == proto.IxPermission && !persona && tool == "Bash" {
 		var ask bool // an inspection its computer did not prove goes to a person at every level, never a denial
-		if safe, ask, *unconfirmed = dispatchcap.BashInspection(ix, bound && loop, read); ask || s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, false) {
+		if safe, ask, *unconfirmed = dispatchcap.BashInspectionWithNodeProof(ix, bound && loop, read, bound && externalRead); ask || s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, false) {
 			return proto.Resolution{}, false, nil
 		}
 	}
@@ -138,20 +138,14 @@ func (s *Service) directSessionLevel(ctx context.Context, ix proto.Interaction) 
 	}
 	if st := s.custodyStore(); st != nil {
 		if row, err := st.Custody(ctx, machine, ix.SessionID); err == nil && row != nil {
-			if dispatchcap.CustodyRowPromotesReadonly(row.Origin, row.ResolvedLaunch, lvl) {
-				return capabilityadapt.Level(true, "").Level, nil
-			}
-			if dispatchcap.CustodyRowAutonomousFull(row.ResolvedLaunch, lvl) {
-				return capabilityadapt.Level(false, proto.ModeBypass).Level, nil
+			if mode, ro, ok := dispatchcap.SessionOverride(ix, sess.PermissionMode, row.Origin, row.ResolvedLaunch, nil, lvl); ok {
+				return capabilityadapt.Level(ro, mode).Level, nil
 			}
 		}
 	}
 	if link, ok := s.lookupSubagentLink(ctx, machine, ix.SessionID); ok {
-		if dispatchcap.LinkPromotesReadonly(link.Origin, link.ResolvedLaunch, lvl) {
-			return capabilityadapt.Level(true, "").Level, nil
-		}
-		if dispatchcap.LinkAutonomousFull(link.ResolvedLaunch, lvl) {
-			return capabilityadapt.Level(false, proto.ModeBypass).Level, nil
+		if mode, ro, ok := dispatchcap.SessionOverride(ix, sess.PermissionMode, link.Origin, nil, link.ResolvedLaunch, lvl); ok {
+			return capabilityadapt.Level(ro, mode).Level, nil
 		}
 	}
 	return capabilityadapt.Level(false, sess.PermissionMode).Level, nil

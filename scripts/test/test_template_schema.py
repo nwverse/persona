@@ -24,7 +24,9 @@ BASE = {"persona_template": 1, "id": "mine", "name": "Mine"}
 
 VALID = {
     "default": {**BASE, "id": "default", "name": "Default", "description": "As it comes",
-                "browser": {"phone_nav": "switch", "sidebar_icons": "monochrome", "modules_off": []},
+                "browser": {"phone_nav": "switch", "sidebar_icons": "monochrome", "main_chat": "full",
+                            "agents_view": "full", "settings_view": "full", "sidebar_view": "full",
+                            "modules_off": []},
                 "navigation": {"pages": None}},
     "tab bar": {**BASE, "id": "my-console", "name": {"en": "My console", "zh-Hans": "我的控制台"},
                 "browser": {"phone_nav": "tabs", "modules_off": ["health"]},

@@ -192,7 +192,7 @@ TOOLS = [
          "limit": {"type": "integer", "minimum": 1, "maximum": 50},
          "query": {"type": "string", "description": "Only chats whose name contains this."},
          "unread_only": {"type": "boolean", "description": "Only chats that currently have unread messages."}}}},
-    {"name": "larkx_messages", "description": "Read the latest messages of one Feishu chat, oldest first, with each message's id and topic root/parent ids (pass an id to larkx_send's reply_to to answer in that topic). For message search use larkx_search_messages or kb_search.",
+    {"name": "larkx_messages", "description": "Read the latest messages of one Feishu chat, oldest first, with each message's id, non-empty topic root/parent ids (pass an id to larkx_send's reply_to to answer in that topic), and the signed-in user's own reaction keys (my_reactions=...) when present. For aggregate reaction counts or older messages' reactions use larkx_message_emotions; for message search use larkx_search_messages or kb_search.",
      "input_schema": {"type": "object", "properties": {
          "chat": {"type": "string"},
          "limit": {"type": "integer", "minimum": 1, "maximum": 50}}, "required": ["chat"]}},
@@ -200,7 +200,7 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {
          "chat": {"type": "string"}, "before": {"type": "integer", "minimum": 1},
          "limit": {"type": "integer", "minimum": 1, "maximum": 50}}, "required": ["chat"]}},
-    {"name": "larkx_context", "description": "Read messages before and after a specific message (or position) in a Feishu chat, backfilling missing positions from Feishu on demand.",
+    {"name": "larkx_context", "description": "Read messages before and after a specific message (or position) in a Feishu chat, backfilling missing positions from Feishu on demand, with each message's id, topic linkage, and the signed-in user's own reaction keys (my_reactions=...) when present.",
      "input_schema": {"type": "object", "properties": {
          "chat": {"type": "string", "description": "The chat id."},
          "message_id": {"type": "string", "description": "Anchor message id (optional when position is given)."},
@@ -1168,6 +1168,7 @@ class Connector:
 
     def _dispatch_agent_request(self, m, me, request, trigger, route, *, trusted_scope=""):
         custom_thread = ack = ""
+        command_reply_in_thread = None
         fields = {}
         include_context = True
         if route is not None:
@@ -1181,6 +1182,7 @@ class Connector:
                     request, reset = route.request(request)
                     custom_thread = route.thread(self.store, m.get("chat"), m["id"], time.time(), reset)
                     ack = route.ack_text
+                    command_reply_in_thread = route.reply_in_thread
             except (ValueError, sqlite3.Error) as error:
                 self._log("routing %s failed: %s" % (trigger, type(error).__name__))
                 return False
@@ -1196,7 +1198,8 @@ class Connector:
             target=self._hand_over, args=(m, request),
             kwargs={"trigger": trigger, "custom_thread": custom_thread, "ack": ack,
                     "fields": fields, "include_context": include_context,
-                    "trusted_scope": trusted_scope},
+                    "trusted_scope": trusted_scope,
+                    "command_reply_in_thread": command_reply_in_thread},
             daemon=True,
         ).start()
         return True
@@ -1312,25 +1315,30 @@ class Connector:
         except (RpcError, sqlite3.Error) as error:
             self._log("telling a guest their request was refused failed: %s" % type(error).__name__)
 
-    def _send_command_ack(self, m, ack, account=None):
-        root = (m.get("root") or "").strip()
-        target = root if root not in ("", "0") and self._in_topic(m, root) else m["id"]
+    def _send_command_ack(self, m, ack, account=None, command_reply_in_thread=None):
         if not account:
             with self._lock:
                 account = self._account_id
+        target, reply_in_thread = self._reply_target(m, command_reply_in_thread)
         try:
-            self._channel_out("command-ack:" + m["id"], m["chat"], ack, target, account=account, parent=m["id"])
+            if reply_in_thread:
+                # The historical acknowledgement is a plain reply anchored to the request (or its topic root).
+                self._channel_out("command-ack:" + m["id"], m["chat"], ack, target, account=account, parent=m["id"])
+            else:
+                # Threading is off (globally or for this command): quote the request in the main chat stream.
+                self._channel_out("command-ack:" + m["id"], m["chat"], ack, target,
+                                  reply_in_thread=False, account=account)
         except (RpcError, sqlite3.Error) as error:
             self._log("custom command acknowledgement failed: %s" % type(error).__name__)
 
     def _hand_over(self, m, request, trigger=None, custom_thread="", ack="", fields=None, include_context=True,
-                   trusted_scope=""):
+                   trusted_scope="", command_reply_in_thread=None):
         trigger = trigger or self.prefix
         with self._lock:
             generation = self._account_gen
             me = self._account_id
         if ack:
-            self._send_command_ack(m, ack, account=me)
+            self._send_command_ack(m, ack, account=me, command_reply_in_thread=command_reply_in_thread)
         self._react(m["id"], REACT_ON_IT)
         message = {"id": m["id"], "text": request or (AGENT_EMPTY % trigger)}
         message.update(fields or {})
@@ -1778,10 +1786,11 @@ class Connector:
         if not signed_in or request is None:
             raise RpcError("没有可以回复的 %s 消息" % self.prefix, CANNOT_SEND)
         if request["sender"] == me:
-            command, route = self._reply_route(request, me)
+            command, route, command_route = self._reply_route(request, me)
         else:
-            command, route = self._trusted_reply_route(request, me)
-        target_root, reply_in_thread = self._reply_target(request)
+            command, route, command_route = self._trusted_reply_route(request, me)
+        command_reply_in_thread = getattr(command_route, "reply_in_thread", None)
+        target_root, reply_in_thread = self._reply_target(request, command_reply_in_thread)
         suffix = route.options.get("suffix", self.suffix).strip() if route else self.suffix
         text = raw + ("\n\n" + suffix if suffix else "")
 
@@ -1811,11 +1820,20 @@ class Connector:
             resolved = self._resolve_agent_request(request, me)
             if resolved:
                 command, _, rule = resolved
-                return command, rule if isinstance(rule, Route) else None
+                if isinstance(rule, Route):
+                    return command, rule, None
+                # A structured agent_command_threads rule carries the optional command-level override.
+                return command, None, rule
         else:
             command = self._agent_request(request, me)
             if command is not None:
-                return command, None
+                # Recover the matched structured command rule for its reply override; the command string stays the
+                # primary seam (tests and callers may substitute _agent_request), so a missing rule is non-fatal.
+                command_route = None
+                resolved = self._resolve_agent_request(request, me)
+                if resolved is not None and not isinstance(resolved[2], Route):
+                    command_route = resolved[2]
+                return command, None, command_route
         raise RpcError("没有可以回复的 %s 消息" % self.prefix, CANNOT_SEND)
 
     def _trusted_reply_route(self, request, me):
@@ -1841,14 +1859,23 @@ class Connector:
         else:
             if mentioned is not None:
                 command_text = mentioned.strip()
-        return command_text, rule if isinstance(rule, Route) else None
+        # The live dispatch may have matched an agent_command_threads entry instead of routes.json; recover its
+        # command-level reply override for the answer's placement.
+        command_route = None
+        _, matched_rule = self._trusted_route_for_prefix(trigger)
+        if matched_rule is not None and not isinstance(matched_rule, Route):
+            command_route = matched_rule
+        return command_text, rule if isinstance(rule, Route) else None, command_route
 
-    def _reply_target(self, request):
+    def _reply_target(self, request, command_reply_in_thread=None):
         existing_root = (request.get("root") or "").strip()
         if existing_root == "0":
             existing_root = ""
         in_topic = self._in_topic(request, existing_root)
-        reply_in_thread = in_topic or self.reply_in_thread
+        # A command-level boolean overrides the global switch only when explicitly configured; None keeps it.
+        global_reply_in_thread = self.reply_in_thread if command_reply_in_thread is None else command_reply_in_thread
+        # A request already inside a topic always stays in that topic, even when its command opts out of threading.
+        reply_in_thread = in_topic or global_reply_in_thread
         if in_topic:
             target_root = existing_root or request["id"]
         elif reply_in_thread and self.quoted_reply_target == REPLY_TARGET_QUOTED:
@@ -2428,7 +2455,10 @@ class Connector:
                         except Exception as e:
                             self._log("fetching latest messages failed: %s" % type(e).__name__)
                     rows = self.store.messages(chat, 0, limit)
-            return {"text": "\n".join(_message_line(m) for m in rows) or "这个会话还没有消息。"}
+            if not rows:
+                return {"text": "这个会话还没有消息。"}
+            reactions = self._owner_reactions_for_messages(rows)
+            return {"text": "\n".join(_message_line(m, reactions.get(m["id"], ())) for m in rows)}
         if name == "larkx_history":
             with self._history_lock:
                 self._need_signed_in()
@@ -2613,7 +2643,8 @@ class Connector:
             root = _topic_root(target_row)
             if pos <= 0 and root:
                 rows = self.store.topic_messages(chat, root, 0, before + after + 1)
-                return self._format_context_lines(rows, msg_id)
+                reactions = self._owner_reactions_for_messages(rows) if rows else {}
+                return self._format_context_lines(rows, msg_id, owner_reactions=reactions)
         if pos <= 0 and pos_arg is not None:
             if isinstance(pos_arg, bool):
                 raise RpcError("position 要是正整数。", "invalid_params")
@@ -2638,16 +2669,18 @@ class Connector:
                 except Exception as e:
                     self._log("fetching context window failed: %s" % type(e).__name__)
             rows = self.store.messages_range(chat, lo, hi)
-        return self._format_context_lines(rows, msg_id, anchor_pos=pos)
+        reactions = self._owner_reactions_for_messages(rows) if rows else {}
+        return self._format_context_lines(rows, msg_id, anchor_pos=pos, owner_reactions=reactions)
 
     @staticmethod
-    def _format_context_lines(rows, target_id="", anchor_pos=0):
+    def _format_context_lines(rows, target_id="", anchor_pos=0, owner_reactions=None):
         if not rows:
             return "这个位置附近没有可读消息。"
+        reactions = owner_reactions or {}
         lines = []
         for m in rows:
             mark = ">>> " if (target_id and m["id"] == target_id) or (not target_id and anchor_pos and m["position"] == anchor_pos) else "    "
-            lines.append("%s%s" % (mark, _message_line(m)))
+            lines.append("%s%s" % (mark, _message_line(m, reactions.get(m["id"], ()))))
         return "\n".join(lines)
 
     def _tool_search_messages(self, args):
@@ -3230,17 +3263,25 @@ class Connector:
         self._attach_reactions(asking, now)
         return {"things": things}
 
-    def _attach_reactions(self, asking, now):
-        """Hands the user's own reaction on a conversation's unanswered messages to the hub as evidence (owner_response):
-        the newest such message's. Only direct chats and conversations that mention the user are asked about. Reads come
-        from the store, refreshed when stale (older messages less often), in one bounded request per poll that takes the
-        longest unread first. Failed requests are classified and cooled down so a broken upstream does not get queried on
-        every inbox poll."""
-        ids = [m["id"] for _, msgs in asking for m in msgs]
-        if not ids:
-            return
+    def _read_owner_reactions(self, msgs, now, *, drop_stale=False):
+        """Read the signed-in user's own reaction keys for msgs from local SQLite, refreshing stale or missing
+        entries when signed in under the shared REACTION_LOOKUP_MOST cap, freshness intervals, and failure backoff.
+        When drop_stale is True (inbox settlement evidence), unrefreshed stale entries are omitted; when False
+        (chat reading tools), cached entries degrade gracefully on offline or upstream failures."""
+        eligible = []
+        seen = set()
+        for m in msgs:
+            mid = str(m.get("id") or "")
+            if not mid or mid in seen or m.get("type") == "SYSTEM":
+                continue
+            seen.add(mid)
+            eligible.append(m)
+        if not eligible:
+            return {}
+        ids = [str(m["id"]) for m in eligible]
         known = self.store.owner_reactions(ids)
-        sent = {m["id"]: m.get("at") or 0 for _, msgs in asking for m in msgs}
+        sent = {str(m["id"]): m.get("at") or 0 for m in eligible}
+        positions = {str(m["id"]): int(m.get("position") or 0) for m in eligible}
 
         def due(i):
             every = REACTION_OLD_REFRESH_SECONDS if now - sent[i] >= REACTION_OLD_SECONDS else REACTION_REFRESH_SECONDS
@@ -3251,7 +3292,7 @@ class Connector:
         if stale and self._signed_in and lookup:
             # The longest unread first (never read before anything), newer messages before older ones: a bounded
             # request per poll then reaches every candidate in turn instead of the same first ones each time.
-            stale.sort(key=lambda i: (known.get(i, ([], 0))[1], -sent[i]))
+            stale.sort(key=lambda i: (known.get(i, ([], 0))[1], -sent[i], -positions[i]))
             stale = stale[:REACTION_LOOKUP_MOST]
             with self._lock:
                 gen = self._account_gen
@@ -3260,8 +3301,9 @@ class Connector:
                     self._reaction_failure = None
                     failure = None
             if failure and now < failure["next_at"]:
-                for i in stale:
-                    known.pop(i, None)
+                if drop_stale:
+                    for i in stale:
+                        known.pop(i, None)
             else:
                 try:
                     read = lookup(stale) or {}
@@ -3319,11 +3361,28 @@ class Connector:
                         self._log("reading your reactions failed: status=%s category=%s suppressed=%d" % prev_summary)
                     if log_line:
                         self._log(log_line)
-                    for i in stale:
-                        known.pop(i, None)
-        else:
+                    if drop_stale:
+                        for i in stale:
+                            known.pop(i, None)
+        elif drop_stale:
             for i in stale:
                 known.pop(i, None)
+        return known
+
+    def _owner_reactions_for_messages(self, rows):
+        """Return {message_id: [reaction_keys]} for the signed-in user's own reactions on rows."""
+        known = self._read_owner_reactions(rows, time.time(), drop_stale=False)
+        return {mid: types for mid, (types, _) in known.items() if types}
+
+    def _attach_reactions(self, asking, now):
+        """Hands the user's own reaction on a conversation's unanswered messages to the hub as evidence (owner_response):
+        the newest such message's. Only direct chats and conversations that mention the user are asked about. Reads come
+        from the store, refreshed when stale (older messages less often), in one bounded request per poll that takes the
+        longest unread first. Failed requests are classified and cooled down so a broken upstream does not get queried on
+        every inbox poll."""
+        known = self._read_owner_reactions([m for _, msgs in asking for m in msgs], now, drop_stale=True)
+        if not known:
+            return
         for thing, msgs in asking:
             for m in msgs:
                 types = known.get(m["id"], ([], 0))[0]
@@ -4472,8 +4531,9 @@ def _inbox_line(m):
     return ("提及：%s\n" % "、".join(names) if names else "") + _line(m)
 
 
-def _message_line(m):
-    """One larkx_messages line: prefixes message id and non-empty topic root/parent ids for reply_to."""
+def _message_line(m, owner_reactions=()):
+    """One larkx_messages / larkx_context line: prefixes message id, non-empty topic root/parent ids for reply_to,
+    and the signed-in user's own reaction keys when present."""
     msg_id = m.get("id") or ""
     root = m.get("root") or ""
     parent = m.get("parent") or ""
@@ -4484,6 +4544,12 @@ def _message_line(m):
         meta.append("root=%s" % root)
     if parent and parent != "0" and parent != root and parent != msg_id:
         meta.append("parent=%s" % parent)
+    reactions = list(dict.fromkeys(
+        k for k in (owner_reactions or ())
+        if isinstance(k, str) and re.fullmatch(r"[a-zA-Z0-9_+-]{1,64}", k)
+    ))
+    if reactions:
+        meta.append("my_reactions=%s" % ",".join(reactions))
     line = _line(m)
     return "[%s] %s" % (" ".join(meta), line) if meta else line
 

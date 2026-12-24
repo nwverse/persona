@@ -3310,8 +3310,11 @@ struct ChatView: View {
                     // Run on under the home indicator past the footer (`floatsComposer`) without taking its inset: safe
                     // areas land on the wrong end of the flipped list, which keeps its own room (`underFooter`).
                     .ignoresSafeArea(.container, edges: floatsComposer ? .bottom : [])
-                    // Only nonfloating footers fade the transcript (#3696).
-                    .overlay(alignment: .bottom) { Self.footerFog(under: under, floatsComposer: floatsComposer) }
+                    // Use the same overlap as the flipped list's content margin, including the bottom safe area.
+                    .overlay(alignment: .bottom) {
+                        Self.footerFog(under: under, floatsComposer: floatsComposer,
+                                       hasStatusRows: style == .assistant || footerPlan != nil)
+                    }
                     // The navigator and the arrow keep to the part of the list over the footer.
                     .overlay { if layout.on { EdgeScrubOverlay(state: scrub).padding(.bottom, under) } }
                     .modifier(EdgeScrubbing(on: layout.on, band: scrubBand, changed: scrubbed))
@@ -4182,6 +4185,13 @@ struct ChatView: View {
         if style == .dev, !s.assistant { switchTo(s.key) } else { Haptics.tap(); model.open(s.key) }
     }
 
+    /// Keep the pill and its backdrop in sync when the plan row scrolls into view or a question arrives.
+    private var footerPlan: ChatPlan? {
+        guard viewing == nil, let plan = latestPlan, visiblePlanCallID != plan.callID,
+              pendingCards.isEmpty || !ScreenStepsLogic.enabled else { return nil }
+        return plan
+    }
+
     private var mainFooter: some View {
             let column = VStack(alignment: .leading, spacing: Theme.Space.m) {
                 // Read once (#36129): unoptimized, every read of `session` kept its own copy of the whole row on the
@@ -4209,7 +4219,7 @@ struct ChatView: View {
                 }
                 // The newest plan while its line is out of view (#5602): which step of how many; tap, the whole plan.
                 // Folded while a card asks something (#2970): it sat over the card's buttons.
-                if viewing == nil, let plan = latestPlan, visiblePlanCallID != plan.callID, pendingCards.isEmpty || !ScreenStepsLogic.enabled {
+                if let plan = footerPlan {
                     footerPlanPill(plan)
                 }
                 // The assistant takes modes on Codex too (the node maps them to Codex's sandbox / approvals); a Codex thread
@@ -6137,8 +6147,8 @@ struct ChatView: View {
 
     /// The composer floats over the conversation as one Liquid Glass capsule (#27743): a chat on the shell's composer in
     /// a glass style, an Agents chat or the Assistant's (where the tab bar stands under it). The list then runs on under
-    /// the whole footer, the tab bar and the home indicator, to the screen's foot, with no fog and no band of page under
-    /// the composer; its newest end keeps that much room, so the last message still rests clear above the capsule.
+    /// the whole footer, the tab bar and the home indicator. Its newest end reserves that same space so the
+    /// last message rests clear above the first control, even as the footer grows.
     private var floatsComposer: Bool {
         usesShellComposer && !backgroundActivity && viewing == nil
             && StyleSpec.current.components != .beautiful && StyleSpec.current.usesGlass
@@ -6154,10 +6164,13 @@ struct ChatView: View {
                                trayOpen: dock.trayOpen)
     }
 
-    /// Floating controls have their own surfaces. A full-width fade above the glass would hide messages
-    /// only for them to reappear below the composer.
-    static func footerFog(under: CGFloat, floatsComposer: Bool) -> FooterFog? {
-        guard !floatsComposer else { return nil }
+    /// A lone glass composer floats freely. With status rows, finish the fade above the first control
+    /// and keep the entire overlap opaque so images cannot reappear between pills or under the field.
+    static func footerFog(under: CGFloat, floatsComposer: Bool, hasStatusRows: Bool) -> FooterFog? {
+        if floatsComposer {
+            guard hasStatusRows else { return nil }
+            return FooterFog(height: newestGap + under, solid: under)
+        }
         return FooterFog(height: newestGap + under, solid: under > 0 ? underDockSolid : 0)
     }
 

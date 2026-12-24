@@ -150,6 +150,7 @@ inbox.write          DELETE /api/v1/inbox/policies/{id}
 -                    DELETE /api/v1/machines/{mid}/held-starts/{op}
 -                    DELETE /api/v1/machines/{mid}/launchers/{name}/models/custom
 -                    DELETE /api/v1/managers/{id}
+-                    DELETE /api/v1/managers/{id}/navigation/placements/usage
 -                    DELETE /api/v1/meetings/bookings/{id}
 -                    DELETE /api/v1/meetings/joins/{id}
 -                    DELETE /api/v1/model-config/direction-pins/{direction}
@@ -159,6 +160,7 @@ inbox.write          DELETE /api/v1/inbox/policies/{id}
 -                    DELETE /api/v1/modules/personal-todos/items/{id}
 -                    DELETE /api/v1/modules/personal-todos/items/{id}/someday
 -                    DELETE /api/v1/modules/task-workspace/hierarchy/{task_id}
+-                    DELETE /api/v1/navigation/placements/usage
 push.grading         DELETE /api/v1/push/grading/layer
 -                    DELETE /api/v1/push/web/{device}
 -                    DELETE /api/v1/recordings/{id}
@@ -613,6 +615,7 @@ machines.read        GET /api/v1/machines/{mid}/stat
 -                    GET /api/v1/machines/{mid}/toolchain
 -                    GET /api/v1/managers
 -                    GET /api/v1/managers/{id}/navigation/placements
+-                    GET /api/v1/managers/{id}/navigation/placements/usage
 -                    GET /api/v1/meetings/bookings
 -                    GET /api/v1/meetings/joins/{id}
 -                    GET /api/v1/meetings/lark/join/{id}
@@ -664,6 +667,7 @@ todos.read           GET /api/v1/modules/personal-todos/items
 -                    GET /api/v1/mutes
 -                    GET /api/v1/navigation
 -                    GET /api/v1/navigation/placements
+-                    GET /api/v1/navigation/placements/usage
 -                    GET /api/v1/ops/{id}
 -                    GET /api/v1/overview/attention-metrics
 -                    GET /api/v1/personas
@@ -842,10 +846,12 @@ inbox.write          PATCH /api/v1/inbox/policies/{id}
 -                    PATCH /api/v1/machines/{mid}/files/entry
 -                    PATCH /api/v1/managers/{id}
 -                    PATCH /api/v1/managers/{id}/navigation/placements
+-                    PATCH /api/v1/managers/{id}/navigation/placements/usage
 -                    PATCH /api/v1/model-config/purposes/{id}
 todos.write          PATCH /api/v1/modules/personal-todos/items/{id}
 -                    PATCH /api/v1/navigation
 -                    PATCH /api/v1/navigation/placements
+-                    PATCH /api/v1/navigation/placements/usage
 -                    PATCH /api/v1/project-todos/{binding}/todos/{todo_id}
 -                    PATCH /api/v1/review-shares/{id}
 -                    PATCH /api/v1/review-shares/{id}/comments/{comment_id}/resolution
@@ -1254,6 +1260,7 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/managers
 -                    POST /api/v1/managers/{id}/code
 -                    POST /api/v1/managers/{id}/machines
+-                    POST /api/v1/managers/{id}/navigation/placements/usage
 -                    POST /api/v1/managers/{id}/restart
 -                    POST /api/v1/managers/{id}/sources
 -                    POST /api/v1/meetings/bookings
@@ -1295,6 +1302,7 @@ todos.write          POST /api/v1/modules/personal-todos/items
 -                    POST /api/v1/modules/task-workspace/tasks/{id}/workspace-naming/preview
 -                    POST /api/v1/modules/task-workspace/triage/corrections
 -                    POST /api/v1/modules/task-workspace/triage/window
+-                    POST /api/v1/navigation/placements/usage
 notify               POST /api/v1/notify
 -                    POST /api/v1/phone/runtime-cli
 -                    POST /api/v1/phone/write-queue/{id}/cancel
@@ -1664,6 +1672,7 @@ push.grading         PUT /api/v1/push/grading/layer
 -                    PUT /api/v1/recordings/{id}
 -                    PUT /api/v1/recordings/{id}/attendance
 -                    PUT /api/v1/recordings/{id}/audio
+-                    PUT /api/v1/recordings/{id}/explainer
 -                    PUT /api/v1/recordings/{id}/private
 -                    PUT /api/v1/recordings/{id}/speakers/turns
 -                    PUT /api/v1/recordings/{id}/title

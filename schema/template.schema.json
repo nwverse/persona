@@ -39,7 +39,7 @@
       ]
     },
     "Browser": {
-      "description": "This browser's or device's looks. modules_off is the whole list of optional web modules switched off: every other one is switched on. Native iOS templates (#17129) also read main_chat, agents_view, settings_view and sidebar_view.",
+      "description": "This browser's or device's looks. modules_off is the whole list of optional web modules switched off: every other one is switched on. Lean looks (#16898, web/src/lib/looks.ts) and native templates (#17129) read main_chat, agents_view, settings_view and sidebar_view.",
       "type": "object",
       "additionalProperties": false,
       "properties": {

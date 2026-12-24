@@ -713,6 +713,7 @@
     <string name="spacepro_agent_close">Close agent</string>
     <string name="spacepro_agent_close_confirm_title">Close this live agent?</string>
     <string name="spacepro_agent_close_confirm_body">Stops the running agent and closes its terminal tab. The conversation transcript stays on your computer.</string>
+    <string name="spacepro_agent_close_external_claude_confirm_body">Stops only the Claude process in its external terminal and leaves the terminal shell open. The conversation transcript stays on your computer.</string>
     <string name="spacepro_agent_close_confirm_action">Confirm close</string>
     <string name="spacepro_agent_delete">Delete chat</string>
     <string name="spacepro_agent_delete_confirm_title">Remove from Persona list?</string>

@@ -218,7 +218,7 @@ Each machine in `hub.json` can configure `codex_homes` (an array of directories)
 }
 ```
 
-No application name needs hard-coding: every 30 seconds the node discovers the current user's Codex/app-server processes, `CODEX_HOME`, and enabled listen endpoints; existing official control sockets under known homes can also be discovered. Discovered directories and named instances are remembered in the hub's Postgres settings; process/connection generations are not persisted. Private paths belong only in runtime config; do not commit actual config values.
+No application name needs hard-coding: every 30 seconds the node discovers the current user's Codex/app-server processes, `CODEX_HOME`, and enabled listen endpoints; existing official control sockets under known homes can also be discovered. Discovered directories and named instances are remembered in the hub's Postgres settings; process/connection generations are not persisted. A directory only discovery added is remembered as such and forgotten once it has had no Codex process and no session or database write for a day, also after the node reconnects; one listed in `codex_homes`, or whose origin is unknown (remembered before the origin was kept), stays until it is removed or blocked. Private paths belong only in runtime config; do not commit actual config values.
 
 An instance a runtime serves itself (an app-server-compatible daemon with its own Persona runtime companion) needs no setting here: the runtime claims it in its hello, and the node keeps no connection to it while the claim holds (`../integrations/runtimes.md`, "Claiming a Codex app-server instance (optional)"). Turning `codex_discovery` off instead would also drop every other discovered instance.
 

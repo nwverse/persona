@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "larkx",
   "name": "飞书（LarkAgentX）",
-  "version": "0.9.4",
+  "version": "0.9.6",
   "description": "用 LarkAgentX 以你本人的身份接飞书：扫码登录即可同步现有会话和未读消息，全部历史聊天、实时消息与云文档/Wiki 可进知识库并抓事件进收件箱（支持隐私排除会话、自动表情确认、飞书已读自动结单与实时快照），支持在 Persona 内原生打开飞书文档（docx/wiki/docs）与助手读取文档正文，经手机确认后以你的身份发送、编辑或撤回；支持消息/文档搜索、上下文与完整话题回溯、已读状态查询、在任意会话里以触发前缀（默认 /agent）或 @自己交给助手、按规则授权受信任发送人触发完整助手，以及按白名单授权访客私聊代答。走逆向的网页版协议，不是官方接口。",
   "publisher": "nwverse",
   "homepage": "https://github.com/cv-cat/LarkAgentX",
@@ -155,7 +155,7 @@
         "maxItems": 20,
         "uniqueItems": true,
         "default": [],
-        "description": "每项填 /work 这样的命令，或单行 JSON 规则，例如 {\"command\":\"/work\",\"mode\":\"per_chat_ttl\",\"ttl_hours\":72,\"group\":\"work\",\"reset_flag\":\"--new\",\"ack_text\":\"收到\"}。普通命令和 global 跨聊天共享历史；per_chat_ttl 按飞书聊天隔离，从创建起定长到期；per_message 每条消息新开会话。命令不区分大小写，已启用的命令 Hook 优先，保留命令不能配置。Hub 显式设为 channel_default 时使用频道目标。留空关闭。"
+        "description": "每项填 /work 这样的命令，或单行 JSON 规则，例如 {\"command\":\"/work\",\"mode\":\"per_chat_ttl\",\"ttl_hours\":72,\"group\":\"work\",\"reset_flag\":\"--new\",\"ack_text\":\"收到\",\"reply_in_thread\":true}。可选 reply_in_thread 必须是原生布尔值：true 让该命令的 ack 回执与最终回复在请求下开话题，false 让它们在主消息流引用当前请求；省略时沿用全局 agent_reply_in_thread。本身已在话题内的请求始终回复进原话题，不受该命令值影响。普通命令和 global 跨聊天共享历史；per_chat_ttl 按飞书聊天隔离，从创建起定长到期；per_message 每条消息新开会话。命令不区分大小写，已启用的命令 Hook 优先，保留命令不能配置。Hub 显式设为 channel_default 时使用频道目标。留空关闭。"
       },
       "inbox_triage_chats": {
         "type": "array",

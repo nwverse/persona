@@ -231,6 +231,10 @@ func SessionTurnErrorCode(c proto.Session) string {
 	if c.TurnErrorCode == proto.TurnErrorContextStalled && c.TurnErrorKind == proto.TurnErrorUser {
 		return c.TurnErrorCode
 	}
+	// Preserve the runtime's own foreground_unconfirmed (#39600): an unknown outcome is not a model failure.
+	if c.TurnErrorCode == proto.TurnErrorForegroundUnconfirmed && c.TurnErrorKind == proto.TurnErrorUser {
+		return c.TurnErrorCode
+	}
 	// Preserve the runtime's own runtime_step_desync (#18239): its words match no other code.
 	if code == "" && RuntimeStepDesync(c) {
 		return proto.TurnErrorRuntimeStepDesync
@@ -327,6 +331,9 @@ func TurnErrorTransient(c proto.Session) bool {
 // (sign-in, key, the model picked, a request the service refuses as it is, a context too long, an interrupt). What the
 // user must fix wins when the text says both.
 func TransientError(text string) bool {
+	if text == "" { // no error to read: nearly every session of a list round, which asks this of each
+		return false
+	}
 	if proto.UnrecoverableTurnErrorCode(text) != "" {
 		return false
 	}
@@ -339,6 +346,9 @@ func TransientRateLimited(c proto.Session) bool {
 	switch c.TurnErrorKind {
 	case proto.TurnErrorUser, proto.TurnErrorUsageLimit, proto.TurnErrorNoOutput, proto.TurnErrorStopped, proto.TurnErrorUnrecoverable:
 		return false
+	}
+	if c.TurnError == "" && c.TurnErrorCode != proto.TurnErrorRateLimited {
+		return false // neither the code nor any text says it: the same answer without reading an empty text
 	}
 	if c.TurnErrorResetsAt != nil || c.TurnErrorResumes || modelretry.AccountExhausted(c.TurnError) ||
 		modelretry.Permanent(c.TurnError) || RuntimeStepDesync(c) {

@@ -3,6 +3,7 @@ package kb
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
@@ -81,7 +82,22 @@ func (it Item) taggingChanged(old *Item) bool {
 		// The list copy never carried Content; compare a fingerprint of the decoded body and the body metadata.
 		contentChanged = it.contentSum != old.contentSum || it.BodyHash != old.BodyHash || it.BodyBytes != old.BodyBytes
 	}
-	return it.Title != old.Title || contentChanged || it.BodyState != old.BodyState || !it.At.Equal(old.At)
+	return it.Title != old.Title || contentChanged || it.BodyState != old.BodyState || !it.At.Equal(old.At) ||
+		taggingSignalUpgrade(it.Signals, old.Signals)
+}
+
+// taggingSignalUpgrade reports a newly added signal that changes how the item concerns the owner. Viewed-only
+// changes and signal removals do not invalidate an existing tag result.
+func taggingSignalUpgrade(next, old []string) bool {
+	for _, signal := range next {
+		switch signal {
+		case kbwire.SignalAuthored, kbwire.SignalMentions, kbwire.SignalCommentMentions:
+			if !slices.Contains(old, signal) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (it Item) bodyChanged(old *Item) bool {

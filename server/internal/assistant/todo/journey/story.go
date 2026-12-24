@@ -57,14 +57,14 @@ func buildStory(in Input, projected assistantwire.TodoJourney) *assistantwire.To
 		Criteria:             []assistantwire.TodoStoryCriterion{},
 		Blockers:             []assistantwire.TodoStoryBlocker{},
 		PriorDecisions:       []assistantwire.TodoStoryDecision{},
-		Relations:            storyRelations(t, projected.Graph),
 		RelationsKnown:       !projected.Graph.Truncated,
 		RelationsTruncated:   projected.Graph.Truncated,
 	}
 	out.CriteriaKnown, out.Criteria = storyCriteria(t)
 	out.Blockers = storyBlockers(in.Blockers)
 	out.PriorDecisions = storyDecisions(in.Decisions)
-	if in.PendingDecision != nil && taskOpen(t) {
+	out.Relations = storyRelations(t, projected.Graph, out.PriorDecisions, out.Criteria)
+	if pendingDecisionApplies(in) {
 		pending := *in.PendingDecision
 		pending.Evidence = []assistantwire.TodoStoryEvidence{{Kind: assistantwire.TodoStoryEvidenceAsk, Ref: string(pending.AskID)}}
 		out.PendingDecision = &pending
@@ -87,6 +87,46 @@ func buildStory(in Input, projected assistantwire.TodoJourney) *assistantwire.To
 	out.SourceRevision = storySourceRevision(out)
 	out.AsOf = in.Now.UTC()
 	return out
+}
+
+// pendingDecisionApplies says whether the projection shows in.PendingDecision as the Story's answerable round. Open
+// tasks keep the existing rule. A "cannot" conclusion is written only after the supervisor's accepted review has closed
+// the to-do, so a closed task keeps that round while the host still reads it as waiting; a stale round from before the
+// latest reopen, a cancelled task and a plain closed task never show a pending decision.
+func pendingDecisionApplies(in Input) bool {
+	pending, t := in.PendingDecision, in.Todo
+	if pending == nil {
+		return false
+	}
+	if !t.ReopenedAt.IsZero() && pending.AskedAt.Before(t.ReopenedAt) {
+		return false
+	}
+	if taskOpen(t) {
+		return true
+	}
+	return pending.Ask.Outcome == "cannot" && in.AskWaiting && t.CancelledAt.IsZero() && t.DoneBy != "cancelled"
+}
+
+// closedCannotWaiting says a closed task still has an unanswered cannot conclusion waiting for the owner. It reads the
+// host's wait facts (AskWaiting and AskWaitingCannot), never withheld PendingDecision details, so full, scoped and
+// extension reads agree on the next action; a stale round from before the latest reopen, a cancelled task and a plain
+// closed task never match.
+func closedCannotWaiting(in Input) bool {
+	t := in.Todo
+	if taskOpen(t) || !in.AskWaiting || !t.CancelledAt.IsZero() || t.DoneBy == "cancelled" {
+		return false
+	}
+	askedAt := in.AskAskedAt
+	if in.PendingDecision != nil {
+		askedAt = in.PendingDecision.AskedAt
+	}
+	if !t.ReopenedAt.IsZero() && (askedAt.IsZero() || askedAt.Before(t.ReopenedAt)) {
+		return false
+	}
+	if in.AskWaitingCannot {
+		return true
+	}
+	return in.PendingDecision != nil && in.PendingDecision.Ask.Outcome == "cannot"
 }
 
 func storyBriefRef(t Todo) string {
@@ -289,7 +329,7 @@ func storyCurrent(t Todo, evidence []assistantwire.TodoStoryEvidence) assistantw
 func storyActionEvidence(in Input, projected assistantwire.TodoJourney) []assistantwire.TodoStoryEvidence {
 	out := []assistantwire.TodoStoryEvidence{storyTaskEvidence(in.Todo.ID)}
 	action := projected.NextAction
-	if action.Action == assistantwire.TodoJourneyActionAnswerDecision && in.PendingDecision != nil && taskOpen(in.Todo) {
+	if action.Action == assistantwire.TodoJourneyActionAnswerDecision && pendingDecisionApplies(in) {
 		out = appendStoryEvidence(out, assistantwire.TodoStoryEvidence{Kind: assistantwire.TodoStoryEvidenceAsk, Ref: string(in.PendingDecision.AskID)})
 	}
 	if action.Action == assistantwire.TodoJourneyActionUnblock && action.Ref != "" {
@@ -349,7 +389,7 @@ func latestStoryChange(in Input, events []assistantwire.TodoJourneyEvent) *assis
 				Evidence:     []assistantwire.TodoStoryEvidence{{Kind: assistantwire.TodoStoryEvidenceBrief, Ref: ref}}})
 		}
 	}
-	if pending := in.PendingDecision; pending != nil && taskOpen(in.Todo) && !pending.AskedAt.IsZero() {
+	if pending := in.PendingDecision; pendingDecisionApplies(in) && !pending.AskedAt.IsZero() {
 		latest = preferStoryChange(latest, &assistantwire.TodoStoryChange{EventID: assistantwire.TodoJourneyEventID(pending.AskID),
 			Code: assistantwire.TodoJourneyEventDecisionAsked, At: pending.AskedAt.UTC(),
 			Params:       assistantwire.TodoJourneyEventParams{Question: pending.Ask.Question, Note: pending.Ask.Headline, Reason: pending.Ask.WhyOwner},
@@ -440,7 +480,7 @@ func storyDecisions(rows []Decision) []assistantwire.TodoStoryDecision {
 	return out
 }
 
-func storyRelations(t Todo, graph assistantwire.TodoJourneyGraph) []assistantwire.TodoStoryRelation {
+func storyRelations(t Todo, graph assistantwire.TodoJourneyGraph, decisions []assistantwire.TodoStoryDecision, criteria []assistantwire.TodoStoryCriterion) []assistantwire.TodoStoryRelation {
 	out := []assistantwire.TodoStoryRelation{}
 	currentID := assistantwire.TodoJourneyNodeID("todo:" + string(t.ID))
 	if t.PlanID != "" {
@@ -461,6 +501,25 @@ func storyRelations(t Todo, graph assistantwire.TodoJourneyGraph) []assistantwir
 			}
 		}
 		out = append(out, assistantwire.TodoStoryRelation{From: edge.From, To: edge.To, Relation: edge.Relation, Evidence: evidence})
+	}
+	// Decision and criterion records belong to this task. These explicit record links let clients
+	// draw real causal context instead of inventing edges between prose labels.
+	for _, decision := range decisions {
+		ref := "decision:" + string(decision.ID)
+		out = append(out, assistantwire.TodoStoryRelation{From: currentID, To: assistantwire.TodoJourneyNodeID(ref),
+			Relation: assistantwire.TodoJourneyRelationDecision, Evidence: []assistantwire.TodoStoryEvidence{
+				storyTaskEvidence(t.ID), {Kind: assistantwire.TodoStoryEvidenceDecision, Ref: ref},
+			}})
+	}
+	for _, criterion := range criteria {
+		for _, evidence := range criterion.Evidence {
+			if evidence.Kind != assistantwire.TodoStoryEvidenceCriterion || evidence.Ref == "" {
+				continue
+			}
+			out = append(out, assistantwire.TodoStoryRelation{From: currentID, To: assistantwire.TodoJourneyNodeID(evidence.Ref),
+				Relation: assistantwire.TodoJourneyRelationCriterion, Evidence: []assistantwire.TodoStoryEvidence{storyTaskEvidence(t.ID), evidence}})
+			break
+		}
 	}
 	return out
 }

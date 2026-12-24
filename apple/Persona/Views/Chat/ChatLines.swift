@@ -1178,7 +1178,7 @@ struct ChatLines {
             }
             if !inStretch { stretch = c.id }
             inStretch = true
-            // A subagent's card is a line of its own (or in a grid), a plan's line has its bar under it.
+            // Keep subagent cards and tappable plan rows out of grouped tool runs.
             if foldsIntoRun(c), !SubagentCard.isAgent(c), c.id != planCallID,
                !(collaborationRoles && CollaborationCall.handle(c) != nil),
                ToolPresentation.baseName(c.name) != "TodoWrite" {

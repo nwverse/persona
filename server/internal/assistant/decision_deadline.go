@@ -49,7 +49,7 @@ func (a *acceptAsk) deadlineText(l i18n.Lang, loc *time.Location, now time.Time,
 		}
 		return i18n.T(l, "assistant-reports.deadline_manual_resume_overdue", args)
 	}
-	return deadlineText(l, loc, a.Deadline, a.Reversible && !findingDropCard(a.Reason, a.Options), now)
+	return askround.CardDeadlineText(l, loc, a.Deadline, a.Reversible && !findingDropCard(a.Reason, a.Options), grantsByPress(a.Options, a.Recommend), now)
 }
 
 // defaultReason is the reason a decision taken by default at deadline records, in the owner's language.
@@ -139,8 +139,7 @@ func (s *Service) handleTaskDeadline(ctx context.Context, id string, asked, now 
 		b.mu.Unlock()
 		return
 	}
-	findingDrop := findingDropCard(a.Reason, a.Options)
-	if !findingDrop && a.Reversible && a.Recommend != "" && !a.manualTerminalRecommendation(t.Agents) {
+	if !findingDropCard(a.Reason, a.Options) && !grantsByPress(a.Options, a.Recommend) && a.Reversible && a.Recommend != "" && !a.manualTerminalRecommendation(t.Agents) {
 		b.mu.Unlock()
 		result, err := s.acceptTryAsDismissalLocked(ctx, id, "", asked, true)
 		switch {
@@ -319,7 +318,7 @@ func (s *Service) askTodoDue(ctx context.Context, id string, inline bool, now ti
 		// The owner's own decision, past its deadline: P0 even in the hub's low-distraction mode.
 		s.push(withCard(ctx, askDeadlineCardSource(a)), Notification{Subtitle: "Persona", DeviceID: s.settings(ctx).MachineID,
 			Title: i18n.T(l, "assistant-ask_todo.overdue_title"),
-			Body:  clip(oneLine(t.Title), 120) + "\n" + deadlineText(l, loc, a.Deadline, false, now),
+			Body:  clip(oneLine(t.Title), 120) + "\n" + askround.CardDeadlineText(l, loc, a.Deadline, false, a.RecommendsGrant(), now),
 			Level: assistantwire.LevelP0, RelatedKey: "ask-overdue:" + id + "@" + a.Deadline.UTC().Format(time.RFC3339)})
 		return nil
 	}

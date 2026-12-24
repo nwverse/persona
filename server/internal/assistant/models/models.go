@@ -78,6 +78,8 @@ type ModelProvider struct {
 	// Internal provenance for model.run, assistant, and inbox compatibility checks (never serialized).
 	builtinCompanion         bool
 	modelRun                 bool // the node answers model.run for this runtime launcher (proto.Launcher.ModelRun)
+	remoteAgent              bool
+	driver                   *proto.DriverDescriptorWire
 	companionMachines        []string
 	modelRunMachines         []string
 	assistantMachines        []string
@@ -343,6 +345,10 @@ var ModelPurposes = []ModelPurpose{
 	// A meeting's minutes (modules/recording/writers/minutes.go, #7980): Information processing's until they are given their own provider,
 	// model or effort.
 	inheritedModelPurpose(ModelPurpose{ID: kb.PurposeMeetingMinutes, Group: "group_processing", Kind: "api"}, "kb"),
+	// Real-time auto-explainer during meetings: Information processing's direct API model until given its own.
+	inheritedModelPurpose(ModelPurpose{ID: kb.PurposeMeetingExplainer, Group: "group_processing", Kind: "api"}, "kb"),
+	// Independent direct private Q&A during meetings: Information processing's direct API model until given its own.
+	inheritedModelPurpose(ModelPurpose{ID: kb.PurposeMeetingPrivateAsk, Group: "group_processing", Kind: "api"}, "kb"),
 	// The next-message suggestion over an empty composer (suggest_next.go, #4644): one short call with no tools after a turn.
 	sharedModelPurpose(ModelPurpose{ID: PurposeSuggestNext, Group: "group_processing", Kind: "api"}, "kb"),
 	// Stateless outbound message composer: Processing's model until it is given its own provider, model, or effort.
@@ -771,7 +777,7 @@ func (s *Component) connectionProviders(ctx context.Context, launchers []ZshrcLa
 		if kind == proto.KindFallback {
 			apiName, agent, hasKey = "", "", len(v.Fallbacks) > 0
 		}
-		out = append(out, ModelProvider{ID: "launcher." + v.Name, Name: cmp.Or(v.DisplayName, v.Name), Kind: kind, Source: v.Source, Agent: agent, API: apiName, ChatEffort: kind == "api" && apiName == "chat", Effort: v.Effort, Model: v.Model, Machines: v.Machines, Hidden: v.Hidden, HasKey: hasKey, Fallbacks: v.Fallbacks, PermissionModes: v.PermissionModes, Models: v.Models, ModelSync: v.ModelSync, ModelEfforts: ai.KnownConnectionEfforts(v.BaseURL, apiName), ModelAliases: aliases, builtinCompanion: v.builtinCompanion, companionMachines: v.companionMachines, modelRunMachines: v.ModelRunMachines, assistantMachines: v.assistantMachines, assistantCheckedMachines: v.assistantCheckedMachines, inboxMachines: v.inboxMachines, guestMachines: v.guestMachines})
+		out = append(out, ModelProvider{ID: "launcher." + v.Name, Name: cmp.Or(v.DisplayName, v.Name), Kind: kind, Source: v.Source, Agent: agent, API: apiName, ChatEffort: kind == "api" && apiName == "chat", Effort: v.Effort, Model: v.Model, Machines: v.Machines, Hidden: v.Hidden, HasKey: hasKey, Fallbacks: v.Fallbacks, PermissionModes: v.PermissionModes, Models: v.Models, ModelSync: v.ModelSync, ModelEfforts: ai.KnownConnectionEfforts(v.BaseURL, apiName), ModelAliases: aliases, builtinCompanion: v.builtinCompanion, modelRun: v.modelRun, remoteAgent: v.remoteAgent, driver: v.driver, companionMachines: v.companionMachines, modelRunMachines: v.ModelRunMachines, assistantMachines: v.assistantMachines, assistantCheckedMachines: v.assistantCheckedMachines, inboxMachines: v.inboxMachines, guestMachines: v.guestMachines})
 	}
 	if !slices.ContainsFunc(out, func(p ModelProvider) bool { return p.ID == "launcher.claude" }) {
 		p := ModelProvider{ID: "launcher.claude", Name: Mc(l, "provider_claude_default"), Kind: "launcher", Source: "builtin", Agent: "claude"}

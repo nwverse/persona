@@ -923,6 +923,8 @@ var rpcFailureKeys = map[string]string{
 	"omp_options":        "rpc-errors.omp_options",
 	// a call that would drive an agy conversation an agy in a terminal has open (node/agypresence.go, #13603)
 	"agy_in_terminal": "rpc-errors.agy_in_terminal",
+	// session.modes for an Antigravity conversation in a wrapped external-terminal agy (node/agyoutside.go)
+	proto.CodeAgyModelInTerminal: "rpc-errors.agy_model_in_terminal",
 	// a message to an omp session the node cannot resume: no usable session file (node/ompresume.go)
 	"omp_resume_unknown": "rpc-errors.omp_resume_unknown",
 	// a resume Orca does not carry out from the phone: an omp session's (node/ompresume.go), and an older node's refusal of
@@ -1001,6 +1003,10 @@ var reasonKeys = map[string]map[string]string{
 		"shell":      "rpc-errors.codex_launch_preferences_shell",
 		"quoting":    "rpc-errors.codex_launch_preferences_quoting",
 	},
+	// a start refused for what the wrapper script behind codex does (node/codex_start.go codexWrapperRefusal, #40293)
+	"codex_launcher":       codexWrapperKeys,
+	"codex_resume":         {"wrapper_resume": "node-codex-start.wrapper_resume"},
+	"readonly_unsupported": codexWrapperKeys,
 	"not_running": {
 		"directory_gone": "rpc-errors.not_running_directory_gone",
 		"resume_timeout": "rpc-errors.not_running_resume_timeout",
@@ -1015,6 +1021,17 @@ var reasonKeys = map[string]map[string]string{
 		"inbox_launcher_unsupported":              "rpc-errors.inbox_launcher_unsupported",
 		"runtime_launcher_switch_unsupported":     "rpc-errors.runtime_launcher_switch_unsupported",
 	},
+}
+
+// codexWrapperKeys word why Codex is not started through a wrapper script, naming it (data script, "~/bin/codex:3").
+var codexWrapperKeys = map[string]string{
+	"wrapper_remote":      "node-codex-start.wrapper_remote",
+	"wrapper_arguments":   "node-codex-start.wrapper_arguments",
+	"wrapper_lookup":      "node-codex-start.wrapper_lookup",
+	"wrapper_unreadable":  "node-codex-start.wrapper_unreadable",
+	"wrapper_permissions": "node-codex-start.wrapper_permissions",
+	"wrapper_unverified":  "node-codex-start.wrapper_unverified",
+	"wrapper_hook":        "node-codex-start.wrapper_hook",
 }
 
 // reasonKey is the key reasonKeys words a refusal by, its code and data reason; "" for any other. A stopped Agent's
@@ -1036,10 +1053,10 @@ func reasonKey(code string, data map[string]any) string {
 }
 
 // reasonArgs are the arguments a refusal's data gives its words: detail (the engine's or Orca's own words), engine (its
-// name), seconds, program, max, and what a stopped Agent's terminal holds now: its title and folder.
+// name), seconds, program, max, what a stopped Agent's terminal holds now (its title and folder), and a wrapper script.
 func reasonArgs(data map[string]any) i18n.Args {
 	args := i18n.Args{}
-	for _, k := range []string{"detail", "program", "title", "folder"} {
+	for _, k := range []string{"detail", "program", "title", "folder", "script"} {
 		if s, _ := data[k].(string); s != "" {
 			args[k] = s
 		}
@@ -1479,6 +1496,11 @@ func Summary(l i18n.Lang, code string, data map[string]any) string {
 // "terminal", node/shellmiss.go) what it could not run (missing, kind), that shell (pane_shell) and the shell and rc
 // file the launchers are listed in (launcher_shell, rc_file). What a 409 says, and a session's start_error.
 func Sentence(l i18n.Lang, code string, data map[string]any) string {
+	if code == "codex_launcher" || code == "codex_resume" || code == "readonly_unsupported" {
+		if k := reasonKey(code, data); k != "" {
+			return i18n.T(l, k, reasonArgs(data))
+		}
+	}
 	switch code {
 	case "readonly_unsupported", proto.CodeDirectoryUntypable, proto.CodeDirectoryMissing, proto.CodeDirectoryUnavailable, "omp_options", proto.CodeAgyCompanionOffline,
 		proto.CodeAgyPoolFull, proto.CodeAgyUpgrading, proto.CodeAgyColdStartTimeout, proto.CodeAgyIncompatible,

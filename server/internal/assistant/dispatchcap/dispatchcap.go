@@ -13,7 +13,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/readonlycmd"
 )
 
 // EchoTask is Echo for a plan task's persisted resolved-launch snapshot and settled permission mode.
@@ -129,6 +128,25 @@ func LinkAutonomousFull(resolved *assistantwire.ResolvedLaunchWire, levelOf Leve
 	return levelOf(resolved.Capability, resolved.LegacyMode) == "full"
 }
 
+// SessionOverride resolves any custody or link level override for a dispatched session's interaction.
+// Full autonomous sessions auto-exit self-entered plan mode; owner-initiated plan mode stays gated.
+func SessionOverride(ix proto.Interaction, sessionMode, origin string, raw []byte, link *assistantwire.ResolvedLaunchWire, levelOf LevelOf) (mode string, readonly, ok bool) {
+	if link == nil && len(raw) != 0 {
+		var w assistantwire.ResolvedLaunchWire
+		if json.Unmarshal(raw, &w) == nil {
+			link = &w
+		}
+	}
+	if LinkPromotesReadonly(origin, link, levelOf) {
+		return "", true, true
+	}
+	allowFull := ix.Kind != proto.IxPlan || ix.PlanSelfEntered || sessionMode != proto.ModePlan
+	if allowFull && LinkAutonomousFull(link, levelOf) {
+		return proto.ModeBypass, false, true
+	}
+	return "", false, false
+}
+
 // ExplicitCallerPermission reports whether a task carries a non-blank caller-named permission pointer (X3/G20): the
 // caller named a mode, so the settlement must not absorb it into an allow-all default. Read-only tasks leave the
 // pointer empty and keep the readonly ceiling settlement.
@@ -144,12 +162,12 @@ func EchoLaunchPermission(params map[string]any, capability, resolvedLegacyMode 
 }
 
 // NativeClaims excludes external, folded, gated and outward-facing calls.
-func NativeClaims(ix proto.Interaction) (loop, write, read bool) {
+func NativeClaims(ix proto.Interaction) (loop, write, read, externalRead bool) {
 	if ix.Kind != proto.IxPermission || ix.OutwardWrite || ix.GatedCommand != nil || ix.Agent != "" || ix.MCPServerName != "" || ix.MCPConfigSource != "" {
-		return false, false, false
+		return false, false, false, false
 	}
 	bash := ix.ToolName == "Bash"
-	return ix.LoopPathsVerified && bash, ix.WorkspaceWriteVerified, ix.ReadPathsVerified && bash
+	return ix.LoopPathsVerified && bash, ix.WorkspaceWriteVerified, ix.ReadPathsVerified && bash, ix.ExternalReadVerified && bash
 }
 
 // BashInspection settles a native Bash permission request for the session level. ask leaves it to a person at every
@@ -157,11 +175,7 @@ func NativeClaims(ix proto.Interaction) (loop, write, read bool) {
 // not prove (loopProven covers fixed loop operands, readProven every path it names); its card says so. Otherwise
 // inspection says it only reads in its workspace, and anything else is a write.
 func BashInspection(ix proto.Interaction, loopProven, readProven bool) (inspection, ask, unconfirmed bool) {
-	if bashCommand(ix.ToolInput) == "" {
-		return false, true, false
-	}
-	inspection = !ix.OutwardWrite && ix.GatedCommand == nil && readonlycmd.SafeCard(ix.ToolInput, ix.Cwd, loopProven)
-	return inspection && readProven, inspection && !readProven, inspection && !readProven
+	return BashInspectionWithNodeProof(ix, loopProven, readProven, false)
 }
 
 // bashCommand is a Bash permission's command text, trimmed; empty when it has none.

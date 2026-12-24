@@ -990,17 +990,13 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	}
 	s.availability().AvailInput(machine, to, relayKind(msg), time.Now())
 	var res superviseRoundReply
-	if msg.holdsSupervisionTurn() {
-		if hold {
-			// Register only after admission, but before dispatch: a fast MCP call may precede assistant.send's answer.
-			var lease supervisionHoldLease
-			lease, err = s.holdPushesForLease(ctx, to, supervisionHold{
-				Machine: machine, RelayID: onceID, Stalled: stallRefsOf(msg)})
-			res.holdLease = lease
-			res.holdAt = lease.at
-		} else {
-			err = s.noteSideSupervisionPush(ctx, to, msg)
-		}
+	if msg.holdsSupervisionTurn() && hold {
+		// Register only after admission, but before dispatch: a fast MCP call may precede assistant.send's answer.
+		var lease supervisionHoldLease
+		lease, err = s.holdPushesForLease(ctx, to, supervisionHold{
+			Machine: machine, RelayID: onceID, Stalled: stallRefsOf(msg)})
+		res.holdLease = lease
+		res.holdAt = lease.at
 		if err != nil {
 			return superviseRoundReply{}, false, beforeNodeWrite(DeviceAssistantSend, err)
 		}

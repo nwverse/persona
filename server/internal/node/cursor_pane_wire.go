@@ -147,11 +147,8 @@ func (n *Node) cursorPaneCall(ctx context.Context, method, id string, a host.Age
 		var p cursor.ECursorItemsParams
 		_ = json.Unmarshal(params, &p)
 		notice := i18n.T(i18n.From(ctx), "node-cursor.pane_unlinked")
-		items := []proto.Item{{ID: cursorAgent + "#0", Seq: 1, Role: "system", Kind: "notice", Text: notice, TS: time.Now().UTC()}}
-		if p.UserInputs {
-			items = []proto.Item{}
-		}
-		return map[string]any{"items": items, "has_more": false, "history": cursorAgent + "-pane:" + id, "to_seq": 1}, nil, true
+		items := cursor.UnlinkedPaneItems(cursorAgent, notice, time.Now(), p.UserInputs)
+		return map[string]any{"items": items, "has_more": false, "history": cursor.UnlinkedPaneHistory(cursorAgent, id), "to_seq": 1}, nil, true
 	}
 	return n.cursorReadCalls(ctx, method, id, params, snap, info, false)
 }

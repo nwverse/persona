@@ -3,6 +3,7 @@ import { setPublishedImageLimits } from "./image-limits";
 import { forgetSentHistory } from "./send-history";
 import { availableConversation, clearConversationDeletions, conversationDeleted, conversationKeyDeleted, deletedConversation, hasDeletedConversations, rememberConversationDeleted } from "./conversation-deleted";
 import { compatibleEnvelope, setCompatibilityFeatures } from "./compatibility";
+import { noteSignInRecovered } from "./sign-in-preservation";
 // App-wide state: what the hub pushes over the WebSocket (machines, sessions, interactions), plus the assistant.
 // Views read it with useStore(selector); per-session item streams go to listeners (ChatView subscribes).
 
@@ -61,6 +62,7 @@ import {
   type WaitingCard,
   TASK_INCLUDE_OWNER_ROWS,
   TASK_OWNER_ROWS_HEADER,
+  TASK_CLOSE_GUARD_HEADER,
   PERSONAL_TODOS_MODULE_FEATURE,
   TASK_WORKSPACE_MODULE_FEATURE,
 } from "./todo-domain-wire";
@@ -166,6 +168,8 @@ export interface State {
   /** Pinned spaces / agents (GET /pins): the top of the Agents list. */
   pins: AgentPins;
   loaded: boolean;
+  /** Monotonic account reset generation (reset()); clears login-scoped observations. */
+  rev: number;
   launches: Record<string, AgentLaunch>;
   /** Messages other pages sent for a conversation (`mid/sid`), shown there until the transcript has them (lib/outbox.ts). */
   outbox: Record<string, OutboxEntry[]>;
@@ -276,6 +280,7 @@ let state: State = {
   mutes: { spaces: [], sessions: [], allowed: [] },
   pins: NO_PINS,
   loaded: false,
+  rev: 0,
   launches: {},
   outbox: {},
   ...emptyTodoRead(),
@@ -1233,6 +1238,8 @@ export function connect() {
     } finally {
       pushing = false;
     }
+    // "*" reaches observers that must see each committed message before view notifications coalesce per frame.
+    hubListeners.get("*")?.forEach((listener) => listener(msg));
   };
   sock.onclose = (ev) => {
     if (ws === sock) directionTreeAwaitsHello(false); // no hello: whoever waited for the tree reads it now
@@ -1535,6 +1542,7 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
   cursor = msg.type === "hello" ? afterHello(cursor, msg) : afterEvent(cursor, msg);
   switch (msg.type) {
     case "hello": {
+      noteSignInRecovered();
       receiptOwner = msg.message_send_state === 1 ? credentialOwner() : undefined;
       setPublishedImageLimits(msg.image_limits);
       // Manual mark as read (#7356): read the hub's switch again (another hub, or one that came back, may say otherwise)
@@ -2559,6 +2567,7 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
   // Page the active domain to the whole open list the legacy `/todos` backbone carried (the Core route caps one
   // page at 200). A safety bound keeps a pathological cursor from looping; the closed window stays bounded below.
   // The include opt-in repeats on every cursor page: the cursor binds to the owner_rows projection.
+  let activeCloseGuardHonored = true;
   for (let page = 0; page < 10; page += 1) {
     let pageBody: DomainTasksPage;
     let pageHonored = false;
@@ -2569,6 +2578,7 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
         headers: tasksHeaders,
         onResponse: (headers) => {
           pageHonored = headers?.get(TASK_OWNER_ROWS_HEADER) === "1";
+          if (headers?.get(TASK_CLOSE_GUARD_HEADER) !== "1") activeCloseGuardHonored = false;
           if (page === 0) {
             tasksEtag = headers?.get("ETag") ?? "";
             tasksRevision = headers?.get("X-Persona-Tasks-Revision") ?? "";
@@ -2613,15 +2623,20 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
     );
     await Promise.all(managerIds.map(async (manager) => {
       try {
+        let closedCloseGuard = false;
         const closedPage = await api<DomainTasksPage>("/tasks", {
           // include=owner_rows keeps the closed owner-only rows and mints a cursor bound to that projection; the
           // matching loadOlderClosed replay sends the same include (the server rejects a cursor across projections).
           query: { filter: "closed", limit: TODO_LIST_CLOSED_LIMIT, include: TASK_INCLUDE_OWNER_ROWS },
           dedupe,
           headers: stampedHeaders(manager),
+          onResponse: (headers) => {
+            closedCloseGuard = headers?.get(TASK_CLOSE_GUARD_HEADER) === "1";
+          },
         });
         for (const summary of Array.isArray(closedPage.tasks) ? closedPage.tasks : []) {
-          closedTasks.push(taskSummaryToTodo(summary));
+          const row = taskSummaryToTodo(summary);
+          closedTasks.push(closedCloseGuard ? { ...row, close_guard_known: true } : row);
         }
         closedCursors[manager] = closedPage.next_cursor
           ? { next_cursor: closedPage.next_cursor, has_more: true }
@@ -2658,8 +2673,9 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
 
   const [details, closedWindow, personalRows, board] = await Promise.all([detailsPromise, closedWindowPromise, personalPromise, boardPromise]);
   const { closedTasks, closedCursors } = closedWindow;
+  const activeRows = enrichDomainTaskRows(activeTasks, details);
   const coreRows = [
-    ...enrichDomainTaskRows(activeTasks, details),
+    ...(activeCloseGuardHonored ? activeRows.map((row) => ({ ...row, close_guard_known: true })) : activeRows),
     ...closedTasks,
   ];
 
@@ -3770,6 +3786,7 @@ export function reset() {
     pins: NO_PINS,
     ...emptyTodoRead(),
     loaded: false,
+    rev: state.rev + 1,
     hubProtocol: 0,
     minClientProtocol: 0,
     minAppBuild: 0,

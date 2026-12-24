@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/notifygate"
+	"github.com/nwverse/persona/server/internal/assistant/outboundcomposeadapt"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/phonetools"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
@@ -42,17 +43,12 @@ import (
 	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
-// The nodes' MCP tools (mcp.tools / mcp.call): an assistant conversation's or an agent's Persona tools. The manager
-// lists and routes them: the phone's (the hub runs them on the connected phone), the connectors', Cua's and ego's
-// (the extensions', in this process: ExtensionTools, internal/extmgr), and the assistant's own (here). The skills' gated commands' settings go to
-// the assistant's machine only (assistant.lark).
+// The nodes' MCP tools (mcp.tools / mcp.call): phone, extension, and assistant tools; gated-command settings go via assistant.lark.
 
 // runtimeCLITool is the DEBUG app's own channel, for the user's scripts only: never a node's.
 const runtimeCLITool = "phone_runtime_cli"
 
-// mcpTools are the tools of an assistant conversation or an agent: the phone's, then those of the connectors that
-// are ok and give their tools to agents too (mail); for the assistant also its own, then Cua's, ego's and those of
-// the connectors only it gets (Feishu, GitHub…).
+// mcpTools lists phone, extension, and assistant/agent MCP tools for a session.
 func (s *Service) mcpTools(ctx context.Context, assistant bool) []proto.Tool {
 	tools, _, _ := s.mcpCatalog(ctx, assistant)
 	return tools
@@ -80,7 +76,7 @@ func (s *Service) mcpCatalog(ctx context.Context, assistant bool) ([]proto.Tool,
 			tools = withClubAgentTodoArgs(tools) // todo_id / todo_title on club_agent_start and club_agent_send (club_agent_runs.go)
 		}
 	}
-	tools = append(tools, s.fileTransferTools(ctx)...) // file_transfer, unless agents.file_transfer is off (file_transfer.go)
+	tools = append(tools, slices.Concat(s.fileTransferTools(ctx), s.outboundComposers().DocPrepareTools(ctx))...)
 	return localizedMCPTools(tools, s.toolLanguage(ctx)), agents, assistantOnly
 }
 
@@ -421,6 +417,10 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	if name == fileTransferTool { // Agents' and assistant conversations' alike (file_transfer.go)
 		return s.fileTransferToolCall(ctx, machine, session, args, assistant)
 	}
+	if name == outboundcomposeadapt.DocPrepareToolName {
+		tooltelemetry.RecognizeTool(ctx, name)
+		return s.outboundComposers().CallDocPrepareTool(ctx, machine, session, args)
+	}
 	if name == expandEventTool {
 		return s.logicalHistory().Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
 	}
@@ -692,9 +692,7 @@ func (s *Service) isOwnTool(ctx context.Context, name string) bool {
 	return slices.ContainsFunc(s.Tools(ctx), func(tool proto.Tool) bool { return tool.Name == name })
 }
 
-// assistantLark is what the assistant's machine gets for its skills' commands (proto.AssistantLark): lark-cli's
-// settings and rules, and the plugins' command gates (the hub's, app.call hub). The default assistant machine gets the
-// full configuration. Other machines receive credential-free relay metadata.
+// assistantLark returns proto.AssistantLark for machine (full config on default assistant machine; relay metadata elsewhere).
 func (s *Service) assistantLark(ctx context.Context, machine string) (proto.AssistantLark, error) {
 	var cfg proto.AssistantLark
 	if s.ext != nil {
@@ -705,7 +703,7 @@ func (s *Service) assistantLark(ctx context.Context, machine string) (proto.Assi
 	}
 	st := s.settings(ctx)
 	hello := s.hello(ctx)
-	cfg = cfg.WithApprovalSettings(s.commandGate.Policy(), outboundvoice.WireGateMode(outboundVoiceGateMode(s, ctx)), st.ApprovalInlinePreview, st.ApprovalInlinePreviewMaxChars).WithAutoMemoryOff(hello.Assistant.AutoMemoryOff || s.knowledge.MemoryRetainConfigured()).WithPrimaryMemoryWriter(s.knowledge.MemoryRetainConfigured())
+	cfg = cfg.WithApprovalSettings(s.commandGate.Policy(), outboundvoice.WireGateMode(outboundVoiceGateMode(s, ctx)), st.ApprovalInlinePreview, st.ApprovalInlinePreviewMaxChars).WithOutboundDocBriefMode(outboundcomposeadapt.WireComposeMode(outboundDocBriefMode(s, ctx))).WithAutoMemoryOff(hello.Assistant.AutoMemoryOff || s.knowledge.MemoryRetainConfigured()).WithPrimaryMemoryWriter(s.knowledge.MemoryRetainConfigured())
 	var extraDirs func(context.Context) []string
 	if s.knowledge != nil {
 		extraDirs = s.knowledge.ExtraDirs
@@ -733,10 +731,7 @@ func (s *Service) toolLanguage(ctx context.Context) string {
 	return string(s.lang(ctx))
 }
 
-// The external sources' side of the root package (#7891, internal/assistant/externalsources): the component on a
-// Service and the names the rest of the package reads it by. The component holds no state of its own, so a Service
-// makes it at each use, a Service a test builds as a literal too, and keeps no field for it.
-
+// externalSources constructs the stateless externalsources component (#7891).
 func (s *Service) externalSources() *externalsources.Component {
 	return assembly.NewExternalSources(s, s, assembly.ExternalSourcesPorts{
 		AuditFleetAutonomy:            s.auditFleetAutonomy,
