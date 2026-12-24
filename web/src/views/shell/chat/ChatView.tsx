@@ -49,7 +49,7 @@ import { useCodexThread, waitsForFirstMessage } from "../../../lib/codex-waiting
 import { useManualRead } from "../../../lib/manual-read";
 import { foldRows } from "../../../lib/folded-rows";
 import { PREVIEW_FEATURE } from "../../../lib/preview-link";
-import { buildTaskIndex, loopCadence, loopNext, stableSubagents, STOP_LOOP_MESSAGE, subagentCall, subagentCardKey, subagentTitle, terminalCalls, type TaskIndex } from "../../../lib/tasks";
+import { backgroundRowEvidence, buildTaskIndex, loopCadence, loopNext, stableSubagents, STOP_LOOP_MESSAGE, subagentCall, subagentCardKey, subagentTitle, terminalCalls, type TaskIndex } from "../../../lib/tasks";
 import { runStep, sameStep, turnDone, type RunStep } from "../../../lib/run-step";
 import { stabilizeLines, stableValue } from "../../../lib/stable-lines";
 import { spawnedChild, workLineStyle } from "../../../lib/work-groups";
@@ -3877,7 +3877,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     [revealTargetItem, lines, tr.items]);
   const limitOn = limitLine ? lines.reduce((id, line) => (line.kind === "apiError" ? line.id : id), "") : "";
   const lastTasks = useRef<TaskIndex | undefined>(undefined);
-  const tasks = useMemo(() => stableValue(lastTasks.current, buildTaskIndex(tr.items, session?.background_ended)), [tr.items, session?.background_ended]);
+  const tasks = useMemo(() => stableValue(lastTasks.current, buildTaskIndex(tr.items, session?.background_ended, backgroundRowEvidence(session))), [tr.items, session]);
   lastTasks.current = tasks;
   // Only lightweight positions are fetched for navigation; older transcript bodies wait for a selection.
   // Persona's chats mark each question's state on the rail (#13021), which then also works on touch screens

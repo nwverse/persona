@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { parseAPIError } from "./api-errors";
-import { agentStatus, attachedAgentNotices, buildTaskIndex, isLaunchReceipt, loopCadence, loopLabel, loopNext, loopShortLabel, stableSubagents, taskBadge, taskPill, terminalCalls, wakeSummary } from "./tasks";
+import { agentStatus, attachedAgentNotices, backgroundRowEvidence, buildTaskIndex, isLaunchReceipt, loopCadence, loopLabel, loopNext, loopShortLabel, stableSubagents, taskBadge, taskPill, terminalCalls, wakeSummary } from "./tasks";
 import { agentSummary, loopTask, modelChipLabel, subagentEnded } from "./task-more";
-import type { BackgroundTask, Item, Subagent } from "./types";
+import type { BackgroundTask, Item, Session, Subagent } from "./types";
 import type { Step } from "./turns";
 import * as tasksModule from "./tasks";
 
@@ -83,6 +83,61 @@ describe("buildTaskIndex", () => {
     const ended: BackgroundTask[] = [{ id: "bn1", kind: "shell", status: "killed", ended_at: "2026-12-24T13:48:03Z" }];
     const x = buildTaskIndex(items, ended);
     expect(taskBadge(x.notes.get("call1") ?? []).text).toBe("后台 · 已完成");
+  });
+
+  const launched = (call: string, id: string, startedAt: string, command = "sleep 55"): Item[] => [
+    { id: `${call}#0`, seq: 1, ts: startedAt, role: "assistant", kind: "tool_use", tool_use_id: call, tool_name: "Bash", tool_input: { command, description: "后台等待", run_in_background: true } },
+    { id: `${call}r#0`, seq: 2, ts: startedAt, role: "user", kind: "tool_result", tool_use_id: call, text: `Command running in background with ID: ${id}. Output is being written to: /tmp/${id}.output` },
+  ];
+
+  it("settles a stopped task after its ended outcome aged out of the node's 8-entry list", () => {
+    // Nine later tasks finished and pushed bn1 out of BackgroundEnded; the full session row still says it is absent
+    // from the running list and is newer than the launch, so the badge must not fall back to Running.
+    const items = launched("call1", "bn1", "2026-12-24T13:48:00Z");
+    const laterEnded: BackgroundTask[] = Array.from({ length: 9 }, (_, i) => ({
+      id: `bn${i + 10}`, kind: "shell", status: "completed",
+      started_at: "2026-12-24T13:50:00Z", ended_at: `2026-12-24T13:5${i}:00Z`,
+    }));
+    const x = buildTaskIndex(items, laterEnded, { complete: true, background: [], updated_at: "2026-12-24T13:59:00Z" });
+    expect(taskBadge(x.notes.get("call1") ?? []).text).toBe("后台 · 已结束");
+  });
+
+  it("keeps a task that is still in the full row's running list as running", () => {
+    const items = [
+      ...launched("call1", "bn1", "2026-12-24T13:48:00Z"),
+      ...launched("call2", "bn2", "2026-12-24T13:48:01Z", "sleep 90"),
+    ];
+    const x = buildTaskIndex(items, [], {
+      complete: true,
+      background: [{ id: "bn2", kind: "shell", started_at: "2026-12-24T13:48:01Z" }],
+      updated_at: "2026-12-24T13:59:00Z",
+    });
+    expect(taskBadge(x.notes.get("call1") ?? []).text).toBe("后台 · 已结束");
+    expect(taskBadge(x.notes.get("call2") ?? []).text).toBe("后台 · 进行中");
+  });
+
+  it("does not infer an end from a bounded summary or delta row", () => {
+    const items = launched("call1", "bn1", "2026-12-24T13:48:00Z");
+    const x = buildTaskIndex(items, [], { complete: false, background: [], updated_at: "2026-12-24T13:59:00Z" });
+    expect(taskBadge(x.notes.get("call1") ?? []).text).toBe("后台 · 进行中");
+  });
+
+  it("does not flash ended before the node's running list caught up with a fresh launch", () => {
+    const items = launched("call1", "bn1", "2026-12-24T13:48:00Z");
+    // Row predates the launch result: its empty background list is stale, not proof of termination.
+    const x = buildTaskIndex(items, [], { complete: true, background: [], updated_at: "2026-12-24T13:47:50Z" });
+    expect(taskBadge(x.notes.get("call1") ?? []).text).toBe("后台 · 进行中");
+  });
+
+  it("only reconciles with evidence from a complete loaded session row", () => {
+    const items = launched("call1", "bn1", "2026-12-24T13:48:00Z");
+    expect(backgroundRowEvidence(undefined)).toBeUndefined();
+    expect(backgroundRowEvidence({ ...({ machine_id: "m", session_id: "s" } as Session), waiting: true })).toBeUndefined();
+    // An unmarked row object (e.g. a legacy list or delta replacement) is not complete evidence either.
+    const plain = { machine_id: "m", session_id: "s", background: [], updated_at: "2026-12-24T13:59:00Z" } as Session;
+    expect(backgroundRowEvidence(plain)).toBeUndefined();
+    const x = buildTaskIndex(items, [], backgroundRowEvidence(plain));
+    expect(taskBadge(x.notes.get("call1") ?? []).text).toBe("后台 · 进行中");
   });
 });
 

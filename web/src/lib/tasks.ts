@@ -4,7 +4,8 @@
 // are in lib/task-more.ts, which loads with them.
 
 import { formatDate, t } from "../i18n";
-import type { BackgroundTask, Item, LoopInfo, Subagent, TaskNote } from "./types";
+import { isCompleteSessionRow } from "./complete-session-rows";
+import type { BackgroundTask, Item, LoopInfo, Session, Subagent, TaskNote } from "./types";
 import type { Step } from "./turns";
 import type { AgentStatus } from "./work-groups";
 import { launchedBy } from "./task-association";
@@ -34,13 +35,32 @@ export function emptyTaskIndex(): TaskIndex {
 }
 
 /** Terminal outcomes the node retains per session. A stop can kill the Claude process before its task-notification
- *  is projected as an item: the transcript keeps that notification only as a queue-operation line (#…), so the
+ *  is projected as an item: the transcript keeps that notification only as a queue-operation line, so the full
  *  session row's `background_ended` is the authoritative outcome the call badge must fall back to. */
 const RETAINED_OUTCOME_STATUSES = new Set(["completed", "failed", "killed", "stopped", "ended"]);
 
-export function buildTaskIndex(items: Item[], ended: BackgroundTask[] = []): TaskIndex {
+/** Evidence from a complete (non-summary) session row for reconciling tasks whose retained outcome aged out.
+ *  Summary/delta rows omit both `background` and `background_ended` and must not be used as proof of absence. */
+export interface BackgroundRowEvidence {
+  /** The row is a complete session lookup/list row: it carries `background` and `background_ended`. */
+  complete: boolean;
+  /** Tasks the node still lists as running. */
+  background?: BackgroundTask[];
+  /** The row's last activity time; only a row at least as new as the launch proves the list caught up. */
+  updated_at?: string;
+}
+
+/** Evidence from a session row loaded as a complete detail/full row. Bounded summaries, legacy list rows, delta
+ *  upserts and an unloaded session must never prove a task ended; the turn ending never does either. */
+export function backgroundRowEvidence(session: Session | undefined): BackgroundRowEvidence | undefined {
+  if (!session || !isCompleteSessionRow(session)) return undefined;
+  return { complete: true, background: session.background, updated_at: session.updated_at };
+}
+
+export function buildTaskIndex(items: Item[], ended: BackgroundTask[] = [], row?: BackgroundRowEvidence): TaskIndex {
   const x = emptyTaskIndex();
   const byTask = new Map<string, string>();
+  const taskOfCall = new Map<string, string>();
   const uses = new Map<string, Item>();
   const describe = (call: string) => {
     const use = uses.get(call);
@@ -55,6 +75,7 @@ export function buildTaskIndex(items: Item[], ended: BackgroundTask[] = []): Tas
       const id = launchedBy(it);
       if (id) {
         byTask.set(id, it.tool_use_id);
+        taskOfCall.set(it.tool_use_id, id);
         x.started.add(it.tool_use_id);
       }
     }
@@ -76,15 +97,16 @@ export function buildTaskIndex(items: Item[], ended: BackgroundTask[] = []): Tas
       x.reports.set(call, [...(x.reports.get(call) ?? []), it]);
     }
   }
+  const terminalNoteFor = (call: string): TaskNote | undefined => {
+    const last = [...(x.notes.get(call) ?? [])].reverse().find((n) => n.status !== "event");
+    return last && RETAINED_OUTCOME_STATUSES.has(last.status ?? "") ? last : undefined;
+  };
   // Retained outcomes only settle a call whose loaded items show no terminal notice yet. An outcome without a call
   // in the window is never attached to another call; a terminal notice already in items wins over the row.
   for (const t of ended) {
     if (!t.id || !RETAINED_OUTCOME_STATUSES.has(t.status ?? "")) continue;
     const call = byTask.get(t.id);
-    if (!call) continue;
-    const notes = x.notes.get(call) ?? [];
-    const last = [...notes].reverse().find((n) => n.status !== "event");
-    if (last && RETAINED_OUTCOME_STATUSES.has(last.status ?? "")) continue;
+    if (!call || terminalNoteFor(call)) continue;
     describe(call);
     const note: TaskNote = {
       kind: t.kind || "task",
@@ -94,7 +116,28 @@ export function buildTaskIndex(items: Item[], ended: BackgroundTask[] = []): Tas
       exit_code: t.exit_code,
       output_file: t.output_file,
     };
-    x.notes.set(call, [...notes, note]);
+    x.notes.set(call, [...(x.notes.get(call) ?? []), note]);
+  }
+  // The node retains only the last few ended outcomes, so an old stopped task can age out of `background_ended`.
+  // A complete, current row that no longer lists its id is evidence it is gone; without a terminal status we can
+  // only say "ended", never "completed". Summary/delta rows, stale rows and unknown row age prove nothing.
+  if (row?.complete) {
+    const updated = Date.parse(row.updated_at ?? "");
+    const running = new Set((row.background ?? []).map((t) => t.id));
+    for (const call of x.started) {
+      if (terminalNoteFor(call)) continue;
+      const id = taskOfCall.get(call);
+      if (!id || running.has(id)) continue;
+      const launchedAt = Date.parse(x.startedAt.get(call) ?? "");
+      if (!Number.isFinite(updated) || !Number.isFinite(launchedAt) || updated < launchedAt) continue;
+      const use = uses.get(call);
+      if (use?.tool_name !== "Bash" && use?.tool_name !== "Monitor") continue;
+      describe(call);
+      x.notes.set(call, [
+        ...(x.notes.get(call) ?? []),
+        { kind: use?.tool_name === "Monitor" ? "monitor" : "shell", status: "ended", task_id: id, title: "" },
+      ]);
+    }
   }
   return x;
 }
