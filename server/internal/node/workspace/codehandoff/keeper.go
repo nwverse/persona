@@ -58,7 +58,9 @@ type Deps interface {
 	// Live are the running sessions with their folders.
 	Live() map[string]string
 	// Terminal reports whether a start goes to a terminal Agent, whose mode and environment this node sets itself.
-	Terminal(ctx context.Context, kind, launcher string) bool
+	Terminal(ctx context.Context, kind, launcher, agentType string) bool
+	// CurrentID is the id a session goes by now, when the given one is an earlier id of it.
+	CurrentID(session string) string
 	Logf(format string, args ...any)
 }
 

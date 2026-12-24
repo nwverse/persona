@@ -88,11 +88,13 @@ func (d handoffDeps) StopSession(ctx context.Context, id string, onlyIdle bool) 
 }
 
 // Terminal reports whether a start goes to a terminal Agent, whose permission modes and environment this node sets itself.
-func (d handoffDeps) Terminal(ctx context.Context, kind, launcher string) bool {
+func (d handoffDeps) Terminal(ctx context.Context, kind, launcher, agentType string) bool {
 	_, engine := engineRuntimes[cmp.Or(kind, d.n.defaultKind())]
 	runtime, _ := d.n.startRuntimeIn(withStartHost(ctx, kind), launcher)
-	return !engine && runtime == nil && launcherAgentType(launcher) != cursorAgent && !isDesktopLauncher(launcher) && !isCodexAppLauncher(launcher) && !proto.IsExternalLauncher(launcher)
+	return !engine && runtime == nil && d.n.startAgentType(launcher, agentType) != cursorAgent && launcherAgentType(launcher) != cursorAgent && !isDesktopLauncher(launcher) && !isCodexAppLauncher(launcher) && !proto.IsExternalLauncher(launcher)
 }
+
+func (d handoffDeps) CurrentID(id string) string { return d.n.resolveAlias(id) }
 
 // SessionFolder is the folder a session was started in, also one that has another id since.
 func (d handoffDeps) SessionFolder(id string) string {

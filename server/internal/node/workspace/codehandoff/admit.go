@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	wire "github.com/nwverse/persona/server/internal/repositorywire"
 )
 
@@ -83,6 +84,7 @@ type call struct {
 	Cwd             string `json:"cwd"`
 	Host            string `json:"host"`
 	Launcher        string `json:"launcher"`
+	AgentType       string `json:"agent_type"`
 	PermissionMode  string `json:"permission_mode"`
 	PlanThen        string `json:"plan_then"`
 	EnforceReadonly bool   `json:"enforce_readonly"`
@@ -92,7 +94,7 @@ type call struct {
 func gives(method string) bool {
 	return devicewire.IsSessionStart(method) || strings.HasPrefix(method, "session.send") || strings.HasPrefix(method, "session.a2a.") ||
 		strings.HasPrefix(method, "session.fork") || strings.HasPrefix(method, "session.clear") || strings.HasPrefix(method, "session.side") ||
-		slices.Contains([]string{"session.keys", "assistant.send", "assistant.warm", "terminal.input"}, method) ||
+		slices.Contains([]string{"session.keys", nodeproto.SourceSend, "assistant.send", "assistant.warm", "terminal.input"}, method) ||
 		strings.HasPrefix(method, "panes.") || strings.HasPrefix(method, "tabs.")
 }
 
@@ -166,7 +168,7 @@ func (k *Keeper) CheckStart(folder, mode string) error {
 	if err != nil || !inside {
 		return err
 	}
-	if r.Phase != wire.CodeHandoffActive || !k.now().Before(r.Grant.ExpiresAt) {
+	if r.Phase != wire.CodeHandoffActive || r.Reason != "" || !k.now().Before(r.Grant.ExpiresAt) {
 		return closedRefusal(r)
 	}
 	if mode == "" {
@@ -188,7 +190,7 @@ func modeRefusal(r *record, mode string) error {
 // another does, as after a clear, when the Agent goes on under a new id.
 func (k *Keeper) twice(r *record, session string) bool {
 	live := k.deps.Live()
-	if _, runs := live[session]; runs || session == "" || r.Grant.Delegate {
+	if _, runs := live[k.deps.CurrentID(session)]; runs || session == "" || r.Grant.Delegate {
 		return false
 	}
 	for _, folder := range live {
@@ -263,7 +265,7 @@ func (k *Keeper) admitStart(ctx context.Context, found *record, c call, inside b
 	if err := modesFit(r, c.PermissionMode, c.PlanThen); err != nil {
 		return params, pass, err
 	}
-	if !k.deps.Terminal(ctx, c.Host, c.Launcher) {
+	if !k.deps.Terminal(ctx, c.Host, c.Launcher, c.AgentType) {
 		return params, pass, refuse(wire.CodeHandoffDenied, "a handed-off copy opens only with an Agent this computer can hold to the grant and stop: choose a terminal launcher")
 	}
 	again := c.ResumeSessionID != "" && k.holds(r, c.ResumeSessionID)
@@ -298,7 +300,7 @@ func holdTo(a wire.CodeHandoffAccess, c call, params json.RawMessage) (json.RawM
 		return params, err
 	}
 	set := map[string]any{"permission_mode": cmp.Or(c.PermissionMode, wire.CodeHandoffModes(a)[0]), "enforce_readonly": c.EnforceReadonly || a != wire.CodeHandoffEdit,
-		"cwd": c.Cwd, "plan_then": c.PlanThen, "resume_session_id": c.ResumeSessionID, "session_id": c.SessionID, "host": c.Host, "launcher": c.Launcher}
+		"cwd": c.Cwd, "plan_then": c.PlanThen, "resume_session_id": c.ResumeSessionID, "session_id": c.SessionID, "host": c.Host, "launcher": c.Launcher, "agent_type": c.AgentType}
 	for name := range fields {
 		for known := range set {
 			if strings.EqualFold(name, known) {
@@ -337,13 +339,13 @@ func (k *Keeper) started(id wire.CodeHandoffID, session string, none bool) {
 		r.StartingAt = time.Time{}
 		if session != "" && !slices.Contains(r.Sessions, session) {
 			r.Sessions = append(r.Sessions, session)
-			if r.Phase != wire.CodeHandoffActive { // it was closed while the session came up
+			if r.Phase != wire.CodeHandoffActive || r.Reason != "" { // it was closed while the session came up
 				r.ToStop = append(r.ToStop, session)
 			}
 		}
 		err = k.save(r)
 	}
-	if err == nil && r.Phase != wire.CodeHandoffActive {
+	if err == nil && (r.Phase != wire.CodeHandoffActive || r.Reason != "") {
 		err = k.stop(context.Background(), r, false)
 	}
 	if err != nil {

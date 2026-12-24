@@ -1,6 +1,7 @@
 package codehandoff
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,6 +31,7 @@ type testDeps struct {
 	stopped []string
 	live    map[string]string // the running sessions and their folders
 	busy    bool              // a session is in a turn, so an idle stop leaves it
+	alias   map[string]string // earlier ids
 	stuck   bool              // no session stops
 	runtime bool              // starts go to another program than a terminal Agent
 }
@@ -54,10 +56,13 @@ func (d *testDeps) Expand(path string) string {
 	}
 	return path
 }
-func (d *testDeps) SessionFolder(id string) string                { return d.live[id] }
-func (d *testDeps) Live() map[string]string                       { return maps.Clone(d.live) }
-func (d *testDeps) Terminal(context.Context, string, string) bool { return !d.runtime }
-func (d *testDeps) Logf(format string, args ...any)               { d.t.Logf(format, args...) }
+func (d *testDeps) SessionFolder(id string) string { return d.live[id] }
+func (d *testDeps) Live() map[string]string        { return maps.Clone(d.live) }
+func (d *testDeps) Terminal(_ context.Context, _, _, agentType string) bool {
+	return !d.runtime && agentType != "cursor"
+}
+func (d *testDeps) CurrentID(id string) string      { return cmp.Or(d.alias[id], id) }
+func (d *testDeps) Logf(format string, args ...any) { d.t.Logf(format, args...) }
 
 func runGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
@@ -1220,6 +1225,9 @@ func TestAFolderThatCannotBeReadDoesNotKeepTheCopyOpen(t *testing.T) {
 		t.Errorf("stopped %v", r.workDeps.stopped)
 	}
 	r.refusedStart("after a revocation that got stuck", "session.start", map[string]any{"cwd": tree})
+	if err := r.work.CheckStart(tree, "default"); err == nil {
+		t.Error("the last look lets a start through")
+	}
 }
 
 func TestAMessageDoesNotWakeASecondSession(t *testing.T) {
@@ -1231,6 +1239,16 @@ func TestAMessageDoesNotWakeASecondSession(t *testing.T) {
 		t.Errorf("the one session cannot be woken: %v", err)
 	}
 	r.workDeps.live["s2"] = tree
-	_, _, err := r.admit("session.send", map[string]any{"session_id": "s1"})
-	wantCode(t, err, wire.CodeHandoffDenied)
+	for _, method := range []string{"session.send", "session.source_send"} {
+		_, _, err := r.admit(method, map[string]any{"session_id": "s1"})
+		wantCode(t, err, wire.CodeHandoffDenied)
+	}
+	r.workDeps.alias = map[string]string{"s1": "s2"} // the same session after all
+	if _, _, err := r.admit("session.source_send", map[string]any{"session_id": "s1"}); err != nil {
+		t.Errorf("a message under the earlier id: %v", err)
+	}
+	r.refusedStart("Cursor by its type", "session.start", map[string]any{"cwd": tree, "launcher": "other", "agent_type": "cursor"})
+	must[*wire.CodeHandoffState](t)(r.work.Shut(t.Context(), wire.CodeHandoffSealRequest{ID: testID}))
+	_, _, err := r.admit("session.source_send", map[string]any{"session_id": "s1"})
+	wantCode(t, err, wire.CodeHandoffClosed)
 }
