@@ -753,9 +753,8 @@ func TestResumedNoNewWorkRejectsMachineWrittenReviews(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, _, database, todoID, sid := setupReopenDeadlockEnv(t, "")
 			ctx := t.Context()
-			s.Close()
+			database, todoID, sid := setupBackdatedResumedTask(t, base.Add(-11*time.Minute))
 
 			if _, err := database.LinkTodoAgent(ctx, todoID, "box", sid, "Worker", "/code/app", "claude", "", base.Add(-10*time.Minute)); err != nil {
 				t.Fatal(err)

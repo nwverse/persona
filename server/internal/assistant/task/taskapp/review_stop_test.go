@@ -183,9 +183,8 @@ func TestReviewResumedNoNewWork(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	mk := func(startInFlight, settling, heard, timer, unconf, autoRun, roundRefuses, sendAfter, unjudged bool, linkedAt time.Time) func() bool {
-		return ReviewResumedNoNewWork(ctx, 1, resumed,
-			startInFlight, settling, heard, timer, unconf, autoRun, func() bool { return roundRefuses }, sendAfter, unjudged,
+	mk := func(taskBlocked, roundRefuses bool, linkedAt time.Time) func() bool {
+		return ReviewResumedNoNewWork(ctx, 1, resumed, taskBlocked, func() bool { return roundRefuses },
 			func(int) (string, string, time.Time) { return "box", "pane-1", linkedAt },
 			func(context.Context, string) ([]proto.Session, map[string]bool, bool, error) {
 				return rows, nil, complete, nil
@@ -201,7 +200,7 @@ func TestReviewResumedNoNewWork(t *testing.T) {
 		)
 	}
 
-	proof := mk(false, false, false, false, false, false, false, false, false, t0)
+	proof := mk(false, false, t0)
 	if proof == nil || !proof() {
 		t.Fatal("stopped aliased session with no new work must permit review")
 	}
@@ -226,47 +225,38 @@ func TestReviewResumedNoNewWork(t *testing.T) {
 		t.Fatal("reconnect must invalidate proof at write boundary")
 	}
 
-	// Task-level guards must refuse.
-	if mk(true, false, false, false, false, false, false, false, false, t0) != nil ||
-		mk(false, true, false, false, false, false, false, false, false, t0) != nil ||
-		mk(false, false, true, false, false, false, false, false, false, t0) != nil ||
-		mk(false, false, false, true, false, false, false, false, false, t0) != nil ||
-		mk(false, false, false, false, true, false, false, false, false, t0) != nil ||
-		mk(false, false, false, false, false, true, false, false, false, t0) != nil ||
-		mk(false, false, false, false, false, false, true, false, false, t0) != nil ||
-		mk(false, false, false, false, false, false, false, true, false, t0) != nil ||
-		mk(false, false, false, false, false, false, false, false, true, t0) != nil ||
-		mk(false, false, false, false, false, false, false, false, false, resumed.Add(time.Second)) != nil {
+	// Task-level guards, roundRefuses, or post-resumed link must refuse.
+	if mk(true, false, t0) != nil || mk(false, true, t0) != nil || mk(false, false, resumed.Add(time.Second)) != nil {
 		t.Fatal("task-level guard must refuse no-new-work review bypass")
 	}
 
 	// Missing session, stale machine, incomplete list, working alias, or noNewWork=false must refuse.
 	fresh = false
-	if mk(false, false, false, false, false, false, false, false, false, t0) != nil {
+	if mk(false, false, t0) != nil {
 		t.Fatal("stale machine must refuse")
 	}
 	fresh, complete = true, false
-	if mk(false, false, false, false, false, false, false, false, false, t0) != nil {
+	if mk(false, false, t0) != nil {
 		t.Fatal("incomplete inventory must refuse")
 	}
 	complete, noNew = true, false
-	if mk(false, false, false, false, false, false, false, false, false, t0) != nil {
+	if mk(false, false, t0) != nil {
 		t.Fatal("noNewWork=false must refuse")
 	}
 	noNew = true
 	workingAlias := proto.Session{MachineID: "box", SessionID: "other", Status: proto.StatusWorking}
 	workingAlias.SetAliases([]string{"pane-1"})
 	rows = []proto.Session{row, workingAlias}
-	if mk(false, false, false, false, false, false, false, false, false, t0) != nil {
+	if mk(false, false, t0) != nil {
 		t.Fatal("working alias must refuse")
 	}
 	rows = nil
-	if mk(false, false, false, false, false, false, false, false, false, t0) != nil {
+	if mk(false, false, t0) != nil {
 		t.Fatal("missing session must refuse")
 	}
 	rows = []proto.Session{row}
 	cancel()
-	if mk(false, false, false, false, false, false, false, false, false, t0) != nil {
+	if mk(false, false, t0) != nil {
 		t.Fatal("cancelled context must refuse")
 	}
 }

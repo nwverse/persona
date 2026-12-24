@@ -1654,18 +1654,15 @@ func resumedNoNewWork(ctx context.Context, s *Service, t Todo) (func() bool, boo
 	_, _, lastRev := supervisionTimes(t.Supervision)
 	roundClosedAt, _ := roundClosed(ctx, s, t.ID, time.Time{})
 	checkCovers, checkAt := checkCoversTodo(t, &at)
-	return roundbind.ReviewNoNewWork(ctx, at, t.ReopenedAt, roundClosedAt, len(t.Supervision.Reviews),
-		func(i int) (time.Time, bool, bool) {
-			r, recBy := t.Supervision.Reviews[i], ""
-			if r.Evidence != nil {
-				recBy = r.Evidence.RecordedBy
-			}
-			return r.At, roundbind.IsSupervisorReviewBoundary(r.By, r.Verdict, r.WhyOwner, r.WaitingOn, r.OutwardPreviousState, r.Note, recBy, r.Automatic != nil, r.AgentWait != nil, r.Handoff != nil), r.Verdict == reviewRework
-		}, t.Supervision.FollowedUpAt, lastRev, extra,
-		checkCovers && s.taskWorkCurrent(t.ID, checkAt), checkAt, s.taskStartInFlight(t.ID), settling, heard, hasTimer, unconf,
-		t.Supervision.AutoReview != nil && t.Supervision.AutoReview.State == autoRunning,
-		known, e.State == turnBefore, e.State == turnDone,
-		e.Judged != nil && e.Judged.Err == "" && e.Judged.Skip == "" && e.JudgeFailures == 0 && e.deferredAction() == nil,
+	return roundbind.ReviewNoNewWork(ctx, at, t.ReopenedAt, roundClosedAt, len(t.Supervision.Reviews), func(i int) (time.Time, bool, bool) {
+		r, recBy := t.Supervision.Reviews[i], ""
+		if r.Evidence != nil {
+			recBy = r.Evidence.RecordedBy
+		}
+		return r.At, roundbind.IsSupervisorReviewBoundary(r.By, r.Verdict, r.WhyOwner, r.WaitingOn, r.OutwardPreviousState, r.Note, recBy, r.Automatic != nil, r.AgentWait != nil, r.Handoff != nil), r.Verdict == reviewRework
+	}, t.Supervision.FollowedUpAt, lastRev, extra, checkCovers && s.taskWorkCurrent(t.ID, checkAt), checkAt,
+		s.taskStartInFlight(t.ID) || settling || heard || hasTimer || unconf || t.Supervision.AutoReview != nil && t.Supervision.AutoReview.State == autoRunning,
+		known, e.State == turnBefore, e.State == turnDone, e.Judged != nil && e.Judged.Err == "" && e.Judged.Skip == "" && e.JudgeFailures == 0 && e.deferredAction() == nil,
 		e.Machine, e.Session, e.Key, e.Work, e.At, e.judgedAt(), e.JudgeFailures, e.deferredAction() != nil,
 		len(active), func(i int) (string, string, time.Time) {
 			return active[i].MachineID, active[i].SessionID, active[i].LinkedAt
@@ -1681,8 +1678,7 @@ func resumedNoNewWork(ctx context.Context, s *Service, t Todo) (func() bool, boo
 			return items, ok, key, endAt, closed, awaiting, interrupted, ok && e.sameUnnamed(c, items, turnClose{Key: key, At: endAt})
 		}, s.lastTurnItems, func(read func(context.Context, string, string) ([]proto.Item, bool)) bool {
 			return resumedRoundStopRead(ctx, s, t, at, read).Refuses()
-		}, s.roundLink(ctx, t),
-		func() bool { return resumedReviewStillCurrent(s, t.ID, at, active, mark, true) })
+		}, s.roundLink(ctx, t), func() bool { return resumedReviewStillCurrent(s, t.ID, at, active, mark, true) })
 }
 func reconcileStoppedResumedForAccept(ctx context.Context, s *Service, t Todo, readOnlyFallback bool) Todo {
 	roundbind.RunRecovering(&s.tasks.turns.mu, &s.tasks.turns.recovering, t.ID, func() bool { return s.tasks.turns.settling(t.ID) }, s.tasks.turns.recover.Enter, s.tasks.turns.recover.Done, func() {
@@ -2017,7 +2013,7 @@ func startMissedTurn(ctx context.Context, s *Service, id string, nativeLoop bool
 	s.tasks.completionMu.Lock()
 	defer s.tasks.completionMu.Unlock()
 	t, ok := s.todoNow(id)
-	if !ok || t.DoneAt != nil || closed && (roundbind.TurnPredatesRound(end.At, roundOpens(t)...) || turnClosedEarlier(ctx, s, t, source, end)) {
+	if !ok || t.DoneAt != nil || closed && ((t.Supervision == nil || t.Supervision.ResumedAt == nil) && roundbind.TurnPredatesRound(end.At, roundOpens(t)...) || turnClosedEarlier(ctx, s, t, source, end)) {
 		return time.Time{}, false
 	}
 	keepWait := t.waitReportedInTurn(items)

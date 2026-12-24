@@ -131,44 +131,29 @@ func stoppedForNoNewWork(c proto.Session, now time.Time) bool {
 		logicalrow.HasPendingInput(&c) || c.AwaitsReply || c.TurnErrorResumes {
 		return false
 	}
-	if c.Status == proto.StatusDone || c.Status == proto.StatusIdle {
-		return true
-	}
-	return ProvenStoppedRow(c)
+	return c.Status == proto.StatusDone || c.Status == proto.StatusIdle || ProvenStoppedRow(c)
 }
 
-// ReviewResumedNoNewWork checks every active link against complete inventories
-// and readable session transcripts when resumed_at still holds on a stopped task.
-// It returns a write-boundary recheck closure only when every active link is
-// reachable, listed, stopped, not linked after resumedAt, its readable
-// transcript positively proves no new work ran in the resumed round, and
-// roundRefuses (ResumedRoundStop) does not refuse the round.
+// ReviewResumedNoNewWork checks every active link against complete inventories and readable
+// session transcripts when resumed_at still holds on a stopped task, and gates on roundRefuses
+// (ResumedRoundStop). Returns a write-boundary recheck closure only when every check passes.
 func ReviewResumedNoNewWork(
-	ctx context.Context,
-	count int,
-	resumedAt time.Time,
-	startInFlight, settling, turnStartHeard, hasSettleTimer, unconfirmedStart, autoReviewRunning bool,
-	roundRefuses func() bool,
-	sendAfterResumed, unjudgedResumedLedger bool,
+	ctx context.Context, count int, resumedAt time.Time, taskBlocked bool, roundRefuses func() bool,
 	link func(int) (machine, sid string, linkedAt time.Time),
 	list func(context.Context, string) ([]proto.Session, map[string]bool, bool, error),
 	lookup func(string, string) (proto.Session, bool, error),
-	fresh func(string) bool,
-	epoch func(string) (uint64, time.Time),
-	queued func(string) int,
-	blocked func(proto.Session) bool,
-	recheckBlocked func(proto.Session) bool,
-	settledIn func(all []proto.Session, c proto.Session) bool,
-	noNewWork func(proto.Session) bool,
+	fresh func(string) bool, epoch func(string) (uint64, time.Time), queued func(string) int,
+	blocked, recheckBlocked func(proto.Session) bool,
+	settledIn func(all []proto.Session, c proto.Session) bool, noNewWork func(proto.Session) bool,
 ) func() bool {
-	if count == 0 || resumedAt.IsZero() || ctx.Err() != nil ||
-		startInFlight || settling || turnStartHeard || hasSettleTimer ||
-		unconfirmedStart || autoReviewRunning ||
-		sendAfterResumed || unjudgedResumedLedger {
+	if count == 0 || resumedAt.IsZero() || ctx.Err() != nil || taskBlocked {
 		return nil
 	}
-	connections := ParkConnections{}
-	lists := map[string][]proto.Session{}
+	type obsRow struct {
+		rev int64
+		at  time.Time
+	}
+	connections, lists, observed, matched, now := ParkConnections{}, map[string][]proto.Session{}, map[[2]string]obsRow{}, make([]proto.Session, 0, count), time.Now()
 	for i := range count {
 		m, id, linkedAt := link(i)
 		if m == "" || id == "" || linkedAt.After(resumedAt) || !fresh(m) || queued(id) > 0 {
@@ -182,16 +167,6 @@ func ReviewResumedNoNewWork(
 			}
 			lists[m] = rows
 		}
-	}
-	type observedRow struct {
-		rev       int64
-		updatedAt time.Time
-	}
-	now := time.Now()
-	observed := map[[2]string]observedRow{}
-	matchedRows := make([]proto.Session, 0, count)
-	for i := range count {
-		m, id, _ := link(i)
 		found := false
 		for _, c := range lists[m] {
 			if !proto.SessionNamesID(c, id) {
@@ -203,18 +178,16 @@ func ReviewResumedNoNewWork(
 			if c.MachineID == "" {
 				c.MachineID = m
 			}
-			found = true
-			matchedRows = append(matchedRows, c)
-			obs := observedRow{rev: c.Rev, updatedAt: c.UpdatedAt}
-			observed[[2]string{m, id}] = obs
-			observed[[2]string{m, c.SessionID}] = obs
+			found, matched = true, append(matched, c)
+			obs := obsRow{rev: c.Rev, at: c.UpdatedAt}
+			observed[[2]string{m, id}], observed[[2]string{m, c.SessionID}] = obs, obs
 		}
 		if !found {
 			return nil
 		}
 	}
-	for _, c := range matchedRows {
-		if !settledIn(matchedRows, c) || !noNewWork(c) {
+	for _, c := range matched {
+		if !settledIn(matched, c) || !noNewWork(c) {
 			return nil
 		}
 	}
@@ -225,16 +198,10 @@ func ReviewResumedNoNewWork(
 		if ctx.Err() != nil || !connections.Current(fresh, epoch) {
 			return false
 		}
-		checkNow := time.Now()
+		now := time.Now()
 		for key, obs := range observed {
-			if queued(key[1]) > 0 {
-				return false
-			}
 			c, found, err := lookup(key[0], key[1])
-			if err != nil {
-				return false
-			}
-			if found && (!stoppedForNoNewWork(c, checkNow) || recheckBlocked != nil && recheckBlocked(c) || !ReconnectRowUnchanged(c, obs.rev, obs.updatedAt)) {
+			if queued(key[1]) > 0 || err != nil || found && (!stoppedForNoNewWork(c, now) || recheckBlocked != nil && recheckBlocked(c) || !ReconnectRowUnchanged(c, obs.rev, obs.at)) {
 				return false
 			}
 		}
