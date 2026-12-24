@@ -989,7 +989,7 @@ func (s *Service) ownershipMayHaveChanged() {
 // them) stay *rpc.Error, as they were on the hub.
 func busError(err error) error {
 	var re *rpc.Error
-	if !errors.As(err, &re) {
+	if !errors.As(err, &re) || buswire.DeliveredUnknown(re) {
 		return err
 	}
 	var kind error

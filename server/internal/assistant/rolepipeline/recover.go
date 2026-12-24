@@ -382,6 +382,15 @@ func ApplyRecovery(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 		if parallelStageOf(p) {
 			retainSeats(p, p.Stages[p.Current].VerifySeats)
 		}
+		if p.PersonalTurn != nil && p.PersonalTurn.SessionKey == "" {
+			if key := p.PersonalTurn.RecoveryKey; key != "" {
+				if op := deliveryRecovery(p, proto.StartIdempotencyKey(key)); op != nil && op.Pending && op.DeliveredAt.IsZero() {
+					op.Pending, op.Stale = false, true
+					op.ClaimedAt, op.ClaimUntil = time.Time{}, time.Time{}
+				}
+			}
+			p.PersonalTurn = nil
+		}
 		p.HandoffPriorState = activeStateOf(p)
 		p.HandedOffToSupervisor = true
 		p.Supervisor = facts.SupervisorSession
@@ -876,6 +885,7 @@ func performRecoverySideEffect(ctx context.Context, host RecoverHost, todoID str
 				return nil
 			}
 		}
+		ctx = withPersonalRecoveryClaim(ctx, op.EffectKey, op.ClaimedAt)
 		if keyed, ok := host.(KeyedRedispatchHost); ok {
 			return keyed.RedispatchWithKey(ctx, todoID, p, op.EffectKey, now)
 		}

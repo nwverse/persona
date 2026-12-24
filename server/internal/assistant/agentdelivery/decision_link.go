@@ -197,7 +197,15 @@ func SendKey(id string, askedAt time.Time) string {
 
 // DecisionProbeRetainsLink reports whether the durable decision receipt in ctx
 // is still pending on link generation linkedAt and must not have that link rolled back.
-func DecisionProbeRetainsLink(ctx context.Context, linkedAt time.Time) bool {
+func DecisionProbeRetainsLink(ctx context.Context, linkedAt time.Time, err error, terminal ...error) bool {
+	if errors.Is(err, db.ErrTodoCompleted) || errors.Is(err, db.ErrTodoNotFound) {
+		return false
+	}
+	for _, stop := range terminal {
+		if stop != nil && errors.Is(err, stop) {
+			return false
+		}
+	}
 	p, ok := ctx.Value(probeKey{}).(decisionProbe)
 	return ok && p.receipt != nil && p.receipt.ProbeID != "" && !p.receipt.HandbackPending() && !p.receipt.OwnershipBlocked && p.receipt.MatchesLink(linkedAt)
 }

@@ -234,7 +234,11 @@ func CheckAGYDecisionIdentity(t *testing.T, setup func(*testing.T, string) AGYDe
 			if err := h.Retry(); err != nil {
 				t.Fatal(err)
 			}
-			if got := h.Receipt(); !got.SameAttempt(original) || !h.Blocked() || zero.Load() != 0 {
+			wantReceipt := *original
+			if strings.HasPrefix(scenario, "relinked-") {
+				wantReceipt.OwnershipBlocked = true
+			}
+			if got := h.Receipt(); !got.SameAttempt(&wantReceipt) || !h.Blocked() || zero.Load() != 0 {
 				t.Fatalf("restart changed or used the original link: %+v, node effects=%d", got, zero.Load())
 			}
 			if strings.HasPrefix(scenario, "relinked-") {
@@ -418,6 +422,7 @@ func CheckAGYDecisionIdentity(t *testing.T, setup func(*testing.T, string) AGYDe
 		if err := h.Retry(); err != nil {
 			t.Fatal(err)
 		}
+		original.OwnershipBlocked = true
 		if got := h.Receipt(); !got.SameAttempt(&original) || !h.Blocked() || effects.Load() != 0 {
 			t.Fatalf("relinked native generation must not hand back: %+v effects=%d", got, effects.Load())
 		}
@@ -807,6 +812,161 @@ func CheckAGYDecisionIdentity(t *testing.T, setup func(*testing.T, string) AGYDe
 				}
 				if effects.Load() != 0 || len(h.SupervisorMessages()) != 0 {
 					t.Fatalf("restart %d sent RPC (%d) or handed back to supervisor (%v)", restart, effects.Load(), h.SupervisorMessages())
+				}
+			}
+		})
+	}
+	// Round-15 P1-2: Ordinary storage error (NOT ErrDecisionResumePending) in PrepareDecisionResume after
+	// controlled relink must retain the committed relink generation across real Postgres restart so both
+	// wake-after-restart and refusal-handback-after-restart recover cleanly instead of wedging.
+	for _, outcome := range []string{"wake-after-restart", "refusal-handback-after-restart"} {
+		t.Run("released-agy-controlled-relink/ordinary-store-error-after-relink-"+outcome, func(t *testing.T) {
+			h := setup(t, pane)
+			oldAt, _ := h.LinkState(pane)
+			h.SetLink(t, pane, false)
+			stopped := row(entityA, pane)
+			stopped.Status, stopped.State = proto.StatusOffline, ""
+			stopped.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopIdle}
+			h.List(stopped)
+			effects := noAGYEffects(t, h)
+			h.Fault.FailAfterRelinkOrdinary.Store(true)
+			code, body := h.Answer()
+			if !h.Fault.Cut.Load() {
+				t.Fatalf("expected ordinary storage error after relink (HTTP %d: %s)", code, body)
+			}
+			h.Fault.FailAfterRelinkOrdinary.Store(false)
+			relinkedAt, active := h.LinkState(pane)
+			if !active || relinkedAt.IsZero() || relinkedAt.Truncate(time.Microsecond).Equal(oldAt.Truncate(time.Microsecond)) {
+				t.Fatalf("ordinary storage error rolled back committed relink generation: active=%v at=%v old=%v", active, relinkedAt, oldAt)
+			}
+			h.Restart()
+			afterAt, stillActive := h.LinkState(pane)
+			r := h.Receipt()
+			if !stillActive || !afterAt.Truncate(time.Microsecond).Equal(relinkedAt.Truncate(time.Microsecond)) {
+				t.Fatalf("committed relink generation lost across restart after ordinary store error: active=%v at=%v want=%v", stillActive, afterAt, relinkedAt)
+			}
+			if r == nil || !r.BindingPending || !r.ProbeLinkedAt.Equal(oldAt.Truncate(time.Microsecond)) ||
+				!r.TemporaryLinkedAt.Equal(relinkedAt.Truncate(time.Microsecond)) || effects.Load() != 0 {
+				t.Fatalf("pre-relink durable intent missing across restart: receipt=%+v effects=%d", r, effects.Load())
+			}
+			if outcome == "wake-after-restart" {
+				live := row(pane, entityA)
+				live.Status, live.State = proto.StatusWorking, proto.StateWorking
+				h.List(stopped)
+				wire := InstallWakeNode(t, machine, live, false, "wake", nil, h.OnWake, h.OnNode, func(s proto.Session) { h.List(s) })
+				if err := h.Retry(); err != nil {
+					t.Fatal(err)
+				}
+				wire.Seen.Store(true)
+				if err := h.Retry(); err != nil {
+					t.Fatal(err)
+				}
+				got := h.Receipt()
+				if got == nil || got.Delivery != "sent" || got.BindingPending || got.ProbeID != r.ProbeID ||
+					wire.Calls.Load() != 1 || wire.Wakes.Load() != 1 || wire.Sends.Load() != 1 {
+					t.Fatalf("wake recovery after ordinary store error failed: receipt=%+v calls=%d wakes=%d sends=%d",
+						got, wire.Calls.Load(), wire.Wakes.Load(), wire.Sends.Load())
+				}
+				return
+			}
+			refused := row(entityA, pane)
+			refused.Status, refused.State = proto.StatusOffline, ""
+			refused.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopUser}
+			h.List(refused)
+			for range 2 {
+				if err := h.Retry(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := h.Receipt()
+			if got == nil || got.Delivery != "none" || !got.TemporaryLinkedAt.IsZero() || effects.Load() != 0 {
+				t.Fatalf("refusal handback after ordinary store error failed: %+v effects=%d", got, effects.Load())
+			}
+			if _, activeNow := h.LinkState(pane); activeNow {
+				t.Fatal("temporary relinked seat stayed active after refusal handback")
+			}
+			h.Restart()
+			if _, activeNow := h.LinkState(pane); activeNow {
+				t.Fatal("temporary relinked seat stayed active in Postgres after second restart")
+			}
+			if msgs := h.SupervisorMessages(); len(msgs) != 1 || !strings.Contains(msgs[0], got.Answer) {
+				t.Fatalf("supervisor did not receive handback once: %v", msgs)
+			}
+		})
+	}
+	// Round-15 P1-4: Pending-binding receipt that first observes a cross-task conflict on retry must
+	// distinguish unreadable/empty inventory from a definitive conflict, atomically CAS-persist OwnershipBlocked=true
+	// with its original ProbeID on conflict, and stay blocked with 0 sends / 0 supervisor handbacks even after
+	// simulated node restart drops in-memory aliases across two real Postgres restarts.
+	for _, tc := range []struct {
+		name      string
+		origAddr  string
+		otherAddr string
+	}{
+		{name: "pane-to-new-pane-alias-lost", origAddr: pane, otherAddr: pane2},
+		{name: "native-uuid-to-pane-alias-lost", origAddr: entityA, otherAddr: pane2},
+	} {
+		t.Run("pending-binding-retry-conflict-persists-across-node-alias-loss/"+tc.name, func(t *testing.T) {
+			h := setup(t, tc.origAddr)
+			origAt, _ := h.LinkState(tc.origAddr)
+			effects := noAGYEffects(t, h)
+			// Attempt 1 with empty inventory persists BindingPending=true (OwnershipBlocked=false).
+			h.List()
+			if code, body := h.Answer(); code != http.StatusAccepted {
+				t.Fatalf("initial unlisted answer = HTTP %d: %s", code, body)
+			}
+			initial := h.Receipt()
+			if initial == nil || initial.ProbeID == "" || !initial.BindingPending || initial.OwnershipBlocked ||
+				!initial.ProbeLinkedAt.Equal(origAt.Truncate(time.Microsecond)) || effects.Load() != 0 {
+				t.Fatalf("unexpected initial pending-binding receipt: %+v effects=%d", initial, effects.Load())
+			}
+			// Transient unreadable/empty inventory retry must NOT mark OwnershipBlocked.
+			if err := h.Retry(); err != nil {
+				t.Fatalf("empty inventory retry: %v", err)
+			}
+			if afterEmpty := h.Receipt(); afterEmpty == nil || afterEmpty.OwnershipBlocked || afterEmpty.ProbeID != initial.ProbeID {
+				t.Fatalf("empty inventory falsely marked OwnershipBlocked: %+v", afterEmpty)
+			}
+			// Another task claims the same entity via another alias while node still remembers the alias.
+			other := h.OtherTask(t)
+			h.SetTaskLink(t, other, tc.otherAddr, true)
+			aliased := row(tc.otherAddr, entityA)
+			aliased.SetAliases([]string{entityA, pane})
+			aliased.Status, aliased.State = proto.StatusWorking, proto.StateWorking
+			h.List(aliased)
+			if err := h.Retry(); err != nil {
+				t.Fatalf("retry seeing cross-task conflict: %v", err)
+			}
+			blocked := h.Receipt()
+			if blocked == nil || !blocked.OwnershipBlocked || blocked.ProbeID != initial.ProbeID ||
+				blocked.Delivery != "pending" || effects.Load() != 0 || len(h.SupervisorMessages()) != 0 {
+				t.Fatalf("retry cross-task conflict did not persist OwnershipBlocked cleanly: %+v effects=%d sup=%v",
+					blocked, effects.Load(), h.SupervisorMessages())
+			}
+			// Simulate node restart dropping in-memory agyShown aliases (origAddr listed standalone, other task released),
+			// followed by two real manager restarts: must stay blocked with 0 sends/wakes and 0 supervisor handbacks.
+			h.SetTaskLink(t, other, tc.otherAddr, false)
+			for restart := 1; restart <= 2; restart++ {
+				h.Restart()
+				standalone := row(tc.origAddr, "")
+				if restart == 1 {
+					// Standalone stopped-refused row without aliases would hand back if OwnershipBlocked were not persisted.
+					standalone.Status, standalone.State = proto.StatusOffline, ""
+					standalone.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopUser}
+				} else {
+					// Standalone live row without aliases would deliver if OwnershipBlocked were not persisted.
+					standalone.Status, standalone.State = proto.StatusWorking, proto.StateWorking
+				}
+				h.List(standalone)
+				if err := h.Retry(); err != nil {
+					t.Fatalf("post-alias-loss restart %d retry: %v", restart, err)
+				}
+				got := h.Receipt()
+				if got == nil || !got.OwnershipBlocked || got.ProbeID != initial.ProbeID || got.Delivery != "pending" {
+					t.Fatalf("post-alias-loss restart %d mutated blocked receipt: %+v", restart, got)
+				}
+				if effects.Load() != 0 || len(h.SupervisorMessages()) != 0 {
+					t.Fatalf("post-alias-loss restart %d sent RPC (%d) or handed back (%v)", restart, effects.Load(), h.SupervisorMessages())
 				}
 			}
 		})

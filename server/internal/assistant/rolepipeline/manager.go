@@ -1036,6 +1036,20 @@ func RedispatchStageWithKey(ctx context.Context, h ManagerHost, todoID string, p
 		if p.Stages[p.Current].PersonalAgent == nil || !p.Stages[p.Current].PersonalAgent.Background {
 			return localizedErr(ErrConflict, h.Lang(ctx), "assistant-role_pipeline.err_no_runner")
 		}
+		if key != "" {
+			if claim, ok := personalRecoveryClaimFrom(ctx); ok {
+				if claim.effectKey != key {
+					return ErrConflict
+				}
+			} else if op := deliveryRecovery(p, proto.StartIdempotencyKey(key)); op != nil {
+				if !personalRecoveryOpMatches(p, op, personalRecoveryClaim{effectKey: op.EffectKey, claimedAt: op.ClaimedAt}, false) {
+					return ErrConflict
+				}
+				ctx = withPersonalRecoveryClaim(ctx, op.EffectKey, op.ClaimedAt)
+			} else {
+				ctx = withPersonalRecoveryClaim(ctx, key, time.Time{})
+			}
+		}
 		saved, err := h.BeginPersonal(ctx, todoID, p)
 		if err != nil {
 			return err

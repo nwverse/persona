@@ -73,7 +73,7 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 		ctx = agentdelivery.WithTemporaryDecisionLink(s.withDecisionLink(ctx, t.ID, c, link), relinkedAt)
 		defer func() {
 			if err != nil && !answer.startSucceeded && !answerResumeUncertain(err) &&
-				!(errors.Is(err, agentdelivery.ErrDecisionResumePending) && agentdelivery.DecisionProbeRetainsLink(ctx, relinkedAt)) {
+				!agentdelivery.DecisionProbeRetainsLink(ctx, relinkedAt, err, errAskStale) {
 				_ = s.rollbackResumeTodo(context.WithoutCancel(ctx), t.ID, am.ID, c.SessionID, relinkedAt)
 			}
 		}()
@@ -231,13 +231,13 @@ func (s *Service) preflightUnlistedRefusal(ctx context.Context, t Todo, a *accep
 	if !r.CanPreflightLocalRefusal() {
 		return nil
 	}
-	worker, found := s.decisionRecipient(ctx, t.ID, *r)
+	worker, found, err := s.decisionRecipient(ctx, t.ID, a, r)
 	pinned := agentdelivery.PinDecisionSession(worker, r.ProbeSession)
 	link, linked := ownerAnswerLink(t, pinned)
 	am, ok := s.device(ctx, pinned.MachineID)
-	if !found || !linked || link.SessionID != r.ProbeSession || !link.active() || !r.MatchesLink(link.LinkedAt) ||
+	if err != nil || !found || !linked || link.SessionID != r.ProbeSession || !link.active() || !r.MatchesLink(link.LinkedAt) ||
 		!ok || !am.Reachable || s.otherRunningOwnerAnswerAgent(ctx, t, pinned) != nil {
-		return nil
+		return err
 	}
 	ownerCtx := s.withDecisionLink(ctx, t.ID, pinned, link)
 	return agentdelivery.PreflightLocalRefusal(ownerCtx, worker, r.ProbeSession, r.ProbeID, func(p proto.Session) error {

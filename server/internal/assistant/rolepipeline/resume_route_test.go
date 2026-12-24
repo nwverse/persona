@@ -139,6 +139,9 @@ func (d *resumeDeliveryHost) Link(context.Context, assistantwire.RolePipelineSta
 }
 func (d *resumeDeliveryHost) Release(context.Context, assistantwire.RolePipelineMachineID, assistantwire.RolePipelineSessionID) {
 }
+func (d *resumeDeliveryHost) CheckRecovered(context.Context, assistantwire.RolePipelineStageSession) error {
+	return nil
+}
 func (d *resumeDeliveryHost) TaskFactsFor(context.Context) TaskFacts { return d.fix.nextFacts() }
 func (d *resumeDeliveryHost) Logf(string, ...any)                    {}
 func (d *resumeDeliveryHost) Producer(_ context.Context, p *assistantwire.RolePipeline) (assistantwire.RolePipelineStageSession, bool) {
@@ -904,4 +907,232 @@ func TestResumePersonalAgentConsistencyAndNoDeadlock(t *testing.T) {
 			t.Fatalf("device confirm after PrepareResume status=%d body=%s (rev=%d)", w.Code, w.Body.String(), saved.Revision)
 		}
 	})
+}
+
+// Round-15 P1-6: Ordinary stage advance (no RecoveryOp) to an existing bound session must keep its
+// SendPending claim and original delivery key across temporary gates and poller passes, then send
+// exactly once under that original key once unblocked.
+func TestOrdinaryAdvanceSendPendingSurvivesGateAndPoller(t *testing.T) {
+	now := time.Now().UTC()
+	p := testPipeline(t, 2)
+	p.State = assistantwire.RolePipelineRunning
+	target := assistantwire.RolePipelineStageSession{
+		StageIndex: 0, MachineID: "box", SessionID: "dev-1", Agent: "claude", Cwd: "/repo",
+	}
+	fix := &resumeRouteFixture{
+		testCASStore: newTestCASStore(p),
+		factsSeq: []TaskFacts{
+			{Lang: "en"},                     // 1. claimStageDelivery succeeds (SendPending=true, no RecoveryOp)
+			{Lang: "en", DecisionOpen: true}, // 2. authorizeStageSend sees late temporary gate
+		},
+		facts:      TaskFacts{Lang: "en", DecisionOpen: true},
+		sendResult: proto.SessionSendReceipt{OK: true},
+	}
+	dh := &resumeDeliveryHost{fix: fix}
+	mh := NewManagerHost()
+	mh.OnFn = func(context.Context) bool { return true }
+	mh.LoadFn = func(context.Context, string) (*assistantwire.RolePipeline, error) { return fix.load() }
+	mh.LoadReadOnlyFn = mh.LoadFn
+	mh.SaveFn = func(_ context.Context, doc *assistantwire.RolePipeline, exp int64, at time.Time) (*assistantwire.RolePipeline, error) {
+		return fix.save(doc, exp, at)
+	}
+	mh.TitleFn = func(string) string { return "Task" }
+	mh.NotesFn = func(string) string { return "" }
+	mh.LangFn = func(context.Context) string { return "en" }
+	mh.DeliveryFn = func(string) DeliveryHost { return dh }
+	mh.UnknownFn = func(error) bool { return false }
+
+	err := SendStage(t.Context(), dh, p, target, "stage handoff", mh.Unknown)
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("SendStage under late temporary gate = %v, want ErrConflict", err)
+	}
+	mid, _ := fix.load()
+	if len(fix.sends) != 0 || mid.Delivery == nil || !mid.Delivery.SendPending || mid.Delivery.Key == "" || len(mid.RecoveryOps) != 0 {
+		t.Fatalf("ordinary advance lost SendPending claim under late gate: sends=%d delivery=%+v ops=%+v",
+			len(fix.sends), mid.Delivery, mid.RecoveryOps)
+	}
+	origKey := mid.Delivery.Key
+
+	// Poller passes while still gated (both with and without ManagerHost) must preserve Delivery + origKey.
+	if err := ReconcileDelivery(t.Context(), dh, mid, now.Add(time.Second)); err != nil {
+		t.Fatalf("ReconcileDelivery (no manager, gated): %v", err)
+	}
+	if err := ReconcileDelivery(t.Context(), dh, mid, now.Add(2*time.Second), mh); err != nil {
+		t.Fatalf("ReconcileDelivery (with manager, gated): %v", err)
+	}
+	stillGated, _ := fix.load()
+	if len(fix.sends) != 0 || stillGated.Delivery == nil || !stillGated.Delivery.SendPending || stillGated.Delivery.Key != origKey {
+		t.Fatalf("poller dropped ordinary SendPending while gated: sends=%d delivery=%+v", len(fix.sends), stillGated.Delivery)
+	}
+
+	// Clear temporary gate: poller without ManagerHost still keeps claim; poller with ManagerHost sends once under origKey.
+	fix.mu.Lock()
+	fix.facts = TaskFacts{Lang: "en"}
+	fix.mu.Unlock()
+	if err := ReconcileDelivery(t.Context(), dh, stillGated, now.Add(3*time.Second)); err != nil {
+		t.Fatalf("ReconcileDelivery (no manager, unblocked): %v", err)
+	}
+	if cur, _ := fix.load(); len(fix.sends) != 0 || cur.Delivery == nil || cur.Delivery.Key != origKey {
+		t.Fatalf("poller without manager dropped SendPending: sends=%d delivery=%+v", len(fix.sends), cur.Delivery)
+	}
+	unblocked, _ := fix.load()
+	if err := ReconcileDelivery(t.Context(), dh, unblocked, now.Add(4*time.Second), mh); err != nil {
+		t.Fatalf("ReconcileDelivery (with manager, unblocked): %v", err)
+	}
+	after, _ := fix.load()
+	if len(fix.sends) != 1 {
+		t.Fatalf("sends after gate cleared = %d, want 1", len(fix.sends))
+	}
+	if gotKey, _ := fix.sends[0]["client_msg_id"].(string); gotKey != string(origKey) {
+		t.Fatalf("replayed client_msg_id=%q != original key=%q", gotKey, origKey)
+	}
+	if after.Delivery != nil || !StageBoundToAgent(after, "box", "dev-1") {
+		t.Fatalf("ordinary advance did not finish cleanly: delivery=%+v sessions=%+v", after.Delivery, after.StageSessions)
+	}
+}
+
+// Round-15 P1-7a: Supervisor handoff occurring between ClaimTurn and Resolve returning must
+// atomically retire the unsent personal turn and block sendTurn at final check (0 sends, 0 settlements).
+func TestPersonalTurnSupervisorHandoffBeforeResolveSendsZero(t *testing.T) {
+	now := time.Now().UTC()
+	p := testPipeline(t, 2)
+	p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now.Add(-time.Minute)
+	p.Stages[0].PersonalAgent = &assistantwire.RolePersonalAgent{AccountID: "b", SessionKey: "check", Background: true}
+	ph := &personalGateHost{testCASStore: newTestCASStore(p), facts: TaskFacts{Lang: "en", SupervisorSession: "sup-1"}}
+
+	resolveEntered := make(chan struct{})
+	releaseResolve := make(chan struct{})
+	var enteredOnce sync.Once
+	ph.onResolve = func() {
+		enteredOnce.Do(func() { close(resolveEntered) })
+		<-releaseResolve
+	}
+
+	h := NewRouteHost()
+	h.LoadFn = func(context.Context, string) (*assistantwire.RolePipeline, error) { return ph.load() }
+	h.SaveFn = func(_ context.Context, doc *assistantwire.RolePipeline, exp int64, at time.Time) (*assistantwire.RolePipeline, error) {
+		return ph.save(doc, exp, at)
+	}
+	h.LangFn = func(context.Context) string { return "en" }
+	h.TaskFactsFn = func(context.Context, string) TaskFacts { return ph.TaskFactsFor(context.Background()) }
+	h.NotifySupervisorFn = func(context.Context, string, *assistantwire.RolePipeline, string, string, time.Time) error {
+		return nil
+	}
+	mh := NewManagerHost()
+	mh.OnFn = func(context.Context) bool { return true }
+	mh.LoadFn, mh.LoadReadOnlyFn, mh.SaveFn = h.LoadFn, h.LoadFn, h.SaveFn
+	mh.LogfFn, mh.LangFn = t.Logf, h.LangFn
+	mh.BeginPersonalFn = func(ctx context.Context, _ string, doc *assistantwire.RolePipeline) (*assistantwire.RolePipeline, error) {
+		return ClaimTurn(ctx, ph, doc, "", "turn-handoff-race", time.Now().UTC())
+	}
+	h.RedispatchKeyedFn = func(ctx context.Context, id string, doc *assistantwire.RolePipeline, key string, at time.Time) error {
+		return RedispatchStageWithKey(ctx, mh, id, doc, key, at)
+	}
+
+	resumeDone := make(chan error, 1)
+	go func() {
+		_, err := Resume(t.Context(), h, "t1", now)
+		resumeDone <- err
+	}()
+	<-resolveEntered
+
+	// Supervisor takes over while Resolve is still in flight.
+	handed, _, err := Recover(t.Context(), h, "t1", assistantwire.RolePipelineRecoverRequest{
+		Action:         assistantwire.RolePipelineRecoveryActionHandoffSupervisor,
+		IdempotencyKey: "sup-takeover",
+		Note:           "supervisor taking over",
+	}, now.Add(time.Second))
+	if err != nil {
+		close(releaseResolve)
+		t.Fatalf("HandoffSupervisor during Resolve failed: %v", err)
+	}
+	if !handed.HandedOffToSupervisor || handed.PersonalTurn != nil {
+		close(releaseResolve)
+		t.Fatalf("HandoffSupervisor did not atomically retire unsent PersonalTurn: handed=%v turn=%+v",
+			handed.HandedOffToSupervisor, handed.PersonalTurn)
+	}
+
+	// Let Resolve finish and verify sendTurn aborts with 0 sends and 0 success settlements.
+	close(releaseResolve)
+	if rerr := <-resumeDone; rerr == nil {
+		t.Fatal("Resume unexpectedly succeeded after supervisor takeover")
+	}
+	waitCondition(func() bool {
+		cur, _ := ph.load()
+		return len(cur.RecoveryOps) > 0 && !cur.RecoveryOps[0].Pending
+	})
+	final, _ := ph.load()
+	if ph.sendCount.Load() != 0 {
+		t.Fatalf("personal turn sent %d times after supervisor takeover, want 0", ph.sendCount.Load())
+	}
+	if !final.HandedOffToSupervisor || final.PersonalTurn != nil {
+		t.Fatalf("supervisor handoff state clobbered: handed=%v turn=%+v", final.HandedOffToSupervisor, final.PersonalTurn)
+	}
+	if len(final.RecoveryOps) < 1 || final.RecoveryOps[0].Pending || !final.RecoveryOps[0].Stale || !final.RecoveryOps[0].DeliveredAt.IsZero() {
+		t.Fatalf("taken-over recovery op was settled or left pending: %+v", final.RecoveryOps)
+	}
+}
+
+// Round-15 P1-7b: When two pending recovery ops exist on the same background personal stage,
+// ReconcileRecovery claiming earlier op A must thread A's exact EffectKey and lease through
+// BeginPersonal -> ClaimTurn -> sendTurn and settle A (never reverse-picking later op B).
+func TestPersonalTwoPendingOpsSettlesExactClaimedKey(t *testing.T) {
+	now := time.Now().UTC()
+	p := testPipeline(t, 2)
+	p.State = assistantwire.RolePipelineRunning
+	p.Stages[0].PersonalAgent = &assistantwire.RolePersonalAgent{AccountID: "b", SessionKey: "check", Background: true}
+	p.RecoveryOps = []assistantwire.RolePipelineRecoveryOp{
+		{
+			Key: "op-a", Action: assistantwire.RolePipelineRecoveryActionRetryStage, Revision: 1,
+			At: now.Add(-2 * time.Minute), Pending: true, DocCreatedAt: p.CreatedAt,
+			EffectKey: "eff-a", StageIndex: 0, StageID: p.Stages[0].ID,
+			ReworkRounds: p.ReworkRounds, StageGeneration: p.Stages[0].VerifyGeneration,
+		},
+		{
+			Key: "op-b", Action: assistantwire.RolePipelineRecoveryActionRetryStage, Revision: 1,
+			At: now.Add(-time.Minute), Pending: true, DocCreatedAt: p.CreatedAt,
+			EffectKey: "eff-b", StageIndex: 0, StageID: p.Stages[0].ID,
+			ReworkRounds: p.ReworkRounds, StageGeneration: p.Stages[0].VerifyGeneration,
+		},
+	}
+	ph := &personalGateHost{testCASStore: newTestCASStore(p), facts: TaskFacts{Lang: "en"}}
+	h := NewRouteHost()
+	h.LoadFn = func(context.Context, string) (*assistantwire.RolePipeline, error) { return ph.load() }
+	h.SaveFn = func(_ context.Context, doc *assistantwire.RolePipeline, exp int64, at time.Time) (*assistantwire.RolePipeline, error) {
+		return ph.save(doc, exp, at)
+	}
+	h.LangFn = func(context.Context) string { return "en" }
+	h.TaskFactsFn = func(context.Context, string) TaskFacts { return ph.TaskFactsFor(context.Background()) }
+	var turnSeq atomic.Int32
+	mh := NewManagerHost()
+	mh.OnFn = func(context.Context) bool { return true }
+	mh.LoadFn, mh.LoadReadOnlyFn, mh.SaveFn = h.LoadFn, h.LoadFn, h.SaveFn
+	mh.LogfFn, mh.LangFn = t.Logf, h.LangFn
+	mh.BeginPersonalFn = func(ctx context.Context, _ string, doc *assistantwire.RolePipeline) (*assistantwire.RolePipeline, error) {
+		id := assistantwire.RoleTurnID("turn-" + strings.Repeat("b", int(turnSeq.Add(1))))
+		return ClaimTurn(ctx, ph, doc, "", id, time.Now().UTC())
+	}
+	h.RedispatchKeyedFn = func(ctx context.Context, id string, doc *assistantwire.RolePipeline, key string, at time.Time) error {
+		return RedispatchStageWithKey(ctx, mh, id, doc, key, at)
+	}
+
+	_ = ReconcileRecovery(t.Context(), h, "t1", now)
+	waitCondition(func() bool {
+		cur, _ := ph.load()
+		return len(cur.RecoveryOps) == 2 && !cur.RecoveryOps[0].Pending
+	})
+	after, _ := ph.load()
+	if ph.sendCount.Load() != 1 {
+		t.Fatalf("sends = %d, want 1", ph.sendCount.Load())
+	}
+	if after.PersonalTurn == nil || after.PersonalTurn.RecoveryKey != "eff-a" || after.PersonalTurn.SessionKey != "check" {
+		t.Fatalf("turn bound to wrong recovery key: %+v", after.PersonalTurn)
+	}
+	opA, opB := after.RecoveryOps[0], after.RecoveryOps[1]
+	if opA.Pending || opA.Stale || opA.DeliveredAt.IsZero() || opA.DeliveredSession != "check" {
+		t.Fatalf("claimed earlier op A was not settled: %+v", opA)
+	}
+	if !opB.Pending || !opB.DeliveredAt.IsZero() || opB.DeliveredSession != "" {
+		t.Fatalf("later op B was erroneously settled instead of A: %+v", opB)
+	}
 }

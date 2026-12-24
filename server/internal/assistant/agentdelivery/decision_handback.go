@@ -209,6 +209,39 @@ func BlockDecisionOwnership(ctx context.Context, machine, session, entity, id st
 	return ErrDecisionResumePending
 }
 
+// BlockOwnership durably marks an already-probed, unsubmitted receipt as ownership-blocked
+// so later retries cannot proceed even if transient node aliases vanish after a node restart.
+func (r *decisionAnswerReceipt) BlockOwnership(persist func(*DecisionAnswerReceipt, *DecisionAnswerReceipt) error) error {
+	if r.OwnershipBlocked || r.HandbackPending() || r.ProbeID == "" ||
+		r.phase() == proto.SessionDeliveryDelivered || r.phase() == proto.SessionDeliveryQueued ||
+		r.Resume.Submitted || r.Resume.Ready {
+		return nil
+	}
+	next := *r
+	next.BindingPending, next.OwnershipBlocked = true, true
+	if err := persist(r, &next); err != nil {
+		return err
+	}
+	*r = next
+	return nil
+}
+
+// ResolveDecisionRecipient checks entity ownership against the current task/inventory snapshot,
+// durably persisting OwnershipBlocked on a definitive open-task conflict before returning the target row.
+func ResolveDecisionRecipient(r *decisionAnswerReceipt, agents []proto.Session, open, owned bool,
+	persist func(*DecisionAnswerReceipt, *DecisionAnswerReceipt) error) (proto.Session, bool, error) {
+	if r.NeedsLinkCheck() && !owned {
+		if open && persist != nil {
+			if err := r.BlockOwnership(persist); err != nil {
+				return proto.Session{}, false, err
+			}
+		}
+		return proto.Session{}, false, nil
+	}
+	row, ok := r.RetryTarget(agents)
+	return row, ok, nil
+}
+
 // RefuseDecisionResume records the original target and the handoff obligation
 // together. In particular there must be no prepared wake for a locally
 // forbidden resume, even if admitting the supervisor signal fails next.

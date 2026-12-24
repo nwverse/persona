@@ -6,6 +6,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -63,6 +64,18 @@ func TestSessionDeliveryEchoCannotAuthorizeResendOfOwnedQueue(t *testing.T) {
 		}
 		if got := ReconcileSessionDelivery(state, proto.EchoKnownUnseen); got != want {
 			t.Fatalf("negative echo on %q gave %q, want %q", state, got, want)
+		}
+	}
+}
+
+func TestA2ANoDeliveryPreservesDeliveredUnknownOverOfflineCodes(t *testing.T) {
+	for _, code := range []string{devicewire.CodeMachineOffline, devicewire.CodeNoDevice} {
+		err := &rpc.Error{Code: code, Message: "offline after side effect", Data: json.RawMessage(`{"delivered":"unknown"}`)}
+		if A2ANoDelivery(err) {
+			t.Fatalf("A2ANoDelivery(%s with delivered=unknown) = true, want false", code)
+		}
+		if got := SessionDelivery(proto.SessionSendReceipt{}, err); got != proto.SessionDeliveryUnknown {
+			t.Fatalf("SessionDelivery(%s with delivered=unknown) = %s, want unknown", code, got)
 		}
 	}
 }

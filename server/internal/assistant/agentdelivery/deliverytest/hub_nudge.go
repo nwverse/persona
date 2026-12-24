@@ -39,14 +39,17 @@ func (h *reminderDevice) Save(_ context.Context, p *assistantwire.RolePipeline, 
 	return rolepipeline.Clone(h.doc), nil
 }
 func (h *reminderDevice) Call(ctx context.Context, machine, method string, params, out any) error {
-	if method != assistantwire.DeviceSessionSendOnce {
+	switch method {
+	case assistantwire.DeviceSessionSendOnce, proto.MethodSessionSendUnseen:
+		h.keys = append(h.keys, params.(map[string]any)["client_msg_id"].(string))
+	case proto.MethodSessionEchoStatus:
+	default:
 		return errors.New("unexpected reminder probe " + method)
 	}
 	raw, err := json.Marshal(params)
 	if err != nil {
 		return err
 	}
-	h.keys = append(h.keys, params.(map[string]any)["client_msg_id"].(string))
 	result, err := h.call(ctx, assistantwire.DeviceCall{Device: machine, Method: method, Params: raw})
 	if err != nil {
 		return err
@@ -83,6 +86,128 @@ func CheckPausedHubReminders(t *testing.T, connect func(*testing.T, func(context
 		t.Run(kind, func(t *testing.T) {
 			checkRefusedReminder(t, kind, connect)
 		})
+		t.Run("delivered-unknown-offline-"+kind, func(t *testing.T) {
+			checkDeliveredUnknownOfflineReminder(t, kind, connect)
+		})
+	}
+}
+
+// Round-15 P1-1: Initiator BusHub.DeviceCall must preserve delivered:"unknown" and its Data
+// even when the hub returns CodeMachineOffline / CodeNoDevice, so reminders record Unknown
+// (never NotSent/Queued) and recover cleanly via echo_status -> session.send_unseen.
+func checkDeliveredUnknownOfflineReminder(t *testing.T, kind string, connect func(*testing.T, func(context.Context, string, json.RawMessage) (any, error)) (
+	func(context.Context, assistantwire.DeviceCall) (json.RawMessage, error), func(context.Context) error, func())) {
+	t.Helper()
+	var sendOnceCalls, unseenCalls, echoCalls atomic.Int32
+	var deliveredKey atomic.Pointer[string]
+	call, _, _ := connect(t, func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+		switch method {
+		case assistantwire.DeviceSessionSend:
+			n := sendOnceCalls.Add(1)
+			if n == 1 {
+				return nil, &rpc.Error{
+					Code:    assistantwire.CodeMachineOffline,
+					Message: "machine offline after restore side effect",
+					Data:    json.RawMessage(`{"delivered":"unknown"}`),
+				}
+			}
+			t.Errorf("unexpected second session.send via send_once: %s", raw)
+			return nil, errors.New("duplicate send_once")
+		case proto.MethodSessionEchoStatus:
+			echoCalls.Add(1)
+			return proto.SessionEchoStatus{State: proto.EchoKnownUnseen}, nil
+		case proto.MethodSessionSendUnseen:
+			var msg struct {
+				Session string `json:"session_id"`
+				Key     string `json:"client_msg_id"`
+			}
+			if err := json.Unmarshal(raw, &msg); err != nil || msg.Session != "worker" || msg.Key == "" {
+				t.Errorf("bad unseen reminder: %s", raw)
+			}
+			deliveredKey.Store(&msg.Key)
+			unseenCalls.Add(1)
+			return proto.SessionSendReceipt{OK: true}, nil
+		default:
+			t.Errorf("unexpected node method %q", method)
+			return nil, errors.New("unexpected method")
+		}
+	})
+	ctx, now := t.Context(), time.Now().UTC()
+	// Also verify direct CodeNoDevice with delivered:"unknown" is preserved intact by BusHub.DeviceCall.
+	if kind == "automatic" {
+		directCall, _, _ := connect(t, func(_ context.Context, _ string, _ json.RawMessage) (any, error) {
+			return nil, &rpc.Error{
+				Code:    assistantwire.CodeNoDevice,
+				Message: "device detached after side effect",
+				Data:    json.RawMessage(`{"delivered":"unknown"}`),
+			}
+		})
+		_, err := directCall(ctx, assistantwire.DeviceCall{
+			Device: "m1", Method: assistantwire.DeviceSessionSend,
+			Params: json.RawMessage(`{"session_id":"worker","client_msg_id":"no-device-unknown","text":"ping"}`),
+		})
+		var re *rpc.Error
+		if !errors.As(err, &re) || re.Code != assistantwire.CodeNoDevice || len(re.Data) == 0 ||
+			errors.Is(err, assistantwire.ErrNoDevice) {
+			t.Fatalf("BusHub.DeviceCall stripped delivered=unknown on CodeNoDevice: %v", err)
+		}
+	}
+	h := &reminderDevice{ctx: ctx, call: call, doc: &assistantwire.RolePipeline{
+		TodoID: "task", State: assistantwire.RolePipelineRunning, Revision: 1, CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Minute),
+		Stages:        []assistantwire.RolePipelineStage{{ID: "review", Kind: assistantwire.RoleStageReview, Role: "@review"}},
+		StageSessions: []assistantwire.RolePipelineStageSession{{MachineID: "m1", SessionID: "worker", At: now.Add(-time.Hour)}},
+	}}
+	host := rolepipeline.NewRouteHost()
+	host.LoadFn = func(ctx context.Context, _ string) (*assistantwire.RolePipeline, error) { return h.Load(ctx) }
+	host.SaveFn = h.Save
+	host.LangFn = func(context.Context) string { return "en" }
+	host.TaskFactsFn = func(context.Context, string) rolepipeline.TaskFacts { return rolepipeline.TaskFacts{} }
+	host.SessionsFn = func(ctx context.Context, _ string, p *assistantwire.RolePipeline) ([]proto.Session, bool) {
+		return h.StageSessions(ctx, p)
+	}
+	host.NudgeReceiptFn = func(ctx context.Context, id string, op assistantwire.RolePipelineRecoveryOp, at time.Time) error {
+		return rolepipeline.NudgeReceiptFor(ctx, id, op, "en", at, h, host.LoadFn)
+	}
+	var key string
+	var retryAt time.Time
+	if kind == "automatic" {
+		if err := rolepipeline.SelfHealReceiptMissing(ctx, h, h.doc, now); err != nil {
+			t.Fatal(err)
+		}
+		n := h.doc.ReceiptNudge
+		if n == nil || n.Delivery != proto.SessionDeliveryUnknown || n.LastKey == "" || sendOnceCalls.Load() != 1 {
+			t.Fatalf("automatic reminder downgraded delivered=unknown: nudge=%+v sendOnce=%d", n, sendOnceCalls.Load())
+		}
+		key, retryAt = n.LastKey, n.NextAt
+		if err := rolepipeline.SelfHealReceiptMissing(ctx, h, h.doc, retryAt); err != nil {
+			t.Fatalf("probe unseen failed: %v", err)
+		}
+		if h.doc.ReceiptNudge.Delivery != proto.SessionDeliveryNotSent || !h.doc.ReceiptNudge.RetryUnseen || echoCalls.Load() != 1 {
+			t.Fatalf("automatic reminder did not arm RetryUnseen after EchoKnownUnseen: %+v echoes=%d", h.doc.ReceiptNudge, echoCalls.Load())
+		}
+		if err := rolepipeline.SelfHealReceiptMissing(ctx, h, h.doc, h.doc.ReceiptNudge.NextAt); err != nil {
+			t.Fatalf("guarded unseen retry failed: %v", err)
+		}
+	} else {
+		req := assistantwire.RolePipelineRecoverRequest{Action: assistantwire.RolePipelineRecoveryActionNudgeReceipt, IdempotencyKey: "manual-unknown"}
+		if _, _, err := rolepipeline.Recover(ctx, host, "task", req, now); err == nil || len(h.doc.RecoveryOps) != 1 {
+			t.Fatalf("manual reminder: err=%v ops=%+v", err, h.doc.RecoveryOps)
+		}
+		op := h.doc.RecoveryOps[0]
+		if op.NudgeDelivery != proto.SessionDeliveryUnknown || !op.NudgeSubmitted || !op.Pending || sendOnceCalls.Load() != 1 {
+			t.Fatalf("manual reminder downgraded delivered=unknown: op=%+v sendOnce=%d", op, sendOnceCalls.Load())
+		}
+		key, retryAt = op.EffectKey, op.NudgeRetryAt
+		if err := rolepipeline.ReconcileRecovery(ctx, host, "task", retryAt); err != nil {
+			t.Fatalf("manual reconcile after EchoKnownUnseen failed: %v", err)
+		}
+	}
+	n := h.doc.ReceiptNudge
+	if sendOnceCalls.Load() != 1 || echoCalls.Load() != 1 || unseenCalls.Load() != 1 ||
+		deliveredKey.Load() == nil || *deliveredKey.Load() != key ||
+		n == nil || n.LastKey != key || n.Delivery != proto.SessionDeliveryDelivered {
+		t.Fatalf("recovery after delivered=unknown offline failed: sendOnce=%d echoes=%d unseen=%d key=%q receipt=%+v",
+			sendOnceCalls.Load(), echoCalls.Load(), unseenCalls.Load(), key, n)
 	}
 }
 

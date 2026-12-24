@@ -345,8 +345,8 @@ func (s *Service) reconcileDecisionAnswer(ctx context.Context, id string, a *acc
 		}
 	}
 	if r.RequiresRecipientCheck() {
-		if _, found := s.decisionRecipient(ctx, id, r); !found {
-			return decisionAnswerResult(a), nil
+		if _, found, err := s.decisionRecipient(ctx, id, a, &r); err != nil || !found {
+			return decisionAnswerResult(a), err
 		}
 	}
 	confirmed, retry := r.Observation(ctx, s.call)
@@ -492,11 +492,10 @@ func (s *Service) observeDecision(ctx context.Context, t Todo, a *acceptAsk, row
 	return s.finishObservedDecision(ctx, id, a, r, nil)
 }
 
-func (s *Service) decisionRecipient(ctx context.Context, id string, r decisionAnswerReceipt) (proto.Session, bool) {
-	if r.NeedsLinkCheck() && !s.verifyDecisionEntityOwned(ctx, id, proto.Session{MachineID: r.ProbeMachine, SessionID: r.ProbeSession}, r.OriginalEntity(), r.ProbeLinkedAt, r.TemporaryLinkedAt) {
-		return proto.Session{}, false
-	}
-	return r.RetryTarget(s.decisionRecipientSessions(ctx, r.ProbeMachine))
+func (s *Service) decisionRecipient(ctx context.Context, id string, a *acceptAsk, r *decisionAnswerReceipt) (proto.Session, bool, error) {
+	t, ok := s.todoNow(id)
+	owned := !r.NeedsLinkCheck() || s.verifyDecisionEntityOwned(ctx, id, proto.Session{MachineID: r.ProbeMachine, SessionID: r.ProbeSession}, r.OriginalEntity(), r.ProbeLinkedAt, r.TemporaryLinkedAt)
+	return agentdelivery.ResolveDecisionRecipient(r, s.decisionRecipientSessions(ctx, r.ProbeMachine), ok && t.DoneAt == nil, owned, s.decisionWriter(ctx, id, a.AskedAt))
 }
 
 func (s *Service) decisionRecipientSessions(ctx context.Context, machine string) []proto.Session {
@@ -530,11 +529,11 @@ func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptAsk, r de
 	case r.ProbeID == "":
 		item, err = s.routeToTaskAs(send, t.Origin, t.ID, r.RelayText, relay, r.Answer, guard)
 	case r.Resume.Required:
-		worker, found := s.decisionRecipient(ctx, t.ID, r)
+		worker, found, rerr := s.decisionRecipient(ctx, t.ID, a, &r)
 		pinned := agentdelivery.PinDecisionSession(worker, r.ProbeSession)
 		link, linked := ownerAnswerLink(t, pinned)
-		if !found || !linked || link.SessionID != r.ProbeSession || !s.bindDecision(ctx, t.ID, a, &r, true) {
-			return decisionAnswerResult(a), nil
+		if rerr != nil || !found || !linked || link.SessionID != r.ProbeSession || !s.bindDecision(ctx, t.ID, a, &r, true) {
+			return decisionAnswerResult(a), rerr
 		}
 		ownerCtx := s.withDecisionLink(withOwnerDecisionAnswer(send), t.ID, pinned, link)
 		if link.ReleasedAt == nil && !stoppedAgent(worker) && agentdelivery.CanReceiveOwnerAnswer(worker) {

@@ -62,11 +62,45 @@ func CheckTurn(p *assistantwire.RolePipeline, turn assistantwire.RoleTurnID) err
 	return nil
 }
 
+type personalRecoveryClaimKey struct{}
+
+type personalRecoveryClaim struct {
+	effectKey string
+	claimedAt time.Time
+}
+
+func withPersonalRecoveryClaim(ctx context.Context, effectKey string, claimedAt time.Time) context.Context {
+	if effectKey == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, personalRecoveryClaimKey{}, personalRecoveryClaim{effectKey: effectKey, claimedAt: claimedAt})
+}
+
+func personalRecoveryClaimFrom(ctx context.Context) (personalRecoveryClaim, bool) {
+	c, ok := ctx.Value(personalRecoveryClaimKey{}).(personalRecoveryClaim)
+	return c, ok && c.effectKey != ""
+}
+
+func personalRecoveryOpMatches(p *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp, claim personalRecoveryClaim, checkLease bool) bool {
+	if op == nil || !op.Pending || op.Stale || !op.DeliveredAt.IsZero() || op.EffectKey != claim.effectKey ||
+		(op.Action != assistantwire.RolePipelineRecoveryActionRetryStage && op.Action != assistantwire.RolePipelineRecoveryActionUnblock) ||
+		!recoveryTargetMatches(p, *op) {
+		return false
+	}
+	if checkLease && !claim.claimedAt.IsZero() && !op.ClaimedAt.Equal(claim.claimedAt) {
+		return false
+	}
+	return true
+}
+
 // ClaimTurn records a dispatch in the durable document before anything is sent, so a retry after a timeout never
 // sends the same instructions twice. Without a device or a background lease the turn waits for the owner.
 func ClaimTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipeline, device string, id assistantwire.RoleTurnID, now time.Time) (*assistantwire.RolePipeline, error) {
 	if p.PersonalTurn != nil && (p.PersonalTurn.ID != "" || device == "") {
 		return p, nil
+	}
+	if !delivering(p) || !PersonalStage(p) {
+		return nil, ErrConflict
 	}
 	if device == "" {
 		if facts := taskFactsOf(h, ctx); facts.ReadFailed {
@@ -75,11 +109,22 @@ func ClaimTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipelin
 			return nil, ErrConflict
 		}
 	}
+	var claim personalRecoveryClaim
+	hasClaim := false
+	if device == "" {
+		claim, hasClaim = personalRecoveryClaimFrom(ctx)
+		if hasClaim {
+			op := deliveryRecovery(p, proto.StartIdempotencyKey(claim.effectKey))
+			if !personalRecoveryOpMatches(p, op, claim, true) {
+				return nil, ErrConflict
+			}
+		}
+	}
 	turn := &assistantwire.RolePersonalTurn{}
 	if device != "" || p.Stages[p.Current].PersonalAgent.Background {
 		turn.ID, turn.StartedAt = id, now.UTC()
-		if device == "" {
-			turn.RecoveryKey = activePersonalRecoveryKey(p)
+		if device == "" && hasClaim {
+			turn.RecoveryKey = claim.effectKey
 		}
 	}
 	p = Clone(p)
@@ -125,7 +170,18 @@ func sendTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipeline
 	if !sameLiveTurn(p, live) || !h.On(ctx) {
 		return
 	}
+	if recoveryKey != "" {
+		op := deliveryRecovery(live, proto.StartIdempotencyKey(recoveryKey))
+		if !personalRecoveryOpMatches(live, op, personalRecoveryClaim{effectKey: recoveryKey}, false) {
+			clearPersonalTurnCAS(ctx, h, p, nil, "", false)
+			return
+		}
+	}
 	if device == "" {
+		if live.Stages[live.Current].PersonalAgent == nil || !live.Stages[live.Current].PersonalAgent.Background {
+			clearPersonalTurnCAS(ctx, h, p, &assistantwire.RolePersonalTurn{}, recoveryKey, true)
+			return
+		}
 		if facts := taskFactsOf(h, sendCtx); facts.ReadFailed || factsBlockAuto(facts) {
 			clearPersonalTurnCAS(ctx, h, p, nil, recoveryKey, taskFactsClosed(facts))
 			return
@@ -154,7 +210,7 @@ func sendTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipeline
 		live = Clone(live)
 		live.PersonalTurn.SessionKey = key
 		if recoveryKey != "" {
-			if op := deliveryRecovery(live, proto.StartIdempotencyKey(recoveryKey)); op != nil && op.Pending {
+			if op := deliveryRecovery(live, proto.StartIdempotencyKey(recoveryKey)); op != nil && op.Pending && !op.Stale && op.DeliveredAt.IsZero() {
 				op.DeliveredAt, op.DeliveredSession = now, assistantwire.RolePipelineSessionID(key)
 				op.Pending, op.CompletedAt = false, now
 				op.ClaimedAt, op.ClaimUntil = time.Time{}, time.Time{}
@@ -168,18 +224,6 @@ func sendTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipeline
 	if err != nil {
 		h.Logf("task %s: record sent personal Agent turn: %v", p.TodoID, err)
 	}
-}
-
-func activePersonalRecoveryKey(p *assistantwire.RolePipeline) string {
-	for i := len(p.RecoveryOps) - 1; i >= 0; i-- {
-		op := p.RecoveryOps[i]
-		if op.Pending && !op.Stale && op.DeliveredAt.IsZero() &&
-			(op.Action == assistantwire.RolePipelineRecoveryActionRetryStage || op.Action == assistantwire.RolePipelineRecoveryActionUnblock) &&
-			recoveryTargetMatches(p, op) {
-			return op.EffectKey
-		}
-	}
-	return ""
 }
 
 func clearPersonalTurnCAS(ctx context.Context, h PersonalHost, sent *assistantwire.RolePipeline, replacement *assistantwire.RolePersonalTurn, recoveryKey string, stale bool) {
@@ -213,8 +257,10 @@ func clearPersonalTurnCAS(ctx context.Context, h PersonalHost, sent *assistantwi
 }
 
 func sameLiveTurn(sent, live *assistantwire.RolePipeline) bool {
-	return sameStageRound(sent, live) && PersonalStage(live) && sent.PersonalTurn != nil && sent.PersonalTurn.ID != "" &&
-		live.PersonalTurn != nil && live.PersonalTurn.ID == sent.PersonalTurn.ID && live.PersonalTurn.SessionKey == ""
+	return sameStageRound(sent, live) && PersonalStage(live) && !live.HandedOffToSupervisor && live.ArchivedAt.IsZero() &&
+		sent.PersonalTurn != nil && sent.PersonalTurn.ID != "" &&
+		live.PersonalTurn != nil && live.PersonalTurn.ID == sent.PersonalTurn.ID &&
+		live.PersonalTurn.RecoveryKey == sent.PersonalTurn.RecoveryKey && live.PersonalTurn.SessionKey == ""
 }
 
 func saveTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipeline) {

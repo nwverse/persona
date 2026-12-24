@@ -313,9 +313,19 @@ func ReconcileDelivery(ctx context.Context, h RecoveryHost, p *assistantwire.Rol
 	}
 	op := p.Delivery
 	if op.DecisionSendPending || op.SendPending {
-		// A crash or late gate before the final send authorization leaves no device effect.
-		// Restore the pending recovery so it can retry under the same key once unblocked.
-		return resetUnsubmittedDecisionSend(ctx, h, p, now)
+		if op.DecisionSendPending || deliveryRecovery(p, op.Key) != nil {
+			// A crash or late gate before the final send authorization leaves no device effect.
+			// Restore the pending recovery so it can retry under the same key once unblocked.
+			return resetUnsubmittedDecisionSend(ctx, h, p, now)
+		}
+		facts := taskFactsOf(h, ctx)
+		if settled(p) || taskFactsClosed(facts) || p.HandedOffToSupervisor {
+			return resetUnsubmittedDecisionSend(ctx, h, p, now)
+		}
+		if len(managers) == 0 || !delivering(p) || deliveryBlocked(p, facts) {
+			return nil
+		}
+		return SendClaimedStage(ctx, h, op, StageMessageFor(managers[0], ctx, string(p.TodoID), p, op.Target.StageIndex), managers[0].Unknown)
 	}
 	target := op.Target
 	unsent := op.StartFrom != nil && op.StartAttemptedAt.IsZero()
@@ -474,23 +484,29 @@ func authorizeStageSend(ctx context.Context, h DeliveryHost, op *assistantwire.R
 	if !h.On(ctx) || !ownsDelivery(p, op) {
 		return nil, ErrConflict
 	}
+	hasRecovery := deliveryRecovery(p, op.Key) != nil
 	if settled(p) {
 		return nil, errors.Join(errRecoveryStale, resetUnsubmittedDecisionSend(ctx, h, p, now))
 	}
 	if !delivering(p) {
-		return nil, errors.Join(ErrConflict, resetUnsubmittedDecisionSend(ctx, h, p, now))
+		if hasRecovery || p.HandedOffToSupervisor {
+			return nil, errors.Join(ErrConflict, resetUnsubmittedDecisionSend(ctx, h, p, now))
+		}
+		return nil, ErrConflict
 	}
 	facts := taskFactsOf(h, ctx)
 	if deliveryBlocked(p, facts) {
-		rerr := resetUnsubmittedDecisionSend(ctx, h, p, now)
-		switch {
-		case facts.ReadFailed:
-			return nil, errors.Join(ErrTaskFactsUnavailable, rerr)
-		case taskFactsClosed(facts):
-			return nil, errors.Join(errRecoveryStale, rerr)
-		default:
-			return nil, errors.Join(ErrConflict, rerr)
+		if taskFactsClosed(facts) {
+			return nil, errors.Join(errRecoveryStale, resetUnsubmittedDecisionSend(ctx, h, p, now))
 		}
+		var rerr error
+		if hasRecovery {
+			rerr = resetUnsubmittedDecisionSend(ctx, h, p, now)
+		}
+		if facts.ReadFailed {
+			return nil, errors.Join(ErrTaskFactsUnavailable, rerr)
+		}
+		return nil, errors.Join(ErrConflict, rerr)
 	}
 	p.Delivery.SendPending = false
 	saved, err := h.Save(ctx, p, p.Revision, now)
