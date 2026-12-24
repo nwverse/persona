@@ -32,6 +32,9 @@ type AgentsConfig struct {
 	// FileTransfer is manager.json agents.file_transfer: the Agents' and the assistant's file_transfer tool, moving
 	// files between the user's computers (docs/protocol/file-transfer.md "Agents and the assistant").
 	FileTransfer FileTransferConfig `json:"file_transfer,omitzero"`
+	// CodeHandoff is manager.json agents.code_handoff: the code_handoff tool, which lends one commit's files of a
+	// repository to another computer that has no sign-in to it (docs/server/code-handoff.md).
+	CodeHandoff CodeHandoffConfig `json:"code_handoff,omitzero"`
 	// LauncherHealth is manager.json agents.launcher_health: checking each machine's launchers (docs/server/launcher-health.md).
 	LauncherHealth LauncherHealthConfig `json:"launcher_health,omitzero"`
 	// Review is manager.json agents.review: the independent reviewer of a supervised task's finished change (#2173,
@@ -155,6 +158,12 @@ type FileTransferConfig struct {
 
 // On: the switch, on unless set false.
 func (c FileTransferConfig) On() bool { return c.Enabled == nil || *c.Enabled }
+
+// CodeHandoffConfig is manager.json agents.code_handoff. Off unless Enabled is true: it puts a private repository's
+// files on another computer. Off, no new handoff is made; the ones there are still end, return and are deleted.
+type CodeHandoffConfig struct {
+	Enabled bool `json:"enabled,omitempty"`
+}
 
 // ReviewConfig is manager.json agents.review: when a supervised task's agent is judged done, a reviewer agent started
 // with Launcher (a launcher on the agent's computer), Model and Effort (its defaults when empty) and Permission (a

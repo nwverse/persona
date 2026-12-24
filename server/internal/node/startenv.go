@@ -6,6 +6,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
+	"github.com/nwverse/persona/server/internal/node/workspace/codehandoff"
 )
 
 // A tab a start opens runs the user's shell, and its startup files run before anything the node types: oh-my-zsh's
@@ -42,9 +43,9 @@ func startShellEnvFor(nodeDir string) []string {
 }
 
 // startShellEnvAt is startShellEnvFor for a start tab whose shell opens in cwd: plus the ports of the linked worktree
-// cwd is in (worktreePortEnv), if any.
+// cwd is in (worktreePortEnv), if any, and no Git remote for a handed-off copy (codehandoff.SessionEnv).
 func startShellEnvAt(ctx context.Context, nodeDir, cwd string) []string {
-	return append(startShellEnvFor(nodeDir), localws.WorktreePortEnv(ctx, cwd)...)
+	return append(append(startShellEnvFor(nodeDir), localws.WorktreePortEnv(ctx, cwd)...), codehandoff.SessionEnv(cwd)...)
 }
 
 // createStartSpace is launch.CreateSpace for a start's new tab: its shell starts with startShellEnv where the engine

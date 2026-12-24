@@ -776,7 +776,7 @@ func isOnePasswordReadTool(name string) bool {
 
 var callerTools = slices.Concat(assistantwire.AgentToolNames, assistantwire.A2AToolNames, onePasswordReadTools, []string{
 	"resource_status", "resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel", assistantwire.ResourceLaneTool, assistantwire.ResourceLaneControlTool,
-	"dispatch_start", "dispatch_read", "task_plan", "task_review", "task_spawn", "secret_store", "file_transfer",
+	"dispatch_start", "dispatch_read", "task_plan", "task_review", "task_spawn", "secret_store", "file_transfer", "code_handoff",
 	assistantwire.KBAgentSearch, assistantwire.KBAgentRead, assistantwire.ExpandEventTool, assistantwire.AgentCommunicationTool, assistantwire.ArtifactToolName,
 })
 

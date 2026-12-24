@@ -1,0 +1,860 @@
+package codehandoff
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	wire "github.com/nwverse/persona/server/internal/repositorywire"
+)
+
+// Two keepers stand for two computers: each has its own data folder and knows the other only by what the test carries
+// between them. Every repository is made here.
+
+const testID = wire.CodeHandoffID("ho_0123456789abcdef01234567")
+
+type testDeps struct {
+	t       *testing.T
+	blocked string
+	stopped []string
+}
+
+func (d *testDeps) MayRead(path string) error {
+	if d.blocked != "" && strings.HasPrefix(path, d.blocked) {
+		return errors.New("off limits")
+	}
+	return nil
+}
+func (d *testDeps) StopSession(_ context.Context, id string) error {
+	d.stopped = append(d.stopped, id)
+	return nil
+}
+func (d *testDeps) Logf(format string, args ...any) { d.t.Logf(format, args...) }
+
+func runGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main", "-c", "protocol.file.allow=always"}, args...)...)
+	cmd.Env = append(cmd.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func write(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for name, text := range files {
+		p := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func newRepo(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "init", "-q")
+	write(t, dir, files)
+	runGit(t, dir, "add", "-A", "-f")
+	runGit(t, dir, "commit", "-q", "-m", "first")
+	return dir
+}
+
+type rig struct {
+	t            *testing.T
+	repo         string
+	source, work *Keeper
+	workDeps     *testDeps
+	grant        wire.CodeHandoffGrant
+	clock        time.Time
+}
+
+func sample() map[string]string {
+	return map[string]string{
+		"app/main.txt": "one\n", "app/lib/util.txt": "two\n", "app/old.txt": "gone soon\n", "app/.gitignore": "build/\n",
+		"docs/readme.txt": "outside\n", ".githooks/pre-commit": "#!/bin/sh\n",
+	}
+}
+
+func newRig(t *testing.T, files map[string]string) *rig {
+	t.Helper()
+	r := &rig{t: t, repo: newRepo(t, files), clock: time.Now()}
+	r.workDeps = &testDeps{t: t}
+	r.source, r.work = New(t.TempDir(), &testDeps{t: t}), New(t.TempDir(), r.workDeps)
+	for _, k := range []*Keeper{r.source, r.work} {
+		k.now = func() time.Time { return r.clock }
+	}
+	t.Cleanup(func() { _ = openFolders(r.work.base) })
+	r.grant = wire.CodeHandoffGrant{ID: testID, TodoID: "todo_1", SourceID: "source", TargetID: "worker", Access: wire.CodeHandoffEdit,
+		ExpiresAt: r.clock.Add(time.Hour), MaxBytes: 10 << 20}
+	return r
+}
+
+func (r *rig) packRequest(dirs ...string) wire.CodeHandoffPackRequest {
+	return wire.CodeHandoffPackRequest{Grant: r.grant, Repository: r.repo, Commit: "HEAD", Dirs: dirs}
+}
+
+// carry moves a package as the manager does, asking first how much is there; stop ends it after that many pieces.
+func (r *rig) carry(from, to *Keeper, pkg *wire.CodeHandoffPackage, stop int) error {
+	have, err := to.Receive(r.t.Context(), wire.CodeHandoffReceiveRequest{Grant: r.grant, Size: pkg.Size, SHA256: pkg.SHA256})
+	for n := 0; err == nil && have.Have < pkg.Size && n != stop; n++ {
+		var c *wire.CodeHandoffChunk
+		if c, err = from.Read(r.t.Context(), wire.CodeHandoffReadRequest{ID: pkg.ID, SHA256: pkg.SHA256, Offset: have.Have}); err == nil {
+			have, err = to.Receive(r.t.Context(), wire.CodeHandoffReceiveRequest{Grant: r.grant, Size: pkg.Size, SHA256: pkg.SHA256, Offset: have.Have, Data: c.Data})
+		}
+	}
+	return err
+}
+
+func must[T any](t *testing.T) func(v T, err error) T {
+	return func(v T, err error) T {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+}
+
+func wantCode(t *testing.T, err error, code string) {
+	t.Helper()
+	if got := refusalCode(err); err == nil || got != code {
+		t.Fatalf("got error %v (code %q), want code %q", err, got, code)
+	}
+}
+
+// send gets a copy open on the worker and answers its folder and the package.
+func (r *rig) send(dirs ...string) (string, *wire.CodeHandoffPackage) {
+	r.t.Helper()
+	pkg := must[*wire.CodeHandoffPackage](r.t)(r.source.Pack(r.t.Context(), r.packRequest(dirs...)))
+	if err := r.carry(r.source, r.work, pkg, -1); err != nil {
+		r.t.Fatal(err)
+	}
+	opened := must[*wire.CodeHandoffOpened](r.t)(r.work.Open(r.t.Context(), wire.CodeHandoffOpenRequest{Grant: r.grant, SHA256: pkg.SHA256, ManifestDigest: pkg.ManifestDigest}))
+	return opened.Path, pkg
+}
+
+func (r *rig) apply(pkg *wire.CodeHandoffPackage) (*wire.CodeHandoffApplied, error) {
+	if err := r.carry(r.work, r.source, pkg, -1); err != nil {
+		return nil, err
+	}
+	return r.source.Apply(r.t.Context(), wire.CodeHandoffApplyRequest{Grant: r.grant, SHA256: pkg.SHA256, ManifestDigest: pkg.ManifestDigest})
+}
+
+func (r *rig) collect() (*wire.CodeHandoffPackage, error) {
+	return r.work.Collect(r.t.Context(), wire.CodeHandoffCollectRequest{ID: testID})
+}
+
+func exists(p string) bool { _, err := os.Lstat(p); return err == nil }
+
+func TestRoundTrip(t *testing.T) {
+	r := newRig(t, sample())
+	write(t, r.repo, map[string]string{"app/untracked.txt": "never sent", "app/main.txt": "not committed\n"})
+	base := runGit(t, r.repo, "rev-parse", "HEAD")
+	status := runGit(t, r.repo, "status", "--porcelain")
+	tree, pkg := r.send("app")
+	if pkg.Commit != base {
+		t.Fatalf("commit %s, want %s", pkg.Commit, base)
+	}
+	for _, gone := range []string{".git", "app/untracked.txt", "docs", ".githooks"} {
+		if exists(filepath.Join(tree, gone)) {
+			t.Errorf("%s was sent", gone)
+		}
+	}
+	if got, _ := os.ReadFile(filepath.Join(tree, "app/main.txt")); string(got) != "one\n" {
+		t.Errorf("the copy has %q, not the commit's content", got)
+	}
+	write(t, tree, map[string]string{"app/main.txt": "changed\n", "app/new/file.txt": "new\n"})
+	if err := os.Remove(filepath.Join(tree, "app/old.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(tree, "app/lib/util.txt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	back := must[*wire.CodeHandoffPackage](t)(r.collect())
+	applied := must[*wire.CodeHandoffApplied](t)(r.apply(back))
+	if applied.Changed != 4 || applied.Branch != testID.Branch() || applied.BaseMoved {
+		t.Fatalf("applied %+v", applied)
+	}
+	want := "M\tapp/lib/util.txt\nM\tapp/main.txt\nA\tapp/new/file.txt\nD\tapp/old.txt"
+	if got := runGit(t, r.repo, "diff", "--name-status", "--no-renames", base, applied.Branch); got != want {
+		t.Errorf("the branch changes\n%s\nwant\n%s", got, want)
+	}
+	if got := runGit(t, r.repo, "rev-parse", applied.Branch+"^"); got != base {
+		t.Errorf("the branch is not on top of the commit that was sent")
+	}
+	if got := runGit(t, r.repo, "status", "--porcelain"); got != status || runGit(t, r.repo, "rev-parse", "HEAD") != base {
+		t.Errorf("the owner's work tree changed:\n%s", got)
+	}
+	again := must[*wire.CodeHandoffApplied](t)(r.apply(back)) // the answer was lost and the manager asks again
+	if *again != *applied {
+		t.Errorf("a repeated return gave %+v", again)
+	}
+	purge := wire.CodeHandoffPurgeRequest{ID: testID, Proof: wire.CodeHandoffPurgeReturned, ContentDigest: back.ContentDigest}
+	for _, k := range []*Keeper{r.work, r.source} {
+		side := k.sideOf(testID)
+		done := must[*wire.CodeHandoffPurged](t)(k.Purge(t.Context(), purge))
+		if !done.Deleted || done.Files == 0 || exists(k.dir(side, testID)) || exists(k.manifestPath(side, testID)) {
+			t.Errorf("%s: %+v, the folder is there: %v", side, done, exists(k.dir(side, testID)))
+		}
+		if twice := must[*wire.CodeHandoffPurged](t)(k.Purge(t.Context(), purge)); *twice != *done {
+			t.Errorf("a repeated deletion answered %+v, not %+v", twice, done)
+		}
+	}
+	if !exists(filepath.Join(r.repo, "app/untracked.txt")) {
+		t.Error("the owner's file is gone")
+	}
+}
+
+func TestPackRefuses(t *testing.T) {
+	key := "-----BEGIN OPENSSH PRIVATE" + " KEY-----\nabc\n"
+	token := "gh" + "p_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+	for _, c := range []struct {
+		name  string
+		files map[string]string
+		edit  func(r *rig, q *wire.CodeHandoffPackRequest)
+		code  string
+	}{
+		{"a credential by its name", map[string]string{"app/.env": "A=1"}, nil, wire.CodeHandoffSecret},
+		{"a private key inside a file", map[string]string{"app/notes.txt": key}, nil, wire.CodeHandoffSecret},
+		{"a token inside a file", map[string]string{"app/notes.txt": "use " + token}, nil, wire.CodeHandoffSecret},
+		{"a password in code", map[string]string{"app/c.py": `password = "k3Jx9QpLm2Vt7Rz"`}, nil, wire.CodeHandoffSecret},
+		{"a Git LFS file", map[string]string{"app/big.bin": lfsPointer + "v1\noid sha256:0\nsize 1\n"}, nil, wire.CodeHandoffUnsupported},
+		{"no folder", nil, func(_ *rig, q *wire.CodeHandoffPackRequest) { q.Dirs = nil }, wire.CodeHandoffPath},
+		{"a folder that is not there", nil, func(_ *rig, q *wire.CodeHandoffPackRequest) { q.Dirs = []string{"nope"} }, wire.CodeHandoffPath},
+		{"a folder above", nil, func(_ *rig, q *wire.CodeHandoffPackRequest) { q.Dirs = []string{"../x"} }, wire.CodeHandoffPath},
+		{"an unknown commit", nil, func(_ *rig, q *wire.CodeHandoffPackRequest) { q.Commit = "nope" }, wire.CodeHandoffMismatch},
+		{"an option as a commit", nil, func(_ *rig, q *wire.CodeHandoffPackRequest) { q.Commit = "--all" }, wire.CodeHandoffMismatch},
+		{"over the size", nil, func(_ *rig, q *wire.CodeHandoffPackRequest) { q.Grant.MaxBytes = 3 }, wire.CodeHandoffTooLarge},
+		{"already expired", nil, func(r *rig, q *wire.CodeHandoffPackRequest) { q.Grant.ExpiresAt = r.clock }, wire.CodeHandoffExpired},
+		{"too long", nil, func(r *rig, q *wire.CodeHandoffPackRequest) {
+			q.Grant.ExpiresAt = r.clock.Add(wire.CodeHandoffMaxLife + 48*time.Hour)
+		}, wire.CodeHandoffDenied},
+		{"an access that does not exist", nil, func(_ *rig, q *wire.CodeHandoffPackRequest) { q.Grant.Access = "push" }, wire.CodeHandoffDenied},
+		{"the same computer", nil, func(_ *rig, q *wire.CodeHandoffPackRequest) { q.Grant.TargetID = "source" }, wire.CodeHandoffMismatch},
+		{"a path as the id", nil, func(_ *rig, q *wire.CodeHandoffPackRequest) { q.Grant.ID = "../../x" }, wire.CodeHandoffUnknown},
+		{"another repository than the Agent's", nil, func(r *rig, q *wire.CodeHandoffPackRequest) { q.Within = newRepo(r.t, sample()) }, wire.CodeHandoffNoAccess},
+		{"a folder the node may not read", nil, func(r *rig, _ *wire.CodeHandoffPackRequest) { r.source.deps.(*testDeps).blocked = r.repo }, wire.CodeHandoffNoAccess},
+		{"a remote that does not answer", nil, func(r *rig, _ *wire.CodeHandoffPackRequest) {
+			runGit(r.t, r.repo, "remote", "add", "origin", filepath.Join(r.t.TempDir(), "missing.git"))
+		}, wire.CodeHandoffNoAccess},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			files := sample()
+			for k, v := range c.files {
+				files[k] = v
+			}
+			r := newRig(t, files)
+			q := r.packRequest("app")
+			if c.edit != nil {
+				c.edit(r, &q)
+			}
+			_, err := r.source.Pack(t.Context(), q)
+			wantCode(t, err, c.code)
+			if strings.Contains(err.Error(), token) || strings.Contains(err.Error(), "k3Jx9") {
+				t.Error("the refusal shows the credential")
+			}
+			if exists(r.source.dir(sideSource, testID)) {
+				t.Error("a refused handoff left files behind")
+			}
+		})
+	}
+}
+
+func TestPackLeavesOut(t *testing.T) {
+	files := sample()
+	files["app/.env"], files["app/.claude/settings.json"], files["app/hooks/run"] = "A=1", "{}", "x"
+	r := newRig(t, files)
+	runGit(t, r.repo, "config", "core.hooksPath", "app/hooks")
+	q := r.packRequest(".")
+	q.Exclude = []string{"app/.env"}
+	pkg := must[*wire.CodeHandoffPackage](t)(r.source.Pack(t.Context(), q))
+	want := []string{".githooks/pre-commit", "app/.claude/settings.json", "app/.env", "app/hooks/run"}
+	if !slices.Equal(pkg.OmittedNames, want) {
+		t.Errorf("left out %v, want %v", pkg.OmittedNames, want)
+	}
+}
+
+func TestPackSubmoduleAndLinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("links need a privilege there")
+	}
+	for name, c := range map[string]struct {
+		target string
+		code   string
+	}{
+		"inside": {"lib/util.txt", ""}, "a folder inside": {"lib", ""}, "outside the folders": {"../docs/readme.txt", wire.CodeHandoffUnsupported},
+		"above the repository": {"../../../etc/passwd", wire.CodeHandoffUnsupported}, "absolute": {"/etc/passwd", wire.CodeHandoffUnsupported},
+		"down and up again": {"lib/../main.txt", wire.CodeHandoffUnsupported},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, sample())
+			if err := os.Symlink(c.target, filepath.Join(r.repo, "app/link")); err != nil {
+				t.Fatal(err)
+			}
+			runGit(t, r.repo, "add", "-A")
+			runGit(t, r.repo, "commit", "-q", "-m", "link")
+			if c.code != "" {
+				_, err := r.source.Pack(t.Context(), r.packRequest("app"))
+				wantCode(t, err, c.code)
+				return
+			}
+			tree, _ := r.send("app")
+			if got, _ := os.Readlink(filepath.Join(tree, "app/link")); got != c.target {
+				t.Errorf("the link leads to %q", got)
+			}
+			if err := os.Remove(filepath.Join(tree, "app/link")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("main.txt", filepath.Join(tree, "app/link")); err != nil {
+				t.Fatal(err)
+			}
+			_, err := r.collect()
+			wantCode(t, err, wire.CodeHandoffUnsupported)
+		})
+	}
+	r, sub := newRig(t, sample()), newRepo(t, sample())
+	runGit(t, r.repo, "submodule", "add", "-q", sub, "app/sub")
+	runGit(t, r.repo, "commit", "-q", "-m", "submodule")
+	_, err := r.source.Pack(t.Context(), r.packRequest("app"))
+	wantCode(t, err, wire.CodeHandoffUnsupported)
+}
+
+func TestTransferGoesOnAndChecksHashes(t *testing.T) {
+	files := sample()
+	noise := make([]byte, 3<<20) // three pieces that do not compress
+	seed := uint32(1)
+	for i := range noise {
+		seed = seed*1664525 + 1013904223
+		noise[i] = byte(seed >> 24)
+	}
+	files["app/big.bin"] = string(noise)
+	r := newRig(t, files)
+	pkg := must[*wire.CodeHandoffPackage](t)(r.source.Pack(t.Context(), r.packRequest("app")))
+	if err := r.carry(r.source, r.work, pkg, 1); err != nil { // the connection drops after one piece
+		t.Fatal(err)
+	}
+	open := wire.CodeHandoffOpenRequest{Grant: r.grant, SHA256: pkg.SHA256, ManifestDigest: pkg.ManifestDigest}
+	_, err := r.work.Open(t.Context(), open)
+	wantCode(t, err, wire.CodeHandoffMismatch)
+	r.work = New(filepath.Dir(r.work.base), r.workDeps) // the node restarts
+	have := must[*wire.CodeHandoffReceived](t)(r.work.Receive(t.Context(), wire.CodeHandoffReceiveRequest{Grant: r.grant, Size: pkg.Size, SHA256: pkg.SHA256}))
+	if have.Have != wire.CodeHandoffChunkBytes {
+		t.Fatalf("it goes on from %d, want one piece", have.Have)
+	}
+	if err := r.carry(r.source, r.work, pkg, -1); err != nil {
+		t.Fatal(err)
+	}
+	// One byte wrong on the disk or the wire: nothing is opened and the next transfer starts over.
+	incoming := filepath.Join(r.work.dir(sideWork, testID), incomingName)
+	raw, _ := os.ReadFile(incoming)
+	raw[len(raw)/2] ^= 1
+	if err := os.WriteFile(incoming, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = r.work.Open(t.Context(), open)
+	wantCode(t, err, wire.CodeHandoffMismatch)
+	if exists(incoming) || exists(filepath.Join(r.work.dir(sideWork, testID), treeName)) {
+		t.Fatal("a package with a wrong hash stayed")
+	}
+	if err := r.carry(r.source, r.work, pkg, -1); err != nil {
+		t.Fatal(err)
+	}
+	wrong := open
+	wrong.Grant.TodoID = "todo_2"
+	_, err = r.work.Open(t.Context(), wrong)
+	wantCode(t, err, wire.CodeHandoffMismatch)
+	must[*wire.CodeHandoffOpened](t)(r.work.Open(t.Context(), open))
+}
+
+// forge writes a return the worker's node would never make and brings it to the source as a real one comes.
+func (r *rig) forge(edit func(*wire.CodeHandoffReturn), blobs ...string) error {
+	r.t.Helper()
+	rec := must[*record](r.t)(r.source.load(sideSource, testID))
+	m := must[*wire.CodeHandoffManifest](r.t)(r.source.loadManifest(rec))
+	ret := wire.CodeHandoffReturn{Version: 1, Grant: r.grant, Commit: m.Commit, ManifestDigest: rec.ManifestDigest}
+	edit(&ret)
+	path := filepath.Join(r.t.TempDir(), "forged")
+	w := must[*archiveWriter](r.t)(newArchive(path))
+	for _, b := range blobs {
+		if err := w.blob([]byte(b)); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+	size, sum, err := w.finish(ret)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	raw := must[[]byte](r.t)(os.ReadFile(path))
+	if _, err := r.source.Receive(r.t.Context(), wire.CodeHandoffReceiveRequest{Grant: r.grant, Size: size, SHA256: sum, Data: raw}); err != nil {
+		return err
+	}
+	_, err = r.source.Apply(r.t.Context(), wire.CodeHandoffApplyRequest{Grant: r.grant, SHA256: sum, ManifestDigest: rec.ManifestDigest})
+	return err
+}
+
+func TestApplyRefusesForgedReturns(t *testing.T) {
+	put := func(op wire.CodeHandoffOp, p string) func(*wire.CodeHandoffReturn) {
+		return func(ret *wire.CodeHandoffReturn) {
+			f := wire.CodeHandoffFile{Path: p, Mode: modeFile, Size: 1, SHA256: hashBytes([]byte("x"))}
+			if op == wire.CodeHandoffDelete {
+				f = wire.CodeHandoffFile{Path: p}
+			}
+			ret.Changes = []wire.CodeHandoffChange{{Op: op, File: f}}
+		}
+	}
+	add := func(p string) func(*wire.CodeHandoffReturn) { return put(wire.CodeHandoffAdd, p) }
+	for name, c := range map[string]struct {
+		edit func(*wire.CodeHandoffReturn)
+		code string
+	}{
+		"up and out":                {add("app/../../x"), wire.CodeHandoffPath},
+		"absolute":                  {add("/tmp/x"), wire.CodeHandoffPath},
+		"backslashes":               {add(`app\..\x`), wire.CodeHandoffPath},
+		"a drive":                   {add("app/c:x"), wire.CodeHandoffPath},
+		"a control character":       {add("app/x\ny"), wire.CodeHandoffPath},
+		"outside the folders":       {add("docs/x"), wire.CodeHandoffPath},
+		"a folder with that prefix": {add("application/x"), wire.CodeHandoffPath},
+		"git's folder":              {add("app/.git/hooks/pre-commit"), wire.CodeHandoffPath},
+		"git's folder in capitals":  {add("app/.GIT/config"), wire.CodeHandoffPath},
+		"git's folder, short name":  {add("app/GIT~1/config"), wire.CodeHandoffPath},
+		"git's folder, a dot more":  {add("app/.git./config"), wire.CodeHandoffPath},
+		"git's folder, invisible":   {add("app/.g‌it/config"), wire.CodeHandoffPath},
+		"a hook":                    {add("app/.husky/pre-push"), wire.CodeHandoffPath},
+		"an Agent's hook":           {add("app/.claude/settings.json"), wire.CodeHandoffPath},
+		"the repository's hooks":    {add("app/tools/hooks/pre-commit"), wire.CodeHandoffPath},
+		"submodules":                {add("app/.gitmodules"), wire.CodeHandoffPath},
+		"another case":              {add("app/MAIN.txt"), wire.CodeHandoffPath},
+		"a file for a folder":       {add("app/lib"), wire.CodeHandoffPath},
+		"below a file":              {add("app/main.txt/x"), wire.CodeHandoffPath},
+		"add what is there":         {add("app/main.txt"), wire.CodeHandoffPath},
+		"delete what was not sent":  {put(wire.CodeHandoffDelete, "app/nope"), wire.CodeHandoffPath},
+		"an unknown step":           {put("rename", "app/x"), wire.CodeHandoffPath},
+		"a link": {func(ret *wire.CodeHandoffReturn) {
+			add("app/x")(ret)
+			ret.Changes[0].File.Mode, ret.Changes[0].File.Target = modeLink, "/etc/passwd"
+		}, wire.CodeHandoffUnsupported},
+		"a link without its target": {func(ret *wire.CodeHandoffReturn) {
+			add("app/x")(ret)
+			ret.Changes[0].File.Mode = modeLink
+		}, wire.CodeHandoffUnsupported},
+		"a wrong hash": {func(ret *wire.CodeHandoffReturn) {
+			add("app/x")(ret)
+			ret.Changes[0].File.SHA256 = hashBytes([]byte("y"))
+		}, wire.CodeHandoffMismatch},
+		"a wrong size": {func(ret *wire.CodeHandoffReturn) { add("app/x")(ret); ret.Changes[0].File.Size = 2 }, wire.CodeHandoffMismatch},
+		"twice": {func(ret *wire.CodeHandoffReturn) {
+			add("app/x")(ret)
+			ret.Changes = append(ret.Changes, ret.Changes[0])
+		}, wire.CodeHandoffPath},
+		"another task":     {func(ret *wire.CodeHandoffReturn) { ret.Grant.TodoID = "todo_2" }, wire.CodeHandoffMismatch},
+		"another computer": {func(ret *wire.CodeHandoffReturn) { ret.Grant.TargetID = "other" }, wire.CodeHandoffMismatch},
+		"another commit":   {func(ret *wire.CodeHandoffReturn) { ret.Commit = strings.Repeat("0", 40) }, wire.CodeHandoffMismatch},
+		"another list":     {func(ret *wire.CodeHandoffReturn) { ret.ManifestDigest = strings.Repeat("0", 64) }, wire.CodeHandoffMismatch},
+		"another format":   {func(ret *wire.CodeHandoffReturn) { ret.Version = 2 }, wire.CodeHandoffUnsupported},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, sample())
+			runGit(t, r.repo, "config", "core.hooksPath", "app/tools/hooks")
+			refs := runGit(t, r.repo, "for-each-ref")
+			must[*wire.CodeHandoffPackage](t)(r.source.Pack(t.Context(), r.packRequest("app")))
+			wantCode(t, r.forge(c.edit, "x"), c.code)
+			if got := runGit(t, r.repo, "for-each-ref"); got != refs {
+				t.Errorf("a refused return left a branch: %s", got)
+			}
+		})
+	}
+	t.Run("a good one", func(t *testing.T) { // the forging itself works, so the refusals above are the checks'
+		r := newRig(t, sample())
+		must[*wire.CodeHandoffPackage](t)(r.source.Pack(t.Context(), r.packRequest("app")))
+		if err := r.forge(add("app/x"), "x"); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestApplyWhenTheRepositoryMovedOn(t *testing.T) {
+	r := newRig(t, sample())
+	tree, pkg := r.send("app")
+	write(t, r.repo, map[string]string{"app/main.txt": "someone else\n"})
+	runGit(t, r.repo, "commit", "-q", "-am", "second")
+	head := runGit(t, r.repo, "rev-parse", "HEAD")
+	write(t, tree, map[string]string{"app/main.txt": "worker\n"})
+	applied := must[*wire.CodeHandoffApplied](t)(r.apply(must[*wire.CodeHandoffPackage](t)(r.collect())))
+	if !applied.BaseMoved || runGit(t, r.repo, "rev-parse", applied.Branch+"^") != pkg.Commit || runGit(t, r.repo, "rev-parse", "HEAD") != head {
+		t.Errorf("applied %+v; the branch must stand on the commit that was sent and HEAD must stay", applied)
+	}
+}
+
+func TestApplyKeepsABranchThatIsThere(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	runGit(t, r.repo, "branch", testID.Branch())
+	write(t, tree, map[string]string{"app/main.txt": "worker\n"})
+	back := must[*wire.CodeHandoffPackage](t)(r.collect())
+	_, err := r.apply(back)
+	wantCode(t, err, wire.CodeHandoffMismatch)
+	state := must[*wire.CodeHandoffState](t)(r.work.Reopen(t.Context(), wire.CodeHandoffRef{ID: testID}))
+	if state.Phase != wire.CodeHandoffActive || !exists(filepath.Join(tree, "app/main.txt")) {
+		t.Errorf("after a refused return the copy is %+v", state)
+	}
+}
+
+func TestApplyRunsNoHook(t *testing.T) {
+	r := newRig(t, sample())
+	mark := filepath.Join(t.TempDir(), "ran")
+	for _, hook := range []string{"reference-transaction", "pre-commit", "post-commit", "post-index-change"} {
+		p := filepath.Join(r.repo, ".git/hooks", hook)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("#!/bin/sh\necho "+hook+" >> '"+mark+"'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tree, _ := r.send("app")
+	write(t, tree, map[string]string{"app/main.txt": "worker\n"})
+	must[*wire.CodeHandoffApplied](t)(r.apply(must[*wire.CodeHandoffPackage](t)(r.collect())))
+	if got, err := os.ReadFile(mark); err == nil {
+		t.Errorf("hooks ran: %s", got)
+	}
+}
+
+func TestReadOnly(t *testing.T) {
+	r := newRig(t, sample())
+	r.grant.Access = wire.CodeHandoffRead
+	tree, _ := r.send("app")
+	write(t, tree, map[string]string{"app/main.txt": "changed anyway\n"})
+	_, err := r.collect()
+	wantCode(t, err, wire.CodeHandoffDenied)
+	if err := r.forge(func(*wire.CodeHandoffReturn) {}); refusalCode(err) != wire.CodeHandoffDenied {
+		t.Errorf("the source took a return of a read-only handoff: %v", err)
+	}
+	write(t, tree, map[string]string{"app/main.txt": "one\n"})
+	back := must[*wire.CodeHandoffPackage](t)(r.collect())
+	if back.Changed != 0 {
+		t.Errorf("%d changes", back.Changed)
+	}
+	must[*wire.CodeHandoffPurged](t)(r.work.Purge(t.Context(), wire.CodeHandoffPurgeRequest{ID: testID, Proof: wire.CodeHandoffPurgeReturned, ContentDigest: back.ContentDigest}))
+}
+
+func (r *rig) admit(method string, params map[string]any) (map[string]any, func(string), error) {
+	raw, _ := json.Marshal(params)
+	_, out, done, err := r.work.Admit(r.t.Context(), method, raw)
+	var got map[string]any
+	_ = json.Unmarshal(out, &got)
+	return got, done, err
+}
+
+func TestAdmitHoldsSessionsToTheGrant(t *testing.T) {
+	r := newRig(t, sample())
+	r.grant.Access = wire.CodeHandoffRead
+	tree, _ := r.send("app")
+	for _, mode := range []string{"acceptEdits", "bypassPermissions", "auto", "dontAsk"} {
+		_, _, err := r.admit("session.start", map[string]any{"cwd": tree, "permission_mode": mode})
+		wantCode(t, err, wire.CodeHandoffDenied)
+	}
+	_, _, err := r.admit("session.start", map[string]any{"cwd": tree, "permission_mode": "plan", "plan_then": "acceptEdits"})
+	wantCode(t, err, wire.CodeHandoffDenied)
+	got, _, err := r.admit("session.start", map[string]any{"cwd": filepath.Join(tree, "app"), "Enforce_Readonly": false})
+	if err != nil || got["enforce_readonly"] != true || got["permission_mode"] != "plan" || got["Enforce_Readonly"] != nil {
+		t.Fatalf("a read-only start goes on with %v, %v", got, err)
+	}
+
+	r = newRig(t, sample())
+	tree, _ = r.send("app")
+	_, _, err = r.admit("session.start", map[string]any{"cwd": tree, "permission_mode": "bypassPermissions"})
+	wantCode(t, err, wire.CodeHandoffDenied)
+	got, done, err := r.admit("session.start", map[string]any{"cwd": tree})
+	if err != nil || got["permission_mode"] != "default" {
+		t.Fatalf("an editing start goes on with %v, %v", got, err)
+	}
+	_, _, err = r.admit("session.start", map[string]any{"cwd": tree}) // while the first comes up
+	wantCode(t, err, wire.CodeHandoffDenied)
+	done("s1")
+	_, _, err = r.admit("session.start", map[string]any{"cwd": tree})
+	wantCode(t, err, wire.CodeHandoffDenied)
+	if _, _, err = r.admit("session.start", map[string]any{"cwd": tree, "resume_session_id": "s1"}); err != nil {
+		t.Errorf("its own session does not resume: %v", err)
+	}
+	for method, params := range map[string]map[string]any{
+		"session.modes": {"session_id": "s1", "permission_mode": "bypassPermissions"}, "session.fork": {"session_id": "s1"},
+		"assistant.send": {"cwd": tree}, "panes.open": {"cwd": tree},
+	} {
+		_, _, err = r.admit(method, params)
+		wantCode(t, err, wire.CodeHandoffDenied)
+	}
+	for _, dir := range []string{r.work.base, filepath.Join(r.work.base, recordsDir), filepath.Dir(tree)} {
+		if _, _, err = r.admit("session.start", map[string]any{"cwd": dir}); err == nil {
+			t.Errorf("a session started in %s", dir)
+		}
+	}
+	if _, _, err = r.admit("session.send", map[string]any{"session_id": "s1", "text": "go on"}); err != nil {
+		t.Errorf("a message is refused: %v", err)
+	}
+	if _, _, err = r.admit("session.start", map[string]any{"cwd": t.TempDir(), "permission_mode": "bypassPermissions"}); err != nil {
+		t.Errorf("a session elsewhere is refused: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		link := filepath.Join(t.TempDir(), "link")
+		if err := os.Symlink(tree, link); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = r.admit("session.start", map[string]any{"cwd": link, "permission_mode": "bypassPermissions"})
+		wantCode(t, err, wire.CodeHandoffDenied)
+	}
+
+	r = newRig(t, sample())
+	r.grant.Delegate = true
+	tree, _ = r.send("app")
+	for _, id := range []string{"s1", "s2"} {
+		_, done, err := r.admit("session.start", map[string]any{"cwd": tree})
+		if err != nil {
+			t.Fatalf("a grant that may be passed on refuses session %s: %v", id, err)
+		}
+		done(id)
+	}
+}
+
+func TestAStartThatFailedGivesItsPlaceBack(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	_, done, err := r.admit("session.start", map[string]any{"cwd": tree})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done("")
+	if _, _, err = r.admit("session.start", map[string]any{"cwd": tree}); err != nil {
+		t.Errorf("the next start is refused: %v", err)
+	}
+}
+
+func TestExpiryClosesTheCopyWithoutTheManager(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	_, done, _ := r.admit("session.start", map[string]any{"cwd": tree})
+	done("s1")
+	write(t, tree, map[string]string{"app/main.txt": "not returned\n"})
+	r.clock = r.grant.ExpiresAt.Add(time.Second)
+	_, _, err := r.admit("session.send", map[string]any{"session_id": "s1"})
+	wantCode(t, err, wire.CodeHandoffExpired)
+	if exists(tree) || !slices.Equal(r.workDeps.stopped, []string{"s1"}) {
+		t.Errorf("after expiry the copy is open (%v) or its session runs (stopped %v)", exists(tree), r.workDeps.stopped)
+	}
+	_, err = r.collect()
+	wantCode(t, err, wire.CodeHandoffExpired)
+	state := must[*wire.CodeHandoffState](t)(r.work.Status(t.Context(), wire.CodeHandoffRef{ID: testID}))
+	if state.Phase != wire.CodeHandoffSealed || state.Unreturned != 1 || state.Path != "" {
+		t.Errorf("state %+v", state)
+	}
+	_, err = r.work.Purge(t.Context(), wire.CodeHandoffPurgeRequest{ID: testID, Proof: wire.CodeHandoffPurgeUnchanged})
+	wantCode(t, err, wire.CodeHandoffUnreturned)
+	// The work is not lost: whoever sent it can still take it back.
+	back := must[*wire.CodeHandoffPackage](t)(r.work.Collect(t.Context(), wire.CodeHandoffCollectRequest{ID: testID, Rescue: true}))
+	if applied := must[*wire.CodeHandoffApplied](t)(r.apply(back)); applied.Changed != 1 {
+		t.Errorf("rescued %+v", applied)
+	}
+}
+
+func TestSweepClosesExpiredAndRevoked(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	r.work.Sweep(t.Context())
+	if !exists(tree) {
+		t.Fatal("a sweep closed a live copy")
+	}
+	r.clock = r.grant.ExpiresAt.Add(time.Second)
+	r.work.Sweep(t.Context())
+	if exists(tree) {
+		t.Error("an expired copy stayed open")
+	}
+	done := must[*wire.CodeHandoffPurged](t)(r.work.Purge(t.Context(), wire.CodeHandoffPurgeRequest{ID: testID, Proof: wire.CodeHandoffPurgeUnchanged}))
+	if !done.Deleted {
+		t.Errorf("an unchanged copy was not deleted: %+v", done)
+	}
+
+	r = newRig(t, sample())
+	tree, _ = r.send("app")
+	must[*wire.CodeHandoffState](t)(r.work.Shut(t.Context(), wire.CodeHandoffSealRequest{ID: testID}))
+	_, _, err := r.admit("session.start", map[string]any{"cwd": tree})
+	wantCode(t, err, wire.CodeHandoffClosed)
+	_, err = r.collect()
+	wantCode(t, err, wire.CodeHandoffClosed)
+}
+
+func TestPurgeWantsAProof(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	for _, proof := range []wire.CodeHandoffPurgeProof{"", wire.CodeHandoffPurgeDiscard, wire.CodeHandoffPurgeUnchanged, wire.CodeHandoffPurgeReturned} {
+		if _, err := r.work.Purge(t.Context(), wire.CodeHandoffPurgeRequest{ID: testID, Proof: proof}); err == nil || !exists(tree) {
+			t.Fatalf("an open copy was deleted for %q (%v)", proof, err)
+		}
+	}
+	write(t, tree, map[string]string{"app/main.txt": "worker\n"})
+	back := must[*wire.CodeHandoffPackage](t)(r.collect())
+	rec := must[*record](t)(r.work.load(sideWork, testID))
+	frozen := filepath.Join(r.work.dir(sideWork, testID), rec.Tree)
+	write(t, frozen, map[string]string{"app/late.txt": "written after the changes were packed\n"})
+	_, err := r.work.Purge(t.Context(), wire.CodeHandoffPurgeRequest{ID: testID, Proof: wire.CodeHandoffPurgeReturned, ContentDigest: back.ContentDigest})
+	wantCode(t, err, wire.CodeHandoffUnreturned)
+	must[*wire.CodeHandoffState](t)(r.work.Reopen(t.Context(), wire.CodeHandoffRef{ID: testID}))
+	if !exists(filepath.Join(tree, "app/late.txt")) {
+		t.Error("the late file is gone")
+	}
+}
+
+func TestPurgeTouchesOnlyItsOwnFolder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("links need a privilege there")
+	}
+	outside := t.TempDir()
+	write(t, outside, map[string]string{"keep.txt": "mine"})
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	if err := os.Symlink(outside, filepath.Join(tree, "app/out")); err != nil {
+		t.Fatal(err)
+	}
+	must[*wire.CodeHandoffState](t)(r.work.Shut(t.Context(), wire.CodeHandoffSealRequest{ID: testID}))
+	must[*wire.CodeHandoffPurged](t)(r.work.Purge(t.Context(), wire.CodeHandoffPurgeRequest{ID: testID, Proof: wire.CodeHandoffPurgeDiscard}))
+	if !exists(filepath.Join(outside, "keep.txt")) {
+		t.Fatal("the deletion followed a link")
+	}
+
+	// A folder, or a link, that someone put in the place of the recorded one is not Persona's to delete.
+	for _, swap := range []func(dir string) error{
+		func(dir string) error { return os.Mkdir(dir, 0o700) },
+		func(dir string) error { return os.Symlink(outside, dir) },
+	} {
+		r = newRig(t, sample())
+		r.send("app")
+		must[*wire.CodeHandoffState](t)(r.work.Shut(t.Context(), wire.CodeHandoffSealRequest{ID: testID}))
+		dir := r.work.dir(sideWork, testID)
+		if err := os.Rename(dir, dir+"-moved"); err != nil {
+			t.Fatal(err)
+		}
+		if err := swap(dir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.work.Purge(t.Context(), wire.CodeHandoffPurgeRequest{ID: testID, Proof: wire.CodeHandoffPurgeDiscard}); err == nil || !exists(dir) || !exists(filepath.Join(outside, "keep.txt")) {
+			t.Fatalf("a folder that is not the recorded one was deleted (%v)", err)
+		}
+	}
+	for _, id := range []wire.CodeHandoffID{"", "..", "../work", "ho_../../../../../x"} {
+		if _, err := r.work.Purge(t.Context(), wire.CodeHandoffPurgeRequest{ID: id, Proof: wire.CodeHandoffPurgeDiscard}); err == nil {
+			t.Errorf("a deletion of %q went through", id)
+		}
+	}
+}
+
+func TestPurgeGoesOnAfterAStop(t *testing.T) {
+	r := newRig(t, sample())
+	r.send("app")
+	back := must[*wire.CodeHandoffPackage](t)(r.collect())
+	// The node stops after it decided to delete and removed part of the files.
+	rec := must[*record](t)(r.work.load(sideWork, testID))
+	rec.Phase, rec.Purged = wire.CodeHandoffPurging, &wire.CodeHandoffPurged{Files: 5, Bytes: 50}
+	if err := r.work.save(rec); err != nil {
+		t.Fatal(err)
+	}
+	dir := r.work.dir(sideWork, testID)
+	if err := os.Remove(filepath.Join(dir, rec.Tree, "app/main.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if state := must[*wire.CodeHandoffState](t)(r.work.Status(t.Context(), wire.CodeHandoffRef{ID: testID})); state.Phase != wire.CodeHandoffPurging {
+		t.Fatalf("half a deletion is reported as %s", state.Phase)
+	}
+	r.work = New(filepath.Dir(r.work.base), r.workDeps)
+	r.work.Sweep(t.Context())
+	if exists(dir) {
+		t.Fatal("the rest stayed")
+	}
+	done := must[*wire.CodeHandoffPurged](t)(r.work.Purge(t.Context(), wire.CodeHandoffPurgeRequest{ID: testID, Proof: wire.CodeHandoffPurgeReturned, ContentDigest: back.ContentDigest}))
+	if !done.Deleted || done.Files != 5 {
+		t.Errorf("the finished deletion answers %+v", done)
+	}
+}
+
+func TestAStopWhileClosingIsHealed(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	write(t, tree, map[string]string{"app/main.txt": "worker\n"})
+	// Renamed, and the record was not written any more.
+	if err := os.Rename(tree, filepath.Join(filepath.Dir(tree), "frozen-x")); err != nil {
+		t.Fatal(err)
+	}
+	r.work.Sweep(t.Context())
+	if got, _ := os.ReadFile(filepath.Join(tree, "app/main.txt")); string(got) != "worker\n" {
+		t.Fatalf("the copy is not back in its place: %q", got)
+	}
+	if back := must[*wire.CodeHandoffPackage](t)(r.collect()); back.Changed != 1 {
+		t.Errorf("%d changes after it healed", back.Changed)
+	}
+}
+
+func TestCollectTellsWhatWouldBeLost(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	write(t, tree, map[string]string{"app/build/out.bin": "made here", "app/new.txt": "new\n", "app/.claude/settings.local.json": "{}"})
+	_, err := r.collect()
+	wantCode(t, err, wire.CodeHandoffIgnoredFiles)
+	if !strings.Contains(err.Error(), "app/build/out.bin") || !exists(filepath.Join(tree, "app/build/out.bin")) {
+		t.Errorf("the refusal does not name the file, or the copy did not reopen: %v", err)
+	}
+	back := must[*wire.CodeHandoffPackage](t)(r.work.Collect(t.Context(), wire.CodeHandoffCollectRequest{ID: testID, DropIgnored: true}))
+	if back.Changed != 1 {
+		t.Errorf("%d changes, want the new file alone", back.Changed)
+	}
+
+	r = newRig(t, sample())
+	tree, _ = r.send("app")
+	runGit(t, tree, "init", "-q")
+	_, err = r.collect()
+	wantCode(t, err, wire.CodeHandoffPath)
+}
+
+func TestSessionEnv(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	env := SessionEnv(filepath.Join(tree, "app"))
+	if !slices.Contains(env, "GIT_ALLOW_PROTOCOL=none") || SessionEnv(r.repo) != nil {
+		t.Fatalf("the environment is %v in the copy and %v elsewhere", env, SessionEnv(r.repo))
+	}
+	remote := t.TempDir()
+	runGit(t, remote, "init", "-q", "--bare")
+	runGit(t, tree, "init", "-q")
+	runGit(t, tree, "add", "-A")
+	runGit(t, tree, "commit", "-q", "-m", "x")
+	cmd := exec.Command("git", "-C", tree, "push", "file://"+remote, "HEAD:refs/heads/x")
+	cmd.Env = append(cmd.Environ(), env...)
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Errorf("a push from the copy went through: %s", out)
+	}
+}
+
+func TestLooksRandom(t *testing.T) {
+	for text, want := range map[string]bool{
+		`password = "your_password_here1"`: false, `api_key: "changeme-1234567"`: false, `token := os.Getenv("AUTH_TOKEN")`: false,
+		`password="aaaaaaaaaaaa1"`: false, "AKIAIOSFODNN7EXAMPLE": false, `client_secret = "8f3kQz71LmPw0Xc9"`: true,
+		"postgres://app:Zk39fLq81xPw@db/x": true, "postgres://app:password@db/x": false,
+	} {
+		if got := secretContent([]byte(text)); got != want {
+			t.Errorf("secretContent(%q) = %v", text, got)
+		}
+	}
+}

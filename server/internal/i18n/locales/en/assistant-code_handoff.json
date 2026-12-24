@@ -1,0 +1,7 @@
+{
+  "card": "Send code from the repository {repository} to {target}?\n\nFrom: {source}, commit {commit}\nFolders: {folders} ({files} files, {size})\nPermission: {access}\nUntil: {until}\n\n{target} does not need to sign in to the repository. The Agent there, and the model service it uses, can read these files. When the copy is deleted, what they already read stays in their records.",
+  "whole": "the whole repository",
+  "access_read": "read only, no changes are taken back",
+  "access_edit": "may change the files; changes come back to a separate branch and are never pushed",
+  "no_delegate": "; may not be passed on"
+}

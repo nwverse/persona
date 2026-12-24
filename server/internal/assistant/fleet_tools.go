@@ -387,6 +387,9 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	if res, refused := s.inboxVisibility().ToolRefusal(ctx, machine, session, origin, name, args); refused {
 		return res
 	}
+	if res, handled := s.codeHandoffCall(ctx, machine, session, name, args, assistant); handled { // file_transfer.go
+		return res
+	}
 	if name == "agent_communication" {
 		if assistant {
 			return proto.TextResult("agent_communication is available only to coding Agent sessions", true)

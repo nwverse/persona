@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
+	"github.com/nwverse/persona/server/internal/node/workspace/codehandoff"
 )
 
 // What a client may look at by a path a conversation names (fs.stat, file.read, fs.list, downloads): anything the
@@ -119,7 +120,7 @@ func (n *Node) offLimits(path string) error {
 // certs/dev.pem below it is the project's own.
 func dataSecret(rel string) bool {
 	parts := strings.Split(rel, "/")
-	if len(parts) > 0 && (parts[0] == "task-workspaces" || parts[0] == "repos") {
+	if len(parts) > 0 && (parts[0] == "task-workspaces" || parts[0] == "repos" || parts[0] == codehandoff.DirName) {
 		return true
 	}
 	if len(parts) > 2 && parts[0] == "managers" {

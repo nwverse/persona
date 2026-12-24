@@ -716,6 +716,8 @@ go server/internal/deeplink core
 go server/internal/depguard core
 go server/internal/devicecontrol core
 go server/internal/devices core
+go server/internal/devices/codehandoff core
+go server/internal/devices/codehandoff/integration core
 go server/internal/devicewire core
 go server/internal/dialogwire core
 go server/internal/domainkit/clock core
@@ -1013,6 +1015,7 @@ go server/internal/node/turnresume core
 go server/internal/node/usagezst core
 go server/internal/node/usagezst/zsttest core
 go server/internal/node/workspace core
+go server/internal/node/workspace/codehandoff core
 go server/internal/node/workspace/deliveryrepo core
 go server/internal/node/workspace/gitops core
 go server/internal/nodeclient core
@@ -1304,6 +1307,7 @@ web web/src/lib/testdata core
 web web/src/modules core
 web web/src/pages core
 web web/src/pages/background-ai core
+web web/src/pages/code-handoffs core
 web web/src/pages/staged-new-agent core
 web web/src/sharing core
 web web/src/showcase core

@@ -485,6 +485,7 @@ func (n *Node) reapAssistants(ctx context.Context) {
 		n.sweepAssistants()
 		n.sweepAgyIdleCompactions(ctx, n.agyNow())
 		n.sweepCacheWarm(ctx, time.Now())
+		n.codeHandoffs().Sweep(ctx)
 	}
 }
 

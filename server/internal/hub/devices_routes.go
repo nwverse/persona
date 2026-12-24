@@ -84,7 +84,7 @@ func (h *Hub) contentSearchRouteRelayed(api *http.ServeMux) {
 // file_transfer events carry for a manager other than the built-in). 503 assistant_offline while it is away.
 func (h *Hub) transferRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range devicewire.TransferRoutes {
-		post := strings.HasPrefix(pattern, http.MethodPost+" ")
+		post := pattern == "POST /api/v1/files/transfer" // the one whose body names its computers
 		api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 			by := h.byRequest
 			if post {

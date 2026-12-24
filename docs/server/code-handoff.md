@@ -1,0 +1,102 @@
+# Code handoffs: lending a commit's code to another computer
+
+Who this serves: people who run Agents on several computers, and developers changing how code moves between them.
+
+Work on a private repository sometimes has to run on a computer that cannot sign in to it. A code handoff sends one
+commit's files from named folders there, takes the changes back onto a local branch of their own, and then deletes
+the copy. That computer never gets a sign-in, the history or a remote. The feature is off until manager.json
+`agents.code_handoff.enabled` is true ([config.md](../operations/config.md)).
+
+Agents and assistant conversations use the MCP tool `code_handoff` (`send`, `list`, `return`, `revoke`). People see the
+handoffs under Settings › Repositories on the web and can take changes back, revoke, or give changes up.
+
+## The way there and back
+
+```text
+source node                    manager (memory only)              receiving node
+pack: check, read Git objects ──▶ owner's card, code_handoffs row
+      package + manifest      ──▶ 1 MiB pieces ─────────────────▶ receive, open: verify, make the copy
+                                                                  one Agent session works in it
+apply: verify, new branch     ◀── 1 MiB pieces ◀──────────────── collect: close the copy, pack the changes
+      read back, confirm      ──▶ written down ─────────────────▶ purge: same content? delete, look again
+purge the packages            ◀── only then "deleted"
+```
+
+| Phase | Meaning |
+| --- | --- |
+| `preparing` | On its way. A dropped transfer goes on from the last whole piece. |
+| `sent` | Open on the other computer. |
+| `returning` | Its changes are on their way back. |
+| `closing` | Expired or revoked; that computer has not confirmed that access ended. |
+| `closed` | Access ended. Changes nobody took back are kept until someone takes them back or the owner gives them up. |
+| `deleting` | To be deleted; a computer that is offline does it when it is back. |
+| `deleted` | Both nodes looked again after deleting and found nothing. |
+| `failed` | It was refused on the way, never opened, and what had arrived is deleted. |
+
+The manager repeats an unfinished step every minute, and after a restart. Each node also closes an expired copy and
+finishes an interrupted deletion by itself, without a manager.
+
+## Who decides what
+
+Rules are enforced by programs, not by prompts:
+
+| Rule | Where |
+| --- | --- |
+| The sender may read the repository | The source node: an Agent can send only the repository it works in, the read guard applies, and the repository's remote must answer `git ls-remote` with the sign-in that computer already has. A repository without a remote belongs to the node's account. |
+| Both computers are confirmed; a read-only Agent cannot allow changes | The manager, before the card and again after it |
+| The owner agrees | A card names the repository, folders, computer, permission and time. It is asked for the first handoff of a repository to a computer, after 30 days, and whenever more folders, a higher permission or a longer time is asked. A revoked handoff's consent no longer counts. |
+| `read` takes nothing back; `edit` may never push | The receiving node allows only `plan` or an enforced read-only session for `read`, and `default`, `acceptEdits` or `plan` for `edit`. The source refuses a return of a `read` handoff. Terminals started in a copy get `GIT_ALLOW_PROTOCOL=none`. |
+| No passing on | One session per handoff unless `delegate` is true (then more on the same computer). `file_transfer` and the dispatch tools refuse a session that works in the copy. |
+| Expiry and revocation | Both sides keep the time. Closing stops the sessions, renames the copy and removes its folder permissions. |
+
+Defaults: 7 days (30 at most), 200 MB (1 GB at most), 20,000 files at most.
+
+## What is sent
+
+Files come from the commit's Git objects, never from the work tree, so nothing uncommitted or untracked is included and
+no filter or hook runs. Git hooks (`.githooks`, `.husky`, `core.hooksPath`), `.gitmodules` and the Agents' own hook and
+tool settings are left out; a return may not write them. A file that looks like a credential by its name or content
+stops the whole handoff and is named, never shown. The content check finds common forms only. Submodules, Git LFS
+files and links that leave the folders are refused.
+
+## What comes back
+
+The copy is renamed before it is read, so late writes miss it. The source node checks the return against its own record:
+task, computers, commit, manifest hash, package hash, each file's hash and size, the folders, and each path (no `..`,
+absolute path, backslash, colon, control character, spelling of `.git`, new or changed link, or name that differs only
+in case). It then writes objects with Git plumbing and creates `persona/handoff/<id>` on top of the commit that was
+sent. An existing branch is never replaced. The work tree, index and other branches stay as they are, and nothing is
+pushed or merged. When the repository has moved on, the answer says so.
+
+New files that `.gitignore` leaves out are not taken back. The first try lists them; `drop_ignored` accepts losing them.
+
+## What deletion does and does not do
+
+A node deletes only a folder it made and recorded, whose identity on the disk still matches, and follows no link. It
+deletes directly, not into a trash, and needs a reason: the source stored exactly this content, nothing had changed, or
+the owner gave the changes up.
+
+Persona cannot delete:
+
+- disk blocks, snapshots and system backups;
+- what an Agent read or wrote into its own conversation records, terminal output or start diagnostics, and what the
+  manager keeps of that conversation;
+- what a model provider already received.
+
+It is not an isolation boundary against the receiving computer either: until the copy is closed, its administrator or
+another program under the same account can copy the files. An Agent in `edit` can run commands the owner approves. Hand code
+only to a computer you trust with it.
+
+Kept afterwards: the manager's `code_handoffs` row (names, folders, counts, hashes; no file contents) and a small record
+on each node for 30 days, so a repeated deletion gets the same answer.
+
+## Compatibility
+
+A node announces `code_handoff_v1`; the manager refuses to use one that does not. Turning the feature off stops new
+handoffs; those that exist can still be returned, closed and deleted.
+
+Not supported yet: sending from a worktree Persona manages for a task (send from your own checkout), a third computer, several returns of one handoff, computers of another manager, and phone screens.
+
+Code: `server/internal/repositorywire/code_handoff.go` (contract), `server/internal/node/workspace/codehandoff` (both
+nodes' sides), `server/internal/devices/codehandoff` (the manager), `server/internal/assistant/filetransfer` (the tool).
+Two real nodes run in `server/internal/devices/codehandoff/integration`.

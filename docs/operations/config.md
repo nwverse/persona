@@ -626,6 +626,14 @@ A manager's own sections of the configuration are in its `manager.json`, not in 
   }
   ```
 
+- `agents.code_handoff`: the `code_handoff` tool, which lends one commit's code to another of your computers that has no sign-in to the repository, takes the changes back and deletes the copy ([code-handoff.md](../server/code-handoff.md)). **Off by default.** Turning it off stops new handoffs; existing ones can still be returned and deleted. Example turning it on:
+
+  ```json
+  "agents": {
+    "code_handoff": { "enabled": true }
+  }
+  ```
+
 - `agents.a2a` defaults to the manager's confirmed computers. `machines` limits participation in A2A and new dispatches. An empty list disables both.
   Set `public_url` to expose Agent Cards and A2A JSON-RPC endpoints with Persona credentials. [Agent-to-Agent communication](../integrations/a2a.md)
 

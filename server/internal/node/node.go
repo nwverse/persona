@@ -1296,6 +1296,11 @@ func (n *Node) markHubServing(method string) {
 }
 
 func (n *Node) handleMethod(ctx context.Context, method string, params json.RawMessage) (result any, resultErr error) {
+	ctx, params, started, err := n.codeHandoffs().Admit(ctx, method, params) // a session in a handed-off copy is held to its grant
+	if err != nil {
+		return nil, err
+	}
+	defer func() { started(startedSessionID(result, resultErr)) }()
 	if strings.HasPrefix(method, "agentbot.") {
 		return n.handleAgentBot(ctx, method, params)
 	}

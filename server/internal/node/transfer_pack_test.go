@@ -191,10 +191,10 @@ func TestFilePackFolder(t *testing.T) {
 	if sha(data) != p.SHA256 || int64(len(data)) != p.Size {
 		t.Fatalf("the pack's sha256/size do not match its zip")
 	}
-	if err := removePack(proj); err == nil {
-		t.Fatal("removePack removed a path it did not make")
+	if _, err := n.filePackDone(t.Context(), filePackDoneParams{Path: proj}); err == nil {
+		t.Fatal("file.pack.done removed a path it did not make")
 	}
-	if err := removePack(p.Path); err != nil {
+	if _, err := n.filePackDone(t.Context(), filePackDoneParams{Path: p.Path}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Dir(p.Path)); !errors.Is(err, fs.ErrNotExist) {

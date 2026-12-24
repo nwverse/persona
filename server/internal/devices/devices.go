@@ -32,6 +32,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/codehandoff"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
@@ -134,6 +135,8 @@ type Options struct {
 	// UpdateHandoffGrace bounds how long a node update waits for natural idle before refusing new headless turns.
 	// Nil uses the shared default; zero preserves the indefinite natural-idle wait.
 	UpdateHandoffGrace func() time.Duration
+	// CodeHandoffsOn is the switch for new code handoffs (manager.json agents.code_handoff); nil: off.
+	CodeHandoffsOn func() bool
 	// PromptLanguage is the owner language for newly generated node-side prompt wrappers.
 	// Nil retains legacy Chinese; it is display policy, never an authority input.
 	PromptLanguage func() string
@@ -201,11 +204,13 @@ type Devices struct {
 	opts Options
 	logf func(format string, args ...any)
 
-	transfers  transfers     // computer to computer file transfers running or just over (transfer.go)
-	net        netBridge     // tunnels between computers bridged in memory (net_bridge.go)
-	held       heldBook      // the owner's messages held for Agents whose computer is away (held.go)
-	heldStarts heldStartBook // the owner's new-Agent starts held while their computer is away (held_starts.go)
-	replay     replayBook    // where the nodes' events were read, handed to the next manager (replay.go)
+	handoffsOnce sync.Once
+	handoffs     *codehandoff.Service // code handoffs between two computers (code_handoff.go)
+	transfers    transfers            // computer to computer file transfers running or just over (transfer.go)
+	net          netBridge            // tunnels between computers bridged in memory (net_bridge.go)
+	held         heldBook             // the owner's messages held for Agents whose computer is away (held.go)
+	heldStarts   heldStartBook        // the owner's new-Agent starts held while their computer is away (held_starts.go)
+	replay       replayBook           // where the nodes' events were read, handed to the next manager (replay.go)
 
 	mu    sync.Mutex
 	cfg   devicewire.Config
@@ -364,6 +369,7 @@ func (d *Devices) Run(ctx context.Context) error {
 		}()
 	}
 	go d.usageLoop(mctx)
+	d.workers.Go(func() { d.CodeHandoffs().Run(mctx) })
 	d.workers.Add(1)
 	go func() { defer d.workers.Done(); d.runShareIngestion(mctx) }()
 	// The messages held while their computers were away (held.go).

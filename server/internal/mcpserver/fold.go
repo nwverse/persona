@@ -142,7 +142,7 @@ func foldGroup(name string) string {
 		name == "owner_action_prepare" || name == "owner_messages" || name == "view_show" || name == "view_update" ||
 		name == "view_get" || name == "urgent_call":
 		return "settings"
-	case name == "file_transfer" || name == "web_publish":
+	case name == "file_transfer" || name == "code_handoff" || name == "web_publish":
 		return "files"
 	case name == "report_to_supervisor" || name == "supervision_finish" || name == "interaction_answer" ||
 		name == "propose_external_actions" || name == "ask_user" || name == "ask_user_withdraw" || name == "notify_user" || name == "ask_escalate" ||

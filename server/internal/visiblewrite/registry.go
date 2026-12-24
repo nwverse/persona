@@ -131,7 +131,7 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		"persona_settings", "secret_run", "supervision_finish", "watch_source",
 		// browser, cloud, computer, dispatch, files, fold, inbox, iphone, kb, leader, mail, orca, phone, repositories
 		"browser_run", "cloud_host_action", "computer_run",
-		"dispatch_start", "file_transfer", "persona_tool_call",
+		"dispatch_start", "file_transfer", "code_handoff", "persona_tool_call",
 		"inbox_replay", "iphone_do",
 		"kb_history_plan", "kb_history_resume", "kb_history_stop",
 		"leader_task_plan", "leader_task_review",
