@@ -1,13 +1,17 @@
 package nodekit
 
 import (
+	"encoding/json"
 	"fmt"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
+
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Why a start through a Codex wrapper script is refused. The first three rule the script out for every session: Codex
@@ -19,9 +23,107 @@ const (
 	CodexWrapperLookup      = "wrapper_lookup"      // it runs whichever codex a relative path, a changed PATH or an unset variable gives
 	CodexWrapperPermissions = "wrapper_permissions" // it sets permission options of its own
 	CodexWrapperUnverified  = "wrapper_unverified"  // it does more than the static audit can follow
+	CodexWrapperHook        = "wrapper_hook"        // any of them while a launch hook must see the process that runs the agent
+	CodexWrapperResume      = "wrapper_resume"      // any of them on a resume, which must find the thread's home
 )
 
-var codexRemoteText = regexp.MustCompile("(^|[\\s\"'`=,(\\[])--remote(-auth-token-env)?($|[\\s\"'`=,)\\]])")
+var codexRemoteText = lazyre.New("(^|[\\s\"'`=,(\\[])--remote(-auth-token-env)?($|[\\s\"'`=,)\\]])")
+
+// CodexWrapperDoubt is what keeps the node from vouching for the wrapper scripts launcher's argv runs and where, as the
+// apps show it ("~/bin/codex:3"); two empty strings when there is no such script or all of it is understood. With
+// readonly, for a script a read-only session was refused, it is never empty and tells permission options apart.
+func CodexWrapperDoubt(
+	launcher string, argv []string, nodeBin, home string, maxSize int64, readonly bool,
+	isCLI func(string) bool,
+	audit func(string) (roConflict, hasRemote, setsHome, unverified bool),
+	probeProgram func(string) (agent, program string, ok bool),
+	cachedScript, canonicalBin string,
+) (reason, where string) {
+	where, conflict := launcher, ""
+	var scripts []string
+	hasRemote, unverified := CodexScriptRemoteAudit(launcher, argv, nodeBin, isCLI,
+		func(p string) (bool, bool, bool, bool) {
+			permissions, remote, setsHome, unknown := audit(p)
+			if len(scripts) == 0 {
+				where = ScriptShown(p, home)
+			}
+			if permissions && conflict == "" {
+				conflict = ScriptShown(p, home)
+			}
+			scripts = append(scripts, p)
+			return permissions, remote, setsHome, unknown
+		},
+		func(string) bool { return false }, // audit says it
+		probeProgram, cachedScript, canonicalBin)
+	if hasRemote || unverified {
+		for _, p := range scripts {
+			if reason, at := CodexWrapperRefusal(p, home, maxSize, isCLI); reason != "" {
+				return reason, ScriptShown(at, home)
+			}
+		}
+		if CodexArgvUsesUnsafeLookup(argv) {
+			return CodexWrapperLookup, launcher
+		}
+	}
+	switch {
+	case hasRemote:
+		return CodexWrapperRemote, where
+	case readonly && conflict != "":
+		return CodexWrapperPermissions, conflict
+	case readonly || unverified:
+		return CodexWrapperUnverified, where
+	}
+	return "", ""
+}
+
+// CodexWrapperStartRefusal is why a new session does not start, nil when it may. An ordinary session starts through a
+// script that only could not be verified (pnpm's and asdf's shims, a wrapper that loads an env file). A restricted one
+// (read-only, a visitor's) and any start under a launch hook need the script understood in full.
+func CodexWrapperStartRefusal(reason, script string, hooked, restricted bool) error {
+	switch {
+	case reason == "" || reason == CodexWrapperUnverified && !hooked && !restricted:
+		return nil
+	case hooked:
+		reason = CodexWrapperHook
+	}
+	return CodexWrapperError("codex_launcher", reason, script, "")
+}
+
+// CodexWrapperError refuses a request before anything ran. The hub words it by its reason and script in the user's
+// language (apierr reasonKeys); an older hub shows this message. Without a reason it is the plain read-only refusal.
+// launchers, when there are any, are the ones that can take the request instead.
+func CodexWrapperError(code, reason, script, launchers string) error {
+	data := map[string]string{"delivered": "none"}
+	message := i18n.T(i18n.Default, "rpc-errors.readonly_unsupported")
+	if reason != "" {
+		data["reason"], data["script"] = reason, script
+		message = i18n.T(i18n.Default, "node-codex-start."+reason, i18n.Args{"script": script})
+	}
+	if launchers != "" {
+		data["launchers"] = launchers
+	}
+	raw, _ := json.Marshal(data)
+	return &rpc.Error{Code: code, Message: message, Data: raw}
+}
+
+// CodexResumeSafeArgv is argv for a resume: bare "codex" becomes the verified native binary target finds when the codex
+// on PATH (script, as shown) is an unsafe wrapper. Leading assignments and trailing arguments stay.
+func CodexResumeSafeArgv(argv []string, target func() (unsafe bool, nativeBin string), script string) ([]string, error) {
+	if CodexArgvUsesUnsafeLookup(argv) {
+		return nil, CodexWrapperError("codex_resume", CodexWrapperResume, argv[CodexArgvCommandIndex(argv)], "")
+	}
+	if !CodexArgvInvokesBareCodex(argv) {
+		return argv, nil
+	}
+	unsafe, nativeBin := target()
+	if !unsafe {
+		return argv, nil
+	}
+	if nativeBin == "" {
+		return nil, CodexWrapperError("codex_resume", CodexWrapperResume, script, "")
+	}
+	return CodexArgvReplaceCommand(argv, nativeBin), nil
+}
 
 // CodexWrapperRefusal reads all of the wrapper script at path, and of the scripts it calls, and returns the first
 // reason that rules it out for every session with the place ("<script>:<line>"), or two empty strings. The static
