@@ -8,9 +8,9 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { t } from "../../../i18n";
 import { errorText } from "../../../lib/api";
 import { clock } from "../../../lib/format";
+import { useComposition } from "../../../lib/ime";
 import type { MeetingBooking, MeetingRuleKind, MeetingRuleSet } from "../../../lib/meetings-wire";
 import type { ScopedAssistantClient } from "../../../lib/scoped-assistant-api";
-import { composing } from "../../../lib/send-history";
 import { usePublicUIPlacements, type PublicPlacements } from "../../../lib/ui-placements-client";
 import type { UIPlacementFormFactor } from "../../../lib/ui-placements-projection";
 import { PHONE, useMedia } from "../../../lib/viewport";
@@ -290,6 +290,7 @@ function KeywordsRow({ label, hint, words, placeholder, disabled, save, autoFocu
   const kept = keywordsText(words);
   const [text, setText] = useState(kept);
   const [editing, setEditing] = useState(false);
+  const ime = useComposition();
   useEffect(() => {
     if (!editing) setText(kept);
   }, [kept, editing]);
@@ -321,8 +322,10 @@ function KeywordsRow({ label, hint, words, placeholder, disabled, save, autoFocu
             setEditing(true);
             setText(e.target.value);
           }}
+          {...ime.handlers}
+          onBlur={ime.onBlur}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && !composing(e.nativeEvent)) {
+            if (e.key === "Enter" && !ime.busy(e.nativeEvent)) {
               e.preventDefault();
               void send();
             }

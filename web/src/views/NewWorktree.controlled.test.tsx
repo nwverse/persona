@@ -8,6 +8,7 @@ import type { HostWorkspace, WorkspaceCatalogSnapshot } from "../lib/workspace-c
 import type { CreationDraft, CreationIntent, CreationSnapshot, RepositoryDraft } from "../lib/worktree-creation";
 import type { SparsePreset, WorktreeCreated, WorktreePrepare, WorktreeRequest } from "../lib/worktree";
 import type { NewWorktreeProps, WorktreeComposerSession, WorktreeSourcesResult } from "./NewWorktree";
+import { acceptCandidate } from "../test/ime";
 
 const mocks = vi.hoisted(() => ({
   creationSession: vi.fn(),
@@ -289,12 +290,14 @@ describe("NewWorktree controlled mode", () => {
     await setField(t("worktree-composer.search_source"), "shell");
     // the Enter that accepts an input method's candidate does not search
     const sourceField = [...document.querySelectorAll("label")].find((l) => l.textContent === t("worktree-composer.search_source"))!;
-    await act(async () => {
-      document.getElementById(sourceField.htmlFor)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true }));
-    });
+    const sourceInput = document.getElementById(sourceField.htmlFor)!;
+    await acceptCandidate(sourceInput);
     expect(onSearchSources).not.toHaveBeenCalled();
-    await act(async () => { button(t("worktree-composer.search"))!.click(); });
+    await act(async () => {
+      sourceInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
     await flush();
+    expect(onSearchSources).toHaveBeenCalledTimes(1);
     expect(onSearchSources).toHaveBeenCalledWith(request.target, "shell", expect.any(AbortSignal));
     await act(async () => { button("#7 · Controlled issue")!.click(); });
 

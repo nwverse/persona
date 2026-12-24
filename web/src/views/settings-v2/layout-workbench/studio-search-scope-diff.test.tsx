@@ -43,6 +43,7 @@ import { InterfaceLayoutPage } from "../InterfaceLayoutPage";
 import { layoutHistoryStore } from "../interface-layout-history";
 import { createWorkbenchProjection } from "./projection";
 import { planCopyScopeDiff } from "./scope-diff";
+import { acceptCandidate } from "../../../test/ime";
 
 vi.mock("../interface-layout-history", async (importOriginal) => {
   const history = await importOriginal<typeof import("../interface-layout-history")>();
@@ -521,11 +522,7 @@ describe("Web Studio search, scope separation & copy diff dialog (#28869 Phase 1
     await setQuery("百分比");
     expect(host.querySelector('[data-search-result="core/composer.context-meter"]')).not.toBeNull();
     // Enter and Escape that belong to an input method neither pick the result nor clear the words
-    for (const key of ["Enter", "Escape"]) {
-      await act(async () => {
-        searchInput.dispatchEvent(new KeyboardEvent("keydown", { key, isComposing: true, bubbles: true, cancelable: true }));
-      });
-    }
+    for (const key of ["Enter", "Escape"]) await acceptCandidate(searchInput, key);
     expect(searchInput.value).toBe("百分比");
     expect(host.querySelector('[data-search-result="core/composer.context-meter"]')).not.toBeNull();
 

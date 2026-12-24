@@ -10,6 +10,7 @@ import { DOUBLE_PRESS_MS } from "../../lib/click-intent";
 import { parseOutlineAnswer, parseOutlineNode, type OutlineAnswer, type OutlineClient, type OutlineNodeEdit, type OutlineQuery } from "../../lib/overview-outline";
 import { DirectionOutline, type DirectionOutlineProps } from "./DirectionOutline";
 import { OUTLINE_SORT_STEP } from "./outline-move";
+import { acceptCandidate } from "../../test/ime";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -364,7 +365,7 @@ describe("editing titles in place", () => {
     const input = q<HTMLInputElement>("[data-outline-title-field]")!;
     await typeInto(input, "新标题");
     for (const k of ["Enter", "Escape"]) {
-      await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: k, isComposing: true, bubbles: true, cancelable: true })); });
+      await acceptCandidate(input, k);
     }
     expect(f.edits).toEqual([]);
     expect(q<HTMLInputElement>("[data-outline-title-field]")?.value).toBe("新标题");

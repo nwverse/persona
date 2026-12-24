@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { IncomingCallView } from "./IncomingCall";
+import { acceptCandidate } from "../../test/ime";
 
 const { api } = vi.hoisted(() => ({ api: vi.fn(async () => ({})) }));
 vi.mock("../../lib/api", async (orig) => ({ ...(await orig<typeof import("../../lib/api")>()), api }));
@@ -25,7 +26,6 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
-  vi.restoreAllMocks();
 });
 
 const field = () => host.querySelector<HTMLInputElement>('[data-testid="walkie-talkie-input"]')!;
@@ -33,26 +33,16 @@ const type = (value: string) => act(() => {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field(), value);
   field().dispatchEvent(new Event("input", { bubbles: true }));
 });
-const enter = (init: KeyboardEventInit = {}) => act(async () => {
-  field().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init }));
-});
-const composition = (kind: "compositionstart" | "compositionend") => act(() => {
-  field().dispatchEvent(new CompositionEvent(kind, { bubbles: true }));
-});
 
 it("keeps the Enter that accepts an input method's candidate from sending the reply", async () => {
-  const now = vi.spyOn(performance, "now").mockReturnValue(1_000);
-  composition("compositionstart");
   type("我马上");
-  await enter({ isComposing: true });
-  await enter({ keyCode: 229 });
-  composition("compositionend");
-  await enter(); // a browser that ends the composition before this same Enter's keydown
+  await acceptCandidate(field());
   expect(api).not.toHaveBeenCalled();
   expect(field().value).toBe("我马上");
 
-  now.mockReturnValue(2_000);
-  await enter();
+  await act(async () => {
+    field().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  });
   expect(api).toHaveBeenCalledExactlyOnceWith("/machines/box/sessions/s1/send", { method: "POST", json: { text: "我马上" } });
   expect(field().value).toBe("");
 });

@@ -21,7 +21,7 @@ import {
   type OutlineSection,
   type OutlineView,
 } from "../../lib/overview-outline";
-import { composing } from "../../lib/send-history";
+import { useComposition } from "../../lib/ime";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { onSegmentKey, SegmentedTrack } from "../../ui/Segmented";
@@ -658,6 +658,7 @@ export function useTitleEdit(node: OutlineNode, rename: (n: OutlineNode, title: 
   const [draft, setDraft] = useState(node.title);
   // what the field holds right now, for a blur that comes while the field is being taken away
   const live = useRef({ editing: false, draft: node.title });
+  const ime = useComposition();
   const start = () => {
     if (live.current.editing) return; // a double press inside the field selects a word, it does not start over
     live.current = { editing: true, draft: node.title };
@@ -676,7 +677,7 @@ export function useTitleEdit(node: OutlineNode, rename: (n: OutlineNode, title: 
   };
   const key = (e: KeyboardEvent<HTMLInputElement>) => {
     e.stopPropagation();
-    if (composing(e.nativeEvent)) return;
+    if (ime.busy(e.nativeEvent)) return;
     if (e.key === "Enter") save();
     if (e.key === "Escape") stop();
   };
@@ -686,7 +687,7 @@ export function useTitleEdit(node: OutlineNode, rename: (n: OutlineNode, title: 
         live.current = { ...live.current, draft: e.target.value };
         setDraft(e.target.value);
       }}
-      onBlur={save} onKeyDown={key} onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}
+      {...ime.handlers} onBlur={() => { ime.onBlur(); save(); }} onKeyDown={key} onClick={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}
       className="min-w-0 flex-1 rounded-control bg-field px-1 text-submeta text-ink outline-none" />
   ) : null;
   /** The ✎: starts editing, or saves; pressing it keeps the focus in the field, so the press saves once, not a blur

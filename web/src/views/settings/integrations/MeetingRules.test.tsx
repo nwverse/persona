@@ -15,6 +15,7 @@ import type { PublicPlacements } from "../../../lib/ui-placements-client";
 import { uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope, type UIPlacementVisibility } from "../../../lib/ui-placements-wire";
 import { MEETING_AUTO_JOIN, MEETING_AUTO_JOIN_REGION } from "./meeting-auto-join-placements";
 import { keywordsProblem, parseKeywords, ruleMatches, withRule } from "./meeting-rules";
+import { acceptCandidate } from "../../../test/ime";
 
 type Route = (body: Record<string, unknown> | undefined) => unknown;
 const hub = vi.hoisted(() => ({ routes: new Map<string, Route>(), calls: [] as Array<{ method: string; path: string; body?: Record<string, unknown> }> }));
@@ -200,13 +201,12 @@ describe("auto-join rules", () => {
     answer("GET /meetings/rules", { sets: [withRule(OFF, "title", { on: true, keywords: ["Review"] })] });
     await show();
     const input = field(t("settings-feishubot.rules_keywords"));
-    const enter = (init: KeyboardEventInit = {}) => act(async () => {
-      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init }));
-    });
     await act(async () => typeInto(input, "Review, 周会"));
-    await enter({ isComposing: true });
+    await acceptCandidate(input);
     expect(puts()).toEqual([]);
-    await enter();
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
     expect(puts()).toHaveLength(1);
   });
 

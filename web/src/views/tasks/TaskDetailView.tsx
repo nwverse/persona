@@ -2580,6 +2580,7 @@ export function TaskDetailView({
                               placeholder={t("tasks-core.ask_reply_placeholder")}
                               onChange={(e) => setAskReplyText(e.target.value)}
                               {...askIme.handlers}
+                              onFocus={askIme.reset} // the last question's field may have gone mid-word
                               onBlur={askIme.onBlur}
                               onKeyDown={(e) => {
                                 if (e.key === "Enter" && !askIme.busy(e.nativeEvent) && askReplyText.trim()) {
