@@ -300,10 +300,44 @@ describe("multiline line continuations and literal git commit heredocs", () => {
       "git push origin --delete feat/old",
       "git push origin -d feat/old",
       "git push origin :feat/old",
+      "git push origin +:feat/old",
     ]) {
       const ix: Interaction = { ...card, tool_input: { command } };
       expect(approvalAction(ix), command).toEqual({ verbs: ["delete_files"], impact: "irreversible", complex: false });
+      expect(approvalImpact(ix), command).toBe("irreversible");
       expect(confirmationImpact(ix), command).toBe("irreversible");
+    }
+  });
+
+  it("classifies git push force-update forms as irreversible", () => {
+    for (const command of [
+      "git push --force origin feat/x",
+      "git push -f origin feat/x",
+      "git push -uf origin feat/x",
+      "git push --force-with-lease origin feat/x",
+      "git push --force-with-lease=feat/x:abc123 origin feat/x",
+      "git push --force-if-includes origin feat/x",
+      "git push origin +main",
+      "git push origin +HEAD:refs/heads/main",
+    ]) {
+      const ix: Interaction = { ...card, tool_input: { command } };
+      expect(approvalAction(ix), command).toEqual({ verbs: ["push"], impact: "irreversible", complex: false });
+      expect(approvalImpact(ix), command).toBe("irreversible");
+      expect(confirmationImpact(ix), command).toBe("irreversible");
+    }
+  });
+
+  it("fails closed on git push --exec and --receive-pack", () => {
+    for (const command of [
+      "git push --exec=./hook.sh origin feat/x",
+      "git push --exec ./hook.sh origin feat/x",
+      "git push --receive-pack=./pack.sh origin feat/x",
+      "git push --receive-pack ./pack.sh origin feat/x",
+    ]) {
+      const ix: Interaction = { ...card, tool_input: { command } };
+      expect(approvalAction(ix), command).toEqual({ verbs: ["unknown"], impact: "unknown", complex: true });
+      expect(approvalImpact(ix), command).toBe("unknown");
+      expect(confirmationImpact(ix), command).toBe("unknown");
     }
   });
 

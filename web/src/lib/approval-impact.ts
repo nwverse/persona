@@ -33,6 +33,46 @@ function patchImpact(input: unknown, cwd: unknown): Impact {
   return files ? null : "unknown";
 }
 
+function gitPushImpact(flags: string[]): Impact {
+  let afterDashDash = false;
+  let skipNext = false;
+  let irreversible = false;
+  for (const f of flags) {
+    if (skipNext) {
+      skipNext = false;
+      continue;
+    }
+    if (!afterDashDash) {
+      if (f === "--") {
+        afterDashDash = true;
+        continue;
+      }
+      if (f === "--exec" || f.startsWith("--exec=") || f === "--receive-pack" || f.startsWith("--receive-pack=")) {
+        return "unknown";
+      }
+      if (f === "--delete" || f === "-d" || f === "--force" || f === "-f" ||
+          f === "--force-with-lease" || f.startsWith("--force-with-lease=") || f === "--force-if-includes") {
+        irreversible = true;
+        continue;
+      }
+      if (f.startsWith("-") && !f.startsWith("--")) {
+        if (f.slice(1).includes("d") || f.slice(1).includes("f")) irreversible = true;
+        if (f === "-o") skipNext = true;
+        continue;
+      }
+      if (f === "--push-option" || f === "--repo") {
+        skipNext = true;
+        continue;
+      }
+      if (f.startsWith("-")) continue;
+    }
+    if ((f.startsWith("+") && f.length > 1) || (f.startsWith(":") && f !== ":")) {
+      irreversible = true;
+    }
+  }
+  return irreversible ? "irreversible" : "push";
+}
+
 function commandImpact([program, ...args]: string[]): Impact {
   const [verb, action] = args;
   if (program === "git") {
@@ -45,15 +85,7 @@ function commandImpact([program, ...args]: string[]): Impact {
     }
     const gitVerb = args[i];
     const flags = args.slice(i + 1);
-    if (gitVerb === "push") {
-      return flags.some((f, idx) => {
-        if (f === "--delete" || f === "-d") return true;
-        if (f.startsWith("-") && !f.startsWith("--") && f.slice(1).includes("d")) return true;
-        if (idx > 0 && ["-o", "--push-option", "--repo", "--receive-pack", "--exec"].includes(flags[idx - 1])) return false;
-        const ref = f.startsWith("+") ? f.slice(1) : f;
-        return ref.startsWith(":") && ref !== ":";
-      }) ? "irreversible" : "push";
-    }
+    if (gitVerb === "push") return gitPushImpact(flags);
     if (gitVerb === "send-email") return "send";
     if (configured) return "unknown";
     if (gitVerb === "status" && flags.every(a => /^(?:-s|-b|-sb|--short|--branch|--porcelain)$/.test(a))) return null;

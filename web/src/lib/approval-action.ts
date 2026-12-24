@@ -389,19 +389,64 @@ export function approvalCommand(ix: Interaction): string | string[] | undefined 
   if (Array.isArray(value) && value.length && value.every(v => typeof v === "string")) return value;
 }
 
+function gitPushAction(flags: string[]): Action {
+  let afterDashDash = false;
+  let skipNext = false;
+  let deletesRef = false;
+  let forcesHistory = false;
+  for (const f of flags) {
+    if (skipNext) {
+      skipNext = false;
+      continue;
+    }
+    if (!afterDashDash) {
+      if (f === "--") {
+        afterDashDash = true;
+        continue;
+      }
+      if (f === "--exec" || f.startsWith("--exec=") || f === "--receive-pack" || f.startsWith("--receive-pack=")) {
+        return unknown;
+      }
+      if (f === "--delete" || f === "-d") {
+        deletesRef = true;
+        continue;
+      }
+      if (f === "--force" || f === "-f" || f === "--force-with-lease" || f.startsWith("--force-with-lease=") || f === "--force-if-includes") {
+        forcesHistory = true;
+        continue;
+      }
+      if (f.startsWith("-") && !f.startsWith("--")) {
+        if (f.slice(1).includes("d")) deletesRef = true;
+        if (f.slice(1).includes("f")) forcesHistory = true;
+        if (f === "-o") skipNext = true;
+        continue;
+      }
+      if (f === "--push-option" || f === "--repo") {
+        skipNext = true;
+        continue;
+      }
+      if (f.startsWith("-")) continue;
+    }
+    if (f.startsWith("+") && f.length > 1) {
+      if (f.slice(1).startsWith(":") && f !== "+:") deletesRef = true;
+      else forcesHistory = true;
+      continue;
+    }
+    if (f.startsWith(":") && f !== ":") {
+      deletesRef = true;
+    }
+  }
+  if (deletesRef) return effect("delete_files", "irreversible");
+  if (forcesHistory) return effect("push", "irreversible");
+  return effect("push", "push");
+}
+
 function gitAction(args: string[]): Action {
   const index = gitSubcommandIndex(args);
   if (index < 0) return unknown;
   const [verb, ...flags] = args.slice(index);
   switch (verb) {
-    case "push":
-      return flags.some((f, i) => {
-        if (f === "--delete" || f === "-d") return true;
-        if (f.startsWith("-") && !f.startsWith("--") && f.slice(1).includes("d")) return true;
-        if (i > 0 && ["-o", "--push-option", "--repo", "--receive-pack", "--exec"].includes(flags[i - 1])) return false;
-        const ref = f.startsWith("+") ? f.slice(1) : f;
-        return ref.startsWith(":") && ref !== ":";
-      }) ? effect("delete_files", "irreversible") : effect("push", "push");
+    case "push": return gitPushAction(flags);
     case "send-email": return effect("send", "send");
     case "fetch": case "ls-remote": return remoteRead;
     case "pull": return effect("git_pull", "external");

@@ -200,10 +200,13 @@ func isASCIIDigits(s string) bool {
 //   - git send-email -> outward ("send")
 //   - git branch -d / -D / --delete -> irreversible ("delete")
 //   - git tag -d / --delete -> irreversible ("delete")
-//   - git push --delete / -d / :<ref> / +:<ref> -> irreversible ("delete")
+//   - git push --delete / -d / :<ref> / +:<ref> / -f / --force / --force-with-lease / --force-if-includes / +<refspec> -> irreversible ("delete")
+//   - git push --exec / --receive-pack -> fail closed
 //   - git clean with -f / --force -> irreversible ("delete")
 //   - git reset --hard -> irreversible ("delete")
 //   - git rm -> irreversible ("delete")
+//   - git diff/log/show/... with --output / --ext-diff / --textconv -> fail closed
+//   - git submodule / git bisect / git am / git apply / unknown subcommands -> fail closed
 //   - Any non-literal argument other than a single-quoted literal `$(cat <<'EOF' ... EOF)` (or `<<-'EOF'`)
 //     in a `-m` / `--message` value -> fail closed.
 //   - Any `-c` config override that could execute hooks/commands or unrecognized subcommand -> fail closed
@@ -265,7 +268,11 @@ func gitCallRiskText(argWords []*syntax.Word) (string, bool) {
 	case "status", "diff", "log", "show", "blame", "shortlog", "rev-parse", "rev-list",
 		"describe", "ls-files", "ls-tree", "cat-file", "merge-base", "name-rev",
 		"check-ignore", "for-each-ref", "show-ref", "symbolic-ref", "grep", "reflog", "whatchanged":
-		if _, allLit := literalWords(rest); !allLit {
+		args, allLit := literalWords(rest)
+		if !allLit {
+			return "", false
+		}
+		if gitReadCommandHasUnsafeFlag(args) {
 			return "", false
 		}
 		return "", true
@@ -286,7 +293,7 @@ func gitCallRiskText(argWords []*syntax.Word) (string, bool) {
 		return "", true
 
 	case "add", "stage", "restore", "fetch", "pull", "merge", "rebase",
-		"cherry-pick", "revert", "am", "apply", "format-patch", "bisect", "worktree", "submodule":
+		"cherry-pick", "revert", "format-patch", "worktree":
 		// merge/revert may carry -m; handle message-bearing subcommands safely.
 		if sub == "merge" || sub == "revert" {
 			return gitMessageCommandRiskText(rest, false)
@@ -302,6 +309,16 @@ func gitCallRiskText(argWords []*syntax.Word) (string, bool) {
 		if sub == "rebase" {
 			for _, a := range args {
 				if a == "-x" || a == "--exec" || strings.HasPrefix(a, "--exec=") || strings.HasPrefix(a, "-x") {
+					return "", false
+				}
+			}
+		}
+		if sub == "fetch" || sub == "pull" {
+			for _, a := range args {
+				if a == "--" {
+					break
+				}
+				if a == "--upload-pack" || strings.HasPrefix(a, "--upload-pack=") {
 					return "", false
 				}
 			}
@@ -348,10 +365,7 @@ func gitCallRiskText(argWords []*syntax.Word) (string, bool) {
 		if !allLit {
 			return "", false
 		}
-		if gitPushDeletesRef(args) {
-			return "git push delete", true
-		}
-		return "", true
+		return gitPushRiskText(args)
 
 	case "clean":
 		args, allLit := literalWords(rest)
@@ -384,8 +398,23 @@ func gitCallRiskText(argWords []*syntax.Word) (string, bool) {
 		return "", true
 	}
 
-	// Unknown git subcommand: fail closed.
+	// Unknown or arbitrary-exec git subcommands (e.g., submodule, bisect, am, apply): fail closed.
 	return "", false
+}
+
+// gitReadCommandHasUnsafeFlag reports whether a normally read-only git subcommand (diff/log/show/...)
+// carries a flag that writes a file (--output) or invokes an external diff/textconv helper.
+func gitReadCommandHasUnsafeFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "--output" || strings.HasPrefix(a, "--output=") ||
+			a == "--ext-diff" || a == "--textconv" {
+			return true
+		}
+	}
+	return false
 }
 
 func isBenignGitConfigOverride(cfg string) bool {
@@ -418,9 +447,16 @@ func hasGitDeleteFlag(words []*syntax.Word, allowShortD bool) bool {
 	return false
 }
 
-func gitPushDeletesRef(args []string) bool {
+// gitPushRiskText inspects `git push` arguments:
+//   - `--exec` / `--receive-pack` (separate or `=value`) can execute arbitrary programs -> fail closed.
+//   - Ref deletion (`--delete`, `-d`, bundled `-d`, `:ref`, `+:ref`) or force-push (`-f`, bundled `-f`,
+//     `--force`, `--force-with-lease`, `--force-with-lease=...`, `--force-if-includes`, `+refspec`)
+//     -> irreversible redline ("git push delete").
+//   - Ordinary non-force push -> safe for supervisor ("", true).
+func gitPushRiskText(args []string) (string, bool) {
 	afterDashDash := false
 	skipNext := false
+	hasIrreversible := false
 	for _, a := range args {
 		if skipNext {
 			skipNext = false
@@ -431,13 +467,22 @@ func gitPushDeletesRef(args []string) bool {
 				afterDashDash = true
 				continue
 			}
-			if a == "--delete" || a == "-d" {
-				return true
+			if a == "--exec" || strings.HasPrefix(a, "--exec=") ||
+				a == "--receive-pack" || strings.HasPrefix(a, "--receive-pack=") {
+				return "", false
 			}
-			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'd') {
-				return true
+			if a == "--delete" || a == "-d" ||
+				a == "--force" || a == "-f" ||
+				a == "--force-with-lease" || strings.HasPrefix(a, "--force-with-lease=") ||
+				a == "--force-if-includes" {
+				hasIrreversible = true
+				continue
 			}
-			if a == "-o" || a == "--push-option" || a == "--repo" || a == "--receive-pack" || a == "--exec" {
+			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsAny(a[1:], "df") {
+				hasIrreversible = true
+				continue
+			}
+			if a == "-o" || a == "--push-option" || a == "--repo" {
 				skipNext = true
 				continue
 			}
@@ -445,12 +490,20 @@ func gitPushDeletesRef(args []string) bool {
 				continue
 			}
 		}
-		ref := strings.TrimPrefix(a, "+")
-		if strings.HasPrefix(ref, ":") && ref != ":" {
-			return true
+		// Refspec: `:<dst>` / `+:<dst>` deletes, `+<src>:<dst>` or `+<branch>` force-updates.
+		if strings.HasPrefix(a, "+") && len(a) > 1 {
+			hasIrreversible = true
+			continue
+		}
+		if strings.HasPrefix(a, ":") && a != ":" {
+			hasIrreversible = true
+			continue
 		}
 	}
-	return false
+	if hasIrreversible {
+		return "git push delete", true
+	}
+	return "", true
 }
 
 // gitMessageCommandRiskText validates arguments for `git commit` or `git tag`, allowing literal message
