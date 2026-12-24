@@ -59,7 +59,7 @@ import { lazyPage } from "../../../lib/lazy-page";
 import { acceptOutgoing, canRecoverEdgeAuthToDraft, degradePendingToUnconfirmed, discardOutbox, FAILED_RETENTION_MS, forgetOutgoing, inSendOrder, isFastSettleCommand, keepFailed, keepOutgoing, noteWritten, outboxKey, outboxSent, outboxWhileLoading, placeFailed, pruneOutboxBefore, registerOutboxRecheck, relayNotice, restoreOutbox, retryCompactionWaiters, retryOutbox, SENT_GRACE_MS, settleOutbox, type DeliveryReply } from "../../../lib/outbox";
 import { effectiveRequestedModel } from "../../../lib/model-change";
 import { apiOp } from "../../../lib/ops";
-import { beginMessageSend, markMessageQueued, messageWentIn, observeMessageItems, resumeMessageHandoff, settleMessageEcho, settleMessageWithdrawn, useMessageFeedback, useMessageFeedbackDelivered } from "../../../lib/message-send";
+import { beginMessageSend, markMessageQueued, messageWentIn, observeMessageItems, resumeMessageHandoff, settleMessageEcho, settleMessageWithdrawn, useMessageFeedback, useMessageFeedbackDelivered, useMessageFeedbackFlightId } from "../../../lib/message-send";
 import { claimRestore, noteOwnSend, withdrawnOwnSend } from "../../../lib/own-sends";
 import { conversationKey, pickedLauncher, pickedModel, usePickedLauncher, usePickedModel } from "../../../lib/assistant-chat";
 import { splitSkillDraft } from "../../../lib/skill-mentions";
@@ -114,7 +114,8 @@ import type { GlideOptions } from "../../chat/glide";
 import { AGENT_COMMANDS, Composer, StopButton, type Outgoing } from "./Composer";
 import { CollapsibleComposer } from "./CollapsibleComposer";
 import { CollapsedComposerModel } from "../../chat/CollapsedComposerModel";
-import { agentCommands, canClearTerminalSession, canRequestTerminalClear } from "../../../lib/composer-commands";
+import { agentCommands, canClearTerminalSession, canRequestTerminalClear, canUseGoalCommand } from "../../../lib/composer-commands";
+import { goalCommand } from "../../../lib/goal-command";
 import { compactResendKind } from "../../../lib/api-errors";
 import { canStartFreshSession, ASSISTANT_SEGMENTS_FEATURE, COMPACT_FEATURE } from "../../../lib/compaction";
 import { canResendFailedTurn, compactResendSupport, failedTurnHasCompletedWork, failedTurnToResend, resolveFailedTurnPayload, type OutgoingPayload } from "../../../lib/compact-resend";
@@ -512,6 +513,11 @@ interface Pending extends QueueCandidate {
   removing?: boolean;
   /** Dequeued from Session.queued before transcript echo arrived. */
   handoff?: boolean;
+  /** The launcher/model selected when this send started, not a later selection at grace timeout. */
+  launcher?: string;
+  model?: string;
+  /** Edit/rewind identity needed if this pending send degrades into the outbox. */
+  meta?: { editGroupId?: string; reuseImagesFromItemId?: string; afterRewind?: boolean };
 }
 
 const pendingSent = (p: Pending): Sent => ({ id: p.id, text: p.msg.text, images: p.msg.images, at: p.at });
@@ -1051,6 +1057,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   );
   const feedbackExclude = inQueue.size ? inQueue : undefined;
   const sendFeedback = useMessageFeedback(mid, sid, undefined, feedbackExclude);
+  const sendFeedbackFlightId = useMessageFeedbackFlightId(mid, sid, undefined, feedbackExclude);
   const sendFeedbackDelivered = useMessageFeedbackDelivered(mid, sid, undefined, feedbackExclude);
   const queueMemory = useRef<QueueSnapshot>(undefined);
   const hasQueue = Boolean(session?.queued?.length || optimisticQueue.length);
@@ -1568,7 +1575,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   useEffect(() => {
     const deadlines = [
       ...expiringPending.map((e) => (e.acceptedAt ?? e.at) + SENT_GRACE_MS),
-      ...outbox.filter((e) => e.state === "sent").map((e) => (e.acceptedAt ?? e.at) + SENT_GRACE_MS),
+      ...outbox.filter((e) => e.state === "sent" && !e.applied).map((e) => (e.acceptedAt ?? e.at) + SENT_GRACE_MS),
       ...outbox.filter((e) => e.state === "failed").map((e) => e.at + FAILED_RETENTION_MS),
     ];
     if (!deadlines.length) return;
@@ -1578,8 +1585,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       const timedOut = expiringPending.filter((p) => now - (p.acceptedAt ?? p.at) >= SENT_GRACE_MS);
       if (!timedOut.length) return;
       const key = outboxKey(mid, sid);
-      const launcher = assistant ? pickedLauncher(conversationKey(mid, sid)) : undefined;
-      const model = assistant ? pickedModel(conversationKey(mid, sid)) : undefined;
       const drop = new Set<string>();
       for (const p of timedOut) {
         drop.add(p.id);
@@ -1588,7 +1593,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           forgetOutgoing(key, p.id);
         } else {
           degradePendingToUnconfirmed(mid, sid, {
-            id: p.id, text: p.raw, images, at: p.at, acceptedAt: p.acceptedAt, launcher, model,
+            id: p.id, text: p.raw, images, at: p.at, acceptedAt: p.acceptedAt,
+            launcher: p.launcher, model: p.model,
+            editGroupId: p.meta?.editGroupId,
+            reuseImagesFromItemId: p.meta?.reuseImagesFromItemId,
+            afterRewind: p.meta?.afterRewind,
           });
         }
       }
@@ -2747,8 +2756,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         controlOrEdit,
       });
       const queueing = initialPlan.queueing;
+      const key = outboxKey(mid, sid);
+      const launcher = assistant ? pickedLauncher(conversationKey(mid, sid)) : undefined;
+      const model = assistant ? pickedModel(conversationKey(mid, sid)) : undefined;
       const recovery: EchoInput = {};
       const p: Pending = { id, raw: out.text, images: out.images, at: Date.now(), posting: true, queueing, recovery,
+        launcher, model, meta,
         msg: { id: `pending:${id}`, ...parseUserText(out.text), images: out.images.map((image, i) => ({ id: `pending:${id}#${i}`, seq: 0, role: "user", kind: "image", image })) } };
       // a new try: an earlier failure's card no longer applies (its bubble stays, with Retry)
       setSendFailure(null);
@@ -2765,9 +2778,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         follow(true);
         clearAtQuery(undefined, undefined, syncRouteAfterReplace);
       }
-      const key = outboxKey(mid, sid);
-      const launcher = assistant ? pickedLauncher(conversationKey(mid, sid)) : undefined;
-      const model = assistant ? pickedModel(conversationKey(mid, sid)) : undefined;
       keepOutgoing(key, {
         id, text: out.text, images: out.images, at: p.at, launcher, model,
         editGroupId: meta?.editGroupId, reuseImagesFromItemId: meta?.reuseImagesFromItemId, afterRewind: meta?.afterRewind,
@@ -2886,6 +2896,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             editGroupId: meta?.editGroupId,
             reuseImagesFromItemId: meta?.reuseImagesFromItemId,
             afterRewind: meta?.afterRewind,
+            quote: Boolean(out.quoteReply || out.restoreCommentDraft),
           });
           if (!canRecoverDraft) {
             failed(e, out, p, meta);
@@ -2927,11 +2938,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   function failed(e: unknown, out: Outgoing, p: Pending, meta?: { editGroupId?: string; reuseImagesFromItemId?: string; afterRewind?: boolean }) {
     keepFailed(mid, sid, {
       id: p.id, text: out.text, images: out.images, at: p.at,
-      launcher: assistant ? pickedLauncher(conversationKey(mid, sid)) : undefined,
-      model: assistant ? pickedModel(conversationKey(mid, sid)) : undefined,
-      editGroupId: meta?.editGroupId,
-      reuseImagesFromItemId: meta?.reuseImagesFromItemId,
-      afterRewind: meta?.afterRewind,
+      launcher: p.launcher,
+      model: p.model,
+      editGroupId: p.meta?.editGroupId ?? meta?.editGroupId,
+      reuseImagesFromItemId: p.meta?.reuseImagesFromItemId ?? meta?.reuseImagesFromItemId,
+      afterRewind: p.meta?.afterRewind ?? meta?.afterRewind,
     }, e);
     if (e instanceof ApiError && e.code === "input_draft") {
       setDraftRefusal({ id: p.id, draft: String(e.body.draft ?? ""), clearable: typeof e.body.clearable === "string" ? e.body.clearable : undefined });
@@ -3537,7 +3548,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const prePromoteHandoff = shownPending.some((p) => p.queueAccepted && !p.handoff);
   const handoffPending = prePromoteHandoff || shownPending.some((p) => p.handoff);
   const acceptedPending = !postingPending && shownPending.length > 0 && (state !== "working" || handoffPending) && !liveSeg;
-  const hasUnconfirmedOutbox = visibleOutbox.some((e) => e.state === "failed" && e.inDoubt);
+  const hasUnconfirmedOutbox = sendFeedbackFlightId !== undefined
+    && visibleOutbox.some((e) => e.id === sendFeedbackFlightId && e.state === "failed" && e.inDoubt);
   const feedbackOwnedByLive = Boolean(liveSeg);
   const sendFeedbackShown = sendFeedback === "unknown"
     ? (feedbackOwnedByLive || hasUnconfirmedOutbox ? "" : sendFeedback)
@@ -4917,7 +4929,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       }
       const clear = clears || directionClear.available
         ? mainCommands(clears === "fresh" ? t("assistant-assistantchat.segment_menu") : undefined) : [];
-      return [...side, ...clear, ...(session ? [permissionsCommand()] : [])];
+      const goal = canUseGoalCommand(session, true) ? [goalCommand()] : [];
+      return [...side, ...clear, ...goal, ...(session ? [permissionsCommand()] : [])];
     },
     [assistant, clears, directionClear.available, session, hubFeatures, clearTarget, embedded, canSideQuestion],
   );
@@ -5961,7 +5974,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           </PageBoundary>
         )}
         {/* the goal it works toward, right over the composer as cindy's goal indicator (#5421) */}
-        {chromePlacements.showGoalBar && session?.goal && !assistant && <Suspense fallback={null}><GoalBar goal={session.goal} /></Suspense>}
+        {chromePlacements.showGoalBar && session?.goal && <Suspense fallback={null}><GoalBar goal={session.goal} /></Suspense>}
         </div>
         {/* Host-protected Stop control for an active background round when the optional status bar is hidden or in WaitingView (#33413). */}
         {canStopBackgroundRound && (!chromePlacements.showRunningStatusBar || Boolean(wait)) && (

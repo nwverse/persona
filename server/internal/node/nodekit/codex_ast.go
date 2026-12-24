@@ -576,6 +576,9 @@ func ParseCodexScript(
 	maxSize int64,
 	headSize int,
 ) (program, helperPath string, env map[string]string, args []string, envUnknown, branch, hasRemote, ok bool) {
+	if target := PnpmCodexTarget(path); target != "" { // the same as `exec <codex.js> "$@"`
+		return target, "", map[string]string{}, []string{"$@"}, false, false, false, true
+	}
 	// Thin forwarded helper wrapper (`exec /abs/helper arg "$@"`) targeting Codex.
 	if agent, prog, helper, _, fenv, fargs, fUnknown, fRemote, fOK := ParseForwardedWrapper(path, head, home, readHead, nil, maxSize, headSize); fOK && agent == "codex" {
 		return prog, helper, fenv, fargs, fUnknown, false, fRemote, true
@@ -1837,6 +1840,9 @@ func AuditCanonicalCodexResumeTarget(
 	isCLI func(string) bool,
 	probeScript func(path, home string) (agent, program string, senv map[string]string, sargs []string, envUnknown, hasRemote, ok bool),
 ) (unsafe bool, nativeBin string) {
+	if target := PnpmCodexTarget(p); target != "" {
+		return true, target // run the codex.js itself
+	}
 	if agent, prog, senv, _, envUnknown, hasRemote, ok := probeScript(p, home); ok && agent == "codex" && !envUnknown && senv["CODEX_HOME"] == "" && !hasRemote {
 		if CodexWrapperChainSafeForDefaultHome(p, prog, lookupPath, home, isCLI, probeScript) {
 			return false, ""

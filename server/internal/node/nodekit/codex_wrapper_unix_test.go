@@ -1064,7 +1064,7 @@ func startTestFakeHerdr(t *testing.T, cwd, resumeThread string) *testFakeHerdr {
 					f.mu.Lock()
 					s := started
 					f.mu.Unlock()
-					text := ""
+					text := "$ " // a shell at rest, or a start waits for one
 					if s {
 						text = "\u203a Ask Codex to do anything\n\n  example-model high \u00b7 " + cwd + "\n"
 					}
