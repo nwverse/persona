@@ -508,11 +508,13 @@ public nonisolated struct PathMarkdown: Sendable {
     /// and a path whose link changes anything stays words.
     ///
     /// Most paths with a mark beside them need no reading: with a space on the marks' far side, or a sign at the path's edge
-    /// (`/work/…`), the marks read as before. What is read of one paragraph is counted in characters, not in time (a streaming
-    /// reply does this on the main thread): the same words always have the same links. A path there was no room for stays words with
+    /// (`/work/…`), the marks read as before. What is read is counted (`weight`), not timed (a streaming reply does this on the
+    /// main thread): the same words always have the same links. A path there was no room for stays words with
     /// a letter beyond its marks, where a link would undo them, and is a link with a sign there, where it hardly ever does.
     private static func keepingEmphasis(_ spots: [Spot], in source: String) -> [Spot] {
-        let ns = source as NSString, limit = 1200, room = 2 * (limit + 50)
+        let ns = source as NSString, limit = 1000, room = 2 * limit
+        /// What reading a stretch costs, in characters: marks, code, links and lines cost the parser more than plain words.
+        func weight(_ r: NSRange) -> Int { ns.substring(with: r).utf8.reduce(r.length) { $0 + ("*_~`[<\n".utf8.contains($1) ? 15 : 0) } }
         func scalar(_ at: Int) -> Unicode.Scalar? { at >= 0 && at < ns.length ? ns.substring(with: ns.rangeOfComposedCharacterSequence(at: at)).unicodeScalars.first : nil }
         func mark(_ at: Int) -> Bool { at >= 0 && at < ns.length && "*_~".utf16.contains(ns.character(at: at)) }
         /// Neither a space nor a sign, as the parser tells them.
@@ -530,17 +532,21 @@ public nonisolated struct PathMarkdown: Sendable {
         }
         func asks(_ s: Spot) -> Bool { !s.code && (!far(s).isEmpty || mark(s.range.location) || mark(NSMaxRange(s.range) - 1)) }
         guard spots.contains(where: asks) else { return spots }
-        var out: [Spot] = [], rest = spots[...]
+        var out: [Spot] = [], rest = spots[...], left = room, read = 0
         while let first = rest.first {
             guard asks(first) else { out.append(first); rest = rest.dropFirst(); continue }
-            let block = paragraph(around: first.range.location, in: ns, limit: limit)
+            let block = paragraph(around: first.range.location, in: ns, limit: limit, weight: weight)
+            let cost = weight(block) + 50
             let here = rest.prefix { NSLocationInRange($0.range.location, block) }
             rest = rest.dropFirst(here.count)
             let asked = here.filter(asks)
-            var left = block.length <= limit ? room : 0
+            // The room is for all the lines up to a blank one, which is as much as a streaming reply finishes at a time.
+            if ns.substring(with: NSRange(location: read, length: max(0, block.location - read))).split(separator: "\n", omittingEmptySubsequences: false)
+                .dropLast().contains(where: { $0.allSatisfy(\.isWhitespace) }) { left = room }
+            read = NSMaxRange(block)
             /// The paragraph's words with `links` made in it, each stretch after what it is: bold, italic, struck through.
             func emphasis(_ links: [Spot]) -> String? {
-                left -= block.length + 50
+                left -= cost
                 guard left >= 0 else { return nil }
                 let text = NSMutableString(string: ns.substring(with: block))
                 for s in links.reversed() {
@@ -557,14 +563,14 @@ public nonisolated struct PathMarkdown: Sendable {
                 return out
             }
             var kept: [Spot] = []
-            if let written = emphasis([]) {
+            if 2 * cost <= left, let written = emphasis([]) {
                 // Marks with a path on both sides: either file may be missing on the computer, so each is tried without the other.
                 let shared = zip(asked, asked.dropFirst()).contains { a, b in (NSMaxRange(a.range)..<max(NSMaxRange(a.range), b.range.location)).allSatisfy(mark) }
                 if !shared, emphasis(asked) == written {
                     kept = asked
-                } else {
+                } else if shared || asked.count > 1 {
                     for s in asked {
-                        guard left >= block.length + 50 else { if !far(s).contains(where: letter) { kept.append(s) }; continue }
+                        guard left >= cost else { if !far(s).contains(where: letter) { kept.append(s) }; continue }
                         if (!shared || emphasis([s]) == written) && emphasis(kept + [s]) == written { kept.append(s) }
                     }
                 }
@@ -577,8 +583,8 @@ public nonisolated struct PathMarkdown: Sendable {
     }
 
     /// The lines around `at` that emphasis may go through: up to a blank one, a list's next item, a code block or a formula on each
-    /// side; a table's row by itself. With more than `limit` characters in them, the line alone.
-    private static func paragraph(around at: Int, in ns: NSString, limit: Int) -> NSRange {
+    /// side; a table's row by itself. When they weigh more than `limit`, the line alone.
+    private static func paragraph(around at: Int, in ns: NSString, limit: Int, weight: (NSRange) -> Int) -> NSRange {
         func line(_ at: Int) -> NSRange { ns.lineRange(for: NSRange(location: at, length: 0)) }
         func words(_ line: NSRange) -> Substring { ns.substring(with: line).drop(while: \.isWhitespace) }
         /// A numbered item's number.
@@ -598,19 +604,21 @@ public nonisolated struct PathMarkdown: Sendable {
         }
         func outside(_ line: NSRange) -> Bool { let w = words(line); return w.isEmpty || ["```", "~~~", "$$", "\\[", "\\]"].contains { w.hasPrefix($0) } }
         let own = line(at)
-        var first = own, out = own
+        var first = own, out = own, sum = weight(own) + 50
         if words(own).hasPrefix("|") { return own }
-        while out.location > 0, !item(first), out.length <= limit {
+        while out.location > 0, !item(first), sum <= limit {
             first = line(out.location - 1)
             if outside(first) { break }
             out = NSUnionRange(first, out)
+            sum += weight(first)
         }
-        while NSMaxRange(out) < ns.length, out.length <= limit {
+        while NSMaxRange(out) < ns.length, sum <= limit {
             let next = line(NSMaxRange(out))
             if outside(next) || item(next) { break }
             out = NSUnionRange(out, next)
+            sum += weight(next)
         }
-        return out.length <= limit ? out : own
+        return sum <= limit ? out : own
     }
 
     /// A line's code spans: a run of backticks to the next run of the same length (the span, and what is in it).
