@@ -273,7 +273,7 @@ func spikes(st *store.State, now time.Time, loc *time.Location, sent map[string]
 			continue
 		}
 		mean := float64(a.sum) / float64(len(a.days))
-		if mean <= 0 || float64(now) < SpikeTimes*mean || now < SpikeMin {
+		if mean <= 0 || float64(now) <= SpikeTimes*mean || now < SpikeMin {
 			continue
 		}
 		key := "spike:" + model
