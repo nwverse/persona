@@ -403,8 +403,6 @@ func (s *Service) limitFallbackContinue(ctx context.Context, b *convswitch.Conve
 	}
 	params := map[string]any{"session_id": item.ConversationID, "text": text,
 		"client_msg_id": fb.ContinueID, "message_source": autoContinueSource()}
-	// Keep this continuation send at 30s (not 2m): convswitch's background sweep has a 2m total budget and saves
-	// progress at the end, so a 2m per-send timeout lets one unresponsive computer starve other conversations.
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	err := s.call(cctx, item.Machine, DeviceSessionSend, params, nil)
 	cancel()
