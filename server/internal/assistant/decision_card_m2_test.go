@@ -42,9 +42,8 @@ func storyFieldsOf(t *testing.T, notice *workspace.StoryNotice) storyFields {
 	return pureCoreJSON[storyFields](t, mustJSON(notice))
 }
 
-// TestDecisionCardM2WorstCaseFirstScreenAndCollapsible tests a synthetic worst-case decision card
-// across en, zh-Hans, and ja: 3 verbose options, long verification metrics, raw evidence URL,
-// and a 7-topic historical brief.Request.Text.
+// TestDecisionCardM2WorstCaseFirstScreenAndCollapsible covers en, zh-Hans and ja with three verbose options,
+// long metrics, a raw evidence URL and seven-topic historical context.
 func TestDecisionCardM2WorstCaseFirstScreenAndCollapsible(t *testing.T) {
 	needsLarkLayer(t)
 	const (
@@ -297,9 +296,8 @@ func TestDecisionCardM2WorstCaseFirstScreenAndCollapsible(t *testing.T) {
 	}
 }
 
-// TestDecisionSchemaHeadlineAndEvidenceDetailSplit verifies both the new headline+evidence_detail
-// input contract, legacy reason-only backward compatibility, Web API preservation, and on-the-fly
-// rendering of pre-M2 persisted asks.
+// TestDecisionSchemaHeadlineAndEvidenceDetailSplit covers the new input contract, legacy reason-only asks,
+// Web API preservation and rendering of pre-M2 persisted asks.
 func TestDecisionSchemaHeadlineAndEvidenceDetailSplit(t *testing.T) {
 	needsLarkLayer(t)
 
@@ -522,6 +520,9 @@ func TestDecisionStoryNoticeSurvivesRetry(t *testing.T) {
 		if err := json.Unmarshal(raw, &in); err != nil {
 			return nil, err
 		}
+		if !strings.HasPrefix(in.UUID, "pv:") {
+			return map[string]any{"message_id": "om_other"}, nil // a background task report, not the decision card
+		}
 		attempts = append(attempts, attempt{card: in.Card, uuid: in.UUID})
 		if len(attempts) == 1 {
 			return nil, errors.New("feishu: 503") // the provider outcome is lost; the durable ask survives
@@ -556,7 +557,7 @@ func TestDecisionStoryNoticeSurvivesRetry(t *testing.T) {
 	if wantStory.SourceRevision == "" || wantStory.Impact == "" || a.Recommend == "" || !wantStory.DecisionAskedAt.Equal(a.AskedAt) {
 		t.Fatalf("decision story lost revision/impact or existing recommendation: story=%+v ask=%+v", wantStory, a)
 	}
-	if len(attempts) != 1 || attempts[0].uuid == "" || !strings.Contains(attempts[0].card, "Goal:") || !strings.Contains(attempts[0].card, wantStory.Goal) ||
+	if len(attempts) != 1 || attempts[0].uuid != acceptCardKey(todo.ID, a.AskedAt) || !strings.Contains(attempts[0].card, "Goal:") || !strings.Contains(attempts[0].card, wantStory.Goal) ||
 		!strings.Contains(attempts[0].card, "Impact:") || !strings.Contains(attempts[0].card, wantStory.Impact) || !strings.Contains(attempts[0].card, pending.Ask.Recommend) {
 		t.Fatalf("first decision attempt lacks shared story fields/key: %+v", attempts)
 	}
@@ -1600,10 +1601,8 @@ func TestDecisionCardDirectTodoLinkAndNoDeadOverflow(t *testing.T) {
 	})
 }
 
-// TestDecisionCardDecoupledBudgetRealisticChineseAndMixedOptions verifies that a 75-110 rune headline
-// NEVER starves 3 realistic Chinese or mixed CJK+English options into 10-char stubs: all 3 option
-// labels and concise leads_to render completely on first screen, while long background/evidence/links
-// stay inside the bordered+chevron collapsed Panel.
+// TestDecisionCardDecoupledBudgetRealisticChineseAndMixedOptions keeps three CJK/mixed options complete
+// beside a long headline; long background, evidence and links stay in the collapsed panel.
 func TestDecisionCardDecoupledBudgetRealisticChineseAndMixedOptions(t *testing.T) {
 	needsLarkLayer(t)
 	const (
