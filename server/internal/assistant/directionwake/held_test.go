@@ -3,6 +3,8 @@ package directionwake
 import (
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 )
 
 func TestWaitOver(t *testing.T) {
@@ -18,14 +20,69 @@ func TestWaitOver(t *testing.T) {
 	}{
 		{"just raised", facts(now.Add(-time.Hour), now.Add(23*time.Hour), time.Time{}), true, false},
 		{"the briefing is off", facts(now.Add(-time.Hour), time.Time{}, time.Time{}), false, false},
-		{"the briefing is off, a day old and near its deadline", facts(now.Add(-WaitFor), now.Add(time.Hour), time.Time{}), false, false},
-		{"a day old", facts(now.Add(-WaitFor), time.Time{}, time.Time{}), true, true},
+		{"the briefing is off, near its deadline", facts(now.Add(-23*time.Hour), now.Add(time.Hour), time.Time{}), false, false},
+		{"the briefing is off, a day old", facts(now.Add(-WaitFor), now.Add(WaitFor), time.Time{}), false, true},
+		{"a day old, two days to its deadline", facts(now.Add(-WaitFor), now.Add(2*WaitFor), time.Time{}), true, true},
+		{"no default, 12 hours old", facts(now.Add(-12*time.Hour), time.Time{}, time.Time{}), true, false},
+		{"no default, 13 hours old", facts(now.Add(-13*time.Hour), time.Time{}, time.Time{}), true, true},
+		{"no default, the briefing is off, 13 hours old", facts(now.Add(-13*time.Hour), time.Time{}, time.Time{}), false, false},
 		{"12 hours to its deadline", facts(now.Add(-2*time.Hour), now.Add(12*time.Hour), time.Time{}), true, false},
 		{"11 hours to its deadline", facts(now.Add(-2*time.Hour), now.Add(WaitNotice), time.Time{}), true, true},
 		{"its deadline already handled", facts(now.Add(-2*time.Hour), now.Add(time.Minute), now), true, false},
 	} {
 		if got := WaitOver(c.d, c.briefed, now) != ""; got != c.over {
 			t.Errorf("%s: over %v, want %v", c.name, got, c.over)
+		}
+	}
+}
+
+// Whatever a held decision's deadline, with the briefing switched on and off: its push is due within WaitFor, it stays
+// with the owner until that push goes out and for WaitNotice after it, and then not any longer.
+func TestHeldDecisionStaysWithTheOwnerUntilItWasPushed(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		asked := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+		var deadline, pushed time.Time
+		if h := rapid.IntRange(0, 96).Draw(rt, "hours to its deadline"); h >= 12 {
+			deadline = asked.Add(time.Duration(h) * time.Hour)
+		}
+		takenAt := asked.Add(time.Duration(rapid.IntRange(0, 48*60).Draw(rt, "minutes until the hub takes a push")) * time.Minute)
+		for now := asked; now.Before(asked.Add(5 * WaitFor)); now = now.Add(10 * time.Minute) {
+			d := NewDecisionFacts(asked, deadline, time.Time{}, time.Time{}, time.Time{}, false, pushed.IsZero())
+			if pushed.IsZero() {
+				if !WithOwner(d, pushed, now) {
+					rt.Fatalf("goes back %v after it was raised without a push", now.Sub(asked))
+				}
+				over := WaitOver(d, rapid.Bool().Draw(rt, "a briefing is on"), now) != ""
+				if now.Sub(asked) >= WaitFor && !over {
+					rt.Fatalf("still waits %v after it was raised", now.Sub(asked))
+				}
+				if over && !now.Before(takenAt) {
+					pushed = now
+				}
+				continue
+			}
+			if got, want := WithOwner(d, pushed, now), now.Sub(pushed) < WaitNotice; got != want {
+				rt.Fatalf("%v after its push: with the owner %v, want %v", now.Sub(pushed), got, want)
+			}
+		}
+	})
+}
+
+// One a briefing brought to the owner stays theirs for WaitNotice too; one that never waited goes by its age alone.
+func TestWithOwner(t *testing.T) {
+	now := time.Now()
+	done := NewDecisionFacts(now.Add(-WaitFor), time.Time{}, time.Time{}, time.Time{}, time.Time{}, false, false)
+	for _, c := range []struct {
+		name string
+		put  time.Time
+		want bool
+	}{
+		{"never waited", time.Time{}, false},
+		{"a briefing an hour ago", now.Add(-time.Hour), true},
+		{"a briefing 11 hours ago", now.Add(-WaitNotice), false},
+	} {
+		if got := WithOwner(done, c.put, now); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
 	}
 }

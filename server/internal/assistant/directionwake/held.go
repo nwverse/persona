@@ -8,11 +8,12 @@ const (
 	// WaitDeadline: a decision is held only when a briefing is due at least this long before
 	// its deadline, so one whose deadline is nearer when raised is always pushed.
 	WaitDeadline = 12 * time.Hour
-	// WaitNotice: a held decision no briefing brought to the owner is pushed once its deadline is
-	// this near (an hour after the latest briefing it could count on, with this long left).
+	// WaitNotice: how long the owner has from the push of a held decision until something else happens to it. One no
+	// briefing brought to them is pushed once its deadline is this near (an hour after the latest briefing it could
+	// count on), and none goes back to its supervisor sooner after it was put to them (WithOwner).
 	WaitNotice = 11 * time.Hour
-	// WaitFor: a decision is held only when a briefing is due within this long, and one no
-	// briefing brought to the owner this long after it was raised is pushed.
+	// WaitFor: a decision is held only when a briefing is due within this long, and one the owner
+	// has not answered this long after it was raised is pushed, with a briefing on or not.
 	WaitFor = 24 * time.Hour
 	// FallbackAfter: with no facts briefing on, a held decision is told to main once after this
 	// long (#33596 B), still without a phone push.
@@ -75,7 +76,7 @@ func Waits(deadline time.Time, reversible, neverDefaultWhy bool, briefingDue, no
 	}
 	switch due := briefingDue; {
 	case due.IsZero():
-		return true, "" // no briefing at all: Needs you only, never a push
+		return true, "" // no briefing at all: Needs you, and a push only after a day (WaitOver)
 	case due.Sub(now) > WaitFor:
 		return false, NoWaitBriefingSoon
 	case !deadline.IsZero() && due.After(deadline.Add(-WaitDeadline)):
@@ -93,17 +94,27 @@ func NoWaitReason(reason string, deadline time.Time, grants bool) string {
 	return reason
 }
 
-// WaitOver says why a decision held for a briefing since it was raised is pushed after all at now
-// ("": it still waits). briefed: a daily briefing with facts is on; with none on it stays in Needs
-// you unpushed.
+// WaitOver says why a decision held for a briefing since it was raised is pushed after all at now ("": it still waits).
+// briefed: a daily briefing with facts is on. With none on it is in Needs you without a push for WaitFor; past that it
+// would go back to its supervisor and leave Needs you, so it is pushed first. One without a deadline has no default
+// that would answer it: going back is its deadline, and its push comes as early as one with the ordinary 24 hours.
 func WaitOver(d DecisionFacts, briefed bool, now time.Time) string {
 	switch {
+	case now.Sub(d.askedAt) >= WaitFor:
+		return "the owner did not answer it within 24 hours"
 	case !briefed:
 		return ""
-	case now.Sub(d.askedAt) >= WaitFor:
-		return "no briefing brought it to the owner within 24 hours"
+	case d.deadline.IsZero() && now.Sub(d.askedAt) >= WaitFor-WaitNotice:
+		return "no briefing brought it to the owner within 13 hours and nothing is taken for them"
 	case !d.deadline.IsZero() && d.dueAt.IsZero() && !now.Before(d.deadline.Add(-WaitNotice)):
 		return "no briefing brought it to the owner and its deadline is within 11 hours"
 	}
 	return ""
+}
+
+// WithOwner says a decision that waited for a briefing is not to go back to its supervisor yet, however old it is:
+// nothing put it to the owner so far, or the push or the briefing that did (at putAt; zero: neither) was less than
+// WaitNotice ago.
+func WithOwner(d DecisionFacts, putAt, now time.Time) bool {
+	return HeldForBriefing(d) || !putAt.IsZero() && now.Sub(putAt) < WaitNotice
 }
