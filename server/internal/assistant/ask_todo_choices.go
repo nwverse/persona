@@ -18,30 +18,23 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// askTodoQuestions preserves the form on new records and recovers older ones from their own expired card.
-// Missing history leaves a free-text question, never options guessed from localized notes.
 func (s *Service) askTodoQuestions(ctx context.Context, a askTodo) []proto.Question {
-	if len(a.QuestionDetails) > 0 {
-		return a.QuestionDetails
+	st, _ := s.store().(interactionRecorder)
+	return askround.CardQuestions(ctx, st, a)
+}
+
+// lateGrant is the card expired question a came from, and the owner's answer to it as that live card would have resolved,
+// when choices still grant execution (askround.LateGrant). Only the owner's own press does, and only on the read-only
+// work they were asked about: the task is open, and its Agent and its read-only dispatch are from before the card.
+func (s *Service) lateGrant(ctx context.Context, a askTodo, choices []askChoice) (card proto.Interaction, r proto.Resolution, ok bool) {
+	if st, _ := s.store().(interactionRecorder); ctx.Value(ownerDecisionCardKey{}) == true {
+		card = askround.ExpiredCard(ctx, st, a)
 	}
-	if st, ok := s.store().(interactionRecorder); ok {
-		rec, err := st.InteractionRecord(ctx, a.Interaction)
-		if err == nil && rec != nil && rec.Status == "expired" && rec.Interaction.MachineID == string(a.MachineID) &&
-			rec.Interaction.SessionID == string(a.SessionID) && len(rec.Interaction.Questions) == len(a.Questions) {
-			matches := true
-			for i, q := range rec.Interaction.Questions {
-				matches = matches && strings.TrimSpace(q.Question) == a.Questions[i]
-			}
-			if matches {
-				return rec.Interaction.Questions
-			}
-		}
+	t, open := s.todoNow(string(card.TodoID))
+	if pred, linked := s.todoPredecessor(ctx, t); open && t.DoneAt == nil && linked && pred.executionNeedsApproval() {
+		r, ok = askround.LateGrant(card, choices, askround.MaxTime(pred.agent.LinkedAt, s.todoStages(ctx)[t.ID].ReadonlyAt))
 	}
-	var questions []proto.Question
-	for _, q := range a.Questions {
-		questions = append(questions, proto.Question{Question: q})
-	}
-	return questions
+	return card, r, ok
 }
 
 func (s *Service) addExpiredQuestionAsks(ctx context.Context, ids map[string]bool, out map[string]todoAsk) {
@@ -215,10 +208,14 @@ func (s *Service) chooseExpiredQuestion(ctx context.Context, id, asked, option s
 			}
 		}
 	}()
+	card, resolution, grants := s.lateGrant(ctx, a, choices) // read before the answer changes the card's record
 	if err := s.commitExpiredQuestionAnswer(ctx, st, a, t.Title, choices); err != nil {
 		return acceptResult{}, err
 	}
 	accepted = true
+	if grants {
+		s.recordCardTodoDecisions(context.WithoutCancel(ctx), card, resolution, "resolved")
+	}
 	return acceptSucceeded(), nil
 }
 
