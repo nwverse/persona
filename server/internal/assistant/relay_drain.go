@@ -4,9 +4,11 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/writerlease"
@@ -471,6 +473,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 	if s.stopping.Load() {
 		return
 	}
+	s.observeSafetyRefusals(context.Background(), machine, list)
 	s.releaseHolds(list)
 	if !s.autoSupervisionOn(context.Background()) {
 		// A node that reconnects may still hold supervision input in its conversations' queues from before the switch was
@@ -511,13 +514,15 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 		return
 	}
 	type dueRelay struct {
-		id          string
-		background  bool // the list used for this try showed background work
-		placeholder bool // the receiver's active physical segment was not yet in the node's session list
-		parkedQueue bool // the idle receiver still holds a parked non-relayed runtime queue
+		id             string
+		background     bool // the list used for this try showed background work
+		placeholder    bool // the receiver's active physical segment was not yet in the node's session list
+		parkedQueue    bool // the idle receiver still holds a parked non-relayed runtime queue
+		fromSafetyHold bool // releasing a backlog accumulated during a provider safety-refusal hold
 	}
 	var due []dueRelay
 	var pending []string
+	var notifyHeld []string
 	held := map[string]time.Duration{}
 	now := b.clock()
 	b.ownerRoundsSeenLocked(list, now)
@@ -602,9 +607,18 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			}
 			i = altIdx
 		}
-		if msg := b.st.Queue[id][i]; supervisequeue.HoldForSessionInto(held, id, &c, msg.Tool == superviseTool, msg.Continuation, now) {
+		refused := safetyrefusal.SessionRefused(c)
+		hasRelease := refused && b.setup.SafetyHold().HasRelease(id)
+		if msg := b.st.Queue[id][i]; !hasRelease && supervisequeue.HoldForSessionInto(held, id, &c, msg.Tool == superviseTool, msg.Continuation, now) {
+			if refused {
+				notifyHeld = append(notifyHeld, id)
+			}
 			continue
 		}
+		if hasRelease {
+			b.setup.SafetyHold().ConsumeRelease(id)
+		}
+		fromSafetyHold := hasRelease || b.setup.SafetyHold().ConsumeFold(id)
 		last, stuck := b.stuck[id]
 		if waiting || (stuck && b.st.Queue[id][i] == last) {
 			// A role-change refusal belongs to the conversation: pickLocked passing over b.stuck must not let two
@@ -619,12 +633,15 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 		writerlease.EnsureMap(&b.drainActive)
 		b.drainActive[id]++
 		b.drainTurns.Begin(id)
-		due = append(due, dueRelay{id: id, background: background, placeholder: placeholder, parkedQueue: parkedQueue})
+		due = append(due, dueRelay{id: id, background: background, placeholder: placeholder, parkedQueue: parkedQueue, fromSafetyHold: fromSafetyHold})
 	}
 	for range due {
 		b.startInflight()
 	}
 	b.mu.Unlock()
+	for _, id := range notifyHeld {
+		s.notifySafetyRefusalHold(ctx, machine, id)
+	}
 	for _, id := range pending {
 		s.signalInTurn(ctx, machine, id)
 	}
@@ -632,7 +649,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 		s.drainAfter(machine, id, wait)
 	}
 	for _, next := range due {
-		go func(id string, background, placeholder, parkedQueue bool) {
+		go func(id string, background, placeholder, parkedQueue, fromSafetyHold bool) {
 			defer b.endInflight()
 			defer func() {
 				b.mu.Lock()
@@ -740,6 +757,9 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 						}
 					}
 				}
+			}
+			if fromSafetyHold && !stale && !keep && !landed && !msg.Withdrawn && msg.TriedAt.IsZero() && msg.DoubtedAt.IsZero() && !msg.standalonePermission() {
+				original, msg = s.foldQueuedBacklog(ctx, machine, id, original, msg)
 			}
 			if !stale && !keep && !landed && msg.Tool == prFollowupTool {
 				// Pre-upgrade queued follow-ups also become quiet. A delivery
@@ -1036,7 +1056,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 					s.logf("%s", line)
 				}
 			}
-		}(next.id, next.background, next.placeholder, next.parkedQueue)
+		}(next.id, next.background, next.placeholder, next.parkedQueue, next.fromSafetyHold)
 	}
 }
 
@@ -1066,7 +1086,7 @@ func (s *Service) recordSetupFailureLocked(machine, id string, err error, now ti
 	return wait, func(ctx context.Context) { s.reportRelaySetupHeld(ctx, machine, id, code, err) }
 }
 func (s *Service) scheduleQueuedRetry(machine, id string, err error) {
-	if machine == "" || id == "" || err == nil {
+	if machine == "" || id == "" || err == nil || errors.Is(err, supervisequeue.ErrSafetyRefusalHeld) {
 		return
 	}
 	if supervisequeue.UsesSetupBackoff(relayFailureOf(err), err) {
@@ -1422,4 +1442,217 @@ func (s *Service) queueLeads(ctx context.Context) map[string]bool {
 		}
 	}
 	return out
+}
+
+// observeSafetyRefusals syncs SafetyHoldTracker with list, notifies once per hold when updates wait, escalates
+// decision-waiting supervision signals on held leader conversations, and wakes schedules / clears notice state when a
+// hold ends.
+func (s *Service) observeSafetyRefusals(ctx context.Context, machine string, list []proto.Session) {
+	here := s.settings(ctx)
+	var enteredAny, leftAny bool
+	var leftIDs, escalateIDs, notifyIDs []string
+	for i := range list {
+		c := list[i]
+		if !c.Assistant || c.SessionID == "" {
+			continue
+		}
+		entered, left := s.relays.setup.SafetyHold().Observe(c)
+		if entered {
+			enteredAny = true
+		}
+		if left {
+			leftAny = true
+			leftIDs = append(leftIDs, c.SessionID)
+		}
+		if safetyrefusal.SessionRefused(c) {
+			if s.waitingUpdatesCount(ctx, c.SessionID) > 0 {
+				notifyIDs = append(notifyIDs, c.SessionID)
+			}
+			if c.SessionID != here.Main && c.SessionID != here.BackgroundSupervisor {
+				escalateIDs = append(escalateIDs, c.SessionID)
+			}
+		}
+	}
+	if len(leftIDs) > 0 {
+		s.clearSafetyRefusalNotice(ctx, leftIDs...)
+		s.schedule().WakeSchedule()
+	}
+	if enteredAny {
+		go s.askTick(time.Now())
+	}
+	for _, id := range notifyIDs {
+		s.notifySafetyRefusalHold(ctx, machine, id)
+	}
+	for _, id := range escalateIDs {
+		s.escalateHeldSupervisorRelays(ctx, id)
+	}
+	if enteredAny || leftAny {
+		s.publish(ctx)
+	}
+}
+
+func (s *Service) clearSafetyRefusalNotice(ctx context.Context, ids ...string) {
+	b := &s.relays
+	b.mu.Lock()
+	changed := false
+	if s.relayLocked(ctx) && len(b.st.SetupNotified) > 0 {
+		for _, id := range ids {
+			if next, cleared := supervisequeue.ClearSetupNoticeCode(b.st.SetupNotified, id, supervisequeue.SafetyRefusalNoticeCode); cleared {
+				b.st.SetupNotified = next
+				changed = true
+			}
+		}
+		if changed {
+			s.saveRelayBestEffortLocked()
+		}
+	}
+	b.mu.Unlock()
+}
+
+// notifySafetyRefusalHold pushes one owner notification per safety-refusal hold (durable via SetupNotified).
+func (s *Service) notifySafetyRefusalHold(ctx context.Context, machine, to string) {
+	if to == "" {
+		return
+	}
+	b := &s.relays
+	b.mu.Lock()
+	if !s.relayLocked(ctx) {
+		b.mu.Unlock()
+		return
+	}
+	next, newly := supervisequeue.MarkSetupNotice(b.st.SetupNotified, to, supervisequeue.SafetyRefusalNoticeCode)
+	if !newly {
+		b.mu.Unlock()
+		return
+	}
+	b.st.SetupNotified = next
+	s.saveRelayBestEffortLocked()
+	b.mu.Unlock()
+	nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	lang := s.lang(nctx)
+	c, listed := s.session(nctx, machine, to)
+	name := supervisequeue.OwnerConversationName(lang, to, s.settings(nctx).Main, short(to), c, listed)
+	s.push(withCard(nctx, cardRelayRefusal), supervisequeue.SafetyRefusalHeldNotice(lang, machine, to, name))
+}
+
+// releaseSafetyRefusalHold clears any safety-refusal hold on rewind, context clear, or segment replacement and drains.
+func (s *Service) releaseSafetyRefusalHold(ctx context.Context, machine, id string) {
+	if id == "" {
+		return
+	}
+	was := s.relays.setup.SafetyHold().Clear(id)
+	s.clearSafetyRefusalNotice(ctx, id)
+	s.schedule().WakeSchedule()
+	if was {
+		s.publish(ctx)
+	}
+	if m := cmp.Or(machine, s.conversationMachine(ctx, id, ""), s.settings(ctx).MachineID); m != "" && s.queuedFor(id) > 0 {
+		go s.drainConversations(m, []string{id})
+	}
+}
+
+// waitingUpdatesCount reports how many automatic updates (queued relays/supervision, kept quiet messages, and due
+// scheduled follow-ups) are waiting for conversation id.
+func (s *Service) waitingUpdatesCount(ctx context.Context, id string) int {
+	if id == "" {
+		return 0
+	}
+	b := &s.relays
+	b.mu.Lock()
+	count := 0
+	if s.relayLocked(ctx) {
+		for _, m := range b.st.Queue[id] {
+			if m.Withdrawn {
+				continue
+			}
+			if m.Tool == superviseTool {
+				if sigs, ok := decodeDigestSignals(m.Signals); ok && len(sigs) > 0 {
+					count += len(sigs)
+					continue
+				}
+			}
+			count += 1 + m.CoalescedCount
+		}
+		count += len(b.st.Later[id])
+	}
+	b.mu.Unlock()
+	if sched := s.backgroundComponents.schedule.Load(); sched != nil {
+		count += sched.HeldDueForConversation(ctx, id, b.clock())
+	}
+	return count
+}
+
+// foldQueuedBacklog folds untried automatic sibling relays in Queue[id] into one digest using the existing
+// RenderRelayLater/budgetQuietRelays folding before delivery, committing the replacement atomically so nothing is lost
+// or delivered twice.
+func (s *Service) foldQueuedBacklog(ctx context.Context, machine, id string, original, msg relayMsg) (relayMsg, relayMsg) {
+	if msg.Card != "" || msg.TodoDeliveryID != "" || msg.Handover != "" {
+		return original, msg
+	}
+	eligibleSibling := func(m relayMsg) bool {
+		return !m.Withdrawn && m.TriedAt.IsZero() && m.DoubtedAt.IsZero() && m.Looks == 0 && m.LookAfter.IsZero() &&
+			!m.DeliveryQueued && m.Card == "" && m.TodoDeliveryID == "" && m.Handover == "" && !m.standalonePermission() &&
+			m.Tool != superviseTool && m.Tool != askAnswerTool && m.Tool != prFollowupTool
+	}
+	b := &s.relays
+	b.mu.Lock()
+	q := b.st.Queue[id]
+	if len(q) <= 1 || !sameRelayValue(q[0], original) {
+		b.mu.Unlock()
+		return original, msg
+	}
+	drop := supervisequeue.FoldableBacklogIndices(q, eligibleSibling)
+	if len(drop) == 0 {
+		b.mu.Unlock()
+		return original, msg
+	}
+	siblings := make([]relayMsg, len(drop))
+	for i, idx := range drop {
+		siblings[i] = q[idx]
+	}
+	b.mu.Unlock()
+
+	loc, language := s.location(ctx), answerLanguage(s.hello(ctx).Locale)
+	carryItems := siblings
+	if msg.Tool != superviseTool && eligibleSibling(msg) {
+		carryItems = append([]relayMsg{msg}, siblings...)
+	}
+	carry := buildRelayLaterSend(carryItems, loc, language)
+	if carry.Text == "" {
+		return original, msg
+	}
+	foldedText, err := s.budgetQuietRelays(ctx, machine, id, relayMsgID(id, msg), carry)
+	if err != nil {
+		return original, msg
+	}
+	merged := msg
+	if msg.Tool == superviseTool {
+		merged.Text = foldedText + "\n" + msg.Text
+	} else {
+		merged.Tool = keptwatch.Tool
+		merged.FromTitle = "Persona"
+		merged.Text = foldedText
+	}
+	merged.CoalescedCount += len(siblings)
+	merged.OnceID = relayMsgID(id, merged)
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	q = b.st.Queue[id]
+	if len(q) <= 1 || !sameRelayValue(q[0], original) {
+		return original, msg
+	}
+	if freshDrop := supervisequeue.FoldableBacklogIndices(q, eligibleSibling); !slices.Equal(freshDrop, drop) {
+		return original, msg
+	}
+	prev := slices.Clone(q)
+	next := supervisequeue.DropIndices(q, drop)
+	next[0] = merged
+	b.st.Queue[id] = next
+	if err := s.saveRelayLocked(); err != nil {
+		b.st.Queue[id] = prev
+		return original, msg
+	}
+	return merged, merged
 }

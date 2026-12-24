@@ -222,3 +222,79 @@ func TestText(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionRefused(t *testing.T) {
+	cases := []struct {
+		name string
+		sess proto.Session
+		want bool
+	}{
+		{
+			name: "claude_safeguards_idle",
+			sess: proto.Session{Status: proto.StatusDone, State: proto.StateIdle, TurnError: "The model's safeguards flagged this request."},
+			want: true,
+		},
+		{
+			name: "codex_cyber_policy_idle",
+			sess: proto.Session{Status: proto.StatusIdle, TurnError: "This request has been flagged for possible cybersecurity risk."},
+			want: true,
+		},
+		{
+			name: "codex_invalid_prompt_idle",
+			sess: proto.Session{Status: proto.StatusDone, TurnError: "Invalid prompt: we've limited access to this content for safety reasons."},
+			want: true,
+		},
+		{
+			name: "agy_content_filter_idle",
+			sess: proto.Session{Status: proto.StatusDone, TurnError: "API Error: 503 content_filter"},
+			want: true,
+		},
+		{
+			name: "fallback_unavailable_code",
+			sess: proto.Session{Status: proto.StatusDone, TurnErrorCode: proto.TurnErrorModelFallbackUnavailable},
+			want: true,
+		},
+		{
+			name: "working_turn_not_held",
+			sess: proto.Session{Status: proto.StatusWorking, TurnError: "The model's safeguards flagged this request."},
+			want: false,
+		},
+		{
+			name: "starting_turn_not_held",
+			sess: proto.Session{Status: proto.StatusIdle, Starting: true, TurnError: "The model's safeguards flagged this request."},
+			want: false,
+		},
+		{
+			name: "rate_limit_not_held",
+			sess: proto.Session{Status: proto.StatusDone, TurnError: "API Error: 429 too many requests", TurnErrorCode: proto.TurnErrorRateLimited},
+			want: false,
+		},
+		{
+			name: "usage_limit_not_held",
+			sess: proto.Session{Status: proto.StatusDone, TurnError: "You've hit your usage limit", TurnErrorKind: proto.TurnErrorUsageLimit},
+			want: false,
+		},
+		{
+			name: "overload_not_held",
+			sess: proto.Session{Status: proto.StatusDone, TurnError: "API Error: 503 overloaded", TurnErrorKind: proto.TurnErrorTransient},
+			want: false,
+		},
+		{
+			name: "network_failure_not_held",
+			sess: proto.Session{Status: proto.StatusDone, TurnError: "connection reset by peer", TurnErrorKind: proto.TurnErrorTransient},
+			want: false,
+		},
+		{
+			name: "normal_idle_not_held",
+			sess: proto.Session{Status: proto.StatusIdle, LastText: "Done."},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SessionRefused(tc.sess); got != tc.want {
+				t.Fatalf("SessionRefused = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

@@ -215,8 +215,9 @@ type observedEventOptions struct {
 // conversation by itself; the existing drain path wakes an active conversation after a queue admission.
 func (s *Service) deliverObservedEvent(ctx context.Context, machine, to string, c proto.Session, found bool, msg relayMsg, opts observedEventOptions) (string, error) {
 	idle := found && c.Status != proto.StatusWorking && !c.Starting
+	safetyHeld := found && s.relays.setup.SafetyHold().Blocks(c)
 	directFailed, directErr := false, error(nil)
-	if idle && s.queuedFor(to) == 0 {
+	if idle && !safetyHeld && s.queuedFor(to) == 0 {
 		dctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 		err := s.tryDirectRelay(dctx, machine, to, &msg)
 		cancel()
@@ -249,7 +250,9 @@ func (s *Service) deliverObservedEvent(ctx context.Context, machine, to string, 
 		return "", err
 	}
 	s.publish(ctx) // shown waiting above the composer
-	if shouldDrain && idle {
+	if safetyHeld {
+		s.notifySafetyRefusalHold(ctx, machine, to)
+	} else if shouldDrain && idle {
 		s.drainRelays(machine, []proto.Session{c})
 	}
 	return delivery, nil

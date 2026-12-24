@@ -271,6 +271,13 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 				// A runtime may accept a follow-up as steering for the owner's turn.
 				// A spent in-memory hold admits a durable wait, not permission to steer.
 				// Recheck after preparation, including retries restored after a restart.
+				if !manual && taskSafetyRefusalHeld(ctx, c.host, t, true) {
+					if err := dispatch.check(ctx); err != nil {
+						return taskAttemptResult{err: err, handled: true}
+					}
+					dispatch.markBusy(ErrTaskBusy, m.ID, t.SessionID)
+					return taskAttemptResult{err: errScheduledBusyDeferred, handled: true}
+				}
 				if !manual && t.Repeat == RepeatOnce && dispatch.busyDeferrable {
 					if row, ok := c.host.Session(ctx, m.ID, t.SessionID); ok && sessionWorking(row) {
 						if err := dispatch.check(ctx); err != nil {

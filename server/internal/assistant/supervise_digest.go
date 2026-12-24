@@ -753,7 +753,9 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 			b.setQueuedLocked(to, all)
 			b.mu.Unlock()
 			s.publish(ctx)
-			if msg.failedStartWake() {
+			if to != here.Main && anyDecision(all) && s.relays.setup.SafetyHold().IsHeld(to) {
+				s.escalateHeldSupervisorRelays(ctx, to)
+			} else if msg.failedStartWake() {
 				s.drainIfIdle(ctx, toMachine, to)
 			}
 			return true

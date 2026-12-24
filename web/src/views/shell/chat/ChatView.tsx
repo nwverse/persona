@@ -5925,12 +5925,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               canPick={!readOnlySession && !archivedHere && !session.guest} onDismiss={dismissBanner}
             />
           </Suspense>
-        ) : bannerError && (
+        ) : (bannerError || (session?.assistant && session.updates_paused && !detached && !viewingHistory)) && (
           <ErrorBanner
-            key={errorKey(bannerError)}
+            key={bannerError ? errorKey(bannerError) : "updates-paused"}
             line={bannerError}
             assistant={assistant}
-            limit={bannerError.id === limitOn ? limitLine : undefined}
+            limit={bannerError && bannerError.id === limitOn ? limitLine : undefined}
             launcher={session?.launcher}
             exhausted={exhausted}
             fix={turnFix}
@@ -5940,6 +5940,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             onCompactAndResend={canOfferCompactResend ? () => void compactAndResend() : undefined}
             compactingToResend={compactingToResend || (isAssistant && compacting)}
             onDismiss={dismissBanner}
+            pausedUpdates={session?.assistant && session.updates_paused && !detached && !viewingHistory
+              ? { session, canEdit: !readOnlySession && !archivedHere && !session.guest, offline: Boolean(offline) }
+              : null}
           />
         )}
         {/* a logical conversation's input that has not gone in (#17431), or a kept message waiting on running background

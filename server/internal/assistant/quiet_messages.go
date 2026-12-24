@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -163,8 +164,21 @@ func (s *Service) deliverKeptRelays(ctx context.Context, id string) (int, error)
 		s.pruneRelayLaterLocked(now)
 	}
 	items := slices.Clone(b.st.Later[id])
+	refused := safetyrefusal.SessionRefused(c)
 	if len(items) == 0 {
+		hasQueue := len(b.st.Queue[id]) > 0
 		b.mu.Unlock()
+		if refused {
+			count := s.waitingUpdatesCount(ctx, id)
+			s.relays.setup.SafetyHold().AllowOnce(id)
+			s.publish(context.WithoutCancel(ctx))
+			if hasQueue {
+				go s.drainConversations(machine, []string{id})
+			} else {
+				s.schedule().WakeSchedule()
+			}
+			return count, nil
+		}
 		go s.drainConversations(machine, []string{id})
 		return 0, nil
 	}
@@ -223,7 +237,12 @@ func (s *Service) deliverKeptRelays(ctx context.Context, id string) (int, error)
 			s.sendFanout.stopTimer(wait.ID)
 		}
 	}
+	count := len(items)
+	if refused {
+		count = max(count, s.waitingUpdatesCount(ctx, id))
+		s.relays.setup.SafetyHold().AllowOnce(id)
+	}
 	s.publish(context.WithoutCancel(ctx))
 	go s.drainConversations(machine, []string{id})
-	return len(items), nil
+	return count, nil
 }

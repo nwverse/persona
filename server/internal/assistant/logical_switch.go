@@ -1243,6 +1243,9 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalhistory.Lo
 			s.sealLogicalSource(ctx, source, retiredEpoch+1)
 		}
 		s.logicalHistory().LogicalRebind(ctx, c)
+		if c != nil {
+			s.releaseSafetyRefusalHold(ctx, c.MachineID, c.SessionID)
+		}
 		if clear != nil && c != nil {
 			defer s.logicalHistory().ResumeDirectionClearDeliveries(c.MachineID, c.SessionID)
 			s.logicalHistory().ClearSignedOutNotice(ctx, c, op.OperationID, clear)

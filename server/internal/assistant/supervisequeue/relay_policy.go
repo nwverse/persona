@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/usagelimit"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -383,9 +384,13 @@ func DeliveryQueuedGap(elapsed, lookGap, maxWait time.Duration) time.Duration {
 	return gap
 }
 
-// HoldForSessionAt keeps supervision out of a stalled context or a conversation stopped on an
-// active usage limit, and avoids continuing a request the runtime may still be holding.
+// HoldForSessionAt keeps automatic deliveries out of a conversation stopped on a provider safety refusal,
+// keeps supervision out of a stalled context or an active usage limit, and avoids continuing a request the
+// runtime may still be holding.
 func HoldForSessionAt(row *proto.Session, supervision, continuation bool, now time.Time) bool {
+	if row != nil && safetyrefusal.SessionRefused(*row) {
+		return true
+	}
 	if supervision && row != nil {
 		if row.TurnErrorCode == proto.TurnErrorContextStalled {
 			return true

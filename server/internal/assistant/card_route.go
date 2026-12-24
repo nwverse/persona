@@ -651,7 +651,7 @@ func (s *Service) attachChainRoute(ctx context.Context, ix proto.Interaction, la
 // so a relay left from an earlier rung cannot answer it. A relay that cannot be queued durably marks this rung failed:
 // its hold runs even while the rung looks busy and then hands the card up.
 func (s *Service) relayChainCard(ctx context.Context, ix proto.Interaction, to, machine string, held time.Time) {
-	if s.relays.setup.Unreachable().Has(to) { // it takes no message: the card moves on now instead (askTick, #38697)
+	if s.relays.setup.Unavailable(to) { // takes no message right now (unreachable or safety-refusal hold): card moves on now (askTick)
 		go s.askTick(time.Now())
 		return
 	}

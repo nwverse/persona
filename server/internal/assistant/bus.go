@@ -1356,6 +1356,14 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			}
 			if p.Method == assistantwire.DeviceSessionRewind && pre.Value(logicalhistory.RewindInnerKey{}) == nil {
 				out, err := s.logicalHistory().Rewind(pre, machine, p)
+				if err == nil {
+					var rp struct {
+						SessionID string `json:"session_id"`
+					}
+					if json.Unmarshal(p.Params, &rp) == nil && rp.SessionID != "" {
+						s.releaseSafetyRefusalHold(pre, machine, rp.SessionID)
+					}
+				}
 				return out, entryDeadline(pre, err)
 			}
 			if logicalSendMethod(p.Method) {

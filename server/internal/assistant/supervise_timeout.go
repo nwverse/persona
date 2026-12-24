@@ -71,22 +71,7 @@ func (s *Service) escalateStaleSupervisorRelays(ctx context.Context, now time.Ti
 		if !missing[candidate.to] {
 			continue
 		}
-		to := candidate.to
-		_, _, keep := s.recheckQueuedDigestAt(ctx, to, candidate.msg, true, func(g superviseSignal) (superviseSignal, bool) {
-			if !g.waitsOnDecision() {
-				return g, false // keep progress and other informational entries with their assigned supervisor
-			}
-			if s.recheckDigestTarget(ctx, here, g) != to {
-				return g, false // a reassignment follows current routing, not the old recipient's timeout
-			}
-			why := fmt.Sprintf("Its assigned supervisor conversation %s could not receive this supervision within %s; take over the worker's follow-up (%s: %s).", short(to), supervisorRelayEscalateAfter, g.Kind, clip(oneLine(g.Detail), 300))
-			seat, _ := s.activeSupervisor(ctx, to)
-			if s.privateSupervisor(ctx, seat.Space) {
-				why = sigDecide
-			}
-			return superviseSignal{Todo: g.Todo, SpaceSlug: seat.Space, RaisedBy: to, Kind: sigDecide, To: here.Main, Unreachable: true, Recipient: to, Key: "supervisor-unreachable@" + g.Todo + "@" + g.Kind + "@" + g.Key, Detail: why, At: g.At}, true
-		})
-		changed = changed || !keep
+		changed = s.escalateSupervisorCandidate(ctx, here, candidate, fmt.Sprintf("Its assigned supervisor conversation %s could not receive this supervision within %s; take over the worker's follow-up", short(candidate.to), supervisorRelayEscalateAfter)) || changed
 	}
 	if changed {
 		// A missing source has no list event of its own. Deliver to main (or a newly assigned recipient) from its list.
@@ -97,4 +82,66 @@ func (s *Service) escalateStaleSupervisorRelays(ctx context.Context, now time.Ti
 			s.drainRelays(mainMachine, mainList)
 		}
 	}
+}
+
+// escalateHeldSupervisorRelays escalates decision-waiting supervision signals queued for a safety-refusal-held
+// non-main supervisor conversation up the existing sigDecide (Unreachable) path to the main conversation without
+// changing task ownership. Non-decision signals stay queued on the held supervisor.
+func (s *Service) escalateHeldSupervisorRelays(ctx context.Context, to string) {
+	here := s.settings(ctx)
+	if to == "" || here.Main == "" || here.MachineID == "" || to == here.Main || to == here.BackgroundSupervisor {
+		return
+	}
+	b := &s.relays
+	b.mu.Lock()
+	if !s.relayLocked(ctx) || b.draining[to] || b.replacingLocked(to) {
+		b.mu.Unlock()
+		return
+	}
+	now := b.clock()
+	var candidates []staleSupervisorRelay
+	for _, msg := range b.st.Queue[to] {
+		if msg.Tool != superviseTool || msg.Withdrawn || !msg.TriedAt.IsZero() || !msg.DoubtedAt.IsZero() || msg.Looks != 0 || !msg.LookAfter.IsZero() || msg.Due.After(now) || !b.doubted[relayMsgID(to, msg)].IsZero() {
+			continue
+		}
+		signals, structured := decodeDigestSignals(msg.Signals)
+		if !structured || len(signals) == 0 || !slices.ContainsFunc(signals, func(g superviseSignal) bool { return g.waitsOnDecision() }) {
+			continue
+		}
+		candidates = append(candidates, staleSupervisorRelay{to: to, msg: msg})
+	}
+	b.mu.Unlock()
+	if len(candidates) == 0 {
+		return
+	}
+	changed := false
+	prefix := fmt.Sprintf("Its assigned supervisor conversation %s is paused after a safety refusal; take over the worker's follow-up", short(to))
+	for _, candidate := range candidates {
+		changed = s.escalateSupervisorCandidate(ctx, here, candidate, prefix) || changed
+	}
+	if changed {
+		mainMachine := here.mainRouteMachine()
+		if mainList, err := s.sessions(ctx, mainMachine); err == nil {
+			s.drainRelays(mainMachine, mainList)
+		}
+	}
+}
+
+func (s *Service) escalateSupervisorCandidate(ctx context.Context, here Settings, candidate staleSupervisorRelay, prefix string) bool {
+	to := candidate.to
+	_, _, keep := s.recheckQueuedDigestAt(ctx, to, candidate.msg, true, func(g superviseSignal) (superviseSignal, bool) {
+		if !g.waitsOnDecision() {
+			return g, false // keep progress and other informational entries with their assigned supervisor
+		}
+		if s.recheckDigestTarget(ctx, here, g) != to {
+			return g, false // a reassignment follows current routing, not the old recipient's timeout
+		}
+		why := fmt.Sprintf("%s (%s: %s).", prefix, g.Kind, clip(oneLine(g.Detail), 300))
+		seat, _ := s.activeSupervisor(ctx, to)
+		if s.privateSupervisor(ctx, seat.Space) {
+			why = sigDecide
+		}
+		return superviseSignal{Todo: g.Todo, SpaceSlug: seat.Space, RaisedBy: to, Kind: sigDecide, To: here.Main, Unreachable: true, Recipient: to, Key: "supervisor-unreachable@" + g.Todo + "@" + g.Kind + "@" + g.Key, Detail: why, At: g.At}, true
+	})
+	return !keep
 }

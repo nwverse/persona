@@ -696,6 +696,10 @@ type SessionView struct {
 	ModelPick *proto.ModelPick `json:"model_pick,omitempty"`
 	// ListedInAgents: an eligible Lark-originated assistant conversation placed in the Agents sidebar section (#37843).
 	ListedInAgents bool `json:"listed_in_agents,omitempty"`
+	// UpdatesPaused: automatic deliveries to this conversation are paused after a provider safety refusal.
+	UpdatesPaused bool `json:"updates_paused,omitempty"`
+	// UpdatesPausedCount is how many automatic updates are waiting while UpdatesPaused is true.
+	UpdatesPausedCount int `json:"updates_paused_count,omitempty"`
 }
 
 // ErrStaleSnapshot is manager.snapshot's stale_snapshot: a newer one came in first (two changes reported at once).

@@ -95,6 +95,16 @@ func (h scheduleHost) DeviceWithErr(ctx context.Context, id string) (assistantwi
 func (h scheduleHost) DirectionClearInProgress(ctx context.Context, machine string, id string) bool {
 	return h.s.logicalHistory().DirectionClearInProgress(ctx, machine, id)
 }
+func (h scheduleHost) SafetyRefusalBlocks(ctx context.Context, machine, id string) bool {
+	c, ok := h.s.session(ctx, machine, id)
+	return ok && h.s.relays.setup.SafetyHold().Blocks(c)
+}
+func (h scheduleHost) ConsumeSafetyRefusalRelease(id string) bool {
+	return h.s.relays.setup.SafetyHold().ConsumeRelease(id)
+}
+func (h scheduleHost) NotifySafetyRefusalHeld(ctx context.Context, machine, id string) {
+	h.s.notifySafetyRefusalHold(ctx, machine, id)
+}
 func (h scheduleHost) DirectionTaskPrompt(ctx context.Context, t schedule.Task, due time.Time, now time.Time, loc *time.Location, manual bool, kb bool) string {
 	return h.s.directionTaskPrompt(ctx, t, due, now, loc, manual, kb)
 }

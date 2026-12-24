@@ -203,12 +203,15 @@ func (s *Service) relayToAskerMsg(ctx context.Context, a askTodo, msg relayMsg) 
 		return err
 	}
 	c, ok := s.session(ctx, machine, to)
-	if !ok || c.Status == proto.StatusWorking || c.Starting || s.relayWaits(to, msg) {
+	safetyHeld := !msg.Owner && ok && s.relays.setup.SafetyHold().Blocks(c)
+	if !ok || c.Status == proto.StatusWorking || c.Starting || safetyHeld || s.relayWaits(to, msg) {
 		if s.queueRelay(to, msg) == 0 {
 			return errors.New("the relay queue can't be read")
 		}
 		s.publish(ctx) // shown waiting above the composer
-		if ok {
+		if safetyHeld {
+			s.notifySafetyRefusalHold(ctx, machine, to)
+		} else if ok {
 			if c.Status != proto.StatusWorking && !c.Starting {
 				s.drainRelays(machine, []proto.Session{c})
 			} else {

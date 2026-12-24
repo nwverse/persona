@@ -800,6 +800,10 @@ const CodeResumeUnknown = "resume_unknown"
 type SessionPending struct {
 	PendingPermissionMode  *string `json:"pending_permission_mode,omitempty"`
 	PermissionChangeFailed bool    `json:"permission_change_failed,omitempty"`
+	// UpdatesPaused: automatic deliveries (supervision, relayed messages, notices, scheduled follow-ups)
+	// are held because the latest turn ended in a provider safety refusal.
+	UpdatesPaused      bool   `json:"updates_paused,omitempty"`
+	UpdatesPausedCount uint16 `json:"updates_paused_count,omitempty"`
 
 	PendingSwitch *PendingSwitch `json:"pending_switch,omitempty"`
 	PendingModel  *QueuedModel   `json:"pending_model,omitempty"`
@@ -823,6 +827,7 @@ func (s *Session) SetPendingChanges(launcher *PendingSwitch, model *QueuedModel)
 	pending := SessionPending{PendingSwitch: launcher, PendingModel: model}
 	if s.SessionPending != nil {
 		pending.PendingPermissionMode, pending.PermissionChangeFailed = s.PendingPermissionMode, s.PermissionChangeFailed
+		pending.UpdatesPaused, pending.UpdatesPausedCount = s.UpdatesPaused, s.UpdatesPausedCount
 	}
 	if pending == (SessionPending{}) {
 		s.SessionPending = nil
@@ -841,9 +846,46 @@ func (s *SessionPending) PendingPermission() (string, bool) {
 
 func (s *Session) SetPendingPermission(mode string, failed bool) {
 	pending := SessionPending{PendingSwitch: s.PendingSwitchValue(), PendingModel: s.PendingModelValue()}
+	if s.SessionPending != nil {
+		pending.UpdatesPaused, pending.UpdatesPausedCount = s.UpdatesPaused, s.UpdatesPausedCount
+	}
 	if mode != "" {
 		s.BypassPending = false
 		pending.PendingPermissionMode, pending.PermissionChangeFailed = &mode, failed
+	}
+	if pending == (SessionPending{}) {
+		s.SessionPending = nil
+		return
+	}
+	s.SessionPending = &pending
+}
+
+// UpdatesPausedState reports whether automatic updates are paused after a refusal and how many are waiting.
+func (s *SessionPending) UpdatesPausedState() (bool, int) {
+	if s == nil || !s.UpdatesPaused {
+		return false, 0
+	}
+	return true, int(s.UpdatesPausedCount)
+}
+
+// SetUpdatesPaused updates the refusal-pause projection while preserving all other SessionPending fields.
+func (s *Session) SetUpdatesPaused(paused bool, count int) {
+	var pending SessionPending
+	if s.SessionPending != nil {
+		pending = *s.SessionPending
+	}
+	if paused {
+		pending.UpdatesPaused = true
+		if count < 0 {
+			count = 0
+		}
+		if count > 65535 {
+			count = 65535
+		}
+		pending.UpdatesPausedCount = uint16(count)
+	} else {
+		pending.UpdatesPaused = false
+		pending.UpdatesPausedCount = 0
 	}
 	if pending == (SessionPending{}) {
 		s.SessionPending = nil

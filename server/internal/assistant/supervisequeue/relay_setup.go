@@ -241,11 +241,22 @@ type SetupTracker struct {
 	refused     map[string]string          // conversation → the folded refusal code the owner was pushed about
 	unconfirmed map[string]unconfirmedRest // conversation → its rest with messages whose delivery is unconfirmed
 	unreachable Unreachable                // conversations that refuse every message; its own leaf lock
+	safetyHold  SafetyHoldTracker          // conversations paused after a provider safety refusal; its own leaf lock
 }
 
 // Unreachable is the conversations that refuse every message. It has its own leaf lock, so unlike the rest of the
 // tracker it may be used without the relay queue mutex, and under the fleet lock.
 func (t *SetupTracker) Unreachable() *Unreachable { return &t.unreachable }
+
+// SafetyHold is the conversations whose automatic updates are paused after a provider safety refusal.
+// Like Unreachable, it has its own leaf lock and may be queried without the relay queue mutex.
+func (t *SetupTracker) SafetyHold() *SafetyHoldTracker { return &t.safetyHold }
+
+// Unavailable reports whether conv cannot take automatic messages right now: either permanently refusing every
+// message (Unreachable) or held after a provider safety refusal (SafetyHold).
+func (t *SetupTracker) Unavailable(conv string) bool {
+	return t.unreachable.Has(conv) || t.safetyHold.IsHeld(conv)
+}
 
 // FoldsRefusalNotice reports whether a refusal for good with code refuses every later message to the same
 // conversation too, so the owner hears of it once rather than once per message (#36759): an Antigravity conversation

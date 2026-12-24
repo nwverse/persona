@@ -1822,6 +1822,13 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 	for _, id := range s.heldConversations() {
 		hosted(id).Supervising = true // a supervision message started its turn: not pushed (supervise_digest.go)
 	}
+	for _, id := range s.relays.setup.SafetyHold().HeldConversations() {
+		if s.relays.setup.SafetyHold().IsHeld(id) {
+			v := hosted(id)
+			v.UpdatesPaused = true
+			v.UpdatesPausedCount = s.waitingUpdatesCount(ctx, id)
+		}
+	}
 	if cfg.Main != "" { // Keep the machine supplied by earlier runtime fields when they created the row.
 		view(cfg.Main, cfg.mainRouteMachine()).Title = mainTitle // never its first message, a model's name or a rename (#1313)
 	}
