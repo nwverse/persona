@@ -27,7 +27,7 @@ OUT = os.path.join(HERE, "..", "Resources", "PersonaLoom.icns")
 
 # icns entry type -> pixel size
 ENTRIES = [
-    (b"icp4", 16), (b"icp5", 32), (b"icp6", 64), (b"ic07", 128), (b"ic08", 256), (b"ic09", 512), (b"ic10", 1024),
+    (b"ic07", 128), (b"ic08", 256), (b"ic09", 512), (b"ic10", 1024),
     (b"ic11", 32), (b"ic12", 64), (b"ic13", 256), (b"ic14", 512),
 ]
 SOURCES = {16: "mac-16.png", 32: "mac-32.png", 64: "mac-32@2x.png", 128: "mac-128.png", 256: "mac-256.png",
