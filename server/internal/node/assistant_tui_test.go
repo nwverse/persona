@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/tuisubmit"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,23 +29,20 @@ func TestTUIQueuedOwnerMessagesSurviveReplacement(t *testing.T) {
 	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "session.jsonl")
-	if err := os.WriteFile(path, nil, 0600); err != nil {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer f.Close()
+	rows := json.NewEncoder(f)
+	n := &Node{state: &stateFile{Sessions: map[string]sessionState{sidA: {SupervisionInstructions: prompts.RenderCodeModeGuidance()}}}}
+	p := &assistantProc{id: sidA}
 	writeQueue := func(message string) error {
-		event, err := json.Marshal(map[string]string{"type": "queue-operation", "operation": "enqueue", "content": message})
-		if err != nil {
-			return err
-		}
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
-		if err != nil {
-			return err
-		}
-		_, err = f.Write(append(event, '\n'))
-		return errors.Join(err, f.Close())
+		return rows.Encode(map[string]string{"type": "queue-operation", "operation": "enqueue", "content": message})
 	}
 	line := func(id, message string) []byte {
-		raw, err := json.Marshal(map[string]any{"type": "user", "uuid": id, "client_msg_id": id,
+		inputID := n.tuiOwnerInput(context.WithValue(t.Context(), tuiOwnerInputKey{}, id), p, message)
+		raw, err := json.Marshal(map[string]any{"type": "user", "uuid": id, "client_msg_id": inputID,
 			"sent_at": time.Now(),
 			"message": map[string]string{"content": message}})
 		if err != nil {

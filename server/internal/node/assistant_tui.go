@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/tuisubmit"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -197,13 +198,18 @@ func tuiFallbackLine(line []byte) bool {
 
 type tuiOwnerInputKey struct{}
 
+func (st sessionState) tuiInputManaged() bool {
+	policy, _ := prompts.SplitCodeModeGuidance(st.SupervisionInstructions)
+	return st.TaskID != "" || st.TaskExecution || st.SupervisionRole != "" || policy != ""
+}
+
 func (n *Node) tuiOwnerInput(ctx context.Context, p *assistantProc, text string) string {
 	id, _ := ctx.Value(tuiOwnerInputKey{}).(string)
 	if id == "" || p.round || p.guest || p.visitor || p.origin == originInbox || strings.HasPrefix(strings.TrimSpace(text), "/") {
 		return ""
 	}
 	st, _ := n.state.get(p.id)
-	if st.TaskID != "" || st.SupervisionInstructions != "" || st.SupervisionRole != "" {
+	if st.tuiInputManaged() {
 		return ""
 	}
 	return id
@@ -242,8 +248,7 @@ func (n *Node) recoverTUIInputs(ctx context.Context, id string) {
 		return
 	}
 	st, known := n.state.get(id)
-	if !known || st.SegmentRetired || st.Visitor || st.Origin == originInbox || st.TaskID != "" ||
-		st.SupervisionInstructions != "" || st.SupervisionRole != "" {
+	if !known || st.SegmentRetired || st.Visitor || st.Origin == originInbox || st.tuiInputManaged() {
 		return
 	}
 	j, err := tuisubmit.OpenInputJournalContext(ctx, path)
