@@ -21,19 +21,21 @@ func TestLateAnswerGrantsLikeItsLiveCard(t *testing.T) {
 	const question, allow = "May I run the commands?", "Allow"
 	for _, tc := range []struct {
 		name, option string
-		unbound      bool          // the card was bound to no task
-		asked        time.Duration // when it was asked, from the Agent's dispatch
-		press        bool          // the owner's own press on the to-do
-		reopened     bool          // the task was closed and reopened since
+		unbound      bool // the card was bound to no task
+		earlier      bool // it was asked before the Agent had the task
+		press        bool // the owner's own press on the to-do
+		reopened     bool // the task was closed and reopened since
+		rescoped     bool // what the task is to do was changed since
 		grants       bool
 	}{
-		{name: "the owner allows it", option: allow, asked: time.Millisecond, press: true, grants: true},
-		{name: "the owner keeps it read-only", option: "Keep reading", asked: time.Millisecond, press: true},
-		{name: "not the owner's own press", option: allow, asked: time.Millisecond},
-		{name: "asked before this Agent had the task", option: allow, asked: -time.Hour, press: true},
-		{name: "bound to no task", option: allow, asked: time.Millisecond, press: true, unbound: true},
-		{name: "a press that names no option", asked: time.Millisecond, press: true},
-		{name: "the task was reopened since", option: allow, asked: time.Millisecond, press: true, reopened: true},
+		{name: "the owner allows it", option: allow, press: true, grants: true},
+		{name: "the owner keeps it read-only", option: "Keep reading", press: true},
+		{name: "not the owner's own press", option: allow},
+		{name: "asked before this Agent had the task", option: allow, earlier: true, press: true},
+		{name: "bound to no task", option: allow, press: true, unbound: true},
+		{name: "a press that names no option", press: true},
+		{name: "the task was reopened since", option: allow, press: true, reopened: true},
+		{name: "the task's scope was changed since", option: allow, press: true, rescoped: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hub := newPermTestHub()
@@ -55,6 +57,15 @@ func TestLateAnswerGrantsLikeItsLiveCard(t *testing.T) {
 			if err := json.Unmarshal(permHTTP(t, svc, http.MethodGet, "/api/v1/todos", nil, "", http.StatusOK), &list); err != nil || len(list.Todos) != 1 || len(list.Todos[0].Agents) != 1 {
 				t.Fatalf("todos: %v %+v", err, list)
 			}
+			asked := time.Now().UTC().Truncate(time.Microsecond)
+			if tc.earlier {
+				asked = list.Todos[0].Agents[0].LinkedAt.Add(-time.Hour).UTC()
+			}
+			if tc.rescoped {
+				if out, err := runToolOn(t, svc, "server", "conv1", "task_scope", map[string]any{"todo_id": list.Todos[0].ID, "change": "Count the racks as well.", "why": "The first count left them out."}); err != nil {
+					t.Fatalf("task_scope: %v (%s)", err, out)
+				}
+			}
 			for _, done := range []bool{true, false} {
 				if tc.reopened {
 					permHTTP(t, svc, http.MethodPatch, "/api/v1/todos/"+list.Todos[0].ID, map[string]any{"done": done}, "", http.StatusOK)
@@ -63,7 +74,7 @@ func TestLateAnswerGrantsLikeItsLiveCard(t *testing.T) {
 			svc.Close() // the card and its to-do are what an earlier run of the server left
 			task := list.Todos[0].ID
 			card := proto.Interaction{ID: "ix_late", MachineID: "box", SessionID: "ro000001", Kind: proto.IxQuestion, ToolName: "ask_user", TodoID: wireids.TodoID(task),
-				CreatedAt: list.Todos[0].Agents[0].LinkedAt.Add(tc.asked).UTC().Truncate(time.Microsecond), Questions: []proto.Question{{Question: question, Recommend: allow, Options: []proto.QuestionOption{{Label: allow, GrantsExecute: true}, {Label: "Keep reading"}}}}}
+				CreatedAt: asked, Questions: []proto.Question{{Question: question, Recommend: allow, Options: []proto.QuestionOption{{Label: allow, GrantsExecute: true}, {Label: "Keep reading"}}}}}
 			if tc.unbound {
 				card.TodoID = ""
 			}

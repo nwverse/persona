@@ -2,6 +2,7 @@ package askround
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -46,14 +47,15 @@ func CardQuestions(ctx context.Context, recorder Recorder, a AskTodo) []proto.Qu
 }
 
 // LateGrant is the owner's answer to expired card as the live card would have resolved with it, when it chooses an option
-// that grants execution to the task the card was bound to; ok false otherwise. workSince is when the read-only work that
-// task has now started, reopenedAt when the task was last reopened (nil: never): a card raised before either asked about
-// other work, and grants nothing to this.
-func LateGrant(card proto.Interaction, choices []prompts.AskTodoChoice, workSince time.Time, reopenedAt *time.Time) (proto.Resolution, bool) {
-	if reopenedAt != nil && !card.CreatedAt.After(*reopenedAt) {
-		return proto.Resolution{}, false
+// that grants execution to the task the card was bound to; ok false otherwise. linkedAt is when the task's Agent took it,
+// reopenedAt when the task was last reopened (nil: never), changedAt every other time its read-only work changed: a card
+// raised before any of them asked about other work, and grants nothing to this.
+func LateGrant(card proto.Interaction, choices []prompts.AskTodoChoice, linkedAt time.Time, reopenedAt *time.Time, changedAt ...time.Time) (proto.Resolution, bool) {
+	if reopenedAt != nil {
+		changedAt = append(changedAt, *reopenedAt)
 	}
-	if card.Kind != proto.IxQuestion || card.TodoID == "" || workSince.IsZero() || !card.CreatedAt.After(workSince) {
+	stale := slices.ContainsFunc(append(changedAt, linkedAt), func(at time.Time) bool { return !card.CreatedAt.After(at) })
+	if card.Kind != proto.IxQuestion || card.TodoID == "" || linkedAt.IsZero() || stale {
 		return proto.Resolution{}, false
 	}
 	answers, grants := map[string]string{}, false

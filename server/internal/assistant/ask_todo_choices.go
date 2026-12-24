@@ -25,15 +25,16 @@ func (s *Service) askTodoQuestions(ctx context.Context, a askTodo) []proto.Quest
 
 // lateGrant is the card expired question a came from, and the owner's answer to it as that live card would have resolved,
 // when choices still grant execution (askround.LateGrant). Only the owner's own press does, and only on the read-only
-// work they were asked about: the task is open, and its Agent, its read-only dispatch and its last reopening are from
-// before the card.
+// work they were asked about: the task is open, and its Agent, its read-only dispatch, its scope and its last reopening
+// are from before the card.
 func (s *Service) lateGrant(ctx context.Context, a askTodo, choices []askChoice) (card proto.Interaction, r proto.Resolution, ok bool) {
 	if st, _ := s.store().(interactionRecorder); ctx.Value(ownerDecisionCardKey{}) == true {
 		card = askround.ExpiredCard(ctx, st, a)
 	}
 	t, open := s.todoNow(string(card.TodoID))
+	brief, _ := s.briefOfTodo(t.ID)
 	if pred, linked := s.todoPredecessor(ctx, t); open && t.DoneAt == nil && linked && pred.executionNeedsApproval() {
-		r, ok = askround.LateGrant(card, choices, askround.MaxTime(pred.agent.LinkedAt, s.todoStages(ctx)[t.ID].ReadonlyAt), t.ReopenedAt)
+		r, ok = askround.LateGrant(card, choices, pred.agent.LinkedAt, t.ReopenedAt, s.todoStages(ctx)[t.ID].ReadonlyAt, brief.scopeRevision())
 	}
 	return card, r, ok
 }
