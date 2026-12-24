@@ -163,13 +163,14 @@ func (b *tuiBridge) control(ctx context.Context, l []byte, started bool) bool {
 
 // submitter types what the node writes into Claude Code, replays first (tuisubmit.Submitter).
 func (b *tuiBridge) submitter() *tuisubmit.Submitter {
-	return &tuisubmit.Submitter{Journal: b.inputJournal, Path: b.spec.InputJournal, Pane: b.inputPane, Dir: b.dir, Stderr: b.stderr,
-		Type: b.typeIn, Outcomes: b.emitInputOutcomes, Undelivered: b.undelivered, Transcript: func() string {
-			path := tuisubmit.FindTranscript(b.spec.ConfigDirs, b.spec.Session)
-			b.mu.Lock()
-			defer b.mu.Unlock()
-			return cmp.Or(path, b.path)
-		}}
+	transcript := func() string {
+		path := tuisubmit.FindTranscript(b.spec.ConfigDirs, b.spec.Session)
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return cmp.Or(path, b.path)
+	}
+	return tuisubmit.NewSubmitter(b.inputJournal, b.spec.InputJournal, b.inputPane).Typing(b.dir, b.typeIn, transcript).
+		Telling(b.stderr, b.emitInputOutcomes, b.undelivered)
 }
 
 func (b *tuiBridge) submitLoop(ctx context.Context, inputs <-chan []byte) {

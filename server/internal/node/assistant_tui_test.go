@@ -60,9 +60,7 @@ func TestTUIQueuedOwnerMessagesSurviveReplacement(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer n.stopAssistant(id)
-		if task {
-			n.state.update(id, func(st *sessionState) bool { st.TaskID = "task"; return true })
-		}
+		n.state.update(id, func(st *sessionState) bool { st.TaskID = map[bool]string{true: "task"}[task]; return task })
 		params["session_id"], params["supervision_instructions"] = id, policy
 		raw, _ := json.Marshal(params)
 		if _, err := n.handleMethod(t.Context(), method, raw); err != nil {
@@ -79,9 +77,7 @@ func TestTUIQueuedOwnerMessagesSurviveReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := n.localSessionProc(id)
-	p.mu.Lock()
-	p.round = true
-	p.mu.Unlock()
+	func() { p.mu.Lock(); defer p.mu.Unlock(); p.round = true }()
 	tuisubmittest.CheckLookedAt(t, n.tuiInputPath(id), p.stop)
 }
 
@@ -106,11 +102,8 @@ func TestTUIOwnerInputsAcrossStopExitAndFallback(t *testing.T) {
 		n, s, _ := setup(t)
 		t.Setenv("PATH", t.TempDir()) // no tmux
 		s.CheckFallback(func(started time.Time, line []byte) {
-			b := &tuiBridge{spec: tuiSpec{Session: sidA, ConfigDirs: []string{s.Config()}, Print: []string{"/bin/sh", "-c", "read -r l"}, InputJournal: n.tuiInputPath(sidA),
-				Started: started}, out: &tuiOut{w: io.Discard}, stderr: io.Discard}
-			lines := make(chan []byte, 1)
-			lines <- line
-			b.run(t.Context(), lines, io.Discard)
+			spec, _ := json.Marshal(tuiSpec{Session: sidA, ConfigDirs: []string{s.Config()}, Print: []string{"/bin/sh", "-c", "read -r l"}, InputJournal: n.tuiInputPath(sidA), Started: started})
+			AssistantTUI(nil, io.MultiReader(bytes.NewReader(append(spec, '\n')), bytes.NewReader(line), tuisubmittest.Open(t)), io.Discard, io.Discard)
 		})
 	})
 	t.Run("print mode", func(t *testing.T) {
@@ -122,8 +115,7 @@ func TestTUIOwnerInputsAcrossStopExitAndFallback(t *testing.T) {
 	t.Run("accepted before the send is answered", func(t *testing.T) {
 		n, _, _ := setup(t)
 		p := &assistantProc{id: sidA, agent: "claude", inputJournal: n.tuiInputPath(sidA)}
-		tuisubmittest.CheckAccepted(t, p.inputJournal, func(stdin io.WriteCloser) error {
-			p.stdin = stdin
+		tuisubmittest.CheckAccepted(t, p.inputJournal, &p.stdin, func() error {
 			return p.writeInput(assistantInput{recoverID: "owner", content: []map[string]any{{"type": "text", "text": "words"}}})
 		})
 	})

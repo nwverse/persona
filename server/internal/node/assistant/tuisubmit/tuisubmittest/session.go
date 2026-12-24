@@ -263,18 +263,26 @@ func (w *nodeStdin) Write(line []byte) (int, error) {
 func (w *nodeStdin) Close() error { return nil }
 
 // CheckAccepted: the message is on disk before the process gets it, and only while it can still go in.
-func CheckAccepted(t *testing.T, journal string, write func(io.WriteCloser) error) {
+func CheckAccepted(t *testing.T, journal string, stdin *io.WriteCloser, write func() error) {
 	t.Helper()
 	for _, fail := range []error{errors.New("the process is gone"), nil} {
-		stdin := &nodeStdin{journal: journal, fail: fail}
-		if err := write(stdin); (err != nil) != (fail != nil) {
+		got := &nodeStdin{journal: journal, fail: fail}
+		*stdin = got
+		if err := write(); (err != nil) != (fail != nil) {
 			t.Fatalf("write: %v, want %v", err, fail)
 		}
-		if !stdin.accepted {
+		if !got.accepted {
 			t.Fatal("the process got the message before it was on disk")
 		}
 		if kept := tuisubmit.HasInputs(journal); kept != (fail == nil) {
 			t.Fatalf("accepted after a write that returned %v: %v", fail, kept)
 		}
 	}
+}
+
+// Open is a stdin the node has not closed.
+func Open(t *testing.T) io.Reader {
+	r, w := io.Pipe()
+	t.Cleanup(func() { _ = w.Close() })
+	return r
 }
