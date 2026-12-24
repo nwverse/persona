@@ -330522,6 +330522,167 @@
         }
       }
     },
+    "To go on: have Persona close this read-only task and start a new one, and confirm the permission yourself on its Start card. Or switch to a launcher it recognizes, such as Claude Code. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To go on: have Persona close this read-only task and start a new one, and confirm the permission yourself on its Start card. Or switch to a launcher it recognizes, such as Claude Code."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "続けるには、Persona にこの読み取り専用タスクを閉じて新しいタスクを始めてもらい、開始カードで権限をご自身で確認してください。または、Claude Code など Persona が判別できるランチャーに切り替えてください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要继续：让 Persona 关掉这项只读任务，另开一个新任务，在启动卡上由你确认权限；或者换成 Claude Code 这类它认得的启动器。"
+          }
+        }
+      }
+    },
+    "This Agent’s own settings decide its permission, so Persona can’t allow it here. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This Agent’s own settings decide its permission, so Persona can’t allow it here."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この Agent の権限は Agent 自身の設定で決まるため、ここから Persona が許可することはできません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个 Agent 的权限由它自己的设置决定，Persona 没法在这里替你放行。"
+          }
+        }
+      }
+    },
+    "To go on: have Persona close this read-only task and start a new one. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To go on: have Persona close this read-only task and start a new one."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "続けるには、Persona にこの読み取り専用タスクを閉じて新しいタスクを始めてもらってください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要继续：让 Persona 关掉这项只读任务，另开一个新任务来做。"
+          }
+        }
+      }
+    },
+    "Choose this once the computer is back. To use another one, have Persona start a new task. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose this once the computer is back. To use another one, have Persona start a new task."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "つながってから選んでください。別のコンピュータを使うには、Persona に新しいタスクを始めてもらってください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等它连上后再选这一项。要换电脑，就让 Persona 另开一个新任务。"
+          }
+        }
+      }
+    },
+    "To go on: have Persona close this read-only task and start a new one that names the computer and folder. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To go on: have Persona close this read-only task and start a new one that names the computer and folder."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "続けるには、Persona にこの読み取り専用タスクを閉じて、コンピュータとフォルダを指定した新しいタスクを始めてもらってください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要继续：让 Persona 关掉这项只读任务，另开一个新任务，说清在哪台电脑、哪个文件夹里做。"
+          }
+        }
+      }
+    },
+    "This card no longer matches the task’s current conversation or folder. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This card no longer matches the task’s current conversation or folder."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このカードは、タスクの現在の会話やフォルダと一致しなくなりました。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这张卡和任务现在的会话或文件夹对不上了。"
+          }
+        }
+      }
+    },
+    "If it still says this after a refresh, ask Persona for a new card. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If it still says this after a refresh, ask Persona for a new card."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新しても変わらない場合は、Persona に新しいカードを出してもらってください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刷新后还是这样，就让 Persona 重新发一张卡。"
+          }
+        }
+      }
+    },
     "Couldn’t verify permissions. Refresh and try again. [Agent Permissions]": {
       "extractionState": "manual",
       "localizations": {

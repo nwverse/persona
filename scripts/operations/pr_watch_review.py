@@ -1054,12 +1054,70 @@ def published_finding(finding):
     return {key: finding[key] for key in ("path", "line", "severity", "category", "summary", "suggestion")}
 
 
+def _unique_texts(findings, key):
+    """Distinct finding texts in deterministic order, ignoring case/punctuation repeats."""
+    seen = set()
+    texts = []
+    for finding in findings:
+        text = finding[key].strip()
+        normalized = _normalized_finding_text(text)
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        texts.append(text)
+    return texts
+
+
+def _aggregate_texts(texts):
+    """Keep one text unchanged; join distinct root-cause texts in a readable numbered list."""
+    if len(texts) == 1:
+        return texts[0]
+    return "; ".join("(%d) %s" % (index, text) for index, text in enumerate(texts, 1))
+
+
+def merge_same_anchor_findings(findings):
+    """Merge distinct root causes that share one downstream publication anchor.
+
+    Stage 3 keeps distinct root causes separate through dedupe and independent
+    verification, but ``pr_watch.py`` deduplicates published findings by
+    ``(path, line, severity)``. Collapse every such group into one finding that
+    keeps all distinct summaries and suggestions and the conservative
+    manual-parking category. The same path and line at different severities
+    keep distinct anchors and stay separate.
+    """
+    groups = {}
+    order = []
+    for finding in findings:
+        anchor = (finding["path"], finding["line"], finding["severity"])
+        if anchor not in groups:
+            groups[anchor] = []
+            order.append(anchor)
+        groups[anchor].append(finding)
+    merged = []
+    for anchor in order:
+        members = groups[anchor]
+        if len(members) == 1:
+            merged.append(dict(members[0]))
+            continue
+        item = dict(members[0])
+        item["category"] = _merged_category(members, members[0])
+        item["summary"] = _aggregate_texts(_unique_texts(members, "summary"))
+        item["suggestion"] = _aggregate_texts(_unique_texts(members, "suggestion"))
+        item.pop("root_cause", None)
+        merged.append(item)
+    return merged
+
+
 def rank_findings(findings, anchors=None, limit=MAX_P2_FINDINGS):
     """Stage 3: validate anchors, deduplicate, order P0 -> P1 -> P2 and cap P2.
 
     Ordering is deterministic within one severity. Downgraded P2 findings from
     Stage 2 participate in the same per-PR P2 cap as Stage 1 P2s. Internal
     ``root_cause`` identifiers are used for dedupe and stripped before return.
+    Distinct root causes that still share one downstream publication anchor
+    ``(path, line, severity)`` are merged into one published finding retaining
+    every distinct summary and suggestion and the conservative manual-parking
+    category.
     """
     validated = [validate_finding(finding, anchors) for finding in findings]
     unique = dedupe_findings(validated)
@@ -1068,7 +1126,8 @@ def rank_findings(findings, anchors=None, limit=MAX_P2_FINDINGS):
         _normalized_finding_text(finding.get("root_cause", "")),
         _normalized_finding_text(finding["summary"]), finding["category"],
         finding["summary"], finding["suggestion"]))
-    kept = cap_p2_findings(ordered, limit)
+    aggregated = merge_same_anchor_findings(ordered)
+    kept = cap_p2_findings(aggregated, limit)
     if len(kept) > 20:
         raise WatchError("aggregated semantic review exceeds the 20-finding publication bound")
     return [published_finding(finding) for finding in kept]
@@ -1085,7 +1144,10 @@ def parse_result(text, anchors):
         raise WatchError("reviewer did not supply valid structured findings")
     if envelope.get("permission_denials"):
         raise WatchError("reviewer attempted a tool outside its read-only boundary")
-    if len(envelope.get("result", "")) > 240_000:
+    raw_result = envelope.get("result", "")
+    if not isinstance(raw_result, str):
+        raise WatchError("reviewer result must be a string")
+    if len(raw_result) > 240_000:
         raise WatchError("reviewer response exceeds its size bound")
     parsed = []
     for finding in result["findings"][:20]:
@@ -1138,7 +1200,10 @@ def parse_verification(text):
         raise WatchError("verifier did not complete successfully")
     if envelope.get("permission_denials"):
         raise WatchError("verifier attempted a tool outside its read-only boundary")
-    if len(envelope.get("result", "")) > 240_000:
+    raw_result = envelope.get("result", "")
+    if not isinstance(raw_result, str):
+        raise WatchError("verifier result must be a string")
+    if len(raw_result) > 240_000:
         raise WatchError("verifier response exceeds its size bound")
     result = envelope.get("structured_output")
     if (not isinstance(result, dict) or set(result) != {"findings"}

@@ -393,6 +393,37 @@ class ConversationWidgetSelectionTest {
     }
 
     @Test
+    fun pickerListsNoPinnedSideChat() {
+        val chat = Session(machineId = "m1", sessionId = "chat-1", title = "Travel Plan", assistant = true)
+        val aside = Session(machineId = "m1", sessionId = "aside-1", title = "Side question", assistant = true, origin = "aside")
+        // The conversation list and the live sessions can disagree for a moment; either one naming the origin is enough.
+        val lists = listOf(
+            aside to aside,
+            aside.copy(origin = null) to aside,
+            aside to aside.copy(origin = null),
+        )
+        for ((listed, live) in lists) {
+            val sections = ConversationWidgetPickerModel.build(
+                assistant = AssistantSnapshot(
+                    mainSession = SessionKey("m1", "main"),
+                    conversations = listOf(chat, listed),
+                    conversationPins = listOf(
+                        persona.core.contracts.api.ConversationPin("aside-1", "m1"),
+                        persona.core.contracts.api.ConversationPin("chat-1", "m1"),
+                    ),
+                    conversationPinsSupported = true,
+                ),
+                sessions = listOf(chat, live),
+                currentBinding = null,
+                mainChatTitle = "Main chat",
+                mainChatSubtitle = "Primary conversation",
+                directionFallbackTitle = "Untitled",
+            )
+            assertEquals(listOf("Travel Plan"), sections.pinned.map { it.title })
+        }
+    }
+
+    @Test
     fun askConversationDeepLinkRoutesToChatWithFocusComposer() {
         val key = SessionKey("m1", "dir-1")
         val assistantIntent = SurfaceLinks.askConversation(context, key, assistant = true)
