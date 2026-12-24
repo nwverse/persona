@@ -34,6 +34,14 @@ run's deadline and the turn's expiry move out by exactly the time the owner take
 itself expires after fifteen minutes, which stops the run with `timeout_guardrail` so an unanswered card cannot hold a
 group. A transport asks through the optional `TurnApprover`; one without it is timed as a whole.
 
+## After a takeover
+
+A takeover, pause or end revokes the turn at once: nothing more is sent, and the next member is not asked. If the
+member already had the message, the turn's dispatcher goes on listening for two minutes (`LateReplyWindow`). An answer
+in that time, the chair's included, is filed as returned after takeover and never advances the run. The A2A worker may
+observe such a task (`GroupTurns.Listening`) but never send for it (`GroupTurns.Live`). Turning collaboration off or
+stopping the manager ends the wait. The member's own session is not interrupted.
+
 ## The review panel
 
 `Engine.RunReviewPanel(ctx, collabwire.ReviewPanelRequest)` asks two or three heterogeneous reviewers to judge the

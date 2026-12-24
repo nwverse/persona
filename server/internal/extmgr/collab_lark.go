@@ -499,8 +499,8 @@ func (h *Manager) collabLarkInterject(ctx context.Context, eng collabport.Engine
 		}
 		note(i18n.T(lang, "hub-collab.lark_summary_asked"))
 		x.Summarize(group, run.ID, i18n.T(lang, "hub-collab.lark_language_name"), func(err error) {
-			if err == nil {
-				return
+			if err == nil || errors.Is(err, collabwire.ErrOwnerTookOver) {
+				return // the owner stopped it, and was told so then
 			}
 			h.collabLarkPost(binding, "summary-failed:"+messageID, i18n.T(lang, "hub-collab.lark_summary_failed"))
 		})

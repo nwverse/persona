@@ -3,6 +3,7 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"time"
@@ -24,17 +25,25 @@ func (h *Manager) newCollabTransport() collabport.TurnTransport {
 
 // checkTurn reads the current seat and permit, including after the owner has
 // answered and again when a busy recipient becomes available. A group never
-// acts with the authority of one of its members.
+// acts with the authority of one of its members. A turn the owner stopped answers ErrOwnerTookOver.
 func (t collabTransport) checkTurn(ctx context.Context, req collabwire.TurnDispatchRequest) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if on, err := t.h.collabOn(ctx); err != nil || !on {
+	if on, err := t.h.collabOn(ctx); err != nil || !on || t.h.collab.stopping.Load() {
 		return errCollabOff
 	}
 	p := req.Permit
 	g, err := t.eng.GetGroup(ctx, p.GroupID)
-	if err != nil || g.ActiveRunID != p.RunID || g.Epoch != p.Epoch {
+	if err != nil {
+		return collabport.ErrStaleTurnPermit
+	}
+	run, err := t.eng.GetRun(ctx, p.RunID)
+	if err != nil || run.GroupID != g.ID {
+		return collabport.ErrStaleTurnPermit
+	}
+	tookOver := run.StopReason == collabwire.RunStopReasonOwnerTakeover && p.Epoch < run.Epoch
+	if !tookOver && (g.ActiveRunID != p.RunID || g.Epoch != p.Epoch) {
 		return collabport.ErrStaleTurnPermit
 	}
 	members, err := t.eng.ListMembers(ctx, p.GroupID)
@@ -46,8 +55,10 @@ func (t collabTransport) checkTurn(ctx context.Context, req collabwire.TurnDispa
 			m.Kind == collabwire.ParticipantKindHuman || !reflect.DeepEqual(m, req.Member) {
 			continue
 		}
-		run, err := t.eng.GetRun(ctx, p.RunID)
-		if err != nil || run.GroupID != g.ID || run.Epoch != p.Epoch || run.Status != collabwire.GroupRunStatusRunning ||
+		if tookOver {
+			return collabwire.ErrOwnerTookOver
+		}
+		if run.Epoch != p.Epoch || run.Status != collabwire.GroupRunStatusRunning ||
 			run.ActiveTurn == nil || !collabwire.PermitMatches(*run.ActiveTurn, p) {
 			break
 		}
@@ -129,7 +140,7 @@ func (t collabTransport) ApproveTurn(ctx context.Context, req collabwire.TurnDis
 	}
 	return func(ctx context.Context) (collabwire.TurnDispatchOutput, error) {
 		live := func(check context.Context) error {
-			if err := ctx.Err(); err != nil {
+			if err := context.Cause(ctx); err != nil && !errors.Is(err, collabwire.ErrOwnerTookOver) {
 				return err
 			}
 			return t.checkTurn(check, req)
