@@ -104,7 +104,9 @@ func TestAVisitorsTurnThatIsNotRefusedIsNotToldAsOne(t *testing.T) {
 		on("launcher." + launcher)
 		for name, failed := range map[string]error{"timeout": &rpc.Error{Code: "timeout", Message: "server took too long"},
 			"offline": &rpc.Error{Code: "node_unreachable", Message: "server is offline"}, "closed": rpc.ErrClosed} {
-			w.hub.on(nil, func(method, _ string) error { return map[bool]error{true: failed}[method == assistant.DeviceAssistantSend] })
+			w.hub.on(nil, func(method, _ string) error {
+				return map[bool]error{true: failed}[method == assistant.DeviceAssistantSend]
+			})
 			if told := refusedTurn(t, peer, "ou_"+launcher+name, "How is the project?", true); told.Code == "guest_start_refused" {
 				t.Errorf("%s, %s: told %q", launcher, name, told.Message)
 			}
