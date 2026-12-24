@@ -100,8 +100,9 @@ function hasUnsafeRedirect(source: string): boolean {
   return false;
 }
 
-/** Collapse unquoted POSIX backslash-newline line continuations (`\\\r?\n`) into nothing/space while leaving
- *  quoted strings and other escape sequences untouched. Unterminated quotes return null (fail-closed).
+/** Collapse unquoted POSIX backslash-newline line continuations (`\\\r?\n`) by removing them directly
+ *  (matching POSIX/Bash tokenization, where `\\\n` joins adjacent word fragments without inserting whitespace),
+ *  while leaving quoted strings and other escape sequences untouched. Unterminated quotes return null (fail-closed).
  *  Multiple consecutive backslashes before a newline (e.g. `\\` + `\n`, where the backslash is escaped rather
  *  than continuing the line) are left intact so the tokenizer fails closed on ambiguous trailing escapes. */
 function foldUnquotedLineContinuations(source: string): string | null {
@@ -133,22 +134,16 @@ function foldUnquotedLineContinuations(source: string): string | null {
       continue;
     }
     if (c === "\\") {
-      // Count consecutive backslashes; only a single unescaped `\` directly before `\n` or `\r\n` is folded.
+      // Count consecutive backslashes; only a single unescaped `\` directly before `\n` or `\r\n` is removed.
       let bs = 0;
       while (i + bs < source.length && source[i + bs] === "\\") bs++;
       const after = i + bs;
       const isCR = source[after] === "\r" && source[after + 1] === "\n";
       const isLF = source[after] === "\n";
       if (bs === 1 && (isCR || isLF)) {
-        // Insert a space if needed so adjacent tokens separated only by `\\\n` do not silently glue,
-        // while preserving whitespace separation when preceded/followed by spaces.
-        const prev = out[out.length - 1];
-        const nextIdx = after + (isCR ? 2 : 1);
-        const next = source[nextIdx];
-        if (prev && prev !== " " && prev !== "\t" && next && next !== " " && next !== "\t") {
-          out += " ";
-        }
-        i = nextIdx;
+        // POSIX line continuation removes `\` + newline directly so split words (e.g. `-del\\\nete` or `-\\\nD`)
+        // reassemble into the exact argv word Bash executes.
+        i = after + (isCR ? 2 : 1);
         continue;
       }
       if (bs === 1 && after < source.length) {
@@ -566,8 +561,12 @@ function commandActions(ix: Interaction): Action[] {
   if (!command || ix.tool_input?.env || ix.tool_input?.shell) return [unknown];
   const wrapped = Array.isArray(command) && command.length === 3 && shells.includes(basename(command[0])) && /^-l?c$/.test(command[1]);
   const source = typeof command === "string" ? command : wrapped ? command[2] : undefined;
-  const normalized = source === undefined ? undefined : normalizeActionSource(source.trim());
-  const commands = source === undefined ? [command as string[]] : normalized == null ? null : literalActionCommands(normalized);
+  const commands = source === undefined
+    ? [command as string[]]
+    : (() => {
+        const normalized = normalizeActionSource(source.trim());
+        return normalized === null ? null : literalActionCommands(normalized);
+      })();
   if (!commands?.length) return [unknown];
   const hasRemoteFetch = commands.some(([prog]) => ["curl", "wget"].includes(basename(prog)));
   const hasShellExec = commands.some(([prog]) => shells.includes(basename(prog)));
