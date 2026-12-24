@@ -50,6 +50,7 @@ func (a *app) syncView(ctx context.Context, r *ext.UIRequest, st pageState) (*wi
 	if cur.Mode == syncOff {
 		return v, nil
 	}
+	v.Sections = append(v.Sections, a.bindSections(ctx, t, s, cur)...)
 	linked := wire.Section{Key: "sync-links", Title: t.s("sync.links")}
 	for _, l := range links {
 		if len(linked.Items) == syncRowsMost {
@@ -138,7 +139,13 @@ func attentionSection(t *texts, cur syncState, links []syncLink) wire.Section {
 		case l.Pending != nil:
 			row(l, "unknown", t.s("sync.n.unknown"))
 		}
-		for _, f := range []string{fieldTitle, fieldStatus} {
+		for _, f := range []string{fieldTitle, fieldStatus, fieldPlace} {
+			if row, ok := placeRow(t, cur, l, answer); f == fieldPlace {
+				if ok {
+					sec.Items = append(sec.Items, row)
+				}
+				continue
+			}
 			keep := answer(l, choicePersona+":"+f, "sync.keepPersona")
 			if d, ok := l.Conflicts[f]; ok {
 				actions := []wire.RowAction{keep}
@@ -267,7 +274,7 @@ func cachedTodos(ctx context.Context, a *app, hub todoHub) ([]todoRow, error) {
 	return rows, nil
 }
 
-var syncChoices = []string{choicePersona + ":" + fieldTitle, choicePersona + ":" + fieldStatus, choiceLinear + ":" + fieldTitle, choiceLinear + ":" + fieldStatus, choiceUnlink, choiceRetry, choiceAdd}
+var syncChoices = []string{choicePersona + ":" + fieldPlace, choiceLinear + ":" + fieldPlace, choiceKeep + ":" + fieldPlace, choicePersona + ":" + fieldTitle, choicePersona + ":" + fieldStatus, choiceLinear + ":" + fieldTitle, choiceLinear + ":" + fieldStatus, choiceUnlink, choiceRetry, choiceAdd}
 
 // syncAction carries out a press on the sync tab, or on an issue's page. The writes follow in
 // a run of their own, so the press answers at once.
@@ -288,6 +295,13 @@ func (a *app) syncAction(ctx context.Context, r *ext.UIRequest) (string, error) 
 	}
 	if st.Mode == syncOff {
 		return "", errors.New(t.s("sync.isOff"))
+	}
+	if strings.HasPrefix(r.Action, "bind-") {
+		if err := a.bindAction(ctx, t, s, st, r.Action, v); err != nil {
+			return "", err
+		}
+		s.kick(100 * time.Millisecond)
+		return t.s("sync.started"), nil
 	}
 	var err error
 	switch r.Action {

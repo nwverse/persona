@@ -323,7 +323,8 @@ struct ProtectedRangesTests {
 
     @Test func aWrittenLinkOpensAtItsLine() throws {
         func local(_ s: String) throws -> String {
-            let (path, line) = try #require(PathLinkURL.local(try #require(URL(string: s))))
+            let url = try #require(URL(string: s))
+            let (path, line) = try #require(PathLinkURL.local(url))
             return path + " \(line ?? 0)"
         }
         #expect(try local("/work/a.ts:12") == "/work/a.ts 12")

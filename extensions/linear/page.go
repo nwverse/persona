@@ -275,7 +275,7 @@ func (a *app) action(ctx context.Context, r *ext.UIRequest) (*wire.ActionResult,
 			return nil, err
 		}
 		toast = text
-	case "sync-save", "sync-now", "sync-pick", "sync-choose":
+	case "sync-save", "sync-now", "sync-pick", "sync-choose", "bind-add", "bind-on", "bind-off", "bind-end", "bind-name", "bind-seen", "bind-retry":
 		text, err := a.syncAction(ctx, r)
 		if err != nil {
 			return nil, err

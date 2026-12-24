@@ -181,11 +181,7 @@ struct PlacedLayouts: Equatable {
 
 /// Glyph geometry over `Text.Layout`.
 enum LookupGeometry {
-    /// A character index as an offset into the text's characters (UTF-16, as the layout counts them).
-    nonisolated static func offset(_ i: Text.Layout.CharacterIndex) -> Int {
-        // `CharacterIndex` is a frozen wrapper of one Int (its offset); there is no public accessor.
-        unsafeBitCast(i, to: Int.self)
-    }
+    nonisolated static func offset(_ i: Text.Layout.CharacterIndex) -> Int { DrawnPlaces.offset(i) }
 
     /// The character under `point`, if a glyph is there: the line whose box holds the point, then the glyph across it.
     static func characterIndex(at point: CGPoint, in placed: [(origin: CGPoint, layout: Text.Layout)]) -> Int? {

@@ -1516,7 +1516,7 @@
   "linear": {
     "en": {
       "name": "Linear Work Items",
-      "description": "Work with Linear in Persona: your in-progress assigned items with statuses and priorities by team workflow, plus details and discussions. Create items, change status or assignee and post comments; whether the assistant asks first follows your autonomy setting. Optionally keep your Persona to-dos in step with a team (off by default). A personal API key is encrypted in the Hub; it runs no arbitrary GraphQL.",
+      "description": "Work with Linear in Persona: your in-progress assigned items with statuses and priorities by team workflow, plus details and discussions. Create items, change status or assignee and post comments; whether the assistant asks first follows your autonomy setting. Optionally keep your Persona to-dos in step with a team, and bind projects to directions (off by default). A personal API key is encrypted in the Hub; it runs no arbitrary GraphQL.",
       "tags": [
         "Linear",
         "Projects",
@@ -1526,7 +1526,7 @@
     },
     "ja": {
       "name": "Linear 課題",
-      "description": "Persona で Linear の作業を処理します。自分に割り当てられた進行中項目をチームのワークフローに沿った状態・優先度で確認し、詳細とディスカッションを読めます。項目作成、状態・担当者変更、コメント投稿ができ、アシスタントが事前に確認するかは自律性の設定に従います。Persona の ToDo とチームの課題を同期することもできます（初期設定はオフ）。個人 API キーは Hub に暗号化保存され、任意の GraphQL は実行しません。",
+      "description": "Persona で Linear の作業を処理します。自分に割り当てられた進行中項目をチームのワークフローに沿った状態・優先度で確認し、詳細とディスカッションを読めます。項目作成、状態・担当者変更、コメント投稿ができ、アシスタントが事前に確認するかは自律性の設定に従います。Persona の ToDo とチームの課題を同期し、プロジェクトを方向に結び付けることもできます（初期設定はオフ）。個人 API キーは Hub に暗号化保存され、任意の GraphQL は実行しません。",
       "tags": [
         "Linear",
         "プロジェクト",
