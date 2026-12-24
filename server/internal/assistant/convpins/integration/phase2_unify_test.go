@@ -12,9 +12,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	g "github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -382,5 +385,104 @@ func TestPhase2BriefingIncludesPinnedAndActiveConversationsAndSkipsQuietOnes(t *
 	}
 	if len(treeLegacy.Conversations) != 0 {
 		t.Fatalf("legacy tree projection unexpectedly populated conversations: %+v", treeLegacy.Conversations)
+	}
+}
+
+type kbHelloNode struct {
+	*handoffNode
+}
+
+func (n *kbHelloNode) Hello(ctx context.Context) (w.Hello, error) {
+	h, err := n.handoffNode.Hello(ctx)
+	h.KB = &w.KBSettings{}
+	return h, err
+}
+
+func TestPhase2OutsideDirectionPreservesPhase1ConversationOnlyRecords(t *testing.T) {
+	ctx := t.Context()
+	st := newMemTodoStore()
+	now := time.Now().UTC()
+
+	// Seed a Phase 1 upgrade state: a ConversationOnly record still lives in legacy assistant.directions
+	// and has not yet been written to assistant.conversation_directions.
+	seedProfileRaw(t, st, "main-0001", []string{"lead-0001"})
+	g.Put(t, st, settings.DirectionsKey, map[string]any{
+		"lead-0001": map[string]any{"machine_id": "mac", "name": "Core", "by": "user", "at": now},
+		"side-p1": map[string]any{
+			"machine_id":         "mac",
+			"by":                 "user",
+			"at":                 now,
+			"notes":              "Phase 1 notes must survive outside direction creation.",
+			"auto_review_policy": "before_leader",
+			"progress":           map[string]any{"reached": "Migrated", "at": now},
+			"conversation_only":  true,
+		},
+	})
+
+	kbDir := t.TempDir()
+	kbStore, err := kb.NewStore(kbDir)
+	if err != nil {
+		t.Fatalf("kb.NewStore: %v", err)
+	}
+	eng := &kb.Engine{Store: kbStore}
+	if _, err := eng.Apply(kb.KindProject, "release", kb.Update{Name: "Release", Kind: "long"}); err != nil {
+		t.Fatalf("kb.Apply: %v", err)
+	}
+
+	newSvc := func() *assistant.Service {
+		t.Helper()
+		base := g.Inventory("mac")
+		base.Rows = []proto.Session{idleAssistant("main-0001"), idleAssistant("lead-0001"), idleAssistant("side-p1")}
+		hn := &handoffNode{Node: base}
+		svc := assistant.New(assistant.Options{
+			Store:   func() assistant.Store { return st },
+			Hub:     &kbHelloNode{handoffNode: hn},
+			Devices: &handoffDevices{node: hn},
+			KB:      &knowledge.Options{Dir: kbDir},
+			Modules: []modapi.Module{},
+		})
+		return svc
+	}
+
+	svc := newSvc()
+	// First book write after upgrading to Phase 2 is POST /api/v1/assistant/directions (createOutsideDirection).
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, g.Root+"/directions", strings.NewReader(`{"name":"External Release","project":"release"}`))
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /directions = %d: %s", rec.Code, rec.Body)
+	}
+
+	// Verify legacy assistant.directions no longer holds side-p1, while assistant.conversation_directions persisted it.
+	var legacy map[string]json.RawMessage
+	if _, err := st.Setting(ctx, settings.DirectionsKey, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if _, leaked := legacy["side-p1"]; leaked {
+		t.Fatalf("side-p1 still in legacy assistant.directions after outside direction creation: %+v", legacy)
+	}
+	var conv map[string]struct {
+		Notes            string                    `json:"notes"`
+		AutoReviewPolicy w.AutoReviewPolicy        `json:"auto_review_policy"`
+		Progress         *w.LeaderProgressSnapshot `json:"progress"`
+		ConversationOnly bool                      `json:"conversation_only"`
+	}
+	if _, err := st.Setting(ctx, convpins.ConversationDirectionsKey, &conv); err != nil {
+		t.Fatal(err)
+	}
+	entry, ok := conv["side-p1"]
+	if !ok || !entry.ConversationOnly || entry.Notes != "Phase 1 notes must survive outside direction creation." ||
+		entry.AutoReviewPolicy != w.AutoReviewPolicyBeforeLeader || entry.Progress == nil || entry.Progress.Reached != "Migrated" {
+		t.Fatalf("Phase 1 conversation-only record lost or altered in %s: %+v", convpins.ConversationDirectionsKey, entry)
+	}
+
+	// Reload with a fresh Service instance to verify durability across restart.
+	reloaded := newSvc()
+	params, err := reloaded.SendParams(ctx, assistant.SendParams{MachineID: "mac", SessionID: "side-p1", Params: map[string]any{}})
+	if err != nil {
+		t.Fatalf("SendParams after reload: %v", err)
+	}
+	if instr, _ := params["supervision_instructions"].(string); !strings.Contains(instr, "Phase 1 notes must survive outside direction creation.") {
+		t.Fatalf("reloaded side-p1 lost Phase 1 notes after createOutsideDirection: %q", instr)
 	}
 }
