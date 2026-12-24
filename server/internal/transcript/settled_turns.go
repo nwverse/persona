@@ -114,10 +114,11 @@ func WithoutEarlierTurnEnds(items []proto.Item) []proto.Item {
 // TurnsBegunBy is items (one page, in order) without the turns begun after at, and whether there were any. A page of a
 // session's last turn can hold more than that: it starts at the user's last message (pagePrompt), and a turn may begin
 // without one, by a notice that woke the agent, or by the agent going on by itself. So a turn begins with its input
-// (isSettledTurnInput), or, once one has ended, with whatever comes next.
+// (isSettledTurnInput), or, once one has ended, with whatever comes next. As in WithoutEarlierTurnEnds, an end counts on
+// a page that shows no turn input yet, whichever input it names.
 func TurnsBegunBy(items []proto.Item, at time.Time) (begun []proto.Item, later bool) {
 	var input settledInputGroup
-	ended := false
+	opened, ended := false, false
 	for i, it := range items {
 		starts := isSettledTurnInput(it)
 		if (starts || ended && isActiveTurnContent(it)) && it.TS.After(at) {
@@ -126,9 +127,9 @@ func TurnsBegunBy(items []proto.Item, at time.Time) (begun []proto.Item, later b
 		switch {
 		case starts:
 			input.observe(it)
-			ended = false
+			opened, ended = true, false
 			continue
-		case it.Compact == nil && isSettledTurnClose(it, &input):
+		case it.Compact == nil && (isSettledTurnClose(it, &input) || it.Kind == "turn_duration" && !opened):
 			ended = true
 		case isActiveTurnContent(it):
 			ended = false
