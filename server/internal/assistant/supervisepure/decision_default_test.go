@@ -7,7 +7,6 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 )
 
@@ -48,26 +47,20 @@ func TestDecisionDefault(t *testing.T) {
 // held for a briefing or not; a card that grants nothing keeps its words.
 func TestReplyAboutAGrant(t *testing.T) {
 	const why = "only the user's own press grants execution"
-	reply := func(deadline, notHeld string, grants, held bool) string {
-		return supervisepure.NeedsUserReviewReply("todo_1", deadline, why, notHeld, "", "", false, grants, false, false, held, false, false, false, false, true, false, 0, 0, 0)
+	reply := func(deadline string, grants, held bool) string {
+		return supervisepure.NeedsUserReviewReply("todo_1", deadline, why, "", "", "", false, grants, false, false, held, false, false, false, false, true, false, 0, 0, 0)
 	}
 	const later, taken = "12-25 09:00", "a reversible default is taken"
-	if got := reply("", "", true, true); strings.Contains(got, taken) || !strings.Contains(got, why) {
+	if got := reply("", true, true); strings.Contains(got, taken) || !strings.Contains(got, why) {
 		t.Errorf("held: %q", got)
 	}
-	if got := reply(later, directionwake.NoWaitNeverDefault, true, false); strings.Contains(got, "cannot be undone") || !strings.Contains(got, "can_wait was ignored (its deadline only reminds the user: "+why+")") {
+	if got := reply(later, true, false); strings.Contains(got, "cannot be undone") || !strings.Contains(got, why) {
 		t.Errorf("not held: %q", got)
 	}
-	if got := reply("", directionwake.NoWaitNeverDefault, true, false); !strings.Contains(got, "can_wait was ignored ("+directionwake.NoWaitNeverDefault+")") {
-		t.Errorf("not held for its why_owner: %q", got)
-	}
-	if got := reply(later, directionwake.NoWaitDeadline, true, false); !strings.Contains(got, directionwake.NoWaitDeadline) {
-		t.Errorf("another reason was replaced: %q", got)
-	}
-	if got := reply(later, directionwake.NoWaitNeverDefault, false, false); strings.Count(got, "cannot be undone") != 2 {
+	if got := reply(later, false, false); !strings.Contains(got, "cannot be undone") {
 		t.Errorf("a card that grants nothing: %q", got)
 	}
-	if got := reply("", "", false, true); !strings.Contains(got, taken) {
+	if got := reply("", false, true); !strings.Contains(got, taken) {
 		t.Errorf("held without a grant: %q", got)
 	}
 }

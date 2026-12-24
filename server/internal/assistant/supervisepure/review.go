@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -205,9 +204,6 @@ func NeedsUserReviewReply(
 		return fmt.Sprintf("Task %s%s waits for the user (needs_user), and its decision can wait (can_wait): no push and no card went out. "+
 			"It is in their Needs you now, and %s. Don't ask them or push it yourself; review it once the agent stops.%s%s",
 			todoID, was, where, pushed, heldMainNote) + waitBacklogHint + visualNotice
-	}
-	if grants && deadlineStr != "" && notHeld == directionwake.NoWaitNeverDefault {
-		notHeld = "its deadline only reminds the user: " + whyOwner
 	}
 	if notHeld != "" {
 		pushed += " can_wait was ignored (" + notHeld + "): it is pushed as usual."
