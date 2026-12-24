@@ -72,8 +72,16 @@ func rapidEBSubState(bus *Bus, id string) (delivered uint64, pending int, nextSe
 	return s.delivered, len(s.pending), s.nextSeq, true
 }
 
+// rapidEBFailer is the subset of *testing.T and *rapid.T used by shared
+// deterministic witness checks and polling helpers.
+type rapidEBFailer interface {
+	Helper()
+	Fatal(args ...any)
+	Fatalf(format string, args ...any)
+}
+
 // rapidEBWait polls cond with short timers so it stays within the sleep ratchet.
-func rapidEBWait(t *rapid.T, what string, cond func() bool) {
+func rapidEBWait(t rapidEBFailer, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
 	for {
@@ -323,24 +331,25 @@ func TestRapidEventBusDurableOffsetReplay(t *testing.T) {
 
 // TestRapidEventBusSubscriptionOverflowBookkeeping checks the bounded queue and gap state at the
 // subscription level (no worker race): pending keeps the newest capacity events and floor advances
-// to the last dropped sequence. Generated cases cover zero and one drop; every case asserts the
-// exact gap range 1..dropped (when dropped > 0) and exactly-once coverage of every sequence
-// 1..total across the delivered gap and retained events. Multi-drop gap behavior is pinned
-// separately by TestRapidEventBusMultiDropGapFreezeReproPin while the known EB-2 defect stands
-// (Refs #40625).
+// to the last dropped sequence. Generated cases cover zero, one and multiple drops (0..5); every
+// case asserts the exact gap range 1..dropped (when dropped > 0) and exactly-once coverage of every
+// sequence 1..total across the delivered gap and retained events (Refs #40625).
 func TestRapidEventBusSubscriptionOverflowBookkeeping(t *testing.T) {
 	hostTopics := rapidEBHostTopics(t)
 	topic := hostTopics[0]
-	zeroDropHits, oneDropHits := 0, 0
-
-	rapid.Check(t, func(rt *rapid.T) {
-		capacity := rapid.IntRange(1, 5).Draw(rt, "capacity")
-		drops := rapid.IntRange(0, 1).Draw(rt, "drops")
-		if drops == 0 {
+	zeroDropHits, oneDropHits, multiDropHits := 0, 0, 0
+	recordDrops := func(drops int) {
+		switch {
+		case drops == 0:
 			zeroDropHits++
-		} else {
+		case drops == 1:
 			oneDropHits++
+		default:
+			multiDropHits++
 		}
+	}
+	check := func(tb rapidEBFailer, capacity, drops int) {
+		tb.Helper()
 		total := capacity + drops
 
 		cfg := NewSubscriber("rapid/overflow", "rapid", []string{topic},
@@ -355,68 +364,68 @@ func TestRapidEventBusSubscriptionOverflowBookkeeping(t *testing.T) {
 		dropped := max(0, total-capacity)
 		wantPending := min(total, capacity)
 		if len(s.pending) != wantPending {
-			rt.Fatalf("pending len = %d, want %d", len(s.pending), wantPending)
+			tb.Fatalf("pending len = %d, want %d", len(s.pending), wantPending)
 		}
 		if s.floor != uint64(dropped) {
-			rt.Fatalf("floor = %d, want %d", s.floor, dropped)
+			tb.Fatalf("floor = %d, want %d", s.floor, dropped)
 		}
 		for i, rec := range s.pending {
 			wantSeq := uint64(dropped + 1 + i)
 			if rec.seq != wantSeq {
-				rt.Fatalf("pending[%d].seq = %d, want %d", i, rec.seq, wantSeq)
+				tb.Fatalf("pending[%d].seq = %d, want %d", i, rec.seq, wantSeq)
 			}
 			var payload map[string]any
 			if err := json.Unmarshal(rec.payload, &payload); err != nil ||
 				payload["tag"] != fmt.Sprintf("e%d", wantSeq) {
-				rt.Fatalf("pending[%d] payload = %s, want e%d", i, rec.payload, wantSeq)
+				tb.Fatalf("pending[%d] payload = %s, want e%d", i, rec.payload, wantSeq)
 			}
 		}
 		if dropped == 0 {
 			if s.gap != nil {
-				rt.Fatalf("gap = %+v without a drop", s.gap)
+				tb.Fatalf("gap = %+v without a drop", s.gap)
 			}
 		} else {
 			if s.gap == nil {
-				rt.Fatal("gap is nil after dropping events")
+				tb.Fatal("gap is nil after dropping events")
 			}
 			if s.gap.From() != 1 || s.gap.To() != uint64(dropped) {
-				rt.Fatalf("gap = %d..%d, want exactly 1..%d", s.gap.From(), s.gap.To(), dropped)
+				tb.Fatalf("gap = %d..%d, want exactly 1..%d", s.gap.From(), s.gap.To(), dropped)
 			}
 			if s.gap.Topics()[0] != topic {
-				rt.Fatalf("gap topics = %v, want [%s]", s.gap.Topics(), topic)
+				tb.Fatalf("gap topics = %v, want [%s]", s.gap.Topics(), topic)
 			}
 		}
 
 		// The persisted state matches the in-memory subscription invariants.
 		persisted, ok := store.state("rapid/overflow")
 		if !ok {
-			rt.Fatal("persisted state missing")
+			tb.Fatal("persisted state missing")
 		}
 		if persisted.nextSeq != uint64(total+1) || persisted.delivered != 0 ||
 			persisted.floor != uint64(dropped) || len(persisted.pending) != wantPending {
-			rt.Fatalf("persisted state = nextSeq=%d delivered=%d floor=%d pending=%d",
+			tb.Fatalf("persisted state = nextSeq=%d delivered=%d floor=%d pending=%d",
 				persisted.nextSeq, persisted.delivered, persisted.floor, len(persisted.pending))
 		}
 
 		// JSON round trip keeps every retained field.
 		raw, err := json.Marshal(persisted)
 		if err != nil {
-			rt.Fatalf("MarshalJSON error = %v", err)
+			tb.Fatalf("MarshalJSON error = %v", err)
 		}
 		var decoded Subscription
 		if err := json.Unmarshal(raw, &decoded); err != nil {
-			rt.Fatalf("UnmarshalJSON error = %v", err)
+			tb.Fatalf("UnmarshalJSON error = %v", err)
 		}
 		if decoded.ID() != persisted.ID() || decoded.Extension() != persisted.Extension() ||
 			decoded.nextSeq != persisted.nextSeq || decoded.delivered != persisted.delivered ||
 			decoded.floor != persisted.floor || len(decoded.pending) != len(persisted.pending) {
-			rt.Fatalf("round trip mismatch: %+v vs %+v", decoded, persisted)
+			tb.Fatalf("round trip mismatch: %+v vs %+v", decoded, persisted)
 		}
 		for i := range persisted.pending {
 			if decoded.pending[i].seq != persisted.pending[i].seq ||
 				decoded.pending[i].topic != persisted.pending[i].topic ||
 				string(decoded.pending[i].payload) != string(persisted.pending[i].payload) {
-				rt.Fatalf("round trip pending[%d] = %+v, want %+v", i, decoded.pending[i], persisted.pending[i])
+				tb.Fatalf("round trip pending[%d] = %+v, want %+v", i, decoded.pending[i], persisted.pending[i])
 			}
 		}
 
@@ -426,7 +435,7 @@ func TestRapidEventBusSubscriptionOverflowBookkeeping(t *testing.T) {
 		if gap := s.gap; gap != nil {
 			rec, gotGap, ok := s.peek()
 			if !ok || gotGap == nil || rec.seq != 0 {
-				rt.Fatalf("peek() = (%+v, %+v, %v), want gap first", rec, gotGap, ok)
+				tb.Fatalf("peek() = (%+v, %+v, %v), want gap first", rec, gotGap, ok)
 			}
 			for seq := gotGap.From(); seq <= gotGap.To(); seq++ {
 				covered[seq]++
@@ -440,38 +449,56 @@ func TestRapidEventBusSubscriptionOverflowBookkeeping(t *testing.T) {
 				break
 			}
 			if gotGap != nil {
-				rt.Fatalf("unexpected second gap %+v", gotGap)
+				tb.Fatalf("unexpected second gap %+v", gotGap)
 			}
 			covered[rec.seq]++
 			s.ack(rec.seq)
 			deliveredSeq = rec.seq
 		}
 		if s.delivered != uint64(total) || deliveredSeq != uint64(total) {
-			rt.Fatalf("drained delivered = %d/%d, want %d", s.delivered, deliveredSeq, total)
+			tb.Fatalf("drained delivered = %d/%d, want %d", s.delivered, deliveredSeq, total)
 		}
 		if s.floor != uint64(dropped) {
-			rt.Fatalf("floor after drain = %d, want %d", s.floor, dropped)
+			tb.Fatalf("floor after drain = %d, want %d", s.floor, dropped)
 		}
 		if len(s.pending) != 0 || s.gap != nil {
-			rt.Fatalf("after drain pending=%d gap=%v, want empty", len(s.pending), s.gap)
+			tb.Fatalf("after drain pending=%d gap=%v, want empty", len(s.pending), s.gap)
 		}
 		// Every sequence 1..total must be covered exactly once by the gap or retained deliveries.
 		for seq := uint64(1); seq <= uint64(total); seq++ {
 			if covered[seq] != 1 {
-				rt.Fatalf("sequence %d covered %d times, want exactly once", seq, covered[seq])
+				tb.Fatalf("sequence %d covered %d times, want exactly once", seq, covered[seq])
 			}
 		}
+	}
+
+	// Deterministic witnesses guarantee every drop-count branch is exercised
+	// before rapid.Check runs, so the hit guards cannot flake on generator output.
+	for _, w := range []struct{ capacity, drops int }{
+		{1, 0}, // zero drops
+		{1, 1}, // one drop
+		{1, 2}, // multiple drops at the smallest capacity
+		{5, 5}, // multiple drops at the largest capacity
+	} {
+		recordDrops(w.drops)
+		check(t, w.capacity, w.drops)
+	}
+	rapid.Check(t, func(rt *rapid.T) {
+		capacity := rapid.IntRange(1, 5).Draw(rt, "capacity")
+		drops := rapid.IntRange(0, 5).Draw(rt, "drops")
+		recordDrops(drops)
+		check(rt, capacity, drops)
 	})
-	if zeroDropHits == 0 || oneDropHits == 0 {
-		t.Fatalf("generated cases missed a drop count: drops=0 hit %d, drops=1 hit %d", zeroDropHits, oneDropHits)
+	if zeroDropHits == 0 || oneDropHits == 0 || multiDropHits == 0 {
+		t.Fatalf("generated cases missed a drop count: drops=0 hit %d, drops=1 hit %d, drops>=2 hit %d",
+			zeroDropHits, oneDropHits, multiDropHits)
 	}
 }
 
-// TestRapidEventBusMultiDropGapFreezeReproPin pins the known EB-2 defect in bus.go (Refs #40625):
-// when more than one event is dropped before the gap is delivered, enqueue freezes gap.to at the
-// first dropped sequence while floor keeps advancing. This test deliberately locks the current
-// defective behavior so the independent core-change fix PR fails closed here immediately and flips
-// these assertions to the full 1..dropped gap range and complete coverage.
+// TestRapidEventBusMultiDropGapFreezeReproPin verifies the EB-2 fix (Refs #40625, #40823): when
+// more than one event is dropped before the gap is delivered, the gap widens monotonically to the
+// full 1..dropped range instead of freezing at the first dropped sequence. Every sequence in
+// 1..total is reported exactly once across the gap and the retained events.
 func TestRapidEventBusMultiDropGapFreezeReproPin(t *testing.T) {
 	hostTopics := rapidEBHostTopics(t)
 	topic := hostTopics[0]
@@ -499,9 +526,8 @@ func TestRapidEventBusMultiDropGapFreezeReproPin(t *testing.T) {
 		if s.gap == nil {
 			rt.Fatal("gap is nil after dropping events")
 		}
-		// Known EB-2 defect: the gap range stays frozen at the first dropped sequence.
-		if s.gap.From() != 1 || s.gap.To() != 1 {
-			rt.Fatalf("gap = %d..%d, want the known frozen 1..1 defect (fix landed: flip to 1..%d)", s.gap.From(), s.gap.To(), drops)
+		if s.gap.From() != 1 || s.gap.To() != uint64(drops) {
+			rt.Fatalf("gap = %d..%d, want full 1..%d", s.gap.From(), s.gap.To(), drops)
 		}
 		if s.gap.Topics()[0] != topic {
 			rt.Fatalf("gap topics = %v, want [%s]", s.gap.Topics(), topic)
@@ -540,22 +566,404 @@ func TestRapidEventBusMultiDropGapFreezeReproPin(t *testing.T) {
 		if len(s.pending) != 0 || s.gap != nil {
 			rt.Fatalf("after drain pending=%d gap=%v, want empty", len(s.pending), s.gap)
 		}
-		// Known EB-2 defect: only sequence 1 is reported through the gap; intermediate dropped
-		// sequences 2..drops are never reported or delivered.
-		if covered[1] != 1 {
-			rt.Fatalf("dropped sequence 1 covered %d times, want exactly once via the gap", covered[1])
-		}
-		for seq := uint64(2); seq <= uint64(drops); seq++ {
-			if covered[seq] != 0 {
-				rt.Fatalf("dropped sequence %d covered %d times, want 0 while the EB-2 freeze defect stands", seq, covered[seq])
-			}
-		}
-		for seq := uint64(drops + 1); seq <= uint64(total); seq++ {
+		// Every sequence 1..total is covered exactly once by the gap or retained deliveries.
+		for seq := uint64(1); seq <= uint64(total); seq++ {
 			if covered[seq] != 1 {
-				rt.Fatalf("retained sequence %d covered %d times, want exactly once", seq, covered[seq])
+				rt.Fatalf("sequence %d covered %d times, want exactly once", seq, covered[seq])
 			}
 		}
 	})
+}
+
+// rapidDelayedStore delays the first save after a subscription starts publishing, so concurrent
+// publishers race a stale snapshot against newer writes unless persistence is serialized.
+type rapidDelayedStore struct {
+	mu      sync.Mutex
+	states  map[string]Subscription
+	delay   time.Duration
+	delayed map[string]bool
+}
+
+func newRapidDelayedStore(delay time.Duration) *rapidDelayedStore {
+	return &rapidDelayedStore{states: map[string]Subscription{}, delay: delay, delayed: map[string]bool{}}
+}
+
+func (s *rapidDelayedStore) Load(context.Context) ([]Subscription, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Subscription, 0, len(s.states))
+	for _, st := range s.states {
+		out = append(out, cloneSubscription(st))
+	}
+	return out, nil
+}
+
+func (s *rapidDelayedStore) Save(ctx context.Context, sub Subscription) error {
+	s.mu.Lock()
+	delay := time.Duration(0)
+	if !s.delayed[sub.id] && sub.nextSeq >= 2 {
+		s.delayed[sub.id] = true
+		delay = s.delay
+	}
+	s.mu.Unlock()
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	s.mu.Lock()
+	s.states[sub.id] = cloneSubscription(sub)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *rapidDelayedStore) Delete(_ context.Context, id string) error {
+	s.mu.Lock()
+	delete(s.states, id)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *rapidDelayedStore) state(id string) (Subscription, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.states[id]
+	return cloneSubscription(st), ok
+}
+
+// TestRapidEventBusConcurrentPublishPersistsLatestState checks EB-1 (Refs #40625): concurrent
+// publishers racing a delayed earlier save must never leave an older snapshot in the store. While
+// deliveries are blocked, the persisted state already holds every event; a restarted bus replays
+// every event exactly once in per-publisher order.
+func TestRapidEventBusConcurrentPublishPersistsLatestState(t *testing.T) {
+	hostTopics := rapidEBHostTopics(t)
+	topic := hostTopics[0]
+
+	rapid.Check(t, func(rt *rapid.T) {
+		nSubs := rapid.IntRange(1, 2).Draw(rt, "nSubs")
+		nPubs := rapid.IntRange(2, 4).Draw(rt, "nPubs")
+		perPub := rapid.IntRange(1, 4).Draw(rt, "perPub")
+		delay := rapid.SampledFrom([]time.Duration{0, time.Millisecond, 2 * time.Millisecond}).Draw(rt, "delay")
+		total := nPubs * perPub
+
+		store := newRapidDelayedStore(delay)
+		bus := New(store)
+		release := make(chan struct{})
+		ids := make([]string, 0, nSubs)
+		for i := range nSubs {
+			id := fmt.Sprintf("rapid/restart-%d", i)
+			ids = append(ids, id)
+			notify := func(ctx context.Context, event string, params map[string]any) error {
+				select {
+				case <-release:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			if err := bus.Subscribe(context.Background(), NewSubscriber(id, "rapid", []string{topic}, notify).WithDurable().WithQueue(total)); err != nil {
+				rt.Fatalf("Subscribe(%s) error = %v", id, err)
+			}
+		}
+
+		var wg sync.WaitGroup
+		for p := range nPubs {
+			wg.Add(1)
+			go func(p int) {
+				defer wg.Done()
+				for i := range perPub {
+					bus.Publish(topic, map[string]any{"tag": fmt.Sprintf("p%d-i%d", p, i), "p": p, "i": i})
+				}
+			}(p)
+		}
+		wg.Wait()
+
+		for _, id := range ids {
+			st, ok := store.state(id)
+			if !ok {
+				rt.Fatalf("%s state missing after concurrent publishes", id)
+			}
+			if st.nextSeq != uint64(total+1) {
+				rt.Fatalf("%s persisted nextSeq = %d, want %d after concurrent publishes", id, st.nextSeq, total+1)
+			}
+			if st.delivered != 0 || len(st.pending) != total {
+				rt.Fatalf("%s persisted delivered=%d pending=%d, want 0 %d", id, st.delivered, len(st.pending), total)
+			}
+			for j, rec := range st.pending {
+				if rec.seq != uint64(j+1) {
+					rt.Fatalf("%s persisted pending[%d].seq = %d, want %d", id, j, rec.seq, j+1)
+				}
+			}
+		}
+		bus.Close()
+
+		for _, id := range ids {
+			rec := &rapidEBRecorder{}
+			restarted := New(store)
+			if err := restarted.Subscribe(context.Background(), NewSubscriber(id, "rapid", []string{topic}, rec.notify).WithDurable().WithQueue(total)); err != nil {
+				rt.Fatalf("restart Subscribe(%s) error = %v", id, err)
+			}
+			rapidEBWait(rt, "replay after restart "+id, func() bool { return rec.count() == total })
+			restarted.Close()
+			got := rec.snapshot()
+			if len(got) != total {
+				rt.Fatalf("%s replayed %d events, want %d", id, len(got), total)
+			}
+			seen := map[string]bool{}
+			lastIndex := map[int]int{}
+			for _, ev := range got {
+				tag, _ := ev.params["tag"].(string)
+				if seen[tag] {
+					rt.Fatalf("%s replayed event %q twice", id, tag)
+				}
+				seen[tag] = true
+				p, _ := ev.params["p"].(float64)
+				idx, _ := ev.params["i"].(float64)
+				if prev, has := lastIndex[int(p)]; has && int(idx) <= prev {
+					rt.Fatalf("%s publisher %d order regressed: %d after %d", id, int(p), int(idx), prev)
+				}
+				lastIndex[int(p)] = int(idx)
+			}
+			if len(seen) != total {
+				rt.Fatalf("%s replayed %d distinct events, want %d", id, len(seen), total)
+			}
+		}
+	})
+}
+
+// TestRapidEventBusInFlightOverflowAck checks EB-3 (Refs #40625): overflow while an event is in
+// flight drops only waiting events, never the in-flight head. The waiting queue stays bounded, the
+// in-flight event is retained durably, and its later acknowledgement never produces a gap covering
+// the already delivered sequence. Two phases cover overflow before and after an acknowledgement
+// and further publishes; every sequence across both phases is covered exactly once.
+func TestRapidEventBusInFlightOverflowAck(t *testing.T) {
+	hostTopics := rapidEBHostTopics(t)
+	topic := hostTopics[0]
+	zeroPhaseHits, dropPhaseHits := 0, 0
+	capOneHits, capMoreHits := 0, 0
+	recordCase := func(capacity, drops1, drops2 int) {
+		if capacity == 1 {
+			capOneHits++
+		} else {
+			capMoreHits++
+		}
+		for _, drops := range []int{drops1, drops2} {
+			if drops == 0 {
+				zeroPhaseHits++
+			} else {
+				dropPhaseHits++
+			}
+		}
+	}
+	check := func(tb rapidEBFailer, capacity, drops1, drops2 int) {
+		tb.Helper()
+		total1 := capacity + drops1
+		phase2First := total1 + 1
+		total2 := phase2First + capacity + drops2 - 1
+
+		store := NewMemoryStore()
+		gate1, gate2 := make(chan struct{}), make(chan struct{})
+		first1 := "e1"
+		first2 := fmt.Sprintf("e%d", phase2First)
+		gates := map[string]chan struct{}{first1: gate1, first2: gate2}
+		started := make(chan string, 2)
+		rec := &rapidEBRecorder{}
+		notify := func(ctx context.Context, event string, params map[string]any) error {
+			if event == "event."+topic {
+				if tag, _ := params["tag"].(string); tag != "" {
+					if gate, ok := gates[tag]; ok {
+						started <- tag
+						select {
+						case <-gate:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+				}
+			}
+			return rec.notify(ctx, event, params)
+		}
+		waitStarted := func(want string) {
+			tb.Helper()
+			select {
+			case got := <-started:
+				if got != want {
+					tb.Fatalf("started delivery = %q, want %q", got, want)
+				}
+			case <-time.After(10 * time.Second):
+				tb.Fatalf("delivery %s did not enter notify", want)
+			}
+		}
+		bus := New(store)
+		defer bus.Close()
+		if err := bus.Subscribe(context.Background(), NewSubscriber("rapid/inflight", "rapid", []string{topic}, notify).WithDurable().WithQueue(capacity)); err != nil {
+			tb.Fatalf("Subscribe() error = %v", err)
+		}
+
+		// Phase 1: e1 is in flight while the queue fills and overflows.
+		bus.Publish(topic, map[string]any{"tag": first1})
+		waitStarted(first1)
+		for seq := 2; seq <= total1; seq++ {
+			bus.Publish(topic, map[string]any{"tag": fmt.Sprintf("e%d", seq)})
+		}
+		delivered, pending, nextSeq, ok := rapidEBSubState(bus, "rapid/inflight")
+		if !ok || delivered != 0 || nextSeq != uint64(total1+1) || pending != capacity-1 {
+			tb.Fatalf("phase 1 in-flight state delivered=%d pending=%d nextSeq=%d ok=%v, want 0 %d %d true",
+				delivered, pending, nextSeq, ok, capacity-1, total1+1)
+		}
+		floor1 := uint64(0)
+		if drops1 > 0 {
+			floor1 = uint64(1 + drops1)
+		}
+		st, ok := store.state("rapid/inflight")
+		firstPersisted := uint64(0)
+		if len(st.pending) > 0 {
+			firstPersisted = st.pending[0].seq
+		}
+		if !ok || st.floor != floor1 || len(st.pending) != capacity || firstPersisted != 1 {
+			tb.Fatalf("phase 1 persisted state = floor %d pending %d first %d ok=%v, want floor %d pending %d first 1 true",
+				st.floor, len(st.pending), firstPersisted, ok, floor1, capacity)
+		}
+		close(gate1)
+		rapidEBWait(tb, "phase 1 deliveries", func() bool {
+			delivered, pending, nextSeq, ok := rapidEBSubState(bus, "rapid/inflight")
+			return ok && delivered == uint64(total1) && pending == 0 && nextSeq == uint64(total1+1)
+		})
+		wantEvents1 := capacity
+		if drops1 > 0 {
+			wantEvents1++
+		}
+		rapidEBWait(tb, "phase 1 recorded deliveries", func() bool { return rec.count() == wantEvents1 })
+
+		// Phase 2: after the earlier ack, the next event is in flight while the queue fills and overflows again.
+		bus.Publish(topic, map[string]any{"tag": first2})
+		waitStarted(first2)
+		for seq := phase2First + 1; seq <= total2; seq++ {
+			bus.Publish(topic, map[string]any{"tag": fmt.Sprintf("e%d", seq)})
+		}
+		delivered, pending, nextSeq, ok = rapidEBSubState(bus, "rapid/inflight")
+		if !ok || delivered != uint64(total1) || nextSeq != uint64(total2+1) || pending != capacity-1 {
+			tb.Fatalf("phase 2 in-flight state delivered=%d pending=%d nextSeq=%d ok=%v, want %d %d %d true",
+				delivered, pending, nextSeq, ok, total1, capacity-1, total2+1)
+		}
+		floor2 := floor1
+		if drops2 > 0 {
+			floor2 = uint64(phase2First + drops2)
+		}
+		st, ok = store.state("rapid/inflight")
+		firstPersisted = uint64(0)
+		if len(st.pending) > 0 {
+			firstPersisted = st.pending[0].seq
+		}
+		if !ok || st.floor != floor2 || len(st.pending) != capacity || firstPersisted != uint64(phase2First) {
+			tb.Fatalf("phase 2 persisted state = floor %d pending %d first %d ok=%v, want floor %d pending %d first %d true",
+				st.floor, len(st.pending), firstPersisted, ok, floor2, capacity, phase2First)
+		}
+		close(gate2)
+		rapidEBWait(tb, "phase 2 deliveries", func() bool {
+			delivered, pending, nextSeq, ok := rapidEBSubState(bus, "rapid/inflight")
+			return ok && delivered == uint64(total2) && pending == 0 && nextSeq == uint64(total2+1)
+		})
+		wantEvents := wantEvents1 + capacity
+		if drops2 > 0 {
+			wantEvents++
+		}
+		rapidEBWait(tb, "phase 2 recorded deliveries", func() bool { return rec.count() == wantEvents })
+
+		type gapRange struct{ from, to int }
+		var wantGaps []gapRange
+		if drops1 > 0 {
+			wantGaps = append(wantGaps, gapRange{2, 1 + drops1})
+		}
+		if drops2 > 0 {
+			wantGaps = append(wantGaps, gapRange{phase2First + 1, phase2First + drops2})
+		}
+		var wantTags []uint64
+		wantTags = append(wantTags, 1)
+		for seq := uint64(total1 - capacity + 2); seq <= uint64(total1); seq++ {
+			wantTags = append(wantTags, seq)
+		}
+		wantTags = append(wantTags, uint64(phase2First))
+		for seq := uint64(total2 - capacity + 2); seq <= uint64(total2); seq++ {
+			wantTags = append(wantTags, seq)
+		}
+
+		got := rec.snapshot()
+		if len(got) != wantEvents {
+			tb.Fatalf("recorded events = %d, want %d", len(got), wantEvents)
+		}
+		var gotGaps []gapRange
+		var gotTags []uint64
+		covered := map[uint64]int{}
+		for _, ev := range got {
+			if ev.event == "event.gap" {
+				from, _ := ev.params["from"].(int)
+				to, _ := ev.params["to"].(int)
+				if (from <= 1 && 1 <= to) || (from <= phase2First && phase2First <= to) {
+					tb.Fatalf("gap %d..%d falsely covers an in-flight delivered sequence", from, to)
+				}
+				gotGaps = append(gotGaps, gapRange{from, to})
+				for seq := uint64(from); seq <= uint64(to); seq++ {
+					covered[seq]++
+				}
+				continue
+			}
+			tag, _ := ev.params["tag"].(string)
+			var seq uint64
+			if _, err := fmt.Sscanf(tag, "e%d", &seq); err != nil {
+				tb.Fatalf("unexpected delivery tag %q", tag)
+			}
+			gotTags = append(gotTags, seq)
+			covered[seq]++
+		}
+		if len(gotGaps) != len(wantGaps) {
+			tb.Fatalf("gaps = %+v, want %+v", gotGaps, wantGaps)
+		}
+		for i := range wantGaps {
+			if gotGaps[i] != wantGaps[i] {
+				tb.Fatalf("gap %d = %+v, want %+v", i, gotGaps[i], wantGaps[i])
+			}
+		}
+		if len(gotTags) != len(wantTags) {
+			tb.Fatalf("delivered tags = %v, want %v", gotTags, wantTags)
+		}
+		for i := range wantTags {
+			if gotTags[i] != wantTags[i] {
+				tb.Fatalf("delivered tag %d = %d, want %d", i, gotTags[i], wantTags[i])
+			}
+		}
+		for seq := uint64(1); seq <= uint64(total2); seq++ {
+			if covered[seq] != 1 {
+				tb.Fatalf("sequence %d covered %d times, want exactly once", seq, covered[seq])
+			}
+		}
+	}
+
+	// Deterministic witnesses guarantee every branch is exercised before
+	// rapid.Check runs, so the hit guards cannot flake on generator output.
+	for _, w := range []struct{ capacity, drops1, drops2 int }{
+		{1, 0, 0}, // capacity one, zero-drop phases
+		{1, 1, 1}, // capacity one, drop phases
+		{2, 0, 0}, // capacity above one, zero-drop phases
+		{2, 2, 0}, // capacity above one, first phase drops
+		{4, 0, 3}, // capacity above one, second phase drops
+	} {
+		recordCase(w.capacity, w.drops1, w.drops2)
+		check(t, w.capacity, w.drops1, w.drops2)
+	}
+	rapid.Check(t, func(rt *rapid.T) {
+		capacity := rapid.IntRange(1, 4).Draw(rt, "capacity")
+		drops1 := rapid.IntRange(0, 3).Draw(rt, "drops1")
+		drops2 := rapid.IntRange(0, 3).Draw(rt, "drops2")
+		recordCase(capacity, drops1, drops2)
+		check(rt, capacity, drops1, drops2)
+	})
+	if zeroPhaseHits == 0 || dropPhaseHits == 0 || capOneHits == 0 || capMoreHits == 0 {
+		t.Fatalf("generated cases missed a branch: zeroDropPhases=%d dropPhases=%d capacityOne=%d capacityMore=%d",
+			zeroPhaseHits, dropPhaseHits, capOneHits, capMoreHits)
+	}
 }
 
 // TestRapidEventBusSeededGapReplay checks the retained-offset gap contract: a stored delivered
