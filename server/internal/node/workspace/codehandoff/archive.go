@@ -109,7 +109,7 @@ func walkArchive(ctx context.Context, path string, limit int64, blob func(i int,
 				return nil, badPackage(errors.New("the list is too long"))
 			}
 			raw, err := io.ReadAll(tr)
-			if err == nil && bytes.Count(raw, []byte("{")) > 4*wire.CodeHandoffMaxFiles+16 { // before it becomes far more memory
+			if err == nil && (bytes.Count(raw, []byte("{")) > 4*wire.CodeHandoffMaxFiles+16 || bytes.Count(raw, []byte(",")) > 16*wire.CodeHandoffMaxFiles+64) { // before it becomes far more memory
 				err = badPackage(errors.New("the list has too many entries"))
 			}
 			return raw, err

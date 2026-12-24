@@ -190,12 +190,19 @@ func (s *Service) closeCopy(ctx context.Context, h *handoff) error {
 	if err != nil && refused(err) != wire.CodeHandoffUnknown { // unknown: nothing had arrived there
 		return err
 	}
+	var running error
 	if state.Running > 0 {
-		return fmt.Errorf("%s: %d sessions in the copy have not stopped yet", s.computer(h.target()).Name, state.Running)
+		running = fmt.Errorf("%s: %d sessions in the copy have not stopped yet", s.computer(h.target()).Name, state.Running)
 	}
-	if h.Unreturned = state.Unreturned; h.Unreturned != 0 {
+	if h.Unreturned = state.Unreturned; h.Unreturned != 0 { // someone can decide about them whether or not all has stopped
+		if h.Failed = false; h.Reason == "" && h.Returned == nil {
+			h.Reason = devicewire.CodeHandoffRevoked
+		}
 		h.set(devicewire.CodeHandoffClosed)
-		return nil
+		return running
+	}
+	if running != nil {
+		return running
 	}
 	h.Proof = wire.CodeHandoffPurgeUnchanged
 	h.set(devicewire.CodeHandoffDeleting)

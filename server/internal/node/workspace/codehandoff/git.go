@@ -123,7 +123,7 @@ func (r *repo) hooksFolder(ctx context.Context) string {
 
 // remoteForms are the addresses a repository's remote may have here: https, http, ssh, "host:path" and a folder. A remote
 // helper ("ext::…") or an option would run a command.
-var remoteForms = lazyre.New(`^(?:https?|ssh|file)://[^\s]+$|^/[^\s]*$|^(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9][A-Za-z0-9_.-]*:[^:\s][^\s]*$`)
+var remoteForms = lazyre.New(`^(?:https?|ssh|file)://[!-~]+$|^/[!-~]*$|^(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9][A-Za-z0-9_.-]*:[!-9;-~][!-~]*$`)
 
 // canRead proves that this computer may read the repository now: the remote answers with the sign-in the account has.
 // Git runs outside the repository, so nothing its own configuration names (an ssh command, a credential helper) runs
@@ -143,7 +143,7 @@ func (r *repo) canRead(ctx context.Context) (remote string, err error) {
 		name = "origin"
 	}
 	address, err := gitLine(ctx, r.root, "config", "--get", "remote."+name+".url")
-	if err != nil || !remoteForms.MatchString(address) {
+	if _, bad := url.Parse(address); err != nil || !remoteForms.MatchString(address) || strings.ContainsAny(address, "`<>()") || strings.Contains(address, "://") && bad != nil {
 		return "", refuse(wire.CodeHandoffNoAccess, "the remote %q has an address Persona does not use", name)
 	}
 	ctx, cancel := context.WithTimeout(ctx, remoteStep)

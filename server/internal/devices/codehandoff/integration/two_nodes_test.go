@@ -551,7 +551,7 @@ func TestRefusedBeforeAnythingLeaves(t *testing.T) {
 	if _, err := f.d.CodeHandoffs().Send(t.Context(), f.request()); code(err) != wire.CodeHandoffNoAccess {
 		t.Errorf("without a sign-in: %v", err)
 	}
-	if all, _ := f.d.CodeHandoffs().List(t.Context()); slices.ContainsFunc(all, func(v devicewire.CodeHandoffView) bool { return v.Source.Online && v.Path != "" }) {
+	if all, _ := f.d.CodeHandoffs().List(t.Context()); slices.ContainsFunc(all, func(v devicewire.CodeHandoffView) bool { return v.Remote == f.remote && v.Path != "" }) {
 		t.Errorf("something was sent: %+v", all)
 	}
 	if exists(filepath.Join(f.worker.home, ".persona/code-handoffs/work")) {

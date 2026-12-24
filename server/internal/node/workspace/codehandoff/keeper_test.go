@@ -1146,3 +1146,57 @@ func TestAStopBetweenFolderAndRecord(t *testing.T) {
 		t.Errorf("the next try: %v", err)
 	}
 }
+
+func TestAReadOnlyTaskStaysReadOnlyInAnEditCopy(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	got, done, err := r.admit("session.start", map[string]any{"cwd": tree, "permission_mode": "default", "enforce_readonly": true})
+	if err != nil || got["enforce_readonly"] != true {
+		t.Fatalf("goes on as %v, %v", got, err)
+	}
+	done("s1", false)
+	r.workDeps.live["s2"] = tree // cleared: the Agent goes on as s2
+	r.refusedStart("the old id beside the new", "session.start", map[string]any{"resume_session_id": "s1"})
+	r.workDeps.runtime = true
+	r.refusedStart("another program", "session.start", map[string]any{"cwd": tree, "resume_session_id": "s1"})
+}
+
+func TestClosingLeavesSharedFilesAlone(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no such permission there")
+	}
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	store := filepath.Join(t.TempDir(), "shared.txt")
+	if err := errors.Join(os.WriteFile(store, []byte("shared\n"), 0o644), os.Link(store, filepath.Join(tree, "app/linked.txt"))); err != nil {
+		t.Fatal(err)
+	}
+	must[*wire.CodeHandoffPackage](t)(r.collect())
+	if st := must[os.FileInfo](t)(os.Stat(store)); st.Mode().Perm() != 0o644 {
+		t.Errorf("a file outside the copy became %v", st.Mode())
+	}
+}
+
+func TestACommitWithBothSpellings(t *testing.T) {
+	files := sample()
+	files["app/Data/a.txt"], files["app/data/b.txt"] = "a", "b"
+	r := newRig(t, files)
+	if runGit(t, r.repo, "ls-files", "app/Data") == "" {
+		t.Skip("the file system has one of them")
+	}
+	tree, _ := r.send("app")
+	write(t, tree, map[string]string{"app/Data/a.txt": "A", "app/data/b.txt": "B", "app/data/new.txt": "n"})
+	if applied := must[*wire.CodeHandoffApplied](t)(r.apply(must[*wire.CodeHandoffPackage](t)(r.collect()))); applied.Changed != 3 {
+		t.Errorf("applied %+v", applied)
+	}
+}
+
+func TestAnAddressThatDoesNotParseIsNotShown(t *testing.T) {
+	r := newRig(t, sample())
+	runGit(t, r.repo, "config", "remote.origin.url", "https://me:hunter2%zz@code.example.com/x")
+	_, err := r.source.Pack(t.Context(), r.packRequest("app"))
+	wantCode(t, err, wire.CodeHandoffNoAccess)
+	if strings.Contains(err.Error(), "hunter2") {
+		t.Error("the refusal shows the sign-in")
+	}
+}

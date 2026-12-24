@@ -85,6 +85,7 @@ type call struct {
 	Launcher        string `json:"launcher"`
 	PermissionMode  string `json:"permission_mode"`
 	PlanThen        string `json:"plan_then"`
+	EnforceReadonly bool   `json:"enforce_readonly"`
 }
 
 // gives are the methods that give a session work or open something in a folder.
@@ -215,8 +216,12 @@ func (k *Keeper) holds(r *record, session string) bool {
 	if slices.Contains(r.Sessions, session) {
 		return true
 	}
-	_, in := k.inWork(k.deps.SessionFolder(session), r.Grant.ID)
-	return in
+	for _, folder := range []string{k.deps.SessionFolder(session), k.deps.Live()[session]} {
+		if _, in := k.inWork(folder, r.Grant.ID); in {
+			return true
+		}
+	}
+	return false
 }
 
 func (k *Keeper) admitStart(ctx context.Context, found *record, c call, inside bool, params json.RawMessage) (json.RawMessage, func(string, bool), error) {
@@ -240,10 +245,17 @@ func (k *Keeper) admitStart(ctx context.Context, found *record, c call, inside b
 	if err := modesFit(r, c.PermissionMode, c.PlanThen); err != nil {
 		return params, pass, err
 	}
-	if r.Grant.Access != wire.CodeHandoffEdit && !k.deps.Terminal(ctx, c.Host, c.Launcher) {
-		return params, pass, refuse(wire.CodeHandoffDenied, "a read-only handoff opens only with an Agent this computer can hold to reading: choose a terminal launcher")
+	if !k.deps.Terminal(ctx, c.Host, c.Launcher) {
+		return params, pass, refuse(wire.CodeHandoffDenied, "a handed-off copy opens only with an Agent this computer can hold to the grant and stop: choose a terminal launcher")
 	}
 	again := c.ResumeSessionID != "" && k.holds(r, c.ResumeSessionID)
+	if again && !r.Grant.Delegate {
+		for id, folder := range k.deps.Live() { // it was cleared and goes on under another id
+			if _, in := k.inWork(folder, found.Grant.ID); in && id != c.ResumeSessionID {
+				return params, pass, onlyOne()
+			}
+		}
+	}
 	if again && !inside { // it goes on where it was, and nowhere else
 		c.Cwd = filepath.Join(k.dir(sideWork, id), r.Tree)
 	} else if real, err := filepath.EvalSymlinks(k.deps.Expand(c.Cwd)); err == nil {
@@ -271,7 +283,7 @@ func holdTo(a wire.CodeHandoffAccess, c call, params json.RawMessage) (json.RawM
 	if err := json.Unmarshal(params, &fields); err != nil {
 		return params, err
 	}
-	set := map[string]any{"permission_mode": cmp.Or(c.PermissionMode, wire.CodeHandoffModes(a)[0]), "enforce_readonly": a != wire.CodeHandoffEdit,
+	set := map[string]any{"permission_mode": cmp.Or(c.PermissionMode, wire.CodeHandoffModes(a)[0]), "enforce_readonly": c.EnforceReadonly || a != wire.CodeHandoffEdit,
 		"cwd": c.Cwd, "plan_then": c.PlanThen, "resume_session_id": c.ResumeSessionID, "session_id": c.SessionID, "host": c.Host, "launcher": c.Launcher}
 	for name := range fields {
 		for known := range set {

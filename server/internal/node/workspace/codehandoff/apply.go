@@ -104,9 +104,10 @@ func checkReturn(ret *wire.CodeHandoffReturn, r *record, m *wire.CodeHandoffMani
 		after[p] = true
 	}
 	// Every file and folder by the name some system takes it for: a second spelling is the same file there.
-	folded := map[string]string{}
+	folded, there := map[string]string{}, map[string]bool{}
 	for p := range after {
 		for ; p != "."; p = path.Dir(p) {
+			there[p] = true
 			folded[foldPath(p)] = p
 		}
 	}
@@ -147,7 +148,7 @@ func checkReturn(ret *wire.CodeHandoffReturn, r *record, m *wire.CodeHandoffMani
 			return refuse(wire.CodeHandoffTooLarge, "the changes are over the %d MB limit", r.Grant.MaxBytes>>20)
 		}
 		for p := f.Path; p != "."; p = path.Dir(p) {
-			if other, ok := folded[foldPath(p)]; ok && other != p {
+			if other, ok := folded[foldPath(p)]; ok && other != p && !there[p] { // the commit itself may hold both
 				return badPath(f.Path, "it is another spelling of "+strconv.Quote(other))
 			}
 			folded[foldPath(p)] = p

@@ -42,7 +42,7 @@ const (
 	outgoingName = "out.pkg"
 
 	tombstoneAge = 30 * 24 * time.Hour
-	startingFor  = 2 * time.Minute // how long a start that may have made a session holds the place of the one a grant allows
+	startingFor  = 6 * time.Minute // how long a start that may have made a session holds the place of the one a grant allows
 )
 
 // Deps is what the package asks of the node.

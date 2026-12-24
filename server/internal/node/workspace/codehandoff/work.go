@@ -39,7 +39,11 @@ func (k *Keeper) Open(ctx context.Context, req wire.CodeHandoffOpenRequest) (*wi
 		if err != nil {
 			return nil, err
 		}
-		return &wire.CodeHandoffOpened{Path: filepath.Join(k.dir(sideWork, id), treeName), Files: len(m.Files)}, nil
+		path := filepath.Join(k.dir(sideWork, id), treeName)
+		if real, err := filepath.EvalSymlinks(path); err == nil {
+			path = real
+		}
+		return &wire.CodeHandoffOpened{Path: path, Files: len(m.Files)}, nil
 	case r.Phase != wire.CodeHandoffReceiving:
 		return nil, closedRefusal(r)
 	case !k.now().Before(r.Grant.ExpiresAt):
@@ -81,6 +85,9 @@ func (k *Keeper) Open(ctx context.Context, req wire.CodeHandoffOpenRequest) (*wi
 		return nil, err
 	}
 	os.Remove(incoming)
+	if real, err := filepath.EvalSymlinks(tree); err == nil {
+		tree = real // the name its sessions get, too
+	}
 	return &wire.CodeHandoffOpened{Path: tree, Files: len(m.Files)}, nil
 }
 
@@ -240,7 +247,7 @@ func openSame(root *os.Root, p string, st fs.FileInfo) (*os.File, error) {
 	}
 	if now, err := file.Stat(); err != nil || !os.SameFile(now, st) {
 		file.Close()
-		return nil, fmt.Errorf("%s changed while it was read; try again", p)
+		return nil, fmt.Errorf("%q changed while it was read; try again", p)
 	}
 	return file, nil
 }
@@ -315,7 +322,7 @@ func (k *Keeper) Collect(ctx context.Context, req wire.CodeHandoffCollectRequest
 	}
 	// The Agent that returns it still runs, and its folder is this one under any name: now nothing in it can be written.
 	if err := writable(filepath.Join(dir, r.Tree), false); err != nil {
-		return nil, errors.Join(err, k.thaw(r, dir))
+		return nil, errors.Join(refuse(wire.CodeHandoffUnsupported, "the copy could not be closed for the return: %q", err.Error()), k.thaw(r, dir))
 	}
 	pkg, err := k.collect(ctx, r, dir, m, req.DropIgnored)
 	if err == nil {
@@ -324,7 +331,7 @@ func (k *Keeper) Collect(ctx context.Context, req wire.CodeHandoffCollectRequest
 	}
 	if err != nil {
 		if refusalCode(err) == "" && ctx.Err() == nil { // the copy is open again, so the caller has to know it is not under way
-			err = refuse(wire.CodeHandoffUnsupported, "the copy cannot be read: %v. Mend it and return again", err)
+			err = refuse(wire.CodeHandoffUnsupported, "the copy cannot be read: %q. Mend it and return again", err.Error())
 		}
 		return nil, errors.Join(err, k.thaw(r, dir))
 	}
@@ -450,7 +457,7 @@ func (k *Keeper) collect(ctx context.Context, r *record, dir string, m *wire.Cod
 			return nil, err
 		}
 		if hashBytes(data) != c.File.SHA256 {
-			err = fmt.Errorf("%s changed while it was read; try again", c.File.Path)
+			err = fmt.Errorf("%q changed while it was read; try again", c.File.Path)
 			return nil, err
 		}
 		if err = out.blob(data); err != nil {

@@ -257,10 +257,14 @@ func writable(dir string, on bool) error {
 		if on {
 			mode |= 0o200
 		}
-		if mode == st.Mode().Perm() {
+		// A file with another name outside the copy (a package manager's store) shares its permissions with it.
+		if mode == st.Mode().Perm() || !d.IsDir() && !aloneOnDisk(st) {
 			return nil
 		}
-		return os.Chmod(p, mode)
+		if err := os.Chmod(p, mode); !errors.Is(err, fs.ErrPermission) { // another account's, as a container leaves them
+			return err
+		}
+		return nil
 	})
 }
 
@@ -306,7 +310,7 @@ func openFolders(dir string) error {
 
 // shutFolders takes every access to the folders under dir away, bottom up.
 func shutFolders(dir string) error {
-	if err := eachFolder(dir, shutFolders); err != nil {
+	if err := eachFolder(dir, shutFolders); err != nil && !errors.Is(err, fs.ErrPermission) {
 		return err
 	}
 	return os.Chmod(dir, 0)
