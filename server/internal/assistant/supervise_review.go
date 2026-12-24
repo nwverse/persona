@@ -1053,11 +1053,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			if verdict == reviewCancelled && closing != nil {
 				closing.expected.CheckTx = s.chainCancelHandoffTxCheck(closing.expected.CheckTx, t)
 			}
-			if verdict == reviewAccepted && v.ResumedAt != nil && (stillStopped == nil || !stillStopped()) {
-				// Re-read under the write boundary's completionMu so a turn start
-				// that landed after the pre-check is observed before committing (#33827 P1).
-				resumedErr = s.staleAcceptRefusalAtWork(t.ID, verdict, t.DoneAt == nil, curOpen, v.ResumedAt)
-				if resumedErr != nil {
+			if verdict == reviewAccepted {
+				if resumedErr = s.acceptWriteRefusal(t, curOpen, v.ResumedAt, stillStopped); resumedErr != nil {
 					return false
 				}
 			}

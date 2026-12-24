@@ -40,23 +40,8 @@ func (n *Node) claudeTakeoverRow(s *proto.Session) {
 	if !s.CanFork || s.Assistant || s.Agent != "claude" || n.freshFork(s.SessionID) {
 		return
 	}
-	state := proto.ClaudeTakeover{CanResume: true}
-	switch s.SourceKind {
-	case proto.SourceClaudeTerminal:
-		state.Running = true
-		if !canStopClaudeWriter {
-			state.CanResume, state.Reason = false, proto.ClaudeTakeoverUnavailable
-		}
-	case proto.SourceClaudeDesktop:
-		state.Running = s.Status != proto.StatusOffline && s.Status != proto.StatusInterrupted
-		state.CanResume, state.Reason = false, proto.ClaudeTakeoverDesktop
-	case proto.SourceClaudeBg:
-		state.Running, state.CanResume, state.Reason = true, false, proto.ClaudeTakeoverUnavailable
-	case "":
-		if s.Status != proto.StatusOffline && s.Status != proto.StatusInterrupted {
-			return
-		}
-	default:
+	state, ok := claude.TakeoverRowState(s.SourceKind, s.Status, canStopClaudeWriter)
+	if !ok {
 		return
 	}
 	if _, err := n.takeoverHost(context.Background()); err != nil {

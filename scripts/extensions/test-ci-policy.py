@@ -57,14 +57,32 @@ class PublishPolicyTests(unittest.TestCase):
         # A main push is already reviewed and must not require a manual boolean.
         self.assertNotIn('GITHUB_EVENT_NAME" = "push"', gate)
 
-    def test_gate_requires_current_main_tip_to_block_stale_reruns(self):
+    def test_gate_requires_current_main_tip_or_unchanged_extension_paths(self):
         gate = job(self.text, "gate")
         self.assertIn("GH_TOKEN: ${{ github.token }}", gate)
         self.assertIn("gh api repos/nwverse/persona/git/ref/heads/main --jq .object.sha", gate)
         self.assertIn("grep -Eq '^[0-9a-f]{40}$'", gate)
-        self.assertIn('[ "$GITHUB_SHA" != "$main_sha" ]', gate)
-        tip_check = gate.split("Require the checked-out commit to be the current main tip", 1)[1]
-        self.assertIn("exit 1", tip_check)
+        # Fast path skips git checkout/diff when GITHUB_SHA already equals refs/heads/main.
+        self.assertIn('id: main-tip', gate)
+        self.assertIn('if [ "$GITHUB_SHA" = "$main_sha" ]; then', gate)
+        self.assertIn('echo "exact_match=true" >> "$GITHUB_OUTPUT"', gate)
+        self.assertIn('echo "exact_match=false" >> "$GITHUB_OUTPUT"', gate)
+        self.assertEqual(gate.count("if: steps.main-tip.outputs.exact_match != 'true'"), 2)
+        self.assertIn("uses: actions/checkout@v4", gate)
+        self.assertIn("fetch-depth: 0", gate)
+        self.assertIn("filter: blob:none", gate)
+        self.assertIn("persist-credentials: false", gate)
+        # Slow path fetches main_sha bloblessly, proves main ancestry, and fails closed on any extension path diff.
+        freshness = gate.split("Verify extension publish paths match the current main tip", 1)[1]
+        self.assertIn("MAIN_SHA: ${{ steps.main-tip.outputs.main_sha }}", freshness)
+        self.assertIn('git fetch --no-tags --filter=blob:none origin "$MAIN_SHA"', freshness)
+        self.assertIn('git merge-base --is-ancestor "$GITHUB_SHA" "$MAIN_SHA"', freshness)
+        self.assertIn('git diff --name-only "$GITHUB_SHA" "$MAIN_SHA" --', freshness)
+        for path in ("extensions", "pluginkit", "catalog/l10n.json", "scripts/extensions",
+                     ".github/workflows/extensions-publish.yml"):
+            self.assertIn(path, freshness)
+        self.assertIn('if [ -n "$changed" ]; then', freshness)
+        self.assertGreaterEqual(freshness.count("exit 1"), 2)
 
     def test_packages_job_runs_for_push_or_manual_packages_phase(self):
         packages = job(self.text, "packages")

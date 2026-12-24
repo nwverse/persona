@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/outboundcompose"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/visiblewrite"
 )
@@ -39,59 +40,12 @@ func WireComposeMode(mode outboundcompose.Mode) proto.OutboundComposeMode {
 	}
 }
 
-var docPrepareToolSchema = json.RawMessage(`{
-  "type": "object",
-  "additionalProperties": false,
-  "properties": {
-    "title": {"type": "string", "description": "Document title."},
-    "raw_body": {"type": "string", "description": "Draft Markdown body for Phase 1 prepare, or the expected written document for Phase 2 readback."},
-    "purpose": {"type": "string", "enum": ["inform", "ask", "review", "signoff", "handoff", "proposal_review"], "description": "Communication purpose."},
-    "operation": {"type": "string", "enum": ["create", "update", "new", "full_draft", "partial_edit", "block_replace", "meeting_notes", "table", "raw_dump"], "description": "Document write operation (create or update)."},
-    "audience_register": {"type": "string", "enum": ["engineer", "executive"], "description": "Target reader register."},
-    "doc_key": {"type": "string", "description": "Optional document URL or identifier."},
-    "chat_title": {"type": "string", "description": "Optional related discussion title."},
-    "ask": {"type": "string", "description": "Optional concrete decision or action requested from readers."},
-    "base_revision": {"type": "string", "description": "Optional expected remote revision token for optimistic-lock conflict detection."},
-    "current_revision": {"type": "string", "description": "Optional current remote revision token to compare against base_revision."},
-    "verbatim": {"type": "boolean", "description": "Set true to preserve raw_body verbatim without rewriting while still issuing a valid action_id."},
-    "user_edited": {"type": "boolean", "description": "Set true when the body was already manually edited by the user."},
-    "intent": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "purpose": {"type": "string", "enum": ["inform", "ask", "review", "signoff", "handoff"]},
-        "requested_action": {"type": "string"},
-        "disclosable_facts": {"type": "array", "items": {"type": "string"}},
-        "refs": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "id": {"type": "string"},
-              "title": {"type": "string"},
-              "url": {"type": "string"},
-              "missing_url_reason": {"type": "string"}
-            }
-          }
-        },
-        "decision_evidence": {"type": "string"},
-        "audience_hint": {"type": "string"}
-      }
-    },
-    "action_id": {"type": "string", "description": "Phase 2 readback only: existing action_id returned by Phase 1."},
-    "written_content": {"type": "string", "description": "Phase 2 readback only: remote document content read back after writing."},
-    "readback_format": {"type": "string", "enum": ["markdown", "xml"], "description": "Phase 2 readback content format (default markdown)."}
-  }
-}`)
-
 func docPrepareToolDefinition() proto.Tool {
+	tool := prompts.Tool(DocPrepareToolName)
 	return proto.Tool{
-		Name: DocPrepareToolName,
-		Description: "Prepare or verify an external document before writing via a document CLI or API (pure read/prepare tool with zero external write side effects). " +
-			"Phase 1 (prepare): pass title, raw_body (or structured intent), purpose, operation (create|update), and optional audience_register, doc_key, base_revision, current_revision, or verbatim; returns an action_id (obe_<32hex>) and final_doc to write with PERSONA_OUTBOUND_ACTION_ID=<action_id> in the command environment (reuse the same action_id across sequential block writes for the same document). " +
-			"Phase 2 (optional readback verify): pass action_id with written_content, raw_body (final_doc), and readback_format (markdown|xml) for zero-LLM block-level verification.",
-		InputSchema: docPrepareToolSchema,
+		Name:        tool.Name,
+		Description: tool.Description,
+		InputSchema: tool.InputSchema,
 	}
 }
 
@@ -146,12 +100,16 @@ func (c *Component) CallDocPrepareTool(ctx context.Context, machine, session str
 		return proto.TextResult("outbound_doc_prepare accepts exactly one JSON object", true)
 	}
 	in.Operation = normalizeMCPDocOperation(in.Operation)
-	req, ok := buildDocBriefRequestFromWire(in, true, WithDocBriefMachineSession(machine, session))
+	req, ok := buildDocBriefRequestFromWire(in, WithDocBriefMachineSession(machine, session))
 	if !ok {
-		return proto.TextResult("invalid outbound_doc_prepare request: provide raw_body or structured intent (or action_id + written_content for Phase 2 readback)", true)
+		return proto.TextResult("invalid outbound_doc_prepare request: provide non-empty raw_body or structured intent (Phase 2 readback requires action_id, written_content, and non-empty raw_body)", true)
 	}
 	if c.docPrepareIsPrivate(ctx, machine, session, in, req) {
 		req.privacyScope = visiblewrite.PrivacyOwnerPrivate
+	}
+	if strings.TrimSpace(in.WrittenContent) != "" && strings.TrimSpace(in.RawBody) == "" &&
+		(c.docBriefMode(ctx) != outboundcompose.ModeEnforce || req.privacyScope == visiblewrite.PrivacyOwnerPrivate) {
+		return proto.TextResult("invalid outbound_doc_prepare request: readback verification requires non-empty raw_body on non-synthesizing paths", true)
 	}
 	res := c.PrepareControlledDoc(ctx, req)
 	if res.InvalidActionID() {
@@ -167,7 +125,8 @@ func (c *Component) CallDocPrepareTool(ctx context.Context, machine, session str
 	}
 	finalDoc := res.FinalDoc()
 	actionID := res.ActionID()
-	isPhase2 := in.WrittenContent != "" && in.Intent == nil && in.ActionID != ""
+	_, hasReqIntent := req.Intent()
+	isPhase2 := in.WrittenContent != "" && !hasReqIntent && in.ActionID != ""
 	status := classifyDocPrepareStatus(mode, in, res, isPhase2)
 	note := "Write final_doc to the target document with PERSONA_OUTBOUND_ACTION_ID=" + actionID +
 		" in the command environment (reuse this same action_id across sequential block writes for the same document). " +
@@ -240,7 +199,7 @@ func classifyDocPrepareStatus(mode outboundcompose.Mode, in assistantwire.Outbou
 				return "readback_error"
 			}
 		}
-		return "readback_verified"
+		return "readback_error"
 	}
 	if mode == outboundcompose.ModeShadow {
 		return "shadow"

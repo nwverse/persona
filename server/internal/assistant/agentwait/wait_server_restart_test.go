@@ -82,3 +82,54 @@ func TestWaitIgnoresNeutralServerRestartAndRefusesInterruptedSubagent(t *testing
 		t.Fatalf("interrupted Turn-1 sub-agent must not report completed: %+v", resBlocked)
 	}
 }
+
+func TestWaitKeepsRestartNoticeOnPartialOrFallbackPage(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 11, 0, 0, 0, time.UTC)
+	tReply := t0.Add(5 * time.Minute)
+	tRestart := tReply.Add(time.Minute)
+	const fullRestart = "All your subagents and background tasks have been stopped due to server restart."
+	restartItem := proto.Item{
+		ID: "r1", Seq: 3, Role: "system", Kind: proto.KindNotice, Text: fullRestart, TS: tRestart,
+		Task: &proto.TaskNote{Kind: "task", Status: "", Title: fullRestart, Detail: "[Notice] " + fullRestart},
+	}
+
+	for _, tc := range []struct {
+		name     string
+		partial  bool
+		fallback bool
+	}{
+		{"first_page_partial", true, false},
+		{"first_page_fallback", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := platformtest.NewBase(t)
+			base.SetWebBase("https://persona.example/")
+			base.SetSessions("box", proto.Session{
+				MachineID: "box", SessionID: "agy-1", Agent: "agy",
+				Status: proto.StatusDone, State: proto.StateIdle, UpdatedAt: tRestart,
+			})
+			base.HandleCalls(func(_ context.Context, _, method string, _ any) (any, error) {
+				if method != assistantwire.DeviceSessionItems {
+					return map[string]any{}, nil
+				}
+				return map[string]any{
+					"items": []proto.Item{
+						{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Run.", ClientMsgID: "msg-1", TS: t0},
+						{ID: "a1", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "Done.", TS: tReply},
+						{ID: "d1", Seq: 2, Role: "system", Kind: "turn_duration", TS: tReply, TurnDuration: &proto.TurnDuration{Source: "agy_turn_end"}},
+						restartItem,
+					},
+					"has_more": false,
+					"history":  "h1",
+					"partial":  tc.partial,
+					"fallback": tc.fallback,
+				}, nil
+			})
+			_, res := Wait(t.Context(), base, "receipt", "msg-1", 50*time.Millisecond, time.Millisecond,
+				func(context.Context) (string, string, error) { return "box", "agy-1", nil }, noSummary(t))
+			if res != nil && res.State == "completed" {
+				t.Fatalf("%s: partial/fallback first page must keep restart notice and not report completed: %+v", tc.name, res)
+			}
+		})
+	}
+}

@@ -5,10 +5,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
-	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 )
 
 // The session list is rebuilt every second (pollAgents) and reads every running claude's sessions/<pid>.json each
@@ -20,8 +20,8 @@ import (
 // file in place (status busy → idle, the same size), and two writes inside one tick of the file system's clock
 // would otherwise leave the first one cached (git's "racily clean" rule).
 const (
-	claudeFileRacy     = 2 * time.Second
-	claudeFileMaxBytes = 64 << 10
+	claudeFileRacy     = claude.FileRacyWindow
+	claudeFileMaxBytes = claude.FileMaxBytes
 )
 
 // claudeFiles is the parsed sessions/<pid>.json by path, and each sessions directory's *.json names. The zero value is
@@ -76,7 +76,7 @@ func (c *claudeFiles) parse(path string, st os.FileInfo) (claudeProc, bool) {
 	if time.Since(st.ModTime()) > claudeFileRacy {
 		info, _ = f.Stat()
 	}
-	cacheable := info != nil && sameFileRead(info, st)
+	cacheable := claude.SessionFileCacheable(st, info)
 	c.mu.Lock()
 	if cacheable {
 		if c.files == nil {
@@ -124,14 +124,8 @@ func (c *claudeFiles) jsonNamesSettled(dir string) ([]string, bool) {
 	if err != nil {
 		return nil, false
 	}
-	names := make([]string, 0, len(all))
-	for _, name := range all {
-		if strings.HasSuffix(name, ".json") {
-			names = append(names, name)
-		}
-	}
-	slices.Sort(names)
-	settled := time.Since(st.ModTime()) > claudeFileRacy
+	names := claude.JSONNames(all)
+	settled := claude.ListingSettled(st.ModTime(), time.Now())
 	c.mu.Lock()
 	if c.lists == nil {
 		c.lists = map[string]claudeList{}
@@ -149,10 +143,7 @@ func (c *claudeFiles) jsonNamesSettled(dir string) ([]string, bool) {
 // has their pid), so the map holds only files that exist and may be live. Files in other directories (another
 // caller's scope) are left alone.
 func (c *claudeFiles) keep(dirs []string, listed map[string]bool) {
-	clean := make(map[string]bool, len(dirs))
-	for _, d := range dirs {
-		clean[filepath.Clean(d)] = true
-	}
+	clean := claude.CleanPathSet(dirs)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for path := range c.files {
