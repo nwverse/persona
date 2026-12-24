@@ -8390,7 +8390,12 @@ final class AppModel {
                     assistantConfig = updated
                 }
             }
-            toast = Toast(archived ? String(localized: "Archived") : String(localized: "Unarchived"), style: .success)
+            toast = archived
+                ? Toast(String(localized: "Archived"), style: .success,
+                        action: Toast.Action(title: String(localized: "Undo")) { [weak self] in
+                            Task { await self?.archiveConversation(k, false) }
+                        })
+                : Toast(String(localized: "Unarchived"), style: .success)
         } catch {
             guard !isDeletedConversation(k) else { return }
             if (error as? APIError)?.code == "conversation_deleted" {

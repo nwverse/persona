@@ -65,7 +65,7 @@ struct UXInvariantsTests {
         #expect(choices.activePreview(for: "plan-1|1") == nil, "the retry key does not show the previous review")
     }
 
-    @Test func permissionPreviewWithMissingRevisionReproPinsAcceptedUntilFix() throws {
+    @Test func permissionPreviewWithMissingRevisionFailsClosed() throws {
         let row = TaskPermissionPreview(
             requested: "bypassPermissions", source: "launcher", reason: "unverified", ownerConfirmable: true,
             revision: "", machine: "m1", workspace: "/work", launcher: "cc-wrapper", agent: "claude"
@@ -73,24 +73,31 @@ struct UXInvariantsTests {
         let review = PlanPermissionReview(permissions: [row], readyCount: 0, blockedCount: 1)
         let choices = PlanChoices()
         choices.ownerConfirmed[0] = row.revision
+        #expect(row.confirmableRevision == nil)
+        #expect(choices.confirmedRows(review).isEmpty,
+                "a missing revision is never counted as confirmed")
+
+        let blank = TaskPermissionPreview(
+            requested: "bypassPermissions", source: "launcher", reason: "unverified", ownerConfirmable: true,
+            revision: " \t\n ", machine: "m1", workspace: "/work", launcher: "cc-wrapper", agent: "claude"
+        )
+        let blankReview = PlanPermissionReview(permissions: [blank], readyCount: 0, blockedCount: 1)
+        let blankChoices = PlanChoices()
+        blankChoices.ownerConfirmed[0] = blank.revision
+        #expect(blank.confirmableRevision == nil)
+        #expect(blankChoices.confirmedRows(blankReview).isEmpty,
+                "a whitespace-only revision is never counted as confirmed")
 
         let decoded = try decode(PlanPermissionReview.self, """
         {"permissions":[{"requested":"auto","source":"agent","reason":"unverified","owner_confirmable":true}],
          "ready_count":0,"blocked_count":1}
         """)
         #expect(decoded.permissions.count == 1 && decoded.permissions[0].revision.isEmpty)
-
-        // Repro pin for a confirmed Apple production defect (U1): TaskViews.swift:164-170 compares the
-        // preview revision with the stored confirmation without requiring a non-empty revision, and
-        // TaskViews.swift:441-448 stores the empty revision decoded by PlanPermissionsWire.swift:96.
-        // A row with a missing revision is therefore currently granted. Flip both expectations to isEmpty
-        // together with the production fix in a separate PR; this pin fails closed as soon as it changes.
-        #expect(choices.confirmedRows(review) == [0],
-                "repro pin: a missing revision is currently counted as confirmed")
+        #expect(decoded.permissions[0].confirmableRevision == nil)
         let decodedChoices = PlanChoices()
         decodedChoices.ownerConfirmed[0] = ""
-        #expect(decodedChoices.confirmedRows(decoded) == [0],
-                "repro pin: a row whose revision is omitted on the wire is currently counted as confirmed")
+        #expect(decodedChoices.confirmedRows(decoded).isEmpty,
+                "a row whose revision is omitted on the wire is never counted as confirmed")
     }
 
     // MARK: - U2: Native approval cards and terminal screen cards are mutually exclusive
@@ -177,7 +184,7 @@ struct UXInvariantsTests {
                 "internal supervision markers never leak into owner-visible text")
     }
 
-    @Test func crossLocaleInterruptedEnglishNoticeReproPinsHandledUntilFix() {
+    @Test func crossLocaleInterruptedNoticesMapToStopped() {
         // The hub's transcript notice in server/internal/i18n/locales/*/hub-transcript_text.json: en, zh-Hans, ja.
         // The CJK forms are written as Unicode scalars so this source stays ASCII-only.
         let zhHans = "\u{5DF2}\u{4E2D}\u{65AD}"
@@ -205,14 +212,8 @@ struct UXInvariantsTests {
 
         #expect(foldedStatus(notice: zhHans) == .stopped)
         #expect(foldedStatus(notice: ja) == .stopped)
-
-        // Repro pin for a confirmed Apple production defect (U3): TurnUsage.swift:526-527 recognizes only
-        // notices containing the CJK interrupt word, while the hub sends "Interrupted" in
-        // server/internal/i18n/locales/en/hub-transcript_text.json:2. ChatLines.swift:363-368 therefore computes
-        // stopped == false and presents the folded round as Handled. Flip this expectation to .stopped together
-        // with the production fix in a separate PR; this pin fails closed as soon as it changes.
-        #expect(foldedStatus(notice: "Interrupted") == .handled,
-                "repro pin: the English Interrupted notice is currently reported as Handled")
+        #expect(foldedStatus(notice: "Interrupted") == .stopped,
+                "the English Interrupted notice is reported as Stopped, never Handled")
     }
 
     // MARK: - U4: History scroll, send and undo
@@ -255,7 +256,7 @@ struct UXInvariantsTests {
         #expect(store.arriving.map(\.id) == [second.id, first.id], "a second echo settles the remaining bubble once")
     }
 
-    @Test func reversibleArchiveReproPinsMissingUndoUntilFix() async throws {
+    @Test func reversibleArchiveOffersUndoThatUnarchives() async throws {
         let (model, folder) = temporaryModel("u4-archive")
         defer { delete(folder) }
         let hub = FakeHub()
@@ -273,14 +274,25 @@ struct UXInvariantsTests {
         await model.archiveConversation(session.key, true)
         #expect(hub.sent("POST", archivePath).count == 1)
         #expect(model.session(session.key)?.archived == true)
-        #expect(model.toast != nil)
+        let toast = try #require(model.toast)
+        #expect(toast.action?.title == String(localized: "Undo"), "archiving a conversation offers Undo")
+        try #require(toast.action).run()
 
-        // Repro pin for a confirmed Apple production defect (U4): AppModel.swift:8390 shows a plain success
-        // toast with no Toast.Action, while the web sidebar/header archive action offers Undo that calls
-        // unarchive. Flip this expectation to require a non-nil Undo action and its unarchive request together
-        // with the production fix in a separate PR; this pin fails closed as soon as it changes.
-        #expect(model.toast?.action == nil,
-                "repro pin: archiving a conversation currently offers no Undo action")
+        var waited = 0
+        while hub.sent("POST", unarchivePath).isEmpty && waited < 300 {
+            try await Task.sleep(for: .milliseconds(10))
+            waited += 1
+        }
+        #expect(model.session(session.key)?.archived == false, "Undo restores the conversation")
+        #expect(hub.sent("POST", unarchivePath).count == 1, "Undo asks the hub to unarchive the conversation")
+
+        var settled = 0
+        while model.toast?.message != String(localized: "Unarchived") && settled < 100 {
+            try await Task.sleep(for: .milliseconds(10))
+            settled += 1
+        }
+        #expect(model.toast?.message == String(localized: "Unarchived"))
+        #expect(model.toast?.action == nil, "unarchiving is not itself reversible")
     }
 
     // MARK: - U5: Streaming Markdown and cards
@@ -414,28 +426,43 @@ struct UXInvariantsTests {
         #expect(computations == 4)
     }
 
-    @Test func streamingMarkdownPassFitsMainThreadFrameBudget() {
-        // docs/apple/performance.md "Budgets": one main-thread work item during scrolling or typing is at most 16 ms
-        // (one frame at 60 Hz), and any single main-thread block stays under 100 ms. PerfTestCase enforces the
-        // frame probe's zero main_thread_blocks budget in the UI lane; this unit check holds the same thresholds for
-        // the pure streaming chunk and tilde pass that a row redraws on the main actor.
+    @Test func streamingMarkdownPassWorkIsBoundedInDebug() {
+        // docs/apple/performance.md P12 and "Budgets": the 16 ms frame and 100 ms hang budgets are measured in an
+        // optimized Release build through PerfTestCase/XCTHitchMetric, never asserted from an unoptimized Debug unit
+        // test. This test keeps the deterministic work bounds of one streaming pass (chunk count, output size, text
+        // preservation, determinism) plus a coarse Debug sanity ceiling (2 s, as ExtensionCodeHostingTests uses), so
+        // it stays meaningful and flake-free on loaded hosts.
         let paragraph = "The change touched ~14~16 ms latency and 3~5 files.\n\n| key | value |\n| --- | --- |\n| a | 1 |\n"
-        let reply = String(repeating: paragraph + "\n", count: 120)
+        let paragraphs = 120
+        let reply = String(repeating: paragraph + "\n", count: paragraphs)
+        let tokens = reply.filter { !$0.isWhitespace }
+        var first: (done: [String], tail: String)?
         var samples: [Duration] = []
         for _ in 0..<9 {
             let started = ContinuousClock.now
             let (done, tail) = StreamChunks.split(reply)
-            #expect(done.count > 0, "the reply splits into finished chunks")
             let escaped = done.map(SingleTildeEscape.apply) + [SingleTildeEscape.apply(tail)]
-            #expect(escaped.count == done.count + 1)
             samples.append(ContinuousClock.now - started)
+
+            #expect(done.count > 0, "the reply splits into finished chunks")
+            #expect(done.count <= paragraphs * 2 + 1, "the chunk count stays linear in the number of paragraphs")
+            #expect(escaped.count == done.count + 1)
+            #expect(done.reduce(0) { $0 + $1.count } + tail.count <= reply.count,
+                    "one pass emits at most the input size")
+            #expect((done + [tail]).joined().filter { !$0.isWhitespace } == tokens,
+                    "every non-whitespace character of the reply survives the split")
+            #expect(escaped.contains { $0.contains("\\~14\\~16") },
+                    "numeric tilde ranges are escaped in every pass")
+            if let first {
+                #expect(done == first.done && tail == first.tail, "the pass is deterministic")
+            } else {
+                first = (done, tail)
+            }
         }
         let sorted = samples.sorted()
         let median = sorted[sorted.count / 2]
         let worst = sorted[sorted.count - 1]
-        #expect(median < .milliseconds(16),
-                "one main-thread streaming pass fits a 60 Hz frame (median \(median))")
-        #expect(worst < .milliseconds(100),
-                "no single main-thread work block reaches the 100 ms hang threshold (max \(worst))")
+        #expect(worst < .seconds(2),
+                "Debug sanity only: one pass stays far under 2 s (median \(median), max \(worst)); strict 16 ms / 100 ms budgets belong to Release PerfTestCase/XCTHitchMetric runs")
     }
 }
