@@ -17,6 +17,8 @@
   "edit": "目標を編集",
   "save": "目標を更新",
   "clear": "目標をクリア",
+  "clear_confirm": "クリアを確定",
+  "clear_confirm_hint": "現在の目標をクリアしますか？Agent はこの完了条件をチェックしなくなります。",
   "pause": "目標を一時停止",
   "resume": "目標を再開",
   "input_label": "目標の条件",

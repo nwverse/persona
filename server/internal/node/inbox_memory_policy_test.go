@@ -649,3 +649,24 @@ func TestInboxBuiltinAgyDeniesSharedMemoryWithoutApprovalCard(t *testing.T) {
 		t.Errorf("ordinary built-in agy context lost shared memory instructions:\n%s", ordCtx)
 	}
 }
+
+func TestCompactionPrimaryWriterDisablesLocalMemory(t *testing.T) {
+	n := newOneMemoryNode(t)
+	n.setPolicy(proto.AssistantLark{PrimaryMemoryWriter: true}, time.Now())
+	base := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(base, []byte(`{"autoMemoryDirectory":"inherited"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path, err := n.assistantCompactionSettings("owner", n.cwd, base, assistantCompaction{originKnown: true, profile: n.privateProfile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := readLauncherSettings(path, n.cwd, n.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, _ := settings["env"].(map[string]any)
+	if _, ok := settings["autoMemoryDirectory"]; ok || env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] != "1" {
+		t.Fatal("primary writer must suppress inherited local auto-memory")
+	}
+}

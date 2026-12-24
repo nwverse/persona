@@ -37,6 +37,12 @@ func (c *Component) finishFailure(result taskAttemptResult) (proto.Session, erro
 }
 
 func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool, transientAttempt int, dispatch *scheduledDispatchTracker) taskAttemptResult {
+	if t.owned() {
+		return c.runOwnedSlotOnce(t, due, now, manual, retried, dispatch)
+	}
+	if t.scriptMode() {
+		return c.runScriptTaskOnce(t, due, now, manual, retried, dispatch)
+	}
 	if !t.agentMode() {
 		return taskAttemptResult{task: t, err: errUnsupportedTaskMode, handled: true}
 	}

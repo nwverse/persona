@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolschema"
+	"github.com/nwverse/persona/server/internal/visiblewrite"
 )
 
 type docToolTestHost struct {
@@ -89,6 +90,31 @@ func TestOutboundDocPrepareDomainNeutralAndModeOffHidden(t *testing.T) {
 		}
 		if problems := toolschema.Problems(tools[0].InputSchema); len(problems) > 0 {
 			t.Fatalf("mode %s schema rejected by Gemini validator: %v", mode, problems)
+		}
+		var schema struct {
+			Properties struct {
+				AudienceRegister struct {
+					Enum []string `json:"enum"`
+				} `json:"audience_register"`
+			} `json:"properties"`
+		}
+		if err := json.Unmarshal(tools[0].InputSchema, &schema); err != nil {
+			t.Fatalf("mode %s decode InputSchema: %v", mode, err)
+		}
+		allRegs := visiblewrite.AllAudienceRegisters()
+		wantRegs := make([]string, len(allRegs))
+		for i, r := range allRegs {
+			wantRegs[i] = r.String()
+		}
+		if len(schema.Properties.AudienceRegister.Enum) != len(wantRegs) {
+			t.Fatalf("mode %s audience_register.enum = %v, want exact 1-to-1 match with AllAudienceRegisters %v",
+				mode, schema.Properties.AudienceRegister.Enum, wantRegs)
+		}
+		for i, want := range wantRegs {
+			if schema.Properties.AudienceRegister.Enum[i] != want {
+				t.Fatalf("mode %s audience_register.enum = %v, want %v",
+					mode, schema.Properties.AudienceRegister.Enum, wantRegs)
+			}
 		}
 		joined := strings.ToLower(tools[0].Name + "\n" + tools[0].Description + "\n" + string(tools[0].InputSchema))
 		for _, forbidden := range []string{"feishu", "lark", "outbound-style", "proposal-brief"} {
