@@ -246,7 +246,7 @@ export class ReviewViewerController {
   /** Posts a comment, unless the same one was sent before with no answer and has arrived since: then that one is it.
    *  Null when looking for it found the link asking for its passcode again: nothing is sent then. */
   private async postComment(sectionKey: string, parentId: string | null, body: string, quote: SelectedQuote | null, displayName?: string): Promise<ReviewCommentItem | null> {
-    const passage = (text: string | undefined, start: number | undefined) => (text ? `${start ?? ""}:${text}` : "");
+    const passage = (text: string | null | undefined, start: number | null | undefined) => (text ? `${start ?? ""}:${text}` : "");
     const quoted = passage(quote?.text, quote?.start);
     const key = JSON.stringify([sectionKey, parentId, body, quoted]);
     const lost = this.unconfirmed.find((u) => u.key === key);
