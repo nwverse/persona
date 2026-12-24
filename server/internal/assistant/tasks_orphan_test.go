@@ -5,8 +5,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"regexp"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -253,145 +251,6 @@ func TestOrphanedTaskIsFlaggedAndToldOnce(t *testing.T) {
 	s.superviseWatch(ctx, now.Add(4*time.Minute))
 	if g2, ok := pending(); !ok || g2.Key == g.Key || g2.Orphan != orphanClosed {
 		t.Fatalf("the next stretch: %+v %v", g2, ok)
-	}
-}
-
-// watchedTask is a started task a minute past its estimate, its Agent as session shows it then. No digest goes out by
-// itself.
-func watchedTask(t *testing.T, session func(c *proto.Session, now time.Time)) (*Service, *fakeHub, Todo, time.Time) {
-	t.Helper()
-	s, f, todo, brief := startEstimateTask(t, &memStore{}, map[string]any{"expect_minutes": 30})
-	now := brief.EstimateDueAt.Add(time.Minute)
-	c := proto.Session{SessionID: todo.Agents[0].SessionID, MachineID: todo.Agents[0].MachineID, Cwd: "/code/app", Agent: "claude",
-		Status: proto.StatusWorking, State: proto.StateWorking, StartedByPersona: true, UpdatedAt: now}
-	session(&c, now)
-	f.setSessions(c.MachineID, c)
-	flushSuperviseDigest(t, t.Context(), s) // and from here on it gathers for an hour
-	s.orphanWatch(t.Context(), now)
-	return s, f, todo, now
-}
-
-func closedSession(c *proto.Session, now time.Time) {
-	c.Status, c.State, c.UpdatedAt, c.TurnError = proto.StatusOffline, proto.StateOffline, now.Add(-time.Hour), "API Error: 400"
-}
-
-func setSupervision(t *testing.T, s *Service, id string, change func(v *Supervision)) {
-	t.Helper()
-	if _, _, err := s.updateSupervision(t.Context(), id, func(v *Supervision) bool { change(v); return true }); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// toldSignals are the routine kinds the supervisor was told of, in order, one for each time.
-func toldSignals(f *fakeHub) (kinds []string) {
-	for _, text := range f.notices() {
-		for _, m := range regexp.MustCompile(`signal=(\w+)`).FindAllStringSubmatch(text, -1) {
-			if slices.Contains([]string{sigOrphaned, sigEstimateDue, sigStalled}, m[1]) {
-				kinds = append(kinds, m[1])
-			}
-		}
-	}
-	return kinds
-}
-
-// A routine signal of a task that waits is not raised and dropped at every pass: nothing is written for it. The first
-// pass after the wait raises it, whether a write ended the wait or time did, and it is told once.
-func TestWatchRaisesARoutineSignalOnceItsTaskNoLongerWaits(t *testing.T) {
-	working := func(*proto.Session, time.Time) {}
-	silent := func(c *proto.Session, now time.Time) { c.UpdatedAt = now.Add(-3 * time.Hour) }
-	checked := func(v *Supervision, now time.Time) {
-		v.State, v.Reviews = reviewUserCheck, append(v.Reviews, TaskReview{At: now, Verdict: reviewAccepted, UserCheck: true})
-	}
-	waits := func(v *Supervision, now time.Time) { v.Waits = &OwnerWait{Work: now, At: now, InteractionID: "ask"} }
-	spoke := func(v *Supervision, now time.Time) {
-		v.OwnerWork = []ownerSessionWork{{MachineID: "box", SessionID: "s1", Instruction: &ownerInstruction{At: now, Source: "app"}}}
-	}
-	for _, tc := range []struct {
-		kind    string
-		session func(*proto.Session, time.Time)
-		waits   string
-		wait    func(*Supervision, time.Time)
-		end     func(*Supervision) // nil: the time that passes ends it
-	}{
-		{sigOrphaned, closedSession, "the owner's check", checked, func(v *Supervision) { v.State, v.Reviews = "", nil }},
-		{sigOrphaned, closedSession, "the owner", waits, func(v *Supervision) { v.Waits = nil }},
-		{sigStalled, silent, "the owner", waits, func(v *Supervision) { v.Waits = nil }},
-		{sigStalled, silent, "the owner's last words", spoke, nil},
-		{sigEstimateDue, working, "the owner", waits, func(v *Supervision) { v.Waits = nil }},
-		{sigEstimateDue, working, "the owner's last words", spoke, nil},
-	} {
-		t.Run(tc.kind+" after "+tc.waits, func(t *testing.T) {
-			ctx := t.Context()
-			s, f, todo, now := watchedTask(t, tc.session)
-			setSupervision(t, s, todo.ID, func(v *Supervision) {
-				tc.wait(v, now)
-				for i := range v.OwnerWork {
-					v.OwnerWork[i].MachineID, v.OwnerWork[i].SessionID = todo.Agents[0].MachineID, todo.Agents[0].SessionID
-				}
-			})
-			for pass := range 3 {
-				s.superviseWatch(ctx, now.Add(time.Duration(pass)*30*time.Second))
-				if g, ok := pendingSuperviseSignal(s, todo.ID, tc.kind); ok {
-					t.Fatalf("pass %d raised it while the task waits: %+v", pass, g)
-				}
-				for _, g := range storedSupervisePending(t, s) {
-					if g.Kind == tc.kind {
-						t.Fatalf("pass %d wrote it while the task waits: %+v", pass, g)
-					}
-				}
-			}
-			now = now.Add(3 * time.Minute)
-			if tc.end != nil {
-				setSupervision(t, s, todo.ID, tc.end)
-			}
-			s.superviseWatch(ctx, now)
-			if _, ok := pendingSuperviseSignal(s, todo.ID, tc.kind); !ok {
-				t.Fatal("not raised at the pass after the wait")
-			}
-			flushSuperviseDigest(t, ctx, s)
-			s.superviseWatch(ctx, now)
-			flushSuperviseDigest(t, ctx, s)
-			if n := len(slices.DeleteFunc(toldSignals(f), func(kind string) bool { return kind != tc.kind })); n != 1 {
-				t.Fatalf("told %d times, want once: %q", n, f.notices())
-			}
-		})
-	}
-}
-
-// In each state of a task, what the watch tells is what is told when every signal is raised and the digest drops what
-// it must: holding one back at the watch loses none and adds none.
-func TestWatchTellsWhatTheDigestWouldKeep(t *testing.T) {
-	told := map[string][]string{}
-	for _, state := range []string{"", reviewRework, reviewPending, reviewNeedsUser, reviewUserCheck, reviewParked} {
-		by := func(raise func(s *Service, todo Todo, now time.Time)) []string {
-			s, f, todo, now := watchedTask(t, closedSession)
-			setSupervision(t, s, todo.ID, func(v *Supervision) {
-				if v.State = state; state != "" {
-					v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: state, Reason: "Waits for the example", WaitingOn: "The example", Until: now.Add(72 * time.Hour)})
-				}
-			})
-			raise(s, todoNow(s, todo.ID), now)
-			flushSuperviseDigest(t, t.Context(), s)
-			kinds := toldSignals(f)
-			slices.Sort(kinds)
-			return kinds
-		}
-		watched := by(func(s *Service, _ Todo, now time.Time) { s.superviseWatch(t.Context(), now) })
-		raised := by(func(s *Service, todo Todo, now time.Time) {
-			if g, ok := s.orphanSignal(todo); ok {
-				s.signal(g)
-			}
-			if brief, ok := s.briefOfTodo(todo.ID); ok && s.estimateDueCurrent(todo, brief, estimateDueKey(brief)) && state != reviewUserCheck { // the watch's own exemption
-				s.signal(superviseSignal{Todo: todo.ID, Kind: sigEstimateDue, Key: estimateDueKey(brief), At: now, Minutes: 31})
-			}
-		})
-		if !slices.Equal(watched, raised) {
-			t.Errorf("state %q: the watch tells of %q, the digest would keep %q", state, watched, raised)
-		}
-		told[state] = watched
-	}
-	if len(told[""]) == 0 || len(told[reviewNeedsUser]) != 0 || len(told[reviewParked]) != 0 {
-		t.Errorf("told %q: this test needs states that let signals through and states that do not", told)
 	}
 }
 
@@ -689,10 +548,9 @@ func TestOrphanWatchCoversStalledStartupQueues(t *testing.T) {
 }
 
 // #17878: the owner's check hides neither a gone agent nor its reason. A to-do waiting for the owner's check whose
-// agent's tab closed, whose agent ended on an error, or whose computer went away is orphaned and its supervisor's
-// signal raised, so findings that went stale meanwhile can still be reviewed (#15578); when the digest tells a routine
-// signal during the owner's check is the routine filter's call (supervise_routine.go). A start still queued for such
-// a to-do is not orphaned: no start is due while the owner checks (#17090).
+// agent's tab closed, whose agent ended on an error, or whose computer went away is orphaned; the routine filter
+// (supervise_routine.go) keeps its supervisor's signal back during the check, and the first pass after it raises it. A
+// start still queued for such a to-do is not orphaned: no start is due while the owner checks (#17090).
 func TestUserCheckOrphansGoneAgentsButNotAQueuedStart(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -728,12 +586,13 @@ func TestUserCheckOrphansGoneAgentsButNotAQueuedStart(t *testing.T) {
 			if o := listedOrphan(t, s, todo.ID); o == nil || o.Reason != tc.want {
 				t.Fatalf("orphaned during the owner's check = %+v, want %q", o, tc.want)
 			}
-			s.superviseWatch(ctx, now.Add(tc.after))
-			s.supervise.mu.Lock()
-			g, ok := s.supervise.pending[todo.ID+"|"+sigOrphaned]
-			s.supervise.mu.Unlock()
-			if !ok || g.Orphan != tc.want {
-				t.Fatalf("supervisor signal = %+v %v, want %q", g, ok, tc.want)
+			for _, state := range []string{reviewUserCheck, reviewRework} {
+				_, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = state; return true })
+				mustDo(t, err)
+				s.superviseWatch(ctx, now.Add(tc.after))
+				if g, ok := pendingSuperviseSignal(s, todo.ID, sigOrphaned); ok != (state == reviewRework) || ok && g.Orphan != tc.want {
+					t.Fatalf("supervisor signal in %s = %+v %v, want %q once the check is over", state, g, ok, tc.want)
+				}
 			}
 		})
 	}

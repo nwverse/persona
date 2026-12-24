@@ -214,10 +214,6 @@ func TestMechanicalSignalFailsOpen(t *testing.T) {
 	}
 }
 
-func (s *Service) mechanicalSignal(ctx context.Context, g superviseSignal, now time.Time) (bool, time.Time) {
-	return s.mechanicalCheckAt(ctx, &g, now, false, "first")
-}
-
 func mechanicalPR(f *fakeHub, url, state, checks string, checksOK, reviewsOK, threadsOK bool, threads []any) {
 	mechanicalPRSet(f, map[string]any{"url": url, "state": state, "head_oid": "head-1", "mergeable": "MERGEABLE", "checks_state": checks,
 		"checks_complete": checksOK, "reviews_complete": reviewsOK, "threads_complete": threadsOK, "threads": threads})
