@@ -119,6 +119,13 @@ type runsReader struct {
 	do    func(method, target, body, role string) *httptest.ResponseRecorder
 }
 
+// advance moves the clock of the synctest bubble on by d and lets what comes due finish. It takes no real time, and may
+// only be called inside a bubble (withRuns), never to wait for something real.
+func advance(d time.Duration) {
+	<-time.After(d)
+	synctest.Wait()
+}
+
 // withRuns has two waiting and three working tasks. run_1 works for todo_003 and run_3 for todo_004, which nobody
 // supervises, so they read as their Agents do; run_2 works for none.
 func withRuns(t *testing.T, test func(r *runsReader)) {
@@ -128,7 +135,7 @@ func withRuns(t *testing.T, test func(r *runsReader)) {
 	}
 	now := time.Now()
 	synctest.Test(t, func(t *testing.T) {
-		time.Sleep(time.Until(now)) // the database's own clock is the real one
+		advance(time.Until(now)) // the database's own clock is the real one
 		during := &buildHook{}
 		r := &runsReader{t: t, node: &runsNode{during: during, rows: map[string]proto.Session{}}}
 		r.svc = cardsManagerOn(t, 2, 3, r.node, func(store *repositorystore.Store) assistant.Store {
@@ -150,9 +157,9 @@ func withRuns(t *testing.T, test func(r *runsReader)) {
 			}
 			r.move(id, "works") // the first one after the link writes the Agent's title and the task's stage
 		}
-		time.Sleep(time.Minute) // what the writes set off is over
+		advance(time.Minute) // what the writes set off is over
 		test(r)
-		time.Sleep(time.Minute)
+		advance(time.Minute)
 	})
 }
 
@@ -233,25 +240,25 @@ func TestListBuiltWhileRunsChangeIsKept(t *testing.T) {
 		for _, id := range []string{"run_1", "run_2"} {
 			r.move(id, "works")
 			check(id+" went on", "1+0", "0+0")
-			time.Sleep(900 * time.Millisecond)
+			advance(900 * time.Millisecond)
 			check(id+" went on 900 ms ago", "0+0")
 			r.move(id, "works")
 			check(id+" went on once more", "1+0", "0+0")
-			time.Sleep(200 * time.Millisecond)
+			advance(200 * time.Millisecond)
 			check(id+"'s first step was looked at", "0+0")
-			time.Sleep(time.Minute)
+			advance(time.Minute)
 			check(id+" went on a minute ago", "0+0")
 		}
 		for _, moment := range buildMoments {
 			for _, kept := range []bool{true, false} { // whether there is a list from before, which is checked first
 				if !kept {
 					r.write("Title when " + moment)
-					time.Sleep(time.Minute)
+					advance(time.Minute)
 				}
 				r.move("run_1", "works")
 				r.meanwhile(moment, func() { r.move("run_2", "works") })
 				check(fmt.Sprintf("a run changed when %s, with a list from before %t", moment, kept), "1+1", "0+0")
-				time.Sleep(time.Minute)
+				advance(time.Minute)
 			}
 		}
 	})
@@ -283,7 +290,7 @@ func TestKeptTaskListIsTheOneBuiltAnew(t *testing.T) {
 			}
 			r.move("run_1", "works")
 			r.move("run_3", "works")
-			time.Sleep(time.Minute)
+			advance(time.Minute)
 			var untold atomic.Int32
 			clients := map[string]string{} // the lists read, by revision
 			for range rapid.IntRange(2, 9).Draw(rt, "steps") {
@@ -310,9 +317,8 @@ func TestKeptTaskListIsTheOneBuiltAnew(t *testing.T) {
 					untold.Add(1)
 					time.AfterFunc(time.Duration(rapid.IntRange(1, 2000).Draw(rt, "ms"))*time.Millisecond, func() { r.tell(); untold.Add(-1) })
 				case "wait":
-					time.Sleep(rapid.SampledFrom([]time.Duration{time.Millisecond, 500 * time.Millisecond, 999 * time.Millisecond, time.Second,
+					advance(rapid.SampledFrom([]time.Duration{time.Millisecond, 500 * time.Millisecond, 999 * time.Millisecond, time.Second,
 						1001 * time.Millisecond, 1100 * time.Millisecond, 3 * time.Second, time.Minute}).Draw(rt, "for"))
-					synctest.Wait()
 				case "write":
 					titles++
 					r.write(fmt.Sprintf("Title %d", titles))
@@ -341,16 +347,14 @@ func TestKeptTaskListIsTheOneBuiltAnew(t *testing.T) {
 					same("after the step", res.Body.String())
 				}
 			}
-			time.Sleep(3 * time.Second)
-			synctest.Wait()
+			advance(3 * time.Second)
 			same("at the end", r.read(phoneTasksRead, "full"))
 		})
 		for _, what := range runMoves { // and what time alone changes
 			r.move("run_1", what)
 			r.read(phoneTasksRead, "full")
 			for _, wait := range []time.Duration{time.Hour, 25 * time.Hour, 50 * time.Hour} {
-				time.Sleep(wait)
-				synctest.Wait()
+				advance(wait)
 				if got, want := r.read(phoneTasksRead, "full"), r.anew(); got != want {
 					t.Errorf("a run that %s, %v later: the list read is\n%s\nbuilt anew it is\n%s", what, wait, got, want)
 				}
