@@ -444,6 +444,26 @@ func (s *extensionStore) DeleteExtensionMarket(_ context.Context, id string) err
 	return nil
 }
 
+// A plugin's confirm_owner travels from its manifest to the connector's: the action is the owner's in every tier, and
+// an allow-everything rule is clamped to a card for it as for a confirm_always action (#39136).
+func TestExtensionConfirmOwnerReachesTheManifest(t *testing.T) {
+	item := extension.ConnectorItem{ID: "examplehome", Name: "Example Home", Capabilities: []string{"status", "actions"}, ConfirmOwner: []string{"examplehome_secure_*"}}
+	m := connectorManifest(item)
+	if !m.OwnerConfirms("examplehome_secure_call") || m.OwnerConfirms("examplehome_call") {
+		t.Fatalf("confirm_owner %v: secure_call=%v call=%v", m.ConfirmOwner, m.OwnerConfirms("examplehome_secure_call"), m.OwnerConfirms("examplehome_call"))
+	}
+	allow := []connector.Rule{{Connector: "*", Action: "*", Decision: connector.Allow}}
+	if got := connector.Decide(allow, m, "examplehome", "examplehome_secure_call", nil); got != connector.Confirm {
+		t.Fatalf("a confirm_owner action under an allow rule: %s", got)
+	}
+	if got := connector.Decide(allow, m, "examplehome", "examplehome_call", nil); got != connector.Allow {
+		t.Fatalf("an action not in confirm_owner: %s", got)
+	}
+	if back := serve.ItemOf(serve.Manifest{ID: "examplehome", ConfirmOwner: item.ConfirmOwner}); !slices.Equal(back.ConfirmOwner, item.ConfirmOwner) {
+		t.Fatalf("serve.ItemOf dropped confirm_owner: %v", back.ConfirmOwner)
+	}
+}
+
 // A plugin's confirm_always travels from its manifest to the gate: an allow-everything rule no longer lets the AI run
 // that action without the user, and the connectors that say nothing keep their allow.
 func TestExtensionConfirmAlwaysReachesTheGate(t *testing.T) {

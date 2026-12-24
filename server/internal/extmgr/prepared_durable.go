@@ -21,10 +21,13 @@ import (
 )
 
 type extConnectorDurableMeta struct {
-	ConnectorID         string `json:"connector_id"`
-	ConfirmEach         bool   `json:"confirm_each,omitempty"`
-	PrivacyReview       bool   `json:"privacy_review,omitempty"`
-	CanFollow           bool   `json:"can_follow,omitempty"`
+	ConnectorID   string `json:"connector_id"`
+	ConfirmEach   bool   `json:"confirm_each,omitempty"`
+	PrivacyReview bool   `json:"privacy_review,omitempty"`
+	CanFollow     bool   `json:"can_follow,omitempty"`
+	// OwnerConfirm: the connector's manifest kept the action for the owner in every tier when the card was made
+	// (connector.Manifest.ConfirmOwner); a replay takes the owner's own answer only.
+	OwnerConfirm        bool   `json:"owner_confirm,omitempty"`
 	ThroughSummary      string `json:"through_summary,omitempty"`
 	ExpectedMoveSummary string `json:"expected_move_summary,omitempty"`
 	CardSummary         string `json:"card_summary,omitempty"`
@@ -78,7 +81,7 @@ func buildConnectorDurable(
 	prep *connector.PreparedAction,
 	origin connectorCallOrigin,
 	class proto.DecisionClass,
-	confirmEach, privacyReview, canFollow bool,
+	confirmEach, privacyReview, canFollow, ownerConfirm bool,
 	cardSummary, moveSummary string,
 	ix proto.Interaction,
 	denied, unanswered string,
@@ -95,6 +98,7 @@ func buildConnectorDurable(
 		ConfirmEach:             confirmEach,
 		PrivacyReview:           privacyReview,
 		CanFollow:               canFollow,
+		OwnerConfirm:            ownerConfirm,
 		ThroughSummary:          prep.ThroughSummary(),
 		ExpectedMoveSummary:     moveSummary,
 		CardSummary:             cardSummary,
@@ -223,7 +227,9 @@ func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durabl
 		OutwardWrite:  d.DecisionClass() == proto.DecisionOutward,
 		Private:       d.Private() || meta.PrivacyReview || meta.ConfirmEach || inPrivacySpace,
 	}
-	if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !(!meta.PrivacyReview && !meta.ConfirmEach && !d.Private() && !inPrivacySpace && proto.AutonomousAllowed(ix, r, time.Now())) {
+	// The manifest as it is now counts too: an upgrade that starts keeping the action for the owner covers a card made before it.
+	ownerConfirm := meta.OwnerConfirm || h.connectorOwnerConfirms(meta.ConnectorID, d.ToolName())
+	if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !(!meta.PrivacyReview && !meta.ConfirmEach && !ownerConfirm && !d.Private() && !inPrivacySpace && proto.AutonomousAllowed(ix, r, time.Now())) {
 		return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
 	}
 	if (meta.PrivacyReview || d.Private()) && r.Remembered {

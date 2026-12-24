@@ -88,6 +88,23 @@ func TestConnectorConfirmAlways(t *testing.T) {
 	}
 }
 
+// confirm_owner is an optional list of action patterns on a connector, kept as written (#39136).
+func TestConnectorConfirmOwner(t *testing.T) {
+	m, err := Parse(with(t, func(m map[string]any) {
+		c := m["contributes"].(map[string]any)["connectors"].([]any)[0].(map[string]any)
+		c["confirm_owner"] = []any{"examplenotes_secure_call", "examplenotes_*_open"}
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Connectors()[0].ConfirmOwner; len(got) != 2 || got[0] != "examplenotes_secure_call" || got[1] != "examplenotes_*_open" {
+		t.Fatalf("%v", got)
+	}
+	if plain, err := Parse([]byte(exampleManifest)); err != nil || len(plain.Connectors()[0].ConfirmOwner) != 0 {
+		t.Fatalf("not declared: %v %v", plain.Connectors()[0].ConfirmOwner, err)
+	}
+}
+
 // write_policies are optional promises about exact write actions, kept as written; one for an action that sends or
 // touches credentials is refused (TestParseRefuses).
 func TestConnectorWritePolicies(t *testing.T) {
@@ -225,6 +242,12 @@ func TestParseRefuses(t *testing.T) {
 		"ledger without resource": func(m map[string]any) {
 			m["contributes"] = map[string]any{"connectors": []any{map[string]any{"id": "ex", "name": "x", "capabilities": []any{"actions"},
 				"write_policies": []any{map[string]any{"action": "ex_rule_upsert", "reversible": true, "ledger": "rulebook"}}}}}
+		},
+		"confirm_owner pattern": func(m map[string]any) {
+			m["contributes"] = map[string]any{"connectors": []any{map[string]any{"id": "ex", "name": "x", "capabilities": []any{"status"}, "confirm_owner": []any{"ex_[open"}}}}
+		},
+		"confirm_owner empty": func(m map[string]any) {
+			m["contributes"] = map[string]any{"connectors": []any{map[string]any{"id": "ex", "name": "x", "capabilities": []any{"status"}, "confirm_owner": []any{""}}}}
 		},
 		"confirm_always empty": func(m map[string]any) {
 			m["contributes"] = map[string]any{"connectors": []any{map[string]any{"id": "ex", "name": "x", "capabilities": []any{"status"}, "confirm_always": []any{""}}}}

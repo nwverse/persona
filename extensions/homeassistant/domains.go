@@ -20,7 +20,8 @@ var defaultWritable = []string{"light", "switch", "fan", "cover", "climate", "me
 	"scene", "script", "automation", "remote", "siren", "valve", "lawn_mower", "lock", "alarm_control_panel"}
 
 // secureDomains open doors or disarm alarms: the assistant reaches them only through homeassistant_secure_call,
-// which the phone always confirms (confirm_always), and the page asks before each tap.
+// which the owner always confirms on the phone, the autonomous tier included (confirm_always and confirm_owner in the
+// manifest), and the page asks before each tap.
 var secureDomains = []string{"lock", "alarm_control_panel"}
 
 // deviceDomains are what the page lists as devices (the rest, sensors and the like, through search and areas).

@@ -16,7 +16,7 @@ import (
 
 // The connector: its status, the assistant's read tools and the two write actions. Writes run only from
 // actions.do, which the hub calls after its gate (the phone's confirmation by default; homeassistant_secure_call
-// always, confirm_always in the manifest).
+// always and from the owner only, in every orchestration tier: confirm_always and confirm_owner in the manifest).
 
 const (
 	callAction   = id + "_call"

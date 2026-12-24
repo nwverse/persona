@@ -206,6 +206,9 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		ix.AutoAllowOptions = h.autoAllowOptions(ctx, by, name, prep.Input(), privacyReview)
 	}
 	confirmEach := connector.ConfirmsEach(ctx)
+	// The connector's manifest keeps this action for the owner in every tier (Manifest.ConfirmOwner): the autonomous
+	// gate leaves the card alone (approval.Operation.OwnerOnly) and Apply refuses an autonomous resolution.
+	ownerConfirm := h.connectorOwnerConfirms(prep.ConnectorID(), name)
 	moveSummary := ""
 	if moveCall != nil {
 		moveSummary = moveCall.summary
@@ -213,7 +216,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 	approvedPayloadHash := prep.ApprovedPayloadHash()
 	deniedText := "The user declined " + name + "."
 	unansweredText := prompts.RenderOutboundUnanswered(prompts.OutboundUnanswered{Outcome: proto.OutcomeUnanswered, Nothing: name + " did not run"})
-	durable := buildConnectorDurable(by, name, prep, origin, class, confirmEach, privacyReview, canFollow, summary, moveSummary, ix, deniedText, unansweredText)
+	durable := buildConnectorDurable(by, name, prep, origin, class, confirmEach, privacyReview, canFollow, ownerConfirm, summary, moveSummary, ix, deniedText, unansweredText)
 	var (
 		applyMu     sync.Mutex
 		applyResult *proto.ToolResult
@@ -223,6 +226,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		Denied:     deniedText,
 		Unanswered: unansweredText,
 		Durable:    durable,
+		OwnerOnly:  ownerConfirm,
 		Discard: func(_ context.Context, _ string) {
 			prep.Discard()
 		},
@@ -230,7 +234,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 			if err := applyCtx.Err(); err != nil {
 				return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, err)
 			}
-			if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !(!privacyReview && !confirmEach && !inSpace(ix.Cwd) && proto.AutonomousAllowed(ix, r, time.Now())) {
+			if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !(!privacyReview && !confirmEach && !ownerConfirm && !inSpace(ix.Cwd) && proto.AutonomousAllowed(ix, r, time.Now())) {
 				return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
 			}
 			if (privacyReview || files) && r.Remembered {
@@ -325,6 +329,17 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		text = op.Unanswered
 	}
 	return proto.ErrorResult(proto.ToolErrorUnanswered, text, 0)
+}
+
+// connectorOwnerConfirms reports whether the manifest of connector id keeps the action name for the owner in every
+// orchestration tier (connector.Manifest.ConfirmOwner). The hub reads only the declaration: no action or connector is
+// named here.
+func (h *Manager) connectorOwnerConfirms(id, name string) bool {
+	if h.connectors == nil {
+		return false
+	}
+	c := h.connectors.Get(id)
+	return c != nil && c.Manifest().OwnerConfirms(name)
 }
 
 func connectorPrivacyText(args json.RawMessage) string {
