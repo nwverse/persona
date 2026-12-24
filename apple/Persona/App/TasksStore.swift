@@ -407,9 +407,9 @@ final class TasksStore {
         return (earlierFeeds[conversation] ?? []) + current
     }
 
-    /// The tasks the conversation opened, newest first.
+    /// The tasks belonging to the conversation (by origin, current supervisor, or direction), newest first.
     func tasks(of conversation: String) -> [TodoItem] {
-        todos.values.filter { $0.origin == conversation }
+        todos.values.filter { AssistantEntries.belongsToConversation($0, conversation: conversation, everyTodo: false) }
             .sorted { ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast) }
     }
 
@@ -448,12 +448,12 @@ final class TasksStore {
     /// by the hub's view (#21809).
     func supersededInfo(for todo: TodoItem, now: Date = .now) -> TodoSupersededInfo? {
         let view = todoStore.views[todo.id]
-        let target: TodoSupersededTarget? = (todo.failedToStart(view: view) || view?.isSuperseded == true)
+        let target: TodoSupersededTarget? = (todo.failedToStart(view: view) || todo.isSuperseded(view: view))
             ? TodoTriageLogic.supersededFailedStartTargets(todoStore.todos, now: now, views: todoStore.views)[todo.id]
             : nil
         return TodoTriageLogic.supersededSummary(
             view: view,
-            superseded: target != nil,
+            superseded: todo.isSuperseded(view: view) || target != nil,
             target: target,
             titleOf: { self.todoStore.byID[$0]?.title }
         )
