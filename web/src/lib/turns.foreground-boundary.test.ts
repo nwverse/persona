@@ -73,6 +73,22 @@ describe("foreground boundary follows the server's current turn input group (#40
     expect(hasPendingTool(items)).toBe(true);
   });
 
+  it("accepts a named duration on a page that starts mid-turn without its opening input", () => {
+    // Server WithoutEarlierTurnEnds: with no real input group observed in the page, the end counts even though
+    // it names an id that is not present (a turn longer than one transcript page).
+    const items = [tool(1, "orphan-live"), duration(2, "u1#0")];
+    expect(last(items).foregroundBoundary?.id).toBe("d2#0");
+    expect(hasPendingTool(items)).toBe(false);
+  });
+
+  it("accepts a named duration after a queued block when the page never shows the opening input", () => {
+    const items = [tool(1, "orphan"), u(2, "steer", { queued: true }), tool(3, "live"), duration(4, "u1#0")];
+    const segs = segments(items);
+    expect(segs[0].foregroundBoundary?.id).toBe("d4#0");
+    expect(segs.at(-1)!.foregroundBoundary?.id).toBe("d4#0");
+    expect(hasPendingTool(items)).toBe(false);
+  });
+
   it("accepts a duration without user_item_id from older hubs as a positional close", () => {
     const items = [u(1, "first"), tool(2, "live"), duration(3)];
     expect(last(items).foregroundBoundary?.id).toBe("d3#0");

@@ -786,7 +786,8 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
   let cur: Segment | null = null;
   let lastUserEntry = "";
   const tools = new Map<string, Extract<Step, { kind: "tool" }>>();
-  let gids: string[] = [], gstart = 0;
+  let gids: string[] | undefined;
+  let gstart = 0;
 
   const open = (id: string): Segment => {
     const s: Segment = { id, steps: [], tools: 0, thoughts: 0, replies: 0, folds: [] };
@@ -801,7 +802,7 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
     if (viewFeedbackOnly(it)) continue;
     if (isUserMessage(it)) {
       if (!it.queued && entry !== lastUserEntry) { gids = [it.id]; gstart = out.length; }
-      else if (!gids.includes(it.id)) gids.push(it.id);
+      else if (gids && !gids.includes(it.id)) gids.push(it.id);
       const injected = injectedOf(it);
       const itemSource = sourceOf(it, injected);
       const isClientOwnerSend = it.kind === "image"
@@ -868,7 +869,7 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
       cur.foregroundBoundary = it;
     } else if ((it.kind as string) === "turn_duration") {
       const uid = (it as { turn_duration?: { user_item_id?: string } }).turn_duration?.user_item_id;
-      if (!uid || gids.includes(uid)) for (let i = gstart; i < out.length; i++) out[i].foregroundBoundary = it;
+      if (!uid || !gids || gids.includes(uid)) for (let i = gstart; i < out.length; i++) out[i].foregroundBoundary = it;
     }
     if (attachedNotice) continue; // chatLines counts this notice with its launching tool
     if (it.ts) cur.end = it.ts;
