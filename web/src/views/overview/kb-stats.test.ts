@@ -30,7 +30,7 @@ describe("knowledge overview count state", () => {
   });
 
   it("treats omitted state fields from an older hub as synchronously ready", () => {
-    const legacyZero = { entries: { total: 0 } };
+    const legacyZero: KBStats = { entries: { total: 0 } };
     expect(kbCountsPending(legacyZero)).toBe(false);
     expect(label(legacyZero)).toBe("0 entries");
   });

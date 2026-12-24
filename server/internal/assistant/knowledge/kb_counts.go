@@ -21,9 +21,9 @@ const (
 	kbStatsCountsRetry = 30 * time.Second
 	// kbStatsCountsBusyRetry is the shorter cooldown when another archive step holds the heavy-disk lock.
 	kbStatsCountsBusyRetry = time.Second
-	// kbStatsCountsMaxYield caps cumulative backpressure deferral per scan so continuous foreground activity cannot
-	// starve the overview's counts indefinitely.
-	kbStatsCountsMaxYield = 3 * time.Minute
+	// kbStatsCountsMaxYield caps cumulative backpressure deferral per scan. It is shorter than the disk walk's cap:
+	// the overview's count should become available soon even while the user keeps browsing the knowledge base.
+	kbStatsCountsMaxYield = 15 * time.Second
 )
 
 // kbCountsSnapshot holds the latest completed entry counts. mu is held only for O(1) reads and state transitions,

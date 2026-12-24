@@ -18,6 +18,8 @@ import (
 func TestKBMeetingsListFoldsJoinEntries(t *testing.T) {
 	s := kbServiceOn(t, newFakeHub(), newKBStore(), t.TempDir(), nil)
 	e := kbEng(t, s)
+	// The list calls below mark recent foreground reads; do not make the test wait for the background yield window.
+	s.kbCounts.maxYield = time.Millisecond
 	start := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
 	for _, it := range []*kb.Item{
 		{Kind: kb.KindMeeting, Source: "lark", ID: "join-1", Title: "Design review", At: start.Add(-10 * time.Second), Tagging: kb.Tagging{Tags: []string{"design"}}},
