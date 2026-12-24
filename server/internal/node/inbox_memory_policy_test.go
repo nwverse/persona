@@ -42,37 +42,27 @@ func TestInboxClaudeDisablesAutoMemoryAndOrdinaryKeepsIt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	inboxPath, err := n.assistantCompactionSettings("inbox-claude", n.cwd, baseSettings, assistantCompaction{profile: n.privateProfile})
-	if err != nil {
-		t.Fatal(err)
+	checkMemory := func(t *testing.T, id, base string, disabled bool) {
+		t.Helper()
+		path, err := n.assistantCompactionSettings(id, n.cwd, base, assistantCompaction{profile: n.privateProfile})
+		if err != nil {
+			t.Fatal(err)
+		}
+		settings, err := readLauncherSettings(path, n.cwd, n.home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir, present := settings["autoMemoryDirectory"]
+		if disabled && present || !disabled && dir != n.shared {
+			t.Errorf("%s autoMemoryDirectory = %v, disabled = %v", id, dir, disabled)
+		}
+		env, _ := settings["env"].(map[string]any)
+		if (env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1") != disabled {
+			t.Errorf("%s expected auto-memory disabled = %v", id, disabled)
+		}
 	}
-	inboxSettings, err := readLauncherSettings(inboxPath, n.cwd, n.home)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, hasAutoMem := inboxSettings["autoMemoryDirectory"]; hasAutoMem {
-		t.Errorf("OriginInbox Claude settings kept autoMemoryDirectory: %v", inboxSettings["autoMemoryDirectory"])
-	}
-	inboxEnv, _ := inboxSettings["env"].(map[string]any)
-	if inboxEnv["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] != "1" {
-		t.Errorf("OriginInbox Claude settings env CLAUDE_CODE_DISABLE_AUTO_MEMORY = %v, want \"1\"", inboxEnv["CLAUDE_CODE_DISABLE_AUTO_MEMORY"])
-	}
-
-	ordinaryPath, err := n.assistantCompactionSettings("ordinary-claude", n.cwd, "", assistantCompaction{profile: n.privateProfile})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ordinarySettings, err := readLauncherSettings(ordinaryPath, n.cwd, n.home)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := ordinarySettings["autoMemoryDirectory"].(string); got != n.shared {
-		t.Errorf("ordinary Claude settings autoMemoryDirectory = %q, want %q", got, n.shared)
-	}
-	ordinaryEnv, _ := ordinarySettings["env"].(map[string]any)
-	if ordinaryEnv["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1" {
-		t.Errorf("ordinary Claude settings unexpectedly disabled auto memory: %v", ordinaryEnv)
-	}
+	checkMemory(t, "inbox-claude", baseSettings, true)
+	checkMemory(t, "ordinary-claude", "", false)
 
 	// Defense-in-depth: if a Claude PermissionRequest hook ever fires for a write into the shared memory directory
 	// during an OriginInbox conversation, deny synchronously with a kb_update hint instead of popping an approval card.
@@ -118,6 +108,10 @@ func TestInboxClaudeDisablesAutoMemoryAndOrdinaryKeepsIt(t *testing.T) {
 	if hookResp.HookSpecificOutput.Decision.Behavior != "deny" || !strings.Contains(hookResp.HookSpecificOutput.Decision.Message, "kb_update") {
 		t.Fatalf("expected synchronous deny directing to kb_update, got %s", string(outBytes))
 	}
+	t.Run("primary writer suppresses inherited local memory", func(t *testing.T) {
+		n.setPolicy(proto.AssistantLark{PrimaryMemoryWriter: true}, time.Now())
+		checkMemory(t, "ordinary-claude", baseSettings, true)
+	})
 }
 
 // End-to-end Claude spawn verifies both the child process environment and --settings JSON omit shared auto-memory for
@@ -647,26 +641,5 @@ func TestInboxBuiltinAgyDeniesSharedMemoryWithoutApprovalCard(t *testing.T) {
 	ordCtx, _ := ordP["context"].(string)
 	if !strings.Contains(ordCtx, "MEMORY.md") || !strings.Contains(ordCtx, sharedMem) {
 		t.Errorf("ordinary built-in agy context lost shared memory instructions:\n%s", ordCtx)
-	}
-}
-
-func TestCompactionPrimaryWriterDisablesLocalMemory(t *testing.T) {
-	n := newOneMemoryNode(t)
-	n.setPolicy(proto.AssistantLark{PrimaryMemoryWriter: true}, time.Now())
-	base := filepath.Join(t.TempDir(), "settings.json")
-	if err := os.WriteFile(base, []byte(`{"autoMemoryDirectory":"inherited"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	path, err := n.assistantCompactionSettings("owner", n.cwd, base, assistantCompaction{originKnown: true, profile: n.privateProfile})
-	if err != nil {
-		t.Fatal(err)
-	}
-	settings, err := readLauncherSettings(path, n.cwd, n.home)
-	if err != nil {
-		t.Fatal(err)
-	}
-	env, _ := settings["env"].(map[string]any)
-	if _, ok := settings["autoMemoryDirectory"]; ok || env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] != "1" {
-		t.Fatal("primary writer must suppress inherited local auto-memory")
 	}
 }
