@@ -369,6 +369,9 @@ func (a bgw9bPort) CcPluginClassicPassedOver(id string, pid int) bool {
 func (a bgw9bPort) CcPluginsInterruptCapable(id string, pid int) bool {
 	return a.n.ccPlugins.interruptCapable(id, pid)
 }
+func (a bgw9bPort) CanStopOutsideClaude(c claude.BgProc) bool {
+	return claude.CanStopOutsideProc(c, takeoverWriterPort{})
+}
 func (a bgw9bPort) ObservedEffort(id string) (string, int64, int) {
 	obs, pid := a.n.ccPlugins.observedEffort(id)
 	return obs.Level, obs.AtMS, pid

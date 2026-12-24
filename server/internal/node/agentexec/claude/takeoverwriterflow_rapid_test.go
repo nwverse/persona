@@ -146,6 +146,72 @@ func writeRegistry(t *testing.T, dir, name string, rec map[string]any) {
 	}
 }
 
+type outsideCloseTestHost struct {
+	BgHost
+	procs []BgProc
+}
+
+func (h outsideCloseTestHost) LiveClaudes() []BgProc                   { return h.procs }
+func (outsideCloseTestHost) PaneEnvOfPID(int) map[string]string        { return nil }
+func (outsideCloseTestHost) EnginePaneRefs(map[string]string) []string { return nil }
+
+// TestCloseOutsideCLI verifies process-only SIGTERM close rules for outside
+// claude_cli sessions, and refusal for non-cli / unverified / multi-writer cases.
+func TestCloseOutsideCLI(t *testing.T) {
+	const id = "00000000-0000-4000-8000-000000000001"
+	profile := t.TempDir()
+	sessDir := filepath.Join(profile, "sessions")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	port := newFakeWriterPort()
+	port.alive[4200] = true
+	port.aliveMine[4200] = true
+	port.marks[4200] = "mark-4200"
+	port.claudeCmd[0] = true
+	port.same[4200] = true
+	cliProc := NewBgProc(4200, id, "cli", "/w", "", "", "interactive", "waiting", 0, "", "", false, 7, "mark-4200", "", 0, "", sessDir)
+	bgProc := NewBgProc(4200, id, "cli", "/w", "", "", "bg", "waiting", 0, "", "", false, 7, "mark-4200", "", 0, "", sessDir)
+	desktopProc := NewBgProc(4200, id, "claude-desktop", "/w", "", "", "interactive", "waiting", 0, "", "", false, 7, "mark-4200", "", 0, "", sessDir)
+
+	if !CanStopOutsideProc(cliProc, port) {
+		t.Fatal("verified interactive cli proc must be stoppable")
+	}
+	if CanStopOutsideProc(bgProc, port) || CanStopOutsideProc(desktopProc, port) {
+		t.Fatal("claude_bg and claude_desktop must not be stoppable")
+	}
+	port.marks[4200] = "other-mark"
+	if CanStopOutsideProc(cliProc, port) {
+		t.Fatal("mismatched start mark must not be stoppable")
+	}
+	port.marks[4200] = "mark-4200"
+
+	makeFlow := func(procs []BgProc) *BgFlow {
+		return NewBgFlow(outsideCloseTestHost{procs: procs})
+	}
+
+	if handled, err := CloseOutsideCLI(context.Background(), id, makeFlow(nil), 0, time.Minute, port, time.Second, func(string) bool { return false }); handled || err != nil {
+		t.Fatalf("non-outside = (%v, %v), want (false, nil)", handled, err)
+	}
+	for _, proc := range []BgProc{bgProc, desktopProc} {
+		if handled, err := CloseOutsideCLI(context.Background(), id, makeFlow([]BgProc{proc}), 0, time.Minute, port, time.Second, func(string) bool { return false }); !handled || err != ErrOutsideCloseNotInTerminal {
+			t.Fatalf("non-cli %s = (%v, %v), want (true, ErrOutsideCloseNotInTerminal)", proc.Kind()+"/"+proc.Entrypoint(), handled, err)
+		}
+	}
+	writeRegistry(t, sessDir, "4200.json", map[string]any{"sessionId": id, "entrypoint": "cli", "kind": "interactive"})
+	if handled, err := CloseOutsideCLI(context.Background(), id, makeFlow([]BgProc{cliProc}), 0, time.Minute, port, time.Second, func(string) bool { return false }); !handled || err != ErrOutsideCloseNotInTerminal {
+		t.Fatalf("unverified cli = (%v, %v), want (true, ErrOutsideCloseNotInTerminal)", handled, err)
+	}
+	writeRegistry(t, sessDir, "4200.json", map[string]any{"sessionId": id, "entrypoint": "cli", "kind": "interactive", "procStart": "mark-4200"})
+	secondProc := NewBgProc(4201, id, "cli", "/w", "", "", "interactive", "waiting", 0, "", "", false, 7, "mark-4201", "", 0, "", sessDir)
+	if handled, err := CloseOutsideCLI(context.Background(), id, makeFlow([]BgProc{cliProc, secondProc}), 0, time.Minute, port, time.Second, func(string) bool { return false }); !handled || err != ErrTakeoverForkOnly {
+		t.Fatalf("duplicate live pid = (%v, %v), want (true, ErrTakeoverForkOnly)", handled, err)
+	}
+	if handled, err := CloseOutsideCLI(context.Background(), id, makeFlow([]BgProc{cliProc}), 0, time.Minute, port, time.Second, func(string) bool { return true }); !handled || err != ErrTakeoverChanged {
+		t.Fatalf("live pane agent = (%v, %v), want (true, ErrTakeoverChanged)", handled, err)
+	}
+}
+
 // TestScanTakeoverWritersSelection drives the scan state machine through a
 // temp profile with a scripted port, covering session filter, start-mark
 // mismatch, the duplicate-writer refusal and the single happy writer.
