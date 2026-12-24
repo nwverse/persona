@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
+import { ApiError } from "../../lib/api";
 import type { IncomingCallView } from "./IncomingCall";
 
 const { api } = vi.hoisted(() => ({ api: vi.fn() }));
@@ -32,12 +33,24 @@ const field = () => host.querySelector<HTMLInputElement>('[data-testid="walkie-t
 const send = () => host.querySelector<HTMLButtonElement>('[data-testid="walkie-talkie-send"]')!;
 const alertText = () => host.querySelector('[role="alert"]')?.textContent;
 
+const type = (value: string) => act(() => {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field(), value);
+  field().dispatchEvent(new Event("input", { bubbles: true }));
+});
+
+it("does not call a reply unsent when it may have arrived", async () => {
+  type("On my way");
+  for (const lost of [new ApiError(502, "No answer", { delivered: "unknown" }), new ApiError(504, "<html>gateway</html>", {}), new TypeError("Failed to fetch")]) {
+    api.mockRejectedValueOnce(lost);
+    await act(async () => send().click());
+    expect(alertText()).toBe(t("assistant-urgentcall.fallback_send_unconfirmed"));
+    expect(field().value).toBe("On my way");
+  }
+});
+
 it("says why a reply was not sent, keeps it in the field, and clears the message on the next attempt", async () => {
-  act(() => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field(), "On my way");
-    field().dispatchEvent(new Event("input", { bubbles: true }));
-  });
-  api.mockRejectedValueOnce(new Error("This computer is offline"));
+  type("On my way");
+  api.mockRejectedValueOnce(new ApiError(503, "This computer is offline", { delivered: "none" }));
   await act(async () => send().click());
   expect(alertText()).toBe(t("assistant-urgentcall.fallback_send_failed", { error: "This computer is offline" }));
   expect(field().value).toBe("On my way");

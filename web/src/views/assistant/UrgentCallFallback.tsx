@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { api, errorText } from "../../lib/api";
 import { Icon } from "../../ui/icons";
+import { isConfirmedUndeliveredError } from "../inbox/outbound-senders";
 import type { IncomingCallView } from "./IncomingCall";
 
 export function UrgentCallFallback({ call, onDone }: { call: IncomingCallView; onDone: () => void }) {
@@ -51,8 +52,10 @@ export function UrgentCallFallback({ call, onDone }: { call: IncomingCallView; o
       setLines((prev) => [...prev, { who: "owner", text }]);
       setReply("");
     } catch (e) {
-      // The draft stays in the field, so the owner can send it again.
-      setFailure(errorText(e));
+      // The draft stays in the field. A reply that may have arrived (no answer in time) is not called unsent.
+      setFailure(isConfirmedUndeliveredError(e)
+        ? t("assistant-urgentcall.fallback_send_failed", { error: errorText(e) })
+        : t("assistant-urgentcall.fallback_send_unconfirmed"));
     } finally {
       setSending(false);
     }
@@ -122,8 +125,8 @@ export function UrgentCallFallback({ call, onDone }: { call: IncomingCallView; o
         </button>
       </div>
       {failure && (
-        <p role="alert" data-testid="walkie-talkie-error" className="text-label text-red [overflow-wrap:anywhere]">
-          {t("assistant-urgentcall.fallback_send_failed", { error: failure })}
+        <p role="alert" data-testid="walkie-talkie-error" className="max-h-20 overflow-y-auto text-label text-red [overflow-wrap:anywhere]">
+          {failure}
         </p>
       )}
 
