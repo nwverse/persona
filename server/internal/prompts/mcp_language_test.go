@@ -77,17 +77,6 @@ func TestMCPScheduleRunQuietGoldens(t *testing.T) {
 	checkMCPLanguageGolden(t, "testdata/mcp_schedule_run_quiet.json", "schedule_run_quiet")
 }
 
-func TestScheduleStateSetDescriptionSeparatesRunKeyFromScheduleRunID(t *testing.T) {
-	for _, lang := range []string{"en", "zh-Hans", "ja"} {
-		description := Tool("schedule_state_set", lang).Description
-		for _, want := range []string{"32-hex", "run_key", "schedule_run_id", "run_..."} {
-			if !strings.Contains(description, want) {
-				t.Errorf("schedule_state_set/%s description does not mention %q", lang, want)
-			}
-		}
-	}
-}
-
 func TestMCPRemainSilentGoldens(t *testing.T) {
 	checkMCPLanguageGolden(t, "testdata/mcp_remain_silent.json", "remain_silent")
 }

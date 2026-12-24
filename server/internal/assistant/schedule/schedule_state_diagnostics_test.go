@@ -4,8 +4,20 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func TestScheduleStateSetDescriptionSeparatesRunKeyFromScheduleRunID(t *testing.T) {
+	for _, lang := range []string{"en", "zh-Hans", "ja"} {
+		description := prompts.Tool("schedule_state_set", lang).Description
+		for _, want := range []string{"32-hex", "run_key", "schedule_run_id", "run_..."} {
+			if !strings.Contains(description, want) {
+				t.Errorf("schedule_state_set/%s description does not mention %q", lang, want)
+			}
+		}
+	}
+}
 
 func TestClassifyTaskStateKeyNeverCarriesTheKey(t *testing.T) {
 	tests := []struct {
