@@ -42,6 +42,8 @@ class PhoneControlAccessibilityService : AccessibilityService() {
         _instance.value = this
         syncEditorFlag()
         TaskStatusOverlay.recheckActiveWindow()
+        PhoneControlAccessibilityRecovery.startWatching(this)
+        PhoneControlAccessibilityRecovery.onServiceConnected(this)
         PrivacySafePauseStore.onAccessibilityServiceConnected(this)
     }
 
@@ -70,6 +72,10 @@ class PhoneControlAccessibilityService : AccessibilityService() {
     override fun onUnbind(intent: Intent?): Boolean {
         val _ = _instance.compareAndSet(this, null)
         TaskStatusOverlay.recheckActiveWindow()
+        // The system unbinds a live service when the person switches it off in settings; an update or OEM force-stop
+        // kills the process without this callback, so a removal observed here is the user's choice. Safe Pause writes
+        // are excluded inside the recovery store.
+        PhoneControlAccessibilityRecovery.onServiceUnbound(this)
         PrivacySafePauseStore.onAccessibilityServiceDisconnected()
         return super.onUnbind(intent)
     }
