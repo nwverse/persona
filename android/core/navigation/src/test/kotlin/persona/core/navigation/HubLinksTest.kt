@@ -347,6 +347,10 @@ class HubLinksTest {
             "AndroidManifest.xml is missing persona:// hosts handled by HubLinks: $missing (declared: $declared)",
             missing.isEmpty(),
         )
+        assertTrue(
+            "AndroidManifest.xml must declare persona://template for external template previews (declared: $declared)",
+            "template" in declared,
+        )
     }
 
     @Test fun onlyOnTheHubsOwnAddresses() {

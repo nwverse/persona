@@ -22,8 +22,11 @@ When active, the console provides three native tabs: **Main chat**, **Agents** (
 inside Agents, defaulting to Running and listing live terminal Agents on online computers grouped by computer), and
 **Settings** (common categories plus **More Settings**, while search still finds every category). **Main chat** in plain
 mode keeps owner questions, replies, live work, and pending cards waiting on the owner while hiding finished background
-supervision rounds and briefing/day/inbox-suggestion feed lines. Shared `persona://template?template=…` and
-`…/settings?…&template=…` deep links open the Templates preview without applying automatically.
+supervision rounds and briefing/day/inbox-suggestion feed lines. `persona://template?template=…`,
+`persona://settings?…&template=…`, and `persona://open/settings?…&template=…` deep links can launch the Templates
+preview from outside the app (registered in `AndroidManifest.xml`), while `https://<hub>/settings?…&template=…` URLs
+open the preview when tapped inside the app or pasted into Templates import (no HTTP(S) App Links are configured); none
+of them applies a template automatically.
 
 ## Current implementation
 

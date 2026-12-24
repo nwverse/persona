@@ -171,6 +171,9 @@ class NativeTemplatesTest {
         assertEquals("default", NativeTemplateLink.parameter("persona://template?template=default"))
         assertEquals("default", NativeTemplateLink.parameter("persona://settings?template=default"))
         assertEquals("default", NativeTemplateLink.parameter("persona://settings/templates?template=default"))
+        assertEquals("default", NativeTemplateLink.parameter("persona://open/settings?tab=general&template=default"))
+        assertEquals("default", NativeTemplateLink.parameter("persona://open/settings/templates?template=default"))
+        assertNull(NativeTemplateLink.parameter("persona://open/agents?template=default"))
         assertNull(NativeTemplateLink.parameter("https://hub.example/settings"))
         assertNull(NativeTemplateLink.parameter("persona://template"))
     }
