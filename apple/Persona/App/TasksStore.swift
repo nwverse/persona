@@ -440,7 +440,8 @@ final class TasksStore {
     }
 
     /// `task(of:) != nil` for many keys at once (the widget snapshot's rows, #40471): the active agents of the open tasks,
-    /// gathered once per to-do list instead of a scan of every to-do for each key.
+    /// gathered once per to-do list instead of a scan of every to-do for each key. A kept set reads nothing a view
+    /// observes: its one caller, the widget snapshot, is written on `TodoStore.hubListChanged`, not by observation.
     func taskAgents() -> TaskAgents {
         let group = AppModel.shared.hub?.group ?? ""
         let revision = todoStore.todosRevision

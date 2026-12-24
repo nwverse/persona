@@ -23,6 +23,11 @@ struct TaskAgentsTests {
             TodoItem(id: "shared-1", title: "Shared", origin: "conv", agents: [agent("m2", "e")]),
             TodoItem(id: "shared-2", title: "Shared too", doneAt: now, origin: "conv", agents: [agent("m2", "e")]),
             TodoItem(id: "released", title: "Released", origin: "conv", agents: [agent("m3", "f", released: true)]),
+            // a failure clock in `doneAt` with an earlier round surviving: not done (`effectiveDoneAt` is nil)
+            TodoItem(id: "follow-up", title: "Follow-up", doneAt: now, origin: "conv", startError: "launcher_missing",
+                     agents: [agent("m5", "h")]),
+            // an empty origin is still a conversation's (`task(of:)` asks `origin != nil`)
+            TodoItem(id: "blank-origin", title: "Blank origin", origin: "", agents: [agent("m6", "i")]),
         ]
         out += (0..<300).map { i in
             TodoItem(id: "t\(i)", title: "Task \(i)", doneAt: i.isMultiple(of: 4) ? now : nil, origin: i.isMultiple(of: 5) ? nil : "conv",
@@ -49,6 +54,8 @@ struct TaskAgentsTests {
         #expect(!agents.contains(SessionKey(group: group, machineID: "m1", sessionID: "c")), "its task is done")
         #expect(!agents.contains(SessionKey(group: group, machineID: "m2", sessionID: "d")), "the owner's own to-do")
         #expect(agents.contains(SessionKey(group: group, machineID: "m2", sessionID: "e")), "an open task among two")
+        #expect(agents.contains(SessionKey(group: group, machineID: "m5", sessionID: "h")), "a failed later round leaves it open")
+        #expect(agents.contains(SessionKey(group: group, machineID: "m6", sessionID: "i")), "an empty origin")
     }
 
     @Test func theSameListAskedAHundredTimesIsGatheredOnce() async {
