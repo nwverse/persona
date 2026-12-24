@@ -283,10 +283,9 @@ component QuotaRing(mark, name, left, size = 18) {
 component UsageWindowRow(a, w) {
     HStack(spacing: 8) {
         Text(winLabelOf(w)).font(size: 12).color(cInk3).lineLimit(1).frame(minWidth: 28)
-        ZStack(alignment: .leading) {
-            Rect().fill(cField).cornerRadius(3).frame(height: 6).fillWidth()
-            Rect().fill(toneOf(leftOf(w))).cornerRadius(3).frame(width: max(2, leftOf(w) / 100 * 96), height: 6)
-        }.frame(height: 6).grow().clip()
+        // A share of the track, whose width follows the label's and the sidebar's.
+        Progress(leftOf(w) / 100).tint(toneOf(leftOf(w))).background(cField).cornerRadius(3).frame(height: 6).grow()
+            .id("usage-bar-\(a.id ?? a.name ?? "")-\(w.label ?? "")")
         Text("\(round(leftOf(w)))%").font(size: 12, weight: .semibold).color(leftOf(w) < 25 ? toneOf(leftOf(w)) : cInk).lineLimit(1)
     }.frame(height: 22).fillWidth().id("usage-window-\(a.id ?? a.name ?? "")-\(w.label ?? "")")
 }
