@@ -2,11 +2,13 @@ package feed
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -18,6 +20,8 @@ type fakeHost struct {
 	*platformtest.FakeBase
 	hiddenSpaces  map[string]bool   // the spaces extensions may not see
 	hiddenTodos   map[string]bool   // the to-dos judged, true for hidden
+	titles        map[string]string // to-do → its title
+	todosErr      error             // the to-dos cannot be read
 	openTodos     map[string]bool   // the to-dos in memory and not done
 	noted         map[string]string // conversation → its noted space
 	spaces        map[string]string // conversation → its space as ConversationSpace tells it
@@ -52,7 +56,11 @@ func (h *fakeHost) ConversationSpace(_ context.Context, id string) (string, bool
 	return sp, ok
 }
 
-func (h *fakeHost) EnsureTodosLoaded(context.Context) error { return nil }
+func (h *fakeHost) said(texts []string) [][]string {
+	return taskview.Said(texts, maps.All(h.titles))
+}
+
+func (h *fakeHost) EnsureTodosLoaded(context.Context) error { return h.todosErr }
 
 func (h *fakeHost) ExtensionHides(_ context.Context, space string) bool { return h.hiddenSpaces[space] }
 
@@ -127,7 +135,7 @@ func (h *fakeHost) Shown(_ context.Context, conversation string, items []assista
 	return items
 }
 
-func (h *fakeHost) TodoOpen(id string) bool { return h.openTodos[id] }
+func (h *fakeHost) Todo(id string) (kept, open bool) { return h.openTodos[id], h.openTodos[id] }
 
 func (h *fakeHost) TodosHidden(_ context.Context, ids []string) map[string]bool {
 	out := map[string]bool{}

@@ -820,7 +820,22 @@ func TestDistBudget(t *testing.T) {
 	// `integrations/antigravity/lib/{map,runtime}.js` (#37345) added 1,489 B packed and #37937
 	// (`integrations/opencode/lib/models.js`) added 107 B; main measures 561,062 B at 95fb910e9a.
 	// Raise the ceiling to the exact measured size (#37912).
-	const budget = 561_062
+	// Kiro's supervision policy channel (`caps.supervision_policy`: per-session policy agents in
+	// `integrations/kiro/lib/policy.js`, with `acp.js` and `runtime.js`) adds 3,738 B packed
+	// (553,298 B at a20eca250d -> 557,036 B, measured with Go 1.27.5), under the unchanged 561,062 B ceiling.
+	// Main then went over that ceiling by itself: it measured 561,060 B at 98cb5771e8, and folded MCP tool search
+	// in `integrations/antigravity/mcp-proxy.mjs` (#40035, +21 B), runtime-sdk paging that keeps tool images out of
+	// the user turn count (#40057, +11 B) and the Kiro companion's exit on a failed start (#40058, +1 B) bring it to
+	// 561,093 B at bb74745b52. Renaming and closing Kiro sessions and check_idle waiting for starts
+	// (`integrations/kiro/lib/runtime.js`, +684 B) and dropping an ambiguous `file_path` from Kiro write cards
+	// (`integrations/kiro/lib/items.js`, +71 B) and keeping sub-agents out of Kiro assistant conversations
+	// (`integrations/kiro/lib/{agentcopy,policy,runtime}.js`, +390 B) add 1,145 B, for 562,238 B measured with
+	// Go 1.27.5.
+	// Raise the ceiling to the exact measured size.
+	// That ceiling held 63 B more than #40119's squash merge a137f06f2a packs to (562,175 B), and main still
+	// measures 562,175 B at 2326a8a8e3. Capping the workers Kiro starts to read history after a companion
+	// restart (`integrations/kiro/lib/runtime.js`) adds 509 B, for 562,684 B measured with Go 1.27.5.
+	const budget = 562_684
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

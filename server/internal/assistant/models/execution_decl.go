@@ -6,8 +6,10 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -168,12 +170,12 @@ func agentModelsToChannelModels(models []proto.AgentModel) []proto.ChannelModel 
 }
 
 // launcherOwnModels is l's model list with the models l names itself and the list leaves out: its default, small,
-// subagent and custom models and its tier slots. l runs them (with no model named it starts its default), Settings
-// shows its default as checked and the pickers offer every one of them (offeredGatewayModels), so a start that names
-// one must not be refused as a model l does not have. A Claude Code alias in a slot ("opus", "default") is no model
-// of its own and is left out. A launcher that lists no models stays as it was: its channel lists none, stays
-// passthrough and takes the computer's rows.
-func launcherOwnModels(l StoredLauncher) []proto.ProviderModel {
+// subagent and custom models, its tier slots, and active purpose/profile bindings that are not retired from its
+// gateway catalog. l runs them (with no model named it starts its default), Settings shows its default as checked and
+// the pickers offer every one of them (offeredGatewayModels), so a start that names one must not be refused as a model
+// l does not have. A Claude Code alias in a slot ("opus", "default") is no model of its own and is left out. A
+// launcher that lists no models stays as it was: its channel lists none, stays passthrough and takes the computer's rows.
+func launcherOwnModels(l StoredLauncher, activeBindings ...[]string) []proto.ProviderModel {
 	if len(l.Models) == 0 {
 		return nil
 	}
@@ -182,14 +184,25 @@ func launcherOwnModels(l StoredLauncher) []proto.ProviderModel {
 		listed[strings.ToLower(proto.TrimModelWindow(m.ID))] = true
 	}
 	out := l.Models
-	for _, id := range []string{l.Model, l.SmallModel, l.SubagentModel, l.CustomModel, l.OpusModel, l.SonnetModel, l.HaikuModel, l.FableModel} {
-		id = proto.TrimModelWindow(strings.TrimSpace(id))
+	add := func(raw string) {
+		id := proto.TrimModelWindow(strings.TrimSpace(raw))
 		key := strings.ToLower(id)
 		if id == "" || listed[key] || claudeCodeAlias(id) || !proto.ValidModelID(id) {
-			continue
+			return
 		}
 		listed[key] = true
 		out = append(slices.Clip(out), proto.ProviderModel{ID: id})
+	}
+	for _, id := range []string{l.Model, l.SmallModel, l.SubagentModel, l.CustomModel, l.OpusModel, l.SonnetModel, l.HaikuModel, l.FableModel} {
+		add(id)
+	}
+	for _, group := range activeBindings {
+		for _, id := range group {
+			if _, unlisted := UnlistedGatewayModel(l, id); unlisted {
+				continue
+			}
+			add(id)
+		}
 	}
 	return out
 }
@@ -247,6 +260,27 @@ func (c *Component) ExecDeclFor(ctx context.Context, purpose string) ExecDecl {
 
 func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose string, preloaded []assistantwire.Device) ExecDecl {
 	ctx = WithSettingsMemo(ctx)
+	d := s.buildExecDecl(ctx, computers, false, purpose, preloaded)
+	if computers {
+		now := time.Now()
+		for _, rec := range s.HealthRecords(ctx, "", "") {
+			d.foldDispatchHealth(rec, now)
+		}
+	}
+	return d
+}
+
+// execDeclNoHealth is ExecDecl without the launchers' health, which HealthRecords reads the hub's inventory again for
+// (#40002). Only for what asks no readiness: judging on a computer (Judge, Resolve), the catalog and a start's facts
+// need ExecDecl.
+func (c *Component) execDeclNoHealth(ctx context.Context) ExecDecl {
+	return c.buildExecDecl(ctx, true, false, "", nil)
+}
+
+// buildExecDecl is ExecDeclOf before the launchers' health is folded in. recent: the declaration is only shown, so its
+// computers may come from an inventory the hub gave a few seconds ago (devicelist.WithCachedDevices).
+func (s *Component) buildExecDecl(ctx context.Context, computers, recent bool, purpose string, preloaded []assistantwire.Device) ExecDecl {
+	ctx = WithSettingsMemo(ctx)
 	modelCtx := WithLauncherPurpose(ctx, cmp.Or(purpose, launcherPurpose(ctx)))
 	d := ExecDecl{
 		Runtimes:                 MergeRuntimeCaps(BuiltinRuntimeCaps(), s.executionSettings(ctx).Runtimes),
@@ -285,6 +319,7 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 		}
 	}
 	storedByName := map[string]StoredLauncher{}
+	activeBindings := sync.OnceValue(func() map[string][]string { return s.launcherActiveBindings(ctx) })
 	for _, l := range stored {
 		if l.Kind == proto.KindFallback || (l.Kind == "api" && !MessagesAPI(l.API)) {
 			continue // virtual fallback providers and non-Messages API connections run no runtime
@@ -311,8 +346,12 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 			// A Persona-managed launcher of its own (not yet folded into a channel) is a channel of one runtime:
 			// nothing else starts on it.
 			p := managedProtocol(l.ManagedLauncher, d.Runtimes)
+			var bound []string
+			if len(l.Models) > 0 {
+				bound = activeBindings()[l.Name]
+			}
 			sup := proto.ChannelSupply{Name: channel, DisplayName: l.DisplayName, Kind: proto.ChannelManaged,
-				Runtime: runtime, Models: channelModels(launcherOwnModels(l), p), Rev: l.SavedRev()}
+				Runtime: runtime, Models: channelModels(launcherOwnModels(l, bound), p), Rev: l.SavedRev()}
 			if p != "" {
 				sup.Endpoints = []proto.WireProtocol{p}
 			}
@@ -338,8 +377,14 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 	var seen []ZshrcLaunchers
 	var devs []assistantwire.Device
 	if computers {
+		inventoryCtx := ctx
+		if recent {
+			// Not ctx itself: a binding resolved above can refresh a gateway's catalog, which is then pushed to the
+			// computers.
+			inventoryCtx = devicelist.WithCachedDevices(ctx)
+		}
 		var haveInventory bool
-		seen, _, devs, haveInventory = s.zshrcLaunchersLastSeen(ctx, preloaded...)
+		seen, _, devs, haveInventory = s.zshrcLaunchersLastSeen(inventoryCtx, preloaded...)
 		// An account with a manager always has a device, so an empty inventory read failed.
 		if !haveInventory || len(devs) == 0 {
 			devs = s.host.DeviceList(ctx)
@@ -481,12 +526,6 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 	for _, name := range slices.Sorted(maps.Keys(aliases)) {
 		d.Aliases = append(d.Aliases, aliases[name])
 	}
-	if computers {
-		now := time.Now()
-		for _, rec := range s.HealthRecords(ctx, "", "") {
-			d.foldDispatchHealth(rec, now)
-		}
-	}
 	d.Channels = RunnableRuntimes(d.Channels, d.Runtimes)
 	// Keep the shared catalog hydrated for callers without a target machine. Machine-specific reads use their own rows.
 	for _, id := range slices.Sorted(maps.Keys(d.machineChannels)) {
@@ -534,7 +573,11 @@ func (d ExecDecl) catalog(machine string) proto.ExecutionCatalog {
 		out.Channels = append(out.Channels, d.channelOn(name, machine))
 	}
 	for _, id := range machines {
-		out.Machines = append(out.Machines, d.Machines[id])
+		mr := d.Machines[id]
+		if len(d.channelNotLoggedIn[id]) > 0 {
+			mr.NotLoggedInChannels = slices.Sorted(maps.Keys(d.channelNotLoggedIn[id]))
+		}
+		out.Machines = append(out.Machines, mr)
 	}
 	for _, a := range d.Aliases {
 		out.Aliases = append(out.Aliases, proto.LauncherAlias{Launcher: a.Name, Spec: a.Spec})

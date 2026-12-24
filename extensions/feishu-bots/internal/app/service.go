@@ -32,16 +32,24 @@ type Service struct {
 	manifest json.RawMessage
 	logf     func(string, ...any)
 
-	mu       sync.Mutex
-	ctx      context.Context
-	extHub   *ext.Hub
-	store    *store.Store
-	hub      *hub.Client
-	tracker  *proactive.Tracker
-	meeting  *meeting.Manager
-	runners  map[string]*botRunner
-	seenMsg  map[string]time.Time
-	receipts map[string]writeReceipt
+	mu             sync.Mutex
+	ctx            context.Context
+	extHub         *ext.Hub
+	store          *store.Store
+	hub            *hub.Client
+	tracker        *proactive.Tracker
+	meeting        *meeting.Manager
+	registrar      *feishu.Registrar
+	userOAuth      *feishu.UserOAuthClient
+	clientFactory  func(appID, appSecret, domain string) *feishu.Client
+	nowFn          func() time.Time
+	runners        map[string]*botRunner
+	regPollers     map[string]context.CancelFunc
+	regGates       map[string]chan struct{}
+	calAuthPollers map[string]context.CancelFunc
+	calAuthGates   map[string]chan struct{}
+	seenMsg        map[string]time.Time
+	receipts       map[string]writeReceipt
 }
 
 type writeReceipt struct {
@@ -88,14 +96,113 @@ type cachedChat struct {
 // New constructs a Service backed by manifest and version.
 func New(version string, manifest json.RawMessage) *Service {
 	return &Service{
-		version:  version,
-		manifest: manifest,
-		logf:     log.Printf,
-		tracker:  proactive.NewTracker(),
-		runners:  map[string]*botRunner{},
-		seenMsg:  map[string]time.Time{},
-		receipts: map[string]writeReceipt{},
+		version:        version,
+		manifest:       manifest,
+		logf:           log.Printf,
+		tracker:        proactive.NewTracker(),
+		registrar:      feishu.NewRegistrar(),
+		userOAuth:      feishu.NewUserOAuthClient(),
+		nowFn:          func() time.Time { return time.Now().UTC() },
+		runners:        map[string]*botRunner{},
+		regPollers:     map[string]context.CancelFunc{},
+		regGates:       map[string]chan struct{}{},
+		calAuthPollers: map[string]context.CancelFunc{},
+		calAuthGates:   map[string]chan struct{}{},
+		seenMsg:        map[string]time.Time{},
+		receipts:       map[string]writeReceipt{},
 	}
+}
+
+// WithRegistrar overrides the Feishu device-code Registrar (primarily for tests).
+func (s *Service) WithRegistrar(r *feishu.Registrar) *Service {
+	if r != nil {
+		s.mu.Lock()
+		s.registrar = r
+		s.mu.Unlock()
+	}
+	return s
+}
+
+// WithUserOAuth overrides the Feishu User OAuth client (primarily for tests).
+func (s *Service) WithUserOAuth(u *feishu.UserOAuthClient) *Service {
+	if u != nil {
+		s.mu.Lock()
+		s.userOAuth = u
+		s.mu.Unlock()
+	}
+	return s
+}
+
+// WithFeishuClientFactory overrides how Feishu Open Platform clients are created (primarily for tests).
+func (s *Service) WithFeishuClientFactory(fn func(appID, appSecret, domain string) *feishu.Client) *Service {
+	s.mu.Lock()
+	s.clientFactory = fn
+	s.mu.Unlock()
+	return s
+}
+
+func (s *Service) now() time.Time {
+	s.mu.Lock()
+	fn := s.nowFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now().UTC()
+}
+
+func (s *Service) getRegistrar() *feishu.Registrar {
+	s.mu.Lock()
+	r := s.registrar
+	if r == nil {
+		r = feishu.NewRegistrar()
+		s.registrar = r
+	}
+	s.mu.Unlock()
+	return r
+}
+
+func (s *Service) getUserOAuth() *feishu.UserOAuthClient {
+	s.mu.Lock()
+	u := s.userOAuth
+	if u == nil {
+		u = feishu.NewUserOAuthClient()
+		s.userOAuth = u
+	}
+	s.mu.Unlock()
+	return u
+}
+
+func (s *Service) newFeishuClient(appID, appSecret, domain string) *feishu.Client {
+	s.mu.Lock()
+	fn := s.clientFactory
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(appID, appSecret, domain)
+	}
+	return feishu.NewClient(appID, appSecret, domain)
+}
+
+func (s *Service) ensureKeyRing(ctx context.Context) error {
+	if s.store == nil || s.store.HasKeyRing() {
+		return nil
+	}
+	s.mu.Lock()
+	eh := s.extHub
+	s.mu.Unlock()
+	if eh == nil {
+		return nil
+	}
+	kr, err := store.EnsureKeyRing(ctx, hubSecretAdapter{secrets: eh.Secrets()}, "")
+	if err != nil {
+		return err
+	}
+	if kr != nil {
+		if serr := s.store.SetKeyRing(kr); serr != nil {
+			s.logf("feishu-bots: keyring setup warning: %v", serr)
+		}
+	}
+	return nil
 }
 
 // Program wires the Service into Persona's official Go extension SDK.
@@ -168,15 +275,20 @@ func (s *Service) init(ctx context.Context, in *ext.Init, extHub *ext.Hub) (map[
 	}
 	hc := hub.New(hubURL, hubToken)
 
+	mgr := meeting.NewManager(st, hc, s.logf)
+	mgr.SetCalendarTokenRefresher(s.refreshBotCalendarToken)
+
 	s.mu.Lock()
 	s.ctx = ctx
 	s.extHub = extHub
 	s.store = st
 	s.hub = hc
-	s.meeting = meeting.NewManager(st, hc, s.logf)
+	s.meeting = mgr
 	s.mu.Unlock()
 
 	s.syncAllRunners()
+	s.resumePendingRegistrations()
+	s.resumePendingCalendarAuths()
 	go s.dynamicJoinPollLoop(ctx)
 
 	return nil, nil
@@ -218,7 +330,13 @@ func (s *Service) syncAllRunners() {
 
 func (s *Service) startRunnerLocked(cfg store.BotConfig) {
 	rctx, cancel := context.WithCancel(s.ctx)
-	client := feishu.NewClient(cfg.AppID, cfg.AppSecret, cfg.Domain)
+	fn := s.clientFactory
+	var client *feishu.Client
+	if fn != nil {
+		client = fn(cfg.AppID, cfg.AppSecret, cfg.Domain)
+	} else {
+		client = feishu.NewClient(cfg.AppID, cfg.AppSecret, cfg.Domain)
+	}
 	runner := &botRunner{
 		cfg:       cfg,
 		client:    client,
@@ -261,7 +379,7 @@ func (s *Service) clientFor(bot store.BotConfig) *feishu.Client {
 	if s.store != nil && s.store.BotSecretError(bot.ID) != "" {
 		return nil
 	}
-	return feishu.NewClient(bot.AppID, bot.AppSecret, bot.Domain)
+	return s.newFeishuClient(bot.AppID, bot.AppSecret, bot.Domain)
 }
 
 func (s *Service) dedupe(key string) bool {
@@ -311,11 +429,29 @@ func (s *Service) onFeishuPayload(ctx context.Context, runner *botRunner, payloa
 		return nil, nil
 
 	case "vc.bot.meeting_invited_v1":
-		var ev feishu.MeetingInvitedEvent
-		if err := json.Unmarshal(env.Event, &ev); err != nil {
+		ev, err := feishu.ParseMeetingInvitedEvent(env.Event)
+		if err != nil {
+			_ = s.store.SaveMeeting(store.MeetingRecord{
+				ID:       store.NewID("mt"),
+				BotID:    runner.cfg.ID,
+				Status:   "failed",
+				JoinedAt: time.Now().UTC(),
+				EndedAt:  time.Now().UTC(),
+				Error:    "parse invite error: " + err.Error(),
+			})
 			return nil, err
 		}
-		if ev.CallID != "" && s.dedupe(runner.cfg.ID+":mt:"+ev.CallID) {
+		dedupeKey := strings.TrimSpace(ev.CallID)
+		if dedupeKey == "" {
+			dedupeKey = strings.TrimSpace(env.Header.EventID)
+		}
+		if dedupeKey == "" {
+			dedupeKey = strings.TrimSpace(ev.MeetingNo)
+		}
+		if dedupeKey == "" {
+			dedupeKey = strings.TrimSpace(ev.MeetingID)
+		}
+		if dedupeKey != "" && s.dedupe(runner.cfg.ID+":mt:"+dedupeKey) {
 			go func() {
 				cfg, ok := s.store.GetBot(runner.cfg.ID)
 				if !ok {
@@ -331,23 +467,33 @@ func (s *Service) onFeishuPayload(ctx context.Context, runner *botRunner, payloa
 		return nil, nil
 
 	case "vc.bot.meeting_ended_v1":
-		var ev feishu.MeetingEndedEvent
-		if err := json.Unmarshal(env.Event, &ev); err == nil && ev.MeetingID != "" {
-			s.meeting.OnMeetingEnded(ev.MeetingID)
+		if ev, err := feishu.ParseMeetingEndedEvent(env.Event); err == nil {
+			if ev.MeetingID != "" {
+				s.meeting.OnMeetingEnded(ev.MeetingID)
+			}
+			if ev.MeetingNo != "" {
+				s.meeting.OnMeetingEnded(ev.MeetingNo)
+			}
 		}
 		return nil, nil
 
 	case "vc.bot.meeting_activity_v1":
-		ev, err := feishu.ParseMeetingActivityEvent(env.Header.EventID, env.Event)
+		evs, err := feishu.ParseMeetingActivityEvents(env.Header.EventID, env.Event)
 		if err != nil {
 			return nil, err
 		}
-		if ev.MeetingID != "" && s.meeting != nil {
+		if len(evs) > 0 && s.meeting != nil {
 			runner.chatMu.Lock()
 			botOpenID := runner.info.OpenID
 			botAppName := runner.info.AppName
 			runner.chatMu.Unlock()
-			go s.meeting.OnMeetingActivity(runner.cfg.ID, botOpenID, botAppName, ev)
+			for _, ev := range evs {
+				if ev.MeetingID == "" {
+					continue
+				}
+				evCopy := ev
+				go s.meeting.OnMeetingActivity(runner.cfg.ID, botOpenID, botAppName, evCopy)
+			}
 		}
 		return nil, nil
 

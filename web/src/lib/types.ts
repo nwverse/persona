@@ -1536,6 +1536,8 @@ export interface Launcher {
   /** How its last check or start went on the computer the list is for (GET /machines/{mid}/launchers,
    *  docs/server/launcher-health.md); absent: never checked, a failure too old to count, or an older hub. */
   health?: LauncherHealth;
+  /** Structured native sign-in status ("not_logged_in" when known signed out); absent when authenticated or unknown. */
+  auth_status?: string;
   /** A Persona-managed provider pi on this computer can use too (docs/integrations/pi.md "Persona's model providers");
    *  absent for every other launcher and from an older hub. */
   pi?: boolean;
@@ -1712,11 +1714,12 @@ export interface ConversationPin {
   machine_id: string;
 }
 
-/** Receipt returned by POST / DELETE /api/v1/assistant/conversations/{id}/pin (#31269). */
+/** Receipt returned by POST / DELETE /api/v1/assistant/conversations/{id}/pin (#31269, #40229). */
 export interface ConversationPinReceipt {
   conversation_id: string;
   pinned: boolean;
   changed: boolean;
+  ended?: boolean;
 }
 
 /** Receipt returned by POST /api/v1/assistant/directions/{id}/end-and-pin (#31269). */
@@ -1782,6 +1785,8 @@ export interface GitHubAuthStatus {
 }
 
 export interface AssistantInfo extends TodoReadMetadata {
+  /** Which supervision messages are sent: `all`, `outcomes` or `off` (#16417). Absent from an older hub. */
+  auto_supervision_mode?: string;
   /** Omitted by older hubs; zero is an authoritative empty list. */
   sidebar?: { unarchived_chat_count: number } | null;
   /** The assistant can save and track an owner-confirmed move in its main chat. */
@@ -1794,6 +1799,10 @@ export interface AssistantInfo extends TodoReadMetadata {
   health_main_chat?: UILabChoice;
   sidebar_keep_place?: UILabChoice;
   code_projects?: UILabChoice;
+  kb_topic_tree?: UILabChoice;
+  side_workspace?: UILabChoice;
+  session_insights?: UILabChoice;
+  selection_menu?: UILabChoice;
   /** Hide the pinned Focused/Full log switch bar in direction conversations (#33228); null until a choice is saved. */
   hide_leader_view_bar?: UILabChoice;
   /** Derived-sidebar chat rows open the derived work popover on plain click; null means the historical default (on). */
@@ -1823,11 +1832,14 @@ export interface AssistantInfo extends TodoReadMetadata {
   /** Starting sections within the same chat. Older managers omit the setting. */
   auto_fresh_segment?: AutoFreshSegmentSettings;
   timezone?: string;
+  timezone_picked?: boolean;
   notes?: string;
   notes_effective?: string;
   /** The current directions' opaque ids, in hub order: a conversation-backed id indexes `conversations`; an external
    *  one has no Persona conversation and gets its target from the direction tree or `/assistant/leaders` (#8236). */
   leaders?: string[];
+  /** Active direction hard cap advertised by the manager (read-only, #40229); omitted on older hubs. */
+  direction_limit?: number;
   /** Ordinary pinned Persona conversations in hub order (newest pin first; edited via pin endpoints, read-only on PUT/PATCH, #31269). */
   pinned_conversations?: ConversationPin[];
   /** True when both the current Hub and Manager support ordinary conversation pins and end-and-pin (#31269). */
@@ -1889,6 +1901,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   workspace_checkpoint_rewind?: boolean;
   /** Covered-by task relation (#31238); off by default and absent from older hubs. */
   covered_by_task?: boolean;
+  /** Off by default. Older assistants omit the field. */
+  switch_reference_handoff?: boolean;
   /** Experimental Agents Highlights tab Labs toggle (#18803, #18807); off by default and absent from older hubs. */
   agents_highlights?: boolean;
   /** null until saved, absent on managers without this UI lab. */

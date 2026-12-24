@@ -88,6 +88,23 @@ type sampleDTO struct {
 	DeletedAt        Time            `json:"deleted_at,omitempty"`
 	Reason           DeleteReason    `json:"reason,omitempty"`
 	Digest           string          `json:"digest,omitempty"`
+	// Migration evidence: original database references and content hash. They
+	// are omitted from ordinary uploads and never participate in the target
+	// content digest.
+	LegacySourceID   *int64 `json:"legacy_source_id,omitempty"`
+	LegacyDeviceID   *int64 `json:"legacy_device_id,omitempty"`
+	LegacyContentSHA []byte `json:"legacy_content_sha,omitempty"`
+	// LegacyTimes retains microsecond-precision source instants where the
+	// ordinary archive projection intentionally writes milliseconds.
+	LegacyTimes *legacySampleTimes `json:"legacy_times,omitempty"`
+}
+
+// legacySampleTimes uses time.Time's RFC3339Nano encoding, not archive Time.
+type legacySampleTimes struct {
+	Start    *time.Time `json:"start,omitempty"`
+	End      *time.Time `json:"end,omitempty"`
+	Received time.Time  `json:"received_at"`
+	Deleted  *time.Time `json:"deleted_at,omitempty"`
 }
 
 type fieldParts struct {
@@ -107,6 +124,14 @@ type progressDTO struct {
 	Stream     StreamStatus `json:"stream,omitempty"`
 	Progress   TypeProgress `json:"progress,omitempty"`
 	AnchorPart *fieldParts  `json:"anchor_part,omitempty"`
+	// LegacyTimes preserves exact source instants for migrated rows.
+	LegacyTimes *legacyProgressTimes `json:"legacy_times,omitempty"`
+}
+
+type legacyProgressTimes struct {
+	CreatedAt   *time.Time `json:"created_at,omitempty"`
+	LastBatchAt *time.Time `json:"last_batch_at,omitempty"`
+	CompleteAt  *time.Time `json:"complete_at,omitempty"`
 }
 
 type sweepPrepDTO struct {
@@ -114,7 +139,10 @@ type sweepPrepDTO struct {
 	Stream     StreamID   `json:"stream"`
 	Of         SampleType `json:"type"`
 	Generation int        `json:"generation"`
-	Swept      int        `json:"swept"`
+	// PayloadHash binds the private deletion plan to the validated batch that
+	// created it. Empty in preparations written by older versions.
+	PayloadHash string `json:"payload_hash,omitempty"`
+	Swept       int    `json:"swept"`
 }
 
 type storedSettings struct {
@@ -159,6 +187,20 @@ func batchKey(id BatchID) string { return "batch_" + string(id) }
 func hashKey(prefix, value string) string {
 	sum := sha256.Sum256([]byte(value))
 	return prefix + hex.EncodeToString(sum[:])
+}
+
+// sweepPayloadHash fingerprints the complete validated upload. The hub clock
+// is deliberately absent: retries at a later time must produce the same hash.
+// The enclosing DTO has fixed field order; decoded metadata is compact JSON.
+func sweepPayloadHash(batch Batch) (string, error) {
+	raw, err := json.Marshal(batch)
+	if err != nil {
+		return "", fmt.Errorf("%w: payload encoding", ErrInvalidBatch)
+	}
+	h := sha256.New()
+	_, _ = h.Write([]byte("persona-health-sweep-v1\x00"))
+	_, _ = h.Write(raw)
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func streamKey(id StreamID) string { return hashKey("stream_", string(id)) }
@@ -302,6 +344,35 @@ func (s *RecordStore) commitAttempt(
 	ctx context.Context, batch Batch, now time.Time,
 	settingsRec recordio.Record, receiptRec recordio.Record, receiptFound bool,
 ) (Result, bool, error) {
+	payloadHash, err := sweepPayloadHash(batch)
+	if err != nil {
+		return Result{}, false, err
+	}
+
+	// Check an existing preparation before scanning or planning more deletions.
+	// The batch ID alone is not enough to resume a half-committed sweep: changed
+	// sample or deletion content would mix two plans.
+	prepKey := hashKey("sweep_", string(batch.Batch))
+	prepRec, prepFound, err := recordio.Get(ctx, s.hub, colSweeps, prepKey)
+	if err != nil {
+		return Result{}, false, err
+	}
+	var prep sweepPrepDTO
+	if prepFound {
+		if err := json.Unmarshal(prepRec.Data, &prep); err != nil {
+			return Result{}, false, err
+		}
+		if prep.Batch != batch.Batch || prep.Stream != batch.Stream.Install || prep.Of != batch.Of || prep.Generation != batch.Generation {
+			return Result{}, false, ErrUnavailable
+		}
+		if prep.PayloadHash != "" && prep.PayloadHash != payloadHash {
+			return Result{}, false, ErrBatchConflict
+		}
+	}
+	// A preparation written by an older version has no hash. Allow that retry
+	// once, and persist the binding if this attempt writes another chunk.
+	prep.PayloadHash = payloadHash
+
 	samplesHigh, err := s.highSeq(ctx, colSamples)
 	if err != nil {
 		return Result{}, false, err
@@ -352,21 +423,6 @@ func (s *RecordStore) commitAttempt(
 		reconcile, err = s.scanReconcile(ctx, batch, base)
 		if err != nil {
 			return Result{}, false, err
-		}
-	}
-
-	prepKey := hashKey("sweep_", string(batch.Batch))
-	prepRec, prepFound, err := recordio.Get(ctx, s.hub, colSweeps, prepKey)
-	if err != nil {
-		return Result{}, false, err
-	}
-	var prep sweepPrepDTO
-	if prepFound {
-		if err := json.Unmarshal(prepRec.Data, &prep); err != nil {
-			return Result{}, false, err
-		}
-		if prep.Batch != batch.Batch || prep.Stream != batch.Stream.Install || prep.Of != batch.Of || prep.Generation != batch.Generation {
-			return Result{}, false, ErrUnavailable
 		}
 	}
 
@@ -549,6 +605,12 @@ func (s *RecordStore) buildBatchBase(
 			dto.Revision = 1
 			if priorExists {
 				dto.Revision = prior.Revision + 1
+			}
+			// Fit only after the final revision is set: the revision digits
+			// themselves count against RecordValueBytes, and fitting at
+			// revision 0 could leave a near-limit record invalid at 9→10.
+			if err := fitSampleDTO(&dto, parts); err != nil {
+				return nil, err
 			}
 			for key, data := range refs {
 				base.refData[key] = data
@@ -951,6 +1013,13 @@ func (s *RecordStore) commitSweepChunk(
 	prep.Stream = batch.Stream.Install
 	prep.Of = batch.Of
 	prep.Generation = batch.Generation
+	if prep.PayloadHash == "" {
+		hash, err := sweepPayloadHash(batch)
+		if err != nil {
+			return err
+		}
+		prep.PayloadHash = hash
+	}
 	prep.Swept += len(chunk)
 	prepKey := hashKey("sweep_", string(batch.Batch))
 	prepOp, err := recordio.PutJSON(colSweeps, prepKey, revision(prepRec, prepFound), []byte(prepKey), prep)

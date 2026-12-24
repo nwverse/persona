@@ -229,7 +229,7 @@ func (s *Service) writeDelayedDoneCreation(ctx context.Context, todoID, machine 
 		return false, err
 	}
 	s.todos.mu.Lock()
-	defer s.todos.unlockMutated()
+	defer s.todos.unlockMutated(append(released, todoID)...)
 	for _, oid := range released {
 		other := s.todos.todos[oid]
 		if other == nil {
@@ -315,7 +315,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 		s.todos.activeBySession[[2]string{machine, c.SessionID}] = target.ID
 		target.UpdatedAt = now
 		s.tasks.turns.rounds.Linked(target.ID, c, now, time.Time{}, source == "assistant_start") // a start's session has no turn before it
-		s.todos.gen.Add(1)
+		s.todos.touched(append(released, target.ID)...)
 		pending = append(pending, pendingAutoLink{todoID: target.ID, machineID: machine, sessionID: c.SessionID, title: c.Title,
 			cwd: c.Cwd, agent: c.Agent, startError: startError, source: source, via: via, linkedAt: now, run: run, released: released})
 	}
@@ -403,7 +403,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 							if s.todos.undoAutoLink(item, time.Now().UTC()) {
 								undone = true
 							}
-							s.todos.unlockMutated()
+							s.todos.unlockMutated(append(item.released, item.todoID)...)
 							s.todos.writing.Unlock()
 							continue // the move/unlink removed this pending link before it reached the store
 						}
@@ -425,7 +425,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 					if s.todos.undoAutoLink(item, time.Now().UTC()) {
 						undone = true
 					}
-					s.todos.unlockMutated()
+					s.todos.unlockMutated(append(item.released, item.todoID)...)
 					s.todos.writing.Unlock()
 				}
 				if undone {
@@ -775,36 +775,14 @@ func (s *Service) loadedTodoReport() *TodoReport {
 	if !s.todos.loaded {
 		return nil
 	}
-	supervisedTask := func(t *Todo) bool {
-		return t != nil && t.Origin != "" && t.Supervision != nil && t.Supervision.Supervisor != ""
-	}
-	linkedAtOf := func(t *Todo, mid, sid string) time.Time {
-		var latest time.Time
-		for _, a := range t.Agents {
-			if a.MachineID == mid && a.SessionID == sid && a.DismissedAt == nil {
-				if at := a.LinkedAt.UTC().Round(0); at.After(latest) {
-					latest = at
-				}
-			}
-		}
-		if latest.IsZero() && !t.CreatedAt.IsZero() {
-			latest = t.CreatedAt.UTC().Round(0)
-		}
-		return latest
-	}
-	r := &TodoReport{Links: []TodoLink{}}
-	r.Origins = origins
+	var b fleetinventory.TodoReportBuilder
 	for key, id := range s.todos.activeBySession {
 		if t := s.todos.todos[id]; t != nil && t.DoneAt == nil {
-			link := TodoLink{MachineID: key[0], SessionID: key[1], TodoID: t.ID, Title: t.Title, Task: t.Origin != ""}
-			if supervisedTask(t) {
-				link.Supervised = true
-				link.LinkedAt = linkedAtOf(t, key[0], key[1])
-			}
-			r.Links = append(r.Links, link)
+			link := todoLinkOf(t, key, true)
+			link.Task = t.Origin != ""
+			b.Open(link)
 		}
 	}
-	completed := map[[2]string]*Todo{}
 	for _, t := range s.todos.todos {
 		// A closed task still identifies its writable Agent conversation. The link carries the cancelled outcome.
 		if t.DoneAt == nil {
@@ -815,33 +793,28 @@ func (s *Service) loadedTodoReport() *TodoReport {
 			if a.DismissedAt != nil || s.todos.activeBySession[key] != "" {
 				continue
 			}
-			old := completed[key]
-			if old == nil || t.DoneAt.After(*old.DoneAt) || t.DoneAt.Equal(*old.DoneAt) && t.ID > old.ID {
-				completed[key] = t
+			link := todoLinkOf(t, key, now.Sub(*t.DoneAt) <= quietKeep)
+			link.Cancelled = t.Cancelled()
+			b.Closed(link, *t.DoneAt)
+		}
+	}
+	return b.Report(origins, s.quietSessionsLocked(now))
+}
+
+// todoLinkOf is to-do t on session key; recent: it still says when it was put on a supervised task.
+func todoLinkOf(t *Todo, key [2]string, recent bool) TodoLink {
+	link := TodoLink{MachineID: key[0], SessionID: key[1], TodoID: t.ID, Title: t.Title}
+	if recent && t.Origin != "" && t.Supervision != nil && t.Supervision.Supervisor != "" {
+		link.Supervised = true
+		link.LinkedAt = fleetinventory.LinkedAt(func(yield func(time.Time) bool) {
+			for _, a := range t.Agents {
+				if a.MachineID == key[0] && a.SessionID == key[1] && a.DismissedAt == nil && !yield(a.LinkedAt) {
+					return
+				}
 			}
-		}
+		}, t.CreatedAt)
 	}
-	for key, t := range completed {
-		link := TodoLink{MachineID: key[0], SessionID: key[1], TodoID: t.ID, Title: t.Title, Cancelled: t.Cancelled()}
-		if supervisedTask(t) && t.DoneAt != nil && now.Sub(*t.DoneAt) <= quietKeep {
-			link.Supervised = true
-			link.LinkedAt = linkedAtOf(t, key[0], key[1])
-		}
-		r.Completed = append(r.Completed, link)
-	}
-	for key := range s.quietSessionsLocked(now) {
-		r.Quiet = append(r.Quiet, SessionRef{MachineID: key[0], SessionID: key[1]})
-	}
-	sort.Slice(r.Links, func(i, j int) bool {
-		return r.Links[i].MachineID+"/"+r.Links[i].SessionID < r.Links[j].MachineID+"/"+r.Links[j].SessionID
-	})
-	sort.Slice(r.Completed, func(i, j int) bool {
-		return r.Completed[i].MachineID+"/"+r.Completed[i].SessionID < r.Completed[j].MachineID+"/"+r.Completed[j].SessionID
-	})
-	sort.Slice(r.Quiet, func(i, j int) bool {
-		return r.Quiet[i].MachineID+"/"+r.Quiet[i].SessionID < r.Quiet[j].MachineID+"/"+r.Quiet[j].SessionID
-	})
-	return r
+	return link
 }
 
 // originWorkChanged reports whether the current todo-only conversation work differs from the last published report.

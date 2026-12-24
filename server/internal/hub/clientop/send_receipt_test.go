@@ -1,6 +1,7 @@
 package clientop_test
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"testing/synctest"
@@ -36,7 +37,7 @@ func TestSendLogKeepsActivePreparationPastExpiry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var log clientop.SendLog
 		f, _ := log.Join("id", "box", "chat", false)
-		time.Sleep(11 * time.Minute)
+		<-time.After(11 * time.Minute)
 		retry, first := log.Join("id", "box", "other", false)
 		if first {
 			t.Fatal("an active send lost its target binding")
@@ -46,4 +47,30 @@ func TestSendLogKeepsActivePreparationPastExpiry(t *testing.T) {
 		}
 		log.Finish("id", f, 200, nil, false)
 	})
+}
+
+type claimOnlySendStore struct {
+	state string
+}
+
+func (s *claimOnlySendStore) ClaimSend(_ context.Context, _, _, _ string) (string, error) {
+	if s.state == "" {
+		s.state = db.SendStateSending
+		return "", nil
+	}
+	return s.state, nil
+}
+
+func TestSendReceiptSupportsClaimOnlyStores(t *testing.T) {
+	store := &claimOnlySendStore{}
+	ctx := t.Context()
+	if state, err := clientop.SendReceipt(ctx, store, "id", "box", "chat", false); state != "" || err != nil {
+		t.Fatalf("read without SendReader: %q, %v", state, err)
+	}
+	if state, err := clientop.SendReceipt(ctx, store, "id", "box", "chat", true); state != "" || err != nil {
+		t.Fatalf("first claim without SendReader: %q, %v", state, err)
+	}
+	if state, err := clientop.SendReceipt(ctx, store, "id", "box", "chat", true); state != db.SendStateSending || err != nil {
+		t.Fatalf("duplicate claim without SendReader: %q, %v", state, err)
+	}
 }

@@ -30,13 +30,22 @@ var ErrSameDatabase = errors.New("the two are one database")
 // ErrManagerGenerationCopy means a controlled manager migration has changed the layout this copy understands.
 var ErrManagerGenerationCopy = errors.New("manager data has moved beyond the database copy's supported generation")
 
+// migrationRows are the rows the manager set's migrations write into an empty database, by table, as the rest of an
+// INSERT: what a database holds before it has any data (holdsData). A migration that adds or changes one updates them
+// here; one missing here refuses every move (TestMigrationRowsAreThoseOfAFreshDatabase).
+var migrationRows = map[string]string{
+	"extension_storage_spaces": `(id, extension_key, state) VALUES ('health-migration-detached-space', '', '{}')`,
+	"health_authority":         `DEFAULT VALUES`,
+}
+
 // CopyTables copies the manager set's tables from from into to: the move of the default manager's data out of the
 // database it shared with the hub into its own (docs/server/server.md "The default manager's own database"). Both are open
 // and migrated (Open) by this build, so their tables are the same. to must be another database (ErrSameDatabase) with
-// none of the manager's data (ErrNotEmpty: a copy never goes over one, nor over one made by an earlier copy). One
-// transaction on to, which also records the copy there (manager_moved 'in', MovedIn): the data and that record go
-// together. From one snapshot of from (its tables as they were together, only read). Tables in foreign-key order, as
-// COPY text with pg_dump's formats, row counts checked against the snapshot, sequences as from had them.
+// none of the manager's data (ErrNotEmpty: a copy never goes over one, nor over one made by an earlier copy); the rows
+// its migrations wrote (migrationRows) are not data, and the source's take their place. One transaction on to, which
+// also records the copy there (manager_moved 'in', MovedIn): the data and that record go together. From one snapshot of
+// from (its tables as they were together, only read). Tables in foreign-key order, as COPY text with pg_dump's formats,
+// row counts checked against the snapshot, sequences as from had them.
 func CopyTables(ctx context.Context, from, to *DB, logf func(string, ...any)) (CopyReport, error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
@@ -60,7 +69,7 @@ func CopyTables(ctx context.Context, from, to *DB, logf func(string, ...any)) (C
 	mine := ManagerTables()
 	var tables []string
 	for _, t := range order {
-		// Each database's own records: of the copy, and of the key its secrets are sealed with (sealed.go; the
+		// Each database's own records: of the copy and of the key its secrets are sealed with (sealed.go; the
 		// copied ones are sealed with the hub's, which the key rotation re-seals after the move).
 		if slices.Contains(mine, t) && t != "manager_moved" && t != "sealing_key" {
 			tables = append(tables, t)
@@ -71,7 +80,7 @@ func CopyTables(ctx context.Context, from, to *DB, logf func(string, ...any)) (C
 		return rep, err
 	}
 	defer src.Release()
-	srcTx, err := src.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	srcTx, err := src.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
 	if err != nil {
 		return rep, err
 	}
@@ -79,6 +88,12 @@ func CopyTables(ctx context.Context, from, to *DB, logf func(string, ...any)) (C
 	// Large table COPY streams can legitimately exceed the pool's statement_timeout; SET LOCAL scopes the exemption to this transaction.
 	if _, err := srcTx.Exec(ctx, `SET LOCAL statement_timeout = '0'`); err != nil {
 		return rep, err
+	}
+	// Who owns the Health data does not change while it is copied, and a source without that row is refused: a missing
+	// one never means LEGACY. A CLAIMED source is refused next.
+	var authority int
+	if err := srcTx.QueryRow(ctx, `SELECT 1 FROM health_authority WHERE singleton = 1 FOR SHARE`).Scan(&authority); err != nil {
+		return rep, fmt.Errorf("source health authority: %w", err)
 	}
 	if err := requireBaselineManagerData(ctx, srcTx); err != nil {
 		return rep, fmt.Errorf("source: %w", err)
@@ -118,8 +133,7 @@ func CopyTables(ctx context.Context, from, to *DB, logf func(string, ...any)) (C
 		if err := dumpFormats(ctx, tx); err != nil {
 			return err
 		}
-		// Nothing of the manager's there yet (a fresh database: no migration of the manager's set adds rows), and no
-		// earlier copy: one is never copied over.
+		// Nothing of the manager's there yet, and no earlier copy: one is never copied over.
 		var moved bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM manager_moved WHERE direction = 'in')`).Scan(&moved); err != nil {
 			return err
@@ -127,19 +141,30 @@ func CopyTables(ctx context.Context, from, to *DB, logf func(string, ...any)) (C
 		if moved {
 			return ErrNotEmpty
 		}
+		// The rows come with what the source's triggers made of them: run again here, one would write rows of a table
+		// copied later (node_session_creation) or change those copied. This also locks the tables against writes until
+		// the end, so what is looked at next stays as it is.
+		if err := userTriggers(ctx, tx, tables, "DISABLE"); err != nil {
+			return err
+		}
 		for _, t := range tables {
-			var any bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+pgx.Identifier{t}.Sanitize()+`)`).Scan(&any); err != nil {
-				return err
+			data, err := holdsData(ctx, tx, t)
+			if err != nil {
+				return fmt.Errorf("%s: %w", t, err)
 			}
-			if any {
+			if data {
 				return fmt.Errorf("%w (%s)", ErrNotEmpty, t)
 			}
 		}
-		// The rows come with what the source's triggers made of them: run again here, one would write rows of a table
-		// copied later (node_session_creation) or change those copied.
-		if err := userTriggers(ctx, tx, tables, "DISABLE"); err != nil {
-			return err
+		// Only the migrations' own rows are left. They go after every table was looked at: deleting one also deletes
+		// what refers to it (ON DELETE CASCADE).
+		for _, t := range tables {
+			if migrationRows[t] == "" {
+				continue
+			}
+			if _, err := tx.Exec(ctx, `DELETE FROM `+pgx.Identifier{t}.Sanitize()); err != nil {
+				return fmt.Errorf("%s: %w", t, err)
+			}
 		}
 		restoreConstraints, err := dropUnvalidated(ctx, tx, tables)
 		if err != nil {
@@ -186,6 +211,32 @@ func CopyTables(ctx context.Context, from, to *DB, logf func(string, ...any)) (C
 		return err
 	})
 	return rep, err
+}
+
+// holdsData: table has a row other than those the migrations wrote there (migrationRows), or one of those changed. They
+// are written again into a temporary table like it, so a column added since has its default in both; updated_at, when
+// the migration ran, is left out.
+func holdsData(ctx context.Context, tx pgx.Tx, table string) (data bool, err error) {
+	name := pgx.Identifier{table}.Sanitize()
+	written, ok := migrationRows[table]
+	if !ok {
+		err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+name+`)`).Scan(&data)
+		return data, err
+	}
+	for _, q := range []string{
+		`CREATE TEMP TABLE migration_rows (LIKE ` + name + ` INCLUDING DEFAULTS INCLUDING GENERATED) ON COMMIT DROP`,
+		`INSERT INTO pg_temp.migration_rows ` + written,
+	} {
+		if _, err := tx.Exec(ctx, q); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT to_jsonb(r) - 'updated_at' FROM `+name+` r
+		EXCEPT SELECT to_jsonb(w) - 'updated_at' FROM pg_temp.migration_rows w)`).Scan(&data); err != nil {
+		return false, err
+	}
+	_, err = tx.Exec(ctx, `DROP TABLE pg_temp.migration_rows`)
+	return data, err
 }
 
 // dropUnvalidated drops the tables' NOT VALID constraints in tx until restore adds them again as they were: rows older

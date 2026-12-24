@@ -277,8 +277,8 @@ type Settings struct {
 	ConversationGroups []assistantwire.ConversationGroup `json:"conversation_groups"`
 	// WorkGuide enables the on-demand work guide and tools. Nil defaults to on.
 	WorkGuide *bool `json:"work_guide,omitempty"`
-	// PromptRuntimeSlim selects runtime-specific Assistant instructions. An unset preference is off; autonomous turns it
-	// on whatever is saved, without rewriting it (promptRuntimeSlimOn).
+	// PromptRuntimeSlim selects runtime-specific Assistant instructions: default on when unset, explicit false opts out
+	// under guided, and autonomous keeps it on without rewriting it (promptRuntimeSlimOn).
 	PromptRuntimeSlim *bool `json:"prompt_runtime_slim,omitempty"`
 	// PromptDirect: stored false keeps the standard prompt profile under autonomous; unset or true there is the direct
 	// profile, and guided ignores it (directPromptOn).
@@ -329,6 +329,7 @@ type Settings struct {
 	IntegrationsV2 *bool `json:"integrations_v2,omitempty"`
 	// Record holds the feature channel and the Labs trials whose choice is a manager setting outside UILabs (#34178).
 	featurechanneladapt.Record
+	SwitchReferenceHandoff *bool `json:"switch_reference_handoff,omitempty"`
 	// CollaborationRoleCatalog is the retired parallel role catalog (#32131). The live roles of /model-roles are
 	// the one source now (docs/assistant/collaboration-roles.md); this field stays only so an N-1 settings
 	// document decodes and is written back without error or data loss. Nothing reads it as a role source.
@@ -518,8 +519,9 @@ type Settings struct {
 	LoadAllTools *bool                         `json:"load_all_tools,omitempty"`
 	ToolSurface  assistantwire.ToolSurfaceMode `json:"sota_tool_surface,omitempty"`
 	// ToolFolding is the MCP tool-folding switch (#23568); an unset value defaults on (toolfold.ToolFoldingEnabled), explicit false is the rollback.
-	ToolFolding *bool `json:"tool_folding,omitempty"`
-	CodeMode    *bool `json:"code_mode,omitempty"` // assistant.code_mode owner read-only whole-tool aggregation; nil off
+	ToolFolding   *bool                       `json:"tool_folding,omitempty"`
+	CodeMode      *bool                       `json:"code_mode,omitempty"` // legacy assistant.code_mode projection; nil off
+	CodeModeLevel assistantwire.CodeModeLevel `json:"code_mode_level,omitempty"`
 	// ToolFoldingSensitive selects the high-sensitivity treatment: "exclude" (default scene baseline) or "fold" (fold-only).
 	ToolFoldingSensitive string `json:"tool_folding_sensitive,omitempty"`
 	// NextSuggestions: chats that have no suggestion of their own (Persona's conversations, Codex and the other
@@ -541,8 +543,8 @@ type Settings struct {
 	AutoSupervisionMode string `json:"auto_supervision_mode,omitempty"`
 	// SupervisionTriage is opt-in: eligible routine signals use the Sorting model before waking a supervisor.
 	SupervisionTriage *bool `json:"supervision_triage,omitempty"`
-	// PromptContextDedup enables grouped supervision entries and omits the About Me notes from compaction recovery.
-	// autonomous turns it on whatever is saved, without rewriting it (promptContextDedupOn).
+	// PromptContextDedup groups supervision entries and omits About Me notes from compaction recovery: default on when
+	// unset, explicit false opts out under guided, and autonomous keeps it on without rewriting it (promptContextDedupOn).
 	PromptContextDedup *bool `json:"prompt_context_dedup,omitempty"`
 	// ScheduleConclusionRelay relays scheduled runs' conclusions into the main conversation (#30415); on under autonomous.
 	ScheduleConclusionRelay *bool `json:"schedule_conclusion_relay,omitempty"`
@@ -560,6 +562,8 @@ type Settings struct {
 	SupervisionTodoIntervalMinutes *int `json:"supervision_todo_interval_minutes,omitempty"`
 	// SupervisionDedupWindowMinutes bounds elapsed-time semantic fingerprint suppression while the digest is on.
 	SupervisionDedupWindowMinutes *int `json:"supervision_dedup_window_minutes,omitempty"`
+	// SupervisionDirectionDenoise opts into folding identical routine notices across parallel tasks in one direction.
+	SupervisionDirectionDenoise *bool `json:"supervision_direction_denoise,omitempty"`
 	// StaleTodoEnabled defaults on. False suppresses supervisor, briefing and owner-escalation stale paths.
 	StaleTodoEnabled *bool `json:"stale_todo_enabled,omitempty"`
 	// StaleTodoAfterMinutes is the first no-next-step supervisor threshold (#25853). Nil uses 1440 minutes.
@@ -710,7 +714,7 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 		v = s.effective(ctx, v)
 		return settings.NewMCPToolSettings(v.ToolFolding, v.LoadAllTools, v.WorkGuide, v.Dashboards, v.OwnerReplyApproval,
 			v.WaitUntil != nil && *v.WaitUntil, settings.BoolOn(v.ExternalDeployVerifiers), v.MachineID, v.Main, v.mainRouteMachine(),
-			v.BackgroundSupervisor, cmp.Or(v.BackgroundSupervisorMachineID, v.MachineID), v.Leaders).WithBudgets(settings.EffectiveToolBudgets(v.ToolBudgets)).WithCodeMode(v.CodeMode != nil && *v.CodeMode)
+			v.BackgroundSupervisor, cmp.Or(v.BackgroundSupervisorMachineID, v.MachineID), v.Leaders).WithBudgets(settings.EffectiveToolBudgets(v.ToolBudgets)).WithCodeModeLevel(assistantwire.ResolveCodeModeLevel(string(v.CodeModeLevel), v.CodeMode))
 	}
 	before, floor := settings.MCPToolSettings{}, ""
 	var previous Settings
@@ -818,11 +822,15 @@ func (s *Service) memoryExtensionStandingBytes(ctx context.Context) int {
 
 func (v Settings) workGuideOn() bool { return v.WorkGuide == nil || *v.WorkGuide }
 
-func (v Settings) hasTaskWorkspaceSettings() bool {
-	return len(v.Leaders) > 0 || string(v.OwnerWordsTriageEnabled) == "true" ||
+// hasTaskWorkspaceSettings reports whether any task-workspace setting is on, and returns the saved leader ids that
+// count. The external-source direction check reuses that same raw saved projection before the direction book has it.
+func (v Settings) hasTaskWorkspaceSettings() (bool, []string) {
+	leaders := v.Leaders
+	on := len(leaders) > 0 || string(v.OwnerWordsTriageEnabled) == "true" ||
 		v.todosV2PendingReviewSLAHours() != todosV2DefaultPendingReviewSLAHours ||
 		v.todosV2CanWaitSLAHours() != todosV2DefaultCanWaitSLAHours ||
 		v.todosV2DigestWindowMinutes() != todosV2DefaultDigestWindowMinutes || v.todosV2QuietHours() != ""
+	return on, leaders
 }
 
 func (v Settings) restartAutoResumeOn() bool { return settings.BoolOn(v.RestartAutoResume) }
@@ -835,15 +843,14 @@ func (v Settings) on(f featurechannel.Feature) bool {
 	return featurechanneladapt.FromSettings(v.Channel(), v.UILabs, v.Record, featurechannel.ModuleHealth()).On(f)
 }
 
-// promptContextDedupOn groups supervision entries and leaves About me out of compaction recovery: when saved on, or
-// under autonomous (autonomy.PromptSlimSetting).
+// promptContextDedupOn groups supervision entries and leaves About me out of compaction recovery (default on).
 func (v Settings) promptContextDedupOn() bool {
-	return autonomy.PromptSlimSetting(v.OrchestrationPolicy, v.PromptContextDedup)
+	return autonomy.PromptSlimDefaultOnSetting(v.OrchestrationPolicy, v.PromptContextDedup)
 }
 
-// promptRuntimeSlimOn selects runtime-specific Assistant instructions: when saved on, or under autonomous.
+// promptRuntimeSlimOn selects runtime-specific Assistant instructions (default on).
 func (v Settings) promptRuntimeSlimOn() bool {
-	return autonomy.PromptSlimSetting(v.OrchestrationPolicy, v.PromptRuntimeSlim)
+	return autonomy.PromptSlimDefaultOnSetting(v.OrchestrationPolicy, v.PromptRuntimeSlim)
 }
 
 // directPromptOn is whether the main conversation has the direct prompt profile (docs/assistant/assistant.md "Prompt
@@ -1350,6 +1357,7 @@ type assistantView struct {
 	SystemDefaults            *workspacenaming.Rules  `json:"system_defaults,omitempty"`
 	Settings
 	Manager                       string `json:"manager"`
+	DirectionLimit                int    `json:"direction_limit,omitempty"`
 	ConversationGroupsConditional bool   `json:"conversation_groups_conditional"`
 	assistantwire.ConversationPinCapabilities
 	PermissionDefaults         permissionDefaults `json:"permission_defaults"`
@@ -1401,6 +1409,7 @@ type assistantView struct {
 	AutopullIdleDirections          bool   `json:"autopull_idle_directions"`
 	AutopullReplenishIdleDirections bool   `json:"autopull_replenish_idle_directions"`
 	PrioritizeOwnerRequests         bool   `json:"prioritize_owner_requests"`
+	SwitchReferenceHandoff          bool   `json:"switch_reference_handoff"`
 	CoveredByTask                   bool   `json:"covered_by_task"`
 	// RecordingDays, DeliveryGate and DoneNeedsDelivery are in effect, like MainTasksQuiet. RecordingDays is the old
 	// name of RecordingAudioDays, for clients from before #16412 (0: forever).
@@ -1538,6 +1547,7 @@ type assistantView struct {
 	SupervisionDigestEnabled       bool `json:"supervision_digest_enabled"`
 	SupervisionTodoIntervalMinutes int  `json:"supervision_todo_interval_minutes"`
 	SupervisionDedupWindowMinutes  int  `json:"supervision_dedup_window_minutes"`
+	SupervisionDirectionDenoise    bool `json:"supervision_direction_denoise"`
 	StaleTodoEnabled               bool `json:"stale_todo_enabled"`
 	StaleTodoAfterMinutes          int  `json:"stale_todo_after_minutes"`
 	StaleTodoUnstartedAfterMinutes int  `json:"stale_todo_unstarted_after_minutes"`
@@ -1611,7 +1621,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	rotation := idleAutoRotateOf(v)
 	policy := supervisionDigestPolicyOf(v)
 	staleThresholds := staleTodoThresholdsOf(v)
-	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), ConversationGroupsConditional: convtags.GroupWritesSupported(s.store()), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(), FeatureChannels: featurechanneladapt.Channels(v.UILabs, v.Record, s.healthOn()),
+	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), DirectionLimit: leadersMost, ConversationGroupsConditional: convtags.GroupWritesSupported(s.store()), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(), FeatureChannels: featurechanneladapt.Channels(v.UILabs, v.Record, s.healthOn()),
 		InternalFleetAutonomy:         s.hello(ctx).Assistant.InternalFleetAutonomy,
 		TodoReadMetadata:              todoReadMetadataOf(v),
 		ApprovalPlainExplain:          v.ApprovalPlainExplain != nil && *v.ApprovalPlainExplain,
@@ -1647,6 +1657,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		AutopullIdleDirections:          autopullIdleDirectionsOf(v),
 		AutopullReplenishIdleDirections: autopullReplenishIdleDirectionsOf(v),
 		PrioritizeOwnerRequests:         prioritizeOwnerRequestsOf(v),
+		SwitchReferenceHandoff:          settings.BoolOn(v.SwitchReferenceHandoff),
 		CoveredByTask:                   coveredByTaskOn(v),
 		MainBackgroundFolded:            quietOn(v.MainBackgroundFolded),
 		FoldRoutineRelayReplies:         v.foldRoutineRelayReplies(),
@@ -1727,6 +1738,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		SupervisionDigestEnabled:       supervisionDigestSwitchOn(v),
 		SupervisionTodoIntervalMinutes: supervisionTodoIntervalMinutesOf(v),
 		SupervisionDedupWindowMinutes:  supervisionDedupWindowMinutesOf(v),
+		SupervisionDirectionDenoise:    settings.BoolOn(v.SupervisionDirectionDenoise),
 		StaleTodoEnabled:               staleTodoEnabled(v),
 		StaleTodoAfterMinutes:          int(staleThresholds.Supervisor / time.Minute),
 		StaleTodoUnstartedAfterMinutes: int(radar.EarlyThreshold(v.StaleTodoUnstartedAfterMinutes) / time.Minute),

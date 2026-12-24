@@ -26,18 +26,15 @@ import (
 	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
 )
 
-// loop checks for releases (a minute after starting, then every hour) and installs one when updating itself is
-// on and the release is newer and not a build that went back. Each check first brings the Android app the phones
-// update from to the release's (syncAndroid): before, so an install's restart does not cut its download short.
+// loop checks for releases (a minute after starting, then at the configured interval) and installs one when updating
+// itself is on and the release is newer and not a build that went back. Each check first brings the Android app the
+// phones update from to the release's (syncAndroid): before, so an install's restart does not cut its download short.
 func (u *updater) loop(ctx context.Context) {
-	wait := updateFirstCheck
+	timer := updateprogram.NewCheckTimer()
 	for {
-		select {
-		case <-ctx.Done():
+		if !timer.Wait(ctx, u.checkScheduleCh, updateFirstCheck, u.checkScheduleState) {
 			return
-		case <-time.After(wait):
 		}
-		wait = updateCheckEvery
 		// One scheduler serves both channels. A channel selected after startup is
 		// picked up here too; development updates never fetch mobile artifacts.
 		if !u.selectedDevelopment() {
@@ -166,7 +163,7 @@ func (u *updater) performCheck(ctx context.Context, preview, dev bool) (*update.
 	}
 	target, sourceErr := u.releaseTarget()
 	src := target.source
-	source := src.url
+	source := src.URL
 	if sourceErr != nil {
 		u.setCheckState("failed", sourceErr.Error())
 		return nil, sourceErr
@@ -232,7 +229,7 @@ func (u *updater) performCheck(ctx context.Context, preview, dev bool) (*update.
 func (u *updater) noteBehind(src updateSource, m *update.Manifest) {
 	note := ""
 	if u.h.build.Behind(m) {
-		note = fmt.Sprintf("%s %d", src.url, m.Build)
+		note = fmt.Sprintf("%s %d", src.URL, m.Build)
 	}
 	u.mu.Lock()
 	again := note == u.behindNote
@@ -242,12 +239,12 @@ func (u *updater) noteBehind(src updateSource, m *update.Manifest) {
 		return
 	}
 	from := "built in"
-	if src.from == updateFromConfig {
+	if src.From == updateFromConfig {
 		from = "hub.json update.url"
 	}
 	u.h.logf("update: the update source %s (%s) has nothing newer than %s (build %d), older than this hub's %s: it looks stopped, "+
 		"so neither this hub nor its phones get updates from it; hub.json update.url sets another (docs/operations/hub-update.md \"Update source\")",
-		src.url, from, m.Version, m.Build, u.h.version)
+		src.URL, from, m.Version, m.Build, u.h.version)
 }
 
 // syncAndroid keeps apps/android, which the phones update from (androidapp.go), at the Android app the release
@@ -255,7 +252,7 @@ func (u *updater) noteBehind(src updateSource, m *update.Manifest) {
 // one. It logs an APK it took, and a failure once, until what it finds changes (not every hour).
 func (u *updater) syncAndroid(ctx context.Context) {
 	target, sourceErr := u.releaseTarget()
-	source := target.source.url
+	source := target.source.URL
 	if sourceErr != nil {
 		u.mu.Lock()
 		if u.developmentLocked() || u.betaLocked() != target.beta {
@@ -337,7 +334,7 @@ func (u *updater) freshRelease(ctx context.Context) {
 		return
 	}
 	target, sourceErr := u.releaseTargetLocked()
-	if sourceErr != nil || target.source.url == "" {
+	if sourceErr != nil || target.source.URL == "" {
 		u.mu.Unlock()
 		if sourceErr != nil {
 			u.h.logf("update: beta source: %v", sourceErr)
@@ -354,9 +351,9 @@ func (u *updater) freshRelease(ctx context.Context) {
 	}
 	cctx, cancel := context.WithTimeout(ctx, releaseRefreshLimit)
 	defer cancel()
-	r, err := update.CheckChannel(cctx, u.client, target.source.url, target.channel, u.h.build.Edition)
+	r, err := update.CheckChannel(cctx, u.client, target.source.URL, target.channel, u.h.build.Edition)
 	if err == nil && target.beta {
-		r.Source = update.BetaReleaseBase(target.source.url, r.Manifest)
+		r.Source = update.BetaReleaseBase(target.source.URL, r.Manifest)
 		if r.Source == "" {
 			err = errInvalidBetaVersion
 		}
@@ -546,7 +543,7 @@ func (u *updater) candidatePreflight(ctx context.Context, r *update.Published, b
 		deps.Inventory = u.h
 		deps.InstallSource = func(m *update.Manifest) (string, error) {
 			source, err := u.installSource(m)
-			return source.url, err
+			return source.URL, err
 		}
 	}
 	return updateprogram.CandidatePreflight(ctx, r, bin, deps)
@@ -645,11 +642,7 @@ type updateCheckID struct{ value string }
 
 func (id updateCheckID) MarshalText() ([]byte, error) { return []byte(id.value), nil }
 
-type updateCheckProgress struct {
-	ID      updateCheckID       `json:"check_id"`
-	Stage   updateprogram.Stage `json:"check_stage"`
-	Version string              `json:"candidate_version,omitempty"`
-}
+type updateCheckProgress = updateprogram.CheckProgress
 
 type updateCheckKey struct{}
 
@@ -709,7 +702,7 @@ func (u *updater) reserveCheck(ctx context.Context, options updateCheckOptions) 
 		job = &updateCheckRun{
 			done: make(chan struct{}), generation: u.opGen, preview: options.preview, dev: u.developmentLocked(),
 			auto: u.autoLocked(), requester: requester, http: options.fromHTTP, applyAuto: options.autoAfter,
-			progress:   updateCheckProgress{ID: updateCheckID{randomHex(16)}, Stage: updateprogram.Resolving()},
+			progress:   updateCheckProgress{ID: randomHex(16), Stage: updateprogram.Resolving()},
 			requesters: []upgradeRequester{requester},
 		}
 		u.checkRun = job
@@ -739,7 +732,7 @@ func (u *updater) retainCheckLocked(job *updateCheckRun, now time.Time) {
 
 func (u *updater) findCheckLocked(id updateCheckID, now time.Time) *updateCheckRun {
 	for _, job := range u.checkReads {
-		if job.progress.ID == id && (job.finishedAt.IsZero() || now.Sub(job.finishedAt) < checkReadFor) {
+		if job.progress.ID == id.value && (job.finishedAt.IsZero() || now.Sub(job.finishedAt) < checkReadFor) {
 			return job
 		}
 	}
@@ -808,56 +801,6 @@ func (job *updateCheckRun) wait(ctx context.Context) error {
 	}
 }
 
-func (u *updater) writeAsyncCheck(w http.ResponseWriter, r *http.Request, job *updateCheckRun, brief bool) {
-	w.Header().Set("Cache-Control", "no-store")
-	if brief && !updateprogram.WaitForReply(r.Context(), job.done) {
-		return
-	}
-	lang := u.h.requestLang(r)
-	u.mu.Lock()
-	progress := job.progress
-	done := !job.finishedAt.IsZero()
-	err := job.err
-	view, ok := job.views[lang]
-	if !ok {
-		view, ok = job.views[i18n.Fallback]
-	}
-	u.mu.Unlock()
-	if !done {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusAccepted)
-		writeJSON(w, progress)
-		return
-	}
-	if ok {
-		u.writeCheckResult(w, r, err, &view)
-	} else {
-		u.writeCheckResult(w, r, err, nil)
-	}
-}
-
-func (u *updater) writeCheckResult(w http.ResponseWriter, r *http.Request, err error, view *updateView) {
-	if err != nil && !errors.Is(err, errNotRelease) {
-		if errors.Is(err, errUpgradeRecovery) {
-			if view == nil {
-				u.writeUpdateConflict(w, r, err)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusConflict)
-			writeJSON(w, view)
-			return
-		}
-		writeErr(w, http.StatusBadGateway, err)
-		return
-	}
-	if view == nil {
-		current := u.viewIn(u.h.requestLang(r))
-		view = &current
-	}
-	writeJSON(w, view)
-}
-
 // layerInputs gathers what the status layers merge: the online managers' switch objects and the computers' deploy
 // states. It takes the roster's and the machine list's own locks, so no update lock may be held when it is called.
 func (h *Hub) layerInputs() ([]updatelayers.ManagerInput, []updatelayers.NodeInput) {
@@ -882,11 +825,8 @@ func (u *updater) layersLocked(now time.Time, managers []updatelayers.ManagerInp
 	if r := u.release; r != nil && r.Manifest != nil {
 		to = assistantwire.SwitchVersion{Version: r.Manifest.Version, Build: r.Manifest.Build}
 	}
-	var busy []assistantwire.SwitchRef
-	for _, b := range u.busy {
-		busy = append(busy, assistantwire.SwitchRef{Kind: assistantwire.SwitchRefConversation, ID: assistantwire.SwitchRefID(b.SessionID), Title: b.Title})
-	}
-	hub := updatelayers.NewHubInput(u.state, assistantwire.SwitchVersion{Version: u.h.version, Build: u.h.build.Number}, to, busy, nil)
+	hub := updatelayers.NewHubInput(u.state, assistantwire.SwitchVersion{Version: u.h.version, Build: u.h.build.Number}, to,
+		updateprogram.SwitchBlocks(u.busy), nil)
 	l := updatelayers.Build(now, "", 0, to, hub, managers, nodes)
 	u.layerSince.Stamp(l.Items, now)
 	first := u.layerEpoch == ""
@@ -945,4 +885,71 @@ func controlledDatabaseTarget(cfg *Config, part string) (backup.Target, error) {
 		StartsBuiltin: cfg.Assistant.StartsBuiltin(),
 		ServiceBound:  cfg.Assistant.ServiceBound(),
 	}, part)
+}
+
+// routesDeps exposes the locked updater state the update API's HTTP layer needs. Route patterns, decoding and
+// response envelopes live in updateprogram; nothing here registers a route or writes a response.
+func (u *updater) routesDeps() updateprogram.RoutesDeps {
+	return updateprogram.RoutesDeps{
+		Load:            u.load,
+		View:            func(r *http.Request) updateprogram.StatusView { return u.viewIn(u.h.requestLang(r)) },
+		Admit:           func() { _ = u.admitUpdate() },
+		Cancel:          u.requestCancel,
+		BroadcastStatus: u.broadcastStatus,
+		CheckObjectKeys: checkUniqueObjectKeys,
+		Backups:         u.developmentBackups,
+		BrowseBackup:    u.browseDevelopmentBackup,
+		BeginRestore:    u.beginDevelopmentRestore,
+		BeginTarget:     u.beginTarget,
+		ApplySettings:   u.applyUpdateSettings,
+		ReserveCheck: func(ctx context.Context, in updateprogram.CheckOptions) (*updateprogram.CheckJob, bool, error) {
+			job, start, err := u.reserveCheck(ctx, updateCheckOptions{
+				preview: in.Preview, fromHTTP: in.FromHTTP, async: in.Async, autoAfter: in.AutoAfter,
+			})
+			if job == nil {
+				return nil, start, err
+			}
+			return u.routeCheckJob(job), start, err
+		},
+		FindCheck: func(id string) *updateprogram.CheckJob {
+			u.mu.Lock()
+			job := u.findCheckLocked(updateCheckID{value: id}, time.Now())
+			u.mu.Unlock()
+			if job == nil {
+				return nil
+			}
+			return u.routeCheckJob(job)
+		},
+		History: func() []updateprogram.HistoryRecord {
+			u.mu.Lock()
+			out := slices.Clone(u.settings.History)
+			u.mu.Unlock()
+			return out
+		},
+		LayerDetail: u.layerDetail,
+	}
+}
+
+// routeCheckJob binds one check run's done channel, locked view snapshot and background finish to the HTTP handle.
+func (u *updater) routeCheckJob(job *updateCheckRun) *updateprogram.CheckJob {
+	return updateprogram.NewCheckJob(job.done, func(r *http.Request) updateprogram.CheckState {
+		lang := u.h.requestLang(r)
+		u.mu.Lock()
+		progress := updateprogram.CheckProgress{
+			ID: job.progress.ID, Stage: job.progress.Stage, Version: job.progress.Version,
+		}
+		done := !job.finishedAt.IsZero()
+		err := job.err
+		view, ok := job.views[lang]
+		if !ok {
+			view, ok = job.views[i18n.Fallback]
+		}
+		u.mu.Unlock()
+		state := updateprogram.CheckState{Progress: progress, Done: done, Err: err}
+		if ok {
+			v := view
+			state.View = &v
+		}
+		return state
+	}, func(ctx context.Context) { u.finishHTTPCheck(ctx, job) })
 }

@@ -397,10 +397,11 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     );
     const validCategories = new Set(Object.values(SETTINGS_CATEGORY_GROUPS).flat());
 
-    expect(WORKBENCH_REGIONS.length).toBe(52);
+    expect(WORKBENCH_REGIONS.length).toBe(54);
     for (const id of [
       "core/agents.launch-bar",
       "core/composer.trailing-actions",
+      "core/composer.draft-tools",
       "core/composer.attachments-menu",
       "core/conversation.checkpoint-fork",
       "core/conversation.background-drawer",
@@ -410,6 +411,7 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
       "core/usage.task-outcomes",
       "core/media.online-meetings",
       "core/media.health-starter",
+      "core/tasks.direction-okr",
       "core/navigation.sidebar-hover-card",
       "core/navigation.sidebar-agents",
       "core/navigation.sidebar-footer",
@@ -499,11 +501,11 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
       "core/navigation.conversation-direction-todos": "pinned",
       "core/navigation.conversation-direction-details": "pinned",
       "core/navigation.conversation-row-todo-tag": "pinned",
-      "core/navigation.conversation-row-machine": "pinned",
+      "core/navigation.conversation-row-machine": "hidden",
       "core/navigation.conversation-row-origin": "pinned",
       "core/navigation.conversation-row-timestamp": "pinned",
       "core/navigation.conversation-row-secondary-hints": "pinned",
-      "core/navigation.conversation-row-direction-badge": "hidden",
+      "core/navigation.conversation-row-direction-badge": "pinned",
     });
     const hoverCardRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/navigation.sidebar-hover-card")!;
     expect(hoverCardRegion.items.filter((i) => !i.hostProtected).map((i) => [i.id, i.defaultVisibility])).toEqual([
@@ -757,9 +759,16 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(host.querySelector('[data-testid="uil-preview-agents"]')).not.toBeNull();
     expect(host.querySelector('[data-uil-slot="core/agents.directory-actions"]')).not.toBeNull();
     expect(host.querySelector('[data-uil-slot="core/agents.row-menu"]')).not.toBeNull();
-    expect(host.querySelector('[data-uil-slot="core/agents.worktree-actions"]')).not.toBeNull();
     expect(host.querySelector('[data-uil-slot="core/agents.history-actions"]')).not.toBeNull();
+
+    await pickScene("new_agent");
+    expect(host.querySelector('[data-testid="uil-preview-new-agent"]')).not.toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/agents.launch-bar"]')).not.toBeNull();
+
+    await pickScene("workspace_board");
+    expect(host.querySelector('[data-testid="uil-preview-workspace-board"]')).not.toBeNull();
     expect(host.querySelector('[data-uil-slot="core/agents.workspace-board-toolbar"]')).not.toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/agents.worktree-actions"]')).not.toBeNull();
 
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-testid="uil-scope-trigger"]')!.click();
@@ -1190,10 +1199,10 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await flush();
 
     // Non-fullscreen Feed shows all enabled public regions + 1 assistant-private Saved Prompts region;
-    // the 3 module-only regions (trailing-actions/voice, online-meetings/recording, health-starter/health)
-    // stay hidden when their modules are not registered/enabled.
+    // the 4 module-only regions (trailing-actions/voice, online-meetings/recording, health-starter/health,
+    // direction-okr/task-workspace) stay hidden when their modules are not registered/enabled.
     // Filter to "agents" narrows to 6 regions, and "workspace" narrows to 18 enabled regions.
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(WORKBENCH_REGIONS.length - 3 + 1);
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(WORKBENCH_REGIONS.length - 4 + 1);
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="agents"]')!.click();
     });
@@ -2289,11 +2298,12 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     const agentsRowEntries = [
       webEntry("core/agents.row-seen", "more"),
       webEntry("core/agents.row-promote-unread", "hidden"),
+      webEntry("core/agents.row-attach", "more"),
+      webEntry("core/agents.row-open-spatial", "more"),
+      webEntry("core/agents.row-open-split", "more"),
+      webEntry("core/agents.row-pin", "more"),
+      webEntry("core/agents.row-select", "hidden"),
       ...[
-        "core/agents.row-attach",
-        "core/agents.row-open-spatial",
-        "core/agents.row-open-split",
-        "core/agents.row-pin",
         "core/agents.row-rename",
         "core/agents.row-mute",
         "core/agents.row-hand-off",
@@ -2423,22 +2433,26 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // The leader timeline retirement (#35466) leaves 13 default-hidden controls; the
     // task outcomes settings row and core/message.background-activity (default hidden =
     // folded, #36137) each add one, core/message.add-to-outline (#38708) adds one,
-    // and core/files.touched-only adds one, so the merged total is 17.
-    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("17");
+    // core/files.touched-only, the chat header tag group, core/agents.row-select and draft preview each add one,
+    // and graduating core/agents.launch-bar (#40162) lowers its 3 secondary options to hidden by default.
+    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("23");
     expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
-    // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, and Keep in Unread are all opt-in.
+    // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, Keep in Unread, and Select are all opt-in.
     expect(host.querySelector('[data-vis-btn="core/agents.row-promote-unread:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector('[data-vis-btn="core/agents.row-select:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/inbox.handoff-images:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.auto-rename:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
-    expect(host.querySelector('[data-vis-btn="core/navigation.conversation-row-direction-badge:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector('[data-vis-btn="core/navigation.conversation-row-machine:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector('[data-vis-btn="core/navigation.conversation-row-direction-badge:pinned"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/composer.follow-up-mode:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector('[data-vis-btn="core/composer.draft-preview:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.direction-handoff:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector(`[data-vis-btn="${CONVERSATION_CHAT_WIDTH}:hidden"]`)?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-default-hidden-badge="core/navigation.fullscreen"]')).not.toBeNull();
     expect(host.querySelector('[data-default-hidden-badge="core/files.preview-reload"]')).not.toBeNull();
     expect(host.querySelector('[data-default-hidden-badge="core/agents.directory-search"]')).toBeNull();
 
-    // Switch preview to Agents scene -> all 5 regions render real controls (11 / 17 / 10 / 5 / 5), zero empty shells!
+    // Switch preview to Agents scene -> pure directory, row menu, and history regions render with pinned exposed and `more` tucked into overflow menus!
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-testid="uil-scene-trigger"]')!.click();
     });
@@ -2446,11 +2460,20 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       host.querySelector<HTMLButtonElement>('[data-scene-btn="agents"]')!.click();
     });
     await flush();
+    expect(host.querySelectorAll('[data-uil-slot="core/agents.directory-actions"] [data-ui-placement]')).toHaveLength(7);
+    expect(host.querySelector('[data-testid="uil-agents-dir-more"]')).not.toBeNull();
+    expect(host.querySelectorAll('[data-uil-slot="core/agents.row-menu"] [data-ui-placement]')).toHaveLength(7);
+    expect(host.querySelector('[data-testid="uil-agents-row-more-toggle"]')).not.toBeNull();
+    expect(host.querySelectorAll('[data-uil-slot="core/agents.history-actions"] [data-ui-placement]')).toHaveLength(4);
+    expect(host.querySelector('[data-testid="uil-agents-history-more"]')).not.toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/agents.launch-bar"]')).toBeNull();
+    expect(host.querySelector('[data-uil-slot="core/agents.workspace-board-toolbar"]')).toBeNull();
+
+    // Expanding Directory overflow menu makes all 11 unadopted controls reachable (7 exposed + 4 in menu).
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-agents-dir-more"]')!.click();
+    });
     expect(host.querySelectorAll('[data-uil-slot="core/agents.directory-actions"] [data-ui-placement]')).toHaveLength(11);
-    expect(host.querySelectorAll('[data-uil-slot="core/agents.row-menu"] [data-ui-placement]')).toHaveLength(17);
-    expect(host.querySelectorAll('[data-uil-slot="core/agents.worktree-actions"] [data-ui-placement]')).toHaveLength(10);
-    expect(host.querySelectorAll('[data-uil-slot="core/agents.history-actions"] [data-ui-placement]')).toHaveLength(5);
-    expect(host.querySelectorAll('[data-uil-slot="core/agents.workspace-board-toolbar"] [data-ui-placement]')).toHaveLength(5);
 
     // Click Agents Directory zone on canvas -> opens Region Quick-Edit Popover; hiding an unadopted entry emits single atomic [adopt_recommendation, set_visibility] PATCH!
     const agentsDirZone = host.querySelector<HTMLElement>('[data-uil-slot="core/agents.directory-actions"]')!;
@@ -3297,11 +3320,11 @@ describe("InterfaceLayoutPage runtime behavior", () => {
               webEntry("core/navigation.conversation-direction-todos", "pinned"),
               webEntry("core/navigation.conversation-direction-details", "pinned"),
               webEntry("core/navigation.conversation-row-todo-tag", "pinned"),
-              webEntry("core/navigation.conversation-row-machine", "pinned"),
+              webEntry("core/navigation.conversation-row-machine", "hidden"),
               webEntry("core/navigation.conversation-row-origin", "pinned"),
               webEntry("core/navigation.conversation-row-timestamp", "pinned"),
               webEntry("core/navigation.conversation-row-secondary-hints", "pinned"),
-              webEntry("core/navigation.conversation-row-direction-badge", "hidden"),
+              webEntry("core/navigation.conversation-row-direction-badge", "pinned"),
             ],
           },
           {
@@ -3351,7 +3374,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush(12);
 
-    // 1. All 11 new sidebar-conversations elements render in the 1:1 sidebar preview.
+    // 1. All 11 default-pinned sidebar-conversations elements render in the 1:1 sidebar preview.
     for (const id of [
       "core/navigation.conversation-pinned-section",
       "core/navigation.conversation-tag-groups",
@@ -3360,25 +3383,25 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       "core/navigation.conversation-direction-todos",
       "core/navigation.conversation-direction-details",
       "core/navigation.conversation-row-todo-tag",
-      "core/navigation.conversation-row-machine",
+      "core/navigation.conversation-row-direction-badge",
       "core/navigation.conversation-row-origin",
       "core/navigation.conversation-row-timestamp",
       "core/navigation.conversation-row-secondary-hints",
     ]) {
       expect(host.querySelector(`[data-ui-placement="${id}"]`), `preview renders ${id}`).not.toBeNull();
     }
-    // Direction badge defaults hidden and stays absent from the 1:1 preview until Show hidden or explicit opt-in.
-    expect(host.querySelector('[data-ui-placement="core/navigation.conversation-row-direction-badge"]')).toBeNull();
+    // Machine badge defaults hidden and stays absent from the 1:1 preview until Show hidden or explicit opt-in.
+    expect(host.querySelector('[data-ui-placement="core/navigation.conversation-row-machine"]')).toBeNull();
     const showHiddenBtn = host.querySelector<HTMLButtonElement>('[data-testid="uil-show-hidden-toggle"]')!;
     expect(showHiddenBtn).not.toBeNull();
     await act(async () => showHiddenBtn.click());
     await flush();
-    const ghostDirBadge = host.querySelector<HTMLButtonElement>('[data-ui-placement="core/navigation.conversation-row-direction-badge"]')!;
-    expect(ghostDirBadge).not.toBeNull();
-    expect(ghostDirBadge.dataset.uiGhost).toBe("true");
-    await act(async () => ghostDirBadge.click());
+    const ghostMachineBadge = host.querySelector<HTMLButtonElement>('[data-ui-placement="core/navigation.conversation-row-machine"]')!;
+    expect(ghostMachineBadge).not.toBeNull();
+    expect(ghostMachineBadge.dataset.uiGhost).toBe("true");
+    await act(async () => ghostMachineBadge.click());
     await flush();
-    expect(host.querySelector<HTMLElement>('[data-ui-placement="core/navigation.conversation-row-direction-badge"]')?.dataset.uiFocused).toBe("true");
+    expect(host.querySelector<HTMLElement>('[data-ui-placement="core/navigation.conversation-row-machine"]')?.dataset.uiFocused).toBe("true");
     await act(async () => showHiddenBtn.click());
     await flush();
 
@@ -3853,7 +3876,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(conflictBanner?.textContent).toContain("Newer changes were made elsewhere");
   });
 
-  it("renders core/message.background-activity 1:1 preview in ChatScene and commits global hidden/pinned PATCH on direct click (#36137)", async () => {
+  it("redirects the core/message.background-activity anchor in ChatScene straight to the Background & Timeline scene without firing a legacy PATCH (#37328 Slice 3)", async () => {
     const processRegion = uIPlacementRegionID("core/message.process-blocks");
     const bgId = uIPlacementID("core/message.background-activity");
     const globalScope = uIPlacementScope("global");
@@ -3863,44 +3886,36 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       visibility,
       binding: { hosts: ["web"] },
     });
-    const baseEntries = (bgVis: "hidden" | "pinned") => [
-      webEntry(bgId, bgVis),
+    const baseEntries = [
+      webEntry(bgId, "hidden"),
       webEntry("core/message.thinking-block", "pinned"),
       webEntry("core/message.work-steps", "pinned"),
       webEntry("core/message.answer-body", "pinned"),
       webEntry("core/message.turn-sources", "pinned"),
       webEntry("core/message.turn-changes", "pinned"),
     ];
-    const makeBgSnapshot = (rev: string, bgVis: "hidden" | "pinned"): PublicPlacements => ({
+    const snap: PublicPlacements = {
       layout: {
         owner: OWNER,
-        revision: uIPlacementRevision(rev),
-        baseline: [{ region_id: processRegion, scope: globalScope, entries: baseEntries("hidden") }],
-        overrides: bgVis === "pinned"
-          ? [{ region_id: processRegion, scope: globalScope, entries: [{ id: bgId, visibility: "pinned" }] }]
-          : [],
+        revision: uIPlacementRevision("rev-bg-redirect"),
+        baseline: [{ region_id: processRegion, scope: globalScope, entries: baseEntries }],
+        overrides: [],
       },
       recommendation: {
-        digest: "digest-bg-phase2",
-        baseline: [{ region_id: processRegion, scope: globalScope, entries: baseEntries("hidden") }],
+        digest: "digest-bg-redirect",
+        baseline: [{ region_id: processRegion, scope: globalScope, entries: baseEntries }],
         entry_choices: [{ scope: globalScope, region_id: processRegion, id: bgId, visibilities: ["hidden", "pinned"] }],
       },
       effective: [
-        { region_id: processRegion, scope: globalScope, entries: baseEntries(bgVis) },
-        { region_id: processRegion, scope: webRegular, entries: baseEntries(bgVis) },
+        { region_id: processRegion, scope: globalScope, entries: baseEntries },
+        { region_id: processRegion, scope: webRegular, entries: baseEntries },
       ],
-    });
+    };
 
     const patches: UIPlacementPatch[] = [];
-    const { setCurrent } = await seedLivePlacements(makeBgSnapshot("rev-bg-1", "hidden"), (patch) => {
+    await seedLivePlacements(snap, (patch) => {
       patches.push(patch);
-      const setVisOp = patch.operations.find(
-        (op): op is Extract<UIPlacementOp, { op: "set_visibility" }> => op.op === "set_visibility" && op.target.id === bgId,
-      );
-      const nextVis = setVisOp?.visibility === "pinned" ? "pinned" : "hidden";
-      const nextSnap = makeBgSnapshot(`rev-bg-${patches.length + 1}`, nextVis);
-      setCurrent(nextSnap);
-      return Response.json({ layout: nextSnap.layout, recommendation: nextSnap.recommendation });
+      return Response.json({ layout: snap.layout, recommendation: snap.recommendation });
     });
 
     await act(async () => {
@@ -3908,43 +3923,30 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush(12);
 
-    // 1. Default hidden renders folded 1:1 background activity preview even with showHidden=false.
-    const bgBtn = () => host.querySelector<HTMLButtonElement>('[data-testid="uil-preview-background-activity"]')!;
-    expect(bgBtn()).not.toBeNull();
-    expect(bgBtn().dataset.bgActivityState).toBe("folded");
+    // 1. ChatScene renders the compatibility redirect anchor (no legacy expanded preview).
+    const bgBtn = host.querySelector<HTMLButtonElement>('[data-testid="uil-preview-background-activity"]')!;
+    expect(bgBtn).not.toBeNull();
+    expect(bgBtn.dataset.bgActivityRedirect).toBe("true");
     expect(host.querySelector('[data-testid="uil-preview-background-activity-expanded"]')).toBeNull();
 
-    // 2. Direct click expands to pinned and dispatches a single global set_visibility PATCH.
-    await act(async () => bgBtn().click());
-    await flush(14);
-    expect(patches).toHaveLength(1);
-    expect(patches[0].operations).toEqual([
-      { op: "set_visibility", target: { scope: "global", region_id: processRegion, id: bgId }, visibility: "pinned" },
-    ]);
-    assertValidWireOp(patches[0].operations[0]!);
-    expect(bgBtn().dataset.bgActivityState).toBe("expanded");
-    expect(host.querySelector('[data-testid="uil-preview-background-activity-expanded"]')).not.toBeNull();
-
-    // 3. Second direct click folds back to hidden via global set_visibility PATCH.
-    await act(async () => bgBtn().click());
-    await flush(14);
-    expect(patches).toHaveLength(2);
-    expect(patches[1].operations).toEqual([
-      { op: "set_visibility", target: { scope: "global", region_id: processRegion, id: bgId }, visibility: "hidden" },
-    ]);
-    expect(bgBtn().dataset.bgActivityState).toBe("folded");
-
-    // 4. RegionQuickPopover shows semantic folded/expanded toggle labels and disables reorder arrows on background-activity.
+    // 2. RegionQuickPopover still exposes process-blocks region controls cleanly.
     const processZone = host.querySelector<HTMLElement>('[data-uil-slot="core/message.process-blocks"]')!;
     await act(async () => processZone.click());
     await flush();
     const pop = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
     const bgRow = pop.querySelector<HTMLElement>(`[data-rpop-row="${bgId}"]`)!;
     expect(bgRow).not.toBeNull();
-    expect(bgRow.querySelector(`[data-rpop-vis="${bgId}:hidden"]`)?.textContent).toBe("Folded");
-    expect(bgRow.querySelector(`[data-rpop-vis="${bgId}:pinned"]`)?.textContent).toBe("Expanded");
     expect(bgRow.querySelector<HTMLButtonElement>(`[data-rpop-move="${bgId}:up"]`)?.disabled).toBe(true);
     expect(bgRow.querySelector<HTMLButtonElement>(`[data-rpop-move="${bgId}:down"]`)?.disabled).toBe(true);
+
+    // 3. Clicking the redirect anchor switches directly to the independent Background & Timeline scene with 0 legacy PATCHes.
+    await act(async () => bgBtn.click());
+    await flush(14);
+    expect(patches).toHaveLength(0);
+    const sceneTrigger = host.querySelector<HTMLElement>('[data-testid="uil-scene-trigger"]')!;
+    expect(sceneTrigger.dataset.activeScene).toBe("timeline");
+    // Older Hub without recommendation.timeline degrades gracefully to read-only notice without crashing.
+    expect(host.querySelector('[data-testid="uil-timeline-unsupported"]')).not.toBeNull();
   });
 
   it("hides the Compact Focus preset trigger on older Hubs without presets and previews, applies, conflicts, and undoes cleanly (#36368)", async () => {

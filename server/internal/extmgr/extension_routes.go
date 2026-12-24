@@ -425,6 +425,7 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 	h.eventGrantRoutes(api, full)
 	h.assistantDataRoutes(api, full)
 	h.workspaceRoutes(api, full)
+	h.writeApprovalRoutes(api, full)
 	// Installing, upgrading and removing run or delete code on this machine: the master token over loopback only.
 	owner := func(f http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -447,6 +448,14 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		if req.Action != "" && !req.Action.Valid() || req.TimeoutMS < 0 || req.TimeoutMS > int(maxDrainTimeout.Milliseconds()) {
 			writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", errors.New("invalid drain action or timeout"))
 			return
+		}
+		if req.RecordingWriter != "" {
+			manager := r.URL.Query().Get("manager")
+			if manager == "" || manager != h.opts.ManagerID || len(req.ExtensionIDs) != 1 ||
+				string(req.ExtensionIDs[0]) != recordingExtensionID || req.Action == extension.DrainActionResume {
+				writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", errors.New("invalid recording writer trial request"))
+				return
+			}
 		}
 		req.Reason = "manager_roll"
 		writeJSON(w, h.DrainExtensions(r.Context(), req))
@@ -821,7 +830,7 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		writeExtensionJSON(w, r, detailOut(r, ps().detail(r.Context(), p)))
 	}))
 	api.HandleFunc("DELETE /api/v1/extensions/{id}/-/{$}", func(w http.ResponseWriter, r *http.Request) {
-		if !marketOr(w, r, fromMarket(r)) {
+		if !marketOr(w, r, func() bool { return deviceCanUninstall(ps().reg.Snapshot(r.PathValue("id"))) }) {
 			return
 		}
 		id, q, who := r.PathValue("id"), r.URL.Query(), actorOr(r, "personad extension")

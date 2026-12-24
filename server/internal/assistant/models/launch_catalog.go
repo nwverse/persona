@@ -348,6 +348,10 @@ func (c *Component) modelStartDefaults(ctx context.Context, skipModel bool) assi
 	if err != nil {
 		return assistantwire.LaunchDefaultsInput{}
 	}
+	return launchDefaults(b, skipModel)
+}
+
+func launchDefaults(b assistantwire.ModelBinding, skipModel bool) assistantwire.LaunchDefaultsInput {
 	launcher, _ := strings.CutPrefix(b.Provider, "launcher.")
 	out := assistantwire.LaunchDefaultsInput{Launcher: launcher, Effort: b.Effort, Capability: b.PermissionMode}
 	if !skipModel && b.Model != "" && proto.ValidModelID(b.Model) {
@@ -1465,8 +1469,19 @@ func (c *Component) selectLaunch(ctx context.Context, req *LaunchResolveReq, dra
 		}
 	}
 	rolesEnabled := !personStart(ctx) && !req.KeepLegacyDefaults && c.collaborationRolesEnabled(ctx)
+	guest, err := c.visitorLaunchDefaults(ctx, targetMachine, *req, draftIn)
+	if err != nil {
+		return launchSelection{}, err
+	}
 	var modelDefs assistantwire.LaunchDefaultsInput
-	if !rolesEnabled {
+	if guest != nil {
+		modelDefs = *guest
+		// A model alone from the space may belong to a different launcher.
+		// Keep the guest pair together for both placement and launch.
+		if guest.Launcher != "" && !hasLaunchSelection(spaceDefs.Launcher, spaceDefs.Runtime, spaceDefs.Channel) {
+			spaceDefs.Model = ""
+		}
+	} else if !rolesEnabled {
 		modelDefs = c.modelStartDefaults(ctx, req.SkipModelDefaults)
 	} else if req.TaskDispatch && req.EntryPoint == "task_plan" && !req.IgnorePresetPermission {
 		// A role supplies its own engine and model. With no role or space permission
@@ -1476,7 +1491,7 @@ func (c *Component) selectLaunch(ctx context.Context, req *LaunchResolveReq, dra
 	if pinned { // the agent.new default's model and effort are another launcher's
 		modelDefs.Model, modelDefs.Effort = "", ""
 	}
-	if !rolesEnabled && !pinned {
+	if !rolesEnabled && !pinned && guest == nil {
 		// A start that chose nothing itself joins the profile's balanced pool, when it has one (balanced_default_tier.go);
 		// a direction lead's pin comes first.
 		if tier := c.autoBalancedPreset(ctx, *req, draftIn, spaceDefs); tier != "" {
@@ -1507,6 +1522,10 @@ func (c *Component) selectLaunch(ctx context.Context, req *LaunchResolveReq, dra
 		if rolesEnabled && (useDefaultRole || req.retryDefaultRole) && !hasLaunchSelection(facts.Launcher, facts.runtimeOverride, facts.channelOverride) {
 			facts.Launcher = strings.TrimSpace(spaceDefs.Launcher)
 			facts.runtimeOverride, facts.channelOverride = strings.TrimSpace(spaceDefs.Runtime), strings.TrimSpace(spaceDefs.Channel)
+			// Constrain an automatic role to the guest binding without dropping the role's read-only policy.
+			if guest != nil && !hasLaunchSelection(facts.Launcher, facts.runtimeOverride, facts.channelOverride) {
+				facts.Launcher, facts.Model = guest.Launcher, guest.Model
+			}
 		}
 		picked, err := c.PickTierCandidate(ctx, draftIn.Preset, facts)
 		if err != nil {
@@ -1523,6 +1542,11 @@ func (c *Component) selectLaunch(ctx context.Context, req *LaunchResolveReq, dra
 				draftIn.Model = picked.ResolvedModel
 			}
 			if !picked.Bypass {
+				// A matching role retains its configured model in Tier. Use the
+				// guest model the candidate check accepted for this launch.
+				if guest != nil && picked.ResolvedModel != "" {
+					picked.Tier.Model = picked.ResolvedModel
+				}
 				pi := launchadapt.BuildPresetInput(assistantwire.PresetMergeInput{
 					Name: picked.Name, Description: picked.description, Launcher: picked.Tier.Launcher, Model: picked.Tier.Model,
 					Effort: picked.Tier.Effort, Speed: picked.Tier.Speed, PermissionMode: picked.Tier.PermissionMode,

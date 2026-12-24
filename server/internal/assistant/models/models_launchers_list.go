@@ -376,9 +376,14 @@ func (c *Component) machineLauncherListing(ctx context.Context, machine, host st
 
 // MachineLaunchersFrom is machine's list from res, its node's answer. ask: a provider's own-service rule may ask the
 // node as the pickers do (usableOn); false goes by what it said before only (usableOnAsking), for a status that asks no
-// node.
-func (c *Component) MachineLaunchersFrom(ctx context.Context, machine string, res MachineLauncherListing, ask bool) ([]proto.Launcher, bool) {
-	d, _ := c.host.Device(ctx, machine)
+// node. preloaded: the inventory the caller has just read; the hub is asked only when machine is not in it.
+func (c *Component) MachineLaunchersFrom(ctx context.Context, machine string, res MachineLauncherListing, ask bool, preloaded ...assistantwire.Device) ([]proto.Launcher, bool) {
+	var d assistantwire.Device
+	if i := slices.IndexFunc(preloaded, func(p assistantwire.Device) bool { return p.ID == machine }); i >= 0 {
+		d = preloaded[i]
+	} else {
+		d, _ = c.host.Device(ctx, machine)
+	}
 	hidden := c.HiddenLaunchers(ctx)
 	// Only the providers in this computer's scope: one out of it is not named to the node, whose own launcher by
 	// that name (if any) is what runs there.
@@ -555,13 +560,13 @@ func (c *Component) AssistantPickerLaunchers(ctx context.Context, d assistantwir
 // pickerLaunchersSeen is pickerLaunchers from seen, machine's own launchers as last seen, without asking its node for
 // them: the same rule (machineLaunchersFrom: a Persona-managed provider in the computer's scope takes the place of its
 // own launcher by that name, a hidden one is left out), then hub.json's launchers for it (sessionLaunchers). ask is
-// machineLaunchersFrom's: false asks the node nothing at all.
-func (c *Component) pickerLaunchersSeen(ctx context.Context, machine string, seen []proto.Launcher, ask bool) []assistantwire.ConfiguredLauncher {
+// machineLaunchersFrom's: false asks the node nothing at all. preloaded is its too.
+func (c *Component) pickerLaunchersSeen(ctx context.Context, machine string, seen []proto.Launcher, ask bool, preloaded ...assistantwire.Device) []assistantwire.ConfiguredLauncher {
 	res := MachineLauncherListing{}
 	for _, l := range seen {
 		res.Launchers = append(res.Launchers, proto.LauncherEnvelope(l))
 	}
-	list, _ := c.MachineLaunchersFrom(ctx, machine, res, ask)
+	list, _ := c.MachineLaunchersFrom(ctx, machine, res, ask, preloaded...)
 	return c.pickerLaunchersFrom(ctx, machine, list)
 }
 
@@ -701,6 +706,11 @@ func (c *Component) ResolveLauncherModel(ctx context.Context, machine, launcher,
 	if match := proto.ResolveCatalogModelEffort(rows, model, "", proto.CatalogResolveOptions{AllowDefaultEffort: true, AllowAliasMatch: true}); match.Matched {
 		return model, true
 	}
+	if l, managed := c.ManagedNamed(ctx, launcher); managed {
+		if matched, ok := c.resolveSyncedGatewayCatalogModel(ctx, l, model); ok {
+			return matched, true
+		}
+	}
 	return "", false
 }
 
@@ -823,6 +833,7 @@ func (s *Component) AskLauncherModels(ctx context.Context, machine, name string,
 		return res, err
 	}
 	l, managed := s.ManagedNamed(ctx, name)
+	storedLauncher := l
 	if res.Agent == "" && managed && l.AgentType() == "agy" {
 		res.Agent = "agy"
 	}
@@ -831,10 +842,16 @@ func (s *Component) AskLauncherModels(ctx context.Context, machine, name string,
 		if l.GatewayCatalog != nil {
 			if bindings := s.gatewayModelBindings(ctx); bindings != nil {
 				catalogRows, _ := reconcileGatewayCatalog(l, bindings[l.Name])
-				// Usage surfaces (chat/new-Agent picker) offer only the checked selection, enriched from the
-				// catalog, plus models currently bound to a purpose or a tier slot. The full catalog stays in
-				// LauncherView.CatalogModels for the settings browser (#25509 conflated the two).
-				l.Models = offeredGatewayModels(l, catalogRows, bindings[l.Name])
+				if len(storedLauncher.Models) > 0 {
+					// Usage surfaces (chat/new-Agent picker) offer only the checked selection, enriched from the
+					// catalog, plus models currently bound to a purpose or a tier slot. The full catalog stays in
+					// LauncherView.CatalogModels for the settings browser (#25509 conflated the two).
+					l.Models = offeredGatewayModels(l, catalogRows, bindings[l.Name])
+				} else {
+					// A managed launcher with no saved static selection stays passthrough and exposes its
+					// dynamically synced gateway catalog instead of narrowing to a single default slot.
+					l.Models = catalogRows
+				}
 				res = gatewayLauncherModelRows(res, l)
 			} else {
 				l.GatewayCatalog = nil // the active bindings could not be read; keep the old list for this read
@@ -883,7 +900,7 @@ func (s *Component) AskLauncherModels(ctx context.Context, machine, name string,
 			}
 		}
 	}
-	res.ModelPolicy = s.launcherModelPolicy(ctx, name, l, managed, res)
+	res.ModelPolicy = s.launcherModelPolicy(ctx, name, storedLauncher, managed, res)
 	// Older nodes may omit effort_rule / effort_options on Cursor catalogs; backfill them here so clients do not need
 	// per-agent rules while rolling upgrades are in flight.
 	if res.Agent == "cursor" {

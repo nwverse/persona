@@ -522,6 +522,7 @@ func readsBusReply(w http.ResponseWriter, r *http.Request) bool {
 	path := r.URL.Path
 	switch {
 	case r.Method == http.MethodGet && path == "/api/v1/assistant/search",
+		r.Method == http.MethodPost && path == "/api/v1/assistant/conversations",
 		r.Method == http.MethodPost && path == assistantwire.AiSearchPath,
 		strings.HasPrefix(path, "/api/v1/inbox"), strings.HasPrefix(path, "/api/v1/translate"),
 		strings.HasPrefix(path, "/api/v1/machines/") && strings.HasSuffix(path, "/deploy"):
@@ -634,7 +635,7 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 	if p.Role == roleExtension {
 		set(assistantwire.ExtensionHeader, p.Extension)
 	}
-	req := assistantwire.HTTPRequest{Method: r.Method, Path: r.URL.EscapedPath(), Query: relayQuery(r.URL.RawQuery), Header: hdr, Body: body}
+	req := assistantwire.HTTPRequest{Method: r.Method, Path: r.URL.EscapedPath(), Query: relayQuery(r.URL.RawQuery), Header: hdr, Body: body, RouteScopes: p.Scopes, RouteScopesKnown: p.Role == roleScoped || p.Role == roleExtension}
 	readReply := readsBusReply(w, r)
 	// Check actual size too: an upload without a declared length may still go through http.request_streamed.
 	// Body readers always get identity bytes, independently of the app's encoding negotiation.
@@ -731,6 +732,7 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
+	h.observeConversationStartReply(id, r, res)
 	if h.writeAssistantSearchReply(w, r, id, res) {
 		return
 	}
