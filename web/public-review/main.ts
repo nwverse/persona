@@ -12,7 +12,7 @@ import {
   type RenderedSection,
   type SelectionQuote,
 } from "./markdown";
-import { ReviewViewerController, threadsForSection, type CommentThreadNode, type ReviewViewerState } from "./viewer";
+import { MAX_COMMENT_CHARS, ReviewViewerController, sendErrorText, threadsForSection, type CommentThreadNode, type ReviewViewerState } from "./viewer";
 
 // The public review page (/r/<token>, #25936; reworked in #29513): the frozen document in a readable column with each
 // paragraph's comment count in the gutter, quotes drawn as one continuous highlight, and a side panel (a bottom sheet on
@@ -97,6 +97,8 @@ let pendingJump: { to: "text" | "card"; commentId: string } | { to: "section"; s
 let overviewOpen = false;
 /** The name typed in a composer, kept across renders until it is saved with the first comment. */
 let draftName = "";
+/** What is typed in the name popover while it is open: a save that fails draws the page again and must keep it. */
+let popoverName: string | null = null;
 let lastPanelKey = "";
 const PENDING_QUOTE = "__pending";
 
@@ -464,6 +466,7 @@ function renderWho(state: ReviewViewerState): HTMLElement {
   edit.addEventListener("click", () => (state.nicknamePrompt.open ? controller.closeNicknameModal() : controller.openNicknameModal()));
   who.append(edit);
   if (state.nicknamePrompt.open) who.append(renderNamePopover(state));
+  else popoverName = null;
   return who;
 }
 
@@ -475,7 +478,10 @@ function renderNamePopover(state: ReviewViewerState): HTMLElement {
   const input = el("input", "review-input");
   input.type = "text";
   input.maxLength = 40;
-  input.value = state.viewer.display_name || draftName;
+  input.value = popoverName ?? (state.viewer.display_name || draftName);
+  input.addEventListener("input", () => {
+    popoverName = input.value;
+  });
   input.placeholder = t("public-review.nickname_placeholder");
   input.setAttribute("aria-label", t("public-review.nickname_title"));
   const row = el("div", "review-actions");
@@ -489,7 +495,15 @@ function renderNamePopover(state: ReviewViewerState): HTMLElement {
     e.preventDefault();
     void controller.saveNickname(input.value);
   });
-  form.append(el("p", "review-hint", t("public-review.nickname_help")), input, row);
+  form.append(el("p", "review-hint", t("public-review.nickname_help")), input);
+  const failed = sendErrorText(state.errorCode, "name");
+  if (failed) {
+    if (failed === "name_invalid") input.setAttribute("aria-invalid", "true");
+    const note = el("p", "review-error", t(`public-review.${failed}`));
+    note.setAttribute("role", "alert");
+    form.append(note);
+  }
+  form.append(row);
   pop.append(form);
   queueMicrotask(() => input.focus());
   return pop;
@@ -724,10 +738,12 @@ function renderComposer(sectionKey: string, parentId: string | null, replyAuthor
   queueMicrotask(grow);
 
   const row = el("div", "review-actions");
-  if (state.errorCode === "display_name_required" || (nameInput && state.errorCode === "name_missing")) {
-    row.append(el("p", "review-error review-actions-note", t("public-review.name_required")));
-  } else if (state.errorCode && state.errorCode !== "locked" && !parentId) {
-    row.append(el("p", "review-error review-actions-note", t("public-review.error_help")));
+  // Why the last send did not go through, beside the form that was sent: a reply's form as well as a new comment's.
+  const failed = state.nicknamePrompt.open ? "" : sendErrorText(state.errorCode, "comment");
+  if (failed) {
+    const note = el("p", "review-error review-actions-note", t(`public-review.${failed}`, { max: MAX_COMMENT_CHARS.toLocaleString(lang) }));
+    note.setAttribute("role", "alert");
+    row.append(note);
   }
   if (parentId) {
     const cancel = button("review-btn review-btn-quiet", t("public-review.cancel"));
@@ -751,7 +767,14 @@ function renderComposer(sectionKey: string, parentId: string | null, replyAuthor
       if (ok) {
         draftName = "";
         textarea.value = "";
+        return;
       }
+      // The page was drawn again with the reason beside the form: put the caret back in it, so the text can be sent
+      // again from the keyboard. Not when the name popover or another page took over.
+      const s = controller.state;
+      if (s.phase !== "ready" || s.nicknamePrompt.open || !sendErrorText(s.errorCode, "comment")) return;
+      const again = parentId ? `.review-thread[data-comment-id="${CSS.escape(parentId)}"] textarea` : ".review-composer-new textarea";
+      root?.querySelector<HTMLTextAreaElement>(again)?.focus({ preventScroll: true });
     });
   });
   form.append(textarea, row);

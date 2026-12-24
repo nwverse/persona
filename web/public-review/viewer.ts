@@ -77,6 +77,27 @@ function buildCommentInput(
   return input;
 }
 
+/** Statuses the hub answers a write with when the link itself no longer lets this reader in: not signed in to it (401),
+ *  the passcode or the invite is wanted again (403), gone (404, 410). */
+const LINK_STATUSES: ReadonlySet<number> = new Set([401, 403, 404, 410]);
+
+/** The longest comment the hub takes, in characters. */
+export const MAX_COMMENT_CHARS = 4000;
+
+/**
+ * What to say beside a form whose send failed, as the name of a text in the `public-review` catalog; "" for nothing.
+ * `form` is the form that shows it: a comment or reply, or the name popover. A locked review says so in its own banner.
+ */
+export function sendErrorText(code: string, form: "comment" | "name"): "" | "name_required" | "name_invalid" | "name_failed" | "rate_limited" | "comment_too_long" | "comment_failed" {
+  if (!code || code === "locked") return "";
+  if (code === "rate_limited") return "rate_limited";
+  if (code === "invalid_display_name") return "name_invalid";
+  if (form === "name") return "name_failed";
+  if (code === "display_name_required") return "name_required";
+  if (code === "invalid_comment") return "comment_too_long";
+  return "comment_failed";
+}
+
 export class ReviewViewerController {
   state: ReviewViewerState = {
     phase: "loading",
@@ -157,6 +178,17 @@ export class ReviewViewerController {
     this.state.errorCode = "network_error";
   }
 
+  /** A comment or a name that did not go through: the document and what was written stay, and `errorCode` says why
+   *  beside the form that was sent (sendErrorText). An answer about the link itself (it expired, was revoked, is gone,
+   *  or wants its passcode or invite again) still changes the page, as it does on load. */
+  private applySendError(err: unknown) {
+    if (err instanceof ReviewApiError && (LINK_STATUSES.has(err.status) || err.code === "expired" || err.code === "revoked" || err.code === "not_found")) {
+      this.applyError(err);
+      return;
+    }
+    this.state.errorCode = err instanceof ReviewApiError ? err.code : "network_error";
+  }
+
   async unlock(passcode: string): Promise<void> {
     if (!passcode || this.state.busy) return;
     this.state.busy = true;
@@ -220,6 +252,7 @@ export class ReviewViewerController {
 
   setReplyTo(commentId: string | null) {
     this.state.replyToId = commentId;
+    this.state.errorCode = ""; // the note belonged to the form that was open
     if (!commentId) this.state.draftReplyBody = "";
     this.emit();
   }
@@ -231,11 +264,13 @@ export class ReviewViewerController {
 
   openNicknameModal(pending?: PendingCommentSubmit) {
     this.state.nicknamePrompt = { open: true, pendingSubmit: pending };
+    this.state.errorCode = "";
     this.emit();
   }
 
   closeNicknameModal() {
     this.state.nicknamePrompt = { open: false };
+    this.state.errorCode = "";
     this.emit();
   }
 
@@ -269,7 +304,7 @@ export class ReviewViewerController {
       }
       return true;
     } catch (err) {
-      this.applyError(err);
+      this.applySendError(err);
       return false;
     } finally {
       this.state.busy = false;
@@ -318,7 +353,7 @@ export class ReviewViewerController {
         if (this.state.review) this.state.review = { ...this.state.review, locked: true };
         this.state.errorCode = "locked";
       } else {
-        this.applyError(err);
+        this.applySendError(err);
       }
       return false;
     } finally {
