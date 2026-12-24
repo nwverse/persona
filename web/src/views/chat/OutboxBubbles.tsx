@@ -2,10 +2,10 @@
 // sent ones as plain bubbles until the transcript has them, failed ones with why and "Retry" / "Delete" ("Clear and send" when the
 // computer's input box holds text it can clear), uncertain ones with their reason (waiting for approval on the computer, when
 // the computer said so) and a read-only "Check" if automatic reconciliation is inconclusive.
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { findContextBlocks } from "../../lib/compatibility";
 import { contextBody } from "../../lib/context-body";
-import { discardOutbox, entryReason, heldOnComputer, outboxMessage, retryOutbox, waitsForCompaction, type OutboxEntry } from "../../lib/outbox";
+import { checkOutbox, discardOutbox, entryReason, heldOnComputer, outboxMessage, retryOutbox, waitsForCompaction, type OutboxEntry } from "../../lib/outbox";
 import { navigate } from "../../lib/router";
 import { parseUserText, tagAttrs } from "../../lib/turns";
 import { copyText, toast } from "../../ui/atoms";
@@ -52,7 +52,7 @@ export function deleteFailed(mid: string, sid: string, id: string) {
   if (undo) toast(t("chat-outboxbubbles.deleted"), "ok", { label: t("chat-outboxbubbles.undo"), run: undo });
 }
 
-export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, settledAt = Infinity, hasCurrentTerminal, online = true }: { mid: string; sid: string; entries: OutboxEntry[]; queued?: string[]; canRetry?: boolean; settledAt?: number; hasCurrentTerminal?: boolean; online?: boolean }) {
+export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, settledAt = Infinity, settledSeen = 0, hasCurrentTerminal, online = true }: { mid: string; sid: string; entries: OutboxEntry[]; queued?: string[]; canRetry?: boolean; settledAt?: number; settledSeen?: number; hasCurrentTerminal?: boolean; online?: boolean }) {
   const retrySendLabel = useChatActions()?.retrySendLabel;
   const [checking, setChecking] = useState<string>();
   const checkLock = useRef(false);
@@ -78,18 +78,25 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, sett
     });
   };
   const visible = dedupeQueuedOutbox(entries, queued);
+  const waits = (e: OutboxEntry) => Boolean(e.unconfirmedEcho && !e.cancelled && settledAt < (Date.parse(e.takenAt ?? "") || e.at));
+  // The turn is over, and the last receipt was read while it ran: what it said may no longer hold.
+  const outdated = (e: OutboxEntry) => Boolean(e.unconfirmedEcho && !e.cancelled && !e.wordsOnly && !waits(e) && (e.asked?.at ?? 0) < settledSeen);
+  useEffect(() => {
+    for (const e of visible) if (outdated(e)) void checkOutbox(mid, sid, e.id, settledSeen);
+  });
   if (!visible.length) return null;
   return (
     <>
       {visible.map((e) => {
-        const waiting = Boolean(e.unconfirmedEcho && !e.cancelled && settledAt < (Date.parse(e.takenAt ?? "") || e.at));
-        const canResend = Boolean(e.unconfirmedEcho && !waiting && canRetry && !e.lostImages);
+        const confirming = outdated(e) || Boolean(e.unconfirmedEcho && e.restored && !e.delivered && !e.checkFailed);
+        const waiting = !confirming && waits(e) && (e.delivered || e.acceptedAt !== undefined);
+        const canResend = Boolean(e.unconfirmedEcho && !confirming && !waits(e) && e.asked?.ok !== false && canRetry && !e.lostImages);
         const canUseCurrent = hasCurrentTerminal && (!e.dialogMachine || e.dialogMachine === mid) && (!e.dialogSession || e.dialogSession === sid);
         const target = e.dialogMachine && e.dialogSession
           ? { mid: e.dialogMachine, sid: e.dialogSession }
           : canUseCurrent ? { mid, sid } : undefined;
         const dimmed = (e.state === "failed" && !waitsForCompaction(e)) || (e.state === "sending" && !online);
-        const gutterState = waiting || waitsForCompaction(e) ? "waiting" : e.state === "failed"
+        const gutterState = confirming || waiting || waitsForCompaction(e) ? "waiting" : e.state === "failed"
           ? (e.inDoubt ? "inDoubt" : "failed")
           : e.state === "sending"
             ? (online ? "sending" : "waiting")
@@ -112,7 +119,7 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, sett
               // An uncertain one is no failure: its reason alone, in the caution color ("not sent: not sure it arrived"
               // contradicted itself); a definite one says it did not go, in red
               <div role={e.inDoubt ? "status" : "alert"} data-in-doubt={e.inDoubt ? (heldOnComputer(e) ? "held" : "unknown") : undefined} className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1 pl-[12%] text-submeta">
-                <span className={`min-w-0 break-words ${e.delivered && !e.cancelled ? "text-right max-sm:basis-full " : ""}${e.inDoubt ? (waiting || (e.unconfirmedEcho && (e.delivered || !e.checkFailed)) ? "text-ink-3" : "text-orange") : "text-red"}`}>{waiting && !e.lostImages ? t("lib-outbox.delivered_waiting_echo") : e.inDoubt ? entryReason(e) : t("chat-outboxbubbles.failed", { error: entryReason(e) })}
+                <span className={`min-w-0 break-words ${e.delivered && !e.cancelled ? "text-right max-sm:basis-full " : ""}${e.inDoubt ? (confirming || waiting || (e.unconfirmedEcho && (e.delivered || !e.checkFailed)) ? "text-ink-3" : "text-orange") : "text-red"}`}>{confirming ? t("chat-outboxbubbles.confirming") : waiting && !e.lostImages ? t("lib-outbox.delivered_waiting_echo") : e.inDoubt ? entryReason(e) : t("chat-outboxbubbles.failed", { error: entryReason(e) })}
                   {e.delivered && !e.cancelled && canResend ? ` · ${t("chat-outboxbubbles.may_repeat")}` : ""}</span>
                 {!e.inDoubt && e.code === "dialog_open" && target && (
                   <button type="button" onClick={() => navigate({ name: "session", ...target, view: "term", standalone: true })} className="touch-hit whitespace-nowrap font-medium text-accent-ink hover:underline">
@@ -124,7 +131,7 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, sett
                     {t("chat-outboxbubbles.clear_and_send")}
                   </button>
                 )}
-                {e.inDoubt && e.checkFailed && (
+                {e.inDoubt && e.checkFailed && !confirming && (
                   <button type="button" disabled={checking === e.id} aria-busy={checking === e.id} onClick={() => void check(e, waiting)} className="whitespace-nowrap font-medium text-accent-ink hover:underline">
                     {t(checking === e.id ? "chat-outboxbubbles.checking" : "chat-outboxbubbles.check")}
                   </button>

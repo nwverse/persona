@@ -1,4 +1,5 @@
 {
+  "confirming": "正在确认送达",
   "failed": "发送失败：{error}",
   "clear_and_send": "清空并发送",
   "open_terminal": "打开终端",

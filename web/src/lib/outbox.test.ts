@@ -691,6 +691,7 @@ describe("checking an uncertain send", () => {
     const recheck = vi.fn();
     mountedRecheck("m", "s", recheck);
     const checking = checkOutbox("m", "s", id);
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledOnce()); // asked, not answered
     discardOutbox("m", "s", id);
     keepFailed("m", "s", { id, text: "后来重新写的", images: [], at: 2000 }, new ApiError(502, "x", { delivered: "unknown" }));
     answer(receipt("done"));
@@ -944,7 +945,7 @@ describe("automatic delivery checks", () => {
     expect(outbox()["m/a"]).toHaveLength(1);
   });
 
-  it.each([["left in doubt", { state: "failed", inDoubt: true }], ["cut off while it was sent", { state: "sending" }]])("does not take the first of two equal picture messages for the second, which was %s, after a reload", (_name, state) => {
+  it.each([["left in doubt", { state: "failed", inDoubt: true }], ["cut off while it was sent", { state: "sending" }]])("does not take the first of two equal picture messages for the second, which was %s, after a reload", async (_name, state) => {
     const at = Date.now();
     const stored = new Map([[`outbox-msg:m/a/${second}`, JSON.stringify({ id: second, text: "Is the example report ready", at, images: 1, ...state })]]);
     vi.stubGlobal("localStorage", {
@@ -957,7 +958,9 @@ describe("automatic delivery checks", () => {
     restoreOutbox("m", "a");
     settleOutbox("m", "a", [typedPicture("line-1", new Date(at - 3000).toISOString())]);
     expect(outbox()["m/a"]).toHaveLength(1);
-    // its own copy, written after it, still settles it
+    // its own copy, written after it, still settles it once the hub's receipt says it went
+    receipts({ [second]: stamped(second, "done", new Date(at).toISOString()) });
+    expect(await checkOutbox("m", "a", second)).toBe("unread");
     settleOutbox("m", "a", [typedPicture("line-2", new Date(at + 1000).toISOString())]);
     expect(outbox()["m/a"]).toBeUndefined();
   });
@@ -1373,8 +1376,8 @@ describe("messages kept across a reload", () => {
       clock.mockReturnValue(1000 + SENT_GRACE_MS);
       restoreOutbox("m", "s");
       expect(outbox()["m/s"]).toMatchObject([
-        { id: "accepted", state: "failed", inDoubt: true, checkFailed: true, unconfirmedEcho: true, newId: false },
-        { id: "unconfirmed", state: "failed" },
+        { id: "accepted", state: "failed", inDoubt: true, checkFailed: undefined, unconfirmedEcho: true, newId: false },
+        { id: "unconfirmed", state: "failed", inDoubt: true, unconfirmedEcho: true, newId: false },
       ]);
       expect(store.has("outbox-msg:m/s/accepted")).toBe(true);
       expect(store.has("outbox-msg:m/s/cmd")).toBe(false);
@@ -1800,7 +1803,9 @@ describe("messages kept across a reload", () => {
     restoreOutbox("m", "s");
     expect(outbox()["m/s"][0]).toMatchObject({ id: "same-id-restored", state: "failed", restored: true });
     expect(outbox()["m/s"][0].newId).not.toBe(true);
-    settleOutbox("m", "s", [{ id: "current-copy", text: "Continue", images: [], ts: new Date(at + 1000).toISOString() }]);
+    settleOutbox("m", "s", [{ id: "equal-words", text: "Continue", images: [], ts: new Date(at + 1000).toISOString() }]);
+    expect(outbox()["m/s"]).toHaveLength(1); // equal words are no proof that this one went
+    settleOutbox("m", "s", [{ id: "current-copy", client_msg_id: "same-id-restored", text: "Continue", images: [], ts: new Date(at + 2000).toISOString() }]);
     expect(outbox()["m/s"]).toBeUndefined();
     expect(store.has("outbox-msg:m/s/same-id-restored")).toBe(false);
   });
@@ -1820,9 +1825,9 @@ describe("messages kept across a reload", () => {
     expect(outbox()["m/s"]).toMatchObject([{ id: "a2", state: "failed", restored: true }]);
   });
 
-  it("does not show twice when the transcript has it, by its id or by its words", () => {
+  it("does not show twice when the transcript has it, by its id, or by its words once accepted", () => {
     keepOutgoing("m/s", { id: "a3", text: "第一条消息内容", images: [], at: 2000 });
-    keepOutgoing("m/s", { id: "a4", text: "第二条消息内容", images: [], at: 2000 });
+    keepOutgoing("m/s", { id: "a4", text: "第二条消息内容", images: [], at: 2000, state: "sent", acceptedAt: 2000 });
     restoreOutbox("m", "s");
     settleOutbox("m", "s", [
       { id: "u1", client_msg_id: "a3", text: "第一条消息内容", images: [] },

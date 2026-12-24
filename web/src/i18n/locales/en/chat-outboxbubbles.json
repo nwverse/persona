@@ -1,4 +1,5 @@
 {
+  "confirming": "Checking whether it was delivered",
   "failed": "Not sent: {error}",
   "clear_and_send": "Clear and send",
   "open_terminal": "Open terminal",

@@ -1574,6 +1574,15 @@ model read it (`model_input: "read"`, `modelInput` in `web/src/lib/outbox-receip
 from sinking is its place. It stands before the messages sent after it, told by this tab's own times or by the receipts'
 `created_at`, one clock at the hub, and it no longer counts as on its way.
 
+An item marked `queued` is that copy: the owner's message, absorbed by the running turn. What still waits is
+`Session.queued`. Skipping `queued` items left the bubble under its own message for good. And the two ends of a reload:
+
+- A send the reload cut off has no answer, which is no failure. It says "Checking whether it was delivered" until the hub's
+  receipt answers; only "no such operation" or a failed one brings the failure and Retry, under the same id. Until its delivery
+  is known, equal words do not settle it: the copy may be of another message that said the same.
+- When the turn ends, a receipt read while it ran may be out of date. Resend waits for a read that began after the end
+  (`OutboxEntry.asked`), or it shows for a moment next to a message the model already has.
+
 ## Composer cleared only after delivery (#1176)
 
 - Chat first shows a Sending bubble, then waits for `POST …/messages` (hub delivers to the Agent on that computer; cold start takes seconds). Previously the composer cleared only on success, leaving the same text in bubble and composer, looking unsent.

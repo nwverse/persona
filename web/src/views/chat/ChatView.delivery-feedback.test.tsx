@@ -245,7 +245,8 @@ describe("ChatView edge auth interception and delivery feedback", () => {
 
       if (sessionState === "idle") {
         expect(resendBtn?.textContent).toBe(t("chat-outboxbubbles.resend"));
-        expect(outboxRow?.textContent).toContain(t("lib-outbox.delivery_unknown"));
+        // the turn is over, so its receipt was read before Resend showed
+        expect(outboxRow?.textContent).toContain(t("lib-outbox.delivered_unread"));
         expect(outboxRow?.textContent).toContain(t("chat-outboxbubbles.check"));
         // When the transcript eventually echoes the message, the unconfirmed bubble settles cleanly.
         transcript.items = [
@@ -303,8 +304,9 @@ describe("ChatView edge auth interception and delivery feedback", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(SENT_GRACE_MS + 100); });
     await flush();
 
-    captured.session = { ...captured.session, state: "idle", status: "idle" };
-    act(() => applyCompleteSessions([captured.session], [], { conn: "online" }));
+    const ended = { ...captured.session, state: "idle", status: "idle" } as Session;
+    captured.session = ended;
+    act(() => applyCompleteSessions([ended], [], { conn: "online" }));
     await flush();
 
     // Pending receipt: clicking Resend must NOT re-POST; it surfaces Check and toasts still_unknown.

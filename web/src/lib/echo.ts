@@ -60,6 +60,9 @@ export interface Sent {
   /** Nothing says it was accepted: a typed picture's line, which never carries an id, counts only when written after it,
    *  or the copy of an equal message sent seconds before would stand in for one that never went. */
   unaccepted?: boolean;
+  /** Only the hub's tie finds it: a reload cut its send off before any answer, so an equal message's copy must not hide
+   *  that this one may never have gone. */
+  idOnly?: boolean;
 }
 
 export interface Seen {
@@ -82,7 +85,7 @@ export interface Seen {
  *  one, its start. An older message with the same words (a second "Continue") is not it. */
 export function isEcho(sent: Sent, user: Seen): boolean {
   if (user.client_msg_id && sent.id) return user.client_msg_id === sent.id;
-  if (user.source || user.injected || user.from) return false;
+  if (sent.idOnly || user.source || user.injected || user.from) return false;
   const at = timeOrNaN(user.ts);
   const typed = user.text.match(TYPED_IMAGE)?.length ?? 0;
   const slack = typed && sent.unaccepted ? 0 : sent.inDoubt ? 5_000 : CLOCK_SLACK_MS;
@@ -125,12 +128,13 @@ export function echoed<T>(sent: T[], users: Seen[], describe: (t: T) => Sent, cl
   return found;
 }
 
-/** The items the hub tied to a sent message, one per message (the user row, its images, the notice a /compact became).
- *  A queued copy only says where the message waits. */
+/** The items the hub tied to a sent message, one per message (any role or kind: the user row, its images, the notice a
+ *  /compact became): what a caller passes to `echoed` / `isEcho` besides the user messages. One marked `queued` is the
+ *  message itself, absorbed by the running turn, and not one still waiting (that is Session.queued). */
 export function taggedSeen(items: Item[]): Seen[] {
   const seen = new Map<string, Seen>();
   for (const it of items) {
-    if (it.queued || !it.client_msg_id || seen.has(it.client_msg_id)) continue;
+    if (!it.client_msg_id || seen.has(it.client_msg_id)) continue;
     seen.set(it.client_msg_id, { id: it.id, client_msg_id: it.client_msg_id, text: it.text ?? "", images: it.kind === "image" ? [it] : [], ts: it.ts });
   }
   return [...seen.values()];

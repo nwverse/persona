@@ -5,13 +5,14 @@ import { api, ApiError, credentialOwner, getToken, isWriteBlockedByCompat, sessi
 import type { Seen } from "./echo";
 import { activityOf, isUUID } from "./format";
 import { getState, onHubEvent, subscribe } from "./store";
-import { checkOutbox, clearFailure, CLOCK_SLACK_MS, failureDetails, heldOnComputer, inDoubtReason, isFastSettleCommand, outboxEntry, outboxKey, retryOutboxEntry, type ClientOperation, type OutboxCheck, type OutboxEntry } from "./outbox";
+import { checkOutbox, clearFailure, CLOCK_SLACK_MS, FAILED_RETENTION_MS, failureDetails, heldOnComputer, inDoubtReason, isFastSettleCommand, outboxEntry, outboxKey, retryOutboxEntry, type ClientOperation, type OutboxCheck, type OutboxEntry } from "./outbox";
 import { timeNs, timeOrNaN } from "./times";
 import { isKept, type KeptReply } from "./undelivered";
 import { toast } from "../ui/atoms";
 
-// The hub retains client operations for 30 days. Give recent sends room for clock skew.
-const MISSING_OP_RETRY_MS = 24 * 60 * 60 * 1000;
+// How often, and how many times, to ask again about a send a reload cut off while the hub is still delivering it.
+const PENDING_ASK_MS = 1_500;
+const PENDING_ASKS = 20;
 
 /** Whether the model read the message, as the hub's receipt says: the one place that knows the field. A hub that does
  *  not say, or a computer that cannot tell, leaves it unconfirmed. */
@@ -52,7 +53,12 @@ export async function readReceipt(mid: string, sid: string, entry: OutboxEntry, 
   let missing = false;
   let unavailable = false;
   try {
-    op = await api<ClientOperation>(`/ops/${encodeURIComponent(entry.id)}`, auth);
+    const ask = () => api<ClientOperation>(`/ops/${encodeURIComponent(entry.id)}`, auth);
+    op = await ask();
+    for (let i = 0; entry.restored && entry.state === "failed" && !entry.checkFailed && op.state === "pending" && i < PENDING_ASKS; i++) {
+      await new Promise((done) => setTimeout(done, PENDING_ASK_MS));
+      op = await ask();
+    }
   } catch (err) {
     // A gateway or an older hub can return its own 404. Only the operation lookup can prove there is no receipt.
     missing = err instanceof ApiError && err.status === 404 && err.isJson && err.code === "not_found" && err.body.error === "no such operation";
@@ -86,7 +92,8 @@ export function judge(op: ClientOperation | undefined, missing: boolean, entry: 
     return { result: "not_applied", patch: { ...failure, inDoubt: false, newId: true, checkFailed: undefined, unconfirmedEcho: undefined } };
   }
   const age = Date.now() - entry.at;
-  if (missing && isUUID(entry.id) && age >= 0 && age < MISSING_OP_RETRY_MS && !entry.lostImages && !inDoubtReason(entry.code, entry.relay)) {
+  // The hub keeps operations for 30 days, longer than a message is kept here, so none means it never got there.
+  if (missing && isUUID(entry.id) && age >= 0 && age < FAILED_RETENTION_MS && !entry.lostImages && !inDoubtReason(entry.code, entry.relay)) {
     // The hub claims UUID operations before sending. Reuse the ID so that a concurrent original send still wins once.
     return { result: "not_applied", patch: { ...clearFailure, error: t("lib-outbox.delivery_not_recorded"), inDoubt: false, newId: false, checkFailed: undefined, unconfirmedEcho: undefined } };
   }

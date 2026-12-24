@@ -63,6 +63,8 @@ export interface OutboxEntry {
   /** Degraded after an accepted send went past SENT_GRACE_MS without a transcript echo: stays visible with
    *  Check, Copy, and explicit Resend until the transcript echoes it, the user clears it, or FAILED_RETENTION_MS expires. */
   unconfirmedEcho?: true;
+  /** The last answered or failed read of its receipt: when it began (this page's clock) and whether the hub answered. */
+  asked?: { at: number; ok: boolean };
   /** The hub's receipt says the computer took it. It can still be lost in the runtime's queue, so the bubble stays, in
    *  its place among the messages, until the transcript has it or the hub says the model read it. */
   delivered?: true;
@@ -110,9 +112,10 @@ export function outboxMessage(e: OutboxEntry): UserMessage {
 
 type Described = Pick<OutboxEntry, "text" | "images" | "at"> & Partial<Pick<OutboxEntry, "id" | "wordsOnly">>;
 
-export const outboxSent = (e: Described & Partial<Pick<OutboxEntry, "inDoubt" | "state" | "delivered">>): Sent => ({
+export const outboxSent = (e: Described & Partial<OutboxEntry>): Sent => ({
   id: e.wordsOnly ? undefined : e.id, text: parseUserText(e.text).text, images: e.images, at: e.at, inDoubt: e.inDoubt,
   unaccepted: e.state === "failed" && !e.delivered,
+  idOnly: Boolean(e.restored && !e.delivered && !e.wordsOnly && !e.inboxItemId && e.acceptedAt === undefined),
 });
 
 /** The transcript has this message: one of its latest user messages, or an item the hub tied to it, is its copy (lib/echo.ts). */
@@ -705,14 +708,18 @@ function restoredEntries(back: (Outgoing & { lostImages: boolean })[], now: numb
     }
     if (expiredSent) {
       return {
-        ...k, images, restored: true, state: "failed", inDoubt: true, checkFailed: true, unconfirmedEcho: true, newId: false, lostImages,
+        ...k, images, restored: true, state: "failed", inDoubt: true, checkFailed: k.wordsOnly ? true : undefined, unconfirmedEcho: true, newId: false, lostImages,
         error: lostImages ? t("lib-outbox.not_confirmed_images") : t("lib-outbox.delivery_unknown"),
       };
     }
+    // The page went away before any answer: whether it went is for the hub's receipt to say, not a failure yet. The same
+    // for one an earlier page was still asking about.
+    const cutOff = k.unconfirmedEcho || (!k.error && !k.code && !k.newId && !k.inDoubt && !k.inboxItemId && !k.wordsOnly);
     return {
       ...k, images, restored: true, state: "failed", lostImages,
+      ...(cutOff ? { inDoubt: true, checkFailed: undefined, unconfirmedEcho: true, newId: false } : {}),
       error: lostImages ? t("lib-outbox.not_confirmed_images")
-        : k.error ?? t(k.inDoubt ? "lib-outbox.delivery_unknown" : "lib-outbox.not_confirmed"),
+        : k.error ?? t(k.inDoubt || cutOff ? "lib-outbox.delivery_unknown" : "lib-outbox.not_confirmed"),
     };
   });
 }
@@ -879,7 +886,7 @@ export interface ClientOperation {
 
 /** "unread": delivered, and nothing says the model read it. */
 export type OutboxCheck = "applied" | "unread" | "not_applied" | "unknown" | "unavailable" | "stale";
-const checks = new WeakMap<OutboxEntry, Promise<OutboxCheck>>();
+const checks = new WeakMap<OutboxEntry, { at: number; run: Promise<OutboxCheck> }>();
 const rechecks = new Map<string, Set<() => void>>();
 
 /** Every mounted view of a conversation receives late Check refreshes, including for a Check started before a leave
@@ -905,9 +912,10 @@ function refreshOutboxTranscript(key: string) {
 }
 
 /** Read-only reconciliation of an uncertain send. A saved success or a reliable echo settles it.
- *  A definite failure or a missing recent operation brings Retry back. */
-export function checkOutbox(mid: string, sid: string, id: string): Promise<OutboxCheck> {
-  return readDelivery(mid, sid, id, true);
+ *  A definite failure or a missing recent operation brings Retry back. `since`: only a read that began then or later will
+ *  do; one already made is not repeated. */
+export function checkOutbox(mid: string, sid: string, id: string, since?: number): Promise<OutboxCheck> {
+  return readDelivery(mid, sid, id, true, since);
 }
 
 /** A send whose delivery only the hub's receipt can settle: one in doubt, and one a reload brought back as sent. */
@@ -916,12 +924,15 @@ const awaitsReceipt = (e: OutboxEntry): boolean =>
 /** The messages a reload brought back whose receipt this page asked for by itself. */
 const asked = new Set<string>();
 
-function readDelivery(mid: string, sid: string, id: string, refreshTranscript: boolean): Promise<OutboxCheck> {
+function readDelivery(mid: string, sid: string, id: string, refreshTranscript: boolean, since = 0): Promise<OutboxCheck> {
   const key = outboxKey(mid, sid);
   const entry = list(key).find((x) => x.id === id);
   if (!entry || !awaitsReceipt(entry)) return Promise.resolve("stale");
+  if (since && entry.asked && entry.asked.at >= since) return Promise.resolve("stale");
   const existing = checks.get(entry);
-  if (existing) return existing;
+  // a read that began earlier can answer with what was true then: ask again after it
+  if (existing) return existing.at >= since ? existing.run : existing.run.then(() => readDelivery(mid, sid, id, refreshTranscript, since));
+  const at = Date.now();
   const token = getToken(), tokenOwner = credentialOwner();
   const current = () => credentialOwner() === tokenOwner && getToken() === token && list(key).find((x) => x.id === id) === entry;
   const run = (async (): Promise<OutboxCheck> => {
@@ -935,17 +946,18 @@ function readDelivery(mid: string, sid: string, id: string, refreshTranscript: b
       write(key, list(key).filter((e) => e.id !== id));
       return verdict.result;
     }
+    const asked = { at, ok: Boolean(verdict) && verdict !== false && verdict?.result !== "unavailable" };
     if (verdict && verdict.patch) {
-      update(key, id, verdict.patch);
+      update(key, id, { ...verdict.patch, asked });
       return verdict.result;
     }
     if (entry.state === "sent") return "unknown"; // accepted when it was sent: it keeps its minute, then asks to be checked
     // Pending and unknown keep the original id and the read-only fallback. This hint belongs to this page.
     const result = verdict ? verdict.result : "unavailable";
-    if (result !== "unread" && !entry.checkFailed) setOutbox(key, list(key).map((e) => e === entry ? { ...e, checkFailed: true } : e));
+    setOutbox(key, list(key).map((e) => e === entry ? { ...e, asked, checkFailed: result === "unread" ? e.checkFailed : true } : e));
     return result;
   })();
-  checks.set(entry, run);
+  checks.set(entry, { at, run });
   const forget = () => checks.delete(entry);
   void run.then(forget, forget);
   return run;

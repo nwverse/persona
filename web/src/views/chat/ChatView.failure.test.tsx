@@ -122,6 +122,7 @@ const { t } = await import("../../i18n");
 const { applyCompleteSessions, getSession, getState, onHubEvent, send, setOutbox, subscribe } = await import("../../lib/store");
 const { setRoute } = await import("../../lib/feed");
 const { checkOutbox, FAILED_RETENTION_MS, keepFailed, keepOutgoing, outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, sendToSession, SENT_GRACE_MS, startOutboxRechecks } = await import("../../lib/outbox");
+const { setToken } = await import("../../lib/api");
 const { ApiError, credentialOwner } = await import("../../lib/api");
 const { configureMessageFeedback, receiveMessageSend, resetMessageFeedback } = await import("../../lib/message-send");
 configureMessageFeedback({ getSession, send, onHubEvent, subscribe, receiptsAllowed: () => true }); // injected trusted transport
@@ -2365,26 +2366,174 @@ describe("a queued message restored after reload", () => {
     connection("online", Date.now() + 1_000);
     expectWaiting();
     connection("online");
+    expect(resend()).toBeNull(); // not on what was read before
+    await flush();
     expect(resend()).not.toBeNull();
   });
 
-  it.each(["transcript", "receipt"] as const)("retires the bubble once with read evidence from the %s", async (source) => {
+  it.each(["transcript", "queued transcript", "receipt"] as const)("retires the bubble once with read evidence from the %s", async (source) => {
     await show();
     await checkReceipt();
     expectWaiting();
-    if (source === "transcript") {
-      const followUp = { id: "follow-up", seq: 2, role: "user", kind: "text", text, client_msg_id: id, ts: iso(sentAt) };
-      transcript.items = [...transcript.items, { ...followUp, queued: true }];
-      await show();
-      expect(localStorage.getItem(`outbox-msg:${key}/${id}`)).not.toBeNull();
-      transcript.items = [transcript.items[0], followUp];
-      await show();
-    } else {
+    if (source === "receipt") {
       receipt = "read";
       await checkReceipt();
+    } else {
+      transcript.items = [...transcript.items, { id: "follow-up", seq: 2, role: "user", kind: "text", text, client_msg_id: id,
+        ts: iso(sentAt), queued: source === "queued transcript" || undefined }];
+      await show();
     }
     expect(bubble()).toBeNull();
-    expect(host.querySelector("[data-chat-content]")?.textContent?.split(text).length).toBe(source === "transcript" ? 2 : 1);
+    expect(host.querySelector("[data-chat-content]")?.textContent?.split(text).length).toBe(source === "receipt" ? 1 : 2);
     expect(localStorage.getItem(`outbox-msg:${key}/${id}`)).toBeNull();
+  });
+
+  describe("once the turn is over", () => {
+    const op = (model_input = "unconfirmed") => json({ id, kind: "message", state: "done", model_input, created_at: iso(sentAt),
+      target: { path: "/api/v1/sessions/hub/c1/messages" } });
+    let answers: ((r: Response | Promise<never>) => void)[];
+    const hold = () => {
+      answers = [];
+      vi.mocked(fetch).mockImplementation((input) => String(input).endsWith(`/ops/${id}`)
+        ? new Promise<Response>((resolve) => answers.push(resolve)) : Promise.resolve(json({})));
+    };
+    const answer = (n: number, r: Response | Promise<never>) => act(async () => { answers[n](r); await new Promise((done) => setTimeout(done, 20)); });
+    const end = () => show({ ...row, state: "idle", status: "idle", state_since: iso(sentAt + 250) });
+    const expectConfirming = () => {
+      expect(bubble()?.textContent).toContain(t("chat-outboxbubbles.confirming"));
+      expect(resend()).toBeNull();
+    };
+
+    it("offers Resend only after a receipt read since then", async () => {
+      await show();
+      await checkReceipt();
+      expectWaiting();
+      hold();
+      await end();
+      expectConfirming();
+      expect(answers).toHaveLength(1);
+      await answer(0, op());
+      expect(bubble()?.textContent).toContain(t("lib-outbox.delivered_unread"));
+      expect(resend()).not.toBeNull();
+      expect(answers).toHaveLength(1);
+    });
+
+    it("lets go without ever offering Resend when that read says the model has it", async () => {
+      await show();
+      await checkReceipt();
+      hold();
+      await end();
+      expectConfirming();
+      await answer(0, op("read"));
+      expect(bubble()).toBeNull();
+    });
+
+    it("does not take an answer asked for while the turn still ran", async () => {
+      await show();
+      await checkReceipt();
+      hold();
+      let early!: Promise<unknown>;
+      await act(async () => { early = checkOutbox("hub", "c1", id); await new Promise((done) => setTimeout(done, 20)); });
+      await end();
+      await answer(0, op());
+      await act(async () => { await early; });
+      expectConfirming();
+      expect(answers).toHaveLength(2);
+      await answer(1, op());
+      expect(resend()).not.toBeNull();
+    });
+
+    it("keeps Check and no Resend when the hub does not answer", async () => {
+      await show();
+      await checkReceipt();
+      hold();
+      await end();
+      await answer(0, Promise.reject(new TypeError("offline")));
+      expect(resend()).toBeNull();
+      expect(bubble()?.textContent).toContain(t("chat-outboxbubbles.check"));
+      expect(bubble()?.textContent).not.toContain(t("chat-outboxbubbles.confirming"));
+      expect(answers).toHaveLength(1);
+    });
+  });
+
+  describe("sent just before the reload, with no answer yet", () => {
+    let ops: () => Response;
+    let stop: () => void;
+    const op = (state: string, model_input = "unconfirmed") => () => json({ id, kind: "message", state, model_input, created_at: iso(sentAt),
+      target: { path: "/api/v1/sessions/hub/c1/messages" } });
+    const missing = () => new Response(JSON.stringify({ code: "not_found", error: "no such operation" }), { status: 404, headers: { "Content-Type": "application/json" } });
+    const asked = () => vi.mocked(fetch).mock.calls.filter(([input]) => String(input).endsWith(`/ops/${id}`)).length;
+    const later = (ms: number) => act(async () => { await new Promise((done) => setTimeout(done, ms)); });
+    const failure = () => bubble()?.querySelector('[role="alert"]') ?? null;
+
+    beforeEach(() => {
+      setToken("test");
+      connection("online");
+      sentAt = Date.now() - 1_000;
+      localStorage.removeItem(`outbox-msg:${key}/${id}`);
+      keepOutgoing(key, { id, text, images: [], at: sentAt });
+      vi.mocked(fetch).mockImplementation(async (input) => String(input).endsWith(`/ops/${id}`) ? ops() : json({ ok: true }));
+      stop = startOutboxRechecks();
+    });
+    afterEach(() => { stop(); setToken(""); });
+
+    it("goes with the message the running turn took in, tied by its id", async () => {
+      ops = op("pending");
+      await show();
+      expect(bubble()?.textContent).toContain(t("chat-outboxbubbles.confirming"));
+      transcript.items = [...transcript.items, { id: "follow-up", seq: 2, role: "user", kind: "text", text, client_msg_id: id, ts: iso(sentAt + 500), queued: true }];
+      await show();
+      expect(bubble()).toBeNull();
+      expect(localStorage.getItem(`outbox-msg:${key}/${id}`)).toBeNull();
+    });
+
+    it.each([undefined, "22222222-2222-4222-8222-222222222222"])("is not settled by an equal message (tied to %s)", async (client_msg_id) => {
+      ops = missing;
+      transcript.items = [...transcript.items, { id: "other", seq: 2, role: "user", kind: "text", text, client_msg_id, ts: iso(sentAt + 500) }];
+      await show();
+      expect(bubble()).not.toBeNull();
+      expect(failure()).toBeNull();
+    });
+
+    it("says it is checking, then fails with a Retry under the same id when the hub never got it", async () => {
+      ops = missing;
+      await show();
+      expect(bubble()?.textContent).toContain(t("chat-outboxbubbles.confirming"));
+      expect(failure()).toBeNull();
+      await later(400);
+      expect(failure()?.textContent).toContain(t("lib-outbox.delivery_not_recorded"));
+      const retry = [...failure()!.querySelectorAll("button")].find((b) => b.textContent === t("chat-outboxbubbles.retry"))!;
+      await act(async () => { retry.click(); });
+      const posts = vi.mocked(fetch).mock.calls.filter(([input]) => String(input).endsWith("/messages"));
+      expect(posts.map(([, init]) => JSON.parse(String(init?.body)).client_msg_id)).toEqual([id]);
+    });
+
+    it("goes on a read receipt alone, with its message not loaded here", async () => {
+      ops = op("done", "read");
+      await show();
+      await later(400);
+      expect(bubble()).toBeNull();
+      expect(host.querySelector("[data-chat-content]")?.textContent).not.toContain(text);
+    });
+
+    it("keeps checking while the hub is still delivering it", async () => {
+      ops = op("pending");
+      await show();
+      await later(400);
+      expect(bubble()?.textContent).toContain(t("chat-outboxbubbles.confirming"));
+      expect(asked()).toBe(1);
+      ops = op("done");
+      await later(1_700);
+      expect(asked()).toBe(2);
+      expectWaiting();
+    });
+
+    it("is no failure when the hub cannot be asked", async () => {
+      ops = () => new Response("bad gateway", { status: 502 });
+      await show();
+      await later(400);
+      expect(failure()).toBeNull();
+      expect(bubble()?.textContent).toContain(t("chat-outboxbubbles.check"));
+    });
   });
 });

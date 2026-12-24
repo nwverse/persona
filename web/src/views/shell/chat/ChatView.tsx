@@ -1075,11 +1075,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     if (!hasQueue) queueMemory.current = undefined;
   }, [hasQueue]);
   const visibleOutbox = useMemo(() => {
-    const deduped = dedupeQueuedOutbox(outbox, session?.queued);
+    // the message itself, in the same render: never next to its own bubble, whatever the store settles after
+    const shown = new Set(live.items.map((it) => it.client_msg_id));
+    const deduped = dedupeQueuedOutbox(outbox.filter((e) => !shown.has(e.id)), session?.queued);
     if (!withdrawnQueuedIds?.length) return deduped;
     const withdrawn = new Set(withdrawnQueuedIds.map((id) => id.trim().toLowerCase()).filter(Boolean));
     return withdrawn.size ? deduped.filter((entry) => !withdrawn.has(entry.id.toLowerCase())) : deduped;
-  }, [outbox, session?.queued, withdrawnQueuedIds]);
+  }, [outbox, live.items, session?.queued, withdrawnQueuedIds]);
   const queueCandidates = useMemo(() => {
     const withdrawn = withdrawnQueuedIds?.length
       ? new Set(withdrawnQueuedIds.map((id) => id.trim().toLowerCase()).filter(Boolean))
@@ -1325,6 +1327,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       outboxSettledAt = Date.parse(session.state_since ?? session.updated_at ?? "") || Infinity;
     }
   }
+  // when this page learnt it: only a receipt read since then may offer Resend
+  const outboxSettledSeen = useMemo(() => outboxSettledAt && Date.now(), [outboxSettledAt]);
   const unknownGate = useRef({ isMain, gone: detailMissing });
   unknownGate.current = { isMain, gone: detailMissing };
   // A gone chat is read again a few times by itself (runtime-session.ts), and the notice above it keeps a Retry for after
@@ -1550,7 +1554,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const reviewSource = useMemo(() => ({ sid: session?.session_id, assistant: Boolean(assistant) }), [session?.session_id, assistant]);
 
   const deliveryEchoes = useCallback(() => [
-    ...segs.flatMap((seg) => seg.user && !seg.user.injected && !seg.user.queued ? [seg.user] : []),
+    ...segs.flatMap((seg) => seg.user && !seg.user.injected ? [seg.user] : []),
     ...taggedSeen(live.items),
   ], [segs, live.items]);
   useEffect(() => {
@@ -4789,7 +4793,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       key: `failed:${id}`,
       kind: "outbox",
       estimate: 64,
-      node: <OutboxBubbles mid={mid} sid={sid} entries={list} canRetry={!refusedNoRow} settledAt={outboxSettledAt} hasCurrentTerminal={hasCurrentTerminal} online={online} />,
+      node: <OutboxBubbles mid={mid} sid={sid} entries={list} canRetry={!refusedNoRow} settledAt={outboxSettledAt} settledSeen={outboxSettledSeen} hasCurrentTerminal={hasCurrentTerminal} online={online} />,
     });
   };
   const pushLineRow = (key: string, line: ChatLine, node: ReactNode, extra?: Partial<VirtualTranscriptRow>) => {
@@ -5783,7 +5787,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                   dimmed={Boolean((p.posting && !online) || p.waits)}
                   gutterState={p.waits ? "waiting" : p.posting ? (online ? "sending" : "waiting") : undefined} />
               </div>
-            ) })), ...placed.rest.map((e) => ({ at: e.at, el: <OutboxBubbles key={`outbox:${e.id}`} mid={mid} sid={sid} entries={[e]} canRetry={!refusedNoRow} settledAt={outboxSettledAt} hasCurrentTerminal={hasCurrentTerminal} online={online} /> })),
+            ) })), ...placed.rest.map((e) => ({ at: e.at, el: <OutboxBubbles key={`outbox:${e.id}`} mid={mid} sid={sid} entries={[e]} canRetry={!refusedNoRow} settledAt={outboxSettledAt} settledSeen={outboxSettledSeen} hasCurrentTerminal={hasCurrentTerminal} online={online} /> })),
               ...keptUndelivered.map((m) => ({ at: Date.parse(m.at) || 0, el: (
                 <PageBoundary key={`undelivered:${m.id}`} page="undelivered">
                   <Suspense fallback={<UserBubble msg={keptBubble(m)} mid={mid} sid={sid} sendState="failed" />}>

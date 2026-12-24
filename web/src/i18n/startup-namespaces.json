@@ -110,6 +110,7 @@
   "chat-navrail.target_failed",
   "chat-outboxbubbles.check",
   "chat-outboxbubbles.clear_and_send",
+  "chat-outboxbubbles.confirming",
   "chat-outboxbubbles.copied",
   "chat-outboxbubbles.copy",
   "chat-outboxbubbles.delete",
