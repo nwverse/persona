@@ -273,6 +273,8 @@ var modelRoutes = []string{
 	"POST /api/v1/launchers/{name}/check",
 	"POST /api/v1/launchers/{name}/refresh-key",    // ask a key's provider extension again (launcher_secrets.go)
 	"POST /api/v1/launchers/{name}/refresh-models", // reconcile a saved provider with its gateway's catalog
+	"GET /api/v1/launchers/{name}/harnesses",       // the engines its gateway runs (launcher_harnesses.go)
+	"PUT /api/v1/launchers/{name}/harnesses",
 	"GET /api/v1/launchers/health",
 	"POST /api/v1/launchers/health/check",
 	"POST /api/v1/launchers/health/quota/check",
