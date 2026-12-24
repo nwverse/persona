@@ -17,7 +17,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "translate-reply-display", "templates", "about-persona",
   ]],
   ["general", { category: "appearance" }, ["recent-chats", "sidebar-usage", "sidebar-usage-alert", "usage", "sidebar-pages"]],
-  ["general", { category: "agents" }, ["agent-preferences", "agent-open", "agent-details"]],
+  ["general", { category: "agents" }, ["agent-preferences", "agent-open", "agent-default-view", "agent-details"]],
   ["general", { category: "devices" }, ["this-browser", "hub-address", "computers", "install-app", "disconnect"]],
   ["general", { category: "hub" }, ["hubs"]],
   ["general", { category: "safety" }, ["outward-confirmation"]],
@@ -58,6 +58,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["agents", { category: "agents" }, [
     "settings-claude", "settings-codex", "settings-agy", "settings-omp", "settings-grok", "turn-changes-card",
     "botmux-display", "botmux-transcript-format", "agents-sort-by-activity", "herdr-tab-session-name",
+    "hide-dispatched-agents",
     "agents-keep-seen-unread", "quiet-agent-introduced-unread", "quiet-background-unread", "quiet-routine-task-unread",
     "quiet-unread-origins", "quiet-unread-prefixes", "quiet-unread-settle-hours", "settings-herdr-sessions",
   ]],
@@ -92,7 +93,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["devices", { category: "devices" }, ["devices", "browser-extension"]],
   ["integrations", { category: "integrations" }, [
     "", "mirrors", "mail", "lark-display", "sent", "inbox-sources", "inbox-todo-forward", "integrations",
-    "meetings", "meeting-reminders", "recordings", "voice-dictation",
+    "meetings", "meeting-companion", "meeting-reminders", "recordings", "voice-dictation",
     "configuration-channel-routing-feishu-thread_mode", "configuration-channel-routing-feishu-thread_idle_hours",
   ]],
 ];

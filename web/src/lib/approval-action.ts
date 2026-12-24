@@ -567,7 +567,7 @@ function commandActions(ix: Interaction): Action[] {
   const wrapped = Array.isArray(command) && command.length === 3 && shells.includes(basename(command[0])) && /^-l?c$/.test(command[1]);
   const source = typeof command === "string" ? command : wrapped ? command[2] : undefined;
   const normalized = source === undefined ? undefined : normalizeActionSource(source.trim());
-  const commands = source === undefined ? [command as string[]] : normalized === null ? null : literalActionCommands(normalized);
+  const commands = source === undefined ? [command as string[]] : normalized == null ? null : literalActionCommands(normalized);
   if (!commands?.length) return [unknown];
   const hasRemoteFetch = commands.some(([prog]) => ["curl", "wget"].includes(basename(prog)));
   const hasShellExec = commands.some(([prog]) => shells.includes(basename(prog)));
