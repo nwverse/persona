@@ -1,10 +1,11 @@
 // Primary key-result card rendering all four scenarios (A: refactoring/slimming, B: P95 & noise band,
 // C: ratio scope & definition migration + collaboration, D: independent business/freshness/collection
 // alerts) with strict separation of the four numeric dimensions and three-state attribution ledger.
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { t } from "../../../i18n";
-import { Button } from "../../../ui/atoms";
+import { Button, cx } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
+import { onSegmentKey, SegmentedTrack } from "../../../ui/Segmented";
 import { When } from "../../../ui/When";
 import type {
   OkrControls,
@@ -22,9 +23,11 @@ import {
   formatOkrValue,
   isDeltaImprovement,
   isDeltaRegression,
+  isOkrTimedWindowAvailable,
   OKR_TIME_WINDOWS,
   progressBarPercent,
   remainingToTarget,
+  resolveOkrWindowValues,
   selectPrimarySeries,
   type OkrTimeWindow,
 } from "./okr-model";
@@ -60,17 +63,38 @@ export function OkrMetricCard({
     () => (seriesState ? buildTrendPoints(seriesState, evidence) : []),
     [seriesState, evidence],
   );
+  const timedSelectionUnavailable = !isOkrTimedWindowAvailable(seriesState, timeWindow);
+  // `all` is always available. If the selected KR has no series or no usable timestamps for the
+  // requested timed range, fall back to `all` rather than leaving a disabled radio selected as the keyboard stop.
+  const activeWindow: OkrTimeWindow = timedSelectionUnavailable ? "all" : timeWindow;
+  const windowValues = useMemo(
+    () => (seriesState ? resolveOkrWindowValues(seriesState, activeWindow) : null),
+    [seriesState, activeWindow],
+  );
   const windowed = useMemo(
-    () => filterTrendWindow(allPoints, timeWindow, nowMs),
-    [allPoints, timeWindow, nowMs],
+    () => filterTrendWindow(allPoints, activeWindow, nowMs),
+    [allPoints, activeWindow, nowMs],
+  );
+
+  useEffect(() => {
+    if (seriesState && timedSelectionUnavailable) onSelectWindow("all");
+  }, [seriesState, timedSelectionUnavailable, onSelectWindow]);
+
+  const hasUnavailableTimedWindow = Boolean(
+    seriesState &&
+      OKR_TIME_WINDOWS.some(
+        (win) => win !== "all" && !isOkrTimedWindowAvailable(seriesState, win),
+      ),
   );
 
   const shares = useMemo(
     () =>
-      seriesState
-        ? attributionShares(seriesState)
-        : { selfPct: 0, externalPct: 0, unverifiedPct: 0, hasAny: false },
-    [seriesState],
+      attributionShares({
+        verified_self: windowValues?.verifiedSelf ?? 0,
+        verified_external: windowValues?.verifiedExternal ?? 0,
+        unverified: windowValues?.unverified ?? 0,
+      }),
+    [windowValues],
   );
 
   const remaining = seriesState ? remainingToTarget(metric, seriesState.current) : null;
@@ -80,7 +104,8 @@ export function OkrMetricCard({
     threeAxis.freshness === "missing" ||
     threeAxis.freshness === "untrusted" ||
     threeAxis.collection === "offline" ||
-    threeAxis.collection === "unauthorized";
+    threeAxis.collection === "unauthorized" ||
+    threeAxis.collection === "unconfigured";
 
   const showThreeAxisBanner =
     isStaleOrOffline ||
@@ -95,9 +120,9 @@ export function OkrMetricCard({
       seriesState.change_significance === "observing");
 
   const hasExternalCollaboration =
-    seriesState &&
-    Math.abs(seriesState.verified_external) > 1e-9 &&
-    isDeltaImprovement(seriesState.verified_external, metric.direction);
+    windowValues?.verifiedExternal != null &&
+    Math.abs(windowValues.verifiedExternal) > 1e-9 &&
+    isDeltaImprovement(windowValues.verifiedExternal, metric.direction);
 
   return (
     <div className="tw-okr-metric-body" data-testid={`tw-okr-metric-${metric.id}`}>
@@ -418,7 +443,9 @@ export function OkrMetricCard({
                 {t("task-workspace.okr_attr_self")}
               </span>
               <span className="tw-okr-attr-value">
-                {formatOkrDelta(seriesState.verified_self, metric.unit)}
+                {windowValues?.verifiedSelf == null
+                  ? "—"
+                  : formatOkrDelta(windowValues.verifiedSelf, metric.unit)}
               </span>
             </div>
 
@@ -430,14 +457,20 @@ export function OkrMetricCard({
                   : t("task-workspace.okr_attr_external")}
               </span>
               <span className="tw-okr-attr-value">
-                {formatOkrDelta(seriesState.verified_external, metric.unit)}
+                {windowValues?.verifiedExternal == null
+                  ? "—"
+                  : formatOkrDelta(windowValues.verifiedExternal, metric.unit)}
               </span>
             </div>
 
             <div
               className="tw-okr-attr-cell"
               data-state="unverified"
-              data-nonzero={Math.abs(seriesState.unverified) > 1e-9 ? "true" : "false"}
+              data-nonzero={
+                windowValues?.unverified != null && Math.abs(windowValues.unverified) > 1e-9
+                  ? "true"
+                  : "false"
+              }
               data-testid="tw-okr-attr-unverified"
             >
               <span className="tw-okr-attr-label">
@@ -445,14 +478,18 @@ export function OkrMetricCard({
                 {t("task-workspace.okr_attr_unverified")}
               </span>
               <span className="tw-okr-attr-value">
-                {formatOkrDelta(seriesState.unverified, metric.unit)}
+                {windowValues?.unverified == null
+                  ? "—"
+                  : formatOkrDelta(windowValues.unverified, metric.unit)}
               </span>
             </div>
 
             <div className="tw-okr-attr-cell" data-state="net" data-testid="tw-okr-attr-net">
               <span className="tw-okr-attr-label">{t("task-workspace.okr_attr_net")}</span>
               <span className="tw-okr-attr-value font-semibold">
-                {formatOkrDelta(seriesState.net_change, metric.unit)}
+                {windowValues?.delta == null
+                  ? "—"
+                  : formatOkrDelta(windowValues.delta, metric.unit)}
               </span>
             </div>
           </div>
@@ -471,7 +508,7 @@ export function OkrMetricCard({
             </div>
           )}
 
-          {Math.abs(seriesState.unverified) > 1e-9 && (
+          {windowValues?.unverified != null && Math.abs(windowValues.unverified) > 1e-9 && (
             <p className="text-submeta text-ink-3" data-testid="tw-okr-unverified-hint">
               {t("task-workspace.okr_attr_unverified_hint")}
             </p>
@@ -481,45 +518,81 @@ export function OkrMetricCard({
 
       {/* Time window switcher + Dimension 2 (Selected time-window delta) + Trend chart */}
       <div className="tw-okr-window-bar">
-        <div
-          className="tw-okr-window-tabs"
-          role="tablist"
-          aria-label={t("task-workspace.okr_window_label")}
+        <SegmentedTrack
+          role="radiogroup"
+          label={t("task-workspace.okr_window_label")}
+          className="inline-flex shrink-0 items-center gap-0.5 rounded-control p-0.5"
+          thumbClassName="rounded-chip"
         >
-          {OKR_TIME_WINDOWS.map((win) => (
-            <button
-              key={win}
-              type="button"
-              role="tab"
-              aria-selected={timeWindow === win}
-              data-testid={`tw-okr-window-${win}`}
-              className="tw-okr-window-btn"
-              onClick={() => onSelectWindow(win)}
-            >
-              {win === "all" ? t("task-workspace.okr_window_all") : win}
-            </button>
-          ))}
-        </div>
+          {OKR_TIME_WINDOWS.map((win, i) => {
+            const available = isOkrTimedWindowAvailable(seriesState, win);
+            const unavailable = win !== "all" && !available;
+            const selected = win === activeWindow;
+            return (
+              <button
+                key={win}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                aria-label={
+                  unavailable
+                    ? `${win}: ${t("task-workspace.okr_window_unavailable")}`
+                    : undefined
+                }
+                data-testid={`tw-okr-window-${win}`}
+                data-available={available ? "true" : "false"}
+                data-selected={selected}
+                tabIndex={selected ? 0 : -1}
+                disabled={unavailable}
+                title={unavailable ? t("task-workspace.okr_window_unavailable") : undefined}
+                onClick={() => { if (!unavailable && !selected) onSelectWindow(win); }}
+                onKeyDown={(e) => onSegmentKey(e, i, OKR_TIME_WINDOWS.length, (j) => {
+                  const next = OKR_TIME_WINDOWS[j]!;
+                  if (next !== activeWindow) onSelectWindow(next);
+                })}
+                className={cx(
+                  "relative z-[1] whitespace-nowrap rounded-chip px-2 py-0.5 text-submeta font-medium transition-colors motion-reduce:transition-none disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent",
+                  selected ? "text-ink" : "text-ink-3 enabled:hover:text-ink",
+                )}
+              >
+                {win === "all" ? t("task-workspace.okr_window_all") : win}
+              </button>
+            );
+          })}
+        </SegmentedTrack>
 
         <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-submeta tabular-nums">
           <span data-testid="tw-okr-window-delta">
             <span className="text-ink-3">
               {t("task-workspace.okr_dim_window_delta", {
-                window: timeWindow === "all" ? t("task-workspace.okr_window_all") : timeWindow,
+                window: activeWindow === "all" ? t("task-workspace.okr_window_all") : activeWindow,
               })}{" "}
             </span>
             <span className="font-medium text-ink">
-              {formatOkrDelta(windowed.summary.delta, metric.unit)}
+              {windowValues?.delta == null
+                ? t("task-workspace.okr_window_unavailable")
+                : formatOkrDelta(windowValues.delta, metric.unit)}
             </span>
           </span>
-          {seriesState?.updated_at && (
-            <span className="text-ink-3">
-              {t("task-workspace.okr_updated_prefix")}{" "}
-              <When at={seriesState.updated_at} className="text-ink-2" />
+          {windowValues?.eventCount != null && (
+            <span className="text-ink-3" data-testid="tw-okr-window-event-count">
+              {t("task-workspace.okr_window_event_count", { count: windowValues.eventCount })}
+            </span>
+          )}
+          {threeAxis.lastMeasuredAt && (
+            <span className="text-ink-3" data-testid="tw-okr-last-measured">
+              {t("task-workspace.okr_last_measured_prefix")}{" "}
+              <When at={threeAxis.lastMeasuredAt} className="text-ink-2" />
             </span>
           )}
         </div>
       </div>
+
+      {hasUnavailableTimedWindow && (
+        <p className="text-submeta text-ink-3" data-testid="tw-okr-window-unavailable-note">
+          {t("task-workspace.okr_window_timed_unavailable")}
+        </p>
+      )}
 
       <OkrTrendChart
         metric={metric}

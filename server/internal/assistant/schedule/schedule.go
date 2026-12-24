@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/schedulebackoff"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/schedulewatch"
@@ -3979,7 +3980,10 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 	case !streak: // the streak notice already said it failed, with this reason
 		failureDelivered = c.NotifyScheduleFailed(ctx, t, run, &m, text)
 	}
-	reran, escalated := c.fallBackOrEscalate(ctx, t, run, m.ID, text, !hasPendingWake && rec.ok && rec.usageLimit && !rec.resumes)
+	usageLimitFallback := rec.ok && rec.usageLimit
+	launcherFallback := isLauncherFallbackTurnFailure(failedSession, sessionCode, textCode, full)
+	fallbackEligible := !hasPendingWake && !rec.resumes && !failedSession.TurnErrorResumes && !alreadyNotified && (usageLimitFallback || launcherFallback)
+	reran, escalated := c.fallBackOrEscalate(ctx, t, run, m.ID, text, fallbackEligible)
 	delivered := true
 	if reran || escalated {
 		if c.host.Store() != nil {
@@ -4047,6 +4051,10 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		}
 		// Keep this watcher (and its state-draft ownership) until the retry finishes, just as the old in-memory wait did.
 		c.RunScheduledLimitRetry(c.host.RunCtx(), w, persisted)
+		return
+	}
+	if safetyrefusal.BlocksAutoRetry(failedSession, cmp.Or(sessionCode, textCode)) || safetyrefusal.Text(full) {
+		c.host.Logf("task %s run %s: the provider refused the turn on safeguards; not sent again", t.ID, run.ID)
 		return
 	}
 	if !briefing && (alreadyNotified || (!transientTurn && isNonRetryableTurnFailure(failedSession, sessionCode, textCode, full))) {

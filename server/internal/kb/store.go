@@ -289,9 +289,10 @@ type Store struct {
 	prompt                  atomic.Pointer[promptSnapshot]
 	readOnly                bool
 	Dir                     string
-	projectList, peopleList entryIndex    // immutable rows, published under metaMu
-	meta                    metaCache     // decoded chats' and projects' meta.json (meta_cache.go)
-	itemMeta                itemMetaCache // item JSON metadata without Content (items_meta_cache.go)
+	projectList, peopleList entryIndex       // immutable rows, published under metaMu
+	entryBudget             entryIndexBudget // shared byte ceiling for both indexes
+	meta                    metaCache        // decoded chats' and projects' meta.json (meta_cache.go)
+	itemMeta                itemMetaCache    // item JSON metadata without Content (items_meta_cache.go)
 	// itemAliases is the lazily loaded canonical-name lookup used by link-stub ingestion.
 	itemAliases itemAliasIndex
 	mu          sync.Mutex
@@ -379,6 +380,27 @@ type Store struct {
 	indexMu        sync.Mutex
 	indexRequested atomic.Uint64
 	indexWritten   uint64 // requests covered by the last successful render, under indexMu
+	// mutationVersion advances on every store mutation so short-TTL read caches invalidate immediately.
+	mutationVersion atomic.Uint64
+	// chatFactsIdx and sources keep chat scalar facts and the project source catalog across calls
+	// (source_catalog_cache.go). Lock order: metaMu, then sources.mu (held across a build), then chatFactsIdx.mu and
+	// meta.mu, both leaves.
+	chatFactsIdx chatFactsIndex
+	sources      sourceCatalogCache
+}
+
+// MutationVersion returns the store's monotonic write counter for cache invalidation.
+func (s *Store) MutationVersion() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.mutationVersion.Load()
+}
+
+func (s *Store) bumpMutationVersion() {
+	if s != nil {
+		s.mutationVersion.Add(1)
+	}
 }
 
 func NewStore(dir string) (*Store, error) {
@@ -388,7 +410,7 @@ func NewStore(dir string) (*Store, error) {
 		}
 	}
 	s := &Store{Dir: dir}
-	s.itemMeta.configureFromEnv()
+	s.configureCacheLimits()
 	if err := s.recoverRecordings(); err != nil {
 		return nil, err
 	}
@@ -397,6 +419,21 @@ func NewStore(dir string) (*Store, error) {
 	}
 	_ = writeIfMissing(filepath.Join(dir, "README.md"), prompts.RenderKBReadme)
 	return s, nil
+}
+
+// configureCacheLimits applies the environment overrides shared by writable and read-only stores. Calling it more
+// than once before use is harmless; indexes keep pointing at the same shared budget.
+func (s *Store) configureCacheLimits() {
+	s.meta.configureFromEnv()
+	s.itemMeta.configureFromEnv()
+	s.entryBudget.maxBytes.Store(itemMetaEnvLimit(entryIndexEnvBytes, defaultEntryIndexCacheBytes))
+	s.projectList.budget = &s.entryBudget
+	s.peopleList.budget = &s.entryBudget
+	s.chatFactsIdx.configureFromEnv()
+	s.itemAliases.configureFromEnv()
+	s.topicMarks.configureFromEnv()
+	s.distillHashes.configureFromEnv()
+	s.distillLogCounts.configureFromEnv()
 }
 
 // SafeID turns a source id into a directory name.
@@ -1150,6 +1187,9 @@ func (s *Store) PruneBySource(now time.Time, textDays int, attachmentDays func(s
 		}
 	}
 	removed += s.sweepAttachmentPoolLocked(livePool)
+	if removed > 0 {
+		s.bumpMutationVersion()
+	}
 	return removed
 }
 

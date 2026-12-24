@@ -13,7 +13,7 @@ import (
 // Current live work outranks a persisted wait; an old unreleased link alone never does.
 func nextAction(in Input, runs assistantwire.TodoJourneyRunCounts) assistantwire.TodoJourneyNextAction {
 	t, now := in.Todo, in.Now
-	open := t.CancelledAt.IsZero() && (t.DoneAt.IsZero() || strings.TrimSpace(string(t.StartError)) != "")
+	open := taskOpen(t)
 	if open && t.LifecycleState == "recipient_invalid" {
 		return action(assistantwire.TodoJourneyActionRecipientInvalid, assistantwire.TodoJourneyReasonRecipientInvalid,
 			assistantwire.TodoJourneyTargetDecision, firstTime(t.LastReviewedAt, t.UpdatedAt, t.CreatedAt), now, "")
@@ -80,6 +80,13 @@ func nextAction(in Input, runs assistantwire.TodoJourneyRunCounts) assistantwire
 		return action(assistantwire.TodoJourneyActionStartOrPlan, reason, assistantwire.TodoJourneyTargetPlan,
 			firstTime(t.UpdatedAt, t.CreatedAt), now, "")
 	}
+	// Production closes the to-do in the supervisor's accepted review before askConclusion writes a cannot conclusion,
+	// so the answerable owner round outlives terminal state; stale and expired rounds never reach this branch.
+	if in.AskWaiting && pendingDecisionApplies(in) {
+		since := firstTime(in.AskAskedAt, in.PendingDecision.AskedAt, t.DoneAt, t.UpdatedAt, t.CreatedAt)
+		return action(assistantwire.TodoJourneyActionAnswerDecision, assistantwire.TodoJourneyReasonDecision,
+			assistantwire.TodoJourneyTargetDecision, since, now, "")
+	}
 	since, reason := firstTime(t.DoneAt, t.CancelledAt, t.UpdatedAt, t.CreatedAt), assistantwire.TodoJourneyReasonCompleted
 	if !t.CancelledAt.IsZero() || t.DoneBy == "cancelled" {
 		since, reason = firstTime(t.CancelledAt, t.DoneAt, t.UpdatedAt), assistantwire.TodoJourneyReasonCancelled
@@ -124,6 +131,10 @@ func recordedWait(t Todo) (assistantwire.TodoJourneyWaitDetails, time.Time, assi
 			firstTime(t.UpdatedAt, t.CreatedAt), assistantwire.TodoJourneyReasonWaiting, true
 	}
 	return assistantwire.TodoJourneyWaitDetails{}, time.Time{}, assistantwire.TodoJourneyReasonOpenIdle, false
+}
+
+func taskOpen(t Todo) bool {
+	return t.CancelledAt.IsZero() && (t.DoneAt.IsZero() || strings.TrimSpace(string(t.StartError)) != "")
 }
 
 func reviewTime(review *Review) time.Time {

@@ -882,7 +882,7 @@ func (s *Service) queuedRelays() (map[string][]string, bool) {
 	out := map[string][]string{}
 	for id, q := range b.st.Later { // kept without waking it (relay_later.go): they go in with its next message
 		for _, msg := range q {
-			if msg.Internal {
+			if msg.Internal || msg.Tool == superviseTool {
 				continue
 			}
 			if msg.DeferredWake {
@@ -894,15 +894,11 @@ func (s *Service) queuedRelays() (map[string][]string, bool) {
 	}
 	for id, q := range b.st.Queue {
 		for _, msg := range q {
-			if msg.Internal {
+			if msg.Internal || msg.Tool == superviseTool {
 				continue
 			}
 			if msg.standalonePermission() || msg.Tool == noticeTool || msg.Tool == askAnswerTool || msg.Tool != chatReplyTool && slices.Contains(relayNoticeSourceTools, msg.Tool) { // a quiet task's notice (quiet.go), a question's answer (ask_todo.go): its title is enough
 				out[id] = append(out[id], msg.FromTitle+"的通知")
-				continue
-			}
-			if msg.Tool == superviseTool { // the tasks to follow up (supervise_digest.go)
-				out[id] = append(out[id], "督办消息")
 				continue
 			}
 			if msg.Tool == chatReplyTool { // a chat's new messages (chat_reply.go): their words stay out of the label
@@ -971,10 +967,6 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	if block := s.agyRelayBlock(ctx, machine, to, msg); block != "" {
 		ctx = context.WithValue(ctx, agyRelayContextKey{}, agyRelayContext{machine: machine, session: to, onceID: onceID, block: block})
 	}
-	// Keep the attempt ID in the transcript even when the runtime has no logical input receipt.
-	if spilled || source != nil || msg.TodoDeliveryID != "" || len(cardWakes) > 0 || strings.TrimSpace(text) != "" && relayWords(text) == "" {
-		text = prompts.RelayMessageText(text, source, onceID)
-	}
 	hold := s.shouldHoldSupervisionPushes(ctx, to, msg)
 	params := map[string]any{"session_id": to, "text": text, "message_source": source, "resume_only": true, holdPushesParam: hold,
 		"once_id": onceID} // every try of it under one id: the node sends it once (relay_once.go)
@@ -983,6 +975,10 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 		msg.InterruptAttempted || relaypriority.DigestSignalsInterruptAttempted(msg.Signals))
 	if err := s.models().ApplyRelay(ctx, machine, to, s.conversationModelPurpose(ctx, machine, to), msg.holdsSupervisionTurn(), params); err != nil {
 		return superviseRoundReply{}, false, err
+	}
+	// Keep the attempt ID in the transcript even when the runtime has no logical input receipt.
+	if spilled || source != nil || msg.TodoDeliveryID != "" || len(cardWakes) > 0 || strings.TrimSpace(text) != "" && relayWords(text) == "" {
+		params["text"] = prompts.RelayMessageText(text, source, onceID)
 	}
 	if msg.standalonePermission() {
 		cfg := s.settings(ctx)

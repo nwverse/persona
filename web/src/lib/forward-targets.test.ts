@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { sessionRowKey } from "./child-sessions";
 import { forgetForwards } from "./forward-memory";
 import { forwardBlocks, takesForward, targetDetail, targetTitle, type TargetBlock } from "./forward-targets";
 import type { SidebarGroupOrder } from "./sidebar-order";
@@ -54,6 +55,17 @@ describe("Forward to's lists", () => {
     expect(b.map((x) => x.id)).toEqual(["persona", "agents"]);
     expect(ids(b)).toEqual(["notes", "photos", "tests"]);
     expect(titles(b, "agents")).toEqual(["Pinned", "MacBook Pro"]);
+  });
+
+  it("keeps the sidebar's drawn order for slash-containing ids without colliding distinct workers", () => {
+    const first = session("box/a", "worker", 100, { status: "working", state: "working" });
+    const second = session("box", "a/worker", 200, { status: "working", state: "working" });
+    const b = blocks({
+      sessions: [first, second],
+      agents: [{ title: "Pinned", keys: [sessionRowKey("box", "a/worker", ""), sessionRowKey("box/a", "worker", "")] }],
+    });
+    expect(titles(b, "agents")).toEqual(["Pinned"]);
+    expect(ids(b, "agents")).toEqual(["a/worker", "worker"]);
   });
 
   it("leave out this chat, the main chat, Health, archived, read-only and an ended or offline computer's Agent, and a group left empty", () => {

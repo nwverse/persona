@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -180,25 +181,7 @@ func (n *Node) guestEnvForRuntime(h *runtimeConn) map[string]string {
 	if h == nil || !h.assistantEnvironment() {
 		return nil
 	}
-	dir := n.dir
-	if dir == "" && n.home != "" {
-		dir = filepath.Join(n.home, ".persona")
-	}
-	entries := withOpGuardEnv(nil, dir)
-	env := make(map[string]string, len(entries)+1)
-	for _, entry := range entries {
-		if name, value, ok := strings.Cut(entry, "="); ok {
-			env[name] = value
-		}
-	}
-	if _, hasPath := env["PATH"]; !hasPath {
-		if pathVal := os.Getenv("PATH"); pathVal != "" {
-			env["PATH"] = pathVal
-		} else {
-			env["PATH"] = "/usr/bin:/bin"
-		}
-	}
-	return env
+	return nodekit.GuestRuntimeEnv(n.dir, n.home, withOpGuardEnv)
 }
 
 // assistantEnvForRuntimeLease builds the runtime assistant environment and returns lifecycle hooks when session is
@@ -208,13 +191,7 @@ func (n *Node) assistantEnvForRuntimeLease(h *runtimeConn, cwd, session string) 
 		return nil, func() {}, func(string) {}
 	}
 	entries, release, bind := n.assistantRuntimeEnv(cwd, session)
-	env := make(map[string]string, len(entries))
-	for _, entry := range entries {
-		if name, value, ok := strings.Cut(entry, "="); ok {
-			env[name] = value
-		}
-	}
-	return env, release, bind
+	return nodekit.RuntimeEnv(entries), release, bind
 }
 
 type runtimeOrchestratorKey struct{}
@@ -335,7 +312,14 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	}
 	isGuest := ctxGuestTools != nil || len(guestTools) > 0 || guestKind != "" || isRoom || infoGuest
 	visitor := !isGuest && (nodekit.VisitorFrom(ctx) || n.isVisitorSession(id))
+	if visitor && id == "" && (launcher == "pi-web" || h.agent() == piAgent) &&
+		(!h.canPreparePiVisitor(launcher) || hasInput || n.state == nil || newIDFrom(ctx) == "") {
+		return "", nodekit.ErrVisitorMismatch
+	}
 	visitorIsolated := visitor && n.runtimeSupportsGuest(h)
+	if !visitorIsolated && (nodekit.VisitorBinding(ctx) != "" || visitor && h.agent() == agyAgent) {
+		return "", nodekit.ErrVisitorMismatch
+	}
 	useGuestPolicy := isGuest || visitorIsolated
 	noOwnerData := isGuest || visitor
 	if isGuest {
@@ -346,17 +330,12 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			return "", err
 		}
 		guestKind = guestRuntimeKind(guestKind)
-		mode = proto.ModeDefault
-		public = true
-		policy, style = "", ""
-	} else if visitor {
-		if visitorIsolated {
-			guestKind = guestVisitor
-			guestTools = n.visitorRuntimeTools(ctx, cmp.Or(id, newIDFrom(ctx)))
-		}
-		mode = proto.ModeDefault
-		public = true
-		policy, style = "", ""
+	} else if visitorIsolated {
+		guestKind = guestVisitor
+		guestTools = n.visitorRuntimeTools(ctx, cmp.Or(id, newIDFrom(ctx)))
+	}
+	if noOwnerData {
+		mode, public, policy, style = proto.ModeDefault, true, "", ""
 	}
 	if origin == originInbox && !noOwnerData {
 		if !n.runtimeSupportsInbox(h) {
@@ -374,8 +353,10 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	remote := h.remoteAgent()
 	wasRemote := st.RemoteAgent
 	if !supportsPolicy && policy != "" {
-		if err := n.runtimePolicyDropped(ctx, id); err != nil {
-			return "", err
+		if base, _ := prompts.SplitCodeModeGuidance(policy); base != "" {
+			if err := n.runtimePolicyDropped(ctx, id); err != nil {
+				return "", err
+			}
 		}
 		policy = ""
 	}
@@ -383,8 +364,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	// Only the policy's wording changed for the role the runtime already runs (a hub upgrade revised the prose): as a
 	// Claude process's sameRoleRevision (assistant.go), the message goes in on the policy the runtime runs, and the new
 	// wording goes with the first message once it is idle. A changed role still waits for the current work (#29571).
-	revision := supportsPolicy && id != "" && known && st.SupervisionInstructions != policy &&
-		roleKnown && role != assistantwire.SupervisionRoleNone && role == st.SupervisionRole
+	revision := supportsPolicy && id != "" && known && roleKnown && prompts.SameRolePolicyRevision(st.SupervisionInstructions, policy, st.SupervisionRole, role)
 	revisionDeferred := false
 	if supportsPolicy && id != "" && known && st.SupervisionInstructions != policy && n.runtimeStatus(h, id) == proto.StatusWorking {
 		if !revision {
@@ -571,16 +551,17 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 				roomID = newIDFrom(ctx)
 			}
 			pendingGuest = n.beginRuntimeGuestPolicy(h, startParams, guestKind, guestTools, launcher, cwd, roomID, "", false)
+			pendingGuest.SetVisitorBinding(nodekit.ConfirmVisitor(ctx, n.peer))
 			defer n.runtimes.abortGuestStart(pendingGuest)
 		}
 		requestedStartMode := mode
 		startAutoDegraded := false
-		s, routerIsolated, err := n.runtimeStartWithAck(ctx, h, startParams)
+		s, routerIsolated, err := n.runtimeStartWithAck(ctx, h, startParams, before)
 		if err != nil && origin != originInbox && !noOwnerData && !router && h.agent() == agyAgent && mode == "auto" && runtimeextras.IsAgyAutoModeUnavailableErr(err) {
 			mode = proto.ModeBypass
 			startAutoDegraded = true
 			startParams["permission_mode"] = mode
-			s, routerIsolated, err = n.runtimeStartWithAck(ctx, h, startParams)
+			s, routerIsolated, err = n.runtimeStartWithAck(ctx, h, startParams, nil)
 		}
 		if err != nil {
 			releaseEnv()
@@ -773,7 +754,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if isAgy && id != "" && !noOwnerData && !originChanged {
 		// Warm the hub MCP snapshot while context building and agy ACP startup run,
 		// so session/resume's 5s preload timer hits the local cache or joins the in-flight RPC.
-		n.prewarmMCPDiscovery(id, true)
+		n.prewarmMCPDiscovery(id, true, localext.AgyAssistantPrewarmQuery(id))
 	}
 	if !startedNew && !originChanged && isAgy {
 		if err := n.agyIdleCompactBeforeInput(ctx, h, id, text, images, true, true); err != nil {
@@ -1224,11 +1205,11 @@ func (n *Node) closeUnattestedRuntimeSession(ctx context.Context, h *runtimeConn
 
 // runtimeStartWith starts a session on h with params (cwd and the rest) and lists it right away (runtimeStart).
 func (n *Node) runtimeStartWith(ctx context.Context, h *runtimeConn, params map[string]any) (*proto.Session, error) {
-	s, _, err := n.runtimeStartWithAck(ctx, h, params)
+	s, _, err := n.runtimeStartWithAck(ctx, h, params, nil)
 	return s, err
 }
 
-func (n *Node) runtimeStartWithAck(ctx context.Context, h *runtimeConn, params map[string]any) (*proto.Session, bool, error) {
+func (n *Node) runtimeStartWithAck(ctx context.Context, h *runtimeConn, params map[string]any, visitorBefore map[string]bool) (*proto.Session, bool, error) {
 	cctx, cancel := context.WithTimeout(ctx, runtimeStartBudget)
 	defer cancel()
 	callParams := maps.Clone(params)
@@ -1246,6 +1227,11 @@ func (n *Node) runtimeStartWithAck(ctx context.Context, h *runtimeConn, params m
 	sess, isolated, err := nodekit.DecodeRuntimeStartReply(raw)
 	if err != nil {
 		return nil, false, err
+	}
+	if visitorBefore != nil && h.agent() == piAgent {
+		if err := n.claimPiVisitor(visitorBefore, sess.SessionID); err != nil {
+			return nil, false, err
+		}
 	}
 	s, err := n.listStartedAtGen(h, startGen, sess, "")
 	return s, isolated, err

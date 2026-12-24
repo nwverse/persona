@@ -280,7 +280,14 @@ export function createWorkProgress(dir: string, nativeWorking: (state?: NativeSt
     const background = waiting && swarmProgress(worker, id, readStates());
     const shell = shellSample(worker, id, tasks());
     if (stage === "expired") {
-      const outcome = background ? "background" : "unknown";
+      // Release as background only when unclosed live tool work owns the sampled shell and model thinking is idle (#39600).
+      const toolCmds = new Set(turn.liveSteps.filter(s => /^(?:CORTEX_STEP_STATUS_)?(?:RUNNING|PENDING|IN_PROGRESS|QUEUED)$/i.test(String(s.status ?? "").trim()))
+        .flatMap(s => ((s.tool_calls ?? []) as { name?: string; args?: { CommandLine?: unknown; command?: unknown } }[])
+          .filter(c => /^(?:default_api:)?run_command$/.test(String(c?.name ?? ""))))
+        .map(c => String(c?.args?.CommandLine ?? c?.args?.command ?? "").trim()).filter(Boolean));
+      const shellRelease = !!shell && rejectReason === "foreground_work_active" && !turn.activeThoughtStep && !turn.pendingThought.trim() &&
+        ownedTasks(worker, id, tasks()).some(t => t.id === shell.task && t[nonDaemonShell] && !!t.command && toolCmds.has(t.command.trim()));
+      const outcome = background || shellRelease ? "background" : "unknown";
       log(JSON.stringify({
         event: "agy_foreground_deadline",
         session: id,

@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { agentCommands, canClearTerminalSession, hasSlashSkillQuery, paneClaude, rankCommands, rankSlashSkills, SESSION_CLEAR_FEATURE, SLASH_LIMIT } from "./composer-commands";
+import { agentCommands, canClearTerminalSession, canUseGoalCommand, hasSlashSkillQuery, paneClaude, rankCommands, rankSlashSkills, SESSION_CLEAR_FEATURE, SLASH_LIMIT } from "./composer-commands";
+import { AGENT_COMMANDS } from "./composer-default-commands";
 import { t } from "../i18n";
 import { WORKFLOWS_COMMAND } from "./background-panel";
+import { GOAL_COMMAND, GOAL_TEXT } from "./goal-command";
 import { LOOP_TEXT } from "./loop-command";
 import type { Machine, Session } from "./types";
 import { PERMISSIONS_COMMAND } from "./permissions-command";
@@ -283,6 +285,63 @@ describe("agentCommands' /permissions", () => {
   });
   it("is not listed for Codex, a compatible CLI, a read-only source, an offline Agent or no session", () => {
     for (const s of [session({ agent: "codex" }), session({ agent: "traex" }), session({ source_kind: "codex_app_server", capabilities: { send: true, terminal: true } }), session({ state: "offline", status: "offline" }), session({ capabilities: { modes: false } as Session["capabilities"] }), undefined]) {
+      expect(has(s)).toBe(false);
+    }
+  });
+});
+
+describe("agentCommands' /goal", () => {
+  const LIST = [{ text: "/compact" }, { text: GOAL_TEXT, agent: true }];
+  const has = (s?: Session) => agentCommands(LIST, s).some((c) => c.text === GOAL_TEXT);
+
+  it("is registered in AGENT_COMMANDS as an agent command that inserts '/goal '", () => {
+    const row = AGENT_COMMANDS.find((c) => c.word === GOAL_COMMAND);
+    expect(row).toEqual({
+      word: "/goal",
+      desc: t("chat-composer.cmd_goal_desc"),
+      text: "/goal ",
+      agent: true,
+    });
+  });
+
+  it("is listed for writable Claude Code, Codex, and Antigravity terminal Agents and Antigravity companions", () => {
+    for (const s of [
+      session({}),
+      session({ agent: "claude", state: "working", status: "working" }),
+      session({ agent: "codex" }),
+      session({ agent: "agy" }),
+      session({ source_kind: "runtime", source_instance_id: "agy", pane_id: undefined, agent: "agy", capabilities: { send: true } }),
+    ]) {
+      expect(canUseGoalCommand(s)).toBe(true);
+      expect(has(s)).toBe(true);
+    }
+  });
+
+  it("is listed for writable Claude Code assistant conversations, and excluded for Codex/other assistant or read-only/archived sessions", () => {
+    expect(canUseGoalCommand(session({ assistant: true, pane_id: undefined }), true)).toBe(true);
+    expect(canUseGoalCommand(session({ assistant: true, agent: "claude", pane_id: undefined }), true)).toBe(true);
+    expect(canUseGoalCommand(session({ assistant: true, agent: "codex", pane_id: undefined }), true)).toBe(false);
+    expect(canUseGoalCommand(session({ assistant: true, agent: "claude", read_only_reason: "read only", pane_id: undefined }), true)).toBe(false);
+    expect(canUseGoalCommand(session({ assistant: true, agent: "claude", archived: true, pane_id: undefined }), true)).toBe(false);
+    expect(canUseGoalCommand(session({ assistant: true, agent: "claude", capabilities: { read: true, send: false }, pane_id: undefined }), true)).toBe(false);
+  });
+
+  it("is not listed for unsupported Agents, read-only/stopped Agents, non-companion runtimes, or no session", () => {
+    for (const s of [
+      undefined,
+      session({ agent: "traex" }),
+      session({ agent: "opencode" }),
+      session({ agent: "cursor" }),
+      session({ archived: true }),
+      session({ read_only_reason: "read only" }),
+      session({ capabilities: { read: true, terminal: true, send: false } }),
+      session({ source_kind: "codex_app_server", capabilities: { send: true, terminal: true } }),
+      session({ source_kind: "codex_history", capabilities: { read: true, send: false } }),
+      session({ source_kind: "runtime", agent: "codex", capabilities: { send: true } }),
+      session({ source_kind: "runtime", agent: "antigravity-desktop", capabilities: { send: true } }),
+      session({ source_kind: "runtime", agent: "agy", host: "paseo", capabilities: { send: true } }),
+    ]) {
+      expect(canUseGoalCommand(s)).toBe(false);
       expect(has(s)).toBe(false);
     }
   });

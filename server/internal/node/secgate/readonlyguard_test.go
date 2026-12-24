@@ -54,7 +54,7 @@ func TestShouldDenyMatrix(t *testing.T) {
 		t.Fatalf("EvaluateWithServer(spoofed server) = %+v, want deny_tool_not_readonly", v)
 	}
 
-	if ToolMatcher != "PowerShell|Write|Edit|MultiEdit|NotebookEdit|ExitPlanMode" {
+	if ToolMatcher != "PowerShell|Write|Edit|MultiEdit|NotebookEdit|EnterPlanMode|ExitPlanMode" {
 		t.Fatalf("ToolMatcher = %q, want built-in matcher", ToolMatcher)
 	}
 	if DispatchMatcher != "*" {
@@ -202,12 +202,32 @@ func TestReadPaths(t *testing.T) {
 	if loop, read := ReadPaths("Bash", json.RawMessage(`{"command":"ls"}`), cwd, cwd); loop || !read {
 		t.Fatalf("loop=%v read=%v for ls", loop, read)
 	}
+	// A card asked from the launch root while the hook runs in a physical
+	// subdirectory is the #40452 cwd-drift case: a bare inspection there is
+	// still proven once the subtree (symlinks resolved) is aligned.
+	if loop, read := ReadPaths("Bash", json.RawMessage(`{"command":"ls"}`), cwd, filepath.Dir(cwd)); loop || !read {
+		t.Fatalf("subdir cwd drift: loop=%v read=%v, want read proven", loop, read)
+	}
 	for _, c := range []struct {
 		tool, input, cardCwd string
-	}{{"Bash", `{"command":"ls elsewhere"}`, cwd}, {"Bash", `{"command":"ls"}`, filepath.Dir(cwd)}, {"Read", `{"file_path":"a"}`, cwd}} {
+	}{{"Bash", `{"command":"ls elsewhere"}`, cwd}, {"Read", `{"file_path":"a"}`, cwd}} {
 		if loop, read := ReadPaths(c.tool, json.RawMessage(c.input), cwd, c.cardCwd); loop || read {
 			t.Errorf("proved %s %s from %s", c.tool, c.input, c.cardCwd)
 		}
+	}
+	externalRaw := json.RawMessage(`{"command":"example-api GET /me"}`)
+	for _, tc := range []struct {
+		dispatch, allowed, want bool
+	}{{true, true, true}, {true, false, false}, {false, true, false}} {
+		classify := func(cmd string, args []string, cwd string) (bool, bool) {
+			return cmd == "example-api", cmd == "example-api" && tc.allowed
+		}
+		if loop, read, externalRead := ReadPathsWithDispatch("Bash", externalRaw, cwd, cwd, tc.dispatch, classify); loop || read != tc.want || externalRead != (tc.dispatch && tc.allowed) {
+			t.Errorf("dispatch=%v allowed=%v: loop=%v read=%v external=%v, want false %v %v", tc.dispatch, tc.allowed, loop, read, externalRead, tc.want, tc.dispatch && tc.allowed)
+		}
+	}
+	if _, read, externalRead := ReadPathsWithDispatch("Bash", json.RawMessage(`{"command":"ls"}`), cwd, cwd, true, func(string, []string, string) (bool, bool) { return false, false }); !read || externalRead {
+		t.Errorf("generic command borrowed an external proof: read=%v external=%v", read, externalRead)
 	}
 }
 

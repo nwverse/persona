@@ -5,6 +5,7 @@
 // 3. Trend chart bucket points
 // 4. Individual event deltas
 // Also derives independent business, data-freshness, and collection status states for Scenario D.
+import { formatNumber } from "../../../i18n";
 import type {
   OkrAttributionEntry,
   OkrAttributionState,
@@ -14,6 +15,7 @@ import type {
   OkrMetricDirection,
   OkrMetricSpec,
   OkrSeriesState,
+  OkrWindowSummary,
 } from "../api";
 
 export type OkrTimeWindow = "24h" | "7d" | "30d" | "all";
@@ -40,6 +42,19 @@ export interface OkrWindowDeltaSummary {
   delta: number;
   eventCount: number;
   hasTimestamps: boolean;
+}
+
+export interface OkrWindowValues {
+  available: boolean;
+  hasTimestamps: boolean;
+  /** Null when a timed window is unavailable; never a fabricated zero or tail sum. */
+  delta: number | null;
+  verifiedSelf: number | null;
+  verifiedExternal: number | null;
+  unverified: number | null;
+  eventCount: number | null;
+  /** True when the numbers come from the server's full-ledger windows rollup. */
+  authoritative: boolean;
 }
 
 export type OkrBusinessHealth = "not_configured" | "within" | "exceeded" | "unknown";
@@ -71,9 +86,7 @@ export function formatOkrValue(value: number, unit?: string): string {
   if (!Number.isFinite(value)) return "—";
   const abs = Math.abs(value);
   const maxFrac = abs >= 100 || Number.isInteger(value) ? 0 : abs >= 10 ? 1 : 2;
-  const formatted = new Intl.NumberFormat(undefined, {
-    maximumFractionDigits: maxFrac,
-  }).format(value);
+  const formatted = formatNumber(value, { maximumFractionDigits: maxFrac });
   if (!unit) return formatted;
   if (unit === "%") return `${formatted}%`;
   return `${formatted} ${unit}`;
@@ -88,9 +101,7 @@ export function formatOkrDelta(delta: number, unit?: string): string {
   const sign = delta > 0 ? "+" : "−";
   const abs = Math.abs(delta);
   const maxFrac = abs >= 100 || Number.isInteger(abs) ? 0 : abs >= 10 ? 1 : 2;
-  const formatted = new Intl.NumberFormat(undefined, {
-    maximumFractionDigits: maxFrac,
-  }).format(abs);
+  const formatted = formatNumber(abs, { maximumFractionDigits: maxFrac });
   if (!unit) return `${sign}${formatted}`;
   if (unit === "%") return `${sign}${formatted}%`;
   return `${sign}${formatted} ${unit}`;
@@ -178,9 +189,11 @@ export function buildTrendPoints(
   let running = startValue;
   entries.forEach((entry, idx) => {
     running += entry.delta;
-    const occurredAt = (entry.change_ids ?? [])
-      .map((cid) => timeByChangeId.get(cid))
-      .find((ts): ts is string => Boolean(ts));
+    const occurredAt =
+      entry.to_measured_at ||
+      (entry.change_ids ?? [])
+        .map((cid) => timeByChangeId.get(cid))
+        .find((ts): ts is string => Boolean(ts));
     points.push({
       id: entry.to_obs_id || entry.id,
       index: idx + 1,
@@ -205,7 +218,7 @@ export function buildTrendPoints(
       eventDelta: seriesState.net_change,
       state: "unverified",
       sourceRefs: [],
-      occurredAt: seriesState.updated_at,
+      occurredAt: seriesState.last_measured_at,
     });
   }
 
@@ -248,35 +261,102 @@ export function filterTrendWindow(
   }
 
   const cutoff = nowMs - WINDOW_MS[window];
-  const timedEvents = eventPoints.filter((p) => p.occurredAt && Number.isFinite(Date.parse(p.occurredAt)));
-  if (timedEvents.length > 0) {
-    const inWindow = eventPoints.filter((p) => {
+  const hasCompleteTimestamps =
+    eventPoints.length > 0 &&
+    eventPoints.every((p) => {
       if (!p.occurredAt) return false;
-      const ts = Date.parse(p.occurredAt);
-      return Number.isFinite(ts) && ts >= cutoff;
+      return Number.isFinite(Date.parse(p.occurredAt));
     });
-    const firstInWindowIdx = inWindow.length > 0 ? points.indexOf(inWindow[0]!) : -1;
-    const anchor = firstInWindowIdx > 0 ? points[firstInWindowIdx - 1]! : points[points.length - 1]!;
-    const slice = inWindow.length > 0 ? [anchor, ...inWindow] : [anchor];
-    const delta = inWindow.reduce((acc, p) => acc + p.eventDelta, 0);
+  if (!hasCompleteTimestamps) {
+    // Order-only ledgers cannot support a time-window delta. In particular, never relabel an
+    // event-count tail (last 2/5/10 entries) as 24h/7d/30d. Keep all points available for inspection.
     return {
-      points: slice,
-      summary: { window, delta, eventCount: inWindow.length, hasTimestamps: true },
+      points: [...points],
+      summary: { window, delta: 0, eventCount: 0, hasTimestamps: false },
     };
   }
 
-  // Fallback when observations are ordered by mainline_order without per-change timestamps:
-  // slice tail buckets proportionally so switching windows still provides meaningful recent inspection.
-  const keepCount = window === "24h" ? 2 : window === "7d" ? 5 : 10;
-  const tailEvents = eventPoints.slice(-keepCount);
-  const firstIdx = tailEvents.length > 0 ? points.indexOf(tailEvents[0]!) : -1;
-  const anchor = firstIdx > 0 ? points[firstIdx - 1]! : points[0]!;
-  const slice = tailEvents.length > 0 ? [anchor, ...tailEvents] : [points[0]!];
-  const delta = tailEvents.reduce((acc, p) => acc + p.eventDelta, 0);
+  const inWindow = eventPoints.filter((p) => {
+    const ts = Date.parse(p.occurredAt!);
+    return Number.isFinite(ts) && ts >= cutoff;
+  });
+  const firstInWindowIdx = inWindow.length > 0 ? points.indexOf(inWindow[0]!) : -1;
+  const anchor = firstInWindowIdx > 0 ? points[firstInWindowIdx - 1]! : points[points.length - 1]!;
+  const slice = inWindow.length > 0 ? [anchor, ...inWindow] : [anchor];
+  const delta = inWindow.reduce((acc, p) => acc + p.eventDelta, 0);
   return {
     points: slice,
-    summary: { window, delta, eventCount: tailEvents.length, hasTimestamps: false },
+    summary: { window, delta, eventCount: inWindow.length, hasTimestamps: true },
   };
+}
+
+function windowSummary(
+  seriesState: OkrSeriesState,
+  window: OkrTimeWindow,
+): OkrWindowSummary | undefined {
+  return seriesState.windows?.find((item) => item.window === window);
+}
+
+/**
+ * Resolves the selected window's full-ledger numbers from the server rollup.
+ * `all` can safely fall back to the series-wide reconciliation totals on older servers;
+ * timed windows without an authoritative summary are unavailable rather than estimated
+ * from the capped recent_entries list.
+ */
+export function resolveOkrWindowValues(
+  seriesState: OkrSeriesState,
+  window: OkrTimeWindow,
+): OkrWindowValues {
+  const summary = windowSummary(seriesState, window);
+  const hasTimestamps =
+    seriesState.has_timestamps !== false && summary?.has_timestamps !== false;
+
+  if (window === "all") {
+    return {
+      available: true,
+      hasTimestamps: summary?.has_timestamps ?? seriesState.has_timestamps ?? false,
+      delta: summary ? summary.delta : seriesState.net_change,
+      verifiedSelf: summary ? summary.verified_self : seriesState.verified_self,
+      verifiedExternal: summary ? summary.verified_external : seriesState.verified_external,
+      unverified: summary ? summary.unverified : seriesState.unverified,
+      eventCount: summary?.event_count ?? null,
+      authoritative: Boolean(summary),
+    };
+  }
+
+  if (!summary || summary.available === false || !hasTimestamps) {
+    return {
+      available: false,
+      hasTimestamps: false,
+      delta: null,
+      verifiedSelf: null,
+      verifiedExternal: null,
+      unverified: null,
+      eventCount: null,
+      authoritative: Boolean(summary),
+    };
+  }
+
+  return {
+    available: true,
+    hasTimestamps: true,
+    delta: summary.delta,
+    verifiedSelf: summary.verified_self,
+    verifiedExternal: summary.verified_external,
+    unverified: summary.unverified,
+    eventCount: summary.event_count,
+    authoritative: true,
+  };
+}
+
+/** True for timed windows only when the server says their full-ledger rollup is usable. */
+export function isOkrTimedWindowAvailable(
+  seriesState: OkrSeriesState | null,
+  window: OkrTimeWindow,
+): boolean {
+  if (window === "all") return true;
+  if (!seriesState) return false;
+  return resolveOkrWindowValues(seriesState, window).available;
 }
 
 /**
@@ -306,20 +386,34 @@ export function deriveThreeAxisStatus(
     budgetExcess = Math.max(0, seriesState.current - metric.budget_limit);
   }
 
-  const updatedMs = seriesState.updated_at ? Date.parse(seriesState.updated_at) : NaN;
   const cadenceNs = seriesState.series.expected_cadence ?? 0;
   const cadenceMs = cadenceNs > 0 ? cadenceNs / 1_000_000 : 0;
-  const ageMs = Number.isFinite(updatedMs) ? Math.max(0, nowMs - updatedMs) : undefined;
-  const isOverdue = cadenceMs > 0 && ageMs !== undefined && ageMs > cadenceMs * 2;
+
+  // Measurement time is authoritative and separate from the record's updated_at. Only an older Hub that omits
+  // both last_measured_at and freshness_state uses the legacy updated_at/2x-cadence staleness fallback.
+  const lastMeasuredAt = seriesState.last_measured_at || undefined;
+  const lastMeasuredMs = lastMeasuredAt ? Date.parse(lastMeasuredAt) : NaN;
+  const measuredAgeMs = Number.isFinite(lastMeasuredMs)
+    ? Math.max(0, nowMs - lastMeasuredMs)
+    : undefined;
+  const serverFreshness = seriesState.freshness_state;
+  const updatedMs = seriesState.updated_at ? Date.parse(seriesState.updated_at) : NaN;
+  const updatedAgeMs = Number.isFinite(updatedMs) ? Math.max(0, nowMs - updatedMs) : undefined;
+  const legacyOverdue =
+    serverFreshness === undefined &&
+    lastMeasuredAt === undefined &&
+    cadenceMs > 0 &&
+    updatedAgeMs !== undefined &&
+    updatedAgeMs > cadenceMs * 2;
 
   let freshness: OkrDataFreshness;
   if (seriesState.measurement_trust === "definition_changed" || seriesState.migration) {
     freshness = "definition_changed";
-  } else if (seriesState.measurement_trust === "missing") {
+  } else if (seriesState.measurement_trust === "missing" || serverFreshness === "missing") {
     freshness = "missing";
   } else if (seriesState.measurement_trust === "untrusted") {
     freshness = "untrusted";
-  } else if (isOverdue) {
+  } else if (serverFreshness === "stale" || legacyOverdue) {
     freshness = "stale";
   } else if (seriesState.measurement_trust === "provisional") {
     freshness = "provisional";
@@ -328,9 +422,15 @@ export function deriveThreeAxisStatus(
   }
 
   let collection: OkrCollectionHealth;
-  if (!controls.collection_authorized) {
+  if (!controls.collection_authorized || seriesState.collection_state === "unauthorized") {
     collection = "unauthorized";
-  } else if (isOverdue) {
+  } else if (seriesState.collection_state === "offline") {
+    collection = "offline";
+  } else if (seriesState.collection_state === "unconfigured") {
+    collection = "unconfigured";
+  } else if (seriesState.collection_state === "active") {
+    collection = "active";
+  } else if (legacyOverdue) {
     collection = "offline";
   } else if (seriesState.measurement_trust === "missing" && cadenceMs === 0) {
     collection = "unconfigured";
@@ -343,8 +443,9 @@ export function deriveThreeAxisStatus(
     budgetExcess,
     freshness,
     collection,
-    lastMeasuredAt: seriesState.updated_at || undefined,
-    staleAgeMs: isOverdue ? ageMs : undefined,
+    lastMeasuredAt,
+    staleAgeMs:
+      freshness === "stale" ? (measuredAgeMs ?? (legacyOverdue ? updatedAgeMs : undefined)) : undefined,
   };
 }
 

@@ -281,8 +281,9 @@ not by a plain docs/web/server edit. The default `full=true` always includes it.
 caches on dispatched branches are read-only except for the cache-writing paths explicitly restricted to `main`, and no credentials
 are stored. Server Go and Robolectric caches restore with `actions/cache/restore` and save only on a `workflow_dispatch` of `main`
 (`scripts/ci/test_shards.py`, `scripts/ci/test_android_shards.py`), so branch runs cannot push main's entries out of the
-repository's 10 GB cache. The initial SPM/runtime download makes a cold Apple run materially slower. Cache and parallelization work remains
-tracked in #1214; cache-based test substitution is not allowed.
+repository's 10 GB cache. The build job drops the Go entries it did not use before it saves (`scripts/ci/trim-go-cache.sh`), or
+its cache would grow by about 0.5 GB with every run. The initial SPM/runtime download makes a cold Apple run materially slower.
+Cache and parallelization work remains tracked in #1214; cache-based test substitution is not allowed.
 
 To check the iOS deployment floor (#10261), dispatch **Apple CI** with lane **ios18**
 (`gh workflow run apple-test.yml -f lane=ios18`). The regular CI workflow continues to select `ios`.
@@ -461,6 +462,33 @@ package set and 1800 s when the run reaches a partitioned package, the large-res
 tests; vet gets 300 s or 600 s respectively, and a heavy run caps vet at two package builds while the shard warms and
 lists its large test binaries. `scripts/ci/server-shards.py` owns those thresholds from the same partition data as the
 test run; the inner Go test timeout remains 10 m.
+
+### Opt-in scale benchmarks for four read paths
+
+The to-do projection/filter, conversation index/catalog projection, tray poll and KB scan/cache/stat paths have
+deterministic synthetic benchmarks under their owning packages (`BenchmarkHotPathScale*`, #40352). They use only
+in-memory rows or files under `t.TempDir()`, with English-only generated text. Ordinary `go test` runs the small
+`TestHotPathScaleSmoke` cases and never constructs the large fixtures; `-short` makes those smoke cases smaller. The
+benchmarks report allocations and do not assert an absolute wall-clock threshold.
+
+They are deliberately **not** part of `full.sh`, `all`, the affected Go shards or an unrelated PR's checks. Run them
+explicitly, through the same bounded Go runner used for other targeted verification, after changing one of the paths:
+
+```sh
+python3 scripts/test/hot_path_benchmarks.py plan                 # groups selected by this branch's diff
+python3 scripts/test/hot_path_benchmarks.py plan --group kb      # one group, without running Go
+python3 scripts/test/hot_path_benchmarks.py run --scale small    # selected groups at the small benchmark scale
+python3 scripts/test/hot_path_benchmarks.py run --group todo --benchtime=10x
+python3 scripts/test/hot_path_benchmarks.py run --group kb --kb-entries=200000 --benchtime=1x
+```
+
+The default benchmark scale is 10,000 rows or documents (KB also has a 1,000-row small scale). Per-path overrides are
+`PERSONA_TODO_BENCH_ITEMS`, `PERSONA_CATALOG_BENCH_SESSIONS`, `PERSONA_TRAY_BENCH_TODOS` and
+`PERSONA_KB_BENCH_ENTRIES`; each accepts 1–200,000. The KB upper bound is explicit because creating and scanning that
+many files costs time and disk; use the small scale for a quick before/after comparison. `plan` prints the exact
+`go test -run '^TestHotPathScaleSmoke$' -bench '^BenchmarkHotPathScale' -benchmem` command for the selected packages.
+A changed adapter in a controlled root package can name the group explicitly when its owning subpackage benchmark is
+the useful comparison.
 
 ## Count ratchets
 
@@ -1376,7 +1404,7 @@ After the plan, an `INFO` line names the CI lanes the change selects that check-
 
 Without `--base`, the base is the clone's default branch, read from local refs only (it works offline): `origin/HEAD` if it points at a commit, else `origin/main`, else `origin/master`. With none of them it stops with exit 2 and says how to fix it (`git fetch origin` then `git remote set-head origin --auto`, or `--base <ref>`).
 
-`--all` also runs all `scripts/**/test_*.py` like CI’s Scripts tests job (the same `find`; it skips only tests already covered by dedicated checks: `test_external_service_refs.py`, `test_sdk_bundle.py`, `test_extension_schema.py`, and the four `scripts/app/test_android_*` suites the Android check runs (`test_android_i18n_check.py`, `test_android_token_baseline.py`, `test_android_motion_baseline.py`, `test_android_slot_order.py`), see `script_test_add`; update this skip list when renaming or removing dedicated checks). They run sequentially in one check, each suite from its own directory with its own `CHECK_FAST_TIMEOUT_OTHER`. One failure does not stop the rest; the final summary lists failed and timed-out files. A `test_*.py` that never mentions `unittest` is a verification script, not a suite: like CI (`scripts/ci/python-tests.py`), check-fast prints `SKIP <path> (not a unittest suite)` for it instead of running it, in diff mode too (`python -m unittest` runs no tests there and exits 5, "NO TESTS RAN", from Python 3.12); `scripts/test/test_check_fast.py` compares the `--all` selection with CI's.
+`--all` also runs all `scripts/**/test_*.py` like CI’s Scripts tests job (the same `find`; it skips only tests already covered by dedicated checks: `test_external_service_refs.py`, `test_sdk_bundle.py`, `test_extension_schema.py`, and the four `scripts/app/test_android_*` suites the Android check runs (`test_android_i18n_check.py`, `test_android_token_baseline.py`, `test_android_motion_baseline.py`, `test_android_slot_order.py`), see `script_test_add`; update this skip list when renaming or removing dedicated checks). They run sequentially in one check, each suite from its own directory with its own `CHECK_FAST_TIMEOUT_OTHER`. One failure does not stop the rest; the final summary lists failed and timed-out files. A `test_*.py` that never mentions `unittest`, or mentions it without `TestCase` or `unittest.main` (a helper that only imports `unittest.mock`), is a verification script or helper, not a suite: like CI (`scripts/ci/python-tests.py`), check-fast prints `SKIP <path> (not a unittest suite)` for it instead of running it, in diff mode too (`python -m unittest` runs no tests there and exits 5, "NO TESTS RAN", from Python 3.12); `scripts/test/test_check_fast.py` compares the `--all` selection with CI's.
 
 Path mapping (a new mapping is a rule in check-fast's per-path table, `scripts/ci/check_fast_map.py`; `scripts/test/check-fast.sh` adds only what it finds at run time, such as the Go tests that read a changed fixture, and the frozen-migration and fixed-sleep checks, which also follow a rename):
 

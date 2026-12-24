@@ -1085,7 +1085,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if id != "" {
 			infoGuest, _, _, _, _ = n.guestSessionInfo(id, cwd)
 		}
-		if guest != nil || infoGuest {
+		if guest != nil || infoGuest || nodekit.VisitorBinding(ctx) != "" {
 			return "", errGuestAgent
 		}
 		if router {
@@ -1109,6 +1109,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		return n.assistantSendCursorACP(ctx, cursorH, id, cwd, rl, text, images, mode, effort, execution, isMain, callerModeExplicit, origin, originKnown, selected)
 	}
 	onRuntime, runs := n.assistantRuntimeRoute(id, rl, strictRuntime)
+	if nodekit.VisitorBinding(ctx) != "" && !n.runtimeSupportsGuest(onRuntime) {
+		return "", nodekit.ErrVisitorMismatch
+	}
 	if strings.HasPrefix(rl, agyProfilePrefix) && onRuntime == nil && !runs {
 		return "", errors.New("agy-profile: a local Antigravity companion is required")
 	}
@@ -1348,7 +1351,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	if guest != nil && agent != "claude" {
 		return "", errGuestAgent
 	}
-	if visitor && agent != "claude" {
+	if visitor && agent != "claude" && agent != "codex" {
 		n.logVisitorWithoutIsolation(cmp.Or(id, newIDFrom(ctx)), cmp.Or(agent, launcher))
 	}
 	if resume && agent == "codex" {
@@ -1424,7 +1427,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		preStateWritten = true
 	} else if id == "" && (visitor || router) {
 		// Visitor and router sessions never adopt a warm spare.
-		id = cmp.Or(newIDFrom(ctx), newUUID())
+		if !visitor || agent != "codex" { // a visitor Codex thread has no native id yet
+			id = cmp.Or(newIDFrom(ctx), newUUID())
+		}
 	} else if id == "" && newIDFrom(ctx) != "" && agent == "claude" {
 		id = newIDFrom(ctx) // never the spare either: it has an id of its own
 	} else if id == "" {
@@ -1643,7 +1648,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		p.mu.Unlock()
 		if idle {
 			missingMCPRebuild := n.missingPersonaMCP.RebuildPending(p.id)
-			mcpSchemaStale = n.staleCatalog(ctx, p) || missingMCPRebuild
+			mcpSchemaStale = n.staleCatalog(ctx, p, true) || missingMCPRebuild
 			timing.Mark("catalog_checked", true) // the hub's tool catalog, asked on every idle send (mcp.tools)
 			// Registering the owner after an empty start can change the visible tools.
 			// Until Codex writes a rollout, this process is the only copy of the thread.
@@ -1711,9 +1716,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		supervisionSwitch := (execution.supervision || p.model.supervision) && (p.launcher != launcher || !sameTurn(p.model, execution))
 		visitorChanged := p.visitor != visitor || p.model.Visitor != visitor || p.model.IsRouter() != router
 		policyChanged := p.model.SupervisionInstructions != execution.SupervisionInstructions
-		sameRoleRevision := policyChanged &&
-			p.model.SupervisionRole != assistantwire.SupervisionRoleNone &&
-			execution.SupervisionRole == p.model.SupervisionRole
+		sameRoleRevision := prompts.SameRolePolicyRevision(p.model.SupervisionInstructions, execution.SupervisionInstructions, p.model.SupervisionRole, execution.SupervisionRole)
 		roleChanged := policyChanged && !sameRoleRevision
 		styleWas := p.model.StyleInstructions
 		// A compaction is work of its own that sets neither p.busy nor a task inventory (the compaction's init is
@@ -2820,6 +2823,11 @@ func (n *Node) emitDelta(id, text string) {
 }
 
 func (n *Node) notifyDelta(id, text string) {
+	n.execution().Output().RememberDelta(id, text)
+	n.sendDelta(id, text)
+}
+
+func (n *Node) sendDelta(id, text string) {
 	if n.peer != nil {
 		_ = n.peer.Notify("session.delta", map[string]any{"session_id": id, "text": text})
 	}
@@ -3040,6 +3048,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 			if st, err := pass.stat(path); err == nil {
 				m = n.meta(path, st)
 				s.Title, s.Model, s.LastText, s.Rev = m.title, m.model, snippet(assistantAnswer(m)), st.Size()
+				s.Goal = m.goal
 				n.setSessionContext(&s, m)
 				// Background shells outlive the turn, as in a pane's session: a channel run (Lark) waits for the turn
 				// they start, and a list shows them (channel.Background).
@@ -3075,9 +3084,20 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 			s.Plan = m.plan
 			p.cx.mu.Lock()
 			checklist := p.cx.checklist
+			threadID := p.cx.threadID
 			p.cx.mu.Unlock()
 			checklist.apply(&s, m.codexPlanAt)
 			p.cx.speedRow(&s)
+			// The persistent Codex queue waits while a turn runs and also while an interrupted
+			// thread is paused, so project it whenever the cache has it (never only while busy).
+			if threadID != "" {
+				s.Queued = assistantCodexDisplayTexts(n.codexQueuedTexts(threadID))
+			}
+			if s.Capabilities == nil {
+				s.Capabilities = &proto.SessionCapabilities{}
+			}
+			s.Capabilities.QueueEdit = proto.Bool(true)
+			s.Capabilities.QueueSendNow = proto.Bool(true)
 		}
 		n.decorateIn(&s, pass)
 		if s.RequestedModel == nil {

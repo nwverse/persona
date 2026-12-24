@@ -3,6 +3,7 @@ import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, wr
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { askingCopy } from './agentcopy.js'
 import { RpcError } from '../../runtime-sdk/index.js'
 
 // Kiro has no system-prompt channel over ACP, but it reads agent configs (the ACP "modes") once
@@ -152,13 +153,55 @@ function basePrompt(config, dir) {
   }
 }
 
-export function policyAgentConfig(base, name, policy) {
+// The copy never auto-approves anything (agentcopy.js): Persona decides each write and command.
+export const COPY_VERSION = 'asking-2'
+
+// The MCP servers a copy keeps by name once `*` is spelled out: the agent's own and, with includeMcpJson,
+// those of the workspace's and the user's mcp.json. An unreadable mcp.json only drops its servers.
+function serverNames(base, env, cwd) {
+  const names = new Set(Object.keys(base.config.mcpServers ?? {}))
+  if (base.config.includeMcpJson) {
+    for (const file of [...(cwd ? [join(cwd, '.kiro', 'settings', 'mcp.json')] : []), join(kiroHome(env), 'settings', 'mcp.json')]) {
+      try { for (const name of Object.keys(JSON.parse(readFileSync(file, 'utf8')).mcpServers ?? {})) names.add(name) } catch {}
+    }
+  }
+  return [...names]
+}
+
+export function policyAgentConfig(base, name, policy, servers) {
   const prompt = basePrompt(base.config, base.dir)
   return {
-    ...base.config,
+    ...askingCopy(base.config, servers).config,
     name,
     description: `Persona supervised conversation (copy of ${base.source})`,
     prompt: `${prompt ? prompt.replace(/\s+$/, '') + '\n\n' : ''}${POLICY_HEADING}\n\n${policy}`,
+  }
+}
+
+// The agent every assistant conversation without a policy runs on: the user's default agent with its
+// auto-approvals turned into questions. One file is shared; it is rewritten when the default changes.
+export const ASSISTANT_AGENT = 'persona-assistant'
+
+export function writeAssistantAgent({ env, cwd }) {
+  const root = resolve(agentsDirOf(env))
+  const file = join(root, ASSISTANT_AGENT + '.json')
+  try {
+    mkdirSync(root, { recursive: true, mode: 0o700 })
+    assertNotLink(root, 'directory')
+    assertNotLink(file, 'file')
+    const base = readDefaultAgent({ env, cwd })
+    const { config, shell } = askingCopy(base.config, serverNames(base, env, cwd))
+    const prompt = basePrompt(base.config, base.dir)
+    const content = JSON.stringify({
+      ...config, name: ASSISTANT_AGENT, description: `Persona assistant conversation (copy of ${base.source})`,
+      prompt: prompt || null,
+    }, null, 2) + '\n'
+    let current
+    try { current = readFileSync(file, 'utf8') } catch {}
+    if (current !== content) writeAtomic(file, content)
+    return { name: ASSISTANT_AGENT, shell }
+  } catch (error) {
+    throw error instanceof RpcError ? error : failClosed(`Could not write the assistant agent: ${error.code || error.message}`)
   }
 }
 
@@ -183,12 +226,12 @@ export function writePolicyAgent({ env, cwd, rawId, policy, now = Date.now() }) 
     assertNotLink(file, 'file')
     assertNotLink(meta, 'file')
     const base = readDefaultAgent({ env, cwd })
-    const content = JSON.stringify(policyAgentConfig(base, name, policy), null, 2) + '\n'
+    const content = JSON.stringify(policyAgentConfig(base, name, policy, serverNames(base, env, cwd)), null, 2) + '\n'
     let current
     try { current = readFileSync(file, 'utf8') } catch {}
     if (current !== content) writeAtomic(file, content)
     writeAtomic(meta, JSON.stringify({
-      version: 1, session_id: rawId, agent: name, base: base.source,
+      version: 1, session_id: rawId, agent: name, base: base.source, copy: COPY_VERSION,
       hash, bytes: Buffer.byteLength(policy, 'utf8'), updated_at: now,
     }) + '\n')
   } catch (error) {
@@ -202,7 +245,9 @@ export function policyAgentCurrent({ env, rawId, hash }) {
   try {
     const { file, meta } = policyPaths(agentsDirOf(env), rawId)
     if (!assertNotLink(file, 'file')) return false
-    return readMeta(meta)?.hash === hash
+    const value = readMeta(meta)
+    // A file written by an older companion copied the default agent's auto-approvals; it is rewritten.
+    return value?.hash === hash && value?.copy === COPY_VERSION
   } catch {
     return false
   }
