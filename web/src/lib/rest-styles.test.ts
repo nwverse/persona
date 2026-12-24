@@ -71,7 +71,7 @@ describe("a whole stylesheet that does not come", () => {
     const told = vi.fn();
     addEventListener(STYLES_MISSING, told);
     const ready = settled(wholeStyles());
-    for (const [n, wait] of [1_000, 4_000, 15_000, 60_000, 60_000].entries()) {
+    for (const [n, wait] of [1_000, 4_000, 15_000, 30_000, 30_000].entries()) {
       fails();
       expect(told).toHaveBeenCalledTimes(n);
       expect(links()).toEqual(["./part.css"]);
@@ -140,7 +140,7 @@ describe("what waits for the whole stylesheet", () => {
       fails();
       await later(wait);
     }
-    fails(); // a minute until the next
+    fails(); // half a minute until the next
     const page = settled(pageStyles());
     expect(whole()).not.toBeNull();
     fails();

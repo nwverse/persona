@@ -4,7 +4,7 @@
 //
 // It can fail to come: the network goes, a deploy took the file away, nothing answers. The part has every rule of what
 // the main conversation draws by itself, so that stays usable: the file is asked for again in the background, and only a
-// page of its own (views/WholeStyles.tsx), which needs the other rules, says that it did not load.
+// page of its own (lib/lazy-page.ts `page`), which needs the other rules, says that it did not load.
 import { StylesMissingError } from "./chunk-recovery";
 import { restCatalogAskedByInput } from "./first-screen-gate";
 
@@ -12,7 +12,7 @@ import { restCatalogAskedByInput } from "./first-screen-gate";
  *  for the first would otherwise never finish one. */
 const ANSWER_MS = 20_000;
 /** The waits between requests; the last one repeats. */
-const AGAIN_MS = [1_000, 4_000, 15_000, 60_000];
+const AGAIN_MS = [1_000, 4_000, 15_000, 30_000];
 /** How long a piece of a drawn page, or an overlay, waits for the whole file, its words being in, before it goes on with
  *  the part. */
 const PIECE_MS = 3_000;

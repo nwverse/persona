@@ -36,6 +36,13 @@ async function fails(how: How) {
   expect(whole()).toBeNull();
 }
 
+/** Every request fails until the page that waits says that it did not load. */
+async function saysSo(how: How) {
+  expect(text()).toBe("loading");
+  for (let n = 0; text() === "loading" && n < 4; n++) await fails(how);
+  expect(text()).toContain("This page didn't load");
+}
+
 /** The main conversation as App.tsx draws it, its first messages in, with a `piece` of its own from another chunk. */
 async function start(piece: boolean) {
   history.replaceState(null, "", "/");
@@ -45,7 +52,6 @@ async function start(piece: boolean) {
   const { lazyPage } = await import("../lib/lazy-page");
   const { lazyDialog } = await import("./LazyOverlay");
   const { PageBoundary } = await import("./PageBoundary");
-  const { WholeStyles } = await import("./WholeStyles");
   // as hold-lazy-imports.ts wraps every import in the build
   const chunk = <T,>(it: T) => () => Promise.resolve(i18nRest()).then(() => it);
   const Piece = lazyPage(chunk(() => <p>piece</p>));
@@ -57,7 +63,7 @@ async function start(piece: boolean) {
   show = (route, dialog = false) => act(async () => root.render(
     <>
       <PageBoundary page={route.name}>
-        <Suspense fallback={<p>loading</p>}><WholeStyles route={route} loading={<p>loading</p>}>{main(route)}</WholeStyles></Suspense>
+        <Suspense fallback={<p>loading</p>}>{main(route)}</Suspense>
       </PageBoundary>
       <Dialog open={dialog} onClose={() => {}} />
     </>,
@@ -107,24 +113,17 @@ describe.each<How>(["404", "offline", "no answer"])("the whole stylesheet: %s", 
       expect(text()).toBe(chat);
     });
 
-    it("a page that needs it says so in its own place, with a retry; the chat is still there after", async () => {
+    it("a page that needs it says so in its own place; the chat is still there after, and the page opens once it can", async () => {
       await start(piece);
       await fails(how);
       await show(SETTINGS);
-      expect(text()).toBe("loading");
-      await fails(how);
-      if (text() === "loading") await fails(how);
-      expect(text()).toBe("This page didn't loadRetry");
+      await saysSo(how);
       await show(CHAT);
       await later(3_000);
       expect(text()).toBe(chat);
       await show(SETTINGS);
       expect(text()).toBe("loading"); // opened again, it tries again
-      await fails(how);
-      if (text() === "loading") await fails(how);
-      await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === "Retry")!.click());
-      expect(text()).toBe("loading");
-      expect(whole()).not.toBeNull();
+      await asked();
       await comes();
       expect(text()).toBe("settings");
       expect(sessionStorage.length).toBe(0);
@@ -133,9 +132,7 @@ describe.each<How>(["404", "offline", "no answer"])("the whole stylesheet: %s", 
     it("a page that said so is drawn once the file comes after all", async () => {
       await start(piece);
       await show(SETTINGS);
-      await fails(how);
-      if (text() === "loading") await fails(how);
-      expect(text()).toContain("Retry");
+      await saysSo(how);
       await asked();
       await comes();
       expect(text()).toBe("settings");

@@ -519,14 +519,20 @@ one stylesheet.
   imports, the Markdown worker (its HTML carries classes) and `index.html`. A class inside `:not()`, `:is()`, `:where()`
   or `:has()` never leaves a rule out. Keyframes, custom properties and rules without a class always stay.
 - **When the whole file comes** (`src/lib/rest-styles.ts`). With the rest of the client catalog (`i18nRest` in
-  `src/i18n/index.ts`), which every lazily loaded page already waits for: after the main conversation's first messages, or
-  at the first click or key. So a lazy page is never drawn without its rules. Until the whole file applies, the part stays
-  in the page.
+  `src/i18n/index.ts`): after the main conversation's first messages, or at the first click or key. The page of an address
+  (`routes` or `page` in `src/lib/lazy-page.ts`) waits for it, so none is drawn without its rules. A piece of the drawn
+  page or a dialog waits up to 3 seconds once its words are in, then goes on with the part. Until the whole file applies,
+  the part stays in the page. So a new lazy page of an address must name its `routes`, or say `page: true`.
 - **The order of the rules does not change.** The whole file is the same bytes as before the split. It goes right after
   the part, before the stylesheets that lazy pages add, and the part leaves once it applies. Vite's loader would append it
   after them, so the build takes it out of the lazy chunks' lists of files to load.
-- **When it cannot be downloaded**, the page recovers as from a script that is gone (`src/lib/chunk-recovery.ts`): it
-  reloads once by itself, then shows the error with **Reload**. The next lazy page asks for the file again.
+- **When it does not come** (a deploy took it away, the network is gone, or nothing answers for 20 seconds), the drawn
+  conversation stays usable with the part: nothing it draws waits longer than the 3 seconds above, and the page is not
+  reloaded for it. The file is asked for again after 1, 4 and 15 seconds, then every 30, and at once when the network is
+  back or the page is shown again; a hidden page does not ask. From the second failure on the page also looks for a new
+  build (`src/lib/new-version.ts`), which ends in the usual reload or notice when a deploy is the cause. Only a page that
+  needs the file says **This page didn't load**, in its own place, when its request and another one failed. Opened again it
+  asks at once, and it is drawn by itself once the file comes. Tests: `src/views/missing-styles.test.tsx`.
 
 A class name put together at run time (`` `mark-${kind}` ``) is in no code as a whole, so its rules would be missing
 until the whole file is in. Write class names whole, as Tailwind needs anyway.

@@ -8,6 +8,7 @@
 // is drawn the moment its chunk is in. A failed load (the hub was redeployed under the page, or it is offline) is not
 // kept: the next render, preload or link asks again, and PageBoundary shows it in the meantime.
 import { createElement, use, useEffect, useLayoutEffect, useReducer, useState, useSyncExternalStore, type ComponentType } from "react";
+import { pageStyles } from "./rest-styles";
 import { routeAt, type Route } from "./router";
 
 type Loader = () => Promise<unknown>;
@@ -32,6 +33,9 @@ export interface LazyPageOptions {
   idle?: boolean;
   /** The routes it is the page of: a link to one loads it when the pointer, the focus or a finger reaches it. */
   routes?: Route["name"][];
+  /** The page of an address, as one with `routes` is: drawn only with the whole stylesheet (lib/rest-styles.ts), without
+   *  which it fails to load. Anything else is a part of a drawn page or an overlay, which goes on without it. */
+  page?: boolean;
   /** false: only its own render or `preload` loads it, never loadPages (a feature module's page, core/ModulePage.tsx,
    *  whose chunk must not be requested while the module is off). */
   listed?: boolean;
@@ -47,10 +51,14 @@ export type LazyPageComponent<P extends object> = ComponentType<P> & {
 
 /** A page from a chunk loaded on its first render, or by preloadPages as `opts` says, or by its own `preload`. */
 export function lazyPage<P extends object>(load: () => Promise<ComponentType<P>>, opts: LazyPageOptions = {}): LazyPageComponent<P> {
+  const isPage = opts.page || opts.routes;
   let page: ComponentType<P> | null = null;
   let loading: Promise<ComponentType<P>> | null = null;
   const once = () =>
-    (loading ??= load().then(
+    (loading ??= load().then(async (p) => {
+      if (isPage) await pageStyles();
+      return p;
+    }).then(
       (p) => (page = p),
       (e) => {
         loading = null;
