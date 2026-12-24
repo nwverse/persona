@@ -131,6 +131,11 @@ func decisionPushLevel(why string) string { return cardburst.DecisionPushLevel(w
 // neverDefault: the decision is never taken by default (it cannot be undone, or other people will see it).
 func neverDefault(why string) bool { return why == whyIrreversible || why == whyVisible }
 
+// grantsByPress: nor is a recommendation that only the owner's press can grant.
+func grantsByPress(options []DecisionOption, recommend string) bool {
+	return permconfirm.GrantsByPress(options, recommend)
+}
+
 // decisionElse is what a refused needs_user is told to do instead.
 const decisionElse = "When nothing needs the user, don't use needs_user: decide it yourself and send the agent on (agent_send), " +
 	"send the work back (rework), or close it (accepted or cancelled). A task that only waits for something or someone is no " +
@@ -327,7 +332,7 @@ func decisionLines(l i18n.Lang, loc *time.Location, a *acceptAsk) []string {
 	if a.VisualEvidence.HasAny() {
 		visual = formatVisualEvidencePlain(l, a.VisualEvidence)
 	}
-	nd := (findingDropCard(a.Reason, a.Options) || neverDefault(a.WhyOwner) || optionFollowUpMessage(a, 0) != nil || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero()
+	nd := (findingDropCard(a.Reason, a.Options) || grantsByPress(a.Options, a.Recommend) || neverDefault(a.WhyOwner) || optionFollowUpMessage(a, 0) != nil || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero()
 	return permconfirm.DecisionLines(l, backgroundText(l, loc, a), a.Options, a.CostOfWaiting, nd, func(i int) string {
 		if o := a.Options[i]; len(o.DropsFindings) > 0 {
 			return findingDropNotice(l, i, o)

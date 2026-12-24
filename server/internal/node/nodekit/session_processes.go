@@ -140,7 +140,7 @@ func (s *SessionProcesses) List(p RuntimeProcess, own bool, lists func(add func(
 	here := sessionProcess{kept: visitorProcess(pid, own), pid: pid, parents: p.line[1:]}
 	first := here
 	if in, _ := VisitorProcessRunning(p.in); in > 0 {
-		first = sessionProcess{kept: p.in, pid: in}
+		first = sessionProcess{kept: p.in, pid: in, parents: p.line[slices.Index(p.line, in)+1:]}
 	}
 	lists(func(rows []proto.Session) {
 		for i := range rows {

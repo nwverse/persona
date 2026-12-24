@@ -996,14 +996,10 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 				closing.expected.CheckTx = taskapp.AutoReviewAcceptTxCheck("", t.ID, t.CreatedAt, t.ReopenedAt, time.Time{}, string(leaderReviewID), leaderReviewRound, leaderTaskRound)
 			}
 		}
-		if verdict == reviewAccepted && v.ResumedAt != nil && (stillStopped == nil || !stillStopped()) {
-			// Re-read under the serialized write boundary's completionMu (#33827 P1).
-			resumedErr = s.staleAcceptRefusalAtWork(t.ID, verdict, t.DoneAt == nil, curOpen, v.ResumedAt)
-			if resumedErr != nil {
+		if verdict == reviewAccepted {
+			if resumedErr = s.acceptWriteRefusal(t, curOpen, v.ResumedAt, stillStopped); resumedErr != nil {
 				return false
 			}
-		}
-		if verdict == reviewAccepted {
 			if modelLed {
 				criteriaErr = taskapp.ModelLedReviewCriteriaError(v.DoneWhen, note, a.Checks)
 			} else {

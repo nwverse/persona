@@ -1,4 +1,5 @@
 {
+  "title_ui_placements_usage": "操作項目の使用回数",
   "title_ui_placements": "画面レイアウト",
   "layout_conversation_header": "会話ヘッダー",
   "layout_conversation_new_segment": "新しいセッション",
@@ -560,6 +561,8 @@
   "title_outbound_user_confirm": "あなた名義のメッセージは送信前に確認",
   "change_outbound_user_confirm_off": "あなた名義のメッセージを毎回確認しなくなります。「まとめて任せる」が有効なとき、全文を表示できる単独のメッセージや返信はカードなしで送信され、すべて記録されます。スクリプト、全体を読み取れないコマンド、全員へのメンション、コメント、メール、その他の外部への操作は引き続き確認します。",
   "change_outbound_user_confirm_on": "あなた名義のメッセージは、毎回送信前に確認します。",
+  "title_hide_dispatched_agents": "会話から派遣した Agent は会話配下のみに表示",
+  "change_hide_dispatched_agents": "「会話から派遣した Agent は会話配下のみに表示」：{before} → {after}。オンにすると、会話から派遣された Agent は元の会話とタスクの下にのみ表示され、Agent 一覧には表示されなくなります。手動で開いた独立の Agent には影響しません。",
   "title_memory_entity_non_main": "メインチャット外のエンティティ言及メモリ",
   "change_memory_entity_non_main": "「メインチャット外のエンティティ言及メモリ」：{before} → {after}。次のメッセージから適用され、メインチャットは変更されません。",
   "title_memory_applicability": "メモリの適用条件チェックと配信記録",

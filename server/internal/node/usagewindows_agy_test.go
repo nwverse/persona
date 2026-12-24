@@ -378,9 +378,9 @@ func TestAgyUsageManualRefreshBypassesBackoffAndReverifiesIdentity(t *testing.T)
 	oldCLI, oldACP, oldNow := agyUsageCLIProbe, agyUsageACPProbe, agyUsageNow
 	t.Cleanup(func() {
 		agyUsageCLIProbe, agyUsageACPProbe, agyUsageNow = oldCLI, oldACP, oldNow
-		agyWrapperState.reset()
+		agyWrapperState.Reset()
 	})
-	agyWrapperState.reset()
+	agyWrapperState.Reset()
 
 	now := time.Now().UTC().Truncate(time.Second)
 	agyUsageNow = func() time.Time { return now }
@@ -390,7 +390,7 @@ func TestAgyUsageManualRefreshBypassesBackoffAndReverifiesIdentity(t *testing.T)
 	var mu sync.Mutex
 	calls := map[string][]string{}
 	identities := map[string]agyUserIdentity{
-		"agy-a": {name: "old-a@example.com", plan: "Pro", accountKey: agyAccountKey("old-a@example.com")},
+		"agy-a": {Name: "old-a@example.com", Plan: "Pro", AccountKey: agyAccountKey("old-a@example.com")},
 	}
 	resets := map[string]*time.Time{
 		"agy-a": &resetA,
@@ -424,10 +424,10 @@ func TestAgyUsageManualRefreshBypassesBackoffAndReverifiesIdentity(t *testing.T)
 		}
 		return proto.UsageNodeAccount{
 			UsageAccount: proto.UsageAccount{
-				Provider: agyAgent, Name: id.name, Plan: id.plan, SampledAt: now,
+				Provider: agyAgent, Name: id.Name, Plan: id.Plan, SampledAt: now,
 				Windows: []proto.UsageWindow{{Label: "5h", WindowMinutes: 300, UsedPercent: 40, ResetsAt: r, Model: "Gemini Models"}},
 			},
-			AccountKey: id.accountKey,
+			AccountKey: id.AccountKey,
 		}, id, true
 	}
 
@@ -450,8 +450,8 @@ func TestAgyUsageManualRefreshBypassesBackoffAndReverifiesIdentity(t *testing.T)
 
 	// User switches agy-a's sign-in and re-authenticates agy-b, then triggers manual Refresh now.
 	mu.Lock()
-	identities["agy-a"] = agyUserIdentity{name: "new-a@example.com", plan: "Ultra", accountKey: agyAccountKey("new-a@example.com")}
-	identities["agy-b"] = agyUserIdentity{name: "recovered-b@example.com", plan: "Pro", accountKey: agyAccountKey("recovered-b@example.com")}
+	identities["agy-a"] = agyUserIdentity{Name: "new-a@example.com", Plan: "Ultra", AccountKey: agyAccountKey("new-a@example.com")}
+	identities["agy-b"] = agyUserIdentity{Name: "recovered-b@example.com", Plan: "Pro", AccountKey: agyAccountKey("recovered-b@example.com")}
 	bHasWindows = true
 	mu.Unlock()
 
@@ -493,9 +493,9 @@ func TestAgyUsageTimedResetCollisionRechecksViaACP(t *testing.T) {
 		oldCLI, oldACP, oldNow := agyUsageCLIProbe, agyUsageACPProbe, agyUsageNow
 		t.Cleanup(func() {
 			agyUsageCLIProbe, agyUsageACPProbe, agyUsageNow = oldCLI, oldACP, oldNow
-			agyWrapperState.reset()
+			agyWrapperState.Reset()
 		})
-		agyWrapperState.reset()
+		agyWrapperState.Reset()
 		now := time.Now().UTC().Truncate(time.Second)
 		agyUsageNow = func() time.Time { return now }
 		return now, &now
@@ -506,10 +506,10 @@ func TestAgyUsageTimedResetCollisionRechecksViaACP(t *testing.T) {
 			{Name: "agy-a", Agent: "agy", Source: "path"},
 			{Name: "agy-b", Agent: "agy", Source: "path"},
 		}, map[string]string{"agy-a": "/example/bin/agy-a", "agy-b": "/example/bin/agy-b"})
-		idA := agyUserIdentity{name: "a@example.com", plan: "Pro", accountKey: agyAccountKey("a@example.com")}
-		idB := agyUserIdentity{name: "b@example.com", plan: "Pro", accountKey: agyAccountKey("b@example.com")}
-		agyWrapperState.storeIdentity(agyWrapperStateKey(agyUsageLauncher{name: "agy-a", path: "/example/bin/agy-a"}), idA, true, now)
-		agyWrapperState.storeIdentity(agyWrapperStateKey(agyUsageLauncher{name: "agy-b", path: "/example/bin/agy-b"}), idB, true, now)
+		idA := agyUserIdentity{Name: "a@example.com", Plan: "Pro", AccountKey: agyAccountKey("a@example.com")}
+		idB := agyUserIdentity{Name: "b@example.com", Plan: "Pro", AccountKey: agyAccountKey("b@example.com")}
+		agyWrapperState.StoreIdentity(agyWrapperStateKey(agyUsageLauncher{name: "agy-a", path: "/example/bin/agy-a"}), idA, true, now)
+		agyWrapperState.StoreIdentity(agyWrapperStateKey(agyUsageLauncher{name: "agy-b", path: "/example/bin/agy-b"}), idB, true, now)
 
 		reset5hA := now.Add(3 * time.Hour).Add(100 * time.Millisecond)
 		reset5hB := now.Add(3 * time.Hour).Add(900 * time.Millisecond) // same second
@@ -540,14 +540,14 @@ func TestAgyUsageTimedResetCollisionRechecksViaACP(t *testing.T) {
 			// ACP reveals agy-a actually switched to b@example.com.
 			return proto.UsageNodeAccount{
 				UsageAccount: proto.UsageAccount{
-					Provider: agyAgent, Name: idB.name, Plan: idB.plan, SampledAt: *nowPtr,
+					Provider: agyAgent, Name: idB.Name, Plan: idB.Plan, SampledAt: *nowPtr,
 					Windows: []proto.UsageWindow{
 						{Label: "5h", WindowMinutes: 300, UsedPercent: 20, ResetsAt: &reset5hB, Model: "Gemini Models"},
 						{Label: "7d", WindowMinutes: 10080, UsedPercent: 50, ResetsAt: &reset7d, Model: "Gemini Models"},
 						{Label: "5h", WindowMinutes: 300, UsedPercent: 0, Model: "Claude and GPT models"},
 					},
 				},
-				AccountKey: idB.accountKey,
+				AccountKey: idB.AccountKey,
 			}, idB, true
 		}
 
@@ -558,7 +558,7 @@ func TestAgyUsageTimedResetCollisionRechecksViaACP(t *testing.T) {
 			t.Fatalf("calls = %v, want one CLI pass followed by one ACP recheck", calls)
 		}
 		snap := n.usageSnapshot()
-		if len(snap.Accounts) != 1 || snap.Accounts[0].AccountLabel != idB.name || snap.Accounts[0].Name != idB.plan || snap.Accounts[0].AccountKey != idB.accountKey {
+		if len(snap.Accounts) != 1 || snap.Accounts[0].AccountLabel != idB.Name || snap.Accounts[0].Name != idB.Plan || snap.Accounts[0].AccountKey != idB.AccountKey {
 			t.Fatalf("expected deduplicated b@example.com after ACP recheck, got %+v", snap.Accounts)
 		}
 	})
@@ -567,9 +567,9 @@ func TestAgyUsageTimedResetCollisionRechecksViaACP(t *testing.T) {
 		now, nowPtr := setup(t, []proto.Launcher{
 			{Name: "agy-a", Agent: "agy", Source: "path"},
 		}, map[string]string{"agy-a": "/example/bin/agy-a"})
-		idA := agyUserIdentity{name: "a@example.com", plan: "Pro", accountKey: agyAccountKey("a@example.com")}
-		idB := agyUserIdentity{name: "b@example.com", plan: "Pro", accountKey: agyAccountKey("b@example.com")}
-		agyWrapperState.storeIdentity(agyWrapperStateKey(agyUsageLauncher{name: "agy-a", path: "/example/bin/agy-a"}), idA, true, now)
+		idA := agyUserIdentity{Name: "a@example.com", Plan: "Pro", AccountKey: agyAccountKey("a@example.com")}
+		idB := agyUserIdentity{Name: "b@example.com", Plan: "Pro", AccountKey: agyAccountKey("b@example.com")}
+		agyWrapperState.StoreIdentity(agyWrapperStateKey(agyUsageLauncher{name: "agy-a", path: "/example/bin/agy-a"}), idA, true, now)
 
 		reset5h := now.Add(2 * time.Hour)
 		var calls []string
@@ -584,23 +584,23 @@ func TestAgyUsageTimedResetCollisionRechecksViaACP(t *testing.T) {
 			calls = append(calls, "acp")
 			return proto.UsageNodeAccount{
 				UsageAccount: proto.UsageAccount{
-					Provider: agyAgent, Name: idB.name, Plan: idB.plan, SampledAt: *nowPtr,
+					Provider: agyAgent, Name: idB.Name, Plan: idB.Plan, SampledAt: *nowPtr,
 					Windows: []proto.UsageWindow{{Label: "5h", WindowMinutes: 300, UsedPercent: 30, ResetsAt: &reset5h, Model: "Gemini Models"}},
 				},
-				AccountKey: idB.accountKey,
+				AccountKey: idB.AccountKey,
 			}, idB, true
 		}
 
 		n := &Node{home: t.TempDir(), dir: t.TempDir(), cdirs: newClaudeDirs()}
 		n.cdirs.scan = func() map[int]procEnv { return nil }
 		n.usageWin.accounts = map[string]proto.UsageNodeAccount{
-			"runtime:agy:" + idB.accountKey: {
+			"runtime:agy:" + idB.AccountKey: {
 				UsageAccount: proto.UsageAccount{
-					Provider: agyAgent, Name: idB.name, Plan: idB.plan, SampledAt: now.Add(-time.Minute),
+					Provider: agyAgent, Name: idB.Name, Plan: idB.Plan, SampledAt: now.Add(-time.Minute),
 					Windows: []proto.UsageWindow{{Label: "5h", WindowMinutes: 300, UsedPercent: 25, ResetsAt: &reset5h, Model: "Gemini Models"}},
 				},
-				AccountKey: idB.accountKey,
-				SourceKey:  "runtime:agy:" + idB.accountKey,
+				AccountKey: idB.AccountKey,
+				SourceKey:  "runtime:agy:" + idB.AccountKey,
 			},
 		}
 		n.refreshUsageWindows(t.Context())
@@ -608,7 +608,7 @@ func TestAgyUsageTimedResetCollisionRechecksViaACP(t *testing.T) {
 			t.Fatalf("calls = %v, want [cli acp]", calls)
 		}
 		snap := n.usageSnapshot()
-		if len(snap.Accounts) != 1 || snap.Accounts[0].AccountLabel != idB.name || snap.Accounts[0].Name != idB.plan {
+		if len(snap.Accounts) != 1 || snap.Accounts[0].AccountLabel != idB.Name || snap.Accounts[0].Name != idB.Plan {
 			t.Fatalf("expected deduplicated runtime/wrapper account, got %+v", snap.Accounts)
 		}
 	})
@@ -618,10 +618,10 @@ func TestAgyUsageTimedResetCollisionRechecksViaACP(t *testing.T) {
 			{Name: "agy-a", Agent: "agy", Source: "path"},
 			{Name: "agy-b", Agent: "agy", Source: "path"},
 		}, map[string]string{"agy-a": "/example/bin/agy-a", "agy-b": "/example/bin/agy-b"})
-		idA := agyUserIdentity{name: "a@example.com", plan: "Pro", accountKey: agyAccountKey("a@example.com")}
-		idB := agyUserIdentity{name: "b@example.com", plan: "Pro", accountKey: agyAccountKey("b@example.com")}
-		agyWrapperState.storeIdentity(agyWrapperStateKey(agyUsageLauncher{name: "agy-a", path: "/example/bin/agy-a"}), idA, true, now)
-		agyWrapperState.storeIdentity(agyWrapperStateKey(agyUsageLauncher{name: "agy-b", path: "/example/bin/agy-b"}), idB, true, now)
+		idA := agyUserIdentity{Name: "a@example.com", Plan: "Pro", AccountKey: agyAccountKey("a@example.com")}
+		idB := agyUserIdentity{Name: "b@example.com", Plan: "Pro", AccountKey: agyAccountKey("b@example.com")}
+		agyWrapperState.StoreIdentity(agyWrapperStateKey(agyUsageLauncher{name: "agy-a", path: "/example/bin/agy-a"}), idA, true, now)
+		agyWrapperState.StoreIdentity(agyWrapperStateKey(agyUsageLauncher{name: "agy-b", path: "/example/bin/agy-b"}), idB, true, now)
 
 		reset5h := now.Add(2 * time.Hour)
 		var mu sync.Mutex
@@ -645,10 +645,10 @@ func TestAgyUsageTimedResetCollisionRechecksViaACP(t *testing.T) {
 			}
 			return proto.UsageNodeAccount{
 				UsageAccount: proto.UsageAccount{
-					Provider: agyAgent, Name: id.name, Plan: id.plan, SampledAt: *nowPtr,
+					Provider: agyAgent, Name: id.Name, Plan: id.Plan, SampledAt: *nowPtr,
 					Windows: []proto.UsageWindow{{Label: "5h", WindowMinutes: 300, UsedPercent: 30, ResetsAt: &reset5h, Model: "Gemini Models"}},
 				},
-				AccountKey: id.accountKey,
+				AccountKey: id.AccountKey,
 			}, id, true
 		}
 
@@ -665,10 +665,10 @@ func TestAgyUsageTimedResetCollisionRechecksViaACP(t *testing.T) {
 			{Name: "agy-a", Agent: "agy", Source: "path"},
 			{Name: "agy-b", Agent: "agy", Source: "path"},
 		}, map[string]string{"agy-a": "/example/bin/agy-a", "agy-b": "/example/bin/agy-b"})
-		idA := agyUserIdentity{name: "a@example.com", plan: "Pro", accountKey: agyAccountKey("a@example.com")}
-		idB := agyUserIdentity{name: "b@example.com", plan: "Pro", accountKey: agyAccountKey("b@example.com")}
-		agyWrapperState.storeIdentity(agyWrapperStateKey(agyUsageLauncher{name: "agy-a", path: "/example/bin/agy-a"}), idA, true, now)
-		agyWrapperState.storeIdentity(agyWrapperStateKey(agyUsageLauncher{name: "agy-b", path: "/example/bin/agy-b"}), idB, true, now)
+		idA := agyUserIdentity{Name: "a@example.com", Plan: "Pro", AccountKey: agyAccountKey("a@example.com")}
+		idB := agyUserIdentity{Name: "b@example.com", Plan: "Pro", AccountKey: agyAccountKey("b@example.com")}
+		agyWrapperState.StoreIdentity(agyWrapperStateKey(agyUsageLauncher{name: "agy-a", path: "/example/bin/agy-a"}), idA, true, now)
+		agyWrapperState.StoreIdentity(agyWrapperStateKey(agyUsageLauncher{name: "agy-b", path: "/example/bin/agy-b"}), idB, true, now)
 
 		resetA := now.Add(2 * time.Hour)
 		resetB := resetA.Add(time.Second) // differs by 1 second

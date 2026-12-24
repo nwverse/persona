@@ -37,6 +37,12 @@ func (c *Component) finishFailure(result taskAttemptResult) (proto.Session, erro
 }
 
 func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool, transientAttempt int, dispatch *scheduledDispatchTracker) taskAttemptResult {
+	if t.scriptMode() {
+		return c.runScriptTaskOnce(t, due, now, manual, retried, dispatch)
+	}
+	if !t.agentMode() {
+		return taskAttemptResult{task: t, err: errUnsupportedTaskMode, handled: true}
+	}
 	policy := taskExecutionPolicyOf(c.host.Hello(context.Background()))
 	ctx := devicewire.WithTaskExecutionWait(devicewire.WithTaskExecutionEvidence(dispatch.ctx))
 	workload := quotaroute.WorkloadBackgroundRoutine
@@ -112,6 +118,11 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	// A retry continues a run that was already admitted. A one-off follow-up must never be condition-skipped.
 	hasRunIf := !manual && !retried && t.Repeat != RepeatOnce && t.RunIf != nil
 	if hasRunIf {
+		if dispatch.definition != "" {
+			if err := dispatch.check(ctx); err != nil {
+				return taskAttemptResult{task: t, run: run, err: err, handled: true}
+			}
+		}
 		checkTask := t
 		if checkTask.startsFresh() || (checkTask.SessionID != "" && !checkTask.PushesOnlyAsked() && c.quietConversation(ctx, checkTask.SessionID)) {
 			checkTask.SessionID = ""

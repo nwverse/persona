@@ -4,6 +4,7 @@ import { AGENT_COMMANDS } from "./composer-default-commands";
 import { t } from "../i18n";
 import { WORKFLOWS_COMMAND } from "./background-panel";
 import { GOAL_COMMAND, GOAL_TEXT } from "./goal-command";
+import { buildGoalSetCommand, canPauseGoalCommand, GOAL_CONDITION_MAX, normalizeGoalCondition } from "../views/chat/goal-actions";
 import { LOOP_TEXT } from "./loop-command";
 import type { Machine, Session } from "./types";
 import { PERMISSIONS_COMMAND } from "./permissions-command";
@@ -344,5 +345,29 @@ describe("agentCommands' /goal", () => {
       expect(canUseGoalCommand(s)).toBe(false);
       expect(has(s)).toBe(false);
     }
+  });
+
+  it("enables pause/resume only for writable Codex terminal Agents", () => {
+    expect(canPauseGoalCommand(session({ agent: "codex" }))).toBe(true);
+    expect(canPauseGoalCommand(session({ agent: "claude" }))).toBe(false);
+    expect(canPauseGoalCommand(session({}))).toBe(false);
+    expect(canPauseGoalCommand(session({ agent: "agy" }))).toBe(false);
+    expect(canPauseGoalCommand(session({ assistant: true, agent: "codex", pane_id: undefined }), true)).toBe(false);
+    expect(canPauseGoalCommand(session({ source_kind: "codex_app_server", agent: "codex", capabilities: { send: true } }))).toBe(false);
+    expect(canPauseGoalCommand(session({ agent: "codex", read_only_reason: "read only" }))).toBe(false);
+  });
+
+  it("normalizes goal conditions and builds safe /goal commands", () => {
+    expect(normalizeGoalCondition("  tests pass\n and\tthe PR merges  ")).toBe("tests pass and the PR merges");
+    expect(buildGoalSetCommand("  tests pass\n and\tthe PR merges  ")).toBe("/goal tests pass and the PR merges");
+    expect(buildGoalSetCommand(" \n\t ")).toBeNull();
+    expect(buildGoalSetCommand("clear")).toBeNull();
+    expect(buildGoalSetCommand("PAUSE")).toBeNull();
+    expect(buildGoalSetCommand("resume")).toBeNull();
+    expect(buildGoalSetCommand("a".repeat(GOAL_CONDITION_MAX + 1))).toBeNull();
+    expect(buildGoalSetCommand("a".repeat(GOAL_CONDITION_MAX))).toBe(`/goal ${"a".repeat(GOAL_CONDITION_MAX)}`);
+    // Non-BMP characters count as 1 Unicode code point (matching server utf8.RuneCountInString), not 2 UTF-16 units.
+    expect(buildGoalSetCommand("🎯".repeat(GOAL_CONDITION_MAX))).toBe(`/goal ${"🎯".repeat(GOAL_CONDITION_MAX)}`);
+    expect(buildGoalSetCommand("🎯".repeat(GOAL_CONDITION_MAX + 1))).toBeNull();
   });
 });

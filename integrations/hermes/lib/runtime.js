@@ -62,9 +62,9 @@ export function createHermesRuntime({
     socketPath, retryMs, log,
   })
 
-  function worker(cwd, s) {
+  function worker(cwd, s, before) {
     const acp = new HermesAcp({
-      bin: executable, cwd, env: s ? profileEnv : { ...profileEnv, HERMES_ACP_SKIP_CONFIGURED_MCP: '1' },
+      bin: executable, before, cwd, env: s ? profileEnv : { ...profileEnv, HERMES_ACP_SKIP_CONFIGURED_MCP: '1' },
       onUpdate: (params) => {
         if (s?.acp === acp && params?.sessionId === s.raw && params.update) onUpdate(s, params.update, params)
       },
@@ -237,11 +237,12 @@ export function createHermesRuntime({
     if (s.acp) discardWorker(s, s.acp)
     s.loading = (async () => {
       if (stopped) throw new Error('Hermes runtime has stopped')
+      const before = await rt.visitorRun(s.id)
       if (!s.persisted) await scan()
       if (stopped) throw new Error('Hermes runtime has stopped')
       if (!s.persisted) throw new RpcError('Hermes has no saved transcript for this session', 'not_found')
       const loadedUpdated = s.updated
-      const acp = worker(s.cwd, s)
+      const acp = worker(s.cwd, s, before)
       s.acp = acp
       s.replay = transcript()
       // The catalog's persisted updatedAt is the stable fallback stamp for replayed items whose
@@ -360,10 +361,11 @@ export function createHermesRuntime({
       throw new RpcError('An existing workspace directory is required', 'invalid_params')
     }
     const cwd = resolve(params.cwd)
+    const before = await rt.visitorRun(params.session_id)
     if (stopped) throw new Error('Hermes runtime has stopped')
     // Bind handlers when session/new gives us the worker's native session ID.
     const s = state('', cwd, { updatedAt: now() })
-    const acp = worker(cwd, s)
+    const acp = worker(cwd, s, before)
     s.acp = acp
     let identitySaved = false
     try {

@@ -39,7 +39,7 @@ const (
 )
 
 type procOrder struct {
-	Do   string `json:"do"` // ask, start, orphan, dial
+	Do   string `json:"do"` // ask, start, orphan, detach, dial
 	Name string `json:"name,omitempty"`
 	Sock string `json:"sock,omitempty"`
 	Line string `json:"line,omitempty"`
@@ -68,11 +68,12 @@ func runTestProcess(ctl string) int {
 		switch o.Do {
 		case "ask":
 			answer = askNode(o.Sock, o.Line)
-		case "start", "orphan":
+		case "start", "orphan", "detach":
 			cmd := exec.Command(os.Args[0])
 			cmd.Env = append(os.Environ(), procNameEnv+"="+o.Name, procParentEnv+"=")
-			if o.Do == "orphan" { // a shell starts it in the background and ends
-				cmd = exec.Command("/bin/sh", "-c", procParentEnv+`=$$ "$0" &`, os.Args[0])
+			if o.Do != "start" { // a shell starts it in the background and ends
+				own := map[string]string{"detach": "setsid "}[o.Do]
+				cmd = exec.Command("/bin/sh", "-c", procParentEnv+`=$$ `+own+`"$0" &`, os.Args[0])
 				cmd.Env = append(os.Environ(), procNameEnv+"="+o.Name)
 			}
 			if err := cmd.Start(); err != nil {
@@ -129,6 +130,7 @@ type testProc struct {
 	pid   int
 	conn  net.Conn
 	in    *bufio.Reader
+	ended bool
 }
 
 func newTestProcs(t *testing.T) *testProcs {
@@ -241,6 +243,13 @@ func (p *testProc) child(name string) *testProc {
 func (p *testProc) orphan(name string) *testProc {
 	p.procs.t.Helper()
 	p.order(procOrder{Do: "orphan", Name: name})
+	return p.procs.wait(name)
+}
+
+// detached is orphan with a session (setsid) of its own.
+func (p *testProc) detached(name string) *testProc {
+	p.procs.t.Helper()
+	p.order(procOrder{Do: "detach", Name: name})
 	return p.procs.wait(name)
 }
 
@@ -1032,4 +1041,35 @@ func TestAVisitorsSessionListedElsewhereAsNotRunning(t *testing.T) {
 			t.Errorf("once the session has ended, the runtime that lists it as not running: %+v", res)
 		}
 	})
+}
+
+// A Pi that does not name its agent is told by its runtime's id. While it runs the visitor's session alone, a command there
+// that names no session is that session's. Beside a session of the owner's nothing tells whose it is, and it gets no tools;
+// once Pi runs only the owner's, its commands are the owner's.
+func TestAPiThatNamesNoAgentIsAPi(t *testing.T) {
+	home := realHome(t)
+	states := map[string]json.RawMessage{piOwners: json.RawMessage(`{"launcher":"pi"}`), piVisitor: json.RawMessage(`{"visitor":true,"launcher":"pi"}`)}
+	w, procs := watchTools(newVisitorNodeHarness(t, home, states)), newTestProcs(t)
+	pi, terminal := procs.start("pi"), procs.start("terminal")
+	rt, _ := w.runtimeOf(pi, "pi", "")
+	command := pi.child("command")
+	for _, c := range []struct {
+		runs []string
+		as   string // what a command naming none, or the owner's session, is asked as
+	}{{[]string{piOwners}, ""}, {[]string{piVisitor}, piVisitor}, {[]string{piVisitor, piOwners}, "refused"}, {[]string{piOwners}, ""}} {
+		w.runs(rt, proto.StatusIdle, time.Now(), c.runs...)
+		none, owners := c.as, c.as
+		if c.as == "" { // the owner's: as it is named
+			owners = piOwners
+		}
+		if as := w.calls(command, ""); !all(as, none) {
+			t.Errorf("while Pi runs %q, a command naming no session asked as %q, want %q", c.runs, as, none)
+		}
+		if as := w.calls(command, piOwners); !all(as, owners) {
+			t.Errorf("while Pi runs %q, a command naming the owner's asked as %q, want %q", c.runs, as, owners)
+		}
+		if as := w.calls(terminal, piOwners); !all(as, piOwners) {
+			t.Errorf("while Pi runs %q, the owner's terminal asked as %q", c.runs, as)
+		}
+	}
 }

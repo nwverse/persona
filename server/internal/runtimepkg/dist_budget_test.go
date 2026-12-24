@@ -841,7 +841,11 @@ func TestDistBudget(t *testing.T) {
 	// on top of main (562,677 B at 9de8fcf187, ceiling 562,684 B from #40271), for 563,913 B measured
 	// with Go 1.27.4. Together with the Kiro increase, the combined allowance is 564,203 B; raised in its own
 	// change per docs/operations/release.md.
-	const budget = 564_203
+	// Antigravity autonomous-wake restart recovery (`integrations/antigravity/lib/runtime.js`) records a live
+	// owner for wake turns, clears it when a wake completes, is stopped or archived, and releases it when an
+	// automatic refusal follow-up fails before a new turn starts; the extra owner/retirement logic adds 76 B
+	// packed on top of main (564,191 B at 4b5119f8b5), for 564,267 B measured with Go 1.27.1.
+	const budget = 564_267
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

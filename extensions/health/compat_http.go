@@ -24,18 +24,19 @@ import (
 )
 
 const (
-	compatPrefix       = "/__health_compat/v1"
-	compatMarker       = "X-Persona-Health-Compat"
-	compatMarkerValue  = "1"
-	compatItemsPath    = compatPrefix + "/assistant/health/items"
-	compatIntakePath   = compatPrefix + "/assistant/health/intake"
-	compatChangesPath  = compatIntakePath + "/changes"
-	compatUIPath       = compatIntakePath + "/ui"
-	compatImportPath   = compatIntakePath + "/import"
-	compatReminderPath = compatPrefix + "/assistant/health/water/reminder"
-	compatTellPath     = compatPrefix + "/assistant/health/tell"
-	compatWorkoutsPath = compatPrefix + "/assistant/health/workouts"
-	compatMediaPath    = compatPrefix + "/extensions/-health-intake/-/image/{token}"
+	compatPrefix        = "/__health_compat/v1"
+	compatMarker        = "X-Persona-Health-Compat"
+	compatMarkerValue   = "1"
+	compatItemsPath     = compatPrefix + "/assistant/health/items"
+	compatIntakePath    = compatPrefix + "/assistant/health/intake"
+	compatChangesPath   = compatIntakePath + "/changes"
+	compatUIPath        = compatIntakePath + "/ui"
+	compatImportPath    = compatIntakePath + "/import"
+	compatReminderPath  = compatPrefix + "/assistant/health/water/reminder"
+	compatTellPath      = compatPrefix + "/assistant/health/tell"
+	compatWorkoutsPath  = compatPrefix + "/assistant/health/workouts"
+	compatWorkoutIDPath = compatWorkoutsPath + "/{id}"
+	compatMediaPath     = compatPrefix + "/extensions/-health-intake/-/image/{token}"
 )
 
 var (
@@ -60,6 +61,7 @@ func (svc *service) compatHTTP() http.Handler {
 	mux.HandleFunc("POST "+compatReminderPath, svc.compatWaterReminder)
 	mux.HandleFunc("POST "+compatTellPath, svc.compatTell)
 	mux.HandleFunc("POST "+compatWorkoutsPath, svc.compatWorkout)
+	mux.HandleFunc("GET "+compatWorkoutIDPath, svc.compatWorkoutReceipt)
 	mux.HandleFunc("GET "+compatMediaPath, svc.compatMedia)
 	svc.registerCompatArchiveRoutes(mux)
 

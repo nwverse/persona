@@ -104,11 +104,15 @@ func (n *Node) codexReadonlyArgs(launcher string, argv []string, mode string) ([
 	if l, ok := n.managedLauncher(launcher); ok {
 		// Managed arguments are prepended later by `personad launch`; checking its wrapper argv alone misses them.
 		if codexReadonlyConflict(l.Args) {
-			return nil, n.codexReadonlyRefusal(launcher)
+			return nil, n.codexReadonlyRefusal(launcher, "", "")
 		}
 	}
-	if codexReadonlyConflict(argv) || n.codexArgvScriptReadonlyUnsupported(launcher, argv) {
-		return nil, n.codexReadonlyRefusal(launcher)
+	if codexReadonlyConflict(argv) {
+		return nil, n.codexReadonlyRefusal(launcher, "", "")
+	}
+	if n.codexArgvScriptReadonlyUnsupported(launcher, argv) {
+		reason, script := n.codexWrapperDoubt(launcher, argv, true)
+		return nil, n.codexReadonlyRefusal(launcher, reason, script)
 	}
 	// Codex 0.167 no longer accepts the thread API's legacy "untrusted" CLI policy.
 	// "never" disallows approval-based escalation out of the read-only sandbox.
@@ -116,7 +120,7 @@ func (n *Node) codexReadonlyArgs(launcher string, argv []string, mode string) ([
 }
 
 // codexReadonlyRefusal lists alternatives whose discovered arguments can accept the same read-only constraint.
-func (n *Node) codexReadonlyRefusal(launcher string) error {
+func (n *Node) codexReadonlyRefusal(launcher, reason, script string) error {
 	launcherCache.Lock()
 	discovered := maps.Clone(launcherCache.codex)
 	launcherCache.Unlock()
@@ -142,11 +146,7 @@ func (n *Node) codexReadonlyRefusal(launcher string) error {
 	if plain {
 		names = append([]string{"codex"}, names...)
 	}
-	if len(names) == 0 {
-		return readonlyStartUnsupported()
-	}
-	return refusal("readonly_unsupported", i18n.T(i18n.Default, "rpc-errors.readonly_unsupported"),
-		map[string]any{"launchers": strings.Join(names, ",")})
+	return nodekit.CodexWrapperError("readonly_unsupported", reason, script, strings.Join(names, ","))
 }
 
 // withManagedCodexReadonly reports managed conflicts from the node's catalog without pulling credentials.

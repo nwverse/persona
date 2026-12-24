@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
@@ -40,7 +41,8 @@ func (s *Service) compactionProfile(ctx context.Context, p ContextParams) compac
 	_ = s.ensureTodosLoaded(ctx)
 	_, worker := s.openTodoOfAgent(p.MachineID, p.SessionID)
 	seat, ok := s.activeSupervisor(ctx, p.SessionID)
-	return compaction.Select(worker || (ok && seat.IsSpace()) || s.isMain(ctx, p.SessionID) || s.isLeader(ctx, p.SessionID) || s.isBackgroundSession(ctx, p.SessionID))
+	pinned := convpins.HasPin(s.settings(ctx).PinnedConversations, p.SessionID)
+	return compaction.Select(worker || (ok && seat.IsSpace()) || pinned || s.isMain(ctx, p.SessionID) || s.isLeader(ctx, p.SessionID) || s.isBackgroundSession(ctx, p.SessionID))
 }
 
 // Context is the <persona-context> block a message to conversation p.SessionID starts with (the node asks on every
@@ -135,10 +137,18 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	case c.Main:
 		cfg := s.settings(ctx)
 		c.BackgroundStarted = s.announceBackground(ctx) // until a message carrying it is delivered: its tasks are followed up in the background now (supervise_background.go)
-		names := s.leaderNames(ctx, cfg.Leaders)
 		hidden := s.privateSeats(ctx, cfg.Main)
-		c.SpaceSupervisors = s.supervisorSummaries(ctx, time.Now(), true)
-		livesnapshot.Directions(&c, cfg.Leaders, names, cfg.Main, hidden)
+		now := time.Now()
+		dirIDs := s.activeConversationLineIDs(ctx, cfg, cfg.Leaders, hidden, convpins.SnapshotActiveConversationCap)
+		names := s.leaderNames(ctx, dirIDs)
+		convpins.AnnotateSnapshotNames(dirIDs, names, func(id string) (*assistantwire.LeaderProgressSnapshot, bool) {
+			if d := s.directionOf(id); d != nil {
+				return d.Progress, d.ConversationOnly
+			}
+			return nil, false
+		}, now)
+		c.SpaceSupervisors = s.supervisorSummaries(ctx, now, true)
+		livesnapshot.Directions(&c, dirIDs, names, cfg.Main, hidden)
 		if !cleanRound && !background && s.autoSupervisionOn(ctx) {
 			s.live.mu.Lock()
 			snap := s.live.snap

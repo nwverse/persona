@@ -17,6 +17,22 @@ import (
 // embedded issue time lets a computer reject old keys after pruning receipts.
 type StartIdempotencyKey string
 
+// ResumeIdempotencyKey identifies one promptless wake of an existing session.
+type ResumeIdempotencyKey string
+
+// ResumeRetrySafe recognizes guarded resume refusals where the node has not
+// attempted to wake the session and the precondition may change.
+func ResumeRetrySafe(code string, data json.RawMessage) bool {
+	var refusal struct {
+		Delivered string `json:"delivered"`
+		Retryable bool   `json:"retryable"`
+	}
+	if json.Unmarshal(data, &refusal) != nil || refusal.Delivered != "none" {
+		return false
+	}
+	return code == CodeStaleRoute || code == MachineUnhealthy || code == "resume_not_allowed" && refusal.Retryable
+}
+
 const (
 	StartIdempotencyKeep        = 48 * time.Hour
 	CodeStartIdempotencyExpired = "start_idempotency_expired"

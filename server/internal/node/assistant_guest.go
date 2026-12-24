@@ -377,7 +377,7 @@ func (n *Node) guestSessionInfoLookup(id, fallbackCwd string, lookDisk bool, pas
 		revokedKind = n.state.revokedGuestKind
 		stateOf = func(sid string) (string, string, []string, bool, bool) {
 			st, ok := n.state.get(sid)
-			return st.Cwd, st.GuestKind, st.Guest, n.roomState(st), ok
+			return st.Cwd, st.GuestKind, st.Guest, n.roomStateIn(st, pass), ok
 		}
 		hasRoomID = func(sid string) (string, string, bool) {
 			rv, ok := n.state.hasGuestRoomID(sid)
@@ -423,10 +423,6 @@ func foldGuestPath(p string) string {
 	return assistant.FoldGuestPath(p)
 }
 
-func guestPathCandidates(p string) []string {
-	return guestPathCandidatesIn(p, nil)
-}
-
 func guestPathResolver(pass *codexListPass) assistant.PathResolver {
 	if pass == nil {
 		return assistant.DefaultPathResolver()
@@ -454,24 +450,8 @@ func (n *Node) isOwnerAssistantOrSpacePath(cwd string) bool {
 	}, realPath, guestPathResolver(nil))
 }
 
-// isInsideOwnerAssistantDir reports whether cwd is equal to or nested inside one of this node's owner assistant or
-// space directories (never matching guest or guest-meeting directories).
-func (n *Node) isInsideOwnerAssistantDir(cwd string) bool {
-	return assistant.IsInsideOwnerAssistantDir(cwd, n.ownPersonaOf().dirs, identity.SpaceHealth, guestPathResolver(nil))
-}
-
 func pathEqualOrUnder(candidate, target string) bool {
 	return assistant.PathEqualOrUnder(candidate, target)
-}
-
-// guestRootSpellings are the name directory of each state root in dirs, as given and with its links resolved.
-func guestRootSpellings(dirs []string, name string, pass *codexListPass) []string {
-	return assistant.GuestRootSpellings(dirs, name, guestPathResolver(pass))
-}
-
-// anyFoldPrefix: some path of cands is one of roots or under it, each component compared with strings.EqualFold.
-func anyFoldPrefix(cands, roots [][]string) bool {
-	return assistant.AnyFoldPrefix(cands, roots)
 }
 
 // guestExtensionCwd reports whether cwd is (or is nested inside) this node's extension guest directory (.persona/guest
@@ -769,8 +749,25 @@ func (n *Node) isVisitorSession(id string) bool {
 }
 
 // visitorIn says which visitor's session a request from line (the process that asks, then its parents) is of: session; or
-// unsure, those it may be of. self is a runtime's own process, whose requests are not a command's (0 none).
-func (n *Node) visitorIn(line []int, self int) (session string, unsure []string) {
+// unsure, those it may be of. from is where in line a session may run; self is a runtime's own process, whose requests are
+// not a command's (0 none). Below a visitor's program it is a visitor's or unsure, never the owner's: that program's session
+// if it is known, else the visitor's that is told to run there.
+func (n *Node) visitorIn(line []int, from, self int) (session string, unsure []string) {
+	session, unsure = n.visitorAbove(line[min(from, len(line)):], self)
+	left, may := nodekit.VisitorLeft(line, n.isVisitorSession, func(pid int) bool { return len(n.panesForKnownPID(pid)) > 0 })
+	if left != "" || session == "" && len(unsure) == 0 {
+		return left, may
+	}
+	return session, unsure
+}
+
+// visitorRun answers a runtime what goes in front of the program of a session's own process (nodekit.VisitorRun).
+func (n *Node) visitorRun(ctx context.Context, params json.RawMessage) (any, error) {
+	return nodekit.VisitorRun(params, n.bin, n.awaitStateLoaded(ctx), n.isVisitorSession)
+}
+
+// visitorAbove is visitorIn by the sessions known to run in line.
+func (n *Node) visitorAbove(line []int, self int) (session string, unsure []string) {
 	at, live := n.visitorsNow()
 	if !live && !slices.ContainsFunc(line, func(pid int) bool {
 		id, _ := n.sessionOfProcess(pid)
@@ -821,8 +818,7 @@ func (n *Node) visitorIn(line []int, self int) (session string, unsure []string)
 // requestOf is visitorIn for the process at c, or for its parents alone (from 1).
 func (n *Node) requestOf(c net.Conn, from int) (session string, unsure []string) {
 	if pid, err := peerPID(c); err == nil {
-		line := lineage(pid, parentPID)
-		return n.visitorIn(line[min(from, len(line)):], 0)
+		return n.visitorIn(lineage(pid, parentPID), from, 0)
 	}
 	return "", nil
 }
@@ -966,7 +962,7 @@ func (n *Node) runtimeMayAsk(ctx context.Context, h *runtimeConn, session string
 		return false
 	}
 	pid := runtimeConnPID(h)
-	if id, unsure := n.visitorIn(lineage(pid, parentPID), pid); len(unsure) > 0 || id != "" && !(session == id && n.runtimes.owns(h, id)) {
+	if id, unsure := n.visitorIn(lineage(pid, parentPID), 0, pid); len(unsure) > 0 || id != "" && !(session == id && n.runtimes.owns(h, id)) {
 		return false
 	}
 	at, _ := n.visitorsNow()

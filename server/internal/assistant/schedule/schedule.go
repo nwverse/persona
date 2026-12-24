@@ -91,13 +91,15 @@ type Task struct {
 	DirectionTodos string `json:"-"`
 	AgedDecisions  string `json:"-"`
 
-	WorkoutID        string   `json:"workout_id,omitempty"`
-	ID               string   `json:"id"`
-	Title            string   `json:"title"`
-	Tags             []string `json:"tags"`
-	Prompt           string   `json:"prompt"`
-	PromptSelections bool     `json:"prompt_selections,omitempty"` // owner-approved envelope, never copied from a client Task
-	Repeat           string   `json:"repeat"`                      // once / daily / interval / cron
+	WorkoutID        string                     `json:"workout_id,omitempty"`
+	ID               string                     `json:"id"`
+	Title            string                     `json:"title"`
+	Tags             []string                   `json:"tags"`
+	Mode             string                     `json:"mode,omitempty"`   // Empty preserves the original Agent execution contract; "script" runs an owner-approved script without models or sessions.
+	Script           *proto.ScheduledScriptSpec `json:"script,omitempty"` // Present only when Mode == "script".
+	Prompt           string                     `json:"prompt"`
+	PromptSelections bool                       `json:"prompt_selections,omitempty"` // owner-approved envelope, never copied from a client Task
+	Repeat           string                     `json:"repeat"`                      // once / daily / interval / cron
 	// At is the task's next run.
 	At           time.Time `json:"at,omitempty"`
 	Time         string    `json:"time,omitempty"`     // daily: "HH:MM" in the user's time zone
@@ -203,6 +205,9 @@ type Task struct {
 	// Set by the hub. DisabledAt is when Enabled last became false (or when a routine was created disabled). Zero on a
 	// routine saved before this transition was recorded: briefings say the disable time was not recorded, never LastRun.
 	DisabledAt time.Time `json:"disabled_at,omitempty"`
+	// CalendarCursor is set only while a manual run has moved LastRun past the last
+	// automatic start. A non-nil zero preserves the first outstanding calendar slot.
+	CalendarCursor *time.Time `json:"calendar_cursor,omitempty"`
 	// LastRun is when the latest run started (the scheduler's own mark, saved before the run goes); LastStatus and
 	// LastError are set when a run is recorded. The views show them with their own run's time (lastShown).
 	LastRun       time.Time                      `json:"last_run,omitempty"`
@@ -2525,13 +2530,25 @@ var (
 // CheckTask validates what the app or a tool set and tidies it (weekdays sorted, every day = none); the messages
 // are for the app.
 func CheckTask(t *Task, now time.Time) error {
+	if !t.supportedMode() {
+		return errUnsupportedTaskMode
+	}
 	var err error
 	if t.Tags, err = normalizeTaskTags(t.Tags); err != nil {
 		return err
 	}
 	t.Title, t.Prompt = strings.TrimSpace(t.Title), strings.TrimSpace(t.Prompt)
-	if t.Prompt == "" {
-		return i18n.Err("assistant-schedule.prompt_empty")
+	if t.scriptMode() {
+		if err := checkScriptTask(t); err != nil {
+			return err
+		}
+	} else {
+		if t.Script != nil {
+			return errUnsupportedTaskMode
+		}
+		if t.Prompt == "" {
+			return i18n.Err("assistant-schedule.prompt_empty")
+		}
 	}
 	if t.Repeat != RepeatCron {
 		t.Cron = ""
@@ -4559,7 +4576,7 @@ func (c *Component) TasksView(ctx context.Context, keep func(Task) bool) []Task 
 	ctx, projected := telemetry.ListPhase(ctx, telemetry.ListTasks, telemetry.PhaseProject)
 	out := []Task{}
 	for _, t := range tasks {
-		if t.Done() || (keep != nil && !keep(t)) {
+		if !t.agentMode() || t.Done() || (keep != nil && !keep(t)) {
 			continue
 		}
 		t.Tags = append([]string{}, t.Tags...)
@@ -4599,6 +4616,7 @@ func (c *Component) TasksView(ctx context.Context, keep func(Task) bool) []Task 
 		}
 		// The apps show last_run with last_status: the time of the run that status is of, not of one still starting.
 		t.LastRun, t.StatusRun = t.LastShown(), time.Time{}
+		t.CalendarCursor = nil
 		out = append(out, t)
 	}
 	projected(len(out))
@@ -4625,7 +4643,7 @@ func keepLegacyCronRule(saved Task, draft *Task, hasCron bool) {
 // decodeTaskEdit fills sparse requests from the editable fields of the saved task.
 func decodeTaskEdit(raw map[string]json.RawMessage, old Task) (Task, error) {
 	fields := map[string]any{
-		"title": old.Title, "tags": old.Tags, "prompt": old.Prompt, "repeat": old.Repeat, "enabled": old.Enabled,
+		"mode": old.Mode, "title": old.Title, "tags": old.Tags, "prompt": old.Prompt, "repeat": old.Repeat, "enabled": old.Enabled,
 		"at": old.At, "time": old.Time, "weekdays": old.Weekdays, "every_minutes": old.EveryMinutes,
 		"cron": old.Cron, "permission_mode": old.PermissionMode, "session_id": old.SessionID,
 		"catch_up_window_minutes": old.CatchUpMinutes,
@@ -4658,6 +4676,9 @@ func decodeTaskEdit(raw map[string]json.RawMessage, old Task) (Task, error) {
 // body has them. A missing Until unmarshals as zero and would wipe a stored end time; null clears it.
 func editTask(old, in Task, now time.Time) Task {
 	t := old
+	if old.agentMode() {
+		t.Mode = in.Mode
+	}
 	t.Title, t.Tags, t.Repeat, t.Enabled = in.Title, slices.Clone(in.Tags), in.Repeat, in.Enabled
 	// An old client may echo the approved prompt when saving metadata. Any
 	// replacement is literal unless the owner uses the structured route.
@@ -4725,6 +4746,10 @@ func (c *Component) ScheduleRoutes() {
 	c.host.Handle("POST /api/v1/assistant/tasks", func(w http.ResponseWriter, r *http.Request) {
 		var raw map[string]json.RawMessage
 		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := checkAgentInput(raw); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
@@ -4836,6 +4861,10 @@ func (c *Component) ScheduleRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
+		if err := checkAgentInput(raw); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
 		// The end time does not depend on the task list. Read it before the lock, so a bad value never
 		// waits on the scheduler, and a settings read never holds that lock.
 		now := time.Now()
@@ -4873,6 +4902,10 @@ func (c *Component) ScheduleRoutes() {
 		}
 		old := sc.Tasks[i]
 		sc.Mu.Unlock()
+		if !old.agentMode() {
+			apierr.Write(w, http.StatusBadRequest, errUnsupportedTaskMode)
+			return
+		}
 		if hasRunIf && routinecheck.RefuseWrite(w, r, runIf != nil, sameRoutineCheck(old.RunIf, runIf)) {
 			return
 		}
@@ -5166,6 +5199,14 @@ func (c *Component) RunTaskNow(ctx context.Context, id string, now time.Time) (p
 	var pending []DelayedWait
 	if i >= 0 {
 		t = sc.Tasks[i]
+		if !t.supportedMode() {
+			sc.Mu.Unlock()
+			return proto.Session{}, errUnsupportedTaskMode
+		}
+		if t.scriptMode() && (t.Script == nil || !t.Script.AllowManual) {
+			sc.Mu.Unlock()
+			return proto.Session{}, errScriptManualDenied
+		}
 		if taskSpaceDisabled(c.host, t) {
 			sc.Mu.Unlock()
 			return proto.Session{}, errTaskSpaceDisabled
@@ -5178,13 +5219,19 @@ func (c *Component) RunTaskNow(ctx context.Context, id string, now time.Time) (p
 				return existing, err
 			}
 		}
+		// Ordinary calendar launches and script runs have their own durable occurrence.
+		// Briefings may instead claim an existing slot, and disabled tasks retain the legacy path.
+		if (t.Calendar() && !t.isBriefing() || t.scriptMode()) && t.Enabled && (t.Until.IsZero() || now.Before(t.Until)) {
+			slot = now.UTC()
+		}
 		tasks := slices.Clone(sc.Tasks)
-		schedulebackoff.Reset(&tasks[i].DeterministicFails, &tasks[i].FailureBackoffUntil) // Run-now clears the backoff
-		// and the empty-answer streak: Run now is the owner's explicit retry (#26235).
+		// A manual launch is a separate attempt, not a re-arm of the schedule: it keeps the automatic failure
+		// backoff so the outstanding cadence is not released early (#40514). Only the empty-answer streak is an
+		// explicit owner retry and is cleared here (#26235); the manual outcome settles the deterministic backoff.
 		tasks[i].resetEmpty()
 		// A manual run is admitted durably too, including repeating tasks: its result must own the latest
 		// status, and a storage outage must not dispatch work from an unpersisted run marker.
-		tasks[i].Started(now)
+		tasks[i].startManual(now)
 		if t.Repeat == RepeatOnce {
 			tasks[i].Enabled = false
 		}
