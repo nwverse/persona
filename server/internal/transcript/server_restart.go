@@ -1,7 +1,10 @@
 package transcript
 
 import (
+	"context"
 	"encoding/json"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -10,6 +13,10 @@ import (
 )
 
 const (
+	// MaxServerRestartBackfillPages bounds how many earlier pages ResolveNeutralServerRestart
+	// loads when verifying that nothing was running before a trailing server-restart notice.
+	MaxServerRestartBackfillPages = 12
+
 	serverRestartFullPrefix   = "all your subagents and background tasks have been stopped due to server restart"
 	serverRestartBGOnlyPrefix = "all your background tasks have been stopped due to server restart"
 	bgTaskStartPrefix         = "Tool is running as a background task with task id:"
@@ -18,15 +25,16 @@ const (
 )
 
 var (
-	restartUUIDExactRe        = lazyre.New(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	restartConvIDFieldRe      = lazyre.New(`(?i)"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"`)
-	restartTaskStatusRe       = lazyre.New(`^Task:\s*(\S+)\r?\nStatus:\s*([A-Za-z_]+)(?:\r?\n|$)`)
-	restartEmptySubagentRe    = lazyre.New(`^You have 0 active subagent\(s\):(?:\s*\[\])?$`)
-	restartDoneErrorPrefixRe  = lazyre.New(`(?i)^(?:error:|failed to\b)`)
-	restartSentMessageRe      = lazyre.New(`(?i)^Message sent to (?:"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}))\.?$`)
-	restartSentChildrenRe     = lazyre.New(`(?is)^Message sent to [1-9][0-9]*(?: of [1-9][0-9]*)? subagents?:\s*([^.\r\n]+)(?:\.(?:\s+Failed to deliver to [\s\S]*)?)?$`)
-	restartEmbeddedUUIDRe     = lazyre.New(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
-	restartGenericHeaderRe    = lazyre.New(`^(?:(?:Created|Completed) At: [^\r\n]*(?:\r?\n|$))+`)
+	restartUUIDExactRe       = lazyre.New(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	restartSubagentHeaderRe  = lazyre.New(`(?i)^Created the following (?:([1-9][0-9]*) )?subagents?:\s*`)
+	restartSubagentFooterRe  = lazyre.New(`(?i)\r?\nThe subagents? will send you a message[\s\S]*$`)
+	restartTaskStatusRe      = lazyre.New(`^Task:\s*(\S+)\r?\nStatus:\s*([A-Za-z_]+)(?:\r?\n|$)`)
+	restartEmptySubagentRe   = lazyre.New(`^You have 0 active subagent\(s\):(?:\s*\[\])?$`)
+	restartDoneErrorPrefixRe = lazyre.New(`(?i)^(?:error:|failed to\b)`)
+	restartSentMessageRe     = lazyre.New(`(?i)^Message sent to (?:"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"|([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}))\.?$`)
+	restartSentChildrenRe    = lazyre.New(`(?is)^Message sent to [1-9][0-9]*(?: of [1-9][0-9]*)? subagents?:\s*([^.\r\n]+)(?:\.(?:\s+Failed to deliver to [\s\S]*)?)?$`)
+	restartEmbeddedUUIDRe    = lazyre.New(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+	restartGenericHeaderRe   = lazyre.New(`^(?:(?:Created|Completed) At: [^\r\n]*(?:\r?\n|$))+`)
 )
 
 func isWordByte(b byte) bool {
@@ -85,6 +93,42 @@ func isFullServerRestartNotice(it proto.Item) bool {
 	return full
 }
 
+// trailingServerRestartAfterTurnEnd scans the tail of items for server-restart notices
+// separated from the latest turn close (turn_duration or InterruptedNotice) only by
+// compaction metadata and other server-restart notices. Returns the indices (oldest first),
+// the closed turn's timestamp, and the latest trailing restart notice's timestamp.
+func trailingServerRestartAfterTurnEnd(items []proto.Item) (indices []int, turnEndAt, restartAt time.Time) {
+	for i := len(items) - 1; i >= 0; i-- {
+		it := items[i]
+		switch {
+		case it.Kind == "turn_duration", it.Kind == proto.KindNotice && it.Text == InterruptedNotice:
+			if len(indices) == 0 {
+				return nil, time.Time{}, time.Time{}
+			}
+			slices.Reverse(indices)
+			return indices, it.TS, restartAt
+		case IsServerRestartNotice(it):
+			indices = append(indices, i)
+			if it.TS.After(restartAt) {
+				restartAt = it.TS
+			}
+		default:
+			if meta, _ := IsCompactionMetaItem(it); meta {
+				continue
+			}
+			return nil, time.Time{}, time.Time{}
+		}
+	}
+	return nil, time.Time{}, time.Time{}
+}
+
+// HasTrailingServerRestartNoticeAfterTurnEnd reports whether items ends in a closed turn
+// followed only by one or more server-restart notices and optional compaction metadata.
+func HasTrailingServerRestartNoticeAfterTurnEnd(items []proto.Item) bool {
+	indices, _, _ := trailingServerRestartAfterTurnEnd(items)
+	return len(indices) > 0
+}
+
 func isTerminalTaskStatus(status string) bool {
 	switch strings.ToLower(strings.TrimSpace(status)) {
 	case "completed", "failed", "stopped", "killed", "canceled", "cancelled", "done", "error", "finished":
@@ -104,6 +148,70 @@ func cutBackgroundTaskStart(out string) (string, bool) {
 	}
 	line, _, _ := strings.Cut(strings.TrimSpace(rest), "\n")
 	return strings.TrimSpace(line), true
+}
+
+// parseSubagentLaunchIDs parses every conversationId from a singular or plural sub-agent launch
+// receipt ("Created the following [N] subagent(s):\n{...}|[...]"). It returns (nil, true, false)
+// whenever the output looks like a launch receipt that was truncated, unparseable, missing a
+// valid UUID, or shorter than an explicit header count N, so callers fail closed.
+func parseSubagentLaunchIDs(out string, fullSize int, wasSubagentCall, isErr bool) (ids []string, isLaunch, ok bool) {
+	headerLoc := restartSubagentHeaderRe.FindStringSubmatchIndex(out)
+	if headerLoc == nil {
+		if wasSubagentCall && !isErr && (strings.Contains(out, `"conversationId"`) ||
+			strings.Contains(out, "The subagent will send you a message") ||
+			strings.Contains(out, "The subagents will send you a message") ||
+			strings.Contains(out, "The tool's output was truncated") ||
+			fullSize > 0) {
+			return nil, true, false
+		}
+		return nil, false, false
+	}
+	if fullSize > 0 || strings.Contains(out, "The tool's output was truncated") {
+		return nil, true, false
+	}
+	expectedMin := 1
+	if headerLoc[2] >= 0 && headerLoc[3] > headerLoc[2] {
+		if n, err := strconv.Atoi(out[headerLoc[2]:headerLoc[3]]); err == nil && n > 0 {
+			expectedMin = n
+		}
+	}
+	payload := strings.TrimSpace(restartSubagentFooterRe.ReplaceAllString(out[headerLoc[1]:], ""))
+	if payload == "" {
+		return nil, true, false
+	}
+	type subEntry struct {
+		ConversationID string `json:"conversationId"`
+	}
+	var entries []subEntry
+	if strings.HasPrefix(payload, "[") {
+		if err := json.Unmarshal([]byte(payload), &entries); err != nil {
+			return nil, true, false
+		}
+	} else {
+		var one subEntry
+		if err := json.Unmarshal([]byte(payload), &one); err != nil {
+			return nil, true, false
+		}
+		entries = []subEntry{one}
+	}
+	if len(entries) < expectedMin {
+		return nil, true, false
+	}
+	seen := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		id := strings.ToLower(strings.TrimSpace(e.ConversationID))
+		if !restartUUIDExactRe.MatchString(id) {
+			return nil, true, false
+		}
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) < expectedMin {
+		return nil, true, false
+	}
+	return ids, true, true
 }
 
 type restartManageCall struct {
@@ -188,18 +296,12 @@ func hasTurnEndBetween(items []proto.Item, start, end int) bool {
 	return false
 }
 
-// NeutralServerRestartNotice reports whether items[idx] is a server-restart notice
-// that arrived when no background task or sub-agent launched earlier in items was still
-// running. It fails closed (returns false) whenever the page starts mid-session
-// (items[0].Seq > 1), a launch ID cannot be parsed, or any background task or sub-agent
-// has not reached a terminal report/kill before idx.
-func NeutralServerRestartNotice(items []proto.Item, idx int) bool {
-	if idx < 0 || idx >= len(items) || !IsServerRestartNotice(items[idx]) {
-		return false
-	}
-	// A paged window starting past seq 1 cannot prove no earlier turn left a running
-	// background task or sub-agent. Fail closed.
-	if items[0].Seq > 1 {
+// neutralServerRestartComplete reports whether fullItems[idx] is a server-restart notice
+// that arrived when no background task or sub-agent launched earlier in fullItems was still
+// running. The caller must already have verified that fullItems starts at the beginning of
+// the session transcript.
+func neutralServerRestartComplete(fullItems []proto.Item, idx int) bool {
+	if idx < 0 || idx >= len(fullItems) || !IsServerRestartNotice(fullItems[idx]) {
 		return false
 	}
 	runningTasks := map[string]bool{}
@@ -210,7 +312,7 @@ func NeutralServerRestartNotice(items []proto.Item, idx int) bool {
 	unknownAgent := false
 
 	for i := range idx {
-		it := items[i]
+		it := fullItems[i]
 		switch {
 		case it.Kind == proto.KindToolUse:
 			name := strings.TrimPrefix(strings.TrimSpace(it.ToolName), "default_api:")
@@ -262,16 +364,13 @@ func NeutralServerRestartNotice(items []proto.Item, idx int) bool {
 				delete(pendingSubagentCalls, it.ToolUseID)
 			}
 			isErr := it.IsError || restartDoneErrorPrefixRe.MatchString(out)
-			isAsyncSubagent := strings.Contains(out, "Created the following subagent:") ||
-				(wasSubagent && !isErr && (strings.Contains(out, `"conversationId"`) ||
-					strings.Contains(out, "The subagent will send you a message") ||
-					strings.Contains(out, "The tool's output was truncated") ||
-					it.FullSize > 0))
-			if isAsyncSubagent {
-				if m := restartConvIDFieldRe.FindStringSubmatch(out); m != nil {
-					runningAgents[strings.ToLower(m[1])] = true
-				} else {
+			if subIDs, isLaunch, ok := parseSubagentLaunchIDs(out, it.FullSize, wasSubagent, isErr); isLaunch {
+				if !ok {
 					unknownAgent = true
+				} else {
+					for _, id := range subIDs {
+						runningAgents[id] = true
+					}
 				}
 			}
 
@@ -321,10 +420,7 @@ func NeutralServerRestartNotice(items []proto.Item, idx int) bool {
 
 		case it.Task != nil:
 			if IsServerRestartNotice(it) {
-				// Only clear work stopped by an earlier restart when a subsequent turn
-				// actually ran and closed after that restart; consecutive restart notices
-				// after the same closed turn must not mask each other.
-				if hasTurnEndBetween(items, i, idx) {
+				if hasTurnEndBetween(fullItems, i, idx) {
 					clear(runningTasks)
 					unknownTask = false
 					if isFullServerRestartNotice(it) {
@@ -348,27 +444,8 @@ func NeutralServerRestartNotice(items []proto.Item, idx int) bool {
 // server-restart notice. A task killed strictly before the closed turn (e.g. explicitly
 // stopped by the agent mid-turn) does not trigger this guard.
 func RowKilledByServerRestart(row proto.Session, items []proto.Item) bool {
-	var restartAt, turnEndAt time.Time
-	sawRestart := false
-	for i := len(items) - 1; i >= 0; i-- {
-		it := items[i]
-		switch {
-		case it.Kind == "turn_duration", it.Kind == proto.KindNotice && it.Text == InterruptedNotice:
-			turnEndAt = it.TS
-			goto checkRow
-		case IsServerRestartNotice(it):
-			sawRestart = true
-			if it.TS.After(restartAt) {
-				restartAt = it.TS
-			}
-		case it.Kind == proto.KindText, it.Kind == proto.KindToolUse, it.Kind == proto.KindToolResult,
-			it.Kind == proto.KindThinking, it.Kind == proto.KindImage,
-			it.Role == "user", it.Wake, it.Task != nil, it.Injected != nil:
-			goto checkRow
-		}
-	}
-checkRow:
-	if !sawRestart {
+	indices, turnEndAt, restartAt := trailingServerRestartAfterTurnEnd(items)
+	if len(indices) == 0 {
 		return false
 	}
 	if row.BlockingBackgroundCount() > 0 {
@@ -386,8 +463,11 @@ checkRow:
 		if b.EndedAt == nil || b.EndedAt.IsZero() {
 			return true
 		}
-		if !turnEndAt.IsZero() && !b.EndedAt.Before(turnEndAt) {
-			return true
+		if !turnEndAt.IsZero() {
+			if !b.EndedAt.Before(turnEndAt) {
+				return true
+			}
+			continue
 		}
 		if !restartAt.IsZero() {
 			diff := b.EndedAt.Sub(restartAt)
@@ -402,7 +482,93 @@ checkRow:
 	return false
 }
 
-// NeutralServerRestartNoticeForSession combines transcript-level and session-row checks.
-func NeutralServerRestartNoticeForSession(row proto.Session, items []proto.Item, idx int) bool {
-	return NeutralServerRestartNotice(items, idx) && !RowKilledByServerRestart(row, items)
+// ResolveNeutralServerRestart decides once at transcript read time whether trailing
+// server-restart notice(s) after a closed turn can be dropped.
+//
+// When pageItems does not end in a closed turn followed by a server-restart notice
+// (with optional compaction metadata), it returns pageItems immediately with no extra
+// reads. Otherwise, it checks row (if provided), loads earlier pages via loadBefore
+// until the start of the transcript is reached (bounded by MaxServerRestartBackfillPages),
+// verifies that no background task or sub-agent was running when the restart arrived,
+// and drops the trailing restart notice(s) from pageItems only when proved idle. Any
+// load error, history change, page-limit hit, or uncertain state keeps pageItems intact.
+func ResolveNeutralServerRestart(
+	ctx context.Context,
+	pageItems []proto.Item,
+	hasMore bool,
+	pageHistory string,
+	row *proto.Session,
+	loadBefore func(ctx context.Context, beforeSeq int) (items []proto.Item, hasMore bool, history string, err error),
+) []proto.Item {
+	pageIndices, _, _ := trailingServerRestartAfterTurnEnd(pageItems)
+	if len(pageIndices) == 0 {
+		return pageItems
+	}
+	if row != nil && RowKilledByServerRestart(*row, pageItems) {
+		return pageItems
+	}
+
+	full := pageItems
+	more := hasMore
+	pagesLoaded := 0
+	for len(full) > 0 && (more || full[0].Seq > 1) {
+		beforeSeq := full[0].Seq
+		if beforeSeq <= 1 {
+			if !more {
+				break
+			}
+			return pageItems // inconsistent paging: claims more before seq 1
+		}
+		if loadBefore == nil || pagesLoaded >= MaxServerRestartBackfillPages {
+			return pageItems
+		}
+		earlier, earlierMore, earlierHistory, err := loadBefore(ctx, beforeSeq)
+		if err != nil {
+			return pageItems
+		}
+		if pageHistory != "" && earlierHistory != "" && earlierHistory != pageHistory {
+			return pageItems
+		}
+		if len(earlier) == 0 {
+			if earlierMore {
+				return pageItems
+			}
+			more = false
+			break
+		}
+		if earlier[0].Seq >= beforeSeq || earlier[len(earlier)-1].Seq >= beforeSeq {
+			return pageItems
+		}
+		combined := make([]proto.Item, 0, len(earlier)+len(full))
+		combined = append(combined, earlier...)
+		combined = append(combined, full...)
+		full = combined
+		more = earlierMore
+		pagesLoaded++
+	}
+
+	if row != nil && RowKilledByServerRestart(*row, full) {
+		return pageItems
+	}
+	fullIndices, _, _ := trailingServerRestartAfterTurnEnd(full)
+	if len(fullIndices) == 0 {
+		return pageItems
+	}
+	for _, idx := range fullIndices {
+		if !neutralServerRestartComplete(full, idx) {
+			return pageItems
+		}
+	}
+
+	drop := make(map[int]bool, len(pageIndices))
+	for _, idx := range pageIndices {
+		drop[idx] = true
+	}
+	out := make([]proto.Item, 0, len(pageItems)-len(pageIndices))
+	for i, it := range pageItems {
+		if !drop[i] {
+			out = append(out, it)
+		}
+	}
+	return out
 }

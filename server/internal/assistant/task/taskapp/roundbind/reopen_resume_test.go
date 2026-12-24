@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -113,33 +112,6 @@ func TestIsIdleCompactionListEdge(t *testing.T) {
 	)
 	if _, ok := IsIdleCompactionListEdge(withPrompt, cAt.Add(time.Second), true, "d1"); ok {
 		t.Fatal("open user prompt after compaction must not match")
-	}
-	// Idle /compact tail containing a server-restart notice (with map.js TaskNote) must still be recognized
-	// when no work was running.
-	restartNote := &proto.TaskNote{
-		Kind:   "task",
-		Status: "",
-		Title:  "All your subagents and background tasks have been stopped due to server restart.",
-		Detail: "[Notice] All your subagents and background tasks have been stopped due to server restart.",
-	}
-	withRestartCompact := []proto.Item{
-		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "fix", TS: t0.Add(-time.Second)},
-		{ID: "d1", Seq: 2, Role: "system", Kind: "turn_duration", TS: t0},
-		{ID: "c0", Seq: 3, Role: "system", Kind: proto.KindNotice, Text: transcript.CompactNotice, TS: cAt},
-		{ID: "r0", Seq: 4, Role: "system", Kind: proto.KindNotice, Text: restartNote.Title, Task: restartNote, TS: cAt},
-		{ID: "cb1", Seq: 5, Role: "system", Kind: proto.KindNotice, Text: transcript.CompactedNotice, Compact: &proto.Compact{PreTokens: 300000}, TS: cAt},
-	}
-	if key, ok := IsIdleCompactionListEdge(withRestartCompact, cAt.Add(500*time.Millisecond), true, "d1"); !ok || key != "d1" {
-		t.Fatalf("idle compaction tail with neutral server-restart notice = (%q, %v), want (d1, true)", key, ok)
-	}
-	// Lone server-restart notice without any compaction notice must NOT suppress a working edge.
-	loneRestart := []proto.Item{
-		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "fix", TS: t0.Add(-time.Second)},
-		{ID: "d1", Seq: 2, Role: "system", Kind: "turn_duration", TS: t0},
-		{ID: "r0", Seq: 3, Role: "system", Kind: proto.KindNotice, Text: restartNote.Title, Task: restartNote, TS: cAt},
-	}
-	if _, ok := IsIdleCompactionListEdge(loneRestart, cAt.Add(500*time.Millisecond), true, "d1"); ok {
-		t.Fatal("lone server-restart notice without compaction notice must not match IsIdleCompactionListEdge")
 	}
 }
 
@@ -885,36 +857,11 @@ func TestResumedTurnHasNoNewWork(t *testing.T) {
 		}
 	}
 
-	// 1. Clean ledger match (including trailing compaction notice and plain server-restart notice at resumedAt).
+	// 1. Clean ledger match (including trailing compaction notice at resumedAt).
 	if !ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
 		true, true, true, "turn-1#turn_duration", tDone, false, false, withCompact,
 		true, false, true, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}) {
 		t.Fatal("clean ledger match with trailing compaction notice must prove no new work")
-	}
-	restartNote := &proto.TaskNote{
-		Kind:   "task",
-		Status: "",
-		Title:  "All your subagents and background tasks have been stopped due to server restart.",
-		Detail: "[Notice] All your subagents and background tasks have been stopped due to server restart.",
-	}
-	withRestartCompactAtResumed := append(slices.Clone(closedItems),
-		proto.Item{ID: "c0", Role: "system", Kind: proto.KindNotice, Text: transcript.CompactNotice, TS: tResumed},
-		proto.Item{ID: "r0", Role: "system", Kind: proto.KindNotice, Text: restartNote.Title, Task: restartNote, TS: tResumed},
-		proto.Item{ID: "c1", Role: "system", Kind: proto.KindNotice, Text: transcript.CompactedNotice, TS: tResumed},
-	)
-	if !ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
-		true, true, true, "turn-1#turn_duration", tDone, false, false, withRestartCompactAtResumed,
-		true, false, true, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}) {
-		t.Fatal("clean ledger match with /compact + neutral server-restart notice at resumedAt must prove no new work")
-	}
-	// Task-bearing notice at resumedAt (e.g. real background task receipt) must still refuse.
-	withTaskAtResumed := append(slices.Clone(closedItems),
-		proto.Item{ID: "r1", Role: "system", Kind: proto.KindNotice, Text: "task-1", Task: &proto.TaskNote{Kind: "task", TaskID: "conv/task-1", Status: "completed"}, TS: tResumed},
-	)
-	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
-		true, true, true, "turn-1#turn_duration", tDone, false, false, withTaskAtResumed,
-		true, false, true, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}) {
-		t.Fatal("task-bearing notice at resumedAt must refuse")
 	}
 
 	// 2. Matched ledger turn taken up before a supervisor review boundary (hub clock <= hub clock).
@@ -1039,109 +986,5 @@ func TestReviewNoNewWorkStaleProof(t *testing.T) {
 		func() bool { checked = true; return false })
 	if !checked || check != nil || !blocked {
 		t.Fatalf("task rechecked=%v, recheck returned=%v, blocked=%v", checked, check != nil, blocked)
-	}
-}
-
-func TestReviewNoNewWorkServerRestartCases(t *testing.T) {
-	tDone := time.Date(2026, 12, 20, 11, 31, 25, 0, time.UTC)
-	tRestart := time.Date(2026, 12, 20, 11, 42, 41, 0, time.UTC)
-	const endKey = "4@end#turn_duration"
-	const convID = "11111111-2222-4333-8444-555555555555"
-	const childID = "22222222-3333-4444-8555-666666666666"
-	const fullRestart = "All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived."
-	const bgOnlyRestart = "All your background tasks have been stopped due to server restart. Interrupted subagents are being resumed automatically."
-
-	mkRestart := func(seq int, text string, ts time.Time) proto.Item {
-		return proto.Item{
-			ID: "restart#0", Seq: seq, Role: "system", Kind: proto.KindNotice, Text: text, TS: ts,
-			Task: &proto.TaskNote{Kind: "task", Status: "", Title: text, Detail: "[Notice] " + text},
-		}
-	}
-	withCompact := func(base []proto.Item, notice proto.Item) []proto.Item {
-		seq := notice.Seq
-		return append(slices.Clone(base),
-			proto.Item{ID: "c0", Seq: seq, Role: "system", Kind: proto.KindNotice, Text: transcript.CompactNotice, TS: tRestart},
-			func() proto.Item { cp := notice; cp.Seq = seq + 1; return cp }(),
-			proto.Item{ID: "c1", Seq: seq + 2, Role: "system", Kind: proto.KindNotice, Text: transcript.CompactedNotice, Compact: &proto.Compact{PreTokens: 300000}, TS: tRestart},
-		)
-	}
-
-	finishedBase := []proto.Item{
-		{ID: "1@u#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Fix the parser.", TS: tDone.Add(-2 * time.Minute)},
-		{ID: "2@a#0", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "Fixed.", TS: tDone},
-		{ID: endKey, Seq: 2, Role: "system", Kind: "turn_duration", TS: tDone, TurnDuration: &proto.TurnDuration{Source: "agy_turn_end"}},
-	}
-	bgClosedBase := []proto.Item{
-		{ID: "1@u#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Run the build.", TS: tDone.Add(-2 * time.Minute)},
-		{ID: "2@t#0", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "call-1", TS: tDone.Add(-time.Minute)},
-		{ID: "3@r#0", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "call-1", Text: "Created At: 2026-12-20T11:30:25Z\nTool is running as a background task with task id: " + convID + "/task-1\nTask Description: npm run build", TS: tDone.Add(-time.Minute)},
-		{ID: "4@a#0", Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "Running build in background.", TS: tDone},
-		{ID: endKey, Seq: 4, Role: "system", Kind: "turn_duration", TS: tDone, TurnDuration: &proto.TurnDuration{Source: "agy_turn_end"}},
-	}
-	agentClosedBase := []proto.Item{
-		{ID: "1@u#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Delegate the audit.", TS: tDone.Add(-2 * time.Minute)},
-		{ID: "2@t#0", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Agent", ToolUseID: "call-1", TS: tDone.Add(-time.Minute)},
-		{ID: "3@r#0", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "call-1", Text: "Created the following subagent:\n{\"conversationId\":\"" + childID + "\"}\nThe subagent will send you a message when it has completed.", TS: tDone.Add(-time.Minute)},
-		{ID: "4@a#0", Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "Sub-agent is working.", TS: tDone},
-		{ID: endKey, Seq: 4, Role: "system", Kind: "turn_duration", TS: tDone, TurnDuration: &proto.TurnDuration{Source: "agy_turn_end"}},
-	}
-	killedAtRestart := func() proto.Session {
-		r := proto.Session{MachineID: "m", SessionID: "s", Agent: "agy", Status: proto.StatusDone, State: proto.StateIdle, UpdatedAt: tRestart}
-		r.SetBackgroundEnded([]proto.BackgroundTask{{
-			ID: convID + "/task-1", Kind: proto.BackgroundTaskKindShell, Status: proto.BackgroundTaskStatusKilled, EndedAt: &tRestart,
-		}})
-		return r
-	}
-	plainRow := proto.Session{MachineID: "m", SessionID: "s", Agent: "agy", Status: proto.StatusDone, State: proto.StateIdle, UpdatedAt: tRestart}
-
-	for _, tc := range []struct {
-		name        string
-		row         proto.Session
-		items       []proto.Item
-		wantRefused bool
-	}{
-		{"finished_restart", plainRow, append(slices.Clone(finishedBase), mkRestart(3, fullRestart, tRestart)), false},
-		{"finished_compact_restart_cp", plainRow, withCompact(finishedBase, mkRestart(3, fullRestart, tRestart)), false},
-		{"finished_restart_then_compact", plainRow, append(slices.Clone(finishedBase),
-			mkRestart(3, fullRestart, tRestart.Add(-time.Minute)),
-			proto.Item{ID: "c0", Seq: 4, Role: "system", Kind: proto.KindNotice, Text: transcript.CompactNotice, TS: tRestart},
-			proto.Item{ID: "c1", Seq: 5, Role: "system", Kind: proto.KindNotice, Text: transcript.CompactedNotice, TS: tRestart}), false},
-		{"bg_running_restart", killedAtRestart(), append(slices.Clone(bgClosedBase), mkRestart(5, fullRestart, tRestart)), true},
-		{"bg_running_compact_restart_cp", killedAtRestart(), withCompact(bgClosedBase, mkRestart(5, fullRestart, tRestart)), true},
-		{"bg_running_bgonly_compact_cp", killedAtRestart(), withCompact(bgClosedBase, mkRestart(5, bgOnlyRestart, tRestart)), true},
-		{"agent_running_restart", plainRow, append(slices.Clone(agentClosedBase), mkRestart(5, fullRestart, tRestart)), true},
-		{"agent_running_compact_restart_cp", plainRow, withCompact(agentClosedBase, mkRestart(5, fullRestart, tRestart)), true},
-		{"agent_running_bgonly_compact_cp", plainRow, withCompact(agentClosedBase, mkRestart(5, bgOnlyRestart, tRestart)), true},
-		{"row_killed_only_no_task_start_in_items", killedAtRestart(), withCompact(finishedBase, mkRestart(3, fullRestart, tRestart)), true},
-		{"agent_error_notice", plainRow, append(slices.Clone(finishedBase), proto.Item{ID: "e1", Seq: 3, Role: "system", Kind: proto.KindNotice, Text: "The subagent encountered an error.", Task: &proto.TaskNote{Kind: "task", Status: ""}, TS: tRestart}), true},
-		{"idle_30m_notice", plainRow, append(slices.Clone(finishedBase), proto.Item{ID: "e2", Seq: 3, Role: "system", Kind: proto.KindNotice, Text: "The conversation has been idle for 30m with background tasks still running.", Task: &proto.TaskNote{Kind: "task", Status: ""}, TS: tRestart}), true},
-		{"user_force_cancel", plainRow, append(slices.Clone(finishedBase), proto.Item{ID: "e3", Seq: 3, Role: "system", Kind: proto.KindNotice, Text: "All your subagents and background tasks have been stopped due to user force cancellation.", Task: &proto.TaskNote{Kind: "task", Status: ""}, TS: tRestart}), true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c := tc.row
-			_, refused := ReviewNoNewWork(t.Context(), tRestart, nil, time.Time{}, 0, nil, nil, time.Time{}, nil, false, time.Time{},
-				false, true, false, true, true, "m", "s", endKey, tDone, tDone, tDone.Add(time.Second), 0, false, 1,
-				func(int) (string, string, time.Time) { return "m", "s", tDone.Add(-time.Hour) },
-				func(context.Context, string) ([]proto.Session, map[string]bool, bool, error) { return []proto.Session{c}, nil, true, nil },
-				func(string, string) (proto.Session, bool, error) { return c, true, nil },
-				func(string) bool { return true }, func(string) (uint64, time.Time) { return 1, tDone }, func(string) int { return 0 },
-				func(proto.Session) bool { return false }, func(proto.Session) bool { return false },
-				func(_ []proto.Session, c proto.Session) bool { return taskapp.AgentSettled(c, false, time.Time{}, false) },
-				func(proto.Session) ([]proto.Item, bool, string, time.Time, bool, bool, bool, bool) {
-					k, e := transcript.LastTurnEndForSession(c, tc.items)
-					return tc.items, true, k, e, k != "", false, k != "" && taskapp.TurnEndInterrupted(tc.items), false
-				},
-				func(context.Context, string, string) ([]proto.Item, bool) { return tc.items, true },
-				func(rd func(context.Context, string, string) ([]proto.Item, bool)) bool {
-					return taskapp.ResumedRoundStop(t.Context(), false, []int{0},
-						func(int) (string, string, *time.Time) { return "m", "s", nil }, rd,
-						func(string, string) (proto.Session, bool, error) { return c, true, nil }, tRestart).Refuses()
-				},
-				func(proto.Session, string) (bool, RoundStart) { return true, RoundStart{} }, func() bool { return true })
-			if refused != tc.wantRefused {
-				t.Fatalf("%s: ReviewNoNewWork refused=%v, want %v (HasOpenTurn=%v, LastTurnEndForSession=%q)",
-					tc.name, refused, tc.wantRefused, transcript.HasOpenTurn(tc.items), func() string { k, _ := transcript.LastTurnEndForSession(c, tc.items); return k }())
-			}
-		})
 	}
 }

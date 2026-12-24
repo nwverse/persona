@@ -155,7 +155,7 @@ func AgyErrorTurnClosed(row proto.Session, items []proto.Item, rowTurnError stri
 	}
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
-		if it.Kind == proto.KindNotice && it.Text != transcript.InterruptedNotice && !it.Wake && (it.Task == nil || transcript.NeutralServerRestartNoticeForSession(row, items, i)) && it.Injected == nil {
+		if it.Kind == proto.KindNotice && it.Text != transcript.InterruptedNotice && !it.Wake && it.Task == nil && it.Injected == nil {
 			continue
 		}
 		if it.Role != "assistant" || it.Kind != proto.KindText {
@@ -184,9 +184,6 @@ func AgyErrorTurnClosed(row proto.Session, items []proto.Item, rowTurnError stri
 func TurnEndInterrupted(items []proto.Item) bool {
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
-		if transcript.NeutralServerRestartNotice(items, i) {
-			continue
-		}
 		switch {
 		case it.Kind == "turn_duration":
 			return false

@@ -272,6 +272,7 @@ func (s *Service) ownerResultAgentEnd(ctx context.Context, todo string, agent pr
 	}, &page) != nil || !ownerResultPageUsable(page, meta, false) {
 		return turnClose{}
 	}
+	page.Items = resolveNeutralServerRestart(ctx, s, agent.MachineID, agent.SessionID, &agent, page.Items, pageHasMore(page), page.History)
 	_, items := splitLastTurn(page.Items)
 	if end, closed := turnEndForSession(agent, items); closed {
 		return end

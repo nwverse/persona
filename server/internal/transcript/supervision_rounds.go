@@ -297,9 +297,6 @@ func supervisionRoundClosed(round []proto.Item) bool {
 	opening := supervisionRoundOpeningInput(round)
 	for i := len(round) - 1; i >= 0; i-- {
 		it := round[i]
-		if NeutralServerRestartNotice(round, i) {
-			continue
-		}
 		switch {
 		case it.Kind == "turn_duration":
 			if end := it.TurnDuration; end != nil && !supervisionRoundMatchesUserItemID(opening, end.UserItemID) {
