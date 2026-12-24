@@ -436,7 +436,7 @@ func TestOnlyABriefingThatReachedTheOwnerEndsTheWait(t *testing.T) {
 		if got, _, _ := s.retainedBriefingRunner().ClaimPush("conv-briefing", string(i18n.ZhHans), true); got == "" {
 			t.Fatal("no counts for the run's push")
 		}
-		if a := askOf(s, todo.ID); a.ForBriefing || !a.AcceptedAt.IsZero() {
+		if a := askOf(s, todo.ID); a.ForBriefing || a.PushedAt.IsZero() || !a.AcceptedAt.IsZero() {
 			t.Fatalf("after the run's push: %+v", a)
 		}
 		s.sweepWaitingDecisions(time.Now().Add(48 * time.Hour))
@@ -452,7 +452,7 @@ func TestOnlyABriefingThatReachedTheOwnerEndsTheWait(t *testing.T) {
 		}
 		_, _, shown := s.briefCard(run.Facts, run.Label, "早上好")
 		s.briefAsked(run.Facts, shown)
-		if a := askOf(s, todo.ID); a.ForBriefing || !a.AcceptedAt.IsZero() {
+		if a := askOf(s, todo.ID); a.ForBriefing || a.PushedAt.IsZero() || !a.AcceptedAt.IsZero() {
 			t.Fatalf("after the card: shown %q, ask %+v", shown, a)
 		}
 	})
