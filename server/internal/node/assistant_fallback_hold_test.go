@@ -25,8 +25,7 @@ func TestAssistantStaysOnTheFallbackThatAnswered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The configured model fails twice (claudeLikeCLI): the request, its retry, then the fallback's answer.
-	cliWait(t, "the refusal to move to the fallback", func() bool { return strings.Count(f.file("user.jsonl"), `"type":"user"`) == 3 })
+	cliWait(t, "the refusal to move to the fallback", func() bool { return strings.Count(f.file("user.jsonl"), `"type":"user"`) == 3 }) // the request, its retry, the fallback's
 	f.idle(t, id)
 	starts := strings.Count(f.file("cli-argv"), "\n")
 	if _, err := f.n.assistantSend(context.Background(), id, cwd, "claude", "next message", nil, "", "", configured); err != nil {
