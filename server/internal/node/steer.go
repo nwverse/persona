@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,24 +27,14 @@ func (n *Node) steerBlocked(id string) bool {
 // One interrupt, then wait for positive evidence of settlement. Only the
 // caller sends the message, through its ordinary send and receipt path.
 func interruptForSteer(ctx context.Context, interrupt func(context.Context) (bool, error), settled func(context.Context) bool) error {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	done, err := interrupt(ctx)
-	if err != nil && ctx.Err() == nil {
+	ok, err := steerrest.WaitInterrupt(ctx, interrupt, settled)
+	if err != nil {
 		return refusal("steer_interrupt_failed", i18n.T(i18n.From(ctx), "rpc-errors.steer_interrupt_failed"), nil)
 	}
-	tick := time.NewTicker(50 * time.Millisecond)
-	defer tick.Stop()
-	for ctx.Err() == nil {
-		if done || settled(ctx) {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-		case <-tick.C:
-		}
+	if !ok {
+		return refusal("steer_timeout", i18n.T(i18n.From(ctx), "rpc-errors.steer_timeout"), nil)
 	}
-	return refusal("steer_timeout", i18n.T(i18n.From(ctx), "rpc-errors.steer_timeout"), nil)
+	return nil
 }
 
 // steerRuntime returns whether the send should carry native steer. A runtime
@@ -72,15 +63,22 @@ func (n *Node) steerRuntime(ctx context.Context, h *runtimeConn, id string, assi
 		return n.interruptRuntimeTurn(ctx, h, id, false)
 	}, func(context.Context) bool {
 		current, ok := h.row(id)
-		return ok && segmentStatusAtRest(current.Status)
+		return ok && steerrest.AtRest(current.Status)
 	})
 }
 
-// steerPane runs under the send's input lock. Escape may put the old
-// prompt back into Claude's input box, so check it again before sending.
+// Until Claude writes text or uses a tool, leave the current prompt running
+// and let the follow-up take its ordinary queue path. Stop remains explicit.
+func (n *Node) canSteerClaude(id string) bool {
+	f, err := n.file(id)
+	return err == nil && n.refresh(id, f) == nil && f.ClaudeTurnHasProgress()
+}
+
+// steerPane runs under the send's input lock. Recheck the box after Escape.
 func (n *Node) steerPane(ctx context.Context, id, pane, kind string) error {
 	a, live := n.agent(id)
-	if !live || a.AgentStatus != proto.StatusWorking || n.steerBlocked(id) || n.pluginCompactionLive(id, time.Now()) != nil {
+	if !live || a.AgentStatus != proto.StatusWorking || n.steerBlocked(id) || n.pluginCompactionLive(id, time.Now()) != nil ||
+		kind == "claude" && !n.canSteerClaude(id) {
 		return nil
 	}
 	if kind == agyAgent || kind == cursorAgent {
@@ -91,20 +89,21 @@ func (n *Node) steerPane(ctx context.Context, id, pane, kind string) error {
 		}
 	}
 	err := interruptForSteer(ctx, func(ctx context.Context) (bool, error) {
+		n.logf("session %s: sending Esc source=steer at_ms=%d", id, time.Now().UnixMilli())
 		return false, n.sendKeys(ctx, pane, "esc")
 	}, func(ctx context.Context) bool {
 		cur, err := n.paneAgent(ctx, pane)
-		return err == nil && cur != nil && segmentStatusAtRest(n.liveStatus(id, *cur, time.Now()))
+		return err == nil && cur != nil && steerrest.AtRest(n.liveStatus(id, *cur, time.Now()))
 	})
 	if err != nil {
 		return err
 	}
-	return n.checkPaneFor(ctx, pane, kind, sendOpts{readBox: true})
+	return n.checkPaneFor(ctx, pane, kind, sendOpts{readBox: true, lockedSession: id})
 }
 
 func (n *Node) steerOutside(ctx context.Context, id string) error {
 	c, ok := n.outsideClaude(id)
-	if !ok || c.Status != "busy" || n.steerBlocked(id) {
+	if !ok || c.Status != "busy" || n.steerBlocked(id) || !n.canSteerClaude(id) {
 		return nil
 	}
 	return interruptForSteer(ctx, func(ctx context.Context) (bool, error) {
@@ -112,6 +111,10 @@ func (n *Node) steerOutside(ctx context.Context, id string) error {
 			if err := n.checkPaneFor(ctx, pane, "claude", sendOpts{readBox: true}); err != nil {
 				return false, err
 			}
+			if !n.canSteerClaude(id) {
+				return true, nil // a new prompt may have arrived during the screen read
+			}
+			n.logf("session %s: sending Esc source=steer_outside at_ms=%d", id, time.Now().UnixMilli())
 			return false, n.sendKeys(ctx, pane, "esc")
 		}
 		_, err := n.interruptOutside(ctx, id)

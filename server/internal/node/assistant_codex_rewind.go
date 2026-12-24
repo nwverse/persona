@@ -24,11 +24,11 @@ func (n *Node) codexAssistantRewindSupported(id, cwd string, st sessionState, pa
 }
 
 func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts) (map[string]any, error) {
-	defer n.assistantLife.lock(id)()
+	defer n.assistantExec().Life().Take(id)()
 
 	n.mu.Lock()
-	p := n.procs[id]
-	_, recovering := n.recoveries[id]
+	p := n.processes.Session(id)
+	_, recovering := n.recoveryReg().Get(id)
 	n.mu.Unlock()
 	if recovering {
 		return nil, rewindError(rewindBusy, "Wait for the session to become idle before rewinding.")
@@ -102,6 +102,7 @@ func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts
 			SupervisionInstructions: st.SupervisionInstructions,
 			SupervisionRole:         st.SupervisionRole,
 			StyleInstructions:       st.StyleInstructions,
+			SystemPrompt:            st.SystemPrompt,
 			Origin:                  st.Origin,
 			OriginKnown:             st.OriginKnown,
 			FollowsSetting:          st.FollowsSetting,
@@ -227,6 +228,7 @@ func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts
 	n.mu.Unlock()
 	p.mu.Lock()
 	p.partial.Reset()
+	p.supervisionDecisions.Reset()
 	p.turnError, p.turnErrorKind, p.turnInterrupted = "", "", false
 	p.mu.Unlock()
 

@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 @testable import Persona
 import PersonaWire
@@ -8,7 +9,7 @@ import PersonaWire
 /// with `FakeHub`). "Nobody is working on this" (#3618) is the to-do's `orphaned`.
 @MainActor struct DecisionRowTests {
     private let asked = "2026-11-10T09:00:00.123456789Z"
-    private let accept = "/api/v1/todos/todo_release/accept"
+    private let accept = "/api/v1/tasks/todo_release/accept"
 
     private func todo(_ ask: String, extra: String = "") throws -> TodoItem {
         try JSON.decoder.decode(TodoItem.self, from: Data((#"{"id":"todo_release","title":"发布 2.4","ask":"# + ask + extra + "}").utf8))
@@ -25,8 +26,15 @@ import PersonaWire
         """#
     }
 
+    private func capableHub() -> FakeHub {
+        let hub = FakeHub()
+        hub.taskRouteFeatures = [TaskRouteCapabilities.writeRoutesFeature]
+        return hub
+    }
+
     private func answers(_ hub: FakeHub, failures: BriefCardTests.Failures? = nil, taken: BriefCardTests.Counter? = nil) -> DecisionAnswers {
-        DecisionAnswers(api: { _ in hub.client }, failed: { failures?.messages.append($0) }, taken: { taken?.n += 1 })
+        hub.taskRouteFeatures.insert(TaskRouteCapabilities.writeRoutesFeature)
+        return DecisionAnswers(api: { _ in hub.client }, failed: { failures?.messages.append($0) }, taken: { taken?.n += 1 })
     }
 
     private func body(_ hub: FakeHub, at index: Int = 0) throws -> [String: String] {
@@ -36,6 +44,33 @@ import PersonaWire
     }
 
     // MARK: What the hub sends
+
+    @Test func findingScopeIsNotClampedBeforeExpansion() throws {
+        let ids = (0..<30).map { String(format: "finding%041d", $0) }
+        let label = String(repeating: "Long label ", count: 15)
+        let notice = "Scope: " + ids.joined(separator: ", ")
+        let json = #"""
+        {"outcome":"decide","asked_at":"\#(asked)","question":"Choose\n\n\#(notice)",
+         "options":[{"label":"\#(label)","leads_to":"\#(notice)\nStop","finding_drop_notice":"\#(notice)",
+         "drops_findings":\#(String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)),
+         "execution_permission":{"mode":"auto","source":"agent","allowed_modes":[]}},{"label":"Keep"}]}
+        """#
+        let ask = try #require(try todo(json).openAsk)
+        let option = try #require(ask.decisionOptions.first)
+        #expect(option.label == label)
+        #expect(option.dropsFindings == ids)
+        #expect(option.executionPermission != nil)
+        #expect(option.effect == "Stop")
+        #expect(ask.structuredQuestion == "Choose")
+
+        func height(_ count: Int) -> CGFloat {
+            var options = ask.decisionOptions
+            options[0].dropsFindings = Array(ids.prefix(count))
+            let row = DecisionRowTextBody(ask: ask, options: options).dynamicTypeSize(.xxxLarge)
+            return UIHostingController(rootView: row).sizeThatFits(in: CGSize(width: 240, height: CGFloat.greatestFiniteMagnitude)).height
+        }
+        #expect(height(30) > height(29))
+    }
 
     @Test func decodesTheDecisionsOwnFields() throws {
         let ask = try #require(try todo(decision()).openAsk)
@@ -114,7 +149,7 @@ import PersonaWire
     // MARK: Answering
 
     @Test func anOptionGoesThroughTheAcceptRouteWithItsRound() async throws {
-        let hub = FakeHub(), taken = BriefCardTests.Counter()
+        let hub = capableHub(), taken = BriefCardTests.Counter()
         hub.on("POST", accept, json: #"{"ok":true}"#)
         let item = try todo(decision()), ask = try #require(item.openAsk), model = answers(hub, taken: taken)
         await model.choose(1, of: ask, todo: item.id, group: "")
@@ -127,7 +162,7 @@ import PersonaWire
     }
 
     @Test func theRecommendedOptionIsThePlainOK() async throws {
-        let hub = FakeHub()
+        let hub = capableHub()
         hub.on("POST", accept, json: #"{"ok":true}"#)
         let item = try todo(decision()), ask = try #require(item.openAsk), model = answers(hub)
         await model.choose(0, of: ask, todo: item.id, group: "")
@@ -139,7 +174,7 @@ import PersonaWire
     /// A step that cannot be undone, or that other people will see, takes two taps: the first arms the option.
     @Test(arguments: ["irreversible", "visible_to_others"])
     func anIrreversibleOptionTakesTwoTaps(why: String) async throws {
-        let hub = FakeHub()
+        let hub = capableHub()
         hub.on("POST", accept, json: #"{"ok":true}"#)
         let item = try todo(decision(why: why, fallback: #""default":"never""#)), ask = try #require(item.openAsk), model = answers(hub)
         #expect(ask.needsConfirmation && ask.defaultLine() == "不会默认执行，等你回复")
@@ -161,7 +196,7 @@ import PersonaWire
     /// take the row away). Only an option ends the row here.
     @Test(arguments: TodoAsk.Response.allCases)
     func aFixedAnswerIsSentAtOnce(response: TodoAsk.Response) async throws {
-        let hub = FakeHub(), taken = BriefCardTests.Counter()
+        let hub = capableHub(), taken = BriefCardTests.Counter()
         hub.on("POST", accept, json: #"{"ok":true}"#)
         let item = try todo(decision(why: "irreversible")), ask = try #require(item.openAsk), model = answers(hub, taken: taken)
         await model.respond(response, to: ask, todo: item.id, group: "")
@@ -185,7 +220,7 @@ import PersonaWire
     /// The hub says a fixed answer was given (`response`, the round still open): the row says so on every surface and
     /// on another phone, and its options still answer it.
     @Test func aRoundTheHubKeptOpenAfterAResponseIsStillAnswerable() async throws {
-        let hub = FakeHub()
+        let hub = capableHub()
         hub.on("POST", accept, json: #"{"ok":true}"#)
         let item = try todo(decision(), extra: ""), model = answers(hub)
         var ask = try #require(item.openAsk)
@@ -198,7 +233,7 @@ import PersonaWire
 
     /// A failed fixed answer after one that went still says the first one went, and sends again on the next tap.
     @Test func aFailedResponseKeepsWhatWasSentBefore() async throws {
-        let hub = FakeHub(), failures = BriefCardTests.Failures()
+        let hub = capableHub(), failures = BriefCardTests.Failures()
         var fail = false
         hub.on("POST", accept) { _ in
             if fail { throw APIError(status: 503, message: "助手没有连上") }
@@ -218,7 +253,7 @@ import PersonaWire
     /// request may be out from before) holds the whole row, as `BriefAcceptRow` does: no option, Other… or ⋯ can be
     /// tapped meanwhile. Done, the row goes.
     @Test func completeDirectlyHoldsTheWholeRow() async throws {
-        let hub = FakeHub()
+        let hub = capableHub()
         let item = try todo(decision()), ask = try #require(item.openAsk), model = answers(hub)
         let gate = Gate()
         let actions = BriefActions(api: { _ in hub.client }, failed: { _ in }, taken: {}, complete: { _, _ in await gate.wait() })
@@ -239,7 +274,7 @@ import PersonaWire
     /// it takes the last button's place.
     @Test func theArmedOptionKeepsItsButton() async throws {
         let item = try todo(decision(why: "irreversible")), ask = try #require(item.openAsk)
-        let model = answers(FakeHub())
+        let model = answers(capableHub())
         let row = DecisionRow(todo: item, ask: ask, group: "", answers: model)
         #expect(row.buttonIndices(shown: 3) == [0, 1, 2] && row.buttonIndices(shown: 1) == [0])
         await model.choose(2, of: ask, todo: item.id, group: "")
@@ -272,7 +307,7 @@ import PersonaWire
 
     /// 409: the round was over (asked again since, or answered on another device). The row says so and reads the to-dos again.
     @Test func aRoundThatIsOverSaysAlreadyHandled() async throws {
-        let hub = FakeHub(), taken = BriefCardTests.Counter(), failures = BriefCardTests.Failures()
+        let hub = capableHub(), taken = BriefCardTests.Counter(), failures = BriefCardTests.Failures()
         hub.on("POST", accept) { _ in throw APIError(status: 409, message: "already handled") }
         let item = try todo(decision()), ask = try #require(item.openAsk), model = answers(hub, failures: failures, taken: taken)
         await model.choose(0, of: ask, todo: item.id, group: "")
@@ -282,7 +317,7 @@ import PersonaWire
     /// 502 (the choice did not reach the task's agent), 503 or no network: nothing was taken, the reason is said, and
     /// the buttons work again; an armed option stays armed, so one more tap sends it.
     @Test func aFailedAnswerSaysWhyAndCanBeSentAgain() async throws {
-        let hub = FakeHub(), taken = BriefCardTests.Counter(), failures = BriefCardTests.Failures()
+        let hub = capableHub(), taken = BriefCardTests.Counter(), failures = BriefCardTests.Failures()
         var fail = true
         hub.on("POST", accept) { _ in
             if fail { throw APIError(status: 502, message: "没送到任务的 Agent") }
@@ -310,7 +345,7 @@ import PersonaWire
 
     /// The same round on two surfaces is one answer; a new round of the same to-do starts clean.
     @Test func aNewRoundStartsClean() async throws {
-        let hub = FakeHub()
+        let hub = capableHub()
         hub.on("POST", accept, json: #"{"ok":true}"#)
         let item = try todo(decision()), ask = try #require(item.openAsk), model = answers(hub)
         await model.choose(0, of: ask, todo: item.id, group: "")
@@ -324,7 +359,7 @@ import PersonaWire
 
     /// The plain accept sends the body it always did: an older hub sees no key it does not know.
     @Test func thePlainAcceptSendsOnlyItsRound() async throws {
-        let hub = FakeHub()
+        let hub = capableHub()
         hub.on("POST", accept, json: #"{"ok":true}"#)
         try await hub.client.acceptTodo("todo_release", askedAt: asked)
         #expect(try body(hub) == ["asked_at": asked])
@@ -379,5 +414,28 @@ import PersonaWire
             waiting?.resume()
             waiting = nil
         }
+    }
+
+    /// Ordinary decision cards project `ask.visualEvidence` through the shared `ToVerifyPresentation` pipeline
+    /// and omit the section when visual evidence is absent or empty (#38512).
+    @Test func ordinaryDecisionRowProjectsVisualEvidenceWhenPresentAndOmitsWhenAbsent() throws {
+        let askWithVisualJSON = #"""
+        {"outcome":"decide","verdict":"Approve updated screen?","recommend":"Approve","asked_at":"\#(asked)",
+         "question":"Approve updated screen?","why_owner":"priority",
+         "options":[{"label":"Approve"},{"label":"Revise"}],
+         "visual_evidence":{"screenshots":[{"label":"Updated screen","image_url":"/api/v1/todos/todo_release/images/decision-2026-11-10T09:00:00Z-0"}],
+         "metrics":[{"metric":"Latency","before":"300ms","after":"180ms","delta":"-40%","status":"improved"}]}}
+        """#
+        let withEvidence = try todo(askWithVisualJSON)
+        let askWithEvidence = try #require(withEvidence.openAsk)
+        #expect(askWithEvidence.visualEvidence?.hasAny == true)
+        let summary = try #require(ToVerifyPresentation.visualEvidence(todo: withEvidence, ask: askWithEvidence))
+        #expect(summary.readyImages.count == 1)
+        #expect(summary.metrics.count == 1)
+
+        let withoutEvidence = try todo(decision())
+        let askWithoutEvidence = try #require(withoutEvidence.openAsk)
+        #expect(askWithoutEvidence.visualEvidence == nil)
+        #expect(ToVerifyPresentation.visualEvidence(todo: withoutEvidence, ask: askWithoutEvidence) == nil)
     }
 }

@@ -26,6 +26,127 @@ webdev = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(webdev)
 
 
+class ProtocolFloorParsing(unittest.TestCase):
+    def test_reads_the_three_constants(self):
+        text = """package proto
+
+const (
+\tProtocol          = 1
+\tMinClientProtocol = 2
+\tMinAppBuild       = 0
+)
+"""
+        self.assertEqual(webdev.parse_protocol_floors(text),
+                         {"protocol": 1, "min_client_protocol": 2, "min_app_build": 0})
+
+    def test_accepts_go_integer_literal_forms(self):
+        text = "Protocol = 0x10\nMinClientProtocol = 0o10\nMinAppBuild = 0b1010\n"
+        self.assertEqual(webdev.parse_protocol_floors(text),
+                         {"protocol": 16, "min_client_protocol": 8, "min_app_build": 10})
+
+    def test_ignores_expressions_negatives_and_other_names(self):
+        text = """const (
+\tProtocol = proto.Major + 1
+\tMinClientProtocol = -3
+\tMinAppBuild = 9_000
+\tOther = 7
+\tProtocol = 42
+)
+"""
+        # Only the last plain literal for a recognized name wins; expressions
+        # and negatives are skipped without failing the whole read.
+        self.assertEqual(webdev.parse_protocol_floors(text),
+                         {"protocol": 42, "min_app_build": 9000})
+
+    def test_empty_or_garbage_yields_no_floors(self):
+        self.assertEqual(webdev.parse_protocol_floors(""), {})
+        self.assertEqual(webdev.parse_protocol_floors("not go at all\nProtocol = x\n"), {})
+
+    def test_rejects_expression_suffixes_and_accepts_trailing_comments(self):
+        # A leading literal must not be truncated from a larger expression.
+        self.assertEqual(webdev.parse_protocol_floors("MinClientProtocol = 2 + 1\n"), {})
+        self.assertEqual(webdev.parse_protocol_floors("Protocol = 1 << 1\n"), {})
+        self.assertEqual(webdev.parse_protocol_floors("Protocol = 2, extra\n"), {})
+        # A pure literal with an end-of-line comment still parses.
+        self.assertEqual(webdev.parse_protocol_floors("Protocol = 3 // comment\n"),
+                         {"protocol": 3})
+        self.assertEqual(webdev.parse_protocol_floors("Protocol = 3 /* block */\n"),
+                         {"protocol": 3})
+        # The three constants with trailing comments all resolve.
+        text = "Protocol = 1 // p\nMinClientProtocol = 2 /* c */\nMinAppBuild = 0\n"
+        self.assertEqual(webdev.parse_protocol_floors(text),
+                         {"protocol": 1, "min_client_protocol": 2, "min_app_build": 0})
+
+
+class ProtocolFloorResolve(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="persona-protocol-resolve-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "remote"
+        self.repo.mkdir()
+        env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.com",
+                   GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.com")
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=self.repo, env=env, check=True)
+        self.env = env
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.repo), *args], text=True,
+                                       env=self.env, stderr=subprocess.DEVNULL).strip()
+
+    def commit_protocol(self, content):
+        path = self.repo / "server/internal/proto/features_protocol.go"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "protocol")
+        return self.git("rev-parse", "HEAD")
+
+    def resolve(self):
+        repository = patch.object(webdev, "REPOSITORY", self.repo.as_uri())
+        repository.start()
+        self.addCleanup(repository.stop)
+        work = self.root / "resolve"
+        work.mkdir()
+        return webdev.resolve({"work": str(work)})
+
+    def test_resolve_attaches_valid_floors(self):
+        self.commit_protocol("""package proto
+const (
+\tProtocol = 3
+\tMinClientProtocol = 2
+\tMinAppBuild = 9
+)
+""")
+        selected = self.resolve()
+        self.assertEqual(selected["protocol"], 3)
+        self.assertEqual(selected["min_client_protocol"], 2)
+        self.assertEqual(selected["min_app_build"], 9)
+
+    def test_resolve_omits_floors_when_file_absent(self):
+        (self.repo / "readme").write_text("no protocol file")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "without protocol")
+        selected = self.resolve()
+        self.assertNotIn("protocol", selected)
+        self.assertNotIn("min_client_protocol", selected)
+        self.assertNotIn("min_app_build", selected)
+
+    def test_resolve_omits_unparseable_values(self):
+        self.commit_protocol("""package proto
+const (
+\tProtocol = someExpression
+\tMinClientProtocol = -1
+\tMinAppBuild = 9
+)
+""")
+        selected = self.resolve()
+        self.assertNotIn("protocol", selected)
+        self.assertNotIn("min_client_protocol", selected)
+        self.assertEqual(selected["min_app_build"], 9)
+
+
 class DevelopmentFixtures(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="persona-web-dev-")
@@ -643,23 +764,51 @@ pathlib.Path({str(resumed)!r}).touch()
             "task-workspaces/stores/repo.git/objects/pack/pack-fixture.pack",
             "runtime-packages/bridge/assets", "cache/thumb", "logs/old", "run/pid", "hub.log.1",
             "finished-terminal-tails/example.txt",
-            "node-attach.sock", "runtime.pipe", "runtime.pipe.tmp-fixture", "shell.lock", "resident.run", "backups/old.tar", "releases/dist",
+            "node-attach.sock", "runtime.pipe", "runtime.pipe.tmp-fixture", ".heavy-disk-pressure.json",
+            ".heavy-disk-pressure.json.tmp-fixture", "shell.lock", "resident.run", "backups/old.tar", "releases/dist",
             "update/development/repo-cache.git/objects/pack/fixture.pack", "update/development/repo-cache.lock",
             "future-feature/large-file", "unknown.json", "docker/unrelated/state",
             "controlled-upgrade/attempt.json", "managers/assistant/controlled-upgrade/attempt.json",
             "assistant-m-added-feature/unrelated", "tracks-m-abcdex/unrelated",
-            "extensions/cache/packages/cached", "extensions/run/worker/state", "data/.search/index",
+            "extensions/cache/packages/cached", "extensions/run/worker/state",
+            "extensions/machine-tools/openxhs/ffmpeg/bin/meta",
+            "plugins/machine-tools/openxhs/ffmpeg/bin/meta",
+            "managers/assistant/extensions/machine-tools/openxhs/ffmpeg/bin/meta",
+            "managers/assistant/plugins/machine-tools/openxhs/ffmpeg/bin/meta",
+            "data/.search/index",
             "managers/assistant/cache/remote-images/image", "managers/assistant/manager.log",
-            "managers/assistant/.manager-update.lock", "data/.lock",
+            "managers/assistant/.manager-update.lock", "data/.lock", "data/.heavy-disk.lock",
+            "managers/m-0a1b2c/node-attach.sock.run", "managers/m-0a1b2c/node.sock", "managers/m-0a1b2c/runtime.sock",
+            "managers/m-0a1b2c/run/perm-occurrences.json", "managers/m-0a1b2c/bin/node/personad",
+            "managers/m-0a1b2c/node-spool.jsonl", "managers/m-0a1b2c/node-spool.jsonl.sending",
+            "managers/m-0a1b2c/owner-lines.json", "managers/m-0a1b2c/report-outbox/report.json",
+            "managers/m-0a1b2c/start-requests/request.json", "managers/m-0a1b2c/finished-terminal-tails/tail.txt",
             "managers/assistant/update/development-manager/retry.json",
             "uploads/terminal/expired", "uploads/snapshots/earlier-backup", "net-expose.json",
-            "kiro-runtime/identities/native.json",
+            "kiro-runtime/identities/native.json", "cursor-usage.off",
         )
         for name in excluded:
             path = runtime / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("out of scope")
         (runtime / "uploads/image").write_text("stored upload")
+        # External host-tool symlinks inside extensions/machine-tools/ (and legacy/manager variants)
+        # must be pruned without failing archive symlink containment validation, while downloaded
+        # tools under extensions/tools/ (including names starting with "machine-") remain archived.
+        host_tool = self.root / "host-ffmpeg"
+        host_tool.write_text("#!/bin/sh\necho ffmpeg\n")
+        for rel_link in (
+            "extensions/machine-tools/openxhs/ffmpeg/bin/ffmpeg",
+            "plugins/machine-tools/openxhs/ffmpeg/bin/ffmpeg",
+            "managers/assistant/extensions/machine-tools/openxhs/ffmpeg/bin/ffmpeg",
+            "managers/assistant/plugins/machine-tools/openxhs/ffmpeg/bin/ffmpeg",
+        ):
+            link_path = runtime / rel_link
+            link_path.parent.mkdir(parents=True, exist_ok=True)
+            link_path.symlink_to(host_tool)
+        downloaded_machine_tool = runtime / "extensions/tools/demo/machine-vision-0123456789ab/pkg/bin/machine-vision"
+        downloaded_machine_tool.parent.mkdir(parents=True, exist_ok=True)
+        downloaded_machine_tool.write_text("downloaded tool")
         store = runtime / "uploads/snapshots"
         store.chmod(0o700)
         request["config"]["backup"]["directory"] = str(store)
@@ -682,19 +831,36 @@ pathlib.Path({str(resumed)!r}).touch()
         self.assertIn("task-workspaces/", manifest["backup_scope"]["runtime_exclusions"])
         self.assertIn("finished-terminal-tails/", manifest["backup_scope"]["runtime_exclusions"])
         self.assertIn(".search/", manifest["backup_scope"]["knowledge_exclusions"])
+        self.assertIn("outbound_compose.jsonl*", manifest["backup_scope"]["knowledge_exclusions"])
+        self.assertIn("outbound_doc_writes.jsonl*", manifest["backup_scope"]["knowledge_exclusions"])
+        self.assertIn(".heavy-disk.lock", manifest["backup_scope"]["knowledge_exclusions"])
         with tarfile.open(snapshot / "files.tar.gz") as archive:
             names = set(archive.getnames())
             self.assertEqual(archive.extractfile("root-0/uploads/image").read(), b"stored upload")
+            self.assertEqual(
+                archive.extractfile("root-0/extensions/tools/demo/machine-vision-0123456789ab/pkg/bin/machine-vision").read(),
+                b"downloaded tool",
+            )
         for name in excluded:
             self.assertNotIn("root-0/" + name, names)
+        for rel_link in (
+            "extensions/machine-tools/openxhs/ffmpeg/bin/ffmpeg",
+            "plugins/machine-tools/openxhs/ffmpeg/bin/ffmpeg",
+            "managers/assistant/extensions/machine-tools/openxhs/ffmpeg/bin/ffmpeg",
+            "managers/assistant/plugins/machine-tools/openxhs/ffmpeg/bin/ffmpeg",
+        ):
+            self.assertNotIn("root-0/" + rel_link, names)
         self.assertNotIn("root-0/uploads/snapshots", names)
 
     def test_backup_scope_browses_one_level_and_explains_effective_rules(self):
         request = self.history_fixture()
         runtime = Path(request["runtime"])
         files = ("extensions/installed/example.json", "extensions/cache/package",
+                 "extensions/machine-tools/openxhs/ffmpeg/bin/placeholder",
                  "task-workspaces/task/pack", "new-workspace/note", "docker/db-password",
                  "docker/unrelated/state", "data/.search/index", "uploads/terminal/paste",
+                 "data/outbound_compose.jsonl", "data/outbound_compose.jsonl.1",
+                 "data/outbound_doc_writes.jsonl", "data/outbound_doc_writes.jsonl.1",
                  "data/recordings/meeting/attachments/audio/segment", "tls/hub.key")
         for name in files:
             file = runtime / name
@@ -741,12 +907,23 @@ pathlib.Path({str(resumed)!r}).touch()
             self.assertIn("excluded", root["new-workspace"]["purpose"])
 
             _, extensions = browse("extensions")
-            self.assertEqual(set(extensions), {"cache", "installed"})
+            self.assertEqual(set(extensions), {"cache", "installed", "machine-tools"})
             self.assertFalse(extensions["cache"]["included"])
             self.assertEqual(extensions["cache"]["purpose_key"], "extension_cache")
+            self.assertFalse(extensions["machine-tools"]["included"])
+            self.assertEqual(extensions["machine-tools"]["purpose_key"], "extension_machine_tools")
             self.assertTrue(extensions["installed"]["included"])
             self.assertEqual(extensions["installed"]["purpose_key"], "extensions")
-            self.assertFalse(browse("data")[1][".search"]["included"])
+            data_entries = browse("data")[1]
+            self.assertFalse(data_entries[".search"]["included"])
+            self.assertFalse(data_entries["outbound_compose.jsonl"]["included"])
+            self.assertEqual(data_entries["outbound_compose.jsonl"]["purpose_key"], "outbound_compose_telemetry")
+            self.assertFalse(data_entries["outbound_compose.jsonl.1"]["included"])
+            self.assertEqual(data_entries["outbound_compose.jsonl.1"]["purpose_key"], "outbound_compose_telemetry")
+            self.assertFalse(data_entries["outbound_doc_writes.jsonl"]["included"])
+            self.assertEqual(data_entries["outbound_doc_writes.jsonl"]["purpose_key"], "outbound_doc_write_ledger")
+            self.assertFalse(data_entries["outbound_doc_writes.jsonl.1"]["included"])
+            self.assertEqual(data_entries["outbound_doc_writes.jsonl.1"]["purpose_key"], "outbound_doc_write_ledger")
             tree, meeting = browse("data/recordings/meeting/attachments")
             self.assertEqual(tree["parent"], "data/recordings/meeting")
             self.assertEqual(tree["breadcrumbs"][-1], {"name": "attachments", "path": tree["path"]})
@@ -1365,6 +1542,162 @@ else: raise SystemExit(3)
                     self.assertFalse((restored_kb / "recordings/sample-meeting/attachments/audio").exists())
                 finally:
                     self.root = previous_root
+
+    def test_snapshot_excludes_outbound_compose_telemetry_from_knowledge_bases(self):
+        for layout in ("default", "external-kb", "extra-manager"):
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory(dir=self.root) as directory:
+                previous_root = self.root
+                self.root = Path(directory)
+                try:
+                    request = self.history_fixture()
+                    runtime = Path(request["runtime"])
+                    if layout == "default":
+                        kb = runtime / "data"
+                        root_prefix = "root-0/data"
+                    elif layout == "external-kb":
+                        kb = self.root / "external-kb"
+                        kb.mkdir()
+                        manager_dir = runtime / "managers/assistant"
+                        manager_dir.mkdir(parents=True)
+                        (manager_dir / "manager.json").write_text(json.dumps({"kb_dir": str(kb)}))
+                        root_prefix = None
+                    else:
+                        extra_mgr = runtime / "managers/m-extra"
+                        extra_mgr.mkdir(parents=True)
+                        (extra_mgr / "manager.json").write_text(json.dumps({"database_url": "extra-db"}))
+                        kb = extra_mgr / "data"
+                        root_prefix = "root-0/managers/m-extra/data"
+
+                    kb.mkdir(parents=True, exist_ok=True)
+                    for name in ("outbound_compose.jsonl", "outbound_compose.jsonl.1", "outbound_doc_writes.jsonl", "outbound_doc_writes.jsonl.1"):
+                        (kb / name).write_text('{"mode":"shadow","outcome":"composed"}\n')
+                    nested = kb / "notes/outbound_compose.jsonl"
+                    nested.parent.mkdir(parents=True, exist_ok=True)
+                    nested.write_bytes(b"user note with matching basename")
+                    nested_doc = kb / "notes/outbound_doc_writes.jsonl"
+                    nested_doc.write_bytes(b"user doc ledger note kept")
+
+                    receipt = webdev.snapshot(request)
+                    snapshot = runtime / "update/development-backups" / receipt["id"]
+                    manifest = webdev.verify(snapshot)
+                    self.assertIn("outbound_compose.jsonl*", manifest["backup_scope"]["knowledge_exclusions"])
+                    self.assertIn("outbound_doc_writes.jsonl*", manifest["backup_scope"]["knowledge_exclusions"])
+                    with tarfile.open(snapshot / "files.tar.gz") as archive:
+                        names = set(archive.getnames())
+                    if root_prefix is None:
+                        root_prefix = f"root-{manifest['roots'].index(str(kb.resolve()))}"
+                    self.assertNotIn(f"{root_prefix}/outbound_compose.jsonl", names)
+                    self.assertNotIn(f"{root_prefix}/outbound_compose.jsonl.1", names)
+                    self.assertNotIn(f"{root_prefix}/outbound_doc_writes.jsonl", names)
+                    self.assertNotIn(f"{root_prefix}/outbound_doc_writes.jsonl.1", names)
+                    self.assertIn(f"{root_prefix}/notes/outbound_compose.jsonl", names)
+                    self.assertIn(f"{root_prefix}/notes/outbound_doc_writes.jsonl", names)
+
+                    destination = self.root / "extracted"
+                    webdev.extract_history(snapshot, destination)
+                    restored_kb = destination / root_prefix
+                    self.assertFalse((restored_kb / "outbound_compose.jsonl").exists())
+                    self.assertFalse((restored_kb / "outbound_compose.jsonl.1").exists())
+                    self.assertFalse((restored_kb / "outbound_doc_writes.jsonl").exists())
+                    self.assertFalse((restored_kb / "outbound_doc_writes.jsonl.1").exists())
+                    self.assertEqual((restored_kb / "notes/outbound_compose.jsonl").read_bytes(), b"user note with matching basename")
+                    self.assertEqual((restored_kb / "notes/outbound_doc_writes.jsonl").read_bytes(), b"user doc ledger note kept")
+                finally:
+                    self.root = previous_root
+
+    def test_libpq_candidates_discovers_library_beside_symlinked_pg_dump(self):
+        cases = (
+            ("darwin", "lib/libpq.5.dylib"),
+            ("darwin", "lib/postgresql/libpq.5.dylib"),
+            ("linux", "lib/libpq.so.5"),
+            ("linux", "lib/postgresql/libpq.so.5"),
+        )
+        for platform, rel_lib in cases:
+            with self.subTest(platform=platform, rel_lib=rel_lib), tempfile.TemporaryDirectory(dir=self.root) as directory:
+                base = Path(directory)
+                cellar = base / "cellar/postgresql@18/18.7"
+                tool_bin = cellar / "bin/pg_dump"
+                tool_bin.parent.mkdir(parents=True)
+                tool_bin.write_text("#!/bin/sh\n")
+                tool_bin.chmod(0o755)
+                lib_file = cellar / rel_lib
+                lib_file.parent.mkdir(parents=True)
+                lib_file.write_bytes(b"fake-libpq")
+
+                shim_bin = base / "local/bin"
+                shim_bin.mkdir(parents=True)
+                (shim_bin / "pg_dump").symlink_to(tool_bin)
+
+                with patch.object(webdev.ctypes.util, "find_library", return_value=None), \
+                     patch.object(webdev.sys, "platform", platform), \
+                     patch.dict(os.environ, {"PATH": str(shim_bin)}, clear=False):
+                    candidates = webdev.libpq_candidates()
+                want = str(lib_file.resolve())
+                self.assertIn(want, candidates)
+                self.assertEqual(candidates[0], want)
+                if platform == "linux":
+                    self.assertIn("libpq.so.5", candidates)
+
+    def test_libpq_candidates_prefers_resolved_prefix_and_ignores_relative_path(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            base = Path(directory)
+            cellar = base / "cellar/postgresql@18/18.7"
+            tool_bin = cellar / "bin/pg_dump"
+            tool_bin.parent.mkdir(parents=True)
+            tool_bin.write_text("#!/bin/sh\n")
+            tool_bin.chmod(0o755)
+            cellar_lib = cellar / "lib/postgresql/libpq.5.dylib"
+            cellar_lib.parent.mkdir(parents=True)
+            cellar_lib.write_bytes(b"cellar-libpq")
+
+            shim_prefix = base / "local"
+            shim_bin = shim_prefix / "bin"
+            shim_bin.mkdir(parents=True)
+            (shim_bin / "pg_dump").symlink_to(tool_bin)
+            unrelated_lib = shim_prefix / "lib/libpq.5.dylib"
+            unrelated_lib.parent.mkdir(parents=True)
+            unrelated_lib.write_bytes(b"unrelated-libpq")
+
+            with patch.object(webdev.ctypes.util, "find_library", return_value=None), \
+                 patch.object(webdev.sys, "platform", "darwin"), \
+                 patch.dict(os.environ, {"PATH": str(shim_bin)}, clear=False):
+                candidates = webdev.libpq_candidates()
+            self.assertEqual(candidates[0], str(cellar_lib.resolve()))
+            self.assertTrue(all(Path(c).is_absolute() for c in candidates))
+
+    def test_load_libpq_falls_through_broken_candidate_and_fails_cleanly_when_absent(self):
+        fake = type("FakePQ", (), {"PQconninfoParse": object(), "PQconninfoFree": object(), "PQfreemem": object()})()
+        calls = []
+
+        def fake_cdll(path):
+            calls.append(path)
+            if path == "/broken/libpq.dylib":
+                raise OSError("wrong architecture")
+            return fake
+
+        with patch.object(webdev, "libpq_candidates", return_value=["/broken/libpq.dylib", "/good/libpq.5.dylib"]), \
+             patch.object(webdev.ctypes, "CDLL", side_effect=fake_cdll):
+            self.assertIs(webdev.load_libpq(), fake)
+        self.assertEqual(calls, ["/broken/libpq.dylib", "/good/libpq.5.dylib"])
+
+        with patch.object(webdev, "libpq_candidates", return_value=[]):
+            with self.assertRaises(webdev.BackupValidationError) as ctx:
+                webdev.load_libpq()
+        self.assertEqual(ctx.exception.reason, "missing")
+
+    def test_database_environment_parses_dsn_when_find_library_returns_none(self):
+        with patch.object(webdev.ctypes.util, "find_library", return_value=None):
+            try:
+                webdev.load_libpq()
+            except webdev.BackupValidationError:
+                self.skipTest("host has no loadable libpq beside PostgreSQL tools")
+            env = webdev.database_environment("postgresql://alice:s%40cret@127.0.0.1:5432/persona?sslmode=disable")
+        self.assertEqual(env.get("PGUSER"), "alice")
+        self.assertEqual(env.get("PGPASSWORD"), "s@cret")
+        self.assertEqual(env.get("PGHOST"), "127.0.0.1")
+        self.assertEqual(env.get("PGPORT"), "5432")
+        self.assertEqual(env.get("PGDATABASE"), "persona")
+        self.assertEqual(env.get("PGSSLMODE"), "disable")
 
 
 if __name__ == "__main__":

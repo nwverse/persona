@@ -17,15 +17,12 @@ import (
 // tightens. A conversation whose hook does not say so is left as before.
 func TestWriteBoundaryAppliesToAProtectedConversationWithoutItsState(t *testing.T) {
 	n, _ := runtimeNode(t)
-	n.mu.Lock()
-	n.larkCfg = proto.AssistantLark{WriteBoundary: proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce}}
-	n.larkCfgAt = time.Now()
-	n.mu.Unlock()
+	n.setPolicy(proto.AssistantLark{WriteBoundary: proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce}}, n.policy.Snapshot().FetchedAt())
+	n.setPolicy(n.policyConfig(), time.Now())
 	assistantDir := n.assistantDirOf(".persona/assistant")
 	cwd := t.TempDir()
 	hook := func(tool string, input map[string]any) json.RawMessage {
-		b, _ := json.Marshal(map[string]any{"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": input,
-			"session_id": "wb-unknown-state", "cwd": cwd})
+		b, _ := json.Marshal(hookInput{HookEventName: "PreToolUse", ToolName: tool, ToolInput: hookFixturePayload(input), SessionID: "wb-unknown-state", Cwd: cwd})
 		return b
 	}
 	// answer is the hook's answer: its permissionDecision, "continue" for {"continue":true}, "" for nothing.
@@ -59,10 +56,8 @@ func TestWriteBoundaryAppliesToAProtectedConversationWithoutItsState(t *testing.
 	}{
 		{name: "protected Edit outside", input: edit, protected: true, want: "deny"},
 		{name: "protected Write in the assistant directory", input: hook("Write", map[string]any{"file_path": filepath.Join(assistantDir, "notes.md"), "content": "x"}), protected: true, want: ""},
-		{name: "protected Bash write outside", input: bashWrite, protected: true, want: "deny"},
-		{name: "protected Bash read", input: hook("Bash", map[string]any{"command": "ls -la"}), protected: true, want: ""},
-		{name: "protected PowerShell write outside", input: hook("PowerShell", map[string]any{"command": "Set-Content -Path '" + outside + "' -Value x"}), protected: true, want: "deny"},
-		{name: "protected PowerShell read", input: hook("PowerShell", map[string]any{"command": "Get-Location"}), protected: true, want: "continue"},
+		{name: "protected Bash unconfined", input: bashWrite, protected: true, want: "deny"},
+		{name: "protected PowerShell unconfined", input: hook("PowerShell", map[string]any{"command": "Set-Content -Path '" + outside + "' -Value x"}), protected: true, want: "deny"},
 		{name: "unprotected Edit outside", input: edit, want: ""},
 		{name: "unprotected Bash write outside", input: bashWrite, want: ""},
 	} {

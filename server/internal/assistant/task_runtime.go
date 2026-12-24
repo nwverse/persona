@@ -18,7 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-var errRuntimeDeliveryAssociation = errors.New("delivery_pr association failed")
+var errRuntimeDeliveryAssociation = taskapp.ErrDeliveryAssociation
 
 const unobservedExternalWait = 2 * time.Hour
 
@@ -205,7 +205,7 @@ func (s *Service) reportedRuntimeDeliveryPR(ctx context.Context, t Todo, machine
 	if accepted := taskReplyAcceptedPR(pr, links); accepted.canonical != "" {
 		return accepted.canonical, nil
 	}
-	return "", fmt.Errorf("%w: delivery_pr needs a bound delivery link or proof from the Agent's checkout", errRuntimeDeliveryAssociation)
+	return "", fmt.Errorf("%w: delivery_pr needs a bound delivery link or proof from the Agent's checkout: %w", errRuntimeDeliveryAssociation, taskapp.ErrDeliveryUnbound)
 }
 
 func (st *todoStage) advanceRuntimeStage() {
@@ -290,12 +290,14 @@ func (st *todoStage) refreshRuntimeFromProviders(at time.Time, in runtimeInputs,
 	return changed
 }
 
-func (s *Service) taskRuntimeWorking(ctx context.Context, t Todo, at time.Time) {
+func (s *Service) taskRuntimeWorking(ctx context.Context, t Todo, at time.Time, recoveryEnd ...time.Time) {
 	if !t.hasTaskRuntime() && t.runtimeBlock == nil {
 		return
 	}
 	if _, err := s.updateTaskRuntime(ctx, t.ID, func(_ Todo, st *todoStage) (bool, error) {
-		if at.Before(st.RuntimeAt) || !st.Phase.Valid() && st.BlockedReport == nil {
+		// A wait declared at or after the recovered end can arrive before this write.
+		if at.Before(st.RuntimeAt) || len(recoveryEnd) > 0 && !st.RuntimeAt.Before(recoveryEnd[0]) ||
+			!st.Phase.Valid() && st.BlockedReport == nil {
 			return false, nil
 		}
 		st.BlockedReport = nil
@@ -385,12 +387,12 @@ func (s *Service) keepTodoStageWithClaimLocked(ctx context.Context, id string, s
 	next := maps.Clone(s.reports.stages)
 	next[id] = st
 	if store := s.store(); store != nil {
-		var err error
-		if claim == nil {
-			err = store.PutSetting(ctx, reportStagesKey, next)
-		} else {
-			err = putPRStatusClaim(ctx, store, *claim, next)
-		}
+		err := s.tasks.turns.judging.Write(ctx, func(ctx context.Context) error { // the gate of task supervision's writes (putStages)
+			if claim == nil {
+				return store.PutSetting(ctx, reportStagesKey, next)
+			}
+			return putPRStatusClaim(ctx, store, *claim, next)
+		})
 		if err != nil {
 			return fmt.Errorf("save task stage: %w", err)
 		}

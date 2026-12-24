@@ -1,8 +1,9 @@
 import { useMemo, useSyncExternalStore } from "react";
 import { useShownManager } from "../../../lib/manager-choice";
 import { currentRoster, managerOf, onRoster } from "../../../lib/managers";
-import { useOverviewPrefs } from "../../../lib/overview-cards";
+import { useOverviewPrefs } from "../../../lib/overview-card-more";
 import { useSavedPromptRowSnapshot } from "../../../lib/saved-prompt-rows";
+import { useSidebarRowDisplay } from "../../../lib/sidebar-display";
 import { chosen, useSidebarPrefs } from "../../../lib/sidebar-pages";
 import {
   usePrivateUIPlacements,
@@ -13,6 +14,7 @@ import {
 } from "../../../lib/ui-placements-client";
 import type { UIPlacementScope } from "../../../lib/ui-placements-wire";
 import { hasRecommendedPrivateSavedPrompts, resolvePrivateSavedPromptsRegion } from "../interface-layout-model";
+import { useWorkbenchEntryAvailability } from "./module-gating";
 import { createWorkbenchProjection, selectFeedDomains, withNavigationPreferences } from "./projection";
 import type { WorkbenchNavigation } from "./useWorkbenchNavigation";
 
@@ -37,6 +39,8 @@ export function useWorkbenchLayout(
   const privateSnapshot = usePrivateUIPlacements();
   const privateReadOnlyReason = usePrivateUIPlacementsReadOnly();
   const sidebarPrefs = useSidebarPrefs();
+  const rowDisplay = useSidebarRowDisplay();
+  const localDirectionBadge = readOnlyReason && effectiveScope.startsWith("web:") ? rowDisplay.directionBadge : undefined;
   const overviewPrefs = useOverviewPrefs();
   const roster = useSyncExternalStore(onRoster, currentRoster);
   const shownManagerId = useShownManager();
@@ -68,12 +72,19 @@ export function useWorkbenchLayout(
   );
 
   const sidebarNavModified = useMemo(() => chosen(sidebarPrefs), [sidebarPrefs]);
+  const { isAvailable: isEntryAvailable, availabilityKey } = useWorkbenchEntryAvailability(shownManagerId);
 
-  const projectScope = useMemo(() => createWorkbenchProjection(displaySnapshot), [displaySnapshot]);
+  const projectScope = useMemo(
+    () => {
+      void availabilityKey;
+      return createWorkbenchProjection(displaySnapshot, isEntryAvailable);
+    },
+    [availabilityKey, displaySnapshot, isEntryAvailable],
+  );
   const projected = projectScope(effectiveScope, formFactor);
   const projection = useMemo(
-    () => withNavigationPreferences(projected, overviewPrefs, sidebarNavModified),
-    [projected, overviewPrefs, sidebarNavModified],
+    () => withNavigationPreferences(projected, overviewPrefs, sidebarNavModified, localDirectionBadge),
+    [projected, overviewPrefs, sidebarNavModified, localDirectionBadge],
   );
   const { resolvedRegions, visibleRegions, regionsById, overviewModified } = projection;
   const activeResolved = projection.activeRegion(activeRegionId);
@@ -112,7 +123,7 @@ export function useWorkbenchLayout(
     formFactor, effectiveScope, explicitPatchScope, readOnlyReason, privateReadOnlyReason,
     publicWritable, privateWritable, sidebarNavModified, overviewModified,
     resolvedRegions, visibleRegions, regionsById, activeResolved, activeRegion, privateResolved, previewPinnedSavedPrompts,
-    totalHiddenCount, modifiedRegionCount, feedDomains, showPrivateSavedPromptsInFeed,
+    totalHiddenCount, modifiedRegionCount, feedDomains, showPrivateSavedPromptsInFeed, isEntryAvailable,
   };
 }
 

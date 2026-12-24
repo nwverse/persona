@@ -2,6 +2,7 @@ package reworkescalation
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/db"
@@ -21,6 +22,14 @@ type Deps interface {
 // Bridge adapts Deps to the policy Host and runs one rework round. It holds no state.
 type Bridge struct{ d Deps }
 
+type goalFeedbackKey struct{}
+
+// GoalFeedback is the current review for a replacement launched by the ladder.
+func GoalFeedback(ctx context.Context) string {
+	feedback, _ := ctx.Value(goalFeedbackKey{}).(string)
+	return feedback
+}
+
 // NewBridge builds the adapter.
 func NewBridge(d Deps) Bridge { return Bridge{d: d} }
 
@@ -37,18 +46,37 @@ func (b Bridge) ReworkDispatch(ctx context.Context, id string) (string, string, 
 	if err != nil || r == nil {
 		return "", "", "", "", 0, 0, nil, false
 	}
-	return r.Tier, r.Launcher, r.Model, r.Effort, r.Candidate, r.Of, b.levels(ctx, r), true
+	return r.Tier, r.Launcher, r.Model, r.Effort, b.position(ctx, r), r.Of, b.levels(ctx, r), true
 }
 
-func (b Bridge) ReworkContinuation(ctx context.Context, id, machine, launcher, model, effort, tier, prompt, action string, idx, round int) error {
+// position resolves a routing row's ordered candidate position. An explicit override records candidate=-1; when its
+// launcher/model still matches a tier candidate (spelling may differ), return that real position so the ladder can
+// climb from it. A model outside the tier stays -1: the planner treats it as the top and never turns it into next=0.
+func (b Bridge) position(ctx context.Context, r *db.ModelRoutingRow) int {
+	if r.Candidate >= 0 {
+		return r.Candidate
+	}
+	p, err := b.d.ReworkProfile(ctx)
+	if err != nil || p == nil {
+		return -1
+	}
+	return MatchCandidateIndex(TierList(p, r.Tier), r.Launcher, r.Model)
+}
+
+func (b Bridge) ReworkContinuation(ctx context.Context, id, machine, launcher, model, effort, tier, prompt, action string, idx, round int) (string, string, error) {
 	if idx >= 0 { // strict ordered position: never let the pace scorer pick another candidate
-		if p, err := b.d.ReworkProfile(ctx); err == nil && p != nil {
-			if l, m, e, ok := ResolveCandidate(p, tier, idx); ok {
-				launcher, model, effort = l, m, e
-			}
+		p, err := b.d.ReworkProfile(ctx)
+		if err != nil {
+			return "", "", err
+		}
+		var ok bool
+		launcher, model, effort, ok = ResolveCandidate(p, tier, idx)
+		if !ok {
+			return "", "", fmt.Errorf("tier %q no longer has rework candidate %d", tier, idx)
 		}
 	}
-	return b.d.ReworkHandoff(ctx, id, machine, launcher, model, effort, tier, prompt, action, idx, round)
+	err := b.d.ReworkHandoff(context.WithValue(ctx, goalFeedbackKey{}, prompt), id, machine, launcher, model, effort, tier, prompt, action, idx, round)
+	return model, effort, err
 }
 
 func (b Bridge) ReworkEmit(ctx context.Context, d map[string]any) { b.d.ReworkEmit(ctx, d) }
@@ -66,6 +94,6 @@ func (b Bridge) Run(ctx context.Context, cfg Config, todoID, machine, kind, text
 	if err != nil || r == nil {
 		return ActionStay, false, err
 	}
-	in := PlanInput(r.Tier, kind, false, verdicts, kinds, r.Effort, b.levels(ctx, r), r.Candidate, r.Of)
+	in := PlanInput(r.Tier, kind, false, verdicts, kinds, r.Effort, b.levels(ctx, r), b.position(ctx, r), r.Of)
 	return Execute(ctx, b, cfg, in, todoID, machine, text)
 }

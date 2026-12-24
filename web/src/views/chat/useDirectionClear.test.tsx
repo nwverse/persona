@@ -2,6 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { forgetSharedConversationStates } from "../../lib/conversation-switch";
 import { getAsk, answerAsk } from "../../lib/node-ask";
 import { toast } from "../../ui/atoms";
 import { useDirectionClear } from "./useDirectionClear";
@@ -34,6 +35,7 @@ async function render(enabled = true) {
 beforeEach(() => {
   vi.useFakeTimers();
   vi.clearAllMocks();
+  forgetSharedConversationStates();
   eligible = true;
   posts = [];
   reads = 0;
@@ -57,6 +59,18 @@ afterEach(() => {
   answerAsk();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+it("keeps the result and its callbacks referentially stable across same-state renders", async () => {
+  await render();
+  const first = controls;
+  expect(first.available).toBe(true);
+
+  await render();
+  expect(controls.available).toBe(true);
+  expect(controls.dismissError).toBe(first.dismissError);
+  expect(controls.clear).toBe(first.clear);
+  expect(controls).toBe(first);
 });
 
 it("does not read segments until the hub qualifies the conversation, and hides clear when the node is older", async () => {

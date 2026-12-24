@@ -10,16 +10,27 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/hubttft"
+	"github.com/nwverse/persona/server/internal/hub/publicshare"
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hubedge"
+	"github.com/nwverse/persona/server/internal/identity"
+	recoveryops "github.com/nwverse/persona/server/internal/operations/recovery"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/update"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -57,11 +68,10 @@ type Hub struct {
 	cfg        *Config
 	readOnlyMu sync.RWMutex // leaf lock guarding runtime toggles of cfg.Security.AllowReadOnlySessions
 	version    string
-	build      update.Build     // channel, build number, where updates come from (docs/operations/hub-update.md)
-	upd        *updater         // updating itself to the publisher's release (selfupdate.go)
-	shareSite  sharingSiteState // the sharing site set in the app (sharing_site.go)
-	recovery   recoveryService  // read-only whole-install Recovery inventory (recovery_routes.go)
-	changelog  hubChangelog     // deployment history and derived highlights (changelog.go)
+	build      update.Build             // channel, build number, where updates come from (docs/operations/hub-update.md)
+	upd        *updater                 // updating itself to the publisher's release (selfupdate.go)
+	recovery   httpauth.RecoveryService // read-only whole-install Recovery inventory (httpauth/recovery_handlers.go)
+	changelog  hubChangelog             // deployment history and derived highlights (changelog.go)
 	// quiesce and assistantProc pause the hub's own writers for a Web
 	// development snapshot (quiesce.go).
 	quiesce       writeQuiescer
@@ -140,8 +150,8 @@ type Hub struct {
 	// extensions (agent_changed.go); has its own lock, taken inside sessionsMu.
 	agentChanges agentChanges
 	// origins: what repository each listed directory holds, as its computer said when a catalog asked
-	// (sessions_catalog.go); has its own lock.
-	origins placeOrigins
+	// (sessions_catalog.go); the book and its lock live in sessioncache.
+	origins sessioncache.OriginBook
 
 	mu      sync.Mutex
 	clients map[*client]struct{}
@@ -162,7 +172,8 @@ type Hub struct {
 	// deltas: the live text of each session's message being generated, as last relayed (machine, session -> text): a
 	// client subscribing in the middle of it gets it after the backlog instead of waiting for the next token.
 	deltas              map[[2]string]string
-	ttft                hubTTFTTracker
+	ttft                hubttft.Tracker
+	sessionCache        sessioncache.Cache
 	phoneTools          map[string]db.PhoneToolRegistration
 	clientOS            map[string]string // credential -> latest client_hello.os.name ("iOS", "iPadOS", …); guarded by mu
 	calls               map[string]chan proto.ToolResult
@@ -208,29 +219,32 @@ type Hub struct {
 
 	deletedConversationContent map[[2]string]bool // Manager/conversation transport tombstones; guarded by mu.
 
-	secret          secretState           // secretkey.go
-	devtok          devTokens             // device token lookups (devicetokens.go)
-	readonlyMu      sync.Mutex            // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
-	viewLinks       viewLinkStore         // short-lived read-only view link tokens (view_links.go)
-	shareIngress    shareIngress          // anonymous admission limits; no sharing business state
-	review          reviewRuntimeState    // isolated external snapshot review rate limits & IP salt (review_shares.go)
-	artifacts       artifactsRuntimeState // published static pages runtime state (artifacts_*.go)
-	shareTurnProofs turnStartProofBook    // short-lived one-time start proofs for delegated sharing claims
-	public          publicState           // TLS identity, listener and advertised addresses (public.go)
-	sends           sendLog               // messages being / just sent, by client_msg_id (send.go)
-	fresh           freshStarts           // agents started for a todo without a prompt, until their first message (assistant_todos.go)
+	secret          secretState                         // secretkey.go
+	devtok          devTokens                           // device token lookups (devicetokens.go)
+	readonlyMu      sync.Mutex                          // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
+	viewLinks       viewLinkStore                       // short-lived read-only view link tokens (view_links.go)
+	shareIngress    shareIngress                        // anonymous admission limits; no sharing business state
+	sharingService  atomic.Pointer[publicshare.Sharing] // SHARE-1 stateful sharing/site takeover (lazy; see sharing_host.go)
+	review          reviewRuntimeState                  // isolated external snapshot review rate limits & IP salt (review_shares.go)
+	artifacts       artifactsRuntimeState               // published static pages runtime state (artifacts_*.go)
+	shareTurnProofs turnStartProofBook                  // short-lived one-time start proofs for delegated sharing claims
+	public          publicState                         // TLS identity, listener and advertised addresses (public.go)
+	sends           sendLog                             // messages being / just sent, by client_msg_id (send.go)
+	fresh           freshStarts                         // agents started for a todo without a prompt, until their first message (assistant_todos.go)
 	// ext is what the hub keeps of the extensions, connectors and bots, the manager's (extensions_link.go).
 	ext   extLink
 	admin adminState // the admin UI (admin.go, docs/operations/admin.md)
 
 	apiMux *http.ServeMux // the API's routes: the one a request goes to decides what an extension's token may do
 
-	mesh   meshState       // the other hubs of the mesh group (mesh.go)
-	tunnel linkTunnelState // raw-TLS Persona Link tunnels over the mesh (peer_tunnel.go)
-	fleet  fleet           // guards machines and byID (machines.go)
+	mesh        meshState        // the other hubs of the mesh group (mesh.go)
+	tunnel      linkTunnelState  // raw-TLS Persona Link tunnels over the mesh (peer_tunnel.go)
+	peerFed     *federation.Peer // converged peer dial/link/pair/tunnel/auth core (hub/federation)
+	peerFedOnce sync.Once        // guards one-time federation component construction
+	fleet       fleet            // guards machines and byID (machines.go)
 	// historyReads are the history rows an extension's or scoped token was given lately, which it may read though
 	// the live list does not have them (sessions_history.go).
-	historyReads historyReads
+	historyReads sessioncache.HistoryReads
 
 	todoLinks todoLinks // what the assistant reports of its todos' agents (assistant_todos.go)
 
@@ -342,7 +356,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 
 	h := &Hub{
 		deployCtx: ctx,
-		shutdown:  budget, cfg: cfg, version: b.Version, build: b, logger: slotLogger(slot),
+		shutdown:  budget, cfg: cfg, version: b.Version, build: b, logger: slot.Logger(),
 		byID: map[string]*Machine{}, clients: map[*client]struct{}{}, calls: map[string]chan proto.ToolResult{},
 		slot: slot,
 	}
@@ -353,6 +367,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	}
 	h.extLost.started = time.Now() // managers' extensions may call before their managers are back (extensions_proof.go)
 	h.teeErrors()                  // the log's error lines become reports while an extension takes them (error_reports.go)
+	defer telemetry.Start("persona-hub", b.Version, cfg.Telemetry, h.telemetryNames, h.logf).Stop()
 	h.builtinLooks = builtinPersonaFS()
 	h.live = newLiveActivities(h)
 	if err := cfg.checkPrivateNetworkOnly(); err != nil {
@@ -375,11 +390,10 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 		}
 	}
 	// Reserve a tiny control-plane bulkhead for auth token lookups so primary-pool traffic spikes never fail auth with 503.
-	const hubControlConns = 2
 	database, err := db.Open(
 		ctx, cfg.DatabaseURL, db.HubSet,
 		db.WithMigrationCompatibility(db.CurrentCompatibility(db.HubMigrationTrack())),
-		db.WithRolePool(db.PoolControl, hubControlConns),
+		db.WithHubPoolLimitsFromEnv(),
 		db.WithLogf(h.logf),
 	)
 	if err != nil {
@@ -395,6 +409,10 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 		}
 	}()
 	h.store = database
+	h.loadDRStartup(ctx) // fail-closed DR quarantine & instance ID before writers, phone queue, pushes, mesh, or assistant start
+	if err := h.loadMachineRevocations(ctx); err != nil {
+		return fmt.Errorf("load machine revocations: %w", err)
+	}
 	if err := h.validateDevicesOwner(ctx); err != nil {
 		return err
 	}
@@ -434,6 +452,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.push.web = newWebPusher(h.store, h.logf) // browsers' subscriptions and the VAPID key, in the hub's settings (#7459)
 	h.push.web.quiesce = &h.quiesce
 	h.push.web.revoked = h.isDeviceRevoked
+	h.push.web.drQuarantined = h.drQuarantined
 	h.push.traffic = h.recordTraffic
 	h.push.desktopOnline = h.desktopOnline
 	h.push.desktopOpen = h.desktopOpen
@@ -444,14 +463,15 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.push.privateOnly = cfg.Security.PrivateNetworkOnly          // own APNs key only, sealed (push.go relayed, push_send.go)
 	h.push.devicesChanged = func() { go h.fleetClientsChanged() } // a phone that takes MCP forms by push (fleet_link.go)
 	h.push.onZeroAccepted = h.pushZeroAccepted                    // zero-acceptance alert push report to originating manager
+	h.push.drQuarantined = h.drQuarantined
 	go h.projectReviewOwnerLoop(ctx)
 	go h.push.maintenanceLoop(ctx)
 	h.loadArtifactPause(ctx)
 	go h.artifactsMaintenanceLoop(ctx)
 	// The machines are the manager's to connect (devices_link.go); until it reports them they show as before a
 	// restart (what it handed over), before the assistant's process starts and takes that hand-over.
-	h.loadMachineTrust(ctx) // before the manager connects them and the assistant asks (machine_trust.go)
-	h.loadSharingSite(ctx)  // in the manager's first hand-over (sharing_site.go)
+	h.loadMachineTrust(ctx)          // before the manager connects them and the assistant asks (machine_trust.go)
+	h.sharing().LoadSharingSite(ctx) // in the manager's first hand-over (sharing_site.go)
 	h.startDevices(ctx)
 	go h.machineTrustLoop(ctx)
 	h.initMesh(ctx) // before the manager connects: a member leaves its computers to the center (mesh_group.go)
@@ -463,6 +483,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	startResidentHandoverWatch(ctx, h.version, h.build.Number, h.logf)
 	h.sayMovedSections()
 	h.sayRetiredKeys()
+	h.slot.ExpectManager(h.cfg.Assistant.StartsBuiltin()) // before serveHTTP listens: clients' first requests wait for it
 	// The assistant, its own process on the bus (assistant_process.go); it carries the machines, so the hub's stop
 	// waits for it as it waited for the node connections.
 	h.nodeWorkers.Add(1)
@@ -477,7 +498,11 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	if controlled == nil && h.slot == nil {
 		h.upd.start(ctx)
 	}
-	go h.adminStartup(ctx) // the admin UI's first-run setup code, while it has no password (admin_setupcode.go)
+	go func() { // the admin UI's first-run setup code, while it has no password (httpauth/admin_setupcode.go)
+		if store, ok := h.adminDB(); ok {
+			h.adminCore().Startup(ctx, store)
+		}
+	}()
 	if err := h.startPublic(ctx); err != nil {
 		return err
 	}
@@ -513,6 +538,14 @@ func (h *Hub) closeDatabaseAfterWorkers(cancel context.CancelFunc, closeDatabase
 }
 
 func (h *Hub) logf(format string, args ...any) { h.logger.Printf(format, args...) }
+
+// recoveryForRequest returns the test inventory when installed, otherwise the read-only service for this hub's data.
+func (h *Hub) recoveryForRequest() httpauth.RecoveryService {
+	if h.recovery != nil {
+		return h.recovery
+	}
+	return recoveryops.NewService(h.cfg.dir)
+}
 
 func (h *Hub) broadcastMachines() {
 	if h.pruneSessionListMachines() {
@@ -665,6 +698,7 @@ func dropReplacedPhoneToolsLocked(registrations map[string]db.PhoneToolRegistrat
 // first for every conversation and agent (app.call phone, fleet_link.go).
 func (h *Hub) phoneToolList() []proto.Tool {
 	hints := h.phoneDeviceHints()
+	healthOff := h.healthModuleDisabled()
 	h.mu.Lock()
 	ids := make([]string, 0, len(h.phoneTools))
 	for id := range h.phoneTools {
@@ -677,7 +711,7 @@ func (h *Hub) phoneToolList() []proto.Tool {
 		reg := h.phoneTools[id]
 		isIPad := h.isRegIPadLocked(reg, hints)
 		for _, tool := range reg.Tools {
-			if isIPad && isPhoneHealthTool(tool.Name) {
+			if (isIPad || healthOff) && isPhoneHealthTool(tool.Name) {
 				continue
 			}
 			if i, ok := byName[tool.Name]; ok {
@@ -742,6 +776,9 @@ func phoneToolAutonomousEligible(name string, args json.RawMessage) bool {
 }
 
 func (h *Hub) callPhoneWithWaitAutonomous(ctx context.Context, name string, args json.RawMessage, report func(proto.MCPWaitKind), autonomous bool) proto.ToolResult {
+	if isPhoneHealthTool(name) && h.healthModuleDisabled() {
+		return proto.TextResult("Health plugin is disabled; enable Health in Settings › Integrations to use phone health tools.", true)
+	}
 	if result, handled := h.phoneWriteTool(ctx, name, args); handled {
 		return result
 	}
@@ -846,7 +883,7 @@ func (h *Hub) callPhoneWithWaitAutonomous(ctx context.Context, name string, args
 	}
 	select {
 	case r := <-ch:
-		r = annotateHealthSnapshot(name, r)
+		r = compat.AnnotateHealthSnapshot(name, r)
 		if !r.IsError && (name == "phone_calendar_create_event" || name == "phone_reminders_create") {
 			// A completed quick-result write came from this selected connection. Queued receipts returned above have
 			// no executing device, and older clients leave whichever identity fields they do not supply absent.
@@ -1069,4 +1106,91 @@ func (h *Hub) toolResult(id string, r proto.ToolResult) {
 		default:
 		}
 	}
+}
+
+// residentHandover is one look at the managed resident: still the previous
+// executable, and whether this call sent the idle-restart signal.
+type residentHandover struct {
+	behind   bool
+	signaled bool
+	next     time.Time
+}
+
+// SyncLocalNode requests an idle handover from the managed resident node of
+// this state root, after the Hub has started serving the verified build.
+func SyncLocalNode(ctx context.Context, version string, build int64) error {
+	return syncLocalNode(ctx, identity.HomeDir(), systemServices(), &update.Manifest{Version: version, Build: build})
+}
+
+// residentHandoverWatchAllowed is false for a test binary. runHub is called
+// from tests, and the watcher would otherwise signal the operator's resident node.
+func residentHandoverWatchAllowed() bool {
+	base := filepath.Base(os.Args[0])
+	return !strings.HasSuffix(base, ".test") && !strings.HasSuffix(base, ".test.exe")
+}
+
+// startResidentHandoverWatch repeats an idle restart while the managed resident
+// is still the previous executable. sync-local-node itself stays one signal.
+func startResidentHandoverWatch(ctx context.Context, version string, build int64, logf func(string, ...any)) {
+	if version == "" || build <= 0 || !residentHandoverWatchAllowed() {
+		return
+	}
+	startResidentHandoverWatchLoop(ctx, version, build, logf)
+}
+
+func residentProgram(binDir, path string) (string, string) {
+	if path == "" || resolvedPath(filepath.Dir(path)) != binDir {
+		return "", ""
+	}
+	switch name := filepath.Base(path); name {
+	case "personad", "persona-node":
+		// Only the fixed compatibility alias may be a symlink.
+		target := filepath.Join(binDir, name)
+		if info, err := os.Lstat(target); err == nil && info.Mode().IsRegular() {
+			program := update.ProgramOf(target)
+			if program == name || program == "personad" && update.IsDeviceFile(target) {
+				return target, program
+			}
+		}
+	case compat.DaemonBinary:
+		target := resolvedPath(path)
+		if target == filepath.Join(binDir, "personad") || target == filepath.Join(binDir, compat.DaemonBinary) {
+			if info, err := os.Lstat(target); err == nil && info.Mode().IsRegular() && update.ProgramOf(target) == "personad" {
+				return target, "personad"
+			}
+		}
+	}
+	return "", ""
+}
+
+// Only a package whose own checks match the confirmed build can replace a
+// local split node. The install never changes a service's program or wrapper.
+func prepareResidentTarget(ctx context.Context, path, program string, want *update.Manifest) error {
+	if err := verifyResident(ctx, path, program, want); err != nil {
+		if !update.IsDeviceFile(path) {
+			return err
+		}
+		dir := identity.NodeBinaryDir()
+		name := update.PackageName(program, runtime.GOOS+"-"+runtime.GOARCH)
+		pkg := update.PackagePath(dir, name)
+		if pkg == "" {
+			return err
+		}
+		version, readErr := os.ReadFile(pkg + ".version")
+		if readErr != nil || strings.TrimSpace(string(version)) != want.Version {
+			return err
+		}
+		if err := verifyResident(ctx, pkg, program, want); err != nil {
+			return err
+		}
+		return update.InstallPrepared(path, pkg)
+	}
+	return nil
+}
+
+func verifyResident(ctx context.Context, path, program string, want *update.Manifest) error {
+	if update.ProgramOf(path) != program {
+		return errors.New("replacement does not match the resident node's program")
+	}
+	return update.CheckBinary(ctx, path, want)
 }

@@ -12,9 +12,11 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 import { setSidebarCollapsed } from "../lib/layout";
-import { addPageGroup, resetSidebarPrefs, setPageGroup } from "../lib/sidebar-pages";
+import { resetSidebarPrefs, setPageGroup } from "../lib/sidebar-pages";
+import { addPageGroup } from "../lib/sidebar-page-more";
 import { reset } from "../lib/store";
-import { Sidebar } from "./Sidebar";
+import { optInModules } from "../test/opt-in-modules";
+import { Sidebar } from "./shell/navigation/Sidebar";
 // the health module, when this run has it (the core-only lane, #13932, runs with no module)
 const HEALTH = MODULES.some((m) => m.id === "health");
 
@@ -35,6 +37,7 @@ const groupHeading = (title: string) => [...host.querySelectorAll<HTMLElement>("
 const linksUnder = (title: string) => [...(groupHeading(title)?.parentElement?.querySelectorAll("a") ?? [])].map((a) => a.textContent?.trim() ?? "");
 
 beforeEach(() => {
+  optInModules("health");
   localStorage.clear();
   setSidebarCollapsed(false);
   vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response("{}", { headers: { "Content-Type": "application/json" } }))));

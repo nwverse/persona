@@ -50,10 +50,10 @@ func TestPRStatusPollsNodeAdapterDelivery(t *testing.T) {
 	node.online = true
 	node.connected = node.connected.Add(time.Second)
 	d.set("computer-a", node)
-	next := now.Add(2 * deployRecheck)
+	next, revision := now.Add(2*deployRecheck), s.trevision.listRevision()
 	s.sweepPRStatuses(ctx, next)
-	if got := prFacts(todoNow(s, task.ID), adapterTaskLink); got == nil || !got.CheckedAt.Equal(next) {
-		t.Fatalf("poll did not resume after reconnect: %+v", got)
+	if got := prFacts(todoNow(s, task.ID), adapterTaskLink); got == nil || !got.CheckedAt.Equal(next) || s.trevision.listRevision() != revision {
+		t.Fatalf("poll did not resume after reconnect, or finding the same facts changed the to-do list (#36284): %+v", got)
 	}
 }
 
@@ -267,26 +267,6 @@ func TestPRStatusIgnoresAReplacedPR(t *testing.T) {
 	}
 	if got := todoNow(s, task.ID); got.PRStatus != nil || got.Supervision.State != reviewParked || got.PRURL != newURL {
 		t.Fatalf("a stale response changed the replacement PR's task: %+v", got)
-	}
-}
-
-func TestParkWaitsOnPR(t *testing.T) {
-	url := "https://github.com/example/app/pull/12"
-	for reason, want := range map[string]bool{
-		"Waiting for the maintainers to merge " + url:                   true,
-		"Waiting for review of https://github.com/Example/App/pull/12":  true,
-		"PR #12 waits for the maintainer":                               true,
-		"The design team has to pick the icon set first":                false,
-		"Waiting for https://github.com/example/app/pull/120 to merge":  false,
-		"Waiting for https://github.com/example/other/pull/12 to merge": false,
-		"Release 2.1 has to ship first (#120)":                          false,
-	} {
-		if got := parkWaitsOnPR(&TaskReview{Verdict: reviewParked, WaitingOn: parkSomeoneElse, Reason: reason}, url); got != want {
-			t.Errorf("%q: %v, want %v", reason, got, want)
-		}
-	}
-	if parkWaitsOnPR(&TaskReview{Verdict: reviewParked, WaitingOn: parkDate, Reason: "PR #12"}, url) {
-		t.Error("a date park waits on the PR")
 	}
 }
 

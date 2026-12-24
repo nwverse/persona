@@ -48,6 +48,8 @@ import {
   isTerminalCoreTaskPhase,
   mergeCoreTaskPages,
   parseCoreTaskDetailResponse,
+  taskOptionEffect,
+  taskStructuredQuestion,
   parseCoreTasksListResponse,
   resolveTasksCapability,
   shouldContinueCoreTaskPaging,
@@ -179,6 +181,25 @@ function makeTodoRow(id, fields = {}) {
   };
 }
 
+// Mirror server/internal/assistantwire.TaskWritten: the bare /tasks/{id} PATCH ack omits
+// due_at/due_date/remind_at/priority/project. The wide fields only exist on /todos {todo}.
+function narrowTaskWritten(row) {
+  const out = {
+    id: row.id,
+    manager: row.manager || 'work',
+    title: row.title,
+    notes: row.notes || '',
+    created_at: row.created_at || '2026-12-04T10:00:00Z',
+    updated_at: row.updated_at
+  };
+  if (row.done_at) out.done_at = row.done_at;
+  if (row.reopened_at) out.reopened_at = row.reopened_at;
+  if (row.seen_at) out.seen_at = row.seen_at;
+  out.quiet = !!row.quiet;
+  if (row.external_run !== undefined) out.external_run = row.external_run;
+  return structuredClone(out);
+}
+
 function makeWorkspaceHarness(todos = [], opts = {}) {
   const state = {
     manager: opts.manager || 'work',
@@ -213,15 +234,17 @@ function makeWorkspaceHarness(todos = [], opts = {}) {
         state.todos.unshift(created);
         return { todo: structuredClone(created) };
       }
-      if (bare.startsWith('/api/v1/todos/') && method === 'PATCH') {
+      if ((bare.startsWith('/api/v1/todos/') || bare.startsWith('/api/v1/tasks/')) && method === 'PATCH') {
         const id = decodeURIComponent(bare.split('/')[4]);
         const idx = state.todos.findIndex((t) => t.id === id);
         const cur = idx >= 0 ? state.todos[idx] : makeTodoRow(id);
         const updated = { ...cur, ...body, updated_at: '2026-12-05T08:01:00Z' };
         if (idx >= 0) state.todos[idx] = updated;
         if (opts.minimalWriteReply) {
-          return { todo: { id: updated.id, manager: updated.manager, title: updated.title, updated_at: updated.updated_at } };
+          const minimal = { id: updated.id, manager: updated.manager, title: updated.title, updated_at: updated.updated_at };
+          return bare.startsWith('/api/v1/tasks/') ? { task: minimal } : { todo: minimal };
         }
+        if (bare.startsWith('/api/v1/tasks/')) return { task: narrowTaskWritten(updated) };
         return { todo: structuredClone(updated) };
       }
       if (bare === '/api/v1/assistant/directions/tree' && method === 'GET') {
@@ -720,7 +743,8 @@ test('CoreTasksView.ets and TodoWorkspacePage.ets satisfy design-system, 4-Morph
   // CoreTasksView.ets: scope-switch ETag/cache reset + owner.owns(gen, scope) guards across delete & catch/finally
   assert.match(coreTasksSrc, /private\s+lastScope:\s*string\s*=\s*''/);
   assert.match(coreTasksSrc, /if\s*\(currentScope\s*!==\s*this\.lastScope\)\s*\{[\s\S]*?this\.resetScopeState\(\);[\s\S]*?this\.loadList\(true\)/);
-  assert.match(coreTasksSrc, /resetScopeState\(\):\s*void\s*\{[\s\S]*?this\.etag\s*=\s*'';[\s\S]*?this\.selectedTaskId\s*=\s*'';[\s\S]*?this\.detail\s*=\s*undefined;/);
+  assert.match(coreTasksSrc, /resetScopeState\(\):\s*void\s*\{[\s\S]*?this\.etag\s*=\s*'';[\s\S]*?this\.selectTask\('', ''\);/);
+  assert.match(coreTasksSrc, /private selectTask\([\s\S]*?this\.selectedTaskId = taskId;[\s\S]*?this\.detail = undefined;/);
   assert.match(coreTasksSrc, /performDeleteTask\([\s\S]*?owner\.owns\(gen,\s*scope\)[\s\S]*?catch\s*\(err\)\s*\{[\s\S]*?owner\.owns\(gen,\s*scope\)[\s\S]*?finally\s*\{[\s\S]*?owner\.owns\(gen,\s*scope\)/);
   assert.match(coreTasksSrc, /createNewTask\([\s\S]*?catch\s*\(err\)\s*\{[\s\S]*?owner\.owns\(gen,\s*scope\)[\s\S]*?finally\s*\{[\s\S]*?owner\.owns\(gen,\s*scope\)/);
   assert.match(coreTasksSrc, /runTaskMutation\([\s\S]*?catch\s*\(err\)\s*\{[\s\S]*?owner\.owns\(gen,\s*scope\)[\s\S]*?finally\s*\{[\s\S]*?owner\.owns\(gen,\s*scope\)/);
@@ -816,4 +840,24 @@ test('TodoWorkspacePage.phoneListControls uses wrapping Flex without flexShrink 
   assert.doesNotMatch(listControls, /Row\(\{\s*space:\s*Tokens\.gap\s*\}\)/);
   assert.doesNotMatch(listControls, /\}\)\.layoutWeight\(1\)/);
   assert.match(listControls, /\.maxLines\(1\)\.textOverflow\(\{\s*overflow:\s*TextOverflow\.Ellipsis\s*\}\)/);
+});
+
+test('decision keeps all drop IDs alongside execution permission and removes only exact fallbacks', () => {
+  const ids = Array.from({ length: 30 }, (_, i) => 'finding-' + String(i).padStart(40, '0'));
+  const label = 'Very long label '.repeat(20).trim();
+  const notice = 'Scope: ' + ids.join(', ');
+  const option = { label, drops_findings: ids, execution_permission: { mode: 'auto' },
+    leads_to: notice + '\nStop', finding_drop_notice: notice };
+  const detail = parseCoreTaskDetailResponse({ task: { id: 't1', title: 'Review',
+    ask: { question: 'Choose\n\n' + notice, options: [option, { label: 'Keep' }] } } });
+  const ask = detail.task.ask;
+  assert.deepEqual(ask.options[0].drops_findings, ids);
+  assert.equal(ask.options[0].label, label);
+  assert.equal(ask.options[0].execution_permission.mode, 'auto');
+  assert.equal(taskOptionEffect(ask.options[0]), 'Stop');
+  assert.equal(taskStructuredQuestion(ask), 'Choose');
+  assert.equal(taskOptionEffect({ ...option, leads_to: 'Different' }), 'Different');
+  assert.equal(taskOptionEffect({ ...option, leads_to: notice }), '');
+  const next = { label: 'Other', drops_findings: ['other'], finding_drop_notice: 'Other scope' };
+  assert.equal(taskStructuredQuestion({ ...ask, question: ask.question + '\n\nOther scope', options: [...ask.options, next] }), 'Choose');
 });

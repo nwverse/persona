@@ -10,9 +10,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"sync"
 	"time"
 )
+
+var errConfirmAborted = errors.New("outbound confirmation aborted")
 
 // One card per hand-off (confirmOutbound): a conversation that sends the same thing again while its card waits (a
 // retry after a hub restart cut the call, a model that called twice) joins the card already on the phone instead of
@@ -49,6 +52,18 @@ func Key(self, tool, text, summary string, scope ...string) string {
 // Confirm answers hand-off key, with how its card ended: at once when it was allowed within allowedFor (no
 // card, outcome ""), else with the answer of the card already asking about it, else with ask's (and remembers an allow).
 func (o *Once) Confirm(ctx context.Context, key string, ask func() (bool, string, error)) (bool, string, error) {
+	return o.confirm(ctx, key, true, ask)
+}
+
+// ConfirmOnce coalesces concurrent calls waiting on the same card without caching an allow for later calls.
+func (o *Once) ConfirmOnce(ctx context.Context, key string, ask func() (bool, string, error)) (bool, string, error) {
+	return o.confirm(ctx, key, false, ask)
+}
+
+func (o *Once) confirm(ctx context.Context, key string, remember bool, ask func() (bool, string, error)) (bool, string, error) {
+	if err := ctx.Err(); err != nil {
+		return false, "", err
+	}
 	now := time.Now()
 	o.mu.Lock()
 	if o.allowed == nil {
@@ -59,9 +74,11 @@ func (o *Once) Confirm(ctx context.Context, key string, ask func() (bool, string
 			delete(o.allowed, k)
 		}
 	}
-	if _, ok := o.allowed[key]; ok {
-		o.mu.Unlock()
-		return true, "", nil
+	if remember {
+		if _, ok := o.allowed[key]; ok {
+			o.mu.Unlock()
+			return true, "", nil
+		}
 	}
 	if f, ok := o.flight[key]; ok {
 		f.joined++
@@ -76,10 +93,27 @@ func (o *Once) Confirm(ctx context.Context, key string, ask func() (bool, string
 	f := &flight{done: make(chan struct{})}
 	o.flight[key] = f
 	o.mu.Unlock()
+
+	finished := false
+	defer func() {
+		if !finished {
+			f.err = errConfirmAborted
+			o.mu.Lock()
+			if o.flight[key] == f {
+				delete(o.flight, key)
+			}
+			o.mu.Unlock()
+			close(f.done)
+		}
+	}()
+
 	f.ok, f.outcome, f.err = ask()
+	finished = true
 	o.mu.Lock()
-	delete(o.flight, key)
-	if f.err == nil && f.ok {
+	if o.flight[key] == f {
+		delete(o.flight, key)
+	}
+	if remember && f.err == nil && f.ok {
 		o.allowed[key] = time.Now()
 	}
 	o.mu.Unlock()

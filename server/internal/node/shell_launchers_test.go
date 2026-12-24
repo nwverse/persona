@@ -2,7 +2,6 @@ package node
 
 import (
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -10,20 +9,20 @@ import (
 // shellLaunchers sets the login shell's launcher list the node has from a minute ago.
 func shellLaunchers(t *testing.T, names ...string) {
 	t.Helper()
-	var list []proto.Launcher
+	list := make([]proto.Launcher, 0, len(names))
 	for _, name := range names {
 		list = append(list, proto.Launcher{Name: name})
 	}
-	if list == nil {
-		list = []proto.Launcher{}
-	}
+	shellLaunchersOf(t, list...)
+}
+
+// ensureTestShellLaunchers prevents herdr/codex fixtures from scanning the host's login shell when unset.
+func ensureTestShellLaunchers(t *testing.T) {
+	t.Helper()
 	launcherCache.Lock()
-	oldAt, oldList := launcherCache.at, launcherCache.list
-	launcherCache.at, launcherCache.list = time.Now(), list
+	loaded := !launcherCache.at.IsZero() && launcherCache.rc == ""
 	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list = oldAt, oldList
-		launcherCache.Unlock()
-	})
+	if !loaded {
+		shellLaunchers(t)
+	}
 }

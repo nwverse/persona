@@ -8,5 +8,6 @@
   "summary_separator": ", ",
   "session": "Session",
   "offline": "Offline",
-  "arrange": "Arrange Overview"
+  "arrange": "Arrange Overview",
+  "arrange_label": "Arrange"
 }

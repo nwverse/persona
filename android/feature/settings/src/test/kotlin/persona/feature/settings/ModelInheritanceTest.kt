@@ -108,7 +108,10 @@ class ModelInheritanceTest {
 
         assertEquals(5, assistantGroup.overrideCount)
         assertEquals(
-            listOf("assistant.main", "assistant.supervise", "meeting.room", "lark.agent", "owner_words.progress", "task.morning"),
+            listOf(
+                "assistant.main", "assistant.supervise", "meeting.room", "lark.agent", "larkx.guest", "owner_words.progress",
+                "schedule.default", "health.workout", "task.morning",
+            ),
             assistantGroup.children.map { it.id },
         )
         assertEquals(listOf("schedule"), assistantGroup.readOnlyUses.map { it.id })
@@ -118,7 +121,13 @@ class ModelInheritanceTest {
 
         assertEquals(5, kbGroup.overrideCount)
         assertEquals(
-            listOf("meeting.minutes", "inbox.triage", "agent.delegate", "translate", "owner_words.triage", "extension.stored-example"),
+            listOf(
+                "meeting.minutes", "inbox.triage", "agent.delegate", "translate", "owner_words.triage",
+                "inbox.triage.item", "inbox.triage.group", "inbox.triage.recheck", "inbox.triage.promise",
+                "inbox.triage.title", "inbox.triage.route", "agent.naming",
+                "outbound.compose",
+                "extension.stored-example",
+            ),
             kbGroup.children.map { it.id },
         )
         assertTrue(kbGroup.readOnlyUses.any { it.id == "inbox.judge" })

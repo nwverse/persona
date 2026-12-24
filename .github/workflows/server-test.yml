@@ -229,6 +229,15 @@ jobs:
         id: checks
         shell: bash
         run: scripts/ci/server.sh "$CI_SERVER_SHARD"
+      # The restored entries this run did not use stay out of the saved cache, or it grows with every run.
+      - name: Drop unused Go cache entries
+        if: >-
+          ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+          steps.go-build-cache.outputs.cache-hit != 'true' &&
+          (steps.checks.outcome == 'success' || steps.checks.outcome == 'failure') }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: scripts/ci/trim-go-cache.sh
       - name: Save shard Go build cache
         # Compiled objects can be reused after check failures. A cancelled runner cannot upload the cache.
         if: >-

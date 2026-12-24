@@ -256,7 +256,9 @@ func TestDecisionAgentReplyDoesNotAffectAnsweredOrNextRound(t *testing.T) {
 	s2.taskActivity.times[runtimeListID(a2.MachineID, a2.SessionID)] = time.Now().Add(-taskUserIdle - time.Second)
 	s2.taskActivity.mu.Unlock()
 	waitsForReview(t, s2, f2, todo2.ID, "The agent needs a choice between two rollout options.")
-	if _, err := reviewErr(s2, todo2.ID, rolloutDecision()); err != nil {
+	revised := rolloutDecision()
+	revised["new_context"] = "The revised rollout plan now includes a rollback window."
+	if _, err := reviewErr(s2, todo2.ID, revised); err != nil {
 		t.Fatal(err)
 	}
 	if got := askOf(s2, todo2.ID); got == nil || got.AgentReply != nil || !got.DueAt.IsZero() || got.AskedAt.Equal(a2.AskedAt) {
@@ -267,20 +269,6 @@ func TestDecisionAgentReplyDoesNotAffectAnsweredOrNextRound(t *testing.T) {
 	s2.sweepDecisionDeadlines(time.Now())
 	if got := sentToAgent(f2)[sent:]; len(got) != 1 || !askOf(s2, todo2.ID).ByDefault {
 		t.Fatalf("new round lost its independent default: sent %q ask %+v", got, askOf(s2, todo2.ID))
-	}
-}
-
-func TestGoldenSuperviseDecisionAgentReply(t *testing.T) {
-	for _, language := range []struct{ locale, name string }{
-		{"en", "English"}, {"zh-Hans", ""}, {"ja", "Japanese"},
-	} {
-		t.Run(language.locale, func(t *testing.T) {
-			golden(t, "supervise.agent_reply."+language.locale, prompts.RenderSupervise(prompts.Supervise{
-				Entries: []prompts.SuperviseEntry{{ID: "todo_example", Title: "Example task", Kind: sigDecisionReply,
-					AgentReply: &prompts.DecisionAgentReply{Language: language.name,
-						Machine: "box", Session: "agent-session"}}},
-			}))
-		})
 	}
 }
 

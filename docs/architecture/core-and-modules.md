@@ -39,7 +39,8 @@ One manifest concept, with the same field names on every platform: `schema/modul
 who it is (`id`, `api`, `origin`: `builtin` or `extension`, `default`: `on` or `off`, omitted means `on`, `title`), what
 it depends on (`needs`: must be loaded; `wants`: used when loaded), and one list per kind of slot it adds to: `feature`
 (a wire feature flag), `hub_routes`, `mcp_tools`, `prompt_sections`, `settings`, `shell_places`, `chat_card_kinds`,
-`composer_actions`, `chat_accessories`, `background_jobs`, `schedules`, `db_migrations`, `i18n_namespaces`,
+`composer_actions`, `chat_accessories`, `background_jobs`, `record_collections`, `schedules`, `db_migrations`,
+`i18n_namespaces`,
 `node_programs`, `channel_kinds`, `frame_handlers` and `push_categories`. A module adds nothing it does not declare, and
 a host refuses a contribution the manifest does not name. Where an extension point exists or is filed, the slot uses its
 name (#13400 to #13403), so built-in modules and extensions share one registry shape and a module can later become an
@@ -115,6 +116,7 @@ missing quietly.
 | `hub_routes` | Yes | `Host.AddHubRoute(pattern, handler)`: the assistant serves the declared `METHOD /api/v1/…` route only while the module is loaded |
 | `mcp_tools` | Yes | `Host.AddMCPTool(modapi.MCPTool)`: the assistant lists and dispatches the declared tool only while the module is loaded ("Assistant tools" below). The history import retains its existing host commands through `knowledgeuihost.Tools` |
 | `background_jobs` | Yes | `Host.AddBackgroundJob(name, run)`: all jobs of one module share a child context of `Service.Run`. When a module is unloaded, the manager withdraws its contributions, cancels the jobs, and waits for them to exit before it can start that owner again |
+| `record_collections` | Yes | `Host.Records()` serves `Get`, ordered/cursor-paginated `Scan` and atomic version-checked `Commit` for exactly the manifest's collection names. Built-in modules share the extension `storage_records` engine and its bounds, quotas, concurrency gate, revision checks and idempotent batches, but each manager and `module:<id>` owner has its own storage space. An undeclared collection is refused before storage, and a module with no list loads unchanged with no record access. No module-owned table or migration is involved |
 | `schedules`: `facts` | No | The daily briefing is a standard extension. The existing scheduler supplies occurrences, not a module registration. |
 | `schedules` (others), `prompt_sections`, `db_migrations`, `i18n_namespaces`, `node_programs`, `channel_kinds`, `frame_handlers`, `push_categories`, `shell_places`, `chat_card_kinds`, `composer_actions`, `chat_accessories` | Not yet | Declared but not served: each gets a `Host` method when its first module moves (#13408 remaining work, #13400 to #13403) |
 
@@ -250,7 +252,8 @@ Because a missing flag means off, every flag a client gates on has to be announc
   `server/internal/modules/all/node` runs `server/internal/moduleswitch/switchtest` over the root: every seam each
   module of the build recorded must hand out its provider with the module on and nothing with it switched off, and every
   call the root's `init` makes must be such a seam. The only calls allowed otherwise are the root's own
-  (`kernel.Provide`) and the binary-only ones below; an entry no longer called fails.
+  (`kernel.Provide`; `builtinext.RegisterBuiltinProgramModule`, the program → module ownership every build registers
+  so a trimmed one still gates the program off) and the binary-only ones below; an entry no longer called fails.
 - **Checked on a running hub**: `python3 scripts/ci/core-only-smoke.py --switched-off <ids>` builds by default, starts
   a hub on a disposable Postgres, checks every module but the opt-in ones is on, writes the row (enabling the opt-in
   modules the ids leave out), restarts and checks the ids are gone (the manager's loaded modules, their flags,
@@ -261,15 +264,18 @@ What switched off means, by seam (each port follows `Set.On`; a build without th
 
 | Seam | Module | While switched off |
 | --- | --- | --- |
-| Kernel slots (`settings`, `feature`, `hub_routes`, `mcp_tools`, `background_jobs`, schedule facts) | every module | Not loaded: no setting, route, tool or job, and its `module.<id>` flag is gone from the hello |
+| Kernel slots (`settings`, `feature`, `hub_routes`, `mcp_tools`, `background_jobs`, `record_collections`, schedule facts) | every module | Not loaded: no setting, route, tool, job or record access, and its `module.<id>` flag is gone from the hello |
 | `server/internal/builtinext` (`RegisterStandard`, `ProvideVoice`) | `volc`, `voice` | The built-in extension is not registered or started; no meeting transcribes with it |
 | `server/internal/builtinext` (`AddProgram`) | `volc`, `voice` | The extension host starts no `personad volc` / `personad voice`, a `hub.json` entry's included (`ProgramOff`: it fails as the unknown subcommand would). The subcommand stays in the binary |
+| `server/internal/builtinext` (`RegisterBuiltinProgramModulePresent`) | `computer-use` | The extension manager withdraws the programs the module owns (`ego`, `cua`): their tools and surfaces go, as in a build without the module, where the tag-free ownership finds no provider present |
 | `server/internal/botport` | `lark` | No bot client is made: the bot cannot be bound, registered or started |
+| `server/internal/botport` (`MeetingService.MeetingProvider`, the core's `meetingwire.Provider` seam) | `lark` | No meeting provider: the meetings routes (`/api/v1/meetings/`) answer `meetings_off`, `meetings_join` is gone from the hello, and the kept bookings stay untouched until the module returns |
 | `server/internal/cliport` | `lark` | `lark.cli` is not read (logged at start), the extension host's lark-cli integration is off and the knowledge base's Lark import (`kb.lark_minutes`) logs that and skips its runs |
 | `server/internal/larkhost` | `lark` | The outbound channel port is `larkhost.None`, as without the module; the core's pushes to the chat return `nil` without a log or a retry, and `notify_user`'s copy report records the Feishu copy as `skipped` (told nowhere in its answer) |
 | `server/internal/knowledgeuihost` | `knowledge-history` | No layer: no `kb_history_*` tool or import, the selection page's chat list answers as a source without history; the core-owned `kb.import_checkpoint` still reads host-held consent state, while `kb.sent_markers` is refused without the importer seam; days keep their sent marks (the core's) |
 | `server/internal/healthhost` | `health` | No layer: the intake and items routes answer 404, no `health_intake` tool, no `health_intake` or `health_items` capability, no water reminders |
 | `server/internal/recordinghost` | `recording` | No layer: the recording routes answer 404, no audio socket, room tools, final passes or meeting capabilities |
+| `server/internal/captureshost` | `captures` | No layer: `POST /api/v1/assistant/captures` is unbound and answers 405 and the sort/file loop does not start; the Core read plane (`GET /api/v1/assistant/captures`, `BriefLines`, sensitivity redaction) keeps serving existing rows |
 | `server/internal/execpoolhost` | `execution-pools` | Off by default (opt-in). No layer: the pool and topology routes answer 404, the pool bus methods and a task's `pool` are refused, no pool caps admission and the hello leaves out `execution_pools` and `execution_pool_reserve`; the saved pools stay stored |
 | `server/internal/node/engineport` | `engines-extra` | `node.info` reports Tern and Rex with `available: false` without invoking external binaries; selecting Tern/Rex returns an error; codex takeover falls back cleanly; core engines keep working |
 | `server/internal/node/imessageport` | `imessage` | The node's built-in Messages reader follows `module.imessage` (the approved package decides the flag once it takes the id): with the module off the node answers as a computer without Messages, the manager sends it no `connector.*` call and drops `imessage` from the node's built-in programs. On a node announcing `builtin_handoffs: ["imessage"]` a running official package reader answers `plugin.node.call {id: imessage}` instead of the built-in |
@@ -699,9 +705,10 @@ manifest declares `feature: module.recording`, which the kernel announces while 
 
 - **The seam**: the core reaches it through `server/internal/recordinghost`, in the core's own terms (`Layer`: what
   the core asks of it; `Host`: what it asks of the core). `server/internal/modules/all/recording.go` provides it under
-  `!persona_without_recording && !persona_core_only`; the assistant makes one layer per manager before it registers
-  the knowledge base's routes (`internal/assistant/recording.go`, `loadRecording`), unless the `modules` row switches
-  it off. The routes, room tools and loops stay on this seam rather than the kernel's `hub_routes`, `mcp_tools` and
+  `!persona_without_recording && !persona_core_only`; the assistant makes a legacy layer per manager before it registers
+  the knowledge base's routes (`internal/assistant/recording.go`, `loadRecording`) only when the explicit
+  `assistant.recording_writer` selection is `legacy`, and never in the default `candidate` mode. The routes, room
+  tools and loops stay on this seam rather than the kernel's `hub_routes`, `mcp_tools` and
   `background_jobs` slots: the routes are registered with the knowledge base's route guard, the room tools are guest
   tools (not assistant tools) and the loops run on the knowledge base's own schedule, so each moves when the kernel
   can carry those.
@@ -712,6 +719,20 @@ manifest declares `feature: module.recording`, which the kernel announces while 
   (`server/internal/transcribejob`, a leaf library the core's transcription for extensions uses too) and the meeting
   transcription choice, which stays in the core (`meeting_transcription_settings.go`, the extension host's
   `transcription` point).
+- **Wave B seams landed (#34719)**: the read side now crosses domain-neutral contracts rather than recording-shaped
+  Core methods. `sdk/go/kbdoc` holds the pure DTOs and strong identifiers; Core's `kb.KBDoc` use cases
+  (`server/internal/kb/kbdoc_usecases.go`: `CommitDomain`, `UpdateBook`, `PutAsset`, `GetAsset`, `ReadSnapshot`,
+  `ReadPart`, `ReadBook`, `List`) back `server/internal/kb/kbdocadapt`, which satisfies the eight-method
+  `kbport.Store`. `server/internal/meetingsession` is the hot-path authority for meeting sessions, read in process with
+  no RPC, and `meetingsessionapp.PortAdapter` binds it to the extension's `sessionport.Port`. The standalone
+  `server/extensions/recording` module (its own Go module, 60 production files) imports only the public SDK and the
+  standard library — never `server/internal` — and carries `kbport`, `sessionport` and the pure `echo`, `livealgo`,
+  `materialalgo`, `minutesalgo` and `recapalgo` rule packages; the module's writers call the same `kbport.Store` through
+  `core.KBDoc()`. From Wave C5e the extension is bundled and enabled by default as the `candidate` writer when
+  `assistant.recording_writer` is absent or empty. An explicit `legacy` selection keeps the recordinghost module as
+  the single writer and supports same-directory rollback; Wave C7 retires that module and its host seam after
+  candidate-mode production paths have zero legacy calls. Until then the Core read routes keep recordings readable
+  with the module off.
 - **Times as configuration**: the module's times (its `timings.go`, pinned by `TestDefaultTimings`) and the
   attending feeder's clock and timer come through `Host.Timings` and `Host.FeedClock` from
   `assistant.Options.RecordingTimings`, `RecordingTimingLists`, `RecordingFeedNow` and `RecordingFeedAfter`: a test and
@@ -766,7 +787,7 @@ manifest declares `feature: module.recording`, which the kernel announces while 
   retention days, whether the hub can transcribe, whether an answer may hold earlier meetings). `Writer` is the
   write primitives (`CommitRecording`, the upload's commit under the undo journal; `PutMeta`, `PutSummary`,
   `WriteFile`, `WriteDurable`,
-  `RecoverRecording`, `BumpPhotosRev`, `PutPhotoBook`, `PutPhotoText`, `UpdateMeetingLocked`), the change feed, the
+  `RecoverRecording`, `PutPhotoBook`, `PutArtifactBook`, `UpdateMeetingLocked`), the change feed, the
   index and its purge, the engine's clock, log, models and output language, and `Locks`: the store's locks the
   writers take themselves (recordings, then meeting, then files, then meta, and the files lock's read side for an
   audio append; the order is the store's and did not change). **The live log's lock and the audio writers' state
@@ -835,9 +856,10 @@ which the kernel announces while it is loaded (it left `modapi.ClientModules` wi
   aliases); the `health_intake` table and its SQL stay in `internal/db`; the tool's description stays in
   `server/internal/prompts/mcp/health`. The Health *space* (its conversations' directory, policies and outbound
   confirmation, `server/internal/assistant/health.go`) is core: every core tool's space check reads it.
-  Tell Health (#14714, `server/internal/assistant/healthtell`) also belongs to the core, alongside workout uploads:
-  it stores receipts and controls Health conversations, their delivery and their training-chat pointer. Its route
-  and `health_tell` capability remain available when the Health data module is absent or switched off.
+  Tell Health (#14714, `server/internal/assistant/healthtell`) and workout uploads also keep their implementation in
+  the core, but `service.go` mounts their routes and announces `health_tell` only while the Health layer is present
+  and enabled. With the module absent or switched off, those routes answer 404 and no new Tell Health delivery or
+  workout upload is accepted; their stored receipts and conversations remain readable.
 - **Tests**: the module's tests run on a fake core (`fakecore_test.go`). The composition root in
   `server/internal/modules/all` tests the registered Health layer against PostgreSQL for archive uploads, strength
   training, item settings and water imports. Both suites run the same water import and unknown item checks from
@@ -845,9 +867,10 @@ which the kernel announces while it is loaded (it left `modapi.ClientModules` wi
   the manager (the tool's space guard, the intake page fitted for older apps, the push outbox, the module's absence)
   stay in `server/internal/assistant/health_module_test.go` and skip without the module (`needsHealthModule`).
 - **With the module absent** (`persona_without_health`, `persona_core_only`, or switched off in the `modules` row) the
-  nine routes (including health items GET/PUT) answer 404, the hello names neither `health_items` nor `health_intake`
-  (so the hub announces neither feature), the `health_intake` tool is not listed and refuses, and no
-  water reminder runs (`TestHealthFollowsItsModule`). The entries already stored stay in the database. The Web keeps
+  module-owned intake, items, archive and strength routes answer 404, the hello names neither `health_items` nor
+  `health_intake` (so the hub announces neither feature), the `health_intake` tool is not listed and refuses, and no
+  water reminder runs (`TestHealthFollowsItsModule`). The entries already stored stay in the database and the
+  host-owned history entry below remains available. The Web keeps
   the core Health space's stored conversations, reports and memory on its existing `/health…` and
   `/tracks/health…` addresses through a read-only default-panel archive; it does not call the absent intake routes.
   Health chat retains phone-data guidance but omits intake-item instructions. The `Items` seam reads the ordered
@@ -858,11 +881,21 @@ which the kernel announces while it is loaded (it left `modapi.ClientModules` wi
   The core dispatches reserved card actions before its generic outbox, persists strength workout windows through
   `WorkoutReceived` before upload acknowledgment, and asks `WorkoutReport` for current inputs inside `runTask`.
   `WorkoutReport` returns `assistantwire.StrengthReportPrompt` (the prompt and workout start time) so a successful
-  strength report can continue the training chat for the workout's local start day. Without the module, Tell Health
-  still opens Health conversations, but reports do not select training chats and instructions omit strength guidance.
-  No module, no added strength item, an unknown window or assembly errors keep the stored task prompt; other workouts
-  remain byte-identical. Module absence also removes `health_strength` from hello and refuses its card buttons, while
-  retaining all stored strength data. No additional page route or hub business logic is introduced.
+  strength report can continue the training chat for the workout's local start day. Without the module the workout
+  upload route is not mounted, so no new report reaches `WorkoutReceived` or `WorkoutReport`; stored reports do not
+  select training chats and instructions omit strength guidance. No module, no added strength item, an unknown
+  window or assembly errors keep the stored task prompt; other workouts remain byte-identical. Module absence also
+  removes `health_strength` from hello and refuses its card buttons, while retaining all stored strength data. No
+  additional page route or hub business logic is introduced.
+- **History stays host-owned** (#38977). The assistant mounts `/api/v1/assistant/health/history/{intake,strength,samples}`
+  and each dataset's `/export` independently of the layer. The pages use the existing change-sequence cursor and
+  include undo tombstones; export streams the same records as NDJSON. Intake and strength require a full credential.
+  Only the two sample routes are in `health.archive.read`'s scope map, so that scope cannot read intake or strength.
+  `server/internal/db/health_history.go` is the narrow read-only adapter for the unclaimed legacy tables: it does not
+  consult plugin ownership, start a process, change the schema or write a row. Disabling, omitting, uninstalling or
+  retaining an installation therefore does not hide those rows. A later migration that transfers ownership can
+  replace the source behind this same manager entry; it must not make the host read both the old table and the new
+  target as two authorities.
 
 ### Knowledge history import
 

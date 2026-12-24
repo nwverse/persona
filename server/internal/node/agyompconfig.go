@@ -9,6 +9,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
 
 // Antigravity CLI (agy) settings in ~/.gemini/antigravity-cli/settings.json, and Oh My Pi (omp) settings in
@@ -29,12 +32,7 @@ func (n *Node) agyDataRoot() string { return agyDataRootIn(n.home) }
 
 // agyDataRootIn is the agy CLI data directory (its sign-in and conversations) for home: $ANTIGRAVITY_CLI_CONFIG_DIR,
 // else ~/.gemini/antigravity-cli, as the companion resolves its own.
-func agyDataRootIn(home string) string {
-	if dir := os.Getenv("ANTIGRAVITY_CLI_CONFIG_DIR"); dir != "" {
-		return dir
-	}
-	return filepath.Join(home, ".gemini", "antigravity-cli")
-}
+func agyDataRootIn(home string) string { return usagemeterlocal.AgyDataRoot(home) }
 
 func (n *Node) agyDesktopDataRoot() string {
 	if dir := os.Getenv("ANTIGRAVITY_APP_DATA_DIR"); dir != "" {
@@ -70,7 +68,7 @@ func (n *Node) getAgySettings() ([]ClaudeSetting, error) {
 		if (s.Key == "model" || isOrchRole) && hasCatalog && len(catalog.Models) > 0 {
 			s.Type = "enum"
 			for _, model := range catalog.Models {
-				if isOrchRole && agyCatalogIsOrchestrator(model.ID, catalog.Models) {
+				if isOrchRole && panebind.AgyCatalogIsOrchestrator(model.ID, catalog.Models) {
 					continue
 				}
 				s.Options = append(s.Options, cmp.Or(model.Name, model.ID))
@@ -107,10 +105,10 @@ func (n *Node) setAgySetting(key string, value any) error {
 				clearing = true
 			} else {
 				catalog, _ := n.agyRuntimeModels()
-				if agyCatalogIsOrchestrator(s, catalog.Models) {
+				if panebind.AgyCatalogIsOrchestrator(s, catalog.Models) {
 					return fmt.Errorf("%s cannot be an Orchestrator model (%q)", key, s)
 				}
-				value = agyResolveRoleName(s, catalog.Models)
+				value = panebind.AgyResolveRoleName(s, catalog.Models)
 			}
 		}
 	}

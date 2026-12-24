@@ -179,3 +179,42 @@ func TestSnapshotUnrelatedActivityDoesNotChangeScopedText(t *testing.T) {
 		t.Errorf("unrelated activity changed leader context:\n%s", got)
 	}
 }
+
+func TestSpaceEngineeringHasOneClockAndSharedLimit(t *testing.T) {
+	c := prompts.SpaceContext{Now: time.Date(2026, 1, 2, 3, 4, 0, 0, time.UTC), Zone: "UTC", Title: "Team"}
+	snap := &prompts.Snapshot{Tasks: []prompts.SnapshotTask{
+		{Title: "local-task", Owner: prompts.SnapshotOwner{Origin: "here"}, OriginTitle: "private-title"},
+		{Title: "foreign-task", Owner: prompts.SnapshotOwner{Origin: "there"}},
+	}}
+	for _, lang := range []string{"", "English", "日本語"} {
+		c.Language = lang
+		got := Space(c, "team", "here", "engineering", []string{"demo"}, snap, 600)
+		if strings.Count(got, "03:04") != 1 || !strings.Contains(got, "local-task") || strings.Contains(got, "foreign-task") || strings.Contains(got, "private-title") {
+			t.Fatal(got)
+		}
+		if lang == "English" && (!strings.Contains(got, "Projects: demo") || !strings.Contains(got, "Space activity: ")) {
+			t.Fatal(got)
+		}
+		got = Space(c, "team", "here", "engineering", []string{strings.Repeat("x", 800)}, snap, 600)
+		if len([]rune(got)) != 600 || strings.Count(got, "03:04") != 1 {
+			t.Fatal(got)
+		}
+	}
+}
+
+// A visitor's snapshot renders none of the owner's own life (their Lark chats and calendar, notifications, questions,
+// follow-ups, routines, what the Inbox follows), and keeps the shared work.
+func TestVisitorSnapshotLeavesTheOwnersLifeOut(t *testing.T) {
+	snap := allSnapshotSections()
+	snap.Chats = &prompts.SnapshotChats{AtMe: []prompts.SnapshotChat{{Name: "CHAT-PRIVATE", Unread: 1, Preview: "CHAT-PRIVATE"}}}
+	snap.Calendar = &prompts.SnapshotCalendar{Events: []prompts.SnapshotEvent{{Title: "CAL-PRIVATE", Start: fitNow, End: fitNow.Add(time.Hour)}}}
+	text := Fit(Visitor(snap, true), snapshotBudget)
+	for _, private := range []string{"CHAT-PRIVATE", "CAL-PRIVATE", "Recent notice", "Daily check", "Inbox follow-up", "Reminder", "Choose a date", "Reference notes"} {
+		if strings.Contains(text, private) {
+			t.Errorf("a visitor's snapshot has %q:\n%s", private, text)
+		}
+	}
+	if !strings.Contains(text, "Example") || !strings.Contains(Fit(Visitor(snap, false), snapshotBudget), "CAL-PRIVATE") {
+		t.Errorf("the shared work is gone, or the owner's snapshot lost the calendar:\n%s", text)
+	}
+}

@@ -162,7 +162,8 @@ struct ChatLines {
         // Agent chats and leader conversations keep their existing renderer; only Main needs a second projection and
         // the receipt index used to find it. Do not scan another whole transcript for every other chat.
         guard main else {
-            return Projection(timeline: showTimeline ? unfold(placed, streaming: streaming) : [], activity: [], intervals: [])
+            let grouped = Self.groupBackgroundActivity(placed, enabled: foldBackground, open: openSupervision, openAll: openAllSupervision)
+            return Projection(timeline: showTimeline ? unfold(grouped, streaming: streaming) : [], activity: [], intervals: [])
         }
         let all = blocks.flatMap(Self.transcriptItems)
         let results = all.reduce(into: [String: Item]()) { out, item in
@@ -182,15 +183,17 @@ struct ChatLines {
                 !quietRelay || item.id == attentionReply || APIErrorInfo.parse(item.text) != nil
             }, needsAttention: { item in
                 item.id == attentionReply || APIErrorInfo.parse(item.text) != nil
-            }) else {
+            }, keepsFormalReply: !detachBackground) else {
                 timeline.append(line)
                 continue
             }
             activity.append(line)
             if let interval = Self.activityInterval(trace: trace, all: all) { intervals.append(interval) }
         }
-        return Projection(timeline: showTimeline ? unfold(timeline, streaming: streaming) : [],
-                          activity: showActivity ? unfold(activity) : [], intervals: intervals)
+        let timelineGrouped = Self.groupBackgroundActivity(timeline, enabled: foldBackground, open: openSupervision, openAll: openAllSupervision)
+        let activityGrouped = Self.groupBackgroundActivity(activity, enabled: foldBackground, open: openSupervision, openAll: openAllSupervision)
+        return Projection(timeline: showTimeline ? unfold(timelineGrouped, streaming: streaming) : [],
+                          activity: showActivity ? unfold(activityGrouped) : [], intervals: intervals)
     }
 
     /// The half-open timestamp span of one silent round in the loaded transcript.
@@ -218,12 +221,19 @@ struct ChatLines {
     var main = false
     /// The main conversation explicitly opted into folding routine relay replies.
     var foldRoutineRelayReplies = false
+    /// Main chat with background activity moved to Notifications (`main_background_to_notifications`): the hub keeps
+    /// its own fold rule there, so formal replies of background rounds stay folded.
+    var detachBackground = false
     var latestReplyNeedsAttention = false
     var openSupervision: Set<String> = []
     var openAllSupervision = false
     var active = false
     /// Compact iPhone Assistant chats hold back narration until the exchange settles.
     var minimalReplies = false
+    /// Live pending approval/decision/plan ids: active cards stay expanded while settled approvals collapse.
+    var activePending: BackgroundFoldPending? = nil
+    /// Session-memory expansion state of server background folds, keyed by `fold.id`.
+    var backgroundFoldStates: [String: BackgroundFoldLoadState] = [:]
 
     /// Whether a chat folds background rounds: an assistant chat that is the main conversation or one of the hub's
     /// leader conversations, with the switch on.
@@ -242,20 +252,33 @@ struct ChatLines {
             session.work?.phase == "blocked"
     }
 
-    /// The sources whose rounds are background rounds: a supervising conversation's message, a follow-up, a scheduled run.
-    static let backgroundKinds: Set<String> = ["conversation", "followup", "patrol"]
-
     /// The input's source when it starts a background round. A `followup` is one only as a scheduled follow-up (the hub
     /// titles those): Persona continuing the user's own work after a usage limit reset (`limit_continue`) or waking the
     /// chat for what it waits on (`wake`) carries the same source, and folding it would hide the answer to the user.
     static func backgroundSource(_ item: Item) -> MessageSource? {
-        guard let source = MessageSource.of(item), !source.ownerVisible, backgroundKinds.contains(source.kind) else { return nil }
-        if source.kind == "followup" {
-            let state = Injected.of(item)?.state
-            if state == "limit_continue" || state == "wake" { return nil }
-            if (source.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
+        if let text = item.text, MessageSource.hasOwnerRequestContext(text) { return nil }
+        let injected = Injected.of(item)
+        if injected?.kind == "task_notice", injected?.state != "done" { return nil }
+        if let source = MessageSource.of(item) {
+            guard !source.ownerVisible, MessageSource.automatedKinds.contains(source.kind) else { return nil }
+            if source.kind == "followup" {
+                let state = injected?.state
+                if state == "limit_continue" || state == "limit_fallback" || state == "wake" { return nil }
+                // An untitled, unmarked follow-up may be the owner's own reminder: fail closed.
+                if (source.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, injected == nil { return nil }
+            }
+            return source
         }
-        return source
+        // Injected extension info events and done task notices have no structured source: fold them under neutral labels.
+        guard let injected, !injected.isSupervision else { return nil }
+        switch injected.kind {
+        case "extension_event" where injected.state == "info":
+            return MessageSource(kind: "extension", title: injected.title)
+        case "task_notice" where injected.state == "done":
+            return MessageSource(kind: "notice", title: nil)
+        default:
+            return nil
+        }
     }
 
     /// A scheduled task's or a follow-up's input: its prompt is never shown while background rounds fold, only its line.
@@ -281,7 +304,8 @@ struct ChatLines {
     func lines(_ blocks: [ChatBlock], live liveID: String?, streaming: Bool = false) -> [ChatLine] {
         guard foldSupervision else { return flatLines(blocks, live: liveID, streaming: streaming) }
         let all = blocks.flatMap(Self.transcriptItems)
-        let attentionReply = latestReplyNeedsAttention && foldRoutineRelayReplies ? all.last(where: Supervision.isAnswerText)?.id : nil
+        let lastAnswerID = latestReplyNeedsAttention ? all.last(where: Supervision.isAnswerText)?.id : nil
+        let attentionReply = latestReplyNeedsAttention && foldRoutineRelayReplies ? lastAnswerID : nil
         let results = all.reduce(into: [String: Item]()) { out, item in
             if item.kind == .toolResult, let id = item.toolUseID { out[id] = item }
         }
@@ -302,14 +326,39 @@ struct ChatLines {
             }
             guard let trace = round, let first = trace.first else { return }
             let quietRelay = foldRoutineRelayReplies && source?.kind == "conversation"
-            if Supervision.visible(evidence, results: results, live: running, showReply: { item in
+            let showsReply: (Item) -> Bool = { item in
                 !quietRelay || item.id == attentionReply || APIErrorInfo.parse(item.text) != nil
-            }, needsAttention: { item in
+            }
+            let needsAttention: (Item) -> Bool = { item in
                 item.id == attentionReply || APIErrorInfo.parse(item.text) != nil
-            }, replyFallback: !(main && source == nil)) {
+            }
+            let keepsFormalReply = !(main && detachBackground)
+            let supervisionVisible = Supervision.visible(evidence, results: results, live: running, showReply: showsReply,
+                                                         needsAttention: needsAttention, replyFallback: !(main && source == nil),
+                                                         keepsFormalReply: keepsFormalReply)
+            let policy = foldBackground
+                ? BackgroundFoldPolicy.evaluate(evidence, results: results, source: source, pending: activePending)
+                : BackgroundFoldPolicy.Evaluation(failVisible: false, forceFold: false, category: nil)
+            let attentionHere = lastAnswerID != nil && evidence.contains { $0.id == lastAnswerID }
+            let visible: Bool
+            if foldBackground {
+                if running || policy.failVisible || attentionHere {
+                    // Running live tail, active cards, owner signals and terminal errors stay expanded (fail-visible).
+                    visible = true
+                } else {
+                    // A formal reply is for the owner whoever started the round, so its end never takes it away
+                    // (#38608). Rounds without one fold (#36137); unknown provenance (nil) stays visible.
+                    visible = policy.category == nil
+                        || keepsFormalReply && Supervision.hasVisibleFormalReply(evidence, results: results)
+                }
+            } else {
+                visible = supervisionVisible
+            }
+            if visible {
                 out += trace
             } else {
                 var line = ChatLine.supervision(id: "sv-" + first.id, lines: trace, live: running, source: source)
+                line.backgroundCategory = policy.category ?? .supervision
                 if !running { line.backgroundSummary = Self.backgroundSummary(evidence, results: results, source: source) }
                 if collaborationRoles, source == nil, let input = trace.lazy.compactMap(\.supervisionActivity).first {
                     let stopped = evidence.last(where: { $0.role == "assistant" || isTurnInterrupt($0) }).map {
@@ -328,12 +377,18 @@ struct ChatLines {
             let items = Self.transcriptItems(block)
             var lines = flatLines([block], live: liveID, streaming: streaming, following: blocks.dropFirst(index + 1).first)
             if foldBackground { lines = lines.map(Self.hidingPrompt) }
+            if case .row(let row) = block, case .backgroundFold = row {
+                flush()
+                out += lines
+                continue
+            }
             var isLive = false
             if case .turn(let turn) = block { isLive = turn.id == liveID }
             if case .turn(let turn) = block, turn.ordered.contains(where: \.isUserInput) {
                 flush()
                 if items.contains(where: {
-                    Injected.of($0)?.isSupervision == true || (collaborationRoles && MessageSource.of($0)?.isCollaborationRole == true)
+                    !turn.continued.contains($0.id) &&
+                        (Injected.of($0)?.isSupervision == true || (collaborationRoles && MessageSource.of($0)?.isCollaborationRole == true))
                 }) {
                     round = []
                 } else if foldBackground {
@@ -342,7 +397,8 @@ struct ChatLines {
                     for line in lines {
                         if let input = Self.inputStart(line) {
                             if source != nil, input.entry != entry { flush() }
-                            if round == nil, let item = input.item, let s = Self.backgroundSource(item) {
+                            if round == nil, let item = input.item, !turn.continued.contains(item.id),
+                               let s = Self.backgroundSource(item) {
                                 round = []
                                 source = s
                                 entry = item.entry
@@ -438,8 +494,45 @@ struct ChatLines {
                 case .text(let item): return [item]
                 }
             }
+        case .backgroundGroup(_, let members, _, _):
+            return members.flatMap { member -> [Item] in
+                switch member {
+                case .round(let line): return lineItems(line)
+                case .serverFold(let item): return [item]
+                case .feed: return []
+                }
+            }
+        case .backgroundFold(let item): return [item]
         default: return []
         }
+    }
+
+    /// Whether `id` (a tool_use_id) appears anywhere in `lines`, including inside folded work, supervision rounds
+    /// and background groups.
+    static func hasCallTarget(_ id: String, in lines: [ChatLine]) -> Bool {
+        for line in lines {
+            switch line.content {
+            case .work(_, let items, _, _, _):
+                for case .step(.call(let c)) in items where c.use.toolUseID == id { return true }
+            case .row(.tools(let steps)):
+                for case .call(let c) in steps where c.use.toolUseID == id { return true }
+            case .agentOut(_, let c):
+                if c.use.toolUseID == id { return true }
+            case .collaboration(let activity):
+                if activity.call.use.toolUseID == id { return true }
+            case .agents(_, let calls, _, _):
+                if calls.contains(where: { $0.use.toolUseID == id }) { return true }
+            case .supervision(_, let inner, _, _):
+                if hasCallTarget(id, in: inner) { return true }
+            case .backgroundGroup(_, let members, _, _):
+                for member in members {
+                    if case .round(let round) = member, hasCallTarget(id, in: [round]) { return true }
+                }
+            default:
+                break
+            }
+        }
+        return false
     }
 
     /// The line with its scheduled prompt hidden (`hidesPrompt`).
@@ -457,17 +550,7 @@ struct ChatLines {
         }
     }
 
-    static func transcriptItems(_ row: ChatRow) -> [Item] {
-        switch row {
-        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .recap(let i): return [i]
-        case .tools(let steps): return steps.flatMap { step in
-            switch step {
-            case .call(let call): return [call.use] + [call.result].compactMap { $0 }
-            case .thought(let i), .folded(let i), .planResult(let i): return [i]
-            }
-        }
-        }
-    }
+    static func transcriptItems(_ row: ChatRow) -> [Item] { row.items }
 
     private func flatLines(_ blocks: [ChatBlock], live liveID: String?, streaming: Bool = false,
                            following: ChatBlock? = nil) -> [ChatLine] {
@@ -475,6 +558,10 @@ struct ChatLines {
         for (blockIndex, block) in blocks.enumerated() {
             switch block {
             case .row(let r):
+                if case .backgroundFold(let item) = r {
+                    out.append(.backgroundFold(item))
+                    continue
+                }
                 if botmuxSession, botmuxMode == .decoded, case .assistant(let item) = r,
                    BotmuxDisplay.hidesSentinel(item.text, role: item.role, mode: botmuxMode) { continue }
                 if !SubagentDelivery.isWake(r) { out.append(inputActivity(r, live: false)) }
@@ -745,22 +832,214 @@ struct ChatLines {
             if case .supervision(let id, let trace, _, let source) = line.content {
                 out.append(line)
                 if openSupervision.contains(id) != openAllSupervision {
-                    // A supervision round shows its raw input; a background round its source block (`hidesPrompt`).
-                    let raw = trace.compactMap { child -> ChatLine? in
-                        if let input = line.supervisionActivity, child.id == input.item.id { return nil }
-                        if source == nil, case .row(.user(let item)) = child.content {
-                            return .supervisionInput(item)
+                    out += expandedRound(trace, source: source, activity: line.supervisionActivity, streaming: streaming)
+                }
+            } else if case .backgroundGroup(let id, let members, _, _) = line.content {
+                out.append(line)
+                if openSupervision.contains(id) != openAllSupervision {
+                    for member in members {
+                        switch member {
+                        case .round(let round):
+                            if case .supervision(_, let trace, _, let source) = round.content {
+                                out += expandedRound(trace, source: source, activity: round.supervisionActivity, streaming: streaming)
+                            } else {
+                                var child = round
+                                child.inFoldedRound = true
+                                out.append(child)
+                            }
+                        case .serverFold(let item):
+                            out += backgroundFoldChildren(item, streaming: streaming)
+                        case .feed(let item):
+                            var child = ChatLine.feed(item)
+                            child.inFoldedRound = true
+                            out.append(child)
                         }
-                        return child
                     }
-                    out += unfold(raw, streaming: streaming).map { child in
-                        var child = child
-                        child.inFoldedRound = true
-                        return child
-                    }
+                }
+            } else if case .backgroundFold(let item) = line.content {
+                out.append(line)
+                if openSupervision.contains(line.id) != openAllSupervision {
+                    out += backgroundFoldChildren(item, streaming: streaming)
                 }
             } else {
                 appendUnfolded(line, to: &out)
+            }
+        }
+        return out
+    }
+
+    /// Expands one quiet or background round's trace when its header is open; a supervision round shows its raw input,
+    /// a background round its source block (`hidesPrompt`).
+    private func expandedRound(_ trace: [ChatLine], source: MessageSource?, activity: SupervisionActivity?,
+                               streaming: Bool) -> [ChatLine] {
+        let raw = trace.compactMap { child -> ChatLine? in
+            if let input = activity, child.id == input.item.id { return nil }
+            if source == nil, case .row(.user(let item)) = child.content { return .supervisionInput(item) }
+            return child
+        }
+        return unfold(raw, streaming: streaming).map { child in
+            var child = child
+            child.inFoldedRound = true
+            return child
+        }
+    }
+
+    /// Lazily loaded children of one server-side background fold: loading/error/load-more rows, or its expanded items
+    /// rendered with existing chat rows (work lines stay collapsed by default, inner work folds expand in session memory).
+    private func backgroundFoldChildren(_ fold: Item, streaming: Bool) -> [ChatLine] {
+        guard fold.fold?.isBackground == true else { return [] }
+        switch backgroundFoldStates[fold.id] {
+        case .some(.loaded(let loaded)):
+            var children: [ChatLine] = []
+            if !loaded.items.isEmpty {
+                let blocks = ChatBlock.build(ChatStore.buildRows(loaded.items))
+                var builder = self
+                builder.foldSupervision = false
+                builder.foldBackground = false
+                builder.main = false
+                builder.childPlaces = []
+                builder.childSessions = [:]
+                builder.historyComplete = true
+                let flat = Self.foldRecaps(Self.foldAPIErrors(builder.flatLines(blocks, live: nil, streaming: false)))
+                children += builder.unfold(flat, streaming: false).map { child in
+                    var child = child
+                    child.inFoldedRound = true
+                    child.backgroundFoldParentID = fold.id
+                    return child
+                }
+            }
+            if loaded.more, let next = loaded.nextFrom {
+                var more = ChatLine.backgroundFoldStatus(id: fold.id + "-more", fold: fold, notice: .more(nextFrom: next))
+                more.inFoldedRound = true
+                more.backgroundFoldParentID = fold.id
+                children.append(more)
+            }
+            return children
+        case .some(.failed(let message)):
+            var row = ChatLine.backgroundFoldStatus(id: fold.id + "-failed", fold: fold, notice: .failed(message))
+            row.inFoldedRound = true
+            row.backgroundFoldParentID = fold.id
+            return [row]
+        case .some(.loading), .none:
+            var row = ChatLine.backgroundFoldStatus(id: fold.id + "-loading", fold: fold, notice: .loading)
+            row.inFoldedRound = true
+            row.backgroundFoldParentID = fold.id
+            return [row]
+        }
+    }
+
+    /// Coalesces consecutive non-user background activity between real user exchanges (and at the end) into one compact
+    /// summary row with total count and category breakdown. Server background folds always group; client background
+    /// rounds and automated inbox/routed feed receipts group when default background folding is on. Expanded group
+    /// children (`inFoldedRound`) are carried along untouched.
+    static func groupBackgroundActivity(_ lines: [ChatLine], enabled: Bool, open: Set<String> = [],
+                                        openAll: Bool = false) -> [ChatLine] {
+        func isAutomatedFeed(_ item: FeedItem) -> Bool {
+            item.sentByPersona && !item.relayedAnswer
+        }
+        func isGroupable(_ line: ChatLine) -> Bool {
+            guard !line.inFoldedRound else { return false }
+            switch line.content {
+            case .backgroundGroup: return true
+            case .backgroundFold: return true
+            case .supervision: return enabled && line.backgroundCategory != nil
+            case .feed(let item): return enabled && isAutomatedFeed(item)
+            default: return false
+            }
+        }
+        func members(of lines: [ChatLine]) -> [BackgroundFoldMember] {
+            var out: [BackgroundFoldMember] = []
+            for line in lines {
+                switch line.content {
+                case .backgroundGroup(_, let existing, _, _):
+                    // Merge the existing group's members, keeping feed entries already inside.
+                    out += existing
+                case .supervision:
+                    out.append(.round(line))
+                case .backgroundFold(let item):
+                    out.append(.serverFold(item))
+                case .feed(let item):
+                    out.append(.feed(item))
+                default:
+                    break
+                }
+            }
+            return out
+        }
+        func isLive(_ member: BackgroundFoldMember) -> Bool {
+            if case .round(let line) = member, case .supervision(_, _, let live, _) = line.content { return live }
+            return false
+        }
+        var out: [ChatLine] = []
+        var index = 0
+        while index < lines.count {
+            let line = lines[index]
+            if case .backgroundGroup(let id, _, _, _) = line.content,
+               open.contains(id) != openAll {
+                // An open group's children follow it in the list; leave that unit intact.
+                out.append(line)
+                index += 1
+                while index < lines.count, lines[index].inFoldedRound {
+                    out.append(lines[index])
+                    index += 1
+                }
+                continue
+            }
+            guard isGroupable(line) else {
+                out.append(line)
+                index += 1
+                continue
+            }
+            var run: [ChatLine] = []
+            while index < lines.count, isGroupable(lines[index]) {
+                run.append(lines[index])
+                index += 1
+            }
+            let only = run.count == 1 ? run[0] : nil
+            if let only, case .feed = only.content {
+                // A lone automated feed receipt keeps its existing line.
+                out.append(only)
+                continue
+            }
+            if let only, case .backgroundGroup = only.content {
+                out.append(only)
+                continue
+            }
+            let merged = members(of: run)
+            let resolvedLive = merged.contains(where: isLive)
+            let summary = BackgroundFoldSummary.make(members: merged, live: resolvedLive)
+            func isOpen(_ id: String) -> Bool { open.contains(id) != openAll }
+            // Keep an existing group's id when a feed receipt beside it joins it, so the open state stays on the
+            // same header and pass 1 expands the same id on every render.
+            let existingIDs = run.compactMap { line -> String? in
+                guard case .backgroundGroup(let id, _, _, _) = line.content else { return nil }
+                return id
+            }
+            let id: String
+            if let reopened = existingIDs.first(where: isOpen) {
+                id = reopened
+            } else if let existing = existingIDs.first {
+                id = existing
+            } else if let first = merged.first {
+                switch first {
+                case .round(let member): id = member.id
+                case .serverFold(let item): id = item.id
+                case .feed(let item): id = "feed-" + item.id
+                }
+            } else {
+                id = line.id
+            }
+            out.append(.backgroundGroup(id: id, members: merged, live: resolvedLive, summary: summary))
+            if isOpen(id) {
+                // Existing members' children already follow their group in `lines`; only feed receipts folded in by
+                // this pass still need a row, so an expanded group never hides them.
+                for member in run {
+                    if case .feed(let item) = member.content {
+                        var child = ChatLine.feed(item)
+                        child.inFoldedRound = true
+                        out.append(child)
+                    }
+                }
             }
         }
         return out
@@ -1097,7 +1376,7 @@ extension ChatLines {
     }
 
     /// Whether to hold unanchored assistant feed cards and what timestamp cutoff clips historical cards.
-    /// Mirrors Web `holdUnanchoredFeed` (`web/src/views/chat/ChatView.tsx`) and `loadedFrom` (`web/src/lib/feed.ts`),
+    /// Mirrors Web `holdUnanchoredFeed` (`web/src/views/shell/chat/ChatView.tsx`) and `loadedFrom` (`web/src/lib/feed.ts`),
     /// and evaluates against the generation-matched transcript blocks snapshot on iOS: while the initial authoritative
     /// read is in flight (including disk-cache previews, unanchored incremental pushes, and in-flight async rebuilds),
     /// feed cards stay withheld so `TodayCard` does not briefly flash and disappear before the anchored transcript
@@ -1180,15 +1459,30 @@ extension ChatLines {
         return out
     }
 
+    /// User input items a line holds, including those inside an unexpanded or expanded background group.
+    private static func userItems(in line: ChatLine) -> [Item] {
+        switch line.content {
+        case .row(.user(let item)): return [item]
+        case .supervision(_, let trace, _, _): return trace.flatMap(userItems)
+        case .backgroundGroup(_, let members, _, _):
+            return members.flatMap { member -> [Item] in
+                if case .round(let line) = member { return userItems(in: line) }
+                return []
+            }
+        default: return []
+        }
+    }
+
     private static func withoutDuplicateInboxForwards(_ feed: [FeedItem], in lines: [ChatLine]) -> [FeedItem] {
         let receipts = Dictionary(grouping: feed.filter { $0.inboxForwardStatus == "fallback" }, by: \.ref)
         guard !receipts.isEmpty else { return feed }
         var duplicates = Set<String>()
-        for line in lines {
-            guard !line.inFoldedRound, case .row(.user(let item)) = line.content,
-                  let fallback = MessageSource.of(item)?.inboxForwardFallback(item),
-                  let id = fallback.inboxItemID, let candidates = receipts[fallback.taskID] else { continue }
-            duplicates.formUnion(candidates.lazy.filter { $0.inboxForwardItemID == id }.map(\.id))
+        for line in lines where !line.inFoldedRound {
+            for item in userItems(in: line) {
+                guard let fallback = MessageSource.of(item)?.inboxForwardFallback(item),
+                      let id = fallback.inboxItemID, let candidates = receipts[fallback.taskID] else { continue }
+                duplicates.formUnion(candidates.lazy.filter { $0.inboxForwardItemID == id }.map(\.id))
+            }
         }
         return duplicates.isEmpty ? feed : feed.filter { !duplicates.contains($0.id) }
     }
@@ -1201,6 +1495,15 @@ extension ChatLines {
         func start(_ line: ChatLine) -> Date? {
             switch line.content {
             case .supervision(_, let trace, _, _): return trace.flatMap(Self.lineItems).compactMap(\.ts).min()
+            case .backgroundGroup(_, let members, _, _):
+                return members.compactMap { member -> Date? in
+                    switch member {
+                    case .round(let line): return start(line)
+                    case .serverFold(let item): return item.ts ?? item.fold?.until
+                    case .feed(let item): return item.at
+                    }
+                }.min()
+            case .backgroundFold(let item): return item.ts ?? item.fold?.until
             case .feed(let item): return item.at
             default: return nil
             }
@@ -1355,6 +1658,19 @@ extension ChatLines {
         case .row(.image(let i)) where i.role == "user": i.ts
         case .userImages(_, let items): items.first?.ts
         case .supervision(_, let trace, _, _): trace.flatMap(Self.lineItems).compactMap(\.ts).min()
+        case .backgroundGroup(_, let members, _, _):
+            members.compactMap { member -> Date? in
+                switch member {
+                case .round(let line):
+                    if case .supervision(_, let trace, _, _) = line.content {
+                        return trace.flatMap(Self.lineItems).compactMap(\.ts).min()
+                    }
+                    return nil
+                case .serverFold(let item): return item.ts ?? item.fold?.until
+                case .feed(let item): return item.at
+                }
+            }.min()
+        case .backgroundFold(let item): item.ts ?? item.fold?.until
         default: nil
         }
     }
@@ -1584,7 +1900,8 @@ enum ChatStackRow: Identifiable {
                 return item.image != nil
             case .work, .workStep, .workEnd, .agentOut, .agents, .toolRun, .collaboration,
                  .day, .modeChange, .apiError, .recaps, .quick, .placeMap,
-                 .supervision, .supervisionInput, .viewed, .turnChanges, .toolViews:
+                 .supervision, .backgroundGroup, .backgroundFold, .backgroundFoldStatus,
+                 .supervisionInput, .viewed, .turnChanges, .toolViews:
                 return true
             case .modelChange:
                 return line.modelNames != nil
@@ -1594,10 +1911,36 @@ enum ChatStackRow: Identifiable {
             #endif
             case .userImages(_, let items):
                 return items.contains { $0.image != nil }
-            case .row(.thinking), .row(.tools), .row(.notice), .feed:
+            case .row(.thinking), .row(.tools), .row(.notice), .row(.backgroundFold), .feed:
                 return false
             }
         }
+    }
+}
+
+/// How often the flipped stack was built again for each state of the list (#38608). Rows whose measured height keeps
+/// changing (tables, answer parts) can stay misplaced however often they are built, which rebuilt the whole list every
+/// second without end: after `limit` builds of one state it is left alone until the rows or the width change.
+nonisolated struct ListMendBudget {
+    nonisolated struct State: Equatable {
+        var conversation: SessionKey
+        var width: Int
+        var rows: [String]
+    }
+
+    static let limit = 2
+    /// States kept, the latest used last: a list flipping between a few states still runs out.
+    static let remembered = 8
+    private var spent: [(state: State, count: Int)] = []
+
+    /// Takes one build for `state`; false when it has none left.
+    mutating func spend(_ state: State) -> Bool {
+        var entry = spent.firstIndex { $0.state == state }.map { spent.remove(at: $0) } ?? (state: state, count: 0)
+        let allowed = entry.count < Self.limit
+        if allowed { entry.count += 1 }
+        spent.append(entry)
+        if spent.count > Self.remembered { spent.removeFirst() }
+        return allowed
     }
 }
 

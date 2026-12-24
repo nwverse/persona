@@ -35,6 +35,13 @@ interface PersonaModule {
     val feature: String? get() = null
 
     /**
+     * Whether this module is strictly opt-in (disabled by default): active ONLY when a live online connection
+     * explicitly announces both [ModuleRegistry.MODULES_MARKER] and [feature] (off before handshake, while
+     * disconnected/switching, and on older hubs without `modules`).
+     */
+    val defaultOff: Boolean get() = false
+
+    /**
      * Whether this module's pages stay registered when [feature] is off so the user can still read retained history
      * (`docs/architecture/core-and-modules.md`, #19128). [settingsPages], [menuActions] and [places] still follow
      * [ModuleRegistry.active].
@@ -94,7 +101,7 @@ interface ModuleServices {
     fun close() {}
 }
 
-/** The places a module can add actions to (#13433, #13847); the shell serves each through [LocalModuleActions] or Root. */
+/** The places a module can add actions to (#13433, #13847); the shell serves each through [ConversationMenuSlots] or Root. */
 enum class MenuSlot {
     /** The assistant's title menu, after Details (a place the module opens: `shell_places`). */
     AssistantTitle,

@@ -8,7 +8,10 @@ package node
 // calls that never prompt (`op --version`, `op whoami`) pass, and so does everything when a service-account token is
 // set; the rest is refused with the node and extension tools that keep the secret out of the model's context. What a
 // script does once it runs, the sessions the user starts themselves (their global hooks only report, globalhooks.go),
-// and any other program that starts `op` are not covered; docs/extensions/secret-providers.md says so.
+// and any other program that starts `op` are not covered; docs/extensions/secret-providers.md says so. The owner can
+// turn the guard off per machine (op_guard.go, #25340), and then this lets every call through (opBashVerdictOn). The
+// marker it reads is a file of the same user, so like the rest of this gate it stops an Agent's ordinary calls, not one
+// that sets out to disarm it.
 
 import (
 	"bytes"
@@ -30,17 +33,11 @@ var opGateOS = runtime.GOOS
 // carries it never opens a prompt. Persona does not use one, but an owner who does is not blocked.
 const opServiceAccountEnv = "OP_SERVICE_ACCOUNT_TOKEN"
 
-// opWrappers run the program named after them (with options of their own first, which are skipped).
-var opWrappers = map[string]bool{
-	"env": true, "sudo": true, "exec": true, "nohup": true, "time": true, "command": true, "nice": true,
-	"timeout": true, "stdbuf": true,
-}
+// opWrappers/opShellControls/opWrapperValues are the shared shell-wrapper classification in the neutral shellcmd
+// leaf; the Cua Driver gate (computer-use nodecua) follows the identical wrapper chains.
+var opWrappers = shellcmd.WrapperPrograms
 
-// opShellControls are shell keywords that can precede a command in a segment shellcmd.Split keeps whole.
-var opShellControls = map[string]bool{
-	"if": true, "then": true, "else": true, "elif": true, "while": true, "until": true, "do": true,
-	"!": true, "{": true, "}": true,
-}
+var opShellControls = shellcmd.ShellControlWords
 
 // stripLineContinuations removes POSIX backslash-newline line continuations so split tokens like `o\\\np`
 // are reassembled before fallback word matching.
@@ -203,24 +200,7 @@ func shellCommandString(words []string) (string, bool) {
 	return "", false
 }
 
-// opWrapperValues: the wrapper options that take the next word, by wrapper. An option not listed for that wrapper is
-// skipped alone (the safest reading of the command follows it), and an --option=value carries its value already.
-var opWrapperValues = map[string]map[string]bool{
-	"env": {
-		"-u": true, "--unset": true, "-C": true, "--chdir": true, "-S": true, "--split-string": true,
-	},
-	"sudo": {
-		"-g": true, "--group": true, "-p": true, "--prompt": true, "-h": true, "--host": true,
-		"-u": true, "--user": true, "-r": true, "--role": true, "-t": true, "--type": true,
-		"-U": true, "--other-user": true, "-D": true, "-R": true, "--chroot": true,
-		"-C": true, "--close-from": true, "-T": true, "--command-timeout": true,
-	},
-	"exec":    {"-a": true, "--argv0": true},
-	"nice":    {"-n": true, "--adjustment": true},
-	"timeout": {"-s": true, "--signal": true, "-k": true, "--kill-after": true},
-	"stdbuf":  {"-i": true, "-o": true, "-e": true, "--input": true, "--output": true, "--error": true},
-	"time":    {"-f": true, "--format": true, "-o": true, "--output": true},
-}
+var opWrapperValues = shellcmd.WrapperValueOptions
 
 // opCallText looks like an op command somewhere in a command that shellcmd cannot follow: only then is it refused
 // without being read.
@@ -613,6 +593,15 @@ func opBashVerdict(cmd string) string {
 			"`personad tool secret_store --from-file -` to write one."
 	}
 	return ""
+}
+
+// opBashVerdictOn is opBashVerdict for the node whose directory is nodeDir: nothing is refused while the owner has the
+// guard off on that machine (op_guard.go opGuardAllowed, #25340).
+func opBashVerdictOn(nodeDir, cmd string) string {
+	if opGuardAllowed(nodeDir) {
+		return ""
+	}
+	return opBashVerdict(cmd)
 }
 
 // opAllowed: the calls that never open an approval. Everything else is refused.

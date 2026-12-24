@@ -17,6 +17,9 @@ struct SettingsView: View {
     @State private var confirmUnpair = false
     @State private var showPair = false
     @State private var search = ""
+    #if os(iOS) && canImport(PersonaIntegrations)
+    @State private var integrationsHost = IntegrationsHost()
+    #endif
     #if !os(iOS)
     @State private var searchResults: [SettingsEntry] = []
     @State private var plugins: [HubExtension]?
@@ -88,6 +91,9 @@ struct SettingsView: View {
                 .navigationBarTitleDisplayMode(.large)
                 #endif
         }
+        #if os(iOS) && canImport(PersonaIntegrations)
+        .environment(integrationsHost)
+        #endif
     }
 
     /// Under vertical side bars (iPhone Duo outer display / open landscape, including `PadRoutes` compact cover), use
@@ -130,6 +136,9 @@ struct SettingsView: View {
         .themedPage()
         .modifier(SettingsSearchable(text: $search, prompt: String(localized: "Search Settings")))
         .onChange(of: search) { searchResults = SettingsCatalog.search(search, for: model) }
+        .onChange(of: [model.hubFeatures, model.hub?.currentFeatures ?? []]) {
+            if !search.isEmpty { searchResults = SettingsCatalog.search(search, for: model) }
+        }
     }
 
     // MARK: Settings home's rows: the registry's core entries only (#13395, `SettingsRegistryTests`)
@@ -327,7 +336,7 @@ struct SettingsView: View {
         }
         else if d.bool(forKey: "openCodexSettings") { p.append(SettingsPage.codex) }
         else if d.bool(forKey: "openClaudeSettings") { p.append(SettingsPage.claude) } // with its Blocked Config Folders
-        else if d.bool(forKey: "openConnectorMail") || d.bool(forKey: "addMail") { p.append(SettingsPage.mail) }
+        else if d.bool(forKey: "openConnectorMail") || d.bool(forKey: "addMail") { p.append(SettingsPage.mail()) }
         else if d.bool(forKey: "openMessagesSettings") { p.append(SettingsPage.messages) }
         else if d.bool(forKey: "openConnectorFeishu") { p.append(SettingsPage.feishu()) }
         else if d.bool(forKey: "openConnectorGitHub") { p.append(SettingsPage.connector("github")) }
@@ -411,9 +420,11 @@ enum SettingsPage: Hashable {
     case repositories
     case launcherQuota(String)
     #endif
-    case persona, themeColor, style, colorScheme, language, assistant, claude, codex, agy, devices, phoneData, mail, feishuBot, messages, notifications, storage, translation, modelConfiguration
+    case persona, themeColor, style, colorScheme, language, assistant, claude, codex, agy, devices, phoneData, feishuBot, messages, notifications, storage, translation, modelConfiguration
     /// Settings › Connectors › This iPhone › iPhone Control: the guided setup (#8199).
     case iphoneSetup
+    /// Settings › Connectors › Mail; `manager`: whose accounts are read and updated (nil: the current assistant's).
+    case mail(manager: String? = nil)
     /// Settings › Connectors › the chat connector; `manager`: whose (Messages' Settings names the default's, whose
     /// account its chats follow; nil: the current assistant's).
     case feishu(manager: String? = nil)
@@ -509,6 +520,11 @@ private struct SettingsDestinations: ViewModifier {
     func body(content: Content) -> some View {
         content
             .navigationDestination(for: SettingsPage.self) { destination($0).splitDetailPage() }
+            #if os(iOS) && canImport(PersonaIntegrations)
+            .navigationDestination(for: IntegrationDetailRoute.self) { route in
+                IntegrationDetailDestinationView(route: route).splitDetailPage()
+            }
+            #endif
             .navigationDestination(for: AssistantProfileRoute.self) { $0.destination.splitDetailPage() }
             .navigationDestination(for: MachineListRoute.self) { r in MachinesView(settingsScope: true, initialSection: r.section).splitDetailPage() }
             .navigationDestination(for: ModelLaunchersRoute.self) { r in ModelLaunchersView(route: r).splitDetailPage() }
@@ -537,7 +553,64 @@ private struct SettingsDestinations: ViewModifier {
         }
     }
 
+    // Keep routing exhaustive here, but build each family of destinations in its own Debug stack frame.
     @ViewBuilder private func page(for page: SettingsPage) -> some View {
+        switch page {
+        case .models, .advanced, .templates, .agents, .labs, .appearance, .about, .devExport, .meetingTapes,
+             .pairing, .computers, .persona, .themeColor, .style, .language, .layout, .conversationLayout,
+             .navigation, .sidebarPages, .knowledgeSelection, .colorScheme, .assistant, .assistantProfile,
+             .defaultPermissions, .claude, .codex, .agy:
+            preferencePage(page)
+        case .devices: DevicesView()
+        case .phoneData: PhoneDataView()
+        case .iphoneSetup:
+            #if os(iOS)
+            IPhoneSetupGate { IPhoneSetupView() }
+            #else
+            EmptyView()
+            #endif
+        case .mail(let manager): MailSettingsGate { MailAccountsView(inSheet: false, manager: manager) }
+        case .feishu(let manager): FeishuConnectorView(manager: manager)
+        case .connector(let id, let manager):
+            if id == "mail" {
+                MailSettingsGate { MailAccountsView(inSheet: false, manager: manager) }
+            } else if id == "imessage" {
+                MessagesConnectorView(manager: manager ?? model.assistantManagerID)
+            } else {
+                HubConnectorView(id: id, manager: manager)
+            }
+        case .feishuBot: LarkBotGate { FeishuBotView() }
+        #if os(iOS)
+        case .health:
+            if model.loadsHealth { WorkoutReportSettingsView() } else { Text("Health is switched off.") }
+        case .meetings:
+            if RecordingModule.allowance.offersWrites { MeetingSettingsView() } else { Text("Meeting recording is off on this hub.") }
+        case .alarms: AlarmsPage()
+        case .v2Category(let category): SettingsV2CategoryView(category: category)
+        case .repositories: RepositoriesCatalogPage()
+        case .launcherQuota(let name):
+            SettingsForm { LauncherQuotaSection(name: name) }
+                .themedGroupedPage()
+                .detailTitle(String(localized: "Quota"))
+        #endif
+        case .module(let id): Modules.registry.settingsEntry(id: id)?.page()
+        case .messages: MessagesSettingsView()
+        case .notifications: NotificationSettingsView()
+        case .storage: StorageView()
+        case .translation: TranslationSettingsView()
+        case .triage: TriageSettingsView()
+        case .standingAuthorizations: StandingAuthorizationsView()
+        case .agentFollowUp: AgentFollowUpView()
+        case .modelConfiguration: ModelConfigurationView()
+        case .hubs, .sshTunnel, .inAppTunnel, .localProxy, .cloudflareAccess, .hubAddresses, .managers, .manager,
+             .integrations, .connectors, .sent, .hub, .sharingLinks, .publishedPages, .skills, .plugins, .plugin,
+             .extensionSlot, .pluginPage, .subscriptions, .inboxSources, .sourcesGraph, .pluginMarket,
+             .marketExtension, .pluginMarkets, .channels, .channel:
+            servicePage(page)
+        }
+    }
+
+    @ViewBuilder private func preferencePage(_ page: SettingsPage) -> some View {
         switch page {
         case .models: ModelConfigurationView()
         case .advanced: SettingsAdvancedPage()
@@ -594,39 +667,12 @@ private struct SettingsDestinations: ViewModifier {
         case .claude: ClaudeSettingsView()
         case .codex: ClaudeSettingsView(agent: .codex)
         case .agy: ClaudeSettingsView(agent: .agy)
-        case .devices: DevicesView()
-        case .phoneData: PhoneDataView()
-        case .iphoneSetup:
-            #if os(iOS)
-            IPhoneSetupGate { IPhoneSetupView() }
-            #else
-            EmptyView()
-            #endif
-        case .mail: MailSettingsGate { MailAccountsView(inSheet: false) }
-        case .feishu(let manager): FeishuConnectorView(manager: manager)
-        case .connector(let id, let manager):
-            if id == "imessage" { MessagesConnectorView(manager: manager ?? model.assistantManagerID) } else { HubConnectorView(id: id, manager: manager) }
-        case .feishuBot: LarkBotGate { FeishuBotView() }
-        #if os(iOS)
-        case .health: WorkoutReportSettingsView()
-        case .meetings: MeetingSettingsView()
-        case .alarms: AlarmsPage()
-        case .v2Category(let category): SettingsV2CategoryView(category: category)
-        case .repositories: RepositoriesCatalogPage()
-        case .launcherQuota(let name):
-            SettingsForm { LauncherQuotaSection(name: name) }
-                .themedGroupedPage()
-                .detailTitle(String(localized: "Quota"))
-        #endif
-        case .module(let id): Modules.registry.settingsEntry(id: id)?.page()
-        case .messages: MessagesSettingsView()
-        case .notifications: NotificationSettingsView()
-        case .storage: StorageView()
-        case .translation: TranslationSettingsView()
-        case .triage: TriageSettingsView()
-        case .standingAuthorizations: StandingAuthorizationsView()
-        case .agentFollowUp: AgentFollowUpView()
-        case .modelConfiguration: ModelConfigurationView()
+        default: EmptyView()
+        }
+    }
+
+    @ViewBuilder private func servicePage(_ page: SettingsPage) -> some View {
+        switch page {
         case .hubs: HubsView()
         case .sshTunnel(let id): HubSSHTunnelPage(hubID: id)
         case .inAppTunnel(let id): HubInAppTunnelPage(hubID: id)
@@ -669,6 +715,7 @@ private struct SettingsDestinations: ViewModifier {
         case .channel(let id, let manager):
             // The Lark bot's channel goes with the hub's Lark module (#15995); every other channel is as it was.
             if id == LarkBotEntry.channelID { LarkBotGate { ChannelDetailView(id: id, manager: manager) } } else { ChannelDetailView(id: id, manager: manager) }
+        default: EmptyView()
         }
     }
 
@@ -684,6 +731,8 @@ struct PhoneDataView: View {
     @State private var statuses: [PhoneDataSource: PhoneAuthStatus] = [:]
     @State private var enabled: [PhoneDataSource: Bool] = [:]
     @State private var asking: PhoneDataSource?
+    @State private var relayRequests: [DeviceRelayConsentRequest] = []
+    @State private var relayApprovedCount = 0
     @StoredValue(ClipboardOffer.enabledKey) private var offerClipboard = false
 
     var body: some View {
@@ -694,7 +743,7 @@ struct PhoneDataView: View {
             if PhoneExtraModule.controlEntry.isOffered { IPhoneSetupEntry() }
             #endif
             Section {
-                ForEach(PhoneDataSource.onThisDevice) { s in
+                ForEach(PhoneDataSource.onThisDevice.filter { $0 != .health || model.loadsHealth }) { s in
                     HStack(spacing: Theme.Space.m) {
                         SourceIcon(source: s)
                         VStack(alignment: .leading, spacing: Theme.Space.xxs) {
@@ -721,6 +770,43 @@ struct PhoneDataView: View {
                 Text("Persona can read the data you turn on through phone_* tools; writes such as new events or reminders ask you on the phone first. Turning one on requests system permission; if you denied it before, you'll go to Settings. The hub can reach the phone only while Persona is in the foreground (or just moved to the background). iOS doesn't expose Messages, Notes, or third-party app data.")
                 #endif
             }
+            if (model.loadsHealth || relayConsentPreview),
+               model.hub?.activeHealthRelayRoute != nil || relayConsentPreview,
+               !relayRequests.isEmpty || relayApprovedCount > 0 || relayConsentPreview {
+                Section {
+                    ForEach(relayRequests) { request in
+                        VStack(alignment: .leading, spacing: Theme.Space.s) {
+                            Text("A connected assistant is asking to read Apple Health while Persona is open.")
+                                .font(Theme.Font.body)
+                            HStack(spacing: Theme.Space.m) {
+                                Spacer()
+                                Button("Deny", role: .cancel) { cancel(request.key) }
+                                    .lineLimit(1)
+                                Button("Allow") { approveRequest(request.key) }
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.vertical, Theme.Space.xxs)
+                    }
+                    if relayApprovedCount > 0 {
+                        HStack {
+                            Text("Allowed assistant connections on this Hub")
+                                .font(Theme.Font.label)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(verbatim: "\(relayApprovedCount)")
+                                .font(Theme.Font.label)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button("Stop Assistant Health Access", role: .destructive, action: stop)
+                            .lineLimit(1)
+                    }
+                } header: {
+                    Text("Assistant Health Access")
+                } footer: {
+                    Text("Allowed installations can request read-only summaries, records, changes and workouts while Persona is open. Persona never writes to Apple Health through this relay and never sends workout routes or heart-rate series.")
+                }
+            }
             #if os(iOS)
             // Sending the phone's clipboard to a computer (#3064): offered when the app comes back after copying.
             Section {
@@ -742,11 +828,30 @@ struct PhoneDataView: View {
         .themedPage()
         .navigationTitle(ConnectorText.device)
         .navigationBarTitleDisplayMode(.inline) // like the other connectors' pages
-        .task { refresh() }
+        .task {
+            refresh()
+            await reloadRelayConsent()
+        }
         // Back from the system's Settings, where a permission may have been given or taken away.
-        .onChange(of: phase) { _, p in if p == .active { refresh() } }
+        .onChange(of: phase) { _, p in
+            if p == .active {
+                refresh()
+                Task { await reloadRelayConsent() }
+            }
+        }
         // Re-read if background HealthKit lost-flag recovery restores access while this page is open.
         .onReceive(NotificationCenter.default.publisher(for: .phoneAccessAnswered)) { _ in refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: .healthRelayConsentChanged)) { _ in
+            Task { await reloadRelayConsent() }
+        }
+    }
+
+    private var relayConsentPreview: Bool {
+        #if DEBUG
+        UserDefaults.standard.bool(forKey: "health-relay-consent-preview")
+        #else
+        false
+        #endif
     }
 
     private func isOn(_ s: PhoneDataSource) -> Bool {
@@ -757,11 +862,50 @@ struct PhoneDataView: View {
         statuses[s] ?? PhoneAuthorization.status(s)
     }
 
+    private func cancel(_ key: DeviceRelayConsentKey) {
+        Task { await DeviceRelayConsent.shared.deny(key); await reloadRelayConsent() }
+    }
+
+    private func approveRequest(_ key: DeviceRelayConsentKey) {
+        Task { await DeviceRelayConsent.shared.approve(key); await reloadRelayConsent() }
+    }
+
+    private func stop() {
+        Task {
+            guard let route = model.hub?.activeHealthRelayRoute else { return }
+            await DeviceRelayConsent.shared.revokeRoute(route)
+            model.hub?.stopHealthRelay(notifyHub: true, forgetConsent: false)
+            model.refreshHealthRelays()
+            await reloadRelayConsent()
+        }
+    }
+
     private func refresh() {
-        for s in PhoneDataSource.onThisDevice { statuses[s] = PhoneAuthorization.status(s) }
+        for s in PhoneDataSource.onThisDevice where s != .health || model.loadsHealth { statuses[s] = PhoneAuthorization.status(s) }
+    }
+
+    @MainActor
+    private func reloadRelayConsent() async {
+        if relayConsentPreview {
+            let route = DeviceRelayRoute(accountID: "preview-account", hubID: "preview-hub", deviceID: "preview-device")
+            let key = DeviceRelayConsentKey(route: route, managerID: "preview-manager",
+                                            installationID: String(repeating: "p", count: 64), generation: 1,
+                                            channel: "health-read")
+            relayRequests = [DeviceRelayConsentRequest(key: key, requestedAt: Date())]
+            relayApprovedCount = 1
+            return
+        }
+        guard let route = model.hub?.activeHealthRelayRoute else {
+            relayRequests = []
+            relayApprovedCount = 0
+            return
+        }
+        relayRequests = await DeviceRelayConsent.shared.requests(for: route)
+        relayApprovedCount = await DeviceRelayConsent.shared.grants(for: route).count
     }
 
     private func set(_ s: PhoneDataSource, _ on: Bool) async {
+        guard s != .health || model.loadsHealth else { return }
         defer {
             model.registerPhone() // what the hub may call follows the switch
             #if os(iOS)
@@ -780,6 +924,7 @@ struct PhoneDataView: View {
             asking = nil
             statuses[s] = st
         }
+        guard s != .health || model.loadsHealth else { return }
         if st.isUsable {
             s.isEnabled = true
             enabled[s] = true
@@ -1448,7 +1593,9 @@ extension PairView {
         let trimmedURL = url.trimmingCharacters(in: .whitespaces)
         let trimmedToken = link?.config.token ?? token.trimmingCharacters(in: .whitespaces)
         guard let u = link?.config.url ?? URL(string: trimmedURL) else { return }
-        let config = ServerConfig(url: u, token: trimmedToken, access: HubAccess(clientID: accessID, clientSecret: accessSecret))
+        let preserved = link?.config ?? (scannedLink?.config.url == u && scannedLink?.config.token == trimmedToken ? scannedLink?.config : nil)
+        let config = ServerConfig(url: u, token: trimmedToken, access: HubAccess(clientID: accessID, clientSecret: accessSecret),
+                                  spkiPin: preserved?.spkiPin, spkiPinNext: preserved?.spkiPinNext)
         let effective: PairingLink
         if var given = link {
             given.config = config
@@ -1657,11 +1804,19 @@ struct SettingsSwitchRow: View {
     var titleLines: Int? = nil
     /// On the switch itself, where UI tests look for it (`app.switches[…]`).
     var accessibilityID: String? = nil
+    /// A Labs feature's stage, shown under the name (`FeatureStageMark`); none elsewhere.
+    var stage: FeatureStageMark? = nil
+    /// Set when the owner chose this one themselves: a person mark under the name, read as this.
+    var ownChoiceLabel: String? = nil
     @Binding var isOn: Bool
 
     var body: some View {
         if AppStyle.current.usesBeautifulUI {
-            BUIListRow(title, detail: detail, detailLines: .max) { IconTile(symbol, tint: tint) } trailing: {
+            BUIListRow(title, detail: detail, detailLines: .max,
+                       marks: stage.map { [BUIPill($0.text, tone: $0.inDevelopment ? .orange : .accent)] } ?? [],
+                       markSymbol: ownChoiceLabel == nil ? nil : Theme.Icon.user, markLabel: ownChoiceLabel) {
+                IconTile(symbol, tint: tint)
+            } trailing: {
                 Toggle(title, isOn: $isOn).labelsHidden().accessibilityIdentifier(accessibilityID ?? "")
             }
             .accessibilityElement(children: .contain)
@@ -1671,6 +1826,7 @@ struct SettingsSwitchRow: View {
                     if let detail {
                         VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                             Text(title).lineLimit(titleLines)
+                            if stage != nil || ownChoiceLabel != nil { marks }
                             Text(detail).font(Theme.Font.caption).foregroundStyle(.secondary)
                         }
                     } else {
@@ -1681,6 +1837,20 @@ struct SettingsSwitchRow: View {
                 }
             }
             .accessibilityIdentifier(accessibilityID ?? "")
+        }
+    }
+}
+
+extension SettingsSwitchRow {
+    /// The stage chip and the person mark, in the plain style.
+    private var marks: some View {
+        HStack(spacing: Theme.Space.xs) {
+            if let stage {
+                Chip(text: stage.text, look: stage.inDevelopment ? .tint(Theme.caution.opacity(0.14), text: Theme.cautionText) : .tint(Theme.accent))
+            }
+            if let ownChoiceLabel {
+                ThemedIcon(Theme.Icon.user).font(Theme.Font.caption).foregroundStyle(.secondary).accessibilityLabel(ownChoiceLabel)
+            }
         }
     }
 }

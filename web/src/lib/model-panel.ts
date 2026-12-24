@@ -13,6 +13,7 @@ import { familyBlocks, type PanelBlock } from "./model-families";
 import type { ModelGroupRule } from "./model-group-rules";
 import type { SpeedOption } from "./session-speed";
 import { defaultVariant, groupVariants, variantName } from "./model-variant-groups";
+import { isAgyAccount, modelKey } from "./agy-account-group";
 
 export function speedLabel({ id, name }: SpeedOption): string {
   if (id === "standard") return t("ui-modelpanel.speed_standard");
@@ -33,6 +34,8 @@ export interface PanelPrice {
 
 /** One model of a provider, as the panel shows and picks it. */
 export interface PanelModel {
+  /** Owner reported by the gateway, separate from the provider. */
+  owner?: string;
   /** Hub-reported model-specific unavailability; other models stay pickable. */
   unavailable?: string;
   /** What a pick sends (Claude Code's aliases too: opus, sonnet…). */
@@ -115,6 +118,8 @@ export interface PanelProvider {
   locked?: string;
   /** None of its models can be picked here (another engine, out of the computer's scope…): the reason, on each row. */
   unavailable?: string;
+  /** Explicitly reported as signed out on the target computer: grayed out, disabled, and badged "Not signed in". */
+  notLoggedIn?: boolean;
   /** Hub-reported subscription reset; its unavailable launcher stays disabled and explains when it recovers. */
   unavailableUntil?: string;
   /** It takes a model ID typed by hand: a search that names no listed model offers "Use “…”" in this group. */
@@ -130,6 +135,7 @@ export interface PanelProvider {
 
 /** A setup: what a pick applies, what a favorite or a recent entry keeps. */
 export interface PanelConfig {
+  machineId?: string;
   /** Explicit execution dimensions supplied by the hub, retained across picker edits. */
   runtime?: string;
   channel?: string;
@@ -145,6 +151,8 @@ export interface PanelState {
   current: PanelConfig | null;
   /** The Model settings effort is display only for all picks or for AGY picks. */
   currentEffortDisplayOnly?: "all" | "agy";
+  /** An independent effort chosen while this turn is running, not yet effective. */
+  pendingEffort?: string;
   /** A switch accepted for the next message (#5035, #5033). */
   pending?: PanelConfig | null;
   /** Providers whose models switch without a restart: the Recommended group is the current model, then their other models. */
@@ -153,6 +161,8 @@ export interface PanelState {
   busy?: string;
   /** A warning line on top of the list (a pending switch's consequence). */
   note?: string;
+  /** A plain line on top of the list that stops no pick (a model waiting for the turn to end, #38181). */
+  hint?: string;
   /** The choice is for an Agent that hasn't started yet (New Agent): no Recommended group, as Cindy's new task has none;
    *  the model picked stays in its provider's group. */
   starting?: boolean;
@@ -184,12 +194,13 @@ export const overrideKey = (provider: string, model: string) => `${provider}\n${
 
 /** A setup without empty effort or speed values. */
 export function cleanSetup(c: PanelConfig): PanelConfig {
-  return { provider: c.provider, model: c.model, ...(c.runtime ? { runtime: c.runtime } : {}), ...(c.channel ? { channel: c.channel } : {}), ...(c.effort ? { effort: c.effort } : {}), ...(c.speed ? { speed: c.speed } : {}) };
+  return { provider: c.provider, model: c.model, ...(c.machineId ? { machineId: c.machineId } : {}), ...(c.runtime ? { runtime: c.runtime } : {}), ...(c.channel ? { channel: c.channel } : {}), ...(c.effort ? { effort: c.effort } : {}), ...(c.speed ? { speed: c.speed } : {}) };
 }
 
 /** The same setup: provider, model, effort and speed all alike. Legacy saved setups without speed are Standard. */
 export function sameSetup(a: PanelConfig | null | undefined, b: PanelConfig | null | undefined): boolean {
   if (!a || !b) return false;
+  if (a.machineId !== b.machineId) return false;
   return (a.runtime || "") === (b.runtime || "") && (a.channel || "") === (b.channel || "") && a.provider === b.provider && a.model === b.model && (a.effort || "") === (b.effort || "") && (a.speed || "standard") === (b.speed || "standard");
 }
 
@@ -251,6 +262,7 @@ export function followDefaultRow(m: PanelModel, runs: string, o: { own?: boolean
   if (m.id !== LAUNCHER_DEFAULT_MODEL_ID || m.custom) return m;
   const { description, ...row } = m;
   const out: PanelModel = { ...row, name: t("ui-modelpanel.default_row"), providerDefault: true };
+  if (!o.own) delete out.owner;
   let note = o.own ? description : undefined;
   if (note && runs && (note === runs || note.startsWith(`${runs} · `))) note = note.slice(runs.length + 3);
   note = localizeModelDescription(note);
@@ -291,13 +303,14 @@ const takes = (model: Pick<PanelModel, "efforts">, effort: string | undefined) =
  * else none: the model's own default (a start's draft, #13764). New agy starts use their native effort unless the user picks one. Speed comes from the
  * override when offered.
  */
-export function rowSetup(provider: Pick<PanelProvider, "id" | "models" | "runtime" | "channel"> & { engine?: string }, model: PanelModel, state: Pick<PanelState, "current" | "currentEffortDisplayOnly" | "starting">, override?: PanelOverride): PanelConfig {
+export function rowSetup(provider: Pick<PanelProvider, "id" | "models" | "runtime" | "channel"> & { engine?: string }, model: PanelModel, state: Pick<PanelState, "current" | "currentEffortDisplayOnly" | "starting" | "pendingEffort">, override?: PanelOverride): PanelConfig {
   const current = state.current;
   const now = runsNow(provider, model, current);
   const displayOnly = state.currentEffortDisplayOnly === "all" || (state.currentEffortDisplayOnly === "agy" && provider.engine === "agy");
   const currentEffort = displayOnly ? undefined : current?.effort;
   // a running conversation's switch keeps its effort (#26534); a start's draft keeps none (#13764: a model starts at its own)
-  const kept = state.starting || currentEffort === AUTO_EFFORT ? undefined : currentEffort;
+  const selected = state.pendingEffort ?? currentEffort;
+  const kept = state.starting || selected === AUTO_EFFORT ? undefined : selected;
   const effort = now ? (state.starting ? takes(model, currentEffort) : currentEffort) : takes(model, override?.effort) ?? takes(model, kept);
   const speed = now && !state.starting ? current?.speed : takesSpeed(model, now ? current?.speed : override?.speed);
   const route = now && (current?.runtime || current?.channel) ? current : undefined;
@@ -343,9 +356,22 @@ export function rowCustomizable(row: Pick<PanelRow, "kind" | "current" | "provid
 }
 
 /** The search (every word, any case): the model's name, id, the model it stands for, the spellings folded into it, its
- *  description, the provider's name. */
-export function matchesQuery(provider: Pick<PanelProvider, "name">, model: Pick<PanelModel, "id" | "name" | "resolved" | "aliases" | "description">, query: string): boolean {
-  return matches([model.name, model.id, model.resolved, ...(model.aliases ?? []), model.description, provider.name], query);
+ *  description, reported owner and the provider name. */
+export function matchesQuery(provider: Pick<PanelProvider, "name"> & { id?: string }, model: Pick<PanelModel, "id" | "name" | "resolved" | "aliases" | "description" | "owner">, query: string): boolean {
+  return matches([model.name, model.id, model.resolved, ...(model.aliases ?? []), model.description, model.owner, provider.name,
+    isAgyAccount(provider.id) ? provider.id : undefined], query);
+}
+
+function matchingAccountModels(providers: PanelProvider[], query: string) {
+  const keys = new Set<string>();
+  if (!query) return keys;
+  for (const provider of providers) {
+    if (!isAgyAccount(provider.id)) continue;
+    for (const model of provider.models ?? []) {
+      if (!model.providerDefault && matchesQuery(provider, model, query)) keys.add(modelKey({ model }));
+    }
+  }
+  return keys;
 }
 
 // ── thinking levels listed as models ─────────────────────────────────────────
@@ -419,6 +445,23 @@ function chosenLevel(provider: PanelProvider, levels: PanelModel[], state: Pick<
   return picked && !picked.unavailable ? picked : defaultLevel(levels);
 }
 
+/** The setup that waits on the provider that runs (a model picked while the Agent works, #38181). A switch to another
+ *  provider is drawn on its own. */
+function waitingOn(p: PanelProvider, state: Pick<PanelState, "current" | "pending">): PanelConfig | undefined {
+  const w = state.pending;
+  return w && w.provider === p.id && state.current?.provider === p.id ? w : undefined;
+}
+
+/** The level of `row` that waits (the effort column's clock): a folded row's level whose own ID waits, or the effort
+ *  picked with the model that waits. */
+export function waitingLevel(row: Pick<PanelRow, "provider" | "model"> | undefined, state: Pick<PanelState, "current" | "pending">): string | undefined {
+  const w = row && waitingOn(row.provider, state);
+  if (!row || !w) return undefined;
+  const level = row.model.variants?.levels.find((l) => isCurrentModel(l, w.model));
+  if (level) return level.effort;
+  return isCurrentModel(row.model, w.model) ? w.effort || undefined : undefined;
+}
+
 /** A provider's model rows (the search applied): one row per model, a model's levels folded into one (#12315). A
  *  folded row's pick sends its level's own ID and no effort beside it (the ID is the level, as an Agent's pick of one
  *  already does, lib/session-panel.ts pickPlan); the model that runs now keeps what runs. */
@@ -427,7 +470,9 @@ function modelRows(p: PanelProvider, models: PanelModel[], state: PanelState, ov
     if (levels.length === 1) {
       const m = levels[0];
       const override = overrides[overrideKey(p.id, m.id)];
-      return { key: `model:${p.id}\n${m.id}`, kind: "model" as const, provider: p, model: m, setup: rowSetup(p, m, state, override), current: runsNow(p, m, state.current), customized: Boolean(override) };
+      const current = runsNow(p, m, state.current);
+      const waits = !current && isCurrentModel(m, waitingOn(p, state)?.model);
+      return { key: `model:${p.id}\n${m.id}`, kind: "model" as const, provider: p, model: m, setup: rowSetup(p, m, state, override), current, customized: Boolean(override), ...(waits ? { waiting: true } : {}) };
     }
     const base = variantBase(levels[0])!;
     const override = overrides[overrideKey(p.id, base)];
@@ -435,7 +480,8 @@ function modelRows(p: PanelProvider, models: PanelModel[], state: PanelState, ov
     const model = foldVariants(levels, chosen);
     const current = levels.some((m) => runsNow(p, m, state.current));
     const setup = rowSetup(p, { ...chosen, efforts: [] }, state, override);
-    return { key: `model:${p.id}\n${base}`, kind: "model" as const, provider: p, model, setup, current, customized: Boolean(override) };
+    const waits = !current && levels.some((m) => isCurrentModel(m, waitingOn(p, state)?.model));
+    return { key: `model:${p.id}\n${base}`, kind: "model" as const, provider: p, model, setup, current, customized: Boolean(override), ...(waits ? { waiting: true } : {}) };
   });
 }
 
@@ -461,6 +507,7 @@ export interface PanelPreset {
 }
 
 export interface PanelRow {
+  accounts?: PanelRow[];
   /** Unique in the list. */
   key: string;
   /** A model of a provider's list (also in Recommended), a favorite's copy, a recent setup, "Use “…”" for a typed ID, or
@@ -476,6 +523,9 @@ export interface PanelRow {
   starredUid?: string;
   /** It runs now: the selected fill. */
   current: boolean;
+  /** It waits to run: the setup picked while the Agent works, on the provider that runs (#38181). A clock beside it; the
+   *  row that runs keeps its tick. */
+  waiting?: boolean;
   /** A model row with an override of its own. */
   customized: boolean;
   /** A preset row's preset (its name is the row's name). */
@@ -595,10 +645,13 @@ export function panelSections({ providers, state, view: chosen, query, favorites
   if (presetRows.length) out.push({ key: "presets", kind: "presets", rows: presetRows });
 
   const shown = providers.filter(inView);
+  const accountMatches = matchingAccountModels(shown, q);
   const groups = new Map<string, PanelRow[]>();
   for (const p of shown) {
     if (p.models === null) continue;
-    groups.set(p.id, modelRows(p, p.models.filter((m) => matchesQuery(p, m, q)), state, overrides));
+    const models = p.models.filter(model => matchesQuery(p, model, q)
+      || (isAgyAccount(p.id) && !model.providerDefault && accountMatches.has(modelKey({ model }))));
+    groups.set(p.id, modelRows(p, models, state, overrides));
   }
 
   if (view.kind === "all" && !state.starting && promote) {
@@ -630,7 +683,8 @@ export function panelSections({ providers, state, view: chosen, query, favorites
     // only in a provider that takes a pick here (an Agent's other launchers too, with the in-session switch, #5035), and
     // only when none of its models answers the search (by the model's own words, not the provider's name): a word that
     // names a listed model is a search, not an ID
-    if (typed && p.typable && !p.unavailable && !p.locked && validModelId(typed) && !p.models.some((m) => matchesQuery({ name: "" }, m, q))) {
+    if (typed && p.typable && !p.unavailable && !p.locked && validModelId(typed)
+        && !(isAgyAccount(p.id) && accountMatches.size) && !p.models.some((m) => matchesQuery({ name: "" }, m, q))) {
       const model: PanelModel = { id: typed, name: typed, efforts: [], custom: true };
       rows.push({ key: `typed:${p.id}\n${typed}`, kind: "typed", provider: p, model, setup: { provider: p.id, runtime: p.runtime, channel: p.channel, model: typed }, current: false, customized: false });
     }
@@ -677,7 +731,7 @@ export function engineChoices(providers: PanelProvider[], row: Pick<PanelRow, "k
     if (p.id === row.provider.id || p.engine === row.provider.engine || !p.models) continue;
     const m = p.models.find((x) => !x.custom && !x.providerDefault && [x.id, x.resolved].some((v) => v && ids.includes(v.toLowerCase())));
     if (!m) continue;
-    const blocked = rowBlock(p, state)?.reason;
+    const blocked = rowBlock(p, state, false, m)?.reason;
     const had = byEngine.get(p.engine);
     if (!had || (had.blocked !== undefined && blocked === undefined)) byEngine.set(p.engine, { engine: p.engine, provider: p, model: m, own: false, ...(blocked !== undefined ? { blocked } : {}) });
   }

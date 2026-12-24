@@ -109,7 +109,8 @@ test('the native fake answers port discovery and keeps serving the conversation'
 })
 
 test('native rewind preserves the prefix, resets watched history and persists through replacement exports', async (t) => {
-  const { node, transcript, rewind, calls, db } = await fixture(t)
+  const logs = []
+  const { node, transcript, rewind, calls, db } = await fixture(t, { runtimeOptions: { log: (line) => logs.push(String(line)) } })
   assert.equal(node.hello.caps.rewind, true)
   const initial = await node.peer.call('session.items', { session_id: SESSION })
   await node.peer.call('session.watch', { session_id: SESSION, since_seq: initial.to_seq })
@@ -119,6 +120,7 @@ test('native rewind preserves the prefix, resets watched history and persists th
   const page = await node.peer.call('session.items', { session_id: SESSION })
   assert.deepEqual(texts(page), ['Repeat', 'First answer'])
   assert.notEqual(page.history, initial.history)
+  assert.ok(logs.some((line) => line.startsWith('agy history rotate ') && /reason=structural-change/.test(line) && /field=cut/.test(line)), 'rewind rotation must log its cut trigger')
   await until('history reset pushed', () => node.all('session.items').some((batch) => batch.history === page.history))
   const result = await rewind({ occurrence: 1, prompts_after: 0 })
   assert.equal(result.prompt, 'Repeat')
@@ -232,6 +234,8 @@ test('a companion restart preserves an empty native trajectory with no steps fie
 const later = '2026-01-01T00:01:00Z'
 const visible = (page) => page.items.filter((item) => item.kind !== 'turn_duration')
 const texts = (page) => visible(page).map((item) => item.text)
+const firstCallAfter = (events, method, after) =>
+  events.findIndex((event, index) => index > after && event.method === method)
 
 test('a sent turn and equivalent export keep history, while a rewind still replaces it (#12014)', async (t) => {
   const { node, transcript, db, nativeFile, rewind } = await fixture(t, { promptPlan: [{ reply: 'Third answer' }] })
@@ -1081,8 +1085,12 @@ test('committed_to_seq stays anchored during projected tail and clears monotonic
   )
   writeFileSync(nativeFile, JSON.stringify(snapshot))
   db.exec('UPDATE conversation_summaries SET step_count = 6')
-  await until('graduation rotates history', async () => (await node.peer.call('session.items', { session_id: SESSION })).history !== idle.history)
+  await until('graduation clears committed_to_seq', async () => {
+    const page = await node.peer.call('session.items', { session_id: SESSION })
+    return page.committed_to_seq === undefined && page.to_seq === 6
+  })
   const graduated = await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(graduated.history, idle.history)
   assert.equal(graduated.committed_to_seq, undefined)
   assert.ok(graduated.to_seq >= projected.committed_to_seq)
 
@@ -1154,10 +1162,11 @@ test('rewind by target_item_id aligns steps after an auto-refusal notice and cle
   writeFileSync(nativeFile, JSON.stringify(snap0))
   db.exec('UPDATE conversation_summaries SET step_count = 2')
 
+  const beforeNotice = await node.peer.call('session.items', { session_id: SESSION })
   await node.peer.call('session.modes', { session_id: SESSION, permission_mode: 'auto' })
   const withNotice = await node.peer.call('session.items', { session_id: SESSION })
   assert.ok(withNotice.items.some((item) => item.kind === 'notice'), 'auto-refusal notice must be present')
-  assert.ok(withNotice.history.includes(':auto-refusal:2'))
+  assert.equal(withNotice.history, beforeNotice.history, 'a transient auto-refusal notice must not rotate history')
 
   // Append two consecutive user turns after the notice (step 2 = Second, step 3 = Steered, step 4 = Third answer,
   // step 5 = Fourth, step 6 = Fourth answer) so an unshifted hit.seq match would hit step 3 instead of step 2!
@@ -1301,4 +1310,83 @@ test('a failed RevertToCascadeStep preserves TURN_COMPLETION, client_msg_id, and
   assert.equal(ok.input_cleared, true)
   assert.equal(readFileSync(completionFile, 'utf8').trim(), '', 'successful rewind clears TURN_COMPLETION')
   assert.deepEqual(texts(await items()), records.map((r) => r.content))
+})
+
+const postRewindSendCases = [
+  { label: 'directly', reply: 'After rewind' },
+  { label: 'after a mode change', change: { permission_mode: 'auto' }, rpc: 'session/set_mode', reply: 'After mode change' },
+  { label: 'after a model change', change: { model: 'test-model' }, rpc: 'session/set_model', reply: 'After model change' },
+]
+
+for (const sendCase of postRewindSendCases) {
+  test(`a successful rewind reloads the ACP stream before the next prompt ${sendCase.label} (#39770)`, async (t) => {
+    const { node, rewind, calls, row, runtime } = await fixture(t, {
+      promptPlan: [{ reply: sendCase.reply, export: true }],
+      trackNative: true,
+    })
+    await rewind()
+    const revertAt = calls().findLastIndex((call) => call.method === 'RevertToCascadeStep')
+    assert.ok(revertAt >= 0, 'rewind must invoke RevertToCascadeStep')
+
+    if (sendCase.change) {
+      await node.peer.call('session.modes', { session_id: SESSION, ...sendCase.change })
+      const changeAt = firstCallAfter(calls(), sendCase.rpc, revertAt)
+      assert.ok(changeAt > revertAt, `${sendCase.rpc} must run after the rewind`)
+    }
+
+    await node.peer.call('session.send', { session_id: SESSION, text: 'Third' })
+    await until('next prompt recorded after rewind', () => firstCallAfter(calls(), 'session/prompt', revertAt) >= 0)
+
+    const events = calls()
+    const promptAt = firstCallAfter(events, 'session/prompt', revertAt)
+    const resumeAt = firstCallAfter(events, 'session/resume', revertAt)
+    assert.ok(promptAt > revertAt, 'the follow-up turn must reach session/prompt')
+    assert.ok(resumeAt > revertAt && resumeAt < promptAt,
+      'a successful rewind must evict loadedSessions so the next load resumes the ACP stream before prompting')
+    await until('post-rewind turn settles as done', () =>
+      runtime.idle() && row()?.status === 'done' && row()?.last_text === sendCase.reply)
+  })
+}
+
+test('a failed RevertToCascadeStep keeps the loaded ACP session (#39770)', async (t) => {
+  const { node, rewind, calls, row, runtime } = await fixture(t, {
+    fail: true,
+    promptPlan: [{ reply: 'After failed revert', export: true }],
+    trackNative: true,
+  })
+  await assert.rejects(rewind(), /Native rewind refused/)
+  const revertAt = calls().findLastIndex((call) => call.method === 'RevertToCascadeStep')
+
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Third' })
+  await until('prompt recorded after failed revert', () => firstCallAfter(calls(), 'session/prompt', revertAt) >= 0)
+
+  const events = calls()
+  const promptAt = firstCallAfter(events, 'session/prompt', revertAt)
+  const resumeAt = firstCallAfter(events, 'session/resume', revertAt)
+  assert.ok(promptAt > revertAt, 'the follow-up turn must reach session/prompt')
+  assert.equal(resumeAt, -1, 'a failed native revert must not evict the loaded session or force another session/resume')
+  await until('turn after failed revert settles as done', () =>
+    runtime.idle() && row()?.status === 'done' && row()?.last_text === 'After failed revert')
+})
+
+test('a post-revert validation failure still evicts the loaded ACP session (#39770)', async (t) => {
+  const { node, rewind, calls, row, runtime } = await fixture(t, {
+    badAfterRevertLength: true,
+    promptPlan: [{ reply: 'After partial revert', export: true }],
+    trackNative: true,
+  })
+  await assert.rejects(rewind(), /Reload its history/)
+  const revertAt = calls().findLastIndex((call) => call.method === 'RevertToCascadeStep')
+
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Third' })
+  await until('prompt recorded after partial revert', () => firstCallAfter(calls(), 'session/prompt', revertAt) >= 0)
+
+  const events = calls()
+  const promptAt = firstCallAfter(events, 'session/prompt', revertAt)
+  const resumeAt = firstCallAfter(events, 'session/resume', revertAt)
+  assert.ok(promptAt > revertAt, 'the follow-up turn must reach session/prompt')
+  assert.ok(resumeAt > revertAt && resumeAt < promptAt,
+    'RevertToCascadeStep already mutated the cascade, so later validation failure must not leave the dirty stream cached')
+  await until('turn after partial revert settles as done', () =>
+    runtime.idle() && row()?.status === 'done' && row()?.last_text === 'After partial revert')
 })

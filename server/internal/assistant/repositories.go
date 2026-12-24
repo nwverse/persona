@@ -2,20 +2,18 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"slices"
-	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/gitlabhost"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
+	"github.com/nwverse/persona/server/internal/assistant/repomirrors"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/repositorywire"
 )
 
 const repositoriesKey = "assistant.repositories"
@@ -105,79 +103,36 @@ type repositoryProblem string
 
 func (e repositoryProblem) Error() string { return string(e) }
 
-func repositoryText(value string, max int) bool {
-	return utf8.ValidString(value) && utf8.RuneCountInString(value) <= max && !strings.ContainsFunc(value, func(r rune) bool {
-		return unicode.IsControl(r) || unicode.In(r, unicode.Cf)
-	})
-}
+func repositoryText(value string, max int) bool { return repository.ValidMetadataText(value, max) }
 
 // binding normalizes an address for the built-in providers.
 func (in repositoryInput) binding() (RepositoryBinding, error) {
-	id, err := repository.Parse(in.URL, in.Provider)
-	if err != nil {
-		return RepositoryBinding{}, repositoryProblem("remote")
+	id, clone, name, prob := repository.ResolveBindingIdentity(in.URL, in.Provider, in.CloneURL, false, in.Name, repositoryNameMax)
+	if prob != "" {
+		return RepositoryBinding{}, repositoryProblem(prob)
 	}
-	out := RepositoryBinding{Identity: id}
-	if in.CloneURL != nil {
-		transport, err := repository.CloneTransport(*in.CloneURL, id)
-		if err != nil {
-			return out, repositoryProblem("remote")
-		}
-		out.CloneURL = transport
-	}
-	return in.details(out)
+	in.Name = name
+	return in.details(RepositoryBinding{Identity: id, CloneURL: clone})
 }
 
 func (in repositoryInput) referenceBinding() (RepositoryBinding, error) {
-	id, err := repository.ParseReference(in.URL)
-	if err != nil || in.Provider != "" && in.Provider != repository.ReferenceProvider {
-		return RepositoryBinding{}, repositoryProblem("remote")
+	id, clone, name, prob := repository.ResolveBindingIdentity(in.URL, in.Provider, in.CloneURL, true, in.Name, repositoryNameMax)
+	if prob != "" {
+		return RepositoryBinding{}, repositoryProblem(prob)
 	}
-	out := RepositoryBinding{Identity: id}
-	if in.CloneURL != nil {
-		clone, err := repository.CloneTransport(*in.CloneURL, id)
-		if err != nil {
-			return out, repositoryProblem("remote")
-		}
-		out.CloneURL = clone
-	} else if in.URL != id.CanonicalURL {
-		out.CloneURL = in.URL
-	}
-	if strings.TrimSpace(in.Name) == "" {
-		in.Name = repositoryPathName(id.Path)
-	}
-	return in.details(out)
+	in.Name = name
+	return in.details(RepositoryBinding{Identity: id, CloneURL: clone})
 }
 
-func repositoryPathName(path string) string {
-	name := path[strings.LastIndex(path, "/")+1:]
-	return name[:min(len(name), repositoryNameMax)]
-}
+func repositoryPathName(path string) string { return repository.PathName(path, repositoryNameMax) }
 
 // details are in's name, purpose and aliases on out, checked.
 func (in repositoryInput) details(out RepositoryBinding) (RepositoryBinding, error) {
-	out.Name, out.Purpose = strings.TrimSpace(in.Name), strings.TrimSpace(in.Purpose)
-	if !repositoryText(out.Name, repositoryNameMax) || !repositoryText(out.Purpose, 500) || len(in.Aliases) > 10 {
-		return out, repositoryProblem("metadata")
+	name, purpose, aliases, wf, prob := repository.ValidateBindingDetails(in.Name, in.Purpose, in.Aliases, in.TaskWorkflow, in.AgentCheckURL, repositoryNameMax)
+	if prob != "" {
+		return out, repositoryProblem(prob)
 	}
-	for _, alias := range in.Aliases {
-		alias = strings.TrimSpace(alias)
-		if alias == "" || !repositoryText(alias, 80) {
-			return out, repositoryProblem("metadata")
-		}
-		if !slices.ContainsFunc(out.Aliases, func(v string) bool { return strings.EqualFold(v, alias) }) {
-			out.Aliases = append(out.Aliases, alias)
-		}
-	}
-	wf, wfErr := repository.NormalizeTaskWorkflow(in.TaskWorkflow)
-	if wfErr != "" {
-		return out, repositoryProblem("metadata")
-	}
-	out.TaskWorkflow = wf
-	if in.AgentCheckURL != "" && !repository.ValidAgentCheckURL(in.AgentCheckURL) {
-		return out, repositoryProblem("agent_check_url")
-	}
-	out.AgentCheckURL = in.AgentCheckURL
+	out.Name, out.Purpose, out.Aliases, out.TaskWorkflow, out.AgentCheckURL = name, purpose, aliases, wf, in.AgentCheckURL
 	return out, nil
 }
 
@@ -263,20 +218,9 @@ func (s *Service) saveRepository(ctx context.Context, id string, binding Reposit
 		}
 		binding.ID = id
 		if index >= 0 {
-			previous := doc.Repositories[index]
-			if previous.Identity == binding.Identity {
-				if !previous.VerifiedAt.IsZero() {
-					binding.VerifiedAt = previous.VerifiedAt
-				}
-				if binding.CloneURL == "" {
-					binding.CloneURL = previous.CloneURL
-				}
-			}
-			if previous.CanonicalURL != binding.CanonicalURL {
-				binding.AgentCheckURL = ""
-			} else if binding.AgentCheckURL == "" {
-				binding.AgentCheckURL = previous.AgentCheckURL
-			}
+			p := doc.Repositories[index]
+			binding.VerifiedAt, binding.CloneURL, binding.AgentCheckURL = repository.PreserveBindingFields(
+				p.Identity, binding.Identity, p.VerifiedAt, binding.VerifiedAt, p.CloneURL, binding.CloneURL, p.AgentCheckURL, binding.AgentCheckURL)
 		}
 		if binding.Provider != repository.ReferenceProvider && binding.VerifiedAt.IsZero() {
 			if err := s.checkRepository(ctx, binding.Identity); err != nil {
@@ -306,6 +250,29 @@ func (s *Service) repositoryByID(ctx context.Context, id string) (RepositoryBind
 		}
 	}
 	return RepositoryBinding{}, repositoryProblem("not_found")
+}
+
+// repoMirrors is the mirror component, made on first use for a Service a test builds as a literal too.
+func (s *Service) repoMirrors() *repomirrors.Component {
+	if c := s.repomirrorsComponent.Load(); c != nil {
+		return c
+	}
+	s.repomirrorsComponent.CompareAndSwap(nil, assembly.NewRepoMirrors(s, assembly.RepoMirrorsPorts{
+		ManagerIdentity:      s.managerIdentity,
+		MirrorSource:         s.repositoryMirrorSource,
+		WriteRepositoryError: repositoryError,
+	}))
+	return s.repomirrorsComponent.Load()
+}
+
+// repositoryMirrorSource is the bound repository and the clone URL a mirror fetches.
+func (s *Service) repositoryMirrorSource(ctx context.Context, id string) (repositorywire.Identity, string, error) {
+	binding, err := s.repositoryByID(ctx, id)
+	cloneURL := binding.CloneURL
+	if cloneURL == "" {
+		cloneURL = binding.Identity.CanonicalURL
+	}
+	return binding.Identity, cloneURL, err
 }
 
 func (s *Service) unbindRepository(ctx context.Context, id string) (string, error) {
@@ -357,8 +324,7 @@ func repositoryError(w http.ResponseWriter, err error) {
 	var provider *repository.ProviderError
 	switch {
 	case errors.As(err, &problem):
-		code = string(problem)
-		status = map[string]int{"store": 503, "remote": 400, "metadata": 400, "agent_check_url": 400, "duplicate": 409, "conflict": 409, "not_found": 404, "full": 409, "readonly": 403}[code]
+		code, status = string(problem), repository.ProblemHTTPStatus(string(problem))
 	case errors.As(err, &check):
 		code, status = check.Code, http.StatusUnprocessableEntity
 	case errors.As(err, &provider):
@@ -382,14 +348,7 @@ func repositoryBody(w http.ResponseWriter, r *http.Request, out any) bool {
 		repositoryError(w, repositoryProblem("readonly"))
 		return false
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
-	d := json.NewDecoder(r.Body)
-	d.DisallowUnknownFields()
-	if err := d.Decode(out); err != nil {
-		repositoryError(w, repositoryProblem("metadata"))
-		return false
-	}
-	if err := d.Decode(new(any)); err != io.EOF {
+	if !repository.DecodeStrictBody(w, r, out, 16<<10) {
 		repositoryError(w, repositoryProblem("metadata"))
 		return false
 	}

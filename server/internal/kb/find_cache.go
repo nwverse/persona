@@ -2,6 +2,7 @@ package kb
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"os"
 	"path/filepath"
@@ -12,9 +13,16 @@ import (
 	"time"
 )
 
-// findCacheBytes bounds what findCache keeps of the files' text (raw and lowercased); files beyond it are read every
-// time, as without the cache.
-const findCacheBytes = 64 << 20
+// Cache byte limits bound findCache's live heap across file texts and known entry snapshots. File texts use a
+// scan-resistant admit-until-full policy (default 64 MiB) so sequential full-archive searches do not evict hot entries;
+// directory listings stay resident across walks and are pruned only when directories are deleted, avoiding walk
+// thrashing on large archives. Limits can be overridden with KB_FIND_*_CACHE_BYTES or Engine.SetFindCacheLimits.
+const (
+	findCacheBytes             = 64 << 20
+	defaultFindKnownCacheBytes = int64(128 << 20)
+	findTextCacheEnvBytes      = "KB_FIND_TEXT_CACHE_BYTES"
+	findKnownCacheEnvBytes     = "KB_FIND_KNOWN_CACHE_BYTES"
+)
 
 // findSettle: a file changed this recently is not kept. A write within the same mtime tick and of the same size
 // would otherwise go unseen; once the mtime is this old, any later write gives a newer one.
@@ -44,6 +52,10 @@ type findText struct {
 // findCache is what Find keeps between searches: each file's text, and the entries of the lists while no JSON file
 // changed. Everything is checked against a fresh stat on every search, so results are those of reading every file.
 type findCache struct {
+	envOnce       sync.Once
+	maxTextBytes  atomic.Int64 // 0: findCacheBytes
+	maxKnownBytes atomic.Int64 // 0: defaultFindKnownCacheBytes
+
 	mu    sync.Mutex
 	gen   uint64
 	texts map[string]*findText
@@ -63,6 +75,59 @@ type findCache struct {
 
 	// reads counts the files text read from disk (tests tell by it what a search did not have to read).
 	reads atomic.Int64
+	// dirReads counts os.ReadDir calls performed by probeDir (tests verify steady-state walks do not thrash).
+	dirReads atomic.Int64
+	// knownOverBudget counts known-entry snapshots skipped because their estimated bytes exceeded maxKnownBytes.
+	knownOverBudget atomic.Int64
+}
+
+func (c *findCache) ensureEnvLimits() {
+	c.envOnce.Do(func() {
+		if c.maxTextBytes.Load() <= 0 {
+			c.maxTextBytes.Store(itemMetaEnvLimit(findTextCacheEnvBytes, int64(findCacheBytes)))
+		}
+		if c.maxKnownBytes.Load() <= 0 {
+			c.maxKnownBytes.Store(itemMetaEnvLimit(findKnownCacheEnvBytes, defaultFindKnownCacheBytes))
+		}
+	})
+}
+
+func (c *findCache) textLimit() int64 {
+	c.ensureEnvLimits()
+	if v := c.maxTextBytes.Load(); v > 0 {
+		return v
+	}
+	return int64(findCacheBytes)
+}
+
+func (c *findCache) knownLimit() int64 {
+	c.ensureEnvLimits()
+	if v := c.maxKnownBytes.Load(); v > 0 {
+		return v
+	}
+	return defaultFindKnownCacheBytes
+}
+
+// SetFindCacheLimits configures byte caps for findCache's file text and known-entry caches, immediately trimming
+// cached entries above the new bounds. Non-positive values restore the defaults.
+func (e *Engine) SetFindCacheLimits(textBytes, knownBytes int64) {
+	if textBytes <= 0 {
+		textBytes = int64(findCacheBytes)
+	}
+	if knownBytes <= 0 {
+		knownBytes = defaultFindKnownCacheBytes
+	}
+	c := &e.find
+	c.maxTextBytes.Store(textBytes)
+	c.maxKnownBytes.Store(knownBytes)
+	c.ensureEnvLimits()
+
+	c.mu.Lock()
+	c.trimTextsLocked(textBytes)
+	if c.known != nil && knownCacheBytes(c.metas, c.known) > knownBytes {
+		c.metas, c.known = nil, nil
+	}
+	c.mu.Unlock()
 }
 
 // dirWalk is what one walk of the data dir found (files). Shared and read-only, but for search, which the first
@@ -83,20 +148,23 @@ type dirListing struct {
 
 // dirEnt is a directory's child with what the searches would otherwise work out for every file on every search.
 type dirEnt struct {
-	name string
-	dir  bool
-	path string // the directory's path joined with name
-	rel  string // relative to the data dir, with slashes
-	// kind and id: the entry of a file Find reads (entryOf, shown); "" for any other file.
-	kind, id string
+	rel      string // relative to the data dir, with slashes
+	name, id string // slices of rel
+	// The kind is a fixed directory name at the start of rel. Zero for files Find skips.
+	kindLen uint8
+	dir     bool
 	// day: under a messages/ directory. moment: under moments/posts/ (Search reads the .md ones last). file: any
 	// other file a search may read: searchable, .md or .json and not a recording's segments.json (transcript.md has
 	// the same text), or a Moments .md.
 	day, file, moment bool
 }
 
-func newDirEnt(dir, rel, name string, isDir bool) dirEnt {
-	d := dirEnt{dir: isDir, path: filepath.Join(dir, name), rel: name}
+func (d *dirEnt) kind() string { return d.rel[:d.kindLen] }
+
+func (d *dirEnt) fullPath(root string) string { return filepath.Join(root, d.rel) }
+
+func newDirEnt(rel, name string, isDir bool) dirEnt {
+	d := dirEnt{dir: isDir, rel: name}
 	if rel != "" {
 		d.rel = rel + "/" + name
 	}
@@ -113,7 +181,7 @@ func newDirEnt(dir, rel, name string, isDir bool) dirEnt {
 	md := strings.HasSuffix(name, ".md")
 	d.file = !d.day && searchable(d.rel) && (md || strings.HasSuffix(name, ".json"))
 	if kind, id, ok := entryOf(d.rel); ok && shown(kind, d.rel) {
-		d.kind, d.id = kind, id
+		d.kindLen, d.id = uint8(len(kind)), id
 	}
 	return d
 }
@@ -126,28 +194,59 @@ func under(rel, sub string) bool {
 // listDir returns a directory's entries sorted by name, and whether they were read now rather than kept; rel is the
 // directory's path relative to the data dir ("" for itself). Called with walkMu held.
 func (c *findCache) listDir(dir, rel string) ([]dirEnt, bool) {
+	l := c.probeDir(dir, rel)
+	return l.ents, c.keepDir(dir, l)
+}
+
+// probeDir reads the cache without mutating it so sibling directories
+// can be checked concurrently. The walk owner publishes after the batch.
+func (c *findCache) probeDir(dir, rel string) *dirListing {
 	fi, err := os.Stat(dir)
 	if err != nil {
-		return nil, true
+		return &dirListing{}
 	}
 	st := fileStat{path: dir, mod: fi.ModTime().UnixNano(), size: fi.Size()}
 	if l := c.dirs[dir]; l != nil && l.stat == st {
-		l.gen = c.walkGen
-		return l.ents, false
+		return l
 	}
+	c.dirReads.Add(1)
 	des, err := os.ReadDir(dir)
 	ents := make([]dirEnt, len(des))
 	for i, d := range des {
-		ents[i] = newDirEnt(dir, rel, d.Name(), d.IsDir())
+		ents[i] = newDirEnt(rel, d.Name(), d.IsDir())
 	}
-	delete(c.dirs, dir)
+	l := &dirListing{ents: ents}
 	if err == nil && !settling(st) {
-		if c.dirs == nil {
-			c.dirs = map[string]*dirListing{}
-		}
-		c.dirs[dir] = &dirListing{stat: st, ents: ents, gen: c.walkGen}
+		l.stat = st
 	}
-	return ents, true
+	return l
+}
+
+func (c *findCache) pruneDirsLocked(gen uint64) bool {
+	pruned := false
+	for dir, l := range c.dirs {
+		if l.gen != gen {
+			delete(c.dirs, dir)
+			pruned = true
+		}
+	}
+	return pruned
+}
+
+func (c *findCache) keepDir(dir string, l *dirListing) bool {
+	l.gen = c.walkGen
+	if c.dirs[dir] == l {
+		return false
+	}
+	if l.stat.path == "" {
+		delete(c.dirs, dir)
+		return true
+	}
+	if c.dirs == nil {
+		c.dirs = map[string]*dirListing{}
+	}
+	c.dirs[dir] = l
+	return true
 }
 
 func (c *findCache) begin() uint64 {
@@ -159,12 +258,16 @@ func (c *findCache) begin() uint64 {
 
 // Recording text bypasses the disk cache: a journal may mask a newer physical
 // file without changing that file's stat. Other archive files keep their cache.
-func (e *Engine) searchText(p string, gen uint64, recording map[string]map[string][]byte) (*findText, fileStat, bool) {
+func (e *Engine) searchText(p string, gen uint64, recording *recordingSearchCache) (*findText, fileStat, bool) {
 	rel, err := filepath.Rel(e.Store.Dir, p)
 	if err == nil {
 		parts := strings.Split(filepath.ToSlash(rel), "/")
 		if len(parts) == 3 && parts[0] == KindRecording && (parts[2] == "meta.json" || parts[2] == "transcript.md") {
-			raw := recording[parts[1]][parts[2]]
+			var accepted map[string][]byte
+			if recording != nil {
+				accepted = recording.get(parts[1])
+			}
+			raw := e.Store.recordingSearchText(accepted, parts[2])
 			if raw == nil {
 				return nil, fileStat{}, false
 			}
@@ -176,6 +279,24 @@ func (e *Engine) searchText(p string, gen uint64, recording map[string]map[strin
 		}
 	}
 	return e.find.text(p, gen)
+}
+
+func (c *findCache) removeTextLocked(p string) {
+	old, ok := c.texts[p]
+	if !ok {
+		return
+	}
+	c.bytes -= old.cost()
+	delete(c.texts, p)
+}
+
+func (c *findCache) trimTextsLocked(limit int64) {
+	for p := range c.texts {
+		if int64(c.bytes) <= limit {
+			return
+		}
+		c.removeTextLocked(p)
+	}
 }
 
 // text returns a file's text and its stat, from the cache while the file is unchanged.
@@ -207,19 +328,18 @@ func (c *findCache) text(p string, gen uint64) (*findText, fileStat, bool) {
 	if !kept || settling(st) {
 		return t, st, true // changing while read, or just now: used once, not kept
 	}
-	n := t.cost()
+	cost := t.cost()
+	limit := c.textLimit()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if old := c.texts[p]; old != nil {
-		c.bytes -= old.cost()
-		delete(c.texts, p)
-	}
-	if c.bytes+n <= findCacheBytes {
+	c.removeTextLocked(p)
+	// Scan-resistant admit-until-full policy: keep existing hot files resident during sequential full-archive scans.
+	if int64(c.bytes)+int64(cost) <= limit {
 		if c.texts == nil {
 			c.texts = map[string]*findText{}
 		}
 		c.texts[p] = t
-		c.bytes += n
+		c.bytes += cost
 	}
 	return t, st, true
 }
@@ -300,15 +420,31 @@ func (c *findCache) prune(gen uint64) {
 	defer c.mu.Unlock()
 	for p, t := range c.texts {
 		if t.gen < gen {
-			c.bytes -= t.cost()
-			delete(c.texts, p)
+			c.removeTextLocked(p)
 		}
 	}
+}
+
+func knownCacheBytes(metas []fileStat, known map[string]Entry) int64 {
+	n := int64(len(metas)) * 96
+	for i := range metas {
+		n += int64(len(metas[i].path))
+	}
+	for k, en := range known {
+		n += int64(len(k)) + entryBytes(&en)
+	}
+	return n
 }
 
 // entries returns the lists' entries, built again by list unless metas (the JSON files' stats now) are those they
 // were built from. The map is shared: callers only read it.
 func (c *findCache) entries(metas []fileStat, list func() map[string]Entry) map[string]Entry {
+	return c.entriesContext(context.Background(), metas, list)
+}
+
+// entriesContext is entries with a cancellation check before the rebuilt map is published. A Find canceled while
+// recording metadata is being gathered must not leave a partial known map for later searches.
+func (c *findCache) entriesContext(ctx context.Context, metas []fileStat, list func() map[string]Entry) map[string]Entry {
 	c.mu.Lock()
 	if c.known != nil && slices.Equal(c.metas, metas) {
 		known := c.known
@@ -317,13 +453,31 @@ func (c *findCache) entries(metas []fileStat, list func() map[string]Entry) map[
 	}
 	c.mu.Unlock()
 	known := list()
+	if ctx.Err() != nil {
+		return known
+	}
 	for _, m := range metas {
 		if settling(m) {
 			return known // a file just written: build again next time
 		}
 	}
+	if ctx.Err() != nil {
+		return known
+	}
+	knownBytes := knownCacheBytes(metas, known)
+	limit := c.knownLimit()
+	withinBudget := knownBytes <= limit
+	if !withinBudget {
+		c.knownOverBudget.Add(1)
+	}
 	c.mu.Lock()
-	c.metas, c.known = metas, known
+	if ctx.Err() == nil {
+		if withinBudget {
+			c.metas, c.known = metas, known
+		} else {
+			c.metas, c.known = nil, nil
+		}
+	}
 	c.mu.Unlock()
 	return known
 }

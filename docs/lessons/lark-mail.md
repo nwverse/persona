@@ -196,6 +196,11 @@ Review follow-up: the optional projection isn't a required field for a whole pag
 
 ## Lark Open Platform bots (`docs/extensions/bots.md`)
 
+- Group enrollment authorizes a destination but cannot prove current membership (#38328). Even a public
+  group the bot has left can have readable metadata. Check the bot's own membership and group type at
+  dispatch, bind approvals to the pairing, and check a reply's exact parent chat. Only a refusal before
+  the write can return a standing send to review. An unknown receipt must retain its send claim.
+
 - A card tap can receive a queue receipt while Codex is still working. Keep the card's message ID until the terminal event so a slow delivery or a second tap cannot publish a premature answer.
 
 - A retry retains the original authority and privacy decision (#12609). Bind a reminder to the first ready owner's pairing generation and enforce it at the actual private-chat route, using the same snapshot for identity validation and recipient selection; checking status only in the assistant leaves a re-pairing gap. Health masking is sticky, unknown sources are hidden, and a bot attempt pins that route even if a companion appears later. The provider's one-hour UUID rule is at-most-once delivery, not a promise to return an old message ID: a fake that returns one tests only that fixture's receipt behavior. Treat definitive pre-transport refusal, no attempt and unknown acceptance as different outcomes.
@@ -374,6 +379,18 @@ grant makes a sync binding with the daily sync off. When two features ask the ow
 realtime audio, the calendar for the meetings the owner picks, #32149), share an authorization under way only with a
 caller whose scope it asks for, and let a new one ask for the scopes of the one under way too: otherwise the page the
 owner taps grants one feature and the other asks again, or the last one completed drops the other's scope.
+
+## lark-cli right after a wake (#33744)
+
+On macOS Go's timers count awake time only (`mach_absolute_time`), while the wall clock, and with it a token's expiry,
+runs on through a sleep. A poll that was due when the Mac fell asleep runs seconds after the wake, before the network is
+back, and after a long sleep its lark-cli first refreshes the user's token (single-use, above). Killed by its deadline
+in the middle of that refresh, lark-cli never stores the new pair; its next refresh is refused and it clears the user's
+sign-in. `server/extensions/lark/larkcli/wake.go` keeps every `Command.Run` from starting lark-cli for 30 s after a
+wake and gives a command that runs across a sleep the quiet plus its whole timeout. Anything else that starts a process
+which may refresh a token needs the same rule, not just its own timer. A wake is wall time running ahead of monotonic
+time between two samples; Windows' monotonic clock counts sleep, so nothing is seen there. Test it with an injected
+clock (`fakeClock` in `server/extensions/lark/larkcli/wake_test.go`), never with real sleeps.
 
 ## Message search: the last page is not the end (#28799)
 

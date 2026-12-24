@@ -1,11 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { daemonTarget, localCredential, parseListen, paseoHome } from '../lib/discover.js'
 
 test("the daemon is where its home's paseo.pid says, never a default port", (t) => {
-  const home = mkdtempSync('/tmp/ppd-')
+  const home = mkdtempSync(join(tmpdir(), 'ppd-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
   assert.deepEqual(daemonTarget(home), { target: undefined, listen: undefined, pid: undefined, serverId: undefined, running: false }, 'not running')
   writeFileSync(join(home, 'paseo.pid'), JSON.stringify({ pid: 42, listen: null }))
@@ -24,7 +25,7 @@ test("the daemon is where its home's paseo.pid says, never a default port", (t) 
 })
 
 test('daemonTarget rejects non-object pid files and invalid pid/serverId; parseListen rejects bracket whitespace and paseoHome expands ~', (t) => {
-  const home = mkdtempSync('/tmp/ppd-bad-')
+  const home = mkdtempSync(join(tmpdir(), 'ppd-bad-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
   for (const raw of ['null', '[]', '123', '"str"']) {
     writeFileSync(join(home, 'paseo.pid'), raw)
@@ -49,4 +50,19 @@ test('daemonTarget rejects non-object pid files and invalid pid/serverId; parseL
   assert.equal(parseListen('[ ]:8080'), null)
   assert.equal(parseListen('[::1 ]:8080'), null)
   assert.notEqual(paseoHome({ PASEO_HOME: '~' }), '~')
+})
+
+test("the daemon's private endpoint is paseo.pid's ownerEndpoint: a unix socket or a Windows named pipe", (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ppd-owner-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const pid = (extra) => writeFileSync(join(home, 'paseo.pid'), JSON.stringify({ pid: 42, listen: '127.0.0.1:7001', ...extra }))
+  pid({ ownerEndpoint: '/run/user/1000/paseo/owner-ab.sock' })
+  assert.deepEqual(daemonTarget(home).owner, { socketPath: '/run/user/1000/paseo/owner-ab.sock' })
+  assert.deepEqual(daemonTarget(home).target, { host: '127.0.0.1', port: 7001 }, 'the address it listens on is still told')
+  pid({ ownerEndpoint: '\\\\.\\pipe\\paseo-owner-ab' })
+  assert.deepEqual(daemonTarget(home).owner, { socketPath: '\\\\.\\pipe\\paseo-owner-ab' })
+  for (const ownerEndpoint of [undefined, null, '', 7, 'owner.sock', '127.0.0.1:7001']) {
+    pid({ ownerEndpoint })
+    assert.equal(daemonTarget(home).owner, undefined, `not an endpoint: ${ownerEndpoint}`)
+  }
 })

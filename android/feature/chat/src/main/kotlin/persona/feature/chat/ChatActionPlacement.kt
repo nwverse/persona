@@ -2,18 +2,12 @@ package persona.feature.chat
 
 import androidx.annotation.StringRes
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.key
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.compositionLocalOf
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import persona.core.contracts.UIPlacementAccess
 import persona.core.contracts.UIPlacementEditorState
 import persona.core.contracts.UIPlacementSnapshot
 import persona.core.contracts.generated.UIPlacementID
 import persona.core.contracts.generated.UIPlacementRegionID
 import persona.core.contracts.generated.UIPlacementVisibility
-import persona.core.designsystem.LocalWindowLayout
-import persona.core.moduleapi.LocalUIPlacementState
 import persona.core.moduleapi.PlacementAction
 import persona.core.moduleapi.SecondaryPlacementRegion
 import persona.core.moduleapi.UIPlacementFormFactor
@@ -63,11 +57,41 @@ enum class ComposerTool(val id: UIPlacementID, @StringRes val label: Int, val de
     }
 }
 
+/**
+ * Process-block region registration (#36137). The unified non-user background-activity fold switch is a two-state
+ * control (hidden folds, pinned expands) and defaults hidden; the conversation canvas binds its control in a later
+ * phase. Only the leaf the server binds to Android is declared here, so the registry stays in exact parity.
+ */
+enum class MessageProcessBlock(
+    val id: UIPlacementID,
+    val defaultVisibility: UIPlacementVisibility = UIPlacementVisibility.Hidden,
+) {
+    BackgroundActivity(UIPlacementID("core/message.background-activity"));
+
+    companion object {
+        val region = UIPlacementRegion(
+            UIPlacementRegionID("core/message.process-blocks"), entries.mapTo(mutableSetOf()) { it.id },
+        )
+    }
+}
+
+/**
+ * Effective visibility of the background-activity fold leaf for [form], or null when the Hub does not advertise the
+ * leaf for Android (an older Hub). The chat fold prefers this governed value over the legacy
+ * `assistant.main_background_folded` boolean (#36137). This is a direct snapshot projection, not a shell action
+ * placement, so it needs no new governed host mount.
+ */
+fun UIPlacementSnapshot.backgroundActivityVisibility(form: UIPlacementFormFactor): UIPlacementVisibility? =
+    project(MessageProcessBlock.region, form)
+        .entries.firstOrNull { it.id == MessageProcessBlock.BackgroundActivity.id }?.visibility
+
 /** The accepted public layout is usable during a write. A read-only or unavailable Hub uses the native controls. */
-fun UIPlacementEditorState.chatActionsSnapshot(): UIPlacementSnapshot? =
+internal fun UIPlacementEditorState.chatActionsSnapshot(): UIPlacementSnapshot? =
     snapshot.takeIf { access == UIPlacementAccess.Ready || access == UIPlacementAccess.Saving }
 
-class ChatActionPlacement(snapshot: UIPlacementSnapshot?, form: UIPlacementFormFactor, region: UIPlacementRegion) {
+class ChatActionPlacement internal constructor(
+    snapshot: UIPlacementSnapshot?, form: UIPlacementFormFactor, val region: UIPlacementRegion,
+) {
     private val projection = snapshot?.project(region, form)
     private val entries = projection?.entries.orEmpty().associateBy { it.id }
     val modelVariant = if (snapshot?.entryPresentation == true) {
@@ -82,15 +106,4 @@ class ChatActionPlacement(snapshot: UIPlacementSnapshot?, form: UIPlacementFormF
 }
 
 @Composable
-internal fun rememberChatActionPlacement(region: UIPlacementRegion): ChatActionPlacement {
-    val source = LocalUIPlacementState.current
-    val snapshot = key(source) { source?.collectAsStateWithLifecycle()?.value?.chatActionsSnapshot() }
-    val form = if (LocalWindowLayout.current.regular) UIPlacementFormFactor.Regular else UIPlacementFormFactor.Compact
-    return remember(snapshot, form, region) { ChatActionPlacement(snapshot, form, region) }
-}
-
-internal val LocalMessageFooterPlacement = compositionLocalOf<ChatActionPlacement?> { null }
-
-@Composable
-internal fun messageFooterPlacement(): ChatActionPlacement =
-    LocalMessageFooterPlacement.current ?: rememberChatActionPlacement(MessageFooterAction.region)
+internal fun messageFooterPlacement(): ChatActionPlacement = currentConversationShell().messages

@@ -34,7 +34,6 @@ import (
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extension"
-	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/quota"
@@ -42,7 +41,7 @@ import (
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
 
-// serviceHost is the Host the root package's Service is for the component (models_wire.go's modelsHost), as the root's
+// serviceHost is the Host the root package's Service is for the component (kernel/assembly/models.go's modelsHost), as the root's
 // tests built that Service: on the root's fake hub (fake_test.go's fakeHub, most with the machine "server"), with an
 // in-memory store or none, no device layer (Service.devs nil: no fleet), no trust source and no settings of its own
 // saved. The tests that moved here from the root package built such a Service only to reach the component
@@ -52,6 +51,9 @@ import (
 // names, so the moved tests set and read them as they did. The Host is embedded nil: a method none of these tests
 // needs panics instead of answering a guess, and whoever moves the next test adds it here the same way.
 type serviceHostStub struct{ Host }
+
+// PhysicalDeviceLayer is absent from this lightweight test host.
+func (serviceHostStub) PhysicalDeviceLayer() DeviceLayer { return nil }
 
 type serviceHost struct {
 	serviceHostStub
@@ -858,18 +860,6 @@ func (h *serviceHost) StartEventWrite(write func()) { go write() }
 
 func (h *serviceHost) HistoryTimeout() time.Duration { return 5 * time.Second }
 
-func (h *serviceHost) MissingCode(text string) string {
-	t := strings.ToLower(text)
-	switch {
-	case strings.Contains(t, "command not found: claude") || strings.Contains(t, "claude: command not found") ||
-		strings.Contains(t, "claude not found"):
-		return proto.CodeClaudeMissing
-	case strings.Contains(t, "command not found"):
-		return proto.CodeLauncherMissing
-	}
-	return ""
-}
-
 // The root's per-request device list memo (devices_list_cache.go): the fake keeps no list, only the marks the models
 // read, and the models' settings memo the root's memo turns on with it. The fake has no WithRequestDevices: the root's
 // seeds the memo with the devices it is given; the tests that reach it get rootHostM8's (host_m8_test.go).
@@ -1223,11 +1213,12 @@ type viaDevs struct {
 	saw   proto.ModelHTTPParams
 }
 
-func (d *viaDevs) getErr() error                { d.viaMu.Lock(); defer d.viaMu.Unlock(); return d.err }
-func (d *viaDevs) Has(id string) bool           { return id == "server" }
-func (d *viaDevs) Canonical(id string) string   { return id }
-func (d *viaDevs) List() []devices.Summary      { return nil }
-func (d *viaDevs) ConnectedAt(string) time.Time { return time.Time{} }
+func (d *viaDevs) getErr() error                          { d.viaMu.Lock(); defer d.viaMu.Unlock(); return d.err }
+func (d *viaDevs) Has(id string) bool                     { return id == "server" }
+func (d *viaDevs) Canonical(id string) string             { return id }
+func (d *viaDevs) List() []devices.Summary                { return nil }
+func (d *viaDevs) Summary(string) (devices.Summary, bool) { return devices.Summary{}, false }
+func (d *viaDevs) ConnectedAt(string) time.Time           { return time.Time{} }
 func (d *viaDevs) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
 	d.calls.Add(1)
 	if method != proto.MethodModelHTTP || id != "server" {
@@ -1275,12 +1266,17 @@ type fakeLauncherSecrets struct {
 
 func keptName(ref, launcher, machine string) string { return ref + "|" + launcher + "|" + machine }
 
+func vaultResolutionError(code string) error {
+	message := i18n.Err("hub-extension_secrets."+code, i18n.Args{"provider": "Example Vault"})
+	return NewSecretResolutionError(code, 0, message, message)
+}
+
 // resolve is the provider's answer for ref, as extmgr's resolveSecret takes it (f.mu held): a revoking failure drops
 // what is kept of ref.
 func (f *fakeLauncherSecrets) resolve(ref, launcher, machine string) (string, error) {
 	f.resolved = append(f.resolved, keptName(ref, launcher, machine))
 	if f.away[ref] {
-		return "", extmgr.NewSecretError("not_signed_in", i18n.Args{"provider": "Example Vault"})
+		return "", vaultResolutionError("not_signed_in")
 	}
 	if v, ok := f.values[ref]; ok {
 		return v, nil
@@ -1290,7 +1286,7 @@ func (f *fakeLauncherSecrets) resolve(ref, launcher, machine string) (string, er
 			delete(f.kept, k)
 		}
 	}
-	return "", extmgr.NewSecretError("not_found", i18n.Args{"provider": "Example Vault"})
+	return "", vaultResolutionError("not_found")
 }
 
 func (f *fakeLauncherSecrets) keep(ref, launcher, machine, v string) {
@@ -1370,8 +1366,8 @@ func (f *fakeLauncherSecrets) SecretProviderOf(ref string) (extension.SecretProv
 	return extension.SecretProvider{Extension: "example-vault", Contribution: "vault", Name: "Example Vault"}, true
 }
 
-func (f *fakeLauncherSecrets) SecretReference(_ context.Context, ref string) *extmgr.SecretReferenceView {
-	return &extmgr.SecretReferenceView{Provider: "example-vault", ProviderName: "Example Vault", Reference: ref, Title: "Item › " + ref[strings.LastIndex(ref, "/")+1:]}
+func (f *fakeLauncherSecrets) SecretReference(_ context.Context, ref string) *SecretReferenceView {
+	return &SecretReferenceView{Provider: "example-vault", ProviderName: "Example Vault", Reference: ref, Title: "Item › " + ref[strings.LastIndex(ref, "/")+1:]}
 }
 
 // setSettings is the root's setSettings: fn applied to the root's own settings and saved, then what the root does when

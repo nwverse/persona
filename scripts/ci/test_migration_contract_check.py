@@ -1,5 +1,7 @@
 import contextlib
 import io
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -66,6 +68,51 @@ class ContractDDLUnitTests(unittest.TestCase):
         )
         self.assertEqual(["drop_table"], [item[2] for item in v])
 
+    def test_nested_block_comments_do_not_bypass_or_false_trigger(self):
+        bypass = self._check(
+            "CREATE TABLE items (id text PRIMARY KEY);",
+            "/* outer /* inner */ tail */ DROP TABLE items;",
+        )
+        self.assertEqual(["drop_table"], [item[2] for item in bypass])
+
+        commented = self._check(
+            "CREATE TABLE items (id text PRIMARY KEY);",
+            "/* outer /* inner */ DROP TABLE items; */",
+        )
+        self.assertEqual([], commented)
+
+    def test_escape_string_literals_do_not_swallow_following_ddl(self):
+        after_insert = self._check(
+            "CREATE TABLE items (id text PRIMARY KEY);",
+            "INSERT INTO items (id) VALUES (E'don\\'t'); DROP TABLE items;",
+        )
+        self.assertEqual(["drop_table"], [item[2] for item in after_insert])
+
+        escaped_backslash = self._check(
+            "CREATE TABLE items (id text PRIMARY KEY);",
+            "INSERT INTO items (id) VALUES (E'trail\\\\'); DROP TABLE items;",
+        )
+        self.assertEqual(["drop_table"], [item[2] for item in escaped_backslash])
+
+        alter_actions = self._check(
+            "CREATE TABLE items (id text PRIMARY KEY, old_col text);",
+            "ALTER TABLE items ADD COLUMN note text DEFAULT e'don\\'t', DROP COLUMN old_col;",
+        )
+        self.assertEqual(["drop_column"], [item[2] for item in alter_actions])
+
+    def test_double_quoted_identifiers_and_dollar_quotes_preserved_in_clauses(self):
+        quoted_ident = self._check(
+            "CREATE TABLE items (id text PRIMARY KEY);",
+            "ALTER TABLE items ADD COLUMN ref_id text REFERENCES \"it's\"(id) NOT NULL;",
+        )
+        self.assertEqual(["add_not_null_no_default"], [item[2] for item in quoted_ident])
+
+        dollar_default = self._check(
+            "CREATE TABLE items (id text PRIMARY KEY, old_col text);",
+            "ALTER TABLE items ADD COLUMN note text DEFAULT $$it's, ok$$, DROP COLUMN old_col;",
+        )
+        self.assertEqual(["drop_column"], [item[2] for item in dollar_default])
+
     def test_truncate_table_blocked(self):
         v = self._check(
             "CREATE TABLE items (id text PRIMARY KEY);",
@@ -115,6 +162,69 @@ class ContractDDLUnitTests(unittest.TestCase):
             "ALTER TABLE items ALTER COLUMN opt SET NOT NULL;",
         )
         self.assertEqual([], v)
+
+    def test_required_column_losing_its_default_is_checked_at_each_file_boundary(self):
+        for setup in (
+            "CREATE TABLE items (opt text NOT NULL DEFAULT '');",
+            "CREATE TABLE items (opt text PRIMARY KEY DEFAULT '');",
+            "CREATE TABLE items (opt text DEFAULT '', PRIMARY KEY (opt));",
+            "ALTER TABLE items ADD COLUMN opt text NOT NULL DEFAULT '';",
+            "ALTER TABLE items ADD opt text DEFAULT ''; ALTER TABLE items ALTER opt SET NOT NULL;",
+        ):
+            with self.subTest(setup=setup):
+                findings = self._check(setup, "ALTER TABLE items ALTER opt DROP DEFAULT;",
+                                       "ALTER TABLE items ALTER opt SET DEFAULT '';")
+                self.assertEqual(["20261204000002_m2.sql"], [item[1] for item in findings])
+
+    def test_null_default_cannot_supply_a_required_value(self):
+        for change in ("ADD opt text NOT NULL DEFAULT NULL",
+                       "ADD opt text NOT NULL DEFAULT (NULL)",
+                       "ALTER a SET DEFAULT NULL",
+                       "ALTER a SET DEFAULT ((NULL))",
+                       "ALTER a DROP DEFAULT, ADD COLUMN IF NOT EXISTS a text DEFAULT 'ignored'"):
+            with self.subTest(change=change):
+                findings = self._check("CREATE TABLE items (a text NOT NULL DEFAULT '');",
+                                       f"ALTER TABLE items {change};")
+                self.assertEqual(1, len(findings))
+
+    def test_drop_default_then_add_primary_key_without_default_is_blocked(self):
+        findings = self._check("CREATE TABLE items (a text DEFAULT '');",
+                               "ALTER TABLE items ALTER a DROP DEFAULT, ADD PRIMARY KEY (a);")
+        self.assertEqual(["set_not_null_no_default"], [item[2] for item in findings])
+
+    def test_create_table_if_not_exists_does_not_overwrite_existing_table_columns(self):
+        findings = self._check(
+            "CREATE TABLE items (id text PRIMARY KEY, a text NOT NULL);",
+            "CREATE TABLE IF NOT EXISTS items (id text PRIMARY KEY, a text NOT NULL DEFAULT 'later');",
+            "ALTER TABLE items ALTER COLUMN a SET NOT NULL;",
+        )
+        self.assertEqual(["20261204000003_m3.sql"], [item[1] for item in findings])
+
+    def test_added_required_column_cannot_lose_its_default_in_the_same_file(self):
+        findings = self._check("ALTER TABLE items ADD COLUMN opt text NOT NULL DEFAULT '', "
+                               "ALTER COLUMN opt DROP DEFAULT;")
+        self.assertEqual(["add_not_null_no_default"], [item[2] for item in findings])
+
+    def test_restored_default_or_relaxed_nullability_is_safe(self):
+        self.assertEqual([], self._check(
+            "CREATE TABLE items (a text NOT NULL DEFAULT '', b text, c text NOT NULL DEFAULT '');",
+            "ALTER TABLE items ALTER a DROP DEFAULT, ALTER a SET DEFAULT 'new', "
+            "ALTER b SET NOT NULL, ALTER b DROP NOT NULL, ALTER c DROP NOT NULL;",
+            "ALTER TABLE items ALTER c DROP DEFAULT;",
+        ))
+
+    def test_check_replacement_across_files_uses_the_last_allowed_values(self):
+        for name in ("items_state_check", "renamed"):
+            with self.subTest(name=name):
+                findings = self._check(
+                    "CREATE TABLE items (state text CHECK (state IN ('open', 'closed')));",
+                    "ALTER TABLE items DROP CONSTRAINT items_state_check;",
+                    f"ALTER TABLE items ADD CONSTRAINT {name} CHECK (state IN ('open', 'closed', 'new'));",
+                    f"ALTER TABLE items DROP CONSTRAINT {name};",
+                    "ALTER TABLE items ADD CHECK (state IN ('open', 'closed'));",
+                )
+                self.assertEqual([("20261204000005_m5.sql", "narrow_check_constraint")],
+                                 [(v[1], v[2]) for v in findings])
 
     def test_drop_primary_key_blocked(self):
         v = self._check(
@@ -211,6 +321,31 @@ class ContractDDLUnitTests(unittest.TestCase):
             self.assertEqual(1, len(violations))
             self.assertIn("was edited", violations[0])
 
+    def test_trusted_checker_reads_only_the_selected_worktrees_migrations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trusted, target = Path(tmp) / "trusted", Path(tmp) / "target"
+            scripts = trusted / "scripts/ci"
+            scripts.mkdir(parents=True)
+            for name in ("migration_contract_check.py", "migration_freeze.py", "ratchet_base.py"):
+                shutil.copy(Path(__file__).with_name(name), scripts)
+            path = Path(mcc.MIGRATIONS) / "hub/0001_init.sql"
+            (trusted / path).parent.mkdir(parents=True)
+            (trusted / path).write_text("CREATE TABLE items (id text);")
+            git = ["git", "-C", str(trusted), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+            for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"],
+                         ["worktree", "add", "-q", "--detach", str(target), "HEAD"]):
+                subprocess.run([*git, *args], check=True)
+            command = [sys.executable, "-B", str(scripts / "migration_contract_check.py"), "--base", "HEAD"]
+            env = dict(os.environ, PERSONA_CI_SOURCE_ROOT=str(target))
+            for bad, expected in ((target, 1), (trusted, 0)):
+                with self.subTest(bad=bad):
+                    for tree in (target, trusted):
+                        (tree / path).write_text("DROP TABLE items;" if tree == bad else "CREATE TABLE items (id text);")
+                    result = subprocess.run(command, cwd=trusted, env=env, capture_output=True, text=True, timeout=30)
+                    self.assertEqual(expected, result.returncode, result.stderr)
+                    if expected:
+                        self.assertIn("[drop_table]", result.stderr)
+
     def test_base_option_catches_edited_historical_migration(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -293,6 +428,19 @@ class GapRuleTests(unittest.TestCase):
     def test_new_check_in_without_drop_on_existing_table_blocked(self):
         self.assertEqual(["add_check_constraint"],
                          self._gap("ALTER TABLE items ADD CONSTRAINT items_a_in_check CHECK (a IN ('x', 'y'));"))
+
+    def test_a_prior_drop_does_not_exempt_a_new_check_after_a_file_boundary(self):
+        setup = "CREATE TABLE items (a text CHECK (a IN ('x', 'y'))); ALTER TABLE items DROP CONSTRAINT items_a_check;"
+        self.assertEqual(["narrow_check_constraint"], self._gap("ALTER TABLE items ADD CHECK (a IN ('x'));", setup))
+        self.assertEqual(["add_check_constraint"], self._gap("ALTER TABLE items ADD CHECK (a IN ('x', 'y', 'z'));", setup))
+
+    def test_one_dropped_check_cannot_exempt_two_replacements(self):
+        setup = "CREATE TABLE items (a text CHECK (a IN ('x', 'y')));"
+        self.assertEqual(["add_check_constraint"], self._gap("""
+            ALTER TABLE items DROP CONSTRAINT items_a_check,
+                ADD CONSTRAINT first_check CHECK (a IN ('x', 'y', 'z')),
+                ADD CONSTRAINT second_check CHECK (a IN ('x', 'y'));
+        """, setup))
 
     def test_drop_non_in_check_then_add_check_in_on_existing_table_blocked(self):
         setup = "CREATE TABLE items (id text PRIMARY KEY, note text CHECK (length(note) > 0));"

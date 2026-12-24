@@ -151,6 +151,10 @@ SDK synchronization intentionally replaces only the selected SDK subtree (#1471)
 
 ## Hosted CI path aggregation
 
+- Removing the last tracked script in a directory removes that directory from fresh checkouts. Update the exact
+  directory set in the script layout test and the directory table in `scripts/README.md` together. A leftover
+  local directory can hide the mismatch (#39053).
+
 - Repository-wide caller guards should shortlist tracked files with a literal Git search, then inspect non-comment command
   lines (#12258). An optional greedy prefix in the XcodeGen expression backtracked on long unrelated source lines and
   exceeded 60 seconds; keep the same path exclusions, inspect working-tree edits, and fail on Git errors rather than
@@ -514,3 +518,11 @@ a conditional link to a related task for a permanent toolbar action (#31265). Co
 and visibility in both Git trees, including controls outside declared slots. Before removing an obsolete
 inventory, run the [trusted base checker](../architecture/core-ui-governance.md#incremental-enforcement)
 against the proposed deletion. The PR workflow uses the base revision of that checker.
+
+A host move changes the source path in both the catalog and the action comparison. Pair the old and
+new blobs under each catalog's path. Otherwise an existing button looks new at the destination and
+a removed binding can go unnoticed at the source. Test a real control in both directions (#33394).
+
+A filename check once dropped callers after a Web host rename. Resolve the JSX import in each
+tree before comparing supplied actions. Test the rename, a lost action and a new caller after
+the move. A same-name move between folders misses this failure.

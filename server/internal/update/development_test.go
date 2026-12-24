@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,10 +15,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/operations/backup"
 )
 
@@ -477,5 +480,129 @@ else:
 	work, _ := filepath.Glob(filepath.Join(dir, "build-*"))
 	if len(signals) != 2 || len(work) != 0 {
 		t.Fatalf("signal recipients %v, residual work %v", signals, work)
+	}
+}
+
+func TestDevelopmentManifestCarriesResolveFloors(t *testing.T) {
+	c := &DevelopmentCandidate{Branch: "main", Commit: strings.Repeat("a", 40),
+		Protocol: 3, MinClientProtocol: 2, MinAppBuild: 9}
+	m := DevelopmentManifest(c, 202612190001, "full")
+	if m.Protocol != 3 || m.MinClientProtocol != 2 || m.MinAppBuild != 9 || m.Build != 202612190001 ||
+		m.Commit != c.Commit || m.Edition != "full" || !strings.HasPrefix(m.Version, "web-dev-"+c.Commit[:12]+"-") {
+		t.Fatalf("development manifest lost resolve floors: %+v", m)
+	}
+	if DevelopmentPreflightEligible(&Published{Manifest: m}) != true {
+		t.Fatal("floored candidate must be preflight eligible")
+	}
+}
+
+func TestDevelopmentPreflightEligible(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		r    *Published
+		want bool
+	}{
+		{"nil", nil, false},
+		{"no floors and no source", &Published{Manifest: &Manifest{}}, false},
+		{"compiled source without protocol", &Published{Manifest: &Manifest{}, Source: "file:///x"}, true},
+		{"protocol floor", &Published{Manifest: &Manifest{Protocol: 1}}, true},
+		{"protocol floor without client floors", &Published{Manifest: &Manifest{Protocol: 3}}, true},
+		{"client protocol floor only", &Published{Manifest: &Manifest{MinClientProtocol: 1}}, false},
+		{"app build floor only", &Published{Manifest: &Manifest{MinAppBuild: 1}}, false},
+		{"client and app floors but zero protocol", &Published{Manifest: &Manifest{MinClientProtocol: 2, MinAppBuild: 9}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := DevelopmentPreflightEligible(tc.r); got != tc.want {
+				t.Fatalf("DevelopmentPreflightEligible() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRefreshDevelopmentResolveFloors(t *testing.T) {
+	fresh := &Published{Manifest: &Manifest{Protocol: 3, MinClientProtocol: 2, MinAppBuild: 9}}
+	base := func() *Published {
+		return &Published{Manifest: &Manifest{Protocol: 0, MinClientProtocol: 0, MinAppBuild: 0}}
+	}
+	t.Run("refreshes an unbuilt floor-only preview", func(t *testing.T) {
+		existing := base()
+		if got := RefreshDevelopmentResolveFloors(existing, fresh); got != existing {
+			t.Fatal("RefreshDevelopmentResolveFloors must return the retained candidate")
+		}
+		if existing.Manifest.Protocol != 3 || existing.Manifest.MinClientProtocol != 2 || existing.Manifest.MinAppBuild != 9 {
+			t.Fatalf("resolve floors were not refreshed: %+v", existing.Manifest)
+		}
+	})
+	t.Run("keeps a compiled feed authoritative", func(t *testing.T) {
+		existing := base()
+		existing.Source = "file:///built"
+		RefreshDevelopmentResolveFloors(existing, fresh)
+		if existing.Manifest.Protocol != 0 || existing.Manifest.MinClientProtocol != 0 || existing.Manifest.MinAppBuild != 0 {
+			t.Fatalf("compiled feed floors must not be overwritten: %+v", existing.Manifest)
+		}
+	})
+	t.Run("keeps an authoritative preflight authoritative", func(t *testing.T) {
+		existing := base()
+		existing.Manifest.HubPreflight = json.RawMessage(`{"format":1}`)
+		RefreshDevelopmentResolveFloors(existing, fresh)
+		if existing.Manifest.Protocol != 0 || existing.Manifest.MinClientProtocol != 0 || existing.Manifest.MinAppBuild != 0 {
+			t.Fatalf("authoritative preflight floors must not be overwritten: %+v", existing.Manifest)
+		}
+	})
+	t.Run("missing inputs are a no-op", func(t *testing.T) {
+		RefreshDevelopmentResolveFloors(nil, fresh)
+		RefreshDevelopmentResolveFloors(base(), nil)
+	})
+}
+
+func TestDevelopmentCandidateOmitsZeroResolveFloors(t *testing.T) {
+	data, err := json.Marshal(DevelopmentCandidate{Branch: "main", Commit: strings.Repeat("a", 40)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"protocol", "min_client_protocol", "min_app_build"} {
+		if _, ok := got[key]; ok {
+			t.Fatalf("zero floor %s must be omitted: %s", key, data)
+		}
+	}
+}
+
+func TestDevelopmentResolveFloorPreview(t *testing.T) {
+	floor := &Manifest{Protocol: 2, MinClientProtocol: 2}
+	for _, tc := range []struct {
+		name string
+		r    *Published
+		want bool
+	}{
+		{"nil", nil, false},
+		{"release candidate", &Published{Manifest: floor}, false},
+		{"development floors only", &Published{Manifest: floor, Development: &DevelopmentCandidate{Commit: strings.Repeat("a", 40)}}, true},
+		{"built feed", &Published{Manifest: floor, Development: &DevelopmentCandidate{}, Source: "file:///x"}, false},
+		{"declared preflight", &Published{Manifest: &Manifest{Protocol: 2, HubPreflight: json.RawMessage(`{"format":1}`)}, Development: &DevelopmentCandidate{}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := DevelopmentResolveFloorPreview(tc.r); got != tc.want {
+				t.Fatalf("DevelopmentResolveFloorPreview() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// ValidBuildNumberMatchesDevicewire keeps this package's build-number rule and devicewire's validBuild in step.
+// The comparison lives here, not in devicewire: a contract package imports no business package, and update
+// imports assistantwire (which imports devicewire), so devicewire's test cannot import update without a cycle.
+func TestValidBuildNumberMatchesDevicewire(t *testing.T) {
+	commit := strings.Repeat("b", 40)
+	for _, n := range []int64{0, 42, -1, 202611230942, 202611239942, 202602290000, 202402290000, 202612312359, 202612312360,
+		999999999999, 100000000000, 99999999999, 1000000000000, -20261123094} {
+		_, err := ParseNumber(strconv.FormatInt(n, 10))
+		target := devicewire.DevelopmentBuild(commit, fmt.Sprintf("web-dev-%s-%d", commit[:12], n), n)
+		if got := target.Valid(); got != (err == nil) {
+			t.Errorf("ParseNumber(%d) = %v, devicewire says %v", n, err, got)
+		}
 	}
 }

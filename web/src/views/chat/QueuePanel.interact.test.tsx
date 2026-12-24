@@ -12,7 +12,7 @@ import { getQuotes, onDraftEvent, setQuotes, withQuoteBlock, type DraftEvent } f
 import type { Session } from "../../lib/types";
 import { resetSignedURLCache } from "../../lib/url-sign";
 import { mockUrlSignResponse } from "../../test/url-sign-fixture";
-import { QueuePanel } from "./QueuePanel";
+import { QueuePanel } from "../shell/chat/QueuePanel";
 
 vi.mock("../../lib/api", async (orig) => ({ ...(await orig<typeof import("../../lib/api")>()), api: vi.fn() }));
 const calls = () => vi.mocked(api).mock.calls.map(([path, init]) => [path, (init as { json?: unknown } | undefined)?.json]);
@@ -45,6 +45,29 @@ const key = (el: Element, k: string) => act(() => el.dispatchEvent(new KeyboardE
 const settle = () => act(() => new Promise((r) => setTimeout(r, 0)));
 
 describe("QueuePanel row actions", () => {
+  it("returns to its own preview editor after deleting a queued message", async () => {
+    const { registerPreviewEditor } = await import("../../lib/dock-focus");
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: query.includes("fine"), addEventListener() {} }));
+    vi.mocked(api).mockResolvedValue({ queue: session.queued });
+    render(<>
+      <textarea data-composer-input="" />
+      <div>
+        <div data-composer-top=""><QueuePanel session={session} draftKey="qp-preview" canEdit /></div>
+        <div data-composer-input="" tabIndex={0} />
+      </div>
+    </>);
+    const edit = vi.fn();
+    const unregister = registerPreviewEditor(host.querySelector<HTMLElement>("div[data-composer-input]")!, edit);
+    try {
+      click(within(0, "[data-queue-delete]"));
+      await settle();
+      expect(edit).toHaveBeenCalledTimes(1);
+    } finally {
+      unregister();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps unconfirmed rows reviewable and hides only the next unsent input on Send now", async () => {
     const runtime: Session = {
       ...session, agent: "agy", source_kind: "runtime", capabilities: { queue_edit: true, queue_send_now: true },
@@ -296,6 +319,122 @@ describe("QueuePanel row actions", () => {
     click(send);
     expect(calls()).toEqual([["/sessions/m/s/queue/send-now", {}]]);
     await settle();
+  });
+
+  it.each(["claude", "codex"])("applies %s Send now to the right local rows through a late projection", async (agent) => {
+    const single = agent === "codex";
+    const entries = ["First", "Second"].map((raw) => ({
+      id: raw, raw, before: [], posting: false, queued: single ? true : undefined,
+    }));
+    const draw = (queued: string[]) => render(
+      <QueuePanel session={{ ...session, agent, queued }} persona={single ? undefined : "Nova"}
+        draftKey="local-scope" canEdit pending={entries} optimistic={entries} />,
+    );
+    vi.mocked(api).mockResolvedValue({});
+    draw([]);
+    click(within(1, "[data-send-now]"));
+    await settle();
+    for (const queued of [[], ["First", "Second"]]) {
+      draw(queued);
+      expect(within(0, "[data-send-now]")).toBeNull();
+      expect(Boolean(within(1, "[data-send-now]"))).toBe(single);
+      expect(Boolean(within(1, "[data-queue-edit]"))).toBe(single);
+    }
+    expect(calls()).toEqual([["/sessions/m/s/queue/send-now", {}]]);
+  });
+
+  it.each([false, true])("preserves an unconfirmed first occurrence when sending the second (late append: %s)", async (append) => {
+    const draw = (queued: string[]) => render(
+      <QueuePanel session={{ ...session, source_kind: "runtime", queued, queued_unconfirmed: [0],
+        capabilities: { queue_edit: true, queue_send_now: true } }} draftKey="review" canEdit />,
+    );
+    vi.mocked(api).mockResolvedValue({});
+    draw(["Same", "Same"]);
+    const review = rows()[0];
+    click(within(1, "[data-send-now]"));
+    await settle();
+    if (append) draw(["Same", "Same", "Later"]);
+    draw(append ? ["Same", "Later"] : ["Same"]);
+    expect(rows()[0]).toBe(review);
+    expect(within(0, "[data-send-now]")).toBeNull();
+    expect(within(0, "[data-queue-edit]").hasAttribute("disabled")).toBe(false);
+    expect(within(0, "[data-queue-delete]").hasAttribute("disabled")).toBe(false);
+  });
+
+  it("keeps the second identical input actionable after Send now consumes the first", async () => {
+    const draw = (queued: string[]) => render(
+      <QueuePanel session={{ ...session, agent: "codex", queued }} draftKey="same" canEdit />,
+    );
+    vi.mocked(api).mockResolvedValue({});
+    draw(["Same", "Same"]);
+    const second = rows()[1];
+    click(within(0, "[data-send-now]"));
+    await settle();
+    draw(["Same"]);
+    expect(rows()[0]).toBe(second);
+    expect(within(0, "[data-send-now]").hasAttribute("disabled")).toBe(false);
+    expect(within(0, "[data-queue-edit]").hasAttribute("disabled")).toBe(false);
+  });
+
+  it("keeps the runtime action on the queue head when another accepted row awaits projection", async () => {
+    const runtime: Session = { ...session, source_kind: "runtime", queued: ["First"], capabilities: { queue_send_now: true, queue_edit: true } };
+    const entry = { id: "second", raw: "Second", before: ["First"], queued: true, posting: false };
+    const draw = (session: Session) => render(
+      <QueuePanel session={session} draftKey="mixed" canEdit pending={[entry]} optimistic={[entry]} />,
+    );
+    vi.mocked(api).mockResolvedValue({});
+    draw(runtime);
+    expect(within(0, "[data-queue-edit]").hasAttribute("disabled")).toBe(true);
+    expect(within(0, "[data-send-now]").hasAttribute("disabled")).toBe(false);
+    click(within(1, "[data-send-now]"));
+    await settle();
+    // A stale snapshot can add the second row before removing the already sent head.
+    draw({ ...runtime, queued: ["First", entry.raw] });
+    expect(within(0, "[data-send-now]")).toBeNull();
+    expect(within(1, "[data-send-now]").textContent).toBe(t("chat-queuepanel.send_now"));
+    render(<QueuePanel session={{ ...runtime, queued: [entry.raw] }} draftKey="mixed" canEdit pending={[entry]} />);
+    expect(texts()).toEqual([entry.raw]);
+    expect(within(0, "[data-send-now]").textContent).toBe(t("chat-queuepanel.send_now"));
+    expect(calls()).toEqual([["/sessions/m/s/queue/send-now", {}]]);
+  });
+
+  it("lets the Claude Assistant check its queue after a write acknowledgement and recover from a refusal", async () => {
+    const entry = { id: "write", raw: "Check the plan", posting: false };
+    const onSendNow = vi.fn().mockRejectedValueOnce(new Error("Nothing queued"));
+    render(<QueuePanel session={{ ...session, queued: [] }} persona="Nova" canEdit draftKey="write"
+      optimistic={[entry]} onSendNow={onSendNow} onNotify={vi.fn()} />);
+    expect(host.querySelector("[data-queue-header]")?.textContent).toContain(t("chat-segmentview.processing"));
+    click(within(0, "[data-send-now]"));
+    await settle();
+    expect(onSendNow).toHaveBeenCalledTimes(1);
+    expect(within(0, "[data-send-now]").hasAttribute("disabled")).toBe(false);
+  });
+
+  it("keeps a pending Codex action and distinguishes sending from queued in the compact strip", () => {
+    const post = { id: "msg", raw: "Check the plan", posting: true };
+    const codex = { ...session, agent: "codex", queued: [] };
+    render(<QueuePanel session={codex} draftKey="qp-short" canEdit compact optimistic={[post]} />);
+    const summary = host.querySelector("[data-queue-strip] > button")!;
+    expect(summary.textContent).toContain(t("chat-segmentview.sending"));
+    expect(summary.textContent).not.toContain(t("chat-queuepanel.summary", { count: 1 }));
+    click(summary);
+    expect(within(0, "[data-send-now]")).not.toBeNull();
+  });
+
+  it("explains unavailable Send now before and after projection without enabling unconfirmed rows", () => {
+    const entry = { id: "msg", raw: "Next", before: [], posting: false, queued: true };
+    const disabled = { ...session, capabilities: { queue_send_now: false }, queued: [] };
+    render(<QueuePanel session={disabled} draftKey="qp-off" canEdit persona="Nova" optimistic={[entry]} />);
+    expect(host.querySelector("[data-send-now]")).toBeNull();
+    expect(host.textContent).toContain(t("chat-queuepanel.send_now_unavailable"));
+    render(<QueuePanel session={{ ...disabled, queued: [entry.raw] }} draftKey="qp-off" canEdit persona="Nova" />);
+    expect(host.textContent).toContain(t("chat-queuepanel.send_now_unavailable"));
+    expect(host.querySelector("[data-send-now]")).toBeNull();
+    render(<QueuePanel session={{ ...session, queued: [entry.raw], queued_unconfirmed: [0] }}
+      draftKey="qp-off" canEdit pending={[entry]} optimistic={[entry]} />);
+    expect(texts()).toEqual([entry.raw]);
+    expect(host.querySelector("[data-send-now]")).toBeNull();
+    expect(host.textContent).toContain(t("chat-queuepanel.unconfirmed"));
   });
 
   it("offers Send now on the in-flight optimistic Codex row before the server projection returns (#21867 real UI)", async () => {
@@ -557,19 +696,29 @@ describe("QueuePanel relayed group", () => {
   it("shows no-wake relays arriving with the next message in an idle chat", () => {
     const idle = { ...persona(["来自「日报」（不唤醒）：备忘"], 1), state: "idle" } as Session;
     render(<QueuePanel session={idle} draftKey="qp-rg" canEdit persona="Nova" />);
-    expect(summary().textContent).toBe("1 条消息来自其他对话 · 随下一轮消息送达");
+    expect(summary().textContent).toBe("1 条静默留档来自其他对话 · 免唤醒 · 下次对话自动带入");
+    expect(deliver().className).toContain("text-ink-2");
     expect(rows()).toHaveLength(0);
     click(summary());
-    expect(summary().textContent).toBe("1 条消息来自其他对话 · 随下一轮消息送达");
+    expect(summary().textContent).toBe("1 条静默留档来自其他对话 · 免唤醒 · 下次对话自动带入");
     expect(within(0, "[data-queue-from]").textContent).toBe("日报");
     expect(texts()).toEqual(["备忘"]);
-    expect(rows()[0].getAttribute("aria-label")).toBe("第 1 条排队消息：来自「日报」 · 备忘 · 随下一轮消息送达");
+    expect(rows()[0].getAttribute("aria-label")).toBe("第 1 条排队消息：来自「日报」 · 备忘 · 免唤醒 · 下次对话自动带入");
     expect(rows()[0].querySelector("button")).toBeNull();
     expect(host.textContent).not.toContain("对话空闲后送达");
   });
 
+  it("shows deferred timing separately while keeping Deliver now available", () => {
+    const deferred = "来自「日报」（稍后唤醒）：备忘";
+    render(<QueuePanel session={persona([deferred], 1)} draftKey="qp-rg" canEdit persona="Nova" />);
+    expect(summary().textContent).toBe("1 条消息来自其他对话 · 随下一轮消息或按时送达");
+    expect(deliver()).not.toBeNull();
+    click(summary());
+    expect(rows()[0].getAttribute("aria-label")).toBe("第 1 条排队消息：来自「日报」 · 备忘 · 随下一轮消息或按时送达");
+  });
+
   it("offers delivery only for editable, online, non-compacting chats with quiet relays", () => {
-    const quiet = "来自「日报」（稍后唤醒）：备忘";
+    const quiet = "来自「日报」（不唤醒）：备忘";
     const view = (row: Session, canEdit = true, offline = false) => render(
       <QueuePanel session={row} draftKey="qp-rg" canEdit={canEdit} offline={offline} persona="Nova" />,
     );
@@ -585,7 +734,7 @@ describe("QueuePanel relayed group", () => {
     expect(summary()).not.toBeNull();
     view(waiting);
     expect(deliver()).not.toBeNull();
-    expect(summary().textContent).toContain("随下一轮消息送达");
+    expect(summary().textContent).toContain("免唤醒 · 下次对话自动带入");
     click(summary());
     expect(texts()).toEqual(["备忘"]);
   });
@@ -628,7 +777,7 @@ describe("QueuePanel relayed group", () => {
     click(deliver());
     await settle();
     expect(onNotify).toHaveBeenLastCalledWith(t("chat-queuepanel.delivery_failed"), "error");
-    expect(summary().textContent).toContain("随下一轮消息送达");
+    expect(summary().textContent).toContain("免唤醒 · 下次对话自动带入");
     expect(deliver().disabled).toBe(false);
     click(deliver());
     await settle();
@@ -663,16 +812,25 @@ describe("QueuePanel relayed group", () => {
     expect(deliver().disabled).toBe(false);
   });
 
+  it("shows per-row notes when quiet and deferred relays are mixed", () => {
+    show(["来自「日报」（不唤醒）：备忘", "来自「行程」（稍后唤醒）：提醒"], 2);
+    expect(summary().textContent).toBe("2 条消息来自其他对话");
+    click(summary());
+    expect(rows().map((row) => row.querySelector("[data-queue-note]")?.textContent)).toEqual([
+      "免唤醒 · 下次对话自动带入", "随下一轮消息或按时送达",
+    ]);
+  });
+
   it("shows per-row delivery notes for a mixed relay group", () => {
     show(["来自「日报」（不唤醒）：备忘", "来自「主对话」：帮我看下日程", "督办消息"], 3);
     expect(summary().textContent).toBe("3 条消息来自其他对话");
     click(summary());
     expect(texts()).toEqual(["备忘", "帮我看下日程", "督办消息"]);
     expect(rows().map((row) => row.querySelector("[data-queue-note]")?.textContent)).toEqual([
-      "随下一轮消息送达", "对话空闲后送达", "对话空闲后送达",
+      "免唤醒 · 下次对话自动带入", "对话空闲后送达", "对话空闲后送达",
     ]);
     expect(rows().map((row) => row.getAttribute("aria-label"))).toEqual([
-      "第 1 条排队消息：来自「日报」 · 备忘 · 随下一轮消息送达",
+      "第 1 条排队消息：来自「日报」 · 备忘 · 免唤醒 · 下次对话自动带入",
       "第 2 条排队消息：来自「主对话」 · 帮我看下日程 · 对话空闲后送达",
       "第 3 条排队消息：其他对话 · 督办消息 · 对话空闲后送达",
     ]);
@@ -811,19 +969,28 @@ describe("QueuePanel status, always-visible Send now and photo thumbnails (#1087
       expect(img.src).toContain("sig=v1.test");
       expect(img.src).not.toContain("token=");
 
-      // first error: fall back to inline file download
+      const thumb = () => rows()[0].querySelector<HTMLImageElement>("[data-queue-photo-thumb]")!;
+      // first error: the same thumbnail signed again (#39379), then the inline file download
       errorImg(img);
       await settle();
-      const inlineImg = rows()[0].querySelector<HTMLImageElement>("[data-queue-photo-thumb]")!;
+      expect(thumb().src).toContain("/file/thumb?");
+      errorImg(thumb());
+      await settle();
+      const inlineImg = thumb();
       expect(inlineImg.src).toContain("/file/download?");
       expect(inlineImg.src).toContain("inline=1");
       expect(inlineImg.src).toContain("sig=v1.test");
 
-      // second error: fall back gracefully to photo icon
+      // the download fails too and the file is gone (the probe's 404): fall back gracefully to photo icon
+      vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 404 })));
       errorImg(inlineImg);
+      await settle();
+      errorImg(thumb());
+      await settle();
       expect(rows()[0].querySelector("[data-queue-photo-thumb]")).toBeNull();
       expect(rows()[0].querySelector("[data-queue-photo-fallback] svg")).not.toBeNull();
     } finally {
+      vi.unstubAllGlobals();
       resetSignedURLCache();
     }
   });

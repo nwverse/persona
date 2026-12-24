@@ -45,6 +45,11 @@ func (p *spyPersonalPort) Edit(_ context.Context, id modapi.PersonalTodoID, _ mo
 	return modapi.PersonalTodo{ID: id}, nil
 }
 
+func (p *spyPersonalPort) CreateFromSource(context.Context, string, assistantwire.SourceTodoRequest) (assistantwire.SourceTodoReply, error) {
+	p.calls.Add(1)
+	return assistantwire.SourceTodoReply{TodoID: "todo_source", Created: true}, nil
+}
+
 func (p *spyPersonalPort) Delegate(context.Context, modapi.PersonalTodoID) (modapi.PersonalTodoDelegation, error) {
 	p.calls.Add(1)
 	return modapi.PersonalTodoDelegation{TaskID: "task_1"}, nil
@@ -110,6 +115,7 @@ func TestRoleHeaderRejectsMultiValueAndMalformedHeaders(t *testing.T) {
 		{"POST " + items, http.MethodPost, items, `{"title":"x"}`, http.StatusCreated},
 		{"GET " + items + "/{id}", http.MethodGet, items + "/todo_1", "", http.StatusOK},
 		{"PATCH " + items + "/{id}", http.MethodPatch, items + "/todo_1", `{}`, http.StatusOK},
+		{"POST " + modapi.PersonalTodosPath + "/from-source", http.MethodPost, modapi.PersonalTodosPath + "/from-source", `{"source":"test","source_key":"key_1","title":"x"}`, http.StatusOK},
 		{"DELETE " + items + "/{id}", http.MethodDelete, items + "/todo_1", "", http.StatusNoContent},
 		{"PUT " + items + "/{id}/someday", http.MethodPut, items + "/todo_1/someday", `{}`, http.StatusOK},
 		{"DELETE " + items + "/{id}/someday", http.MethodDelete, items + "/todo_1/someday", "", http.StatusOK},
@@ -171,7 +177,6 @@ func TestRoleHeaderRejectsMultiValueAndMalformedHeaders(t *testing.T) {
 		{"comma_joined", func(hdr http.Header) { hdr.Add(assistantwire.RoleHeader, "full, readonly") }},
 		{"uppercase_full", func(hdr http.Header) { hdr.Add(assistantwire.RoleHeader, "FULL") }},
 		{"mixed_case_full", func(hdr http.Header) { hdr.Add(assistantwire.RoleHeader, "Full") }},
-		{"restricted_extension", func(hdr http.Header) { hdr.Add(assistantwire.RoleHeader, "extension") }},
 		{"restricted_readonly", func(hdr http.Header) { hdr.Add(assistantwire.RoleHeader, "readonly") }},
 		{"restricted_answer", func(hdr http.Header) { hdr.Add(assistantwire.RoleHeader, "answer") }},
 		{"restricted_scoped", func(hdr http.Header) { hdr.Add(assistantwire.RoleHeader, "scoped") }},
@@ -246,6 +251,69 @@ func TestRoleHeaderRejectsMultiValueAndMalformedHeaders(t *testing.T) {
 			t.Fatalf("nil Header map: status=%d body=%s, want 200", rec.Code, rec.Body.String())
 		}
 	})
+
+	// Scoped extensions may read the collection, create/edit items and use the source-idempotent command.
+	extensionHeader := func(hdr http.Header) {
+		hdr.Add(assistantwire.RoleHeader, "extension")
+		hdr.Add(assistantwire.ExtensionHeader, "ext_test")
+	}
+	extensionAllowed := map[string]bool{
+		"GET " + items: true, "POST " + items: true, "PATCH " + items + "/{id}": true,
+		"POST " + modapi.PersonalTodosPath + "/from-source": true,
+	}
+	t.Run("extension_allowed_only_on_scoped_item_writes", func(t *testing.T) {
+		for _, rt := range routes {
+			before := port.calls.Load()
+			rec := send(rt, extensionHeader)
+			if extensionAllowed[rt.pattern] {
+				if rec.Code != rt.allowCode {
+					t.Fatalf("%s extension: status=%d body=%s, want %d", rt.pattern, rec.Code, rec.Body.String(), rt.allowCode)
+				}
+				if port.calls.Load() <= before {
+					t.Fatalf("%s extension: expected port call, got none", rt.pattern)
+				}
+				continue
+			}
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s extension: status=%d body=%s, want 403", rt.pattern, rec.Code, rec.Body.String())
+			}
+			if got := port.calls.Load(); got != before {
+				t.Fatalf("%s extension: port calls=%d, want 0 new calls", rt.pattern, got-before)
+			}
+		}
+	})
+
+	extensionRejected := []struct {
+		name      string
+		setHeader func(http.Header)
+	}{
+		{"duplicate_extension", func(hdr http.Header) {
+			hdr.Add(assistantwire.RoleHeader, "extension")
+			hdr.Add(assistantwire.RoleHeader, "extension")
+		}},
+		{"comma_joined_extension_full", func(hdr http.Header) {
+			hdr.Add(assistantwire.RoleHeader, "extension, full")
+		}},
+		{"mixed_case_extension", func(hdr http.Header) {
+			hdr.Add(assistantwire.RoleHeader, "Extension")
+		}},
+		{"extension_then_readonly", func(hdr http.Header) {
+			hdr.Add(assistantwire.RoleHeader, "extension")
+			hdr.Add(assistantwire.RoleHeader, "readonly")
+		}},
+	}
+	for _, tc := range extensionRejected {
+		t.Run("items/reject_extension_shape/"+tc.name, func(t *testing.T) {
+			before := port.calls.Load()
+			rec := send(routeSpec{"GET " + items, http.MethodGet, items, "", http.StatusOK}, tc.setHeader)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("items (%s): status=%d body=%s, want 403", tc.name, rec.Code, rec.Body.String())
+			}
+			if got := port.calls.Load(); got != before {
+				t.Fatalf("items (%s): port calls=%d, want 0 new calls", tc.name, got-before)
+			}
+		})
+	}
 }
 
 func TestNilPersonalPortServesUnavailable(t *testing.T) {

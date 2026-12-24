@@ -640,9 +640,9 @@ func (h *Manager) handToAssistant(api botport.Client, ev botcard.MessageEvent, r
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	text := i18n.T(h.userLang(), "hub-bots_chat.not_sent", i18n.Args{"error": clip(oneLine(err.Error()), 200)})
-	if from != "" {
-		// Under the owner's "/ai" message, and only there: were it gone, the note is lost rather than written into a
-		// group that is not the bot's to write in (replyOrSendOpt, no_detour).
+	if from == assistantwire.FeishuFromElsewhere || from == assistantwire.FeishuFromRead {
+		// Under the owner's "/ai" or "/read" message, and only there: were it gone, the note is lost rather than
+		// written into a group that is not the bot's to write in (replyOrSendOpt, no_detour).
 		content := botcard.TextContent(text)
 		if _, _, err := h.replyOrSendOpt(ctx, api, msg.ChatID, msg.MessageID, botcard.TypeText, content, feishuReplyUUIDIn(msg.MessageID, "n", text, false), false, true); err != nil {
 			h.logf("bots: note: %v", err)
@@ -714,10 +714,20 @@ func (h *Manager) botCardAction(ctx context.Context, source botport.Client, appI
 		action = h.issueOwnerAction(channel.Feishu, a.Str("id"))
 	}
 	var out json.RawMessage
-	// Feishu waits 3 s: share one callbackDeadline across cardChat and the assistant call.
-	press := assistantwire.FeishuAction{Event: raw, Action: action,
-		VerifiedOwnerButton: a.Str("a") == "accept" && a.Str("asked_at") == "" && a.Context.MessageID != "" &&
-			appID != "" && appID == api.AppID() && ctx.Err() == nil && botcard.FromOfficialConnection(ctx)}
+	// Feishu waits 3 s: share one callbackDeadline across cardChat and the assistant call. Only the actions that need
+	// the high-trust owner-button proof carry it; every other action keeps the owner-only/chat checks above.
+	ownerProofBase := a.Context.MessageID != "" && appID != "" && appID == api.AppID() &&
+		ctx.Err() == nil && botcard.FromOfficialConnection(ctx)
+	verifiedOwnerButton := false
+	switch a.Str("a") {
+	case "accept":
+		verifiedOwnerButton = ownerProofBase && a.Str("asked_at") == ""
+	case "pvact":
+		// Persona-view reply buttons are owner-DM only in this slice: require the callback chat to be the owner's
+		// private chat with the bot (groups/topics are refused, never routed without chat/thread ext).
+		verifiedOwnerButton = ownerProofBase && chat == set.Owner.ChatID
+	}
+	press := assistantwire.FeishuAction{Event: raw, Action: action, VerifiedOwnerButton: verifiedOwnerButton}
 	err := h.callAssistantWaitingCtx(ctx, assistantwire.MethodFeishuAction, press, &out, callbackDeadline, feishuCardCallPer)
 	switch {
 	case errors.Is(err, errAssistantOffline):
@@ -838,6 +848,7 @@ func (h *Manager) botPair(api botport.Client, openID, chatID, text string) {
 	if ok {
 		if previousOwner == nil || previousOwner.OpenID != openID {
 			h.larkMeeting().ForgetOwner(context.Background()) // another owner: nothing kept of the last one's joins
+			h.revokeMeetings(context.Background())            // nor of their bookings
 		}
 		h.sendReport() // a paired bot may join meetings now (lark_meeting_join)
 	}

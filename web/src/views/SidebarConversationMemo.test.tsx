@@ -3,6 +3,7 @@
 // their conversation as it was: the menu they share is one function for the sidebar's life. The menu still opens on
 // the conversation as it is now.
 import { act } from "react";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
@@ -24,7 +25,7 @@ vi.mock("../lib/drafts", async (load) => {
 import { t } from "../i18n";
 import { connect, flushPushes, getState, refresh, reset, upsertSession } from "../lib/store";
 import type { Session } from "../lib/types";
-import { Sidebar } from "./Sidebar";
+import { Sidebar } from "./shell/navigation/Sidebar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -88,6 +89,7 @@ const hubPush = (msg: Record<string, unknown>) => {
 
 beforeEach(() => {
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   draftReads.clear();
   vi.stubGlobal("WebSocket", FakeSocket);
   vi.stubGlobal("fetch", vi.fn((url: string) => Promise.resolve(new Response(JSON.stringify(answers[new URL(url, "http://x").pathname] ?? {}), { headers: { "Content-Type": "application/json" } }))));

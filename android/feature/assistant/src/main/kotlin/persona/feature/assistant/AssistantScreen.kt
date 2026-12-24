@@ -1,12 +1,13 @@
 package persona.feature.assistant
 
+import persona.core.moduleapi.SecondaryAction
 import persona.core.moduleapi.serves
 import persona.feature.chat.ConversationHeaderAction as HeaderAction
 import persona.feature.chat.ConversationHeaderPlacement
 import persona.feature.chat.ConversationTopicsBadge
 import persona.feature.chat.ConversationTopicsEntryButton
 import persona.feature.chat.ConversationTopicsUiState
-import persona.feature.chat.rememberConversationHeaderPlacement
+import persona.feature.chat.rememberConversationShell
 import persona.feature.chat.toBadge
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.border
@@ -55,6 +56,7 @@ import persona.core.contracts.api.AssistantManagement
 import persona.core.contracts.api.AssistantConfigUpdate
 import persona.core.contracts.api.AssistantRefused
 import persona.core.contracts.api.AssistantRepository
+import persona.core.contracts.api.AssistantSnapshot
 import persona.core.contracts.api.AssistantReadinessFeature
 import persona.core.contracts.api.ReadinessSuggestion
 import persona.core.contracts.api.ReadinessStep
@@ -213,6 +215,7 @@ fun AssistantScreen(
     composerState: persona.feature.chat.ChatComposerState? = null,
     agentShares: persona.core.contracts.api.AgentSharesProvider? = LocalAssistantHost.current?.agentShares,
     knowledge: persona.core.contracts.api.KnowledgeConnection? = LocalAssistantHost.current?.knowledge,
+    swarmBoard: persona.core.contracts.api.SwarmBoardApi? = LocalAssistantHost.current?.swarmBoard,
 ) = PersonaTheme {
     AssistantScreenContent(
         AssistantScreenInputs(
@@ -255,6 +258,7 @@ fun AssistantScreen(
             composerState = composerState,
             agentShares = agentShares,
             knowledge = knowledge,
+            swarmBoard = swarmBoard,
         ),
     )
 }
@@ -300,6 +304,7 @@ private class AssistantScreenInputs(
     val composerState: persona.feature.chat.ChatComposerState?,
     val agentShares: persona.core.contracts.api.AgentSharesProvider?,
     val knowledge: persona.core.contracts.api.KnowledgeConnection?,
+    val swarmBoard: persona.core.contracts.api.SwarmBoardApi?,
 )
 
 @Stable
@@ -400,6 +405,30 @@ private fun rememberAssistantSessionViewState(
     )
 }
 
+/** Stable latest-value holders for archive callbacks that outlive the click-time composition (#33698 P1-1). */
+private class AssistantArchiveLatest(
+    val main: State<SessionKey?>,
+    val previewedSnapshot: State<AssistantSnapshot>,
+    val words: State<ConversationWords>,
+    val conversationTreeEnabled: State<Boolean>,
+    val mainMessages: State<List<persona.core.contracts.api.OutboxMessage>>,
+)
+
+@Composable
+private fun rememberAssistantArchiveLatest(
+    mainSession: SessionKey?,
+    previewedSnapshot: AssistantSnapshot,
+    words: ConversationWords,
+    conversationTreeEnabled: Boolean,
+    mainMessages: List<persona.core.contracts.api.OutboxMessage>,
+): AssistantArchiveLatest = AssistantArchiveLatest(
+    main = rememberUpdatedState(mainSession),
+    previewedSnapshot = rememberUpdatedState(previewedSnapshot),
+    words = rememberUpdatedState(words),
+    conversationTreeEnabled = rememberUpdatedState(conversationTreeEnabled),
+    mainMessages = rememberUpdatedState(mainMessages),
+)
+
 @Stable
 private class AssistantPageContext(
     val inputs: AssistantScreenInputs,
@@ -451,7 +480,14 @@ private class AssistantPageContext(
     val needsRoom: NeedsRoom,
     val focusTarget: State<ChatComposerState>,
     val latestMain: State<SessionKey?>,
+    val latestPreviewedSnapshot: State<AssistantSnapshot>,
+    val latestWords: State<ConversationWords>,
+    val latestConversationTreeEnabled: State<Boolean>,
+    val latestMainMessages: State<List<persona.core.contracts.api.OutboxMessage>>,
     val hubFeatures: Set<String> = emptySet(),
+    val swarmBoardFilter: MutableState<persona.feature.chat.SwarmBoardFilter?>,
+    val swarmTarget: persona.feature.chat.SwarmBoardTarget? = null,
+    val swarmProbe: persona.feature.chat.SwarmProbeState = persona.feature.chat.SwarmProbeState.Hidden,
 ) {
     val hasChat: Boolean get() = inputs.chatContent != null || inputs.assistantChatContent != null
     val active: SessionKey? get() = view.activeSession.value?.let { SessionKey(view.activeMachine.value.orEmpty(), it) }
@@ -517,10 +553,55 @@ private class AssistantPageContext(
 
     fun archive(session: Session) {
         if (session.key in view.archived.value) return
+        val key = session.key
+        val undoWords = resources.getString(R.string.assistant_archive_undo)
         mutations.archive(
-            session, archivedWords,
-            hide = { view.archived.value = view.archived.value + session.key; history.cancelRestore(session.key) },
-            restore = { view.archived.value = view.archived.value - session.key },
+            session, archivedWords, undoWords,
+            ConversationArchiveCoordinator.Interaction(
+                hide = {
+                    view.archived.value = view.archived.value + key
+                    history.cancelRestore(key)
+                },
+                reveal = { view.archived.value = view.archived.value - key },
+                commit = { view.archived.value = view.archived.value - key },
+                isActive = { active == key },
+                moveAway = {
+                    // Match the sidebar's visual order and skip other optimistic masks/tombstones so a fast second
+                    // archive cannot route back into the conversation just archived (#33698 P0-2). The async callback
+                    // reads the latest composition state through remembered holders instead of capturing stale values.
+                    val liveSnapshot = latestPreviewedSnapshot.value
+                    val mainKey = latestMain.value
+                    val taggedSnapshot = liveSnapshot.copy(conversations = history.tagged(liveSnapshot.conversations))
+                    val orderedKeys = archiveVisibleOrderKeys(
+                        snapshot = taggedSnapshot,
+                        words = latestWords.value,
+                        archivedKey = key,
+                        excludedKeys = view.archived.value + history.deleted,
+                        conversationTreeEnabled = latestConversationTreeEnabled.value,
+                        activeTag = history.activeTag,
+                    )
+                    val target = nextArchiveTargetKey(orderedKeys, key, mainKey)
+                    when {
+                        target != null -> {
+                            openConversation(target)
+                            target
+                        }
+                        mainKey != null -> {
+                            openConversation(mainKey)
+                            mainKey
+                        }
+                        else -> {
+                            newConversation()
+                            if (latestMainMessages.value.isNotEmpty()) view.viewingMainQueue.value = true
+                            null
+                        }
+                    }
+                },
+                moveBack = { openConversation(key) },
+                isShowing = { target ->
+                    view.newChat.value == null && !view.settingsOpen.value && !view.proactiveOpen.value && active == target
+                },
+            ),
         )
     }
 
@@ -910,12 +991,53 @@ private fun AssistantScreenContent(inputs: AssistantScreenInputs) {
             clear = { onFailed -> latestPerformClearHolder.value(onFailed) },
         )
     }
-    val mutations = remember(pageManagement, inputs.repository, scope, haptics, feedback, resources, toast) {
-        AssistantConversationMutations(pageManagement, inputs.repository, scope, haptics, feedback, toast, resources)
+    val mutations = remember(pageManagement, inputs.repository, conversationWriteScope, haptics, feedback, resources, toast) {
+        AssistantConversationMutations(pageManagement, inputs.repository, conversationWriteScope, haptics, feedback, toast, resources)
     }
     val needsRoom = remember { NeedsRoom() }
     val focusTarget = rememberUpdatedState(composerState.composer)
-    val latestMain = rememberUpdatedState(snapshot.mainSession)
+    // Archive callbacks outlive the composition that started them; read the latest visual projection, words and
+    // main-queue state through stable remembered holders so a late moveAway never captures stale values (#33698 P1-1).
+    // The holders are bundled in one composable so the large screen composable stays under the Compose remember budget.
+    val archiveLatest = rememberAssistantArchiveLatest(
+        mainSession = snapshot.mainSession,
+        previewedSnapshot = conversationPreparation.previewedSnapshot,
+        words = words,
+        conversationTreeEnabled = conversationPreparation.groups.conversationTreeEnabled,
+        mainMessages = mainMessages,
+    )
+    val latestMain = archiveLatest.main
+    val latestPreviewedSnapshot = archiveLatest.previewedSnapshot
+    val latestWords = archiveLatest.words
+    val latestConversationTreeEnabled = archiveLatest.conversationTreeEnabled
+    val latestMainMessages = archiveLatest.mainMessages
+    val activeConversationRow = remember(active, snapshot.conversations) {
+        active?.let { key -> snapshot.conversations.firstOrNull { it.key == key } }
+    }
+    // The hub stamps live rows, but the assistant profile can carry the owner only at page level.
+    val swarmManager = activeConversationRow?.manager?.takeIf(String::isNotBlank) ?: snapshot.managerId
+    val swarmTarget = remember(active, inputs.demo, swarmManager) {
+        if (inputs.demo || active == null) null
+        else persona.feature.chat.SwarmBoardTarget.AssistantTarget(
+            conversationId = active.sessionId,
+            machineId = active.machineId.takeIf(String::isNotBlank),
+            manager = swarmManager,
+        )
+    }
+    val swarmBoardFilter = remember(managerChoice.generation, swarmTarget, inputs.swarmBoard) {
+        mutableStateOf<persona.feature.chat.SwarmBoardFilter?>(null)
+    }
+    // A hub or owner switch can reuse the same machine and conversation IDs.
+    val swarmProbe by key(managerChoice.generation) {
+        persona.feature.chat.rememberSwarmProbe(
+            target = swarmTarget,
+            api = inputs.swarmBoard,
+            online = inputs.hubOnline && managers.offline == null,
+            working = activeConversationRow?.isForegroundWorking == true,
+            paused = swarmBoardFilter.value != null,
+            refreshKey = activeConversationRow?.agentState,
+        )
+    }
     val ctx = AssistantPageContext(
         inputs = inputs, view = view, flags = flags, composerState = composerState,
         firstMessageFlight = firstMessageFlight, managerChoice = managerChoice, snapshot = snapshot,
@@ -932,7 +1054,10 @@ private fun AssistantScreenContent(inputs: AssistantScreenInputs) {
         groupController = if (pageManagement != null && !inputs.demo) groupController else null,
         faceState = faceState, navigationActions = navigationActions, mainChatClear = mainChatClear,
         mutations = mutations, needsRoom = needsRoom, focusTarget = focusTarget, latestMain = latestMain,
+        latestPreviewedSnapshot = latestPreviewedSnapshot, latestWords = latestWords,
+        latestConversationTreeEnabled = latestConversationTreeEnabled, latestMainMessages = latestMainMessages,
         onLatestItemChanged = onLatestItemChanged, hubFeatures = hubFeatures,
+        swarmTarget = swarmTarget, swarmProbe = swarmProbe, swarmBoardFilter = swarmBoardFilter,
     )
     latestPerformClearHolder.value = { onFailed -> ctx.performClearMain(onFailed) }
     SideEffect {
@@ -1087,12 +1212,14 @@ private fun AssistantNavigationEffects(ctx: AssistantPageContext) {
             ctx.openConversation(it)
         }
     }
-    LaunchedEffect(sharedSidebar?.action) {
+    val healthConnected = inputs.hubOnline && inputs.connection in setOf(null, persona.core.contracts.api.ConnectionState.Online)
+    val healthModuleOn = persona.core.moduleapi.ModuleRegistry.isOptInActive(persona.core.moduleapi.HubModule.Health, LocalHubFeatures.current, connected = healthConnected)
+    LaunchedEffect(sharedSidebar?.action, healthModuleOn) {
         val action = sharedSidebar?.action ?: return@LaunchedEffect
         when (action) {
             AssistantSidebarAction.NewConversation -> ctx.startNewConversation()
             AssistantSidebarAction.ComposeNewConversation -> ctx.startNewConversation(forCompose = true)
-            AssistantSidebarAction.Health -> ctx.openHealth()
+            AssistantSidebarAction.Health -> if (healthModuleOn) ctx.openHealth()
             AssistantSidebarAction.Space -> sharedSidebar.openSpace?.let { slug ->
                 sharedSidebar.openSpace = null
                 ctx.openSpacePlace(slug)
@@ -1202,7 +1329,9 @@ private fun AssistantSidebarPane(ctx: AssistantPageContext) {
             ctx.scope.launch { view.drawerOpen.value = false }
         },
         onNew = { ctx.startNewConversation() },
-        onHealth = if (ctx.conversationsOf != null && !inputs.demo) ({ ctx.scope.launch { view.drawerOpen.value = false }; ctx.openHealth() }) else null,
+        onHealth = if (ctx.conversationsOf != null && !inputs.demo &&
+            persona.core.moduleapi.ModuleRegistry.isOptInActive(persona.core.moduleapi.HubModule.Health, LocalHubFeatures.current, connected = inputs.hubOnline && inputs.connection in setOf(null, persona.core.contracts.api.ConnectionState.Online)))
+            ({ ctx.scope.launch { view.drawerOpen.value = false }; ctx.openHealth() }) else null,
         onSettings = { view.drawerOpen.value = false; inputs.navigator.navigate(SettingsRoute) },
         onInbox = { view.drawerOpen.value = false; inputs.onOpenInbox?.invoke() ?: inputs.navigator.navigate(InboxRoute) },
         onCopy = { ctx.copyId(it.key) },
@@ -1341,6 +1470,15 @@ private fun AssistantTopBar(ctx: AssistantPageContext, headerActions: AssistantH
                 if (HeaderAction.Topics in headerActions.pinned) {
                     ConversationTopicsEntryButton(headerActions.topics, onClick = headerActions.actions.getValue(HeaderAction.Topics).onClick)
                 }
+                val swarmPresent = (ctx.swarmProbe as? persona.feature.chat.SwarmProbeState.Present)
+                    ?.takeIf { !inputs.demo && inputs.swarmBoard != null }
+                if (swarmPresent != null) {
+                    persona.feature.chat.SwarmTopBarButton(
+                        summary = swarmPresent.summary,
+                        selected = ctx.swarmBoardFilter.value != null,
+                        onClick = { ctx.swarmBoardFilter.value = persona.feature.chat.SwarmBoardFilter.All },
+                    )
+                }
                 if (ctx.spacePage && ctx.spacesApi != null && ctx.spaces?.track(homeSpace.orEmpty())?.builtin == false) Box {
                     JIconButton(PersonaIcons.more, stringResource(R.string.assistant_spaces_actions), { flags.spaceMenu.value = true })
                     JMenu(flags.spaceMenu.value, { flags.spaceMenu.value = false }, listOf(
@@ -1377,18 +1515,13 @@ private class AssistantHeaderActions(
 
 @Composable
 private fun assistantHeaderActions(ctx: AssistantPageContext): AssistantHeaderActions {
-    val placement = rememberConversationHeaderPlacement()
+    val placement = rememberConversationShell().header
     val topics = (ctx.topicsController?.state?.collectAsStateWithLifecycle()?.value ?: ConversationTopicsUiState.Hidden).toBadge()
     val health = ctx.onHealthChat || ctx.healthPage
     val inSpace = ctx.frontSpace.takeUnless { health }
     val showNew = health || inSpace != null || LocalHomeChrome.current?.showSwitch != false
     val views = persona.core.moduleapi.LocalModulePlaces.current
     val actions = buildMap {
-        if (topics.shown) {
-            put(HeaderAction.Topics, JAction(stringResource(HeaderAction.Topics.label), HeaderAction.Topics.icon) {
-                ctx.view.info.value = AssistantInfo.Session
-            })
-        }
         if (showNew) {
             put(HeaderAction.NewChat, JAction(
                 stringResource(when {
@@ -1405,6 +1538,11 @@ private fun assistantHeaderActions(ctx: AssistantPageContext): AssistantHeaderAc
                 else ctx.startNewConversation()
             })
         }
+        if (topics.shown) {
+            put(HeaderAction.Topics, JAction(stringResource(HeaderAction.Topics.label), HeaderAction.Topics.icon) {
+                ctx.view.info.value = AssistantInfo.Session
+            })
+        }
         if (ctx.active != null) {
             put(HeaderAction.Overview, JAction(stringResource(R.string.assistant_info_session), HeaderAction.Overview.icon) {
                 ctx.view.info.value = AssistantInfo.Session
@@ -1416,7 +1554,10 @@ private fun assistantHeaderActions(ctx: AssistantPageContext): AssistantHeaderAc
             })
         }
     }
-    val room = if (LocalWindowLayout.current.regular) actions.size else 2
+    val swarmPresent = (ctx.swarmProbe as? persona.feature.chat.SwarmProbeState.Present)
+        ?.takeIf { !ctx.inputs.demo && ctx.inputs.swarmBoard != null } != null
+    val compactRoom = (2 - if (swarmPresent) 1 else 0).coerceAtLeast(1)
+    val room = if (LocalWindowLayout.current.regular) actions.size else compactRoom
     return AssistantHeaderActions(placement, topics, actions, room)
 }
 
@@ -1608,7 +1749,8 @@ private fun AssistantBottomComposer(ctx: AssistantPageContext, shellLines: List<
         onNotice = { message ->
             if (ctx.feedback?.notice(message) != true) ctx.toast.show(persona.core.designsystem.FeedbackNotice(message))
         },
-        enabled = draftReady && !sending && !starterHeld && ctx.managers.offline == null && !(active == null && firstMessage != null),
+        enabled = draftReady && !sending && !starterHeld && ctx.managers.offline == null && !(active == null && firstMessage != null) &&
+            !(ctx.healthPage && !persona.core.moduleapi.ModuleRegistry.isOptInActive(persona.core.moduleapi.HubModule.Health, LocalHubFeatures.current, connected = inputs.hubOnline && inputs.connection in setOf(null, persona.core.contracts.api.ConnectionState.Online))),
         placeholder = ctx.managers.offline ?: if (ctx.healthPage) stringResource(R.string.assistant_health_placeholder)
         else if (ctx.spacePage) stringResource(
             R.string.assistant_spaces_ask_placeholder,
@@ -1949,8 +2091,33 @@ private fun AssistantOverlaysAndDialogs(ctx: AssistantPageContext, headerActions
         onReadinessAction = { ctx.runReadinessAction(it) },
         info = view.info.value, demo = inputs.demo, topicsController = ctx.topicsController,
         onOpenTodo = { id -> inputs.navigator.navigate(TodoDetailRoute(id)) },
+        swarmProbe = ctx.swarmProbe,
+        onOpenSwarmBoard = if (inputs.swarmBoard != null) ({ filter ->
+            view.info.value = null
+            ctx.swarmBoardFilter.value = filter
+        }) else null,
+        onOpenWorkerSession = { workerKey ->
+            view.info.value = null
+            inputs.navigator.navigate(ChatRoute(workerKey.machineId, workerKey.sessionId, ConversationKind.Agent))
+        },
         onInfoDismiss = { view.info.value = null },
     )
+    val openSwarmFilter = ctx.swarmBoardFilter.value
+    val openSwarmApi = inputs.swarmBoard
+    val openSwarmTarget = ctx.swarmTarget
+    if (openSwarmFilter != null && openSwarmApi != null && openSwarmTarget != null) {
+        persona.feature.chat.LiveSwarmBoardSheet(
+            target = openSwarmTarget,
+            api = openSwarmApi,
+            initialFilter = openSwarmFilter,
+            fallbackMachineId = ctx.active?.machineId,
+            currentSessionKey = ctx.active,
+            onOpenWorkerSession = { workerKey ->
+                inputs.navigator.navigate(ChatRoute(workerKey.machineId, workerKey.sessionId, ConversationKind.Agent))
+            },
+            onDismiss = { ctx.swarmBoardFilter.value = null },
+        )
+    }
     DirectionMembershipSheet(
         session = flags.directionMembership.value,
         snapshot = ctx.snapshot,
@@ -2066,6 +2233,9 @@ private fun AssistantPageDialogs(
     demo: Boolean,
     topicsController: persona.feature.chat.ConversationTopicsController? = null,
     onOpenTodo: ((String) -> Unit)? = null,
+    swarmProbe: persona.feature.chat.SwarmProbeState = persona.feature.chat.SwarmProbeState.Hidden,
+    onOpenSwarmBoard: ((persona.feature.chat.SwarmBoardFilter) -> Unit)? = null,
+    onOpenWorkerSession: ((SessionKey) -> Unit)? = null,
     onInfoDismiss: () -> Unit,
 ) {
     if (mainConversation.newMainOpen) {
@@ -2123,7 +2293,16 @@ private fun AssistantPageDialogs(
     }
     // An open conversation's "Session info" also lists what it was always allowed (#890); the rest explain in a dialog.
     val infoSession = active?.takeIf { info == AssistantInfo.Session && !demo }
-    if (infoSession != null && pageManagement != null) AssistantSessionInfoSheet(infoSession, pageManagement, topicsController, onOpenTodo, onDismiss = onInfoDismiss)
+    if (infoSession != null && pageManagement != null) AssistantSessionInfoSheet(
+        session = infoSession,
+        management = pageManagement,
+        topicsController = topicsController,
+        onOpenTodo = onOpenTodo,
+        swarmProbe = swarmProbe,
+        onOpenSwarmBoard = onOpenSwarmBoard,
+        onOpenWorkerSession = onOpenWorkerSession,
+        onDismiss = onInfoDismiss,
+    )
     else info?.let { topic ->
         JDialog(onDismiss = onInfoDismiss, title = stringResource(topic.title),
             text = when (topic) {
@@ -2381,6 +2560,8 @@ internal fun AssistantDrawer(
     val shadeConversations = shadedPlace == null || shadedPlace == AssistantSidebarShade.Conversation
     // "All chats" opens the rest of the conversations in place: this app has no all-conversations page.
     var showAllChats by rememberSaveable { mutableStateOf(false) }
+    val showDirectionBadges = orthogonalPins && rememberConversationShell().sidebar
+        .pinned(SecondaryAction.ConversationDirectionMark)
     var directionsOnly by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(showAllChats, orthogonalPins) {
         if (!showAllChats || !orthogonalPins) directionsOnly = false
@@ -2627,7 +2808,7 @@ internal fun AssistantDrawer(
                     compact = narrowDrawer, disclosure = disclosure,
                     working = if (isLeader) groups.counts[session.sessionId]?.running == true else node?.running == true,
                     reserveLeadingSlot = narrowDrawer && reserveSlot,
-                    showDirectionMark = isLeader && orthogonalPins,
+                    showDirectionMark = isLeader && showDirectionBadges,
                     orthogonalPins = orthogonalPins)
             }
         }
@@ -2858,7 +3039,7 @@ internal fun AssistantDrawer(
                         showState = external == null,
                         said = row.hit?.takeIf { external == null }?.let(::markedSnippet),
                         compact = narrowDrawer,
-                        showDirectionMark = isLeader && orthogonalPins,
+                        showDirectionMark = isLeader && showDirectionBadges,
                         orthogonalPins = orthogonalPins)
                 }
                 if (rows.isEmpty() && !showFoundMain) item {

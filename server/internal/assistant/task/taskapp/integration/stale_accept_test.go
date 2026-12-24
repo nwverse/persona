@@ -158,6 +158,11 @@ func (d *staleAcceptDevices) ConnectedNodeIDs() []string { return []string{"serv
 func (d *staleAcceptDevices) Shown(id string) (devices.Shown, bool) {
 	return devices.Shown{Listed: d.Has(id)}, d.Has(id)
 }
+func (d *staleAcceptDevices) Session(id, sid string) (proto.Session, bool) {
+	rows, ok := d.Sessions(id)
+	return sessionIn(rows, ok, sid)
+}
+
 func (d *staleAcceptDevices) Sessions(id string) ([]proto.Session, bool) {
 	if !d.Has(id) {
 		return nil, false
@@ -201,6 +206,11 @@ func (h *staleAcceptHub) DeviceCall(ctx context.Context, p assistant.DeviceCall)
 				{Kind: "turn_duration", TS: now},
 			},
 		})
+	}
+	if p.Method == proto.MethodWatchCheck {
+		// A valid unchanged baseline for admission preflight; the trigger is
+		// evaluated by the poller, not the preflight.
+		return json.Marshal(proto.RoutineCheckResult{ExitCode: 0, OutputHash: strings.Repeat("a", 64), Summary: "1797336729"})
 	}
 	return h.resumeFakeHub.DeviceCall(ctx, p)
 }
@@ -322,7 +332,7 @@ func setupSupervisedStaleEnv(t *testing.T, initialJudge string) (*assistant.Serv
 		SessionID: "wrk00001", MachineID: "box", Agent: "claude",
 		Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app", UpdatedAt: time.Now(),
 	})
-	s := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return st }, Logf: t.Logf})
+	s := newService(assistant.Options{Hub: hub, Store: func() assistant.Store { return st }, Logf: t.Logf})
 	if _, err := runToolOn(t, s, "server", "main0001", "agent_send", map[string]any{
 		"machine": "box", "session_id": "wrk00001", "text": "Fix the bug",
 		"task": map[string]any{"title": "Fix bug", "done_when": []string{"tests pass"}},
@@ -481,7 +491,7 @@ func TestStaleAcceptRefusedForTaskLeaderWorker(t *testing.T) {
 		Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app", PaneID: "%1", UpdatedAt: time.Now(),
 	})
 	devs := &staleAcceptDevices{Devices: devices.New(devices.Options{}), hub: hub}
-	s := assistant.New(assistant.Options{Hub: hub, Devices: devs, Store: func() assistant.Store { return st }, Logf: t.Logf})
+	s := newService(assistant.Options{Hub: hub, Devices: devs, Store: func() assistant.Store { return st }, Logf: t.Logf})
 	ctx := t.Context()
 
 	// Adopt lead0001 as a task leader.
@@ -543,7 +553,12 @@ func TestStaleAcceptRefusedForTaskLeaderWorker(t *testing.T) {
 		t.Fatalf("refused leader accept closed worker todo: %+v", cur)
 	}
 
-	// Worker's round 2 finishes -> judged done -> leader accept succeeds.
+	// Worker's round 2 finishes -> reports clean findings -> judged done -> leader accept succeeds.
+	if res, err := runAgentToolOn(t, s, "box", workerSID, "report_to_supervisor", map[string]any{
+		"kind": "done", "text": "Verified helper and tests pass.", "findings": []any{},
+	}); err != nil {
+		t.Fatalf("worker clean report failed: %v (%s)", err, res)
+	}
 	runDoneCheck(t, s, workerTodo.ID)
 	if res, err := runAgentToolOn(t, s, "box", leadSID, "task_review", map[string]any{
 		"todo_id": workerTodo.ID, "verdict": "accepted", "note": "Round 2 good", "checks": acceptChecks(),

@@ -13,13 +13,13 @@ import (
 func TestSceneCoreListsPinned(t *testing.T) {
 	want := map[Scene][]string{
 		SceneMain: {
-			"agent_read", "agent_send", "agents_list", "ask_user", "conversation_read", "conversation_send",
+			"agent_read", "agent_send", "agents_list", "ask_escalate", "ask_user", "conversation_read", "conversation_send",
 			"conversations_list", "interaction_answer", "kb_get", "kb_search", "list_followups",
 			"notify_user", "schedule_followup", "supervision_finish", "task_plan", "task_review",
 			"todo_get", "todo_list", "todo_update",
 		},
 		SceneLeader: {
-			"agent_read", "agent_send", "agent_start", "agents_list", "ask_user", "conversation_read", "conversation_send",
+			"agent_read", "agent_send", "agent_start", "agents_list", "ask_escalate", "ask_user", "conversation_read", "conversation_send",
 			"conversations_list", "interaction_answer", "kb_get", "kb_search", "leader_progress",
 			"list_followups", "notify_user", "schedule_followup", "supervision_finish", "task_plan",
 			"task_review", "todo_create", "todo_get", "todo_list", "todo_update",
@@ -29,7 +29,7 @@ func TestSceneCoreListsPinned(t *testing.T) {
 			"schedule_followup", "task_plan", "task_review", "todo_get", "todo_list",
 		},
 		SceneSpace: {
-			"ask_user", "conversation_read", "conversation_send", "kb_get", "kb_search", "notify_user",
+			"ask_user", "conversation_read", "conversation_send", "decisions_query", "kb_get", "kb_search", "notify_user",
 			"schedule_followup", "space_state_update", "task_plan", "task_review", "todo_get", "todo_list",
 		},
 		SceneAgent: {
@@ -82,7 +82,7 @@ func TestSceneCoreByteBudgets(t *testing.T) {
 		budget  int
 		wantMax int // reviewed measurement bound in bytes, independent of the runtime cap
 	}{
-		{SceneMain, MainCoreBudget, 43_424},
+		{SceneMain, MainCoreBudget, 44_946},
 		{SceneLeader, LeaderCoreBudget, 58_000},
 		{SceneOrdinary, OrdinaryCoreBudget, 30_054},
 		{SceneSpace, SpaceCoreBudget, 31_292},
@@ -106,6 +106,56 @@ func TestSceneCoreByteBudgets(t *testing.T) {
 				t.Errorf("%s core is %d bytes, over the reviewed maximum of %d (review the core list)", tc.scene.Name(), total, tc.wantMax)
 			}
 		})
+	}
+}
+
+// The supervising supplement adds exactly the four supervision tools to the Ordinary and Space cores and nothing to
+// any other scene (#36518).
+func TestSupervisingCoreListsPinned(t *testing.T) {
+	for _, scene := range []Scene{SceneOrdinary, SceneSpace} {
+		got := CoreFor(scene, true)
+		want := slices.Sorted(slices.Values(append(Core(scene), SupervisingCoreTools...)))
+		if !slices.Equal(got, want) {
+			t.Errorf("%s supervising core = %v, want %v", scene.Name(), got, want)
+		}
+		if !slices.Equal(CoreFor(scene, false), Core(scene)) {
+			t.Errorf("%s core changed without supervision", scene.Name())
+		}
+	}
+	for _, scene := range []Scene{SceneMain, SceneLeader, SceneAgent, SceneAgentLeader, SceneBackground, SceneAside, SceneGuest} {
+		if !slices.Equal(CoreFor(scene, true), Core(scene)) {
+			t.Errorf("%s takes no supervising supplement", scene.Name())
+		}
+	}
+	for _, name := range SupervisingCoreTools {
+		if !slices.Contains(Core(SceneMain), name) || !slices.Contains(Core(SceneLeader), name) {
+			t.Errorf("%s is not in the Main and Leader cores the supplement copies", name)
+		}
+	}
+}
+
+// TestSupervisingCoreByteBudgets measures the supplement and the supplemented cores with the real definitions: the
+// supplement's budget is its four tools' declarations and no more (#36518).
+func TestSupervisingCoreByteBudgets(t *testing.T) {
+	supplement := 0
+	for _, name := range SupervisingCoreTools {
+		b := toolDefinitionBytes(t, name)
+		t.Logf("supervising supplement %s: %d compact JSON bytes", name, b)
+		supplement += b
+	}
+	t.Logf("supervising supplement: %d bytes (budget %d)", supplement, SupervisingSupplementBudget)
+	if supplement > SupervisingSupplementBudget {
+		t.Errorf("supervising supplement is %d bytes, over its budget %d", supplement, SupervisingSupplementBudget)
+	}
+	for _, scene := range []Scene{SceneOrdinary, SceneSpace} {
+		total := 0
+		for _, name := range CoreFor(scene, true) {
+			total += toolDefinitionBytes(t, name)
+		}
+		t.Logf("%s supervising core: %d bytes (budget %d)", scene.Name(), total, SupervisingCoreBudget(scene))
+		if total > SupervisingCoreBudget(scene) {
+			t.Errorf("%s supervising core is %d bytes, over budget %d", scene.Name(), total, SupervisingCoreBudget(scene))
+		}
 	}
 }
 

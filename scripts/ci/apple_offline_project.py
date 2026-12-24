@@ -40,6 +40,7 @@ PACKAGES = {
     "PersonaIntegrations": {"path": "Packages/PersonaIntegrations"},
     "PersonaAgentSwitch": {"path": "Packages/PersonaAgentSwitch"},
     "TasksKernel": {"path": "Packages/TasksKernel"},
+    "SentrySDK": {"path": "Packages/SentrySDK"},
     "MarqueeGlow": {"url": "https://github.com/szupzj18/MarqueeGlow", "exactVersion": "0.1.0"},
 }
 MODULE_CONDITIONS = "$(inherited) PERSONA_MODULE_SCREEN_SHARE PERSONA_MODULE_HEALTH PERSONA_MODULE_VOICE PERSONA_MODULE_WEEKLY_REVIEW"
@@ -64,6 +65,7 @@ SOURCES = {
             "Shared/Design/Palette.swift", "Shared/Design/IslandMetrics.swift", "Shared/HubNaming.swift",
             "Shared/ExtensionUIContext.swift", "Shared/ExtensionSystemAPI.swift", "Shared/ExtensionSystemLink.swift",
             "Shared/ExtensionSurfaceStore.swift", "Shared/ExtensionSurfaceClient.swift",
+            "Shared/ExtensionQuickActionClient.swift",
             "Shared/RequestClientMetadata.swift", "Shared/ExtensionSurfaceEntities.swift",
             "Shared/ExtensionSurfaceView.swift", "Shared/ExtensionSystemWidget.swift",
             "Shared/Design/ExtensionSurfaceTokens.swift", "Shared/Design/PersonaFace.swift", "Shared/HomeWidgets",
@@ -89,8 +91,11 @@ DEPENDENCIES = {
         {"target": "PersonaWidgets"},
         {"target": "PersonaNotify"},
         *({"package": name} for name in (
-            "MarkdownUI", "BeautifulUI", "PersonaSSH", "PersonaKit", "PersonaCore", "PersonaTerminalVT",
-            "MarqueeGlow", "PersonaScreenKit", "PersonaInputKit", "PersonaModuleAPI",
+            "MarkdownUI", "BeautifulUI", "PersonaSSH", "PersonaKit", "PersonaCore", "PersonaTerminalVT", "MarqueeGlow",
+        )),
+        {"package": "SentrySDK", "product": "Sentry"},
+        *({"package": name} for name in (
+            "PersonaScreenKit", "PersonaInputKit", "PersonaModuleAPI",
             "PersonaNavigationSchedules", "PersonaIntegrations", "PersonaAgentSwitch",
         )),
         {"package": "TasksKernel", "product": "TasksKernel"},

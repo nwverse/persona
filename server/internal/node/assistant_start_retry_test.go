@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -49,7 +51,7 @@ func TestAssistantSendRetriesWhileClaudeIsMissing(t *testing.T) {
 		t.Fatalf("claude came back while the send retried, it still failed: %v", err)
 	}
 	n.mu.Lock()
-	p := n.procs[id]
+	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if p == nil || !p.alive() {
 		t.Fatal("the process that started is not the conversation's")
@@ -87,7 +89,7 @@ func TestAssistantSendSaysTheCommandIsMissing(t *testing.T) {
 		t.Fatalf("gave up after %v, before its %d retries", elapsed, assistantStartRetries)
 	}
 	n.mu.Lock()
-	left := len(n.procs)
+	left := n.processes.Count()
 	n.mu.Unlock()
 	if left != 0 {
 		t.Fatal("a dead process is still kept")
@@ -106,35 +108,6 @@ func TestAssistantSendDoesNotRetryOtherStartFailures(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed >= 2*time.Second {
 		t.Fatalf("waited %v: a failure other than a missing command was retried", elapsed)
-	}
-}
-
-// What a failed start was missing, by what the shell or personad launch printed.
-func TestMissingFrom(t *testing.T) {
-	for _, tc := range []struct {
-		launcher string
-		lines    []string
-		notFound bool
-		want     string
-	}{
-		{"claude", []string{"zsh:1: command not found: claude"}, true, proto.CodeClaudeMissing},
-		{"cc_work", []string{"cc_work:1: command not found: claude"}, true, proto.CodeClaudeMissing}, // a ~/.zshrc function calling claude
-		{"cc_gone", []string{"zsh:1: command not found: cc_gone"}, true, proto.CodeLauncherMissing},
-		{"cc_gone", []string{"bash: line 1: cc_gone: command not found"}, true, proto.CodeLauncherMissing},
-		{"claude", []string{"bash: claude: command not found"}, true, proto.CodeClaudeMissing},
-		{"work", []string{"personad launch: claude not found in PATH or the usual install locations"}, false, proto.CodeClaudeMissing},
-		{"claude", nil, true, proto.CodeClaudeMissing},
-		{"cc_gone", nil, true, proto.CodeLauncherMissing},
-		{"claude", []string{"Error: unknown option '--plugin-dir'"}, false, ""},
-		// ~/.zshrc noise under zsh -ic says nothing about why the start failed
-		{"cc_work", []string{"/home/u/.zshrc:12: command not found: compdef", "Error: unknown option '--plugin-dir'"}, false, ""},
-		{"cc_work", []string{"/home/u/.zshrc:12: command not found: compdef", "zsh:1: command not found: nvm"}, true, ""},
-		{"cc_gone", []string{"/home/u/.zshrc:12: command not found: compdef", "zsh:1: command not found: cc_gone"}, true, proto.CodeLauncherMissing},
-		{"cc_work", []string{"/home/u/.zshrc:12: command not found: compdef", "cc_work:1: command not found: claude"}, true, proto.CodeClaudeMissing},
-	} {
-		if got := missingFrom(tc.launcher, tc.lines, tc.notFound); got != tc.want {
-			t.Errorf("missingFrom(%s, %q, %v) = %q, want %q", tc.launcher, tc.lines, tc.notFound, got, tc.want)
-		}
 	}
 }
 

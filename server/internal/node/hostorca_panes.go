@@ -4,7 +4,7 @@ import (
 	"context"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/orcahost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 )
 
 func (h *orcaHost) PinBox(ctx context.Context, pane host.PaneRef) (pinnedBox, error) {

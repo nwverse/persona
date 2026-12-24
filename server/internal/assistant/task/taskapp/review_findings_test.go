@@ -1,6 +1,7 @@
 package taskapp
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -326,5 +327,37 @@ func TestOwnerFindingDrop(t *testing.T) {
 	}
 	if !OwnerFindingDrop(bulk, "dec_1", "logs", bulk.CreatedAt) {
 		t.Error("a decision written in the report's microsecond was refused")
+	}
+}
+
+func TestReportFindingNextAliases(t *testing.T) {
+	for _, name := range []string{"next", "next_step", "next_action"} {
+		raw := json.RawMessage(`{"id":"logs","summary":"Missing log","source":"test","` + name + `":"Inspect logs"}`)
+		_, _, next, _, err := DecodeReportedFinding(raw, map[string]bool{})
+		if err != nil || next != "Inspect logs" {
+			t.Fatalf("%s: %q %v", name, next, err)
+		}
+	}
+	if _, _, _, _, err := DecodeReportedFinding(json.RawMessage(`{"next":"Inspect logs","next_step":"Other"}`), map[string]bool{}); err == nil || !strings.Contains(err.Error(), "findings[].next") {
+		t.Fatalf("conflict: %v", err)
+	}
+}
+
+func TestOwnerFindingDropStoredScopeWins(t *testing.T) {
+	at := time.Now()
+	d := db.TodoDecisionRow{ID: "dec_scope", Question: "Drop investigation finding other?", Choice: "确认放弃", Reason: "No longer needed",
+		Source: db.DecisionManual, SourceMessage: FindingOwnerDecisionPrefix + "dec_scope", CreatedAt: at, DropsFindings: []string{"logs", "metrics"}}
+	if !OwnerFindingDrop(d, d.ID, "logs", at) || !OwnerFindingDrop(d, d.ID, "metrics", at) || OwnerFindingDrop(d, d.ID, "other", at) {
+		t.Fatal("only selected IDs should be authorized")
+	}
+	d.Choice = "Drop"
+	if OwnerFindingDrop(d, d.ID, "other", at) || OwnerFindingDrop(d, d.ID, "logs", at.Add(time.Second)) {
+		t.Fatal("legacy text widened the scope or authorized a later report")
+	}
+	for _, ids := range [][]string{{}, {"logs", "logs"}, {"logs", "*"}, {"logs", " logs"}} {
+		d.DropsFindings = ids
+		if OwnerFindingDrop(d, d.ID, "logs", at) || OwnerFindingDrop(d, d.ID, "other", at) {
+			t.Fatalf("accepted malformed stored scope %q", ids)
+		}
 	}
 }

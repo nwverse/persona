@@ -16,7 +16,7 @@ describe("first-screen code loaded on demand", () => {
       expect(read(file), file).not.toMatch(valueImport("selection-snapshot"));
     }
     expect(read("../views/chat/CommentBarOverlay.tsx")).toContain('lazyPage(() => import("./CommentBar")');
-    expect(read("../views/side-panel-chunks.ts")).toContain('lazyPage(() => import("./chat/SideQuestionPanel")');
+    expect(read("../views/shell/overlays/side-panel-chunks.ts")).toContain('lazyPage(() => import("../../chat/SideQuestionPanel")');
     expect(read("./side-chat.ts")).not.toMatch(valueImport("side-question-tabs"));
   });
 
@@ -27,24 +27,24 @@ describe("first-screen code loaded on demand", () => {
   });
 
   it("keeps the avatar's tables out of the rows' and the chat header's imports", () => {
-    for (const file of ["../ui/CodingAgentAvatar.tsx", "../views/chat/ChatView.tsx", "../views/SidebarRows.tsx", "./coding-agent-letter.ts"]) {
+    for (const file of ["../ui/CodingAgentAvatar.tsx", "../views/shell/chat/ChatView.tsx", "../views/shell/navigation/SidebarRows.tsx", "./coding-agent-letter.ts"]) {
       expect(read(file), file).not.toMatch(valueImport("coding-agent-avatar"));
       expect(read(file), file).not.toMatch(valueImport("coding-agent-avatar-parts"));
     }
   });
 
   it("keeps the single Agent menu's layout out of the row's and the chat header's imports", () => {
-    for (const file of ["../views/AgentMenus.tsx", "../views/chat/ChatView.tsx"]) {
+    for (const file of ["../views/AgentMenus.tsx", "../views/shell/chat/ChatView.tsx"]) {
       expect(read(file), file).not.toMatch(valueImport("agent-menu-layout"));
     }
   });
 
   it("keeps conversation-row actions behind the existing menu-intent chunk", () => {
-    for (const file of ["../views/ConversationMenu.tsx", "../views/Sidebar.tsx", "../views/assistant/AssistantChat.tsx", "../views/chat/ChatView.tsx"]) {
+    for (const file of ["../views/ConversationMenu.tsx", "../views/shell/navigation/Sidebar.tsx", "../views/assistant/AssistantChat.tsx", "../views/shell/chat/ChatView.tsx"]) {
       expect(read(file), file).not.toMatch(valueImport("ConversationMenuItems"));
     }
     // its own chunk, fetched when the pointer reaches the rows (#23823)
-    expect(read("../views/Sidebar.tsx")).toContain('lazyPage(() => import("./ConversationRowMenu")');
+    expect(read("../views/shell/navigation/Sidebar.tsx")).toContain('lazyPage(() => import("../../ConversationRowMenu")');
     expect(read("../views/ConversationRowMenu.tsx")).toMatch(valueImport("ConversationMenuItems"));
   });
 
@@ -53,6 +53,21 @@ describe("first-screen code loaded on demand", () => {
       const marks = [...read(file).matchAll(/from\s+"\.\/brands\/[\w-]+\.svg(\?[\w-]+)?"/g)];
       expect(marks.length, file).toBeGreaterThan(0);
       expect(marks.filter((m) => m[1] !== "?no-inline").map((m) => m[0]), file).toEqual([]);
+    }
+  });
+
+  it("keeps external-review unread polling off the first screen", () => {
+    for (const file of ["../views/SidebarParts.tsx", "../views/assistant/Profile.tsx", "../sharing/review-unread-lazy.ts"]) {
+      expect(read(file), file).not.toMatch(valueImport("(?:sharing/)?review-unread"));
+      expect(read(file), file).not.toMatch(valueImport("(?:sharing/)?review-list"));
+    }
+    expect(read("../sharing/review-unread-lazy.ts")).toContain('import("./review-unread")');
+  });
+
+  it("keeps to-do write helpers and task-write-ack out of lib/todos.ts", () => {
+    const todos = read("./todos.ts");
+    for (const mod of ["task-write-ack", "task-twin", "todo-domain-wire", "domain-detail-cache", "task-conversation-memberships"]) {
+      expect(todos, mod).not.toMatch(valueImport(mod));
     }
   });
 });

@@ -58,8 +58,7 @@ type batchDecisionResponse struct {
 func (s *Service) todoDecisionsBatchRoute() {
 	s.handle("GET /api/v1/todos/decisions/groups", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
-		if err := s.ensureTodosLoaded(ctx); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		if !s.todosReadable(ctx, w) {
 			return
 		}
 		res := s.pendingDecisionGroups(ctx, r.Header.Get(RoleHeader) == roleExtension)
@@ -74,8 +73,7 @@ func (s *Service) todoDecisionsBatchRoute() {
 		if ownerFindingDropRequest(r) {
 			ctx = context.WithValue(withOwnerFindingDrop(ctx), ownerDecisionCardKey{}, true)
 		}
-		if err := s.ensureTodosLoaded(ctx); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		if !s.todosReadable(ctx, w) {
 			return
 		}
 		var in batchDecisionRequest
@@ -197,22 +195,19 @@ func (s *Service) answerBatchDecision(ctx context.Context, item batchDecisionIte
 	if t.DoneAt != nil {
 		return db.ErrTodoCompleted
 	}
-	round, err := s.expectedDecisionRound(ctx, id, item.ExpectedAskID, item.ExpectedAskedAt)
+	ask, err := s.expectedDecisionRound(ctx, id, item.ExpectedAskID, item.ExpectedAskedAt)
 	if err != nil {
 		return err
 	}
+	if hasFindingDropOption(ask.Options) {
+		return errBatchDecisionIneligible
+	}
 	if guard != nil {
-		ask, err := s.askRound(ctx, id, round)
-		if err != nil {
-			return err
-		}
-		if ask == nil {
-			return errAskStale
-		}
 		if err := guard(ctx, t, ask, item); err != nil {
 			return err
 		}
 	}
+	round := ask.AskedAt.UTC().Format(timeKeyLayout)
 	var result acceptResult
 	if item.Option != "" {
 		// Batch approval does not individually inspect each follow-up message preview; fail closed.

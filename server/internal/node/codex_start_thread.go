@@ -4,172 +4,80 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// codexStartPorts wires the node-owned TOML and capability helpers into the
+// leaf argv planner.
+func codexStartPorts() codexstart.Ports {
+	return codexstart.NewPorts(
+		func(raw string) int { return int(codexReadOnlyNetworkConfigBit(raw)) },
+		func(raw string) (string, bool) {
+			override := map[string]any{}
+			if err := setSourceOverride(override, raw); err != nil {
+				return "", false
+			}
+			instructions, ok := override["developer_instructions"].(string)
+			return instructions, ok
+		},
+	)
+}
+
 // Translate only settings that can be preserved on the server that will own the
 // thread. For example, a profile or a provider wrapper can change its identity.
+// The parsing core lives in codexstart; this wrapper rebuilds the wire params
+// map the live app-server call and the tests consume.
 func codexStartParams(argv []string, cwd string, e modelExecution) (params map[string]any, endpoint string) {
 	argv = withoutCodexDefaultModel(argv)
-	if e.Model == "default" {
-		e.Model = ""
-	}
-	if len(argv) == 0 || filepath.Base(argv[0]) != "codex" {
+	plan := codexstart.PlanArgs(argv, cwd, codexstart.NewExecution(e.Model, e.Effort, e.ServiceTier), codexStartPorts())
+	if !plan.OK() {
 		return nil, ""
 	}
-	params = map[string]any{"cwd": cwd}
-	var addDirs []string
-	config := make(map[string]any)
-	var roMask uint8
-	for i := 1; i < len(argv); i++ {
-		flag, value, inline := strings.Cut(argv[i], "=")
-		switch flag {
-		case "--no-alt-screen":
-			continue
-		case "--dangerously-bypass-approvals-and-sandbox", "--yolo":
-			params["sandbox"], params["approvalPolicy"] = "danger-full-access", "never"
-		case "--model", "-m", "--sandbox", "-s", "--ask-for-approval", "-a", "--remote", "--add-dir", "-c", "--config":
-			if !inline {
-				i++
-				if i == len(argv) {
-					return nil, ""
-				}
-				value = argv[i]
-			}
-			switch flag {
-			case "--model", "-m":
-				params["model"] = value
-			case "--sandbox", "-s":
-				params["sandbox"] = value
-			case "--ask-for-approval", "-a":
-				params["approvalPolicy"] = value
-			case "--remote":
-				endpoint = value
-			case "--add-dir":
-				if !filepath.IsAbs(value) {
-					return nil, ""
-				}
-				addDirs = append(addDirs, value)
-			case "-c", "--config":
-				if bit := codexReadOnlyNetworkConfigBit(value); bit != 0 {
-					if err := setSourceOverride(config, value); err != nil {
-						return nil, ""
-					}
-					roMask |= bit
-					continue
-				}
-				key, _, _ := strings.Cut(value, "=")
-				if strings.TrimSpace(key) != "developer_instructions" {
-					return nil, ""
-				}
-				override := map[string]any{}
-				if err := setSourceOverride(override, value); err != nil {
-					return nil, ""
-				}
-				instructions, ok := override["developer_instructions"].(string)
-				if !ok {
-					return nil, ""
-				}
-				params["developerInstructions"] = instructions
-			}
-		default:
+	params = map[string]any{}
+	for _, f := range plan.WireFields() {
+		params[f.Key()] = f.Value()
+	}
+	config := map[string]any{}
+	for _, raw := range plan.ConfigOverrides() {
+		if err := setSourceOverride(config, raw); err != nil {
 			return nil, ""
 		}
 	}
-	if roMask != 0 {
-		// Only forward a complete, intact read-only networked permissions profile,
-		// and never alongside an explicit --sandbox flag (which overrides default_permissions).
-		if roMask != codexReadOnlyNetworkConfigAllBits || params["sandbox"] != nil {
-			return nil, ""
-		}
-	}
-	if len(addDirs) != 0 {
-		if endpoint != "" || !filepath.IsAbs(cwd) {
-			return nil, ""
-		}
-		// This replaces the runtime workspace roots. Include cwd and let Codex
-		// apply its configured sandbox settings, including its own write roots.
-		params["runtimeWorkspaceRoots"] = append([]string{cwd}, addDirs...)
-	}
-	if e.Model != "" {
-		params["model"] = e.Model
-	}
-	if e.ServiceTier != "" {
-		params["serviceTier"] = e.ServiceTier
-	}
-	if e.Effort != "" {
-		config["model_reasoning_effort"] = e.Effort
+	if plan.Effort() != "" {
+		config["model_reasoning_effort"] = plan.Effort()
 	}
 	if len(config) != 0 {
 		params["config"] = config
 	}
-	return params, endpoint
+	return params, plan.Endpoint()
 }
 
 func shouldPrepareCodexThread(argv []string, cwd string, runs modelExecution, dedicatedInstructions bool) bool {
-	if runs.Model != "" && runs.Model != "default" || runs.Effort != "" || runs.ServiceTier != "" || dedicatedInstructions {
-		return true
-	}
-	params, _ := codexStartParams(argv, cwd, runs)
-	for _, key := range []string{"model", "sandbox", "approvalPolicy", "developerInstructions", "config"} {
-		if _, ok := params[key]; ok {
-			return true
-		}
-	}
-	return false
+	return codexstart.ShouldPrepare(withoutCodexDefaultModel(argv), cwd,
+		codexstart.NewExecution(runs.Model, runs.Effort, runs.ServiceTier), dedicatedInstructions, codexStartPorts())
+}
+
+func codexStartHasReadOnlyNetworkConfig(params map[string]any) bool {
+	cfg, _ := params["config"].(map[string]any)
+	mode, _ := cfg["sandbox_mode"].(string)
+	profile, _ := cfg["default_permissions"].(string)
+	return codex.StartHasReadOnlyNetworkConfig(mode, profile)
 }
 
 func codexStartPreservesWriteAccess(params map[string]any, sandbox json.RawMessage) bool {
 	roots, _ := params["runtimeWorkspaceRoots"].([]string)
 	mode, explicit := params["sandbox"].(string)
-	readOnlyConfig := codexStartHasReadOnlyNetworkConfig(params)
-	if len(roots) == 0 && !explicit && !readOnlyConfig {
-		return true
-	}
-	var policy struct {
-		Type          string   `json:"type"`
-		WritableRoots []string `json:"writableRoots"`
-	}
-	if err := json.Unmarshal(sandbox, &policy); err != nil {
-		return false
-	}
-	switch policy.Type {
-	case "readOnly":
-		return (mode == "read-only" || readOnlyConfig) && len(roots) == 0
-	case "dangerFullAccess":
-		return !readOnlyConfig && (!explicit || mode == "danger-full-access")
-	case "workspaceWrite":
-		if readOnlyConfig || (explicit && mode != "workspace-write") {
-			return false
-		}
-		if len(roots) == 0 {
-			return true
-		}
-		for _, dir := range roots[1:] {
-			if sameDir(dir, roots[0]) { // workspace-write always includes cwd
-				continue
-			}
-			if !slices.ContainsFunc(policy.WritableRoots, func(root string) bool {
-				return filepath.IsAbs(root) && sameDir(root, dir)
-			}) {
-				return false
-			}
-		}
-		return true
-	default:
-		return false
-	}
+	return codexstart.PreservesWriteAccess(roots, mode, explicit, codexStartHasReadOnlyNetworkConfig(params), sandbox, sameDir)
 }
 
 func (n *Node) readyStartRemote(home, endpoint string) *codexRemote {
@@ -193,24 +101,12 @@ func (n *Node) readyStartRemote(home, endpoint string) *codexRemote {
 }
 
 func codexDaemonNeedsStart(ctx context.Context, socket string) bool {
-	path, err := codexSocketPath(socket)
-	if err != nil {
-		return errors.Is(err, os.ErrNotExist) // the recognized Codex alias has lost its target
-	}
-	if _, err := os.Lstat(path); err != nil {
-		return errors.Is(err, os.ErrNotExist)
-	}
-	if err := privateSocket(path); err != nil {
-		return false
-	}
-	conn, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "unix", path)
-	if err != nil {
-		// Only try Codex's serialized start on a refused connection. It handles a stale socket
-		// itself or waits for an already-starting daemon; never remove the socket or restart it here.
-		return codexSocketRefused(err)
-	}
-	conn.Close()
-	return false
+	return codexstart.DaemonNeedsStart(ctx, socket, codexstart.SocketProbePorts{
+		ResolveSocket: codexSocketPath,
+		Lstat:         os.Lstat,
+		Private:       privateSocket,
+		Refused:       codexSocketRefused,
+	})
 }
 
 func (n *Node) startEffortRemote(ctx context.Context, home, endpoint, exe string, pane []string) *codexRemote {
@@ -240,18 +136,16 @@ func (n *Node) startEffortRemote(ctx context.Context, home, endpoint, exe string
 		if runtime.GOOS != "windows" {
 			// Load the launcher's shell environment, then restore the selected Codex home and the
 			// 1Password CLI guard after interactive rc files run.
-			shell := codexStartShellProgram()
-			script := `builtin cd -- "$1" || exit; shift; ` + codexShellRestoreEnv + opGuardShellRestorePathSnippet + `exec "$1" app-server daemon start`
 			restore := []string{"CODEX_HOME=" + home}
 			if opGuardActive(n.dir) {
 				restore = append(restore, opGuardEnvList(n.dir)...)
 				restore = append(restore, opGuardBinCarrierEnv+"="+opGuardBinDir(n.dir))
 			}
-			carriers, extraEnv := codexShellEnvCarriers(restore)
-			daemonExtraEnv = extraEnv
-			args := append([]string{shellFlag(shell), script, "persona-codex-daemon", daemonDir}, carriers...)
-			args = append(args, exe)
-			cmd = exec.CommandContext(ctx, shell, args...)
+			shell := codexStartShellProgram()
+			plan := codexstart.PlanDaemonCommand(shell, shellFlag(shell), codexShellRestoreEnv, opGuardShellRestorePathSnippet,
+				"persona-codex-daemon", daemonDir, exe, restore)
+			cmd = exec.CommandContext(ctx, plan.Program(), plan.Args()...)
+			daemonExtraEnv = plan.ExtraEnv()
 		}
 		cmd.Dir = daemonDir
 		env := append(append(cmd.Environ(), pane...), codexStartMarker, "CODEX_HOME="+home)
@@ -283,11 +177,7 @@ type codexPreparedThread struct {
 }
 
 func (t *codexPreparedThread) attachArgs(argv []string) []string {
-	args := []string{argv[0], "--remote", t.server.spec.Endpoint}
-	if slices.Contains(argv, "--no-alt-screen") {
-		args = append(args, "--no-alt-screen")
-	}
-	return append(args, "resume", t.raw)
+	return codexstart.AttachArgs(argv, t.server.spec.Endpoint, t.raw)
 }
 
 func (t *codexPreparedThread) discard() {
@@ -319,20 +209,25 @@ func (t *codexPreparedThread) discard() {
 	c.n.notifyCodex()
 }
 
-func codexRolloutExists(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular() && info.Size() > 0
-}
+func codexRolloutExists(path string) bool { return codexstart.RolloutExists(path) }
+
+const codeReadonlyReportChannel = readonlyreport.ChannelCode
 
 // A nil thread and nil error allow terminal fallback. An ambiguous creation error
 // stops the start: retrying could create a second conversation.
-func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, argv []string, cwd string, e modelExecution) (*codexPreparedThread, error) {
+func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, argv []string, cwd string, e modelExecution, reportToken string) (*codexPreparedThread, error) {
 	if n.codices == nil {
 		return nil, nil
 	}
 	params, endpoint := codexStartParams(argv, cwd, e)
 	if params == nil {
 		return nil, nil
+	}
+	if reportToken != "" {
+		if endpoint != "" {
+			return nil, errors.New("Codex read-only reporting channel cannot be attached to an explicit --remote app-server")
+		}
+		readonlyreport.AddThreadConfig(params, n.bin, n.dir, reportToken)
 	}
 	if owner, ok := launch.(interface{ Kind() string }); ok && owner.Kind() == host.Orca && endpoint == "" {
 		return nil, nil
@@ -364,27 +259,19 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 			}
 		}
 	}
-	var reply struct {
-		Thread      remoteThreadData
-		ServiceTier json.RawMessage `json:"serviceTier"`
-		Model       string
-		Effort      string          `json:"reasoningEffort"`
-		Sandbox     json.RawMessage `json:"sandbox"`
-
-		ApprovalPolicy json.RawMessage `json:"approvalPolicy"`
-	}
+	var reply codex.ThreadReply[remoteThreadData]
 	err := c.wire.call(ctx, "thread/start", params, &reply)
 	var re *codexError
-	if errors.As(err, &re) && re.Code == -32601 {
+	if errors.As(err, &re) && codexstart.MethodNotFound(re.Code) {
 		return nil, nil // the server has no thread/start method
 	}
 	if err != nil {
-		return nil, err
+		return nil, readonlyreport.Refusal(reportToken, err)
 	}
-	if !validID(reply.Thread.ID) {
-		return nil, errors.New("Codex thread/start returned no valid thread ID")
+	if !validID(reply.Thread().ID) {
+		return nil, readonlyreport.Refusal(reportToken, errors.New("Codex thread/start returned no valid thread ID"))
 	}
-	t := &codexPreparedThread{server: c, raw: reply.Thread.ID, path: reply.Thread.Path}
+	t := &codexPreparedThread{server: c, raw: reply.Thread().ID, path: reply.Thread().Path}
 	keep := false
 	defer func() {
 		if !keep {
@@ -392,102 +279,72 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 		}
 	}()
 	if e.Effort != "" {
-		if err := checkCodexStartEffort(models, reply.Model, e.Effort); err != nil {
+		if err := checkCodexStartEffort(models, reply.Model(), e.Effort); err != nil {
 			return nil, err
 		}
 	}
-	if reply.Thread.Ephemeral {
-		return nil, errors.New("Codex app-server created an ephemeral thread that cannot be resumed")
+	if reply.Thread().Ephemeral {
+		return nil, readonlyreport.Refusal(reportToken, errors.New("Codex app-server created an ephemeral thread that cannot be resumed"))
 	}
 	// Check effective permissions before resuming so terminal fallback can preserve the flags.
-	if wantApproval, explicit := params["approvalPolicy"].(string); !codexStartPreservesWriteAccess(params, reply.Sandbox) ||
-		explicit && compactJSON(reply.ApprovalPolicy) != string(rawJSON(wantApproval)) {
-		return nil, nil
+	if wantApproval, explicit := params["approvalPolicy"].(string); !codexStartPreservesWriteAccess(params, reply.Sandbox()) ||
+		explicit && !codexstart.ApprovalPolicyMatches(reply.ApprovalPolicy(), wantApproval) {
+		return nil, readonlyreport.OptionalRefusal(reportToken, "thread/start did not preserve the requested read-only permissions")
 	}
-	tier := codexServiceTier(reply.ServiceTier)
+	tier := codexServiceTier(reply.ServiceTier())
 	if e.ServiceTier != "" && e.ServiceTier != tier {
-		return nil, nil
+		return nil, readonlyreport.OptionalRefusal(reportToken, "thread/start did not preserve the requested service tier")
 	}
 	needsSettingsMaterialize := false
-	if reply.Thread.Path != "" && !codexRolloutExists(reply.Thread.Path) {
+	if reply.Thread().Path != "" && !codexRolloutExists(reply.Thread().Path) {
 		// Codex 0.169+ defers the rollout until the first turn. A full read of a
 		// paginated thread writes its initial history before listing turns. On
 		// 0.169.1+ that listing returns -32601 (list_turns is not supported yet)
 		// until settings are written to the materialized thread. Confirm the file
 		// before applying settings.
-		if reply.Thread.HistoryMode == "paginated" {
+		if reply.Thread().HistoryMode == "paginated" {
 			err := c.wire.call(ctx, "thread/read", map[string]any{"threadId": t.raw, "includeTurns": true}, nil)
 			var readErr *codexError
 			if err != nil {
-				if errors.As(err, &readErr) && readErr.Code == -32601 && strings.Contains(readErr.Message, "list_turns") {
+				if errors.As(err, &readErr) && codexstart.ListTurnsUnsupported(readErr.Code, readErr.Message) {
 					needsSettingsMaterialize = true
 				} else {
-					return nil, err
+					return nil, readonlyreport.Refusal(reportToken, err)
 				}
 			}
 		}
-		if !codexRolloutExists(reply.Thread.Path) {
+		if !codexRolloutExists(reply.Thread().Path) {
 			if endpoint != "" {
 				return nil, errors.New("Codex app-server did not persist the new thread for resume")
 			}
-			return nil, nil
+			return nil, readonlyreport.OptionalRefusal(reportToken, "app-server created a thread but did not persist its rollout for resume")
 		}
 	}
-	effort := reply.Effort
-	if e.Effort != "" {
-		err = c.wire.call(ctx, "thread/settings/update", map[string]any{"threadId": t.raw, "effort": e.Effort}, nil)
-		switch {
-		case errors.As(err, &re) && re.Code == -32601:
-			// Older servers can confirm the start configuration in the creation reply,
-			// unless paginated bootstrap still requires a settings event before resume.
-			if needsSettingsMaterialize {
-				return nil, nil
-			}
-		case err == nil || (errors.As(err, &re) && re.Code == -32602):
-			// An acknowledgement has no settings. Read the live thread before opening
-			// the pane, including after a rejection that may have partially applied.
-			var read struct {
-				Thread remoteThreadData
-			}
-			if err := c.wire.call(ctx, "thread/read", map[string]any{"threadId": t.raw, "includeTurns": false}, &read); err != nil || read.Thread.ID != t.raw {
-				return nil, nil
-			}
-			effort = read.Thread.Effort
-		default:
-			return nil, nil
-		}
-		if effort != e.Effort {
-			return nil, nil
-		}
-	} else if needsSettingsMaterialize {
-		// When starting without an explicit effort on a paginated thread whose
-		// materialization hit -32601 (list_turns), TUI bootstrap thread/resume also
-		// fails with -32601 until a non-empty thread/settings/update writes a
-		// thread_settings_applied event. Re-apply the thread's active model (or
-		// effort) without overriding configured defaults.
-		update := map[string]any{"threadId": t.raw}
-		switch {
-		case reply.Model != "":
-			update["model"] = reply.Model
-		case reply.Effort != "":
-			update["effort"] = reply.Effort
-		default:
-			return nil, nil
-		}
-		if err := c.wire.call(ctx, "thread/settings/update", update, nil); err != nil {
-			return nil, nil
+	effort, err := reply.PrepareSettings(ctx, c.wire.call, e.Effort, needsSettingsMaterialize)
+	if err != nil {
+		return nil, readonlyreport.OptionalRefusal(reportToken, err.Error())
+	}
+	if reportToken != "" {
+		if err := readonlyreport.VerifyPreparedStatus(ctx, t.raw, c.wire.call, func(err error) bool {
+			var re *codexError
+			return errors.As(err, &re) && codexstart.MethodNotFound(re.Code)
+		}); err != nil {
+			return nil, readonlyreport.Refusal(reportToken, err)
 		}
 	}
-	threadPath := stripWinExtendedPath(reply.Thread.Path)
+	threadPath := stripWinExtendedPath(reply.Thread().Path)
 	t.public = n.registerCodex(c.spec.Home, t.raw, threadPath)
 	if t.public == "" || n.codexBlocked(t.public) {
-		return nil, nil
+		return nil, readonlyreport.OptionalRefusal(reportToken, "could not register the prepared thread")
 	}
 	c.mu.Lock()
 	thread := c.threads[t.raw]
 	thread.id, thread.publicID, thread.cwd, thread.path = t.raw, t.public, cwd, threadPath
-	thread.model, thread.effort, thread.joined, thread.status = reply.Model, effort, true, proto.StatusDone
+	thread.model, thread.effort, thread.joined, thread.status = reply.Model(), effort, true, proto.StatusDone
 	thread.serviceTier = tier
+	if thread.permissions.Revision() == 0 {
+		reply.Observe(&thread.permissions)
+	}
 	thread.created = time.Now()
 	thread.revision++
 	if thread.files == nil {
@@ -495,6 +352,7 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 	}
 	c.threads[t.raw] = thread
 	c.mu.Unlock()
+	c.checkPermissionSupport(ctx, thread)
 	keep = true
 	return t, nil
 }
@@ -513,8 +371,9 @@ func (c *codexRemote) startEffortModels(ctx context.Context) map[string]codexMod
 }
 
 func checkCodexStartEffort(models map[string]codexModelEfforts, model, effort string) error {
-	if m, ok := models[model]; ok && !slices.Contains(m.levels, effort) {
-		return fmt.Errorf("Codex model %q does not support effort %q (available: %s)", model, effort, strings.Join(m.levels, ", "))
+	m, ok := models[model]
+	if !ok {
+		return nil
 	}
-	return nil
+	return codexstart.CheckEffort(m.levels, model, effort)
 }

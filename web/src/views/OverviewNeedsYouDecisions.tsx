@@ -8,18 +8,20 @@ import { useCachedDirectionNames } from "../lib/direction-names";
 import { acceptBrief } from "../lib/accept-brief";
 import { blockedChoice, recordedRefusal } from "../lib/answer-taken";
 import { linkedDecisionEvidence } from "../lib/home-needs-you";
-import { defaultManager } from "../lib/manager-choice";
+import { defaultManager, sameManager } from "../lib/manager-choice";
 import { href, navigate, onLinkClick, type Route } from "../lib/router";
 import { refreshTodos, useStore } from "../lib/store";
 import { latestReview } from "../lib/supervision";
-import { askOptions, openAsk, type Todo } from "../lib/todos";
+import { askOptions, hasExecutionOffer, hasVisualEvidence, openAsk, type Todo } from "../lib/todos";
+import { findPRAuthReadFailure } from "../lib/delivery-verification";
 import type { Interaction } from "../lib/types";
 import { ContextView } from "../ui/ContextView";
-import { Button, cx, toast } from "../ui/atoms";
+import { Button, cx, Pill, toast } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import { RecommendedTag } from "../ui/RecommendedTag";
 import { StatusMark } from "../ui/StatusMark";
 import { DecisionVisualEvidence } from "./assistant/DecisionVisualEvidence";
+import { EvidenceLinks } from "./assistant/EvidenceLink";
 
 function requiresDetailReview(todo: Todo): boolean {
   const ask = openAsk(todo);
@@ -27,6 +29,9 @@ function requiresDetailReview(todo: Todo): boolean {
   const openRisk = Boolean(todo.view?.asks?.some((a) => a.risk === "open"));
   return (
     openRisk ||
+    // A writable continuation needs its scope and execution permission visible before selection.
+    hasExecutionOffer(ask) ||
+    askOptions(ask).some((option) => option.drops_findings?.length) ||
     ask.why_owner === "irreversible" ||
     ask.why_owner === "visible_to_others" ||
     Boolean(ask.questions?.length) ||
@@ -52,6 +57,8 @@ function decisionDirectionName(
 function OverviewDecisionRow({ todo, interactions, recheck = false }: { todo: Todo; interactions: readonly Interaction[]; recheck?: boolean }) {
   const directionNames = useCachedDirectionNames();
   const conversations = useStore((s) => s.assistant?.conversations);
+  const assistantDeliveryGate = useStore((s) =>
+    s.assistant && sameManager(s.assistant.manager, todo.manager) ? s.assistant.delivery_gate : undefined);
   const [sending, setSending] = useState<string | null>(null);
   const [answered, setAnswered] = useState<string | null>(null);
   // the answer a refusal kept (#25289), until the row says its round is blocked (#25490)
@@ -59,6 +66,7 @@ function OverviewDecisionRow({ todo, interactions, recheck = false }: { todo: To
 
   const ask = openAsk(todo);
   const review = latestReview(todo.supervision);
+  const prAuthFailure = findPRAuthReadFailure(todo, assistantDeliveryGate);
   const direction = decisionDirectionName(todo, directionNames, conversations);
   const evidence = linkedDecisionEvidence(todo, interactions);
   const runQuestion = todo.view?.reason === "agent_asks";
@@ -114,6 +122,13 @@ function OverviewDecisionRow({ todo, interactions, recheck = false }: { todo: To
             )}
           </span>
           {detail && <span className="mt-0.5 block truncate text-label text-ink-2">{detail}</span>}
+          {!answered && prAuthFailure && (
+            <span className="mt-1 flex flex-wrap items-center gap-1.5">
+              <Pill tone="orange" data-overview-pr-auth-missing="true" title={t("todos.pr_auth_missing_hint")}>
+                {t("todos.pr_auth_missing_badge")}
+              </Pill>
+            </span>
+          )}
         </span>
         {!answered && (
           <span className="inline-flex h-5 shrink-0 items-center rounded-full bg-field px-1.5 text-submeta font-medium whitespace-nowrap text-status-needs-ink">
@@ -121,7 +136,16 @@ function OverviewDecisionRow({ todo, interactions, recheck = false }: { todo: To
           </span>
         )}
       </a>
-      {ask?.visual_evidence?.screenshots?.length ? <div className="px-3 pb-2.5"><DecisionVisualEvidence key={ask.asked_at} ask={ask} todo={todo} /></div> : null}
+      {ask && (ask.link || ask.links?.length) ? (
+        <div data-overview-decision-links className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-3 pb-2 pl-10.5">
+          <EvidenceLinks ask={ask} todoId={todo.id} chip="field" />
+        </div>
+      ) : !ask && (review?.link || review?.links?.length) ? (
+        <div data-overview-decision-links className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-3 pb-2 pl-10.5">
+          <EvidenceLinks ask={{ link: review.link, links: review.links }} todoId={todo.id} chip="field" />
+        </div>
+      ) : null}
+      {ask && hasVisualEvidence(ask) ? <div className="px-3 pb-2.5"><DecisionVisualEvidence key={ask.asked_at} ask={ask} todo={todo} /></div> : null}
       {runQuestion && evidenceCards}
       <div className="flex flex-wrap items-center gap-1.5 px-3 pb-2 pl-10.5">
         {answered ? (

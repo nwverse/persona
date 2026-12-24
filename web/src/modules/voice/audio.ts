@@ -60,6 +60,8 @@ export class BrowserVoiceAudio implements VoiceAudio {
   private ownSuspend = false;
   /** Muted now: a mute tapped while the microphone's permission is being asked must reach the worklet made after it. */
   private muted = false;
+  /** Count commands on this worklet port only. Frames posted before a quick mute/unmute stay silent. */
+  private muteVersion = 0;
   /** The input rate asked for last (`ready` may name another one while the microphone is still being opened). */
   private rate = 0;
   private inputLevel = 0;
@@ -94,7 +96,7 @@ export class BrowserVoiceAudio implements VoiceAudio {
     this.keepAwake.start();
   }
 
-  async start(o: { inputRate: number; muted: boolean; onFrame: (frame: Int16Array, rate: number) => void; onEvent: (e: VoiceAudioEvent) => void }): Promise<void> {
+  async start(o: { inputRate: number; muted: boolean; onFrame: (frame: Int16Array, rate: number, rms?: number) => void; onEvent: (e: VoiceAudioEvent) => void }): Promise<void> {
     this.onEvent = o.onEvent;
     this.muted = o.muted;
     this.rate = o.inputRate;
@@ -125,9 +127,12 @@ export class BrowserVoiceAudio implements VoiceAudio {
     node.port.onmessage = (e: MessageEvent<CaptureFrame>) => {
       if (this.stopped) return;
       this.pace.frame(performance.now(), this.capture.currentTime);
-      this.inputLevel = this.muted ? 0 : e.data.level;
+      const silent = this.muted || this.muteVersion !== e.data.muteVersion;
+      this.inputLevel = silent ? 0 : e.data.level;
       // the rate the worklet made it at: a frame already on its way when a new rate was asked for is still the old one
-      o.onFrame(new Int16Array(e.data.pcm), e.data.rate);
+      const frame = new Int16Array(e.data.pcm);
+      if (silent) frame.fill(0);
+      o.onFrame(frame, e.data.rate, silent ? 0 : e.data.rms);
     };
     const source = this.capture.createMediaStreamSource(stream);
     // the microphone goes into the worklet and nowhere else: nothing of it is played back
@@ -162,7 +167,10 @@ export class BrowserVoiceAudio implements VoiceAudio {
 
   setMuted(on: boolean): void {
     this.muted = on;
-    this.node?.port.postMessage({ type: "mute", on } satisfies CaptureCommand);
+    if (this.node) {
+      this.muteVersion++;
+      this.node.port.postMessage({ type: "mute", on } satisfies CaptureCommand);
+    }
     if (on) this.inputLevel = 0;
   }
 
@@ -178,7 +186,7 @@ export class BrowserVoiceAudio implements VoiceAudio {
     if (this.stopped || !samples.length) return;
     if (!this.inReply) {
       this.enqueue(samples, rate, stamp);
-      this.watchDrain();
+      this.watchPlayback();
       return;
     }
     // Inside an open reply: while audio is still playing and nothing is waiting, append straight behind it (or at its
@@ -187,7 +195,7 @@ export class BrowserVoiceAudio implements VoiceAudio {
     const now = this.player.currentTime;
     if (this.held.length === 0 && (this.next > now || this.anchoredStart(stamp, now) !== null)) {
       this.enqueue(samples, rate, stamp);
-      this.watchDrain();
+      this.watchPlayback();
       return;
     }
     this.held.push({ samples, rate, stamp });
@@ -220,16 +228,17 @@ export class BrowserVoiceAudio implements VoiceAudio {
     return null;
   }
 
+  /** Seconds of what `play` was given not yet heard: held for the cushion, and scheduled ahead of the speaker. */
+  pending(): number {
+    if (this.stopped) return 0;
+    return this.heldSeconds + Math.max(0, this.next - (this.player.currentTime - this.outputLatency()));
+  }
+
   /** Marks a protocol-2 reply boundary (`reply{start}` / `reply{end}`): opens jitter buffering, or drains held audio at once. */
   reply(open: boolean): void {
     if (this.stopped) return;
-    if (open) {
-      if (this.held.length > 0) this.flushHeld();
-      this.inReply = true;
-    } else {
-      this.inReply = false;
-      this.flushHeld();
-    }
+    this.inReply = open;
+    this.flushHeld();
   }
 
   clear(): void {
@@ -361,10 +370,6 @@ export class BrowserVoiceAudio implements VoiceAudio {
     } else {
       this.lastMark = null;
     }
-    if (!this.playing) {
-      this.playing = true;
-      this.onEvent({ kind: "playing", on: true });
-    }
   }
 
   private flushHeld(): void {
@@ -375,7 +380,7 @@ export class BrowserVoiceAudio implements VoiceAudio {
     this.held = [];
     this.heldSeconds = 0;
     for (const chunk of chunks) this.enqueue(chunk.samples, chunk.rate, chunk.stamp);
-    this.watchDrain();
+    this.watchPlayback();
   }
 
   private dropHeld(): void {
@@ -386,17 +391,23 @@ export class BrowserVoiceAudio implements VoiceAudio {
     this.inReply = false;
   }
 
-  /** "playing" off once the queue has played out. */
-  private watchDrain(): void {
+  /** Announce playback after scheduling a batch and turn it off once the queue drains. */
+  private watchPlayback(): void {
     clearTimeout(this.drainTimer);
     const generation = this.generation;
     const left = Math.max(0, (this.next - this.player.currentTime) * 1000) + DRAIN_GRACE_MS;
     this.drainTimer = setTimeout(() => {
       if (generation !== this.generation || this.stopped) return;
-      if (this.player.currentTime < this.next) return this.watchDrain();
+      if (this.player.currentTime < this.next) return this.watchPlayback();
       this.playing = false;
       this.onEvent({ kind: "playing", on: false });
     }, left);
+    // A listener can synchronously interrupt on "playing". Finish scheduling the entire
+    // batch first so clear() can cancel every source and its timer in one go.
+    if (!this.playing) {
+      this.playing = true;
+      this.onEvent({ kind: "playing", on: true });
+    }
   }
 }
 

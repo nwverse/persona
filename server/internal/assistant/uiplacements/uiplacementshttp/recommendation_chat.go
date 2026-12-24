@@ -32,6 +32,15 @@ const (
 	messageEdit   assistantwire.UIPlacementID       = "core/message.edit"
 )
 
+// messageBackgroundActivity is the unified non-user background-activity fold toggle (#36137). It is a two-state
+// switch rather than the usual pinned/more/hidden menu: hidden folds background rounds into a compact row (the
+// default, matching assistant.main_background_folded's unset/on default), pinned expands them in full. Its single
+// truth is bridged to assistant.main_background_folded by background_activity_bridge.go.
+const messageBackgroundActivity assistantwire.UIPlacementID = "core/message.background-activity"
+
+// messageProcessBlocks is the region hosting the background-activity fold switch.
+const messageProcessBlocks assistantwire.UIPlacementRegionID = "core/message.process-blocks"
+
 func globalChatBuckets() []assistantwire.UIPlacementBucket {
 	return []assistantwire.UIPlacementBucket{
 		{
@@ -47,15 +56,18 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				hostedPlacement("core/conversation.knowledge", more, "web", "android", "ios"),
 				hostedPlacement("core/conversation.ask-on-side", more, "web", "harmony"),
 				hostedPlacement("core/conversation.rename", more, "web", "android", "ios"),
+				web("core/conversation.auto-rename", hidden),
 				hostedPlacement("core/conversation.export", more, "web", "harmony"),
 				web("core/conversation.archive", more),
 				hostedPlacement(conversationTopics, more, "android", "harmony"),
 				// Web places this menu entry alongside its independent terminal switch.
 				hostedPlacement(conversationTerminal, more, "web", "android", "ios", "macos"),
 				web("core/conversation.compact", more),
+				web("core/conversation.new-segment", more),
 				web("core/conversation.clear", more),
 				web("core/conversation.new-main", more),
 				web("core/conversation.pin", more),
+				web("core/conversation.group", hidden),
 				web("core/conversation.mute", more),
 				web("core/conversation.git", more),
 				web("core/conversation.review-changes", more),
@@ -130,6 +142,35 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 			},
 		},
 		{
+			// The checkpoint-fork candidate bar is itself gated by the beta
+			// workspace_checkpoint_rewind capability. Its adopt/discard decisions are
+			// new optional entries, so they default hidden and stay reachable on feeds
+			// that predate the region (the Web projection preserves that exposure).
+			Scope: "global", RegionID: "core/conversation.checkpoint-fork",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/conversation.checkpoint-fork-adopt", hidden),
+				web("core/conversation.checkpoint-fork-discard", hidden),
+			},
+		},
+		{
+			// Detached background-activity drawer controls (#24004): opt-in behind
+			// assistant.main_background_to_notifications and registered hidden by default.
+			Scope: "global", RegionID: "core/conversation.background-drawer",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/conversation.background-mark-seen", hidden),
+				web("core/conversation.background-open-routines", hidden),
+			},
+		},
+		{
+			// AGY multi-account picker: selecting an account is the essential model
+			// path, while the shortcut to the machine account-management destination
+			// is an optional entry that defaults hidden on Web and iOS.
+			Scope: "global", RegionID: "core/model.agy-accounts",
+			Entries: []assistantwire.UIPlacementEntry{
+				hostedPlacement("core/model.agy-manage-accounts", hidden, "web", "ios"),
+			},
+		},
+		{
 			Scope: "global", RegionID: "core/conversation.task-tray",
 			Entries: []assistantwire.UIPlacementEntry{
 				web("core/conversation.task-tray-bar", pinned),
@@ -162,6 +203,9 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				hostedPlacement("core/message.use-as-context", more, "web", "android", "harmony"),
 				hostedPlacement("core/message.rewind-conversation", more, "web", "android", "harmony", "ios"),
 				hostedPlacement("core/message.rewind-code", more, "web", "android", "harmony", "ios"),
+				web("core/message.rewind-fork", hidden),
+				// "+ Add to outline" (#38708): opt-in, so an upgrade shows nothing new until the owner places it.
+				web("core/message.add-to-outline", hidden),
 				hostedPlacement("core/message.delete", more, "web", "android", "ios"),
 				hostedPlacement("core/message.select-messages", hidden, "android", "ios"),
 				hostedPlacement("core/message.export-image", hidden, "android"),
@@ -180,8 +224,9 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 			},
 		},
 		{
-			Scope: "global", RegionID: "core/message.process-blocks",
+			Scope: "global", RegionID: messageProcessBlocks,
 			Entries: []assistantwire.UIPlacementEntry{
+				hostedPlacement(messageBackgroundActivity, hidden, "web", "ios", "macos", "android", "harmony"),
 				hostedPlacement("core/message.thinking-block", pinned, "web", "ios"),
 				hostedPlacement("core/message.work-steps", pinned, "web", "ios"),
 				hostedPlacement("core/message.answer-body", pinned, "web", "ios", "macos"),
@@ -228,6 +273,12 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 			},
 		},
 		{
+			Scope: "global", RegionID: "core/composer.draft-tools",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/composer.draft-preview", hidden),
+			},
+		},
+		{
 			Scope: "global", RegionID: "core/composer.trailing-actions",
 			Entries: []assistantwire.UIPlacementEntry{
 				web("module/voice/call", hidden),
@@ -255,30 +306,78 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 
 // The first variant is the native fallback. Web-only defaults are recommendation leaves, not
 // accepted bindings: opening settings or changing a single leaf never opts in the whole region.
-func presentationRecommendation(public assistantwire.UIPlacementRecommendation) assistantwire.UIPlacementRecommendation {
+// presentationRecommendation builds the negotiated entry-presentation catalog. composerSlots selects the
+// left/right defaults and their fifteen controllable entries; false reproduces the original six-choice
+// in-composer/bottom-bar view for clients that have not negotiated ui_placements_composer_slots_v1.
+func presentationRecommendation(public assistantwire.UIPlacementRecommendation, composerSlots bool) assistantwire.UIPlacementRecommendation {
 	const composerRegion = "core/composer.actions"
 	rec := assistantwire.UIPlacementRecommendation{
 		Baseline: uiplacementsadapt.ComposerBaseline(public.Baseline), IndentChoices: navigationIndentChoices(),
+		// The preset catalog is owner-level content and survives the negotiated presentation projection; the final
+		// withDigest below covers it.
+		Presets: public.Presets,
+	}
+	if composerSlots {
+		rec.Presets = slices.Clone(public.Presets)
+		for i := range rec.Presets {
+			rec.Presets[i].Overrides = uiplacementsadapt.CanonicalComposerSlots(rec.Presets[i].Overrides)
+		}
 	}
 	menu := []assistantwire.UIPlacementVisibility{pinned, more, hidden}
 	toggle := []assistantwire.UIPlacementVisibility{pinned, hidden}
+	docks := []assistantwire.UIPlacementSlotID{"in-composer", "bottom-bar"}
+	if composerSlots {
+		docks = []assistantwire.UIPlacementSlotID{"in-composer-left", "in-composer-right", "bottom-bar"}
+	}
 	add := func(defaults *assistantwire.UIPlacementBucket, id assistantwire.UIPlacementID, slot assistantwire.UIPlacementSlotID,
 		visibilities []assistantwire.UIPlacementVisibility, variants ...assistantwire.UIPlacementEntryVariantID) {
-		defaults.Entries = append(defaults.Entries, assistantwire.UIPlacementEntry{ID: id, Slot: slot, Variant: variants[0]})
-		choice := assistantwire.UIPlacementEntryChoices{Scope: defaults.Scope, RegionID: defaults.RegionID, ID: id, Variants: variants, Visibilities: visibilities}
+		entry := assistantwire.UIPlacementEntry{ID: id, Slot: slot}
+		if len(variants) != 0 {
+			entry.Variant = variants[0]
+		}
+		defaults.Entries = append(defaults.Entries, entry)
+		choice := assistantwire.UIPlacementEntryChoices{Scope: defaults.Scope, RegionID: defaults.RegionID, ID: id, Variants: slices.Clone(variants), Visibilities: visibilities}
+		if choice.Variants == nil {
+			choice.Variants = []assistantwire.UIPlacementEntryVariantID{}
+		}
 		if slot != "" {
-			choice.Slots = []assistantwire.UIPlacementSlotID{"in-composer", "bottom-bar"}
+			choice.Slots = docks
 		}
 		rec.EntryChoices = append(rec.EntryChoices, choice)
 	}
+	sidebarVariants := []assistantwire.UIPlacementVariantID{"three-column", "default", "compact"}
 	for _, scope := range []assistantwire.UIPlacementScope{"web:regular", "web:compact"} {
+		rec.VariantChoices = append(rec.VariantChoices, assistantwire.UIPlacementVariantChoices{
+			Scope:    scope,
+			RegionID: "core/navigation.sidebar-conversations",
+			Variants: sidebarVariants,
+		})
 		composer := assistantwire.UIPlacementBucket{Scope: scope, RegionID: composerRegion}
-		add(&composer, "core/composer.context-meter", "bottom-bar", menu, "bar", "ring", "percent")
-		add(&composer, "core/composer.model", "in-composer", menu, "full", "compact")
-		add(&composer, "core/composer.status-quota", "bottom-bar", menu, "summary", "percent")
-		add(&composer, "core/composer.status-workspace", "bottom-bar", menu, "workspace-branch", "branch", "compact")
-		add(&composer, "core/composer.status-source", "bottom-bar", menu, "label", "icon")
-		add(&composer, "core/composer.permission-mode", "in-composer", menu, "label", "compact")
+		call := assistantwire.UIPlacementBucket{Scope: scope, RegionID: "core/composer.trailing-actions"}
+		if composerSlots {
+			add(&composer, "core/composer.open-attachments", "in-composer-left", menu)
+			add(&composer, "core/composer.model", "in-composer-right", menu, "full", "compact")
+			add(&composer, "module/voice/dictation", "in-composer-right", menu)
+			add(&composer, "core/composer.context-meter", "bottom-bar", menu, "bar", "ring", "percent")
+			add(&composer, "core/composer.attach-local", "in-composer-right", menu)
+			add(&composer, "core/composer.attach-plan", "in-composer-right", menu)
+			add(&composer, "core/composer.reference-file", "in-composer-right", menu)
+			add(&composer, "core/composer.reference-session", "in-composer-right", menu)
+			add(&composer, "core/composer.reference-skill", "in-composer-right", menu)
+			add(&composer, "core/composer.status-quota", "bottom-bar", menu, "summary", "percent")
+			add(&composer, "core/composer.status-workspace", "bottom-bar", menu, "workspace-branch", "branch", "compact")
+			add(&composer, "core/composer.status-source", "bottom-bar", menu, "label", "icon")
+			add(&composer, "core/composer.permission-mode", "in-composer-left", menu, "label", "compact")
+			add(&composer, "core/composer.follow-up-mode", "in-composer-right", menu)
+			add(&call, "module/voice/call", "in-composer-right", menu)
+		} else {
+			add(&composer, "core/composer.context-meter", "bottom-bar", menu, "bar", "ring", "percent")
+			add(&composer, "core/composer.model", "in-composer", menu, "full", "compact")
+			add(&composer, "core/composer.status-quota", "bottom-bar", menu, "summary", "percent")
+			add(&composer, "core/composer.status-workspace", "bottom-bar", menu, "workspace-branch", "branch", "compact")
+			add(&composer, "core/composer.status-source", "bottom-bar", menu, "label", "icon")
+			add(&composer, "core/composer.permission-mode", "in-composer", menu, "label", "compact")
+		}
 
 		footer := assistantwire.UIPlacementBucket{Scope: scope, RegionID: messageFooter}
 		add(&footer, "core/message.turn-usage", "", menu, "summary", "compact")
@@ -300,7 +399,11 @@ func presentationRecommendation(public assistantwire.UIPlacementRecommendation) 
 		sidebarFooter := assistantwire.UIPlacementBucket{Scope: scope, RegionID: "core/navigation.sidebar-footer"}
 		add(&sidebarFooter, "core/navigation.sidebar-spaces", "", toggle, "icon-label", "icon", "icon-badge")
 		add(&sidebarFooter, "core/navigation.sidebar-usage", "", toggle, "summary", "compact", "icon")
-		rec.Baseline = append(rec.Baseline, composer, footer, sidebarHeader, sidebarFooter)
+		if composerSlots {
+			rec.Baseline = append(rec.Baseline, composer, call, footer, sidebarHeader, sidebarFooter)
+		} else {
+			rec.Baseline = append(rec.Baseline, composer, footer, sidebarHeader, sidebarFooter)
+		}
 	}
 	for _, scope := range []assistantwire.UIPlacementScope{
 		"android:compact", "android:regular", "harmony:compact", "harmony:regular", "ios:compact", "ios:regular",
@@ -311,6 +414,9 @@ func presentationRecommendation(public assistantwire.UIPlacementRecommendation) 
 			Visibilities: menu,
 		})
 	}
+	// The background-activity fold is one global two-state switch (#36137): hidden folds, pinned expands. The global
+	// choice layers onto every host/form-factor scope and is validated on the negotiated PATCH path.
+	rec.EntryChoices = append(rec.EntryChoices, backgroundActivityChoice())
 	return withDigest(rec)
 }
 

@@ -266,6 +266,11 @@ data class ExtensionUpgradeSpec(
      * snapshot.
      */
     @SerialName("health_check") val healthCheck: Boolean? = null,
+    /**
+     * Declares a persistent writer whose package replacement needs a fresh drain receipt bound to the running
+     * instance and manifest revision. Storage, connector, channel and node declarations imply the same requirement.
+     */
+    @SerialName("writer_drain") val writerDrain: Boolean? = null,
 )
 
 @Serializable
@@ -387,13 +392,20 @@ data class ExtensionNodeRuntime(
 
 /**
  * What the program on computers asks for there: hosts it reaches, files outside its data directory, macOS's privacy
- * permissions.
+ * permissions, or to register agents through the computer's runtime socket.
  */
 @Serializable
 data class ExtensionNodePermissions(
     val network: List<String>? = null,
     val files: Boolean? = null,
     @SerialName("macos_privacy") val macosPrivacy: Boolean? = null,
+    /**
+     * Its program is an agent runtime that connects to this computer's node: the node creates a private 0600 relay
+     * socket in the program's run directory and points PERSONA_RUNTIME_SOCKET at it, forwarding only to the node's
+     * runtime.sock. The program must have a legal node.command. Without a signed relay ticket it is confined to an
+     * extension-namespaced runtime id and cannot claim a built-in family.
+     */
+    @SerialName("agent_runtimes") val agentRuntimes: Boolean? = null,
 )
 
 @Serializable
@@ -510,14 +522,16 @@ data class ExtensionSecretsPermission(
 )
 
 /**
- * Default-deny installation-scoped business data, separate from credentials. Only declared logical keys or literal
- * prefixes ending in *; no filesystem, SQL, hub or network access. CAS and transactions use existing RPC limits and
- * host quotas. Queue and blob methods additionally require their flags.
+ * Default-deny installation-scoped business data, separate from credentials. Declare exact structured record
+ * collections and, separately, logical KV keys or literal prefixes ending in *. No filesystem, SQL, hub or network
+ * access. CAS and transactions use existing RPC limits and host quotas. Queue and blob methods additionally require
+ * their flags; records never imply KV access.
  */
 @Serializable
 data class ExtensionStoragePermission(
     val keys: List<String>? = null,
     val patterns: List<String>? = null,
+    val records: List<String>? = null,
     val queues: Boolean? = null,
     val blobs: Boolean? = null,
 )
@@ -566,6 +580,7 @@ data class ExtensionContributes(
     @SerialName("secret_providers") val secretProviders: List<ExtensionSecretProviderItem>? = null,
     @SerialName("lark_token_providers") val larkTokenProviders: List<ExtensionLarkTokenProviderItem>? = null,
     @SerialName("repository_providers") val repositoryProviders: List<ExtensionRepositoryProviderItem>? = null,
+    @SerialName("deployment_verifiers") val deploymentVerifiers: List<ExtensionDeploymentVerifierItem>? = null,
     @SerialName("text_lookup") val textLookup: List<ExtensionTextLookupItem>? = null,
     @SerialName("memory_sources") val memorySources: List<ExtensionMemorySourceItem>? = null,
     @SerialName("disk_offload") val diskOffload: List<ExtensionDiskOffloadItem>? = null,
@@ -573,6 +588,8 @@ data class ExtensionContributes(
     @SerialName("web_surfaces") val webSurfaces: List<ExtensionWebSurfaceItem>? = null,
     @SerialName("cloud_hosts") val cloudHosts: List<ExtensionCloudHostItem>? = null,
     @SerialName("code_intelligence") val codeIntelligence: List<ExtensionCodeIntelligenceItem>? = null,
+    @SerialName("terminal_sessions") val terminalSessions: List<ExtensionTerminalSessionItem>? = null,
+    val outbound: List<ExtensionOutboundItem>? = null,
     val messaging: List<ExtensionMessagingItem>? = null,
     /** Extra keys stay at this object's level on the wire; declared fields always win. */
     val additionalProperties: Map<String, JsonElement> = emptyMap(),
@@ -619,6 +636,7 @@ private data class ExtensionContributesKnown(
     @SerialName("secret_providers") val secretProviders: List<ExtensionSecretProviderItem>? = null,
     @SerialName("lark_token_providers") val larkTokenProviders: List<ExtensionLarkTokenProviderItem>? = null,
     @SerialName("repository_providers") val repositoryProviders: List<ExtensionRepositoryProviderItem>? = null,
+    @SerialName("deployment_verifiers") val deploymentVerifiers: List<ExtensionDeploymentVerifierItem>? = null,
     @SerialName("text_lookup") val textLookup: List<ExtensionTextLookupItem>? = null,
     @SerialName("memory_sources") val memorySources: List<ExtensionMemorySourceItem>? = null,
     @SerialName("disk_offload") val diskOffload: List<ExtensionDiskOffloadItem>? = null,
@@ -626,12 +644,14 @@ private data class ExtensionContributesKnown(
     @SerialName("web_surfaces") val webSurfaces: List<ExtensionWebSurfaceItem>? = null,
     @SerialName("cloud_hosts") val cloudHosts: List<ExtensionCloudHostItem>? = null,
     @SerialName("code_intelligence") val codeIntelligence: List<ExtensionCodeIntelligenceItem>? = null,
+    @SerialName("terminal_sessions") val terminalSessions: List<ExtensionTerminalSessionItem>? = null,
+    val outbound: List<ExtensionOutboundItem>? = null,
     val messaging: List<ExtensionMessagingItem>? = null,
 )
 
 object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
     private val known = ExtensionContributesKnown.serializer()
-    private val keys = setOf<String>("connectors", "voice", "transcription", "meeting_audio", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "lark_token_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "messaging")
+    private val keys = setOf<String>("connectors", "voice", "transcription", "meeting_audio", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "lark_token_providers", "repository_providers", "deployment_verifiers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "terminal_sessions", "outbound", "messaging")
     override val descriptor: SerialDescriptor = known.descriptor
 
     override fun deserialize(decoder: Decoder): ExtensionContributes {
@@ -679,6 +699,7 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             secretProviders = fields.secretProviders,
             larkTokenProviders = fields.larkTokenProviders,
             repositoryProviders = fields.repositoryProviders,
+            deploymentVerifiers = fields.deploymentVerifiers,
             textLookup = fields.textLookup,
             memorySources = fields.memorySources,
             diskOffload = fields.diskOffload,
@@ -686,6 +707,8 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             webSurfaces = fields.webSurfaces,
             cloudHosts = fields.cloudHosts,
             codeIntelligence = fields.codeIntelligence,
+            terminalSessions = fields.terminalSessions,
+            outbound = fields.outbound,
             messaging = fields.messaging,
             additionalProperties = obj.filterKeys { it !in keys },
         )
@@ -733,6 +756,7 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             secretProviders = value.secretProviders,
             larkTokenProviders = value.larkTokenProviders,
             repositoryProviders = value.repositoryProviders,
+            deploymentVerifiers = value.deploymentVerifiers,
             textLookup = value.textLookup,
             memorySources = value.memorySources,
             diskOffload = value.diskOffload,
@@ -740,6 +764,8 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             webSurfaces = value.webSurfaces,
             cloudHosts = value.cloudHosts,
             codeIntelligence = value.codeIntelligence,
+            terminalSessions = value.terminalSessions,
+            outbound = value.outbound,
             messaging = value.messaging,
         )
         val obj = output.json.encodeToJsonElement(known, fields) as JsonObject
@@ -1311,6 +1337,44 @@ data class ExtensionRepositoryProviderItem(
 )
 
 /**
+ * Identifies one deployment_verifiers contribution within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionDeploymentVerifierContributionID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A read-only external deployment verifier for the declared environments and hosts or repositories: the manager asks
+ * the program (deploy.check; deployment.schema.json) and re-checks every answer. Needs the program to speak the
+ * protocol. Reserved environment local_hub is refused, and any (environment, repository) or (environment, host) pair
+ * already claimed by another installed extension or item fails validation.
+ */
+@Serializable
+data class ExtensionDeploymentVerifierItem(
+    val id: ExtensionDeploymentVerifierContributionID = ExtensionDeploymentVerifierContributionID(""),
+    /**
+     * Display name for this deployment verifier (1 to 80 characters, not only spaces, no control characters).
+     */
+    val name: String = "",
+    /**
+     * The deployment environments this verifier checks (1 to 16 distinct identifiers; local_hub is reserved).
+     */
+    val environments: List<String> = emptyList(),
+    /**
+     * Exact lowercase repository host names this verifier covers (1 to 16; not an IP address). At least one of hosts
+     * or repositories is required.
+     */
+    val hosts: List<String>? = null,
+    /**
+     * Exact canonical repositories (<host>/<path>) this verifier covers (1 to 64). At least one of hosts or
+     * repositories is required.
+     */
+    val repositories: List<String>? = null,
+)
+
+/**
  * Identifies one text_lookup dictionary within its extension. It encodes as the bare string.
  */
 @Serializable
@@ -1543,6 +1607,54 @@ object ExtensionDiskOffloadKind {
     const val APP = "app"
     val ALL = listOf("file", "dir", "app")
 }
+
+/**
+ * Identifies one terminal_sessions provider within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionTerminalSessionContributionID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * An interactive PTY terminal session provider (terminal.open, terminal.input, terminal.resize, terminal.close;
+ * terminal.frame and terminal.closed events; terminal.schema.json). Isolated from real computer machines/herdr panes;
+ * only full devices may open or type after explicit owner confirmation.
+ */
+@Serializable
+data class ExtensionTerminalSessionItem(
+    val id: ExtensionTerminalSessionContributionID = ExtensionTerminalSessionContributionID(""),
+    /**
+     * Display label for the terminal provider.
+     */
+    val title: String? = null,
+    val description: String? = null,
+    /**
+     * Optional concurrent session cap (default and hard limit 4 per extension).
+     */
+    @SerialName("max_sessions") val maxSessions: Int? = null,
+)
+
+/**
+ * A domain-neutral outbound hook (outbound.prepare, outbound.observe; outbound.schema.json). The hub asks the program
+ * to prepare candidate outbound text for the surfaces this item declares and to observe delivery. The hook never
+ * sends or blocks: the hub keeps the visible-write airlock and fails open when the extension is absent, times out or
+ * returns invalid output. No permission scope is added; the owner installs and enables the extension as usual.
+ */
+@Serializable
+data class ExtensionOutboundItem(
+    val id: String = "",
+    /**
+     * Optional display name for the contribution; the extension id when absent.
+     */
+    val name: String? = null,
+    /**
+     * The outbound surfaces this hook handles: message and/or document. The authoritative wire enum is
+     * OutboundSurface in outbound.schema.json.
+     */
+    val surfaces: List<String> = emptyList(),
+)
 
 /**
  * The extension's memory, read by the manager one entry at a time (memory.entries; memory.schema.json) so the hub
@@ -2107,6 +2219,10 @@ data class ExtensionModelChannelItem(
 data class ExtensionAPIItem(
     val id: String = "",
     val prefix: String = "",
+    /**
+     * Optional "<METHOD> /<subpath>" routes relative to /api/v1/<prefix>; empty keeps the whole prefix.
+     */
+    val routes: List<String>? = null,
     val features: List<String>? = null,
     val events: List<String>? = null,
     val receipts: List<ExtensionAPIReceipt>? = null,
@@ -2505,6 +2621,20 @@ data class ExtensionChannelItem(
     val connector: String? = null,
     val bind: String? = null,
     val description: String? = null,
+    /**
+     * This channel posts the turn's final answer back into the source conversation as the owner themselves, so the
+     * prompt addresses the chat directly and avoids duplicate sends.
+     */
+    @SerialName("owner_reply") val ownerReply: Boolean? = null,
+    /**
+     * Optional model-configuration purpose for newly opened non-main conversations on this channel.
+     */
+    @SerialName("default_purpose") val defaultPurpose: String? = null,
+    /**
+     * Connector send tool names belonging to this channel's chat app that the assistant must not call again for the
+     * same conversation when owner_reply is true.
+     */
+    @SerialName("send_tools") val sendTools: List<String>? = null,
     val capabilities: ExtensionChannelCapabilities = ExtensionChannelCapabilities(),
 )
 
@@ -2540,7 +2670,9 @@ data class ExtensionEventsItem(
 
 /**
  * An action of the extension the system runs (docs "System placements"): Shortcuts and Siri on iPhone, Mac and Apple
- * Watch. The hub asks the extension shortcut.run with the values.
+ * Watch. The hub asks the extension shortcut.run with the values. `quick` opts this action into the scoped
+ * quick-action contract: calls must carry the typed `quick` request and an owner approval bound to this declaration;
+ * the legacy string `values` form is then refused.
  */
 @Serializable
 data class ExtensionShortcutItem(
@@ -2552,7 +2684,64 @@ data class ExtensionShortcutItem(
      * A whole page of the same extension (nav_page or extension_page) the app opens to show more of the result.
      */
     val ui: String? = null,
+    val quick: ExtensionQuickActionSpec? = null,
 )
+
+/**
+ * The narrow declaration of one quick action. `audience=answer` allows approved answer devices and full devices;
+ * `full` allows full devices only. `sources` lists the entry surfaces that may run it. `min`/`max` bound an integer
+ * input and `max_text_bytes` bounds UTF-8 text; the extension still applies its own business validation.
+ * `requires_occurrence` demands a live, single-choice notification occurrence for notification-source calls.
+ */
+@Serializable
+data class ExtensionQuickActionSpec(
+    @SerialName("input_kind") val inputKind: String = "",
+    val audience: String = "",
+    val sources: List<String> = emptyList(),
+    /**
+     * integer input only; inclusive.
+     */
+    val min: Int? = null,
+    /**
+     * integer input only; inclusive.
+     */
+    val max: Int? = null,
+    /**
+     * text input only; maximum UTF-8 bytes.
+     */
+    @SerialName("max_text_bytes") val maxTextBytes: Int? = null,
+    @SerialName("requires_occurrence") val requiresOccurrence: Boolean? = null,
+)
+
+/**
+ * Values of QuickInputKind.
+ */
+object ExtensionQuickInputKind {
+    const val NONE = "none"
+    const val OPTION = "option"
+    const val INTEGER = "integer"
+    const val TEXT = "text"
+    val ALL = listOf("none", "option", "integer", "text")
+}
+
+/**
+ * Values of QuickAudience.
+ */
+object ExtensionQuickAudience {
+    const val FULL = "full"
+    const val ANSWER = "answer"
+    val ALL = listOf("full", "answer")
+}
+
+/**
+ * Values of QuickSource.
+ */
+object ExtensionQuickSource {
+    const val WATCH = "watch"
+    const val SHORTCUT = "shortcut"
+    const val NOTIFICATION = "notification"
+    val ALL = listOf("watch", "shortcut", "notification")
+}
 
 /**
  * A value the shortcut asks for; it reaches the extension as a string (a toggle's "true" / "false").
@@ -2660,8 +2849,9 @@ data class ExtensionAuthStatus(
 )
 
 /**
- * What an auth.step prompt shows: device_code, qr, or loopback_oauth. Absent (or empty in Go) means fields to fill. A
- * value this app does not know decodes to Unknown with the raw value, and encodes back as it came.
+ * What an auth.step prompt shows: device_code, qr, loopback_oauth, or fixed-path oauth2. Absent (or empty in Go)
+ * means fields to fill. A value this app does not know decodes to Unknown with the raw value, and encodes back as it
+ * came.
  */
 @Serializable(with = ExtensionAuthPromptKindSerializer::class)
 sealed interface ExtensionAuthPromptKind {
@@ -2670,17 +2860,19 @@ sealed interface ExtensionAuthPromptKind {
     data object DeviceCode : ExtensionAuthPromptKind { override val raw: String = "device_code" }
     data object Qr : ExtensionAuthPromptKind { override val raw: String = "qr" }
     data object LoopbackOauth : ExtensionAuthPromptKind { override val raw: String = "loopback_oauth" }
+    data object Oauth2 : ExtensionAuthPromptKind { override val raw: String = "oauth2" }
 
     /** A value this app does not know, kept as it came. */
     data class Unknown(override val raw: String) : ExtensionAuthPromptKind
 
     companion object {
-        val ALL: List<ExtensionAuthPromptKind> = listOf(ExtensionAuthPromptKind.DeviceCode, ExtensionAuthPromptKind.Qr, ExtensionAuthPromptKind.LoopbackOauth)
+        val ALL: List<ExtensionAuthPromptKind> = listOf(ExtensionAuthPromptKind.DeviceCode, ExtensionAuthPromptKind.Qr, ExtensionAuthPromptKind.LoopbackOauth, ExtensionAuthPromptKind.Oauth2)
 
         fun of(raw: String): ExtensionAuthPromptKind = when (raw) {
             "device_code" -> ExtensionAuthPromptKind.DeviceCode
             "qr" -> ExtensionAuthPromptKind.Qr
             "loopback_oauth" -> ExtensionAuthPromptKind.LoopbackOauth
+            "oauth2" -> ExtensionAuthPromptKind.Oauth2
             else -> ExtensionAuthPromptKind.Unknown(raw)
         }
     }
@@ -2701,8 +2893,8 @@ object ExtensionAuthPromptKindSerializer : KSerializer<ExtensionAuthPromptKind> 
 }
 
 /**
- * Opaque CSRF state returned on a loopback_oauth prompt and echoed back on the loopback callback. It encodes as the
- * bare string.
+ * Opaque CSRF state returned on a browser OAuth prompt and echoed back on the callback. It encodes as the bare
+ * string.
  */
 @Serializable
 @JvmInline
@@ -2711,16 +2903,16 @@ value class ExtensionAuthPromptState(val raw: String) {
 }
 
 /**
- * auth.step: step "" starts over; values are the fields of the step before; callback_url is an optional loopback HTTP
- * callback URL offered by a client that supports loopback_oauth.
+ * auth.step: step "" starts over; values are the fields of the step before; callback_url is an optional host-provided
+ * fixed OAuth redirect URI or an explicit client loopback callback.
  */
 @Serializable
 data class ExtensionAuthStepParams(
     val step: String = "",
     val values: Map<String, String>? = null,
     /**
-     * Optional loopback HTTP callback URL (http://127.0.0.1:<port>/..., http://localhost:<port>/..., or
-     * http://[::1]:<port>/...) for loopback_oauth.
+     * Optional host-provided HTTPS or local loopback fixed OAuth redirect URI, or an explicit loopback HTTP callback
+     * for loopback_oauth.
      */
     @SerialName("callback_url") val callbackUrl: String? = null,
 )
@@ -2736,19 +2928,20 @@ data class ExtensionAuthField(
 /**
  * auth.step's answer, the connectors' Prompt: fields to fill, a device code (url to open, user_code to enter), a QR
  * code (url, scanned with another app), loopback_oauth (url to open in the browser and opaque state checked on
- * callback), or done. For device_code and qr the app asks the same step again (no values) every interval seconds.
+ * callback), or done. For device_code, qr and oauth2 the app asks the same step again (no values) every interval
+ * seconds.
  */
 @Serializable
 data class ExtensionAuthPrompt(
     val step: String? = null,
     val fields: List<ExtensionAuthField>? = null,
     /**
-     * Absent or empty: fields to fill; device_code; qr; loopback_oauth.
+     * Absent or empty: fields to fill; device_code; qr; loopback_oauth; oauth2.
      */
     val kind: ExtensionAuthPromptKind? = null,
     val url: String? = null,
     /**
-     * Opaque state for loopback_oauth, echoed on the loopback callback and verified before submitting the
+     * Opaque state for loopback_oauth or oauth2, echoed on the callback and verified before submitting the
      * authorization code.
      */
     val state: ExtensionAuthPromptState? = null,
@@ -2817,7 +3010,9 @@ object ExtensionHubCapability {
     const val MODEL_CANDIDATE_EFFORT = "model_candidate_effort"
     const val APPOINTMENT_CALLS = "appointment_calls"
     const val MODEL_CACHE_SYSTEM = "model_cache_system"
-    val ALL = listOf("inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards", "appointments", "model_candidate_effort", "appointment_calls", "model_cache_system")
+    const val QUICK_ACTIONS = "quick_actions"
+    const val STORAGE_RECORDS = "storage_records"
+    val ALL = listOf("inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards", "appointments", "model_candidate_effort", "appointment_calls", "model_cache_system", "quick_actions", "storage_records")
 }
 
 /**
@@ -2870,6 +3065,16 @@ data class ExtensionHubInfo(
     @SerialName("extension_points") val extensionPoints: Map<String, Int> = emptyMap(),
     val role: String? = null,
     val timezone: String? = null,
+    /**
+     * Trusted anonymous pseudonym for this hub's owner, stable across extension installations; present for
+     * record-capable initialization.
+     */
+    @SerialName("owner_ref") val ownerRef: String? = null,
+    /**
+     * Trusted anonymous pseudonym for the extension's stable storage identity; survives explicit data restore and is
+     * never selected by the plugin.
+     */
+    @SerialName("installation_ref") val installationRef: String? = null,
     /**
      * The user's language (zh-Hans, en, ja; see docs/protocol/i18n.md); empty means zh-Hans.
      */
@@ -3243,6 +3448,7 @@ data class ExtensionShortcutPlace(
     val description: String? = null,
     val params: List<ExtensionShortcutParam>? = null,
     val ui: String? = null,
+    val quick: ExtensionQuickActionSpec? = null,
 )
 
 @Serializable
@@ -3252,11 +3458,13 @@ data class ExtensionShortcutPlaces(
 
 /**
  * An app's POST …/extensions/{id}/-/shortcut/{sid}: the params' values (strings) and the context (tz, locale,
- * platform, ui_version).
+ * platform, ui_version). A shortcut declared `quick` must send `quick` instead of `values`; the manager replaces any
+ * caller-supplied identity or source inside it with the authenticated truth.
  */
 @Serializable
 data class ExtensionShortcutRequest(
     val values: Map<String, String>? = null,
+    val quick: ExtensionQuickRequest? = null,
     val context: ExtensionUIContext? = null,
 )
 
@@ -3267,6 +3475,7 @@ data class ExtensionShortcutRequest(
 data class ExtensionShortcutRunParams(
     val contribution: String = "",
     val values: Map<String, String> = emptyMap(),
+    val quick: ExtensionQuickRequest? = null,
     @SerialName("ui_version") val uiVersion: Int = 0,
     val tz: String? = null,
     val locale: String? = null,
@@ -3275,12 +3484,157 @@ data class ExtensionShortcutRunParams(
 
 /**
  * What shortcut.run answers (and the app gets): a sentence Siri says or shows, and a view held to the large widget's
- * subset (the result card).
+ * subset (the result card). A quick action answers only `quick` (a bounded snapshot, ticket or receipt), never a page
+ * or navigation.
  */
 @Serializable
 data class ExtensionShortcutResult(
     val text: String? = null,
     val view: ExtensionView? = null,
+    val quick: ExtensionQuickResult? = null,
+)
+
+/**
+ * A client-generated idempotency key for one intended operation; reused unchanged across retries and lost responses.
+ * It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionQuickOperationID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * One typed call to a quick action. `snapshot` reads bounded current metrics/options, `prepare` validates the
+ * intended input and issues a short-lived ticket, `execute` commits it (with the ticket or a notification
+ * occurrence), and `receipt` looks up the original outcome by operation id. Each mode allows only its documented
+ * fields. `caller` is populated by the manager from authenticated context and is ignored from clients.
+ */
+@Serializable
+data class ExtensionQuickRequest(
+    val mode: String = "",
+    @SerialName("operation_id") val operationId: ExtensionQuickOperationID? = null,
+    val ticket: String? = null,
+    @SerialName("occurrence_ref") val occurrenceRef: String? = null,
+    val input: ExtensionQuickInput? = null,
+    val caller: ExtensionQuickCaller? = null,
+)
+
+/**
+ * Values of QuickMode.
+ */
+object ExtensionQuickMode {
+    const val SNAPSHOT = "snapshot"
+    const val PREPARE = "prepare"
+    const val EXECUTE = "execute"
+    const val RECEIPT = "receipt"
+    val ALL = listOf("snapshot", "prepare", "execute", "receipt")
+}
+
+/**
+ * Exactly one value, matching the declaration's input_kind: option_id for `option`, integer for `integer`, text for
+ * `text`; none sends no input.
+ */
+@Serializable
+data class ExtensionQuickInput(
+    @SerialName("option_id") val optionId: String? = null,
+    val integer: Long? = null,
+    val text: String? = null,
+)
+
+/**
+ * Authenticated execution truth filled by the manager and never accepted from a client: the device identity, its role
+ * and the derived entry source. Extensions may use it for ownership and audit, never for choosing a conversation,
+ * space or manager.
+ */
+@Serializable
+data class ExtensionQuickCaller(
+    @SerialName("device_id") val deviceId: String = "",
+    val role: String = "",
+    val source: String = "",
+    /**
+     * Opaque current extension installation generation resolved by the manager; a reinstall changes it.
+     */
+    val installation: String = "",
+    /**
+     * The authenticated hub/owner partition resolved by the manager.
+     */
+    val owner: String = "",
+)
+
+/**
+ * A bounded, machine-readable read: numeric metrics and selectable options only. The extension owns their meaning,
+ * units, goals and default amounts; no records, notes, pages or navigation.
+ */
+@Serializable
+data class ExtensionQuickSnapshot(
+    @SerialName("observed_at") val observedAt: String = "",
+    @SerialName("valid_until") val validUntil: String = "",
+    @SerialName("day_end") val dayEnd: String? = null,
+    val timezone: String? = null,
+    val metrics: List<ExtensionQuickMetric> = emptyList(),
+    val options: List<ExtensionQuickOption> = emptyList(),
+)
+
+@Serializable
+data class ExtensionQuickMetric(
+    val id: String = "",
+    val value: Long = 0L,
+    val scale: Int = 0,
+    val goal: Long? = null,
+    val unit: String = "",
+)
+
+@Serializable
+data class ExtensionQuickOption(
+    val id: String = "",
+    val label: String = "",
+)
+
+/**
+ * A short-lived manager-issued execution permit bound to this device, action, operation id and prepared input. It is
+ * not the business idempotency key.
+ */
+@Serializable
+data class ExtensionQuickTicket(
+    val token: String = "",
+    @SerialName("expires_at") val expiresAt: String = "",
+)
+
+/**
+ * The durable outcome of one operation. `received` means persistently accepted (for example a tell), `committed`
+ * means the business change and receipt committed, `delivered` and `executed` require their own evidence. A retry
+ * with the same operation and input returns the original receipt with duplicate=true; different input conflicts.
+ */
+@Serializable
+data class ExtensionQuickReceipt(
+    @SerialName("operation_id") val operationId: ExtensionQuickOperationID = ExtensionQuickOperationID(""),
+    @SerialName("receipt_id") val receiptId: String = "",
+    val status: String = "",
+    val duplicate: Boolean = false,
+    @SerialName("confirmed_at") val confirmedAt: String = "",
+    val message: String? = null,
+)
+
+/**
+ * Values of QuickReceiptStatus.
+ */
+object ExtensionQuickReceiptStatus {
+    const val RECEIVED = "received"
+    const val COMMITTED = "committed"
+    const val DELIVERED = "delivered"
+    const val EXECUTED = "executed"
+    val ALL = listOf("received", "committed", "delivered", "executed")
+}
+
+/**
+ * Exactly the field for the requested mode: snapshot for snapshot, ticket for prepare, receipt for execute/receipt.
+ */
+@Serializable
+data class ExtensionQuickResult(
+    val snapshot: ExtensionQuickSnapshot? = null,
+    val ticket: ExtensionQuickTicket? = null,
+    val receipt: ExtensionQuickReceipt? = null,
 )
 
 /**
@@ -3313,8 +3667,10 @@ data class ExtensionNotifyResult(
 )
 
 /**
- * A button on an extension's notification (POST /api/v1/notify actions, at most 3). A tap runs ui.action on the
- * notification's ui with this id; input asks for a line of text first (values.text).
+ * A button on an extension's notification (POST /api/v1/notify actions, at most 3). A traditional button runs
+ * ui.action on the notification's ui with this id and input asks for a line of text first (values.text). A button
+ * with `quick` instead runs only the declared scoped shortcut: it never falls through to ui.action and cannot use the
+ * legacy free-text `input` prompt.
  */
 @Serializable
 data class ExtensionNotifyAction(
@@ -3326,6 +3682,19 @@ data class ExtensionNotifyAction(
      */
     val foreground: Boolean? = null,
     val input: ExtensionNotifyActionInput? = null,
+    val quick: ExtensionNotifyQuickAction? = null,
+)
+
+/**
+ * A restricted notification button target. `shortcut` must be a declared quick action whose sources include
+ * notification; `occurrence_ref` is the unguessable, plugin-issued notification instance that the action consumes
+ * once. The hub validates the reference shape and installation at send time; the Manager rechecks declaration and
+ * approval on the call, and the plugin validates occurrence state, expiry, revision and the allowed action/input.
+ */
+@Serializable
+data class ExtensionNotifyQuickAction(
+    val shortcut: String = "",
+    @SerialName("occurrence_ref") val occurrenceRef: String? = null,
 )
 
 @Serializable
@@ -3345,7 +3714,8 @@ object ExtensionErrorSource {
     const val MAC = "mac"
     const val WATCH = "watch"
     const val VISION = "vision"
-    val ALL = listOf("hub", "manager", "web", "android", "ios", "mac", "watch", "vision")
+    const val NODE = "node"
+    val ALL = listOf("hub", "manager", "web", "android", "ios", "mac", "watch", "vision", "node")
 }
 
 /**
@@ -3385,6 +3755,39 @@ data class ExtensionErrorFrame(
      * Persona's own code, not a library's or the system's.
      */
     @SerialName("in_app") val inApp: Boolean? = null,
+    /**
+     * A native frame's instruction address, lowercase hexadecimal: with the report's images, a backend that has the
+     * debug symbols symbolicates it.
+     */
+    val address: String? = null,
+)
+
+/**
+ * A binary image a native stack ran through: which build of it (its UUID, by which debug symbols such as a dSYM are
+ * found) and where it was loaded.
+ */
+@Serializable
+data class ExtensionErrorImage(
+    /**
+     * The image's file name, never a path.
+     */
+    val name: String? = null,
+    /**
+     * The image's build UUID (Mach-O LC_UUID), lowercase.
+     */
+    val uuid: String = "",
+    /**
+     * Where the image was loaded, lowercase hexadecimal.
+     */
+    val address: String = "",
+    /**
+     * The image's size in bytes, when known.
+     */
+    val size: Int? = null,
+    /**
+     * The CPU architecture, such as arm64e.
+     */
+    val arch: String? = null,
 )
 
 /**
@@ -3444,6 +3847,10 @@ data class ExtensionErrorReport(
      * It happened in an earlier run of the app and is sent now.
      */
     @SerialName("previous_launch") val previousLaunch: Boolean? = null,
+    /**
+     * The binary images the frames' addresses fall in, for symbolication.
+     */
+    val images: List<ExtensionErrorImage>? = null,
     /**
      * Set by the manager: reports with the same one are the same problem.
      */
@@ -4169,7 +4576,8 @@ object ExtensionButtonRole {
 /**
  * A slot in the apps an extension draws at (docs "UI slots"). extension_page is plugin_page's new name (UI version
  * 3): the hub takes both and answers the new API with extension_page, the old one with plugin_page. side_panel is a
- * page the Web opens in the right-hand panel beside any page; clients that do not know it ignore it.
+ * page the Web opens in the right-hand panel beside any page; meetings_section is a section on the Meetings page;
+ * clients that do not know either ignore it.
  */
 object ExtensionPlacement {
     const val PLUGIN_PAGE = "plugin_page"
@@ -4182,7 +4590,8 @@ object ExtensionPlacement {
     const val WIDGET = "widget"
     const val CAPSULE_CARD = "capsule_card"
     const val SIDE_PANEL = "side_panel"
-    val ALL = listOf("plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card", "side_panel")
+    const val MEETINGS_SECTION = "meetings_section"
+    val ALL = listOf("plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card", "side_panel", "meetings_section")
 }
 
 /**
@@ -6266,9 +6675,9 @@ data class ExtensionAction(
      */
     val reply: String? = null,
     /**
-     * Assistant only, except that a full extension page may open persona://session/<machine>/<session> or
-     * persona://task/<id>: an https URL or a validated persona session, task, kb or file target, opened inside the
-     * app.
+     * Assistant only, except that a full extension page may open persona://session/<machine>/<session>,
+     * persona://task/<id>, persona://terminal/<machine_id>, or persona://ext-terminal/<ext_id>/<target_id>: an https
+     * URL or a validated persona session, task, terminal, ext-terminal, kb or file target, opened inside the app.
      */
     val open: String? = null,
     /**

@@ -19,9 +19,13 @@ const MetaDenyList = "git op hostname sh bash zsh dash fish ksh csh tcsh env exe
 // utilities can interpret every word after the first operand as another file.
 const topicCommands = "gh docker kubectl go cargo personad helm terraform aws gcloud brew npm"
 
+// Subset of topicCommands whose bare two-word "<cmd> version" subcommand is strictly read-only.
+// Excludes npm (where "npm version <bump>" mutates files/git) and tools handled elsewhere.
+const versionSubcommands = "go helm terraform gh cargo gcloud"
+
 func listed(list, name string) bool { return strings.Contains(" "+list+" ", " "+name+" ") }
 
-// MetadataQuery recognizes only complete queries with literal topic names.
+// MetadataQuery recognizes only complete queries with literal command and subcommand names.
 func MetadataQuery(w []string) bool {
 	if len(w) < 2 || len(w) > 5 || !BareName(w[0]) {
 		return false
@@ -34,7 +38,18 @@ func MetadataQuery(w []string) bool {
 	if len(w) == 2 && (last == "--version" || last == "--help") {
 		return true
 	}
-	return TopicHelp(w)
+	if listed(topicCommands, w[0]) {
+		return TopicHelp(w)
+	}
+	if last != "--help" || listed("run exec x dlx start test build apply destroy provisioner ssh scp proxy port-forward", w[1]) {
+		return false
+	}
+	for _, a := range w[1 : len(w)-1] {
+		if !sub.MatchString(a) {
+			return false
+		}
+	}
+	return true
 }
 
 // TopicHelp is the explicit help grammar of commands with subcommands.
@@ -43,7 +58,7 @@ func TopicHelp(w []string) bool {
 		return false
 	}
 	last := w[len(w)-1]
-	if len(w) == 2 && last == "--version" {
+	if len(w) == 2 && (last == "--version" || last == "version" && listed(versionSubcommands, w[0])) {
 		return true
 	}
 	// Some subcommands hand the remaining arguments to another executable.
@@ -71,5 +86,5 @@ func TopicHelp(w []string) bool {
 
 // GitMetadata avoids topic help, which can start an external viewer.
 func GitMetadata(w []string) bool {
-	return len(w) == 1 && listed("--help --version version -h", w[0]) && !strings.Contains(w[0], " ") || len(w) == 2 && sub.MatchString(w[0]) && w[1] == "-h"
+	return len(w) == 1 && listed("--help --version version -h -v", w[0]) && !strings.Contains(w[0], " ") || len(w) == 2 && sub.MatchString(w[0]) && w[1] == "-h"
 }

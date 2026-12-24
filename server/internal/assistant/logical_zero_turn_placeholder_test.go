@@ -248,7 +248,7 @@ func setupZeroTurnPlaceholderRig(t *testing.T, earlierFrozen int, missingMode st
 	f.answerNode(proto.MethodSessionItemsWindow, func(_ string, params json.RawMessage) (any, error) {
 		return nodeCall(proto.MethodSessionItemsWindow, params)
 	})
-	s.devs = &logicalDevices{Devices: physical, s: s}
+	s.devs = logicalTestDevices(physical, s)
 	s.logicalChanged()
 	return rig
 }
@@ -264,9 +264,13 @@ func (r *zeroTurnPlaceholderRig) sentTo(sid string) []map[string]any {
 	return out
 }
 func TestZeroTurnPlaceholderSwitchRecoversWithoutDeadlock(t *testing.T) {
-	for _, mode := range []string{"not_found", "empty"} {
-		t.Run(mode, func(t *testing.T) {
-			rig := setupZeroTurnPlaceholderRig(t, 6, mode, false)
+	for _, tc := range []struct {
+		mode      string
+		reference bool
+	}{{"not_found", false}, {"empty", false}, {"empty", true}} {
+		t.Run(fmt.Sprintf("%s/reference=%t", tc.mode, tc.reference), func(t *testing.T) {
+			rig := setupZeroTurnPlaceholderRig(t, 6, tc.mode, false)
+			setSettings(t, rig.s, func(v *Settings) { v.SwitchReferenceHandoff = new(tc.reference) })
 			ctx := t.Context()
 			placeholder, known := rig.s.nodeSession("server", "side-chat")
 			if !known || !placeholder.LogicalPlaceholder || !placeholder.Assistant {
@@ -291,8 +295,8 @@ func TestZeroTurnPlaceholderSwitchRecoversWithoutDeadlock(t *testing.T) {
 				t.Fatalf("zero-turn source segment was not cleanly retired at frozen_end=0: %+v", c.Segments)
 			}
 			handoff, err := rig.d.ConversationPendingHandoff(ctx, "server", "side-chat", active.ID)
-			if err != nil || !strings.Contains(string(handoff), "earlier handoff summary") {
-				t.Fatalf("switch lost pending handoff from earlier segment: %s err=%v", handoff, err)
+			if err != nil || len(handoff) == 0 || strings.Contains(string(handoff), "earlier handoff summary") == tc.reference {
+				t.Fatalf("unexpected pending handoff after switching: %s err=%v", handoff, err)
 			}
 			// History remains readable across seg1 (retired, 6) -> seg2 (retired, 0) -> seg3 (active, 0-turn).
 			read, err := rig.s.toolConversationRead(ctx, "main-chat", []byte(`{"id":"side-chat","turns":10}`))
@@ -511,7 +515,7 @@ func TestMissingTranscriptWithRealHistoryRemainsProtected(t *testing.T) {
 						return map[string]bool{"ok": true}, nil
 					}
 				}
-				s.devs = &logicalDevices{Devices: physical, s: s}
+				s.devs = logicalTestDevices(physical, s)
 				s.logicalChanged()
 				return &zeroTurnPlaceholderRig{s: s, d: d, physical: physical}
 			},
@@ -788,7 +792,7 @@ func TestZeroTurnSlowListLagDoesNotRollbackOrTriggerRecovery(t *testing.T) {
 		if !ok {
 			t.Fatal("missing active segment")
 		}
-		if rig.s.physicalSegmentMissing(ctx, active) {
+		if rig.s.logicalHistory().PhysicalSegmentMissing(ctx, active) {
 			t.Fatal("grace window must remain uncertain and never report segment missing")
 		}
 	})
@@ -851,12 +855,12 @@ func TestZeroTurnPreparedEmptyGenerationNeedsExplicitStateAndNoDelivery(t *testi
 			}
 			c, _ := rig.d.LogicalConversation(ctx, "server", "side-chat")
 			active, _ := c.Active()
-			if got := rig.s.isZeroTurnPreparedSegment(ctx, c, active); got != tc.want {
+			if got := rig.s.logicalHistory().IsZeroTurnPreparedSegment(ctx, c, active); got != tc.want {
 				t.Fatalf("zero-turn=%v want %v: %+v", got, tc.want, active)
 			}
 			if tc.want {
 				zero := 0
-				if !rig.s.isZeroTurnEmptyTail(ctx, c, active, historyPage{History: page.History, ToSeq: &zero}, nil, false) {
+				if !rig.s.isZeroTurnEmptyTail(ctx, c, active, historyPage{History: page.History, ToSeq: &zero}, nil) {
 					t.Fatal("empty generation page refused despite prepared proof")
 				}
 			}

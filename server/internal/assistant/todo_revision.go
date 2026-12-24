@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,7 +14,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
+	"github.com/nwverse/persona/server/internal/assistant/todopush"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -27,17 +28,17 @@ import (
 // A concurrent change can cost a later full read. The per-process instance prevents a restarted manager from
 // reusing a token.
 type todoRevisionBook struct {
-	writes     atomic.Uint64
+	publish    sync.Mutex // Serialize a write revision change with committing the views it invalidates.
+	writes     todopush.Writes
 	categories atomic.Uint64
-	seed       sync.Once
 	once       sync.Once
 	instance   string
 }
 
 func (b *todoRevisionBook) changed() {
-	// Process-local; a millisecond seed keeps a persisted card mark comparable after restart and exact in JavaScript.
-	b.seed.Do(func() { b.writes.Store(uint64(time.Now().UnixMilli())) })
-	b.writes.Add(1)
+	b.publish.Lock()
+	defer b.publish.Unlock()
+	b.writes.Up("changed", "todoRevisionChanged", "todosChanged", "todosChangedImmediate", "changeBrief", "changeBriefLocked")
 }
 
 type todoListRevision struct {
@@ -56,6 +57,8 @@ func (b *todoRevisionBook) id() string {
 // todoRevisionChanged invalidates a list and schedules its refresh, including changes outside the to-do rows.
 func (s *Service) todoRevisionChanged() {
 	s.trevision.changed()
+	s.trevision.writes.LogWriters(time.Now(), s.logf)
+	s.todoListResponses.sessions.Invalidate("")
 	s.todosPushSoon()
 }
 
@@ -115,52 +118,37 @@ func (s *Service) todoBoardCountsAt(ctx context.Context, now time.Time, cfg Sett
 	if p.err != nil {
 		return assistantwire.TodoBoardCounts{}, p.err
 	}
+	if p.taskListErr != nil {
+		return assistantwire.TodoBoardCounts{}, p.taskListErr
+	}
 	applyTodoProjection(rows, p)
 	board := buildTodoBoardProjectionWithOptions(rows, nil, cfg.todosV2FoldChildrenOn(), p.counts())
 	return board.Counts, nil
 }
 
-// todoRevisionView is the comparable part of a row's view, with its id, in a JSON-encodable form.
-type todoRevisionView struct {
-	ID       string                        `json:"id"`
-	Phase    assistantwire.TodoPhase       `json:"phase"`
-	Section  assistantwire.TodoListSection `json:"section"`
-	Reason   assistantwire.TodoReason      `json:"reason"`
-	Asks     string                        `json:"asks,omitempty"`
-	Inactive int64                         `json:"inactive,omitempty"`
-	CanWait  bool                          `json:"can_wait,omitempty"`
-	Seen     bool                          `json:"seen,omitempty"`
-	Steps    assistantwire.TodoStepCount   `json:"steps"`
-}
-
-func todoRevisionViewOf(id string, c todoClass) todoRevisionView {
-	return todoRevisionView{ID: id, Phase: c.phase, Section: c.section, Reason: c.reason, Asks: c.asks,
-		Inactive: c.inactive, CanWait: c.canWait, Seen: c.seen, Steps: c.steps}
-}
-
-func (s *Service) todoRevisionFor(revision todoListRevision, views []todoRevisionView, known bool, prefs todoRevisionPrefs, labels map[string]string) string {
-	slices.SortFunc(views, func(a, b todoRevisionView) int { return strings.Compare(a.ID, b.ID) })
+func (s *Service) todoRevisionFor(revision todoListRevision, views projection.RevisionViews, known bool, prefs todoRevisionPrefs, labels map[string]string) string {
+	views.Sort()
 	// JSON sorts map keys, so the fingerprint is stable across reads of the same direction labels.
 	raw, _ := json.Marshal(struct {
-		Instance   string             `json:"instance"`
-		Writes     uint64             `json:"writes"`
-		Categories uint64             `json:"categories,omitempty"`
-		Known      bool               `json:"known"`
-		Views      []todoRevisionView `json:"views"`
-		Prefs      todoRevisionPrefs  `json:"prefs"`
-		Labels     map[string]string  `json:"labels"`
+		Instance   string                   `json:"instance"`
+		Writes     uint64                   `json:"writes"`
+		Categories uint64                   `json:"categories,omitempty"`
+		Known      bool                     `json:"known"`
+		Views      projection.RevisionViews `json:"views"`
+		Prefs      todoRevisionPrefs        `json:"prefs"`
+		Labels     map[string]string        `json:"labels"`
 	}{Instance: s.trevision.id(), Writes: revision.rows, Categories: revision.categories, Known: known, Views: views, Prefs: prefs, Labels: labels})
 	sum := sha256.Sum256(raw)
 	return `W/"tr1-` + hex.EncodeToString(sum[:16]) + `"`
 }
 
-func (s *Service) todoRevisionViews() ([]todoRevisionView, bool) {
+func (s *Service) todoRevisionViews() (projection.RevisionViews, bool) {
 	b := &s.tview
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	views := make([]todoRevisionView, 0, len(b.listed))
+	views := make(projection.RevisionViews, 0, len(b.listed))
 	for id, class := range b.listed {
-		views = append(views, todoRevisionViewOf(id, class.view))
+		views.Add(id, class.view)
 	}
 	return views, b.listed != nil
 }
@@ -180,9 +168,9 @@ func (s *Service) tagTodoRevision(w http.ResponseWriter, revision todoListRevisi
 	if revision != s.trevision.listRevision() {
 		return
 	}
-	views := make([]todoRevisionView, 0, len(p.facts))
+	views := make(projection.RevisionViews, 0, len(p.facts))
 	for i := range p.facts {
-		views = append(views, todoRevisionViewOf(p.facts[i].ID, todoClassOf(p.views[i])))
+		views.Add(p.facts[i].ID, projection.ClassOf(p.views[i]))
 	}
 	tag := s.todoRevisionFor(revision, views, true, prefs, labels)
 	current, known := s.todoRevisionViews()

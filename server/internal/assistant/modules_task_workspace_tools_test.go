@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -20,7 +19,7 @@ var taskWorkspaceTools = []string{
 	"workspace_directions", "workspace_profiles", "workspace_attention_prefs",
 	"workspace_hierarchy_get", "workspace_hierarchy_set", "workspace_split", "workspace_merge",
 	"workspace_write_conflicts", "workspace_merge_train",
-	"workspace_decision_groups", "workspace_decisions_batch", "workspace_reorganize", "workspace_retitle", "workspace_task_trace",
+	"workspace_decision_groups", "workspace_decisions_batch", "workspace_reorganize", "workspace_retitle", "workspace_task_trace", "workspace_okr_get", "workspace_okr_cycle_save", "workspace_okr_observation_record", "workspace_okr_controls_set", "workspace_okr_guidance_propose", "workspace_okr_proposal_decide", "workspace_okr_cycle_rollover",
 }
 
 func TestTaskWorkspaceToolsStayDeferred(t *testing.T) {
@@ -37,10 +36,7 @@ func TestTaskWorkspaceToolsStayDeferred(t *testing.T) {
 		e.f.mu.Lock()
 		e.f.hello.Assistant.MachineID = "macbook"
 		e.f.mu.Unlock()
-		out, handled, err := e.s.NodeRequest(t.Context(), "macbook", "mcp.tools", json.RawMessage(`{"assistant":true,"session_id":"owner"}`))
-		if err != nil || !handled {
-			t.Fatalf("mcp.tools: handled %v, error %v", handled, err)
-		}
+		out := privacyRequest(t, e.s, "macbook", "mcp.tools", map[string]any{"assistant": true, "session_id": "owner"})
 		tools, ok := out.(map[string]any)["tools"].([]proto.Tool)
 		if !ok || len(tools) == 0 {
 			t.Fatal("assistant discovery list is empty")
@@ -273,8 +269,6 @@ func TestTaskWorkspaceConfigToolWritesAwaitTheOwnerPostgres(t *testing.T) {
 		}
 	}
 
-	// A turn that read external data needs owner approval even for reversible direction notes.
-	ctx = autonomy.WithExternalDataTurnContext(ctx)
 	const notes = `{"id":"dir_release","notes":"Review the evidence."}`
 	other := e.s.Tool(ctx, ToolCall{Name: "workspace_directions", MachineID: "server", SessionID: "another", Arguments: json.RawMessage(notes)})
 	if !other.IsError || len(e.s.pendingQuestions()) != 0 {

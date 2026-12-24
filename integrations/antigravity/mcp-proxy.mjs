@@ -183,8 +183,18 @@ const AGENT_CORE = /^(?:task_|report_to_supervisor$|todo_|dispatch_|resource_|fi
 const AGENT_BUDGET = 26e3;
 const ASST_GATE = /_api$/;
 const ASST_CORE = /^(?:ask_user|notify_user|agents_list)$/;
-const ASST_HOT = /^(?:agent_read|todo_list|todo_get|kb_search|kb_get|conversations_list|conversation_read|interaction_answer)$/;
+const ASST_HOT = /^(?:agent_read|todo_list|todo_get|kb_search|kb_get|decisions_query|conversations_list|conversation_read|interaction_answer)$/;
 const ASST_BUDGET = 16e3;
+// A Space conversation's list says so itself (_meta persona/space, from the node that knows the conversation); it
+// must start with these tools, direct or reachable through the discovery pair.
+const SPACE_REQUIRED = ["kb_search", "kb_get", "decisions_query"];
+// Keep in sync with toolfold.MissingSpaceTools.
+function missingSpaceTools(reachable) {
+  const has = (n) => reachable.has(n);
+  const folded = has(FOLD_SEARCH) && has(FOLD_CALL);
+  if (folded && has("leader_progress")) return [];
+  return SPACE_REQUIRED.filter((n) => !has(n) && !(folded && n === "decisions_query"));
+}
 const LEADER_PRIORITY = [
   "supervision_finish", "agent_read", "todo_create", "agent_send",
   "task_plan", "task_review", "leader_progress", "todo_update",
@@ -199,17 +209,26 @@ const AGY_LAZY_TOOLS = agyMajor * 1e6 + agyMinor * 1e3 + agyPatch >= 1005026;
 const receipt = process.argv[2] === "--receipt" ? process.argv[3] : undefined;
 // Pin this launch's inode before discovery. A later resume can unlink and reuse the
 // name without receiving this proxy's late list replies or exit notification.
-let receiptFd;
+let receiptFd, receiptPoll;
 if (receipt) {
+  // A missing receipt means the companion already gave up on this load. Fail before starting the server so agy
+  // cannot cache a proxy that will never confirm discovery (#34063).
+  const path = isAbsolute(receipt) ? receipt : join(process.env.PERSONA_AGY_RECEIPT_DIR, receipt);
+  receiptFd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW);
+  // agy reuses live proxies with identical configurations. Retire this one on
+  // invalidation so the next preload performs discovery again.
+  const retireIfUnlinked = () => {
+    if (!fstatSync(receiptFd).nlink) shutdown();
+  };
   try {
-    const path = isAbsolute(receipt) ? receipt : join(process.env.PERSONA_AGY_RECEIPT_DIR, receipt);
-    receiptFd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW);
-    // agy reuses live proxies with identical configurations. Retire this one on
-    // invalidation so the next preload performs discovery again.
-    watch(path, () => {
-      if (!fstatSync(receiptFd).nlink) shutdown();
-    }).on("error", () => shutdown());
-  } catch {}
+    watch(path, retireIfUnlinked).on("error", () => shutdown());
+  } catch (err) {
+    if (!["EMFILE", "ENFILE", "ENOSPC"].includes(err.code)) throw err;
+    if (!fstatSync(receiptFd).nlink) throw err;
+    // Watch capacity is shared across processes. The open inode can still confirm discovery and detect retirement.
+    process.stderr.write(`persona mcp proxy: receipt watch capacity exhausted (${err.code})\n`);
+    receiptPoll = setInterval(retireIfUnlinked, 250).unref();
+  }
 }
 const offset = receipt ? 4 : 2;
 const AGENT_MODE = process.argv[offset] === "--agent";
@@ -233,6 +252,7 @@ let killTimer;
 function shutdown(signal = "SIGTERM", code = 0) {
   if (closing) return;
   closing = true;
+  clearInterval(receiptPoll);
   exitCode = code;
   process.stdin.pause();
   child.stdin.end();
@@ -422,8 +442,12 @@ function compactSchema(s) {
   return Buffer.byteLength(JSON.stringify(out)) < Buffer.byteLength(JSON.stringify(s)) ? out : s;
 }
 
-const searchEntry = (t) => ({ name: t.name, description: t.description || "", inputSchema: t.inputSchema ?? {} });
-const compactSearchEntry = (t) => ({ name: t.name, description: trimSummary(t.description, COMPACT_DESC_MAX), inputSchema: compactSchema(t.inputSchema) });
+const searchEntry = (t, compact) => ({
+  name: t.name,
+  description: compact ? trimSummary(t.description, COMPACT_DESC_MAX) : t.description || "",
+  inputSchema: compact ? compactSchema(t.inputSchema) : t.inputSchema ?? {},
+  direct: t.direct,
+});
 const unexpectedEnvelopeKeys = (raw, allowQuery) =>
   Object.keys(raw).filter((k) => k !== "name" && k !== "arguments" && !(allowQuery && k === "query")).sort();
 
@@ -435,7 +459,6 @@ function mergeFoldSearch(text, req) {
   const lim = Number.isInteger(req.limit) && req.limit > 0 ? Math.min(req.limit, 10) : 5;
   const compact = Boolean(req.compact);
   const maxBytes = compact ? COMPACT_SEARCH_MAX_BYTES : SEARCH_MAX_BYTES;
-  const toEntry = (t) => (compact ? compactSearchEntry(t) : searchEntry(t));
   const encodeReply = (tools, more) => JSON.stringify(compact ? { tools, more, compact: true } : { tools, more });
   if (!reqNames.length && !q) {
     if (!Object.values(parsed).every((v) => Array.isArray(v) && v.every((x) => typeof x === "string"))) return null;
@@ -461,13 +484,12 @@ function mergeFoldSearch(text, req) {
   if (!Array.isArray(parsed.tools)) return null;
   const upTools = parsed.tools.filter((t) => isObject(t) && typeof t.name === "string");
   if (reqNames.length) {
-    const upByName = new Map(upTools.map((t) => [t.name, compact ? compactSearchEntry(t) : t]));
+    const upByName = new Map(upTools.map((t) => [t.name, searchEntry(t, compact)]));
     const seen = new Set();
     const tools = [];
     for (const name of reqNames) {
       if (tools.length >= lim || seen.has(name)) continue;
-      const h = hidden.get(name);
-      const item = h ? toEntry(h) : upByName.get(name);
+      const item = hidden.has(name) ? searchEntry(hidden.get(name), compact) : upByName.get(name);
       if (item) {
         seen.add(name);
         tools.push(item);
@@ -489,13 +511,13 @@ function mergeFoldSearch(text, req) {
   for (const t of hidden.values()) {
     if (upNames.has(t.name)) continue;
     const r = rankQuery(t, q, words);
-    if (r >= 0) hits.push({ r, tool: toEntry(t) });
+    if (r >= 0) hits.push({ r, tool: searchEntry(t, compact) });
   }
-  if (!hits.length && (!compact || Buffer.byteLength(text) <= maxBytes)) return null;
+  if (!hits.length && !upTools.some((t) => t.direct && hidden.has(t.name)) && (!compact || Buffer.byteLength(text) <= maxBytes)) return null;
   const total = upTools.length + (Number.isInteger(parsed.more) && parsed.more > 0 ? parsed.more : 0) + hits.length;
   for (const t of upTools) {
     const r = rankQuery(t, q, words);
-    hits.push({ r: r >= 0 ? r : 4, tool: compact ? compactSearchEntry(t) : t });
+    hits.push({ r: r >= 0 ? r : 4, tool: searchEntry(hidden.get(t.name) || t, compact) });
   }
   hits.sort((a, b) => a.r - b.r || (a.tool.name < b.tool.name ? -1 : a.tool.name > b.tool.name ? 1 : 0));
   const tools = hits.slice(0, lim).map((x) => x.tool);
@@ -711,7 +733,16 @@ createInterface({ input: child.stdout, crlfDelay: 1 / 0 }).on("line", (line) => 
       }
       msg.result.tools = advertised;
       line = JSON.stringify(msg);
-      reportDiscovery(process.pid);
+      const space = !AGENT_MODE && msg.result._meta?.["persona/space"] === true;
+      // What the model can call: the advertised tools, and with a dispatcher the ones left out of the list.
+      const reachable = new Set(advertised.map((t) => t.name));
+      if (reachable.has(DISPATCH) || reachable.has(FOLD_CALL)) for (const name of hidden.keys()) reachable.add(name);
+      const missing = space ? missingSpaceTools(reachable) : [];
+      if (missing.length) {
+        process.stderr.write(`persona mcp proxy: event=persona_mcp_unavailable runtime=agy space=true reason=missing_tools missing=${missing.join(",")}\n`);
+      }
+      // The companion refuses prompts on discovery_failed, so the model never runs without them.
+      reportDiscovery(missing.length ? "discovery_failed" : process.pid);
     }
   }
   process.stdout.write(line + "\n");

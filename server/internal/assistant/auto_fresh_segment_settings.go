@@ -1,39 +1,101 @@
 package assistant
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/autofresh"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
+	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-var errAutoFreshSegmentPatch = errors.New("invalid automatic chat section settings")
-
-func decodeAutoFreshSegmentPatch(raw json.RawMessage) (assistantwire.AutoFreshSegmentPatch, error) {
-	var p assistantwire.AutoFreshSegmentPatch
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&p); err != nil {
-		return p, fmt.Errorf("%w: %v", errAutoFreshSegmentPatch, err)
-	}
-	if p == (assistantwire.AutoFreshSegmentPatch{}) {
-		return p, errAutoFreshSegmentPatch
-	}
-	return p, nil
+// autoFresh is the idle rotation. It holds no state of its own: its book is the conversation switch book's Rotations,
+// so each use can make it, also on a Service a test builds as a literal.
+func (s *Service) autoFresh() *autofresh.Component {
+	return assembly.NewAutoFresh(s, assembly.AutoFreshPorts{
+		ConversationSwitchBusy: s.conversationSwitchBusy,
+		Convswitch:             s.convswitch,
+		HasPendingMainInteraction: func(machine, sid string) bool {
+			return s.autoCompact().HasPendingInteraction(machine, sid)
+		},
+		HistoryTimeout:  func() time.Duration { return historyTimeout },
+		IsGuest:         s.isGuest,
+		IsStopping:      s.isStopping,
+		LogicalHistory:  s.logicalHistory,
+		MainAutoCompact: &s.mainAutoCompact,
+		MeetingTurnNow:  s.meetingHooks().TurnNow,
+		Models:          s.models,
+		Policy:          s.autoFreshSegmentPolicy,
+		QueuedFor:       s.queuedFor,
+		Roles:           s.autoFreshRoles,
+		Rotates:         s.autoFreshRotates,
+		SegmentsEnabled: s.segmentsEnabled,
+		TargetMachine:   s.autoFreshTargetMachine,
+	})
 }
 
-func freshSegmentValues(p segmentrotate.Policy) assistantwire.AutoFreshSegmentValues {
-	return assistantwire.AutoFreshSegmentValues{
-		Enabled: p.Enabled(), IdleMinutes: p.IdleMinutes(), MinCompactions: p.MinCompactions(),
-		MaxItems: p.MaxItems(), MaxTokens: p.MaxTokens(),
+func readAutoFreshSegmentConfig(file string) (segmentrotate.Config, error) {
+	if file == "" {
+		return segmentrotate.Config{}, nil
 	}
+	c, err := ownconfig.Read(file, maxSupervisionBatchMinutes)
+	if err != nil {
+		return segmentrotate.Config{}, err
+	}
+	if c.Assistant == nil || c.Assistant.AutoFreshSegment == nil {
+		return segmentrotate.Config{}, nil
+	}
+	return *c.Assistant.AutoFreshSegment, nil
+}
+
+func (s *Service) autoFreshSegmentPolicy() segmentrotate.Policy {
+	book := s.convswitch().Rotations()
+	if override, ok := book.OverridePolicy(); ok {
+		return override
+	}
+	v, ok := s.savedSettings(s.runCtx())
+	if !ok {
+		return segmentrotate.Policy{}
+	}
+	policy, err := s.autoFreshSegmentPolicyFor(v.AutoFreshSegment)
+	if err != nil {
+		if book.NoteConfigWarning(err.Error()) {
+			s.logf("assistant: auto_fresh_segment disabled due to invalid config: %v", err)
+		}
+		return segmentrotate.Policy{}
+	}
+	book.NoteConfigWarning("")
+	return policy
+}
+
+// autoFreshRoles reads the main conversation, its route's machine and the leaders from the settings.
+func (s *Service) autoFreshRoles(ctx context.Context) autofresh.Roles {
+	cfg := s.settings(ctx)
+	return autofresh.NewRoles(cfg.Main, cfg.mainRouteMachine(), s.supervisors(ctx).ActiveIDs(ctx))
+}
+
+// autoFreshRotates reads the policy from the settings as they are now, without the tests' override
+// autoFreshSegmentPolicy honours, as the receipt always has.
+func (s *Service) autoFreshRotates(ctx context.Context, machine string, sid string) bool {
+	v := s.settings(ctx)
+	policy, err := s.autoFreshSegmentPolicyFor(v.AutoFreshSegment)
+	return err == nil && policy.Enabled() && policy.AllowsSession(sid, isMainSession(v, machine, sid), s.supervisionRoleOf(ctx, sid).IsLeader())
+}
+
+// autoFreshTargetMachine leaves out an outside or ended direction (directionOf), else asks directionMachine, which
+// answers the main conversation's route machine for the main conversation.
+func (s *Service) autoFreshTargetMachine(ctx context.Context, sid string) string {
+	if d := s.directionOf(sid); d != nil && (d.Outside != nil || d.EndedAt != nil) {
+		return ""
+	}
+	return s.directionMachineNow(ctx, sid)
 }
 
 func (s *Service) autoFreshSegmentPolicyFor(saved *assistantwire.AutoFreshSegmentPatch) (segmentrotate.Policy, error) {
@@ -52,14 +114,7 @@ func (s *Service) autoFreshSegmentView(saved *assistantwire.AutoFreshSegmentPatc
 	if err != nil {
 		return nil
 	}
-	return &assistantwire.AutoFreshSegmentSettings{
-		AutoFreshSegmentValues: freshSegmentValues(p),
-		IdleMinutesDefault:     segmentrotate.DefaultIdleMinutes, IdleMinutesMax: segmentrotate.MaxIdleMinutes,
-		IdleMinutesMin:        segmentrotate.MinIdleMinutes,
-		MinCompactionsDefault: segmentrotate.DefaultMinCompactions, MinCompactionsMax: segmentrotate.MaxMinCompactions,
-		MaxItemsDefault: segmentrotate.DefaultMaxItems, MaxItemsMax: segmentrotate.MaxItemsLimit,
-		MaxTokensDefault: segmentrotate.DefaultMaxTokens, MaxTokensMax: segmentrotate.MaxTokensLimit,
-	}
+	return segmentrotate.FreshSegmentSettings(p)
 }
 
 func (s *Service) applyAutoFreshSegment(v *Settings, patch assistantwire.AutoFreshSegmentPatch) (segmentrotate.Policy, error) {
@@ -72,7 +127,7 @@ func (s *Service) applyAutoFreshSegment(v *Settings, patch assistantwire.AutoFre
 	}
 	p, err := s.autoFreshSegmentPolicyFor(&patch)
 	if err != nil {
-		return p, fmt.Errorf("%w: %v", errAutoFreshSegmentPatch, err)
+		return p, fmt.Errorf("%w: %v", segmentrotate.ErrAutoFreshSegmentPatch, err)
 	}
 	v.AutoFreshSegment = &patch
 	return p, nil
@@ -84,14 +139,14 @@ func (s *Service) autoFreshSegmentSetting(actions []string) ownSetting {
 		cardTitle: func(l i18n.Lang) string { return i18n.T(l, "assistant-settings_tool.title_auto_fresh_segment") },
 		get: func(ctx context.Context) (string, error) {
 			p, err := s.autoFreshSegmentPolicyFor(s.settings(ctx).AutoFreshSegment)
-			return string(reversibleSettingJSON(freshSegmentValues(p))), err
+			return string(reversibleSettingJSON(segmentrotate.FreshSegmentValues(p))), err
 		},
 		set: s.setAutoFreshSegment,
 	}
 }
 
 func (s *Service) setAutoFreshSegment(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-	patch, err := decodeAutoFreshSegmentPatch(raw)
+	patch, err := segmentrotate.DecodeAutoFreshSegmentPatch(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -121,7 +176,7 @@ func (s *Service) setAutoFreshSegment(ctx context.Context, raw json.RawMessage) 
 				if err != nil {
 					return err
 				}
-				if freshSegmentValues(current) != freshSegmentValues(before) {
+				if segmentrotate.FreshSegmentValues(current) != segmentrotate.FreshSegmentValues(before) {
 					return i18n.Err("assistant-settings_tool.auto_fresh_segment_changed")
 				}
 				_, err = s.applyAutoFreshSegment(v, patch)

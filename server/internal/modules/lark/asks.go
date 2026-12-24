@@ -14,13 +14,10 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// Cards for what Persona and the agents ask (the bot's cards switch): a question, a plan, a permission or a terminal
-// dialog shows in the chat as a card with the same choices as the app's card; answering it in either place answers it
-// (interactions.resolve), and the card in Feishu then says how it was answered (interaction.ended). Cards go out for
-// what the chat drives (its target, and the conversations of its runs), or for everything with all_cards. The core
-// tells the chat of each through the interaction port (larkhost.Asks, the Ask* methods of layer.go); what a card says
-// of the core comes as one value (Host.AskView), where it goes as another (Host.AskRoute). The card buttons and the
-// chat's commands are card_actions.go and commands.go; the pushes and sync mirror are the core's feishu_push.go.
+// Interaction cards mirror the app's choices and close when answered anywhere. They cover conversations
+// the bot drives, eligible direct approvals, or everything with all_cards; sensitive content stays off Lark.
+// Host.AskView supplies content and Host.AskRoute placement. Buttons/commands live in card_actions.go and
+// commands.go; pushes and sync mirrors are the core's feishu_push.go.
 
 // feishuInteraction: a new card (interaction.announced).
 func (s core) feishuInteraction(ix proto.Interaction) {
@@ -29,12 +26,10 @@ func (s core) feishuInteraction(ix proto.Interaction) {
 	if !s.feishuCardWanted(ctx, ix) {
 		return
 	}
-	s.postInteractionCard(ctx, ix)
+	_ = s.postInteractionCard(ctx, ix)
 }
 
-// feishuCardWanted: the bot posts a card for ix (feishuInteraction): it is on with the cards switch, and the chat
-// drives the conversation, it is an eligible non-main assistant write approval, or "all cards" is on. A card the chat
-// does not drive itself never crosses the channel boundary when its words or track are sensitive (health.go, info_use.go).
+// feishuCardWanted admits driven conversations, eligible direct approvals or all_cards, subject to privacy boundaries.
 func (s core) feishuCardWanted(ctx context.Context, ix proto.Interaction) bool {
 	f, ready := s.feishuFeatures(ctx)
 	if !ready || !f.Cards {
@@ -54,9 +49,7 @@ func (s core) feishuCardWanted(ctx context.Context, ix proto.Interaction) bool {
 	return !s.h.AskSensitive(ctx, ix)
 }
 
-// botCardLook is interaction id as the hub's queue and its history say (InteractionsGet): waiting, still up, with the
-// interaction as the queue has it; over, ended for good; neither, not up and not known to be over (not restored yet,
-// or the history could not say).
+// botCardLook reports an interaction as waiting, finally over, or unknown from the hub queue/history.
 func (s core) botCardLook(ctx context.Context, id string) (ix proto.Interaction, waiting, over bool) {
 	var got struct {
 		OK          bool              `json:"ok"`
@@ -74,15 +67,7 @@ func (s core) botCardLook(ctx context.Context, id string) (ix proto.Interaction,
 	return proto.Interaction{}, false, false
 }
 
-// finalStatus: how an interaction ended for good (InteractionsGet's status); "pending" (in the history, not up yet)
-// and "" (no record, or the history could not be read) are not.
-func finalStatus(status string) bool {
-	switch status {
-	case "resolved", "dismissed", "expired", "cancelled":
-		return true
-	}
-	return false
-}
+func finalStatus(status string) bool { return botcard.IsFinalInteractionStatus(status) }
 
 // interactionEnded: the card's exact occurrence ended (interaction.ended came), maybe while it was being sent.
 func (s core) interactionEnded(ix proto.Interaction) bool {
@@ -90,10 +75,27 @@ func (s core) interactionEnded(ix proto.Interaction) bool {
 	return ended
 }
 
-// postInteractionCard posts ix's card once, unless it ended meanwhile.
-func (s core) postInteractionCard(ctx context.Context, ix proto.Interaction) {
+// askAgentGone trusts a matching pending occurrence over cached session absence: a live agent can
+// be known by an alias or ask before its first inventory row, while an unqueued occurrence cannot
+// be answered from the card.
+func (s core) askAgentGone(ix proto.Interaction) bool {
+	if !s.h.AgentGone(ix) {
+		return false
+	}
+	current, pending := s.h.AskPending(ix.ID)
+	return !pending || differentBotCardOccurrence(current, ix)
+}
+
+// postInteractionCard posts once unless ended or its agent is gone; gone sessions are skipped without resolution.
+// It returns botPostTo's send error unchanged so callers can distinguish pre-send refusals.
+func (s core) postInteractionCard(ctx context.Context, ix proto.Interaction) error {
 	if s.interactionEnded(ix) { // ended while this looked at the bot: not asked (the core's record before the chat, never in it)
-		return
+		return nil
+	}
+	if ix.SessionID != "" && s.askAgentGone(ix) {
+		// A gone session cannot answer; skip before claiming the card.
+		s.logf("bots: card for %s: agent %s/%s is gone; not posted", ix.ID, ix.MachineID, ix.SessionID)
+		return nil
 	}
 	if hook, ok := s.h.(interface{ AskPostHook(proto.Interaction) }); ok {
 		hook.AskPostHook(ix)
@@ -127,14 +129,12 @@ func (s core) postInteractionCard(ctx context.Context, ix proto.Interaction) {
 	}
 	dc.mu.Unlock()
 	if !claimed {
-		return
+		return nil
 	}
-	if replaced != nil && replaced.MessageID != "" {
-		go func(old botCard) {
-			closeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			s.botCardDone(closeCtx, old.MessageID, old.Ix, i18n.T(s.botLang(closeCtx), "assistant-feishu_cards.handled"))
-		}(*replaced)
+	if replaced != nil {
+		if ids := cardMessageIDs(*replaced, ""); len(ids) > 0 {
+			s.closeCardMessagesAsync(ids, replaced.Ix, i18n.T(s.botLang(ctx), "assistant-feishu_cards.handled"))
+		}
 	}
 	defer func() {
 		dc.mu.Lock()
@@ -171,7 +171,7 @@ func (s core) postInteractionCard(ctx context.Context, ix proto.Interaction) {
 		// Answered while its card was being made (a program that answers cards at once): nobody needs to look at it,
 		// so nothing is posted and only this occurrence's claim goes (#5430). One that ends during the post is closed after it, below.
 		s.dropClaim(ctx, ix.ID, post)
-		return
+		return nil
 	}
 	// A card for a topic is a reply to its run's message and belongs under it: if that message is gone it would be a
 	// stray card in the group (the hub would send it into the chat), and the owner may not see it there. It goes to the
@@ -192,7 +192,7 @@ func (s core) postInteractionCard(ctx context.Context, ix proto.Interaction) {
 	if err != nil {
 		s.logf("bots: card for %s: %v", ix.ID, err)
 		s.dropClaim(ctx, ix.ID, post)
-		return
+		return err
 	}
 	kept, detached := false, false
 	dc.mu.Lock()
@@ -216,16 +216,15 @@ func (s core) postInteractionCard(ctx context.Context, ix proto.Interaction) {
 	})
 	dc.mu.Unlock()
 	if detached {
-		return
+		return nil
 	}
 	if !kept {
 		s.botCardDone(ctx, mid, ix, i18n.T(s.botLang(ctx), "assistant-feishu_cards.handled"))
-		return
-	}
-	if topic != nil {
+	} else if topic != nil {
 		// The run was asked in a topic and the card went to the DM: the topic is told where it is.
 		s.botNoteTo(ctx, topic.to, topic.reply, i18n.T(s.botLang(ctx), "assistant-feishu_cards.sent_to_dm"))
 	}
+	return nil
 }
 
 // dropClaim forgets card id's claim when its first post ends without a card to keep, unless feishuDetach took the card
@@ -332,7 +331,11 @@ func (s core) feishuInteractionEnded(ix proto.Interaction, how string, inChat bo
 			b.NoteEnded(c) // a question a plain message could have answered: an option typed for it late is no new message
 		}
 	})
-	if !ok || c.MessageID == "" {
+	if !ok {
+		return
+	}
+	ids := cardMessageIDs(c, "")
+	if len(ids) == 0 {
 		return
 	}
 	if ix.Kind == "" { // the catch-up knows only what was kept of it
@@ -340,11 +343,7 @@ func (s core) feishuInteractionEnded(ix proto.Interaction, how string, inChat bo
 	} else if ix.TaskTitle == "" {
 		ix.TaskTitle = c.Ix.TaskTitle
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		s.botCardDone(ctx, c.MessageID, ix, how)
-	}()
+	s.closeCardMessagesAsync(ids, ix, how)
 }
 
 // detachedCard is a Feishu card closed because its node's connection ended (the core's cancelMachineInteractions): the
@@ -410,12 +409,16 @@ func (s core) feishuDetach(ids []string, grace time.Duration) {
 				<-d.post.done
 				card = d.post.card
 			}
-			if card.MessageID == "" { // the post returned no message: there is nothing to close
+			ids := cardMessageIDs(card, "")
+			if len(ids) == 0 { // the post returned no message: there is nothing to close
 				return
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			s.botCardDone(ctx, card.MessageID, card.Ix, i18n.T(s.botLang(ctx), "assistant-channels.ended"))
+			ended := i18n.T(s.botLang(ctx), "assistant-channels.ended")
+			for _, mid := range ids {
+				s.botCardDone(ctx, mid, card.Ix, ended)
+			}
 		}()
 	}
 }
@@ -466,9 +469,11 @@ func (s core) feishuCardBack(ix proto.Interaction, grace time.Duration) {
 		if _, posted := b.Card(ix.ID); !ok || posted || b.Now().Sub(d.at) > grace {
 			return
 		}
+		deadlineNudge := d.card.DeadlineNudge
+		deadlineNudge.MessageID = ""
 		b.KeepCard(ix.ID, &botCard{MessageID: d.card.MessageID, Thread: d.card.Thread, ChatID: d.card.ChatID, Ix: ix, At: b.Now(),
 			NudgedAt: d.card.NudgedAt, SkippedAt: d.card.SkippedAt, Tries: d.card.Tries, TriedAt: d.card.TriedAt,
-			DeadlineNudge: d.card.DeadlineNudge})
+			DeadlineNudge: deadlineNudge})
 		back = true
 	})
 	dc.mu.Unlock()
@@ -520,7 +525,7 @@ func (s core) feishuCardBack(ix proto.Interaction, grace time.Duration) {
 func (s core) botCardDone(ctx context.Context, messageID string, ix proto.Interaction, how string) {
 	if err := s.botUpdateCard(ctx, messageID, s.answeredCard(ctx, ix, how)); err != nil {
 		s.logf("bots: close card %s: %v", ix.ID, err)
-		s.botNote(ctx, messageID, "✓ "+how)
+		s.botNote(ctx, messageID, botcard.ClosedOutcomeNote(s.botLang(ctx), how))
 	}
 }
 

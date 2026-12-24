@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
@@ -18,6 +19,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 type pairStore struct {
@@ -368,7 +370,7 @@ func TestPairTokenLifecycle(t *testing.T) {
 	defer srv.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v1/ws?token="+p.Token, nil)
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v1/ws?token="+p.Token, &websocket.DialOptions{HTTPHeader: http.Header{"X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +390,7 @@ func TestPairTokenLifecycle(t *testing.T) {
 	if pt.DeviceID != device["id"] || pt.UsedAt == nil {
 		t.Fatal("redemption not recorded")
 	}
-	past := time.Now().Add(-pairGrace - time.Second)
+	past := time.Now().Add(-httpauth.PairGrace - time.Second)
 	pt.UsedAt = &past
 	s.pairs[pt.Hash] = pt
 	s.mu.Unlock()
@@ -408,7 +410,7 @@ func TestPairTokenRevocationEndsGrace(t *testing.T) {
 		t.Fatalf("exchange %d %v", code, device)
 	}
 	pt, err := s.PairTokenByHash(context.Background(), hashToken(p.Token))
-	if err != nil || pt == nil || pt.UsedAt == nil || !time.Now().Before(pt.UsedAt.Add(pairGrace)) {
+	if err != nil || pt == nil || pt.UsedAt == nil || !time.Now().Before(pt.UsedAt.Add(httpauth.PairGrace)) {
 		t.Fatalf("expected redeemed token within grace: %+v %v", pt, err)
 	}
 	requireCode(t, securityRequest(mux, "GET", "/api/v1/machines", p.Token, "", "127.0.0.1:1", false), 200, "")
@@ -572,19 +574,6 @@ func TestPairContextExpires(t *testing.T) {
 	}
 }
 
-func TestPairGraceDoesNotExtendExpiry(t *testing.T) {
-	now := time.Now()
-	used := now.Add(-pairGrace)
-	p := &db.PairToken{ExpiresAt: now.Add(time.Hour), UsedAt: &used}
-	if !pairExpires(p).Equal(now) {
-		t.Fatal("redemption grace ignored")
-	}
-	p.ExpiresAt = now.Add(-time.Second)
-	if !pairExpires(p).Equal(p.ExpiresAt) {
-		t.Fatal("grace extended original expiry")
-	}
-}
-
 // redeemCountingStore counts the redemption transactions the hub starts.
 type redeemCountingStore struct {
 	*pairStore
@@ -641,9 +630,7 @@ func TestPairRedemptionThroughAProxyIsRateLimited(t *testing.T) {
 	viaProxy := func(xff string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest("POST", "/api/v1/auth/tokens", strings.NewReader(`{}`))
 		r.RemoteAddr = "127.0.0.1:1234"
-		r.Header.Set("Authorization", "Bearer "+p.Token)
-		r.Header.Set("X-Forwarded-For", xff)
-		r.Header.Set("X-Forwarded-Proto", "https")
+		r.Header = http.Header{"Authorization": {"Bearer " + p.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}, "X-Forwarded-For": {xff}, "X-Forwarded-Proto": {"https"}}
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, r)
 		return w
@@ -825,17 +812,15 @@ func TestNewPairCodeViaSelectionAndCaps(t *testing.T) {
 		if err := json.Unmarshal(raw, &decoded); err != nil || !slices.Equal(decoded.Via, wantVia) || !slices.Equal(decoded.ViaFP, wantViaFP) {
 			t.Fatalf("JSON via=%v via_fp=%v (%v)", decoded.Via, decoded.ViaFP, err)
 		}
-		// Computer pairing codes never include via or via_fp, even when online public members exist.
+		// A computer's code names the same entry hubs, for its Persona Link to tunnel to the center's tunnel address.
 		linkCode, err := h.newPairCode(context.Background(), "laptop")
-		if err != nil || linkCode.Via != nil || linkCode.ViaFP != nil {
-			t.Fatalf("computer pair code err=%v via=%v via_fp=%v", err, linkCode.Via, linkCode.ViaFP)
+		if err != nil || !slices.Equal(linkCode.Via, wantVia) || !slices.Equal(linkCode.ViaFP, wantViaFP) ||
+			!slices.Contains(linkCode.Alt, "https://"+centerID+".persona.invalid:19443") {
+			t.Fatalf("computer pair code err=%v via=%v via_fp=%v alt=%v", err, linkCode.Via, linkCode.ViaFP, linkCode.Alt)
 		}
 		lu, err := url.Parse(linkCode.PairURL)
-		if err != nil || lu.Host != "link" || lu.Query().Has("via") || lu.Query().Has("via_fp") {
-			t.Fatalf("computer pair URL leaked via/via_fp: %s (%v)", linkCode.PairURL, err)
-		}
-		if linkJSON, _ := json.Marshal(linkCode); bytes.Contains(linkJSON, []byte(`"via"`)) || bytes.Contains(linkJSON, []byte(`"via_fp"`)) {
-			t.Fatalf("computer pair JSON leaked via/via_fp: %s", linkJSON)
+		if err != nil || lu.Host != "link" || !slices.Equal(lu.Query()["via"], wantVia) || !slices.Equal(lu.Query()["via_fp"], wantViaFP) {
+			t.Fatalf("computer pair URL: %s (%v)", linkCode.PairURL, err)
 		}
 	})
 

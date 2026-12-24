@@ -1,4 +1,6 @@
 {
+  "message_preview": "Preview message",
+  "back_to_edit": "Back to editing",
   "confirm_run_title": "Run {word}?",
   "confirm_ok": "Confirm",
   "pasted_preview_hint": "Click to preview or expand into input",
@@ -33,5 +35,6 @@
   "file_failed": "Failed · click to retry",
   "file_cancel": "Cancel upload of {name}",
   "file_retry": "Retry {name}",
-  "file_reselect": "File data released · choose it again"
+  "file_reselect": "File data released · choose it again",
+  "long_image_partial": "This image is too long for one message: only the first {count} of {total} parts will be sent."
 }

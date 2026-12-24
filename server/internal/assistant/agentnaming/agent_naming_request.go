@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -35,6 +36,7 @@ func (e *agentNameRefusal) Unwrap() error { return e.err }
 // answer is an invalid name to the user; a canceled call can only be the manager stopping.
 var agentNameRefusals = map[string]agentNameRefusal{
 	"model_not_configured":   {status: http.StatusConflict, code: "model_not_configured", err: i18n.Err("assistant-agent_naming.model_not_configured")},
+	reasonSwitchedOff:        {status: http.StatusConflict, code: reasonSwitchedOff, err: i18n.Err("assistant-agent_naming.model_switched_off")},
 	"no_dialogue":            {status: http.StatusConflict, code: "no_dialogue", err: i18n.Err("assistant-agent_naming.no_dialogue")},
 	"invalid_name":           {status: http.StatusBadGateway, code: "invalid_name", retry: true, err: i18n.Err("assistant-agent_naming.invalid_name")},
 	"model_output_truncated": {status: http.StatusBadGateway, code: "invalid_name", retry: true, err: i18n.Err("assistant-agent_naming.invalid_name")},
@@ -60,8 +62,12 @@ type agentNameResult struct {
 	Changed bool
 }
 
-func (c *Component) Routes() {
-	c.host.Handle("POST /api/v1/sessions/{mid}/{sid}/autoname", func(w http.ResponseWriter, r *http.Request) {
+func (c *Component) Routes() { c.RoutesOn(c.host) }
+
+// RoutesOn registers the naming route through r. Production supplies the kernel-backed route port; component tests
+// supply their fake Host.
+func (c *Component) RoutesOn(r platform.Routes) {
+	r.Handle("POST /api/v1/sessions/{mid}/{sid}/autoname", func(w http.ResponseWriter, r *http.Request) {
 		if !requestrole.Full(r) {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-agent_naming.forbidden"))
 			return
@@ -104,6 +110,10 @@ func (c *Component) requestAgentName(ctx context.Context, machine, sid string) (
 }
 
 func (s *Component) nameAgentNow(ctx context.Context, machine, sid string) (agentNameResult, error) {
+	if s.SwitchedOff(ctx) { // said before the node is asked anything: no model would be
+		refusal := agentNameRefusals[reasonSwitchedOff]
+		return agentNameResult{}, &refusal
+	}
 	// The raw node row, as the background pass reads it: the name is kept against the native title.
 	c, found := s.RawSession(ctx, machine, sid)
 	if !found {

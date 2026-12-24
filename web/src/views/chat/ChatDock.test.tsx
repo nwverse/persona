@@ -4,14 +4,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Interaction, Item, Session } from "../../lib/types";
 import { getState, type AnsweredCard } from "../../lib/store";
-import { Header, spaceAgentsItem } from "./ChatView";
+import { Header, spaceAgentsItem } from "../shell/chat/ChatView";
 import { t } from "../../i18n";
 import { HEADER_SLOT, HEADER_SLOT_END, HEADER_SLOT_START } from "./header";
-import { Composer } from "./Composer";
+import { Composer } from "../shell/chat/Composer";
 import { PendingCards, permissionFrom } from "./Interactions";
 import { restoreQueued } from "./queue-restore";
 import { getComposerFiles, removeFile } from "../../lib/composer-files";
-import { QueuePanel } from "./QueuePanel";
+import { QueuePanel } from "../shell/chat/QueuePanel";
 import { onDraftEvent, type DraftEvent } from "../../lib/drafts";
 import { getContexts, removeContext, withContexts } from "../../lib/links";
 import { parseQueued } from "../../lib/queue";
@@ -20,7 +20,7 @@ import { parseAPIError } from "../../lib/api-errors";
 import { ErrorBanner } from "./Lines";
 import { setSideFold } from "../../lib/side-fold";
 import { loadPages } from "../../lib/lazy-page";
-import { SidePanelView } from "../SidePanel";
+import { SidePanelView } from "../shell/overlays/SidePanel";
 
 await loadPages();
 
@@ -45,17 +45,17 @@ const header = (extra: Partial<Parameters<typeof Header>[0]> = {}) => renderToSt
 const bare = (html: string) => html.replace(/<img src="data:[^"]*"/g, "<img");
 
 describe("Header", () => {
-  it("puts the switch it is given in the middle on a narrow screen, in place of the title", () => {
+  it("keeps the title visible and wraps the navigation switch below it on phones", () => {
     const html = header({ topCenter: <span data-switch>助手 | Agents</span> });
     expect(html).toContain("data-switch");
-    expect(html).toMatch(/class="flex min-w-0 flex-1 justify-center lg:hidden"><span data-switch/);
-    expect(html).toMatch(/data-chat-title-row="true" class="flex min-w-0 flex-1 items-center gap-0.5 max-lg:hidden"/);
+    expect(html).toMatch(/class="flex min-w-0 flex-1 justify-center max-sm:order-last max-sm:basis-full lg:hidden"><span data-switch/);
+    expect(html).toMatch(/data-chat-title-row="true" class="flex min-w-0 flex-1 items-center gap-0.5"/);
     // the buttons either side sit in slots of one least width, which grow to fit them (#5036)
-    expect(html).toContain(`class="${HEADER_SLOT} ${HEADER_SLOT_START} lg:contents"`);
-    expect(html).toContain(`class="${HEADER_SLOT} ${HEADER_SLOT_END} lg:contents"`);
+    expect(html).toContain(`class="${HEADER_SLOT} ${HEADER_SLOT_START} max-sm:contents lg:contents"`);
+    expect(html).toContain(`class="${HEADER_SLOT} ${HEADER_SLOT_END} max-sm:contents lg:contents"`);
     // ⋯ sits once in the right-end slot at every width
     expect(html.match(/aria-label="更多操作"/g)).toHaveLength(1);
-    expect(html).toMatch(/justify-end lg:contents"[^]*<span class="relative flex shrink-0"(?: title="[^"]*")?><button[^>]*aria-label="更多操作"/);
+    expect(html).toMatch(/justify-end max-sm:contents lg:contents"[^]*<span class="relative flex shrink-0"(?: title="[^"]*")?><button[^>]*aria-label="更多操作"/);
   });
 
   it("is as before without one", () => {
@@ -362,6 +362,16 @@ describe("PendingCards", () => {
     expect(html).toContain("1 / 3");
   });
 
+  it("leaves a card its task's supervisor holds out of the position, listed all the same (#38758)", () => {
+    const held = { ...three[2], delegating: true };
+    const html = cards({ narrow: false, interactions: [three[0], three[1], held] });
+    expect(html).toContain("1 / 2");
+    expect(html).not.toContain("1 / 3");
+    // every card held: no number at all
+    const all = cards({ narrow: false, interactions: [held, { ...held, id: "d" }] });
+    expect(all).not.toMatch(/\d+ \/ \d+/);
+  });
+
   it("scrolls them in a box of their own on a narrow one, the first open and its position chip for the rest", () => {
     const html = cards({ narrow: true });
     expect(html).toMatch(/data-chat-cards[^>]*overflow-y-auto/);
@@ -386,6 +396,20 @@ describe("PendingCards", () => {
     const html = renderToStaticMarkup(<PendingCards interactions={three} answered={[]} narrow short keyboard={false} onDismissKeyboard={() => {}} />);
     expect(html).toContain("3 项待处理");
     expect(html).not.toContain("还有");
+  });
+
+  it("leaves a held card out of the folded line's count, the line kept when every card is held (#38758)", () => {
+    const held = { ...three[2], delegating: true };
+    const typing = cards({ narrow: true, keyboard: true, interactions: [three[0], held] });
+    expect(typing).toContain("1 项待处理");
+    expect(typing).not.toContain("2 项待处理");
+    const side = (interactions: Interaction[]) => renderToStaticMarkup(<PendingCards interactions={interactions} answered={[]} narrow short keyboard={false} onDismissKeyboard={() => {}} />);
+    expect(side([three[0], held])).toContain("1 项待处理");
+    const all = side([held, { ...held, id: "d" }]);
+    expect(all).not.toContain("项待处理");
+    expect(all).toContain("显示全部");
+    expect(all).not.toContain("data-fold-needs");
+    expect(side([three[0], held])).toContain("data-fold-needs");
   });
 
   it("is nothing without cards", () => {
@@ -584,6 +608,21 @@ describe("QueuePanel (#5327, cindy's pending queue)", () => {
     // no own rows: no own list and no hairline on the relayed group
     expect(onlyRelayed).not.toContain("px-1.5 pt-1.5 pb-1.5");
     expect(onlyRelayed).not.toMatch(/data-queue-relayed-group="true" class="[^"]*border-t/);
+
+    const quiet = panel({
+      session: { ...persona, queued: ["来自「日报」（不唤醒）：备忘"], queued_relayed: 1 },
+      persona: "Nova",
+    });
+    expect(quiet).toContain("1 条静默留档来自其他对话");
+    expect(quiet).toContain("免唤醒 · 下次对话自动带入");
+    expect(quiet).toMatch(/data-queue-deliver-now[^>]*class="[^"]*text-ink-2/);
+
+    const deferred = panel({
+      session: { ...persona, queued: ["来自「日程」（稍后唤醒）：提醒"], queued_relayed: 1 },
+      persona: "Nova",
+    });
+    expect(deferred).toContain("1 条消息来自其他对话");
+    expect(deferred).toContain("随下一轮消息或按时送达");
   });
 
   it("marks the photos a Persona chat's queued message went with when this browser sent it (#4342)", () => {

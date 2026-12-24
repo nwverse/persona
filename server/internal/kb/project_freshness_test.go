@@ -127,7 +127,7 @@ func TestProjectCoverageSurvivesFailureAndReopen(t *testing.T) {
 	}
 	p, _ := e.Store.Project("example")
 	p.Dirty = false
-	if err := e.Store.PutProject(p); err != nil {
+	if err := e.Store.writeProjectReplayMetadata(p); err != nil { // the mark cleared as a rewrite clears it
 		t.Fatal(err)
 	}
 	store, err := NewStore(e.Store.Dir)
@@ -228,7 +228,7 @@ func TestProjectReferenceOnlyEnforcesWritesAfterReopen(t *testing.T) {
 	if err := store.PutChat(c); err != nil {
 		t.Fatal(err)
 	}
-	if id := e.evolveProject("Guide", "long", []string{"Generated alias"}, "Generated role", c, true, "Do not store", projectEvidenceTime); id != "example" {
+	if id := e.evolveProject("Guide", "long", []string{"Generated alias"}, "Generated role", c, true, "Do not store", projectEvidenceTime, projectEvidenceTime); id != "example" {
 		t.Fatalf("could not route using the alias: %q", id)
 	}
 	if len(logs) != 1 || !strings.Contains(logs[0], "reference-only") || strings.Contains(logs[0], "Do not store") {
@@ -297,7 +297,10 @@ func TestProjectAckTimelineAdvancesLockedSummaryCoverage(t *testing.T) {
 	if ackThrough <= firstSummary.Cutoff.TimelineThrough {
 		t.Fatalf("timeline did not advance: %d <= %d", ackThrough, firstSummary.Cutoff.TimelineThrough)
 	}
-	if _, err := e.ApplyUser(KindProject, "ack", UserUpdate{AckTimelineThrough: &ackThrough, AckTimelineHash: after.Freshness.TimelineHash}); err != nil {
+	if _, err := e.ApplyUser(KindProject, "ack", UserUpdate{
+		AckTimelineThrough: &ackThrough, AckTimelineHash: after.Freshness.TimelineHash,
+		NotOwner: true, SensitiveCategories: []string{"finance"},
+	}); err != nil {
 		t.Fatalf("ack: %v", err)
 	}
 	p, _ = e.Store.Project("ack")

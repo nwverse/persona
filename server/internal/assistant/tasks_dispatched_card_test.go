@@ -21,6 +21,7 @@ import (
 
 func TestAutomaticPlanCardFirstSnapshotIsDispatched(t *testing.T) {
 	s, f := newQuietService(t)
+	seedVerifiedOwnerTurn(t, s, f, s.mainMachine(t.Context()), "conv1", "Fix login crash")
 	s.mainPlansWait = false
 	f.mu.Lock()
 	f.zshrc = map[string][]proto.Launcher{"box": {{Name: "codex", Agent: "codex", Source: "zshrc"}}}
@@ -106,6 +107,7 @@ func TestDispatchedPlanCardRefreshesAnOlderItemInPlace(t *testing.T) {
 
 func TestStartDispatchedPlanReturnsExistingHandoff(t *testing.T) {
 	s, f := newQuietService(t)
+	seedVerifiedOwnerTurn(t, s, f, s.mainMachine(t.Context()), "conv1", "Fix login crash")
 	s.mainPlansWait = false
 	result, err := s.toolTaskPlan(t.Context(), "conv1", planArgs(false))
 	if err != nil || !strings.Contains(result, "automatic start initiated") {
@@ -250,7 +252,7 @@ func automaticAdmissionWithLateOverlap(t *testing.T, message string) (*Service, 
 	old, _ = s.todoNow(old.ID)
 	f.setSessions("box", proto.Session{SessionID: oldSession, MachineID: "box", Agent: "claude", Status: proto.StatusIdle, State: proto.StateIdle})
 	f.mu.Lock()
-	f.hello.Locale = "en"
+	f.hello.Locale, f.dispatchMatch = "en", `{}` // at first no usable answer: one that says "none" would stand (#39847)
 	f.mu.Unlock()
 	st.afterCreate = sync.OnceFunc(func() {
 		f.mu.Lock()

@@ -12,14 +12,16 @@ import { t } from "../i18n";
 import { activityOf, isStoppedAgent, sessionCan } from "./format";
 import { agentId, agentName, providerAgent } from "./agent-kind";
 import { ALL_EFFORTS, defaultModel, effortVariantBase, launcherAgent, modelName, typedModelOffered, type AgentModel, type LauncherModels } from "./launcher-models";
-import { launcherBlock } from "./launcher-health";
+import { isLauncherNotLoggedIn, launcherBlock } from "./launcher-health";
 import { validModelId } from "./model-id";
 import { modelRowDescription } from "./model-copy";
 import { cleanSetup, followDefaultRow, type PanelConfig, type PanelModel, type PanelProvider, type PanelState } from "./model-panel";
-import { canSwitchModel, isCurrentModel, modelBusy, sessionLauncher, stoppedClaudeModes } from "./model-switch";
-import { launcherTitle } from "./provider-names";
+import { canSwitchModel, isCurrentModel, modelBusy, modelQueuedNow, sessionLauncher, stoppedClaudeModes } from "./model-switch";
+import { launcherTitle } from "./provider-titles";
 import { modelQuotaReason } from "./quota";
-import { currentModelRow, defaultRunsName, engineSwitchable, modelLabel, pendingEngine, sessionDisplayModel, sessionEngine, sessionSwitches, type ModelList } from "./session-models";
+import { currentModelRow, defaultRunsName, modelLabel, pendingEngine, pillModel, sessionDisplayModel, sessionEngine, sessionSwitches, type ModelList } from "./session-models";
+import { effortTitle } from "./session-actions";
+import { engineSwitchable } from "./session-model-more";
 import { speedId, speedOptions, speedTier } from "./session-speed";
 import type { Launcher, Session } from "./types";
 
@@ -27,16 +29,17 @@ import type { Launcher, Session } from "./types";
  *  takes the variant's own); the model a thread runs takes the thread's own levels (a Codex thread says them); an ID
  *  typed by hand into Claude Code takes any, as nobody knows. */
 function rowEfforts(engine: string, m: AgentModel, listed: boolean, current: boolean, s: Session): string[] {
-  if (engine === "agy") return [];
+  if (engine === "agy" || m.no_effort) return [];
   if (current && !sessionSwitches(s).effort) return [];
   if (current && s.efforts?.length) return s.efforts;
-  if (listed && !m.custom) return m.effort_options !== undefined ? m.effort_options.map((o) => o.id) : (m.efforts ?? []);
+  if (listed && (!m.custom || m.effort_options !== undefined || m.efforts?.length)) return m.effort_options !== undefined ? m.effort_options.map((o) => o.id) : (m.efforts ?? []);
   return engine === "claude" ? ALL_EFFORTS : [];
 }
 
 /** A row of the panel; `listed` false: the model the session runs, which its list doesn't name. */
 function panelModel(m: AgentModel, engine: string, current: boolean, s: Session, listed = true): PanelModel {
   const out: PanelModel = { id: m.id, name: modelName(m), efforts: rowEfforts(engine, m, listed, current, s) };
+  if (m.owned_by) out.owner = m.owned_by;
   const description = modelRowDescription(m);
   if (description) out.description = description;
   if (m.resolved) out.resolved = m.resolved;
@@ -76,7 +79,7 @@ export const LAUNCHER_SWITCH_FEATURE = "launcher_switch";
 export interface PanelOptions {
   /** The hub has LAUNCHER_SWITCH_FEATURE. */
   switching?: boolean;
-  /** The hub has ENGINE_SWITCH_FEATURE (lib/session-models.ts). */
+  /** The hub has ENGINE_SWITCH_FEATURE (lib/session-model-more.ts). */
   engineSwitch?: boolean;
   /** The engine each launcher runs, as the panel's providers say (a pick from a list not read yet still knows it). */
   engineOf?: (launcher: string) => string | undefined;
@@ -126,7 +129,16 @@ export function sessionPanel(s: Session, launchers: Launcher[] | undefined, list
     // what a start with no model runs on it: the launcher's summary says it, and so does Claude Code's own default entry
     // (followDefaultRow), as New Agent's Default row does
     const runs = defaultRunsName(e.list, launcher?.model);
-    const p: PanelProvider = { id: name, name: launcherTitle(name, all), engine: kind, models: null, defaultModel: runs || undefined, status: launcherBlock(launcher)?.reason };
+    const notLoggedIn = isLauncherNotLoggedIn(launcher);
+    const p: PanelProvider = {
+      id: name,
+      name: launcherTitle(name, all),
+      engine: kind,
+      models: null,
+      defaultModel: runs || undefined,
+      status: launcherBlock(launcher)?.reason ?? (mine && notLoggedIn ? t("lib-launcher-health.not_logged_in") : undefined),
+      ...(notLoggedIn ? { notLoggedIn: true } : {}),
+    };
     // the session's own provider is called what its row calls it (a Paseo provider's label, #8142)
     if (mine && s.agent_label) p.engineLabel = s.agent_label;
     if (e.error) p.error = e.error;
@@ -138,7 +150,7 @@ export function sessionPanel(s: Session, launchers: Launcher[] | undefined, list
     } else {
       let models = (e.list?.models ?? []).map((m) => {
         const entry = followDefaultRow(panelModel(m, kind, mine && m === row, s), runs, { own: m.default });
-        const unavailable = modelQuotaReason(e.list, m.id);
+        const unavailable = modelQuotaReason(e.list, m.resolved || m.id) ?? modelQuotaReason(e.list, m.id);
         return unavailable ? { ...entry, unavailable } : entry;
       });
       // a launcher that fixes its own --model takes no model with a switch: its default entry, only
@@ -147,7 +159,9 @@ export function sessionPanel(s: Session, launchers: Launcher[] | undefined, list
       if (mine && !row && shownModel) models.push(panelModel({ id: shownModel, name: modelLabel(shownModel) }, kind, true, s, false));
       p.models = models;
     }
-    if (other) {
+    if (!mine && notLoggedIn) {
+      p.unavailable = t("lib-launcher-health.not_logged_in");
+    } else if (other) {
       if (typedModelOffered(kind, e.list)) p.typable = true;
     } else if (!mine) {
       p.unavailable = kind === engine ? t("chat-modelpanel.other_provider") : t("chat-modelpanel.other_engine", { from: agentName(engine, s.agent_label), to: agentName(kind) });
@@ -167,13 +181,30 @@ export function sessionPanel(s: Session, launchers: Launcher[] | undefined, list
     recommended: modelSwitch ? [own] : [],
   };
   const ps = s.pending_switch;
-  if (ps?.launcher && ps.launcher !== own) {
+  const queued = s.pending_model;
+  const when = engine === "codex" ? t("chat-modelpanel.settings_next_message") : t("chat-modelpanel.queued_note");
+  if (!ps?.launcher) state.pendingEffort = (queued && !queued.error ? queued.effort : undefined) ?? (!s.effort_change_failed ? s.pending_effort : undefined);
+  if (queued && !ps?.launcher) {
+    // a model picked while it works (#38181): drawn as the pick that waits, its words on top; a failed one only says so
+    if (!queued.error) state.pending = cleanSetup({ provider: own, model: queued.model, effort: queued.effort });
+    // each model as the pill names it: its list's name, with the effort an Antigravity variant's id carries
+    const named = (id: string): string => {
+      const p = pillModel(currentModelRow(listOf(own).list?.models ?? [], id), id);
+      return [p.model ?? modelLabel(id), p.effort && effortTitle(p.effort)].filter(Boolean).join(" ");
+    };
+    if (queued.error) state.note = t("chat-modelpanel.queued_failed", { model: named(queued.model), current: named(shownModel ?? "") });
+    else state.hint = when;
+  } else if (ps?.launcher && ps.launcher !== own) {
     state.pending = cleanSetup({ provider: ps.launcher, model: ps.model || defaultModel(listOf(ps.launcher).list?.models ?? [])?.id || "", effort: ps.effort });
     // to the other engine: Cindy's warning, only while such a switch waits (model-selector-unified.md 1.6)
     state.note = pendingEngine(s) ? t("chat-modelpanel.engine_note") : t("chat-modelpanel.pending_note", { provider: ps.launcher });
   } else if (stoppedClaudeModes(s)) {
     state.note = t("chat-sessiondialogs.next_start_detail");
   }
+  if (s.pending_effort && !ps?.launcher && !queued) {
+    if (s.effort_change_failed) state.note = t("chat-modelpanel.effort_failed", { effort: effortTitle(s.pending_effort) });
+    else state.hint = when;
+  } else if (!state.note && !state.hint && modelQueuedNow(s)) state.hint = t("chat-modelpanel.queued_note");
   const busy = modelSwitch ? modelBusy(s) : "";
   if (busy) state.busy = busy;
   return { providers, state };
@@ -181,7 +212,11 @@ export function sessionPanel(s: Session, launchers: Launcher[] | undefined, list
 
 /** One POST …/modes of a pick. `launcher`: a switch to another launcher with the user's next message (#5035), or the
  *  session's own to drop one that waits; `from` the launcher the session runs on as the panel saw it. */
-export type ModeStep = { model: string } | { effort: string } | { service_tier: string } | { launcher: string; from: string; model?: string; effort?: string };
+export type ModeStep = { model: string; effort?: string } | { effort: string } | { service_tier: string } | { launcher: string; from: string; model?: string; effort?: string } | QueueStep;
+
+/** A model picked while the session works, kept for after its turn (docs/protocol/protocol.md "Queuing a model
+ *  change", #38181): the model with its effort, or dropping the one that waits. */
+export type QueueStep = { model: string; effort?: string; queue: true } | { cancel_queued_model: true };
 
 /** What applying `config` sends, in order. On the session's own launcher: a switch that waits is dropped first, then the
  *  model (the efforts a model takes depend on it), then the effort, then the speed; each only when it differs from the
@@ -204,6 +239,24 @@ export function pickPlan(s: Session, config: PanelConfig, listOf: (launcher: str
   if (!same && (!canSwitchModel(s) || (!row && !validModelId(config.model)))) return null;
   const steps: ModeStep[] = [];
   if (s.pending_switch?.launcher && s.pending_switch.launcher !== own) steps.push({ launcher: own, from: own });
+  if (modelQueuedNow(s) || (s.pending_model && sessionEngine(s) !== "codex")) {
+    // while it works (#38384): another model waits for the turn to end, also once a launcher switch that waited is
+    // dropped; the model it runs drops a pick that waits or failed, then takes the effort and speed picked with it
+    if (!same) {
+      const queued = s.pending_model && !s.pending_model.error ? s.pending_model : undefined;
+      const waiting = queued && (row ? isCurrentModel(row, queued.model) : queued.model === config.model) && (queued.effort || undefined) === (config.effort || undefined);
+      if (!waiting) steps.push({ model: config.model, ...(config.effort ? { effort: config.effort } : {}), queue: true });
+      return steps;
+    }
+    if (s.pending_model) steps.push({ cancel_queued_model: true });
+  }
+  // An older Codex holds the next turn's target. Picking the running model replaces it; the terminal
+  // cancel_queued_model action does not apply to an app-server thread.
+  if (sessionEngine(s) === "codex" && (!same || s.pending_model)) {
+    if (!canSwitchModel(s)) return null;
+    steps.push({ model: config.model, ...(config.effort ? { effort: config.effort } : {}) });
+    return steps;
+  }
   if (!same) steps.push({ model: config.model });
   const effortAfterModel = (!same && sessionEngine(s) === "agy" ? row?.default_effort : undefined) || s.effort;
   if (config.effort && config.effort !== effortAfterModel) steps.push({ effort: config.effort });

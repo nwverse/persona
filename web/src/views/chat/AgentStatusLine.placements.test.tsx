@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { composerModes, composerPlacements } from "../../test/composer-placements";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -34,12 +35,14 @@ vi.mock("../../lib/viewport", async (original) => ({
 
 import * as api from "../../lib/api";
 import { openFirstScreenGate } from "../../lib/first-screen-gate";
+import { writeLocalUILab } from "../../lib/ui-lab-preferences";
 import type { Session } from "../../lib/types";
-import { AgentStatusLine } from "./AgentStatusLine";
-import { ComposerLayout } from "./composer-layout/host";
+import { AgentStatusLine } from "../shell/chat/AgentStatusLine";
+import { RefinedAgentStatusLine } from "../shell/chat/RefinedAgentStatusLine";
+import { ComposerBottomActionSlot, ComposerLayout } from "../shell/chat/composer-layout/host";
 import { ModelPill } from "./ModelPill";
 import { PermissionPicker } from "./PermissionPicker";
-import { resolveComposerLayout } from "./composer-layout/resolve";
+import { COMPOSER_VOICE_CALL, resolveComposerLayout } from "./composer-layout/resolve";
 import { COMPOSER_ACTIONS_REGION } from "./composer-actions-placements";
 import {
   COMPOSER_STATUS_BAR_REGION,
@@ -153,6 +156,7 @@ describe("core/composer.status-bar placements (#28869 Phase 8-2)", () => {
   afterEach(() => {
     act(() => root.unmount());
     host.remove();
+    writeLocalUILab("session_insights", false);
     vi.restoreAllMocks();
   });
 
@@ -188,6 +192,18 @@ describe("core/composer.status-bar placements (#28869 Phase 8-2)", () => {
     expect(Boolean(permission.textContent)).toBe(variants[5] === "label");
     await render("bypassPermissions");
     expect(host.querySelector('[data-mode="bypassPermissions"]')?.textContent).toBeTruthy();
+  });
+
+  it.each(composerModes)("uses the same projected workspace and context in both styles (%s)", async (mode) => {
+    const plan = resolveComposerLayout(composerPlacements(mode), "regular");
+    for (const Line of [AgentStatusLine, RefinedAgentStatusLine]) {
+      await act(async () => root.render(<ComposerLayout.Provider value={plan}>
+        <Line session={sampleSession} showSource />
+      </ComposerLayout.Provider>));
+      for (const id of [COMPOSER_STATUS_WORKSPACE, "core/composer.context-meter"]) {
+        expect(Boolean(host.querySelector(`[data-ui-placement="${id}"]`))).toBe(mode !== "hidden");
+      }
+    }
   });
 
   it("omits the row when none of the requested status data exists", async () => {
@@ -247,5 +263,47 @@ describe("core/composer.status-bar placements (#28869 Phase 8-2)", () => {
       );
     });
     expect(host.querySelector('[data-testid="botmux-external-trigger-note"]')).not.toBeNull();
+  });
+
+  it("keeps the bottom action portal anchor when the refined status line is enabled", async () => {
+    await import("../shell/chat/RefinedAgentStatusLine");
+    writeLocalUILab("session_insights", true);
+    const source = makeStatusSnapshot();
+    source.effective = [{
+      region_id: COMPOSER_ACTIONS_REGION,
+      scope: uIPlacementScope("web:regular"),
+      entries: [{
+        ...webEntry(COMPOSER_VOICE_CALL, "pinned"),
+        slot: uIPlacementSlotID("bottom-bar"),
+      }],
+    }];
+    const plan = resolveComposerLayout(source, "regular");
+    expect(plan.bottomBar.map((entry) => entry.id)).toContain(COMPOSER_VOICE_CALL);
+    const setBottomActionEl = vi.fn();
+    await act(async () => {
+      root.render(
+        <ComposerLayout.Provider value={plan}>
+          <ComposerBottomActionSlot.Provider value={[null, setBottomActionEl]}>
+            <AgentStatusLine session={sampleSession} showSource hasAction />
+          </ComposerBottomActionSlot.Provider>
+        </ComposerLayout.Provider>,
+      );
+      await Promise.resolve();
+    });
+    expect(host.querySelector("[data-refined-status-line]")).not.toBeNull();
+    expect(setBottomActionEl).toHaveBeenCalledWith(expect.any(HTMLElement));
+
+    // With no other status surface, the voice-only anchor still keeps the refined row mounted.
+    await act(async () => {
+      root.render(
+        <ComposerLayout.Provider value={plan}>
+          <ComposerBottomActionSlot.Provider value={[null, setBottomActionEl]}>
+            <AgentStatusLine session={sampleSession} assistant hasAction />
+          </ComposerBottomActionSlot.Provider>
+        </ComposerLayout.Provider>,
+      );
+    });
+    expect(host.querySelector("[data-refined-status-line]")).not.toBeNull();
+    expect(setBottomActionEl).toHaveBeenLastCalledWith(expect.any(HTMLElement));
   });
 });

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -41,7 +42,7 @@ func TestApprovalMirrorDisplayKeepsOneAuthoritativeRequest(t *testing.T) {
 		switch p.Interaction.ID {
 		case ix.ID:
 			original = p.Interaction
-		case approvalMirrorID(ix):
+		case proto.ApprovalMirrorID(ix.ID, ix.CreatedAt):
 			mirror = p.Interaction
 		default:
 			t.Fatalf("unexpected display card: %+v", p.Interaction)
@@ -105,7 +106,7 @@ func TestDetachableWriteApprovalKeepsMainMirrorAndDirectButtons(t *testing.T) {
 
 	display := ft.s.pendingDisplayInteractions(ctx)
 	if len(display) != 2 || display[0].ID != ix.ID || !display[0].MirrorMain || !display[0].Detachable ||
-		display[1].ID != approvalMirrorID(display[0]) || display[1].MirrorOf != ix.ID || display[1].SessionID != "main" {
+		display[1].ID != proto.ApprovalMirrorID(display[0].ID, display[0].CreatedAt) || display[1].MirrorOf != ix.ID || display[1].SessionID != "main" {
 		t.Fatalf("detachable display cards = %+v, want the authoritative original and its main copy", display)
 	}
 	waitFor(t, "the detachable approval in the direct owner chat", func() bool {
@@ -241,7 +242,7 @@ func TestResolveOccurrenceConstraintRejectsAReplacementAfterNormalization(t *tes
 			if prepared {
 				current.CanClarify = true
 				p.ix = current
-				p.prepared = &preparedApproval{caller: context.Background(), deliveries: map[string]clarifyDelivery{}, op: approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
+				p.prepared = &approvaldurable.Prepared{Caller: context.Background(), Deliveries: map[string]approvaldurable.ClarifyDelivery{}, Op: approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
 					applies++
 					return "must not run", nil
 				}}}
@@ -262,11 +263,11 @@ func TestResolveOccurrenceConstraintRejectsAReplacementAfterNormalization(t *tes
 				t.Fatalf("replacement changed after the stale click: claimed=%v applies=%d pending=%d", claimed, applies, len(ft.s.pendingInteractions()))
 			}
 			if prepared {
-				if err := ft.s.clarifyAt(context.Background(), current.ID, "stale question", "stale-question-1", nil, &normalizedAt); err == nil {
+				if err := clarifyFlow.ClarifyAt(clarifyPortFor(ft.s), context.Background(), current.ID, "stale question", "stale-question-1", nil, &normalizedAt); err == nil {
 					t.Fatal("the old normalized clarification reached the replacement")
 				}
 				ft.s.fleet.mu.Lock()
-				attempt := p.prepared.attempt
+				attempt := p.prepared.Attempt
 				ft.s.fleet.mu.Unlock()
 				if attempt != nil {
 					t.Fatal("the stale clarification claimed an attempt on the replacement")
@@ -479,17 +480,6 @@ func TestApprovalMirrorToolAllowlistIsConfigurable(t *testing.T) {
 	}
 }
 
-func TestApprovalMirrorIDNamespaceIsReservedForNodes(t *testing.T) {
-	ix := mirrorTestCard("ix_reserved")
-	ix.ID = approvalMirrorID(proto.Interaction{ID: "ix_some_other_approval"})
-	if !reservedCard(ix) {
-		t.Fatal("a node-controlled card entered the display-copy ID namespace")
-	}
-	if reservedCard(mirrorTestCard("ix_authoritative")) {
-		t.Fatal("an ordinary authoritative ID was rejected")
-	}
-}
-
 func TestNodeInteractionCannotDeclareMirrorIdentity(t *testing.T) {
 	ft := newMirrorFleetTest(t)
 	ix := mirrorTestCard("ix_runtime_forgery")
@@ -562,7 +552,7 @@ func TestCodexApprovalMirrorRecordsAuthoritativeIntent(t *testing.T) {
 		switch p.Interaction.ID {
 		case ix.ID:
 			original = p.Interaction
-		case approvalMirrorID(ix):
+		case proto.ApprovalMirrorID(ix.ID, ix.CreatedAt):
 			mirror = p.Interaction
 		}
 	}
@@ -790,8 +780,8 @@ func TestJustMeCodexApprovalHasNoMainOrDirectChatCopy(t *testing.T) {
 	needsRecordingModule(t) // a path of the recording module's
 	needsLarkLayer(t)
 	ft := newMirrorFleetTest(t)
-	ft.s.justMeSent("mac", "side")
-	ft.s.justMeStarted("mac", "side", true, false)
+	ft.s.meetingHooks().JustMeSent("mac", "side")
+	ft.s.meetingHooks().JustMeStarted("mac", "side", true, false)
 	ft.f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
 		return FeishuStatus{Ready: true, Enabled: true, Owner: "ou_a", PairedAt: time.Unix(100, 0),
 			Features: FeishuFeatures{Main: true, Cards: true, AllCards: false}}, nil

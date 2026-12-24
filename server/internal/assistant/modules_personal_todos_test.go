@@ -3,8 +3,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -31,7 +29,6 @@ func personalTodoEnv(t *testing.T, st Store) *todoEnv {
 	}))
 	return &todoEnv{t: t, s: s, f: f}
 }
-
 func setPersonalModule(t *testing.T, st Store, experiment bool, sw ModuleSwitch) {
 	t.Helper()
 	if err := st.PutSetting(t.Context(), settingsKey, map[string]bool{"tasks_kernel": experiment}); err != nil {
@@ -41,11 +38,16 @@ func setPersonalModule(t *testing.T, st Store, experiment bool, sw ModuleSwitch)
 		t.Fatal(err)
 	}
 }
-
 func personalModuleCompiled() bool {
 	return slices.ContainsFunc(kernel.Builtin(), func(m modapi.Module) bool { return m.Info().ID == personalModuleID })
 }
 
+func skipPersonalModule(t *testing.T) {
+	t.Helper()
+	if !personalModuleCompiled() {
+		t.Skip("personal-todos is excluded from this build")
+	}
+}
 func TestPersonalTodosModuleSwitch(t *testing.T) {
 	st := &memStore{}
 	assert := func(e *todoEnv, enabled bool) {
@@ -54,29 +56,30 @@ func TestPersonalTodosModuleSwitch(t *testing.T) {
 			t.Fatalf("published module flag = %v, want %v", got, enabled)
 		}
 		patterns := e.s.Routes()
-		checked := 0
+		extensionStatus := map[string]int{
+			"GET " + personalItems:                     http.StatusOK,
+			"POST " + personalItems:                    http.StatusBadRequest, // "{}" has no title
+			"PATCH " + personalItems + "/todo_example": http.StatusNotFound,
+		}
 		for _, pattern := range assistantwire.Routes {
 			method, path, _ := strings.Cut(pattern, " ")
 			if !strings.HasPrefix(path, modapi.PersonalTodosPath+"/") {
 				continue
 			}
-			checked++
 			if slices.Contains(patterns, pattern) != enabled {
 				t.Errorf("%s registration: want enabled = %v", pattern, enabled)
 			}
-			want := http.StatusNotFound
-			if enabled {
-				want = http.StatusForbidden
-			}
+			want := map[bool]int{false: http.StatusNotFound, true: http.StatusForbidden}[enabled]
 			path = strings.ReplaceAll(path, "{id}", "todo_example")
 			for _, role := range []string{"answer", roleExtension} {
-				if w := e.doAs(role, method, path, "{}"); w.Code != want {
-					t.Errorf("%s as %s with enabled %v: %d %s, want %d", pattern, role, enabled, w.Code, w.Body, want)
+				expect := want
+				if status := extensionStatus[method+" "+path]; role == roleExtension && enabled && status != 0 {
+					expect = status
+				}
+				if w := e.doAs(role, method, path, "{}"); w.Code != expect {
+					t.Errorf("%s as %s with enabled %v: %d %s, want %d", pattern, role, enabled, w.Code, w.Body, expect)
 				}
 			}
-		}
-		if checked != 13 {
-			t.Fatalf("checked %d personal routes, want 13", checked)
 		}
 	}
 	live := personalTodoEnv(t, st)
@@ -88,7 +91,6 @@ func TestPersonalTodosModuleSwitch(t *testing.T) {
 		}
 	}
 }
-
 func personalRequest[T any](t *testing.T, e *todoEnv, method, path, body string, status int) T {
 	t.Helper()
 	w := e.do(method, path, body)
@@ -107,15 +109,12 @@ func personalRequest[T any](t *testing.T, e *todoEnv, method, path, body string,
 type personalItemResponse struct {
 	Item modapi.PersonalTodo `json:"item"`
 }
-
 type personalListResponse struct {
 	Items []modapi.PersonalTodo `json:"items"`
 }
 
 func TestPersonalTodosSharePostgresWithLegacyClients(t *testing.T) {
-	if !personalModuleCompiled() {
-		t.Skip("personal-todos is excluded from this build")
-	}
+	skipPersonalModule(t)
 	d := todoTestDB(t)
 	st := repositorystore.New(d)
 	off := personalTodoEnv(t, st)
@@ -129,7 +128,6 @@ func TestPersonalTodosSharePostgresWithLegacyClients(t *testing.T) {
 		t.Fatal("legacy import did not create its item")
 	}
 	milkURL := personalItems + "/" + milk.ID
-
 	setPersonalModule(t, st, true, ModuleSwitch{Enabled: []string{personalModuleID}})
 	on := personalTodoEnv(t, st)
 	fromModule := personalRequest[personalItemResponse](t, on, "POST", personalItems, `{"title":"  Call the dentist  ","due_date":"2026-12-02"}`, 201).Item
@@ -163,7 +161,6 @@ func TestPersonalTodosSharePostgresWithLegacyClients(t *testing.T) {
 	if got := personalRequest[personalItemResponse](t, on, "PATCH", moduleURL, `{"done":true,"due_date":null}`, 200).Item; got.DoneAt.IsZero() || got.DueDate != "" {
 		t.Fatalf("completing should clear an explicit null due date: %+v", got)
 	}
-
 	personalRequest[personalItemResponse](t, on, "PATCH", milkURL, `{"title":"Buy oat milk","notes":"Local note"}`, 200)
 	second := strings.Replace(first, "2026-12-01", "2026-12-03", 1)
 	if got := personalRequest[modapi.ReminderImportResult](t, on, "POST", personalImport, second, 200); got != (modapi.ReminderImportResult{Updated: 1}) {
@@ -175,7 +172,6 @@ func TestPersonalTodosSharePostgresWithLegacyClients(t *testing.T) {
 	if got := importBatch(t, on, second); got != (ImportResult{Unchanged: 1}) {
 		t.Fatalf("legacy API did not see the module's fingerprint: %+v", got)
 	}
-
 	third := `{"items":[{"external_id":"flowers","title":"Order flowers"}]}`
 	if got := personalRequest[modapi.ReminderImportResult](t, on, "POST", personalImport, third, 200); got != (modapi.ReminderImportResult{Created: 1}) {
 		t.Fatalf("new module import = %+v", got)
@@ -188,7 +184,6 @@ func TestPersonalTodosSharePostgresWithLegacyClients(t *testing.T) {
 	if got := personalRequest[modapi.ReminderImportResult](t, on, "POST", personalImport, third, 200); got != (modapi.ReminderImportResult{Skipped: 1}) {
 		t.Fatalf("module import did not honor legacy deletion: %+v", got)
 	}
-
 	personalRequest[struct{}](t, on, "DELETE", milkURL, "", 204)
 	setPersonalModule(t, st, true, ModuleSwitch{})
 	restarted := personalTodoEnv(t, st)
@@ -202,16 +197,12 @@ func TestPersonalTodosSharePostgresWithLegacyClients(t *testing.T) {
 		t.Fatal("disabling the module lost the item or its completion")
 	}
 }
-
 func TestPersonalTodoDetailsOnLegacyAndNewItems(t *testing.T) {
-	if !personalModuleCompiled() {
-		t.Skip("personal-todos is excluded from this build")
-	}
+	skipPersonalModule(t)
 	d := todoTestDB(t)
 	st := repositorystore.New(d)
 	setPersonalModule(t, st, true, ModuleSwitch{Enabled: []string{personalModuleID}})
 	e := personalTodoEnv(t, st)
-
 	old := e.create("An existing note")
 	oldURL := personalItems + "/" + old.ID
 	details := `"section":"  Errands  ","checklist":[{"id":"pickup","title":"Pick up parcel","done":true}]`
@@ -242,25 +233,10 @@ func TestPersonalTodoDetailsOnLegacyAndNewItems(t *testing.T) {
 		t.Fatalf("clear: %d %s", w.Code, w.Body)
 	}
 }
-
-func TestPersonalTodoDetailsValidation(t *testing.T) {
-	section := strings.Repeat("界", 64)
-	checklist := make([]modapi.PersonalTodoStep, 51)
-	for i := range checklist {
-		checklist[i] = modapi.PersonalTodoStep{ID: modapi.PersonalTodoStepID(fmt.Sprint(i)), Title: "A step"}
-	}
-	if edit, err := personalTodoDetailsEdit(modapi.PersonalTodoPlan{Section: new(" " + section + " "), Checklist: checklist[:50]}); err != nil ||
-		edit.Section == nil || *edit.Section != section || len(edit.Checklist) == 0 {
-		t.Fatalf("valid rune and checklist limits: %+v, %v", edit, err)
-	}
-	for _, plan := range []modapi.PersonalTodoPlan{
-		{Section: new(section + "界")},
-		{Checklist: checklist},
-		{Checklist: []modapi.PersonalTodoStep{{ID: "  ", Title: "A step"}}},
-		{Checklist: []modapi.PersonalTodoStep{{ID: "step", Title: "A step"}, {ID: " step ", Title: "Another step"}}},
-	} {
-		if _, err := personalTodoDetailsEdit(plan); !errors.Is(err, modapi.ErrPersonalTodoInvalid) {
-			t.Errorf("invalid details %+v: %v", plan, err)
+func TestPersonalTodoVisibilitiesExplicitSwitch(t *testing.T) {
+	for v, want := range map[todoVerdict]modapi.PersonalTodoVisibility{todoShown: modapi.PersonalTodoShown, todoHidden: modapi.PersonalTodoHidden, todoUntold: modapi.PersonalTodoUntold, 99: modapi.PersonalTodoUntold} {
+		if got := personalTodoVisibilities(map[string]todoVerdict{"x": v})["x"]; got != want {
+			t.Fatalf("verdict %d -> %d, want %d", v, got, want)
 		}
 	}
 }
@@ -274,15 +250,12 @@ func (s *personalTodoLinkReadStore) PersonalTodoTaskIDs(ctx context.Context, ids
 	s.batches = append(s.batches, slices.Clone(ids))
 	return s.Store.PersonalTodoTaskIDs(ctx, ids)
 }
-
 func TestPersonalTodosBatchLinkedTaskSummaries(t *testing.T) {
 	st := &personalTodoLinkReadStore{Store: personalTodoHandoffStore(t)}
 	now := time.Now().UTC()
 	ctx := t.Context()
 	for _, row := range []db.TodoRow{
-		{ID: "todo_open", Title: "An open task", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now},
-		{ID: "todo_done", Title: "A completed task", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now},
-		{ID: "todo_unrelated", Title: "Unrelated task", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now},
+		{ID: "todo_open", Title: "An open task", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now}, {ID: "todo_done", Title: "A completed task", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now}, {ID: "todo_unrelated", Title: "Unrelated task", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now},
 	} {
 		if err := st.Store.CreateTodo(ctx, row); err != nil {
 			t.Fatal(err)
@@ -294,10 +267,8 @@ func TestPersonalTodosBatchLinkedTaskSummaries(t *testing.T) {
 	e := personalTodoEnv(t, overrideRepos(st.Store, st))
 	first, second := e.create("First note"), e.create("Second note")
 	for _, link := range []db.TaskLinkRow{
-		{ID: "first-open", TaskID: "todo_open", Kind: db.PersonalTodoLinkKind, ExternalRef: first.ID},
-		{ID: "first-done", TaskID: "todo_done", Kind: db.PersonalTodoLinkKind, ExternalRef: first.ID},
-		{ID: "second-done", TaskID: "todo_done", Kind: db.PersonalTodoLinkKind, ExternalRef: second.ID},
-		{ID: "other", TaskID: "todo_unrelated", Kind: "artifact", ExternalRef: first.ID},
+		{ID: "first-open", TaskID: "todo_open", Kind: db.PersonalTodoLinkKind, ExternalRef: first.ID}, {ID: "first-done", TaskID: "todo_done", Kind: db.PersonalTodoLinkKind, ExternalRef: first.ID},
+		{ID: "second-done", TaskID: "todo_done", Kind: db.PersonalTodoLinkKind, ExternalRef: second.ID}, {ID: "other", TaskID: "todo_unrelated", Kind: "artifact", ExternalRef: first.ID},
 	} {
 		link.Role, link.CreatedAt, link.UpdatedAt = db.TaskLinkReference(), now, now
 		if _, err := st.Store.TaskLinks().CreateLink(ctx, link); err != nil {
@@ -325,17 +296,50 @@ func TestPersonalTodosBatchLinkedTaskSummaries(t *testing.T) {
 	}
 }
 
-func TestPersonalTodosKeepMixedHistoryOnTheSameID(t *testing.T) {
-	if !personalModuleCompiled() {
-		t.Skip("personal-todos is excluded from this build")
+// personalTodoScopeLinks adds the link read to memStore without hiding its conversation-feed reader.
+type personalTodoScopeLinks struct {
+	*memStore
+	links map[string][]string
+}
+
+func (s *personalTodoScopeLinks) PersonalTodoTaskIDs(context.Context, []string) (map[string][]string, error) {
+	return s.links, nil
+}
+
+func TestPersonalTodoExtensionEditFiltersHiddenLinkedTasks(t *testing.T) {
+	skipPersonalModule(t)
+	base := &memStore{}
+	e := personalTodoEnv(t, base)
+	switchTestModule(t, e.s, personalModuleID, true)
+	parent := e.create("Visible parent")
+	hidden := e.create("Hidden linked task")
+	if err := e.s.linkTodoAgent(t.Context(), hidden.ID, "mac", "hidden-run", "Hidden run", "/srv/.persona/tracks/private-space", "claude"); err != nil {
+		t.Fatal(err)
 	}
+	e.s.setStore(func() Store {
+		return &personalTodoScopeLinks{memStore: base, links: map[string][]string{parent.ID: {hidden.ID}}}
+	})
+	owner := personalRequest[personalItemResponse](t, e, "GET", personalItems+"/"+parent.ID, "", http.StatusOK).Item
+	if len(owner.LinkedTasks) != 1 || string(owner.LinkedTasks[0].ID) != hidden.ID {
+		t.Fatalf("owner detail linked tasks = %+v, want %s", owner.LinkedTasks, hidden.ID)
+	}
+	w := e.doAs(roleExtension, "PATCH", personalItems+"/"+parent.ID, `{"title":"Updated by extension"}`)
+	var updated personalItemResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &updated); err != nil || w.Code != http.StatusOK {
+		t.Fatalf("extension PATCH: %d %s (%v)", w.Code, w.Body, err)
+	}
+	if updated.Item.Title != "Updated by extension" || len(updated.Item.LinkedTasks) != 0 {
+		t.Fatalf("extension PATCH leaked linked tasks: %+v", updated.Item)
+	}
+}
+func TestPersonalTodosKeepMixedHistoryOnTheSameID(t *testing.T) {
+	skipPersonalModule(t)
 	d := todoTestDB(t)
 	st := repositorystore.New(d)
 	now := time.Now().UTC()
 	due := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
 	for _, row := range []db.TodoRow{
-		{ID: "todo_task", Title: "Task only", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now},
-		{ID: "todo_mixed", Title: "Shared task", PlanID: "older-plan", ItemType: db.ItemTypePersonal, DueDate: &due, CreatedAt: now, UpdatedAt: now},
+		{ID: "todo_task", Title: "Task only", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now}, {ID: "todo_mixed", Title: "Shared task", PlanID: "older-plan", ItemType: db.ItemTypePersonal, DueDate: &due, CreatedAt: now, UpdatedAt: now},
 	} {
 		if err := d.CreateTodo(t.Context(), row); err != nil {
 			t.Fatal(err)
@@ -348,18 +352,10 @@ func TestPersonalTodosKeepMixedHistoryOnTheSameID(t *testing.T) {
 		method, path, body string
 		status             int
 	}{
-		{"GET", personalItems + "/todo_task", "", 404},
-		{"POST", personalItems + "/todo_task/delegate", "", 404},
-		{"POST", personalItems + "/todo_missing/delegate", "", 404},
-		{"GET", personalItems + "/todo_task/handoff", "", 404},
-		{"POST", personalItems + "/todo_task/handoff", `{"text":"Investigate"}`, 404},
-		{"GET", path + "/handoff", "", 409},
-		{"POST", path + "/handoff", `{"text":"Investigate"}`, 409},
-		{"PATCH", path, `{"title":"Replace shared title"}`, 409},
-		{"PATCH", path, `{"done":true}`, 409},
-		{"PATCH", path, `{"section":"Shared work"}`, 409},
-		{"PATCH", path, `{"checklist":[]}`, 409},
-		{"DELETE", path, "", 409},
+		{"GET", personalItems + "/todo_task", "", 404}, {"POST", personalItems + "/todo_task/delegate", "", 404}, {"POST", personalItems + "/todo_missing/delegate", "", 404},
+		{"GET", personalItems + "/todo_task/handoff", "", 404}, {"POST", personalItems + "/todo_task/handoff", `{"text":"Investigate"}`, 404},
+		{"GET", path + "/handoff", "", 409}, {"POST", path + "/handoff", `{"text":"Investigate"}`, 409}, {"DELETE", path, "", 409},
+		{"PATCH", path, `{"title":"Replace shared title"}`, 409}, {"PATCH", path, `{"done":true}`, 409}, {"PATCH", path, `{"section":"Shared work"}`, 409}, {"PATCH", path, `{"checklist":[]}`, 409},
 	} {
 		if w := e.do(req.method, req.path, req.body); w.Code != req.status {
 			t.Errorf("%s %s: %d %s, want %d", req.method, req.path, w.Code, w.Body, req.status)
@@ -393,7 +389,6 @@ func TestPersonalTodosKeepMixedHistoryOnTheSameID(t *testing.T) {
 	if got := personalRequest[personalListResponse](t, e, "GET", personalItems, "", 200).Items; got == nil || len(got) != 0 {
 		t.Fatalf("the pure checklist should be an empty array: %+v", got)
 	}
-
 	captured := personalRequest[personalItemResponse](t, e, "POST", personalItems, `{"title":"Captured for myself"}`, 201).Item
 	e.must("PATCH", "/api/v1/todos/"+string(captured.ID), `{"item_type":"task"}`)
 	got := personalRequest[personalItemResponse](t, e, "GET", personalItems+"/"+string(captured.ID), "", 200).Item
@@ -401,11 +396,8 @@ func TestPersonalTodosKeepMixedHistoryOnTheSameID(t *testing.T) {
 		t.Fatalf("legacy promotion lost the personal association: %+v", got)
 	}
 }
-
 func TestPersonalTodosReminderLoopAcrossLiveSwitches(t *testing.T) {
-	if !personalModuleCompiled() {
-		t.Skip("personal-todos is excluded from this build")
-	}
+	skipPersonalModule(t)
 	st := repositorystore.New(todoTestDB(t))
 	setPersonalModule(t, st, true, ModuleSwitch{Enabled: modapi.TasksExperimentModules()})
 	e := personalTodoEnv(t, st)

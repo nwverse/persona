@@ -14,6 +14,7 @@ import { isInterruptNotice, type ChatLine, type OpenRecap, type UserMessage } fr
 import { quotaLimitLabel } from "../../lib/usage-limit";
 import { sourceLabel } from "../../lib/message-source";
 import type { Item } from "../../lib/types";
+import type { LatestPlan } from "./latest-plan";
 import { useCollaborationRole } from "../../lib/use-collaboration-role";
 import { Button, cx, Dialog } from "../../ui/atoms";
 import { ErrorDetailsText, ErrorNotice } from "../../ui/ErrorNotice";
@@ -58,8 +59,9 @@ export interface LineProps {
   /** Inside an opened supervision trace, show complete injected inputs. */
   trace?: boolean;
   renderTraceInput?: RenderTraceInput;
-  /** A finished exchange before the last two may skip drawing off screen (SegmentView `offscreen`). */
-  offscreen?: (section: HTMLElement) => () => void;
+  /** Rendered inside the transcript's virtual row wrapper (which already carries data-line and the box): do not add
+   *  the box-less `[data-line]` wrapper again. */
+  bare?: boolean;
   /** The latest finished reply, when this line contains it. */
   latestReplyId?: string;
   /** The chat's last exchange while the chat is still at work (SegmentView `busy`). */
@@ -70,23 +72,26 @@ export interface LineProps {
   dockTurnClock?: boolean;
   /** Semantic stage label for a live foreground turn summary. */
   liveLabel?: string;
+  /** Only the chat's last exchange: the chat's newest plan, the pill's (SegmentView `plan`). */
+  plan?: LatestPlan;
 }
 
 export const ChatLineView = memo(function ChatLineView(props: LineProps) {
   // a box-less wrapper: the line's own element stays the chat's flex item; search finds the line by it (ChatSearch)
-  return (
-    <div className="contents" data-line={props.line.id}>
-      <LatestReplyId.Provider value={props.latestReplyId}>
-        <LineBody {...props} />
-      </LatestReplyId.Provider>
-    </div>
+  const body = (
+    <LatestReplyId.Provider value={props.latestReplyId}>
+      <LineBody {...props} />
+    </LatestReplyId.Provider>
   );
+  return props.bare ? body : <div className="contents" data-line={props.line.id}>{body}</div>;
 });
 
-function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, fix, turnErrorCode, limit, exhausted, trace, renderTraceInput, offscreen, busy, retryEmpty, dockTurnClock, liveLabel }: LineProps) {
+function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, fix, turnErrorCode, limit, exhausted, trace, renderTraceInput, busy, retryEmpty, dockTurnClock, liveLabel, plan }: LineProps) {
   switch (line.kind) {
     case "supervision":
       return <SupervisionLine line={line} mid={mid} sid={sid} launcher={launcher} streaming={streaming} expandFold={expandFold} assistant={assistant} trace={trace} dockTurnClock={dockTurnClock} liveLabel={liveLabel} />;
+    case "background_fold":
+      return null;
     case "segment":
       return (
         <SegmentView
@@ -101,13 +106,13 @@ function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, 
           streaming={streaming}
           batchedWords={!assistant}
           expandFold={expandFold}
-          offscreen={offscreen}
           busy={busy}
           beforeWords={line.seg.emptyResponse && !busy && !streaming?.trim() && line.seg.user && (
             <Suspense fallback={null}><EmptyResponse user={line.seg.user} onRetry={retryEmpty} /></Suspense>
           )}
           dockTurnClock={dockTurnClock}
           liveLabel={line.live ? liveLabel : undefined}
+          plan={plan}
         />
       );
     case "notice":
@@ -361,7 +366,8 @@ export function ErrorBanner({ line, assistant, launcher, limit, fix, turnErrorCo
   /** An exhausted recovery chain (#7824): Retry stays offered even for a parsed non-transient error such as a
    *  safeguards refusal, as long as the caller says the session is idle and can send. */
   exhausted?: RecoveryExhaustedView | null;
-  /** Sends "continue"; offered only for an error that may pass by itself and needs no fix. */
+  /** Sends "continue", or the failed message again for a fix that says so (TurnFix.resend); offered only for an error
+   *  that may pass by itself and needs no fix. */
   onRetry?: () => void;
   onEditLastMessage?: () => void;
   /** Compacts the conversation and resends the failed turn (#13045); offered only when the session supports compaction. */
@@ -378,7 +384,8 @@ export function ErrorBanner({ line, assistant, launcher, limit, fix, turnErrorCo
   // the text-derived fix points at Persona's model settings: only for Persona's own conversations
   const f = !compactKind && assistant ? (fix ?? turnErrorFix(line.info.code, launcher)) : null;
   // A fix-type error (sign-in, model route) keeps its own fix card: an exhausted marker never overrides it (#7824).
-  const shownExhausted = f || compactKind ? null : exhausted;
+  // A safeguards refusal is no such error: why the other models failed too stays on its card.
+  const shownExhausted = f && !f.resend || compactKind ? null : exhausted;
   return (
     <APIErrorCard
       info={line.info}
@@ -473,8 +480,8 @@ function APIErrorCard({ info, count, at, onRetry, onEditLastMessage, onCompactAn
             </Button>
           )}
           {onRetry && (
-            <Button icon="retry" size="sm" className="touch-hit" title={t("chat-lines.retry_title")} onClick={onRetry}>
-              {t("chat-lines.retry")}
+            <Button icon="retry" size="sm" className="touch-hit" title={fix?.resend ? undefined : t("chat-lines.retry_title")} onClick={onRetry}>
+              {t(fix?.resend ? "chat-lines.resend" : "chat-lines.retry")}
             </Button>
           )}
           {onEditLastMessage && (

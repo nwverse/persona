@@ -34,8 +34,8 @@ func TestMain(main *testing.M) {
 }
 
 func TestCandidatePreflightLegacyWebDevManifest(t *testing.T) {
-	manifest, err := update.ParseManifest([]byte(`{"version":"web-dev-legacy","build":10,
-		"files":{"linux-amd64":{}},"hub_preflight":{"format":1}}`))
+	manifest, err := update.ParseManifest([]byte(fmt.Sprintf(`{"version":"web-dev-legacy","build":10,
+		"files":{"linux-amd64":{}},"min_client_protocol":%d,"hub_preflight":{"format":1}}`, proto.MinClientProtocol)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,10 +94,13 @@ func TestCandidatePreflightChecksProjectedMilestones(t *testing.T) {
 		{"legacy generation-only caller", "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			const source = `{"format":1,"hub_from_generation":1}`
-			request := fmt.Sprintf(`{"format":1,"policy":%s,"snapshot":{"build":10,"protocol":%d%s}}`, source, proto.Protocol, generations+tc.facts)
+			// The embedded declaration passed for compilation stays raw; the
+			// request policy mirrors what a release manifest injects.
+			const rawSource = `{"format":1,"hub_from_generation":1}`
+			policy := fmt.Sprintf(`{"format":1,"hub_from_generation":1,"client":{"min_client_protocol":%d}}`, proto.MinClientProtocol)
+			request := fmt.Sprintf(`{"format":1,"policy":%s,"snapshot":{"build":10,"protocol":%d%s}}`, policy, proto.Protocol, generations+tc.facts)
 			var out bytes.Buffer
-			err := upgrade.ServeHubPreflightWithRegistry(t.Context(), strings.NewReader(request), &out, 10, []byte(source), upgrade.HubMigrationRegistry(), compatibility)
+			err := upgrade.ServeHubPreflightWithRegistry(t.Context(), strings.NewReader(request), &out, 10, []byte(rawSource), upgrade.HubMigrationRegistry(), compatibility)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -342,6 +345,51 @@ func TestCheckClientCompatibility(t *testing.T) {
 		if got := policy.CheckClient(1, test.build, test.protocol, test.minHub, !test.web); got != test.want {
 			t.Errorf("%s: got %v, want %v", test.name, got, test.want)
 		}
+	}
+}
+
+// TestMinAppBuildSingleIntegerGuard prevents the latent P0 lockout behind the
+// single MinAppBuild integer. The native platforms number builds on
+// incompatible scales: iOS uses a 12-digit UTC timestamp, HarmonyOS a 7-digit
+// value and Android a 6-digit version code. A positive single floor would
+// reject every platform whose numbers sit on a smaller scale, and the CLI and
+// Web report no comparable native build. Keep the floor at zero until
+// per-platform build floors replace the single integer; update this guard in
+// that change.
+func TestMinAppBuildSingleIntegerGuard(t *testing.T) {
+	if proto.MinAppBuild != 0 {
+		t.Fatalf("proto.MinAppBuild = %d; the single cross-platform build floor must stay 0 until per-platform build floors exist", proto.MinAppBuild)
+	}
+}
+
+func TestApplyAppBuildFloorPlatforms(t *testing.T) {
+	for _, tc := range []struct {
+		platform string
+		want     bool
+	}{
+		{"ios", true}, {"macos", true}, {"watchos", true}, {"visionos", true},
+		{"android", true}, {"harmony", true}, {"ios-app", true}, {"", true},
+		{"web", false}, {"Web", false}, {" web ", false},
+		{"cli", false}, {"CLI", false}, {" cli ", false},
+	} {
+		if got := upgrade.ApplyAppBuildFloor(tc.platform); got != tc.want {
+			t.Errorf("ApplyAppBuildFloor(%q) = %t, want %t", tc.platform, got, tc.want)
+		}
+	}
+}
+
+// TestCheckClientBuildFloorExemptsWebAndCLI verifies the server-side half of
+// the CLI unblock: with a positive build floor, a CLI/Web client that declares
+// the required protocols is still compatible while native clients are gated.
+func TestCheckClientBuildFloorExemptsWebAndCLI(t *testing.T) {
+	policy := upgrade.HubPolicy{}.WithClientFloors(10, 2)
+	for _, platform := range []string{"cli", "CLI", "web", "Web"} {
+		if got := policy.CheckClient(proto.Protocol, 0, 2, 1, upgrade.ApplyAppBuildFloor(platform)); got != upgrade.ClientCompatible() {
+			t.Errorf("%s without a native build: got %v, want compatible", platform, got)
+		}
+	}
+	if got := policy.CheckClient(proto.Protocol, 9, 2, 1, upgrade.ApplyAppBuildFloor("ios")); got != upgrade.ClientTooOld() {
+		t.Fatalf("native build below floor: got %v, want app_too_old", got)
 	}
 }
 

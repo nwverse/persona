@@ -156,16 +156,17 @@ type ExternalReceipt struct {
 // PhoneNotifyDecisionInput is the service-independent part of a phone_notify gate decision.
 // CappedLevel is the post-track-cap level; when non-empty it remains explicit against owner level overrides.
 type PhoneNotifyDecisionInput struct {
-	Effective   PushGradingEffective
-	Base        PushGradingEffective
-	Attention   Attention
-	GateClass   PushGateClass
-	CappedLevel string
-	HeldReason  string
-	Track       string
-	MachineID   wireids.MachineID
-	SessionID   wireids.SessionID
-	IsMain      bool
+	Effective    PushGradingEffective
+	Base         PushGradingEffective
+	Attention    Attention
+	GateClass    PushGateClass
+	CappedLevel  string
+	HeldReason   string
+	UnverifiedP0 bool
+	Track        string
+	MachineID    wireids.MachineID
+	SessionID    wireids.SessionID
+	IsMain       bool
 }
 
 // PhoneNotifyDecision is the pure phone_notify outcome. Hush is authoritative and meaningful only when Allow is true.
@@ -185,6 +186,15 @@ func DecidePhoneNotify(in PhoneNotifyDecisionInput) PhoneNotifyDecision {
 	baseLevel := ApplyPushGradingNotifyUserLevel(in.Base, in.Attention.Active(), in.IsMain, in.CappedLevel, derivedLevel, in.GateClass)
 	effectiveLevel := ApplyPushGradingNotifyUserLevel(in.Effective, in.Attention.Active(), in.IsMain, in.CappedLevel, derivedLevel, in.GateClass)
 	out := PhoneNotifyDecision{Level: effectiveLevel}
+	if in.UnverifiedP0 {
+		// A P0 the server could not verify as owner-subscribed, owner-requested or urgent never rings, even
+		// when the owner's grading actions would push its downgraded P1 level or grading is off.
+		out.HeldReason = in.HeldReason
+		if out.HeldReason == "" {
+			out.HeldReason = PushHeldDecisionGate
+		}
+		return out
+	}
 
 	hush := false
 	if in.Attention.Active() {
@@ -410,7 +420,17 @@ type NotificationRecord struct {
 
 // NotificationsResponse answers GET /api/v1/assistant/notifications, newest first.
 type NotificationsResponse struct {
-	Notifications []NotificationRecord `json:"notifications"`
+	Notifications         []NotificationRecord `json:"notifications"`
+	BackgroundSeen        *BackgroundSeen      `json:"background_seen,omitempty"`
+	UnhandledCount        int                  `json:"unhandled_count,omitempty"`
+	UnhandledRoutineCount *int                 `json:"unhandled_routine_count,omitempty"`
+	ScheduleIncomplete    bool                 `json:"schedule_incomplete,omitempty"`
+	// HandledRunIDs names failed runs already authoritatively handled when a prioritized
+	// routine page is truncated so clients never synthesize stale fallback cards for them.
+	HandledRunIDs []ScheduleRunID `json:"handled_run_ids,omitempty"`
+	// HandledRunIDsComplete is true on surface=routines when schedule state was read completely,
+	// so clients can distinguish an empty HandledRunIDs list from an older hub that omits it.
+	HandledRunIDsComplete bool `json:"handled_run_ids_complete,omitempty"`
 }
 
 // NotificationAckRequest is the optional body of POST /api/v1/assistant/notifications/{id}/ack.

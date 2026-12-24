@@ -3,9 +3,14 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"net/http"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/infoaccess"
+	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
+	"github.com/nwverse/persona/server/internal/assistant/spaceanchor"
+	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -17,6 +22,10 @@ const (
 	spaceOwnerMax      = 40
 	spaceLookupTimeout = 2 * time.Second
 )
+
+// spacesWriter is the space-metadata write boundary in infoaccess: the user, or an extension token whose route the
+// hub already opened with the spaces scope.
+func spacesWriter(w http.ResponseWriter, r *http.Request) bool { return infoaccess.SpacesWriter(w, r) }
 
 // contextSpace prefers the recorded space, then the session and its directory. For older nodes
 // without a directory, ambiguous in-flight starts suppress the main snapshot. Unknown sessions
@@ -56,14 +65,27 @@ func (s *Service) contextSpace(ctx context.Context, p ContextParams, background 
 	return "", false, false
 }
 
+func (s *Service) spaceProfile(ctx context.Context, slug string) spaceprofileadapt.Record {
+	e, _ := s.trackEntryOf(ctx, slug)
+	e.Slug = slug
+	var seat string
+	if slug != "" {
+		if lead, ok := s.supervisors(ctx).SpaceSupervisorOf(ctx, slug); ok {
+			seat = lead.ID
+		}
+	}
+	return spaceprofileadapt.FromConfig(slug, e.DirName, e.Config, seat)
+}
+
 // Unknown tracks still get an isolated context named by slug.
 func (s *Service) spaceContext(ctx context.Context, slug, sessionID string) string {
+	profile := s.spaceProfile(ctx, slug)
+	if profile.ContextMode == "none" {
+		return ""
+	}
 	title := slug
 	health := false
 	if e, ok := s.trackEntryOf(ctx, slug); ok {
-		if e.Config.Context == "none" {
-			return ""
-		}
 		title, health = cmp.Or(e.Title, slug), e.Title == "" && slug == SpaceHealth
 	}
 	hello := s.hello(ctx)
@@ -76,5 +98,56 @@ func (s *Service) spaceContext(ctx context.Context, slug, sessionID string) stri
 		titles, _ := s.conversationTitles()
 		c.SpaceSupervisorTitle = textfmt.Cut(cmp.Or(oneLine(titles[c.SpaceSupervisorID].title), oneLine(name)), spaceOwnerMax)
 	}
-	return textfmt.Cut(prompts.RenderSpaceContext(c), spaceContextMax)
+	s.live.mu.Lock()
+	snap, at := s.live.snap, s.live.at
+	s.live.mu.Unlock()
+	if time.Since(at) > snapshotStale {
+		snap = nil
+	}
+	return livesnapshot.Space(c, slug, sessionID, profile.ContextMode, profile.Projects, snap, spaceContextMax)
+}
+
+// anchorContext injects the current registry snapshot. Archived tracks stay in it because their deny-main-read
+// bindings still constrain a shared project.
+func (s *Service) anchorContext(ctx context.Context, slug string) string {
+	spaces := make([]spaceanchor.Space, 0)
+	for _, e := range s.tracks(ctx) {
+		spaces = append(spaces, spaceprofileadapt.AnchorSpace(e.Slug, cmp.Or(e.Title, e.Slug), e.DirName,
+			e.Config, e.Archived, e.Builtin, e.policy().DenyMainRead))
+	}
+	var engines spaceanchor.EngineSource
+	if s.knowledge != nil {
+		engines = s.knowledge
+	}
+	return spaceanchor.Context(ctx, spaceanchor.ContextRequest{Slug: slug, ContextSpace: slug,
+		Spaces: spaces, Store: s.store(), Engines: engines, TodoSpace: s.anchorTodoSpace, Logf: s.logf})
+}
+
+// anchorTodoSpace resolves the todo's conversation identities through the same conversation-space registry the
+// rest of the assistant uses. Code-workspace Todo.Spaces are deliberately not discussion-space evidence. Missing
+// identities, unknown conversations and any disagreement between ConversationID, Origin and Supervisor fail closed.
+func (s *Service) anchorTodoSpace(ctx context.Context, id string) (string, bool) {
+	t, ok, err := s.todo(ctx, id)
+	if err != nil || !ok {
+		return "", false
+	}
+	var ids []string
+	for _, conversation := range []string{t.ConversationID, t.Origin} {
+		if conversation != "" {
+			ids = append(ids, conversation)
+		}
+	}
+	if t.Supervision != nil && t.Supervision.Supervisor != "" {
+		ids = append(ids, t.Supervision.Supervisor)
+	}
+	if len(ids) == 0 {
+		return "", true
+	}
+	told := s.conversationSpaces(ctx, ids)
+	rows := make([]spaceanchor.ConversationSpace, 0, len(ids))
+	for _, conversation := range ids {
+		row := told[conversation]
+		rows = append(rows, spaceanchor.NewConversationSpace(row.space, row.known))
+	}
+	return spaceanchor.ResolveTodoSpace(rows)
 }

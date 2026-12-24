@@ -98,7 +98,34 @@ func (s *Service) channelProgressTick(id string) {
 	defer cancel()
 	sink, _ := s.sinkFor(ctx, r.Channel)
 	c := &s.chans
+	c.mu.Lock()
+	pending := r.ReceiptPending
+	c.mu.Unlock()
 	if ts, ok := sink.(channelTyping); ok {
+		if pending {
+			// A status note has its own idempotency key. The eventual answer
+			// still uses the original reply destination and answer key.
+			if !prog.mu.TryLock() {
+				return
+			}
+			defer prog.mu.Unlock()
+			c.mu.Lock()
+			due := !prog.notified && !prog.finished && !r.Recalled && c.clock().Sub(prog.updated) >= channel.TypingEvery
+			replyTo := r.ReplyTo
+			stopTyping := due && channel.ActiveAnswers(c.st.Runs, r.Channel) == 0
+			if due {
+				prog.updated = c.clock()
+			}
+			c.mu.Unlock()
+			if stopTyping {
+				ts.typing(ctx, false)
+			}
+			if due {
+				err := s.channelSend(ctx, r.Channel, id+":pending", i18n.T(s.botLang(ctx), "assistant-channels_runs.checking"), channel.OutNote, replyTo)
+				prog.notified = err == nil
+			}
+			return
+		}
 		c.mu.Lock()
 		now := c.clock()
 		maybe := !prog.finished && now.Sub(prog.updated) >= channel.TypingEvery
@@ -143,7 +170,9 @@ func (s *Service) channelProgressTick(id string) {
 			return // nothing going on to show (a held run waiting on its background work)
 		}
 	}
-	s.locateRun(ctx, r, prog)
+	if !pending {
+		s.locateRun(ctx, r, prog)
+	}
 	c.mu.Lock()
 	now := c.clock()
 	steps, live, dirty := append([]string{}, prog.steps...), prog.live, prog.dirty
@@ -191,6 +220,16 @@ func (s *Service) SessionItems(ctx context.Context, p SessionItems) {
 // turn would show that turn's steps. It reports an ordinary user item that supersedes a held run, before any of that
 // turn's text can become channel progress. Under c.mu.
 func noteRunItems(l i18n.Lang, r *channel.Run, lp *chanLive, items []proto.Item, now time.Time) bool {
+	if r.ReceiptPending {
+		// A notification can wake a read, never supply the answer by itself.
+		for _, it := range items {
+			if it.TurnDuration != nil || it.Kind == "turn_duration" || it.ClientMsgID != "" && slices.Contains(r.MsgIDs, it.ClientMsgID) {
+				lp.checked = time.Time{}
+				break
+			}
+		}
+		return false
+	}
 	if lp.from != 0 {
 		items = slices.DeleteFunc(slices.Clone(items), func(it proto.Item) bool { return it.Seq <= lp.upTo })
 		if r.Held && channel.UnrelatedHeldTurn(items) {
@@ -216,10 +255,11 @@ func noteRunItems(l i18n.Lang, r *channel.Run, lp *chanLive, items []proto.Item,
 		} else {
 			return false
 		}
+		lp.queued = items[0].Queued
 	}
 	for _, it := range items {
 		lp.upTo = it.Seq
-		lp.liveNote(l, it, now)
+		lp.notes.Record(l, it, now)
 		if st := turnread.BotStep(l, it); st != "" {
 			lp.steps = append(lp.steps, st)
 			lp.dirty = true
@@ -276,55 +316,15 @@ func (s *Service) locateRun(ctx context.Context, r *channel.Run, prog *chanLive)
 	if !historyChanged && !shrunk {
 		return
 	}
-	if located := locateItemsByMsgID(ctx, busTranscript{s: s, machine: r.MachineID, session: r.SessionID}, msgIDs); len(located) > 0 {
+	if located := channel.LocateItemsByMsgID(ctx, busTranscript{s: s, machine: r.MachineID, session: r.SessionID}, msgIDs); len(located) > 0 {
 		c.mu.Lock()
 		noteRunItems(l, r, prog, located, c.clock())
 		c.mu.Unlock()
 	}
 }
 
-// locateItemsByMsgID scans from seq 0 for the first item carrying one of msgIDs and returns the slice from that item
-// to the end of the transcript (nil if not found or unreadable).
-func locateItemsByMsgID(ctx context.Context, src busTranscript, msgIDs []string) []proto.Item {
-	if len(msgIDs) == 0 {
-		return nil
-	}
-	const maxPages = 100
-	var kept []proto.Item
-	found := false
-	after := 0
-	for range maxPages {
-		items, more, to, _, err := src.ItemsAfter(ctx, after)
-		if err != nil {
-			return nil
-		}
-		if !found {
-			if i := slices.IndexFunc(items, func(it proto.Item) bool {
-				return it.ClientMsgID != "" && slices.Contains(msgIDs, it.ClientMsgID)
-			}); i >= 0 {
-				kept, found = slices.Clone(items[i:]), true
-			}
-		} else {
-			kept = append(kept, items...)
-		}
-		next := to
-		if len(items) > 0 && items[len(items)-1].Seq > next {
-			next = items[len(items)-1].Seq
-		}
-		if next > after {
-			after = next
-		} else if more {
-			break
-		}
-		if !more {
-			break
-		}
-	}
-	return kept
-}
-
-// SessionDelta is session.delta: the text a followed conversation is writing right now. A held run has no live text
-// until its first transcript items arrive: before that, a delta could already belong to an unrelated user's turn.
+// A delta names a conversation, not a request. Wait for this input before
+// showing any stream, and keep a passive receipt watch off the live stream.
 func (s *Service) SessionDelta(_ context.Context, p SessionDelta) {
 	c := &s.chans
 	c.mu.Lock()
@@ -334,9 +334,102 @@ func (s *Service) SessionDelta(_ context.Context, p SessionDelta) {
 	}
 	for _, r := range c.st.Runs {
 		if r.MachineID == p.MachineID && r.SessionID == p.SessionID {
-			if lp := c.live[r.ID]; lp != nil && (!r.Held || lp.from != 0) && lp.live != p.Text {
+			if lp := c.live[r.ID]; lp != nil && !r.ReceiptPending && lp.from != 0 && !lp.queued && lp.live != p.Text {
 				lp.live, lp.dirty = p.Text, true
 			}
 		}
 	}
+}
+
+// followSession has the hub send on a conversation's items and the text it writes (session.follow), once for every
+// run on it; unfollowSession is the other end.
+func (s *Service) followSession(ctx context.Context, machine, session string) {
+	c := &s.chans
+	c.mu.Lock()
+	first := c.mem.Follow(machine, session)
+	c.mu.Unlock()
+	if first {
+		s.askFollow(ctx, machine, session)
+	}
+}
+
+// followRetryEvery is how long a run's watcher waits before it asks again for a follow that failed.
+var followRetryEvery = 30 * time.Second
+
+// askFollow asks for session.follow; when it fails, a run's watcher asks again later (retryFollow): nothing else does
+// while the node stays connected, and a machine not known yet is not followed again when it connects.
+func (s *Service) askFollow(ctx context.Context, machine, session string) {
+	err := s.call(ctx, machine, DeviceSessionFollow, map[string]any{"session_id": session}, nil)
+	if err != nil {
+		s.logf("channels: follow %s: %v", short(session), err)
+	}
+	c := &s.chans
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.mem.FollowResult(machine, session, err != nil, time.Now().Add(followRetryEvery))
+}
+
+// retryFollow asks again for a follow of the run's conversation that failed, once it is due. The caller is a run's
+// watcher, so the conversation stays followed by it while the call is out.
+func (s *Service) retryFollow(machine, session string) {
+	c := &s.chans
+	c.mu.Lock()
+	due := c.mem.TakeFollowRetry(machine, session, time.Now())
+	c.mu.Unlock()
+	if !due {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s.askFollow(ctx, machine, session)
+}
+
+func (s *Service) unfollowSession(machine, session string) {
+	c := &s.chans
+	c.mu.Lock()
+	last := c.mem.Unfollow(machine, session)
+	c.mu.Unlock()
+	if last {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = s.call(ctx, machine, DeviceSessionUnfollow, map[string]any{"session_id": session}, nil)
+	}
+}
+
+// deviceKnown: the hub has machine id (an error: it could not be asked).
+func (s *Service) deviceKnown(ctx context.Context, id string) (Device, bool, error) {
+	var res struct {
+		Devices []Device `json:"devices"`
+	}
+	if err := s.call(ctx, DeviceAll, DeviceDevicesList, map[string]any{}, &res); err != nil {
+		return Device{}, false, err
+	}
+	for _, d := range res.Devices {
+		if d.ID == id {
+			return d, true, nil
+		}
+	}
+	return Device{}, false, nil
+}
+
+// channelGoneRetry is how soon the answer of a run whose machine was removed is tried again when it did not go out.
+var channelGoneRetry = time.Second
+
+// machineRemoved: the hub says machine id is not one of its machines any more. Only when its list is complete (the
+// manager reported the machines, the pending computers were read) and the id is not one it keeps out of it (waiting
+// to be confirmed, leaving, absorbed by another entry); an older hub, a list it could not give, or any doubt: false,
+// and the run is watched as an offline one is.
+func (s *Service) machineRemoved(ctx context.Context, id string) bool {
+	var res struct {
+		Devices  []Device `json:"devices"`
+		Complete bool     `json:"complete"`
+		Others   []string `json:"others"`
+	}
+	if err := s.call(ctx, DeviceAll, DeviceDevicesList, map[string]any{}, &res); err != nil || !res.Complete {
+		return false
+	}
+	if slices.Contains(res.Others, id) {
+		return false
+	}
+	return !slices.ContainsFunc(res.Devices, func(d Device) bool { return d.ID == id })
 }

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 )
@@ -66,7 +67,7 @@ func (n *Node) adoptSpareProc(cwd, launcher string, options ...modelExecution) *
 	}
 	// A warm spare was started with the ordinary built-in list and shared auto-memory. Inbox must start cold with its
 	// restricted tools and without shared auto-memory (#21454).
-	if executionOption(options).Origin == originInbox || p.agent == traexAgent {
+	if executionOption(options).Origin == originInbox || executionOption(options).Visitor || p.visitor || p.agent == traexAgent {
 		return nil
 	}
 	// A Claude start names the profile it resolved (assistantProfileSelection), Persona's own included; a spare warmed in
@@ -76,12 +77,16 @@ func (n *Node) adoptSpareProc(cwd, launcher string, options ...modelExecution) *
 		return nil
 	}
 	n.spare = nil
-	n.procs[p.id] = p
+	n.processes.Register(p.id, "", p)
+	n.keeper().registerSession(p) // n.mu held: n.mu -> k.mu
 	return p
 }
 
 // assistantWarm makes sure a fresh spare process is waiting for the next new conversation.
 func (n *Node) assistantWarm(cwd, launcher string, options ...modelExecution) error {
+	if executionOption(options).Visitor {
+		return nodekit.ErrVisitorWarm
+	}
 	if proto.IsExternalLauncher(launcher) {
 		return externalRefusal(context.Background(), "adapter_purpose_unsupported")
 	}

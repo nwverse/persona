@@ -17,7 +17,13 @@ import (
 // gate is what is checked before every call and during every wait: the run ends when the process does, when STOP is
 // there, when kb.history no longer enables the source, when the knowledge base is not writable, or when the plan is
 // no longer approved, the selection reading more than was approved among the reasons (the approval is taken back).
-func (d *historyDriver) gate(ctx context.Context) error {
+func (d *historyDriver) gate(ctx context.Context) (retErr error) {
+	defer func() {
+		var h *Halt
+		if errors.As(retErr, &h) {
+			h.fromGate = true
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -37,6 +43,9 @@ func (d *historyDriver) gate(ctx context.Context) error {
 		return halt(false, "not_listed")
 	}
 	d.pageOverride = src.PageLimit
+	d.cursorBatchLimit = cursorBatchLimit(src)
+	d.runLast = normalizeRunLast(src.RunLast)
+	d.deferChats = normalizeChatList(src.DeferChats)
 	// Refresh thresholds and page sizes. Keep the active profile, rest, watch window and samples.
 	if pc := d.remotePacer; pc != nil {
 		defaults := historyProfile(pc.pace.Profile)
@@ -114,6 +123,9 @@ func (d *historyDriver) preparePacer(pc *historyPacer, now time.Time) (time.Time
 	if pc == nil {
 		return now, ""
 	}
+	if pc.notBefore.After(now) && (pc.waiting == "" || pc.waiting == "resting") && d.backoffResetPending() {
+		d.persistPaceStates()
+	}
 	if pc.notBefore.After(now) {
 		state := pc.waiting
 		if state == "" {
@@ -136,7 +148,9 @@ func (d *historyDriver) preparePacer(pc *historyPacer, now time.Time) (time.Time
 		unit, val := historyRestArg(rest)
 		d.log(logLine{Event: "rest", historyReason: NewReason(why, unit, val)})
 		d.persistPaceStates()
-		return end, "resting"
+		if !pc.notBefore.IsZero() {
+			return end, "resting"
+		}
 	}
 	if pc.ready {
 		return now, ""
@@ -182,18 +196,55 @@ func (d *historyDriver) wait(ctx context.Context, pc *historyPacer, dur time.Dur
 			// pace restriction would block newly available work after a restart.
 			pc.notBefore, pc.waiting, pc.notBeforeLogged = end, state, true
 		}
+		resetResting := false
+		pausedResetObserved := false
 		d.setStatus(d.source, func(st *sourceStatus) {
 			st.State = state
 			st.Until = end.UTC()
 			if state == "paused" && why.Code != "" {
 				st.LastPause = &statusEvent{At: d.now().UTC(), historyReason: why}
 			}
-			d.savePaceStates(st)
+			resetObserved := d.savePaceStates(st)
+			if resetObserved && state == "paused" {
+				pausedResetObserved = true
+			}
+			if resetObserved && state == "resting" && (pc == nil || pc.notBefore.IsZero()) {
+				st.State, st.Until = "running", time.Time{}
+				resetResting = true
+			}
 		})
+		if pausedResetObserved {
+			for i := range saved {
+				if saved[i].state == "" || saved[i].state == "resting" {
+					saved[i].until, saved[i].state, saved[i].logged = time.Time{}, "", false
+				}
+			}
+		}
+		if resetResting {
+			return d.gate(ctx)
+		}
 	}
 	for {
 		if err := d.gate(ctx); err != nil {
 			return err
+		}
+		if state == "resting" && d.backoffResetPending() {
+			break // an explicit normal resume ends local rests, never paused or quiet waits
+		}
+		if d.dualTrack && (state == "quiet" || state == "retry_wait") && d.backoffResetPending() {
+			now := d.now()
+			hadResting := (d.remotePacer != nil && (d.remotePacer.waiting == "" || d.remotePacer.waiting == "resting") && d.remotePacer.notBefore.After(now)) ||
+				(d.localPacer != nil && (d.localPacer.waiting == "" || d.localPacer.waiting == "resting") && d.localPacer.notBefore.After(now))
+			d.setStatus(d.source, func(st *sourceStatus) {
+				d.savePaceStates(st)
+				if hadResting {
+					st.State, st.Until = "running", time.Time{}
+				}
+			})
+			if hadResting {
+				// Preserve pc's quiet deadline or per-chat retry_wait untouched and let dual-track recompute.
+				return nil
+			}
 		}
 		if d.pollDeferred != nil && (state != "" || dur >= historyWaitStep) {
 			ready, err := d.pollDeferred(ctx)
@@ -271,17 +322,35 @@ func (d *historyDriver) paced(ctx context.Context, pc *historyPacer, image bool)
 			return err
 		}
 	}
+	for {
+		_, stillHigh, err := d.yieldUnderPressure(ctx)
+		if err != nil {
+			return err
+		}
+		if !stillHigh {
+			break
+		}
+	}
+	level := d.pressureCtrl().level
 	if !pc.ready && pc.nextCall.IsZero() {
 		pc.armNextCall(d.now())
 	}
+	now := d.now()
 	until := pc.nextCall
 	if image {
 		// Images have their own interval and cannot bypass a pending cooldown.
-		if at := d.now().Add(pc.interval(true, d.now())); at.After(until) {
+		if at := now.Add(pc.interval(true, now)); at.After(until) {
 			until = at
 		}
 	}
-	if err := d.wait(ctx, nil, until.Sub(d.now()), "", historyReason{}); err != nil {
+	waitDur := until.Sub(now)
+	if waitDur < 0 {
+		waitDur = 0
+	}
+	if extra := d.pressureExtraDelay(pc, waitDur, level); extra > 0 {
+		waitDur += extra
+	}
+	if err := d.wait(ctx, nil, waitDur, "", historyReason{}); err != nil {
 		return err
 	}
 	pc.nextCall, pc.ready = time.Time{}, true
@@ -291,13 +360,14 @@ func (d *historyDriver) paced(ctx context.Context, pc *historyPacer, image bool)
 // Call is what a call came to: the call's own error (nil: an answer), and what its duration asks for after
 // the answer is handled (a rest before the next call, or a stop).
 type Call struct {
-	err    error
-	rest   time.Duration
-	stop   *Halt
-	pacer  *historyPacer
-	method string
-	chat   string // its hash
-	prevOK bool   // the call before it went through, with only the interval between (lastOK)
+	err      error
+	rest     time.Duration
+	stop     *Halt
+	pacer    *historyPacer
+	method   string
+	chat     string // its hash
+	prevOK   bool   // the call before it went through, with only the interval between (lastOK)
+	chatSlow bool   // isolated slow empty deferred call for this chat
 }
 
 // Classify is what the call's error means. A source that answers not ready right after a call of ours went through
@@ -330,9 +400,10 @@ func (c Call) stopWhy(code string) historyReason {
 // query holds the final limit after the last gate. record runs after timing the
 // request so that merging a search page does not inflate the source latency.
 type callDetails struct {
-	query  *history.HistoryQuery
-	page   *history.HistoryPage
-	record func(*logLine)
+	query   *history.HistoryQuery
+	page    *history.HistoryPage
+	anchors *history.HistoryAnchors
+	record  func(*logLine)
 }
 
 type historyRequest func(context.Context) (n int, result, pace string, err error)
@@ -390,8 +461,18 @@ func (d *historyDriver) callWithDetails(ctx context.Context, pc *historyPacer, m
 	start := d.now()
 	if pc.slowPending { // kb_history_resume with slow: the two slow hours start with the first call
 		until := start.Add(historySlowStart)
-		d.activateSlowStart(until)
-		d.setStatus(d.source, func(st *sourceStatus) { st.SlowPending, st.SlowUntil = false, until.UTC() })
+		activate := true
+		d.setStatus(d.source, func(st *sourceStatus) {
+			if d.observeBackoffReset(st) && !pc.slowPending {
+				activate = false
+				d.savePaceStates(st)
+				return
+			}
+			st.SlowPending, st.SlowUntil = false, until.UTC()
+		})
+		if activate {
+			d.activateSlowStart(until)
+		}
 	}
 	n, result, pace, err := f(cctx)
 	took := d.now().Sub(start)
@@ -433,9 +514,21 @@ func (d *historyDriver) callWithDetails(ctx context.Context, pc *historyPacer, m
 		d.pausedSince = time.Time{}
 	}
 	singlePoint := details.query != nil && details.query.Limit == 1
-	v := pc.observeCall(method, result, n, singlePoint, took, d.now())
+	isolateChat := ""
+	if canIsolateDeferredSlow(method, err, details) {
+		isolateChat = hash
+	}
+	v := pc.observeCallForChat(isolateChat, method, result, n, singlePoint, took, d.now())
+	if v.stop.Code == "very_slow_twice" && err == nil && (chatReadTimeout(details.page) || anchorSearchTimeout(details.anchors)) {
+		// A connector's coded read timeout (a single chat's page deferred with retry, or an anchor search
+		// paced with read_timeout) is not the source slowing down for good: the chat backs off on its own
+		// retry schedule and the search goes again from the same cursor. Rest the source once more for the
+		// longest very-slow rest instead of stopping every chat; any other very slow pair still stops.
+		v = pc.restInsteadOfStop(method, took, d.now())
+	}
 	pc.armNextCall(d.now())
 	out.rest = v.rest
+	out.chatSlow = v.isolatedDeferredSlow
 	if v.stop.Code != "" {
 		out.stop = HaltWhy(true, v.stop)
 	}
@@ -461,6 +554,56 @@ func (d *historyDriver) callWithDetails(ctx context.Context, pc *historyPacer, m
 		d.log(logLine{Event: "slow", historyReason: v.note})
 	}
 	return out, nil
+}
+
+// canIsolateDeferredSlow reports whether a history response will actually enter the per-chat
+// retry cooldown path in answered() rather than continuing immediately, hard-deferring, or
+// handling a call error. Call errors (even with wire code "deferred"), non-retryable or
+// visibility_excluded hard-deferrals, advancing history_cursor_unknown pages (which page()
+// clears back to non-deferred), and certified around-proof pages (which stepPositionalMode
+// covers without calling answered()) keep full global pacing protection.
+func canIsolateDeferredSlow(method string, err error, details callDetails) bool {
+	if err != nil || method != "history" || details.page == nil {
+		return false
+	}
+	p := details.page
+	if !isRetryableDeferredPage(*p) || p.Pace != nil || p.Unreadable || len(p.Messages) != 0 {
+		return false
+	}
+	if details.query != nil {
+		if p.Advances(*details.query) || isAroundProofPage(*details.query, *p) {
+			return false
+		}
+	}
+	return true
+}
+
+// chatReadTimeout says a history page is a connector's coded single-chat read timeout: deferred with retry and
+// the stable reason read_timeout, nothing written.
+func chatReadTimeout(p *history.HistoryPage) bool {
+	return p != nil && p.Deferred && p.Retry && p.DeferredReason == historyReadTimeoutReason && p.Pace == nil &&
+		!p.Unreadable && len(p.Messages) == 0
+}
+
+// anchorSearchTimeout says an anchor search's answer is a connector's coded read timeout: no anchors, paced (not
+// stopped) with the stable reason read_timeout, so the same cursor is searched again.
+func anchorSearchTimeout(a *history.HistoryAnchors) bool {
+	return a != nil && a.Pace != nil && !a.Pace.Stop && a.Pace.Reason == historyReadTimeoutReason && len(a.Anchors) == 0
+}
+
+// anchorPaced handles an anchor search the source paced (not stopped); the cursor stays, so the same page is searched
+// again. A coded read timeout that was very slow rests as the very-slow rule asks (the rest is longer than the pace's
+// own wait, and it does not count as a pause); any other pace pauses as before.
+func (d *historyDriver) anchorPaced(ctx context.Context, c Call, a *history.HistoryAnchors) error {
+	if c.stop != nil {
+		return c.stop
+	}
+	code := paceText(a.Pace)
+	wait := d.pauseWait(code)
+	if anchorSearchTimeout(a) && c.rest >= wait {
+		return d.after(ctx, c)
+	}
+	return d.pause(ctx, wait, pauseFor(code))
 }
 
 // after does what a call's duration asked for, once its answer is handled: stop, or rest.

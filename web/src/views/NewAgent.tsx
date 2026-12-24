@@ -17,14 +17,15 @@ import { ForwardBar } from "./chat/ForwardBar";
 import { lazyPage } from "../lib/lazy-page";
 import { browserStartKeys, launchAgent, presetPrompt, type NewAgentPreset } from "../lib/new-agent";
 import {
-  firstStartBlocker, isResolvingTildeFolder, recentDirFolder, recentSessionFolder, validAbsoluteFolder,
+  firstStartBlocker, forgetMissingFolder, isResolvingTildeFolder, recentDirFolder, recentSessionFolder, usableProjectFolder, validAbsoluteFolder,
   type AdvancedBlockerField,
 } from "../lib/new-agent-start";
 import { whenStarted } from "../lib/new-agent-started";
 import { startCompare } from "../lib/compare-runner";
 import { MAX_RUNS } from "../lib/compare-runs";
 import type { WorkspaceTarget } from "../lib/workspace-target";
-import { useWorkspaceCatalog, workspaceTarget, type HostWorkspace } from "../lib/workspace-catalog";
+import { useWorkspaceCatalog, type HostWorkspace } from "../lib/workspace-catalog";
+import { workspaceTarget } from "../lib/workspace-catalog-more";
 import { directoryKey } from "../lib/workspace-directory";
 import { startChoices, startGroups } from "../lib/workspace-start";
 import { WorkspaceChoices } from "./NewAgentWorkspaces";
@@ -39,6 +40,9 @@ import {
 import { OrchestratorPickers } from "./settings/OrchestratorPickers";
 import { isOrchestratorModelId, normalizeOrchestratorConfig, resolveOrchestratorRoleDefaults, validateRoleModelInput } from "../lib/orchestrator-models";
 import { choiceCarries, type ModelChoice } from "../lib/new-agent-panel";
+import { agySpecAccount, isAgyAccount, usesAgyAccount } from "../lib/agy-account-group";
+import { machinePath } from "../lib/machine-route";
+import type { ModelPickerIntent } from "../lib/model-switch";
 import { hostListChoice, hostListKey, listedHost } from "../lib/new-agent-host";
 import { readModels } from "../lib/session-models";
 import { startSpeedOptions, startSpeedTier } from "../lib/session-speed";
@@ -85,7 +89,7 @@ import { launcherTitle, namedLauncher, namesFromProviders, providerIdNote, provi
 import { WorkSessionForm } from "./WorkSessionForm";
 import { NewAgentModel, useModelList } from "./NewAgentModel";
 import { ExecutionCheck } from "./execution/ExecutionCheck";
-import { useNewAgentSlots } from "../core/NewAgentSlots";
+import { useNewAgentSlotSurface } from "../core/new-agent-slot-surface";
 import { ProjectDocumentContext, ProjectDocumentSource, projectDocumentText, type ProjectDocumentSnapshot } from "./NewAgentProjectDocument";
 
 /** The folder list's two views, picked in a radio group (#24539: not a tab bar). */
@@ -253,7 +257,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const [cwdPicked, setCwdPicked] = useState(false);
   // Tracks whether `cwd` for the current machine is still an automatic fallback (eligible to upgrade to a node-verified
   // recent project dir or home dir once `/dirs` resolves) versus an explicit choice/remembered value/manual clear (#21299).
-  type CwdAutoStage = "manual" | "empty" | "home" | "session" | "recent";
+  type CwdAutoStage = "manual" | "empty" | "home" | "session" | "saved" | "recent";
   const [cwdAutoStage, setCwdAutoStage] = useState<CwdAutoStage>("manual");
   const cwdAutoRef = useRef<{ mid: string; stage: CwdAutoStage }>({ mid: "", stage: "manual" });
   const setCwdAuto = (machineId: string, stage: CwdAutoStage) => {
@@ -340,6 +344,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     setProviderMode(next);
   };
   const [host, setHost] = useState(""); // the engine host to open in (#2576); "": the machine's default
+  const { useNewAgentSlots } = useNewAgentSlotSurface();
   const newAgentSlots = useNewAgentSlots(open, mid);
   const [dirs, setDirs] = useState<Dirs | null>(null);
   // the listed folder's subfolders kept: those starting with this ("": all), for a typed path naming no folder yet
@@ -480,8 +485,11 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // the computer the open sheet shows, and the model choice as it stands: a pick made on one computer goes to the next
   // one picked when that one can run it (Cindy keeps a choice the target can run and falls back to its default otherwise)
   const shownMid = useRef("");
+  const [accountIntent, setAccountIntent] = useState<ModelPickerIntent>();
+  const [confirmedAccount, setConfirmedAccount] = useState<{ machine: string; launcher: string }>();
   const choiceNow = useRef<ModelChoice>({ launcher: "", model: "", effort: "" });
-  choiceNow.current = { launcher, model, effort };
+  choiceNow.current = { launcher, model, effort, ...executionRoute };
+  const previousLauncher = useRef("");
   // the preset, list and provider names as they stand, for a host's list read after them (#19313)
   const tierNow = useRef(tier);
   tierNow.current = tier;
@@ -512,6 +520,9 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     if (!open) {
       setForwards([]); // a forward goes with the sheet it came in, not into the next one
       shownMid.current = "";
+      previousLauncher.current = "";
+      setAccountIntent(undefined);
+      setConfirmedAccount(undefined);
       touched.current = false;
       carrying.current = null;
       readThisTime.current.clear();
@@ -673,6 +684,12 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // run it now (#1643: then the first that can), with this computer's latest model for it in the recent setups. No model
   // list for it (the configuration runs no launcher): no model.
   const restoreLauncher = (machine: string, card: RecentSetup | null, ls: Launcher[], effective: ModelBinding | null, carry: ModelChoice | null = null) => {
+    if (!card && carry && usesAgyAccount(carry)) {
+      setLauncher("");
+      setModel("");
+      setEffort("");
+      return;
+    }
     if (!card && carry && (carry.launcher || effective !== null) && choiceCarries(carry, ls)) {
       touched.current = true; // still the user's: it goes on to the computer after this one too
       setLauncher(carry.launcher);
@@ -701,8 +718,14 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     if (!autoMachineRef.current) localStorage.setItem("new.machine", mid);
     // another computer picked while the sheet is open: the choice made on the one before goes along if this one can run it
     const before = shownMid.current;
+    if (before !== mid) setConfirmedAccount(undefined);
     shownMid.current = mid;
-    const carry = before && before !== mid ? (carrying.current ?? (touched.current ? (hostCarry.current ?? choiceNow.current) : null)) : null;
+    const prior = hostCarry.current ?? choiceNow.current;
+    const effectivePrior = prior.launcher || prior.channel ? prior : { ...prior, launcher: previousLauncher.current };
+    const carry = before && before !== mid ? (carrying.current ?? (usesAgyAccount(effectivePrior) ? effectivePrior : touched.current ? prior : null)) : null;
+    if (carry && usesAgyAccount(carry)) {
+      setAccountIntent({ intent: "switch-account", launcher: "agy", model: carry.model });
+    } else if (preset?.machineId === mid && preset.accountIntent) setAccountIntent(preset.accountIntent);
     carrying.current = carry;
     touched.current = false;
     hostCarry.current = null;
@@ -789,10 +812,10 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       setCwdPicked(true);
       setCwdAuto(mid, "manual");
       followFilled(p.cwd);
-    } else if (saved.trim()) {
+    } else if (saved.trim() && (!validAbsoluteFolder(saved) || usableProjectFolder(saved))) {
       setCwd(saved);
       setCwdPicked(false);
-      setCwdAuto(mid, "manual");
+      setCwdAuto(mid, validAbsoluteFolder(saved) ? "saved" : "manual");
       followFilled(saved);
     } else {
       // No remembered folder for this computer (#21299): default to its most recent project directory from session
@@ -838,6 +861,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // takes. Starting never waits for it.
   const followed = followedBinding(launcher, unified ? configured : null);
   const listLauncher = launchersOf === mid ? pickerLauncher(launcher, followed) : "";
+  if (launchersOf === mid) previousLauncher.current = listLauncher;
   const listEntry = launchers.find((l) => l.name === listLauncher);
   const desktopStart = !explicitRoute && startsInDesktopApp(listEntry);
   const opensIn = desktopStart ? undefined : workspace?.host ?? (host || undefined);
@@ -1043,6 +1067,9 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // the launcher this start runs (the chosen one, or the one Model settings' default runs) when this computer can't start
   // it now (#1643): said under the box with a way to see how to fix it; Start stays enabled
   const runs = launchersOf === mid ? listLauncher : "";
+  const exactLauncher = explicitRoute ? agySpecAccount(executionRoute) : launcher;
+  const accountRequired = accountIntent && !(confirmedAccount?.machine === mid &&
+    confirmedAccount.launcher === exactLauncher && launchers.some(item => item.name === exactLauncher));
   const runsBlock = runs ? launcherBlock(launchers.find((l) => l.name === runs)) : null;
   // A start in a desktop app (lib/desktop-start.ts, #5480 Claude's, #5726 the Codex App): no folder picked is a temporary
   // session, browsing starts in the folder holding the app's projects (worked out when the computer or the launcher
@@ -1116,6 +1143,35 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       });
     return () => controller.abort();
   }, [open, mid, windowsMachine, workspace, manager, credential, driveRootsRetry]);
+  // Session history and the last successful choice can outlive a folder.
+  // Only the owning node can confirm deletion. An old hub or a timeout must
+  // not forget a choice, and a late answer must never override a manual edit.
+  const checkDefault = !desktopScratch && !workspace && (cwdAutoStage === "saved" || cwdAutoStage === "session");
+  useEffect(() => {
+    if (!open || !mid || !checkDefault || cwdFor !== mid || dirsSettledFor !== mid || loadingDirs) return;
+    const controller = new AbortController();
+    const candidate = cwdAutoRef.current;
+    const path = cwd.trim();
+    type Stat = { path: string; kind: string; missing_confirmed?: boolean };
+    api<{ stats?: Stat[] }>(`/machines/${enc(mid)}/stat?path=${enc(path)}`, { signal: controller.signal, timeout: 2_000 })
+      .then((r) => r.stats?.find((s) => s.path === path))
+      .catch(() => undefined)
+      .then((stat) => {
+        if (controller.signal.aborted || candidate !== cwdAutoRef.current || candidate.mid !== mid) return;
+        if (stat?.kind !== "file" && !(stat?.kind === "missing" && stat.missing_confirmed)) {
+          setCwdAuto(mid, "manual");
+          return;
+        }
+        if (candidate.stage === "saved") forgetMissingFolder(mid, cwd);
+        const recent = recentDirFolder(dirs?.recent?.filter((r) => directoryKey(r.path) !== directoryKey(path)));
+        const home = validAbsoluteFolder(pickedMachine?.home) || (!listing ? validAbsoluteFolder(dirs?.path) : "");
+        const fallback = recent || home;
+        setCwd(fallback);
+        setCwdAuto(mid, recent ? "recent" : home ? "home" : "empty");
+        followFilled("");
+      });
+    return () => controller.abort();
+  }, [open, mid, checkDefault, cwdFor, dirsSettledFor, loadingDirs, cwd, dirs, pickedMachine?.home, listing, manager, credential]);
   // If `Machine.home` arrives after opening while still awaiting a default folder, fill it immediately.
   useEffect(() => {
     if (!open || !mid || workspace) return;
@@ -1143,7 +1199,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
         setDirs(dirs);
         setDirsPrefix(prefix);
         setResolvedFolder(prefix ? null : { key: folderRequestKey, path: dirs.path });
-        if (cwdAutoRef.current.mid === mid && cwdAutoRef.current.stage !== "manual") {
+        if (cwdAutoRef.current.mid === mid && cwdAutoRef.current.stage !== "manual" && cwdAutoRef.current.stage !== "saved") {
           const fromRecent = recentDirFolder(dirs.recent);
           if (fromRecent) {
             setCwd(fromRecent);
@@ -1281,6 +1337,8 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   // A tap fills every field and puts the focus in the first message; Start stays the user's.
   const pickSetup = ({ setup, online: up }: RecentCard) => {
     if (!up || !online.some((m) => m.id === setup.machine)) return;
+    setConfirmedAccount(isAgyAccount(setup.launcher) ? { machine: setup.machine, launcher: setup.launcher } : undefined);
+    if (setup.launcher && !isAgyAccount(setup.launcher)) setAccountIntent(undefined);
     setPickedSetup(setupKey(setup));
     setTier(null);
     presetModeRestore.current = null;
@@ -1313,12 +1371,13 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     : !loadingDirs && !dirsPrefix && following?.path === cwd.trim() && listing === cwd.trim()
       && resolvedFolder?.key === folderRequestKey
       && directoryKey(resolvedFolder.path) !== null ? resolvedFolder.path : "";
-  const directoryBlocked = !desktopScratch && !launchDirectory;
-  const resolvingFolder = directoryBlocked && isResolvingTildeFolder(cwd.trim(), following?.path, loadingDirs);
+  const directoryBlocked = !desktopScratch && (!launchDirectory || checkDefault);
+  const resolvingFolder = checkDefault || (directoryBlocked && isResolvingTildeFolder(cwd.trim(), following?.path, loadingDirs));
   const startBlocker = firstStartBlocker({
     hasPickedMachine: Boolean(pickedMachine),
     targetOnline,
     loadingModels: loadingModels || (Boolean(mid) && targetOnline && cwdFor !== mid),
+    accountRequired: Boolean(accountRequired),
     presetUnavailable,
     presetNeedsModels,
     presetCatalogFailed,
@@ -1336,7 +1395,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     hasPrompt: Boolean(prompt.trim() || (preset?.continuation && forwards.length)),
     hasProjectDocument: Boolean(projectDocument),
   });
-  const startBlockerText = startBlocker ? t(startBlocker.key) : "";
+  const startBlockerText = startBlocker ? t(startBlocker.key, { machine: pickedMachine?.name || mid }) : "";
   const advancedBlockerField: AdvancedBlockerField | null = (!startBlocker?.transient ? startBlocker?.advancedField : undefined) ?? (wtError ? "worktree" : null);
   const advancedBlockerTone = wtError ? "error" : startBlocker?.tone;
   const folderHighlighted = advancedBlockerField === "folder";
@@ -1417,7 +1476,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       : undefined;
     // what every start of this sheet goes with (each run of a comparison too)
     const launcherDefaultEffort = agent === "agy" && !startIsOrchestrator && !!launcher && !picks.effort;
-    const serviceTier = explicitSpeed || launcher || picks.model ? startSpeedTier(speedModel, speed) : undefined;
+    const serviceTier = fasterServiceTier;
     const target = {
       ...(explicitRoute ? executionRoute : {}),
       launcher: explicitRoute ? "" : projectDocument || desktopStart || fasterServiceTier || explicitSpeed ? listLauncher : launcher,
@@ -1680,6 +1739,12 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                 <span title={t("newagent.attach_hint")} className="min-w-0 flex-1 truncate text-submeta text-ink-3 max-sm:hidden">{t("newagent.attach_hint")}</span>
                 <span className="ml-auto flex min-w-0 shrink justify-end" data-testid="new-agent-model">
                   <NewAgentModel
+                    intent={accountRequired ? accountIntent : undefined}
+                    exhaustedLauncher={preset?.machineId === mid ? preset.accountIntent?.launcher : undefined}
+                    onManageAccounts={() => {
+                      dismiss();
+                      navigate(`${machinePath(mid, { subview: "management" })}#agy-accounts`);
+                    }}
                     mid={mid}
                     host={opensIn}
                     startHost={startHost}
@@ -1696,7 +1761,14 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                     speed={speedOptions && speedKey ? { options: speedOptions, value: speed, onChange: (value) => setSpeedChoice({ key: speedKey, value }) } : undefined}
                     ultracode={ultracodeShown ? <div data-testid="new-agent-ultracode"><UltracodeStartRow on={ultracode} onChange={setUltracode} blocked={ultracodeBlocked} /></div> : undefined}
                     ultracodeOn={ultracodeShown && !ultracodeBlocked && ultracode}
-                    onChoice={pickModel}
+                    onChoice={choice => {
+                      if (!usesAgyAccount(choice) && (choice.launcher || choice.channel)) setAccountIntent(undefined);
+                      pickModel(choice);
+                    }}
+                    onAccountChoice={choice => {
+                      setConfirmedAccount({ machine: mid, launcher: choice.launcher });
+                      pickModel(choice);
+                    }}
                     onPreset={(name) => {
                       const x = tiers.find((v) => v.name === name);
                       if (x) pickTier(x);
@@ -1833,7 +1905,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
               {machineChips.map((m) => {
                 const pressed = m.isAutoChoice ? autoMachine : (showAutoChoice ? (!autoMachine && mid === m.id) : mid === m.id);
                 const dotClass = m.isAutoChoice
-                  ? (dispatchData?.hub_fallback ? "bg-orange" : "bg-accent")
+                  ? "bg-accent"
                   : !m.online
                     ? "bg-ink-3"
                     : m.eligible === false
@@ -1880,17 +1952,13 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                 )}
                 {dispatchState.status === "ready" && dispatchData && showAutoChoice && autoMachine && (
                   <>
-                    <Pill tone={dispatchData.hub_fallback ? "orange" : "accent"} size="sm">
+                    <Pill tone="accent" size="sm">
                       {t("newagent.machine_auto")}
                     </Pill>
-                    <span className={cx("min-w-0 flex-1 leading-snug [overflow-wrap:anywhere]", dispatchData.hub_fallback ? "text-orange" : "text-ink-2")}>
-                      {dispatchData.hub_fallback
-                        ? (activeAutoSummary
-                            ? t("newagent.machine_rec_hub_fallback_detail", { name: autoTargetName, summary: activeAutoSummary })
-                            : t("newagent.machine_rec_hub_fallback", { name: autoTargetName }))
-                        : (activeAutoSummary
-                            ? t("newagent.machine_rec_auto_detail", { name: autoTargetName, summary: activeAutoSummary })
-                            : t("newagent.machine_rec_auto_bare", { name: autoTargetName }))}
+                    <span className="min-w-0 flex-1 leading-snug text-ink-2 [overflow-wrap:anywhere]">
+                      {activeAutoSummary
+                        ? t("newagent.machine_rec_auto_detail", { name: autoTargetName, summary: activeAutoSummary })
+                        : t("newagent.machine_rec_auto_bare", { name: autoTargetName })}
                     </span>
                   </>
                 )}

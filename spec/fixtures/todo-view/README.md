@@ -12,7 +12,7 @@ unchanged (Go `server/internal/assistantwire/todo_view_gen_test.go`, Kotlin
 
 | File | What it pins | Cases |
 | --- | --- | --- |
-| `todo_view.json` | One to-do, its runs' sessions and pending cards → its view | 65: every phase and section at least once, every reason the hub produces, each kind of ask's risk, and compatibility edge cases, unfinished closeout and pending acceptance |
+| `todo_view.json` | One to-do, its runs' sessions and pending cards → its view | 66: every phase and section at least once, every reason the hub produces, each kind of ask's risk, and compatibility edge cases, unfinished closeout and pending acceptance |
 
 ## Format
 
@@ -64,6 +64,7 @@ failed start reads as open although `done_at` is stored: `done` holds exactly wh
 | `agent_asks_held_by_supervisor` | working · working · `persona_working`, the card `delegating` | rows 2, 5 | waiting · agent_asks |
 | `interrupted_turn` | needs_you · needs_you · `interrupted` | row 2 | waiting · agent_asks |
 | `owner_decides_decision` | needs_you · needs_you · `owner_decides` | row 3 | waiting · owner_decides |
+| `owner_decides_execution_permission` | needs_you · needs_you · `owner_decides`, its ask options carry an execution permission offer | row 3 | waiting · owner_decides |
 | `can_wait_decision` | needs_you · needs_you · `can_wait` | row 4 | waiting · owner_decides |
 | `awaits_reply` | needs_you · can_wait · `awaits_reply` | row 4 | just_done · finished_unseen |
 | `agent_running_with_steps` | working · working · `agent_running` | row 5 | working · agent_running |
@@ -157,7 +158,9 @@ no steps.
   "Judgement calls"; the cases give every session, so none shows it).
 - `can_wait`: true for deferred urgency, including visible owner decisions in Needs you; also true for the Can wait section.
 - `asks`: only on rows in Needs you or Can wait that an ask holds there, the most urgent first: a failed start's retry;
-  then every run that waits on the owner, the oldest first; then the to-do's own decision, when one also waits.
+  then every run that waits on the owner, the oldest first, one card once (a sub-agent's card that two of the to-do's
+  runs see, its task Agent's and the row that Agent folds under, is asked by the first of them the to-do lists); then
+  the to-do's own decision, when one also waits.
   - `id`: whose ask it is, `@`, and when it was asked, so a later ask of the same kind never takes an earlier one's id:
     `todo:<kind>@<round>` for the to-do's own ask with a round (`todo:decision@2026-11-10T09:00:00Z`);
     `todo:retry@<done_at>` for a failed start, since a retry that fails again stores a new `done_at`;

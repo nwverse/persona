@@ -94,6 +94,7 @@ func (h statusHost) HistoryAssets(context.Context) (assistantwire.KBHistoryAsset
 }
 func (h statusHost) Lang(context.Context) i18n.Lang        { return h.lang }
 func (statusHost) Location(context.Context) *time.Location { return time.UTC }
+func (statusHost) JobWake(string)                          {}
 func (statusHost) HistorySettings(context.Context) *assistantwire.KBHistory {
 	return &assistantwire.KBHistory{Enabled: true, Sources: []assistantwire.KBHistorySource{{Name: "chat"}}}
 }
@@ -151,12 +152,72 @@ func (hintHost) HistoryAnchors(context.Context, string, connectorwire.HistoryAnc
 }
 
 func TestHistoryHintBinding(t *testing.T) {
-	s := source{hintHost{}}
+	s := source{Host: hintHost{}}
 	ctx := context.Background()
 	a, e1 := s.Archives(ctx)
 	p, e2 := s.Page(ctx, "example", connectorwire.HistoryQuery{})
 	h, e3 := s.Anchors(ctx, "example", connectorwire.HistoryAnchorsQuery{})
 	if e1 != nil || e2 != nil || e3 != nil || len(a) != 1 || a[0].HistoryPageLimit != 90 || !p.LocalOnly || h.MonotonicOrder != "desc" {
 		t.Fatalf("lost history hints: %+v %+v %+v", a, p, h)
+	}
+}
+
+type jobNoticeHost struct {
+	statusHost
+	source  string
+	notices int
+}
+
+func (h *jobNoticeHost) JobWake(source string)                  { h.source = source }
+func (h *jobNoticeHost) Notify(context.Context, string, string) { h.notices++ }
+
+func TestSupervisedJobsHistoryWakeAndSnapshot(t *testing.T) {
+	h := &jobNoticeHost{statusHost: statusHost{lang: i18n.En, data: t.TempDir()}}
+	source{Host: h}.Stopped(t.Context(), "chat", kbhistory.NewReason("plan_changed", "count", "1"))
+	if h.source != "chat" || h.notices != 1 {
+		t.Fatal(h.source, h.notices)
+	}
+	jobs := New(h).JobSnapshots(t.Context())
+	if len(jobs) != 1 || jobs[0].JobKey != "chat" || jobs[0].State != "unknown" || jobs[0].ReasonCode != "needs_search_index" {
+		t.Fatal(jobs)
+	}
+}
+
+type pressureHostStub struct {
+	knowledgeuihost.Host
+	fgWaiting int64
+	fgUtil    int
+	satTotal  int64
+	lockTotal int64
+	fgActive  int64
+}
+
+func (p *pressureHostStub) HostPressure(context.Context) (int64, int, int64, int64, int64) {
+	return p.fgWaiting, p.fgUtil, p.satTotal, p.lockTotal, p.fgActive
+}
+
+func TestSourceHostPressureReadingsTracksDeltas(t *testing.T) {
+	// Without HostPressure, the adapter degrades cleanly to inactive/zero.
+	if w, u, s, l, a, active := (source{Host: fakeHost{}}).HostPressureReadings(t.Context()); active || w != 0 || u != 0 || s != 0 || l != 0 || a != 0 {
+		t.Fatalf("without hostPressureSource got (%d,%d,%d,%d,%d,%v), want all zero/false", w, u, s, l, a, active)
+	}
+
+	h := &pressureHostStub{fgWaiting: 0, fgUtil: 65, satTotal: 10, lockTotal: 4, fgActive: 1}
+	s := source{
+		Host:     h,
+		pressure: &pressureTracker{},
+	}
+	w, u, satDelta, lockDelta, activeFg, ok := s.HostPressureReadings(t.Context())
+	if !ok || w != 0 || u != 65 || satDelta != 0 || lockDelta != 0 || activeFg != 1 {
+		t.Fatalf("first readings = (%d,%d,%d,%d,%d,%v)", w, u, satDelta, lockDelta, activeFg, ok)
+	}
+
+	h.fgWaiting = 2
+	h.satTotal = 13
+	h.lockTotal = 5
+	h.fgActive = 3
+	w, u, satDelta, lockDelta, activeFg, ok = s.HostPressureReadings(t.Context())
+	if !ok || w != 2 || u != 65 || satDelta != 3 || lockDelta != 1 || activeFg != 3 {
+		t.Fatalf("second readings = (%d,%d,%d,%d,%d,%v)", w, u, satDelta, lockDelta, activeFg, ok)
 	}
 }

@@ -22,13 +22,6 @@ const (
 
 func TestLimitFallbackAgyQuota(t *testing.T) {
 	at := time.Now().Add(-time.Minute)
-	t.Run("classification and relative reset", func(t *testing.T) {
-		got := limitOfTurn(proto.Session{TurnError: agyQuotaFailure, UpdatedAt: at})
-		if got.TurnErrorKind != proto.TurnErrorUsageLimit || got.TurnErrorResetsAt == nil || !got.TurnErrorResetsAt.Equal(at.Add(2*time.Hour+30*time.Minute)) {
-			t.Fatalf("agy quota was not decorated: %+v", got)
-		}
-	})
-
 	t.Run("configured order and continuation", func(t *testing.T) {
 		r, sends := newLimitFallbackRig(t)
 		ctx := context.Background()
@@ -62,29 +55,6 @@ func TestLimitFallbackAgyQuota(t *testing.T) {
 			t.Fatalf("fallback changed global settings: before=%+v after=%+v", before, after)
 		}
 	})
-}
-
-func TestLimitFallbackAgyRateLimitStaysTransient(t *testing.T) {
-	row := proto.Session{TurnError: "⚠ UNAVAILABLE (code 503): Slow down.", UpdatedAt: time.Now()}
-	decorateLimit(&row)
-	if row.TurnErrorKind == proto.TurnErrorUsageLimit || !turnErrorTransient(row) {
-		t.Fatalf("non-quota throttling became a permanent usage wait: %q", row.TurnErrorKind)
-	}
-}
-
-func TestLimitFallbackAgyQuotaWithoutLiteralWord(t *testing.T) {
-	row := proto.Session{TurnError: "⚠ RESOURCE_EXHAUSTED (code 429): Account budget exhausted. Resets in 30m.", UpdatedAt: time.Now()}
-	decorateLimit(&row)
-	if row.TurnErrorKind != proto.TurnErrorUsageLimit || row.TurnErrorResetsAt == nil {
-		t.Fatalf("agy CLI quota was not decorated consistently with health: %+v", row)
-	}
-}
-
-func TestLimitFallbackUnknownModelIsNotTransient(t *testing.T) {
-	row := proto.Session{TurnError: unknownModelError, TurnErrorKind: proto.TurnErrorTransient}
-	if turnErrorTransient(row) {
-		t.Fatal("an unknown model must not be retried on the same launcher")
-	}
 }
 
 func TestLimitFallbackUnknownModelScopes(t *testing.T) {
@@ -128,39 +98,12 @@ func TestLimitFallbackUnknownModelScopes(t *testing.T) {
 				t.Fatalf("backup did not continue with the conversation summary: %+v", got)
 			}
 			if tc.name == "main conversation" {
-				forceLimitRestoreDue(t, r.s, forward.ID)
-				conversationSwitchTestStatus(t, r.s, forward.ID)
-				_, restores := limitFallbackBatches(limitFallbackState(t, r.s))
+				_, restores := runDueLimitRestore(t, r.s, forward.ID)
 				if len(restores) != 1 || restores[0].Items[0].Target.Launcher != "sub" {
 					t.Fatalf("the existing recheck policy did not restore after the model-route interval: %+v", restores)
 				}
 			}
 		})
-	}
-}
-
-func TestLimitFallbackUnknownModelRevalidation(t *testing.T) {
-	r, sends := newLimitFallbackRig(t)
-	ctx := context.Background()
-	at := time.Now().Add(-time.Minute)
-	limitRow(r, "main-chat", gatewayFailureTurn(at, unknownModelError))
-	limitRow(r, "main-chat", func(row *proto.Session) {
-		row.Background = []proto.BackgroundTask{{ID: "synthetic-background", Kind: "shell"}}
-	})
-	r.s.limitFallbackTurnSettled(ctx, "server", "main-chat")
-	fallbacks, _ := limitFallbackBatches(limitFallbackState(t, r.s))
-	if len(fallbacks) != 1 || fallbacks[0].Items[0].Outcome != convswitch.Queued {
-		t.Fatalf("expected a queued model-route fallback: %+v", fallbacks)
-	}
-	forward := fallbacks[0]
-	limitRow(r, "main-chat", func(row *proto.Session) {
-		row.Background = nil
-		row.UpdatedAt, row.TurnError, row.LastText = at.Add(time.Second), "", "Finished"
-	})
-	conversationSwitchTestDrive(t, r.s, forward.ID, map[string]string{"main-chat": convswitch.Refused})
-	op, err := r.d.ConversationSwitch(ctx, "server", "main-chat", forward.Items[0].OperationID)
-	if err != nil || op != nil || len(sends.to("main-chat")) != 0 || len(conversationSwitchTestPreparations(r)) != 0 {
-		t.Fatalf("model-route fallback acted on a newer turn: op=%+v err=%v", op, err)
 	}
 }
 

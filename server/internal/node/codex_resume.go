@@ -5,13 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexresume"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -72,17 +75,15 @@ func (n *Node) codexResumableIn(ctx context.Context, id string, pass *codexListP
 		return false
 	}
 	if _, err := resolveCodexRolloutPath(src.path, pass); errors.Is(err, os.ErrNotExist) {
-		if moved := rolloutPathIn(src.home, src.thread, pass); moved != "" {
-			src.path = moved
-		}
+		src.path = codexresume.RelocatedPath(err, src.path, rolloutPathIn(src.home, src.thread, pass))
 	}
 	o := readCodexOriginIn(src.path, pass)
-	if o.exec || o.sub || o.parent != "" || o.guardian {
+	if codexresume.OriginBlocks(o.exec, o.sub, o.guardian, o.parent) {
 		return false
 	}
 	// A shared app-server stamp corroborated by the sidebar remains App-owned. Only an explicit desktop origin becomes
 	// eligible for terminal recovery after the App and every writer have stopped.
-	if o.sharedAppStamp() && pass.appState(src.home).listed(src.thread) {
+	if codexresume.SharedAppOwned(o.sharedAppStamp(), pass.appState(src.home).listed(src.thread)) {
 		return false
 	}
 	desktop := o.desktop
@@ -112,7 +113,7 @@ func (n *Node) codexResumableIn(ctx context.Context, id string, pass *codexListP
 	if n.codexEncryptedFailed(id, turn) || desktop && n.codexTurnRunning(src, turn) {
 		return false
 	}
-	return !m.sub && m.cwd != "" && !n.codexWriterLockHeldIn(src, pass)
+	return codexresume.Eligible(m.sub, m.cwd != "", n.codexWriterLockHeldIn(src, pass))
 }
 
 // codexRemoteConnecting: an app-server of home is configured but not connected yet.
@@ -163,33 +164,125 @@ func (n *Node) codexOpenNow(path string, cliOnly bool) (open, complete bool) {
 	}
 	rollouts, read := scanOpenRollouts(procs)
 	complete = listed && read
-	for _, paths := range rollouts {
-		for _, p := range paths {
-			if filepath.Base(p) == filepath.Base(path) {
-				return true, complete
-			}
-		}
+	if codexresume.HoldsBasePath(rollouts, path) {
+		return true, complete
 	}
 	return false, complete
 }
 
+func codexWrapperProbeFn(path, home string) (string, string, map[string]string, []string, bool, bool, bool) {
+	sp, err := scriptProbeIn(path, home, nil)
+	if err != nil {
+		return "", "", nil, nil, false, false, false
+	}
+	return sp.Agent, sp.program, sp.Env, sp.Args, sp.envUnknown, codexOnRemote(sp.Args) || codexScriptHasRemote(path, home), true
+}
+
+func (n *Node) codexCanonicalBin() string {
+	if runtime.GOOS == "windows" {
+		return ""
+	}
+	if p := n.cachedScriptLauncher("codex"); filepath.IsAbs(p) {
+		return p
+	}
+	launcherCache.Lock()
+	loaded, hasAlias, bin := !launcherCache.at.IsZero(), launcherCache.codexAliases["codex"], launcherCache.codexBin
+	launcherCache.Unlock()
+	if loaded {
+		if filepath.IsAbs(bin) {
+			return bin
+		}
+		return ""
+	}
+	if hasAlias {
+		return ""
+	}
+	if lp, err := exec.LookPath("codex"); err == nil {
+		return lp
+	}
+	return ""
+}
+
+func (n *Node) codexLookupPATH() string {
+	launcherCache.Lock()
+	loaded, shellPath := !launcherCache.at.IsZero(), launcherCache.shellPath
+	launcherCache.Unlock()
+	return nodekit.CodexWrapperLookupPath(loaded, shellPath, os.Getenv("PATH"))
+}
+
+func (n *Node) codexCanonicalResumeTarget() (unsafe bool, nativeBin string) {
+	p := n.codexCanonicalBin()
+	if p == "" || codexCLIExecutable(p) {
+		return false, ""
+	}
+	return nodekit.AuditCanonicalCodexResumeTarget(p, n.codexLookupPATH(), n.home, bundledCodexCLI(), codexCLIExecutable, codexWrapperProbeFn)
+}
+
+// codexResumeSafeArgv rewrites bare "codex" in argv to a verified native Codex binary when
+// canonical PATH codex is an unsafe wrapper, preserving leading assignments and trailing args.
+func (n *Node) codexResumeSafeArgv(argv []string) ([]string, error) {
+	if nodekit.CodexArgvUsesUnsafeLookup(argv) {
+		return nil, refusal(codexResumeRefused, "Cannot resume Codex thread safely: the launcher uses a relative Codex path or overrides PATH.", nil)
+	}
+	if !nodekit.CodexArgvInvokesBareCodex(argv) {
+		return argv, nil
+	}
+	unsafe, nativeBin := n.codexCanonicalResumeTarget()
+	if !unsafe {
+		return argv, nil
+	}
+	if nativeBin == "" {
+		return nil, refusal(codexResumeRefused, "Cannot resume Codex thread safely: the codex wrapper cannot be verified or overrides CODEX_HOME/--remote and no verified native Codex binary was found.", nil)
+	}
+	return nodekit.CodexArgvReplaceCommand(argv, nativeBin), nil
+}
+
 // codexResumeLauncher is the launcher a thread started outside Persona is resumed with: the caller's when it runs
-// Codex in this machine's own Codex home, else plain codex. One on another app-server (--remote) would have that one
-// load the thread; one that sets CODEX_HOME looks for the thread in another home.
+// Codex in this machine's own Codex home, else plain codex (or a verified native Codex target when canonical codex
+// on PATH is a wrapper that overrides CODEX_HOME, sets --remote, or cannot be fully audited; "" refuses resume when none is available).
 func (n *Node) codexResumeLauncher(ctx context.Context, launcher string) string {
-	if launcher == "" || launcher == "claude" {
+	if filepath.IsAbs(launcher) && codexCLIExecutable(launcher) {
+		return launcher
+	}
+	var argv []string
+	found := false
+	if launcher != "" && launcher != "claude" {
+		argv, found = n.codexLauncher(ctx, launcher)
+	}
+	fallback := func() string {
+		if unsafe, nativeBin := n.codexCanonicalResumeTarget(); unsafe {
+			return nativeBin
+		}
 		return "codex"
 	}
-	argv, ok := n.codexLauncher(ctx, launcher)
-	if !ok || codexOnRemote(argv) {
-		return "codex"
-	}
-	for _, w := range argv {
-		if strings.HasPrefix(w, "CODEX_HOME=") {
-			return "codex"
+	if found {
+		if nodekit.CodexArgvUsesUnsafeLookup(argv) {
+			return fallback()
+		}
+		path := nodekit.CodexArgvCommandPath(argv)
+		if path == "" && len(argv) == 1 {
+			if sp := n.cachedScriptLauncher(launcher); sp != "" && (argv[0] == sp || launcher == "codex") {
+				path = sp
+			}
+		}
+		if path != "" && path != n.bin && !codexCLIExecutable(path) {
+			p, err := scriptProbeIn(path, n.home, nil)
+			if err != nil || p.Agent != "codex" || p.envUnknown || p.Env["CODEX_HOME"] != "" || codexOnRemote(p.Args) || codexScriptHasRemote(path, n.home) ||
+				!nodekit.CodexWrapperChainSafeForDefaultHome(path, p.program, n.codexLookupPATH(), n.home, codexCLIExecutable, codexWrapperProbeFn) {
+				return fallback()
+			}
 		}
 	}
-	return launcher
+	picked := codexresume.ResumeLauncher(launcher, argv, found, codexOnRemote(argv))
+	if picked == "codex" {
+		return fallback()
+	}
+	if found && nodekit.CodexArgvInvokesBareCodex(argv) {
+		if unsafe, nativeBin := n.codexCanonicalResumeTarget(); unsafe && nativeBin == "" {
+			return ""
+		}
+	}
+	return picked
 }
 
 // paneOf is the pane bound to session id, "" for none.
@@ -243,6 +336,9 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 			return refusal(codexResumeRefused, "Codex 会话请在电脑上恢复（codex resume）：找不到它的会话记录。", nil)
 		}
 		st.Launcher = n.codexResumeLauncher(ctx, launcher)
+		if st.Launcher == "" {
+			return refusal(codexResumeRefused, "Cannot resume Codex thread safely: the codex wrapper overrides CODEX_HOME or --remote and no verified native Codex binary was found.", nil)
+		}
 		st.Cwd = metaOf(src.home, path).cwd
 	}
 	err := n.resumeOtherWith(ctx, id, st, text, images)
@@ -277,7 +373,7 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 // resumeCodexSession is session.start's resume of a Codex thread that is not running: resumed like a message would
 // resume it, without one unless the start brings its first.
 func (n *Node) resumeCodexSession(ctx context.Context, id, launcher, prompt, mode string) (*proto.Session, error) {
-	defer n.typing.lock(id)() // not while a message to it is resuming it too
+	defer n.execution().Writes().Take(id)() // not while a message to it is resuming it too
 	if a, ok := n.agent(id); ok {
 		if codexModeIsReadOnly(mode) {
 			return nil, readonlyStartUnsupported() // A concurrent start cannot receive new CLI permission flags.

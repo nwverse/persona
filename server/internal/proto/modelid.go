@@ -1,8 +1,10 @@
 package proto
 
 import (
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // MaxModelIDLen bounds a model id Persona passes to an agent (a Bedrock inference-profile ARN is under 200).
@@ -41,6 +43,38 @@ func ValidModelID(id string) bool {
 // alnum: an ASCII letter or digit.
 func alnum(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+}
+
+// Compiled on first use; a contract depends on the standard library only, so not internal/lazyre.
+var (
+	// gatewayNonChatModel matches obvious non-chat / non-text-generation models
+	// (embeddings, TTS/ASR, image/video generation, moderation, rerankers, legacy base
+	// completions) that multi-model gateways may list alongside chat models on /v1/models.
+	gatewayNonChatModel = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)(?:^|[-_/.:])(?:text-embedding|embeddings?|embed|tts|whisper|transcribe|transcription|speech|audio|realtime|dall-?e|imagen|image|image-?gen|midjourney|flux|sdxl|stable-?diffusion|sora|veo|video|moderation|rerank(?:er)?|babbage|davinci)(?:$|[-_/.:])`)
+	})
+	// bareVersionOrTierLeaf reports whether a slash-separated leaf segment carries no
+	// model name of its own (e.g., "embedding/v1", "tts/hd"), so filtering must inspect
+	// the full identifier rather than only the leaf.
+	bareVersionOrTierLeaf = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)^(?:v?\d+(?:[._-]\d+)*|hd|sd|mini|lite|small|medium|large|latest|preview|default|fast|turbo|base)$`)
+	})
+)
+
+// GatewayChatModelID reports whether id from a gateway's /v1/models list is a
+// valid, usable chat model ID.
+func GatewayChatModelID(id string) bool {
+	id = strings.TrimSpace(id)
+	if id == "" || !ValidModelID(id) {
+		return false
+	}
+	target := id
+	if slash := strings.LastIndexByte(id, '/'); slash >= 0 {
+		if leaf := id[slash+1:]; leaf != "" && !bareVersionOrTierLeaf().MatchString(leaf) {
+			target = leaf
+		}
+	}
+	return !gatewayNonChatModel().MatchString(target)
 }
 
 // OneMillionSuffix is the marker a model id carries when it names the 1M context variant ("claude-opus-5-5[1m]").
@@ -247,10 +281,24 @@ func ClampEffort(effort string, supported []string) string {
 	}
 	at := slices.Index(EffortWords, effort)
 	best, bestAt := supported[0], -1
+	weakest, weakestAt := "", -1
 	for _, level := range supported {
-		if i := slices.Index(EffortWords, level); i >= 0 && i <= at && i > bestAt {
+		i := slices.Index(EffortWords, level)
+		if i < 0 {
+			continue
+		}
+		if i <= at && i > bestAt {
 			best, bestAt = level, i
 		}
+		if weakestAt < 0 || i < weakestAt {
+			weakest, weakestAt = level, i
+		}
+	}
+	if bestAt >= 0 {
+		return best
+	}
+	if weakestAt >= 0 {
+		return weakest
 	}
 	return best
 }

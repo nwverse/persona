@@ -11,6 +11,7 @@ package urgentcall
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -23,14 +24,13 @@ import (
 
 // Host is what urgent calls take from the rest of the assistant: the platform's base and routes, and what they ask of
 // the other parts, each the root Service's member it names (docs/server/architecture.md "The assistant root package").
-// The root's urgentcall_wire.go implements it.
+// The root's construction ports live in urgent_call_rules.go, and kernel/assembly implements this interface.
 type Host interface {
 	platform.Base
 	platform.Routes
 
-	// CallCard is ctx with the urgent call's card source (withCard, card_layers.go), which a call's push carries (1
-	// uses).
-	CallCard(ctx context.Context) context.Context
+	// Presence reads live owner presence (at computer, in a meeting) and whether an inbox item was already handled.
+	Presence(ctx context.Context, now time.Time, itemKey string) assistantwire.UrgentCallPresence
 	// ChannelsCopied is Service.channelsCopied: a matter that did not ring, copied to the chat channels (1 uses).
 	ChannelsCopied(machine string, session string, title string, body string)
 	// ChannelsPushed is Service.channelsPushed: a call's push, copied to the chat channels (1 uses).
@@ -69,11 +69,21 @@ type Host interface {
 }
 
 // Component is urgent calls on a Host, with the state the Service held before the move: the loop's wake-up. A Service
-// gets it at its first use (the root's urgentcall_wire.go).
+// gets it at its first use through assembly.NewUrgentCall.
 type Component struct {
 	host Host
-	// urgentWake wakes Loop (urgent_call_loop.go): a call rang.
+	// urgentWake wakes Loop (urgent_call_loop.go): a call rang or a push-first escalation was scheduled.
 	urgentWake chan struct{}
+	// runtimeMu serializes persisted runtime state (outbound context packets, pending escalations, feedback streaks).
+	runtimeMu sync.Mutex
+	// settingsMu serializes CAS read-modify-write updates to assistant.urgent_call settings (R10).
+	settingsMu sync.Mutex
+	// observeMu protects the bounded in-memory retry queue for oncall cards whose initial observation hit a transient store error (MF-2).
+	observeMu    sync.Mutex
+	observeRetry []pendingObserveRetry
+	// observeInFlight holds the keys of the claimed observation retries while they run (claimDueObserveRetries); a key
+	// maps to true once another observation of its card got through meanwhile (clearObserveRetries).
+	observeInFlight map[string]bool
 }
 
 // New is urgent calls on h, with the loop's wake-up the Service made in its New.

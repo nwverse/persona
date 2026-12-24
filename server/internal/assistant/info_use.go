@@ -2,11 +2,11 @@ package assistant
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/infotag"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/privacy"
@@ -84,6 +84,22 @@ func (s *Service) infoTagging(ctx context.Context) bool {
 	return durable && s.infoTagConfigured(ctx)
 }
 
+// infoTagOf is the Service's information tagging. It holds no state (the answers and the waits stay the Service's
+// fields, which the Host hands over), so each use makes it on the Service, also one a test builds as a literal.
+func infoTagOf(s *Service) *infotag.Component {
+	return assembly.NewInfoTag(s, s, assembly.InfoTagPorts{
+		Answers: &s.infoTags,
+		Categories: func() ([]string, int) {
+			return infoCategories, infoCategoriesVersion
+		},
+		ConversationSpace: s.conversationSpace,
+		Models:            s.models,
+		TrackFloor:        s.trackFloor,
+		TrackFocus:        s.trackFocus,
+		Waiting:           &s.infoTagWaiting,
+	})
+}
+
 // infoTagTurnEnded: a turn of conversation sid ended; until it is tagged, the conversation's categories are not known.
 func (s *Service) infoTagTurnEnded(ctx context.Context, sid string) {
 	if sid != "" && s.infoTagging(ctx) {
@@ -100,6 +116,11 @@ func (s *Service) infoTagTurnEnded(ctx context.Context, sid string) {
 // that failed).
 func (s *Service) infoTagTurnStart(ctx context.Context, machine, sid string) {
 	infoTagOf(s).TurnStart(ctx, machine, sid)
+}
+
+// infoTagTurnSettled tags the turn of conversation machine/sid that just ended, as service.go's turnEnded calls it.
+func (s *Service) infoTagTurnSettled(ctx context.Context, machine, sid string) {
+	infoTagOf(s).TurnSettled(ctx, machine, sid)
 }
 
 // trackFloor is what everything from track space carries at least: its default categories (none for the main
@@ -121,6 +142,17 @@ func (s *Service) conversationUse(ctx context.Context, sid string) infoUse {
 	return infoUse{Categories: cats, Known: ok && !s.infoTagWaiting.Has(sid), SourceTrack: space, Rules: s.trackRules(ctx, space)}
 }
 
+// categoryStateIn is the categories of conversation sid in space, as extensionHidesConversation and
+// putConversationCategories read them.
+func (s *Service) categoryStateIn(ctx context.Context, sid, space string, known bool) (cats []string, tagged, ok bool) {
+	return infoTagOf(s).CategoryStateIn(ctx, sid, space, known)
+}
+
+// infoTagFocus is the categories the tagging leans toward in space; the track-settings tests read it.
+func (s *Service) infoTagFocus(ctx context.Context, space string) []string {
+	return infoTagOf(s).Focus(ctx, space)
+}
+
 // exitUse is text's information on its way out of conversation sid of track space (scenes 3, 4, 5 and 7): the
 // categories tagged of the text within infoTagExitTimeout, and its track's default categories. A track already
 // sensitive by default asks no model; with none set up the text carries its track's categories. When the text cannot
@@ -133,27 +165,12 @@ func (s *Service) exitUse(ctx context.Context, text, sid, space string) infoUse 
 
 // exitUseTagged is exitUse together with whether text tagging timed out or failed (privacy.Tag).
 func (s *Service) exitUseTagged(ctx context.Context, text, sid, space string) (infoUse, privacy.Tag) {
-	floor, known := s.trackFloor(ctx, space)
-	info := infoUse{Categories: floor, Known: known, SourceTrack: space, Rules: s.trackRules(ctx, space)}
-	text = strings.TrimSpace(text)
-	if !known || len(floor) > 0 || text == "" {
-		return info, privacy.TagTagged()
-	}
-	cfg, configured := s.infoTagConfig(ctx)
-	if !configured {
-		return info, privacy.TagTagged()
-	}
-	if space == "" && cfg.RunLauncher != "" {
+	cats, known, cliSkipped, tagErr := infoTagOf(s).ExitTag(ctx, text, sid, space, s.infoTagExitBudget(ctx), !s.noInfoTag)
+	info := infoUse{Categories: cats, Known: known, SourceTrack: space, Rules: s.trackRules(ctx, space)}
+	if cliSkipped || tagErr != nil {
 		return info, privacy.TagTimedOut()
 	}
-	budget := s.infoTagExitBudget(ctx)
-	cats, err := infoTagOf(s).Tag(ctx, infoTagClip(text), s.infoTagFocus(ctx, space), budget)
-	if err == nil || modelUnconfigured(err) {
-		info.Categories, _ = normalCategories(append(cats, floor...))
-		return info, privacy.TagTagged()
-	}
-	s.logf("info tag: a text leaving %q: %v", sid, infotag.Failure(err))
-	return info, privacy.TagTimedOut()
+	return info, privacy.TagTagged()
 }
 
 // privacyDecide evaluates outbound text leaving conversation sid of space across boundary through privacy.Decide,
@@ -203,6 +220,11 @@ func infoTagClip(text string) string {
 // exitPolicy is the policy of text leaving conversation sid of track space (exitUse).
 func (s *Service) exitPolicy(ctx context.Context, text, sid, space string) TrackPolicy {
 	return policyOf(s.exitUse(ctx, text, sid, space))
+}
+
+// exitRedacts: text leaving conversation sid of space is redacted on the way out (exitPolicy's Redact).
+func (s *Service) exitRedacts(ctx context.Context, text, sid, space string) bool {
+	return s.exitPolicy(ctx, text, sid, space).Redact
 }
 
 // conversationPolicy is the policy of conversation sid as a whole (conversationUse). The extension side and the

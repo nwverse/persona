@@ -127,32 +127,39 @@ func (c *connector) watch(ctx context.Context) {
 	var check time.Time
 	for {
 		wait := gh.PollDefault
-		if !time.Now().Before(check) && c.pauseLeft() == 0 {
-			a, err := gh.Resolve(ctx, false, gh.Ask, c.tokenNow, c.identify)
-			if ctx.Err() != nil {
-				return
-			}
-			check = time.Now().Add(30 * time.Minute)
-			if err != nil {
-				check = time.Now().Add(time.Minute)
-				c.mu.Lock()
-				if a.Generation() == c.acct.Generation() {
-					c.status = wire.ConnectorStatus{State: wire.ConnectorStateNotSignedIn}
-					if !errors.Is(err, gh.ErrUnauthorized) {
-						c.status.State = wire.ConnectorStateError
+		if finish, ok := c.drain.Begin(); ok {
+			func() {
+				defer finish()
+				if !time.Now().Before(check) && c.pauseLeft() == 0 {
+					a, err := gh.Resolve(ctx, false, gh.Ask, c.tokenNow, c.identify)
+					if ctx.Err() != nil {
+						return
+					}
+					check = time.Now().Add(30 * time.Minute)
+					if err != nil {
+						check = time.Now().Add(time.Minute)
+						c.mu.Lock()
+						if a.Generation() == c.acct.Generation() {
+							c.status = wire.ConnectorStatus{State: wire.ConnectorStateNotSignedIn}
+							if !errors.Is(err, gh.ErrUnauthorized) {
+								c.status.State = wire.ConnectorStateError
+							}
+						}
+						c.mu.Unlock()
+					}
+					_ = c.hub.ConnectorChanged(id, wire.ConnectorScopeInbox)
+				}
+				if c.current().Known() {
+					poll := c.newPoller(gh.DefaultMaxDetails, gh.DefaultCIRecheck)
+					delay, moved, _ := poll.Poll(ctx)
+					wait = max(wait, delay)
+					if c.inbox.TakeLeft() || moved {
+						_ = c.hub.ConnectorChanged(id, wire.ConnectorScopeInbox)
 					}
 				}
-				c.mu.Unlock()
-			}
-			_ = c.hub.ConnectorChanged(id, wire.ConnectorScopeInbox)
-		}
-		if c.current().Known() {
-			poll := c.newPoller(gh.DefaultMaxDetails, gh.DefaultCIRecheck)
-			delay, moved, _ := poll.Poll(ctx)
-			wait = max(wait, delay)
-			if c.inbox.TakeLeft() || moved {
-				_ = c.hub.ConnectorChanged(id, wire.ConnectorScopeInbox)
-			}
+			}()
+		} else {
+			wait = time.Second // paused for package replacement; retry admission after resume
 		}
 		select {
 		case <-ctx.Done():
@@ -173,7 +180,8 @@ func (c *connector) collect(_ context.Context, _ wire.ConnectorParams) (wire.Con
 	write := c.canWrite(account)
 	for _, t := range c.inbox.Collect() {
 		item := wire.ConnectorInboxThing{Thread: t.Thread, Kind: string(t.Kind), Label: t.Label, Title: t.Title, Sender: t.Sender,
-			Preview: t.Preview, Context: t.Context, At: t.At, Last: t.Last, URL: t.URL, ThreadState: string(t.ThreadState), HeadOid: wire.ConnectorCommitOID(t.HeadOID),
+			Preview: t.Preview, Context: t.Context, At: t.At, Last: t.Last, LegacyLast: t.LegacyLast,
+			URL: t.URL, ThreadState: string(t.ThreadState), HeadOid: wire.ConnectorCommitOID(t.HeadOID),
 			ReplyTo: t.ReplyTo, CanReply: write && t.CanReply, Avatar: t.Avatar, Rules: c.triageRules, Tier: t.Tier, Why: t.Why, Done: t.Done, Read: t.Read}
 		for _, tag := range t.Tags {
 			item.Tags = append(item.Tags, wire.ConnectorTag(tag))

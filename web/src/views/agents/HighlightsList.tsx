@@ -34,11 +34,12 @@ import { lazyDialog } from "../LazyOverlay";
 import { LinkTodoDialog } from "../LinkTodoDialog";
 
 const MoveToDirectionDialog = lazyDialog(() => import("../MoveToDirectionDialog").then((m) => m.MoveToDirectionDialog));
-import { type GoFn, GroupCount, type RegFn, type RowMenuFn, Section, SidebarGroup } from "../SidebarParts";
-import { SessionRow } from "../SidebarRows";
+import { type GoFn, GroupCount, type RegFn, rowKey, type RowMenuFn, Section, SidebarGroup } from "../SidebarParts";
+import { useSidebarRows } from "../sidebar-rows-surface";
 import { NeedsCount, ShowMoreRow } from "../SidebarSection";
 import { ListLoading } from "../../ui/ListError";
 import { spaceLabel } from "../../lib/space-name";
+import { useAgentSelection } from "../../lib/agent-selection-context";
 
 const REFRESH_THROTTLE_MS = 5_000;
 
@@ -80,6 +81,7 @@ function HighlightsSection({
   go: GoFn;
   onRowMenu: RowMenuFn;
 }) {
+  const { SessionRow } = useSidebarRows();
   const holds = group.items.some((it) => `s:${it.machine_id}/${it.session_id}` === activeKey);
   const [folded, toggleFolded] = useFolded(`highlights:${group.id}`, group.default_folded, { follow: true, holds });
   const [expandedAll, setExpandedAll] = useState(false);
@@ -102,7 +104,7 @@ function HighlightsSection({
 
   const renderItem = (it: HighlightsItem) => {
     const s = resolveHighlightSession(it, liveByMachine, summaries);
-    const k = `s:${s.machine_id}/${s.session_id}`;
+    const k = rowKey(s);
     const where = [
       machines.length > 1 ? machineWithHub(s.machine_id, [...machines]) : "",
       spaceLabel(s) || baseName(s.cwd),
@@ -205,6 +207,7 @@ export function HighlightsList({
   const timerRef = useRef<number | null>(null);
   const nowMs = useNow(60_000, Boolean(data?.groups.length));
 
+  const selection = useAgentSelection();
   const [rowMenu, setRowMenu] = useState<{ s: Session; anchor: HTMLElement; at?: MenuAt; readSource?: () => Session | undefined } | null>(null);
   const [renaming, setRenaming] = useState<Session | null>(null);
   const [deleting, setDeleting] = useState<Session | null>(null);
@@ -370,6 +373,7 @@ export function HighlightsList({
           onDelete={setDeleting}
           onLinkTodo={setLinkTarget}
           onMoveToDirection={setMoveTarget}
+          onSelectRow={selection?.enter}
         />
       )}
       {renaming && <RenameDialog open session={renaming} onClose={() => setRenaming(null)} />}

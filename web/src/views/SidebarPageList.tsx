@@ -11,11 +11,13 @@ import { chosen, getSidebarPrefs, placePage, removePageGroup, resetSidebarPrefs,
 import { useFolded } from "../lib/use-folded";
 import { useFinePointer } from "../lib/viewport";
 import { Collapse, Menu, SidebarFoldChevron, toast, type MenuItem } from "../ui/atoms";
+
+export const PAGE_FOLD_HEADER_CLASS = "flex min-w-0 items-center gap-2 rounded-row px-2 sidebar-row text-left text-meta text-ink-2 hover:bg-hover hover:text-ink [@media(pointer:coarse)]:min-h-11";
 import { contextMenuProps } from "../ui/context-menu";
 import type { MenuAt } from "../ui/menu-model";
 import { lazyDialog } from "./LazyOverlay";
 import { pageLabel, type GoFn, type NavPage, type RegFn } from "./SidebarParts";
-import { NavRow } from "./SidebarRows";
+import { NavRow } from "./shell/navigation/SidebarRows";
 
 const PageGroupNameDialog = lazyDialog(() => import("./PageGroupNameDialog").then((m) => m.PageGroupNameDialog));
 
@@ -71,7 +73,7 @@ export function resetPagesWithUndo() {
  *  over (`heading`). */
 type PageDrop = { k: string; over?: string; after?: boolean; heading?: string };
 
-/** The 2 px line where a dragged page lands, as the Pinned Agents' (views/Sidebar.tsx PinnedRows; inline: no class for
+/** The 2 px line where a dragged page lands, as the Pinned Agents' (views/shell/navigation/Sidebar.tsx PinnedRows; inline: no class for
  *  the first screen's CSS). */
 const DROP_LINE = { position: "absolute", left: 8, right: 8, height: 2, borderRadius: 1, background: "var(--color-accent)", zIndex: 30, pointerEvents: "none" } as const;
 
@@ -261,7 +263,7 @@ function PageFold({ id, title, pages, activeKey, onMenu, drag, children }: { id:
         {...(onMenu ? contextMenuProps((at) => onMenu(at)) : {})}
         {...drag?.drop}
         style={drag ? { position: "relative" } : undefined}
-        className="flex min-w-0 items-center gap-2 rounded-row px-2 sidebar-row text-left text-meta text-ink-2 hover:bg-hover hover:text-ink [@media(pointer:coarse)]:min-h-11"
+        className={PAGE_FOLD_HEADER_CLASS}
       >
         <span aria-hidden className="flex size-4 shrink-0 items-center justify-center text-ink-3">
           <SidebarFoldChevron open={open} size={11} stroke={2.2} />

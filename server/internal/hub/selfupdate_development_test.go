@@ -1,3 +1,5 @@
+//go:build !hub_shard || hub_update
+
 package hub
 
 import (
@@ -18,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/operations/backup"
@@ -56,7 +59,8 @@ func TestDevelopmentCheckManifestKeepsHubEdition(t *testing.T) {
 			h.build.Edition = edition
 			u := h.upd
 			h.cfg.Update.Development = &update.DevelopmentConfig{Backup: update.DevelopmentBackupConfig{Quiesce: []string{"pause"}, Resume: []string{"resume"}}}
-			candidate := &update.DevelopmentCandidate{Branch: "main", Commit: strings.Repeat("b", 40)}
+			addTestClient(h, &client{device: "old", role: roleFull, meta: clientMeta{Platform: "ios-app", Version: "1.0+2", ClientProtocol: proto.MinClientProtocol, MinHubProtocol: proto.Protocol}})
+			candidate := &update.DevelopmentCandidate{Branch: "main", Commit: strings.Repeat("b", 40), Protocol: proto.Protocol + 1, MinClientProtocol: proto.MinClientProtocol + 1}
 			u.devRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
 				*result.(*update.DevelopmentCandidate) = *candidate
 				return nil
@@ -65,15 +69,13 @@ func TestDevelopmentCheckManifestKeepsHubEdition(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if r.Manifest.Edition != edition.Marker() {
-				t.Fatalf("development manifest edition %q, hub %q", r.Manifest.Edition, edition)
+			if r.Manifest.Edition != edition.Marker() || r.Manifest.Protocol != proto.Protocol+1 || r.Manifest.MinClientProtocol != proto.MinClientProtocol+1 {
+				t.Fatalf("development manifest %+v lost edition %q or resolve floors", r.Manifest, edition.Marker())
+			}
+			if v := u.view(); v.Upgrade == nil || v.Upgrade.Risk != proto.HubUpgradeRiskClientCompatWarning || len(v.Upgrade.AffectedClients) != 1 || u.clientConfirmation == nil {
+				t.Fatalf("pre-build client compat warning/confirmation missing: %+v", v.Upgrade)
 			}
 			assertDevelopmentBinaryEditions(t, r.Manifest)
-			// Reusing the same published candidate must not drop the edition either.
-			again, err := u.checkDevelopment(context.Background())
-			if err != nil || again.Manifest.Edition != edition.Marker() {
-				t.Fatalf("repeated check edition %q: %v", again.Manifest.Edition, err)
-			}
 		})
 	}
 }
@@ -632,8 +634,7 @@ func TestDevelopmentBackupsAPIDistinguishesFailureFromEmptyList(t *testing.T) {
 		}
 		return nil
 	}
-	api := http.NewServeMux()
-	u.routes(api)
+	api := updateTestMux(u)
 	for _, want := range []int{http.StatusConflict, http.StatusOK} {
 		w := httptest.NewRecorder()
 		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/hub/update/backups", nil))
@@ -755,22 +756,6 @@ func TestDevelopmentBackupIsNotAStoppedReleaseSource(t *testing.T) {
 	}
 	if v.Latest == nil || v.Latest.Newer || v.Latest.BackupID != "snapshot-fixture" {
 		t.Fatal("backup selection was lost")
-	}
-}
-
-func TestDevelopmentRejectsUnrebuiltPackagesThatCannotBeSetAside(t *testing.T) {
-	h := newTestHub(t)
-	nodes := t.TempDir()
-	t.Setenv("PERSONA_NODE_BINARIES", nodes)
-	stale := filepath.Join(nodes, "personad-windows-amd64")
-	if err := os.WriteFile(stale, []byte("old package"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(stale+".prev", 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.upd.updateNodes(update.Pending{Nodes: t.TempDir(), FromVersion: "previous-version", Development: &update.DevelopmentCandidate{}}); err == nil {
-		t.Fatal("accepted stale packages that still claim the new version")
 	}
 }
 
@@ -959,16 +944,16 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 					if got := input["platforms"].([]string); !slices.Equal(got, wantPlatforms) {
 						t.Fatalf("unexpected build platforms: %v", got)
 					}
-					artifacts := t.TempDir()
+					artifacts := filepath.Join(dir, "build-fixture", "artifacts")
+					if err := os.MkdirAll(artifacts, 0700); err != nil {
+						return err
+					}
 					script := []byte(fmt.Sprintf("#!/bin/sh\necho %s\necho 'channel release, build %d'\n", input["version"], input["build"]))
 					if failure != "upgrade_policy" {
-						script = bytes.Replace(script, []byte("#!/bin/sh\n"), []byte(`#!/bin/sh
-if [ "$1" = hub ]; then echo '{"format":1,"checks":[]}'; exit; fi
-`), 1)
+						script = bytes.Replace(script, []byte("#!/bin/sh\n"), []byte("#!/bin/sh\nif [ \"$1\" = hub ]; then echo '{\"format\":1,\"checks\":[]}'; exit; fi\n"), 1)
 					}
 					os.WriteFile(filepath.Join(artifacts, "personad-"+runtime.GOOS+"-"+runtime.GOARCH+".gz"), gz(script), 0600)
-					// The prepared feed can include another registered computer's platform.
-					// It must come from this build even when fleet auto-update is off.
+					// Prepared feed includes another computer's platform from this build even when fleet auto-update is off.
 					os.WriteFile(filepath.Join(artifacts, "personad-plan9-arm.gz"), gz([]byte("development node")), 0600)
 					for _, name := range update.ProgramNames {
 						os.WriteFile(filepath.Join(artifacts, name+"-"+runtime.GOOS+"-"+runtime.GOARCH+".gz"), gz(script), 0600)
@@ -1324,7 +1309,7 @@ func TestDevelopmentBackupSettingsRefusedWhileActiveOrFolderChanged(t *testing.T
 				if w := nodePolicyRequest(t, u, http.MethodPut, `{"development_backup_retain":9}`); w.Code != http.StatusConflict {
 					t.Fatalf("retain change during %s -> %d: %s", mode, w.Code, w.Body.String())
 				}
-				if v, _ := getUpdate(t, u); v.Development.BackupRetain != developmentBackupRetainDefault {
+				if v, _ := getUpdate(t, u); v.Development.BackupRetain != updateprogram.DevelopmentBackupRetainDefault {
 					t.Fatalf("retain changed during %s: %d", mode, v.Development.BackupRetain)
 				}
 			})

@@ -1,12 +1,12 @@
 package larkxdm
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +14,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -33,26 +35,38 @@ const (
 // record is one sender+chat conversation. Draft and question are stored only for a pending owner decision;
 // terminal records keep metadata and hashes, not the message body.
 type record struct {
-	Key           string    `json:"key"`
-	ChatID        string    `json:"chat_id"`
-	SenderID      string    `json:"sender_id"`
-	MachineID     string    `json:"machine_id"`
-	SessionID     string    `json:"session_id"`
-	RequestID     string    `json:"request_id"`
-	State         string    `json:"state"`
-	Started       bool      `json:"started,omitempty"`
-	Answering     bool      `json:"-"`
-	Mode          string    `json:"mode"`
-	Review        string    `json:"review,omitempty"`
-	OnReviewError string    `json:"on_review_error,omitempty"`
-	Revision      string    `json:"revision,omitempty"`
-	DecisionID    string    `json:"decision_id,omitempty"`
-	Question      string    `json:"question,omitempty"`
-	Draft         string    `json:"draft,omitempty"`
-	DraftHash     string    `json:"draft_hash,omitempty"`
-	Reason        string    `json:"reason,omitempty"`
-	At            time.Time `json:"at"`
-	ExpiresAt     time.Time `json:"expires_at,omitempty"`
+	Key           string `json:"key"`
+	ChatID        string `json:"chat_id"`
+	SenderID      string `json:"sender_id"`
+	MachineID     string `json:"machine_id"`
+	SessionID     string `json:"session_id"`
+	ToolSession   string `json:"tool_session,omitempty"` // the original process can still ask under the prebound id
+	RequestID     string `json:"request_id"`
+	State         string `json:"state"`
+	Started       bool   `json:"started,omitempty"`
+	Answering     bool   `json:"-"`
+	Mode          string `json:"mode"`
+	Review        string `json:"review,omitempty"`
+	OnReviewError string `json:"on_review_error,omitempty"`
+	// OwnerBoundary is the resolved owner answer boundary for this request (per-visitor rules win over the global
+	// note); it is passed to the review model as data and can only relax business-boundary judgments.
+	OwnerBoundary string `json:"owner_boundary,omitempty"`
+	ReviewPrompt  string `json:"review_prompt,omitempty"`
+	GuestPrompt   string `json:"guest_prompt,omitempty"`
+	HoldNotice    string `json:"hold_notice,omitempty"`
+	// HoldNoticeSent records that the one-time visitor placeholder for this request was durably sent.
+	HoldNoticeSent bool      `json:"hold_notice_sent,omitempty"`
+	ReadOnly       bool      `json:"readonly_tools,omitempty"`
+	FullSession    bool      `json:"full_session,omitempty"`
+	VisitorRules   string    `json:"visitor_rules,omitempty"`
+	Revision       string    `json:"revision,omitempty"`
+	DecisionID     string    `json:"decision_id,omitempty"`
+	Question       string    `json:"question,omitempty"`
+	Draft          string    `json:"draft,omitempty"`
+	DraftHash      string    `json:"draft_hash,omitempty"`
+	Reason         string    `json:"reason,omitempty"`
+	At             time.Time `json:"at"`
+	ExpiresAt      time.Time `json:"expires_at,omitempty"`
 
 	// Workspace research binding and per-request budgets (native guest backend).
 	WorkspaceRevision    string `json:"workspace_revision,omitempty"`
@@ -119,14 +133,41 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	b.mu.Lock()
 	if err := b.load(ctx, h); err != nil {
 		b.mu.Unlock()
-		return err
+		return tellRefusal(ctx, h, turn, "", RecordsUnavailable(err))
 	}
 	rec := b.records[k]
 	if rec != nil && rec.RequestID == requestID && rec.Started && (rec.State == stateAsked || rec.State == stateSent) {
 		b.mu.Unlock()
 		return nil
 	}
-	if rec != nil && rec.State == stateAsked && requestID != rec.RequestID && time.Since(rec.At) < 10*time.Minute {
+	machine := h.MachineID(ctx)
+	idleHours := turn.IdleHours
+	if idleHours <= 0 {
+		idleHours = 24
+	}
+	// Explicit workspace research grants keep their isolated research guest path even when FullSession is on.
+	fullSession := turn.FullSession && turn.WorkspaceRevision == ""
+	checkSession := ""
+	if rec != nil && rec.SessionID != "" && rec.MachineID != "" {
+		busy := rec.State == stateAsked && requestID != rec.RequestID && time.Since(rec.At) < 10*time.Minute
+		reviewDup := rec.State == stateReview && time.Now().Before(rec.ExpiresAt) && rec.RequestID == requestID
+		if !reviewDup && (busy || !needsFreshRecord(rec, machine, idleHours, turn, fullSession)) {
+			checkSession = rec.SessionID
+		}
+	}
+	reusable := true
+	if checkSession != "" {
+		b.mu.Unlock()
+		reusable = h.SessionReusable(ctx, machine, checkSession)
+		b.mu.Lock()
+		rec = b.records[k]
+		if rec != nil && rec.RequestID == requestID && rec.Started && (rec.State == stateAsked || rec.State == stateSent) {
+			b.mu.Unlock()
+			return nil
+		}
+	}
+	sessionGone := checkSession != "" && !reusable && rec != nil && rec.SessionID == checkSession
+	if !sessionGone && rec != nil && rec.State == stateAsked && requestID != rec.RequestID && time.Since(rec.At) < 10*time.Minute {
 		b.mu.Unlock()
 		return &rpc.Error{Code: assistantwire.CodeGuestBusy, Message: "the previous question is still being answered"}
 	}
@@ -138,20 +179,32 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		}
 		supersededDecision, supersededRequest = rec.DecisionID, rec.RequestID
 	}
-	machine := h.MachineID(ctx)
-	idleHours := turn.IdleHours
-	if idleHours <= 0 {
-		idleHours = 24
-	}
-	if rec == nil || rec.SessionID == "" || time.Since(rec.At) > time.Duration(idleHours)*time.Hour ||
-		turn.WorkspaceRevision != "" || rec.WorkspaceRevision != "" {
-		rec = &record{Key: k, ChatID: chatID, SenderID: senderID, SessionID: h.NewSessionID()}
+	if sessionGone || needsFreshRecord(rec, machine, idleHours, turn, fullSession) {
+		// Changing between isolated guest, read-only tier, workspace grant, and full Persona session,
+		// or finding the bound session archived, deleted, or missing on the machine, starts fresh.
+		rec = &record{Key: k, ChatID: chatID, SenderID: senderID, SessionID: s.nextSessionID()}
 		b.records[k] = rec
 	}
 	isNew := rec.SessionID == "" || rec.MachineID == ""
+	// A per-visitor rule text wins over the global owner note; empty means fall back to the global note.
+	ownerNote := strings.TrimSpace(turn.OwnerNote)
+	if rules := strings.TrimSpace(turn.VisitorRules); rules != "" {
+		ownerNote = rules
+	}
 	rec.RequestID, rec.State, rec.Mode = requestID, stateAsked, turn.Mode
 	rec.Started = false
+	// Ownership moved to this request: any in-flight ReplyCall for the previous request must not keep the delivery
+	// lock (its deferred clear matches the old RequestID and will not touch this record).
+	rec.Answering = false
 	rec.Review, rec.OnReviewError = turn.Review, turn.OnReviewError
+	rec.OwnerBoundary = clipRunes(ownerNote, 4000)
+	rec.ReviewPrompt = clipRunes(strings.TrimSpace(turn.ReviewPrompt), 4000)
+	rec.GuestPrompt = clipRunes(strings.TrimSpace(turn.GuestPrompt), 4000)
+	rec.HoldNotice = clipRunes(strings.TrimSpace(turn.HoldNotice), 500)
+	rec.HoldNoticeSent = false
+	rec.ReadOnly = turn.ReadOnlyTools
+	rec.FullSession = fullSession
+	rec.VisitorRules = strings.TrimSpace(turn.VisitorRules)
 	rec.WorkspaceRevision = turn.WorkspaceRevision
 	rec.WorkspaceFailures = 0
 	rec.WorkspaceCalls, rec.WorkspaceBytes = 0, 0
@@ -166,7 +219,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	rec.Question, rec.Draft, rec.DecisionID, rec.DraftHash, rec.Reason = turn.Question, "", "", "", ""
 	if err := b.save(ctx, h); err != nil {
 		b.mu.Unlock()
-		return err
+		return tellRefusal(ctx, h, turn, "", RecordsUnavailable(err))
 	}
 	session := rec.SessionID
 	rec.MachineID = machine
@@ -175,43 +228,154 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		s.supersedeDecision(ctx, supersededDecision, supersededRequest, turn, session)
 	}
 
-	ref, err := s.loadReference(ctx, turn)
-	if err != nil {
-		h.Audit(ctx, "context_refused", "selected_source_unavailable", turn, session)
-		return err
+	// ownerNote was resolved above and stored on the record; the prompt render uses the same value.
+	empty := emptyQuestion(turn.Question)
+	emptyBody := ""
+	if empty {
+		// The empty trigger is often the fixed Chinese /agent or /ask sentence, so a script heuristic on the
+		// question would mislabel it as zh-Hans. This owner-visible placeholder follows the owner/bot locale.
+		emptyBody = i18n.T(h.Lang(ctx), "assistant-feishu.larkx_dm_empty_question_body")
 	}
-	workspace := turn.WorkspaceRevision != ""
-	prompt := prompts.RenderLarkxDMGuestTurn(prompts.LarkxDMGuestTurn{Owner: h.Owner(ctx),
-		Language: answerlang.Of(h.Locale(ctx)), Max: turn.MaxAnswer, Sender: "visitor", RequestID: requestID,
-		Question: turn.Question, Empty: emptyQuestion(turn.Question), Projects: ref.projects,
-		Memories: ref.memories, Published: ref.published, OwnerNote: turn.OwnerNote,
-		Workspace: workspace, WorkspaceTools: turn.WorkspaceTools})
-	if isNew {
-		if workspace {
-			researchTools := append([]string{ReplyTool}, turn.WorkspaceTools...)
-			err = h.StartResearchGuest(ctx, machine, session, k, prompt, researchTools, models.PurposeLarkxGuest)
-		} else {
-			err = h.StartGuest(ctx, machine, session, k, prompt)
-		}
+	renderFullPrompt := func(continuing bool) string {
+		return prompts.RenderLarkxDMFullTurn(prompts.LarkxDMFullTurn{Owner: h.Owner(ctx),
+			Language: answerlang.Of(h.Locale(ctx)), Max: turn.MaxAnswer, RequestID: requestID,
+			Question: turn.Question, Empty: empty, EmptyBody: emptyBody, OwnerNote: ownerNote,
+			Continuing: continuing, CustomPrompt: rec.GuestPrompt})
+	}
+	var prompt string
+	var err error
+	if fullSession {
+		prompt = renderFullPrompt(!isNew)
 	} else {
-		err = h.SendOnce(ctx, machine, session, prompt, "larkxdm:"+requestID)
+		ref, refErr := s.loadReference(ctx, turn)
+		if refErr != nil {
+			h.Audit(ctx, "context_refused", "selected_source_unavailable", turn, session)
+			return tellRefusal(ctx, h, turn, session, refErr)
+		}
+		prompt = prompts.RenderLarkxDMGuestTurn(prompts.LarkxDMGuestTurn{Owner: h.Owner(ctx),
+			Language: answerlang.Of(h.Locale(ctx)), Max: turn.MaxAnswer, Sender: "visitor", RequestID: requestID,
+			Question: turn.Question, Empty: empty, EmptyBody: emptyBody, Projects: ref.projects,
+			Memories: ref.memories, Published: ref.published, OwnerNote: ownerNote,
+			Continuing: !isNew, CustomPrompt: rec.GuestPrompt,
+			ReadOnlyTools: turn.ReadOnlyTools, ReadOnlyToolNames: ReadOnlyToolNames,
+			Workspace: turn.WorkspaceRevision != "", WorkspaceTools: turn.WorkspaceTools})
+	}
+	actualSession := session
+	rotated := false
+	if isNew {
+		var tools []string
+		var purpose string
+		if fullSession {
+			purpose = models.PurposeLarkxGuest
+		} else {
+			tools = StartToolNames(turn.ReadOnlyTools, turn.WorkspaceTools)
+			if len(tools) > 1 || turn.WorkspaceRevision != "" || turn.ReadOnlyTools {
+				purpose = models.PurposeLarkxGuest
+			}
+		}
+		actualSession, err = h.StartGuest(ctx, machine, session, k, prompt, tools, purpose, fullSession)
+	} else {
+		err = h.SendOnce(ctx, machine, map[string]any{"session_id": session, "text": prompt, "client_msg_id": "larkxdm:" + requestID})
+		var mismatch *rpc.Error
+		if fullSession && errors.As(err, &mismatch) && mismatch.Code == "visitor_session_mismatch" {
+			// Pre-upgrade visitor full session lacks the persisted visitor mark on the node; rotate once to a
+			// fresh visitor session instead of staying stuck on visitor_session_mismatch.
+			h.Logf("larkx dm: visitor session %s predates visitor isolation; rotating to a fresh session", session)
+			freshID := s.nextSessionID()
+			b.mu.Lock()
+			if current := b.records[k]; current == rec && current.RequestID == requestID {
+				current.SessionID, current.ToolSession = freshID, ""
+				current.MachineID = machine
+				current.Started = false
+				_ = b.save(ctx, h)
+			}
+			b.mu.Unlock()
+			session = freshID
+			rotated = true
+			actualSession, err = h.StartGuest(ctx, machine, freshID, k, renderFullPrompt(false), nil, models.PurposeLarkxGuest, true)
+		}
 	}
 	if err != nil {
 		b.mu.Lock()
-		rec.State, rec.Reason = "failed", "start_or_send_failed"
-		rec.MachineID = ""
-		_ = b.save(ctx, h)
+		if current := b.records[k]; current == rec && current.RequestID == requestID && current.State == stateAsked {
+			current.State, current.Reason = "failed", "start_or_send_failed"
+			// Only unbind a fresh session that never started; an existing bound session may still be live
+			// (for example, SendOnce timed out during a pre-input auto-compact and later delivered the turn).
+			// Keeping MachineID lets HasFullSession and ReplyCallBySession stay valid and lets the next Start
+			// check SessionReusable before deciding whether to reuse or rebind.
+			if isNew || rotated {
+				current.MachineID = ""
+			}
+			_ = b.save(ctx, h)
+		}
 		b.mu.Unlock()
-		return err
+		return tellRefusal(ctx, h, turn, session, err)
 	}
 	b.mu.Lock()
-	if current := b.records[k]; current != nil && current.RequestID == requestID {
+	// A prepared session can already have switched its reply target before the first turn.
+	changed := fullSession && actualSession != "" && actualSession != session && rec.SessionID != actualSession
+	if current := b.records[k]; current == rec && current.RequestID == requestID {
+		if changed {
+			current.ToolSession = session
+		}
+		current.SessionID = cmp.Or(actualSession, session)
 		current.Started = true
-		_ = b.save(ctx, h)
+		if err = b.save(ctx, h); err != nil && changed {
+			err = RecordsUnavailable(err)
+			current.SessionID, current.ToolSession, current.MachineID, current.Started = session, "", "", false
+			current.State = "failed"
+		}
+	} else if changed {
+		err = errors.New("visitor start superseded before thread binding")
 	}
 	b.mu.Unlock()
+	if changed && err != nil {
+		if wh, ok := h.(WorkspaceHost); !ok || !wh.StopGuestSession(context.WithoutCancel(ctx), machine, actualSession) {
+			h.Logf("larkx dm: could not stop an unbound visitor thread: %v", err)
+		}
+		return tellRefusal(ctx, h, turn, session, err)
+	}
+	session = cmp.Or(actualSession, session)
 	h.Audit(ctx, "triggered", "", turn, session)
 	return nil
+}
+
+func needsFreshRecord(rec *record, machine string, idleHours int, turn assistantwire.LarkxDMGuestTurn, fullSession bool) bool {
+	return rec == nil || rec.SessionID == "" || rec.MachineID == "" || time.Since(rec.At) > time.Duration(idleHours)*time.Hour ||
+		(rec.MachineID != "" && machine != "" && rec.MachineID != machine) ||
+		turn.WorkspaceRevision != "" || rec.WorkspaceRevision != "" ||
+		turn.ReadOnlyTools != rec.ReadOnly || fullSession != rec.FullSession
+}
+
+// HasFullSession reports whether session is an active opt-in full Persona conversation for a private-DM visitor.
+func (s *Service) HasFullSession(ctx context.Context, session string) bool {
+	full, _ := s.FullSession(ctx, session)
+	return full
+}
+
+// fullSession matches only this DM's own two ids, never another member of its visitor tree.
+func (r *record) fullSession(id string) bool {
+	return r != nil && r.FullSession && id != "" && (id == r.SessionID || id == r.ToolSession)
+}
+
+// FullSession is HasFullSession, and the error when the book cannot be read: a caller keeping the owner's data from a
+// visitor takes the session for one then. Without a store there is no book, and no full session.
+func (s *Service) FullSession(ctx context.Context, session string) (bool, error) {
+	if session == "" || s.host == nil || s.host.Store() == nil {
+		return false, nil
+	}
+	b := s.larkxDMBook()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.load(ctx, s.host); err != nil {
+		return false, err
+	}
+	for _, rec := range b.records {
+		if rec.fullSession(session) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (s *Service) supersedeDecision(ctx context.Context, decisionID, oldRequest string, turn assistantwire.LarkxDMGuestTurn, session string) {
@@ -225,7 +389,7 @@ func (s *Service) supersedeDecision(ctx context.Context, decisionID, oldRequest 
 	s.host.Audit(ctx, "review_superseded", "new_question", old, session)
 }
 
-var emptyRequest = regexp.MustCompile(`^（只发了 \S+：看上面的上下文和引用的消息，判断要做什么。）$`) // i18n-ignore: matches larkx's empty-request text
+var emptyRequest = lazyre.New(`^（只发了 \S+：看上面的上下文和引用的消息，判断要做什么。）$`) // i18n-ignore: matches larkx's empty-request text
 
 func emptyQuestion(q string) bool {
 	q = strings.TrimSpace(q)

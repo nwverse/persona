@@ -8,9 +8,10 @@ const InlineField = lazyPage(() => import("./InlineMentionInput").then((m) => m.
 export const preloadInlineField = () => void InlineField.preload().catch(() => {});
 
 /** Plain drafts use the native field. When the first token arrives, keep focus and logical offsets through the swap. */
-export function ComposerField({ inputRef, value, resetKey, label, placeholder, disabled, readOnly, composerInput, onChange,
-  onSelectionChange, onFocus, onBlur, onKeyDown, onPaste, onCompositionStart, onCompositionEnd, ...appearance
-}: InlineMentionInputProps) {
+export function ComposerField({ inputRef, value, resetKey, label, placeholder, disabled: unavailable, keepDraftFocus, readOnly, composerInput, onChange,
+  onSelectionChange, onFocus, onBlur, onRequestEdit, onKeyDown, onPaste, onCompositionStart, onCompositionEnd, ...appearance
+}: InlineMentionInputProps & { keepDraftFocus?: boolean; onRequestEdit?: () => void }) {
+  const disabled = unavailable && !keepDraftFocus;
   const hasTokens = value.some((part) => typeof part !== "string");
   const [inline, setInline] = useState(() => hasTokens && InlineField.ready());
   const plain = useRef<HTMLTextAreaElement>(null);
@@ -24,9 +25,16 @@ export function ComposerField({ inputRef, value, resetKey, label, placeholder, d
     if (plain.current && !hasTokens) return [plain.current.selectionStart, plain.current.selectionEnd];
     return cursor.current;
   };
+  // A preview keeps the editor mounted but hidden. Commit the switch back before focusing it.
+  const refocus = useRef(false);
+  const focus = (options?: FocusOptions) => {
+    if (!onRequestEdit) return (rich.current?.element ?? plain.current)?.focus(options);
+    refocus.current = true;
+    onRequestEdit();
+  };
   useImperativeHandle(inputRef, () => ({
     get element() { return rich.current?.element ?? plain.current; },
-    focus: (options) => (rich.current?.element ?? plain.current)?.focus(options),
+    focus,
     blur: () => (rich.current?.element ?? plain.current)?.blur(),
     selection,
     setSelectionRange: (start, end) => {
@@ -36,7 +44,7 @@ export function ComposerField({ inputRef, value, resetKey, label, placeholder, d
     },
     replaceRange: ([start, end], insert) => {
       if (disabled || readOnly) return;
-      (rich.current?.element ?? plain.current)?.focus({ preventScroll: true });
+      focus({ preventScroll: true });
       if (rich.current) rich.current.replaceRange([start, end], insert);
       else {
         const at = start + editorText(insert).length;
@@ -46,11 +54,28 @@ export function ComposerField({ inputRef, value, resetKey, label, placeholder, d
       }
     },
   }));
+  // React keeps a controlled textarea's defaultValue, its text child, equal to its value, so every key replaced that text
+  // node. Chrome answers a structural change by re-checking the page's `:has()` rules up the tree and restyled the whole
+  // chat under them, about 2,000 elements a key in a long chat (#35531). Nothing here uses the field's default (no form
+  // reset): it reads the live value, so React finds them equal and leaves the text child alone.
+  useLayoutEffect(() => {
+    const el = plain.current;
+    if (!el) return;
+    Object.defineProperty(el, "defaultValue", { configurable: true, get: () => el.value, set: () => {} });
+    return () => { Reflect.deleteProperty(el, "defaultValue"); };
+  }, [inline]);
   useLayoutEffect(() => {
     if (!replacing.current) return;
     replacing.current = false;
     if (!hasTokens) plain.current?.setSelectionRange(...cursor.current);
   }, [value]);
+  useLayoutEffect(() => {
+    if (onRequestEdit || !refocus.current) return;
+    refocus.current = false;
+    const range = selection();
+    focus({ preventScroll: true });
+    rich.current?.setSelectionRange(...range);
+  }, [onRequestEdit]);
   useLayoutEffect(() => {
     if (inline || !hasTokens || !InlineField.ready()) return;
     focused.current = document.activeElement === plain.current;

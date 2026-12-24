@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from "react";
-import { enabledNavItems, useModuleStates } from "../../../core/module-host";
+import { enabledNavItems, moduleOn, useModuleStates } from "../../../core/module-host";
 import { t } from "../../../i18n";
 import { ApiError } from "../../../lib/api";
 import { useLoadedArtifactsEnabled } from "../../../lib/artifacts-availability";
@@ -7,6 +7,7 @@ import { useLoadedExtensionSlot } from "../../../lib/extension-slots";
 import { useChosenManager } from "../../../lib/manager-choice";
 import { useMessagesHome } from "../../../lib/messages-home";
 import {
+  DEFAULT_ROW_DISPLAY,
   isProtectedNavPage,
   resetHiddenNavPages,
   resetSidebarRowDisplay,
@@ -20,19 +21,8 @@ import {
   type SidebarRowDisplayKey,
 } from "../../../lib/sidebar-display";
 import { useSidebarIconMode } from "../../../lib/sidebar-icons";
-import {
-  addPageGroup,
-  arrangeSections,
-  movePage,
-  pageKey as canonicalPageKey,
-  readSidebarOmitted,
-  removePageGroup,
-  renamePageGroup,
-  placePage,
-  sidebarPageEnabled,
-  useSidebarOmitted,
-  type SidebarPrefs,
-} from "../../../lib/sidebar-pages";
+import { arrangeSections, pageKey as canonicalPageKey, readSidebarOmitted, removePageGroup, placePage, sidebarPageEnabled, useSidebarOmitted, type SidebarPrefs } from "../../../lib/sidebar-pages";
+import { addPageGroup, movePage, renamePageGroup } from "../../../lib/sidebar-page-more";
 import { useLoadedStarredCount, useStarredSetting } from "../../../lib/starred-summary";
 import { patchSidebarVisibility } from "../../../lib/start-page";
 import { useStore } from "../../../lib/store";
@@ -105,6 +95,7 @@ export function useAllSidebarPages(): NavPage[] {
     return buildSidebarPages({
       modules: enabledNavItems(), extensionPages, shown: slotManager, colored, split, todosSupported, messagesHome,
       stars: starredSetting && starredSupported ? loadedStars ?? 0 : null, board: boardEnabled, artifactsEnabled,
+      externalReviewEnabled: moduleOn("external-review"),
     });
   }, [
     artifactsEnabled,
@@ -150,6 +141,15 @@ export function useWorkbenchSidebar(sidebarPrefs: SidebarPrefs, applyLocalEdit: 
         : sharedOmittedPages,
     [localHiddenPages, sharedOmittedPages],
   );
+
+  const localOnlyHiddenPages = useMemo(() => {
+    if (!canonicalLocalHidden.size) return canonicalLocalHidden;
+    const out = new Set<string>();
+    for (const k of canonicalLocalHidden) {
+      if (!sharedOmittedPages.has(k)) out.add(k);
+    }
+    return out;
+  }, [canonicalLocalHidden, sharedOmittedPages]);
 
   const unmaskedArrangement = useMemo(() => {
     const { sections, more, keys } = arrangeSections(purePages, sidebarPrefs);
@@ -213,6 +213,39 @@ export function useWorkbenchSidebar(sidebarPrefs: SidebarPrefs, applyLocalEdit: 
     return entries;
   }, [canonicalLocalHidden, pagesByKey, sharedOmittedPages, unmaskedArrangement, purePages, sidebarPrefs, combinedHiddenPages]);
 
+  // In-place editor arrangement: keeps Hub-synced omitted pages (and unchosen/dormant entries)
+  // in their true group and order position so hiding/restoring never jumps rows to a bottom section,
+  // while keeping purely browser-local hidden pages in the dedicated local-masks recovery card.
+  const editorArrangement = useMemo<PageArrangement>(() => {
+    const { sections, more, keys } = arrangeSections(purePages, sidebarPrefs, localOnlyHiddenPages);
+    const base = arrangePageList(sections, more, keys);
+    const presentKeys = new Set<string>([
+      ...base.top.map((p) => p.k),
+      ...base.groups.flatMap((g) => g.pages.map((p) => p.k)),
+      ...base.more.map((p) => p.k),
+    ]);
+    const extraEntries = sharedOmittedEntries.filter((entry) => !presentKeys.has(entry.page.k));
+    if (extraEntries.length === 0) return base;
+
+    const top = [...base.top];
+    const groups = base.groups.map((g) => ({ ...g, pages: [...g.pages] }));
+    const morePages = [...base.more];
+    const nextKeys = [...base.keys];
+    for (const entry of extraEntries) {
+      if (entry.returnDestination === MORE_GROUP) {
+        morePages.push(entry.page);
+      } else if (entry.returnDestination) {
+        const targetGroup = groups.find((g) => g.id === entry.returnDestination);
+        if (targetGroup) targetGroup.pages.push(entry.page);
+        else top.push(entry.page);
+      } else {
+        top.push(entry.page);
+      }
+      if (!nextKeys.includes(entry.page.k)) nextKeys.push(entry.page.k);
+    }
+    return { ...base, top, groups, more: morePages, keys: nextKeys };
+  }, [localOnlyHiddenPages, purePages, sharedOmittedEntries, sidebarPrefs]);
+
   const localHiddenPageEntries = useMemo<HiddenNavEntry[]>(() => {
     if (!localHiddenPages.size) return [];
     const rawByCanonical = new Map<string, string>();
@@ -247,7 +280,7 @@ export function useWorkbenchSidebar(sidebarPrefs: SidebarPrefs, applyLocalEdit: 
   }, [localHiddenPages, pagesByKey, sharedOmittedPages, unmaskedArrangement]);
 
   const localHiddenRowEntries = useMemo(
-    () => SIDEBAR_ROW_META_DESCRIPTORS.filter((entry) => !localRowDisplay[entry.key]),
+    () => SIDEBAR_ROW_META_DESCRIPTORS.filter((entry) => DEFAULT_ROW_DISPLAY[entry.key] && !localRowDisplay[entry.key]),
     [localRowDisplay],
   );
 
@@ -272,9 +305,9 @@ export function useWorkbenchSidebar(sidebarPrefs: SidebarPrefs, applyLocalEdit: 
 
   const handleStepNavPage = useCallback(
     (key: string, direction: -1 | 1) => {
-      applyLocalEdit(() => movePage(navArrangement.keys, key, direction));
+      applyLocalEdit(() => movePage(editorArrangement.keys, key, direction));
     },
-    [applyLocalEdit, navArrangement.keys],
+    [applyLocalEdit, editorArrangement.keys],
   );
 
   const handleCreateNavGroup = useCallback(() => {
@@ -434,6 +467,7 @@ export function useWorkbenchSidebar(sidebarPrefs: SidebarPrefs, applyLocalEdit: 
   return {
     purePages,
     navArrangement,
+    editorArrangement,
     unmaskedArrangement,
     navGroupOptions,
     navPageGroupOf,

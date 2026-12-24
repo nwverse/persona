@@ -40,6 +40,13 @@ func answerOutboundSettingsCard(s *Service, id string, owner bool, answer string
 	return w
 }
 
+// answerEnded reports whether err answers an owner answer as want: no error for "", else the 410 code (#35410) of
+// an approval that ended without applying (approval_stale, approval_not_applied, approval_cancelled).
+func answerEnded(err error, want string) bool {
+	var ended *answeredJustNow
+	return want == "" && err == nil || want != "" && errors.As(err, &ended) && ended.code == want
+}
+
 type preparedTestResult struct {
 	out approvalops.Outcome
 	err error
@@ -76,7 +83,7 @@ func startPreparedTest(t *testing.T, ft *fleetTest, id, replacement string, appl
 		p := ft.s.fleet.interactions[id]
 		ft.s.fleet.mu.Unlock()
 		if p != nil {
-			ft.s.endPrepared(p, "cancelled", "test cleanup")
+			resolveFlow.EndPreparedIfBy(resolvePortFor(ft.s), p, "cancelled", "", "test cleanup", nil, "")
 		}
 	})
 	return done
@@ -228,7 +235,7 @@ func startPreparedInteraction(t *testing.T, ft *fleetTest, ix proto.Interaction,
 		p := ft.s.fleet.interactions[ix.ID]
 		ft.s.fleet.mu.Unlock()
 		if p != nil {
-			ft.s.endPrepared(p, "cancelled", "test cleanup")
+			resolveFlow.EndPreparedIfBy(resolvePortFor(ft.s), p, "cancelled", "", "test cleanup", nil, "")
 		}
 	})
 	return done
@@ -292,9 +299,9 @@ func (e *askTodoEnv) mustEnd(id, answer string) {
 }
 
 // askLater has s1 ask without waiting on s and waits until its card is on the queue.
-func (a *askRig) askLater(t *testing.T, s *Service) proto.Interaction {
+func (a *askRig) askLater(t *testing.T, s *Service, input string) proto.Interaction {
 	t.Helper()
-	args := strings.Replace(askUserArgs, `{"why_owner"`, `{"wait":false,"why_owner"`, 1)
+	args := strings.Replace(input, `{"why_owner"`, `{"wait":false,"why_owner"`, 1)
 	if _, err := s.toolAskUser(context.Background(), "mac", "s1", json.RawMessage(args)); err != nil {
 		t.Fatal(err)
 	}
@@ -801,9 +808,9 @@ func (st *outboundMemoryStore) SetSentAsUserSettlement(_ context.Context, id int
 	if st.failOutcome {
 		return errors.New("outcome write failed")
 	}
-	var through map[string]string
+	through := map[string]any{}
 	_ = json.Unmarshal(st.audit[id-1].LetThrough, &through)
-	wasPending := through["outcome"] == "" || through["outcome"] == "pending"
+	wasPending := through["outcome"] == nil || through["outcome"] == "" || through["outcome"] == "pending"
 	through["outcome"] = outcome
 	st.audit[id-1].LetThrough, _ = json.Marshal(through)
 	if ref := proto.CleanMessageRef(messageRef); ref != "" && st.audit[id-1].MessageRef == "" {

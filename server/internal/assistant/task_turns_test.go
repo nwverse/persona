@@ -887,11 +887,11 @@ func TestCompletionUnheardMeetingTurn(t *testing.T) {
 func unheardMeetingTurn(t *testing.T, s *Service, f *fakeHub, todo Todo) {
 	nodeListed(s, f, turnRow(proto.StatusIdle, 1, ""))
 	sweeps(t, s, todo.ID, 1)
-	if _, err := s.meetingTurnSent("box", "s1", "rec-1", false); err != nil {
+	if _, err := s.meetingHooks().TurnSent(context.Background(), "box", "s1", "rec-1", false); err != nil {
 		t.Fatal(err)
 	}
-	s.meetingTurnStarted("box", "s1", true)
-	if !s.meetingTurnNow("box", "s1") {
+	s.meetingHooks().TurnStarted("box", "s1", true)
+	if !s.meetingHooks().TurnNow("box", "s1") {
 		t.Fatal("no meeting turn marked")
 	}
 	before, mark := todoNow(s, todo.ID), workMark(s, todo.ID)
@@ -1232,4 +1232,22 @@ func TestCompletionAntigravityTurnEndAndRecovery(t *testing.T) {
 			})
 		}
 	})
+}
+
+// #33827 P1: the write-boundary re-read sees a working edge newer than the settled round.
+func TestStaleAcceptRoundRevalidatedAtWork(t *testing.T) {
+	s := newTestService(t, newFakeHub())
+	id, marker, work := "todo_p1_revalidate", time.Now().Add(-time.Hour), time.Now().Add(-59*time.Minute)
+	s.tasks.turns.mu.Lock()
+	s.tasks.turns.loaded = true
+	s.tasks.turns.doc.Turns = map[string]taskTurn{id: {State: turnDone, Work: work, Judged: &turnJudged{}}}
+	s.tasks.turns.mu.Unlock()
+	s.tasks.working[id] = work
+	if err := s.staleAcceptRefusalAtWork(id, reviewAccepted, true, true, &marker); err != nil {
+		t.Fatalf("settled round at current edge must supersede marker: %v", err)
+	}
+	s.tasks.working[id] = time.Now().Add(time.Hour) // a turn start landed after any pre-lock snapshot
+	if err := s.staleAcceptRefusalAtWork(id, reviewAccepted, true, true, &marker); err == nil {
+		t.Fatal("newer working edge at the write boundary must refuse acceptance")
+	}
 }

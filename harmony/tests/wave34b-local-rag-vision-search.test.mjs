@@ -85,7 +85,7 @@ registerHooks({
     if (context.parentURL?.endsWith('/ClientModel.ets')) {
       const realTargets = [
         './Wire', './ClientBootstrap', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore',
-        './HubRepository', './MutationStore', './Compatibility', './InteractionDecision',
+        './HubRepository', './MutationStore', './TaskRouteCompat', './Compatibility', './InteractionDecision',
         './AgentAttention', './SessionArchive', './SessionRelations',
         '../platform/IndexedArchiveStore', '../platform/HubTransport', '../platform/LocalStore',
         '../platform/LocalAiBridge', '../platform/ConfidentialVault', '../platform/AssetStoreUtil', '../platform/CredentialVault'
@@ -165,6 +165,7 @@ registerHooks({
                 async querySql(sql, args = []) {
                   let rows = [];
                   if (sql === 'SELECT key FROM client_state') rows = Array.from(data.keys()).map(k => [k]);
+                  else if (sql.startsWith('SELECT COALESCE')) rows = [[data.get('profiles') || '', data.get('selection_epoch') || '0']];
                   else if (sql.startsWith('SELECT value FROM client_state WHERE key = ?')) {
                     if (data.has(args[0])) rows = [[data.get(args[0])]];
                   }
@@ -202,6 +203,21 @@ registerHooks({
           };
         `
       };
+    }
+    if (url === 'w34b-kit:@kit.CoreFileKit') {
+      return { format: 'module', shortCircuit: true, source: `const files = new Map(); let nextFd = 1; const fdPath = new Map();
+        export const fileIo = { OpenMode: {},
+        accessSync(path) { return files.has(path); },
+        statSync(fd) { const b = files.get(fdPath.get(fd)); return { size: b ? b.byteLength : 0 }; },
+        openSync(path) { const fd = nextFd++; fdPath.set(fd, path); return { fd }; },
+        async open(path) { const fd = nextFd++; fdPath.set(fd, path); return { fd, async lock() {}, unlock() {} }; },
+        readSync(fd, buf) { const b = files.get(fdPath.get(fd)); if (!b) return 0; const n = Math.min(b.byteLength, buf.byteLength); new Uint8Array(buf).set(b.subarray(0, n)); return n; },
+        writeSync(fd, data, opts) { const src = typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data, 0, opts?.length); files.set(fdPath.get(fd), src.slice()); return src.byteLength; },
+        fsyncSync() {},
+        renameSync(oldPath, newPath) { if (files.has(oldPath)) { files.set(newPath, files.get(oldPath)); files.delete(oldPath); } },
+        unlinkSync(path) { files.delete(path); },
+        closeSync(file) { if (file) fdPath.delete(file.fd); },
+        async close(file) { if (file) fdPath.delete(file.fd); } };` };
     }
     if (url === 'w34b-kit:@kit.AssetStoreKit') {
       return {
@@ -386,7 +402,7 @@ registerHooks({
           export class ReplyTranslationOwner {}
           export class SessionWorkspace {}
           export class TranscriptModel { async open() {} close() {} }
-          export const nativePushKit = { diagnosticsSnapshot(){return {status:'idle',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, async inspectToken(){return {status:'unavailable',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, getTokenForCopy(){return '';} };
+          export const nativePushKit = { forgetHub() {}, diagnosticsSnapshot(){return {status:'idle',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, async inspectToken(){return {status:'unavailable',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, getTokenForCopy(){return '';} };
         `
       };
     }
@@ -582,6 +598,79 @@ test('LocalRagEngine: vision scope <=32 alphanumeric, 4000-byte bound, secret re
   assert.equal(rankedVisual[1].imagePath, '/cache/a/notes.png');
   assert.equal(rankedVisual[1].source, 'fallback_metadata');
   assert.equal(rankedVisual.some((h) => h.imagePath.includes('/cache/b/')), false);
+});
+
+test('LocalRagEngine redacts quoted multi-word/JSON secrets, keeps peak VisionKit scores, and avoids UTF-16 surrogate splits', () => {
+  // 1. Quoted multi-word secrets and JSON key-value secrets must be redacted without swallowing sibling JSON fields
+  const redacted = ragCore.redactSecretsForLocalInference(
+    'password="correct horse battery" secret=\'two words here\' {"api_key": "my secret value", "ok": true}'
+  );
+  assert.equal(redacted.redactedText.includes('correct horse battery'), false);
+  assert.equal(redacted.redactedText.includes('two words here'), false);
+  assert.equal(redacted.redactedText.includes('my secret value'), false);
+  assert.equal(redacted.redactedText.includes('"ok": true'), true);
+  assert.equal(redacted.redactionCount, 3);
+
+  // synthesizeExtractiveAnswer must scrub secrets from the returned query field too
+  const scopeA = archiveCore.buildArchiveScope('hubA', 'mgrA', 0);
+  const ans = ragCore.synthesizeExtractiveAnswer({
+    query: 'deploy password="my secret passphrase"',
+    hits: [
+      {
+        scope: scopeA,
+        kind: 'message',
+        refId: 'm-sec',
+        chatKey: archiveCore.encodeArchiveChatKey('conversation', 'm1', 'chat-1'),
+        title: 'a'.repeat(78) + '🚀' + 'tail',
+        body: 'deploy checklist ' + 'b'.repeat(302) + '🚀' + 'tail',
+        timestamp: 2000,
+        score: 80,
+        snippet: 'deploy checklist',
+        ranges: []
+      }
+    ],
+    hubId: 'hubA',
+    managerId: 'mgrA',
+    expectedEpoch: 0
+  });
+  assert.equal(ans.query.includes('my secret passphrase'), false);
+  // Title (max 80) and excerpt (max 320) must not end in a lone high surrogate before '…'
+  const loneHigh = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/;
+  assert.equal(loneHigh.test(ans.citations[0].title), false);
+  assert.equal(loneHigh.test(ans.citations[0].excerpt), false);
+
+  // normalizeVisualQuery must not split a surrogate pair at index 100
+  const normQuery = ragCore.normalizeVisualQuery('a'.repeat(99) + '🚀tail');
+  assert.equal(loneHigh.test(normQuery), false);
+  assert.ok(normQuery.length <= 100);
+
+  // 2. Duplicate visionHits for the same imagePath must keep the highest similarity score
+  const vScope = ragCore.toAlphanumericVisionScope('hubA', 'mgrA');
+  const rankedDup = ragCore.rankVisualSearchHits({
+    query: 'diagram',
+    visionHits: [
+      { imagePath: '/cache/a/arch.jpg', scope: vScope, similarity: 0.91 },
+      { imagePath: '/cache/a/arch.jpg', scope: vScope, similarity: 0.35 }
+    ],
+    manifestEntries: [
+      {
+        imagePath: '/cache/a/arch.jpg',
+        scope: vScope,
+        hubId: 'hubA',
+        managerId: 'mgrA',
+        sessionId: 'chat-1',
+        machineId: 'm1',
+        itemId: 'item-1',
+        title: 'Arch',
+        caption: 'diagram',
+        updatedAt: 1000
+      }
+    ],
+    hubId: 'hubA',
+    managerId: 'mgrA'
+  });
+  assert.equal(rankedDup.length, 1);
+  assert.equal(rankedDup[0].similarity, 0.91);
 });
 
 test('LocalAiBridge: 2in1 localChatModel/rag vs phone/tablet extractive fallback + per-hub vision deleteImage (never clearData)', async () => {
@@ -856,7 +945,7 @@ test('LocalAiBridge: 2in1 localChatModel/rag vs phone/tablet extractive fallback
 
 test('ConfidentialVault & CredentialVault: AssetStoreKit lifecycle, ConfidentialSpace enclave vs deterministic redaction fallback', async () => {
   mockEnv.assetStore.clear();
-  const credVault = new CredentialVault({});
+  const credVault = new CredentialVault({ getApplicationContext: () => ({ filesDir: 'sandbox' }) });
   await credVault.put('hubA', 'device-tok-1');
   assert.equal(await credVault.get('hubA'), 'device-tok-1');
 
@@ -948,7 +1037,7 @@ test('ClientModel: askLocalArchive, searchVisualArchive, scope generation fencin
 
   const model = new ClientModel();
   try {
-    await model.initialize({});
+    await model.initialize({ getApplicationContext: () => ({ filesDir: 'sandbox' }) });
     const profileA = new HubProfile('hubA', 'Hub A', 'https://huba.example.test');
     profileA.hubId = 'hubA';
     profileA.manager = 'mgrA';

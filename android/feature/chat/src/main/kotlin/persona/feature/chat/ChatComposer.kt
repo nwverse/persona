@@ -17,7 +17,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
@@ -129,8 +128,7 @@ fun ChatComposer(
     val context = LocalContext.current
     val currentImageLimits by rememberUpdatedState(imageLimits)
     val performUpload: ComposerAttachmentUpload = upload ?: { uploadService, uploadSession, attachment, onStaged ->
-        uploadAttachment(context, uploadService, uploadSession, attachment, destination = uploadDestination,
-            limits = currentImageLimits, onStaged = onStaged)
+        state.uploadDraftAttachment(context, uploadService, uploadSession, attachment, uploadDestination, currentImageLimits, onStaged)
     }
     val compactShell = useShellSurface && PersonaTheme.style == AppStyle.Glass
     val adaptiveProbePage = "chat:${session.path}"
@@ -140,6 +138,7 @@ fun ChatComposer(
     val filesOnly = stringResource(R.string.chat_composer_files_only)
     val contextOnly = stringResource(R.string.chat_links_context_default)
     SideEffect {
+        state.longImageNote = longImageNote(resources)
         state.photosOnlyText = photosOnly
         state.videosOnlyText = videosOnly
         state.filesOnlyText = filesOnly
@@ -156,7 +155,6 @@ fun ChatComposer(
     var confirmClear by remember { mutableStateOf(false) }
     var cameraDenied by remember { mutableStateOf(false) }
     val focusRequester = remember { androidx.compose.ui.focus.FocusRequester() }
-    val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     // A photo in the draft being marked up (iOS editingIndex); [editOpening] while it is read for the editor.
     var editing by remember { mutableStateOf<ComposerPhotoEdit?>(null) }
@@ -229,8 +227,7 @@ fun ChatComposer(
                                 state.attachments += attachment
                                 attachment.error?.let(onNotice)
                             } else {
-                                val scaled = withContext(Dispatchers.IO) { measurePhotoBytes(context, uri, limits) }
-                                photoCandidates += PhotoCandidate(attachment, scaled)
+                                photoCandidates += withContext(Dispatchers.IO) { pickedPhotoCandidate(context, attachment, uri, limits) }
                             }
                         }
                     } catch (e: CancellationException) { throw e }
@@ -243,7 +240,7 @@ fun ChatComposer(
                     val existing = refreshHeldPhotoSizes(context, state.attachments, limits) { id, bytes ->
                         state.updateAttachment(id) { if (it.scaledBytes == null) it.copy(scaledBytes = bytes) else it }
                     }
-                    val plan = planComposerPhotos(existing, photoCandidates, limits, canSpill = service != null)
+                    val plan = withContext(Dispatchers.IO) { planComposerPhotos(existing, photoCandidates, limits, canSpill = service != null) }
                     if (plan.added.isNotEmpty()) {
                         state.beginEdit()
                         state.attachments += plan.added
@@ -558,14 +555,14 @@ fun ChatComposer(
         expanded = expanded,
         useShellSurface = useShellSurface,
         leading = {
-            ComposerLeadingTools(tools, enabled, sending, compactShell, state.focused, expanded, mentionLabel,
-                onAdd = { menu = ComposerToolsMenu.All }, onHideKeyboard = { focusManager.clearFocus(); keyboard?.hide() },
-                onReference = ::startMention, leading = leading)
+            ComposerLeadingTools(tools, enabled, sending, compactShell, expanded, mentionLabel,
+                onAdd = { menu = ComposerToolsMenu.All }, onReference = ::startMention, leading = leading)
         },
         toolbarEnd = if (tools.keepModelInToolbar) ({ accessModel(tools.showModel) }) else null,
         trailing = {
             ComposerTrailingControls(
-                tools = tools,
+                micInTrailingSlot = tools.micInTrailingSlot,
+                micVisible = tools.micVisible,
                 dictate = dictate,
                 enabled = enabled,
                 sending = sending,

@@ -9,9 +9,13 @@ import {
   type PublicPlacementPatchResult,
   type PublicPlacements,
 } from "../../../lib/ui-placements-client";
-import type { UIPlacementEdit } from "../../../lib/ui-placements-edits";
+import {
+  buildUndoGroupedAdoptionEdit,
+  chunkPlacementOperations,
+  type UIPlacementEdit,
+} from "../../../lib/ui-placements-edits";
 import { effectiveUIPlacements } from "../../../lib/ui-placements-effective";
-import type { UIPlacementFormFactor } from "../../../lib/ui-placements-projection";
+import { scopeLayers, type UIPlacementFormFactor } from "../../../lib/ui-placements-projection";
 import {
   uIPlacementEntryVariantID,
   uIPlacementID,
@@ -20,6 +24,7 @@ import {
   uIPlacementSlotID,
   uIPlacementVariantID,
   type UIPlacementID,
+  type UIPlacementPresetID,
   type UIPlacementScope,
 } from "../../../lib/ui-placements-wire";
 import { toast } from "../../../ui/atoms";
@@ -28,11 +33,13 @@ import {
   buildSingleEditUndo,
   captureLayoutHistoryPayload,
   extractScopeOverrides,
+  extractTimelineOverridesAtScope,
   fingerprintLayoutPayload,
   layoutHistoryStore,
   type LayoutHistoryOwner,
   type LayoutHistoryPayload,
   type LayoutLeafChange,
+  type LayoutTimelineSceneLeaf,
 } from "../interface-layout-history";
 import { applyOptimisticPlacementEdits } from "../interface-layout-model";
 import type { UndoToastItem } from "./UndoToast";
@@ -71,6 +78,11 @@ export function extractLeafChangesFromOps(
   const orderBeforeByRegion = new Map<string, readonly UIPlacementID[] | null>();
   const orderCurrentByRegion = new Map<string, UIPlacementID[]>();
   const adoptedByRegion = new Map<string, UIPlacementID[]>();
+  const timelineBefore = extractTimelineOverridesAtScope(snapshot.layout.timeline, scope);
+  const timelinePositionsBefore = new Map(
+    timelineBefore?.classes?.map((entry) => [entry.class_id, entry.position]),
+  );
+  const timelineChanges = new Map<string, LayoutLeafChange>();
 
   const ensureOrderTrack = (regionId: string) => {
     if (orderCurrentByRegion.has(regionId)) return;
@@ -93,6 +105,12 @@ export function extractLeafChangesFromOps(
   };
 
   for (const op of operations) {
+    if (
+      op.op === "undo_grouped_adoption" ||
+      op.op === "adopt_timeline_baseline"
+    ) {
+      continue;
+    }
     if (op.op === "adopt_recommendation") {
       for (const conf of op.confirmed) {
         if (conf.leaf !== "binding" || !conf.target.id) continue;
@@ -100,6 +118,46 @@ export function extractLeafChangesFromOps(
         if (!list.includes(conf.target.id)) list.push(conf.target.id);
         adoptedByRegion.set(conf.target.region_id, list);
       }
+      continue;
+    }
+
+    if (op.op === "set_timeline_position" || (op.op === "clear_timeline_override" && op.leaf === "position")) {
+      const classId = op.class_id;
+      if (!classId) continue;
+      const key = `timeline_position:${classId}`;
+      const existing = timelineChanges.get(key);
+      const before = existing?.leaf === "timeline_position"
+        ? existing.before
+        : (timelinePositionsBefore.get(classId) ?? null);
+      timelineChanges.set(key, {
+        target: { class_id: classId },
+        leaf: "timeline_position",
+        before,
+        after: op.op === "set_timeline_position" ? op.position : null,
+      });
+      continue;
+    }
+    if (op.op === "set_timeline_scene") {
+      for (const field of ["initial_disclosure", "grouping", "style"] as const) {
+        const value = op[field];
+        if (value === undefined) continue;
+        const key = `timeline_scene:${field}`;
+        const existing = timelineChanges.get(key);
+        const before = existing?.leaf === "timeline_scene"
+          ? existing.before
+          : (timelineBefore?.[field] ?? null);
+        timelineChanges.set(key, { target: { field }, leaf: "timeline_scene", before, after: value });
+      }
+      continue;
+    }
+    if (op.op === "clear_timeline_override") {
+      const field = op.leaf as LayoutTimelineSceneLeaf;
+      const key = `timeline_scene:${field}`;
+      const existing = timelineChanges.get(key);
+      const before = existing?.leaf === "timeline_scene"
+        ? existing.before
+        : (timelineBefore?.[field] ?? null);
+      timelineChanges.set(key, { target: { field }, leaf: "timeline_scene", before, after: null });
       continue;
     }
 
@@ -253,7 +311,7 @@ export function extractLeafChangesFromOps(
     }
   }
 
-  const changes: LayoutLeafChange[] = [...leafMap.values()];
+  const changes: LayoutLeafChange[] = [...leafMap.values(), ...timelineChanges.values()];
   for (const [rawRegionId, afterOrder] of orderCurrentByRegion) {
     const beforeOrder = orderBeforeByRegion.get(rawRegionId) ?? null;
     changes.push({
@@ -279,6 +337,7 @@ export function useWorkbenchPersistence(
   const [privateConflictNotice, setPrivateConflictNotice] = useState<string | null>(null);
   const [pendingUndo, setPendingUndo] = useState<PendingSingleEditUndo | null>(null);
   const [undoing, setUndoing] = useState(false);
+  const [protectedUndoing, setProtectedUndoing] = useState(false);
   const undoSeqRef = useRef(0);
 
   useEffect(() => {
@@ -371,10 +430,14 @@ export function useWorkbenchPersistence(
       operations: readonly UIPlacementEdit[],
       opts?: {
         scope?: "global" | UIPlacementFormFactor | UIPlacementScope;
+        presetId?: UIPlacementPresetID;
         successToast?: string;
         skipHistory?: boolean;
         skipUndo?: boolean;
+        skipOptimistic?: boolean;
         undoLabel?: string;
+        /** Called after each successful batch with the total operations committed so far by this call. */
+        onBatchCommitted?: (committedOperations: number) => void;
       },
     ): Promise<PublicPlacementPatchResult | null> => {
       if (!operations.length) return null;
@@ -407,22 +470,40 @@ export function useWorkbenchPersistence(
         : [];
       const patchOwner = ownerOfSnapshot(snapshot);
 
-      if (onPendingPreview && targetScope === effectiveScope) {
+      if (onPendingPreview && !opts?.skipOptimistic && scopeLayers(effectiveScope).includes(targetScope)) {
         onPendingPreview({
           baseSnapshot: snapshot,
           scope: effectiveScope,
-          snapshot: applyOptimisticPlacementEdits(snapshot, effectiveScope, operations),
+          snapshot: applyOptimisticPlacementEdits(snapshot, targetScope, operations, effectiveScope),
         });
       }
       setSaving(true);
       setConflictNotice(null);
       try {
-        const result = await patchPublicUIPlacements({
-          base: snapshot,
-          formFactor,
-          scope: opts?.scope !== undefined ? opts.scope : explicitPatchScope,
-          operations,
-        });
+        // History restore can legitimately exceed the per-PATCH limit. Small edits keep the exact
+        // single-request path; larger ones run serially and thread each returned revision forward.
+        const batches = chunkPlacementOperations(operations);
+        let patchBase = snapshot;
+        let result: PublicPlacementPatchResult | null = null;
+        let committedOperations = 0;
+        for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
+          result = await patchPublicUIPlacements({
+            base: patchBase,
+            formFactor,
+            scope: opts?.scope !== undefined ? opts.scope : explicitPatchScope,
+            presetId: opts?.presetId,
+            operations: batches[batchIndex]!,
+          });
+          if (result.status !== "saved") break;
+          committedOperations += batches[batchIndex]!.length;
+          opts?.onBatchCommitted?.(committedOperations);
+          if (batchIndex === batches.length - 1) break;
+          patchBase = {
+            ...patchBase,
+            layout: { ...patchBase.layout, revision: result.revision },
+          };
+        }
+        if (!result) return null;
         if (result.status === "saved") {
           clearLegacyDisplayPrefs(operations);
           if (!opts?.skipHistory) {
@@ -606,6 +687,58 @@ export function useWorkbenchPersistence(
     }
   }, [pendingUndo, runPlacementPatch, runPrivatePlacementPatch, undoing]);
 
+  const executeProtectedUndo = useCallback(async (): Promise<PublicPlacementPatchResult | null> => {
+    if (!snapshot || readOnlyReason || protectedUndoing) return null;
+    const undoOp = buildUndoGroupedAdoptionEdit(snapshot);
+    if (!undoOp) return null;
+    const isPresetUndo = Boolean(snapshot.protected_undo?.preset_id);
+    setProtectedUndoing(true);
+    setConflictNotice(null);
+    onPendingPreview?.(null);
+    try {
+      const result = await patchPublicUIPlacements({
+        base: snapshot,
+        formFactor,
+        scope: explicitPatchScope,
+        operations: [undoOp],
+      });
+      if (result.status === "saved") {
+        setPendingUndo(null);
+        toast(
+          t(isPresetUndo ? "settings-ui-layout.protected_undo_preset_done" : "settings-ui-layout.protected_undo_done"),
+          "ok",
+        );
+      } else if (result.status === "conflict") {
+        const msg = t(
+          result.reason === "outcome_unknown"
+            ? "settings-ui-layout.save_failed_reverted"
+            : isPresetUndo
+              ? "settings-ui-layout.protected_undo_preset_conflict"
+              : "settings-ui-layout.protected_undo_conflict",
+        );
+        setConflictNotice(msg);
+        toast(msg, result.reason === "outcome_unknown" ? "error" : "info");
+      } else if (result.status === "read_only") {
+        toast(
+          t(
+            result.reason === "owner_unavailable"
+              ? "settings-ui-layout.readonly_offline_short"
+              : "settings-ui-layout.readonly_unsupported_short",
+          ),
+          "info",
+        );
+      }
+      return result;
+    } catch {
+      const msg = t("settings-ui-layout.save_failed_reverted");
+      setConflictNotice(msg);
+      toast(msg, "error");
+      return null;
+    } finally {
+      setProtectedUndoing(false);
+    }
+  }, [explicitPatchScope, formFactor, onPendingPreview, protectedUndoing, readOnlyReason, snapshot]);
+
   const clearHistory = () => {
     layoutHistoryStore.clearScope(effectiveScope);
     toast(t("settings-ui-layout.history_cleared", { scope: scopeLabelFor(effectiveScope) }), "info");
@@ -615,6 +748,7 @@ export function useWorkbenchPersistence(
     saving, privateSaving, conflictNotice, setConflictNotice, privateConflictNotice, setPrivateConflictNotice,
     runPlacementPatch, runPrivatePlacementPatch, applyLocalEdit,
     pendingUndo, undoing, executeSingleEditUndo, dismissUndo,
+    protectedUndoing, executeProtectedUndo,
     currentPayload, currentPayloadFingerprint, historyEntries, clearHistory,
     removeHistoryEntry: (entryId: string) => layoutHistoryStore.removeEntry(effectiveScope, entryId),
   };

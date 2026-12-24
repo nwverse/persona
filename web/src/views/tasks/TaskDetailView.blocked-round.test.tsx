@@ -46,7 +46,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function render() {
+async function render(ask?: TaskDetailsResponse["task"]["ask"]) {
   vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
     const url = new URL(input, location.origin);
     if (url.pathname === "/api/v1/managers") return Response.json(roster);
@@ -59,7 +59,7 @@ async function render() {
         task: {
           id: taskID("todo_b1"), manager: taskManagerID("assistant"), title: "Book the ryokan", notes: "", phase: "needs_you",
           created_at: asked, updated_at: asked, done_at: null, quiet: false, agents: [],
-          ask: { outcome: "decide", verdict: "Which ryokan?", recommend: "Ryokan Hanami", asked_at: asked, delivery: "blocked", chosen: "Kaede",
+          ask: ask ?? { outcome: "decide", verdict: "Which ryokan?", recommend: "Ryokan Hanami", asked_at: asked, delivery: "blocked", chosen: "Kaede",
             options: [{ label: "Ryokan Hanami", leads_to: "" }, { label: "Kaede", leads_to: "" }] },
         } as TaskDetailsResponse["task"],
         criteria: [], rounds: [], decisions: [], links: [], gates: [], handoffs: [],
@@ -75,6 +75,59 @@ async function render() {
 
 const card = () => host.querySelector<HTMLElement>('[data-testid="task-ask-card"]')!;
 const button = (label: string) => [...card().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === label);
+
+it("shows every scoped finding before answering from task detail", async () => {
+  const ids = Array.from({ length: 30 }, (_, i) => "finding-" + i);
+  const label = "End investigation ".repeat(10).trim();
+  await render({
+    outcome: "decide", verdict: "Keep investigating?", asked_at: asked,
+    options: [{ label, leads_to: "", drops_findings: ids }, { label: "Keep", leads_to: "" }],
+  });
+  const scope = card().querySelector("[data-finding-drop-scope]")!;
+  expect([...scope.querySelectorAll("span")].map((el) => el.textContent)).toEqual(ids);
+  expect(scope.parentElement?.textContent).toContain(label);
+  expect(button(label)).toBeDefined();
+  expect(posts).toEqual([]);
+});
+
+it("renders clickable http(s) links on the task detail ask card", async () => {
+  await render({
+    outcome: "decide", verdict: "Open OAuth page and continue?", asked_at: asked,
+    link: "https://example.com/oauth/bind",
+    options: [{ label: "Authorized, continue", leads_to: "" }, { label: "Cancel", leads_to: "" }],
+  });
+  const anchor = card().querySelector<HTMLAnchorElement>('a[data-decision-link="external"]');
+  expect(anchor).not.toBeNull();
+  expect(anchor?.getAttribute("href")).toBe("https://example.com/oauth/bind");
+  expect(anchor?.getAttribute("target")).toBe("_blank");
+});
+
+it("omits unsafe link schemes on the task detail ask card", async () => {
+  await render({
+    outcome: "decide", verdict: "Unsafe scheme?", asked_at: asked,
+    link: "javascript:alert(1)",
+    options: [{ label: "Continue", leads_to: "" }],
+  });
+  expect(card().querySelector("a[data-decision-link]")).toBeNull();
+});
+
+it("sends the execution permission shown on a pending task with the specific ask answer", async () => {
+  await render({
+    outcome: "decide", verdict: "Begin fixes?", asked_at: asked,
+    options: [
+      { label: "Start fixes", leads_to: "Local changes only", grants_execute: true,
+        execution_permission: { mode: "auto", source: "agent", allowed_modes: ["auto"], revision: "v2" } },
+      { label: "Keep report", leads_to: "" },
+    ],
+  });
+  expect(card().querySelector("[data-execution-permission]")?.textContent).toContain("Local changes only");
+  await act(async () => button("Start fixes")!.click());
+  await flush();
+  expect(posts).toEqual([{
+    path: `/api/v1/tasks/todo_b1/asks/${encodeURIComponent(`todo:decision@${asked}`)}/answer`,
+    body: { option: "Start fixes", execution_mode: "auto", execution_revision: "v2" },
+  }]);
+});
 
 describe("a blocked round on the task page", () => {
   it("says the answer it kept and offers only Send again, Later and Don't handle", async () => {

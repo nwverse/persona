@@ -2,8 +2,6 @@ package node
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -14,10 +12,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/shellcmd"
 	"github.com/nwverse/persona/server/internal/writeboundary"
 )
 
@@ -54,12 +52,13 @@ func (c *codexConn) serve(m codexMessage) {
 }
 
 // detachAssistantForRestart checks the process, its work and any required inventory revision at removal.
-func (n *Node) detachAssistantForRestart(p *assistantProc, tasksRevision *uint64, recovering bool) bool {
+func (n *Node) detachAssistantForRestart(p *assistantProc, tasksRevision *uint64, recovering bool) (detached bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	defer func() { n.retireAuthority(detached, p, true) }() // replacement: retire session only, keep the chain for the successor rebind (#33387 P1); runs after p unlock, while n is held (#33387)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if n.procs[p.id] != p || p.compacting || p.manual || p.releaseCompaction || slices.ContainsFunc(p.written, p.holdsLocked) ||
+	if n.processes.Session(p.id) != p || p.compacting || p.manual || p.releaseCompaction || slices.ContainsFunc(p.written, p.holdsLocked) ||
 		tasksRevision != nil && (p.tasksRevision != *tasksRevision || !p.tasksEmptyLocked()) {
 		return false
 	}
@@ -77,35 +76,7 @@ func (n *Node) detachAssistantForRestart(p *assistantProc, tasksRevision *uint64
 	return true
 }
 
-// codexRequest is the union of the request params the node reads.
-type codexRequest struct {
-	ThreadID   string `json:"threadId"`
-	TurnID     string `json:"turnId"`
-	ItemID     string `json:"itemId"`
-	ApprovalID string `json:"approvalId"`
-	Kind       string `json:"kind"`
-	Reason     string `json:"reason"`
-	Command    string `json:"command"`
-	Cwd        string `json:"cwd"`
-	GrantRoot  string `json:"grantRoot"`
-	ServerName string `json:"serverName"`
-	Message    string `json:"message"`
-	Mode       string `json:"mode"`
-	Meta       struct {
-		Kind       string         `json:"codex_approval_kind"`
-		ToolParams map[string]any `json:"tool_params"`
-	} `json:"_meta"`
-	Questions []struct {
-		ID       string `json:"id"`
-		Header   string `json:"header"`
-		Question string `json:"question"`
-		Options  []struct {
-			Label       string `json:"label"`
-			Description string `json:"description"`
-		} `json:"options"`
-	} `json:"questions"`
-	Permissions json.RawMessage `json:"permissions"`
-}
+type codexRequest = nodekit.CodexRequest
 
 // decide works out the answer to one app-server request.
 func (c *codexConn) decide(ctx context.Context, method string, raw json.RawMessage) (any, error) {
@@ -116,11 +87,13 @@ func (c *codexConn) decide(ctx context.Context, method string, raw json.RawMessa
 	}
 	var r codexRequest
 	_ = json.Unmarshal(raw, &r)
-	mode, _ := n.modesOf(p.id)
-	traex := p.agent == traexAgent
-	if traex {
-		mode = traexPermissionMode(p.origin, mode)
+	if p.model.IsRouter() {
+		if res, denyMsg, handled := nodekit.CodexRouterApproval(method, r.ServerName, r.Meta.Kind); handled {
+			c.tellModel(denyMsg)
+			return res, nil
+		}
 	}
+	mode, _ := n.modesOf(p.id)
 	cwd := firstNonEmpty(r.Cwd, p.cwd) // where the request runs: what the gate and the memory checks go by
 	// The card is the conversation's: placed in its directory, where it started, not a subfolder the request runs in
 	// (identity.CardCwd, #2368).
@@ -131,6 +104,9 @@ func (c *codexConn) decide(ctx context.Context, method string, raw json.RawMessa
 	}
 	switch method {
 	case "item/commandExecution/requestApproval":
+		if p.visitor {
+			return map[string]any{"decision": "decline"}, nil
+		}
 		command := r.Command
 		if c.hasBoundaryApprovals() && !codexModeIsReadOnly(mode) {
 			if policy, generation, known := n.currentWritePolicy(ctx); known && c.takeBoundaryApproval(r.ItemID, r.TurnID, cwd, unwrapShell(command), nil, policy, generation) {
@@ -160,6 +136,9 @@ func (c *codexConn) decide(ctx context.Context, method string, raw json.RawMessa
 		return c.askPhone(ctx, ix, "accept", "accept", "decline"), nil
 
 	case "item/fileChange/requestApproval":
+		if p.visitor {
+			return map[string]any{"decision": "decline"}, nil
+		}
 		c.mu.Lock()
 		paths := append([]string{}, c.files[r.ItemID]...)
 		c.mu.Unlock()
@@ -211,14 +190,10 @@ func (c *codexConn) decide(ctx context.Context, method string, raw json.RawMessa
 		return c.askPhone(ctx, ix, "accept", "accept", "decline"), nil
 
 	case "mcpServer/elicitation/request":
-		if r.Meta.Kind != "mcp_tool_call" {
+		if r.Meta.Kind != "mcp_tool_call" || p.visitor && !compat.IsMCPServer(r.ServerName) {
 			return map[string]any{"action": "decline", "content": nil, "_meta": nil}, nil // forms: nobody to fill them in
 		}
 		accept := map[string]any{"action": "accept", "content": map[string]any{}, "_meta": nil}
-		// Persona's own tools run unasked; the hub asks before the ones that act for the user (mail_send, phone writes).
-		if traex && !c.isTraexPersonaMCP(r.ServerName) {
-			return map[string]any{"action": "decline", "content": nil, "_meta": nil}, nil
-		}
 		if compat.IsMCPServer(r.ServerName) || mode == proto.ModeBypass {
 			return accept, nil
 		}
@@ -236,10 +211,10 @@ func (c *codexConn) decide(ctx context.Context, method string, raw json.RawMessa
 
 	case "item/permissions/requestApproval":
 		deny := map[string]any{"permissions": map[string]any{}, "scope": "turn"}
-		if _, main := n.writeBoundaryMain(p.id); (main || !p.writeLaunchPolicy.IsZero()) && n.codexBoundaryApplies(ctx, p.writeLaunchPolicy) {
+		if p.visitor {
 			return deny, nil
 		}
-		if traex {
+		if _, main := n.writeBoundaryMain(p.id); (main || !p.writeLaunchPolicy.IsZero()) && n.codexBoundaryApplies(ctx, p.writeLaunchPolicy) {
 			return deny, nil
 		}
 		var granted map[string]any
@@ -267,9 +242,6 @@ func (c *codexConn) decide(ctx context.Context, method string, raw json.RawMessa
 		return map[string]any{"permissions": granted, "scope": "turn"}, nil
 
 	case "item/tool/requestUserInput":
-		if traex {
-			return map[string]any{"answers": map[string]any{}}, nil
-		}
 		ix.Kind, ix.ToolName, ix.CanCancel = proto.IxQuestion, "request_user_input", true
 		for _, q := range r.Questions {
 			qq := proto.Question{Question: q.Question, Header: q.Header}
@@ -339,26 +311,10 @@ func withReason(s, reason string) string {
 	return firstNonEmpty(s, reason)
 }
 
-// unwrapShell shortens command text for display. Approval classification uses the original command.
-func unwrapShell(cmd string) string {
-	segs, ok := shellcmd.Split(cmd)
-	if !ok || len(segs) != 1 {
-		return cmd
-	}
-	w := segs[0].Words
-	if len(w) == 3 && (w[1] == "-c" || w[1] == "-lc") {
-		switch filepath.Base(w[0]) {
-		case "sh", "bash", "zsh":
-			return w[2]
-		}
-	}
-	return cmd
-}
+func unwrapShell(cmd string) string { return nodekit.UnwrapShell(cmd) }
 
-// codexInteractionID is stable for one request (a retried request finds its card again).
 func codexInteractionID(session, method, item, approval, server string) string {
-	sum := sha256.Sum256([]byte(session + "\x00" + method + "\x00" + item + "\x00" + approval + "\x00" + server))
-	return "ix_" + hex.EncodeToString(sum[:])[:16]
+	return nodekit.CodexInteractionID(session, method, item, approval, server)
 }
 
 func (n *Node) assistantTitle(id, cwd string) string {

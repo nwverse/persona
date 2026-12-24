@@ -7,13 +7,18 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/infotag"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
+	"github.com/nwverse/persona/server/internal/assistant/privacy"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // memoryMainEntityMax caps the non-sensitive local memory attached automatically to a main-chat turn when the
@@ -32,37 +37,7 @@ const (
 // nonSensitiveExtensionEntries returns the entries from b that conversation session may use and that carry no
 // sensitive category (strictly non-sensitive and known).
 func (s *Service) nonSensitiveExtensionEntries(ctx context.Context, session string, b memoryExtensionBatch, f assembleFor) []memoryExtensionEntry {
-	if len(b.Entries) == 0 {
-		return nil
-	}
-	info := s.memoryExtensionUses(ctx, b.Tagged)
-	var out []memoryExtensionEntry
-	for _, e := range b.Entries {
-		ae := proto.AssistantEntry{
-			ID:          proto.AssistantEntryID(memoryExtensionIDPrefix + e.ID),
-			Text:        e.Text,
-			OriginSpace: e.OriginSpace,
-			Category:    e.Categories,
-			Tag:         e.Tags,
-			Scope:       proto.AssistantEntryScope{Executor: "any", Personal: true},
-			Status:      "active",
-			Where:       e.Where, Who: e.Who, When: e.When, MemoryExtension: e.Source,
-		}
-		ae.Scope.Executor = memoryapp.MemoryExecutor(ae, f.MemoryCheck, f.MemoryRole)
-		if !memoryapp.EntryApplicable(ae, f.MemoryCheck, f.MemoryPlace, f.MemoryMain, f.MemoryRole, f.MemoryNow, f.MemoryTodoClosed) {
-			continue
-		}
-		u := info(ae)
-		if !u.Known || u.sensitive() {
-			continue
-		}
-		rule := usage(u, entryScene(u, f), extensionGrant{})
-		if rule != usageAllow && rule != usageRelevant {
-			continue
-		}
-		out = append(out, e)
-	}
-	return out
+	return memoryapp.SelectEntities(b.Entries, memoryAssembly(f), s.memoryExtensionUses(ctx, b.Tagged), memoryUsage)
 }
 
 func normalizeMemoryLine(text string) string {
@@ -71,14 +46,17 @@ func normalizeMemoryLine(text string) string {
 
 // standingTurnDedup returns a TurnDedup seeded with the standing entries for session,
 // used when entity or leader project sections are invoked outside a Context() pass.
-func (s *Service) standingTurnDedup(ctx context.Context, session string, b memoryExtensionBatch) *memrecall.TurnDedup {
+func (s *Service) standingTurnDedup(ctx context.Context, machine, session string, b memoryExtensionBatch) *memrecall.TurnDedup {
 	d := memrecall.NewTurnDedup()
-	standing := b.standingOnly()
-	if len(standing.Entries) == 0 {
+	b.Entries = s.live.standing.Open(machine, session, "").Select(b.Entries)
+	if len(b.Entries) == 0 {
 		return d
 	}
-	a := s.assembleExtension(ctx, s.assembleForConversation(ctx, session, assembleStanding), standing)
-	for _, e := range a.Entries {
+	f := s.assembleForConversation(ctx, session, memoryapp.RoleStanding)
+	f.renderStanding = true
+	a := s.assembleExtension(ctx, f, b)
+	_, selected := memoryapp.Standing(a.Entries, f.MemoryLang, b.standingBudget(s.memoryExtensionStandingBytes(ctx)))
+	for _, e := range selected {
 		d.Add(string(e.ID), normalizeMemoryLine(e.Text))
 	}
 	return d
@@ -91,12 +69,6 @@ func (s *Service) memoryEntityNonMainOn(ctx context.Context) bool {
 	return ok && v.MemoryEntityNonMain != nil && *v.MemoryEntityNonMain
 }
 
-// entityMemorySection deterministically attaches up to memoryMainEntityMax bytes of relevant non-sensitive
-// extension memory entries (and compact KB contact/chat communication_style notes) when the current user turn
-// mentions high-discriminability entities. With assistant.memory_entity_non_main off (the default) it runs for
-// the main conversation only, byte-for-byte as before; with it on the same function also serves the owner's
-// direction leaders, space/track conversations (including the life space) and ordinary non-main conversations,
-// sharing one budget, ranking and per-turn deduplication path.
 func (s *Service) entityMemorySection(ctx context.Context, machine, session, query string) string {
 	return s.entityMemorySectionWith(ctx, machine, session, query, nil)
 }
@@ -105,77 +77,35 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 	if strings.TrimSpace(query) == "" {
 		return ""
 	}
-	if !memrecall.EntityRecallOpen(s.memoryEntityNonMainOn(ctx), s.isMain(ctx, session)) || !s.ownersPersonal(ctx, machine, session) {
+	if !s.canReadPersonalMemory(ctx, machine, session) {
 		return ""
 	}
-	queryLower := strings.ToLower(query)
-	lang := answerLanguage(s.hello(ctx).Locale)
-	d := prompts.StandingMemory{Language: lang}
-	left := memoryMainEntityMax
-	seenNorm := map[string]bool{}
-	appendLine := func(raw string) bool {
-		line := oneLine(prompts.ContextBody(raw))
-		if line == "" {
-			return false
-		}
-		norm := normalizeMemoryLine(line)
-		if norm == "" || seenNorm[norm] {
-			return false
-		}
-		if len(line) > left {
-			return false
-		}
-		seenNorm[norm] = true
-		left -= len(line)
-		d.Entries = append(d.Entries, prompts.MemoryEntry{Text: line})
-		return true
+	f := s.assembleForConversation(ctx, session, memoryapp.RoleRecall)
+	f.Scene = f.Scene.WithQuery(query)
+	limit := memoryMainEntityMax
+	if f.Scene.InSpace() {
+		limit = 2560
+	} else if !memrecall.EntityRecallOpen(s.memoryEntityNonMainOn(ctx), s.isMain(ctx, session)) {
+		return ""
 	}
-
-	var delivered []proto.AssistantEntry
 	b := s.cachedExtensionMemoryBatch(ctx)
-	if len(b.Entries) > 0 {
-		checkDedup := dedup
-		if checkDedup == nil {
-			checkDedup = s.standingTurnDedup(ctx, session, b)
-		}
-		f := s.assembleForConversation(ctx, session, assembleStanding)
-		visible := s.nonSensitiveExtensionEntries(ctx, session, b, f)
-		byID := map[string]memoryExtensionEntry{}
-		candidates := make([]memrecall.EntityEntry, 0, len(visible))
-		for idx, e := range visible {
-			id := memoryExtensionIDPrefix + e.ID
-			byID[id] = e
-			candidates = append(candidates, memrecall.NewEntityEntry(id, e.Text, e.Tags, e.Rank, idx))
-		}
-		for _, m := range memrecall.MatchEntityEntries(queryLower, candidates, checkDedup, normalizeMemoryLine) {
-			if left == 0 {
-				break
-			}
-			id := m.Entry().ID()
-			text := m.Entry().Text()
-			if f.MemoryCheck {
-				text += memoryapp.ProvenanceTail(byID[id].Where, f.MemoryPlace, f.MemoryMain, f.MemoryLang)
-			}
-			if appendLine(text) {
-				checkDedup.Add(id, normalizeMemoryLine(m.Entry().Text()))
-				delivered = append(delivered, proto.AssistantEntry{ID: proto.AssistantEntryID(id), MemoryExtension: byID[id].Source})
-			}
-		}
+	if dedup == nil {
+		dedup = s.standingTurnDedup(ctx, machine, session, b)
 	}
-
-	if left > 0 {
-		for _, line := range s.mainKBEntityStyleLines(ctx, machine, session, queryLower, lang) {
-			if left == 0 {
-				break
-			}
-			appendLine(line)
+	if f.Scene.InSpace() {
+		b = s.sceneBatch(ctx, f.Scene, true, b)
+	}
+	visible := s.nonSensitiveExtensionEntries(ctx, session, b, f)
+	section, delivered := f.Scene.Dynamic(visible, f.MemoryLang, limit, dedup, normalizeMemoryLine, func(e memoryExtensionEntry) string {
+		if !f.MemoryCheck {
+			return ""
 		}
-	}
-	if len(d.Entries) == 0 {
-		return ""
-	}
+		return e.Provenance(f.MemoryPlace, f.MemoryMain, f.MemoryLang)
+	}, func() []string {
+		return s.mainKBEntityStyleLines(ctx, machine, session, strings.ToLower(query), f.MemoryLang)
+	})
 	s.journalMemory(ctx, session, "", "entity", delivered)
-	return prompts.RenderEntityMemory(d)
+	return section
 }
 
 // mainKBEntityStyleLines returns up to memoryMainKBStyleMaxCount compact communication_style lines
@@ -184,7 +114,7 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 	if s == nil || ctx.Err() != nil {
 		return nil
 	}
-	if s.justMeNow(machine, session) || s.sessionSpacePolicyBlocked(ctx, machine, session) || s.outwardReader(ctx, machine, session) {
+	if s.meetingHooks().JustMeNow(machine, session) || s.sessionSpacePolicyBlocked(ctx, machine, session) || s.outwardReader(ctx, machine, session) {
 		return nil
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, memoryMainKBStyleTimeLimit)
@@ -355,11 +285,214 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 }
 
 func appendSnapshotSection(snapshot, section string) string {
-	if section == "" {
-		return snapshot
+	return textfmt.AppendSection(snapshot, section)
+}
+
+// checkDreamStyleOriginBlocked is the memory dreaming's origin isolation (the Host's OriginBlocked: the style pass, and
+// the filter of the sources the status and the proposals show, ask it), failing closed: the session must be on the
+// owner's own assistant computer and positively verified as personal, not a guest's, an extension's or a Lark agent's,
+// not in a space, not Health, not Just me, with no info tag pending, no excluded Inbox item as its origin, no to-do
+// tied to it in a space or isolated, and no sensitive conversation category. It reads the settings when it runs.
+func (s *Service) checkDreamStyleOriginBlocked(
+	ctx context.Context,
+	machine, session string,
+	visCfg *assistantwire.InboxVisibilityConfig,
+	devices []Device,
+) bool {
+	cfg := s.settings(ctx)
+	if !s.sameMachine(machine, cfg.MachineID) {
+		return true
 	}
-	if snapshot != "" && !strings.HasSuffix(snapshot, "\n") {
-		snapshot += "\n"
+	if s.dreamStyleOriginSessionIsGuest(ctx, session) {
+		return true
 	}
-	return snapshot + section + "\n"
+	originKind, originRef, untrusted := s.dreamStyleOriginSessionInfo(ctx, session)
+	if untrusted {
+		return true
+	}
+	if originKind == OriginInbox && originRef != "" && s.ownerStyleInboxItemIDExcluded(ctx, originRef, visCfg) {
+		return true
+	}
+	if s.infoTagWaiting.Has(session) {
+		return true
+	}
+
+	verifiedPersonal := false
+	if sp, _ := s.selfSpace(ctx, session); sp != "" {
+		return true
+	}
+	dirMach := s.directionMachine(ctx, cfg, session)
+	if cwd := s.callerCwd(ctx, dirMach, session); cwd != "" {
+		if runSpace(proto.Session{Cwd: cwd}) != "" {
+			return true
+		}
+		verifiedPersonal = true
+	}
+	noted, err := s.readNotedSpaces(ctx, []string{session})
+	if err != nil {
+		return true
+	}
+	if sp, ok := noted[session]; ok {
+		if sp != "" {
+			return true
+		}
+		verifiedPersonal = true
+	}
+
+	seenMachines := map[string]bool{}
+	checkMachine := func(mid string) bool {
+		mid = s.canonical(strings.TrimSpace(mid))
+		if mid == "" || seenMachines[mid] {
+			return false
+		}
+		seenMachines[mid] = true
+		if s.meetingHooks().JustMeNow(mid, session) {
+			return true
+		}
+		if c, ok := s.session(ctx, mid, session); ok {
+			if spaceOf(c) != "" || runSpace(c) != "" {
+				return true
+			}
+			if !(s.logicalHistory().IsLogicalOfflineRow(c) && c.Space == "" && c.Cwd == "") &&
+				!(c.Status == proto.StatusOffline && c.Space == "" && c.Cwd == "") {
+				verifiedPersonal = true
+			}
+		}
+		if del, ok, delErr := s.deletedConversation(ctx, mid, session); delErr != nil || (ok && del.Space != "") {
+			return true
+		} else if ok {
+			verifiedPersonal = true
+		}
+		return false
+	}
+	if checkMachine(machine) || checkMachine(cfg.MachineID) || checkMachine(cfg.mainRouteMachine()) || checkMachine(dirMach) {
+		return true
+	}
+	for _, d := range devices {
+		if checkMachine(d.ID) {
+			return true
+		}
+	}
+	if !verifiedPersonal {
+		// Fail closed whenever no authoritative source confirms personal space "".
+		return true
+	}
+
+	// If durable conversation categories exist, reject any conversation carrying sensitive categories
+	// (or fail closed if the category store cannot be read).
+	if st, durable := s.store().(infotag.CategoryStore); durable {
+		rctx, cancel := context.WithTimeout(ctx, infotag.StoreTimeout)
+		rows, catErr := st.InfoCategories(rctx, db.InfoCategoryConversation, []string{session})
+		cancel()
+		if catErr != nil {
+			return true
+		}
+		var cats []string
+		for _, r := range rows[session] {
+			if !r.RemovedByUser {
+				cats = append(cats, r.Category)
+			}
+		}
+		if len(cats) > 0 {
+			norm, _ := normalCategories(cats)
+			if pol := policyOf(infoUse{Categories: norm, Known: true}); pol.NoKBWrite || pol.Redact || pol.ConfirmOutbound {
+				return true
+			}
+		}
+	}
+
+	// Check every Todo (open or completed) tied to this session so a completed health/isolated
+	// task cannot bypass isolation during the daily dream pass.
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return true
+	}
+	var related []Todo
+	s.todos.mu.RLock()
+	for _, t := range s.todos.todos {
+		if t == nil {
+			continue
+		}
+		matched := t.Origin == session || (t.Supervision != nil && t.Supervision.Supervisor == session)
+		if !matched {
+			for _, ag := range t.Agents {
+				if ag.SessionID == session {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			related = append(related, *t)
+		}
+	}
+	s.todos.mu.RUnlock()
+	for _, t := range related {
+		for _, sp := range t.Spaces {
+			if strings.TrimSpace(sp.Space) != "" {
+				return true
+			}
+		}
+		if s.ownerStyleTodoBlocked(ctx, t) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) dreamStyleOriginSessionIsGuest(ctx context.Context, session string) bool {
+	if session == "" {
+		return true
+	}
+	isGuest, err := s.meetingSession().GuestExists(ctx, session)
+	if err != nil {
+		return true
+	}
+	return isGuest
+}
+
+func (s *Service) dreamStyleOriginSessionInfo(ctx context.Context, session string) (origin, ref string, untrusted bool) {
+	b := &s.origins
+	b.mu.Lock()
+	if !s.originsLocked(ctx) {
+		b.mu.Unlock()
+		return "", "", true
+	}
+	o := b.m[session]
+	b.mu.Unlock()
+	if o == nil {
+		return "", "", false
+	}
+	if o.Origin == OriginLarkAgent || o.Origin == OriginExtension || o.Ext != "" {
+		return o.Origin, o.Ref, true
+	}
+	return o.Origin, strings.TrimSpace(o.Ref), false
+}
+
+// memoryDreamStyleKBWriteAllowed is the memory dreaming's check before text may become part of the knowledge base:
+// the write check in ctx, the session's pending info tag and space, and the text's own info tag, failing closed.
+func (s *Service) memoryDreamStyleKBWriteAllowed(ctx context.Context, text, session string) bool {
+	if strings.TrimSpace(text) == "" {
+		return false
+	}
+	if check := kb.WriteCheckOf(ctx); check != nil {
+		if err := check(text); err != nil {
+			return false
+		}
+	}
+	if session != "" {
+		if s.infoTagWaiting.Has(session) {
+			return false
+		}
+		if space, _ := s.selfSpace(ctx, session); space != "" {
+			return false
+		}
+	}
+	// Background dreaming fails closed when info.tag fails or times out, rather than writing untagged
+	// content into the knowledge base.
+	info, tagState := s.exitUseTagged(ctx, text, "", "")
+	if tagState == privacy.TagTimedOut() {
+		return false
+	}
+	pol := policyOf(info)
+	return !pol.NoKBWrite && !pol.Redact
 }

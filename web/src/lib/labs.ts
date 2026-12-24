@@ -2,64 +2,14 @@ import { uiLabPreference } from "./ui-lab-preferences";
 import { localUILabChoice, uiLabStorageKey } from "./labs-catalog";
 import { useSyncExternalStore } from "react";
 import { useStore } from "./store";
+import { usePublicUIPlacements, type PublicPlacements } from "./ui-placements-client";
+import { effectiveUIPlacements } from "./ui-placements-effective";
+import { scopeLayers, webUIPlacementScope } from "./ui-placements-projection";
+import type { FeatureDecision } from "./types";
+import { NARROW, useMedia } from "./viewport";
 
-// Settings › Labs' terminal renderer as this browser keeps it (#9877, docs/web/web.md "Labs"). The Labs page shows it
-// through the generic configuration form (lib/labs-terminal.ts turns it into a Document). Both terminal views read it
-// when they open.
-//
-// Scope: this browser only (localStorage). GPU support differs per browser and machine, so the choice never reaches the
-// hub, another browser, another device or another user, and it grants nothing: it picks between two renderers the page
-// already has.
-//
-// Storage: WebGL keeps the old "1" value. Standard uses "0", which an older build also renders as Standard. With no
-// override the current default applies. Unknown values stay in place until a choice replaces them.
-
-export type TerminalRenderer = "standard" | "webgl";
-export const DEFAULT_TERMINAL_RENDERER: TerminalRenderer = "webgl";
-export const TERMINAL_RENDERER_KEY = "persona.terminal.webgl";
-
-/** Where the value read came from. "invalid": something this build does not recognize was saved (left in place);
- *  "unreadable": this browser does not let the page read its storage. Both read as the default. */
-export type LabSource = "default" | "saved" | "invalid" | "unreadable";
-
-export interface LabState<V> {
-  value: V;
-  source: LabSource;
-  /** What is stored, for telling one saved state from another (null: nothing, or unreadable). */
-  raw: string | null;
-}
-
-export type LabWrite = { ok: true } | { ok: false; reason: "invalid" | "storage" };
-
-/** The renderer chosen, and where that came from. Read it once where a terminal opens. */
-export function readTerminalRenderer(): LabState<TerminalRenderer> {
-  let raw: string | null;
-  try {
-    raw = localStorage.getItem(TERMINAL_RENDERER_KEY);
-  } catch {
-    return { value: DEFAULT_TERMINAL_RENDERER, source: "unreadable", raw: null };
-  }
-  if (raw === "1") return { value: "webgl", source: "saved", raw };
-  if (raw === "0") return { value: "standard", source: "saved", raw };
-  return { value: DEFAULT_TERMINAL_RENDERER, source: raw === null ? "default" : "invalid", raw };
-}
-
-const listeners = new Set<() => void>();
-
-/** Keeps a renderer as an explicit choice. A value the source does not offer is refused. */
-export function writeTerminalRenderer(value: TerminalRenderer): LabWrite {
-  if (value === "webgl") return storeTerminalRenderer("1");
-  if (value === "standard") return storeTerminalRenderer("0");
-  return { ok: false, reason: "invalid" };
-}
-
-export function resetTerminalRenderer(): LabWrite {
-  return storeTerminalRenderer(null);
-}
-
-function storeTerminalRenderer(raw: "0" | "1" | null): LabWrite {
-  return storePreference(TERMINAL_RENDERER_KEY, raw, listeners) ? { ok: true } : { ok: false, reason: "storage" };
-}
+// Browser-kept Labs preferences (docs/web/web.md "Labs"). The terminal renderer switch graduated in #36568: both
+// terminal views always start with WebGL (and fall back as before), and a saved persona.terminal.webgl is not read.
 
 function storePreference(key: string, raw: string | null, subscribers: ReadonlySet<() => void>): boolean {
   try {
@@ -71,11 +21,6 @@ function storePreference(key: string, raw: string | null, subscribers: ReadonlyS
   }
   subscribers.forEach((listener) => listener());
   return true;
-}
-
-/** Called when the choice may have changed: a write here, or another tab of this browser. */
-export function subscribeTerminalRenderer(listener: () => void): () => void {
-  return subscribePreference(TERMINAL_RENDERER_KEY, listeners, listener);
 }
 
 function subscribePreference(key: string, subscribers: Set<() => void>, listener: (event?: StorageEvent) => void): () => void {
@@ -133,38 +78,62 @@ export const reviewReportLab = reviewReportLabPreference.read;
 export const writeReviewReportLab = reviewReportLabPreference.writeLocal;
 export const subscribeReviewReportLab = reviewReportLabPreference.subscribe;
 
-export const TODO_DETAIL_LAYOUT_KEY = uiLabStorageKey("todo_detail_layout");
-export const todoDetailLayoutPreference = uiLabPreference("todo_detail_layout");
-export const todoDetailLayout = todoDetailLayoutPreference.read;
-export const writeTodoDetailLayout = todoDetailLayoutPreference.writeLocal;
-export const subscribeTodoDetailLayout = todoDetailLayoutPreference.subscribe;
-
 export const SIDEBAR_DERIVED_NAV_KEY = "persona.labs.sidebar_derived_nav";
 
 const sidebarDerivedNavListeners = new Set<() => void>();
 
-/** Whether the 3-tab Assistant sidebar & derived work navigation lab is enabled in this browser (#25221). */
-export function sidebarDerivedNav(): boolean {
+/** Whether the 3-tab Assistant sidebar & derived work navigation lab is explicitly set in this browser (`null` when unset). */
+export function localSidebarDerivedNavChoice(): boolean | null {
   try {
-    return localStorage.getItem(SIDEBAR_DERIVED_NAV_KEY) === "1";
+    const raw = localStorage.getItem(SIDEBAR_DERIVED_NAV_KEY);
+    return raw === "1" ? true : raw === "0" ? false : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
-export function writeSidebarDerivedNav(on: boolean): boolean {
-  return storePreference(SIDEBAR_DERIVED_NAV_KEY, on ? "1" : null, sidebarDerivedNavListeners);
+/** Whether the 3-tab Assistant sidebar & derived work navigation is enabled locally in this browser (false when unset). */
+export function sidebarDerivedNav(): boolean {
+  return localSidebarDerivedNavChoice() === true;
+}
+
+export function writeSidebarDerivedNav(on: boolean | null): boolean {
+  return storePreference(
+    SIDEBAR_DERIVED_NAV_KEY,
+    on === null ? null : on ? "1" : "0",
+    sidebarDerivedNavListeners,
+  );
 }
 
 export function subscribeSidebarDerivedNav(listener: () => void): () => void {
   return subscribePreference(SIDEBAR_DERIVED_NAV_KEY, sidebarDerivedNavListeners, () => listener());
 }
 
-/** Whether the 3-tab Assistant sidebar & derived work navigation lab is enabled (#25221): follows the assistant when supported, or this browser otherwise. */
+/** Whether the 3-tab Assistant sidebar & derived work navigation is active: respects saved Interface Layout variants (never switching uncustomized existing layouts silently), otherwise follows assistant.sidebar_derived_nav or the local browser preference. */
 export function useSidebarDerivedNav(): boolean {
   const server = useStore((s) => s.assistant?.sidebar_derived_nav);
-  const local = useSyncExternalStore(subscribeSidebarDerivedNav, sidebarDerivedNav, () => false);
-  return typeof server === "boolean" ? server : local;
+  const features = useStore((s) => s.assistant?.features);
+  const localChoice = useSyncExternalStore(subscribeSidebarDerivedNav, localSidebarDerivedNavChoice, () => null);
+  const placements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW);
+  return sidebarNavChoice(placements, narrow, localChoice, server, features).active;
+}
+
+/** Both the live sidebar and Labs follow the same inherited layout choice. */
+export function sidebarNavChoice(placements: PublicPlacements | undefined, narrow: boolean, localChoice: boolean | null, server?: boolean, features?: FeatureDecision[]) {
+  const scope = webUIPlacementScope(narrow ? "compact" : "regular");
+  const region = "core/navigation.sidebar-conversations";
+  const scopes = scopeLayers(scope);
+  const explicit = placements?.layout.overrides.some((b) => b.region_id === region && scopes.includes(b.scope) && b.variant);
+  const variant = effectiveUIPlacements(placements, scope).find((bucket) => bucket.region_id === region)?.variant;
+  if (variant === "default" || variant === "compact" || (explicit && variant === "three-column")) {
+    return { active: variant === "three-column", fixed: true };
+  }
+  const decision = features?.find((f) => f.id === "sidebar_derived_nav");
+  const active = variant !== "three-column" ? server ?? localChoice === true
+    : decision?.source === "override" ? decision.effective
+    : server === undefined ? localChoice !== false : Boolean(decision) || server;
+  return { active, fixed: false };
 }
 
 // Settings › Labs: graph cards that stay readable at phone width. Local to this browser (localStorage), off by
@@ -199,15 +168,60 @@ export function useGraphNarrowLab(): boolean {
   return useSyncExternalStore(subscribeGraphNarrowLab, graphNarrowLab, () => false);
 }
 
-// Settings › Labs › "Right-hand workspace" (#30419, docs/web/web.md "Side panels"), as the chat header reads it while it
-// draws (the switch is changed on the Labs page, away from any chat). The side panel's tabs (lib/workspace.ts) and the
-// Labs page that writes it (lib/labs-workspace.ts) spell the same key in their lazy parts; a test holds the three equal.
-export const WORKSPACE_LAB_KEY = "persona.labs.side_workspace";
+// Read on mouse release so a change in any tab applies to the next selection.
+export const SELECTION_AUTOFOCUS_KEY = "persona.labs.selection_autofocus";
+const selectionAutofocusListeners = new Set<() => void>();
 
-export function workspaceLab(): boolean {
+export function selectionAutofocusLab(): boolean {
   try {
-    return localStorage.getItem(WORKSPACE_LAB_KEY) === "1";
+    return localStorage.getItem(SELECTION_AUTOFOCUS_KEY) === "1";
   } catch {
     return false;
   }
+}
+
+export function writeSelectionAutofocusLab(on: boolean | null): boolean {
+  return storePreference(SELECTION_AUTOFOCUS_KEY, on === null ? null : on ? "1" : "0", selectionAutofocusListeners);
+}
+
+export function subscribeSelectionAutofocusLab(listener: () => void): () => void {
+  return subscribePreference(SELECTION_AUTOFOCUS_KEY, selectionAutofocusListeners, listener);
+}
+
+export function useSelectionAutofocusLab(): boolean {
+  return useSyncExternalStore(subscribeSelectionAutofocusLab, selectionAutofocusLab, () => false);
+}
+
+export const WORKSPACE_LAB_KEY = uiLabStorageKey("side_workspace");
+const workspacePreference = uiLabPreference("side_workspace");
+export const workspaceLab = workspacePreference.read;
+export function useWorkspaceLab(): boolean {
+  return useSyncExternalStore(workspacePreference.subscribe, workspaceLab, () => false);
+}
+
+// Settings › Labs › Direction question outline (#38708). Local to this browser and off by default: off, Overview keeps
+// its follow-up list and digest, and no conversation, direction page or message bar draws the outline or asks the hub
+// for it. lib/labs-direction-outline.ts draws the switch.
+export const DIRECTION_OUTLINE_LAB_KEY = "persona.labs.direction_outline";
+const directionOutlineListeners = new Set<() => void>();
+
+/** Whether the direction outline lab is on in this browser; unset, unknown or unreadable values read as off. */
+export function directionOutlineLab(): boolean {
+  try {
+    return localStorage.getItem(DIRECTION_OUTLINE_LAB_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function writeDirectionOutlineLab(on: boolean): boolean {
+  return storePreference(DIRECTION_OUTLINE_LAB_KEY, on ? "1" : null, directionOutlineListeners);
+}
+
+export function subscribeDirectionOutlineLab(listener: () => void): () => void {
+  return subscribePreference(DIRECTION_OUTLINE_LAB_KEY, directionOutlineListeners, () => listener());
+}
+
+export function useDirectionOutlineLab(): boolean {
+  return useSyncExternalStore(subscribeDirectionOutlineLab, directionOutlineLab, () => false);
 }

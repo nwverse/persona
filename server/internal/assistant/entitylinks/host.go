@@ -14,14 +14,13 @@ import (
 	"context"
 	"net/http"
 
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Host is what the entity graph takes from the rest of the assistant: the platform's base and its routes, and what it
-// asks of the other parts in its own words (docs/server/architecture.md "The assistant root package"). The root's
-// entitylinks_wire.go implements it.
+// asks of the other parts in its own words (docs/server/architecture.md "The assistant root package").
+// kernel/assembly supplies it, with the routes backed by kernel/seam; the root has no wire file of its own.
 type Host interface {
 	platform.Base
 	platform.Routes
@@ -33,9 +32,6 @@ type Host interface {
 	// and conversation lists decide it: an assistant conversation by its own categories, another session by the space
 	// it works in.
 	HidesSession(ctx context.Context, c proto.Session) bool
-	// Models is the assistant's models. The graph is read and written under their configuration's lock
-	// (LockModels), the one the settings tool's model entries hold too.
-	Models() *models.Component
 	// TodoWriter says whether r may change the graph: a full device, or an extension's token (the hub relays an
 	// extension's request only to the routes its granted scopes open).
 	TodoWriter(r *http.Request) bool

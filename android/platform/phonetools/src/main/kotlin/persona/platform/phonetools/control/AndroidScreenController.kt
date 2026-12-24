@@ -33,10 +33,17 @@ internal class AndroidScreenController(
     private val serviceProvider: () -> PhoneControlAccessibilityService? = { PhoneControlAccessibilityService.instance.value },
     private val virtualDisplay: PhoneControlVirtualDisplay? = null,
     private val shellProvider: () -> IPhoneControlShell? = { null },
+    /**
+     * Verified IME-commit seam, defaulting to the service extension. Tests inject a recorder to
+     * prove a refused named-ref branch never reaches the IME writer (no write into another field).
+     */
+    private val imeCommit: ImeCommitFn = defaultImeCommit,
     private val actionSettleMs: Long = ACTION_SETTLE_MS,
     private val launchSettleMs: Long = LAUNCH_SETTLE_MS,
     private val emptyTreeRetryDelayMs: Long = EMPTY_TREE_RETRY_DELAY_MS,
     private val virtualFrameRetryDelayMs: Long = VIRTUAL_FRAME_RETRY_DELAY_MS,
+    private val pasteKeySettleMs: Long = PASTE_KEY_SETTLE_MS,
+    private val pasteReadbackRetryMs: Long = PASTE_READBACK_RETRY_MS,
 ) : ScreenPort {
 
     private val nodeCache = ConcurrentHashMap<String, List<CollectedNode>>()
@@ -117,7 +124,14 @@ internal class AndroidScreenController(
                 collected.topPackage
                     ?: runCatching { a11y.rootInActiveWindow?.packageName?.toString() }.getOrNull()
             }
-            windowId = topPkg?.let { windows.textWindow(it) }
+            // Anchor to the window that actually owns the focused editable field when the tree
+            // exposes exactly one owner window for it; window isFocused can be false on the owner
+            // app while the IME holds focus (OEM behavior). A focused editable outside an owner
+            // application window (system/other-app window) must never anchor the target there, and
+            // several focused editables in distinct windows are ambiguous -> fall back to the
+            // deterministic owner-window heuristic rather than silently picking one.
+            windowId = focusedEditableWindowId(collected.nodes, windows, topPkg)
+                ?: topPkg?.let { windows.textWindow(it) }
             // A screen in transition can briefly report nothing: retry a couple of times before answering empty.
             if (collected.nodes.isNotEmpty() || !topPkg.isNullOrBlank() || attempt >= EMPTY_TREE_RETRY_COUNT) break
             attempt++
@@ -275,64 +289,173 @@ internal class AndroidScreenController(
         authorize: (ActionRiskContext) -> Boolean,
     ): ActionOutcome = withContext(Dispatchers.IO) {
         val failed = ActionOutcome.Failed("Text target unavailable or changed; hand to user")
-        val target = textTarget?.takeIf { it.snapshotId == snapshotId } ?: return@withContext failed
-        val nodes = nodeCache[snapshotId] ?: return@withContext failed
         val a11y = requireA11y()
         val targetDisplay = activeDisplayId
+        val target = textTarget?.takeIf { it.snapshotId == snapshotId }
+        if (target == null) {
+            // Surface the real window topology through the extension's now-preserved detail so an
+            // OEM focus quirk (e.g. the IME being the only focused window) is diagnosable remotely.
+            val topology = runCatching { a11y.windowsOnDisplay(targetDisplay).windowFocusSummary() }
+                .getOrDefault("windows_unavailable")
+            return@withContext ActionOutcome.Failed(
+                "Text target unavailable or changed; hand to user [target_not_built $topology]",
+            )
+        }
+        val nodes = nodeCache[snapshotId]
+            ?: return@withContext ActionOutcome.Failed("Text target unavailable or changed; hand to user [node_cache_missing]")
         val onVirtual = isOnVirtualDisplay()
         val vd = virtualDisplay
         val actionContext = coroutineContext
         fun allowed(risk: ActionRiskContext) = actionContext.isActive && textTarget === target &&
             target.fresh(SystemClock.elapsedRealtime()) &&
             serviceProvider() === a11y && PhoneControlGateState.isMasterEnabled() && authorize(risk)
-        fun freshScreen(): CollectedScreen? {
+        fun freshScreen(requireUiHash: Boolean = true): CollectedScreen? {
             val windows = a11y.windowsOnDisplay(targetDisplay)
-            if (windows.textWindow(target.owner) != target.windowId) return null
+            if (!windows.isOwnerApplicationWindow(target.owner, target.windowId)) return null
             val w = if (onVirtual && vd != null) vd.currentWidth else context.resources.displayMetrics.widthPixels
             val h = if (onVirtual && vd != null) vd.currentHeight else context.resources.displayMetrics.heightPixels
-            return ScreenTreeCollector.collect(windows, w, h, context.packageName)
-                .takeIf { it.topPackage == target.owner && it.uiHash == target.uiHash }
+            val collected = ScreenTreeCollector.collect(windows, w, h, context.packageName)
+                .takeIf { it.topPackage == target.owner } ?: return null
+            // The full-tree hash includes unrelated moving content (recommendation feeds, animated
+            // placeholders, focus flags and keyboard-driven resize). Requiring it to be identical
+            // between observe and write rejected legitimate search fields (e.g. Xianyu) while the
+            // named target stayed the same. The strict hash gate stays for the editor-identity path;
+            // a named-ref write re-validates the node itself below.
+            return collected.takeIf { !requireUiHash || it.uiHash == target.uiHash }
         }
+        fun fail(reason: String): ActionOutcome = ActionOutcome.Failed(reason)
+        // The verified IME-connection write is the generic CJK/custom-view path. It resolves the live
+        // editor itself and enforces owner, sensitivity, gate and readback. For a named ref it also
+        // requires positive evidence that the live editor IS that node (focus flag or fieldId match)
+        // via [binding], so it can never write into a different focused composer. IME-connection
+        // writes follow the system input target rather than [targetDisplay], so they are restricted to
+        // the foreground display; virtual-display CJK needs its own issue/evidence.
+        suspend fun imeWrite(binding: NamedEditorBinding?): Boolean =
+            !onVirtual && Build.VERSION.SDK_INT >= 33 &&
+                imeCommit.commit(
+                    service = a11y,
+                    owner = target.owner,
+                    windowId = target.windowId,
+                    displayId = targetDisplay,
+                    text = text,
+                    authorize = ::allowed,
+                    freshScreen = { freshScreen(requireUiHash = false) },
+                    binding = binding,
+                )
+        fun namedBinding(node: AccessibilityNodeInfo): NamedEditorBinding =
+            NamedEditorBinding(
+                node = node,
+                owner = target.owner,
+                expectedViewId = resolveViewIdInt(node, target.owner),
+                expectedViewIdName = node.viewIdResourceName,
+            )
+        val namedRef = !ref.isNullOrBlank()
         try {
             val node = if (ref != null) {
                 editableTarget(nodes, ref, { it.acceptsDirectText() }, ::findEditableDescendant)
-                    ?: return@withContext failed
             } else {
                 nodes.singleOrNull { it.element.editable && it.element.focused }?.node
             }
+            if (node == null) {
+                if (namedRef) {
+                    // A named ref that does not resolve (unknown/stale id, or a non-editable control
+                    // with no editable descendant) must NEVER fall back to the currently focused
+                    // editor: that could be a different composer in the same app. Fail closed.
+                    return@withContext fail(
+                        "input target ref not found or not editable; refused to write another focused field",
+                    )
+                }
+                // No ref names a field: the caller asked for the current focused editor. The verified
+                // foreground IME path is safe here (unbound). Virtual display stays on the strict
+                // search path / shell only.
+                if (imeWrite(null)) {
+                    delay(TEXT_SETTLE_MS)
+                    return@withContext ActionOutcome.Ok("Entered text via IME")
+                }
+            }
             val outcome = if (node != null) {
-                val screen = freshScreen() ?: return@withContext failed
+                // A named target is re-validated node-by-node below; the whole-tree hash also covers
+                // unrelated animated content and IME-driven resize, so do not gate this path on it.
+                // The relaxation is documented in the PR; node identity/owner/focus/readback are the
+                // actual safety checks.
+                val screen = freshScreen(requireUiHash = false)
+                    ?: return@withContext fail("input target window or package changed")
                 val wasFocused = node.isFocused
-                if (!node.refresh() || wasFocused != node.isFocused ||
-                    (!wasFocused && screen.nodes.any { it.element.focused && it.element.editable })
-                ) return@withContext failed
+                if (!node.refresh()) return@withContext fail("input target node expired")
+                // Only a focus LOSS (observed focused, live unfocused) means the target moved away.
+                // A false->true correction is the OEM stale-flag case this fix targets: the same
+                // named node is now provably focused, so continue into the focused write path.
+                if (wasFocused && !node.isFocused) return@withContext fail("input target focus changed")
                 fun valid(): Boolean {
-                    if (!node.refresh() || node.windowId != target.windowId || node.packageName?.toString() != target.owner ||
+                    if (!node.refresh() || node.packageName?.toString() != target.owner ||
+                        !a11y.windowsOnDisplay(targetDisplay).isOwnerApplicationWindow(target.owner, node.windowId) ||
                         !node.isEnabled || !node.isVisibleToUser || !node.acceptsDirectText() || node.isSensitiveField() ||
-                        !safeTextTarget(node.inputType, node.targetLabel()) ||
-                        a11y.windowsOnDisplay(targetDisplay).textWindow(target.owner) != target.windowId
+                        !safeTextTarget(node.inputType, node.targetLabel())
                     ) return false
                     return allowed(ActionRiskContext("input_text", node.targetLabel(), node.viewIdResourceName.orEmpty(),
                         target.owner, screen.visibleTexts, screen.hasPasswordField))
                 }
                 // ACTION_SET_TEXT already replaces the entire value. Do not clear separately:
                 // a failed second action would leave the original field empty.
-                if (!valid() || wasFocused != node.isFocused) return@withContext failed
+                if (!valid()) return@withContext fail("input target validation failed")
+                if (!node.isFocused) {
+                    // Explicit ambiguity guard: the tree shows a different editable field holding
+                    // focus, so the IME connection belongs to that field. Custom views may not expose
+                    // the focused flag, so the binding check below remains the authoritative proof.
+                    if (screen.nodes.any { it.element.focused && it.element.editable }) {
+                        return@withContext fail("another editable field took focus")
+                    }
+                    // The node focus flag can be stale on OEM builds while the IME editor is the live
+                    // target. The IME path is allowed only when positive evidence binds that editor to
+                    // THIS named node (fresh focus or fieldId/viewId match); otherwise fail instead of
+                    // writing some other focused composer.
+                    val binding = if (namedRef) namedBinding(node) else null
+                    if (imeWrite(binding)) {
+                        delay(TEXT_SETTLE_MS)
+                        return@withContext ActionOutcome.Ok("Entered text via IME")
+                    }
+                    return@withContext fail(
+                        if (namedRef) "input target not focused and live IME editor could not be bound to the named field"
+                        else "input target not focused and IME commit unverified",
+                    )
+                }
                 val setOk = a11y.setNodeText(node, text, clearFirst = false) { valid() && node.isFocused }
                 if (!setOk) {
-                    val shell = if (onVirtual) shellProvider() else null
-                    val injected = shell != null &&
-                        node.text.isNullOrEmpty() &&
-                        PhoneControlShellService.isValidInjectText(text) &&
-                        valid() &&
-                        node.isFocused &&
-                        runCatching { shell.injectText(targetDisplay, text) }.getOrDefault(false)
-                    if (!injected) return@withContext failed
+                    when {
+                        // Virtual display: only the privileged shell can inject ASCII text. The IME
+                        // InputConnection follows the system input target, not this display, so CJK
+                        // virtual-display entry is excluded until a dedicated issue/evidence exists.
+                        onVirtual -> {
+                            val shell = shellProvider()
+                            val injected = shell != null &&
+                                node.text.isNullOrEmpty() &&
+                                PhoneControlShellService.isValidInjectText(text) &&
+                                valid() &&
+                                node.isFocused &&
+                                runCatching { shell.injectText(targetDisplay, text) }.getOrDefault(false)
+                            if (!injected) {
+                                return@withContext fail("ACTION_SET_TEXT rejected and virtual-display entry unverified")
+                            }
+                        }
+                        // Foreground custom search views often skip ACTION_SET_TEXT but still accept
+                        // commitText on the live IME connection (CJK included); verify by readback.
+                        Build.VERSION.SDK_INT >= 33 -> {
+                            val binding = if (namedRef) namedBinding(node) else null
+                            val imeOk = imeWrite(binding)
+                            if (!imeOk) {
+                                return@withContext fail(
+                                    if (namedRef) "ACTION_SET_TEXT rejected and IME editor not bound to the named field"
+                                    else "ACTION_SET_TEXT rejected and IME commit unverified",
+                                )
+                            }
+                        }
+                        else -> return@withContext fail("ACTION_SET_TEXT rejected by target field")
+                    }
                 }
                 ActionOutcome.Ok("Entered text")
             } else {
                 if (onVirtual || Build.VERSION.SDK_INT < 33 || ref != null || nodes.any { it.element.editable } ||
-                    !a11y.commitSearch(target, text, ::allowed, ::freshScreen)
+                    !a11y.commitSearch(target, text, ::allowed) { freshScreen() }
                 ) return@withContext failed
                 ActionOutcome.Ok("Text entry verified")
             }
@@ -345,6 +468,241 @@ internal class AndroidScreenController(
         } finally {
             if (textTarget === target) textTarget = null
         }
+    }
+
+    override suspend fun pasteVerified(
+        ref: String?,
+        snapshotId: String?,
+        expectedSha256: String,
+        expectedNonce: String?,
+        authorize: (ActionRiskContext) -> Boolean,
+    ): ActionOutcome = withContext(Dispatchers.IO) {
+        val failed = ActionOutcome.Failed("Verified paste unavailable; hand to user")
+        if (!SafePaste.validHash(expectedSha256)) return@withContext ActionOutcome.Failed("invalid_params")
+        val a11y = requireA11y()
+        // Hard provenance gate: the write ledger must contain this exact
+        // digest/nonce from a Persona clipboard write in this process.
+        if (!ClipboardProvenanceLedger.shared.verify(expectedSha256, expectedNonce)) {
+            return@withContext ActionOutcome.Failed("clipboard_not_written_by_persona")
+        }
+        // Best-effort live-clip check. Android 10+ may deny clipboard reads while
+        // the app is backgrounded/virtual-display; in that case the post-paste
+        // field readback below is the authoritative integrity check. A readable
+        // clip that already mismatches fails immediately.
+        val liveHash = withContext(Dispatchers.Main.immediate) {
+            SafePaste.currentClipSha256(context)
+        }
+        if (liveHash != null && !liveHash.equals(expectedSha256.trim().lowercase(), ignoreCase = true)) {
+            return@withContext ActionOutcome.Failed("clipboard_hash_mismatch")
+        }
+        val entry = ref?.takeIf { it.isNotBlank() && snapshotId != null }
+            ?.let { resolveNode(it, snapshotId!!) }
+        val expectedOwner = entry?.node?.packageName?.toString()
+            ?: snapshotId?.let { sid ->
+                nodeCache[sid]?.firstNotNullOfOrNull { it.node.packageName?.toString() }
+            }
+
+        // 1) Accessibility-node route first: named/placeholder node with
+        // ACTION_PASTE or an editable descendant, then the long-press system
+        // Paste menu. Most fields resolve here.
+        val root = entry?.node ?: resolveEditableNode(null, snapshotId)
+        val target = SafePaste.pasteTargetNode(root, ::findEditableDescendant)
+        if (target != null) {
+            val nodeOutcome = pasteViaAccessibilityNode(target, expectedSha256, authorize, failed)
+            if (nodeOutcome != null) return@withContext nodeOutcome
+        }
+
+        // 2) Self-drawn editor with no paste-capable node (or whose node actions
+        // were rejected): with the uid-2000 privileged shell attached, inject
+        // KEYCODE_PASTE on the foreground display. This reaches editors such as
+        // Xianyu's new description box whose tree exposes no editable node or
+        // ACTION_PASTE. The clip is ledger-verified; the result is proven by
+        // whole-field hash readback.
+        val shell = shellProvider()
+        if (shell != null) {
+            pasteViaPrivilegedKey(a11y, shell, expectedOwner, expectedSha256, authorize)
+                ?.let { return@withContext it }
+        }
+
+        // 3) The InputConnection commitText fallback lands with the #32265 IME
+        // work; until that stack is merged, a shell-less self-drawn editor fails
+        // closed and is handed to the user.
+        ActionOutcome.Failed("No paste-capable focused field found")
+    }
+
+    /**
+     * KEYCODE_PASTE route through the privileged shell. Returns null when the
+     * route cannot be attempted at all (virtual display / no resolvable owner /
+     * shell rejected the call), so the caller can try another route; a non-null
+     * outcome is authoritative (Ok or a closed failure that must not be retried).
+     */
+    private suspend fun pasteViaPrivilegedKey(
+        a11y: PhoneControlAccessibilityService,
+        shell: IPhoneControlShell,
+        expectedOwner: String?,
+        expectedSha256: String,
+        authorize: (ActionRiskContext) -> Boolean,
+    ): ActionOutcome? {
+        if (isOnVirtualDisplay()) return null // foreground key route only
+        val editor = if (Build.VERSION.SDK_INT >= 33) a11y.activeEditor() else null
+        val fresh = collectForegroundScreen(a11y)
+        val owner = editor?.packageName?.takeIf { it.isNotBlank() } ?: fresh?.topPackage
+        if (owner.isNullOrBlank()) return null
+        // A named ref anchors the target package; never send the key when the
+        // live IME/foreground owner moved to a different app.
+        if (expectedOwner != null && !expectedOwner.equals(owner, ignoreCase = true)) {
+            return ActionOutcome.Failed("paste target owner changed before key injection")
+        }
+        if (fresh?.hasPasswordField == true) {
+            return ActionOutcome.Failed("Paste target is a sensitive password/OTP field")
+        }
+        val label = listOfNotNull(editor?.hintText, editor?.label, editor?.fieldName).joinToString(" ")
+        if (editor != null && editorInfoIsSensitive(editor.inputType, label)) {
+            return ActionOutcome.Failed("Paste target is a sensitive non-safe editor")
+        }
+        val risk = ActionRiskContext(
+            "paste", label.ifBlank { "focused field" }, editor?.fieldName.orEmpty(),
+            owner, fresh?.visibleTexts.orEmpty(), fresh?.hasPasswordField ?: false,
+        )
+        if (!authorize(risk)) return ActionOutcome.Failed("paste refused by safety gate")
+        val injected = runCatching {
+            shell.injectKey(Display.DEFAULT_DISPLAY, KeyEvent.KEYCODE_PASTE)
+        }.getOrDefault(false)
+        if (!injected) return null // shell rejected/unsupported this display/key -> no further route
+        delay(pasteKeySettleMs)
+        // Integrity proof via the live IME whole-field slice when available.
+        repeat(PASTE_READBACK_ATTEMPTS) { attempt ->
+            val verdict = if (Build.VERSION.SDK_INT >= 33) {
+                runCatching { a11y.focusedTextHashVerdict(expectedSha256) }.getOrNull()
+            } else null
+            if (verdict != null) {
+                return if (verdict) ActionOutcome.Ok("Pasted verified text via privileged key")
+                else ActionOutcome.Failed("paste_readback_hash_mismatch")
+            }
+            val treeHash = focusedTreeTextHash(a11y, expectedOwner, expectedSha256)
+            if (treeHash != null) {
+                return if (treeHash) ActionOutcome.Ok("Pasted verified text via privileged key")
+                else ActionOutcome.Failed("paste_readback_hash_mismatch")
+            }
+            if (attempt < PASTE_READBACK_ATTEMPTS - 1) delay(pasteReadbackRetryMs)
+        }
+        return ActionOutcome.Failed("paste_readback_unavailable")
+    }
+
+    /** Hash-only readback of the focused/named field text from a fresh accessibility tree. */
+    private suspend fun focusedTreeTextHash(
+        a11y: PhoneControlAccessibilityService,
+        expectedOwner: String?,
+        expectedSha256: String,
+    ): Boolean? {
+        val fresh = collectForegroundScreen(a11y) ?: return null
+        val candidate = fresh.nodes.firstOrNull {
+            it.element.focused && it.element.editable
+        }?.node ?: fresh.nodes.firstOrNull { it.node.isFocused && it.node.text != null }?.node
+        ?: return null
+        if (expectedOwner != null && candidate.packageName?.toString()?.equals(expectedOwner, true) != true) return null
+        val text = runCatching { candidate.text?.toString() }.getOrNull() ?: return null
+        val actual = ClipboardProvenanceLedger.sha256Hex(text.toByteArray(Charsets.UTF_8))
+        return actual.equals(expectedSha256.trim().lowercase(), ignoreCase = true)
+    }
+
+    private fun collectForegroundScreen(a11y: PhoneControlAccessibilityService): CollectedScreen? = runCatching {
+        val windows = a11y.windowsOnDisplay(Display.DEFAULT_DISPLAY)
+        val width = context.resources.displayMetrics.widthPixels
+        val height = context.resources.displayMetrics.heightPixels
+        ScreenTreeCollector.collect(
+            windows = windows,
+            width = width,
+            height = height,
+            ownPackage = context.packageName,
+        )
+    }.getOrNull()
+
+    private suspend fun pasteViaAccessibilityNode(
+        target: AccessibilityNodeInfo,
+        expectedSha256: String,
+        authorize: (ActionRiskContext) -> Boolean,
+        failed: ActionOutcome,
+    ): ActionOutcome? {
+        if (!target.isEnabled || !target.isVisibleToUser || target.isSensitiveField()) {
+            return ActionOutcome.Failed("Paste target is not a safe non-sensitive field")
+        }
+        val label = target.targetLabel()
+        val risk = ActionRiskContext(
+            "paste", label, target.viewIdResourceName.orEmpty(),
+            target.packageName?.toString().orEmpty(), emptyList(),
+        )
+        if (!authorize(risk)) return ActionOutcome.Failed("paste refused by safety gate")
+        return try {
+            // The outer catch turns a focus failure into the closed failure outcome.
+            if (!target.isFocused) {
+                target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            }
+            val pasted = if (SafePaste.supportsPaste(target)) {
+                target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            } else {
+                pasteViaSystemMenu(requireA11y(), target)
+            }
+            if (!pasted) {
+                // Capability failure rather than a safety verdict: let the caller try the
+                // privileged shell route.
+                return null
+            }
+            delay(TEXT_SETTLE_MS)
+            // End-to-end integrity check: the text now in the field must hash to
+            // the proof. A mismatch means the clip changed or the wrong field got
+            // the paste; report failure without repeating.
+            val readback = runCatching {
+                target.refresh()
+                target.text?.toString()
+            }.getOrNull()
+            if (readback != null) {
+                val actual = ClipboardProvenanceLedger.sha256Hex(readback.toByteArray(Charsets.UTF_8))
+                if (!actual.equals(expectedSha256.trim().lowercase(), ignoreCase = true)) {
+                    return ActionOutcome.Failed("paste_readback_hash_mismatch")
+                }
+            }
+            ActionOutcome.Ok("Pasted verified text")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: RuntimeException) {
+            failed
+        }
+    }
+
+    /**
+     * Fallback for custom fields without ACTION_PASTE: long-press the field and
+     * activate the system Paste menu node. Only the system menu item is used;
+     * IME clipboard candidates/keys are never tapped.
+     */
+    private suspend fun pasteViaSystemMenu(a11y: PhoneControlAccessibilityService, target: AccessibilityNodeInfo): Boolean {
+        val ok = runCatching { target.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK) }.getOrDefault(false)
+        if (!ok) return false
+        delay(LONG_PRESS_SETTLE_MS)
+        val menuNode = collectWindowNodes(a11y)
+            .firstOrNull { SafePaste.isPasteMenuNode(it) }
+            ?: return false
+        val clicked = runCatching { menuNode.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+        if (clicked) delay(TEXT_SETTLE_MS)
+        return clicked
+    }
+
+    private fun collectWindowNodes(a11y: PhoneControlAccessibilityService): List<AccessibilityNodeInfo> {
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        runCatching { a11y.rootInActiveWindow }?.getOrNull()?.let { roots.add(it) }
+        runCatching { a11y.windowsOnDisplay(activeDisplayId) }.getOrNull()
+            ?.forEach { w -> runCatching { w.root }.getOrNull()?.let { roots.add(it) } }
+        val out = mutableListOf<AccessibilityNodeInfo>()
+        val queue = ArrayDeque(roots)
+        var visited = 0
+        while (queue.isNotEmpty() && visited++ < 400) {
+            val node = queue.removeFirst()
+            out.add(node)
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        return out
     }
 
     override suspend fun fillVerificationCode(
@@ -564,6 +922,22 @@ internal class AndroidScreenController(
     private fun resolveEditableNode(ref: String?, snapshotId: String?): AccessibilityNodeInfo? =
         editableTarget(nodesFor(snapshotId), ref, isEditable = { it.isEditable }, editableDescendant = ::findEditableDescendant)
 
+    /**
+     * Resolve a node's `viewIdResourceName` (`com.app:id/foo`) to the integer `EditorInfo.fieldId`
+     * reported by the IME. Returns null when the id cannot be resolved (system/non-resource ids or
+     * a missing package); callers then rely on the fresh focus flag or the resource-name segment.
+     */
+    private fun resolveViewIdInt(node: AccessibilityNodeInfo, owner: String): Int? = runCatching {
+        val name = node.viewIdResourceName?.takeIf { it.contains('/') } ?: return@runCatching null
+        val slash = name.indexOf('/')
+        val typeAndEntry = name.substring(slash + 1)
+        val type = typeAndEntry.substringBefore('/')
+        val entry = typeAndEntry.substringAfter('/')
+        val res = context.packageManager.getResourcesForApplication(owner)
+        val id = res.getIdentifier(entry, type, owner)
+        id.takeIf { it != 0 }
+    }.getOrNull()
+
     private fun findEditableDescendant(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
@@ -612,6 +986,9 @@ internal class AndroidScreenController(
         const val VIRTUAL_FRAME_RETRY_DELAY_MS = 150L
         const val DOUBLE_TAP_INTERVAL_MS = 80L
         const val LONG_PRESS_DURATION_MS = 650L
+        const val PASTE_KEY_SETTLE_MS = 260L
+        const val PASTE_READBACK_ATTEMPTS = 3
+        const val PASTE_READBACK_RETRY_MS = 220L
     }
 }
 

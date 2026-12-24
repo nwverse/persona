@@ -31,19 +31,64 @@ export interface MarkdownRenderJobSpec {
   readonly points: number;
 }
 
+function decodeNextPercentLayer(value: string): string {
+  return value.replace(/(?:%[0-9a-fA-F]{2})+/g, (chunk: string): string => {
+    try {
+      return decodeURIComponent(chunk);
+    } catch (_) {
+      return chunk.replace(/%[0-9a-fA-F]{2}/g, (single: string): string => {
+        const code = parseInt(single.slice(1), 16);
+        return code < 0x80 ? String.fromCharCode(code) : single;
+      });
+    }
+  });
+}
+
+function isSafeRawfilePath(rawTail: string): boolean {
+  if (!rawTail || /[\u0000-\u001f\u007f\s\\]/.test(rawTail)) return false;
+  const rawPath = rawTail.split(/[?#]/)[0];
+  if (!rawPath) return false;
+  const rawSegments = rawPath.split('/');
+  for (let i = 0; i < rawSegments.length; i++) {
+    const seg = rawSegments[i];
+    if (seg === '..' || seg === '.') return false;
+    let decodedSeg: string;
+    try {
+      decodedSeg = decodeURIComponent(seg);
+    } catch (_) {
+      return false;
+    }
+    if (decodedSeg.includes('/') || decodedSeg.includes('\\')) return false;
+  }
+  let current: string;
+  try {
+    current = decodeURIComponent(rawPath);
+  } catch (_) {
+    return false;
+  }
+  for (let pass = 0; pass < 4; pass++) {
+    if (/[\u0000-\u001f\u007f\s\\]/.test(current)) return false;
+    const parts = current.split('/');
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i] === '..' || parts[i] === '.') return false;
+    }
+    const next = decodeNextPercentLayer(current);
+    if (next === current) return true;
+    current = next;
+  }
+  return false;
+}
+
 export function isAllowedMarkdownRenderUrl(rawUrl: string): boolean {
   const trimmed = (rawUrl || '').trim();
-  if (!trimmed) return false;
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return false;
   const lower = trimmed.toLowerCase();
   if (lower === 'about:blank') return true;
   if (lower.startsWith('data:')) {
     return lower.startsWith('data:image/') || lower.startsWith('data:font/') || lower.startsWith('data:application/font');
   }
   if (lower.startsWith('resource://rawfile/')) {
-    const tail = trimmed.slice('resource://rawfile/'.length);
-    if (!tail || /[\u0000-\u001f\u007f\\]/.test(tail)) return false;
-    const segments = tail.split('/');
-    return !segments.some((part: string) => part === '..' || part === '.');
+    return isSafeRawfilePath(trimmed.slice('resource://rawfile/'.length));
   }
   return false;
 }
@@ -52,12 +97,20 @@ function encodeUtf8Bytes(input: string): Uint8Array {
   const out: number[] = [];
   for (let i = 0; i < input.length; i++) {
     let cp = input.charCodeAt(i);
-    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < input.length) {
-      const next = input.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
-        i++;
+    if (cp >= 0xd800 && cp <= 0xdbff) {
+      if (i + 1 < input.length) {
+        const next = input.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
+          i++;
+        } else {
+          cp = 0xfffd;
+        }
+      } else {
+        cp = 0xfffd;
       }
+    } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+      cp = 0xfffd;
     }
     if (cp < 0x80) {
       out.push(cp);
@@ -229,8 +282,127 @@ const MATH_REPLACEMENTS: readonly [RegExp, string][] = [
   [/\\right\]/g, ']']
 ];
 
+const MAX_RENDER_DEPTH: number = 64;
+const MAX_MATH_CHARS: number = 16 * 1024;
+const MAX_MERMAID_CHARS: number = 48 * 1024;
+
+// Safety bounds before hashing, queuing or invoking an offline renderer. Leave grammar validation
+// to KaTeX/Mermaid: e.g. half-open intervals and asymmetric Mermaid nodes are both legitimate.
+export function canRenderMarkdownSource(kind: MarkdownRenderKind, source: string): boolean {
+  const diagram = kind === 'mermaid';
+  if (!source || source.length > (diagram ? MAX_MERMAID_CHARS : MAX_MATH_CHARS) || !source.trim()) return false;
+  return diagram ? balancedMermaidSource(source) : balancedMathSource(source);
+}
+
+function balancedMathSource(source: string): boolean {
+  let depth = 0;
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '\\') {
+      // KaTeX treats the delimited body of \verb and \verb* as literal text.
+      if (source.startsWith('\\verb', i) && !/[a-zA-Z]/.test(source[i + 5] || '')) {
+        i += source[i + 5] === '*' ? 6 : 5;
+        const delimiter = source[i];
+        i++;
+        while (i < source.length && source[i] !== delimiter && source[i] !== '\n' && source[i] !== '\r') i++;
+        if (i >= source.length || source[i] !== delimiter) return false;
+      } else if ((source.startsWith('\\href', i) && !/[a-zA-Z]/.test(source[i + 5] || '')) ||
+        (source.startsWith('\\url', i) && !/[a-zA-Z]/.test(source[i + 4] || ''))) {
+        // KaTeX parses the URL argument of \href and \url in raw mode where '%' is literal.
+        let cursor = i + (source.startsWith('\\href', i) ? 5 : 4);
+        while (cursor < source.length && (source[cursor] === ' ' || source[cursor] === '\t' || source[cursor] === '\n' || source[cursor] === '\r')) {
+          cursor++;
+        }
+        if (source[cursor] === '{') {
+          let urlDepth = 1;
+          cursor++;
+          while (cursor < source.length && urlDepth > 0) {
+            if (source[cursor] === '\\') {
+              cursor += 2;
+              continue;
+            }
+            if (source[cursor] === '{') urlDepth++;
+            else if (source[cursor] === '}') urlDepth--;
+            if (depth + urlDepth > MAX_RENDER_DEPTH) return false;
+            cursor++;
+          }
+          if (urlDepth !== 0) return false;
+          i = cursor - 1;
+        } else {
+          i++;
+        }
+      } else {
+        i++;
+      }
+      continue;
+    }
+    if (ch === '%') {
+      // Like the KaTeX lexer, consume through LF (a bare CR does not end a comment).
+      while (i < source.length && source[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '{') depth++;
+    if (ch === '}') depth--;
+    if (depth < 0 || depth > MAX_RENDER_DEPTH) return false;
+  }
+  return depth === 0;
+}
+
+// Solid and dotted arrows share the dash next to the head, including reversed half-arrows.
+const SEQUENCE_ARROW: RegExp = /-(?:[>x)]|\|[\\/]|\/\/|\\\\)|(?:[\\/]\||\/\/|\\\\)-/i;
+
+function balancedMermaidSource(source: string): boolean {
+  const sequence = /^sequenceDiagram(?:\s|;|$)/.test(extractMermaidSummary(source));
+  // Mermaid encodes entities before parsing: the semicolon in #59; is not a statement boundary.
+  if (sequence) source = source.replace(/#\w+;/g, '_');
+  let depth = 0;
+  let groups = 0;
+  let statement = true;
+  let sequenceHead = -1;
+  let quoted = false;
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '\\' && quoted) {
+      i++;
+      continue;
+    }
+    if (ch === '"') quoted = !quoted;
+    if (quoted) continue;
+    if (ch === '%' && source[i + 1] === '%') {
+      while (i < source.length && source[i] !== '\n') i++;
+      statement = true;
+      continue;
+    }
+    if (ch === '\n' || ch === ';') {
+      statement = true;
+      continue;
+    }
+    if (statement && ch !== ' ' && ch !== '\t' && ch !== '\r') {
+      sequenceHead = sequence ? i : -1;
+      if (source.startsWith('subgraph', i) && /\s/.test(source[i + 8] || '')) groups++;
+      if (source.startsWith('end', i) && /[\s;]/.test(source[i + 3] || ' ')) groups = Math.max(0, groups - 1);
+      statement = false;
+    }
+    if (sequenceHead >= 0 && ch === ':') {
+      // Only the first colon can follow a signal. Arrows in note prose are not signals.
+      if (SEQUENCE_ARROW.test(source.slice(sequenceHead, i))) {
+        while (i < source.length && source[i] !== '\n' && source[i] !== ';') i++;
+        statement = true;
+      }
+      sequenceHead = -1;
+      continue;
+    }
+    if (ch === '{' || ch === '(' || ch === '[') depth++;
+    if (ch === '}' || ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
+    if (depth + groups > MAX_RENDER_DEPTH) return false;
+  }
+  return depth === 0 && groups === 0 && !quoted;
+}
+
 export function formatMathFallback(tex: string): string {
   let out = (tex || '').trim();
+  // Oversized sources remain available verbatim in the source view; don't run every rewrite over them.
+  if (out.length > MAX_MATH_CHARS) return out.slice(0, MAX_MATH_CHARS) + '…';
   for (let i = 0; i < MATH_REPLACEMENTS.length; i++) {
     out = out.replace(MATH_REPLACEMENTS[i][0], MATH_REPLACEMENTS[i][1]);
   }
@@ -238,11 +410,30 @@ export function formatMathFallback(tex: string): string {
 }
 
 export function extractMermaidSummary(source: string): string {
-  const lines = (source || '')
-    .split(/\r?\n/)
-    .map((line: string) => line.trim())
-    .filter((line: string) => line.length > 0 && !line.startsWith('%%'));
-  return lines[0] || 'mermaid';
+  const limit = Math.min(source.length, MAX_MERMAID_CHARS);
+  let start = 0;
+  while (start < limit) {
+    let end = start;
+    while (end < limit && source[end] !== '\n') end++;
+    const line = source.slice(start, end).trim();
+    if (line && !line.startsWith('%%')) return line.length > 256 ? line.slice(0, 256) + '…' : line;
+    start = end + 1;
+  }
+  return 'mermaid';
+}
+
+export function normalizedRenderByteCost(cost: number): number {
+  if (!Number.isFinite(cost)) return 0;
+  return Math.max(1, Math.ceil(cost));
+}
+
+export interface RenderCacheStoreResult {
+  readonly admitted: boolean;
+  readonly evictedKeys: string[];
+}
+
+export interface RenderCacheCompletion extends RenderCacheStoreResult {
+  readonly waiters: string[];
 }
 
 interface PendingJobRecord {
@@ -252,6 +443,7 @@ interface PendingJobRecord {
 
 export class MarkdownRenderMemoryCache {
   private readonly entries = new Map<string, MarkdownRenderEntry>();
+  private readonly entryCosts = new Map<string, number>();
   private readonly failures = new Map<string, string>();
   private readonly jobs = new Map<string, PendingJobRecord>();
   private readonly waiting: string[] = [];
@@ -259,10 +451,12 @@ export class MarkdownRenderMemoryCache {
   private totalBytes: number = 0;
   private readonly maxBytes: number;
   private readonly maxFailures: number;
+  private readonly maxEntries: number;
 
-  constructor(maxBytes: number = 48 * 1024 * 1024, maxFailures: number = 256) {
-    this.maxBytes = maxBytes;
-    this.maxFailures = maxFailures;
+  constructor(maxBytes: number = 48 * 1024 * 1024, maxFailures: number = 256, maxEntries: number = 256) {
+    this.maxEntries = Number.isFinite(maxEntries) ? Math.max(0, Math.floor(maxEntries)) : 0;
+    this.maxBytes = Number.isFinite(maxBytes) ? Math.max(0, Math.floor(maxBytes)) : 0;
+    this.maxFailures = Number.isFinite(maxFailures) ? Math.max(0, Math.floor(maxFailures)) : 0;
   }
 
   getCached(key: string): MarkdownRenderEntry | undefined {
@@ -273,35 +467,92 @@ export class MarkdownRenderMemoryCache {
     return hit;
   }
 
+  peekCached(key: string): MarkdownRenderEntry | undefined {
+    return this.entries.get(key);
+  }
+
   getFailure(key: string): string | undefined {
     return this.failures.get(key);
   }
 
   storeSuccess(entry: MarkdownRenderEntry): void {
-    const prev = this.entries.get(entry.key);
-    if (prev) {
-      this.totalBytes = Math.max(0, this.totalBytes - prev.byteCost);
-      this.entries.delete(entry.key);
+    this.storeSuccessChecked(entry);
+  }
+
+  private removeEntry(key: string): void {
+    const cost = this.entryCosts.get(key);
+    if (cost === undefined) return;
+    this.entries.delete(key);
+    this.entryCosts.delete(key);
+    this.totalBytes = this.entries.size === 0 ? 0 : Math.max(0, this.totalBytes - cost);
+  }
+
+  private evictToFit(budget: number, capacity: number): string[] {
+    const evicted: string[] = [];
+    while (this.entries.size > capacity || this.totalBytes > budget) {
+      const oldest = this.entries.keys().next();
+      if (oldest.done) break;
+      const key = oldest.value as string;
+      this.removeEntry(key);
+      evicted.push(key);
     }
+    return evicted;
+  }
+
+  storeSuccessChecked(entry: MarkdownRenderEntry): RenderCacheStoreResult {
     this.failures.delete(entry.key);
-    const cost = Math.max(1, entry.byteCost);
-    while (this.entries.size > 0 && this.totalBytes + cost > this.maxBytes) {
-      const oldestKey = this.entries.keys().next().value as string | undefined;
-      if (!oldestKey) break;
-      const oldest = this.entries.get(oldestKey);
-      this.entries.delete(oldestKey);
-      if (oldest) this.totalBytes = Math.max(0, this.totalBytes - oldest.byteCost);
+    const replacing = this.entries.has(entry.key);
+    if (replacing) this.removeEntry(entry.key);
+    // The queue includes decoded pixels in its estimate. Never trust an estimate smaller than
+    // the retained strings, and cap the number of tiny entries independently of byte cost.
+    const reported = normalizedRenderByteCost(entry.byteCost);
+    const chars = (entry.pngBase64?.length ?? 0) + (entry.svgMarkup?.length ?? 0);
+    const cost = Math.max(reported, 2 * chars);
+    if (!reported || !this.maxEntries || cost > this.maxBytes || !Number.isFinite(entry.widthVp) ||
+      !Number.isFinite(entry.heightVp) || entry.widthVp <= 0 || entry.heightVp <= 0) {
+      return { admitted: false, evictedKeys: replacing ? [entry.key] : [] };
     }
+    const evictedKeys = this.evictToFit(this.maxBytes - cost, this.maxEntries - 1);
     this.entries.set(entry.key, entry);
+    this.entryCosts.set(entry.key, cost);
     this.totalBytes += cost;
+    return { admitted: true, evictedKeys };
+  }
+
+  storeSuccessEvicting(entry: MarkdownRenderEntry): string[] {
+    return this.storeSuccessChecked(entry).evictedKeys;
+  }
+
+  trimToBytes(targetMaxBytes: number): string[] {
+    const budget = Number.isFinite(targetMaxBytes) ? Math.max(0, Math.floor(targetMaxBytes)) : 0;
+    return this.evictToFit(budget, this.maxEntries);
+  }
+
+  clearFailures(): number {
+    const count = this.failures.size;
+    this.failures.clear();
+    return count;
+  }
+
+  entryCount(): number {
+    return this.entries.size;
+  }
+
+  failureCount(): number {
+    return this.failures.size;
+  }
+
+  maxByteBudget(): number {
+    return this.maxBytes;
   }
 
   storeFailure(key: string, reason: string): void {
-    if (this.failures.size >= this.maxFailures) {
-      const oldest = this.failures.keys().next().value as string | undefined;
-      if (oldest) this.failures.delete(oldest);
+    if (this.maxFailures <= 0) return;
+    if (!this.failures.has(key) && this.failures.size >= this.maxFailures) {
+      const oldest = this.failures.keys().next();
+      if (!oldest.done) this.failures.delete(oldest.value as string);
     }
-    this.failures.set(key, reason);
+    this.failures.set(key, reason.slice(0, 512));
   }
 
   enqueue(spec: MarkdownRenderJobSpec, waiterId: string): boolean {
@@ -310,7 +561,8 @@ export class MarkdownRenderMemoryCache {
       existing.waiters.add(waiterId);
       return false;
     }
-    this.jobs.set(spec.key, { spec, waiters: new Set<string>([waiterId]) });
+    const record: PendingJobRecord = { spec, waiters: new Set<string>([waiterId]) };
+    this.jobs.set(spec.key, record);
     this.waiting.push(spec.key);
     return true;
   }
@@ -351,6 +603,14 @@ export class MarkdownRenderMemoryCache {
     return waiters;
   }
 
+  completeActiveEvicting(entry: MarkdownRenderEntry): RenderCacheCompletion {
+    const stored = this.storeSuccessChecked(entry);
+    const waiters = Array.from(this.jobs.get(entry.key)?.waiters ?? []);
+    this.jobs.delete(entry.key);
+    if (this.activeKey === entry.key) this.activeKey = '';
+    return { waiters, evictedKeys: stored.evictedKeys, admitted: stored.admitted };
+  }
+
   failActive(key: string, reason: string): string[] {
     this.storeFailure(key, reason);
     const waiters = Array.from(this.jobs.get(key)?.waiters ?? []);
@@ -380,6 +640,11 @@ export class MarkdownRenderMemoryCache {
   }
 }
 
+function validMatte(length: number, width: number, height: number, rowStride: number): boolean {
+  return Number.isSafeInteger(width) && Number.isSafeInteger(height) && Number.isSafeInteger(rowStride) &&
+    width > 0 && height > 0 && rowStride >= width * 4 && (height - 1) * rowStride + width * 4 <= length;
+}
+
 /**
  * Converts a rendered white-matte RGBA/BGRA snapshot of black math glyphs into a premultiplied
  * RGBA8888 alpha mask (`[0, 0, 0, alpha]`) so dark/light tint filters never draw an opaque box
@@ -392,7 +657,7 @@ export function extractMathAlphaFromWhiteMatte(
   rowStride: number,
   isBgra: boolean
 ): Uint8Array {
-  if (width <= 0 || height <= 0) return new Uint8Array(0);
+  if (!validMatte(pixels.length, width, height, rowStride)) return new Uint8Array(0);
   const out = new Uint8Array(width * height * 4);
   for (let y = 0; y < height; y++) {
     const rowBase = y * rowStride;
@@ -426,7 +691,7 @@ export function extractRgbaFromWhiteBlackMatte(
   rowStride: number,
   isBgra: boolean
 ): Uint8Array {
-  if (width <= 0 || height <= 0) return new Uint8Array(0);
+  if (!validMatte(Math.min(whitePixels.length, blackPixels.length), width, height, rowStride)) return new Uint8Array(0);
   const out = new Uint8Array(width * height * 4);
   for (let y = 0; y < height; y++) {
     const rowBase = y * rowStride;
@@ -469,7 +734,7 @@ export function hasMatteForegroundPixels(
   rowStride: number,
   isBgra: boolean
 ): boolean {
-  if (width <= 0 || height <= 0 || rowStride < width * 4) return false;
+  if (!validMatte(pixels.length, width, height, rowStride)) return false;
   for (let y = 0; y < height; y++) {
     const rowBase = y * rowStride;
     for (let x = 0; x < width; x++) {

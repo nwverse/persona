@@ -50,6 +50,10 @@ type UsageWindow struct {
 	// only, 0 to 100; nil when the source did not say. A client draws a marker on the window's bar at that percentage
 	// and ignores the field when it is absent or unknown to it.
 	ProtectPercent *float64 `json:"protect_percent,omitempty"`
+	// Exclusive: the source said that, for Model, this window replaces the account's own window of the same length
+	// instead of counting next to it. Only a window that names a Model carries it, and only when the source declared
+	// it: without the word, use counts against both windows (docs/assistant/model-profiles.md "Quota routing").
+	Exclusive bool `json:"exclusive,omitempty"`
 }
 
 // UsageBalance is a prepaid account's remaining amount as its provider reports it (#11825), for a provider that has
@@ -79,6 +83,12 @@ type UsageAccount struct {
 	// account's SampledAt, Stale, StaleAt and Problem apply to it as they do to windows. A genuine zero is a Balance
 	// with amount "0.00"; a failed read is Problem with the previous Balance kept, or no Balance at all.
 	Balance *UsageBalance `json:"balance,omitempty"`
+	// CreditsAvailable is true when a metered subscription account's rate-limit reading explicitly reports spendable
+	// extra credits behind its windows (for Codex: credits.has_credits with unlimited or a positive balance, and
+	// spend_control_reached not true). Omitted when false so older nodes and clients remain wire-compatible.
+	// Displayed window percentages stay unchanged; dispatch uses this so a 100% subscription window does not
+	// hard-block starts while spendable credits remain.
+	CreditsAvailable bool `json:"credits_available,omitempty"`
 	// ReadingSource distinguishes a rollout fallback and a user-registered local file. Older nodes may omit it.
 	ReadingSource UsageReadingSource `json:"reading_source,omitempty"`
 	// HasAccountDetails: a local collector reported this account's email or plan (Details). The ordinary answer says
@@ -93,6 +103,9 @@ type UsageAccount struct {
 	// A client that keeps this answer while refreshes fail judges stale itself, Stale || now >= StaleAt, so old numbers
 	// fade however long ago it last heard from the hub, and no client hard-codes the thresholds.
 	StaleAt *time.Time `json:"stale_at,omitempty"`
+	// HideStaleWindows is the manager's display policy. Once stale, exclude these windows from
+	// meters, rankings and reset estimates. The raw readings are unchanged.
+	HideStaleWindows bool `json:"hide_stale_windows,omitempty"`
 
 	// Where the numbers came from (#2595), set by the hub. Local: read on one of the machines
 	// (docs/server/usage-windows.md); Sources: the names of the account-pool gateways that reported it
@@ -106,6 +119,11 @@ type UsageAccount struct {
 	// merged account (e.g. {"m1": ["agy", "agy-alt"]}), so clients can match per-launcher quota without guessing when
 	// multiple local accounts exist on the same machine.
 	MachineLaunchers map[string][]string `json:"machine_launchers,omitempty"`
+	// Use says how an Antigravity account the computers sign in to themselves (agy's own sign-in or a managed profile,
+	// agy@<id>) is used right now, so a list of several accounts shows which one works and which waits (set by the
+	// hub; docs/server/usage-windows.md "Antigravity accounts in use"). Nil for every other account; a client that does
+	// not know the field ignores it.
+	Use *UsageAccountUse `json:"use,omitempty"`
 	// MachineIDs are the canonical IDs of the machines whose nodes reported this account. Hub-internal: never sent out.
 	// Unlike Machines (display names) and Origin (which keeps only one origin after merging), MachineIDs preserves every
 	// reporting machine so per-machine quota headroom can scope local subscriptions accurately.
@@ -147,6 +165,26 @@ type UsageAccount struct {
 	// Origin distinguishes unidentified sources. On a machine it uses the machine ID and source digest or legacy
 	// answer position. On a gateway it uses the reference or a gateway-scoped position. It stays in the usage manager.
 	Origin string `json:"-"`
+}
+
+// UsageAccountUseState is how an account is used now: UsageAccountActive (an agent works on it), UsageAccountCooling
+// (every quota it has is used up until CoolingUntil) or UsageAccountStandby (signed in and waiting). A client shows an
+// unknown state as nothing.
+type UsageAccountUseState string
+
+const (
+	UsageAccountActive  UsageAccountUseState = "active"
+	UsageAccountStandby UsageAccountUseState = "standby"
+	UsageAccountCooling UsageAccountUseState = "cooling"
+)
+
+// UsageAccountUse is UsageAccount.Use. ActiveOn names the computers (by display name, sorted) whose agents work on the
+// account now; CoolingUntil is the earliest time one of its used-up quotas comes back, set while every quota it has is
+// used up, whatever the state.
+type UsageAccountUse struct {
+	State        UsageAccountUseState `json:"state"`
+	ActiveOn     []string             `json:"active_on,omitempty"`
+	CoolingUntil *time.Time           `json:"cooling_until,omitempty"`
 }
 
 // UsageNodeAccount carries internal grouping keys on the node RPC only. Embedding preserves the flat account shape
@@ -193,6 +231,28 @@ func WindowLabel(minutes int) string {
 // RuntimeQuotaScope identifies one runtime's launcher on its node.
 func RuntimeQuotaScope(runtime, launcher string) string {
 	return fmt.Sprintf("runtime:%x", sha256.Sum256([]byte(runtime+"\x00"+launcher)))
+}
+
+// RuntimeAccountQuotaScope qualifies a runtime launcher scope with an active account stamp while
+// keeping the base RuntimeQuotaScope prefix recognizable for local usage-window attribution.
+func RuntimeAccountQuotaScope(runtime, launcher, stamp string) string {
+	base := RuntimeQuotaScope(runtime, launcher)
+	if stamp == "" {
+		return base
+	}
+	sum := sha256.Sum256([]byte(stamp))
+	return fmt.Sprintf("%s:%x", base, sum[:8])
+}
+
+// MatchesRuntimeQuotaScope reports whether scope is either the bare or account-qualified
+// RuntimeQuotaScope for (runtime, launcher).
+func MatchesRuntimeQuotaScope(scope, runtime, launcher string) bool {
+	base := RuntimeQuotaScope(runtime, launcher)
+	if scope == base {
+		return true
+	}
+	suffix, ok := strings.CutPrefix(scope, base+":")
+	return ok && suffix != ""
 }
 
 // AgyLauncherUsageSource identifies the usage command run through a local wrapper.

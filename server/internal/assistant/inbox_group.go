@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -35,7 +34,6 @@ import (
 
 const (
 	groupCalls        = 4                  // call allowances per batch (tools and a possible correction)
-	groupNewMax       = 3                  // new events the prompt suggests for one batch; also sizes the output budget
 	groupOpenMax      = 10                 // open events the events tool lists, independently of done events
 	groupDoneMax      = 6                  // recent done events the events tool lists, independently of open events
 	groupDoneFor      = 3 * 24 * time.Hour // how long a done event is still listed; keep whole days so DoneDays matches
@@ -70,15 +68,7 @@ var undeclaredGroups sync.Map
 // Batches past groupConcurrency, and those of a conversation being related, wait for the next round: the connector
 // hands them again until each of their messages is in an event.
 func (s *Service) relateBatches(ctx context.Context, c assistantwire.InboxSource, things []connector.InboxThing) []connector.InboxThing {
-	rest := things[:0:0]
-	var batches []connector.InboxThing
-	for _, t := range things {
-		if t.Group == nil {
-			rest = append(rest, t)
-		} else {
-			batches = append(batches, t)
-		}
-	}
+	rest, batches := inboxreconcile.PartitionGroupBatches(things)
 	if len(batches) == 0 {
 		return rest
 	}
@@ -139,7 +129,8 @@ type groupPlan struct {
 
 // plannedEvent is one event a batch touches: an existing one or a new one (which may continue a done one).
 type plannedEvent struct {
-	existing     string // the event's id; "" a new one
+	unpublished  map[string]*InboxItem // local to one group write, independent of a concurrent source round
+	existing     string                // the event's id; "" a new one
 	messages     []string
 	continues    string
 	reopen       *bool // nil means true for a done event; ignored for open and new events
@@ -166,18 +157,17 @@ func (s *Service) relateBatch(ctx context.Context, c assistantwire.InboxSource, 
 		return
 	}
 	events := s.groupEventsWithVisibility(c.ID, t.Thread, "", fullCfg.Visibility)
-	var plan *groupPlan
-	var why string
-	scoped := s.externalGroupingConfigured(ctx, c, t)
+	plan, why := (*groupPlan)(nil), "grouping by the model is switched off in Settings › Models"
+	scoped, off := s.externalGroupingConfigured(ctx, c, t), s.models().PurposeDisabled(ctx, assistantwire.PurposeInboxTriageGroup)
 	if scoped {
 		why = "scoped external routing uses structural grouping"
-	} else {
+	} else if !off {
 		plan, why = s.askGroup(ctx, c, t, events)
 	}
 	if plan == nil {
 		var err error
 		plan, err = s.fallbackGroup(ctx, c, t, events)
-		if scoped && errors.Is(err, errNoFallback) {
+		if (scoped || off) && errors.Is(err, errNoFallback) { // no model to wait for: the batch is one event
 			plan = &groupPlan{events: []plannedEvent{{messages: t.Group.New, title: t.Title}}}
 			err = nil
 		}
@@ -191,7 +181,7 @@ func (s *Service) relateBatch(ctx context.Context, c assistantwire.InboxSource, 
 		}
 	}
 	s.noteGroupWhy(c.ID, why)
-	s.writeGroup(ctx, c, t, plan)
+	s.inbox.pace.Related(c.ID, t.Thread, t.Last, !s.writeGroup(ctx, c, t, plan) && why == "") // the model read t once its events are written
 }
 
 // errNoFallback: the connector has no group.fallback (it answered an unknown method).
@@ -233,41 +223,15 @@ func (s *Service) groupEventsWithVisibility(connectorID, thread, query string, v
 	b := &s.inbox
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	cutoff := time.Now().Add(-groupDoneFor)
-	q := strings.ToLower(strings.TrimSpace(query))
-	var open, done []*InboxItem
-	for _, it := range b.items {
-		if it.Group == nil || it.Group.Connector != connectorID || !sameConversation(it.Group.Thread, thread) || it.MergedInto != "" ||
-			inboxVisibilityWithMembersExcludedLocked(b, it, visibility) {
-			continue
-		}
-		isOpen := it.DoneAt == nil // merged members, the other way open() is false, are skipped above
-		if !isOpen && (it.DoneAt.Before(cutoff) || it.Tier == TierNoise || (it.Kind != KindDM && it.Count >= groupDoneCountMax)) {
-			continue
-		}
-		if q != "" && !strings.Contains(strings.ToLower(it.Title+"\n"+it.Summary+"\n"+string(it.Meta)), q) {
-			continue
-		}
-		if isOpen {
-			open = append(open, it)
-		} else {
-			done = append(done, it)
-		}
+	selected := inboxreconcile.SelectGroupEventCandidates(b.items, query, time.Now().Add(-groupDoneFor), TierNoise, KindDM, groupDoneCountMax, groupOpenMax, groupDoneMax,
+		func(it *InboxItem) (bool, *time.Time, string, string, int, string) {
+			ok := it.Group != nil && it.Group.Connector == connectorID && sameConversation(it.Group.Thread, thread) && it.MergedInto == "" && !inboxVisibilityWithMembersExcludedLocked(b, it, visibility)
+			return ok, it.DoneAt, it.Tier, it.Kind, it.Count, it.Title + "\n" + it.Summary + "\n" + string(it.Meta)
+		}, newerItem)
+	out := make([]groupEvent, 0, len(selected))
+	for _, it := range selected {
+		out = append(out, groupEvent{ID: it.ID, Title: it.Title, Summary: it.Summary, Tier: it.Tier, Version: inboxVersion(it), Done: it.DoneAt != nil, Meta: it.Meta})
 	}
-	newestFirst := func(list []*InboxItem) {
-		sort.Slice(list, func(i, j int) bool { return newerItem(list[i], list[j]) })
-	}
-	newestFirst(open)
-	newestFirst(done)
-	out := make([]groupEvent, 0, min(len(open), groupOpenMax)+min(len(done), groupDoneMax))
-	appendEvents := func(list []*InboxItem, limit int) {
-		for _, it := range list[:min(len(list), limit)] {
-			out = append(out, groupEvent{ID: it.ID, Title: it.Title, Summary: it.Summary, Tier: it.Tier, Version: inboxVersion(it),
-				Done: it.DoneAt != nil, Meta: it.Meta})
-		}
-	}
-	appendEvents(open, groupOpenMax)
-	appendEvents(done, groupDoneMax)
 	return out
 }
 
@@ -312,7 +276,7 @@ func (s *Service) askGroup(ctx context.Context, c assistantwire.InboxSource, t c
 	}
 	hello := s.hello(ctx)
 	system := prompts.RenderInboxGroup(prompts.InboxGroup{Owner: hello.Owner, MetaDescription: strings.TrimSpace(c.MetaDescription),
-		Rules: rules, MaxCalls: groupCalls, NewMax: groupNewMax, OpenMax: groupOpenMax, DoneMax: groupDoneMax,
+		Rules: rules, MaxCalls: groupCalls, NewMax: inboxreconcile.GroupNewMax, OpenMax: groupOpenMax, DoneMax: groupDoneMax,
 		DoneDays: int(groupDoneFor / (24 * time.Hour)), Language: answerLanguage(hello.Locale)})
 	seen := map[string]groupEvent{} // every event the model was shown: the only ones its answer may name
 	for _, e := range events {
@@ -322,8 +286,8 @@ func (s *Service) askGroup(ctx context.Context, c assistantwire.InboxSource, t c
 	if t.Kind == KindDM || t.Kind == KindBot { // a person or a bot on the other side: the batch's lines don't say which
 		in.Kind = s.inbox.kindWords(c.ID, t.Kind)
 	}
-	budget := groupOutputBudget(len(t.Group.New), len(events))
-	model := s.models().PurposeModelFor(purposeTriage, "inbox_group")
+	budget := inboxreconcile.GroupOutputBudget(len(t.Group.New), len(events))
+	model := s.models().PurposeModelFor(assistantwire.PurposeInboxTriageGroup, "inbox_group")
 	retried := false
 	for {
 		in.Left = groupCalls - len(in.Calls)
@@ -371,12 +335,6 @@ func (s *Service) askGroup(ctx context.Context, c assistantwire.InboxSource, t c
 		result := s.groupTool(ctx, c.ID, t.Thread, out.Tool, out.Args, seen)
 		in.Calls = append(in.Calls, prompts.InboxGroupCall{Tool: out.Tool, Args: inboxreconcile.ArgsText(out.Args), Result: result})
 	}
-}
-
-// groupOutputBudget sizes every grouping response from the batch's messages and candidate events, within the model's
-// usual 1024-token floor and a 4096-token ceiling.
-func groupOutputBudget(fresh, candidates int) int {
-	return max(1024, min(4096, 256+48*fresh+160*min(fresh, candidates+groupNewMax)))
 }
 
 // groupTool runs one tool for the model: events here, the conversation's through the connector (at the hub). A
@@ -506,8 +464,9 @@ func (s *Service) fallbackGroup(ctx context.Context, c assistantwire.InboxSource
 // writeGroup writes each event of the plan and keeps it: through the connector when it keeps the events' meta (w; an
 // event that failed is tried again, alone), else composed here from the batch, without meta. An existing event takes
 // the append with its current meta whether it is open or done; only one that no longer exists gets a new event that
-// continues it instead.
-func (s *Service) writeGroup(ctx context.Context, c assistantwire.InboxSource, t connector.InboxThing, plan *groupPlan) {
+// continues it instead. It says whether an event could not be written (the model's word on it is lost).
+func (s *Service) writeGroup(ctx context.Context, c assistantwire.InboxSource, t connector.InboxThing, plan *groupPlan) (failed bool) {
+	syncExtRuleVis(ctx, s)
 	twinDisabled := !s.inboxConfig(ctx).Agent.Enabled // read before taking b.mu below
 	b := &s.inbox
 	b.mu.Lock()
@@ -515,7 +474,9 @@ func (s *Service) writeGroup(ctx context.Context, c assistantwire.InboxSource, t
 	b.foldNoise(c.ID, t.Thread, plan)
 	b.mu.Unlock()
 	var saved []*InboxItem
+	pending := map[string]*InboxItem{}
 	for _, e := range plan.events {
+		e.unpublished = pending
 		a := connector.GroupAppend{Thread: t.Thread, Messages: e.messages, Continues: e.continues}
 		if e.existing != "" {
 			b.mu.Lock()
@@ -535,6 +496,7 @@ func (s *Service) writeGroup(ctx context.Context, c assistantwire.InboxSource, t
 		}
 		if err != nil {
 			s.logf("inbox: %s: batch %s: writing %s: %v", c.ID, t.Group.Batch, inboxreconcile.OrNewEvent(a.Event), err)
+			failed = true
 			continue
 		}
 		e.continues = a.Continues // a done event's follow-up continues it (above)
@@ -567,7 +529,7 @@ func (s *Service) writeGroup(ctx context.Context, c assistantwire.InboxSource, t
 		}
 		setInboxExternalPath(ti, c.Via, t)
 		if ref, st, ok := inboxview.ExtractTerminalEntityState(ti.ExternalPath, t.ThreadState, t.Tags); ok &&
-			rc.providerAllowed != nil && rc.providerAllowed(c.ID) && !inboxVisibilityExcluded(ti, rc.visCfg) && mutedBy(b.mutes, ti) == nil {
+			rc.providerAllowed != nil && rc.providerAllowed(c.ID) && !inboxVisibilityExcluded(ti, rc.visCfg) && b.mutedBy(ti) == nil {
 			extra, _ := b.reconcileExternalEntityStateLocked(savedIDs, ref, st, now, false, rc, nil)
 			for _, x := range extra {
 				if !containsItem(saved, x) {
@@ -578,12 +540,20 @@ func (s *Service) writeGroup(ctx context.Context, c assistantwire.InboxSource, t
 	}
 	b.mu.Unlock()
 	s.prepareExternalInbox(ctx, saved)
+	b.mu.Lock()
+	for id, it := range pending {
+		if !b.has(id) {
+			b.publishItem(id, it)
+		}
+	}
+	b.mu.Unlock()
 	for id := range s.saveInbox(ctx, saved) {
 		s.logf("inbox: %s: event %s could not be saved; it stays in memory until its next save", c.ID, id)
 	}
 	if len(saved) > 0 {
 		s.handInbox(ctx) // a new "Needs you" may be the AI twin's
 	}
+	return failed
 }
 
 // appendEvent is one group.append (at the hub), tried groupAttempts times; an answer without an id is a failure. The
@@ -641,7 +611,10 @@ func (s *Service) putEvent(c assistantwire.InboxSource, thread string, e planned
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	it := b.items[thing.ID]
-	if it != nil && it.Last == thing.Last {
+	if it == nil {
+		it = e.unpublished[thing.ID]
+	}
+	if it != nil && it.holdsLast(thing.Last) {
 		return nil
 	}
 	wasDone := it != nil && it.DoneAt != nil
@@ -678,7 +651,7 @@ func (s *Service) putEvent(c assistantwire.InboxSource, thread string, e planned
 	// The hub assigns the messages, so it keeps the count (the connector's meta may hold only the newest ones): the
 	// event had count, it takes these. Its start is set once, when it is made.
 	it.Count, it.StartedAt = count+len(e.messages), started
-	m := mutedBy(b.mutes, it)
+	m := b.mutedBy(it)
 	reopened := wasDone && (e.reopen == nil || *e.reopen) && m == nil
 	keepDone := wasDone && !reopened
 	it.Meta, it.Group = thing.Meta, &InboxGroup{Connector: c.ID, Thread: thread}
@@ -689,6 +662,7 @@ func (s *Service) putEvent(c assistantwire.InboxSource, thread string, e planned
 	// its own most recent message as the receipt's source identity.
 	b.noteReceived(it, prev, nil, e.messages[max(0, len(e.messages)-1):]...)
 	if reopened {
+		it.retireTurn(false)
 		it.DoneAt, it.DoneBy = nil, ""
 		b.chainAdd(it, InboxChainEntry{Kind: ChainReopened, Via: it.Source,
 			Text: i18n.T(b.userLang(), "assistant-inbox_chain.reopened")})
@@ -697,29 +671,9 @@ func (s *Service) putEvent(c assistantwire.InboxSource, thread string, e planned
 	owned := it.handlesNewMessages()
 	fallbackFloorRaised := false
 	raiseFallbackFloor := func() {
-		if tier == TierNoise || owned || it.handled() {
-			return
-		}
-		floor := eventRuleTier(thing)
-		if e.dmJoined {
-			joinedFloor := e.ruleFloor
-			if e.ruleFloorDefault || joinedFloor == "" {
-				joinedFloor = higherTier(joinedFloor, b.fallbackEventTier(thing, it))
-			}
-			if e.dmAssigned {
-				// An ordinary assignment merged into the rewrite contributes the returned thing's floor too.
-				if floor == "" {
-					floor = b.fallbackEventTier(thing, it)
-				}
-				floor = higherTier(floor, joinedFloor)
-			} else {
-				floor = joinedFloor
-			}
-		} else if floor == "" {
-			floor = b.fallbackEventTier(thing, it)
-		}
-		if higherTier(tier, floor) != tier {
-			// The existing triager and urgency deliberately stay unchanged.
+		if floor, raised := inboxreconcile.ComputeFallbackFloorTier(tier, TierNoise, eventRuleTier(thing),
+			owned, it.handled(), e.dmJoined, e.dmAssigned, e.ruleFloorDefault, e.ruleFloor,
+			func() string { return b.fallbackEventTier(thing, it) }, higherTier); raised {
 			it.Tier, it.Reason, it.ResponseTier = floor, b.byRules(), ""
 			fallbackFloorRaised = true
 		}
@@ -810,46 +764,29 @@ func (s *Service) putEvent(c assistantwire.InboxSource, thread string, e planned
 	if it.GroupSummaryPending {
 		it.TriagedAt, it.TriageRev, it.RuleOf = triagedAt, triageRev, it.Last
 	}
-	b.items[it.ID] = it
-	delete(b.listMemo.kept, it.ID) // saved after the batch's other appends (writeGroup): listed as it is meanwhile
+	if e.unpublished != nil && it.externalChecking && !it.Urgent && b.items[it.ID] == nil {
+		e.unpublished[it.ID] = it
+	} else {
+		b.publishItem(it.ID, it)
+	}
 	return it
 }
 
 // joinDMFallback rewrites fallback-new entries in a direct chat into the most recently active supplied candidate.
 // UpdatedAt is the latest message activity, never the handling clock. Under b.mu, before foldNoise.
 func (b *inboxBook) joinDMFallback(connectorID string, t connector.InboxThing, plan *groupPlan) {
-	if plan.model || len(plan.fallbackCandidates) == 0 {
+	if plan.model || len(plan.fallbackCandidates) == 0 || !slices.ContainsFunc(plan.events, func(e plannedEvent) bool { return e.existing == "" }) {
 		return
 	}
-	hasNew := false
-	for _, e := range plan.events {
-		if e.existing == "" {
-			hasNew = true
-			break
-		}
-	}
-	if !hasNew {
-		return
-	}
-	direct := t.Kind == KindDM
-	cutoff := time.Now().Add(-groupDMJoinWithin)
-	var target *InboxItem
-	for _, id := range plan.fallbackCandidates {
-		it := b.items[id]
-		if it == nil || it.Group == nil || it.Group.Connector != connectorID || !sameConversation(it.Group.Thread, t.Thread) {
-			continue
-		}
-		if it.Kind == KindDM {
-			direct = true
-		}
-		if it.UpdatedAt.Before(cutoff) {
-			continue
-		}
-		if target == nil || newerItem(it, target) {
-			target = it
-		}
-	}
-	if !direct || target == nil {
+	target, ok := inboxreconcile.PickDMFallbackTarget(plan.fallbackCandidates, nil, t.Kind == KindDM, time.Now().Add(-groupDMJoinWithin),
+		func(id string) (*InboxItem, bool, bool, time.Time) {
+			it := b.items[id]
+			if it == nil {
+				return nil, false, false, time.Time{}
+			}
+			return it, it.Group != nil && it.Group.Connector == connectorID && sameConversation(it.Group.Thread, t.Thread), it.Kind == KindDM, it.UpdatedAt
+		}, newerItem)
+	if !ok {
 		return
 	}
 	plan.events = inboxreconcile.JoinDMFallbackEvents(plan.events, target.ID,
@@ -898,32 +835,37 @@ func (b *inboxBook) foldNoise(connectorID, thread string, plan *groupPlan) {
 		func(dst, src *plannedEvent) { dst.messages = append(dst.messages, src.messages...) })
 }
 
-// eventRuleTier is the tier the connector's rules give an event it wrote: extra's rule_tier, else its tier.
-func eventRuleTier(t connector.InboxThing) string {
-	if t.Extra != nil && connector.Tier(t.Extra.RuleTier).Known() {
-		return t.Extra.RuleTier
-	}
-	if t.Tier.Known() {
-		return string(t.Tier)
-	}
-	return ""
-}
+func eventRuleTier(t connector.InboxThing) string { return inboxreconcile.EventRuleTier(t) }
 
-// fallbackEventTier resolves the same tier a fallback-new event takes when its connector supplied no explicit rule tier.
 func (b *inboxBook) fallbackEventTier(thing connector.InboxThing, it *InboxItem) string {
-	tier := eventRuleTier(thing)
-	if tier == "" {
-		tier = b.ruleTier(it)
-	}
-	if tier == "" {
-		// Nothing says: default to FYI, not action — over-calling is the worse failure mode when no rule or the
-		// model itself can place it yet. This does not strand a genuinely actionable event: raiseFallbackFloor only
-		// ever raises what is written here (never lowers it), so new activity, an explicit connector rule, or the
-		// connector's own later classification (byModel) still escalates it to action.
-		tier = TierFYI
-	}
-	return tier
+	return inboxreconcile.FallbackEventTier(thing, b.ruleTier(it), TierFYI)
 }
 
 func higherTier(a, b string) string { return inboxreconcile.HigherTier(a, b, tierRank) }
 func jsonText(v any) string         { return inboxreconcile.JSONText(v) }
+
+// Events of a connector that groups but keeps no meta (capability group without meta): the inbox writes them itself,
+// from the batch, with no call to the connector and no meta.
+
+// composeEvent is one event of the plan as the hub writes it. A new one gets an id of its own, stable for it (the
+// connector, the conversation, its first message), and the text of its messages; an existing one keeps its id and
+// title and takes its new messages' text after what it had. Thread, kind, label, sender, preview, last, rules and
+// extra come from the batch; title, summary and tier are set by putEvent (the model's, or the rules').
+func (s *Service) composeEvent(connectorID string, t connector.InboxThing, a connector.GroupAppend) connector.InboxThing {
+	thing := t
+	thing.Group, thing.Meta = nil, nil
+	thing.LastText, thing.Mentioned = "", false // the batch's newest message may be another event's (group.new has no order): match the preview
+	if a.Event == "" {
+		thing.ID = connectorID + ":" + t.Thread + "#" + a.Messages[0]
+		thing.Context = inboxview.EventText(t.Context, t.Group.New, a.Messages, true)
+	} else {
+		b := &s.inbox
+		b.mu.Lock()
+		if cur := b.items[a.Event]; cur != nil {
+			thing.ID, thing.Title = cur.ID, cur.Title
+			thing.Context = strings.TrimSpace(cur.Context + "\n" + inboxview.EventText(t.Context, t.Group.New, a.Messages, false))
+		}
+		b.mu.Unlock()
+	}
+	return thing
+}

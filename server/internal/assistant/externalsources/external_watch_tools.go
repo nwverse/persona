@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/externalsourcestore"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -49,6 +50,7 @@ type watchSourceInput struct {
 	WatchID         w.ExternalWatchID     `json:"watch_id,omitempty"`
 	Title           string                `json:"title,omitempty"`
 	Ref             *w.ExternalRef        `json:"external_ref,omitempty"`
+	Kinds           []string              `json:"kinds,omitempty"`
 	Senders         []string              `json:"senders,omitempty"`
 	Keywords        []string              `json:"keywords,omitempty"`
 	Mentions        []string              `json:"mentions,omitempty"`
@@ -83,7 +85,7 @@ func (c *Component) RunWatchTool(ctx context.Context, call w.ToolCall, raw json.
 	}
 	switch in.Action {
 	case "list":
-		if in.WatchID != "" || in.Ref != nil || len(in.Senders) != 0 || len(in.Keywords) != 0 || len(in.Mentions) != 0 || in.OnMatch != "" || in.AckText != "" {
+		if in.WatchID != "" || in.Ref != nil || len(in.Kinds) != 0 || len(in.Senders) != 0 || len(in.Keywords) != 0 || len(in.Mentions) != 0 || in.OnMatch != "" || in.AckText != "" {
 			return proto.TextResult("list accepts only an optional status filter", true)
 		}
 		var status w.ExternalWatchStatus
@@ -160,6 +162,7 @@ func (c *Component) createExternalWatchTool(ctx context.Context, call w.ToolCall
 		Title:       in.Title,
 		ExternalRef: *in.Ref,
 		PreFilter: w.ExternalPreFilter{
+			Kinds:    in.Kinds,
 			Senders:  in.Senders,
 			Keywords: in.Keywords,
 			Mentions: in.Mentions,
@@ -177,6 +180,10 @@ func (c *Component) createExternalWatchTool(ctx context.Context, call w.ToolCall
 	if err != nil {
 		return "", err
 	}
+	// Server-derived provenance from the #34993 caller marks on the dispatch context, never from the client arguments:
+	// the wake opens the same non-owner/visitor tree.
+	normalized.CreatorDMVisitor = requestrole.Visitor(ctx)
+	normalized.CreatorVisitor = normalized.CreatorDMVisitor != "" || requestrole.NotOwner(ctx)
 	l := c.host.Lang(ctx)
 	if normalized.Title == "" {
 		normalized.Title = inboxview.WatchSourceLabel(l, normalized.ExternalRef)

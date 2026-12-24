@@ -74,7 +74,7 @@ class AppleOfflineUnitSchemeTests(unittest.TestCase):
                        '-only-testing:PersonaTests/TypeScaleTests -resultBundlePath "$bundle" test-without-building',
                        '-only-testing:PersonaTests/AboutVersionRegularVisualTests'):
             self.assertIn(marker, self.script)
-        self.assertIn('BUILD_SECONDS=1800', self.script)
+        self.assertIn('BUILD_SECONDS=3600', self.script)
         self.assertIn('UNIT_SECONDS=1800', self.script)
         self.assertIn("result ios-unit \"$SIM\" TypeScaleTests IconVocabularyTests TokenRatchetTests StyleSpecTests", self.script)
 
@@ -113,7 +113,7 @@ class AppleOfflineUnitSchemeTests(unittest.TestCase):
         self.assertNotIn('ios-regressions ]; then\n    OFFLINE_PROFILE', generation)
         self.assertNotIn('ios18 ]; then\n    OFFLINE_PROFILE', generation)
         self.assertNotIn('LANE" = all', generation)
-        self.assertIn('BUILD_SECONDS=1800', script)
+        self.assertIn('BUILD_SECONDS=3600', script)
         self.assertIn('UNIT_SECONDS=1800', script)
         for deadline in (
                 "ci_run 'Verify hosted iOS test readiness' 900",
@@ -408,6 +408,11 @@ ci_run() {
             current = current.replace(' || [ "$LANE" = ios-terminal ]', '').replace('|ios-terminal', '')
             current = current.replace(device_split, '').replace(' && [ "$LANE" != ios ]; then', '; then')
             current = current.replace(build_speed, '').replace(' "${IOS_BUILD_SPEED[@]}" \\\n', ' \\\n')
+            # #34146 raised the iOS 26.0 test build's limit to the iOS 18 lanes' 3600 s.
+            raised = ('    # The hosted runner needs about 29 minutes for the app alone (#34146); the iOS 18 lanes already allow 3600 s.\n'
+                      '    BUILD_SECONDS=3600\n    UNIT_SECONDS=1800\n')
+            self.assertEqual(current.count(raised), 1)
+            current = current.replace(raised, '    BUILD_SECONDS=1800\n    UNIT_SECONDS=1800\n')
             current, exclusive_vision_branches = re.subn(
                 r'^if \[ "\$LANE" = vision \]; then\n.*?^elif \[ "\$LANE" = ios18 \]; then$',
                 'if [ "$LANE" = ios18 ]; then', current, flags=re.M | re.S)
@@ -853,7 +858,7 @@ ci_run() {
         create = script.index('ci_run "Create stock iOS $IOS_VERSION test simulator" 100')
         readiness = script.index("ci_run 'Verify hosted iOS test readiness' 900")
         execution = script.index("test_batch ios-unit 'iOS offline unit and design/token tests'")
-        self.assertIn('BUILD_SECONDS=1800', script)
+        self.assertIn('BUILD_SECONDS=3600', script)
         self.assertIn('UNIT_SECONDS=1800', script)
         self.assertLess(build, create)
         self.assertLess(create, readiness)
@@ -964,6 +969,43 @@ class AppleFloorResultsTests(unittest.TestCase):
             self.verify(f"{self.marker} in -[PersonaTests.{cls} {method}]; summary will include totals")
         self.verify(f"Test Case '-[PersonaTests.{self.suite} {self.known}]' started.", self.marker)
 
+    def test_passed_summary_cannot_hide_a_missing_restarted_case(self):
+        case = f"{self.suite}/{self.known}()"
+        started = f"Test Case '-[PersonaTests.{self.suite} {self.known}]' started."
+        other = [("OtherTests/testOther()", "Passed")]
+        for lines in ([f"{self.marker} in PersonaTests.{case}"], [started, self.marker],
+                      [started, "malloc: pointer being freed was not allocated", self.marker]):
+            with self.subTest(lines=lines):
+                code, output = self.run_results([], other, lines=lines)
+                self.assertEqual(1, code, output)
+                self.assertIn(case, output)
+
+    def test_each_restarted_case_needs_its_own_passing_result(self):
+        first, second = sorted(apple_result.KNOWN_RESTARTS)
+        lines = [f"{self.marker} in {case}()" for case in (first, second)]
+        passed = [(first + "()", "Passed"), ("PersonaTests/" + second + "()", "Passed")]
+        for cases, expected in ((passed, 0), (passed[:1], 1), (passed + [("PersonaTests/" + first, "Passed")], 1),
+                                (passed[:1] + [(second, "Skipped")], 1), (passed[:1] + [(second, "Failed")], 1)):
+            with self.subTest(cases=cases):
+                code, output = self.run_results([], cases, lines=lines)
+                self.assertEqual(expected, code, output)
+
+    def test_confirmed_abort_accounts_only_for_its_own_failed_case(self):
+        case = f"{self.suite}/{self.known}()"
+        other = next(name for name in apple_result.KNOWN_RESTARTS if name + "()" != case)
+        lines = [f"Test Case '-[PersonaTests.{self.suite} {self.known}]' started.",
+                 "malloc: pointer being freed was not allocated", self.marker, f"{self.marker} in {other}"]
+        failure = dict(targetName="PersonaTests", testIdentifierString=case, failureText="Test crashed with signal abrt.")
+        summary = dict(result="Failed", failedTests=1, testFailures=[failure])
+        cases = [("OtherTests/testOther()", "Passed"), (case, "Failed")]
+        code, output = self.run_results([], cases, lines=lines, summary_changes=summary, status=65)
+        self.assertEqual(1, code, output)
+        self.assertIn(other, output)
+        cases.append((other, "Passed"))
+        code, output = self.run_results([], cases, lines=lines, summary_changes=summary, status=65)
+        self.assertEqual(0, code, output)
+        self.assertIn("2 passed, 1 known ABRTs", output)
+
     def test_new_unattributed_repeated_and_unreadable_restarts_fail(self):
         started = f"Test Case '-[PersonaTests.{self.suite} {self.known}]' started."
         ended = started.replace("started", "passed")
@@ -1000,9 +1042,10 @@ class AppleFloorResultsTests(unittest.TestCase):
         case = f"{self.suite}/{self.known}()"
         started = f"Test Case '-[PersonaTests.{self.suite} {self.known}]' started."
         allocator = "Persona(pid,tid) malloc: *** error for object ptr: pointer being freed was not allocated"
-        known = apple_result.verify_restarts([self.suite_start, started, allocator, self.marker])
+        restarted, known = apple_result.verify_restarts([self.suite_start, started, allocator, self.marker])
+        self.assertEqual(restarted, {case})
         self.assertEqual(known, {case})
-        self.assertFalse(apple_result.verify_restarts([self.suite_start, started, self.marker]))
+        self.assertEqual(apple_result.verify_restarts([self.suite_start, started, self.marker]), ({case}, set()))
         device = dict(platform="iOS Simulator", osVersion="18.6", deviceId="phone")
         failure = dict(targetName="PersonaTests", testIdentifierString=case, failureText="Test crashed with signal abrt.")
         summary = dict(devicesAndConfigurations=[dict(device=device)], result="Failed",
@@ -1035,7 +1078,7 @@ class AppleFloorResultsTests(unittest.TestCase):
         first = "TerminalFeedTests/framesApplyInOrder()"
         second = "TerminalFeedTests/theScreenEndsAtItsLastTextOrTheCursor()"
         cases = [(first, "Passed"), ("PersonaTests/" + second, "Passed")]
-        code, output = self.run_exact([first, second], cases)
+        code, output = self.run_results([first, second], cases)
         self.assertEqual(code, 0)
         self.assertIn(f"passed case: {first}", output)
         self.assertIn(f"passed case: {second}", output)
@@ -1054,7 +1097,7 @@ class AppleFloorResultsTests(unittest.TestCase):
             ([(first, "Passed"), (second, "Expected Failure")], "non-passing cases"),
         ):
             with self.subTest(cases=cases):
-                code, output = self.run_exact([first, second], cases)
+                code, output = self.run_results([first, second], cases)
                 self.assertEqual(code, 1)
                 self.assertIn(failure, output)
                 self.assertNotIn("passed case:", output)
@@ -1072,7 +1115,7 @@ class AppleFloorResultsTests(unittest.TestCase):
             (dict(status=65), "xcodebuild exit 65"),
         ):
             with self.subTest(changes=changes):
-                code, output = self.run_exact([case], [(case, "Passed")], **changes)
+                code, output = self.run_results([case], [(case, "Passed")], **changes)
                 self.assertEqual(code, 1)
                 self.assertIn(failure, output)
                 self.assertNotIn("passed case:", output)
@@ -1088,10 +1131,11 @@ class AppleFloorResultsTests(unittest.TestCase):
                 apple_result.main(["test.xcresult", *args])
             self.assertEqual(error.exception.code, 2)
 
-    def run_exact(self, expected, cases, *, lines=(), summary_changes=None, status=0):
+    def run_results(self, expected, cases, *, lines=(), summary_changes=None, status=0):
         device = dict(platform="iOS Simulator", osVersion="18.6", deviceId="phone")
         summary = dict(devicesAndConfigurations=[dict(device=device)], result="Passed", failedTests=0, skippedTests=0,
-                       testFailures=[], passedTests=len(expected), totalTestCount=len(expected), expectedFailures=0)
+                       testFailures=[], passedTests=len(expected) or sum(result == "Passed" for _, result in cases),
+                       totalTestCount=len(expected) or len(cases), expectedFailures=0)
         summary.update(summary_changes or {})
         tests = {"testNodes": [dict(nodeType="Test Case", nodeIdentifier=name, result=result) for name, result in cases]}
 
@@ -2252,7 +2296,7 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
     def test_only_the_offline_test_build_uses_the_ci_compiler_settings(self):
         script = SCRIPT.read_text()
         settings = ("GCC_GENERATE_DEBUGGING_SYMBOLS=NO COMPILER_INDEX_STORE_ENABLE=NO\n"
-                    "    'OTHER_SWIFT_FLAGS=$(inherited) -driver-batch-size-limit 150')")
+                    "    'OTHER_SWIFT_FLAGS=$(inherited) -driver-batch-size-limit 100')")
         self.assertIn("  IOS_BUILD_SPEED=(" + settings, script)
         self.assertEqual(script.count('"${IOS_BUILD_SPEED[@]}"'), 1)
         build = script.index("ci_run 'Build iOS offline unit tests'")
@@ -2262,6 +2306,7 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
         for path in ("apple/project.yml", "scripts/app/sim.sh", "scripts/release/release.sh"):
             text = (ROOT / path).read_text()
             self.assertNotIn("driver-batch-size-limit", text, path)
+            self.assertNotIn("driver-batch-count", text, path)
             self.assertNotIn("COMPILER_INDEX_STORE_ENABLE", text, path)
 
     def test_budgets_respect_pre_split_baseline_and_reviewed_unsigned_build_limit(self):
@@ -2323,6 +2368,8 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
         for label, tok in curr_budgets["variable_steps"]:
             self.assertIn(tok, allowed_vars, f"unexpected variable timeout {tok!r} for {label!r}")
 
+        # Reviewed: the iOS 26.0 test build (second BUILD_SECONDS) needs 3600 s on the hosted runner, as iOS 18 (#34146).
+        base_budgets["BUILD_SECONDS"][1] = 3600
         for var_name in ("BUILD_SECONDS", "UNIT_SECONDS"):
             self.assertTrue(base_budgets[var_name], f"baseline {var_name} missing")
             self.assertEqual(

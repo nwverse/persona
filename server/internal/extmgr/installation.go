@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -120,12 +121,22 @@ func (slot Installation) matchesRun(runtime *hubExtension) bool {
 // The caller checks manager availability. Keep the reason tied to the same
 // snapshot as the switch, without exposing a raw bootstrap error to clients.
 func (manager *Manager) verifiedInstallation(ctx context.Context, provider *extension.Extension, epoch uint64) (Installation, assistantwire.CapabilityReasonCode) {
+	approved := provider != nil && manager.extensions.reg.ContributionProvider(ctx, provider)
+	if !approved && provider != nil {
+		if policy := manager.claimedModuleFor(provider.Record.ID); policy != nil {
+			// A claimed module is not a generic alias. Its exact enabled target is admitted here so the existing
+			// Resolve/Bind/Current generation checks can serve runtime takeover without joining ExtensionAliases.
+			status, err := manager.moduleProviderStatus(ctx, policy)
+			approved = err == nil && status.Matched && status.Enabled && status.Provider != nil &&
+				status.Provider.InstallationGeneration == provider.Record.InstalledAt.UnixMicro()
+		}
+	}
 	switch {
 	case epoch%2 != 0 || provider == nil:
 		return Installation{}, assistantwire.CapabilityReasonCodeReadFailed
 	case provider.Problem != "":
 		return Installation{}, assistantwire.CapabilityReasonCodeModuleLoadFailed
-	case !manager.extensions.reg.ContributionProvider(ctx, provider):
+	case !approved:
 		return Installation{}, assistantwire.CapabilityReasonCodeOwnerUnverified
 	}
 	return Installation{host: manager, provider: provider, epoch: epoch}, ""
@@ -239,7 +250,7 @@ func (slot Installation) Archive(ctx context.Context, key string, reference func
 	if err != nil || raw == nil {
 		return nil, err
 	}
-	state, err := loadBusinessStorage(raw)
+	state, err := storage.Load(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -251,6 +262,10 @@ func (slot Installation) Dispatch(out http.ResponseWriter, req *http.Request, pa
 }
 
 func (slot *Installation) dispatch(out http.ResponseWriter, req *http.Request, path string) error {
+	if req.Method != http.MethodGet && req.Method != http.MethodHead &&
+		!slot.host.moduleCallAllowed(req.Context(), slot.provider, false) {
+		return storage.ErrDenied
+	}
 	forward, err := slot.host.installationRequest(req, path)
 	if err != nil {
 		return err
@@ -287,7 +302,10 @@ func (slot *Installation) dispatch(out http.ResponseWriter, req *http.Request, p
 	if programs.runtimeAt(row.ID) != runtime || programs.reg.SettingsMoved(row.ID, slot.epoch) || !slot.matchesRun(runtime) {
 		return storage.ErrStale
 	}
-	slot.host.setCallerHeaders(forward)
+	if forward.Context().Value(healthCompatInternalKey{}) == nil {
+		// The Health bridge forwards no caller identity; its own marker was set from the trusted context above.
+		slot.host.setCallerHeaders(forward)
+	}
 	runtime.serveExtensionHTTP(out, forward)
 	return nil
 }
@@ -312,17 +330,56 @@ func (manager *Manager) installationRequest(req *http.Request, path string) (*ht
 	}
 	ctx := context.WithValue(withPrincipal(req.Context(), caller), installationHTTP{}, true)
 	forward := req.Clone(ctx)
+	// Only the Manager's Health compatibility bridge may open the plugin's internal command surface. A client can
+	// never supply this marker through the ordinary extension HTTP route.
+	forward.Header.Del(healthCompatHeader)
+	if req.Context().Value(healthCompatInternalKey{}) != nil {
+		forward.Header.Set(healthCompatHeader, "1")
+	}
 	forward.URL = &url.URL{Path: path}
+	if ctx.Value(healthCompatInternalKey{}) != nil {
+		// The closed Health route table rebuilds only its allowlisted query keys. Ordinary extension dispatch keeps
+		// its previous path handling.
+		forward.URL.RawQuery = req.URL.RawQuery
+	}
 	forward.RequestURI = path
 	lang := manager.requestLang(forward)
+	healthCompat := ctx.Value(healthCompatInternalKey{}) != nil
 	forward.Header = make(http.Header)
 	forward.Header.Set("Content-Type", "application/json")
 	forward.Header.Set("Accept-Language", string(lang))
-	if condition := req.Header.Get("If-Match"); condition != "" {
+	if healthCompat {
+		// The internal bridge carries only these explicit protocol headers, never the caller's identity or arbitrary
+		// end-to-end headers. The marker cannot be supplied through a public extension request.
+		for _, key := range []string{"Content-Type", "Content-Encoding", "X-Health-Workout-Task", "X-Health-Water-Storage-Key", "X-Health-Water-Installed", "X-Health-Water-Enabled"} {
+			if value := req.Header.Get(key); value != "" {
+				forward.Header.Set(key, value)
+			}
+		}
+		forward.Header.Set(healthCompatHeader, "1")
+	}
+	if condition := req.Header.Get("If-Match"); condition != "" && !healthCompat {
 		forward.Header.Set("If-Match", condition)
 	}
 	forward.Trailer = nil
 	return forward, nil
+}
+
+// answerStatusError is an extension's non-OK answer to CallJSON.
+type answerStatusError struct{ status int }
+
+func (failure answerStatusError) Error() string {
+	return fmt.Sprintf("extension request failed: %d", failure.status)
+}
+
+// AnswerStatus reports the HTTP status of an extension's non-OK answer to CallJSON, so an adapter can tell apart
+// the failures its extension distinguishes. It reports false for every other error.
+func AnswerStatus(err error) (int, bool) {
+	var failure answerStatusError
+	if errors.As(err, &failure) {
+		return failure.status, true
+	}
+	return 0, false
 }
 
 func (slot Installation) CallJSON(ctx context.Context, method, path string, data json.RawMessage, condition string, result any) (string, error) {
@@ -343,8 +400,11 @@ func (slot Installation) CallJSON(ctx context.Context, method, path string, data
 	if answer.status == http.StatusConflict {
 		return "", extension.ErrSettingsMoved
 	}
-	if answer.status != http.StatusOK || answer.over {
+	if answer.over {
 		return "", fmt.Errorf("extension request failed: %d", answer.status)
+	}
+	if answer.status != http.StatusOK {
+		return "", answerStatusError{answer.status}
 	}
 	err = json.Unmarshal(answer.body.Bytes(), result)
 	if slot.runtime != nil && !slot.Current(ctx) {

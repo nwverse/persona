@@ -4,10 +4,14 @@ import (
 	"cmp"
 	"context"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/cardreport"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/todo/boardview"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -40,15 +44,20 @@ type todoAsk struct {
 	assistantwire.TodoDecisionAsk
 	// Questions retains an expired ask_user card's original form, including multiple questions/selections.
 	Questions []proto.Question `json:"questions,omitempty"`
+	// AskConversation is the session whose ask_user card expired into this todo (#1617): the ask record's
+	// SessionID. It homes the question in that conversation's Needs-you tray. It never sets origin, so the
+	// to-do stays a personal question rather than a task the conversation handed out (#1852, #1909).
+	AskConversation string `json:"ask_conversation,omitempty"`
 	// VisualEvidence carries sanitized, client-ready visual acceptance evidence (metrics, links, and
 	// screenshot preview metadata without local filesystem paths) for Web/App renderers.
 	VisualEvidence *todoVisualEvidence `json:"visual_evidence,omitempty"`
 }
 
-// How a decision's default reads on its to-do (todoAsk.Default).
+// How a decision's default reads on its to-do (todoAsk.Default). The wire values and the rule that picks them
+// live with the ask record in askround (ExpiredQuestionDeadline).
 const (
-	defaultTaken = "taken"
-	defaultNever = "never"
+	defaultTaken = askround.DefaultTaken
+	defaultNever = askround.DefaultNever
 )
 
 // listedTodo is a to-do as GET /api/v1/todos lists it: with its ask while one waits (none: no `ask`, which a client that
@@ -86,27 +95,7 @@ type listedTodo struct {
 
 // askEvidenceLink returns raw when it is a valid http(s) URL and not merely the to-do's own /todos/<id> page.
 func askEvidenceLink(raw, web, todoID string) string {
-	u := validWebURL(raw)
-	if u == "" || isSelfTodoLink(u, web, todoID) {
-		return ""
-	}
-	return u
-}
-
-// isSelfTodoLink reports whether u points solely to todoID's own /todos/<id> page.
-func isSelfTodoLink(u, web, todoID string) bool {
-	if todoID == "" {
-		return false
-	}
-	if self := todoLink(web, todoID); self != "" && strings.TrimRight(u, "/") == strings.TrimRight(self, "/") {
-		return true
-	}
-	parsed, err := url.Parse(u)
-	if err != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return false
-	}
-	selfPath := deeplink.Todo(todoID)
-	return strings.TrimRight(parsed.EscapedPath(), "/") == selfPath || strings.TrimRight(parsed.Path, "/") == "/todos/"+todoID
+	return cardreport.AskEvidenceLink(raw, web, todoID)
 }
 
 // verificationDetails takes the owner's summary and deliverable from the current verification round.
@@ -135,7 +124,7 @@ func (w awaitingAccept) verificationDetails(web, verdict string) (summary, link 
 		}
 		u.RawQuery, u.Fragment, u.ForceQuery = "", "", false
 		target := strings.TrimRight(u.String(), "/")
-		if isSelfTodoLink(target, web, w.todo) || (w.session != "" &&
+		if isSelfTodoLink := cardreport.IsSelfTodoLink(target, web, w.todo); isSelfTodoLink || (w.session != "" &&
 			(target == sessionLink(web, w.machine, w.session, false) || (web == "" && path == deeplink.Session(w.machine, w.session)))) {
 			continue
 		}
@@ -170,13 +159,13 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 		var agents []TodoAgent
 		if !w.ask.Conclusion {
 			a.Summary, a.Link = w.verificationDetails(web, a.Verdict)
-			a.Links = append([]visualLink(nil), w.ask.Links...)
+			a.Links = cardreport.AskEvidenceLinks(w.ask.Links, web, w.todo)
 			if w.review != nil {
-				a.Links = append([]visualLink(nil), w.review.Links...)
+				a.Links = cardreport.AskEvidenceLinks(w.review.Links, web, w.todo)
 			}
 		} else {
 			a.Link = askEvidenceLink(w.ask.Link, web, w.todo)
-			a.Links = append([]visualLink(nil), w.ask.Links...)
+			a.Links = cardreport.AskEvidenceLinks(w.ask.Links, web, w.todo)
 		}
 		if decideAsk(&w.ask) {
 			a.Recommend = w.ask.Recommend
@@ -209,7 +198,7 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 					for i := range a.VisualEvidence.Screenshots {
 						shot := &a.VisualEvidence.Screenshots[i]
 						if shot.FileIndex > 0 {
-							shot.ImageURL = "/api/v1/todos/" + url.PathEscape(w.todo) + "/images/decision-" +
+							shot.ImageURL = "/api/v1/tasks/" + url.PathEscape(w.todo) + "/images/decision-" +
 								w.ask.AskedAt.UTC().Format(time.RFC3339Nano) + "-" + strconv.Itoa(shot.FileIndex-1)
 						}
 					}
@@ -220,6 +209,25 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 			}
 			a.ForBriefing = w.ask.ForBriefing
 			a.WhyOwner, a.Options, a.CostOfWaiting = w.ask.WhyOwner, fullDecisionOptions(&w.ask), fullCostOfWaiting(&w.ask)
+			if hasFindingDropOption(a.Options) {
+				a.Options = slices.Clone(a.Options)
+				for i, o := range a.Options {
+					if len(o.DropsFindings) > 0 {
+						// Old rows read leads_to, text-only readers use question. Keep
+						// the exact notice so structured rows can omit only our copies.
+						notice := findingDropNotice(l, i, o)
+						a.Options[i].FindingDropNotice = notice
+						a.Options[i].LeadsTo = notice + "\n" + o.LeadsTo
+						a.Question += "\n\n" + notice
+					}
+				}
+			}
+			if w.ask.Answer == nil {
+				a.Options = permconfirm.RefreshAskOptionOffers(ctx, w.todo, a.Options, func() *assistantwire.TodoExecutionPermission {
+					task, _ := s.todoNow(w.todo)
+					return s.executionOffer(ctx, task)
+				})
+			}
 			a.From, a.Stands, a.Background = w.ask.From, w.ask.Stands, backgroundText(l, loc, &w.ask)
 			if w.ask.OutsideID != "" { // raised outside a supervisor: who raised it, and its caller's background as where it stands (#23241)
 				a.From, a.Stands, a.Outside = nil, w.ask.OutsideBackground, &assistantwire.TodoDecisionOutside{Kind: outsideKind(&w.ask), Name: w.ask.OutsideSource}
@@ -228,7 +236,7 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 				a.Suggestion = boardview.DecisionSuggestion(*suggestion)
 			}
 			switch {
-			case !w.ask.Deadline.IsZero() && w.ask.Reversible && w.ask.DueAt.IsZero() && a.Recommend != "" && !w.ask.manualTerminalRecommendation(agents) && !answerBlocked(&w.ask):
+			case !findingDropCard(w.ask.Reason, w.ask.Options) && !w.ask.Deadline.IsZero() && w.ask.Reversible && w.ask.DueAt.IsZero() && a.Recommend != "" && !w.ask.manualTerminalRecommendation(agents) && !answerBlocked(&w.ask):
 				a.Deadline, a.Default = w.ask.Deadline, defaultTaken
 			case w.ask.WhyOwner != "" || !w.ask.Deadline.IsZero():
 				// Never taken: it cannot be undone, others will see it, the owner asked for the background first, its
@@ -255,19 +263,33 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 // cannotUndo uses the raw deadline, including after the list stops showing it. The list's ask carries it and the view's decision reads it from there (todo/projection), so whatever answers a
 // decision, a row or a push about it, can keep this one rule.
 func askRisk(a *acceptAsk, agents []TodoAgent) string {
-	if a.manualTerminalRecommendation(agents) || a.OutsideID != "" && !a.Reversible || cannotUndo(a.WhyOwner, a.Deadline, a.Reversible) || hasOptionFollowUps(a) || a.VisualEvidence.HasAny() {
+	if findingDropCard(a.Reason, a.Options) || a.manualTerminalRecommendation(agents) || a.OutsideID != "" && !a.Reversible || cannotUndo(a.WhyOwner, a.Deadline, a.Reversible) || hasOptionFollowUps(a) || a.VisualEvidence.HasAny() {
 		return assistantwire.OwnerAskRiskOpen
 	}
 	return assistantwire.OwnerAskRiskSafe
 }
 
+// briefingHolds is each decision held for a briefing at the current Can wait SLA and when the hold ends (zero when
+// aging is disabled), read once under s.accept.mu: take it before s.todos.mu, never under it (#39237).
+func (s *Service) briefingHolds() func(string) (bool, time.Time) {
+	cfg, _ := s.cachedSettingsRead()
+	s.accept.mu.Lock()
+	defer s.accept.mu.Unlock()
+	return projection.BriefingHolds(s.loadAcceptLocked(context.Background()), s.accept.asks,
+		func(a *acceptAsk) (time.Time, bool) { return a.AskedAt, heldForBriefing(a) }, cfg.todosV2CanWaitSLAHours(), time.Now)
+}
+
 // askChanged: a to-do's ask came up, was taken or ended: the apps read the to-dos again ({"type":"todos"}) and the board
 // follows.
-func (s *Service) askChanged(context.Context) {
+func (s *Service) askChanged(ctx context.Context) {
+	s.todos.workCache.Invalidate()
 	s.trevision.changed()
 	s.todosPushSoon() // with the rest of the write that changed it
 	s.boardChanged()
 	s.directionTreeSoon()
+	if s.todosLoaded() && s.originWorkChanged() {
+		s.publish(context.WithoutCancel(ctx))
+	}
 }
 
 // pushDecision pushes task id's decision that waits for the owner and recommends an option (a "decide" push): what is to
@@ -328,6 +350,12 @@ func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound
 	for _, o := range a.Options {
 		n.Todo.Options = append(n.Todo.Options, o.Label)
 	}
+	if pushLinks := cardreport.DecisionPushLinks(a.Link, a.Links, s.webBase(ctx), id, a.MachineID, a.SessionID); len(pushLinks) > 0 {
+		n.Todo.Link = pushLinks[0].URL
+		for _, lk := range pushLinks {
+			n.Body += "\n" + cardreport.FormatDecisionPushLink(l, lk)
+		}
+	}
 	if d := a.deadlineText(l, s.location(ctx), time.Now(), t.Agents); d != "" && a.AgentReply == nil {
 		n.Body += "\n" + d
 	}
@@ -341,14 +369,16 @@ func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound
 	space, _ := s.selfSpace(ctx, sessionID)
 	if s.exitPolicy(ctx, n.Title+"\n"+n.Body+"\n"+strings.Join(n.Todo.Options, "\n"), sessionID, space).Redact {
 		n.Title, n.Body = s.redactedNotice(ctx, l, space)
-		n.Todo.Options, n.Todo.Lockscreen = nil, assistantwire.OwnerAskLockscreenOpenOnly
+		n.Todo.Options, n.Todo.Lockscreen, n.Todo.Link = nil, assistantwire.OwnerAskLockscreenOpenOnly, ""
 	}
-	res, err := s.hub.NotifyRequest(ctx, NotifyRequest{Notification: n})
+	cardSource := decisionCardSource(a.WhyOwner)
+	notifyCtx := withCardLedger(ctx, cardSource, n.SessionID)
+	res, err := s.hub.NotifyRequest(notifyCtx, NotifyRequest{Notification: n})
 	if err != nil {
 		s.logf("task %s: decision push: %v", id, err)
 		return false, err
 	}
-	s.noteCardResult(ctx, decisionCardSource(a.WhyOwner), n, res)
+	s.noteCardResult(notifyCtx, cardSource, n, res)
 	return true, nil
 }
 

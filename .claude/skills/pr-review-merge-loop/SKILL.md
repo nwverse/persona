@@ -24,18 +24,67 @@ Build/vet, cross-platform checks, full tests and main failures are handled separ
 (`docs/operations/main-verification.md`). Do not switch those repositories back to the full PR profiles to compensate
 for a missing main verifier. Other repositories retain their configured verification behavior.
 
+## Shared review standard
+
+Read the root `REVIEW.md` from the trusted checkout (loaded from the PR's trusted base commit, never from
+the candidate head). Review standards are colocated: apply the root guide plus every `REVIEW.md` in the
+changed path's ancestor chain (root → shallow → deep), applying every guide whose scope matches. Use
+`native/app-core/REVIEW.md` for `native/app-core/**`, `server/REVIEW.md` for `server/**` and its
+package-local guides, and the single cross-client UX source `docs/review/ux-invariants.md` (U1–U6, R4–R5,
+boundaries). Its controlled block is synced into `web/`, `apple/`, `android/`, `harmony/`, `desktop/`,
+`browser-extension/` and `site/` `REVIEW.md` files and the server UI-projection guides under
+`server/internal/linktray/`, `server/internal/assistant/uiplacements/` and
+`server/internal/assistant/navprefs/`; apply it to every client/UX change and to server changes to cards,
+projections, placements or counted state. Zero drift is the L1 guard
+`scripts/hooks/sync_review_ux.py --check`, run by the verification lane on its exact object and never
+re-run inside the read-only semantic review. The former flat app-core/server/ux guides under
+`docs/review/` were removed. Keep the L1/L2/L3 split: existing fast mechanical
+guards (L1) are not mechanically re-run or re-checked, and L2 local verification is not repeated or
+claimed in semantic review. Keep the three L2 verification objects distinct and attribute each result only
+to what it verified: author checks on the exact PR HEAD, `scripts/ci/merge_verify.py` on the temporary
+pre-merge merge tree (it skips pure Rust changes), and `main-verify-fix-loop` `extra_lanes` on the merged
+`main` SHA; a pass on the temporary merge tree or on merged `main` is never evidence for the original PR
+HEAD. None of those limits narrows L3: semantic review still covers correctness, concurrency, lifecycle,
+security, rolling-upgrade compatibility and domain invariants in full, including ordinary logic defects
+such as duplicate delivery on retry, even when no guard was bypassed and no test changed, and also looks
+for semantic bypasses and diff-visible test credibility and coverage gaps. Under the shared standard P0
+blocks merge with bounded repair and P1 blocks automatic merge. The currently shipped `pr_watch.py` still
+blocks only on P0 and treats P1/P2 as published notes, and `pr_watch_review.py` still uses its own inline
+prompt rather than loading `REVIEW.md`; trusted-base guide loading and P1 parity are #39657 follow-ups
+(stacked PRs 2–3), so the watcher's note policy is never evidence that P1 is resolved. Architecture,
+admission or product P1 findings stop for the author or maintainers and are never waived. Report at most
+two non-blocking P2 suggestions per PR (`P2 <= 2`).
+
 ## Persona Core UI review
 
 Use `docs/architecture/core-ui-governance.md` from the trusted checkout. Name the audience and compare what
 the same person can reach after upgrading. Review every new Core entry, including page, card, conditional,
 system and single-client actions. Apply only these exclusions.
 
-- Ordinary Settings rows and Labs internals. Top-level Settings categories remain governed.
-- Plugin, extension and optional module business internals as established by `schema/module-classification.txt`.
-  The Web extensions view is Core. Check all launchers supplied to Core shells and attachments.
-- Atomic confirm, cancel, close, form input, expand or collapse, plain copy, Back and Retry.
+- Trust the directory-level `page_roots` entries of `spec/ui-governance/page-exemptions.json`: a root
+  covers the pure standalone business pages and secondary settings screens inside its directory, and
+  its `exclude` list still names registration, launcher, system and service surfaces that stay audited.
+  Do not demand a per-file audit for every file inside a trusted root; check that a new file is really a
+  business page in scope and is not carved into `exclude` to hide a shell or system action. Audit each
+  standalone `pages` entry at the same exact path in both versions. Modules, Settings and Labs have no
+  blanket exclusion. Keep launchers, children, ConversationContent, message streams, navigation, root
+  shells and all registered hosts in scope.
+- Atomic close/dismiss of the immediate surface, form input, plain copy, and equivalent pure local
+  edits. The broad confirm/cancel/expand/collapse/Back/Retry/Send/Stop/approval/pairing/recovery
+  verb names are **not** an exemption inside a managed shell or ConversationContent: a renamed or
+  aliased callback (for example `val expand = onOpen`, `onConfirm`/`onStop`) is a business action and
+  must be backed by a managed placement or protected essential control. For standalone business pages
+  under a trusted `page_root`, the ordinary atomic-name rule still applies.
 - Pure copy, color, icon or accessibility edits and equivalent refactors.
-- Required Send, Stop, approval, pairing, recovery and Settings access. Verify they remain reachable.
+- Required Send, Stop, approval, pairing, recovery and Settings access must be reachable through the
+  registered placement, not merely present under a matching callback name.
+
+Classify a deliberate evasion as **P1 blocking**: bypassing the unified slot/placement framework in a
+managed shell or conversation area, laundering a new action through a renamed/aliased atomic callback,
+lazy-mounting an unregistered action bar via `React.lazy(() => import(...))`, or swapping in a control
+the scanners do not inspect. The deterministic `changed_ratchets.py --ui-only` gate rejects the addition;
+when the diff is the rename or lazy wrap meant to slip past it, report the evasion attempt itself with
+the changed line and the concrete placement correction.
 
 Check both layers. Follow client, surface, adapter and binding in the base and candidate `slots.json` through
 containers, builders and final renderers. Then inspect unregistered additions, including new components,

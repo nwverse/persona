@@ -22,21 +22,13 @@ type ParkWatchRow struct {
 	LeaseUntil  time.Time
 	Stopped     bool
 	WakeKey     string
+	// ClaimedNextAt is next_at as ClaimParkWatches leased the row. FinishParkWatch keeps a check queued meanwhile
+	// (ControlParkWatch moved next_at) instead of writing the finished check's schedule over it.
+	ClaimedNextAt time.Time
 }
 
-// ParkWatchCondition is the requested observation; defaults are fixed on admission.
-type ParkWatchCondition struct {
-	Machine    string   `json:"machine"`
-	Command    string   `json:"command"`
-	Interval   int      `json:"interval_s,omitempty"`
-	Timeout    int      `json:"timeout_s,omitempty"`
-	Trigger    string   `json:"trigger"`
-	ExitCode   int      `json:"exit_code,omitempty"`
-	Match      string   `json:"match,omitempty"`
-	MatchAny   []string `json:"match_any,omitempty"`
-	MatchRegex string   `json:"match_regex,omitempty"`
-	Risk       string   `json:"risk,omitempty"`
-}
+// ParkWatchCondition is the observation shape shared with worker reports.
+type ParkWatchCondition = assistantwire.ParkWatchCondition
 
 type ParkWatchObservation struct {
 	Baseline        string                              `json:"baseline,omitempty"`
@@ -47,6 +39,13 @@ type ParkWatchObservation struct {
 	FailureTold     bool                                `json:"failure_told,omitempty"`
 	FailureTerminal bool                                `json:"failure_terminal,omitempty"`
 	Hit             bool                                `json:"hit,omitempty"`
+	// HitAt is when the latest observation first/last matched the trigger. Unlike CheckedAt it is stamped only on a
+	// hit, so a later non-matching poll of the same row does not move the hit window. Rows written before it existed
+	// fall back to CheckedAt when authorizing a wake.
+	HitAt time.Time `json:"hit_at,omitzero"`
+	// LastChangeAt is the latest successful observation whose OutputHash differed from the previous one.
+	// The first successful observation stamps it; a repeated hash leaves it unchanged.
+	LastChangeAt time.Time `json:"last_change_at,omitzero"`
 }
 
 // Older observations stored a string error. Only storage reads accept that shape;
@@ -102,16 +101,64 @@ func (d *DB) ClaimParkWatches(ctx context.Context, now time.Time) ([]ParkWatchRo
 		if err := rows.Scan(&r.TodoID, &r.ParkAt, &r.Machine, &r.Command, &r.Condition, &r.Observation, &r.Until, &r.NextAt, &r.LeaseUntil, &r.Stopped, &r.WakeKey); err != nil {
 			return nil, err
 		}
+		r.ClaimedNextAt = r.NextAt
 		out = append(out, r)
 	}
 	return out, rows.Err()
 }
 
-// FinishParkWatch rejects results from a retired lease or stopped job.
+// FinishParkWatch rejects results from a retired lease or stopped job. A check queued while the lease was held
+// (ControlParkWatch moved next_at away from r.ClaimedNextAt) keeps its earlier time rather than taking r.NextAt.
 func (d *DB) FinishParkWatch(ctx context.Context, r ParkWatchRow) (bool, error) {
-	tag, err := d.pool.Exec(ctx, `UPDATE park_watches SET observation=$4,next_at=$5,lease_until='epoch',wake_key=$6,stopped=$7
- WHERE todo_id=$1 AND park_at=$2 AND lease_until=$3 AND NOT stopped`, r.TodoID, r.ParkAt, r.LeaseUntil, r.Observation, r.NextAt, r.WakeKey, r.Stopped)
+	var claimed any // NULL, a row not from ClaimParkWatches: r.NextAt as before
+	if !r.ClaimedNextAt.IsZero() {
+		claimed = r.ClaimedNextAt
+	}
+	tag, err := d.pool.Exec(ctx, `UPDATE park_watches SET observation=$4,lease_until='epoch',wake_key=$6,stopped=$7,
+ next_at=CASE WHEN $8::timestamptz IS NOT NULL AND next_at IS DISTINCT FROM $8::timestamptz THEN LEAST(next_at,$5) ELSE $5 END
+ WHERE todo_id=$1 AND park_at=$2 AND lease_until=$3 AND NOT stopped`, r.TodoID, r.ParkAt, r.LeaseUntil, r.Observation, r.NextAt, r.WakeKey, r.Stopped, claimed)
 	return tag.RowsAffected() == 1, err
+}
+
+// RecentParkWatchHit reports whether session on machine is the origin conversation or a linked agent session of an
+// open to-do whose parked command/condition watch raised a hit wake within maxAge of now. It is the server-authoritative
+// evidence the decision-rights gate uses to recognize an owner-subscribed threshold/condition alert after the watch
+// wake opened its review turn: the model cannot self-assert the subscription. A machine argument empty matches any
+// machine.
+//
+// The authority is the hit episode, not the latest poll: a later reading can fall back below the threshold and flip
+// observation.hit to false while the wake turn's notify_user is still in flight (the alert itself often reports the
+// recovery). New rows stamp hit_at on every hit and retain it across later non-hit polls; rows written before hit_at
+// existed only qualify while their last observation is itself a hit, timed at checked_at.
+func (d *DB) RecentParkWatchHit(ctx context.Context, machine, session string, now time.Time, maxAge time.Duration) (bool, error) {
+	if session == "" {
+		return false, nil
+	}
+	episodeAt := `CASE
+		WHEN jsonb_exists(pw.observation, 'hit_at') AND NULLIF(pw.observation->>'hit_at', '') IS NOT NULL
+			THEN (pw.observation->>'hit_at')::timestamptz
+		WHEN pw.observation->>'hit' = 'true'
+			THEN (pw.observation->>'checked_at')::timestamptz
+	END`
+	var ok bool
+	err := d.pool.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1
+		FROM park_watches pw
+		JOIN todos t ON t.id = pw.todo_id
+		WHERE t.done_at IS NULL
+		  AND COALESCE(pw.wake_key, '') <> ''
+		  AND `+episodeAt+` IS NOT NULL
+		  AND `+episodeAt+` >= $1::timestamptz
+		  AND `+episodeAt+` <= $2::timestamptz
+		  AND ($3::text = '' OR pw.machine = $3)
+		  AND (t.origin = $4::text
+		       OR EXISTS (SELECT 1 FROM todo_agents ta
+		                  WHERE ta.todo_id = t.id AND ta.session_id = $4))
+	)`, now.Add(-maxAge), now, machine, session).Scan(&ok)
+	if err != nil {
+		return false, err
+	}
+	return ok, nil
 }
 
 // ParkWatchApproved binds an owner's approval to the exact bytes and machine.

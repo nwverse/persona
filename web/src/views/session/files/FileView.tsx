@@ -4,24 +4,26 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { api, ApiError, enc, errorText, fileDownloadURL, fileThumbURL, isAbort } from "../../../lib/api";
 import { downloadHubFile, isHubApiURL, signURL, useSignedURL } from "../../../lib/url-sign";
+import { moduleOn, useModuleStates } from "../../../core/module-host";
 import { ModuleFilePreview } from "../../../core/ModuleFilePreview";
 import {
-  base64Bytes,
-  columns,
   dirName,
   extOf,
   fileName,
   isMachineRef,
   joinPath,
   linkLine,
-  markdownChunks,
-  prettyJSON,
   resolveRef,
-  simplifyHTML,
-  splitLines,
-  viewKind,
   type FileContent,
 } from "../../../lib/files";
+import { markdownChunks, simplifyHTML } from "../../../lib/markdown-doc";
+import {
+  base64Bytes,
+  columns,
+  prettyJSON,
+  splitLines,
+  viewKind,
+} from "../../../lib/file-panels";
 import { extendStates, languageOf, lexLine, type Lang, type LexState, type Token } from "../../../lib/files-syntax";
 import { addCodeComment, commentKey, markedLines } from "../../../lib/comment-target";
 import { codeQuote, rangeLabel, relativeTo, type MarkdownAnchor } from "../../../lib/comments";
@@ -57,7 +59,8 @@ import { keepSource, keepSpot, keptSource, keptSpot, type Spot } from "../../../
 import { takeVideoPlayback, usePanel } from "../../../lib/panel";
 import { lazyOverlay } from "../../LazyOverlay";
 import { defaultReviewTitle } from "../../../sharing/review-assets";
-import { matchReviewSnapshotForFile, useReviewSnapshots } from "../../../sharing/review-unread";
+import { matchReviewSnapshotForFile } from "../../../sharing/review-file-match";
+import { useReviewSnapshots } from "../../../sharing/review-unread";
 import { FileExternalReviewsBanner } from "./FileExternalReviewsBanner";
 import { usePublicUIPlacements } from "../../../lib/ui-placements-client";
 import { NARROW, useMedia } from "../../../lib/viewport";
@@ -331,6 +334,7 @@ export function FileView({
   const downloadGen = useRef(0);
   useEffect(() => () => { downloadGen.current += 1; }, [fileScope]);
   const features = useStore((s) => s.features);
+  const home = useStore((s) => s.machines.find((m) => m.id === mid)?.home);
   // Edit (#5829): text files up to 1 MB read whole, where the hub writes files
   const canWrite = !readOnly && hubHas(features, FILE_WRITE_FEATURE);
   const canPreviewArchive = hubHas(features, FILE_ARCHIVE_FEATURE);
@@ -345,8 +349,10 @@ export function FileView({
   const reviewDialog = reviewDialogState.scope === fileScope ? reviewDialogState.value : null;
   const setReviewDialog = (value: { mode: "publish" } | { mode: "manage"; reviewId: string } | null) =>
     setReviewDialogState({ scope: fileScope, value });
+  useModuleStates();
+  const externalReviewOn = moduleOn("external-review");
   const machineName = useStore((s) => s.machines.find((m) => m.id === mid)?.name);
-  const reviewSnapshots = useReviewSnapshots();
+  const reviewSnapshots = useReviewSnapshots(externalReviewOn);
 
   // JSON is indented from the whole text: read the rest first (as the app does), up to a cap.
   const cap = kind === "notebook" ? MAX_NOTEBOOK : kind === "html" ? MAX_HTML : MAX_JSON;
@@ -420,13 +426,13 @@ export function FileView({
   const name = f?.name || fileName(path);
   const full = f?.path || path;
   const comment = !readOnly && f && commentKey(mid, sid) ? { path: full, mid, sid, cwd } : undefined;
-  const canPublishReview = !readOnly && kind === "markdown" && typeof doc.text === "string" && doc.text.trim().length > 0 && !doc.changed && !doc.missing && !doc.error;
+  const canPublishReview = externalReviewOn && !readOnly && kind === "markdown" && typeof doc.text === "string" && doc.text.trim().length > 0 && !doc.changed && !doc.missing && !doc.error;
   const markdownTitle = kind === "markdown" && typeof doc.text === "string" && doc.text.trim().length > 0
     ? defaultReviewTitle(doc.text, name)
     : name;
   const matchedReview = useMemo(
-    () => (!readOnly && kind === "markdown" ? matchReviewSnapshotForFile(reviewSnapshots, { mid, path: full, markdownTitle }) : null),
-    [readOnly, kind, reviewSnapshots, mid, full, markdownTitle],
+    () => (externalReviewOn && !readOnly && kind === "markdown" ? matchReviewSnapshotForFile(reviewSnapshots, { mid, path: full, markdownTitle }) : null),
+    [externalReviewOn, readOnly, kind, reviewSnapshots, mid, full, markdownTitle],
   );
   const matchedUnread = Math.max(0, Number(matchedReview?.unread_comment_count) || 0);
   const where = kind === "directory" ? shortPath(full) : shortPath(dirName(full)) || full; // the name is the title
@@ -626,7 +632,7 @@ export function FileView({
           <Loading label={t("session-files-fileview.reading_size", { size: bytes(f.size) })} />
         </div>
       ) : (
-        <HtmlPreview html={doc.text} title={f.name} mid={mid} path={f.path} />
+        <HtmlPreview html={doc.text} title={f.name} mid={mid} path={f.path} cwd={sid ? cwd : undefined} home={home} />
       );
   } else if (kind === "notebook" && mode === "rendered" && !notebook?.error && !(doc.next > 0 && !wantAll)) {
     body = notebook?.nb ? (
@@ -732,7 +738,7 @@ export function FileView({
         {markdown && f && kind !== "markdown" && <MarkdownJumpNotice />}
         {body}
       </div>
-      {reviewDialog && f && (
+      {externalReviewOn && reviewDialog && f && (
         <ReviewShareDialog
           key={`${mid}/${sid ?? ""}/${full}/${reviewDialog.mode === "manage" ? reviewDialog.reviewId : "publish"}`}
           draft={

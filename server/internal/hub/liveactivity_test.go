@@ -28,28 +28,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The JSON is the Swift ContentState: field names and Unix-second times must not drift.
-func TestFleetStateJSON(t *testing.T) {
-	st := FleetState{Phase: "working", Working: 1, WorkingSince: 1761700000, Items: []FleetItem{{ID: "m/s", Title: "api", Kind: "working", Since: 1761700000}}}
-	b, _ := json.Marshal(st)
-	want := `{"phase":"working","needsYou":0,"working":1,"unread":0,"items":[{"id":"m/s","title":"api","place":"","kind":"working","detail":"","since":1761700000}],"workingSince":1761700000,"details":false}`
-	if string(b) != want {
-		t.Fatalf("got  %s\nwant %s", b, want)
-	}
-}
-
-// A background workflow's item (#2935, #3437), as FleetStateTests.decodesABackgroundItem reads it: background, the line,
-// and the bar's counts. A plain working item carries neither (TestFleetStateJSON), so older apps see the same JSON.
-func TestFleetBackgroundItemJSON(t *testing.T) {
-	st := FleetState{Phase: "working", Working: 1, WorkingSince: 1761700000, Items: []FleetItem{{ID: "m/s", Title: "audit", Kind: "working",
-		Detail: "parity-audit · Verify · 169/185", Background: true, Progress: &FleetProgress{Done: 169, Started: 185}, Since: 1761700000}}}
-	b, _ := json.Marshal(st)
-	want := `{"phase":"working","needsYou":0,"working":1,"unread":0,"items":[{"id":"m/s","title":"audit","place":"","kind":"working","detail":"parity-audit · Verify · 169/185","background":true,"progress":{"done":169,"started":185},"since":1761700000}],"workingSince":1761700000,"details":false}`
-	if string(b) != want {
-		t.Fatalf("got  %s\nwant %s", b, want)
-	}
-}
-
 func TestCoalescer(t *testing.T) {
 	var c coalescer
 	working := FleetState{Phase: "working", Working: 1, Items: []FleetItem{{ID: "m/a", Kind: "working"}}}
@@ -551,7 +529,7 @@ func TestLiveActivityTokenAPI(t *testing.T) {
 	post := func(body string) {
 		t.Helper()
 		req, _ := http.NewRequest("POST", srv.URL+"/api/v1/devices/phone/live-activity", strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
+		req.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil || resp.StatusCode != 200 {
 			t.Fatalf("%v %v", err, resp.Status)
@@ -607,7 +585,7 @@ func TestPrefsChangeResends(t *testing.T) {
 	srv := httptest.NewServer(h.routes())
 	defer srv.Close()
 	req, _ := http.NewRequest("PUT", srv.URL+"/api/v1/devices/phone/prefs", strings.NewReader(`{"lock_details":true}`))
-	req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
+	req.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("%v %v", err, resp.Status)
@@ -721,7 +699,7 @@ func putFleetPrefs(t *testing.T, h *Hub, device, body string) {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPut, "/api/v1/devices/"+device+"/prefs", strings.NewReader(body))
 	req.RemoteAddr = "127.0.0.1:1234"
-	req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
+	req.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 	w := httptest.NewRecorder()
 	h.routes().ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -1372,11 +1350,11 @@ func TestSessionsSentOnce(t *testing.T) {
 	box, mini := &Machine{cfg: MachineConfig{ID: "box"}}, &Machine{cfg: MachineConfig{ID: "mini"}}
 	a := []proto.Session{{SessionID: "s1", Status: proto.StatusWorking, LastText: "reading"}}
 	b := []proto.Session{{SessionID: "s1", Status: proto.StatusWorking, LastText: "writing"}}
-	h.broadcastSessions(box, a)
-	h.broadcastSessions(box, a) // the same again (an interaction shown, a session seen): not sent
-	h.broadcastSessions(mini, a)
-	h.broadcastSessions(box, b)
-	h.broadcastSessions(box, a) // back to the first: the apps have b, so it goes
+	h.broadcastTestSessions(box, a)
+	h.broadcastTestSessions(box, a) // the same again (an interaction shown, a session seen): not sent
+	h.broadcastTestSessions(mini, a)
+	h.broadcastTestSessions(box, b)
+	h.broadcastTestSessions(box, a) // back to the first: the apps have b, so it goes
 	var got []string
 	for len(app.out) > 0 {
 		var m struct {

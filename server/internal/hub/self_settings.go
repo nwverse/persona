@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -73,11 +76,9 @@ func (s selfSetting) actions() []string {
 func (h *Hub) selfSettings() []selfSetting {
 	var out []selfSetting
 	if h.store != nil {
-		out = append(out, h.blockedClaudeDirsSetting(), h.blockedCodexDirsSetting())
+		out = append(out, h.blockedClaudeDirsSetting(), h.blockedCodexDirsSetting(), h.opGuardSetting())
 	}
-	if h.push != nil && h.push.store != nil { // the switch lives in hub_settings
-		out = append(out, h.pushGradingSelfSetting())
-	}
+	out = h.appendScalarSelfSettings(out, h.store != nil, h.push != nil && h.push.store != nil)
 	sort.Slice(out, func(i, j int) bool { return out[i].key < out[j].key })
 	return out
 }
@@ -221,4 +222,163 @@ func (h *Hub) managerSettings(ctx context.Context, id string) []extwire.Setting 
 		h.logf("settings: the manager's: %v", err)
 	}
 	return res.Settings
+}
+
+// persona_settings agents.blocked_claude_dirs: the Claude Code config directories kept out of Agents, per machine
+// (claudedirs.go). Same as the machine settings page (PUT /api/v1/machines/{mid}/claude-dirs/blocked).
+
+func (h *Hub) blockedClaudeDirsSetting() selfSetting {
+	return selfSetting{key: "agents.blocked_claude_dirs", title: i18n.T(h.userLang(), "hub-self_settings_claudedirs.title"),
+		about: "per machine, Claude Code config directories (CLAUDE_CONFIG_DIR) whose sessions are kept out of Agents: " +
+			"not scanned, not remembered, their sessions not listed (for automations that run claude with a directory of " +
+			"their own). get lists each machine's directories and patterns",
+		value: `add: {"machine": machine id, "pattern": a path or glob starting with / or ~/ (~ is that machine's home) or, on Windows, ` +
+			`with a drive or share (C:\…, \\server\share\…), e.g. "~/.automation/*"}; remove: "<machine id>:<pattern>"`,
+		get: h.getBlockedClaudeDirs, add: h.addBlockedClaudeDir, remove: h.removeBlockedClaudeDir}
+}
+
+func (h *Hub) getBlockedClaudeDirs(ctx context.Context) (string, error) {
+	var b strings.Builder
+	for _, m := range h.machinesNow() {
+		st := m.claudeDirsState(ctx)
+		fmt.Fprintf(&b, "%s (%s): blocked %s\n", m.cfg.ID, m.name(), orNone(strings.Join(st.Blocked, ", ")))
+		for _, d := range st.Dirs {
+			state := "listed"
+			switch {
+			case d.Default:
+				state = "default, never blocked"
+			case d.Blocked:
+				state = "blocked"
+			}
+			fmt.Fprintf(&b, "  - %s (%s; %d sessions, %d running)\n", d.Path, state, d.Sessions, d.Running)
+		}
+	}
+	if b.Len() == 0 {
+		return "No machines.", nil
+	}
+	return b.String(), nil
+}
+
+func (h *Hub) addBlockedDir(ctx context.Context, v json.RawMessage, valid func(string) bool, clean func([]string) []string, badHint, msgKey string, read func(*Machine, context.Context) ([]string, error), write func(*Machine, context.Context, []string) error) (*selfChange, error) {
+	var a struct {
+		Machine string `json:"machine"`
+		Pattern string `json:"pattern"`
+	}
+	if err := json.Unmarshal(v, &a); err != nil {
+		return nil, errors.New(`value must be {"machine", "pattern"}`)
+	}
+	m := h.localMachine(a.Machine)
+	if m == nil {
+		return nil, fmt.Errorf("no machine %q", a.Machine)
+	}
+	p := strings.TrimSuffix(strings.TrimSpace(a.Pattern), "/")
+	if len(clean([]string{p})) == 0 || !valid(p) {
+		return nil, fmt.Errorf("bad pattern %q: %s", a.Pattern, badHint)
+	}
+	now, err := read(m, ctx)
+	if err != nil {
+		return nil, err
+	}
+	if slices.Contains(now, p) {
+		return &selfChange{summary: p + " is already blocked on " + m.cfg.ID + "."}, nil
+	}
+	return &selfChange{summary: i18n.T(h.userLang(), msgKey, i18n.Args{"machine": m.settingComputerName(), "path": p}),
+		apply: func(ctx context.Context, _ map[string]string) (string, error) {
+			now, err := read(m, ctx)
+			if err != nil {
+				return "", err
+			}
+			if !slices.Contains(now, p) {
+				now = append(now, p)
+			}
+			if err := write(m, ctx, now); err != nil {
+				return "", err
+			}
+			return "Blocked " + p + " on " + m.cfg.ID + ".", nil
+		}}, nil
+}
+
+func (h *Hub) removeBlockedDir(ctx context.Context, id, msgKey string, read func(*Machine, context.Context) ([]string, error), write func(*Machine, context.Context, []string) error) (*selfChange, error) {
+	mid, p, ok := strings.Cut(id, ":")
+	m := h.localMachine(strings.TrimSpace(mid))
+	if !ok || m == nil {
+		return nil, fmt.Errorf("remove takes \"<machine id>:<pattern>\", got %q", id)
+	}
+	p = strings.TrimSuffix(strings.TrimSpace(p), "/")
+	now, err := read(m, ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Contains(now, p) {
+		return nil, fmt.Errorf("%s is not blocked on %s (get lists the patterns)", p, m.cfg.ID)
+	}
+	return &selfChange{summary: i18n.T(h.userLang(), msgKey, i18n.Args{"machine": m.settingComputerName(), "path": p}),
+		apply: func(ctx context.Context, _ map[string]string) (string, error) {
+			now, err := read(m, ctx)
+			if err != nil {
+				return "", err
+			}
+			if err := write(m, ctx, slices.DeleteFunc(now, func(s string) bool { return s == p })); err != nil {
+				return "", err
+			}
+			return "Unblocked " + p + " on " + m.cfg.ID + ".", nil
+		}}, nil
+}
+
+func (h *Hub) addBlockedClaudeDir(ctx context.Context, v json.RawMessage) (*selfChange, error) {
+	return h.addBlockedDir(ctx, v, proto.ValidClaudeDirPattern, proto.CleanClaudeDirPatterns,
+		"a path or glob starting with / or ~/ (on Windows also a drive or share: C:\\…, \\\\server\\share\\…)",
+		"hub-self_settings_claudedirs.block", (*Machine).readBlockedClaudeDirs, (*Machine).setBlockedClaudeDirs)
+}
+
+func (h *Hub) removeBlockedClaudeDir(ctx context.Context, id string) (*selfChange, error) {
+	return h.removeBlockedDir(ctx, id, "hub-self_settings_claudedirs.unblock", (*Machine).readBlockedClaudeDirs, (*Machine).setBlockedClaudeDirs)
+}
+
+// persona_settings agents.blocked_codex_dirs: the Codex home directories (CODEX_HOME) kept out of Agents, per
+// machine (codex_dirs.go, #24650). Same as PUT /api/v1/machines/{mid}/codex-dirs/blocked.
+
+func (h *Hub) blockedCodexDirsSetting() selfSetting {
+	return selfSetting{
+		key:   "agents.blocked_codex_dirs",
+		title: i18n.T(h.userLang(), "hub-self_settings_codexdirs.title"),
+		about: "per machine, Codex home directories (CODEX_HOME) kept out of Agents: " +
+			"not discovered, not remembered in codex_inventory, not hooked, not scanned with sqlite3, their sessions not listed " +
+			"(for automations that run codex with ephemeral CODEX_HOME directories). get lists each machine's directories and patterns",
+		value: `add: {"machine": machine id, "pattern": a path or glob starting with /, ~/ or * (~ is that machine's home) or, on ` +
+			`Windows, with a drive or share (C:\…, \\server\share\…), e.g. "~/multica_workspaces_*/**/codex-home"}; remove: "<machine id>:<pattern>"`,
+		get: h.getBlockedCodexDirs, add: h.addBlockedCodexDir, remove: h.removeBlockedCodexDir,
+	}
+}
+
+func (h *Hub) getBlockedCodexDirs(ctx context.Context) (string, error) {
+	var b strings.Builder
+	for _, m := range h.machinesNow() {
+		st := m.codexDirsState(ctx)
+		fmt.Fprintf(&b, "%s (%s): blocked %s\n", m.cfg.ID, m.name(), orNone(strings.Join(st.Blocked, ", ")))
+		for _, d := range st.Dirs {
+			state := "listed"
+			switch {
+			case d.Default:
+				state = "default, never blocked"
+			case d.Blocked:
+				state = "blocked"
+			}
+			fmt.Fprintf(&b, "  - %s (%s; %d sessions, %d running)\n", d.Path, state, d.Sessions, d.Running)
+		}
+	}
+	if b.Len() == 0 {
+		return "No machines.", nil
+	}
+	return b.String(), nil
+}
+
+func (h *Hub) addBlockedCodexDir(ctx context.Context, v json.RawMessage) (*selfChange, error) {
+	return h.addBlockedDir(ctx, v, proto.ValidCodexDirPattern, proto.CleanCodexDirPatterns,
+		"a path or glob starting with /, ~/ or * (on Windows also a drive or share: C:\\…, \\\\server\\share\\…)",
+		"hub-self_settings_codexdirs.block", (*Machine).readBlockedCodexDirs, (*Machine).setBlockedCodexDirs)
+}
+
+func (h *Hub) removeBlockedCodexDir(ctx context.Context, id string) (*selfChange, error) {
+	return h.removeBlockedDir(ctx, id, "hub-self_settings_codexdirs.unblock", (*Machine).readBlockedCodexDirs, (*Machine).setBlockedCodexDirs)
 }

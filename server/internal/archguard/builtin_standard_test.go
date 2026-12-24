@@ -18,11 +18,11 @@ import (
 
 const builtinDir = "internal/builtinext"
 
-// The allowlist is reviewed with Core. New IDs may enter it, but start off.
-// These six registrations shipped enabled before the admission rule.
+// The allowlist is reviewed with Core. New IDs may enter it, but start off. These registrations shipped enabled
+// before the admission rule; recording's default-on state was approved for the Wave C5e cutover in #40037.
 func builtinDefaultOn(id string) bool {
 	switch id {
-	case "briefing", "github", "knowledge-history", "mail", "second-opinion", "web-publishing":
+	case "briefing", "github", "knowledge-history", "mail", "recording", "second-opinion", "web-publishing":
 		return true
 	}
 	return false
@@ -32,23 +32,29 @@ func TestBuiltinStandardRegistrations(t *testing.T) {
 	// Account for each existing nonstandard entry point once, including calls
 	// inside the registry and the bridge from RegisterStandard to AddProgram.
 	remaining := map[string]int{
-		"internal/builtinext/standard.go AddProgram":                        1,
-		"internal/modules/all/voice.go builtinext.AddProgram":               1,
-		"internal/modules/all/voice.go builtinext.ProvideVoice":             1,
-		"internal/modules/all/executionpools.go execpoolhost.Provide":       1,
-		"internal/modules/all/health.go healthhost.Provide":                 1,
-		"internal/modules/all/knowledge_history.go knowledgeuihost.Provide": 1,
-		"internal/modules/all/lark.go botport.Provide":                      1,
-		"internal/modules/all/lark.go cliport.Provide":                      1,
-		"internal/modules/all/lark.go larkhost.Provide":                     1,
-		"internal/modules/all/provide.go kernel.Provide":                    1,
-		"internal/modules/all/recording.go recordinghost.Provide":           1,
-		"internal/extmgr/standard_builtin.go addStandardBuiltin":            1,
-		"internal/extmgr/standard_builtin.go AddStandardBuiltin":            1,
-		"internal/extmgr/extensions.go AddBuiltinTranslated":                3,
-		"internal/extmgr/imessage_extension.go AddBuiltinTranslated":        1,
-		"internal/extmgr/voice_extension.go AddBuiltinTranslated":           2,
-		"internal/extension/registry.go addBuiltin":                         3,
+		"internal/builtinext/standard.go AddProgram":                                           1,
+		"internal/modules/all/voice.go builtinext.AddProgram":                                  1,
+		"internal/modules/all/voice.go builtinext.ProvideVoice":                                1,
+		"internal/modules/all/executionpools.go execpoolhost.Provide":                          1,
+		"internal/modules/all/health.go healthhost.Provide":                                    1,
+		"internal/modules/all/captures.go captureshost.Provide":                                1,
+		"internal/modules/all/knowledge_history.go knowledgeuihost.Provide":                    1,
+		"internal/modules/all/lark.go botport.Provide":                                         1,
+		"internal/modules/all/lark.go cliport.Provide":                                         1,
+		"internal/modules/all/lark.go larkhost.Provide":                                        1,
+		"internal/modules/all/collab.go collabport.Provide":                                    1,
+		"internal/modules/all/outbound_style.go outboundcomposeadapt.RegisterModeBridgeTarget": 1,
+		"internal/modules/all/outbound_style.go outboundhook.RegisterAnnotationHints":          1,
+		"internal/modules/all/proposal_brief.go outboundcomposeadapt.RegisterModeBridgeTarget": 1,
+		"internal/modules/all/proposal_brief.go outboundhook.RegisterAnnotationHints":          1,
+		"internal/modules/all/provide.go kernel.Provide":                                       1,
+		"internal/modules/all/recording.go recordinghost.Provide":                              1,
+		"internal/extmgr/standard_builtin.go addStandardBuiltin":                               1,
+		"internal/extmgr/standard_builtin.go AddStandardBuiltin":                               1,
+		"internal/extmgr/extensions.go AddBuiltinTranslated":                                   3,
+		"internal/extmgr/imessage_extension.go AddBuiltinTranslated":                           1,
+		"internal/extmgr/voice_extension.go AddBuiltinTranslated":                              2,
+		"internal/extension/registry.go addBuiltin":                                            3,
 	}
 	for _, problem := range builtinStandardProblems(t, serverDir, serverGoFiles(t), readList(t, "builtin_standard.txt"), remaining) {
 		t.Error(problem)

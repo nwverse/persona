@@ -100,7 +100,7 @@ func TestArchiveCancelledRebuildKeepsCheckpoint(t *testing.T) {
 	const broken = `{"acc":`
 	a := NewArchive(broken, func(ctx context.Context, _ ListOptions) (*ListResult, error) { return nil, ctx.Err() }, time.Now())
 	result, err := a.ReadFolder(ctx, "acc", "INBOX")
-	if err != nil || !errors.Is(result.FirstErr, context.Canceled) || a.Cursor(false) != broken {
+	if !errors.Is(err, context.Canceled) || a.Cursor(false) != broken {
 		t.Fatalf("replaced checkpoint: %+v %v %q", result, err, a.Cursor(false))
 	}
 }
@@ -116,5 +116,94 @@ func TestArchivePartialRebuildRetainsUnlistedFolders(t *testing.T) {
 	}
 	if a.Cursor(true) != `{"acc":42,"acc#v":2}` {
 		t.Fatalf("complete replacement = %q", a.Cursor(true))
+	}
+}
+
+func TestArchiveCanceledDuringList(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	a := NewArchive("{}", func(context.Context, ListOptions) (*ListResult, error) {
+		cancel()
+		return nil, errors.New("interrupted")
+	}, time.Now())
+	if _, err := a.ReadFolder(ctx, "alpha", "INBOX"); !errors.Is(err, context.Canceled) || a.Cursor(true) != "{}" {
+		t.Fatalf("cancellation: %v cursor %s", err, a.Cursor(true))
+	}
+}
+
+func TestArchiveCanceledWhileFillingGap(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	const cursor = `{"alpha":9,"alpha#f":1,"alpha#h":8}`
+	calls := 0
+	a := NewArchive(cursor, func(_ context.Context, o ListOptions) (*ListResult, error) {
+		calls++
+		switch o.BeforeUID {
+		case 0:
+			return &ListResult{Messages: []MailSummary{{UID: 10}}}, nil
+		case 8:
+			return &ListResult{Messages: []MailSummary{{UID: 7}}, HasMore: true, NextBeforeUID: 7}, nil
+		case 7:
+			cancel()
+			return nil, ctx.Err()
+		default:
+			t.Fatalf("unexpected boundary %d", o.BeforeUID)
+			return nil, nil
+		}
+	}, time.Now())
+	page, err := a.ReadFolder(ctx, "alpha", "INBOX")
+	if !errors.Is(err, context.Canceled) || calls != 3 || len(page.Messages) != 0 || a.Cursor(true) != cursor {
+		t.Fatalf("calls %d page %+v error %v cursor %s", calls, page, err, a.Cursor(true))
+	}
+}
+
+func TestArchiveExpungedNewestPageKeepsValidHoleCursor(t *testing.T) {
+	now := time.Unix(1800000000, 0).UTC()
+	const initial = `{"acc":10,"acc#v":7}`
+
+	// Poll 1: the newest page had messages above NextBeforeUID=20 during UID SEARCH,
+	// all expunged before FETCH, and the gap page hits a transient error.
+	poll1 := NewArchive(initial, func(_ context.Context, opt ListOptions) (*ListResult, error) {
+		switch opt.BeforeUID {
+		case 0:
+			return &ListResult{UIDValidity: 7, UIDNext: 60, HasMore: true, NextBeforeUID: 20}, nil
+		case 20:
+			return nil, errors.New("temporary gap error")
+		default:
+			t.Fatalf("unexpected poll 1 read %+v", opt)
+			return nil, nil
+		}
+	}, now)
+	res1, err := poll1.ReadFolder(t.Context(), "acc", "INBOX")
+	if err != nil || res1.FirstErr != nil || res1.GapErr == nil || !res1.More {
+		t.Fatalf("poll 1 = %+v, %v", res1, err)
+	}
+	checkpoint := poll1.Cursor(true)
+	var cur map[string]uint32
+	if err := json.Unmarshal([]byte(checkpoint), &cur); err != nil {
+		t.Fatalf("invalid checkpoint JSON %q: %v", checkpoint, err)
+	}
+	if cur["acc#f"] != 10 || cur["acc#h"] != 20 || cur["acc"] < cur["acc#h"] {
+		t.Fatalf("persisted invalid hole cursor (holeTop > top): %s", checkpoint)
+	}
+
+	// Poll 2: resumes the valid gap cursor and archives UID 15 without resetting to seed mode.
+	poll2 := NewArchive(checkpoint, func(_ context.Context, opt ListOptions) (*ListResult, error) {
+		switch opt.BeforeUID {
+		case 0:
+			return &ListResult{UIDValidity: 7, UIDNext: 60, Messages: []MailSummary{{UID: 15, Date: now.Format(time.RFC3339)}}}, nil
+		case 20:
+			return &ListResult{UIDValidity: 7, UIDNext: 60, Messages: []MailSummary{{UID: 15, Date: now.Format(time.RFC3339)}}}, nil
+		default:
+			t.Fatalf("unexpected poll 2 read %+v", opt)
+			return nil, nil
+		}
+	}, now)
+	res2, err := poll2.ReadFolder(t.Context(), "acc", "INBOX")
+	if err != nil || res2.FirstErr != nil || res2.GapErr != nil || res2.More {
+		t.Fatalf("poll 2 = %+v, %v", res2, err)
+	}
+	if len(res2.Messages) != 1 || res2.Messages[0].Summary.UID != 15 || res2.Messages[0].Receipt != "15" {
+		t.Fatalf("poll 2 lost gap message: %+v (cursor %s)", res2.Messages, poll2.Cursor(true))
 	}
 }

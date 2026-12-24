@@ -2,8 +2,9 @@
 // (docs/protocol/protocol.md `/mutes`, `/modes`, `/rename`; iOS Pins.togglingMute, SessionModes).
 import { t } from "../i18n";
 import type { AgentMutes } from "./agent-groups";
+import { lookupActiveDescriptor } from "./driver-store";
 import { sessionCan, sessionHasRenameTab, sessionHasRenameTitle } from "./format";
-import type { Session } from "./types";
+import type { DriverDescriptorWire, Session } from "./types";
 
 export interface ModeOption {
   id: string;
@@ -73,10 +74,18 @@ export function bypassWarning(): string {
 /** An assistant conversation (the main one too) switches to any mode, "Allow all" included: the hub restarts its
  * Claude with the new mode (#2416). So does an agent whose Claude was started with a flag that puts "Allow all" in
  * its mode cycle (`bypass`: Session.bypass_available, or it is in that mode now; #1379). Other agents omit it. */
-export function switchableModes(assistant: boolean | undefined, agent?: string, bypass?: boolean): ModeOption[] {
-  const all = assistant || agent === "agy" || bypass;
+export function switchableModes(
+  assistant: boolean | undefined,
+  agent?: string,
+  bypass?: boolean,
+  driver?: DriverDescriptorWire,
+): ModeOption[] {
+  const live = lookupActiveDescriptor({ agent, driver });
+  const companion = live ? Boolean(live.dispatch?.companion) : agent === "agy";
+  const all = assistant || companion || bypass;
+  const declared = live ? (live.chat_permission_modes ?? (live.refuses_start_permission_modes ? [] : live.permission_modes)) : undefined;
   return permissionModes()
-    .filter((m) => all || m.id !== BYPASS_MODE)
+    .filter((m) => (!declared?.length || declared.includes(m.id)) && (all || m.id !== BYPASS_MODE))
     .map((m) => m.id === BYPASS_MODE && all
       ? { ...m, detail: t("lib-session-actions.mode_bypass_permissions_assistant_detail") }
       : m);
@@ -111,8 +120,9 @@ export function effortTitle(id?: string): string {
 export function hasModes(s: Session | undefined): boolean {
   if (!s || s.assistant) return false;
   if (typeof s.capabilities?.modes === "boolean") return s.capabilities.modes;
-  if (s.source_kind) return s.agent === "agy";
-  return !s.agent || s.agent === "claude";
+  const live = lookupActiveDescriptor(s);
+  if (s.source_kind) return live ? Boolean(live.dispatch?.companion) : s.agent === "agy";
+  return live ? live.family?.toLowerCase() === "claude" : (!s.agent || s.agent === "claude");
 }
 
 /** A session's own approval, the first of the modes a session lists (`listedModesOf`): "Launcher default", not "Ask",
@@ -126,8 +136,28 @@ function launcherDefault(): ModeOption {
  *  fewer than two, for a Persona conversation, and where Claude Code's chips stand (`hasModes`). */
 export function listedModesOf(s: Session | undefined): string[] | undefined {
   const modes = s?.capabilities?.permission_modes;
+  if (s && nativeCodexModes(s)) return modes?.length ? modes : undefined;
   if (!s || s.assistant || hasModes(s) || !modes || modes.length < 2) return undefined;
   return modes;
+}
+
+// Unlike a launcher-backed provider, the native app-server restores a restricted workspace.
+// A single advertised choice can restore that boundary when the last change is unconfirmed.
+export function nativeCodexModes(s: Session): boolean {
+  return codexThread(s) && !olderCodexNode(s);
+}
+
+/** A Codex conversation on the native app-server, whatever its node reports: a model or level picked for it waits for the
+ *  next message, as the model pill says. */
+export function codexThread(s: Session): boolean {
+  return s.agent === "codex" && s.source_kind !== "runtime";
+}
+
+/** A Persona conversation on Codex whose node reports no `permission_modes` at all, as a node older than them does: it keeps
+ *  a pick for the next turn, so the modes are offered as before the choices were reported, during a turn too. False where
+ *  the node lists its choices or withdrew them (`[]`), and for a Codex Agent, whose pick such a node refuses. */
+export function olderCodexNode(s: Session): boolean {
+  return Boolean(s.assistant) && codexThread(s) && !s.capabilities?.permission_modes;
 }
 
 /** The listed mode `s` runs in: the one it reports when listed, else its own (`default`): no mode reported is its own. */
@@ -137,6 +167,13 @@ export function listedModeNow(s: Session, listed: string[]): string {
 
 /** A listed mode's name and description: its own approval is "Launcher default", Full access says it can be switched
  *  back (a switch, unlike Claude Code's start-only Full access), the rest as Claude Code names them. */
+export function sessionModeOption(id: string, session?: Session): ModeOption {
+  if (id === "default" && session && nativeCodexModes(session)) {
+    return { id, title: t("chat-sessiondialogs.permission_workspace"), detail: t("chat-sessiondialogs.permission_workspace_detail") };
+  }
+  return listedModeOption(id);
+}
+
 export function listedModeOption(id: string): ModeOption {
   if (id === "default") return launcherDefault();
   if (id === BYPASS_MODE) return { id, title: t("lib-session-actions.mode_bypass_permissions"), detail: t("lib-session-actions.mode_bypass_listed_detail") };
@@ -148,10 +185,13 @@ export function hasEffortOnly(s: Session | undefined): boolean {
   return Boolean(s && !s.assistant && !hasModes(s) && s.efforts?.length && sessionCan(s, "send"));
 }
 
-/** The effort menu's choices: the session's own levels when the node lists them, Claude Code's otherwise. */
+/** The effort menu's choices: the session's own levels when the node lists them, else live descriptor levels, else Claude Code's. */
 export function effortOptions(s: Session): ModeOption[] {
-  if (!s.efforts?.length) return efforts();
-  return s.efforts.map((id) => {
+  const ids = s.efforts?.length
+    ? s.efforts
+    : lookupActiveDescriptor(s)?.effort_levels?.filter((id) => CODEX_EFFORT_IDS.includes(id));
+  if (!ids?.length) return efforts();
+  return ids.map((id) => {
     const spec = CODEX_EFFORT_SPECS.find((e) => e.id === id);
     return spec ? option(spec) : { id, title: id, detail: "" };
   });

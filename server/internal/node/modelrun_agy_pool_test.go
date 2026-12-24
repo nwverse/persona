@@ -1,3 +1,4 @@
+// Universal re-exec child entry for -test.run=^TestAgyWarmFakeACPHelper$; keep this file out of node_shard tags (Refs #33387).
 package node
 
 import (
@@ -22,10 +23,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/aiwire"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agygeminidir"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 // TestAgyWarmFakeACPHelper is re-executed as a subprocess by the warm-pool tests to emulate both
@@ -38,12 +39,41 @@ func TestAgyWarmFakeACPHelper(t *testing.T) {
 	os.Exit(runFakeAgyHelper(os.Args[1:]))
 }
 
+// soleWorkerLocked is the worker of the pool's only process key, nil when it has none; the caller holds p.Lock().
+// Tests that run a single launcher use it.
+func (p *agyModelRunPool) soleWorkerLocked() *agyWarmWorker {
+	return agyWarmWorkerFromMP(p.SoleWorkerLocked())
+}
+
+func setAgyWarmManaged(n *Node, launchers ...proto.ManagedLauncher) {
+	n.managed.mu.Lock()
+	defer n.managed.mu.Unlock()
+	if n.managed.byID == nil {
+		n.managed.byID = map[string]proto.ManagedLauncher{}
+	}
+	for _, l := range launchers {
+		n.managed.byID[l.Name] = l
+	}
+}
+
+func warmWorkerPID(t *testing.T, fx *fakeAgyWarmFixture) int {
+	t.Helper()
+	pool := fx.node.agyPool()
+	pool.Lock()
+	defer pool.Unlock()
+	if pool.soleWorkerLocked() == nil {
+		return 0
+	}
+	return pool.soleWorkerLocked().PID()
+}
+
 type fakeAgyTraceEvent struct {
 	Mode              string   `json:"mode"`
 	PID               int      `json:"pid"`
 	Method            string   `json:"method"`
 	Args              []string `json:"args,omitempty"`
 	Home              string   `json:"home,omitempty"`
+	GeminiDir         string   `json:"gemini_dir,omitempty"`
 	Cwd               string   `json:"cwd,omitempty"`
 	DisableAutoUpdate string   `json:"disable_auto_update,omitempty"`
 	ConfigDirEnv      string   `json:"config_dir_env,omitempty"`
@@ -89,6 +119,22 @@ func runFakeAgyHelper(args []string) int {
 	cwd, _ := os.Getwd()
 	home := os.Getenv("HOME")
 
+	// The folder agy keeps its files in: --gemini_dir (top level) or --gemini-dir (acp), else HOME/.gemini. An agy
+	// older than the flag (FAKE_AGY_NO_GEMINI_DIR=1) leaves it out of `acp --help` and refuses it, as agy's parser does.
+	legacy, geminiDir := os.Getenv("FAKE_AGY_NO_GEMINI_DIR") == "1", filepath.Join(home, ".gemini")
+	if len(args) >= 2 && args[0] == "acp" && args[1] == "--help" {
+		fmt.Fprintln(os.Stdout, map[bool]string{false: "  --gemini-dir  Path", true: "  --agent  Agent"}[legacy])
+		return 0
+	}
+	for i, a := range args {
+		if (a == agygeminidir.TopFlag || a == agygeminidir.ACPFlag) && i+1 < len(args) && legacy {
+			fmt.Fprintln(os.Stderr, "flags provided but not defined: -gemini_dir")
+			return 2
+		} else if (a == agygeminidir.TopFlag || a == agygeminidir.ACPFlag) && i+1 < len(args) {
+			geminiDir = args[i+1]
+		}
+	}
+
 	// Cold CLI path when not invoked with `acp` subcommand.
 	if len(args) == 0 || args[0] != "acp" {
 		inBytes, _ := io.ReadAll(os.Stdin)
@@ -109,15 +155,16 @@ func runFakeAgyHelper(args []string) int {
 			}
 		}
 		appendFakeTrace(tracePath, fakeAgyTraceEvent{
-			Mode:   "cold",
-			PID:    pid,
-			Method: "cold_run",
-			Args:   args,
-			Home:   home,
-			Cwd:    cwd,
-			Model:  model,
-			Effort: effort,
-			Prompt: userMsg.Message.Content,
+			Mode:      "cold",
+			PID:       pid,
+			Method:    "cold_run",
+			Args:      args,
+			Home:      home,
+			GeminiDir: geminiDir,
+			Cwd:       cwd,
+			Model:     model,
+			Effort:    effort,
+			Prompt:    userMsg.Message.Content,
 		})
 		if model != "" && effort != "" && strings.HasSuffix(model, "-low") && effort != "low" {
 			fmt.Fprintf(os.Stdout, `{"status":"ERROR","error":"--model %s conflicts with --effort=%s"}`+"\n", model, effort)
@@ -152,7 +199,7 @@ func runFakeAgyHelper(args []string) int {
 
 	// ACP server mode.
 	agentMDBytes, _ := os.ReadFile(filepath.Join(cwd, ".agents", "agents", agyModelRunAgentName, "agent.md"))
-	settingsBytes, _ := os.ReadFile(filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"))
+	settingsBytes, _ := os.ReadFile(filepath.Join(geminiDir, "antigravity-cli", "settings.json"))
 	_, agentsMDErr := os.Stat(filepath.Join(cwd, "AGENTS.md"))
 	appendFakeTrace(tracePath, fakeAgyTraceEvent{
 		Mode:              "acp",
@@ -160,6 +207,7 @@ func runFakeAgyHelper(args []string) int {
 		Method:            "startup",
 		Args:              args,
 		Home:              home,
+		GeminiDir:         geminiDir,
 		Cwd:               cwd,
 		DisableAutoUpdate: os.Getenv("AGY_CLI_DISABLE_AUTO_UPDATE"),
 		ConfigDirEnv:      os.Getenv("ANTIGRAVITY_CLI_CONFIG_DIR"),
@@ -271,11 +319,15 @@ func runFakeAgyHelper(args []string) int {
 				continue
 			}
 			appendCap := mode != "no_cap"
+			version := 1
+			if mode == "wrong_protocol" {
+				version = 2
+			}
 			send(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      req.ID,
 				"result": map[string]any{
-					"protocolVersion": 1,
+					"protocolVersion": version,
 					"agentInfo":       map[string]any{"name": "fake-agy", "version": "1.5.18-fake"},
 					"authMethods":     []map[string]any{{"id": "gemini-api-key"}},
 					"agentCapabilities": map[string]any{
@@ -364,8 +416,8 @@ func runFakeAgyHelper(args []string) int {
 				}
 			}
 
-			// Simulate per-session files on disk inside isoHome to verify Guardrail ③ cleanup.
-			isoData := filepath.Join(home, ".gemini", "antigravity-cli")
+			// Simulate per-session files on disk inside the isolated folder to verify Guardrail ③ cleanup.
+			isoData := filepath.Join(geminiDir, "antigravity-cli")
 			_ = os.MkdirAll(filepath.Join(isoData, "brain", sid), 0o700)
 			_ = os.WriteFile(filepath.Join(isoData, "brain", sid, "scratch.txt"), []byte("ephemeral"), 0o600)
 			_ = os.MkdirAll(filepath.Join(isoData, "conversations"), 0o700)
@@ -774,86 +826,6 @@ func bytesTrimSpace(b []byte) []byte {
 	return []byte(strings.TrimSpace(string(b)))
 }
 
-type fakeAgyWarmFixture struct {
-	home      string
-	realAgy   string
-	tracePath string
-	node      *Node
-	exePath   string
-}
-
-func setupFakeAgyWarm(t *testing.T, extraEnv map[string]string) *fakeAgyWarmFixture {
-	t.Helper()
-	sh := loginShellProgram()
-	if sh == "" {
-		t.Skip("no supported login shell")
-	}
-	if _, err := exec.LookPath(sh); err != nil {
-		t.Skipf("login shell %q unavailable: %v", sh, err)
-	}
-	testBin, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	tracePath := filepath.Join(t.TempDir(), "trace.ndjson")
-	var envLines strings.Builder
-	envLines.WriteString("export PERSONA_FAKE_ACP_HELPER=1\n")
-	envLines.WriteString("export FAKE_ACP_TRACE=" + shellQuote(tracePath) + "\n")
-	for k, v := range extraEnv {
-		envLines.WriteString("export " + k + "=" + shellQuote(v) + "\n")
-	}
-	script := "#!/bin/sh\n" + envLines.String() + `exec ` + shellQuote(testBin) + ` -test.run=^TestAgyWarmFakeACPHelper$ -- "$@"` + "\n"
-	home := t.TempDir()
-	binDir := filepath.Join(home, "bin")
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	exe := fakeexe.Write(t, filepath.Join(binDir, "agy"), script) // agy.exe on Windows (#32726)
-	rcLine := "export PATH=" + scriptPath(binDir) + ":$PATH\n"
-	for _, rc := range []string{".zshrc", ".bashrc", ".bash_profile"} {
-		if err := os.WriteFile(filepath.Join(home, rc), []byte(rcLine), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Setenv("HOME", home)
-	clearPersonaHome(t)
-	t.Setenv("SHELL", sh)
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	withShellLaunchers(t)
-	launcherCache.Lock()
-	launcherCache.list = []proto.Launcher{{Name: "agy", Source: "zshrc", Agent: "agy"}}
-	launcherCache.Unlock()
-	probeCache.Lock()
-	oldAt, oldGot := probeCache.at, probeCache.got
-	probeCache.at = map[string]time.Time{"agy": time.Now()}
-	probeCache.got = map[string]proto.LauncherDetail{"agy": {Agent: "agy"}}
-	probeCache.Unlock()
-	t.Cleanup(func() {
-		probeCache.Lock()
-		probeCache.at, probeCache.got = oldAt, oldGot
-		probeCache.Unlock()
-	})
-	realAgy := filepath.Join(home, ".gemini", "antigravity-cli")
-	if err := os.MkdirAll(realAgy, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(realAgy, "antigravity-oauth-token"), []byte("tok-v1"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(realAgy, "settings.json"), []byte(`{"modelProvider":"oauth"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	n := &Node{home: home, dir: filepath.Join(home, ".persona"), logger: log.New(io.Discard, "", 0)}
-	t.Cleanup(n.closeAgyModelRunPool)
-	return &fakeAgyWarmFixture{
-		home:      home,
-		realAgy:   realAgy,
-		tracePath: tracePath,
-		node:      n,
-		exePath:   exe,
-	}
-}
-
 func readFakeTrace(t *testing.T, path string) []fakeAgyTraceEvent {
 	t.Helper()
 	b, err := os.ReadFile(path)
@@ -899,45 +871,9 @@ func waitAgyWarmUntil(t *testing.T, timeout time.Duration, cond func() bool, des
 	}
 }
 
-func TestPromptMatchesSlashCommandBoundaries(t *testing.T) {
-	cmds := map[string]struct{}{
-		"plan":     {},
-		"grill-me": {},
-		"learn":    {},
-		"custom":   {},
-	}
-	shouldMatch := []string{
-		"/plan",
-		"/PLAN",
-		"please check /plan now",
-		"try (/grill-me) before coding",
-		"run /learn.",
-		"line1\n/custom\nline2",
-		"帮我 /plan 一下",
-	}
-	for _, s := range shouldMatch {
-		if !promptMatchesSlashCommand(s, cmds) {
-			t.Errorf("expected slash command match for %q", s)
-		}
-	}
-	shouldNotMatch := []string{
-		"/plan/file.txt",
-		"/etc/plan/file.txt",
-		"./plan",
-		"foo/plan",
-		"https://example.com/plan",
-		"/plan.md",
-		"/planning",
-		"/plan-v2",
-		"/plan_1",
-		"plain prompt without slash",
-	}
-	for _, s := range shouldNotMatch {
-		if promptMatchesSlashCommand(s, cmds) {
-			t.Errorf("unexpected slash command match for path/text %q", s)
-		}
-	}
-}
+// TestPromptMatchesSlashCommandBoundaries moved to
+// internal/node/agentexec/modelpool/warm_pool_rules_whitebox_test.go (#33387,
+// W10-1b1).
 
 // Scenario 1: Warm reuse hit (same PID, exact Text ignoring thought chunks, Model, Usage,
 // isolated HOME/env/settings/empty agent.md, per-session brain/conversations/annotations cleanup,
@@ -977,11 +913,11 @@ func TestModelRunAgyWarmReuseAndSessionCleanup(t *testing.T) {
 		}
 		if i == 0 {
 			pool := fx.node.agyPool()
-			pool.mu.Lock()
+			pool.Lock()
 			if pool.soleWorkerLocked() != nil {
-				firstWorkerDir = pool.soleWorkerLocked().workerDir
+				firstWorkerDir = pool.soleWorkerLocked().WorkerDir()
 			}
-			pool.mu.Unlock()
+			pool.Unlock()
 		}
 	}
 
@@ -1027,7 +963,7 @@ func TestModelRunAgyWarmReuseAndSessionCleanup(t *testing.T) {
 			t.Fatalf("expected same PID %d and mcpServers=[], got %+v", st.PID, ev)
 		}
 		// Guardrail ③: per-session brain/conversations/annotations must be deleted right after session/close.
-		isoData := filepath.Join(st.Home, ".gemini", "antigravity-cli")
+		isoData := filepath.Join(st.GeminiDir, "antigravity-cli")
 		for _, p := range []string{
 			filepath.Join(isoData, "brain", ev.SessionID),
 			filepath.Join(isoData, "conversations", ev.SessionID+".db"),
@@ -1047,10 +983,10 @@ func TestModelRunAgyWarmReuseAndSessionCleanup(t *testing.T) {
 		n.home = fx2.home
 		t.Cleanup(n.closeAgyModelRunPool)
 		const inst = "builtin-warm-inst"
-		n.runtimeHost.agy.mu.Lock()
-		n.runtimeHost.agy.instance = inst
-		n.runtimeHost.agy.bin = fx2.exePath
-		n.runtimeHost.agy.mu.Unlock()
+		n.runtimeHost.agy().mu.Lock()
+		n.runtimeHost.agy().instance = inst
+		n.runtimeHost.agy().bin = fx2.exePath
+		n.runtimeHost.agy().mu.Unlock()
 		dialRuntime(t, n, map[string]any{
 			"runtime":  "agy",
 			"agent":    "agy",
@@ -1081,6 +1017,37 @@ func TestModelRunAgyWarmReuseAndSessionCleanup(t *testing.T) {
 		if _, err := os.Stat(firstWorkerDir); !os.IsNotExist(err) {
 			t.Fatalf("workerDir left behind after close: %s", firstWorkerDir)
 		}
+	}
+}
+
+func TestAgyWarmRejectsIncompatibleProtocol(t *testing.T) {
+	fx := setupFakeAgyWarm(t, map[string]string{"FAKE_ACP_MODE": "wrong_protocol"})
+	got, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "version"})
+	if a, ok := got.(proto.ModelRunAnswer); err != nil || !ok || a.Text != "cold:version" {
+		t.Fatalf("incompatible initialize must fall back before session/new: %#v %v", got, err)
+	}
+	for _, ev := range readFakeTrace(t, fx.tracePath) {
+		if ev.Method == "session/new" {
+			t.Fatal("started a session on an incompatible worker")
+		}
+	}
+}
+
+func TestAgyWarmUnsupportedExpiresOnUpgrade(t *testing.T) {
+	fx := setupFakeAgyWarm(t, nil)
+	p := proto.ModelRunParams{Launcher: "agy", Prompt: "upgrade"}
+	t.Setenv("FAKE_ACP_MODE", "no_cap")
+	got, err := runModelWithNode(t, fx.node, p)
+	if a, ok := got.(proto.ModelRunAnswer); err != nil || !ok || a.Text != "cold:upgrade" {
+		t.Fatalf("unexpected fallback: %+v %v", got, err)
+	}
+	t.Setenv("FAKE_ACP_MODE", "")
+	updated := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(fx.exePath, updated, updated); err != nil {
+		t.Fatal(err)
+	}
+	if a := mustAgyWarmRun(t, fx.node, p); a.Text != "warm(sys=):upgrade" {
+		t.Fatalf("upgraded binary did not reprobe: %+v", a)
 	}
 }
 
@@ -1239,10 +1206,10 @@ func TestModelRunAgyWarmSecurityInterceptionDestroysWorker(t *testing.T) {
 				t.Fatalf("warmup failed: %v", err)
 			}
 			pool := fx.node.agyPool()
-			pool.mu.Lock()
-			pid1 := pool.soleWorkerLocked().pid
-			dir1 := pool.soleWorkerLocked().workerDir
-			pool.mu.Unlock()
+			pool.Lock()
+			pid1 := pool.soleWorkerLocked().PID()
+			dir1 := pool.soleWorkerLocked().WorkerDir()
+			pool.Unlock()
 
 			// Trigger security violation -> must fail closed and destroy worker.
 			if _, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: tc.triggerPrompt}); err == nil {
@@ -1257,9 +1224,9 @@ func TestModelRunAgyWarmSecurityInterceptionDestroysWorker(t *testing.T) {
 			if a, ok := got.(proto.ModelRunAnswer); err != nil || !ok || a.Text != "warm(sys=):ok-2" {
 				t.Fatalf("%s: rebuild failed: %#v %v", tc.name, got, err)
 			}
-			pool.mu.Lock()
-			pid2 := pool.soleWorkerLocked().pid
-			pool.mu.Unlock()
+			pool.Lock()
+			pid2 := pool.soleWorkerLocked().PID()
+			pool.Unlock()
 			if pid2 == pid1 {
 				t.Fatalf("%s: expected new worker PID after destroy, stayed %d", tc.name, pid1)
 			}
@@ -1369,13 +1336,13 @@ func TestModelRunAgyWarmAnomaliesDestroyAndRebuild(t *testing.T) {
 			t.Fatal(err)
 		}
 		pool := fx.node.agyPool()
-		pool.mu.Lock()
-		dir1 := pool.soleWorkerLocked().workerDir
-		pid1 := pool.soleWorkerLocked().pid
-		pool.mu.Unlock()
+		pool.Lock()
+		dir1 := pool.soleWorkerLocked().WorkerDir()
+		pid1 := pool.soleWorkerLocked().PID()
+		pool.Unlock()
 
 		_, err = runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "BLOCK_GATE_TIMEOUT", TimeoutMS: 250})
-		if runCode(err) != proto.CodeModelRunTimeout {
+		if refusalCode(err) != proto.CodeModelRunTimeout {
 			t.Fatalf("expected CodeModelRunTimeout, got %v", err)
 		}
 		if _, statErr := os.Stat(dir1); !os.IsNotExist(statErr) {
@@ -1398,9 +1365,9 @@ func TestModelRunAgyWarmAnomaliesDestroyAndRebuild(t *testing.T) {
 		if a, ok := got.(proto.ModelRunAnswer); err != nil || !ok || a.Text != "warm(sys=):after-timeout" {
 			t.Fatalf("rebuild after timeout failed: %#v %v", got, err)
 		}
-		pool.mu.Lock()
-		pid2 := pool.soleWorkerLocked().pid
-		pool.mu.Unlock()
+		pool.Lock()
+		pid2 := pool.soleWorkerLocked().PID()
+		pool.Unlock()
 		if pid2 == pid1 {
 			t.Fatalf("expected new PID after timeout destroy")
 		}
@@ -1418,9 +1385,9 @@ func TestModelRunAgyWarmAnomaliesDestroyAndRebuild(t *testing.T) {
 			t.Fatal(err)
 		}
 		pool := fx.node.agyPool()
-		pool.mu.Lock()
-		dir1 := pool.soleWorkerLocked().workerDir
-		pool.mu.Unlock()
+		pool.Lock()
+		dir1 := pool.soleWorkerLocked().WorkerDir()
+		pool.Unlock()
 
 		ctx, cancel := context.WithCancel(context.Background())
 		errCh := make(chan error, 1)
@@ -1437,7 +1404,7 @@ func TestModelRunAgyWarmAnomaliesDestroyAndRebuild(t *testing.T) {
 		defer conn.Close()
 		cancel()
 
-		if err := <-errCh; runCode(err) != proto.CodeModelRunTimeout {
+		if err := <-errCh; refusalCode(err) != proto.CodeModelRunTimeout {
 			t.Fatalf("expected CodeModelRunTimeout on ctx cancel, got %v", err)
 		}
 		if _, statErr := os.Stat(dir1); !os.IsNotExist(statErr) {
@@ -1451,12 +1418,12 @@ func TestModelRunAgyWarmAnomaliesDestroyAndRebuild(t *testing.T) {
 			t.Fatal(err)
 		}
 		pool := fx.node.agyPool()
-		pool.mu.Lock()
-		dir1 := pool.soleWorkerLocked().workerDir
-		pool.mu.Unlock()
+		pool.Lock()
+		dir1 := pool.soleWorkerLocked().WorkerDir()
+		pool.Unlock()
 
 		_, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "TRIGGER_AUTH_ERR"})
-		if runCode(err) != proto.CodeModelRunLoggedOut {
+		if refusalCode(err) != proto.CodeModelRunLoggedOut {
 			t.Fatalf("expected CodeModelRunLoggedOut, got %v", err)
 		}
 		if _, statErr := os.Stat(dir1); !os.IsNotExist(statErr) {
@@ -1470,10 +1437,10 @@ func TestModelRunAgyWarmAnomaliesDestroyAndRebuild(t *testing.T) {
 			t.Fatal(err)
 		}
 		pool := fx.node.agyPool()
-		pool.mu.Lock()
-		dir1 := pool.soleWorkerLocked().workerDir
-		pid1 := pool.soleWorkerLocked().pid
-		pool.mu.Unlock()
+		pool.Lock()
+		dir1 := pool.soleWorkerLocked().WorkerDir()
+		pid1 := pool.soleWorkerLocked().PID()
+		pool.Unlock()
 
 		if _, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "TRIGGER_CRASH"}); err == nil {
 			t.Fatal("expected error on worker crash")
@@ -1485,9 +1452,9 @@ func TestModelRunAgyWarmAnomaliesDestroyAndRebuild(t *testing.T) {
 		if a, ok := got.(proto.ModelRunAnswer); err != nil || !ok || a.Text != "warm(sys=):recovered" {
 			t.Fatalf("recovery after crash failed: %#v %v", got, err)
 		}
-		pool.mu.Lock()
-		pid2 := pool.soleWorkerLocked().pid
-		pool.mu.Unlock()
+		pool.Lock()
+		pid2 := pool.soleWorkerLocked().PID()
+		pool.Unlock()
 		if pid2 == pid1 {
 			t.Fatalf("expected new PID after crash, stayed %d", pid1)
 		}
@@ -1665,10 +1632,10 @@ func TestModelRunAgyWarmInvalidationTTLRotationAndServeClose(t *testing.T) {
 			t.Fatal(err)
 		}
 		pool := fx.node.agyPool()
-		pool.mu.Lock()
-		pid1 := pool.soleWorkerLocked().pid
-		dir1 := pool.soleWorkerLocked().workerDir
-		pool.mu.Unlock()
+		pool.Lock()
+		pid1 := pool.soleWorkerLocked().PID()
+		dir1 := pool.soleWorkerLocked().WorkerDir()
+		pool.Unlock()
 
 		// Update oauth token (changes size + mtime).
 		tokPath := filepath.Join(fx.realAgy, "antigravity-oauth-token")
@@ -1681,10 +1648,10 @@ func TestModelRunAgyWarmInvalidationTTLRotationAndServeClose(t *testing.T) {
 		if _, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "t2"}); err != nil {
 			t.Fatal(err)
 		}
-		pool.mu.Lock()
-		pid2 := pool.soleWorkerLocked().pid
-		dir2 := pool.soleWorkerLocked().workerDir
-		pool.mu.Unlock()
+		pool.Lock()
+		pid2 := pool.soleWorkerLocked().PID()
+		dir2 := pool.soleWorkerLocked().WorkerDir()
+		pool.Unlock()
 		if pid2 == pid1 {
 			t.Fatalf("expected worker replacement after oauth token change, PID stayed %d", pid1)
 		}
@@ -1699,9 +1666,9 @@ func TestModelRunAgyWarmInvalidationTTLRotationAndServeClose(t *testing.T) {
 		if _, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "t3"}); err != nil {
 			t.Fatal(err)
 		}
-		pool.mu.Lock()
-		pid3 := pool.soleWorkerLocked().pid
-		pool.mu.Unlock()
+		pool.Lock()
+		pid3 := pool.soleWorkerLocked().PID()
+		pool.Unlock()
 		if pid3 == pid2 {
 			t.Fatalf("expected worker replacement after settings change, PID stayed %d", pid2)
 		}
@@ -1714,23 +1681,21 @@ func TestModelRunAgyWarmInvalidationTTLRotationAndServeClose(t *testing.T) {
 		fx := setupFakeAgyWarm(t, nil)
 		evicted := make(chan struct{}, 1)
 		pool := fx.node.agyPool()
-		pool.mu.Lock()
-		pool.idleTTL = 80 * time.Millisecond
-		pool.onIdleEvict = func() {
+		pool.SetIdleTTL(80 * time.Millisecond)
+		pool.SetOnIdleEvict(func() {
 			select {
 			case evicted <- struct{}{}:
 			default:
 			}
-		}
-		pool.mu.Unlock()
+		})
 
 		if _, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "ttl-1"}); err != nil {
 			t.Fatal(err)
 		}
-		pool.mu.Lock()
-		pid1 := pool.soleWorkerLocked().pid
-		dir1 := pool.soleWorkerLocked().workerDir
-		pool.mu.Unlock()
+		pool.Lock()
+		pid1 := pool.soleWorkerLocked().PID()
+		dir1 := pool.soleWorkerLocked().WorkerDir()
+		pool.Unlock()
 
 		select {
 		case <-evicted:
@@ -1745,9 +1710,9 @@ func TestModelRunAgyWarmInvalidationTTLRotationAndServeClose(t *testing.T) {
 		if _, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "ttl-2"}); err != nil {
 			t.Fatal(err)
 		}
-		pool.mu.Lock()
-		pid2 := pool.soleWorkerLocked().pid
-		pool.mu.Unlock()
+		pool.Lock()
+		pid2 := pool.soleWorkerLocked().PID()
+		pool.Unlock()
 		if pid2 == pid1 {
 			t.Fatalf("expected new PID after idle eviction, stayed %d", pid1)
 		}
@@ -1756,25 +1721,23 @@ func TestModelRunAgyWarmInvalidationTTLRotationAndServeClose(t *testing.T) {
 	t.Run("max requests graceful rotation", func(t *testing.T) {
 		fx := setupFakeAgyWarm(t, nil)
 		pool := fx.node.agyPool()
-		pool.mu.Lock()
-		pool.maxRequests = 2
-		pool.mu.Unlock()
+		pool.SetMaxRequests(2)
 
 		if _, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "r1"}); err != nil {
 			t.Fatal(err)
 		}
-		pool.mu.Lock()
-		pid1 := pool.soleWorkerLocked().pid
-		dir1 := pool.soleWorkerLocked().workerDir
-		pool.mu.Unlock()
+		pool.Lock()
+		pid1 := pool.soleWorkerLocked().PID()
+		dir1 := pool.soleWorkerLocked().WorkerDir()
+		pool.Unlock()
 
 		if _, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "r2"}); err != nil {
 			t.Fatal(err)
 		}
 		// After reaching maxRequests=2, worker must already be gracefully destroyed.
-		pool.mu.Lock()
+		pool.Lock()
 		wAfter2 := pool.soleWorkerLocked()
-		pool.mu.Unlock()
+		pool.Unlock()
 		if wAfter2 != nil {
 			t.Fatalf("expected worker rotated out after reaching maxRequests=2")
 		}
@@ -1785,9 +1748,9 @@ func TestModelRunAgyWarmInvalidationTTLRotationAndServeClose(t *testing.T) {
 		if _, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "r3"}); err != nil {
 			t.Fatal(err)
 		}
-		pool.mu.Lock()
-		pid2 := pool.soleWorkerLocked().pid
-		pool.mu.Unlock()
+		pool.Lock()
+		pid2 := pool.soleWorkerLocked().PID()
+		pool.Unlock()
 		if pid2 == pid1 {
 			t.Fatalf("expected fresh PID after rotation, stayed %d", pid1)
 		}
@@ -1814,10 +1777,10 @@ func TestModelRunAgyWarmInvalidationTTLRotationAndServeClose(t *testing.T) {
 			t.Fatal(err)
 		}
 		pool := n.agyPool()
-		pool.mu.Lock()
-		pid := pool.soleWorkerLocked().pid
-		dir := pool.soleWorkerLocked().workerDir
-		pool.mu.Unlock()
+		pool.Lock()
+		pid := pool.soleWorkerLocked().PID()
+		dir := pool.soleWorkerLocked().WorkerDir()
+		pool.Unlock()
 
 		// End the hub connection so Node.Serve exits and runs defer n.closeAgyModelRunPool().
 		_ = pw.Close()
@@ -1863,22 +1826,22 @@ func TestModelRunAgyWarmStopReasons(t *testing.T) {
 				t.Fatalf("stopReason=%q: got %#v %v (want truncated=%v refused=false)", reason, got, err, wantTruncated)
 			}
 			pool := fx.node.agyPool()
-			pool.mu.Lock()
+			pool.Lock()
 			if pool.soleWorkerLocked() == nil {
-				pool.mu.Unlock()
+				pool.Unlock()
 				t.Fatalf("stopReason=%q: expected warm worker kept alive", reason)
 			}
-			pid1 := pool.soleWorkerLocked().pid
-			pool.mu.Unlock()
+			pid1 := pool.soleWorkerLocked().PID()
+			pool.Unlock()
 
 			// Subsequent turn must reuse the exact same warm worker PID.
 			got2, err2 := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "after-" + tc.name})
 			if a2, ok2 := got2.(proto.ModelRunAnswer); err2 != nil || !ok2 || a2.Text != "warm(sys=):after-"+tc.name {
 				t.Fatalf("follow-up after %s failed: %#v %v", tc.name, got2, err2)
 			}
-			pool.mu.Lock()
-			pid2 := pool.soleWorkerLocked().pid
-			pool.mu.Unlock()
+			pool.Lock()
+			pid2 := pool.soleWorkerLocked().PID()
+			pool.Unlock()
 			if pid2 != pid1 {
 				t.Fatalf("stopReason=%q destroyed warm worker: pid1=%d pid2=%d", reason, pid1, pid2)
 			}
@@ -1891,10 +1854,10 @@ func TestModelRunAgyWarmStopReasons(t *testing.T) {
 			t.Fatal(err)
 		}
 		pool := fx.node.agyPool()
-		pool.mu.Lock()
-		pid1 := pool.soleWorkerLocked().pid
-		dir1 := pool.soleWorkerLocked().workerDir
-		pool.mu.Unlock()
+		pool.Lock()
+		pid1 := pool.soleWorkerLocked().PID()
+		dir1 := pool.soleWorkerLocked().WorkerDir()
+		pool.Unlock()
 
 		got, err := runModelWithNode(t, fx.node, proto.ModelRunParams{
 			Launcher: "agy",
@@ -1904,11 +1867,11 @@ func TestModelRunAgyWarmStopReasons(t *testing.T) {
 		if err != nil || !ok || !a.Refused || a.Truncated || a.Usage != wantUsage {
 			t.Fatalf("stopReason=refusal: got %#v %v", got, err)
 		}
-		pool.mu.Lock()
+		pool.Lock()
 		w := pool.soleWorkerLocked()
-		pool.mu.Unlock()
+		pool.Unlock()
 		if w != nil {
-			t.Fatalf("stopReason=refusal must evict warm worker, still kept pid %d", w.pid)
+			t.Fatalf("stopReason=refusal must evict warm worker, still kept pid %d", w.PID())
 		}
 		if _, statErr := os.Stat(dir1); !os.IsNotExist(statErr) {
 			t.Fatalf("stopReason=refusal leaked workerDir %s", dir1)
@@ -1919,9 +1882,9 @@ func TestModelRunAgyWarmStopReasons(t *testing.T) {
 		if a2, ok2 := got2.(proto.ModelRunAnswer); err2 != nil || !ok2 || a2.Text != "warm(sys=):after-refusal" {
 			t.Fatalf("recover after refusal failed: %#v %v", got2, err2)
 		}
-		pool.mu.Lock()
-		pid2 := pool.soleWorkerLocked().pid
-		pool.mu.Unlock()
+		pool.Lock()
+		pid2 := pool.soleWorkerLocked().PID()
+		pool.Unlock()
 		if pid2 == pid1 {
 			t.Fatalf("stopReason=refusal did not replace worker: stayed pid %d", pid1)
 		}
@@ -1941,10 +1904,10 @@ func TestModelRunAgyWarmStopReasons(t *testing.T) {
 				t.Fatal(err)
 			}
 			pool := fx.node.agyPool()
-			pool.mu.Lock()
-			pid1 := pool.soleWorkerLocked().pid
-			dir1 := pool.soleWorkerLocked().workerDir
-			pool.mu.Unlock()
+			pool.Lock()
+			pid1 := pool.soleWorkerLocked().PID()
+			dir1 := pool.soleWorkerLocked().WorkerDir()
+			pool.Unlock()
 
 			_, err := runModelWithNode(t, fx.node, proto.ModelRunParams{
 				Launcher: "agy",
@@ -1962,9 +1925,9 @@ func TestModelRunAgyWarmStopReasons(t *testing.T) {
 			if a2, ok2 := got2.(proto.ModelRunAnswer); err2 != nil || !ok2 || a2.Text != "warm(sys=):recover" {
 				t.Fatalf("recover after %s failed: %#v %v", reason, got2, err2)
 			}
-			pool.mu.Lock()
-			pid2 := pool.soleWorkerLocked().pid
-			pool.mu.Unlock()
+			pool.Lock()
+			pid2 := pool.soleWorkerLocked().PID()
+			pool.Unlock()
 			if pid2 == pid1 {
 				t.Fatalf("stopReason=%s did not replace worker: stayed pid %d", reason, pid1)
 			}
@@ -1982,10 +1945,10 @@ func TestModelRunAgyWarmTransientVsPermanentInitFailures(t *testing.T) {
 		n.home = fx.home
 		t.Cleanup(n.closeAgyModelRunPool)
 		const inst = "builtin-transient-start"
-		n.runtimeHost.agy.mu.Lock()
-		n.runtimeHost.agy.instance = inst
-		n.runtimeHost.agy.bin = fx.exePath
-		n.runtimeHost.agy.mu.Unlock()
+		n.runtimeHost.agy().mu.Lock()
+		n.runtimeHost.agy().instance = inst
+		n.runtimeHost.agy().bin = fx.exePath
+		n.runtimeHost.agy().mu.Unlock()
 		dialRuntime(t, n, map[string]any{
 			"runtime":  "agy",
 			"agent":    "agy",
@@ -1999,7 +1962,7 @@ func TestModelRunAgyWarmTransientVsPermanentInitFailures(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, _ = runModelWithNode(t, n, proto.ModelRunParams{Launcher: "agy", Prompt: "during-upgrade"})
-		if n.agyPool().isUnsupported("builtin:" + fx.exePath) {
+		if n.agyPool().IsUnsupported("builtin:" + fx.exePath) {
 			t.Fatal("transient cmd.Start error must not permanently mark launcher unsupported")
 		}
 
@@ -2075,87 +2038,6 @@ func TestModelRunAgyWarmTransientVsPermanentInitFailures(t *testing.T) {
 // Regression test (PR #16796 P2 #3): a blocked large writeFrame on a full stdin pipe respects ctx cancellation
 // and never deadlocks with destroy() / pool.close(), leaving zero leaked goroutines or temp directories.
 func TestModelRunAgyWarmWriteBlockedNoDeadlock(t *testing.T) {
-	t.Run("direct_blocked_pipe_write_interrupted_by_destroy", func(t *testing.T) {
-		stdinR, stdinW, err := os.Pipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer stdinR.Close()
-		stdoutR, stdoutW, err := os.Pipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer stdoutW.Close()
-		stderrR, stderrW, err := os.Pipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer stderrW.Close()
-
-		writeStarted := make(chan struct{})
-		var startOnce sync.Once
-		w := &agyWarmWorker{
-			stdin:         stdinW,
-			stdout:        stdoutR,
-			stderr:        stderrR,
-			writeCh:       make(chan agyWriteReq),
-			stopWriteCh:   make(chan struct{}),
-			writerDone:    make(chan struct{}),
-			pending:       map[int64]chan agyRPCResponse{},
-			dynamicCmds:   map[string]struct{}{},
-			startupAuthCh: make(chan struct{}),
-			commandsReady: make(chan struct{}),
-			stdoutDone:    make(chan struct{}),
-			stderrDone:    make(chan struct{}),
-			waitDone:      make(chan struct{}),
-			onBeforeWrite: func() {
-				startOnce.Do(func() { close(writeStarted) })
-			},
-		}
-		close(w.waitDone)
-		go w.writeLoop()
-		go w.readStdoutLoop()
-		go w.readStderrLoop()
-
-		// 512 KiB exceeds OS pipe buffer so w.stdin.Write blocks until interrupted by destroy().
-		bigPayload := map[string]any{"data": strings.Repeat("A", 512*1024)}
-		writeErrCh := make(chan error, 1)
-		go func() {
-			writeErrCh <- w.writeFrame(context.Background(), bigPayload, nil)
-		}()
-
-		select {
-		case <-writeStarted:
-		case <-time.After(5 * time.Second):
-			t.Fatal("writeLoop did not start writing")
-		}
-
-		destroyDone := make(chan struct{})
-		go func() {
-			w.destroy()
-			close(destroyDone)
-		}()
-
-		select {
-		case <-destroyDone:
-		case <-time.After(5 * time.Second):
-			t.Fatal("destroy() deadlocked against blocked writeFrame")
-		}
-		select {
-		case werr := <-writeErrCh:
-			if werr == nil {
-				t.Fatal("expected writeFrame error after destroy")
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("writeFrame did not return after destroy")
-		}
-		select {
-		case <-w.writerDone:
-		default:
-			t.Fatal("writerDone not closed after destroy")
-		}
-	})
-
 	t.Run("request_timeout_unblocks_stalled_prompt_write_and_cleans_up", func(t *testing.T) {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -2180,7 +2062,7 @@ func TestModelRunAgyWarmWriteBlockedNoDeadlock(t *testing.T) {
 			TimeoutMS: 300,
 		})
 		elapsed := time.Since(start)
-		if runCode(err) != proto.CodeModelRunTimeout {
+		if refusalCode(err) != proto.CodeModelRunTimeout {
 			t.Fatalf("expected CodeModelRunTimeout on stalled stdin write, got %v (elapsed %s)", err, elapsed)
 		}
 		if elapsed > 5*time.Second {
@@ -2299,7 +2181,7 @@ func TestModelRunAgyRealBench(t *testing.T) {
 	t.Cleanup(n.closeAgyModelRunPool)
 	// Point builtinAgyBacked directly at the installed agy binary to measure pure agy startup vs warm reuse.
 	n.runtimeHost = &RuntimeHost{}
-	n.runtimeHost.agy.bin = bin
+	n.runtimeHost.agy().bin = bin
 
 	timedOut := &rpc.Error{Code: proto.CodeModelRunTimeout, Message: "bench timeout"}
 
@@ -2328,15 +2210,13 @@ func TestModelRunAgyRealBench(t *testing.T) {
 	// 2. Warm pool: 1st request (cold boot of warm worker) + 3 steady-state warm requests with dynamic System & bleed checks.
 	pool := n.agyPool()
 	evicted := make(chan struct{}, 1)
-	pool.mu.Lock()
-	pool.idleTTL = 5 * time.Second
-	pool.onIdleEvict = func() {
+	pool.SetIdleTTL(5 * time.Second)
+	pool.SetOnIdleEvict(func() {
 		select {
 		case evicted <- struct{}{}:
 		default:
 		}
-	}
-	pool.mu.Unlock()
+	})
 
 	warmCases := []struct {
 		label  string
@@ -2355,7 +2235,7 @@ func TestModelRunAgyRealBench(t *testing.T) {
 	for idx, wc := range warmCases {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		start := time.Now()
-		ans, err := n.modelRunAgy(ctx, proto.ModelRunParams{
+		ans, err := n.RunAgyModel(ctx, proto.ModelRunParams{
 			Launcher: "agy",
 			Model:    model,
 			System:   wc.system,
@@ -2366,14 +2246,14 @@ func TestModelRunAgyRealBench(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s failed: %v", wc.label, err)
 		}
-		pool.mu.Lock()
+		pool.Lock()
 		if pool.soleWorkerLocked() == nil {
-			pool.mu.Unlock()
+			pool.Unlock()
 			t.Fatalf("%s: expected warm worker to remain alive in pool", wc.label)
 		}
-		pid := pool.soleWorkerLocked().pid
-		wdir := pool.soleWorkerLocked().workerDir
-		pool.mu.Unlock()
+		pid := pool.soleWorkerLocked().PID()
+		wdir := pool.soleWorkerLocked().WorkerDir()
+		pool.Unlock()
 		if idx == 0 {
 			warmPID = pid
 			warmWorkerDir = wdir
@@ -2531,11 +2411,11 @@ func TestModelRunAgyWarmDollarHomeWrapperFailsFastWithDiagnostic(t *testing.T) {
 		if readErr != nil {
 			t.Fatalf("wrapper was never invoked: %v", readErr)
 		}
-		lines := strings.Split(strings.TrimSpace(string(rawInv)), "\n")
+		lines := withoutAgyHelpProbes(strings.Split(strings.TrimSpace(string(rawInv)), "\n"))
 		if len(lines) != 1 || !strings.HasPrefix(lines[0], "acp ") {
 			t.Fatalf("expected exactly 1 warm acp invocation without cold fallback, got %d: %q", len(lines), lines)
 		}
-		if n.agyPool().isUnsupported("shell:" + n.launcherForScript("agy")) {
+		if n.agyPool().IsUnsupported("shell:" + n.launcherForScript("agy")) {
 			t.Fatal("wrapper exit 127 must not permanently mark launcher unsupported")
 		}
 
@@ -2562,10 +2442,10 @@ func TestModelRunAgyWarmDollarHomeWrapperFailsFastWithDiagnostic(t *testing.T) {
 		n.home = home
 		t.Cleanup(n.closeAgyModelRunPool)
 		const inst = "builtin-wrapper-127"
-		n.runtimeHost.agy.mu.Lock()
-		n.runtimeHost.agy.instance = inst
-		n.runtimeHost.agy.bin = wrapper
-		n.runtimeHost.agy.mu.Unlock()
+		n.runtimeHost.agy().mu.Lock()
+		n.runtimeHost.agy().instance = inst
+		n.runtimeHost.agy().bin = wrapper
+		n.runtimeHost.agy().mu.Unlock()
 		dialRuntime(t, n, map[string]any{
 			"runtime":  "agy",
 			"agent":    "agy",
@@ -2581,7 +2461,7 @@ func TestModelRunAgyWarmDollarHomeWrapperFailsFastWithDiagnostic(t *testing.T) {
 		if readErr != nil {
 			t.Fatalf("wrapper was never invoked: %v", readErr)
 		}
-		lines := strings.Split(strings.TrimSpace(string(rawInv)), "\n")
+		lines := withoutAgyHelpProbes(strings.Split(strings.TrimSpace(string(rawInv)), "\n"))
 		if len(lines) != 1 || !strings.HasPrefix(lines[0], "acp ") {
 			t.Fatalf("expected 1 warm invocation without cold fallback, got %d: %q", len(lines), lines)
 		}
@@ -2600,7 +2480,7 @@ func TestModelRunAgyWarmDollarHomeWrapperFailsFastWithDiagnostic(t *testing.T) {
 		if readErr != nil {
 			t.Fatalf("wrapper was never invoked: %v", readErr)
 		}
-		lines := strings.Split(strings.TrimSpace(string(rawInv)), "\n")
+		lines := withoutAgyHelpProbes(strings.Split(strings.TrimSpace(string(rawInv)), "\n"))
 		if len(lines) != 1 {
 			t.Fatalf("expected 1 warm invocation without cold fallback, got %d: %q", len(lines), lines)
 		}
@@ -2614,10 +2494,10 @@ func TestModelRunAgyWarmPoisonedEmptyAndCLIErrorsEvictWorker(t *testing.T) {
 			t.Fatal(err)
 		}
 		pool := fx.node.agyPool()
-		pool.mu.Lock()
-		pid1 := pool.soleWorkerLocked().pid
-		dir1 := pool.soleWorkerLocked().workerDir
-		pool.mu.Unlock()
+		pool.Lock()
+		pid1 := pool.soleWorkerLocked().PID()
+		dir1 := pool.soleWorkerLocked().WorkerDir()
+		pool.Unlock()
 
 		got, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "TRIGGER_EMPTY_ZERO_USAGE"})
 		if err != nil {
@@ -2627,11 +2507,11 @@ func TestModelRunAgyWarmPoisonedEmptyAndCLIErrorsEvictWorker(t *testing.T) {
 		if !ok || a.Text != "cold:TRIGGER_EMPTY_ZERO_USAGE" {
 			t.Fatalf("expected cold fallback answer, got %#v", got)
 		}
-		pool.mu.Lock()
+		pool.Lock()
 		w := pool.soleWorkerLocked()
-		pool.mu.Unlock()
+		pool.Unlock()
 		if w != nil {
-			t.Fatalf("poisoned warm worker was not evicted: still pid %d", w.pid)
+			t.Fatalf("poisoned warm worker was not evicted: still pid %d", w.PID())
 		}
 		if _, statErr := os.Stat(dir1); !os.IsNotExist(statErr) {
 			t.Fatalf("evicted warm worker leaked workerDir %s", dir1)
@@ -2642,9 +2522,9 @@ func TestModelRunAgyWarmPoisonedEmptyAndCLIErrorsEvictWorker(t *testing.T) {
 		if a2, ok2 := got2.(proto.ModelRunAnswer); err2 != nil || !ok2 || a2.Text != "warm(sys=):fresh" {
 			t.Fatalf("follow-up failed: %#v %v", got2, err2)
 		}
-		pool.mu.Lock()
-		pid2 := pool.soleWorkerLocked().pid
-		pool.mu.Unlock()
+		pool.Lock()
+		pid2 := pool.soleWorkerLocked().PID()
+		pool.Unlock()
 		if pid2 == pid1 || pid2 == 0 {
 			t.Fatalf("expected new warm worker PID, got %d (was %d)", pid2, pid1)
 		}
@@ -2711,144 +2591,60 @@ func TestModelRunAgyWarmPoisonedEmptyAndCLIErrorsEvictWorker(t *testing.T) {
 	}
 }
 
-func TestAgyWarmWorkerHandleSessionUpdateIsolatesSessionID(t *testing.T) {
-	turn := newAgyTurnCollector()
-	w := &agyWarmWorker{
-		turn:          turn,
-		dynamicCmds:   map[string]struct{}{},
-		commandsReady: make(chan struct{}),
-	}
-	sendUpdate := func(sessionID string, update map[string]any) {
-		raw, err := json.Marshal(map[string]any{
-			"sessionId": sessionID,
-			"update":    update,
-		})
-		if err != nil {
-			t.Fatal(err)
+// TestAgyACPRPCErrorPreservesDataDetail moved to
+// internal/node/agentexec/modelpool/warm_pool_rules_whitebox_test.go (#33387,
+// W10-1b1): the node checkOutput policy is reproduced with the textfmt
+// pipeline, which is identical for these fixtures.
+
+// An agy listing --gemini-dir gets its folder by flag through the shell launcher (a wrapper passing "$@" on), warm and
+// cold, with the user's HOME; the folder is gone afterwards. One without the flag, or refusing the cached answer
+// (replaced by an older agy: asked again, the run repeated), gets a replaced HOME.
+func TestModelRunAgyGeminiDirFlagAndFallback(t *testing.T) {
+	run := func(env map[string]string, stale bool, want string, check func(*fakeAgyWarmFixture, fakeAgyTraceEvent)) (fx *fakeAgyWarmFixture) {
+		fx = setupFakeAgyWarm(t, env)
+		if stale { // a cached "takes the flag"
+			agygeminidir.Takes(context.Background(), agygeminidir.Shell(fx.node.launcherForScript("agy")), func(context.Context, agygeminidir.Target) (string, bool) { return "--gemini-dir", true })
 		}
-		w.handleSessionUpdate(raw)
+		if got, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "hi"}); err != nil || !strings.HasPrefix(got.(proto.ModelRunAnswer).Text, want) {
+			t.Fatalf("want %s: %#v %v", want, got, err)
+		}
+		if want == "warm(" { // the warm folder goes with its worker
+			fx.node.closeAgyModelRunPool()
+		}
+		var ev fakeAgyTraceEvent
+		for _, e := range readFakeTrace(t, fx.tracePath) {
+			if e.Method == "cold_run" || e.Method == "startup" {
+				ev = e
+			}
+		}
+		check(fx, ev)
+		return fx
 	}
-
-	// Before session/new resolves, stray updates from an earlier session must be ignored.
-	sendUpdate("sess-prev", map[string]any{
-		"sessionUpdate": "agent_message_chunk",
-		"content":       map[string]any{"type": "text", "text": "stale-before-new"},
-	})
-	sendUpdate("sess-prev", map[string]any{
-		"sessionUpdate": "config_option_update",
-		"configOptions": []map[string]any{
-			{"id": "model", "category": "model", "currentValue": "stale-model"},
-			{"id": "thought_level", "category": "thought_level", "currentValue": "max"},
-		},
-	})
-	if got := turn.getText(); got != "" {
-		t.Fatalf("text before sessionID set = %q, want empty", got)
+	byFlag := func(fx *fakeAgyWarmFixture, ev fakeAgyTraceEvent, flag string, at int) {
+		if _, err := os.Stat(ev.GeminiDir); ev.Home != fx.home || len(ev.Args) < at+2 || ev.Args[at] != flag || ev.Args[at+1] != ev.GeminiDir || strings.HasPrefix(ev.GeminiDir, fx.home) || !os.IsNotExist(err) {
+			t.Fatalf("want HOME %s and %s <own folder, removed after>: %+v %v", fx.home, flag, ev, err)
+		}
 	}
-	if m, eff := turn.getModel(); m != "" || eff != "" {
-		t.Fatalf("config before sessionID set = (%q, %q), want empty", m, eff)
+	replaced := func(fx *fakeAgyWarmFixture, ev fakeAgyTraceEvent) {
+		if ev.Home == fx.home || filepath.Base(ev.Home) != "agy-home" || ev.GeminiDir != filepath.Join(ev.Home, ".gemini") || slices.Contains(ev.Args, "--gemini-dir") || slices.Contains(ev.Args, "--gemini_dir") {
+			t.Fatalf("want a replaced HOME and no folder flag: %+v", ev)
+		}
 	}
-
-	// Once sess-2 is active, updates from sess-1 must still be ignored, while sess-2 and omitted sessionId apply.
-	turn.setSessionID("sess-2")
-	sendUpdate("sess-1", map[string]any{
-		"sessionUpdate": "agent_message_chunk",
-		"content":       map[string]any{"type": "text", "text": "stale-other-session"},
-	})
-	sendUpdate("sess-1", map[string]any{
-		"sessionUpdate": "config_option_update",
-		"configOptions": []map[string]any{
-			{"id": "model", "category": "model", "currentValue": "wrong-model"},
-			{"id": "thought_level", "category": "thought_level", "currentValue": "low"},
-		},
-	})
-	sendUpdate("sess-2", map[string]any{
-		"sessionUpdate": "config_option_update",
-		"configOptions": []map[string]any{
-			{"id": "model", "category": "model", "currentValue": "gemini-4-neon"},
-			{"id": "thought_level", "category": "thought_level", "currentValue": "high"},
-		},
-	})
-	sendUpdate("sess-2", map[string]any{
-		"sessionUpdate": "agent_message_chunk",
-		"content":       map[string]any{"type": "text", "text": "hello "},
-	})
-	sendUpdate("", map[string]any{
-		"sessionUpdate": "agent_message_chunk",
-		"content":       map[string]any{"type": "text", "text": "world"},
-	})
-	if got := turn.getText(); got != "hello world" {
-		t.Fatalf("text = %q, want %q", got, "hello world")
+	cold, legacy := map[string]string{"FAKE_ACP_MODE": "init_unknown_subcommand"}, map[string]string{"FAKE_AGY_NO_GEMINI_DIR": "1"}
+	legacyCold := map[string]string{"FAKE_ACP_MODE": "init_unknown_subcommand", "FAKE_AGY_NO_GEMINI_DIR": "1"}
+	run(nil, false, "warm(", func(fx *fakeAgyWarmFixture, ev fakeAgyTraceEvent) { byFlag(fx, ev, "--gemini-dir", 1) })
+	run(cold, false, "cold:", func(fx *fakeAgyWarmFixture, ev fakeAgyTraceEvent) { byFlag(fx, ev, "--gemini_dir", 0) })
+	run(legacy, false, "warm(", replaced)
+	run(legacyCold, false, "cold:", replaced)
+	fx := run(legacyCold, true, "cold:", replaced)
+	if agygeminidir.Takes(context.Background(), agygeminidir.Shell(fx.node.launcherForScript("agy")), runAgyGeminiDirProbe) {
+		t.Fatal("a refused flag must drop the cached answer")
 	}
-	if m, eff := turn.getModel(); m != "gemini-4-neon" || eff != "high" {
-		t.Fatalf("config = (%q, %q), want (%q, %q)", m, eff, "gemini-4-neon", "high")
-	}
-
-	// Unexpected tool_call must remain fail-closed regardless of sessionId.
-	sendUpdate("sess-1", map[string]any{
-		"sessionUpdate": "tool_call",
-		"name":          "run_shell",
-	})
-	if turn.securityErr() == nil {
-		t.Fatal("expected tool_call to trigger securityErr even with mismatched sessionId")
-	}
+	fx = run(legacy, true, "cold:", replaced) // the warm start refused the flag: cold this once, warm after
+	mustAgyWarmRun(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "again"})
 }
 
-func TestAgyACPRPCErrorPreservesDataDetail(t *testing.T) {
-	t.Run("replaces generic internal error with string data", func(t *testing.T) {
-		err := agyACPRPCError("agy", &agyRPCError{
-			Code:    -32603,
-			Message: "Internal error",
-			Data:    json.RawMessage(`"RESOURCE_EXHAUSTED (code 429): Individual quota reached"`),
-		})
-		if err == nil || !strings.Contains(err.Error(), "RESOURCE_EXHAUSTED (code 429): Individual quota reached") {
-			t.Fatalf("err = %v, want quota detail from error.data", err)
-		}
-		if strings.Contains(err.Error(), "Internal error") {
-			t.Fatalf("err = %v, should replace generic Internal error", err)
-		}
-	})
-
-	t.Run("appends structured details field", func(t *testing.T) {
-		err := agyACPRPCError("agy", &agyRPCError{
-			Code:    -32603,
-			Message: "Request failed",
-			Data:    json.RawMessage(`{"details":"model gemini-foo unavailable"}`),
-		})
-		if err == nil || !strings.Contains(err.Error(), "Request failed: model gemini-foo unavailable") {
-			t.Fatalf("err = %v, want structured details appended", err)
-		}
-	})
-
-	t.Run("extracts nested error.message", func(t *testing.T) {
-		err := agyACPRPCError("agy", &agyRPCError{
-			Code:    -32603,
-			Message: "Internal error",
-			Data:    json.RawMessage(`{"error":{"message":"upstream overloaded"}}`),
-		})
-		if err == nil || !strings.Contains(err.Error(), "upstream overloaded") {
-			t.Fatalf("err = %v, want nested error.message", err)
-		}
-	})
-
-	t.Run("avoids duplicating identical detail", func(t *testing.T) {
-		err := agyACPRPCError("agy", &agyRPCError{
-			Code:    -32602,
-			Message: "invalid model",
-			Data:    json.RawMessage(`"invalid model"`),
-		})
-		if err == nil || err.Error() != "model.run: invalid model" {
-			t.Fatalf("err = %v, want %q", err, "model.run: invalid model")
-		}
-	})
-
-	t.Run("keeps auth errors mapped to CodeModelRunLoggedOut", func(t *testing.T) {
-		err := agyACPRPCError("agy", &agyRPCError{
-			Code:    -32000,
-			Message: "Internal error",
-			Data:    json.RawMessage(`{"details":"Authentication required"}`),
-		})
-		if runCode(err) != proto.CodeModelRunLoggedOut {
-			t.Fatalf("err = %v, want CodeModelRunLoggedOut", err)
-		}
-	})
+// withoutAgyHelpProbes drops the `acp --help` folder-flag probes from a wrapper's invocation log.
+func withoutAgyHelpProbes(lines []string) []string {
+	return slices.DeleteFunc(lines, func(l string) bool { return l == "acp --help" })
 }

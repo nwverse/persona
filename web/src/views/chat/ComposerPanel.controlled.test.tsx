@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FsListing } from "../../lib/files";
 import type { Session } from "../../lib/types";
-import type { ComposerPanelHandle, ComposerPanelProps, MentionDirectoryLoader, MentionDirectoryRequest, MentionRow, MentionSource } from "./ComposerPanel";
+import type { ComposerPanelHandle, ComposerPanelProps, MentionDirectoryLoader, MentionDirectoryRequest, MentionRow, MentionSource } from "../shell/chat/ComposerPanel";
 import { planComposerBuckets } from "./composer-layout/resolve";
 import { uIPlacementID, uIPlacementRegionID, uIPlacementScope } from "../../lib/ui-placements-wire";
 import type { SkillCatalogState } from "./useSkillCatalog";
@@ -35,7 +35,7 @@ vi.mock("../../lib/back-close", () => ({
   useCloseOnBack: (...args: unknown[]) => mocks.useCloseOnBack(...args),
 }));
 
-const { ComposerPanel } = await import("./ComposerPanel");
+const { ComposerPanel } = await import("../shell/chat/ComposerPanel");
 const { AssistantComposerPanel } = await import("./AssistantComposerPanel");
 const { t } = await import("../../i18n");
 
@@ -451,8 +451,8 @@ describe("ComposerPanel default compatibility", () => {
     const opened = makeSession("s2", { title: "Opened Agent", updated_at: "2026-11-21T12:00:00Z" });
     const summaryDup = makeSession("s2", { title: "Duplicate Summary", updated_at: "2026-11-21T11:00:00Z" });
     const summaryOnly = makeSession("s3", { title: "Summary Agent", updated_at: "2026-11-21T10:00:00Z" });
-    mocks.useStore.mockImplementation((selector: (s: { sessions: Record<string, Session[]>; sessionSummaries: Session[] }) => unknown) =>
-      selector({ sessions: { "box-1": [opened] }, sessionSummaries: [summaryDup, summaryOnly] }),
+    mocks.useStore.mockImplementation((selector: (s: { sessions: Record<string, Session[]>; sessionSummaries: Session[]; features: string[] }) => unknown) =>
+      selector({ sessions: { "box-1": [opened] }, sessionSummaries: [summaryDup, summaryOnly], features: [] }),
     );
     mocks.api.mockResolvedValue(makeListing("/workspace/app", [
       { name: "src", dir: true },

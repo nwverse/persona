@@ -1,13 +1,13 @@
 package assistant
 
 import (
-	"context"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/turnerr"
 )
 
 // ---- consecutive gateway and upstream failure visibility (#13372) ----
@@ -58,24 +58,7 @@ func (u upstreamStreak) holdsRow(c proto.Session) bool {
 
 // gatewayOrUpstreamTurnFailure returns the turn's gateway or upstream error, including an exhausted account pool.
 func gatewayOrUpstreamTurnFailure(c proto.Session) (string, bool) {
-	if proto.SilentTurnKind(c.TurnErrorKind) || c.TurnErrorKind == proto.TurnErrorUsageLimit ||
-		c.TurnErrorKind == proto.TurnErrorUnrecoverable {
-		return "", false
-	}
-	text, _ := latestTurnError(c)
-	if text == "" || proto.UnrecoverableTurnErrorCode(text) != "" {
-		return "", false
-	}
-	switch turnErrorCode(text) {
-	case proto.TurnErrorNotLoggedIn, proto.TurnErrorAuthFailed, proto.TurnErrorRateLimited,
-		proto.TurnErrorToolSearchUnsupported, proto.TurnErrorModelFallbackUnavailable, proto.TurnErrorImagesTooLarge,
-		proto.TurnErrorMediaBudgetExceeded, proto.TurnErrorContextTooLong:
-		return "", false
-	}
-	if !modelretry.GatewayOrUpstreamFailure(text) {
-		return "", false
-	}
-	return text, true
+	return turnerr.GatewayOrUpstreamTurnFailure(c)
 }
 
 // noteUpstreamRow updates the hub's consecutive gateway/upstream streak for a raw session row from machine. Working rows
@@ -131,12 +114,6 @@ func (s *Service) noteUpstreamRow(machine string, c proto.Session, now time.Time
 		count:   n,
 		at:      now,
 	}
-}
-
-// noteCapacityRow updates short-lived capacity and shared channel 429 cooldowns from stopped session rows.
-func (s *Service) noteCapacityRow(machine string, c proto.Session, now time.Time) {
-	errText, _ := latestTurnError(c)
-	s.models().ObserveSessionTurn(context.Background(), machine, c, errText, s.triageCfg(context.Background()), now)
 }
 
 func (s *Service) pruneGoneUpstream(machine string, list []proto.Session) {

@@ -79,6 +79,28 @@ func openTodoPriority(status, blocker string) int {
 // bounded to <= OpenTodosMaxBytes (2048) valid UTF-8 bytes. Returns "" when items has no usable
 // open to-dos so conversations without open to-dos incur zero handoff overhead.
 func FormatOpenTodoPointers(language string, items []OpenTodoPointer) string {
+	return FormatRecoveryPointers(language, items, "")
+}
+
+// FormatRecoveryPointers reserves the receipt section before fitting task pointers.
+func FormatRecoveryPointers(language string, items []OpenTodoPointer, receipts string) string {
+	if len(receipts) > 768 {
+		receipts = ""
+	}
+	budget := OpenTodosMaxBytes
+	if receipts != "" {
+		budget -= len(receipts) + 1
+	}
+	body := formatPointers(language, items, budget)
+	if receipts == "" {
+		return body
+	}
+	if body == "" {
+		return receipts
+	}
+	return receipts + "\n" + body
+}
+func formatPointers(language string, items []OpenTodoPointer, budget int) string {
 	type cleanedItem struct {
 		id        string
 		title     string
@@ -154,13 +176,13 @@ func FormatOpenTodoPointers(language string, items []OpenTodoPointer) string {
 		if remainingAfter > 0 {
 			reserve = 1 + len(prompts.RenderSegmentOpenTodosOmitted(language, remainingAfter))
 		}
-		if len(out)+1+len(line)+reserve <= OpenTodosMaxBytes {
+		if len(out)+1+len(line)+reserve <= budget {
 			out += "\n" + line
 			included++
 			continue
 		}
 		if included == 0 {
-			avail := OpenTodosMaxBytes - len(out) - 1 - reserve
+			avail := budget - len(out) - 1 - reserve
 			if avail > 3 {
 				out += "\n" + ClipUTF8Bytes(line, avail)
 				included++
@@ -170,14 +192,14 @@ func FormatOpenTodoPointers(language string, items []OpenTodoPointer) string {
 	}
 	if omitted := len(cleaned) - included; omitted > 0 {
 		footer := prompts.RenderSegmentOpenTodosOmitted(language, omitted)
-		if len(out)+1+len(footer) <= OpenTodosMaxBytes {
+		if len(out)+1+len(footer) <= budget {
 			out += "\n" + footer
 		} else {
-			out = ClipUTF8Bytes(out, OpenTodosMaxBytes)
+			out = ClipUTF8Bytes(out, budget)
 		}
 	}
-	if len(out) > OpenTodosMaxBytes {
-		return ClipUTF8Bytes(out, OpenTodosMaxBytes)
+	if len(out) > budget {
+		return ClipUTF8Bytes(out, budget)
 	}
 	return out
 }
@@ -396,6 +418,20 @@ func ForwardHandoff(prev json.RawMessage, from, to string) (json.RawMessage, err
 		return nil, err
 	}
 	delete(fields, "transcript_path")
+	if raw, ok := fields["older"]; ok {
+		var older []map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &older); err != nil {
+			return nil, err
+		}
+		for _, ref := range older {
+			delete(ref, "transcript_path")
+		}
+		var err error
+		fields["older"], err = json.Marshal(older)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return json.Marshal(fields)
 }
 
@@ -425,9 +461,18 @@ func ClipUTF8Bytes(s string, maxBytes int) string {
 // in addition to prompts.UnescapeContextBody (&lt;persona-context ...>).
 var escapedHTMLContextTag = lazyre.New(`(?i)&lt;(\s*/?\s*` + compat.ContextPattern() + `\b[^<>\n]*?)&gt;`)
 
+// unclosedContextOpenRe matches an unclosed Persona context block opening tag left behind when
+// mid-block truncation removes the closing tag (including non-line-start echoes inside numbered
+// "# User Requests" entries, attributed opening tags, bare block openers before a newline, or
+// opening tags cut off before '>'). Ordinary inline prose mentioning "<persona-context>" stays intact.
+var unclosedContextOpenRe = lazyre.New(
+	`(?i)<\s*` + compat.ContextPattern() +
+		`(?:\s+[a-z][\w:-]*\s*=[^<>\n]*(?:>|\r?\n|$)|\s*>\s*(?:\r?\n|$)|\s+[^<>\n]*(?:<truncated\s+\d+\s+bytes>|\r?\n|$)|\s*(?:<truncated\s+\d+\s+bytes>|\r?\n|$))`,
+)
+
 // SanitizeText normalizes invalid UTF-8 and strips injected Persona/system context blocks
-// (including escaped <persona-context> blocks echoed from an earlier segment handoff) so
-// repeated rotations never recursively nest or duplicate prior context/recovery wrappers.
+// (including escaped or truncated unclosed <persona-context> blocks echoed from an earlier
+// segment handoff) so repeated rotations never recursively nest or duplicate prior context wrappers.
 func SanitizeText(s string) string {
 	if s == "" {
 		return ""
@@ -439,6 +484,9 @@ func SanitizeText(s string) string {
 	if unescaped != s {
 		s = transcript.StripInjected(unescaped)
 	}
+	if loc := unclosedContextOpenRe.FindStringIndex(s); loc != nil {
+		s = s[:loc[0]]
+	}
 	return strings.TrimSpace(s)
 }
 
@@ -449,7 +497,8 @@ func ClipSummaryUTF8Bytes(s string, maxBytes int) string {
 }
 
 // BoundHandoff sanitizes and enforces UTF-8 byte limits on every cross-segment handoff field.
-func BoundHandoff(fromLauncher, fromModel, summary string, recent []prompts.HandoffTurn, partial bool) (launcher, model, outSummary string, outRecent []prompts.HandoffTurn, outPartial bool) {
+// keepSourcePartial leaves partial describing source completeness instead of prompt budgeting when true.
+func BoundHandoff(fromLauncher, fromModel, summary string, recent []prompts.HandoffTurn, partial bool, keepSourcePartial ...bool) (launcher, model, outSummary string, outRecent []prompts.HandoffTurn, outPartial bool) {
 	outPartial = partial
 	if fromLauncher != "" {
 		launcher = ClipUTF8Bytes(SanitizeText(fromLauncher), MetaMaxBytes)
@@ -458,7 +507,11 @@ func BoundHandoff(fromLauncher, fromModel, summary string, recent []prompts.Hand
 		model = ClipUTF8Bytes(SanitizeText(fromModel), MetaMaxBytes)
 	}
 	if summary != "" {
-		clean := SanitizeText(summary)
+		normalized := ClipSummaryUTF8Bytes(summary, max(len(summary), SummaryMaxBytes))
+		if normalized == "" && strings.TrimSpace(summary) != "" {
+			outPartial = true
+		}
+		clean := SanitizeText(normalized)
 		if len(clean) > SummaryMaxBytes {
 			clean = ClipSummaryUTF8Bytes(clean, SummaryMaxBytes)
 			outPartial = true
@@ -498,6 +551,9 @@ func BoundHandoff(fromLauncher, fromModel, summary string, recent []prompts.Hand
 		}
 		outRecent = cleaned
 	}
+	if len(keepSourcePartial) > 0 && keepSourcePartial[0] {
+		outPartial = partial
+	}
 	return launcher, model, outSummary, outRecent, outPartial
 }
 
@@ -518,15 +574,30 @@ func RenderBoundedHandoffWithProtocols(language, fromLauncher, fromModel, summar
 	})
 }
 
-// RenderSegment includes the optional previous session in the same context budget.
+// BoundReference omits unusable paths instead of directing a reader to a truncated filename.
+func BoundReference(ref prompts.EngineHandoffTranscript) prompts.EngineHandoffTranscript {
+	ref.Engine = ClipUTF8Bytes(ref.Engine, 64)
+	ref.Session = ClipUTF8Bytes(ref.Session, MetaMaxBytes)
+	if len(ref.Path) > 512 || !utf8.ValidString(ref.Path) || strings.ContainsAny(ref.Path, "\r\n") {
+		ref.Path = ""
+	}
+	return ref
+}
+
+// RenderSegment includes the previous sessions in the same context budget.
 func RenderSegment(h prompts.SegmentHandoff) string {
 	launcher, model, cleanSummary, cleanRecent, isPartial := BoundHandoff(h.FromLauncher, h.FromModel, h.Summary, h.Recent, h.Partial)
 	cleanOpenTodos := BoundOpenTodos(h.OpenTodos)
 	cleanProtocols := BoundWorkflowProtocols(h.WorkflowProtocols)
+	older := slices.Clone(h.Older[:min(len(h.Older), prompts.SegmentHistoryLimit-1)])
+	for i := range older {
+		older[i] = BoundReference(older[i])
+	}
 	renderBlock := func(curSummary string, curRecent []prompts.HandoffTurn, curTodos, curProtocols string, curPartial bool, body string) string {
 		return prompts.RenderSegmentHandoff(prompts.SegmentHandoff{
 			Language:          h.Language,
-			Previous:          h.Previous,
+			Previous:          BoundReference(h.Previous),
+			Older:             older,
 			FromLauncher:      launcher,
 			FromModel:         model,
 			Summary:           curSummary,
@@ -539,6 +610,9 @@ func RenderSegment(h prompts.SegmentHandoff) string {
 	}
 	if len(renderBlock(cleanSummary, cleanRecent, cleanOpenTodos, cleanProtocols, isPartial, "")) > BlockMaxBytes {
 		isPartial = true
+		for len(older) > 0 && len(renderBlock(cleanSummary, cleanRecent, cleanOpenTodos, cleanProtocols, isPartial, "")) > BlockMaxBytes {
+			older = older[:len(older)-1]
+		}
 		for len(cleanRecent) > 0 && len(renderBlock(cleanSummary, cleanRecent, cleanOpenTodos, cleanProtocols, isPartial, "")) > BlockMaxBytes {
 			cleanRecent = cleanRecent[1:]
 		}

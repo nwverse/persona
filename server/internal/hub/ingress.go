@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/netproxy"
 )
 
 // source is where a request came from, for the rules that depend on it: plaintext, rate limits, the master token.
@@ -86,6 +88,12 @@ func (h *Hub) httpProxyTransport(r *http.Request) bool {
 	}
 	s := h.connectionSource(r)
 	return s == sourceLoopback || s == sourceLAN && forwardedHTTPS(r)
+}
+
+// managerProxyHTTPS requires both a loopback hop and explicit HTTPS termination
+// for install codes and bus credentials. The caller still uses public auth and rate limits.
+func (h *Hub) managerProxyHTTPS(r *http.Request) bool {
+	return h.httpProxyTransport(r) && h.connectionSource(r) == sourceLoopback && forwardedHTTPS(r)
 }
 
 // trustedSource: ip is in security.trusted_cidrs.
@@ -192,4 +200,23 @@ func localVPNAddress(local netip.Addr) bool {
 		}
 	}
 	return false
+}
+
+func (h *Hub) plaintextLoopbackOnly(next http.Handler) http.Handler {
+	if !h.cfg.Security.PlaintextLoopbackOnly {
+		return next
+	}
+	tlsPort := portOf(h.cfg.Public.TLSListen)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil || h.sourceOf(r) == sourceLoopback || remoteIP(r).IsLoopback() && h.httpProxyTransport(r) || h.plainPeerRequest(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && netproxy.IsPagePath(r.URL.Path) && tlsPort != "" {
+			http.Redirect(w, r, "https://"+net.JoinHostPort(netproxy.HostOnly(r.Host), tlsPort)+r.URL.RequestURI(),
+				http.StatusPermanentRedirect)
+			return
+		}
+		h.securityError(w, r, http.StatusForbidden, "tls_required", 0)
+	})
 }

@@ -6,8 +6,8 @@ import { composing } from "../lib/send-history";
 import { useAgentSessions } from "../lib/sessions";
 import { refresh, refreshTodos, setSpacesSupported, useStore } from "../lib/store";
 import { projectNames, useTodoProjects, type TodoProject } from "../lib/todo-projects";
+import { createTodo } from "../lib/todo-writes";
 import {
-  createTodo,
   isLegacySpacesRouteError,
   linkAgentToTodo,
   linkSpaceToTodo,
@@ -276,7 +276,9 @@ function LinkTodoDialogView({
     const linkControlled = Boolean(space ? onLinkSpace : onLinkSession);
     const anyControlled = Boolean(onCreateTodo) || linkControlled;
     try {
-      const created = onCreateTodo ? await onCreateTodo(trimmed) : await createTodo(trimmed);
+      // This is an AI task / Agent association create: dispatch to the Core task domain (with the strict N-1
+      // /todos fallback inside createTodo), never the personal-todos module.
+      const created = onCreateTodo ? await onCreateTodo(trimmed) : await createTodo(trimmed, undefined, undefined, { domain: "task" });
       if (!isCurrent(token)) return;
       try {
         if (space) {

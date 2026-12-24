@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/larkcommentwire"
 	"github.com/nwverse/persona/server/internal/larkmeetingwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
+	"github.com/nwverse/persona/server/internal/meetingwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -50,6 +51,8 @@ type Client interface {
 	// ChatKind is a group chat's chat_mode and group_message_type (GET /open-apis/im/v1/chats/:chat_id): "topic" /
 	// "thread" for a topic group chat.
 	ChatKind(ctx context.Context, chatID string) (chatMode, groupMessageType string, err error)
+	// InChat checks membership as the bot itself. Reading chat metadata alone does not prove membership.
+	InChat(ctx context.Context, chatID string) (bool, error)
 	Recall(ctx context.Context, messageID string) error
 	UpdateCard(ctx context.Context, messageID, card string) error
 	Message(ctx context.Context, messageID string) ([]botcard.Item, error)
@@ -199,12 +202,25 @@ type MeetingService interface {
 	// owner's Feishu meetings to pick from (GET /api/v1/meetings/lark/upcoming), and the one-tap authorization to read
 	// their calendar (POST /api/v1/meetings/lark/calendar-grant). larkmeetingwire.ErrJoinOff: not here now.
 	JoinByNumber(ctx context.Context, req larkmeetingwire.LarkMeetingJoinRequest) (larkmeetingwire.LarkMeetingJoin, error)
+	// JoinByNumberFor is JoinByNumber under the meetings layer's order (its JoinThrough holds the assistant for the
+	// join, one meeting at a time across both routes): for the order's account and joining generation, the join taking
+	// its join id as the recording id.
+	JoinByNumberFor(ctx context.Context, req larkmeetingwire.LarkMeetingJoinRequest, order meetingwire.JoinOrder) (larkmeetingwire.LarkMeetingJoin, error)
+	// WaitRestored waits until the service restored what it kept before a restart (its meeting provider can tell from
+	// then on), or ctx ends; whether it has.
+	WaitRestored(ctx context.Context) bool
 	JoinStatus(ctx context.Context, id larkmeetingwire.LarkJoinRecordingID) (larkmeetingwire.LarkMeetingJoin, bool)
 	Upcoming(ctx context.Context) (larkmeetingwire.LarkUpcomingMeetings, error)
 	AskCalendarGrant(ctx context.Context) (larkmeetingwire.LarkCalendarGrant, error)
 	// ForgetOwner ends every join the owner picked that the service keeps, and forgets what it cached of the owner,
 	// telling nobody: the paired owner changed or left.
 	ForgetOwner(ctx context.Context)
+	// StopWaits ends every join still waiting for its meeting, telling nobody: joining meetings was switched off while
+	// the owner stays paired. The meetings the bot is in already go on.
+	StopWaits(ctx context.Context)
+	// MeetingProvider is the bot as a meeting provider of the meetings layer (internal/meetings, the core's
+	// meetingwire.Provider seam); nil when there is none.
+	MeetingProvider() meetingwire.Provider
 }
 
 // Provider is what the lark module provides.
@@ -332,6 +348,10 @@ func (nopMeetingService) SetAttendance(context.Context, string, string) (*botcar
 func (nopMeetingService) JoinByNumber(context.Context, larkmeetingwire.LarkMeetingJoinRequest) (larkmeetingwire.LarkMeetingJoin, error) {
 	return larkmeetingwire.LarkMeetingJoin{}, larkmeetingwire.ErrJoinOff
 }
+func (nopMeetingService) JoinByNumberFor(context.Context, larkmeetingwire.LarkMeetingJoinRequest, meetingwire.JoinOrder) (larkmeetingwire.LarkMeetingJoin, error) {
+	return larkmeetingwire.LarkMeetingJoin{}, larkmeetingwire.ErrJoinOff
+}
+func (nopMeetingService) WaitRestored(context.Context) bool { return true }
 func (nopMeetingService) JoinStatus(context.Context, larkmeetingwire.LarkJoinRecordingID) (larkmeetingwire.LarkMeetingJoin, bool) {
 	return larkmeetingwire.LarkMeetingJoin{}, false
 }
@@ -341,7 +361,9 @@ func (nopMeetingService) Upcoming(context.Context) (larkmeetingwire.LarkUpcoming
 func (nopMeetingService) AskCalendarGrant(context.Context) (larkmeetingwire.LarkCalendarGrant, error) {
 	return larkmeetingwire.LarkCalendarGrant{}, larkmeetingwire.ErrJoinOff
 }
-func (nopMeetingService) ForgetOwner(context.Context) {}
+func (nopMeetingService) ForgetOwner(context.Context)           {}
+func (nopMeetingService) StopWaits(context.Context)             {}
+func (nopMeetingService) MeetingProvider() meetingwire.Provider { return nil }
 
 // NopMeetingService returns a no-op MeetingService used when no meeting session implementation is wired.
 func NopMeetingService() MeetingService { return nopMeetingService{} }

@@ -81,6 +81,50 @@ func TestMentionItemValidate(t *testing.T) {
 	}
 }
 
+func TestDeclarativeMentionMetadataValidate(t *testing.T) {
+	it := Item{
+		ID:             "chatmention",
+		Name:           "Chat Mention /agent",
+		Kind:           KindMention,
+		OwnerReply:     true,
+		DefaultPurpose: "lark.agent",
+		SendTools:      []string{"chatmention_send"},
+		Capabilities:   Capabilities{Format: FormatMarkdown, ReplyOnly: true, Threads: true},
+	}
+	if err := it.Validate(); err != nil {
+		t.Fatalf("valid declarative mention channel rejected: %v", err)
+	}
+	badPurpose := it
+	badPurpose.DefaultPurpose = "unknown.purpose"
+	if err := badPurpose.Validate(); err == nil {
+		t.Fatal("unknown default_purpose accepted")
+	}
+	badTool := it
+	badTool.SendTools = []string{"  "}
+	if err := badTool.Validate(); err == nil {
+		t.Fatal("blank send_tools entry accepted")
+	}
+	tooMany := it
+	tooMany.SendTools = []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"}
+	if err := tooMany.Validate(); err == nil {
+		t.Fatal("more than 8 send_tools accepted")
+	}
+	v := View{ID: "chatmention", OwnerReply: true, DefaultPurpose: "lark.agent"}
+	if !v.IsOwnerReply() || v.EffectiveDefaultPurpose() != "lark.agent" {
+		t.Fatalf("declarative view helpers failed: ownerReply=%v purpose=%q", v.IsOwnerReply(), v.EffectiveDefaultPurpose())
+	}
+	legacy := View{ID: "larkx"}
+	if !legacy.IsOwnerReply() || legacy.EffectiveDefaultPurpose() != "lark.agent" {
+		t.Fatalf("legacy larkx compatibility broken: ownerReply=%v purpose=%q", legacy.IsOwnerReply(), legacy.EffectiveDefaultPurpose())
+	}
+	if got := (&ModelOverride{Launcher: " claude ", Model: " opus ", Effort: " high "}).Normalized(); got == nil || got.Launcher != "claude" || got.Model != "opus" || got.Effort != "high" {
+		t.Fatalf("ModelOverride.Normalized() = %#v", got)
+	}
+	if got := (&ModelOverride{Model: "   "}).Normalized(); got != nil {
+		t.Fatalf("empty ModelOverride.Normalized() = %#v, want nil", got)
+	}
+}
+
 // /agent may have no words of its own: the owner asks from the conversation, topic and gathered context instead (#11130).
 func TestMentionMessageWithOnlyOriginIsARequest(t *testing.T) {
 	var m Message
@@ -419,6 +463,16 @@ func TestPluginRunReplyDestinations(t *testing.T) {
 	}
 }
 
+func TestNoAnswerExplanationIsNotSuccess(t *testing.T) {
+	for _, answer := range []string{"", "No response requested."} {
+		res := Result{Answer: answer}
+		res.MarkNoAnswer(i18n.ZhHans)
+		if res.End != EndError || res.Answer == answer || !strings.Contains(res.Answer, answer) {
+			t.Fatalf("no answer %q: %+v", answer, res)
+		}
+	}
+}
+
 func TestPlaceholder(t *testing.T) {
 	for _, s := range []string{"No response requested.", " no response requested ", "(no content)"} {
 		if !Placeholder(s) {
@@ -444,6 +498,79 @@ func TestAnswerIsTheLastWords(t *testing.T) {
 	}
 	if got := Answer(items[:3]); len(got) != 1 || got[0].Text != "先看看" {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// The node projects a whole-reply sentinel ("No response requested.") as folded thinking for both background and
+// work-bearing foreground rounds. Answer must still take that sentinel as the terminal answer so channel recovery
+// recognizes the placeholder and explains it instead of dropping the turn as wordless. Ordinary thoughts stay out.
+func TestAnswerTakesANodeFoldedPlaceholder(t *testing.T) {
+	items := []proto.Item{
+		{Role: "user", Kind: proto.KindText, Text: "Do the check.", ClientMsgID: "feishu-1"},
+		{Role: "assistant", Kind: proto.KindToolUse, ToolName: "mcp__persona__ask_user"},
+		{Role: "user", Kind: proto.KindToolResult, ToolUseID: "t1", Text: "closed"},
+		{Role: "assistant", Kind: proto.KindThinking, Text: "No response requested."},
+	}
+	got := Answer(items)
+	if len(got) != 1 || got[0].Kind != proto.KindThinking || got[0].Text != "No response requested." {
+		t.Fatalf("folded placeholder answer = %+v", got)
+	}
+	if !Placeholder(got[0].Text) {
+		t.Fatal("the folded answer must still classify as a placeholder")
+	}
+
+	ordinary := []proto.Item{
+		{Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash"},
+		{Role: "user", Kind: proto.KindToolResult},
+		{Role: "assistant", Kind: proto.KindThinking, Text: "Checking the logs."},
+	}
+	if got := Answer(ordinary); len(got) != 0 {
+		t.Fatalf("ordinary thinking must not be an answer: %+v", got)
+	}
+}
+
+// A retained substantive report before a tool call plus a terminal folded sentinel must answer with the
+// report only: the sentinel stays classification-only and must not be appended as runtime words (which would
+// join onto the report, fail Placeholder on the whole string and leak "No response requested.").
+func TestAnswerDoesNotAppendFoldedSentinelToRetainedReport(t *testing.T) {
+	report := "进展报告：\n\n" + strings.Repeat("第一项已经完成并验证，第二项还在等工具返回。", 4)
+	items := []proto.Item{
+		{Role: "user", Kind: proto.KindText, ClientMsgID: "feishu-2", Text: "继续"},
+		{Role: "assistant", Kind: proto.KindText, Text: report},
+		{Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "tu1"},
+		{Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu1", Text: "ok"},
+		{Role: "assistant", Kind: proto.KindThinking, FullSize: 0, Text: "No response requested."},
+	}
+	got := Answer(items)
+	if len(got) != 1 || got[0].Kind != proto.KindText || got[0].Text != report {
+		t.Fatalf("Answer = %+v, want only the retained report", got)
+	}
+	joined := strings.Join(func() []string {
+		out := make([]string, 0, len(got))
+		for _, it := range got {
+			out = append(out, TrimAnswer(it.Text))
+		}
+		return out
+	}(), "\n\n")
+	if Placeholder(joined) {
+		t.Fatalf("the report answer must not classify as a placeholder: %q", joined)
+	}
+	if strings.Contains(joined, "No response requested") {
+		t.Fatalf("sentinel leaked into the substantive answer: %q", joined)
+	}
+
+	// A short passing line before the call is filtered by AnswerParts, leaving only the sentinel: that bare
+	// placeholder must still be returned so recovery and the placeholder explanation keep working.
+	passing := []proto.Item{
+		{Role: "user", Kind: proto.KindText, ClientMsgID: "feishu-3", Text: "继续"},
+		{Role: "assistant", Kind: proto.KindText, Text: "我先看一下。"},
+		{Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "tu2"},
+		{Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu2", Text: "ok"},
+		{Role: "assistant", Kind: proto.KindThinking, FullSize: 0, Text: "No response requested."},
+	}
+	gotPassing := Answer(passing)
+	if len(gotPassing) != 1 || gotPassing[0].Kind != proto.KindThinking || !Placeholder(gotPassing[0].Text) {
+		t.Fatalf("short passing line + sentinel must leave the sentinel answer: %+v", gotPassing)
 	}
 }
 

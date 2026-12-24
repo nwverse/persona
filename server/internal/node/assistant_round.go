@@ -212,7 +212,17 @@ func (n *Node) superviseRound(ctx context.Context, r *roundResult, id string, p 
 // init (readAssistant). A round goes in as before then (superviseRound), and so does a message that needs every tool
 // (assistantSend).
 func (p *assistantProc) workingLocked() bool {
-	if p.busy || len(p.tasks) > 0 || p.compacting || p.manual || slices.ContainsFunc(p.written, p.holdsLocked) {
+	return len(p.tasks) > 0 || p.workingBesidesTasksLocked()
+}
+
+// onlyTerminalsLocked: all that keeps Codex process p working is its background terminals (p.mu held). They never wake
+// the conversation, so a queued settings edit, which leaves them running, does not wait for them (#39558).
+func (p *assistantProc) onlyTerminalsLocked() bool {
+	return p.agent == "codex" && p.alive() && len(p.tasks) > 0 && !p.workingBesidesTasksLocked()
+}
+
+func (p *assistantProc) workingBesidesTasksLocked() bool {
+	if p.busy || p.compacting || p.manual || slices.ContainsFunc(p.written, p.holdsLocked) {
 		return true
 	}
 	if p.cx != nil {
@@ -269,7 +279,7 @@ func (p *assistantProc) settledLocked() bool {
 	return !p.workingLocked() && p.quiet() >= assistantSettle
 }
 
-// printed notes that p printed a line now (readAssistant).
+// printed restarts p's quiet interval when it prints a line or the node sends a turn.
 func (p *assistantProc) printed() {
 	p.lastOut.Store(int64(time.Since(p.born)))
 }
@@ -280,10 +290,9 @@ func (p *assistantProc) lineRead() {
 	p.reading.Add(-1)
 }
 
-// quiet is how long ago p printed its last line (printed) and the reader was done with it (lineRead), or was born
-// when it printed none; none while the reader is on a line, as a line behind it (a turn's init) is not read yet. Both
-// are offsets from born on the monotonic clock: a step of the wall clock (an NTP correction, a suspended machine's
-// clock catching up) neither takes a process for settled while it prints nor keeps one unsettled.
+// quiet is the time since the latest send or output (including time spent reading the line), or since birth if neither
+// has happened. It is zero while the reader is on a line, as a line behind it (a turn's init) is not read yet. The
+// offset from born uses the monotonic clock so a wall-clock change cannot make a process look settled or unsettled.
 func (p *assistantProc) quiet() time.Duration {
 	if p.reading.Load() > 0 {
 		return 0
@@ -293,7 +302,7 @@ func (p *assistantProc) quiet() time.Duration {
 
 // stopSettled stops p, the conversation's process, once it settled, waiting up to assistantSettle for it; the caller
 // holds the conversation's assistantLife lock, so no send starts a turn meanwhile. The last look and removal from
-// n.procs are taken under n.mu and p.mu, which the reader takes to mark a turn Claude Code starts on its own
+// the process directory are taken under n.mu and p.mu, which the reader takes to mark a turn Claude Code starts on its own
 // (readAssistant), and both locks are released before p.stop() runs. True when p is stopped or had exited; false,
 // with p left running, when it works by then, printed all along, is no longer the conversation's process, or ctx ended.
 func (n *Node) stopSettled(ctx context.Context, p *assistantProc) bool {
@@ -302,9 +311,9 @@ func (n *Node) stopSettled(ctx context.Context, p *assistantProc) bool {
 		subagentActive := p.agent == "claude" && p.alive() && n.hasRunningSubagent(p.id)
 		n.mu.Lock()
 		hookActive := n.hookFlights.active(p.id)
-		recovering := n.recoveries[p.id] != nil
+		recovering := n.recoveryReg().Lookup(p.id) != nil
 		p.mu.Lock()
-		alive, current := p.alive(), n.procs[p.id] == p
+		alive, current := p.alive(), n.processes.Session(p.id) == p
 		working := alive && (p.workingLocked() || subagentActive || len(p.controls) > 0 || recovering || hookActive)
 		wait := assistantSettle - p.quiet()
 		stop := !alive || current && !working && wait <= 0
@@ -315,6 +324,7 @@ func (n *Node) stopSettled(ctx context.Context, p *assistantProc) bool {
 			}
 		}
 		p.mu.Unlock()
+		n.retireAuthority(stop && current, p, false) // p released: n->k, not p->k (#33387)
 		n.mu.Unlock()
 		if stop && alive {
 			p.stop()
@@ -359,21 +369,26 @@ func (n *Node) roundSettled(p *assistantProc) {
 		if !p.workingLocked() && !subagentActive {
 			wait -= p.quiet()
 		}
+		turnOver := p.onlyTerminalsLocked() && p.quiet() >= assistantSettle
 		p.mu.Unlock()
+		if turnOver {
+			n.settleConversationEdit(p)
+		}
 		time.AfterFunc(wait, func() { p.ownerOr(n).roundSettled(p) })
 		return
 	}
 	p.settleArmed = false
 	retire := p.retire
 	p.mu.Unlock()
+	n.settleConversationEdit(p)
 	if retire {
-		unlock := n.assistantLife.lock(p.id)
+		unlock := n.assistantExec().Life().Take(p.id)
 		// A send may have replaced p while this waited for the lock: stopSettled says true for p having exited then
 		// too, and the background tasks remembered for the conversation are its new process's (recoverAssistantTasks
 		// tells it of them after a node restart). Every process of the conversation starts under this lock, so p is
 		// still its process when stopSettled looks.
 		n.mu.Lock()
-		current := n.procs[p.id] == p
+		current := n.processes.Session(p.id) == p
 		n.mu.Unlock()
 		if current && n.stopSettled(context.Background(), p) {
 			n.rememberTasks(p.id, nil) // settled: no background task
@@ -437,7 +452,7 @@ func (n *Node) awaitRoundTurn(ctx context.Context, p *assistantProc) {
 	defer tick.Stop()
 	for {
 		n.mu.Lock()
-		current, recovering := n.procs[p.id] == p, n.recoveries[p.id] != nil
+		current, recovering := n.processes.Session(p.id) == p, n.recoveryReg().Lookup(p.id) != nil
 		n.mu.Unlock()
 		if recovering {
 			n.cancelAssistantRecovery(p.id)
@@ -488,7 +503,7 @@ func (n *Node) awaitRoundTurn(ctx context.Context, p *assistantProc) {
 // a plain resume with every tool. True when it did; false leaves the Stop to go on as ever.
 func (n *Node) stopAwaited(id string) bool {
 	n.mu.Lock()
-	p := n.procs[id]
+	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if p == nil {
 		return false
@@ -632,7 +647,7 @@ func (n *Node) noteRoundFork(forkID, baseID string) {
 	}
 	already := n.roundForks[forkID] == baseID
 	n.roundForks[forkID] = baseID
-	p := n.procs[baseID]
+	p := n.processes.Session(baseID)
 	n.mu.Unlock()
 	if n.state != nil {
 		cur, hasCur := n.state.get(forkID)

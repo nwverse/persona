@@ -9,10 +9,13 @@ import {
   privatePlacementsSnapshot, publicPlacementsReadOnly, publicPlacementsSnapshot, subscribePrivateUIPlacements,
   type PrivatePlacements, type PublicPlacements,
 } from "./ui-placements-client";
-import { copyUIPlacementRegion, type UIPlacementEdit } from "./ui-placements-edits";
+import {
+  buildAdoptTimelineBaselineEdit, buildResetTimelineScopeOps, copyUIPlacementRegion, scopePlacementEdit,
+  type UIPlacementEdit,
+} from "./ui-placements-edits";
 import { projectUIPlacements, webUIPlacementScope } from "./ui-placements-projection";
 import {
-  uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope, uIPlacementVariantID,
+  uIPlacementID, uIPlacementManagerID, uIPlacementPresetID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope, uIPlacementVariantID,
   type UIPlacementBucket, type UIPlacementID, type UIPlacementOwnerRef, type UIPlacementPatch,
 } from "./ui-placements-wire";
 
@@ -774,5 +777,533 @@ describe("assistant-private UI placements isolation and atomic writes", () => {
     } finally {
       unsub();
     }
+  });
+});
+
+describe("server-protected grouped adoption undo (#35732)", () => {
+  it("projects revision-matching protected_undo on GET, drops mismatched markers, and degrades cleanly on older Hubs", async () => {
+    // Older Hub response without protected_undo
+    const base = state("rev-old");
+    await load(base);
+    expect(publicPlacementsSnapshot()?.protected_undo).toBeUndefined();
+
+    // Newer Hub response with matching protected_undo
+    const adopted: PublicPlacements = {
+      ...state("rev-adopted"),
+      protected_undo: { revision: uIPlacementRevision("rev-adopted"), scopes: [webRegular] },
+    };
+    invalidate(Socket.last);
+    reads.at(-1)!.finish(Response.json(adopted));
+    await vi.waitFor(() => expect(revision()).toBe("rev-adopted"));
+    expect(publicPlacementsSnapshot()?.protected_undo).toEqual({
+      revision: "rev-adopted",
+      scopes: [webRegular],
+    });
+
+    // Fail-closed: mismatched protected_undo revision is stripped client-side too
+    const staleMarker: PublicPlacements = {
+      ...state("rev-newer"),
+      protected_undo: { revision: uIPlacementRevision("rev-adopted"), scopes: [webRegular] },
+    };
+    invalidate(Socket.last);
+    reads.at(-1)!.finish(Response.json(staleMarker));
+    await vi.waitFor(() => expect(revision()).toBe("rev-newer"));
+    expect(publicPlacementsSnapshot()?.protected_undo).toBeUndefined();
+  });
+
+  it("sends undo_grouped_adoption without a target field and refreshes canonical state after save", async () => {
+    const adopted: PublicPlacements = {
+      ...state("rev-adopted"),
+      protected_undo: { revision: uIPlacementRevision("rev-adopted"), scopes: [webRegular] },
+    };
+    await load(adopted);
+
+    const pending = patchPublicUIPlacements({
+      base: adopted,
+      formFactor: "regular",
+      scope: webRegular,
+      operations: [{ op: "undo_grouped_adoption", revision: adopted.layout.revision }],
+    });
+    expect(writes).toHaveLength(1);
+    const body = sent(0);
+    expect(body).toEqual({
+      owner,
+      revision: "rev-adopted",
+      operations: [{ op: "undo_grouped_adoption", revision: "rev-adopted" }],
+    });
+    expect("target" in body.operations[0]).toBe(false);
+
+    const restored = state("rev-restored");
+    writes[0].finish(Response.json({ layout: restored.layout }));
+    expect(await pending).toEqual({ status: "saved", revision: "rev-restored" });
+
+    // Canonical GET clears protected_undo and publishes restored layout
+    await vi.waitFor(() => expect(reads.length).toBeGreaterThanOrEqual(2));
+    reads.at(-1)!.finish(Response.json(restored));
+    await vi.waitFor(() => expect(revision()).toBe("rev-restored"));
+    expect(publicPlacementsSnapshot()?.protected_undo).toBeUndefined();
+  });
+
+  it("rereads canonical state without replaying when undo_grouped_adoption conflicts with a concurrent edit", async () => {
+    const adopted: PublicPlacements = {
+      ...state("rev-adopted"),
+      protected_undo: { revision: uIPlacementRevision("rev-adopted"), scopes: [webRegular] },
+    };
+    await load(adopted);
+
+    const pending = patchPublicUIPlacements({
+      base: adopted,
+      formFactor: "regular",
+      scope: webRegular,
+      operations: [{ op: "undo_grouped_adoption", revision: adopted.layout.revision }],
+    });
+    expect(writes).toHaveLength(1);
+    writes[0].finish(reject("revision_conflict"));
+
+    await vi.waitFor(() => expect(reads).toHaveLength(2));
+    const concurrent = state("rev-concurrent", [
+      bucket(webRegular, { entries: [{ id: tasks, visibility: "hidden" }] }),
+    ]);
+    reads[1].finish(Response.json(concurrent));
+
+    expect(await pending).toEqual({
+      status: "conflict",
+      reason: "revision_conflict",
+      latest: concurrent,
+    });
+    // Must NEVER replay undo_grouped_adoption over concurrent edit
+    expect(writes).toHaveLength(1);
+    expect(publicPlacementsSnapshot()?.layout.revision).toBe("rev-concurrent");
+    expect(publicPlacementsSnapshot()?.protected_undo).toBeUndefined();
+  });
+
+  it("detects stale local revision before sending undo_grouped_adoption and rereads latest state", async () => {
+    const adopted: PublicPlacements = {
+      ...state("rev-adopted"),
+      protected_undo: { revision: uIPlacementRevision("rev-adopted"), scopes: [webRegular] },
+    };
+    await load(adopted);
+    const newer = state("rev-newer");
+    invalidate(Socket.last);
+    reads.at(-1)!.finish(Response.json(newer));
+    await vi.waitFor(() => expect(revision()).toBe("rev-newer"));
+
+    const pending = patchPublicUIPlacements({
+      base: adopted,
+      formFactor: "regular",
+      scope: webRegular,
+      operations: [{ op: "undo_grouped_adoption", revision: adopted.layout.revision }],
+    });
+    expect(writes).toHaveLength(0);
+    await vi.waitFor(() => expect(reads).toHaveLength(3));
+    reads[2].finish(Response.json(newer));
+    expect(await pending).toEqual({
+      status: "conflict",
+      reason: "revision_conflict",
+      latest: newer,
+    });
+    expect(writes).toHaveLength(0);
+  });
+
+  it("preserves protected_undo.preset_id on GET, forwards preset_id with mixed explicit op scopes, and never replays preset 409s (#36368)", async () => {
+    const presetId = uIPlacementPresetID("compact_focus");
+    const processRegion = uIPlacementRegionID("core/message.process-blocks");
+    const bgId = uIPlacementID("core/message.background-activity");
+    const globalScope = uIPlacementScope("global");
+
+    const base = state("rev-preset-base");
+    await load(base);
+
+    // 1. Sends preset_id and preserves explicit target.scope (global) alongside default client scope (web:regular).
+    const ops: UIPlacementEdit[] = [
+      { op: "set_limit", target: { region_id }, limit: 2 },
+      { op: "set_visibility", target: { region_id, id: tasks }, visibility: "more" },
+      { op: "set_visibility", target: { scope: globalScope, region_id: processRegion, id: bgId }, visibility: "hidden" },
+    ];
+    const applyPending = patchPublicUIPlacements({
+      base,
+      formFactor: "regular",
+      scope: webRegular,
+      presetId,
+      operations: ops,
+    });
+    expect(writes).toHaveLength(1);
+    expect(sent(0)).toEqual({
+      owner,
+      revision: "rev-preset-base",
+      preset_id: "compact_focus",
+      operations: [
+        { op: "set_limit", target: { scope: webRegular, region_id }, limit: 2 },
+        { op: "set_visibility", target: { scope: webRegular, region_id, id: tasks }, visibility: "more" },
+        { op: "set_visibility", target: { scope: globalScope, region_id: processRegion, id: bgId }, visibility: "hidden" },
+      ],
+    });
+
+    const applied: PublicPlacements = {
+      ...state("rev-preset-applied"),
+      protected_undo: {
+        revision: uIPlacementRevision("rev-preset-applied"),
+        scopes: [webRegular, globalScope],
+        preset_id: presetId,
+      },
+    };
+    writes[0].finish(Response.json({ layout: applied.layout, protected_undo: applied.protected_undo }));
+    expect(await applyPending).toEqual({ status: "saved", revision: "rev-preset-applied" });
+
+    // Canonical GET retains protected_undo.preset_id alongside revision and scopes.
+    await vi.waitFor(() => expect(reads.length).toBeGreaterThanOrEqual(2));
+    reads.at(-1)!.finish(Response.json(applied));
+    await vi.waitFor(() => expect(revision()).toBe("rev-preset-applied"));
+    expect(publicPlacementsSnapshot()?.protected_undo).toEqual({
+      revision: "rev-preset-applied",
+      scopes: [webRegular, globalScope],
+      preset_id: "compact_focus",
+    });
+
+    // 2. Rejects combining presetId with undo_grouped_adoption without sending any request.
+    await expect(patchPublicUIPlacements({
+      base: applied,
+      formFactor: "regular",
+      scope: webRegular,
+      presetId,
+      operations: [{ op: "undo_grouped_adoption", revision: applied.layout.revision }],
+    })).rejects.toThrow(/preset_id/);
+    expect(writes).toHaveLength(1);
+
+    // 3. On 409 conflict, a preset batch MUST reread canonical state and fail closed without silently replaying,
+    //    even when the concurrent edit touched an unrelated scope.
+    const conflictPending = patchPublicUIPlacements({
+      base: applied,
+      formFactor: "regular",
+      scope: webRegular,
+      presetId,
+      operations: [{ op: "set_limit", target: { region_id }, limit: 2 }],
+    });
+    expect(writes).toHaveLength(2);
+    writes[1].finish(reject("revision_conflict"));
+    await vi.waitFor(() => expect(reads.length).toBeGreaterThanOrEqual(3));
+    const latestAfterOtherScope = state("rev-other-scope", [bucket(macRegular, { limit: 1 })]);
+    reads.at(-1)!.finish(Response.json(latestAfterOtherScope));
+    expect(await conflictPending).toEqual({
+      status: "conflict",
+      reason: "revision_conflict",
+      latest: latestAfterOtherScope,
+    });
+    expect(writes).toHaveLength(2);
+  });
+
+  it("negotiates composer_slots=1 only when both entry_presentation_v1 and composer_slots_v1 are announced", async () => {
+    const socket = open();
+    socket.push({
+      type: "hello",
+      features: [UI_PLACEMENTS_FEATURE, "ui_placements_entry_presentation_v1", "ui_placements_composer_slots_v1"],
+      ui_placements_owner: owner,
+    });
+    expect(reads).toHaveLength(1);
+    expect(reads[0].url).toBe(`${path}?view=ui_placements_entry_presentation_v1&composer_slots=1`);
+    reads[0].finish(Response.json({
+      layout: { owner, revision: "r-slots", baseline: [], overrides: [] },
+      recommendation: { digest: "d-slots", baseline: [] },
+      effective: [],
+    }));
+    await vi.waitFor(() => expect(revision()).toBe("r-slots"));
+  });
+
+  it("appends timeline=1 to public GET and PATCH without an entry view and retains effective_timeline", async () => {
+    const socket = open();
+    socket.push({
+      type: "hello", features: [UI_PLACEMENTS_FEATURE, "ui_placements_timeline_v1"], ui_placements_owner: owner,
+    });
+    expect(reads).toHaveLength(1);
+    expect(reads[0].url).toBe(`${path}?timeline=1`);
+    const effective_timeline = [{
+      scope: "web:regular",
+      entries: [{ class_id: "patrol_followup", position: "inside" }],
+      initial_disclosure: "collapsed", grouping: "same_class", style: "compact",
+    }];
+    reads[0].finish(Response.json({ ...state("r-timeline"), effective_timeline }));
+    await vi.waitFor(() => expect(revision()).toBe("r-timeline"));
+    const base = publicPlacementsSnapshot()!;
+    expect(base.effective).toBeUndefined();
+    expect(base.effective_timeline).toEqual(effective_timeline);
+
+    const saved = edit(base);
+    expect(writes).toHaveLength(1);
+    expect(writes[0].url).toBe(`${path}?timeline=1`);
+    writes[0].finish(response("r-timeline-saved"));
+    expect(await saved).toEqual({ status: "saved", revision: "r-timeline-saved" });
+  });
+
+  it("keeps timeline=1 behind view/composer and omits it for an old Hub", async () => {
+    const socket = open();
+    socket.push({ type: "hello", features: ["ui_placements_timeline_v1"], ui_placements_owner: owner });
+    expect(reads).toHaveLength(0);
+    socket.push({
+      type: "hello",
+      features: [UI_PLACEMENTS_FEATURE, "ui_placements_entry_presentation_v1", "ui_placements_composer_slots_v1", "ui_placements_timeline_v1"],
+      ui_placements_owner: owner,
+    });
+    expect(reads[0].url).toBe(`${path}?view=ui_placements_entry_presentation_v1&composer_slots=1&timeline=1`);
+    reads[0].finish(Response.json({ ...state("r-combined"), effective: [] }));
+    await vi.waitFor(() => expect(revision()).toBe("r-combined"));
+  });
+
+  describe("timeline write operations and conflict handling (#37328 Slice 3)", () => {
+    const timelineState = (
+      rev = "rev-tl-1",
+      opts?: {
+        adopted?: boolean;
+        digest?: string;
+        overrides?: NonNullable<PublicPlacements["layout"]["timeline"]>["overrides"];
+        effective?: PublicPlacements["effective_timeline"];
+        protectedUndo?: PublicPlacements["protected_undo"];
+      },
+    ): PublicPlacements => {
+      const base = state(rev, [], opts?.digest ?? "tl-digest-1");
+      return {
+        ...base,
+        layout: {
+          ...base.layout,
+          timeline: {
+            adopted: opts?.adopted ?? false,
+            baseline: opts?.adopted
+              ? [{
+                  scope: uIPlacementScope("global"),
+                  entries: [
+                    { class_id: "supervision", position: "inside" },
+                    { class_id: "today_briefing", position: "outside" },
+                  ],
+                  initial_disclosure: "collapsed",
+                  grouping: "adjacent",
+                  style: "compact",
+                }]
+              : [],
+            overrides: opts?.overrides ?? [],
+          },
+        },
+        recommendation: {
+          ...base.recommendation,
+          timeline: {
+            catalog: [
+              { class_id: "supervision", hosts: ["web"], default_position: "inside" },
+              { class_id: "today_briefing", hosts: ["web"], default_position: "outside" },
+            ],
+            baseline: [{
+              scope: uIPlacementScope("global"),
+              entries: [
+                { class_id: "supervision", position: "inside" },
+                { class_id: "today_briefing", position: "outside" },
+              ],
+              initial_disclosure: "collapsed",
+              grouping: "adjacent",
+              style: "compact",
+            }],
+            disclosures: ["collapsed", "expanded"],
+            groupings: ["adjacent", "same_class", "single"],
+            styles: ["compact", "card"],
+          },
+        },
+        effective_timeline: opts?.effective ?? [{
+          scope: webRegular,
+          entries: [
+            { class_id: "supervision", position: "inside" },
+            { class_id: "today_briefing", position: "outside" },
+          ],
+          initial_disclosure: "collapsed",
+          grouping: "adjacent",
+          style: "compact",
+        }],
+        ...(opts?.protectedUndo ? { protected_undo: opts.protectedUndo } : {}),
+      };
+    };
+
+    async function loadTimeline(base = timelineState()) {
+      const socket = open();
+      socket.push({
+        type: "hello",
+        features: [UI_PLACEMENTS_FEATURE, "ui_placements_timeline_v1"],
+        ui_placements_owner: owner,
+      });
+      reads.at(-1)!.finish(Response.json(base));
+      await vi.waitFor(() => expect(revision()).toBe(base.layout.revision));
+      return socket;
+    }
+
+    it("serializes all 4 timeline ops without injecting target and fills scope only on scoped timeline ops", async () => {
+      const base = timelineState("rev-tl-1", { adopted: true });
+      await loadTimeline(base);
+
+      const ops: UIPlacementEdit[] = [
+        { op: "set_timeline_position", class_id: "today_briefing", position: "inside" },
+        { op: "set_timeline_scene", initial_disclosure: "expanded", grouping: "same_class", style: "card" },
+        { op: "clear_timeline_override", leaf: "position", class_id: "supervision" },
+        { op: "clear_timeline_override", scope: uIPlacementScope("global"), leaf: "style" },
+      ];
+      expect(scopePlacementEdit(ops[0]!, webRegular)).toEqual({
+        op: "set_timeline_position", scope: webRegular, class_id: "today_briefing", position: "inside",
+      });
+
+      const saving = patchPublicUIPlacements({ base, formFactor: "regular", operations: ops });
+      expect(writes).toHaveLength(1);
+      expect(writes[0].url).toBe(`${path}?timeline=1`);
+      expect(sent()).toEqual({
+        owner,
+        revision: "rev-tl-1",
+        operations: [
+          { op: "set_timeline_position", scope: "web:regular", class_id: "today_briefing", position: "inside" },
+          { op: "set_timeline_scene", scope: "web:regular", initial_disclosure: "expanded", grouping: "same_class", style: "card" },
+          { op: "clear_timeline_override", scope: "web:regular", leaf: "position", class_id: "supervision" },
+          { op: "clear_timeline_override", scope: "global", leaf: "style" },
+        ],
+      });
+      for (const wireOp of sent().operations) {
+        expect("target" in wireOp).toBe(false);
+      }
+      writes[0].finish(Response.json({ layout: timelineState("rev-tl-2", { adopted: true }).layout }));
+      expect(await saving).toEqual({ status: "saved", revision: "rev-tl-2" });
+    });
+
+    it("passes adopt_timeline_baseline and undo_grouped_adoption verbatim with preconditions and blocks stale local previews", async () => {
+      const base = timelineState("rev-tl-1", { adopted: false, digest: "tl-digest-1" });
+      await loadTimeline(base);
+
+      const adoptOp = buildAdoptTimelineBaselineEdit(base)!;
+      expect(adoptOp).toEqual({
+        op: "adopt_timeline_baseline",
+        revision: "rev-tl-1",
+        recommendation_digest: "tl-digest-1",
+      });
+      expect(scopePlacementEdit(adoptOp, webRegular)).toEqual(adoptOp);
+
+      const adopting = patchPublicUIPlacements({ base, formFactor: "regular", operations: [adoptOp] });
+      expect(sent()).toEqual({ owner, revision: "rev-tl-1", operations: [adoptOp] });
+      expect("scope" in sent().operations[0]!).toBe(false);
+      expect("target" in sent().operations[0]!).toBe(false);
+
+      const adoptedSnap = timelineState("rev-tl-adopted", {
+        adopted: true,
+        protectedUndo: { revision: uIPlacementRevision("rev-tl-adopted"), scopes: [uIPlacementScope("global")] },
+      });
+      writes[0].finish(Response.json({ layout: adoptedSnap.layout, protected_undo: adoptedSnap.protected_undo }));
+      expect(await adopting).toEqual({ status: "saved", revision: "rev-tl-adopted" });
+      reads.at(-1)!.finish(Response.json(adoptedSnap));
+      await vi.waitFor(() => expect(revision()).toBe("rev-tl-adopted"));
+
+      // Stale digest fails before sending a PATCH.
+      const staleDigest = patchPublicUIPlacements({
+        base: adoptedSnap,
+        formFactor: "regular",
+        operations: [{
+          op: "adopt_timeline_baseline",
+          revision: adoptedSnap.layout.revision,
+          recommendation_digest: "old-digest",
+        }],
+      });
+      await vi.waitFor(() => expect(reads.length).toBeGreaterThanOrEqual(3));
+      reads.at(-1)!.finish(Response.json(adoptedSnap));
+      expect(await staleDigest).toEqual({ status: "conflict", reason: "recommendation_conflict", latest: adoptedSnap });
+      expect(writes).toHaveLength(1);
+
+      // Protected undo restores the pre-adoption image using the same owner & revision.
+      const undoing = patchPublicUIPlacements({
+        base: adoptedSnap,
+        formFactor: "regular",
+        operations: [{ op: "undo_grouped_adoption", revision: adoptedSnap.layout.revision }],
+      });
+      expect(writes).toHaveLength(2);
+      expect(sent(1)).toEqual({
+        owner,
+        revision: "rev-tl-adopted",
+        operations: [{ op: "undo_grouped_adoption", revision: "rev-tl-adopted" }],
+      });
+      writes[1].finish(Response.json({ layout: timelineState("rev-tl-undone", { adopted: false }).layout }));
+      expect(await undoing).toEqual({ status: "saved", revision: "rev-tl-undone" });
+    });
+
+    it("replays unrelated timeline 409 conflicts once and fails closed on concurrent timeline edits or baseline adoptions", async () => {
+      const base = timelineState("rev-tl-1", { adopted: true });
+      await loadTimeline(base);
+
+      // Unrelated edit on another scope (macos:regular) -> replays once safely.
+      const saving = patchPublicUIPlacements({
+        base,
+        formFactor: "regular",
+        operations: [{ op: "set_timeline_position", class_id: "today_briefing", position: "inside" }],
+      });
+      writes[0].finish(reject("revision_conflict"));
+      await vi.waitFor(() => expect(reads).toHaveLength(2));
+      reads[1].finish(Response.json(timelineState("rev-tl-other", {
+        adopted: true,
+        overrides: [{ scope: macRegular, entries: [{ class_id: "today_briefing", position: "inside" }] }],
+      })));
+      await vi.waitFor(() => expect(writes).toHaveLength(2));
+      expect(sent(1).revision).toBe("rev-tl-other");
+      writes[1].finish(Response.json({ layout: timelineState("rev-tl-saved", { adopted: true }).layout }));
+      expect(await saving).toEqual({ status: "saved", revision: "rev-tl-saved" });
+      reads.at(-1)!.finish(Response.json(timelineState("rev-tl-saved", { adopted: true })));
+      await vi.waitFor(() => expect(revision()).toBe("rev-tl-saved"));
+
+      // Conflicting edit on the same class/scope -> does NOT replay.
+      const base2 = publicPlacementsSnapshot()!;
+      const conflict = patchPublicUIPlacements({
+        base: base2,
+        formFactor: "regular",
+        operations: [{ op: "set_timeline_position", class_id: "today_briefing", position: "inside" }],
+      });
+      writes[2].finish(reject("revision_conflict"));
+      await vi.waitFor(() => expect(reads).toHaveLength(4));
+      const latestConflict = timelineState("rev-tl-conflict", {
+        adopted: true,
+        overrides: [{ scope: webRegular, entries: [{ class_id: "today_briefing", position: "outside" }] }],
+      });
+      reads[3].finish(Response.json(latestConflict));
+      expect(await conflict).toEqual({ status: "conflict", reason: "revision_conflict", latest: latestConflict });
+      expect(writes).toHaveLength(3);
+
+      // adopt_timeline_baseline never auto-replays after 409 even if unrelated scope changed.
+      const adoptConflict = patchPublicUIPlacements({
+        base: latestConflict,
+        formFactor: "regular",
+        operations: [buildAdoptTimelineBaselineEdit(latestConflict)!],
+      });
+      writes[3].finish(reject("revision_conflict"));
+      await vi.waitFor(() => expect(reads).toHaveLength(5));
+      const latestOther = timelineState("rev-tl-other-2", { adopted: true });
+      reads[4].finish(Response.json(latestOther));
+      expect(await adoptConflict).toEqual({ status: "conflict", reason: "revision_conflict", latest: latestOther });
+      expect(writes).toHaveLength(4);
+    });
+
+    it("builds exact-scope clear_timeline_override batches for overridden classes and scene leaves", () => {
+      const snap = timelineState("rev-tl-reset", {
+        adopted: true,
+        overrides: [
+          {
+            scope: webRegular,
+            entries: [
+              { class_id: "supervision", position: "outside" },
+              { class_id: "today_briefing", position: "inside" },
+            ],
+            initial_disclosure: "expanded",
+            grouping: "single",
+            style: "card",
+          },
+          {
+            scope: uIPlacementScope("global"),
+            style: "card",
+          },
+        ],
+      });
+      expect(buildResetTimelineScopeOps(snap, webRegular)).toEqual([
+        { op: "clear_timeline_override", scope: webRegular, leaf: "position", class_id: "supervision" },
+        { op: "clear_timeline_override", scope: webRegular, leaf: "position", class_id: "today_briefing" },
+        { op: "clear_timeline_override", scope: webRegular, leaf: "initial_disclosure" },
+        { op: "clear_timeline_override", scope: webRegular, leaf: "grouping" },
+        { op: "clear_timeline_override", scope: webRegular, leaf: "style" },
+      ]);
+      expect(buildResetTimelineScopeOps(snap, uIPlacementScope("global"))).toEqual([
+        { op: "clear_timeline_override", scope: uIPlacementScope("global"), leaf: "style" },
+      ]);
+    });
   });
 });

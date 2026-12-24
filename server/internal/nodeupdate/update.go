@@ -4,6 +4,7 @@ package nodeupdate
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -28,7 +29,8 @@ import (
 )
 
 const (
-	MaxSize        = 256 << 20
+	// MaxSize bounds staged node executables; 512 MiB gives headroom above personad-linux-amd64 (~260 MiB).
+	MaxSize        = 512 << 20
 	MaxChunk       = proto.UploadChunkBytes
 	UploadTTL      = 10 * time.Minute
 	ConfirmTimeout = 3 * time.Minute
@@ -91,6 +93,13 @@ type upload struct {
 	AdoptionDeadline time.Time
 }
 
+func (u *upload) wireSize() int64 {
+	if u.Spec.Encoding == proto.NodeUpdateEncodingGzip {
+		return u.Spec.CompressedSize
+	}
+	return u.Spec.Size
+}
+
 // Options says how the resident node is run.
 type Options struct {
 	// Supervised declares that something other than systemd or launchd starts this process again whenever it exits:
@@ -131,6 +140,13 @@ const psNoStart = "ps 读不出进程的启动时间，无法核对回滚进程�
 // whose supervisor predates hub updates there, or a node run by hand. The hub translates it by this original text
 // (devices-deploy.node_windows_unsupervised).
 const windowsUnsupervised = "这台电脑的 Persona Link 后台服务不会替 Persona 接收更新：在这台电脑上重跑一次 persona-link install"
+
+// systemdSystemUnsupervised is the reason a Linux node inside a system-level systemd unit gives when the user manager
+// is unreachable and the account cannot create an independent system transient unit, unless it explicitly declares a
+// restart supervisor with --supervised. A detached child would stay in the unit's cgroup and a KillMode=control-group
+// teardown could kill the rollback watchdog with the node, so the manager fails closed. The hub translates it by this
+// original text (devices-deploy.node_systemd_system_unsupported).
+const systemdSystemUnsupervised = "节点由系统级 systemd 单元管理，但用户级 systemd 总线不可达，且当前账户无权创建独立的系统级回滚单元；请改用 systemd 用户服务运行、授予 systemd-run --system 权限，或在确有外部守护进程重启本节点时以 --supervised 启动"
 
 // Manager must be shared by all of a resident's connection-scoped Nodes.
 type Manager struct {
@@ -255,6 +271,28 @@ func newManager(version, exe string, restart func(string), opts Options) *Manage
 			m.reason = "缺少 systemd-run，无法启动独立回滚守护"
 			return m
 		}
+		// INVOCATION_ID only proves systemd invoked the node; it does not say whether the node is a user or a
+		// system unit. Pick the transient-unit scope whose cgroup is independent of this unit, and fail closed
+		// for an unprivileged system unit that neither owns a reachable user manager nor declared a supervisor.
+		kind, reason := resolveSystemdWatchdog(currentSystemdScope(), currentEuid(), opts.Supervised)
+		if reason != "" {
+			m.reason = reason
+			return m
+		}
+		switch kind {
+		case watchdogSystemdUser:
+			m.startWatch = startSystemdWatchdog
+		case watchdogSystemdSystem:
+			m.startWatch = startSystemSystemdWatchdog
+		case watchdogDetached:
+			// Explicit --supervised fallback: the detached watchdog shares the cgroup, so verify ps can identify
+			// the node now exactly as the declared-supervisor path does.
+			m.startWatch = startDetachedWatchdog
+			if start, err := processStart(os.Getpid()); err != nil || start == "" {
+				m.reason = psNoStart
+				return m
+			}
+		}
 	case !launchd:
 		// The watchdog tells the node it may stop from a process that later took its pid by the start time ps
 		// reports. Ask once here, so a ps that cannot answer shows on the machine instead of failing an update.
@@ -318,10 +356,35 @@ func (m *Manager) Begin(p proto.NodeUpdateBeginParams) (proto.NodeUpdateBeginRes
 		return proto.NodeUpdateBeginResult{}, err
 	}
 	sum, err := hex.DecodeString(p.SHA256)
-	if p.Size <= 0 || p.Size > MaxSize || err != nil || len(sum) != sha256.Size || strings.TrimSpace(p.Version) == "" || len(p.Version) > 256 {
-		return proto.NodeUpdateBeginResult{}, errors.New("invalid node executable size, sha256, or version")
+	if p.Size <= 0 {
+		return proto.NodeUpdateBeginResult{}, errors.New("invalid node executable size: size must be greater than zero")
+	}
+	if p.Size > MaxSize {
+		return proto.NodeUpdateBeginResult{}, fmt.Errorf("invalid node executable size: %d bytes (%.2f MiB) exceeds the maximum %d bytes (%d MiB)", p.Size, float64(p.Size)/(1<<20), MaxSize, MaxSize>>20)
+	}
+	if err != nil || len(sum) != sha256.Size || strings.TrimSpace(p.Version) == "" || len(p.Version) > 256 {
+		return proto.NodeUpdateBeginResult{}, errors.New("invalid node executable sha256 or version")
 	}
 	p.SHA256 = strings.ToLower(p.SHA256)
+	switch p.Encoding {
+	case "":
+		if p.CompressedSize != 0 || p.CompressedSHA256 != "" {
+			return proto.NodeUpdateBeginResult{}, errors.New("compressed metadata requires encoding")
+		}
+	case proto.NodeUpdateEncodingGzip:
+		if p.CompressedSize <= 0 || p.CompressedSize > MaxSize {
+			return proto.NodeUpdateBeginResult{}, errors.New("invalid node compressed upload size")
+		}
+		if p.CompressedSHA256 != "" {
+			csum, err := hex.DecodeString(p.CompressedSHA256)
+			if err != nil || len(csum) != sha256.Size {
+				return proto.NodeUpdateBeginResult{}, errors.New("invalid node compressed upload sha256")
+			}
+			p.CompressedSHA256 = strings.ToLower(p.CompressedSHA256)
+		}
+	default:
+		return proto.NodeUpdateBeginResult{}, fmt.Errorf("unsupported node update encoding %q", p.Encoding)
+	}
 	m.expireLocked()
 	if u := m.upload; u != nil {
 		if u.Spec == p {
@@ -341,7 +404,11 @@ func (m *Manager) Begin(p proto.NodeUpdateBeginParams) (proto.NodeUpdateBeginRes
 	if _, err := rand.Read(random[:]); err != nil {
 		return proto.NodeUpdateBeginResult{}, err
 	}
-	f, err := os.CreateTemp(filepath.Dir(m.exe), ".node-update-stage-*"+exeSuffix) // validate runs it
+	pattern := ".node-update-stage-*" + exeSuffix // validate runs it
+	if p.Encoding == proto.NodeUpdateEncodingGzip {
+		pattern = ".node-update-stage-*.gz"
+	}
+	f, err := os.CreateTemp(filepath.Dir(m.exe), pattern)
 	if err != nil {
 		return proto.NodeUpdateBeginResult{}, err
 	}
@@ -368,7 +435,7 @@ func (m *Manager) Chunk(p proto.NodeUpdateChunkParams) (proto.NodeUpdateChunkRes
 	if u.Accepted {
 		return proto.NodeUpdateChunkResult{}, errors.New("node upload already committed")
 	}
-	if len(p.Data) == 0 || len(p.Data) > MaxChunk || p.Offset < 0 || p.Offset > u.Offset || int64(len(p.Data)) > u.Spec.Size-p.Offset {
+	if len(p.Data) == 0 || len(p.Data) > MaxChunk || p.Offset < 0 || p.Offset > u.Offset || int64(len(p.Data)) > u.wireSize()-p.Offset {
 		return proto.NodeUpdateChunkResult{}, errors.New("invalid node chunk size or offset")
 	}
 	f, err := os.OpenFile(u.Path, os.O_RDWR, 0)
@@ -419,8 +486,27 @@ func (m *Manager) Commit(ctx context.Context, id string, idle func() error) (pro
 		}
 		return result, nil
 	}
-	if u.Offset != u.Spec.Size {
+	if u.Offset != u.wireSize() {
 		return proto.NodeUpdateCommitResult{}, errors.New("node executable upload is incomplete")
+	}
+	unpackedPath := u.Path
+	var stage string
+	if u.Spec.Encoding == proto.NodeUpdateEncodingGzip {
+		var err error
+		unpackedPath, err = decompressGzipStage(u.Path, filepath.Dir(m.exe), u.Spec)
+		if err != nil {
+			m.clearLocked()
+			return proto.NodeUpdateCommitResult{}, err
+		}
+		if m.logf != nil {
+			pct := float64(u.Spec.CompressedSize) * 100 / float64(max(u.Spec.Size, 1))
+			m.logf("node update: decompressed %s (%d -> %d bytes, %.1f%%)", u.Spec.Version, u.Spec.CompressedSize, u.Spec.Size, pct)
+		}
+		defer func() {
+			if !u.Accepted || (stage != "" && stage != unpackedPath) {
+				_ = os.Remove(unpackedPath)
+			}
+		}()
 	}
 	checked, err := executableInfo(m.exe)
 	if err != nil {
@@ -428,17 +514,18 @@ func (m *Manager) Commit(ctx context.Context, id string, idle func() error) (pro
 	}
 	// The hub sends the kind of program the node runs (devices/deploy.go nodeBinary); this keeps a personad that may
 	// run a hub or a manager too from becoming persona-node all the same.
-	if err := update.CheckReplace(m.exe, u.Path); err != nil {
+	if err := update.CheckReplace(m.exe, unpackedPath); err != nil {
 		return proto.NodeUpdateCommitResult{}, err
 	}
-	check, err := validateReplacement(ctx, u.Path, u.Spec, m.requireResidentHandover, m.requireRuntimePackages)
+	check, err := validateReplacement(ctx, unpackedPath, u.Spec, m.requireResidentHandover, m.requireRuntimePackages)
 	if err != nil {
 		return proto.NodeUpdateCommitResult{}, err
 	}
 	// What is installed: with a Signer, a signed copy of the upload. From here on the transaction's confirmation and
 	// rollback compare the installed program with that file's sha256, not the upload's (the hub compares versions).
-	stage, newHash := m.signedStage(ctx, u)
-	defer dropCopy(stage, u.Path)
+	var newHash string
+	stage, newHash = m.signedStage(ctx, u, unpackedPath)
+	defer dropCopy(stage, unpackedPath)
 	if err := ctx.Err(); err != nil {
 		return proto.NodeUpdateCommitResult{}, err
 	}
@@ -452,7 +539,7 @@ func (m *Manager) Commit(ctx context.Context, id string, idle func() error) (pro
 		}
 		// Validate the program kind again if another installer changed the file during staging.
 		if !sameFileState(checked, current) {
-			if err := update.CheckReplace(m.exe, u.Path); err != nil {
+			if err := update.CheckReplace(m.exe, unpackedPath); err != nil {
 				return err
 			}
 		}
@@ -465,7 +552,7 @@ func (m *Manager) Commit(ctx context.Context, id string, idle func() error) (pro
 		}
 		drifted := m.identity != nil && !os.SameFile(m.identity, current)
 		if drifted && (oldHash == newHash || oldHash == u.Spec.SHA256) {
-			return m.adoptInstalled(ctx, u, newHash, oldHash, current, check.AdoptionMarker, idle)
+			return m.adoptInstalled(ctx, u, unpackedPath, newHash, oldHash, current, check.AdoptionMarker, idle)
 		}
 		backup := backupPath(m.exe, id)
 		if err := copyFile(m.exe, backup); err != nil {
@@ -515,8 +602,11 @@ func (m *Manager) Commit(ctx context.Context, id string, idle func() error) (pro
 			_ = cleanupPendingOnly(p)
 			return err
 		}
-		if stage != u.Path {
+		if stage != unpackedPath {
 			// Its signed copy is installed; the upload stayed as it came only for a retried commit.
+			_ = os.Remove(unpackedPath)
+		}
+		if u.Path != unpackedPath {
 			_ = os.Remove(u.Path)
 		}
 		// Once renamed, keep the marker and backup even if directory fsync fails:
@@ -553,7 +643,7 @@ func rollbackVersion(ctx context.Context, backup, oldHash, targetVersion string)
 
 // adoptInstalled records confirmation for a target already installed by another updater.
 // Matching the checked stage also verifies the bytes that passed its platform and self-checks.
-func (m *Manager) adoptInstalled(ctx context.Context, u *upload, newHash, sum string, current os.FileInfo, adoptionMarker bool, idle func() error) error {
+func (m *Manager) adoptInstalled(ctx context.Context, u *upload, unpackedPath, newHash, sum string, current os.FileInfo, adoptionMarker bool, idle func() error) error {
 	// An exact upload can already meet the configured signature. Legacy targets
 	// also need that signature when configured so their startup leaves the file untouched.
 	if sum != newHash || (m.signer != nil && !adoptionMarker) {
@@ -570,7 +660,7 @@ func (m *Manager) adoptInstalled(ctx context.Context, u *upload, newHash, sum st
 	}
 	deadline := time.Now().Add(m.timeout)
 	if adoptionMarker {
-		p := pending{ID: u.ID, Exe: m.exe, Stage: u.Path, Version: u.Spec.Version,
+		p := pending{ID: u.ID, Exe: m.exe, Stage: unpackedPath, Version: u.Spec.Version,
 			NewHash: sum, Adopted: true, Deadline: deadline}
 		if err := savePending(p); err != nil {
 			return err
@@ -582,9 +672,76 @@ func (m *Manager) adoptInstalled(ctx context.Context, u *upload, newHash, sum st
 			return err
 		}
 	}
-	_ = os.Remove(u.Path)
+	_ = os.Remove(unpackedPath)
+	if u.Path != unpackedPath {
+		_ = os.Remove(u.Path)
+	}
 	u.AdoptionDeadline = deadline
 	return nil
+}
+
+func decompressGzipStage(gzPath, dir string, spec proto.NodeUpdateBeginParams) (string, error) {
+	st, err := os.Stat(gzPath)
+	if err != nil {
+		return "", err
+	}
+	if st.Size() != spec.CompressedSize {
+		return "", errors.New("node compressed upload size mismatch")
+	}
+	if spec.CompressedSHA256 != "" {
+		sum, err := fileHash(gzPath)
+		if err != nil {
+			return "", err
+		}
+		if sum != spec.CompressedSHA256 {
+			return "", errors.New("node compressed upload sha256 mismatch")
+		}
+	}
+	in, err := os.Open(gzPath)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+	zr, err := gzip.NewReader(in)
+	if err != nil {
+		return "", fmt.Errorf("node compressed upload gzip header: %w", err)
+	}
+	defer zr.Close()
+	out, err := os.CreateTemp(dir, ".node-update-stage-*"+exeSuffix)
+	if err != nil {
+		return "", err
+	}
+	unpackedPath := out.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(unpackedPath)
+		}
+	}()
+	limit := min(spec.Size, MaxSize)
+	sum := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(out, sum), io.LimitReader(zr, limit+1))
+	closeOutErr := out.Close()
+	if copyErr != nil {
+		return "", fmt.Errorf("node compressed upload decompress: %w", copyErr)
+	}
+	if closeOutErr != nil {
+		return "", closeOutErr
+	}
+	if n > limit {
+		return "", errors.New("node compressed upload decompress: unpacked size exceeds limit")
+	}
+	if err := zr.Close(); err != nil {
+		return "", fmt.Errorf("node compressed upload gzip trailer: %w", err)
+	}
+	if n != spec.Size {
+		return "", errors.New("node executable size mismatch")
+	}
+	if hex.EncodeToString(sum.Sum(nil)) != spec.SHA256 {
+		return "", errors.New("node executable sha256 mismatch")
+	}
+	ok = true
+	return unpackedPath, nil
 }
 
 func checkCommitIdle(ctx context.Context, idle func() error) error {
@@ -1190,10 +1347,9 @@ func renameStill(src, dst, want string) error {
 	return replaceFile(src, dst)
 }
 
-// ReplaceProgram puts src at dst, a program file that may be running, for an install outside this package's update
-// protocol: a tailcat upload (internal/tunnel). Linux and macOS replace a running program's file in one rename.
-// Windows refuses that (#32712), so there dst moves aside to a retired name first, as an update does; the retired
-// files earlier replacements left in dst's folder are deleted first, and the node's next start deletes this one.
+// ReplaceProgram installs src at dst for persona-link install and tailcat uploads. On Windows an existing program
+// may still be running (#32712), so it moves aside first. Later installs and node starts sweep retired files
+// once the processes using them exit. Linux and macOS install the program in one rename.
 func ReplaceProgram(src, dst string) error {
 	removeRetired(filepath.Dir(dst))
 	return replaceFile(src, dst)

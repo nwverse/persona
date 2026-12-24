@@ -315,16 +315,6 @@ func enableChannelPushFeishu(f *fakeHub) {
 	})
 }
 
-func assertChannelUpdateStatus(t *testing.T, rec *httptest.ResponseRecorder, status int, code string) {
-	t.Helper()
-	var out struct {
-		Code string `json:"code"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); rec.Code != status || err != nil || out.Code != code {
-		t.Fatalf("PUT = %d %s (decode: %v), want %d %s", rec.Code, rec.Body, err, status, code)
-	}
-}
-
 func channelUpdateDetail(t *testing.T, rec *httptest.ResponseRecorder) channel.Detail {
 	t.Helper()
 	var out channel.Detail
@@ -505,7 +495,7 @@ func newThreadAdmissionHub(threads bool) (*fakeHub, *threadAdmissionHub) {
 
 func waitAdmissionDrained(t *testing.T, s *Service) {
 	t.Helper()
-	waitUntil(t, func() bool { s.chans.mu.Lock(); defer s.chans.mu.Unlock(); return len(s.chans.bindings.pending) == 0 })
+	waitUntil(t, func() bool { s.chans.mu.Lock(); defer s.chans.mu.Unlock(); return s.chans.bindings.PendingCount() == 0 })
 }
 
 const (
@@ -602,7 +592,7 @@ func (s *Service) storedThreadBindingForTest(id, key string) threadBindingRef {
 	defer s.chans.mu.Unlock()
 	s.loadChannelsLocked(context.Background())
 	p := s.chans.prefsForUpdate(id)
-	ref := threadBindingRef{channel: id, channelGeneration: s.chans.bindings.generation(id), idleTTL: channelroute.ThreadIdleTTL(p.ThreadIdleHours)}
+	ref := threadBindingRef{channel: id, channelGeneration: s.chans.bindings.Generation(id), idleTTL: channelroute.ThreadIdleTTL(p.ThreadIdleHours)}
 	if p.ThreadTopics != nil {
 		ref.topic = p.ThreadTopics.Aliases[key]
 		ref.generation = p.ThreadTopics.Entities[ref.topic].Generation
@@ -615,7 +605,7 @@ func (s *Service) seedThreadBinding(id, key, machine, session string) bool {
 	s.loadChannelsLocked(context.Background())
 	p := s.chans.prefsForUpdate(id)
 	keys := channelroute.For(channel.View{Capabilities: channel.Capabilities{Threads: true}}, "").Keys(channel.Message{Thread: key})
-	ref, err := s.resolveThreadTopicLocked(threadBindingRef{channel: id, channelGeneration: s.chans.bindings.generation(id), idleTTL: channelThreadsKeepFor}, p, keys, s.saveChannelsLocked)
+	ref, err := s.resolveThreadTopicLocked(threadBindingRef{channel: id, channelGeneration: s.chans.bindings.Generation(id), idleTTL: channelThreadsKeepFor}, p, keys, s.saveChannelsLocked)
 	s.chans.mu.Unlock()
 	return err == nil && s.refreshThreadBinding(ref, machine, session)
 }
@@ -719,11 +709,7 @@ func (st *trustMemStore) ForgetExtensionTrust(_ context.Context, ext string) err
 
 func externalSourceHTTPFixture(t *testing.T) (*Service, *repositorystore.Store) {
 	t.Helper()
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
+	database := managerDB(t)
 	store := repositorystore.New(database)
 	now := time.Now()
 	if err := store.CreateTodo(t.Context(), db.TodoRow{ID: "todo_source", Title: "Work", CreatedAt: now, UpdatedAt: now}); err != nil {

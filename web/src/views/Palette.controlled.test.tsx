@@ -10,7 +10,7 @@ import type { Route } from "../lib/router";
 import type { PanesResponse } from "../lib/terminals";
 import type { AssistantInfo, Machine, Session } from "../lib/types";
 import type { AssistantSearchAnswer } from "../lib/assistant-search";
-import type { PaletteNavPage, PaletteProps, PaletteRuntimeSearch, PaletteSavedSearches } from "./Palette";
+import type { PaletteNavPage, PaletteProps, PaletteRuntimeSearch, PaletteSavedSearches } from "./shell/overlays/Palette";
 import type { FileRow } from "./palette/FilesSection";
 
 const mocks = vi.hoisted(() => ({
@@ -90,6 +90,7 @@ vi.mock("../lib/api", () => ({
 }));
 
 vi.mock("../lib/manager-choice", () => ({
+  onManagerChoice: vi.fn(),
   useShownManager: () => mocks.useShownManager(),
   shownManager: () => mocks.shownManager(),
 }));
@@ -100,8 +101,17 @@ vi.mock("../lib/conversation-deleted", () => ({
   conversationDeletionRevision: (...args: unknown[]) => mocks.conversationDeletionRevision(...args),
 }));
 
+// A chat row may draw a left draft (#38216); none here, and the drafts store and its composer state stay out of this test.
+vi.mock("../lib/drafts", () => ({
+  useLeftDraft: () => ({ text: "", quoted: false }),
+}));
+
 vi.mock("../lib/agents-display", () => ({
   useHerdrTabName: () => mocks.useHerdrTabName(),
+}));
+
+vi.mock("../lib/agents-grouping", () => ({
+  useShownGrouping: () => ({ grouping: "machine", ordinary: "machine" }),
 }));
 
 vi.mock("../lib/palette", async (importOriginal) => ({
@@ -119,7 +129,7 @@ vi.mock("../lib/inbox", async (importOriginal) => ({
   itemRoute: (...args: unknown[]) => mocks.itemRoute(...(args as [{ id: string }])),
 }));
 
-vi.mock("./Sidebar", () => ({
+vi.mock("./shell/navigation/Sidebar", () => ({
   useNavPages: () => mocks.useNavPages(),
 }));
 
@@ -193,7 +203,7 @@ vi.hoisted(() => {
   (g.Element as { prototype: { scrollIntoView?: () => void } }).prototype.scrollIntoView = () => {};
 });
 
-const { Palette } = await import("./Palette");
+const { Palette } = await import("./shell/overlays/Palette");
 const { t } = await import("../i18n");
 const agentSearchReal = await import("../lib/agent-search");
 await import("./palette/AgentConditionsMenu");

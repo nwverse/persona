@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -129,17 +130,15 @@ func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.Ra
 		project = slug
 	}
 
-	var list []Todo
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		list = append(list, formatOwnedTodo(copyTodoLocked(t)))
+	list, err := projectBookRows(ctx, &s.todos, nil, func(t *Todo) bool {
+		return !(status == "open" && t.DoneAt != nil && t.StartError == "" || status == "done" && t.DoneAt == nil) &&
+			(project == "" || t.Project == project) && (waitingKind == "" || t.WaitingKind == waitingKind) &&
+			(kind == "" || (kind == db.KindConcern) == t.isConcern()) && (t.ItemType != db.ItemTypePersonal || !isOutwardReader(ctx)) // the owner's own: not a visitor's
+	}, formatOwnedTodo)
+	if err != nil {
+		return "", err
 	}
-	s.todos.mu.RUnlock()
 	list = slices.DeleteFunc(list, func(t Todo) bool {
-		done := t.DoneAt != nil
-		if status == "open" && done && t.StartError == "" || status == "done" && !done {
-			return true
-		}
 		by, hasDue := t.dueBy(loc)
 		if (!before.IsZero() || !after.IsZero()) && !hasDue || !before.IsZero() && by.After(before) || !after.IsZero() && by.Before(after) {
 			return true
@@ -150,16 +149,7 @@ func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.Ra
 		if a.WithAgents != nil && *a.WithAgents != todoHasAgents(t) {
 			return true
 		}
-		if project != "" && t.Project != project {
-			return true
-		}
-		if kind == db.KindConcern && !t.isConcern() || kind == "todo" && t.isConcern() {
-			return true
-		}
 		if convID != "" && !s.todoMatchesConversation(ctx, t, convID) {
-			return true
-		}
-		if waitingKind != "" && t.WaitingKind != waitingKind {
 			return true
 		}
 		return q != "" && !strings.Contains(strings.ToLower(t.Title+"\n"+t.Notes), q)
@@ -185,11 +175,10 @@ func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.Ra
 }
 
 func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
-	t, err := s.toolTodoArg(args)
+	t, err := s.toolTodoArg(ctx, args)
 	if err != nil {
 		return "", err
 	}
-	t = formatTodo(t)
 	now, loc := time.Now(), s.location(ctx)
 	var b strings.Builder
 	b.WriteString(todoLine(t, now, loc) + "\n")
@@ -206,7 +195,7 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 					fmt.Fprintf(&b, "placement: pending on %s (no session started yet)\n", target)
 				}
 			case placementStatusFailed:
-				if t.StartError == "" {
+				if t.StartError == "" && !isOutwardReader(ctx) { // an outward reader's, as task_get: no start errors
 					if target := task.Placement.attemptedMachine(); target != "" {
 						fmt.Fprintf(&b, "placement: failed on %s (%s)\n", target, firstNonEmpty(task.Placement.Error, task.Placement.Reason, "start failed"))
 					} else {
@@ -234,7 +223,7 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 		}
 		b.WriteString("\n")
 	}
-	if t.StartError != "" {
+	if t.StartError != "" && !isOutwardReader(ctx) {
 		fmt.Fprintf(&b, "failed to start: %s\n", clip(oneLine(t.StartError), 200))
 	}
 	if t.ExternalRun != nil {
@@ -317,7 +306,7 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 		b.WriteString("For explicit owner cancellation, its supervisor may use task_review verdict=cancelled with owner_cancel_decision_id from this follow-up and a note; it must also supervise the sources. This records owner abandonment on each source finding without completion. Otherwise the parent to-do's supervisor must dispose of each received finding with task_review verdict=findings and findings_review (for example, owner_drop_decision_id).\n")
 	}
 	if t.Supervision != nil {
-		if report := t.Supervision.Investigation; report != nil {
+		if report := t.Supervision.Investigation; !report.unreportedEmpty() {
 			body, err := json.Marshal(report)
 			if err != nil {
 				return "", err
@@ -378,7 +367,7 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 			}
 		}
 	}
-	if st := s.todoDB(); st != nil {
+	if st := s.todoDB(); st != nil && !isOutwardReader(ctx) { // an outward reader's: none of the owner's decisions
 		if ds, err := st.ListTodoDecisions(ctx, t.ID, false); err == nil && len(ds) > 0 {
 			b.WriteString("decisions in force:\n")
 			for _, d := range ds {
@@ -402,7 +391,7 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 			}
 		}
 	}
-	if _, ok := s.store().(todoRepositoryStore); ok {
+	if _, ok := s.store().(todoRepositoryStore); ok && !isOutwardReader(ctx) { // nor the repositories and their links
 		set, err := s.readTodoRepositoriesForTool(ctx, machine, self, t.ID)
 		if err != nil {
 			return "", err
@@ -473,7 +462,7 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 	if err := s.resolveCreateBindings(ctx, bindings); err != nil { // before the store, outside todos.writing
 		return "", s.taskRepositoryToolError(ctx, err)
 	}
-	kind, err := todoKind(a.Kind)
+	kind, err := tododir.Kind(a.Kind)
 	if err != nil {
 		return "", err
 	}
@@ -527,7 +516,7 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		}
 		plan.ItemType = &it
 	}
-	a.Project = s.archived.projects.Inherited(ctx, convProjectHost{s}, self, a.Project) // #31854
+	a.Project = s.inheritedProject(ctx, self, a.Project) // #31854
 	if err := s.setTodoProject(ctx, &a.Project, &plan); err != nil {
 		return "", err
 	}
@@ -637,7 +626,10 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %w", err)
 	}
-	t, ok := s.todoNow(strings.TrimSpace(a.ID))
+	t, ok, readErr := s.todo(ctx, strings.TrimSpace(a.ID))
+	if readErr != nil {
+		return "", readErr
+	}
 	if !ok {
 		return "", fmt.Errorf("no to-do %q: todo_list has their ids", a.ID)
 	}
@@ -653,7 +645,11 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 			return "", err
 		}
 	}
-	var e db.TodoEdit
+	expected, err := ownercard.ClaimTaskEdit(ctx, machine, self, ownercard.LegacyTodoUpdateTool, args)
+	if err != nil {
+		return "", err
+	}
+	e := db.TodoEdit{ExpectedUpdatedAt: expected}
 	changed := false
 	for _, f := range []struct {
 		name string
@@ -677,8 +673,9 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 		{"direction_id", a.DirectionID, func(v string) error {
 			dir := strings.TrimSpace(v)
 			e.DirectionID = &dir
-			if seat, _ := s.activeSupervisor(ctx, dir); a.TransferSupervision && (seat.IsSpace() || s.isMain(ctx, dir)) {
-				return nil
+			seat, _ := s.activeSupervisor(ctx, dir)
+			if a.TransferSupervision && (seat.IsSpace() || s.isMain(ctx, dir) || s.restoreOriginAllowed(ctx, self, t, dir)) {
+				return nil // #33509 live origin-side return
 			}
 			return s.checkTodoDirectionLabel(ctx, dir)
 		}},
@@ -791,11 +788,16 @@ func (s *Service) checkTodoDirectionLabel(ctx context.Context, dir string) error
 
 func (s *Service) planTodoSupervisionMove(ctx context.Context, self string, t Todo, label *string) (tododir.MovePlan, error) {
 	cfg := s.settings(ctx)
+	check := func(target string) error {
+		if err := s.transferTarget(ctx, cfg, target); err == nil || s.restoreOriginAllowed(ctx, self, t, target) {
+			return nil
+		}
+		return s.transferTarget(ctx, cfg, target)
+	}
 	return tododir.PlanSupervisionMove(self, cfg.Main, todoDirRef(t).WithinScope(s.governsSpaceTask(ctx, self, t)), label,
 		func(id string) bool { return s.isMain(ctx, id) },
 		func(id string) bool { return s.supervisionRoleOf(ctx, id).IsLeader() },
-		func(id string) string { return s.conversationPhrase(ctx, id) },
-		func(target string) error { return s.transferTarget(ctx, cfg, target) })
+		func(id string) string { return s.conversationPhrase(ctx, id) }, check)
 }
 
 func (s *Service) moveTodoSupervision(ctx context.Context, t Todo, move tododir.MovePlan) (out Todo, notMoved string) {
@@ -846,7 +848,7 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 			return s.reopenAndResumeTodo(ctx, machine, self, req)
 		}
 	}
-	t, err := s.toolTodoArg(args)
+	t, err := s.toolTodoArg(ctx, args)
 	if err != nil {
 		return "", err
 	}
@@ -1007,14 +1009,17 @@ func todoNotAllowed(outcome string, err error) (string, error) {
 // ---- helpers ----
 
 // toolTodoArg is the todo the arguments' id names.
-func (s *Service) toolTodoArg(args json.RawMessage) (Todo, error) {
+func (s *Service) toolTodoArg(ctx context.Context, args json.RawMessage) (Todo, error) {
 	var a struct {
 		ID string `json:"id"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return Todo{}, fmt.Errorf("arguments: %w", err)
 	}
-	t, ok := s.todoNow(strings.TrimSpace(a.ID))
+	t, ok, err := s.todo(ctx, strings.TrimSpace(a.ID))
+	if err != nil {
+		return Todo{}, err
+	}
 	if !ok {
 		return Todo{}, fmt.Errorf("no to-do %q: todo_list has their ids", a.ID)
 	}
@@ -1055,11 +1060,11 @@ func todoCompleteCrossSession(t Todo, self string) bool {
 }
 
 // todoManageGuard is autonomy.TodoGuard over the to-dos now: a to-do todoPolicyBlocked keeps behind the owner is private,
-// one with a live Agent or an active external run is active, and one that is gone is both.
+// one with a live Agent is active, one with an active external run sets externalRun, and one that is gone sets all three.
 func (s *Service) todoManageGuard(ctx context.Context, hintMachine string) autonomy.TodoGuard {
-	return func(id string) (bool, bool) {
+	return func(id string) (bool, bool, bool) {
 		t, ok := s.todoNow(id)
-		return !ok || s.todoPolicyBlocked(ctx, hintMachine, t), !ok || externalRunActive(t.ExternalRun) || s.todoHasActiveAgents(ctx, t)
+		return !ok || s.todoPolicyBlocked(ctx, hintMachine, t), !ok || s.todoHasActiveAgents(ctx, t), !ok || externalRunActive(t.ExternalRun)
 	}
 }
 
@@ -1157,6 +1162,9 @@ func (s *Service) todoMatchesConversation(ctx context.Context, t Todo, convID st
 		return false
 	}
 	for _, a := range t.Agents {
+		if ctx.Err() != nil {
+			return false
+		}
 		if a.MachineID != "" && a.SessionID != "" && s.custodyIsDescendant(ctx, "", convID, a.MachineID, a.SessionID) {
 			return true
 		}

@@ -210,12 +210,11 @@ func TestAgyIdlePolicyPersistsAcrossNodeRestart(t *testing.T) {
 	}
 
 	// Node 2 restarts against the same dir BEFORE receiving node.configure: must stay Enabled=false.
-	n2, host2, _ := runtimeCompactFixture(t)
+	n2, _ := runtimeNode(t)
 	n2.dir = dir
-	n2.agyIdleMu.Lock()
-	n2.agyIdlePolicy = nil
-	n2.agyIdlePolicyLoaded = false
-	n2.agyIdleMu.Unlock()
+	hello := assistantRuntimeHello()
+	hello["runtime"], hello["name"], hello["launcher"] = "agy", "Antigravity", "agy"
+	host2 := dialRuntime(t, n2, hello)
 
 	got := n2.agyIdleCompactionPolicy()
 	if got.Enabled || got.IdleMinutes != 15 || got.ContextTokens != 250_000 {
@@ -564,4 +563,15 @@ func TestReadAgyDesktopHubPIDsIDEAndEnvDir(t *testing.T) {
 			t.Fatalf("agyDesktopHostPIDs(empty home, env set) = %v, want [4300]", got)
 		}
 	})
+}
+
+func (n *Node) persistedAgyIdleCompacted(id string) (time.Time, bool) {
+	if n.state == nil || id == "" {
+		return time.Time{}, false
+	}
+	st, ok := n.state.get(id)
+	if !ok || st.AgyIdleCompacted == nil {
+		return time.Time{}, false
+	}
+	return st.AgyIdleCompacted.RowUpdatedAt, true
 }

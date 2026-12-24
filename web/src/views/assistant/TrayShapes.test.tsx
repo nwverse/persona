@@ -15,7 +15,7 @@ import { applyLeadersEvent, resetDirectionNames } from "../../lib/direction-name
 import { writeVerifyDrawer } from "../../lib/labs";
 import { refreshTodos, reset } from "../../lib/store";
 import type { Todo } from "../../lib/todos";
-import { AssistantTrayContents } from "./AssistantTrayContents";
+import { AssistantTrayContents } from "../shell/overlays/AssistantTrayContents";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 beforeAll(() => loadPages(), 60_000);
@@ -87,6 +87,20 @@ describe("tray row and fold shapes (#24596)", () => {
       );
     });
   }
+
+  it("shows a loading step in its parent's row until the owner decision arrives", async () => {
+    const parent = needsTask(makeTodo({ id: "trip", title: "Plan trip" }), "working");
+    const step = makeTodo({
+      id: "date", title: "Choose a date", part_of: "trip",
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+    });
+    parent.steps = [needsTask(step, "needs_you")];
+    await serveTodos([parent.todo, step]);
+    await renderTray("needs", entriesWith({ needsYou: [parent] }), [parent]);
+    const row = host.querySelector('[data-needs-row="task:trip"]');
+    expect(row?.textContent).toContain(step.title);
+    expect(row?.textContent).toContain(t("common.loading"));
+  });
 
   it("folds a task that only waits and one that did not start, and keeps their actions in the opened row (S07)", async () => {
     const waitingTodo = makeTodo({ id: "waits", title: "Waiting on a person", wait: { kind: "person_reply", waiting_on: "a teammate" } });

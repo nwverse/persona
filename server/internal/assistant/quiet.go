@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -51,7 +52,7 @@ type quietBook struct {
 }
 
 // noticeStates are the words for a state in the notice's "meanwhile it also…".
-var noticeStates = map[string]string{"done": "做完过一次", "needs": "等过用户", "interrupted": "被打断过", "failed": "没开起来过"}
+var noticeStates = map[string]string{"done": "做完过一次", "needs": "等过用户", "interrupted": "被打断过", "user_stopped": "stopped in the agent", "failed": "没开起来过"}
 
 // quietNotify tells the main conversation about quiet task t (a no-op for any other): state, and what it asks (needs)
 // or what its agent last said (text); files: what a done turn handed over, on the conversation's computer (task_files.go).
@@ -400,6 +401,7 @@ func (s *Service) prepareAgentTaskForStart(ctx context.Context, conversation str
 		return s.prepareAgentTask(ctx, conversation, m, cwd, prompt, tab, origin, distinct, binding)
 	}
 	if current, ok := s.todoNow(existing.ID); ok {
+		current.SomedayUntil = existing.SomedayUntil // as it was when the start was asked for (linkPreparedAgentTask)
 		existing = current
 	}
 	return existing, "it is linked to the existing task " + existing.ID, true
@@ -411,7 +413,9 @@ func (s *Service) linkPreparedAgentTask(ctx context.Context, todo Todo, m Device
 		return fmt.Errorf("empty session id")
 	}
 	s.recordAgentIntroduced(m.ID, sid)
-	if err := s.linkTodoAgent(ctx, todo.ID, m.ID, sid, todo.Title, cwd, agent, runs...); err != nil {
+	if err := s.linkTodoAgentMembership(ctx, todo.ID, m.ID, sid, todo.Title, cwd, agent, "", "manual", "", todoAgentLinkMode{handedOver: func(t Todo) bool {
+		return todo.SomedayUntil != nil && todo.SomedayUntil.Equal(*t.SomedayUntil) // one put on since the start was asked for stays
+	}}, runs...); err != nil {
 		s.logf("agent_start %s: link %s: %v", short(sid), todo.ID, err)
 		return err
 	}
@@ -475,7 +479,7 @@ func noticeAsk(ix proto.Interaction) string {
 		if title := clip(oneLine(ix.SessionTitle), 70); title != "" {
 			b.WriteString(title + " · ")
 		}
-		b.WriteString(terminalQuestionText(ix))
+		b.WriteString(ownercard.TerminalQuestionText(ix))
 	case ix.Kind == proto.IxPlan:
 		b.WriteString("批准它的计划：\n" + clipMarkdown(ix.Plan, 1200))
 	default:

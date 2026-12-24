@@ -5,16 +5,23 @@ import { t } from "../i18n";
 import type { IconName } from "../ui/icons";
 import type { MenuItem } from "../ui/menu-model";
 import {
-  BYPASS_MODE, bypassWarning, canSwitchToBypass, hasModes, listedModeNow, listedModeOption, listedModesOf, modeTitle, permissionMode, switchableModes,
+  BYPASS_MODE, bypassWarning, canSwitchToBypass, hasModes, listedModeNow, sessionModeOption, listedModesOf, nativeCodexModes, modeTitle, permissionMode, switchableModes,
 } from "./session-actions";
+import { lookupActiveDescriptor } from "./driver-store";
 import type { Session } from "./types";
 import { paneClaude } from "./composer-commands";
 import { stoppedClaudeModes } from "./model-switch";
 
+/** Companion-backed drivers (e.g. Antigravity) switch modes directly without restart or extra confirmation. */
+function isCompanionDriver(s: Session): boolean {
+  const live = lookupActiveDescriptor(s);
+  return live ? Boolean(live.dispatch?.companion) : s.agent === "agy";
+}
+
 /** Full access for a terminal Claude Code that cannot reach it with shift+tab (started without a bypass flag): the node
  *  restarts the session in it once its turn is over, resuming the same conversation (node/mode_restart.go, #6476). */
 export function bypassRestarts(s: Session, assistant?: boolean): boolean {
-  return !(assistant || s.assistant) && !stoppedClaudeModes(s) && s.agent !== "agy" && hasModes(s) && paneClaude(s) && !canSwitchToBypass(s);
+  return !(assistant || s.assistant) && !stoppedClaudeModes(s) && !isCompanionDriver(s) && hasModes(s) && paneClaude(s) && !canSwitchToBypass(s);
 }
 
 /** What the Full access row says under its name where picking it does not take effect at once, "" where it does: the
@@ -27,15 +34,16 @@ export function bypassNote(s: Session, assistant?: boolean): string {
   return "";
 }
 
-/** An assistant conversation (and Antigravity, as before) switches without asking. */
-const asksFirst = (s: Session, assistant?: boolean) => !(assistant || s.assistant || s.agent === "agy");
+/** Leaving Full access does not require a warning on reversible routes. */
+const asksFirst = (s: Session, assistant?: boolean) => !(assistant || s.assistant || isCompanionDriver(s));
 
 /** What a pick asks first (#3719): going into Allow Everything, and leaving it when the agent cannot come back to it from
  *  here (`bypass_available` false: only a new start picks it). The modes a session lists (#8261) are a switch both ways:
  *  only going into Full access asks. Stopped Claude sessions switch freely for next start (still confirming Full access). */
 export function modeConfirmation(s: Session, to: string, assistant?: boolean): "allow" | "leave" | null {
-  if (!asksFirst(s, assistant) || to === s.permission_mode) return null;
+  if (to === s.permission_mode && !s.pending_permission_mode) return null;
   if (to === BYPASS_MODE) return "allow";
+  if (!asksFirst(s, assistant)) return null;
   if (stoppedClaudeModes(s)) return null;
   if (s.permission_mode === BYPASS_MODE && !s.bypass_available && !listedModesOf(s)) return "leave";
   return null;
@@ -44,10 +52,10 @@ export function modeConfirmation(s: Session, to: string, assistant?: boolean): "
 /** The rows of a session that lists its modes (#8261, `listedModesOf`): its own approval and Full access, the one it runs
  *  in checked; going into Full access asks first, as Claude Code's does. */
 function listedMenuItems(s: Session, listed: string[], pick: (mode: string) => void, locked?: boolean): MenuItem[] {
-  const now = listedModeNow(s, listed);
+  const now = nativeCodexModes(s) ? s.permission_mode : listedModeNow(s, listed);
   return listed.map((id) => {
-    const m = listedModeOption(id);
-    const ask = !locked && id === BYPASS_MODE && now !== BYPASS_MODE;
+    const m = sessionModeOption(id, s);
+    const ask = !locked && id === BYPASS_MODE && (now !== BYPASS_MODE || Boolean(s.pending_permission_mode));
     return {
       key: id,
       label: m.title,
@@ -66,15 +74,21 @@ function listedMenuItems(s: Session, listed: string[], pick: (mode: string) => v
  *  picks that ask first asking (the row turns into its question, a second choice runs it), and Allow Everything shown
  *  disabled with its reason where the agent cannot take it while it runs. `locked`: nothing can be picked (not running).
  *  A session that lists its own modes has those rows alone (`listedMenuItems`). */
-export function modeMenuItems(s: Session, pick: (mode: string) => void, opts: { assistant?: boolean; locked?: boolean } = {}): MenuItem[] {
-  const listed = opts.assistant ? undefined : listedModesOf(s);
+export function modeMenuItems(s: Session, onPick: (mode: string) => void, opts: { assistant?: boolean; locked?: boolean } = {}): MenuItem[] {
+  const listed = listedModesOf(s);
+  if (nativeCodexModes(s) && !listed) return [];
+  // A checked Full access row must never resend a grant without the confirmation above.
+  const pick = (id: string) => {
+    if (opts.locked || (id === BYPASS_MODE && !modeConfirmation(s, id, opts.assistant))) return;
+    onPick(id);
+  };
   if (listed) return listedMenuItems(s, listed, pick, opts.locked);
   const mode = s.permission_mode;
   const stopped = !opts.assistant && !opts.locked && stoppedClaudeModes(s);
   const restart = bypassRestarts(s, opts.assistant);
   const note = bypassNote(s, opts.assistant);
   const allowed = s.capabilities?.permission_modes;
-  const choices = switchableModes(opts.assistant || s.assistant, s.agent, canSwitchToBypass(s) || restart || stopped);
+  const choices = switchableModes(opts.assistant || s.assistant, s.agent, canSwitchToBypass(s) || restart || stopped, s.driver);
   const rows: MenuItem[] = (allowed?.length ? choices.filter((m) => allowed.includes(m.id)) : choices).map((m) => {
     const ask = modeConfirmation(s, m.id, opts.assistant);
     const later = (m.id === BYPASS_MODE || stopped) && note ? note : "";
@@ -162,7 +176,7 @@ export function permissionModeToneClass(tone: PermissionModeTone): string {
 export function leavePlanTo(s: Session, before: string | undefined, assistant?: boolean): string {
   if (!before || before === "plan" || before === BYPASS_MODE) return "default";
   const allowed = s.capabilities?.permission_modes;
-  const offered = switchableModes(assistant || s.assistant, s.agent, canSwitchToBypass(s));
+  const offered = switchableModes(assistant || s.assistant, s.agent, canSwitchToBypass(s), s.driver);
   const filtered = allowed?.length ? offered.filter((m) => allowed.includes(m.id)) : offered;
   return filtered.some((m) => m.id === before) ? before : "default";
 }

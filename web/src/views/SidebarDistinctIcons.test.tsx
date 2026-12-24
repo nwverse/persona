@@ -16,8 +16,8 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 // the pages that are off unless the hub or a setting turns them on: the workflow board and Starred
-vi.mock("../lib/workspace-board-setting", async (original) => ({
-  ...(await original<typeof import("../lib/workspace-board-setting")>()),
+vi.mock("../lib/workspace-board-read", async (original) => ({
+  ...(await original<typeof import("../lib/workspace-board-read")>()),
   useWorkspaceBoardSetting: () => ({ enabled: true, canWrite: false, retry: async () => {} }),
 }));
 vi.mock("../lib/starred-summary", async (original) => ({
@@ -33,13 +33,15 @@ import { MODULES } from "../modules";
 import { ROW_ICONS, UI_ICONS } from "../lib/extension-ui";
 import { NAV_ICONS } from "../lib/extension-wire";
 import { href } from "../lib/router";
-import { connect, reset } from "../lib/store";
+import { connect, getState, reset, subscribe } from "../lib/store";
+import { connectModuleHub } from "../core/module-host";
+import { optInModuleFeatures } from "../test/opt-in-modules";
 import type { Session } from "../lib/types";
 import { Icon, type IconName } from "../ui/icons";
 import { navIcon } from "./extensions/ExtensionSlots";
 import { NEW_ICON_GLYPH } from "./extensions/icon-map";
 import { ROW_ICON } from "./extensions/ViewBody";
-import { AgentsList, type NavPage, Sidebar, SidebarRail, useNavPages } from "./Sidebar";
+import { AgentsList, type NavPage, Sidebar, SidebarRail, useNavPages } from "./shell/navigation/Sidebar";
 import { HISTORY_ICON } from "./SidebarParts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -92,7 +94,8 @@ async function render(features: string[], view: React.ReactNode) {
     connect();
     const socket = FakeSocket.all.at(-1)!;
     socket.open();
-    socket.push({ type: "hello", features });
+    // A publishing hub (the "modules" marker) enables every module it announces; this test's pages include all of them.
+    socket.push({ type: "hello", features: [...optInModuleFeatures(...MODULES.map((m) => m.id)), ...features] });
   });
   await flush();
   act(() => root.render(<>{view}<Table /></>));
@@ -140,6 +143,7 @@ beforeEach(() => {
   localStorage.setItem("messages.home", "1"); // Messages shows in the sidebar once this browser turned it on
   localStorage.setItem("fold:pages:more", "0"); // More open, so the pages waiting under it are drawn, in the list and on the rail
   reset();
+  connectModuleHub(getState, subscribe);
   pages = [];
   FakeSocket.all = [];
   vi.stubGlobal("WebSocket", FakeSocket);

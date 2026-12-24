@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/supervisionpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -42,7 +43,12 @@ func (s *Service) supervisionInstructions(ctx context.Context, machine, id strin
 }
 
 func (s *Service) putSupervisionInstructions(ctx context.Context, machine, id string, p map[string]any) error {
-	return s.supervisionPolicyOf().PutInstructions(ctx, machine, id, p)
+	cfg := s.settings(ctx)
+	if err := s.supervisionPolicyOf().PutInstructions(ctx, machine, id, p, cfg.CodeMode, string(cfg.CodeModeLevel)); err != nil {
+		return err
+	}
+	return s.startingAssistants.Profiles().ApplySendParams(ctx, s.store(), s.canonical(machine), id, p,
+		s.nodeAnnounced(machine, nodeproto.AssistantSystemPrompt), s.sameMachine, s.queryStartOpStatus)
 }
 
 func (s *Service) toneSessionBlock(ctx context.Context, machine, id string, p map[string]any, placed bool) (block, owner string, carries bool) {
@@ -145,7 +151,7 @@ func (h *supervisionPolicyHost) LeaderDirectOn(ctx context.Context, id string) b
 // NodeAnnounced asks the physical devices, not the logical ones, which do not promote nodeAnnouncer
 // (TestOptionalDeviceCapabilitiesAreAskedOfThePhysicalDevices).
 func (h *supervisionPolicyHost) NodeAnnounced(machine, capability string) bool {
-	nodes, ok := h.s.physicalDevices().(nodeAnnouncer)
+	nodes, ok := h.s.logicalHistory().PhysicalDevices().(nodeAnnouncer)
 	return ok && nodes.NodeAnnounced(machine, capability)
 }
 

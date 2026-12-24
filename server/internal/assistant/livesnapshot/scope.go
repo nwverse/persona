@@ -128,10 +128,11 @@ func MarkAskedBy(asked []prompts.SnapshotAsked, machine, self string) []prompts.
 // Visible applies the current privacy policy to a shared snapshot before either
 // prompt profile selects rows. A policy change can outlive the source read.
 func Visible(s prompts.Snapshot, hidden map[string]bool, privateSpace func(string) bool) prompts.Snapshot {
+	s.MatterHealth = nil // only AddRadar can project this inventory
 	if len(hidden) == 0 && privateSpace == nil {
 		return s
 	}
-	visible := func(o prompts.SnapshotOwner) bool { return !hidden[o.Origin] && !hidden[o.Supervisor] }
+	visible := func(o prompts.SnapshotOwner) bool { return visibleOwner(hidden, o) }
 	s.Tasks, _ = firstOf(s.Tasks, len(s.Tasks), func(t prompts.SnapshotTask) bool { return visible(t.Owner) })
 	s.OpenTodos, _ = firstOf(s.OpenTodos, len(s.OpenTodos), func(t prompts.SnapshotOpenTodo) bool { return visible(t.Owner) })
 	s.Approvals, _ = firstOf(s.Approvals, len(s.Approvals), func(a prompts.SnapshotApproval) bool { return visible(a.Owner) })
@@ -146,4 +147,18 @@ func Visible(s prompts.Snapshot, hidden map[string]bool, privateSpace func(strin
 		}
 	}
 	return s
+}
+
+// Visitor is snap as a conversation has it: for a private-DM visitor's (larkxdm/visitor.go), the work it shares stays, the owner's
+// own life does not (their chats and calendar, phone and apps, follow-ups, routines and missed runs, plan cards, what
+// the Inbox follows, notifications, questions, source syncs and the knowledge base's digest).
+func Visitor(snap prompts.Snapshot, visitor bool) prompts.Snapshot {
+	if !visitor {
+		return snap
+	}
+	snap.Chats, snap.Calendar, snap.NoPhone, snap.Apps, snap.PhoneOnline, snap.KB, snap.SourceSync = nil, nil, true, nil, false, "", nil
+	snap.Followups, snap.FollowupsTotal, snap.Routines, snap.RoutinesTotal, snap.Missed, snap.MissedTotal = nil, 0, nil, 0, nil, 0
+	snap.Plans, snap.PlansTotal, snap.FollowingEnabled, snap.Following, snap.FollowingTotal = nil, 0, false, nil, 0
+	snap.Notified, snap.NotifiedTotal, snap.NotifiedUnavailable, snap.Asked, snap.MatterHealth = nil, 0, false, nil, nil
+	return snap
 }

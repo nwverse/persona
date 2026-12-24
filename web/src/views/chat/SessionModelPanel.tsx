@@ -13,20 +13,22 @@ import type { PanelConfig, PanelOverride } from "../../lib/model-panel";
 import { usePanelQuotas } from "../../lib/panel-quotas";
 import { sessionLauncher } from "../../lib/model-switch";
 import { LAUNCHER_SWITCH_FEATURE, launcherEngine, pickPlan, sessionPanel, speedStep, type ModeStep, type PanelOptions } from "../../lib/session-panel";
-import { ENGINE_SWITCH_FEATURE, forgetModel, machineLauncherList, modelList, pendingView, readModels, sessionEngine, sessionModelHost, useModelLists } from "../../lib/session-models";
+import { machineLauncherList, modelList, pendingView, readModels, sessionEngine, sessionModelHost, useModelLists } from "../../lib/session-models";
+import { ENGINE_SWITCH_FEATURE, forgetModel } from "../../lib/session-model-more";
 import { hubHas, useStore } from "../../lib/store";
 import type { Session } from "../../lib/types";
 import { ultracodeOffered } from "../../lib/ultracode";
 import { toast } from "../../ui/atoms";
 import { ModelPanel } from "../../ui/model-panel/ModelPanel";
 import { EngineSwitchDialog } from "./EngineSwitchDialog";
-import { setServiceTier, useModeSet } from "./SessionDialogs";
+import { useModeSet } from "./SessionDialogs";
+import { setServiceTier } from "./session-mode-writes";
 import { UltracodeSwitchRow } from "./UltracodeControls";
 
 /** The panel for an Agent's chat: its computer's launchers as providers, picks applied through POST …/modes one at a
  *  time (a waiting switch dropped, the model, then the effort, then the speed; or one switch to another launcher), each
  *  drawn at once and put back if it fails. */
-export function SessionModelPanel({ session, displayModel, anchor, onClose }: { session: Session; displayModel?: string; anchor: HTMLElement; onClose: () => void }) {
+export function SessionModelPanel({ session, displayModel, anchor, onClose, effortOnly }: { effortOnly?: boolean; session: Session; displayModel?: string; anchor: HTMLElement; onClose: () => void }) {
   const version = useModelLists();
   const { set, latest, switchLauncher } = useModeSet(session);
   const mid = session.machine_id;
@@ -113,7 +115,7 @@ export function SessionModelPanel({ session, displayModel, anchor, onClose }: { 
   const onApplyCurrent = async (patch: PanelOverride) => {
     const s = latest.current;
     const steps: ModeStep[] = [];
-    if (patch.effort && patch.effort !== s.effort) steps.push({ effort: patch.effort });
+    if (patch.effort && (patch.effort !== s.effort || s.pending_effort)) steps.push({ effort: patch.effort });
     const speed = speedStep(s, patch.speed, true);
     if (patch.speed && !speed) return false;
     if (speed) steps.push(speed);
@@ -127,6 +129,7 @@ export function SessionModelPanel({ session, displayModel, anchor, onClose }: { 
   return (
     <>
       <ModelPanel
+        effortFocus={effortOnly ? {} : undefined}
         anchor={anchor}
         onClose={onClose}
         providers={providers}

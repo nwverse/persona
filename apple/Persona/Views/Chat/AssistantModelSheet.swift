@@ -94,7 +94,9 @@ nonisolated enum AssistantModelChoice {
     ) -> Bool {
         if let actual = sessionActualLauncher(session), actual == defaultLauncher { return false }
         if let target = response?.launchers.first(where: { $0.name == defaultLauncher }) {
-            return switchNeeded(session: session, target: target)
+            // Another local Antigravity command as the default is not what the conversation runs on: it stays on its own
+            // command until the hub moves it, on a later message if at all.
+            return session.sourceInstanceID == "agy" || switchNeeded(session: session, target: target)
         }
         if let unavailable = response?.unavailable?.first(where: { $0.name == defaultLauncher }) {
             let targetAgent = providerAgent(unavailable.agent, provider: unavailable.name) ?? unavailable.name
@@ -245,18 +247,16 @@ nonisolated enum AssistantModelChoice {
     /// identity needs staging even when both sides happen to run the same engine kind.
     static func switchNeeded(session: Session, target: Launcher) -> Bool {
         if session.launcher == target.name { return false }
+        if AgyAccountChoice.isManaged(session.launcher) || AgyAccountChoice.isManaged(target.name) { return true }
         if agentID(sessionEngine(session)) != agentID(launcherEngine(target)) { return true }
         let extensionPrefix = "persona_ext_"
         if session.launcher?.hasPrefix(extensionPrefix) == true || target.name.hasPrefix(extensionPrefix) { return true }
         let runtimeTarget = isRuntimeLauncher(target)
         if session.sourceKind == "runtime" {
-            if !runtimeTarget || session.sourceInstanceID != target.source { return true }
-            if session.sourceInstanceID == "agy",
-               let launcher = session.launcher?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !launcher.isEmpty {
-                return launcher != target.name
-            }
-            return false
+            // Local Antigravity commands share one companion. The hub checks that it can take the conversation before it
+            // keeps the pick, and asks for a switch when it can't. It checks only a session it knows to be Antigravity.
+            if session.sourceInstanceID == "agy", !runtimeTarget, agentID(session.agent) == "agy" { return false }
+            return !runtimeTarget || session.sourceInstanceID != target.source
         }
         return runtimeTarget
     }
@@ -370,6 +370,9 @@ nonisolated enum AssistantModelChoice {
         }
         if session.launcher?.hasPrefix("persona_ext_") == true { return true }
         if session.sourceKind == "runtime", (pick.runtime?.emptyAsNil != nil || pick.channel?.emptyAsNil != nil) {
+            if session.sourceInstanceID == "agy", agentID(engine) == "agy", agentID(session.agent) == "agy",
+               !AgyAccountChoice.isManaged(session.launcher),
+               pick.channel?.hasPrefix("shell:agy@") != true { return false }
             if let channel = pick.channel?.emptyAsNil, channel != session.sourceInstanceID {
                 return true
             }
@@ -672,6 +675,72 @@ private extension String {
     nonisolated var emptyAsNil: String? { isEmpty ? nil : self }
 }
 
+/// What became of a conversation model pick sent with PUT …/model (the web panel's `keepPick`: saved, "handoff", failed).
+nonisolated enum ConversationModelKeep: Equatable, Sendable {
+    /// The hub kept the pick.
+    case saved
+    /// The hub kept nothing (`delivered: none`) because this pick needs an explicit connection switch with a handoff
+    /// (`explicit_switch_required`, for example a same-engine pick that would leave a managed private profile). The
+    /// panel offers that switch instead of an error; nothing was shown.
+    case handoffRequired
+    /// The hub refused the pick, or could not be reached; its words were shown.
+    case failed
+
+    /// How a refused pick ends. Only a conversation that can switch hands off, and only when the hub says it delivered
+    /// nothing; the client cannot predict this refusal, so it follows the hub's answer. Every other refusal is an error.
+    static func refused(_ error: Error, canSwitch: Bool) -> ConversationModelKeep {
+        guard canSwitch, let refusal = error as? APIError,
+              refusal.fields["reason"] == "explicit_switch_required",
+              refusal.fields["delivered"] == "none" else { return .failed }
+        return .handoffRequired
+    }
+}
+
+/// Follows the switches the server took to their ends (web `followConversationSwitch`).
+@MainActor enum SwitchFollower {
+    enum End: Equatable { case switched, undone }
+
+    /// The server undoes a switch that is not ready five minutes after it began; the last poll comes after that.
+    static let limit: TimeInterval = 330
+    /// The operation each conversation is followed to: a later switch ends the follow before it.
+    private static var latest: [SessionKey: String] = [:]
+
+    /// Tells `tell` how `accepted` ends, or nothing when this phone can't tell. The new connection takes messages from
+    /// "active" on, but the server still undoes the switch when that connection refuses the first one, so this goes on
+    /// until the switch is settled. A read that fails says nothing about the switch.
+    static func follow(_ accepted: AssistantModelPanelModel.AcceptedSwitch,
+                       status: (SessionKey, String) async throws -> APIClient.ConversationSwitchReceipt,
+                       now: () -> Date = { .now },
+                       pause: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+                       tell: (End) -> Void) async {
+        let began = now()
+        var told = false
+        latest[accepted.source] = accepted.operationID
+        defer { if latest[accepted.source] == accepted.operationID { latest[accepted.source] = nil } }
+        while true {
+            do { try await pause(.seconds(!told && now().timeIntervalSince(began) < 20 ? 1 : 5)) } catch { return }
+            var phase = ""
+            do {
+                phase = try await status(accepted.source, accepted.operationID).phase
+            } catch let error as APIError where [400, 401, 403, 404].contains(error.status) {
+                return
+            } catch {}
+            // A phone that slept, or another switch since, makes this answer old news.
+            guard latest[accepted.source] == accepted.operationID, now().timeIntervalSince(began) <= limit else { return }
+            switch phase {
+            case "rejected":
+                tell(.undone)
+                return
+            case "active", "accepted":
+                if !told { tell(.switched) }
+                told = true
+                if phase == "accepted" { return }
+            default: break
+            }
+        }
+    }
+}
+
 /// An Assistant conversation's model sheet model (#6542): the assistant computer's picker (`?purpose=assistant`), each launcher's
 /// `/model` list, and the picks kept on the hub (#5033).
 @Observable
@@ -683,7 +752,8 @@ final class AssistantModelPanelModel {
         }
         var models: (_ machine: MachineRef, _ launcher: String, _ refresh: Bool) async throws -> LauncherModels
         var executionCatalog: (_ machine: MachineRef) async throws -> ExecutionCatalog? = { _ in nil }
-        var keep: (_ key: SessionKey, _ pick: ModelPick) async -> Bool
+        /// PUT …/model; `canSwitch` lets an `explicit_switch_required` refusal come back as `.handoffRequired`, unshown.
+        var keep: (_ key: SessionKey, _ pick: ModelPick, _ canSwitch: Bool) async -> ConversationModelKeep
         var drop: (_ key: SessionKey) async -> Bool
         var canPin: (_ key: SessionKey) -> Bool = { _ in false }
         var pin: (_ key: SessionKey, _ pinned: Bool) async -> Bool = { _, _ in false }
@@ -718,7 +788,7 @@ final class AssistantModelPanelModel {
                 models: { try await AppModel.shared.api($0.group)?.launcherModels(machine: $0.id, launcher: $1, refresh: $2, purpose: "assistant")
                     ?? LauncherModels(agent: "", models: [], locked: nil, machine: nil) },
                 executionCatalog: { try await AppModel.shared.api($0.group)?.executionCatalog(machine: $0.id, purpose: "assistant") },
-                keep: { await AppModel.shared.keepConversationModel($0, pick: $1) },
+                keep: { await AppModel.shared.keepConversationModel($0, pick: $1, canSwitch: $2) },
                 drop: { await AppModel.shared.dropConversationModel($0) },
                 canPin: { key in
                     let model = AppModel.shared
@@ -758,8 +828,10 @@ final class AssistantModelPanelModel {
 
     let key: SessionKey
     let machine: MachineRef
+    let agyProfiles: AgyProfilesModel
     let defaultRule: AssistantModelChoice.DefaultRule
     private(set) var response: APIClient.LaunchersResponse?
+    private(set) var products: [Launcher] = []
     private(set) var superviseResponse: APIClient.LaunchersResponse?
     private(set) var executionCatalog: ExecutionCatalog?
     /// Passthrough managed routes derived once from `executionCatalog` (P4: not in `body`).
@@ -802,6 +874,7 @@ final class AssistantModelPanelModel {
          isCurrent: @escaping @MainActor @Sendable () -> Bool = { true }, deps: Deps? = nil) {
         self.key = key
         self.machine = machine
+        agyProfiles = AgyProfilesModel(machine: machine)
         self.defaultRule = defaultRule
         scopeIsCurrent = isCurrent
         let resolvedDeps = deps ?? .live(for: defaultRule, isCurrent: isCurrent)
@@ -845,6 +918,8 @@ final class AssistantModelPanelModel {
             guard !Task.isCancelled, generation == loadGeneration else { return }
             canSwitch = deps.canSwitch(key)
             response = r
+            products = AgyAccountChoice.products(r.launchers)
+            agyProfiles.setLaunchers(r.launchers)
             offeredLauncherNames = Set(r.launchers.map(\.name))
             unavailableLauncherNames = Set((r.unavailable ?? []).map(\.name))
             if defaultRule == .supervise {
@@ -947,9 +1022,18 @@ final class AssistantModelPanelModel {
         return entries.first(where: \.isDefault)
     }
 
+    func acceptsAccount(_ choice: AgyAccountChoice?, launcher: String, excluding: String?) -> Bool {
+        choice == AgyAccountChoice(machine: machine, launcher: launcher)
+            && agyProfiles.accounts.canSelect(launcher, excluding: excluding)
+    }
+
     /// Keeps `model` (nil: its default) for `launcher`; returns whether the hub took it.
     func choose(launcher: String, model: String?, session: Session?) async -> Bool {
         guard isCurrent, busyLauncher == nil, !pinBusy, !switchUncertain else { return false }
+        if AgyAccountChoice.matches(launcher) {
+            guard (session?.executionMachineRef ?? key.machineRef) == machine,
+                  agyProfiles.accounts.canSelect(launcher, excluding: nil) else { return false }
+        }
         cancelSwitch()
         canSwitch = deps.canSwitch(key)
         let current = AssistantModelChoice.effective(session: session, response: response, rule: defaultRule,
@@ -974,14 +1058,13 @@ final class AssistantModelPanelModel {
             targetModel: targetModel(for: launcher, model: sentModel),
             targetRuntimeEfforts: AssistantModelChoice.runtimeEfforts(catalog: executionCatalog, runtime: targetEngine)
         )
+        let switchTarget = ModelPick(launcher: launcher, model: sentModel, effort: sanitizedEffort)
+        let destination = launcherInfo?.title ?? Launcher.builtinTitle(name: launcher)
         if let session, let launcherInfo, AssistantModelChoice.switchNeeded(session: session, target: launcherInfo) {
             if canSwitch {
-                switchPick = ModelPick(launcher: launcher, model: sentModel, effort: sanitizedEffort)
-                switchDestination = launcherInfo.title
-                switchConfirmationPresented = true
-                return false // Confirmation, not a model pick, owns the explicit operation.
+                return offerSwitch(switchTarget, to: destination) // Confirmation, not a model pick, owns the explicit operation.
             }
-            if AssistantModelChoice.isOtherEngine(
+            if AgyAccountChoice.matches(launcher) || AssistantModelChoice.isOtherEngine(
                 sessionAgent: AssistantModelChoice.sessionEngine(session),
                 launcherAgent: AssistantModelChoice.launcherEngine(launcherInfo)
             ) {
@@ -993,7 +1076,7 @@ final class AssistantModelPanelModel {
                                                    configuredIsDefault: fallback?.sendsDefault == true) else { return true }
         busyLauncher = launcher
         defer { busyLauncher = nil }
-        return await deps.keep(key, pick)
+        return await keep(pick, switchTarget: switchTarget, destination: destination)
     }
 
     /// Keeps or switches to a 4D passthrough execution route (`execution:<channel>:<runtime>`).
@@ -1019,12 +1102,7 @@ final class AssistantModelPanelModel {
         let pick = ModelPick(launcher: "", model: sentModel, effort: sanitizedEffort,
                              runtime: route.runtime, channel: route.channel)
         if let session, AssistantModelChoice.specSwitchNeeded(session: session, pick: pick, target: nil, targetEngine: route.runtime) {
-            if canSwitch {
-                switchPick = pick
-                switchDestination = route.title
-                switchConfirmationPresented = true
-                return false
-            }
+            if canSwitch { return offerSwitch(pick, to: route.title) }
             if AssistantModelChoice.isOtherEngine(
                 sessionAgent: AssistantModelChoice.sessionEngine(session),
                 launcherAgent: route.runtime
@@ -1039,7 +1117,29 @@ final class AssistantModelPanelModel {
         }
         busyLauncher = route.id
         defer { busyLauncher = nil }
-        return await deps.keep(key, pick)
+        return await keep(pick, switchTarget: pick, destination: route.title)
+    }
+
+    /// Sends an in-place pick. The hub alone knows when a pick needs a handoff instead (for example a same-engine pick
+    /// that would leave a managed private profile): it refuses with `explicit_switch_required`, keeps nothing, and the
+    /// panel then offers the same switch confirmation a cross-engine pick gets, rather than an error.
+    private func keep(_ pick: ModelPick, switchTarget: ModelPick, destination: String) async -> Bool {
+        let allowsHandoff = canSwitch
+        switch await deps.keep(key, pick, allowsHandoff) {
+        case .saved: return true
+        case .failed: return false
+        case .handoffRequired:
+            guard allowsHandoff, isCurrent, !switching, !switchUncertain, switchPick == nil else { return false }
+            return offerSwitch(switchTarget, to: destination)
+        }
+    }
+
+    /// Stages `pick` for the switch confirmation; returns false because no model pick was kept.
+    private func offerSwitch(_ pick: ModelPick, to destination: String) -> Bool {
+        switchPick = pick
+        switchDestination = destination
+        switchConfirmationPresented = true
+        return false
     }
 
     func cancelSwitch() {
@@ -1059,9 +1159,24 @@ final class AssistantModelPanelModel {
 
     enum SwitchSave: Equatable { case pending, applied }
 
+    /// A switch the server took: it answers at once and moves the conversation behind the answer.
+    struct AcceptedSwitch: Equatable {
+        let operationID: String
+        let source: SessionKey
+        let destination: String
+    }
+    /// The latest switch that was saved as `.pending`.
+    @ObservationIgnored private(set) var acceptedSwitch: AcceptedSwitch?
+    /// Reads how far a switch is, without the panel: what follows it outlives the sheet.
+    var switchStatus: (SessionKey, String) async throws -> APIClient.ConversationSwitchReceipt { deps.switchStatus }
+
     /// Claim the tap synchronously. The system dismisses the dialog independently of this operation.
     func confirmSwitch(session: Session?) -> Task<SwitchSave?, Never>? {
         guard isCurrent, let pick = switchPick, busyLauncher == nil else { return nil }
+        if AgyAccountChoice.matches(pick.launcher) {
+            guard session?.executionMachineRef == machine,
+                  switchUncertain || agyProfiles.accounts.canSelect(pick.launcher, excluding: nil) else { return nil }
+        }
         switchConfirmationPresented = false
         switching = true
         busyLauncher = pick.launcher.emptyAsNil ?? pick.channel ?? pick.runtime ?? ""
@@ -1211,7 +1326,10 @@ final class AssistantModelPanelModel {
                                     request: APIClient.ConversationSwitchRequest) async -> SwitchSave? {
         guard isCurrent else { return nil }
         switch (matches(receipt, request: request) ? receipt.phase : "") {
-        case "preparing", "prepared", "active": return await finishSavedSwitch(.pending)
+        case "preparing", "prepared", "active":
+            acceptedSwitch = AcceptedSwitch(operationID: request.operationID, source: sourceKey(for: request),
+                                            destination: switchDestination)
+            return await finishSavedSwitch(.pending)
         case "accepted": return await checkAcceptedSwitch(request)
         case "rejected":
             await finishSwitchWithIssue(String(localized: "The connection switch was rejected."))
@@ -1283,9 +1401,11 @@ final class AssistantModelPanelStore {
 
     private var entries: [SessionKey: Entry] = [:]
 
-    func panel(for key: SessionKey, make: () -> AssistantModelPanelModel) -> AssistantModelPanelModel {
+    func panel(for key: SessionKey, machine: MachineRef? = nil, make: () -> AssistantModelPanelModel) -> AssistantModelPanelModel {
         entries = entries.filter { $0.value.panel != nil }
-        if let panel = entries[key]?.panel { return panel }
+        if let panel = entries[key]?.panel, machine == nil || panel.machine == machine {
+            return panel
+        }
         let panel = make()
         let entry = Entry()
         entry.panel = panel
@@ -1304,10 +1424,11 @@ extension AppModel {
             return AssistantModelPanelModel(key: key, machine: machine, defaultRule: defaultRule, isCurrent: { false })
         }
         let store = hubLink.assistantModelPanels
-        return store.panel(for: key) {
+        return store.panel(for: key, machine: machine) {
             let isCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak hubLink, weak store] in
                 guard let self, let hubLink, let store else { return false }
                 return self.link(key.group) === hubLink && hubLink.assistantModelPanels === store
+                    && (self.session(key)?.executionMachineRef ?? machine) == machine
             }
             return AssistantModelPanelModel(key: key, machine: machine, defaultRule: defaultRule, isCurrent: isCurrent)
         }
@@ -1321,8 +1442,17 @@ struct AssistantModelSheet: View {
     @Environment(AppModel.self) private var model
     let session: Session?
     var panel: AssistantModelPanelModel
+    var exhaustedAccount: AgyAccountChoice? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var typingTarget: TypingTarget?
+    @State private var choosingAccount = false
+    @State private var selectedAccount: AgyAccountChoice?
+
+    private var launchers: [Launcher] { panel.response?.launchers ?? [] }
+
+    private var excludedLauncher: String? {
+        exhaustedAccount?.machine == panel.machine ? exhaustedAccount?.launcher : nil
+    }
 
     private var effective: AssistantModelChoice.Effective {
         AssistantModelChoice.effective(session: session, response: panel.response, rule: panel.defaultRule,
@@ -1425,8 +1555,19 @@ struct AssistantModelSheet: View {
                         }
                     }
                 }
-                ForEach(panel.response?.launchers ?? []) { launcher in
-                    section(launcher)
+                ForEach(panel.products) { launcher in
+                    if AgyAccountChoice.matches(launcher.name) {
+                        Button {
+                            selectedAccount = nil
+                            choosingAccount = true
+                        } label: {
+                            AgyProductRow(profiles: panel.agyProfiles, selected: effective.launcher)
+                        }
+                        .disabled(panel.busyLauncher != nil || panel.switchUncertain)
+                        .accessibilityIdentifier("assistantModel.agy")
+                    } else {
+                        section(launcher)
+                    }
                 }
                 ForEach(panel.executionRoutes) { route in
                     routeSection(route)
@@ -1441,7 +1582,6 @@ struct AssistantModelSheet: View {
                 }
             }
             .themedPage()
-            .safeAreaInset(edge: .top, spacing: Theme.Space.flush) { switchFeedback }
             .navigationTitle(String(localized: "Model [Assistant View c98e11]"))
             #if os(iOS) || os(visionOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -1450,15 +1590,13 @@ struct AssistantModelSheet: View {
                 SheetClose(disabled: panel.switching) { dismiss() }
             }
             .refreshable { await panel.load(refresh: true) }
-            .task { await panel.load() }
+            .navigationDestination(isPresented: $choosingAccount) { accountDestination }
             .sheet(item: $typingTarget) { target in
                 switch target {
                 case .launcher(let name):
                     TypedModelSheet(machine: panel.machine, launcher: name, purpose: "assistant",
                                     note: String(localized: "Used for this conversation's next messages, on every device.")) { id in
-                        Task {
-                            if await panel.choose(launcher: name, model: id, session: session) { dismiss() }
-                        }
+                        chooseModel(launcher: name, modelID: id)
                     }
                 case .route(let route):
                     TypedModelSheet(note: String(localized: "Used for this conversation's next messages, on every device.")) { id in
@@ -1467,6 +1605,25 @@ struct AssistantModelSheet: View {
                         }
                     }
                 }
+            }
+        }
+        .safeAreaInset(edge: .top, spacing: Theme.Space.flush) { switchFeedback }
+        .task(id: model.launchersRevision) {
+            await panel.load(refresh: panel.response != nil)
+        }
+        .task(id: panel.agyProfiles.hasLaunchers) {
+            if panel.agyProfiles.hasLaunchers {
+                await panel.agyProfiles.load(model)
+            }
+        }
+        .onAppear {
+            if excludedLauncher != nil { choosingAccount = true }
+        }
+        .onChange(of: session?.executionMachineRef, initial: true) { _, machine in
+            if let machine, machine != panel.machine {
+                selectedAccount = nil
+                panel.cancelSwitch()
+                dismiss()
             }
         }
         .presentationDetents([.medium, .large])
@@ -1487,6 +1644,25 @@ struct AssistantModelSheet: View {
         } message: {
             Text("Continue with \(panel.switchDestination) using recent messages and a summary. The conversation and its tasks stay here. Some details may be summarized. The new connection will take over with your next message.")
                 .accessibilityIdentifier("assistantModel.switch.message")
+        }
+    }
+
+    @ViewBuilder private var accountDestination: some View {
+        if let target = selectedAccount?.selected(on: panel.machine, in: launchers),
+           panel.agyProfiles.accounts.canSelect(target.name, excluding: excludedLauncher) {
+            List {
+                Button("Choose an account") { selectedAccount = nil }.lineLimit(1)
+                section(target)
+            }
+            .themedPage()
+            .navigationTitle("Antigravity")
+            .refreshable { await panel.load(refresh: true) }
+        } else {
+            AgyAccountPicker(profiles: panel.agyProfiles,
+                             selected: excludedLauncher ?? effective.launcher, excluding: excludedLauncher) { choice in
+                guard panel.isCurrent, choice.machine == panel.machine else { return }
+                selectedAccount = choice
+            }
         }
     }
 
@@ -1532,11 +1708,31 @@ struct AssistantModelSheet: View {
             guard let saved = await operation.value, panel.isCurrent else { return }
             switch saved {
             case .pending:
-                model.toast = Toast(String(localized: "Connection switch saved for your next message."))
+                if let accepted = panel.acceptedSwitch { announce(accepted) }
             case .applied:
                 model.toast = Toast(String(localized: "Connection switched."), style: .success)
             }
             dismiss()
+        }
+    }
+
+    /// Says that the conversation is moving, then how that ended. The sheet is gone by then, so neither it nor its panel is
+    /// held. The toasts do not name the conversation, so an end is told only on its screen; the server writes a notice into
+    /// the conversation when a switch is undone.
+    private func announce(_ accepted: AssistantModelPanelModel.AcceptedSwitch) {
+        model.toast = Toast(String(localized: "Switching to \(accepted.destination). You can send messages now."),
+                            duration: .seconds(10))
+        let key = panel.key, status = panel.switchStatus
+        Task { [model] in
+            await SwitchFollower.follow(accepted, status: status) { end in
+                guard model.visibleSession == key else { return }
+                switch end {
+                case .switched:
+                    model.toast = Toast(String(localized: "Switched to \(accepted.destination)"), style: .success)
+                case .undone:
+                    model.toast = Toast(String(localized: "The switch didn't work. This chat still uses its earlier connection. You can try again."), style: .error)
+                }
+            }
         }
     }
 
@@ -1551,10 +1747,11 @@ struct AssistantModelSheet: View {
         let targetAgent = AssistantModelChoice.launcherEngine(launcher)
         let otherEngine = !panel.canSwitch
             && session?.launcher != launcher.name
-            && AssistantModelChoice.isOtherEngine(
+            && ((AgyAccountChoice.matches(launcher.name) && session.map { AssistantModelChoice.switchNeeded(session: $0, target: launcher) } == true)
+                || AssistantModelChoice.isOtherEngine(
                 sessionAgent: AssistantModelChoice.sessionEngine(session),
                 launcherAgent: targetAgent
-            )
+            ))
         let supervisionBlocked = AssistantModelChoice.supervisionIneligible(
             supervisionRequired: panel.supervisionRequired,
             launcher: launcher,
@@ -1711,16 +1908,20 @@ struct AssistantModelSheet: View {
         .accessibilityIdentifier("assistantModel.\(route.id).\(modelID.isEmpty ? "default" : modelID)")
     }
 
+    private func chooseModel(launcher: String, modelID: String) {
+        Task {
+            if AgyAccountChoice.matches(launcher),
+               !panel.acceptsAccount(selectedAccount, launcher: launcher, excluding: excludedLauncher) { return }
+            if await panel.choose(launcher: launcher, model: modelID.emptyAsNil, session: session) { dismiss() }
+        }
+    }
+
     private func row(launcher: String, modelID: String, title: String, detail: String?, ticked: Bool,
                      locked: String?, custom: Bool = false) -> some View {
         let second = launcherModelRowDetail(owner: launcher, detail: detail)
         return Button {
             Haptics.tap()
-            Task {
-                if await panel.choose(launcher: launcher, model: modelID.isEmpty ? nil : modelID, session: session) {
-                    dismiss()
-                }
-            }
+            chooseModel(launcher: launcher, modelID: modelID)
         } label: {
             HStack(spacing: Theme.Space.m) {
                 VStack(alignment: .leading, spacing: Theme.Space.xxs) {

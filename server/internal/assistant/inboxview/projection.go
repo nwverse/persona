@@ -133,6 +133,8 @@ func Project(ctx context.Context, lang i18n.Lang, ids []string, hints Hints,
 	if len(ids) == 0 || len(hints) == 0 && links == nil {
 		return nil, nil
 	}
+	ctx, projected := projecting(ctx)
+	defer projected(len(ids))
 	var rows []db.InboxTodoLink
 	var err error
 	if links != nil {
@@ -419,11 +421,14 @@ func AppendProjections(raws [][]byte, ids []string, projections map[string]assis
 	}
 	for i, id := range ids {
 		if projection, ok := projections[id]; ok && !empty(projection) {
-			fields, _ := json.Marshal(projection) // Contains only strings, bools, and their records and slices.
-			raw := raws[i]
-			raws[i] = slices.Concat(raw[:len(raw)-1], []byte{','}, fields[1:])
+			raws[i] = appendFields(raws[i], projection)
 		}
 	}
+}
+
+func appendFields(raw []byte, projection assistantwire.InboxItemProjection) []byte {
+	fields, _ := json.Marshal(projection)
+	return slices.Concat(raw[:len(raw)-1], []byte{','}, fields[1:])
 }
 
 func empty(projection assistantwire.InboxItemProjection) bool {

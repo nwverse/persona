@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"html"
 	"io"
 	"mime"
@@ -18,15 +19,17 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/hub/personas"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/webasset"
 )
 
 const (
 	signInIdentityPath     = "/api/v1/auth/identity"
 	signInAvatarPathPrefix = "/api/v1/auth/identity/avatar/"
 	defaultBrandName       = "Persona"
-	defaultBuiltinMgrName  = "助手" // i18n-ignore: seed name created by assistant_process.go / setup_manager.go when unrenamed
+	defaultBuiltinMgrName  = i18n.BuiltinAssistantSeedName
 	signInAvatarTargetPx   = 256
 	meshSignInTimeout      = 2 * time.Second
 )
@@ -34,10 +37,7 @@ const (
 var signInHexColorRe = lazyre.New(`^#[0-9a-fA-F]{6}$`)
 
 // signInAccent is the chosen look's light/dark accent color pair (#rrggbb).
-type signInAccent struct {
-	Light string `json:"light"`
-	Dark  string `json:"dark"`
-}
+type signInAccent = federation.SignInAccent
 
 // signInIdentity is the minimal unauthenticated identity exposed for the signed-out web sign-in page.
 // Nothing else (no owner name, machines, conversations, settings, or extra IDs) belongs here.
@@ -50,18 +50,8 @@ type signInIdentity struct {
 	Accent        *signInAccent `json:"accent,omitempty"`
 }
 
-// meshSignInIdentity carries the center hub's minimal sign-in branding inside hubRecord so member hubs
-// can server-render matching title, favicon, and bootstrap metadata with zero first-paint flash.
-type meshSignInIdentity struct {
-	AssistantName string            `json:"assistant_name,omitempty"`
-	LookName      string            `json:"look_name,omitempty"`
-	LookNames     map[string]string `json:"look_names,omitempty"`
-	LookID        string            `json:"look_id"`
-	LookRev       string            `json:"look_rev,omitempty"`
-	LightSVG      bool              `json:"light_svg,omitempty"`
-	DarkSVG       bool              `json:"dark_svg,omitempty"`
-	Accent        *signInAccent     `json:"accent,omitempty"`
-}
+// meshSignInIdentity is the federation wire DTO alias.
+type meshSignInIdentity = federation.SignInIdentity
 
 // indexSignInMeta holds everything serveIndex needs to personalize index.html before first paint.
 type indexSignInMeta struct {
@@ -318,7 +308,7 @@ func (h *Hub) meshSignInIdentity(ctx context.Context) *meshSignInIdentity {
 // the center record is not yet known so index.html stays un-injected and the client fetches live.
 func (h *Hub) indexSignInIdentity(r *http.Request) *indexSignInMeta {
 	lang := h.requestLang(r)
-	prefix := forwardedPrefix(r)
+	prefix := webasset.ForwardedPrefix(r)
 	if h.isMember() {
 		centerID := h.centerID()
 		rec := h.recordOf(centerID)
@@ -401,7 +391,7 @@ func (h *Hub) serveSignInIdentity(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Add("Vary", "Accept-Language")
 	w.Header().Add("Vary", "X-Forwarded-Prefix")
-	res := h.resolveSignInIdentity(r.Context(), h.requestLang(r), forwardedPrefix(r))
+	res := h.resolveSignInIdentity(r.Context(), h.requestLang(r), webasset.ForwardedPrefix(r))
 	if r.Method == http.MethodHead {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
@@ -456,7 +446,7 @@ func (h *Hub) serveSignInAvatar(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", ct)
 	immutable := rev != "" && r.URL.Query().Get("rev") == rev
-	personaFileHeaders(w, file, immutable)
+	personas.FileHeaders(w, file, immutable)
 	if !immutable {
 		w.Header().Set("Cache-Control", "no-store")
 	}

@@ -24,7 +24,8 @@ import { hubLabel, routeText } from "../lib/mesh";
 import { machineDeployment } from "../lib/machine-deploy";
 import { classifyConnection } from "../lib/node-health";
 import { href, navigate, onLinkClick, useRoute, type Route } from "../lib/router";
-import { hostedManagerAttention, hostedManagersForMachine, offlineManagerOf, useRoster, type Manager } from "../lib/managers";
+import { offlineManagerOf, useRoster, type Manager } from "../lib/managers";
+import { hostedManagerAttention, hostedManagersForMachine } from "../lib/managers-admin";
 import { useMachineMetrics } from "../lib/machine-metrics";
 import { BUILTIN_MANAGER, chooseManager } from "../lib/manager-choice";
 import { offlineHandoffAgents } from "../lib/machine-handoff";
@@ -47,6 +48,7 @@ import {
   projectDevicesActions,
 } from "./machines/devices-actions-placements";
 import { MachineMetricsSummary } from "./machines/MachineMetricsSummary";
+import { DEVICE_LOAD_FOOTNOTE_CLASS, MACHINES_HEADER_CLASS, MachineStatusBadgeAtom } from "./machines-atoms";
 import { AlertChips } from "./machines/MachineAlertChips";
 import { MachineAlertSheet } from "./machines/MachineAlertSheet";
 import { MachineCapabilities } from "./machines/MachineCapabilities";
@@ -266,7 +268,7 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
 
   return (
     <div className="flex h-full flex-col">
-      <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
+      <header className={MACHINES_HEADER_CLASS}>
         {/* host-owned sidebar navigation toggle */}
         <IconButton icon="sidebar" label={t("machines.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         <h1 className="text-[14px] font-semibold text-ink">{t("machines.title")}</h1>
@@ -386,7 +388,7 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
           ))}
           {/* what load counts, under the cards that show it (#12519; the apps' footnote) */}
           {view === "cards" && metrics && machines.length > 0 && loadDefVis === "pinned" && (
-            <p className="col-span-full px-1 text-submeta leading-relaxed text-ink-3" data-testid="load-definition" data-ui-placement={DEVICES_LOAD_DEFINITION}>{loadDefinition()}</p>
+            <p className={DEVICE_LOAD_FOOTNOTE_CLASS} data-testid="load-definition" data-ui-placement={DEVICES_LOAD_DEFINITION}>{loadDefinition()}</p>
           )}
           {view === "cards" && metrics && machines.length > 0 && loadDefVis === "more" && (
             <div className="col-span-full px-1" data-ui-placement={DEVICES_LOAD_DEFINITION}>
@@ -485,10 +487,10 @@ const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics:
                   {hub}
                 </span>
               )}
-              <span className={cx("inline-flex h-5 items-center gap-1 rounded-full px-1.5 text-[11px] font-medium", m.online ? "bg-green-tint text-green" : "bg-field text-ink-3")}>
-                <span className={cx("size-1.5 rounded-full", m.online ? "bg-green" : "bg-ink-3")} />
-                {m.online ? t("machines.online") : neverConnected(m) ? t("machines.not_connected_yet") : t("machines.offline")}
-              </span>
+              <MachineStatusBadgeAtom
+                online={m.online}
+                label={m.online ? t("machines.online") : neverConnected(m) ? t("machines.not_connected_yet") : t("machines.offline")}
+              />
               {cloud && (
                 <span title={[cloud.provider_name, cloud.display_name || cloud.instance].filter(Boolean).join(" · ")} data-testid="cloud-badge" data-cloud-state={cloud.state}
                   className="inline-flex min-w-0 shrink">

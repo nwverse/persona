@@ -6,7 +6,7 @@ import { t } from "../i18n";
 import { ApiError, enc, errorText } from "./api";
 import { answerLines, endedText, type Resolution, type ResolveResult } from "./answered";
 import { fields } from "./elicitation";
-import { interactionCanAnswer } from "./format";
+import { interactionCanAnswer } from "./answer-target";
 import { apiOp } from "./ops";
 import { endInteraction, markCardAnswerQueued, getSession, keepDelegated, useStore } from "./store";
 import { isSecretHandoff, isSecretRun, secretRunInput } from "./tool-detail";
@@ -241,7 +241,7 @@ async function send(ix: Interaction, body: Resolution, headers?: Record<string, 
     }
     if (e instanceof ApiError && e.status === 410) {
       endInteraction(ix.id, undefined, ix.created_at); // over (expired, withdrawn, handed back): nothing left to answer
-      return { ok: false, error: endedText(e.body.status) };
+      return { ok: false, error: endedText(e.body.status, e.code) };
     }
     if (e instanceof ApiError && e.code === "prompt_changed") return { ok: false, error: t("chat-interactions.prompt_changed") };
     if (e instanceof ApiError && e.code === "voice_lint_ack_required") return { ok: false, error: t("chat-interactions.voice_lint_ack_required") };

@@ -6,11 +6,12 @@
 // from and goes; nothing is sent until the user sends there. New agent opens New agent with the forward over its first
 // message. The lists are the sessions this page holds, read once as it opens: nothing is fetched for them.
 // Several at once (#3838): opened for one message of a chat that can pick, its first row is Select messages…, which closes
-// it and starts picking there with that message picked (lib/message-pick.ts, views/chat/Picking.tsx: they come with this
+// it and starts picking there with that message picked (lib/message-pick.ts, views/shell/chat/Picking.tsx: they come with this
 // dialog, so the chat draws them at once); opened for the picked ones, it shows them as
 // one card, and each goes as a block of its own, in the chat's order, each cut at its share (forward-block.ts forwardLimit).
 import { useEffect, useMemo, useState } from "react";
 import { t } from "../../i18n";
+import { useCanPickMessages } from "../shell/chat/message-action-model";
 import { errorText, fullItem, imageURL } from "../../lib/api";
 import { fetchWithAuth } from "../../lib/url-sign";
 import { imagePayload, MAX_IMAGE } from "../../lib/attachments";
@@ -21,6 +22,8 @@ import { forwardDraftOf } from "../../lib/forward-draft";
 import { forwardRuns } from "../../lib/forward-group";
 import { forwardLimit, forwardRef, forwardRoute } from "../../lib/forward-block";
 import { forwardBlocks, keyOf, targetDetail, targetTitle, type TargetBlock, type TargetGroup } from "../../lib/forward-targets";
+import { useHubAgentSearch } from "../palette/hub-agent-search";
+import { HubSearchStatus, hubSettled } from "../palette/HubSearchStatus";
 import { agentRowOrder } from "../../lib/agent-row-order";
 import { byUpdated, priorityOrder } from "../../lib/agent-sort";
 import { currentAgentSort } from "../../lib/agents-display";
@@ -33,7 +36,8 @@ import { sidebarAgentsOrder } from "../../lib/sidebar-order";
 import { recentCount } from "../../lib/sidebar-recent";
 import { smartAgentOrder } from "../../lib/smart-agent-sort";
 import { stateOf } from "../../lib/format";
-import { addContext, whenComposer, type ContextRef } from "../../lib/links";
+import { addContext, type ContextRef } from "../../lib/links";
+import { whenComposer } from "../../lib/link-more";
 import { agentLabel } from "../../lib/mentions";
 import { machineWithHub } from "../../lib/mesh";
 import { openNewAgent } from "../../lib/new-agent";
@@ -57,7 +61,7 @@ import { personaTargetGroups } from "./forward-persona-targets";
 import { projectSidebarConversations } from "../sidebar-placements";
 import { ForwardBar } from "./ForwardBar";
 import { ForwardGroupBar } from "./ForwardGroup";
-import { startPick } from "./Picking";
+import { startPick } from "../shell/chat/Picking";
 import { readPhoto } from "./queue-restore";
 
 type Target = { kind: "persona" } | { kind: "new" } | { kind: "session"; s: Session };
@@ -155,7 +159,7 @@ function deliver(target: Target, refs: ContextRef[], images: DraftImage[], lost:
   }
   if (target.kind === "persona") {
     const a = getState().assistant;
-    // no main conversation yet: the new one's box (views/PersonaAssistant.tsx Starter)
+    // no main conversation yet: the new one's box (views/shell/overlays/PersonaAssistant.tsx Starter)
     place(a?.main ? `${a.machine_id}/${a.main}` : "persona-new", routed(forwardRoute(from)), images, lost);
     navigate({ name: "persona" });
     return;
@@ -173,11 +177,12 @@ export function ForwardDialog(props: { batch: ForwardBatch; open: boolean; onClo
 
 /** The message menu's Select messages (#9469): picking starts with that message, the picker never shown. */
 function StartNow({ batch, onClose }: { batch: ForwardBatch; onClose: () => void }) {
+  const canPick = useCanPickMessages();
   useEffect(() => {
     const s = batch.select;
-    if (s) s.start(startPick(s.first));
+    if (canPick && s) s.start(startPick(s.first));
     onClose();
-  }, [batch, onClose]);
+  }, [batch, canPick, onClose]);
   return null;
 }
 
@@ -197,7 +202,11 @@ function ForwardPicker({ batch, open, onClose }: { batch: ForwardBatch; open: bo
     return forwardRuns(refs).map((run) => run.map((i) => refs[i]));
   }, [drafts]);
   // Select messages… (#3838): one message of a chat that can pick more
-  const select = drafts.length === 1 ? batch.select : undefined;
+  const canPick = useCanPickMessages();
+  const select = drafts.length === 1 && canPick ? batch.select : undefined;
+  // what is typed also asks the hub for the Agents the page does not hold; they come after the rows shown
+  const hub = useHubAgentSearch({ query, on: open, loaded: held.sessions });
+  const found = useMemo(() => hub.finds.map((f) => f.s), [hub.finds]);
   const blocks = useMemo(
     () =>
       forwardBlocks({
@@ -207,8 +216,10 @@ function ForwardPicker({ batch, open, onClose }: { batch: ForwardBatch; open: bo
         ...held.order,
         query,
         online: (mid) => held.machines.find((m) => m.id === mid)?.online === true,
+        found,
+        foundTitle: t("chat-forwardto.other_agents"),
       }),
-    [held, from, main, query],
+    [held, from, main, query, found],
   );
   const machineOf = rowMachine(held.machines);
 
@@ -292,7 +303,8 @@ function ForwardPicker({ batch, open, onClose }: { batch: ForwardBatch; open: bo
               ))}
             </Block>
           ))}
-          {query.trim() && !blocks.length && (
+          {query.trim() && <HubSearchStatus search={hub} />}
+          {query.trim() && !blocks.length && hubSettled(hub) && (
             <p className="px-2.5 py-6 text-center text-meta text-ink-3" data-forward-none>
               {t("chat-forwardto.no_match")}
             </p>

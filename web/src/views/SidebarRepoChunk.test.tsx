@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act } from "react";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -25,7 +26,7 @@ vi.mock("./PageBoundary", async (load) => {
 import { refresh, reset } from "../lib/store";
 import { setToken } from "../lib/api";
 import { t } from "../i18n";
-import { setAgentReposLoaderForTest, Sidebar } from "./Sidebar";
+import { setAgentReposLoaderForTest, Sidebar } from "./shell/navigation/Sidebar";
 
 let host: HTMLDivElement, root: Root;
 const flush = async () => {
@@ -36,6 +37,7 @@ beforeEach(() => {
   reports.list = [];
   reloads.calls = 0;
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   sessionStorage.clear();
   reset();
   setToken("chunk-fixture");

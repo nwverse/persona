@@ -43,7 +43,7 @@ func newStartRefusalService(t *testing.T, startErr error) (*assistant.Service, *
 	h.setSessions("server",
 		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/assistant"},
 	)
-	s := assistant.New(assistant.Options{Hub: h, Logf: func(string, ...any) {}})
+	s := newService(assistant.Options{Hub: h, Logf: func(string, ...any) {}})
 	requireCleanupHTTP(t, s, http.MethodPut, "/api/v1/assistant", map[string]string{"machine_id": "server", "main": "conv1"})
 	return s, h
 }
@@ -117,7 +117,7 @@ func TestAgyMCPUnavailableFailsFastInsteadOfNoRoomQueue(t *testing.T) {
 				if plan.Tasks[0].Queue != nil {
 					return true // wrongly parked in queue — stop waiting so assertion fails immediately
 				}
-				if plan.Tasks[0].TodoID == "" {
+				if plan.Tasks[0].TodoID == "" || plan.Tasks[0].ErrorCode == "" {
 					return false
 				}
 				tCode, tBody := resumeHTTPJSON(t, s, http.MethodGet, "/api/v1/todos", nil)

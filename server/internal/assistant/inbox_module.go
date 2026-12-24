@@ -6,6 +6,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentref"
 	"github.com/nwverse/persona/server/internal/agentref/agentrefadapt"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/domainkit/defect"
@@ -35,8 +36,10 @@ func (m inboxModule) Register(k seam.Kernel) {
 	if s == nil {
 		defect.Raise("assistant.inboxModule.Register", "an inboxModule comes from newInboxModule")
 	}
-	s.supervise.inboxReminders = m    // supervision rechecks its queued reminders with it (supervise_digest.go)
+	s.supervise.inboxReminders = m // supervision rechecks its queued reminders with it (supervise_digest.go)
+	s.background.rounds.breaker.extraProbes.RegisterNamed("inbox", s.inbox.hardBrakes.BreakerSnapshots)
 	s.routesThrough(k, s.inboxRoutes) // its route functions as they are (inbox_api.go)
+	assembly.RegisterInboxTranslationRoutes(k, s.inboxtranslate())
 	// The extension manager's calls about the Inbox (assistantwire.MethodInbox*).
 	k.Bus(seam.NewTypedBusMethod(assistantwire.InboxCollectedMethod, s.inboxCollectedCall))
 	k.Bus(seam.NewTypedBusMethod(assistantwire.InboxTwinChangedMethod, s.inboxTwinChangedCall))
@@ -48,6 +51,8 @@ func (m inboxModule) Register(k seam.Kernel) {
 	k.Bus(seam.NewTypedBusMethod(assistantwire.InboxTriagePreviewMethod, s.inboxTriagePreviewCall))
 	k.Bus(seam.NewTypedBusMethod(assistantwire.InboxUnmuteMethod, s.inboxUnmuteCall))
 	k.Tool(seam.NewTool(inboxreconcile.ToolName, s.toolInboxReconcile))
+	k.Tool(seam.NewTool(inboxreconcile.ListToolName, s.toolInboxList))
+	k.Tool(seam.NewTool(inboxreconcile.GetToolName, s.toolInboxGet))
 	k.TurnSettled(s.inboxTurnSettled)
 	k.Connected(s.inboxConnected)
 	k.Snapshot(s.inboxSnapshot)

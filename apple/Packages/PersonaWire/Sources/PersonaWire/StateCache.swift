@@ -18,13 +18,10 @@ public nonisolated enum StateCache {
     }
 
     public static func remove(_ name: String, in folder: URL? = nil) {
-        Task.detached(priority: .utility) {
-            guard let url = url(name, in: folder) else { return }
-            try? FileManager.default.removeItem(at: url)
-        }
+        removeInWriteOrder(name, in: folder)
     }
 
-    /// Removes an entry after earlier `saveIfChanged` writes and before any later ones.
+    /// Removes an entry in submission order with queued writes.
     public static func removeInWriteOrder(_ name: String, in folder: URL? = nil) {
         CacheWrites.enqueue {
             guard let url = url(name, in: folder) else { return }
@@ -40,7 +37,7 @@ public nonisolated enum StateCache {
     }
 
     public static func save<T: Encodable & Sendable>(_ name: String, _ value: T, in folder: URL? = nil) {
-        Task.detached(priority: .utility) {
+        CacheWrites.enqueue {
             saveNow(name, value, in: folder)
         }
     }
@@ -61,7 +58,7 @@ public nonisolated enum StateCache {
     }
 }
 
-/// Serial disk work for the large todo and transcript caches. Submit directly from the snapshot owner so an older
+/// Serial disk work for state and transcript caches. Submit directly from the snapshot owner so an older
 /// encode cannot overtake a newer save. The app can await the queue before giving up its background time.
 public nonisolated enum CacheWrites {
     private static let queue = DispatchQueue(label: "persona.cache-writes", qos: .utility)
@@ -91,20 +88,50 @@ public nonisolated enum CacheWrites {
     }
 }
 
-/// Coalesces bursts of changes into one write a moment later.
+/// Coalesces bursts of changes into one write a moment later without churning Tasks on every keystroke.
+/// `flush()` runs any pending write immediately (e.g., when entering the background or terminating).
 @MainActor
 public final class Debouncer {
     private var task: Task<Void, Never>?
+    private var work: (@MainActor () -> Void)?
+    private var deadline: ContinuousClock.Instant?
     private let delay: Duration
     public init(_ delay: Duration = .seconds(1)) { self.delay = delay }
 
     public func run(_ work: @escaping @MainActor () -> Void) {
-        task?.cancel()
-        task = Task { [delay] in
-            try? await Task.sleep(for: delay)
-            guard !Task.isCancelled else { return }
-            work()
+        self.work = work
+        self.deadline = ContinuousClock.now + delay
+        guard task == nil else { return }
+        task = Task { [weak self] in
+            while let self, let target = self.deadline {
+                try? await Task.sleep(until: target, clock: .continuous)
+                guard !Task.isCancelled else { return }
+                if let latest = self.deadline, ContinuousClock.now < latest { continue }
+                self.fire()
+                return
+            }
         }
+    }
+
+    public func flush() {
+        guard work != nil else { return }
+        task?.cancel()
+        fire()
+    }
+
+    public func cancel() {
+        task?.cancel()
+        task = nil
+        work = nil
+        deadline = nil
+    }
+
+    private func fire() {
+        task = nil
+        deadline = nil
+        let pending = work
+        work = nil
+        pending?()
     }
 }
 

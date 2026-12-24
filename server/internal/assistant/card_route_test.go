@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // chainPermission is an ordinary permission (no owner's word in it) raised by agent box/session.
@@ -113,6 +114,47 @@ func TestChainCardClimbsToMainAndNeverReachesTheOwner(t *testing.T) {
 	s.fleet.mu.Unlock()
 }
 
+// #38697: a conversation that takes no message at all is passed without a hold and never sent the card; with none left
+// above, the owner gets the card and why, not main for good. One that takes a message again is asked again.
+func TestChainCardPassesConversationsThatTakeNoMessage(t *testing.T) {
+	s := custodyWorld(t)
+	f := s.hub.(*fakeHub)
+	f.mu.Lock()
+	f.known["main"] = true // a conversation the computer has: it takes resume_only messages when it takes any
+	f.mu.Unlock()
+	s.relays.setup.Unreachable().Note("lead", proto.CodeAgyChannelRequired) // it refused a message earlier
+	refuseSendsTo(f, "main", &rpc.Error{Code: proto.CodeAgyChannelRequired, Message: "sign in again"})
+	toLead, ix := relayTries(f, "lead"), chainPermission("ix_dead", "by-research")
+	p := pendingCard(s, ix)
+	if !s.routeOnChain(ix) {
+		t.Fatal("a dispatched agent's ordinary card did not go on its custody chain")
+	}
+	if s.askTick(time.Now().Add(time.Minute)); chainCardAt(s, p) != "research" {
+		t.Fatal("the card did not wait its hold with research, which only had not answered yet")
+	}
+	s.fleet.mu.Lock()
+	p.route.work = "todo_w" // its open review (#38803): the owner's answer is that task's decision
+	s.fleet.mu.Unlock()
+	s.askTick(time.Now().Add(askHoldFor + time.Minute))
+	waitFor(t, "the owner gets the card main refused", func() bool { _, _, _, told, _ := chainState(s, p); return told })
+	s.fleet.mu.Lock()
+	reason, held, todo := p.ix.Delegate, p.ix.Delegating || p.route != nil, s.askUp.escalated[ix.ID].todo
+	s.fleet.mu.Unlock()
+	if reason == nil || reason.Reason == "" || held || todo != "todo_w" || len(triesOf(f, toLead)) != 0 {
+		t.Fatalf("delegate %+v, still held %v, task %q, sends to lead %v: want the owner's with a reason and its task, lead never sent it", reason, held, todo, triesOf(f, toLead))
+	}
+	refuseSendsTo(f, "main", nil)
+	s.relayOrQueue(context.Background(), "main", relayMsg{From: "research", FromTitle: "Research", Tool: "conversation_send", Text: "hello", At: time.Now().UTC()})
+	waitFor(t, "main takes a message again", func() bool { return !s.relays.setup.Unreachable().Has("main") })
+	again := pendingCard(s, chainPermission("ix_again", "by-research"))
+	s.routeOnChain(again.ix)
+	s.askTick(time.Now().Add(askHoldFor + time.Minute))
+	waitFor(t, "the next card passes lead to main", func() bool { return chainCardAt(s, again) == "main" })
+	if _, _, _, told, _ := chainState(s, again); told {
+		t.Fatal("main took messages again, yet the next card skipped it")
+	}
+}
+
 // chainCardAt is where chain card p waits.
 func chainCardAt(s *Service, p *pending) string {
 	at, _, _, _, _ := chainState(s, p)
@@ -132,7 +174,7 @@ func TestChainCardsReachABusyRungInItsTurn(t *testing.T) {
 		msg := routedCardRelay(ix, cardAgentPermission, held, prompts.RoutedCard{})
 		msg.CardRouted = true
 		cards, queue = append(cards, p), append(queue, msg)
-		s.a2aInTurn.Hold("research", "card:"+id, time.Now(), inTurnNote{card: id, at: msg.At, text: "card " + id, relayed: true})
+		s.a2aInTurn.Hold("research", "card:"+id, time.Now(), inTurnNote{Card: id, At: msg.At, Text: "card " + id, Relayed: true})
 	}
 	s.relays.mu.Lock()
 	s.relayLocked(context.Background())
@@ -382,19 +424,18 @@ func TestCapabilityDecidesBeforeACard(t *testing.T) {
 	d := newFleetDevs()
 	d.add("box", "Box")
 	d.setSessions("box", []proto.Session{
-		{MachineID: "box", SessionID: "by-main", PermissionMode: "default"},
+		{MachineID: "box", SessionID: "by-main", PermissionMode: "default", Cwd: "project"},
 		{MachineID: "box", SessionID: "by-hand", PermissionMode: "default"},
 	})
 	s := withSettings(t, f, New(Options{Hub: f, Devices: d, Logf: testLogf(t)}))
 	setSettings(t, s, func(v *Settings) { v.Main = "main" })
-	ctx := context.Background()
+	ctx := t.Context()
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}
 	s.recordSubagentLink("box", "by-main", "server", "main", proto.SubagentOriginA2A)
 	card := func(session string, kind, tool, input string) proto.Interaction {
-		return proto.Interaction{ID: "ix_" + tool, MachineID: "box", SessionID: session, Kind: kind, ToolName: tool,
-			ToolInput: json.RawMessage(input)}
+		return proto.Interaction{ID: "ix_" + tool, MachineID: "box", SessionID: session, Kind: kind, ToolName: tool, ToolInput: json.RawMessage(input)}
 	}
 	for _, tc := range []struct {
 		name    string
@@ -404,12 +445,17 @@ func TestCapabilityDecidesBeforeACard(t *testing.T) {
 		{"web read", card("by-main", proto.IxPermission, "WebFetch", `{"url":"https://example.com"}`), true},
 		{"report", card("by-main", proto.IxPermission, "mcp__persona__a2a_report", `{}`), true},
 		{"report with no supervisor", card("by-main", proto.IxPermission, "mcp__persona__report_to_supervisor", `{}`), false},
-		{"read-only command", card("by-main", proto.IxPermission, "Bash", `{"command":"ls"}`), true},
+		{"read-only command", proto.Interaction{MachineID: "box", SessionID: "by-main", Kind: proto.IxPermission, ToolName: "Bash", ReadPathsVerified: true, ToolInput: json.RawMessage(`{"command":"ls"}`)}, true},
+		{"read-only command the computer did not check", card("by-main", proto.IxPermission, "Bash", `{"command":"ls"}`), false},
+		{"drifted loop", proto.Interaction{MachineID: "box", SessionID: "by-main", Kind: proto.IxPermission, ToolName: "Bash", Cwd: "other", LoopPathsVerified: true, ReadPathsVerified: true, ToolInput: json.RawMessage(`{"command":"for f in a; do cat $f; done"}`)}, false},
+		{"unverified command", proto.Interaction{MachineID: "box", SessionID: "by-main", Kind: proto.IxPermission, ToolName: "Bash", Cwd: "project", WorkspaceWriteVerified: true, ToolInput: json.RawMessage(`{"command":"rm file"}`)}, false},
+		{"external claims", proto.Interaction{MachineID: "box", SessionID: "by-main", Kind: proto.IxPermission, Agent: "codex", ToolName: "Edit", Cwd: "project", LoopPathsVerified: true, WorkspaceWriteVerified: true, ToolInput: json.RawMessage(`{"file_path":"draft"}`)}, false},
+		{"verified edit", proto.Interaction{MachineID: "box", SessionID: "by-main", Kind: proto.IxPermission, ToolName: "Edit", Cwd: "project", ToolInput: json.RawMessage(`{"file_path":"a.go"}`), WorkspaceWriteVerified: true}, true},
 		{"write", card("by-main", proto.IxPermission, "Edit", `{"file_path":"a.go"}`), false},
 		{"plan", card("by-main", proto.IxPlan, "ExitPlanMode", `{}`), false},
 		{"started by hand", card("by-hand", proto.IxPermission, "WebFetch", `{"url":"https://example.com"}`), false},
 	} {
-		r, decided, err := s.capabilityDecide(ctx, tc.ix)
+		r, decided, err := s.capabilityDecide(ctx, tc.ix, new(bool))
 		if err != nil || decided != tc.decided {
 			t.Errorf("%s: decided=%v err=%v, want decided=%v", tc.name, decided, err, tc.decided)
 			continue

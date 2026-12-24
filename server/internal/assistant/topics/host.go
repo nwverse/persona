@@ -7,33 +7,40 @@
 // reads of the to-do and direction state stays in the root beside that state (the conversation_topics_todo_*.go
 // files), and so do the root's integration tests of the topics.
 //
+// Automatic organization is the only scheduling this component derives from conversation events. Its setting gates
+// every automatic pass and retry: while off, no automatic job starts and no automatic organization write is
+// committed. Board reads, list summaries and filters, owner edits and an explicit refresh stay available, and
+// restarting the component leaves the stored board's read projections unchanged.
+//
 //persona:layer application
 package topics
 
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/memorybridge"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Host is what the topics take from the rest of the assistant: the platform's base and routes, and what they ask of
 // the other parts, each the root Service's member it names (docs/server/architecture.md "The assistant root
-// package"). The root's topics_wire.go implements it.
+// package"). kernel/assembly's topics Host adapter implements it.
 type Host interface {
 	platform.Base
 	platform.Routes
 
-	// AssistantID is the assistant's own id, which a topic's source link names (Service.id).
-	AssistantID() string
+	// ConversationLink is the assistant's link to a conversation, which a topic's source link extends
+	// (logicalhistory.Component.ConversationLink).
+	ConversationLink(session, machine string) string
 	// AutoOn says whether the topics are organized after settled turns (Service.conversationTopicsAutoOn).
 	AutoOn(ctx context.Context) bool
 	// ContextOn says whether the open topics go into <persona-context> and compaction recovery
@@ -43,18 +50,14 @@ type Host interface {
 	ConversationEvent(ctx context.Context, conversation string, ev any)
 	// HistoryEligible says whether durable history keeps machine's conversation sid (Service.historyEligible).
 	HistoryEligible(ctx context.Context, machine string, sid string) bool
-	// HistoryNotReady says whether err of a history read means the history is not ready yet, so the organization
-	// retries instead of failing (the root's isConversationTopicHistoryNotReady).
-	HistoryNotReady(ctx context.Context, err error) bool
 	// HistorySession is machine's session sid as it lists it; false when it lists none (Service.historySession).
 	HistorySession(ctx context.Context, machine string, sid string) (proto.Session, bool)
 	// IsBackgroundSession says whether id is a background conversation (Service.isBackgroundSession).
 	IsBackgroundSession(ctx context.Context, id string) bool
 	// IsGuest says whether machine's session is a guest's (Service.isGuest).
 	IsGuest(ctx context.Context, machine string, session string) bool
-	// Launcher is the launcher the settings name, which a conversation with no engine of its own is adopted under
-	// (Service.conversationTopicLauncher).
-	Launcher(ctx context.Context) string
+	// KnowledgeModel provides the configured knowledge model for automatic organization.
+	KnowledgeModel() JSONModel
 	// LogicalChanged tells the logical conversations' readers that one changed (Service.logicalChanged).
 	LogicalChanged()
 	// LogicalConversationSpace is the space logical conversation c runs in; false when it is not known
@@ -65,21 +68,16 @@ type Host interface {
 	// LogicalHistoryPage is a page of logical conversation c's history, read through st
 	// (Service.logicalHistoryPage).
 	LogicalHistoryPage(ctx context.Context, st LogicalStore, c *db.LogicalConversation, p durablehistory.Params) (durablehistory.Page, error)
-	// Models is the models component, for the launchers' agents and the topics' model (Service.models).
-	Models() *models.Component
 	// NoteSpace notes the space machine's conversation id runs in, from its listed row or as the main
 	// conversation's; false when it is neither (Service.conversationTopicNoteSpace).
 	NoteSpace(ctx context.Context, machine string, id string, row proto.Session, listed bool) bool
 	// Persistent says whether the board of machine's conversation id outlives the conversation
 	// (Service.conversationTopicBoardPersistent).
 	Persistent(ctx context.Context, machine string, id string) bool
-	// PhysicalAliases are the ids machine's conversations are kept under, its own first (Service.physicalAliases).
+	// PhysicalAliases lists all ids for the physical machine (Service.physicalAliases).
 	PhysicalAliases(machine string) []string
 	// PhysicalHistoryCall is a history call to machine (Service.physicalHistoryCall).
 	PhysicalHistoryCall(ctx context.Context, machine string, method string, p any, out any) error
-	// PhysicalLogicalConversation is the logical conversation machine's session belongs to, read through st; nil
-	// without one (Service.physicalLogicalConversation).
-	PhysicalLogicalConversation(ctx context.Context, st LogicalStore, machine string, session string) (*db.LogicalConversation, error)
 	// PhysicalSameMachine says whether two machine ids name one physical machine (Service.physicalSameMachine).
 	PhysicalSameMachine(a string, b string) bool
 	// RecoverySpace is the space a compaction recovery hook belongs to; false when the topics stay out of it
@@ -87,6 +85,9 @@ type Host interface {
 	RecoverySpace(ctx context.Context, p assistantwire.ContextParams) (string, bool)
 	// RequestMachine is the machine a request's conversation id runs on (Service.conversationTopicRequestMachine).
 	RequestMachine(ctx context.Context, id string) string
+	// SourceExecutionIdentity identifies the session's original engine for adoption, falling back to the
+	// configured launcher when the listed session has no usable identity.
+	SourceExecutionIdentity(ctx context.Context, machine string, row proto.Session, listed bool) string
 	// SpaceConversationOnMachine is conversation id on machine, within the space in names
 	// (Service.spaceConversationOnMachine).
 	SpaceConversationOnMachine(ctx context.Context, machine string, id string, in *string) (proto.Session, error)
@@ -129,7 +130,14 @@ type LogicalStore interface {
 // Component is the topics on a Host, with the state the Service held before the move: the change events waiting to
 // be told, the organization's workers, and the model a test may supply.
 type Component struct {
-	host Host
+	host        Host
+	bridge      *memorybridge.Service
+	spaceDomain func(context.Context, string) string
+	outward     func(context.Context, string, string) bool
+	feedbackSem chan struct{}
+	// feedbackWG joins the bounded asynchronous topic-close writes in tests;
+	// production never waits on it from a request path.
+	feedbackWG sync.WaitGroup
 
 	// conversationTopicEvents are the boards' change events, coalesced per conversation (conversation_topics_routes.go).
 	conversationTopicEvents conversationTopicNotifications
@@ -140,4 +148,18 @@ type Component struct {
 }
 
 // New is the topics on h, with no job running and no change waiting to be told, as the Service's fields were.
-func New(h Host) *Component { return &Component{host: h} }
+func New(h Host, opts ...BridgeOption) *Component {
+	cfg := bridgeConfig{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return &Component{
+		host:        h,
+		bridge:      newMemoryBridge(h, cfg),
+		spaceDomain: cfg.spaceDomain,
+		outward:     cfg.outwardReader,
+		feedbackSem: make(chan struct{}, feedbackConcurrentMost),
+	}
+}

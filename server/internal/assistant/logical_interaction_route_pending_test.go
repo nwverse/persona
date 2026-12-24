@@ -44,7 +44,7 @@ func logicalAssistantFixture(t *testing.T) (*fleetTest, *logicalRouteMemStore) {
 	st := newLogicalRouteMemStore(ft, conv)
 	ft.d.add("mac", "Mac")
 	ft.s.setStore(func() Store { return st })
-	ft.s.devs = &logicalDevices{Devices: ft.d, s: ft.s}
+	ft.s.devs = logicalTestDevices(ft.d, ft.s)
 	ft.d.setSessions("mac", []proto.Session{{
 		MachineID: "mac",
 		SessionID: "agy-active-1",
@@ -135,7 +135,7 @@ func TestLogicalDetachedApprovalKeepsRoutePendingUntilResolved(t *testing.T) {
 
 	// Detach the card into approvalWaitingWindow (24h), as happens on owner message
 	// or when approvalInitialWait elapses.
-	ft.s.detachPendingApprovalsOnOwnerMessage("mac", "side-chat")
+	clarifyFlow.DetachPendingOnOwnerMessage(clarifyPortFor(ft.s), "mac", "side-chat")
 
 	select {
 	case res := <-done:

@@ -27,7 +27,7 @@ describe("DirectionStateText", () => {
   it("renders waiting tasks in calm neutral ink across zh-Hans, en, and ja without orange Working styling", async () => {
     const cases = [
       { locale: "zh-Hans" as const, pr: "等 PR 合并", reviewMerge: "等评审合并", external: "等外部进展", prereq: "等前置结果", generic: "待唤醒", working: "进行中" },
-      { locale: "en" as const, pr: "Waiting for PR merge", reviewMerge: "Waiting for review or merge", external: "Waiting on external update", prereq: "Waiting on", generic: "Waiting", working: "Working" },
+      { locale: "en" as const, pr: "Waiting for PR merge", reviewMerge: "Waiting for review or merge", external: "Waiting on external update", prereq: "Waiting on a prerequisite", generic: "Waiting", working: "Working" },
       { locale: "ja" as const, pr: "PR のマージ待ち", reviewMerge: "レビュー・マージ待ち", external: "外部の進展待ち", prereq: "結果待ち", generic: "待機中", working: "作業中" },
     ];
     for (const tc of cases) {
@@ -54,6 +54,35 @@ describe("DirectionStateText", () => {
         expect(el.className).toContain("text-ink-2");
         expect(el.className).not.toContain("text-orange");
       }
+    }
+  });
+  it("applies right-aligned locale-sized flex-basis slots only when aligned is set", async () => {
+    const cases = [
+      { locale: "zh-Hans" as const, basis: "basis-[3.75rem]", label: "等外部进展" },
+      { locale: "en" as const, basis: "basis-[5.25rem]", label: "Waiting on external update" },
+      { locale: "ja" as const, basis: "basis-[4.75rem]", label: "外部の進展待ち" },
+    ];
+    for (const tc of cases) {
+      await initI18n(tc.locale);
+      act(() => root.render(
+        <div key={tc.locale}>
+          <DirectionStateText state="waiting" waitKind="external_event" />
+          <DirectionStateText state="waiting" waitKind="external_event" aligned />
+        </div>,
+      ));
+      const [plain, aligned] = [...host.querySelectorAll<HTMLElement>("[data-task-state]")];
+      expect(plain!.className.split(/\s+/)).toContain("shrink-0");
+      expect(plain!.className).not.toContain("text-right");
+      expect(plain!.getAttribute("title")).toBeNull();
+
+      const alignedClasses = aligned!.className.split(/\s+/);
+      expect(alignedClasses).toContain("text-right");
+      expect(alignedClasses).toContain("min-w-0");
+      expect(alignedClasses).toContain("shrink");
+      expect(alignedClasses).toContain("truncate");
+      expect(alignedClasses).toContain(tc.basis);
+      expect(alignedClasses).not.toContain("shrink-0");
+      expect(aligned!.getAttribute("title")).toBe(tc.label);
     }
   });
 });

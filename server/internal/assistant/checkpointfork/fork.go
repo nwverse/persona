@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -33,6 +34,7 @@ type checkpointStartParams struct {
 	ReadOnly        bool                      `json:"readonly,omitempty"`
 	EnforceReadonly bool                      `json:"enforce_readonly,omitempty"`
 	Orchestrator    *proto.OrchestratorConfig `json:"orchestrator,omitempty"`
+	ModelSource     *modelhttp.Source         `json:"model_source,omitempty"`
 }
 
 type checkpointStartResult struct {
@@ -54,6 +56,9 @@ func (c *Component) Fork(ctx context.Context, machine, session string, in assist
 	sid := strings.TrimSpace(session)
 	if mid == "" || sid == "" {
 		return out, apiErrorf(http.StatusBadRequest, "invalid_request", "machine and session are required")
+	}
+	if _, forkable := c.host.Forks(ctx, mid, sid); !forkable { // the owner's own feature: no private-chat visitor's session
+		return out, apiErrorf(http.StatusConflict, "visitor_session", "this session is a private-chat visitor's (or whose it is cannot be told yet), so it cannot be forked")
 	}
 	if in.Turn < 0 {
 		return out, apiErrorf(http.StatusBadRequest, "invalid_request", "turn must be positive")
@@ -85,11 +90,7 @@ func (c *Component) Fork(ctx context.Context, machine, session string, in assist
 		if existing, err := c.lookupForkByIdempotencyKey(ctx, mid, key); err != nil {
 			return out, err
 		} else if existing != nil {
-			out.Fork = *existing
-			if row, ok := c.host.Session(ctx, mid, string(existing.CandidateSessionID)); ok {
-				out.Session = row
-			}
-			return out, nil
+			return c.forkResponseWithSession(ctx, mid, *existing), nil
 		}
 	}
 	cctx := context.WithoutCancel(ctx)
@@ -175,14 +176,29 @@ func (c *Component) Fork(ctx context.Context, machine, session string, in assist
 	if launch.ReadOnly {
 		permission = "plan"
 	}
+	parentTodo := strings.TrimSpace(string(in.ParentTodoID))
+	src := modelhttp.Source{Role: "task_agent", Todo: parentTodo}.Safe()
+	if src.Todo == "" {
+		if inherited := c.host.ConversationModelSource(cctx, mid, sid); inherited.Todo != "" || inherited.Routine != "" {
+			src = modelhttp.Source{Role: "task_agent", Todo: inherited.Todo, Routine: inherited.Routine}.Safe()
+		}
+	}
 	startParams := checkpointStartParams{
 		Cwd: nodeRes.Path, Prompt: handoff, TabName: clipRunes(title, 60), Title: title,
 		Launcher: launch.Launcher, Runtime: launch.Runtime, Channel: launch.Channel, Model: launch.Model,
 		Effort: launch.Effort, PermissionMode: permission, ReadOnly: launch.ReadOnly, EnforceReadonly: launch.ReadOnly,
+		ModelSource: &src,
 	}
 	if launch.Orchestrator != (proto.OrchestratorConfig{}) {
 		orch := launch.Orchestrator
 		startParams.Orchestrator = &orch
+	}
+	if sl, ok := c.host.(interface {
+		CheckStopLossStart(ctx context.Context, todoID, machine, launcher, model string) error
+	}); ok {
+		if err := sl.CheckStopLossStart(cctx, strings.TrimSpace(string(in.ParentTodoID)), mid, launch.Launcher, launch.Model); err != nil {
+			return out, newAPIError(http.StatusConflict, proto.CodeStopLossBlocked, err)
+		}
 	}
 	startCtx, cancelStart := context.WithTimeout(cctx, startWait)
 	var started checkpointStartResult
@@ -209,7 +225,9 @@ func (c *Component) Fork(ctx context.Context, machine, session string, in assist
 	if err != nil {
 		if key != "" {
 			if existing, lookupErr := c.lookupForkByIdempotencyKey(cctx, mid, key); lookupErr == nil && existing != nil {
-				return assistantwire.CheckpointForkResponse{Fork: *existing, Session: started.Session}, nil
+				// The deferred cleanup stops this losing candidate and removes its worktree; point the caller at the
+				// winner's record and session instead.
+				return c.forkResponseWithSession(cctx, mid, *existing), nil
 			}
 		}
 		return out, err
@@ -218,8 +236,18 @@ func (c *Component) Fork(ctx context.Context, machine, session string, in assist
 	return assistantwire.CheckpointForkResponse{Fork: *saved, Session: started.Session}, nil
 }
 
+// forkResponseWithSession returns a persisted fork record with its candidate session when the host still knows it.
+func (c *Component) forkResponseWithSession(ctx context.Context, mid string, rec assistantwire.CheckpointFork) assistantwire.CheckpointForkResponse {
+	out := assistantwire.CheckpointForkResponse{Fork: rec}
+	if row, ok := c.host.Session(ctx, mid, string(rec.CandidateSessionID)); ok {
+		out.Session = row
+	}
+	return out
+}
+
 // Resolve adopts or discards a candidate. Adopt may link the candidate to a parent to-do and, with
-// discard_siblings, stop and clean up the other active candidates forked from the same checkpoint.
+// discard_siblings, stop and clean up the other active candidates forked from the same checkpoint. Both actions claim
+// the candidate record before any side effect so concurrent resolutions cannot delete work an adoption retained.
 func (c *Component) Resolve(ctx context.Context, machine, session string, in assistantwire.CheckpointForkResolveRequest) (assistantwire.CheckpointForkResolveResponse, error) {
 	var out assistantwire.CheckpointForkResolveResponse
 	if rewind, _ := c.host.LabsOn(ctx); !rewind {
@@ -257,92 +285,147 @@ func (c *Component) Resolve(ctx context.Context, machine, session string, in ass
 	}
 	cctx := context.WithoutCancel(ctx)
 	now := time.Now().UTC()
-	switch in.Action {
-	case assistantwire.CheckpointForkResolveAdopt:
-		if rec.State == assistantwire.CheckpointForkDiscarded {
-			return out, newAPIError(http.StatusConflict, "fork_already_discarded", errors.New("the candidate was already discarded"))
-		}
-		if rec.State == assistantwire.CheckpointForkAdopted {
-			out.Fork = *rec
-			if rec.ParentTodoID != "" {
-				out.LinkedTodoID = rec.ParentTodoID
+	for attempt := 0; attempt < 2; attempt++ {
+		switch in.Action {
+		case assistantwire.CheckpointForkResolveAdopt:
+			if rec.State == assistantwire.CheckpointForkDiscarded {
+				return out, newAPIError(http.StatusConflict, "fork_already_discarded", errors.New("the candidate was already discarded"))
 			}
-			return out, nil
-		}
-		next := *rec
-		parentTodo := strings.TrimSpace(string(in.ParentTodoID))
-		if parentTodo == "" {
-			parentTodo = string(rec.ParentTodoID)
-		}
-		if parentTodo != "" {
-			if err := c.host.LinkTodoAgent(cctx, parentTodo, string(rec.MachineID), string(rec.CandidateSessionID), rec.Title, rec.WorktreePath, rec.Runtime); err != nil {
-				return out, newAPIError(http.StatusConflict, "todo_unavailable", err)
+			if rec.State == assistantwire.CheckpointForkAdopted {
+				out.Fork = *rec
+				if rec.ParentTodoID != "" {
+					out.LinkedTodoID = rec.ParentTodoID
+				}
+				return out, nil
 			}
-			next.ParentTodoID = assistantwire.CheckpointForkTodoID(parentTodo)
-			out.LinkedTodoID = next.ParentTodoID
+		case assistantwire.CheckpointForkResolveDiscard:
+			if rec.State == assistantwire.CheckpointForkDiscarded {
+				out.Fork = *rec
+				return out, nil
+			}
+			if rec.State == assistantwire.CheckpointForkAdopted {
+				return out, newAPIError(http.StatusConflict, "fork_already_adopted", errors.New("the candidate was already adopted"))
+			}
+		default:
+			return out, apiErrorf(http.StatusBadRequest, "invalid_action", "action must be adopt or discard")
 		}
-		next.State = assistantwire.CheckpointForkAdopted
-		next.UpdatedAt = now
-		saved, err := c.putFork(cctx, next, rec.Revision)
+		claimed, token, err := c.claimResolution(cctx, string(rec.ID), rec.Revision, now)
 		if err != nil {
-			return out, err
+			if !isResolutionConflict(err) {
+				return out, err
+			}
+			fresh, lookupErr := c.lookupFork(cctx, string(rec.ID))
+			if lookupErr != nil {
+				return out, lookupErr
+			}
+			if fresh == nil {
+				return out, apiErrorf(http.StatusNotFound, "checkpoint_fork_not_found", "no fork record with that id")
+			}
+			rec = fresh
+			continue
 		}
-		out.Fork = *saved
-		if in.DiscardSiblings {
-			siblings, err := c.listForksBySource(cctx, string(saved.MachineID), string(saved.SourceSessionID), saved.SourceTurn)
+		if in.Action == assistantwire.CheckpointForkResolveAdopt {
+			next := *claimed
+			parentTodo := strings.TrimSpace(string(in.ParentTodoID))
+			if parentTodo == "" {
+				parentTodo = string(claimed.ParentTodoID)
+			}
+			if parentTodo != "" {
+				if err := c.host.LinkTodoAgent(cctx, parentTodo, string(claimed.MachineID), string(claimed.CandidateSessionID), claimed.Title, claimed.WorktreePath, claimed.Runtime); err != nil {
+					c.releaseResolution(cctx, *claimed, token)
+					return out, newAPIError(http.StatusConflict, "todo_unavailable", err)
+				}
+				next.ParentTodoID = assistantwire.CheckpointForkTodoID(parentTodo)
+				out.LinkedTodoID = next.ParentTodoID
+			}
+			next.State = assistantwire.CheckpointForkAdopted
+			next.UpdatedAt = now
+			saved, err := c.putFork(cctx, next, claimed.Revision)
 			if err != nil {
-				c.host.Logf("checkpoint fork: list siblings: %v", err)
-			}
-			for i := range siblings {
-				sib := siblings[i]
-				if sib.ID == saved.ID || sib.State != assistantwire.CheckpointForkActive {
-					continue
+				if isResolutionConflict(err) {
+					if fresh, lookupErr := c.lookupFork(cctx, string(claimed.ID)); lookupErr == nil && fresh != nil && fresh.State == assistantwire.CheckpointForkAdopted {
+						saved = fresh
+						if fresh.ParentTodoID != "" {
+							out.LinkedTodoID = fresh.ParentTodoID
+						}
+					} else {
+						return out, err
+					}
+				} else {
+					return out, err
 				}
-				discarded, ok := c.discardSibling(cctx, sib, now)
-				if ok {
-					out.Discarded = append(out.Discarded, discarded)
+			}
+			out.Fork = *saved
+			if in.DiscardSiblings {
+				siblings, err := c.listForksBySource(cctx, string(saved.MachineID), string(saved.SourceSessionID), saved.SourceTurn)
+				if err != nil {
+					c.host.Logf("checkpoint fork: list siblings: %v", err)
+				}
+				for i := range siblings {
+					sib := siblings[i]
+					if sib.ID == saved.ID || sib.State != assistantwire.CheckpointForkActive {
+						continue
+					}
+					discarded, ok := c.discardSibling(cctx, sib, now)
+					if ok {
+						out.Discarded = append(out.Discarded, discarded)
+					}
 				}
 			}
-		}
-		return out, nil
-	case assistantwire.CheckpointForkResolveDiscard:
-		if rec.State == assistantwire.CheckpointForkDiscarded {
-			out.Fork = *rec
 			return out, nil
 		}
-		if rec.State == assistantwire.CheckpointForkAdopted {
-			return out, newAPIError(http.StatusConflict, "fork_already_adopted", errors.New("the candidate was already adopted"))
-		}
-		c.stopCandidate(cctx, string(rec.MachineID), string(rec.CandidateSessionID))
-		if err := c.discardWorktree(cctx, string(rec.MachineID), rec.WorktreePath, rec.Branch, rec.Root); err != nil {
+		c.stopCandidate(cctx, string(claimed.MachineID), string(claimed.CandidateSessionID))
+		if err := c.discardWorktree(cctx, string(claimed.MachineID), claimed.WorktreePath, claimed.Branch, claimed.Root); err != nil {
+			c.releaseResolution(cctx, *claimed, token)
 			return out, err
 		}
-		next := *rec
+		next := *claimed
 		next.State = assistantwire.CheckpointForkDiscarded
 		next.UpdatedAt = now
-		saved, err := c.putFork(cctx, next, rec.Revision)
+		saved, err := c.putFork(cctx, next, claimed.Revision)
 		if err != nil {
+			if isResolutionConflict(err) {
+				if fresh, lookupErr := c.lookupFork(cctx, string(claimed.ID)); lookupErr == nil && fresh != nil {
+					switch fresh.State {
+					case assistantwire.CheckpointForkDiscarded:
+						out.Fork = *fresh
+						return out, nil
+					case assistantwire.CheckpointForkAdopted:
+						return out, newAPIError(http.StatusConflict, "fork_already_adopted", errors.New("the candidate was already adopted"))
+					}
+				}
+			}
 			return out, err
 		}
 		out.Fork = *saved
 		return out, nil
-	default:
-		return out, apiErrorf(http.StatusBadRequest, "invalid_action", "action must be adopt or discard")
 	}
+	return out, newAPIError(http.StatusConflict, "checkpoint_fork_conflict", errors.New("the candidate is already being resolved"))
 }
 
 func (c *Component) discardSibling(ctx context.Context, sib assistantwire.CheckpointFork, now time.Time) (assistantwire.CheckpointFork, bool) {
-	c.stopCandidate(ctx, string(sib.MachineID), string(sib.CandidateSessionID))
-	if err := c.discardWorktree(ctx, string(sib.MachineID), sib.WorktreePath, sib.Branch, sib.Root); err != nil {
-		c.host.Logf("checkpoint fork: discard sibling %s: %v", sib.ID, err)
+	claimed, token, err := c.claimResolution(ctx, string(sib.ID), sib.Revision, now)
+	if err != nil {
+		c.host.Logf("checkpoint fork: claim sibling %s: %v", shortID(string(sib.ID)), err)
 		return assistantwire.CheckpointFork{}, false
 	}
-	next := sib
+	c.stopCandidate(ctx, string(claimed.MachineID), string(claimed.CandidateSessionID))
+	if err := c.discardWorktree(ctx, string(claimed.MachineID), claimed.WorktreePath, claimed.Branch, claimed.Root); err != nil {
+		c.releaseResolution(ctx, *claimed, token)
+		c.host.Logf("checkpoint fork: discard sibling %s: %v", shortID(string(claimed.ID)), err)
+		return assistantwire.CheckpointFork{}, false
+	}
+	next := *claimed
 	next.State = assistantwire.CheckpointForkDiscarded
 	next.UpdatedAt = now
-	saved, err := c.putFork(ctx, next, sib.Revision)
+	saved, err := c.putFork(ctx, next, claimed.Revision)
 	if err != nil {
-		c.host.Logf("checkpoint fork: mark sibling %s discarded: %v", sib.ID, err)
+		if isResolutionConflict(err) {
+			if fresh, lookupErr := c.lookupFork(ctx, string(claimed.ID)); lookupErr == nil && fresh != nil && fresh.State == assistantwire.CheckpointForkDiscarded {
+				return *fresh, true
+			}
+		}
+		c.host.Logf("checkpoint fork: mark sibling %s discarded: %v", shortID(string(claimed.ID)), err)
 		return assistantwire.CheckpointFork{}, false
 	}
 	return *saved, true

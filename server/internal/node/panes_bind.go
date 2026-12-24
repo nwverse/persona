@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
@@ -174,7 +175,7 @@ func (n *Node) processSession(pane string) string {
 
 // bindPane records which session runs in a pane (from start() and from hook events).
 func (n *Node) bindPane(pane, id string) {
-	if pane == "" || (!validID(id) && !isCursorSessionID(id)) {
+	if pane == "" || (!validID(id) && !cursor.EIsCursorSessionID(id)) {
 		return
 	}
 	n.mu.Lock()
@@ -183,11 +184,12 @@ func (n *Node) bindPane(pane, id string) {
 	}
 	previous := n.panes[pane]
 	if previous != id {
-		n.revokePaneReportsLocked(pane)
+		n.readonlyRegistryLocked().RevokePane(pane)
 	}
 	for oldPane, oldID := range n.panes {
 		if oldPane != pane && oldID == id {
 			delete(n.panes, oldPane)
+			n.readonlyRegistryLocked().RevokePane(oldPane)
 		}
 	}
 	n.panes[pane] = id
@@ -225,7 +227,7 @@ func (n *Node) forgetPane(pane string) {
 	}
 	n.mu.Lock()
 	delete(n.panes, pane)
-	n.revokePaneReportsLocked(pane)
+	n.readonlyRegistryLocked().RevokePane(pane)
 	n.mu.Unlock()
 	if n.state != nil {
 		n.state.forgetPane(pane)

@@ -13,6 +13,8 @@ import { createOpencodeCompanion } from '../lib/companion.js'
 import { createSupervisionStore } from '../lib/supervision.js'
 
 const cases = JSON.parse(readFileSync(fileURLToPath(new URL('../../../spec/fixtures/runtime-policy-rotation/cases.json', import.meta.url)), 'utf8')).cases
+// Windows keeps a worker's cwd locked for a moment after the process exits.
+const removeHome = (home) => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 
 function catalog() {
   const db = new DatabaseSync(':memory:')
@@ -61,7 +63,7 @@ async function fixture(t, { home = mkdtempSync(join(tmpdir(), 'opencode-rotate-'
   })
   let stopped = false
   const stop = async () => { if (!stopped) { stopped = true; await companion.stop() } }
-  t.after(async () => { await stop(); if (!keep) rmSync(home, { recursive: true, force: true }) })
+  t.after(async () => { await stop(); if (!keep) removeHome(home) })
   await companion.start(); await node.ready
   const calls = () => readFileSync(record, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse)
   const start = async (policy) => (await node.peer.call('session.start', { cwd, assistant: true, ...(policy ? { supervision_instructions: policy } : {}) })).session.session_id
@@ -162,8 +164,14 @@ test('a rotation that cannot start a session fails closed, sends nothing and kee
 test('a restarted companion keeps the native session and its policy, and reads the chain as one conversation', async (t) => {
   const db = catalog()
   const home = mkdtempSync(join(tmpdir(), 'opencode-rotate-restart-'))
-  t.after(() => rmSync(home, { recursive: true, force: true }))
-  const first = await fixture(t, { home, db, keep: true })
+  let first
+  let second
+  t.after(async () => {
+    await second?.stop()
+    await first?.stop()
+    removeHome(home)
+  })
+  first = await fixture(t, { home, db, keep: true })
   const id = await first.start('POLICY_A')
   await first.send(id, 'before', 'POLICY_A'); await first.settled(id)
   await first.send(id, 'after', 'POLICY_B'); await first.settled(id)
@@ -173,7 +181,7 @@ test('a restarted companion keeps the native session and its policy, and reads t
   db.session(id, first.cwd, 'Rotated conversation'); db.message(id, 1, 'user', 'before'); db.message(id, 2, 'assistant', 'reply one')
   db.session(native, first.cwd, 'Hidden native session'); db.message(native, 1, 'user', 'after'); db.message(native, 2, 'assistant', 'reply two')
 
-  const second = await fixture(t, { home, db, keep: true })
+  second = await fixture(t, { home, db, keep: true })
   await until('listed', () => second.node.last('runtime.sessions')?.sessions?.length > 0)
   const listed = second.node.last('runtime.sessions').sessions.map((row) => row.session_id)
   assert.ok(listed.includes(id))
@@ -194,12 +202,121 @@ test('a restarted companion keeps the native session and its policy, and reads t
 
 test('an unreadable native-session map refuses assistant conversations instead of resuming an old session', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'opencode-rotate-broken-'))
-  t.after(() => rmSync(home, { recursive: true, force: true }))
+  let f
+  t.after(async () => {
+    await f?.stop()
+    removeHome(home)
+  })
   mkdirSync(join(home, 'policies'), { recursive: true, mode: 0o700 })
   writeFileSync(join(home, 'policies', 'natives.json'), '{"kind":"persona-opencode-natives","version":1,"sessions":{"a":{"chain":["b"],"current":"b"}}}')
   const db = catalog()
-  const f = await fixture(t, { home, db, keep: true })
+  f = await fixture(t, { home, db, keep: true })
   assert.equal(f.node.hello.caps.supervision_policy, undefined, 'the probe fails closed on a broken map')
   db.session('ses_disk', f.cwd, 'Disk conversation')
   await assert.rejects(f.send('ses_disk', 'hello', ''), (error) => error.code === 'assistant_supervision_runtime')
+})
+
+test('rotated native chains keep live seq monotonic past accumulated v2 DB offsets without history ping-pong', async (t) => {
+  const db = catalog()
+  const f = await fixture(t, { db })
+  const id = await f.start('POLICY_A')
+  await f.send(id, 'turn one', 'POLICY_A')
+  await f.settled(id)
+
+  // First native segment persisted with sparse v2 SQLite seq far ahead of liveSeq.
+  db.session(id, f.cwd, 'Rotated sparse')
+  db.message(id, 10, 'user', 'turn one')
+  db.message(id, 50, 'assistant', 'reply one')
+
+  // Rotate to second native segment under POLICY_B: live seq must advance past segment 1's DB toSeq (50).
+  const rotated = await f.send(id, 'turn two', 'POLICY_B')
+  await f.settled(id)
+  assert.equal(rotated.context_reset, true)
+  const native2 = f.companion.live.get(id).native
+  assert.notEqual(native2, id)
+
+  const afterTurn2 = await f.node.peer.call('session.items', { session_id: id, limit: 50 })
+  const turn2History = afterTurn2.history
+  assert.match(turn2History, new RegExp(`^opencode:${id}:${native2}:live:[0-9a-f]{8}$`))
+  const turn2User = afterTurn2.items.find((it) => it.role === 'user' && it.text === 'turn two')
+  assert.ok(turn2User && turn2User.seq > 50, `rotated turn 2 user seq ${turn2User?.seq} must exceed segment 1 DB toSeq 50`)
+
+  // Persist segment 2 in DB with sparse seq 40 (accumulated chain toSeq = 50 + 40 = 90) and send Turn 3.
+  db.session(native2, f.cwd, 'Rotated seg 2')
+  db.message(native2, 15, 'user', 'turn two')
+  db.message(native2, 40, 'assistant', 'reply two')
+
+  await f.send(id, 'turn three', 'POLICY_B')
+  await f.settled(id)
+
+  const afterTurn3 = await f.node.peer.call('session.items', { session_id: id, limit: 50 })
+  assert.equal(afterTurn3.history, turn2History, 'follow-up turn on rotated segment must keep history stable')
+  const turn3User = afterTurn3.items.find((it) => it.role === 'user' && it.text === 'turn three')
+  assert.ok(turn3User && turn3User.seq > 90, `turn 3 user seq ${turn3User?.seq} must exceed accumulated chain DB toSeq 90`)
+  assert.ok(afterTurn3.to_seq > afterTurn2.to_seq)
+})
+
+test('rotated chain tracks current-segment revert consistently without falsely resetting liveMode after follow-up sends', async (t) => {
+  const db = catalog()
+  const f = await fixture(t, { db })
+  const id = await f.start('POLICY_A')
+  await f.send(id, 'segment one input', 'POLICY_A')
+  await f.settled(id)
+
+  // Segment 1 has no revert.
+  db.session(id, f.cwd, 'Rotated revert chain')
+  db.message(id, 10, 'user', 'segment one input')
+  db.message(id, 20, 'assistant', 'segment one reply')
+
+  // Rotate to segment 2 under POLICY_B and persist segment 2.
+  const rotated = await f.send(id, 'segment two input', 'POLICY_B')
+  await f.settled(id)
+  assert.equal(rotated.context_reset, true)
+  const native2 = f.companion.live.get(id).native
+  assert.notEqual(native2, id)
+  db.session(native2, f.cwd, 'Segment two')
+  db.message(native2, 10, 'user', 'segment two input')
+  db.message(native2, 20, 'assistant', 'segment two reply')
+
+  // External revert happens on the current (second) segment while segment 1 stays un-reverted.
+  db.db.prepare('update session_v2 set revert = ? where id = ?').run('{"messageID":"seg2-rev1"}', native2)
+  const reverted = await f.node.peer.call('session.items', { session_id: id, limit: 50 })
+  assert.match(reverted.history, new RegExp(`^opencode:${id}:${native2}:r[0-9a-f]{8}$`))
+  assert.equal(reverted.to_seq, 40)
+  assert.equal(f.companion.live.get(id).liveMode, false)
+
+  // Send a follow-up turn without yet flushing it to SQLite (delayed flush window).
+  // Idle reads must NOT mistake the unchanged segment-2 revert for a new external revert.
+  await f.send(id, 'after revert live turn', 'POLICY_B')
+  await f.settled(id)
+  assert.equal(f.companion.live.get(id).liveMode, true)
+
+  const liveAfterSend = await f.node.peer.call('session.items', { session_id: id, limit: 50 })
+  assert.match(liveAfterSend.history, new RegExp(`^opencode:${id}:${native2}:r[0-9a-f]{8}:live:[0-9a-f]{8}$`))
+  assert.ok(
+    liveAfterSend.items.some((it) => it.role === 'user' && it.text === 'after revert live turn'),
+    'delayed-flush live turn must not be dropped by a false revert mismatch on a rotated chain',
+  )
+  assert.ok(liveAfterSend.to_seq > 40)
+
+  // Repeat idle read: still stays on the exact same live history without resetting liveMode.
+  const secondIdleRead = await f.node.peer.call('session.items', { session_id: id, limit: 50 })
+  assert.equal(secondIdleRead.history, liveAfterSend.history)
+  assert.equal(secondIdleRead.to_seq, liveAfterSend.to_seq)
+  assert.equal(f.companion.live.get(id).liveMode, true)
+
+  // Rotating again to segment 3 (not yet flushed, then flushed without revert) keeps the chain revert key stable.
+  const rotated3 = await f.send(id, 'segment three input', '')
+  await f.settled(id)
+  assert.equal(rotated3.context_reset, true)
+  const native3 = f.companion.live.get(id).native
+  assert.notEqual(native3, native2)
+  const seg3PreFlush = await f.node.peer.call('session.items', { session_id: id, limit: 50 })
+  assert.equal(f.companion.live.get(id).liveMode, true)
+  assert.ok(seg3PreFlush.items.some((it) => it.role === 'user' && it.text === 'segment three input'))
+
+  db.session(native3, f.cwd, 'Segment three')
+  const seg3PostRow = await f.node.peer.call('session.items', { session_id: id, limit: 50 })
+  assert.equal(seg3PostRow.history, seg3PreFlush.history)
+  assert.equal(f.companion.live.get(id).liveMode, true)
 })

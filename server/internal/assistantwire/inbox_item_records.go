@@ -6,6 +6,16 @@ import (
 	"github.com/nwverse/persona/server/internal/connectorwire"
 )
 
+// InboxExternalReview is stored with a source move and omitted from client lists. Before recipient resolution
+// the empty session holds the deadline but grants no write access.
+type InboxExternalReview struct {
+	SessionRef
+	EventKey     string    `json:"event_key"`
+	SourceCursor string    `json:"source_cursor"`
+	Generation   uint64    `json:"generation"`
+	DeadlineAt   time.Time `json:"deadline_at"`
+}
+
 // InboxConnector is an item's thread in a connector and how it is answered.
 type InboxConnector struct {
 	ReleaseEntity *connectorwire.ReleaseEntity `json:"release_entity,omitempty"`
@@ -29,6 +39,14 @@ type InboxConnector struct {
 	RuleTier string `json:"rule_tier,omitempty"`
 	// OwnerAssigned preserves a source-verified responsibility card's sender-mute exception.
 	OwnerAssigned bool `json:"owner_assigned,omitempty"`
+	// ContentCoverage classifies how much of the newest message's visible content was extracted.
+	ContentCoverage connectorwire.ContentCoverage `json:"content_coverage,omitempty"`
+	// ContentCoverageReason gives a short machine code when ContentCoverage is partial or opaque.
+	ContentCoverageReason string `json:"content_coverage_reason,omitempty"`
+	// Oncall preserves structured oncall metadata from a trusted built-in Feishu card.
+	Oncall *connectorwire.OncallSignal `json:"oncall,omitempty"`
+	// OncallCandidate preserves an observed P0/P1 card sender for Settings pre-fill only.
+	OncallCandidate *connectorwire.OncallSourceCandidate `json:"oncall_candidate,omitempty"`
 	// Replay identifies an exact recovered move until ordinary activity advances the row.
 	Replay bool `json:"replay,omitempty"`
 	// Tags are what the thread is about (its repository, chat, sender…): what it can be muted by.
@@ -79,6 +97,8 @@ type InboxHandoff struct {
 	SessionID string    `json:"session_id"`
 	At        time.Time `json:"at"`
 	Op        string    `json:"op,omitempty"`
+	// ReviewGeneration is the server's review generation at handoff, kept only on the stored receipt.
+	ReviewGeneration uint64 `json:"review_generation,omitempty"`
 	// PendingSuggestion coalesces explicit Wrap up requests until this conversation offers a result. SourceOf is
 	// the incoming source snapshot before the handoff send, not a read/triage stamp; both are kept, not listed.
 	PendingSuggestion bool   `json:"pending_suggestion,omitempty"`
@@ -98,6 +118,9 @@ type InboxLark struct {
 	MentionPosition string `json:"mention_position,omitempty"` // the unread @me
 	AtAll           bool   `json:"at_all,omitempty"`
 	AtMe            bool   `json:"at_me,omitempty"` // an unread @me (not only @all): kept while the item is open
+	// ReplyToMePosition is where the newest unread message from someone else that quotes one of the owner's own
+	// messages is (the plugin tells: the owner's lines in its context carry no id). Kept while the item is open.
+	ReplyToMePosition string `json:"reply_to_me_position,omitempty"`
 	// ReplyTo is the newest message from someone else; ThreadKind says where it sits: "" in the chat, "topic" in a
 	// topic group's topic, "thread" in a thread of a normal group. A reply from the inbox goes there (the plugin's).
 	ReplyTo    string `json:"reply_to,omitempty"`

@@ -20,6 +20,8 @@ const (
 	reworksMost  = 10
 	promptMost   = 2000
 	findingsMost = 12
+	// BodyMost bounds one request body or one personal Agent reply.
+	BodyMost = 64 << 10
 )
 
 // ValidRoleSlug reports whether role names a collaboration role: "@" then a /model-roles handle, one to 24
@@ -51,6 +53,14 @@ func Normalize(todoID string, title string, in assistantwire.RolePipelineStartRe
 	stages := make([]assistantwire.RolePipelineStage, 0, len(in.Stages))
 	for i, st := range in.Stages {
 		pos := i + 1
+		parallelRoles, err := NormalizeParallel(st.ParallelRoles)
+		if err != nil {
+			return nil, fmt.Errorf("stage %d: %w", pos, err)
+		}
+		st.ParallelRoles = parallelRoles
+		if len(st.ParallelRoles) > 0 && strings.TrimSpace(string(st.Role)) == "" {
+			st.Role = st.ParallelRoles[0]
+		}
 		st.Role = assistantwire.CollaborationRoleSlug(strings.ToLower(strings.TrimSpace(string(st.Role))))
 		if !ValidRoleSlug(string(st.Role)) {
 			return nil, fmt.Errorf("%w: stage %d needs a role such as @dev", ErrInvalid, pos)
@@ -73,7 +83,22 @@ func Normalize(todoID string, title string, in assistantwire.RolePipelineStartRe
 			return nil, fmt.Errorf("%w: stage %d kind must be investigate, design, implement, verify, review or custom", ErrInvalid, pos)
 		}
 		st.Kind = assistantwire.RolePipelineStageKind(kind)
-		if role.ReadOnly {
+		parallel := len(st.ParallelRoles) > 0
+		if parallel {
+			for _, slug := range st.ParallelRoles {
+				if _, known := Find(roles, string(slug)); !known {
+					return nil, fmt.Errorf("%w: stage %d parallel role %s is not in the configured collaboration roles", ErrInvalid, pos, slug)
+				}
+			}
+			if kind != assistantwire.RoleStageReview && kind != assistantwire.RoleStageVerify {
+				return nil, fmt.Errorf("%w: stage %d parallel_roles is only allowed on a review or verify stage", ErrInvalid, pos)
+			}
+			if st.Worktree {
+				return nil, fmt.Errorf("%w: stage %d parallel verification is read-only and cannot use a worktree", ErrInvalid, pos)
+			}
+			st.ReadOnly, st.Worktree = true, false
+		}
+		if role.ReadOnly || kind == assistantwire.RoleStageReview || kind == assistantwire.RoleStageVerify {
 			if st.Worktree || kind == assistantwire.RoleStageImplement {
 				return nil, fmt.Errorf("%w: stage %d role %s is read-only and cannot write in a worktree", ErrInvalid, pos, st.Role)
 			}
@@ -104,6 +129,26 @@ func Normalize(todoID string, title string, in assistantwire.RolePipelineStartRe
 				st.Contract = ContractForKind(kind)
 			}
 		}
+		if kind == assistantwire.RoleStageReview || kind == assistantwire.RoleStageVerify {
+			st.Contract.Verdict = true
+		}
+		if parallel {
+			st.Contract.Commit = true
+			st.VerifySeats = InitialSeats(st.ParallelRoles)
+		} else {
+			st.VerifySeats = nil
+		}
+		if st.PersonalAgent != nil {
+			if parallel {
+				return nil, fmt.Errorf("%w: stage %d cannot assign a personal Agent to a parallel verification group", ErrInvalid, pos)
+			}
+			if st.Worktree || st.PersonalAgent.AccountID == "" {
+				return nil, fmt.Errorf("%w: stage %d needs a personal Agent account and cannot require a local worktree", ErrInvalid, pos)
+			}
+			st.Launcher, st.Runtime, st.Model = "", "", ""
+			stages = append(stages, st)
+			continue
+		}
 		if st.Launcher == "" {
 			st.Launcher = role.Launcher
 		}
@@ -114,6 +159,21 @@ func Normalize(todoID string, title string, in assistantwire.RolePipelineStartRe
 			st.Model = role.Model
 		}
 		stages = append(stages, st)
+	}
+	for i, st := range stages {
+		if len(st.ParallelRoles) == 0 {
+			continue
+		}
+		produced := false
+		for j := 0; j < i; j++ {
+			if stages[j].Contract.Commit && !stages[j].Contract.Verdict {
+				produced = true
+				break
+			}
+		}
+		if !produced {
+			return nil, fmt.Errorf("%w: stage %d parallel_roles needs an earlier commit-producing stage", ErrInvalid, i+1)
+		}
 	}
 	rounds := maxRework
 	if in.MaxReworkRounds != nil {
@@ -133,6 +193,9 @@ func Normalize(todoID string, title string, in assistantwire.RolePipelineStartRe
 // says why.
 func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt, now time.Time) (assistantwire.RolePipelineDecision, error) {
 	decision := assistantwire.RolePipelineDecision{NextStage: p.Current, State: p.State}
+	if p.Delivery != nil {
+		return decision, ErrConflict
+	}
 	if p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework {
 		return decision, fmt.Errorf("%w: the pipeline is %s", ErrInvalid, p.State)
 	}
@@ -141,6 +204,9 @@ func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt,
 	}
 	if in.Kind != assistantwire.RoleReceiptDone && in.Kind != assistantwire.RoleReceiptBlocked {
 		return decision, fmt.Errorf("%w: kind must be done or blocked", ErrInvalid)
+	}
+	if len(p.Stages[p.Current].ParallelRoles) > 0 {
+		return decideParallel(p, &p.Stages[p.Current], in, now)
 	}
 	stage := p.Stages[p.Current]
 	in.Head = strings.ToLower(strings.TrimSpace(in.Head))
@@ -152,6 +218,10 @@ func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt,
 		StageIndex: p.Current, Role: stage.Role, Kind: in.Kind, Round: p.ReworkRounds + 1,
 		Head: in.Head, ArtifactRef: in.ArtifactRef, Verdict: in.Verdict, Summary: in.Summary,
 		Findings: in.Findings, At: now,
+	}
+	if p.PersonalTurn != nil {
+		attempt.PersonalSession = p.PersonalTurn.SessionKey
+		p.PersonalTurn = nil
 	}
 	refuse := func(reason string) (assistantwire.RolePipelineDecision, error) {
 		attempt.Accepted, attempt.Reason = false, reason
@@ -217,6 +287,7 @@ func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt,
 		})
 		p.Current = to
 		p.State = assistantwire.RolePipelineStateRework
+		EnterParallelStage(p, to)
 		p.Attempts = appendAttempt(p.Attempts, attempt)
 		p.UpdatedAt = now
 		decision.Accepted, decision.Rework, decision.NextStage = true, true, to
@@ -239,6 +310,7 @@ func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt,
 	}
 	p.Current++
 	p.State = assistantwire.RolePipelineRunning
+	EnterParallelStage(p, p.Current)
 	decision.NextStage, decision.State = p.Current, p.State
 	return decision, nil
 }
@@ -277,6 +349,128 @@ func LastProducedHead(p *assistantwire.RolePipeline) string {
 		}
 	}
 	return ""
+}
+
+// PrepareHotSwap validates a hot-swap request against the pipeline and roles and applies the stage's role change.
+// It returns the stage index and previous role; changed is false for a no-op swap. The launch fields are resolved
+// by the caller because they come from the live model catalog.
+func PrepareHotSwap(p *assistantwire.RolePipeline, in assistantwire.RolePipelineHotSwapRequest, roles []assistantwire.CollaborationRole) (idx int, from assistantwire.CollaborationRoleSlug, changed bool, err error) {
+	in.Role = assistantwire.CollaborationRoleSlug(strings.ToLower(strings.TrimSpace(string(in.Role))))
+	if !ValidRoleSlug(string(in.Role)) {
+		return 0, "", false, fmt.Errorf("%w: role must be @name", ErrInvalid)
+	}
+	if p == nil {
+		return 0, "", false, ErrNotFound
+	}
+	if p.Delivery != nil {
+		return 0, "", false, ErrConflict
+	}
+	if p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework && p.State != assistantwire.RolePipelineReady {
+		return 0, "", false, fmt.Errorf("%w: the pipeline is %s", ErrInvalid, p.State)
+	}
+	idx = p.Current
+	if in.StageIndex > 0 || (in.StageIndex == 0 && len(p.Stages) > 0 && p.Current == 0) {
+		if in.StageIndex < 0 || in.StageIndex >= len(p.Stages) {
+			return 0, "", false, fmt.Errorf("%w: stage_index is out of range", ErrInvalid)
+		}
+		idx = in.StageIndex
+	}
+	stage := &p.Stages[idx]
+	if len(stage.ParallelRoles) > 0 {
+		return 0, "", false, fmt.Errorf("%w: a parallel verification stage cannot be hot-swapped", ErrInvalid)
+	}
+	from = stage.Role
+	role, known := Find(roles, string(in.Role))
+	if !known {
+		return 0, "", false, fmt.Errorf("%w: role %s is not in the configured collaboration roles", ErrInvalid, in.Role)
+	}
+	if role.ReadOnly && (stage.Worktree || stage.Kind == assistantwire.RoleStageImplement) {
+		return 0, "", false, fmt.Errorf("%w: %s is read-only and cannot take over a writing stage", ErrInvalid, in.Role)
+	}
+	if stage.Worktree && !role.Worktree {
+		return 0, "", false, fmt.Errorf("%w: %s does not support an isolated worktree", ErrInvalid, in.Role)
+	}
+	if strings.EqualFold(string(from), string(in.Role)) && in.Runtime == "" && in.Model == "" && in.Launcher == "" {
+		return idx, from, false, nil
+	}
+	stage.Role = in.Role
+	if role.ReadOnly {
+		stage.ReadOnly, stage.Worktree = true, false
+	}
+	return idx, from, true, nil
+}
+
+// PrepareResume reopens a blocked or needs_user pipeline: when the current verdict stage exhausted its rework
+// budget, it grants one extra rework round back to the previous producing stage with the latest findings;
+// otherwise it re-enters the current stage so dispatch can retry it.
+func PrepareResume(p *assistantwire.RolePipeline, now time.Time) (rework bool, err error) {
+	if p == nil {
+		return false, ErrNotFound
+	}
+	if p.Delivery != nil {
+		return false, ErrConflict
+	}
+	if p.State != assistantwire.RolePipelineNeedsUser {
+		return false, fmt.Errorf("%w: the pipeline is %s", ErrInvalid, p.State)
+	}
+	if p.Current < 0 || p.Current >= len(p.Stages) {
+		return false, fmt.Errorf("%w: stage index out of range", ErrInvalid)
+	}
+	p.PersonalTurn = nil
+	stage := &p.Stages[p.Current]
+	exhausted := false
+	if stage.Contract.Verdict {
+		if len(stage.VerifySeats) > 0 && p.ReworkRounds >= p.MaxReworkRounds {
+			for _, seat := range stage.VerifySeats {
+				if seat.State == assistantwire.RolePipelineSeatStateChanges {
+					exhausted = true
+					break
+				}
+			}
+		} else if n := len(p.Attempts); n > 0 {
+			last := p.Attempts[n-1]
+			exhausted = last.StageIndex == p.Current && last.Accepted &&
+				last.Verdict == assistantwire.RoleVerdictChanges &&
+				(last.Reason == "rework budget exhausted" || p.ReworkRounds >= p.MaxReworkRounds)
+		}
+	}
+	if exhausted {
+		to := PreviousProducingStage(p, p.Current)
+		if to < 0 || to >= len(p.Stages) || p.Stages[to].ReadOnly || p.Stages[to].Contract.Verdict {
+			return false, fmt.Errorf("%w: no writable producing stage for rework", ErrInvalid)
+		}
+		var findings []string
+		var head, artifactRef, summary string
+		if len(stage.VerifySeats) > 0 {
+			findings, summary = MergeVerifyRework(stage.VerifySeats)
+			head = LastProducedHead(p)
+		} else {
+			last := p.Attempts[len(p.Attempts)-1]
+			findings = slices.Clone(last.Findings)
+			head = cmpOr(last.Head, LastProducedHead(p))
+			artifactRef, summary = last.ArtifactRef, last.Summary
+		}
+		p.ReworkRounds++
+		if p.ReworkRounds > p.MaxReworkRounds {
+			p.MaxReworkRounds = p.ReworkRounds
+		}
+		p.Reworks = append(p.Reworks, assistantwire.RolePipelineRework{
+			FromStage: p.Current, ToStage: to, Round: p.ReworkRounds,
+			Findings: findings, Head: head, ArtifactRef: artifactRef, Summary: summary, At: now,
+		})
+		p.Current = to
+		p.State = assistantwire.RolePipelineStateRework
+		EnterParallelStage(p, to)
+		p.UpdatedAt = now
+		return true, nil
+	}
+	EnterParallelStage(p, p.Current)
+	p.State = assistantwire.RolePipelineRunning
+	if n := len(p.Reworks); n > 0 && p.Reworks[n-1].ToStage == p.Current && p.Reworks[n-1].Round == p.ReworkRounds && p.ReworkRounds > 0 {
+		p.State = assistantwire.RolePipelineStateRework
+	}
+	p.UpdatedAt = now
+	return false, nil
 }
 
 // PreviousProducingStage is the stage a changes verdict returns to: the nearest earlier commit-producing stage, else

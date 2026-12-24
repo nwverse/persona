@@ -6,7 +6,7 @@ import { BASE } from "./base";
 import { activityOf } from "./format";
 import { MANAGER_HEADER, managerHeaderFor, onManagerChoice, shownManager } from "./manager-choice";
 import type { Item, Session } from "./types";
-import { sameMessage } from "./echo";
+import { normalizeWords, sameMessage, sameWords } from "./echo";
 import { timeNs } from "./times";
 
 interface FeedbackDeps {
@@ -23,11 +23,12 @@ export type SendFeedback = "sending" | "processing" | "unknown" | "";
 type Phase = "sending" | "processing" | "delivered" | "failed" | "unknown";
 interface Flight {
   mid: string; sid: string; id: string; scope: string; phase: Phase; feedback: SendFeedback;
-  at?: string; echoed?: boolean; queuedAccepted?: boolean; settled?: boolean; stopped?: boolean; handoff?: boolean; retry?: boolean; retired?: boolean; text?: string;
+  at?: string; echoed?: boolean; queuedAccepted?: boolean; settled?: boolean; stopped?: boolean; handoff?: boolean; retry?: boolean; retired?: boolean; text?: string; hasImages?: boolean;
   since?: string; state?: string; failure?: string; work?: string; baseSeq?: number; queued: string[]; timer?: ReturnType<typeof setTimeout>;
 }
-const observed = new Map<string, { scope: string; mid: string; sid: string; seq: number; done: boolean }>();
+const observed = new Map<string, { scope: string; mid: string; sid: string; seq: number; done: boolean; wentIn?: boolean }>();
 const pages = new Map<string, { scope: string; seq: number }>();
+const claimedInputs = new Map<string, { scope: string; by: Map<string, string> }>();
 const flights = new Map<string, Flight>();
 // Pending requests are not a UI cache: eviction must not cancel dispatch or discard its HTTP result.
 const requests = new Map<string, Flight>();
@@ -92,13 +93,14 @@ function create(mid: string, sid: string, id: string, old = flights.get(key(mid,
  *  declares it, and a page whose socket is down has no client_hello to go by. */
 const SEND_HEADERS = { "X-Persona-Features": "agent_message_hold" };
 /** Capture the request owner before queuing, so quiet retries cannot move to another login or manager. */
-export function beginMessageSend(mid: string, sid: string, id: string, text?: string) {
+export function beginMessageSend(mid: string, sid: string, id: string, text?: string, opts?: { hasImages?: boolean }) {
   listenOwners();
   const k = key(mid, sid, id), previous = requests.get(k) ?? flights.get(k);
   if (previous) previous.retired = true;
   const e = create(mid, sid, id, flights.get(k) ?? previous);
   requests.set(k, e);
   e.text = text;
+  e.hasImages = Boolean(opts?.hasImages);
   wait(e);
   publish(); // local Sending precedes network and outbox work
   reconcile(e, true); // the target must be subscribed before POST, including sends from another page
@@ -170,24 +172,28 @@ export function resumeMessageHandoff(mid: string, sid: string, id: string, text?
   listenOwners();
   const k = key(mid, sid, id);
   if (scopedObservation(k)?.done) return;
-  const row = deps.getSession(mid, sid);
   let e = flights.get(k);
-  if (e && (!current(e) || e.echoed || e.settled)) return;
+  if (e && (!current(e) || e.echoed)) return;
   if (!e) {
     e = create(mid, sid, id);
     if (text) e.text = text;
     e.phase = "delivered";
   }
   if (e.phase === "failed") return;
-  e.handoff = true;
-  e.state = row ? activityOf(row) : e.state;
-  e.since = row?.state_since ?? e.since;
-  e.work = row?.work?.phase ?? e.work;
-  e.failure = row?.failure_reason ?? e.failure;
-  if (e.phase !== "sending") e.phase = "delivered";
-  e.feedback = e.phase === "sending" ? "sending" : "processing";
-  wait(e);
-  publish();
+  // The session becoming active can settle feedback before an echo reaches the transcript.
+  if (!e.settled) {
+    const row = deps.getSession(mid, sid);
+    e.handoff = true;
+    e.state = row ? activityOf(row) : e.state;
+    e.since = row?.state_since ?? e.since;
+    e.work = row?.work?.phase ?? e.work;
+    e.failure = row?.failure_reason ?? e.failure;
+    if (e.phase !== "sending") e.phase = "delivered";
+    e.feedback = e.phase === "sending" ? "sending" : "processing";
+    wait(e);
+    publish();
+  }
+  return () => Boolean(e.echoed);
 }
 export function settleMessageEcho(mid: string, sid: string, id: string, queued = false) {
   const e = requests.get(key(mid, sid, id)) ?? flights.get(key(mid, sid, id));
@@ -200,6 +206,34 @@ export function settleMessageEcho(mid: string, sid: string, id: string, queued =
   else { e.feedback = "processing"; wait(e); }
   publish();
 }
+export function settleMessageWithdrawn(mid: string, sid: string, ids: readonly string[]) {
+  if (!ids.length) return;
+  const owner = scope();
+  const wanted = new Set<string>();
+  for (const raw of ids) {
+    const norm = raw.trim().toLowerCase();
+    if (!norm) continue;
+    wanted.add(norm);
+    const k = key(mid, sid, raw);
+    const known = scopedObservation(k, owner);
+    observed.set(k, { scope: owner, mid, sid, seq: known?.seq ?? 0, done: true, wentIn: false });
+  }
+  if (!wanted.size) return;
+  let changed = false;
+  const settle = (e: Flight) => {
+    if (e.mid !== mid || e.sid !== sid || !owned(e) || !wanted.has(e.id.toLowerCase())) return;
+    if (e.settled && e.stopped && !e.feedback && !e.handoff) return;
+    e.echoed = true;
+    e.handoff = false;
+    e.stopped = true;
+    e.settled = true;
+    end(e);
+    changed = true;
+  };
+  for (const e of flights.values()) settle(e);
+  for (const e of requests.values()) settle(e);
+  if (changed) publish();
+}
 export function stopMessageFeedback(mid: string, sid: string) {
   for (const e of flights.values()) if (e.mid === mid && e.sid === sid && current(e) && (e.phase === "delivered" || e.echoed || e.handoff)) { e.stopped = true; e.settled = true; end(e); }
   publish();
@@ -211,8 +245,46 @@ export function messageFeedback(mid: string, sid: string, id?: string, exclude?:
   for (const e of entries) if (e && e.mid === mid && e.sid === sid && !exclude?.has(e.id) && current(e)) feedback = e.feedback || feedback || "";
   return feedback;
 }
+export function messageFeedbackDelivered(mid: string, sid: string, id?: string, exclude?: ReadonlySet<string>): boolean {
+  const entries = id !== undefined ? [flights.get(key(mid, sid, id))] : flights.values();
+  let delivered = false;
+  for (const e of entries) if (e && e.mid === mid && e.sid === sid && !exclude?.has(e.id) && current(e) && e.feedback) delivered = e.phase === "delivered";
+  return delivered;
+}
+/** Whether this page recorded a confirmed `delivered` phase for the given send id (even after feedback settled). */
+export function messageDelivered(mid: string, sid: string, id: string): boolean {
+  const e = flights.get(key(mid, sid, id));
+  return Boolean(e && current(e) && e.phase === "delivered");
+}
+/** Whether this page recorded a confirmed `delivered` phase for the given send id while its session is working. */
+export function messageDeliveredWhileWorking(mid: string, sid: string, id: string): boolean {
+  if (!messageDelivered(mid, sid, id)) return false;
+  const row = deps.getSession(mid, sid);
+  return Boolean(row && activityOf(row) === "working");
+}
 export function useMessageFeedback(mid: string, sid: string, id?: string, exclude?: ReadonlySet<string>) {
   return useSyncExternalStore((f) => { listeners.add(f); return () => { listeners.delete(f); }; }, () => messageFeedback(mid, sid, id, exclude), () => undefined);
+}
+export function useMessageFeedbackDelivered(mid: string, sid: string, id?: string, exclude?: ReadonlySet<string>) {
+  return useSyncExternalStore((f) => { listeners.add(f); return () => { listeners.delete(f); }; }, () => messageFeedbackDelivered(mid, sid, id, exclude), () => false);
+}
+const ATTACHED_IMAGE_RE = /<attached_images>[\s\S]*?<\/attached_images>|\[Image #\d+\]/;
+const itemClaimKey = (item: Item) => (item.id ? `id:${item.id}` : `seq:${item.seq}`);
+function matchesUntaggedInput(e: Flight, item: Item): boolean {
+  if (e.baseSeq === undefined || item.seq <= e.baseSeq) return false;
+  if (item.client_msg_id && item.client_msg_id !== e.id) return false;
+  if (item.role !== "user" || item.queued || item.withdrawn || item.injected || item.source || item.from) return false;
+  if (e.hasImages) {
+    if (item.kind === "image") return true;
+    if (item.kind === "text") {
+      const text = item.text ?? "";
+      const expected = e.text ?? "";
+      if (normalizeWords(expected)) return sameMessage(text, expected) || sameWords(text, expected);
+      return ATTACHED_IMAGE_RE.test(text) && !normalizeWords(text);
+    }
+    return false;
+  }
+  return Boolean(e.text) && item.kind === "text" && sameMessage(item.text ?? "", e.text!);
 }
 export function observeMessageItems(mid: string, sid: string, items: Item[]) {
   const owner = scope();
@@ -225,26 +297,57 @@ export function observeMessageItems(mid: string, sid: string, items: Item[]) {
   }
   pages.set(pageKey, { scope: owner, seq });
   if (pages.size > 128) pages.delete(pages.keys().next().value!);
+  let claimedPage = claimedInputs.get(pageKey);
+  if (!claimedPage || claimedPage.scope !== owner) {
+    claimedPage = { scope: owner, by: new Map() };
+    claimedInputs.set(pageKey, claimedPage);
+    if (claimedInputs.size > 128) claimedInputs.delete(claimedInputs.keys().next().value!);
+  }
+  const pageClaims = claimedPage.by;
   for (const item of items) if (item.client_msg_id) {
+    pageClaims.set(itemClaimKey(item), item.client_msg_id);
     const id = key(mid, sid, item.client_msg_id);
     const known = scopedObservation(id, owner);
     // a message Claude Code took back (#24231) is over: nothing processes it, and no later receipt opens it again
     const over = Boolean(item.queued || item.withdrawn);
-    observed.set(id, { scope: owner, mid, sid, seq: known ? Math.min(known.seq, item.seq) : item.seq, done: known?.done || over || assistant > item.seq });
+    observed.set(id, { scope: owner, mid, sid, seq: known ? Math.min(known.seq, item.seq) : item.seq, done: known?.done || over || assistant > item.seq,
+      wentIn: item.withdrawn ? false : known?.wentIn || !item.queued || assistant > item.seq || undefined }); // undefined: queued, no work after it yet
     settleMessageEcho(mid, sid, item.client_msg_id, over);
   }
-  for (const known of observed.values()) if (known.scope === owner && known.mid === mid && known.sid === sid && assistant > known.seq) known.done = true;
+  for (const known of observed.values()) if (known.scope === owner && known.mid === mid && known.sid === sid && assistant > known.seq) { known.done = true; known.wentIn ??= known.seq > 0; }
   while (observed.size > 256) observed.delete(observed.keys().next().value!);
   let changed = false;
   for (const e of flights.values()) {
-    const input = e.text && e.baseSeq !== undefined ? items.find(i => i.seq > e.baseSeq! && i.role === "user" && i.kind === "text" && sameMessage(i.text ?? "", e.text!)) : undefined;
-    if (current(e) && e.mid === mid && e.sid === sid && e.feedback && (scopedObservation(key(mid, sid, e.id), owner)?.done || (e.state !== "working" && input && assistant > input.seq))) { e.settled = true; end(e); changed = true; }
+    if (!current(e) || e.mid !== mid || e.sid !== sid || !e.feedback) continue;
+    const input = items.find((i) => pageClaims.get(itemClaimKey(i)) === e.id)
+      ?? items.find((i) => !pageClaims.has(itemClaimKey(i)) && matchesUntaggedInput(e, i));
+    if (input) {
+      pageClaims.set(itemClaimKey(input), e.id);
+      while (pageClaims.size > 256) pageClaims.delete(pageClaims.keys().next().value!);
+    }
+    if (input && !e.echoed) {
+      e.echoed = true;
+      e.handoff = false;
+      changed = true;
+    }
+    if (scopedObservation(key(mid, sid, e.id), owner)?.done || (input && assistant > input.seq && (e.state !== "working" || e.hasImages))) {
+      e.settled = true;
+      end(e);
+      changed = true;
+    } else if (input && e.feedback === "unknown") {
+      e.feedback = "processing";
+      wait(e);
+      changed = true;
+    }
   }
+  while (pageClaims.size > 256) pageClaims.delete(pageClaims.keys().next().value!);
   if (changed) publish();
 }
+/** Whether this page has seen the message go in: its line in the transcript, or for one still queued, the work after it. */
+export const messageWentIn = (mid: string, sid: string, id: string): boolean => scopedObservation(key(mid, sid, id))?.wentIn === true;
 export function resetMessageFeedback() {
   managerGeneration++; requests.clear();
-  observed.clear(); pages.clear();
+  observed.clear(); pages.clear(); claimedInputs.clear();
   for (const e of flights.values()) clearTimeout(e.timer);
   flights.clear();
   publish();
@@ -265,11 +368,20 @@ function handoffAuthority() {
     if (!e.feedback || !current(e)) continue;
     const row = deps.getSession(e.mid, e.sid);
     if (!row) continue;
+    if (row.withdrawn_queued_ids?.some((id) => id.trim().toLowerCase() === e.id.toLowerCase())) {
+      e.echoed = true;
+      e.handoff = false;
+      e.stopped = true;
+      e.settled = true;
+      end(e);
+      changed = true;
+      continue;
+    }
     const state = activityOf(row);
     const queued = !e.handoff && !e.echoed && e.text && (row.queued ?? []).filter(q => sameMessage(q, e.text!)).length > e.queued.filter(q => sameMessage(q, e.text!)).length;
     if (queued) { end(e); changed = true; continue; }
     const fresh = e.state !== "working" && (row.state_since !== e.since || state !== e.state);
-    const executing = (fresh || (!e.handoff && e.phase === "delivered") || e.echoed) && (state === "working" || state === "needs_you");
+    const executing = (fresh || (!e.handoff && e.phase === "delivered" && e.feedback !== "unknown") || e.echoed) && (state === "working" || state === "needs_you");
     const completed = (e.handoff || e.state !== "working") && ((row.work?.phase === "done" && e.work !== "done") || (row.failure_reason && row.failure_reason !== e.failure) || ((e.handoff || fresh) && (state === "offline" || state === "unread")));
     if (executing || completed) { e.settled = true; end(e); changed = true; }
   }
@@ -277,6 +389,7 @@ function handoffAuthority() {
 }
 
 onConversationDeleted((mid, sid) => {
+  claimedInputs.delete(key(mid, sid, ""));
   for (const [k, flight] of new Map([...flights, ...requests])) {
     if (flight.mid !== mid || flight.sid !== sid) continue;
     flight.retired = true;

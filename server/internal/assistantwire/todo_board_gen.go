@@ -381,10 +381,19 @@ type TodoDecisionOptionID string
 func (v TodoDecisionOptionID) String() string { return string(v) }
 
 type TodoDecisionOption struct {
-	ID            TodoDecisionOptionID `json:"id,omitempty"`
-	Label         string               `json:"label"`
-	LeadsTo       string               `json:"leads_to"`
-	GrantsExecute bool                 `json:"grants_execute,omitempty"`
+	ID                  TodoDecisionOptionID     `json:"id,omitempty"`
+	Label               string                   `json:"label"`
+	LeadsTo             string                   `json:"leads_to"`
+	GrantsExecute       bool                     `json:"grants_execute,omitempty"`
+	ExecutionPermission *TodoExecutionPermission `json:"execution_permission,omitempty"`
+	// Investigation finding IDs this option drops only on an explicit owner press.
+	DropsFindings []string `json:"drops_findings,omitempty"`
+	// Exact localized fallback prefixed to leads_to and appended to question for clients without structured scope
+	// rendering.
+	FindingDropNotice string `json:"finding_drop_notice,omitempty"`
+	// The owner's explicit option confirms an external deployment or release is live; used as an owner-attested
+	// deployment proof for the delivery gate.
+	AttestsDelivery bool `json:"attests_delivery,omitempty"`
 }
 
 type TodoDecisionOrigin struct {
@@ -642,6 +651,22 @@ type TodoWriteDelta struct {
 	StillRunning *TodoStillRunning `json:"still_running,omitempty"`
 }
 
+// TodoOwnerAttestation: the owner's explicit, round-bound confirmation that an external deployment target the hub
+// cannot inspect is live. Written only from an owner card answer.
+type TodoOwnerAttestation struct {
+	DecisionID     string            `json:"decision_id,omitempty"`
+	AskID          string            `json:"ask_id"`
+	OptionLabel    string            `json:"option_label"`
+	WhyOwner       string            `json:"why_owner,omitempty"`
+	CompletionMode string            `json:"completion_mode"`
+	Gate           string            `json:"gate"`
+	DeliveryPrs    []string          `json:"delivery_prs,omitempty"`
+	DeliveryIssues []string          `json:"delivery_issues,omitempty"`
+	PrHeads        map[string]string `json:"pr_heads,omitempty"`
+	RepoRevision   int               `json:"repo_revision,omitempty"`
+	AttestedAt     time.Time         `json:"attested_at,omitzero"`
+}
+
 // todoBoardDefs makes a value of each definition, for tests that read examples by definition name.
 var todoBoardDefs = map[string]func() any{
 	"TodoChildSummary":           func() any { return new(TodoChildSummary) },
@@ -678,4 +703,5 @@ var todoBoardDefs = map[string]func() any{
 	"TodoBoardRead":              func() any { return new(TodoBoardRead) },
 	"TodoWriteSummary":           func() any { return new(TodoWriteSummary) },
 	"TodoWriteDelta":             func() any { return new(TodoWriteDelta) },
+	"TodoOwnerAttestation":       func() any { return new(TodoOwnerAttestation) },
 }

@@ -27,9 +27,10 @@ import { initI18n, t } from "../i18n";
 import { resetConversationPinMutations } from "../lib/assistant-conversation-pin-actions";
 import { resetDirectionNames } from "../lib/direction-names";
 import { resetManagerChoice } from "../lib/manager-choice";
+import { resetSidebarRowDisplay, setSidebarRowDisplayOption } from "../lib/sidebar-display";
 import { connect, flushPushes, refresh, reset } from "../lib/store";
 import type { ConversationPin, Session } from "../lib/types";
-import { Sidebar } from "./Sidebar";
+import { Sidebar } from "./shell/navigation/Sidebar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -213,7 +214,7 @@ describe("Sidebar decoupled Directions & Pinned sections (#31269)", () => {
     await renderSidebar();
 
     // Task stays visible with neutral waiting tone (not needs_you), while filed session already in Pinned is not duplicated.
-    expect(host.querySelector('a[href="/todos?id=todo-1"]')).not.toBeNull();
+    expect(host.querySelector('a[href^="/todos?id=todo-1"]')?.getAttribute("href")).toBe("/todos?id=todo-1&standalone=1");
     expect(personaRowHrefs().filter((h) => h === "/persona/pin-filed")).toHaveLength(1);
   });
 
@@ -296,11 +297,20 @@ describe("Sidebar decoupled Directions & Pinned sections (#31269)", () => {
     const recentSection = host.querySelector<HTMLElement>('[data-ui-placement="core/navigation.conversation-recent-section"]')!;
     expect(recentSection.querySelector('a[href="/persona/dir-unpinned"]')).not.toBeNull();
 
-    // Both pinned and unpinned directions show their direction indicator and expanded task trees.
-    expect(box.querySelectorAll("[data-direction-indicator]")).toHaveLength(1);
-    expect(recentSection.querySelectorAll("[data-direction-indicator]")).toHaveLength(1);
-    expect(host.querySelector('a[href="/todos?id=todo-pinned"]')).not.toBeNull();
-    expect(host.querySelector('a[href="/todos?id=todo-recent"]')).not.toBeNull();
+    // Direction badge is hidden by default (#33332), while expanded task trees stay visible.
+    expect(box.querySelectorAll("[data-direction-indicator]")).toHaveLength(0);
+    expect(recentSection.querySelectorAll("[data-direction-indicator]")).toHaveLength(0);
+    expect(host.querySelector('a[href^="/todos?id=todo-pinned"]')?.getAttribute("href")).toBe("/todos?id=todo-pinned&standalone=1");
+    expect(host.querySelector('a[href^="/todos?id=todo-recent"]')?.getAttribute("href")).toBe("/todos?id=todo-recent&standalone=1");
+
+    // Explicitly opting into directionBadge shows the indicator on both pinned and unpinned directions with narrow give-way.
+    act(() => setSidebarRowDisplayOption("directionBadge", true));
+    await flush();
+    expect(box.querySelectorAll('[data-direction-indicator][data-ui-placement="core/navigation.conversation-row-direction-badge"]')).toHaveLength(1);
+    expect(recentSection.querySelectorAll('[data-direction-indicator][data-ui-placement="core/navigation.conversation-row-direction-badge"]')).toHaveLength(1);
+    expect(box.querySelector<HTMLElement>("[data-direction-indicator]")?.className).toContain("@max-[264px]:hidden");
+    act(() => resetSidebarRowDisplay());
+    await flush();
 
     // Every conversation renders at most once across the entire sidebar.
     expect(personaRowHrefs().filter((h) => h === "/persona/dir-1")).toHaveLength(1);

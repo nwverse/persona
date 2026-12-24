@@ -50,6 +50,13 @@ func (s *Store) Rezone(to *time.Location) (int, error) {
 	if s.readOnly {
 		return 0, ErrReadOnly
 	}
+	moved := 0
+	defer func() {
+		if moved > 0 {
+			s.bumpMutationVersion()
+			s.syncIndexIfExists()
+		}
+	}()
 	s.lockArchive()
 	defer s.unlockArchive()
 	if err := s.recoverIngestsLocked(); err != nil {
@@ -59,7 +66,7 @@ func (s *Store) Rezone(to *time.Location) (int, error) {
 	if s.settled == to.String() {
 		return 0, nil // every file is in it; what is written from now on is too
 	}
-	moved := 0
+	s.bumpMutationVersion()
 	var errs []string
 	for _, id := range s.IDs(KindChat) {
 		did, err := s.settleChatLocked(id)

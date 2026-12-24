@@ -6,7 +6,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
 import type { LauncherModels } from "./launcher-models";
-import { currentModelRow, defaultRunsName, forgetModel, mainDefault, modelLabel, modelList, pillView, readAssistantLaunchers, readMainDefault, readModels, sessionModelHost, sessionSwitches, type ModelList } from "./session-models";
+import { currentModelRow, defaultRunsName, mainDefault, modelLabel, modelList, pillView, readAssistantLaunchers, readMainDefault, readModels, sessionModelHost, sessionSwitches, type ModelList } from "./session-models";
+import { forgetModel } from "./session-model-more";
 import { pickPlan, sessionPanel, speedStep } from "./session-panel";
 import type { Launcher, Session } from "./types";
 
@@ -147,8 +148,7 @@ describe("the providers of an Agent's chat", () => {
     expect(state.recommended).toEqual(["cx"]);
     expect(state.busy).toBeUndefined();
     expect(pickPlan(s, { provider: "cx", model: "beta/gpt-5-pro", effort: "xhigh" }, () => multiCodex)).toEqual([
-      { model: "beta/gpt-5-pro" },
-      { effort: "xhigh" },
+      { model: "beta/gpt-5-pro", effort: "xhigh" },
     ]);
   });
 });

@@ -4,59 +4,30 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"slices"
-	"strings"
-	"syscall"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/operations/backup"
-	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
 	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
 )
 
-// developmentBackupRetainDefault is how many verified snapshots are kept when
-// the operator did not choose another number.
-const developmentBackupRetainDefault = 3
-
-type developmentView struct {
-	Configured bool   `json:"configured"`
-	Why        string `json:"why,omitempty"` // localized: why it cannot be selected
-	Branch     string `json:"branch"`
-	// BackupDirectory is the effective snapshot folder, BackupDefaultDirectory
-	// the recommended one under the runtime; BackupRetain how many verified
-	// snapshots are kept. BuiltinQuiesce: the hub pauses its own writers.
-	BackupDirectory          string `json:"backup_directory,omitempty"`
-	BackupDefaultDirectory   string `json:"backup_default_directory,omitempty"`
-	BackupDirectoryIsDefault bool   `json:"backup_directory_is_default"`
-	BackupRetain             int    `json:"backup_retain,omitempty"`
-	BuiltinQuiesce           bool   `json:"builtin_quiesce,omitempty"`
-	CurrentCommit            string `json:"current_commit,omitempty"`
-	CurrentUpdatedAt         string `json:"current_updated_at,omitempty"`
-}
+// developmentView is an alias of the updateprogram wire shape (same JSON tags/contract).
+type developmentView = updateprogram.DevelopmentView
 
 // Installation time is recorded by confirmation, never inferred from a build or Git date.
 // Caller holds u.mu.
 func (u *updater) currentUpdatedAtLocked() string {
-	for i := len(u.settings.History) - 1; i >= 0; i-- {
-		r := u.settings.History[i]
-		if r.Result == "updated" && r.ToVersion == u.h.version && r.ToBuild == u.h.build.Number && !r.Ended.IsZero() {
-			return r.Ended.Format(time.RFC3339)
-		}
-	}
-	return ""
+	return updateprogram.CurrentUpdatedAt(u.settings.History, u.h.version, u.h.build.Number)
 }
 
 func (u *updater) developmentConfig() *update.DevelopmentConfig {
@@ -69,75 +40,19 @@ func (u *updater) developmentConfig() *update.DevelopmentConfig {
 // hasOtherLocalManagers reports whether the runtime has any local manager
 // besides the built-in assistant (managers/<id>/manager.json), which webdev.py
 // inventories alongside the hub and built-in manager.
-func hasOtherLocalManagers(home string) (bool, error) {
-	if home == "" {
-		return false, nil
-	}
-	managersDir := filepath.Join(home, "managers")
-	entries, err := os.ReadDir(managersDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return true, err
-	}
-	for _, entry := range entries {
-		if entry.Name() == assistantwire.AssistantID {
-			continue
-		}
-		// Match webdev.py's managers/*/manager.json inventory: ignore stray
-		// non-directory files (e.g. .DS_Store) while still checking directories
-		// and symlinks that may resolve to a manager directory.
-		if !entry.IsDir() && entry.Type()&os.ModeSymlink == 0 {
-			continue
-		}
-		_, err := os.Lstat(filepath.Join(managersDir, entry.Name(), "manager.json"))
-		if err == nil {
-			return true, nil
-		}
-		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
-			return true, err
-		}
-	}
-	return false, nil
-}
-
 func (u *updater) developmentQuiesceError(bc update.DevelopmentBackupConfig) error {
-	if !bc.Coordinated() {
-		if bc.RequiresExternalQuiesce() && len(bc.Quiesce) == 0 && len(bc.Resume) == 0 {
-			return i18n.Err("hub-selfupdate.err_development_external_quiesce")
-		}
-		return i18n.Err("hub-selfupdate.err_development_config")
-	}
-	if !bc.ExternalQuiesce() && u.h.cfg != nil {
-		if other, err := hasOtherLocalManagers(u.h.cfg.dir); err != nil || other {
-			return i18n.Err("hub-selfupdate.err_development_external_quiesce")
-		}
-	}
-	return nil
+	return updateprogram.DevelopmentQuiesceError(bc, u.h.cfg != nil, configDir(u.h.cfg))
 }
 
 func (u *updater) developmentUnavailableErr() error {
-	if u.h.cfg == nil {
-		return i18n.Err("hub-selfupdate.err_development_config")
-	}
-	if u.h.build.Channel == update.Docker {
-		return i18n.Err("hub-selfupdate.err_development_docker")
-	}
-	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
-		return i18n.Err("hub-selfupdate.err_development_platform")
-	}
-	var bc update.DevelopmentBackupConfig
-	if c := u.developmentConfig(); c != nil {
-		bc = c.Backup
-	}
-	if err := u.developmentQuiesceError(bc); err != nil {
-		return err
-	}
-	if err := u.developmentTopology(); err != nil {
-		return err
-	}
-	return nil
+	return updateprogram.DevelopmentAvailabilityError(u.h.cfg != nil, u.h.build.Channel, runtime.GOOS,
+		func() error {
+			var bc update.DevelopmentBackupConfig
+			if c := u.developmentConfig(); c != nil {
+				bc = c.Backup
+			}
+			return u.developmentQuiesceError(bc)
+		}, u.developmentTopology)
 }
 
 // developmentAvailable: the hub can prepare Web development updates. The hub
@@ -174,19 +89,15 @@ func (u *updater) developmentBackupConfigLocked() update.DevelopmentBackupConfig
 	if u.h.cfg != nil && u.h.cfg.Update.Development != nil {
 		c = u.h.cfg.Update.Development.Backup
 	}
+	var directory *string
 	if u.settings.DevelopmentBackupDirectory != nil {
-		c.Directory = *u.settings.DevelopmentBackupDirectory
-	} else if c.Directory == "" && u.h.cfg != nil {
-		c.Directory = backup.RecommendedDevelopmentBackupDir(u.h.cfg.dir)
+		directory = u.settings.DevelopmentBackupDirectory
 	}
-	if u.settings.DevelopmentBackupRetain > 0 {
-		c.Retain = u.settings.DevelopmentBackupRetain
+	dir := ""
+	if u.h.cfg != nil {
+		dir = u.h.cfg.dir
 	}
-	if c.Retain <= 0 {
-		c.Retain = developmentBackupRetainDefault
-	}
-	c.Builtin = !c.ExternalQuiesce()
-	return c
+	return updateprogram.ResolveDevelopmentBackupConfig(c, dir, u.h.cfg != nil, directory, u.settings.DevelopmentBackupRetain)
 }
 
 // developmentRequestConfig is what one helper phase receives, with the snapshot
@@ -200,12 +111,7 @@ func (u *updater) developmentRequestConfig() *update.DevelopmentConfig {
 func (u *updater) developmentLocked() bool { return u.settings.Source == "web-dev" }
 
 func (u *updater) adoptionUnresolved() bool {
-	return adoptionUnresolved(u.dir)
-}
-
-func adoptionUnresolved(dir string) bool {
-	_, err := os.Lstat(update.DevelopmentAdoptionPath(dir))
-	return !errors.Is(err, os.ErrNotExist)
+	return updateprogram.AdoptionUnresolved(u.dir)
 }
 
 func (u *updater) autoLocked() bool {
@@ -222,13 +128,7 @@ func (u *updater) selectedDevelopment() bool {
 }
 
 func (u *updater) candidateNewer(r *update.Published) bool {
-	if r == nil {
-		return false
-	}
-	if r.Development != nil {
-		return r.Development.BackupID == "" && r.Development.Commit != u.h.build.Commit
-	}
-	return u.h.build.Newer(r.Manifest.Build)
+	return updateprogram.CandidateNewer(r, u.h.build)
 }
 
 func (u *updater) developmentHold(m *update.Manifest) string {
@@ -247,7 +147,7 @@ func (u *updater) unreplacedCandidate(r *update.Published) error {
 		return err
 	}
 	self, _ := u.self()
-	return unreplaced(r.Manifest, target, self, u.services)
+	return updateprogram.Unreplaced(r.Manifest, target, self, u.services)
 }
 
 func (u *updater) runDevelopment(ctx context.Context, operation string, input map[string]any, result any, resume func()) error {
@@ -281,18 +181,9 @@ func (u *updater) runDevelopment(ctx context.Context, operation string, input ma
 				})
 			}
 		}
-		return developmentPhaseError(operation, step)
+		return updateprogram.DevelopmentPhaseError(operation, step)
 	}
 	return nil
-}
-
-func developmentPhaseError(operation, step string) error {
-	if step == "" {
-		return i18n.Err("hub-selfupdate.err_development_phase", i18n.Args{"phase": operation})
-	}
-	return i18n.Err("hub-selfupdate.err_development_step", i18n.Args{
-		"phase": operation, "step": i18n.Err("hub-selfupdate.development_step_" + step),
-	})
 }
 
 func (u *updater) startDevelopmentPhase(p update.DevelopmentProgress, legacyProgress string) {
@@ -348,34 +239,10 @@ func (u *updater) waitDevelopmentQuiesced(ctx context.Context) error {
 	if !ok {
 		return nil // no real database in this hub (tests): nothing to verify
 	}
-	if u.h.cfg == nil || u.h.cfg.DatabaseURL == "" {
+	if u.h.cfg == nil {
 		return errors.New("the hub has no database connection to verify")
 	}
-	// The same targets webdev.py's inventory dumps: a built-in manager whose
-	// tables are still in the hub database needs only that one checked, and one
-	// that moved to its own is checked separately.
-	hubTarget, managerTarget, shared, err := backup.DiscoverDevelopment(backup.Options{Home: u.h.cfg.dir, DatabaseURL: u.h.cfg.DatabaseURL})
-	if err != nil {
-		return err
-	}
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		err := backup.QuiescedExcept(ctx, hubTarget, hubTarget.Database, pids.BackendPIDs()...)
-		if err == nil && !shared {
-			err = backup.QuiescedDatabase(ctx, managerTarget, managerTarget.Database, true)
-		}
-		if err == nil {
-			return nil
-		}
-		if !time.Now().Before(deadline) {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(250 * time.Millisecond):
-		}
-	}
+	return updateprogram.WaitDevelopmentQuiesced(ctx, u.h.cfg.dir, u.h.cfg.DatabaseURL, pids.BackendPIDs)
 }
 
 func (u *updater) checkDevelopment(ctx context.Context) (*update.Published, error) {
@@ -384,7 +251,8 @@ func (u *updater) checkDevelopment(ctx context.Context) (*update.Published, erro
 		return nil, err
 	}
 	var preflight preflightResult
-	if u.candidateNewer(r) && r.Source != "" {
+	// Resolve-time floors give a read-only client preview before the binary exists; the built export rechecks.
+	if u.candidateNewer(r) && update.DevelopmentPreflightEligible(r) {
 		preflight = u.candidatePreflight(ctx, r, "")
 	}
 	if err := u.admitUpdate(); err != nil {
@@ -410,8 +278,7 @@ func (u *updater) resolveDevelopment(ctx context.Context) (*update.Published, er
 		return nil, i18n.Err("hub-selfupdate.err_resolve_latest")
 	}
 	number := update.DevelopmentNumber(u.h.build.Number)
-	m := &update.Manifest{Version: fmt.Sprintf("web-dev-%s-%d", candidate.Commit[:12], number), Build: number,
-		Commit: candidate.Commit, Released: time.Now(), Edition: u.h.build.Edition.Marker()}
+	m := update.DevelopmentManifest(&candidate, number, u.h.build.Edition.Marker())
 	r := &update.Published{Manifest: m, Development: &candidate}
 	u.mu.Lock()
 	// A repeated check of the same object retains the attempt identity (including
@@ -422,7 +289,7 @@ func (u *updater) resolveDevelopment(ctx context.Context) (*update.Published, er
 		manifest.Edition = m.Edition
 		copy.Manifest = &manifest
 		copy.Development = &candidate
-		r = &copy
+		r = update.RefreshDevelopmentResolveFloors(&copy, r)
 	}
 	for _, record := range u.settings.History {
 		if record.Source == "web-dev" && record.Commit == candidate.Commit && record.Result == "rolled_back" {
@@ -525,41 +392,10 @@ func (u *updater) buildDevelopment(ctx context.Context, r *update.Published) err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var ancestors string
-	if operation == "build" {
-		ancestors, err = update.EncodeAncestors(built.Ancestors)
-		if err != nil {
-			return developmentPhaseError(operation, lastStep)
-		}
-	}
-	// Development artifacts and their hosted packages use File.Name locally, not the publisher's core- aliases.
-	// Build that shape first, then restore the hub's edition below for CheckBinary.
-	local := *r.Manifest
-	local.Edition = ""
-	m, err := update.BuildManifest(built.Artifacts, local)
+	m, err := updateprogram.FinalizeDevelopmentManifest(operation, built.Artifacts, built.Ancestors, built.Preflight, r.Manifest)
 	if err != nil {
-		return developmentPhaseError(operation, lastStep)
+		return updateprogram.DevelopmentPhaseError(operation, lastStep)
 	}
-	if operation == "build" {
-		// Compare the producer's native and archive hashes with a fresh read of every archive.
-		raw, err := os.ReadFile(filepath.Join(built.Artifacts, "manifest.json"))
-		if err != nil {
-			return developmentPhaseError(operation, lastStep)
-		}
-		produced, err := update.ParseReleaseManifest(raw)
-		if err != nil || produced.Version != m.Version || produced.Build != m.Build || produced.Commit != m.Commit ||
-			!reflect.DeepEqual(produced.Files, m.Files) || !reflect.DeepEqual(produced.Programs, m.Programs) ||
-			!reflect.DeepEqual(produced.Nodes, m.Nodes) {
-			return developmentPhaseError(operation, lastStep)
-		}
-		m.Protocol, m.MinClientProtocol, m.MinAppBuild = produced.Protocol, produced.MinClientProtocol, produced.MinAppBuild
-		m.HubPreflight = produced.HubPreflight
-	} else {
-		m.Protocol = proto.Protocol
-		m.HubPreflight = built.Preflight
-	}
-	m.Ancestors = ancestors
-	m.Edition = r.Manifest.Edition
 	r.Manifest = m
 	return nil
 }
@@ -587,19 +423,6 @@ func (u *updater) checkBackupBeforePause(ctx context.Context, cfg update.Develop
 	}, &struct{}{}, nil)
 }
 
-func developmentRecoveryPrograms(target string) (map[string]string, error) {
-	programs := map[string]string{"personad": target}
-	for _, name := range update.ProgramNames {
-		path := filepath.Join(filepath.Dir(target), name)
-		if _, err := os.Stat(path); err == nil {
-			programs[name] = path
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-	}
-	return programs, nil
-}
-
 func (u *updater) backupDevelopment(ctx context.Context, r *update.Published, target string) (*update.DevelopmentBackup, error) {
 	policy, err := installupgrade.PublishedHubPolicy()
 	if err != nil {
@@ -615,9 +438,9 @@ func (u *updater) backupDevelopment(ctx context.Context, r *update.Published, ta
 	u.startDevelopmentPhaseLocked(update.DevelopmentStep("backup", "preflight"), "")
 	u.mu.Unlock()
 	u.broadcastStatus()
-	programs, err := developmentRecoveryPrograms(target)
+	programs, err := updateprogram.RecoveryPrograms(target)
 	if err != nil {
-		return nil, developmentPhaseError("backup", "preflight")
+		return nil, updateprogram.DevelopmentPhaseError("backup", "preflight")
 	}
 	var saved update.DevelopmentBackup
 	// The hub's own writers pause around every dump and the file archive; with
@@ -631,7 +454,7 @@ func (u *updater) backupDevelopment(ctx context.Context, r *update.Published, ta
 	}
 	resume, err := u.quiesceDevelopmentWriters(ctx, cfg)
 	if err != nil {
-		return nil, developmentPhaseError("backup", "quiesce")
+		return nil, updateprogram.DevelopmentPhaseError("backup", "quiesce")
 	}
 	defer resume()
 	input := map[string]any{
@@ -652,7 +475,7 @@ func (u *updater) backupDevelopment(ctx context.Context, r *update.Published, ta
 	err = u.saveLocked(ctx)
 	u.mu.Unlock()
 	if err != nil {
-		return nil, developmentPhaseError("backup", "")
+		return nil, updateprogram.DevelopmentPhaseError("backup", "")
 	}
 	return &saved, nil
 }
@@ -665,20 +488,6 @@ func (u *updater) developmentTopology() error {
 	return nil
 }
 
-func pendingSource(p update.Pending) string {
-	if p.Development != nil {
-		return "web-dev"
-	}
-	return "release"
-}
-
-func pendingCommit(p update.Pending) string {
-	if p.Development != nil {
-		return p.Development.Commit
-	}
-	return ""
-}
-
 // detachDevelopmentWeb makes the newly embedded Web authoritative. Keep a local
 // override with the same transaction so rollback restores the old UI too.
 func (u *updater) detachDevelopmentWeb(p *update.Pending) error {
@@ -688,23 +497,20 @@ func (u *updater) detachDevelopmentWeb(p *update.Pending) error {
 // Remove only the checkout built by this exact invocation, after the existing
 // installer has copied its artifacts. The owned helper directory is not a Git checkout supplied by a user.
 func (u *updater) removeDevelopmentBuild(r *update.Published) {
-	if r.Source == "" {
-		return
-	}
-	parsed, err := url.Parse(r.Source)
-	if err != nil || parsed.Scheme != "file" {
-		return
-	}
-	root := filepath.Dir(parsed.Path)
-	if filepath.Dir(root) == filepath.Join(u.dir, "development") && (strings.HasPrefix(filepath.Base(root), "build-") || strings.HasPrefix(filepath.Base(root), "prepare_backup-")) {
-		_ = os.RemoveAll(root)
-	}
+	updateprogram.RemoveDevelopmentBuild(u.dir, r)
 }
 
 func (u *updater) discardDevelopmentStageLocked(next *update.Published) {
 	previous := u.release
-	if previous != nil && previous.Development != nil && previous.Source != "" && !samePreflightCandidate(previous, next) &&
+	if previous != nil && previous.Development != nil && previous.Source != "" && !updateprogram.SameCandidate(previous, next) &&
 		!u.adoptionUnresolved() && !update.HasPendingRecovery(u.dir) {
 		u.removeDownloads(u.stagedDir(previous.Manifest.Build))
 	}
+}
+
+func configDir(cfg *Config) string {
+	if cfg == nil {
+		return ""
+	}
+	return cfg.dir
 }

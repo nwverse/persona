@@ -3,9 +3,10 @@
 // - Old Hub and default live recommendation preserve all 16 items in exact legacy order
 // - Hiding, pinning, and reordering govern menu rows cleanly without stray leading dividers
 // - Host-protected Stop/Interrupt stays reachable at index 0 even if every optional row action is hidden
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../../i18n";
 import { AGENT_ARCHIVES_FEATURE } from "../../lib/agent-archives";
+import { resetAgentsDisplay, seedAgentsDisplay } from "../../lib/agents-display";
 import type { Session } from "../../lib/types";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
 import {
@@ -26,7 +27,9 @@ import {
   AGENT_ROW_MENU_REGION,
   AGENT_ROW_MUTE,
   AGENT_ROW_PIN,
+  AGENT_ROW_PROMOTE_UNREAD,
   AGENT_ROW_RENAME,
+  AGENT_ROW_SELECT,
   projectAgentRowMenu,
 } from "./agent-row-menu-placements";
 
@@ -142,5 +145,69 @@ describe("core/agents.row-menu live projection", () => {
     // host navigation (a browser's Open in new tab) and Interrupt stay when every optional entry is hidden
     expect(items.map((i) => i.key)).toEqual(["open-tab", "stop"]);
     expect(items[0]?.divider).toBeFalsy();
+  });
+
+  afterEach(() => {
+    resetAgentsDisplay();
+  });
+
+  it("keeps core/agents.row-promote-unread hidden by default and reveals it for folded unread rows when enabled", () => {
+    seedAgentsDisplay({ show_botmux: false, configured: true, hide_background_unread: true });
+    const folded = {
+      ...sampleSession,
+      status: "done",
+      state: "unread",
+      background_unread: true,
+    } as unknown as Session;
+    const baseOpts = {
+      pinned: false,
+      muted: false,
+      features: [AGENT_ARCHIVES_FEATURE],
+      onRename: vi.fn(),
+      onDelete: vi.fn(),
+    };
+    // Hidden by default on both older Hubs and default live recommendations.
+    expect(agentRowMenuItems(folded, baseOpts).some((i) => i.key === "promote-unread")).toBe(false);
+    expect(agentRowMenuItems(folded, { ...baseOpts, placements: makeSnapshot() }).some((i) => i.key === "promote-unread")).toBe(false);
+
+    const enabled = makeSnapshot([
+      {
+        region_id: AGENT_ROW_MENU_REGION,
+        scope: uIPlacementScope("web:regular"),
+        entries: [{ id: uIPlacementID(AGENT_ROW_PROMOTE_UNREAD), visibility: "more" }],
+      },
+    ]);
+    const projected = projectAgentRowMenu(enabled, "regular");
+    expect(projected.showPromoteUnread).toBe(true);
+    const keys = agentRowMenuItems(folded, { ...baseOpts, placements: enabled, formFactor: "regular" }).map((i) => i.key);
+    expect(keys).toContain("promote-unread");
+    expect(keys.indexOf("promote-unread")).toBe(keys.indexOf("seen") + 1);
+  });
+
+  it("keeps core/agents.row-select hidden by default and exposes it when enabled in layout settings", () => {
+    const baseOpts = {
+      pinned: false,
+      muted: false,
+      features: [AGENT_ARCHIVES_FEATURE],
+      onRename: vi.fn(),
+      onDelete: vi.fn(),
+      onSelectRow: vi.fn(),
+    };
+    expect(agentRowMenuItems(sampleSession, baseOpts).some((i) => i.key === "select")).toBe(false);
+    expect(agentRowMenuItems(sampleSession, { ...baseOpts, placements: makeSnapshot() }).some((i) => i.key === "select")).toBe(false);
+
+    const enabled = makeSnapshot([
+      {
+        region_id: AGENT_ROW_MENU_REGION,
+        scope: uIPlacementScope("web:regular"),
+        entries: [{ id: uIPlacementID(AGENT_ROW_SELECT), visibility: "more" }],
+      },
+    ]);
+    const projected = projectAgentRowMenu(enabled, "regular");
+    expect(projected.showSelect).toBe(true);
+    expect(projected.showArchive).toBe(true);
+    expect(projected.showClose).toBe(true);
+    const keys = agentRowMenuItems(sampleSession, { ...baseOpts, placements: enabled, formFactor: "regular" }).map((i) => i.key);
+    expect(keys).toContain("select");
   });
 });

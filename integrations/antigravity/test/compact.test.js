@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -7,6 +7,7 @@ import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { cleanUserText, isCompactCommand, stepsToItems, transcriptStatus } from '../lib/map.js'
+import { AgyAcpClient } from '../lib/acp.js'
 import { createAgyRuntime } from '../lib/runtime.js'
 
 const RAW = '11111111-2222-4333-8444-555555555555'
@@ -137,6 +138,7 @@ test('sending /compact with CHECKPOINT export does not retry or report No respon
 
   const dbPath = join(agyDir, 'conversation_summaries.db')
   const db = new DatabaseSync(dbPath)
+  db.exec('PRAGMA journal_mode = WAL')
   db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle NUMERIC, killed NUMERIC, step_count INTEGER, title TEXT, workspace_uris TEXT, last_modified_time TEXT)')
   db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, 0, 0, ?, ?, ?, ?)').run(RAW, 'CASCADE_RUN_STATUS_IDLE', 2, 'Compact Test', JSON.stringify([`file://${cwd}`]), AT)
   db.close()
@@ -216,7 +218,7 @@ rl.on('line', (line) => {
   assert.deepEqual(cp.compact, { pre_tokens: 250000 })
 })
 
-async function setupCompactRuntime(t, { summaryStepCount = 2, promptHandler, runtimeOptions }) {
+async function setupCompactRuntime(t, { summaryStepCount = 2, promptHandler, runtimeOptions, initialEpoch }) {
   const dir = mkdtempSync(join(tmpdir(), 'agy-compact-settle-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const agyDir = join(dir, 'agy')
@@ -227,6 +229,7 @@ async function setupCompactRuntime(t, { summaryStepCount = 2, promptHandler, run
   mkdirSync(cacheDir, { recursive: true })
   mkdirSync(cwd, { recursive: true })
 
+  if (initialEpoch) writeFileSync(join(agyDir, 'brain', RAW, '.persona-history-epoch'), initialEpoch)
   const transcriptPath = join(logsDir, 'transcript_full.jsonl')
   const initialSteps = [
     { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: AT, content: '<USER_REQUEST>\nhi\n</USER_REQUEST>' },
@@ -236,6 +239,7 @@ async function setupCompactRuntime(t, { summaryStepCount = 2, promptHandler, run
 
   const dbPath = join(agyDir, 'conversation_summaries.db')
   const db = new DatabaseSync(dbPath)
+  db.exec('PRAGMA journal_mode = WAL')
   db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle NUMERIC, killed NUMERIC, step_count INTEGER, title TEXT, workspace_uris TEXT, last_modified_time TEXT)')
   db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, 0, 0, ?, ?, ?, ?)').run(RAW, 'CASCADE_RUN_STATUS_IDLE', summaryStepCount, 'Compact Test', JSON.stringify([`file://${cwd}`]), AT)
   db.close()
@@ -306,7 +310,7 @@ rl.on('line', (line) => {
   await node.ready
   const row = () => node.last('runtime.sessions')?.sessions?.find((s) => s.session_id === SESSION)
   await until('runtime registered', () => !!row())
-  return { node, runtime, row, transcriptPath, release: () => writeFileSync(transcriptPath + '.release', '') }
+  return { node, runtime, row, dbPath, transcriptPath, release: () => writeFileSync(transcriptPath + '.release', '') }
 }
 
 test('/compact emits session.compaction.settled on resolve even when summary_behind keeps status unknown', async (t) => {
@@ -348,7 +352,7 @@ test('/compact emits session.compaction.settled with error on reject and cancell
 })
 
 test('non-compact prompts do not emit session.compaction.settled on resolve or reject', async (t) => {
-  const { node, row } = await setupCompactRuntime(t, {
+  const { node, row, dbPath } = await setupCompactRuntime(t, {
     summaryStepCount: 2,
     promptHandler: ({ msg, idx, send, ctx }) => {
       if (idx === 0) {
@@ -366,8 +370,17 @@ test('non-compact prompts do not emit session.compaction.settled on resolve or r
       return send({ id: msg.id, error: { code: -32000, message: 'normal prompt failed' } })
     },
   })
-  await node.peer.call('session.send', { session_id: SESSION, text: 'please run /compact' })
-  await until('normal turn settled', () => row()?.status === 'done' && row()?.last_text === 'Sure, noted.')
+  // Hold the same kind of read snapshot as a concurrent session scan.
+  // The fake native writer must still be able to finish the normal turn.
+  const reader = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    reader.exec('BEGIN')
+    assert.equal(reader.prepare('SELECT step_count FROM conversation_summaries WHERE conversation_id = ?').get(RAW).step_count, 2)
+    await node.peer.call('session.send', { session_id: SESSION, text: 'please run /compact' })
+    await until('normal turn settled', () => row()?.status === 'done' && row()?.last_text === 'Sure, noted.')
+  } finally {
+    reader.close()
+  }
   await node.peer.call('session.send', { session_id: SESSION, text: 'trigger error' })
   await until('normal turn error surfaced', () => row()?.turn_error === 'normal prompt failed')
   assert.deepEqual(node.all('session.compaction.settled'), [])
@@ -448,7 +461,8 @@ function compactFlags({ transcriptPath: transcript }) {
 for (const params of [{ text: '/compact' }, { text: '/compact keep decisions', compact_only: true },
   { text: '/compact in brief', silent_compaction: true }]) {
   test(`standalone ${params.text} cancels only after a durable checkpoint and keeps the next input`, async t => {
-    const setup = await setupCompactRuntime(t, { promptHandler: compactThenKeepWorking, summaryStepCount: 6 })
+    const initialEpoch = '1234abcd'
+    const setup = await setupCompactRuntime(t, { promptHandler: compactThenKeepWorking, summaryStepCount: 6, initialEpoch })
     const { node, row, transcriptPath } = setup
     const { flag, prompts } = compactFlags(setup)
     const brain = join(transcriptPath, '../../..')
@@ -475,9 +489,19 @@ for (const params of [{ text: '/compact' }, { text: '/compact keep decisions', c
     assert.deepEqual(node.all('session.compaction.settled'), [{ session_id: SESSION }])
     assert.equal(row().turn_error, undefined)
     await until('next turn completion', () => readFileSync(marker, 'utf8').includes(':'))
-    assert.match(readFileSync(epoch, 'utf8').trim(), /^[a-f0-9]{8}$/)
+    // An equivalent handoff restores the original nonempty epoch.
+    // A divergent handoff rotates it. The durable epoch must agree with
+    // the published history in either ordering, even after a second read.
     const page = await node.peer.call('session.items', { session_id: SESSION, limit: 20 })
-    assert.equal(page.items.filter(item => item.role === 'user' && item.text === 'next').length, 1)
+    const persisted = readFileSync(epoch, 'utf8').trim()
+    assert.match(persisted, /^[a-f0-9]{8}$/)
+    assert.ok(page.history.endsWith(`:projected:${persisted}`))
+    const reread = await node.peer.call('session.items', { session_id: SESSION, limit: 20 })
+    assert.equal(reread.history, page.history)
+    for (const { items } of [page, reread]) {
+      assert.equal(items.filter(item => item.role === 'user' && item.text === 'next').length, 1)
+      assert.equal(items.filter(item => item.text === 'Noted.').length, 1)
+    }
     assert.equal(page.items.some(item => item.text === '已中断'), false) // i18n-ignore
   })
 }
@@ -513,6 +537,25 @@ test('silent /compact keeps checkpoint, tool work and acknowledgement in one mai
   await until('prompt finished', () => !row()?.compaction && row()?.status === 'done')
   assert.deepEqual(node.all('session.compaction.settled'), [{ session_id: SESSION }])
   assert.equal(row().last_text, 'Before compact.')
+})
+
+test('a recognized compaction checkpoint logs only the transcript size and the delay since its last write (#35564)', async (t) => {
+  const lines = []
+  const setup = await setupCompactRuntime(t, { promptHandler: compactThenKeepWorking, runtimeOptions: { log: (line) => lines.push(String(line)) } })
+  const { node, row, transcriptPath } = setup
+  const { flag, answered } = compactFlags(setup)
+  await node.peer.call('session.send', { session_id: SESSION, text: '/compact', silent_compaction: true })
+  await until('compaction running', () => row()?.compaction?.state === 'running')
+  flag('.checkpoint')
+  await until('checkpoint observed', () => node.last('session.compaction.checkpoint'))
+  const seen = lines.filter((line) => line.includes('compaction checkpoint seen'))
+  assert.equal(seen.length, 1, lines.join('\n'))
+  const [, bytes, ms] = seen[0].match(/^agy compaction checkpoint seen: (\d+) B, (\d+) ms after the last transcript write$/)
+  assert.ok(Number(bytes) > 0 && Number(bytes) <= statSync(transcriptPath).size)
+  assert.ok(Number(ms) < 3000)
+  flag('.release')
+  await answered()
+  assert.equal(lines.filter((line) => line.includes('compaction checkpoint seen')).length, 1)
 })
 
 test('silent /compact settles once when queued input reaches the open prompt after its checkpoint', async (t) => {
@@ -634,10 +677,10 @@ const initialSteps = [
   },
 ]
 
-async function rewindFixture(t, promptPlan, verifyPersonaMcp = false) {
+async function rewindFixture(t, promptPlan, verifyPersonaMcp = false, task = false) {
   const home = mkdtempSync(join(tmpdir(), 'agy-compact-'))
   const config = join(home, 'config')
-  const assistantDir = join(home, '.persona', 'assistant')
+  const assistantDir = task ? join(home, 'work') : join(home, '.persona', 'assistant')
   const logs = join(config, 'brain', RAW, '.system_generated', 'logs')
   mkdirSync(assistantDir, { recursive: true })
   mkdirSync(logs, { recursive: true })
@@ -647,7 +690,9 @@ async function rewindFixture(t, promptPlan, verifyPersonaMcp = false) {
   writeFileSync(join(home, 'trajectory.json'), JSON.stringify({
     lazyService: true,
     status: 'CASCADE_RUN_STATUS_IDLE',
-    trajectory: { cascadeId: RAW, steps: [] },
+    trajectory: { cascadeId: RAW, steps: task ? initialSteps : [] },
+    trackNative: task,
+    confirmEveryMcp: task && verifyPersonaMcp,
     promptPlan,
     confirmFirstMcp: verifyPersonaMcp,
   }))
@@ -674,7 +719,7 @@ async function rewindFixture(t, promptPlan, verifyPersonaMcp = false) {
     db.prepare('UPDATE conversation_summaries SET step_count = ?, last_modified_time = ? WHERE conversation_id = ?')
       .run(3, new Date().toISOString(), RAW)
   }
-  return { node, row, calls, items, appendCheckpoint, idle: () => runtime.idle() }
+  return { home, node, row, calls, items, appendCheckpoint, idle: () => runtime.idle() }
 }
 
 test('/compact with CHECKPOINT export through the rewind fake resets context_tokens without an empty-response retry', async (t) => {
@@ -787,4 +832,120 @@ test('cleanUserText strips phantom trailing /compact appended by agy CLI even wh
 
   const genuineEnding = '<USER_REQUEST>\nPlease run this next\n/compact\n</USER_REQUEST>'
   assert.equal(cleanUserText(genuineEnding), 'Please run this next\n/compact')
+})
+
+async function idleTask(t, plans, verifyMcp = false) {
+  const fixture = await rewindFixture(t, [{ export: true, reply: 'Ready.' }, ...plans], verifyMcp, true)
+  const { node, row, idle } = fixture
+  const send = params => node.peer.call('session.send', { session_id: SESSION, ...params })
+  const compact = generation => send({ text: '/compact', silent_compaction: true, compaction_generation: generation })
+  const deliver = generation => send({ text: 'next', require_idle: true, require_compaction_generation: generation })
+  const settled = async (generation, checkpoint) => {
+    await until('generation settled', () => idle() && node.last('session.compaction.settled')?.generation === generation)
+    assert.deepEqual(node.last('session.compaction.settled'), { session_id: SESSION, generation, checkpoint })
+  }
+  assert.equal(row().capabilities?.idle_compact_if_full, undefined)
+  await assert.rejects(compact('cold'), { code: 'compact_failed' })
+  await send({ text: 'first' })
+  await until('loaded task', () => idle() && row().capabilities?.idle_compact_if_full)
+  return { ...fixture, compact, deliver, settled }
+}
+
+const checkpointPlan = { export: true, skipInput: true, checkpoint: true }
+const unsent = { code: 'compact_failed', data: { delivered: 'none' } }
+
+test('explicit compact binds the next send to the same loaded task and rechecks MCP', async t => {
+  const { compact, deliver, settled, calls, idle } = await idleTask(t, [checkpointPlan, { reply: 'Sent.' }], true)
+  await compact('first')
+  await settled('first', true)
+  await assert.rejects(deliver('wrong'), unsent)
+  await deliver('first')
+  await until('delivered', idle)
+  await assert.rejects(deliver('first'), unsent)
+  assert.equal(new Set(calls().map(c => c.worker)).size, 1)
+  assert.equal(calls().filter(c => c.method === 'session/resume').length, 2)
+  assert.deepEqual(calls().filter(c => c.method === 'session/prompt').map(c => c.params.prompt[0].text), ['first', '/compact', 'next'])
+})
+
+test('a delayed checkpoint from the previous native prompt cannot settle a new compact during polling or finish', async t => {
+  const { home, compact, deliver, settled, calls, node } = await idleTask(t, [{ ...checkpointPlan, holdUntil: 'release' }])
+  const path = join(home, 'trajectory.json')
+  const prior = JSON.parse(readFileSync(path))
+  // The checkpoint exists natively before this prompt, but reaches disk only once the new prompt is written.
+  prior.trajectory.steps.push({ type: 'CORTEX_STEP_TYPE_CHECKPOINT' })
+  writeFileSync(path, JSON.stringify(prior))
+  // Run the real export poll while the fake still holds the prompt open.
+  const interval = globalThis.setInterval
+  let poll
+  t.mock.method(globalThis, 'setInterval', (fn, ms, ...args) => {
+    if (ms === 20) poll = fn
+    return interval(fn, ms, ...args)
+  })
+  await compact('second')
+  await until('delayed export', () => {
+    try { return JSON.parse(readFileSync(path)).trajectory.steps.at(-1)?.type === 'CHECKPOINT' } catch { return false }
+  })
+  poll()
+  writeFileSync(join(home, 'release'), '')
+  await settled('second', false)
+  await assert.rejects(deliver('second'), unsent)
+  assert.equal(node.all('session.compaction.checkpoint').length, 0)
+  assert.equal(calls().some(c => c.method === 'session/cancel'), false)
+})
+
+for (const [method, request] of [['ensureSessionLoaded', 'compact'], ['prompt', 'deliver']]) {
+  test(`explicit ${request} refuses a lost worker at ${method} without restarting or replaying`, async t => {
+    const { compact, deliver, settled, calls } = await idleTask(t, [checkpointPlan])
+    if (request === 'deliver') {
+      await compact('first')
+      await settled('first', true)
+    }
+    const before = calls().length
+    const original = AgyAcpClient.prototype[method]
+    t.mock.method(AgyAcpClient.prototype, method, async function (...args) {
+      await this.recycle('worker exited')
+      return original.apply(this, args)
+    })
+    await assert.rejects(request === 'compact' ? compact('first') : deliver('first'), unsent)
+    assert.deepEqual(calls().slice(before).filter(c => ['initialize', 'session/resume', 'session/prompt'].includes(c.method)), [])
+  })
+}
+
+test('replacing a loaded record on the same worker before the ACP write refuses the input', async t => {
+  const { compact, calls } = await idleTask(t, [checkpointPlan])
+  const original = AgyAcpClient.prototype.prompt
+  t.mock.method(AgyAcpClient.prototype, 'prompt', function (id, ...args) {
+    this.loadedSessions.set(id, { ...this.loadedSessions.get(id) })
+    return original.call(this, id, ...args)
+  })
+  await assert.rejects(compact('lost'), unsent)
+  assert.equal(calls().filter(c => c.method === 'session/prompt').length, 1)
+})
+
+test('a missing native tail cannot authorize compaction from disk alone', async t => {
+  const { home, compact, calls } = await idleTask(t, [checkpointPlan])
+  const path = join(home, 'trajectory.json')
+  const snapshot = JSON.parse(readFileSync(path))
+  snapshot.trajectory.steps = []
+  writeFileSync(path, JSON.stringify(snapshot))
+  await assert.rejects(compact('no-boundary'), unsent)
+  assert.equal(calls().filter(c => c.method === 'session/prompt').length, 1)
+  assert.equal(calls().filter(c => c.method === 'session/resume').length, 1)
+})
+
+test('a completed prompt without a checkpoint cannot authorize the next input', async t => {
+  const { compact, deliver, settled } = await idleTask(t, [{}])
+  await compact('missing')
+  await settled('missing', false)
+  await assert.rejects(deliver('missing'), unsent)
+})
+
+test('even a higher export index must have a creation time from this prompt', async t => {
+  const { home, compact, settled, calls } = await idleTask(t, [{ holdUntil: 'release' }])
+  await compact('old')
+  await until('prompt received', () => calls().filter(c => c.method === 'session/prompt').length === 2)
+  const path = join(home, 'config', 'brain', RAW, '.system_generated', 'logs', 'transcript_full.jsonl')
+  appendFileSync(path, JSON.stringify({ type: 'CHECKPOINT', step_index: 4, status: 'DONE', created_at: AT }) + '\n')
+  writeFileSync(join(home, 'release'), '')
+  await settled('old', false)
 })

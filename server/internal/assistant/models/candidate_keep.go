@@ -2,6 +2,7 @@ package models
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -120,6 +121,9 @@ func (s *Component) keepTierCandidate(ctx context.Context, p *ModelProfile, avai
 		return false
 	}
 	c := list[i]
+	if _, unlisted := s.unlistedTierCandidate(ctx, avail.machine, c); unlisted {
+		return false
+	}
 	var status launcherAvailabilityResult
 	if len(list) > 1 {
 		status = avail.CheckQuota(ctx, c.Launcher, c.Model)
@@ -141,6 +145,23 @@ func (s *Component) keepTierCandidate(ctx context.Context, p *ModelProfile, avai
 			list[i] = c
 		}
 	}
+	if len(list) > 1 {
+		reading := s.guardrailFor(ctx, pick.snaps, avail.machine, c.Launcher, c.Model, pick.workload, avail.now)
+		if reading.blocked() {
+			return false // re-pick among the other candidates instead of keeping a paused one
+		}
+	}
+	if len(pick.excludeFamilies) > 0 {
+		// A candidate of a model family this start must not run on is not kept, whatever it ran before: the usual
+		// choice passes it over.
+		agent := status.agent
+		if agent == "" {
+			agent = avail.CheckQuota(ctx, c.Launcher, c.Model).agent
+		}
+		if family := CandidateFamily(agent, c.Model); family != "" && slices.Contains(pick.excludeFamilies, family) {
+			return false
+		}
+	}
 	headroom := avail.headroom(ctx, c, status, pick.Policy)
 	if avail.taskDispatch && headroom.exhaustedUntil.After(avail.now) {
 		return false
@@ -156,6 +177,40 @@ func (s *Component) keepTierCandidate(ctx context.Context, p *ModelProfile, avai
 		}
 		return true
 	}
+	if rule == SwitchRework {
+		// Rework is an escalation: it may only move to a stronger (later) candidate. The ordered/scored picker can
+		// otherwise pick an earlier index once the current one is excluded (or score a weaker candidate highest),
+		// which ping-pongs a task back to a weaker model after it already climbed. Evaluate every candidate once,
+		// then accept only a target above i; if the picker landed at/below i but a later candidate is usable, take
+		// the first such one. At the top, or with no usable later candidate, keep the current candidate and never
+		// move backwards.
+		if i >= len(list)-1 {
+			pick.Candidate, pick.Reason = i, DispatchKept
+			pick.Args = args
+			pick.Args["from"] = i
+			pick.Args["no_higher_candidate"] = true
+			return true
+		}
+		s.chooseTierCandidate(ctx, avail, pick, list, i)
+		target := pick.Candidate
+		if !higherUsableAt(pick.Checks, target, i) {
+			// The picker excluded i and may have taken an earlier candidate (the downgrade) or an unavailable
+			// fallback; accept only a usable later position. A later slot exists (the top case returned above), so
+			// with none usable the alternative is unavailable rather than absent.
+			target = firstHigherUsable(pick.Checks, i)
+		}
+		if target <= i || target >= len(list) {
+			pick.Candidate, pick.Reason = i, DispatchKept
+			pick.Args = args
+			pick.Args["from"] = i
+			pick.Args["no_alternative"] = true
+			return true
+		}
+		pick.Candidate = target
+		args["from"] = i
+		pick.Reason, pick.Args = DispatchSwitched, args
+		return true
+	}
 	if !s.chooseTierCandidate(ctx, avail, pick, list, i) {
 		pick.Candidate, pick.Reason = i, DispatchKept
 		pick.Args = args
@@ -166,6 +221,30 @@ func (s *Component) keepTierCandidate(ctx context.Context, p *ModelProfile, avai
 	args["from"] = i
 	pick.Reason, pick.Args = DispatchSwitched, args
 	return true
+}
+
+// higherUsableAt reports whether index is a usable, executable position strictly above current.
+func higherUsableAt(checks []TierCandidateCheck, index, current int) bool {
+	if index <= current {
+		return false
+	}
+	for _, c := range checks {
+		if c.Index == index {
+			return c.Available && !c.ModelRejected && !c.familyExcluded
+		}
+	}
+	return false
+}
+
+// firstHigherUsable returns the first position after current that the picker judged available and that this start
+// may execute, or -1 when none. Rework escalation only ever moves upward.
+func firstHigherUsable(checks []TierCandidateCheck, current int) int {
+	for _, c := range checks {
+		if c.Index > current && c.Available && !c.ModelRejected && !c.familyExcluded {
+			return c.Index
+		}
+	}
+	return -1
 }
 
 // ModelRoutingLatest reads a to-do's latest dispatch of the profile in use (internal/db model_routing_samples.go).

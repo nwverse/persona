@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act } from "react";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
@@ -11,7 +12,7 @@ import { connect, refreshAssistant, refreshTodos, reset } from "../lib/store";
 import { loadTodoProjects, useTodoProjects } from "../lib/todo-projects";
 import type { Todo } from "../lib/todos";
 import type { Session } from "../lib/types";
-import { Sidebar } from "./Sidebar";
+import { Sidebar } from "./shell/navigation/Sidebar";
 import { installedMailbox, preloadMailbox } from "../test/installed-mailbox";
 import { MailBody } from "./inbox/InboxBodies";
 
@@ -73,6 +74,7 @@ beforeAll(() => loadPages(), 60_000);
 
 beforeEach(() => {
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   reset();
   FakeSocket.all = [];
   vi.stubGlobal("WebSocket", FakeSocket);

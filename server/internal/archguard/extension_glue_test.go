@@ -35,10 +35,16 @@ func scanExtensionGlue(t *testing.T, pkg string, files map[string][]byte) extens
 			glue.builtinextExports(file)
 			continue
 		case "extmgr":
-			for _, prefix := range []string{"cache_monitor", "github", "imessage", "iphone", "lark", "mail", "voice", "volc"} {
-				if strings.HasPrefix(filepath.Base(name), prefix) {
-					glue.businessFiles = append(glue.businessFiles, name)
-					break
+			// github_handoff.go is the extracted manifest-admission contract,
+			// moved out of builtin_market_upgrade.go (#38966), not a new runtime
+			// integration. Keep this exception exact: every other business-prefixed
+			// file remains on the frozen list that may only shrink.
+			if name != "github_handoff.go" {
+				for _, prefix := range []string{"cache_monitor", "github", "imessage", "iphone", "lark", "mail", "voice", "volc"} {
+					if strings.HasPrefix(filepath.Base(name), prefix) {
+						glue.businessFiles = append(glue.businessFiles, name)
+						break
+					}
 				}
 			}
 			if count := legacyBuiltinextRefs(t, name, file); count > 0 {
@@ -55,12 +61,17 @@ func scanExtensionGlue(t *testing.T, pkg string, files map[string][]byte) extens
 				typ := spec.(*ast.TypeSpec)
 				switch {
 				case typ.Name.Name == "Host":
-					glue.names = append(glue.names, modapiMethods(t, typ)...)
+					for _, method := range modapiMethods(t, typ) {
+						if !genericModapiHost[method] {
+							glue.names = append(glue.names, method)
+						}
+					}
 				case strings.HasSuffix(typ.Name.Name, "Port"):
 					methods := modapiMethods(t, typ)
 					slices.Sort(methods)
-					row := append([]string{typ.Name.Name, strconv.Itoa(len(methods))}, methods...)
-					glue.ports = append(glue.ports, strings.Join(row, " "))
+					if row, exempt := genericModapiPortRow(typ.Name.Name, methods); !exempt {
+						glue.ports = append(glue.ports, row)
+					}
 				}
 			}
 		}
@@ -73,7 +84,7 @@ func scanExtensionGlue(t *testing.T, pkg string, files map[string][]byte) extens
 }
 
 var standardExtensionAPI = []string{
-	"field DisableBuiltinHandoff", "field EnabledByDefault", "field Locales", "field Manifest",
+	"field AutoHandoff", "field DisableBuiltinHandoff", "field EnabledByDefault", "field Locales", "field Manifest",
 	"field Module", "field Run", "field Subcommand", "field Summary",
 	"func RegisterStandard", "func StandardExtensions", "struct StandardExtension",
 }
@@ -81,6 +92,29 @@ var standardExtensionAPI = []string{
 var genericBuiltinext = map[string]string{
 	"StandardExtension": "struct", "RegisterStandard": "func", "StandardExtensions": "func",
 	"Program": "type", "AddProgram": "func", "ProgramOff": "func", "LookupProgram": "func", "ProgramUsage": "func",
+	// The generic built-in node program -> module ownership seam (RegisterBuiltinProgramModule /
+	// BuiltinProgramModule) plus its build-presence half (RegisterBuiltinProgramModulePresent /
+	// BuiltinProgramModulePresent): Core reads them to switch-filter node programs and gate surfaces, and module
+	// composition roots register the pairings and the linked provider, so they are generic program mechanics rather
+	// than extension glue.
+	"RegisterBuiltinProgramModule": "func", "BuiltinProgramModule": "func",
+	"RegisterBuiltinProgramModulePresent": "func", "BuiltinProgramModulePresent": "func",
+}
+
+// genericModapiHost and genericModapiPorts are reviewed platform mechanisms, like genericBuiltinext above, rather
+// than vertical extension integration. Records is the Host method of the domain-neutral record_collections module
+// slot (docs/architecture/core-and-modules.md "Slots", #39544), the same kind of generic facility as AddSetting and
+// AddMCPTool. RecordsPort is exempt only with its exact three storage operations: a new or removed method changes
+// the row and makes it reappear in the frozen-allowlist comparison, so this exception cannot hide business growth.
+var genericModapiHost = map[string]bool{"Records": true}
+var genericModapiPorts = map[string]string{"RecordsPort": "Commit Get Scan"}
+
+// genericModapiPortRow builds the same frozen row as the ordinary port scan. exempt is true only for the exact
+// pinned method set; a changed RecordsPort returns the row so TestExtensionGlueOnlyShrinks fails on it.
+func genericModapiPortRow(name string, methods []string) (row string, exempt bool) {
+	row = strings.Join(append([]string{name, strconv.Itoa(len(methods))}, methods...), " ")
+	want, ok := genericModapiPorts[name]
+	return row, ok && strings.Join(methods, " ") == want
 }
 
 func standardExtensionFields(body *ast.StructType) []string {
@@ -287,6 +321,51 @@ func TestExtensionGlueMovedBusinessFile(t *testing.T) {
 	}
 }
 
+func TestGenericModapiRecordsSlotIsNarrow(t *testing.T) {
+	files := map[string][]byte{"records.go": []byte(`package modapi
+type Host interface {
+	Tasks() TaskPort
+	Records() RecordsPort
+}
+type RecordsPort interface {
+	Get()
+	Scan()
+	Commit()
+}
+`)}
+	got := scanExtensionGlue(t, "modapi", files)
+	if !slices.Equal(got.names, []string{"Tasks"}) {
+		t.Fatalf("Host methods after the generic Records exception = %v, want only Tasks", got.names)
+	}
+	if len(got.ports) != 0 {
+		t.Fatalf("pinned RecordsPort produced rows %v", got.ports)
+	}
+	if row, exempt := genericModapiPortRow("RecordsPort", []string{"Commit", "Get", "Scan"}); !exempt || row == "" {
+		t.Fatalf("exact RecordsPort row %q exempt=%t", row, exempt)
+	}
+	for _, methods := range [][]string{{"Commit", "Extra", "Get", "Scan"}, {"Get", "Scan"}} {
+		if _, exempt := genericModapiPortRow("RecordsPort", methods); exempt {
+			t.Fatalf("changed RecordsPort methods %v were exempted", methods)
+		}
+	}
+
+	files["records.go"] = []byte(`package modapi
+type RecordsPort interface {
+	Get()
+	Scan()
+	Commit()
+	Extra()
+}
+`)
+	got = scanExtensionGlue(t, "modapi", files)
+	if len(got.ports) != 1 || !strings.Contains(got.ports[0], "Extra") {
+		t.Fatalf("extra RecordsPort method did not reappear in the frozen row: %v", got.ports)
+	}
+	if missing := missing(got.ports, nil); len(missing) != 1 {
+		t.Fatalf("changed RecordsPort would pass the allowlist: %v", missing)
+	}
+}
+
 func TestPlantedExtensionGlue(t *testing.T) {
 	t.Run("standard descriptor", func(t *testing.T) {
 		got := scanExtensionGlue(t, "builtinext", map[string][]byte{
@@ -295,7 +374,7 @@ type StandardExtension struct {
 	Module, Subcommand, Summary, Extra, private string
 	Manifest []byte
 	Locales map[string][]byte
-	EnabledByDefault, DisableBuiltinHandoff bool
+	EnabledByDefault, DisableBuiltinHandoff, AutoHandoff bool
 	*ExtraHooks
 }
 func RegisterStandard(StandardExtension) {}
@@ -350,12 +429,16 @@ import legacy "github.com/nwverse/persona/server/internal/builtinext"
 var _ legacy.Voice
 func addMore() { legacy.ProvideVoice(); legacy.VolcSpeech() }`),
 			"larkextra.go": []byte(`package extmgr`),
-			"mail_test.go": []byte(`package extmgr; import "github.com/nwverse/persona/server/internal/builtinext"; var _ builtinext.Voice`),
+			// Only the extracted GitHub handoff contract is exempt; another
+			// new github-prefixed business file still joins the frozen list.
+			"github_handoff.go": []byte(`package extmgr`),
+			"github_new.go":     []byte(`package extmgr`),
+			"mail_test.go":      []byte(`package extmgr; import "github.com/nwverse/persona/server/internal/builtinext"; var _ builtinext.Voice`),
 		})
 		if !slices.Equal(got.references, []string{"new.go 1", "voice_extra_darwin.go 3"}) {
 			t.Fatalf("legacy references: %q", got.references)
 		}
-		if !slices.Equal(got.businessFiles, []string{"larkextra.go", "voice_extra_darwin.go"}) {
+		if !slices.Equal(got.businessFiles, []string{"github_new.go", "larkextra.go", "voice_extra_darwin.go"}) {
 			t.Fatalf("business files: %q", got.businessFiles)
 		}
 	})
@@ -477,11 +560,15 @@ func contractRows(t *testing.T, lines []string) []string {
 	return rows
 }
 
-func frozenContracts(t *testing.T, name string) []string {
+func frozenContracts(t *testing.T, name string, permittedAdditions ...[]string) []string {
 	t.Helper()
 	allowed := contractRows(t, readList(t, name))
 	if base, ok := testdataAtBase(t, domainMergeBase(t), name); ok {
-		if added := missing(allowed, contractRows(t, listLines(base))); len(added) > 0 {
+		added := missing(allowed, contractRows(t, listLines(base)))
+		for _, permitted := range permittedAdditions {
+			added = missing(added, permitted)
+		}
+		if len(added) > 0 {
 			t.Error(guardDiagnostic(t.Name(), fmt.Sprintf("testdata/%s adds %q", name, added),
 				"Remove the new exemptions and keep business logic in the extension"))
 		}

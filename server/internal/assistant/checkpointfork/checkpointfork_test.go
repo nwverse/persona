@@ -10,11 +10,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 type testHost struct {
@@ -28,6 +31,10 @@ type testHost struct {
 	linkErr     error
 	linked      []string
 	roleQueries []string
+	linkEntered chan struct{}
+	linkGate    chan struct{}
+	visitors    map[string]bool // sessions in a private-chat visitor's tree, or whose cannot be told
+	convSources map[string]modelhttp.Source
 }
 
 func newTestHost(t *testing.T) *testHost {
@@ -35,9 +42,23 @@ func newTestHost(t *testing.T) *testHost {
 	return &testHost{FakeBase: platformtest.NewBase(t), rewind: true, allowed: true}
 }
 
-func (h *testHost) LabsOn(context.Context) (bool, bool)                  { return h.rewind, h.roles }
-func (h *testHost) CanonicalMachine(machine string) string               { return machine }
-func (h *testHost) ForkToolAllowed(context.Context, string, string) bool { return h.allowed }
+func (h *testHost) LabsOn(context.Context) (bool, bool)    { return h.rewind, h.roles }
+func (h *testHost) CanonicalMachine(machine string) string { return machine }
+func (h *testHost) ConversationModelSource(_ context.Context, machine, session string) modelhttp.Source {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.convSources != nil {
+		if src, ok := h.convSources[machine+"/"+session]; ok {
+			return src
+		}
+	}
+	return modelhttp.Source{}
+}
+func (h *testHost) Forks(_ context.Context, _, session string) (bool, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.allowed, !h.visitors[session]
+}
 func (h *testHost) ResolveRoleLaunch(_ context.Context, machine, role string) (RoleLaunch, error) {
 	h.mu.Lock()
 	h.roleQueries = append(h.roleQueries, machine+"|"+role)
@@ -46,9 +67,20 @@ func (h *testHost) ResolveRoleLaunch(_ context.Context, machine, role string) (R
 }
 func (h *testHost) LinkTodoAgent(_ context.Context, todoID, machine, session, title, cwd, agent string) error {
 	h.mu.Lock()
+	err := h.linkErr
+	entered, gate := h.linkEntered, h.linkGate
+	h.linkEntered, h.linkGate = nil, nil
+	h.mu.Unlock()
+	if entered != nil {
+		close(entered)
+	}
+	if gate != nil {
+		<-gate
+	}
+	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.linkErr != nil {
-		return h.linkErr
+	if err != nil {
+		return err
 	}
 	h.linked = append(h.linked, strings.Join([]string{todoID, machine, session, title, cwd, agent}, "|"))
 	return nil
@@ -61,12 +93,15 @@ type nodeCall struct {
 }
 
 type fakeNode struct {
-	mu          sync.Mutex
-	calls       []nodeCall
-	checkpoints map[string][]assistantwire.CheckpointTurn
-	fail        map[string]error
-	seq         int
-	sourceCwd   string
+	mu             sync.Mutex
+	calls          []nodeCall
+	checkpoints    map[string][]assistantwire.CheckpointTurn
+	fail           map[string]error
+	seq            int
+	sessionSeq     int
+	sourceCwd      string
+	discardEntered chan struct{}
+	discardGate    chan struct{}
 }
 
 func newFakeNode() *fakeNode {
@@ -109,7 +144,8 @@ func (n *fakeNode) handle(ctx context.Context, target, method string, params any
 		var p checkpointStartParams
 		_ = json.Unmarshal(raw, &p)
 		n.mu.Lock()
-		seq := n.seq
+		n.sessionSeq++
+		seq := n.sessionSeq
 		n.mu.Unlock()
 		return map[string]any{"session": proto.Session{
 			SessionID: fmt.Sprintf("cand-%d", seq), MachineID: target, Cwd: p.Cwd, Title: p.Title,
@@ -117,6 +153,16 @@ func (n *fakeNode) handle(ctx context.Context, target, method string, params any
 	case assistantwire.DeviceSessionStop:
 		return map[string]any{"stopped": true}, nil
 	case assistantwire.DeviceCheckpointDiscard:
+		n.mu.Lock()
+		entered, gate := n.discardEntered, n.discardGate
+		n.discardEntered, n.discardGate = nil, nil
+		n.mu.Unlock()
+		if entered != nil {
+			close(entered)
+		}
+		if gate != nil {
+			<-gate
+		}
 		return assistantwire.CheckpointDiscardNodeResult{Removed: true, BranchDeleted: true}, nil
 	default:
 		return nil, fmt.Errorf("fake node: unknown method %s", method)
@@ -225,6 +271,33 @@ func TestRoutesRequireFullDeviceAndSwitch(t *testing.T) {
 	}
 	if len(n.methods()) != 0 {
 		t.Fatalf("read-only requests made node calls: %v", n.methods())
+	}
+}
+
+// A session whose folder is outside Git has no checkpoints: the list is empty, not a 502; any other failure still
+// fails (#35821).
+func TestListOfASessionOutsideGitIsEmpty(t *testing.T) {
+	h, n := fixture(t)
+	register(t, h)
+	h.rewind = true
+	list := func() *httptest.ResponseRecorder {
+		return do(t, h, assistantwire.RouteSessionCheckpoints, http.MethodGet, "/api/v1/sessions/mac/s1/checkpoints", map[string]string{"mid": "mac", "sid": "s1"}, "", nil)
+	}
+	n.fail[assistantwire.DeviceCheckpointList] = &rpc.Error{Code: proto.CodeNotGit, Message: "not a Git repository"}
+	if w := list(); w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"checkpoints":[]}` {
+		t.Fatalf("outside Git = %d %s, want 200 and an empty list", w.Code, w.Body)
+	}
+	n.fail[assistantwire.DeviceCheckpointList] = &rpc.Error{Code: proto.CodeNoFolder, Message: "folder is not there"}
+	if w := list(); w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"checkpoints":[]}` {
+		t.Fatalf("folder gone = %d %s, want 200 and an empty list (#36558)", w.Code, w.Body)
+	}
+	n.fail[assistantwire.DeviceCheckpointList] = &rpc.Error{Code: proto.CodeCheckpointsUnreadable, Message: "could not read the checkpoints: for-each-ref failed"}
+	if w := list(); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"checkpoints_unreadable"`) {
+		t.Fatalf("Git could not read them = %d %s, want 409 checkpoints_unreadable (#36558)", w.Code, w.Body)
+	}
+	n.fail[assistantwire.DeviceCheckpointList] = errors.New("checkpoint.list timed out")
+	if w := list(); w.Code == http.StatusOK {
+		t.Fatalf("another failure answered 200: %s", w.Body)
 	}
 }
 
@@ -516,6 +589,36 @@ func TestForkStartFailureCleansWorktree(t *testing.T) {
 	}
 }
 
+// A session in a private-chat visitor's tree, or one whose tree cannot be told, is not forked: nothing is asked of its
+// node, by the app's route or the workspace_fork tool; the owner's own session forks.
+func TestForkRefusesAVisitorsSession(t *testing.T) {
+	h, n := fixture(t, 1)
+	register(t, h)
+	h.mu.Lock()
+	h.visitors = map[string]bool{"s1": true}
+	h.mu.Unlock()
+	w := do(t, h, assistantwire.RouteSessionCheckpointFork, http.MethodPost, "/api/v1/sessions/mac/s1/checkpoints/fork",
+		map[string]string{"mid": "mac", "sid": "s1"}, `{"turn":1}`, nil)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"visitor_session"`) {
+		t.Fatalf("fork of a visitor's session = %d %s", w.Code, w.Body)
+	}
+	if _, err := Shared(h).Tool(t.Context(), "mac", "s1", json.RawMessage(`{"action":"fork","turn":1}`)); err == nil ||
+		!strings.Contains(err.Error(), "visitor") {
+		t.Fatalf("workspace_fork of a visitor's session = %v", err)
+	}
+	if got := n.methods(); len(got) != 0 {
+		t.Fatalf("node calls for a visitor's session = %v", got)
+	}
+	h.mu.Lock()
+	h.visitors = nil
+	h.mu.Unlock()
+	w = do(t, h, assistantwire.RouteSessionCheckpointFork, http.MethodPost, "/api/v1/sessions/mac/s1/checkpoints/fork",
+		map[string]string{"mid": "mac", "sid": "s1"}, `{"turn":1}`, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("the owner's own fork = %d %s", w.Code, w.Body)
+	}
+}
+
 func TestToolForkAdoptDiscard(t *testing.T) {
 	h, n := fixture(t)
 	register(t, h)
@@ -589,8 +692,15 @@ func TestToolForkAdoptDiscard(t *testing.T) {
 // durableStore is a Store over memory so a test can build a second component over the same data.
 type durableStore struct {
 	*platformtest.MemStore
-	mu   sync.Mutex
-	byID map[string]assistantwire.CheckpointFork
+	mu            sync.Mutex
+	byID          map[string]assistantwire.CheckpointFork
+	claims        map[string]storeClaim
+	insertBarrier *sync.WaitGroup
+}
+
+type storeClaim struct {
+	token string
+	at    time.Time
 }
 
 func (s *durableStore) CheckpointFork(_ context.Context, id string) (*assistantwire.CheckpointFork, error) {
@@ -641,7 +751,47 @@ func (s *durableStore) CheckpointForksBySource(_ context.Context, machineID, sou
 	return out, nil
 }
 
+func (s *durableStore) ClaimCheckpointFork(_ context.Context, id, token string, expectedRevision int64, now, staleBefore time.Time) (*assistantwire.CheckpointFork, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.byID[id]
+	if !ok || rec.Revision != expectedRevision || rec.State != assistantwire.CheckpointForkActive {
+		return nil, db.ErrCheckpointForkConflict
+	}
+	if held, ok := s.claims[id]; ok && held.token != "" && held.at.After(staleBefore) {
+		return nil, db.ErrCheckpointForkConflict
+	}
+	if s.claims == nil {
+		s.claims = map[string]storeClaim{}
+	}
+	s.claims[id] = storeClaim{token: token, at: now}
+	rec.UpdatedAt = now
+	s.byID[id] = rec
+	copyRec := rec
+	return &copyRec, nil
+}
+
+func (s *durableStore) ReleaseCheckpointForkClaim(_ context.Context, id, token string, expectedRevision int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.byID[id]
+	if !ok || rec.Revision != expectedRevision || rec.State != assistantwire.CheckpointForkActive || s.claims[id].token != token {
+		return db.ErrCheckpointForkConflict
+	}
+	delete(s.claims, id)
+	return nil
+}
+
 func (s *durableStore) PutCheckpointFork(_ context.Context, rec assistantwire.CheckpointFork, expectedRevision int64) (*assistantwire.CheckpointFork, error) {
+	if expectedRevision == 0 {
+		s.mu.Lock()
+		barrier := s.insertBarrier
+		s.mu.Unlock()
+		if barrier != nil {
+			barrier.Done()
+			barrier.Wait()
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.byID == nil {
@@ -650,6 +800,14 @@ func (s *durableStore) PutCheckpointFork(_ context.Context, rec assistantwire.Ch
 	if expectedRevision == 0 {
 		if _, exists := s.byID[string(rec.ID)]; exists {
 			return nil, db.ErrCheckpointForkConflict
+		}
+		for _, existing := range s.byID {
+			if string(existing.MachineID) == string(rec.MachineID) && string(existing.CandidateSessionID) == string(rec.CandidateSessionID) {
+				return nil, db.ErrCheckpointForkConflict
+			}
+			if rec.IdempotencyKey != "" && string(existing.MachineID) == string(rec.MachineID) && existing.IdempotencyKey == rec.IdempotencyKey {
+				return nil, db.ErrCheckpointForkConflict
+			}
 		}
 		rec.Revision = 1
 		s.byID[string(rec.ID)] = rec
@@ -662,6 +820,7 @@ func (s *durableStore) PutCheckpointFork(_ context.Context, rec assistantwire.Ch
 	}
 	rec.Revision = current.Revision + 1
 	s.byID[string(rec.ID)] = rec
+	delete(s.claims, string(rec.ID))
 	copyRec := rec
 	return &copyRec, nil
 }
@@ -707,5 +866,177 @@ func TestForkRecordsSurviveRestart(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &resolved)
 	if resolved.Fork.State != assistantwire.CheckpointForkAdopted || resolved.Fork.Revision != 2 || string(resolved.LinkedTodoID) != "todo9" {
 		t.Fatalf("resolved after restart = %+v", resolved)
+	}
+}
+
+func TestConcurrentAdoptAndDiscardDoNotDestroyAdoptedWork(t *testing.T) {
+	h, n := fixture(t)
+	register(t, h)
+	entered := make(chan struct{})
+	gate := make(chan struct{})
+	h.mu.Lock()
+	h.linkEntered, h.linkGate = entered, gate
+	h.mu.Unlock()
+	w := do(t, h, assistantwire.RouteSessionCheckpointFork, http.MethodPost, "/api/v1/sessions/mac/s1/checkpoints/fork",
+		map[string]string{"mid": "mac", "sid": "s1"}, `{"turn":1,"title":"keep me"}`, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("fork = %d %s", w.Code, w.Body)
+	}
+	var created assistantwire.CheckpointForkResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &created)
+	candidate := string(created.Fork.CandidateSessionID)
+	handler := h.Route(assistantwire.RouteSessionCheckpointForkResolve)
+	adoptResult := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/mac/"+candidate+"/checkpoints/fork/resolve",
+			strings.NewReader(`{"action":"adopt","parent_todo_id":"todo1"}`))
+		r.SetPathValue("mid", "mac")
+		r.SetPathValue("sid", candidate)
+		rec := httptest.NewRecorder()
+		handler(rec, r)
+		adoptResult <- rec
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("adopt never reached the to-do link")
+	}
+	// While adopt holds the resolution claim, discard must not stop or remove the candidate's work.
+	w = do(t, h, assistantwire.RouteSessionCheckpointForkResolve, http.MethodPost,
+		"/api/v1/sessions/mac/"+candidate+"/checkpoints/fork/resolve",
+		map[string]string{"mid": "mac", "sid": candidate}, `{"action":"discard"}`, nil)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "checkpoint_fork_conflict") {
+		t.Fatalf("concurrent discard = %d %s, want conflict", w.Code, w.Body)
+	}
+	if stops := n.callsOf(assistantwire.DeviceSessionStop); len(stops) != 0 {
+		t.Fatalf("concurrent discard stopped the candidate: %+v", stops)
+	}
+	if discards := n.callsOf(assistantwire.DeviceCheckpointDiscard); len(discards) != 0 {
+		t.Fatalf("concurrent discard removed the adopted worktree: %+v", discards)
+	}
+	close(gate)
+	w = <-adoptResult
+	if w.Code != http.StatusOK {
+		t.Fatalf("adopt = %d %s", w.Code, w.Body)
+	}
+	var resolved assistantwire.CheckpointForkResolveResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &resolved)
+	if resolved.Fork.State != assistantwire.CheckpointForkAdopted || string(resolved.Fork.ParentTodoID) != "todo1" {
+		t.Fatalf("adopt result = %+v", resolved)
+	}
+	if stops := n.callsOf(assistantwire.DeviceSessionStop); len(stops) != 0 {
+		t.Fatalf("candidate was stopped: %+v", stops)
+	}
+	if discards := n.callsOf(assistantwire.DeviceCheckpointDiscard); len(discards) != 0 {
+		t.Fatalf("candidate worktree was discarded: %+v", discards)
+	}
+}
+
+func TestConcurrentDiscardAndAdoptDoNotAdoptDiscardedWork(t *testing.T) {
+	h, n := fixture(t)
+	register(t, h)
+	w := do(t, h, assistantwire.RouteSessionCheckpointFork, http.MethodPost, "/api/v1/sessions/mac/s1/checkpoints/fork",
+		map[string]string{"mid": "mac", "sid": "s1"}, `{"turn":1,"title":"drop me"}`, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("fork = %d %s", w.Code, w.Body)
+	}
+	var created assistantwire.CheckpointForkResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &created)
+	candidate := string(created.Fork.CandidateSessionID)
+	entered := make(chan struct{})
+	gate := make(chan struct{})
+	n.mu.Lock()
+	n.discardEntered, n.discardGate = entered, gate
+	n.mu.Unlock()
+	handler := h.Route(assistantwire.RouteSessionCheckpointForkResolve)
+	discardResult := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/mac/"+candidate+"/checkpoints/fork/resolve",
+			strings.NewReader(`{"action":"discard"}`))
+		r.SetPathValue("mid", "mac")
+		r.SetPathValue("sid", candidate)
+		rec := httptest.NewRecorder()
+		handler(rec, r)
+		discardResult <- rec
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("discard never reached the node worktree cleanup")
+	}
+	// While discard holds the resolution claim, adopt must fail without linking a to-do.
+	w = do(t, h, assistantwire.RouteSessionCheckpointForkResolve, http.MethodPost,
+		"/api/v1/sessions/mac/"+candidate+"/checkpoints/fork/resolve",
+		map[string]string{"mid": "mac", "sid": candidate}, `{"action":"adopt","parent_todo_id":"todo1"}`, nil)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "checkpoint_fork_conflict") {
+		t.Fatalf("concurrent adopt = %d %s, want conflict", w.Code, w.Body)
+	}
+	if len(h.linked) != 0 {
+		t.Fatalf("concurrent adopt linked a to-do: %v", h.linked)
+	}
+	close(gate)
+	w = <-discardResult
+	if w.Code != http.StatusOK {
+		t.Fatalf("discard = %d %s", w.Code, w.Body)
+	}
+	var resolved assistantwire.CheckpointForkResolveResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &resolved)
+	if resolved.Fork.State != assistantwire.CheckpointForkDiscarded {
+		t.Fatalf("discard result = %+v", resolved)
+	}
+	if len(n.callsOf(assistantwire.DeviceSessionStop)) != 1 || len(n.callsOf(assistantwire.DeviceCheckpointDiscard)) != 1 {
+		t.Fatalf("discard side effects stops=%+v discards=%+v", n.callsOf(assistantwire.DeviceSessionStop), n.callsOf(assistantwire.DeviceCheckpointDiscard))
+	}
+}
+
+func TestConcurrentForkIdempotencyReturnsWinnerSession(t *testing.T) {
+	h, n := fixture(t)
+	var barrier sync.WaitGroup
+	barrier.Add(2)
+	store := &durableStore{MemStore: &platformtest.MemStore{}, insertBarrier: &barrier}
+	h.SetStore(store)
+	register(t, h)
+	handler := h.Route(assistantwire.RouteSessionCheckpointFork)
+	results := make(chan *httptest.ResponseRecorder, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			r := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/mac/s1/checkpoints/fork",
+				strings.NewReader(`{"turn":1,"idempotency_key":"same-key"}`))
+			r.SetPathValue("mid", "mac")
+			r.SetPathValue("sid", "s1")
+			rec := httptest.NewRecorder()
+			handler(rec, r)
+			results <- rec
+		}()
+	}
+	var responses []assistantwire.CheckpointForkResponse
+	for i := 0; i < 2; i++ {
+		w := <-results
+		if w.Code != http.StatusOK {
+			t.Fatalf("concurrent fork = %d %s", w.Code, w.Body)
+		}
+		var resp assistantwire.CheckpointForkResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		responses = append(responses, resp)
+	}
+	first, second := responses[0], responses[1]
+	if first.Fork.ID != second.Fork.ID || first.Fork.CandidateSessionID != second.Fork.CandidateSessionID {
+		t.Fatalf("concurrent idempotent forks returned different records: %+v vs %+v", first.Fork, second.Fork)
+	}
+	for _, resp := range responses {
+		if resp.Session.SessionID != "" && resp.Session.SessionID != string(resp.Fork.CandidateSessionID) {
+			t.Fatalf("response session %q does not match returned candidate %q", resp.Session.SessionID, resp.Fork.CandidateSessionID)
+		}
+	}
+	winner := string(first.Fork.CandidateSessionID)
+	stops := n.callsOf(assistantwire.DeviceSessionStop)
+	if len(stops) != 1 || !strings.Contains(stops[0].Raw, "cand-") || strings.Contains(stops[0].Raw, `"`+winner+`"`) {
+		t.Fatalf("lost candidate stops = %+v, winner = %s", stops, winner)
+	}
+	discards := n.callsOf(assistantwire.DeviceCheckpointDiscard)
+	if len(discards) != 1 || strings.Contains(discards[0].Raw, first.Fork.WorktreePath) {
+		t.Fatalf("lost candidate discards = %+v, winner worktree = %s", discards, first.Fork.WorktreePath)
 	}
 }

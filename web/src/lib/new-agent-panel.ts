@@ -9,15 +9,16 @@ import { t } from "../i18n";
 import { agentId, providerAgent } from "./agent-kind";
 import {
   ALL_EFFORTS, defaultModel, effortChoices, effortRule, effortVariantBase, followedBinding, LAUNCHER_DEFAULT_MODEL_ID as DEFAULT_ROW,
-  launcherAgent, modelName, nativeOmpStart, terminalOmp, typedModelOffered, type AgentModel, type LauncherModels, type PickerTier,
+  launcherAgent, listedModel, modelName, nativeOmpStart, terminalOmp, typedModelOffered, type AgentModel, type LauncherModels, type PickerTier,
   type UnavailableLauncher,
 } from "./launcher-models";
 import { isOrchestratorModelId } from "./orchestrator-models";
-import { launcherBlock } from "./launcher-health";
+import { isLauncherNotLoggedIn, isUnavailableNotLoggedIn, launcherBlock } from "./launcher-health";
 import type { ModelBinding } from "./model-config";
 import { cleanSetup, contextSize, type PanelConfig, type PanelModel, type PanelPreset, type PanelProvider, type PanelState } from "./model-panel";
 import { providerIdNote, providerTitle } from "./provider-names";
 import { modelQuotaReason } from "./quota";
+import { usesAgyAccount } from "./agy-account-group";
 import { effortTitle, modeTitle } from "./session-actions";
 import { isCurrentModel } from "./model-switch";
 import { currentModelRow, defaultRunsName, modelLabel, type ModelList, type PillSetup } from "./session-models";
@@ -101,9 +102,13 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
     if (idNote) p.idNote = idNote;
     if (l.pi) p.alsoNote = t("lib-new-agent-panel.pi_too"); // docs/integrations/pi.md "Persona's model providers"
     const block = launcherBlock(l);
-    if (block) p.unavailable = block.reason;
+    const notLoggedIn = isLauncherNotLoggedIn(l);
+    if (notLoggedIn) {
+      p.notLoggedIn = true;
+      p.unavailable = t("lib-launcher-health.not_logged_in");
+    } else if (block) p.unavailable = block.reason;
     // a launcher that can't start here isn't asked for its list (its rows are off anyway): its Default row stands for it
-    if (list === undefined && !e.error && !block) {
+    if (list === undefined && !e.error && !block && !notLoggedIn) {
       p.loading = true;
       return p;
     }
@@ -144,6 +149,8 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
     if (defaultEffort) first.defaultEffort = defaultEffort;
     if (folded?.resolved) first.resolved = folded.resolved;
     const defaultQuotaModel = followed.model || l.model || d?.resolved || d?.id;
+    const owner = defaultQuotaModel && listedModel(all, defaultQuotaModel)?.owned_by;
+    if (owner) first.owner = owner;
     if (defaultQuotaModel) first.unavailable = modelQuotaReason(list, defaultQuotaModel);
     const models: PanelModel[] = [first];
     // a launcher that fixes its own --model takes no pick of a model: its Default row alone
@@ -153,6 +160,7 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
         if (m.id === DEFAULT_ROW) continue;
         const row: PanelModel = { id: m.id, name: modelName(m), efforts: effortsOf(m) };
         if (m.default && !m.custom) row.currentDefault = true;
+        if (m.owned_by) row.owner = m.owned_by;
         const description = modelRowDescription(m);
         if (description) row.description = description;
         if (m.context_window) {
@@ -194,6 +202,7 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
       engine: direct ? "api" : agentId(providerAgent(u.agent || "claude", u.name)),
       models: null,
       unavailable: u.reason,
+      ...(isUnavailableNotLoggedIn(u) ? { notLoggedIn: true } : {}),
       ...(direct ? { direct: true } : {}),
     });
   }
@@ -282,7 +291,8 @@ export function newAgentPill(o: { launchers: Launcher[]; runs: string; list: Mod
  *  its default): following the model settings always can; a launcher picked by hand only where that computer has it and
  *  can start it. */
 export function choiceCarries(choice: ModelChoice, launchers: Launcher[]): boolean {
+  if (usesAgyAccount(choice)) return false;
   if (!choice.launcher) return true;
   const l = launchers.find((x) => x.name === choice.launcher);
-  return Boolean(l) && !launcherBlock(l);
+  return Boolean(l) && !launcherBlock(l) && !isLauncherNotLoggedIn(l);
 }

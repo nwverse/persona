@@ -37,6 +37,7 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 			return Forgotten{}, fmt.Errorf("invalid archive source %q", name)
 		}
 	}
+	defer e.Store.bumpMutationVersion()
 	defer e.Store.SearchIndexPurge() // what is forgotten leaves the search index at its next update
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
@@ -59,7 +60,7 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 	for _, c := range chats {
 		if owned(c.Connector, c.Source, c.ID) {
 			out.Chats = append(out.Chats, c.ID)
-			names[c.Name] = true
+			names[c.Name], names[LogSourcePart(c.Name)] = true, true // as written before and since LogSourcePart
 		}
 	}
 	// Old timeline lines carry a display name rather than a chat ID. A shared
@@ -67,6 +68,7 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 	for _, c := range chats {
 		if !slices.Contains(out.Chats, c.ID) {
 			delete(names, c.Name)
+			delete(names, LogSourcePart(c.Name))
 		}
 	}
 	for _, p := range e.Store.People() {
@@ -182,7 +184,9 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 		if err := e.Store.dropLogLines(p.Slug, names); err != nil {
 			return out, err
 		}
-		p.Dirty = true
+		// Forgetting is the owner's request: the summary that may still hold what was forgotten is rewritten at the
+		// next round, not at the end of the rewrite cooldown (pacing.go).
+		p.askRewrite()
 		if err := e.Store.putEntity(KindProject, p.Slug, p, &p.Tagging, true); err != nil {
 			return out, err
 		}
@@ -206,6 +210,7 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 		}
 	}
 	var forgottenChats, forgottenPeople []string
+	var syncIndex bool
 	defer func() {
 		for _, id := range forgottenChats {
 			e.Store.noteCommunicationStyle(KindChat, id, false)
@@ -213,7 +218,13 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 		for _, id := range forgottenPeople {
 			e.Store.noteCommunicationStyle(KindPerson, id, false)
 		}
+		if syncIndex {
+			e.Store.syncIndexIfExists()
+		}
 	}()
+	if len(out.Posts) > 0 {
+		defer e.Store.invalidatePrompt()
+	}
 	e.Store.metaMu.Lock()
 	defer e.Store.metaMu.Unlock()
 	for _, id := range out.Chats {
@@ -223,7 +234,10 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 		if err := os.RemoveAll(e.Store.path(KindChat, id)); err != nil {
 			return out, err
 		}
+		e.Store.invalidatePrompt()
 		e.Store.meta.drop(e.Store.path(KindChat, id, "meta.json"))
+		e.Store.chatFactsIdx.drop(e.Store.path(KindChat, id, "meta.json"))
+		e.Store.bumpMutationVersion() // under metaMu, like the write path: no reader sees the removal under the old version
 		forgottenChats = append(forgottenChats, id)
 	}
 	for _, id := range out.People {
@@ -234,8 +248,12 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 	}
 	for kind, ids := range out.Items {
 		for _, id := range ids {
-			if err := removeForgottenFile(e.Store.entityPath(kind, id)); err != nil {
+			path := e.Store.entityPath(kind, id)
+			if err := removeForgottenFile(path); err != nil {
 				return out, err
+			}
+			if kind == KindDoc || kind == KindMeeting || kind == KindEvent {
+				e.Store.itemMeta.drop(path)
 			}
 		}
 	}
@@ -274,11 +292,22 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 	if err := e.Store.forgetSelect(source); err != nil {
 		return out, err
 	}
+	_, skipped, relationErr := e.Store.RemoveRelationsBySourceRecover(true, sources...)
+	e.noteRelationRecovery(skipped, relationErr)
+	relationRefs := make([]string, 0, len(out.People)+len(out.Items[KindTopic]))
+	for _, id := range out.People {
+		relationRefs = append(relationRefs, KindPerson+"/"+id)
+	}
+	for _, id := range out.Items[KindTopic] {
+		relationRefs = append(relationRefs, KindTopic+"/"+id)
+	}
+	_, skipped, relationErr = e.Store.RemoveEntityRelationsRecover(relationRefs, true)
+	e.noteRelationRecovery(skipped, relationErr)
 	if len(out.Chats) > 0 {
 		e.Store.sweepAttachmentPoolFromAllChatsLocked()
 	}
-	if len(out.Projects) > 0 || len(out.Items[KindTopic]) > 0 {
-		e.Store.syncIndexIfExists()
+	if len(out.Chats) > 0 || len(out.Projects) > 0 || len(out.Items[KindTopic]) > 0 {
+		syncIndex = true
 	}
 	return out, nil
 }

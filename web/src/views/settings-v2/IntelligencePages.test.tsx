@@ -18,10 +18,15 @@ vi.hoisted(() => {
 });
 
 import { initI18n, t } from "../../i18n";
+import { setToken } from "../../lib/api";
+import { syncBrowserTimezone } from "../../lib/user-timezone";
+import { AssistantSettings } from "../settings/AssistantSettings";
 import { loadPages } from "../../lib/lazy-page";
 import { setRosterDefault } from "../../lib/manager-choice";
+import { DEFAULT_MEMORY_QUALITY_SETTINGS } from "../../lib/memory-quality";
 import { resetSavedPrompts } from "../../lib/saved-prompts";
 import { writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
+import { getState } from "../../lib/store";
 import { SettingsV2Shell } from "./SettingsV2Shell";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -119,8 +124,59 @@ const SAMPLE_KB_SELECTION = {
   },
 };
 
-function installHubFetch() {
-  let assistantState = { ...SAMPLE_ASSISTANT };
+const knowledgeFoldAnchors = ["knowledge-messages", "knowledge-docs"] as const;
+
+function settingsGroup(anchor: string) {
+  const group = host.querySelector<HTMLElement>(`[data-settings-group="${anchor}"]`);
+  expect(group, anchor).not.toBeNull();
+  return group!;
+}
+
+function settingsGroupToggle(anchor: string) {
+  const toggle = settingsGroup(anchor).querySelector<HTMLButtonElement>('[data-group-title] button[aria-expanded]');
+  expect(toggle, anchor).not.toBeNull();
+  return toggle!;
+}
+
+function expectSettingsGroupOpen(anchor: string, open: boolean) {
+  expect(settingsGroupToggle(anchor).getAttribute("aria-expanded"), anchor).toBe(String(open));
+  const body = settingsGroup(anchor).querySelector(".rounded-card");
+  expect(body, anchor).not.toBeNull();
+  expect(body!.closest("[inert]") !== null, anchor).toBe(!open);
+}
+
+async function expandSettingsGroup(anchor: string) {
+  const toggle = settingsGroupToggle(anchor);
+  if (toggle.getAttribute("aria-expanded") !== "true") {
+    await act(async () => toggle.click());
+    await flush();
+  }
+  expectSettingsGroupOpen(anchor, true);
+}
+
+async function settleSettingsFold() {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  });
+  await flush();
+}
+
+async function renderSettings(path = "/settings?tab=knowledge") {
+  history.replaceState(null, "", path);
+  await act(async () => {
+    root.render(
+      <Suspense fallback={null}>
+        <SettingsV2Shell onToggleSidebar={() => {}} />
+      </Suspense>,
+    );
+  });
+  await act(async () => vi.dynamicImportSettled());
+  await flush(12);
+}
+
+function installHubFetch(beforeSave?: () => Promise<Response | undefined>, beforeRead?: () => Promise<void>) {
+  let assistantState = { ...SAMPLE_ASSISTANT, timezone_picked: false };
+  let qualitySettings = { ...DEFAULT_MEMORY_QUALITY_SETTINGS };
   let kbSelection = structuredClone(SAMPLE_KB_SELECTION);
   const requests: { method: string; path: string; body?: unknown }[] = [];
 
@@ -140,9 +196,14 @@ function installHubFetch() {
       });
     }
     if (url.pathname.endsWith("/assistant") && method === "GET") {
-      return json(assistantState);
+      const snapshot = json(assistantState);
+      await beforeRead?.();
+      return snapshot;
     }
     if (url.pathname.endsWith("/assistant") && method === "PUT") {
+      const failure = await beforeSave?.();
+      if (failure) return failure;
+      if (assistantState.timezone_picked && body.timezone && body.timezone_picked === undefined) return json(assistantState);
       assistantState = { ...assistantState, ...(body as Record<string, unknown>) };
       return json(assistantState);
     }
@@ -154,6 +215,11 @@ function installHubFetch() {
         ],
       });
     }
+    if (url.pathname.endsWith("/assistant/memory/settings") && method === "PUT") {
+      qualitySettings = structuredClone(body as typeof qualitySettings);
+      return json(qualitySettings);
+    }
+    if (url.pathname.endsWith("/assistant/memory/settings")) return json(qualitySettings);
     if (url.pathname.endsWith("/assistant/memory")) {
       return json({
         files: [
@@ -210,7 +276,7 @@ function installHubFetch() {
   });
 
   vi.stubGlobal("fetch", fetchMock);
-  return { fetchMock, requests };
+  return { fetchMock, requests, profile: () => assistantState };
 }
 
 beforeAll(async () => {
@@ -243,6 +309,152 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   await initI18n("zh-Hans");
+});
+
+describe("Assistant time zone", () => {
+  const previousAssistant = getState().assistant;
+  afterEach(() => {
+    Object.assign(getState(), { assistant: previousAssistant });
+    setToken("");
+  });
+
+  const trigger = () => host.querySelector<HTMLButtonElement>('[data-settings-row="assistant-timezone"] button')!;
+  async function openSettings() {
+    history.replaceState(null, "", "/settings?tab=assistant");
+    await act(async () => root.render(<SettingsV2Shell onToggleSidebar={() => {}} />));
+    await flush();
+    expect(trigger()).toBeTruthy();
+  }
+
+  async function choose(label: string) {
+    await act(async () => trigger().click());
+    const options = document.querySelectorAll<HTMLElement>('[role="option"]');
+    const option = [...options].find((item) => item.textContent?.includes(label));
+    expect(option).toBeTruthy();
+    await act(async () => option!.click());
+  }
+
+  it("keeps Shanghai on reopening in New York and follows the browser again on request", async () => {
+    const { requests } = installHubFetch();
+    setToken("test-session");
+    Object.assign(getState(), { assistant: { manager: "assistant", conversations: [] } });
+    await openSettings();
+    await choose("Asia/Shanghai");
+    expect(trigger().textContent).toContain("UTC+08:00");
+    expect(getState().assistant?.timezone).toBe("Asia/Shanghai");
+    await act(async () => root.render(null));
+    const original = Intl.DateTimeFormat.prototype.resolvedOptions;
+    vi.spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions").mockImplementation(function (this: Intl.DateTimeFormat) {
+      return { ...original.call(this), timeZone: "America/New_York" };
+    });
+    await syncBrowserTimezone();
+    await openSettings();
+    expect(trigger().textContent).toContain("Asia/Shanghai");
+    expect(trigger().textContent).not.toContain("Follow device");
+    await choose("Follow device");
+    expect(trigger().textContent).toContain("Follow device");
+    expect(host.textContent).toContain("America/New_York");
+    expect(getState().assistant?.timezone).toBe("America/New_York");
+    expect(requests.filter(r => r.method === "PUT" && r.path.endsWith("/assistant")).map(r => r.body)).toEqual([
+      { timezone: "Asia/Shanghai", timezone_picked: true },
+      { timezone: "America/New_York" },
+      { timezone: "America/New_York", timezone_picked: false },
+    ]);
+  });
+
+  it("restores the confirmed choice and shows an error on failure", async () => {
+    let offline = false;
+    installHubFetch(async () => offline ? json({ error: "offline" }, 500) : undefined);
+    await openSettings();
+    await choose("Asia/Shanghai");
+    offline = true;
+    await choose("Follow device");
+    expect(trigger().textContent).toContain("Asia/Shanghai");
+    const alert = () => host.querySelector('[data-settings-group="runs-on"] [role="alert"]');
+    expect(alert()?.textContent).toContain(t("settings-assistantsettings.timezone_failed"));
+    offline = false;
+    await act(async () => alert()!.querySelector("button")!.click());
+    expect(trigger().textContent).toContain("Follow device");
+    expect(alert()).toBeNull();
+  });
+
+  function holdFirstSave(beforeRead?: () => Promise<void>) {
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    let first = true;
+    const hub = installHubFetch(async () => {
+      if (first) {
+        first = false;
+        await blocked;
+      }
+      return undefined;
+    }, beforeRead);
+    return { ...hub, release };
+  }
+
+  it("keeps queued choices in order across a settings remount", async () => {
+    const { profile, release } = holdFirstSave();
+    await openSettings();
+    await choose("Asia/Tokyo");
+    await choose("Europe/Paris");
+    await act(async () => root.render(null));
+    await openSettings();
+    expect.soft(trigger().textContent).toContain("Europe/Paris");
+    await choose("Asia/Shanghai");
+    await act(async () => release());
+    expect.soft(profile().timezone).toBe("Asia/Shanghai");
+    expect(trigger().textContent).toContain("Asia/Shanghai");
+  });
+
+  it("drops queued writes when credentials change", async () => {
+    setToken("session-a");
+    const { requests, release } = holdFirstSave();
+    await openSettings();
+    await choose("Asia/Tokyo");
+    await choose("Europe/Paris");
+    await act(async () => root.render(null));
+    setToken("session-b");
+    await openSettings();
+    expect(trigger().textContent).toContain("Follow device");
+    await choose("Asia/Shanghai");
+    await act(async () => release());
+    expect(requests.filter(r => r.method === "PUT").map(r => r.body)).toEqual([
+      { timezone: "Asia/Tokyo", timezone_picked: true },
+      { timezone: "Asia/Shanghai", timezone_picked: true },
+    ]);
+    expect(trigger().textContent).toContain("Asia/Shanghai");
+  });
+
+  it.each(["current", "legacy"])("preserves a save confirmed during the reopened %s page profile read", async (page) => {
+    let finish!: () => void;
+    let reading = false;
+    const { release } = holdFirstSave(async () => {
+      if (reading) await new Promise<void>(resolve => { finish = resolve; });
+    });
+    await openSettings();
+    await choose("Asia/Tokyo");
+    await act(async () => root.render(null));
+    reading = true;
+    await act(async () => root.render(page === "legacy" ? <AssistantSettings /> : <SettingsV2Shell onToggleSidebar={() => {}} />));
+    await act(async () => release());
+    await act(async () => finish());
+    expect(trigger().textContent).toContain("Asia/Tokyo");
+  });
+
+  it("shows the last selection immediately and serializes rapid changes", async () => {
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const { requests } = installHubFetch(async () => { await blocked; return undefined; });
+    await openSettings();
+    await choose("Asia/Tokyo");
+    await choose("Europe/Paris");
+    expect(trigger().textContent).toContain("Europe/Paris");
+    const writes = () => requests.filter(r => r.method === "PUT" && r.path.endsWith("/assistant"));
+    expect(writes()).toHaveLength(1);
+    await act(async () => release());
+    expect(writes().at(-1)?.body).toEqual({ timezone: "Europe/Paris", timezone_picked: true });
+    expect(trigger().textContent).toContain("Europe/Paris");
+  });
 });
 
 describe("Settings v2 AssistantPage", () => {
@@ -297,9 +509,9 @@ describe("Settings v2 MemoryPage", () => {
     });
     await flush();
 
-    // All 4 Memory domain cards present in order (About me first); Skills & Saved Prompts moved to SkillsPage
+    // All 5 Memory domain cards present in order (About me first); Skills & Saved Prompts moved to SkillsPage
     const groups = [...host.querySelectorAll<HTMLElement>("[data-settings-group]")].map((g) => g.dataset.settingsGroup);
-    expect(groups).toEqual(["knows", "memory-files", "memory-dreaming", "direction-notes"]);
+    expect(groups).toEqual(["knows", "memory-files", "memory-dreaming", "memory-quality", "direction-notes"]);
     expect(host.querySelector('[data-settings-group="saved-prompts"]')).toBeNull();
     expect(host.querySelector('[data-settings-group="skills"]')).toBeNull();
 
@@ -319,19 +531,26 @@ describe("Settings v2 MemoryPage", () => {
     await flush();
     expect(requests.some((r) => r.method === "PUT" && r.path.endsWith("/assistant") && (r.body as { notes?: string })?.notes === "Always include test counts.")).toBe(true);
 
-    // Consolidated Automatic Memory card holds all 3 rows inside one card (no single-switch fragmentation)
+    // Consolidated Automatic Memory card holds all 3 rows inside one folded card (no single-switch fragmentation)
     const curationCard = host.querySelector('[data-settings-group="memory-dreaming"]')!;
     expect(curationCard.querySelector('[data-settings-row="memory-dreaming-switch"]')).not.toBeNull();
     expect(curationCard.querySelector('[data-settings-row="standing-memory"]')).not.toBeNull();
     expect(curationCard.querySelector('[data-settings-row="task-lessons"]')).not.toBeNull();
+    for (const anchor of ["knows", "memory-files", "direction-notes"]) {
+      expect(settingsGroup(anchor).querySelector('[data-group-title] button[aria-expanded]'), anchor).toBeNull();
+      expect(settingsGroup(anchor).querySelector(".rounded-card")!.closest("[inert]"), anchor).toBeNull();
+    }
+    expectSettingsGroupOpen("memory-dreaming", false);
+    expectSettingsGroupOpen("memory-quality", false);
 
-    // SSOT right-rail TOC registers all 4 groups cleanly with About me first
+    // SSOT right-rail TOC registers all 5 groups cleanly with About me first
     const rail = host.querySelector('[data-settings-toc="rail"]');
     expect(rail).not.toBeNull();
     const tocItems = [...rail!.querySelectorAll("button")].map((b) => b.textContent);
-    expect(tocItems).toEqual(["About me", "Memory", "Automatic Memory", "Direction notes"]);
+    expect(tocItems).toEqual(["About me", "Memory", "Automatic Memory", "Long-term memory quality", "Direction notes"]);
 
-    // Toggle dreaming switch sends PUT /assistant
+    // Toggle dreaming switch after one outer click sends PUT /assistant
+    await expandSettingsGroup("memory-dreaming");
     const dreamingSwitch = curationCard.querySelector<HTMLButtonElement>('[data-settings-row="memory-dreaming-switch"] [role="switch"]')!;
     await act(async () => dreamingSwitch.click());
     await flush();
@@ -346,6 +565,68 @@ describe("Settings v2 MemoryPage", () => {
     const safetyApprovals = host.querySelector<HTMLElement>('[data-settings-group="safety-approvals"]');
     expect(safetyApprovals).not.toBeNull();
     expect(safetyApprovals!.querySelector<HTMLElement>(":scope > .rounded-card")?.style.boxShadow).toContain("var(--accent)");
+  });
+  it("reveals Task lessons from a real Settings search result and keeps quality controls one click away", async () => {
+    await initI18n("zh-Hans");
+    const { requests } = installHubFetch();
+    await renderSettings("/settings");
+    const search = host.querySelector<HTMLInputElement>("[data-settings-search-input]")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        search,
+        t("settings-assistantsettings.task_lessons"),
+      );
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    const result = [...host.querySelectorAll<HTMLButtonElement>(".sv2-search-result")]
+      .find((button) => button.textContent?.includes(t("settings-assistantsettings.task_lessons")));
+    expect(result).not.toBeUndefined();
+    await act(async () => result!.click());
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+
+    expect(location.search + location.hash).toBe("?tab=memory#task-lessons");
+    expectSettingsGroupOpen("memory-dreaming", true);
+    expect(settingsGroup("memory-dreaming").querySelector('[data-settings-row="task-lessons"]')!.closest("[inert]")).toBeNull();
+    expectSettingsGroupOpen("memory-quality", false);
+
+    await expandSettingsGroup("memory-quality");
+    const quality = settingsGroup("memory-quality");
+    expect(quality.querySelectorAll("button[aria-expanded]")).toHaveLength(1);
+    const control = quality.querySelector<HTMLButtonElement>(
+      '[data-settings-row="memory-quality-repeat-memory-cooldown"] [role="switch"]',
+    )!;
+    await act(async () => control.click());
+    await flush();
+    expect(control.getAttribute("aria-checked")).toBe("true");
+    expect(requests.some((request) => request.method === "PUT" && request.path.endsWith("/assistant/memory/settings"))).toBe(true);
+  });
+
+  it("reveals both expert Memory groups for Modified only and respects a later manual fold", async () => {
+    installHubFetch();
+    const previousAssistant = getState().assistant;
+    Object.assign(getState(), { assistant: { ...SAMPLE_ASSISTANT, memory_dreaming: true } });
+    await renderSettings("/settings?tab=memory");
+    expectSettingsGroupOpen("memory-dreaming", false);
+    expectSettingsGroupOpen("memory-quality", false);
+
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-settings-modified-filter]")!.click());
+    await flush();
+    expect(host.querySelector("[data-settings-modified-filter]")?.getAttribute("aria-pressed")).toBe("true");
+    expectSettingsGroupOpen("memory-dreaming", true);
+    expectSettingsGroupOpen("memory-quality", true);
+
+    await act(async () => settingsGroupToggle("memory-dreaming").click());
+    await settleSettingsFold();
+    expectSettingsGroupOpen("memory-dreaming", false);
+    const qualityControl = settingsGroup("memory-quality").querySelector<HTMLButtonElement>(
+      '[data-settings-row="memory-quality-repeat-memory-cooldown"] [role="switch"]',
+    )!;
+    await act(async () => qualityControl.click());
+    await flush();
+    expectSettingsGroupOpen("memory-dreaming", false);
+    Object.assign(getState(), { assistant: previousAssistant });
   });
 });
 
@@ -370,6 +651,14 @@ describe("Settings v2 KnowledgePage", () => {
     expect(host.querySelector('[data-settings-group="knowledge-docs"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-group="knowledge-source-overrides"]')).not.toBeNull();
 
+    for (const anchor of ["knowledge-topics", "knowledge-items", "knowledge-source-overrides"]) {
+      const group = settingsGroup(anchor);
+      expect(group.querySelector('[data-group-title] button[aria-expanded]'), anchor).toBeNull();
+      expect(group.querySelector(".rounded-card")!.closest("[inert]"), anchor).toBeNull();
+    }
+    for (const anchor of knowledgeFoldAnchors) expectSettingsGroupOpen(anchor, false);
+    expect(host.querySelector('[data-settings-row="knowledge-map"]')!.closest("[inert]")).toBeNull();
+
     // SSOT Right-Rail TOC matches all 5 groups 1:1
     const rail = host.querySelector('[data-settings-toc="rail"]');
     expect(rail).not.toBeNull();
@@ -388,7 +677,8 @@ describe("Settings v2 KnowledgePage", () => {
     await flush();
     expect(requests.some((r) => r.method === "PUT" && r.path.endsWith("/assistant") && (r.body as { kb_topics?: boolean })?.kb_topics === false)).toBe(true);
 
-    // Editing a rule enables Save selection and submits PUT /kb/selection
+    // Editing a rule after one outer click enables Save selection and submits PUT /kb/selection
+    await expandSettingsGroup("knowledge-messages");
     const dmSwitch = host.querySelector<HTMLButtonElement>('[data-selection-rule="messages/dm"] [role="switch"]')!;
     await act(async () => dmSwitch.click());
     await flush();
@@ -539,5 +829,171 @@ describe("Settings v2 KnowledgePage", () => {
     await act(async () => saveBtn().click());
     await flush();
     expect(puts.at(-1)?.messages.sources ?? null).toBeNull();
+  });
+});
+
+describe("Settings v2 Knowledge expert folds", () => {
+  it("reveals each complete rule matrix with one outer click and supports a manual round trip", async () => {
+    installHubFetch();
+    await renderSettings();
+
+    for (const anchor of knowledgeFoldAnchors) {
+      const group = settingsGroup(anchor);
+      expectSettingsGroupOpen(anchor, false);
+      expect(group.querySelectorAll('[data-group-title] button[aria-expanded]')).toHaveLength(1);
+      expect(group.querySelector("[data-settings-group]")).toBeNull();
+
+      await expandSettingsGroup(anchor);
+      const kind = anchor === "knowledge-messages" ? "messages" : "docs";
+      const name = kind === "messages" ? "dm" : "authored";
+      const rule = group.querySelector<HTMLElement>(`[data-selection-rule="${kind}/${name}"]`)!;
+      expect(rule.closest("[inert]"), anchor).toBeNull();
+      expect(rule.querySelector('[data-group-title] button[aria-expanded]'), anchor).toBeNull();
+
+      if (kind === "messages") {
+        const control = rule.querySelector<HTMLButtonElement>('[role="switch"]')!;
+        expect(control.disabled).toBe(false);
+        expect(control.getAttribute("aria-checked")).toBe("false");
+        await act(async () => control.click());
+        expect(control.getAttribute("aria-checked")).toBe("true");
+      } else {
+        const input = rule.querySelector<HTMLInputElement>('input[type="number"]')!;
+        expect(input.disabled).toBe(false);
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "181");
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        expect(input.value).toBe("181");
+      }
+
+      await act(async () => settingsGroupToggle(anchor).click());
+      await settleSettingsFold();
+      expectSettingsGroupOpen(anchor, false);
+    }
+  });
+
+  it.each(knowledgeFoldAnchors)("reveals the rule fields for a direct #%s link", async (anchor) => {
+    installHubFetch();
+    await renderSettings(`/settings?tab=knowledge#${anchor}`);
+    expectSettingsGroupOpen(anchor, true);
+    const kind = anchor === "knowledge-messages" ? "messages" : "docs";
+    const name = kind === "messages" ? "dm" : "authored";
+    expect(settingsGroup(anchor).querySelector(`[data-selection-rule="${kind}/${name}"]`)!.closest("[inert]")).toBeNull();
+  });
+
+  it("reveals Chat rules from a Settings search result", async () => {
+    await initI18n("zh-Hans");
+    installHubFetch();
+    await renderSettings("/settings");
+    const search = host.querySelector<HTMLInputElement>("[data-settings-search-input]")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, t("settings-knowledge.include_all"));
+      search.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    const results = [...host.querySelectorAll<HTMLButtonElement>(".sv2-search-result")];
+    const result = results
+      .find((button) => button.textContent?.includes(t("settings-knowledge.messages")));
+    expect(result).not.toBeUndefined();
+    await act(async () => result!.click());
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+
+    expect(location.search + location.hash).toBe("?tab=knowledge#knowledge-messages");
+    expectSettingsGroupOpen("knowledge-messages", true);
+    expect(host.querySelector('[data-selection-rule="messages/mentions"]')!.closest("[inert]")).toBeNull();
+  });
+
+  it("reveals both matrices for Modified only without undoing a later manual fold during edit and save", async () => {
+    const { requests } = installHubFetch();
+    await renderSettings();
+    for (const anchor of knowledgeFoldAnchors) expectSettingsGroupOpen(anchor, false);
+
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-settings-modified-filter]")!.click());
+    await flush();
+    expect(host.querySelector("[data-settings-modified-filter]")?.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector('[data-settings-v2-tab="knowledge"]')).not.toBeNull();
+    for (const anchor of knowledgeFoldAnchors) expectSettingsGroupOpen(anchor, true);
+
+    await act(async () => settingsGroupToggle("knowledge-messages").click());
+    await settleSettingsFold();
+    expectSettingsGroupOpen("knowledge-messages", false);
+
+    const itemDays = host.querySelector<HTMLInputElement>("[data-selection-item] input[type=\"number\"]")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(itemDays, "31");
+      itemDays.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    expectSettingsGroupOpen("knowledge-messages", false);
+
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-knowledge-actions] button[type="submit"]')!.click());
+    await flush();
+    expect(requests.some((r) => r.method === "PUT" && r.path.endsWith("/kb/selection"))).toBe(true);
+    expectSettingsGroupOpen("knowledge-messages", false);
+  });
+
+  it("reveals both matrices for a validation alert and respects a later manual fold during unrelated updates", async () => {
+    installHubFetch();
+    await renderSettings();
+    await expandSettingsGroup("knowledge-messages");
+    const rule = settingsGroup("knowledge-messages").querySelector('[data-selection-rule="messages/dm"]')!;
+    const days = rule.querySelector<HTMLInputElement>('input[type="number"]')!;
+    const setDays = async (value: string) => {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(days, value);
+        days.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await flush();
+    };
+
+    await setDays("30");
+    await act(async () => settingsGroupToggle("knowledge-messages").click());
+    await settleSettingsFold();
+    expectSettingsGroupOpen("knowledge-messages", false);
+    expectSettingsGroupOpen("knowledge-docs", false);
+
+    await setDays("0");
+    const alert = [...host.querySelectorAll<HTMLElement>('[role="alert"]')]
+      .find((element) => element.textContent === t("settings-knowledge.invalid_fields"));
+    expect(alert).not.toBeUndefined();
+    expect(alert!.closest("[inert]")).toBeNull();
+    for (const anchor of knowledgeFoldAnchors) expectSettingsGroupOpen(anchor, true);
+
+    for (const anchor of knowledgeFoldAnchors) {
+      await act(async () => settingsGroupToggle(anchor).click());
+      await settleSettingsFold();
+      expectSettingsGroupOpen(anchor, false);
+    }
+
+    const itemDays = host.querySelector<HTMLInputElement>("[data-selection-item] input[type=\"number\"]")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(itemDays, "31");
+      itemDays.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    for (const anchor of knowledgeFoldAnchors) expectSettingsGroupOpen(anchor, false);
+  });
+
+  it("keeps a manually folded deep link closed through selection save and an unrelated topic update", async () => {
+    const { requests } = installHubFetch();
+    await renderSettings("/settings?tab=knowledge#knowledge-messages");
+    expectSettingsGroupOpen("knowledge-messages", true);
+
+    const dmSwitch = host.querySelector<HTMLButtonElement>('[data-selection-rule="messages/dm"] [role="switch"]')!;
+    await act(async () => dmSwitch.click());
+    await flush();
+    await act(async () => settingsGroupToggle("knowledge-messages").click());
+    await settleSettingsFold();
+    expectSettingsGroupOpen("knowledge-messages", false);
+
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-knowledge-actions] button[type="submit"]')!.click());
+    await flush();
+    expect(requests.some((r) => r.method === "PUT" && r.path.endsWith("/kb/selection"))).toBe(true);
+    expectSettingsGroupOpen("knowledge-messages", false);
+
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-settings-row="knowledge-topics-switch"] [role="switch"]')!.click());
+    await flush();
+    expectSettingsGroupOpen("knowledge-messages", false);
   });
 });

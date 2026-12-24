@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -34,7 +35,10 @@ import (
 const ancestorsMost = 64
 
 // errNoPeer: this system does not tell the process at the other end of a socket (peer_other.go).
-var errNoPeer = errors.New("the process at the other end of a socket is not known on this system")
+var errNoPeer = localrpc.ErrNoPeer
+
+func peerPID(c net.Conn) (int, error) { return localrpc.PeerPID(c) }
+func peerSameUser(c net.Conn) bool    { return localrpc.SameUser(c) }
 
 // assistantCaller is the assistant conversation whose process is c's peer or an ancestor of it.
 func (n *Node) assistantCaller(c net.Conn) (string, bool) {
@@ -53,38 +57,39 @@ func (n *Node) assistantOf(pid int, parent func(int) (int, error)) (string, bool
 	return id, ok
 }
 
-// assistantOriginInLine resolves the nearest assistant conversation in process lineage line, reporting whether it
-// belongs to a local assistantProc (local=true) rather than an attested runtime worker. It stops at any tracked
-// runtime worker (closed, revoked, or unbound) so a descendant of a runtime worker can never escalate to an outer
-// local assistant process.
+// assistantOriginInLine distinguishes a local assistant from an attested runtime worker.
 func (n *Node) assistantOriginInLine(line []int, parent func(int) (int, error)) (id string, local bool, ok bool) {
+	id, rt, _ := n.assistantProcessInLine(line, parent)
+	return id, id != "" && rt == nil, id != ""
+}
+
+// Both CLI and MCP callers stop at the nearest tracked worker, even when it was revoked.
+func (n *Node) assistantProcessInLine(line []int, parent func(int) (int, error)) (id string, rt *runtimeConn, blocked bool) {
 	localRoots := n.localAssistantRoots()
-	activeBound := map[int]string{}
-	allTracked := map[int]struct{}{}
-	if n.runtimes != nil {
-		for _, worker := range n.runtimes.assistantWorkers() {
-			if runtimeWorkerLineageValid(worker, parent) && n.runtimeWorkerBoundToSession(worker.host, worker.session) {
-				activeBound[worker.pid] = worker.session
-			}
+	activeBound := map[int]runtimeAssistantWorker{}
+	allTracked := map[int]bool{}
+	for _, w := range n.runtimes.assistantWorkers() {
+		if runtimeWorkerLineageValid(w, parent) && n.runtimeWorkerBoundToSession(w.host, w.session) {
+			activeBound[w.pid] = w
 		}
-		for _, worker := range n.runtimes.allAssistantWorkersWithParent(parent) {
-			if runtimeWorkerLineageValid(worker, parent) && worker.session != "" {
-				allTracked[worker.pid] = struct{}{}
-			}
+	}
+	for _, w := range n.runtimes.allAssistantWorkersWithParent(parent) {
+		if w.session != "" && runtimeWorkerLineageValid(w, parent) {
+			allTracked[w.pid] = true
 		}
 	}
 	for _, p := range line {
 		if id, ok := localRoots[p]; ok {
-			return id, true, true
+			return id, nil, false
 		}
-		if id, ok := activeBound[p]; ok {
-			return id, false, true
+		if bw, ok := activeBound[p]; ok {
+			return bw.session, bw.host, false
 		}
-		if _, tracked := allTracked[p]; tracked {
-			return "", false, false
+		if allTracked[p] {
+			return "", nil, true
 		}
 	}
-	return "", false, false
+	return "", nil, false
 }
 
 // assistantIn is the assistant conversation whose process is one of pids, the first one found.
@@ -171,7 +176,9 @@ func (n *Node) localAssistantRoots() map[int]string {
 		if p == nil || p.cmd == nil || p.cmd.Process == nil || !p.attributable() {
 			return
 		}
-		if id == "" && p.cx != nil {
+		if p.cx != nil && p.cx.visitorID != "" {
+			id = p.cx.visitorID
+		} else if id == "" && p.cx != nil {
 			id = p.cx.key
 		}
 		if id != "" {
@@ -179,16 +186,21 @@ func (n *Node) localAssistantRoots() map[int]string {
 		}
 	}
 	n.mu.Lock()
-	for id, p := range n.procs {
+	for id, p := range n.processes.Active() {
 		add(id, p)
 	}
-	for _, p := range n.akeys {
+	for _, p := range n.processes.Keys() {
 		add(p.id, p)
 	}
 	if n.spare != nil {
 		add(n.spare.id, n.spare)
 	}
 	n.mu.Unlock()
+	n.cursor.roots.CollectLocalRoots(n.cursorACPEnabled(), func(pid int, sid, start string) {
+		if _, exists := found[pid]; !exists {
+			found[pid] = root{sid, start}
+		}
+	})
 	roots := make(map[int]string, len(found))
 	for pid, r := range found {
 		// Read outside n.mu (it reads the system's process table). A pid whose start mark has changed since the
@@ -251,43 +263,16 @@ func (n *Node) mcpAssistantOf(pid int, err error, parent func(int) (int, error),
 		return "", nil, false
 	}
 	line := lineage(pid, parent)
-	localRoots := n.localAssistantRoots()
-	type boundWorker struct {
-		session string
-		host    *runtimeConn
-	}
-	activeBound := map[int]boundWorker{}
-	allTracked := map[int]struct{}{}
-	if n.runtimes != nil {
-		for _, w := range n.runtimes.assistantWorkers() {
-			if runtimeWorkerLineageValid(w, parent) && n.runtimeWorkerBoundToSession(w.host, w.session) {
-				activeBound[w.pid] = boundWorker{session: w.session, host: w.host}
-			}
-		}
-		for _, w := range n.runtimes.allAssistantWorkersWithParent(parent) {
-			if runtimeWorkerLineageValid(w, parent) && w.session != "" {
-				allTracked[w.pid] = struct{}{}
-			}
-		}
-	}
-	for _, p := range line {
-		if id, ok := localRoots[p]; ok {
-			return id, nil, true
-		}
-		if bw, ok := activeBound[p]; ok {
-			return bw.session, bw.host, true
-		}
-		if _, tracked := allTracked[p]; tracked {
-			// Never fall through to an outer assistant process or runtimeMayName for any tracked runtime
-			// worker (active, closed, revoked, ownership-lost, non-guest-capable, or non-assistant) that
-			// did not bind above.
-			return "", nil, false
-		}
+	if id, rt, blocked := n.assistantProcessInLine(line, parent); blocked || id != "" {
+		return id, rt, !blocked
 	}
 	if h := n.runtimes.assistantIn(line); h != nil {
 		if n.runtimeMayName(h, session) {
 			return session, h, true
 		}
+	} else if _, agy := agyConversationID(session); agy && n.runtimeHost != nil && n.runtimeHost.reconnectingAgy(line) &&
+		n.runtimeAssistant(session) && n.runtimeMayName(nil, session) {
+		return session, nil, true
 	}
 	return "", nil, false
 }
@@ -639,10 +624,11 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 					"assistant": false, "guest": isGuest}
 				n.putMCPCallerCwd(c, params, auth.sessionID)
 				n.putSourcePermission(c, params, auth.sessionID, req.Name, req.Args)
+				tvOwner := n.captureToolViewOwner(auth.sessionID)
 				if err := n.peer.Call(ctx, "mcp.call", params, &res); err != nil {
 					return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: "+err.Error(), 0)
 				}
-				n.toolViews.stripResult(auth.sessionID, req.Name, &res)
+				n.stripToolViewsForOwner(tvOwner, req.Name, &res)
 				return res
 			}
 		}
@@ -701,8 +687,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			if isGuest {
 				mcpSID = n.guestMCPSessionID(session)
 			}
-			params := map[string]any{"name": req.Name, "args": req.Args, "session_id": mcpSID,
-				"assistant": assistant, "guest": isGuest}
+			params := assistantwire.LocalToolCallParams(req.Name, req.Args, mcpSID, assistant, isGuest)
 			if assistantwire.IsResourceLaneTool(req.Name) {
 				params["verified_lane_caller"] = true
 			}
@@ -714,10 +699,11 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			if origin := n.assistantOrigin(session); origin != "" {
 				params["origin"] = origin
 			}
+			tvOwner := n.captureToolViewOwner(session)
 			if err := n.peer.Call(ctx, "mcp.call", params, &res); err != nil {
 				return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: "+err.Error(), 0)
 			}
-			n.toolViews.stripResult(session, req.Name, &res)
+			n.stripToolViewsForOwner(tvOwner, req.Name, &res)
 			return res
 		}
 		if req.Name == "task_spawn" {
@@ -739,7 +725,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 	}
 	n.mu.Lock()
 	cwd := ""
-	p := n.procs[session]
+	p := n.processes.Session(session)
 	if p != nil {
 		cwd = p.cwd
 	}
@@ -769,10 +755,11 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 	if origin := n.assistantOrigin(session); origin != "" {
 		params["origin"] = origin
 	}
+	tvOwner := n.captureToolViewOwner(session)
 	if err := n.peer.Call(ctx, "mcp.call", params, &res); err != nil {
 		return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: "+err.Error(), 0)
 	}
-	n.toolViews.stripResult(session, req.Name, &res)
+	n.stripToolViewsForOwner(tvOwner, req.Name, &res)
 	return res
 }
 
@@ -781,7 +768,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 func (n *Node) a2aCaller(ctx context.Context, c net.Conn, req sockRequest, claimed string) (string, bool) {
 	if id, ok := n.assistantCaller(c); ok {
 		n.mu.Lock()
-		p := n.procs[id]
+		p := n.processes.Session(id)
 		round := p != nil && p.toolSet == roundToolSet
 		n.mu.Unlock()
 		if round && req.Name != assistantwire.ExpandEventTool {
@@ -1160,7 +1147,7 @@ func (n *Node) runtimeAgentCaller(line []int, req sockRequest, claimed string) (
 	}
 	owned := false
 	if id != "" {
-		if h.isAgyDesktopRuntime() {
+		if h.isAgyDesktopRuntime() || req.Name == "secret_store" { // a closed or historical session never gets a secret_store caller
 			owned = n.runtimes.ownsLive(h, id)
 		} else {
 			owned = n.runtimes.owns(h, id)

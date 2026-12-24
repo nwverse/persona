@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/larkmeetingwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 	"github.com/nwverse/persona/server/internal/mailwire"
+	"github.com/nwverse/persona/server/internal/meetingwire"
 )
 
 // The manager's secrets sealed with its secret.key (internal/secretkey), where they are in its database: the built-in
@@ -31,8 +32,10 @@ type sealedTable struct {
 
 var sealedTables = []sealedTable{
 	{"mail_accounts", []string{"id"}, []string{"password_enc", "oauth_enc"}}, // internal/extmgr/mailhost
-	{"connector_secrets", []string{"connector"}, []string{"sealed"}},         // internal/extmgr connectors
-	{"plugin_secrets", []string{"plugin", "name"}, []string{"sealed"}},       // internal/extension registry
+	{"mail_accounts_scoped", []string{"installation_scope", "id"}, []string{"password_enc", "oauth_enc"}},
+	{"mail_client_settings_scoped", []string{"installation_scope"}, []string{"enc"}},
+	{"connector_secrets", []string{"connector"}, []string{"sealed"}},   // internal/extmgr connectors
+	{"plugin_secrets", []string{"plugin", "name"}, []string{"sealed"}}, // internal/extension registry
 	{"extension_secrets", []string{"plugin", "key_name", "space_id"}, []string{"sealed"}},
 	{"extension_retained_secrets", []string{"plugin", "key_name", "space_id"}, []string{"sealed"}},
 	{"plugin_markets", []string{"id"}, []string{"token_sealed"}}, // internal/extmgr extension markets
@@ -73,6 +76,8 @@ var sealedSettings = []SealedSetting{
 	{Key: larksyncwire.SettingBindings, List: true, Fields: larksyncwire.SealedBindingsFields},
 	// internal/modules/lark/meetingbot: the joins the owner picked that wait for their meeting, with its password.
 	{Key: larkmeetingwire.SettingMeetingJoins, List: true, Fields: larkmeetingwire.SealedMeetingJoinFields},
+	// internal/meetings: the meetings the owner booked the assistant into ahead, with their passcode.
+	{Key: meetingwire.SettingBookings, List: true, Fields: meetingwire.SealedBookingFields},
 	// internal/assistant: the managed channels (storedChannel), the channel ledger's points (ledgerChannel) and the
 	// launchers a channel replaced, kept for a rollback (ledgerLauncher).
 	{Key: "execution.channels", List: true, Fields: []string{"key_sealed", "headers_sealed", "key_reference_sealed"}},

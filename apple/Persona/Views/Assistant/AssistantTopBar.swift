@@ -111,9 +111,13 @@ struct AssistantTopBar: View {
     private var canShare: Bool { key != nil && !model.isDemo }
 
     #if os(iOS)
+    private var shellPlacements: AppleShellPlacements {
+        (key.map { model.link($0.group) } ?? model.hub)?.headerShellPlacements
+            ?? AppleShellPlacements(scope: HubLink.placementScope)
+    }
+
     private func headerVisibility(_ action: ConversationHeaderPlacement) -> UIPlacementVisibility? {
-        guard let link = key.map({ model.link($0.group) }) ?? model.hub else { return nil }
-        return link.uiPlacementProjection?.visibility(of: action.id)
+        shellPlacements.headerVisibility(action)
     }
     #endif
 
@@ -618,8 +622,17 @@ struct AssistantTopBar: View {
     /// What the launcher menu is built from (see `.id(launcherMenuID)`): the pick, whether the hub keeps a typed ID, and
     /// every launcher's models.
     private var launcherMenuID: [String] {
-        [launcher, pickedModel ?? "", model.hubFeatures.contains(ModelID.feature) ? ModelID.feature : ""]
-            + launchers.flatMap { l in [l.name] + (modelOptions[l.name] ?? []).flatMap { [$0.id] + ($0.aliases ?? []) } }
+        // Built in steps with explicit types: Xcode 26.0's Swift spent about 4 s inferring the one-expression version (#34374).
+        let typedID: String = model.hubFeatures.contains(ModelID.feature) ? ModelID.feature : ""
+        var id: [String] = [launcher, pickedModel ?? "", typedID]
+        for l in launchers {
+            id.append(l.name)
+            for option: AgentModelOption in modelOptions[l.name] ?? [] {
+                id.append(option.id)
+                id.append(contentsOf: option.aliases ?? [])
+            }
+        }
+        return id
     }
 
     /// The next message's model when it is one typed for `launcherName` that its list doesn't have: the field starts with it.
@@ -644,6 +657,8 @@ struct AssistantTopBar: View {
     nonisolated static func canPickDirectly(_ launcher: Launcher, for session: Session?) -> Bool {
         guard let session else { return true }
         if AssistantModelChoice.switchNeeded(session: session, target: launcher) { return false }
+        // This menu is for hubs that keep no pick, and those do not check another local Antigravity command either.
+        if session.sourceInstanceID == "agy", AssistantModelChoice.sessionActualLauncher(session) != launcher.name { return false }
         return !AssistantModelChoice.isOtherEngine(
             sessionAgent: AssistantModelChoice.sessionEngine(session),
             launcherAgent: AssistantModelChoice.launcherEngine(launcher)

@@ -8,10 +8,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -70,16 +70,17 @@ func (n *Node) assistantProfileSelection(ctx context.Context, id, launcher, aske
 		st, _ := n.state.get(id)
 		selected = st.ConfigDir
 		n.mu.Lock()
-		p := n.procs[id]
+		p := n.processes.Session(id)
 		n.mu.Unlock()
 		running := false
 		if p != nil {
+			subagentBusy := p.agent == "claude" && p.alive() && n.hasRunningSubagent(id)
 			p.mu.Lock()
 			if selected == "" {
 				selected = p.model.ConfigDir
 			}
 			running = p.alive() && p.launcher == launcher && sameAssistantProfile(p.model.ConfigDir, selected)
-			held = running || p.alive() && p.workingLocked()
+			held = nodekit.AssistantProfileHeld(running, p.alive(), p.workingLocked(), p.releaseCompaction, subagentBusy)
 			p.mu.Unlock()
 		}
 		// When one id has several copies, the newest is the conversation (transcriptPath).
@@ -157,8 +158,9 @@ func (n *Node) assistantProfileSelection(ctx context.Context, id, launcher, aske
 	if err != nil {
 		return "", err
 	}
-	// Another launcher's private profile this one is signed out of: resume where it is signed in (#11694). Not for a
-	// start that names this very profile (a spawn after the send resolved it), nor for a launcher with a profile of its own.
+	// Another non-managed shell launcher's private or external profile this one is signed out of: resume where it is
+	// signed in (#11694). Not for a start that names this very profile (a spawn after the send resolved it), nor for a
+	// launcher with a profile of its own.
 	if resume && !itself && !held {
 		if pinned, err := normalize(asked); asked == "" || err == nil && !sameAssistantProfile(pinned, selected) {
 			if own, err := ownProfile(); err == nil && own == "" {
@@ -209,8 +211,8 @@ func (n *Node) assistantProfileSelection(ctx context.Context, id, launcher, aske
 //   - a non-managed wrapper launcher that sets its own CLAUDE_CONFIG_DIR runs there (unless an Agent-SDK-started
 //     conversation keeps running `command claude`);
 //   - an existing conversation checks its recorded, live, or transcript profile unless that profile is another
-//     launcher's private profile (<data dir>/profiles/<other>), in which case launcher checks its own new-conversation
-//     profile;
+//     non-managed launcher's private profile (<data dir>/profiles/<other>) or external shell launcher CLAUDE_CONFIG_DIR,
+//     in which case launcher checks its own new-conversation profile;
 //   - otherwise (or when conversation has no recorded or transcript profile), it resolves the new-conversation profile:
 //     asked (e.g. "legacy"), else the launcher's own profile, else Persona's private profile (<data dir>/profiles/<launcher>).
 func (n *Node) assistantAuthProfile(ctx context.Context, launcher, conversation, asked string) (string, bool, error) {
@@ -294,7 +296,7 @@ func (n *Node) assistantAuthProfile(ctx context.Context, launcher, conversation,
 			selected = st.ConfigDir
 		}
 		n.mu.Lock()
-		p := n.procs[conversation]
+		p := n.processes.Session(conversation)
 		n.mu.Unlock()
 		running := false
 		if p != nil {
@@ -340,6 +342,10 @@ func (n *Node) assistantAuthProfile(ctx context.Context, launcher, conversation,
 		profile := n.assistantConfigPath(selected)
 		owner := filepath.Base(profile)
 		if owner != launcher && n.privateProfile(profile) && sameScopePath(profile, filepath.Join(n.assistantProfilesRoot(), owner)) {
+			sel, err := newProfile()
+			return sel, false, err
+		}
+		if _, managed := n.managedLauncher(launcher); !managed && n.isOtherShellLauncherProfile(ctx, conversation, launcher, selected, nil) {
 			sel, err := newProfile()
 			return sel, false, err
 		}
@@ -412,7 +418,7 @@ func (n *Node) assistantLauncherProfile(ctx context.Context, launcher string) (s
 		var err error
 		env, err = n.launcherProfileEnv(ctx, launcher)
 		if err != nil {
-			return "", err
+			return "", nodekit.PreparationFailed(err) // a probe that ran out of time: nothing was spawned or written
 		}
 	}
 	if dir, set := env["CLAUDE_CONFIG_DIR"]; set {
@@ -440,15 +446,18 @@ func (n *Node) legacyAssistantProfile(ctx context.Context, launcher string) (str
 			return proto.ExpandHome(*d, n.home), nil
 		}
 	}
-	// Neither names one: the service's CLAUDE_CONFIG_DIR, or the one a login shell sets.
-	dir := os.Getenv("CLAUDE_CONFIG_DIR")
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	cmd := loginShell(ctx, localEnvironmentRead("CLAUDE_CONFIG_DIR", "__PERSONA_LEGACY_PROFILE__"))
-	if out, err := cmd.Output(); err == nil {
-		if value, ok := markedLine(string(out), "__PERSONA_LEGACY_PROFILE__"); ok {
-			dir = value
-		}
+	// Neither names one: the login shell's, as this start's launcher probe saw it, else the kept shell probe's.
+	var started map[string]string
+	if _, managed := n.managedLauncher(launcher); !managed && !proto.IsExternalLauncher(launcher) {
+		p, _ := n.keptProbe(ctx, launcher) // the probe assistantLauncherProfile just read; on a failure no Shell
+		started = p.Shell
+	}
+	dir, err := nodekit.LegacyShellConfigDir(ctx, started, func(ctx context.Context) (map[string]string, error) {
+		p, err := n.keptProbe(ctx, "")
+		return p.Shell, err
+	}, os.Getenv("CLAUDE_CONFIG_DIR"))
+	if err != nil {
+		return "", err
 	}
 	if dir == "" {
 		return "default", nil
@@ -456,17 +465,7 @@ func (n *Node) legacyAssistantProfile(ctx context.Context, launcher string) (str
 	return proto.ExpandHome(dir, n.home), nil
 }
 
-// markedLine is the value after marker on the last line of out that starts with it. PowerShell's WriteLine ends lines
-// with CRLF, so the CR is not part of the value: kept, an unset variable would read as "\r", a relative path.
-func markedLine(out, marker string) (string, bool) {
-	value, found := "", false
-	for _, line := range strings.Split(out, "\n") {
-		if v, ok := strings.CutPrefix(strings.TrimSuffix(line, "\r"), marker); ok {
-			value, found = v, true
-		}
-	}
-	return value, found
-}
+func markedLine(out, marker string) (string, bool) { return nodekit.MarkedLine(out, marker) }
 
 func (n *Node) assistantConfigDir(launcher, selected string) string {
 	if n.sessionScope != nil {

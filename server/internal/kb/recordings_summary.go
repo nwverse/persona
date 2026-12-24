@@ -166,9 +166,10 @@ func (e *Engine) summarizeRecording(ctx context.Context, r *Recording) (called b
 	segs := TranscriptOfRecord(hubMode(meeting), device, hub.Segments) // in hub mode the hub's sentences too
 	called = true
 	zone := e.Store.Zone()
+	transcript := clipMiddle(e.Store.renderTranscript(r, MeetingLines(segs)), recordingPromptChars)
 	in := prompts.KBRecordingInput{Pinned: r.Pinned, Title: r.Title, Device: r.Device, Language: r.Language,
-		Start: r.StartedAt.In(zone), Minutes: int(r.Duration / 60), Projects: e.knownProjects(), Tags: e.TopTags(40),
-		Transcript: clipMiddle(e.Store.renderTranscript(r, MeetingLines(segs)), recordingPromptChars)}
+		Start: r.StartedAt.In(zone), Minutes: int(r.Duration / 60), Projects: e.knownProjects(r.Title + "\n" + r.Pinned + "\n" + transcript),
+		Tags: e.TopTags(40), Transcript: transcript}
 	var out recordingSummary
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	owner := e.writingOwner(e.outputLang(r))
@@ -211,10 +212,10 @@ func (e *Engine) summarizeRecording(ctx context.Context, r *Recording) (called b
 		cur.Projects = addUnique(cur.Projects, pr.Slug)
 		pr.Items = addUnique(pr.Items, KindRecording+"/"+string(cur.ID))
 		if u := oneLine(p.Update); u != "" {
-			if err := st.AppendLog(pr.Slug, now, "录音 · "+cur.Name, u); err != nil {
+			if err := st.AppendLog(pr.Slug, now, "录音 · "+LogSourcePart(cur.Name), u); err != nil {
 				e.logf("project %s: %v", pr.Slug, err)
 			} else {
-				pr.Dirty = true
+				pr.markDirty()
 			}
 		}
 		_ = st.putEntity(KindProject, pr.Slug, pr, &pr.Tagging, false)

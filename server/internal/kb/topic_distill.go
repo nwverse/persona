@@ -126,8 +126,10 @@ func summaryHash(s string) string {
 	return hex.EncodeToString(h[:])
 }
 
-// dueForDistill are the sources with something new, most relevant first.
+// dueForDistill are the sources with something new, most relevant first. A project distilled to the end of its
+// timeline less than the pacing's distill_cooldown ago waits (pacing.go); its new lines go into the pass after.
 func (e *Engine) dueForDistill(now time.Time) []distillSource {
+	pace := e.pacing()
 	var out []distillSource
 	s := e.Store
 	projects := s.Projects()
@@ -151,7 +153,7 @@ func (e *Engine) dueForDistill(now time.Time) []distillSource {
 		}
 		// Use the scan's original mtime even if counting the lines settled the timeline into a new zone.
 		quiet := now.Sub(info.ModTime()) >= distillQuiet
-		if fresh >= distillBatch || quiet || mark.At.IsZero() {
+		if (fresh >= distillBatch || quiet || mark.At.IsZero()) && pace.distillDue(mark, now) {
 			out = append(out, distillSource{KindProject, p.Slug, p.Relevance})
 		}
 	}
@@ -305,7 +307,7 @@ func (e *Engine) distill(ctx context.Context, src distillSource, now time.Time, 
 			to++
 		}
 		if len(in.Lines) > 0 {
-			bounds = distillBounds{floor: timelineDay(in.Lines[0]), text: strings.Join(in.Lines, "\n")}
+			bounds = distillBounds{floor: earliestTimelineDay(in.Lines), text: strings.Join(in.Lines, "\n")}
 		}
 		in.Project, in.Name, in.Goal = true, p.Name, p.Goal
 		in.From, in.To, in.Total = from+1, to, len(lines)
@@ -338,6 +340,19 @@ func (e *Engine) distill(ctx context.Context, src distillSource, now time.Time, 
 		return sent, err
 	}
 	return sent, e.fileCandidates(src, d.Points, mark, now, bounds)
+}
+
+// earliestTimelineDay is the earliest day of the timeline lines (timelineDay), or "" when none has one. Lines are
+// appended in the order they are written, not by their dates: a compression that caught up on old messages, or a
+// Moments post linked late, adds a line older than the ones above it (#38893).
+func earliestTimelineDay(lines []string) string {
+	floor := ""
+	for _, line := range lines {
+		if day := timelineDay(line); day != "" && (floor == "" || day < floor) {
+			floor = day
+		}
+	}
+	return floor
 }
 
 // timelineDay is the day of a timeline line ("- 2006-01-02 15:04 · …"), or "" when it has none.

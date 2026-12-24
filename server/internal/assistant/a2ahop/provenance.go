@@ -1,4 +1,8 @@
-// Package a2ahop decides whether a cold A2A hop refusal can be cleared by a fresh turn the owner typed directly into
+// Package a2ahop runs the stateful A2A delivery, wake, in-turn and hop-provenance engine. The root constructs it
+// through kernel/assembly on a narrow Deps port and keeps the shared relay lock and queue behind that port; the
+// engine never imports the root assistant package.
+//
+// Hop provenance decides whether a cold A2A hop refusal can be cleared by a fresh turn the owner typed directly into
 // an external Agent terminal. The transcript is evidence, not a model claim: every automated or routed input is
 // refused, an item can clear the hop only once, and a read that cannot prove the human turn leaves the refusal in
 // place. The package keeps the pure ordering and marking rules separate from the manager's RPC and lock handling.
@@ -91,17 +95,51 @@ func Verify(ctx context.Context, session string, readItems ReadItems, readSender
 	return itemID, false, true
 }
 
-// latestTurnStart is the last item that begins a round rather than continuing one: a user text that is not a tool
-// result, or a wake/injected notice the system added. Queued user input is still a user item here; localHumanItem
-// refuses it because it was absorbed into an already-running round.
+// latestTurnStart is the last item that begins a round rather than continuing one: a user input that is not a tool
+// result (or tool-result attachment), or a wake/injected notice the system added. Queued user input is still a user
+// item here; localHumanItem refuses it because it was absorbed into an already-running round. When a local user
+// prompt carries trailing same-record images (e.g. text + screenshot), step back to the accompanying text block.
 func latestTurnStart(items []proto.Item) int {
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
-		if it.Wake || it.Injected != nil || it.Role == "user" && it.Kind != proto.KindToolResult {
+		if it.Wake || it.Injected != nil || it.Role == "user" && it.Kind != proto.KindToolResult && it.ToolUseID == "" {
+			for i > 0 && isTrailingLocalUserImage(items[i]) && sameMultipartUserInput(items[i-1], items[i]) {
+				i--
+			}
 			return i
 		}
 	}
 	return -1
+}
+
+func isTrailingLocalUserImage(it proto.Item) bool {
+	return it.Role == "user" && it.Kind == proto.KindImage && it.ToolUseID == "" &&
+		!it.Queued && !it.Wake && !it.Withdrawn && it.Injected == nil &&
+		it.ClientMsgID == "" && it.From == "" && it.Botmux == nil && it.Task == nil
+}
+
+func sameMultipartUserInput(prev, cur proto.Item) bool {
+	if prev.Role != "user" || prev.ToolUseID != "" || (prev.Kind != proto.KindText && prev.Kind != proto.KindImage) {
+		return false
+	}
+	if prev.Queued != cur.Queued || prev.Wake != cur.Wake || prev.Withdrawn != cur.Withdrawn || prev.ClientMsgID != cur.ClientMsgID {
+		return false
+	}
+	pp, cp := itemIDPrefix(prev.ID), itemIDPrefix(cur.ID)
+	if pp != "" && cp != "" && pp != cp {
+		return false
+	}
+	if cur.Seq > 0 || prev.Seq > 0 {
+		return cur.Seq > 0 && cur.Seq == prev.Seq
+	}
+	return pp != "" && pp == cp && cur.ID != prev.ID
+}
+
+func itemIDPrefix(id string) string {
+	if i := strings.LastIndexByte(id, '#'); i > 0 {
+		return id[:i]
+	}
+	return ""
 }
 
 func localHumanItem(it proto.Item) bool {

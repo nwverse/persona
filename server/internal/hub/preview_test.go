@@ -17,12 +17,20 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/hub/previeworigin"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/preview"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/streams"
 )
+
+// previewTestMux mounts the component-owned preview API for the root's HTTP tests.
+func previewTestMux(h *Hub) *http.ServeMux {
+	api := http.NewServeMux()
+	previeworigin.RegisterRoutes(api, h.previewDeps())
+	return api
+}
 
 // previewNode is a node with previews as the hub sees it: preview.open starts a stream whose far end says ready, sends
 // one picture and echoes each message; preview.servers and preview.start answer with what they were asked. open,
@@ -102,7 +110,7 @@ func TestPreviewRelaysMessages(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	c, _, err := websocket.Dial(ctx, previewURL(srv, port, "&path=/settings&w=800&h=600&dpr=2&mobile=1"),
-		&websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer test-token"}}})
+		&websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer test-token"}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +139,7 @@ func TestPreviewRelaysMessages(t *testing.T) {
 func upgrade(t *testing.T, url string) (int, map[string]any) {
 	t.Helper()
 	req, _ := http.NewRequest("GET", "http"+strings.TrimPrefix(url, "ws"), nil)
-	req.Header.Set("Authorization", "Bearer test-token")
+	req.Header = http.Header{"Authorization": {"Bearer test-token"}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", "websocket")
 	req.Header.Set("Sec-WebSocket-Version", "13")
@@ -165,7 +173,7 @@ func TestPreviewRefusals(t *testing.T) {
 	for code, msg := range map[string]string{"port_gone": "nothing is listening on port", "no_browser": "no Chrome, Chromium, Edge or Brave on this computer"} {
 		why = &rpc.Error{Code: code, Message: msg}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		c, _, err := websocket.Dial(ctx, previewURL(srv, port, ""), &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer test-token"}}})
+		c, _, err := websocket.Dial(ctx, previewURL(srv, port, ""), &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer test-token"}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 		if err != nil {
 			t.Fatalf("%s: %v", code, err)
 		}
@@ -202,12 +210,14 @@ func TestPreviewRefusals(t *testing.T) {
 	m.mu.Unlock()
 
 	// A read-only device (the watch) neither previews nor starts servers.
-	for name, fn := range map[string]func(http.ResponseWriter, *http.Request, *Machine){"connect": h.previewConnect, "start": h.previewStart} {
+	for name, tc := range map[string]struct{ method, path string }{
+		"connect": {http.MethodGet, "/api/v1/machines/m1/preview/connect?port=" + strconv.Itoa(port)},
+		"start":   {http.MethodPost, "/api/v1/machines/m1/preview/start"},
+	} {
 		ro := httptest.NewRecorder()
-		req := httptest.NewRequest("GET", "/api/v1/machines/m1/preview/connect?port="+strconv.Itoa(port), strings.NewReader(`{"cwd":"/p","name":"web","workspace":"w1"}`))
-		req.SetPathValue("mid", "m1")
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{"cwd":"/p","name":"web","workspace":"w1"}`))
 		req = req.WithContext(context.WithValue(req.Context(), principalKey{}, principal{Role: roleAnswer}))
-		h.withMachine(fn)(ro, req)
+		previewTestMux(h).ServeHTTP(ro, req)
 		if ro.Code != http.StatusForbidden {
 			t.Errorf("read-only device, %s: %d", name, ro.Code)
 		}
@@ -220,7 +230,7 @@ func TestPreviewServersAndStart(t *testing.T) {
 	_, calls := previewNode(t, h, nil, nil)
 	do := func(method, path, body string) (int, string) {
 		req, _ := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer test-token")
+		req.Header = http.Header{"Authorization": {"Bearer test-token"}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 		res, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)

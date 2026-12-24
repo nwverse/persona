@@ -105,28 +105,9 @@ func TestPublishedListFoldsChildren(t *testing.T) {
 	waitFolded(proto.SessionChildren{Total: 1})
 }
 
-// A review's reviewer is no row the apps are shown (publishList leaves it out): it is no parent, and it is not counted in
-// a parent's children or the state the parent shows.
+// A review's reviewer is no row the apps are shown (publishList leaves it out): the manager reads its reviewers off the
+// to-dos, for the machine it folds only, and folds them as hidden rows (fleetinventory's TestFoldSessionsLeavesHiddenOut).
 func TestFoldLeavesReviewersOut(t *testing.T) {
-	list := []proto.Session{
-		foldRow("lead", proto.StateIdle, nil),
-		foldRow("kid", proto.StateWorking, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "lead" }),
-		foldRow("reviewer", proto.StateNeedsYou, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "lead" }),
-		foldRow("under-reviewer", proto.StateWorking, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "reviewer" }),
-	}
-	f := fleetinventory.FoldSessions(list, map[string]bool{"reviewer": true})
-	f.Apply(list)
-	if got := rowNamed(list, "lead").Children(); got != (proto.SessionChildren{Total: 1, Working: 1}) {
-		t.Fatalf("rollup %+v", got)
-	}
-	if lead := rowNamed(list, "lead"); lead.FoldedState() != proto.StateWorking {
-		t.Fatalf("the parent shows %s", lead.FoldedState())
-	}
-	if r, u := rowNamed(list, "reviewer"), rowNamed(list, "under-reviewer"); r.Hierarchy != nil || u.FoldedUnder() != "" {
-		t.Fatalf("reviewer %+v, its child under %q", r.Hierarchy, u.FoldedUnder())
-	}
-
-	// The manager reads its reviewers off the to-dos, for the machine it folds only.
 	s := withKnowledge(&Service{})
 	s.todos.todos = map[string]*Todo{"todo_r": {ID: "todo_r", Title: "x",
 		Agents: []TodoAgent{{MachineID: "m1", SessionID: "reviewer", Source: sourceReview}}}}
@@ -227,8 +208,8 @@ func TestPublishedListFoldsCrossMachineSubagent(t *testing.T) {
 
 	// Register durable subagent link in manager index (as a2aStart / a2aLaunched does).
 	ft.s.recordA2ASubagent(&a2aTask{
-		A2ARow:  db.A2ARow{ID: "task-cross-1", SourceMachine: "mac", SourceSession: "lead", TargetMachine: "box", TargetSession: "sub-box"},
-		a2aBody: a2aBody{Launch: &a2aLaunch{CWD: "/code/app", Subagent: true}},
+		A2ARow:   db.A2ARow{ID: "task-cross-1", SourceMachine: "mac", SourceSession: "lead", TargetMachine: "box", TargetSession: "sub-box"},
+		TaskBody: a2aBody{Launch: &a2aLaunch{CWD: "/code/app", Subagent: true}},
 	})
 	child := proto.Session{SessionID: "sub-box", Status: proto.StatusWorking, Cwd: "/code/app", Agent: "codex"}
 	ft.sessions("box", child)
@@ -269,8 +250,8 @@ func TestFoldInventoryPrunesRemovedMachine(t *testing.T) {
 	ft.d.add("box", "Box")
 	ft.sessions("mac", proto.Session{SessionID: "lead", Status: proto.StatusIdle, Cwd: "/w/app", Agent: "claude"})
 	ft.s.recordA2ASubagent(&a2aTask{
-		A2ARow:  db.A2ARow{ID: "task-rm-1", SourceMachine: "mac", SourceSession: "lead", TargetMachine: "box", TargetSession: "sub-box"},
-		a2aBody: a2aBody{Launch: &a2aLaunch{CWD: "/code/app", Subagent: true}},
+		A2ARow:   db.A2ARow{ID: "task-rm-1", SourceMachine: "mac", SourceSession: "lead", TargetMachine: "box", TargetSession: "sub-box"},
+		TaskBody: a2aBody{Launch: &a2aLaunch{CWD: "/code/app", Subagent: true}},
 	})
 	ft.sessions("box", proto.Session{SessionID: "sub-box", Status: proto.StatusWorking, Cwd: "/code/app", Agent: "codex"})
 	waitFor(t, "mac parent rolls up box subagent", func() bool {
@@ -303,8 +284,8 @@ func TestFoldInventoryRefreshesPendingInteractionOnFoldChange(t *testing.T) {
 	ft := newFleetTestNoStore(t)
 	ft.d.add("box", "Box")
 	ft.s.recordA2ASubagent(&a2aTask{
-		A2ARow:  db.A2ARow{ID: "task-ix-1", SourceMachine: "mac", SourceSession: "lead", TargetMachine: "box", TargetSession: "sub-box"},
-		a2aBody: a2aBody{Launch: &a2aLaunch{CWD: "/code/app", Subagent: true}},
+		A2ARow:   db.A2ARow{ID: "task-ix-1", SourceMachine: "mac", SourceSession: "lead", TargetMachine: "box", TargetSession: "sub-box"},
+		TaskBody: a2aBody{Launch: &a2aLaunch{CWD: "/code/app", Subagent: true}},
 	})
 	// Child arrives BEFORE parent is listed, with an active pending interaction.
 	ft.sessions("box", proto.Session{SessionID: "sub-box", Status: proto.StatusBlocked, Cwd: "/code/app", Agent: "codex"})

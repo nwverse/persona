@@ -1,3 +1,5 @@
+//go:build !hub_shard || hub_update
+
 package hub
 
 import (
@@ -6,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,20 +27,19 @@ func compatibilityHub(t *testing.T) (*Hub, string, func() []string) {
 	t.Helper()
 	commit := strings.Repeat("a", 40)
 	publisher := newPublisherWith(t, "v2.0.0", 202611021700, func(manifest *update.Manifest) {
-		manifest.MinClientProtocol, manifest.Commit = 2, commit
+		manifest.MinClientProtocol, manifest.Commit = proto.MinClientProtocol+1, commit // one floor above current: tablet accepted now, newly incompatible
 	})
 	server, _, target, execs := updatingHub(t, publisher, update.Release)
 	server.build.Commit = commit
 	server.apps.byCred = map[string]assistantwire.ClientApp{
-		"tablet": {Platform: "ios", Version: "1.0", Build: "10", ClientProtocol: 1, SeenAt: time.Now().Add(-time.Hour)},
+		"tablet": {Platform: "ios", Version: "1.0", Build: "10", ClientProtocol: proto.MinClientProtocol, MinHubProtocol: proto.Protocol, SeenAt: time.Now().Add(-time.Hour)},
 	}
 	return server, target, execs
 }
 
 func postCompatibility(t *testing.T, updater *updater, body string, want int) updateView {
 	t.Helper()
-	api := http.NewServeMux()
-	updater.routes(api)
+	api := updateTestMux(updater)
 	response := httptest.NewRecorder()
 	api.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/v1/hub/update", strings.NewReader(body)))
 	var view updateView
@@ -52,7 +54,7 @@ func TestClientCompatibilityPausesAutomaticUpdates(t *testing.T) {
 		t.Run(fmt.Sprintf("online=%t", online), func(t *testing.T) {
 			server, _, execs := compatibilityHub(t)
 			if online {
-				addTestClient(server, &client{device: "tablet", role: roleFull, meta: clientMeta{Platform: "ios-app", Version: "1.0+10", ClientProtocol: 1}})
+				addTestClient(server, &client{device: "tablet", role: roleFull, meta: clientMeta{Platform: "ios-app", Version: "1.0+10", ClientProtocol: proto.MinClientProtocol, MinHubProtocol: proto.Protocol}})
 			}
 			updater := server.upd
 			var notices []string
@@ -100,7 +102,7 @@ func TestClientCompatibilityNotifiesOnlyForNewImpact(t *testing.T) {
 	if view := updater.view(); view.ConfirmClientCompat != "" || view.Upgrade.PreviouslyIncompatibleCount != 1 {
 		t.Fatal("an already incompatible app prompted for confirmation")
 	}
-	old.MinHubProtocol = 0
+	old.MinHubProtocol = proto.Protocol // keep the current 2/1 pair; zero min-hub would already be previously incompatible
 	server.apps.byCred["first"] = old
 	check(1)
 	check(1)
@@ -155,7 +157,7 @@ func TestClientCompatibilityConfirmationScope(t *testing.T) {
 	updater.release = &other
 	updater.setPreflightLocked(&other, updater.candidatePreflight(t.Context(), &other, ""))
 	stale()
-	updater.setPreflightLocked(&other, preflightResult{checks: append(updater.upgradeStatus.Checks, topologyFinding("upgrade_database"))})
+	updater.setPreflightLocked(&other, updateprogram.NewPreflightResult(append(updater.upgradeStatus.Checks, updateprogram.TopologyFinding("upgrade_database"))))
 	view := postCompatibility(t, updater, fmt.Sprintf(`{"confirm_client_compat":%q}`, token), http.StatusConflict)
 	if view.CanUpdate || view.Upgrade.Risk != proto.HubUpgradeRiskHardBlock || view.ConfirmClientCompat != "" {
 		t.Fatal("hard block was confirmable")
@@ -298,7 +300,7 @@ func TestConfirmedClientUpgradeWatchdogRollback(t *testing.T) {
 	}
 	restored := newUpdater(server)
 	restored.dir, restored.target, restored.services = updater.dir, updater.target, updater.services
-	restored.notify = func(string, string) {}
+	restored.notify, restored.exec = func(string, string) {}, updater.exec // recorded: a rollback must not really exec
 	server.upd = restored
 	if bootUpdater(t, restored) {
 		t.Fatal("restored program has a pending confirmation")

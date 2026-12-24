@@ -1,3 +1,5 @@
+//go:build !hub_shard || hub_push
+
 package hub
 
 import (
@@ -259,7 +261,7 @@ func TestPushGradingLayerPersistenceAcrossReload(t *testing.T) {
 	}
 	var got pushGradingLayerResponse
 	if err := json.Unmarshal(body, &got); err != nil || got.Layer == nil || got.Layer.Revision != 1 ||
-		got.Layer.Config.Actions.value.P2.value != "push" || got.Layer.Config.DedupWindow.value != 30*time.Minute {
+		got.Layer.Config.Actions.Value.P2.Value != "push" || time.Duration(got.Layer.Config.DedupWindow.Value) != 30*time.Minute {
 		t.Fatalf("reloaded layer = %s (%v)", body, err)
 	}
 
@@ -271,7 +273,7 @@ func TestPushGradingLayerPersistenceAcrossReload(t *testing.T) {
 	}
 	var res2 pushGradingLayerResponse
 	if err := json.Unmarshal(body, &res2); err != nil || res2.Layer == nil || res2.Layer.Revision != 2 ||
-		!res2.Layer.Config.Actions.value.P1.null || !res2.Layer.Config.DedupWindow.null {
+		!res2.Layer.Config.Actions.Value.P1.Null || !res2.Layer.Config.DedupWindow.Null {
 		t.Fatalf("PUT v2 response = %s (%v)", body, err)
 	}
 
@@ -287,7 +289,7 @@ func TestPushGradingLayerPersistenceAcrossReload(t *testing.T) {
 	flaky.failPut = false
 	flaky.mu.Unlock()
 	snap, err := readPushGradingSnapshot(context.Background(), store)
-	if err != nil || snap.Layer == nil || snap.Layer.Revision != 2 || snap.Layer.Config.Actions.value.P2.value != "silence" {
+	if err != nil || snap.Layer == nil || snap.Layer.Revision != 2 || snap.Layer.Config.Actions.Value.P2.Value != "silence" {
 		t.Fatalf("stored layer changed after failed store write: %+v err=%v", snap, err)
 	}
 
@@ -651,10 +653,10 @@ func TestPushGradingPreviewMatchesDeliveryAndWritesZeroState(t *testing.T) {
 		t.Fatalf("preview 3 (dedup hit) = %+v", d3)
 	}
 
-	// 4. Previewing a fresh P0 key returns allow=true AND does NOT record it into gradingLastAlert.
+	// 4. Previewing a fresh unverified P0 key is held at P1 AND does NOT record it into gradingLastAlert.
 	d4 := previewGradingHTTP(t, h, extA, `{"notification":{"kind":"assistant","level":"P0","related_key":"pr:never-sent"}}`)
-	if !d4.Allow || d4.EffectiveLevel != assistantwire.LevelP0 {
-		t.Fatalf("preview 4 (fresh P0) = %+v", d4)
+	if d4.Allow || !d4.Held || d4.EffectiveLevel != assistantwire.LevelP1 || d4.LiveReason != interceptReasonP1 {
+		t.Fatalf("preview 4 (fresh unverified P0) = %+v", d4)
 	}
 
 	// 5. Main conversation level-less unrequested notify_user stays P1 (held), while gate_class="subscribed" promotes to P0.
@@ -805,7 +807,7 @@ func TestPushGradingPreviewLiveSemanticParity(t *testing.T) {
 		}, []parityStep{
 			{name: "assistant P1 pushes", manager: assistantwire.AssistantID, notification: gradingNotification(assistantwire.LevelP1, "a:1", "a p1"), wantAllow: true},
 			{name: "assistant P2 held", manager: assistantwire.AssistantID, notification: gradingNotification(assistantwire.LevelP2, "a:2", "a p2"), wantAllow: false, wantNeutral: pushGradingOutcomeHeld, wantLive: interceptReasonP1},
-			{name: "assistant non-main explicit P0 capped to P1 and pushed", manager: assistantwire.AssistantID, notification: gradingNotifyUserPush("routine-conv", assistantwire.LevelP0), wantAllow: true},
+			{name: "assistant non-main unverified P0 held even when P1 pushes", manager: assistantwire.AssistantID, notification: gradingNotifyUserPush("routine-conv", assistantwire.LevelP0), wantAllow: false, wantNeutral: pushGradingOutcomeHeld, wantLive: interceptReasonP1},
 			{name: "manager-b P2 keeps default silence", manager: "manager-b", notification: gradingNotification(assistantwire.LevelP2, "b:1", "b p2"), wantAllow: false, wantNeutral: pushGradingOutcomeSilenced, wantLive: interceptReasonP2},
 		})
 	})

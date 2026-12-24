@@ -1,7 +1,9 @@
 package uiplacementshttp
 
 import (
+	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -54,6 +56,34 @@ func TestPublicRecommendationProjections(t *testing.T) {
 		}
 	}
 	const path = "testdata/public_projections.golden"
+	for _, projection := range []struct {
+		name           string
+		recommendation assistantwire.UIPlacementRecommendation
+		composerSlots  bool
+	}{
+		{"presentation", presentationRecommendation(rec, false), false},
+		{"composer_slots", presentationRecommendation(rec, true), true},
+	} {
+		for _, scope := range []assistantwire.UIPlacementScope{"web:compact", "web:regular"} {
+			layout := assistantwire.UIPlacementLayout{Baseline: projection.recommendation.Baseline}
+			layout.Owner = assistantwire.UIPlacementOwnerRef{Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: "example-hub", ManagerID: "carrier"}
+			layout.Revision = "accepted"
+			view, err := uiplacementsadapt.Project(uiplacementsadapt.Record{Stored: encode(t, layout), EntryPresentation: true, ComposerSlots: projection.composerSlots}, projection.recommendation, scope)
+			if err != nil {
+				t.Fatalf("%s %s: %v", projection.name, scope, err)
+			}
+			for _, bucket := range view {
+				if bucket.RegionID != actionsRegion && bucket.RegionID != "core/composer.trailing-actions" {
+					continue
+				}
+				for _, entry := range bucket.Entries {
+					if entry.Slot != "" && slices.Contains(entry.Binding.Hosts, "web") {
+						fmt.Fprintf(&snapshot, "%s %s/%s/%s=%s\n", projection.name, scope, bucket.RegionID, entry.ID, entry.Slot)
+					}
+				}
+			}
+		}
+	}
 	if os.Getenv("UPDATE_GOLDEN") == "1" {
 		if err := os.WriteFile(path, []byte(snapshot.String()), 0644); err != nil {
 			t.Fatal(err)
@@ -313,5 +343,63 @@ func TestHarmonyMenuAdoptionDoesNotReorderExistingTools(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestLeaderTimelineRetiredFromRecommendationButLegacyOverrideTolerated(t *testing.T) {
+	const (
+		chromeRegion   assistantwire.UIPlacementRegionID = "core/conversation.chrome"
+		leaderTimeline assistantwire.UIPlacementID       = "core/conversation.leader-timeline"
+	)
+	liveNames := []string{
+		"core/conversation.nav-rail=pinned",
+		"core/conversation.relation-bar=pinned",
+		"core/conversation.topics-bar=pinned",
+		"core/conversation.pinned-anchor-bar=pinned",
+		"core/conversation.goal-bar=pinned",
+		"core/conversation.running-status-bar=pinned",
+		"core/conversation.queue-strip=pinned",
+	}
+
+	// 1. The graduated leader-timeline leaf is no longer in the fresh recommendation on any scope.
+	fresh := composerFixture(t).get(t, presentationPath)
+	for _, scope := range publicScopes {
+		if got := composerEntry(composerBucket(fresh.Effective, scope, chromeRegion), leaderTimeline); got.ID != "" {
+			t.Errorf("fresh %s still recommends retired leader-timeline: %+v", scope, got)
+		}
+	}
+
+	// 2. A historical layout whose frozen baseline JSON still carries the retired leaf is accepted (the
+	// GET below succeeds and the document round-trips). The current-domain projection prunes ids the
+	// catalog no longer knows, so the seven live chrome slots project unchanged for every web scope;
+	// the raw stored document is preserved rather than rewritten on read, so old client data survives.
+	legacyEntries := append([]assistantwire.UIPlacementEntry{
+		web("core/conversation.nav-rail", pinned),
+		web("core/conversation.relation-bar", pinned),
+		web("core/conversation.topics-bar", pinned),
+		web("core/conversation.pinned-anchor-bar", pinned),
+		web("core/conversation.goal-bar", pinned),
+		web("core/conversation.running-status-bar", pinned),
+		web("core/conversation.queue-strip", pinned),
+	}, web(leaderTimeline, pinned))
+	client := composerFixture(t)
+	client.store.SetRaw(settingKey(client.owner), encode(t, assistantwire.UIPlacementLayout{
+		Owner: client.owner, Revision: "first",
+		Baseline:  []assistantwire.UIPlacementBucket{{Scope: "global", RegionID: chromeRegion, Entries: legacyEntries}},
+		Overrides: []assistantwire.UIPlacementBucket{},
+	}))
+	before := client.get(t, presentationPath)
+	for _, scope := range []assistantwire.UIPlacementScope{"web:regular", "web:compact"} {
+		got := placementsOn(before.Effective, scope, chromeRegion, "web")
+		if !slices.Equal(got, liveNames) {
+			t.Fatalf("legacy layout %s: got %v, want live-only %v", scope, got, liveNames)
+		}
+	}
+	var raw json.RawMessage
+	if found, err := client.store.Setting(context.Background(), settingKey(client.owner), &raw); err != nil || !found {
+		t.Fatalf("legacy baseline store read: found=%v err=%v", found, err)
+	}
+	if !strings.Contains(string(raw), string(leaderTimeline)) {
+		t.Fatalf("stored legacy baseline was rewritten/dropped on read: %s", raw)
 	}
 }

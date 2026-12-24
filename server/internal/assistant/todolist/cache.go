@@ -1,0 +1,238 @@
+package todolist
+
+import (
+	"bytes"
+	"context"
+	"net/http"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/telemetry"
+)
+
+// Source checks both the process-local revisions and the committed store snapshot.
+type Source struct {
+	store  SourceStore
+	scoped bool
+	now    func() time.Time
+	local  func() Version
+}
+
+func NewSource(store SourceStore, scoped bool, now func() time.Time, local func() Version) Source {
+	return Source{store, scoped, now, local}
+}
+
+func (s Source) version(ctx context.Context) (Version, error) {
+	v := s.local()
+	var err error
+	v.store, err = s.store.TodoListSourceVersion(ctx)
+	return v, err
+}
+
+const MaxResponseBytes = 32 << 20
+
+type validity struct {
+	version Version
+	inputs  *Inputs
+}
+
+type Reply struct {
+	validity
+	status int
+	header http.Header
+	body   []byte
+}
+
+type captureWriter struct {
+	parent http.ResponseWriter
+	header http.Header
+	status int
+	body   bytes.Buffer
+}
+
+func (capture *captureWriter) Header() http.Header         { return capture.header }
+func (capture *captureWriter) Unwrap() http.ResponseWriter { return capture.parent }
+func (capture *captureWriter) WriteHeader(status int)      { capture.status = status }
+func (capture *captureWriter) Write(body []byte) (int, error) {
+	return capture.body.Write(body)
+}
+
+// Capturing reports whether conditional headers will be handled on replay.
+func Capturing(w http.ResponseWriter) bool { _, ok := w.(*captureWriter); return ok }
+
+func (r *Reply) Size() int { return len(r.body) }
+
+// current returns the first guard that prevents reuse. Its order is the
+// original cache decision order: absence and the cheap in-process versions, the projection
+// deadline and checks, then the source-version read and its final stability checks.
+//
+// The result is a fixed todolist label, never the version, query or error. In particular,
+// cold means no entry at lookup: the cache keeps no evicted query tombstone, so evictions
+// are counted separately instead of being attributed to a later request whose key is gone.
+func (s Source) current(ctx context.Context, cached *validity) string {
+	var cachedVersion Version
+	if cached != nil {
+		cachedVersion = cached.version
+	}
+	latest := s.local()
+	if reason := CheapVersionReason(cached != nil, cachedVersion, latest); reason != "" {
+		return reason
+	}
+	if !cached.inputs.CurrentAt(s.now()) {
+		return LookupDeadline
+	}
+	if reason := cached.inputs.InvalidReason(ctx); reason != "" {
+		return reason
+	}
+	current, err := s.version(ctx)
+	latest = s.local()
+	if reason := CurrentLookupReason(err != nil, cached.version, current, latest, ctx.Err() == nil,
+		cached.inputs.CurrentAt(s.now())); reason != "" {
+		return reason
+	}
+	return LookupHit
+}
+
+// Serve captures a complete page before applying the caller's conditional headers. In a traced request the lookup
+// (the cache, or the wait for another request's build of the same list: single flight) and the build are spans
+// (telemetry.ListLookup, telemetry.ListPhase; #38442).
+func (s Source) Serve(w http.ResponseWriter, r *http.Request, role string, tag bool, stats *CacheStats, logf func(string, ...any),
+	begin func(context.Context) (*Reply, func(*Reply)), build func(http.ResponseWriter, context.Context)) {
+	ctx := withRunDeadline(r.Context(), s.scoped || role == "extension")
+	build = tracedBuild(build)
+	if skip := CacheSkipReason(role, s.scoped, s.store != nil); skip != "" {
+		build(w, ctx)
+		if line := stats.RecordSkip(time.Now(), skip); line != "" {
+			logf("%s", line)
+		}
+		return
+	}
+	ctx = s.withSharedWork(ctx)
+	looked := telemetry.ListLookup(ctx, telemetry.ListTodos)
+	cached, finish := begin(ctx)
+	if finish == nil {
+		looked(telemetry.LookupCancelled)
+		return
+	}
+	var lookupReason, storeReason string
+	var keep, response *Reply
+	defer func() {
+		if finish != nil {
+			finish(keep)
+		}
+		line := stats.Record(time.Now(), lookupReason, storeReason)
+		if line != "" {
+			logf("%s", line)
+		}
+		if response != nil {
+			WriteResponse(w, r, response.header, response.status, response.body)
+		}
+	}()
+	var guard *validity
+	if cached != nil {
+		guard = &cached.validity
+	}
+	lookupReason = s.current(ctx, guard)
+	if lookupReason == LookupHit {
+		looked(telemetry.LookupHit)
+		storeReason = StoreReused
+		keep, response = cached, cached
+		return
+	}
+	looked(telemetry.LookupBuilt)
+	version, err := s.version(ctx)
+	if err != nil {
+		storeReason = StoreError
+		finish(nil)
+		finish = nil
+		build(w, ctx)
+		return
+	}
+	inputs := NewInputs(false)
+	capture := &captureWriter{parent: w, header: make(http.Header)}
+	build(capture, WithInputs(ctx, inputs))
+	reply := &Reply{validity: validity{version: version, inputs: inputs}, status: capture.status, header: capture.header, body: capture.body.Bytes()}
+	storeReason = ReplyStoreReason(reply.status, len(reply.body), MaxResponseBytes, inputs.Incomplete(), ctx.Err() != nil)
+	if storeReason == "" {
+		after, afterErr := s.version(ctx)
+		storeReason = BuildStoreReason(afterErr != nil, afterErr == nil && version == after, inputs.CurrentAt(s.now()))
+	}
+	if storeReason == StoreKept {
+		if tag {
+			reply.header.Set("ETag", ETag(reply.body))
+		}
+		keep = reply
+	}
+	response = reply
+}
+
+// keptLists is how many lists a Projection keeps, the ones read last. The task list is read in turn as the page and the
+// phones ask for it, as the pages without the owner-only rows do, and for one conversation at a time.
+const keptLists = 4
+
+// Projection keeps the lists of one view that were read last, each an immutable result for its query and language and
+// shared by every filter, search and cursor of it. A read waits for the one before it; history never waits behind a
+// live board read.
+type Projection[T any] struct {
+	mu   sync.Mutex
+	kept []keptList[T] // the one read last is at the end
+}
+
+type keptList[T any] struct {
+	query    string
+	language i18n.Lang
+	guard    validity
+	value    T
+}
+
+func (cache *Projection[T]) Read(ctx context.Context, s Source, query string, build func(context.Context) (T, error)) (T, error) {
+	if s.scoped || s.store == nil {
+		return build(ctx)
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		var zero T
+		return zero, err
+	}
+	ctx = s.withSharedWork(ctx)
+	// The counters of this process only go up, so a list from before a write never holds again and makes room at once.
+	now := s.local()
+	cache.kept = slices.DeleteFunc(cache.kept, func(k keptList[T]) bool { return CheapVersionReason(true, k.guard.version, now) != "" })
+	lang := i18n.From(ctx)
+	if i := slices.IndexFunc(cache.kept, func(k keptList[T]) bool { return k.query == query && k.language == lang }); i >= 0 {
+		list := cache.kept[i]
+		cache.kept = slices.Delete(cache.kept, i, i+1)
+		if s.current(ctx, &list.guard) == LookupHit {
+			cache.kept = append(cache.kept, list)
+			return list.value, nil
+		}
+	}
+	version, err := s.version(ctx)
+	if err != nil {
+		return build(ctx)
+	}
+	inputs := NewInputs(false)
+	value, err := build(WithInputs(ctx, inputs))
+	if err == nil && !inputs.Incomplete() && ctx.Err() == nil {
+		after, readErr := s.version(ctx)
+		if readErr == nil && version == after && inputs.CurrentAt(s.now()) {
+			if len(cache.kept) == keptLists {
+				cache.kept = slices.Delete(cache.kept, 0, 1)
+			}
+			cache.kept = append(cache.kept, keptList[T]{query, lang, validity{version: version, inputs: inputs}, value})
+		}
+	}
+	return value, err
+}
+
+// tracedBuild is build as the list's build span (telemetry.ListPhase): the phases it reads its rows in go under it.
+func tracedBuild(build func(http.ResponseWriter, context.Context)) func(http.ResponseWriter, context.Context) {
+	return func(w http.ResponseWriter, ctx context.Context) {
+		ctx, built := telemetry.ListPhase(ctx, telemetry.ListTodos, telemetry.PhaseBuild)
+		build(w, ctx)
+		built(-1)
+	}
+}

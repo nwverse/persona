@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook/meetingbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
@@ -249,7 +250,8 @@ type modelCall struct{ System, User string }
 func newFakeHub() *fakeHub {
 	// "Notify tasks from the main chat only in the main chat" is on by default (tasks from the main conversation are quiet, #1731).
 	return &fakeHub{sessions: map[string][]proto.Session{}, sessionsFail: map[string]int{}, known: map[string]bool{},
-		offline: map[string]bool{}, tokens: map[string][]map[string]map[string]string{}, managed: map[string][]proto.ManagedLauncher{}}
+		offline: map[string]bool{}, hello: Hello{UnverifiedP0Held: true},
+		tokens: map[string][]map[string]map[string]string{}, managed: map[string][]proto.ManagedLauncher{}}
 }
 
 // withMachine adds the assistant's machine "server" (no sessions yet).
@@ -1213,7 +1215,7 @@ var overrideDB, overrideRepos = platformtest.OverrideDB, platformtest.OverrideRe
 
 // memStore adds the root package's outside directions to the shared in-memory settings and channel admissions.
 type memStore struct {
-	platformtest.ChannelStore
+	meetingbooktest.ChannelStore
 	noPlanHistory
 	mu      sync.Mutex
 	outside map[string]db.OutsideDirection
@@ -1270,10 +1272,8 @@ func (m *memStore) ConfirmPendingPlacement(ctx context.Context, taskID, machine,
 	return true, nil
 }
 
-// noPlanHistory is noPlans' answer to the two plan and feed reads platformtest.MemStore lacks. memStore cannot embed
-// noPlans beside platformtest.MemStore, as the methods both have would cancel out; embedding this keeps the two
-// methods one level deep in memStore, as they were with noPlans, so a store embedding both a memStore and another
-// noPlans store still resolves them (ownerActionAttributionStore).
+// noPlanHistory supplies the plan and feed reads platformtest.MemStore lacks. memStore cannot embed noPlans beside
+// MemStore because the duplicate methods cancel; this keeps them one level deep for stores that also embed noPlans.
 type noPlanHistory struct{}
 
 func (noPlanHistory) TaskPlansMadeSince(ctx context.Context, since time.Time) ([]db.TaskPlanRow, error) {
@@ -1472,6 +1472,8 @@ func newServiceOnOpts(t testing.TB, f *fakeHub, st Store, opts Options) *Service
 // withSettings saves f.settings as s's own (none: s keeps what it has), and gives the hub's hello the fake model.
 func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 	t.Helper()
+	bindRelayTimings(t, &s.relays)
+	t.Cleanup(func() { stopRelayCallbacks(&s.relays) })
 	t.Cleanup(func() { s.stopReceiptRechecks(); s.waitInboxTaskTerminal(); todosFlush.Delete(s) })
 	last := new(sync.Map)                                         // under 0, the push still settling: todosPushSoon arms one at a time
 	if s.tpush.SetAfterIfNil(func(d time.Duration, send func()) { // a cleanup's todosTold sends it sooner

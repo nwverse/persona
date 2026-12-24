@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { ApiError, HubTimeoutError, READ_TIMEOUT_MS, api, credentialOwner, isNetworkFailure, subscribeCredentialOwner } from "./api";
+import { ApiError, READ_TIMEOUT_MS, api, credentialOwner, subscribeCredentialOwner } from "./api";
 import { whenFirstMessages } from "./first-screen-gate";
 import { onDefaultManager, onManagerChoice, shownManager } from "./manager-choice";
 import { currentRoster, managerOf, onRoster } from "./managers";
@@ -9,10 +9,18 @@ import { privatePlacementOwner, publicPlacementOwner, publicPlacementSource } fr
 import { webUIPlacementScope, type UIPlacementFormFactor } from "./ui-placements-projection";
 import {
   uIPlacementManagerID, uIPlacementScope, type UIPlacementBucket, type UIPlacementLayout, type UIPlacementOp, type UIPlacementOwnerRef,
-  type UIPlacementPatch, type UIPlacementReceipt, type UIPlacementRecommendation, type UIPlacementRevision, type UIPlacementScope,
+  type UIPlacementPatch, type UIPlacementPresetID, type UIPlacementProtectedUndo, type UIPlacementReceipt, type UIPlacementRecommendation,
+  type UIPlacementRevision, type UIPlacementScope, type UIPlacementTimelineBucket,
 } from "./ui-placements-wire";
 
-export type PublicPlacements = { layout: UIPlacementLayout; recommendation: UIPlacementRecommendation; effective?: UIPlacementBucket[] };
+export type PublicPlacements = {
+  layout: UIPlacementLayout;
+  recommendation: UIPlacementRecommendation;
+  effective?: UIPlacementBucket[];
+  /** Already-resolved timeline scopes, present only after ?timeline=1 and a supporting owner. */
+  effective_timeline?: UIPlacementTimelineBucket[];
+  protected_undo?: UIPlacementProtectedUndo;
+};
 export type PrivatePlacements = PublicPlacements;
 
 export type PublicPlacementReadOnlyReason = "not_ready" | "unsupported" | "owner_unavailable" | "owner_changed";
@@ -36,6 +44,7 @@ type Connection = {
 };
 
 const PUBLIC_PATH = "/navigation/placements";
+const loadEdits = () => import("./ui-placements-edits");
 
 function ownerKey(owner: UIPlacementOwnerRef): string {
   return JSON.stringify([owner.kind, owner.hub_scope, owner.manager_id]);
@@ -52,30 +61,21 @@ function blocked(reason: ReadOnly): PublicPlacementPatchResult {
   return { status: "read_only", reason };
 }
 
-function patchConflict(error: unknown): Conflict | undefined {
-  if (error instanceof ApiError) {
-    switch (error.code) {
-      case "revision_conflict":
-      case "recommendation_conflict":
-      case "anchor_unavailable":
-        return error.code;
-    }
-    if (error.status === 409) return "conflict";
-    if (error.status >= 500) return "outcome_unknown";
-  }
-  if (error instanceof HubTimeoutError || isNetworkFailure(error)) return "outcome_unknown";
+function conflict(reason: Conflict): PublicPlacementPatchResult {
+  return { status: "conflict", reason };
 }
 
 function previewConflict(
-  base: PublicPlacements, current: PublicPlacements, operations: readonly UIPlacementOp[],
+  base: PublicPlacements, current: PublicPlacements, operations: readonly UIPlacementOp[], presetId?: UIPlacementPresetID,
 ): PublicPlacementPatchResult | undefined {
+  const revMismatch = base.layout.revision !== current.layout.revision;
+  const digMismatch = base.recommendation.digest !== current.recommendation.digest;
+  if (presetId && (revMismatch || digMismatch)) return conflict(revMismatch ? "revision_conflict" : "recommendation_conflict");
   for (const op of operations) {
-    if (op.op !== "adopt_recommendation") continue;
-    if (op.revision !== base.layout.revision || op.revision !== current.layout.revision) {
-      return { status: "conflict", reason: "revision_conflict" };
-    }
-    if (op.recommendation_digest !== base.recommendation.digest || op.recommendation_digest !== current.recommendation.digest) {
-      return { status: "conflict", reason: "recommendation_conflict" };
+    if (!("revision" in op)) continue;
+    if (op.revision !== base.layout.revision || revMismatch) return conflict("revision_conflict");
+    if ("recommendation_digest" in op && (op.recommendation_digest !== base.recommendation.digest || digMismatch)) {
+      return conflict("recommendation_conflict");
     }
   }
 }
@@ -143,13 +143,29 @@ function createPlacementStore(config: PlacementStoreConfig) {
         signal, priority: "low", skipManagerSelection: true, isAuthContextCurrent: current,
       });
       if (!current()) return;
+      const entryView = connection.view.startsWith("?view=");
       if (!boundLayout(answer.layout, key) || !Array.isArray(answer.recommendation?.baseline)
-        || (connection.view && !Array.isArray(answer.effective))
+        || (entryView && !Array.isArray(answer.effective))
         || typeof answer.recommendation.digest !== "string" || answer.recommendation.digest === "") {
         throw new Error(`Invalid ${config.label} UI placements response`);
       }
       if (started < connection.observation) return snapshot;
-      const next = { layout: answer.layout, recommendation: answer.recommendation, effective: connection.view ? answer.effective : undefined };
+      const undo = answer.protected_undo;
+      const next: PublicPlacements = {
+        layout: answer.layout,
+        recommendation: answer.recommendation,
+        effective: entryView ? answer.effective : undefined,
+        effective_timeline: answer.effective_timeline,
+        ...(undo?.revision === answer.layout.revision
+          ? {
+              protected_undo: {
+                revision: undo.revision,
+                ...(Array.isArray(undo.scopes) ? { scopes: undo.scopes } : {}),
+                ...(typeof undo.preset_id === "string" && undo.preset_id !== "" ? { preset_id: undo.preset_id } : {}),
+              },
+            }
+          : {}),
+      };
       connection.observation = started;
       const statusChanged = setReadOnly(undefined, true);
       cache.set(key + connection.view, next);
@@ -185,7 +201,7 @@ function createPlacementStore(config: PlacementStoreConfig) {
       });
       if (!isCurrent(connection)) return blocked("owner_changed");
       if (!boundLayout(receipt.layout, ownerKey(connection.owner)) || receipt.layout.revision === patch.revision) {
-        return { status: "conflict", reason: "outcome_unknown" };
+        return conflict("outcome_unknown");
       }
       // Acknowledgements can arrive out of order. Only GET publishes the canonical state used by the editor.
       refresh(connection);
@@ -198,54 +214,53 @@ function createPlacementStore(config: PlacementStoreConfig) {
         setReadOnly(ro);
         return blocked(ro);
       }
+      const { patchConflict } = await loadEdits();
       const reason = patchConflict(error);
-      if (reason) return { status: "conflict", reason };
+      if (reason) return conflict(reason);
       throw error;
     }
   }
 
-  async function patch({ base, formFactor, operations, scope }: {
+  async function patch({ base, formFactor, operations, scope, presetId }: {
     base: PublicPlacements | undefined;
     formFactor: UIPlacementFormFactor;
     operations: readonly UIPlacementEdit[];
     scope?: "global" | UIPlacementFormFactor | UIPlacementScope;
+    presetId?: UIPlacementPresetID;
   }): Promise<PublicPlacementPatchResult> {
+    if (presetId && operations.some((op) => op.op === "undo_grouped_adoption")) {
+      throw new Error("preset_id must not be set on undo_grouped_adoption");
+    }
     const connection = live;
     if (readOnly || !connection || !base || !snapshot) return blocked(readOnly ?? "not_ready");
     const baseOwner = config.parseOwner(base.layout.owner);
     if (!isCurrent(connection) || !baseOwner || ownerKey(baseOwner) !== ownerKey(connection.owner)) return blocked("owner_changed");
-    if (Boolean(base.effective) !== Boolean(connection.view)) return blocked("owner_changed");
+    if (Boolean(base.effective) !== connection.view.startsWith("?view=")) return blocked("owner_changed");
 
     const target = scope === undefined ? webUIPlacementScope(formFactor) : uIPlacementScope(scope);
     const scoped: UIPlacementOp[] = operations.map((edit) =>
-      edit.op === "adopt_recommendation"
-        ? { ...edit, confirmed: edit.confirmed.map((row) => ({ ...row, target: { ...row.target, scope: target } })) }
-        : { ...edit, target: { ...edit.target, scope: target } },
+      "confirmed" in edit
+        ? { ...edit, confirmed: edit.confirmed.map((row) => ({ ...row, target: { ...row.target, scope: row.target.scope ?? target } })) }
+        : "target" in edit
+          ? { ...edit, target: { ...edit.target, scope: edit.target.scope ?? target } }
+          : "revision" in edit
+            ? edit
+            : { ...edit, scope: edit.scope ?? target },
     );
-    const req = { owner: connection.owner, revision: base.layout.revision, operations: scoped };
-    let result = previewConflict(base, snapshot, scoped) ?? await sendPatch(connection, req);
-    for (let replays = 0; result.status === "conflict"; replays++) {
-      let latest: PublicPlacements | undefined;
-      try {
-        latest = await read(connection);
-      } catch (refreshError) {
-        if (!isCurrent(connection)) return blocked("owner_changed");
-        const ro = readOnlyFromError(refreshError);
-        if (ro) return blocked(ro);
-        return { ...result, refreshError };
-      }
-      if (!isCurrent(connection)) return blocked("owner_changed");
-      if (readOnly || !latest) return blocked(readOnly ?? "not_ready");
-      if (replays > 0 || result.reason === "outcome_unknown" || result.reason === "recommendation_conflict") {
-        return { ...result, latest };
-      }
-      const { canReplayPlacementEdits } = await import("./ui-placements-edits");
-      if (!isCurrent(connection)) return blocked("owner_changed");
-      if (readOnly) return blocked(readOnly);
-      if (!canReplayPlacementEdits(base, latest, scoped)) return { ...result, latest };
-      result = await sendPatch(connection, { ...req, revision: latest.layout.revision });
-    }
-    return result;
+    const req: UIPlacementPatch = {
+      owner: connection.owner,
+      revision: base.layout.revision,
+      operations: scoped,
+      ...(presetId ? { preset_id: presetId } : {}),
+    };
+    const result = previewConflict(base, snapshot, scoped, presetId) ?? await sendPatch(connection, req);
+    if (result.status !== "conflict") return result;
+    const { resolveConflict } = await loadEdits();
+    return resolveConflict(
+      result, base, scoped, presetId,
+      () => isCurrent(connection), () => readOnly, () => read(connection), readOnlyFromError,
+      (revision) => sendPatch(connection, { ...req, revision }),
+    );
   }
 
   function activate(owner: UIPlacementOwnerRef | undefined, readable: boolean, reason: ReadOnly, generation: number, view = "") {
@@ -317,14 +332,7 @@ function privateSourceFor(managerId: string): { owner?: UIPlacementOwnerRef; rea
     manager_id: uIPlacementManagerID(managerId),
   };
   const m = managerOf(currentRoster(), managerId);
-  let readable: boolean;
-  if (m) {
-    if (!m.online) readable = false;
-    else if (typeof m.ui_placements_v1 === "boolean") readable = m.ui_placements_v1;
-    else readable = hubReadable;
-  } else {
-    readable = hubReadable;
-  }
+  const readable = m ? (m.online && (typeof m.ui_placements_v1 === "boolean" ? m.ui_placements_v1 : hubReadable)) : hubReadable;
   return { owner, readable, reason: readable ? "not_ready" : "owner_unavailable" };
 }
 
@@ -379,11 +387,15 @@ onManagerChoice(() => syncPrivateConnection(false));
 onDefaultManager(() => syncPrivateConnection(false));
 onRoster(() => syncPrivateConnection(false));
 
+const resetHub = () => {
+  hubConnected = false;
+  hubScope = undefined;
+  hubReadable = false;
+};
+
 onAppSocket((connected) => {
   if (!connected) {
-    hubConnected = false;
-    hubScope = undefined;
-    hubReadable = false;
+    resetHub();
     publicStore.retire();
     privateStore.retire();
   }
@@ -391,9 +403,7 @@ onAppSocket((connected) => {
 
 if (typeof window !== "undefined") subscribeCredentialOwner(() => {
   assistantGeneration++;
-  hubConnected = false;
-  hubScope = undefined;
-  hubReadable = false;
+  resetHub();
   publicStore.clearForCredential();
   privateStore.clearForCredential();
 });
@@ -406,6 +416,10 @@ export function publicPlacementsReadOnly(): PublicPlacementReadOnlyReason | unde
   return publicStore.readOnly;
 }
 
+export function subscribePublicUIPlacements(listener: () => void): () => void {
+  return publicStore.subscribe(listener);
+}
+
 /** Submit the batch against the snapshot the editor used. A write acknowledgement identifies its commit. The
  * shared snapshot follows a canonical GET, independently of when that acknowledgement arrived. */
 export function patchPublicUIPlacements(options: {
@@ -413,6 +427,7 @@ export function patchPublicUIPlacements(options: {
   formFactor: UIPlacementFormFactor;
   operations: readonly UIPlacementEdit[];
   scope?: "global" | UIPlacementFormFactor | UIPlacementScope;
+  presetId?: UIPlacementPresetID;
 }): Promise<PublicPlacementPatchResult> {
   return publicStore.patch(options);
 }

@@ -13,21 +13,37 @@ nonisolated struct TodoAsk: Codable, Hashable, Sendable {
     nonisolated struct Option: Codable, Hashable, Sendable {
         var label: String
         var leadsTo: String?
+        var dropsFindings: [String]?
+        var findingDropNotice: String?
+        var executionPermission: TodoExecutionPermission? = nil
+
+        var effect: String? {
+            guard let leadsTo, let notice = findingDropNotice, !notice.isEmpty,
+                  dropsFindings?.isEmpty == false, leadsTo.hasPrefix(notice + "\n") else { return leadsTo }
+            return String(leadsTo.dropFirst(notice.count + 1))
+        }
 
         enum CodingKeys: String, CodingKey {
             case label
             case leadsTo = "leads_to"
+            case dropsFindings = "drops_findings"
+            case findingDropNotice = "finding_drop_notice"
+            case executionPermission = "execution_permission"
         }
 
-        init(label: String, leadsTo: String? = nil) {
+        init(label: String, leadsTo: String? = nil, executionPermission: TodoExecutionPermission? = nil) {
             self.label = label
             self.leadsTo = leadsTo
+            self.executionPermission = executionPermission
         }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             label = (try? c.decodeIfPresent(String.self, forKey: .label)) ?? ""
             leadsTo = try? c.decodeIfPresent(String.self, forKey: .leadsTo)
+            dropsFindings = try? c.decodeIfPresent([String].self, forKey: .dropsFindings)
+            findingDropNotice = try? c.decodeIfPresent(String.self, forKey: .findingDropNotice)
+            executionPermission = try? c.decodeIfPresent(TodoExecutionPermission.self, forKey: .executionPermission)
         }
     }
 
@@ -45,17 +61,28 @@ nonisolated struct TodoAsk: Codable, Hashable, Sendable {
             var caption: String?
             var imgKey: String?
             var previewURL: String?
+            var imageURL: String?
+            var unavailable: Bool
+            var rejectedReason: String?
 
             enum CodingKeys: String, CodingKey {
-                case label, caption
-                case imgKey = "img_key", previewURL = "preview_url"
+                case label, caption, unavailable
+                case imgKey = "img_key"
+                case previewURL = "preview_url"
+                case imageURL = "image_url"
+                case rejectedReason = "rejected_reason"
             }
 
-            init(label: String? = nil, caption: String? = nil, imgKey: String? = nil, previewURL: String? = nil) {
+            init(label: String? = nil, caption: String? = nil, imgKey: String? = nil,
+                 previewURL: String? = nil, imageURL: String? = nil,
+                 unavailable: Bool = false, rejectedReason: String? = nil) {
                 self.label = label
                 self.caption = caption
                 self.imgKey = imgKey
                 self.previewURL = previewURL
+                self.imageURL = imageURL
+                self.unavailable = unavailable
+                self.rejectedReason = rejectedReason
             }
 
             init(from decoder: Decoder) throws {
@@ -64,20 +91,64 @@ nonisolated struct TodoAsk: Codable, Hashable, Sendable {
                 caption = try? c.decodeIfPresent(String.self, forKey: .caption)
                 imgKey = try? c.decodeIfPresent(String.self, forKey: .imgKey)
                 previewURL = try? c.decodeIfPresent(String.self, forKey: .previewURL)
+                imageURL = try? c.decodeIfPresent(String.self, forKey: .imageURL)
+                unavailable = (try? c.decodeIfPresent(Bool.self, forKey: .unavailable)) ?? false
+                rejectedReason = try? c.decodeIfPresent(String.self, forKey: .rejectedReason)
+            }
+        }
+
+        nonisolated struct Metric: Codable, Hashable, Sendable {
+            var metric: String
+            var before: String
+            var after: String
+            var delta: String?
+            var status: String?
+
+            enum CodingKeys: String, CodingKey {
+                case metric, before, after, delta, status
+            }
+
+            init(metric: String = "", before: String = "", after: String = "",
+                 delta: String? = nil, status: String? = nil) {
+                self.metric = metric
+                self.before = before
+                self.after = after
+                self.delta = delta
+                self.status = status
+            }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                metric = (try? c.decodeIfPresent(String.self, forKey: .metric)) ?? ""
+                before = (try? c.decodeIfPresent(String.self, forKey: .before)) ?? ""
+                after = (try? c.decodeIfPresent(String.self, forKey: .after)) ?? ""
+                delta = try? c.decodeIfPresent(String.self, forKey: .delta)
+                status = try? c.decodeIfPresent(String.self, forKey: .status)
             }
         }
 
         var screenshots: [Screenshot]
+        var metrics: [Metric]
         var links: [TodoCardLink]
 
-        init(screenshots: [Screenshot] = [], links: [TodoCardLink] = []) {
+        enum CodingKeys: String, CodingKey {
+            case screenshots, metrics, links
+        }
+
+        var hasAny: Bool {
+            !screenshots.isEmpty || !metrics.isEmpty || !links.isEmpty
+        }
+
+        init(screenshots: [Screenshot] = [], metrics: [Metric] = [], links: [TodoCardLink] = []) {
             self.screenshots = screenshots
+            self.metrics = metrics
             self.links = links
         }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             screenshots = (try? c.decodeIfPresent([Screenshot].self, forKey: .screenshots)) ?? []
+            metrics = (try? c.decodeIfPresent([Metric].self, forKey: .metrics)) ?? []
             links = (try? c.decodeIfPresent([TodoCardLink].self, forKey: .links)) ?? []
         }
     }
@@ -90,6 +161,8 @@ nonisolated struct TodoAsk: Codable, Hashable, Sendable {
     var verdict: String?
     var recommend: String?
     var askedAt: String
+    /// How risky answering it is: `safe` or `open`; absent from an older hub, read as open.
+    var risk: String?
     /// What is to be decided, in one sentence.
     var question: String?
     /// Short headline and body detail carried by structured decision asks (included in Second Opinion content_hash).
@@ -133,7 +206,7 @@ nonisolated struct TodoAsk: Codable, Hashable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case outcome, verdict, recommend, question, headline, detail, options, background, deadline, responses, response, suggestion, link, links, card
+        case outcome, verdict, recommend, question, headline, detail, options, background, deadline, responses, response, suggestion, link, links, card, risk
         case delivery, chosen
         case askedAt = "asked_at", whyOwner = "why_owner", costOfWaiting = "cost_of_waiting", defaultAction = "default"
         case forBriefing = "for_briefing", visualEvidence = "visual_evidence", resumeTerminal = "resume_terminal"
@@ -150,7 +223,9 @@ nonisolated struct TodoAsk: Codable, Hashable, Sendable {
          background: String? = nil, deadline: String? = nil, defaultAction: String? = nil, responses: [String]? = nil,
          response: String? = nil, forBriefing: Bool? = nil, suggestion: TodoDecisionRuleSuggestion? = nil,
          link: String? = nil, links: [TodoCardLink]? = nil, card: PendingCard? = nil, headline: String? = nil, detail: String? = nil,
-         visualEvidence: VisualEvidence? = nil, delivery: String? = nil, chosen: String? = nil, resumeTerminal: Terminal? = nil) {
+         visualEvidence: VisualEvidence? = nil, delivery: String? = nil, chosen: String? = nil, resumeTerminal: Terminal? = nil,
+         risk: String? = nil) {
+        self.risk = risk
         self.delivery = delivery
         self.chosen = chosen
         self.resumeTerminal = resumeTerminal
@@ -187,6 +262,7 @@ nonisolated struct TodoAsk: Codable, Hashable, Sendable {
         verdict = try c.decodeIfPresent(String.self, forKey: .verdict)
         recommend = try c.decodeIfPresent(String.self, forKey: .recommend)
         askedAt = try c.decode(String.self, forKey: .askedAt)
+        risk = try? c.decodeIfPresent(String.self, forKey: .risk)
         question = try? c.decodeIfPresent(String.self, forKey: .question)
         headline = try? c.decodeIfPresent(String.self, forKey: .headline)
         detail = try? c.decodeIfPresent(String.self, forKey: .detail)
@@ -242,6 +318,10 @@ nonisolated extension TodoAsk {
         return list.count >= 2 ? list : []
     }
 
+    var hasExecutionOffer: Bool {
+        decisionOptions.contains { $0.executionPermission != nil }
+    }
+
     /// The fixed answers this hub takes, in the menu's order; none from a hub that does not know them.
     var fixedResponses: [Response] {
         guard let responses else { return [] }
@@ -250,6 +330,15 @@ nonisolated extension TodoAsk {
 
     /// A step that cannot be undone, or that other people will see: choosing an option takes two taps.
     var needsConfirmation: Bool { whyOwner == "irreversible" || whyOwner == "visible_to_others" }
+
+    /// Keep the raw question for plain text and second opinions.
+    var structuredQuestion: String {
+        decisionOptions.reversed().reduce(questionLine) { text, option in
+            guard let notice = option.findingDropNotice, !notice.isEmpty,
+                  option.dropsFindings?.isEmpty == false, text.hasSuffix("\n\n" + notice) else { return text }
+            return String(text.dropLast(notice.count + 2))
+        }
+    }
 
     /// What is to be decided: the question, else the verdict line of an older hub.
     var questionLine: String { [question, verdict].compactMap { $0 }.first { !$0.isEmpty } ?? "" }

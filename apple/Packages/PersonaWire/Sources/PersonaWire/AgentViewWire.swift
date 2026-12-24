@@ -105,23 +105,308 @@ public nonisolated enum AgentReason: Codable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let t = (try? decoder.container(keyedBy: TagKey.self).decode(String.self, forKey: .tag)) ?? ""
+        let decode: (Decoder, String) -> Self
         switch t {
-        case "cards": self = (try? ReasonCards(from: decoder)).map { .cards($0) } ?? .unknown(kind: t)
-        case "terminal_dialog": self = (try? ReasonTerminalDialog(from: decoder)).map { .terminalDialog($0) } ?? .unknown(kind: t)
-        case "turn": self = (try? ReasonTurn(from: decoder)).map { .turn($0) } ?? .unknown(kind: t)
-        case "background": self = (try? ReasonBackground(from: decoder)).map { .background($0) } ?? .unknown(kind: t)
-        case "unseen": self = (try? ReasonUnseen(from: decoder)).map { .unseen($0) } ?? .unknown(kind: t)
-        case "just_finished": self = (try? ReasonJustFinished(from: decoder)).map { .justFinished($0) } ?? .unknown(kind: t)
-        case "asks": self = (try? ReasonAsks(from: decoder)).map { .asks($0) } ?? .unknown(kind: t)
-        case "usage_limit": self = (try? ReasonUsageLimit(from: decoder)).map { .usageLimit($0) } ?? .unknown(kind: t)
-        case "model": self = (try? ReasonModel(from: decoder)).map { .model($0) } ?? .unknown(kind: t)
-        case "start_refused": self = (try? ReasonStartRefused(from: decoder)).map { .startRefused($0) } ?? .unknown(kind: t)
-        case "restart_interrupted": self = (try? ReasonRestartInterrupted(from: decoder)).map { .restartInterrupted($0) } ?? .unknown(kind: t)
-        case "seen": self = (try? ReasonSeen(from: decoder)).map { .seen($0) } ?? .unknown(kind: t)
-        case "not_running": self = (try? ReasonNotRunning(from: decoder)).map { .notRunning($0) } ?? .unknown(kind: t)
-        case "host_unknown": self = (try? ReasonHostUnknown(from: decoder)).map { .hostUnknown($0) } ?? .unknown(kind: t)
-        default: self = .unknown(kind: t)
+        case "cards": decode = Self.decodeCards
+        case "terminal_dialog": decode = Self.decodeTerminalDialog
+        case "turn": decode = Self.decodeTurn
+        case "background": decode = Self.decodeBackground
+        case "unseen": decode = Self.decodeUnseen
+        case "just_finished": decode = Self.decodeJustFinished
+        case "asks": decode = Self.decodeAsks
+        case "usage_limit": decode = Self.decodeUsageLimit
+        case "model": decode = Self.decodeModel
+        case "start_refused": decode = Self.decodeStartRefused
+        case "restart_interrupted": decode = Self.decodeRestartInterrupted
+        case "seen": decode = Self.decodeSeen
+        case "not_running": decode = Self.decodeNotRunning
+        case "host_unknown": decode = Self.decodeHostUnknown
+        default: self = .unknown(kind: t); return
         }
+        self = decode(decoder, t)
+    }
+
+    @inline(never)
+    private static func decodeCards(_ decoder: Decoder, _ tag: String) -> Self {
+        (try? ReasonCards(from: decoder)).map { .cards($0) } ?? .unknown(kind: tag)
+    }
+
+    @inline(never)
+    private static func decodeTerminalDialog(_ decoder: Decoder, _ tag: String) -> Self {
+        (try? ReasonTerminalDialog(from: decoder)).map { .terminalDialog($0) } ?? .unknown(kind: tag)
+    }
+
+    @inline(never)
+    private static func decodeTurn(_ decoder: Decoder, _ tag: String) -> Self {
+        (try? ReasonTurn(from: decoder)).map { .turn($0) } ?? .unknown(kind: tag)
+    }
+
+    @inline(never)
+    private static func decodeBackground(_ decoder: Decoder, _ tag: String) -> Self {
+        (try? ReasonBackground(from: decoder)).map { .background($0) } ?? .unknown(kind: tag)
+    }
+
+    @inline(never)
+    private static func decodeUnseen(_ decoder: Decoder, _ tag: String) -> Self {
+        (try? ReasonUnseen(from: decoder)).map { .unseen($0) } ?? .unknown(kind: tag)
+    }
+
+    @inline(never)
+    private static func decodeJustFinished(_ decoder: Decoder, _ tag: String) -> Self {
+        (try? ReasonJustFinished(from: decoder)).map { .justFinished($0) } ?? .unknown(kind: tag)
+    }
+
+    @inline(never)
+    private static func decodeAsks(_ decoder: Decoder, _ tag: String) -> Self {
+        (try? ReasonAsks(from: decoder)).map { .asks($0) } ?? .unknown(kind: tag)
+    }
+
+    @inline(never)
+    private static func decodeUsageLimit(_ decoder: Decoder, _ tag: String) -> Self {
+        (try? ReasonUsageLimit(from: decoder)).map { .usageLimit($0) } ?? .unknown(kind: tag)
+    }
+
+    @inline(never)
+    private static func decodeModel(_ decoder: Decoder, _ tag: String) -> Self {
+        (try? ReasonModel(from: decoder)).map { .model($0) } ?? .unknown(kind: tag)
+    }
+
+    @inline(never)
+    private static func decodeStartRefused(_ decoder: Decoder, _ tag: String) -> Self {
+        (try? ReasonStartRefused(from: decoder)).map { .startRefused($0) } ?? .unknown(kind: tag)
+    }
+
+    @inline(never)
+    private static func decodeRestartInterrupted(_ decoder: Decoder, _ tag: String) -> Self {
+        (try? ReasonRestartInterrupted(from: decoder)).map { .restartInterrupted($0) } ?? .unknown(kind: tag)
+    }
+
+    @inline(never)
+    private static func decodeSeen(_ decoder: Decoder, _ tag: String) -> Self {
+        (try? ReasonSeen(from: decoder)).map { .seen($0) } ?? .unknown(kind: tag)
+    }
+
+    @inline(never)
+    private static func decodeNotRunning(_ decoder: Decoder, _ tag: String) -> Self {
+        (try? ReasonNotRunning(from: decoder)).map { .notRunning($0) } ?? .unknown(kind: tag)
+    }
+
+    @inline(never)
+    private static func decodeHostUnknown(_ decoder: Decoder, _ tag: String) -> Self {
+        (try? ReasonHostUnknown(from: decoder)).map { .hostUnknown($0) } ?? .unknown(kind: tag)
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        if case .unknown(let a) = lhs {
+            if case .unknown(let b) = rhs { return a == b }
+            return false
+        }
+        if case .unknown = rhs { return false }
+        let tag = lhs.kind
+        guard tag == rhs.kind else { return false }
+        let equal: (Self, Self) -> Bool
+        switch tag {
+        case "cards": equal = Self.equalCards
+        case "terminal_dialog": equal = Self.equalTerminalDialog
+        case "turn": equal = Self.equalTurn
+        case "background": equal = Self.equalBackground
+        case "unseen": equal = Self.equalUnseen
+        case "just_finished": equal = Self.equalJustFinished
+        case "asks": equal = Self.equalAsks
+        case "usage_limit": equal = Self.equalUsageLimit
+        case "model": equal = Self.equalModel
+        case "start_refused": equal = Self.equalStartRefused
+        case "restart_interrupted": equal = Self.equalRestartInterrupted
+        case "seen": equal = Self.equalSeen
+        case "not_running": equal = Self.equalNotRunning
+        case "host_unknown": equal = Self.equalHostUnknown
+        default: return false
+        }
+        return equal(lhs, rhs)
+    }
+
+    @inline(never)
+    private static func equalCards(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .cards(let a) = lhs, case .cards(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalTerminalDialog(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .terminalDialog(let a) = lhs, case .terminalDialog(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalTurn(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .turn(let a) = lhs, case .turn(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalBackground(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .background(let a) = lhs, case .background(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalUnseen(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .unseen(let a) = lhs, case .unseen(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalJustFinished(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .justFinished(let a) = lhs, case .justFinished(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalAsks(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .asks(let a) = lhs, case .asks(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalUsageLimit(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .usageLimit(let a) = lhs, case .usageLimit(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalModel(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .model(let a) = lhs, case .model(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalStartRefused(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .startRefused(let a) = lhs, case .startRefused(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalRestartInterrupted(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .restartInterrupted(let a) = lhs, case .restartInterrupted(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalSeen(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .seen(let a) = lhs, case .seen(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalNotRunning(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .notRunning(let a) = lhs, case .notRunning(let b) = rhs else { return false }
+        return a == b
+    }
+
+    @inline(never)
+    private static func equalHostUnknown(_ lhs: Self, _ rhs: Self) -> Bool {
+        guard case .hostUnknown(let a) = lhs, case .hostUnknown(let b) = rhs else { return false }
+        return a == b
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        if case .unknown(let raw) = self {
+            hasher.combine(0)
+            hasher.combine(raw)
+            return
+        }
+        let tag = self.kind
+        hasher.combine(1)
+        hasher.combine(tag)
+        let hashPayload: (Self, inout Hasher) -> Void
+        switch tag {
+        case "cards": hashPayload = Self.hashCards
+        case "terminal_dialog": hashPayload = Self.hashTerminalDialog
+        case "turn": hashPayload = Self.hashTurn
+        case "background": hashPayload = Self.hashBackground
+        case "unseen": hashPayload = Self.hashUnseen
+        case "just_finished": hashPayload = Self.hashJustFinished
+        case "asks": hashPayload = Self.hashAsks
+        case "usage_limit": hashPayload = Self.hashUsageLimit
+        case "model": hashPayload = Self.hashModel
+        case "start_refused": hashPayload = Self.hashStartRefused
+        case "restart_interrupted": hashPayload = Self.hashRestartInterrupted
+        case "seen": hashPayload = Self.hashSeen
+        case "not_running": hashPayload = Self.hashNotRunning
+        case "host_unknown": hashPayload = Self.hashHostUnknown
+        default: return
+        }
+        hashPayload(self, &hasher)
+    }
+
+    @inline(never)
+    private static func hashCards(_ value: Self, into hasher: inout Hasher) {
+        if case .cards(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashTerminalDialog(_ value: Self, into hasher: inout Hasher) {
+        if case .terminalDialog(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashTurn(_ value: Self, into hasher: inout Hasher) {
+        if case .turn(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashBackground(_ value: Self, into hasher: inout Hasher) {
+        if case .background(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashUnseen(_ value: Self, into hasher: inout Hasher) {
+        if case .unseen(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashJustFinished(_ value: Self, into hasher: inout Hasher) {
+        if case .justFinished(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashAsks(_ value: Self, into hasher: inout Hasher) {
+        if case .asks(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashUsageLimit(_ value: Self, into hasher: inout Hasher) {
+        if case .usageLimit(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashModel(_ value: Self, into hasher: inout Hasher) {
+        if case .model(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashStartRefused(_ value: Self, into hasher: inout Hasher) {
+        if case .startRefused(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashRestartInterrupted(_ value: Self, into hasher: inout Hasher) {
+        if case .restartInterrupted(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashSeen(_ value: Self, into hasher: inout Hasher) {
+        if case .seen(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashNotRunning(_ value: Self, into hasher: inout Hasher) {
+        if case .notRunning(let v) = value { hasher.combine(v) }
+    }
+
+    @inline(never)
+    private static func hashHostUnknown(_ value: Self, into hasher: inout Hasher) {
+        if case .hostUnknown(let v) = value { hasher.combine(v) }
     }
 
     public func encode(to encoder: Encoder) throws {

@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"iter"
 	"net/http"
 	"time"
@@ -10,9 +11,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/turnresume"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,6 +29,7 @@ var (
 	_ platform.Routes        = (*Service)(nil)
 	_ platform.SessionLookup = (*Service)(nil)
 	_ platform.Request       = (*Service)(nil)
+	_ platform.ModelSource   = (*Service)(nil)
 )
 
 func (s *Service) Store() Store                                  { return s.store() }
@@ -65,6 +69,9 @@ func (s *Service) DecoratedSession(machine, sid string) (proto.Session, bool) {
 	return s.decoratedSession(machine, sid)
 }
 func (s *Service) RequestLang(r *http.Request) i18n.Lang { return s.requestLang(r) }
+func (s *Service) ConversationModelSource(ctx context.Context, machine, sid string) modelhttp.Source {
+	return s.conversationModelSource(ctx, machine, sid)
+}
 
 // settingsHost connects settings operations to their existing profile and model owners, the Service in a field.
 type settingsHost struct {
@@ -219,4 +226,31 @@ func (h settingsHost) ComputerTierLaunchers(ctx context.Context, refresh bool) [
 
 func (h settingsHost) TierPermissionModes(ctx context.Context, launcher string) []string {
 	return h.s.models().PermissionModesForLauncher(ctx, "", launcher, nil)
+}
+
+func (s *Service) turnResumeHost() turnresume.Host {
+	return turnresume.NewHost(s,
+		turnresume.WithReadOnlyPhysical(func(ctx context.Context, m, method string, p any) (json.RawMessage, error) {
+			return s.logicalPhysical(readOnlyPhysical(ctx), m, method, p)
+		}),
+		turnresume.WithSameMachine(s.physicalSameMachine),
+		turnresume.WithPhysicalLogicalConversation(s.physicalLogicalConversation),
+		turnresume.WithHistorySession(s.historySession),
+		turnresume.WithIsAssistantRow(s.isAssistantRow),
+		turnresume.WithAdoptOrdinary(s.adoptLogicalSwitchSource),
+		turnresume.WithLogicalChanged(s.logicalHistory().LogicalChanged),
+		turnresume.WithMainRoute(s.mainRouteForResume),
+		turnresume.WithDefaultLauncher(s.assistantDefaultLauncher),
+		turnresume.WithLauncherAgent(func(ctx context.Context, m, l string) string { return s.models().LauncherAgent(ctx, m, l) }),
+		turnresume.WithConversationDisabled(s.healthWriteDisabled),
+	)
+}
+
+func (s *Service) mainRouteForResume(ctx context.Context) (string, string) {
+	c := s.settings(ctx)
+	return c.Main, c.mainRouteMachine()
+}
+
+func (s *Service) turnResumeComponent() *turnresume.Component {
+	return turnresume.New(s.turnResumeHost())
 }

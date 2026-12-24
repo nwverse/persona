@@ -37,7 +37,7 @@ var componentHooks = []struct {
 	{"internal/assistant/urgentcall/hooks.go", 3},     // the root's urgent-call and review-call tests: the loop's due steps, the default settings and the day's count (#7891)
 	{"internal/assistant/agentnaming/hooks.go", 10},   // the root's naming tests that seed and read the ledger and wait on the passes (#7891)
 	{"internal/assistant/ownerstyle/hooks.go", 11},    // the root's tone and style sample tests: the tone model they fake, the lookup's timeout, two lookups, the samples' six bounds and the tone's purpose (#7891)
-	{"internal/assistant/topics/hooks.go", 15},        // the root's topic integration tests: the worker book, the model, the organization's steps, backoffs and limits (#7891)
+	{"internal/assistant/topics/hooks.go", 9},         // the root's topic integration tests: the worker book, the model, the organization's steps and the material budget (#7891)
 	{"internal/assistant/logicalhistory/hooks.go", 4}, // the root's branch tests: the rewind switch, a branch's snapshot and commit, a send's edit group (#7891)
 	{"internal/assistant/rulebooks/hooks.go", 9},      // the root's view tests: a push, a change, the pending views, the push, the debounce and the reasons; the factbooks settings test's read (#7891)
 	{"internal/assistant/convswitch/hooks.go", 6},     // the root's switch tests that run a batch or an item and seed or read the saved state (#7891)
@@ -49,7 +49,6 @@ var componentHooks = []struct {
 	{"internal/assistant/fleetlive/hooks.go", 12},     // the root's fleet tests: the snapshot, the inputs a round reads, the telling, the Live Activity's and the summary's builds, and a round of their own and its type (#7891)
 	{"internal/assistant/memorydream/hooks.go", 7},    // the root's memory dreaming tests: the two passes, a tick, the recovery, a change's preparation, the style's checkpoint key and its entity cap (#7891)
 	{"internal/assistant/convattention/hooks.go", 2},  // the root's attention tests that run the scan through the session lists: a revision's cached verdict and its type (#7891)
-	{"internal/assistant/autofresh/hooks.go", 1},      // the root's idle rotation test: the cooldown a restarted manager reads from the saved batches (#7891)
 	{"internal/assistant/sessionreview/hooks.go", 16}, // the root's session review tests: the book's key and stored form, a review's id prefix, the send answer, the delivery mark, two answered states, a lost write's error, a restart's forgetting, the runs a turn end holds, a review written, failed, finished or answered, and two lookups (#7891)
 	{"internal/assistant/healthtell/hooks.go", 6},     // the root's Tell Health tests: a round and a delivery on their own store, the store's interface, the training chat's setting and pointer, and the retry interval (#7891)
 	{"internal/assistant/task/recovery/hooks.go", 1},  // the root's restart recovery test: the delivery's session check (#7891)
@@ -68,8 +67,8 @@ var componentHooks = []struct {
 	// the root's review call test: how long a review call is listed at the longest, when the next call is over, and
 	// the sweep's stop (#7891)
 	{"internal/assistant/livecalls/hooks.go", 3},
-	// the root's place tests: the bound on the places the limit test fills up to, and the book a use takes (#7891)
-	{"internal/assistant/savedplaces/hooks.go", 2},
+	// the root's place limit test: the bound on the places it fills up to (#7891)
+	{"internal/assistant/savedplaces/hooks.go", 1},
 	// the root's busy Lark /agent conversation test: the one switch it queues (#7891)
 	{"internal/assistant/larkagentmodel/hooks.go", 1},
 	// the root's scheduled work queue test: the settings of the shared resources' definitions and of a resource's
@@ -77,8 +76,6 @@ var componentHooks = []struct {
 	{"internal/assistant/sharedresources/hooks.go", 2},
 	// the root's BotMux owner suggestions test: the suggestion it decodes and the fan-out's bound (#7891)
 	{"internal/assistant/botmuxowner/hooks.go", 2},
-	// the root's question read marks test: the bounds of one POST it goes one past (#7891)
-	{"internal/assistant/questionreads/hooks.go", 2},
 	// the root's missing reply test after a restart: the recheck of one conversation, run at once (#7891)
 	{"internal/assistant/missingreply/hooks.go", 1},
 	// the root's dictation stop test: the stop's wait it shortens (#7891)
@@ -97,9 +94,10 @@ var componentHooks = []struct {
 	{"internal/assistant/nodeadapters/hooks.go", 1},
 	// the root's skill import tool tests: the tool's arguments they send and its answer they read (#7891)
 	{"internal/assistant/skillimport/hooks.go", 2},
-	// the root's quick capture tests: a sorting round on a store, a round's batch and the tries a capture gets; the
-	// root's storage checks test: the kinds and statuses a capture may have (#7891)
-	{"internal/assistant/captures/hooks.go", 5},
+	// the root's storage checks test: the kinds and statuses a capture may have (#7891). The sort-round/batch hooks
+	// moved with the write engine to internal/modules/captures behind internal/captureshost in PR-C3 (#35361); the
+	// last root integration tests migrate onto the module in PR-C5.
+	{"internal/assistant/captures/hooks.go", 2},
 	// the root's attention mode tests: the mode's clock, a stored write, the stored mode and one turn of the loop
 	// (#7891)
 	{"internal/assistant/attentionmode/hooks.go", 4},
@@ -121,6 +119,10 @@ var componentHooks = []struct {
 	// the root's Agents display, list view, naming, highlights and Lark card tests: the six settings keys they seed
 	// and read; its Agent-introduced Unread tests: the quiet mode's cache they read and set (#7891)
 	{"internal/assistant/agentprefs/hooks.go", 8},
+	// the root's card decision tests: a card's scope, tags and expiry, and how long a decision is kept (#7891)
+	{"internal/assistant/entrysources/hooks.go", 2},
+	// the root's finished-push tests: a followed turn's generation and start (#33595)
+	{"internal/assistant/donealert/hooks.go", 2},
 }
 
 const componentHooksHint = "move the test that needs it into the component's own package and delete the hook " +

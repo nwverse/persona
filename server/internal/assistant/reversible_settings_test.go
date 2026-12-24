@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -40,6 +41,7 @@ func newReversibleSettingService(t *testing.T, on bool) (*Service, *fleetMem) {
 	t.Helper()
 	f := newFakeHub().withMachine()
 	f.hello.Assistant.AutoApproveReversibleSettings = on
+	f.hello.UIPlacementsOwner = assistantwire.UIPlacementOwnerRef{Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: "example", ManagerID: assistantwire.AssistantID} // serves the shared Interface Layout (#34531)
 	st := newFleetMem()
 	return newServiceOn(t, f, st), st
 }
@@ -306,6 +308,7 @@ func TestBriefingWaitsExplicitDefaultNullNoopWhenSwitchOff(t *testing.T) {
 func newTrustedReversibleService(t *testing.T) (*Service, *fleetMem) {
 	t.Helper()
 	f, st := newFakeHub().withMachine(), newFleetMem()
+	f.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: "Update setting"})
 	f.hello.Assistant.AutoApproveReversibleSettings = true
 	if err := st.PutSetting(t.Context(), originsKey, map[string]convOrigin{"conv1": {MachineID: "server", Origin: OriginUser, By: originByStart, At: time.Now().UTC()}}); err != nil {
 		t.Fatal(err)
@@ -592,13 +595,15 @@ func TestAutomaticReversibleSettingLeavesOutcomeUnknownWhenMarkingFails(t *testi
 func TestAutomaticReversibleSettingRequiresPrivateApprovalForJustMe(t *testing.T) {
 	needsRecordingModule(t) // a path of the recording module's
 	s, st := newTrustedReversibleService(t)
-	s.justMeSent("server", "conv1")
-	s.justMeStarted("server", "conv1", true, false)
-	if !s.justMeNow("server", "conv1") {
+	s.meetingHooks().JustMeSent("server", "conv1")
+	s.meetingHooks().JustMeStarted("server", "conv1", true, false)
+	if !s.meetingHooks().JustMeNow("server", "conv1") {
 		t.Fatal("test turn is not marked Just me")
 	}
 	ix := requireReversibleApproval(t, s, "assistant.recent_task_chats", `true`, false)
-	if !ix.Private || len(reversibleRecords(st)) != 0 {
+	if !ix.Private || slices.ContainsFunc(reversibleRecords(st), func(r db.InteractionRecord) bool {
+		return r.Resolution != nil && r.Resolution.AnsweredBy == proto.AnsweredByAssistant
+	}) {
 		t.Fatalf("expected private owner approval without automatic history: %+v", ix)
 	}
 	recs := []db.InteractionRecord{{Interaction: ix}}
@@ -611,9 +616,7 @@ func TestAutomaticReversibleSettingRequiresPrivateApprovalForJustMe(t *testing.T
 
 func TestReversibleSettingAllowlistIsExact(t *testing.T) {
 	s, _ := newReversibleSettingService(t, true)
-	allowed := strings.Fields(`assistant.main_background_folded assistant.recent_task_chats assistant.briefing_waits labs.todo_detail_layout labs.verify_drawer
-		labs.review_report labs.sidebar_keep_place labs.code_projects labs.focused_directions labs.task_detail_tabs labs.rpg_role_icons
-		labs.main_context_menu labs.timeline_highlights labs.agents_highlights labs.visual_answers_density labs.intelligent_ui_v1`)
+	allowed := strings.Fields(`appearance.ui_placements assistant.main_background_folded assistant.recent_task_chats assistant.briefing_waits labs.todo_detail_layout labs.verify_drawer labs.kb_topic_tree labs.side_workspace labs.session_insights labs.selection_menu labs.review_report labs.sidebar_keep_place labs.code_projects labs.focused_directions labs.task_detail_tabs labs.rpg_role_icons labs.main_context_menu labs.hide_leader_view_bar labs.sidebar_derived_click_popover labs.timeline_highlights labs.agents_highlights labs.visual_answers_density labs.intelligent_ui_v1 labs.readable_work_rows labs.covered_by_task labs.health_strength_atlas`)
 	for _, o := range s.ownSettings(t.Context()) {
 		if got, want := reversibleSettingAutoApproved(o.Key), slices.Contains(allowed, o.Key); got != want {
 			t.Errorf("reversibleSettingAutoApproved(%q) = %v, want %v", o.Key, got, want)

@@ -4,7 +4,7 @@
 import { act, useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { connectModuleHub, MODULES_FEATURE, registerModule, resetModulesForTest, type ModuleModelsPageProps } from "../../core/module-host";
+import { connectModuleHub, loadedModule, MODULES_FEATURE, registerModule, resetModulesForTest, type ModuleModelsPageProps } from "../../core/module-host";
 import { initI18n, t } from "../../i18n";
 import { clearExecutionCatalogCache } from "../../lib/execution";
 import { getState, reset, subscribe } from "../../lib/store";
@@ -13,7 +13,7 @@ import { ModelsSettings } from "./ModelsSettings";
 
 // The pages' own cards have their tests; here only where each is mounted.
 vi.mock("./ModelConfiguration", () => ({
-  ModelConfiguration: ({ open }: { open: string | null }) => <div data-card="model-config" data-open={open ?? undefined} />,
+  ModelConfiguration: ({ open, manager }: { open: string | null; manager?: string }) => <div data-card="model-config" data-owner={manager} data-open={open ?? undefined} />,
 }));
 vi.mock("./ExecutionChannelsCard", () => ({ ExecutionChannelsCard: () => <div data-card="channels" /> }));
 
@@ -53,8 +53,8 @@ function SyntheticComputerRow() {
 
 function registerSyntheticModule() {
   registerModule({
-    id: "synthetic-models",
-    feature: "module.synthetic-models",
+    id: "execution-pools",
+    feature: "module.execution-pools",
     title: () => "Synthetic",
     description: () => "Synthetic",
     modelsPages: [{
@@ -135,7 +135,7 @@ describe("the pages a hub has", () => {
 
   it("opens on a module-registered page when its module flag is on, and hides it when off", async () => {
     registerSyntheticModule();
-    // hub publishes module flags without module.synthetic-models -> off
+    // hub publishes module flags without module.execution-pools -> off
     await mount(null);
     expect(labels()).toEqual([
       t("execution.models_page_connections"),
@@ -144,12 +144,15 @@ describe("the pages a hub has", () => {
     ]);
     expect(shown()).toBe("connections");
 
-    // hub turns module.synthetic-models on -> Synthetic appears before Connections
-    Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE, "module.synthetic-models"] });
+    // hub turns module.execution-pools on -> Synthetic appears before Connections
+    Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE, "module.execution-pools"] });
     await act(async () => {
       root.render(
         <ModelsSettings requested={null} onPage={onPage} providers={<div data-card="providers" />} purpose={null} onPurpose={onPurpose} onProviders={() => {}} />,
       );
+    });
+    await act(async () => {
+      await vi.waitFor(() => expect(loadedModule("execution-pools")).toBeDefined());
     });
     await flush();
     expect(labels()).toEqual([
@@ -166,7 +169,7 @@ describe("the pages a hub has", () => {
 
   it("drops a module page when its component calls onMissing and resets when manager changes", async () => {
     registerSyntheticModule();
-    Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE, "module.synthetic-models"] });
+    Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE, "module.execution-pools"] });
     status.extraMissing = true;
     await mount(null);
     expect(shown()).toBe("connections");
@@ -190,7 +193,7 @@ describe("the pages a hub has", () => {
 describe("each page", () => {
   it("keeps its sections' anchors and renders models.computers rows when a module is on", async () => {
     registerSyntheticModule();
-    Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE, "module.synthetic-models"] });
+    Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE, "module.execution-pools"] });
 
     await mount("connections");
     expect(document.getElementById("settings-providers")?.querySelector('[data-card="providers"]')).not.toBeNull();
@@ -209,9 +212,14 @@ describe("each page", () => {
     expect(panels()).toEqual(["connections (hidden)", "computers (hidden)", "uses"]);
   });
 
+  it("passes the linked assistant through to the model editor", async () => {
+    await mount("uses", "plugin.talk", "work");
+    expect(host.querySelector('[data-card="model-config"]')?.getAttribute("data-owner")).toBe("work");
+  });
+
   it("keeps what was typed on a page while another is looked at", async () => {
     registerSyntheticModule();
-    Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE, "module.synthetic-models"] });
+    Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE, "module.execution-pools"] });
     await mount("synthetic");
     const input = () => host.querySelector<HTMLInputElement>('input[aria-label="Synthetic draft"]')!;
     await act(async () => {
@@ -228,7 +236,7 @@ describe("each page", () => {
 
   it("starts another assistant's pages over", async () => {
     registerSyntheticModule();
-    Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE, "module.synthetic-models"] });
+    Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE, "module.execution-pools"] });
     await mount("connections");
     await mount("synthetic");
     expect(panels()).toEqual(["synthetic", "connections (hidden)"]);
@@ -246,7 +254,7 @@ describe("each page", () => {
 
   it("asks for the page a segment names, and lets a module page switch to another page", async () => {
     registerSyntheticModule();
-    Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE, "module.synthetic-models"] });
+    Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE, "module.execution-pools"] });
     await mount(null);
     await act(async () => segments()[2].click());
     expect(onPage).toHaveBeenLastCalledWith("computers");

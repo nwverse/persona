@@ -19,7 +19,7 @@ import {
   type MemoryQualitySettings,
 } from "../../lib/memory-quality";
 import { Button, cx, Loading, toast } from "../../ui/atoms";
-import { CompactRowHints, Disclosure, Group, Pill, Row, RowFailed, SettingsHint, Switch } from "./SettingsParts";
+import { CompactRowHints, Group, Pill, Row, RowFailed, SettingsHint, Switch } from "./SettingsParts";
 
 type LoadStatus = "loading" | "unsupported" | "forbidden" | "error" | "ready";
 
@@ -53,7 +53,7 @@ export function MemoryQualityControls({
   const [settings, setSettings] = useState<MemoryQualitySettings | null>(null);
   const [writeForbidden, setWriteForbidden] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [moreOpen, setMoreOpen] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
   const [reportState, setReportState] = useState<ReportState>({ kind: "idle" });
 
   const mountedRef = useRef(true);
@@ -169,7 +169,7 @@ export function MemoryQualityControls({
     setSettings(null);
     setWriteForbidden(false);
     setSaving(false);
-    setMoreOpen(false);
+    setSaveFailed(false);
     setReportState({ kind: "idle" });
     setStatus("loading");
     void loadSettings();
@@ -205,6 +205,7 @@ export function MemoryQualityControls({
 
     savingRef.current = true;
     writeAbortRef.current = controller;
+    setSaveFailed(false);
     setSaving(true);
     setSettings(next);
     try {
@@ -223,6 +224,7 @@ export function MemoryQualityControls({
     } catch (cause) {
       if (!request.isAuthContextCurrent() || isAbort(cause)) return;
       setSettings(previous);
+      setSaveFailed(true);
       if (cause instanceof ApiError && cause.status === 403) {
         setWriteForbidden(true);
         toast(word("read_only_notice"), "error");
@@ -245,6 +247,8 @@ export function MemoryQualityControls({
       <Group
         anchor="memory-quality"
         title={word("title")}
+        collapsible
+        reveal
         right={<Pill>{word("badge_read_only")}</Pill>}
       >
         <div data-testid="memory-quality-readonly" role="status">
@@ -256,7 +260,7 @@ export function MemoryQualityControls({
 
   if (status === "error" || !settings) {
     return (
-      <Group anchor="memory-quality" title={word("title")}>
+      <Group anchor="memory-quality" title={word("title")} collapsible>
         <RowFailed
           text={word("load_failed")}
           retry={word("retry")}
@@ -297,6 +301,8 @@ export function MemoryQualityControls({
       <Group
         anchor="memory-quality"
         title={word("title")}
+        collapsible
+        reveal={saveFailed}
         right={
           effectiveReadOnly ? (
             <Pill>{word("badge_read_only")}</Pill>
@@ -320,25 +326,21 @@ export function MemoryQualityControls({
         {PRIMARY_MEMORY_QUALITY_KEYS.map(renderSwitchRow)}
 
         <div className="px-4 py-2.5">
-          <Disclosure
-            title={word("more_options")}
-            badge={
-              secondaryEnabledCount > 0
-                ? t("settings-memory-quality.badge_enabled", { count: secondaryEnabledCount })
-                : undefined
-            }
-            open={moreOpen}
-            onToggle={() => setMoreOpen((open) => !open)}
-          >
-            <div className="divide-y divide-line">
-              {SECONDARY_MEMORY_QUALITY_KEYS.map(renderSwitchRow)}
-            </div>
-          </Disclosure>
+          <div className="mb-2 flex items-center gap-2">
+            <h3 className="text-meta font-medium text-ink">{word("more_options")}</h3>
+            {secondaryEnabledCount > 0 && (
+              <Pill>{t("settings-memory-quality.badge_enabled", { count: secondaryEnabledCount })}</Pill>
+            )}
+          </div>
+          <div className="divide-y divide-line">
+            {SECONDARY_MEMORY_QUALITY_KEYS.map(renderSwitchRow)}
+          </div>
         </div>
 
         {settings.quality_report && reportState.kind !== "unsupported" && (
           <MemoryQualityReportPanel
             state={reportState}
+            recordingEnabled={settings.task_outcome_evidence}
             onRefresh={() => void loadReport()}
           />
         )}
@@ -362,9 +364,11 @@ export function MemoryQualityControls({
 
 function MemoryQualityReportPanel({
   state,
+  recordingEnabled,
   onRefresh,
 }: {
   state: ReportState;
+  recordingEnabled: boolean;
   onRefresh: () => void;
 }) {
   const busy = state.kind === "loading";
@@ -407,7 +411,7 @@ function MemoryQualityReportPanel({
       )}
 
       {state.kind === "ready" && (
-        <MemoryQualityReportMetrics report={state.report} />
+        <MemoryQualityReportMetrics report={state.report} recordingEnabled={recordingEnabled} />
       )}
 
       <p className="text-submeta leading-snug text-ink-3">{word("report_privacy_note")}</p>
@@ -415,18 +419,37 @@ function MemoryQualityReportPanel({
   );
 }
 
-function MemoryQualityReportMetrics({ report }: { report: MemoryQualityReport }) {
+function MemoryQualityReportMetrics({
+  report,
+  recordingEnabled,
+}: {
+  report: MemoryQualityReport;
+  recordingEnabled: boolean;
+}) {
   if (report.total_injections === 0 && report.outcome_tasks === 0) {
-    return <p className="text-meta text-ink-3">{word("report_empty")}</p>;
+    return (
+      <p className="text-meta text-ink-3">
+        {word(recordingEnabled ? "report_empty" : "report_empty_recording_off")}
+      </p>
+    );
   }
   const issues = report.wrong + report.contradictory;
+  const hasLabeledRecalls = report.labeled_injections > 0;
   const metrics = [
-    { label: word("metric_useful_rate"), value: formatMemoryRate(report.hit_rate), tone: "normal" as const },
-    { label: word("metric_unused_rate"), value: formatMemoryRate(report.unused_rate), tone: "normal" as const },
+    {
+      label: word("metric_useful_rate"),
+      value: hasLabeledRecalls ? formatMemoryRate(report.hit_rate) : "—",
+      tone: "normal" as const,
+    },
+    {
+      label: word("metric_unused_rate"),
+      value: hasLabeledRecalls ? formatMemoryRate(report.unused_rate) : "—",
+      tone: "normal" as const,
+    },
     {
       label: word("metric_pollution_rate"),
-      value: formatMemoryRate(report.pollution_rate),
-      tone: report.pollution_rate > 0 ? ("danger" as const) : ("normal" as const),
+      value: hasLabeledRecalls ? formatMemoryRate(report.pollution_rate) : "—",
+      tone: hasLabeledRecalls && report.pollution_rate > 0 ? ("danger" as const) : ("normal" as const),
     },
     {
       label: word("metric_outcome_rate"),

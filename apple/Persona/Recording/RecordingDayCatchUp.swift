@@ -44,20 +44,27 @@ enum RecordingDayCatchUp {
     /// Going to the background: submitted while a day recording from the last week is on the phone (its audio, text or
     /// upload may still need the task); nothing for anyone who never used all-day recording.
     static func scheduleIfNeeded(library: RecordingLibrary = .shared) {
+        guard RecordingModule.allowance.offersWrites else { return }
         let since = Date.now.addingTimeInterval(-(RecordingDayContract.audioMaxDays + 1) * RecordingDayRetention.day)
         guard library.entries.contains(where: { $0.isDay && $0.createdAt >= since }) else { return }
         schedule()
     }
 
-    /// The task's work: transcription first (the upload sends its text), then the upload, then retention. True when work
-    /// is left for another run. Also the DEBUG `-openDayCatchUp YES` launch, where the simulator never runs the task.
+    /// The task's work: transcription first (the upload sends its text), then text upload, then reconcile remote
+    /// staging/upload flags and drain opt-in audio upload, then retention. True when work is left for another run.
+    /// Also the DEBUG `-openDayCatchUp YES` launch, where the simulator never runs the task.
     static func catchUp() async -> Bool {
+        guard RecordingModule.allowance.offersWrites else { return false }
         await RecordingDayTranscriber.shared.drain()
         guard !Task.isCancelled else { return true }
-        let unsent = await RecordingDaySync.shared.drain()
+        let unsentText = await RecordingDaySync.shared.drain()
+        guard !Task.isCancelled else { return true }
+        await RecordingSync.shared.reconcileNow()
+        guard !Task.isCancelled else { return true }
+        let unsentAudio = await RecordingDayAudioSync.shared.drain()
         guard !Task.isCancelled else { return true }
         await RecordingDayKeeper.shared.run(force: true)
-        return unsent || RecordingDayTranscriber.shared.hasWork
+        return unsentText || unsentAudio || RecordingDayTranscriber.shared.hasWork
     }
 
     private static func run(_ task: BGTask) {

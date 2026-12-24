@@ -51,7 +51,9 @@
   "images_section": "图片 · {count}",
   "image_label": "图片 {n}",
   "image_unavailable": "图片不可用",
+  "image_rejected": "不可用（{reason}）",
   "image_open": "打开「{name}」",
+  "metrics_section": "指标对比",
   "sent": "已发送并交给 Agent",
   "sent_persona": "已交给「{target}」",
   "send_failed": "发送失败：{error}",
@@ -65,6 +67,7 @@
   "send_to_persona": "交给 Persona",
   "pick_agent": "选择 Agent",
   "no_live_agents": "在线电脑上暂无可用 Agent",
+  "agents_retrying": "暂时读不到 Agent，正在重试…",
   "search_agents": "搜索 Agent",
   "no_matching_agents": "没有匹配的 Agent",
   "closed_resume": "已关闭，发送后恢复",
@@ -213,7 +216,6 @@
   "status_parked": "等待中",
   "status_tracking": "跟进中",
   "detail_direction_inherited_picker_hint": "当前继承自「{name}」。点击「应用」可显式固定，也可以改选其他方向或移出方向。",
-  "notes_label": "说明",
   "detail_parent_search_aria": "搜索父目标",
   "detail_parent_search_placeholder": "搜索父目标…",
   "detail_parent_search_empty": "没有匹配的父目标。",
@@ -226,5 +228,7 @@
   "bulk_select": "选择",
   "detail_origin_label": "来源对话：{title}",
   "detail_origin_fallback": "来源对话",
-  "covered_by_task_line": "由「{title}」承接"
+  "covered_by_task_line": "由「{title}」承接",
+  "pr_auth_missing_badge": "缺 GitHub 认证",
+  "pr_auth_missing_hint": "Hub 当前缺少 GitHub 认证，无法读取 PR 状态（已合入的 PR 也会暂被拦截）。"
 }

@@ -69,6 +69,29 @@ func TestPermissionTurnItem(t *testing.T) {
 			item:    proto.Item{Role: "user", Kind: proto.KindText, Text: "Run verification", ClientMsgID: "model-retry:sess:1:1"},
 			wantErr: true,
 		},
+		// OwnerStartedTurn is stricter about these. Who answers a permission raised in such a turn stays as it is.
+		{
+			name: "project review with an id",
+			item: proto.Item{Role: "user", Kind: proto.KindText, Text: "Review", ClientMsgID: "project-review:1:1",
+				Source: &proto.MessageSource{Kind: "project_review"}},
+			wantOwner: true,
+		},
+		{
+			name: "automatic continuation with an id",
+			item: proto.Item{Role: "user", Kind: proto.KindText, Text: "Continue", ClientMsgID: "continue-1",
+				Source: &proto.MessageSource{Kind: proto.SourceAutoContinue}},
+			wantOwner: true,
+		},
+		{
+			name:      "turn resumed after a restart",
+			item:      proto.Item{Role: "user", Kind: proto.KindText, Text: "Continue", ClientMsgID: "turn-resume:tok"},
+			wantOwner: true,
+		},
+		{
+			name:      "CI wake",
+			item:      proto.Item{Role: "user", Kind: proto.KindText, Text: "CI failed", ClientMsgID: "ci-0123456789abcdef"},
+			wantOwner: true,
+		},
 		{
 			name:    "unmarked text without an id fails closed",
 			item:    proto.Item{Role: "user", Kind: proto.KindText, Text: "Inspect the service"},
@@ -85,5 +108,61 @@ func TestPermissionTurnItem(t *testing.T) {
 				t.Fatalf("error = %v, want ErrPermissionInputProvenance", err)
 			}
 		})
+	}
+}
+
+func TestScanPermissionTurnItems(t *testing.T) {
+	owner := proto.Item{Role: "user", Kind: proto.KindText, Text: "Fix the check", ClientMsgID: "client-1"}
+	automated := proto.Item{Role: "user", Kind: proto.KindText, Text: "Patrol run", Source: &proto.MessageSource{Kind: proto.SourcePatrol}}
+	unmarked := proto.Item{Role: "user", Kind: proto.KindText, Text: "Mystery input"}
+	assistant := proto.Item{Role: "assistant", Kind: proto.KindText, Text: "Working"}
+	toolUse := proto.Item{Role: "user", Kind: proto.KindText, Text: "Tool", ToolUseID: "t1"}
+
+	if ownerGot, backGot, err := ScanPermissionTurnItems([]proto.Item{assistant, automated, owner}); err != nil || !ownerGot || backGot {
+		t.Fatalf("owner after automated = owner %v back %v err %v, want owner-only", ownerGot, backGot, err)
+	}
+	if ownerGot, backGot, err := ScanPermissionTurnItems([]proto.Item{toolUse, assistant, automated}); err != nil || ownerGot || !backGot {
+		t.Fatalf("automated aggregate = owner %v back %v err %v, want background", ownerGot, backGot, err)
+	}
+	if ownerGot, backGot, err := ScanPermissionTurnItems([]proto.Item{toolUse, assistant}); err != nil || ownerGot || backGot {
+		t.Fatalf("only non-qualifying items = owner %v back %v err %v, want empty", ownerGot, backGot, err)
+	}
+	if _, _, err := ScanPermissionTurnItems([]proto.Item{unmarked}); !errors.Is(err, ErrPermissionInputProvenance) {
+		t.Fatalf("unmarked item error = %v, want ErrPermissionInputProvenance", err)
+	}
+}
+
+func TestOwnerStartedTurn(t *testing.T) {
+	msg := func(id, kind string) proto.Item {
+		it := proto.Item{Role: "user", Kind: proto.KindText, Text: "Go on", ClientMsgID: id}
+		if kind != "" {
+			it.Source = &proto.MessageSource{Kind: kind}
+		}
+		return it
+	}
+	answered := msg("", proto.SourceNotice)
+	answered.Source.OwnerSubscribed = true
+	owner, supervised := msg("phone-1", ""), msg("", proto.SourceSupervision)
+	toolResult := owner
+	toolResult.ToolUseID = "t1"
+	for name, tc := range map[string]struct {
+		items []proto.Item
+		want  bool
+	}{
+		"typed":                       {[]proto.Item{owner}, true},
+		"typed into a supervised one": {[]proto.Item{supervised, owner}, true},
+		"answer to a card":            {[]proto.Item{answered}, true},
+		"resumed, the owner's":        {[]proto.Item{msg("turn-resume:owner", "")}, true},
+		"resumed, a system turn":      {[]proto.Item{msg("turn-resume:system", "")}, false},
+		"another notice":              {[]proto.Item{msg("n-1", proto.SourceNotice)}, false},
+		"a source nobody listed":      {[]proto.Item{msg("x-1", "added_later")}, false},
+		"CI wake":                     {[]proto.Item{msg("ci-0123456789abcdef", "")}, false},
+		"unknown sender first":        {[]proto.Item{msg("", ""), owner}, false},
+		"only a tool's result":        {[]proto.Item{toolResult}, false},
+		"nothing":                     {nil, false},
+	} {
+		if got := OwnerStartedTurn(tc.items, func(id string) bool { return id == "turn-resume:owner" }); got != tc.want {
+			t.Errorf("%s: %v, want %v", name, got, tc.want)
+		}
 	}
 }

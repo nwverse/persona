@@ -137,7 +137,7 @@ func TestTodoListResponseCacheReusesProjection(t *testing.T) {
 			store.mu.Lock()
 			defer store.mu.Unlock()
 			if got := len(store.displays); got != 1 {
-				t.Fatalf("%d unchanged GETs built %d list projections (ListTodoStates calls), want 1", readers, got)
+				t.Fatalf("%d unchanged GETs built %d list projections (ListTodoStateChanges calls), want 1", readers, got)
 			}
 		})
 	}
@@ -430,8 +430,8 @@ func TestTodoListResponseCacheChecksLiveSessions(t *testing.T) {
 		t.Fatalf("working run projected as %s", before)
 	}
 	key := todoListQuery{limit: todoPageLimitDefault}
-	entry := env.s.todoListResponses.entries[key]
-	if read() != assistantwire.TodoListSectionWorking || entry == nil || env.s.todoListResponses.entries[key] != entry {
+	entry := env.s.todoListResponses.replies.Entry(key)
+	if read() != assistantwire.TodoListSectionWorking || entry == nil || env.s.todoListResponses.replies.Entry(key) != entry {
 		t.Fatal("unchanged live run did not reuse the cached response")
 	}
 	version := env.s.trevision.listRevision()

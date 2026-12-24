@@ -7,6 +7,9 @@
       "status": "native",
       "screen": "agent-list"
     },
+    "agent-new": {
+      "status": "web"
+    },
     "agents": {
       "status": "web",
       "note": "Agent profiles."
@@ -25,6 +28,10 @@
     "extension": {
       "status": "web",
       "note": "Extension UIs are web content."
+    },
+    "ext-terminal": {
+      "status": "web",
+      "note": "Extension interactive terminal page opened on the web after owner confirmation."
     },
     "file-open": {
       "status": "web",
@@ -88,6 +95,10 @@
     "published": {
       "status": "web",
       "note": "Published pages: no Mac screen; listing, previewing and confirming drafts open on the web."
+    },
+    "report": {
+      "status": "web",
+      "note": "A task's Markdown report opened from a decision or acceptance card; no Mac screen."
     },
     "request": {
       "status": "web",

@@ -27,6 +27,14 @@ export interface UsageWindow {
    *  when the hub (older, or no such rule) does not say: nothing is drawn then (#13173). */
   protect_percent?: number;
 }
+/** UsageAccount.use: "active" (an agent works on it, on `active_on`), "standby" (signed in and waiting) or "cooling"
+ *  (every quota it has is used up until `cooling_until`, which is also set on an active account whose quota ran out). */
+export interface UsageAccountUse {
+  state: "active" | "standby" | "cooling" | (string & {});
+  active_on?: string[];
+  cooling_until?: string;
+}
+
 /** A prepaid balance (#11825): the provider's own decimal amount and currency, never turned into a percentage. */
 export interface UsageBalance {
   amount: string;
@@ -46,6 +54,8 @@ export interface UsageAccount {
   stale?: boolean;
   /** When it turns stale if nothing newer comes (#1905): kept numbers are judged again against it (`liveAccounts`). */
   stale_at?: string;
+  /** The manager decides which windows stop being usable when this sample goes stale. */
+  hide_stale_windows?: boolean;
   /** Where the numbers came from (#2595): an agent's files on one of the computers, and/or account-pool gateways by name. */
   local?: boolean;
   /** Present only for values read from a saved Codex session. Older hubs omit the field. */
@@ -58,6 +68,9 @@ export interface UsageAccount {
   machines?: string[];
   /** Per-machine local launcher names whose readings backed this account (e.g. `{"m1": ["agy", "agy-alt"]}`). */
   machine_launchers?: Record<string, string[]>;
+  /** How an Antigravity account the computers sign in to themselves is used now (docs/server/usage-windows.md
+   *  "Antigravity accounts in use"); absent for every other account and from older hubs. */
+  use?: UsageAccountUse;
   /** Why a gateway's numbers are old: "error" (it could not read this account just now) or, when its own last read
    *  failed, "rejected" (the key was turned away), "unreachable" or "failed" (docs/server/usage-windows.md). */
   problem?: string;
@@ -72,6 +85,7 @@ export interface UsageAccount {
 export const REMAINING_OK_HEADROOM = USAGE_ALERT_DEFAULT;
 export const REMAINING_WARN_HEADROOM = 5;
 const POLL_MS = 60_000;
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 export type RemainingTone = "green" | "orange" | "red";
 
@@ -231,6 +245,20 @@ export const windowKey = (w: UsageWindow) =>
 export function canonicalUsageProvider(provider: string): string {
   const id = provider.trim().toLowerCase();
   return id === "agy" ? "antigravity" : id;
+}
+
+/** An inactive Antigravity sign-in can keep a weekly window long after another account took over.
+ *  Keep its identity and age as a notice. Only current windows can supply meters, rankings or resets. */
+export function displayUsageAccounts(accounts: UsageAccount[], now = Date.now()): UsageAccount[] {
+  return liveAccounts(accounts, now).map((a) =>
+    a.stale && a.windows.length && a.hide_stale_windows
+      ? {
+          ...a, windows: [], headline: undefined, notice: tr("usage.stale_quota"),
+          // Activity can still be current, but the cooling estimate comes from the retired windows.
+          use: a.use?.cooling_until ? { ...a.use, cooling_until: undefined } : a.use,
+        }
+      : a,
+  );
 }
 
 export function isHistoricalCodexReading(a: UsageAccount): boolean {
@@ -564,7 +592,7 @@ export function sidebarUsageNeedsAttention(
   pinnedIds: readonly string[] = [],
   now = Date.now(),
 ): boolean {
-  const live = liveAccounts(accounts, now);
+  const live = displayUsageAccounts(accounts, now);
   const { items, custom } = selectSidebarUsageItems(live, pinnedIds, true);
   if (custom && items.length > 0) return true;
   if (items.some((item) => {
@@ -615,9 +643,23 @@ let usageAccounts = emptyAccounts;
 let usageHidden = noProviders;
 let usageReady = false;
 let stopPolling: (() => void) | undefined;
+let expiryTimer: ReturnType<typeof setTimeout> | undefined;
 const listeners = new Set<() => void>();
 
 function publishUsage(accounts: UsageAccount[], ready = usageReady, hidden = usageHidden) {
+  // A poll or manual refresh may still be in flight at the deadline. Wake all views once per
+  // distinct deadline without touching the hub response or starting another request.
+  clearTimeout(expiryTimer);
+  const now = Date.now();
+  let next = Infinity;
+  for (const a of accounts) {
+    if (!a.hide_stale_windows || a.stale || !a.stale_at || !a.windows.length) continue;
+    const at = Date.parse(a.stale_at);
+    if (at > now && at < next) next = at;
+  }
+  expiryTimer = Number.isFinite(next)
+    ? setTimeout(() => publishUsage(usageAccounts.slice()), Math.min(next - now, MAX_TIMER_MS))
+    : undefined;
   usageAccounts = accounts;
   usageHidden = hidden;
   usageReady = ready;
@@ -713,6 +755,8 @@ function subscribeUsage(listener: () => void) {
     if (listeners.size === 0) {
       stopPolling?.();
       stopPolling = undefined;
+      clearTimeout(expiryTimer);
+      expiryTimer = undefined;
       sequence++;
       refreshing = undefined;
       refreshable = false;

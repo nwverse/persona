@@ -29,9 +29,7 @@ func renameHub(t *testing.T) *Hub {
 	}
 	b, _ := json.Marshal(map[string]any{"token": "t", "machines": []map[string]any{
 		{"id": "ren-a", "name": "A", "kind": "link", "icon": "desktop"}, {"id": "ren-b", "kind": "link"}}})
-	if err := os.WriteFile(filepath.Join(h.cfg.dir, "hub.json"), b, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, os.WriteFile(filepath.Join(h.cfg.dir, "hub.json"), b, 0o600))
 	h.devices.entries, h.devices.started = slices.Clone(h.cfg.Machines), true
 	return h
 }
@@ -71,7 +69,7 @@ func listedName(h *Hub, id string) string {
 func TestAdminRenamesAComputer(t *testing.T) {
 	h := renameHub(t)
 	mux := http.NewServeMux() // the admin API behind its sign-in
-	h.adminMachineRoutes(mux)
+	h.adminCore().RegisterMachineRoutes(mux, h.machineRevokeDeps)
 	code, out := call(t, mux, "PUT", "/api/v1/admin/machines/ren-a", h.cfg.Token, `{"name":"  87K 的主机 "}`)
 	if code != 200 || out["name"] != "87K 的主机" {
 		t.Fatalf("%d %v", code, out)

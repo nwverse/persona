@@ -65,11 +65,15 @@ type PlacementPendingEvent struct {
 
 // PlacementConstraints describes optional automatic machine selection constraints on a planned task.
 type PlacementConstraints struct {
-	OS                string   `json:"os,omitempty"`
-	Capabilities      []string `json:"capabilities,omitempty"`
-	RequireHub        bool     `json:"require_hub,omitempty"`
-	Workload          string   `json:"workload,omitempty"`
-	CandidateMachines []string `json:"candidate_machines,omitempty"`
+	OS                       string   `json:"os,omitempty"`
+	Capabilities             []string `json:"capabilities,omitempty"`
+	RequireHub               bool     `json:"require_hub,omitempty"`
+	Workload                 string   `json:"workload,omitempty"`
+	CandidateMachines        []string `json:"candidate_machines,omitempty"`
+	RequiredCLIs             []string `json:"required_clis,omitempty"`
+	RequiredRepoOrigin       string   `json:"required_repo_origin,omitempty"`
+	RequiredEgressClass      string   `json:"required_egress_class,omitempty"`
+	RequiredSkillFingerprint string   `json:"required_skill_fingerprint,omitempty"`
 }
 
 // PlacementPendingTask is the sanitized scheduling view of one task awaiting machine assignment.
@@ -116,6 +120,7 @@ type MachineResourceSummary struct {
 	SampleAgeSeconds     *float64             `json:"sample_age_seconds"`
 	WorkingAgents        *int                 `json:"working_agents"`
 	FailingLaunchers     []string             `json:"failing_launchers"`
+	NotLoggedInLaunchers []string             `json:"not_logged_in_launchers,omitempty"`
 	IsHub                bool                 `json:"is_hub"`
 }
 
@@ -165,6 +170,9 @@ type MachinePlacementHeadroom struct {
 	Load1M               *float64 `json:"load_1m,omitempty"`
 	LoadPerCore          *float64 `json:"load_per_core,omitempty"`
 	SlotRatio            *float64 `json:"slot_ratio,omitempty"`
+	// FreeSlots is the dynamic-admission estimate of additional starts this machine can take. It is
+	// observational in shadow mode and is the enforced headroom line when dynamic slots are on.
+	FreeSlots *int `json:"free_slots,omitempty"`
 }
 
 // MachinePlacementRecommendation is one computer's placement recommendation entry, ordered from most
@@ -183,23 +191,29 @@ type MachinePlacementRecommendation struct {
 // PlacementRecommendRequest is the complete read-only input for task-aware machine recommendations. PlanID and
 // TaskIndex correlate a caller's plan draft; the explicit constraints below are authoritative and no plan is mutated.
 type PlacementRecommendRequest struct {
-	PlanID            PlanID   `json:"plan_id,omitempty"`
-	TaskIndex         int      `json:"task_index,omitempty"`
-	OS                string   `json:"os,omitempty"`
-	Capabilities      []string `json:"capabilities,omitempty"`
-	RequireHub        bool     `json:"require_hub,omitempty"`
-	CandidateMachines []string `json:"candidate_machines,omitempty"`
-	Launcher          string   `json:"launcher,omitempty"`
-	Tier              string   `json:"tier,omitempty"`
-	Host              string   `json:"host,omitempty"`
-	Pool              string   `json:"pool,omitempty"`
-	Cwd               string   `json:"cwd,omitempty"`
-	WorkspaceMode     string   `json:"workspace_mode,omitempty"`
-	CheckCwd          bool     `json:"check_cwd,omitempty"`
+	PlanID                   PlanID   `json:"plan_id,omitempty"`
+	TaskIndex                int      `json:"task_index,omitempty"`
+	OS                       string   `json:"os,omitempty"`
+	Capabilities             []string `json:"capabilities,omitempty"`
+	RequireHub               bool     `json:"require_hub,omitempty"`
+	CandidateMachines        []string `json:"candidate_machines,omitempty"`
+	Launcher                 string   `json:"launcher,omitempty"`
+	Tier                     string   `json:"tier,omitempty"`
+	Workload                 string   `json:"workload,omitempty"`
+	Host                     string   `json:"host,omitempty"`
+	Pool                     string   `json:"pool,omitempty"`
+	Cwd                      string   `json:"cwd,omitempty"`
+	WorkspaceMode            string   `json:"workspace_mode,omitempty"`
+	CheckCwd                 bool     `json:"check_cwd,omitempty"`
+	RequiredCLIs             []string `json:"required_clis,omitempty"`
+	RequiredRepoOrigin       string   `json:"required_repo_origin,omitempty"`
+	RequiredEgressClass      string   `json:"required_egress_class,omitempty"`
+	RequiredSkillFingerprint string   `json:"required_skill_fingerprint,omitempty"`
 }
 
 // PlacementRecommendResponse is the ranked, read-only recommendation answer. AutoMachineID is empty when no computer
-// satisfies every constraint. PinnedLocal reports an explicit hub pin rather than an automatic hub fallback.
+// satisfies every constraint. HubFallback is kept false for wire compatibility with older clients; PinnedLocal reports
+// an explicit hub pin (require_hub=true).
 type PlacementRecommendResponse struct {
 	AutoMachineID   wireids.MachineID                `json:"auto_machine_id"`
 	AutoMachineName string                           `json:"auto_machine_name"`
@@ -228,10 +242,11 @@ type DispatchMachineResourcesResponse struct {
 	HubFallback     bool                             `json:"hub_fallback"`
 }
 
-// MachineResourcesQuery selects the ordinary resource read, its dispatch projection, or a task-only recommendation.
+// MachineResourcesQuery selects the ordinary resource read, its dispatch projection, capability manifests, or a task-only recommendation.
 type MachineResourcesQuery struct {
 	ExcludeSpaces  bool
 	ForDispatch    bool
+	Capabilities   bool
 	Recommendation *PlacementRecommendRequest
 }
 
@@ -240,4 +255,5 @@ type MachineResourcesResult struct {
 	Resources         MachineResourcesResponse
 	DispatchResources DispatchMachineResourcesResponse
 	Recommendation    PlacementRecommendResponse
+	Capabilities      MachineCapabilitiesResponse
 }

@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory/contextbudget"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -27,8 +28,8 @@ import (
 )
 
 // Host is what logical history takes from the rest of the assistant: the platform's base and routes, and what it asks
-// of the other parts in its own words (docs/server/architecture.md "The assistant root package"). The root's
-// logicalhistory_wire.go implements it.
+// of the other parts in its own words (docs/server/architecture.md "The assistant root package"). The kernel/assembly
+// logical-history adapter implements it.
 type Host interface {
 	platform.Base
 	platform.Routes
@@ -89,12 +90,59 @@ type Host interface {
 	UnwrittenSegmentReadable(ctx context.Context, c *db.LogicalConversation, seg logwire.Segment) bool
 }
 
-// Component is logical history, with the branches' book: the edit groups a send names for a while, and the branches
-// kept in memory when the assistant runs without a database.
-type Component struct {
-	host     Host
-	branches branchBook
+// PendingInteractionsFunc enumerates the live fleet interactions for one session. The root supplies it from its
+// in-memory fleet mirror so the background fold's O(1) active-card boundary needs no extra database scan. A nil
+// function means the component folds with transcript-intrinsic boundaries only (unpaired calls and terminal signals).
+type PendingInteractionsFunc func(machine, sid string) []proto.Interaction
+
+// OpenPlanIDsFunc enumerates the task-plan ids still open and awaiting the owner's Start for one session.
+type OpenPlanIDsFunc func(ctx context.Context, machine, sid string) []string
+
+// Option configures a Component at construction.
+type Option func(*Component)
+
+// WithPendingInteractions supplies the live fleet interactions used to keep active approval/decision/plan rounds
+// visible during background folding.
+func WithPendingInteractions(f PendingInteractionsFunc) Option {
+	return func(c *Component) { c.pendingInteractions = f }
 }
 
-// New is logical history on h, with an empty book.
-func New(h Host) *Component { return &Component{host: h} }
+// WithOpenPlanIDs supplies the open task-plan ids used to keep a waiting Start card visible during background folding.
+func WithOpenPlanIDs(f OpenPlanIDsFunc) Option {
+	return func(c *Component) { c.openPlanIDs = f }
+}
+
+// OwnerSettingFunc reads one on/off setting of the owner.
+type OwnerSettingFunc func(ctx context.Context) bool
+
+// WithReplyMarks marks the formal replies of automated rounds on live pushes (reply_marks.go) while the owner folds
+// those rounds in the conversation and does not move them to Notifications. Without it pushes go out as they came.
+func WithReplyMarks(folds, detaches OwnerSettingFunc) Option {
+	return func(c *Component) {
+		c.replyMarksOn = func(ctx context.Context) bool { return folds(ctx) && !detaches(ctx) }
+	}
+}
+
+// Component is logical history and the logical write core, with the branches' book: the edit groups a send names for a
+// while, the branches kept in memory when the assistant runs without a database, and the logical device state (the
+// cached index, running switches, watches and follow handoffs) this component alone writes.
+type Component struct {
+	host                Host
+	w                   WritePort
+	branches            branchBook
+	logical             LogicalDeviceState
+	pendingInteractions PendingInteractionsFunc
+	openPlanIDs         OpenPlanIDsFunc
+	replyMarksOn        OwnerSettingFunc
+	replyMarks          replyMarkBook
+	contexts            contextbudget.Book // each conversation's last assistant.context answer
+}
+
+// New is logical history on h and the write port w, with empty books. A history-only test may pass a nil w.
+func New(h Host, w WritePort, opts ...Option) *Component {
+	c := &Component{host: h, w: w}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
+}

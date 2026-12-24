@@ -3,8 +3,10 @@ package codexgoal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,6 +23,8 @@ func TestClassifyCodexGoalFailureCode(t *testing.T) {
 		{"node code wins", assistantwire.GoalSyncReply{Code: assistantwire.GoalSyncErrorThreadMissing}, nil, assistantwire.GoalSyncErrorThreadMissing},
 		{"chinese finished", assistantwire.GoalSyncReply{Error: "电脑上这个 Agent 的终端已经结束，这次什么都没输入"}, nil, assistantwire.GoalSyncErrorTerminalFinished},
 		{"english finished", assistantwire.GoalSyncReply{Error: "terminal finished"}, nil, assistantwire.GoalSyncErrorTerminalFinished},
+		{"shell only", assistantwire.GoalSyncReply{Error: `no agent runs in pane-1, only ["/bin/bash"]`}, nil, assistantwire.GoalSyncErrorTerminalFinished},
+		{"wrapped call error", assistantwire.GoalSyncReply{}, errors.New("wake: no agent runs in pane-1 any more"), assistantwire.GoalSyncErrorTerminalFinished},
 		{"thread missing text", assistantwire.GoalSyncReply{Error: "thread 01a24183 not found"}, nil, assistantwire.GoalSyncErrorThreadMissing},
 		{"no goal text", assistantwire.GoalSyncReply{Error: "no goal exists"}, nil, assistantwire.GoalSyncErrorNoGoal},
 		{"manager timeout transient", assistantwire.GoalSyncReply{}, context.DeadlineExceeded, ""},
@@ -172,5 +176,47 @@ func TestFailedRecordsOnlyTerminalClasses(t *testing.T) {
 	}
 	if !b.Suppressed(ctx, st, logf, key, "") {
 		t.Fatal("a terminal failure was not recorded")
+	}
+}
+
+func TestTerminalKeysSurviveJSONBAndLegacyMigration(t *testing.T) {
+	ctx, st := context.Background(), &memStore{}
+	logf := func(msg string, args ...any) { t.Fatalf(msg, args...) }
+	old, key := "one\x00two", Key("one", "two")
+	if Key("one\x00two", "three") == Key("one", "two\x00three") {
+		t.Fatal("ambiguous session identity")
+	}
+	if err := st.PutSetting(ctx, SettingsKey, doc{
+		old:      {at: time.Unix(1, 0), incarnation: "old"},
+		key:      {at: time.Unix(2, 0), incarnation: "new"},
+		"x\x00y": {incarnation: "other"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var b Book
+	if !b.Suppressed(ctx, st, logf, old, "new") || !b.Suppressed(ctx, st, logf, Key("x", "y"), "other") {
+		t.Fatal("migration lost the latest suppression")
+	}
+	check := func() {
+		var d doc
+		if _, err := st.Setting(ctx, SettingsKey, &d); err != nil {
+			t.Fatal(err)
+		}
+		for k := range d {
+			if strings.ContainsRune(k, 0) {
+				t.Fatal("unsafe persisted key")
+			}
+		}
+	}
+	check()
+	b.Remember(ctx, st, logf, "a\x00b", assistantwire.GoalSyncErrorNoGoal, "", "", "")
+	b.Remember(ctx, st, logf, Key("x\x00y", "z"), assistantwire.GoalSyncErrorNoGoal, "", "", "")
+	check()
+	if !(&Book{}).Suppressed(ctx, st, logf, Key("a", "b"), "") {
+		t.Fatal("restart lost suppression")
+	}
+	b.Clear(ctx, st, logf, old)
+	if (&Book{}).Suppressed(ctx, st, logf, key, "") {
+		t.Fatal("legacy clear failed")
 	}
 }

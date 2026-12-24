@@ -511,27 +511,123 @@ public nonisolated enum OwnerAskLockscreen {
     public static let all = ["answer", "open_only"]
 }
 
+/// The manager's permission offer for a writable continuation of this specific read-only assignment. An empty
+/// allowed_modes blocks execution. Only the owner's explicit selection can authorize a new mode.
+public nonisolated struct TodoExecutionPermission: Codable, Hashable, Sendable {
+    public var revision: String?
+    public var roleHandle: String?
+    public var machine: String?
+    public var agent: String?
+    public var launcher: String?
+    public var host: String?
+    public var mode: String
+    public var source: String
+    public var allowedModes: [String]
+    public var reason: String?
+    public var workspace: String?
+    public var roleLabel: String?
+
+    public init(revision: String? = nil, roleHandle: String? = nil, machine: String? = nil, agent: String? = nil, launcher: String? = nil, host: String? = nil, mode: String = "", source: String = "", allowedModes: [String] = [], reason: String? = nil, workspace: String? = nil, roleLabel: String? = nil) {
+        self.revision = revision
+        self.roleHandle = roleHandle
+        self.machine = machine
+        self.agent = agent
+        self.launcher = launcher
+        self.host = host
+        self.mode = mode
+        self.source = source
+        self.allowedModes = allowedModes
+        self.reason = reason
+        self.workspace = workspace
+        self.roleLabel = roleLabel
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case revision
+        case roleHandle = "role_handle"
+        case machine
+        case agent
+        case launcher
+        case host
+        case mode
+        case source
+        case allowedModes = "allowed_modes"
+        case reason
+        case workspace
+        case roleLabel = "role_label"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.revision = try? c.decodeIfPresent(String.self, forKey: .revision)
+        self.roleHandle = try? c.decodeIfPresent(String.self, forKey: .roleHandle)
+        self.machine = try? c.decodeIfPresent(String.self, forKey: .machine)
+        self.agent = try? c.decodeIfPresent(String.self, forKey: .agent)
+        self.launcher = try? c.decodeIfPresent(String.self, forKey: .launcher)
+        self.host = try? c.decodeIfPresent(String.self, forKey: .host)
+        self.mode = (try? c.decodeIfPresent(String.self, forKey: .mode)) ?? ""
+        self.source = (try? c.decodeIfPresent(String.self, forKey: .source)) ?? ""
+        self.allowedModes = (try? c.decodeIfPresent([String].self, forKey: .allowedModes)) ?? []
+        self.reason = try? c.decodeIfPresent(String.self, forKey: .reason)
+        self.workspace = try? c.decodeIfPresent(String.self, forKey: .workspace)
+        self.roleLabel = try? c.decodeIfPresent(String.self, forKey: .roleLabel)
+    }
+}
+
 /// One option of a decision, as its card lists it.
 public nonisolated struct OwnerAskOption: Codable, Hashable, Sendable {
     /// The option in its card's words; an answer names it.
     public var label: String
     /// What choosing it leads to, in one line; absent when the ask did not say.
     public var leadsTo: String?
+    public var executionPermission: TodoExecutionPermission?
 
-    public init(label: String = "", leadsTo: String? = nil) {
+    public init(label: String = "", leadsTo: String? = nil, executionPermission: TodoExecutionPermission? = nil) {
         self.label = label
         self.leadsTo = leadsTo
+        self.executionPermission = executionPermission
     }
 
     enum CodingKeys: String, CodingKey {
         case label
         case leadsTo = "leads_to"
+        case executionPermission = "execution_permission"
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.label = (try? c.decodeIfPresent(String.self, forKey: .label)) ?? ""
         self.leadsTo = try? c.decodeIfPresent(String.self, forKey: .leadsTo)
+        self.executionPermission = try? c.decodeIfPresent(TodoExecutionPermission.self, forKey: .executionPermission)
+    }
+}
+
+/// One validated external http(s) link attached to an owner ask.
+public nonisolated struct OwnerAskLink: Codable, Hashable, Sendable {
+    /// Human-readable label for the link.
+    public var label: String
+    /// Validated http(s) URL.
+    public var url: String
+    /// Optional link kind (preview, recording, report, dashboard, diff).
+    public var kind: String?
+
+    public init(label: String = "", url: String = "", kind: String? = nil) {
+        self.label = label
+        self.url = url
+        self.kind = kind
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case label
+        case url
+        case kind
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.label = (try? c.decodeIfPresent(String.self, forKey: .label)) ?? ""
+        self.url = (try? c.decodeIfPresent(String.self, forKey: .url)) ?? ""
+        self.kind = try? c.decodeIfPresent(String.self, forKey: .kind)
     }
 }
 
@@ -563,6 +659,10 @@ public nonisolated struct OwnerAsk: Codable, Hashable, Sendable {
     public var chosen: String?
     /// A decision's options, the recommended one first; absent when the ask has none.
     public var options: [OwnerAskOption]?
+    /// Validated external http(s) link for this ask, excluding self to-do links; absent when none.
+    public var link: String?
+    /// Validated external http(s) links for this ask; absent when none.
+    public var links: [OwnerAskLink]?
     /// It can wait for the briefing: listed under Can wait, not counted. Written only when true.
     public var canWait: Bool?
     /// When Persona takes the recommendation unless the owner answers first; absent when it never does.
@@ -576,7 +676,7 @@ public nonisolated struct OwnerAsk: Codable, Hashable, Sendable {
     /// hub holds no card for the run (its kind is then question).
     public var interaction: InteractionID?
 
-    public init(id: String = "", kind: String = "", home: String = "", round: String? = nil, text: String? = nil, run: TodoRunRef? = nil, recommend: String? = nil, delivery: String? = nil, chosen: String? = nil, options: [OwnerAskOption]? = nil, canWait: Bool? = nil, defaultAt: String? = nil, risk: String? = nil, lockscreen: String? = nil, interaction: InteractionID? = nil) {
+    public init(id: String = "", kind: String = "", home: String = "", round: String? = nil, text: String? = nil, run: TodoRunRef? = nil, recommend: String? = nil, delivery: String? = nil, chosen: String? = nil, options: [OwnerAskOption]? = nil, link: String? = nil, links: [OwnerAskLink]? = nil, canWait: Bool? = nil, defaultAt: String? = nil, risk: String? = nil, lockscreen: String? = nil, interaction: InteractionID? = nil) {
         self.id = id
         self.kind = kind
         self.home = home
@@ -587,6 +687,8 @@ public nonisolated struct OwnerAsk: Codable, Hashable, Sendable {
         self.delivery = delivery
         self.chosen = chosen
         self.options = options
+        self.link = link
+        self.links = links
         self.canWait = canWait
         self.defaultAt = defaultAt
         self.risk = risk
@@ -605,6 +707,8 @@ public nonisolated struct OwnerAsk: Codable, Hashable, Sendable {
         case delivery
         case chosen
         case options
+        case link
+        case links
         case canWait = "can_wait"
         case defaultAt = "default_at"
         case risk
@@ -624,6 +728,8 @@ public nonisolated struct OwnerAsk: Codable, Hashable, Sendable {
         self.delivery = try? c.decodeIfPresent(String.self, forKey: .delivery)
         self.chosen = try? c.decodeIfPresent(String.self, forKey: .chosen)
         self.options = try? c.decodeIfPresent([OwnerAskOption].self, forKey: .options)
+        self.link = try? c.decodeIfPresent(String.self, forKey: .link)
+        self.links = try? c.decodeIfPresent([OwnerAskLink].self, forKey: .links)
         self.canWait = try? c.decodeIfPresent(Bool.self, forKey: .canWait)
         self.defaultAt = try? c.decodeIfPresent(String.self, forKey: .defaultAt)
         self.risk = try? c.decodeIfPresent(String.self, forKey: .risk)
@@ -1295,8 +1401,10 @@ public nonisolated struct TodoDecidePush: Codable, Hashable, Sendable {
     /// cut the alert under 500 characters when the push would not fit otherwise, never the category, lockscreen or
     /// ask.
     public var options: [String]?
+    /// Validated external http(s) link for the decision, excluding self to-do links; absent when none or redacted.
+    public var link: String?
 
-    public init(id: TodoID = TodoID(""), askedAt: String = "", recommend: String = "", manager: String? = nil, ask: String? = nil, lockscreen: String? = nil, options: [String]? = nil) {
+    public init(id: TodoID = TodoID(""), askedAt: String = "", recommend: String = "", manager: String? = nil, ask: String? = nil, lockscreen: String? = nil, options: [String]? = nil, link: String? = nil) {
         self.id = id
         self.askedAt = askedAt
         self.recommend = recommend
@@ -1304,6 +1412,7 @@ public nonisolated struct TodoDecidePush: Codable, Hashable, Sendable {
         self.ask = ask
         self.lockscreen = lockscreen
         self.options = options
+        self.link = link
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1314,6 +1423,7 @@ public nonisolated struct TodoDecidePush: Codable, Hashable, Sendable {
         case ask
         case lockscreen
         case options
+        case link
     }
 
     public init(from decoder: Decoder) throws {
@@ -1325,6 +1435,7 @@ public nonisolated struct TodoDecidePush: Codable, Hashable, Sendable {
         self.ask = try? c.decodeIfPresent(String.self, forKey: .ask)
         self.lockscreen = try? c.decodeIfPresent(String.self, forKey: .lockscreen)
         self.options = try? c.decodeIfPresent([String].self, forKey: .options)
+        self.link = try? c.decodeIfPresent(String.self, forKey: .link)
     }
 }
 
@@ -1359,28 +1470,41 @@ public nonisolated enum TodoAskAnswerOutcome {
 public nonisolated struct TodoAskAnswer: Codable, Hashable, Sendable {
     /// The label of one of a decision's options, as its ask lists it; the recommended one takes the recommendation.
     public var option: String?
+    /// With an option offering execution permission, the mode the owner chose for this continuation.
+    public var executionMode: String?
+    /// The displayed execution permission revision, to reject a stale offer before recording any decision.
+    public var executionRevision: String?
     /// A fixed answer to a decision that says the owner cannot answer it as asked: nothing is taken, and the to-do's
     /// supervisor is told.
     public var response: String?
     /// The owner's own words answering a decision, at most 4000 characters (400 beyond): sent to the to-do's Agent as
     /// they are, and kept with its decisions.
     public var text: String?
+    /// With a text answer and collaboration roles enabled, the runtime explicitly requested for a new worker if the
+    /// existing session cannot continue. Does not switch a live or resumed session.
+    public var successorRuntime: String?
     public var outcome: String?
     /// With outcome undo: the receipt the decline answered.
     public var receipt: String?
 
-    public init(option: String? = nil, response: String? = nil, text: String? = nil, outcome: String? = nil, receipt: String? = nil) {
+    public init(option: String? = nil, executionMode: String? = nil, executionRevision: String? = nil, response: String? = nil, text: String? = nil, successorRuntime: String? = nil, outcome: String? = nil, receipt: String? = nil) {
         self.option = option
+        self.executionMode = executionMode
+        self.executionRevision = executionRevision
         self.response = response
         self.text = text
+        self.successorRuntime = successorRuntime
         self.outcome = outcome
         self.receipt = receipt
     }
 
     enum CodingKeys: String, CodingKey {
         case option
+        case executionMode = "execution_mode"
+        case executionRevision = "execution_revision"
         case response
         case text
+        case successorRuntime = "successor_runtime"
         case outcome
         case receipt
     }
@@ -1388,8 +1512,11 @@ public nonisolated struct TodoAskAnswer: Codable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.option = try? c.decodeIfPresent(String.self, forKey: .option)
+        self.executionMode = try? c.decodeIfPresent(String.self, forKey: .executionMode)
+        self.executionRevision = try? c.decodeIfPresent(String.self, forKey: .executionRevision)
         self.response = try? c.decodeIfPresent(String.self, forKey: .response)
         self.text = try? c.decodeIfPresent(String.self, forKey: .text)
+        self.successorRuntime = try? c.decodeIfPresent(String.self, forKey: .successorRuntime)
         self.outcome = try? c.decodeIfPresent(String.self, forKey: .outcome)
         self.receipt = try? c.decodeIfPresent(String.self, forKey: .receipt)
     }

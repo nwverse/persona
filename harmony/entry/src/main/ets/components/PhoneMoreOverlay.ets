@@ -21,7 +21,7 @@ export struct PhoneMoreOverlay {
   @Param todoCount: number = 0;
   @Param hubName: string = '';
   @Param interactive: boolean = true;
-  @Param model: ClientModel = client;
+  @Param model: ClientModel = client.windowModel();
   @Param reviewStore: ReviewCenterStore = reviewCenterStore;
   @Event onSelectSpace: (kind: string) => void = (_kind: string): void => {};
   @Event onOpenReviewCenter?: () => void;
@@ -94,7 +94,7 @@ export struct PhoneMoreOverlay {
     for (const key of this.spaces) {
       if (key && !out.includes(key)) out.push(key);
     }
-    if (!out.includes('review_center')) {
+    if (this.model.isExternalReviewModuleAllowed() && !out.includes('review_center')) {
       const settingsIndex = out.indexOf('settings');
       if (settingsIndex >= 0) out.splice(settingsIndex, 0, 'review_center');
       else out.push('review_center');

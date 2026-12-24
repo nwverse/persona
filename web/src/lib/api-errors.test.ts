@@ -2,19 +2,24 @@
 // Unit tests for #24951: context_too_long recognition mirroring images_too_large (#13045). The hub sends the wire
 // code `context_too_long`; older hubs may only forward the gateway's raw text, so the matcher covers both the code and
 // the established gateway wordings while leaving output-token and unrelated 400 text alone.
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   CONTEXT_TOO_LONG_CODE,
   MEDIA_BUDGET_CODE,
+  RUNTIME_STEP_DESYNC_CODE,
   compactResendKind,
   contextTooLongError,
   inlineMediaBudgetError,
+  safeguardsError,
   isBareContextTooLongLine,
   outputBudgetRejection,
   agyQuotaLimit,
   parseAPIError,
   parseRetryAPIError,
   retryable,
+  runtimeStepDesyncError,
 } from "./api-errors";
 import { initI18n, t } from "../i18n";
 
@@ -219,6 +224,32 @@ describe("parseRetryAPIError: a connection that dropped part-way (#30411)", () =
   });
 });
 
+describe("model error request IDs", () => {
+  it.each([
+    "transport error (InvalidArgument, HTTP 400): Request contains an invalid argument.: INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+    "400 Request validation failed",
+    "400 Request rejected by the gateway",
+    "request failed: write: connection reset by peer",
+  ])("does not turn ordinary error prose into a request ID: %j", (raw) => {
+    expect(parseAPIError(`API Error: ${raw}`)?.requestId).toBeUndefined();
+    expect(parseRetryAPIError(raw)?.requestId).toBeUndefined();
+  });
+
+  it.each([
+    ["502 upstream error: Req 202610302115A1B2C3D4E5F6", "202610302115A1B2C3D4E5F6"],
+    ["500 Request 1234567890", "1234567890"],
+    ["500 Request ID abcdefgh", "abcdefgh"],
+    ["500 Request-ID: req-12345678", "req-12345678"],
+    ['500 {"request_id":"req_12345678"}', "req_12345678"],
+    ["500 req=abcd1234", "abcd1234"],
+    ["500 Request: abcdefgh", "abcdefgh"],
+    ["400 Request contains an invalid argument. Request ID: req-12345678", "req-12345678"],
+  ])("preserves actual request identifiers and skips earlier prose: %j", (raw, id) => {
+    expect(parseAPIError(`API Error: ${raw}`)?.requestId).toBe(id);
+    expect(parseRetryAPIError(raw)?.requestId).toBe(id);
+  });
+});
+
 describe("compactResendKind", () => {
   it("names context_too_long from either the line code or the session code", () => {
     expect(compactResendKind(CONTEXT_TOO_LONG_CODE, undefined)).toBe(CONTEXT_TOO_LONG_CODE);
@@ -388,5 +419,45 @@ describe("Antigravity quota refusals (#26984, the hub's AgyQuotaText)", () => {
     const info = parseAPIError(`API Error: ${individual}`)!;
     expect(info.reason).toBe(t("lib-usage-limit.short"));
     expect(info.transient).toBe(false);
+  });
+});
+
+describe("runtime_step_desync recognition", () => {
+  const cancelledWithTools =
+    "agent executor error: expected pending tool step at index 13714, got status CORTEX_STEP_STATUS_CANCELED (not run: run_command)";
+  const doneCollision =
+    "agent executor error: expected pending tool step at index 293, got status CORTEX_STEP_STATUS_DONE";
+  const plannerCollision =
+    "agent executor error: expected tool step at index 781, got CORTEX_STEP_TYPE_PLANNER_RESPONSE";
+
+  it("classifies desync errors with API Error prefix or retry form as retryable runtime_step_desync", () => {
+    for (const raw of [cancelledWithTools, doneCollision, plannerCollision]) {
+      expect(runtimeStepDesyncError(raw)).toBe(true);
+      for (const info of [parseAPIError(`API Error: ${raw}`), parseRetryAPIError(raw)]) {
+        expect(info).not.toBeNull();
+        expect(info!.code).toBe(RUNTIME_STEP_DESYNC_CODE);
+        expect(info!.transient).toBe(true);
+        expect(retryable(info!)).toBe(true);
+        expect(info!.reason).toBe(t("lib-api-errors.runtime_step_desync"));
+      }
+    }
+  });
+
+  it("leaves unrelated executor errors and trailing prose alone", () => {
+    expect(runtimeStepDesyncError("agent executor error: something else")).toBe(false);
+    expect(runtimeStepDesyncError(`${cancelledWithTools} extra`)).toBe(false);
+    const generic = parseAPIError("API Error: agent executor error: something else")!;
+    expect(generic.code).toBeUndefined();
+    expect(generic.reason).toBe(t("lib-api-errors.failed"));
+  });
+});
+
+// The hub's own samples (safetyrefusal.Text): the two must not tell the owner different things about one error (#38992).
+describe("a safeguards refusal", () => {
+  it("is the same errors as on the hub", () => {
+    const at = join(__dirname, "../../../server/internal/assistant/safetyrefusal/testdata/texts.json");
+    const { refusals, others } = JSON.parse(readFileSync(at, "utf8")) as { refusals: string[]; others: string[] };
+    expect(refusals.filter((s) => !safeguardsError(s))).toEqual([]);
+    expect(others.filter((s) => safeguardsError(s))).toEqual([]);
   });
 });

@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { composerModes, mockComposerPlacements } from "../../test/composer-placements";
 // A Persona conversation's own approval card is in the chat, above the composer (#4883): its first Bash waited for
 // approval while the card sat only in the closed Needs you tray, and the owner thought the assistant had hung. The
 // card says it waits for the user's approval, Allow ends it, and Needs you still counts it with a row that leads to it.
@@ -6,6 +7,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Interaction, Item, Session } from "../../lib/types";
+import type { Todo } from "../../lib/todos";
 import zh from "../../i18n/locales/zh-Hans/chat-interactions.json";
 import en from "../../i18n/locales/en/chat-interactions.json";
 import ja from "../../i18n/locales/ja/chat-interactions.json";
@@ -26,7 +28,7 @@ vi.mock("../../lib/panel", async (importOriginal) => ({ ...await importOriginal<
 vi.mock("../../lib/router", async (importOriginal) => ({ ...await importOriginal<typeof import("../../lib/router")>(), useRoute: () => ({ name: "persona", sid: "c1" }) }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }) }));
 
-const { ChatView } = await import("./ChatView");
+const { ChatView } = await import("../shell/chat/ChatView");
 const { getState, reset, upsertSession } = await import("../../lib/store");
 const { t } = await import("../../i18n");
 const { ago } = await import("../../lib/format");
@@ -253,6 +255,63 @@ describe("a Persona conversation's own approval card (#4883)", () => {
     expect(card(workerBash.id)).not.toBeNull();
   });
 
+  it.each(["main", "c1"])("keeps a handed-off worker approval out of its origin's pager and card stack (main=%s)", async (main) => {
+    withWorker();
+    upsertSession({ machine_id: "hub", session_id: "current", title: "Supervisor", status: "working", assistant: true, agent: "claude" } as Session);
+    const at = new Date().toISOString();
+    const task: Todo = {
+      id: "review", title: "Check the release", origin: "c1", quiet: true, phase: "pending_review", created_at: at, updated_at: at,
+      supervision: { supervisor: "current", state: "user_check" },
+      delivery: { state: "pr", unblock: "user", gate: "Approve the release" },
+      agents: [{ machine_id: "hub", session_id: "w1", linked_at: at }],
+    };
+    Object.assign(getState(), {
+      assistant: { machine_id: "hub", main, conversations: [] }, todos: [task], interactions: [workerBash],
+    });
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant onToggleSidebar={() => {}} />));
+    await flush();
+    expect(host.querySelector("[data-decision-pager]")).toBeNull();
+    expect(card(workerBash.id)).toBeNull();
+    expect(tray()?.querySelector('[data-tray-entry="needs"] [data-tray-entry-count]')).toBeNull();
+    act(() => tray()!.querySelector<HTMLButtonElement>('[data-tray-entry="running"]')!.click());
+    await flush();
+    expect(tray()?.querySelector('[data-task-slot="task:review"]')?.textContent).toContain(task.title);
+
+    act(() => root.render(<ChatView key="current" mid="hub" sid="current" assistant onToggleSidebar={() => {}} />));
+    await flush();
+    expect(host.querySelector("[data-decision-pager]")?.contains(card(workerBash.id))).toBe(true);
+    expect(tray()?.querySelector('[data-tray-entry="needs"] [data-tray-entry-count]')?.textContent).toBe("1");
+  });
+
+  it.each([
+    { origin: "current", main: "main" },
+    { origin: "dispatch", main: "main" },
+    { origin: "current", main: "c1" },
+  ])("shows the worker approval only in its current supervisor's tab after handback ($origin, $main)", async ({ origin, main }) => {
+    withWorker();
+    upsertSession({ machine_id: "hub", session_id: "current", title: "Supervisor", status: "working", assistant: true, agent: "claude" } as Session);
+    const at = new Date().toISOString();
+    const task: Todo = {
+      id: "release", title: "Check the release", origin, quiet: true, phase: "pending_review", created_at: at, updated_at: at,
+      supervision: { supervisor: "current", state: "user_check" }, delivery: { state: "pr", unblock: "user", gate: "Approve the release" },
+      agents: [{ machine_id: "hub", session_id: "w1", linked_at: at }],
+    };
+    Object.assign(getState(), {
+      assistant: { machine_id: "hub", main, conversations: [] }, todos: [task], interactions: [workerBash],
+    });
+    act(() => root.render(<>
+      <section data-tab="old"><ChatView mid="hub" sid="c1" assistant onToggleSidebar={() => {}} /></section>
+      <section data-tab="current"><ChatView mid="hub" sid="current" assistant onToggleSidebar={() => {}} /></section>
+    </>));
+    await flush();
+    const selector = `[data-card="${workerBash.id}"]`;
+    const needs = '[data-tray-entry="needs"] [data-tray-entry-count]';
+    expect(host.querySelectorAll(`[data-tab="old"] ${selector}`)).toHaveLength(0);
+    expect(host.querySelector(`[data-tab="old"] ${needs}`)).toBeNull();
+    expect(host.querySelectorAll(`[data-tab="current"] [data-decision-pager] ${selector}`)).toHaveLength(1);
+    expect(host.querySelector(`[data-tab="current"] ${needs}`)?.textContent).toBe("1");
+  });
+
   it("dates a card's Needs you row and gives its deadline, as the other rows do (#18758)", async () => {
     withWorker();
     const asked = new Date(Date.now() - 5 * 60_000).toISOString();
@@ -291,7 +350,8 @@ describe("a Persona conversation's own approval card (#4883)", () => {
     expect(host.querySelectorAll("[data-card]")).toHaveLength(2);
   });
 
-  it("reduces the next-unanswered count as either kind of card is answered, then hides it", async () => {
+  it.each(composerModes)("counts unanswered approvals and questions as either is answered (%s)", async (mode) => {
+    mockComposerPlacements(mode);
     withWorker();
     Object.assign(getState(), { interactions: [workerBash, workerQuestion], answered: {} });
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant onToggleSidebar={() => {}} />));
@@ -321,7 +381,8 @@ describe("a Persona conversation's own approval card (#4883)", () => {
     expect(jaTasks.next_unanswered).toBe("次の回答待ち");
   });
 
-  it("ends once allowed, and the chat goes on", async () => {
+  it.each(composerModes)("ends once allowed, and the chat goes on (%s)", async (mode) => {
+    mockComposerPlacements(mode);
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant onToggleSidebar={() => {}} />));
     await flush();
     act(() => button(t("chat-interactions.allow"))!.click());

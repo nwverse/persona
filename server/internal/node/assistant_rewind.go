@@ -22,7 +22,7 @@ import (
 // the first user message (no predecessor anchor) sets PendingRewindReset so the next send starts fresh
 // under the same conversation ID if the manager did not rotate logical segments.
 
-// rewindAssistant handles session.rewind for headless Assistant conversations. The caller holds n.typing.lock(id).
+// rewindAssistant handles session.rewind for headless Assistant conversations. The caller holds n.execution().Writes().Take(id).
 func (n *Node) rewindAssistant(ctx context.Context, id string, o rewindOpts) (map[string]any, error) {
 	if o.Restore != RestoreConversation {
 		return nil, rewindError(rewindUnsupported, "Assistant conversations only support conversation-only rewind.")
@@ -33,6 +33,9 @@ func (n *Node) rewindAssistant(ctx context.Context, id string, o rewindOpts) (ma
 	}
 	if isGuest, _, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
 		return nil, rewindError(rewindUnsupported, "Guest conversations cannot be rewound.")
+	}
+	if n.isVisitorSession(id) || st.Visitor {
+		return nil, rewindError(rewindUnsupported, "Visitor conversations cannot be rewound.")
 	}
 	if n.assistantOrigin(id) == originInbox || st.Origin == originInbox {
 		return nil, rewindError(rewindUnsupported, "Inbox conversations cannot be rewound.")
@@ -60,7 +63,7 @@ func (n *Node) rewindRuntimeAssistant(ctx context.Context, id string, o rewindOp
 		var label string
 		h, label, _ = n.runtimes.belongs(id)
 		if h == nil {
-			return nil, errRuntimeAway(label)
+			return nil, n.runtimeAway(ctx, label)
 		}
 	}
 	h.mu.Lock()
@@ -71,7 +74,7 @@ func (n *Node) rewindRuntimeAssistant(ctx context.Context, id string, o rewindOp
 		return nil, rewindError(rewindUnsupported, "This assistant launcher does not support rewinding.")
 	}
 	// A connected runtime can load and rewind an at-rest (offline-listed) Assistant conversation on demand;
-	// disconnected runtimes already returned errRuntimeAway above (#22457).
+	// disconnected runtimes already returned runtimeAway above (#22457).
 	if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked {
 		return nil, rewindError(rewindBusy, "Wait for the session to become idle before rewinding.")
 	}
@@ -109,21 +112,13 @@ func (n *Node) rewindRuntimeAssistant(ctx context.Context, id string, o rewindOp
 	}
 	cctx, cancel := context.WithTimeout(ctx, rewindTotalLimit)
 	defer cancel()
-	if h.agent() == agyAgent && st.Launcher != "" {
-		ch, err := n.agyChannelForRuntime(cctx, h, st.Launcher)
-		if err != nil {
-			return nil, err
-		}
-		if ch != nil {
-			params["channel"] = ch
-		}
+	if err := n.applyAgySessionParams(cctx, h, id, st.Launcher, params, false, true); err != nil {
+		return nil, err
 	}
 	if h.agent() == agyAgent && st.IsMain && st.RuntimeAssistant && st.Origin != originInbox && st.Guest == nil {
-		profile, err := n.runtimeWriteBoundary(cctx, h, cwd, true)
-		if err != nil {
+		if err := n.applyRuntimeWriteProfile(cctx, h, id, cwd, st, params); err != nil {
 			return nil, err
 		}
-		profile.apply(params, h)
 	}
 	var res map[string]any
 	n.invalidateRuntimeReadFlights(id)
@@ -142,7 +137,7 @@ func (n *Node) rewindRuntimeAssistant(ctx context.Context, id string, o rewindOp
 
 func (n *Node) assistantConversationAgent(ctx context.Context, id string, st sessionState) string {
 	n.mu.Lock()
-	p := n.procs[id]
+	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if p != nil && p.agent != "" {
 		return p.agent
@@ -159,11 +154,11 @@ func (n *Node) assistantConversationAgent(ctx context.Context, id string, st ses
 }
 
 func (n *Node) rewindClaudeAssistant(ctx context.Context, id string, o rewindOpts) (map[string]any, error) {
-	defer n.assistantLife.lock(id)()
+	defer n.assistantExec().Life().Take(id)()
 
 	n.mu.Lock()
-	p := n.procs[id]
-	_, recovering := n.recoveries[id]
+	p := n.processes.Session(id)
+	_, recovering := n.recoveryReg().Get(id)
 	n.mu.Unlock()
 	if recovering {
 		return nil, rewindError(rewindBusy, "Wait for the session to become idle before rewinding.")
@@ -277,7 +272,7 @@ func (n *Node) rewindClaudeAssistant(ctx context.Context, id string, o rewindOpt
 }
 
 // prepareClaudePendingRewind consumes any persisted pending rewind state before spawning a Claude assistant turn.
-// Caller holds n.typing.lock(id) and n.assistantLife.lock(id).
+// Caller holds n.execution().Writes().Take(id) and n.assistantExec().Life().Take(id).
 func (n *Node) prepareClaudePendingRewind(ctx context.Context, id string, p *assistantProc) (round spawnRound, forceFresh bool, backupPath, origPath string, err error) {
 	if n.state == nil {
 		return spawnRound{}, false, "", "", nil
@@ -398,7 +393,7 @@ func (n *Node) claudeAssistantRewindSupported(id, cwd string, st sessionState, p
 	}
 	version := ""
 	n.mu.Lock()
-	if p := n.procs[id]; p != nil && p.alive() {
+	if p := n.processes.Session(id); p != nil && p.alive() {
 		p.mu.Lock()
 		if p.agent == "claude" {
 			version = p.claudeVersion
@@ -428,6 +423,14 @@ func (n *Node) assistantRewindCaps(s *proto.Session, st sessionState, pass *code
 		s.Capabilities = &proto.SessionCapabilities{Read: true, Send: true, Interrupt: true, Approve: true}
 	}
 	s.Capabilities.RewindCode = proto.Bool(false)
+	mode, effort, failed := n.assistantExec().PendingModes(s.SessionID)
+	if mode != "" {
+		s.SetPendingPermission(mode, failed)
+	}
+	if effort != "" {
+		s.PendingEffort = &effort
+		s.EffortChangeFailed = failed
+	}
 	agent := cmp.Or(s.Agent, "claude")
 	if s.IsSubagent || s.Archived {
 		s.Capabilities.Rewind = proto.Bool(false)

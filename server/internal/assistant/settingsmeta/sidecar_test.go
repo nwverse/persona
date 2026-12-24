@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -44,6 +45,18 @@ func TestManagerCatalogCoverage(t *testing.T) {
 	t.Logf("sidecar covers all %d registered keys", len(want))
 }
 
+func TestDaemonAlertTargetsMetadata(t *testing.T) {
+	const key = "assistant.daemon_alert_targets"
+	view, _ := New(true).View()
+	want := assistantwire.SettingMetadata{
+		Key: key, Scope: account, Exposure: advanced, Risk: high, Default: "empty:list",
+		Impact: settings.ManagerEntry(key, nil).About,
+	}
+	if !slices.Contains(view.Entries, want) {
+		t.Errorf("missing expected metadata: %+v", want)
+	}
+}
+
 func TestViewIsDetached(t *testing.T) {
 	sidecar := New(true)
 	first, _ := sidecar.View()
@@ -65,7 +78,7 @@ func managerCatalogKeys(t *testing.T) []assistantwire.SettingKey {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range append(settingsFiles, "../../modapi/owner_utterances.go") {
+	for _, path := range append(settingsFiles, "../../modapi/owner_utterances.go", "../scheduledrun/detach_policy.go") {
 		if strings.HasSuffix(path, "_test.go") {
 			continue
 		}

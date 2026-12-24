@@ -1,5 +1,7 @@
 package prompts
 
+import "strings"
+
 // ChannelMessage is a message the owner sent through a chat app's channel (docs/extensions/channels.md), as it goes into
 // a conversation: a private IM uses channel/message, while a public mention uses channel/mention_message. The wrapper
 // explains where the answer goes and how it shows; origin, gathered context, quotes, forwarded chats and attachments
@@ -14,7 +16,16 @@ type ChannelMessage struct {
 	Asks      bool // what is asked can be answered there
 	// ImagesOut: the chat app gets an answer's pictures on lines of their own as pictures (#11986)
 	ImagesOut bool
-	Public    bool   // a mention in someone else's chat: use the localized public-audience prompt
+	Public    bool // a mention in someone else's chat: use the localized public-audience prompt
+	// OwnerReply: the channel posts the turn's final answer back to the source
+	// chat as the owner themselves: the prompt must say the answer is visible to
+	// the other party, written directly to them, and never re-sent manually to
+	// the same chat.
+	OwnerReply bool
+	// SendTools names the channel's connector send tools that must not be called
+	// again for the same chat when OwnerReply is true; empty keeps the legacy
+	// larkx_send / larkx_send_dm names for backward compatibility.
+	SendTools []string
 	Language  string // English / 日本語; empty is zh-Hans
 	Chat      string // where the owner invoked the mention
 	Topic     string // its topic or thread
@@ -42,6 +53,31 @@ func RenderChannelMessage(m ChannelMessage) string {
 		return render("channel/mention_message", m)
 	}
 	return render("channel/message", m)
+}
+
+// SendToolsList joins the channel's declared send tools with sep, falling back to the legacy
+// larkx send tool names when none were declared so existing templates remain unchanged.
+func (m ChannelMessage) SendToolsList(sep string) string {
+	var cleaned []string
+	for _, tool := range m.SendTools {
+		if t := strings.TrimSpace(tool); t != "" {
+			cleaned = append(cleaned, t)
+		}
+	}
+	if len(cleaned) == 0 {
+		return "larkx_send" + sep + "larkx_send_dm"
+	}
+	return strings.Join(cleaned, sep)
+}
+
+// OwnerReplyChannel reports whether a channel posts the turn's final answer
+// back to the source conversation as the owner themselves by legacy channel id.
+func OwnerReplyChannel(channelID string) bool { return channelID == "larkx" }
+
+// OwnerReplyFor reports whether a channel uses owner-reply wording, either by
+// manifest declaration or legacy channel id.
+func OwnerReplyFor(channelID string, declared bool) bool {
+	return declared || OwnerReplyChannel(channelID)
 }
 
 // ChannelAnswerAgain asks a conversation for the answer a turn from a chat app did not give (it ended with nothing,

@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/update"
 	"testing"
 	"time"
 
@@ -69,6 +70,7 @@ func (s *Service) accepted(ctx context.Context, id, card string) bool {
 // settings keys.
 func (svc *Service) agentArchiveChanges(machine string) map[string]time.Time {
 	out := map[string]time.Time{}
+	defer svc.agentArchives.snapshot.Read()()
 	records := svc.agentArchives.snapshot.Load()
 	if records == nil {
 		return out
@@ -106,3 +108,8 @@ func withKnowledge(s *Service) *Service {
 	s.knowledge = newKnowledge(s, nil)
 	return s
 }
+
+const (
+	deployedCommitsName   = update.DeployedCommitsName
+	deployedCommitsHeader = update.DeployedCommitsHeader
+)

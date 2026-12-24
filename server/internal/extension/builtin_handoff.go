@@ -5,7 +5,6 @@ import (
 	"errors"
 	"reflect"
 	"slices"
-	"time"
 )
 
 // AllowBuiltinHandoff registers this built-in's public ID for a same-ID package
@@ -14,6 +13,43 @@ func (r *Registry) AllowBuiltinHandoff(id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.handoffs[id] = true
+}
+
+// AllowAutoBuiltinHandoff additionally opts this built-in into the hub's
+// unattended first handoff to the official market. It is independent of
+// AllowBuiltinHandoff, which only permits the explicit owner-initiated handoff.
+// Register before Load.
+func (r *Registry) AllowAutoBuiltinHandoff(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.autoHandoffs[id] = true
+}
+
+// PersistedBuiltinRow returns the persisted SourceBuiltin row for id, or nil
+// when no such row exists in the store. The unattended auto-handoff uses it to
+// distinguish a real database installation from a memory-only registration.
+func (r *Registry) PersistedBuiltinRow(ctx context.Context, id string) *Record {
+	if r.store == nil {
+		return nil
+	}
+	rows, err := r.store.Extensions(ctx)
+	if err != nil {
+		return nil
+	}
+	for i := range rows {
+		if rows[i].ID == id && rows[i].Source == SourceBuiltin {
+			return &rows[i]
+		}
+	}
+	return nil
+}
+
+// AutoBuiltinHandoffOptedIn reports the host's explicit automatic-handoff
+// policy for id.
+func (r *Registry) AutoBuiltinHandoffOptedIn(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.autoHandoffs[id]
 }
 
 // CanHandoffBuiltin is the host's declaration for the current built-in. A held
@@ -31,6 +67,13 @@ func builtinOrigin(id string) string { return "builtin:" + id }
 // compiled provider's stored references across the handoff.
 func (row Record) VerifiedBuiltinPredecessor() bool {
 	return row.BuiltinPredecessor && row.hasOfficialMarketKey()
+}
+
+// VerifiedLegacyDataOwner authorizes the predecessor's global, pre-isolation data. The persistent bit is set only
+// by guardHandoff after it found and pinned the authentic old row; NewInstallation is process state and can never
+// prove it. ID == StorageKey keeps this authority in the original installation slot.
+func (row Record) VerifiedLegacyDataOwner() bool {
+	return row.LegacyDataOwner && row.ID == row.StorageKey() && !row.InstalledAt.IsZero() && row.VerifiedBuiltinPredecessor()
 }
 
 // Stored provenance alone cannot authorize a new handoff. The host also
@@ -64,6 +107,56 @@ func (r *Registry) checkHandoffPreview(old *Extension, pv *Preview, requested st
 		}
 	}
 	return nil
+}
+
+// checkAutoHandoffPreview applies the unattended path's stricter policy at plan
+// validation, inside the commit lock. Manual handoff may replace a disabled
+// built-in row and keep it disabled; automatic handoff may only continue a
+// real, enabled, finalized installation that the host explicitly opted in.
+func (r *Registry) checkAutoHandoffPreview(ctx context.Context, old *Extension, pv *Preview, requested string) error {
+	if err := r.checkHandoffPreview(old, pv, requested); err != nil {
+		return err
+	}
+	id := old.Record.ID
+	if !r.autoHandoffs[id] || old.Record.MemoryOnlyBuiltin() || !old.Record.Enabled || old.bootstrapFailed || old.PendingBuiltin != nil ||
+		old.Record.SupersedesPackage() || old.Record.InstalledAt.IsZero() || old.Record.UpdatedAt.IsZero() {
+		return ErrIdentity
+	}
+	if r.keptOff[id] != nil {
+		return ErrIdentity
+	}
+	if hold, ok := r.moduleHolds[id]; ok && hold.off {
+		return ErrIdentity
+	}
+	return r.guardAutoHandoffGrants(ctx, old)
+}
+
+// guardAutoHandoffGrants re-reads the persisted row and confirms the grants the
+// preview and compatibility decision were made against are still the ones in
+// the database. The ordinary guardHandoff pins identity, revision, enabled and
+// configuration; this adds the grant binding the unattended path requires.
+func (r *Registry) guardAutoHandoffGrants(ctx context.Context, old *Extension) error {
+	if r.store == nil {
+		return ErrIdentity
+	}
+	rows, err := r.store.Extensions(ctx)
+	if err != nil {
+		return err
+	}
+	want := old.Record.settingsRow()
+	for _, saved := range rows {
+		if saved.StorageKey() != want.StorageKey() {
+			continue
+		}
+		if saved.Source != SourceBuiltin || saved.ID != want.ID || !saved.Enabled {
+			return ErrIdentity
+		}
+		if saved.GrantedDigest != want.GrantedDigest || !reflect.DeepEqual(saved.Granted, want.Granted) {
+			return ErrSettingsMoved
+		}
+		return nil
+	}
+	return ErrIdentity
 }
 
 // guardHandoff pins the database state to the owner choices being transferred.
@@ -103,17 +196,29 @@ func (r *Registry) guardHandoff(ctx context.Context, old *Extension, row *Record
 			!slices.Equal(saved.DisabledContributions, want.DisabledContributions) || !slices.Equal(saved.PackOff, want.PackOff) {
 			return ErrSettingsMoved
 		}
-		row.ExpectedID, row.ExpectedVersion = saved.ID, saved.Version
-		row.ExpectedSource, row.ExpectedUpdatedAt = saved.Source, saved.UpdatedAt
+		// Only this persisted row can prove continuity. A real built-in row is the original owner; an installed
+		// successor keeps the proof its own verified predecessor committed. The in-memory `want` bit is not enough.
+		row.LegacyDataOwner = want.Source == SourceBuiltin || saved.LegacyDataOwner
+		row.pinBaseline(saved)
 		row.InstalledAt = saved.InstalledAt
 		return nil
 	}
-	if want.Source != SourceBuiltin || !want.InstalledAt.IsZero() {
+	if want.Source != SourceBuiltin || !want.InstalledAt.IsZero() && !want.MemoryOnlyBuiltin() {
 		return ErrIdentity
 	}
+	// No stored predecessor: this is a new installation even when a compiled built-in is serving the slot.
+	row.LegacyDataOwner = false
 	row.ExpectedID, row.ExpectedVersion = "", ""
+	row.ExpectedSource, row.ExpectedOrigin = "", nil
+	row.ExpectedConfig = nil
 	row.NewInstallation = true
-	row.InstalledAt = r.now()
+	if want.InstalledAt.IsZero() {
+		row.InstalledAt = r.now()
+	} else {
+		// A memory-only built-in keeps the runtime generation it started with; the signed package is inserted
+		// as the first real installation row, never as an update to a row that is not there.
+		row.InstalledAt = want.InstalledAt
+	}
 	return nil
 }
 
@@ -187,8 +292,7 @@ func (r *Registry) commitBuiltinRollback(ctx context.Context, old, back *Extensi
 		}
 		return nil, err
 	}
-	row.ExpectedID, row.ExpectedVersion, row.ExpectedSource = "", "", ""
-	row.ExpectedUpdatedAt = time.Time{}
+	row.clearBaseline()
 	back.Record, back.Manifest = row, back.Full.Without(row.DisabledContributions)
 	r.extensions[id] = back
 	delete(r.yielded, id)

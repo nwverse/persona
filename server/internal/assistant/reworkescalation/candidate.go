@@ -1,6 +1,31 @@
 package reworkescalation
 
-import "github.com/nwverse/persona/server/internal/assistant/models"
+import (
+	"context"
+	"fmt"
+
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+// MatchCandidateIndex resolves a dispatch's launcher/model to its ordered tier position. A dispatch records the
+// launcher's resolved spelling while the tier keeps the configured alias, so model identity goes through the same
+// resolver models.keepIndex uses. It returns -1 when the pair is not in the list (an explicit override outside the
+// tier's candidates).
+func MatchCandidateIndex(list []models.TierCandidate, launcher, model string) int {
+	same := func(c models.TierCandidate) bool {
+		if c.Launcher != launcher {
+			return false
+		}
+		return c.Model == model || (c.Model != "" && model != "" && proto.SameLauncherModel(c.Model, model))
+	}
+	for i, c := range list {
+		if same(c) {
+			return i
+		}
+	}
+	return -1
+}
 
 // CandidateAt resolves a strict ordered candidate position to its launch fields. It is the one place the ladder
 // turns nextIndex into a concrete start target, so the root adapter stays a thin call. idx<0 or out of range returns
@@ -44,4 +69,31 @@ func TierList(prof *models.ModelProfile, tier string) []models.TierCandidate {
 // adapter stays a few lines.
 func ResolveCandidate(prof *models.ModelProfile, tier string, idx int) (launcher, model, effort string, ok bool) {
 	return CandidateAt(TierList(prof, tier), idx)
+}
+
+// LegacyPick checks that the explicit launch still names the selected active-profile candidate.
+func LegacyPick(ctx context.Context, c *models.Component, tier string, idx int, launcher, model, effort string) (*models.TierPick, error) {
+	profile, id, err := c.ActiveModelProfile(ctx)
+	if err != nil {
+		return nil, err
+	}
+	list := TierList(profile, tier)
+	l, m, e, ok := CandidateAt(list, idx)
+	if !ok || l == "" || m == "" || l != launcher || m != model || e != effort {
+		return nil, fmt.Errorf("tier %q no longer has the explicit rework candidate at position %d", tier, idx)
+	}
+	pick := &models.TierPick{Name: tier, Profile: id, Active: true, Candidate: idx, Of: len(list),
+		Policy: profile.Tiers[tier].CandidatePolicy, Reason: ReworkEscalatedEvent}
+	pick.Tier.SetFirst(list[idx])
+	return pick, nil
+}
+
+// RecordLegacyPick retains the candidate index for subsequent ladder rounds on the replacement session.
+func RecordLegacyPick(ctx context.Context, c *models.Component, pick models.TierPick, todoID, machine, sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	row := models.ModelRoutingOf(pick, machine)
+	row.TodoID, row.SessionID = todoID, sessionID
+	c.RecordModelRouting(ctx, row)
 }

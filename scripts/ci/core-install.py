@@ -181,6 +181,8 @@ def build_packages(work, env, update_url):
     for binary in sorted(full.iterdir()):
         must(["gzip", "-n", "-9", "-k", str(binary)], 300, "gzip")
     host = str(full / f"personad-{PLAT}")
+    # Informal CI install harness (v0.0.0-ci-* packages), not a release path:
+    # it does not run `personad release policy-check` or publish.sh's gates.
     must([host, "release", "manifest", "--dir", str(full), "--version", version, "--build", build, "--commit", commit,
           "--out", str(full / "latest.json")], 300, "the full manifest", cwd=ROOT, env=env)
     # The core edition: the release's own script, which also checks the two editions against each other.
@@ -301,7 +303,7 @@ def api(machine, method, path, timeout=60):
     """An authenticated request to the hub from inside its machine, with the token of the hub.json the test wrote."""
     post = "--post-data=''" if method == "POST" else ""
     client = "" if path == "/api/v1/health" else (
-        "--header 'X-Persona-Client: core-install/1' --header 'X-Persona-Client-Protocol: 2' "
+        "--header 'X-Persona-Client: core-install/1' --header 'X-Persona-Client-Protocol: 3' "
         "--header 'X-Persona-Min-Hub-Protocol: 1'")
     script = ("TOKEN=\"$(sed -n 's/.*\"token\": *\"\\([^\"]*\\)\".*/\\1/p' ~/.persona/hub.json)\"\n"
               f"wget -qO- {post} {client} --header \"Authorization: Bearer $TOKEN\" 'http://127.0.0.1:18660{path}'\n")
@@ -332,7 +334,7 @@ def call(method, path, body=None, token=None):
         headers["Content-Type"] = "application/json"
     if token:
         headers["Authorization"] = "Bearer " + token
-        headers.update({"X-Persona-Client": "core-install/1", "X-Persona-Client-Protocol": "2",
+        headers.update({"X-Persona-Client": "core-install/1", "X-Persona-Client-Protocol": "3",
                         "X-Persona-Min-Hub-Protocol": "1"})
     request = urllib.request.Request(base + path, data=data, headers=headers, method=method)
     with urllib.request.urlopen(request, timeout=20) as response:

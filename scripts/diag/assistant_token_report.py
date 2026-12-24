@@ -8,8 +8,8 @@ follow-up or scheduled run, a task notice, another conversation's message...). E
 message counts for that round. Paths are transcript files or directories searched for *.jsonl; by default the
 assistant directory's projects under ~/.claude*/projects and $CLAUDE_CONFIG_DIR/projects, plus Codex rollouts under
 $CODEX_HOME (default ~/.codex) whose recorded working directory is ~/.persona/assistant. Pass paths explicitly for a
-different assistant directory. Codex's input is reported net of cache reads, like Persona's usage meter; cache creation
-is unknown rather than zero. If an aggregate includes unknown values, it and its shares are unknown.
+different assistant directory. Codex input excludes cache reads and reported writes, like Persona's usage meter.
+Missing write counts stay unknown. If an aggregate includes unknown values, it and its shares are unknown.
 
 It also sizes each supervision event's text and the part of it that is the general handling manual (#5665).
 
@@ -66,16 +66,17 @@ MANUAL_START = re.compile(r"(?m)^怎么处理")
 
 def default_paths():
     # Claude Code's config directory is not always ~/.claude (CLAUDE_CONFIG_DIR; launchers keep their own).
-    roots = set(glob.glob(os.path.expanduser("~/.claude*/projects")))
+    home = glob.escape(os.path.expanduser("~"))
+    roots = set(glob.glob(os.path.join(home, ".claude*", "projects")))
     if os.environ.get("CLAUDE_CONFIG_DIR"):
         roots.add(os.path.join(os.path.expanduser(os.environ["CLAUDE_CONFIG_DIR"]), "projects"))
     # Claude Code names a project directory after its path with "/" and "." as "-": ~/.persona/assistant ends in
     # "-persona-assistant".
-    return sorted(d for r in roots for d in glob.glob(os.path.join(r, "*-persona-assistant")))
+    return sorted(d for r in roots for d in glob.glob(os.path.join(glob.escape(r), "*-persona-assistant")))
 
 
 def jsonl_files(root, pattern="*.jsonl"):
-    for path in glob.iglob(os.path.join(root, "**", pattern), recursive=True):
+    for path in glob.iglob(os.path.join(glob.escape(root), "**", pattern), recursive=True):
         if os.path.isfile(path):
             yield path
 
@@ -93,9 +94,13 @@ def first_record(path):
     return {}
 
 
+def codex_home():
+    return os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
+
+
 def default_codex_files():
     """Select the assistant's rollouts by their recorded working directory, never all Codex sessions."""
-    home = os.path.expanduser(os.environ.get("CODEX_HOME", "~/.codex"))
+    home = codex_home()
     assistant = os.path.realpath(os.path.expanduser("~/.persona/assistant"))
     for directory in ("sessions", "archived_sessions"):
         for path in jsonl_files(os.path.join(home, directory), "rollout-*.jsonl"):
@@ -137,6 +142,11 @@ def text_blocks(content, kind):
 
 def token_count(value):
     return value if type(value) is int and value >= 0 else None
+
+
+def text_bytes(text):
+    # Count unpaired surrogates by their JSON escape, as request_breakdown.size does.
+    return len(text.encode("utf-8", errors="backslashreplace"))
 
 
 def message_text(entry):
@@ -236,12 +246,12 @@ class Report:
         if not counted:
             return
         self.kinds[kind]["rounds"] += 1
-        self.kinds[kind]["typed_bytes"] += len(text.encode())
+        typed = text_bytes(text)
+        self.kinds[kind]["typed_bytes"] += typed
         if kind == "supervision":
-            body = rest.encode()
             m = MANUAL_START.search(rest)
-            manual = len(rest[m.start():].encode()) if m else 0
-            self.events.append((len(text.encode()), len(body), manual))
+            manual = text_bytes(rest[m.start():]) if m else 0
+            self.events.append((typed, text_bytes(rest), manual))
 
     def add_file(self, path):
         if self.breakdown is not None:
@@ -398,9 +408,12 @@ class Report:
                     target = self.kinds[kind]
                     target["model_calls"] += 1
                     self.conversations[conv]["model_calls"] += 1
-                    self.unknown[kind].add("cache_creation_input_tokens")
                     inp, cached, out = (token_count(last.get(key)) for key in ("input_tokens", "cached_input_tokens", "output_tokens"))
-                    values = {"input_tokens": max(0, inp - cached) if inp is not None and cached is not None else None,
+                    # Older rollouts only support subtracting reads. Keep their write count unknown in the report.
+                    written = token_count(last.get("cache_write_input_tokens", 0))
+                    fresh = None if None in (inp, cached, written) else max(0, inp - cached - written)
+                    values = {"input_tokens": fresh,
+                              "cache_creation_input_tokens": written if "cache_write_input_tokens" in last else None,
                               "cache_read_input_tokens": cached, "output_tokens": out}
                     for key, value in values.items():
                         if value is None:
@@ -491,6 +504,9 @@ def main(argv=None):
     ap.add_argument("--request-breakdown", action="store_true",
                     help="include local source byte inventories and explicit request exports; unknowns are not zero")
     args = ap.parse_args(argv)
+    for position, path in enumerate(args.paths, start=1):
+        if not (os.path.isfile(path) or os.path.isdir(path)):
+            ap.error(f"input {position} must be an existing transcript file or directory")
     try:
         r = Report(args.since, request_breakdown=args.request_breakdown)
     except ValueError as error:

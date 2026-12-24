@@ -724,7 +724,7 @@ func (p rewindPort) Backup(ctx context.Context, cwd, session, ref string) (strin
 
 func (p rewindPort) WorktreeBase(root string) string {
 	h, _ := p.n.hostOfKind("")
-	return filepath.Join(p.n.worktreesDir(h, filepath.Base(filepath.Clean(root))), "forks")
+	return filepath.Join(p.n.localWorkspace().CheckoutsDir(h, filepath.Base(filepath.Clean(root))), "forks")
 }
 
 // listCheckpoints reads the turn refs of a session, oldest first.
@@ -768,6 +768,12 @@ func (n *Node) checkpointRestoreRPC(ctx context.Context, p struct {
 	if p.SessionID == "" || p.Turn <= 0 {
 		return nil, errors.New("checkpoint.restore needs session_id and a positive turn")
 	}
+	if err := n.awaitStateLoaded(ctx); err != nil {
+		return nil, err
+	}
+	if n.isVisitorSession(p.SessionID) {
+		return nil, refusal("visitor_unsupported", "Visitor sessions cannot restore checkpoints.", nil)
+	}
 	return n.restoreCheckpoint(ctx, p.SessionID, p.Turn, p.Cwd)
 }
 
@@ -780,7 +786,7 @@ func (n *Node) forkCheckpoint(ctx context.Context, session string, turn int64, c
 func (n *Node) discardCheckpointWorktree(ctx context.Context, path, branch, root string) (assistantwire.CheckpointDiscardNodeResult, error) {
 	p := proto.ExpandHome(strings.TrimSpace(path), n.home)
 	if filepath.IsAbs(p) {
-		if err := n.guardBackendDeletion(p); err != nil {
+		if err := n.localWorkspace().GuardBackendDeletion(p); err != nil {
 			return assistantwire.CheckpointDiscardNodeResult{}, err
 		}
 	}
@@ -791,6 +797,12 @@ func (n *Node) discardCheckpointWorktree(ctx context.Context, path, branch, root
 func (n *Node) checkpointForkRPC(ctx context.Context, p assistantwire.CheckpointForkNodeRequest) (assistantwire.CheckpointForkNodeResult, error) {
 	if p.SessionID == "" || p.Turn <= 0 {
 		return assistantwire.CheckpointForkNodeResult{}, errors.New("checkpoint.fork needs session_id and a positive turn")
+	}
+	if err := n.awaitStateLoaded(ctx); err != nil {
+		return assistantwire.CheckpointForkNodeResult{}, err
+	}
+	if n.isVisitorSession(string(p.SessionID)) {
+		return assistantwire.CheckpointForkNodeResult{}, refusal("visitor_unsupported", "Visitor sessions cannot fork checkpoints.", nil)
 	}
 	return n.forkCheckpoint(ctx, string(p.SessionID), p.Turn, p.Cwd, p.Branch)
 }

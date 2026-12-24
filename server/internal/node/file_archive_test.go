@@ -2,9 +2,7 @@ package node
 
 import (
 	"archive/tar"
-	"archive/zip"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -12,20 +10,17 @@ import (
 	"errors"
 	"hash/crc32"
 	"io"
-	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 	"unicode/utf16"
 
-	"github.com/klauspost/compress/zstd"
-	"github.com/ulikunitz/xz"
-
+	archiveops "github.com/nwverse/persona/server/internal/node/machineops/local/archive"
+	"github.com/nwverse/persona/server/internal/node/machineops/local/archive/archivetest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -102,6 +97,7 @@ func readAllArchiveEntry(t *testing.T, n *Node, archivePath, cwd, entry, revisio
 // ── archive fixture builders ──────────────────────────────
 
 type testArchiveItem struct {
+	stored    bool
 	name      string
 	isDir     bool
 	isSymlink bool
@@ -113,82 +109,11 @@ type testArchiveItem struct {
 
 func buildZipBytes(t *testing.T, items []testArchiveItem) []byte {
 	t.Helper()
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	for _, it := range items {
-		h := &zip.FileHeader{
-			Name:     it.name,
-			Method:   zip.Deflate,
-			Modified: it.modTime,
-		}
-		switch {
-		case it.isDir:
-			h.SetMode(fs.ModeDir | 0o755)
-			h.Method = zip.Store
-			if !strings.HasSuffix(h.Name, "/") {
-				h.Name += "/"
-			}
-		case it.isSymlink:
-			h.SetMode(fs.ModeSymlink | 0o777)
-			h.Method = zip.Store
-		default:
-			h.SetMode(0o644)
-		}
-		w, err := zw.CreateHeader(h)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if it.isSymlink {
-			if _, err := io.WriteString(w, it.target); err != nil {
-				t.Fatal(err)
-			}
-		} else if !it.isDir && len(it.data) > 0 {
-			if _, err := w.Write(it.data); err != nil {
-				t.Fatal(err)
-			}
-		}
+	entries := make([]archivetest.ZipItem, len(items))
+	for i, it := range items {
+		entries[i] = archivetest.ZipItem{Name: it.name, Stored: it.stored, IsDir: it.isDir, IsSymlink: it.isSymlink, Target: it.target, Encrypted: it.encrypted, Data: it.data, ModTime: it.modTime}
 	}
-	if err := zw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	raw := buf.Bytes()
-	// Patch the encryption bit (bit 0 of general purpose bit flag) in both local and central headers for encrypted items.
-	for _, it := range items {
-		if !it.encrypted {
-			continue
-		}
-		raw = setZipEncryptedFlag(t, raw, it.name)
-	}
-	return raw
-}
-
-func setZipEncryptedFlag(t *testing.T, raw []byte, name string) []byte {
-	t.Helper()
-	out := append([]byte(nil), raw...)
-	nameBytes := []byte(name)
-	found := false
-	// Local file header: PK\x03\x04, flags at +6, nameLen at +26, extraLen at +28, name at +30.
-	for i := 0; i+30+len(nameBytes) <= len(out); i++ {
-		if out[i] == 'P' && out[i+1] == 'K' && out[i+2] == 3 && out[i+3] == 4 {
-			nLen := int(binary.LittleEndian.Uint16(out[i+26 : i+28]))
-			if nLen == len(nameBytes) && bytes.Equal(out[i+30:i+30+nLen], nameBytes) {
-				out[i+6] |= 0x01
-				found = true
-			}
-		}
-		// Central directory header: PK\x01\x02, flags at +8, nameLen at +28, name at +46.
-		if i+46+len(nameBytes) <= len(out) && out[i] == 'P' && out[i+1] == 'K' && out[i+2] == 1 && out[i+3] == 2 {
-			nLen := int(binary.LittleEndian.Uint16(out[i+28 : i+30]))
-			if nLen == len(nameBytes) && bytes.Equal(out[i+46:i+46+nLen], nameBytes) {
-				out[i+8] |= 0x01
-				found = true
-			}
-		}
-	}
-	if !found {
-		t.Fatalf("zip entry %q not found when setting encrypted flag", name)
-	}
-	return out
+	return archivetest.Zip(t, entries)
 }
 
 func buildTarBytes(t *testing.T, items []testArchiveItem) []byte {
@@ -223,53 +148,6 @@ func buildTarBytes(t *testing.T, items []testArchiveItem) []byte {
 		}
 	}
 	if err := tw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return buf.Bytes()
-}
-
-func compressGzip(t *testing.T, data []byte, headerName string, modTime time.Time) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	gw := gzip.NewWriter(&buf)
-	gw.Name = headerName
-	gw.ModTime = modTime
-	if _, err := gw.Write(data); err != nil {
-		t.Fatal(err)
-	}
-	if err := gw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return buf.Bytes()
-}
-
-func compressXZ(t *testing.T, data []byte) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	xw, err := xz.NewWriter(&buf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := xw.Write(data); err != nil {
-		t.Fatal(err)
-	}
-	if err := xw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return buf.Bytes()
-}
-
-func compressZstd(t *testing.T, data []byte) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	zw, err := zstd.NewWriter(&buf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := zw.Write(data); err != nil {
-		t.Fatal(err)
-	}
-	if err := zw.Close(); err != nil {
 		t.Fatal(err)
 	}
 	return buf.Bytes()
@@ -630,11 +508,11 @@ func TestArchiveFormatsListAndEntry(t *testing.T) {
 	}{
 		{"sample.zip", "zip", buildZipBytes(t, items), "src/readme.md", "# Hello\nArchive preview!\n", "text/markdown", true, true, 2},
 		{"sample.tar", "tar", tarRaw, "src/readme.md", "# Hello\nArchive preview!\n", "text/markdown", false, true, 2},
-		{"sample.tar.gz", "tar.gz", compressGzip(t, tarRaw, "", mod), "src/readme.md", "# Hello\nArchive preview!\n", "text/markdown", false, true, 2},
-		{"sample.tgz", "tar.gz", compressGzip(t, tarRaw, "", mod), "src/readme.md", "# Hello\nArchive preview!\n", "text/markdown", false, true, 2},
+		{"sample.tar.gz", "tar.gz", archivetest.Gzip(t, tarRaw, "", mod), "src/readme.md", "# Hello\nArchive preview!\n", "text/markdown", false, true, 2},
+		{"sample.tgz", "tar.gz", archivetest.Gzip(t, tarRaw, "", mod), "src/readme.md", "# Hello\nArchive preview!\n", "text/markdown", false, true, 2},
 		{"sample.tar.bz2", "tar.bz2", tbz2, "docs/guide.md", "# Guide\nHello bzip2 tar!\n", "text/markdown", false, true, 1},
-		{"sample.tar.xz", "tar.xz", compressXZ(t, tarRaw), "src/readme.md", "# Hello\nArchive preview!\n", "text/markdown", false, true, 2},
-		{"sample.tar.zst", "tar.zst", compressZstd(t, tarRaw), "src/readme.md", "# Hello\nArchive preview!\n", "text/markdown", false, true, 2},
+		{"sample.tar.xz", "tar.xz", archivetest.XZ(t, tarRaw), "src/readme.md", "# Hello\nArchive preview!\n", "text/markdown", false, true, 2},
+		{"sample.tar.zst", "tar.zst", archivetest.Zstd(t, tarRaw), "src/readme.md", "# Hello\nArchive preview!\n", "text/markdown", false, true, 2},
 		{"sample.7z", "7z", buildSevenZipBytes(items, false), "src/readme.md", "# Hello\nArchive preview!\n", "text/markdown", false, true, 2},
 		{"sample.rar", "rar", buildRAR5Bytes(items, false, false), "src/readme.md", "# Hello\nArchive preview!\n", "text/markdown", true, true, 2},
 	}
@@ -730,10 +608,10 @@ func TestArchiveSingleCompressedStreams(t *testing.T) {
 		wantEntry string
 		wantBody  string
 	}{
-		{"app.log.gz", "gz", compressGzip(t, payload, "inner.log", mod), "inner.log", string(payload)},
+		{"app.log.gz", "gz", archivetest.Gzip(t, payload, "inner.log", mod), "inner.log", string(payload)},
 		{"notes.txt.bz2", "bz2", singleBZ2, "notes.txt", "hello from bzip2\nline 2\n"},
-		{"data.json.xz", "xz", compressXZ(t, []byte(`{"ok":true}`)), "data.json", `{"ok":true}`},
-		{"trace.txt.zst", "zst", compressZstd(t, payload), "trace.txt", string(payload)},
+		{"data.json.xz", "xz", archivetest.XZ(t, []byte(`{"ok":true}`)), "data.json", `{"ok":true}`},
+		{"trace.txt.zst", "zst", archivetest.Zstd(t, payload), "trace.txt", string(payload)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.file, func(t *testing.T) {
@@ -770,10 +648,10 @@ func TestArchiveEmptyArchives(t *testing.T) {
 	cases := map[string][]byte{
 		"empty.zip":     buildZipBytes(t, nil),
 		"empty.tar":     emptyTar,
-		"empty.tar.gz":  compressGzip(t, emptyTar, "", time.Time{}),
+		"empty.tar.gz":  archivetest.Gzip(t, emptyTar, "", time.Time{}),
 		"empty.tar.bz2": emptyTBZ2,
-		"empty.tar.xz":  compressXZ(t, emptyTar),
-		"empty.tar.zst": compressZstd(t, emptyTar),
+		"empty.tar.xz":  archivetest.XZ(t, emptyTar),
+		"empty.tar.zst": archivetest.Zstd(t, emptyTar),
 		"empty.7z":      buildSevenZipBytes(nil, false),
 		"empty.rar":     buildRAR5Bytes(nil, false, false),
 	}
@@ -888,15 +766,15 @@ func TestArchiveLimitsAndBombs(t *testing.T) {
 	n, home := newArchiveTestNode(t)
 	ctx := context.Background()
 
-	origEntries, origEntryBytes, origTotal := archiveMaxEntries, archiveMaxEntryBytes, archiveMaxTotalReadBytes
+	origEntries, origEntryBytes, origTotal := archiveops.MaxEntries, archiveops.MaxEntryBytes, archiveops.MaxTotalReadBytes
 	t.Cleanup(func() {
-		archiveMaxEntries = origEntries
-		archiveMaxEntryBytes = origEntryBytes
-		archiveMaxTotalReadBytes = origTotal
+		archiveops.MaxEntries = origEntries
+		archiveops.MaxEntryBytes = origEntryBytes
+		archiveops.MaxTotalReadBytes = origTotal
 	})
 
 	// 1. Entry count limit.
-	archiveMaxEntries = 3
+	archiveops.MaxEntries = 3
 	var many []testArchiveItem
 	for i := range 5 {
 		many = append(many, testArchiveItem{name: filepath.ToSlash(filepath.Join("dir", string(rune('a'+i))+".txt")), data: []byte("x")})
@@ -914,8 +792,8 @@ func TestArchiveLimitsAndBombs(t *testing.T) {
 	assertArchiveRPCCode(t, err, proto.CodeArchiveTooLarge)
 
 	// 2. Single-entry decompressed size limit (including single-stream gzip bomb where header size is unknown).
-	archiveMaxEntries = 100
-	archiveMaxEntryBytes = 1024
+	archiveops.MaxEntries = 100
+	archiveops.MaxEntryBytes = 1024
 	bigPayload := bytes.Repeat([]byte("A"), 4096)
 
 	if err := os.WriteFile(filepath.Join(home, "big-entry.zip"), buildZipBytes(t, []testArchiveItem{{name: "huge.txt", data: bigPayload}}), 0o644); err != nil {
@@ -924,7 +802,7 @@ func TestArchiveLimitsAndBombs(t *testing.T) {
 	_, err = n.archiveEntry(ctx, proto.ArchiveEntryRequest{Path: "~/big-entry.zip", Entry: "huge.txt", Length: 512})
 	assertArchiveRPCCode(t, err, proto.CodeArchiveTooLarge)
 
-	if err := os.WriteFile(filepath.Join(home, "bomb.txt.gz"), compressGzip(t, bigPayload, "bomb.txt", time.Time{}), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(home, "bomb.txt.gz"), archivetest.Gzip(t, bigPayload, "bomb.txt", time.Time{}), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	// Listing a single .gz does not decompress it, so listing succeeds while reading catches the bomb.
@@ -950,13 +828,13 @@ func TestArchiveLimitsAndBombs(t *testing.T) {
 	assertArchiveRPCCode(t, readErr, proto.CodeArchiveTooLarge)
 
 	// 3. Total decompressed scan limit (tar.gz compression bomb).
-	archiveMaxEntryBytes = 64 << 10
-	archiveMaxTotalReadBytes = 2048
+	archiveops.MaxEntryBytes = 64 << 10
+	archiveops.MaxTotalReadBytes = 2048
 	bombTar := buildTarBytes(t, []testArchiveItem{
 		{name: "p1.bin", data: bytes.Repeat([]byte{0}, 1500)},
 		{name: "p2.bin", data: bytes.Repeat([]byte{0}, 1500)},
 	})
-	if err := os.WriteFile(filepath.Join(home, "bomb.tar.gz"), compressGzip(t, bombTar, "", time.Time{}), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(home, "bomb.tar.gz"), archivetest.Gzip(t, bombTar, "", time.Time{}), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	_, err = n.archiveList(ctx, proto.ArchiveListRequest{Path: "~/bomb.tar.gz"})
@@ -1072,9 +950,7 @@ func TestArchiveEntryReusesProbedStreamAtOffsetZero(t *testing.T) {
 	if c1.StreamID != probe.StreamID {
 		t.Fatalf("c1.StreamID = %q, want reused probe.StreamID %q", c1.StreamID, probe.StreamID)
 	}
-	n.archiveStreams.mu.Lock()
-	cached := len(n.archiveStreams.streams)
-	n.archiveStreams.mu.Unlock()
+	cached := n.archiveStreams.Len()
 	if cached != 1 {
 		t.Fatalf("cached streams after offset-0 reuse = %d, want 1", cached)
 	}
@@ -1087,9 +963,7 @@ func TestArchiveEntryReusesProbedStreamAtOffsetZero(t *testing.T) {
 	if err != nil || !c2.EOF || string(c1.Data)+string(c2.Data) != body {
 		t.Fatalf("c2 failed: len1=%d len2=%d eof=%v err=%v", len(c1.Data), len(c2.Data), c2.EOF, err)
 	}
-	n.archiveStreams.mu.Lock()
-	cached = len(n.archiveStreams.streams)
-	n.archiveStreams.mu.Unlock()
+	cached = n.archiveStreams.Len()
 	if cached != 0 {
 		t.Fatalf("cached streams after EOF = %d, want 0", cached)
 	}
@@ -1128,78 +1002,10 @@ func TestArchiveEntryDiscardsStaleStreamOnRevisionMismatch(t *testing.T) {
 	})
 	assertArchiveRPCCode(t, err, proto.CodeFileChanged)
 
-	n.archiveStreams.mu.Lock()
-	cached := len(n.archiveStreams.streams)
-	n.archiveStreams.mu.Unlock()
+	cached := n.archiveStreams.Len()
 	if cached != 0 {
 		t.Fatalf("stale stream was not discarded on revision mismatch: cached=%d, want 0", cached)
 	}
-}
-
-func TestArchiveStreamCacheExpiresRemainingTTLAndGuardsTimerIdentity(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var c archiveStreamCache
-		defer c.closeAll()
-
-		var closed1, closed2 atomic.Bool
-		s1 := &archiveStream{path: "/a.zip", revision: "r1", entry: "1", closers: []io.Closer{archiveCloserFunc(func() error { closed1.Store(true); return nil })}}
-		s2 := &archiveStream{path: "/a.zip", revision: "r1", entry: "2", closers: []io.Closer{archiveCloserFunc(func() error { closed2.Store(true); return nil })}}
-
-		c.put(s1)
-		<-time.After(10 * time.Second)
-		c.put(s2)
-
-		// At t=30s (exact archiveStreamTTL for s1), s1 must be evicted while s2 still has 10s left.
-		<-time.After(20 * time.Second)
-		synctest.Wait()
-		if !closed1.Load() {
-			t.Fatal("s1 was not evicted at exact TTL (30s)")
-		}
-		if closed2.Load() {
-			t.Fatal("s2 was evicted prematurely at 20s")
-		}
-
-		// At t=40s (exact archiveStreamTTL for s2), s2 must be evicted (not lingering until t=60s).
-		<-time.After(10 * time.Second)
-		synctest.Wait()
-		if !closed2.Load() {
-			t.Fatal("s2 was not evicted at its remaining TTL (t=40s)")
-		}
-
-		// Timer-identity race: an old AfterFunc callback blocked on c.mu must not clobber a newly armed timer.
-		var closed3, closed4 atomic.Bool
-		s3 := &archiveStream{path: "/b.zip", revision: "r1", entry: "3", closers: []io.Closer{archiveCloserFunc(func() error { closed3.Store(true); return nil })}}
-		s4 := &archiveStream{path: "/b.zip", revision: "r1", entry: "4", closers: []io.Closer{archiveCloserFunc(func() error { closed4.Store(true); return nil })}}
-
-		id3 := c.put(s3)
-		c.mu.Lock()
-		<-time.After(archiveStreamTTL)
-		// Old timer callback has now fired and is waiting on c.mu.Lock().
-		// Simulate take(id3) stopping it and a subsequent put(s4) arming a new timer before the old callback runs.
-		delete(c.streams, id3)
-		if c.timer != nil {
-			c.timer.Stop()
-			c.timer = nil
-		}
-		s4.id = "s4"
-		s4.lastUsed = time.Now()
-		c.streams[s4.id] = s4
-		c.armTimerLocked()
-		newTimer := c.timer
-		c.mu.Unlock()
-
-		synctest.Wait()
-		c.mu.Lock()
-		gotTimer := c.timer
-		c.mu.Unlock()
-		if gotTimer != newTimer {
-			t.Fatalf("stale timer callback clobbered newer timer: got %p, want %p", gotTimer, newTimer)
-		}
-		if closed4.Load() {
-			t.Fatal("s4 was evicted immediately")
-		}
-		_ = closed3.Load()
-	})
 }
 
 func TestNodeServeClosesArchiveStreamsOnExit(t *testing.T) {
@@ -1211,12 +1017,10 @@ func TestNodeServeClosesArchiveStreamsOnExit(t *testing.T) {
 	n.logger = log.New(io.Discard, "", 0)
 
 	var closed atomic.Bool
-	n.archiveStreams.put(&archiveStream{
-		path:     "/demo.zip",
-		revision: "r1",
-		entry:    "hello.txt",
-		closers:  []io.Closer{archiveCloserFunc(func() error { closed.Store(true); return nil })},
-	})
+	n.archiveStreams.Put(archiveops.NewStream(
+		"/demo.zip", "r1", "hello.txt",
+		archiveCloserFunc(func() error { closed.Store(true); return nil }),
+	))
 
 	pr, pw := io.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1235,5 +1039,39 @@ func TestNodeServeClosesArchiveStreamsOnExit(t *testing.T) {
 	}
 	if !closed.Load() {
 		t.Fatal("expected Node.Serve exit to close cached archive streams")
+	}
+}
+
+func TestArchiveZipOffsetReads(t *testing.T) {
+	n, home := newArchiveTestNode(t)
+	payload := append([]byte("%PDF-1.7\n"), bytes.Repeat([]byte{0, 1, 2, 3, 4, 5, 6}, 2048)...)
+	raw := buildZipBytes(t, []testArchiveItem{{name: "stored", stored: true, data: payload}, {name: "deflated", data: payload}})
+	if err := os.WriteFile(filepath.Join(home, "offset.zip"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range []string{"stored", "deflated"} {
+		t.Run(entry, func(t *testing.T) {
+			req := proto.ArchiveEntryRequest{Path: "~/offset.zip", Entry: entry}
+			probe, err := n.archiveEntry(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Revision = probe.Revision
+			req.Length = 53
+			for _, offset := range []int{1, 8192, len(payload) - 5, len(payload)} {
+				req.Offset = int64(offset)
+				chunk, err := n.archiveEntry(t.Context(), req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				end := min(len(payload), offset+req.Length)
+				if chunk.Offset != req.Offset || chunk.Mime != probe.Mime || probe.Mime != "application/pdf" || !bytes.Equal(chunk.Data, payload[offset:end]) || chunk.EOF != (end == len(payload)) {
+					t.Fatalf("offset %d: chunk %+v, probe MIME %q", offset, chunk, probe.Mime)
+				}
+			}
+			req.Offset = int64(len(payload) + 1)
+			_, err = n.archiveEntry(t.Context(), req)
+			assertArchiveRPCCode(t, err, proto.CodeArchiveInvalidEntry)
+		})
 	}
 }

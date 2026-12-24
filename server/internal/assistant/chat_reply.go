@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -141,11 +143,6 @@ type chatSentStore interface {
 	SentAsUsersForArchive(context.Context, string, time.Time, time.Time) ([]db.SentAsUser, error)
 }
 
-// chatReplyRelayOn is assistant.chat_reply_relay in effect with settings cfg: off unless set to true.
-func chatReplyRelayOn(cfg Settings) bool {
-	return cfg.ChatReplyRelay != nil && *cfg.ChatReplyRelay
-}
-
 // dropQueuedChatReplies removes matching chat_reply messages still waiting in relay queues: every one for an empty
 // feed, else only that chat's (with before, only those tied to sends at or before it). One draining at a queue's head is dropped by the drain via chatReplyStale.
 func (s *Service) dropQueuedChatReplies(ctx context.Context, feed string, before time.Time) {
@@ -201,7 +198,7 @@ func (s *Service) chatReplyStale(ctx context.Context, msg relayMsg) bool {
 		return false
 	}
 	cfg := s.settings(ctx)
-	if !chatReplyRelayOn(cfg) {
+	if !relaypriority.ChatReplyRelayOn(cfg.ChatReplyRelay) {
 		return true
 	}
 	if msg.Chat == nil {
@@ -344,7 +341,7 @@ func (s *Service) recordChatReplyTakeover(ctx context.Context, feed string, at, 
 // tellChatWriters takes the batches of new messages the Lark connector handed in a round (people's chats, not a
 // bot's) and tells the conversations that wrote into their chats as the user, in the background (tellChatBatches).
 func (s *Service) tellChatWriters(ctx context.Context, src assistantwire.InboxSource) {
-	if src.ID != migratedConnectorID || chatReplyHinted(s.settings(ctx)) && !chatReplyRelayOn(s.settings(ctx)) {
+	if src.ID != migratedConnectorID || chatReplyHinted(s.settings(ctx)) && !relaypriority.ChatReplyRelayOn(s.settings(ctx).ChatReplyRelay) {
 		return // off and the hint was given: nothing to look at
 	}
 	var batches []connector.InboxThing
@@ -426,7 +423,7 @@ func (s *Service) tellChatBatches(ctx context.Context, batches []connector.Inbox
 		if len(openWriters) == 0 {
 			continue
 		}
-		if !chatReplyRelayOn(cfg) {
+		if !relaypriority.ChatReplyRelayOn(cfg.ChatReplyRelay) {
 			s.hintChatReply(ctx, openWriters[0].session, t)
 			return // one hint is all there is while it is off
 		}
@@ -975,10 +972,4 @@ func chatReplyMsg(c *chatReply, loc *time.Location, lang string, now time.Time) 
 }
 
 // lastRunes is the end of s, at most n characters, starting with … where it was cut.
-func lastRunes(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	return "…" + string(r[len(r)-n+1:])
-}
+func lastRunes(s string, n int) string { return schedule.LastRunes(s, n) }

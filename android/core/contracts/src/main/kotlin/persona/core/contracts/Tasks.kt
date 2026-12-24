@@ -1,5 +1,8 @@
 package persona.core.contracts
 
+import persona.core.contracts.generated.PendingCard
+import persona.core.contracts.generated.PlanPermissionReview
+import persona.core.contracts.generated.TaskPermissionPreview
 import persona.core.contracts.generated.TodoCardLink
 import java.time.Instant
 import java.time.LocalDate
@@ -16,6 +19,9 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
+import persona.core.contracts.generated.CollaborationRoleSlug
+import persona.core.contracts.generated.RolePipelineStageKind
+import persona.core.contracts.generated.RolePipelineSummary
 import persona.core.contracts.generated.TodoDecisionOption
 import persona.core.contracts.generated.TodoCounts
 import persona.core.contracts.generated.TodoBoardProjection
@@ -29,6 +35,13 @@ import persona.core.contracts.generated.TodoWait
 // Tasks dispatched from an assistant conversation (docs/assistant/unified-entry.md; docs/protocol/protocol.md "Tasks and the chat feed"): the plans the
 // assistant hands the user, the todos that are tasks, and the items the hub inserts into a conversation (its feed).
 
+/** Hub hello capability announcing plan permission preview and partial start. */
+const val TASK_PLAN_PERMISSION_PREVIEW_FEATURE = "permissions.task-plan-preview"
+
+/** True when the hub reports a concrete revision and no blocking reason for this task. */
+val TaskPermissionPreview.isReady: Boolean
+    get() = revision.isNotBlank() && reason.isNullOrBlank() && effective.isNotBlank()
+
 @KeepGeneratedSerializer
 @Serializable(with = PlanTaskSerializer::class)
 data class PlanTask(
@@ -39,6 +52,10 @@ data class PlanTask(
     val launcher: String? = null,
     val model: String? = null,
     val permission: String? = null,
+    /** Read-only permission deferral metadata returned when a batch plan partially starts. */
+    @SerialName("permission_deferred") val permissionDeferred: Boolean? = null,
+    @SerialName("permission_confirmation") val permissionConfirmation: TaskPermissionPreview? = null,
+    @SerialName("native_permission") val nativePermission: String? = null,
     val readonly: Boolean? = null,
     val why: String? = null,
     @SerialName("todo_id") val todoId: String? = null,
@@ -61,12 +78,26 @@ data class PlanTask(
     val resolved: TaskResolvedLaunch? = null,
     /** Candidate chosen by hubs that publish dispatch metadata. */
     val dispatch: TaskDispatch? = null,
+    /** Read-only role pipeline spec proposed by the assistant (#35771). */
+    @SerialName("role_pipeline") val rolePipeline: PlanRolePipelineSpec? = null,
     val prerequisites: List<TaskPrerequisite>? = null,
 ) {
     val placementWait get() = queue?.takeIf { it.key == "pending_placement" }?.reason?.takeIf(String::isNotBlank)
     /** The directory's last part: how the user names a project. */
     val project get() = compactFolderName(cwd)
 }
+
+@Serializable
+data class PlanRolePipelineStage(
+    val kind: RolePipelineStageKind? = null,
+    val role: CollaborationRoleSlug? = null,
+)
+
+@Serializable
+data class PlanRolePipelineSpec(
+    val enabled: Boolean = false,
+    val stages: List<PlanRolePipelineStage> = emptyList(),
+)
 
 @Serializable
 data class TaskPrerequisite(
@@ -102,7 +133,19 @@ data class TaskPlan(
     @WireTime @SerialName("created_at") val createdAt: String? = null,
     /** The rule an open plan suggests after three Starts of its kind (#4929): the hub fills it in on every read; null otherwise. */
     val suggestion: RuleSuggestion? = null,
-)
+) {
+    /** True when a started plan still holds tasks deferred by a partial permission start. */
+    val hasDeferredTasks: Boolean
+        get() = state == "started" && tasks.any { it.permissionDeferred == true && it.todoId.isNullOrBlank() }
+
+    /** True while a plan is open or still has deferred tasks waiting for confirmation on this card. */
+    val isPendingStart: Boolean
+        get() = state == "open" || hasDeferredTasks
+
+    /** Number of tasks waiting to start on this plan card. */
+    val pendingTaskCount: Int
+        get() = if (state == "open") tasks.size else tasks.count { it.permissionDeferred == true && it.todoId.isNullOrBlank() }
+}
 
 /** A message card's reply that went out: when, and what it said. */
 data class SentReply(val at: String, val text: String)
@@ -342,10 +385,15 @@ data class Todo(
     /** Server-classified item kind (`"task"` or `"personal"` on GET /api/v1/todos, #26743); null on older hubs. */
     @SerialName("item_type") val itemType: String? = null,
     val prerequisites: List<TaskPrerequisite>? = null,
+    /** Compact role-orchestration pipeline summary (`role_pipeline`); null when absent or on older hubs. */
+    @SerialName("role_pipeline") val rolePipeline: RolePipelineSummary? = null,
+    /** Owning direction conversation (`direction_id`) and effective direction (`effective_direction_id`); null when unset. */
+    @SerialName("direction_id") val directionId: String? = null,
+    @SerialName("effective_direction_id") val effectiveDirectionId: String? = null,
 ) {
     val isDone: Boolean get() = doneAt != null
     /** Closed by cancellation, including the legacy supervision-only representation; never counted as completed (#5732). */
-    val isCancelled: Boolean get() = cancelledAt != null || doneBy == "cancelled" || doneBy == "review" && doneAt != null && supervision?.state == "cancelled"
+    val isCancelled: Boolean get() = cancelledAt != null || doneBy == "cancelled" || doneBy == "review" && supervision?.state == "cancelled"
     val cancellationReason: String? get() = if (isCancelled) cancelledReason ?: doneReason else null
     val activeAgents get() = agents.filter { it.releasedAt == null }
     val currentAgents: List<TodoAgent> get() = activeAgents
@@ -415,6 +463,47 @@ data class DecisionReview(
     @SerialName("dismissal_id") val dismissalId: String? = null,
 )
 
+/**
+ * One screenshot attached to a decision card's visual evidence (`ask.visual_evidence.screenshots`, #38512).
+ * All fields default safely for forward/backward compatibility with older hubs.
+ */
+@Serializable
+data class DecisionVisualScreenshot(
+    val label: String? = null,
+    val caption: String? = null,
+    @SerialName("img_key") val imgKey: String? = null,
+    @SerialName("preview_url") val previewUrl: String? = null,
+    @SerialName("image_url") val imageUrl: String? = null,
+    val unavailable: Boolean = false,
+    @SerialName("rejected_reason") val rejectedReason: String? = null,
+)
+
+/**
+ * One metric comparison row attached to a decision card's visual evidence (`ask.visual_evidence.metrics`, #38512).
+ */
+@Serializable
+data class DecisionVisualMetric(
+    val metric: String = "",
+    val before: String = "",
+    val after: String = "",
+    val delta: String? = null,
+    val status: String? = null,
+)
+
+/**
+ * Structured visual evidence folded into a pending decision card (`ask.visual_evidence`, #38512).
+ * Older hubs omit this field entirely.
+ */
+@Serializable
+data class DecisionVisualEvidence(
+    val screenshots: List<DecisionVisualScreenshot> = emptyList(),
+    val metrics: List<DecisionVisualMetric> = emptyList(),
+    val links: List<TodoCardLink> = emptyList(),
+) {
+    val hasAny: Boolean
+        get() = screenshots.isNotEmpty() || metrics.isNotEmpty() || links.isNotEmpty()
+}
+
 @Serializable
 data class TodoAsk(
     val outcome: String? = null,
@@ -446,7 +535,15 @@ data class TodoAsk(
     val chosen: String? = null,
     @SerialName("resume_terminal") val resumeTerminal: persona.core.contracts.generated.TodoDecisionTerminal? = null,
     @SerialName("terminal_option") val terminalOption: String? = null,
-)
+    /** The hub-declared secondary actions (#24104, schema/wire/card-actions); the menu reads ask_in_direction's target. */
+    val card: PendingCard? = null,
+    /** Optional visual evidence (screenshots, metrics, links) shown on decision cards (#38512). */
+    @SerialName("visual_evidence") val visualEvidence: DecisionVisualEvidence? = null,
+) {
+    /** True when any decision option grants or switches execution permissions and requires full confirmation. */
+    val hasExecutionOffer: Boolean
+        get() = options.orEmpty().any { it.executionPermission != null }
+}
 
 /** Fresh observed facts for one PR of a task (#7935); older hubs omit them. */
 @KeepGeneratedSerializer
@@ -785,7 +882,18 @@ data class AssistantSurfaceStreamEvent(
 
 object PlanTaskSerializer : WireSerializer<PlanTask>(PlanTask.generatedSerializer()) {
     override fun serialize(encoder: Encoder, value: PlanTask) =
-        super.serialize(encoder, value.copy(brief = null, queue = null, resolved = null, dispatch = null, todoWriteSeq = null, prerequisites = null))
+        super.serialize(encoder, value.copy(
+            brief = null,
+            queue = null,
+            resolved = null,
+            dispatch = null,
+            todoWriteSeq = null,
+            prerequisites = null,
+            permissionDeferred = null,
+            permissionConfirmation = null,
+            nativePermission = null,
+            rolePipeline = null,
+        ))
 }
 object TaskPlanSerializer : WireSerializer<TaskPlan>(TaskPlan.generatedSerializer())
 object FeedItemSerializer : WireSerializer<FeedItem>(FeedItem.generatedSerializer())

@@ -7,6 +7,16 @@ import (
 	"github.com/nwverse/persona/server/internal/sessionhost"
 )
 
+// CodeNodeUpdating: a read of a computer (a conversation's history, one of its items, its swarm board, a file's
+// details) while Persona updates the program there (Machine.Deploying, DeployPhase), refused instead of waiting out the
+// read's deadline (#35788): at once while the program restarts, after a short try while it is sent, installed,
+// switched over to or confirmed. 503, retryable, delivered none: nothing was done there, and the same read works once
+// the update ends.
+const CodeNodeUpdating = "node_updating"
+
+// MethodPreviewOpen opens a dev-server preview stream in the computer's headless browser.
+const MethodPreviewOpen = "preview.open"
+
 type Machine struct {
 	ID string `json:"id"`
 	// Manager is the manager it belongs to (docs/assistant/managers.md, "Ownership"); the hub stamps it on what it sends the apps.

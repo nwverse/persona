@@ -186,7 +186,7 @@ func TestTaskLeaderTaskPlanCallEnforcement(t *testing.T) {
 // A worker whose own supervision ledger cannot be stored never starts. The leader is linked directly so its setup
 // does not depend on the deliberately failing worker ledger.
 func TestTaskLeaderWorkerStopsWhenSupervisionCannotBeStored(t *testing.T) {
-	s, f := newQuietServiceOn(t, overrideDB(todoTestDB(t), failingSupervisionStore{}))
+	s, f := newQuietServiceOn(t, overrideDB(todoTestDB(t), &failingSupervisionStore{}))
 	ctx := context.Background()
 	leader, err := s.createTaskTodo(ctx, "leader", "", "conv1", "", "")
 	if err != nil {
@@ -1863,5 +1863,35 @@ func TestLeaderRetryDeliveredIsNotRedeliveredAfterRestart(t *testing.T) {
 		if strings.Contains(m, w.ID) {
 			t.Fatalf("the review the leader took on a retry was delivered again after a restart:\n%s", m)
 		}
+	}
+}
+
+func TestTaskLeaderProposesFindingDropToSupervisor(t *testing.T) {
+	s, f := newQuietService(t)
+	startTaskLeader(t, s, f)
+	w := planWorker(t, s, f, map[string]any{"readonly": true, "multi_issue_report": true})
+	reportFindings(t, s, w, []investigationFinding{investigateLogs})
+	review := func(id string) proto.ToolResult {
+		return s.mcpCall(t.Context(), "box", "s1", "task_review", mustJSON(map[string]any{
+			"todo_id": w.ID, "verdict": "needs_user", "headline": "还要继续排查吗？", "recommend": "保留",
+			"options": []DecisionOption{{Label: "保留", LeadsTo: "继续排查"}, {Label: "放弃", LeadsTo: "停止排查", DropsFindings: []string{id}}},
+		}), false)
+	}
+	if !review("missing").IsError {
+		t.Fatal("leader proposed unknown finding")
+	}
+	if res := review("logs"); res.IsError {
+		t.Fatalf("leader review: %+v", res)
+	}
+	waitFor(t, "finding drop proposal", func() bool {
+		for _, n := range f.notices() {
+			if strings.Contains(n, "drops_findings") && strings.Contains(n, "logs") {
+				return true
+			}
+		}
+		return false
+	})
+	if a := askOf(s, w.ID); a != nil {
+		t.Fatalf("leader bypassed supervisor: %+v", a)
 	}
 }

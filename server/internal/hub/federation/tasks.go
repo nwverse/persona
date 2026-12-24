@@ -39,8 +39,12 @@ func collect(ctx context.Context, readers []Reader) []answer {
 
 func List(w http.ResponseWriter, request *http.Request, page assistantwire.TaskPage, readers []Reader) {
 	answers := collect(request.Context(), readers)
-	result := assistantwire.TaskList{Tasks: []assistantwire.TaskSummary{}}
+	result := assistantwire.WaitingCardList{TaskList: assistantwire.TaskList{Tasks: []assistantwire.TaskSummary{}}}
 	more := false
+	// Every manager must prove it honored include=owner_rows; an older peer that
+	// ignores the parameter returns the default-pure set without the marker, in
+	// which case the merged answer stays unmarked so the reader falls back.
+	ownerRowsHonored := page.OwnerRows()
 	for _, reply := range answers {
 		if reply.Status >= http.StatusMultipleChoices && reply.Status != http.StatusNotModified {
 			maps.Copy(w.Header(), reply.Header)
@@ -48,18 +52,29 @@ func List(w http.ResponseWriter, request *http.Request, page assistantwire.TaskP
 			_, _ = w.Write(reply.Body)
 			return
 		}
-		var list assistantwire.TaskList
+		if page.OwnerRows() && http.Header(reply.Header).Get(assistantwire.TaskOwnerRowsHeader) != "1" {
+			ownerRowsHonored = false
+		}
+		var list assistantwire.WaitingCardList
 		if reply.Status != http.StatusOK || json.Unmarshal(reply.Body, &list) != nil || list.Tasks == nil {
 			apierr.Write(w, http.StatusBadGateway, errors.New("the manager returned an invalid task page"))
 			return
 		}
 		result.Tasks = appendTasks(result.Tasks, reply.manager, list.Tasks)
+		for _, card := range list.Cards { // an older manager sends none: its tasks' details are read one by one
+			card.Manager = reply.manager
+			result.Cards = append(result.Cards, card)
+		}
 		result.Counts.Open += list.Counts.Open
 		result.Counts.Closed += list.Counts.Closed
 		result.Counts.NeedsYou += list.Counts.NeedsYou
 		more = more || list.NextCursor != ""
 	}
 	result.Tasks, result.NextCursor = page.SliceFiltered(result.Tasks, more)
+	result.Cards = assistantwire.CardsOf(result.Tasks, result.Cards)
+	if ownerRowsHonored {
+		w.Header().Set(assistantwire.TaskOwnerRowsHeader, "1")
+	}
 	raw, err := json.Marshal(result)
 	if err != nil {
 		apierr.Write(w, http.StatusBadGateway, err)

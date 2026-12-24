@@ -1,5 +1,6 @@
 import { decisionRelayEchoId } from '../core/FeedTailProtocol';
 import { Wire } from './Wire';
+import { domainDetailRow } from './TaskRouteCompat';
 import type { ClientModel } from './ClientModel';
 import type { HubRepository } from './HubRepository';
 
@@ -40,9 +41,15 @@ export interface BriefRoute {
 }
 
 export function briefRowPath(manager: string, id: string, action: BriefAction): string {
-  const base = action === 'handled' ? '/api/v1/later/' : '/api/v1/todos/';
-  const suffix = action === 'handled' ? '/handled' : action === 'accept' ? '/accept' : '';
-  return base + encodeURIComponent(id) + suffix + (manager ? '?manager=' + encodeURIComponent(manager) : '');
+  if (action === 'handled') {
+    const suffix = '/handled';
+    return '/api/v1/later/' + encodeURIComponent(id) + suffix + (manager ? '?manager=' + encodeURIComponent(manager) : '');
+  }
+  // Domain cutover (#34745 H1): both accept and the completion detail/read and PATCH address the
+  // canonical Core Task twin. The repository's strict pre-handler fallback retries the legacy
+  // /todos pattern once on an N-1 Hub. Completion decodes {task}; the round check reads ask.asked_at.
+  const suffix = action === 'accept' ? '/accept' : '';
+  return '/api/v1/tasks/' + encodeURIComponent(id) + suffix + (manager ? '?manager=' + encodeURIComponent(manager) : '');
 }
 
 function replacing(entries: Record<string,string>, key: string, value: string): Record<string,string> {
@@ -136,7 +143,9 @@ export class BriefRowLedger {
       if (!route.current() || route.blocked(path)) return false;
       if (action === 'complete') {
         // The completion PATCH has no round parameter. Re-read the actual decision before ending it.
-        const live = Wire.object(await repository.call(path,'GET',{},'',route.current),'todo');
+        // The canonical /tasks detail answers {task} (rich detail row incl. ask.asked_at); the
+        // repository's strict fallback may answer the legacy {todo}.
+        const live = domainDetailRow(await repository.call(path,'GET',{},'',route.current)) || {};
         if (!route.current()) return false;
         if (Wire.text(live,'id')!==id || Wire.text(live,'manager',route.manager)!==route.manager) {
           error='request_updated'; return false;
@@ -149,8 +158,10 @@ export class BriefRowLedger {
       }
       const accepted = (result: Record<string,Object>): boolean => {
         if (action!=='complete') return Wire.bool(result,'ok');
-        const todo=Wire.object(result,'todo');
-        return Wire.text(todo,'id')===id && Wire.text(todo,'manager',route.manager)===route.manager && !!Wire.text(todo,'done_at');
+        // /tasks PATCH answers the narrow {task: TaskWritten}; the legacy twin answers {todo}.
+        const row = domainDetailRow(result) || {};
+        return Wire.text(row,'id')===id && Wire.text(row,'manager',route.manager)===route.manager &&
+          (!!Wire.text(row,'done_at') || Wire.bool(row,'done'));
       };
       const body=action==='complete' ? Wire.payload(['done'],[true]) :
         action==='accept' ? Wire.payload(['asked_at'],[round]) : Wire.payload([],[]);

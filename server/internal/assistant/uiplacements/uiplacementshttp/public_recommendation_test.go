@@ -41,8 +41,8 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/conversation.tasks=pinned core/conversation.locate-in-sidebar=pinned core/conversation.session-overview=pinned
 			core/conversation.files=pinned core/conversation.new-chat=pinned core/conversation.share=more core/conversation.find=more
 			core/conversation.knowledge=more core/conversation.ask-on-side=more core/conversation.rename=more
-			core/conversation.export=more core/conversation.archive=more core/conversation.terminal=more
-			core/conversation.compact=more core/conversation.clear=more core/conversation.new-main=more core/conversation.pin=more
+			core/conversation.auto-rename=hidden core/conversation.export=more core/conversation.archive=more core/conversation.terminal=more
+			core/conversation.compact=more core/conversation.new-segment=more core/conversation.clear=more core/conversation.new-main=more core/conversation.pin=more core/conversation.group=hidden
 			core/conversation.mute=more core/conversation.git=more core/conversation.review-changes=more
 			core/conversation.copy-session-id=more core/conversation.delete=more
 			core/conversation.move-direction=more core/conversation.background-activity=more core/conversation.direction-handoff=hidden`},
@@ -58,12 +58,13 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/message.copy=pinned core/message.fork=pinned core/message.quote=pinned core/message.translate=pinned core/message.turn-usage=pinned
 			core/message.pin=more core/message.forward=more core/message.share-image=more core/message.star=more core/message.save-as-prompt=more
 			core/message.edit=pinned core/message.select-text=more core/message.scroll-to-top=pinned core/message.use-as-context=more
-			core/message.rewind-conversation=more core/message.rewind-code=more core/message.delete=more`},
+			core/message.rewind-conversation=more core/message.rewind-code=more core/message.rewind-fork=hidden core/message.add-to-outline=hidden
+			core/message.delete=more`},
 		{"core/message.more", `
 			core/message.read-side-threads=hidden core/message.send-to-parent=hidden core/message.promote-side-question=hidden
 			core/message.publish-review=hidden core/message.pick-for-forward=hidden`},
 		{"core/message.process-blocks", `
-			core/message.thinking-block=pinned core/message.work-steps=pinned core/message.answer-body=pinned
+			core/message.background-activity=hidden core/message.thinking-block=pinned core/message.work-steps=pinned core/message.answer-body=pinned
 			core/message.turn-sources=pinned core/message.turn-changes=pinned`},
 		{"core/message.selection-toolbar", `
 			core/message.selection-copy=pinned core/message.selection-share=pinned core/message.selection-translate=pinned
@@ -72,6 +73,7 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/composer.open-attachments=pinned core/composer.model=pinned module/voice/dictation=pinned core/composer.context-meter=pinned
 			core/composer.attach-local=more core/composer.attach-plan=more core/composer.reference-file=more
 			core/composer.reference-session=more core/composer.reference-skill=more core/composer.permission-mode=pinned core/composer.follow-up-mode=hidden`},
+		{"core/composer.draft-tools", "core/composer.draft-preview=hidden"},
 		{"core/composer.status-bar", `
 			core/composer.status-source=pinned core/composer.status-workspace=pinned core/composer.status-quota=pinned`},
 		{"core/navigation.sidebar-header", `
@@ -85,7 +87,8 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/navigation.conversation-direction-todos=pinned core/navigation.conversation-direction-details=pinned
 			core/navigation.conversation-row-todo-tag=pinned core/navigation.conversation-row-machine=pinned
 			core/navigation.conversation-row-origin=pinned core/navigation.conversation-row-timestamp=pinned
-			core/navigation.conversation-row-secondary-hints=pinned`},
+			core/navigation.conversation-row-secondary-hints=pinned
+			core/navigation.conversation-row-direction-badge=hidden`},
 		{"core/navigation.sidebar-hover-card", `
 			core/navigation.hover-preview=pinned core/navigation.hover-chips=pinned core/navigation.hover-activity=pinned
 			core/navigation.hover-machine=pinned core/navigation.hover-workspace=pinned core/navigation.hover-branch=pinned
@@ -133,7 +136,7 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 		"core/navigation.sidebar-agents", "core/navigation.sidebar-footer", "core/message.more",
 		"core/conversation.header-actions",
 		"core/conversation.header-overflow",
-		"core/composer.attachments-menu", "core/composer.trailing-actions",
+		"core/composer.attachments-menu", "core/composer.trailing-actions", "core/composer.draft-tools",
 		"core/composer.status-bar", "core/conversation.chrome", "core/conversation.task-tray", "core/usage.popover",
 	}
 	webItems := []assistantwire.UIPlacementID{
@@ -145,8 +148,12 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			if !slices.Contains(webRegions, bucket.RegionID) && !slices.Contains(webItems, entry.ID) {
 				continue
 			}
-			if entry.Binding == nil || !slices.Equal(entry.Binding.Hosts, []string{"web"}) {
-				t.Errorf("%s binding = %+v, want Web only", entry.ID, entry.Binding)
+			want := []string{"web"}
+			if entry.ID == "core/navigation.conversation-row-direction-badge" {
+				want = append(want, "android", "harmony", "ios", "macos")
+			}
+			if entry.Binding == nil || !slices.Equal(entry.Binding.Hosts, want) {
+				t.Errorf("%s binding = %+v, want hosts %v", entry.ID, entry.Binding, want)
 			}
 		}
 	}

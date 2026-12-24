@@ -8,14 +8,14 @@ import { api, credentialOwner, enc, getToken, onCredentialChange } from "./api";
 import { formatDate, t } from "../i18n";
 import { parseAPIError } from "./api-errors";
 import { getState, onHubEvent, todosPushed } from "./store";
-import { applySnapshot, clearConversationCardSnapshot } from "./assistant-views";
+import { applySnapshot, clearConversationCardSnapshot } from "./assistant-view-store";
 import type { AssistantView, ViewAction } from "./extension-wire";
 import { afterFirstMessages, isMainFirstScreenPending } from "./first-screen-gate";
 import { isResumed } from "./reconnect";
 import type { TaskBrief } from "./brief";
 import type { RuleSuggestion } from "./rule-suggestion";
 import type { PlanStartView, PlanTaskCoveredBy } from "./plan-start-wire";
-import type { PlanTaskPrerequisite, Todo, TodoAsk } from "./todos";
+import { failedToStart, type PlanTaskPrerequisite, type Todo, type TodoAsk } from "./todos";
 export type { PlanTaskPrerequisite };
 import { BUILTIN_MANAGER, conversationManager, defaultManager, itemHeaders, MANAGER_HEADER, managerHeaderFor, noteConversation, routedConversationManager, stampedHeaders } from "./manager-choice";
 import { currentRoster, initialRosterRead, managerOf } from "./managers";
@@ -86,6 +86,9 @@ export interface PlanTask {
   /** An Agent preset (#2225): a tier of the model profile in use, resolved when the task starts. */
   tier?: string;
   permission?: string;
+  permission_deferred?: boolean;
+  permission_confirmation?: TaskPermissionPreview;
+  native_permission?: string;
   /** The agent starts with Claude Code's ultracode on (#12). On start, `true` / `false` overrides it; left out, the hub keeps the assistant's choice. */
   ultracode?: boolean;
   readonly?: boolean;
@@ -131,6 +134,18 @@ export interface PlanTask {
 export interface PlanStartOptions {
   skipIndices?: number[];
   allowOverlapIndices?: number[];
+  permissions?: TaskPermissionPreview[];
+  startReadyOnly?: boolean;
+  /** Rows the owner starts on their own confirmation although their permission is unverified (owner_confirmable). */
+  confirmUnverified?: number[];
+}
+
+import type { PlanPermissionReview, TaskPermissionPreview } from "./plan-permissions-wire";
+export type { PlanPermissionReview, TaskPermissionPreview };
+export type PlanPermissionPreview = PlanPermissionReview;
+
+export function hasDeferredPlanTasks(plan: TaskPlan): boolean {
+  return plan.state === "started" && plan.tasks.some((task) => task.permission_deferred);
 }
 
 export interface TaskPlan {
@@ -301,6 +316,36 @@ export function feedNotice(it: FeedItem): string | undefined {
  *  it is drawn folded as Persona's (`SentLine`), never as the user's bubble. What the user sent has no `from`. */
 export function sentByPersona(it: FeedItem): boolean {
   return it.kind === "routed" && it.body?.from === "assistant";
+}
+
+const INBOX_AUTO_FORWARD_PREFIX = /^Inbox auto-forward \(([^)]+)\):/;
+
+/** The persisted audit status of an Inbox auto-forward receipt, including historical text-only rows. */
+export function inboxAutoForwardStatus(it: FeedItem): string | undefined {
+  const structured = field(it, "todo_forward_status")?.trim().toLowerCase();
+  if (structured) return structured;
+  const text = field(it, "text") ?? "";
+  return INBOX_AUTO_FORWARD_PREFIX.exec(text)?.[1]?.trim().toLowerCase() || undefined;
+}
+
+/** Whether a feed row is an Inbox auto-forward audit notice (structured body or legacy summary text). */
+export function isInboxAutoForwardFeed(it: FeedItem): boolean {
+  if (!sentByPersona(it)) return false;
+  if (field(it, "todo_forward_status")) return true;
+  return (field(it, "text") ?? "").startsWith("Inbox auto-forward (");
+}
+
+/** Only a delivery the hub confirmed as sent, queued to a working Agent, or resumed is safe to fold as routine
+ *  background activity. Failed, supervisor-fallback, uncertain and unknown/missing outcomes stay visible (#37329). */
+export function isConfirmedInboxAutoForward(it: FeedItem): boolean {
+  switch (inboxAutoForwardStatus(it)) {
+    case "forwarded":
+    case "queued":
+    case "resumed":
+      return true;
+    default:
+      return false;
+  }
 }
 
 /** `routed`: the hub relayed an answer of the user's to the task's agent (a decision option, a recommendation, or a
@@ -484,6 +529,7 @@ export interface FeedTail {
 // A live item or Today's card can arrive before the first HTTP snapshot. Null marks a legacy snapshot.
 const feedReads = new Map<string, FeedTail | null>();
 const clearFloors = new Map<string, bigint>();
+const clearFloorListeners = new Set<(conversation: string, floorAt: number) => void>();
 let clearScope = conversationDeletionScope();
 function feedClearFloor(conversation: string) {
   if (clearScope !== conversationDeletionScope()) {
@@ -492,6 +538,18 @@ function feedClearFloor(conversation: string) {
     clearScope = conversationDeletionScope();
   }
   return clearFloors.get(conversation);
+}
+
+/** The authoritative clear boundary of a conversation in epoch milliseconds, or undefined when none is known. */
+export function feedClearFloorAt(conversation: string): number | undefined {
+  const floor = feedClearFloor(conversation);
+  return floor === undefined ? undefined : Number(floor / 1_000_000n);
+}
+
+/** Called when a conversation's authoritative clear floor advances (from a feed page or a local clear). */
+export function onFeedClearFloor(listener: (conversation: string, floorAt: number) => void): () => void {
+  clearFloorListeners.add(listener);
+  return () => { clearFloorListeners.delete(listener); };
 }
 
 /** Reset the default and expanded cursors and snapshots when a newer clear boundary becomes known. */
@@ -509,6 +567,7 @@ export function setFeedClearFloor(conversation: string, at: string) {
   const after = (st.feeds[conversation] ?? []).filter((item) => (timeNs(item.at) ?? 0n) > next);
   feedChars.set(`after:${conversation}`, after.reduce((sum, item) => sum + feedItemChars(item), 0));
   set({ feeds: { ...st.feeds, [conversation]: after }, beforeClearFeeds, taskCards });
+  for (const listener of [...clearFloorListeners]) listener(conversation, Number(next / 1_000_000n));
 }
 let feedRevision = 0;
 let feedEpoch = 0;
@@ -553,12 +612,12 @@ export function capPlans(plans: Record<string, TaskPlan>, max = MAX_PLANS): Reco
   if (entries.length <= max) return plans;
   // An open plan may still be waiting for the user to start it. Unknown states are protected too; only plans already
   // started or dismissed are safe to evict, and the map may exceed max when there are not enough of those.
-  const evictable = entries.filter(([, plan]) => plan.state === "started" || plan.state === "dismissed");
+  const evictable = entries.filter(([, plan]) => (plan.state === "started" && !hasDeferredPlanTasks(plan)) || plan.state === "dismissed");
   const protectedCount = entries.length - evictable.length;
   const keepEnded = Math.max(0, max - protectedCount);
-  const endedIds = new Set(evictable.slice(-keepEnded).map(([id]) => id));
+  const endedIds = new Set(evictable.slice(evictable.length - keepEnded).map(([id]) => id));
   const kept = entries.filter(([id, plan]) =>
-    plan.state === "open" || (plan.state !== "started" && plan.state !== "dismissed") || endedIds.has(id));
+    hasDeferredPlanTasks(plan) || (plan.state !== "started" && plan.state !== "dismissed") || endedIds.has(id));
   if (kept.length === entries.length) return plans;
   return Object.fromEntries(kept);
 }
@@ -668,7 +727,7 @@ function received(items: FeedItem[], plans?: Record<string, TaskPlan>, beforeCle
       const plan = itemPlan(it);
       const live = plan && currentPlans[plan.id];
       // A standalone feed update can recover a decision without the separate task_plan event.
-      if (plan && (plan.state === "started" || plan.state === "dismissed") && (!live || (!history && live.state === "open"))) {
+      if (plan && (plan.state === "started" || plan.state === "dismissed") && (!live || (!history && (live.state === "open" || hasDeferredPlanTasks(live))))) {
         currentPlans = mergePlans(currentPlans, {
           [plan.id]: { ...plan, manager: live?.manager ?? draftOwners.get(it) ?? defaultManager() },
         });
@@ -870,7 +929,7 @@ function applyFeedPage(conversation: string, res: FeedPage, readingAt: number, o
     const current = new Set(res.pending_plan_ids);
     const plans = { ...st.plans };
     for (const [id, plan] of Object.entries(plans)) {
-      if (plan.manager === manager && plan.state === "open" && !current.has(id) && (planRevisions.get(id) ?? 0) <= readingAt) delete plans[id];
+      if (plan.manager === manager && (plan.state === "open" || hasDeferredPlanTasks(plan)) && !current.has(id) && (planRevisions.get(id) ?? 0) <= readingAt) delete plans[id];
     }
     set({ plans });
   }
@@ -1063,7 +1122,7 @@ export const acceptBrief: typeof import("./accept-brief").acceptBrief = (...args
  * — its plan's, while it has no agent. Undefined while it may still start.
  */
 export function startFailure(todo: Todo, plans: Record<string, TaskPlan>): string | undefined {
-  if (todo.start_error) return todo.start_error;
+  if (todo.start_error) return failedToStart(todo) ? todo.start_error : undefined;
   if ((todo.agents ?? []).length > 0 || !todo.plan_id) return undefined;
   return plans[todo.plan_id]?.tasks.find((t) => t.todo_id === todo.id)?.error || undefined;
 }
@@ -1074,7 +1133,7 @@ export function startFailure(todo: Todo, plans: Record<string, TaskPlan>): strin
  * A to-do nobody dispatched (`todo_create`, a leader's piece, one made by hand) is not starting: it is "Not started".
  */
 export function startInFlight(todo: Todo, plans: Record<string, TaskPlan>): boolean {
-  if (todo.done_at || startFailure(todo, plans)) return false;
+  if (todo.done_at || todo.start_error || startFailure(todo, plans)) return false;
   if (todo.plan_id) return true;
   return Object.values(plans).some((p) => p.state !== "dismissed" && p.tasks.some((t) => t.todo_id === todo.id && !t.error));
 }
@@ -1096,7 +1155,23 @@ export function setRoute(conversation: string, todoId: string | null, askedAt?: 
   set({ routes });
 }
 
-/** Sends text straight to a task, loading the mutation path only when the owner uses it. */
+/** Keep the lazy module so a warmed reply starts its request in the Send handler (#33046). */
+let feedActions: typeof import("./feed-actions") | undefined;
+let feedActionsLoad: Promise<typeof import("./feed-actions")> | undefined;
+
+/** Load the route while the owner can compose a reply. Send can retry a failed preload. */
+export function preloadRoutedAnswer() {
+  if (!feedActionsLoad) {
+    feedActionsLoad = import("./feed-actions");
+    void feedActionsLoad.then(
+      (actions) => { feedActions = actions; },
+      () => { feedActionsLoad = undefined; },
+    );
+  }
+  return feedActionsLoad;
+}
+
+/** Sends text straight to a task. */
 export async function sendRouted(conversation: string, text: string, decision?: { todoId: string; askedAt: string; manager?: string; verification?: boolean }): Promise<boolean> {
   return (await sendRoutedAnswer(conversation, text, decision)) !== undefined;
 }
@@ -1111,7 +1186,8 @@ export function sendRoutedAnswer(conversation: string, text: string, decision?: 
     setRoute(conversation, null);
     return Promise.resolve(undefined);
   }
-  return import("./feed-actions").then((m) => m.sendRoutedAnswer(conversation, text, decision, route, owner, token));
+  if (feedActions) return feedActions.sendRoutedAnswer(conversation, text, decision, route, owner, token);
+  return preloadRoutedAnswer().then((m) => m.sendRoutedAnswer(conversation, text, decision, route, owner, token));
 }
 
 export function feedItemManager(card: FeedItem): string | undefined {
@@ -1156,18 +1232,39 @@ export interface QuickResult {
   place?: string;
 }
 
+export type AutoSectionKind = "auto" | "reference" | "summary" | "none";
+
 export type DisplayLine =
   | { kind: "chat"; id: string; line: ChatLine }
   | { kind: "feed"; id: string; item: FeedItem }
   | { kind: "quick"; id: string; result: QuickResult }
   | { kind: "day"; id: string; date: Date }
-  | { kind: "auto_section"; id: string; divider: ReactElement };
+  | { kind: "auto_section"; id: string; divider: ReactElement; sectionKind?: AutoSectionKind };
+
+/** The timestamp used to place feed cards before a chat line. */
+function inputTimestamp(line: ChatLine): string | undefined {
+  if (line.kind === "supervision") return line.lines.map(inputTimestamp).find((at) => at !== undefined);
+  if (line.kind === "background_fold") return line.item.ts ?? undefined;
+  if (line.kind !== "segment" || !line.seg.user?.ts) return undefined;
+  return line.seg.user.ts;
+}
 
 /** When the user sent the line's message (feed items go before the first message sent after them). */
 function inputTime(line: ChatLine): number | undefined {
-  if (line.kind === "supervision") return line.lines.map(inputTime).find((at) => at !== undefined);
-  if (line.kind !== "segment" || !line.seg.user?.ts) return undefined;
-  return Date.parse(line.seg.user.ts);
+  const at = inputTimestamp(line);
+  if (at === undefined) return undefined;
+  return Date.parse(at) || undefined;
+}
+
+/** Full-precision ordering key. `timeNs` understands the hub's RFC3339 timestamps; Date.parse remains the fallback for
+ *  other date spellings. Millisecond rounding otherwise puts a card and a round that share a millisecond on the wrong
+ *  side of each other (#37330). */
+function timeKey(at?: string | null): bigint | undefined {
+  if (!at) return undefined;
+  const ns = timeNs(at);
+  if (ns !== null) return ns;
+  const ms = Date.parse(at);
+  return Number.isNaN(ms) ? undefined : BigInt(ms) * 1_000_000n;
 }
 
 /** When a line happened, for the day lines. */
@@ -1178,6 +1275,7 @@ function lineTime(l: DisplayLine): number | undefined {
     case "chat": {
       const c = l.line;
       if (c.kind === "supervision") return inputTime(c);
+      if (c.kind === "background_fold") return Date.parse(c.item.ts ?? c.item.fold?.until ?? "") || undefined;
       if (c.kind === "segment") return Date.parse(c.seg.user?.ts ?? c.seg.start ?? "") || undefined;
       if (c.kind === "notice" || c.kind === "apiError" || c.kind === "compact") return Date.parse(c.item.ts ?? "") || undefined;
       return undefined;
@@ -1219,12 +1317,19 @@ export function loadedFrom(items: Item[]): number | undefined {
 export function displayLines(lines: ChatLine[], all: FeedItem[], from?: number): DisplayLine[] {
   // the hand-offs the task cards take in are drawn there, not among the lines (#1542); how a task goes on is its row (#8237)
   const feed = drawnFeed(shownFeed(all)).filter((it) => from === undefined || !(Date.parse(it.at) < from));
+  const feedTimes = feed.map((it) => timeKey(it.at));
   const out: DisplayLine[] = [];
   let next = 0;
-  for (const line of lines) {
-    const at = inputTime(line);
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+    const line = lines[lineIndex]!;
+    const at = timeKey(inputTimestamp(line));
     if (at !== undefined) {
-      while (next < feed.length && Date.parse(feed[next].at) < at) {
+      // Two adjacent background rounds can share a timestamp after compression. A card at that instant belongs
+      // between them rather than after the second one; strict ordering is kept for every other line kind.
+      const tiesBeforeFold = line.kind === "background_fold" && lines[lineIndex - 1]?.kind === "background_fold";
+      while (next < feed.length) {
+        const feedAt = feedTimes[next];
+        if (feedAt === undefined || !(feedAt < at || (tiesBeforeFold && feedAt === at))) break;
         out.push({ kind: "feed", id: "feed-" + feed[next].id, item: feed[next] });
         next++;
       }

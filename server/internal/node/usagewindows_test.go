@@ -9,168 +9,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func init() {
-	agyLocalUserStatus = func() (agyUserIdentity, bool) { return agyUserIdentity{}, false }
-}
-
-func usageFixture(t *testing.T, name string) []byte {
-	t.Helper()
-	b, err := os.ReadFile(filepath.Join("testdata", "usagewindows", name))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return b
-}
-
-func TestLastCodexSampleTakesTheNewestOfCodexsOwnLimit(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "rollout.jsonl")
-	if err := os.WriteFile(path, usageFixture(t, "codex-rollout.jsonl"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	s, ok := lastCodexSample(path)
-	if !ok {
-		t.Fatal("no sample")
-	}
-	// the 08:20 event is another limit ("premium") and the 08:30 one is the newest of Codex's own
-	if want := time.Date(2026, 11, 4, 8, 30, 0, 0, time.UTC); !s.at.Equal(want) {
-		t.Errorf("sampled at %v, want %v", s.at, want)
-	}
-	if s.plan != "plus" || len(s.windows) != 2 {
-		t.Fatalf("plan %q windows %+v", s.plan, s.windows)
-	}
-	w := s.windows[0]
-	if w.Label != "5h" || w.WindowMinutes != 300 || w.UsedPercent != 42.5 || w.ResetsAt == nil || w.ResetsAt.Unix() != 1793780000 {
-		t.Errorf("5h window = %+v", w)
-	}
-	if w := s.windows[1]; w.Label != "7d" || w.UsedPercent != 61 {
-		t.Errorf("7d window = %+v", w)
-	}
-}
-
-func TestLastCodexSampleWeeklyOnlyAccount(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "rollout.jsonl")
-	if err := os.WriteFile(path, usageFixture(t, "codex-weekly-only.jsonl"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	s, ok := lastCodexSample(path)
-	if !ok || s.plan != "pro" || len(s.windows) != 1 || s.windows[0].Label != "7d" || s.windows[0].UsedPercent != 16 {
-		t.Fatalf("got %+v %v", s, ok)
-	}
-}
-
-func TestParseCodexRateLimitsIgnoresWhatIsNotAWindow(t *testing.T) {
-	for name, line := range map[string]string{
-		"no windows":    string(usageFixture(t, "codex-no-windows.jsonl")),
-		"not token":     `{"timestamp":"2026-11-04T09:00:00.000Z","type":"event_msg","payload":{"type":"agent_message","rate_limits":{"limit_id":"codex","primary":{"used_percent":1,"window_minutes":300}}}}`,
-		"no length":     `{"timestamp":"2026-11-04T09:00:00.000Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":1}}}}`,
-		"bad timestamp": `{"timestamp":"yesterday","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":1,"window_minutes":300}}}}`,
-		"not json":      `{"rate_limits": nope`,
-	} {
-		if s, ok := parseCodexRateLimits([]byte(line)); ok {
-			t.Errorf("%s: parsed %+v", name, s)
-		}
-	}
-	// a limit without an id is Codex's own (older Codex versions)
-	line := `{"timestamp":"2026-11-04T09:00:00.000Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":-3,"window_minutes":300,"resets_at":0}}}}`
-	s, ok := parseCodexRateLimits([]byte(line))
-	if !ok || s.windows[0].UsedPercent != 0 || s.windows[0].ResetsAt != nil {
-		t.Errorf("no id: %+v %v", s, ok)
-	}
-}
-
-func TestParseCodexRateLimitsCapsOverusedAtAHundred(t *testing.T) {
-	line := `{"timestamp":"2026-11-04T09:00:00.000Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":130,"window_minutes":300}}}}`
-	s, ok := parseCodexRateLimits([]byte(line))
-	if !ok || s.windows[0].UsedPercent != 100 {
-		t.Errorf("got %+v %v", s, ok)
-	}
-}
-
-func TestLastCodexSampleReadsOnlyTheTailAndSkipsTheCutLine(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "rollout.jsonl")
-	old := `{"timestamp":"2026-11-03T08:00:00.000Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":1,"window_minutes":300}}}}` + "\n"
-	pad := `{"timestamp":"2026-11-04T08:00:00.000Z","type":"response_item","payload":{"text":"` + strings.Repeat("x", usageWindowsTail) + `"}}` + "\n"
-	if err := os.WriteFile(path, []byte(old+pad), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if s, ok := lastCodexSample(path); ok {
-		t.Errorf("found %+v beyond the tail", s)
-	}
-	// a sample after the long line is found though the line before the tail's start is cut
-	newer := strings.Replace(old, "2026-11-03", "2026-11-04", 1)
-	if err := os.WriteFile(path, []byte(old+pad+newer), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if s, ok := lastCodexSample(path); !ok || s.at.Day() != 4 {
-		t.Errorf("got %+v %v", s, ok)
-	}
-}
-
-func TestParseClaudeStatusLimits(t *testing.T) {
-	now := time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC)
-	mod := now.Add(-time.Minute)
-	a, ok := parseClaudeStatusLimits(usageFixture(t, "claude-statusline.json"), mod, now.Add(-100*24*time.Hour))
-	if !ok || a.Provider != "claude" || a.Name != "Claude" || !a.SampledAt.Equal(mod) || len(a.Windows) != 2 {
-		t.Fatalf("got %+v %v", a, ok)
-	}
-	if w := a.Windows[0]; w.Label != "5h" || w.UsedPercent != 23.5 || w.ResetsAt == nil || w.ResetsAt.Unix() != 1793780000 {
-		t.Errorf("5h = %+v", w)
-	}
-	if w := a.Windows[1]; w.Label != "7d" || w.UsedPercent != 41 {
-		t.Errorf("7d = %+v", w)
-	}
-
-	// only rate_limits, a string time and milliseconds; the gateway's spend_limit is not a window
-	a, ok = parseClaudeStatusLimits(usageFixture(t, "claude-rate-limits-only.json"), mod, now.Add(-100*24*time.Hour))
-	if !ok || len(a.Windows) != 2 {
-		t.Fatalf("got %+v %v", a, ok)
-	}
-	if got := a.Windows[0].ResetsAt; got == nil || !got.Equal(time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)) {
-		t.Errorf("RFC 3339 resets_at = %v", got)
-	}
-	if got := a.Windows[1].ResetsAt; got == nil || got.Unix() != 1794300000 {
-		t.Errorf("millisecond resets_at = %v", got)
-	}
-
-	for name, in := range map[string]string{
-		"no field":   `{"model":{}}`,
-		"no percent": `{"rate_limits":{"five_hour":{"resets_at":1793780000}}}`,
-		"not json":   `statusline`,
-		"empty":      `{"rate_limits":{}}`,
-	} {
-		if a, ok := parseClaudeStatusLimits([]byte(in), mod, now); ok {
-			t.Errorf("%s: parsed %+v", name, a)
-		}
-	}
-}
-
-func TestParseClaudeStatusLimitsCapsOverusedAtAHundred(t *testing.T) {
-	now := time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC)
-	in := `{"rate_limits":{"five_hour":{"used_percentage":130},"seven_day":{"used_percentage":100}}}`
-	a, ok := parseClaudeStatusLimits([]byte(in), now.Add(-time.Minute), now)
-	if !ok || len(a.Windows) != 2 || a.Windows[0].UsedPercent != 100 || a.Windows[1].UsedPercent != 100 {
-		t.Errorf("got %+v %v", a, ok)
-	}
-}
-
-func TestWindowsThatAlreadyResetAreDropped(t *testing.T) {
-	now := time.Unix(1794000000, 0)
-	past, future := now.Add(-time.Minute), now.Add(time.Hour)
-	got := liveWindows([]proto.UsageWindow{
-		{Label: "7d", WindowMinutes: 10080, UsedPercent: 50, ResetsAt: &future},
-		{Label: "5h", WindowMinutes: 300, UsedPercent: 90, ResetsAt: &past},
-		{Label: "1h", WindowMinutes: 60, UsedPercent: 5},
-	}, now)
-	if len(got) != 2 || got[0].Label != "1h" || got[1].Label != "7d" {
-		t.Errorf("got %+v", got)
-	}
-}
 
 // rolloutAt writes a rollout of a Codex home for today, with the given lines.
 func rolloutAt(t *testing.T, home string, mtime time.Time, id string, lines ...string) {
@@ -269,58 +115,6 @@ func TestUsageSnapshotKeepsTheLastSampleAndHonoursTheOffSwitch(t *testing.T) {
 	}
 }
 
-func TestMergeUsageForgetsSamplesOlderThanThreeDays(t *testing.T) {
-	now := time.Now()
-	kept := map[string]proto.UsageNodeAccount{
-		"fresh": {UsageAccount: proto.UsageAccount{Name: "a", SampledAt: now.Add(-time.Hour)}},
-		"old":   {UsageAccount: proto.UsageAccount{Name: "b", SampledAt: now.Add(-usageWindowsMaxAge - time.Minute)}},
-	}
-	found := map[string]proto.UsageNodeAccount{"fresh": {UsageAccount: proto.UsageAccount{Name: "a2", SampledAt: now}}}
-	got := mergeUsage(kept, found, now)
-	if len(got) != 1 || got["fresh"].Name != "a2" {
-		t.Errorf("got %+v", got)
-	}
-}
-
-func TestMergeUsageKeepsLauncherIdentityUntilStatusSucceeds(t *testing.T) {
-	now := time.Now().UTC()
-	sourceA, sourceB := agyUsagePrefix+"agy-a", agyUsagePrefix+"agy-b"
-	sample := func(source, name, plan, key string, at time.Time, used float64) proto.UsageNodeAccount {
-		return proto.UsageNodeAccount{
-			UsageAccount: proto.UsageAccount{
-				Provider: "agy", Name: name, Plan: plan, SampledAt: at,
-				Windows: []proto.UsageWindow{{WindowMinutes: 300, UsedPercent: used}},
-			},
-			SourceKey: source, AccountKey: key,
-		}
-	}
-	aliceKey, bobKey := codexUsageKey("agy:alice@example.com"), codexUsageKey("agy:bob@example.com")
-	kept := map[string]proto.UsageNodeAccount{
-		sourceA: sample(sourceA, "alice@example.com", "Pro", aliceKey, now.Add(-time.Minute), 10),
-	}
-	found := map[string]proto.UsageNodeAccount{
-		sourceA: sample(sourceA, "Antigravity", "", "", now, 30),
-		sourceB: sample(sourceB, "Antigravity", "", "", now, 50),
-	}
-	refreshed := mergeUsage(kept, found, now)
-	if got := refreshed[sourceA]; got.Name != "alice@example.com" || got.Plan != "Pro" || got.AccountKey != aliceKey ||
-		!got.SampledAt.Equal(now) || len(got.Windows) != 1 || got.Windows[0].UsedPercent != 30 {
-		t.Fatalf("expected previous identity with fresh windows, got %+v", got)
-	}
-	if got := refreshed[sourceB]; got.Name != "Antigravity" || got.Plan != "" || got.AccountKey != "" {
-		t.Fatalf("identity leaked to a different launcher: %+v", got)
-	}
-
-	switchedAt := now.Add(time.Minute)
-	switched := mergeUsage(refreshed, map[string]proto.UsageNodeAccount{
-		sourceA: sample(sourceA, "bob@example.com", "", bobKey, switchedAt, 20),
-	}, switchedAt)
-	if got := switched[sourceA]; got.Name != "bob@example.com" || got.Plan != "" || got.AccountKey != bobKey ||
-		!got.SampledAt.Equal(switchedAt) || len(got.Windows) != 1 || got.Windows[0].UsedPercent != 20 {
-		t.Fatalf("expected switched identity and windows, got %+v", got)
-	}
-}
-
 func TestUsageSnapshotWithNothingToReadAnswersAnEmptyList(t *testing.T) {
 	n := &Node{home: t.TempDir(), dir: t.TempDir()}
 	if snap := n.usageSnapshot(); !snap.Enabled || snap.Accounts == nil || len(snap.Accounts) != 0 {
@@ -329,8 +123,9 @@ func TestUsageSnapshotWithNothingToReadAnswersAnEmptyList(t *testing.T) {
 }
 
 func TestCodexUsageRefreshPrefersAccountBoundWindowsAndFallsBackBySource(t *testing.T) {
-	useFakeCodexUsageApp(t)
+	codexCLI := useFakeCodexUsageApp(t)
 	n, _ := testNode(t)
+	n.usageWin.codexCLI = codexCLI
 	n.dir = t.TempDir()
 	n.codices = newCodexRegistry()
 	legacyHome := t.TempDir()
@@ -347,7 +142,7 @@ func TestCodexUsageRefreshPrefersAccountBoundWindowsAndFallsBackBySource(t *test
 	const id = "fixture-account"
 	writeCodexUsageReply(t, n.codexHome(), fmt.Sprintf(`{"accountId":%q,
 		"rateLimits":{"limitId":"premium","primary":{"usedPercent":99,"windowDurationMins":300}},
-		"rateLimitsByLimitId":{"codex":{"planType":"pro","primary":{"usedPercent":42,"windowDurationMins":10080,"resetsAt":%d}}}}`, id, resets.Unix()))
+		"rateLimitsByLimitId":{"codex":{"planType":"pro","primary":{"usedPercent":42,"windowDurationMins":10080,"resetsAt":%d},"credits":{"hasCredits":true,"unlimited":false,"balance":"1234.56"},"spendControlReached":false}}}`, id, resets.Unix()))
 	writeCodexUsageReply(t, legacyHome, `{"rateLimits":{"planType":"plus","primary":{"usedPercent":0,"windowDurationMins":300}}}`)
 
 	n.refreshUsageWindows(t.Context())
@@ -362,7 +157,7 @@ func TestCodexUsageRefreshPrefersAccountBoundWindowsAndFallsBackBySource(t *test
 	for _, account := range snap.Accounts {
 		switch account.SourceKey {
 		case source:
-			if account.AccountKey != codexUsageKey(id) || account.Name != "Codex Pro" ||
+			if account.AccountKey != codexUsageKey(id) || account.Name != "Codex Pro" || !account.CreditsAvailable ||
 				len(account.Windows) != 1 || account.Windows[0].UsedPercent != 42 ||
 				account.Windows[0].ResetsAt == nil || account.Windows[0].ResetsAt.Unix() != resets.Unix() {
 				t.Errorf("app-server sample: %+v", account)
@@ -425,7 +220,7 @@ func TestCodexUsageRefreshPrefersAccountBoundWindowsAndFallsBackBySource(t *test
 	writeCodexUsageReply(t, n.codexHome(), fmt.Sprintf(`{"accountId":%q,
 		"rateLimits":{"limitId":"codex","planType":"team","primary":{"usedPercent":10,"windowDurationMins":300}}}`, id))
 	n.refreshUsageWindows(t.Context())
-	if account := current(); account.ReadingSource != "" || account.AccountKey != "" || account.Plan != "team" || account.Windows[0].UsedPercent != 10 {
+	if account := current(); account.ReadingSource != "" || account.AccountKey != "" || account.Plan != "team" || account.CreditsAvailable || account.Windows[0].UsedPercent != 10 {
 		t.Fatalf("workspace ID was used as a personal quota ID: %+v", account)
 	}
 }
@@ -439,10 +234,6 @@ func TestCodexUsageRefreshWithNPMCodex(t *testing.T) {
 		t.Fatal(err)
 	}
 	node := "#!/bin/sh\n[ \"$2\" = app-server ] || exit 1\nexec " + shellQuote(binary) + " -test.run='^TestFakeCodexUsageApp$'\n"
-
-	previous := codexUsageCLI
-	codexUsageCLI = func() (string, error) { return agentExecutable("codex") }
-	t.Cleanup(func() { codexUsageCLI = previous })
 
 	for _, tc := range []struct {
 		name        string
@@ -480,6 +271,7 @@ func TestCodexUsageRefreshWithNPMCodex(t *testing.T) {
 			t.Setenv("PERSONA_NODEJS", "")
 			t.Setenv("PERSONA_TEST_CODEX_USAGE_APP", "1")
 			n := &Node{home: home, dir: t.TempDir()}
+			n.usageWin.codexCLI = func() (string, error) { return agentExecutable("codex") }
 			mkdir(t, n.codexHome())
 			const accountID = "fixture-npm-account"
 			writeCodexUsageReply(t, n.codexHome(), fmt.Sprintf(`{"accountId":%q,
@@ -502,8 +294,9 @@ func TestCodexUsageRefreshWithNPMCodex(t *testing.T) {
 }
 
 func TestCodexUsageRefreshDoesNotBlockSnapshotsAndDisableCancelsIt(t *testing.T) {
-	useFakeCodexUsageApp(t)
+	codexCLI := useFakeCodexUsageApp(t)
 	n := &Node{home: t.TempDir(), dir: t.TempDir()}
+	n.usageWin.codexCLI = codexCLI
 	now := time.Now()
 	rolloutAt(t, n.codexHome(), now, "44444444-4444-4444-8444-444444444444", tokenCount(now, 7, 300, now.Add(time.Hour)))
 	writeCodexUsageReply(t, n.codexHome(), "block")
@@ -545,7 +338,7 @@ func TestCodexUsageRefreshDoesNotBlockSnapshotsAndDisableCancelsIt(t *testing.T)
 }
 
 func TestCodexUsageRefreshForwardsLoginShellProxyEnv(t *testing.T) {
-	useFakeCodexUsageApp(t)
+	codexCLI := useFakeCodexUsageApp(t)
 	prevShell := detectShellProxy
 	detectShellProxy = func(context.Context) shellProxy {
 		return shellProxy{HTTPSProxy: "http://proxy.example.test:8080", NoProxy: "127.0.0.1,localhost"}
@@ -557,6 +350,7 @@ func TestCodexUsageRefreshForwardsLoginShellProxyEnv(t *testing.T) {
 	}
 
 	n := &Node{home: t.TempDir(), dir: t.TempDir()}
+	n.usageWin.codexCLI = codexCLI
 	mkdir(t, n.codexHome())
 	writeCodexUsageReply(t, n.codexHome(), `{"accountId":"proxy-acct","rateLimits":{"planType":"plus","primary":{"usedPercent":17,"windowDurationMins":10080}}}`)
 
@@ -571,156 +365,176 @@ func TestCodexUsageRefreshForwardsLoginShellProxyEnv(t *testing.T) {
 	}
 }
 
-func TestRuntimeUsageWindowsPreservesAccountKeyAndEnrichesLegacyAgy(t *testing.T) {
-	now := time.Date(2026, 11, 27, 2, 0, 0, 0, time.UTC)
-	reset := now.Add(2 * time.Hour).Format(time.RFC3339)
-
-	n := &Node{home: t.TempDir(), dir: t.TempDir()}
-	conn := &runtimeConn{hello: runtimeHello{Runtime: "agy"}}
-	payload := fmt.Sprintf(`{"provider":"agy","name":"alice@example.com","plan":"Google AI Ultra","account_key":"acct-digest-alice","sampled_at":%q,"windows":[{"label":"5h","window_minutes":300,"used_percent":12.5,"resets_at":%q,"model":"Gemini Models"}]}`, now.Format(time.RFC3339), reset)
-	n.runtimeUsageWindows(conn, json.RawMessage(payload), now)
-	snap := n.usageSnapshot()
-	if len(snap.Accounts) != 1 || snap.Accounts[0].AccountKey != "acct-digest-alice" || snap.Accounts[0].AccountLabel != "alice@example.com" || snap.Accounts[0].Name != "Google AI Ultra" {
-		t.Fatalf("expected runtime account_key in snapshot, got %+v", snap)
-	}
-
-	parsed, ok := parseAgyUserStatusJSON([]byte(`{"userStatus":{"email":"bob@example.com","name":"Bob","userTier":{"name":"Google AI Ultra"}}}`))
-	if !ok || parsed.name != "bob@example.com" || parsed.plan != "Google AI Ultra" || len(parsed.accountKey) != 64 {
-		t.Fatalf("unexpected parsed user status: %+v ok=%v", parsed, ok)
-	}
+func TestAgyUsageAnonymousReportDoesNotProbeUnrelatedProcesses(t *testing.T) {
 	prev := agyLocalUserStatus
-	agyLocalUserStatus = func() (agyUserIdentity, bool) { return parsed, true }
-	agyIdentityCache.mu.Lock()
-	agyIdentityCache.checked = false
-	agyIdentityCache.mu.Unlock()
-	t.Cleanup(func() {
-		agyLocalUserStatus = prev
-		agyIdentityCache.mu.Lock()
-		agyIdentityCache.checked = false
-		agyIdentityCache.mu.Unlock()
+	t.Cleanup(func() { agyLocalUserStatus = prev })
+	var calls atomic.Int32
+	agyLocalUserStatus = func(context.Context, agyUsageOrigin) (agyUserIdentity, bool) {
+		calls.Add(1)
+		return agyUserIdentity{accountKey: "other"}, true
+	}
+	now := time.Now().UTC()
+	n := &Node{}
+	h := &runtimeConn{hello: runtimeHello{Runtime: "agy"}}
+	raw := fmt.Sprintf(`{"provider":"agy","name":"Antigravity","sampled_at":%q,"windows":[{"window_minutes":300,"used_percent":15}]}`, now.Format(time.RFC3339Nano))
+	synctest.Test(t, func(t *testing.T) {
+		n.runtimeUsageWindows(h, json.RawMessage(raw), now)
+		h.builtinAgy, h.pid, h.agyACPPIDs = true, 31, map[string]int{"one": 32, "two": 33}
+		n.runtimeUsageWindows(h, json.RawMessage(raw), now)
+		synctest.Wait()
+		if got := n.usageSnapshot().Accounts; calls.Load() != 0 || len(got) != 1 || got[0].AccountKey != "" {
+			t.Fatalf("report without a unique source performed %d lookups: %+v", calls.Load(), got)
+		}
 	})
+}
 
-	legacy := fmt.Sprintf(`{"provider":"agy","name":"Antigravity","sampled_at":%q,"windows":[{"label":"5h","window_minutes":300,"used_percent":20,"resets_at":%q,"model":"Gemini Models"}]}`, now.Add(time.Minute).Format(time.RFC3339), reset)
+func TestAgyUsageInferredIdentityNotTrustedAfterRestart(t *testing.T) {
+	now := time.Now().UTC()
+	n := &Node{dir: t.TempDir()}
+	h := &runtimeConn{hello: runtimeHello{Runtime: "agy"}}
+	n.usageWin.agyIdentity = &agyUsageIdentity{origin: agyUsageOrigin{31, 32}, at: now, value: agyUserIdentity{name: "Old", accountKey: "old"}}
+	h.builtinAgy, h.pid, h.agyACPPIDs = true, 31, map[string]int{"one": 32}
+	report := func(n *Node, at time.Time, used int) {
+		raw := fmt.Sprintf(`{"provider":"agy","name":"Antigravity","sampled_at":%q,"windows":[{"window_minutes":300,"used_percent":%d}]}`, at.Format(time.RFC3339Nano), used)
+		n.runtimeUsageWindows(h, json.RawMessage(raw), at)
+	}
+	report(n, now, 10)
+	if !n.usageWin.builtinAgyInferred {
+		t.Fatal("fixture did not infer an identity")
+	}
+	h.agyACPPIDs = nil
+	restarted := &Node{dir: n.dir, home: t.TempDir()}
+	report(restarted, now.Add(time.Minute), 20)
+	if got := restarted.usageSnapshot().Accounts; len(got) != 1 || got[0].AccountKey != "" || got[0].Windows[0].UsedPercent != 20 {
+		t.Fatalf("restored identity blocked anonymous refresh: %+v", got)
+	}
+}
 
-	// Once built-in runtime:agy holds a verified keyed account, a degraded "Antigravity" report must not
-	// consult local status or overwrite the verified account.
-	n.runtimeUsageWindows(conn, json.RawMessage(legacy), now.Add(time.Minute))
-	snap = n.usageSnapshot()
-	if len(snap.Accounts) != 1 || snap.Accounts[0].AccountKey != "acct-digest-alice" || snap.Accounts[0].AccountLabel != "alice@example.com" || snap.Accounts[0].Name != "Google AI Ultra" ||
-		snap.Accounts[0].Windows[0].UsedPercent != 12.5 {
-		t.Fatalf("degraded report overwrote verified runtime:agy account: %+v", snap)
-	}
+func TestRuntimeUsageWindowsPreservesAccountKeyAndEnrichesLegacyAgy(t *testing.T) {
+	prev := agyLocalUserStatus
+	t.Cleanup(func() { agyLocalUserStatus = prev })
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now().UTC()
+		conn := &runtimeConn{hello: runtimeHello{Runtime: "agy"}, builtinAgy: true, pid: 31, agyACPPIDs: map[string]int{"one": 32}}
+		alice := agyUserIdentity{"alice@example.com", "Google AI Ultra", "acct-digest-alice"}
+		bob, ok := parseAgyUserStatusJSON([]byte(`{"userStatus":{"email":"bob@example.com","name":"Bob","userTier":{"name":"Google AI Ultra"}}}`))
+		if !ok || bob.name != "bob@example.com" || bob.plan != "Google AI Ultra" || len(bob.accountKey) != 64 {
+			t.Fatalf("unexpected parsed user status: %+v ok=%v", bob, ok)
+		}
+		carol, ok := parseAgyUserStatusJSON([]byte(`{"userStatus":{"email":"carol@example.com","userTier":{"name":"Google AI Pro"}}}`))
+		if !ok {
+			t.Fatal("failed to parse Carol user status fixture")
+		}
+		dave := agyUserIdentity{"dave@example.com", "Google AI Ultra", "acct-digest-dave"}
+		display := agyUserIdentity{name: "Display Only", plan: "Pro"}
+		generic := agyUserIdentity{name: "Antigravity"}
+		local := bob
+		agyLocalUserStatus = func(_ context.Context, origin agyUsageOrigin) (agyUserIdentity, bool) {
+			if origin != (agyUsageOrigin{31, 32}) {
+				t.Errorf("wrong status source: %+v", origin)
+			}
+			return local, true
+		}
+		send := func(n *Node, h *runtimeConn, id agyUserIdentity, at time.Time, used float64) {
+			t.Helper()
+			windows := []proto.UsageWindow{}
+			if used >= 0 {
+				windows = append(windows, proto.UsageWindow{WindowMinutes: 300, UsedPercent: used})
+			}
+			raw, err := json.Marshal(proto.UsageNodeAccount{AccountKey: id.accountKey, UsageAccount: proto.UsageAccount{
+				Provider: "agy", Name: id.name, Plan: id.plan, SampledAt: at, Windows: windows,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			n.runtimeUsageWindows(h, raw, at)
+			synctest.Wait()
+		}
+		check := func(n *Node, id agyUserIdentity, used float64) {
+			t.Helper()
+			got := n.usageSnapshot().Accounts
+			if len(got) != 1 || got[0].AccountKey != id.accountKey || got[0].AccountLabel != id.name ||
+				got[0].Plan != id.plan || got[0].Name != id.plan || len(got[0].Windows) != 1 || got[0].Windows[0].UsedPercent != used {
+				t.Fatalf("want %+v at %.1f%%, got %+v", id, used, got)
+			}
+		}
+		n := &Node{}
+		send(n, conn, alice, now, 12.5)
+		check(n, alice, 12.5)
+		send(n, conn, generic, now.Add(time.Minute), 20)
+		check(n, alice, 12.5)
 
-	// On a node with no verified/named built-in runtime:agy entry yet (a genuine legacy companion), local
-	// user status enriches the generic "Antigravity" sample and subsequent legacy samples keep refreshing.
-	legacyNode := &Node{home: t.TempDir(), dir: t.TempDir()}
-	legacyNode.runtimeUsageWindows(conn, json.RawMessage(legacy), now.Add(time.Minute))
-	snap = legacyNode.usageSnapshot()
-	if len(snap.Accounts) != 1 || snap.Accounts[0].AccountLabel != "bob@example.com" || snap.Accounts[0].Plan != "Google AI Ultra" ||
-		snap.Accounts[0].AccountKey != parsed.accountKey || snap.Accounts[0].Windows[0].UsedPercent != 20 {
-		t.Fatalf("expected legacy agy sample to be enriched with local identity, got %+v", snap)
-	}
-	legacyUpdated := fmt.Sprintf(`{"provider":"agy","name":"Antigravity","sampled_at":%q,"windows":[{"label":"5h","window_minutes":300,"used_percent":65,"resets_at":%q,"model":"Gemini Models"}]}`, now.Add(2*time.Minute).Format(time.RFC3339), reset)
-	legacyNode.runtimeUsageWindows(conn, json.RawMessage(legacyUpdated), now.Add(2*time.Minute))
-	snap = legacyNode.usageSnapshot()
-	if len(snap.Accounts) != 1 || snap.Accounts[0].AccountKey != parsed.accountKey || snap.Accounts[0].Windows[0].UsedPercent != 65 {
-		t.Fatalf("expected legacy agy companion to continue refreshing, got %+v", snap)
-	}
+		legacy := &Node{}
+		send(legacy, conn, generic, now, 20)
+		check(legacy, bob, 20)
+		local = carol
+		send(legacy, conn, generic, now.Add(time.Minute), 65)
+		check(legacy, bob, 65)
+		at := now.Add(agyStatusCacheTTL + time.Minute)
+		send(legacy, conn, generic, at, 35)
+		check(legacy, carol, 35)
+		send(legacy, conn, generic, at.Add(time.Minute), -1)
+		if got := legacy.usageSnapshot().Accounts; len(got) != 0 {
+			t.Fatalf("empty report kept inferred identity: %+v", got)
+		}
+		send(legacy, conn, generic, at.Add(2*time.Minute), 40)
+		check(legacy, carol, 40)
+		send(legacy, conn, dave, at.Add(3*time.Minute), 15)
+		send(legacy, conn, generic, at.Add(4*time.Minute), 90)
+		check(legacy, dave, 15)
+		send(legacy, conn, alice, now, 12.5)
+		check(legacy, dave, 15)
 
-	// Legacy companion account switch (after cache expiry) and empty-window clear both work.
-	carolID, ok := parseAgyUserStatusJSON([]byte(`{"userStatus":{"email":"carol@example.com","userTier":{"name":"Google AI Pro"}}}`))
-	if !ok {
-		t.Fatal("failed to parse Carol user status fixture")
-	}
-	agyLocalUserStatus = func() (agyUserIdentity, bool) { return carolID, true }
-	legacySwitchAt := now.Add(agyStatusCacheTTL + 3*time.Minute)
-	legacySwitch := fmt.Sprintf(`{"provider":"agy","name":"Antigravity","sampled_at":%q,"windows":[{"label":"5h","window_minutes":300,"used_percent":35,"resets_at":%q,"model":"Gemini Models"}]}`, legacySwitchAt.Format(time.RFC3339), legacySwitchAt.Add(2*time.Hour).Format(time.RFC3339))
-	legacyNode.runtimeUsageWindows(conn, json.RawMessage(legacySwitch), legacySwitchAt)
-	snap = legacyNode.usageSnapshot()
-	if len(snap.Accounts) != 1 || snap.Accounts[0].AccountKey != carolID.accountKey || snap.Accounts[0].Windows[0].UsedPercent != 35 {
-		t.Fatalf("expected legacy agy companion switch to Carol, got %+v", snap)
-	}
-	legacyClearAt := legacySwitchAt.Add(time.Minute)
-	legacyClear := fmt.Sprintf(`{"provider":"agy","name":"Antigravity","sampled_at":%q,"windows":[]}`, legacyClearAt.Format(time.RFC3339))
-	legacyNode.runtimeUsageWindows(conn, json.RawMessage(legacyClear), legacyClearAt)
-	if snap = legacyNode.usageSnapshot(); len(snap.Accounts) != 0 {
-		t.Fatalf("expected legacy agy empty snapshot to clear inferred entry, got %+v", snap)
-	}
+		multi := &Node{}
+		custom := &runtimeConn{hello: runtimeHello{Runtime: "agy-multi"}}
+		send(multi, custom, alice, now, 12.5)
+		send(multi, custom, carol, now, 15)
+		for _, id := range []agyUserIdentity{bob, display} {
+			local = id
+			send(multi, custom, generic, now.Add(time.Minute), 20)
+			if got := multi.usageSnapshot().Accounts; len(got) != 2 {
+				t.Fatalf("legacy report modified multi-account runtime: %+v", got)
+			}
+		}
+		n = &Node{}
+		send(n, conn, generic, now, 20)
+		check(n, display, 20)
+		send(n, conn, generic, now.Add(time.Minute), 65)
+		check(n, display, 65)
 
-	// Once a modern companion reports a verified account, builtinAgyInferred turns false and subsequent degraded
-	// "Antigravity" reports are immediately protected from overwriting it.
-	legacyAgainAt := legacyClearAt.Add(time.Minute)
-	legacyAgain := fmt.Sprintf(`{"provider":"agy","name":"Antigravity","sampled_at":%q,"windows":[{"label":"5h","window_minutes":300,"used_percent":40,"resets_at":%q,"model":"Gemini Models"}]}`, legacyAgainAt.Format(time.RFC3339), legacyAgainAt.Add(2*time.Hour).Format(time.RFC3339))
-	legacyNode.runtimeUsageWindows(conn, json.RawMessage(legacyAgain), legacyAgainAt)
-	modernAt := legacyAgainAt.Add(time.Minute)
-	modernDave := fmt.Sprintf(`{"provider":"agy","name":"dave@example.com","plan":"Google AI Ultra","account_key":"acct-digest-dave","sampled_at":%q,"windows":[{"label":"5h","window_minutes":300,"used_percent":15,"resets_at":%q,"model":"Gemini Models"}]}`, modernAt.Format(time.RFC3339), modernAt.Add(2*time.Hour).Format(time.RFC3339))
-	legacyNode.runtimeUsageWindows(conn, json.RawMessage(modernDave), modernAt)
-	degradedAt := modernAt.Add(time.Minute)
-	degradedAfterModern := fmt.Sprintf(`{"provider":"agy","name":"Antigravity","sampled_at":%q,"windows":[{"label":"5h","window_minutes":300,"used_percent":90,"resets_at":%q,"model":"Gemini Models"}]}`, degradedAt.Format(time.RFC3339), degradedAt.Add(2*time.Hour).Format(time.RFC3339))
-	legacyNode.runtimeUsageWindows(conn, json.RawMessage(degradedAfterModern), degradedAt)
-	snap = legacyNode.usageSnapshot()
-	if len(snap.Accounts) != 1 || snap.Accounts[0].AccountKey != "acct-digest-dave" || snap.Accounts[0].Windows[0].UsedPercent != 15 {
-		t.Fatalf("degraded report overwrote modern verified Dave after legacy transition: %+v", snap)
-	}
+		// The RPC reader must accept a verified report while the older lookup is blocked.
+		n = &Node{}
+		release := make(chan struct{})
+		agyLocalUserStatus = func(ctx context.Context, origin agyUsageOrigin) (agyUserIdentity, bool) {
+			select {
+			case <-release:
+				return display, true
+			case <-ctx.Done():
+				return agyUserIdentity{}, false
+			}
+		}
+		send(n, conn, generic, now, 20)
+		if got := n.usageSnapshot().Accounts; len(got) != 1 || got[0].AccountLabel != "" || time.Now().After(now) {
+			t.Fatalf("blocked or missing immediate anonymous reading: %+v", got)
+		}
+		send(n, conn, alice, now.Add(time.Minute), 12.5)
+		close(release)
+		synctest.Wait()
+		check(n, alice, 12.5)
 
-	// A stale out-of-order report from an earlier timestamp on single-slot runtime:agy must neither evict nor
-	// coexist with the newer signed-in account.
-	legacyNode.runtimeUsageWindows(conn, json.RawMessage(payload), degradedAt)
-	if snap = legacyNode.usageSnapshot(); len(snap.Accounts) != 1 || snap.Accounts[0].AccountKey != "acct-digest-dave" {
-		t.Fatalf("stale report resurrected old account on runtime:agy: %+v", snap)
-	}
-
-	// Restore Bob probe for the multi-account check below.
-	agyLocalUserStatus = func() (agyUserIdentity, bool) { return parsed, true }
-	invalidateAgyIdentityCache()
-
-	// On a multi-account custom runtime, a locally inferred legacy sample must not overwrite either keyed account.
-	multi := &Node{}
-	multiConn := &runtimeConn{hello: runtimeHello{Runtime: "agy-multi"}}
-	multi.runtimeUsageWindows(multiConn, json.RawMessage(payload), now)
-	multi.runtimeUsageWindows(multiConn, json.RawMessage(fmt.Sprintf(`{"provider":"agy","name":"carol@example.com","account_key":"acct-digest-carol","sampled_at":%q,"windows":[{"label":"5h","window_minutes":300,"used_percent":15,"resets_at":%q,"model":"Gemini Models"}]}`, now.Format(time.RFC3339), reset)), now)
-	multi.runtimeUsageWindows(multiConn, json.RawMessage(legacy), now.Add(time.Minute))
-	if snap = multi.usageSnapshot(); len(snap.Accounts) != 2 {
-		t.Fatalf("legacy agy sample overwrote a multi-account runtime account: %+v", snap)
-	}
-
-	// Local status supplying only a display name (empty accountKey) must still report inferredLocally=true so it
-	// preserves legacy refreshes, respects multi-account guards, and cannot overwrite a concurrent modern entry.
-	displayOnly := agyUserIdentity{name: "Display Only", plan: "Pro"}
-	agyLocalUserStatus = func() (agyUserIdentity, bool) { return displayOnly, true }
-	invalidateAgyIdentityCache()
-	sample := proto.UsageAccount{Provider: "agy", Name: "Antigravity"}
-	var gotKey string
-	if !enrichLegacyAgyUsage(&sample, &gotKey, now) || sample.Name != "Display Only" || gotKey != "" {
-		t.Fatalf("expected display-name-only local status to return inferredLocally=true, got name=%q key=%q", sample.Name, gotKey)
-	}
-
-	displayNode := &Node{home: t.TempDir(), dir: t.TempDir()}
-	displayNode.runtimeUsageWindows(conn, json.RawMessage(legacy), now.Add(time.Minute))
-	displayNode.runtimeUsageWindows(conn, json.RawMessage(legacyUpdated), now.Add(2*time.Minute))
-	snap = displayNode.usageSnapshot()
-	if len(snap.Accounts) != 1 || snap.Accounts[0].AccountLabel != "Display Only" || snap.Accounts[0].Windows[0].UsedPercent != 65 {
-		t.Fatalf("expected inferred display-name-only legacy companion to keep refreshing, got %+v", snap)
-	}
-	// Multi-account custom runtime with two keyed accounts rejects display-name-only inferred sample.
-	multi.runtimeUsageWindows(multiConn, json.RawMessage(legacyUpdated), now.Add(2*time.Minute))
-	if snap = multi.usageSnapshot(); len(snap.Accounts) != 2 {
-		t.Fatalf("display-name-only inferred sample polluted multi-account runtime: %+v", snap)
-	}
-
-	// If a modern verified account arrives while a display-name-only local-status probe is in flight,
-	// inferredLocally=true ensures the late probe is rejected instead of overwriting the modern entry.
-	raceNode := &Node{home: t.TempDir(), dir: t.TempDir()}
-	agyLocalUserStatus = func() (agyUserIdentity, bool) {
-		raceNode.runtimeUsageWindows(conn, json.RawMessage(payload), now.Add(time.Minute))
-		return displayOnly, true
-	}
-	invalidateAgyIdentityCache()
-	raceNode.runtimeUsageWindows(conn, json.RawMessage(legacyUpdated), now.Add(2*time.Minute))
-	if snap = raceNode.usageSnapshot(); len(snap.Accounts) != 1 || snap.Accounts[0].AccountKey != "acct-digest-alice" ||
-		snap.Accounts[0].AccountLabel != "alice@example.com" || snap.Accounts[0].Name != "Google AI Ultra" {
-		t.Fatalf("late display-name-only probe overwrote concurrent modern verified account: %+v", snap)
-	}
+		// A slow lookup has one total budget. Ignore even a valid answer after it.
+		n = &Node{}
+		agyLocalUserStatus = func(ctx context.Context, _ agyUsageOrigin) (agyUserIdentity, bool) {
+			<-ctx.Done()
+			return bob, true
+		}
+		send(n, conn, generic, now, 20)
+		<-time.NewTimer(agyStatusTimeout).C
+		synctest.Wait()
+		if got := n.usageSnapshot().Accounts; len(got) != 1 || got[0].AccountKey != "" || got[0].AccountLabel != "" {
+			t.Fatalf("expired lookup changed anonymous reading: %+v", got)
+		}
+	})
 }
 
 func TestRuntimeUsageWindowsKeysLegacyAgyEmail(t *testing.T) {
@@ -969,183 +783,113 @@ func TestRuntimeUsageWindowsBuiltinAgyIsolation(t *testing.T) {
 }
 
 func TestRuntimeUsageWindowsBuiltinAgyTransientFailuresPreserveCache(t *testing.T) {
-	now := time.Now().UTC().Truncate(time.Second)
-	n := &Node{}
-	conn := &runtimeConn{hello: runtimeHello{Runtime: agyRuntimeID}}
-	t1 := now.Add(-5 * time.Minute)
-	win := func(used float64) []proto.UsageWindow {
-		return []proto.UsageWindow{{Label: "5h", WindowMinutes: 300, UsedPercent: used}}
-	}
-	pushRaw := func(raw []byte) {
-		t.Helper()
-		n.runtimeUsageWindows(conn, raw, now)
-	}
-	pushAcct := func(a proto.UsageNodeAccount) {
-		t.Helper()
-		b, err := json.Marshal(a)
-		if err != nil {
-			t.Fatal(err)
-		}
-		pushRaw(b)
-	}
-
-	// Pre-warm agyIdentityCache with Alice and stub agyLocalUserStatus to return stale Alice, simulating
-	// an old local worker or warm 5-minute cache right before switching accounts to Bob.
-	aliceID := agyUserIdentity{name: "alice@example.com", plan: "Google AI Ultra", accountKey: "key-alice"}
-	prevProbe := agyLocalUserStatus
-	probeCalls := 0
-	agyLocalUserStatus = func() (agyUserIdentity, bool) {
-		probeCalls++
-		return aliceID, true
-	}
-	agyIdentityCache.mu.Lock()
-	agyIdentityCache.checked = true
-	agyIdentityCache.at = now.Add(-time.Minute)
-	agyIdentityCache.value = aliceID
-	agyIdentityCache.mu.Unlock()
-	t.Cleanup(func() {
-		agyLocalUserStatus = prevProbe
-		invalidateAgyIdentityCache()
-	})
-
-	// Switch built-in runtime:agy to Bob: must store Bob and invalidate the warm Alice identity cache.
-	pushAcct(proto.UsageNodeAccount{
-		UsageAccount: proto.UsageAccount{Provider: "agy", Name: "bob@example.com", Plan: "Google AI Pro", SampledAt: t1, Windows: win(25)},
-		AccountKey:   "key-bob",
-	})
-	agyIdentityCache.mu.Lock()
-	cacheStillWarm := agyIdentityCache.checked
-	agyIdentityCache.mu.Unlock()
-	if cacheStillWarm {
-		t.Fatal("switching built-in runtime:agy to Bob did not invalidate agyIdentityCache")
-	}
-
-	// Malformed JSON, missing windows, and unkeyed empty report must not evict cached verified Bob.
-	pushRaw([]byte(`{"provider":`))
-	pushRaw([]byte(fmt.Sprintf(`{"provider":"agy","name":"Antigravity","sampled_at":%q}`, now.Format(time.RFC3339))))
-	pushAcct(proto.UsageNodeAccount{
-		UsageAccount: proto.UsageAccount{Provider: "agy", Name: "Antigravity", SampledAt: now.Add(-time.Minute), Windows: []proto.UsageWindow{}},
-	})
-	if len(n.usageWin.accounts) != 1 || n.usageWin.accounts["runtime:agy:key-bob"].Windows[0].UsedPercent != 25 {
-		t.Fatalf("transient failure modified or evicted cached Bob: %+v", n.usageWin.accounts)
-	}
-
-	// Transient GetUserStatus degradation (name "Antigravity", no plan, no account_key) with a newer timestamp
-	// must NOT resurrect Alice via agyLocalUserStatus/agyIdentityCache, must NOT evict Bob, must NOT forge a
-	// newer SampledAt carrying Bob's AccountKey, and must NOT add a duplicate unkeyed "runtime:agy" entry.
-	t2 := now.Add(-2 * time.Minute)
-	pushAcct(proto.UsageNodeAccount{
-		UsageAccount: proto.UsageAccount{Provider: "agy", Name: "Antigravity", SampledAt: t2, Windows: win(45)},
-	})
-	if probeCalls != 0 {
-		t.Fatalf("degraded report on verified built-in runtime:agy queried local status %d time(s)", probeCalls)
-	}
-	if len(n.usageWin.accounts) != 1 {
-		t.Fatalf("degraded report created a duplicate entry: %+v", n.usageWin.accounts)
-	}
-	got := n.usageWin.accounts["runtime:agy:key-bob"]
-	if got.AccountLabel != "bob@example.com" || got.Name != "Google AI Pro" || got.Plan != "Google AI Pro" || got.AccountKey != "key-bob" ||
-		!got.SampledAt.Equal(t1) || got.Windows[0].UsedPercent != 25 {
-		t.Fatalf("degraded report mutated or forged timestamp on cached Bob: %+v", got)
-	}
-
-	// Tier-only placeholder response (name "Antigravity", non-empty plan, no account_key) must not overwrite
-	// Bob's Plan or forge Bob's AccountKey either.
-	pushAcct(proto.UsageNodeAccount{
-		UsageAccount: proto.UsageAccount{Provider: "agy", Name: "Antigravity", Plan: "g1-ultra-tier", SampledAt: now.Add(-time.Minute), Windows: win(60)},
-	})
-	if len(n.usageWin.accounts) != 1 {
-		t.Fatalf("tier-only placeholder created a duplicate entry: %+v", n.usageWin.accounts)
-	}
-	got = n.usageWin.accounts["runtime:agy:key-bob"]
-	if got.AccountLabel != "bob@example.com" || got.Name != "Google AI Pro" || got.Plan != "Google AI Pro" || got.AccountKey != "key-bob" ||
-		!got.SampledAt.Equal(t1) || got.Windows[0].UsedPercent != 25 {
-		t.Fatalf("tier-only placeholder mutated cached Bob: %+v", got)
-	}
-
-	// Subsequent verified account switch still cleanly evicts Bob.
-	pushAcct(proto.UsageNodeAccount{
-		UsageAccount: proto.UsageAccount{Provider: "agy", Name: "carol@example.com", Plan: "Google AI Ultra", SampledAt: now, Windows: win(10)},
-		AccountKey:   "key-carol",
-	})
-	snap := n.usageSnapshot()
-	if len(snap.Accounts) != 1 || snap.Accounts[0].SourceKey != "runtime:agy:key-carol" || snap.Accounts[0].AccountLabel != "carol@example.com" {
-		t.Fatalf("verified switch after degraded failure did not evict Bob: %+v", snap.Accounts)
-	}
+	checkAgySwitchAndDegradedReports(t, "bob@example.com", "key-bob")
 }
 
 func TestRuntimeUsageWindowsBuiltinAgySwitchToDisplayNameEvictsOldKey(t *testing.T) {
+	checkAgySwitchAndDegradedReports(t, "Bob Example", "")
+}
+
+func checkAgySwitchAndDegradedReports(t *testing.T, name, key string) {
+	t.Helper()
 	now := time.Now().UTC().Truncate(time.Second)
+	switched := now.Add(-3 * time.Minute)
 	n := &Node{}
-	conn := &runtimeConn{hello: runtimeHello{Runtime: agyRuntimeID}}
-	win := func(used float64) []proto.UsageWindow {
-		return []proto.UsageWindow{{Label: "5h", WindowMinutes: 300, UsedPercent: used}}
+	conn := &runtimeConn{hello: runtimeHello{Runtime: agyRuntimeID}, builtinAgy: true, pid: 31, agyACPPIDs: map[string]int{"one": 32}}
+	alice := agyUserIdentity{name: "alice@example.com", plan: "Google AI Ultra", accountKey: "key-alice"}
+	prev := agyLocalUserStatus
+	t.Cleanup(func() { agyLocalUserStatus = prev })
+	agyLocalUserStatus = func(context.Context, agyUsageOrigin) (agyUserIdentity, bool) {
+		t.Error("queried local status for a verified account")
+		return alice, true
 	}
-	pushAcct := func(a proto.UsageNodeAccount) {
+	push := func(label, plan, account string, at time.Time, used float64) {
 		t.Helper()
-		b, err := json.Marshal(a)
+		windows := []proto.UsageWindow{}
+		if used >= 0 {
+			windows = append(windows, proto.UsageWindow{WindowMinutes: 300, UsedPercent: used})
+		}
+		raw, err := json.Marshal(proto.UsageNodeAccount{AccountKey: account, UsageAccount: proto.UsageAccount{
+			Provider: "agy", Name: label, Plan: plan, SampledAt: at, Windows: windows,
+		}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		n.runtimeUsageWindows(conn, b, now)
+		n.runtimeUsageWindows(conn, raw, now)
 	}
-
-	aliceID := agyUserIdentity{name: "alice@example.com", plan: "Google AI Ultra", accountKey: "key-alice"}
-	prevProbe := agyLocalUserStatus
-	agyLocalUserStatus = func() (agyUserIdentity, bool) { return aliceID, true }
-	agyIdentityCache.mu.Lock()
-	agyIdentityCache.checked = true
-	agyIdentityCache.at = now.Add(-time.Minute)
-	agyIdentityCache.value = aliceID
-	agyIdentityCache.mu.Unlock()
-	t.Cleanup(func() {
-		agyLocalUserStatus = prevProbe
-		invalidateAgyIdentityCache()
-	})
-
-	t1 := now.Add(-5 * time.Minute)
-	pushAcct(proto.UsageNodeAccount{
-		UsageAccount: proto.UsageAccount{Provider: "agy", Name: "alice@example.com", Plan: "Google AI Ultra", SampledAt: t1, Windows: win(20)},
-		AccountKey:   "key-alice",
-	})
-
-	// Switching to a display-name-only account (no email -> empty account_key) must evict old runtime:agy:key-alice
-	// and invalidate agyIdentityCache.
-	t2 := now.Add(-3 * time.Minute)
-	pushAcct(proto.UsageNodeAccount{
-		UsageAccount: proto.UsageAccount{Provider: "agy", Name: "Bob Example", Plan: "Pro", SampledAt: t2, Windows: win(30)},
-	})
-	if _, exists := n.usageWin.accounts["runtime:agy:key-alice"]; exists {
-		t.Fatalf("switching to display-name-only account did not evict old keyed entry: %+v", n.usageWin.accounts)
+	push(alice.name, alice.plan, alice.accountKey, now.Add(-5*time.Minute), 20)
+	n.usageWin.agyIdentity = &agyUsageIdentity{origin: agyUsageOrigin{31, 32}, at: now.Add(-time.Minute), value: alice}
+	push(name, "Google AI Pro", key, switched, 25)
+	if n.usageWin.agyIdentity != nil {
+		t.Fatal("switch kept Alice's local identity")
 	}
-	if len(n.usageWin.accounts) != 1 || n.usageWin.accounts["runtime:agy"].AccountLabel != "Bob Example" ||
-		n.usageWin.accounts["runtime:agy"].Windows[0].UsedPercent != 30 {
-		t.Fatalf("expected only display-name-only Bob Example, got %+v", n.usageWin.accounts)
+	source := "runtime:agy"
+	if key != "" {
+		source += ":" + key
 	}
-
-	// A subsequent degraded "Antigravity" report must neither resurrect Alice nor overwrite Bob Example.
-	pushAcct(proto.UsageNodeAccount{
-		UsageAccount: proto.UsageAccount{Provider: "agy", Name: "Antigravity", SampledAt: now.Add(-2 * time.Minute), Windows: win(55)},
-	})
-	if len(n.usageWin.accounts) != 1 || n.usageWin.accounts["runtime:agy"].AccountLabel != "Bob Example" ||
-		!n.usageWin.accounts["runtime:agy"].SampledAt.Equal(t2) || n.usageWin.accounts["runtime:agy"].Windows[0].UsedPercent != 30 {
-		t.Fatalf("degraded report after display-name switch corrupted Bob Example or resurrected Alice: %+v", n.usageWin.accounts)
+	check := func() {
+		t.Helper()
+		got := n.usageWin.accounts[source]
+		if len(n.usageWin.accounts) != 1 || got.AccountLabel != name || got.Name != "Google AI Pro" ||
+			got.Plan != "Google AI Pro" || got.AccountKey != key || !got.SampledAt.Equal(switched) ||
+			len(got.Windows) != 1 || got.Windows[0].UsedPercent != 25 {
+			t.Fatalf("verified account replaced or modified: %+v", n.usageWin.accounts)
+		}
 	}
-
-	// Switching back to a keyed email account cleanly replaces the display-name entry.
-	pushAcct(proto.UsageNodeAccount{
-		UsageAccount: proto.UsageAccount{Provider: "agy", Name: "carol@example.com", Plan: "Google AI Pro", SampledAt: now, Windows: win(12)},
-		AccountKey:   "key-carol",
-	})
-	if _, exists := n.usageWin.accounts["runtime:agy"]; exists {
-		t.Fatalf("keyed switch did not replace display-name entry: %+v", n.usageWin.accounts)
-	}
-	if snap := n.usageSnapshot(); len(snap.Accounts) != 1 || snap.Accounts[0].SourceKey != "runtime:agy:key-carol" {
-		t.Fatalf("expected only Carol after keyed switch, got %+v", snap.Accounts)
+	check()
+	n.runtimeUsageWindows(conn, []byte(`{"provider":`), now)
+	n.runtimeUsageWindows(conn, []byte(fmt.Sprintf(`{"provider":"agy","name":"Antigravity","sampled_at":%q}`, now.Format(time.RFC3339))), now)
+	push("Antigravity", "", "", now, -1)
+	check()
+	push("Antigravity", "", "", now.Add(-2*time.Minute), 45)
+	check()
+	push("Antigravity", "g1-ultra-tier", "", now.Add(-time.Minute), 60)
+	check()
+	push("carol@example.com", "Google AI Ultra", "key-carol", now, 10)
+	got := n.usageSnapshot().Accounts
+	if len(n.usageWin.accounts) != 1 || len(got) != 1 || got[0].SourceKey != "runtime:agy:key-carol" || got[0].AccountLabel != "carol@example.com" {
+		t.Fatalf("switch after degraded reports did not replace Bob: %+v", got)
 	}
 }
 
-func useFakeCodexUsageApp(t *testing.T) {
+func TestUsageWindowRefreshKeepsInstanceLookupsAndClocksSeparate(t *testing.T) {
+	nowA := time.Now().UTC().Truncate(time.Second)
+	nowB := nowA.Add(-time.Minute)
+	var callsA, callsB atomic.Int32
+	newNode := func(at time.Time, calls *atomic.Int32) *Node {
+		n := &Node{home: t.TempDir(), dir: t.TempDir()}
+		WithUsageWindowClock(func() time.Time { return at })(n)
+		WithCodexUsageCLI(func() (string, error) {
+			calls.Add(1)
+			return "", os.ErrNotExist
+		})(n)
+		return n
+	}
+	a, b := newNode(nowA, &callsA), newNode(nowB, &callsB)
+	ctx, cancel := context.WithCancel(t.Context())
+	start := make(chan struct{})
+	var rounds sync.WaitGroup
+	for _, n := range []*Node{a, b} {
+		rounds.Add(1)
+		go func(n *Node) {
+			defer rounds.Done()
+			<-start
+			n.refreshUsageWindows(ctx)
+		}(n)
+	}
+	close(start)
+	rounds.Wait()
+	if callsA.Load() != 1 || callsB.Load() != 1 || !a.usageWin.at.Equal(nowA) || !b.usageWin.at.Equal(nowB) {
+		t.Fatalf("instance state crossed: calls A=%d B=%d at A=%s B=%s", callsA.Load(), callsB.Load(), a.usageWin.at, b.usageWin.at)
+	}
+	cancel()
+	a.refreshUsageWindows(ctx)
+	if callsA.Load() != 1 || !a.usageWin.at.Equal(nowA) {
+		t.Fatal("a canceled round must not invoke the lookup or replace the sample time")
+	}
+}
+
+func useFakeCodexUsageApp(t *testing.T) func() (string, error) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("the fake app-server launcher uses a POSIX shell")
@@ -1159,10 +903,8 @@ func useFakeCodexUsageApp(t *testing.T) {
 	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	previous := codexUsageCLI
-	codexUsageCLI = func() (string, error) { return cli, nil }
-	t.Cleanup(func() { codexUsageCLI = previous })
 	t.Setenv("PERSONA_TEST_CODEX_USAGE_APP", "1")
+	return func() (string, error) { return cli, nil }
 }
 
 func writeCodexUsageReply(t *testing.T, home, result string) {

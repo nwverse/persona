@@ -243,16 +243,18 @@ def server_projection(sources):
     for scope, region, entries in public_catalog(sources):
         if scope not in layers:
             raise PlacementError(f"{CATALOG}: no client reader for scope {scope}")
+        # A Core region governs every contribution, including entries owned by modules.
+        if not region.startswith("core/"):
+            continue
         for entry, hosts, default in entries:
-            if region.startswith("core/") and entry.startswith("core/"):
-                pairs.add((region, entry))
-                if hosts is not None:
-                    unknown = set(hosts) - clients
-                    if unknown:
-                        raise PlacementError(f"{CATALOG}: no client reader for {sorted(unknown)}")
-                    bindings[scope][region, entry] = hosts
-                if default is not None:
-                    defaults[scope][region, entry] = default
+            pairs.add((region, entry))
+            if hosts is not None:
+                unknown = set(hosts) - clients
+                if unknown:
+                    raise PlacementError(f"{CATALOG}: no client reader for {sorted(unknown)}")
+                bindings[scope][region, entry] = hosts
+            if default is not None:
+                defaults[scope][region, entry] = default
     projection = {}
     for host, size in SCOPES:
         scope = f"{host}:{size}"
@@ -305,6 +307,8 @@ def web_runtime(sources, size):
         constants = dict(re.findall(r"\bconst\s+(\w+)\s*=\s*" + STRING, text))
         for _, binding in blocks(r"\bconst\s+\w+PlacementBinding\s*=\s*\{", text):
             region = resolve(required(r"\bregion\s*:\s*(" + VALUE + ")", binding), constants)
+            if not region.startswith("core/"):
+                continue
             named = re.search(r"\bentries\s*:\s*(\w+)", binding)
             entries = (body(r"\bconst\s+" + named[1] + r"\b[^=]*=\s*\{", text) if named
                        else body(r"\bentries\s*:\s*\{", binding))
@@ -317,7 +321,7 @@ def web_runtime(sources, size):
             for field in parts(entries):
                 key = required(r"^\[?(" + VALUE + r")\]?\s*:", field)
                 entry = resolve(key, constants)
-                if not entry.startswith("core/") or (size == "compact" and key in excluded):
+                if size == "compact" and key in excluded:
                     continue
                 default = defaults.get(key)
                 if size == "compact" and (compact := re.search(r"\bcompactVisibility\s*:\s*" + STRING, field)):
@@ -410,6 +414,9 @@ def apple_registry(sources, host, size):
     enums = {match[1]: enum for match, enum in blocks(r"\benum\s+(\w+)[^{]*\{", sources[APPLE_SECONDARY])}
     secondary = enums["SecondaryPlacementRegion"]
     regions = swift_cases(secondary)
+    if mac:
+        mac_default = required(r"\bisHostedOnMac\s*\?\s*(macDefaultVisibility|\.\w+)\s*:\s*defaultVisibility\b",
+                               sources[APPLE_SECONDARY])
     for key, name in re.findall(r"case\s+\.(\w+):\s*(\w+)\.allCases", secondary):
         enum = enums[name]
         cases = swift_cases(enum)
@@ -418,8 +425,11 @@ def apple_registry(sources, host, size):
         if mac:
             predicate = re.search(r"var isHostedOnMac:\s*Bool\s*\{([^}]+)\}", enum)
             names = hosted_cases(cases, predicate[1]) if predicate else []
-            mac_default = required(r"isHostedOnMac\s*\?\s*\.(\w+)\s*:\s*defaultVisibility", sources[APPLE_SECONDARY])
-            defaults = dict.fromkeys(names, visibility(mac_default))
+            if mac_default == "macDefaultVisibility":
+                if override := re.search(r"var macDefaultVisibility:\s*UIPlacementVisibility\s*\{\s*\.(\w+)\s*\}", enum):
+                    defaults = dict.fromkeys(names, visibility(override[1]))
+            else:
+                defaults = dict.fromkeys(names, visibility(mac_default[1:]))
         for action in names:
             yield regions[key], cases[action], Default(True, defaults[action])
 
@@ -467,6 +477,14 @@ def harmony_registry(sources, size):
             value = required(r"\bid\s*:\s*(" + VALUE + ")", action)
             default = required(r"\bdefaultVisibility\s*:\s*" + STRING, action)
             yield region, resolve(value, constants), Default(True, visibility(default))
+    # Optional in historical snapshots: the process-blocks array was introduced with the
+    # background-activity placement, so a base source may predate it. A current source that drops
+    # a catalogued entry still fails the host/catalog cross-check below.
+    for _, process_blocks in blocks(r"const\s+messageProcessBlocks\b[^=]*=\s*\[", text):
+        for action in parts(process_blocks):
+            value = required(r"\bid\s*:\s*(" + VALUE + ")", action)
+            default = required(r"\bdefaultVisibility\s*:\s*" + STRING, action)
+            yield "core/message.process-blocks", resolve(value, constants), Default(True, visibility(default))
     text = sources[HARMONY_SECONDARY]
     secondary = body(r"const\s+regions\b[^=]*=\s*\[", text)
     fallback = required(r"defaultVisibility\s*:\s*UIPlacementVisibility\s*=\s*" + STRING, text)
@@ -485,7 +503,7 @@ def harmony_registry(sources, size):
 
 
 def core_pairs(pairs):
-    return {(region, entry) for region, entry in pairs if region.startswith("core/") and entry.startswith("core/")}
+    return {(region, entry) for region, entry in pairs if region.startswith("core/")}
 
 
 def check_behavior(fixture, scopes):
@@ -511,7 +529,31 @@ def check_behavior(fixture, scopes):
             set(fixture["model"]["binding"]["hosts"]) == model_hosts, "model hosts disagree with catalog")
     require(mobile["variants"] == ["full", "compact"] and mobile["invalid_variant"] == "ring" and
             "slots" not in mobile, "mobile model needs full/compact, a rejected variant and no slots")
-    require(web["slots"] == ["in-composer", "bottom-bar"], "missing Web dock")
+    require(web["slots"] == ["in-composer", "bottom-bar"], "missing Web composer docks")
+    composer_slots = web.get("composer_slots")
+    require(isinstance(composer_slots, dict) and
+            composer_slots.get("capability") == "ui_placements_composer_slots_v1" and
+            composer_slots.get("query") == "composer_slots=1" and
+            composer_slots.get("slots") == ["in-composer-left", "in-composer-right", "bottom-bar"],
+            "missing composer_slots capability, query or docks")
+    defaults = composer_slots.get("defaults")
+    require(isinstance(defaults, list) and len(defaults) == 15 and
+            len({(item.get("region_id"), item.get("id")) for item in defaults}) == len(defaults),
+            "composer_slots needs fifteen distinct defaults")
+    for item in defaults:
+        require(set(item) == {"region_id", "id", "slot"} and item["slot"] in composer_slots["slots"] and
+                item["region_id"] in {actions, "core/composer.trailing-actions"},
+                f"invalid composer_slots default: {item}")
+    legacy_slots = {"core/composer.open-attachments": "in-composer-left",
+                    "core/composer.permission-mode": "in-composer-left"}
+    for item in defaults:
+        if item["id"] in legacy_slots:
+            require(item["slot"] == legacy_slots[item["id"]], "wrong leading composer default")
+        elif item["id"].startswith("core/composer.status-") or item["id"] == meter:
+            require(item["slot"] == "bottom-bar", "wrong status or meter composer default")
+        else:
+            require(item["slot"] == "in-composer-right", "wrong trailing composer default")
+    require("slot_defaults" not in web, "slot_defaults moved under web.composer_slots")
     choices = {choice["id"]: choice for choice in web["choices"]}
     require(len(web["choices"]) == len(choices) == 6, "expected six distinct Web choices")
     bindings = set.intersection(*(scopes[scope] for scope in web["scopes"]))
@@ -563,8 +605,8 @@ def check_behavior(fixture, scopes):
         require(case["before"] == before and case["after"] == (before if meter in before else before + [meter]),
                 f"{name}: missing original order or non-minimal adoption")
         rendered = case["inComposer"] + case["bottomBar"] + web["overflow"]
-        require(meter in case["bottomBar"] and sorted(key for key in rendered if key.startswith("core/")) ==
-                sorted(action_ids | status_ids), f"{name}: incomplete Web plan")
+        require(meter in case["bottomBar"] and sorted(rendered) == sorted(action_ids | status_ids),
+                f"{name}: incomplete Web plan")
     mixed = fixture["mixed"]
     move = mixed["legacy_move"]
     require({move["id"], move["before_id"]} <= status_ids and sorted(mixed["after"]) == sorted(choices),
@@ -598,7 +640,7 @@ def client_projection(sources, problems):
     for (host, size), reader in SCOPES.items():
         declarations = reader(sources, host, size)
         for region, entry, default in declarations:
-            if region.startswith("core/") and entry.startswith("core/"):
+            if region.startswith("core/"):
                 clients[Key(region, entry, host, size)] = default
     runtime = {(key.region, key.entry_id) for key in clients if key.host == "web"}
     inventory = core_pairs(web_registry(sources[WEB], {region for region, _ in runtime}))

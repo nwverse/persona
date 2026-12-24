@@ -1,6 +1,7 @@
 package logicalhistory
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,8 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
-	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -21,6 +22,74 @@ import (
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
+
+// ReadConversation reads the authorized conversation's usual window or its persisted history.
+// Put the search notice first in the budgeted header. Keep segment metadata separate from paging.
+func (s *Component) ReadConversation(ctx context.Context, c proto.Session, turns int, includeSegments bool, segment, query string) (items []proto.Item, notice, segments string, err error) {
+	if turns <= 0 {
+		turns = 2
+	}
+	var res struct {
+		Items []proto.Item `json:"items"`
+	}
+	segment, query = strings.TrimSpace(segment), strings.TrimSpace(query)
+	persisted := segment != "" || query != ""
+	if !persisted {
+		if err := s.host.Call(ctx, c.MachineID, assistantwire.DeviceSessionItems, map[string]any{"session_id": c.SessionID, "turns": min(turns, 10), "lazy_images": true}, &res); err != nil {
+			return nil, "", "", err
+		}
+		if !includeSegments {
+			return res.Items, "", "", nil
+		}
+	}
+	var logical *db.LogicalConversation
+	st, ok := s.host.Store().(ports.LogicalConversationStore)
+	if ok {
+		logical, err = s.host.LogicalConversation(ctx, st, c.MachineID, c.SessionID)
+		if err != nil {
+			return nil, "", "", err
+		}
+	}
+	if persisted {
+		res.Items, notice, err = s.persistedItems(ctx, st, c, logical, turns, segment, query)
+		if err != nil || !includeSegments {
+			return res.Items, notice, "", err
+		}
+	}
+	metadata, err := segmentList(c, logical)
+	if err != nil {
+		return nil, "", "", err
+	}
+	return res.Items, notice, "\n\n" + string(metadata), nil
+}
+
+func segmentList(c proto.Session, logical *db.LogicalConversation) ([]byte, error) {
+	type segment struct {
+		Ordinal   int    `json:"ordinal"`
+		State     string `json:"state"`
+		MachineID string `json:"machine_id"`
+		SessionID string `json:"session_id"`
+		Engine    string `json:"engine"`
+		Launcher  string `json:"launcher,omitempty"`
+		Model     string `json:"model,omitempty"`
+	}
+	var list struct {
+		Epoch             int64     `json:"epoch,omitempty"`
+		ClearFloorOrdinal int       `json:"clear_floor_ordinal,omitempty"`
+		Segments          []segment `json:"segments"`
+	}
+	if logical == nil {
+		list.Segments = []segment{{1, "active", c.MachineID, c.SessionID, proto.SessionEngineAgent(c), c.Launcher, c.Model}}
+	} else {
+		list.Epoch, list.ClearFloorOrdinal = logical.Epoch, logical.ClearFloorOrdinal
+		list.Segments = make([]segment, len(logical.Segments))
+		for i, seg := range logical.Segments {
+			list.Segments[i] = segment{seg.Ordinal, seg.State, seg.MachineID, seg.SessionID, seg.Engine, seg.Launcher, seg.Model}
+		}
+		slices.SortFunc(list.Segments, func(a, b segment) int { return cmp.Compare(a.Ordinal, b.Ordinal) })
+	}
+	return json.Marshal(list)
+}
 
 func VisibleSegments(c *db.LogicalConversation) []logwire.Segment {
 	out := make([]logwire.Segment, 0, len(c.Segments))
@@ -52,15 +121,39 @@ func HistorySegments(c *db.LogicalConversation, includeBeforeClear bool) []logwi
 	return segs
 }
 
+// equivalentSourceHistoryStore is the optional narrow hook a store may implement to record
+// an equivalent transport-only source history token without rotating the logical
+// conversation's history. Stores without it simply ignore the equivalent observation on
+// the read path; the authoritative sweep still updates the literal token later.
+type equivalentSourceHistoryStore interface {
+	ObserveConversationSourceEquivalent(ctx context.Context, machine, session, history string) error
+}
+
 // ObserveReadSource records a newly discovered source history generation during a read path.
 // Unchanged generations skip Postgres entirely to avoid needless transactions and NOWAIT locks;
 // transient ErrConversationSwitchBusy contention during read-path metadata updates is treated
 // as non-fatal because CheckRead enforces snapshot consistency at the end of the read.
+// Equivalent transport-only suffix changes are recorded without rotating the conversation
+// history, and a retired frozen segment's pinned generation is never rewritten by a live
+// source observation.
 func (c *Component) ObserveReadSource(ctx context.Context, st ports.LogicalConversationStore, seg logwire.Segment, history string) error {
 	if history == "" {
 		return c.host.Refusal(ctx, "missing_generation")
 	}
 	if seg.SourceHistory == history {
+		return nil
+	}
+	if seg.FrozenEnd != nil && seg.State == "retired" && seg.SourceHistory != "" && db.EquivalentSourceHistory(seg.SourceHistory, history) {
+		return nil
+	}
+	if db.EquivalentSourceHistory(seg.SourceHistory, history) {
+		if narrow, ok := st.(equivalentSourceHistoryStore); ok {
+			err := narrow.ObserveConversationSourceEquivalent(ctx, seg.MachineID, seg.SessionID, history)
+			if errors.Is(err, db.ErrConversationSwitchBusy) {
+				return nil
+			}
+			return err
+		}
 		return nil
 	}
 	err := st.ObserveConversationSource(ctx, seg.MachineID, seg.SessionID, history)
@@ -70,17 +163,37 @@ func (c *Component) ObserveReadSource(ctx context.Context, st ports.LogicalConve
 	return err
 }
 
+// ReadHandoffSource reads a runtime summary and local transcript reference together.
+// A fresh session or a cached summary only needs the reference, which never crosses machines.
+func (c *Component) ReadHandoffSource(ctx context.Context, source logwire.Segment, target string, referenceOnly bool, out any) error {
+	local := source.MachineID != "" && source.MachineID == target
+	if referenceOnly && !local {
+		return nil
+	}
+	params := map[string]any{"session_id": source.SessionID}
+	if referenceOnly {
+		params["reference_only"] = true
+	} else if local {
+		params["include_reference"] = true
+	}
+	return c.PhysicalCall(histguard.WithLiveRead(ctx), source.MachineID, assistantwire.DeviceAssistantHandoff, params, out)
+}
+
 func (c *Component) PhysicalCall(ctx context.Context, machine, method string, p any, out any) error {
 	ctx = context.WithValue(ctx, histguard.LogicalSourceKey{}, true)
 	raw, err := json.Marshal(p)
 	if err != nil {
 		return err
 	}
-	data, handled, err := c.host.HistoryAnswer(ctx, machine, method, raw)
+	answerCtx, taken := ctx, false
+	if page, ok := out.(*durablehistory.Page); ok {
+		answerCtx = durablehistory.WithPageTaker(ctx, func(answer durablehistory.Page) { *page, taken = answer, true })
+	}
+	data, handled, err := c.host.HistoryAnswer(answerCtx, machine, method, raw)
 	if !handled {
 		data, err = c.host.ReadPhysical(ctx, machine, method, p)
 	}
-	if err != nil {
+	if err != nil || handled && taken {
 		return err
 	}
 	return json.Unmarshal(data, out)
@@ -93,10 +206,14 @@ func (s *Component) Call(ctx context.Context, st ports.LogicalConversationStore,
 	case proto.MethodSessionItemsWindow:
 		return s.itemsWindow(ctx, st, c, raw)
 	}
-	var p durablehistory.Params
-	if err := json.Unmarshal(raw, &p); err != nil {
+	var request struct {
+		durablehistory.Params
+		ReferenceOnly bool `json:"reference_only"`
+	}
+	if err := json.Unmarshal(raw, &request); err != nil {
 		return nil, err
 	}
+	p := request.Params
 	if method == "session.item" || method == "session.image" {
 		return s.FullItem(ctx, c, method, p)
 	}
@@ -105,13 +222,13 @@ func (s *Component) Call(ctx context.Context, st ports.LogicalConversationStore,
 		if p.SkipBackground {
 			p.Turns = 10 // the page's most: the background rounds left out make room for the owner's
 		}
-		page, err := s.Page(ctx, st, c, p)
+		page, err := s.HandoffPage(ctx, st, c, p)
 		if err != nil {
 			return nil, err
 		}
 		partial, summary := page.Partial, ""
 		var recent []prompts.HandoffTurn
-		if hs, ok := s.host.Store().(durablehistory.PageStore); ok {
+		if hs, ok := s.host.Store().(durablehistory.PageStore); ok && !request.ReferenceOnly {
 			segs := HistorySegments(c, false)
 			for i := len(segs) - 1; i >= 0; i-- {
 				seg := segs[i]
@@ -127,6 +244,11 @@ func (s *Component) Call(ctx context.Context, st ports.LogicalConversationStore,
 		}
 		var rounds prompts.BackgroundRounds
 		for _, it := range page.Items {
+			// A runtime can retain the supervision template without its source metadata.
+			if p.SkipBackground && it.Kind == proto.KindText && it.Role == "user" && !prompts.UserAuthoredContext(it.Text) &&
+				(strings.HasPrefix(strings.TrimSpace(it.Text), "<persona-supervision ") || prompts.SupervisionEventHeader(it.Text) != "") {
+				it.Source = &proto.MessageSource{Kind: proto.SourceSupervision}
+			}
 			background := rounds.In(it)
 			if it.Kind != proto.KindText || (it.Role != "user" && it.Role != "assistant") {
 				continue
@@ -139,6 +261,10 @@ func (s *Component) Call(ctx context.Context, st ports.LogicalConversationStore,
 				continue
 			}
 			text := strings.TrimSpace(transcript.StripInjected(it.Text))
+			if p.SkipBackground && it.Role == "user" {
+				text = strings.TrimSpace(strings.TrimSuffix(text, "@[/.persona-snapshot (editor contents)]"))
+				text = strings.TrimSpace(strings.TrimSuffix(text, "@[/.persona-snapshot]"))
+			}
 			if text == "" {
 				continue
 			}
@@ -234,6 +360,46 @@ func mergeLogicalSpan(coverage []logwire.Range, end int, seg logwire.Segment, fr
 // Physical line intervals, not normalized-item counts, compose the public cursor.
 // A second read of the root detects activation or source rewrites during a page.
 func (s *Component) Page(ctx context.Context, st ports.LogicalConversationStore, c *db.LogicalConversation, p durablehistory.Params) (durablehistory.Page, error) {
+	return s.page(ctx, st, c, p, false)
+}
+
+// HandoffPage cleans user turns by source segment before recent excerpts or summaries are clipped.
+func (s *Component) HandoffPage(ctx context.Context, st ports.LogicalConversationStore, c *db.LogicalConversation, p durablehistory.Params) (durablehistory.Page, error) {
+	return s.page(ctx, st, c, p, true)
+}
+
+// backgroundPendingIDs resolves the O(1) active-card set for a background fold from the root-injected fleet
+// enumeration. A nil injection leaves the fold with transcript-intrinsic boundaries only.
+func (s *Component) backgroundPendingIDs(machine, sid string) []string {
+	if s.pendingInteractions == nil {
+		return nil
+	}
+	return transcript.PendingToolUseIDsFromInteractions(s.pendingInteractions(machine, sid))
+}
+
+// backgroundOpenPlanIDs resolves the open plan-id set for a background fold from the root-injected plan reader.
+func (s *Component) backgroundOpenPlanIDs(ctx context.Context, machine, sid string) []string {
+	if s.openPlanIDs == nil {
+		return nil
+	}
+	return s.openPlanIDs(ctx, machine, sid)
+}
+
+func (s *Component) page(ctx context.Context, st ports.LogicalConversationStore, c *db.LogicalConversation, p durablehistory.Params, handoff bool) (durablehistory.Page, error) {
+	timeline := p.TimelineMeta || p.FoldClasses != ""
+	if timeline {
+		// Negotiated metadata and selected compression use the same additive authoritative union as durable history;
+		// a caller-supplied partial list cannot hide another live card.
+		p.PendingToolUseIDs = append(p.PendingToolUseIDs, s.backgroundPendingIDs(c.MachineID, c.SessionID)...)
+	} else if p.FoldBackground && len(p.PendingToolUseIDs) == 0 {
+		// O(1) live-card boundary from the manager fleet; absent injection keeps transcript-intrinsic boundaries.
+		p.PendingToolUseIDs = s.backgroundPendingIDs(c.MachineID, c.SessionID)
+	}
+	if p.FoldBackground || timeline {
+		// Union the authoritative open-plan set so a caller-supplied list cannot hide a real awaiting plan; the fold
+		// deduplicates ids.
+		p.ActivePlanIDs = append(p.ActivePlanIDs, s.backgroundOpenPlanIDs(ctx, c.MachineID, c.SessionID)...)
+	}
 	page := durablehistory.Page{History: c.History, Items: []proto.Item{}, ClearFloorSeq: c.ClearFloorSeq}
 	segs := HistorySegments(c, p.IncludeBeforeClear)
 	floor := 0
@@ -251,6 +417,11 @@ func (s *Component) Page(ctx context.Context, st ports.LogicalConversationStore,
 		}
 	}
 	limit := logicalPageLimit(p)
+	if (p.FoldBackground || p.FoldClasses != "") && p.Turns > 0 && p.After == nil && p.Through == nil {
+		// Background compression spends one slot per round, so the cross-segment raw budget matches the shared
+		// bounded scan cap instead of the 2000-row output limit.
+		limit = transcript.BackgroundRawScanLimit
+	}
 	var coverage []logwire.Range
 	end := floor
 	moreSource, moreOlder := false, false
@@ -312,7 +483,13 @@ func (s *Component) Page(ctx context.Context, st ports.LogicalConversationStore,
 		}
 		if p.Turns > 0 && !forward {
 			params["turns"] = min(p.Turns, 10)
+			if p.FoldBackground || p.FoldClasses != "" {
+				// Cross-segment background folding needs the wider raw scan at each physical source; the fold
+				// itself is built only after segments are combined below.
+				params["turn_raw_limit"] = transcript.BackgroundRawScanLimit
+			}
 		}
+		agyHandoff := handoff && (proto.AssistantEngineKind(seg.Engine) == "agy" || seg.Engine == "antigravity")
 		segCtx := logicalSegmentContext(ctx, seg, p.Strict)
 		stopSegments := false
 		var pager histguard.BackwardPager
@@ -367,6 +544,7 @@ func (s *Component) Page(ctx context.Context, st ports.LogicalConversationStore,
 			allStrict = allStrict && source.StrictRead
 			// A fold must be built after combining segments, never imported as source data.
 			prevItems := len(page.Items)
+			page.Items = slices.Grow(page.Items, len(source.Items))
 			for _, it := range source.Items {
 				if !forward && inner > 0 && reqBefore > 0 && it.Seq >= reqBefore {
 					continue
@@ -383,6 +561,9 @@ func (s *Component) Page(ctx context.Context, st ports.LogicalConversationStore,
 				}
 				if seg.State == "retired" {
 					projected.RetiredSegment = true
+				}
+				if agyHandoff && projected.Kind == proto.KindText && projected.Role == "user" {
+					projected.Text = compat.CleanAgyHandoffUserText(projected.Text)
 				}
 				page.Items = append(page.Items, projected)
 			}
@@ -470,16 +651,7 @@ func (s *Component) Page(ctx context.Context, st ports.LogicalConversationStore,
 		}
 	}
 	if p.Turns > 0 && !forward {
-		first, seen := len(page.Items), 0
-		for first > 0 && seen < min(p.Turns, 10) {
-			first--
-			if transcript.IsPagePrompt(page.Items[first]) {
-				seen++
-			}
-		}
-		for first > 0 && page.Items[first].Seq == page.Items[first-1].Seq {
-			first--
-		}
+		first := turnStart(page.Items, p.Turns)
 		if first > 0 {
 			trimmedFront = true
 		}
@@ -532,7 +704,7 @@ func (s *Component) Page(ctx context.Context, st ports.LogicalConversationStore,
 		page.More = page.MoreAfter
 		page.MoreAfter = false
 	}
-	page.Items = durablehistory.FinalizeItems(page.Items, p)
+	page = durablehistory.FinalizePage(page, p)
 	if err := s.CheckRead(ctx, st, c); err != nil {
 		return page, err
 	}
@@ -560,6 +732,27 @@ func (s *Component) CheckRead(ctx context.Context, st ports.LogicalConversationS
 	return nil
 }
 
+// segmentStarredItemIDs projects public stars onto one physical history. The first
+// segment accepts both legacy bare IDs and stars explicitly scoped to that segment.
+func segmentStarredItemIDs(seg logwire.Segment, starred []string) []string {
+	var out []string
+	for _, id := range starred {
+		if seg.Ordinal > 1 {
+			if source, ok := seg.SourceItemID(id); ok {
+				out = append(out, source)
+			}
+			continue
+		}
+		segment, source, scoped := proto.ParseSegmentItemID(id)
+		if !scoped {
+			out = append(out, id)
+		} else if segment == seg.ID {
+			out = append(out, source)
+		}
+	}
+	return out
+}
+
 func (s *Component) logicalUserInputs(ctx context.Context, st ports.LogicalConversationStore, c *db.LogicalConversation, p durablehistory.Params) (json.RawMessage, error) {
 	out := proto.UserInputIndex{History: c.History, Inputs: []proto.UserInputPosition{}, ClearFloorSeq: c.ClearFloorSeq}
 	for _, seg := range HistorySegments(c, p.IncludeBeforeClear) {
@@ -575,7 +768,7 @@ func (s *Component) logicalUserInputs(ctx context.Context, st ports.LogicalConve
 			if len(p.PendingToolUseIDs) > 0 {
 				params["pending_tool_use_ids"] = p.PendingToolUseIDs
 			}
-			if segStars := views.SegmentStarredItemIDs(seg, p.StarredItemIDs); len(segStars) > 0 {
+			if segStars := segmentStarredItemIDs(seg, p.StarredItemIDs); len(segStars) > 0 {
 				params["starred_item_ids"] = segStars
 			}
 		}
@@ -588,7 +781,12 @@ func (s *Component) logicalUserInputs(ctx context.Context, st ports.LogicalConve
 			segCtx = histguard.WithoutLiveRead(ctx)
 		}
 		var source proto.UserInputIndex
-		if err := s.PhysicalCall(segCtx, seg.MachineID, assistantwire.DeviceSessionItems, params, &source); err != nil {
+		err := s.PhysicalCall(segCtx, seg.MachineID, assistantwire.DeviceSessionItems, params, &source)
+		if err != nil && seg.FrozenEnd != nil && s.host.MissingTranscript(err) {
+			// The retired segment's transcript is gone: its stored rows are the only copy, cut bodies included.
+			err = s.PhysicalCall(db.WithTruncatedNavigation(segCtx), seg.MachineID, assistantwire.DeviceSessionItems, params, &source)
+		}
+		if err != nil {
 			if s.host.MissingTranscript(err) && s.host.UnwrittenSegmentReadable(ctx, c, seg) {
 				continue
 			}

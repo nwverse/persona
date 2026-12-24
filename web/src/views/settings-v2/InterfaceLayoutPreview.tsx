@@ -5,7 +5,7 @@ import { Suspense } from "react";
 import { lazyPage } from "../../lib/lazy-page";
 import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
 import { cx } from "../../ui/atoms";
-import { PhoneTabBarView } from "../PhoneTabBar";
+import { getPhoneTabBarView } from "../../ui/phone-preview";
 import type { PageArrangement } from "../SidebarPageList";
 import type { WorkbenchScene } from "./interface-layout-catalog";
 import type { ResolvedWorkbenchRegion } from "./interface-layout-model";
@@ -43,6 +43,12 @@ const OverviewScene = lazyPage(() =>
 );
 const TasksScene = lazyPage(() => import("./layout-workbench/preview/scenes/TasksScene").then((m) => m.TasksScene));
 const AgentsScene = lazyPage(() => import("./layout-workbench/preview/scenes/AgentsScene").then((m) => m.AgentsScene));
+const NewAgentScene = lazyPage(() =>
+  import("./layout-workbench/preview/scenes/NewAgentScene").then((m) => m.NewAgentScene),
+);
+const WorkspaceBoardScene = lazyPage(() =>
+  import("./layout-workbench/preview/scenes/WorkspaceBoardScene").then((m) => m.WorkspaceBoardScene),
+);
 const MessagesScene = lazyPage(() =>
   import("./layout-workbench/preview/scenes/MessagesScene").then((m) => m.MessagesScene),
 );
@@ -96,6 +102,7 @@ export function InterfaceLayoutPreview({
   onSelectZone,
   onSelectItem,
 }: InterfaceLayoutPreviewProps) {
+  const PhoneTabBarView = getPhoneTabBarView();
   const sidebarHeaderRegion = regionsById.get("core/navigation.sidebar-header")!;
   const phoneTabsRegion = regionsById.get("core/navigation.mobile-tab-bar")!;
   const sidebarAsRail = sidebarHeaderRegion.variant === "rail";
@@ -165,6 +172,14 @@ export function InterfaceLayoutPreview({
     ) : scene === "agents" ? (
       <Suspense fallback={sceneFallback}>
         <AgentsScene {...sceneCommonProps} />
+      </Suspense>
+    ) : scene === "new_agent" ? (
+      <Suspense fallback={sceneFallback}>
+        <NewAgentScene {...sceneCommonProps} />
+      </Suspense>
+    ) : scene === "workspace_board" ? (
+      <Suspense fallback={sceneFallback}>
+        <WorkspaceBoardScene {...sceneCommonProps} />
       </Suspense>
     ) : scene === "messages" ? (
       <Suspense fallback={sceneFallback}>
@@ -266,13 +281,17 @@ export function InterfaceLayoutPreview({
             onSelectItem("core/navigation.mobile-tab-bar", mappedId, link);
           }}
         >
-          <PhoneTabBarView
-            tab="assistant"
-            waiting={2}
-            showMessages={showMessagesTab}
-            showExternal={showExternalTab}
-            onNavigate={(e) => e.preventDefault()}
-          />
+          {PhoneTabBarView && (
+            <Suspense fallback={null}>
+              <PhoneTabBarView
+                tab="assistant"
+                waiting={2}
+                showMessages={showMessagesTab}
+                showExternal={showExternalTab}
+                onNavigate={(e) => e.preventDefault()}
+              />
+            </Suspense>
+          )}
         </div>
       </PreviewZone>
     </div>

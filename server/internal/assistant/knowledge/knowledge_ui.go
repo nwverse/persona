@@ -7,7 +7,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/bgjobwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extension/hostpressure/pressurewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/knowledgeuihost"
@@ -163,4 +166,58 @@ func (h knowledgeUIHost) ArchiveMedia(ctx context.Context, id, ref string) (conn
 	}
 	err := h.c.host.AppCall(ctx, assistantwire.AppConnectors, assistantwire.ConnectorsArchiveMedia, map[string]any{"id": id, "ref": ref}, &out)
 	return out.Media, err
+}
+
+func (h knowledgeUIHost) JobWake(source string) {
+	select {
+	case h.c.kb.history.jobWake <- source:
+	default:
+	}
+}
+
+// HostPressure reports generic runtime pressure indicators (foreground DB pool waiting/utilization,
+// cumulative saturation and lock-not-available counters, and active foreground KB requests) so
+// background history import can yield cooperatively without stopping permanently.
+func (h knowledgeUIHost) HostPressure(_ context.Context) (fgWaiting int64, fgUtil int, saturatedTotal int64, lockNotAvailTotal int64, fgActive int64) {
+	fgActive = h.c.kb.foregroundActive.Load()
+	st := h.c.host.Store()
+	if st == nil {
+		return 0, 0, 0, 0, fgActive
+	}
+	stats, ok := st.(interface{ PoolStats() db.PoolStatsReport })
+	if !ok {
+		return 0, 0, 0, 0, fgActive
+	}
+	rep := stats.PoolStats()
+	saturatedTotal = rep.SaturatedTotal
+	lockNotAvailTotal = rep.LockNotAvailableTotal
+	for _, p := range rep.Pools {
+		if p.Role != db.PoolForeground.String() && p.Role != "" {
+			continue
+		}
+		fgWaiting += p.Waiting
+		if p.MaxConns > 0 {
+			if util := int(p.Acquired * 100 / p.MaxConns); util > fgUtil {
+				fgUtil = util
+			}
+		}
+	}
+	return fgWaiting, fgUtil, saturatedTotal, lockNotAvailTotal, fgActive
+}
+
+// hostPressureForeground is the same reading for the process's host pressure sampler, which grades it for
+// host.pressure and the local snapshot file (extension/hostpressure).
+func (c *Component) hostPressureForeground() pressurewire.Foreground {
+	waiting, util, saturated, lockRefused, active := knowledgeUIHost{c: c}.HostPressure(context.Background())
+	return pressurewire.Foreground{Active: active, DBWaiting: waiting, DBUtilizationPercent: util, DBSaturatedTotal: saturated,
+		DBLockNotAvailableTotal: lockRefused}
+}
+func (c *Component) JobWakes() <-chan string { return c.kb.history.jobWake }
+func (c *Component) JobSnapshots(ctx context.Context) []bgjobwire.JobSnapshot {
+	ctx, done, _, ok := c.historyRun(ctx)
+	if !ok {
+		return []bgjobwire.JobSnapshot{{State: bgjobwire.StateUnavailable}}
+	}
+	defer done()
+	return c.ui.JobSnapshots(ctx)
 }

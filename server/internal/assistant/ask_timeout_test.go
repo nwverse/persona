@@ -14,7 +14,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -395,19 +394,6 @@ func TestGoldenQuestionTimedOutAnswer(t *testing.T) {
 }
 
 // A channel card closed by the timeout says nobody answered in time, never that the user answered.
-func TestQuestionTimeoutClosedCardText(t *testing.T) {
-	ix := timeoutQuestion("ix_text", "s1", time.Hour)
-	r := proto.Resolution{Answers: map[string]string{timeoutAsk: "go on"}, AnsweredBy: proto.AnsweredByTimeout}
-	for _, l := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-		how := answerText(l, ix, r)
-		got := resolutionText(l, ix, r)
-		if got != i18n.T(l, "assistant-feishu_cards.by_timeout", i18n.Args{"how": how}) ||
-			got == i18n.T(l, "assistant-feishu_cards.by_other", i18n.Args{"how": how}) || got == how {
-			t.Fatalf("%s: %q", l, got)
-		}
-	}
-}
-
 func TestQuestionTimeoutSettingDefaultsAndView(t *testing.T) {
 	s := newTestService(t, newFakeHub().withMachine())
 	rec := httptest.NewRecorder()
@@ -424,10 +410,7 @@ func TestQuestionTimeoutSettingDefaultsAndView(t *testing.T) {
 func TestQuestionTimeoutSettingToolApprovalAndReadback(t *testing.T) {
 	ctx := context.Background()
 	s := newTestService(t, newFakeHub().withMachine())
-	tool := func(args string) (string, bool) {
-		r := s.Tool(ctx, ToolCall{Name: "persona_settings", Arguments: json.RawMessage(args), MachineID: "server", SessionID: "conv1"})
-		return r.Content[0].Text, r.IsError
-	}
+	tool := settingsToolAs(ctx, s, "conv1")
 	if got, isErr := tool(`{"action":"get","key":"assistant.question_timeout_minutes"}`); isErr || got != "0" {
 		t.Fatalf("default readback: %q error=%v", got, isErr)
 	}
@@ -439,7 +422,7 @@ func TestQuestionTimeoutSettingToolApprovalAndReadback(t *testing.T) {
 	if len(s.pendingQuestions()) != 0 {
 		t.Fatal("invalid values unexpectedly created approval cards")
 	}
-	go func() {
+	testGo(t, func() {
 		q, ok := awaitCard(s)
 		if !ok {
 			return
@@ -452,7 +435,7 @@ func TestQuestionTimeoutSettingToolApprovalAndReadback(t *testing.T) {
 		if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: q.ID, Answer: answer}); err != nil {
 			t.Errorf("approve: %v", err)
 		}
-	}()
+	})
 	if out, isErr := tool(`{"action":"set","key":"assistant.question_timeout_minutes","value":30}`); isErr || !strings.Contains(out, "30") {
 		t.Fatalf("approved setting: %q error=%v", out, isErr)
 	}

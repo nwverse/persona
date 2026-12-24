@@ -40,7 +40,7 @@ Domains are examples; replace with your configuration. HTTP addresses should be 
 
 Both listeners share header timeout, idle-connection timeout, and header-size limits.
 The 310-second idle timeout lets browsers such as Chrome reuse connections through their five-minute idle window.
-No whole-request read / write timeout, avoiding truncating WebSockets or large-file transfers. Instead a request body that sends nothing for 2 minutes is answered and let go: over HTTP/1 its connection is closed; over HTTP/2, which clients of the TLS listener usually negotiate, only that request's stream ends. A slow upload that keeps moving is not cut (`server/internal/hub/bodyidle.go`).
+No whole-request read / write timeout, avoiding truncating WebSockets or large-file transfers. Instead a request body that sends nothing for 2 minutes is answered and let go: over HTTP/1 its connection is closed; over HTTP/2, which clients of the TLS listener usually negotiate, only that request's stream ends. A slow upload that keeps moving is not cut (`server/internal/hubedge/bodyidle.go`).
 
 The two `advertise_*` switches control only discovery, not explicitly configured `public_url` / `public.advertise`. With TLS enabled, discovered candidates use HTTPS and the TLS port; explicit HTTP URLs remain unchanged.
 
@@ -229,6 +229,11 @@ Hub trusts only connection source and local receiving addresses, **not `X-Forwar
 **Docker Desktop / OrbStack forwarded sources** are not guaranteed gateways: Docker Desktop gvisor networking may make local and LAN clients share one public-looking address. Hub uses the actual peer, so plaintext APIs return `403 tls_required`; whitelisting only `docker network inspect`'s gateway may not help. While connecting, inspect the remote address for container port 18660 with `docker compose exec hub netstat -tn`, then follow [Docker troubleshooting](docker.md#plaintext-connections-on-docker-desktop--orbstack). Prefer hub TLS. For local-only trials, bind host ports to `127.0.0.1`, then whitelist the observed forwarded source as a single-address CIDR in `security.trusted_cidrs`. That source may represent all forwarded clients; a whitelist does not restore original identity.
 
 HTTP forwarding metadata makes requests public for authorization: master-token restrictions, health redaction, and failed-authentication limits apply even when the immediate peer is loopback. Valid credentials bypass failure blocks. For a loopback proxy, failure budgets use the peer plus the rightmost `X-Forwarded-For` address, which the proxy must append or overwrite with its actual client; changing left-hand addresses does not reset that budget. A separate peer total at ten times the source limit bounds proxies that fail to append XFF. Password login uses the same source key and peer total, alongside its existing global budget. Admin pages and APIs return 404. A local proxy's plaintext hop is accepted separately; a LAN proxy must report HTTPS. Direct public plaintext peers cannot use these headers to bypass TLS. A proxy must terminate public TLS and send forwarding metadata. Headerless TCP tunnels still need PROXY protocol or access controls in front of the hub. See [link.md](link.md#hub-behind-a-reverse-proxy) for browser sign-in and the local admin password-setting entry.
+
+Manager install scripts, bus joins and bus credentials have a stricter rule for HTTP forwarding.
+The proxy must connect over loopback and overwrite the incoming scheme with `X-Forwarded-Proto: https`
+or `Forwarded: proto=https` after terminating TLS. Strip client-supplied scheme headers first.
+The exception does not apply to LAN proxies or public PROXY protocol listeners.
 
 **Tailscale**: direct tailnet connections retain their usual VPN classification, but publishing the hub with `tailscale serve` adds forwarding headers, so even tailnet devices are treated as public and must sign in with a device credential; the master token cannot be used through Serve.
 

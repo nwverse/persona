@@ -19,25 +19,50 @@ import (
 
 type SeedImporter func(context.Context, pgx.Tx, extension.Record, *storage.Seed) (bool, error)
 
+const recordingExtensionID = "recording"
+
+// errRecordingCandidateOff is the temporary Wave C5b seal on the standard recording process. The legacy
+// recordinghost writer remains the only production writer until the explicit C5d cutover.
+var errRecordingCandidateOff = errors.New("standard recording runtime is off until the explicit writer cutover")
+
 func BuiltinSeed(marker string, importer SeedImporter, retire func(context.Context, pgx.Tx) error) extension.BuiltinBootstrap {
-	return func(ctx context.Context, store extension.Store, row extension.Record, checkEnable func() error) error {
+	return func(ctx context.Context, store extension.Store, row extension.Record, checkEnable func() error) (bool, bool, error) {
 		database, ok := store.(*db.DB)
 		if !ok {
-			return storage.ErrUnavailable
+			return false, false, storage.ErrUnavailable
 		}
-		return database.BootstrapBuiltin(ctx, row, marker, func(tx pgx.Tx) (bool, json.RawMessage, error) {
+		return database.BootstrapBuiltin(ctx, row, marker, func(tx pgx.Tx) (bool, bool, json.RawMessage, error) {
 			seed := storage.NewSeed(row.Granted.Storage)
 			enabled, err := importer(ctx, tx, row, seed)
-			if err == nil && enabled {
-				err = checkEnable()
-			}
 			if err != nil {
-				return false, nil, err
+				return false, false, nil, err
 			}
 			data, err := seed.Encode()
-			return enabled, data, err
+			if err != nil {
+				return false, false, nil, err
+			}
+			// The importer also reports whether it found historical evidence worth migrating. An empty seed is
+			// not storage: a fresh install keeps the compiled built-in in memory and writes no row or space.
+			persist := seedHasEntries(data)
+			if enabled {
+				if err := checkEnable(); err != nil {
+					return false, false, nil, err
+				}
+			}
+			if !persist {
+				data = nil
+			}
+			return enabled, persist, data, nil
 		}, retire)
 	}
+}
+
+func seedHasEntries(data json.RawMessage) bool {
+	var state struct {
+		Entries map[string]json.RawMessage `json:"entries"`
+		Blobs   map[string]json.RawMessage `json:"blobs"`
+	}
+	return json.Unmarshal(data, &state) == nil && (len(state.Entries) > 0 || len(state.Blobs) > 0)
 }
 
 func (h *Manager) addStandardBuiltins(reg *extension.Registry) {
@@ -82,8 +107,16 @@ func (h *Manager) addStandardBuiltin(reg *extension.Registry, desc builtinext.St
 	if err != nil {
 		return err
 	}
+	if manifest.ID == recordingExtensionID && !h.recordingCandidateSelected() {
+		// Keep the owner's stored enabled row intact for the explicit cutover, but never start the candidate from it
+		// while legacy is the selected writer.
+		reg.KeepOff(recordingExtensionID, errRecordingCandidateOff)
+	}
 	if !desc.DisableBuiltinHandoff {
 		reg.AllowBuiltinHandoff(manifest.ID)
+		if desc.AutoHandoff {
+			reg.AllowAutoBuiltinHandoff(manifest.ID)
+		}
 		if manifest.ID == githubwire.ID {
 			reg.CheckPreexisting = h.checkPreexistingConnector
 		}

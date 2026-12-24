@@ -3,9 +3,12 @@
 // is the part with no DOM of its own: whose key it is, and where focus goes. The cards hang these on their root
 // (useCardKeys in views/chat/Interactions.tsx); the shortcut that hands the card the keyboard is "focus-card"
 // (lib/shortcuts.ts, lib/use-shortcuts.ts).
-import { COMPOSER_INPUT } from "./dock-focus";
+import { COMPOSER_INPUT, focusComposerInput } from "./dock-focus";
 import { composing } from "./send-history";
 import { EDITABLE } from "./shortcuts";
+import { UNANSWERABLE } from "./waiting-card-focus";
+
+export { focusWaitingCard } from "./waiting-card-focus";
 
 /** What a key press on a card is: Esc back to the composer, a digit picking an option, Enter running the main action;
  *  null when the key is someone else's. */
@@ -15,9 +18,6 @@ export type CardKeyAction = { kind: "esc" } | { kind: "digit"; digit: number } |
  *  Enter denies), not the card's main action — and a digit pressed while one has focus is its click's, not the card's. */
 const INTERACTIVE = "button, a[href], summary, [role='button'], [role='link'], [role^='menuitem'], [role='option'], [role='tab'], [role='radio'], [role='checkbox'], [role='switch']";
 
-/** A card shown but not answerable here (a session this page cannot approve): InteractionCard wraps it in a disabled
- *  fieldset, which stops its buttons but not a plain div's focus — so the card's own keys stand down there too. */
-const UNANSWERABLE = "fieldset[disabled]";
 
 export interface CardKeyEvent {
   key: string;
@@ -59,16 +59,6 @@ export function cardKeyAction(e: CardKeyEvent, root: Element | null): CardKeyAct
 export function focusComposer(): boolean {
   const el = [...document.querySelectorAll<HTMLElement>(`[data-chat-dock] ${COMPOSER_INPUT}`)].find((t) => !t.matches(":disabled,[aria-disabled=true]") && t.getClientRects().length > 0);
   if (!el) return false;
-  el.focus();
-  return true;
-}
-
-/** The first waiting card on the page that is showing and can be answered here (what the "focus-card" shortcut gives
- *  the keyboard). */
-export function focusWaitingCard(): boolean {
-  const el = [...document.querySelectorAll<HTMLElement>(`[data-card-keys]:not(${UNANSWERABLE} *)`)]
-    .find((e) => e.getClientRects().length > 0);
-  if (!el) return false;
-  el.focus();
+  focusComposerInput(el);
   return true;
 }

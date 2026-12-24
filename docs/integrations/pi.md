@@ -116,7 +116,7 @@ The package carried by node is the version to run (see `docs/integrations/runtim
   With no session open in pi-web, there is nothing to reload. The next session still opens with cached old code, then switches immediately after opening.
 - **Companion process**: likewise fetches and installs the package, then exits; launchd / systemd restarts it with the new code (without supervision it would stay stopped, so supervision is required).
 - If switching fails (old pi cannot register commands, or the reload returns the old version): stay on the old version and do not retry that version in this process; retry after pi restarts.
-- To see the running version: node logs `runtime pi-web <version> #N connected`; extension logs require `PERSONA_PI_DEBUG=1`.
+- To see the running version: node logs `msg="runtime connected" ... event=connected runtime=pi-web ... detail=<version>` (older builds print `runtime pi-web <version> #N connected`); extension logs require `PERSONA_PI_DEBUG=1`.
 
 The first switch (from a version without this mechanism, or an installation from a checkout) must be manual: run `install.mjs`, `pi install` the new path, run the companion from the new path, and restart pi-web and the companion.
 These are all terminal commands on that computer (or ask an Agent to do it); there is no UI to click through.
@@ -219,3 +219,22 @@ The normal durable delivery path waits for idle, so the next `before_agent_start
 can apply the fresh snapshot and policy together. An answer to the current turn's
 own question may resolve that question without changing its role or permissions.
 Ordinary coding Agent steering is unchanged.
+
+### Visitor sessions
+
+With `guest_dm_full_session` enabled, the `pi-web` launcher can host a full
+visitor DM. Visitor Agents can use `pi-web` or the terminal `pi` launcher.
+Both require a node announcing `visitor_isolation_v1` and `visitor_pi_start.v1`.
+The separate narrow guest mode still requires a guest-isolated runtime.
+
+Pi chooses its own session ID. The disk companion prepares the web session
+with `ensure_session`, or the extension reports the ID of the new terminal
+pane. The node records the visitor mark and the manager checks the ID against
+existing sessions and concurrent starts. Only after saving the actual ID and
+binding the full DM's reply target does the manager send the first message.
+This also covers tool discovery on a different live Pi connection.
+A failed prepare releases no input. Descendants cannot reply as the DM.
+
+Persona restricts its own tools and omits owner memory. Pi retains its local
+file and shell permissions. Use a computer and working directory appropriate
+for the access you intend to grant.

@@ -1,49 +1,62 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatNumber, t } from "../../i18n";
 import { ApiError, errorText, invalidateInFlightGets } from "../../lib/api";
+import { hubHasExt } from "../../lib/extension-api";
+import { navigate } from "../../lib/router";
+import { integrationHref } from "../../lib/settings-href";
+import { BASE } from "../../lib/base";
+import { codingAgentPermissionHref } from "../../lib/agent-permission-copy";
 import { SUPERVISE_PURPOSE } from "../../lib/background-supervisor";
-import { sameManager } from "../../lib/manager-choice";
+import { machineBelongsToManager, sameManager } from "../../lib/manager-choice";
 import { modelPurpose, type ModelConfigurationBody, type ModelPurpose } from "../../lib/model-config";
 import {
-  buildInheritanceView, canWriteInheritanceOverrides, catalogLists, clearPurposeOverride,
+  buildInheritanceView, canWriteInheritanceOverrides, catalogLists, chooseProvider, clearPurposeOverride, draftFor,
   effectiveOverviewItems, followedCategory, followTargetInfo, formatResetResolved,
   hasInheritanceLayout, INHERITANCE_ROOT_ORDER, inheritanceParentName, inheritanceRootName,
-  modelInheritanceConfiguration, primaryInheritanceStatus, purposeGroups, purposeResetScope,
-  resetModelOverrides, resolvedOriginLine, resolvedPurposeRowSummary, restoreModelOverrides,
-  withPurposeAfter, withUsesAfterCategories,
+  matchesVoiceModel, modelInheritanceConfiguration, modelPatch, primaryInheritanceStatus, purposeGroups, purposeResetScope,
+  resetModelOverrides, resolvedOriginLine, resolvedPurposeRowSummary, restoreModelOverrides, saveModelPurpose,
+  voiceModelExtension, withPurposeAfter, withUsesAfterCategories,
 } from "../../lib/model-config-execution";
+import {
+  evaluateDefaultLauncherHealth, launcherToProviderId, providerToLauncherName,
+} from "../../lib/launcher-fleet-health";
 import type { ModelInheritanceRoot, ModelOverrideScope, ModelOverrideUndoReceipt } from "../../lib/model-inheritance-wire";
 import { MODEL_ROLES_FEATURE } from "../../lib/model-profiles";
 import { effortTitle } from "../../lib/session-actions";
 import { useStore } from "../../lib/store";
-import { Button, IconButton, Loading, toast } from "../../ui/atoms";
+import { Button, IconButton, Loading, Pill, toast } from "../../ui/atoms";
 import { DisclosureBody, DisclosureHeader } from "../../ui/DisclosureSection";
 import { Icon } from "../../ui/icons";
 import { SEARCH_FOCUS } from "../../ui/SearchField";
 import { scrollBehavior } from "../../ui/stream/motion";
 import { CollaborationRoles, type DefaultRoleSummary } from "./CollaborationRoles";
+import {
+  DefaultLauncherHealthNote, launcherDisplayName, launcherHealthBadgeText, notifyDefaultLauncherSwitched,
+  onDefaultLauncherSwitched, useLauncherFleetHealth,
+} from "../DefaultLauncherHealthNote";
 import { ModelAdvancedOverrides, PurposeRow, type ResetFeedbackBanner } from "./ModelAdvancedOverrides";
 import { ModelSwitchAllCard } from "./ModelSwitchAllCard";
 import { canSwitchAll } from "../../lib/model-switch-all";
 import { ModelProfiles } from "./ModelProfiles";
 import { PurposeEditor } from "./ModelPurposeEditor";
-import { SafetyApprovalsSettings } from "./SafetyApprovalsSettings";
 import { ConfigurationManager } from "./ConfigurationManager";
 import { Group } from "./SettingsParts";
 
 export function ModelConfiguration({
+  manager,
   open,
   onOpen,
   onProviders,
   onJump,
 }: {
+  manager?: string;
   open: string | null;
   onOpen: (id: string | null) => void;
   onProviders: () => void;
   onJump?: (target: string) => void;
 }) {
   return (
-    <ConfigurationManager>
+    <ConfigurationManager manager={manager}>
       {(manager) => (
         <ModelConfigurationForManager
           key={manager}
@@ -96,13 +109,37 @@ function ModelConfigurationForManager({
   const [rolesRefresh, setRolesRefresh] = useState(0);
   const [supportsRoleDispatch, setSupportsRoleDispatch] = useState(true);
   const [defaultRole, setDefaultRole] = useState<DefaultRoleSummary | null>(null);
+  const [switchingLauncher, setSwitchingLauncher] = useState(false);
+  const [switchLauncherError, setSwitchLauncherError] = useState("");
+  const switchingLauncherRef = useRef(false);
+  const mountedRef = useRef(true);
 
+  // Settings search can land on a mounted page. Apply the filter once per jump,
+  // leaving the user free to clear it or fold the results again.
+  const voiceTarget = typeof window !== "undefined" && window.location.hash === "#settings-voice-model";
+  useEffect(() => {
+    if (!voiceTarget) return;
+    setQuery(t("settings-modelconfiguration.voice_model"));
+    setAdvancedOpen(true);
+  }, [voiceTarget]);
+
+  const hasExtensionSettings = useStore((s) => hubHasExt(s.features, "manager"));
+  const allMachines = useStore((s) => s.machines);
+  const scopedMachines = useMemo(
+    () => (allMachines ?? []).filter((m) => machineBelongsToManager(m, manager)),
+    [allMachines, manager],
+  );
   const rolesEnabled = useStore(({ features, assistant }) =>
     features.includes(MODEL_ROLES_FEATURE)
     && assistant?.collaboration_roles === true
     && sameManager(assistant.manager, manager),
   );
   const rolesOwnDispatch = rolesEnabled && supportsRoleDispatch;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   // Each load's number: only the latest one's answer is shown, so an older GET still on its way cannot overwrite a save.
   const loads = useRef(0);
@@ -150,6 +187,71 @@ function ModelConfigurationForManager({
     setRolesRefresh((value) => value + 1);
     return load(true);
   };
+
+  useEffect(() => {
+    return onDefaultLauncherSwitched((changedManager) => {
+      if (!changedManager || sameManager(changedManager, manager)) void reload({ keepFeedback: true });
+    });
+  }, [manager]);
+
+  const { fleet: fleetHealth, k1: fleetK1, reload: reloadFleetHealth } = useLauncherFleetHealth({
+    machines: scopedMachines,
+    manager,
+    providers: data?.providers,
+    k1: data,
+    enabled: Boolean(data),
+  });
+
+  const codingPurpose = useMemo(
+    () => data?.purposes.find((p) => p.id === "agent.new"),
+    [data],
+  );
+  const codingLauncherReport = useMemo(() => {
+    if (!data || !codingPurpose) return null;
+    const launcher = providerToLauncherName(codingPurpose.effective?.provider || codingPurpose.override?.provider);
+    if (!launcher) return null;
+    return evaluateDefaultLauncherHealth({
+      currentLauncher: launcher,
+      fleet: fleetHealth,
+      providers: data.providers,
+      allowedProviderIds: codingPurpose.provider_ids,
+      k1: fleetK1,
+    });
+  }, [data, codingPurpose, fleetHealth, fleetK1]);
+
+  const switchDefaultCodingLauncher = useCallback(async (fallbackLauncher: string) => {
+    if (!codingPurpose || !data || switchingLauncherRef.current) return;
+    switchingLauncherRef.current = true;
+    setSwitchingLauncher(true);
+    setSwitchLauncherError("");
+    const at = loads.current;
+    try {
+      const nextDraft = chooseProvider(draftFor(codingPurpose), launcherToProviderId(fallbackLauncher));
+      const patch = modelPatch(codingPurpose, nextDraft);
+      await saveModelPurpose(codingPurpose, patch, manager);
+      if (!mountedRef.current || at !== loads.current) return;
+      notifyDefaultLauncherSwitched(manager);
+      reloadFleetHealth();
+      await reload();
+      toast(
+        t("settings-modelconfiguration.fleet_switched", {
+          name: launcherDisplayName(fallbackLauncher, data.providers),
+        }),
+        "ok",
+      );
+    } catch (e) {
+      if (!mountedRef.current) return;
+      const msg = e instanceof ApiError && e.status === 409
+        ? t("settings-modelconfiguration.conflict")
+        : errorText(e);
+      setSwitchLauncherError(msg);
+      toast(msg, "error");
+      if (e instanceof ApiError && e.status === 409) await reload();
+    } finally {
+      switchingLauncherRef.current = false;
+      if (mountedRef.current) setSwitchingLauncher(false);
+    }
+  }, [codingPurpose, data, manager, reloadFleetHealth]);
 
   const inheritanceMode = hasInheritanceLayout(data);
   const overrideWrites = canWriteInheritanceOverrides(data);
@@ -365,6 +467,8 @@ function ModelConfigurationForManager({
     : "";
   const anyBusy = busyResetKey !== null;
 
+  // A missing row can also mean a disabled extension or an incomplete listing.
+  const showVoiceHelp = data && !error && !data.purposes.some(voiceModelExtension) && (!query.trim() || matchesVoiceModel(query));
   const noSearchMatches = Boolean(
     data && query.trim() && (inheritanceView ? !inheritanceView.hasMatches : legacyGroups.length === 0),
   );
@@ -373,6 +477,16 @@ function ModelConfigurationForManager({
   return (
     <>
       <h2 className="mb-3 px-1 text-card-title font-semibold text-ink">{t("settings-nav.tab_model_config")}</h2>
+
+      {data && (
+        <DefaultLauncherHealthNote
+          report={codingLauncherReport}
+          providers={data.providers}
+          switching={switchingLauncher}
+          error={switchLauncherError}
+          onRecover={(fallback) => void switchDefaultCodingLauncher(fallback)}
+        />
+      )}
 
       {data && inheritanceMode && (
         <div data-testid="model-effective-overview" className="mb-4 rounded-card bg-surface px-3.5 py-3 shadow-card">
@@ -388,6 +502,15 @@ function ModelConfigurationForManager({
                 <>
                   <div className="flex flex-wrap items-center gap-1.5 text-label font-medium text-ink">
                     <span>{title}</span>
+                    {rootId === "agent.new" && codingLauncherReport && codingLauncherReport.state !== "healthy" && (
+                      <Pill
+                        tone={codingLauncherReport.state === "all_blocked" ? "red" : "orange"}
+                        size="sm"
+                        data-coding-launcher-health={codingLauncherReport.state}
+                      >
+                        {launcherHealthBadgeText(codingLauncherReport, true)}
+                      </Pill>
+                    )}
                   </div>
                   <div className="whitespace-normal text-submeta text-ink-3">
                     {rootHint(rootId, rolesOwnDispatch)}
@@ -500,6 +623,15 @@ function ModelConfigurationForManager({
                 <>
                   <div className="flex flex-wrap items-center gap-1.5 text-label font-medium text-ink">
                     <span className="whitespace-nowrap">{t(`settings-modelconfiguration.overview_${entry.slot}`)}</span>
+                    {entry.slot === "coding" && codingLauncherReport && codingLauncherReport.state !== "healthy" && (
+                      <Pill
+                        tone={codingLauncherReport.state === "all_blocked" ? "red" : "orange"}
+                        size="sm"
+                        data-coding-launcher-health={codingLauncherReport.state}
+                      >
+                        {launcherHealthBadgeText(codingLauncherReport, true)}
+                      </Pill>
+                    )}
                     {pinnedPurpose && (
                       <span className="rounded-control bg-inset px-1.5 py-0.5 text-submeta font-medium text-accent-ink">
                         {t("settings-modelconfiguration.pinned_badge")}
@@ -551,6 +683,7 @@ function ModelConfigurationForManager({
         <CollaborationRoles
           manager={manager}
           providers={data.providers}
+          fleetHealth={fleetHealth}
           refresh={rolesRefresh}
           onDispatchSupport={setSupportsRoleDispatch}
           onDefaultRoleChange={setDefaultRole}
@@ -562,13 +695,14 @@ function ModelConfigurationForManager({
         manager={manager}
         providers={data?.providers}
         purposes={data?.purposes}
+        fleetHealth={fleetHealth}
         rolesSupported={rolesEnabled}
         onActiveProfileChange={(profile) => setActiveProfileName(profile?.name || profile?.id)}
         onChanged={() => void reload()}
         onJump={onJump}
       />
 
-      <div className="mb-4 flex items-center gap-2">
+      <div data-settings-row="settings-voice-model" className="mb-4 flex items-center gap-2">
         <label className={`flex h-9 min-w-0 flex-1 items-center gap-2 rounded-control bg-surface px-3 shadow-btn ${SEARCH_FOCUS}`}>
           <Icon name="search" size={13} stroke={2} className="text-ink-3" />
           <input
@@ -583,10 +717,21 @@ function ModelConfigurationForManager({
         <IconButton icon="retry" label={t("settings-modelconfiguration.refresh")} onClick={() => void reload()} />
       </div>
 
-      <p className="mb-5 px-1 text-submeta leading-relaxed text-ink-3">{t("settings-modelconfiguration.intro")}</p>
+      {!matchesVoiceModel(query) && <p className="mb-5 px-1 text-submeta leading-relaxed text-ink-3">{t("settings-modelconfiguration.intro")}</p>}
       {!data && !error && <Loading />}
       {error && <p role="alert" className="mb-4 text-meta text-red">{error}</p>}
-      {(noSearchMatches || noPurposesAtAll) && (
+      {showVoiceHelp && (
+        <p className="mb-4 px-1 text-submeta leading-relaxed text-ink-2">
+          {t("settings-modelconfiguration.voice_missing")}{" "}
+          {hasExtensionSettings && (
+            <button type="button" className="font-medium text-accent-ink hover:underline"
+              onClick={() => navigate(integrationHref({ kind: "list" }, manager))}>
+              {t("settings-modelconfiguration.view_extensions")}
+            </button>
+          )}
+        </p>
+      )}
+      {!showVoiceHelp && (noSearchMatches || noPurposesAtAll) && (
         <p className="py-10 text-center text-meta text-ink-3">
           {noSearchMatches ? t("settings-modelconfiguration.no_match", { query }) : t("settings-modelconfiguration.no_purposes")}
         </p>
@@ -619,7 +764,9 @@ function ModelConfigurationForManager({
         />
       )}
 
-      <SafetyApprovalsSettings manager={manager} />
+      <a href={BASE + codingAgentPermissionHref(manager)} className="inline-flex min-h-8 items-center gap-2 rounded-control px-2 text-label text-accent-ink hover:bg-hover focus-visible:outline-accent">
+        {t("settings-agent-permissions.open_settings")}
+      </a>
 
       <div data-testid="model-config-advanced" className="mt-4 rounded-card bg-surface px-3.5 py-2.5 shadow-card">
         <DisclosureHeader

@@ -18,9 +18,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -39,10 +39,9 @@ import (
 //
 // "Agents' cards to me" sends step 3 to the owner. Supervised to-dos try their own ladder first (routeAsk).
 
-// capabilityDecide is step 1 for a permission or plan card ix: the level of the session that raised it settles it when
-// the hub resolved one (sessionLevel). It returns the answer and true when the level settled the card, so no card is
-// made; false leaves the card to its route.
-func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error) {
+// capabilityDecide settles permission and plan requests before routing any unresolved cards. It sets *unconfirmed when
+// the card goes to a person only because its computer did not prove a read-only command.
+func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction, unconfirmed *bool) (proto.Resolution, bool, error) {
 	if ix.Kind != proto.IxPermission && ix.Kind != proto.IxPlan {
 		return proto.Resolution{}, false, nil
 	}
@@ -58,25 +57,33 @@ func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction) (p
 	if persona && tool == "report_to_supervisor" && !s.reportHasSupervisor(ctx, ix) {
 		return proto.Resolution{}, false, nil
 	}
+	sess, ok := s.nodeSession(s.canonical(ix.MachineID), ix.SessionID)
+	loop, write, read := dispatchcap.NativeClaims(ix)
+	bound := ok && !persona && sess.Cwd != "" && sess.Cwd == ix.Cwd
 	safe := false
 	if ix.Kind == proto.IxPermission && !persona && tool == "Bash" {
-		// A command from the inbox, or one with no text, is not the level's to settle: whoever answers the card
-		// sees where it came from and what it is.
-		if s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, false) || bashCommand(ix.ToolInput) == "" {
+		var ask bool // an inspection its computer did not prove goes to a person at every level, never a denial
+		if safe, ask, *unconfirmed = dispatchcap.BashInspection(ix, bound && loop, read); ask || s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, false) {
 			return proto.Resolution{}, false, nil
 		}
-		safe = readonlycmd.Safe(ix.ToolInput, ix.Cwd)
 	}
-	rule := capabilityadapt.Rule(level, ix.Kind, tool, persona, safe)
+	verified := bound && write && sess.PermissionMode != proto.ModePlan && !s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, false) && readonlycmd.WorkspaceShape(tool, ix.ToolInput, ix.Cwd)
+	delegated := false
+	if persona && ix.Kind == proto.IxPermission && !ix.OutwardWrite && ix.GatedCommand == nil && (ix.MCPServerName == "" || compat.IsMCPServer(ix.MCPServerName)) {
+		if _, err := s.toolVisibilityRefusal(ctx, ix.MachineID, ix.SessionID, tool, false); err == nil {
+			_, delegated = readAccess(s).ForCall(ctx, s.canonical(ix.MachineID), ix.SessionID, tool, false)
+		}
+	}
+	rule := capabilityadapt.ScopedRule(level, ix.Kind, tool, persona, safe, verified, delegated)
 	var r proto.Resolution
 	switch {
 	case rule.Verdict == "allow":
 		allow := true
 		r = proto.Resolution{Allow: &allow}
 	case rule.Verdict == "deny" && ix.Kind == proto.IxPlan:
-		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPlan, cardreceipt.ReadonlyPolicyText(s.lang(ctx), rule.Reason))
+		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPlan, rule.Reason)
 	case rule.Verdict == "deny":
-		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPermission, cardreceipt.ReadonlyPolicyText(s.lang(ctx), rule.Reason))
+		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPermission, rule.Reason)
 	default:
 		return proto.Resolution{}, false, nil
 	}
@@ -304,7 +311,7 @@ func (s *Service) routeDispatchedCard(ix proto.Interaction) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), askOwnerLookup)
 	defer cancel()
 	dispatch, ownerOnly := s.dispatchForCard(ctx, ix)
-	if ownerOnly || dispatch != "" && s.agentCardsToOwner(ctx) {
+	if ownerOnly || dispatch != "" && s.agentCardsToOwner(ctx) && !cardpolicy.InternalQuestion(ix) { // ask_owner.go: never an ask_user
 		if !s.ownersOwnCard(ctx, ix) {
 			s.stampOwnerAgentCard(ix)
 		}
@@ -312,7 +319,11 @@ func (s *Service) routeDispatchedCard(ix proto.Interaction) bool {
 		return true
 	}
 	if dispatch == "" {
-		return false
+		return !s.agentCardsToOwner(ctx) && !s.ownersOwnCard(ctx, ix) && suppressCancelledTaskCard(ctx, s, ix, ix.SessionID)
+	}
+	if s.hardOwnerOnlyDirect(ctx, ix) {
+		s.tellDirectOwner(ctx, ix)
+		return true
 	}
 	if dispatch != ix.SessionID && s.ownersOwnCard(ctx, ix) {
 		s.tell(ix)
@@ -332,7 +343,54 @@ func (s *Service) routeDispatchedCard(ix proto.Interaction) bool {
 		s.tell(ix) // step 2: only the owner answers it, and no level of the chain may answer it for them
 		return true
 	}
+	if suppressCancelledTaskCard(ctx, s, ix, dispatch) {
+		return true
+	}
 	return s.routeOnChain(ix)
+}
+
+func suppressCancelledTaskCard(ctx context.Context, s *Service, ix proto.Interaction, dispatch string) bool {
+	if s.ensureTodosLoaded(ctx) != nil {
+		return false
+	}
+	machine := s.canonical(ix.MachineID)
+	hasOpen, cancelledID, cancelledAt, latestClosed := false, "", time.Time{}, time.Time{}
+	s.todos.mu.RLock()
+	for _, td := range s.todos.todos {
+		if td == nil || !slices.ContainsFunc(td.Agents, func(a TodoAgent) bool {
+			return a.ReleasedAt == nil && a.DismissedAt == nil && s.canonical(a.MachineID) == machine && (a.SessionID == dispatch || a.SessionID == ix.SessionID)
+		}) {
+			continue
+		}
+		if td.DoneAt == nil && !td.Cancelled() {
+			hasOpen = true
+			break
+		}
+		if td.DoneAt != nil && td.DoneAt.After(latestClosed) {
+			latestClosed, cancelledID, cancelledAt = *td.DoneAt, "", time.Time{}
+			if td.Cancelled() {
+				cancelledID, cancelledAt = td.ID, *td.DoneAt
+			}
+		}
+	}
+	s.todos.mu.RUnlock()
+	var lastMsg time.Time
+	s.fleet.mu.Lock()
+	for _, k := range [][2]string{{machine, ix.SessionID}, {ix.MachineID, ix.SessionID}, {machine, dispatch}, {ix.MachineID, dispatch}} {
+		if t := s.fleet.engagement[k].LastUserMsgAt; t.After(lastMsg) {
+			lastMsg = t
+		}
+	}
+	s.fleet.mu.Unlock()
+	protected := s.isMain(ctx, ix.SessionID) || s.supervisorConversation(ctx, ix.SessionID) || s.supervisorConversation(ctx, dispatch)
+	if !supervisepure.RecentCancelledTaskCardEligible(cancelledID, cancelledAt, lastMsg, time.Now().UTC(), hasOpen, protected, ix.Kind, ix.Private) {
+		return false
+	}
+	if res, ok := supervisepure.CancelledTaskCardResolution(ix.Kind, supervisepure.CancelledTaskReason(cancelledID, "")); ok {
+		_ = s.resolveRemembered(ix.ID, res, false)
+		return true
+	}
+	return false
 }
 
 func (s *Service) showPrivateCard(ix proto.Interaction) bool {
@@ -445,6 +503,42 @@ func (s *Service) chainLadder(ctx context.Context, chain custody.Chain, machine,
 	return ladder, machines, tasks
 }
 
+func (s *Service) ownerCardScreenReason(ctx context.Context, ix proto.Interaction) string {
+	if ix.Kind != proto.IxScreen {
+		return ""
+	}
+	return s.userScreenFor(ctx, ix)
+}
+
+// hardOwnerOnlyDirect reports whether card ix is a hard owner-only card that must go straight to the owner instead of
+// waiting on a supervision ladder.
+func (s *Service) hardOwnerOnlyDirect(ctx context.Context, ix proto.Interaction) bool {
+	if s.releaseWithinCustody(ctx, ix) || ix.Kind == proto.IxPermission && s.inputCardSource(ix, false) == cardConfirmOutbound && s.internalCard(ix) {
+		return false
+	}
+	return cardpolicy.HardOwnerOnlyDirect(ix, s.ownerCardScreenReason(ctx, ix))
+}
+
+func (s *Service) stampHardOwnerClass(ctx context.Context, ix proto.Interaction) proto.Interaction {
+	dc := cardpolicy.HardOwnerDecisionClass(ix, s.ownerCardScreenReason(ctx, ix))
+	if !dc.Valid() || ix.DecisionClass.Valid() {
+		return ix
+	}
+	ix.DecisionClass = dc
+	s.fleet.mu.Lock()
+	if p := s.fleet.interactions[ix.ID]; p != nil && !p.claimed && p.ix.CreatedAt.Equal(ix.CreatedAt) && !p.ix.DecisionClass.Valid() {
+		p.ix.DecisionClass = dc
+	}
+	s.fleet.mu.Unlock()
+	return ix
+}
+
+func (s *Service) tellDirectOwner(ctx context.Context, ix proto.Interaction) {
+	ix = s.stampHardOwnerClass(ctx, ix)
+	s.workEvent(ix.MachineID, ix.SessionID, "ask_direct_owner", map[string]any{"id": ix.ID, "kind": ix.Kind, "tool": ix.ToolName})
+	s.tell(ix)
+}
+
 // ownersOwnCard is step 2: card ix is one only the owner decides. The six kinds and an owner proposal as the routes
 // already tell them (a form or a secret, a write in the owner's name, a typed decision class, an owner proposal or
 // batch, an approval userApproval reserves, an Orca owner item, an outside login link, an ask_user the asker marked as
@@ -454,25 +548,21 @@ func (s *Service) ownersOwnCard(ctx context.Context, ix proto.Interaction) bool 
 	if s.releaseWithinCustody(ctx, ix) {
 		return false
 	}
-	if secretOrForm(ix) || ix.OutwardWrite || ix.DecisionClass.Valid() || ix.OwnerProposal || ix.ApprovalBatchID != "" ||
-		orcaOwnerItemCard(ix) || ownerAuthLinkQuestion(ix) {
-		return true
-	}
-	switch ix.Kind {
-	case proto.IxQuestion:
-		return ix.ToolName == "ask_user" && questionOwnerSource(ix) != ""
-	case proto.IxPermission:
-		return devicecontrol.OwnerRefusalRequired(ix, userApproval(ix)) != ""
-	case proto.IxScreen:
-		return userScreen(ix) != ""
-	}
-	return false
+	return cardpolicy.OwnersOwnCard(ix, s.ownerCardScreenReason(ctx, ix))
 }
 
 // chainDeclines is M1: self, a rung of the custody chain of the agent that raised card ix (or main), may deny or
 // withdraw it though it is the owner's own; only the owner allows one. Recorded as that rung's (ask_supervisor_answered).
 func (s *Service) chainDeclines(ctx context.Context, ix proto.Interaction, self string) bool {
-	return s.ownersOwnCard(ctx, ix) && s.custodyCovers(ctx, "", self, s.canonical(ix.MachineID), ix.SessionID)
+	if !s.ownersOwnCard(ctx, ix) {
+		return false
+	}
+	if s.custodyCovers(ctx, "", self, s.canonical(ix.MachineID), ix.SessionID) {
+		return true
+	}
+	t, found := s.cardTask(ctx, ix)
+	return found && t.Supervision != nil && t.Supervision.Supervisor == self &&
+		t.Supervision.state(t) != reviewAccepted && t.Supervision.state(t) != reviewCancelled
 }
 
 // custodyReleaseTools are the tools that stop or close an agent: within the caller's own custody they are the
@@ -561,6 +651,10 @@ func (s *Service) attachChainRoute(ctx context.Context, ix proto.Interaction, la
 // so a relay left from an earlier rung cannot answer it. A relay that cannot be queued durably marks this rung failed:
 // its hold runs even while the rung looks busy and then hands the card up.
 func (s *Service) relayChainCard(ctx context.Context, ix proto.Interaction, to, machine string, held time.Time) {
+	if s.relays.setup.Unreachable().Has(to) { // it takes no message: the card moves on now instead (askTick, #38697)
+		go s.askTick(time.Now())
+		return
+	}
 	task := ""
 	s.fleet.mu.Lock()
 	if p := s.fleet.interactions[ix.ID]; p != nil && p.route != nil && p.route.held.Equal(held) && p.route.step < len(p.route.tasks) {
@@ -582,7 +676,8 @@ func (s *Service) relayChainCard(ctx context.Context, ix proto.Interaction, to, 
 		return
 	}
 	// A rung on a turn sees it in its next tool call (a2aAttachInTurn), rather than once the turn ends.
-	s.a2aInTurn.Hold(to, "card:"+ix.ID, time.Now(), inTurnNote{card: ix.ID, at: msg.At, text: msg.Text, relayed: true})
+	s.a2aInTurn.Hold(to, "card:"+ix.ID, time.Now(), inTurnNote{Card: ix.ID, At: msg.At, Text: msg.Text, Relayed: true})
+	s.signalInTurn(ctx, machine, to)
 	s.drainAfter(machine, to, 0)
 	s.publish(ctx)
 }
@@ -641,7 +736,7 @@ func (s *Service) chainCardToAgent(ctx context.Context, ix proto.Interaction, ta
 // card, which then goes to the agent as any reply.
 func (s *Service) answerChainCardOnA2A(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, id, msgID, text string) (any, bool, error) {
 	t, err := s.a2aGet(ctx, st, cfg, c, id)
-	if err != nil || t.source() != c.Ref || t.State != a2aInput || len(t.Events) == 0 {
+	if err != nil || t.Source() != c.Ref || t.State != a2aInput || len(t.Events) == 0 {
 		return nil, false, nil
 	}
 	card, ok := strings.CutPrefix(t.Events[len(t.Events)-1].ID, "card-")
@@ -688,13 +783,6 @@ func (s *Service) chainCardDelivered(to, id string, at time.Time) {
 	if p := s.fleet.interactions[id]; (relayMsg{Card: id, At: at, CardRouted: true}).pendingCardWakeAt(p, to, now) {
 		p.route.delivered, p.route.since = true, now
 	}
-}
-
-// cardShownInTurn marks card id, held at rung to since at, as shown there in its turn (a2aAttachInTurn): its hold
-// starts now. False when it was shown there already, was answered or moved on.
-func (s *Service) cardShownInTurn(to, id string, at time.Time) bool {
-	_, _, ok := s.cardShownInTurnWithPrev(to, id, at, false)
-	return ok
 }
 
 func (s *Service) cardShownInTurnWithPrev(to, id string, at time.Time, forWake bool) (prevSince, prevInTurn time.Time, ok bool) {
@@ -819,7 +907,7 @@ func (s *Service) escalateChainAskLocked(ctx context.Context, p *pending, self s
 	s.fleet.mu.Unlock()
 	s.retireRoutedCardWakes(ctx, self, p.ix.ID, before)
 	s.climbChainCards([]chainUp{up})
-	text, err := internalAskEscalateResult("The card went one level up its custody chain, to " + to + ".")
+	text, err := cardpolicy.EscalationResult("The card went one level up its custody chain, to " + to + ".")
 	return text, true, err
 }
 
@@ -869,30 +957,8 @@ func (s *Service) climbTaskAsks(ctx context.Context, todo, self string, ids []st
 			s.signalAsk(todo, up[0], u.ix, u.step)
 		}
 	}
-	return internalAskEscalateResult(fmt.Sprintf("%d card(s) of task %s went one level up, to %s, with your reason; the owner is not asked. "+
+	return cardpolicy.EscalationResult(fmt.Sprintf("%d card(s) of task %s went one level up, to %s, with your reason; the owner is not asked. "+
 		"Tell the main conversation how it ends with conversation_send when that matters.", len(ups), todo, up[0]))
-}
-
-// internalAskEscalateResult wraps an internal custody-chain ask_escalate climb as structured
-// background JSON (matching task_review's internal accepted convention) so transcript folding
-// classifies owner-free climbs without brittle prose matching.
-func internalAskEscalateResult(message string) (string, error) {
-	body, err := json.Marshal(map[string]any{"background": true, "message": message})
-	if err != nil {
-		return "", err
-	}
-	return string(body), nil
-}
-
-// bashCommand is a Bash permission's command text, trimmed; empty when it has none.
-func bashCommand(raw json.RawMessage) string {
-	var in struct {
-		Command string `json:"command"`
-	}
-	if json.Unmarshal(raw, &in) != nil {
-		return ""
-	}
-	return strings.TrimSpace(in.Command)
 }
 
 // reportHasSupervisor says whether the to-do of the agent that raised ix has a supervisor its report reaches.

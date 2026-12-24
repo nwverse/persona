@@ -18,6 +18,8 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -70,6 +72,14 @@ func sessionIDs(m map[string]proto.Session) []string {
 	return out
 }
 
+// Install a synthetic inventory before broadcasting it, as a manager report does.
+func (h *Hub) broadcastTestSessions(m *Machine, rows []proto.Session) {
+	m.mu.Lock()
+	m.sessions = rows
+	m.mu.Unlock()
+	h.broadcastSessions(m, rows)
+}
+
 func TestSessionsDelta(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
@@ -81,7 +91,7 @@ func TestSessionsDelta(t *testing.T) {
 	old := &client{out: make(chan []byte, 64), subs: map[[2]string]bool{}, role: roleFull}
 	app := &client{out: make(chan []byte, 64), subs: map[[2]string]bool{}, role: roleFull, delta: true, have: map[string]map[string][]byte{}}
 	addTestClient(h, old, app)
-	broadcast := func() { h.broadcastSessions(m, h.decorated(m)) }
+	broadcast := func() { h.broadcastSessions(m, m.keptSessions()) }
 
 	// Connected: the whole list, without the Codex history.
 	h.snapshotSessions(app, m)
@@ -153,7 +163,7 @@ func TestSessionsFullListOnlyForOlderApps(t *testing.T) {
 	addTestClient(h, app)
 	h.snapshotSessions(app, m)
 	drainPushed(app)
-	broadcast := func() { h.broadcastSessions(m, h.decorated(m)) }
+	broadcast := func() { h.broadcastSessions(m, m.keptSessions()) }
 	fired := func() bool {
 		select {
 		case <-h.live.signal:
@@ -236,13 +246,14 @@ func TestSessionsDeltaOverTheSocket(t *testing.T) {
 	h.machines, h.byID["box"] = append(h.machines, m), m
 	m.sessions = []proto.Session{{SessionID: "s1", Status: proto.StatusWorking, LastText: "a"},
 		{SessionID: "h1", Agent: "codex", SourceKind: "codex_history", Status: proto.StatusOffline}}
+	m.sessions[0].SetBackgroundEnded([]proto.BackgroundTask{{ID: "t1", Kind: "shell", Status: proto.BackgroundTaskStatusCompleted}})
 	srv := httptest.NewServer(h.routes())
 	defer srv.Close()
 	dial := func(query string) *websocket.Conn {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		u := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/ws" + query
-		c, _, err := websocket.Dial(ctx, u, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + h.cfg.Token}}})
+		c, _, err := websocket.Dial(ctx, u, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -254,12 +265,11 @@ func TestSessionsDeltaOverTheSocket(t *testing.T) {
 		defer cancel()
 		for {
 			_, b, err := c.Read(ctx)
-			if err != nil {
-				t.Fatalf("waiting for %s: %v", typ, err)
-			}
+			requireThat(t, err == nil, "waiting for %s: %v", typ, err)
 			var p pushed
-			_ = json.Unmarshal(b, &p)
+			requireNoError(t, json.Unmarshal(b, &p))
 			if p.Type == typ {
+				requireThat(t, !strings.Contains(string(b), `"background_ended"`), "unexpected outcome in %s", b)
 				return p
 			}
 		}
@@ -270,12 +280,12 @@ func TestSessionsDeltaOverTheSocket(t *testing.T) {
 	if p := next(newer, "sessions"); len(p.Sessions) != 1 || p.Sessions[0].SessionID != "s1" {
 		t.Fatalf("delta snapshot %+v", p)
 	}
-	if p := next(older, "sessions"); len(p.Sessions) != 2 {
-		t.Fatalf("whole snapshot %+v", p)
-	}
-	time.Sleep(50 * time.Millisecond) // both registered
-	m.sessions = []proto.Session{{SessionID: "s1", Status: proto.StatusWorking, LastText: "b"}, m.sessions[1]}
-	h.broadcastSessions(m, h.decorated(m))
+	p := next(older, "sessions")
+	requireThat(t, p.Machine == "box" && len(p.Sessions) == 2 && p.Sessions[0].SessionID == "s1" && p.Sessions[1].SessionID == "h1", "whole snapshot %+v", p)
+	changed := h.decorated(m)
+	requireThat(t, p.Sessions[0].Manager == changed[0].Manager && len(changed[0].BackgroundEnded()) == 1, "bad manager or lost outcome")
+	changed[0].LastText = "b"
+	h.broadcastTestSessions(m, changed)
 	if p := next(newer, "sessions_delta"); len(p.Upsert) != 1 || p.Upsert[0].LastText != "b" {
 		t.Fatalf("delta %+v", p)
 	}
@@ -300,7 +310,7 @@ func TestSessionsMessage(t *testing.T) {
 	}{{"box", list}, {"<m&\"x\">", list}, {"box", nil}} {
 		raws := make([]json.RawMessage, len(tc.list))
 		for i, s := range tc.list {
-			raws[i] = s.raw
+			raws[i] = s.Raw
 		}
 		want, _ := json.Marshal(map[string]any{"type": "sessions", "machine_id": tc.machine, "sessions": raws})
 		if got := sessionsMessage(tc.machine, tc.list); string(got) != string(want) {
@@ -463,14 +473,14 @@ func TestEncodeSessionsMatchesMarshal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if string(s.raw) != string(want) {
-			t.Fatalf("session %d:\n got %s\nwant %s", i, s.raw, want)
+		if string(s.Raw) != string(want) {
+			t.Fatalf("session %d:\n got %s\nwant %s", i, s.Raw, want)
 		}
-		if s.id != list[i].SessionID || s.history != (list[i].SourceKind == "codex_history") {
-			t.Fatalf("session %d: id %q history %v", i, s.id, s.history)
+		if s.ID != list[i].SessionID || s.History != (list[i].SourceKind == "codex_history") {
+			t.Fatalf("session %d: id %q history %v", i, s.ID, s.History)
 		}
-		if cap(s.raw) != len(s.raw) {
-			t.Fatalf("session %d: raw has room to grow into the next one (len %d cap %d)", i, len(s.raw), cap(s.raw))
+		if cap(s.Raw) != len(s.Raw) {
+			t.Fatalf("session %d: raw has room to grow into the next one (len %d cap %d)", i, len(s.Raw), cap(s.Raw))
 		}
 	}
 	if len(encodeSessions(nil)) != 0 {
@@ -478,7 +488,7 @@ func TestEncodeSessionsMatchesMarshal(t *testing.T) {
 	}
 	// A session json cannot encode (a year past 9999) is left out, its neighbours whole.
 	bad := []proto.Session{list[0], {SessionID: "far", UpdatedAt: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}, list[1]}
-	if got := encodeSessions(bad); len(got) != 2 || got[0].id != "s1" || got[1].id != "s2" || !sameSessions(got, encodeSessions(list[:2])) {
+	if got := encodeSessions(bad); len(got) != 2 || got[0].ID != "s1" || got[1].ID != "s2" || !sameSessions(got, encodeSessions(list[:2])) {
 		t.Fatalf("with a session that does not encode: %+v", got)
 	}
 
@@ -504,7 +514,7 @@ func TestEncodeKeptSizedFromLastRows(t *testing.T) {
 	want := encodeStamped(many, "assistant")
 	for range 2 { // sized from its first row, then from the rows before
 		got := m.encodeKept(many, "assistant", nil)
-		if !sameSessions(got, want) || slices.ContainsFunc(got, func(s sentSession) bool { return cap(s.raw) != len(s.raw) }) {
+		if !sameSessions(got, want) || slices.ContainsFunc(got, func(s sentSession) bool { return cap(s.Raw) != len(s.Raw) }) {
 			t.Fatal("encoded whole again, the rows differ from encodeStamped's")
 		}
 	}
@@ -523,45 +533,74 @@ func TestEncodeKeptSizedFromLastRows(t *testing.T) {
 	}
 }
 
-// A whole list and a delta carry no background_ended (full session info only, docs/protocol/protocol.md): the rows the
-// paged index keeps for full info (raw) still do, and a session without ended work is the same bytes either way.
-func TestListedRowsLeaveBackgroundEndedOut(t *testing.T) {
-	ended := proto.Session{SessionID: "s-ended", Status: proto.StatusIdle, Agent: "agy"}
-	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	ended.SetBackgroundEnded([]proto.BackgroundTask{{ID: "t1", Kind: "shell", Command: strings.Repeat("c", 400),
-		Description: "ENDED_TASK_DESCRIPTION", StartedAt: at, EndedAt: &at, Status: proto.BackgroundTaskStatusCompleted}})
-	plain := proto.Session{SessionID: "s-plain", Status: proto.StatusWorking, LastText: "hi"}
-	list := []proto.Session{ended, plain}
+// Only the hub's white-box tests need the short names of the cache helpers.
+var (
+	sessionsMessage = sessioncache.SessionsMessage
+	forDelta        = sessioncache.ForDelta
+	sessionsDelta   = sessioncache.Delta
+	sameSessions    = sessioncache.SameRows
+	allAsIs         = sessioncache.AllAsIs
+)
 
-	m := newMachine(newTestHub(t), MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	raws := map[string]string{"s-ended": "raw-ended", "s-plain": "raw-plain"}
-	for name, enc := range map[string][]sentSession{
-		"encodeStamped":        encodeStamped(list, "mgr"),
-		"encodeKept":           m.encodeKept(list, "mgr", raws),
-		"encodeKept, kept row": m.encodeKept(list, "mgr", raws), // the second time from Machine.rows
-	} {
-		if !strings.Contains(string(enc[0].raw), "ENDED_TASK_DESCRIPTION") {
-			t.Fatalf("%s: the full row lost background_ended: %s", name, enc[0].raw)
+func TestEligibilityAttentionPerReader(t *testing.T) {
+	h := newTestHub(t)
+	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
+	h.machines, h.byID["box"] = append(h.machines, m), m
+	const key = "rpc-errors.agy_eligibility"
+	m.sessions = []proto.Session{{SessionID: "s1", Agent: "agy", AttentionReason: i18n.T(i18n.En, key)}}
+	app := &client{out: make(chan []byte, 16), role: roleFull, delta: true, acceptLang: i18n.Ja, have: map[string]map[string][]byte{}}
+	other := &client{out: make(chan []byte, 16), role: roleFull, acceptLang: i18n.En}
+	addTestClient(h, app, other)
+	check := func(c *client, l i18n.Lang) {
+		t.Helper()
+		if got := applyPushed(map[string]proto.Session{}, drainPushed(c))["s1"].AttentionReason; got != i18n.T(l, key) {
+			t.Fatalf("reader %s got %q", l, got)
 		}
-		if enc[1].list != nil {
-			t.Fatalf("%s: a row without ended work was encoded twice", name)
+	}
+	h.broadcastSessions(m, m.sessions)
+	check(app, i18n.Ja)
+	check(other, i18n.En)
+	h.onClientHello(app, []byte(`{"locale":"zh-Hans"}`))
+	check(app, i18n.ZhHans)
+	for _, query := range []string{"", "?machine_id=box&session_id=s1"} {
+		req := httptest.NewRequest("GET", "/api/v1/sessions"+query, nil)
+		req.Header.Set("Accept-Language", "ja")
+		rec := httptest.NewRecorder()
+		h.listSessions(rec, req)
+		if !strings.Contains(rec.Body.String(), i18n.T(i18n.Ja, key)) {
+			t.Fatalf("reader %s: %s", query, rec.Body)
 		}
-		whole := sessionsMessage("box", enc)
-		delta, have := sessionsDelta("box", enc, nil)
-		for kind, b := range map[string][]byte{"sessions": whole, "sessions_delta": delta, "have": have["s-ended"]} {
-			if strings.Contains(string(b), "background_ended") || strings.Contains(string(b), "ENDED_TASK_DESCRIPTION") {
-				t.Fatalf("%s: %s carries background_ended: %s", name, kind, b)
-			}
+	}
+}
+
+func TestStaleSessionBroadcastAfterDeletion(t *testing.T) {
+	h := newTestHub(t)
+	m := newMachine(h, MachineConfig{ID: "box"})
+	registerMachine(h, m)
+	m.sessions = []proto.Session{{SessionID: "chat", MachineID: m.cfg.ID, Assistant: true, LastText: "private"}}
+	full, delta := appClient(h), appClient(h)
+	delta.delta, delta.have = true, map[string]map[string][]byte{}
+	index := h.sessionListIndex()
+	h.broadcastSessions(m, m.keptSessions())
+	read, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		stale := m.keptSessions()
+		close(read)
+		<-release
+		h.broadcastSessions(m, stale)
+		close(done)
+	}()
+	<-read
+	applyDeletionReply(t, h, m.cfg.ID, "chat")
+	revision := index.Revision()
+	close(release)
+	<-done
+	for _, c := range []*client{full, delta} {
+		if _, ok := applyPushed(map[string]proto.Session{}, drainPushed(c))["chat"]; ok {
+			t.Errorf("deleted conversation returned on socket (delta=%v)", c.delta)
 		}
-		var msg struct {
-			Sessions []proto.Session `json:"sessions"`
-		}
-		if err := json.Unmarshal(whole, &msg); err != nil || len(msg.Sessions) != 2 || msg.Sessions[0].SessionID != "s-ended" ||
-			msg.Sessions[0].Manager != "mgr" || msg.Sessions[0].Agent != "agy" || msg.Sessions[1].LastText != "hi" {
-			t.Fatalf("%s: whole list %s (%v)", name, whole, err)
-		}
-		if again, _ := sessionsDelta("box", enc, have); again != nil {
-			t.Fatalf("%s: an unchanged list sent a delta: %s", name, again)
-		}
+	}
+	if len(h.sessionsSent[m.cfg.ID]) != 0 || index.Revision() != revision {
+		t.Error("the late list replaced the deletion in the broadcast cache or paginated index")
 	}
 }

@@ -1,3 +1,5 @@
+//go:build !hub_shard || hub_update
+
 package hub
 
 import (
@@ -50,8 +52,7 @@ func TestDevelopmentBackupBrowseRoutes(t *testing.T) {
 					`"category":"state","included":true,"hub_version_coupled":true,"purpose_key":"knowledge_base","purpose":"Knowledge base"}],`+
 					`"debug":"fixture-private-connection",`+tc.metadata+`}`), result)
 			}
-			mux := http.NewServeMux()
-			u.routes(mux)
+			mux := updateTestMux(u)
 			w := httptest.NewRecorder()
 			mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, tc.path+"?path=data%2FNotes+%26+Plans&runtime=ignored", nil))
 			if w.Code != http.StatusOK {
@@ -77,8 +78,7 @@ func TestDevelopmentBackupBrowseRoutesRequireCredentialsAndAvailableConfig(t *te
 	u.loaded, u.settings.Source = true, "release"
 	h.cfg.Token = "fixture-full-token"
 	u.target = func() (string, error) { return filepath.Join(h.cfg.dir, "personad"), nil }
-	mux := http.NewServeMux()
-	u.routes(mux)
+	mux := updateTestMux(u)
 	handler := h.auth(mux)
 	for _, path := range []string{"/api/v1/hub/update/backup-scope", "/api/v1/hub/update/backups/" + browseBackupID + "/entries"} {
 		for _, p := range []principal{{Role: roleAnswer}, {Role: roleLink}} {
@@ -97,7 +97,7 @@ func TestDevelopmentBackupBrowseRoutesRequireCredentialsAndAvailableConfig(t *te
 			r := httptest.NewRequest(http.MethodGet, path, nil)
 			r.RemoteAddr = "127.0.0.1:1234"
 			if tc.token != "" {
-				r.Header.Set("Authorization", "Bearer "+tc.token)
+				r.Header = http.Header{"Authorization": {"Bearer " + tc.token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 			}
 			w := httptest.NewRecorder()
 			handler.ServeHTTP(w, r)

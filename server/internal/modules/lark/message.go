@@ -8,11 +8,9 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
-	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -50,7 +48,7 @@ func (s core) FeishuMessage(ctx context.Context, p FeishuMessage) error {
 	// This is the internal, paired Feishu bot handover. Other extensions enter through channelReceive.
 	// The bound chat check was made at the bot, before it called this method.
 	// The core decides whether a project review takes it (Host.ProjectReviewOwnerInput).
-	if p.From == "" && st.Enabled && st.Owner != "" && ev.Message.MessageID != "" &&
+	if (p.From == "" || p.From == FeishuFromGroupMention) && st.Enabled && st.Owner != "" && ev.Message.MessageID != "" &&
 		ev.Sender.SenderType == "user" && ev.Sender.SenderID.OpenID == st.Owner && slices.Contains(st.Chats, ev.Message.ChatID) {
 		target := s.botTargetFor(ev.Message.RootID, ev.Message.ParentID)
 		if err := s.h.ProjectReviewOwnerInput(ctx, "feishu:"+ev.Message.MessageID, target.MachineID, target.SessionID); err != nil {
@@ -73,7 +71,12 @@ func (s core) FeishuMessage(ctx context.Context, p FeishuMessage) error {
 		s.trackForwardNote(ev, turn.since)
 	}
 	queued = true
+	busPrev, busRelease := s.t.busGate.Reserve()
 	s.handleInTurn(turn, func() {
+		defer busRelease()
+		if botcard.WaitInboundBus(s.h.RunCtx(), &s.t.busGate, s.h, busPrev, busRelease, s.timing("bus_ready_wait"), s.fbot().clock, ev.Message.ChatID, ev.Message.ThreadID, ev.Message.MessageID, s.logf) {
+			return
+		}
 		if p.From == FeishuFromElsewhere {
 			s.feishuElsewhere(ev, st) // the owner's "@bot /ai …" from a group that is not opted in (elsewhere.go)
 			return
@@ -82,7 +85,7 @@ func (s core) FeishuMessage(ctx context.Context, p FeishuMessage) error {
 			s.feishuRead(ev, st) // the owner's "@bot /read …" from a group (read.go)
 			return
 		}
-		s.feishuMessage(ev, st, p.Action)
+		s.feishuMessageWithTopLevel(ev, st, p.Action, p.From == FeishuFromGroupMention)
 	})
 	return nil
 }
@@ -111,7 +114,11 @@ func (s core) handleInTurn(turn *feishuTurn, handle func()) {
 }
 
 func (s core) feishuMessage(ev botcard.MessageEvent, st FeishuStatus, action string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	s.feishuMessageWithTopLevel(ev, st, action, false)
+}
+
+func (s core) feishuMessageWithTopLevel(ev botcard.MessageEvent, st FeishuStatus, action string, allowTopLevel bool) {
+	ctx, cancel := s.inboundCtx(ev.Message.MessageID)
 	defer cancel()
 	msg := ev.Message
 	if s.botRecalled(msg.MessageID) {
@@ -127,7 +134,7 @@ func (s core) feishuMessage(ev botcard.MessageEvent, st FeishuStatus, action str
 	}
 	if msg.ChatType != "p2p" {
 		// Group messages route by topic, independently of private chat commands, cards and the current target.
-		s.threadMessage(ctx, ev, st, content)
+		s.threadMessage(ctx, ev, st, content, allowTopLevel)
 		return
 	}
 	if content.Forward && !s.forwardAlone(msg.MessageID) {
@@ -151,7 +158,14 @@ func (s core) feishuMessage(ev botcard.MessageEvent, st FeishuStatus, action str
 		if cmd == "/new" || cmd == "/新对话" { // i18n-ignore: command alias typed by the user
 			// The first message explicitly starts a conversation, even when replying to an old card.
 			// Keep the reply metadata for quoted context, but do not answer or route by that card.
-			target = botTarget{Kind: targetPersona}
+			_, original, _ := parseBotCommand(botcard.ParseContent(msg.MessageType, msg.Content, msg.Mentions).Text)
+			_, task := newTaskWords(original)
+			target = botTarget{Kind: targetPersona, Task: task}
+			if task {
+				target.TaskText = content.Text
+				// An independent task does not inherit an implicit quote from an older card.
+				ev.Message.RootID, ev.Message.ParentID = "", ""
+			}
 		}
 	}
 	if target.Kind == "" {
@@ -175,7 +189,7 @@ func (s core) feishuMessage(ev botcard.MessageEvent, st FeishuStatus, action str
 	}
 	if err := s.botSend(ctx, &ev, content, target); err != nil {
 		s.logf("bots: send: %v", err)
-		s.botNote(ctx, msg.MessageID, i18n.T(s.botLang(ctx), "assistant-feishu.not_sent", i18n.Args{"error": clip(oneLine(err.Error()), 200)}))
+		s.notifyInboundFailure(ctx, feishuTarget{}, msg.ChatID, msg.ThreadID, msg.MessageID, target.Space, false, err)
 	}
 }
 
@@ -199,6 +213,12 @@ func (s core) botSendIn(ctx context.Context, ev *botcard.MessageEvent, content b
 }
 
 func (s core) sendResolved(ctx context.Context, ev *botcard.MessageEvent, content botcard.Content, t botTarget, topic *feishuTopic, rt resolvedTarget, start *proto.ExecutionSpec) error {
+	return s.sendResolvedAs(ctx, "", ev, content, t, topic, rt, start)
+}
+
+// sendResolvedAs is sendResolved under another ID ("": the message's own): a message sent again (botcard/refusal.go) needs
+// a new one to be delivered, while its media, its reaction and its answer stay with the owner's message.
+func (s core) sendResolvedAs(ctx context.Context, as string, ev *botcard.MessageEvent, content botcard.Content, t botTarget, topic *feishuTopic, rt resolvedTarget, start *proto.ExecutionSpec) error {
 	msg := ev.Message
 	reaction, err := s.botReact(ctx, msg.MessageID, "OnIt")
 	if err != nil {
@@ -322,9 +342,9 @@ func (s core) sendResolved(ctx context.Context, ev *botcard.MessageEvent, conten
 	text := prompts.RenderBotMessage(in)
 	if strings.TrimSpace(in.Text) == "" && in.Quote == nil && in.Forward == "" && len(images) == 0 && len(in.Files) == 0 {
 		if len(tooLarge) > 0 {
-			return errors.New(i18n.T(s.botLang(ctx), "assistant-feishu.file_too_large_only", i18n.Args{"files": strings.Join(tooLarge, listSep(s.botLang(ctx)))}))
+			return botcard.WrapUserError("file_too_large", i18n.T(s.botLang(ctx), "assistant-feishu.file_too_large_only", i18n.Args{"files": strings.Join(tooLarge, listSep(s.botLang(ctx)))}))
 		}
-		return errors.New(i18n.T(s.botLang(ctx), "assistant-feishu.cannot_read"))
+		return botcard.WrapUserError("cannot_read", i18n.T(s.botLang(ctx), "assistant-feishu.cannot_read"))
 	}
 	if len(tooLarge) > 0 {
 		defer func() {
@@ -334,14 +354,22 @@ func (s core) sendResolved(ctx context.Context, ev *botcard.MessageEvent, conten
 		}()
 	}
 
-	ext := map[string]string{}
+	ext, runID := map[string]string{}, msg.MessageID
+	if as != "" {
+		runID, ext[botcard.PVactReplyToExt] = as, msg.MessageID
+	}
 	if topic != nil {
 		ext["chat"], ext["thread"] = topic.Chat, topic.Thread
 		if in.TopicMessageID != "" {
 			ext[assistantwire.FeishuTopicMayOpenTodo] = topic.Pairing
 		}
 	}
-	if err := s.h.StartRun(ctx, rt, t, msg.MessageID, text, images, botProbe(in.Text, in), reaction, ext, start); err != nil {
+	if err := s.retryInbound(ctx, "start_run", botcard.IsInboundNotDelivered, func() error {
+		if t.Task {
+			t.TaskText = in.Text
+		}
+		return s.h.StartRun(ctx, rt, t, runID, text, images, botProbe(in.Text, in), reaction, ext, start)
+	}); err != nil {
 		return err
 	}
 	started = true
@@ -352,17 +380,7 @@ func (s core) sendResolved(ctx context.Context, ev *botcard.MessageEvent, conten
 }
 
 // botProbe picks what of a message to look for in the transcript: its first line, else something only it has.
-func botProbe(text string, in prompts.BotMessage) string {
-	var fallbacks []string
-	if len(in.Files) > 0 {
-		fallbacks = append(fallbacks, in.Files[0])
-	}
-	fallbacks = append(fallbacks, in.Forward)
-	if in.Quote != nil {
-		fallbacks = append(fallbacks, in.Quote.Text)
-	}
-	return channel.Probe(text, fallbacks...)
-}
+func botProbe(text string, in prompts.BotMessage) string { return botcard.MessageProbe(text, in) }
 
 // botQuote is the message a message replies to, and the pictures and files in it.
 func (s core) botQuote(ctx context.Context, id string, lang i18n.Lang, it botcard.Item) (*prompts.BotQuote, []botcard.Media) {

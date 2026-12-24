@@ -14,7 +14,7 @@ import { Icon } from "../icons";
 import { PriceDetails } from "./Price";
 import { DirectApiTag } from "./DirectApiTag";
 import { isDirectApiEngine, ProviderMark } from "./ProviderMark";
-import { AgyProfileBadge } from "./AgyProfileBadge";
+import { isAgyAccount } from "../../lib/agy-account-group";
 import { SpeedMark } from "./SpeedMark";
 
 /** The left column's entry for the saved setups (favorites, then recent) and the presets. */
@@ -89,6 +89,7 @@ export function HiddenLaunchersButton({
 
 export function LauncherColumn({
   providers,
+  accountCount,
   state,
   quotas,
   side,
@@ -102,6 +103,7 @@ export function LauncherColumn({
   onRestoreAll,
 }: {
   providers: PanelProvider[];
+  accountCount?: number | null;
   state: PanelState;
   quotas?: Readonly<Record<string, LauncherQuotaAnswer>>;
   /** The entry chosen: a provider's id or SAVED_SIDE. */
@@ -129,20 +131,22 @@ export function LauncherColumn({
   const inspectedPools = inspectedId ? quotas?.[inspectedId]?.quota?.pool_summaries : undefined;
 
   const renderProvider = (p: PanelProvider) => {
-    const label = p.name;
+    const product = isAgyAccount(p.id);
+    const label = product && accountCount !== undefined ? "Antigravity" : p.name;
     const named = p.idNote ? `${label} (${p.idNote})` : label;
     const unavailable = p.unavailable && p.unavailableUntil
       ? `${p.unavailable} · ${t("ui-modelpanel.quota_reset_estimate", { reset: quotaReset(p.unavailableUntil) })}`
       : p.unavailable;
     const why = unavailable || p.locked;
     const current = state.current?.provider === p.id;
-    const answer = quotas?.[p.id];
+    const answer = product ? undefined : quotas?.[p.id];
     const quota = weeklyQuota(answer);
     const poolText = formatPoolSummaries(answer?.quota?.pool_summaries);
     const description = [why, poolText].filter(Boolean).join(" · ") || undefined;
     const titleText = [why ? `${named}: ${why}` : named, poolText].filter(Boolean).join(" · ");
     const chosen = side === p.id;
     const hideable = Boolean(onHide && canHide?.(p));
+    const signedOutDisabled = Boolean(p.notLoggedIn && !current);
     const button = (
       <button
         key={hideable ? undefined : p.id}
@@ -151,21 +155,33 @@ export function LauncherColumn({
         aria-pressed={chosen}
         aria-description={description}
         title={titleText}
-        disabled={frozen}
+        disabled={frozen || signedOutDisabled}
         onClick={() => onSide(p.id)}
         onMouseEnter={() => poolText && setInspectedId(p.id)}
         onMouseLeave={() => setInspectedId((was) => (was === p.id ? null : was))}
         onFocus={() => poolText && setInspectedId(p.id)}
         onBlur={() => setInspectedId((was) => (was === p.id ? null : was))}
-        className={cx(ENTRY, "gap-1.5", chosen && "bg-hover-2 font-medium", why && !chosen && "text-ink-3", hideable && "flex-1 group-hover/side:pr-6 group-focus-within/side:pr-6 [@media(pointer:coarse)]:pr-6")}
+        className={cx(
+          ENTRY,
+          product ? "!gap-1 !pl-1.5 text-label" : "gap-1.5",
+          chosen && "bg-hover-2 font-medium",
+          why && !chosen && "text-ink-3",
+          p.notLoggedIn && "opacity-60",
+          hideable && "flex-1 group-hover/side:pr-6 group-focus-within/side:pr-6 [@media(pointer:coarse)]:pr-6",
+        )}
       >
         <ProviderMark engine={p.engine} label={p.engineLabel} direct={p.direct} size={16} />
         <span className="flex min-w-0 flex-1 items-center gap-1">
           <span className="min-w-0 truncate">{label}</span>
-          <AgyProfileBadge id={p.id} engine={p.engine} />
           <DirectApiTag engine={p.engine} direct={p.direct} />
+          {product && accountCount != null && accountCount > 1 && <span className="rounded-full bg-inset px-1.5 text-submeta tabular-nums">{accountCount}</span>}
         </span>
         {current && <span aria-label={t("ui-modelpanel.current_launcher")} title={t("ui-modelpanel.current_launcher")} className="size-1.5 shrink-0 rounded-full bg-accent" />}
+        {p.notLoggedIn && (
+          <span data-launcher-not-logged-in="" className="shrink-0 rounded-full bg-inset px-1.5 py-0.5 text-submeta text-ink-3">
+            {t("ui-modelpanel.not_logged_in")}
+          </span>
+        )}
         {quota && (
           <span
             title={poolText || t("ui-modelpanel.weekly_left", { label: quota.window.label, percent: quota.remaining })}
@@ -175,7 +191,7 @@ export function LauncherColumn({
             {quota.remaining}%
           </span>
         )}
-        {why && <Icon name="info" size={12} className="shrink-0 text-ink-3" />}
+        {why && !p.notLoggedIn && <Icon name="info" size={12} className="shrink-0 text-ink-3" />}
       </button>
     );
     if (!hideable) return button;
@@ -235,15 +251,20 @@ export function LauncherColumn({
   );
 }
 
-export function LevelColumn({ row, disabled, onLevel, all, showPrice }: {
+export function LevelColumn({ focused, queued, note: context, row, disabled, onLevel, all, showPrice, waiting }: {
   /** The model under the pointer, else the one that runs, else the list's first; none: nothing to show. */
-  row?: PanelRow;
+  row?: Pick<PanelRow, "model" | "setup">;
+  focused?: boolean;
+  queued?: boolean;
+  note?: string;
   disabled: boolean;
   onLevel: (effort: string) => void;
   /** Every level the engine and channel offer (four-dimension picker): the ones this model doesn't take are listed greyed with why. */
   all?: readonly string[];
   /** Under the levels, the model's reference price or that it is unknown (an Agents panel's; Price.tsx). */
   showPrice?: boolean;
+  /** The level that waits to run (a model picked while the Agent works, #38181): a clock beside it. */
+  waiting?: string;
 }) {
   const model = row?.model;
   const own = model?.efforts ?? [];
@@ -251,14 +272,14 @@ export function LevelColumn({ row, disabled, onLevel, all, showPrice }: {
   const levels = model && own.length && !model.variants && all?.some((e) => !own.includes(e)) ? [...own, ...all.filter((e) => !own.includes(e))] : own;
   const shown = row && model ? shownEffort(row.setup, model) : "";
   // "auto" is no effort of its own: the model decides, as before one was set (#26534)
-  const now = shown === AUTO_EFFORT ? "" : shown;
-  const note = model?.effortUnavailable || model?.effortNote;
+  const now = queued || shown === AUTO_EFFORT ? "" : shown;
+  const note = context || model?.effortUnavailable || model?.effortNote;
   // with no effort set and none the model recommends, the current choice is the model's own default: said and ticked
-  const unset = Boolean(model && levels.length > 0 && !model.variants && !model.defaultEffort);
+  const unset = Boolean(!focused && model && levels.length > 0 && !model.variants && !model.defaultEffort);
   return (
     // the levels' group and, after it, the model's price: they keep their height (*:shrink-0), so a model with more
     // levels and a price than the column holds scrolls rather than squeezing a level's reason line over the next entry
-    <div data-panel-levels className="flex w-[156px] shrink-0 flex-col overflow-y-auto overscroll-contain border-l border-line p-1.5 *:shrink-0">
+    <div data-panel-levels className={cx("flex shrink-0 flex-col overflow-y-auto overscroll-contain p-1.5 *:shrink-0", focused ? "w-full" : "w-[156px] border-l border-line")}>
       <div role="group" aria-label={t("ui-modelpanel.effort")} className="flex flex-col gap-px">
         {/* the title on a line of its own, and under it the model the levels are for (a provider's Default row: the
             model it runs), never cut into "Thinking effort see…" (#26534) */}
@@ -297,11 +318,12 @@ export function LevelColumn({ row, disabled, onLevel, all, showPrice }: {
               className={cx(ENTRY, "flex-wrap", unavailable ? "text-ink-3" : "disabled:opacity-50", off && !unavailable && "cursor-not-allowed text-ink-3 opacity-60")}
             >
               <span className="shrink-0">{effortTitle(e)}</span>
-              {((e === model.defaultEffort && !model.variants) || e === now) && (
+              {((e === model.defaultEffort && !model.variants) || e === now || (e === waiting && e !== now)) && (
                 <span className="ml-auto flex shrink-0 items-center gap-1.5">
                   {e === model.defaultEffort && !model.variants && (
                     <span title={t("ui-modelpanel.recommended")} className="truncate text-submeta text-ink-3">{t("ui-modelpanel.recommended")}</span>
                   )}
+                  {e === waiting && e !== now && <span role="img" data-panel-level-waiting aria-label={t("ui-modelpanel.waiting")} title={t("ui-modelpanel.waiting")} className="flex shrink-0 text-ink-3"><Icon name="clock" size={12} stroke={2} /></span>}
                   {e === now && <Icon name="check" size={13} stroke={2.5} className="shrink-0 text-ink" />}
                 </span>
               )}
@@ -394,14 +416,19 @@ export function AxisColumn({ axis, title, options, selected, frozen, saved, save
             aria-disabled={o.disabled || undefined}
             aria-description={o.reason || undefined}
             title={o.reason ? `${o.label}: ${o.reason}` : undefined}
-            disabled={frozen}
+            disabled={frozen || Boolean(o.notLoggedIn)}
             onClick={() => !o.disabled && !chosen && onSelect(o.id)}
             className={cx(ENTRY, "flex-wrap aria-disabled:cursor-not-allowed", chosen && "bg-hover-2 font-medium", (o.disabled || o.muted) && "text-ink-3", o.disabled && "opacity-60")}
           >
             {axis === "runtime" && <ProviderMark engine={o.id} size={16} />}
             <span className="min-w-0 flex-1 truncate">{o.label}</span>
+            {o.notLoggedIn && (
+              <span data-launcher-not-logged-in="" className="shrink-0 rounded-full bg-inset px-1.5 py-0.5 text-submeta text-ink-3">
+                {t("ui-modelpanel.not_logged_in")}
+              </span>
+            )}
             {chosen && <Icon name="check" size={13} stroke={2.5} className="shrink-0 text-ink" />}
-            {o.reason && <span data-panel-axis-reason className="w-full text-submeta leading-[1.35] break-words whitespace-normal text-ink-3">{o.reason}</span>}
+            {o.reason && !o.notLoggedIn && <span data-panel-axis-reason className="w-full text-submeta leading-[1.35] break-words whitespace-normal text-ink-3">{o.reason}</span>}
           </button>
         );
       })}
@@ -434,10 +461,10 @@ export function AxisChips({ axis, title, options, selected, frozen, onSelect }: 
               aria-pressed={chosen}
               aria-disabled={o.disabled || undefined}
               aria-description={o.reason || undefined}
-              disabled={frozen}
+              disabled={frozen || Boolean(o.notLoggedIn)}
               onClick={() => !o.disabled && !chosen && onSelect(o.id)}
               className={cx(
-                "flex min-h-8 max-w-full min-w-0 items-center gap-1.5 rounded-control border px-2.5 text-label whitespace-nowrap transition-colors duration-150 aria-disabled:cursor-not-allowed [@media(pointer:coarse)]:min-h-11",
+                "flex min-h-8 max-w-full min-w-0 items-center gap-1.5 rounded-control border px-2.5 text-label whitespace-nowrap transition-colors duration-150 aria-disabled:cursor-not-allowed disabled:cursor-not-allowed [@media(pointer:coarse)]:min-h-11",
                 chosen ? "border-accent bg-hover-2 font-medium text-ink" : "border-line text-ink-2",
                 o.disabled && "opacity-50",
                 o.muted && !chosen && "text-ink-3",
@@ -445,6 +472,11 @@ export function AxisChips({ axis, title, options, selected, frozen, onSelect }: 
             >
               {axis === "runtime" && <ProviderMark engine={o.id} size={14} />}
               <span className="min-w-0 truncate">{o.label}</span>
+              {o.notLoggedIn && (
+                <span data-launcher-not-logged-in="" className="shrink-0 rounded-full bg-inset px-1.5 py-0.5 text-submeta text-ink-3">
+                  {t("ui-modelpanel.not_logged_in")}
+                </span>
+              )}
             </button>
           );
         })}

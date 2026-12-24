@@ -28,6 +28,7 @@ func (m todoMembership) remove(key, id string) {
 
 // indexTodoLocked records or removes the indexed facts of a to-do. The book lock is held.
 func (b *todoBook) indexTodoLocked(t *Todo, add bool) {
+	b.touched(t.ID)
 	index := func(m *todoMembership, key string) {
 		if add {
 			m.add(key, t.ID)
@@ -70,22 +71,27 @@ func todoRelatedKeys(t *Todo) []string {
 
 // todoSupersededFor maps each superseded failed start in rows to its covering to-do's [id, title].
 func (s *Service) todoSupersededFor(rows []listedTodo, now time.Time) map[string][2]string {
+	var groups [][]projection.Facts
 	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	out := make(map[string][2]string)
 	for i := range rows {
 		if row := &rows[i]; row.StartError != "" && !row.Cancelled() {
-			if target, ok := s.todos.supersededTargetLocked(&row.Todo, now); ok {
-				out[row.ID] = target
-			}
+			facts := []projection.Facts{supersededFacts(row.Todo)}
+			s.todos.collectRelatedLocked(&row.Todo, func(rel *Todo) { facts = append(facts, supersededFacts(*rel)) })
+			groups = append(groups, facts)
+		}
+	}
+	s.todos.mu.RUnlock()
+	out := make(map[string][2]string)
+	for _, facts := range groups {
+		if target, ok := projection.SupersededTargetsWithSessionsAt(facts, now, s.nodeSession)[facts[0].ID]; ok {
+			out[facts[0].ID] = target
 		}
 	}
 	return out
 }
 
-func (b *todoBook) supersededTargetLocked(t *Todo, now time.Time) ([2]string, bool) {
+func (b *todoBook) collectRelatedLocked(t *Todo, visit func(*Todo)) {
 	added := map[string]bool{t.ID: true}
-	facts := []projection.Facts{supersededFacts(*t)}
 	collect := func(idx todoMembership, keysOf func(*Todo) []string) {
 		seen, visited := make(map[string]bool), map[string]bool{t.ID: true}
 		for keys := keysOf(t); len(keys) > 0; {
@@ -103,7 +109,7 @@ func (b *todoBook) supersededTargetLocked(t *Todo, now time.Time) ([2]string, bo
 				if rel := b.todos[id]; rel != nil {
 					if !added[id] {
 						added[id] = true
-						facts = append(facts, supersededFacts(*rel))
+						visit(rel)
 					}
 					keys = append(keys, keysOf(rel)...)
 				}
@@ -114,6 +120,4 @@ func (b *todoBook) supersededTargetLocked(t *Todo, now time.Time) ([2]string, bo
 	if t.DoneAt != nil {
 		collect(b.closedByRelation, todoRelatedKeys)
 	}
-	target, ok := projection.SupersededTargetsAt(facts, now)[t.ID]
-	return target, ok
 }

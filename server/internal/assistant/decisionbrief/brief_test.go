@@ -65,15 +65,15 @@ func TestCheckQuestionsNamesTheQuestion(t *testing.T) {
 }
 
 func TestCheckAskUserExemptionsAndRawFields(t *testing.T) {
-	complete := []byte(`{"prior_decision":"none","new_context":"new facts","questions":[{"recommend":"Yes"}]}`)
+	complete := []byte(`{"prior_decision":"none","new_context":"new facts","questions":[{"question":"Proceed?","recommend":"Yes"}]}`)
 	if err := CheckAskUser(complete, "owner", ""); err != nil {
 		t.Fatalf("complete owner ask rejected: %v", err)
 	}
 	for _, raw := range [][]byte{
-		[]byte(`{"new_context":"new facts","questions":[{"recommend":"Yes"}]}`),
-		[]byte(`{"prior_decision":"none","questions":[{"recommend":"Yes"}]}`),
+		[]byte(`{"new_context":"new facts","questions":[{"question":"Proceed?","recommend":"Yes"}]}`),
+		[]byte(`{"prior_decision":"none","questions":[{"question":"Proceed?","recommend":"Yes"}]}`),
 		[]byte(`{"prior_decision":"none","new_context":"new facts","questions":[{}]}`),
-		[]byte(`{"prior_decision":"  ","new_context":"\n","questions":[{"recommend":""}]}`),
+		[]byte(`{"prior_decision":"  ","new_context":"\n","questions":[{"question":"Proceed?","recommend":""}]}`),
 	} {
 		if err := CheckAskUser(raw, "owner", ""); err == nil {
 			t.Fatalf("incomplete owner ask passed: %s", raw)
@@ -153,15 +153,71 @@ func TestContextRenderingKeepsHistoricalText(t *testing.T) {
 			t.Fatalf("rendered context %q misses %q", got, want)
 		}
 	}
-	if got := WithContext(i18n.ZhHans, "", "未讨论过", "有新情况"); !strings.Contains(got, "此前决定：未讨论过") || !strings.Contains(got, "新情况：有新情况") {
+	if got := WithContext(i18n.ZhHans, "", "6 月 1 日定过", "有新情况"); !strings.Contains(got, "此前决定：6 月 1 日定过") || !strings.Contains(got, "新情况：有新情况") {
 		t.Fatalf("Chinese context = %q", got)
 	}
 }
 
+// A card says nothing about an earlier decision when the brief says there was none; what changed still shows.
+func TestContextTextOmitsAnAbsentPriorDecision(t *testing.T) {
+	for _, tc := range []struct {
+		lang  i18n.Lang
+		prior []string
+		want  string
+	}{
+		{i18n.En, []string{"none", " None. ", "Not previously discussed", "none previously discussed", "no prior decision"}, "What changed: X"},
+		{i18n.ZhHans, []string{"无", "未讨论过。", "无此前决定", "此前未讨论过"}, "新情况：X"},
+		{i18n.Ja, []string{"なし", "特になし", "以前の決定なし"}, ""},
+	} {
+		// The scheduled check's own wording for a task without an earlier decision.
+		for _, prior := range append(tc.prior, i18n.T(tc.lang, "assistant-decision_brief.none_recorded")) {
+			got := ContextText(tc.lang, prior, "X")
+			if want := ContextText(tc.lang, "", "X"); got != want || !strings.Contains(got, tc.want) {
+				t.Errorf("%s prior %q: %q, want %q", tc.lang, prior, got, want)
+			}
+		}
+	}
+	// A real earlier decision that merely starts with such a word stays.
+	for _, prior := range []string{"None of the vendors, decided on June 1", "无须灰度，6 月 1 日定的"} {
+		if got := ContextText(i18n.ZhHans, prior, ""); !strings.Contains(got, prior) {
+			t.Errorf("dropped a real decision %q: %q", prior, got)
+		}
+	}
+}
+
 func TestCheckAskUserRejectsARecommendationThatIsNotAnOptionLabel(t *testing.T) {
-	raw := []byte(`{"prior_decision":"none","new_context":"new facts","questions":[{"recommend":"Yes, with a canary","options":[{"label":"Yes"},{"label":"No"}]}]}`)
+	raw := []byte(`{"prior_decision":"none","new_context":"new facts","questions":[{"question":"Proceed?","recommend":"Yes, with a canary","options":[{"label":"Yes"},{"label":"No"}]}]}`)
 	err := CheckAskUser(raw, "owner", "")
 	if err == nil || !strings.Contains(err.Error(), "exact label") {
 		t.Fatalf("error = %v, want an exact-label refusal", err)
+	}
+}
+
+// CheckAskUserFindings returns the grouped missing-field refusal and every non-label recommendation together, so the
+// ask_user aggregator can present them in one retry instead of returning one gate at a time.
+func TestCheckAskUserFindingsAggregatesMissingAndBadLabels(t *testing.T) {
+	raw := []byte(`{"questions":[` +
+		`{"recommend":"","options":[{"label":"Yes"}]},` +
+		`{"recommend":"Maybe later","options":[{"label":"Yes"},{"label":"No"}]}]}`)
+	errs := Policy{}.CheckAskUserFindings(raw, "owner", "")
+	if len(errs) != 2 {
+		t.Fatalf("findings = %d (%v), want the missing-brief group and the bad label", len(errs), errs)
+	}
+	joined := errs[0].Error() + "\n" + errs[1].Error()
+	for _, want := range []string{"prior_decision", "new_context", "questions[0].recommend", "exact label", "questions[1].recommend"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("aggregated findings missing %q: %s", want, joined)
+		}
+	}
+	// The single-error entry point keeps the original first refusal verbatim.
+	if err := CheckAskUser(raw, "owner", ""); err == nil || !strings.Contains(err.Error(), "owner decision is missing required context") {
+		t.Fatalf("CheckAskUser = %v, want the grouped missing-context error first", err)
+	}
+	// Exempt modes report nothing even with empty brief fields.
+	if got := (Policy{}).CheckAskUserFindings(raw, "internal", ""); len(got) != 0 {
+		t.Fatalf("internal call not exempt: %v", got)
+	}
+	if got := (Policy{}).CheckAskUserFindings(raw, "owner", "login"); len(got) != 0 {
+		t.Fatalf("personal-action call not exempt: %v", got)
 	}
 }

@@ -25,10 +25,7 @@ import persona.core.designsystem.JAction
 import persona.core.designsystem.JIconButton
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.icons.PersonaIcons
-import persona.core.designsystem.icons.dismissKeyboard
-import persona.core.moduleapi.LocalModuleActions
-import persona.core.moduleapi.MenuSlot
-import persona.core.moduleapi.ModuleActionTarget
+import persona.core.moduleapi.ConversationMenuSlots
 import persona.core.moduleapi.asMenuActions
 
 internal enum class ComposerToolsMenu { All, AttachLocal }
@@ -107,7 +104,7 @@ internal fun composerToolLayout(
     session: SessionKey, enabled: Boolean, compactShell: Boolean, mentions: ComposerMentions?,
     dictation: DictationControl?, expand: Boolean, canAttach: Boolean, hasModel: Boolean, showModel: Boolean, hasCommands: Boolean,
 ): ComposerToolLayout {
-    val placement = rememberChatActionPlacement(ComposerTool.region)
+    val placement = currentConversationShell().composer
     val modelChoice = placement.choice(ComposerTool.Model)
     val otherReferences = mentions?.let { it.roles != null || it.tasks != null || it.skills != null || it.directions.isNotEmpty() } == true
     val nativeTools = ComposerTool.entries.filter { tool ->
@@ -124,7 +121,7 @@ internal fun composerToolLayout(
     val toolRow = pinnedTools != nativeTools || pinnedTools.any { it.defaultVisibility == UIPlacementVisibility.More }
     val overflow = ComposerTool.Attachments !in pinnedTools && (!compactShell || enabled) && (
         placement.hasOverflow(mentions != null, otherReferences, dictation != null, expand, hasModel) || hasCommands ||
-            LocalModuleActions.current.actions(MenuSlot.ComposerActions, ModuleActionTarget(session.machineId, session.sessionId)).isNotEmpty()
+            ConversationMenuSlots.composerActions(session).isNotEmpty()
         )
     return ComposerToolLayout(
         placement, pinnedTools, toolRow, otherReferences, placement.referenceShortcut(mentions != null, otherReferences), overflow,
@@ -148,16 +145,13 @@ internal fun PlacedComposerModel(
 @Composable
 internal fun RowScope.ComposerLeadingTools(
     tools: ComposerToolLayout, enabled: Boolean, sending: Boolean, compactShell: Boolean,
-    focused: Boolean, expanded: Boolean, mentionLabel: String?, onAdd: () -> Unit, onHideKeyboard: () -> Unit,
+    expanded: Boolean, mentionLabel: String?, onAdd: () -> Unit,
     onReference: (ComposerReference) -> Unit, leading: (@Composable RowScope.() -> Unit)?,
 ) {
     if (tools.showNativePlus) {
         JIconButton(PersonaIcons.add, stringResource(R.string.chat_composer_add), onAdd, enabled = !sending && enabled)
     } else if (tools.showOverflow) {
         JIconButton(PersonaIcons.more, stringResource(R.string.chat_layout_more_tools), onAdd, enabled = !sending && enabled)
-    }
-    if (compactShell && focused) {
-        JIconButton(PersonaIcons.dismissKeyboard, stringResource(R.string.chat_composer_hide_keyboard), onHideKeyboard, raised = false)
     }
     if (expanded) {
         val reference = tools.referenceShortcut
@@ -277,8 +271,7 @@ private fun composerMenuActions(
     tools: List<JAction>,
 ): List<JAction> {
     // The modules' composer actions (#13847), asked only while the menu is open.
-    val moduleActions = LocalModuleActions.current.actions(MenuSlot.ComposerActions,
-        ModuleActionTarget(session.machineId, session.sessionId))
+    val moduleActions = ConversationMenuSlots.composerActions(session)
     val resources = LocalResources.current
     return buildList {
         addAll(tools)

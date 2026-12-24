@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { act, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { registerModule, resetModulesForTest } from "../../core/module-host";
 import { initI18n, t } from "../../i18n";
 import { setToken } from "../../lib/api";
 import { anchorOf } from "../../lib/comment-marks";
@@ -19,8 +20,10 @@ import {
 import { closePanel, getPanel, getPanelHistory, openPanel, SidePanelHeaderContext } from "../../lib/panel";
 import { setStarredRows } from "../../lib/starred-rows";
 import { setStarredEnabled, setStarredSummary } from "../../lib/starred-summary";
-import { applyCompleteSessions } from "../../lib/store";
-import { SidePanel } from "../SidePanel";
+import { applyCompleteSessions, getState } from "../../lib/store";
+import { externalReview } from "../../modules/external-review/module";
+import { optInModules } from "../../test/opt-in-modules";
+import { SidePanel } from "../shell/overlays/SidePanel";
 import {
   ChatActionsContext,
   registerChatActions,
@@ -30,14 +33,14 @@ import {
 import { preloadCommentBar } from "./CommentBarOverlay";
 import { CommentMarks } from "./CommentMarks";
 import PinnedMessagePanel, { type MessagePanel } from "./PinnedMessagePanel";
-import type { openShareSelection } from "./share-image";
+import type { openShareSelection } from "../shell/chat/share-image";
 
 const toastSpy = vi.hoisted(() => vi.fn());
 const apiSpy = vi.hoisted(() => vi.fn());
 const openShareSelectionMock = vi.hoisted(() => vi.fn<typeof openShareSelection>(async () => {}));
 vi.mock("../../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../../ui/atoms")>()), toast: toastSpy }));
 vi.mock("../../lib/api", async (orig) => ({ ...(await orig<typeof import("../../lib/api")>()), api: apiSpy }));
-vi.mock("./share-image", async (orig) => ({ ...(await orig<typeof import("./share-image")>()), openShareSelection: openShareSelectionMock }));
+vi.mock("../shell/chat/share-image", async (orig) => ({ ...(await orig<typeof import("../shell/chat/share-image")>()), openShareSelection: openShareSelectionMock }));
 vi.mock("./FileCards", () => ({
   ReplyFiles: ({ text, mid, cwd }: { text: string; mid: string; cwd?: string }) => (
     <div data-mock-reply-files={mid} data-cwd={cwd ?? ""}>{text.length}</div>
@@ -710,6 +713,15 @@ describe("PinnedMessagePanel", () => {
   });
 
   it("renders MessageActions bar with Copy/Fork/More (Quote/Forward/Share/Star/Publish), omits duplicate pin controls, and blocks left-pane pick checkboxes", async () => {
+    // Publish comes from external reviews, a default-off module since #39824: this test's hub serves it.
+    const { conn, features } = getState();
+    resetModulesForTest();
+    registerModule(externalReview);
+    optInModules("external-review");
+    onTestFinished(() => {
+      resetModulesForTest();
+      Object.assign(getState(), { conn, features });
+    });
     setToken("test-pinned-star-token");
     setStarredEnabled(true);
     setStarredSummary(0, true);

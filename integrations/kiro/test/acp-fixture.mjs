@@ -8,6 +8,23 @@ import { setTimeout as delay } from 'node:timers/promises'
 
 const root = process.env.KIRO_TEST_STATE
 
+function fixtureModels() {
+  if (process.env.KIRO_TEST_MODELS) {
+    try {
+      const data = JSON.parse(process.env.KIRO_TEST_MODELS)
+      if (Array.isArray(data?.models)) return data
+    } catch {}
+  }
+  return {
+    models: [
+      { model_id: 'auto', model_name: 'auto', context_window_tokens: 1000000 },
+      { model_id: 'model-a', model_name: 'Model A', context_window_tokens: 200000 },
+      { model_id: 'model-b', model_name: 'Model B', context_window_tokens: 986000 },
+    ],
+    default_model: 'auto',
+  }
+}
+
 // A shared log lets a test inspect what each short-lived worker saw: ACP params
 // (including mcpServers), the prompt block order, and permission outcomes.
 async function record(value) {
@@ -22,11 +39,7 @@ if (process.argv.includes('--list-models')) {
     process.stderr.write('model listing failed\n')
     process.exit(1)
   }
-  const json = JSON.stringify({
-    models: [{ model_id: 'model-a', model_name: 'Model A' }, { model_id: 'model-b', model_name: 'Model B' }],
-    default_model: 'auto',
-  })
-  process.stdout.write(json, () => process.exit(0))
+  process.stdout.write(JSON.stringify(fixtureModels()), () => process.exit(0))
 } else if (process.argv.includes('--list-sessions')) {
   if (process.env.KIRO_TEST_LIST_FAIL) {
     process.stderr.write('session listing failed\n')
@@ -45,18 +58,64 @@ if (process.argv.includes('--list-models')) {
     groups.get(key).push({
       sessionId: session.info.sessionId,
       source: session.info.source ?? 'v2',
-      title: session.info.title,
+      // Real Kiro keeps the title at the top of the session file; a process that holds the session writes
+      // its own copy back with every save.
+      title: session.title ?? session.info.title,
       updatedAt: session.info.updatedAt,
       messageCount: session.updates?.length ?? 0,
     })
   }
   const json = JSON.stringify([...groups].map(([cwd, sessions]) => ({ cwd, complete: true, sessions })))
   process.stdout.write(json, () => process.exit(0))
-} else {
+} else if (process.argv.includes('acp')) {
   await acp()
 }
 
 async function acp() {
+  // Real Kiro (3.14.0) reads agent configs once, when the process starts, and offers each as an ACP
+  // mode. A new session runs on `--agent` (else chat.defaultAgent). A session saves its agent with
+  // its first turn, and session/load restores that saved agent whatever `--agent` says; when the
+  // saved agent no longer exists it falls back to kiro_default. session/set_mode moves the session
+  // to any mode this process knows and is remembered. KIRO_TEST_IGNORE_AGENT makes the process skip
+  // the --agent file; KIRO_TEST_SET_MODE_FAIL makes set_mode fail.
+  const home = process.env.USERPROFILE || process.env.HOME
+  const agentAt = process.argv.indexOf('--agent')
+  const agentName = agentAt >= 0 ? process.argv[agentAt + 1] : ''
+  const agentConfigs = new Map()
+  try {
+    for (const file of await readdir(join(home, '.kiro', 'agents'))) {
+      if (!file.endsWith('.json')) continue
+      const name = file.slice(0, -5)
+      if (name === agentName && process.env.KIRO_TEST_IGNORE_AGENT &&
+          (process.env.KIRO_TEST_IGNORE_AGENT === '1' || name.startsWith(process.env.KIRO_TEST_IGNORE_AGENT))) continue
+      try { agentConfigs.set(name, JSON.parse(await readFile(join(home, '.kiro', 'agents', file), 'utf8'))) } catch {}
+    }
+  } catch {}
+  let defaultAgent = 'kiro_default'
+  try {
+    const configured = JSON.parse(await readFile(join(home, '.kiro', 'settings', 'cli.json'), 'utf8'))['chat.defaultAgent']
+    if (typeof configured === 'string' && agentConfigs.has(configured)) defaultAgent = configured
+  } catch {}
+  const knownModes = [...agentConfigs.keys(), 'kiro_default', 'kiro_planner']
+  const startAgent = agentName && agentConfigs.has(agentName) ? agentName : defaultAgent
+  let modeId = startAgent
+  const modes = () => ({ currentModeId: modeId, availableModes: knownModes.map((id) => ({ id, name: id })) })
+  // Tool tags the way Kiro's `tools` field names them; a missing field or '*' allows everything.
+  const toolAllowed = (call) => {
+    const tools = agentConfigs.get(modeId)?.tools
+    if (!Array.isArray(tools) || tools.includes('*')) return true
+    if (call.subagent) return tools.includes('subagent')
+    // A shell request whose tool_call never arrived is still Kiro's shell tool; `other` stands for a built-in such as use_aws.
+    if (call.untracked) return tools.includes('shell')
+    if (call.kind === 'other') return tools.includes('use_aws')
+    const tag = !call.kind ? '@' : { edit: 'write', write: 'write', patch: 'write', execute: 'shell', read: 'read', search: 'grep' }[call.kind] ?? call.kind
+    return tag === '@' ? tools.some((t) => t.startsWith('@')) : tools.includes(tag)
+  }
+  const policyText = () => {
+    const prompt = typeof agentConfigs.get(modeId)?.prompt === 'string' ? agentConfigs.get(modeId).prompt : ''
+    const at = prompt.indexOf('# Persona supervision policy\n\n')
+    return at >= 0 ? prompt.slice(at + '# Persona supervision policy\n\n'.length) : 'none'
+  }
   const write = (message) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n')
   const reply = (id, result) => write({ id, result })
   const update = (sessionId, update) => write({ method: 'session/update', params: { sessionId, update } })
@@ -73,6 +132,12 @@ async function acp() {
     const kind = rest[0]
     const argument = rest.slice(1).join(' ')
     if (kind === 'edit') return { toolCallId: 'tool-1', title: 'Edit file', kind: 'edit', rawInput: { file_path: argument } }
+    // Real Kiro's file write: `path` (not `file_path`) and a `command`.
+    if (kind === 'kiro-write') return { toolCallId: 'tool-1', title: 'Creating file', kind: 'edit', rawInput: { command: 'create', path: argument, content: 'x' } }
+    // An MCP tool call: no kind, a `Running: @server/tool` title and only the purpose as input.
+    if (kind === 'mcp') return { toolCallId: 'tool-1', title: `Running: @${argument || 'srv/tool'}`, rawInput: { __tool_use_purpose: 'probe' } }
+    // Real Kiro's sub-agent spawn: no kind, a `Spawning agent crew` title (kiro-cli 3.14.0).
+    if (kind === 'subagent') return { toolCallId: 'tool-1', title: 'Spawning agent crew', subagent: true, rawInput: { task: argument } }
     if (kind === 'write') return { toolCallId: 'tool-1', title: 'Write file', kind: 'write', rawInput: { file_path: argument, content: 'x' } }
     if (kind === 'execute') return { toolCallId: 'tool-1', title: 'Run command', kind: 'execute', rawInput: { command: argument } }
     if (kind === 'read') return { toolCallId: 'tool-1', title: 'Read file', kind: 'read', rawInput: { path: argument } }
@@ -81,6 +146,10 @@ async function acp() {
     if (kind === 'untracked') return { toolCallId: 'tool-1', title: 'Run command', untracked: true, rawInput: { command: argument } }
     // A non-shell tool whose input carries two different commands.
     if (kind === 'mixed') return { toolCallId: 'tool-1', title: 'Other tool', kind: 'other', rawInput: { command: argument, cmd: 'mail-gate send' } }
+    // A non-shell tool whose command is an argv array rather than a string.
+    if (kind === 'argv') return { toolCallId: 'tool-1', title: 'Other tool', kind: 'other', rawInput: { command: argument.split(' ') } }
+    // A tool with an inspectable string command alongside a non-string cmd payload.
+    if (kind === 'mixed-argv') return { toolCallId: 'tool-1', title: 'Run command', kind: 'execute', rawInput: { command: argument, cmd: ['mail-gate', 'send'] } }
     // `permission patch <memory file> <other file>`: a memory path with a patch body for another file.
     if (kind === 'patch') {
       const [file, other] = rest.slice(1)
@@ -89,16 +158,22 @@ async function acp() {
     return tool
   }
   // Real Kiro reports the same list on session/new and session/load.
-  const availableModels = [
-    { modelId: 'auto', name: 'auto' },
-    { modelId: 'model-a', name: 'Model A' },
-    { modelId: 'model-b', name: 'Model B' },
-  ]
+  const listed = fixtureModels()
+  const availableModels = []
+  const addModel = (id, name) => {
+    if (typeof id !== 'string' || !id || availableModels.some((model) => model.modelId === id)) return
+    availableModels.push({ modelId: id, name: name || id })
+  }
+  addModel(listed.default_model)
+  for (const model of listed.models) addModel(model?.model_id, model?.model_name)
   const modelIds = availableModels.map((model) => model.modelId)
   const models = (currentModelId) => ({ currentModelId, availableModels })
   // Opt-in so existing transcript expectations stay untouched: every completed turn reports
   // the same metering credit and records it in the session file as real Kiro does.
   const metering = process.env.KIRO_TEST_METERING ? Number(process.env.KIRO_TEST_CREDIT || 0.5) : undefined
+  const contextEnv = process.env.KIRO_TEST_CONTEXT_USAGE
+  const contextPercent = contextEnv !== undefined ? Number(contextEnv)
+    : metering !== undefined ? 1.46 : undefined
   const usageData = {
     planName: 'KIRO PRO', billingCycleReset: '2027-01-01',
     overagesEnabled: false, isEnterprise: false,
@@ -118,6 +193,7 @@ async function acp() {
   // Kiro remembers the selected model only inside one worker process.
   let processModel = ''
   let setModelCalls = 0
+  let closeAfterUsage = false
 
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
   const closeInput = () => {
@@ -143,9 +219,17 @@ async function acp() {
       case 'session/new':
         // process.cwd() is resolved; a temporary folder can be behind a link (macOS /var -> /private/var).
         if (process.cwd() !== realpathSync(params.cwd)) throw new Error('wrong worker directory')
+        // KIRO_TEST_HOLD_NEW keeps session/new waiting while `new-hold` exists, so a start stays in flight.
+        if (process.env.KIRO_TEST_HOLD_NEW) {
+          await writeFile(join(root, 'new-started'), '')
+          while (await access(join(root, 'new-hold')).then(() => true, () => false)) await delay(15)
+        }
         session = { info: { sessionId: randomUUID(), cwd: params.cwd }, updates: [], model: 'auto' }
-        await record({ type: 'new', cwd: params.cwd, mcpServers: params.mcpServers })
-        reply(id, { sessionId: session.info.sessionId, models: models('auto') })
+        modeId = startAgent
+        await record({ type: 'new', cwd: params.cwd, mcpServers: params.mcpServers, args: process.argv.slice(2) })
+        // Real Kiro saves a session file on session/new; most tests keep the older behaviour.
+        if (process.env.KIRO_TEST_SAVE_ON_NEW) await writeFile(join(root, session.info.sessionId + '.json'), JSON.stringify(session))
+        reply(id, { sessionId: session.info.sessionId, models: models('auto'), modes: modes() })
         break
       case 'session/set_model': {
         setModelCalls++
@@ -159,6 +243,18 @@ async function acp() {
         }
         break
       }
+      case 'session/set_mode':
+        if (process.env.KIRO_TEST_SET_MODE_FAIL || !knownModes.includes(params.modeId) || params.sessionId !== session?.info.sessionId) {
+          write({ id, error: { code: -32603, message: 'Internal error', data: `Mode '${params.modeId}' not found` } })
+          break
+        }
+        modeId = params.modeId
+        session.session_state ??= {}
+        session.session_state.agent_name = modeId
+        await record({ type: 'set_mode', modeId })
+        await writeFile(join(root, session.info.sessionId + '.json'), JSON.stringify(session))
+        reply(id, {})
+        break
       case 'session/load':
         session = JSON.parse(await readFile(join(root, params.sessionId + '.json'), 'utf-8'))
         if (process.cwd() !== realpathSync(session.info.cwd)) throw new Error('wrong restored worker directory')
@@ -174,9 +270,12 @@ async function acp() {
         }
         // Kiro does not carry the model across worker processes.
         session.model = processModel || 'auto'
-        await record({ type: 'load', cwd: params.cwd, mcpServers: params.mcpServers })
+        // A saved agent that no longer exists loads on kiro_default; the saved name is kept.
+        const savedAgent = session.session_state?.agent_name
+        modeId = !savedAgent ? startAgent : knownModes.includes(savedAgent) ? savedAgent : 'kiro_default'
+        await record({ type: 'load', cwd: params.cwd, mcpServers: params.mcpServers, args: process.argv.slice(2), mode: modeId })
         for (const event of session.updates) update(params.sessionId, event)
-        reply(id, { models: models(session.model) })
+        reply(id, { models: models(session.model), modes: modes() })
         break
       case 'session/prompt': {
         if (active || params.sessionId !== session.info.sessionId) throw new Error('worker session overlap')
@@ -206,16 +305,23 @@ async function acp() {
           break
         }
         if (text === 'close input') {
+          closeAfterUsage = true
           await finish([agent('input closed')])
-          closeInput()
         } else if (text === 'hold') {
           update(params.sessionId, agent('streaming'))
         } else if (text === 'segmented') {
           update(params.sessionId, agent('first ', 'one'))
           update(params.sessionId, agent('second', 'two'))
         } else if (text === 'permission' || text.startsWith('permission ')) {
+          // The agent's `tools` decide what the model can call at all (KIRO_TEST_IGNORE_TOOLS skips that, so a
+          // test can reach the companion's own refusal).
+          const wanted = permissionTool(text)
+          if (!toolAllowed(wanted) && !process.env.KIRO_TEST_IGNORE_TOOLS) {
+            await finish([agent('no tool')])
+            break
+          }
           active.permission = 'permission-' + ++permissionId
-          active.tool = permissionTool(text)
+          active.tool = wanted
           // Real Kiro streams the tool_call first, then asks with a toolCall that has no `kind`.
           const { kind: _kind, untracked, ...askedTool } = active.tool
           if (!untracked) update(params.sessionId, { sessionUpdate: 'tool_call', ...active.tool })
@@ -225,9 +331,18 @@ async function acp() {
               { kind: 'reject_once', optionId: 'deny' }, { kind: 'reject_always', optionId: 'never' },
             ],
           } })
+        } else if (text === 'which agent') {
+          await finish([agent('agent: ' + modeId)])
+        } else if (text.startsWith('which env ')) {
+          await finish([agent('env: ' + (process.env[text.slice('which env '.length)] ?? 'unset'))])
+        } else if (text === 'which policy') {
+          await finish([agent('policy: ' + policyText())])
         } else if (text === 'which engine') {
           const at = process.argv.indexOf('--agent-engine')
           await finish([agent('engine: ' + (at >= 0 ? process.argv[at + 1] : 'none'))])
+        } else if (text === 'which effort') {
+          const at = process.argv.indexOf('--effort')
+          await finish([agent('effort: ' + (at >= 0 ? process.argv[at + 1] : 'none'))])
         } else if (text === 'which model') {
           await finish([agent('model: ' + (session.model ?? 'auto'))])
         } else if (text === 'set model calls') {
@@ -246,6 +361,8 @@ async function acp() {
           write({ id, error: { code: -32601, message: 'Unsupported command' } })
           break
         }
+        // Let the post-turn usage query through so the next prompt hits the closed pipe.
+        if (closeAfterUsage) closeInput()
         // `message` can name the signed-in account; the companion must only use `data`.
         reply(id, { success: true, message: 'Signed in as me@example.com', data: usageData })
         break
@@ -265,23 +382,28 @@ async function acp() {
   async function finish(events, reason = 'end_turn', live = events) {
     const { id } = active
     const credit = reason === 'end_turn' ? metering : undefined
-    await save(events, credit)
+    const context = reason === 'end_turn' && Number.isFinite(contextPercent) ? contextPercent : undefined
+    await save(events, credit, context)
     active = undefined
     for (const event of live) update(session.info.sessionId, event)
     // Kiro sends this notification before the prompt result; only a completed turn carries
-    // meteringUsage, and the notification has no id.
-    if (credit !== undefined) {
+    // meteringUsage and context usage, and the notification has no id.
+    if (credit !== undefined || context !== undefined) {
       write({ method: '_kiro.dev/metadata', params: {
-        sessionId: session.info.sessionId, contextUsagePercentage: 1.46,
-        meteringUsage: [{ value: credit, unit: 'credit', unitPlural: 'credits' }],
+        sessionId: session.info.sessionId,
+        ...(context === undefined ? {} : { contextUsagePercentage: context }),
+        ...(credit === undefined ? {} : { meteringUsage: [{ value: credit, unit: 'credit', unitPlural: 'credits' }] }),
         turnDurationMs: 5, reasoning: {},
       } })
     }
     reply(id, { stopReason: reason })
   }
 
-  async function save(events, credit) {
+  async function save(events, credit, context) {
     session.info.updatedAt = new Date().toISOString()
+    // The first saved turn records the agent the session runs on.
+    session.session_state ??= {}
+    session.session_state.agent_name ??= modeId
     // Kiro saves the whole prompt as one user message, context block included.
     const userText = active.texts.length ? active.texts.join('\n') : ''
     session.updates.push(...active.images.map(userImage), ...(userText ? [user(userText)] : []), ...events)
@@ -293,6 +415,7 @@ async function acp() {
       end_reason: credit === undefined ? 'unknown' : 'end_turn',
       ...(credit === undefined ? {} : { metering_usage: [{ value: credit, unit: 'credit', unitPlural: 'credits' }] }),
     })
+    if (context !== undefined) metadata.last_context_usage = { percentage: context, model_id: session.model }
     await writeFile(join(root, session.info.sessionId + '.json'), JSON.stringify(session))
   }
 }

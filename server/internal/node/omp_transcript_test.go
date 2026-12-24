@@ -58,7 +58,7 @@ func TestOmpTranscriptMappingAndTimestamps(t *testing.T) {
 	if !ok || s.Path == "" {
 		t.Fatalf("ompDiskAny did not resolve the fixture: %+v ok=%v", s, ok)
 	}
-	items, lines, mtime, err := n.ompTranscriptCache().read(s.Path)
+	items, lines, mtime, err := n.ompTranscriptCache().Read(s.Path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +163,7 @@ func TestOmpTranscriptPaging(t *testing.T) {
 	}
 	writeOmpTranscript(t, sessions, "-w-page", id, time.Now(), entries)
 
-	first, err := n.ompDiskItemsPage(id, mustOmpJSON(t, map[string]any{"after_seq": 0}))
+	first, err := n.ompDiskItemsPage(id, mustHistoryJSON(t, map[string]any{"after_seq": 0}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +172,7 @@ func TestOmpTranscriptPaging(t *testing.T) {
 		t.Fatalf("first forward page: %d items more_after=%v", len(firstItems), first["more_after"])
 	}
 	lastSeq := firstItems[len(firstItems)-1].Seq
-	second, err := n.ompDiskItemsPage(id, mustOmpJSON(t, map[string]any{"after_seq": lastSeq}))
+	second, err := n.ompDiskItemsPage(id, mustHistoryJSON(t, map[string]any{"after_seq": lastSeq}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +186,7 @@ func TestOmpTranscriptPaging(t *testing.T) {
 	}
 
 	// Default tail page: newest 80 items, has_more true.
-	tail, err := n.ompDiskItemsPage(id, mustOmpJSON(t, map[string]any{}))
+	tail, err := n.ompDiskItemsPage(id, mustHistoryJSON(t, map[string]any{}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,13 +284,4 @@ func TestOmpHistoryViaSessionsHistory(t *testing.T) {
 			t.Fatal("old omp session inside a 1-day window")
 		}
 	}
-}
-
-func mustOmpJSON(t *testing.T, v any) json.RawMessage {
-	t.Helper()
-	b, err := json.Marshal(v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return b
 }

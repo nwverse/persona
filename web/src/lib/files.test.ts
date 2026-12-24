@@ -5,34 +5,33 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   below,
-  columns,
-  diffTotals,
   dirName,
   fileName,
-  gitLetter,
-  gitMark,
-  gitTone,
-  glyphOf,
-  hasUnstaged,
-  inlineHTML,
   isMachineRef,
-  isStaged,
   joinPath,
   linkLine,
-  markdownChunks,
   parseDiff,
-  prettyJSON,
-  refNames,
   resolveRef,
-  simplifyHTML,
-  splitDiff,
-  splitLines,
   toolFile,
-  viewKind,
   type FileContent,
   type GitFile,
   type GitStatus,
 } from "./files";
+import { inlineHTML, markdownChunks, simplifyHTML } from "./markdown-doc";
+import {
+  columns,
+  diffTotals,
+  gitLetter,
+  gitMark,
+  gitTone,
+  hasUnstaged,
+  isStaged,
+  prettyJSON,
+  refNames,
+  splitDiff,
+  splitLines,
+  viewKind,
+} from "./file-panels";
 import { extendStates, languageOf, lexLine, type LexState, type Token } from "./files-syntax";
 
 const f = (path: string, index: string, worktree: string, added = 0, deleted = 0): GitFile => ({ path, index, worktree, added, deleted });
@@ -350,14 +349,6 @@ describe("viewer", () => {
     expect(viewKind(file("clip.ts", { stream: true, mime: "video/mp2t" }))).toBe("video");
     expect(viewKind(file("Talk.key", { stream: true }))).toBe("office");
     expect(viewKind(file("docs", { is_dir: true, entries: ["icon.png"] }))).toBe("directory");
-    expect(glyphOf("icon.png")).toBe("image");
-    expect(glyphOf("Package.swift")).toBe("code");
-    expect(glyphOf("config.yaml")).toBe("data");
-    expect(glyphOf("export.csv")).toBe("sheet");
-    expect(glyphOf("Budget.xlsx")).toBe("sheet");
-    expect(glyphOf("Report.docx")).toBe("doc");
-    expect(glyphOf("build-log.zip")).toBe("file");
-    expect(glyphOf("App.dmg")).toBe("file");
   });
 
   it("counts columns with wide characters taking two", () => {

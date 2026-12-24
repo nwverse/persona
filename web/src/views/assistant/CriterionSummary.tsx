@@ -1,13 +1,13 @@
 import { TaskGoal } from "./TaskGoal";
 import TaskDeliverables from "./TaskDeliverables";
 import { formatDate, t } from "../../i18n";
-import { checkCount, checklist } from "../../lib/supervision";
+import { checkCount, checklist } from "../../lib/supervision-more";
 import type { Todo } from "../../lib/todos";
 import { Button, cx } from "../../ui/atoms";
 import { todoWithDetail, useTodoDetail } from "../../features/tasks/todo-reads";
 
 export function CriterionSummary({ todo: row }: { todo: Todo }) {
-  const detail = useTodoDetail(row.id, row.manager);
+  const detail = useTodoDetail(row.id, row.manager, row.card_version);
   const todo = todoWithDetail(row, detail);
   const feedback = row.notes === undefined && detail.error != null && <div role="alert" className="flex items-center gap-2 text-meta text-ink-2">
     {t("todos.detail_load_failed")}

@@ -81,11 +81,11 @@ func supervisionSignalAllowed(mode string, g superviseSignal) bool {
 		return g.inboxForwardFailed()
 	case sigStalled:
 		return g.reportedBlock()
-	case sigForegroundStalled, sigNoProgress, sigLeaderStuck, sigEstimateDue, sigOverdue, sigReviewNudge, sigStarted,
+	case sigForegroundStalled, sigNoProgress, sigLeaderStuck, sigDirectionIdle, sigEstimateDue, sigOverdue, sigReviewNudge, sigStarted,
 		sigParkedSummary, sigPRConflict, sigDraftPR, sigPREvent, sigStaleTodo:
 		return false
 	}
-	return true
+	return g.Kind != sigCoveredByDone || g.CoveredByDone == nil || g.CoveredByDone.HealthReason == "" // outcomes keeps only the terminal look-back
 }
 
 // supervisionSignalsAllowed reports whether mode sends a message made of list: off none, all every one, outcomes one
@@ -104,6 +104,9 @@ func supervisionSignalsAllowed(mode string, list []superviseSignal) bool {
 // a supervision message is judged by the signals it carries, and one queued before messages carried them (legacy text
 // only) is dropped only by off.
 func supervisionRelayAllowed(mode string, msg relayMsg) bool {
+	if msg.Tool == "compact_audit" {
+		return mode != supervisionModeOff
+	}
 	if msg.Tool != superviseTool {
 		return true
 	}
@@ -415,7 +418,7 @@ func (s *Service) cancelNodeSupervisionOn(ctx context.Context, machine string, l
 	off := &s.supervise.off
 	now := time.Now()
 	for _, c := range list {
-		if !c.Assistant || len(c.Queued) == 0 {
+		if !c.Assistant || len(c.Queued) == 0 && s.queuedFor(c.SessionID) == 0 {
 			continue
 		}
 		key := machine + "|" + c.SessionID

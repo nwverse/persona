@@ -8,7 +8,7 @@ package reworkescalation
 type input struct {
 	// Tier is the canonical collaboration role handle the task dispatched on (alias resolved).
 	Tier string
-	// Kind is this round's rework_kind ("" for legacy/auto review).
+	// Kind is this round's ladder classification ("" for legacy/auto review).
 	Kind string
 	// IdleFailure is true when this round is an idle/no-progress stall and the config counts it.
 	IdleFailure bool
@@ -50,14 +50,19 @@ func PlanForRound(cfg Config, in input) plan {
 		return plan{Action: ActionStay}
 	}
 	excluded := cfg.ExcludedKinds()
-	counts := CountsTowardLadder(in.Kind, excluded)
-	if in.IdleFailure && cfg.IdleFailure() {
-		counts = true
-	}
-	// Count the whole window (including this round's verdict when it is already appended).
-	count := CountFailures(in.Verdicts, in.Kinds, excluded)
-	if in.IdleFailure && cfg.IdleFailure() && !counts {
-		count++ // the synthetic idle round has no ledger row
+	var count int
+	if in.IdleFailure {
+		if !cfg.IdleFailure() {
+			return plan{Action: ActionRetry}
+		}
+		// The synthetic idle round has no ledger row, so add one failure on top of the ledger window.
+		count = CountFailures(in.Verdicts, in.Kinds, excluded) + 1
+	} else {
+		if !CountsTowardLadder(in.Kind, excluded) {
+			return plan{Action: ActionRetry}
+		}
+		// Count the whole window (including this round's verdict when it is already appended).
+		count = CountFailures(in.Verdicts, in.Kinds, excluded)
 	}
 	if count < 1 {
 		// An excluded/non-fault round: keep the current rework behaviour (same candidate, feedback).
@@ -65,7 +70,11 @@ func PlanForRound(cfg Config, in input) plan {
 	}
 	ladder := cfg.Ladder(in.Tier)
 	action, effort, skipped := Decide(count, ladder, in.SupportedEfforts, in.CurrentEffort)
-	atTop := in.Of <= 1 || in.CandidateIndex >= in.Of-1
+	// A negative position marks an explicit override (model_routing candidate=-1): the override may name a model
+	// outside the tier's ordered candidates, so it is not a ladder cell and must never advance to "next" (which would
+	// resolve -1+1 to candidate 0, downgrading the stronger explicit model to the weakest candidate). Treat it as the
+	// top of the ladder: next maps to retry-top/owner instead.
+	atTop := in.Of <= 1 || in.CandidateIndex < 0 || in.CandidateIndex >= in.Of-1
 	// The ladder's terminal cell is "stay"; once the configured cells are exhausted Decide returns the final cell.
 	// The top action only changes the case where the ladder wants "next" but no next candidate exists: retry the
 	// top candidate or hand the task to the owner.

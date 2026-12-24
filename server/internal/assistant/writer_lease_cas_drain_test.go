@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/dbpools"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -469,16 +470,15 @@ func TestWriterLeaseRenewalAfterExpiry(t *testing.T) {
 					}
 				}
 				var lost atomic.Int32
-				stop := startWriterLeaseRenewal(db.Background(t.Context()), client, lease, ttl, func() { lost.Add(1) }, testLogf(t))
+				stop, _ := startWriterLeaseRenewal(db.Background(t.Context()), client, lease, ttl, func() { lost.Add(1) }, testLogf(t))
 				defer stop()
 				synctest.Wait()
 				tick := func() {
 					<-time.After(ttl / 3)
 					synctest.Wait()
-				}
-				tick()
+				} // the first round ran before startWriterLeaseRenewal returned
 				if got := attempts.Load(); got != 1 {
-					t.Fatalf("reclaim attempts = %d after first tick, want 1", got)
+					t.Fatalf("reclaim attempts = %d after the first renewal, want 1", got)
 				}
 				if tc.acquired {
 					if got := lost.Load(); got != 1 {
@@ -649,7 +649,7 @@ func TestWriterLeaseTakeoverFencesStaleManagerAndCancelsRun(t *testing.T) {
 	t.Cleanup(cancelRenew)
 	renewLostCh := make(chan struct{})
 	var renewLostOnce sync.Once
-	stopRenew := startWriterLeaseRenewal(renewCtx, c1, l1, 150*time.Millisecond, func() {
+	stopRenew, _ := startWriterLeaseRenewal(renewCtx, c1, l1, 150*time.Millisecond, func() {
 		renewLostOnce.Do(func() { close(renewLostCh) })
 	}, nil)
 	t.Cleanup(stopRenew)
@@ -713,7 +713,7 @@ func TestWriterLeaseTakeoverFencesStaleManagerAndCancelsRun(t *testing.T) {
 		}
 		acquired3 <- l
 	}()
-	releaseManagerWriterLease(c2, l2, nil)
+	dbpools.ReleaseWriterLease(c2, l2, defaultWriterLeaseReleaseTimeout, nil)
 	select {
 	case l3 := <-acquired3:
 		if l3 == nil || l3.Epoch != 3 {
@@ -848,7 +848,7 @@ func TestShutdownDrainWaitsForSuperviseParkWatchAndNotifications(t *testing.T) {
 	s.supervise.timer = time.AfterFunc(time.Hour, func() { timerFired = true })
 	s.supervise.mu.Unlock()
 	s.supervise.digestMu.Lock()
-	s.parkWatchSweep.Lock()
+	s.parkWatchSweep.Request() // held, as by a running sweep
 	s.notifs.deliveryWG.Add(1)
 
 	drained := make(chan bool, 1)
@@ -862,7 +862,7 @@ func TestShutdownDrainWaitsForSuperviseParkWatchAndNotifications(t *testing.T) {
 	s.startParkWatchSweep(t.Context(), time.Now())
 
 	s.supervise.digestMu.Unlock()
-	s.parkWatchSweep.Unlock()
+	s.parkWatchSweep.Next(func() bool { return true }) // that sweep ends; stopping, it does not go round again
 	s.notifs.deliveryWG.Done()
 	select {
 	case ok := <-drained:

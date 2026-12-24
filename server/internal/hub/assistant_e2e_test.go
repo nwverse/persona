@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -56,8 +58,7 @@ func TestAssistantOverTheBus(t *testing.T) {
 	do := func(method, path, body string) (int, string) {
 		t.Helper()
 		req, _ := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
-		req.Header.Set("Content-Type", "application/json")
+		req.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}, "Content-Type": {"application/json"}}
 		res, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -133,8 +134,16 @@ func TestAssistantOverTheBus(t *testing.T) {
 		return false
 	})
 
-	// notify_user: a push to the app (notify.request); P0 qualifies under the default decision-rights gate.
-	if r := mcp("notify_user", map[string]string{"title": "提醒", "body": "早报好了", "push_level": "P0"}); r.IsError {
+	// notify_user: a push to the app (notify.request). A P0 the model sets alone is held by the default decision-rights
+	// gate (#39151); a notice the owner asked for in their own words (owner_quote, ownerAskedNotice) rings.
+	if r := mcp("notify_user", map[string]string{"title": "Unverified P0", "body": "早报好了", "push_level": "P0"}); r.IsError ||
+		!slices.ContainsFunc([]i18n.Lang{"en", "zh-Hans", "ja"}, func(l i18n.Lang) bool { return textOf(r) == i18n.T(l, "assistant-notify.decision_gate_notice") }) {
+		t.Fatalf("notify_user with an unverified P0: %+v", r)
+	}
+	n.mu.Lock()
+	n.items = []proto.Item{{Seq: 1, Role: "user", Kind: proto.KindText, Text: ownerAskedNotice, TS: time.Now().UTC()}}
+	n.mu.Unlock()
+	if r := mcp("notify_user", map[string]string{"title": "提醒", "body": "早报好了", "owner_quote": ownerAskedNotice}); r.IsError {
 		t.Fatalf("notify_user: %+v", r)
 	}
 	app.wait(t, "the push", func(m map[string]any) bool {
@@ -325,7 +334,7 @@ func dialTestApp(t *testing.T, h *Hub, srv *httptest.Server) *testApp {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	conn, _, err := websocket.Dial(ctx, strings.Replace(srv.URL, "http", "ws", 1)+"/api/v1/ws?token="+h.cfg.Token, nil)
+	conn, _, err := websocket.Dial(ctx, strings.Replace(srv.URL, "http", "ws", 1)+"/api/v1/ws?token="+h.cfg.Token, &websocket.DialOptions{HTTPHeader: http.Header{"X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 	if err != nil {
 		t.Fatal(err)
 	}

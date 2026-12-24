@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
@@ -73,13 +74,26 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 		}{v, ok}
 		return v, ok
 	}
+	// Resolve conflicts against one snapshot per listing. Building it can read settings.
+	var assistantNames map[string]bool
+	assistantOffers := func(name string) bool {
+		if assistantNames == nil {
+			tools := h.assistantToolsNow()
+			assistantNames = make(map[string]bool, len(tools))
+			for _, tool := range tools {
+				assistantNames[tool.Name] = true
+			}
+		}
+		return assistantNames[name]
+	}
 	taken := map[string]bool{}
 	// Snapshots (not List) copies each mutable Record under the registry lock and shares the immutable effective
 	// Manifest, so a concurrent contribution switch (SetContribution writes the record and replaces Manifest under
 	// that lock) cannot race this walk's reads of p.Record/p.Manifest. The returned per-p copy is private to the
 	// walk; the manifest it points at is published immutable.
 	for _, p := range ps.reg.Snapshots() {
-		if !p.Record.Enabled || p.Problem != "" || p.Manifest == nil || extension.DeclaresMemorySources(p) {
+		if !p.Record.Enabled || p.Problem != "" || p.Manifest == nil || extension.DeclaresMemorySources(p) ||
+			!h.claimedModuleContributes(p.Record.ID) {
 			continue
 		}
 		for _, item := range p.Manifest.MCPTools() {
@@ -91,7 +105,7 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 			case h.connectors != nil && h.connectors.Offers(name):
 				ps.dataLog("mcp_tools/"+name, fmt.Sprintf("plugin %s: tool %s not offered: a connector tool with that name wins", p.Record.ID, name))
 				continue
-			case slices.ContainsFunc(h.assistantToolsNow(), func(t proto.Tool) bool { return t.Name == name }):
+			case assistantOffers(name):
 				ps.dataLog("mcp_tools/"+name, fmt.Sprintf("plugin %s: tool %s not offered: an assistant tool with that name wins", p.Record.ID, name))
 				continue
 			}
@@ -148,7 +162,7 @@ func (slot Installation) CallReadTool(ctx context.Context, machine, session, nam
 			return proto.TextResult("extension tool unavailable", true)
 		}
 		if !res.IsError {
-			observeMCPToolWrite(string(tool.item.ID), tool.item, tool.item.Access != wire.MCPToolAccessRead, args, slot.host.logf)
+			observeMCPToolWrite(string(tool.ext.Record.ID), string(tool.item.ID), tool.item, tool.item.Access != wire.MCPToolAccessRead, args, slot.host.logf)
 		}
 		return res
 	}
@@ -190,13 +204,24 @@ func (h *Manager) ExtensionAssistantTool(name string) bool {
 	return ok
 }
 
+// ExternalDataTool reports whether name is an extension tool currently offered to assistant conversations whose
+// manifest declares external_data: what it returns is third-party content, so the assistant taints the calling turn
+// once it returns (internal/assistant/exttools.TaintsTurn).
+func (h *Manager) ExternalDataTool(name string) bool {
+	t, ok := h.offered(context.Background(), name, true)
+	return ok && t.item.ExternalData
+}
+
 // callMCPTool runs one offered read tool in its extension's program through mcp_tools.call. An on_call program is
 // held and woken (Hold + Wait) before the call; the call itself is bounded by mcpToolCallTimeout. Errors are mapped
 // to model-facing text with the tool name, as connector errors are; nothing here retries.
 func (h *Manager) callMCPTool(ctx context.Context, by asker, t offeredTool, args json.RawMessage, assistant bool) proto.ToolResult {
+	if !h.moduleCallAllowed(ctx, t.ext, false) {
+		return proto.TextResult(string(t.item.ID)+": the module provider is not active for this installation", true)
+	}
 	res := h.extensions.get(t.ext.Record.ID).invokeMCPTool(ctx, by, t, args, assistant)
 	if !res.IsError {
-		observeMCPToolWrite(string(t.item.ID), t.item, t.item.Access != wire.MCPToolAccessRead, args, h.logf)
+		observeMCPToolWrite(string(t.ext.Record.ID), string(t.item.ID), t.item, t.item.Access != wire.MCPToolAccessRead, args, h.logf)
 	}
 	return res
 }
@@ -287,6 +312,54 @@ func (h *Manager) extensionCallAllowed(ctx context.Context, assistant bool) bool
 		return false // extension read tools are offered in the owner main space only
 	}
 	return true
+}
+
+// mcpCallScope is the caller-space policy captured with a tool call. Approval Apply later runs without the node's
+// caller context, so a write card retains the exact policy its call was admitted under and rechecks it before do.
+type mcpCallScope struct {
+	main    bool
+	space   string
+	known   bool
+	binding connector.SpaceBinding
+	guest   bool
+	marked  bool
+}
+
+func mcpCallScopeOf(ctx context.Context) mcpCallScope {
+	main, _, _ := connector.ToolCallScopeOf(ctx)
+	space, known, binding, guest, marked := connector.ToolCallSpaceOf(ctx)
+	return mcpCallScope{main: main, space: space, known: known, binding: binding, guest: guest, marked: marked}
+}
+
+func (scope mcpCallScope) allows(t offeredTool, assistant bool) bool {
+	if !scope.marked {
+		return true
+	}
+	if scope.guest {
+		return false
+	}
+	spaceBound := t.ext != nil && len(t.ext.Manifest.TrackKinds()) > 0
+	if !assistant {
+		return !spaceBound
+	}
+	if !scope.known {
+		return false
+	}
+	if scope.main {
+		return !spaceBound
+	}
+	if scope.binding.Space() != "" && scope.binding.Space() != scope.space {
+		return false
+	}
+	return spaceOfferAllows(t, exttools.SpaceBinding(scope.binding))
+}
+
+// mcpToolCallAllowed is the atomic dispatch-side half of exttools.SpaceCallAllowed. t is the exact offer resolved for
+// this call, so a registry/rebind race between discovery and execution cannot substitute another installation. A
+// space-kind tool is never a main or coding-Agent tool; in a non-main assistant space the pinned generation, grant,
+// kind and current offer must all match.
+func (h *Manager) mcpToolCallAllowed(ctx context.Context, assistant bool, t offeredTool) bool {
+	return mcpCallScopeOf(ctx).allows(t, assistant)
 }
 
 // assistantToolsKey is the identity of the offered set the assistant lists: each tool's extension id and version,

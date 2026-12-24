@@ -166,7 +166,7 @@ func TestScheduledTodoAdvancedWithIncompleteBaseline(t *testing.T) {
 	todo := Todo{ID: "backfill", Origin: "conv1", Supervision: &Supervision{Supervisor: "conv1"}, Agents: []TodoAgent{worker}}
 	putTodo(s, todo)
 	global, active := s.scheduledTodoSnapshot(t.Context(), todoProgressTask(todo.ID), schedule.ScheduleRun{})
-	key := evidenceHash([2]string{worker.MachineID, worker.SessionID})
+	key := schedule.EvidenceHash([2]string{worker.MachineID, worker.SessionID})
 	if !active || !global.Unknown || !global.Unreadable[key] {
 		t.Fatalf("expected an unreadable origins baseline: %+v", global)
 	}
@@ -1058,13 +1058,12 @@ func TestScheduledTodoQuietNoProgressRegression(t *testing.T) {
 			(strings.Contains(reason, "six execution slots") || !strings.Contains(reason, "没有新回复")) {
 			t.Fatalf("the no-progress reason is not the hub's evidence: %+v", p)
 		}
-		if n == 1 {
-			s.supervise.mu.Lock()
-			signals := len(s.supervise.pending)
-			s.supervise.mu.Unlock()
-			if signals == 0 {
-				t.Fatal("the first quiet no-progress run did not signal its supervisor")
-			}
+		if n == 1 { // the signal is queued after the run's progress is saved: wait for it, do not read it once
+			waitFor(t, "the first quiet no-progress run's signal to its supervisor", func() bool {
+				s.supervise.mu.Lock()
+				defer s.supervise.mu.Unlock()
+				return len(s.supervise.pending) > 0
+			})
 		}
 	}
 	waitFor(t, "an actionable owner decision", func() bool {

@@ -267,14 +267,20 @@ describe("photos sent with a message (G026)", () => {
     act(() => root.render(<UserBubble msg={{ id: "u1", text: "", images: [], contexts: [], photos: ["/tmp/persona/a.jpg"] }} mid="m" sid="s" />));
     await flush();
     const img = () => host.querySelector<HTMLImageElement>("[data-attached-photos] img");
+    const fail = async () => {
+      act(() => { img()!.dispatchEvent(new Event("error")); });
+      await flush();
+    };
     expect(img()!.getAttribute("src")).toContain("/file/thumb?");
     expect(img()!.getAttribute("src")).toContain("sig=v1.test");
-    act(() => { img()!.dispatchEvent(new Event("error")); });
-    await flush();
+    await fail(); // signed again first (#39379: a signature that ran out off screen)
+    expect(img()!.getAttribute("src")).toContain("/file/thumb?");
+    await fail();
     expect(img()!.getAttribute("src")).toContain("/file/download?");
     expect(img()!.getAttribute("src")).toContain("sig=v1.test");
-    act(() => { img()!.dispatchEvent(new Event("error")); });
-    expect(img()).toBeNull();
+    await fail();
+    await fail(); // the file is gone (the probe's 404): no more rounds
+    expect(img()?.getAttribute("src") ?? null).toBeNull();
     expect(host.querySelector("[data-attached-photos] button svg")).not.toBeNull();
   });
 });
@@ -345,7 +351,7 @@ describe("cut full_size recovery in user bubbles, thinking, notices, and copy", 
       await flush();
       expect(getContexts("m/s").at(-1)?.text).toBe("全部的输出\n第二行");
 
-      const { SelectMessageText } = await import("./ReplyBar");
+      const { SelectMessageText } = await import("../shell/chat/ReplyBar");
       await act(async () => root.render(
         <SelectMessageText open onClose={() => {}} text="前缀" load={async () => {
           const it = await (await import("../../lib/api")).fullItem("m", "s", "sel#0");

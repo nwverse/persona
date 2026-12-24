@@ -57,8 +57,8 @@ func (n *Node) firstPrompt(ctx context.Context, pane, id, prompt string, a *host
 	if err != nil {
 		return fmt.Errorf("send first message: %w", err)
 	}
-	n.typing.typed(pane, prompt)
-	unlock := n.typing.lock(id)
+	n.execution().Input().Typed(pane, prompt)
+	unlock := n.execution().Writes().Take(id)
 	parent := n.firstPromptParent
 	if parent == nil {
 		parent = context.Background()
@@ -125,7 +125,7 @@ func (n *Node) firstAfterDialog(pane, id, prompt string, since time.Time, wait, 
 		if !ready {
 			continue
 		}
-		unlock := n.typing.lock(id) // messages sent meanwhile wait, as for a first message being checked
+		unlock := n.execution().Writes().Take(id) // messages sent meanwhile wait, as for a first message being checked
 		if !ours() {
 			unlock()
 			return
@@ -189,7 +189,7 @@ func (n *Node) typeFirstAfterDialog(pane, id, prompt string) string {
 	if err != nil {
 		return fmt.Sprintf("首条消息没有送进去（%v），Agent 还没开始：在这里把任务重发一遍。", err)
 	}
-	n.typing.typed(pane, prompt)
+	n.execution().Input().Typed(pane, prompt)
 	return n.confirmFirst(ctx, pane, id, prompt, typedAt, watch, draft)
 }
 
@@ -203,7 +203,13 @@ func (n *Node) boxFreeAfterDialog(ctx context.Context, pane string) (ready, gone
 	if err != nil || a.AgentStatus == proto.StatusBlocked || a.AgentStatus == proto.StatusWorking {
 		return false, false
 	}
-	s, err := n.readPaneANSI(ctx, pane, "visible", 60)
+	// A host without colors (host.PlainScreen) refuses every colored read, which kept the message held for good after
+	// the dialog was answered. Its plain screen decides then: any text in the box but the new-session tip is a draft.
+	read := n.readPaneANSI
+	if n.plainScreen(pane) {
+		read = n.readPane
+	}
+	s, err := read(ctx, pane, "visible", 60)
 	if err != nil {
 		return false, false
 	}
@@ -258,7 +264,7 @@ func (n *Node) confirmFirst(ctx context.Context, pane, id, prompt string, since 
 		if err != nil {
 			return fmt.Sprintf("首条消息没有送进去（%v），Agent 还没开始：在这里把任务重发一遍。", err)
 		}
-		n.typing.typed(pane, prompt)
+		n.execution().Input().Typed(pane, prompt)
 	}
 }
 

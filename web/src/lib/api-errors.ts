@@ -45,6 +45,16 @@ export const MEDIA_BUDGET_CODE = "media_budget_exceeded";
 // Only the runtime knows that multiple attempts failed without a reply.
 export const CONTEXT_STALLED_CODE = "context_stalled";
 
+export const RUNTIME_STEP_DESYNC_CODE = "runtime_step_desync";
+
+const RUNTIME_STEP_DESYNC_RE =
+  /^agent executor error: expected (?:pending )?tool step at index \d+, got (?:status cortex_step_status_[a-z_]+|cortex_step_type_[a-z_]+)(?:\s+\(not run: [\w.:-]{1,80}(?:,\s*[\w.:-]{1,80}){0,7}\))?$/i;
+
+/** Whether the failed turn's text describes an agent runtime step desync (e.g. cancelled tool batch). */
+export function runtimeStepDesyncError(text?: string | null): boolean {
+  return RUNTIME_STEP_DESYNC_RE.test((text ?? "").trim());
+}
+
 const INLINE_MEDIA_BUDGET_RE =
   /mediaresolve[^.\n]{0,120}(?:inline media budget exceeded|media exceeds limit)|request inline media budget exceeded|inline media budget exceeded/i;
 
@@ -192,12 +202,24 @@ export function agyQuotaLimit(text?: string): { resetsInMs?: number } | undefine
   return { resetsInMs: ((h * 60 + min) * 60 + sec) * 1000 };
 }
 
+const REFUSAL_MARKERS = ["safeguards flagged", "[frontier_llm]", "safety classifier refused", "safety_classifier", "safety refusal", "content_filter",
+  "flagged for possible cybersecurity risk", "flagged for possible biological risk", "limited access to this content for safety reasons",
+  "safeguards sometimes flag", '"stop_reason":"refusal"', '"stop_reason": "refusal"'];
+
+/** A turn the model's safeguards declined, whichever service says so: the hub's safetyrefusal.Text, held to the same
+ *  samples (its testdata/texts.json). */
+export function safeguardsError(text?: string): boolean {
+  const s = (text ?? "").toLowerCase();
+  return REFUSAL_MARKERS.some((m) => s.includes(m)) || (s.includes("can't help with this") && s.includes("start a new session to continue"));
+}
+
 function fixCode(s: string): string | undefined {
-  if (s.includes("safeguards flagged this message") || s.includes("[frontier_llm]")) return "safeguards";
+  if (safeguardsError(s)) return "safeguards";
   if ((STATUS_400.test(s) || s.includes("not representable")) && TOOL_SEARCH.some((m) => s.includes(m))) return "tool_search_unsupported";
   if (inlineMediaBudgetError(s)) return MEDIA_BUDGET_CODE;
   if (imageLimitError(s)) return IMAGE_LIMIT_CODE;
   if (contextTooLongError(s)) return CONTEXT_TOO_LONG_CODE;
+  if (runtimeStepDesyncError(s)) return RUNTIME_STEP_DESYNC_CODE;
   if (s.trimStart().startsWith("not logged in")) return "not_logged_in";
   if (s.includes("issue with the selected model")) return "model_route";
   if (s.includes("invalid api key") || s.includes("failed to authenticate") || s.includes("oauth token has expired")) return "auth_failed";
@@ -205,7 +227,9 @@ function fixCode(s: string): string | undefined {
 }
 
 const STATUS_RE = /^\s*(\d{3})\b/;
-const REQUEST_RE = /\b(?:req(?:uest)?(?:[ _-]?id)?)[:=\s"]+([A-Za-z0-9_-]{8,})/i;
+// A bare "Request" followed by ordinary prose is not an ID label. Keep explicit labels and the
+// legacy "Req <id>" / "Request <numeric or digit-bearing id>" forms.
+const REQUEST_RE = /\b(?:req(?:[ _-]?id)?[:=\s"]+|request[ _-]?id[:=\s"]+|request["\s]*[:=][\s"]*|request\s+(?=[A-Za-z0-9_-]*\d))([A-Za-z0-9_-]{8,})/i;
 const SESSION_RE = /\bsession(?:[ _-]?id)?[:=\s"]+([A-Za-z0-9_:-]{6,})/i;
 
 /** Permanent conversation failures take precedence over generic upstream statuses and retry hints. */
@@ -267,6 +291,7 @@ function explain(s: string, status?: number): [string, boolean | undefined] {
   if (inlineMediaBudgetError(s)) return [t("lib-api-errors.media_budget_exceeded"), false];
   if (imageLimitError(s)) return [t("lib-api-errors.images_too_large"), false];
   if (contextTooLongError(s)) return [t("lib-api-errors.context_too_long"), false];
+  if (runtimeStepDesyncError(s)) return [t("lib-api-errors.runtime_step_desync"), true];
   if (s.trimStart().startsWith("not logged in")) return [t("lib-api-errors.not_logged_in"), false];
   if (s.includes("invalid api key")) return [t("lib-api-errors.bad_key"), false];
   if (s.includes("issue with the selected model")) return [t("lib-api-errors.bad_model"), false];

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { createAgyRuntime } from '../lib/runtime.js'
-import { mapModels } from '../lib/models.js'
+import { findConfiguredModel, mapModels } from '../lib/models.js'
 import { toAgyId } from '../lib/map.js'
 
 const entries = ['medium', 'high', 'low', 'xhigh', 'max'].map((level) => ({ modelId: `gemini-future-${level}`, name: `Gemini Future (${level})` }))
@@ -26,6 +26,34 @@ test('native catalog preserves new IDs, defaults and only advertised thinking va
   assert.equal(models.at(-1).default_effort, undefined)
 })
 
+test('a settings.json label maps to the catalog ID its words spell, never to a guess (#35881)', () => {
+  const catalog = mapModels([
+    { modelId: 'gemini-4-neon-high', name: 'Gemini Neon (High)' },
+    { modelId: 'gemini-4-neon-xhigh', name: 'Gemini Neon (XHigh)' },
+    { modelId: 'claude-opus-5-5-low', name: 'Claude Opus 5.5 (Low)' },
+    { modelId: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+  ])
+  const id = (value, entries = catalog) => findConfiguredModel(entries, value)?.id
+  // agy still resolves the label it saved before its catalog renamed the model.
+  assert.equal(id('Gemini 4 Neon (XHigh)'), 'gemini-4-neon-xhigh')
+  assert.equal(id('  Claude Opus 5.5 (Low) '), 'claude-opus-5-5-low')
+  // An ID or the current display name maps as before, whatever another entry spells.
+  assert.equal(id('gemini-4-neon-high'), 'gemini-4-neon-high')
+  assert.equal(id('Gemini Neon (XHigh)'), 'gemini-4-neon-xhigh')
+  assert.equal(id('Orchestrator (Neon)'), 'gemini-pro-orchestrator-neon')
+  // Nothing close enough: a family, a retired label, an empty or non-string value, or a spelling two IDs share.
+  for (const value of ['Gemini Neon', 'Gemini 9 Neon (XHigh)', 'gemini', '', '   ', '()', undefined, 42]) {
+    assert.equal(id(value), undefined, `${JSON.stringify(value)} must not map`)
+  }
+  assert.equal(id('Gemini X', [{ id: 'gemini-x' }, { id: 'Gemini-X' }]), undefined)
+  assert.equal(id('Gemini Neon', [{ id: 'gemini-4-neon-high', name: 'Gemini Neon' }, { id: 'gemini-4-neon-xhigh', name: 'Gemini Neon' }]), undefined)
+
+  const marked = (configured) => mapModels(catalog, configured).filter((entry) => entry.default).map((entry) => entry.id)
+  assert.deepEqual(marked('Gemini 4 Neon (XHigh)'), ['gemini-4-neon-xhigh'])
+  assert.deepEqual(marked('Gemini 9 Neon (XHigh)'), [])
+  assert.deepEqual(marked(''), [])
+})
+
 async function fixture(t, options = {}) {
   const home = mkdtempSync(join(tmpdir(), 'agy-models-'))
   const catalog = (value) => {
@@ -34,7 +62,7 @@ async function fixture(t, options = {}) {
     writeFileSync(`${file}.next`, JSON.stringify(value))
     renameSync(`${file}.next`, file)
   }
-  catalog({ models: entries })
+  catalog(options.initialCatalog ?? { models: entries })
   const agyDir = join(home, 'settings')
   mkdirSync(agyDir)
   const settings = (value) => writeFileSync(join(agyDir, 'settings.json'), JSON.stringify(value))
@@ -45,7 +73,7 @@ async function fixture(t, options = {}) {
   chmodSync(bin, 0o755)
   if (options.modelsTimeoutMs) execFileSync(bin, ['--warm'])
   const n = await startFakeNode(t)
-  const runtime = createAgyRuntime({ home, agyDir, agyBin: bin, checkTimeoutMs: options.checkTimeoutMs, personadBin: '/missing', socketPath: n.path, log: () => {},
+  const runtime = createAgyRuntime({ home, agyDir, agyBin: bin, checkTimeoutMs: options.checkTimeoutMs, personadBin: '/missing', socketPath: n.path, log: options.log ?? (() => {}),
     modelsTimeoutMs: options.modelsTimeoutMs, catalogEveryMs: options.catalogEveryMs, catalogTtlMs: options.catalogTtlMs, catalogMaxMs: options.catalogMaxMs,
     catalogIdleMs: options.catalogIdleMs })
   t.after(async () => { await runtime.stop(); rmSync(home, { recursive: true, force: true }) })
@@ -66,6 +94,28 @@ async function fixture(t, options = {}) {
   const sessionId = session.session_id
   const row = () => n.last('runtime.sessions')?.sessions.find((entry) => entry.session_id === sessionId)
   return { n, home, catalog, settings, sessionId, row, session, calls }
+}
+
+function customizeFakeAcp(home, replacements) {
+  const original = fileURLToPath(new URL('./fake-acp-models.mjs', import.meta.url))
+  let source = readFileSync(original, 'utf8')
+  for (const [from, to] of replacements) {
+    assert.ok(source.includes(from), `fake ACP source must contain ${JSON.stringify(from)}`)
+    source = source.replace(from, to)
+  }
+  const fake = join(home, 'fake-acp-custom.mjs')
+  writeFileSync(fake, source)
+  const bin = join(home, 'agy')
+  writeFileSync(bin, `#!/bin/sh\nexec '${process.execPath}' '${fake}' '${home}' "$@"\n`)
+  chmodSync(bin, 0o755)
+}
+
+function assertFallbackAttribution(logs, expected, refreshed = false) {
+  const matches = logs.filter((line) => line.includes('falling back to the ACP default model'))
+  assert.equal(matches.length, 1)
+  const prefix = `agy: unknown settings.json model "${expected.requested_model}"${refreshed ? ' after catalog refresh' : ''}; falling back to the ACP default model`
+  assert.ok(matches[0].startsWith(`${prefix}; {`))
+  assert.deepEqual(JSON.parse(matches[0].slice(prefix.length + 2)), expected)
 }
 
 async function modePermissionFixture(t, controls = {}, startParams = {}) {
@@ -292,6 +342,90 @@ test('an explicit caller model overrides the configured default', async (t) => {
   const result = await n.peer.call('session.start', { cwd: home, model: entries[2].modelId })
   assert.equal(result.session.model, entries[2].modelId)
   assert.equal(result.session.effort, 'low')
+})
+
+test('an unknown initial settings model logs ACP default fallback attribution', async (t) => {
+  const logs = []
+  const requested = 'missing-settings-model'
+  const { n, home, settings } = await fixture(t, { noStart: true, log: (line) => logs.push(line) })
+  settings({ model: requested, agentMode: 'default' })
+  const { session } = await n.peer.call('session.start', { cwd: home })
+  assertFallbackAttribution(logs, {
+    conversation_id: session.session_id,
+    channel_id: 'native',
+    requested_model: requested,
+    actual_model: 'gemini-future',
+    reason: 'not_in_catalog',
+  })
+})
+
+test('an unresolved settings model after refresh logs ACP default fallback attribution', async (t) => {
+  const logs = []
+  const requested = 'missing-after-refresh'
+  const sessionId = 'agy-11111111-2222-3333-4444-555555555555'
+  const { n, home, catalog, settings, modelsCalls } = await fixture(t, { noStart: true, log: (line) => logs.push(line) })
+  await until('startup catalog is ready', () => modelsCalls().length === 1 && n.last('runtime.launchers')?.launchers[0].models.length === entries.length)
+  // Older ACP can omit both the current model and configuration on resume.
+  customizeFakeAcp(home, [
+    ['availableModels: settings().models', 'availableModels: []'],
+    ['currentModelId: model', 'currentModelId: undefined'],
+  ])
+  settings({ model: requested, agentMode: 'default' })
+  catalog({ models: entries, omitResumeConfig: true })
+  await n.peer.call('session.modes', { session_id: sessionId, effort: 'low' })
+  assertFallbackAttribution(logs, {
+    conversation_id: sessionId,
+    channel_id: 'native',
+    requested_model: requested,
+    actual_model: 'unknown',
+    reason: 'unresolved_after_refresh',
+  }, true)
+})
+
+test('an empty model catalog at start is unresolved when no model selection was attempted', async (t) => {
+  const logs = []
+  const { n, home, settings, calls } = await fixture(t, {
+    noStart: true, initialCatalog: { models: [] }, log: (line) => logs.push(line),
+  })
+  const requested = 'missing-at-start'
+  settings({ model: requested, agentMode: 'default' })
+  const { session } = await n.peer.call('session.start', { cwd: home })
+  assert.equal(calls().some(c => c.method === 'session/set_model'), false)
+  assertFallbackAttribution(logs, {
+    conversation_id: session.session_id,
+    channel_id: 'native',
+    requested_model: requested,
+    actual_model: 'gemini-future',
+    reason: 'unresolved_after_refresh',
+  }, true)
+})
+
+test('a settings model rejected after refresh logs ACP default fallback attribution', async (t) => {
+  const logs = []
+  const { n, home, catalog, settings, calls, modelsCalls } = await fixture(t, { noStart: true, log: (line) => logs.push(line) })
+  await until('startup catalog is ready', () => modelsCalls().length === 1 && n.last('runtime.launchers')?.launchers[0].models.length === entries.length)
+  customizeFakeAcp(home, [
+    ['availableModels: settings().models', 'availableModels: []'],
+    [
+      'if (!settings().models.some((entry) => entry.modelId === params.modelId))',
+      'if (params.modelId === settings().rejectSetModel || !settings().models.some((entry) => entry.modelId === params.modelId))',
+    ],
+    [
+      "error = { code: -32602, message: 'Model unavailable' }",
+      "error = { code: -32602, message: params.modelId === settings().rejectSetModel ? 'Unknown model' : 'Model unavailable' }",
+    ],
+  ])
+  settings({ model: entries[1].name, agentMode: 'default' })
+  catalog({ models: entries, rejectSetModel: entries[1].modelId })
+  const { session } = await n.peer.call('session.start', { cwd: home })
+  assert.deepEqual(calls().filter((call) => call.method === 'session/set_model').map((call) => call.params.modelId), [entries[1].modelId])
+  assertFallbackAttribution(logs, {
+    conversation_id: session.session_id,
+    channel_id: 'native',
+    requested_model: entries[1].name,
+    actual_model: 'gemini-future',
+    reason: 'rejected_after_refresh',
+  }, true)
 })
 
 test('changing permissions alone does not apply the configured model', async (t) => {
@@ -571,8 +705,8 @@ test('auto-mode refusal notice shifts projected seq without misaligning item usa
 
 // #11106: an expired sign-in makes agy models hang rather than fail. The timeout says what to do about it.
 test('a discovery that times out reports an expired sign-in', async (t) => {
-  const { n, catalog } = await fixture(t, { noStart: true, modelsTimeoutMs: 300 })
-  catalog({ hang: true })
+  // Startup and the explicit lookup may share a flight. Both need the stalled catalog.
+  const { n, catalog } = await fixture(t, { noStart: true, modelsTimeoutMs: 300, initialCatalog: { hang: true } })
   await assert.rejects(n.peer.call('launchers.models', { refresh: true }), /sign-in may have expired\. Run agy once/)
   catalog({ models: entries })
   const result = await n.peer.call('launchers.models', { refresh: true })
@@ -605,7 +739,7 @@ test('default runtime discovers models once at startup and refreshes on demand w
   await new Promise((resolve) => setTimeout(resolve, 320))
   assert.equal(modelsCalls().length, 1, 'no periodic background polling runs while idle')
   await n.peer.call('launchers.models', {})
-  assert.equal(modelsCalls().length, 2, 'expired TTL refreshes on demand')
+  await until('expired TTL refreshes on demand, in the background', () => modelsCalls().length === 2)
 })
 
 test('the companion entry leaves catalog discovery on demand (#18722)', () => {
@@ -668,12 +802,14 @@ test('periodic discovery publishes a changed catalog while idle, before the cach
 })
 
 test('on-demand discovery serves cached models after a sign-in timeout while explicit refresh retries immediately', async (t) => {
-  const { n, catalog, modelsCalls } = await fixture(t, { noStart: true, modelsTimeoutMs: 250, catalogTtlMs: 500, catalogMaxMs: 10_000 })
+  const logs = []
+  const { n, catalog, modelsCalls } = await fixture(t, { noStart: true, modelsTimeoutMs: 250, catalogTtlMs: 500, catalogMaxMs: 10_000, log: (line) => logs.push(line) })
   await until('startup discovery finishes', () => modelsCalls().length === 1 && n.last('runtime.launchers')?.launchers[0].models.length === entries.length)
   const saved = await n.peer.call('launchers.models', {})
   catalog({ hang: true })
   await new Promise((resolve) => setTimeout(resolve, 550))
   assert.deepEqual(await n.peer.call('launchers.models', {}), saved)
+  await until('the background discovery times out', () => logs.some((line) => line.startsWith('agy model discovery error:')))
   assert.equal(modelsCalls().length, 2)
 
   catalog({ models: entries })
@@ -1097,6 +1233,21 @@ test('session.start fails closed on mismatched ACP orchestrator override and clo
   assert.equal(f.n.last('runtime.sessions')?.sessions?.length ?? 0, 0)
 })
 
+test('a resumed send reports an unsupported Orchestrator override before sending the prompt', async (t) => {
+  const f = await fixture(t, { noStart: true, initialCatalog: { models: orchEntries } })
+  f.settings({ model: 'Orchestrator (Neon)', orchestrator: { planner: 'Gemini 4 Neon (High)' } })
+  const turn = { session_id: resumedSession, client_msg_id: 'follow-up', text: 'Continue', model: 'gemini-pro-orchestrator-neon' }
+  await assert.rejects(
+    f.n.peer.call('session.send', { ...turn, orchestrator: { planner: 'gemini-4-neon-xhigh' } }),
+    (err) => err.code === 'orchestrator_override_unsupported' &&
+      err.data?.delivered === 'none' && err.data.retryable === false,
+  )
+  const prompts = () => f.calls().filter((call) => call.method === 'session/prompt')
+  assert.equal(prompts().length, 0)
+  await f.n.peer.call('session.send', { ...turn, orchestrator: { planner: 'gemini-4-neon-high' } })
+  await until('one corrected prompt sent', () => prompts().length === 1)
+})
+
 test('session.modes rolls back model and persisted .persona-model when ACP orchestrator override is unsupported (#18756)', async (t) => {
   const f = await fixture(t, { noStart: true })
   f.catalog({ models: orchEntries })
@@ -1395,6 +1546,24 @@ test('session.modes clears stale effort on orchestrator rollback when prior mode
     },
   )
 })
+
+for (const [source, reply] of [
+  ['currentModeId', { modeResult: { currentModeId: 'default' } }],
+  ['modes', { modeResult: { modes: { currentModeId: 'accept-edits' } } }],
+  ['config option', { modeResult: { currentModeId: 'plan', configOptions: [{ id: 'mode', currentValue: 'default' }] } }],
+  ['mode category', { modeResult: { configOptions: [{ id: 'agent_mode', category: 'mode', currentValue: 'auto' }] } }],
+  ['mode notification', { modeUpdateBeforeResponse: { mode: 'default' } }],
+]) {
+  test(`readonly plan rejects a conflicting ${source} before the first prompt`, async t => {
+    const { n, home, calls } = await fixture(t, { noStart: true, initialCatalog: { models: entries, ...reply } })
+    await assert.rejects(n.peer.call('session.start', {
+      cwd: home, permission_mode: 'plan', readonly: true, prompt: 'Review this change',
+    }), { code: 'readonly_unsupported' })
+    assert.ok(calls().some(call => call.method === 'session/set_mode' && call.params.modeId === 'plan'))
+    assert.ok(calls().some(call => call.method === 'session/close'))
+    assert.ok(!calls().some(call => call.method === 'session/prompt'))
+  })
+}
 
 test('same-value current_mode_update during set_mode confirms the request instead of downgrading bypassPermissions', async (t) => {
   const f = await modePermissionFixture(t, {}, { permission_mode: 'acceptEdits' })

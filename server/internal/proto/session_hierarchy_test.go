@@ -3,6 +3,7 @@ package proto
 import (
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -468,6 +469,57 @@ func TestSessionExecutionMachineIDWire(t *testing.T) {
 	}
 }
 
+func TestSessionWithdrawnQueuedIDsWire(t *testing.T) {
+	var row Session
+	row.MachineID = "box"
+	row.SessionID = "codex-1"
+	ids := []wireids.ClientMsgID{"msg-1", "msg-2"}
+	row.SetWithdrawnQueuedIDs(ids)
+	ids[0] = "mutated" // caller mutation must not affect the stored slice
+
+	b, err := json.Marshal(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"withdrawn_queued_ids":["msg-1","msg-2"]`) {
+		t.Fatalf("session wire missing withdrawn_queued_ids: %s", b)
+	}
+	ref, err := json.Marshal(wireOf((*sessionJSON)(&row)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(ref) != string(b) {
+		t.Fatalf("hand-written wire differs from reflect:\n got %s\nwant %s", b, ref)
+	}
+	var back Session
+	if err := json.Unmarshal(b, &back); err != nil || !reflect.DeepEqual(back, row) {
+		t.Fatalf("round trip: got=%+v want=%+v (err=%v)", back.Hierarchy, row.Hierarchy, err)
+	}
+
+	clone := row
+	kept := row.Hierarchy
+	want := []wireids.ClientMsgID{"msg-1", "msg-2"}
+	if n := testing.AllocsPerRun(100, func() {
+		row.SetWithdrawnQueuedIDs(want)
+	}); n != 0 || row.Hierarchy != kept {
+		t.Fatalf("unchanged SetWithdrawnQueuedIDs allocated %v times", n)
+	}
+	clone.SetWithdrawnQueuedIDs(nil)
+	if len(clone.WithdrawnQueuedIDs()) != 0 || clone.Hierarchy != nil || !slices.Equal(row.WithdrawnQueuedIDs(), want) {
+		t.Fatalf("clearing clone mutated original or left dangling hierarchy: clone=%+v orig=%+v", clone.Hierarchy, row.Hierarchy)
+	}
+	plainBytes, err := json.Marshal(clone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(plainBytes), "withdrawn_queued_ids") {
+		t.Fatalf("cleared session must omit withdrawn_queued_ids: %s", plainBytes)
+	}
+	if unsafe.Sizeof(uintptr(0)) == 8 && unsafe.Sizeof(Session{}) > sessionSizeClass-mallocHeader {
+		t.Fatalf("Session exceeded size class: %d > %d", unsafe.Sizeof(Session{}), sessionSizeClass-mallocHeader)
+	}
+}
+
 func TestSessionBotmuxExternalTriggerWire(t *testing.T) {
 	var s Session
 	s.SessionID = "botmux-1"
@@ -604,5 +656,35 @@ func TestSessionIsAssistantSubagent(t *testing.T) {
 		if !tc.s.IsAssistantSubagent() {
 			t.Errorf("%s: IsAssistantSubagent() = false, want true", tc.name)
 		}
+	}
+}
+
+func TestTodoIDsAreEveryTodoARowNames(t *testing.T) {
+	var s Session
+	if ids := s.TodoIDs(); len(ids) != 0 {
+		t.Fatalf("a row on none names %v", ids)
+	}
+	s.Todo = &TodoRef{ID: "open"}
+	s.SetCompletedTodo(&TodoRef{ID: "done"})
+	s.SetCreationID("started")
+	s.SetArchiveSource(&ArchiveSource{Kind: ArchiveSourceAssistant, TodoID: "retired"})
+	if ids := s.TodoIDs(); !slices.Equal(ids, []string{"open", "done", "started", "retired"}) {
+		t.Fatalf("it names %v", ids)
+	}
+	s.SetCreationID("open")
+	s.SetArchiveSource(&ArchiveSource{Kind: ArchiveSourceAssistant, TodoID: "done"})
+	if ids := s.TodoIDs(); !slices.Equal(ids, []string{"open", "done"}) {
+		t.Fatalf("each once: %v", ids)
+	}
+}
+
+// A card is kept to be asked again without a title it was lent, which would pass for its session's own when it is read back.
+func TestAStoredCardHasNoTitleItWasLent(t *testing.T) {
+	ix := Interaction{ID: "ix", TaskTitle: "T"}
+	if kept := ix.WithTodoTitle("Lent", "").Stored(); kept.SessionTitle != "" || kept.ID != "ix" {
+		t.Errorf("kept with %q", kept.SessionTitle)
+	}
+	if kept := ix.WithOwnTitle("Own").Stored(); kept.SessionTitle != "Own" {
+		t.Errorf("its own title is kept as %q", kept.SessionTitle)
 	}
 }

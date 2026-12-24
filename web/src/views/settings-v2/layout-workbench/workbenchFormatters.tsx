@@ -1,6 +1,7 @@
 // Pure display formatters and thumbnail micro-component for the Interface Layout workbench (#28869 Phase 10-5).
 import { formatLocale, t } from "../../../i18n";
 import type { UIPlacementVisibility } from "../../../lib/ui-placements-wire";
+import { MESSAGE_BACKGROUND_ACTIVITY } from "../../chat/message-process-blocks-placements";
 import type {
   WorkbenchItemDef,
   WorkbenchManagementLink,
@@ -16,6 +17,31 @@ export const SAVED_PROMPTS_MANAGEMENT_LINK: WorkbenchManagementLink = {
   route: { category: "skills", anchor: "saved-prompts" },
   assistantScoped: true,
 };
+
+const NAV_PAGE_DESC_KEYS: Readonly<Record<string, string>> = {
+  home: "settings-ui-layout.nav_page_desc_home",
+  inbox: "settings-ui-layout.nav_page_desc_inbox",
+  messages: "settings-ui-layout.nav_page_desc_messages",
+  starred: "settings-ui-layout.nav_page_desc_starred",
+  "workspace-board": "settings-ui-layout.nav_page_desc_workspace_board",
+  todos: "settings-ui-layout.nav_page_desc_todos",
+  tasks: "settings-ui-layout.nav_page_desc_tasks",
+  "personal-todos": "settings-ui-layout.nav_page_desc_personal_todos",
+  routines: "settings-ui-layout.nav_page_desc_routines",
+  kb: "settings-ui-layout.nav_page_desc_kb",
+  machines: "settings-ui-layout.nav_page_desc_machines",
+  "review-center": "settings-ui-layout.nav_page_desc_review_center",
+  published: "settings-ui-layout.nav_page_desc_published",
+  settings: "settings-ui-layout.nav_page_desc_settings",
+  health: "settings-ui-layout.nav_page_desc_health",
+  meetings: "settings-ui-layout.nav_page_desc_meetings",
+  mail: "settings-ui-layout.nav_page_desc_mail",
+  "weekly-review": "settings-ui-layout.nav_page_desc_weekly_review",
+};
+
+export function navPageDescriptionFor(pageKey: string): string {
+  return t(NAV_PAGE_DESC_KEYS[pageKey] ?? "settings-ui-layout.nav_page_desc_extension");
+}
 
 export function historyReasonLabel(reason: LayoutSnapshotReason): string {
   switch (reason) {
@@ -75,10 +101,11 @@ export function formatHistoryExactTime(createdAt: number, nowMs: number): { shor
 export function formatHistorySummary(entry: LayoutHistoryEntry): string {
   const parts: string[] = [];
   if (entry.summary.publicRegions > 0) {
-    parts.push(
-      t("settings-ui-layout.history_summary_regions", { count: entry.summary.publicRegions }),
-      t("settings-ui-layout.history_summary_overrides", { count: entry.summary.publicOverrides }),
-    );
+    parts.push(t("settings-ui-layout.history_summary_regions", { count: entry.summary.publicRegions }));
+  }
+  const overrideCount = entry.summary.publicOverrides + (entry.summary.timelineOverrides ?? 0);
+  if (overrideCount > 0) {
+    parts.push(t("settings-ui-layout.history_summary_overrides", { count: overrideCount }));
   }
   if (entry.summary.hasPrivateOverrides) {
     parts.push(t("settings-ui-layout.history_summary_private"));
@@ -93,12 +120,20 @@ export function formatHistorySummary(entry: LayoutHistoryEntry): string {
 }
 
 export function visibilityModesFor(region: WorkbenchRegionDef, item?: WorkbenchItemDef): readonly UIPlacementVisibility[] {
+  if (item?.id === MESSAGE_BACKGROUND_ACTIVITY) return ["hidden", "pinned"];
   if (item?.menuOnly) return ["more", "hidden"];
   if (region.containerKind === "ordered_with_more") return ["pinned", "more", "hidden"];
   return ["pinned", "hidden"];
 }
 
-export function visibilityLabelFor(region: WorkbenchRegionDef, mode: UIPlacementVisibility): string {
+export function visibilityLabelFor(region: WorkbenchRegionDef, mode: UIPlacementVisibility, itemId?: string): string {
+  if (itemId === MESSAGE_BACKGROUND_ACTIVITY) {
+    return t(
+      mode === "pinned"
+        ? "settings-ui-layout.vis_background_pinned"
+        : "settings-ui-layout.vis_background_hidden",
+    );
+  }
   if (region.id === "core/navigation.mobile-tab-bar") {
     return t(mode === "pinned" ? "settings-ui-layout.vis_tab_pinned" : "settings-ui-layout.vis_tab_hidden");
   }
@@ -109,14 +144,22 @@ export function formatClients(clients: readonly WorkbenchPlatform[]): string {
   return clients.map((c) => t(`settings-ui-layout.platform_${c}`)).join(" · ");
 }
 
-export function formatLimitTextFor(region: WorkbenchRegionDef, opt: number): string {
-  return opt === 0
-    ? t(
-        region.id === "core/navigation.sidebar-conversations"
-          ? "settings-ui-layout.limit_all_items"
-          : "settings-ui-layout.limit_unlimited",
-      )
-    : t("settings-ui-layout.limit_unit", { count: opt });
+export function formatLimitTextFor(region: WorkbenchRegionDef, opt: number | undefined): string {
+  if (opt === undefined) return t("settings-ui-layout.limit_unlimited");
+  if (opt === 0) {
+    if (region.containerKind === "ordered_with_more") {
+      return `${t("settings-ui-layout.limit_all_items")} → ${t("settings-ui-layout.nav_group_more")} (0)`;
+    }
+    return t(
+      region.id === "core/navigation.sidebar-conversations"
+        ? "settings-ui-layout.limit_all_items"
+        : region.id === "core/navigation.mobile-tab-bar" || region.containerKind !== "ordered_pinned"
+          ? "settings-ui-layout.limit_unlimited"
+          : "settings-ui-layout.limit_unit",
+      { count: opt },
+    );
+  }
+  return t("settings-ui-layout.limit_unit", { count: opt });
 }
 
 export function formatManagementLinkTitle(link: WorkbenchManagementLink, assistantName: string): string {

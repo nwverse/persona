@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historywire"
@@ -34,7 +35,7 @@ const cursorTurnEnded = `{"type":"turn_ended","status":"success"}`
 // projects/<slug>/agent-transcripts/<uuid>/<uuid>.jsonl. It returns the transcript.
 func writeCursorPaneChat(t *testing.T, root, cwd, native, title string, created time.Time, lines ...string) string {
 	t.Helper()
-	chat := filepath.Join(cursorWorkspaceDir(root, cwd), native)
+	chat := filepath.Join(cursor.ECursorWorkspaceDir(root, cwd), native)
 	if err := os.MkdirAll(chat, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -57,12 +58,20 @@ func writeCursorPaneChat(t *testing.T, root, cwd, native, title string, created 
 	return path
 }
 
-func cursorHook(t *testing.T, n *Node, pane, event, conv string, extra map[string]any) {
+type cursorHookExtra struct {
+	TranscriptPath *string `json:"transcript_path"`
+	Command        string  `json:"command,omitempty"`
+	Status         string  `json:"status,omitempty"`
+}
+
+func cursorHook(t *testing.T, n *Node, pane, event, conv string, extra *cursorHookExtra) {
 	t.Helper()
-	in := map[string]any{"conversation_id": conv, "session_id": conv, "hook_event_name": event}
-	for k, v := range extra {
-		in[k] = v
-	}
+	in := struct {
+		Conversation string `json:"conversation_id"`
+		Session      string `json:"session_id"`
+		Event        string `json:"hook_event_name"`
+		*cursorHookExtra
+	}{conv, conv, event, extra}
 	b, _ := json.Marshal(in)
 	body, ok := nodeclient.CursorReportJSON(event, b)
 	if !ok {
@@ -104,7 +113,7 @@ func TestCursorPaneReadsTheHookedConversation(t *testing.T) {
 		t.Fatalf("an unlinked pane (started by the person, no hooks) reads as a notice: %+v", page)
 	}
 
-	cursorHook(t, n, cursorPane, "sessionStart", cursorPaneConv, map[string]any{"transcript_path": nil})
+	cursorHook(t, n, cursorPane, "sessionStart", cursorPaneConv, &cursorHookExtra{})
 	native, got, ok := n.cursorPaneLink(id, a)
 	if !ok || native != cursorPaneConv || got != path {
 		t.Fatalf("link = %q %q %v, want the transcript found by its id", native, got, ok)
@@ -120,18 +129,18 @@ func TestCursorPaneReadsTheHookedConversation(t *testing.T) {
 	s := proto.Session{SessionID: id}
 	seen, linked := map[string]bool{}, map[string]string{}
 	n.decorateCursorPane(&s, id, a, seen, linked)
-	n.cursorPanes.setLinked(linked)
-	if !seen[cursorIDPrefix+cursorPaneConv] || s.Rev == 0 || s.LastText != "clean tree" || s.UpdatedAt.IsZero() {
+	n.cursorPanes.SetLinked(linked)
+	if !seen[cursor.ECursorIDPrefix+cursorPaneConv] || s.Rev == 0 || s.LastText != "clean tree" || s.UpdatedAt.IsZero() {
 		t.Fatalf("row %+v seen %v", s, seen)
 	}
 	for _, r := range n.cursorOfflineRows(seen) {
-		if r.SessionID == cursorIDPrefix+cursorPaneConv {
+		if r.SessionID == cursor.ECursorIDPrefix+cursorPaneConv {
 			t.Fatal("the pane's conversation is listed twice")
 		}
 	}
 	q, _ := historywire.Parse(time.Now().Add(-24*time.Hour).Format(time.RFC3339Nano), "", "", 0, time.Now())
 	for _, it := range n.cursorHistory(q, false, nil) {
-		if it.V.Session.SessionID == cursorIDPrefix+cursorPaneConv {
+		if it.V.Session.SessionID == cursor.ECursorIDPrefix+cursorPaneConv {
 			t.Fatal("the pane's conversation is in the history twice")
 		}
 	}
@@ -149,7 +158,7 @@ func TestCursorPaneReadsTheHookedConversation(t *testing.T) {
 		t.Fatalf("after /new: %q", native)
 	}
 	// A subagent's tool events do not move it.
-	cursorHook(t, n, cursorPane, "beforeShellExecution", cursorPaneConv, map[string]any{"command": "ls"})
+	cursorHook(t, n, cursorPane, "beforeShellExecution", cursorPaneConv, &cursorHookExtra{Command: "ls"})
 	if native, _, _ := n.cursorPaneLink(id, a); native != cursorPaneOther {
 		t.Fatalf("a tool event of another conversation moved the link: %q", native)
 	}
@@ -185,9 +194,7 @@ func TestCursorPaneGuessMustBeUnique(t *testing.T) {
 	}
 
 	// The pane's title now matches the new one: linked.
-	n.cursorPanes.mu.Lock()
-	delete(n.cursorPanes.guesses, cursorPane)
-	n.cursorPanes.mu.Unlock()
+	n.cursorPanes.ClearGuess(cursorPane)
 	_, a = cursorPaneAgent(proto.StatusIdle, "Project Review Assistant")
 	if native, got, ok := n.cursorPaneLink(id, a); !ok || native != cursorPaneConv || got != path {
 		t.Fatalf("guess = %q %q %v", native, got, ok)
@@ -196,9 +203,7 @@ func TestCursorPaneGuessMustBeUnique(t *testing.T) {
 	// A second fitting conversation makes it ambiguous: none.
 	const third = "77777777-7777-4777-8777-777777777777"
 	writeCursorPaneChat(t, root, cursorPaneCwd, third, "Project Review Assistant", launched.Add(2*time.Second), cursorLine("user", "twin"))
-	n.cursorPanes.mu.Lock()
-	delete(n.cursorPanes.guesses, cursorPane)
-	n.cursorPanes.mu.Unlock()
+	n.cursorPanes.ClearGuess(cursorPane)
 	if native, _, ok := n.cursorPaneLink(id, a); ok {
 		t.Fatalf("guessed %q among two candidates", native)
 	}
@@ -245,7 +250,7 @@ func TestCursorPaneStatusFollowsTheTurn(t *testing.T) {
 		t.Fatalf("after turn_ended: %s", got)
 	}
 	cursorHook(t, n, cursorPane, "beforeSubmitPrompt", cursorPaneConv, nil)
-	cursorHook(t, n, cursorPane, "stop", cursorPaneConv, map[string]any{"status": "completed"})
+	cursorHook(t, n, cursorPane, "stop", cursorPaneConv, &cursorHookExtra{Status: "completed"})
 	if got := n.cursorStatus(id, idle, time.Now()); got != proto.StatusIdle {
 		t.Fatalf("after stop: %s", got)
 	}
@@ -274,10 +279,9 @@ func TestCursorPaneStatusFromTheTranscriptAlone(t *testing.T) {
 func TestCursorHookKindRejectsForeignPaths(t *testing.T) {
 	n, _ := testNode(t)
 	t.Setenv("PERSONA_CURSOR_HOME", "")
-	cursorHook(t, n, cursorPane, "beforeShellExecution", cursorPaneConv, map[string]any{
-		"transcript_path": "/etc/" + cursorPaneConv + ".jsonl", "command": "git status"})
-	r, ok := n.cursorPanes.report(cursorPane)
-	if !ok || r.path != "" || r.command != "git status" {
+	cursorHook(t, n, cursorPane, "beforeShellExecution", cursorPaneConv, &cursorHookExtra{TranscriptPath: new("/etc/" + cursorPaneConv + ".jsonl"), Command: "git status"})
+	r, ok := n.cursorPanes.Report(cursorPane)
+	if !ok || r.Path() != "" || r.Command() != "git status" {
 		t.Fatalf("report = %+v", r)
 	}
 	if got := n.cursorPaneCommand(cursorPane, time.Now()); got != "git status" {
@@ -294,10 +298,10 @@ func TestCursorHookKindRejectsForeignPaths(t *testing.T) {
 // Recent stored rows read as idle, older ones offline.
 func TestCursorRowIdleWhenRecent(t *testing.T) {
 	now := time.Now()
-	if r := cursorRowAt(cursorChat{ID: cursorIDPrefix + cursorPaneConv, Modified: now.Add(-71 * time.Hour)}, now); r.Status != proto.StatusIdle {
+	if r := cursor.ECursorRowAt(cursor.ECursorChat{ID: cursor.ECursorIDPrefix + cursorPaneConv, Modified: now.Add(-71 * time.Hour)}, now); r.Status != proto.StatusIdle {
 		t.Fatalf("71 hours: %s", r.Status)
 	}
-	if r := cursorRowAt(cursorChat{ID: cursorIDPrefix + cursorPaneConv, Modified: now.Add(-73 * time.Hour)}, now); r.Status != proto.StatusOffline {
+	if r := cursor.ECursorRowAt(cursor.ECursorChat{ID: cursor.ECursorIDPrefix + cursorPaneConv, Modified: now.Add(-73 * time.Hour)}, now); r.Status != proto.StatusOffline {
 		t.Fatalf("73 hours: %s", r.Status)
 	}
 }
@@ -324,7 +328,7 @@ func TestCursorPaneSingleIDFromHookAndAlias(t *testing.T) {
 	// Hook names the conversation: the pane upgrades to cursor-cli-<uuid>, aliases cursor-w5-p1, and migrates state.
 	cursorHook(t, n, cursorPane, "sessionStart", cursorPaneConv, nil)
 	n.setAgents([]host.Agent{a})
-	want := cursorIDPrefix + cursorPaneConv
+	want := cursor.ECursorIDPrefix + cursorPaneConv
 	if _, ok := n.agent(want); !ok {
 		t.Fatalf("linked pane not listed under canonical id %q", want)
 	}
@@ -363,7 +367,7 @@ func TestCursorPaneSingleIDFromHookAndAlias(t *testing.T) {
 		cursorLine("user", "<user_query>\nnext\n</user_query>"), cursorTurnEnded)
 	cursorHook(t, n, cursorPane, "sessionStart", cursorPaneOther, nil)
 	n.setAgents([]host.Agent{a})
-	nextID := cursorIDPrefix + cursorPaneOther
+	nextID := cursor.ECursorIDPrefix + cursorPaneOther
 	if _, ok := n.agent(nextID); !ok {
 		t.Fatalf("pane did not move to %q after /new", nextID)
 	}
@@ -387,15 +391,17 @@ func TestCursorPaneSingleIDFromOpenFiles(t *testing.T) {
 	writeCursorPaneChat(t, root, cursorPaneCwd, cursorPaneConv, "Manual Chat", time.Now(),
 		cursorLine("user", "<user_query>\nhi\n</user_query>"), cursorTurnEnded)
 
-	orig := cursorOpenFiles
-	t.Cleanup(func() { cursorOpenFiles = orig })
-	storeDB := filepath.Join(cursorWorkspaceDir(root, cursorPaneCwd), cursorPaneConv, "store.db")
-	cursorOpenFiles = func(_ context.Context, pid int) ([]string, bool) {
+	storeDB := filepath.Join(cursor.ECursorWorkspaceDir(root, cursorPaneCwd), cursorPaneConv, "store.db")
+	// The open-files probe runs in the node pane wire, which reads the node
+	// cursorOpenFiles alias (a value copy), so override that node var directly.
+	origOpenFiles := cursor.ECursorOpenFiles
+	t.Cleanup(func() { cursor.ECursorOpenFiles = origOpenFiles })
+	cursor.ECursorOpenFiles = func(_ context.Context, pid int) ([]string, bool) {
 		switch pid {
 		case 4242:
 			return []string{"/dev/pts/1", storeDB + " (deleted)"}, true
 		case 4243:
-			otherDB := filepath.Join(cursorWorkspaceDir(root, cursorPaneCwd), cursorPaneOther, "store.db")
+			otherDB := filepath.Join(cursor.ECursorWorkspaceDir(root, cursorPaneCwd), cursorPaneOther, "store.db")
 			return []string{storeDB, otherDB}, true // ambiguous: two conversations
 		default:
 			return nil, false
@@ -405,7 +411,7 @@ func TestCursorPaneSingleIDFromOpenFiles(t *testing.T) {
 	_, a := cursorPaneAgent(proto.StatusIdle, "cursor-agent")
 	a.ForegroundPID = 4242
 	n.setAgents([]host.Agent{a})
-	want := cursorIDPrefix + cursorPaneConv
+	want := cursor.ECursorIDPrefix + cursorPaneConv
 	if _, ok := n.agent(want); !ok {
 		t.Fatalf("process open-file probe did not list pane as %q", want)
 	}
@@ -426,7 +432,7 @@ func TestCursorPaneSingleIDRestoresFromPersistedBinding(t *testing.T) {
 	writeCursorPaneChat(t, filepath.Join(home, ".cursor"), cursorPaneCwd, cursorPaneConv, "Restored", time.Now().Add(-time.Minute),
 		cursorLine("user", "<user_query>\nhi\n</user_query>"), cursorTurnEnded)
 
-	want := cursorIDPrefix + cursorPaneConv
+	want := cursor.ECursorIDPrefix + cursorPaneConv
 	n.bindPane(cursorPane, want)
 
 	fallback, a := cursorPaneAgent(proto.StatusIdle, "Restored")
@@ -464,7 +470,7 @@ func TestCursorPaneManualHookPersistsAcrossRestart(t *testing.T) {
 	cursorHook(t, n1, cursorPane, "sessionStart", cursorPaneConv, nil)
 	n1.setAgents([]host.Agent{a})
 
-	want := cursorIDPrefix + cursorPaneConv
+	want := cursor.ECursorIDPrefix + cursorPaneConv
 	if st, ok := saved[want]; !ok || st.Pane != cursorPane || st.Launcher != "" {
 		t.Fatalf("manual hook link did not persist pane-only state for %q: %+v %v", want, st, ok)
 	}
@@ -538,7 +544,7 @@ func TestCursorPaneFallbackAliasRoutesRPCs(t *testing.T) {
 		SessionID       string `json:"session_id"`
 		NativeSessionID string `json:"native_session_id"`
 	}
-	if err := json.Unmarshal(infoRaw, &infoRes); err != nil || infoRes.SessionID != cursorIDPrefix+cursorPaneConv || infoRes.NativeSessionID != cursorPaneConv {
+	if err := json.Unmarshal(infoRaw, &infoRes); err != nil || infoRes.SessionID != cursor.ECursorIDPrefix+cursorPaneConv || infoRes.NativeSessionID != cursorPaneConv {
 		t.Fatalf("session.info via fallback = %s (%v)", infoRaw, err)
 	}
 
@@ -582,7 +588,7 @@ func TestCursorPanePersonaStartSurvivesRestartLink(t *testing.T) {
 	cursorHook(t, n2, cursorPane, "sessionStart", cursorPaneConv, nil)
 	n2.setAgents([]host.Agent{a})
 
-	want := cursorIDPrefix + cursorPaneConv
+	want := cursor.ECursorIDPrefix + cursorPaneConv
 	if _, ok := n2.agent(want); !ok {
 		t.Fatalf("pane not listed as %q after restart", want)
 	}
@@ -610,15 +616,13 @@ func TestCursorHistoryOffKeepsLinkedPaneWatch(t *testing.T) {
 	cursorHook(t, n, cursorPane, "sessionStart", cursorPaneConv, nil)
 	n.setAgents([]host.Agent{a})
 
-	paneID := cursorIDPrefix + cursorPaneConv
-	storedID := cursorIDPrefix + cursorPaneOther
+	paneID := cursor.ECursorIDPrefix + cursorPaneConv
+	storedID := cursor.ECursorIDPrefix + cursorPaneOther
 	if _, ok := n.agent(paneID); !ok {
 		t.Fatalf("linked pane not registered under %q", paneID)
 	}
 
-	old := cursorWatchEvery
-	cursorWatchEvery = 20 * time.Millisecond
-	t.Cleanup(func() { cursorWatchEvery = old })
+	t.Cleanup(setCursorWatchEveryForTest(20 * time.Millisecond))
 
 	if err := hub.nodePeer.Call(t.Context(), "session.watch", map[string]any{"session_id": paneID}, nil); err != nil {
 		t.Fatalf("watch pane: %v", err)
@@ -692,7 +696,7 @@ func TestCursorWorkAgentResume(t *testing.T) {
 	if got := workAgentResume(cursorAgent, base, "cursor-w5-p1"); got != base {
 		t.Fatalf("placeholder id: got %q, want %q", got, base)
 	}
-	if got := workAgentResume(cursorAgent, base, cursorIDPrefix+cursorPaneConv); got != base+" --resume "+cursorPaneConv {
+	if got := workAgentResume(cursorAgent, base, cursor.ECursorIDPrefix+cursorPaneConv); got != base+" --resume "+cursorPaneConv {
 		t.Fatalf("canonical id: got %q, want %q", got, base+" --resume "+cursorPaneConv)
 	}
 	if got := workAgentResume(cursorAgent, base, strings.ToUpper(cursorPaneConv)); got != base+" --resume "+cursorPaneConv {
@@ -776,7 +780,7 @@ func TestCursorHoldResumeUpdatesOnLinkAndSwitch(t *testing.T) {
 	// Hook links the pane to cursor-cli-<cursorPaneConv>: n.launches updates and herdr gets --resume <uuid>.
 	cursorHook(t, n, pane, "sessionStart", cursorPaneConv, nil)
 	n.setAgents([]host.Agent{a})
-	linkedID := cursorIDPrefix + cursorPaneConv
+	linkedID := cursor.ECursorIDPrefix + cursorPaneConv
 	waitFor(t, "linked cursor resume report", func() bool {
 		return len(f.trace("pane.report_agent_session")) >= 2
 	})
@@ -797,7 +801,7 @@ func TestCursorHoldResumeUpdatesOnLinkAndSwitch(t *testing.T) {
 	// Switching conversation (/new) updates n.launches and reports --resume <cursorPaneOther>.
 	cursorHook(t, n, pane, "sessionStart", cursorPaneOther, nil)
 	n.setAgents([]host.Agent{a})
-	switchedID := cursorIDPrefix + cursorPaneOther
+	switchedID := cursor.ECursorIDPrefix + cursorPaneOther
 	waitFor(t, "switched cursor resume report", func() bool {
 		return len(f.trace("pane.report_agent_session")) >= 3
 	})
@@ -834,8 +838,8 @@ func TestCursorBackfillResumeAfterRestart(t *testing.T) {
 		personaPane = "w1:p21"
 		manualPane  = "w1:p22"
 	)
-	personaID := cursorIDPrefix + cursorPaneConv
-	manualID := cursorIDPrefix + cursorPaneOther
+	personaID := cursor.ECursorIDPrefix + cursorPaneConv
+	manualID := cursor.ECursorIDPrefix + cursorPaneOther
 
 	n.state.put(personaID, sessionState{
 		Pane:      personaPane,

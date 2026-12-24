@@ -2,26 +2,8 @@
 // idempotent clientId, marked read on open; re-pulled when the hub broadcasts {"type":"agents"}.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AgentAvatar, type AvatarSession } from "./AgentAvatar";
-import {
-  blockView,
-  fetchMessages,
-  personalAgentDraftKey,
-  fetchAgentOutbox,
-  arrangeSessions,
-  togglePin,
-  updateAgentPrefs,
-  useAgentPrefs,
-  markRead,
-  mergeMessages,
-  onAgentsChanged,
-  pendingOutgoing,
-  providerLabel,
-  sendMessage,
-  setLocalRead,
-  useAgentList,
-  type AgentMessage,
-  type Outgoing,
-} from "../../lib/agents";
+import { arrangeSessions, togglePin, updateAgentPrefs, useAgentPrefs, pendingOutgoing, providerLabel, useAgentList, type AgentMessage, type Outgoing } from "../../lib/agents";
+import { blockView, fetchMessages, personalAgentDraftKey, fetchAgentOutbox, markRead, mergeMessages, onAgentsChanged, sendMessage, setLocalRead } from "../../lib/agent-more";
 import {
   applyPersonalOutbox,
   discardPersonalOutgoing,
@@ -37,13 +19,16 @@ import { href, navigate, onLinkClick } from "../../lib/router";
 import { Button, Collapse, cx, EASE, IconButton, Loading, Spinner } from "../../ui/atoms";
 import { DisclosureSection } from "../../ui/DisclosureSection";
 import { Icon } from "../../ui/icons";
+import { isImagePath } from "../../lib/files";
+import { FileGlyph } from "../session/files/file-glyph";
 import { Markdown } from "../../ui/Markdown";
 import { Empty } from "../session/files/parts";
 import { SearchField } from "../../ui/SearchField";
 import { formatDate, t } from "../../i18n";
 import { composing } from "../../lib/send-history";
 import { storedPageDraft, storePageDraft } from "../../lib/drafts";
-import { fetchHiddenSessions, personalHideDeps, personalOrder, personalSessions, restoreAgentSession, type AgentSession } from "../../lib/agents";
+import { personalOrder, personalSessions, restoreAgentSession, type AgentSession } from "../../lib/agents";
+import { fetchHiddenSessions, personalHideDeps } from "../../lib/agent-more";
 import { SESSIONS_LIST_FEATURE } from "../../lib/session-list";
 import { hubHas, useStore } from "../../lib/store";
 import { remoteImageURL, REMOTE_IMAGES_FEATURE } from "../../lib/reply-images";
@@ -493,7 +478,7 @@ function AttachmentBlock({ name, image, url }: { name: string; image: boolean; u
   const chipClass = "inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-control bg-inset px-2.5 py-1 text-label text-ink-2 shadow-hairline";
   const chip = (
     <>
-      <Icon name={image ? "image" : "file"} size={12} />
+      <FileGlyph name={image && !isImagePath(name) ? "picture.png" : name} size={12} className="shrink-0" />
       <span className="min-w-0 truncate">{label}</span>
     </>
   );

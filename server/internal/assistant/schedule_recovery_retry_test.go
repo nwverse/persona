@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"runtime"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -322,8 +321,10 @@ func testScheduledProviderRecoveryRetrySurvivesRestart(t *testing.T, st Store) {
 	second.schedule().SetTurnPoll(20 * time.Millisecond)
 	go second.Run(runCtx)
 
+	var retryText string
 	select {
-	case <-sent:
+	case p := <-sent:
+		retryText, _ = p["text"].(string)
 	case <-time.After(3 * time.Second):
 		t.Fatalf("replacement manager did not dispatch the restored recovery retry; sends=%d", n.sent())
 	}
@@ -339,7 +340,8 @@ func testScheduledProviderRecoveryRetrySurvivesRestart(t *testing.T, st Store) {
 		doc, err := second.schedule().ReadDelayedWaits(context.Background())
 		return err == nil && len(doc.Waits) == 1 && doc.Waits[0].Dispatch != nil && doc.Waits[0].Dispatch.RunID != ""
 	})
-	n.setItems(proto.Item{ID: "retry-ok", Role: "assistant", Kind: proto.KindText, Text: "Recovered"})
+	n.setItems(proto.Item{ID: "retry-prompt", Role: "user", Kind: proto.KindText, Text: retryText},
+		proto.Item{ID: "retry-ok", Role: "assistant", Kind: proto.KindText, Text: "Recovered"}, turnDurationItem())
 	n.setSessions("server", proto.Session{SessionID: "s1", MachineID: "server", Status: proto.StatusDone, State: proto.StateIdle,
 		Assistant: true, Cwd: "/home/me/.persona/assistant", LastText: "Recovered", UpdatedAt: time.Now()})
 	waitFor(t, "the completed retry to leave delayed_waits", func() bool {
@@ -405,7 +407,9 @@ func TestScheduledProviderRecoveryPendingTransientWakeNeverReplays(t *testing.T)
 		}
 
 		// Once transient recovery succeeds, the original run completes cleanly with no extra scheduled prompt.
-		f.items = []proto.Item{{ID: "ok-1", Role: "assistant", Kind: proto.KindText, Text: "Recovered answer"}}
+		f.items = []proto.Item{{ID: "run-prompt", Role: "user", Kind: proto.KindText,
+			Text: schedule.TaskPrompt(task, now, now, time.UTC, false, false, true)},
+			{ID: "ok-1", Role: "assistant", Kind: proto.KindText, Text: "Recovered answer"}, turnDurationItem()}
 		f.setSessions("server", proto.Session{SessionID: "s1", MachineID: "server", Status: proto.StatusDone, State: proto.StateIdle,
 			Assistant: true, LastText: "Recovered answer", UpdatedAt: time.Now().UTC()})
 		select {
@@ -669,38 +673,4 @@ func TestScheduledProviderRecoveryRetainsTaskRevalidationOnMissingSession(t *tes
 			t.Fatalf("cancelled wait remained in store: %+v, err=%v", doc.Waits, err)
 		}
 	})
-}
-
-func TestProviderRecoveryEligibleRejectsUnrecoverableAndUserErrors(t *testing.T) {
-	now := time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)
-	future := now.Add(30 * time.Minute)
-	textWithRetryAfter := "API Error: 503 Service Unavailable (Retry-After: 1800)"
-	if got, ok := providerRecoveryAt(proto.Session{}, proto.Session{TurnError: textWithRetryAfter, TurnErrorKind: proto.TurnErrorTransient}, textWithRetryAfter, now, now); !ok || !got.Equal(future) {
-		t.Fatalf("transient 503 = (%v, %v), want (%v, true)", got, ok, future)
-	}
-	for _, tc := range []struct {
-		name string
-		sess proto.Session
-		text string
-	}{
-		{"user kind", proto.Session{TurnErrorKind: proto.TurnErrorUser}, textWithRetryAfter},
-		{"unrecoverable kind", proto.Session{TurnErrorKind: proto.TurnErrorUnrecoverable}, textWithRetryAfter},
-		{"no_output kind", proto.Session{TurnErrorKind: proto.TurnErrorNoOutput}, textWithRetryAfter},
-		{"stopped kind", proto.Session{TurnErrorKind: proto.TurnErrorStopped}, textWithRetryAfter},
-		{"400 bad request", proto.Session{}, "API Error: 400 invalid_request_error (Retry-After: 1800)"},
-		{"401 unauthorized", proto.Session{}, "API Error: 401 authentication_error (Retry-After: 1800)"},
-		{"403 forbidden", proto.Session{}, "API Error: 403 forbidden (Retry-After: 1800)"},
-		{"user aborted", proto.Session{}, "Request was aborted by user (Retry-After: 1800)"},
-		{"safety refusal", proto.Session{TurnErrorKind: proto.TurnErrorTransient}, "API Error: 500 The model's safeguards flagged this request. (Retry-After: 1800)"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			raw := tc.sess
-			raw.TurnError = tc.text
-			r := future
-			raw.TurnErrorResetsAt = &r
-			if got, ok := providerRecoveryAt(raw, raw, tc.text, now, now); ok || !strings.Contains(tc.text, "1800") {
-				t.Fatalf("%s unexpectedly returned (%v, %v)", tc.name, got, ok)
-			}
-		})
-	}
 }

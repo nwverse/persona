@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/compat"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -20,8 +19,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
+	"github.com/nwverse/persona/server/internal/hub/routeowner"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -121,7 +123,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			api.HandleFunc(pattern, h.forwardAgentAutoname)
 			continue
 		}
-		if pattern == assistantwire.RouteOutboundAdaptTone {
+		if pattern == assistantwire.RouteOutboundAdaptTone || pattern == assistantwire.RouteOutboundDocBrief {
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 				if !userDeviceWrite(principalOf(r.Context())) {
 					writeErrCode(w, http.StatusForbidden, codeMessagingWriteNeedsDevice, errMessagingWriteNeedsDevice)
@@ -139,7 +141,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { h.mergeList(w, r, key, h.forwardHTTP) })
 			continue
 		}
-		if pattern == todoPlacesRoute { // the To-dos places: every manager's, joined (todo_view.go)
+		if pattern == todoPlacesRoute || pattern == assistantwire.TaskWorkspaceWave0Places { // the To-dos places: every manager's, joined (todo_view.go); the module alias is the same read
 			api.HandleFunc(pattern, h.mergeTodoPlaces)
 			continue
 		}
@@ -147,7 +149,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			api.HandleFunc(pattern, h.startConversationOnce())
 			continue
 		}
-		if pattern == "POST /api/v1/task-plans/{id}/start" {
+		if pattern == "POST /api/v1/task-plans/{id}/start" || pattern == assistantwire.RoutePlanPermissionStart {
 			api.HandleFunc(pattern, h.startPlanRelayed())
 			continue
 		}
@@ -159,11 +161,13 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			by = h.byRequest
 		case strings.Contains(pattern, "/machines/{mid}/"):
 			by = h.byMachine
+		case routeowner.NamesExecutionMachine(pattern):
+			by = h.byExecutionMachine
 		case strings.Contains(pattern, "/sessions/{mid}/{sid}/") || strings.Contains(pattern, "/assistant/conversations/{mid}/{sid}/"):
 			by = h.bySession
 		case strings.Contains(pattern, "/assistant/conversations/{id}"):
 			by = h.byConversation
-		case strings.Contains(pattern, "/todos/{id}"):
+		case routeowner.TodoOwnerRoute(pattern):
 			by = h.byTodo
 		}
 		if kind := clientop.GroupKind(pattern); kind != "" {
@@ -175,9 +179,27 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		if todoReceipt { // relayed as a send: one cut off on the way may have been taken (todo_receipts.go)
 			relay = h.todoRelay(todoKind, by)
 		}
+		if pattern == "POST /api/v1/sessions/{mid}/{sid}/unread-promote" {
+			next := relay
+			relay = h.extensionControllable(func(w http.ResponseWriter, r *http.Request) {
+				if restrictedAgentData(r) {
+					if m := h.localMachine(r.PathValue("mid")); m != nil {
+						if s, ok := m.session(r.PathValue("sid")); !ok || s.Archived {
+							writeErr(w, http.StatusNotFound, errDeleteUnknown)
+							return
+						}
+					}
+				}
+				next(w, r)
+			})
+		}
 		if pattern == "GET /api/v1/machines/{mid}/launchers/{name}/start-options" {
 			next := relay
 			relay = h.withMachine(func(w http.ResponseWriter, r *http.Request, m *Machine) {
+				if h.isRevokedID(m.cfg.ID) {
+					writeErrCode(w, http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
+					return
+				}
 				if h.machineUntrusted(m.cfg.ID) {
 					writeErrCode(w, http.StatusConflict, "machine_pending", errors.New("Confirm this computer before starting a session."))
 					return
@@ -189,7 +211,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			relay = h.withoutTerminalControls(relay)
 		}
 		if kind, ok := meetingReceiptRoutes[pattern]; ok {
-			relay = h.withBodyIDReceipt(kind, relay) // meeting_receipts.go
+			relay = clientop.OwnedReceipt(func(w http.ResponseWriter, r *http.Request) (string, bool) { return h.owner(w, r, by) }, withManager, func(next http.HandlerFunc) http.HandlerFunc { return h.withBodyIDReceipt(kind, next) }, func(w http.ResponseWriter, r *http.Request) { h.forwardHTTP(w, r, managerOfContext(r)) })
 		}
 		if todoReceipt {
 			relay = h.withTodoReceipt(todoKind, relay) // todo_receipts.go
@@ -201,23 +223,13 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 // storedTerminalTexts are the assistant's routes that keep text it later puts in an agent's prompt (a todo, its
 // decisions, a knowledge-base entry): an extension's token may not send terminal control characters on them either.
 var storedTerminalTexts = []string{
-	"POST /api/v1/todos",
-	"PATCH /api/v1/todos/{id}",
-	"POST /api/v1/todos/{id}/decisions",
-	assistantwire.RouteTaskCreate,
-	assistantwire.RouteTaskEdit,
-	assistantwire.RouteTaskRecordDecision,
-	"PUT /api/v1/kb/{kind}/{id}",
-	"PUT /api/v1/kb/docs/{id}/content",
+	"POST /api/v1/todos", "PATCH /api/v1/todos/{id}", "POST /api/v1/todos/{id}/decisions", assistantwire.RouteTodoCancel,
+	assistantwire.RouteTaskCreate, assistantwire.RouteTaskEdit, assistantwire.RouteTaskCancel, assistantwire.RouteTaskRecordDecision,
+	"PUT /api/v1/kb/{kind}/{id}", "PUT /api/v1/kb/docs/{id}/content",
 }
 
-// startConversationOnce relays a new conversation's start (its first message) with an operation receipt (#1349): an app
-// whose answer was lost asks again with the same X-Persona-Op-Id and gets the first answer instead of a second
-// conversation. An accepted start finishes even if the caller went away. Offline nothing reached the assistant, and
-// answered that its node got nothing (node_unreachable, delivered "none") nothing started, so no receipt is kept (the
-// same op id tries again once they are back, clientOpRetry). Cut off on the way (assistant_in_doubt), a capable
-// manager deduplicates POST /api/v1/assistant/conversations by X-Persona-Op-Id (#23538), so no receipt is kept and the
-// same op id reconciles on retry; an older manager without CapabilityAssistantStartOpID keeps the receipt as unknown.
+// Bind the receipt and the relay to the same manager. A replacement connection must advertise its own
+// deduplication support before it can reconcile a lost reply with the original operation ID.
 func (h *Hub) startConversationOnce() http.HandlerFunc {
 	receipt := h.withClientOp("assistant_start", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Persona-Op-Id") != "" {
@@ -240,15 +252,29 @@ func (h *Hub) startConversationOnce() http.HandlerFunc {
 				r = withShareTurnStartProof(r, proof)
 			}
 		}
-		if h.busConnOf(id) == nil {
+		turnDone, ok := h.waitHandoverHoldTurnHTTP(w, r, id, false)
+		if !ok {
+			return
+		}
+		defer turnDone()
+		r = r.WithContext(rpc.WithAfterDispatched(r.Context(), turnDone))
+		h.bus.mu.Lock()
+		c := h.bus.current[id]
+		if c == nil || c.replaced {
+			h.bus.mu.Unlock()
 			writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
 			return
 		}
+		caps := c.presence.Capabilities
+		target := managerHTTPConnection{conn: c, bodyStream: slices.Contains(caps, assistantwire.CapabilityHTTPBodyStream)}
+		canReconcile := slices.Contains(caps, assistantwire.CapabilityAssistantStartOpID)
+		h.bus.mu.Unlock()
 		if !h.checkAssistantStartServiceTier(w, r, id) {
 			return
 		}
-		if h.archiveManagerHas(id, assistantwire.CapabilityAssistantStartOpID) == http.StatusOK {
-			r = withAssistantStartOpID(r)
+		if r.Header.Get("X-Persona-Op-Id") != "" {
+			r = withManagerHTTPConnection(r, target)
+			r = r.WithContext(context.WithValue(r.Context(), assistantStartOpIDKey{}, canReconcile))
 		}
 		receipt(w, r)
 	}
@@ -293,8 +319,8 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	// machine's archived rows apart from its list (fleet.archived, fleet_link.go). TodoAnswerDelivery: it settles the
 	// receipts of recorded answers (todo.answer_delivery, todo_receipts.go).
 	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true,
-		SessionsPatch: proto.DecodeChangedSessions, ContextViewPush: true, QuestionBodyPush: true, TodoAnswerDelivery: true,
-		ModelOverrideWrites: true, ModelSwitchAll: true, NotifyOccurrences: true}
+		SessionsPatch: proto.DecodeChangedSessions, TodosTold: proto.DecodeChangedSessions, ContextViewPush: true, QuestionBodyPush: true, TodoAnswerDelivery: true,
+		ModelOverrideWrites: true, ModelSwitchAll: true, NotifyOccurrences: true, UnverifiedP0Held: true}
 	if m, ok := h.mutesEvent(); ok { // the hub's mutes, before the manager pushes anything (fleet_link.go)
 		out.Mutes = m.Mutes
 	}
@@ -307,7 +333,9 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	if h.cfg == nil {
 		return out
 	}
-	out.Assistant = assistantwire.Placement{MachineID: h.defaultAssistantMachine(), Standby: h.isMember()}
+	// The address the apps are told the hub's links start with (hello.go): the managers write theirs from it (#36081).
+	out.PublicURL = strings.TrimRight(strings.TrimSpace(h.cfg.PublicURL), "/")
+	out.Assistant = assistantwire.Placement{MachineID: h.defaultAssistantMachine(), Standby: h.isMember() || h.drQuarantined(), DRQuarantine: h.drQuarantined()}
 	out.Assistant.Machines = h.machineIDs()
 	out.PersonaView, out.HTMLViews = true, true // for a manager from before #5509, which still reads them
 	out.DoneDelayMS = taskSettleDelay(h.cfg.Notify).Milliseconds()
@@ -330,14 +358,15 @@ func (h *Hub) pushGradingForHello(ctx context.Context, id string) (bool, *assist
 	if reasons == nil {
 		reasons = []string{}
 	}
-	return true, &assistantwire.PushGradingCards{
+	cards := &assistantwire.PushGradingCards{
 		SupervisorHold:  cfg.Cards.SupervisorHold,
 		EscalateReasons: reasons,
 		HoldConclusions: cfg.Cards.HoldConclusions,
 		HoldAcceptance:  cfg.Cards.HoldAcceptance,
 		DecisionLevel:   cfg.Cards.DecisionLevel,
 		ReportLevel:     cfg.Cards.ReportLevel,
-	}, &assistantwire.PushGradingSnapshot{
+	}
+	return true, cards, &assistantwire.PushGradingSnapshot{
 		Effective: wirePushGradingEffective(cfg),
 		Base:      wirePushGradingEffective(baseCfg),
 	}
@@ -353,7 +382,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			list := []assistantwire.Device{}
 			others := []string{} // ids the hub knows that are not listed: untrusted for now, or absorbed by another entry
 			for _, m := range h.machinesNow() {
-				if h.machineUntrusted(m.cfg.ID) || h.machineOwner(m.cfg.ID) != from { // none of these (machine_trust.go, ownership.go)
+				if h.machineUntrusted(m.cfg.ID) || h.isRevokedID(m.cfg.ID) || h.machineOwner(m.cfg.ID) != from { // none of these (machine_trust.go, ownership.go)
 					others = append(others, m.cfg.ID)
 					continue
 				}
@@ -393,7 +422,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 		}
 	}
 	m := h.localMachine(p.Device)
-	if m == nil || h.machineUntrusted(m.cfg.ID) {
+	if m == nil || h.machineUntrusted(m.cfg.ID) || h.isRevokedID(m.cfg.ID) {
 		return nil, noDevice(p.Device)
 	}
 	// The node is reached only while the machine is still from's (busNode.Call checks it again as it sends): a move
@@ -561,7 +590,11 @@ func (l assistantLink) keepSnapshot(c *busConn, s assistantwire.Snapshot) (assis
 	from := c.managerID()
 	a := h.assistantOf(from)
 	a.mu.Lock()
-	if a.got && s.Epoch == a.epoch && s.Seq <= a.seq {
+	// Commit under the same lock as the active connection swap. A request
+	// admitted before decoding can belong to a manager that has since left.
+	h.bus.mu.Lock()
+	if h.bus.current[from] != c || c.replaced || a.got && s.Epoch == a.epoch && s.Seq <= a.seq {
+		h.bus.mu.Unlock()
 		a.mu.Unlock()
 		return assistantwire.SnapshotResult{}, assistantwire.ErrStaleSnapshot
 	}
@@ -581,7 +614,8 @@ func (l assistantLink) keepSnapshot(c *busConn, s assistantwire.Snapshot) (assis
 	}
 	a.revokeMainExtension(a.profile)
 	c.extensionOwnerProfile.Store(s.Profile)
-	taskContractsChanged := h.updateManagerTasksKernel(c, s.TasksKernel)
+	taskContractsChanged := c.updateTasksKernelLocked(s.TasksKernel)
+	h.bus.mu.Unlock()
 	// Apply the projections in snapshot order. Only the built-in assistant's profile is kept in the database.
 	saveProfile := from == assistantwire.AssistantID && s.Profile != nil && !jsonSame(oldProfile, s.Profile)
 	if saveProfile {
@@ -623,8 +657,8 @@ func init() {
 	}
 	handleTypedBus(assistantwire.DeviceMethod, assistantwire.MethodDevice+": ", deviceCall)
 	handleTypedBus(assistantwire.DeviceRetireMethod, assistantwire.MethodDeviceRetire+": ", func(h *Hub, ctx context.Context, c *busConn, p assistantwire.DeviceCall) (json.RawMessage, error) {
-		if p.Method != nodeproto.StopIfIdle {
-			return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: "device.retire requires session.stop_if_idle"}
+		if !nodeproto.SupportsRetireCancel(p.Method) {
+			return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: "device.retire requires session.stop_if_idle, session.retire_guarded, or session.close"}
 		}
 		return deviceCall(h, ctx, c, p)
 	})
@@ -638,6 +672,9 @@ func init() {
 		return out, busCodedError(err)
 	})
 	handleTypedBus(assistantwire.NotifyMethod, assistantwire.MethodNotify+": ", func(h *Hub, ctx context.Context, c *busConn, p assistantwire.NotifyRequest) (assistantwire.NotifyResult, error) {
+		if h.drQuarantined() {
+			return assistantwire.NotifyResult{}, &rpc.Error{Code: h.admin.dr.ErrorCode(), Message: "hub is in disaster-recovery quarantine safe mode"}
+		}
 		from, id := c.managerID(), p.Notification.ID
 		var release func()
 		if id != "" {
@@ -646,7 +683,14 @@ func init() {
 				return assistantwire.NotifyResult{}, &rpc.Error{Code: bus.CodeStoreUnavailable, Message: "hub writes are paused"}
 			}
 			if !first {
-				return assistantwire.NotifyResult{OK: true}, nil // delivered already: it came again (outbox_relay.go)
+				res, ok, rerr := h.handedOver.RecallResult(ctx, h.store, from, id, h.logf)
+				if rerr != nil {
+					return assistantwire.NotifyResult{}, &rpc.Error{Code: bus.CodeStoreUnavailable, Message: "handover result read failed"}
+				}
+				if !ok {
+					res = clientop.UnknownOutboxResult()
+				}
+				return res, nil
 			}
 			release = rel
 		}
@@ -661,7 +705,11 @@ func init() {
 			}
 			return assistantwire.NotifyResult{}, busCodedError(err)
 		}
-		return notifyAnswer(out), nil
+		res := notifyAnswer(out)
+		if id != "" {
+			h.handedOver.RememberResult(ctx, h.store, from, id, res, h.logf)
+		}
+		return res, nil
 	})
 	handleTypedBus(assistantwire.SnapshotMethod, assistantwire.MethodSnapshot+": ", func(h *Hub, _ context.Context, c *busConn, s assistantwire.Snapshot) (assistantwire.SnapshotResult, error) {
 		res, err := assistantLink{h}.keepSnapshot(c, s)
@@ -670,32 +718,15 @@ func init() {
 	// ws.broadcast is relayBroadcastFrom's (bus_forward.go).
 }
 
-// notifyAnswer is notify.request's answer for a push that went where out says (nil: not reported). held/reason mark
-// a grading, attention or structured-dedup hold. A mute or keyless cooldown has held=false with its own reason,
-// matching the delivery-drop distinction in POST /api/v1/notify. devices (always there when out is) counts selected
-// device routes, and with none, reason can also be "no_device" or "filtered"; kept counts offline devices that get it
-// on reconnect. A hub before devices answered only ok and held.
+// notifyAnswer adapts the root transport outcome to the pure answer rule in pushburst.
 func notifyAnswer(out *pushOutcome) assistantwire.NotifyResult {
-	res := assistantwire.NotifyResult{OK: true}
 	if out == nil {
-		return res
+		return pushburst.NotifyAnswer(nil)
 	}
-	devices := out.devices
-	res.Devices = &devices
-	res.GradingBasis = out.gradingBasis
-	if out.kept > 0 {
-		res.Kept = out.kept
-	}
-	switch {
-	case out.held != "":
-		res.Held = true
-		res.Reason = out.held
-	case out.dropped != "":
-		res.Reason = out.dropped
-	case out.devices == 0:
-		res.Reason = out.reason()
-	}
-	return res
+	return pushburst.NotifyAnswer(&pushburst.NotifyOutcome{
+		Devices: out.devices, Reachable: out.reachable, Kept: out.kept, Held: out.held, Dropped: out.dropped,
+		GradingBasis: out.gradingBasis,
+	})
 }
 
 // busCodedError puts what the assistant's code tells errors apart by on the wire as a code: a machine the hub does
@@ -721,6 +752,9 @@ func busCodedError(err error) error {
 // managerHelloFor builds manager.hello's answer for manager id with its placement and per-manager effective push grading.
 func (h *Hub) managerHelloFor(ctx context.Context, id string) assistantwire.Hello {
 	hello := h.placedFor(assistantLink{h}.helloBase(), id)
+	if id == h.uiPlacementsOwner() {
+		hello.UIPlacementsOwner = h.publicUIPlacementOwner()
+	}
 	hello.QuietPush, hello.PushGradingCards, hello.PushGrading = h.pushGradingForHello(ctx, id)
 	hello.AssistantName = h.assistantNameFor(ctx, id)
 	return hello
@@ -823,13 +857,27 @@ func (h *Hub) legacyConfig() json.RawMessage {
 // assistantUpdated tells the connected assistant its hello answer changed (manager.updated): this hub's mesh role, the
 // machines (and with them the default machine). It is called wherever one of them may have changed, often (every
 // machine update): bursts are taken together, and only a different answer is sent.
-func (h *Hub) assistantUpdated() {
+func (h *Hub) assistantUpdated() { h.pushAssistantUpdated(false) }
+
+func (h *Hub) forceAssistantUpdated() { h.pushAssistantUpdated(true) }
+
+func (h *Hub) pushAssistantUpdated(force bool) {
 	for _, p := range h.busRoster() {
 		if p.Role == bus.RoleManager && p.ID != assistantwire.AssistantID {
-			h.managerUpdated(p.ID)
+			h.managerUpdatedForce(p.ID, force)
 		}
 	}
-	h.managerUpdated(assistantwire.AssistantID)
+	h.managerUpdatedForce(assistantwire.AssistantID, force)
+}
+
+func (h *Hub) managerUpdatedForce(id string, force bool) {
+	if force {
+		a := h.assistantOf(id)
+		a.helloMu.Lock()
+		a.lastHello = ""
+		a.helloMu.Unlock()
+	}
+	h.managerUpdated(id)
 }
 
 // managerUpdated is assistantUpdated for manager id.
@@ -931,7 +979,7 @@ func (a assistantRemote) callAsIs(ctx context.Context, method string, params, ou
 
 // assistantOffline is a bus call's error as the assistant's callers get it: assistant_offline while it is not connected.
 func assistantOffline(err error) error {
-	if errors.Is(err, errBusOffline) {
+	if errors.Is(err, errBusOffline) || errors.Is(err, bus.ErrHandoverHoldOverflow) || errors.Is(err, bus.ErrHandoverHoldTimeout) || errors.Is(err, bus.ErrHandoverAborted) {
 		return &rpc.Error{Code: assistantwire.CodeAssistantOffline, Message: errAssistantOffline.Error()}
 	}
 	return err

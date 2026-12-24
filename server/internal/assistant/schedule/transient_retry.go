@@ -3,6 +3,7 @@ package schedule
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"math/rand/v2"
 	"slices"
@@ -10,8 +11,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -30,6 +33,13 @@ const (
 	DefaultTransientDispatchMaxDelay = 60 * time.Second
 	// DefaultTransientWatchMaxDelay caps watched-turn exponential backoff (base RunRetryDelay -> 3m, 6m, 12m, cap 15m).
 	DefaultTransientWatchMaxDelay = 15 * time.Minute
+
+	// defaultToolStartupMaxRetries bounds pre-delivery retries for slow MCP tool-startup refusals so repeated waits
+	// do not monopolize a task's sending lock.
+	defaultToolStartupMaxRetries = 2
+	// toolStartupFirstRetryDelay and toolStartupSecondRetryDelay space tool-startup retries (10s -> 25s).
+	toolStartupFirstRetryDelay  = 10 * time.Second
+	toolStartupSecondRetryDelay = 25 * time.Second
 )
 
 // transientRetryConfig holds the bounded exponential-backoff policy for transient scheduled-task failures.
@@ -63,6 +73,21 @@ func (p transientRetryConfig) canRetryWatch(legacyFinalRetry bool, attempt int) 
 
 func (p transientRetryConfig) dispatchDelay(retryNumber int, errText string, now time.Time, int64n func(int64) int64) time.Duration {
 	return transientBackoffDelayWithHint(p.dispatchBase, p.dispatchMax, retryNumber, transcript.ProviderRetryAfter(errText, now), true, int64n)
+}
+
+func (p transientRetryConfig) toolStartupMaxRetries() int {
+	return min(p.dispatchMaxRetries, defaultToolStartupMaxRetries)
+}
+
+func (p transientRetryConfig) toolStartupDelay(retryNumber int) time.Duration {
+	step := toolStartupFirstRetryDelay
+	if retryNumber >= 2 {
+		step = toolStartupSecondRetryDelay
+	}
+	if p.dispatchMax > 0 && p.dispatchMax < step {
+		return p.dispatchMax
+	}
+	return step
 }
 
 func (p transientRetryConfig) watchDelay(retryNumber int, fallbackBase time.Duration, errText string, now time.Time, int64n func(int64) int64) time.Duration {
@@ -134,36 +159,16 @@ func (c *Component) watchRetryBase() time.Duration {
 	return RunRetryDelay
 }
 
-// TransientBackoffDelay computes the bounded exponential backoff for a 1-based retry attempt:
-// retryNumber=1 -> base, retryNumber=2 -> 2*base, retryNumber=3 -> 4*base, saturated at maxDelay.
 func TransientBackoffDelay(base, maxDelay time.Duration, retryNumber int) time.Duration {
-	if base <= 0 {
-		base = DefaultTransientDispatchBaseDelay
-	}
-	if maxDelay < base {
-		maxDelay = base
-	}
-	d := base
-	for i := 1; i < retryNumber; i++ {
-		if d >= maxDelay/2 {
-			return maxDelay
-		}
-		d *= 2
-	}
-	return min(d, maxDelay)
+	return scheduledrun.TransientBackoffDelay(base, maxDelay, retryNumber)
 }
 
-// TransientBackoffDelayWithHint extends TransientBackoffDelay by honoring an
-// optional positive retryAfter lower bound (clamped to maxDelay) and applying
-// bounded positive jitter when jitter is true.
 func TransientBackoffDelayWithHint(base, maxDelay time.Duration, retryNumber int, retryAfter time.Duration, jitter bool) time.Duration {
-	return transientBackoffDelayWithHint(base, maxDelay, retryNumber, retryAfter, jitter, rand.Int64N)
+	return scheduledrun.TransientBackoffDelayWithHint(base, maxDelay, retryNumber, retryAfter, jitter, rand.Int64N)
 }
 
 func transientBackoffDelayWithHint(base, maxDelay time.Duration, retryNumber int, retryAfter time.Duration, jitter bool, int64n func(int64) int64) time.Duration {
-	exp := TransientBackoffDelay(base, maxDelay, retryNumber)
-	capDelay := max(exp, maxDelay)
-	return modelretry.DelayWithHintRand(exp, exp, capDelay, 0, retryAfter, jitter, int64n)
+	return scheduledrun.TransientBackoffDelayWithHint(base, maxDelay, retryNumber, retryAfter, jitter, int64n)
 }
 
 func transientCancelErr(ctx context.Context, fallback error) error {
@@ -173,116 +178,16 @@ func transientCancelErr(ctx context.Context, fallback error) error {
 	return fallback
 }
 
-var (
-	transientPermanentStatusCodes = []string{"400", "402", "403", "404", "405", "409", "410", "413", "422", "501", "505"}
-	transient5xxStatusCodes       = []string{"500", "502", "503", "504", "520", "521", "522", "523", "524", "529"}
-	transient401StatusCodes       = []string{"401"}
-	transient429StatusCodes       = []string{"429"}
-	transient408StatusCodes       = []string{"408"}
-
-	// Markers proving an error is permanent/client/user-actionable even if accompanied by HTTP 401 or a quoted 5xx.
-	transientPermanentMarkers = []string{
-		"invalid api key", "invalid_api_key", "invalid x-api-key",
-		"api key missing", "missing api key", "invalid or missing api key",
-		"not logged in", "please run /login", "login required", "sign in",
-		"verification required", "account suspended", "account disabled",
-		"token revoked", "key revoked", "revoked",
-		"permission denied", "access denied", "forbidden", "permission_error",
-		"invalid_request", "invalid request", "invalid_argument",
-		"model_not_found", "model not found", "model does not exist",
-		"there's an issue with the selected model",
-		"context length", "context window", "context_length", "prompt is too long", "too many tokens",
-		"usage limit", "usage_limit", "quota_exhausted", "insufficient_quota", "billing",
-		"interrupted by user", "aborted by user", "user aborted", "request was aborted",
-		"safeguards", "tool loop", "repeated tool", "user decision required",
-	}
-
-	transientRateLimitMarkers = []string{
-		"rate limit", "rate_limit", "too many requests",
-	}
-
-	transientUpstreamMarkers = []string{
-		"internal server error", "bad gateway", "service unavailable", "gateway timeout",
-		"overloaded", "no capacity", "at capacity", "temporarily unavailable",
-		"upstream connect error", "upstream request timeout", "upstream request failed",
-		"upstream unavailable", "no eligible upstream", "no other eligible upstream",
-		"no other eligible account", "upstream attempt budget",
-	}
-
-	transientNetworkMarkers = []string{
-		"socket hang up", "econnreset", "connection reset", "econnrefused", "connection refused",
-		"eai_again", "broken pipe", "tls handshake timeout", "network is unreachable",
-		"no route to host", "stream disconnected", "stream error", "fetch failed",
-		"network error", "unexpected eof",
-	}
-
-	// Outbound/user-visible tools whose invocation in the failed turn makes automatic replay unsafe.
-	transientNotifyingTools = []string{
-		"notify_user", "ask_user", "inbox_post", "conversation_send", "a2a_send",
-		"mail_send", "imessage_send", "lark_send", "send_message",
-	}
-)
-
-func hasBoundedHTTPStatus(text string, codes []string) bool {
-	isWord := func(b byte) bool {
-		return b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_'
-	}
-	for i := 0; i+3 <= len(text); i++ {
-		if text[i] < '4' || text[i] > '5' {
-			continue
-		}
-		if (i > 0 && isWord(text[i-1])) || (i+3 < len(text) && isWord(text[i+3])) {
-			continue
-		}
-		tok := text[i : i+3]
-		if slices.Contains(codes, tok) {
-			return true
-		}
-	}
-	return false
-}
-
-func containsAnyFold(text string, markers []string) bool {
-	low := strings.ToLower(text)
-	for _, m := range markers {
-		if strings.Contains(low, m) {
-			return true
-		}
-	}
-	return false
+// Outbound/user-visible tools whose invocation in the failed turn makes automatic replay unsafe.
+var transientNotifyingTools = []string{
+	"notify_user", "ask_user", "inbox_post", "conversation_send", "a2a_send",
+	"mail_send", "imessage_send", "lark_send", "send_message",
 }
 
 // ClassifyTransientErrorText classifies an error string into a transient retry class ("401", "429", "5xx", "network")
-// or "" when the failure is permanent, client-actionable, or unknown. Permanent markers always win.
+// or "" when the failure is permanent, client-actionable, or unknown.
 func ClassifyTransientErrorText(text string) string {
-	t := strings.TrimSpace(text)
-	if t == "" {
-		return ""
-	}
-	if proto.UnrecoverableTurnErrorCode(t) != "" ||
-		assistantwire.InlineMediaBudgetErrorText(t) ||
-		assistantwire.ImageLimitErrorText(t) ||
-		assistantwire.ContextTooLongErrorText(t) ||
-		assistantwire.ToolSearchRefused(t) ||
-		modelretry.LocalNetworkFailure(t) {
-		return ""
-	}
-	if hasBoundedHTTPStatus(t, transientPermanentStatusCodes) || containsAnyFold(t, transientPermanentMarkers) {
-		return ""
-	}
-	if hasBoundedHTTPStatus(t, transient401StatusCodes) {
-		return "401"
-	}
-	if hasBoundedHTTPStatus(t, transient429StatusCodes) || containsAnyFold(t, transientRateLimitMarkers) {
-		return "429"
-	}
-	if hasBoundedHTTPStatus(t, transient5xxStatusCodes) || containsAnyFold(t, transientUpstreamMarkers) {
-		return "5xx"
-	}
-	if hasBoundedHTTPStatus(t, transient408StatusCodes) || containsAnyFold(t, transientNetworkMarkers) {
-		return "network"
-	}
-	return ""
+	return scheduledrun.ClassifyTransientErrorText(text)
 }
 
 // permanentPreDeliveryRefusal reports whether a confirmed-unsent pre-delivery failure is one the same request cannot
@@ -298,7 +203,7 @@ func permanentPreDeliveryRefusal(err error) bool {
 	return proto.UnrecoverableTurnErrorCode(text) != "" || assistantwire.InlineMediaBudgetErrorText(text) ||
 		assistantwire.ContextTooLongErrorText(text) ||
 		assistantwire.ImageLimitErrorText(text) || modelretry.Permanent(text) ||
-		containsAnyFold(text, []string{"invalid argument", "invalid_argument", "invalid media", "invalid_media"})
+		scheduledrun.ContainsAnyFold(text, []string{"invalid argument", "invalid_argument", "invalid media", "invalid_media"})
 }
 
 // isTransientPreDeliveryError reports whether a confirmed-unsent pre-delivery error should be retried with bounded
@@ -307,8 +212,19 @@ func permanentPreDeliveryRefusal(err error) bool {
 func isTransientPreDeliveryError(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) ||
 		errors.Is(err, apierr.ErrOffline) || errors.Is(err, assistantwire.ErrNoDevice) ||
-		nodeOutdated(err) || taskConfigurationRefusal(err) || scheduledrun.IsBusyRefusal(err) {
+		nodeOutdated(err) || taskConfigurationRefusal(err) {
 		return false
+	}
+	if retry, matched, _ := classifyToolStartupPreDeliveryError(err); matched {
+		return retry && !errors.As(err, new(nativeThreadStartedError))
+	}
+	if scheduledrun.IsBusyRefusal(err) {
+		return false
+	}
+	if nodePreparationTimeout(err) {
+		// Every kind of dispatch: the node refused before it wrote any input, also when it had started a process for the
+		// message and stopped it again. Not after a briefing made its native thread, which a retry would make again.
+		return !errors.As(err, new(nativeThreadStartedError))
 	}
 	if errors.Is(err, rpc.ErrClosed) || errors.Is(err, context.DeadlineExceeded) {
 		// Bare closed-peer or context-deadline sentinels keep the existing one-off retry boundary unless the error
@@ -317,6 +233,62 @@ func isTransientPreDeliveryError(err error) bool {
 		return cls == "401" || cls == "429" || cls == "5xx"
 	}
 	return ClassifyTransientErrorText(err.Error()) != ""
+}
+
+// toolStartupPreDeliveryReason reports whether err is a retryable confirmed-unsent MCP tool-startup refusal and
+// returns its structured reason (or RPC code fallback) for retry budget selection and logging.
+func toolStartupPreDeliveryReason(err error) (bool, string) {
+	retry, matched, reason := classifyToolStartupPreDeliveryError(err)
+	if !matched || !retry || errors.As(err, new(nativeThreadStartedError)) {
+		return false, ""
+	}
+	return true, reason
+}
+
+// classifyToolStartupPreDeliveryError classifies coded Codex and Antigravity MCP tool-startup refusals.
+// Deterministic catalog/configuration gaps (persona_tools_missing_tools, missing_tools, discovery_failed, or
+// retryable:false) return matched=true, retry=false so they never fall through to text heuristics.
+func classifyToolStartupPreDeliveryError(err error) (retry, matched bool, reason string) {
+	var re *rpc.Error
+	if !errors.As(err, &re) {
+		return false, false, ""
+	}
+	switch re.Code {
+	case "persona_tools_startup_timeout", "persona_tools_startup_failed", "persona_tools_missing_tools", proto.CodeAgyMCPUnavailable:
+	default:
+		return false, false, ""
+	}
+	if re.Code == "persona_tools_missing_tools" || len(re.Data) == 0 {
+		return false, true, ""
+	}
+	var data struct {
+		Delivered string `json:"delivered"`
+		Retryable bool   `json:"retryable"`
+		Reason    string `json:"reason"`
+	}
+	if json.Unmarshal(re.Data, &data) != nil || data.Delivered != "none" || !data.Retryable {
+		return false, true, ""
+	}
+	if re.Code == proto.CodeAgyMCPUnavailable && (data.Reason == "missing_tools" || data.Reason == "discovery_failed") {
+		return false, true, ""
+	}
+	return true, true, cmp.Or(data.Reason, re.Code)
+}
+
+// nodePreparationTimeout: the node ran out of time preparing the message (a start's profile or launcher checks, or its
+// own deadline before the input was written, a process it had started for it stopped again) and said so: a coded
+// deadline with delivered:"none" and retryable. No input reached the agent, and a slow login shell on a busy computer is
+// over in seconds, so the same request may go again. A bare deadline proves nothing about delivery and is not this.
+func nodePreparationTimeout(err error) bool {
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != devicewire.CodeDeadline || len(re.Data) == 0 {
+		return false
+	}
+	var data struct {
+		Delivered string `json:"delivered"`
+		Retryable bool   `json:"retryable"`
+	}
+	return json.Unmarshal(re.Data, &data) == nil && data.Delivered == "none" && data.Retryable
 }
 
 func isPermanentTurnCode(code string) bool {
@@ -342,7 +314,7 @@ func isTransientTurnFailure(sess proto.Session, sessionCode, textCode, text stri
 		return false
 	}
 	code := cmp.Or(sessionCode, textCode)
-	if isPermanentTurnCode(code) {
+	if isPermanentTurnCode(code) || safetyrefusal.BlocksAutoRetry(sess, code) || safetyrefusal.Text(text) {
 		return false
 	}
 	if cls := ClassifyTransientErrorText(text); cls != "" {
@@ -358,7 +330,7 @@ func isTransientTurnFailure(sess proto.Session, sessionCode, textCode, text stri
 	}
 	switch code {
 	case proto.TurnErrorRateLimited, proto.TurnErrorUpstreamUnavailable, proto.TurnErrorCapacityUnavailable:
-		return !hasBoundedHTTPStatus(text, transientPermanentStatusCodes) && !containsAnyFold(text, transientPermanentMarkers)
+		return !scheduledrun.HasPermanentTransientMarker(text)
 	}
 	return false
 }
@@ -371,7 +343,7 @@ func isNonRetryableTurnFailure(sess proto.Session, sessionCode, textCode, text s
 		return true
 	}
 	code := cmp.Or(sessionCode, textCode)
-	if isPermanentTurnCode(code) || code == proto.TurnErrorAuthFailed {
+	if isPermanentTurnCode(code) || code == proto.TurnErrorAuthFailed || safetyrefusal.BlocksAutoRetry(sess, code) {
 		return true
 	}
 	return proto.UnrecoverableTurnErrorCode(text) != "" ||
@@ -379,8 +351,7 @@ func isNonRetryableTurnFailure(sess proto.Session, sessionCode, textCode, text s
 		assistantwire.ImageLimitErrorText(text) ||
 		assistantwire.ContextTooLongErrorText(text) ||
 		assistantwire.ToolSearchRefused(text) ||
-		hasBoundedHTTPStatus(text, transientPermanentStatusCodes) ||
-		containsAnyFold(text, transientPermanentMarkers)
+		scheduledrun.HasPermanentTransientMarker(text)
 }
 
 // turnAlreadyNotified reports whether the failed turn already emitted a user notification or performed user-visible

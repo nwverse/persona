@@ -1,6 +1,7 @@
 package lark
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -110,7 +111,7 @@ func (s core) postPush(ctx context.Context, to assistantwire.SessionRef, title, 
 	// The body is laid out like the bot's answers. The push's title heads the first card, the open button goes under the last.
 	lang := s.botLang(ctx)
 	ctx = s.sendAs(ctx, "push", to.MachineID, to.SessionID)
-	cards := answerCards(lang, s.linkNamer(ctx), body, false, nil, "")
+	cards := answerCards(ctx, lang, s.linkNamer(ctx), body, false, nil, "", nil, nil)
 	head := botcard.NewCard("", "", title)
 	for i, ac := range cards {
 		if i == 0 {
@@ -196,34 +197,33 @@ func (s core) divertAnswer(ctx context.Context, kind assistantwire.NoticeKind, c
 // Mirror lays out and sends a turn that ended without being asked for in Feishu.
 func (l *Layer) Mirror(ctx context.Context, to assistantwire.LarkMirror, lang i18n.Lang, turn assistantwire.LarkMirrorTurn) {
 	s := l.chat()
-	label := strings.TrimSpace(oneLine(to.Label))
-	// The "asked elsewhere" note is part of the turn context and always stays in the footer. The source label is
-	// different: when the answer has no heading we synthesize the card header from it below, so it must not also be
-	// rendered as the trailing grey note (the same string would appear twice on the card). When the answer already
-	// carries an H1 header the label remains the source attribution in the footer, as before.
 	foot := ""
 	if turn.Asked != "" && to.Main {
 		foot = i18n.T(lang, "assistant-feishu_cards.asked_elsewhere", i18n.Args{"asked": turn.Question})
 	}
-	cards := answerCards(lang, s.linkNamer(ctx), turn.Answer, false, nil, foot)
-	if len(cards) > 0 {
-		labelAsHeader := false
-		if cards[0].card.Header == nil && label != "" {
-			color := botcard.Blue
-			if strings.HasPrefix(strings.TrimSpace(turn.Answer), "API Error:") {
-				color = botcard.Orange
-			}
-			cards[0].card.Header = botcard.NewCard(clip(label, 50), color, "").Header
-			labelAsHeader = true
-		}
-		if label != "" && !labelAsHeader {
-			cards[len(cards)-1].card.Note(label)
-		}
-		cards[len(cards)-1].card.AppendToLinks(s.openButton(ctx, to.MachineID, to.SessionID))
-	}
+	cards := answerCards(ctx, lang, s.linkNamer(ctx), turn.Answer, false, nil, foot, nil, nil)
+	s.finishMirrorCards(ctx, cards, to.SessionRef, strings.TrimSpace(oneLine(to.Label)), turn.Answer)
 	// Two turns that asked and answered alike still need independent keys.
 	sum := sha256.Sum256([]byte(to.MachineID + "\x00" + to.SessionID + "\x00" + turn.Turn + "\x00" + turn.Asked + "\x00" + turn.Answer))
 	s.postMirror(ctx, mirrorSend{to: to, lang: lang, cards: cards, key: "m" + hex.EncodeToString(sum[:8])}, 0)
+}
+
+// Use the source label once, as a missing header or as attribution on the last card.
+func (s core) finishMirrorCards(ctx context.Context, cards []botAnswerCard, to assistantwire.SessionRef, label, answer string) {
+	if len(cards) == 0 {
+		return
+	}
+	first, last := cards[0].card, cards[len(cards)-1].card
+	if first.Header == nil && label != "" {
+		color := botcard.Blue
+		if strings.HasPrefix(strings.TrimSpace(answer), "API Error:") {
+			color = botcard.Orange
+		}
+		first.Header = botcard.NewCard(clip(label, 50), color, "").Header
+	} else if label != "" {
+		last.Note(label)
+	}
+	last.AppendToLinks(s.openButton(ctx, to.MachineID, to.SessionID))
 }
 
 // MirrorPost sends briefing cards already laid out by Core, using the same send and retry policy as a turn mirror.
@@ -246,6 +246,14 @@ type mirrorSend struct {
 	runCtx context.Context
 }
 
+// The hub lists the paired DM alongside the groups. An explicit group target never selects the DM.
+func mirrorGroupAllowed(st FeishuStatus, to assistantwire.LarkMirror) bool {
+	chat := string(to.ThreadChatID)
+	// With an older status, a new top-level post needs positive group evidence.
+	known := to.ThreadID != "" || st.OwnerChatID != "" || st.HomeChat == chat || st.TopicTodoModes[chat].Valid() || st.TopicSpaces[chat] != ""
+	return !to.Main && st.Ready && known && chat != "" && to.ThreadChatID != st.OwnerChatID && slices.Contains(st.Chats, chat)
+}
+
 // postMirror sends each card with a stable key. If the first fails temporarily, the same cards go again
 // within the retry budget. Later pieces that fail are named at the end.
 func (s core) postMirror(ctx context.Context, m mirrorSend, attempt int) {
@@ -254,30 +262,26 @@ func (s core) postMirror(ctx context.Context, m mirrorSend, attempt int) {
 		kind = "sync"
 	}
 	ctx = s.sendAs(ctx, kind, m.to.MachineID, m.to.SessionID)
-	threadChat := string(m.to.ThreadChatID)
-	threadID := string(m.to.ThreadID)
-	threadDelivery := threadChat != "" && threadID != ""
-	postTo := feishuTarget{}
+	chatID, threadID := string(m.to.ThreadChatID), string(m.to.ThreadID)
+	group := chatID != ""
+	postTo := feishuTarget{ChatID: chatID, InThread: group && threadID != "", NoDetour: group}
 	replyTo := ""
-	if threadDelivery {
+	if group {
 		st, err := s.feishuStatusKept(ctx)
-		if err != nil || !st.Ready {
-			s.logf("bots: mirror to thread %s/%s: bot is not ready (%v)", threadChat, threadID, err)
+		if err != nil || !mirrorGroupAllowed(st, m.to) {
+			s.logf("bots: mirror to group %s unavailable (%v)", chatID, err)
 			return
 		}
-		if !slices.Contains(st.Chats, threadChat) {
-			s.logf("bots: mirror to thread %s/%s: chat is not opted in", threadChat, threadID)
-			return
+		if postTo.InThread {
+			replyTo = s.topicMessage(ctx, chatID, threadID)
+			if replyTo == "" && strings.HasPrefix(threadID, "om_") {
+				replyTo = threadID
+			}
+			if replyTo == "" {
+				s.logf("bots: mirror to thread %s/%s: no anchor message known to reply to", chatID, threadID)
+				return
+			}
 		}
-		replyTo = s.topicMessage(ctx, threadChat, threadID)
-		if replyTo == "" && strings.HasPrefix(threadID, "om_") {
-			replyTo = threadID
-		}
-		if replyTo == "" {
-			s.logf("bots: mirror to thread %s/%s: no anchor message known to reply to", threadChat, threadID)
-			return
-		}
-		postTo = feishuTarget{ChatID: threadChat, InThread: true, NoDetour: true}
 	} else if !m.to.Main && s.divertAnswer(ctx, assistantwire.NoticeTask(), m.cards) {
 		// A scheduled task's result can go to a notifications companion. Main turns stay in the chat where a reply continues them.
 		if m.sent != nil {
@@ -291,8 +295,8 @@ func (s core) postMirror(ctx context.Context, m mirrorSend, attempt int) {
 		mid, err := s.botPostTo(ctx, postTo, replyTo, ac.card, ac.fallback, m.key+strconv.Itoa(i))
 		if err != nil {
 			s.logf("bots: mirror: %v", err)
-			if threadDelivery && botcard.MessageGone(err) {
-				s.forgetTopicMessage(ctx, threadChat, threadID, replyTo)
+			if group && botcard.MessageGone(err) {
+				s.forgetTopicMessage(ctx, chatID, threadID, replyTo)
 				return
 			}
 			if i == 0 {
@@ -308,22 +312,24 @@ func (s core) postMirror(ctx context.Context, m mirrorSend, attempt int) {
 			continue
 		}
 		s.rememberBotThread(mid, target, m.to.Label) // a reply to any of them goes to this conversation
-		if threadDelivery {
-			s.rememberTopicMessage(ctx, threadChat, threadID, mid)
-			if i == 0 {
-				s.rememberTopicSession(ctx, threadChat, threadID, target, m.to.Label)
-			}
+		if group && threadID != "" {
+			s.rememberTopicMessage(ctx, chatID, threadID, mid)
+		}
+		if group && i == 0 {
+			// A top-level send returns a root ID. Keep all later cards and notes under it.
+			s.rememberTopicSession(ctx, chatID, cmp.Or(threadID, mid), target, m.to.Label)
+			replyTo, postTo.InThread = cmp.Or(replyTo, mid), true
 		}
 		if i == 0 && m.sent != nil {
 			m.sent()
 		}
+		if group && replyTo == "" {
+			s.logf("bots: group mirror missing root message ID")
+			return // success acknowledged, but no parent for the remaining cards
+		}
 	}
 	if len(missing) > 0 {
-		if threadDelivery {
-			s.botNoteTo(ctx, postTo, replyTo, missingPiecesNote(m.lang, missing))
-		} else {
-			s.botSay(ctx, missingPiecesNote(m.lang, missing))
-		}
+		s.botNoteTo(ctx, postTo, replyTo, missingPiecesNote(m.lang, missing))
 	}
 }
 
@@ -386,19 +392,21 @@ func (s core) retryMirror(m mirrorSend, attempt int) {
 			return
 		}
 		f := st.Features
-		threadDelivery := m.to.ThreadChatID != "" && m.to.ThreadID != ""
-		if !st.Ready || m.to.Main && !f.Sync || !m.to.Main && !f.Pushes && !threadDelivery {
+		group := m.to.ThreadChatID != ""
+		if group && !mirrorGroupAllowed(st, m.to) {
 			return
 		}
-		if m.to.StillDue(ctx, f.Pushes || threadDelivery) {
+		if !st.Ready || m.to.Main && !f.Sync || !m.to.Main && !group && !f.Pushes {
+			return
+		}
+		if m.to.StillDue(ctx, f.Pushes || group) {
 			s.postMirror(ctx, m, attempt)
 		}
 	}()
 }
 
-// AgentDone posts the one Feishu card for a background Agent's finished turn. High-priority endings
-// (failed, blocked, or awaiting a reply) go out whenever pushes are on; ordinary completions stay
-// off the bot DM unless agent_done is explicitly enabled too.
+// AgentDone posts a background Agent's finished turn. Failures, blocks and questions go out with pushes;
+// ordinary completions require agent_done.
 func (l *Layer) AgentDone(to assistantwire.SessionRef, view func(context.Context) (assistantwire.LarkAgentDone, bool)) {
 	s := l.chat()
 	runCtx, ok := s.beginPush()
@@ -416,10 +424,7 @@ func (l *Layer) AgentDone(to assistantwire.SessionRef, view func(context.Context
 	if !ok || runCtx.Err() != nil {
 		return
 	}
-	// A normal completion (not failed, blocked, or asking the owner) stays off the bot DM by default
-	// so routine background completions do not drown out interruptions; when opted in via agent_done
-	// it joins the window's digest card. It also closes any open blocked-card episode so a later
-	// block starts a fresh card.
+	// Ordinary completions join the opt-in digest and retire any waiting episode.
 	if !v.Failed && !v.Blocked && !v.AwaitsReply {
 		l.blocks.retire(to)
 		if !f.AgentDone {
@@ -428,20 +433,18 @@ func (l *Layer) AgentDone(to assistantwire.SessionRef, view func(context.Context
 		l.digestAgentDone(ctx, to, v)
 		return
 	}
-	// A genuine failure must never be coalesced or delayed: post the red card immediately and close
-	// the session's waiting-card episode.
+	// Failures post red immediately and retire the waiting episode.
 	if v.Failed {
 		l.blocks.retire(to)
 		l.postAgentDoneCard(ctx, to, v)
 		return
 	}
-	// Blocked / awaiting-reply endings repeat for a stuck supervisor: identical repeats edit one
-	// card in place; the first and any changed state post immediately.
+	// Blocked repeats edit with the latest reason; only identical questions coalesce.
+	// First, changed-kind/question and expired states post immediately.
 	l.blocks.wait(ctx, to, v)
 }
 
-// postAgentDoneCard sends the ordinary full agent_done card immediately and binds its reply thread.
-// Failures use this helper; the coalescer keeps its own post path so it can retain the returned card ID.
+// postAgentDoneCard posts immediately and binds its reply thread; the coalescer keeps its own post path.
 func (l *Layer) postAgentDoneCard(ctx context.Context, to assistantwire.SessionRef, v assistantwire.LarkAgentDone) {
 	s := l.chat()
 	card, fallback := agentDoneCard(s.botLang(ctx), v, s.openButton(ctx, to.MachineID, to.SessionID))
@@ -454,17 +457,13 @@ func (l *Layer) postAgentDoneCard(ctx context.Context, to assistantwire.SessionR
 	s.rememberBotThread(mid, botTarget{Kind: targetAgent, MachineID: to.MachineID, SessionID: to.SessionID}, v.ThreadTitle)
 }
 
-// agentDoneClip bounds the result text in a background agent's finished card; the rest is read in the app, so the
-// notice is always one card. agentDoneLead is about how much of it shows open, the rest folded under it.
+// agentDoneClip bounds card text; agentDoneLead bounds its initially visible portion.
 const (
 	agentDoneClip = 1000
 	agentDoneLead = 300
 )
 
-// agentDoneState is a finished turn's card from Core's structured outcome flags: its title without
-// the push's status mark (stripped only when that structured state is active), the header's colour
-// and the tag that says the state — failed or cut off red, blocked or asking the owner orange, done
-// green.
+// agentDoneState maps structured outcome flags to the card title, color and tag.
 func agentDoneState(v assistantwire.LarkAgentDone) (title, color, tag string) {
 	switch {
 	case v.Failed:

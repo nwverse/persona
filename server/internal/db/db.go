@@ -64,9 +64,26 @@ type DB struct {
 	// pids are the server processes of this pool's connections (OtherManagers tells them from another process's).
 	pids *pidSet
 	// writerLease, when set on a manager pool, fences all setting writes against the active epoch (writer_lease.go).
-	writerLease atomic.Pointer[ManagerWriterLease]
+	writerLease      atomic.Pointer[ManagerWriterLease]
+	healthAuthority  healthAuthorityRuntime
+	healthSettings   healthSettingsGuard
+	writerFence      writerFenceState
+	probationOverlay settingsOverlay
+	// Throttled timestamps (unix nanos) for piggybacked bounded expiry cleanup on write paths.
+	spoolDedupePruneAt atomic.Int64
+	poolResPruneAt     atomic.Int64
+	// modelUsage batches concurrent finished calls into one upsert (model_usage_batcher.go).
+	modelUsageMu       sync.Mutex
+	modelUsagePending  []modelUsageQueueBatch
+	modelUsageFlushing bool
+	modelUsageClosing  bool
+	modelUsageClose    chan struct{}
+	modelUsageDone     chan struct{}
+	modelUsageWriteFn  func(context.Context, []ModelUsageDelta) error // tests: inject write failures without a pool
 	// reconcileDecisionDial is nil in production; db tests wrap a real session to prove close-without-unlock behavior.
 	reconcileDecisionDial reconcileDecisionDialFunc
+	// nowFn overrides Go's time.Now() for clock-skew tests (nil in production).
+	nowFn func() time.Time
 }
 
 // QueryRow runs one ordinary read on the existing pool. It carries no manager-owned types.
@@ -76,13 +93,25 @@ func (d *DB) QueryRow(ctx context.Context, query string, args ...any) pgx.Row {
 
 // Transaction runs fn in one transaction on the existing pool.
 func (d *DB) Transaction(ctx context.Context, fn func(pgx.Tx) error) error {
-	return pgx.BeginFunc(ctx, d.pool, fn)
+	lease := d.WriterLease()
+	if lease == nil {
+		return pgx.BeginFunc(ctx, d.pool, fn)
+	}
+	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		return fn(&writerTx{Tx: tx, db: d, lease: lease})
+	})
 }
 
 // TransactionContext is Transaction whose fn gets the transaction's ctx: a query through d on it (rather than on tx)
 // asks the pool for a second connection, which the pool guard counts as a re-entrant acquire (guardedpool.go).
 func (d *DB) TransactionContext(ctx context.Context, fn func(context.Context, pgx.Tx) error) error {
-	return d.pool.txFunc(ctx, pgx.TxOptions{}, fn)
+	lease := d.WriterLease()
+	if lease == nil {
+		return d.pool.txFunc(ctx, pgx.TxOptions{}, fn)
+	}
+	return d.pool.txFunc(ctx, pgx.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
+		return fn(ctx, &writerTx{Tx: tx, db: d, lease: lease})
+	})
 }
 
 // ReadSnapshot runs related reads against the same committed state.
@@ -149,6 +178,12 @@ func Open(ctx context.Context, url string, sets Sets, opts ...OpenOption) (*DB, 
 			return nil, err
 		}
 	}
+	if sets&ManagerSet != 0 {
+		if err := d.repairDetachedHealthMigrationRuns(ctx); err != nil {
+			pool.Close()
+			return nil, err
+		}
+	}
 	return d, nil
 }
 
@@ -168,7 +203,7 @@ func AttachReadOnly(ctx context.Context, raw string, sets Sets) (*DB, error) {
 	q := u.Query()
 	q.Set("default_transaction_read_only", "on")
 	u.RawQuery = q.Encode()
-	return attach(ctx, u.String(), sets, nil)
+	return attach(ctx, u.String(), sets, []OpenOption{WithMaxConns(1)})
 }
 
 func attach(ctx context.Context, url string, sets Sets, opts []OpenOption) (*DB, error) {
@@ -179,7 +214,17 @@ func attach(ctx context.Context, url string, sets Sets, opts []OpenOption) (*DB,
 	if err != nil {
 		return nil, err
 	}
-	return &DB{pool: pool, sets: sets, pids: pids, compatibility: cfg.compatibility, stepCatalog: cfg.stepCatalog}, nil
+	d := &DB{pool: pool, sets: sets, pids: pids, compatibility: cfg.compatibility, stepCatalog: cfg.stepCatalog}
+	attachManagerHealthSettings(d)
+	return d, nil
+}
+
+// attachManagerHealthSettings wires the Manager-only settings guard after attach. It is a separate constructor so
+// HubSet DB handles keep a nil guard and their static store boundary never follows Health authority SQL.
+func attachManagerHealthSettings(d *DB) {
+	if d.sets != HubSet {
+		d.healthSettings = healthSettingsGuardFunc(d.checkHealthSettingsTx)
+	}
 }
 
 // Check connects the way Open does and lets go again, migrating nothing: a new hub binary waiting to take over
@@ -270,7 +315,7 @@ func connect(ctx context.Context, url, app string) (*pgxpool.Pool, error) {
 
 // connectTracked is connect, keeping the server process id of each connection in pids while it is open (nil: none).
 func connectTracked(ctx context.Context, url, app string, pids *pidSet) (*pgxpool.Pool, error) {
-	return connectPool(ctx, url, app, PoolPrimary, 8, pids, nil, nil)
+	return connectPool(ctx, url, app, PoolPrimary, 1, pids, nil, nil)
 }
 
 // connectPool connects one pool of maxConns connections named app with role's suffix (an application_name the
@@ -293,9 +338,8 @@ func connectPool(ctx context.Context, url, app string, role PoolRole, maxConns i
 	}
 	applySessionTimeouts(cfg.ConnConfig.RuntimeParams, role, openCfg)
 	cfg.MaxConns = maxConns
-	if rp != nil {
-		cfg.ConnConfig.Tracer = releaseTracer{rp: rp}
-	}
+	cfg.MaxConnIdleTime = 5 * time.Minute
+	cfg.ConnConfig.Tracer = poolTracer{rp: rp}
 	cfg.AfterConnect = func(_ context.Context, c *pgx.Conn) error {
 		utcTimes(c.TypeMap())
 		if pids != nil {
@@ -348,6 +392,7 @@ func (d *DB) Close() { _ = d.CloseContext(context.Background()) }
 // CloseContext stops new acquisitions and bounds waiting for borrowed connections.
 // pgxpool has no forced close: outstanding borrowers may finish after ctx expires.
 func (d *DB) CloseContext(ctx context.Context) error {
+	d.closeModelUsage(ctx)
 	d.closeOnce.Do(func() {
 		d.closeDone = make(chan struct{})
 		go func() {
@@ -446,6 +491,11 @@ func (d *DB) migrateFrom(ctx context.Context, fsys fs.FS) error {
 		explicitPolicy := d.compatibility.Track == track
 		if explicitPolicy {
 			policy = d.compatibility
+		} else if track == ManagerMigrationTrack() && healthAuthorityClaimed(candidate) {
+			// Health CLAIMED is the sole supported generation-3 Manager receipt here. Keep the published policy at
+			// 1..1 for unrelated cutovers; N-1 still rejects this database on rollback.
+			policy.Read.Max = HealthAuthorityDataGeneration
+			policy.Write.Max = HealthAuthorityDataGeneration
 		}
 		result, err := candidate.ClassifyAt(policy, candidate.Generation(track))
 		if err != nil {
@@ -631,6 +681,9 @@ func migrateSet(ctx context.Context, conn migrationConn, layout migrationLayout,
 				if err := layout.useMigrationSchema(ctx, tx); err != nil {
 					return err
 				}
+				if part == "manager" && f.name == "20261216101009_assistant_search_incremental.sql" {
+					return upgradeSearchFingerprints(ctx, tx, string(sql))
+				}
 				_, err := tx.Exec(ctx, string(sql))
 				return err
 			})
@@ -781,6 +834,38 @@ func (d *DB) truncateNonEmpty(ctx context.Context, tables []string) error {
 	if len(names) == 0 {
 		return nil
 	}
-	_, err := d.pool.Exec(ctx, `TRUNCATE `+strings.Join(names, ", ")+` CASCADE`)
-	return err
+	// This helper exists only for tests. Temporarily disable the Health TRUNCATE guards in one transaction; any error
+	// rolls the ALTERs back. Production SQL never takes this path.
+	const disableHealthTruncateGuards = `DO $$
+DECLARE t record;
+BEGIN
+	FOR t IN SELECT c.oid AS relid, g.tgname FROM pg_trigger g
+		JOIN pg_class c ON c.oid = g.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = current_schema() AND NOT g.tgisinternal
+		  AND (g.tgname = 'health_authority_no_truncate' OR g.tgname LIKE 'health_authority_%_truncate_guard')
+	LOOP
+		EXECUTE format('ALTER TABLE %s DISABLE TRIGGER %I', t.relid::regclass, t.tgname);
+	END LOOP;
+END $$`
+	const enableHealthTruncateGuards = `DO $$
+DECLARE t record;
+BEGIN
+	FOR t IN SELECT c.oid AS relid, g.tgname FROM pg_trigger g
+		JOIN pg_class c ON c.oid = g.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = current_schema() AND NOT g.tgisinternal
+		  AND (g.tgname = 'health_authority_no_truncate' OR g.tgname LIKE 'health_authority_%_truncate_guard')
+	LOOP
+		EXECUTE format('ALTER TABLE %s ENABLE TRIGGER %I', t.relid::regclass, t.tgname);
+	END LOOP;
+END $$`
+	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, disableHealthTruncateGuards); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `TRUNCATE `+strings.Join(names, ", ")+` CASCADE`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, enableHealthTruncateGuards)
+		return err
+	})
 }

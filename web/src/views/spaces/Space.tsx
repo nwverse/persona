@@ -21,10 +21,9 @@ import { Button, Dialog, EASE, IconButton, Loading, Menu, toast, useMenu, type M
 import { Icon, type IconName } from "../../ui/icons";
 import { NARROW, useMedia } from "../../ui/media-query";
 import { Markdown } from "../../ui/Markdown";
-import { ChatHeaderContribution } from "../chat/ChatHeaderActions";
-import { ChatView } from "../chat/ChatView";
+import { useChatSurface } from "../chat/chat-surface";
 import { ReadOnlyChatView } from "../chat/ReadOnlyChatView";
-import { Composer, type Outgoing } from "../chat/Composer";
+import type { Outgoing } from "../../lib/composer-outgoing";
 import { AssistantModelPill } from "../chat/ModelPill";
 import { conversationTitle } from "../assistant/conversations";
 import { Empty, SectionTitle, Tag } from "../assistant/parts";
@@ -38,6 +37,7 @@ import { categoryLabel } from "./labels";
 import { SpaceMdEditor } from "./SpaceMdEditor";
 import { SpaceSupervisor } from "./SpaceSupervisor";
 import { SpaceEntriesSection } from "./entries/SpaceEntriesSection";
+import { SPACE_HEADER_CLASS, SpaceHeroAtom, SpaceNotesSectionAtom } from "./SpaceAtoms";
 import {
   PROJECTS_SPACE_ARCHIVE,
   PROJECTS_SPACE_EDIT_README,
@@ -82,7 +82,7 @@ function SpaceResume({ slug }: { slug: string }) {
 
 function Header({ title, icon, onToggleSidebar, children }: { title: string; icon: IconName; onToggleSidebar: () => void; children?: React.ReactNode }) {
   return (
-    <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
+    <header className={SPACE_HEADER_CLASS}>
       {/* host-owned sidebar navigation toggle */}
       <IconButton icon="sidebar" label={t("spaces.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
       <h1 className="flex min-w-0 flex-1 items-center gap-2 text-card-title font-semibold text-ink">
@@ -184,6 +184,7 @@ function SpaceChatActions({ slug, sid, list, readOnly }: { slug: string; sid: st
 
 /** One of the space's conversations, on the space's computer (its list says which). `at` lands on one message. */
 function SpaceConversation({ slug, sid, track, readOnly, at, onToggleSidebar }: { slug: string; sid: string; track?: Track; readOnly: boolean; at?: string; onToggleSidebar: () => void }) {
+  const { ChatView, ChatHeaderContribution } = useChatSurface();
   const { list, mid, error, reload } = useSpaceConversations(slug);
   const [retrying, setRetrying] = useState(false);
   if (!mid && error) {
@@ -217,6 +218,7 @@ function SpaceConversation({ slug, sid, track, readOnly, at, onToggleSidebar }: 
 }
 
 function SpaceHome({ track, readOnly, onToggleSidebar }: { track: Track; readOnly: boolean; onToggleSidebar: () => void }) {
+  const { Composer } = useChatSurface();
   const slug = track.slug;
   const assistant = useStore((s) => s.assistant);
   const startServiceTier = useStore((s) => hubHas(s.features, ASSISTANT_START_SERVICE_TIER_FEATURE));
@@ -328,13 +330,7 @@ function SpaceHome({ track, readOnly, onToggleSidebar }: { track: Track; readOnl
       )}
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto max-w-[760px] px-4 py-6 sm:px-8" style={{ animation: `fade-up 320ms ${EASE} backwards` }}>
-          <div className="mb-5 flex flex-col items-center text-center">
-            <span className="mb-3 flex size-12 items-center justify-center rounded-full bg-inset text-accent-ink shadow-raised">
-              <Icon name={icon} size={22} />
-            </span>
-            <h2 className="text-2xl font-semibold tracking-tight text-ink">{track.title || slug}</h2>
-            {track.description && <p className="mt-1.5 max-w-[520px] text-meta leading-relaxed text-ink-2">{track.description}</p>}
-          </div>
+          <SpaceHeroAtom icon={icon} title={track.title || slug} description={track.description} />
 
           {!readOnly && !track.builtin && <SpaceSupervisor key={slug} track={track} conversations={list} loadError={error} onReload={reload} />}
 
@@ -438,33 +434,31 @@ function SpaceMdCard({ slug, title, latest, editable, onEdit }: { slug: string; 
   }, [slug]);
   const written = useMemo(() => (md ? spaceMdBody(md.content, title) : ""), [md, title]);
   return (
-    <section className="mt-7">
-      <SectionTitle
-        center
-        right={
-          editable && md ? (
-            <span data-ui-placement={PROJECTS_SPACE_EDIT_README} className="inline-flex">
-              {/* projected space-edit-readme action on SPACE.md card */}
-              <Button tone="quiet" size="sm" icon="pencil" onClick={onEdit}>{t("spaces.md_edit")}</Button>
-            </span>
-          ) : undefined
-        }
-      >{t("spaces.md_section")}</SectionTitle>
-      <div className="rounded-card bg-surface p-4 shadow-card">
-        {md ? (
-          <>
-            {written ? <FoldedMarkdown text={written} /> : <p className="text-meta text-ink-3">{t("spaces.md_empty")}</p>}
-            {md.state.trim() && (
-              <p className="mt-3 border-t border-line pt-3 text-label leading-relaxed text-ink-3">
-                <span className="font-medium">{t("spaces.md_state")}</span> {md.state.trim()}
-              </p>
-            )}
-          </>
-        ) : (
-          <p className="text-meta text-ink-3">{failed ? t("spaces.md_unavailable") : t("spaces.md_loading")}</p>
-        )}
-      </div>
-    </section>
+    <SpaceNotesSectionAtom
+      className="mt-7"
+      title={t("spaces.md_section")}
+      right={
+        editable && md ? (
+          <span data-ui-placement={PROJECTS_SPACE_EDIT_README} className="inline-flex">
+            {/* projected space-edit-readme action on SPACE.md card */}
+            <Button tone="quiet" size="sm" icon="pencil" onClick={onEdit}>{t("spaces.md_edit")}</Button>
+          </span>
+        ) : undefined
+      }
+    >
+      {md ? (
+        <>
+          {written ? <FoldedMarkdown text={written} /> : <p className="text-meta text-ink-3">{t("spaces.md_empty")}</p>}
+          {md.state.trim() && (
+            <p className="mt-3 border-t border-line pt-3 text-label leading-relaxed text-ink-3">
+              <span className="font-medium">{t("spaces.md_state")}</span> {md.state.trim()}
+            </p>
+          )}
+        </>
+      ) : (
+        <p className="text-meta text-ink-3">{failed ? t("spaces.md_unavailable") : t("spaces.md_loading")}</p>
+      )}
+    </SpaceNotesSectionAtom>
   );
 }
 

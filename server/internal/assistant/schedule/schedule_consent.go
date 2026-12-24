@@ -95,11 +95,10 @@ var commonRoutineNouns = []string{
 }
 
 // IsUnattended reports whether (machine, session) is currently executing in an
-// unattended or non-owner context (scheduled round, external watch wake,
-// handover, inbox, page routine, or guest conversation). A scheduled prompt
-// still identifies the current turn after a restart clears the live round.
+// unattended, non-owner, or unverifiable context (scheduled round, external watch wake,
+// handover, inbox, page routine, guest conversation, or non-interactive/unknown turn).
 func (c *Component) IsUnattended(ctx context.Context, machine, session string) bool {
-	return c.recurringCallUnattended(ctx, machine, session) || c.lastTurnScheduled(ctx, machine, session)
+	return c.recurringCallUnattended(ctx, machine, session) || c.TurnProvenance(ctx, machine, session) != TurnInteractive
 }
 
 // recurringCallUnattended checks live activity only. verifiedOwnerTurn calls
@@ -169,14 +168,16 @@ func (c *Component) verifiedOwnerTurn(ctx context.Context, machine, session stri
 		return nil, false
 	}
 	var res struct {
-		Items []proto.Item `json:"items"`
+		Items    []proto.Item `json:"items"`
+		Partial  bool         `json:"partial"`
+		Fallback bool         `json:"fallback"`
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := c.host.Call(cctx, machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": session, "turns": 1, "lazy_images": true}, &res); err != nil {
 		return nil, false
 	}
-	if len(res.Items) == 0 || len(res.Items) >= sharedelegation.HandoffTurnMost {
+	if res.Partial || res.Fallback || len(res.Items) == 0 || len(res.Items) >= sharedelegation.HandoffTurnMost {
 		return nil, false
 	}
 	if scheduledTurn(res.Items) {
@@ -324,6 +325,7 @@ type taskDefinitionSnapshot struct {
 	Space              string        `json:"space,omitempty"`
 	Facts              bool          `json:"facts,omitempty"`
 	WakeOn             *TaskWakeOn   `json:"wake_on,omitempty"`
+	Visitor            bool          `json:"visitor,omitempty"`
 }
 
 func canonicalTaskDefinition(t Task) []byte {
@@ -367,6 +369,7 @@ func canonicalTaskDefinition(t Task) []byte {
 		Space:              t.Space,
 		Facts:              t.Facts,
 		WakeOn:             t.WakeOn,
+		Visitor:            t.Visitor,
 	})
 	return raw
 }
@@ -396,6 +399,11 @@ func scheduleConsentSummary(l i18n.Lang, loc *time.Location, req recurringConsen
 	lines := []string{
 		i18n.T(l, key, i18n.Args{"title": title, "schedule": schedule, "push": pushLabel}),
 	}
+	if id := req.Candidate.ExecutionMachineID; id != "" {
+		lines = append(lines, "execution_machine_id: "+id)
+	} else if req.Previous != nil && req.Previous.ExecutionMachineID != "" {
+		lines = append(lines, `execution_machine_id: "" (inherit)`)
+	}
 	if promptSummary := textfmt.Clip(textfmt.OneLine(req.Candidate.Prompt), 160); promptSummary != "" {
 		lines = append(lines, i18n.T(l, "assistant-schedule.consent_prompt", i18n.Args{"prompt": promptSummary}))
 	}
@@ -407,28 +415,30 @@ func scheduleConsentSummary(l i18n.Lang, loc *time.Location, req recurringConsen
 
 func scheduleConsentToolInput(loc *time.Location, req recurringConsentRequest) json.RawMessage {
 	type taskSummary struct {
-		ID       string        `json:"id,omitempty"`
-		Title    string        `json:"title,omitempty"`
-		Schedule string        `json:"schedule,omitempty"`
-		Enabled  bool          `json:"enabled"`
-		Push     string        `json:"push,omitempty"`
-		Inbox    string        `json:"inbox,omitempty"`
-		Tier     string        `json:"tier,omitempty"`
-		Until    string        `json:"until,omitempty"`
-		Prompt   string        `json:"prompt,omitempty"`
-		RunIf    *RoutineCheck `json:"run_if,omitempty"`
+		ExecutionMachineID string        `json:"execution_machine_id"`
+		ID                 string        `json:"id,omitempty"`
+		Title              string        `json:"title,omitempty"`
+		Schedule           string        `json:"schedule,omitempty"`
+		Enabled            bool          `json:"enabled"`
+		Push               string        `json:"push,omitempty"`
+		Inbox              string        `json:"inbox,omitempty"`
+		Tier               string        `json:"tier,omitempty"`
+		Until              string        `json:"until,omitempty"`
+		Prompt             string        `json:"prompt,omitempty"`
+		RunIf              *RoutineCheck `json:"run_if,omitempty"`
 	}
 	summarize := func(t Task) taskSummary {
 		s := taskSummary{
-			ID:       t.ID,
-			Title:    t.Label(),
-			Schedule: RuleText(t, loc),
-			Enabled:  t.Enabled,
-			Push:     t.Push,
-			Inbox:    t.Inbox,
-			Tier:     t.Tier,
-			Prompt:   t.Prompt,
-			RunIf:    t.RunIf,
+			ExecutionMachineID: t.ExecutionMachineID,
+			ID:                 t.ID,
+			Title:              t.Label(),
+			Schedule:           RuleText(t, loc),
+			Enabled:            t.Enabled,
+			Push:               t.Push,
+			Inbox:              t.Inbox,
+			Tier:               t.Tier,
+			Prompt:             t.Prompt,
+			RunIf:              t.RunIf,
 		}
 		if !t.Until.IsZero() {
 			s.Until = t.Until.In(loc).Format("2006-01-02 15:04")

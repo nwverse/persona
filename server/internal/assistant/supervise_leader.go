@@ -57,6 +57,18 @@ func (s *Service) supervises(ctx context.Context, id string) bool {
 	return role.IsMain() || role.IsLeader()
 }
 
+// An appointed lead owns new plans for its own space. Without a seat,
+// routine and unsupervised spaces keep the conversation's existing ownership.
+func (s *Service) spacePlanOwner(ctx context.Context, conversation string) string {
+	if slug, known := s.conversationSpace(ctx, conversation); known && slug != "" {
+		p := s.spaceProfile(ctx, slug)
+		if p.SupervisionPolicy == "space_lead" {
+			return p.SupervisorID
+		}
+	}
+	return conversation
+}
+
 // defaultPlanSupervisor assigns a direction lead or live assistant side conversation its own plans, and otherwise uses
 // main. A task leader's workers and active reporting conversations retain their specialized topology.
 func (s *Service) defaultPlanSupervisor(ctx context.Context, conversation, parent string) (string, bool) {
@@ -70,7 +82,7 @@ func (s *Service) defaultPlanSupervisor(ctx context.Context, conversation, paren
 		return "", false
 	}
 	if s.liveSideSupervisor(ctx, conversation) {
-		return conversation, true
+		return s.spacePlanOwner(ctx, conversation), true
 	}
 	main := s.settings(ctx).Main
 	return main, main != ""
@@ -129,8 +141,8 @@ func (s *Service) effectiveSupervisor(ctx context.Context, cfg Settings, t Todo)
 // plannedLead is the direction lead that handed out t with task_plan before the supervisor source was recorded: the
 // lead its saved plan task named, else the lead conversation it came from ("a task from conversation X", Origin).
 // "" when neither is a lead now.
-func (s *Service) plannedLead(ctx context.Context, t Todo) string {
-	if p, err := s.loadPlan(ctx, t.PlanID); err == nil {
+func (s *Service) plannedLead(ctx context.Context, t Todo, plans map[string]*TaskPlan) string {
+	if p := plans[t.PlanID]; p != nil {
 		for _, task := range p.Tasks {
 			if task.TodoID == t.ID && s.supervisionRoleOf(ctx, task.Supervisor).IsLeader() {
 				return task.Supervisor
@@ -153,17 +165,15 @@ func (s *Service) plannedLead(ctx context.Context, t Todo) string {
 // leaders' workers, explicit transfers and tasks other conversations planned keep their recorded supervisor.
 func (s *Service) backfillPlanSupervisors(ctx context.Context) {
 	cfg := s.settings(ctx)
-	todos := s.todosOf(ctx, "*")
+	todos := trackedTodoHeaders(&s.todos, func(t *Todo) bool { return t.Supervision != nil && !t.Supervision.assigned() })
+	plans, _ := loadTodoPlans(ctx, s, todos)
 	moved := map[string]map[string]bool{} // former supervisor → the tasks the lead took back
 	for _, t := range todos {
-		if t.Supervision == nil || t.Supervision.assigned() || t.PlanID == "" && t.Origin == "" {
-			continue
-		}
 		old := t.Supervision.Supervisor
 		if _, _, worker := parseLeaderRef(old); worker {
 			continue
 		}
-		lead := s.plannedLead(ctx, t)
+		lead := s.plannedLead(ctx, t, plans)
 		if lead == "" || t.PlanID == "" && old == lead && len(t.Agents) == 0 {
 			continue // a direction to-do with no Agent yet stays unmarked; no-plan Agent work still needs its source
 		}
@@ -269,10 +279,10 @@ func (s *Service) rehomeQueuedSupervision(ctx context.Context, old string, ids m
 // keep their special target; unmarked legacy tasks retain their compatibility policy. Task
 // leaders' Agent-supervised workers are handled by leaderRoute before this function.
 func (s *Service) digestTo(ctx context.Context, cfg Settings, g superviseSignal) string {
-	if g.Kind == sigLeaderStuck {
+	if g.Kind == sigLeaderStuck || g.Kind == sigLeaderDown || g.Kind == sigDirectionIdle {
 		return cfg.Main
 	}
-	if (g.Kind == sigAgentSendReplies || g.TaskResultID != "") && g.To != "" {
+	if (g.matterWake() || g.BgJob != nil || g.Kind == sigAgentSendReplies || g.TaskResultID != "") && g.To != "" {
 		return g.To
 	}
 	if t, ok := s.todoNow(g.Todo); ok && t.isConcern() && (g.Kind == sigParentCloseout || g.Kind == sigPRMerged) {
@@ -343,7 +353,7 @@ func (s *Service) runtimeSupervisorFallback(ctx context.Context, cfg Settings) s
 // digestConversation resolves the notification recipient for immediate delivery and queue drains.
 // Outside directions have no conversation. Main receives their signals without taking ownership of the task.
 func (s *Service) digestConversation(ctx context.Context, cfg Settings, g superviseSignal, to string) string {
-	if (g.Kind == sigAgentSendReplies || g.TaskResultID != "") && g.To != "" {
+	if (g.matterWake() || g.BgJob != nil || g.Kind == sigAgentSendReplies || g.TaskResultID != "") && g.To != "" {
 		if s.sideDigestWaits(ctx, cfg, g.To) {
 			return ""
 		}
@@ -408,15 +418,17 @@ func askedIn(list []prompts.SuperviseEntry) bool {
 }
 
 // escalateToMain tells the main conversation that leader task t needs the user (task_review needs_user from its leader):
-// why, and the option the leader recommends. The user's decision card goes out as for any needs_user.
-func (s *Service) escalateToMain(ctx context.Context, by string, t Todo, round int, why, recommend string) {
+// why, and the option the leader recommends. The user's decision card goes out as for any needs_user. held marks a
+// decision that is still held for the briefing with no phone push or card (#33596), so the digest renders the
+// can-wait variant instead of saying a card was sent.
+func (s *Service) escalateToMain(ctx context.Context, by string, t Todo, round int, askedAt time.Time, why, recommend string, held, heldTimeout bool) {
 	seat, _ := s.activeSupervisor(ctx, by)
 	if s.privateSupervisor(ctx, seat.Space) {
 		why, recommend = sigEscalated, ""
 	} else if seat.IsSpace() {
 		why = "[space:" + seat.Space + "] " + why
 	}
-	s.signal(superviseSignal{Todo: t.ID, Kind: sigEscalated, RaisedBy: by, SpaceSlug: seat.Space, To: s.settings(ctx).Main, Key: fmt.Sprintf("needs_user@%d@%s", round, time.Now().UTC().Format(time.RFC3339Nano)),
+	s.signal(superviseSignal{Todo: t.ID, Kind: sigEscalated, DecisionAskedAt: askedAt, RaisedBy: by, SpaceSlug: seat.Space, To: s.settings(ctx).Main, Held: held, HeldTimeout: heldTimeout, Key: fmt.Sprintf("needs_user@%d@%s", round, time.Now().UTC().Format(time.RFC3339Nano)),
 		Detail: clip(oneLine(why), 200), Ask: clip(oneLine(recommend), 200)})
 }
 
@@ -554,7 +566,7 @@ func (s *Service) leaderCandidateSession(ctx context.Context, cfg Settings, id s
 		if !ok || !c.Assistant || c.Archived || c.IsDeleted() {
 			return proto.Session{}, false
 		}
-		if c.Origin == OriginMeeting || isMeetingRoomCwd(c.Cwd) || s.isGuest(ctx, machine, id) {
+		if c.Origin == OriginMeeting || isMeetingRoomCwd(c.Cwd) || s.isGuest(ctx, machine, id) || isRouterSessionRestricted(ctx, s, id) {
 			return proto.Session{}, false
 		}
 		c.MachineID = cmp.Or(c.MachineID, machine)
@@ -611,6 +623,9 @@ func (s *Service) leaderList(ctx context.Context, cfg Settings, in []string) ([]
 		if id == cfg.BackgroundSupervisor {
 			return nil, errors.New("the background supervisor is built in and follows up the tasks no leader supervises: a leader is another side conversation")
 		}
+		if err := checkNotRouterRole(ctx, s, id, "a direction leader"); err != nil {
+			return nil, err
+		}
 		if d := s.directionOf(id); d != nil && d.Outside != nil {
 			list = append(list, id) // a created conversationless direction survives whole-list edits
 			continue
@@ -654,7 +669,7 @@ func (s *Service) endSessionCards(machine, session string, only ...string) {
 	s.fleet.mu.Unlock()
 	s.larkModule().AskDetached(ids, resumeGrace)
 	for _, id := range ids {
-		if s.endPreparedByID(id, "cancelled", "The conversation that owned this approval ended; nothing changed.") {
+		if resolveFlow.EndPreparedByID(resolvePortFor(s), id, "cancelled", "The conversation that owned this approval ended; nothing changed.", "") {
 			continue
 		}
 		s.recordEnd(id, "cancelled", nil)

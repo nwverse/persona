@@ -194,7 +194,7 @@ extension AppModel {
         case .knowledgeEntry(let kind, let id):
             guard hubLevel else { return nil }
             return .sheet(.knowledge(KBEntry(kind: kind, id: id, name: id, relevance: 0)))
-        case .machine(let id):
+        case .machine(let id), .machineTerminal(let id):
             return .sheet(.machine(MachineRef(group: group, id: id)))
         case .extensionPage(let ext, let ui, let state):
             return openExtension(ExtensionSystemLink(owner: ext, ui: ui, group: group, state: state)) ? .opened : nil
@@ -270,7 +270,14 @@ extension AppModel {
         case "agents": [.agents]
         case "appearance": [.appearance]
         case "channels": [.channels] + (item.map { [.channel($0)] } ?? [])
-        case "connectors": item.map { [.connector($0)] } ?? []
+        case "connectors":
+            switch item {
+            case "mail": [.mail()]
+            case "feishu": [.feishu()]
+            case "feishu-bot": [.feishuBot]
+            case let id?: [.connector(id)]
+            case nil: []
+            }
         case "sources": [.inboxSources]
         case "extensions": [.plugins]
         case "notifications": [.notifications]

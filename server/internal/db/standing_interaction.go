@@ -13,7 +13,7 @@ import (
 // FinishStandingInteraction commits the authorization's answer and its task decision together before the hook hears it.
 // Locking the registry row orders this transaction against revocation, including writers in another manager process.
 func (d *DB) FinishStandingInteraction(ctx context.Context, setting, grant string, ix proto.Interaction, resolution proto.Resolution, decision TodoDecisionRow, taskUpdatedAt time.Time) error {
-	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	return d.fencedWriteTx(ctx, "interactions", func(ctx context.Context, tx pgx.Tx) error {
 		var raw []byte
 		if err := tx.QueryRow(ctx, `SELECT value FROM settings WHERE key = $1 FOR SHARE`, setting).Scan(&raw); err != nil {
 			return err
@@ -46,7 +46,7 @@ func (d *DB) FinishStandingInteraction(ctx context.Context, setting, grant strin
 				return errors.New("standing authorization task changed or closed")
 			}
 		}
-		payload, err := json.Marshal(ix)
+		payload, err := interactionPayload(ix)
 		if err != nil {
 			return err
 		}

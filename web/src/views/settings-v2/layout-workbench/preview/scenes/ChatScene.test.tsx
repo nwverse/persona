@@ -7,6 +7,11 @@ import {
   uIPlacementScope, uIPlacementSlotID, type UIPlacementBucket,
 } from "../../../../../lib/ui-placements-wire";
 import { resolveComposerLayout } from "../../../../chat/composer-layout/resolve";
+import {
+  MESSAGE_FOOTER_DEFAULTS,
+  MESSAGE_FOOTER_ENTRY_IDS,
+  resolveMessageFooterPlacements,
+} from "../../../../chat/message-footer-placements";
 import { createWorkbenchProjection, selectFeedDomains, withNavigationPreferences } from "../../projection";
 import { ChatScene } from "./ChatScene";
 
@@ -51,4 +56,155 @@ it.each(["regular", "compact"] as const)("uses the runtime's negotiated %s docks
   expect(scene.querySelector('[data-ui-ghost="true"][data-ui-placement="core/composer.status-source"]')).not.toBeNull();
   expect(bar.querySelector('[data-context-variant], [data-ui-ghost="true"]')).toBeNull();
   expect(scene.querySelector('[data-ui-placement="core/composer.status-quota"]')).toBeNull();
+});
+
+it("renders core/message.background-activity as a clean redirect anchor to the Background & Timeline scene without legacy expanded preview (#37328 Slice 3)", async () => {
+  const { act } = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const { initI18n, t } = await import("../../../../../i18n");
+  const scope = uIPlacementScope("web:regular");
+  const region_id = uIPlacementRegionID("core/message.process-blocks");
+  const bgId = uIPlacementID("core/message.background-activity");
+  const binding = { hosts: ["web"] };
+  const buildRegions = (visibility: "hidden" | "pinned") => {
+    const sheet: UIPlacementBucket[] = [{
+      scope,
+      region_id,
+      entries: [
+        { id: bgId, binding, visibility },
+        { id: uIPlacementID("core/message.thinking-block"), binding, visibility: "pinned" },
+        { id: uIPlacementID("core/message.work-steps"), binding, visibility: "pinned" },
+        { id: uIPlacementID("core/message.answer-body"), binding, visibility: "pinned" },
+        { id: uIPlacementID("core/message.turn-sources"), binding, visibility: "pinned" },
+        { id: uIPlacementID("core/message.turn-changes"), binding, visibility: "pinned" },
+      ],
+    }];
+    const source: PublicPlacements = {
+      layout: {
+        owner: { kind: "hub_public", hub_scope: "test", manager_id: uIPlacementManagerID("owner") },
+        revision: uIPlacementRevision("rev-bg"),
+        baseline: sheet,
+        overrides: [],
+      },
+      effective: sheet,
+      recommendation: { digest: "catalog", baseline: sheet },
+    };
+    return withNavigationPreferences(createWorkbenchProjection(source)(scope, "regular"), [], false).regionsById;
+  };
+
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const onSelectItem = vi.fn();
+  try {
+    for (const lang of ["zh-Hans", "en", "ja"] as const) {
+      await initI18n(lang);
+      for (const visibility of ["hidden", "pinned"] as const) {
+        await act(async () => {
+          root.render(
+            <ChatScene
+              formFactor="regular"
+              chatLogicalWidth={820}
+              regionsById={buildRegions(visibility)}
+              activeRegionId={region_id}
+              focusedItemId={null}
+              showHidden={false}
+              onSelectZone={vi.fn()}
+              onSelectItem={onSelectItem}
+            />,
+          );
+        });
+        const anchorBtn = host.querySelector<HTMLButtonElement>('[data-testid="uil-preview-background-activity"]')!;
+        expect(anchorBtn, `${lang}:${visibility}`).not.toBeNull();
+        expect(anchorBtn.dataset.bgActivityRedirect).toBe("true");
+        expect(anchorBtn.textContent).toContain(t("settings-ui-layout.timeline_redirect_anchor_label"));
+        expect(anchorBtn.textContent).toContain(t("settings-ui-layout.timeline_redirect_anchor_action"));
+        expect(host.querySelector('[data-testid="uil-preview-background-activity-expanded"]')).toBeNull();
+
+        await act(async () => { anchorBtn.click(); });
+        expect(onSelectItem).toHaveBeenLastCalledWith("core/message.process-blocks", "core/message.background-activity", anchorBtn);
+      }
+    }
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    await initI18n("zh-Hans");
+  }
+});
+
+it("counts adopted footer pins before context filtering and exempts unadopted defaults from a zero limit", async () => {
+  const { initI18n } = await import("../../../../../i18n");
+  await initI18n("en");
+  const scope = uIPlacementScope("web:regular");
+  const regionId = uIPlacementRegionID("core/message.footer");
+  const binding = { hosts: ["web"] };
+  const buildSource = (adopted: readonly string[], limit: number): PublicPlacements => {
+    const bucket: UIPlacementBucket = {
+      scope,
+      region_id: regionId,
+      limit,
+      entries: adopted.map((id) => ({ id: uIPlacementID(id), binding, visibility: "pinned" })),
+    };
+    return {
+      layout: {
+        owner: { kind: "hub_public", hub_scope: "test", manager_id: uIPlacementManagerID("owner") },
+        revision: uIPlacementRevision("rev-footer-limit"),
+        baseline: [bucket],
+        overrides: [],
+      },
+      effective: [bucket],
+      recommendation: {
+        digest: "footer-defaults",
+        baseline: [{
+          scope,
+          region_id: regionId,
+          entries: MESSAGE_FOOTER_ENTRY_IDS.map((id) => ({
+            id: uIPlacementID(id),
+            binding,
+            visibility: MESSAGE_FOOTER_DEFAULTS[id],
+          })),
+        }],
+      },
+    };
+  };
+  const renderFooter = (source: PublicPlacements) => {
+    const { regionsById } = withNavigationPreferences(createWorkbenchProjection(source)(scope, "regular"), [], false);
+    const scene = document.createElement("div");
+    scene.innerHTML = renderToStaticMarkup(
+      <ChatScene
+        formFactor="regular"
+        chatLogicalWidth={820}
+        regionsById={regionsById}
+        activeRegionId={regionId}
+        focusedItemId={null}
+        showHidden={false}
+        onSelectZone={vi.fn()}
+        onSelectItem={vi.fn()}
+      />,
+    );
+    return scene.querySelector<HTMLElement>('[data-uil-slot="core/message.footer"]')!;
+  };
+
+  // translate is inactive on the sample reply and leaves the inline bar only after it has spent the fourth slot.
+  const fullAdoption = buildSource([
+    "core/message.copy", "core/message.fork", "core/message.quote",
+    "core/message.translate", "core/message.turn-usage",
+  ], 4);
+  const fullResolved = resolveMessageFooterPlacements(fullAdoption, "regular");
+  expect(fullResolved.visibility["core/message.turn-usage"]).toBe("more");
+  const fullFooter = renderFooter(fullAdoption);
+  expect(fullFooter.querySelector('[data-ui-placement="core/message.turn-usage"]')).toBeNull();
+  expect(fullFooter.querySelector('[data-ui-placement="core/message.copy"]')).not.toBeNull();
+
+  // With limit 0 only adopted pins spill; the untouched fork/quote/usage defaults stay exposed.
+  const partialAdoption = buildSource(["core/message.copy"], 0);
+  const partialResolved = resolveMessageFooterPlacements(partialAdoption, "regular");
+  expect(partialResolved.visibility["core/message.copy"]).toBe("more");
+  expect(partialResolved.visibility["core/message.fork"]).toBe("pinned");
+  const partialFooter = renderFooter(partialAdoption);
+  expect(partialFooter.querySelector('[data-ui-placement="core/message.copy"]')).toBeNull();
+  expect(partialFooter.querySelector('[data-ui-placement="core/message.fork"]')).not.toBeNull();
+  expect(partialFooter.querySelector('[data-ui-placement="core/message.quote"]')).not.toBeNull();
+  expect(partialFooter.querySelector('[data-ui-placement="core/message.turn-usage"]')).not.toBeNull();
+  await initI18n("zh-Hans");
 });

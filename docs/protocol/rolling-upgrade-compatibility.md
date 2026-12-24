@@ -10,9 +10,12 @@ that would disconnect clients. Web, Android, HarmonyOS, iOS and native macOS all
 The Apple declarations are in [RequestClientMetadata.swift](../../apple/Shared/RequestClientMetadata.swift)
 and [HubCompatibility.swift](../../apple/Mac/Sources/PersonaMacKit/HubCompatibility.swift).
 
-`min_hub_protocol = 1` keeps these clients compatible with an N-1 Hub. The Hub still advertises `Protocol = 1`
-and leaves `MinClientProtocol = 0`, so older clients remain admitted. Raising `MinClientProtocol` to `2` and
-removing the legacy server fields require a separate cutover after real upgrade checks on all five clients.
+`min_hub_protocol = 1` keeps these clients compatible with an N-1 Hub. The Hub still advertises `Protocol = 1`.
+The verified stable bridge `v0.20.0` carries protocol 2 on all five clients; the release that retires the legacy
+server shells therefore sets `MinClientProtocol = 2` and pins `recommended_bridge` to `v0.20.0`. A client that
+declares protocol 1 or omits the declaration is refused with `409 app_too_old`; protocol 2 is admitted. The
+database read/write generation floors and cutover declarations are unchanged and must not be raised in the same
+release.
 
 ## Retirement checks
 
@@ -45,10 +48,46 @@ configuration, deployed clients, third-party integrations, private scripts and r
 For each required check, record an `evidence` entry with the matching `check` and an HTTPS `url` to the
 reviewed result. Reviewers verify the evidence itself. An empty scan alone cannot establish readiness.
 
+A provider can additionally declare `fallback_consumers`: selectors for the literal call points old clients
+keep using as a legacy-Hub fallback, each with `min_supported_hub_protocol` and an explicit `files` list of
+the reviewed repository files that contain that fallback call point. A fallback hit is subtracted from the
+blocking consumers only while the compiled Hub protocol lies inside the declared window
+(`min_supported_hub_protocol <= protocol`), and only when the same selector (`match` and `value`) matches at
+the same location inside one of the declared files; the inventory prints the protected locations separately.
+The scope is exact, not tree-wide: a new occurrence of the same route, key or symbol in an undeclared file
+still blocks removal, as does a different consumer selector matching the same line or file (including a
+different `config-key` in the same file). A declared `files` entry that does not exist or no longer matches
+the selector fails the ledger, so a typo cannot silently narrow the exemption. A window whose floor is ahead
+of the current protocol protects nothing. This is only a precise exemption for a reviewed fallback path, never
+a blanket `consumers` waiver.
+
 Once all conditions hold and no consumers remain, remove only the named providers in a reviewed change.
 Set `state` to `removed`, record the release in `removed_in` and keep the selectors to block reintroduction.
 The guard compares with the merge base and follows Git file renames under the same ID. Keep runtime
 preflight rules separate from this source audit.
+
+### Node shim classes and the N-1 exit condition (#33387)
+
+Wave 6 separates node-root compatibility shells into two classes. **B-class** shells are zero-conflict pure
+aliases or forwarders to an extracted leaf package; once every internal and test call site binds the leaf, they
+are deleted in the same refactor (W6-5 removed the generated Cursor alias surface, the AGY account forwarders
+and the Orca close forwarders). A file that instead performs a structural type conversion or resolves node-only
+context stays in the root even though it imports the leaf (`portscan_shim.go`, `claudepeer.go`).
+
+**A-class** shells preserve an actual N-1 runtime or on-disk contract and are not refactor targets. The `v1`
+record import and the hub/manager legacy deployment path (`devices/deploy_legacy.go`, the node-update legacy
+drain and busy-refusal flow) remain until BOTH hold: the fleet's oldest supported node is past the version that
+needs the legacy path (the V1 → V2 `session_host_v1` acceptance completes) AND the retirement ledger
+(`server/internal/upgrade/testdata/retirements.json`) records the provider with passing evidence and no
+consumers. Only then is the A-class provider removed in a reviewed change, with its ledger entry set to `removed`;
+a Wave 6 cleanup must not delete or weaken it to shrink the root package.
+
+The `assistant.todos-v2-boolean`, `assistant.integrations-v2-boolean`, `assistant.settings-v2-boolean`,
+`assistant.expected-todos-v2` and `assistant.expected-integrations-v2` shells are removed in `v0.21.0`
+together with the protocol-2 client floor. The L3 `Settings` fields, the six `todos_v2_*` attention
+preferences and the Node `assistant.prepare` `settings_v2` signal for nodes that have not advertised the
+settings-skill default are retained and recorded in `keep`. The mixed `/api/v1/todos` collection and
+`tasks_kernel` keep their own retirement tracks.
 
 ## Persona chat totals (#26180)
 
@@ -204,6 +243,14 @@ the node answers from the sending tool calls in the transcripts on its disk (its
 | Timeout, a search stopped at its deadline, another error | As an older node for that computer's lines, and the computer is named under `incomplete`. |
 | A line under six runes asked with `delivered` (#28730), and a node before it | The node ignores the field and counts every call in the short lookback carrying the words: a short line may be taken for an Agent's, never the other way round. A node before it does not look its own short lines up either, so the manager judges them `unverified` and keeps none until that node is updated. |
 
+### Antigravity automatic compaction quota (#19409)
+
+A new node asks for `agy_idle_quotas` in `state.load`. Only a manager supporting revision-checked writes returns
+the object with the machine's current revision and account scopes. Only then may the node call
+`state.agy_idle_quotas`. A stale revision returns the current state and denies the attempted reservation. An older
+node never asks for the field. With an older manager the node keeps cooldowns and recovery pacing in memory for
+that connection, so a restart loses those limits until both sides are upgraded.
+
 ### Sessions started by Persona
 
 A manager sends the boolean `persona_started_sessions_only` in `node.configure` only to nodes that announce the
@@ -352,7 +399,7 @@ pure mapping `compat.FoldInnerCall` / `FoldCanonicalName` and builds the card fr
 arguments: the card title resolves through the hub's normal Persona-tool title catalog and the risk/decision
 classification sees the original action. The same canonical mapping is applied at the other display/tracking
 sites named in the design — tool-view correlation (`node/tool_views.go`), runtime permission interactions
-(`node/runtimes_events.go`) and the Codex live-tool reader (`node/codex_live_tools.go`) — with safe fallback for
+(`node/runtimes_events.go`) and the Codex live-tool reader (`node/codex_live_tools_shim.go`) — with safe fallback for
 empty names or non-object arguments.
 
 For an Agent session, choosing "Always" on such a card records only `foldGrants[sessionID][innerName]` in the
@@ -447,6 +494,59 @@ when the manager first saw the orphan, reset by a restart.
 | New manager, older client | `idle` is an unknown optional key and is ignored: the client shows the phase alone (idle, "Open"), as before. A reason this build does not know decodes to its unknown and shows the phase alone. `orphaned.since` is optional on every client (web ignores it; iOS and Android decode it as optional). |
 | Older manager, new client | No `idle` arrives: the phase alone, as before. |
 | Manager restart | `idle.since` and `orphaned.since` are read from stored facts, so a restart does not move them; what nothing stored says stays absent. |
+
+### Waiting tasks' cards beside the task list (#39368)
+
+`GET /api/v1/tasks?cards=waiting` adds `cards` to the answer ([todos.md](../assistant/todos.md), "Core Task read API").
+No capability names it: a reader looks at what came.
+
+| Pair | Behavior |
+| --- | --- |
+| New hub and manager, new web | The waiting rows are drawn from the cards; no detail is read to fill in the list. |
+| Older hub or manager, new web | The unknown parameter is ignored and no card comes: the web reads the details of up to 30 waiting tasks, as before. In a merged list only the older manager's tasks are read so. |
+| New hub and manager, older web, iPhone or Android | They do not ask, and the answer is the one they had. |
+
+### Why a working task works and what a needs-you task asks (#38669)
+
+Core Task summaries add two optional objects beside `idle`: `working: {reason, since?}` on a working task (`starting`,
+`running`, `background`, `reviewing`) and `needs: {kind, since?}` on a needs_you task (the kind of its most urgent ask)
+(`schema/wire/task-core.schema.json`, `CoreTaskWorking`, `CoreTaskNeeds`). No phase value is added: a task whose
+Agent is starting is still `working`.
+
+| Pair | Behavior |
+| --- | --- |
+| New manager, new client | The Tasks page can say "Starting the Agent", "Checking the result" or "Approve its plan" instead of the phase alone. |
+| New manager, older client | `working` and `needs` are unknown optional keys and are ignored: the phase alone, as before. A reason or kind this build does not know decodes to its unknown and shows the phase alone. |
+| Older manager, new client | Neither arrives: the phase alone, as before. |
+| Older hub, new manager | The hub's merged list (`internal/hub/federation`) decodes each manager's rows into its own type, so it drops `working` and `needs` until it is updated: the phase alone, as before. |
+| A new ask kind in the To-dos view | The manager leaves `needs` out until `CoreTaskNeedsKind` lists the kind; a test holds the two lists equal. |
+
+### Who a task's plan names before an Agent works on it (#38647)
+
+`GET /api/v1/tasks/{id}` adds an optional `planned_run: {machine_id, runtime, model?}` to the task
+(`schema/wire/task-core.schema.json`, `TaskPlannedRun`): the launch the manager resolved when it made the plan. Only the
+detail has it. The list would need one more read of the plans, and neither page that says it draws it from a list.
+
+| Pair | Behavior |
+| --- | --- |
+| New manager, new client | A task nobody has started says who will do it: the Agent, its model when the plan names one, and the computer. |
+| New manager, older client | `planned_run` is an unknown optional key and is ignored. |
+| Older manager, new client | It does not arrive: the page says only why the task has not started. The web side panel still reads a plan it has loaded. |
+| An extension's token | It is not sent. |
+
+### When the owner last looked and whose subtask a task is (#39005)
+
+Core Task summaries add two optional scalars (`schema/wire/task-core.schema.json`, `TaskSummary`): `seen_at`, with the
+meaning and format it already has on `TaskWritten` and on the task detail, and `part_of`, the parent task's id on a
+subtask. The task detail embeds the summary, so it gains `part_of` too. No capability is named for them.
+
+| Pair | Behavior |
+| --- | --- |
+| New manager, new client | The client can tell a finished task nobody opened from one already looked at, and can place a subtask under its parent. |
+| New manager, older client | A client that does not know the keys ignores them, as before. A web build from before #38519 reads its rows from the to-do list and does not change. One with #38519 copies the whole summary onto the row, where its existing code reads both keys: once the manager sends them, subtasks gather under their parent and a task already looked at is no longer marked new. |
+| Older manager, new client | Neither arrives. The client keeps the fallback it had: a missing `seen_at` does not prove that nobody looked, and a missing `part_of` does not prove that the task has no parent. |
+| Older hub, new manager | The hub's merged list decodes each manager's rows into its own type, so it drops both until it is updated: the fallback, as before. A read of one manager's list passes them through. |
+| An extension's token | `part_of` is left out when the parent is not among the tasks that token is shown, so the row reads like one with no parent. |
 
 ### Searching the Tasks list (#24893)
 
@@ -637,6 +737,13 @@ shell helpers could send the Chinese placeholder `默认` instead. Every client 
 empty model: the launcher's own default applies, its existing localized Default presentation is used, and no placeholder
 is sent as a model pick. Explicit model IDs are unchanged in both directions.
 
+### The main chat picker's held launcher list (#35317)
+
+After an ordinary `launchers.list` read times out, the hub asks the node again with `cache_only:true` for its last
+completed list, bounded to a tenth of the sync timeout. A node from before `cache_only` ignores the flag and runs a
+normal read, so the hub waits out that bound and falls back to its stored snapshot as before; the own-service window
+keeps its own share either way. Newer nodes answer with no shell wait. No client sees a field change.
+
 ### Managed channel bindings (#18185)
 
 A managed channel no longer binds runtimes: it declares `endpoints` (`{protocol, base_url?, api?}`) and a
@@ -645,6 +752,17 @@ stored before may still carry `bindings` (`proto.LegacyChannelBinding`) and bare
 reads each binding's alias as the name of its runtime or direct API, its Base URL as its protocol's endpoint address,
 and a bare name as `{protocol}`, and never writes `bindings` again. Older computers and `personad launch <alias>` keep
 seeing one managed launcher per runtime and direct API (the channel's `aliases`, read-only), named as before.
+
+### Channel runtime settings and alias views
+
+A channel save takes `runtime_settings` (docs/assistant/execution-spec.md "Runtime settings"), and every launcher view
+carries `channel` for a channel's alias.
+
+| Combination | Behavior |
+| --- | --- |
+| Older client, new hub | It sends no `runtime_settings`: every stored setting stays, including the tuning of launchers folded in before. Its `bindings` keep the settings of their slots, as they kept a folded launcher's. It ignores `channel`, `runtime_settings` and `removed_models` in what it reads. A model list it saves without a model the owner removed keeps that model removed. |
+| New client, older hub | `GET /launchers` has no `channel`, so the Web shows an alias as before and the hub's refusal of its edit (`err_alias_read_only`) still offers the way to the channel. The channel view lists no `runtime_settings`, so the editor shows no Claude Code section; the Models section works, and a refresh may bring back a model the owner removed. |
+| New hub rolled back to an older one | The older hub reads alias names without the fields it does not know (the subagent model and its force, the tier models, max context, the `[1m]` opt-out), so its aliases start without them, and its first channel change writes the catalog back without them or `discovery_removed`; a refresh there brings removed models back. The default model, effort, small model, compact window and arguments stay. Set the others again after rolling forward, or roll back to a channel ledger point saved before the rollback. |
 
 ### Extension event scopes (#19435)
 
@@ -976,6 +1094,23 @@ setting key: it is stored in the existing `navigation` record.
 | Older iPhone, web, Android or HarmonyOS client, new manager | They never read or send `tabs`. Their `PUT`s carry only the fields they change (`start`, `pages`, `overview`), so they cannot clear the pins. |
 | Any client, manager rolled back | The older manager reads the record without `tabs` and drops it at the next write; a newer iPhone falls back to its own copy, as with an older manager. |
 
+## Node compatibility boundaries (#33387)
+
+These boundaries serve operators who upgrade or restore a computer independently of its hub.
+Keep the fixtures while any supported upgrade, rollback or restore still has the consumer in the middle column.
+
+| Edge | Current consumer and behavior | Exit condition |
+| --- | --- | --- |
+| [Session import](../../server/internal/node/session_state_compat.go) | Restored pre-Postgres computers read `sessions.json` and send ordinary `state.put` events. A failed write keeps the source for retry. A completed upload archives it as `.migrated`. Corrupt input goes to `.corrupt`. | Retire when every supported restore source has hub-backed session state or a separate importer. Never delete old files during startup. |
+| [Built-in RPC names](../../server/internal/node/builtin_compat.go) | Hubs predating `builtin_programs` use `computer.*`, `browser.*` and five `connector.*` calls. The last group keeps its method name and the installed package's live lease takes priority. | Retire direct names when all supported hub versions use `plugin.node.call`, including after rollback. Keep connector names inside its payload. |
+| [MCP registration](../../server/internal/node/hub_capability_snapshot.go) | Older hubs and resumed launchers need the historical server identifier. The last confirmed snapshot seeds restart. A full handshake without `persona_contracts_v1` restores both names. Partial updates preserve the policy. | Drop the alias only after all supported hubs advertise the capability and resumable tool permissions use the canonical namespace. |
+| [Route translation](../../server/internal/node/route_compat.go) | Older managers and single-route writers omit `route_epoch`. Supplied epochs are fenced against the canonical session. External runtimes receive their own session ID without manager lease fields. | Require the epoch only when every supported writer, including single-route calls, supplies it. Keep runtime translation until the runtime contract itself changes. |
+| [Closed task cleanup](../../server/internal/node/taskworkspace/local/worktree_reclaim.go) | Older managers send `worktree.reclaim` for a registered checkout on its exact task branch. The managed workspace deletion guard still applies. | Remove when all supported managers and outstanding cleanup requests use workspace receipts. |
+
+Regression coverage includes `TestLegacyStateRetryAndWireRoundTrip`, `TestBuiltinProgramsAnswerLikeTheirOldNames`,
+`TestConfigureHubFeaturesNarrowsSharedMCPConfig`, `TestRouteEpochCompatibilityAcrossVersions` and
+`TestNodeRouteEpochFencingOnResumeWakeAndAlias` in the node package.
+
 ## Start-defaults field convergence (#11719)
 
 The rule fields of `GET`/`PUT /api/v1/assistant/start-defaults` and of the nested `start_defaults` in `PUT /api/v1/assistant` converge on new names in #11719. This is extension-facing JSON, and the same structure is persisted in the Postgres settings, so dual-read must cover both live requests and already-stored policies.
@@ -1079,6 +1214,50 @@ going offline and a hub restart (D10 and D13 of `docs/plans/plan-derived-counts.
 | New node with older backup watchdog (disk drift) | Because the watchdog process is launched from the backup binary on disk, `BeginDrain` both marks `draining: true` in the marker and slides `deadline` forward while the draining resident is alive, so even an older backup binary that ignores `draining` never rolls back a live draining resident. Adopted external binaries (#15708) refresh only their adoption deadline and never create a backup or watchdog. |
 | Older client and new hub | `deploy_phase: "draining"` is an optional string alongside `deploying: true`; clients that do not know `"draining"` keep treating the machine as actively deploying until completion. |
 
+## Which turn runs a third-party message (`session.turn`, `duplicate`, #34444)
+
+Two additive node fields feed the manager's external-data taint (`server/internal/assistant/autonomy/taint`), with no
+capability, protocol version, table or migration. A node event `session.turn` (`nodeproto.EventSessionTurn`) says which
+message a conversation's turn runs, from a runtime that says so (headless Claude Code's `command_lifecycle`):
+`{session_id, client_msg_id?, once_id?, process, turn, joined?}` when turn `turn` of the process `process` opens with an
+input, or takes one in (`joined`), and `{session_id, process, turn, ended: true}` when it ends. The node numbers each
+process's turns in the order the process prints its lines, so an end that arrives late, or comes from another process
+of the same conversation, ends no newer turn's mark; an end that numbers no turn ends none. `{session_id,
+client_msg_id?, once_id?, held: true}` says a message the node held behind a turn for a compaction, or sent after a
+compaction ran, goes in now. `{session_id, client_msg_id?, once_id?, queued: true}` says a runtime took a message sent
+to it (`session.send`, from any runtime and any sender: an app's message too) as queued behind its running turn. For
+an app's message the node answered `queued`, as a node too old to report it would not, the hub tells the machine's
+manager (the one `session.user_spoke` goes to) in a hub → assistant event of its own, `session.input_queued
+{machine_id, session_id, client_msg_id?, once_id?, text?}` (`text` only for a message with neither id), never through
+`devices.notify`, which goes on to the node; the manager takes it as that node's `session.turn`. The
+`assistant.send` answer to a repeat under a `once_id` (made per conversation: the same id sent to another conversation
+is a new message), which replays its first send's receipt, carries `duplicate: true`. Where the node does not report
+which message each turn runs, the manager keeps a place in the line for each input with no third-party content: sent
+while a turn is seen running, when it is sent; sent while none is, when the node answers it `queued: true`
+(`assistant.send`, `session.send_once`, whose answer the hub passes on as the node gave it) or reports it queued,
+where its send stood (an input it knows no send of ahead of the line's first mark). That answer or report comes over
+another connection than the session list, so it may come after turn starts took the marks of messages sent after the
+input: the last mark they took comes back to the head of the line, from the turn that runs still or from one that
+ended. Until it comes, and for good where it never does, a third-party message's own turn can run without its mark.
+Only an answer saying the input was not queued takes a place out before a turn start takes it. A repeat's answer
+(`duplicate`, or the hub's `sent_before` for an id it sent already) is about its first send, which may still wait: the
+place stays unless it says that one was not queued. A held input's place goes to the head of the line when the node
+says it goes in. The same text sent again with no id is another input, and the answers to its sends come in the order
+they went. A place marks
+nothing: it carries no content taint. The queue a session row shows
+(`Session.Queued`) only keeps a mark: a turn end while it shows an input queued (within two hours) gives the mark back,
+and a shorter queue ends only the places behind the line's last mark, never one ahead of a mark.
+
+| Pair | Behavior |
+| --- | --- |
+| New node, new manager | A third-party message's mark goes to the turn the node says runs it, not to the turn at the head of the line, and ends with that turn's reported end; a held message's mark goes to the turn after the node writes it; an input the node reports queued keeps a place ahead of a third-party message sent after it; a repeat answered as a duplicate taints one turn at most. |
+| New node, older manager | The older manager ignores `session.turn` (its node-event switch has no case for it) and `duplicate` (an unknown answer field), and moves marks by the session list as before. |
+| Older node, new manager | No `session.turn` comes from the node and no answer says `duplicate`; the places of inputs sent while a turn is seen running, the `queued` answers the manager's own sends get, the hub's reports of the app's messages answered `queued` and the shown queue still keep a third-party message's mark for its own turn. An input no answer says is queued, sent while no turn is seen running, gets no place. |
+| New node, older hub | The node's own `queued` reports place the app's messages it names by id; one with no id gets no place (an older hub sends no `session.input_queued`). |
+| Older node, older hub, new manager | No word of an app's message or a once-only send answered `queued` reaches the manager (an older hub sends no `session.input_queued` and answers `session.send_once` with `{}`): such an input, sent while no turn is seen running, gets no place, as before. |
+| New hub, older manager | The older manager ignores `session.input_queued` (its hub-event switch has no case for it) and reads no `queued` from a `session.send_once` answer, as before. |
+| Node runtime that does not report its turns (Codex, interactive Claude Code, runtimes on the runtime socket, terminal panes) | Sends only `queued` and `held` reports (a Claude Code pane's send its transcript shows queued, an Antigravity CLI pane's its screen shows queued); its conversations' marks move by the session list, the places and the shown queue. A runtime that queues input without saying so (a Codex in a terminal pane with no app-server route) leaves an input sent while no turn is seen running without a place. |
+
 ## Withdrawn messages (`withdrawn`, #24231)
 
 A message Claude Code took back before answering it (`docs/protocol/protocol.md` "Withdrawn messages") changes three
@@ -1132,7 +1311,7 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 | New manager and older node | The node does not read `manager_features` for patches and writes whole lists as before; the manager takes them as before and keeps their rows unused. |
 | Older manager and new node | The manager does not announce `session_list_patch_v1`, so the node writes whole `sessions.changed` lists, byte for byte as before, and never `sessions.patch`. |
 
-On the independent manager-to-hub hop (#24003), the hub's `manager.hello` answer advertises `sessions_patch: true`. A capable manager sends a whole `fleet.sessions` for each machine after the handshake, then uses `fleet.sessions_patch` for changes against that list. `fleet.sessions_resync` restarts that machine's stream with a whole list. An older hub omits the flag, and an older manager ignores it. Either pair uses whole `fleet.sessions`. The hub takes the rebuilt list through its whole-list path for every client and keeps `fleet.archived` separate.
+On the independent manager-to-hub hop (#24003), the hub's `manager.hello` answer advertises `sessions_patch: true`. A capable manager sends a whole `fleet.sessions` for each machine after the handshake, then uses `fleet.sessions_patch` for changes against that list. `fleet.sessions_resync` restarts that machine's stream with a whole list. An older hub omits the flag, and an older manager ignores it. Either pair uses whole `fleet.sessions`. `todos_told: true` in the same answer says that the hub reads which to-dos extensions may be told of: to a hub without it the manager sends the lists and patches it sent before, and with an older manager no to-do is named to an extension. The hub takes the rebuilt list through its whole-list path for every client and keeps `fleet.archived` separate.
 
 ### The owner's close while an Agent still runs (#25811)
 
@@ -1207,6 +1386,22 @@ Clients adopt the tray entry by entry (#25810 phases 2 to 4); the fallback goes 
 | New manager and an extension manager without `inbox.thread_page` | It answers an unknown method: `schedule_followup` refuses `wake_on` and says to schedule without it. A follow-up already waiting keeps its time and runs at it. |
 | Older manager reading a task list a newer one saved | The unknown `wake_on` is ignored and dropped when that manager saves the list: the follow-up runs at its time, without waiting for a reply. |
 | Older clients | They ignore `wake_on` on a task, and their edits keep it: no app route sets or clears it. |
+
+## Feature channels (`feature_channels`)
+
+The manager names `feature_channels` once it stores a feature channel and answers its fields on `GET` and `PUT
+/api/v1/assistant` ([feature channels](../architecture/feature-channels.md#api)). The hub lists the feature only for the
+default manager.
+
+- New client, older manager: no capability, so the client shows no channel and Labs works on the stored choices as
+  before. An older manager ignores `feature_channel` and `feature_overrides`, so a client sends them only with the
+  capability.
+- Older client, new manager: the Labs fields still carry the stored choice, so on `beta` or `dev` an older client shows
+  a feature nobody chose as off while the manager runs it. The view's per-feature booleans carry the effective value.
+- A manager from before `cost` sends no `cost` in `features`; clients read it as `none` and mark nothing.
+- An older manager that writes the settings back keeps `feature_channel`, `feature_seen_stage` and
+  `feature_kept_previous`, as it keeps every field it does not know. It does not apply `feature_kept_previous`, so a
+  manager downgraded past it decides those features by their channel until it is upgraded again.
 
 ## Collaboration roles (`model_roles`)
 

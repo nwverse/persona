@@ -5,15 +5,19 @@
 // An event (a hub that sends this phase's fields, lib/inbox-events.ts) opens on its event body instead (InboxEvent.tsx:
 // summary, recap, the suggestion, the handling chain); "Original" and the chain's source entries open the thing itself,
 // "Handling" goes back, and browser Back follows the same step. A chat item's event sits above its chat and a mail event
-// above its message instead. Their original starts collapsed and unmounted so merely opening the event cannot report it
-// read; Original expands it, and the chain's source entries expand it before focusing a message (#3262, #5471). An item
+// above its message instead. A chat original starts collapsed and unmounted so merely opening the event cannot report it
+// read; a mail original fetches read-only (BODY.PEEK) without mutating IMAP \Seen, so it expands inline by default and
+// can still be collapsed on demand (#3262, #5471, #36556). An item
 // from a chat the knowledge base has opens that chat's page too ("Knowledge page", InboxKBChat.tsx, #15356).
 // Along the bottom, Hand to AI's bar (InboxHandOff.tsx): one-tap asks and Draft reply, where it goes, one's own words. The
 // page's single keys (lib/inbox-keys.ts): E Done, T Add to to-dos, B Look into it, R Draft reply, A the bar's field.
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { ItemManager, useKnownDefault } from "../../lib/manager-choice";
 import { hasEvent, itemAtUid } from "../../lib/inbox-events";
-import { agentDraft, isDone, itemKey, itemRoute, kindLabel, muteItem, sameItem, setAllDone, setDone, useInbox, useUnsentReply, type InboxItem } from "../../lib/inbox";
+import { isDone, itemKey, itemRoute, sameItem, useInbox, type InboxItem } from "../../lib/inbox";
+import { agentDraft, setDone, useUnsentReply } from "../../lib/inbox-more";
+import { muteItem, setAllDone } from "../../lib/inbox-writes";
+import { kindLabel } from "../../lib/inbox-list";
 import type { InboxChatStack } from "../../lib/inbox-groups";
 import { lineSummary } from "../../lib/inbox-markdown";
 import { agentWorking, canDraft, labelIsUrgent, muteShortName, muteTitle, openTitle, openURL, policyMenuTitle, sourceLine } from "../../lib/inbox-page";
@@ -66,6 +70,7 @@ import {
   projectInboxDetailToolbar,
   type InboxDetailHeaderEntryID,
 } from "./inbox-detail-toolbar-placements";
+import { InboxDetailHeaderShell } from "./InboxAtoms";
 
 const SameMatterDialog = lazyDialog(() => import("./InboxSameMatter").then((m) => m.InboxSameMatter));
 
@@ -144,15 +149,19 @@ function ItemDetail({ item, loaded, keys }: { item?: InboxItem; loaded: boolean;
   const view = useInboxView();
   const originalKey = item ? itemKey(item) : "";
   const revision = view.revision;
-  const [originalOpen, setOriginalOpen] = useState(() => Boolean(item && view.originalOpen(originalKey)));
-  const [originalSeen, setOriginalSeen] = useState({ key: originalKey, revision });
-  if (originalSeen.key !== originalKey || originalSeen.revision !== revision) {
-    setOriginalSeen({ key: originalKey, revision });
-    setOriginalOpen(view.originalOpen(originalKey));
+  const defaultOriginalOpen = Boolean(item && (item.now || hasEvent(item)) && item.mail && !item.lark && !item.doc && !item.moment && !item.connector);
+  const readOriginalOpen = (key: string, fallback: boolean) =>
+    view.originalOpenState ? (view.originalOpenState(key) ?? fallback) : (fallback || view.originalOpen(key));
+  const [originalOpen, setOriginalOpen] = useState(() => (item ? readOriginalOpen(originalKey, defaultOriginalOpen) : false));
+  const [originalSeen, setOriginalSeen] = useState({ key: originalKey, revision, defaultOpen: defaultOriginalOpen });
+  if (originalSeen.key !== originalKey || originalSeen.revision !== revision || originalSeen.defaultOpen !== defaultOriginalOpen) {
+    setOriginalSeen({ key: originalKey, revision, defaultOpen: defaultOriginalOpen });
+    setOriginalOpen(item ? readOriginalOpen(originalKey, defaultOriginalOpen) : false);
   }
-  useEffect(() => {
-    if (originalKey) view.setOriginalOpen(originalKey, originalOpen);
-  }, [view, originalKey, originalOpen]);
+  const persistOriginalOpen = (open: boolean) => {
+    setOriginalOpen(open);
+    if (originalKey) view.setOriginalOpen(originalKey, open);
+  };
   useEffect(() => {
     setPins(false);
     setSource(null);
@@ -207,7 +216,7 @@ function ItemDetail({ item, loaded, keys }: { item?: InboxItem; loaded: boolean;
     if (chatShown) asideShown.current = true;
     else if (asideShown.current && !panel) {
       asideShown.current = false;
-      setOriginalOpen(false);
+      persistOriginalOpen(false);
     }
   }, [chatAside, chatShown, panel]);
   // the page moving on (another item, another page) takes the item's chat with it
@@ -260,13 +269,13 @@ function ItemDetail({ item, loaded, keys }: { item?: InboxItem; loaded: boolean;
   const toggleOriginal = () => {
     if (chatAside) {
       if (chatShown) {
-        setOriginalOpen(false);
+        persistOriginalOpen(false);
         hideInboxChat(originalKey);
       } else if (originalOpen && chat) showInboxChat(originalKey, { chat, pins, onPins: setPins });
-      else setOriginalOpen(true);
+      else persistOriginalOpen(true);
       return;
     }
-    setOriginalOpen(!originalOpen);
+    persistOriginalOpen(!originalOpen);
     if (originalOpen) setSource(null);
   };
   // whether the item's own page shows: under the event, or beside it in the panel
@@ -336,7 +345,7 @@ function ItemDetail({ item, loaded, keys }: { item?: InboxItem; loaded: boolean;
     ] : []),
     ...(canPin ? [
       // opens pinned messages in the Lark chat body
-      { key: "pins", label: t("inbox-inboxdetail.pin_messages"), icon: "pin" as const, divider: true, onSelect: () => { setPins(true); if (chatAside) setOriginalOpen(true); } },
+      { key: "pins", label: t("inbox-inboxdetail.pin_messages"), icon: "pin" as const, divider: true, onSelect: () => { setPins(true); if (chatAside) persistOriginalOpen(true); } },
     ] : []),
     ...muteRows.map((r, i) => (i === 0 ? { ...r, divider: true } : r)),
     ...(foldersShown ? [
@@ -365,7 +374,7 @@ function ItemDetail({ item, loaded, keys }: { item?: InboxItem; loaded: boolean;
   // (a chain entry opens the chat at its message, the mail at its uid)
   const at = source ?? {};
   const openSource = (at: SourceAt) => {
-    if (embed && !originalOpen) setOriginalOpen(true);
+    if (embed && !originalOpen) persistOriginalOpen(true);
     setSource(at);
   };
   const own = () => (
@@ -380,28 +389,29 @@ function ItemDetail({ item, loaded, keys }: { item?: InboxItem; loaded: boolean;
   return (
     <ItemManager.Provider value={item.manager}>
       <div className="flex h-full min-h-0 flex-col" key={item.id}>
-        <div className="@container/detail-head shrink-0 border-b border-line px-4 pt-4 pb-3 sm:px-6">
-          <div className="mx-auto max-w-[760px]">
-            <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
-              <ItemAvatar it={item} size={36} />
-              <div className="min-w-0 flex-1 basis-44">
-                {/* where a narrow page puts the keyboard when the item opens (Inbox.tsx), so its ring shows there. A phone
-                    wraps the title in full whatever its source, not cut to a few letters beside Done */}
-                <h2 tabIndex={-1} data-item-title className={cx("flex min-w-0 items-center gap-2 rounded-chip text-[15px] font-semibold text-ink outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent", phone && "flex-wrap gap-y-1")}>
-                  <span className={phone ? "min-w-0 break-words" : "truncate"} title={translated?.subject ? item.title : undefined}>{translated?.subject || item.title}</span>
-                  {label && <Tag urgent={labelIsUrgent(item)}>{label}</Tag>}
-                </h2>
-                {/* with a place, the small line gives way to Original / Handling (at its end); an older item keeps its
-                    time right after where it came from, "Lark · DM · 3 hours ago": the words take only their width, so the
-                    time no longer sits at the far end as a stray " · 3 hours ago" (audit item 60), and on a narrow screen the
-                    words are cut before it, which stays whole */}
-                <p className="mt-0.5 flex min-w-0 items-center text-label text-ink-3" data-detail-meta>
-                  <span className="min-w-0 truncate">{detailMeta}</span>
-                  {!item.where && when(item.updated_at) && <span className="shrink-0 whitespace-pre">{detailMeta && " · "}<When at={item.updated_at} /></span>}
-                  {sourceToggle}
-                </p>
-              </div>
-              <div className="ml-auto flex shrink-0 items-center gap-1.5" data-testid="inbox-detail-actions">
+        <InboxDetailHeaderShell
+          avatar={<ItemAvatar it={item} size={36} />}
+          title={
+            /* where a narrow page puts the keyboard when the item opens (Inbox.tsx), so its ring shows there. A phone
+               wraps the title in full whatever its source, not cut to a few letters beside Done */
+            <h2 tabIndex={-1} data-item-title className={cx("flex min-w-0 items-center gap-2 rounded-chip text-[15px] font-semibold text-ink outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent", phone && "flex-wrap gap-y-1")}>
+              <span className={phone ? "min-w-0 break-words" : "truncate"} title={translated?.subject ? item.title : undefined}>{translated?.subject || item.title}</span>
+              {label && <Tag urgent={labelIsUrgent(item)}>{label}</Tag>}
+            </h2>
+          }
+          meta={
+            /* with a place, the small line gives way to Original / Handling (at its end); an older item keeps its
+               time right after where it came from, "Lark · DM · 3 hours ago": the words take only their width, so the
+               time no longer sits at the far end as a stray " · 3 hours ago" (audit item 60), and on a narrow screen the
+               words are cut before it, which stays whole */
+            <p className="mt-0.5 flex min-w-0 items-center text-label text-ink-3" data-detail-meta>
+              <span className="min-w-0 truncate">{detailMeta}</span>
+              {!item.where && when(item.updated_at) && <span className="shrink-0 whitespace-pre">{detailMeta && " · "}<When at={item.updated_at} /></span>}
+              {sourceToggle}
+            </p>
+          }
+          actions={
+            <div className="ml-auto flex shrink-0 items-center gap-1.5" data-testid="inbox-detail-actions">
                 {detailPlacement.pinnedHeader.map((entryId) => {
                   if (entryId === INBOX_LINK_TASK && offerTaskLink) {
                     return (
@@ -478,7 +488,8 @@ function ItemDetail({ item, loaded, keys }: { item?: InboxItem; loaded: boolean;
                   // overflow menu rendering projected tucked actions and item-local controls
                   <Menu anchor={moreMenu.anchor} onClose={moreMenu.close} align="right" width={240} items={moreRows} />}
               </div>
-            </div>
+          }
+        >
             <InboxTaskLinks item={item} scope={workScope} onRouteClick={openTaskLinkFromInbox} />
             {item.summary && !showEvent && (
               <p className="mt-3 text-meta leading-relaxed text-ink">
@@ -488,8 +499,7 @@ function ItemDetail({ item, loaded, keys }: { item?: InboxItem; loaded: boolean;
             )}
             {!showEvent && <InboxLine item={item} />}
             {!done && !item.handling && agentWorking(item) && <div className="mt-2"><AgentWorking it={item} /></div>}
-          </div>
-        </div>
+        </InboxDetailHeaderShell>
         {embed ? (
           <>
             <EventBody item={item} onSource={openSource} embedded={originalOpen && !chatAside} />

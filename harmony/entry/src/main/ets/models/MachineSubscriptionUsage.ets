@@ -1,7 +1,20 @@
-import { quotaAccountLabel, quotaAccountTitle } from '../core/SubscriptionQuota';
+import {
+  formatUsageAccountUse,
+  parseMachineLaunchers,
+  parseUsageAccountUse,
+  quotaAccountLabel,
+  quotaAccountTitle
+} from '../core/SubscriptionQuota';
+import type {
+  UsageAccountUse,
+  UsageAccountUseLine,
+  UsageAccountUseTemplates
+} from '../core/SubscriptionQuota';
 import { ClientModel } from './ClientModel';
 import { Wire } from './Wire';
 import { HttpFailure } from '../platform/HubTransport';
+export { formatUsageAccountUse, parseMachineLaunchers, parseUsageAccountUse };
+export type { UsageAccountUse, UsageAccountUseLine, UsageAccountUseTemplates };
 
 const MINUTE = 60000;
 const DAY = 24 * 60 * MINUTE;
@@ -42,10 +55,13 @@ export class SubscriptionAccount {
   readonly sampled:number;
   readonly staleAt:number;
   readonly stale:boolean;
+  readonly hideStaleWindows:boolean;
   readonly problem:string;
   readonly machines:string[];
   readonly sources:string[];
   readonly local:boolean;
+  readonly use:UsageAccountUse | null;
+  readonly machineLaunchers:Record<string,string[]>;
   constructor(data:Record<string,Object>,hub:string) {
     this.snapshot=JSON.stringify(data);
     this.id=JSON.stringify([hub,Wire.text(data,'id')]); this.provider=Wire.text(data,'provider').toLowerCase(); this.name=Wire.text(data,'name');
@@ -54,18 +70,24 @@ export class SubscriptionAccount {
     this.title = quotaAccountTitle(this.name, plan, this.accountLabel);
     this.plan = plan && !this.title.toLowerCase().includes(plan.toLowerCase()) ? plan : '';
     this.sampled=Date.parse(Wire.text(data,'sampled_at')); this.staleAt=Date.parse(Wire.text(data,'stale_at')); this.stale=Wire.bool(data,'stale');
+    this.hideStaleWindows=Wire.bool(data,'hide_stale_windows');
     this.problem=Wire.text(data,'problem');this.sources=Wire.strings(data,'sources');this.machines=Wire.strings(data,'machines');this.local=Wire.bool(data,'local');
+    this.use=parseUsageAccountUse(data['use']);
+    this.machineLaunchers=parseMachineLaunchers(data['machine_launchers']);
     this.windows=Wire.rows(data,'windows').map((w:Record<string,Object>)=>new SubscriptionWindow(w));
   }
   outdated(now:number):boolean { return this.stale || (Number.isFinite(this.staleAt) && now>=this.staleAt); }
   liveWindows(now:number):SubscriptionWindow[] {
+    if (this.hideStaleWindows && this.outdated(now)) return [];
     return this.windows.filter((w:SubscriptionWindow)=>!Number.isFinite(w.reset) || w.reset>now).sort((a:SubscriptionWindow,b:SubscriptionWindow)=>a.rank()-b.rank());
   }
   planReset(minutes:number,now:number):number {
+    if (this.hideStaleWindows && this.outdated(now)) return Number.NaN;
     const window=this.windows.find((w:SubscriptionWindow)=>!w.model && w.minutes===minutes && (!Number.isFinite(w.reset) || w.reset>now));
     return window?.reset ?? Number.NaN;
   }
   visible(now:number):boolean {
+    if (this.hideStaleWindows && this.outdated(now)) return false;
     return !(this.sampled>946684800000 && now-this.sampled>3*DAY) && this.windows.some((w:SubscriptionWindow)=>!Number.isFinite(w.reset) || w.reset>now);
   }
 }
