@@ -362,7 +362,8 @@ export interface Transcript {
   tailBranches?: BranchSummary[];
   /** Cached items are older than the session list's rev/updated_at and the background sync has not settled yet. */
   cacheRefreshing?: boolean;
-  /** The items are an outdated saved page, shown because the newest one is slow or cannot be read: when it was saved (ms). */
+  /** The items are an outdated saved page, shown because the newest one is slow or cannot be read: when it was saved (ms).
+   *  Gone once the newest page is read or live items have caught the saved one up without a hole. */
   savedCopyAt?: number;
   reload: () => void;
   /** Silent background page read (no spinner or WS resubscribe unless history changed). Resolves true only when a fresh non-fallback page committed. */
@@ -916,13 +917,24 @@ export function useTranscript(mid: string, sid: string, opts: {
     };
     // The newest page is slow or cannot be read: the saved one, with its time, is better than nothing. `current`: the
     // session list says it is the newest after all.
+    let dated = false; // the items on screen carry the time of a saved page
+    const dateSavedCopy = (page: FeedCache, known?: string) => {
+      if (!feedCacheOutdated(page, known)) return;
+      dated = true;
+      setSavedCopyAt(page.updatedAt);
+    };
+    // Offline an outdated copy is not kept back, and says when it is from all the same.
+    if (cached && !preserved) dateSavedCopy(cached, live.updatedAt);
     const showOutdated = (current = false) => {
       const page = outdated;
       outdated = null;
       clearTimeout(outdatedTimer);
       if (!page || dead || authoritative || latest.length || itemsRef.current.length || replacing.current) return;
       seedFrom(page);
-      if (!current) setSavedCopyAt(page.updatedAt);
+      if (!current) {
+        dated = true;
+        setSavedCopyAt(page.updatedAt);
+      }
     };
     recheckOutdated.current = () => {
       const { updatedAt: known } = liveSessionMeta(mid, sid, { updatedAt: updatedAt.current });
@@ -1793,6 +1805,13 @@ export function useTranscript(mid: string, sid: string, opts: {
       const canAdvanceCovered = authoritative || covered.current > 0 || e.has_more !== undefined || (e.from_seq === 0 && !e.more_after);
       if (!gap && e.to_seq && (ready || authoritative) && canAdvanceCovered) {
         covered.current = Math.max(replacedCache ? 0 : covered.current, e.to_seq);
+        // The last frame of a catch-up that joins on, with nothing beyond a hole still waiting: no longer an old copy.
+        if (dated && ready && e.from_seq !== undefined && !e.more_after && !e.batch_more && !e.partial && !e.stale && !e.fallback
+          && !partialPage && (latest.at(-1)?.seq ?? 0) <= covered.current) {
+          dated = false;
+          itemCoalescer.flush(); // the time goes with the items that end it, not before them
+          setSavedCopyAt(undefined);
+        }
       }
       if (gap || e.more_after || (e.fallback && covered.current > 0)) queueGapFill();
     };
@@ -2423,6 +2442,7 @@ export function useTranscript(mid: string, sid: string, opts: {
         if (livePage && !seed && waitsForNewest(livePage, resolvedLive)) holdOutdated(livePage);
         else if (page && livePage) {
           seedFrom(livePage);
+          dateSavedCopy(livePage, resolvedLive.updatedAt);
           hydratedRaw.current = page;
         }
         void readPage();

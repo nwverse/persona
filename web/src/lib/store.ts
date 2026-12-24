@@ -969,6 +969,10 @@ export interface ItemsEvent {
   committed_to_seq?: number;
   backlog?: boolean;
   more_after?: boolean;
+  /** More frames of the same catch-up follow this one: only a frame without it (and without more_after) ends at the tail. */
+  batch_more?: boolean;
+  /** The hub's saved copy, served while the computer could not be read. */
+  stale?: boolean;
   /** Only on a replay counted back from the end (a subscribe without since_seq): whether older items exist. */
   has_more?: boolean;
   /** Missing coverage, incomplete payloads, or an uncertain offline end. Fresh backlogs can be partial. */

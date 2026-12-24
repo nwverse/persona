@@ -2552,4 +2552,5 @@ list of kinds, and one unknown item refused the whole page without a word. `turn
 was not on the list, so the copy stayed at the moment before a turn ended, and each reload opened on it. Check the types of
 the fields the chat reads, and leave kinds and optional fields open: the live chat already draws such items. A page the
 conversation has long moved past (`feedCacheOutdated`) also waits for the newest one, up to 5 seconds, instead of being
-painted first.
+painted first. Whenever it is shown, offline too, it says when it is from, until the newest page is read or a catch-up's last
+frame (no `more_after`, no `batch_more`, no hole) has joined on.

@@ -1168,6 +1168,48 @@ describe("stale-while-revalidate freshness", () => {
       expect(renders[0]).toEqual({ loading: false, ids: ["question", "answer"] });
     });
 
+    it("says when it is from while the browser is offline, until the newest page is in", async () => {
+      writeFeedCache(scope, cachedAt());
+      const online = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+      render({ rev: 20, updatedAt: later });
+      expect(renders[0]).toEqual({ loading: false, ids: ["question", "answer"] });
+      expect(shown.savedCopyAt).toBe(stamp);
+      await fail();
+      expect(shown.savedCopyAt).toBe(stamp);
+      online.mockReturnValue(true);
+      act(() => { void shown.refresh!(); });
+      await answer(newest, calls.length - 1);
+      expect(ids()).toEqual(["late-q", "late-a"]);
+      expect(shown.savedCopyAt).toBeUndefined();
+    });
+
+    it("does not date a recent copy opened offline", () => {
+      writeFeedCache(scope, cachedAt());
+      vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+      render({ rev: 9, updatedAt: new Date(stamp + 60_000).toISOString() });
+      expect(ids()).toEqual(["question", "answer"]);
+      expect(shown.savedCopyAt).toBeUndefined();
+    });
+
+    it("loses its time once live items have caught it up, and not before", async () => {
+      writeFeedCache(scope, cachedAt());
+      render({ rev: 20, updatedAt: later });
+      await fail();
+      expect(shown.savedCopyAt).toBe(stamp);
+      // more to come, then a hole, then a frame that names no start: none of them is the whole way
+      push({ history: "v1", items: [item("m1", 12)], from_seq: 11, to_seq: 12, more_after: true });
+      expect(shown.savedCopyAt).toBe(stamp);
+      push({ history: "v1", items: [item("m2", 13)], from_seq: 12, to_seq: 13, batch_more: true });
+      expect(shown.savedCopyAt).toBe(stamp);
+      push({ history: "v1", items: [item("m9", 19)], from_seq: 18, to_seq: 19 });
+      expect(shown.savedCopyAt).toBe(stamp);
+      push({ history: "v1", items: [item("m3", 14)], from_seq: 13, to_seq: 14 });
+      expect(shown.savedCopyAt).toBe(stamp); // 15 to 18 are still missing
+      push({ history: "v1", items: [item("m4", 16), item("m9", 19)], from_seq: 14, to_seq: 19 });
+      expect(shown.savedCopyAt).toBeUndefined();
+      expect(ids()).toEqual(["question", "answer", "m1", "m2", "m3", "m4", "m9"]);
+    });
+
     it("waits after a reload until the session list says whether it is still the newest", async () => {
       vi.useFakeTimers();
       vi.setSystemTime(stamp + 3 * 60 * 60_000);
