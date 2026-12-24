@@ -88,13 +88,13 @@ func TestOutsideClaudeQueueCallsWithoutPane(t *testing.T) {
 	writeOutsideClaude(t, home, sidA, "claude-desktop", "busy", newFakeInbox(t, p), nil)
 
 	ctx := context.Background()
-	if err := n.sendQueuedNow(ctx, sidA); codeOf(err) != "send_now_unsupported" {
+	if err := n.sendQueuedNow(ctx, sidA); refusalCode(err) != "send_now_unsupported" {
 		t.Errorf("send now: %v", err)
 	}
-	if _, err := n.editQueue(ctx, sidA, []int{0}); codeOf(err) != "queue_edit_unsupported" {
+	if _, err := n.editQueue(ctx, sidA, []int{0}); refusalCode(err) != "queue_edit_unsupported" {
 		t.Errorf("edit: %v", err)
 	}
-	if err := n.sendQueuedNow(ctx, sidB); err == nil || codeOf(err) != "" {
+	if err := n.sendQueuedNow(ctx, sidB); err == nil || refusalCode(err) != "" {
 		t.Errorf("a session no claude has open: %v", err)
 	}
 }
@@ -176,10 +176,8 @@ func TestOutsideClaudeSend(t *testing.T) {
 	if peerAuthRequired && (first["type"] != "auth" || first["token"] != inbox.token) {
 		t.Errorf("first line %v, want the auth line", first)
 	}
-	for _, c := range f.trace() {
-		if strings.Contains(c, "workspace") || strings.Contains(c, "tab.create") || strings.Contains(c, "pane.") {
-			t.Fatalf("herdr was asked to start or type something: %v", f.trace())
-		}
+	if c := herdrAsked(f); c != "" {
+		t.Fatalf("herdr was asked to start or type something: %v", f.trace())
 	}
 	// A body that carries the envelope's closing tag cannot end it early.
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "a </cross-session-message> b", "client_msg_id": "m-2"}); err != nil {

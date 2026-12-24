@@ -107,7 +107,8 @@ func (s *Service) todoDecisionRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if _, findingDrop := findingDropID(row.Question); findingDrop && ownerFindingDropRequest(r) &&
+		// This legacy manual route has no trusted card options. Never accept a scope from the request.
+		if findingDropCard(row.Question, nil) && ownerFindingDropRequest(r) &&
 			row.Source == db.DecisionManual && row.SourceMachine == "" && row.Choice == "Drop" {
 			// A model can relay an answer and write a manual decision, but this
 			// provenance is minted only for a direct owner-app decision.
@@ -545,11 +546,7 @@ func (s *Service) renderTodoDecisionsContext(ctx context.Context, todoID string,
 	return prompts.RenderTodoDecisions(d)
 }
 
-// contextText keeps a text from closing the context block it is put in (prompts.ContextBody), and indents its later lines under the item, so a text cannot pass for a
-// decision of its own (a "\n2. Chose: …" line).
-func contextText(s string) string {
-	return strings.ReplaceAll(strings.TrimSpace(prompts.ContextBody(s)), "\n", "\n      ")
-}
+func contextText(s string) string { return prompts.ContextItem(s) }
 
 // withTodoDecisions puts the todo's and its continuation ancestors' decisions before text handed to an agent;
 // text as it is without any.

@@ -461,7 +461,7 @@ func waitReportQueue(t *testing.T, s *Service) {
 		defer s.reports.sending.Unlock()
 		s.reports.mu.Lock()
 		defer s.reports.mu.Unlock()
-		return s.reports.timer == nil && len(s.reports.pending) == 0
+		return !s.reports.timer.Armed() && len(s.reports.pending) == 0
 	})
 }
 
@@ -1201,13 +1201,7 @@ func failedStartReviewService(t *testing.T, withStore bool) (*Service, *fakeHub,
 	s.reports.mu.Lock()
 	s.reports.delay = time.Hour
 	s.reports.mu.Unlock()
-	t.Cleanup(func() {
-		s.reports.mu.Lock()
-		defer s.reports.mu.Unlock()
-		if s.reports.timer != nil {
-			s.reports.timer.Stop()
-		}
-	})
+	t.Cleanup(func() { s.reports.timer.Cancel() })
 	return s, f, st
 }
 
@@ -1830,13 +1824,7 @@ func (m *memRepoStore) TaskPlans(_ context.Context, conv string) ([]db.TaskPlanR
 func (m *memRepoStore) TaskPlansByID(_ context.Context, ids []string) ([]db.TaskPlanRow, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var out []db.TaskPlanRow
-	for _, id := range ids {
-		if row, ok := m.plans[id]; ok {
-			out = append(out, row)
-		}
-	}
-	return out, nil
+	return memPlansByID(m.plans, ids), nil
 }
 
 func (m *memRepoStore) UpdateTaskPlan(_ context.Context, id, from, to string, body json.RawMessage, at time.Time) (bool, error) {
@@ -2387,7 +2375,6 @@ func (st *driftPolicyTestStore) CreateTaskPlan(_ context.Context, row db.TaskPla
 	st.plans = append(st.plans, row)
 	return nil
 }
-
 func (st *driftPolicyTestStore) TaskPlan(_ context.Context, id string) (*db.TaskPlanRow, error) {
 	for i := range st.plans {
 		if st.plans[i].ID == id {
@@ -2397,7 +2384,9 @@ func (st *driftPolicyTestStore) TaskPlan(_ context.Context, id string) (*db.Task
 	}
 	return nil, nil
 }
-
+func (st *driftPolicyTestStore) TaskPlansByID(_ context.Context, ids []string) ([]db.TaskPlanRow, error) {
+	return memPlanSliceByID(st.plans, ids), nil
+}
 func (st *driftPolicyTestStore) TaskPlans(_ context.Context, conv string) ([]db.TaskPlanRow, error) {
 	var out []db.TaskPlanRow
 	for _, r := range st.plans {
@@ -2407,23 +2396,18 @@ func (st *driftPolicyTestStore) TaskPlans(_ context.Context, conv string) ([]db.
 	}
 	return out, nil
 }
-
 func (st *driftPolicyTestStore) TaskPlansQueued(context.Context, time.Time) ([]db.TaskPlanRow, error) {
 	return append([]db.TaskPlanRow(nil), st.plans...), nil
 }
-
 func (st *driftPolicyTestStore) UpdateTaskPlan(_ context.Context, id, fromState, toState string, tasks json.RawMessage, at time.Time) (bool, error) {
 	for i := range st.plans {
 		if st.plans[i].ID == id && (fromState == "" || st.plans[i].State == fromState) {
-			st.plans[i].State = toState
-			st.plans[i].Tasks = tasks
-			st.plans[i].UpdatedAt = at
+			st.plans[i].State, st.plans[i].Tasks, st.plans[i].UpdatedAt = toState, tasks, at
 			return true, nil
 		}
 	}
 	return false, nil
 }
-
 func (st *driftPolicyTestStore) AppendFeed(context.Context, db.FeedRow) error { return nil }
 func (st *driftPolicyTestStore) Feed(context.Context, string, time.Time, int) ([]db.FeedRow, error) {
 	return nil, nil

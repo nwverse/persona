@@ -5,6 +5,7 @@ from __future__ import annotations
 import configparser
 import contextlib
 import datetime
+import fcntl
 import importlib.util
 import io
 import json
@@ -93,9 +94,19 @@ class ExcludePatternTests(unittest.TestCase):
         lines = pb.exclude_patterns(home, [kb])
         self.assertIn("/h/.persona/bin", lines)
         self.assertIn("/h/.persona/*.log", lines)
+        self.assertIn("/h/.persona/.heavy-disk-pressure.json*", lines)
+        self.assertIn("/h/.persona/extensions/machine-tools", lines)
+        self.assertIn("/h/.persona/plugins/machine-tools", lines)
+        self.assertIn("/h/.persona/managers/*/extensions/machine-tools", lines)
+        self.assertIn("/h/.persona/managers/*/plugins/machine-tools", lines)
         self.assertIn("/h/.persona/managers/*/cache", lines)
+        for name in ("bin", "run", "*.sock", "node-attach.*", "node-spool.jsonl*", "owner-lines.json*", "report-outbox",
+                     "start-requests", "finished-terminal-tails"):
+            self.assertIn(f"/h/.persona/managers/*/{name}", lines)
         self.assertIn("/srv/kb/.search", lines)
         self.assertIn("/srv/kb/recordings/*/attachments/audio", lines)
+        self.assertIn("/srv/kb/.heavy-disk.lock", lines)
+        self.assertNotIn("/h/.persona/.heavy-disk.lock", lines)
         self.assertNotIn("/h/.persona/.search", lines)
         self.assertEqual(lines[-1], "!/h/.persona/docker/db-password")
         self.assertIn("/h/.persona/docker/*", lines)
@@ -342,6 +353,33 @@ class CommandTests(TempTest):
         self.assertEqual(inst.status()["run"]["consecutive_failures"], 0)
         self.assertEqual(inst.main("status"), 0)
 
+    def test_recorded_holds_command_lock_while_writing_status(self):
+        inst = Install(self.root)
+        real_record = pb.record
+        lock_held = []
+
+        def probe_record(cfg, command, started, error, details=None, skipped=False):
+            fd = os.open(cfg.state_dir / "lock", os.O_RDWR)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    lock_held.append((command, True))
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    lock_held.append((command, False))
+            finally:
+                os.close(fd)
+            return real_record(cfg, command, started, error, details, skipped=skipped)
+
+        with mock.patch.object(pb, "record", side_effect=probe_record):
+            self.assertEqual(inst.main("run"), 0)
+            self.assertEqual(inst.main("copy-offsite"), 0)
+            with mock.patch.dict(os.environ, {"FAKE_RESTIC_EXIT": "1"}):
+                self.assertEqual(inst.main("run"), 1)
+
+        self.assertEqual(lock_held, [("run", True), ("copy-offsite", True), ("run", True)])
+
     def test_prune_applies_both_policies(self):
         inst = Install(self.root)
         self.assertEqual(inst.main("prune"), 0)
@@ -498,6 +536,65 @@ class UnitTests(unittest.TestCase):
                               text=True)
         self.assertEqual(proc.returncode, 0)
         self.assertIn("copy-offsite", proc.stdout)
+
+
+class LowPriorityWrapperTests(unittest.TestCase):
+    """Outside systemd, heavy I/O commands are automatically wrapped with ionice -c3 nice -n 19 when available."""
+
+    def test_wraps_outside_systemd_when_both_tools_exist(self):
+        which_map = {"ionice": "/usr/bin/ionice", "nice": "/usr/bin/nice"}
+        with mock.patch.object(pb.shutil, "which", side_effect=which_map.get):
+            for cmd in (
+                ["pg_dump", "--format=custom"],
+                ["pg_basebackup", "-D", "/tmp/base"],
+                ["tar", "-cf", "out.tar", "data"],
+                ["gzip", "-c", "dump.sql"],
+            ):
+                with self.subTest(cmd=cmd[0]):
+                    self.assertEqual(
+                        pb.wrap_low_priority(cmd, env={}),
+                        ["/usr/bin/ionice", "-c3", "/usr/bin/nice", "-n", "19", *cmd],
+                    )
+
+    def test_skips_wrapping_inside_systemd_scope(self):
+        which_map = {"ionice": "/usr/bin/ionice", "nice": "/usr/bin/nice"}
+        with mock.patch.object(pb.shutil, "which", side_effect=which_map.get):
+            cmd = ["pg_dump", "--format=custom"]
+            self.assertEqual(pb.wrap_low_priority(cmd, env={"INVOCATION_ID": "abc123"}), cmd)
+
+    def test_gracefully_degrades_when_tools_are_missing(self):
+        cmd = ["pg_dump", "--format=custom"]
+        with mock.patch.object(pb.shutil, "which", side_effect={"nice": "/usr/bin/nice"}.get):
+            self.assertEqual(pb.wrap_low_priority(cmd, env={}), ["/usr/bin/nice", "-n", "19", *cmd])
+        with mock.patch.object(pb.shutil, "which", side_effect={"ionice": "/usr/bin/ionice"}.get):
+            self.assertEqual(pb.wrap_low_priority(cmd, env={}), ["/usr/bin/ionice", "-c3", *cmd])
+        with mock.patch.object(pb.shutil, "which", return_value=None):
+            self.assertEqual(pb.wrap_low_priority(cmd, env={}), cmd)
+
+    def test_preserves_existing_ionice_or_nice_wrapper_without_double_wrapping(self):
+        which_map = {"ionice": "/usr/bin/ionice", "nice": "/usr/bin/nice"}
+        with mock.patch.object(pb.shutil, "which", side_effect=which_map.get):
+            for already in (
+                ["ionice", "-c2", "-n7", "pg_dump"],
+                ["/usr/bin/nice", "-n", "10", "gzip"],
+            ):
+                self.assertEqual(pb.wrap_low_priority(already, env={}), already)
+
+    def test_runner_args_applies_low_priority_outside_systemd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inst = Install(Path(tmp))
+            cfg = pb.load_config(inst.config)
+            runner = pb.Runner(cfg)
+            which_map = {"ionice": "/usr/bin/ionice", "nice": "/usr/bin/nice"}
+            with mock.patch.object(pb.shutil, "which", side_effect=which_map.get), \
+                 mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(
+                    runner.args("backup", "--json"),
+                    ["/usr/bin/ionice", "-c3", "/usr/bin/nice", "-n", "19", cfg.restic, "backup", "--json"],
+                )
+            with mock.patch.object(pb.shutil, "which", side_effect=which_map.get), \
+                 mock.patch.dict(os.environ, {"INVOCATION_ID": "unit-scope"}, clear=True):
+                self.assertEqual(runner.args("backup", "--json"), [cfg.restic, "backup", "--json"])
 
 
 if __name__ == "__main__":

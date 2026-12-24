@@ -2,7 +2,9 @@ package docwriter
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/kbdoc"
@@ -31,8 +33,10 @@ func (s *Service) PutRecording(ctx context.Context, req PutRecordingRequest) (*W
 	}
 	endedAt := normalizeEnded(req.EndedAt)
 	now := s.clock().UTC()
-
-	out := &WriteOutcome{DomainID: did, Status: StatusStored}
+	out := &WriteOutcome{
+		DomainID: did, Status: StatusStored,
+		Attendance: "off", Transcription: TranscriptionDevice,
+	}
 	var receipt kbdoc.CommitReceipt
 	var replayed bool
 
@@ -41,8 +45,11 @@ func (s *Service) PutRecording(ctx context.Context, req PutRecordingRequest) (*W
 		if err != nil {
 			return kbdoc.Commit{}, err
 		}
-		if attempt == 1 {
-			out.Created = !exists
+		out.Created = !exists
+		// Legacy retention guard: once retention trims a recording's transcript,
+		// the hub never accepts a re-upload back over it (putRecording).
+		if exists && cur.Trimmed() {
+			return kbdoc.Commit{}, ErrTranscriptExpired
 		}
 		// Legacy kind guard: a record is fixed as all-day or not at its first
 		// upload; a later PUT cannot switch sides (putRecording).
@@ -53,9 +60,15 @@ func (s *Service) PutRecording(ctx context.Context, req PutRecordingRequest) (*W
 		if exists && cur.Revision > u.Revision {
 			out.Status = StatusStale
 			out.Revision = baseRev
+			out.MetaRevision = cur.Revision
+			out.Attendance = attendanceRole(cur)
 			out.Base = cur.Base
 			out.Next = cur.Next
 			out.Stopped = cur.Stopped()
+			out.Complete = cur.Complete
+			out.TitleDue = false
+			out.MinutesDue = false
+			out.DayRecapDue = false
 			return kbdoc.Commit{}, errUploadStale
 		}
 		// A day upload over the position/text caps is day_full, not a stored
@@ -66,8 +79,39 @@ func (s *Service) PutRecording(ctx context.Context, req PutRecordingRequest) (*W
 			return kbdoc.Commit{}, DayFullError{Next: cur.Next}
 		}
 
+		var meet *rawMeeting
+		if exists {
+			meet, err = s.readRecord(ctx, did)
+			if err != nil {
+				if errors.Is(err, ErrNotFound) {
+					meet = &rawMeeting{meta: cur, meeting: map[string]json.RawMessage{}}
+				} else {
+					return kbdoc.Commit{}, err
+				}
+			}
+			if meet.meta == nil {
+				meet.meta = cur
+			}
+		} else {
+			meet = &rawMeeting{meta: cur, meeting: map[string]json.RawMessage{}}
+		}
+		existingRoom, _ := meet.room()
+		roomPresent := existingRoom != nil || req.Room != nil
+		attendance, attendanceProblem, session := normalizeUploadAttendanceFull(u, &req, roomPresent)
+		req.Attendance = attendance
+		req.AttendingSession = session
 		m := buildUploadMeta(cur, exists, did, u, req, endedAt, now)
+		m.AttendingSession = session
 		segs := uploadSegments(u.Segments)
+
+		meetingChanged, meetingParts, room, roomProblem, transMode, transProblem :=
+			applyUploadMeeting(meet, &req, u, now)
+		if roomPresent {
+			m.Attendance = ""
+			m.AttendingSession = nil
+			attendanceProblem = roomProblem
+		}
+		_ = meetingParts
 
 		// The hub stopped this record: whatever the recorder sends now is its
 		// last state and stays complete (stoppedUpload).
@@ -95,20 +139,45 @@ func (s *Service) PutRecording(ctx context.Context, req PutRecordingRequest) (*W
 
 		out.Base = m.Base
 		out.Next = m.Next
+		out.MetaRevision = m.Revision
+		out.Attendance = attendanceRole(m)
+		if roomPresent {
+			if rm, _ := meet.room(); rm != nil && rm.Attendance != "" {
+				out.Attendance = rm.Attendance
+			} else {
+				out.Attendance = "off"
+			}
+		}
+		out.AttendanceProblem = attendanceProblem
 		out.Stopped = m.Stopped()
 		out.Complete = m.Complete
+		out.Transcription = transMode
+		out.TranscriptionProblem = transProblem
+		out.Room = room
+		out.RoomProblem = roomProblem
 		out.TitleDue = titleDue(m)
-		out.MinutesDue = m.Complete && m.MinutesState == ""
+		out.MinutesDue = m.Complete && m.Kind != KindDay && m.Chars > 0 && m.MinutesState == ""
 		out.DayRecapDue = m.Kind == KindDay && m.Complete
 
+		docs := []kbdoc.DocPart{
+			{Kind: kbdoc.DocMeta, Content: metaRaw},
+			{Kind: kbdoc.DocSegments, Content: segRaw},
+			{Kind: kbdoc.DocTranscript, Content: []byte(transcript)},
+		}
+		if meetingChanged {
+			if err := bumpMeetingRevs(meet.meeting, meetingParts...); err != nil {
+				return kbdoc.Commit{}, err
+			}
+			if raw, err := meet.encodeMeeting(); err == nil {
+				docs = append(docs, kbdoc.DocPart{
+					Kind: kbdoc.DocMeeting, Content: raw, Revision: meet.meetRev,
+				})
+			}
+		}
 		return kbdoc.Commit{
 			DomainID:     did,
 			BaseRevision: baseRev,
-			Docs: []kbdoc.DocPart{
-				{Kind: kbdoc.DocMeta, Content: metaRaw},
-				{Kind: kbdoc.DocSegments, Content: segRaw},
-				{Kind: kbdoc.DocTranscript, Content: []byte(transcript)},
-			},
+			Docs:         docs,
 		}, nil
 	}
 
@@ -127,12 +196,39 @@ func (s *Service) PutRecording(ctx context.Context, req PutRecordingRequest) (*W
 	return out, nil
 }
 
+// normalizeUploadAttendance mirrors the legacy upload rule: a bad role or a
+// role on a non-meeting turns attendance off and reports why without failing
+// the transcript upload. The empty stored role is reported to clients as "off".
+func normalizeUploadAttendance(raw string, bad bool, kind materialalgo.UploadKind) (role, problem string) {
+	role = strings.ToLower(strings.TrimSpace(raw))
+	switch {
+	case bad:
+		return "", "unknown_role"
+	case role == "" || role == "off":
+		return "", ""
+	case role != "participant" && role != "listener":
+		return "", "unknown_role"
+	case kind != materialalgo.KindMeeting:
+		return "", "not_meeting"
+	default:
+		return role, ""
+	}
+}
+
+func attendanceRole(m *Meta) string {
+	if m == nil || m.Attendance == "" || m.Trimmed() {
+		return "off"
+	}
+	return m.Attendance
+}
+
 // buildUploadMeta maps a cleaned upload onto the current meta, replacing the
 // fields the upload owns and carrying every other field forward.
 func buildUploadMeta(cur *Meta, exists bool, did kbdoc.DomainID, u materialalgo.Upload, req PutRecordingRequest, endedAt time.Time, now time.Time) *Meta {
-	m := cur
-	if !exists || m == nil {
-		m = &Meta{ID: RecordID(did)}
+	m := &Meta{ID: RecordID(did)}
+	if exists && cur != nil {
+		cp := *cur
+		m = &cp
 	}
 	m.ID = RecordID(did)
 	m.Revision = u.Revision
@@ -153,6 +249,10 @@ func buildUploadMeta(cur *Meta, exists bool, did kbdoc.DomainID, u materialalgo.
 	m.Complete = req.Complete
 	m.Kind = Kind(u.Kind)
 	m.Calendar = mapCalendar(u.Calendar)
+	// The upload owns the main-chat attendance role. The separate meeting-room
+	// endpoint updates meeting.json and must not be used for this field.
+	m.Attendance = req.Attendance
+	m.AttendingSession = nil
 
 	if m.Kind == KindDay {
 		m.Day = u.Day
@@ -243,8 +343,10 @@ func endedAtPtr(t time.Time) *time.Time {
 	return &t
 }
 
-// titleDue mirrors the advisory condition the title pipeline consumes: a
-// recording that has a spoken name but no user/AI title yet. C3b owns the call.
+// titleDue mirrors the advisory condition the title pipeline consumes: an
+// incomplete non-day recording with non-echo text and no owner, calendar or AI
+// title yet. C3b owns the call.
 func titleDue(m *Meta) bool {
-	return m.Title == "" && m.AITitle == "" && m.Segments > 0
+	return !m.Complete && !m.Trimmed() && m.Kind != KindDay &&
+		m.Title == "" && m.Renamed == "" && calendarTitle(m) == "" && m.AITitle == "" && m.Chars > 0
 }

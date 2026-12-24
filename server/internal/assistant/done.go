@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -104,10 +105,40 @@ type taskDoneCheck struct {
 	unlinked []unlinkedPane
 }
 
+func supervisionTimes(v *Supervision) (progKind string, progAt, lastRev time.Time) {
+	if v != nil && v.Progress != nil {
+		progKind, progAt = v.Progress.Kind, v.Progress.At
+	}
+	if v != nil && len(v.Reviews) > 0 {
+		lastRev = v.Reviews[len(v.Reviews)-1].At
+	}
+	return
+}
+func effectiveWorkFor(t Todo, work time.Time, worked bool) (time.Time, bool) {
+	if t.Supervision != nil {
+		k, at, _ := supervisionTimes(t.Supervision)
+		return roundbind.EffectiveReopenedWork(t.ReopenedAt, work, worked, t.Supervision.ResumedAt, k, at)
+	}
+	return work, worked
+}
+
 // autoDoneSkip says why the hub would not judge t now: "" when it would. work is when one of its agents last started
 // a turn (worked false: not known, a hub restarted since).
-func autoDoneSkip(t Todo, work time.Time, worked bool) string {
-	return taskapp.AutoDoneSkip(t.Origin, t.Cancelled(), t.DoneAt != nil, t.Supervision.state(t), t.ReopenedAt, work, worked)
+func autoDoneSkip(t Todo, work time.Time, worked bool, turns ...taskTurn) string {
+	work, worked = effectiveWorkFor(t, work, worked)
+	state := t.Supervision.state(t)
+	if len(turns) > 0 && turns[0].State == turnDone && turns[0].Work.Equal(work) && t.automaticReviewFollowsTurn(turns[0].RecoveredEndAt, turns[0].Work) {
+		state = "" // judge the recovered evidence while leaving supervision in place
+	}
+	return taskapp.AutoDoneSkip(t.Origin, t.Cancelled(), t.DoneAt != nil, state, t.ReopenedAt, work, worked)
+}
+
+func (s *Service) autoDoneSkipForWork(ctx context.Context, t Todo, work time.Time, worked bool) string {
+	if skip := autoDoneSkip(t, work, worked); skip != "held" {
+		return skip
+	}
+	turn, _ := s.turnOf(ctx, t.ID)
+	return autoDoneSkip(t, work, worked, turn)
 }
 
 // taskReplies are the last replies of t's active agents: the whole last answer read from the agent's transcript, or
@@ -200,32 +231,29 @@ func (s *Service) lastTurn(ctx context.Context, machine, sid string) (ask, answe
 
 // lastTurnItems are the items of the agent's latest turn, as the node pages them (from its last user prompt on);
 // ok is false when the node could not be asked.
-func (s *Service) lastTurnItems(ctx context.Context, machine, sid string) (items []proto.Item, ok bool) {
-	var res struct {
-		Items []proto.Item `json:"items"`
-	}
-	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	if err := s.call(cctx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "turns": 1}, &res); err != nil {
-		return nil, false
-	}
-	_, items = splitLastTurn(res.Items)
-	return items, true
+func (s *Service) lastTurnItems(ctx context.Context, machine, sid string) ([]proto.Item, bool) {
+	_, items, err := fetchLastTurns(ctx, s, machine, sid, 1)
+	return items, err == nil
 }
 
 // lastTwoTurns are the items of the agent's turn before its latest one (earlier; none when there is none) and of its
 // latest one (last), from one read of its last two turns; ok is false when the node could not be asked.
 func (s *Service) lastTwoTurns(ctx context.Context, machine, sid string) (earlier, last []proto.Item, ok bool) {
+	earlier, last, err := fetchLastTurns(ctx, s, machine, sid, 2)
+	return earlier, last, err == nil
+}
+
+func fetchLastTurns(ctx context.Context, s *Service, machine, sid string, turns int) ([]proto.Item, []proto.Item, error) {
 	var res struct {
 		Items []proto.Item `json:"items"`
 	}
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	if err := s.call(cctx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "turns": 2}, &res); err != nil {
-		return nil, nil, false
+	if err := s.call(cctx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "turns": turns}, &res); err != nil {
+		return nil, nil, err
 	}
-	earlier, last = splitLastTurn(res.Items)
-	return earlier, last, true
+	earlier, last := splitLastTurn(res.Items)
+	return earlier, last, nil
 }
 
 var splitLastTurn = turnread.SplitLastTurn
@@ -256,7 +284,7 @@ func (s *Service) judgeTaskDone(ctx context.Context, t Todo) (taskDoneCheck, err
 	// The sentinel short-circuit is gated by the #18675 recovery switch: when it is off the sentinel reply goes
 	// through the model judge and the historical unsure→sigUnjudged path, exactly as documented. When every
 	// acceptance criterion already has evidence the sentinel stands down to the judge so a finished task completes.
-	criteriaMet := t.Supervision != nil && allCriteriaEvidenced(t.Supervision.Criteria)
+	criteriaMet := t.Supervision != nil && taskapp.AllCriteriaEvidenced(t.Supervision.Criteria)
 	if c, ok := taskDoneWithoutModel(replies, sideTurnBlocked, s.sentinelRecoveryEnabled(ctx), criteriaMet); ok {
 		if c.reasonKey == checkReasonNoReply && len(unlinked) > 0 {
 			c.reasonKey = checkReasonAgyUnlinked
@@ -320,7 +348,9 @@ func (s *Service) judgeTaskDone(ctx context.Context, t Todo) (taskDoneCheck, err
 		// Spot-checking on: the judge records each criterion as delivery evidence; it never accepts or closes the task.
 		in.Checks = len(in.Criteria) > 0 && s.reviewSamplePercent(ctx) < 100
 	}
-	c, err := judgeTaskDoneWith(ctx, s.models().PurposeModel("inbox.judge"), in)
+	c, err := roundbind.DoSend(ctx, func(mctx context.Context) (taskDoneCheck, error) {
+		return judgeTaskDoneWith(mctx, s.models().DoneModel(mctx), in)
+	})
 	c.claimCurrent, c.claimEarlier = collectReplyClaims(replies)
 	return c, err
 }
@@ -348,14 +378,6 @@ type taskDoneInput struct {
 	// RuntimeDelivery is the objective delivery for structured tasks.
 	RuntimeDelivery *TodoDelivery
 	RuntimeMergedPR bool
-}
-
-// allCriteriaEvidenced reports whether every acceptance criterion already has evidence (state "met"). An empty
-// criterion set is not "all met": tasks without explicit criteria keep the historical sentinel recovery behavior.
-// This mirrors placeholderEligibleTodo's stand-down guard so a sentinel placeholder on a fully-evidenced turn falls
-// through to the done judge instead of forcing another recovery episode (#19627 ARK R4 P2).
-func allCriteriaEvidenced(criteria []db.TodoCriterion) bool {
-	return taskapp.AllCriteriaEvidenced(len(criteria), func(i int) string { return criteria[i].State })
 }
 
 // taskDoneWithoutModel is the verdict given before any model is asked: a reply from a side conversation with no
@@ -485,7 +507,7 @@ func (s *Service) autoFinishTaskMode(t Todo, work time.Time, worked bool, immedi
 	defer leave()
 	ctx, cancel := context.WithTimeout(base, taskDoneTimeout)
 	defer cancel()
-	if skip := autoDoneSkip(t, work, worked); skip != "" {
+	if skip := s.autoDoneSkipForWork(ctx, t, work, worked); skip != "" {
 		if skip == "reopened" {
 			s.logf("task %s: reopened by the user and no new turn since: not judged", t.ID)
 		}
@@ -493,14 +515,15 @@ func (s *Service) autoFinishTaskMode(t Todo, work time.Time, worked bool, immedi
 		return
 	}
 	defer s.judgingTurn(t.ID)() // another look at the same turn waits for this judgment (turnAgain)
-	if !worked {
+	if work, worked = effectiveWorkFor(t, work, worked); !worked {
 		work = t.CreatedAt
 	}
 	if !s.taskCompletionCurrent(ctx, t, work) || recovery != nil && !s.failedJudgmentCurrent(ctx, t, *recovery) ||
 		s.tasks.turns.judging.Stopped() { // closed meanwhile: nothing is released (Close)
 		return
 	}
-	if e, ok := s.turnOf(ctx, t.ID); ok && e.Work.Equal(work) && e.deferredAction() != nil {
+	e, ok := s.turnOf(ctx, t.ID)
+	if ok && e.Work.Equal(work) && e.deferredAction() != nil {
 		s.resumeDeferredTaskAction(ctx, t, e)
 		return
 	}
@@ -512,16 +535,25 @@ func (s *Service) autoFinishTaskMode(t Todo, work time.Time, worked bool, immedi
 	if s.tasks.turns.judging.Stopped() { // closed meanwhile: no model is asked, and the next service judges the turn
 		return
 	}
-	c, err := s.judgeTaskDone(ctx, t)
-	if immediateRetry && err != nil && !ai.IsPaused(err) && !ai.IsNotConfigured(err) && ctx.Err() == nil && !s.tasks.turns.judging.Stopped() {
+	judgeCtx, j := s.models().BeginJudge(ctx, "done_auto", models.DoneRound(e.JudgeFailures, recovery != nil))
+	c, err := s.judgeTaskDone(judgeCtx, t)
+	leaseLapsed := func(e error) bool { return errors.Is(e, db.ErrWriterLeaseLost) && !s.tasks.turns.judging.Stopped() }
+	defer func() {
+		if !leaseLapsed(err) {
+			j.CloseAuto(err, c.Verdict == verdictNeedsUser, c.Verdict == verdictUnsure)
+		}
+	}()
+	if immediateRetry && err != nil && !ai.IsPaused(err) && !ai.IsNotConfigured(err) && !leaseLapsed(err) && ctx.Err() == nil && !s.tasks.turns.judging.Stopped() {
 		// One failed call (a model service hiccup, a reply that was no verdict) is asked once more before the task is
 		// left unjudged (#3111); no model at all is not asked again.
 		s.logf("task %s: done judge: %v (asked again)", t.ID, err)
 		if s.tasks.turns.judging.After(ctx, taskDoneRetryAfter) { // a stop ends the wait: not asked (drainInflight)
-			c, err = s.judgeTaskDone(ctx, t)
+			j.Finish(err, "retrying", false)
+			judgeCtx, j = s.models().BeginJudge(ctx, "done_auto", "immediate")
+			c, err = s.judgeTaskDone(judgeCtx, t)
 		}
 	}
-	if s.tasks.turns.judging.Stopped() { // stopped while judged: no failure is counted or deferred, the next service judges
+	if s.tasks.turns.judging.Stopped() || leaseLapsed(err) { // stopped or transient lease lapse: defer without counting a judge failure
 		return
 	}
 	c.run = run
@@ -547,15 +579,19 @@ func (s *Service) autoFinishTaskMode(t Todo, work time.Time, worked bool, immedi
 		}
 		if (err != nil && c.Verdict != verdictNeedsUser) || c.reasonKey == checkReasonNoReply || c.reasonKey == checkReasonAgyUnlinked {
 			s.deferFailedJudgmentProbe(stateCtx, t.ID, recovery.Judged)
+			j.Finish(err, "retrying", false)
 			return
 		}
 	} else if deferred, judgedErr := s.deferTaskDoneJudgment(stateCtx, t, work, err); deferred {
+		if !s.tasks.turns.judging.Stopped() {
+			j.Finish(err, "retrying", false)
+		}
 		return
 	} else {
 		err = judgedErr
 	}
 	if !s.tasks.turns.judging.Stopped() { // a service closed applies none: the next one judges the turn (Close)
-		s.applyTaskDone(stateCtx, t, work, worked, c, err)
+		s.applyTaskDone(j.Context(stateCtx), t, work, worked, c, err)
 	}
 }
 
@@ -573,8 +609,8 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 		s.discardTurnJudgment(ctx, t.ID, work, false)
 		return
 	}
-	since := work
-	if !worked {
+	since, workedNow := effectiveWorkFor(t, work, worked)
+	if !workedNow {
 		since = t.CreatedAt
 	}
 	if s.closedSince(t.ID, since) {
@@ -768,7 +804,9 @@ func (s *Service) doneCheckRoute() {
 				return
 			}
 		}
-		c, err := s.judgeTaskDone(ctx, t)
+		judgeCtx, j := s.models().BeginJudge(ctx, "done_manual", "first")
+		c, err := s.judgeTaskDone(judgeCtx, t)
+		j.Done(err, c.Verdict == verdictNeedsUser, c.Verdict == verdictUnsure)
 		c.run = run
 		if err != nil && c.Verdict != verdictNeedsUser {
 			// An explicit owner action is deterministic and must still be applied; every other model error leaves the

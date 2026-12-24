@@ -73,7 +73,7 @@ type Machine struct {
 	// fleetList is the patch base, before local changes such as the deleted-conversation overlay. Its lock orders
 	// acceptance of whole lists and patches across bus connections.
 	fleetListMu sync.Mutex
-	fleetList   fleetListBase
+	fleetList   sessioncache.FleetList
 	// archived are the archived rows the manager archivedBy tells apart from its list (fleet.archived, #6836), in the
 	// order told, and archivedAt each one's index by id. The apps never get them (Hub.shown leaves archived rows out);
 	// everything else that read the manager's list when they were in it reads them too (session, sessionList,
@@ -343,6 +343,9 @@ func (m *Machine) call(ctx context.Context, method string, params any, out any) 
 	if devicewire.IsSessionStart(method) && (info.Protocol == 0 || !slices.Contains(info.Capabilities, nodeproto.StartIdempotency)) &&
 		proto.KeyOfStart(params) != "" {
 		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(m.hub.contextLang(ctx), "assistant-tasks.start_replay_requires_update")}
+	}
+	if proto.MissingVisitorCapability(info, params) != "" || !slices.Contains(info.Capabilities, nodeproto.VisitorCodex) && proto.VisitorCodexRequest(params) {
+		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: "This computer's Persona needs an update to run visitor sessions."}
 	}
 	select {
 	case <-p.Done(): // closed, a new connection on its way: nothing was sent
@@ -953,6 +956,7 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			p["machine_id"] = m.cfg.ID
 			m.hub.broadcast(p)
 			if sid, _ := p["session_id"].(string); p["event"] == "Stop" {
+				m.hub.ttft.Completed(m.cfg.ID, sid)
 				m.hub.agentTurnEnded(m.cfg.ID, sid) // the extensions' agent.changed (agent_changed.go)
 			}
 		}

@@ -57,14 +57,6 @@ type searchCursor struct {
 	reconcilePending bool
 }
 
-// searchRefusal is one conversation's deterministic visibility-refusal backoff and log throttle.
-type searchRefusal struct {
-	delay   time.Duration
-	key     string
-	logged  time.Time
-	version int64
-}
-
 // searchPage is a session.items answer read after a seq.
 type searchPage struct {
 	Items          []proto.Item `json:"items"`
@@ -74,31 +66,38 @@ type searchPage struct {
 }
 
 type searchIndex struct {
-	mu            sync.Mutex
-	loaded        bool
-	reset         int64 // the resets' count its cursors are from (db.SearchReset)
-	rebuild       bool  // building into the staged generation while the live generation keeps serving searches
-	rebuildGen    string
-	cursors       map[searchKey]searchCursor
-	prefix        map[searchKey]string               // each conversation's rolling prefix hash through its indexed rows
-	verify        map[searchKey]*verifyState         // resumable prefix verification checkpoints across yields
-	readRev       map[searchKey]int64                // each conversation's searchVersion when it was last read through
-	missingRev    map[searchKey]int64                // each conversation's searchVersion when its transcript was found missing
-	readAt        map[searchKey]time.Time            // when it was last read
-	retry         map[searchKey]time.Time            // a failed read waits until then
-	refusal       map[searchKey]searchRefusal        // deterministic refusal backoff and log throttling
-	gone          map[searchKey]time.Time            // since when it has been missing from the list
-	book          conversationhistory.Book[struct{}] // the manager's own past the live list's week (#25046)
-	wake          chan struct{}
-	foreground    int       // interactive history reads in flight; background indexing yields while > 0
-	pressureUntil time.Time // background indexing yields until then after a saturated/timed-out write
-	pressureCheck func(context.Context) bool
+	mu             sync.Mutex
+	loaded         bool
+	reset          int64 // the resets' count its cursors are from (db.SearchReset)
+	rebuild        bool  // building into the staged generation while the live generation keeps serving searches
+	rebuildGen     string
+	cursors        map[searchKey]searchCursor
+	prefix         map[searchKey]string               // each conversation's rolling prefix hash through its indexed rows
+	verify         map[searchKey]*verifyState         // resumable prefix verification checkpoints across yields
+	verifyBytes    int64                              // estimated heap bytes currently retained across verify checkpoints
+	verifyTouchSeq uint64                             // monotonic touch order for evicting verify checkpoints under cap
+	verifyMaxBytes int64                              // optional test override for the global verifyState byte cap
+	readRev        map[searchKey]int64                // each conversation's searchVersion when it was last read through
+	missingRev     map[searchKey]int64                // each conversation's searchVersion when its transcript was found missing
+	readAt         map[searchKey]time.Time            // when it was last read
+	retry          map[searchKey]time.Time            // a failed read waits until then
+	refusal        map[searchKey]searchRefusal        // no timed retries for deterministic refusals
+	gone           map[searchKey]time.Time            // since when it has been missing from the list
+	book           conversationhistory.Book[struct{}] // the manager's own past the live list's week (#25046)
+	wakeDiff       conversationhistory.SessionWakeTracker
+	wake           chan struct{}
+	foreground     int       // interactive history reads in flight; background indexing yields while > 0
+	pressureUntil  time.Time // background indexing yields until then after a saturated/timed-out write
+	pressureCheck  func(context.Context) bool
 	// Pacing overrides for tests; zero uses the package defaults (load.go).
 	pagePace, backfillPace, rebuildPace, sweepBudgetOverride, readBudgetOverride time.Duration
 
 	// ownerGen counts the hub's machine-ownership changes (retryOwnershipRefusals): a read started before one does not
 	// set an ownership wait from its now stale refusal.
-	ownerGen uint64
+	ownerGen      uint64
+	logicalGen    uint64
+	refusalsDirty bool
+	owners        func() conversationhistory.LogicalLookup
 	// For tests: the page reader, store, clock, throttle wait, and restart-recheck batch cap.
 	fetch        func(ctx context.Context, machine, session string, afterSeq int) (searchPage, error)
 	store        searchStore
@@ -122,21 +121,6 @@ func (x *searchIndex) init() {
 	}
 }
 
-// retryWait applies an existing failure wait. A conversation whose search version changed gets a fresh attempt:
-// a segment may have become readable again, so neither the old refusal backoff nor its log throttle survives. A
-// machine another manager owns stays so whatever its conversations do: that wait ends when the hub's machine config
-// changes (RetryOwnershipRefusals). The caller holds x.mu.
-func (x *searchIndex) retryWait(k searchKey, version int64, now time.Time) (time.Duration, bool) {
-	if r, ok := x.refusal[k]; ok && r.version != version && r.key != devicewire.RefusalOtherManager {
-		delete(x.refusal, k)
-		delete(x.retry, k)
-	}
-	if at, ok := x.retry[k]; ok && now.Before(at) {
-		return at.Sub(now), true
-	}
-	return 0, false
-}
-
 // isMachineRefusalKey reports a permanent refusal key tied to machine ownership or removal rather than a logical
 // conversation segment: RetryOwnershipRefusals wakes it when the machine becomes this manager's, and logical
 // conversation changes leave it alone.
@@ -145,26 +129,13 @@ func isMachineRefusalKey(key string) bool {
 }
 
 // retryOwnershipRefusals ends the waits of reads refused because another manager owned or the hub removed the machine,
-// for the machines mine says are this manager's now, keeping their backoff and log throttle: the next sweep asks once.
+// for the machines mine says are this manager's now.
 // The caller holds x.mu.
 func (x *searchIndex) retryOwnershipRefusals(mine map[string]bool) {
 	for k, r := range x.refusal {
-		if isMachineRefusalKey(r.key) && mine[k.machine] {
-			delete(x.retry, k)
+		if isMachineRefusalKey(r.Key) && mine[k.machine] {
+			x.clearRefusal(k)
 		}
-	}
-}
-
-// forgetRefusals drops deterministic-refusal backoff after a structural logical change. A refusal because another
-// manager owns the machine or the machine was removed is not about logical conversations and stays
-// (retryOwnershipRefusals ends it). Ordinary transient-failure waits are untouched. The caller holds x.mu.
-func (x *searchIndex) forgetRefusals() {
-	for k, r := range x.refusal {
-		if isMachineRefusalKey(r.key) {
-			continue
-		}
-		delete(x.refusal, k)
-		delete(x.retry, k)
 	}
 }
 
@@ -192,10 +163,47 @@ func (c *Component) Wake() {
 	}
 }
 
-// ForgetRefusals clears deterministic-refusal backoff after a structural logical clear, unbind or segment change.
+func searchWakeCandidate(c proto.Session) bool {
+	return c.SessionID != "" && !c.IsDeleted() && !c.IsAssistantSubagent() && (c.Assistant || c.PaneID == "")
+}
+
+// ObserveSessions wakes the index sweep only when machine's listed conversations changed in membership,
+// revision, tail update time, archive/assistant/offline/logical state, or a turn ended.
+func (c *Component) ObserveSessions(machine string, list []proto.Session) bool {
+	if !c.search.wakeDiff.Observe(machine, list, searchWakeCandidate) {
+		return false
+	}
+	c.Wake()
+	return true
+}
+
+// ForgetMachine drops a formally removed machine's wake-diff snapshot.
+func (c *Component) ForgetMachine(machine string) {
+	c.search.wakeDiff.Forget(machine)
+}
+
+// pruneRemovedWakeMachines drops wake-diff snapshots for machines absent from a complete hub device
+// inventory (devices and others), retaining snapshots for ordinary offline machines and whenever the
+// inventory is incomplete or unavailable.
+func (s *Component) pruneRemovedWakeMachines(ctx context.Context) {
+	if !s.search.wakeDiff.HasMachines() {
+		return
+	}
+	if removed := s.removedMachineLookup(ctx); removed != nil {
+		s.search.wakeDiff.RetainMachines(func(machine string) bool { return !removed(machine) })
+	}
+}
+
+// ForgetRefusals rechecks logical ownership after a structural logical clear, unbind or segment change.
 func (c *Component) ForgetRefusals() {
 	c.search.mu.Lock()
-	c.search.forgetRefusals()
+	c.search.logicalGen++
+	for k, r := range c.search.refusal {
+		// A global invalidation need not concern this segment. Compare known owners on the next sweep.
+		if !isMachineRefusalKey(r.Key) && !r.OwnerKnown {
+			c.search.clearRefusal(k)
+		}
+	}
 	c.search.mu.Unlock()
 }
 
@@ -207,7 +215,7 @@ func (c *Component) RetryOwnershipRefusals(owns func(machine string) bool) {
 	c.search.ownerGen++ // a read already out brings back a refusal from before this change
 	refused := map[string]bool{}
 	for k, r := range c.search.refusal {
-		if isMachineRefusalKey(r.key) {
+		if isMachineRefusalKey(r.Key) {
 			refused[k.machine] = false
 		}
 	}
@@ -274,9 +282,14 @@ func (c *Component) searchLoad(ctx context.Context, st searchStore) bool {
 		return true
 	}
 	if ist, ok := st.(indexStore); ok {
-		return c.searchLoadIncremental(ctx, st, ist, reset, loaded)
+		if !c.searchLoadIncremental(ctx, st, ist, reset, loaded) {
+			return false
+		}
+	} else if !c.searchLoadLegacy(ctx, st, reset, loaded) {
+		return false
 	}
-	return c.searchLoadLegacy(ctx, st, reset, loaded)
+	c.restoreRefusals(ctx, reset)
+	return true
 }
 
 // searchLoadLegacy is the old whole-index reset for a test store without staged generations.
@@ -312,7 +325,8 @@ func (c *Component) searchLoadLegacy(ctx context.Context, st searchStore, reset 
 	defer c.search.mu.Unlock()
 	c.search.cursors, c.search.readRev, c.search.readAt, c.search.retry, c.search.refusal, c.search.gone = nil, nil, nil, nil, nil, nil
 	c.search.init()
-	c.search.prefix, c.search.verify, c.search.rebuild, c.search.rebuildGen = map[searchKey]string{}, map[searchKey]*verifyState{}, false, ""
+	c.search.prefix, c.search.rebuild, c.search.rebuildGen = map[searchKey]string{}, false, ""
+	c.search.clearVerifyLocked()
 	for _, r := range rows {
 		if c.host.ConversationAvailable(ctx, r.MachineID, r.SessionID) != nil {
 			continue
@@ -366,8 +380,14 @@ func (s *Component) searchSweep(ctx context.Context) time.Duration {
 	if st == nil || !s.searchLoad(ctx, st) {
 		return searchRetryAfter
 	}
+	defer s.saveRefusals(ctx)
+	s.pruneRemovedWakeMachines(ctx)
 	staging := s.staging()
 	list, _ := s.Conversations(ctx)
+	var owners conversationhistory.LogicalLookup
+	if s.search.owners != nil {
+		owners = s.search.owners()
+	}
 	now := s.searchNow()
 	sweepStart := time.Now()
 	type due struct {
@@ -381,6 +401,7 @@ func (s *Component) searchSweep(ctx context.Context) time.Duration {
 	next := searchIdle
 	s.search.mu.Lock()
 	s.search.init()
+	logicalGen := s.search.logicalGen
 	listed := map[searchKey]bool{}
 	for _, c := range list {
 		k := searchKey{c.MachineID, c.SessionID}
@@ -397,15 +418,14 @@ func (s *Component) searchSweep(ctx context.Context) time.Duration {
 		if rev, missing := s.search.missingRev[k]; missing && rev == ver {
 			continue
 		}
-		if read && !seen {
-			// Restart rechecks keep an existing failure wait across version changes: otherwise high-churn failures can
-			// consume every capped batch. Initial backfills and verified live updates retain the fresh-attempt behavior.
-			if at, ok := s.search.retry[k]; ok && now.Before(at) {
-				next = min(next, at.Sub(now))
+		if r, ok := s.search.refusal[k]; ok {
+			if isMachineRefusalKey(r.Key) || (r.Version == ver && r.sameOwner(owners, k)) {
 				continue
 			}
-		} else if wait, blocked := s.search.retryWait(k, ver, now); blocked {
-			next = min(next, wait)
+			s.search.clearRefusal(k)
+		}
+		if at, ok := s.search.retry[k]; ok && now.Before(at) {
+			next = min(next, at.Sub(now))
 			continue
 		}
 		if c.Status == proto.StatusWorking {
@@ -538,7 +558,6 @@ func (s *Component) searchSweep(ctx context.Context) time.Duration {
 		}
 		if err == nil {
 			delete(s.search.retry, k)
-			delete(s.search.refusal, k)
 			delete(s.search.missingRev, k)
 			s.search.readAt[k] = doneAt
 			if done {
@@ -565,27 +584,23 @@ func (s *Component) searchSweep(ctx context.Context) time.Duration {
 					delete(s.search.readRev, k)
 				}
 				delete(s.search.retry, k)
-				delete(s.search.refusal, k)
 			case conversationhistory.ReadFailurePermanent:
-				if isMachineRefusalKey(failRefusal) && d.gen != s.search.ownerGen {
-					delete(s.search.retry, k) // ownership or machine list changed while this read was out: ask again at once
-					break
+				r := searchRefusal{Key: failRefusal, Version: searchVersion(d.c)}
+				if isMachineRefusalKey(failRefusal) {
+					if d.gen != s.search.ownerGen {
+						break
+					}
+				} else {
+					if logicalGen != s.search.logicalGen {
+						break
+					}
+					r.Owner, r.Epoch, r.OwnerKnown = refusalOwner(owners, k)
 				}
-				r := s.search.refusal[k]
-				if r.key != failRefusal {
-					r.key, r.logged, r.delay = failRefusal, time.Time{}, 0
-				}
-				r.delay = conversationhistory.PermanentReadRetryAfter(r.delay)
-				r.version = searchVersion(d.c)
-				if conversationhistory.PermanentReadLogDue(r.logged, doneAt) {
-					r.logged = doneAt
-					s.host.Logf("assistant: search index: read a conversation on %s: %v (deterministic refusal; next attempt in %s)",
-						d.c.MachineID, err, r.delay)
-				}
+				// Expected visibility boundaries are silent and have no retry deadline.
+				delete(s.search.retry, k)
 				s.search.refusal[k] = r
-				s.search.retry[k] = doneAt.Add(r.delay)
+				s.search.refusalsDirty = true
 			default: // offline, timeout, moved history and other transient failures keep the ordinary retry
-				delete(s.search.refusal, k)
 				s.search.retry[k] = doneAt.Add(searchRetryAfter)
 				s.host.Logf("assistant: search index: read a conversation on %s: %v", d.c.MachineID, err)
 			}

@@ -505,6 +505,51 @@ struct TasksKernelSessionTests {
         #expect(title(.idle, .stopped) != idle)
     }
 
+    @Test func needsYouTaskStatusRefinesByNeedsKind() {
+        func title(_ phase: CoreTaskPhase, _ kind: CoreTaskNeedsKind?) -> String {
+            TasksKernelFormat.statusTitle(TaskSummary(phase: phase, needs: kind.map { CoreTaskNeeds(kind: $0) }))
+        }
+        let fallback = TasksKernelFormat.phaseTitle(.needsYou)
+        #expect(title(.needsYou, .decision) == String(localized: "Make a decision [Tasks Kernel]"))
+        #expect(title(.needsYou, .verify) == String(localized: "Ready to check [Tasks Kernel]"))
+        #expect(title(.needsYou, .retry) == String(localized: "Didn't Start"))
+        #expect(title(.needsYou, .signin) == String(localized: "Sign in again [Tasks Kernel]"))
+        #expect(title(.needsYou, .stepsProposed) == String(localized: "Confirm steps [Tasks Kernel]"))
+        #expect(title(.needsYou, .duplicate) == String(localized: "Check duplicate [Tasks Kernel]"))
+        #expect(title(.needsYou, .question) == String(localized: "Answer question [Tasks Kernel]"))
+        #expect(title(.needsYou, .plan) == String(localized: "Approve plan [Tasks Kernel]"))
+        #expect(title(.needsYou, .tool) == String(localized: "Approve action [Tasks Kernel]"))
+        #expect(title(.needsYou, .secret) == String(localized: "Password or key [Tasks Kernel]"))
+        #expect(title(.needsYou, .form) == String(localized: "Fill in form [Tasks Kernel]"))
+        #expect(title(.needsYou, nil) == fallback)
+        #expect(title(.needsYou, .unknown("future_kind")) == fallback)
+        #expect(title(.working, .plan) == TasksKernelFormat.phaseTitle(.working))
+    }
+
+    @Test func scopeLabelPrefersDirectionAndFallsBackToProject() {
+        #expect(TasksKernelFormat.scopeLabel(TaskSummary(project: "api", effectiveDirectionName: "  Core Platform  ")) == "Core Platform")
+        #expect(TasksKernelFormat.scopeLabel(TaskSummary(project: "  ios-app  ", effectiveDirectionName: "   ")) == "ios-app")
+        #expect(TasksKernelFormat.scopeLabel(TaskSummary(project: "   ", effectiveDirectionName: "")) == nil)
+        #expect(TasksKernelFormat.scopeLabel(TaskSummary()) == nil)
+    }
+
+    @Test func activityTimestampSelectsPhaseTimestampAndFallsBackToUpdatedAt() {
+        let updated = "2026-12-09T10:00:00Z"
+        #expect(TasksKernelFormat.activityTimestamp(TaskSummary(phase: .cancelled, updatedAt: updated, doneAt: "2026-12-09T09:00:00Z", cancelledAt: "2026-12-09T09:30:00Z")) == "2026-12-09T09:30:00Z")
+        #expect(TasksKernelFormat.activityTimestamp(TaskSummary(phase: .cancelled, updatedAt: updated, doneAt: "2026-12-09T09:00:00Z")) == "2026-12-09T09:00:00Z")
+        #expect(TasksKernelFormat.activityTimestamp(TaskSummary(phase: .cancelled, updatedAt: updated)) == updated)
+        #expect(TasksKernelFormat.activityTimestamp(TaskSummary(phase: .done, updatedAt: updated, doneAt: "2026-12-09T08:45:00Z")) == "2026-12-09T08:45:00Z")
+        #expect(TasksKernelFormat.activityTimestamp(TaskSummary(phase: .done, updatedAt: updated)) == updated)
+        #expect(TasksKernelFormat.activityTimestamp(TaskSummary(phase: .needsYou, updatedAt: updated, needs: CoreTaskNeeds(kind: .plan, since: "2026-12-09T08:30:00Z"))) == "2026-12-09T08:30:00Z")
+        #expect(TasksKernelFormat.activityTimestamp(TaskSummary(phase: .needsYou, updatedAt: updated)) == updated)
+        #expect(TasksKernelFormat.activityTimestamp(TaskSummary(phase: .working, updatedAt: updated, working: CoreTaskWorking(reason: .starting, since: "2026-12-09T08:15:00Z"))) == "2026-12-09T08:15:00Z")
+        #expect(TasksKernelFormat.activityTimestamp(TaskSummary(phase: .working, updatedAt: updated)) == updated)
+        #expect(TasksKernelFormat.activityTimestamp(TaskSummary(phase: .idle, updatedAt: updated, idle: CoreTaskIdle(reason: .stopped, since: "2026-12-09T08:00:00Z"))) == "2026-12-09T08:00:00Z")
+        #expect(TasksKernelFormat.activityTimestamp(TaskSummary(phase: .idle, updatedAt: updated)) == updated)
+        #expect(TasksKernelFormat.activityTimestamp(TaskSummary(phase: .waiting, updatedAt: updated)) == updated)
+        #expect(TasksKernelFormat.activityTimestamp(TaskSummary(phase: .pendingReview, updatedAt: updated)) == updated)
+    }
+
     /// 「交给 Agent」 on the task page (#24893): an open task with no Agent working on it, the web's and the to-dos page's rule.
     @Test func taskPageOffersHandOffOnlyOnAnOpenTaskWithNoAgentAtWork() {
         let offers = CoreTaskDetailView.offersHandOff
@@ -559,6 +604,21 @@ struct TasksKernelSessionTests {
         #expect(whole.map(\.count) == [2, 3])
         let searched = TasksKernelFormat.personalDueSections(due, shown: [shown[1], shown[3]], narrowed: true)
         #expect(searched.map(\.count) == [1, 1])
+    }
+
+    /// An all-Someday Active list renders no due sections while items are snoozed, yet still forwards
+    /// `due.next_boundary` so the boundary timer reloads the list when the next snoozed item wakes up.
+    @Test func personalDueBoundaryForwardsWhenAllBucketsAreEmpty() throws {
+        let wakeAt = "2026-12-08T15:00:00Z"
+        let due = try JSONDecoder().decode(TodoBoardDue.self, from: Data("""
+        {"groups":[{"key":"overdue","total_count":0,"visible_count":0,"todo_ids":[]},
+                   {"key":"due_today","total_count":0,"visible_count":0,"todo_ids":[]},
+                   {"key":"later","total_count":0,"visible_count":0,"todo_ids":[]}],
+         "next_boundary":"\(wakeAt)","zone":"UTC"}
+        """.utf8))
+        #expect(TasksKernelFormat.personalDueSections(due, shown: [], narrowed: false).isEmpty)
+        #expect(TasksKernelFormat.personalDueBoundary(due) == wakeAt)
+        #expect(TasksKernelFormat.personalDueBoundary(nil) == nil)
     }
 
     /// The page reopens where this device left it (#24893): the calendar's day kept as a civil date, the Tasks filter

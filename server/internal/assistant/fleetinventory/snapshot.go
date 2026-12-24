@@ -1,7 +1,9 @@
 package fleetinventory
 
 import (
+	"encoding/json"
 	"slices"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -35,7 +37,7 @@ func ChangedMachines(old, now map[string]assistantwire.SessionView) []string {
 // SameListView compares the fields that drive session list refreshes for a matched session ID.
 // Direction changes are published by the direction tree.
 func SameListView(a, b assistantwire.SessionView) bool {
-	return a.MachineID == b.MachineID && a.Title == b.Title && a.Archived == b.Archived &&
+	return a.MachineID == b.MachineID && a.Title == b.Title && a.Archived == b.Archived && a.ListedInAgents == b.ListedInAgents &&
 		a.Origin == b.Origin && a.OriginRef == b.OriginRef && a.OpenedBy == b.OpenedBy && a.Supervising == b.Supervising &&
 		(a.Direction != nil) == (b.Direction != nil) &&
 		slices.Equal(a.Tags, b.Tags) && slices.Equal(a.Queued, b.Queued) &&
@@ -109,4 +111,154 @@ func WithProvisional(seeded, cached map[string]assistantwire.SessionView) map[st
 		}
 	}
 	return seeded
+}
+
+// DiffFleetSnapshotMaps appends machines whose work, links, completion, quiet, or channel marks changed
+// between the old and new snapshot maps, and returns sessions that left an open task link.
+func DiffFleetSnapshotMaps(
+	changed []string,
+	oldWork, newWork map[[2]string]proto.WorkState,
+	oldLinks, newLinks map[[2]string]assistantwire.TodoLink,
+	oldCompleted, newCompleted map[[2]string]assistantwire.TodoLink,
+	oldQuiet, newQuiet map[[2]string]bool,
+	oldMarks, newMarks map[[2]string][]string,
+) ([]string, []assistantwire.SessionRef) {
+	add := func(mid string) {
+		if !slices.Contains(changed, mid) {
+			changed = append(changed, mid)
+		}
+	}
+	for k, w := range newWork {
+		if o, ok := oldWork[k]; !ok || !sameJSON(o, w) {
+			add(k[0])
+		}
+	}
+	for k := range oldWork {
+		if _, ok := newWork[k]; !ok {
+			add(k[0])
+		}
+	}
+	for k, l := range newLinks {
+		if o, ok := oldLinks[k]; !ok || o != l {
+			add(k[0])
+		}
+	}
+	var left []assistantwire.SessionRef
+	for k, o := range oldLinks {
+		if l, ok := newLinks[k]; !ok || l.TodoID != o.TodoID {
+			add(k[0])
+			left = append(left, assistantwire.SessionRef{MachineID: k[0], SessionID: k[1]})
+		}
+	}
+	for k, l := range newCompleted {
+		if o, ok := oldCompleted[k]; !ok || o != l {
+			add(k[0])
+		}
+	}
+	for k := range oldCompleted {
+		if _, ok := newCompleted[k]; !ok {
+			add(k[0])
+		}
+	}
+	for k := range newQuiet {
+		if !oldQuiet[k] {
+			add(k[0])
+		}
+	}
+	for k := range oldQuiet {
+		if !newQuiet[k] {
+			add(k[0])
+		}
+	}
+	for k, v := range newMarks {
+		if !slices.Equal(oldMarks[k], v) {
+			add(k[0])
+		}
+	}
+	for k := range oldMarks {
+		if _, ok := newMarks[k]; !ok {
+			add(k[0])
+		}
+	}
+	return changed, left
+}
+
+func sameJSON(a, b any) bool {
+	x, _ := json.Marshal(a)
+	y, _ := json.Marshal(b)
+	return string(x) == string(y)
+}
+
+// IndexWorkSnapshot indexes a WorkReport's sessions and active flag.
+func IndexWorkSnapshot(w *assistantwire.WorkReport) (map[[2]string]proto.WorkState, bool) {
+	work := make(map[[2]string]proto.WorkState, len(w.Sessions))
+	for _, sw := range w.Sessions {
+		work[[2]string{sw.MachineID, sw.SessionID}] = sw.Work
+	}
+	return work, w.On
+}
+
+// IndexChannelSnapshot indexes a ChannelsReport's source marks and answer times.
+func IndexChannelSnapshot(c *assistantwire.ChannelsReport) (map[[2]string][]string, map[[2]string]time.Time) {
+	marks := make(map[[2]string][]string, len(c.Marks))
+	for _, m := range c.Marks {
+		marks[[2]string{m.MachineID, m.SessionID}] = m.Channels
+	}
+	turns := make(map[[2]string]time.Time, len(c.Turns))
+	for _, t := range c.Turns {
+		turns[[2]string{t.MachineID, t.SessionID}] = t.Answered
+	}
+	return marks, turns
+}
+
+// IndexInboxAgents indexes an InboxReport's agent session IDs.
+func IndexInboxAgents(in *assistantwire.InboxReport) map[string]bool {
+	inbox := make(map[string]bool, len(in.Agents))
+	for _, a := range in.Agents {
+		inbox[a.SessionID] = true
+	}
+	return inbox
+}
+
+// SeedTodoLinks merges a durable todo report into fleet report maps before the first complete snapshot arrives.
+// It returns true when it seeded the maps (when none were populated yet) and leaves existing snapshot data untouched.
+func SeedTodoLinks(
+	t *assistantwire.TodoReport,
+	links, completed map[[2]string]assistantwire.TodoLink,
+	quiet map[[2]string]bool,
+	origins map[string]proto.WorkState,
+) (
+	map[[2]string]assistantwire.TodoLink,
+	map[[2]string]assistantwire.TodoLink,
+	map[[2]string]bool,
+	map[string]proto.WorkState,
+	bool,
+) {
+	if t == nil || links != nil || completed != nil || quiet != nil || origins != nil {
+		return links, completed, quiet, origins, false
+	}
+	nextLinks, nextCompleted, nextQuiet, nextOrigins := IndexTodoSnapshot(t)
+	return nextLinks, nextCompleted, nextQuiet, nextOrigins, true
+}
+
+// IndexTodoSnapshot indexes a TodoReport's links, completed links, quiet set, and origin counts.
+func IndexTodoSnapshot(t *assistantwire.TodoReport) (
+	links map[[2]string]assistantwire.TodoLink,
+	completed map[[2]string]assistantwire.TodoLink,
+	quiet map[[2]string]bool,
+	origins map[string]proto.WorkState,
+) {
+	links = make(map[[2]string]assistantwire.TodoLink, len(t.Links))
+	for _, l := range t.Links {
+		links[[2]string{l.MachineID, l.SessionID}] = l
+	}
+	completed = make(map[[2]string]assistantwire.TodoLink, len(t.Completed))
+	for _, l := range t.Completed {
+		completed[[2]string{l.MachineID, l.SessionID}] = l
+	}
+	quiet = make(map[[2]string]bool, len(t.Quiet))
+	for _, q := range t.Quiet {
+		quiet[[2]string{q.MachineID, q.SessionID}] = true
+	}
+	return links, completed, quiet, t.Origins
 }

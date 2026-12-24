@@ -17,7 +17,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"golang.org/x/sync/singleflight"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -54,6 +55,8 @@ var launcherCache struct {
 	settings map[string]string
 	// scripts: where each wrapper script on PATH is (pathlaunchers.go).
 	scripts map[string]string
+	// codexBin, codexScript, shellPath: canonical codex path, wrapper script path, and login-shell PATH.
+	codexBin, codexScript, shellPath string
 	// agyEnvs: static literal env overrides of discovered Antigravity wrappers eligible for isolated ACP channels.
 	agyEnvs map[string]map[string]string
 	// agyBin: resolved canonical agy executable path from login-shell PATH discovery.
@@ -90,13 +93,15 @@ func hasDiscoveredAgyWrapperEnv(name string) bool {
 // changes (such as node.configure updating extra_path) so the next launchers.list re-scans.
 func invalidateLauncherCache() {
 	launcherCache.Lock()
-	launcherCache.at = time.Time{}
-	launcherCache.failed = false
+	launcherCache.at, launcherCache.failed, launcherCache.shellPath = time.Time{}, false, ""
 	launcherCache.invalidated++
 	launcherCache.Unlock()
 	lastPathScan.Lock()
 	lastPathScan.got = nil
 	lastPathScan.Unlock()
+	probeCache.Lock()
+	probeCache.epoch++
+	probeCache.Unlock()
 }
 
 // launcherScript lists the login shell's launchers in one go (sourcing ~/.zshrc takes a while): what the
@@ -123,7 +128,7 @@ elif [ -n "$BASH_VERSION" ]; then
 fi
 printf '\035'
 PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
-if [ -n "$ZSH_VERSION" ]; then whence -p codex 2>/dev/null; else command -v codex 2>/dev/null; fi
+if [ -n "$ZSH_VERSION" ]; then whence -p codex 2>/dev/null; elif [ -n "$BASH_VERSION" ]; then builtin type -P codex 2>/dev/null; else command -v codex 2>/dev/null; fi
 printf '\035'
 if [ -n "$ZSH_VERSION" ]; then whence -p traex 2>/dev/null; else command -v traex 2>/dev/null; fi
 printf '\035'
@@ -216,9 +221,21 @@ func (n *Node) shellLaunchers(ctx context.Context, refresh ...bool) ([]proto.Lau
 		}
 		list, codex, settings, scripts, agyEnvs := mergeLaunchersWithAgyEnv(string(out))
 		aliases := codexAliasNames(string(out))
+		codexBin, codexScript, shellPath := discoveredCodexPaths(string(out))
 		launcherCache.Lock()
 		published := launcherCache.invalidated == inv
+		var evictProbe map[string]bool
 		if published {
+			evictProbe = make(map[string]bool, len(launcherCache.scripts)+len(scripts)+1)
+			for name := range launcherCache.scripts {
+				evictProbe[name] = true
+			}
+			for name := range scripts {
+				evictProbe[name] = true
+			}
+			if launcherCache.codexScript != "" || codexScript != "" || launcherCache.codexBin != codexBin {
+				evictProbe["codex"] = true
+			}
 			if wrong || !reflect.DeepEqual(launcherCache.list, list) { // an unchanged background read keeps the misses
 				launcherCache.lookups++
 			}
@@ -227,12 +244,20 @@ func (n *Node) shellLaunchers(ctx context.Context, refresh ...bool) ([]proto.Lau
 			launcherCache.rcAt, launcherCache.rcChecked = launcherCache.at, launcherCache.at
 			launcherCache.codexAliases = aliases
 			launcherCache.scripts = scripts
+			launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath = codexBin, codexScript, shellPath
 			launcherCache.agyEnvs = agyEnvs
 			launcherCache.agyBin = discoveredAgyBin(string(out))
 			launcherCache.generation++
 		}
 		current = discovery{list: list, generation: launcherCache.generation, invalidated: inv, published: published}
 		launcherCache.Unlock()
+		if published && len(evictProbe) > 0 {
+			probeCache.Lock()
+			for name := range evictProbe {
+				evictProbeCacheLocked(name)
+			}
+			probeCache.Unlock()
+		}
 		return current, nil
 	}
 	entered, _ := ctx.Value(launcherFetchObserverKey{}).(func())
@@ -436,7 +461,7 @@ func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codex map[stri
 		list = append(list, l)
 	}
 	maps.Copy(settings, pathSettings)
-	if strings.TrimSpace(claudePath) != "" && !slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Agent != agyAgent }) {
+	if strings.TrimSpace(claudePath) != "" && !slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Agent == "" || l.Agent == "claude" }) {
 		list = append(list, proto.Launcher{Name: "claude", DisplayName: "Claude Code"})
 	}
 	codex = map[string][]string{}
@@ -448,12 +473,33 @@ func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codex map[stri
 	} else if !taken["codex"] && !helperCodex {
 		codexWord = bundledCodexCLI() // the ChatGPT app's own, by its path: the shell would not find it
 	}
+	canonicalReadonlyUnsupported := false
+	canonicalQuotaScope := ""
+	if p := strings.TrimSpace(codexPath); filepath.IsAbs(p) {
+		if w, ok := codexScriptWrapper(p); ok {
+			canonicalReadonlyUnsupported = w.codexReadonlyUnsupported()
+			if dir := w.env["CODEX_HOME"]; filepath.IsAbs(dir) {
+				canonicalQuotaScope = quotaProfileScope("codex", filepath.Clean(dir))
+			}
+		} else if !codexCLIExecutable(p) {
+			roConflict, hasRemote, _, unverified := codexScriptStaticAudit(p, userHome())
+			canonicalReadonlyUnsupported = roConflict || hasRemote || unverified
+		}
+	}
 	if codexWord != "" && words["codex"] == nil && !slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == "codex" }) {
-		list = append(list, proto.Launcher{Name: "codex", Agent: "codex", Source: "zshrc", DisplayName: "Codex", PromptOptional: true, RunHere: true})
+		l := proto.Launcher{Name: "codex", Agent: "codex", Source: "zshrc", DisplayName: "Codex", PromptOptional: true, RunHere: true}
+		if !taken["codex"] {
+			l.ReadonlyUnsupported = canonicalReadonlyUnsupported
+			l.QuotaScope = canonicalQuotaScope
+		}
+		list = append(list, l)
 		codex["codex"] = []string{codexWord}
 	}
 	for _, l := range ls {
 		if _, listed := helperRows[l.Name]; !listed {
+			if (canonicalReadonlyUnsupported && nodekit.CodexArgvInvokesBareCodex(words[l.Name])) || nodekit.CodexArgvUsesUnsafeLookup(words[l.Name]) {
+				l.ReadonlyUnsupported = true
+			}
 			list = append(list, l)
 			codex[l.Name] = words[l.Name]
 		}
@@ -473,7 +519,7 @@ func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codex map[stri
 	} {
 		if _, listed := helperRows[bin.name]; strings.TrimSpace(bin.path) != "" && !listed && codex[bin.name] == nil {
 			l := proto.Launcher{Name: bin.name, Agent: bin.agent, Source: "zshrc",
-				DisplayName: bin.displayName, RuntimeFallback: bin.agent == agyAgent && !taken[bin.name]}
+				DisplayName: bin.displayName, RuntimeFallback: bin.agent == agyAgent && !taken[bin.name], RunHere: bin.agent == agyAgent}
 			if bin.agent == cursorAgent {
 				l.PermissionModes = cursor.ECursorACPPermissionModes
 			}
@@ -503,7 +549,7 @@ func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codex map[stri
 		codex[agyRemoteCLILauncher] == nil &&
 		!slices.ContainsFunc(list, func(existing proto.Launcher) bool { return existing.Name == agyRemoteCLILauncher }) {
 		list = append(list, proto.Launcher{Name: agyRemoteCLILauncher, Agent: agyAgent, Source: "zshrc",
-			DisplayName: agyRemoteCLIDisplayName, RemoteAgent: true})
+			DisplayName: agyRemoteCLIDisplayName, RemoteAgent: true, RunHere: true})
 	}
 	return list, codex, settings, scripts, agyEnvs
 }
@@ -515,6 +561,15 @@ func discoveredAgyBin(out string) string {
 		return ""
 	}
 	return strings.TrimSpace(parts[7])
+}
+
+func discoveredCodexPaths(out string) (bin, script, shellPath string) {
+	body, _ := launcherOutput(out)
+	bin, script = nodekit.DiscoveredCodexPaths(body, bashAliasMark, bashAliases, func(p string) bool {
+		_, ok := codexScriptWrapper(p)
+		return ok
+	})
+	return bin, script, nodekit.DiscoveredShellPath(body)
 }
 
 // codexAliasNames keeps the provenance mergeLaunchers' argv map alone cannot carry:
@@ -893,7 +948,7 @@ func parseAgyAliases(out string) ([]proto.Launcher, map[string]map[string]string
 		if ok {
 			w := wrapper{agent: agyAgent, env: env, args: args, envUnknown: envUnknown}
 			list = append(list, proto.Launcher{Name: name, Agent: agyAgent, Model: w.model(), Source: "zshrc",
-				RemoteAgent: slices.Contains(args, agyRemoteAgentFlag)})
+				RunHere: true, RemoteAgent: slices.Contains(args, agyRemoteAgentFlag)})
 			if chEnv, ok := agyWrapperChannelEnv(w); ok {
 				envs[name] = chEnv
 			}

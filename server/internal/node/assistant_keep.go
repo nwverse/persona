@@ -5,8 +5,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/execpolicy"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
+	"github.com/nwverse/persona/server/internal/node/execpolicy"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/osproc"
 )
@@ -64,7 +64,7 @@ var (
 func (k *assistantKeeper) stopAll() {
 	k.mu.Lock()
 	kept := k.sessions.Drain()
-	warm := k.cacheWarm
+	warm, gp := k.cacheWarm, k.gp
 	k.mu.Unlock()
 	procs := make([]*assistantProc, 0, len(kept))
 	for _, p := range kept {
@@ -76,6 +76,9 @@ func (k *assistantKeeper) stopAll() {
 	}
 	if left := stopAndWait(procs); left > 0 {
 		log.Printf("node: %d kept conversations still running after SIGKILL", left)
+	}
+	if armed, _, _ := runnerHandoverArmed(); !armed && gp != nil {
+		gp.sp.Close()
 	}
 }
 
@@ -392,18 +395,19 @@ func (p *assistantProc) ownerOr(n *Node) *Node {
 func (n *Node) resumeAssistants(adopted []*assistantProc) {
 	n.persistAdoptedCodexTasks(adopted)
 	for _, p := range adopted {
+		n.deltaMu.Lock()
 		p.mu.Lock()
 		tasks := append([]string(nil), p.tasks...)
-		text := p.partial.String()
-		busy := p.busy
+		text, busy := p.partial.String(), p.busy
 		p.mu.Unlock()
+		if busy && text != "" {
+			n.notifyDelta(p.id, text)
+		}
+		n.deltaMu.Unlock()
 		if p.cx != nil {
 			p.cx.scheduleTaskSync(false)
 		} else {
 			n.rememberTasks(p.id, tasks)
-		}
-		if busy && text != "" {
-			n.emitDelta(p.id, text)
 		}
 	}
 	if len(adopted) > 0 {

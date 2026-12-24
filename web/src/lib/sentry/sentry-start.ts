@@ -39,7 +39,7 @@ import {
   init,
   linkedErrorsIntegration,
   reportingObserverIntegration,
-  startInactiveSpan,
+  spanStreamingIntegration,
   uiProfiler,
   userTimingIntegration,
   type BrowserOptions,
@@ -50,7 +50,8 @@ import { api, ApiError } from "../api";
 import { BASE, stripBase } from "../base";
 import { parse } from "../router";
 import { entryBuild, pageType, regionOf, testidOp } from "../rum/names";
-import { connectionAttributes, ResourceSizes, responseHeaderAttributes } from "./net";
+import { pageLife } from "../rum/page-life";
+import { awayAttributes, connectionAttributes, loadAttributes, ResourceSizes, responseHeaderAttributes } from "./net";
 import { FOREIGN_USER_TIMING, REQUEST_HEADERS, RESPONSE_HEADERS, scrubBreadcrumb, scrubEnvelope, scrubEvent, scrubSpan, type Scrubbers } from "./scrub";
 
 export const SDK_FEATURE = "telemetry_sdk";
@@ -92,6 +93,17 @@ async function prepared(body: string | Uint8Array, s: Scrubbers): Promise<{ body
   return { body: bytes as BodyInit, size: bytes.length, gzip: false };
 }
 
+/**
+ * The SDK streams spans (`traceLifecycle: "stream"`, its default) and, left as it is, sends a trace's spans 500 ms after
+ * each segment ends. A request the page makes outside a page load or a navigation is a segment of its own, so that is
+ * an envelope per request, and a busy minute ran into the server's 120 envelopes a minute (#38015). Without
+ * `flushOnSegmentEnd` a trace's spans go every 5 s, or at 1,000 spans or 5 MB; the SDK still sends what it holds when the
+ * page is hidden (its client flushes on `visibilitychange`, browserTracingIntegration on `pagehide`).
+ */
+export function spanStreaming() {
+  return spanStreamingIntegration({ flushOnSegmentEnd: false });
+}
+
 /** What the page hands the SDK: the error reporter's scrubbing (passed in so this chunk shares none of its code). */
 export interface SentryDeps {
   pathPattern(path: string): string;
@@ -102,8 +114,6 @@ export interface SentryDeps {
 export interface SentryHandle {
   capture(error: unknown, how: { mechanism?: string; level?: SeverityLevel; componentStack?: string | null }): void;
   crumb(category: string, message: string, level: SeverityLevel): void;
-  /** A span of the page's own (lib/rum/sheet-bisect.ts, a temporary diagnostic), from start to end in epoch ms. */
-  span(name: string, attrs: Record<string, string | number>, start: number, end: number): void;
   stop(): void;
 }
 
@@ -176,6 +186,8 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
     let stopReplay: (() => void) | null = null;
     let rotate: ReturnType<typeof setInterval> | undefined;
     const sizes = new ResourceSizes();
+    // when each request started on the page's clock, for its awayAttributes
+    const requestStarts = new WeakMap<object, number>();
     const stop = () => {
       if (stopped) return;
       stopped = true;
@@ -215,8 +227,13 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
         browserTracingIntegration({
           beforeStartSpan: (options) => ({ ...options, name: pageOf(location.href) }),
           shouldCreateSpanForRequest: (url) => !OWN_REPORTS.test(url),
-          onRequestSpanStart: (span) => span.setAttributes(connectionAttributes()),
-          onRequestSpanEnd: (span, info) => span.setAttributes(responseHeaderAttributes(info.headers)),
+          onRequestSpanStart: (span) => {
+            span.setAttributes(connectionAttributes());
+            requestStarts.set(span, pageLife()?.mark() ?? performance.now()); // a sleep before it is not the request's
+          },
+          // and how much of the request the page was hidden or frozen and the computer asleep (net.ts, #38414)
+          onRequestSpanEnd: (span, info) =>
+            span.setAttributes({ ...responseHeaderAttributes(info.headers), ...awayAttributes(requestStarts.get(span), performance.now()) }),
           enableInp: true,
           enableLongTask: true,
           enableLongAnimationFrame: true,
@@ -233,6 +250,8 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
         httpContextIntegration(),
         fetchStreamPerformanceIntegration(),
         bfcacheMetricsIntegration(),
+        // a trace's spans every 5 s (#38015), not one envelope per request
+        spanStreaming(),
         // the app's own marks and measures only (scrub.ts)
         userTimingIntegration({ ignore: [FOREIGN_USER_TIMING] }),
         elementTimingIntegration(),
@@ -254,9 +273,13 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
       beforeSend: (event) => scrubEvent(event, scrubbers),
       beforeSendSpan: (span) => {
         sizes.fill(span.attributes as Record<string, unknown>, span.start_timestamp, location.origin);
+        // whether the page loaded visible, and when it was first shown (net.ts loadAttributes)
+        if ((span.attributes as Record<string, unknown>)["sentry.op"] === "pageload") Object.assign(span.attributes as object, loadAttributes());
         return scrubSpan(span, scrubbers);
       },
     });
+    // the page's hidden, frozen and asleep stretches from now on, for the requests' awayAttributes
+    pageLife();
     // a trace's root span (a page load, a navigation, an interaction) carries the connection as it started
     getClient()?.on("spanStart", (span) => {
       if (getRootSpan(span) === span) span.setAttributes(connectionAttributes());
@@ -292,15 +315,6 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
       },
       crumb(category, message, level) {
         if (!stopped) addBreadcrumb({ category, message, level });
-      },
-      span(name, attrs, start, end) {
-        if (stopped) return;
-        try {
-          const attributes = Object.fromEntries(Object.entries(attrs).map(([k, v]) => [`persona.probe.${k}`, v]));
-          startInactiveSpan({ name, op: "ui.probe", startTime: start / 1000, attributes, forceTransaction: true }).end(end / 1000);
-        } catch {
-          // a diagnostic is never worth an error
-        }
       },
       stop,
     };

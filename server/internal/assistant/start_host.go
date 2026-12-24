@@ -26,7 +26,14 @@ type launchCustodyMeta struct {
 	confirmed                                                           *PlanTask
 }
 
+// startFromKey is what a start came from, for when its caller does not say whose tree it is in (call): its to-do's
+// origin, else the session that started it (machine/session).
+type startFromKey struct{}
+
 func (s *Service) startResolved(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, custody launchCustodyMeta) (proto.Session, error) {
+	if t, _ := s.todoNow(custody.TodoID); t.Origin != "" || custody.ParentSession != "" {
+		ctx = context.WithValue(ctx, startFromKey{}, cmp.Or(t.Origin, leaderRef(custody.ParentMachine, custody.ParentSession)))
+	}
 	s.models().ApplyResolvedToParams(ctx, r, params)
 	if err := custody.confirmed.checkReplacementParams(params); err != nil {
 		return proto.Session{}, err
@@ -66,6 +73,9 @@ func isSubagentOrigin(origin string) bool {
 func (s *Service) recordCustodyResolvedLaunch(ctx context.Context, machine, session string, r assistantwire.ResolvedLaunchWire, meta launchCustodyMeta) {
 	if machine == "" || session == "" {
 		return
+	}
+	if r.Todo == "" && meta.TodoID != "" {
+		r.Todo = meta.TodoID
 	}
 	toolscope.Bind(&r, meta.TodoID, meta.A2ATaskID)
 	machine, cp := s.canonical(machine), r
@@ -110,6 +120,9 @@ func (s *Service) resolvedLaunchFor(ctx context.Context, machine, session string
 		if row, err := st.Custody(ctx, machine, session); err == nil && row != nil && len(row.ResolvedLaunch) > 0 {
 			var out assistantwire.ResolvedLaunchWire
 			if json.Unmarshal(row.ResolvedLaunch, &out) == nil && out.Runtime != "" {
+				if out.Todo == "" && row.TodoID != "" {
+					out.Todo = row.TodoID
+				}
 				return out, true
 			}
 		}

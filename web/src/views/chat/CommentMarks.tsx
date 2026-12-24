@@ -11,6 +11,7 @@ import { addQuote, cancelNote, getQuotes, removeQuote, setCommentImages, setNote
 import { focusComposer } from "../../lib/card-keys";
 import { selectionAutofocusLab } from "../../lib/labs";
 import { dataSaverEnabled } from "../../lib/lazy-page";
+import { uiLabPreference } from "../../lib/ui-lab-preferences";
 import { useLinkManager, useShownManager } from "../../lib/manager-choice";
 import { modelPurpose } from "../../lib/model-config";
 import { focusKind } from "../../lib/shortcuts";
@@ -49,18 +50,9 @@ interface PinEdit {
   originalImages?: readonly CommentImage[];
 }
 
-// Settings › Labs "Menu for selected words" (#31799): off by default, in this browser only. The Labs page
-// (lib/labs-selection-menu.ts) writes the key, a test holds the two equal. Read at each right click, so turning it on or
-// off applies to the next one; off, the browser keeps its own menu over the words.
+// Read at each right click so a shared change applies to the next selection.
 export const SELECTION_MENU_LAB_KEY = "persona.labs.selection_menu";
-
-function selectionMenuLab(): boolean {
-  try {
-    return localStorage.getItem(SELECTION_MENU_LAB_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
+const selectionMenuLab = uiLabPreference("selection_menu").read;
 
 /** A right click, or a Mac's Control-click: the press that asks for a context menu. */
 function contextPress(e: PointerEvent): boolean {
@@ -360,21 +352,26 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
         read(true);
       } else soon();
     };
+    // A scroll or a resize makes no selection: with no bar, pin or menu open it has nothing to move, and reading the
+    // selection lays the page out (Selection.isCollapsed), once more after every switch of chat scrolled to its end (#37406).
+    const soonIfOpen = () => {
+      if (draftRef.current || editingPinRef.current || menuOpen.current) soon();
+    };
     const el = scroller.current;
     document.addEventListener("selectionchange", soon);
     document.addEventListener("pointerdown", down, true);
     document.addEventListener("pointerup", up, true);
     document.addEventListener("pointercancel", up, true);
-    el?.addEventListener("scroll", soon, { passive: true });
-    window.addEventListener("resize", soon);
+    el?.addEventListener("scroll", soonIfOpen, { passive: true });
+    window.addEventListener("resize", soonIfOpen);
     return () => {
       cancelAnimationFrame(frame);
       document.removeEventListener("selectionchange", soon);
       document.removeEventListener("pointerdown", down, true);
       document.removeEventListener("pointerup", up, true);
       document.removeEventListener("pointercancel", up, true);
-      el?.removeEventListener("scroll", soon);
-      window.removeEventListener("resize", soon);
+      el?.removeEventListener("scroll", soonIfOpen);
+      window.removeEventListener("resize", soonIfOpen);
     };
   }, [can, read, scroller]);
 

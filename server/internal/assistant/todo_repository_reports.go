@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -223,7 +224,7 @@ func (s *Service) agentRepositoryTool(ctx context.Context, machine, session, nam
 
 // taskRepositoryReportLinks are the addresses in an agent's report, without the punctuation after them.
 func taskRepositoryReportLinks(text string) []string {
-	if block := deliveryCloseout(text); block != "" {
+	if block := closeout.DeliveryBlock(text); block != "" {
 		var artifacts []proto.WorkArtifact
 		for _, line := range strings.Split(block, "\n") {
 			if prefix := closeoutPRLine.FindString(line); prefix != "" {
@@ -344,7 +345,7 @@ func (s *Service) ownedTaskRepositoryLinkInputs(ctx context.Context, todo Todo, 
 			if !found || call.TS.IsZero() || call.TS.Before(linkedAt) || call.TS.After(reportAt) {
 				continue
 			}
-			op, cwd := taskRepositoryNativeCommand(call)
+			op, cwd := repository.NativeCommand(call.ToolName, call.ToolInput)
 			switch output := it.Text + "\n" + it.Outcome.Tail; op {
 			case "create":
 				urls := taskRepositoryArtifactLinks([]proto.WorkArtifact{{Kind: "pr", Ref: output}}, false)
@@ -354,8 +355,8 @@ func (s *Service) ownedTaskRepositoryLinkInputs(ctx context.Context, todo Todo, 
 					proven[urls[0]] = true
 				}
 			case "push":
-				for _, match := range repositoryPushResult.FindAllStringSubmatch(output, -1) {
-					pushed[strings.TrimPrefix(match[1], "refs/heads/")] = cwd
+				for _, branch := range repository.PushedBranches(output) {
+					pushed[branch] = cwd
 					if cwd != "" {
 						pushCwd = cwd
 					}

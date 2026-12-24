@@ -44,6 +44,9 @@ type ModelRecord struct {
 	Binding  assistantwire.ModelBinding `json:"binding"`
 	// Candidates is the purpose's optional ordered model fallback setting (model_candidates.go).
 	Candidates *CandidateSetting `json:"candidates,omitempty"`
+	// Fallbacks is a launcher purpose's optional ordered backup model chain (launcher_fallbacks.go).
+	// Stored as a pointer so ModelRecord remains comparable.
+	Fallbacks *[]assistantwire.PurposeFallbackBinding `json:"fallbacks,omitempty"`
 	// Role holds the supplementary fields of assistant.supervise. Its launch binding is Binding above.
 	Role *supervisionRole `json:"role,omitempty"`
 	// Pool is an optional node execution pool reference (purpose_pools.go), active when the execution-pools module is on.
@@ -120,6 +123,8 @@ type ModelPurpose struct {
 	// Candidates is an API purpose's ordered fallback editor (model_candidates.go). An extension also sees its
 	// recently requested lists; a built-in purpose starts with only its binding.
 	Candidates *modelCandidates `json:"candidates,omitempty"`
+	// Fallbacks is a launcher purpose's optional ordered backup model chain (launcher_fallbacks.go), omitted when unset.
+	Fallbacks []assistantwire.PurposeFallbackBinding `json:"fallbacks,omitempty"`
 	// Usage is what the purpose's calls of the last 7 days added up to (model_usage.go); the list only, none without calls.
 	Usage *db.ModelUsage `json:"usage,omitempty"`
 	// Circuit is the live sliding-window error-rate health of an API purpose (purpose_circuit.go), omitted when untouched.
@@ -144,7 +149,7 @@ func (p ModelPurpose) LaunchForm() string {
 	}
 	for _, id := range []string{p.ID, p.Parent} {
 		switch id {
-		case "assistant", "schedule", "inbox.agent", "lark.agent":
+		case "assistant", "schedule", "inbox.agent", "lark.agent", PurposeScheduleDefault, PurposeWorkoutReport:
 			return "headless"
 		case "agent.new", PurposeReviewCode:
 			return "engine"
@@ -163,11 +168,11 @@ var ModelCategoryIDs = []string{"assistant", "agent.new", "kb", "inbox.triage", 
 // in the order of Agents' uses, then the background supervisor's (#5806), then the In-meeting conversation's and
 // Meeting minutes' (#7980), then Main chat and Code review (review.code), last so the rows the apps drew before each
 // was listed keep their order; category-default assignment and model profiles must not write them.
-var ModelConfigIDs = append(slices.Clone(ModelCategoryIDs), PurposeAgent, PurposeLarkAgent, PurposeLarkxGuest, PurposeSupervise, kb.PurposeMeetingRoom, kb.PurposeMeetingMinutes, PurposeMain, PurposeReviewCode, PurposeReviewPlan)
+var ModelConfigIDs = append(slices.Clone(ModelCategoryIDs), PurposeAgent, PurposeLarkAgent, PurposeLarkxGuest, PurposeLarkxGuestAgent, PurposeSupervise, kb.PurposeMeetingRoom, kb.PurposeMeetingMinutes, PurposeMain, PurposeReviewCode, PurposeReviewPlan)
 
-// AgentsOverride: a use of Agents the user may set apart (the AI twin, #4232). Lark /agent keeps its own record and
+// AgentsOverride reports uses the user can set apart from Agents. Lark /agent keeps its own record and
 // storage namespace but follows the conversation defaults, so it is not an Agents override.
-func AgentsOverride(id string) bool { return id == PurposeAgent }
+func AgentsOverride(id string) bool { return id == PurposeAgent || id == PurposeLarkxGuestAgent }
 
 const PurposeMain = dispatchcap.PurposeMain
 
@@ -206,8 +211,7 @@ type SettingsView struct {
 	// defaultPermissionMode is new conversations' permission mode ("": the built-in default).
 	defaultPermissionMode string
 	// limitFallbacks are the launchers a usage limit falls back to, as saved (CleanLimitFallbacks cleans them).
-	limitFallbacks          []string
-	automaticLimitFallbacks bool
+	limitFallbacks []string
 
 	collaborationRoles bool
 }
@@ -217,11 +221,6 @@ type SettingsView struct {
 func NewSettingsView(machineID, main, mainRouteMachine, launcher, defaultPermissionMode string, limitFallbacks []string, collaborationRoles bool) SettingsView {
 	return SettingsView{machineID: machineID, main: main, mainRouteMachine: mainRouteMachine, launcher: launcher,
 		defaultPermissionMode: defaultPermissionMode, limitFallbacks: limitFallbacks, collaborationRoles: collaborationRoles}
-}
-
-func (view SettingsView) WithAutomaticLimitFallbacks(enabled bool) SettingsView {
-	view.automaticLimitFallbacks = enabled
-	return view
 }
 
 // The purposes the rest of the assistant runs its models under, declared with the list that names them.
@@ -239,6 +238,8 @@ const (
 	// It inherits the conversation defaults but can be set apart so visitor research uses a bounded,
 	// cost-appropriate model without changing the owner's main chat.
 	PurposeLarkxGuest = "larkx.guest"
+	// PurposeLarkxGuestAgent is the engine default for Agents delegated by a private DM visitor's tree.
+	PurposeLarkxGuestAgent = "larkx.guest.agent"
 	// PurposeSuggestNext is the small model that proposes a next message for a watched chat (suggest_next.go).
 	PurposeSuggestNext = "suggest.next"
 	// PurposeSupervise is the model purpose the background supervisor runs under; it inherits the main chat's.
@@ -247,6 +248,9 @@ const (
 	PurposeTimelineImportance = "timeline.importance"
 	// PurposeOrganize proposes groups for recent Persona chats from their titles (assistant/convorganize, #32854).
 	PurposeOrganize = "assistant.organize"
+	// PurposeOverviewOutline files a settled turn of the main conversation or of a direction into the Overview's
+	// question outline (assistant/overviewoutline/trigger.go, #38708).
+	PurposeOverviewOutline = assistantwire.PurposeOverviewOutline
 	// PurposeReviewCode is the opt-in model purpose for independent code reviews.
 	PurposeReviewCode = "review.code"
 	// PurposeReviewPlan is the opt-in direct-API model purpose for second opinions on plans and decisions.
@@ -286,6 +290,7 @@ var ModelPurposes = []ModelPurpose{
 	// Allowlisted private-DM visitor research guests run the same isolated Claude Code launcher but may be bound to
 	// their own model/effort; empty binding follows Conversation defaults like lark.agent.
 	inheritedModelPurpose(ModelPurpose{ID: PurposeLarkxGuest, Group: "group_agents", Kind: "launcher"}, "assistant"),
+	inheritedModelPurpose(ModelPurpose{ID: PurposeLarkxGuestAgent, Group: "group_agents", Kind: "launcher"}, "agent.new"),
 	sharedModelPurpose(ModelPurpose{ID: "inbox.judge", Group: "group_triage", Kind: "api"}, "inbox.triage"),
 	sharedModelPurpose(ModelPurpose{ID: "agent.triage", Group: "group_triage", Kind: "api"}, "inbox.triage"),
 	// Tagging what a conversation says with information categories (info_tag.go, #13246): short calls with no tools,
@@ -300,6 +305,11 @@ var ModelPurposes = []ModelPurpose{
 	// Proposing groups for the recent Persona chats from their titles (assistant/convorganize, #32854): one short call
 	// with no tools when the owner asks, always on Sorting's model.
 	sharedModelPurpose(ModelPurpose{ID: PurposeOrganize, Group: "group_triage", Kind: "api"}, "inbox.triage"),
+	// Filing a settled turn of the main conversation or of a direction into the Overview's question outline
+	// (assistant/overviewoutline/trigger.go, #38708): at most one short call per direction every two minutes, with no
+	// tools. A record of its own, on Sorting's model until it is given another, so the owner may switch it off alone
+	// (assistantwire.PurposeCanDisable).
+	inheritedModelPurpose(ModelPurpose{ID: PurposeOverviewOutline, Group: "group_triage", Kind: "api"}, "inbox.triage"),
 	// The owner-words triage (ownerwords/triage): Sorting's model until it is given its own (OwnModelRecord, #28773).
 	inheritedModelPurpose(ModelPurpose{ID: assistantwire.PurposeOwnerWordsTriage, Group: "group_triage", Kind: "api"}, "inbox.triage"),
 	// Sorting's operations (triage_operations.go): each with its own record and its own count, on Sorting's model
@@ -342,6 +352,9 @@ var ModelPurposes = []ModelPurpose{
 	// by default, which is not logged in on every hub machine).
 	sharedModelPurpose(ModelPurpose{ID: "schedule", Group: "group_assistant", Kind: "launcher"}, "assistant"),
 	inheritedModelPurpose(ModelPurpose{ID: assistantwire.PurposeOwnerWordsProgress, Group: "group_assistant", Kind: "launcher"}, "assistant"), // ownerwords/progress
+	// Scheduled tasks that name no model, and the automatic workout report: the main chat's model until set apart (#38845).
+	inheritedModelPurpose(ModelPurpose{ID: PurposeScheduleDefault, Group: "group_assistant", Kind: "launcher"}, "assistant"),
+	inheritedModelPurpose(ModelPurpose{ID: PurposeWorkoutReport, Group: "group_assistant", Kind: "launcher"}, "assistant"),
 	// The background supervisor (supervise_background.go, #4927): the main chat's model until it is given its own, which
 	// may be a cheaper or a stronger one. In the catalog the apps list (modelConfigIDs, #5806): each app that asked for
 	// it by its own id draws it once, and one from before draws the row with the name sent here.
@@ -408,7 +421,7 @@ func IsTaskPurpose(id string) bool { return strings.HasPrefix(id, "task.") }
 
 // TaskModelPurpose describes a task's own model record and its conversation baseline on the execution machine.
 func TaskModelPurpose(taskID, machine string) ModelPurpose {
-	return inheritedModelPurpose(ModelPurpose{ID: "task." + taskID, CategoryID: "assistant", Kind: "launcher", MachineID: machine}, "assistant")
+	return inheritedModelPurpose(ModelPurpose{ID: "task." + taskID, CategoryID: "assistant", Kind: "launcher", MachineID: machine}, TaskDefaultPurpose(taskID))
 }
 
 func extensionModelPurpose(id string) ModelPurpose {
@@ -438,9 +451,10 @@ func ModelKey(id string) string { return ModelKeyPrefix + id }
 
 // The AI twin, Lark /agent and a task's own use were retired with category-only settings. A fresh namespace keeps
 // dormant records (model_config.inbox.agent, model_config.lark.agent, model_config.task.<id>) inert, including their
-// revisions. Only a new user save creates such a record.
+// revisions. Only a new user save creates such a record. Newer AgentsOverride purposes such as larkx.guest.agent
+// have no dormant records, so they use the ordinary model_config. prefix.
 func ModelRecordKey(id string) string {
-	if AgentsOverride(id) || id == PurposeLarkAgent || IsTaskPurpose(id) {
+	if id == PurposeAgent || id == PurposeLarkAgent || IsTaskPurpose(id) {
 		return ModelOverrideKeyPrefix + id
 	}
 	return ModelKey(id)
@@ -520,12 +534,12 @@ func (c *Component) WriteModelRecord(ctx context.Context, id string, revision in
 	if len(pool) > 0 {
 		poolPatch = pool[0]
 	}
-	return c.writeModelRecordSwitch(ctx, id, revision, b, candidates, setCandidates, poolPatch, nil)
+	return c.writeModelRecordSwitch(ctx, id, revision, b, candidates, setCandidates, nil, false, poolPatch, nil)
 }
 
-// writeModelRecordSwitch is WriteModelRecord that, with disable set, also switches purpose id off or back on in the
-// same write (writeRecordAndSwitch).
-func (c *Component) writeModelRecordSwitch(ctx context.Context, id string, revision int64, b assistantwire.ModelBinding, candidates *CandidateSetting, setCandidates bool, poolPatch *proto.ExecutionPoolID, disable *bool) error {
+// writeModelRecordSwitch is WriteModelRecord that, with setFallbacks set, also updates a launcher purpose's ordered
+// backup chain and, with disable set, switches purpose id off or back on in the same write (writeRecordAndSwitch).
+func (c *Component) writeModelRecordSwitch(ctx context.Context, id string, revision int64, b assistantwire.ModelBinding, candidates *CandidateSetting, setCandidates bool, fallbacks []assistantwire.PurposeFallbackBinding, setFallbacks bool, poolPatch *proto.ExecutionPoolID, disable *bool) error {
 	if err := checkExternalPurpose(b); err != nil {
 		return err
 	}
@@ -533,11 +547,11 @@ func (c *Component) writeModelRecordSwitch(ctx context.Context, id string, revis
 	if st == nil {
 		return i18n.Err("assistant-models.err_no_database")
 	}
-	r := ModelRecord{Revision: revision + 1, Binding: b, Candidates: candidates}
+	r := ModelRecord{Revision: revision + 1, Binding: b, Candidates: candidates, Fallbacks: cloneFallbackSlicePtr(fallbacks)}
 	if poolPatch != nil {
 		r.Pool = *poolPatch
 	}
-	if id == PurposeSupervise || !setCandidates || (poolPatch == nil && poolPurpose(id)) {
+	if id == PurposeSupervise || !setCandidates || !setFallbacks || (poolPatch == nil && poolPurpose(id)) {
 		var old ModelRecord
 		if _, err := st.Setting(ctx, ModelRecordKey(id), &old); err != nil {
 			return err
@@ -558,8 +572,11 @@ func (c *Component) writeModelRecordSwitch(ctx context.Context, id string, revis
 				}
 				r.Role = &role
 			}
-		} else {
+		} else if !setCandidates {
 			r.Candidates = old.Candidates // keep what the user decided about candidates
+		}
+		if !setFallbacks {
+			r.Fallbacks = old.Fallbacks // keep what the user decided about launcher backup fallbacks
 		}
 	}
 	if disable != nil {
@@ -608,7 +625,7 @@ func (c *Component) ModelPurposeDef(ctx context.Context, id string) (ModelPurpos
 	if p, ok := builtinModelPurpose(id); ok {
 		p = p.Localized(l)
 		p.CategoryID = cmp.Or(p.Parent, p.ID)
-		if p.Kind == "launcher" && p.ID != "agent.new" && p.ID != PurposeReviewCode {
+		if p.LaunchForm() == "headless" {
 			p.MachineID = c.host.Settings(ctx).machineID
 		}
 		if p.ID == "inbox.agent" {

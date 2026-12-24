@@ -45,8 +45,8 @@ func newAudioBridgeHarness(t *testing.T) *audioBridgeHarness {
 	if err := os.WriteFile(filepath.Join(recDir, "meta.json"), []byte("{}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(t.TempDir(), "audio-bridge.sock")
-	b, err := startAudioBridge(path, st, nil)
+	path := filepath.Join(shortTempDir(t), "audio-bridge.sock")
+	b, err := startAudioBridge(path, st, nil, "recording")
 	if err != nil {
 		t.Fatalf("startAudioBridge: %v", err)
 	}
@@ -279,8 +279,8 @@ func TestAudioBridgeReadOnlyMapsToNonRetryable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenReadOnly: %v", err)
 	}
-	path := filepath.Join(t.TempDir(), "audio-readonly.sock")
-	b, err := startAudioBridge(path, ro, nil)
+	path := filepath.Join(shortTempDir(t), "audio-readonly.sock")
+	b, err := startAudioBridge(path, ro, nil, "recording")
 	if err != nil {
 		t.Fatalf("startAudioBridge: %v", err)
 	}
@@ -344,10 +344,16 @@ type fakeAudioBackend struct {
 func (f *fakeAudioBackend) AudioAppend(string, int64, []byte) (kb.AudioRangeState, error) {
 	return kb.AudioRangeState{}, f.err
 }
+func (f *fakeAudioBackend) AudioAppendDayFirstChunk(string, int64, []byte, time.Time) (kb.AudioRangeState, error) {
+	return kb.AudioRangeState{}, f.err
+}
 func (f *fakeAudioBackend) AudioSync(string) (kb.AudioRangeState, error) {
 	return kb.AudioRangeState{}, f.err
 }
 func (f *fakeAudioBackend) AudioPutRange(string, int64, []byte) (kb.AudioRangeState, error) {
+	return kb.AudioRangeState{}, f.err
+}
+func (f *fakeAudioBackend) AudioPutRangeDayFirstChunk(string, int64, []byte, time.Time) (kb.AudioRangeState, error) {
 	return kb.AudioRangeState{}, f.err
 }
 func (f *fakeAudioBackend) AudioReadRange(string, int64, int64) (kb.AudioRangeRead, error) {
@@ -378,8 +384,8 @@ func TestAudioBridgeErrorMapping(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "audio.sock")
-			b, err := startAudioBridge(path, &fakeAudioBackend{err: tc.err}, nil)
+			path := filepath.Join(shortTempDir(t), "audio.sock")
+			b, err := startAudioBridge(path, &fakeAudioBackend{err: tc.err}, nil, "recording")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -475,6 +481,21 @@ func TestAudioBridgeBindObserver(t *testing.T) {
 
 	// Nil bridge is a no-op.
 	(&Manager{}).bindAudioBridge("recording", &host.Spec{})
+}
+
+func TestAudioBridgeConsumersFailClosed(t *testing.T) {
+	path := filepath.Join(shortTempDir(t), "audio.sock")
+	b, err := startAudioBridge(path, &fakeAudioBackend{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.Close)
+
+	spec := &host.Spec{}
+	(&Manager{audioBridge: b}).bindAudioBridge("recording", spec)
+	if spec.StartEnv != nil || spec.Observe != nil {
+		t.Fatal("bridge without allowed consumers granted a token")
+	}
 }
 
 func tokenFromEnv(env []string, key string) string {
@@ -662,5 +683,50 @@ func TestAudioBridgeDualProcess(t *testing.T) {
 	res2 := runChild("rotate", resPath2, "AUDIO_NEW_TOKEN="+newToken)
 	if len(res2.Spans) != 1 || res2.Spans[0] != [2]int64{0, 300} {
 		t.Fatalf("rotate child result = %+v", res2)
+	}
+}
+
+// TestAudioBridgeDayFirstChunk drives the typed extension client through the
+// real bridge: the first day chunk establishes one 36-hour deadline, later
+// chunks and retries reuse it, and an invalid option is rejected before any
+// write. Meeting recordings keep the ordinary no-window behavior.
+func TestAudioBridgeDayFirstChunk(t *testing.T) {
+	h := newAudioBridgeHarness(t)
+	id := audioBridgeTestID
+	metaPath := filepath.Join(h.st.Path(kb.KindRecording, id), "meta.json")
+	if err := os.WriteFile(metaPath, []byte(`{"kind":"day"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := h.client(t, h.token)
+	pcm := audioBridgePCM(0, 20)
+	if _, err := client.PutRangeDayFirstChunk(t.Context(), id, 0, pcm); err != nil {
+		t.Fatalf("PutRangeDayFirstChunk: %v", err)
+	}
+	deadlinePath := filepath.Join(h.st.Path(kb.KindRecording, id), "attachments", "audio", recordingwire.DayAudioDeadlineFile)
+	first, err := os.ReadFile(deadlinePath)
+	if err != nil {
+		t.Fatalf("read day deadline: %v", err)
+	}
+	due, err := time.Parse(time.RFC3339Nano, string(first))
+	if err != nil {
+		t.Fatalf("deadline %q: %v", first, err)
+	}
+	if left := time.Until(due); left < 35*time.Hour+50*time.Minute || left > 36*time.Hour {
+		t.Fatalf("deadline window = %v, want about 36h", left)
+	}
+	// A later append with the same option must not move the deadline.
+	if _, err := client.AppendDayFirstChunk(t.Context(), id, 20, audioBridgePCM(20, 10)); err != nil {
+		t.Fatalf("AppendDayFirstChunk: %v", err)
+	}
+	second, err := os.ReadFile(deadlinePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(second) != string(first) {
+		t.Fatalf("deadline moved: %q -> %q", first, second)
+	}
+	// The closed option vocabulary rejects arbitrary values.
+	if code, _, _ := h.unixHTTP(http.MethodPost, "/audio/append?id="+id+"&from=30&day_first=yes", h.token, audioBridgePCM(30, 4), nil); code != http.StatusBadRequest {
+		t.Fatalf("day_first=yes status = %d, want 400", code)
 	}
 }

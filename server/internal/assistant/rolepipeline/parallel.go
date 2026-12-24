@@ -341,22 +341,14 @@ func decideParallel(p *assistantwire.RolePipeline, st *assistantwire.RolePipelin
 	if seat.State != assistantwire.RolePipelineSeatStatePending && seat.State != assistantwire.RolePipelineSeatStateRunning {
 		return refuse(fmt.Sprintf("verification seat %s has already reported for this round", seat.Role))
 	}
-	// A seat may be blocked before it can inspect the checkout. If it names a
-	// commit, the same lock applies as for a verdict. Only the producer sets it.
-	if in.Kind != assistantwire.RoleReceiptBlocked || in.Head != "" {
-		want := LastProducedHead(p)
-		if want == "" {
-			return refuse("there is no upstream commit for the verification seats to check")
-		}
-		if seat.Head != "" && seat.Head != want {
-			return refuse(fmt.Sprintf("the stage's locked commit is %s, not this receipt's", want))
-		}
-		if !fullCommitID(in.Head) || in.Head != want {
-			return refuse(fmt.Sprintf("the seat must name the exact produced commit %s", want))
-		}
-	}
 	if in.Kind == assistantwire.RoleReceiptBlocked {
+		if in.Head != "" && (in.Head != LastProducedHead(p) || seat.Head != "" && seat.Head != in.Head) {
+			return refuse("the blocked receipt names a different commit")
+		}
 		seat.State = assistantwire.RolePipelineSeatStateFailed
+		if in.Head != "" {
+			seat.Head = in.Head
+		}
 		seat.Summary = cleanSeatSummary(in.Summary)
 		if seat.Summary == "" {
 			seat.Summary = "blocked"
@@ -367,6 +359,16 @@ func decideParallel(p *assistantwire.RolePipeline, st *assistantwire.RolePipelin
 		attempt.Accepted, attempt.Reason = true, "blocked"
 		p.Attempts = appendAttempt(p.Attempts, attempt)
 		return settleOrWait(p, st, now), nil
+	}
+	want := LastProducedHead(p)
+	if want == "" {
+		return refuse("there is no upstream commit for the verification seats to check")
+	}
+	if seat.Head != "" && seat.Head != want {
+		return refuse(fmt.Sprintf("the stage's locked commit is %s, not this receipt's", want))
+	}
+	if !fullCommitID(in.Head) || in.Head != want {
+		return refuse(fmt.Sprintf("the seat must name the exact produced commit %s", want))
 	}
 	if st.Contract.Artifact && in.ArtifactRef == "" {
 		return refuse("an artifact_ref is required")
@@ -496,11 +498,33 @@ func clipText(s string, maxRunes int) string {
 	return string(runes[:maxRunes])
 }
 
+// Separate revisions from assignment identity: sibling seats may commit concurrently.
+func sameStageRound(p, current *assistantwire.RolePipeline) bool {
+	return p != nil && current != nil && p.TodoID == current.TodoID && p.CreatedAt.Equal(current.CreatedAt) &&
+		p.Current == current.Current && p.ReworkRounds == current.ReworkRounds &&
+		p.Current >= 0 && p.Current < len(p.Stages) && p.Current < len(current.Stages) &&
+		p.Stages[p.Current].ID == current.Stages[p.Current].ID
+}
+
+func sameParallelSeat(p, current *assistantwire.RolePipeline, role assistantwire.CollaborationRoleSlug) bool {
+	if !sameStageRound(p, current) || !ParallelStageActive(current, p.Current) || LastProducedHead(p) != LastProducedHead(current) {
+		return false
+	}
+	if role == "" {
+		// An unassigned receipt may still claim any open seat in this round.
+		return true
+	}
+	a, b := findSeat(p, p.Current, role), findSeat(current, p.Current, role)
+	return a != nil && b != nil && a.Head == b.Head && a.MachineID == b.MachineID && a.SessionID == b.SessionID && a.State == b.State &&
+		a.StartedAt.Equal(b.StartedAt) // the same session started again is a new assignment
+}
+
 // ApplyReceipt applies one receipt with compare-and-set retries against the durable document. A conflict reloads
 // the document and decides again, so concurrent receipts from several seats never lose an update.
 func ApplyReceipt(load func() (*assistantwire.RolePipeline, error),
 	save func(p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error),
 	in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
+	var initial *assistantwire.RolePipeline
 	for range casAttempts {
 		p, err := load()
 		if err != nil {
@@ -511,6 +535,12 @@ func ApplyReceipt(load func() (*assistantwire.RolePipeline, error),
 		}
 		if expected != 0 && p.Revision != expected {
 			return nil, assistantwire.RolePipelineDecision{}, ErrConflict
+		}
+		if initial != nil && !sameParallelSeat(initial, p, in.SeatRole) {
+			return nil, assistantwire.RolePipelineDecision{}, ErrConflict
+		}
+		if initial == nil && expected == 0 && ParallelStageActive(p, in.StageIndex) {
+			initial = Clone(p)
 		}
 		decision, err := Decide(p, in, now)
 		if err != nil {

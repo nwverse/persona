@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"slices"
 	"strings"
 	"sync"
@@ -168,13 +169,13 @@ func (s *Service) callerRestrictions(ctx context.Context, canon, session string)
 	}
 	_, waking := s.activeExternalWatchWake(canon, session, time.Now())
 	_, meetingRefused := s.meetingRefuses(ctx, canon, session, settings.ToolName, true)
-	meetingRunning, meetingErr := s.meetingTurnRunning(ctx, canon, session)
+	meetingRunning, meetingErr := s.meetingHooks().TurnRunning(ctx, canon, session)
 	inboxAgent, inboxErr := s.inboxHasAgentSession(ctx, session)
 	extOrigin := meetingRefused || isOutwardReader(ctx) || s.outwardReader(ctx, canon, session) ||
 		s.isInboxModelCall(ctx, canon, session, "") || s.isInboxAgent(session) || inboxAgent ||
 		s.isInboxOrigin(ctx, canon, session, true) || s.isAsideModelCall(ctx, canon, session, "") ||
 		s.isPageRoutineConversation(ctx, canon, session)
-	extDataTurn := meetingRunning || s.meetingTurnNow(canon, session) || s.justMeNow(canon, session) ||
+	extDataTurn := meetingRunning || s.meetingHooks().TurnNow(canon, session) || s.meetingHooks().JustMeNow(canon, session) ||
 		autonomy.IsExternalDataTurnContext(ctx) || s.autonomyEngine().HasExternalDataTurn(canon, session, time.Now())
 	return callerRestrictions{guest: isGuest, waking: waking, external: extOrigin, tainted: extDataTurn,
 		failed: guestErr != nil || meetingErr != nil || inboxErr != nil}
@@ -269,7 +270,7 @@ func (s *Service) tryAutonomousPreparedCard(ctx context.Context, ix *proto.Inter
 	}
 	op := *operation
 	caller := s.autonomousCaller(ctx, ix.MachineID, ix.SessionID)
-	gate := autonomy.EvaluatePreparedCard(caller, *ix, func() bool { return s.isPrivacySpaceOutbound(ctx, *ix) }, func(cmd string) string { r, _ := classifyParkWatchCommand(cmd); return r }, op)
+	gate := autonomy.EvaluatePreparedCard(caller, *ix, func() bool { return s.isPrivacySpaceOutbound(ctx, *ix) }, func(cmd string) string { r, _ := parkwatch.ClassifyCommand(cmd); return r }, op)
 	if !gate.Allowed() {
 		if op.ExtensionConfig != nil && !caller.Trusted() {
 			autonomy.MarkTaintedFallback(ix)
@@ -313,7 +314,7 @@ func (s *Service) tryAutonomousParkWatch(ctx context.Context, ask parkWatchAsk, 
 }
 
 func (s *Service) tryAutonomousRoutineCheck(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool) {
-	return autonomy.ExecuteRoutineCheck(ctx, s.autonomyEngine(), s.store(), s.autonomousCaller(ctx, ix.MachineID, ix.SessionID), ix, func(cmd string) string { r, _ := classifyParkWatchCommand(cmd); return r })
+	return autonomy.ExecuteRoutineCheck(ctx, s.autonomyEngine(), s.store(), s.autonomousCaller(ctx, ix.MachineID, ix.SessionID), ix, func(cmd string) string { r, _ := parkwatch.ClassifyCommand(cmd); return r })
 }
 
 func (s *Service) autonomyCaptureHooks() autonomy.CaptureHooks {
@@ -424,10 +425,12 @@ func (s *Service) setOrchestrationPolicy(ctx context.Context, raw json.RawMessag
 	if unchanged {
 		return &ownChange{summary: note}, nil
 	}
+	assign := func(v *Settings) error { v.OrchestrationPolicy = policy; return nil }
 	return &ownChange{
-		cardText: cardFn,
+		batchProfile: &reversibleSetting{assign: assign},
+		cardText:     cardFn,
 		apply: func(ctx context.Context) (string, error) {
-			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.OrchestrationPolicy = policy; return nil }); err != nil {
+			if _, err := s.updateSettings(ctx, assign); err != nil {
 				return "", err
 			}
 			s.settingsChanged(ctx)

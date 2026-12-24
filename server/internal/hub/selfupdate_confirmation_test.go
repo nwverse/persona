@@ -1,3 +1,5 @@
+//go:build !hub_shard || hub_update
+
 package hub
 
 import (
@@ -6,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -36,8 +39,7 @@ func compatibilityHub(t *testing.T) (*Hub, string, func() []string) {
 
 func postCompatibility(t *testing.T, updater *updater, body string, want int) updateView {
 	t.Helper()
-	api := http.NewServeMux()
-	updater.routes(api)
+	api := updateTestMux(updater)
 	response := httptest.NewRecorder()
 	api.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/v1/hub/update", strings.NewReader(body)))
 	var view updateView
@@ -155,7 +157,7 @@ func TestClientCompatibilityConfirmationScope(t *testing.T) {
 	updater.release = &other
 	updater.setPreflightLocked(&other, updater.candidatePreflight(t.Context(), &other, ""))
 	stale()
-	updater.setPreflightLocked(&other, newPreflightResult(append(updater.upgradeStatus.Checks, topologyFinding("upgrade_database"))))
+	updater.setPreflightLocked(&other, updateprogram.NewPreflightResult(append(updater.upgradeStatus.Checks, updateprogram.TopologyFinding("upgrade_database"))))
 	view := postCompatibility(t, updater, fmt.Sprintf(`{"confirm_client_compat":%q}`, token), http.StatusConflict)
 	if view.CanUpdate || view.Upgrade.Risk != proto.HubUpgradeRiskHardBlock || view.ConfirmClientCompat != "" {
 		t.Fatal("hard block was confirmable")
@@ -298,7 +300,7 @@ func TestConfirmedClientUpgradeWatchdogRollback(t *testing.T) {
 	}
 	restored := newUpdater(server)
 	restored.dir, restored.target, restored.services = updater.dir, updater.target, updater.services
-	restored.notify = func(string, string) {}
+	restored.notify, restored.exec = func(string, string) {}, updater.exec // recorded: a rollback must not really exec
 	server.upd = restored
 	if bootUpdater(t, restored) {
 		t.Fatal("restored program has a pending confirmation")

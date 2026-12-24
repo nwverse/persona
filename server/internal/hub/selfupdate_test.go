@@ -1,8 +1,9 @@
+//go:build !hub_shard || hub_update
+
 package hub
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -26,82 +27,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
 )
-
-// fakePublisher serves a release whose binary is a shell script answering `version -v` as the real one does.
-type fakePublisher struct {
-	srv     *httptest.Server
-	corrupt bool // serve another file than the one in the manifest
-	script  []byte
-	extra   map[string][]byte // more downloads by path (a program's)
-	asked   func(path string) // every request's path, if set (tests that count downloads)
-}
-
-func newPublisher(t *testing.T, version string, build int64) *fakePublisher {
-	return newPublisherWith(t, version, build, func(*update.Manifest) {})
-}
-
-func testFeedPath() string {
-	return "/dl/" + update.FeedName(update.ThisEdition)
-}
-
-// newPublisherWith is newPublisher with the manifest changed first (its commit and ancestors).
-func newPublisherWith(t *testing.T, version string, build int64, edit func(*update.Manifest)) *fakePublisher {
-	t.Helper()
-	program := fmt.Sprintf("#!/bin/sh\necho %s\necho 'channel release, build %d'\n", version, build)
-	return newPublisherWithProgram(t, version, build, program, edit)
-}
-
-func newPublisherWithProgram(t *testing.T, version string, build int64, program string, edit func(*update.Manifest)) *fakePublisher {
-	t.Helper()
-	p := &fakePublisher{script: []byte(program)}
-	gz := gz(p.script)
-	outer, inner := sha256.Sum256(gz), sha256.Sum256(p.script)
-	name := "personad-" + runtime.GOOS + "-" + runtime.GOARCH + ".gz"
-	m := update.Manifest{Version: version, Build: build, Protocol: proto.Protocol, Released: time.Now().UTC().Truncate(time.Second),
-		Files: map[string]update.File{runtime.GOOS + "-" + runtime.GOARCH: {Name: name, Size: int64(len(gz)),
-			SHA256: hex.EncodeToString(outer[:]), BinarySHA256: hex.EncodeToString(inner[:])}}}
-	edit(&m)
-	// The fixture is a release of the binary under test: a core-only hub reads and accepts only the core feed.
-	m.Edition = update.ThisEdition.Marker()
-	plat := runtime.GOOS + "-" + runtime.GOARCH
-	file := m.Files[plat]
-	if update.ThisEdition.Marker() != "" {
-		file.Served = update.ThisEdition.Served(file.Name)
-	}
-	m.Files[plat] = file
-	data, _ := json.Marshal(m)
-	p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if p.asked != nil {
-			p.asked(r.URL.Path)
-		}
-		switch r.URL.Path {
-		case testFeedPath():
-			w.Write(data)
-		case "/dl/" + file.Remote():
-			if p.corrupt {
-				w.Write(bytes.Repeat([]byte{0}, len(gz)))
-				return
-			}
-			w.Write(gz)
-		default:
-			if b, ok := p.extra[r.URL.Path]; ok {
-				w.Write(b)
-				return
-			}
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(p.srv.Close)
-	return p
-}
-
-func gz(b []byte) []byte {
-	var buf bytes.Buffer
-	zw := gzip.NewWriter(&buf)
-	zw.Write(b)
-	zw.Close()
-	return buf.Bytes()
-}
 
 func TestPlannedSwitchRequiresReportedEmptyFleet(t *testing.T) {
 	h := newTestHub(t)
@@ -715,64 +640,31 @@ func TestUpdateHeldNotNotedWithAutoOff(t *testing.T) {
 	}
 }
 
-// Auto-update is on by default and the app is told once; turning it off sticks and counts as told.
+// Auto-update defaults on and turning it off sticks; the check interval defaults to 60 minutes, persists, and rejects values outside [5, 1440] with a localized 409.
 func TestUpdateSettings(t *testing.T) {
 	p := newPublisher(t, "v2-202611021700", 202611021700)
 	h, _, _, _ := updatingHub(t, p, "release")
-	srv := httptest.NewServer(h.routes())
-	defer srv.Close()
-	call := func(method, path, body string) updateView {
-		req, _ := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
-		req.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		var v updateView
-		json.NewDecoder(resp.Body).Decode(&v)
-		return v
-	}
-	if v := call("GET", "/api/v1/hub/update", ""); !v.Auto || !v.AutoNotice || !v.CanUpdate || v.Channel != "release" {
+	u := h.upd
+	h.store = &settingsStore{vals: map[string][]byte{}}
+	if v, _ := getUpdate(t, u); !v.Auto || !v.AutoNotice || !v.CanUpdate || v.Channel != "release" || v.CheckIntervalMinutes != 60 {
 		t.Fatalf("defaults %+v", v)
 	}
-	if v := call("PUT", "/api/v1/hub/update/settings", `{"auto":false}`); v.Auto || v.AutoNotice {
-		t.Fatalf("turned off %+v", v)
+	var v updateView
+	if w := nodePolicyRequest(t, u, http.MethodPut, `{"auto":false,"check_interval_minutes":15}`); w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &v) != nil || v.Auto || v.AutoNotice || v.CheckIntervalMinutes != 15 {
+		t.Fatalf("save settings: %d %s %+v", w.Code, w.Body.String(), v)
 	}
-	h.upd.check(context.Background())
-	if h.upd.wantsAuto() {
+	u.loaded, u.settings = false, updateSettings{}
+	if v, _ := getUpdate(t, u); v.CheckIntervalMinutes != 15 || u.checkInterval() != 15*time.Minute {
+		t.Fatalf("interval did not persist: %+v", v)
+	}
+	for _, body := range []string{`{"check_interval_minutes":4}`, `{"check_interval_minutes":1441}`} {
+		if w := nodePolicyRequest(t, u, http.MethodPut, body); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "1440") {
+			t.Fatalf("out-of-range interval: %d %s", w.Code, w.Body.String())
+		}
+	}
+	if u.check(context.Background()); u.wantsAuto() {
 		t.Fatal("updates automatically with auto off")
 	}
-}
-
-// Once confirmed, the release's node binaries go where "Redeploy" takes them (deploy.go), and only machines whose
-// node is another build, reached through the hub, are redeployed: never the hub's own machine.
-func TestUpdateNodesBinariesInPlace(t *testing.T) {
-	nodes := t.TempDir()
-	t.Setenv("PERSONA_NODE_BINARIES", nodes)
-	staged := t.TempDir()
-	os.WriteFile(filepath.Join(staged, "personad-darwin-arm64"), []byte("node for macs"), 0o755)
-	os.WriteFile(filepath.Join(staged, "personad-darwin-arm64.gz"), []byte("the download"), 0o644)
-	os.WriteFile(filepath.Join(nodes, "personad-darwin-arm64"), []byte("old node"), 0o755)
-	// What the old one was said to be (docs/operations/docker.md "Node builds"): not the release's, so it goes with it.
-	os.WriteFile(filepath.Join(nodes, "personad-darwin-arm64.version"), []byte("v1-202611010000\n"), 0o644)
-	h := newTestHub(t)
-	h.version = "v2"
-	h.cfg.AutoUpdateNodes = true
-	local := newMachine(h, MachineConfig{ID: "hub", Name: "Hub", Kind: "local"})
-	local.online, local.info.Version = true, "v1" // the hub's own: runs the hub's binary, never deployed to
-	h.machines, h.byID["hub"] = []*Machine{local}, local
-	h.upd.updateNodes(update.Pending{Nodes: staged})
-	if b, _ := os.ReadFile(filepath.Join(nodes, "personad-darwin-arm64")); string(b) != "node for macs" {
-		t.Fatalf("node binary %q", b)
-	}
-	if _, err := os.Stat(filepath.Join(nodes, "personad-darwin-arm64.gz")); !os.IsNotExist(err) {
-		t.Fatal("the download itself went in with the binaries")
-	}
-	if b, err := os.ReadFile(filepath.Join(nodes, "personad-darwin-arm64.version")); err != nil || string(b) != "v2\n" {
-		t.Fatalf("package version = %q, %v", b, err)
-	}
-	_ = local // the manager decides what to redeploy (internal/devices TestUpdateNodesSkipsTheHubsOwn)
 }
 
 // The release publishes a node binary for every platform it has. The hub downloads all of them, not only those of the

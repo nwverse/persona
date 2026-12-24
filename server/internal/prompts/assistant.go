@@ -438,6 +438,9 @@ type Snapshot struct {
 	Language           string
 	CollaborationRoles bool
 	Roles              []SnapshotRole
+	// BriefingHints is the compact direct-profile view of roles with a non-default briefing style: one short line
+	// only, so autonomous/direct conversations see brief: outcome/guided without the full role catalog.
+	BriefingHints      []BriefingHint
 	DefaultRole        string // effective role for dispatch without a tier
 	SourceSyncHeading  string
 	SourceSync         []string
@@ -718,7 +721,11 @@ func FormerMorningRoutines() []string {
 	}
 }
 func FormerEveningRoutines() []string {
-	return []string{render("assistant/routine_evening_former1", nil), render("assistant/routine_evening_former2", nil)}
+	return []string{
+		render("assistant/routine_evening_former1", nil),
+		render("assistant/routine_evening_former2", nil),
+		compat.FormerEveningRoutine3(),
+	}
 }
 
 // RenderLostTasks tells an assistant conversation that a restart stopped its background tasks (assistant/lost_tasks).
@@ -1241,6 +1248,7 @@ func RenderMemoryDream() string { return render("assistant/memory_dream", nil) }
 // RuntimeInstructions is what the assistant on an agent runtime (DSH…) gets with a new conversation's first message
 // (assistant/runtime_instructions): the shared memory, and the skills' gated commands it runs as tools.
 type RuntimeInstructions struct {
+	Standing  bool // The runtime appends a fresh local index to these instructions each turn.
 	Dir       string
 	Index     string // MEMORY.md, trimmed
 	Truncated bool   // Index is the start of a longer one
@@ -1484,6 +1492,7 @@ func RenderTodoDirection(d DirectionNotes) string {
 // SegmentHandoff continues the same logical conversation on a new engine.
 type SegmentHandoff struct {
 	Previous          EngineHandoffTranscript
+	Older             []EngineHandoffTranscript
 	Language          string
 	FromLauncher      string
 	FromModel         string

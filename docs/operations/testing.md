@@ -281,8 +281,9 @@ not by a plain docs/web/server edit. The default `full=true` always includes it.
 caches on dispatched branches are read-only except for the cache-writing paths explicitly restricted to `main`, and no credentials
 are stored. Server Go and Robolectric caches restore with `actions/cache/restore` and save only on a `workflow_dispatch` of `main`
 (`scripts/ci/test_shards.py`, `scripts/ci/test_android_shards.py`), so branch runs cannot push main's entries out of the
-repository's 10 GB cache. The initial SPM/runtime download makes a cold Apple run materially slower. Cache and parallelization work remains
-tracked in #1214; cache-based test substitution is not allowed.
+repository's 10 GB cache. The build job drops the Go entries it did not use before it saves (`scripts/ci/trim-go-cache.sh`), or
+its cache would grow by about 0.5 GB with every run. The initial SPM/runtime download makes a cold Apple run materially slower.
+Cache and parallelization work remains tracked in #1214; cache-based test substitution is not allowed.
 
 To check the iOS deployment floor (#10261), dispatch **Apple CI** with lane **ios18**
 (`gh workflow run apple-test.yml -f lane=ios18`). The regular CI workflow continues to select `ios`.
@@ -936,7 +937,7 @@ Conditions: AMD EPYC 9Y24 (32 logical CPUs), 123 GiB RAM, Linux 6.8, Go 1.27.3, 
 development host with light other activity; the numbers are single-run indications, not controlled benchmarks.
 "First" means a new empty `GOCACHE`: the leaf ran first, then default and the shard variants, so shared
 dependencies were already partly built. "Warm" repeats the same command with that cache. Roots use
-`go test -c -o /dev/null`; the leaf uses `go test -count=1 -run '^$' ./internal/agentexec/codex/codexhistory`.
+`go test -c -o /dev/null`; the leaf uses `go test -count=1 -run '^$' ./internal/node/agentexec/codex/codexhistory`.
 Entries are wall seconds and GNU time Maximum RSS in MiB.
 
 | Target | First normal compile s / MiB | Warm normal compile s / MiB | First race build s / MiB | Focused `-race` go test s / MiB |
@@ -948,7 +949,7 @@ Entries are wall seconds and GNU time Maximum RSS in MiB.
 | `node_assistant` | 36.02 / 5019 | 7.88 / 3127 | 74.12 / 4649 | 21.69 / 2905 |
 
 The race column is `go test -race -c -o /dev/null` for the roots; for the leaf it is the first
-`go test -race -count=1 ./internal/agentexec/codex/codexhistory`, including its initial race dependency build and
+`go test -race -count=1 ./internal/node/agentexec/codex/codexhistory`, including its initial race dependency build and
 all 13 tests. Focused runs use `-race -count=1 -run '^TestOpaqueTranscriptCacheOracleEqualMtimeTieBreak$'` for the
 leaf, `^TestShellFirstWord$` for default and the empty shard, `^TestCodexCatalogLogNamesOnlyThePath$` for
 `node_codex`, and `^TestAssistantBypassShellNames$` for `node_assistant`. Their wall time includes the cached go
@@ -968,6 +969,113 @@ revert the mutation. Function-name totals, tag coverage and root line counts are
 acceptance by themselves. A pure move uses a stronger and cheaper check: AST declaration bodies and the
 package-wide `Test`/`Benchmark`/`Fuzz`/`Example` multiset (names and body hashes) match the base exactly. This
 Phase 0 split moved all 679 testkit declarations and preserved all 7,218 matching test functions unchanged.
+
+### Node test placement and fixture layering (#33387)
+
+Prefer unit tests beside the domain code they exercise. A test that needs a shared production fixture moves with its
+consumer into a second-level domain package, `server/internal/node/<domain>/<pkg>test`, declaring
+`//persona:layer testkit`, or into `server/internal/testkit/*`. Do not add another first-level `internal/node/*test`
+package containing production Go: `codexapptest` is the only registered historical exception and that list may only
+shrink. `TestNodeTestLayerGuard` and its planted cases enforce this.
+
+A first-level directory containing only `*_test.go` is a black-box test cluster, not a production package. Such
+directories, for example `internal/node/agytranscripttest`, and zero-production
+`internal/node/integration/<cluster>` suites stay outside the package admission inventory and do not consume the 45
+canonical domain-group ceiling. Keep those clusters free of non-test `.go` files; reusable production helpers belong
+in a domain testkit package instead.
+
+The node root's white-box export surface is bounded: `export_test.go` and `export_*_test.go` under
+`server/internal/node` may total at most 150 lines across all such files (`TestNodeExportTestLineLimit`). When a
+cross-package test needs internal diagnostic state, prefer a production read-only snapshot and RPC type in
+`internal/nodeproto` over widening that export surface. The `agytranscripttest` harness is the local lifecycle
+pattern: each fixture gets a throw-away `HOME` and a controlled `PATH`, and cleanup cancels the RPC context, closes both
+pipe ends and waits for the node and manager Serve goroutines before the environment is restored.
+
+### Shard tags for the hub root package's tests (#34788)
+
+The `server/internal/hub` root package uses the same opt-in mechanism for its first three clusters. At the first
+cut, 46 `push*_test.go` files carry `hub_push`, 36 update files (34 `selfupdate*` files plus
+`update_failure_delivery_test.go` and `hello_shutdown_test.go`, whose controlled-shutdown test uses the update
+recovery fixture) carry `hub_update`, and nine artifact files (`artifacts*` and
+`config_artifacts_test.go`) carry `hub_artifacts`. A tagged file starts with `!hub_shard || hub_<cluster>` or keeps
+its existing platform constraint as `<constraint> && (!hub_shard || hub_<cluster>)`. The default build still compiles
+every test; `-tags hub_shard` compiles only the untagged universal tests, and `-tags hub_shard,hub_<cluster>` adds
+one cluster.
+
+Shared fixtures move (not copied) into the untagged, helper-only `hub_shard_helpers_test.go`. Its name deliberately
+does not start with `testkit_`: the hub's `testkit_lines` budget is already at its 191-line cap, so this pure move
+stays in the ordinary `test_lines` total where those declarations were counted before; deleting the emptied
+`push_helpers_test.go` offsets the added file in `test_files`. The Hub shard guard still requires this file to be
+untagged and helper-only. `push_relay_test.go` and `push_mac_test.go` stay untagged because their shared wait helpers
+contain `time.Sleep` calls pinned to those file names by `scripts/ci/sleep_baseline.json`, and
+`selfupdate_cutover_reference_test.go` stays untagged because `TestMain` calls `runCutoverFixture`.
+Helpers that import `internal/upgrade` stay in a `selfupdate_*` update file: the upgrade-import guard does not
+exempt the shared helper file, and an untagged caller of such a helper (such as `hello_shutdown_test.go`) joins
+`hub_update`.
+`TestHubShardTags` and `TestHubShardRefs` (`server/internal/archguard/hub_shard_test.go`,
+`hub_shard_refs_test.go`), including planted red/green cases, enforce the clause form and cluster list, the
+helper-only shared file, process-wide hooks, exported methods on shared types, `-test.run=` child entries and
+cross-shard symbol references. CI does not run the three shards separately yet; the default suite remains the
+authoritative full run while the clusters and universal-test share are being measured.
+
+### Assistant and Hub test placement and fixture layering (#34788)
+
+Plan F applies to the assistant and hub roots as well as the node root: **mechanical growth of the
+`assistant_shard` and `hub_shard` clusters is frozen**. New tests go to the layer that owns the behavior instead of
+adding another root-package cluster or file-name prefix. The target has four layers:
+
+1. A business or component domain owns its implementation and the fast unit tests beside it.
+2. When several implementations share one contract, the owning domain keeps a small contract suite that each
+   implementation runs, rather than copying the scenarios into every root test file.
+3. Cross-domain black-box suites live in subpackages with **zero production `.go` files**, for example
+   `internal/assistant/<domain>/integration`, `internal/hub/integration/<cluster>`, `internal/hub/swarmhttptest`
+   and `internal/hub/storeguard`. Such directories are ordinary test clusters and need no exception.
+4. The root package keeps white-box composition and wiring plus only its narrow assembly tests. Shared fixtures
+   move with their consumers into a second-level domain testkit or `server/internal/testkit/*`, not into a new
+   root-level catch-all.
+
+Do not add a first-level `internal/assistant/*test` or `internal/hub/*test` package containing production Go, and
+do not add one whose production files declare `//persona:layer testkit` under another name. The historical exception
+list is now empty: `modeleval` lives under `assistant/models/`, `upgradetest` under `hub/updateprogram/`,
+`tunneltest` under `hub/federation/` and `setuproutestest` under `hub/routeowner/`. The allowlist may only shrink,
+and a new entry does not help because the guard compares it with the merge-base inventory.
+`TestAssistantHubTestLayerGuard` and its planted cases enforce this.
+
+The root white-box export surface is bounded separately: `export_test.go` and `export_*_test.go` directly under
+`internal/assistant` and under `internal/hub` may each total at most 150 lines across all matching files
+(`TestAssistantHubExportTestLineLimit`). Prefer a domain testkit or a typed production read-only snapshot over
+widening that surface.
+
+`testdata/assistant_hub_globals.txt` locks the remaining root-package bulk with the same AST rule as
+`node_globals.txt`: `hub_fields` (the fields of `type Hub`), `hub_mutable_globals`,
+`assistant_mutable_globals` (non-test package-level `var` names; `Service` fields stay in `assistant_root.txt`) and
+`assistant_testkit_lines` (the raw total of helper-only `testkit_*_test.go` files). All four only shrink and are
+compared with the merge base. Lower them with:
+
+```sh
+cd server
+ASSISTANT_HUB_GLOBALS_UPDATE=1 go test -count=1 -run '^TestAssistantHubGlobalsOnlyShrinks$' ./internal/archguard
+# or: python3 scripts/ci/lower_baselines.py --only assistant-hub-globals
+```
+
+An A/B test extraction or split has four acceptance red lines:
+
+1. **No assertion loss and a mutation proof.** Map every original assertion, including negative and error paths,
+   to the migrated test. For a semantic move, temporarily break the exact production condition under test (a
+   one-line mutation is enough), show that the migrated test fails for that reason, then revert the mutation and
+   rerun; name the mutation and the observed failure in the PR. A pure move may instead prove exact preservation by
+   comparing declaration bodies and the package-wide `Test`/`Benchmark`/`Fuzz`/`Example` multiset with the base.
+2. **No copied state machine.** Exercise the real production entry point and state transitions. A parallel fake
+   implementation of the logic under test does not count as a migration.
+3. **Re-exec helpers stay untagged.** A child entry named by `-test.run=^Test...$` in a string literal must be
+   linked into every shard binary that can launch it; keep its declaration (and the closure it needs) free of the
+   cluster tag, preserving any platform constraint.
+4. **Isolated, joined fixtures.** Give each fixture a throw-away `HOME` and controlled `PATH`, restore changed
+   environment and settings, cancel contexts, close pipes and listeners, and wait for spawned goroutines and
+   servers before cleanup returns.
+
+See `server/internal/archguard/assistant_hub_test_layer_guard_test.go` and
+`assistant_hub_globals_ratchet_test.go` for the exact diagnostics and planted red/green cases.
 
 ## Go build cache across worktrees
 
@@ -1381,7 +1489,9 @@ python3 scripts/diag/transcript_stats.py --compare before-upgrade.json
 The versioned JSON snapshot contains file and line totals and counts by record kind and runtime version. It omits
 sample paths and message bodies. The comparison marks kinds and versions as added (`+`), missing (`-`) or changed
 (`~`). An added kind is newly observed in the selected transcripts. Check its local sample before deciding whether
-the parser needs a new fixture or handling. Pass transcript directories to either command to limit the scan.
+the parser needs a new fixture or handling. By default the Codex scan reads `$CODEX_HOME/sessions`, falling back
+to `~/.codex/sessions` when `CODEX_HOME` is unset or empty. Pass transcript directories to either command to
+override discovery.
 
 To compare scans saved on different machines or review them later, create both snapshots with `--json`. Compare the
 saved counts without copying the transcripts or passing transcript directories:
@@ -1934,6 +2044,7 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
   another test opens computer-only card, downloading first. `TEST_RUNNER_PERSONA_VIDEO_SEND_HUB`, style via `TEST_RUNNER_PERSONA_UI_STYLE=beautiful`,
   `TEST_RUNNER_PERSONA_SHOTS=<directory>`; `MOCK_UPLOAD_KBPS=640` makes progress visible. `VideoAttachTests` synthesizes one-second video, checks passthrough, H.264 MP4 conversion preserving duration, rejection when too large.
   Final video-fix verification (2026-11-03): 544 iOS unit tests + 4 targeted file/video UI cases per style passed; foreground chat-file video open, close/reopen across four actual light/dark × style combinations, screenshots inspected. Synthetic 4,116,551-byte video fully downloaded, playback advanced, seek to 8 seconds and cleanup passed. Full server suite passed against isolated real Postgres; iOS (including watch/extension dependencies) and Mac built with Xcode 27.1. Exact Xcode 26.0, devices, original user video unverified—not evidence of release or fixing original case. Initial unsigned keychain failure, hidden-shell assistant executing `openFile` breaking old file UI (recorded in #412), merged fixtures displacing file block, and appearance labels disagreeing with screenshots remain invalid/failed records; assertions weren't weakened.
+- Large downloads (#37542, docs/apple/ios.md "Large downloads"): `MOCK_BIG_DOWNLOAD=<video>,<another video>` (or `gen:<MB>` for two made-up files of random bytes) puts nine video cards in the widget chat and the file in `~/Movies`, streamed from disk with Range and If-Range as the hub's `ServeContent` answers. `GET /mock/bigdl?rate=<bytes/s>&cut=<bytes>&change=1&down=<s>&reset=1` slows the next answers, cuts the next one, changes the file, or drops answers on the way and refuses connections for a while (a hub restarting); it answers with every answer sent so far. `BigDownloadUITests` (`TEST_RUNNER_PERSONA_MOCK_HUB`) runs a normal download, a cut, a hub restart, a long outage, the app in the background, a killed app, a slow network and a changed file, each printing a `BIGDL` line.
 - Avatars (`docs/apple/persona.md`): `MOCK_PERSONAS=demo` uses `scripts/assets/make_persona.py demo` to draw original demo avatar "Mint" on startup;
   `MOCK_PERSONAS=<directory>` lists its packs (other avatars, packs not committed). `PersonaPickerTests` needs `MOCK_PERSONAS=demo,builtin` for custom Mint and Milk Frog alongside Mochi; it checks selection across relaunch. Run in light and dark with `TEST_RUNNER_PERSONA_LOOK_APPEARANCE=light|dark` and the matching simulator appearance; `TEST_RUNNER_PERSONA_LOOK_SHOTS=<directory>` saves captures.
   `LookPickerTests` (independent avatar/theme/style choices) needs directory mock containing a colored pack id `doudou`;
@@ -2364,6 +2475,14 @@ and that review at the largest accessibility text size, its stacked buttons and 
 `GET /mock/screen-steps` shows where the dialog is, the answers and every resolution; `TEST_RUNNER_PERSONA_SHOTS=<dir>` writes `steps-<style>-*.png`.
 Hook cards of several questions (#2970) are checked on Codex's two questions (`MOCK_CODEX=1`, `TEST_RUNNER_PERSONA_CODEX_HUB`): `CodexCardsTests/testApprovalThenQuestion` reads the
 capsules and answers through the review; `testBeautifulUIReviewsASkippedQuestion` skips one with ↓, finds it Not answered in the review, goes back to it and submits.
+
+A terminal question's View Terminal outlasting its card (`CardTerminalStaysOpenTests`, #38698): `GET /mock/card-churn?id=<card>&how=withdraw|swap|rev|nodialog|blink`
+(`scripts/mock/card_churn_mock.py`, every mock) changes a pending card as the hub does while its terminal is open on a phone: withdrawn, back under
+another id, the same id with another revision, its dialog not read, gone and back after `ms`; `/mock/reset` takes the cards it made away. Against
+`MOCK_SCREEN_PLUGIN=after` (`TEST_RUNNER_PERSONA_CARD_TERMINAL_HUB`) the review agent's card opens its terminal, each change in turn, in the default
+style and Beautiful UI, and the terminal stays until its ✕; the chat's own terminal (`-openTerminalPane YES`) too. Against `MOCK_AGENTS=1 MOCK_TASKS=1
+MOCK_DOCK=1` (`TEST_RUNNER_PERSONA_CARD_TERMINAL_DOCK_HUB`) the blog task's terminal question in the assistant's pager does the same while the pager
+moves on. `TEST_RUNNER_PERSONA_SHOTS=<dir>` keeps `card-terminal-<step>-<light|dark>.png` from `testShots`.
 
 New Persona chat from elsewhere (`NewConversationEntryTests`, #527): Inbox Hand to AI immediately shows sent message, not No messages yet;
 late transcript shows it once. `PORT=18927 MOCK_SOURCES=1 MOCK_TODO_OFFLINE=1 MOCK_ASSISTANT_TRANSCRIPT_SECONDS=8 python3 scripts/mock/mock_hub.py &`,

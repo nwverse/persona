@@ -64,7 +64,7 @@ func (n *Node) handleLarkCLIReadonlyCheck(ctx context.Context, c net.Conn, req s
 			return refuse("node-larkgate.runtime_denied")
 		}
 	}
-	if req.Guest || n.awaitStateLoaded(ctx) != nil || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) ||
+	if req.Guest || !n.localOwner(ctx, c) ||
 		len(req.Input) > 1<<20 || json.Unmarshal(req.Input, &in) != nil || !filepath.IsAbs(in.Cwd) {
 		return refuse("node-larkgate.runtime_denied")
 	}
@@ -152,6 +152,10 @@ func (n *Node) serveLarkCLIApproval(w http.ResponseWriter, r *http.Request, key 
 	}
 	if bypass && origin != originInbox && decision != "allow" && !larkCallUserMessageSend(c) {
 		decision = "allow" // Full access means no approval cards (#25228); deny rules and Inbox limits refused above
+	}
+	if decision != "allow" && n.isAssistantSession(key.session) && !n.isDispatchReadonly(key.session) && !n.taintEnforcesSession(key.session) &&
+		larkgateport.AllowsLarkCLIApproval(cfg.Policy, mode, guest, key.remote || n.isRemoteRuntimeSession(key.session), origin == originInbox, larkCallUserMessageSend(c), known && larkCallRead(cfg.Gates, c)) {
+		decision = "allow"
 	}
 	if decision != "allow" {
 		lang := i18n.From(r.Context())

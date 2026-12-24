@@ -32,6 +32,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agents"
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -42,6 +43,8 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/jobrunner"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/mcpwait"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -72,6 +75,9 @@ type Options struct {
 	// Modules seeds this manager's effective module choices before the first live update. The zero value has every
 	// module on.
 	Modules moduleswitch.Set
+	// ClaimedModule is the owning host adapter's exact installation contract and durable authority source for one
+	// module whose records survive package replacement. Nil keeps ordinary extension behavior.
+	ClaimedModule modapi.ClaimedModulePolicy
 	// Dir is the data directory (~/.persona): hub.json, extensions/ in it, and secret.key unless SecretKey says.
 	Dir string
 	// SecretKey is the manager's own key file (the built-in manager's in its directory, managerconf.OwnFile); "":
@@ -114,9 +120,24 @@ type Options struct {
 	// AssistantSocket serves the assistant's WebSocket routes (assistantwire.SocketRoutes: a meeting's audio socket),
 	// which the hub relays here over a relay stream like the extensions' routes; nil: they are 404 (tests).
 	AssistantSocket http.HandlerFunc
+	// AudioStreamAdmission applies the Manager writer-lease gate before a migratable audio WebSocket is proxied to a
+	// candidate extension. The legacy Assistant socket applies the same gate itself. nil (tests) admits directly.
+	AudioStreamAdmission func() (release func(), ok bool)
 	// RecordingCapture returns the assistant's server-internal meeting capture port; nil when the recording module
 	// is absent or switched off (tests).
 	RecordingCapture func() recordinghost.Capture
+	// RecordingBridge returns the independent host-Ports provider for the recording UDS seams. It does not depend on
+	// a live legacy Capture; nil falls back to type-asserting RecordingCapture for older embedders.
+	RecordingBridge func() any
+	// RecordingRuntime is the same Manager-scoped selector used by the Assistant. It decides both candidate seals,
+	// route fail-closed behavior and readiness; nil in older embedders preserves the default legacy seal.
+	RecordingRuntime *meetingbook.RecordingRuntime
+	// RestartManager performs the supervised full Manager restart after a trial selection is committed. Nil refuses
+	// the trial before freezing the current writer; an in-process writer swap is never substituted.
+	RestartManager func()
+	// BuiltinExecutable overrides the binary used for compiled standard extensions. Production leaves it empty and
+	// runs the current personad executable; an integration harness can point it at a separately built personad.
+	BuiltinExecutable string
 	// TranscriptionChanged invalidates the assistant's availability cache after an extension registry change.
 	// It must not block or call back into the registry; nil means no observer.
 	TranscriptionChanged func()
@@ -193,6 +214,8 @@ type Manager struct {
 	sdkEnvelopes sdkEnvelopeBudget
 	// browserBackends: pluggable BrowserBackend registry for extension browser.machines / browser.run (#12866).
 	browserBackends browserRegistry
+	// cookieSync: ephemeral in-memory AES-256-GCM relay for cross-machine browser cookie sync (browser_cookies_sync.go).
+	cookieSync cookieSyncVault
 	// iphoneTurns: one iphone_do at a time per iPhone, across conversations (iphone.go, iphoneTurn).
 	iphoneTurns sync.Map
 	// iphoneFollowup: bounded follow-up status refreshes while a paired iPhone is "connecting" (iphone.go).
@@ -298,7 +321,11 @@ type Manager struct {
 	transcriptionBridge *transcriptionBridge
 	// audioBridge is the Wave C2b in-place PCM range stream seam; nil until StartAudioBridge. Same per-run grant
 	// pattern, backed by the Core kb audio-range primitives.
-	audioBridge      *audioBridge
+	audioBridge *audioBridge
+	// sessionBridge is the Wave C4a-1 meeting-session command/query seam; nil
+	// until StartSessionBridge. It binds the extension to the one resident
+	// meetingsessionapp.Service through its PortAdapter.
+	sessionBridge    *sessionBridge
 	legacyCalls      legacyCalls
 	lastLeaseRenewAt atomic.Int64 // unix nanos of last extensionLeaseLoop round (#18578)
 	uiPages          pageSessions
@@ -353,8 +380,9 @@ type Manager struct {
 	// cuaSessions is what is known of the Cua Driver session labels the computer tools call under (computer_session.go).
 	cuaSessions cuaSessionBook
 
-	started chan struct{} // closed once Run started everything
-	stopped chan struct{}
+	starting atomic.Bool
+	started  chan struct{} // closed once Run started everything
+	stopped  chan struct{}
 
 	// schedules is the extension job arm/pause loop (#13402, schedules.go); created in New and started from Run.
 	schedules *scheduler
@@ -662,7 +690,13 @@ func (h *Manager) waitInteraction(ctx context.Context, ix proto.Interaction) (pr
 		return proto.Resolution{}, errAssistantOffline
 	}
 	r, err := h.opts.Ask(ctx, ix)
-	if r.Allow != nil && *r.Allow && !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !devicecontrol.SupervisorAllowed(ix, r, time.Now()) && !proto.AutonomousAllowed(ix, r, time.Now()) {
+	autoIx := ix
+	if ix.Kind == proto.IxQuestion {
+		if kind, ok := mcpwait.InteractionKindFrom(ctx, ix.ID); ok && kind == proto.MCPWaitApproval {
+			autoIx.Kind = proto.IxPermission
+		}
+	}
+	if r.Allow != nil && *r.Allow && !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !devicecontrol.SupervisorAllowed(ix, r, time.Now()) && !proto.AutonomousAllowed(autoIx, r, time.Now()) {
 		r.Allow = nil
 	}
 	if proto.InternalMaintenanceApproval(ix) && r.Remembered {

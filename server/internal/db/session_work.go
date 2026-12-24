@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -28,6 +31,11 @@ type SessionWork struct {
 	// UserStopped/exit/recovery retirements cannot rewrite the close identity.
 	// Manager-only JSON inside the existing work jsonb: no migration, no wire change.
 	SettledTurnAt time.Time
+	// OwnerContinued records that an owner-initiated turn entered this continuous
+	// WaitTransient retry chain on an origin=="inbox" session so attempts #2..N survive
+	// SourceAutoContinue overwriting in-memory availLastRound and survive manager restarts.
+	// Manager-only JSON inside the existing work jsonb: no migration, no wire change.
+	OwnerContinued bool
 }
 
 // sessionWorkJSON keeps manager-only retry metadata beside the existing flat work state.
@@ -36,6 +44,7 @@ type sessionWorkJSON struct {
 	RateLimitRetries  int       `json:"rate_limit_retries,omitempty"`
 	RateLimitLauncher string    `json:"rate_limit_launcher,omitempty"`
 	SettledTurnAt     time.Time `json:"settled_turn_at,omitempty"`
+	OwnerContinued    bool      `json:"owner_continued,omitempty"`
 }
 
 // UnmarshalJSON decodes both the embedded WorkState and the manager-only retry metadata.
@@ -51,10 +60,12 @@ func (s *sessionWorkJSON) UnmarshalJSON(data []byte) error {
 		RateLimitRetries  int       `json:"rate_limit_retries,omitempty"`
 		RateLimitLauncher string    `json:"rate_limit_launcher,omitempty"`
 		SettledTurnAt     time.Time `json:"settled_turn_at,omitempty"`
+		OwnerContinued    bool      `json:"owner_continued,omitempty"`
 	}{
 		RateLimitRetries:  s.RateLimitRetries,
 		RateLimitLauncher: s.RateLimitLauncher,
 		SettledTurnAt:     s.SettledTurnAt,
+		OwnerContinued:    s.OwnerContinued,
 	}
 	if err := json.Unmarshal(data, &extra); err != nil {
 		return err
@@ -62,6 +73,7 @@ func (s *sessionWorkJSON) UnmarshalJSON(data []byte) error {
 	s.RateLimitRetries = extra.RateLimitRetries
 	s.RateLimitLauncher = extra.RateLimitLauncher
 	s.SettledTurnAt = extra.SettledTurnAt
+	s.OwnerContinued = extra.OwnerContinued
 	return nil
 }
 
@@ -69,7 +81,7 @@ func (s *sessionWorkJSON) UnmarshalJSON(data []byte) error {
 func (d *DB) PutSessionWork(ctx context.Context, w SessionWork) error {
 	b, err := json.Marshal(sessionWorkJSON{
 		WorkState: w.Work, RateLimitRetries: w.RateLimitRetries, RateLimitLauncher: w.RateLimitLauncher,
-		SettledTurnAt: w.SettledTurnAt,
+		SettledTurnAt: w.SettledTurnAt, OwnerContinued: w.OwnerContinued,
 	})
 	if err != nil {
 		return err
@@ -89,7 +101,7 @@ func (d *DB) PutSessionWork(ctx context.Context, w SessionWork) error {
 func (d *DB) PutSessionWorkIfWakeDue(ctx context.Context, w SessionWork) (bool, error) {
 	b, err := json.Marshal(sessionWorkJSON{
 		WorkState: w.Work, RateLimitRetries: w.RateLimitRetries, RateLimitLauncher: w.RateLimitLauncher,
-		SettledTurnAt: w.SettledTurnAt,
+		SettledTurnAt: w.SettledTurnAt, OwnerContinued: w.OwnerContinued,
 	})
 	if err != nil {
 		return false, err
@@ -130,6 +142,7 @@ func (d *DB) SessionWorks(ctx context.Context, since time.Time) ([]SessionWork, 
 		}
 		w.Work, w.RateLimitRetries, w.RateLimitLauncher = stored.WorkState, stored.RateLimitRetries, stored.RateLimitLauncher
 		w.SettledTurnAt = stored.SettledTurnAt
+		w.OwnerContinued = stored.OwnerContinued
 		out = append(out, w)
 	}
 	return out, rows.Err()
@@ -185,4 +198,41 @@ func (d *DB) WorkEvents(ctx context.Context, since time.Time) ([]WorkEvent, erro
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// AddDispatchBinding serializes replays on the same todo, then rechecks the
+// run, opt-in and active membership in the transaction that records the fact.
+func (d *DB) AddDispatchBinding(ctx context.Context, todo string, run TodoRun, e WorkEvent, key string, build func(TodoAgentRow) map[string]any) error {
+	if key == "" || e.Kind != "dispatch_binding" {
+		return nil
+	}
+	return d.Transaction(ctx, func(tx pgx.Tx) error {
+		var linked time.Time
+		err := tx.QueryRow(ctx, `SELECT a.linked_at FROM todos t JOIN todo_agents a ON a.todo_id=t.id
+   JOIN settings s ON s.key='assistant' AND s.value->'usage_task_outcomes'='true'::jsonb
+   WHERE t.id=$1 AND t.done_at IS NULL AND t.reopen_epoch=$2 AND t.run_epoch=$3
+   AND a.machine_id=$4 AND a.session_id=$5 AND a.released_at IS NULL AND a.dismissed_at IS NULL AND a.start_error=''
+   FOR UPDATE OF t,a FOR SHARE OF s`, todo, run.ReopenEpoch, run.RunEpoch, e.MachineID, e.SessionID).Scan(&linked)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := checkDispatchWriter(ctx, tx, todo, e.MachineID, e.SessionID); err != nil {
+			return err
+		}
+		e.Detail = build(TodoAgentRow{TodoID: todo, MachineID: e.MachineID, SessionID: e.SessionID, LinkedAt: linked})
+		if e.Detail == nil || e.Detail["action_key"] != key {
+			return nil
+		}
+		body, err := json.Marshal(e.Detail)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO session_work_events(at,machine_id,session_id,kind,detail)
+   SELECT now(),$1,$2,'dispatch_binding',$3::jsonb WHERE NOT EXISTS (
+   SELECT 1 FROM session_work_events WHERE kind='dispatch_binding' AND detail->>'action_key'=$4)`, e.MachineID, e.SessionID, body, key)
+		return err
+	})
 }

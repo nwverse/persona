@@ -7,20 +7,18 @@ import (
 )
 
 func TestAggregateReturnsEveryGapWithCopyableFix(t *testing.T) {
-	review := ReviewRequired(NewReviewFacts(true, false, false, "Main chat"))
 	f1 := ForFinding(NewFacts("f1", "First issue", "do action one").Build())
 	f2 := ForFinding(NewFacts("f2", "Second issue", "do action two").
-		FollowUp("todo_x", true, false, true, false, false, false).Build())
+		FollowUp("todo_x", true, FollowUp{supervised: true, doneAt: new(time.Time)}, false).Build())
 	f3 := ForFinding(NewFacts("f3", "Third issue", "do action three").
 		Done("observed").Build())
 	accept := []AcceptanceGap{NewAcceptanceGap("unmet criterion", "criterion A", "mark it met with evidence")}
 
-	text := Aggregate(review, append(append(f1, f2...), f3...), accept)
-	// 1 review + 1 f1 + 1 f2 (unsupervised closed target) + 1 f3 + 1 acceptance = 5.
+	text := Aggregate(Gap{}, append(append(f1, f2...), f3...), accept)
+	// 1 f1 + 1 f2 (unsupervised closed target) + 1 f3 + 1 acceptance = 4.
 	for _, want := range []string{
-		"5 unresolved item(s)",
-		"5. [acceptance:unmet criterion]",
-		"[findings_review_required]",
+		"4 unresolved item(s)",
+		"4. [acceptance:unmet criterion]",
 		"[finding:f1]",
 		"[finding:f2]",
 		"[finding:f3]",
@@ -34,9 +32,6 @@ func TestAggregateReturnsEveryGapWithCopyableFix(t *testing.T) {
 		}
 	}
 	// Numbering must be complete and ordered.
-	if strings.Index(text, "[findings_review_required]") > strings.Index(text, "[finding:f1]") {
-		t.Fatal("review gate must be listed before findings")
-	}
 	if strings.Index(text, "[finding:f1]") > strings.Index(text, "[acceptance:") {
 		t.Fatal("findings must be listed before ordinary acceptance gaps")
 	}
@@ -48,7 +43,7 @@ func TestForFindingCollectsMultipleProblemsAtOnce(t *testing.T) {
 	// distinct defect in one pass.
 	// Open, supervised but not bound to the exact next action: one unbound gap.
 	got := ForFinding(NewFacts("f9", "Multi", "next nine").
-		FollowUp("todo_9", true, true, true, true, false, false).Build())
+		FollowUp("todo_9", true, FollowUp{supervised: true}, false).Build())
 	kinds := map[string]bool{}
 	for _, g := range got {
 		kinds[g.Kind()] = true
@@ -61,7 +56,7 @@ func TestForFindingCollectsMultipleProblemsAtOnce(t *testing.T) {
 	}
 	// A known closed-but-unverified target reports the supervision gap.
 	closed := ForFinding(NewFacts("f10", "Closed", "next ten").
-		FollowUp("todo_10", true, false, true, true, false, false).Build())
+		FollowUp("todo_10", true, FollowUp{supervised: true, doneAt: new(time.Time)}, false).Build())
 	if len(closed) != 1 || closed[0].Kind() != KindFollowUpUnsupervised {
 		t.Fatalf("closed unverified target should be one unsupervised gap, got %+v", closed)
 	}
@@ -97,26 +92,59 @@ func TestForFindingDoneFindingScopedPasses(t *testing.T) {
 	}
 }
 
-func TestForFindingHealthyFollowUpHasNoGap(t *testing.T) {
-	got := ForFinding(NewFacts("fok", "OK", "next ok").
-		FollowUp("todo_ok", true, true, true, true, true, false).Build())
-	if len(got) != 0 {
-		t.Fatalf("healthy bound open supervised follow-up should pass, got %+v", got)
+func TestForFindingOwnerAbandonment(t *testing.T) {
+	closed := FollowUp{id: "child", supervised: true, doneAt: new(time.Time), cancelled: true}
+	open := FollowUp{id: "child", supervised: true, title: "Check logs"}
+	for _, test := range []struct {
+		name                     string
+		target                   FollowUp
+		known, verified, allowed bool
+	}{
+		{"cancelled", closed, true, true, true},
+		{"unknown", closed, false, true, false},
+		{"unverified", closed, true, false, false},
+		{"pending", open, true, true, false},
+		{"reopened_open", open, true, false, true},
+		{"not_cancelled", FollowUp{supervised: true, doneAt: new(time.Time)}, true, true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			facts := NewFacts("issue", "Missing logs", "Check logs").
+				FollowUp("child", test.known, test.target, test.verified).Build()
+			if gaps := ForFinding(facts); (len(gaps) == 0) != test.allowed || facts.followUps[0].completedMet {
+				t.Fatalf("unexpected coverage: %+v, gaps: %+v", facts.followUps, gaps)
+			}
+		})
 	}
 }
 
-func TestReviewRequiredStates(t *testing.T) {
-	if g := ReviewRequired(NewReviewFacts(false, false, false, "")); g.Kind() != "" {
-		t.Fatalf("no report must not gate: %+v", g)
+func TestForFindingDeletedAbandonedFollowUp(t *testing.T) {
+	// An explicitly archived deleted owner-abandoned follow-up satisfies the finding
+	// without being mistaken for completed work, while a plain unknown follow-up
+	// stays fail-closed even if ownerAbandoned is true.
+	facts := NewFacts("issue", "Missing logs", "Check logs").DeletedAbandonedFollowUp("child").Build()
+	if gaps := ForFinding(facts); len(gaps) != 0 || facts.followUps[0].completedMet || !facts.followUps[0].ownerAbandoned {
+		t.Fatalf("archived deleted owner-abandoned follow-up failed: %+v, gaps: %+v", facts.followUps, gaps)
 	}
-	if g := ReviewRequired(NewReviewFacts(true, true, true, "")); g.Kind() != "" {
-		t.Fatalf("confirmed current report must pass")
+	// Combined with an unresolved sibling follow-up, closeout still refuses on the sibling.
+	mixed := NewFacts("issue", "Missing logs", "Check logs").
+		DeletedAbandonedFollowUp("child-1").
+		FollowUp("child-2", true, FollowUp{id: "child-2", parentID: "parent", supervised: true}, false).Build()
+	if gaps := ForFinding(mixed); len(gaps) != 1 || gaps[0].Kind() != KindFollowUpUnbound {
+		t.Fatalf("expected unbound gap on live sibling, got %+v", gaps)
 	}
-	if g := ReviewRequired(NewReviewFacts(true, false, false, "")); g.Kind() != KindFindingsReviewRequired {
-		t.Fatalf("stale report must gate")
+	// Unknown follow-up without explicit DeletedAbandonedFollowUp still fails closed.
+	unknown := NewFacts("issue", "Missing logs", "Check logs").
+		FollowUp("missing", false, FollowUp{}, true).Build()
+	if gaps := ForFinding(unknown); len(gaps) != 1 || gaps[0].Kind() != KindFollowUpUnbound {
+		t.Fatalf("unknown follow-up must remain fail-closed, got %+v", gaps)
 	}
-	if g := ReviewRequired(NewReviewFacts(true, true, false, "Main chat")); !strings.Contains(g.Fix(), "Main chat") {
-		t.Fatalf("review fix should name supervisor: %s", g.Fix())
+}
+
+func TestForFindingHealthyFollowUpHasNoGap(t *testing.T) {
+	got := ForFinding(NewFacts("fok", "OK", "next ok").
+		FollowUp("todo_ok", true, FollowUp{id: "todo_ok", supervised: true, partOf: "parent", parentID: "parent"}, false).Build())
+	if len(got) != 0 {
+		t.Fatalf("healthy bound open supervised follow-up should pass, got %+v", got)
 	}
 }
 

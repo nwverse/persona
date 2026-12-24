@@ -104,7 +104,7 @@
   "confirm_always_title": "Always allow in this session?",
   "confirm_always_text": "The same kind of call won't ask you again in this conversation.",
   "help_intro": "Just send a message to talk to Persona (text, images, files and forwarded chats all work). Reply to one of my messages to continue that chat.\n\n",
-  "help_main": "- `/main` back to the main chat\n- `/new` start a new chat (from your next message)\n- `/list` recent chats, tap one to switch\n",
+  "help_main": "- `/main` back to the main chat\n- `/new` start a new chat (from your next message)\n- `/list` recent chats, tap one to switch\n- `/new --task <request>` start an independent task with shared memory\n",
   "help_agents": "- `/agents` the agents on your computers, tap one to chat with it here\n- `/start` start a new agent on a computer\n",
   "help_tasks": "- `/tasks` everything in flight: what needs your call and the active tasks\n- `/decisions` grouped pending decisions with one-click confirm for safe recommendations\n",
   "help_workbench": "- `/home` the workbench: one pinned card of everything going on, with a button for each place · `/today` the day at a glance · `/inbox` the Inbox (AI drafts, reply as you)\n",
@@ -143,6 +143,12 @@
   "model_change_unknown": "Model {model} is not in the current launcher’s list.",
   "model_change_done": "Current chat model set to {model}. It takes effect on the next message.",
   "model_error": "Model operation failed: {error}",
+  "refusal_resend": "Use {model} and resend",
+  "refusal_switch": "Switch to {model}",
+  "refusal_resend_hint": "Nothing was sent again. Pick another model to resend your message with it.",
+  "refusal_switch_hint": "Nothing was sent again. Pick another model, then send your message.",
+  "refusal_resent": "Model switched. Your message was sent again.",
+  "refusal_message_gone": "Your original message can’t be read. Switch with /modellist and send it again.",
   "help_models": "- `/rt` show choices and shortcuts, `/model` change this chat\n- `/modellist` list current chat models\n- `/modelchange MODEL_ID` switch the current chat model\n",
   "help_title": "How to use",
   "main_off": "Chatting with Persona is off.",
@@ -361,5 +367,6 @@
   "edit_reason_overstepped": "Overstepped boundary",
   "edit_reason_other": "Other",
   "edit_reason_invalid": "Invalid edit reason selected.",
-  "edit_reason_requires_edit": "Edit reason on Allow only applies when you edit the text. Clear it or edit the draft first."
+  "edit_reason_requires_edit": "Edit reason on Allow only applies when you edit the text. Clear it or edit the draft first.",
+  "new_task_needs_text": "Send the first instruction for your new task. It will use an independent conversation."
 }

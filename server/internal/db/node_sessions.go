@@ -66,6 +66,7 @@ type NodeSession struct {
 	LaunchTranscript     string          `json:"launch_transcript,omitempty"`
 	StopCause            proto.StopCause `json:"stop_cause,omitempty"`
 	StopCauseAt          int64           `json:"stop_cause_at,omitempty"`
+	ReclaimedHerdr       bool            `json:"reclaimed_herdr,omitempty"`
 	RanAt                int64           `json:"ran_at,omitempty"` // the node's last sighting of it running (node interrupted.go)
 	Tasks                []string        `json:"tasks,omitempty"`  // an assistant conversation's running background tasks
 	// The permission mode / effort on an assistant conversation (node/modes.go); kept with the model.
@@ -155,6 +156,15 @@ type NodeSession struct {
 	RecoveryHookPending bool   `json:"recovery_hook_pending,omitempty"`
 	// ContentTaint records active external content taint provenance persisted across state.put / state.load.
 	ContentTaint *proto.ContentTaint `json:"content_taint,omitzero"`
+	// SessionProfile, SystemPrompt, and RouterPreassignedID keep manager-attested router isolation,
+	// custom instructions, and preassigned-ID correlation across node restarts.
+	SessionProfile      string `json:"session_profile,omitempty"`
+	SystemPrompt        string `json:"system_prompt,omitempty"`
+	RouterPreassignedID string `json:"router_preassigned_id,omitempty"`
+	// Visitor marks a private-chat visitor's session. It latches: a node from before it was kept leaves it out of its
+	// writes, and none may take it back. VisitorProcess is the process the session last ran in (nodekit.VisitorProcessRunning).
+	Visitor        bool   `json:"visitor,omitempty"`
+	VisitorProcess string `json:"visitor_process,omitempty"`
 }
 
 // startedAtUnknown is the effective unknown-start projection for a state, including the private override set by
@@ -205,7 +215,9 @@ const putNodeSessionSQL = `WITH saved AS (
 			|| jsonb_build_object('recovery_pending', $59::text, 'recovery_hook_pending', $60::boolean,
 				'segment_retired', $61::boolean) || jsonb_build_object('side_of', $62::text, 'side_promoted', $63::boolean, 'mcp_policy', $64::jsonb,
 				'compact_profile', $65::text, 'compact_instructions', $66::text, 'discussion_ledger', NULLIF($67::text, ''),
-				'discussion_revision', $68::bigint) || jsonb_build_object('pending_model', $69::jsonb, 'desktop_seed_retry', $70::boolean, 'content_taint', $71::jsonb), now() FROM saved
+				'discussion_revision', $68::bigint) || jsonb_build_object('pending_model', $69::jsonb, 'desktop_seed_retry', $70::boolean, 'content_taint', $71::jsonb, 'reclaimed_herdr', $72::boolean,
+				'session_profile', $73::text, 'system_prompt', $74::text, 'router_preassigned_id', $75::text)
+			|| jsonb_build_object('visitor', $76::boolean, 'visitor_process', $77::text), now() FROM saved
 		ON CONFLICT (key) DO UPDATE SET value = (CASE
 			WHEN COALESCE((settings.value->>'stop_cause_at')::bigint, 0) > $26
 				OR (COALESCE((settings.value->>'stop_cause_at')::bigint, 0) = $26
@@ -243,6 +255,7 @@ const putNodeSessionSQL = `WITH saved AS (
 					ELSE COALESCE(NULLIF(settings.value->>'revoked_guest_room_id', ''), $57::text, '') END,
 				'remote_agent', COALESCE((settings.value->>'remote_agent')::boolean, false) OR $38::boolean,
 				'runtime_assistant', COALESCE((settings.value->>'runtime_assistant')::boolean, false) OR $41::boolean,
+				'visitor', COALESCE((settings.value->>'visitor')::boolean, false) OR $76::boolean,
 				'external_resume', COALESCE((settings.value->>'external_resume')::boolean, $43::boolean),
 				'launch_transcript', COALESCE(NULLIF(settings.value->>'launch_transcript', ''), $44::text),
 				'is_subagent', COALESCE((settings.value->>'is_subagent')::boolean, false) OR $47::boolean,
@@ -270,6 +283,13 @@ const putNodeSessionSQL = `WITH saved AS (
 			|| CASE WHEN COALESCE(settings.value->>'start_op_id', '') <> ''
 				THEN jsonb_build_object('start_op_id', settings.value->'start_op_id')
 				ELSE '{}'::jsonb END
+			-- router session isolation, custom prompt, and preassigned correlation latch once recorded.
+			|| jsonb_build_object(
+				'session_profile', CASE
+					WHEN settings.value->>'session_profile' = 'router' OR $73::text = 'router' THEN 'router'
+					ELSE COALESCE(NULLIF(settings.value->>'session_profile', ''), $73::text) END,
+				'system_prompt', COALESCE(NULLIF(settings.value->>'system_prompt', ''), $74::text),
+				'router_preassigned_id', COALESCE(NULLIF(settings.value->>'router_preassigned_id', ''), $75::text))
 			-- segment_inputs are bounded accepted receipts (last 64 kept): merge existing and incoming
 			-- so pre-load or partial puts never wipe persisted receipts.
 			|| CASE WHEN jsonb_typeof(settings.value->'segment_inputs') = 'array'
@@ -339,7 +359,8 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 		jsonOrNil(segmentInputs), jsonOrNil(s.OrcaTerminal), s.RuntimeAssistant, jsonOrNil(s.AgyIdleUncompactable), s.ExternalResume, s.LaunchTranscript, s.AppModeAt,
 		jsonOrNil(s.AgyIdleCompacted), s.IsSubagent, s.ParentSessionID, s.ParentMachineID, s.SubagentOrigin, s.GuestRoomID, s.SegmentOperation, s.AutomaticCompacts,
 		s.FreshFork, s.InheritedTitle, s.TodoCreationID, s.RevokedGuestRoomID, jsonOrNil(s.CodexGoalPause), s.RecoveryPending,
-		s.RecoveryHookPending, s.SegmentRetired, s.SideOf, s.SidePromoted, jsonOrNil(s.MCPPolicy), s.CompactProfile, s.CompactInstructions, s.DiscussionLedger, discussionRevision(s.DiscussionLedger), jsonOrNil(s.PendingModel), s.DesktopSeedRetry, jsonOrNil(contentTaint))
+		s.RecoveryHookPending, s.SegmentRetired, s.SideOf, s.SidePromoted, jsonOrNil(s.MCPPolicy), s.CompactProfile, s.CompactInstructions, s.DiscussionLedger, discussionRevision(s.DiscussionLedger), jsonOrNil(s.PendingModel), s.DesktopSeedRetry, jsonOrNil(contentTaint), s.ReclaimedHerdr && s.Pane == "",
+		s.SessionProfile, s.SystemPrompt, s.RouterPreassignedID, s.Visitor, s.VisitorProcess)
 	return err
 }
 
@@ -418,6 +439,7 @@ type nodeModel struct {
 	FollowsSetting       bool            `json:"follows_setting"`
 	StopCause            proto.StopCause `json:"stop_cause"`
 	StopCauseAt          int64           `json:"stop_cause_at"`
+	ReclaimedHerdr       bool            `json:"reclaimed_herdr"`
 	RanAt                int64           `json:"ran_at"`
 
 	// Kept until the node confirms its first actual message was delivered.
@@ -440,6 +462,11 @@ type nodeModel struct {
 	RecoveryPending     string              `json:"recovery_pending"`
 	RecoveryHookPending bool                `json:"recovery_hook_pending"`
 	ContentTaint        *proto.ContentTaint `json:"content_taint"`
+	SessionProfile      string              `json:"session_profile"`
+	SystemPrompt        string              `json:"system_prompt"`
+	RouterPreassignedID string              `json:"router_preassigned_id"`
+	Visitor             bool                `json:"visitor"`
+	VisitorProcess      string              `json:"visitor_process"`
 }
 
 // jsonOrNil is raw, or nil when it holds nothing (empty, or a JSON null).
@@ -491,6 +518,7 @@ func (d *DB) NodeSessions(ctx context.Context, machine string) (map[string]NodeS
 		s.AgyIdleUncompactable = jsonOrNil(m.AgyIdleUncompactable)
 		s.AgyIdleCompacted = jsonOrNil(m.AgyIdleCompacted)
 		s.IsSubagent = m.IsSubagent
+		s.Visitor, s.VisitorProcess = m.Visitor, m.VisitorProcess
 		s.ParentSessionID = m.ParentSessionID
 		s.ParentMachineID = m.ParentMachineID
 		s.SubagentOrigin = m.SubagentOrigin
@@ -509,8 +537,10 @@ func (d *DB) NodeSessions(ctx context.Context, machine string) (map[string]NodeS
 		s.DiscussionLedger = m.DiscussionLedger
 		s.RecoveryPending, s.RecoveryHookPending = m.RecoveryPending, m.RecoveryHookPending
 		s.ContentTaint = m.ContentTaint.Clone()
+		s.SessionProfile, s.SystemPrompt, s.RouterPreassignedID = m.SessionProfile, m.SystemPrompt, m.RouterPreassignedID
 		s.StopCause, s.StopCauseAt = m.StopCause, m.StopCauseAt
 		s.RanAt = m.RanAt
+		s.ReclaimedHerdr = m.ReclaimedHerdr && s.Pane == ""
 		if m.StartedAtUnknown {
 			s.StartedAt = time.Time{}
 		}
@@ -543,4 +573,67 @@ func (d *DB) OlderPersonaStarts(ctx context.Context, machine string) ([]string, 
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
+}
+
+// personaStartedSessionRows joins launch aliases only after selecting bounded session candidates.
+const personaStartedSessionRows = `SELECT n.machine_id, origin.id, n.started_at,
+			COALESCE((model.value->>'started_at_unknown') = 'true', false)
+		FROM candidates n
+		LEFT JOIN settings model ON model.key = 'node_model.' || n.machine_id || '.' || n.session_id
+		CROSS JOIN LATERAL (VALUES (n.session_id), (model.value->>'launch_transcript')) origin(id)
+		WHERE (model.value->>'external_resume') IS DISTINCT FROM 'true'
+		AND (n.launcher <> '' OR n.cwd <> '' OR (model.value->>'started_at_unknown') IS DISTINCT FROM 'true')
+		AND origin.id <> ''`
+
+const personaStartedSessionsRecentSQL = `WITH candidates AS MATERIALIZED (
+		SELECT machine_id, session_id, started_at, launcher, cwd FROM node_sessions
+		WHERE machine_id = ANY($1) AND started_at >= $3
+		UNION
+		SELECT machine_id, session_id, started_at, launcher, cwd FROM node_sessions
+		WHERE machine_id = ANY($1) AND updated_at >= $3
+		UNION
+		SELECT machine_id, session_id, started_at, launcher, cwd FROM node_sessions
+		WHERE machine_id = ANY($1) AND session_id = ANY($2)
+	) ` + personaStartedSessionRows
+
+const personaStartedSessionsAllSQL = `WITH candidates AS MATERIALIZED (
+		SELECT machine_id, session_id, started_at, launcher, cwd FROM node_sessions
+		WHERE machine_id = ANY($1)
+	) ` + personaStartedSessionRows
+
+// PersonaStartedSessions returns Persona-started sessions and launch aliases on the batch's machines.
+// Recent starts and updates use machine-leading indexes; older rows are read only for session IDs in the batch.
+// A zero cutoff deliberately reads all sessions on those machines. An empty machine scope reads nothing.
+func (d *DB) PersonaStartedSessions(ctx context.Context, since time.Time, machines, sessions []string) (map[[2]string]time.Time, error) {
+	ctx = Background(ctx)
+	if len(machines) == 0 {
+		return map[[2]string]time.Time{}, nil
+	}
+	query, args := personaStartedSessionsRecentSQL, []any{machines, sessions, since}
+	if since.IsZero() {
+		query, args = personaStartedSessionsAllSQL, []any{machines}
+	}
+	rows, err := d.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[[2]string]time.Time{}
+	for rows.Next() {
+		var key [2]string
+		var startedAt time.Time
+		var unknown bool
+		if err := rows.Scan(&key[0], &key[1], &startedAt, &unknown); err != nil {
+			return nil, err
+		}
+		if unknown {
+			startedAt = time.Time{}
+		} else {
+			startedAt = startedAt.UTC()
+		}
+		if prev, ok := out[key]; !ok || (!startedAt.IsZero() && (prev.IsZero() || startedAt.Before(prev))) {
+			out[key] = startedAt
+		}
+	}
+	return out, rows.Err()
 }

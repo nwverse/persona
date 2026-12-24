@@ -15,8 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func (c *Component) TaskModelBaseline(ctx context.Context, machine string) (assistantwire.ModelBinding, error) {
-	b, err := c.host.Models().ResolveModel(ctx, "assistant")
+func (c *Component) TaskModelBaseline(ctx context.Context, taskID, machine string) (assistantwire.ModelBinding, error) {
+	b, err := c.host.Models().ResolveModel(ctx, models.TaskDefaultPurpose(taskID))
 	if err != nil {
 		return b, err
 	}
@@ -110,8 +110,9 @@ func (c *Component) recoverTaskLauncher(ctx context.Context, machine string, b a
 	return b, nil
 }
 
-// recoverUnlistedTaskDefault keeps an inherited scheduled run off a default its gateway no longer lists. It uses the
-// default role's existing healthy candidate order. An explicit task model or provider override never takes this path.
+// recoverUnlistedTaskDefault keeps an inherited scheduled run off a default its gateway no longer lists. It uses
+// FallbackLaunchers's healthy listed candidate order (the assistant's current default launcher when listed, followed
+// by the default collaboration role). An explicit task model or provider override never takes this path.
 func (c *Component) recoverUnlistedTaskDefault(ctx context.Context, machine string, b assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
 	if strings.TrimSpace(b.Model) != "" {
 		return b, nil

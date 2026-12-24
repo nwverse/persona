@@ -569,6 +569,15 @@ func (o RepoOverride) ListTodoReadinessBlockers(ctx context.Context, todoIDs []s
 	return o.Store.ListTodoReadinessBlockers(ctx, todoIDs)
 }
 
+func (o RepoOverride) ListTodoStateChanges(ctx context.Context, ids []string, known map[string]string) (map[string]db.TodoStateRow, map[string]string, error) {
+	if f, ok := o.over.(interface {
+		ListTodoStateChanges(context.Context, []string, map[string]string) (map[string]db.TodoStateRow, map[string]string, error)
+	}); ok {
+		return f.ListTodoStateChanges(ctx, ids, known)
+	}
+	return o.Store.ListTodoStateChanges(ctx, ids, known)
+}
+
 func (o RepoOverride) ListTodoStates(ctx context.Context, ids []string) (map[string]db.TodoStateRow, error) {
 	if f, ok := o.over.(interface {
 		ListTodoStates(context.Context, []string) (map[string]db.TodoStateRow, error)
@@ -639,6 +648,15 @@ func (o RepoOverride) TaskPlansMadeSince(ctx context.Context, since time.Time) (
 		return f.TaskPlansMadeSince(ctx, since)
 	}
 	return o.Store.TaskPlansMadeSince(ctx, since)
+}
+
+func (o RepoOverride) TaskPlansMadeSinceWindow(ctx context.Context, since time.Time, limit int) ([]db.TaskPlanRow, error) {
+	if f, ok := o.over.(interface {
+		TaskPlansMadeSinceWindow(context.Context, time.Time, int) ([]db.TaskPlanRow, error)
+	}); ok {
+		return f.TaskPlansMadeSinceWindow(ctx, since, limit)
+	}
+	return o.Store.TaskPlansMadeSinceWindow(ctx, since, limit)
 }
 
 func (o RepoOverride) TodoRepositories(ctx context.Context, id string) (repository.TaskSet, error) {

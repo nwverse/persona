@@ -57,7 +57,7 @@ func TestHealthSpaceIsolation(t *testing.T) {
 	if out, _ := spaceTool(t, s, "main-0000-0000", "conversations_list", `{"scope":"all"}`); strings.Contains(out, "sleep") || strings.Contains(out, "steps") {
 		t.Fatalf("main's scope=all leaked health: %s", out)
 	}
-	if out, isErr := spaceTool(t, s, "main-0000-0000", "conversation_read", `{"id":"sleep-000-0000"}`); !isErr {
+	if out, isErr := spaceTool(t, s, "main-0000-0000", "conversation_read", `{"id":"sleep-000-0000","include_segments":true,"segment":"1","query":"sleep"}`); !isErr || !strings.Contains(out, "no conversation") {
 		t.Fatalf("main read a health conversation: %s", out)
 	}
 	if _, isErr := spaceTool(t, s, "main-0000-0000", "conversation_send", `{"id":"steps-000-0000","text":"hi"}`); !isErr {
@@ -74,7 +74,7 @@ func TestHealthSpaceIsolation(t *testing.T) {
 	if !strings.Contains(out, "work-0000-0000") || !strings.Contains(out, "space:main") || !strings.Contains(out, "steps-000-0000") {
 		t.Fatalf("health's scope=all conversations_list: %s", out)
 	}
-	if out, isErr := spaceTool(t, s, "sleep-000-0000", "conversation_read", `{"id":"work-0000-0000"}`); isErr {
+	if out, isErr := spaceTool(t, s, "sleep-000-0000", "conversation_read", `{"id":"work-0000-0000","include_segments":true}`); isErr || !strings.Contains(out, `\"segments\":[{\"ordinal\":1`) {
 		t.Fatalf("health could not read main conversation: %s", out)
 	}
 	answerOutbound(t, s, "sleep-000-0000", "conversation_send", "同步睡眠摘要", false)
@@ -284,6 +284,7 @@ func testHealthPhoneNotify(t *testing.T) {
 		t.Run(locale, func(t *testing.T) {
 			f := healthHub()
 			f.hello.Locale = locale
+			f.setItems(proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, Text: "Notify me about my blood pressure"}, proto.Item{Seq: 2, Role: "user", Kind: proto.KindText, Text: "Alert me about my blood pressure"})
 			// An explicit space takes precedence over the directory.
 			f.sessions["server"][2].Cwd = "/home/me/.persona/assistant"
 			phoneResult := proto.TextResult(`{"scheduled":true}`, false)
@@ -296,12 +297,12 @@ func testHealthPhoneNotify(t *testing.T) {
 				name, session, tool, args string
 				assistant, redact, held   bool
 			}{
-				{"health space", "sleep-000-0000", "phone_notify", `{"title":"Blood pressure","body":"150/95 today","push_level":"P0"}`, true, true, false},
-				{"health directory delayed", "steps-000-0000", "phone_notify", `{"title":"Blood pressure","body":"150/95 today","delay_seconds":60,"push_level":"P0"}`, true, true, false},
-				{"health without assistant flag", "sleep-000-0000", "phone_notify", `{"title":"Blood pressure","body":"150/95 today","push_level":"P0"}`, false, true, false},
+				{"health space", "sleep-000-0000", "phone_notify", `{"title":"Blood pressure","body":"150/95 today","push_level":"P0","owner_quote":"Notify me about my blood pressure"}`, true, true, false},
+				{"health directory delayed", "steps-000-0000", "phone_notify", `{"title":"Blood pressure","body":"150/95 today","delay_seconds":60,"push_level":"P0","owner_quote":"Notify me about my blood pressure"}`, true, true, false},
+				{"health without assistant flag", "sleep-000-0000", "phone_notify", `{"title":"Blood pressure","body":"150/95 today","push_level":"P0","owner_quote":"Alert me about my blood pressure"}`, false, true, false},
 				{"null arguments", "sleep-000-0000", "phone_notify", `null`, true, false, true},
-				{"main space", "work-0000-0000", "phone_notify", `{"title":"Blood pressure","body":"150/95 today","delay_seconds":60,"push_level":"P0"}`, true, false, false},
-				{"no conversation", "", "phone_notify", `{"title":"Build finished","body":"All checks passed","push_level":"P0"}`, false, false, false},
+				{"main space", "work-0000-0000", "phone_notify", `{"title":"Blood pressure","body":"150/95 today","delay_seconds":60,"push_level":"P0","owner_quote":"Notify me about my blood pressure"}`, true, false, false},
+				{"no conversation", "", "phone_notify", `{"title":"Build finished","body":"All checks passed","push_level":"P0"}`, false, false, true},
 				{"explicit reminder", "sleep-000-0000", "phone_reminders_create", `{"title":"Take medication","notes":"After breakfast"}`, true, false, false},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
@@ -329,6 +330,7 @@ func testHealthPhoneNotify(t *testing.T) {
 						t.Fatal(err)
 					}
 					delete(want, "push_level")
+					delete(want, "owner_quote")
 					if tc.redact {
 						want["title"], want["body"] = spaceNotice(i18n.Lang(locale))
 					}

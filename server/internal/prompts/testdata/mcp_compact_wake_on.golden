@@ -1,5 +1,5 @@
 [schedule_followup/en]
-Schedule one taskless wake; matching replies wake early. On tasks prefer model-free hub watches. Discover schedule_routine for repeats/overrides.
+One wake (RFC3339/1h). Group wake_on needs from. Prefer task watches. Repeat via schedule_routine. Omit thread_id for a new card in an opted-in Feishu group (oc_).
 {
   "type": "object",
   "required": [
@@ -8,8 +8,7 @@ Schedule one taskless wake; matching replies wake early. On tasks prefer model-f
   ],
   "properties": {
     "at": {
-      "type": "string",
-      "description": "RFC3339 or 30m/2h/1d."
+      "type": "string"
     },
     "prompt": {
       "type": "string"
@@ -43,8 +42,7 @@ Schedule one taskless wake; matching replies wake early. On tasks prefer model-f
           "type": "array",
           "items": {
             "type": "string"
-          },
-          "description": "Senders; required for groups."
+          }
         }
       }
     },
@@ -53,22 +51,41 @@ Schedule one taskless wake; matching replies wake early. On tasks prefer model-f
       "enum": [
         "every",
         "asked"
+      ]
+    },
+    "delivery": {
+      "type": "object",
+      "required": [
+        "channel",
+        "chat_id"
       ],
-      "description": "Defaults to every."
+      "properties": {
+        "channel": {
+          "type": "string",
+          "enum": [
+            "feishu"
+          ]
+        },
+        "chat_id": {
+          "type": "string"
+        },
+        "thread_id": {
+          "type": "string"
+        }
+      }
     },
     "user_requested": {
-      "type": "boolean",
-      "description": "User asked this turn (verified)."
+      "type": "boolean"
     }
   },
   "additionalProperties": false
 }
 [schedule_routine/en]
-Create/edit routine (`id`: list_followups). `time` (HH:MM 24h)+`weekdays` (1=Mon-7=Sun; omit=daily) or `cron` (5-field or @hourly/@daily/@weekly/@monthly/@yearly) in the user's zone (≥5m; 0/7=Sun; Vixie OR; no seconds/@every/TZ=; check next runs).
+Create/edit routine (`id`: list_followups). `time` (HH:MM 24h)+`weekdays` (1=Mon-7=Sun; omit=daily) or `cron` (5-field or @hourly/@daily/@weekly/@monthly/@yearly) in user TZ (≥5m; 0/7=Sun; Vixie OR; no seconds/@every/TZ=; check next runs).
 
 Use `every` (5m–7d) for interval follow-ups or `at` for a one-off with advanced options. `stall_policy`, `new_conversation` and `wake_on` select that path, which needs a prompt and time, interval or cron rule. Edit by `id` or set a clock time with `time` and optional `weekdays`.
 
-Inherits Main launcher/model/effort (`launcher` empty=Main; `model` id, empty=default); `tier` (role) replaces them. `fresh_each_run`: separate run chat + note. `todo_id`: supervised to-do (""=clear; tracks progress/stalls). `page_id` (pg_): immutable dashboard; options enforced. `report`: daily north-star lines. `until`: RFC3339 or 30m/2h/1d; null clears. `run_if`: owner-approved pre-run shell check (0 runs/1 skips; null removes). Recurring writes need a card unless `user_requested` or `autonomous`; pause/delete need none. Clear a resolved current radar alert: only `id`, `ack_alert` (row's alert_id), optional audit `ack_note`; responsible supervisor only; later occurrences alert again.
+Main launcher/model/effort by default (empty resets); `tier` replaces all. `fresh_each_run`: separate run chat + note. `todo_id`: supervised to-do (""=clear). `page_id` (pg_): fixed dashboard. `report`: daily north-star lines. `until`: RFC3339 or 30m/2h/1d; null clears. `run_if`: owner-approved pre-run shell check (0 runs/1 skips; null removes). Recurring writes need approval unless `user_requested`, `autonomous`, pause or delete. Clear resolved radar alert: only `id`, `ack_alert` (row's alert_id), optional `ack_note`; responsible supervisor only; may recur.
 
 Write newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.
 {
@@ -131,6 +148,10 @@ Write newly generated user-facing arguments, such as titles, reasons, criteria a
     },
     "page_id": {
       "type": "string"
+    },
+    "execution_machine_id": {
+      "type": "string",
+      "description": "Computer ID; empty=inherit"
     },
     "fresh_each_run": {
       "type": "boolean"
@@ -208,11 +229,10 @@ Write newly generated user-facing arguments, such as titles, reasons, criteria a
         "object",
         "null"
       ],
-      "description": "Feishu result thread from context (oc_ chat_id; omt_ or om_ root thread_id); omit=DM",
+      "description": "Opted-in Feishu group (oc_). Omit thread_id for a new card or reply to an omt_ thread or om_ root.",
       "required": [
         "channel",
-        "chat_id",
-        "thread_id"
+        "chat_id"
       ],
       "properties": {
         "channel": {
@@ -302,7 +322,7 @@ Write newly generated user-facing arguments, such as titles, reasons, criteria a
 [task_review/en]
 wake_on.source enum: ["lark","larkx","larkcli","whatsapp"]
 [schedule_followup/zh-Hans]
-Schedule one taskless wake; matching replies wake early. On tasks prefer model-free hub watches. Discover schedule_routine for repeats/overrides.
+One wake (RFC3339/1h). Group wake_on needs from. Prefer task watches. Repeat via schedule_routine. Omit thread_id for a new card in an opted-in Feishu group (oc_).
 {
   "type": "object",
   "required": [
@@ -311,8 +331,7 @@ Schedule one taskless wake; matching replies wake early. On tasks prefer model-f
   ],
   "properties": {
     "at": {
-      "type": "string",
-      "description": "RFC3339 or 30m/2h/1d."
+      "type": "string"
     },
     "prompt": {
       "type": "string"
@@ -346,8 +365,7 @@ Schedule one taskless wake; matching replies wake early. On tasks prefer model-f
           "type": "array",
           "items": {
             "type": "string"
-          },
-          "description": "Senders; required for groups."
+          }
         }
       }
     },
@@ -356,22 +374,41 @@ Schedule one taskless wake; matching replies wake early. On tasks prefer model-f
       "enum": [
         "every",
         "asked"
+      ]
+    },
+    "delivery": {
+      "type": "object",
+      "required": [
+        "channel",
+        "chat_id"
       ],
-      "description": "Defaults to every."
+      "properties": {
+        "channel": {
+          "type": "string",
+          "enum": [
+            "feishu"
+          ]
+        },
+        "chat_id": {
+          "type": "string"
+        },
+        "thread_id": {
+          "type": "string"
+        }
+      }
     },
     "user_requested": {
-      "type": "boolean",
-      "description": "User asked this turn (verified)."
+      "type": "boolean"
     }
   },
   "additionalProperties": false
 }
 [schedule_routine/zh-Hans]
-Create/edit routine (`id`: list_followups). `time` (HH:MM 24h)+`weekdays` (1=Mon-7=Sun; omit=daily) or `cron` (5-field or @hourly/@daily/@weekly/@monthly/@yearly) in the user's zone (≥5m; 0/7=Sun; Vixie OR; no seconds/@every/TZ=; check next runs).
+Create/edit routine (`id`: list_followups). `time` (HH:MM 24h)+`weekdays` (1=Mon-7=Sun; omit=daily) or `cron` (5-field or @hourly/@daily/@weekly/@monthly/@yearly) in user TZ (≥5m; 0/7=Sun; Vixie OR; no seconds/@every/TZ=; check next runs).
 
 Use `every` (5m–7d) for interval follow-ups or `at` for a one-off with advanced options. `stall_policy`, `new_conversation` and `wake_on` select that path, which needs a prompt and time, interval or cron rule. Edit by `id` or set a clock time with `time` and optional `weekdays`.
 
-Inherits Main launcher/model/effort (`launcher` empty=Main; `model` id, empty=default); `tier` (role) replaces them. `fresh_each_run`: separate run chat + note. `todo_id`: supervised to-do (""=clear; tracks progress/stalls). `page_id` (pg_): immutable dashboard; options enforced. `report`: daily north-star lines. `until`: RFC3339 or 30m/2h/1d; null clears. `run_if`: owner-approved pre-run shell check (0 runs/1 skips; null removes). Recurring writes need a card unless `user_requested` or `autonomous`; pause/delete need none. Clear a resolved current radar alert: only `id`, `ack_alert` (row's alert_id), optional audit `ack_note`; responsible supervisor only; later occurrences alert again.
+Main launcher/model/effort by default (empty resets); `tier` replaces all. `fresh_each_run`: separate run chat + note. `todo_id`: supervised to-do (""=clear). `page_id` (pg_): fixed dashboard. `report`: daily north-star lines. `until`: RFC3339 or 30m/2h/1d; null clears. `run_if`: owner-approved pre-run shell check (0 runs/1 skips; null removes). Recurring writes need approval unless `user_requested`, `autonomous`, pause or delete. Clear resolved radar alert: only `id`, `ack_alert` (row's alert_id), optional `ack_note`; responsible supervisor only; may recur.
 {
   "type": "object",
   "properties": {
@@ -432,6 +469,10 @@ Inherits Main launcher/model/effort (`launcher` empty=Main; `model` id, empty=de
     },
     "page_id": {
       "type": "string"
+    },
+    "execution_machine_id": {
+      "type": "string",
+      "description": "Computer ID; empty=inherit"
     },
     "fresh_each_run": {
       "type": "boolean"
@@ -509,11 +550,10 @@ Inherits Main launcher/model/effort (`launcher` empty=Main; `model` id, empty=de
         "object",
         "null"
       ],
-      "description": "Feishu result thread from context (oc_ chat_id; omt_ or om_ root thread_id); omit=DM",
+      "description": "Opted-in Feishu group (oc_). Omit thread_id for a new card or reply to an omt_ thread or om_ root.",
       "required": [
         "channel",
-        "chat_id",
-        "thread_id"
+        "chat_id"
       ],
       "properties": {
         "channel": {
@@ -603,7 +643,7 @@ Inherits Main launcher/model/effort (`launcher` empty=Main; `model` id, empty=de
 [task_review/zh-Hans]
 wake_on.source enum: ["lark","larkx","larkcli","whatsapp"]
 [schedule_followup/ja]
-Schedule one taskless wake; matching replies wake early. On tasks prefer model-free hub watches. Discover schedule_routine for repeats/overrides.
+One wake (RFC3339/1h). Group wake_on needs from. Prefer task watches. Repeat via schedule_routine. Omit thread_id for a new card in an opted-in Feishu group (oc_).
 {
   "type": "object",
   "required": [
@@ -612,8 +652,7 @@ Schedule one taskless wake; matching replies wake early. On tasks prefer model-f
   ],
   "properties": {
     "at": {
-      "type": "string",
-      "description": "RFC3339 or 30m/2h/1d."
+      "type": "string"
     },
     "prompt": {
       "type": "string"
@@ -647,8 +686,7 @@ Schedule one taskless wake; matching replies wake early. On tasks prefer model-f
           "type": "array",
           "items": {
             "type": "string"
-          },
-          "description": "Senders; required for groups."
+          }
         }
       }
     },
@@ -657,22 +695,41 @@ Schedule one taskless wake; matching replies wake early. On tasks prefer model-f
       "enum": [
         "every",
         "asked"
+      ]
+    },
+    "delivery": {
+      "type": "object",
+      "required": [
+        "channel",
+        "chat_id"
       ],
-      "description": "Defaults to every."
+      "properties": {
+        "channel": {
+          "type": "string",
+          "enum": [
+            "feishu"
+          ]
+        },
+        "chat_id": {
+          "type": "string"
+        },
+        "thread_id": {
+          "type": "string"
+        }
+      }
     },
     "user_requested": {
-      "type": "boolean",
-      "description": "User asked this turn (verified)."
+      "type": "boolean"
     }
   },
   "additionalProperties": false
 }
 [schedule_routine/ja]
-Create/edit routine (`id`: list_followups). `time` (HH:MM 24h)+`weekdays` (1=Mon-7=Sun; omit=daily) or `cron` (5-field or @hourly/@daily/@weekly/@monthly/@yearly) in the user's zone (≥5m; 0/7=Sun; Vixie OR; no seconds/@every/TZ=; check next runs).
+Create/edit routine (`id`: list_followups). `time` (HH:MM 24h)+`weekdays` (1=Mon-7=Sun; omit=daily) or `cron` (5-field or @hourly/@daily/@weekly/@monthly/@yearly) in user TZ (≥5m; 0/7=Sun; Vixie OR; no seconds/@every/TZ=; check next runs).
 
 Use `every` (5m–7d) for interval follow-ups or `at` for a one-off with advanced options. `stall_policy`, `new_conversation` and `wake_on` select that path, which needs a prompt and time, interval or cron rule. Edit by `id` or set a clock time with `time` and optional `weekdays`.
 
-Inherits Main launcher/model/effort (`launcher` empty=Main; `model` id, empty=default); `tier` (role) replaces them. `fresh_each_run`: separate run chat + note. `todo_id`: supervised to-do (""=clear; tracks progress/stalls). `page_id` (pg_): immutable dashboard; options enforced. `report`: daily north-star lines. `until`: RFC3339 or 30m/2h/1d; null clears. `run_if`: owner-approved pre-run shell check (0 runs/1 skips; null removes). Recurring writes need a card unless `user_requested` or `autonomous`; pause/delete need none. Clear a resolved current radar alert: only `id`, `ack_alert` (row's alert_id), optional audit `ack_note`; responsible supervisor only; later occurrences alert again.
+Main launcher/model/effort by default (empty resets); `tier` replaces all. `fresh_each_run`: separate run chat + note. `todo_id`: supervised to-do (""=clear). `page_id` (pg_): fixed dashboard. `report`: daily north-star lines. `until`: RFC3339 or 30m/2h/1d; null clears. `run_if`: owner-approved pre-run shell check (0 runs/1 skips; null removes). Recurring writes need approval unless `user_requested`, `autonomous`, pause or delete. Clear resolved radar alert: only `id`, `ack_alert` (row's alert_id), optional `ack_note`; responsible supervisor only; may recur.
 
 タイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。
 {
@@ -735,6 +792,10 @@ Inherits Main launcher/model/effort (`launcher` empty=Main; `model` id, empty=de
     },
     "page_id": {
       "type": "string"
+    },
+    "execution_machine_id": {
+      "type": "string",
+      "description": "Computer ID; empty=inherit"
     },
     "fresh_each_run": {
       "type": "boolean"
@@ -812,11 +873,10 @@ Inherits Main launcher/model/effort (`launcher` empty=Main; `model` id, empty=de
         "object",
         "null"
       ],
-      "description": "Feishu result thread from context (oc_ chat_id; omt_ or om_ root thread_id); omit=DM",
+      "description": "Opted-in Feishu group (oc_). Omit thread_id for a new card or reply to an omt_ thread or om_ root.",
       "required": [
         "channel",
-        "chat_id",
-        "thread_id"
+        "chat_id"
       ],
       "properties": {
         "channel": {

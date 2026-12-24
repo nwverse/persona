@@ -128,8 +128,9 @@ type CustodyMeta = custodyMeta
 type HopVerifier func(hp Hop, lastReset string) (itemID string, short bool, proven bool)
 
 // Deps is the composition of every root capability the stateful engine needs.
-// The root assistant package supplies one adapter over *Service; the engine
-// depends only on this port, never on the root package.
+// kernel/assembly supplies the adapter over platform ports and typed function
+// ports answered by the root; the engine depends only on this interface, never
+// on the root assistant package.
 type Deps interface {
 	Host
 
@@ -198,6 +199,7 @@ type Deps interface {
 	QueueFind(id string, pred func(Conv) bool) (Conv, bool)
 
 	// Effects and notifications.
+	RelayCanExpandEvent(ctx context.Context, machine, session string) bool
 	BudgetSystemEvent(ctx context.Context, machine, session string, event SystemEventView) (string, error)
 	PublishSessions(machine string)
 	PutConversationCategories(ctx context.Context, machine, sid string, params map[string]any)

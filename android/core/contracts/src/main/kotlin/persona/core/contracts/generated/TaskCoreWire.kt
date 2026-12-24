@@ -173,6 +173,138 @@ data class CoreTaskIdle(
 )
 
 /**
+ * Why a working task is working (#38669). starting: its Agent is being started; running: an Agent, or Persona itself,
+ * works on it now; background: its Agent waits on its own background work; reviewing: its Agent reported the work
+ * done and the supervisor is checking it. A value this app does not know decodes to Unknown with the raw value, and
+ * encodes back as it came.
+ */
+@Serializable(with = CoreTaskWorkingReasonSerializer::class)
+sealed interface CoreTaskWorkingReason {
+    val raw: String
+
+    data object Starting : CoreTaskWorkingReason { override val raw: String = "starting" }
+    data object Running : CoreTaskWorkingReason { override val raw: String = "running" }
+    data object Background : CoreTaskWorkingReason { override val raw: String = "background" }
+    data object Reviewing : CoreTaskWorkingReason { override val raw: String = "reviewing" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : CoreTaskWorkingReason
+
+    companion object {
+        val ALL: List<CoreTaskWorkingReason> = listOf(CoreTaskWorkingReason.Starting, CoreTaskWorkingReason.Running, CoreTaskWorkingReason.Background, CoreTaskWorkingReason.Reviewing)
+
+        fun of(raw: String): CoreTaskWorkingReason = when (raw) {
+            "starting" -> CoreTaskWorkingReason.Starting
+            "running" -> CoreTaskWorkingReason.Running
+            "background" -> CoreTaskWorkingReason.Background
+            "reviewing" -> CoreTaskWorkingReason.Reviewing
+            else -> CoreTaskWorkingReason.Unknown(raw)
+        }
+    }
+}
+
+object CoreTaskWorkingReasonSerializer : KSerializer<CoreTaskWorkingReason> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.CoreTaskWorkingReason", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): CoreTaskWorkingReason {
+        val raw = decoder.decodeString()
+        val value = CoreTaskWorkingReason.of(raw)
+        if (value is CoreTaskWorkingReason.Unknown) TaskCoreWireDefects.unknownEnum?.invoke("CoreTaskWorkingReason", raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: CoreTaskWorkingReason) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * Why a working task is working, worked out by the manager from the same view as the phase.
+ */
+@Serializable
+data class CoreTaskWorking(
+    val reason: CoreTaskWorkingReason,
+    /**
+     * Since when: when the Agent began starting or went to the background, or when its report came in for review.
+     * Absent while it runs (what it last did is its session's own activity) and when nothing says.
+     */
+    val since: String? = null,
+)
+
+/**
+ * What a needs_you task asks of the owner (#38669), the kinds of the To-dos view's asks (todo-view.schema.json
+ * OwnerAskKind). The task's own asks: decision, verify (check the result), retry (a start that failed), signin,
+ * steps_proposed, duplicate. Its Agent's asks: question, plan (approve its plan), tool (approve a tool), secret,
+ * form. A kind the manager does not know leaves needs out. A value this app does not know decodes to Unknown with the
+ * raw value, and encodes back as it came.
+ */
+@Serializable(with = CoreTaskNeedsKindSerializer::class)
+sealed interface CoreTaskNeedsKind {
+    val raw: String
+
+    data object Decision : CoreTaskNeedsKind { override val raw: String = "decision" }
+    data object Verify : CoreTaskNeedsKind { override val raw: String = "verify" }
+    data object Retry : CoreTaskNeedsKind { override val raw: String = "retry" }
+    data object Signin : CoreTaskNeedsKind { override val raw: String = "signin" }
+    data object StepsProposed : CoreTaskNeedsKind { override val raw: String = "steps_proposed" }
+    data object Duplicate : CoreTaskNeedsKind { override val raw: String = "duplicate" }
+    data object Question : CoreTaskNeedsKind { override val raw: String = "question" }
+    data object Plan : CoreTaskNeedsKind { override val raw: String = "plan" }
+    data object Tool : CoreTaskNeedsKind { override val raw: String = "tool" }
+    data object Secret : CoreTaskNeedsKind { override val raw: String = "secret" }
+    data object Form : CoreTaskNeedsKind { override val raw: String = "form" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : CoreTaskNeedsKind
+
+    companion object {
+        val ALL: List<CoreTaskNeedsKind> = listOf(CoreTaskNeedsKind.Decision, CoreTaskNeedsKind.Verify, CoreTaskNeedsKind.Retry, CoreTaskNeedsKind.Signin, CoreTaskNeedsKind.StepsProposed, CoreTaskNeedsKind.Duplicate, CoreTaskNeedsKind.Question, CoreTaskNeedsKind.Plan, CoreTaskNeedsKind.Tool, CoreTaskNeedsKind.Secret, CoreTaskNeedsKind.Form)
+
+        fun of(raw: String): CoreTaskNeedsKind = when (raw) {
+            "decision" -> CoreTaskNeedsKind.Decision
+            "verify" -> CoreTaskNeedsKind.Verify
+            "retry" -> CoreTaskNeedsKind.Retry
+            "signin" -> CoreTaskNeedsKind.Signin
+            "steps_proposed" -> CoreTaskNeedsKind.StepsProposed
+            "duplicate" -> CoreTaskNeedsKind.Duplicate
+            "question" -> CoreTaskNeedsKind.Question
+            "plan" -> CoreTaskNeedsKind.Plan
+            "tool" -> CoreTaskNeedsKind.Tool
+            "secret" -> CoreTaskNeedsKind.Secret
+            "form" -> CoreTaskNeedsKind.Form
+            else -> CoreTaskNeedsKind.Unknown(raw)
+        }
+    }
+}
+
+object CoreTaskNeedsKindSerializer : KSerializer<CoreTaskNeedsKind> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.CoreTaskNeedsKind", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): CoreTaskNeedsKind {
+        val raw = decoder.decodeString()
+        val value = CoreTaskNeedsKind.of(raw)
+        if (value is CoreTaskNeedsKind.Unknown) TaskCoreWireDefects.unknownEnum?.invoke("CoreTaskNeedsKind", raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: CoreTaskNeedsKind) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * What a needs_you task asks of the owner: its most urgent ask, the first the To-dos view lists.
+ */
+@Serializable
+data class CoreTaskNeeds(
+    val kind: CoreTaskNeedsKind,
+    /**
+     * When the ask began. Absent when nothing stored says.
+     */
+    val since: String? = null,
+)
+
+/**
  * The task's priority level. The todos.priority column stores only the empty string (the normal default), high or low
  * (constraint todos_priority_known); the write parser also accepts the explicit alias normal and folds it to the
  * empty string. The projection maps the empty stored value to the zero value so the field is omitted, and maps a
@@ -235,6 +367,16 @@ data class TaskSummary(
      */
     val idle: CoreTaskIdle? = null,
     /**
+     * Why the task is working, on a working task. Absent on other phases and from older managers: a client then shows
+     * the phase alone.
+     */
+    val working: CoreTaskWorking? = null,
+    /**
+     * What the task asks of the owner, on a needs_you task whose ask is known. Absent on other phases and from older
+     * managers: a client then shows the phase alone.
+     */
+    val needs: CoreTaskNeeds? = null,
+    /**
      * The collaboration-role pipeline projection while that Labs switch is on; absent while it is off.
      */
     @SerialName("role_pipeline") val rolePipeline: RolePipelineSummary? = null,
@@ -254,6 +396,16 @@ data class TaskSummary(
      * The task's due time; absent when no due time is set.
      */
     @SerialName("due_at") val dueAt: String? = null,
+    /**
+     * When the owner last looked, as TaskWritten.seen_at. Absent while unseen, and from older managers, which cannot
+     * say either way.
+     */
+    @SerialName("seen_at") val seenAt: String? = null,
+    /**
+     * The parent task's id, on a subtask only. Absent on other tasks, from older managers, and for an extension's
+     * token that is not shown the parent. The parent may be on another page, or deleted since.
+     */
+    @SerialName("part_of") val partOf: TaskID? = null,
     /**
      * The slug of the project the task belongs to; absent when it belongs to no project.
      */
@@ -282,6 +434,12 @@ data class TaskSummary(
      * through.
      */
     val priority: CoreTaskPriority? = null,
+    /**
+     * Authoritative superseded state for an uncancelled failed-start row, including a cold row with both done_at and
+     * start_error. Present only when start_error is present; absent from older managers, whose clients must retain
+     * the legacy detail fallback.
+     */
+    @SerialName("failed_start_superseded") val failedStartSuperseded: Boolean? = null,
 )
 
 /**
@@ -302,6 +460,43 @@ data class TaskList(
      * Omitted on the last page.
      */
     @SerialName("next_cursor") val nextCursor: TaskPageCursor? = null,
+)
+
+/**
+ * The engine an Agent runs on, by its id (claude, codex, …); an id a client does not know is shown as it came. It
+ * encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class TaskRuntimeName(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A model by its id, as the launch names it. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class TaskModelName(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * Who the plan names for a task no Agent has worked on: `planned_run` of the task on GET /api/v1/tasks/{id}. The
+ * launch the manager worked out when it made the plan; placement may still move it. Absent once an Agent works on the
+ * task, on a closed task, without a plan, for an extension's token and from older managers.
+ */
+@Serializable
+data class TaskPlannedRun(
+    /**
+     * The computer it will run on.
+     */
+    @SerialName("machine_id") val machineId: MachineID,
+    val runtime: TaskRuntimeName,
+    /**
+     * Absent when the launch names none.
+     */
+    val model: TaskModelName? = null,
 )
 
 /**
@@ -358,6 +553,12 @@ data class TaskWritten(
      */
     val quiet: Boolean,
     /**
+     * Monotonic server-owned state revision advanced on every committed edit or lifecycle transition (#39867).
+     * Omitted when zero or from older managers; pass as expected_version on PATCH or cancel for optimistic
+     * concurrency control.
+     */
+    @SerialName("state_revision") val stateRevision: Long? = null,
+    /**
      * The bound external run, when one exists.
      */
     @SerialName("external_run") val externalRun: TaskExternalRun? = null,
@@ -409,6 +610,74 @@ object RolePipelineStateSerializer : KSerializer<RolePipelineState> {
     }
 
     override fun serialize(encoder: Encoder, value: RolePipelineState) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * The server's unified pipeline projection: the stored state fused with the task's waiting/closed state and the bound
+ * stage session's live state. receipt_missing means the stage session stopped normally without delivering its
+ * structured receipt; interrupted, usage_limit and failed are abnormal stops; task_waiting means the task is waiting
+ * outside the pipeline; closed means the task or an operator settled the pipeline out of its active states; blocked
+ * means the stored pipeline needs user input or failed internally while no real user decision card is open. A value
+ * this app does not know decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = RolePipelineEffectiveStateSerializer::class)
+sealed interface RolePipelineEffectiveState {
+    val raw: String
+
+    data object Ready : RolePipelineEffectiveState { override val raw: String = "ready" }
+    data object Running : RolePipelineEffectiveState { override val raw: String = "running" }
+    data object Rework : RolePipelineEffectiveState { override val raw: String = "rework" }
+    data object PendingReview : RolePipelineEffectiveState { override val raw: String = "pending_review" }
+    data object Completed : RolePipelineEffectiveState { override val raw: String = "completed" }
+    data object NeedsUser : RolePipelineEffectiveState { override val raw: String = "needs_user" }
+    data object Cancelled : RolePipelineEffectiveState { override val raw: String = "cancelled" }
+    data object ReceiptMissing : RolePipelineEffectiveState { override val raw: String = "receipt_missing" }
+    data object Interrupted : RolePipelineEffectiveState { override val raw: String = "interrupted" }
+    data object UsageLimit : RolePipelineEffectiveState { override val raw: String = "usage_limit" }
+    data object Failed : RolePipelineEffectiveState { override val raw: String = "failed" }
+    data object TaskWaiting : RolePipelineEffectiveState { override val raw: String = "task_waiting" }
+    data object Closed : RolePipelineEffectiveState { override val raw: String = "closed" }
+    data object Blocked : RolePipelineEffectiveState { override val raw: String = "blocked" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : RolePipelineEffectiveState
+
+    companion object {
+        val ALL: List<RolePipelineEffectiveState> = listOf(RolePipelineEffectiveState.Ready, RolePipelineEffectiveState.Running, RolePipelineEffectiveState.Rework, RolePipelineEffectiveState.PendingReview, RolePipelineEffectiveState.Completed, RolePipelineEffectiveState.NeedsUser, RolePipelineEffectiveState.Cancelled, RolePipelineEffectiveState.ReceiptMissing, RolePipelineEffectiveState.Interrupted, RolePipelineEffectiveState.UsageLimit, RolePipelineEffectiveState.Failed, RolePipelineEffectiveState.TaskWaiting, RolePipelineEffectiveState.Closed, RolePipelineEffectiveState.Blocked)
+
+        fun of(raw: String): RolePipelineEffectiveState = when (raw) {
+            "ready" -> RolePipelineEffectiveState.Ready
+            "running" -> RolePipelineEffectiveState.Running
+            "rework" -> RolePipelineEffectiveState.Rework
+            "pending_review" -> RolePipelineEffectiveState.PendingReview
+            "completed" -> RolePipelineEffectiveState.Completed
+            "needs_user" -> RolePipelineEffectiveState.NeedsUser
+            "cancelled" -> RolePipelineEffectiveState.Cancelled
+            "receipt_missing" -> RolePipelineEffectiveState.ReceiptMissing
+            "interrupted" -> RolePipelineEffectiveState.Interrupted
+            "usage_limit" -> RolePipelineEffectiveState.UsageLimit
+            "failed" -> RolePipelineEffectiveState.Failed
+            "task_waiting" -> RolePipelineEffectiveState.TaskWaiting
+            "closed" -> RolePipelineEffectiveState.Closed
+            "blocked" -> RolePipelineEffectiveState.Blocked
+            else -> RolePipelineEffectiveState.Unknown(raw)
+        }
+    }
+}
+
+object RolePipelineEffectiveStateSerializer : KSerializer<RolePipelineEffectiveState> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.RolePipelineEffectiveState", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): RolePipelineEffectiveState {
+        val raw = decoder.decodeString()
+        val value = RolePipelineEffectiveState.of(raw)
+        if (value is RolePipelineEffectiveState.Unknown) TaskCoreWireDefects.unknownEnum?.invoke("RolePipelineEffectiveState", raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: RolePipelineEffectiveState) {
         encoder.encodeString(value.raw)
     }
 }
@@ -560,6 +829,15 @@ data class RolePipelineSummaryStage(
 @Serializable
 data class RolePipelineSummary(
     val state: RolePipelineState,
+    /**
+     * The authoritative server-side effective pipeline state. Older managers omit it; clients fall back to state.
+     */
+    @SerialName("effective_state") val effectiveState: RolePipelineEffectiveState? = null,
+    /**
+     * The stored pipeline document revision this summary projects. Older managers omit it; clients fall back to
+     * matching the bounded fields.
+     */
+    val revision: Int? = null,
     val current: Int,
     val total: Int,
     @SerialName("rework_rounds") val reworkRounds: Int,

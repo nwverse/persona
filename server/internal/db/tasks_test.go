@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -586,6 +587,37 @@ func TestTaskPlansMadeSince(t *testing.T) {
 			t.Fatalf("row = %+v", r)
 		}
 	}
+	windowed, err := d.TaskPlansMadeSinceWindow(ctx, base, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = nil
+	for _, r := range windowed {
+		if r.Conversation == prefix {
+			got = append(got, strings.TrimPrefix(r.ID, prefix+"_")+":"+r.State)
+		}
+	}
+	if strings.Join(got, ",") != "3:dismissed,4:started" {
+		t.Fatalf("bounded since = %v", got)
+	}
+	recent := TaskPlanRow{ID: prefix + "_old_recent", Conversation: prefix, State: "started", CreatedAt: base.Add(-31 * 24 * time.Hour),
+		UpdatedAt: base.Add(2 * time.Hour), Tasks: json.RawMessage(`[{"title":"Recently started old plan"}]`)}
+	if err := d.CreateTaskPlan(ctx, recent); err != nil {
+		t.Fatal(err)
+	}
+	windowed, err = d.TaskPlansMadeSinceWindow(ctx, base, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = nil
+	for _, r := range windowed {
+		if r.Conversation == prefix {
+			got = append(got, strings.TrimPrefix(r.ID, prefix+"_")+":"+r.State)
+		}
+	}
+	if strings.Join(got, ",") != "old_recent:started" {
+		t.Fatalf("activity window = %v; want the recently started old plan", got)
+	}
 
 	// The queue uses the update window plus durable queue records: the first plan was created before base but updated
 	// inside it. A stale serialized queue survives a long outage; a stale plan without one stays excluded. The open plan
@@ -611,7 +643,7 @@ func TestTaskPlansMadeSince(t *testing.T) {
 			got = append(got, strings.TrimPrefix(r.ID, prefix+"_")+":"+r.State)
 		}
 	}
-	if strings.Join(got, ",") != "stale_queued:started,0:started,1:started,3:dismissed,4:started" {
+	if strings.Join(got, ",") != "stale_queued:started,0:started,1:started,3:dismissed,4:started,old_recent:started" {
 		t.Fatalf("queue candidates = %v", got)
 	}
 }
@@ -879,4 +911,39 @@ func TestPendingTaskPlansDeferredPermissions(t *testing.T) {
 		t.Fatalf("resume: %v, %v", ok, err)
 	}
 	check(false)
+}
+
+func TestStartedTaskPlansForTodosBatch(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	prefix := fmt.Sprintf("started_batch_%d", at.UnixNano())
+	todoA, todoB, todoAmb, todoMiss := prefix+"_a", prefix+"_b", prefix+"_amb", prefix+"_miss"
+
+	if rows, err := d.StartedTaskPlansForTodos(ctx, nil); err != nil || len(rows) != 0 {
+		t.Fatalf("empty ids = %v, %v; want nil, nil", rows, err)
+	}
+	for _, p := range []TaskPlanRow{
+		{ID: prefix + "_p1", Conversation: "c1", State: "started", Tasks: json.RawMessage(`[{"todo_id":"` + todoA + `"},{"todo_id":"` + todoB + `"},{"todo_id":"` + todoAmb + `"}]`), CreatedAt: at, UpdatedAt: at},
+		{ID: prefix + "_p2", Conversation: "c2", State: "started", Tasks: json.RawMessage(`[{"todo_id":"` + todoAmb + `"}]`), CreatedAt: at, UpdatedAt: at},
+		{ID: prefix + "_open", Conversation: "c3", State: "open", Tasks: json.RawMessage(`[{"todo_id":"` + todoA + `"},{"todo_id":"` + todoMiss + `"}]`), CreatedAt: at, UpdatedAt: at},
+		{ID: prefix + "_dismissed", Conversation: "c4", State: "dismissed", Tasks: json.RawMessage(`[{"todo_id":"` + todoMiss + `"}]`), CreatedAt: at, UpdatedAt: at},
+	} {
+		if err := d.CreateTaskPlan(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rows, err := d.StartedTaskPlansForTodos(ctx, []string{todoA, todoB, todoAmb, todoMiss})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]string, 0, len(rows))
+	for _, r := range rows {
+		ids = append(ids, r.ID)
+	}
+	slices.Sort(ids)
+	want := []string{prefix + "_p1", prefix + "_p2"}
+	if !reflect.DeepEqual(ids, want) {
+		t.Fatalf("StartedTaskPlansForTodos = %v, want %v", ids, want)
+	}
 }

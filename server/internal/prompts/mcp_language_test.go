@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 // Recorded from the unlocalized upstream tool inventory, including task_plan
@@ -26,19 +27,22 @@ func TestMCPLegacyBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	// These tools were introduced after the legacy inventory was frozen.
-	newTools := []string{"bgjob_register", "bgjob_update", "bgjob_status", "bgjob_ack", "decision_record", "decisions_query", "space_state_update", "lark_image", "ask_user_withdraw", "conversations_switch", "health_strength", "file_transfer", "a2a_read", "page", "model_profile_capture", "model_profile_deactivate", "model_profile_clear", "model_probe", "launcher_import", "external_sources_read", "external_sources_write", "watch_source", "bot_group_reply", "todo_split", "todo_merge", "todo_external_run", "todo_evidence_add", "browser_fetch_download", "mail_move", "orca_bot_list", "orca_bot_read", "orca_bot_send", "agent_modes", "kb_agent_search", "kb_agent_read", "cloud_hosts", "cloud_host_action", "rulebook_read", "schedule_run_quiet", "owner_messages", "todo_visual", "home_terminal_read", "kb_graph", "kb_relations"}
+	newTools := []string{"direction_get", "bgjob_register", "bgjob_update", "bgjob_status", "bgjob_ack", "decision_record", "decisions_query", "space_state_update", "lark_image", "ask_user_withdraw", "conversations_switch", "health_strength", "file_transfer", "a2a_read", "page", "model_profile_capture", "model_profile_deactivate", "model_profile_clear", "model_probe", "launcher_import", "external_sources_read", "external_sources_write", "watch_source", "bot_group_reply", "todo_split", "todo_merge", "todo_external_run", "todo_evidence_add", "browser_fetch_download", "mail_move", "orca_bot_list", "orca_bot_read", "orca_bot_send", "agent_modes", "kb_agent_search", "kb_agent_read", "cloud_hosts", "cloud_host_action", "rulebook_read", "schedule_run_quiet", "owner_messages", "todo_visual", "home_terminal_read", "kb_graph", "kb_relations"}
 	newTools = append(newTools, personalTodoTools...)
 	newTools = append(newTools, taskKernelTools...)
 	newTools = append(newTools, workspaceConfigTools...)
 	newTools = append(newTools, workspaceOrchestrationTools...)
 	newTools = append(newTools, workspaceGovernanceTools...)
 	newTools = append(newTools, workspaceProgressTools...)
+	newTools = append(newTools, workspaceOKRTools...)
 	newTools = append(newTools, "resource_lane", "resource_lane_control")
 	newTools = append(newTools, "expand_event", "agent_communication", "inbox_reconcile", "inbox_list", "inbox_get", "wait_until")
 	newTools = append(newTools, "extension_discover", "propose_external_actions")
 	// MCP protocol folding meta-tools (#23568): synthesized by personad mcp, their definitions live under
 	// mcp/fold/ and are loaded like every other MCP prompt.
 	newTools = append(newTools, "persona_tools_search", "persona_tool_call")
+	// Local Code Mode orchestrator: synthesized by personad mcp, definition under mcp/code/.
+	newTools = append(newTools, "code_exec")
 	// The voice model's quick read-only tools and the bound conversation's controls (#33179).
 	newTools = append(newTools, "voice_kb_get", "voice_todo_list", "voice_schedule_list", "voice_get_status", "voice_stop_target", "voice_answer_card")
 	// The listen-only session's one tool (hybrid listening, #33626).
@@ -168,6 +172,32 @@ func TestMCPMeetingBookingGoldens(t *testing.T) {
 
 func TestMCPWorkspaceProgressGoldens(t *testing.T) {
 	checkMCPLanguageGolden(t, "testdata/mcp_workspace_progress.json", workspaceProgressTools...)
+}
+
+var workspaceOKRTools = []string{
+	"workspace_okr_get", "workspace_okr_cycle_save", "workspace_okr_observation_record", "workspace_okr_artifact_ingest", "workspace_okr_controls_set",
+	"workspace_okr_guidance_propose", "workspace_okr_proposal_decide", "workspace_okr_cycle_rollover",
+}
+
+func TestMCPWorkspaceOKRGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_workspace_okr.json", workspaceOKRTools...)
+}
+
+func TestWorkspaceOKRArtifactIngestPromptIsEnglishOnly(t *testing.T) {
+	raw, err := os.ReadFile("mcp/task-workspace/workspace_okr_artifact_ingest.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := string(raw)
+	if strings.Contains(template, "if eq .Lang") || strings.Contains(template, "if .Language") {
+		t.Fatal("new MCP prompt must not carry language-specific instruction branches")
+	}
+	for _, r := range template {
+		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) ||
+			unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
+			t.Fatal("new MCP prompt must contain English instructions only")
+		}
+	}
 }
 
 func checkMCPLanguageGolden(t *testing.T, path string, names ...string) {
@@ -489,7 +519,7 @@ func TestListScopeSchemaAndBudget(t *testing.T) {
 
 // Pin the contract including both watch bounds, independent of localized guidance.
 func TestTaskReviewSchemaContract(t *testing.T) {
-	const want = "ea92a6b036ff0998b20eb462a5e9c45cd6a4a2f04da2b2fb7edd0b5d6f7c383a"
+	const want = "7ab126236fa6a6eb51c658aca0c4dfe8d0c42c5fda639f466922d3d20cceb86f"
 	var strip func(any)
 	strip = func(v any) {
 		switch x := v.(type) {

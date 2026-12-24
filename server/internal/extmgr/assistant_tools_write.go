@@ -23,14 +23,17 @@ import (
 	"github.com/nwverse/persona/server/internal/visiblewrite"
 )
 
-// Extension write tools (contributes.mcp_tools items with access: write) are never run directly. Every call first
-// asks the program to describe the action (mcp_tools.describe), puts one owner approval card
-// (proto.IxPermission, DecisionOutward, 15 minutes) through the same prepared-approval path as subscription and
-// connector writes, and only after the owner approves runs mcp_tools.do once with a fresh hub request_id. There are
-// no connector_gate rules, no auto-confirm and no "always" for these tools; a denial, an expired card or a failed
-// do is reported and the call is never retried (docs/extensions/extensions.md "Assistant tools (`mcp_tools`,
-// #13401)", "Serving the write tools"). Write tools never reach coding Agents: offeredTools forces their effective
-// Agents flag off, so this path is reached from assistant main-space callers only.
+// Extension write tools (contributes.mcp_tools items with access: write) are never run directly by default. Every call
+// first asks the program to describe the action (mcp_tools.describe), puts one owner approval card (proto.IxPermission,
+// DecisionOutward, 15 minutes) through the same prepared-approval path as subscription and connector writes, and only
+// after the owner approves runs mcp_tools.do once with a fresh hub request_id. When the owner opts in per extension
+// (PUT /api/v1/extensions/{id}/-/write-approval, extension_write_approval.go), non-outward write tools run the same
+// describe → recheckMCPWriteOffer → payload-hash → one-shot mcp_tools.do path without an approval card; outward writes
+// (audience: human_external, mcpOutward) always remain owner-gated. Extensions cannot declare themselves auto-approved
+// in their manifest; a denial, an expired card or a failed do is reported and the call is never retried
+// (docs/extensions/extensions.md "Assistant tools (`mcp_tools`, #13401)", "Serving the write tools"). Write tools never
+// reach coding Agents: offeredTools forces their effective Agents flag off, so this path is reached from assistant
+// main-space callers only.
 
 // mcpWriteDescribeTimeout bounds one mcp_tools.describe call. The describe has no side effect and only returns the
 // card text; the approved mcp_tools.do keeps the full two-minute mcpToolCallTimeout. It is a variable like the host's
@@ -155,6 +158,7 @@ func (h *Manager) callMCPWrite(ctx context.Context, by asker, t offeredTool, arg
 	// params from the Apply ctx would drop categories, conversation_id and origin_device_id. The single do must carry
 	// the same original context the describe/call did.
 	callCC, callCCOK := connector.CallContextOf(ctx)
+	callScope := mcpCallScopeOf(ctx)
 
 	op := approval.Operation{
 		Replacement: repScope,
@@ -168,7 +172,7 @@ func (h *Manager) callMCPWrite(ctx context.Context, by asker, t offeredTool, arg
 			// off, replaced by an upgrade/manifest/config/reinstall change or shadowed by another offer. Re-resolve
 			// the live offer and verify the exact extension revision and live runtime, then use the live process, so a
 			// stale proposal never invokes the captured write.
-			proc, err := h.recheckMCPWriteOffer(actx, t)
+			proc, err := h.recheckMCPWriteOffer(actx, t, callScope)
 			if err != nil {
 				recordApply(func() { applyErr = err })
 				return "", err
@@ -223,7 +227,7 @@ func (h *Manager) callMCPWrite(ctx context.Context, by asker, t offeredTool, arg
 		op.InitialWait = mcpOutwardInitialWait
 	}
 	var outcome approval.Outcome
-	if mixedRead(ctx, t, approvedArgs, describeRaw, describe) {
+	if mixedRead(ctx, t, approvedArgs, describeRaw, describe) || (!outward && ps.skipWriteApproval(ctx, t.ext)) {
 		outcome.Text, err = op.Apply(ctx, proto.Resolution{})
 	} else {
 		outcome, err = h.waitPrepared(ctx, ix, op)
@@ -312,11 +316,14 @@ func attachMCPWriteDoContext(cc connector.CallContext, ok bool, params *wire.MCP
 // returns approval.ErrNotApplied (the offer is still current but its program is unavailable); the prepared-approval
 // coordinator and callMCPWrite map both to a "nothing was applied; ask for a fresh approval" result. On success it
 // returns the live process so Apply never calls the handle captured at call time.
-func (h *Manager) recheckMCPWriteOffer(ctx context.Context, captured offeredTool) (*host.Proc, error) {
+func (h *Manager) recheckMCPWriteOffer(ctx context.Context, captured offeredTool, callScope mcpCallScope) (*host.Proc, error) {
 	name := string(captured.item.ID)
 	fresh, ok := h.offered(ctx, name, true)
 	if !ok {
 		return nil, fmt.Errorf("%w: tool %s is no longer offered to the assistant", approval.ErrStale, name)
+	}
+	if !callScope.allows(fresh, true) {
+		return nil, fmt.Errorf("%w: %s's space binding is no longer authorized", approval.ErrStale, name)
 	}
 	curRec, oldRec := fresh.ext.Record, captured.ext.Record
 	// Compare the whole extension revision, not just id+version: a same-version uninstall/reinstall gets a new

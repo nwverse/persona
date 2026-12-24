@@ -13,10 +13,10 @@ import type { AssistantInfo, Item, Session } from "./types";
 export const AUTO_ORIGINS = ["inbox", "task", "lark_agent", "spawned", "extension", "other"] as const;
 export type AutoOrigin = (typeof AUTO_ORIGINS)[number];
 
-/** What "All chats" can be filtered to: everything, the user's own, one group of automatic ones, or every chat an
- *  external source opened (`external`: Lark /agent's and other extensions', EXTERNAL_ORIGINS; the phone tab bar's
- *  Channel chats, lib/phone-nav.ts). */
-export type OriginFilter = "all" | "mine" | "external" | AutoOrigin;
+/** What "All chats" can be filtered to: everything, the user's own, active directions, one group of automatic ones,
+ *  or every chat an external source opened (`external`: Lark /agent's and other extensions', EXTERNAL_ORIGINS; the
+ *  phone tab bar's Channel chats, lib/phone-nav.ts). */
+export type OriginFilter = "all" | "mine" | "directions" | "external" | AutoOrigin;
 
 const USER_ORIGINS = new Set(["", "user", "channel"]);
 
@@ -226,7 +226,7 @@ export function rowBelongsToAssistant(
 export function heldChatCount(assistant: Pick<AssistantInfo, "conversations"> & Partial<Pick<AssistantInfo, "manager">>): number {
   const ids = new Set<string>();
   for (const c of assistant.conversations) {
-    if (c.assistant === false || c.archived || c.deleted || c.agent_introduced || c.space || isAside(c)) continue;
+    if (c.assistant === false || c.archived || c.deleted || c.agent_introduced || c.listed_in_agents || c.space || isAside(c)) continue;
     if (c.manager && assistant.manager && c.manager !== assistant.manager) continue;
     ids.add(c.session_id);
   }
@@ -243,7 +243,7 @@ export function unlistedConversations(
   assistant: Pick<AssistantInfo, "main" | "background_supervisor" | "conversations"> & Partial<Pick<AssistantInfo, "machine_id" | "manager">>,
   rows: readonly Session[],
 ): string[] {
-  const candidates = rows.filter((s) => s.assistant && !s.archived && !s.deleted && !s.space && !s.agent_introduced && !s.is_subagent && !isAside(s));
+  const candidates = rows.filter((s) => s.assistant && !s.archived && !s.deleted && !s.space && !s.agent_introduced && !s.listed_in_agents && !s.is_subagent && !isAside(s));
   if (!candidates.length) return [];
   const host = assistant.machine_id?.trim() ?? "";
   const machineOf = (row: Session) => row.machine_id?.trim() || host;
@@ -254,4 +254,9 @@ export function unlistedConversations(
     return rowBelongsToAssistant(assistant, s) && s.session_id !== assistant.main && s.session_id !== assistant.background_supervisor &&
       !listed.has(key(machine, s.session_id));
   }).map((s) => s.session_id);
+}
+
+export function isContinuation(s: Pick<Session, "continued_from" | "title">): boolean {
+  // Older hubs only identify these chats by their generated titles.
+  return Boolean(s.continued_from) || /^(接上旧主对话|旧主对话(?:\s*·|$))/.test(s.title?.trim() ?? ""); // i18n-ignore
 }

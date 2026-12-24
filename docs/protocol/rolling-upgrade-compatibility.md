@@ -495,6 +495,59 @@ when the manager first saw the orphan, reset by a restart.
 | Older manager, new client | No `idle` arrives: the phase alone, as before. |
 | Manager restart | `idle.since` and `orphaned.since` are read from stored facts, so a restart does not move them; what nothing stored says stays absent. |
 
+### Waiting tasks' cards beside the task list (#39368)
+
+`GET /api/v1/tasks?cards=waiting` adds `cards` to the answer ([todos.md](../assistant/todos.md), "Core Task read API").
+No capability names it: a reader looks at what came.
+
+| Pair | Behavior |
+| --- | --- |
+| New hub and manager, new web | The waiting rows are drawn from the cards; no detail is read to fill in the list. |
+| Older hub or manager, new web | The unknown parameter is ignored and no card comes: the web reads the details of up to 30 waiting tasks, as before. In a merged list only the older manager's tasks are read so. |
+| New hub and manager, older web, iPhone or Android | They do not ask, and the answer is the one they had. |
+
+### Why a working task works and what a needs-you task asks (#38669)
+
+Core Task summaries add two optional objects beside `idle`: `working: {reason, since?}` on a working task (`starting`,
+`running`, `background`, `reviewing`) and `needs: {kind, since?}` on a needs_you task (the kind of its most urgent ask)
+(`schema/wire/task-core.schema.json`, `CoreTaskWorking`, `CoreTaskNeeds`). No phase value is added: a task whose
+Agent is starting is still `working`.
+
+| Pair | Behavior |
+| --- | --- |
+| New manager, new client | The Tasks page can say "Starting the Agent", "Checking the result" or "Approve its plan" instead of the phase alone. |
+| New manager, older client | `working` and `needs` are unknown optional keys and are ignored: the phase alone, as before. A reason or kind this build does not know decodes to its unknown and shows the phase alone. |
+| Older manager, new client | Neither arrives: the phase alone, as before. |
+| Older hub, new manager | The hub's merged list (`internal/hub/federation`) decodes each manager's rows into its own type, so it drops `working` and `needs` until it is updated: the phase alone, as before. |
+| A new ask kind in the To-dos view | The manager leaves `needs` out until `CoreTaskNeedsKind` lists the kind; a test holds the two lists equal. |
+
+### Who a task's plan names before an Agent works on it (#38647)
+
+`GET /api/v1/tasks/{id}` adds an optional `planned_run: {machine_id, runtime, model?}` to the task
+(`schema/wire/task-core.schema.json`, `TaskPlannedRun`): the launch the manager resolved when it made the plan. Only the
+detail has it. The list would need one more read of the plans, and neither page that says it draws it from a list.
+
+| Pair | Behavior |
+| --- | --- |
+| New manager, new client | A task nobody has started says who will do it: the Agent, its model when the plan names one, and the computer. |
+| New manager, older client | `planned_run` is an unknown optional key and is ignored. |
+| Older manager, new client | It does not arrive: the page says only why the task has not started. The web side panel still reads a plan it has loaded. |
+| An extension's token | It is not sent. |
+
+### When the owner last looked and whose subtask a task is (#39005)
+
+Core Task summaries add two optional scalars (`schema/wire/task-core.schema.json`, `TaskSummary`): `seen_at`, with the
+meaning and format it already has on `TaskWritten` and on the task detail, and `part_of`, the parent task's id on a
+subtask. The task detail embeds the summary, so it gains `part_of` too. No capability is named for them.
+
+| Pair | Behavior |
+| --- | --- |
+| New manager, new client | The client can tell a finished task nobody opened from one already looked at, and can place a subtask under its parent. |
+| New manager, older client | A client that does not know the keys ignores them, as before. A web build from before #38519 reads its rows from the to-do list and does not change. One with #38519 copies the whole summary onto the row, where its existing code reads both keys: once the manager sends them, subtasks gather under their parent and a task already looked at is no longer marked new. |
+| Older manager, new client | Neither arrives. The client keeps the fallback it had: a missing `seen_at` does not prove that nobody looked, and a missing `part_of` does not prove that the task has no parent. |
+| Older hub, new manager | The hub's merged list decodes each manager's rows into its own type, so it drops both until it is updated: the fallback, as before. A read of one manager's list passes them through. |
+| An extension's token | `part_of` is left out when the parent is not among the tasks that token is shown, so the row reads like one with no parent. |
+
 ### Searching the Tasks list (#24893)
 
 `GET /api/v1/tasks` takes `q`: each manager keeps the tasks whose title or notes contain the words before it pages,
@@ -1052,7 +1105,7 @@ Keep the fixtures while any supported upgrade, rollback or restore still has the
 | [Built-in RPC names](../../server/internal/node/builtin_compat.go) | Hubs predating `builtin_programs` use `computer.*`, `browser.*` and five `connector.*` calls. The last group keeps its method name and the installed package's live lease takes priority. | Retire direct names when all supported hub versions use `plugin.node.call`, including after rollback. Keep connector names inside its payload. |
 | [MCP registration](../../server/internal/node/hub_capability_snapshot.go) | Older hubs and resumed launchers need the historical server identifier. The last confirmed snapshot seeds restart. A full handshake without `persona_contracts_v1` restores both names. Partial updates preserve the policy. | Drop the alias only after all supported hubs advertise the capability and resumable tool permissions use the canonical namespace. |
 | [Route translation](../../server/internal/node/route_compat.go) | Older managers and single-route writers omit `route_epoch`. Supplied epochs are fenced against the canonical session. External runtimes receive their own session ID without manager lease fields. | Require the epoch only when every supported writer, including single-route calls, supplies it. Keep runtime translation until the runtime contract itself changes. |
-| [Closed task cleanup](../../server/internal/taskworkspace/local/worktree_reclaim.go) | Older managers send `worktree.reclaim` for a registered checkout on its exact task branch. The managed workspace deletion guard still applies. | Remove when all supported managers and outstanding cleanup requests use workspace receipts. |
+| [Closed task cleanup](../../server/internal/node/taskworkspace/local/worktree_reclaim.go) | Older managers send `worktree.reclaim` for a registered checkout on its exact task branch. The managed workspace deletion guard still applies. | Remove when all supported managers and outstanding cleanup requests use workspace receipts. |
 
 Regression coverage includes `TestLegacyStateRetryAndWireRoundTrip`, `TestBuiltinProgramsAnswerLikeTheirOldNames`,
 `TestConfigureHubFeaturesNarrowsSharedMCPConfig`, `TestRouteEpochCompatibilityAcrossVersions` and
@@ -1161,6 +1214,50 @@ going offline and a hub restart (D10 and D13 of `docs/plans/plan-derived-counts.
 | New node with older backup watchdog (disk drift) | Because the watchdog process is launched from the backup binary on disk, `BeginDrain` both marks `draining: true` in the marker and slides `deadline` forward while the draining resident is alive, so even an older backup binary that ignores `draining` never rolls back a live draining resident. Adopted external binaries (#15708) refresh only their adoption deadline and never create a backup or watchdog. |
 | Older client and new hub | `deploy_phase: "draining"` is an optional string alongside `deploying: true`; clients that do not know `"draining"` keep treating the machine as actively deploying until completion. |
 
+## Which turn runs a third-party message (`session.turn`, `duplicate`, #34444)
+
+Two additive node fields feed the manager's external-data taint (`server/internal/assistant/autonomy/taint`), with no
+capability, protocol version, table or migration. A node event `session.turn` (`nodeproto.EventSessionTurn`) says which
+message a conversation's turn runs, from a runtime that says so (headless Claude Code's `command_lifecycle`):
+`{session_id, client_msg_id?, once_id?, process, turn, joined?}` when turn `turn` of the process `process` opens with an
+input, or takes one in (`joined`), and `{session_id, process, turn, ended: true}` when it ends. The node numbers each
+process's turns in the order the process prints its lines, so an end that arrives late, or comes from another process
+of the same conversation, ends no newer turn's mark; an end that numbers no turn ends none. `{session_id,
+client_msg_id?, once_id?, held: true}` says a message the node held behind a turn for a compaction, or sent after a
+compaction ran, goes in now. `{session_id, client_msg_id?, once_id?, queued: true}` says a runtime took a message sent
+to it (`session.send`, from any runtime and any sender: an app's message too) as queued behind its running turn. For
+an app's message the node answered `queued`, as a node too old to report it would not, the hub tells the machine's
+manager (the one `session.user_spoke` goes to) in a hub → assistant event of its own, `session.input_queued
+{machine_id, session_id, client_msg_id?, once_id?, text?}` (`text` only for a message with neither id), never through
+`devices.notify`, which goes on to the node; the manager takes it as that node's `session.turn`. The
+`assistant.send` answer to a repeat under a `once_id` (made per conversation: the same id sent to another conversation
+is a new message), which replays its first send's receipt, carries `duplicate: true`. Where the node does not report
+which message each turn runs, the manager keeps a place in the line for each input with no third-party content: sent
+while a turn is seen running, when it is sent; sent while none is, when the node answers it `queued: true`
+(`assistant.send`, `session.send_once`, whose answer the hub passes on as the node gave it) or reports it queued,
+where its send stood (an input it knows no send of ahead of the line's first mark). That answer or report comes over
+another connection than the session list, so it may come after turn starts took the marks of messages sent after the
+input: the last mark they took comes back to the head of the line, from the turn that runs still or from one that
+ended. Until it comes, and for good where it never does, a third-party message's own turn can run without its mark.
+Only an answer saying the input was not queued takes a place out before a turn start takes it. A repeat's answer
+(`duplicate`, or the hub's `sent_before` for an id it sent already) is about its first send, which may still wait: the
+place stays unless it says that one was not queued. A held input's place goes to the head of the line when the node
+says it goes in. The same text sent again with no id is another input, and the answers to its sends come in the order
+they went. A place marks
+nothing: it carries no content taint. The queue a session row shows
+(`Session.Queued`) only keeps a mark: a turn end while it shows an input queued (within two hours) gives the mark back,
+and a shorter queue ends only the places behind the line's last mark, never one ahead of a mark.
+
+| Pair | Behavior |
+| --- | --- |
+| New node, new manager | A third-party message's mark goes to the turn the node says runs it, not to the turn at the head of the line, and ends with that turn's reported end; a held message's mark goes to the turn after the node writes it; an input the node reports queued keeps a place ahead of a third-party message sent after it; a repeat answered as a duplicate taints one turn at most. |
+| New node, older manager | The older manager ignores `session.turn` (its node-event switch has no case for it) and `duplicate` (an unknown answer field), and moves marks by the session list as before. |
+| Older node, new manager | No `session.turn` comes from the node and no answer says `duplicate`; the places of inputs sent while a turn is seen running, the `queued` answers the manager's own sends get, the hub's reports of the app's messages answered `queued` and the shown queue still keep a third-party message's mark for its own turn. An input no answer says is queued, sent while no turn is seen running, gets no place. |
+| New node, older hub | The node's own `queued` reports place the app's messages it names by id; one with no id gets no place (an older hub sends no `session.input_queued`). |
+| Older node, older hub, new manager | No word of an app's message or a once-only send answered `queued` reaches the manager (an older hub sends no `session.input_queued` and answers `session.send_once` with `{}`): such an input, sent while no turn is seen running, gets no place, as before. |
+| New hub, older manager | The older manager ignores `session.input_queued` (its hub-event switch has no case for it) and reads no `queued` from a `session.send_once` answer, as before. |
+| Node runtime that does not report its turns (Codex, interactive Claude Code, runtimes on the runtime socket, terminal panes) | Sends only `queued` and `held` reports (a Claude Code pane's send its transcript shows queued, an Antigravity CLI pane's its screen shows queued); its conversations' marks move by the session list, the places and the shown queue. A runtime that queues input without saying so (a Codex in a terminal pane with no app-server route) leaves an input sent while no turn is seen running without a place. |
+
 ## Withdrawn messages (`withdrawn`, #24231)
 
 A message Claude Code took back before answering it (`docs/protocol/protocol.md` "Withdrawn messages") changes three
@@ -1214,7 +1311,7 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 | New manager and older node | The node does not read `manager_features` for patches and writes whole lists as before; the manager takes them as before and keeps their rows unused. |
 | Older manager and new node | The manager does not announce `session_list_patch_v1`, so the node writes whole `sessions.changed` lists, byte for byte as before, and never `sessions.patch`. |
 
-On the independent manager-to-hub hop (#24003), the hub's `manager.hello` answer advertises `sessions_patch: true`. A capable manager sends a whole `fleet.sessions` for each machine after the handshake, then uses `fleet.sessions_patch` for changes against that list. `fleet.sessions_resync` restarts that machine's stream with a whole list. An older hub omits the flag, and an older manager ignores it. Either pair uses whole `fleet.sessions`. The hub takes the rebuilt list through its whole-list path for every client and keeps `fleet.archived` separate.
+On the independent manager-to-hub hop (#24003), the hub's `manager.hello` answer advertises `sessions_patch: true`. A capable manager sends a whole `fleet.sessions` for each machine after the handshake, then uses `fleet.sessions_patch` for changes against that list. `fleet.sessions_resync` restarts that machine's stream with a whole list. An older hub omits the flag, and an older manager ignores it. Either pair uses whole `fleet.sessions`. `todos_told: true` in the same answer says that the hub reads which to-dos extensions may be told of: to a hub without it the manager sends the lists and patches it sent before, and with an older manager no to-do is named to an extension. The hub takes the rebuilt list through its whole-list path for every client and keeps `fleet.archived` separate.
 
 ### The owner's close while an Agent still runs (#25811)
 

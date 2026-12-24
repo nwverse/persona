@@ -376,7 +376,7 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 	}
 	if r.Fit == MainChatFits {
 		model, _ := params["model"].(string)
-		if _, blocked := c.ModelQuotaUnavailable(ctx, machine, name, model); blocked {
+		if _, blocked := c.ModelQuotaUnavailableNow(ctx, machine, name, model); blocked {
 			return "", i18n.Err("assistant-start.model_quota_unavailable", i18n.Args{"model": model})
 		}
 		return "", nil
@@ -602,6 +602,7 @@ type UnavailableLauncher struct {
 	Agent       string     `json:"agent,omitempty"`
 	API         string     `json:"api,omitempty"` // a direct API provider's protocol: messages | responses | chat
 	Code        string     `json:"code"`
+	AuthStatus  string     `json:"auth_status,omitempty"` // "not_logged_in" when a native sign-in channel has no local login
 	Reason      string     `json:"reason"`
 	ResetsAt    *time.Time `json:"resets_at,omitempty"` // known subscription reset; unavailable entries remain unselectable
 	Instead     string     `json:"instead,omitempty"`   // the launcher set up to run the assistant for this one here (assistantFor), by name

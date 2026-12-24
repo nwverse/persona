@@ -241,9 +241,9 @@ type Session struct {
 	// AgentLabel is what the apps call the agent when they do not know it themselves: a runtime's own name ("DSH").
 	// Empty for the agents the apps know (Claude Code, Codex, a compatible CLI).
 	AgentLabel string `json:"agent_label,omitempty"`
-	// AgentSurface is the client the agent runs in: "desktop" (Claude's or Codex's desktop app) or "cli" (its command
-	// line); empty when its record does not say (an SDK, an older version, a runtime). The apps badge the agent's mark
-	// with </> for "cli" (#6390).
+	// AgentSurface is the client the agent runs in: "desktop" (Claude's or Codex's desktop app), "cli" (its command
+	// line), or "t3code" (T3 Code's Codex/Claude runner); empty when its record does not say (an SDK, an older version,
+	// a runtime). The apps badge the agent's mark with </> for "cli" (#6390); unknown values fall back safely to Other.
 	AgentSurface string `json:"agent_surface,omitempty"`
 	Launcher     string `json:"launcher,omitempty"`
 	Model        string `json:"model,omitempty"`
@@ -251,9 +251,8 @@ type Session struct {
 	// Nil means an older node or an observed session; an empty value means launcher default.
 	// Model remains the transcript-reported name, which a gateway may rewrite.
 	RequestedModel *string `json:"requested_model,omitempty"`
-	// PermissionMode and Effort are what Claude Code runs with now: default / acceptEdits / plan / auto /
-	// bypassPermissions, and low … max. Empty while unknown (before the first turn, Codex). A Codex thread the phone
-	// drives through its app-server has an Effort too (Codex's levels, see Efforts) but never a PermissionMode.
+	// PermissionMode and Effort are the confirmed session settings. Empty means unknown, not a grant.
+	// A connected thread can also report its own permission modes and model-specific Efforts.
 	PermissionMode string `json:"permission_mode,omitempty"`
 	Effort         string `json:"effort,omitempty"`
 	// PendingEffort is a terminal change waiting for this Claude Code turn to end. If the attempt fails, the
@@ -310,7 +309,7 @@ type Session struct {
 	Ultracode       *bool      `json:"ultracode,omitempty"`
 	UltracodeNote   string     `json:"ultracode_note,omitempty"`
 	UltracodeLostAt *time.Time `json:"ultracode_lost_at,omitempty"`
-	*SessionPending            // One word for both optional switches, inlined on the wire.
+	*SessionPending            // One word for optional changes, inlined on the wire.
 	// ContextTokens is what the model saw in the agent's latest reply (Claude: input + cache read + cache creation;
 	// Codex: the last token_count's input) and ContextWindow the model's window, both read off the transcript tail the
 	// node already reads (#2430). ContextTokens is omitted while unknown (no reply yet); ContextWindow too, when the
@@ -706,6 +705,11 @@ const (
 	// prompt (for example receipt preload timed out or Google was unreachable, #31628, #31745, #32252). Nothing ran.
 	// Data may carry reason (for example "google_unreachable" or "receipt_unavailable").
 	CodeAgyMCPUnavailable = "agy_mcp_unavailable"
+	// CodeAgyChannelRequired: an Antigravity conversation made on an account or sign-in this computer no longer uses
+	// (native Antigravity switched between OAuth and an API key, #36259) refused the message. Nothing ran, and every
+	// later message is refused the same way. Data says delivered "none", retryable false and a reason
+	// ("sign_in_changed" or "channel_missing") (#36759).
+	CodeAgyChannelRequired = "channel_required"
 	// CodeWorkspaceStartInFlight: another exclusive task start is already running for the same workspace directory
 	// on this computer (#21106). Nothing ran.
 	CodeWorkspaceStartInFlight = "workspace_start_in_flight"
@@ -792,8 +796,11 @@ const CodeForkResumeFailed = "fork_resume_failed"
 // conversation would otherwise be listed under the id of another. Nothing was started. 409.
 const CodeResumeUnknown = "resume_unknown"
 
-// SessionPending holds the optional switches for a session. Both fields are peers on the wire.
+// SessionPending holds the optional switches for a session. Fields are peers on the wire. Copy before writing: session rows share this pointer.
 type SessionPending struct {
+	PendingPermissionMode  *string `json:"pending_permission_mode,omitempty"`
+	PermissionChangeFailed bool    `json:"permission_change_failed,omitempty"`
+
 	PendingSwitch *PendingSwitch `json:"pending_switch,omitempty"`
 	PendingModel  *QueuedModel   `json:"pending_model,omitempty"`
 }
@@ -813,11 +820,36 @@ func (s *SessionPending) PendingModelValue() *QueuedModel {
 }
 
 func (s *Session) SetPendingChanges(launcher *PendingSwitch, model *QueuedModel) {
-	if launcher == nil && model == nil {
+	pending := SessionPending{PendingSwitch: launcher, PendingModel: model}
+	if s.SessionPending != nil {
+		pending.PendingPermissionMode, pending.PermissionChangeFailed = s.PendingPermissionMode, s.PermissionChangeFailed
+	}
+	if pending == (SessionPending{}) {
 		s.SessionPending = nil
 		return
 	}
-	s.SessionPending = &SessionPending{PendingSwitch: launcher, PendingModel: model}
+	s.SessionPending = &pending
+}
+
+// PendingPermission never implies a grant. The legacy restart has its own bypass_pending wire flag.
+func (s *SessionPending) PendingPermission() (string, bool) {
+	if s == nil || s.PendingPermissionMode == nil {
+		return "", false
+	}
+	return *s.PendingPermissionMode, s.PermissionChangeFailed
+}
+
+func (s *Session) SetPendingPermission(mode string, failed bool) {
+	pending := SessionPending{PendingSwitch: s.PendingSwitchValue(), PendingModel: s.PendingModelValue()}
+	if mode != "" {
+		s.BypassPending = false
+		pending.PendingPermissionMode, pending.PermissionChangeFailed = &mode, failed
+	}
+	if pending == (SessionPending{}) {
+		s.SessionPending = nil
+		return
+	}
+	s.SessionPending = &pending
 }
 
 // QueuedModel is an in-place model change waiting for the Agent to rest. Error marks a dropped change.

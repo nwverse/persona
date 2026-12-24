@@ -15,10 +15,10 @@ import (
 )
 
 // TestModelCommand (the pure /model line builder) moved to
-// agentexec/modelswitch/model_command_rules_test.go (W10-1b3).
+// node/agentexec/modelswitch/model_command_rules_test.go (W10-1b3).
 
 // TestModelOutcome and TestModelPicker (pure screen parsing) moved to
-// agentexec/modelswitch/model_screen_rules_test.go (W10-1b3).
+// node/agentexec/modelswitch/model_screen_rules_test.go (W10-1b3).
 
 func TestShownModelHoldsThePickUntilTheTranscriptMovesOn(t *testing.T) {
 	n := &Node{modes: map[string]sessionModes{}}
@@ -178,32 +178,6 @@ func modelSwitchFixture(t *testing.T, after string) (n *Node, record func(model 
 func shownModelOf(t *testing.T, n *Node) string {
 	t.Helper()
 	return byID(listSessions(t, n))[sidA].Model
-}
-
-// What a transcript got since the typing records the switch only as that command's own output.
-func TestModelRecordIn(t *testing.T) {
-	cmd := func(model string) string {
-		return `{"content":"<command-name>/model</command-name>\n<command-args>` + model + `</command-args>"}` + "\n"
-	}
-	const set = `{"content":"<local-command-stdout>Set model to A</local-command-stdout>"}` + "\n"
-	const refused = `{"content":"<local-command-stderr>Model not found</local-command-stderr>"}` + "\n"
-	for _, tc := range []struct {
-		name, added string
-		want        bool
-	}{
-		{"made", cmd("opus") + set, true},
-		{"typed, not run yet", cmd("opus"), false},
-		{"refused", cmd("opus") + refused, false},
-		{"refused, then another switch made", cmd("opus") + refused + cmd("sonnet") + set, false},
-		{"no output, then another switch made", cmd("opus") + cmd("sonnet") + set, false},
-		{"another model's", cmd("sonnet") + set, false},
-		{"made, after an earlier try refused", cmd("opus") + refused + cmd("opus") + set, true},
-		{"a longer id is another model", cmd("opus[1m]") + set, false},
-	} {
-		if got := modelRecordIn([]byte(tc.added), "opus"); got != tc.want {
-			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
-		}
-	}
 }
 
 // Claude Code's own record of the switch confirms it while the screen does not show it (#10810).

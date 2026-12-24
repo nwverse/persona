@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Tool is an MCP tool definition.
@@ -24,6 +25,44 @@ type Tool struct {
 	// WorkGuideTool is discoverable on demand in an opted-in Assistant conversation.
 	// Older MCP servers ignore it and keep advertising the original tool.
 	WorkGuideTool bool `json:"work_guide_tool,omitempty"`
+	// Access is the domain-neutral read/write classification projected by the manager
+	// from the authoritative extmgr.ToolAccess registry plus the built-in read-only
+	// table. Empty (an older manager, node or MCP server) means unknown; callers must
+	// keep enforcing the manager's own gates and must not treat empty as read.
+	Access ToolAccess `json:"access,omitempty"`
+}
+
+// ToolAccess is the closed, domain-neutral read/write classification of a tool. It is
+// a named type (not a bare string) so wire ratchets and rolling-upgrade schema checks
+// keep it strongly typed. An empty value is "unknown", never implicitly read.
+type ToolAccess string
+
+const (
+	// ToolAccessRead marks a tool that only reads; it is the allow-list class for
+	// read-only code aggregation.
+	ToolAccessRead ToolAccess = "read"
+	// ToolAccessWrite marks a tool that can change state or reach an external action.
+	ToolAccessWrite ToolAccess = "write"
+)
+
+// Valid reports whether a is one of the closed ToolAccess values.
+func (a ToolAccess) Valid() bool {
+	switch a {
+	case ToolAccessRead, ToolAccessWrite:
+		return true
+	default:
+		return false
+	}
+}
+
+// ToolAccessFromClass maps a registry classification (known, readOnly) to the wire
+// value. An unknown tool is projected as write (fail closed for aggregation), so a
+// classification gap never lets an unclassified tool into a read-only batch.
+func ToolAccessFromClass(known, readOnly bool) ToolAccess {
+	if known && readOnly {
+		return ToolAccessRead
+	}
+	return ToolAccessWrite
 }
 
 // Content is an MCP tool result content block.
@@ -37,6 +76,8 @@ type Content struct {
 type ToolResult struct {
 	Content []Content `json:"content"`
 	IsError bool      `json:"is_error"`
+	// PendingApproval is an interim mcp.call result returned to a Code Mode write.
+	PendingApproval *MCPApprovalReceipt `json:"pending_approval,omitempty"`
 	// ErrorKind is what kind of failure an error is, for a program to act on (personad tool's exit code), when the
 	// hub, the node or the connector knows: one of the ToolError* below; empty is a plain failure, or an older hub's.
 	ErrorKind string `json:"error_kind,omitempty"`
@@ -50,6 +91,15 @@ type ToolResult struct {
 	// stripped before returning tool outputs to model runtimes.
 	ToolViews []wire.View `json:"tool_views,omitempty"`
 }
+
+type MCPApprovalReceipt struct {
+	ApprovalID wireids.InteractionID `json:"approval_id"`
+	OpID       MCPCallOpID           `json:"op_id"`
+	PlanID     OwnerActionBatchID    `json:"plan_id,omitempty"`
+}
+
+type MCPCallOpID string
+type OwnerActionBatchID string
 
 // The kinds of a tool's failure (ToolResult.ErrorKind), as personad tool's exit codes have them.
 const (

@@ -25,7 +25,7 @@ func sessionReviewInteraction(e Review) proto.Interaction {
 	if e.EndedAt != nil {
 		created = *e.EndedAt
 	}
-	return codereview.BuildInteraction(assistantwire.SessionReviewCardInput{
+	ix := codereview.BuildInteraction(assistantwire.SessionReviewCardInput{
 		ID:                wireids.InteractionID(e.ID),
 		MachineID:         wireids.MachineID(e.MachineID),
 		SessionID:         wireids.SessionID(e.SessionID),
@@ -40,6 +40,7 @@ func sessionReviewInteraction(e Review) proto.Interaction {
 		BlockingCount:     e.BlockingCount,
 		CreatedAt:         created,
 	})
+	return ix.WithOwnTitle(ix.SessionTitle) // its session's label
 }
 
 // PendingCards adds to kept the cards of the reviews whose findings wait for the owner and have not expired, except
@@ -406,7 +407,11 @@ func (s *Component) deliverSessionReview(ctx context.Context, e *Review) error {
 	sendParams := map[string]any{"session_id": e.SessionID, "text": e.Findings, "client_msg_id": e.ID}
 	switch mode {
 	case sessionReviewAnswerResume:
-		if err = s.host.Call(sctx, e.MachineID, assistantwire.DeviceSessionStart, map[string]any{"resume_session_id": e.SessionID}, nil); err == nil {
+		resumeParams := map[string]any{"resume_session_id": e.SessionID}
+		if src := s.host.ConversationModelSource(sctx, e.MachineID, e.SessionID); src.Role != "" {
+			resumeParams["model_source"] = src
+		}
+		if err = s.host.Call(sctx, e.MachineID, assistantwire.DeviceSessionStart, resumeParams, nil); err == nil {
 			err = s.host.Call(sctx, e.MachineID, assistantwire.DeviceSessionSendOnce, sendParams, nil)
 		}
 	case sessionReviewAnswerSend:

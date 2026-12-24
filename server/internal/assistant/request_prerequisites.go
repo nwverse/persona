@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -47,7 +47,7 @@ func (s *Service) planRequestGate(task PlanTask) string {
 
 func (s *Service) hasRequestGateLocked(rootID string) bool {
 	root := s.todos.todos[rootID]
-	return root != nil && root.RequireAcceptedAfter || root == nil && s.todos.deletedRequestGates[rootID]
+	return root != nil && root.RequireAcceptedAfter || root == nil && s.todos.deleted.Gate(rootID)
 }
 
 func (s *Service) hasRequestGate(rootID string) bool {
@@ -58,8 +58,13 @@ func (s *Service) hasRequestGate(rootID string) bool {
 
 // requestBlockers checks the review policy of an explicit legacy request.
 func (s *Service) requestBlockers(ctx context.Context, task PlanTask) []string {
+	return s.requestBlockersOf(ctx, task, nil)
+}
+
+// requestBlockersOf is requestBlockers with the saved prerequisites a list read for all of its pieces at once.
+func (s *Service) requestBlockersOf(ctx context.Context, task PlanTask, saved taskapp.SavedPrerequisites) []string {
 	if st := s.todoBlockerDB(); st != nil {
-		rows, err := st.ListTodoBlockersByTodo(ctx, task.TodoID)
+		rows, err := saved.Of(ctx, st, task.TodoID)
 		if err != nil {
 			rejectTodoListCache(ctx)
 			return []string{task.RequestGate}
@@ -71,18 +76,9 @@ func (s *Service) requestBlockers(ctx context.Context, task PlanTask) []string {
 }
 
 func (s *Service) requestBlockersForRows(ctx context.Context, task PlanTask, rows []db.TodoBlockerRow) []string {
-	var ids []string
-	for _, edge := range rows {
-		if edge.LegacyAfter && edge.State != db.TodoBlockerStateCancelled {
-			ids = append(ids, edge.TargetRef)
-		}
-	}
-	// A saved approval still requires the dependencies that were reviewed with it.
-	// Edits invalidate that approval without rebuilding an edge from the plan.
-	for _, id := range task.After {
-		if !slices.Contains(ids, id) {
-			return []string{id}
-		}
+	ids, changed := taskapp.ReviewedPrerequisites(task.After, rows)
+	if changed != nil {
+		return changed
 	}
 	return s.requestBlockersForIDs(ctx, task, cleanIDs(slices.Concat(task.After, ids)))
 }
@@ -281,7 +277,7 @@ func (s *Service) replaceTaskQueue(ctx context.Context, task PlanTask, next *Tas
 		if next != nil {
 			s.savePlacement(ctx, current.Placement)
 		}
-		s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, plan)})
+		s.publishTaskPlan(ctx, plan)
 	}
 	return changed
 }

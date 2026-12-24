@@ -14,6 +14,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/extensions/recording/dayaudio"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -165,10 +166,17 @@ func (s *Recordings) audioSocket(w http.ResponseWriter, r *http.Request) {
 	pos := int64(math.Round(from * recordingwire.AudioRate))
 	var wrote atomic.Bool
 	stopAcks := make(chan struct{})
-	defer close(stopAcks)
+	ackDone := make(chan struct{})
+	var stopAckOnce sync.Once
+	stopAck := func() {
+		stopAckOnce.Do(func() { close(stopAcks) })
+		<-ackDone
+	}
+	defer stopAck()
 	helpers.Add(1)
 	go func() {
 		defer helpers.Done()
+		defer close(ackDone)
 		t := time.NewTicker(s.tm().audioAckEvery)
 		defer t.Stop()
 		for {
@@ -248,6 +256,7 @@ func (s *Recordings) audioSocket(w http.ResponseWriter, r *http.Request) {
 				at = float64(pos) / recordingwire.AudioRate
 			}
 			ended = true
+			stopAck()
 			s.audioEnd(store.writers, run, p, aw, rid, at)
 			return
 		}
@@ -547,6 +556,8 @@ func (s *Recordings) audioPut(w http.ResponseWriter, r *http.Request) {
 	}
 	query := r.URL.Query()
 	if rec.Kind == recordingwire.RecordingDay {
+		outcome, w := dayaudio.Start(w, r, id, len(raw))
+		defer outcome.Logf(s.logf)
 		if !s.meetingWritable(r.Context(), e) {
 			apierr.WriteCode(w, http.StatusForbidden, assistantwire.CodeKBReadOnly, i18n.Err("assistant-kb_routes.read_only"))
 			return
@@ -556,12 +567,12 @@ func (s *Recordings) audioPut(w http.ResponseWriter, r *http.Request) {
 			writeMeetingError(w, recordingwire.ErrBadAudio)
 			return
 		}
-		held, err := writersOf(e).PutDayAudio(id, int64(from), raw)
+		held, err := writersOf(e).PutDayAudio(id, int64(from), raw, outcome.UntilDestination())
 		if err != nil {
 			writeMeetingError(w, err)
 			return
 		}
-		apierr.WriteJSON(w, map[string]any{"held": held})
+		outcome.WriteJSON(w, held)
 		return
 	}
 	at, ok := audioAt(query.Get("at"))

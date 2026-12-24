@@ -95,7 +95,7 @@ func TestIssue6876PreviewStartBodyTooLarge(t *testing.T) {
 	r.SetPathValue("mid", "m1")
 	r = r.WithContext(context.WithValue(r.Context(), principalKey{}, principal{Role: roleFull, ID: "dev"}))
 	w := httptest.NewRecorder()
-	h.withMachine(h.previewStart)(w, r)
+	previewTestMux(h).ServeHTTP(w, r)
 
 	var out map[string]any
 	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
@@ -109,7 +109,7 @@ func TestIssue6876PreviewStartBodyTooLarge(t *testing.T) {
 	}
 }
 
-func issue6876RewindRequest(rn *rewindNode, lang i18n.Lang) *httptest.ResponseRecorder {
+func issue6876RewindRequest(rn *sessionNode, lang i18n.Lang) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/m1/s1/rewind", strings.NewReader(rewindBody))
 	r.SetPathValue("mid", "m1")
 	r.SetPathValue("sid", "s1")

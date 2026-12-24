@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,10 +15,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/operations/backup"
 )
 
@@ -131,6 +134,23 @@ while not pathlib.Path(os.environ["FIXTURE_DUMP_CONTINUE"]).exists():
 	}
 	if got := slices.Compact(steps); !slices.Equal(got, []string{"preflight", "quiesce", "database_dump", "archive_files", "resume_writers", "archive_programs", "verify_snapshot"}) {
 		t.Fatalf("backup steps: %v", got)
+	}
+	var lastDump *DevelopmentProgress
+	for i := range events {
+		p := &events[i]
+		if p.Step != "database_dump" {
+			continue
+		}
+		if p.ItemDone != nil && *p.ItemDone == 0 && p.BytesTotal != nil {
+			t.Fatalf("cold-start dump invented a byte total: %+v", p)
+		}
+		lastDump = p
+	}
+	if lastDump == nil || lastDump.ItemDone == nil || *lastDump.ItemDone != 1 ||
+		lastDump.BytesDone == nil || *lastDump.BytesDone != 1029 ||
+		lastDump.BytesTotal == nil || *lastDump.BytesTotal != 1029 ||
+		lastDump.Percent == nil || *lastDump.Percent != 100 {
+		t.Fatalf("final database dump progress is incomplete: %+v", lastDump)
 	}
 	if _, err := os.Stat(dumped); err != nil {
 		t.Fatal("did not receive live dump bytes", err)
@@ -586,5 +606,20 @@ func TestDevelopmentResolveFloorPreview(t *testing.T) {
 				t.Fatalf("DevelopmentResolveFloorPreview() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// ValidBuildNumberMatchesDevicewire keeps this package's build-number rule and devicewire's validBuild in step.
+// The comparison lives here, not in devicewire: a contract package imports no business package, and update
+// imports assistantwire (which imports devicewire), so devicewire's test cannot import update without a cycle.
+func TestValidBuildNumberMatchesDevicewire(t *testing.T) {
+	commit := strings.Repeat("b", 40)
+	for _, n := range []int64{0, 42, -1, 202611230942, 202611239942, 202602290000, 202402290000, 202612312359, 202612312360,
+		999999999999, 100000000000, 99999999999, 1000000000000, -20261123094} {
+		_, err := ParseNumber(strconv.FormatInt(n, 10))
+		target := devicewire.DevelopmentBuild(commit, fmt.Sprintf("web-dev-%s-%d", commit[:12], n), n)
+		if got := target.Valid(); got != (err == nil) {
+			t.Errorf("ParseNumber(%d) = %v, devicewire says %v", n, err, got)
+		}
 	}
 }

@@ -4,6 +4,7 @@ import { t } from "../i18n";
 import { useEffect, useRef } from "react";
 import { toast } from "../ui/atoms";
 import { AGENT_GROUPINGS, type AgentGrouping } from "./agent-groups";
+import { highlightsEnabled } from "./agents-grouping";
 import { adjacentTab, machineAt, panelToggle, terminalChat, type PaneRef } from "./shortcut-nav";
 import { closeHelp, toggleHelp } from "./shortcut-help";
 import { focusInColumn, toggleMaximized, toggleSidebarColumn } from "./layout";
@@ -15,7 +16,7 @@ import { inWorkView, navigate, withWorkView, type Route } from "./router";
 import { canShowTerminal, readView, rememberView, resolveView } from "./session-view";
 import { cycleGrouping, groupingLabel, locateInSidebar, setAllFolded, stepSidebarRow, type SidebarLocateTarget } from "./sidebar-api";
 import { focusWaitingCard } from "./waiting-card-focus";
-import { COMPOSER_INPUT } from "./dock-focus";
+import { COMPOSER_INPUT, focusComposerInput } from "./dock-focus";
 import { dispatchKey, registerShortcut } from "./shortcuts";
 import { HOME_FEATURE } from "./shell-entry";
 import { getSession, getState } from "./store";
@@ -71,7 +72,7 @@ const enabledInput = (el: HTMLElement) => !el.matches(":disabled,[aria-disabled=
 
 /** ⌘I: the conversation's input box, else the terminal that is showing. */
 function focusInput(route: Route): boolean {
-  const chat = ["session", "tab", "persona", "persona-new", "agents", "split"].includes(route.name);
+  const chat = ["session", "tab", "persona", "persona-new", "agent-new", "agents", "split"].includes(route.name);
   let box: HTMLElement | undefined;
   if (chat) {
     const scopeRoot: ParentNode =
@@ -96,7 +97,7 @@ function focusInput(route: Route): boolean {
   }
   const el = box ?? [...document.querySelectorAll<HTMLTextAreaElement>(".xterm-helper-textarea")].find((t) => visible(t.closest(".xterm") ?? t));
   if (!el) return false;
-  el.focus();
+  focusComposerInput(el);
   return true;
 }
 
@@ -169,7 +170,7 @@ export function useShortcuts(ctx: ShortcutContext) {
       registerShortcut("sidebar-grouping", () => {
         const st = getState();
         const offered: AgentGrouping[] = [
-          ...(st.assistant?.agents_highlights === true ? ["highlights" as const] : []),
+          ...(highlightsEnabled() ? ["highlights" as const] : []),
           ...AGENT_GROUPINGS.map((g) => g.key).filter((k) => st.todosSupported !== false || k !== "todo"),
         ];
         toast(t("lib-use-shortcuts.grouping_toast", { grouping: groupingLabel(cycleGrouping(offered)) }));

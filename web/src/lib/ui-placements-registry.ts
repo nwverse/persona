@@ -83,6 +83,19 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   "agents.launch-and-worktree-actions": [
     { ...surface("core/agents.launch-surface"), entries: ["module/execution-pools/advanced.options"] },
     {
+      ...items(
+        "core/agents.launch-bar",
+        "core/agents.launch-machine",
+        "core/agents.launch-workspace",
+        "core/agents.launch-empty-start",
+        "core/agents.launch-recent-setups",
+        "core/agents.launch-worktree",
+        "core/agents.launch-compare-runs",
+        "core/agents.launch-engine-host",
+      ),
+      migratedHosts: ["web/src/pages/staged-new-agent/StagedNewAgentPage.tsx"],
+    },
+    {
       ...items("core/agents.worktree-actions", "core/agents.worktree-open", "core/agents.worktree-new-agent",
         "core/agents.worktree-new-child", "core/agents.worktree-rename", "core/agents.worktree-copy-name",
         "core/agents.worktree-copy-path", "core/agents.worktree-parent", "core/agents.worktree-close",
@@ -96,12 +109,13 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   "agents.row-menu": [
     {
       ...items("core/agents.row-menu", "core/agents.row-seen", "core/agents.row-promote-unread", "core/agents.row-attach", "core/agents.row-open-spatial",
-        "core/agents.row-open-split", "core/agents.row-pin", "core/agents.row-rename", "core/agents.row-mute",
+        "core/agents.row-open-split", "core/agents.row-pin", "core/agents.row-select", "core/agents.row-rename", "core/agents.row-mute",
         "core/agents.row-hand-off", "core/agents.row-link-todo", "core/agents.row-unlink-todo", "core/agents.row-move-direction",
         "core/agents.row-copy-folder", "core/agents.row-copy-resume", "core/agents.row-archive", "core/agents.row-close", "core/agents.row-delete"),
       migratedHosts: [
         "web/src/views/AgentMenus.tsx",
         "web/src/views/AgentRowMenu.tsx",
+        "web/src/views/agents/AgentSelectionBar.tsx",
         "web/src/views/agents/LocalAgentsTab.tsx",
       ],
     },
@@ -192,6 +206,10 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "web/src/views/chat/ContextMeter.tsx",
       ],
     },
+    {
+      ...items("core/composer.draft-tools", "core/composer.draft-preview"),
+      migratedHosts: ["web/src/views/shell/chat/Composer.tsx", "web/src/views/chat/ComposerOverlays.tsx"],
+    },
     items("core/composer.trailing-actions", "module/voice/call"),
     {
       ...items("core/model.agy-accounts", "core/model.agy-manage-accounts"),
@@ -248,6 +266,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/conversation.clear",
         "core/conversation.new-main",
         "core/conversation.pin",
+        "core/conversation.group",
         "core/conversation.mute",
         "core/conversation.git",
         "core/conversation.review-changes",
@@ -271,11 +290,12 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/message.share-image", "core/message.star", "core/message.save-as-prompt",
         "core/message.edit", "core/message.select-text", "core/message.scroll-to-top",
         "core/message.use-as-context", "core/message.rewind-conversation", "core/message.rewind-code",
-        "core/message.rewind-fork", "core/message.delete"),
+        "core/message.rewind-fork", "core/message.add-to-outline", "core/message.delete"),
       migratedHosts: [
         "web/src/views/shell/chat/MessageActions.tsx",
         "web/src/views/shell/chat/ReplyBar.tsx",
         "web/src/views/chat/ReplyTranslationButton.tsx",
+        "web/src/views/chat/MessageOutlineSlot.tsx",
       ],
     },
   ],
@@ -367,7 +387,8 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
   ],
   "files.browser-toolbar-and-menu": [
     {
-      ...items("core/files.browser-toolbar", "core/files.tree", "core/files.hidden-files", "core/files.new-folder",
+      ...items("core/files.browser-toolbar", "core/files.tree", "core/files.hidden-files", "core/files.touched-only",
+        "core/files.new-folder",
         "core/files.new-text", "core/files.upload", "core/files.open", "core/files.download", "core/files.rename",
         "core/files.move", "core/files.copy-to", "core/files.copy-path", "core/files.delete"),
       migratedHosts: [
@@ -634,12 +655,14 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     {
       ...items("core/schedules.automation-toolbar", "core/schedules.new-routine", "core/schedules.run-routine",
         "core/schedules.skip-next", "core/schedules.edit-routine", "core/schedules.delete-routine",
-        "core/schedules.remove-watch", "core/schedules.refresh-subscriptions", "core/schedules.filter-sources"),
+        "core/schedules.remove-watch", "core/schedules.refresh-subscriptions", "core/schedules.filter-sources",
+        "core/schedules.usage-task-outcomes"),
       migratedHosts: [
         "web/src/views/assistant/Routines.tsx",
         "web/src/views/assistant/ExternalWatches.tsx",
         "web/src/views/subscriptions/SubscriptionsPage.tsx",
         "web/src/views/subscriptions/SourcesGraph.tsx",
+        "web/src/views/settings-v2/AutomationPage.tsx",
       ],
     },
     {
@@ -695,6 +718,19 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       "core/usage.reset-timeline",
       "core/usage.unconnected",
     ),
+    {
+      ...items(
+        "core/usage.task-outcomes",
+        "core/usage.task-outcomes.filter-all",
+        "core/usage.task-outcomes.filter-upgraded",
+        "core/usage.task-outcomes.filter-unknown",
+        "core/usage.task-outcomes.filter-open",
+        "core/usage.task-outcomes.nature-filter",
+        "core/usage.task-outcomes.type-filter",
+        "core/usage.task-outcomes.open-detail",
+      ),
+      migratedHosts: ["web/src/views/assistant/TaskOutcomesSection.tsx"],
+    },
     surface("core/shell.widget-surface"),
     protectedSurface("core/shell.navigation-and-connection"),
   ],
@@ -720,6 +756,10 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "web/src/views/assistant/TaskPanel.tsx",
         "web/src/core/TasksSlots.tsx",
       ],
+    },
+    {
+      ...items("core/tasks.direction-okr", "module/task-workspace/direction-okr"),
+      migratedHosts: ["web/src/modules/task-workspace/direction-okr/DirectionOkrSlot.tsx"],
     },
     surface("core/tasks.board-content"),
   ],

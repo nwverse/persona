@@ -6,6 +6,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExt
 import { moduleOn, useModuleStates } from "../../core/module-host";
 import { t } from "../../i18n";
 import { BASE } from "../../lib/base";
+import { AssistantTimezone, useAssistantTimezone } from "./AssistantTimezone";
 import { settingsHref } from "./nav";
 import { integrationHref } from "../../lib/settings-href";
 import { githubAuthSettingsHref } from "../../lib/delivery-verification";
@@ -24,6 +25,7 @@ import { ConfigurationManager } from "./ConfigurationManager";
 import { AgentAutoNaming, supportsAgentAutoNaming, type AgentAutoNamingState } from "./AgentAutoNaming";
 import { AutoCompactSettings, type AutoCompactProfile } from "./AutoCompactSettings";
 import { AutoFreshSegmentControl } from "./AutoFreshSegmentControl";
+import { AssistantMachineControl, useAssistantMachine, useAssistantMachines } from "./AssistantMachine";
 import type { AutoFreshSegmentSettings, GitHubAuthStatus, TodosV2AttentionPrefs } from "../../lib/types";
 import { DeliveryGateAuthStatus } from "../../ui/DeliveryGateAuthStatus";
 import { aboutMeSaves } from "./about-me-saves";
@@ -73,6 +75,7 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, Todos
   launcher?: string;
   cwd?: string;
   timezone?: string;
+  timezone_picked?: boolean;
   /** Effective legacy values, still persisted by the hub; their defaults are true, 55, 24 and true. */
   cache_keepalive?: boolean;
   cache_keepalive_minutes?: number;
@@ -297,9 +300,11 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   const persona = usePersona();
   const defaultId = useKnownDefault();
   const hasInboxSources = useInboxSourcesShown() === true;
-  const machines = useStore((s) => s.machines);
+  const machines = useAssistantMachines(manager);
   const readOnlySession = useStore((s) => s.readOnlySession);
   const [info, setInfo] = useState<AssistantState | null>(null);
+  const loadGeneration = useRef(0);
+  const timezone = useAssistantTimezone(manager, scopedApi, setInfo);
   const githubAuthStatus = useDeliveryGateAuthStatus(manager, info, scopedApi);
   const workspaceSettingsInModule = info?.tasks_kernel === true && moduleOn("task-workspace", undefined, manager);
   const taskWorkspaceHref = integrationHref({ kind: "builtin_module", id: "task-workspace" }, manager);
@@ -558,7 +563,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   const [digestBusy, setDigestBusy] = useState(false);
   const saveDigest = async (patch: SupervisionDigestPatch) => {
     if (!info) return;
-    const previous = info;
+    const previous = Object.fromEntries(Object.keys(patch).map(key => [key, info[key as keyof AssistantState]]));
     setInfo((i) => i ? { ...i, ...patch } : i);
     setDigestBusy(true);
     try {
@@ -566,9 +571,9 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
       if (r.manager !== manager || Object.entries(patch).some(([key, value]) => r[key as keyof AssistantState] !== value)) {
         throw new Error(t("settings-assistantsettings.supervision_digest_unconfirmed"));
       }
-      setInfo((i) => i ? { ...i, ...r } : i);
+      setInfo((i) => i ? { ...i, ...patch } : i);
     } catch (e) {
-      setInfo(previous);
+      setInfo((i) => i ? { ...i, ...previous } : i);
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setDigestBusy(false); }
   };
@@ -585,7 +590,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
     stale_todo_owner_after_minutes?: number;
   }) => {
     if (!info) return;
-    const previous = info;
+    const previous = Object.fromEntries(Object.keys(patch).map(key => [key, info[key as keyof AssistantState]]));
     setInfo((i) => i ? { ...i, ...patch } : i);
     setStaleTodoBusy(true);
     try {
@@ -593,9 +598,9 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
       if (r.manager !== manager || Object.entries(patch).some(([key, value]) => r[key as keyof AssistantState] !== value)) {
         throw new Error(t("settings-assistantsettings.stale_todo_unconfirmed"));
       }
-      setInfo((i) => i ? { ...i, ...r } : i);
+      setInfo((i) => i ? { ...i, ...patch } : i);
     } catch (e) {
-      setInfo(previous);
+      setInfo((i) => i ? { ...i, ...previous } : i);
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setStaleTodoBusy(false); }
   };
@@ -969,26 +974,46 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
     }
   };
 
-  const loadMemory = async () => {
+  const loadMemory = async (generation?: number) => {
+    const current = () => generation === undefined || loadGeneration.current === generation;
     try {
       const r = await scopedApi<{ files: MemoryFile[] }>("/assistant/memory?view=cards");
+      if (!current()) return;
       setFiles(r.files ?? []);
       setMemoryError("");
     } catch (e) {
+      if (!current()) return;
       setMemoryError(errorText(e));
       setFiles((f) => f ?? []);
     }
   };
 
   const load = () => {
+    const generation = ++loadGeneration.current;
+    const current = () => loadGeneration.current === generation;
     setError("");
-    scopedApi<AssistantState>("/assistant").then(r => { setInfo(r); if (r.manager === manager && manager === defaultId && owner === credentialOwner()) applyAssistantDictationConfig(r); }, (e) => setError(errorText(e)));
-    scopedApi<MainExecution>("/assistant?view=main-runtime").then(setExecution, () => setExecution(null));
-    scopedApi<{ tasks: Task[] }>("/assistant/tasks").then((r) => setTasks(r.tasks ?? []), () => setTasks([]));
-    void loadMemory();
+    const accept = timezone.startProfileRead();
+    scopedApi<AssistantState>("/assistant").then(r => {
+      if (!current()) return;
+      accept(r);
+      if (r.manager === manager && manager === defaultId && owner === credentialOwner()) applyAssistantDictationConfig(r);
+    }, (e) => { if (current()) setError(errorText(e)); });
+    scopedApi<MainExecution>("/assistant?view=main-runtime").then(
+      (r) => { if (current()) setExecution(r); },
+      () => { if (current()) setExecution(null); },
+    );
+    scopedApi<{ tasks: Task[] }>("/assistant/tasks").then(
+      (r) => { if (current()) setTasks(r.tasks ?? []); },
+      () => { if (current()) setTasks([]); },
+    );
+    void loadMemory(generation);
   };
-  useEffect(load, []);
+  useEffect(() => {
+    load();
+    return () => { loadGeneration.current++; };
+  }, []);
 
+  const machineSave = useAssistantMachine({ manager, info, setInfo, scopedApi, setError, onSaved: load });
   const machine = machines.find((m) => m.id === info?.machine_id);
   const machineName = machine?.name || info?.machine_id || "";
   // a report routed through another node than the main chat's is not this main chat's (MainRuntimeBadge's rule)
@@ -1718,8 +1743,20 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
         title={t("settings-assistantsettings.runs_on_title")}
         footer={machineName ? t("settings-assistantsettings.runs_on_footer", { machine: machineName }) : t("settings-assistantsettings.runs_on_none")}
       >
-        <Row label={t("settings-assistantsettings.machine")} anchor="runs-on-machine">
-          <span className="max-w-[220px] truncate">{machineName || t("settings-assistantsettings.machine_none")}</span>
+        <Row
+          label={t("settings-assistantsettings.machine")}
+          anchor="runs-on-machine"
+          hint={machines.length > 0 ? t("settings-assistantsettings.machine_hint") : undefined}
+          wrapHint
+          stackOnNarrow={machines.length > 0}
+        >
+          <AssistantMachineControl
+            manager={manager}
+            info={info}
+            machines={machines}
+            saving={machineSave.saving}
+            onChange={(nextId) => void machineSave.save(nextId)}
+          />
         </Row>
         {runtime.place && (
           <Row label={t("settings-assistantsettings.main_place")}>
@@ -1734,7 +1771,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
         <Row label={t("settings-assistantsettings.cwd")} mono anchor="runs-on-cwd">
           <span className="max-w-[300px] truncate" title={info?.cwd}>{info?.cwd || "~/.persona/assistant"}</span>
         </Row>
-        {info?.timezone && <Row label={t("settings-assistantsettings.timezone")}>{info.timezone}</Row>}
+        {info && <AssistantTimezone profile={info} timezone={timezone} />}
       </Group>
 
       </SettingsChapter>

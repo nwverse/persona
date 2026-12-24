@@ -4,18 +4,24 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/assistant/handoffstats"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
+	"github.com/nwverse/persona/server/internal/assistant/undelivered"
 	"github.com/nwverse/persona/server/internal/db"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // relayLaterSend is the quiet context reserved before the first node write under a delivery ID (an assistant.send
@@ -55,7 +61,7 @@ func (s *Service) relayLaterWriteCtx() (context.Context, context.CancelFunc) {
 }
 
 func encodeRelayLaterRow(to string, msg relayMsg, legacyKey string) (db.RelayLaterRow, error) {
-	return keptwatch.EncodeLaterRow(msg.laterID, to, msg.Tool, msg.OnceID, msg.DeferredWake,
+	return keptwatch.EncodeLaterRow(msg.LaterID, to, msg.Tool, msg.OnceID, msg.DeferredWake,
 		msg.QueuedAt, msg.LookBy, msg.LookByTold, legacyKey, msg)
 }
 
@@ -64,12 +70,12 @@ func decodeRelayLaterRow(r db.RelayLaterRow) (relayMsg, error) {
 	if err := json.Unmarshal(r.Payload, &m); err != nil {
 		return relayMsg{}, err
 	}
-	m.laterID, m.DeferredWake, m.LookBy, m.LookByTold = r.ID, r.DeferredWake, r.LookBy, r.LookByTold
+	m.LaterID, m.DeferredWake, m.LookBy, m.LookByTold = r.ID, r.DeferredWake, r.LookBy, r.LookByTold
 	return m, nil
 }
 
 func relayMsgQueuedAt(m relayMsg) time.Time       { return m.QueuedAt }
-func relayMsgLaterID(m relayMsg) int64            { return m.laterID }
+func relayMsgLaterID(m relayMsg) int64            { return m.LaterID }
 func relayMsgOnceID(m relayMsg) string            { return m.OnceID }
 func relayMsgTool(m relayMsg) string              { return m.Tool }
 func relayLaterSendAt(c relayLaterSend) time.Time { return c.At }
@@ -219,8 +225,8 @@ func (s *Service) keepRelayLaterWithStatus(to string, msg relayMsg, now time.Tim
 		b.st.Later = map[string][]relayMsg{}
 	}
 	q := b.st.Later[to]
-	if msg.Tool == prFollowupTool && msg.OnceID != "" && slices.ContainsFunc(q, func(old relayMsg) bool {
-		return old.Tool == msg.Tool && old.OnceID == msg.OnceID
+	if msg.Tool != externalQuietTool && (msg.Tool != cardRelayRefusal || !keptwatch.IsSupervisionUnconfirmedOnceID(msg.OnceID)) && msg.OnceID != "" && slices.ContainsFunc(q, func(old relayMsg) bool {
+		return old.Tool == msg.Tool && old.OnceID == msg.OnceID && (msg.Tool == prFollowupTool || old.Text == msg.Text && old.Signals == msg.Signals)
 	}) {
 		s.deleteRelayLaterBestEffortLocked(ls, expiredIDs, nil, noted)
 		return len(q), now.Add(relayLaterKeep), true, nil
@@ -274,7 +280,7 @@ func (s *Service) keepRelayLaterWithStatus(to string, msg relayMsg, now time.Tim
 			b.loaded = false
 			return 0, time.Time{}, false, errRelayLaterUnavailable
 		}
-		next[len(next)-1].laterID = id
+		next[len(next)-1].LaterID = id
 		b.st.Later[to] = next
 		if noted {
 			s.saveRelayBestEffortLocked()
@@ -530,6 +536,67 @@ func (s *Service) dropRelayLater(ctx context.Context, to string, items []relayMs
 	return s.settleRelayLater(ctx, to, "", items)
 }
 
+// undeliveredSide is the Service's field for the owner's messages that could not go in: the component, and the lock
+// its book is kept under. The lock is the root's because the supervisor's settle book
+// (decision_supervisor_reply.go) holds it over its look at a kept message, so a choice waiting on the message is
+// claimed in the same step as the message's drop.
+type undeliveredSide struct {
+	mu        sync.Mutex
+	component atomic.Pointer[undelivered.Component]
+}
+
+// keptMessage is one kept owner message under its name from before the move; the supervisor's settle book and the
+// root's integration tests use it.
+type keptMessage = undelivered.KeptMessage
+
+const undeliveredGiveUp = undelivered.GiveUp
+
+// keptMessages is the Service's kept owner messages (internal/assistant/undelivered). A Service gets them at their
+// first use, a Service a test builds as a literal too.
+func (s *Service) keptMessages() *undelivered.Component {
+	if c := s.undelivered.component.Load(); c != nil {
+		return c
+	}
+	s.undelivered.component.CompareAndSwap(nil, assembly.NewUndelivered(s, s, &s.undelivered.mu, assembly.UndeliveredPorts{
+		AppLang: s.appLang,
+		ClaimSupervisorSettleLocked: func(k keptMessage) func(context.Context) {
+			p, ok := s.claimKeptSupervisorSettleLocked(k)
+			return func(ctx context.Context) { s.settleKeptSupervisorChoice(ctx, k, p, ok) }
+		},
+		Computers:             func() Devices { return s.devs },
+		ConversationAvailable: s.conversationAvailable,
+		ConversationDisabled:  s.healthWriteDisabled,
+		DrainQueued: func(machine, id string) {
+			if s.queuedFor(id) > 0 {
+				go s.drainConversations(machine, []string{id})
+			}
+		},
+		ForgetOwnerRelayLater: s.forgetOwnerRelayLater,
+		Hub:                   func() Hub { return s.hub },
+		LogicalOwnerAction: func(w http.ResponseWriter, r *http.Request, sid, mid string, retry bool) bool {
+			return s.logicalHistory().LogicalOwnerAction(w, r, sid, mid, retry)
+		},
+		LogicalSwitchUnderWay:    s.logicalSwitchUnderWay,
+		MarkSupervisorSettleKept: s.markSupervisorSettleKept,
+		MessageParams:            s.messageParams,
+		ReapSupervisorSettles:    s.reapSupervisorSettles,
+		RelayLaterOwnerOutcome:   s.relayLaterOwnerOutcome,
+		VoidHumanSend: func(session, id string) {
+			s.humanSent.voidSend(session, id)
+		},
+		WithOwnerRelayLater: s.withOwnerRelayLater,
+	}))
+	return s.undelivered.component.Load()
+}
+
+func (s *Service) undeliveredLocked(ctx context.Context) bool {
+	return s.keptMessages().LoadLocked(ctx)
+}
+
+func (s *Service) keptLocked(sid, mid string) *keptMessage {
+	return s.keptMessages().KeptLocked(sid, mid)
+}
+
 func (s *Service) forgetOwnerRelayLater(ctx context.Context, sid, clientMsgID string) {
 	once := keptwatch.OwnerOnce(clientMsgID)
 	if sid == "" || once == "" {
@@ -701,7 +768,7 @@ func (s *Service) budgetQuietRelays(ctx context.Context, machine, session, once 
 	instruction, _, _ := strings.Cut(rest, "\n")
 	event := systemEvent{budget: eventFYIBytes, key: once, title: "Quiet conversation relays", source: "conversations",
 		status: "fyi", payload: text}
-	frame := len(head) + len(instruction) + len(closing) + 2 + len(eventSummaryJSON(strings.Repeat("0", eventIDLen), event, ""))
+	frame := len(head) + len(instruction) + len(closing) + 2 + len(textfmt.SystemEventJSON(strings.Repeat("0", eventIDLen), textfmt.NewSystemEvent(event.key, event.title, event.source, event.status, event.link, event.payload, event.excerpt, event.excerptBytes), ""))
 	event.excerptBytes = max(eventFYIBytes-frame, eventExcerptBytes)
 	event.excerpt = relayfold.Index(relayLaterItems(carry.Items, s.location(ctx)), answerLanguage(s.hello(ctx).Locale), event.excerptBytes)
 	body, err := s.budgetSystemEvent(ctx, machine, session, event)
@@ -780,7 +847,7 @@ func (s *Service) sweepKeptRelays(ctx context.Context, now time.Time) {
 			if m := &q[i]; keptwatch.ShouldNotifyUnread(m.Tool, m.From, m.NoWake, m.LookBy, m.LookByTold, now) {
 				m.LookByTold = true
 				due = append(due, keptwatch.NewNote(keptwatch.Unread, to, m.From, m.FromTitle, m.At, m.LookBy, "", m.Text))
-				if ls != nil && m.laterID > 0 {
+				if ls != nil && m.LaterID > 0 {
 					if row, err := encodeRelayLaterRow(to, *m, ""); err == nil {
 						updatedRows = append(updatedRows, row)
 					}

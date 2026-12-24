@@ -47,7 +47,7 @@ func globalNavigationBuckets() []assistantwire.UIPlacementBucket {
 				web("core/navigation.conversation-direction-todos", pinned),
 				web("core/navigation.conversation-direction-details", pinned),
 				web("core/navigation.conversation-row-todo-tag", pinned),
-				web("core/navigation.conversation-row-machine", pinned),
+				web("core/navigation.conversation-row-machine", hidden),
 				web("core/navigation.conversation-row-origin", pinned),
 				web("core/navigation.conversation-row-timestamp", pinned),
 				web("core/navigation.conversation-row-secondary-hints", pinned),
@@ -115,6 +115,18 @@ func globalNavigationBuckets() []assistantwire.UIPlacementBucket {
 			},
 		},
 		{
+			Scope: "global", RegionID: "core/usage.task-outcomes",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/usage.task-outcomes.filter-all", hidden),
+				web("core/usage.task-outcomes.filter-upgraded", hidden),
+				web("core/usage.task-outcomes.filter-unknown", hidden),
+				web("core/usage.task-outcomes.filter-open", hidden),
+				web("core/usage.task-outcomes.nature-filter", hidden),
+				web("core/usage.task-outcomes.type-filter", hidden),
+				web("core/usage.task-outcomes.open-detail", hidden),
+			},
+		},
+		{
 			// The Web right-hand workspace's New tab (#35847, Settings › Labs › Right-hand workspace): + after its tabs and
 			// the page of what the conversation can open there. Shown wherever the trial is on, which is off by default.
 			Scope: "global", RegionID: "core/shell.side-workspace",
@@ -137,6 +149,22 @@ func nativeNavigationDefaults() []assistantwire.UIPlacementBucket {
 		{
 			Scope: "ios:compact", RegionID: mobileTabBar,
 			Entries: []assistantwire.UIPlacementEntry{hostedPlacement(phoneMessages, hidden, "ios")},
+		},
+	}
+}
+
+func scopedNavigationDefaults() []assistantwire.UIPlacementBucket {
+	webConversationDefaults := []assistantwire.UIPlacementEntry{
+		{ID: "core/navigation.conversation-row-direction-badge", Visibility: pinned},
+	}
+	return []assistantwire.UIPlacementBucket{
+		{
+			Scope: "web:compact", RegionID: "core/navigation.sidebar-conversations", Variant: "three-column",
+			Entries: webConversationDefaults,
+		},
+		{
+			Scope: "web:regular", RegionID: "core/navigation.sidebar-conversations", Variant: "three-column",
+			Entries: webConversationDefaults,
 		},
 	}
 }

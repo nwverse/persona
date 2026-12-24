@@ -41,13 +41,20 @@ func (p ParkConnections) Current(fresh func(string) bool, epoch func(string) (ui
 // ParkPresence checks every matching alias. An archived label or an offline
 // duplicate must never mask a running row. An ordinary listed idle Agent can
 // still wait for an external event.
-func ParkPresence(list []proto.Session, id string) (listed, executing bool) {
+func ParkPresence(list []proto.Session, id string, reportedDone func(proto.Session) (time.Time, bool)) (listed, executing bool) {
 	for _, c := range list {
 		if !proto.SessionNamesID(c, id) {
 			continue
 		}
 		listed = true
-		if dispatchguard.Executing(c) || c.QueuedRelayed > 0 || c.Compaction.Running() ||
+		busy := dispatchguard.Executing(c)
+		if busy && reportedDone != nil {
+			// A report can settle only leftover shells of a finished turn.
+			if at, done := reportedDone(c); done && BackgroundLeftOver(c, true, at) && AgentSettled(c, true, at, false) {
+				busy = false
+			}
+		}
+		if busy || c.QueuedRelayed > 0 || c.Compaction.Running() ||
 			c.Archived && (c.PaneID != "" || c.Status == proto.StatusBlocked || c.Status == proto.StatusUnknown) {
 			return true, true
 		}
@@ -170,6 +177,34 @@ func WithStoppedHistory(ctx context.Context, rows []proto.Session, gone map[[2]s
 		}
 	}
 	return out
+}
+
+// ProbeStoppedHistoryRow probes an unlisted session on machine and returns its row only when the
+// work store is loaded, nothing is queued for id, no open interaction or wake holds it, and the
+// row passes ProvenStoppedRow.
+func ProbeStoppedHistoryRow(
+	ctx context.Context, machine, id string,
+	call func(context.Context, string, string, any, any) error,
+	fresh func(string) bool,
+	epoch func(string) (uint64, time.Time),
+	loadWork func(context.Context) bool,
+	queued func(string) int,
+	workEntry func(string, string) (work proto.WorkState, hasInteraction, hasWake, ok bool),
+) *proto.Session {
+	row, _ := ProbeSessionStop(ctx, machine, id, call, fresh, epoch)
+	if row == nil || !loadWork(ctx) || queued(id) > 0 {
+		return nil
+	}
+	if w, hasInteraction, hasWake, ok := workEntry(machine, id); ok {
+		if hasInteraction || hasWake {
+			return nil
+		}
+		row.Work = &w
+	}
+	if !ProvenStoppedRow(*row) {
+		return nil
+	}
+	return row
 }
 
 // SessionNames collects all the machine-known aliases for a link, including

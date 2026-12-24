@@ -16,26 +16,19 @@ import (
 
 // Wire code constants the node Git tests assert on.
 const (
-	gitCodeAuth             = gitops.GitCodeAuth
-	gitCodeBusy             = gitops.GitCodeBusy
-	gitCodeConflict         = gitops.GitCodeConflict
-	gitCodeDetached         = gitops.GitCodeDetached
-	gitCodeFailed           = gitops.GitCodeFailed
-	gitCodeHook             = gitops.GitCodeHook
-	gitCodeIdentity         = gitops.GitCodeIdentity
-	gitCodeNoBranch         = gitops.GitCodeNoBranch
-	gitCodeNoPR             = gitops.GitCodeNoPR
-	gitCodeNoRemote         = gitops.GitCodeNoRemote
-	gitCodeNoStash          = gitops.GitCodeNoStash
-	gitCodeNotGitHub        = gitops.GitCodeNotGitHub
-	gitCodeNothingStaged    = gitops.GitCodeNothingStaged
-	gitCodeNotPushed        = gitops.GitCodeNotPushed
-	gitCodeNotRepo          = gitops.GitCodeNotRepo
-	gitCodeNoUpstream       = gitops.GitCodeNoUpstream
-	gitCodeRejected         = gitops.GitCodeRejected
-	gitCodeStashConflicted  = gitops.GitCodeStashConflicted
-	gitCodeStashStale       = gitops.GitCodeStashStale
-	gitCodeStashUnsupported = gitops.GitCodeStashUnsupported
+	gitCodeConflict        = gitops.GitCodeConflict
+	gitCodeDetached        = gitops.GitCodeDetached
+	gitCodeHook            = gitops.GitCodeHook
+	gitCodeNoBranch        = gitops.GitCodeNoBranch
+	gitCodeNoStash         = gitops.GitCodeNoStash
+	gitCodeNotGitHub       = gitops.GitCodeNotGitHub
+	gitCodeNothingStaged   = gitops.GitCodeNothingStaged
+	gitCodeNotPushed       = gitops.GitCodeNotPushed
+	gitCodeNotRepo         = gitops.GitCodeNotRepo
+	gitCodeNoUpstream      = gitops.GitCodeNoUpstream
+	gitCodeRejected        = gitops.GitCodeRejected
+	gitCodeStashConflicted = gitops.GitCodeStashConflicted
+	gitCodeStashStale      = gitops.GitCodeStashStale
 )
 
 const maxDiffBytes = gitops.MaxDiffBytes
@@ -47,10 +40,6 @@ func gitCapped(ctx context.Context, dir string, limit int, args ...string) (stri
 }
 
 func clipGitOutput(s string) string { return gitops.ClipGitOutput(s) }
-
-func gitQuote(p string) string { return gitops.GitQuote(p) }
-
-func headerNames(line, path string) bool { return gitops.HeaderNames(line, path) }
 
 func hunkStart(start, count string) int { return gitops.HunkStart(start, count) }
 

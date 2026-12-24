@@ -215,15 +215,18 @@ func (c *Component) ToolScheduleStateSet(ctx context.Context, machine, session s
 		return "", err
 	}
 	items, ok := c.taskStateItems(ctx, machine, session)
-	if !ok || !currentTaskStateRun(items, input.RunKey) {
-		return "", fmt.Errorf("the run key must come from the current scheduled turn")
+	if !ok {
+		return "", fmt.Errorf("could not read the current scheduled turn. Retry when the conversation is available")
+	}
+	if !currentTaskStateRun(items, input.RunKey) {
+		return "", fmt.Errorf("the run key must come from the current scheduled turn. A supervision wake can continue an open run only while its prompt is still the latest scheduled prompt in recent history. Otherwise stage state on the next scheduled run with its new key")
 	}
 	c.sched.Mu.Lock()
 	defer c.sched.Mu.Unlock()
 	draft, ok := c.sched.StateDrafts[input.RunKey]
 	if !ok || (!draft.deadline.IsZero() && !c.scheduleNow().Before(draft.deadline)) {
 		delete(c.sched.StateDrafts, input.RunKey)
-		return "", fmt.Errorf("this scheduled run is no longer accepting state")
+		return "", fmt.Errorf("this scheduled run is no longer accepting state. A supervision wake cannot reopen it. Stage state on the next scheduled run")
 	}
 	draft.Machine, draft.Session, draft.Text = machine, session, *text
 	c.sched.StateDrafts[input.RunKey] = draft
@@ -557,15 +560,17 @@ func runPromptAnswered(items []proto.Item, key string) bool {
 }
 
 // currentRunEvidenceSlice returns the exact current-run slice. Queued or automated continuations stay in the turn;
-// a later ordinary user turn cuts it off so its answer can never authorize the earlier run.
+// a later ordinary user turn cuts it off. The boolean reports whether the slice reaches the latest item.
 func currentRunEvidenceSlice(items []proto.Item, key string) ([]proto.Item, bool) {
 	start, current := latestRunPrompt(items)
 	if start < 0 || current != key {
 		return nil, false
 	}
-	end := len(items)
 	for i := start + 1; i < len(items); i++ {
 		it := items[i]
+		if it.Role == "user" && it.Kind == proto.KindImage && !schedulewatch.IsToolResultMedia(it) && !it.Queued {
+			return items[start:i], false
+		}
 		if it.Role != "user" || it.Kind != proto.KindText || strings.TrimSpace(it.Text) == "" {
 			continue
 		}
@@ -576,17 +581,16 @@ func currentRunEvidenceSlice(items []proto.Item, key string) ([]proto.Item, bool
 		if source != nil && (source.Kind == proto.SourceConversation || source.Kind == proto.SourceSupervision) {
 			continue
 		}
-		end = i
-		break
+		return items[start:i], false
 	}
-	return items[start:end], true
+	return items[start:], true
 }
 
 // currentRunTerminalEvidence accepts merged automated continuations and normal replies without turn_duration, but
 // never borrows a later ordinary user turn's answer or end marker. It is a terminal boundary, not success by itself.
 func currentRunTerminalEvidence(items []proto.Item, key string) bool {
-	turn, ok := currentRunEvidenceSlice(items, key)
-	return ok && schedulewatch.RunHasTerminalOutput(turn, 0, TurnDurationKind)
+	turn, _ := currentRunEvidenceSlice(items, key)
+	return schedulewatch.RunHasTerminalOutput(turn, 0, TurnDurationKind)
 }
 
 // currentRunSuccessOutput adds upstream's strong output predicate to the exact current-run boundary. Placeholder,

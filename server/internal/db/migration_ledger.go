@@ -387,7 +387,7 @@ func (l MigrationLedger) Classify(p CompatibilityPolicy) (Compatibility, error) 
 
 // RequireMigrationCompatibility probes a standby's database without applying migrations.
 func RequireMigrationCompatibility(ctx context.Context, url string, policy CompatibilityPolicy) error {
-	d, err := Attach(ctx, url, HubSet)
+	d, err := Attach(ctx, url, HubSet, WithMaxConns(1))
 	if err != nil {
 		return err
 	}
@@ -423,7 +423,12 @@ func RequireExistingManagerCompatibility(ctx context.Context, url string, shared
 				return err
 			}
 		}
-		return ledger.RequireWritableAt(CurrentCompatibility(track), ledger.Generation(track))
+		policy := CurrentCompatibility(track)
+		if healthAuthorityClaimed(ledger) {
+			policy.Read.Max = HealthAuthorityDataGeneration
+			policy.Write.Max = HealthAuthorityDataGeneration
+		}
+		return ledger.RequireWritableAt(policy, ledger.Generation(track))
 	})
 }
 

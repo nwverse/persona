@@ -2,8 +2,10 @@ package taskapp
 
 import (
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -193,18 +195,26 @@ func FindingDropIDs(question string) ([]string, bool) {
 		return nil, false
 	}
 	parts := strings.Split(strings.TrimSuffix(rest, "?"), ",")
-	if len(parts) > maxFindingDropIDs {
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+	if !ValidFindingDropIDs(parts) {
 		return nil, false
 	}
-	ids := make([]string, 0, len(parts))
-	for _, part := range parts {
-		id := strings.TrimSpace(part)
-		if !ValidInvestigationFindingID(id) || slices.Contains(ids, id) {
-			return nil, false
-		}
-		ids = append(ids, id)
+	return parts, true
+}
+
+// ValidFindingDropIDs checks an exact, non-empty option scope without normalizing IDs.
+func ValidFindingDropIDs(ids []string) bool {
+	if len(ids) == 0 || len(ids) > maxFindingDropIDs {
+		return false
 	}
-	return ids, true
+	for i, id := range ids {
+		if !ValidInvestigationFindingID(id) || slices.Contains(ids[:i], id) {
+			return false
+		}
+	}
+	return true
 }
 
 // FindingDropNames recognizes a finding-drop question and names its findings for display.
@@ -214,13 +224,19 @@ func FindingDropNames(question string) (string, bool) {
 }
 
 // OwnerFindingDrop reports whether d is decision dropID, still in force, in which a verified
-// owner chose Drop with a reason for a question naming finding after it was reported at
-// reportedAt. One owner answer on a list covers each finding it names and no other.
+// owner dropped this finding after it was reported. Only legacy rows use the question
+// and English label. Never widen a stored scope by parsing the display text.
 func OwnerFindingDrop(d db.TodoDecisionRow, dropID, finding string, reportedAt time.Time) bool {
-	ids, ok := FindingDropIDs(d.Question)
-	return ok && slices.Contains(ids, finding) && d.ID == dropID && d.SupersededBy == "" &&
+	ids := d.DropsFindings
+	if ids == nil {
+		if d.Choice != "Drop" {
+			return false
+		}
+		ids, _ = FindingDropIDs(d.Question)
+	}
+	return ValidFindingDropIDs(ids) && slices.Contains(ids, finding) && d.ID == dropID && d.SupersededBy == "" &&
 		d.Source == db.DecisionManual && d.SourceMessage == FindingOwnerDecisionPrefix+d.ID &&
-		d.SourceMachine == "" && d.SourceSession == "" && d.Choice == "Drop" &&
+		d.SourceMachine == "" && d.SourceSession == "" && strings.TrimSpace(d.Choice) != "" &&
 		strings.TrimSpace(d.Reason) != "" && !d.CreatedAt.Before(reportedAt.Truncate(time.Microsecond))
 }
 
@@ -334,6 +350,32 @@ func CleanFindingDisposition(id, followUp string, followUps []string, waitTarget
 	return followUp, cleaned, waitTarget, done, drop, needsUser, count == 1, nil
 }
 
+// DecodeReportedFinding accepts alternate action names only at report ingress.
+// The ledger and the tool schema always use next.
+func DecodeReportedFinding(raw json.RawMessage, seen map[string]bool) (string, string, string, string, error) {
+	var f struct {
+		ID         string `json:"id"`
+		Summary    string `json:"summary"`
+		Next       string `json:"next"`
+		Source     string `json:"source"`
+		NextStep   string `json:"next_step"`
+		NextAction string `json:"next_action"`
+	}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return "", "", "", "", fmt.Errorf("findings require id, summary, next and source: %w", err)
+	}
+	for _, alias := range []string{f.NextStep, f.NextAction} {
+		if alias == "" {
+			continue
+		}
+		if f.Next != "" && strings.TrimSpace(f.Next) != strings.TrimSpace(alias) {
+			return "", "", "", "", fmt.Errorf("finding %q has conflicting next actions. Send only findings[].next", f.ID)
+		}
+		f.Next = alias
+	}
+	return CleanInvestigationFinding(f.ID, f.Summary, f.Next, f.Source, seen)
+}
+
 // CleanInvestigationFinding normalizes and validates one reported investigation finding.
 func CleanInvestigationFinding(id, summary, next, source string, seen map[string]bool) (string, string, string, string, error) {
 	id = strings.TrimSpace(id)
@@ -344,8 +386,107 @@ func CleanInvestigationFinding(id, summary, next, source string, seen map[string
 		return "", "", "", "", fmt.Errorf("a finding id must be 1–48 ASCII letters, digits, hyphens or underscores")
 	}
 	if seen[id] || summary == "" || next == "" || textfmt.Clip(next, 200) != next || source == "" {
-		return "", "", "", "", fmt.Errorf("finding %q needs a unique id, summary, next action up to 200 characters, and source", id)
+		return "", "", "", "", fmt.Errorf("finding %q needs a unique id, summary, next (the action, up to 200 characters), and source", id)
 	}
 	seen[id] = true
 	return id, summary, next, source, nil
+}
+
+// OwnerCancellationCard reports whether d is a verified card-backed owner decision
+// (either carrying agent machine/session provenance or a valid agentless ask receipt).
+func OwnerCancellationCard(d db.TodoDecisionRow, askPrefix, timeLayout string) bool {
+	if d.Source != db.DecisionCard || d.SourceMessage == "" {
+		return false
+	}
+	if d.SourceMachine != "" || d.SourceSession != "" {
+		return d.SourceMachine != "" && d.SourceSession != ""
+	}
+	asked, err := time.Parse(timeLayout, strings.TrimPrefix(d.AskID, askPrefix))
+	return err == nil && d.SourceMessage == d.AskID && d.AskID == askPrefix+asked.UTC().Format(timeLayout)
+}
+
+// LatestOwnerDecisionID returns the ID of the most recent owner-authored decision in rows.
+func LatestOwnerDecisionID(rows []db.TodoDecisionRow) string {
+	for i := len(rows) - 1; i >= 0; i-- {
+		if rows[i].Source == db.DecisionManual || rows[i].Source == db.DecisionCard || rows[i].Source == db.DecisionThread {
+			return rows[i].ID
+		}
+	}
+	return ""
+}
+
+// OwnerAbandonedDecisionActive reports whether recorded abandonment decision d still matches
+// a current, non-superseded decision in rows after reportedAt and any reopen timestamp.
+func OwnerAbandonedDecisionActive(d db.TodoDecisionRow, rows []db.TodoDecisionRow, reportedAt time.Time, reopenedAt *time.Time) bool {
+	if d.ID == "" || d.CreatedAt.Before(reportedAt.Truncate(time.Microsecond)) {
+		return false
+	}
+	if reopenedAt != nil && d.CreatedAt.Before(reopenedAt.Truncate(time.Microsecond)) {
+		return false
+	}
+	if d.Source == db.DecisionManual && d.SourceMachine != "" && d.SourceSession != "" && LatestOwnerDecisionID(rows) != d.ID {
+		return false
+	}
+	d.CreatedAt = d.CreatedAt.UTC()
+	return slices.ContainsFunc(rows, func(current db.TodoDecisionRow) bool {
+		current.CreatedAt = current.CreatedAt.UTC()
+		return reflect.DeepEqual(current, d) && current.SupersededBy == ""
+	})
+}
+
+// DeletedOwnerAbandonmentValid reports whether an archived abandonment marker matches the
+// recorded owner decision snapshot after the cancelled follow-up was deleted.
+func DeletedOwnerAbandonmentValid(d db.TodoDecisionRow, deletedDecisionID string, reportedAt time.Time) bool {
+	return deletedDecisionID != "" && d.ID == deletedDecisionID && d.SupersededBy == "" &&
+		strings.TrimSpace(d.Choice) != "" && !d.CreatedAt.Before(reportedAt.Truncate(time.Microsecond))
+}
+
+// FindOwnerCancellationDecision selects decision id from rows when it is a current,
+// non-superseded owner answer on todoID after createdAt and reopenedAt.
+func FindOwnerCancellationDecision(
+	rows []db.TodoDecisionRow, todoID, id, askPrefix, timeLayout string,
+	createdAt time.Time, reopenedAt *time.Time,
+	verifiedChat, verifiedAsk func(db.TodoDecisionRow) bool,
+) (db.TodoDecisionRow, bool) {
+	for _, d := range rows {
+		d.CreatedAt = d.CreatedAt.UTC()
+		if d.ID != id || d.TodoID != todoID || d.SupersededBy != "" || strings.TrimSpace(d.Choice) == "" ||
+			d.CreatedAt.Before(createdAt.Truncate(time.Microsecond)) || reopenedAt != nil && d.CreatedAt.Before(reopenedAt.Truncate(time.Microsecond)) {
+			continue
+		}
+		if OwnerCancellationCard(d, askPrefix, timeLayout) {
+			return d, true
+		}
+		if d.Source == db.DecisionManual && d.SourceMachine != "" && d.SourceSession != "" {
+			if LatestOwnerDecisionID(rows) == d.ID && verifiedChat != nil && verifiedChat(d) {
+				return d, true
+			}
+			continue
+		}
+		if d.Source != db.DecisionManual || d.SourceMachine != "" || d.SourceSession != "" {
+			continue
+		}
+		if strings.HasPrefix(d.SourceMessage, "inline-answer:") || verifiedAsk != nil && verifiedAsk(d) {
+			return d, true
+		}
+	}
+	return db.TodoDecisionRow{}, false
+}
+
+// FormatCloseoutBoundCriteria coalesces newly bound closeout criteria into a single feed summary
+// so closing a finding batch emits at most one timeline entry instead of one per criterion.
+func FormatCloseoutBoundCriteria(notes []string) string {
+	var cleaned []string
+	for _, note := range notes {
+		if s := textfmt.OneLine(note); s != "" {
+			cleaned = append(cleaned, s)
+		}
+	}
+	if len(cleaned) == 0 {
+		return ""
+	}
+	if len(cleaned) == 1 {
+		return textfmt.Clip(cleaned[0], 600)
+	}
+	return textfmt.Clip(fmt.Sprintf("(%d) %s", len(cleaned), strings.Join(cleaned, "; ")), 600)
 }

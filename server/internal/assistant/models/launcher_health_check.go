@@ -143,7 +143,7 @@ func (c *Component) StartLauncher(ctx context.Context, launcher string) string {
 	if launcher != "" {
 		return launcher
 	}
-	if b, err := c.ResolveModel(ctx, "agent.new"); err == nil {
+	if b, err := c.ResolveModel(ctx, AgentDefaultPurpose(ctx)); err == nil {
 		if name, ok := strings.CutPrefix(b.Provider, "launcher."); ok && name != "" {
 			return name
 		}
@@ -418,10 +418,10 @@ func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cf
 			if len(kept) == 0 {
 				delete(b.Recs, key)
 				delete(b.RecheckAt, key)
-				delete(b.RecheckAt, HealthKey(d.ID, r.Launcher))
+				b.deleteRecheckAtLocked(d.ID, r.Launcher)
 				for _, ep := range dropped {
 					if ep.Launcher != "" {
-						delete(b.RecheckAt, HealthKey(d.ID, ep.Launcher))
+						b.deleteRecheckAtLocked(d.ID, ep.Launcher)
 					}
 				}
 				removed = true
@@ -434,7 +434,7 @@ func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cf
 				}
 				for _, ep := range dropped {
 					if ep.Launcher != "" {
-						delete(b.RecheckAt, HealthKey(d.ID, ep.Launcher))
+						b.deleteRecheckAtLocked(d.ID, ep.Launcher)
 						delete(r.TransientMisses, ep.Launcher)
 					}
 				}
@@ -456,7 +456,7 @@ func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cf
 		if !slices.Contains(listed, r.Launcher) {
 			delete(b.Recs, key)
 			delete(b.RecheckAt, key)
-			delete(b.RecheckAt, HealthKey(d.ID, r.Launcher))
+			b.deleteRecheckAtLocked(d.ID, r.Launcher)
 			removed = true
 		}
 	}
@@ -718,13 +718,61 @@ func (c *Component) RecheckLauncherIf(ctx context.Context, machine, launcher str
 	}
 }
 
+func modelRecheckKey(machine, launcher, matchedKey string) string {
+	return HealthKey(machine, launcher) + "/" + matchedKey
+}
+
+func (b *healthBook) deleteRecheckAtLocked(machine, launcher string) {
+	base := HealthKey(machine, launcher)
+	delete(b.RecheckAt, base)
+	prefix := base + "/model:"
+	for k := range b.RecheckAt {
+		if strings.HasPrefix(k, prefix) {
+			delete(b.RecheckAt, k)
+		}
+	}
+}
+
+// recheckAgyModelQuotaNow runs or joins one single-flight on-demand probe for an active Antigravity
+// per-model usage limit, respecting HealthRecheckThrottle per (machine, launcher, matchedKey).
+func (c *Component) recheckAgyModelQuotaNow(ctx context.Context, machine, launcher, matchedKey, probeModel string) (res HealthResult, got, checked bool) {
+	limitModel := strings.TrimPrefix(matchedKey, "model:")
+	allow := func(cur LauncherHealth) bool {
+		if !cur.AgyQuota() || cur.State == HealthOK {
+			return false
+		}
+		if _, blocked := cur.AgyModelQuota(limitModel); !blocked {
+			return false
+		}
+		return time.Since(cur.agyModelCooldown(matchedKey).CheckedAt) >= HealthRecheckThrottle
+	}
+	key := modelRecheckKey(machine, launcher, matchedKey)
+	rc, run, observed := c.claimHealthRecheckKey(ctx, machine, launcher, key, HealthRecheckThrottle, allow)
+	if rc == nil {
+		return HealthResult{}, false, false
+	}
+	if run {
+		c.runHealthRecheckKey(ctx, machine, launcher, key, rc, false, observed, probeModel)
+	}
+	select {
+	case <-rc.done:
+		return rc.res, rc.got, true
+	case <-ctx.Done():
+		return HealthResult{}, false, false
+	}
+}
+
 // claimHealthRecheck reserves one probe for a failed start, detour, or conditional switch recheck.
 func (c *Component) claimHealthRecheck(ctx context.Context, machine, launcher string, minGap time.Duration, allow func(LauncherHealth) bool) (rc *HealthRecheck, run bool, observed *LauncherHealth) {
+	return c.claimHealthRecheckKey(ctx, machine, launcher, HealthKey(machine, launcher), minGap, allow)
+}
+
+func (c *Component) claimHealthRecheckKey(ctx context.Context, machine, launcher, key string, minGap time.Duration, allow func(LauncherHealth) bool) (rc *HealthRecheck, run bool, observed *LauncherHealth) {
 	var target healthTarget
 	if allow != nil {
 		target = c.ResolveHealthTarget(ctx, machine, launcher)
 	}
-	b, key := &c.health, HealthKey(machine, launcher)
+	b := &c.health
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
 	c.HealthLoadLocked(ctx)
@@ -753,13 +801,21 @@ func (c *Component) claimHealthRecheck(ctx context.Context, machine, launcher st
 
 // runHealthRecheck publishes the health result before releasing waiters.
 func (c *Component) runHealthRecheck(ctx context.Context, machine, launcher string, rc *HealthRecheck, recordFailure bool, observed *LauncherHealth) {
+	c.runHealthRecheckKey(ctx, machine, launcher, HealthKey(machine, launcher), rc, recordFailure, observed, "")
+}
+
+func (c *Component) runHealthRecheckKey(ctx context.Context, machine, launcher, key string, rc *HealthRecheck, recordFailure bool, observed *LauncherHealth, probeModel string) {
 	defer func() {
 		c.health.Mu.Lock()
-		delete(c.health.Recheck, HealthKey(machine, launcher))
+		delete(c.health.Recheck, key)
 		close(rc.done)
 		c.health.Mu.Unlock()
 	}()
-	rc.res, rc.got = c.ProbeLauncherHealth(ctx, machine, launcher)
+	if probeModel != "" {
+		rc.res, rc.got = c.ProbeLauncherHealth(ctx, machine, launcher, probeModel)
+	} else {
+		rc.res, rc.got = c.ProbeLauncherHealth(ctx, machine, launcher)
+	}
 	if rc.got && observed != nil {
 		rc.res.Observed = observed
 	}
@@ -848,6 +904,7 @@ func (c *Component) HealthLines(ctx context.Context, machine string) string {
 type LauncherWithHealth struct {
 	assistantwire.ConfiguredLauncher
 	Health                *launcherHealthView `json:"health,omitempty"`
+	AuthStatus            string              `json:"auth_status,omitempty"`
 	DefaultPermissionMode string              `json:"default_permission_mode,omitempty"`
 }
 
@@ -883,6 +940,9 @@ func (c *Component) WithHealth(ctx context.Context, machine string, list []assis
 			}
 			if r.State == HealthOK || r.Unusable() { // not a failure too old to count
 				v.Health = &launcherHealthView{State: r.State, Kind: r.Kind, Error: r.Error, CheckedAt: r.CheckedAt}
+				if r.State == HealthNotLoggedIn {
+					v.AuthStatus = assistantwire.LauncherAuthNotLoggedIn
+				}
 				if reset, limited := r.LimitReset(); limited {
 					v.Health.ResetsAt = &reset
 				}
@@ -905,7 +965,13 @@ func (c *Component) SignedInStandIn(ctx context.Context, machine, name string, l
 		return ""
 	}
 	now := time.Now()
-	if r, ok := c.LauncherHealth(ctx, machine, name); name == "" || !ok || !r.SignedOut(now) {
+	signedOut := false
+	if r, ok := c.LauncherHealth(ctx, machine, name); ok && r.SignedOut(now) {
+		signedOut = true
+	} else if e, ok := c.nativeAuth.getFresh(c.nativeAuthKeyFor(ctx, machine, name, ""), now); ok && e.state == assistantwire.LauncherAuthNotLoggedIn {
+		signedOut = true
+	}
+	if name == "" || !signedOut {
 		return ""
 	}
 	kind := ReplacementAgentKind(name, c.launcherKindOn(ctx, machine, name))
@@ -962,12 +1028,16 @@ type UnhealthyLauncher struct {
 func UnhealthyUnavailable(lang i18n.Lang, where string, left []UnhealthyLauncher) []UnavailableLauncher {
 	out := make([]UnavailableLauncher, 0, len(left))
 	for _, l := range left {
+		notLoggedIn := l.Record.State == HealthNotLoggedIn || l.Record.Kind == ErrKindNotLoggedIn
 		reason := i18n.T(lang, UnhealthyReasonKey(l.Record.Kind), i18n.Args{"machine": where})
-		if line := textfmt.Clip(textfmt.OneLine(l.Record.Error), unhealthyLineMax); line != "" {
+		if line := textfmt.Clip(textfmt.OneLine(l.Record.Error), unhealthyLineMax); line != "" && !(notLoggedIn && strings.EqualFold(line, "not logged in")) {
 			reason = i18n.T(lang, "assistant-model_pick.unhealthy_with_error", i18n.Args{"reason": reason, "error": line})
 		}
 		v := UnavailableLauncher{Name: l.Name, DisplayName: l.DisplayName, Kind: "launcher",
 			Agent: cmp.Or(l.AgentType, l.Agent), Code: UnavailableUnhealthy, Reason: reason}
+		if notLoggedIn {
+			v.AuthStatus = assistantwire.LauncherAuthNotLoggedIn
+		}
 		if reset, limited := l.Record.LimitReset(); limited {
 			v.ResetsAt = &reset
 		}

@@ -17,8 +17,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewsections"
 	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewtest"
 )
 
@@ -37,17 +38,17 @@ func TestShareOriginAndIndependentDispatcher(t *testing.T) {
 	cfg.dir = t.TempDir()
 	cfg.Sharing = &SharingConfig{PublicOrigin: "http://share.example.test:18661"}
 	h := &Hub{cfg: cfg}
-	if got, src, dedicated := h.sharingOriginTarget(); got != cfg.Sharing.PublicOrigin || src != "config" || !dedicated {
+	if got, src, dedicated := h.sharing().SharingOriginTarget(); got != cfg.Sharing.PublicOrigin || src != "config" || !dedicated {
 		t.Fatalf("same host different port = (%q, %q, %v), want (%q, config, true)", got, src, dedicated, cfg.Sharing.PublicOrigin)
 	}
 	// Explicit same-origin is allowed and runs in same-origin mode (non-share routes stay on the app).
 	cfg.PublicURL = cfg.Sharing.PublicOrigin
-	if got, src, dedicated := h.sharingOriginTarget(); got != cfg.Sharing.PublicOrigin || src != "config" || dedicated {
+	if got, src, dedicated := h.sharing().SharingOriginTarget(); got != cfg.Sharing.PublicOrigin || src != "config" || dedicated {
 		t.Fatalf("same origin config = (%q, %q, %v), want (%q, config, false)", got, src, dedicated, cfg.Sharing.PublicOrigin)
 	}
 	cfg.PublicURL = "http://share.example.test:18660"
 	called := 0
-	handler := h.sharingDispatcher(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called++; w.WriteHeader(204) }))
+	handler := h.sharing().SharingDispatcher(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called++; w.WriteHeader(204) }))
 	for _, p := range []string{"/", "/admin", "/api/v1/health", "/api/v1/auth/tokens", "/api/v1/ws", "/sw.js", "/manifest.webmanifest", "/share/invalid", "/share-assets/missing.js", "/public-share/index.html"} {
 		r := httptest.NewRequest("GET", "http://share.example.test:18661"+p, nil)
 		w := httptest.NewRecorder()
@@ -91,12 +92,12 @@ func TestShareDefaultSameOriginAndZeroCostProtections(t *testing.T) {
 
 	cfg := &Config{PublicURL: "https://app.example.test", dir: dir}
 	h := &Hub{cfg: cfg}
-	if got, src, dedicated := h.sharingOriginTarget(); got != "https://app.example.test" || src != "default" || dedicated {
+	if got, src, dedicated := h.sharing().SharingOriginTarget(); got != "https://app.example.test" || src != "default" || dedicated {
 		t.Fatalf("default sharing target = (%q, %q, %v), want (https://app.example.test, default, false)", got, src, dedicated)
 	}
 
 	called := 0
-	handler := h.sharingDispatcher(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called++; w.WriteHeader(http.StatusNoContent) }))
+	handler := h.sharing().SharingDispatcher(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called++; w.WriteHeader(http.StatusNoContent) }))
 
 	// Non-share app paths keep serving the authenticated app on the hub's own origin.
 	for _, p := range []string{"/", "/admin", "/api/v1/health", "/sw.js", "/manifest.webmanifest"} {
@@ -165,18 +166,18 @@ func TestShareDefaultSameOriginAndZeroCostProtections(t *testing.T) {
 		"https://router.home.arpa",
 	} {
 		ph := &Hub{cfg: &Config{PublicURL: raw, dir: dir}}
-		if got := ph.defaultSharingOrigin(); got != "" {
+		if got := ph.sharing().DefaultSharingOrigin(); got != "" {
 			t.Fatalf("defaultSharingOrigin(%q) = %q, want empty", raw, got)
 		}
-		if got := ph.sharingOrigin(); got != "" {
+		if got := ph.sharing().SharingOrigin(); got != "" {
 			t.Fatalf("sharingOrigin(%q) = %q, want empty", raw, got)
 		}
 	}
 	privateMode := &Hub{cfg: &Config{PublicURL: "https://app.example.test", dir: dir, Security: SecurityConfig{PrivateNetworkOnly: true}}}
-	if got := privateMode.defaultSharingOrigin(); got != "" {
+	if got := privateMode.sharing().DefaultSharingOrigin(); got != "" {
 		t.Fatalf("PrivateNetworkOnly defaultSharingOrigin = %q, want empty", got)
 	}
-	if got := privateMode.sharingOrigin(); got != "" {
+	if got := privateMode.sharing().SharingOrigin(); got != "" {
 		t.Fatalf("PrivateNetworkOnly sharingOrigin = %q, want empty", got)
 	}
 }
@@ -239,18 +240,6 @@ func TestShareIngressCannotBeFloodedShut(t *testing.T) {
 	}
 }
 
-func TestShareSourceKeyGroupsIPv6Prefix(t *testing.T) {
-	a := shareSourceKey("[2001:db8:1:2:aaaa::1]:443")
-	b := shareSourceKey("[2001:db8:1:2:bbbb::9]:443")
-	c := shareSourceKey("[2001:db8:1:3::1]:443")
-	if a != b || a == c {
-		t.Fatalf("IPv6 /64 grouping wrong: %q %q %q", a, b, c)
-	}
-	if shareSourceKey("192.0.2.4:1234") != "192.0.2.4" || shareSourceKey("[::ffff:192.0.2.4]:1") != "192.0.2.4" {
-		t.Fatal("IPv4 source key changed")
-	}
-}
-
 func TestShareOriginNormalizesUppercaseDefaultPort(t *testing.T) {
 	cases := []struct {
 		raw  string
@@ -279,7 +268,7 @@ func TestShareOriginNormalizesUppercaseDefaultPort(t *testing.T) {
 		}
 		h := &Hub{cfg: cfg}
 		want := publicshare.CanonicalOrigin(pair[1])
-		if got, src, dedicated := h.sharingOriginTarget(); got != want || src != "config" || dedicated {
+		if got, src, dedicated := h.sharing().SharingOriginTarget(); got != want || src != "config" || dedicated {
 			t.Fatalf("sharingOriginTarget() for PublicURL=%q PublicOrigin=%q = (%q, %q, %v), want (%q, config, false)", pair[0], pair[1], got, src, dedicated, want)
 		}
 	}
@@ -293,7 +282,7 @@ func TestShareOriginNormalizesUppercaseDefaultPort(t *testing.T) {
 	cfg.dir = t.TempDir()
 	h := &Hub{cfg: cfg}
 	called := 0
-	handler := h.sharingDispatcher(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := h.sharing().SharingDispatcher(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		called++
 		w.WriteHeader(http.StatusNoContent)
 	}))
@@ -311,7 +300,7 @@ func TestShareUnavailablePagesAndFavicons(t *testing.T) {
 		Sharing:   &SharingConfig{PublicOrigin: "https://share.example.com"},
 	}
 	h := &Hub{cfg: cfg}
-	handler := h.sharingDispatcher(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := h.sharing().SharingDispatcher(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 
@@ -402,6 +391,7 @@ func newTestReviewHub(t *testing.T) (*Hub, reviewtest.Fixture) {
 		store:  &fakeReviewHubStore{Memory: mem},
 		logger: log.New(io.Discard, "", 0),
 	}
+	setDefaultManagerFeatures(h, []string{"modules", "module.external-review"})
 	return h, reviewtest.Fixture{
 		Handler: withProtocol2(h.routes()), Token: h.cfg.Token, Store: mem,
 		Flush: func(window time.Duration) (int, error) {
@@ -416,7 +406,7 @@ func readOnlyReviewRoutes(hub *Hub) http.Handler {
 
 func reviewRoutesAs(hub *Hub, caller principal) http.Handler {
 	mux := http.NewServeMux()
-	hub.reviewOwnerRoutes(mux)
+	reviewshares.RegisterOwnerRoutes(mux, hub.reviewOwnerDeps())
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		ctx := context.WithValue(request.Context(), principalKey{}, caller)
 		mux.ServeHTTP(writer, request.WithContext(ctx))
@@ -424,10 +414,11 @@ func reviewRoutesAs(hub *Hub, caller principal) http.Handler {
 }
 
 func TestReviewOwnerRejectsPairedAndExtensionCredentials(t *testing.T) {
+	h := new(Hub)
+	setDefaultManagerFeatures(h, []string{"modules", "module.external-review"})
 	for _, caller := range []principal{{Role: roleFull, PairHash: "paired"}, {Role: roleFull, Extension: "extension"}} {
 		response := httptest.NewRecorder()
-		request := httptest.NewRequest(http.MethodGet, "/api/v1/review-shares", nil)
-		reviewRoutesAs(new(Hub), caller).ServeHTTP(response, request)
+		reviewRoutesAs(h, caller).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/v1/review-shares", nil))
 		if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "permission_denied") {
 			t.Fatalf("expected denial before store access, got %d %s", response.Code, response.Body)
 		}
@@ -509,6 +500,7 @@ func reviewManagers(t *testing.T) (*Hub, reviewtest.Fixture) {
 	hub, fixture := newTestReviewHub(t)
 	hub.cfg.Machines = []MachineConfig{{ID: "m-a"}, {ID: "m-b"}}
 	hub.devices.assign = map[string]string{"m-a": assistantwire.AssistantID, "m-b": "mgr-b"}
+	hub.bus.current["mgr-b"] = &busConn{presence: busPresence{ID: "mgr-b", Features: []string{"modules", "module.external-review"}}}
 	return hub, fixture
 }
 
@@ -528,6 +520,9 @@ func TestReviewSectionLabelsSeenAndPersistentEcho(t *testing.T) {
 	h.devices.assign = map[string]string{"m-1": assistantwire.AssistantID}
 	messages := reviewNotifications(t, h)
 	mgr, _ := connectInboxManager(t, h)
+	h.bus.mu.Lock()
+	h.bus.current[assistantwire.AssistantID].presence.Features = []string{"modules", "module.external-review"}
+	h.bus.mu.Unlock()
 	var gotQuiet assistantwire.HTTPRequest
 	mgr.mu.Lock()
 	mgr.http = func(_ context.Context, r assistantwire.HTTPRequest) (any, error) {
@@ -538,7 +533,7 @@ func TestReviewSectionLabelsSeenAndPersistentEcho(t *testing.T) {
 	}
 	mgr.mu.Unlock()
 
-	reviewtest.CheckEcho(t, fixture, reviewSectionLabels, messages, func() (assistantwire.InboxRound, assistantwire.HTTPRequest) {
+	reviewtest.CheckEcho(t, fixture, reviewsections.Labels, messages, func() (assistantwire.InboxRound, assistantwire.HTTPRequest) {
 		mgr.mu.Lock()
 		defer mgr.mu.Unlock()
 		if len(mgr.rounds) != 1 {
@@ -558,19 +553,13 @@ func TestOwnerReviewAssetEndpoint(t *testing.T) {
 	reviewtest.CheckOwnerAsset(t, fixture)
 }
 
+func TestExternalReviewPluginOptInGate(t *testing.T) {
+	h, fixture := newTestReviewHub(t)
+	h.cfg.Machines, h.devices.assign = []MachineConfig{{ID: "m-1"}}, map[string]string{"m-1": assistantwire.AssistantID}
+	reviewtest.CheckOptInGate(t, fixture, reviewNotifications(t, h), func(f []string) { setDefaultManagerFeatures(h, f) }, h.assistantAppCall)
+}
+
 func TestReviewDigestFitsByteBudgetAndDoesNotBlockNextBatch(t *testing.T) {
 	_, fixture := newTestReviewHub(t)
-	reviewtest.CheckByteBudget(t, fixture, db.ReviewSnapshot{
-		Title:    strings.Repeat("架构评审文档", 30),
-		Markdown: "# " + strings.Repeat("重要章节标题内容", 20),
-	}, db.ReviewComment{
-		SectionKey:   "sec-1",
-		SectionLabel: strings.Repeat("核心架构章节", 8),
-		AuthorName:   "评审者",
-		AuthorRole:   "reviewer",
-		Visibility:   "public",
-		QuoteText:    strings.Repeat("关键条款<&>", 10),
-		Body:         strings.Repeat("中文多字节意见<>\"", 40),
-		IPHash:       strings.Repeat("a", 64),
-	})
+	reviewtest.CheckDefaultByteBudget(t, fixture)
 }

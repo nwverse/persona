@@ -3,16 +3,17 @@
 // and runtime location / working directory ("About me" lives on MemoryPage).
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
+import { AssistantTimezone, useAssistantTimezone } from "../settings/AssistantTimezone";
 import { api, credentialOwner, errorText, isAbort, subscribeCredentialOwner } from "../../lib/api";
 import { mainRuntimeDetails, type MainExecution } from "../../lib/main-runtime";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
-import { useStore } from "../../lib/store";
 import { Button, Loading } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { PersonaAvatar, usePersona } from "../assistant/Persona";
 import { PersonaPicker } from "../assistant/PersonaPicker";
 import { ConfigurationManager } from "../settings/ConfigurationManager";
 import { ManagersSettings } from "../settings/ManagersSettings";
+import { AssistantMachineControl, useAssistantMachine, useAssistantMachines } from "../settings/AssistantMachine";
 import { Group, Pill, Row } from "../settings/SettingsParts";
 import { QuickStartSetupSection } from "./QuickStartSetupSection";
 
@@ -23,6 +24,7 @@ interface AssistantOverviewState {
   main_machine_id?: string;
   cwd?: string;
   timezone?: string;
+  timezone_picked?: boolean;
 }
 
 export interface AssistantPageProps {
@@ -59,7 +61,7 @@ function AssistantPageInner({
   const [execution, setExecution] = useState<MainExecution | null>(null);
   const [error, setError] = useState("");
   const persona = usePersona();
-  const machines = useStore((s) => s.machines);
+  const machines = useAssistantMachines(manager);
   const readAbort = useRef<AbortController | null>(null);
 
   const scopedApi: typeof api = useCallback(
@@ -71,14 +73,17 @@ function AssistantPageInner({
     [manager],
   );
 
+  const timezone = useAssistantTimezone(manager, scopedApi, setInfo);
+  const { startProfileRead } = timezone;
   const load = useCallback(() => {
     readAbort.current?.abort();
     const ac = new AbortController();
     readAbort.current = ac;
     setError("");
+    const accept = startProfileRead();
     scopedApi<AssistantOverviewState>("/assistant", { signal: ac.signal }).then(
       (r) => {
-        if (!ac.signal.aborted) setInfo(r);
+        if (!ac.signal.aborted) accept(r);
       },
       (e) => {
         if (!ac.signal.aborted && !isAbort(e)) setError(errorText(e));
@@ -92,13 +97,14 @@ function AssistantPageInner({
         if (!ac.signal.aborted) setExecution(null);
       },
     );
-  }, [scopedApi]);
+  }, [startProfileRead, scopedApi]);
 
   useEffect(() => {
     load();
     return () => readAbort.current?.abort();
   }, [load]);
 
+  const machineSave = useAssistantMachine({ manager, info, setInfo, scopedApi, setError, onSaved: load });
   const machine = machines.find((m) => m.id === info?.machine_id);
   const machineName = machine?.name || info?.machine_id || "";
   // A report routed through another node than the main chat's is not this main chat's.
@@ -160,10 +166,20 @@ function AssistantPageInner({
         <Row
           anchor="runs-on-machine"
           label={t("settings-assistantsettings.machine")}
-          hint={!machineName ? t("settings-assistantsettings.runs_on_none") : undefined}
+          hint={[
+            !machineName ? t("settings-assistantsettings.runs_on_none") : "",
+            machines.length > 0 ? t("settings-assistantsettings.machine_hint") : "",
+          ].filter(Boolean).join(" ") || undefined}
           wrapHint
+          stackOnNarrow={machines.length > 0}
         >
-          <span className="max-w-56 truncate">{machineName || t("settings-assistantsettings.machine_none")}</span>
+          <AssistantMachineControl
+            manager={manager}
+            info={info}
+            machines={machines}
+            saving={machineSave.saving}
+            onChange={(nextId) => void machineSave.save(nextId)}
+          />
         </Row>
         {runtime.place && (
           <Row label={t("settings-assistantsettings.main_place")}>
@@ -184,7 +200,7 @@ function AssistantPageInner({
             {info?.cwd || "~/.persona/assistant"}
           </span>
         </Row>
-        {info?.timezone && <Row label={t("settings-assistantsettings.timezone")}>{info.timezone}</Row>}
+        {info && <AssistantTimezone profile={info} timezone={timezone} />}
       </Group>
     </>
   );

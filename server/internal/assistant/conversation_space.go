@@ -50,6 +50,22 @@ func (b *convSpaceBook) learnLocked(id, space string) {
 	}
 }
 
+// conversationTopicNoteSpace notes the space machine's conversation id runs in: an assistant conversation's run space,
+// from its row as its machine lists it (listed), or the main conversation's. False when it is neither, and nothing
+// was noted.
+func (s *Service) conversationTopicNoteSpace(ctx context.Context, machine, id string, row proto.Session, listed bool) bool {
+	if listed && !row.LogicalPlaceholder && s.isAssistantRow(row) {
+		s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: machine, SessionID: id, Space: runSpace(row)}})
+		return true
+	}
+	cfg := s.settings(ctx)
+	if id == cfg.Main && machine == cfg.mainRouteMachine() {
+		s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: machine, SessionID: id, Space: ""}})
+		return true
+	}
+	return false
+}
+
 func (s *Service) noteConversationSpaces(ctx context.Context, rows []db.ConversationSpace) {
 	rows = slices.DeleteFunc(slices.Clone(rows), func(r db.ConversationSpace) bool {
 		return r.SessionID == "" || r.MachineID == "" || !s.trackKnown(ctx, r.Space)
@@ -96,6 +112,7 @@ func (s *Service) noteConversationSpaces(ctx context.Context, rows []db.Conversa
 		}
 	}
 	b.mu.Unlock()
+	s.fleet.told.Noted(toldHost{s}, fresh)
 	if written && durable {
 		s.invalidateSpaceCatalog()
 		s.adoptSpaceConversations(ctx, st, fresh)
@@ -297,6 +314,7 @@ func (s *Service) conversationSpacesListed(machine string, list []proto.Session)
 	start := !b.writing
 	b.writing = true
 	b.mu.Unlock()
+	s.fleet.told.Learned(toldHost{s}, rows)
 	if start {
 		go s.writeListedSpaces()
 	}
@@ -334,33 +352,8 @@ func (s *Service) notedSpaces(ctx context.Context, ids []string) map[string]stri
 }
 
 func (s *Service) readNotedSpaces(ctx context.Context, ids []string) (map[string]string, error) {
-	out := make(map[string]string, len(ids))
-	var miss []string
-	b := &s.convSpaces
-	b.mu.Lock()
-	for _, id := range ids {
-		if space, ok := b.known[id]; ok {
-			out[id] = space
-		} else {
-			miss = append(miss, id)
-		}
-	}
-	b.mu.Unlock()
-	st, ok := s.store().(conversationSpaceStore)
-	if !ok || len(miss) == 0 {
-		return out, nil
-	}
-	got, err := st.ConversationSpaces(ctx, miss)
-	if err != nil {
-		return out, err
-	}
-	b.mu.Lock()
-	for id, space := range got {
-		b.learnLocked(id, space)
-		out[id] = b.known[id]
-	}
-	b.mu.Unlock()
-	return out, nil
+	reader, _ := s.store().(spacework.NoteReader)
+	return spacework.Notes(ctx, ids, &s.convSpaces.known, &s.convSpaces.mu, reader)
 }
 
 // notedRefSpaces reads exact (machine, session) notes: the pair book first, one batch DB read for misses; it returns the read error so ResolveHandoffs fails closed rather than treating a failed read as no note.

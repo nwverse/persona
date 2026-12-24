@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"cmp"
+	"context"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/inboxtranslate"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
@@ -21,6 +23,7 @@ import (
 
 // inboxBook is the inbox's state.
 type inboxBook struct {
+	timings               inboxreconcile.Sessions
 	lang                  func() i18n.Lang // the user's language, for the reasons it writes on items (nil: the default)
 	larkAccount           int              // lark.account (InboxConfig.LarkAccount); zero is primary account 1
 	mu                    sync.Mutex
@@ -41,11 +44,11 @@ type inboxBook struct {
 	titling               sync.WaitGroup      // merged rows' titles being written (inbox_merge_title.go; tests wait for it)
 	handing               sync.Mutex          // one judge / agent pass at a time (inbox_agent.go)
 	handAgain             atomic.Bool         // a pass is asked for: the goroutine holding handing runs it (handInbox)
-	passHook              func()              // tests: runs as each pass starts
+	passHook, trHook      func()              // tests: pass start; translation pause before commit
 	waitHook              func()              // tests: replaces the poll sleep while suggestFrom waits for startup
 	workbenchDraftHook    func()              // tests: runs after Workbench generation and before its card item is reloaded
 	onDemandDraftSaveHook func()              // tests: runs after an on-demand draft save attempt, before its failure tombstone
-	translating           sync.Mutex          // one translation pass at a time (inboxtranslate_wire.go)
+	translating           sync.Mutex          // one translation pass at a time (inbox_collect.go)
 	replies               sync.Map            // item id -> *inboxReply: replies to one item, one at a time (inbox_triage.go)
 	handingOff            sync.Map            // item id -> *sync.Mutex: hand-offs of one item, one at a time (inbox_handoff.go)
 	botHandoff            sync.Mutex          // one pass forwarding explicit owner bot mentions to the main conversation
@@ -62,7 +65,7 @@ type inboxBook struct {
 	foldering             sync.Mutex // one folder pass at a time
 	cardSends             cardLocks  // a message card's id → the lock its "Send" holds (sendFromCard)
 	// translation is the translation component (internal/assistant/inboxtranslate), with the translations made and the
-	// replies being translated: inboxtranslate() reads it and makes it at its first use (inboxtranslate_wire.go).
+	// replies being translated: inboxtranslate() reads it and makes it at its first use (inbox_hub.go).
 	translation atomic.Pointer[inboxtranslate.Component]
 
 	// What the rounds and the hub's settings said of the sources (under srcMu, which is taken after mu when both
@@ -334,16 +337,20 @@ func (b *inboxBook) has(id string) bool {
 	return ok || b.batch != nil && b.batch.items[id] != nil
 }
 
-// add keeps an item a collection starts (from: the source it came from), under b.mu. A plugin connector's, while a
-// normal round runs, goes to the round's batch and enters the list once triaged (admitInbox).
-// Explicit recovery saves its selected items first so the scoped triage and handoff can find them.
+// Hold new candidates until the route is known. Only plugin items need model
+// admission. An urgent signal must be visible even during a slow route lookup.
 func (b *inboxBook) add(from string, it *InboxItem) {
-	if b.batch == nil || b.batch.only != nil || !b.fromExtension(from) {
-		b.publishItem(it.ID, it)
+	if b.batch != nil && !it.Urgent {
+		if b.batch.only == nil && b.fromExtension(from) {
+			b.batch.from[it.ID] = from
+		} else if !it.externalChecking {
+			b.publishItem(it.ID, it)
+			return
+		}
+		b.batch.stage(it)
 		return
 	}
-	b.batch.items[it.ID] = it
-	b.batch.from[it.ID] = from
+	b.publishItem(it.ID, it)
 }
 
 // readSource notes that the running round read a source: its held-back count is recomputed after the round.
@@ -383,4 +390,136 @@ func (s *Service) inboxChatTitle(feed string) string {
 		}
 	}
 	return ""
+}
+
+// What the Inbox tells a scheduled briefing's preflight (schedule_briefing_preflight.go) and web_publish origin checks,
+// read under the book's own lock so callers outside the Inbox never reach s.inbox directly.
+
+// inboxBookLoaded says whether what the database keeps has been read into the Inbox yet.
+func (s *Service) inboxBookLoaded() bool { return s.inbox.loaded.Load() }
+
+func (b *inboxBook) followingItemsLocked() []InboxItem {
+	var out []InboxItem
+	for _, it := range b.items {
+		if !it.open() {
+			continue
+		}
+		listed := it.listed()
+		if listed.Now != NowWaiting && listed.Now != NowFollowUpAsk && listed.Now != NowCheckDue {
+			continue
+		}
+		out = append(out, inboxread.Clone(listed))
+	}
+	return out
+}
+
+func (b *inboxBook) originAgentCopiesLocked() map[string]*InboxItem {
+	out := map[string]*InboxItem{}
+	for _, it := range b.items {
+		if it.Agent != nil && it.Agent.SessionID != "" {
+			cp := inboxread.Clone(*it)
+			out[it.Agent.SessionID] = &cp
+		}
+	}
+	return out
+}
+
+func (b *inboxBook) isGroupLocked(id string) bool {
+	it := b.items[id]
+	return it != nil && (it.Kind == KindGroup || it.Kind == KindMention || it.Lark != nil && it.Lark.IsGroup)
+}
+
+func (b *inboxBook) snapshotListedLocked(id string, now time.Time) (InboxItem, bool) {
+	it, ok := b.items[id]
+	if !ok || it.DoneAt != nil && it.DoneAt.Before(now.Add(-inboxKeepDone)) {
+		return InboxItem{}, false
+	}
+	return inboxread.Clone(it.listed()), true
+}
+
+func (b *inboxBook) snapshotShownLocked(id string) (InboxItem, bool) {
+	it, ok := b.items[id]
+	if !ok {
+		return InboxItem{}, false
+	}
+	if it.MergedInto != "" {
+		if sv := b.items[it.MergedInto]; sv != nil {
+			it = sv
+		}
+	}
+	return inboxread.Clone(it.shown()), true
+}
+
+// inboxHasBriefingUpdates says whether the Inbox has something a briefing would report: an open, shown item past the
+// noise tier that needs action, or that changed since since.
+func (s *Service) inboxHasBriefingUpdates(since time.Time) bool {
+	s.inbox.mu.Lock()
+	defer s.inbox.mu.Unlock()
+	for _, it := range s.inbox.items {
+		if it.open() && !it.VisibilityExcluded && it.Tier != TierNoise &&
+			(it.Tier == TierAction || !it.UpdatedAt.Before(since)) {
+			return true
+		}
+	}
+	return false
+}
+
+// inboxSessionLinked reports whether (machine, session) is linked to any Inbox item; fails closed on error.
+func (s *Service) inboxSessionLinked(ctx context.Context, machine, session string, assistant bool) (bool, error) {
+	if session == "" {
+		return false, nil
+	}
+	if err := s.inboxReady(ctx); err != nil {
+		return false, err
+	}
+	same := func(m string) bool { return machine == "" || m == "" || s.sameMachine(m, machine) }
+	s.inbox.mu.Lock()
+	defer s.inbox.mu.Unlock()
+	for _, it := range s.inbox.items {
+		if it == nil {
+			continue
+		}
+		if (it.Agent != nil && it.Agent.SessionID == session && same(it.Agent.MachineID)) ||
+			(it.Handling != nil && it.Handling.SessionID == session && same(it.Handling.MachineID)) {
+			return true, nil
+		}
+		for _, e := range it.Chain {
+			if (e.Kind == ChainAgent || e.Kind == ChainAgentStopped) && e.Link != nil && e.Link.SessionID == session && same(e.Link.MachineID) {
+				return true, nil
+			}
+		}
+		for _, ho := range it.Handoffs {
+			if !assistant && ho.SessionID == session && same(ho.MachineID) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// inboxSessionOwnership summarizes how an OriginInbox session relates to loaded Inbox items under s.inbox.mu.
+func (s *Service) inboxSessionOwnership(machine, sid, ref string) (hasOpen, openLooking, openFailed, hasPendingHandoff, hasDetachedOrOld bool) {
+	same := func(m string) bool { return machine == "" || m == "" || s.sameMachine(m, machine) }
+	s.inbox.mu.Lock()
+	defer s.inbox.mu.Unlock()
+	for _, it := range s.inbox.items {
+		if it == nil {
+			continue
+		}
+		var aSess, aMach, aState, hSess, hMach, hState string
+		var aWake, aLost bool
+		if it.Agent != nil {
+			aSess, aMach, aState, aWake, aLost = it.Agent.SessionID, it.Agent.MachineID, it.Agent.State, it.Agent.Wake, it.Agent.lost(sid)
+		}
+		if it.Handling != nil {
+			hSess, hMach, hState = it.Handling.SessionID, it.Handling.MachineID, it.Handling.State
+		}
+		o, l, f, p, d := inboxreconcile.ItemSessionOwnership(it.ID, it.open(), it.Agent != nil, aSess, aMach, aState, aWake, aLost,
+			it.Handling != nil, hSess, hMach, hState, it.Handoffs, sid, ref, same)
+		hasOpen, openLooking, openFailed, hasPendingHandoff, hasDetachedOrOld = hasOpen || o, openLooking || l, openFailed || f, hasPendingHandoff || p, hasDetachedOrOld || d
+	}
+	if !hasOpen && !hasPendingHandoff && ref != "" && s.inbox.items[ref] == nil {
+		hasDetachedOrOld = true
+	}
+	return hasOpen, openLooking, openFailed, hasPendingHandoff, hasDetachedOrOld
 }

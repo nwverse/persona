@@ -11,10 +11,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -35,7 +37,7 @@ const (
 	// routeOfferKeep: an offer nobody answered in this long is dropped.
 	routeOfferKeep = 7 * 24 * time.Hour
 	// leadersMost is the hard limit on leaders, the same for every way one is made (setLeaders, the owner's taps).
-	leadersMost = 20
+	leadersMost = 100
 )
 
 // routeLeader is a current leader as the model and the rules see it.
@@ -169,6 +171,9 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 	if id == cfg.BackgroundSupervisor {
 		return nil, errors.New("the background supervisor is built in: a direction is another side conversation")
 	}
+	if err := checkNotRouterRole(ctx, s, id, "a direction leader"); err != nil {
+		return nil, err
+	}
 	c, machine, ok := s.leaderCandidateSession(ctx, cfg, id)
 	if !ok {
 		return nil, fmt.Errorf("%s is not a Persona conversation on any computer of this assistant", id)
@@ -187,11 +192,14 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 	// a direction that exists.
 	added := false
 	if _, err := s.updateProfile(context.WithoutCancel(ctx), func(v *Settings, write settings.ProfileEdit) error {
-		if id == v.Main || id == v.BackgroundSupervisor {
+		if id == v.Main || id == v.BackgroundSupervisor || isRouterSessionRestricted(ctx, s, id) {
 			return convpins.ErrRole
 		}
 		var err error
 		added, err = convpins.Promote(ctx, write, &v.PinnedConversations, &v.Leaders, id, machine, leadersMost, s.sameMachine)
+		if err == nil && convpins.DropPlacement(&v.AgentConversations, id) {
+			added = true
+		}
 		return err
 	}, profileEditOptions{changed: &added}); err != nil {
 		return nil, err
@@ -289,15 +297,13 @@ func (s *Service) finishEndedDirection(ctx context.Context, id string) {
 	b.mu.Lock()
 	var cp *direction
 	if s.directionsLocked(ctx) {
-		record := b.m[id]
-		if record == nil {
-			now := b.clock()
-			record = &direction{At: now, EndedAt: &now}
-			b.m[id] = record
+		now := b.clock()
+		if b.m[id] == nil {
+			b.m[id] = &direction{At: now}
 		}
-		record.By = directionByUser
+		convpins.EndRecord(&b.m[id].EndedAt, &b.m[id].By, directionByUser, now)
 		s.saveDirectionsLocked(ctx)
-		copy := *record
+		copy := *b.m[id]
 		cp = &copy
 	}
 	b.mu.Unlock()
@@ -352,8 +358,7 @@ func (s *Service) preserveDirectionTitleLockedCopy(ctx context.Context, cfg Sett
 // Ending the direction or approving its removal from assistant.leaders authorizes the transfer.
 // Each task moves as it would through agent_transfer (transferTaskLocked). Its new assignment survives restarts,
 // its supervisor-held cards and queued signals follow it, and owner-escalated cards keep their state.
-// Making the same chat a direction again leaves those tasks with main.
-// Pinning and unpinning the chat never trigger a transfer.
+// Making the same chat a direction again leaves those tasks with main. Unpinning an active direction ends it too.
 //
 // Its open tasks are the ones whose ledger names id (planned by it, transferred to it, or assigned to it by hand) and
 // that are not closed for good: a failed start still waits on the owner (the To-dos SOP keeps it open). The ledger's
@@ -469,7 +474,25 @@ func (s *Service) routeRoutes() {
 		}
 		return "", "", "", false, nil
 	})
-	convpins.Register(s.handle, s.managerIdentity(), validSessionID, s.editPin)
+	convpins.RegisterAll(s.handle, s.managerIdentity(), validSessionID, s.editPin, func(ctx context.Context, id string, listed bool) (receipt assistantwire.ConversationPlacementReceipt, err error) {
+		var touched string
+		_, err = s.updateProfile(ctx, func(value *Settings, write settings.ProfileEdit) error {
+			value.PinnedConversations = value.normalizedPins()
+			value.AgentConversations = convpins.NormalizePlacements(value.AgentConversations, value.Main, value.BackgroundSupervisor, validSessionID)
+			receipt, touched, err = convpins.ApplyPlacementWithChannel(ctx, write, &value.AgentConversations, &value.PinnedConversations, s.supervisors(ctx).ActiveIDs(ctx), value.Main, value.BackgroundSupervisor, id, listed, false, s.sameMachine, func(id string) (string, string, string, error) {
+				return resolveEditableConversation(ctx, s, *value, id, convpins.ErrPlacementRole, convpins.ErrPlacementRole)
+			}, func(ref string) bool {
+				v, ok := s.pluginChannel(ctx, ref)
+				return ok && (v.Kind == channel.KindMention || v.EffectiveDefaultPurpose() == models.PurposeLarkAgent)
+			})
+			return err
+		}, profileEditOptions{changed: &receipt.Changed})
+		if err == nil {
+			cctx := context.WithoutCancel(ctx)
+			convpins.FinishPlacement(receipt.Changed, touched, func() { s.publishSnapshot(cctx, false) }, s.sessionsChanged)
+		}
+		return receipt, err
+	})
 	convpins.DirectionHandoffRoute(s.handle, validSessionID, func(ctx context.Context, id string, req assistantwire.DirectionHandoffRequest) (assistantwire.DirectionHandoffResponse, error) {
 		if err := s.repairDirectionLeaders(ctx); err != nil {
 			return assistantwire.DirectionHandoffResponse{}, err
@@ -478,53 +501,41 @@ func (s *Service) routeRoutes() {
 	})
 }
 
+func resolveEditableConversation(ctx context.Context, s *Service, value Settings, id string, outsideErr, ineligibleErr error) (string, string, string, error) {
+	direction, _, loaded := s.directionSnapshot(ctx, id)
+	cfg := s.effective(ctx, value)
+	readLogical := func() ([]db.LogicalConversation, error) {
+		l, _, err := s.logicalHistory().ReadLogicalIndex(false)
+		return l, err
+	}
+	lookup := func(machine string) (proto.Session, bool) {
+		if s.devs == nil {
+			return s.session(ctx, machine, id)
+		}
+		session, ok := s.devs.Session(machine, id)
+		host, known := s.fleetMachine(machine)
+		return convpins.ClassifyAssistant(session, ok && known, func() bool { return host.isAssistant(session) })
+	}
+	inspect := func(machine string, row proto.Session) (string, string, string, bool, bool, bool) {
+		_, guest, guestErr := s.guestOf(ctx, machine, id)
+		origin, ref, _, _, recorded, originErr := s.conversationOriginOf(ctx, machine, id)
+		origin, ref = convpins.EffectiveOrigin(row, origin, ref, recorded)
+		space, known := s.logicalHistory().ConversationRowSpace(ctx, row)
+		return origin, ref, space, guest, isMeetingRoomCwd(row.Cwd), known && originErr == nil && guestErr == nil
+	}
+	return convpins.ResolveConversation(id, cfg.MachineID, direction.MachineID, s.managerIdentity(), loaded, direction.Outside != nil, outsideErr, ineligibleErr, s.assistantMachines(ctx, cfg), readLogical, s.sameMachine, lookup, s.canonical, inspect)
+}
+
 func (s *Service) editPin(ctx context.Context, command convpins.Command) (receipt assistantwire.ConversationPinReceipt, err error) {
 	_, err = s.updateProfile(ctx, func(value *Settings, write settings.ProfileEdit) error {
 		value.PinnedConversations = value.normalizedPins()
 		receipt, err = command.Apply(ctx, write, &value.PinnedConversations, &value.Leaders, value.Main, value.BackgroundSupervisor, s.sameMachine, func(id string) (string, error) {
-			direction, _, loaded := s.directionSnapshot(ctx, id)
-			if !loaded {
-				return "", convpins.ErrUnavailable
-			}
-			if direction.Outside != nil {
-				return "", convpins.ErrRole
-			}
-			logical, _, err := s.logicalHistory().ReadLogicalIndex(false)
-			if err != nil {
-				return "", convpins.ErrUnavailable
-			}
-			cfg := s.effective(ctx, *value)
-			row, err := convpins.Target(id, cfg.MachineID, direction.MachineID, s.assistantMachines(ctx, cfg), logical, s.sameMachine, func(machine string) (proto.Session, bool) {
-				if s.devs == nil {
-					return s.session(ctx, machine, id)
-				}
-				session, ok := s.devs.Session(machine, id)
-				host, known := s.fleetMachine(machine)
-				if !ok || !known {
-					return proto.Session{}, false
-				}
-				// Target consumes the manager's Assistant classification, which raw device rows can lack.
-				session.Assistant = host.isAssistant(session) || session.LogicalPlaceholder && session.Assistant
-				return session, session.Assistant
-			})
-			if err != nil {
-				return "", err
-			}
-			machine := row.MachineID
-			_, guest, guestErr := s.guestOf(ctx, machine, id)
-			origin, ref, _, _, recorded, err := s.conversationOriginOf(ctx, machine, id)
-			space, known := s.logicalHistory().ConversationRowSpace(ctx, row)
-			if !known || err != nil || guestErr != nil {
-				return "", convpins.ErrUnavailable
-			}
-			if !recorded {
-				origin, ref = row.Origin, row.OriginRef
-			}
-			if guest || isMeetingRoomCwd(row.Cwd) || space != "" || !convpins.Eligible(row, s.managerIdentity(), origin, ref) {
-				return "", convpins.ErrMissing
-			}
-			return s.canonical(machine), nil
+			machine, _, _, err := resolveEditableConversation(ctx, s, *value, id, convpins.ErrRole, convpins.ErrMissing)
+			return machine, err
 		})
+		if err == nil && (receipt.Pinned || command.IsInternal()) && convpins.DropPlacement(&value.AgentConversations, string(receipt.ConversationID)) {
+			receipt.Changed = true
+		}
 		return err
 	}, profileEditOptions{changed: &receipt.Changed})
 	if err == nil {
@@ -550,22 +561,17 @@ func (h directionHandoffHost) ValidateSource(ctx context.Context, oldID string) 
 	s := h.s
 	seat, ok := s.activeSupervisor(ctx, oldID)
 	d, _, loaded := s.directionSnapshot(ctx, oldID)
-	if !ok || !seat.IsDirection() {
-		return "", "", "", false, convpins.ErrHandoffNotFound
-	}
-	if !loaded {
-		return "", "", "", false, convpins.ErrUnavailable
-	}
-	if d.Outside != nil || d.EndedAt != nil {
-		return "", "", "", false, convpins.ErrHandoffNotFound
+	if err := convpins.CheckHandoffSource(ok && seat.IsDirection(), loaded, d.Outside != nil, d.EndedAt != nil, false, false); err != nil {
+		return "", "", "", false, err
 	}
 	machine := s.directionMachine(ctx, s.settings(ctx), oldID)
 	foundMachine, c, found := s.findSession(ctx, oldID, machine)
 	if found {
 		machine = foundMachine
-		if c.Status == proto.StatusWorking || (c.Compaction != nil && c.Compaction.State == proto.CompactionRunning) {
-			return "", "", "", false, convpins.ErrHandoffBusy
-		}
+	}
+	busy := c.Status == proto.StatusWorking || (c.Compaction != nil && c.Compaction.State == proto.CompactionRunning)
+	if err := convpins.CheckHandoffSource(true, true, false, false, found, busy); err != nil {
+		return "", "", "", false, err
 	}
 	name := d.Name
 	if n := s.leaderNames(ctx, []string{oldID})[oldID]; n != "" && n != oldID {
@@ -576,20 +582,14 @@ func (h directionHandoffHost) ValidateSource(ctx context.Context, oldID string) 
 
 func (h directionHandoffHost) ReadContext(ctx context.Context, machine, oldID string) (string, []prompts.HandoffTurn, error) {
 	raw, err := h.s.prepareMainHandoff(ctx, machine, oldID)
-	recent := make([]prompts.HandoffTurn, len(raw.Recent))
-	for i, t := range raw.Recent {
-		recent[i] = prompts.HandoffTurn{Role: t.Role, Text: t.Text}
-	}
-	return raw.Summary, recent, err
+	return raw.Summary, convpins.HandoffTurns(len(raw.Recent), func(i int) (string, string) { return raw.Recent[i].Role, raw.Recent[i].Text }), err
 }
 
 func (h directionHandoffHost) ValidateTarget(ctx context.Context, oldID, targetID string) (string, string, string, error) {
 	s, cfg := h.s, h.s.settings(ctx)
-	if targetID == "" || targetID == oldID || targetID == cfg.Main || targetID == cfg.BackgroundSupervisor {
-		return "", "", "", convpins.ErrRole
-	}
-	if seat, ok := s.activeSupervisor(ctx, targetID); ok && (seat.IsDirection() || seat.IsSpace()) {
-		return "", "", "", convpins.ErrRole
+	seat, ok := s.activeSupervisor(ctx, targetID)
+	if err := convpins.CheckHandoffTargetID(oldID, targetID, cfg.Main, cfg.BackgroundSupervisor, ok && (seat.IsDirection() || seat.IsSpace())); err != nil {
+		return "", "", "", err
 	}
 	c, machine, ok := s.leaderCandidateSession(ctx, cfg, targetID)
 	if !ok || s.runtimeWithoutSupervisionPolicy(ctx, machine, targetID) {
@@ -794,7 +794,7 @@ func (h directionHandoffHost) TransferSupervision(ctx context.Context, oldID, ne
 					if m := s.todos.todos[cur.ID]; m != nil {
 						m.Origin = newID
 					}
-					s.todos.unlockMutated()
+					s.todos.unlockMutated(cur.ID)
 					s.todosChanged(ctx)
 				}
 				moved = true

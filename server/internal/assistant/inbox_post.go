@@ -87,7 +87,7 @@ func (s *Service) toolInboxPost(ctx context.Context, machine, self string, args 
 	default:
 		return "", fmt.Errorf("tier %q: use \"action\" (needs the user) or \"fyi\" (worth knowing)", a.Tier)
 	}
-	if pol := s.selfPolicy(ctx, self); s.justMeNow(machine, self) || pol.Redact || pol.HideFromExtensions {
+	if pol := s.selfPolicy(ctx, self); s.meetingHooks().JustMeNow(machine, self) || pol.Redact || pol.HideFromExtensions {
 		// Like notify_user: a meeting's side turn and a conversation of a private space put nothing where the lists
 		// (and the extensions that read them) can show it.
 		return "", errors.New("this conversation can't be put into the Inbox")
@@ -215,7 +215,8 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 				return
 			}
 			b.publishItem(it.ID, it)
-		} else if b.items[it.ID] == live && reflect.DeepEqual(*live, before) {
+		} else if b.items[it.ID] == live && live.timing == before.timing && reflect.DeepEqual(*live, before) {
+			// The identity check above keeps reflection out of distinct live timers.
 			*live = *it // publish the exact committed snapshot when no concurrent edit needs rebasing
 		} else if b.items[it.ID] == live {
 			// Rebase the committed post on the live item: notes added while IO
@@ -256,6 +257,7 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 // while the post's IO was pending (latest differs from before) stays the live row's; otherwise live keeps what the
 // post's apply gave it. A new unexported field of InboxItem belongs here (TestInboxPostRebaseCoversUnexportedFields).
 func rebaseInboxBookkeeping(live, before, latest *InboxItem) {
+	live.timing = latest.timing // Posting never starts a draft. The next version check retires a stale observation.
 	if !reflect.DeepEqual(latest.externalMoves, before.externalMoves) {
 		live.externalMoves = latest.externalMoves
 	}

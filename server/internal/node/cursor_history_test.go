@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historywire"
 )
@@ -159,9 +159,7 @@ func TestCursorHistoryListsCLIConversations(t *testing.T) {
 		[]byte(`{"cwd":"/src/app","hasConversation":true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.cursor.mu.Lock()
-	n.cursor.at = time.Time{}
-	n.cursor.mu.Unlock()
+	n.cursor.history.ResetScanTime()
 	if r := rowsByID(n.cursorOfflineRows(nil))[id]; r.Title != "CLI prompt" {
 		t.Fatalf("title from the first prompt: %q", r.Title)
 	}
@@ -233,27 +231,6 @@ func TestCursorHistoryItems(t *testing.T) {
 	}
 	if _, err := n.cursorItems(id, nil); rpcCode(err) != codeNotFound {
 		t.Fatalf("a deleted transcript: %v", err)
-	}
-}
-
-func TestCursorPrompt(t *testing.T) {
-	for _, c := range []struct {
-		in, text string
-		ts       time.Time
-	}{
-		{"plain", "plain", time.Time{}},
-		{"<user_query>\nhello\n</user_query>", "hello", time.Time{}},
-		{"<timestamp>Monday, Dec 7, 2026, 6:37 AM (UTC-5)</timestamp>\n<user_query>\nhi\nthere\n</user_query>", "hi\nthere",
-			time.Date(2026, 12, 7, 11, 37, 0, 0, time.UTC)},
-		{"<timestamp>Monday, Dec 7, 2026, 6:37 AM (UTC+5:30)</timestamp>\n<user_query>x</user_query>", "x",
-			time.Date(2026, 12, 7, 1, 7, 0, 0, time.UTC)},
-		{"<timestamp>Monday, Dec 7, 2026, 6:37 AM (UTC)</timestamp><user_query>x</user_query>", "x",
-			time.Date(2026, 12, 7, 6, 37, 0, 0, time.UTC)},
-	} {
-		text, ts := cursor.ECursorPrompt(c.in)
-		if text != c.text || !ts.Equal(c.ts) {
-			t.Errorf("cursorPrompt(%q) = %q, %v; want %q, %v", c.in, text, ts, c.text, c.ts)
-		}
 	}
 }
 

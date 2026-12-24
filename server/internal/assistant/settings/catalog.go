@@ -19,11 +19,13 @@ const (
 	AutoFreshSegmentKey          = "assistant.auto_fresh_segment"
 	ExtensionInstructionsModeKey = "assistant.extension_instructions_mode"
 	DiscoveredOptInKey           = "execution.discovered_opt_in"
+	LaunchersHiddenKey           = "launchers.hidden"
 	PromptWorkerSlimKey          = "assistant.prompt_worker_slim"
 	PromptRuntimeSlimKey         = "assistant.prompt_runtime_slim"
 	PromptContextDedupKey        = "assistant.prompt_context_dedup"
 	ParkWatchAutoApproveKey      = "assistant.park_watch_auto_approve"
 	DeliveryGateKey              = "assistant.delivery_gate"
+	ExternalDeployVerifiersKey   = "assistant.delivery.external_deploy_verifiers"
 	DoneNeedsDeliveryKey         = "assistant.done_needs_delivery"
 	CapabilityPinningKey         = "assistant.capability_pinning"
 	CapabilityUsageKey           = "assistant.capability_usage"
@@ -69,8 +71,12 @@ const (
 	UrgentCallAutoTighteningsKey      = "assistant.urgent_call.auto_tightenings"
 )
 
-// promptSlimTierNote ends the catalog entry of each prompt-slimming switch (autonomy.PromptSlimSetting).
+// promptSlimTierNote ends the catalog entry of each off-by-default prompt-slimming switch (autonomy.PromptSlimSetting).
 const promptSlimTierNote = " Always in effect while assistant.orchestration_policy is autonomous, which turns it on together with it whatever is stored; a tier change never rewrites the stored value, and under guided the stored value applies. get shows the effective value, its source and the stored value; set changes the stored value"
+
+// promptSlimDefaultOnTierNote ends the catalog entry of each default-on prompt-slimming switch
+// (autonomy.PromptSlimDefaultOnSetting).
+const promptSlimDefaultOnTierNote = " Always in effect while assistant.orchestration_policy is autonomous, whatever is stored; a tier change never rewrites the stored value, and under guided unset defaults to true while an explicit false turns it off. get shows the effective value, its source and the stored value; set changes the stored value"
 
 // ManagerEntry gives a manager setting its catalog description. The owner binds the key to the supported actions.
 func ManagerEntry(key string, actions []string) assistantwire.Setting {
@@ -84,6 +90,9 @@ func ManagerEntry(key string, actions []string) assistantwire.Setting {
 
 // CatalogKeys returns every key described by the manager settings catalog, sorted. It lets guards verify that each
 // catalog entry is actually bound to the settings tool instead of remaining catalog-only.
+// RequireOwnerAcceptanceKey makes every accepted task review wait for the owner's own Pass (#38708).
+const RequireOwnerAcceptanceKey = "tasks.require_owner_acceptance"
+
 func CatalogKeys() []string {
 	catalog := managerCatalog()
 	keys := make([]string, 0, len(catalog))
@@ -110,6 +119,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Title: "Shared Web code font",
 			About: "Code font in Appearance. Browser-specific overrides take precedence. Reopen terminals for the new font.",
 			Value: `{"preset":"jetbrains"} (choose one of ` + strings.Join(assistantwire.WebFontPresets("mono"), ", ") + `) or {"preset":"custom","family":"installed name"}`,
+		},
+		"assistant.switch_reference_handoff": {
+			Title: "Lightweight handoff when switching",
+			About: "When switching tools, computers or accounts without an explicit handoff choice, use recent conversation turns, open to-dos, workflow instructions and links to previous sessions. Skip saved summaries and summary generation. Turn off to restore the usual handoff without losing history.",
+			Value: "true or false (default false)",
 		},
 		"assistant.wait_until": {
 			Title: "Let Agents wait for external results",
@@ -163,12 +177,22 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		"assistant.outbound_privacy": {
 			Title: "Outbound privacy screening",
 			About: "how Persona checks content before using an existing external send authorization",
-			Value: `"rules_only", "model_only" or "rules_and_model" (default)`,
+			Value: `"off", "rules_only", "model_only" or "rules_and_model" (default)`,
 		},
 		"assistant.outbound_identity": {
 			Title: "Outward-message identity",
 			About: "default Lark message sender; bot preserves existing behavior; changing it never broadens a standing message grant",
 			Value: `"bot" or "user"; only supported identity-aware transports use this setting`,
+		},
+		OutboundUserConfirmKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_outbound_user_confirm"),
+			About: "on (the default): under autonomous orchestration, every message a gated command sends as the owner waits for " +
+				"the owner's card. off: a command that is exactly one send or reply, whose recipient and whole text the card could " +
+				"show, goes through the same autonomous checks as other command cards and leaves the same audit entry. Scripts, " +
+				"several calls in one command, text past the preview limit, mentions of everyone, comments, mail, reactions and " +
+				"every other outward write keep their card, and so does message_send as the owner. Only the owner can change this " +
+				"key: even in autonomous mode persona_settings asks for the owner's card",
+			Value: "true or false (default true)",
 		},
 		"assistant.outbound_voice_gate": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_outbound_voice_gate"),
@@ -208,9 +232,9 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		PromptRuntimeSlimKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_runtime_slim"),
-			About: "off by default; enable shorter Assistant instructions tailored to the active runtime. Applies when the conversation loads its instructions again." +
-				promptSlimTierNote,
-			Value: "true or false",
+			About: "on by default; use shorter Assistant instructions tailored to the active runtime (set false explicitly to opt out under guided). Applies when the conversation loads its instructions again." +
+				promptSlimDefaultOnTierNote,
+			Value: "true or false (default true)",
 		},
 		ExtensionInstructionsModeKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_extension_instructions_mode"),
@@ -255,6 +279,12 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"task badges, and the main conversation is told when one is done, waits for the user or fails instead; off: they notify like any agent. " +
 				"Applies to tasks opened from now on",
 			Value: "true or false",
+		},
+		"assistant.daemon_alert_targets": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_daemon_alert_targets"),
+			About: "Explicit conversation ids allowed to receive personad daemon-alert wake requests. Empty denies every alert. " +
+				"Only active, non-Space, non-outside direction supervisors are eligible; main, ordinary, guest, background, archived and side conversations are refused",
+			Value: "JSON array of conversation ids, or a comma-separated string",
 		},
 		"assistant.promise_check": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_promise_check"),
@@ -399,8 +429,9 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"tactical workflow scripts with concise principles, softening non-safety ceremony refusals into advisories, " +
 				"and surfacing unstarted backlog after task closeout; only the owner can enable it, directly in App or Web Settings " +
 				"with explicit confirmation, and it can never be escalated via persona_settings or any AI/MCP tool. Switching down " +
-				"to guided takes effect immediately. autonomous also turns on assistant.prompt_runtime_slim, assistant.prompt_context_dedup " +
-				"and assistant.prompt_worker_slim whatever they store, without rewriting them; under guided each applies as stored. " +
+				"to guided takes effect immediately. autonomous also keeps assistant.prompt_runtime_slim, assistant.prompt_context_dedup " +
+				"(both on by default when unset) and assistant.prompt_worker_slim (off by default when unset) on whatever they store, " +
+				"without rewriting them; under guided each applies its default when unset or its stored value when set. " +
 				"autonomous also gives the main conversation the direct prompt unless assistant.prompt_direct is stored false. " +
 				"The retired balanced tier model_led is accepted on write and saved as guided",
 			Value: "guided or autonomous (persona_settings may only set guided)",
@@ -633,6 +664,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"off: no global requirement. Stricter task commitments still apply. Tasks without code delivery are unaffected. Changes require owner confirmation.",
 			Value: "off, merged or live",
 		},
+		ExternalDeployVerifiersKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_external_deploy_verifiers"),
+			About: "Use installed deployment verifier extensions for live delivery reviews and to wait for external deployments. Live reviews require a single matching environment. External waits name their environment explicitly.",
+			Value: "true or false (default false)",
+		},
 		DoneNeedsDeliveryKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_done_needs_delivery"),
 			About: "Legacy alias for assistant.delivery_gate: true sets live, false sets off. Prefer assistant.delivery_gate for merged. Changes require owner confirmation.",
@@ -741,6 +777,15 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"assistant.load_all_tools=true still forces every tool direct. Applies at once: running conversations are " +
 				"sent their new tool list",
 			Value: "true or false",
+		},
+		"assistant.code_mode": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_code_mode"),
+			About: "off (the default): no code_exec aggregation tool is advertised. read: bounded scripts can call read-only tools. " +
+				"write: scripts can request one serialized write or prepare one exact multi-item plan, with the original tool's " +
+				"approval and audit path. primary: the same controlled write surface with the primary code-mode capability level. " +
+				"Only an owner, non-guest conversation on the full tool set gets it. A write that needs a person returns pending " +
+				"and ends the script. Applies from the next tool discovery.",
+			Value: `"off", "read", "write" or "primary" (legacy true means "read", false/null means "off")`,
 		},
 		"assistant.tool_folding_sensitive": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_tool_folding_sensitive"),
@@ -888,9 +933,9 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		PromptContextDedupKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_prompt_context_dedup"),
-			About: "off by default. On groups follow-up signals for the same task and skips repeating About Me notes when recovering after compaction." +
-				promptSlimTierNote,
-			Value: "true or false",
+			About: "on by default; groups follow-up signals for the same task and skips repeating About Me notes when recovering after compaction (set false explicitly to opt out under guided)." +
+				promptSlimDefaultOnTierNote,
+			Value: "true or false (default true)",
 		},
 		ScheduleConclusionRelayKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_schedule_conclusion_relay"),
@@ -914,6 +959,13 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"to all, false to off (withdrawing what was waiting once). Prefer assistant.auto_supervision_mode (all / outcomes / " +
 				"off). Applies at once",
 			Value: "true or false",
+		},
+		"tasks.require_owner_acceptance": {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_require_owner_acceptance"),
+			About: "off (the default): a supervisor's accepted review closes the task unless it asks the owner to check (user_check). " +
+				"on: every accepted review waits for the owner's own Pass, so no task closes without the owner seeing its result. " +
+				"Applies to reviews from now on",
+			Value: "true or false (default false)",
 		},
 		"inbox.todo_forward.enabled": {
 			Title: "Auto-forward PR/Issue Inbox events to the bound to-do's Agent",
@@ -1039,9 +1091,9 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		"assistant.urgent_relay": {
 			Title: "Urgent inter-conversation messages",
-			About: "off (the default): conversation_send messages keep standard FIFO queueing and the 2-minute post-user quiet wait. " +
-				"on: urgent and p0 conversation_send messages jump ahead of normal queued relays and skip the 2-minute quiet window; " +
-				"authorized interrupt: true requests (from main or carrying verified owner words) reuse native Interject preemption on " +
+			About: "off (the default): conversation_send messages keep standard FIFO queueing and no mid-turn interruption. " +
+				"on: main or verified-owner urgent and p0 messages jump ahead of routine queued relays, with aging to prevent starvation; " +
+				"authorized interrupt: true requests also reuse native Interject preemption on " +
 				"busy non-owner turns while keeping active owner turns protected. Applies from the next send",
 			Value: "true or false",
 		},
@@ -1142,6 +1194,12 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"are enabled on each computer for task_plan, a2a_send, and health checks; off by default, every enable/disable requires owner phone confirmation",
 			Value: `{"machine": computer ID or name from get, "launcher": discovered launcher name from get, "source": optional source to disambiguate, "enabled": true | false, "reason": optional note}`,
 		},
+		LaunchersHiddenKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_launcher"),
+			About: "launchers hidden from launcher lists and new-session pickers; add hides a launcher and remove restores it, " +
+				"while existing tasks that explicitly use it keep running; every change requires owner phone confirmation",
+			Value: `add or remove: "launcher name"`,
+		},
 		"assistant.admission": {
 			Title: "Execution Agent admission gate",
 			About: "the lines an execution Agent's start is checked against on every computer: enabled, load_per_core (hard gate skipped on macOS, where load per core stays a selection tie-breaker), min_memory_bytes (defaults to 4 GiB on macOS, 2.5 GiB on a non-macOS hub, 2 GiB elsewhere; explicit overrides always win), " +
@@ -1239,6 +1297,96 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"other conversations are unchanged. Applies from the next dispatched task; off is the one-step rollback.",
 			Value: "true or false (default false; requires assistant.memory_applicability)",
 		},
+		FeatureChannelKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_feature_channel"),
+			About: "Feature update channel for this assistant: stable (default), beta, or dev. Switching to beta or dev may enable trial features and requires owner confirmation.",
+			Value: `"stable", "beta", or "dev"`,
+		},
+		TimezoneKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_timezone"),
+			About: "IANA time zone name used for routines and time display (for example Asia/Shanghai or UTC). Empty string restores automatic device sync.",
+			Value: "IANA time zone string or empty string",
+		},
+		NextSuggestionsKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_next_suggestions"),
+			About: "Show AI-generated next-step reply suggestions at the end of assistant turns (default false).",
+			Value: "true or false",
+		},
+		WorkGuideKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_work_guide"),
+			About: "Enable the on-demand work guide and helper tools (default true).",
+			Value: "true or false",
+		},
+		RestartAutoResumeKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_restart_auto_resume"),
+			About: "Automatically resume supervised sessions interrupted by a manager or node restart (default false).",
+			Value: "true or false",
+		},
+		IdleCloseHoursKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_idle_close_hours"),
+			About: "Hours an idle Persona-started Agent waits before closing automatically (0 turns idle close off, default 12).",
+			Value: "integer 0 to 8760",
+		},
+		ArchiveClosedDaysKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_archive_closed_days"),
+			About: "Days a closed session waits before automatic archiving (0 turns auto-archive off, default 3).",
+			Value: "integer 0 to 3650",
+		},
+		StaleTodoUnstartedAfterMinutesKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_stale_todo_unstarted_after_minutes"),
+			About: "Minutes an unstarted to-do without a due date waits before the early stalled reminder (default 360).",
+			Value: "integer 1 to 10080",
+		},
+		ApprovalInlinePreviewKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_approval_inline_preview"),
+			About: "Show an inline content preview inside permission approval cards (default true).",
+			Value: "true or false",
+		},
+		ApprovalInlinePreviewMaxCharsKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_approval_inline_preview_max_chars"),
+			About: "Maximum characters shown in an approval card inline preview (0 resets to the default 8000).",
+			Value: "0 (default 8000) or integer 200 to 16000",
+		},
+		AgentAutoNamingKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_agent_auto_naming"),
+			About: "Automatically replace placeholder Agent session names with descriptive titles while keeping manual titles untouched (default true).",
+			Value: "true or false",
+		},
+		InboxTriageEnabledKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_inbox_triage_enabled"),
+			About: "Enable automatic Inbox AI sorting, judging, and recheck passes (default true).",
+			Value: "true or false",
+		},
+		InboxTranslateEnabledKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_inbox_translate_enabled"),
+			About: "Enable automatic Inbox translation passes; manual translation is unaffected (default true).",
+			Value: "true or false",
+		},
+		SchedulesPausedKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_schedules_paused"),
+			About: "Pause automatic due scheduled-task dispatches while keeping saved schedules intact (default false).",
+			Value: "true or false",
+		},
+		SupervisionDigestEnabledKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_supervision_digest_enabled"),
+			About: "Enable the unified routine supervision digest (default false).",
+			Value: "true or false",
+		},
+		SupervisionDirectionDenoiseKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_supervision_direction_denoise"),
+			About: "Fold duplicate routine notices across parallel tasks in one direction (default false).",
+			Value: "true or false",
+		},
+		SpendingCapSettingToolKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_spending_cap"),
+			About: "Global daily and monthly API spending limits and actions (Settings › Usage / Spending cap). Money-impacting hard red line: every change requires explicit owner confirmation.",
+			Value: "JSON SpendingCapPolicy object",
+		},
+		WorkflowBudgetSettingToolKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_workflow_budget"),
+			About: "Per-workflow turn, wall-clock, and cost budget limits (Settings › Automation / Workflow budget). Money/runaway hard red line: every change requires explicit owner confirmation.",
+			Value: "JSON WorkflowBudgetPolicy object",
+		},
 	}
 })
 
@@ -1301,6 +1449,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.conversation_topics_context":         "title_conversation_topics_context",
 	"assistant.conversation_topics_auto":            "title_conversation_topics_auto",
 	"assistant.main_tasks_quiet":                    "title_main_tasks_quiet",
+	"assistant.daemon_alert_targets":                "title_daemon_alert_targets",
 	"assistant.promise_check":                       "title_promise_check",
 	"assistant.supervised_tasks_quiet_unread":       "title_supervised_tasks_quiet_unread",
 	"assistant.idle_auto_compact":                   "title_idle_auto_compact",
@@ -1326,6 +1475,7 @@ var CardTitleKeys = map[string]string{
 	modapi.OwnerWordsTriageEnabledKey:               "owner_words_triage_title",
 	"assistant.start_requested_tasks":               "title_start_requested_tasks",
 	"assistant.launcher":                            "title_launcher",
+	LaunchersHiddenKey:                              "title_launcher",
 	"assistant.limit_fallbacks":                     "title_limit_fallbacks",
 	"assistant.rulebooks":                           "title_rulebooks",
 	"assistant.factbooks":                           "title_factbooks",
@@ -1335,6 +1485,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.recording_audio_days":                "title_recording_audio_days",
 	"assistant.recording_text_days":                 "title_recording_text_days",
 	DeliveryGateKey:                                 "title_delivery_gate",
+	ExternalDeployVerifiersKey:                      "title_external_deploy_verifiers",
 	DoneNeedsDeliveryKey:                            "title_done_needs_delivery",
 	"assistant.review_sample_percent":               "title_review_sample_percent",
 	"assistant.leaders":                             "title_leaders",
@@ -1348,6 +1499,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.tui_submit_confirm":                  "title_tui_submit_confirm",
 	"assistant.follow_defaults_across_agents":       "title_follow_defaults_across_agents",
 	"assistant.agent_tasks":                         "title_agent_tasks",
+	"assistant.switch_reference_handoff":            "title_switch_reference_handoff",
 	"assistant.wait_until":                          "title_wait_until",
 	"assistant.watch_stall_guard":                   "title_watch_stall_guard",
 	"assistant.watch_max_wait_minutes":              "title_watch_max_wait_minutes",
@@ -1360,6 +1512,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.handoff_requires_structure":          "title_handoff_requires_structure",
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
 	"assistant.memory_dreaming_leaders":             "title_memory_dreaming_leaders",
+	OutboundUserConfirmKey:                          "title_outbound_user_confirm",
 	"assistant.outbound_voice_gate":                 "title_outbound_voice_gate",
 	"assistant.outbound_compose_mode":               "title_outbound_compose_mode",
 	"assistant.outbound_doc_brief_mode":             "title_outbound_doc_brief_mode",
@@ -1373,6 +1526,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.auto_supervision_messages":           "title_auto_supervision_messages",
 	"assistant.auto_supervision_mode":               "title_auto_supervision_mode",
 	"inbox.todo_forward.enabled":                    "title_inbox_todo_forward",
+	"tasks.require_owner_acceptance":                "title_require_owner_acceptance",
 	"inbox.triage_cooldown_minutes":                 "title_inbox_triage_cooldown_minutes",
 	"inbox.recheck_minutes":                         "title_inbox_recheck_minutes",
 	"assistant.pr_events_route_to_agent":            "title_pr_events_route_to_agent",
@@ -1406,6 +1560,7 @@ var CardTitleKeys = map[string]string{
 	PromptDirectKey:                                 "title_prompt_direct",
 	"assistant.load_all_tools":                      "title_load_all_tools",
 	"assistant.tool_folding":                        "title_tool_folding",
+	"assistant.code_mode":                           "title_code_mode",
 	"assistant.tool_folding_sensitive":              "title_tool_folding_sensitive",
 	"assistant.meeting_transcription_default":       "title_meeting_transcription_default",
 	"assistant.meeting_attendance_default":          "title_meeting_attendance_default",

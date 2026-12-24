@@ -10,7 +10,7 @@ import { executionMachineId, isSwitchedMachine, machineWithHub } from "../../../
 import { createPortal } from "react-dom";
 import { ago, sessionDisplayTab, sessionTitle, sessionTitleDetail, shortPath, activityOf, tabLabel } from "../../../lib/format";
 import { useHerdrTabName } from "../../../lib/agents-display";
-import { appCommands, commandKeys, contextCommands, filterCommands, inboxHits, matchPaletteWords, orderGroups, palettePages, palettePlaces, parseQuery, placeHits, openPaletteWith, setPaletteQuery, terminalHits, usePalette, type InboxHit, type MachinePanes, type PaletteCommand, type PaletteContext, type PaletteNavPage, type PlaceHit, type PlaceInput, type TerminalHit } from "../../../lib/palette";
+import { appCommands, commandKeys, contextCommands, filterCommands, inboxHits, orderGroups, palettePages, palettePlaces, parseQuery, placeHits, openPaletteWith, setPaletteQuery, terminalHits, usePalette, type InboxHit, type MachinePanes, type PaletteCommand, type PaletteContext, type PaletteNavPage, type PlaceHit, type PlaceInput, type TerminalHit } from "../../../lib/palette";
 import { isDone, itemRoute, needFullInbox, useInbox, type InboxItem } from "../../../lib/inbox";
 import type { SidebarPrefs } from "../../../lib/sidebar-pages";
 import { useNavPages } from "../navigation/Sidebar";
@@ -18,16 +18,17 @@ import type { UIPlace } from "../../../lib/extension-ui-slots";
 import { toggleExtensionPanel } from "../../../lib/panel";
 import { NavPageIcon } from "../../extensions/NavPageIcon";
 import type { EvidenceSnippet } from "../../../lib/agent-chatlist-filter";
-import { storedValue } from "../../../lib/compatibility";
+import { useShownGrouping } from "../../../lib/agents-grouping";
 import { useScope } from "../../../lib/current-assistant";
 import { SESSIONS_LIST_FEATURE } from "../../../lib/session-list";
 import { supportsPagedAgents } from "../../../lib/runtime-list";
-import { SESSIONS_TODO_FEATURE } from "../../../lib/session-groups";
-import { GROUPING_KEY, pagedAgentList } from "../../../lib/sidebar-api";
+import { SESSIONS_TODO_FEATURE } from "../../../lib/session-groups-held";
+import { pagedAgentList } from "../../../lib/sidebar-api";
 import { filterAgentList } from "../../../lib/agent-list-filters";
 import { noteArchived } from "../../../lib/agent-archives";
 import { conversationPage } from "../../../lib/conversation-page";
 import { conversationTitle } from "../../assistant/conversations";
+import { chatMatch, personaChatMatch } from "../../../lib/chat-match";
 import { href, navigate, type Route } from "../../../lib/router";
 import { HOME_FEATURE } from "../../../lib/shell-entry";
 import { composing } from "../../../lib/send-history";
@@ -42,6 +43,9 @@ import type { AssistantInfo, Interaction, Machine, Session } from "../../../lib/
 import { AgentMark, SessionMark } from "../../../ui/AgentMark";
 import { CARD_OUT, EASE, EXIT_MS, IconButton, Kbd, toast, useExit } from "../../../ui/atoms";
 import { StatusMark } from "../../../ui/StatusMark";
+import { useLeftDraft } from "../../../lib/drafts";
+import { draftLine } from "../../../lib/row-line";
+import { SecondLine } from "../../../ui/SecondLine";
 import { Icon } from "../../../ui/icons";
 import { useEscapeClose, useModalFocus } from "../../../ui/overlay";
 import { useCloseOnBack } from "../../../lib/back-close";
@@ -96,6 +100,13 @@ const ROW_TITLE = "block truncate text-[13px] font-medium text-ink";
 const ROW_DETAIL = "block truncate text-[11.5px] text-ink-3";
 const ROW_END = "shrink-0 text-[11px] text-ink-3";
 
+/** A Persona chat's line under its title: the words left unsent in its box while some wait, as on its sidebar row
+ *  (#38161), else what it said last (`meta`). */
+function ChatDetail({ s, meta }: { s: Session; meta: string }) {
+  const draft = draftLine(useLeftDraft(`${s.machine_id}/${s.session_id}`));
+  return draft ? <SecondLine line={draft} draft className={ROW_DETAIL} /> : <span className={ROW_DETAIL}>{meta}</span>;
+}
+
 /** A group's heading above its first row ("Inbox", "Go to"), in a label's capitals; `asWritten`: one that holds a name
  *  (the pane's, the space's), which capitals would rewrite. */
 const groupHeadingClass = "px-2.5 pt-2 pb-1 text-[10.5px] font-medium tracking-[0.06em] text-ink-3";
@@ -135,11 +146,8 @@ function sections(items: Section[], listId: string): ReactNode[] {
  *  "New chat" for none), an Agent by its session's. */
 const chatTitle = (s: Session, persona: boolean, main = false, preferTab = false) => (main ? t("sidebar.main_chat") : persona ? conversationTitle(s) : sessionTitle(s, preferTab));
 
-/** A chat's match by its title (starting with what was typed 100, containing it 80), then every word in its folder,
- *  computer or last line (40): a Persona chat's, and an Agent's until lib/agent-search.ts has loaded. */
-function score(s: Session, q: string, machine: string, persona = false, preferTab = false): number {
-  return matchPaletteWords(chatTitle(s, persona, false, preferTab), q, [s.title, s.cwd, spaceLabel(s), s.slot_name, machine, s.last_text].join(" "));
-}
+/** An Agent's match until lib/agent-search.ts has loaded (lib/chat-match.ts). */
+const score = (s: Session, q: string, machine: string, preferTab = false) => chatMatch(s, q, chatTitle(s, false, false, preferTab), machine);
 
 const HOME: Route = { name: "home" };
 const NO_INTERACTIONS: Interaction[] = [];
@@ -408,6 +416,7 @@ function DefaultPaletteSources(props: PaletteProps) {
   const defaultFeatures = useStore((s) => s.features);
   const defaultTodosSupported = useStore((s) => s.todosSupported);
   const several = useScope().several;
+  const { grouping: shownGrouping } = useShownGrouping();
   const defaultBindings = useBindings();
   const defaultInboxItems = useInbox((s) => s.fullPending ? [] : s.items, false);
   const { all: defaultPages, prefs: sidebarPrefs, sidePanels: defaultSidePanels } = useNavPages(false);
@@ -419,7 +428,7 @@ function DefaultPaletteSources(props: PaletteProps) {
     byTodo: features.includes(SESSIONS_TODO_FEATURE),
     todosSupported,
     pins,
-    stored: storedValue(GROUPING_KEY),
+    stored: shownGrouping,
     several,
   });
   const hasControlledQuery = props.query !== undefined;
@@ -807,7 +816,7 @@ function PaletteView({
     // an Agent as the list's search found it: its operators, then its name, its project or computer, what is inside it
     const ctx = { machines: machines as Machine[], pins, interactions: interactions as Interaction[], now: Date.now() };
     for (const s of sessions) {
-      const found = agentSearch ? agentSearch.agentSearchHit(s, text, ctx, preferTab) : { score: score(s, query, machineWithHub(s.machine_id, machines as Machine[]), false, preferTab), snippet: undefined };
+      const found = agentSearch ? agentSearch.agentSearchHit(s, text, ctx, preferTab) : { score: score(s, query, machineWithHub(s.machine_id, machines as Machine[]), preferTab), snippet: undefined };
       if (found.score) out.push({ key: `s:${runtimeSearchKey(s)}`, s, to: { name: "session", mid: s.machine_id, sid: s.session_id }, score: found.score + (activityOf(s) === "offline" ? 0 : 5), evidence: found.snippet });
     }
     // The server's grouped matches and evidence are never matched again against truncated summaries.
@@ -816,7 +825,7 @@ function PaletteView({
     out = merged?.hits ?? out;
     for (const s of operators ? [] : assistant?.conversations ?? []) {
       if (isAside(s)) continue; // in its parent's Side sessions panel only
-      const sc = Math.max(score(s, query, "persona", true), s.session_id === assistant?.main ? matchPaletteWords(t("sidebar.main_chat"), query, "") : 0);
+      const sc = personaChatMatch(s, query, s.session_id === assistant?.main);
       if (sc) out.push({ key: `j:${s.session_id}`, s, to: conversationRouteFor(s), assistant: true, score: sc });
     }
     // what the manager found: a chat found by a message opens at it (not one found by its title); one not listed here
@@ -1275,6 +1284,8 @@ function PaletteView({
                     <span className={ROW_DETAIL} data-said>
                       {(found.marks?.(h.said.snippet, h.said.ranges, phone ? "phone" : "wide") ?? [[h.said.snippet, false] as [string, boolean]]).map(([words, match], k) => (match ? <mark key={k} className="rounded-[3px] bg-accent-tint text-ink">{words}</mark> : <span key={k}>{words}</span>))}
                     </span>
+                  ) : h.assistant ? (
+                    <ChatDetail s={h.s} meta={meta} />
                   ) : (
                     <span className={ROW_DETAIL}>{meta}</span>
                   )}

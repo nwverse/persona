@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestSegmentStarredItemIDs(t *testing.T) {
@@ -45,6 +46,60 @@ func (s inputStore) LogicalConversation(context.Context, string, string) (*db.Lo
 	return s.conv, nil
 }
 
+type conversationReadHost struct{ fakeHost }
+
+func (conversationReadHost) LogicalConversation(ctx context.Context, st ports.LogicalConversationStore, machine, session string) (*db.LogicalConversation, error) {
+	if machine != "origin" || session != "logical" {
+		return nil, errors.New("unexpected logical conversation")
+	}
+	return st.LogicalConversation(ctx, machine, session)
+}
+
+func TestReadConversationSegments(t *testing.T) {
+	base := platformtest.NewBase(t)
+	s := New(conversationReadHost{fakeHost{base}}, nil)
+	c := proto.Session{MachineID: "origin", SessionID: "logical", Agent: "codex"}
+	base.HandleCalls(func(_ context.Context, machine, method string, params any) (any, error) {
+		p := params.(map[string]any)
+		if machine != c.MachineID || method != assistantwire.DeviceSessionItems || p["session_id"] != c.SessionID || p["turns"] != 2 || p["lazy_images"] != true {
+			t.Fatalf("transcript request: %s %s %v", machine, method, p)
+		}
+		return json.RawMessage(`{"items":[{"text":"answer"}]}`), nil
+	})
+	store := &struct {
+		*platformtest.MemStore
+		ports.LogicalConversationStore
+	}{base.MemStore(), unreadStore{}}
+	base.SetStore(store)
+	read := func(include bool, want string) {
+		t.Helper()
+		items, notice, got, err := s.ReadConversation(t.Context(), c, 0, include, "", "")
+		if err != nil || len(items) != 1 || items[0].Text != "answer" || got != want || notice != "" {
+			t.Fatalf("items=%v notice=%q segments=%q err=%v, want %q", items, notice, got, err, want)
+		}
+	}
+	read(false, "")
+	if _, _, got, err := s.ReadConversation(t.Context(), c, 0, true, "", ""); !errors.Is(err, errStoreRead) || got != "" {
+		t.Fatalf("store error replaced with a synthetic segment: %q, %v", got, err)
+	}
+	store.LogicalConversationStore = inputStore{}
+	read(true, "\n\n"+`{"segments":[{"ordinal":1,"state":"active","machine_id":"origin","session_id":"logical","engine":"codex"}]}`)
+
+	conv := &db.LogicalConversation{Epoch: 7, Segments: []logwire.Segment{
+		{Ordinal: 2, State: "active", MachineID: "other", SessionID: "next", Engine: "codex", Launcher: "work", Model: "large"},
+		{Ordinal: 1, State: "retired", MachineID: "origin", SessionID: "first", Engine: "claude", SourceHistory: "private"},
+	}}
+	store.LogicalConversationStore = inputStore{conv: conv}
+	const segments = `"segments":[{"ordinal":1,"state":"retired","machine_id":"origin","session_id":"first","engine":"claude"},` +
+		`{"ordinal":2,"state":"active","machine_id":"other","session_id":"next","engine":"codex","launcher":"work","model":"large"}]}`
+	read(true, "\n\n"+`{"epoch":7,`+segments)
+	conv.ClearFloorOrdinal = 2
+	read(true, "\n\n"+`{"epoch":7,"clear_floor_ordinal":2,`+segments)
+	if conv.Segments[0].Ordinal != 2 {
+		t.Fatal("read reordered the store's segments")
+	}
+}
+
 type frozenInputHost struct {
 	fakeHost
 	t *testing.T
@@ -63,6 +118,34 @@ func (h frozenInputHost) HistoryAnswer(ctx context.Context, _, _ string, raw jso
 	}
 	// An older source can ignore before_seq and return a position in its private tail.
 	return json.RawMessage(`{"total":2,"inputs":[{"id":"reply","seq":2},{"id":"late","seq":3}]}`), true, nil
+}
+
+// goneTranscriptHost answers a retired segment only from its truncated stored rows; the transcript itself is gone.
+type goneTranscriptHost struct{ fakeHost }
+
+func (goneTranscriptHost) MissingTranscript(err error) bool { return IsMissingTranscriptErr(err) }
+
+func (goneTranscriptHost) HistoryAnswer(ctx context.Context, _, _ string, _ json.RawMessage) (json.RawMessage, bool, error) {
+	if !db.TruncatedNavigation(ctx) {
+		return nil, true, &rpc.Error{Code: codeSessionNotFound, Message: "transcript not found"}
+	}
+	return json.RawMessage(`{"total":1,"inputs":[{"id":"ask","seq":1}]}`), true, nil
+}
+
+func TestUserInputsOfARetiredSegmentWithoutItsTranscript(t *testing.T) {
+	conv := &db.LogicalConversation{Segments: []logwire.Segment{
+		{ID: "one", Ordinal: 1, State: "retired", SessionID: "old", FrozenEnd: new(2)},
+	}}
+	c := New(goneTranscriptHost{fakeHost{platformtest.NewBase(t)}}, nil)
+	raw, err := c.logicalUserInputs(t.Context(), inputStore{conv: conv}, conv, durablehistory.Params{MetaOnly: true})
+	var got proto.UserInputIndex
+	if err != nil || json.Unmarshal(raw, &got) != nil || got.Total != 1 || got.Inputs[0].Seq != 1 {
+		t.Fatalf("index %s, err %v; want the stored position", raw, err)
+	}
+	conv.Segments[0].FrozenEnd, conv.Segments[0].State = nil, "active"
+	if _, err := c.logicalUserInputs(t.Context(), inputStore{conv: conv}, conv, durablehistory.Params{MetaOnly: true}); err == nil {
+		t.Fatal("a live segment without its transcript must stay an error")
+	}
 }
 
 func TestStarredInputsStopAtFrozenEnd(t *testing.T) {
@@ -171,6 +254,90 @@ func logicalPageJSON(history string, from, to int, items []proto.Item) string {
 
 func (narrowPageHost) Handoff(_ string, recent []prompts.HandoffTurn, _ bool) (json.RawMessage, error) {
 	return json.Marshal(recent)
+}
+
+func TestHandoffSkipsWholeBackgroundRoundsBeforeClipping(t *testing.T) {
+	conv := &db.LogicalConversation{
+		MachineID: "server", SessionID: "main-chat", History: "logical:h1",
+		Segments: []logwire.Segment{{ID: "one", Ordinal: 1, MachineID: "server", SessionID: "live", Engine: "codex", SourceHistory: "h1", State: "active"}},
+	}
+	const pair = "@[/.persona-snapshot]@[/.persona-snapshot (editor contents)]"
+	noise := strings.Repeat("noise ", segmentrotate.RecentTotalMaxBytes)
+	items := []proto.Item{
+		{ID: "u1", Seq: 1, Kind: proto.KindText, Role: "user", Text: "Check @[report.pdf]" + pair},
+		{ID: "a1", Seq: 2, Kind: proto.KindText, Role: "assistant", Text: "Ready"},
+		{ID: "u2", Seq: 3, Kind: proto.KindText, Role: "user", Text: noise, Source: &proto.MessageSource{Kind: proto.SourcePatrol}},
+		{ID: "a2", Seq: 4, Kind: proto.KindText, Role: "assistant", Text: noise},
+		{ID: "u3", Seq: 5, Kind: proto.KindText, Role: "user", Text: "<persona-supervision level=\"triage\" />\n" + noise},
+		{ID: "a3", Seq: 6, Kind: proto.KindText, Role: "assistant", Text: noise},
+		{ID: "u4", Seq: 7, Kind: proto.KindText, Role: "user", Text: "Keep @[/.persona-snapshot] here. Continue@[/.persona-snapshot]"},
+	}
+	host := narrowPageHost{fakeHost{platformtest.NewBase(t)}, map[string]string{}}
+	component, st := New(host, nil), &narrowLogicalStore{conv: conv}
+	read := func(items []proto.Item) []prompts.HandoffTurn {
+		t.Helper()
+		host.pages["live"] = logicalPageJSON("h1", 0, items[len(items)-1].Seq, items)
+		raw, err := component.Call(t.Context(), st, conv, assistantwire.DeviceAssistantHandoff, json.RawMessage(`{"skip_background":true,"reference_only":true}`))
+		var turns []prompts.HandoffTurn
+		if err != nil || json.Unmarshal(raw, &turns) != nil {
+			t.Fatalf("handoff: %s (%v)", raw, err)
+		}
+		return turns
+	}
+	want := []prompts.HandoffTurn{{Role: "user", Text: "Check @[report.pdf]"}, {Role: "assistant", Text: "Ready"}, {Role: "user", Text: "Keep @[/.persona-snapshot] here. Continue"}}
+	if got := read(items); !slices.Equal(got, want) {
+		t.Fatalf("recent turns: %+v", got)
+	}
+	if got := read(items[2:6]); len(got) != 0 {
+		t.Fatalf("background-only handoff: %+v", got)
+	}
+}
+
+type referenceHost struct {
+	fakeHost
+	t *testing.T
+}
+
+func (h referenceHost) HistoryAnswer(_ context.Context, machine, method string, raw json.RawMessage) (json.RawMessage, bool, error) {
+	var p struct {
+		Session       string `json:"session_id"`
+		ReferenceOnly bool   `json:"reference_only"`
+	}
+	if json.Unmarshal(raw, &p) != nil || !p.ReferenceOnly || method != assistantwire.DeviceAssistantHandoff || machine != "local" || p.Session != "alias" {
+		h.t.Fatalf("unexpected lookup on %s: %s %s", machine, method, raw)
+	}
+	return json.RawMessage(`{"native_session_id":"native","transcript_path":"/example/older.jsonl","summary":"stale"}`), true, nil
+}
+
+func TestHandoffHistoryFloorAndMachine(t *testing.T) {
+	active := logwire.Segment{Ordinal: 8, State: "active", MachineID: "local", SessionID: "current", Engine: "codex"}
+	conv := &db.LogicalConversation{Segments: []logwire.Segment{
+		{Ordinal: 1, State: "retired", MachineID: "local", SessionID: "too-old"},
+		{Ordinal: 2, State: "retired", MachineID: "remote", SessionID: "two", Engine: "codex"},
+		{Ordinal: 3, State: "retired", MachineID: "remote", SessionID: "three", Engine: "codex"},
+		{Ordinal: 4, State: "prepared", MachineID: "local", SessionID: "uncommitted"},
+		{Ordinal: 5, State: "retired", MachineID: "remote", SessionID: "agy-five", Engine: "agy"},
+		{Ordinal: 6, State: "retired", MachineID: "local", SessionID: "alias", Engine: "claude"},
+		active,
+	}}
+	component := New(referenceHost{fakeHost{platformtest.NewBase(t)}, t}, nil)
+	want := []prompts.EngineHandoffTranscript{
+		{Engine: "claude", Session: "native", Path: "/example/older.jsonl"},
+		{Engine: "agy", Session: "five"},
+		{Engine: "codex", Session: "three"},
+		{Engine: "codex", Session: "two"},
+	}
+	if got := component.OlderReferences(t.Context(), conv, active, "local"); !slices.Equal(got, want) {
+		t.Fatalf("older sessions: %+v", got)
+	}
+	conv.ClearFloorOrdinal = 5
+	if got := component.OlderReferences(t.Context(), conv, active, "local"); !slices.Equal(got, want[:2]) {
+		t.Fatalf("post-clear sessions: %+v", got)
+	}
+	want[0] = prompts.EngineHandoffTranscript{Engine: "claude", Session: "alias"}
+	if got := component.OlderReferences(t.Context(), conv, active, "remote"); !slices.Equal(got, want[:2]) {
+		t.Fatalf("cross-machine sessions: %+v", got)
+	}
 }
 
 func TestAgyHandoffUserText(t *testing.T) {

@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
+	"github.com/nwverse/persona/server/internal/assistant/trackdispatch"
 	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -44,7 +46,7 @@ func msOr(ms int64, def time.Duration) time.Duration {
 func (t fleetTimings) doneDelay() time.Duration { return msOr(t.DoneDelayMS, 60*time.Second) }
 func (t fleetTimings) longTurn() time.Duration  { return msOr(t.LongTurnMS, 60*time.Second) }
 func (t fleetTimings) backgroundHold() time.Duration {
-	return msOr(t.BackgroundHoldMS, 120*time.Minute)
+	return msOr(t.BackgroundHoldMS, donealert.DefaultBackgroundHold)
 }
 func (t fleetTimings) hookTimeout() time.Duration { return msOr(t.HookTimeoutMS, 30*time.Minute) }
 
@@ -86,7 +88,7 @@ func (s *Service) afterTurnCompletion(delay time.Duration, run func()) {
 
 // notifyFinishedNow is notifyFinished once its delay is over, with the timings it was read with.
 func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings, end supervisionEnd) {
-	if s.justMeNow(machine, id) {
+	if s.meetingHooks().JustMeNow(machine, id) {
 		// A Just me turn: never on a screen but the meeting page (meeting_justme.go). Over all the same unless its
 		// background work goes on (the turn that work's report wakes keeps the mark): its start and its hold are not
 		// the next turn's (#4133).
@@ -98,7 +100,10 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 		return
 	}
 	sess, ok := s.decoratedSession(machine, id)
-	if ok && s.completionChildrenRunning(machine, sess) {
+	if ok && donealert.ChildrenRunning(sess, func(keep func(*proto.Session) bool) []proto.Session {
+		running, _ := s.nodeSessionsWhere(machine, keep)
+		return running
+	}, backgroundRunning) {
 		// Only the completion decision uses this copy; session state and reports stay intact.
 		sess.Background = append([]proto.BackgroundTask{{ID: "completion-children", Kind: proto.BackgroundTaskKindAgent}}, sess.Background...)
 	}
@@ -113,7 +118,7 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	}
 	start, seen := s.turnsBook().StartOf(machine+"/"+id), sess.Archived || agentState(sess, s.seenAt(machine, id)) == proto.StateIdle
 	if ok && !donealert.CompletionChild(sess) {
-		receiptSuppressed := s.muted(machine, id) || seen || s.quietSession(machine, id) || s.justMeNow(machine, id) ||
+		receiptSuppressed := s.muted(machine, id) || seen || s.quietSession(machine, id) || s.meetingHooks().JustMeNow(machine, id) ||
 			s.isInboxAgent(id) || s.channelAnsweredPush(id) || s.isAside(context.Background(), id) || chatBridgeFinish(sess) ||
 			(sess.IsAgentIntroduced() && s.hideAgentIntroducedUnread(context.Background()))
 		s.maybeExternalReceipt(context.Background(), machine, id, start,
@@ -211,7 +216,7 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	if s.quietBackgroundReply(machine, sess) {
 		return
 	}
-	if s.finishedDuplicate(machine, sess) {
+	if s.fleet.stopSigs.FinishedDuplicate(machine, sess) {
 		return
 	}
 	// An Agent's turn on a supervised task (#8270): its supervisor follows the stop up (the done judge, supervision
@@ -490,7 +495,7 @@ func (s *Service) deliverCard(source string, n Notification) { s.deliverCardThen
 // deliverCardThen is deliverCard that calls after, off the caller's way too, with the hub's answer to the push request
 // (or the error that says there was none) once it is in: for a caller that records the push with what became of it.
 func (s *Service) deliverCardThen(source string, n Notification, after func(ctx context.Context, res NotifyResult, err error)) {
-	if !cardPush(n) && n.CardID == "" && n.Interaction == nil && n.Level != assistantwire.LevelP0 && s.autopullQuietTurnActive(n.DeviceID, n.SessionID) {
+	if !trackdispatch.CardPush(n) && n.CardID == "" && n.Interaction == nil && n.Level != assistantwire.LevelP0 && s.autopullQuietTurnActive(n.DeviceID, n.SessionID) {
 		if after != nil {
 			after(context.Background(), NotifyResult{Held: true, Reason: autopullQuietHeldReason}, nil)
 		}
@@ -505,9 +510,11 @@ func (s *Service) deliverCardThen(source string, n Notification, after func(ctx 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		s.capTrackPush(ctx, &n) // a track's push_cap (track_attention.go); never a card's
+		s.notifyGate().CapPush(ctx, &n) // a track's push_cap; never a card's
 		n.GateClass = cardGateClass(source, n)
-		res, err := s.hub.NotifyRequest(ctx, NotifyRequest{Notification: n})
+		owner := s.supervisingOwner(ctx, n)
+		notifyCtx := withCardLedger(ctx, cmp.Or(source, cardUntagged), owner)
+		res, err := s.hub.NotifyRequest(notifyCtx, NotifyRequest{Notification: n})
 		if n.Interaction != nil && n.Interaction.ToolName == proto.SecretHandoffTool {
 			s.noteHandoffPush(n.Interaction.ID, res, err) // what an expired hand-off says (secret_handoff.go)
 		}
@@ -515,7 +522,7 @@ func (s *Service) deliverCardThen(source string, n Notification, after func(ctx 
 			s.logf("assistant: push: %v", err)
 		} else {
 			// Off the caller's way, no lock of theirs is held: the owner may be read from the to-dos.
-			s.noteCardOwnerResult(ctx, source, s.supervisingOwner(ctx, n), res)
+			s.noteCardOwnerResult(notifyCtx, source, owner, n.ID, res)
 		}
 		if after != nil {
 			after(ctx, res, err)

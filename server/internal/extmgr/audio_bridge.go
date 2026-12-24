@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -38,12 +39,6 @@ const (
 	audioBridgeTokenEnv  = "PERSONA_AUDIO_BRIDGE_TOKEN"
 )
 
-// audioBridgeConsumerIDs is the allowlist of extension ids permitted to receive
-// an audio grant. Wave C2b approves exactly the recording standard extension.
-var audioBridgeConsumerIDs = map[string]struct{}{
-	"recording": {},
-}
-
 // Bounded frame/body/read sizes, mirroring the kb primitive limits so the
 // socket rejects oversized payloads before they reach disk.
 const (
@@ -56,8 +51,10 @@ const (
 // *kb.Store implements it.
 type audioRangeBackend interface {
 	AudioAppend(id string, from int64, pcm []byte) (kb.AudioRangeState, error)
+	AudioAppendDayFirstChunk(id string, from int64, pcm []byte, now time.Time) (kb.AudioRangeState, error)
 	AudioSync(id string) (kb.AudioRangeState, error)
 	AudioPutRange(id string, from int64, pcm []byte) (kb.AudioRangeState, error)
+	AudioPutRangeDayFirstChunk(id string, from int64, pcm []byte, now time.Time) (kb.AudioRangeState, error)
 	AudioReadRange(id string, from, maxBytes int64) (kb.AudioRangeRead, error)
 	AudioState(id string) (kb.AudioRangeState, error)
 	AudioMarkFinal(id string) error
@@ -66,11 +63,12 @@ type audioRangeBackend interface {
 
 // audioBridge is the host side of the binary audio seam.
 type audioBridge struct {
-	path   string
-	ln     net.Listener
-	srv    *http.Server
-	ranges audioRangeBackend
-	logf   func(string, ...any)
+	path      string
+	ln        net.Listener
+	srv       *http.Server
+	ranges    audioRangeBackend
+	logf      func(string, ...any)
+	consumers bridgeConsumers
 
 	mu       sync.Mutex
 	grants   map[string]*bridgeGrant // token hash -> live grant
@@ -82,14 +80,14 @@ type audioBridge struct {
 // directory) backed by ranges. It is idempotent: a second call returns the
 // running bridge. Composition wiring for the recording cutover arrives in a
 // later Wave C PR; tests and the dual-process harness start it directly.
-func (h *Manager) StartAudioBridge(path string, ranges audioRangeBackend) (*audioBridge, error) {
+func (h *Manager) StartAudioBridge(path string, ranges audioRangeBackend, allowedConsumers ...string) (*audioBridge, error) {
 	if h.audioBridge != nil {
 		return h.audioBridge, nil
 	}
 	if path == "" {
 		path = filepath.Join(h.cfg.dir, "audio-bridge.sock")
 	}
-	b, err := startAudioBridge(path, ranges, h.logf)
+	b, err := startAudioBridge(path, ranges, h.logf, allowedConsumers...)
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +96,7 @@ func (h *Manager) StartAudioBridge(path string, ranges audioRangeBackend) (*audi
 }
 
 // startAudioBridge listens and serves without a Manager; used by tests.
-func startAudioBridge(path string, ranges audioRangeBackend, logf func(string, ...any)) (*audioBridge, error) {
+func startAudioBridge(path string, ranges audioRangeBackend, logf func(string, ...any), allowedConsumers ...string) (*audioBridge, error) {
 	if ranges == nil {
 		return nil, errors.New("audio bridge: nil range backend")
 	}
@@ -114,12 +112,13 @@ func startAudioBridge(path string, ranges audioRangeBackend, logf func(string, .
 	}
 	_ = os.Chmod(path, 0o600)
 	b := &audioBridge{
-		path:     path,
-		ln:       ln,
-		ranges:   ranges,
-		logf:     logf,
-		grants:   map[string]*bridgeGrant{},
-		seqByExt: map[string]uint64{},
+		path:      path,
+		ln:        ln,
+		ranges:    ranges,
+		logf:      logf,
+		consumers: newBridgeConsumers(allowedConsumers...),
+		grants:    map[string]*bridgeGrant{},
+		seqByExt:  map[string]uint64{},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/audio/append", b.handleAppend)
@@ -233,7 +232,7 @@ func (h *Manager) bindAudioBridge(id string, spec *host.Spec) {
 	if b == nil {
 		return
 	}
-	if _, ok := audioBridgeConsumerIDs[id]; !ok {
+	if !b.consumers.allows(id) {
 		return
 	}
 	prevStart := spec.StartEnv
@@ -248,6 +247,37 @@ func (h *Manager) bindAudioBridge(id string, spec *host.Spec) {
 	}
 	prevObserve := spec.Observe
 	spec.Observe = &bridgeRunObserver{next: prevObserve, bridge: b, id: id}
+}
+
+func (b *audioBridge) bindRunGeneration(extID string, generation uint64) {
+	if b == nil || generation == 0 {
+		return
+	}
+	b.mu.Lock()
+	for _, g := range b.grants {
+		if g.extID == extID {
+			g.runGeneration = generation
+		}
+	}
+	b.mu.Unlock()
+}
+
+func (b *audioBridge) revokeExtensionRun(extID string, generation uint64) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	var dead []*bridgeGrant
+	for hash, g := range b.grants {
+		if g.extID == extID && g.runGeneration == generation {
+			delete(b.grants, hash)
+			dead = append(dead, g)
+		}
+	}
+	b.mu.Unlock()
+	for _, g := range dead {
+		g.revoke()
+	}
 }
 
 // revokeAudioBridge is the Manager-facing no-op-safe revocation.
@@ -349,6 +379,20 @@ func writeAudioRangeError(w http.ResponseWriter, err error) {
 	}
 }
 
+// audioDayFirst reports the explicit day-audio first-chunk option. It is a closed
+// 0/1 value, not a general write mode; the KB still verifies the recording kind and
+// only establishes a missing 36-hour window for an empty day recording.
+func audioDayFirst(r *http.Request) (bool, bool) {
+	switch r.URL.Query().Get("day_first") {
+	case "":
+		return false, true
+	case "1":
+		return true, true
+	default:
+		return false, false
+	}
+}
+
 func (b *audioBridge) handleAppend(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) || !b.authorize(w, r) {
 		return
@@ -358,11 +402,22 @@ func (b *audioBridge) handleAppend(w http.ResponseWriter, r *http.Request) {
 		writeBridgeError(w, http.StatusBadRequest, "invalid_request", "valid recording id and non-negative from required")
 		return
 	}
+	dayFirst, ok := audioDayFirst(r)
+	if !ok {
+		writeBridgeError(w, http.StatusBadRequest, "invalid_request", "day_first must be 0 or 1")
+		return
+	}
 	body, ok := readAudioBody(w, r, audioBridgeFrameMost)
 	if !ok {
 		return
 	}
-	st, err := b.ranges.AudioAppend(id, from, body)
+	var st kb.AudioRangeState
+	var err error
+	if dayFirst {
+		st, err = b.ranges.AudioAppendDayFirstChunk(id, from, body, time.Now().UTC())
+	} else {
+		st, err = b.ranges.AudioAppend(id, from, body)
+	}
 	if err != nil {
 		writeAudioRangeError(w, err)
 		return
@@ -396,11 +451,22 @@ func (b *audioBridge) handlePutRange(w http.ResponseWriter, r *http.Request) {
 		writeBridgeError(w, http.StatusBadRequest, "invalid_request", "valid recording id and non-negative from required")
 		return
 	}
+	dayFirst, ok := audioDayFirst(r)
+	if !ok {
+		writeBridgeError(w, http.StatusBadRequest, "invalid_request", "day_first must be 0 or 1")
+		return
+	}
 	body, ok := readAudioBody(w, r, audioBridgePutMost)
 	if !ok {
 		return
 	}
-	st, err := b.ranges.AudioPutRange(id, from, body)
+	var st kb.AudioRangeState
+	var err error
+	if dayFirst {
+		st, err = b.ranges.AudioPutRangeDayFirstChunk(id, from, body, time.Now().UTC())
+	} else {
+		st, err = b.ranges.AudioPutRange(id, from, body)
+	}
 	if err != nil {
 		writeAudioRangeError(w, err)
 		return

@@ -75,6 +75,11 @@ class FakeAudio implements VoiceAudio {
   reply(open: boolean) {
     this.replies.push(open);
   }
+  /** Seconds still to be heard, set by hand (playout reports). */
+  pendingS = 0;
+  pending() {
+    return this.pendingS;
+  }
   clear() {
     this.clears++;
   }
@@ -299,6 +304,67 @@ describe("a voice call", () => {
     expect(audio.played).toEqual([960, 480, 240, 120]);
   });
 
+  describe("playout reports (#33179)", () => {
+    const playoutReady = { ...READY, features: [...READY.features, "reply", "playout"] };
+    const reports = (sock: FakeSocket) => sock.texts().filter((f) => f.type === "playout" || f.type === "interrupt");
+    async function playing() {
+      const t = setup();
+      await t.call.begin();
+      t.last().open();
+      t.last().frame(playoutReady);
+      t.last().frame({ type: "reply", state: "start", id: 3 });
+      t.last().pcm(48000); // 1 s at 24 kHz
+      return t;
+    }
+
+    it("reports what the speaker played of the reply while it plays, and once played out", async () => {
+      const { audio, clock, last } = await playing();
+      audio.pendingS = 0.8;
+      clock.advance(500);
+      expect(reports(last())).toEqual([{ type: "playout", reply_id: 3, played_ms: 200 }]);
+      clock.advance(500); // nothing moved: nothing sent
+      expect(reports(last())).toHaveLength(1);
+      audio.pendingS = 0;
+      clock.advance(500);
+      expect(reports(last())).toEqual([
+        { type: "playout", reply_id: 3, played_ms: 200 },
+        { type: "playout", reply_id: 3, played_ms: 1000 },
+      ]);
+      clock.advance(5000); // played out: no more reports
+      expect(reports(last())).toHaveLength(2);
+    });
+
+    it("says what was heard just before an interrupt, and nothing of the cut reply after it", async () => {
+      const { call, audio, clock, last } = await playing();
+      audio.pendingS = 0.75;
+      call.interruptSpeech();
+      expect(reports(last())).toEqual([{ type: "playout", reply_id: 3, played_ms: 250 }, { type: "interrupt" }]);
+      clock.advance(2000);
+      expect(reports(last())).toHaveLength(2);
+    });
+
+    it("says what was heard before applying the extension's clear", async () => {
+      const { audio, last } = await playing();
+      audio.pendingS = 0.4;
+      last().frame({ type: "clear" });
+      expect(reports(last())).toEqual([{ type: "playout", reply_id: 3, played_ms: 600 }]);
+    });
+
+    it("sends none to an extension without the feature, or for a reply without an id", async () => {
+      const { audio, clock, last } = await connected();
+      last().frame({ type: "reply", state: "start", id: 1 });
+      last().pcm(48000);
+      clock.advance(1000);
+      const t = await playing();
+      t.last().frame({ type: "reply", state: "start" });
+      t.last().pcm(48000);
+      t.clock.advance(1000);
+      audio.pendingS = 0;
+      expect(reports(last())).toEqual([]);
+      expect(reports(t.last())).toEqual([]);
+    });
+  });
+
   it("keeps captions in the order said, and hears the user while their line is open", async () => {
     const { call, clock, last } = await connected();
     last().frame({ type: "transcript", id: "u1", role: "user", text: "帮我", final: false });
@@ -507,6 +573,77 @@ describe("a voice call", () => {
     const { call, audio } = await connected();
     audio.event?.({ kind: "interrupted" });
     expect(call.getSnapshot().phase).toEqual({ kind: "ended", end: { kind: "interrupted" } });
+  });
+
+  it("mutes queued PCM before ready without skipping time or dropping later speech", async () => {
+    const { call, audio, last } = setup();
+    await call.begin();
+    last().open();
+    const speech = () => audio.frame?.(new Int16Array(320).fill(1234), 16000);
+    speech();
+    call.setMuted(true);
+    audio.speak();
+    call.setMuted(false);
+    speech();
+    last().frame(READY);
+    expect(last().binary().map((b) => b.byteLength)).toEqual([640, 640, 640]);
+    expect(last().binary().map((b) => new Uint8Array(b).some(Boolean))).toEqual([false, false, true]);
+  });
+
+  it("mutes queued PCM on reconnect even when the new connection changes the input rate", async () => {
+    const { call, audio, last, clock } = await connected();
+    last().drop();
+    audio.frame?.(new Int16Array(320).fill(1234), 16000);
+    call.setMuted(true);
+    clock.advance(1000);
+    last().open();
+    last().frame({ ...READY, input_rate: 24000 });
+    expect(call.getSnapshot().muted).toBe(true);
+    expect(last().binary().map((b) => b.byteLength)).toEqual([960]);
+    expect(new Int16Array(last().binary()[0]).every((v) => v === 0)).toBe(true);
+    call.setMuted(false);
+    audio.frame?.(new Int16Array(480).fill(2345), 24000);
+    expect(new Int16Array(last().binary()[1]).every((v) => v === 2345)).toBe(true);
+  });
+
+  it("clears hearing on mute and keeps delayed captions without relighting the microphone", async () => {
+    const { call, last } = await connected();
+    const interim = { type: "transcript", id: "u1", role: "user", text: "first", final: false };
+    last().frame(interim);
+    expect(call.getSnapshot().phase).toEqual({ kind: "live", state: "hearing" });
+    call.setMuted(true);
+    last().frame({ ...interim, text: "first words" });
+    call.setMuted(false);
+    expect(call.getSnapshot().captions.at(-1)?.text).toBe("first words");
+    expect(call.getSnapshot().phase).toEqual({ kind: "live", state: "listening" });
+    last().frame({ ...interim, id: "u2" });
+    expect(call.getSnapshot().phase).toEqual({ kind: "live", state: "hearing" });
+  });
+
+  it.each(["mute", "drain", "restart"])("starts a fresh interruption window after %s", async (boundary) => {
+    const { call, audio, last } = await connected();
+    audio.event?.({ kind: "playing", on: true });
+    audio.talk(14, 0.05);
+    if (boundary === "mute") {
+      call.setMuted(true);
+      call.setMuted(false);
+    } else if (boundary === "drain") {
+      audio.event?.({ kind: "playing", on: false });
+      audio.event?.({ kind: "playing", on: true });
+    } else {
+      const prior = audio.event;
+      prior?.({ kind: "interrupted" });
+      await call.restart();
+      last().open();
+      last().frame(READY);
+      audio.event?.({ kind: "playing", on: true });
+      prior?.({ kind: "interrupted" });
+      expect(call.getSnapshot().phase).toEqual({ kind: "live", state: "speaking" });
+    }
+    audio.talk(1, 0.05);
+    expect(last().texts().filter((t) => t.type === "interrupt")).toHaveLength(0);
+    audio.talk(14, 0.05);
+    expect(last().texts().filter((t) => t.type === "interrupt")).toHaveLength(1);
   });
 
   it("sends silence while muted (the microphone's frames go on) and says so", async () => {

@@ -15,7 +15,7 @@ import { isResumed } from "./reconnect";
 import type { TaskBrief } from "./brief";
 import type { RuleSuggestion } from "./rule-suggestion";
 import type { PlanStartView, PlanTaskCoveredBy } from "./plan-start-wire";
-import type { PlanTaskPrerequisite, Todo, TodoAsk } from "./todos";
+import { failedToStart, type PlanTaskPrerequisite, type Todo, type TodoAsk } from "./todos";
 export type { PlanTaskPrerequisite };
 import { BUILTIN_MANAGER, conversationManager, defaultManager, itemHeaders, MANAGER_HEADER, managerHeaderFor, noteConversation, routedConversationManager, stampedHeaders } from "./manager-choice";
 import { currentRoster, initialRosterRead, managerOf } from "./managers";
@@ -65,6 +65,14 @@ export interface PlanTask {
     require_hub?: boolean;
     workload?: string;
     candidate_machines?: string[];
+  };
+  /** The hub's placement decision once the task started, carrying the chosen computer and session_id when confirmed. */
+  placement?: {
+    status?: string;
+    target?: string;
+    choice?: string;
+    session_id?: string;
+    at?: string;
   };
   cwd: string;
   workspace?: TaskWorkspace;
@@ -316,6 +324,36 @@ export function feedNotice(it: FeedItem): string | undefined {
  *  it is drawn folded as Persona's (`SentLine`), never as the user's bubble. What the user sent has no `from`. */
 export function sentByPersona(it: FeedItem): boolean {
   return it.kind === "routed" && it.body?.from === "assistant";
+}
+
+const INBOX_AUTO_FORWARD_PREFIX = /^Inbox auto-forward \(([^)]+)\):/;
+
+/** The persisted audit status of an Inbox auto-forward receipt, including historical text-only rows. */
+export function inboxAutoForwardStatus(it: FeedItem): string | undefined {
+  const structured = field(it, "todo_forward_status")?.trim().toLowerCase();
+  if (structured) return structured;
+  const text = field(it, "text") ?? "";
+  return INBOX_AUTO_FORWARD_PREFIX.exec(text)?.[1]?.trim().toLowerCase() || undefined;
+}
+
+/** Whether a feed row is an Inbox auto-forward audit notice (structured body or legacy summary text). */
+export function isInboxAutoForwardFeed(it: FeedItem): boolean {
+  if (!sentByPersona(it)) return false;
+  if (field(it, "todo_forward_status")) return true;
+  return (field(it, "text") ?? "").startsWith("Inbox auto-forward (");
+}
+
+/** Only a delivery the hub confirmed as sent, queued to a working Agent, or resumed is safe to fold as routine
+ *  background activity. Failed, supervisor-fallback, uncertain and unknown/missing outcomes stay visible (#37329). */
+export function isConfirmedInboxAutoForward(it: FeedItem): boolean {
+  switch (inboxAutoForwardStatus(it)) {
+    case "forwarded":
+    case "queued":
+    case "resumed":
+      return true;
+    default:
+      return false;
+  }
 }
 
 /** `routed`: the hub relayed an answer of the user's to the task's agent (a decision option, a recommendation, or a
@@ -1092,18 +1130,21 @@ export const acceptBrief: typeof import("./accept-brief").acceptBrief = (...args
  * — its plan's, while it has no agent. Undefined while it may still start.
  */
 export function startFailure(todo: Todo, plans: Record<string, TaskPlan>): string | undefined {
-  if (todo.start_error) return todo.start_error;
+  if (todo.start_error) return failedToStart(todo) ? todo.start_error : undefined;
   if ((todo.agents ?? []).length > 0 || !todo.plan_id) return undefined;
   return plans[todo.plan_id]?.tasks.find((t) => t.todo_id === todo.id)?.error || undefined;
 }
 
 /**
- * Whether an Agent is being started for a to-do with none up yet (#7552): a plan made it (`plan_id`), or a plan that is
- * not dismissed holds it as a task (a to-do a plan takes over keeps no `plan_id`), and that start has not failed.
+ * Whether an Agent is being started for a to-do with none up yet (#7552).
  * A to-do nobody dispatched (`todo_create`, a leader's piece, one made by hand) is not starting: it is "Not started".
  */
 export function startInFlight(todo: Todo, plans: Record<string, TaskPlan>): boolean {
-  if (todo.done_at || startFailure(todo, plans)) return false;
+  if (todo.done_at || todo.start_error || startFailure(todo, plans)) return false;
+  if (!todo.view && todo.phase !== undefined) {
+    if (todo.phase !== "working") return false;
+    if (todo.working) return todo.working.reason === "starting";
+  }
   if (todo.plan_id) return true;
   return Object.values(plans).some((p) => p.state !== "dismissed" && p.tasks.some((t) => t.todo_id === todo.id && !t.error));
 }
@@ -1211,12 +1252,30 @@ export type DisplayLine =
   | { kind: "day"; id: string; date: Date }
   | { kind: "auto_section"; id: string; divider: ReactElement; sectionKind?: AutoSectionKind };
 
+/** The timestamp used to place feed cards before a chat line. */
+function inputTimestamp(line: ChatLine): string | undefined {
+  if (line.kind === "supervision") return line.lines.map(inputTimestamp).find((at) => at !== undefined);
+  if (line.kind === "background_fold") return line.item.ts ?? undefined;
+  if (line.kind !== "segment" || !line.seg.user?.ts) return undefined;
+  return line.seg.user.ts;
+}
+
 /** When the user sent the line's message (feed items go before the first message sent after them). */
 function inputTime(line: ChatLine): number | undefined {
-  if (line.kind === "supervision") return line.lines.map(inputTime).find((at) => at !== undefined);
-  if (line.kind === "background_fold") return Date.parse(line.item.ts ?? "") || undefined;
-  if (line.kind !== "segment" || !line.seg.user?.ts) return undefined;
-  return Date.parse(line.seg.user.ts);
+  const at = inputTimestamp(line);
+  if (at === undefined) return undefined;
+  return Date.parse(at) || undefined;
+}
+
+/** Full-precision ordering key. `timeNs` understands the hub's RFC3339 timestamps; Date.parse remains the fallback for
+ *  other date spellings. Millisecond rounding otherwise puts a card and a round that share a millisecond on the wrong
+ *  side of each other (#37330). */
+function timeKey(at?: string | null): bigint | undefined {
+  if (!at) return undefined;
+  const ns = timeNs(at);
+  if (ns !== null) return ns;
+  const ms = Date.parse(at);
+  return Number.isNaN(ms) ? undefined : BigInt(ms) * 1_000_000n;
 }
 
 /** When a line happened, for the day lines. */
@@ -1269,12 +1328,19 @@ export function loadedFrom(items: Item[]): number | undefined {
 export function displayLines(lines: ChatLine[], all: FeedItem[], from?: number): DisplayLine[] {
   // the hand-offs the task cards take in are drawn there, not among the lines (#1542); how a task goes on is its row (#8237)
   const feed = drawnFeed(shownFeed(all)).filter((it) => from === undefined || !(Date.parse(it.at) < from));
+  const feedTimes = feed.map((it) => timeKey(it.at));
   const out: DisplayLine[] = [];
   let next = 0;
-  for (const line of lines) {
-    const at = inputTime(line);
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+    const line = lines[lineIndex]!;
+    const at = timeKey(inputTimestamp(line));
     if (at !== undefined) {
-      while (next < feed.length && Date.parse(feed[next].at) < at) {
+      // Two adjacent background rounds can share a timestamp after compression. A card at that instant belongs
+      // between them rather than after the second one; strict ordering is kept for every other line kind.
+      const tiesBeforeFold = line.kind === "background_fold" && lines[lineIndex - 1]?.kind === "background_fold";
+      while (next < feed.length) {
+        const feedAt = feedTimes[next];
+        if (feedAt === undefined || !(feedAt < at || (tiesBeforeFold && feedAt === at))) break;
         out.push({ kind: "feed", id: "feed-" + feed[next].id, item: feed[next] });
         next++;
       }
