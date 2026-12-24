@@ -6,7 +6,7 @@
 // puts it in a script-less sandboxed frame anyway. Pure: the XML parser is passed in (DOMParser in the browser).
 import type { DocumentParts } from "./document-archive";
 import { DOCUMENT_BYTES, DocumentPreviewLimit } from "./document-preview-limits";
-import { t } from "../i18n";
+import { formatNumber, t } from "../i18n";
 
 export const EMU_PER_PX = 9525;
 
@@ -761,7 +761,7 @@ function shapeHTML(s: Shape): string {
   return `<div class="s" style="${box}${look ? ";" + look : ""}">${text}</div>`;
 }
 
-const fmtNum = (v: number) => (Math.abs(v) >= 10000 ? new Intl.NumberFormat("zh-CN", { notation: "compact", maximumFractionDigits: 1 }).format(v) : String(Math.round(v * 100) / 100));
+const fmtNum = (v: number) => (Math.abs(v) >= 10000 ? formatNumber(v, { notation: "compact", maximumFractionDigits: 1 }) : String(Math.round(v * 100) / 100));
 
 /** A tick step near range / 4 that is 1, 2 or 5 times a power of ten. */
 function niceStep(range: number): number {
