@@ -391,6 +391,78 @@ EOF
 			wantOwner: true,
 			wantClass: proto.DecisionOutward,
 		},
+		{
+			name:      "redline_git_reflog_delete",
+			command:   `git reflog delete HEAD@{0}`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_reflog_expire",
+			command:   `git reflog expire --expire=now --all`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "git_reflog_show_stays_safe",
+			command:   `git reflog show -n 5`,
+			wantOwner: false,
+			wantClass: "",
+		},
+		{
+			name:      "redline_git_symbolic_ref_delete",
+			command:   `git symbolic-ref --delete refs/heads/old`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_symbolic_ref_delete_short",
+			command:   `git symbolic-ref -d refs/heads/old`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "fail_closed_go_test_double_dash_exec",
+			command:   `go test --exec ./delete_runner.sh ./...`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "fail_closed_go_test_double_dash_toolexec_eq",
+			command:   `go test --toolexec=./send_wrapper.sh ./...`,
+			wantOwner: true,
+			wantClass: proto.DecisionOutward,
+		},
+		{
+			name:      "fail_closed_env_GOFLAGS_toolexec",
+			command:   `GOFLAGS=-toolexec=./delete_runner go test ./...`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "fail_closed_env_GIT_PAGER",
+			command:   `GIT_PAGER=./delete_pager git log -n 5`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "fail_closed_git_push_glob_option",
+			command:   `git push --delete? origin old`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "fail_closed_git_branch_glob_option",
+			command:   `git branch --delete* old`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "fail_closed_git_commit_brace_expansion",
+			command:   `git commit -m {delete,comments}`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
 	}
 
 	for _, tc := range cases {

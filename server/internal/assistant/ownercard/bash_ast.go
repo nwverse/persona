@@ -70,14 +70,16 @@ func collectSimpleCalls(st *syntax.Stmt, calls *[]*syntax.CallExpr, redirs *[][]
 }
 
 // bashSafeEnvVar reports whether an inline env assignment before a command is a benign local/build setting.
+// Execution-capable variables such as GOFLAGS (which can inject -toolexec) and GIT_PAGER (which runs a
+// pager command) are intentionally excluded so they fail closed.
 func bashSafeEnvVar(name string) bool {
 	switch name {
 	case "LANG", "LANGUAGE", "LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_NUMERIC", "LC_TIME", "TZ",
 		"NO_COLOR", "CLICOLOR", "FORCE_COLOR", "TERM",
-		"CGO_ENABLED", "GOOS", "GOARCH", "GOFLAGS", "GOTOOLCHAIN", "GOPROXY", "GOWORK", "GOEXPERIMENT",
+		"CGO_ENABLED", "GOOS", "GOARCH", "GOPROXY", "GOWORK", "GOEXPERIMENT",
 		"CI", "NODE_ENV", "VITEST", "VITE_CONFIG_NATIVE_IGNORE_WARNING", "RUST_LOG", "RUST_BACKTRACE",
 		"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy",
-		"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE", "GIT_PAGER", "GIT_TERMINAL_PROMPT":
+		"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE", "GIT_TERMINAL_PROMPT":
 		return true
 	}
 	return strings.HasPrefix(name, "LC_")
@@ -117,9 +119,9 @@ func simpleCallRiskText(call *syntax.CallExpr, redirs []*syntax.Redirect) (strin
 		assignTexts = append(assignTexts, a.Name.Value+"="+val)
 	}
 
-	// Extract command name (must be a pure literal word).
-	prog, ok := literalWordValue(call.Args[0])
-	if !ok || prog == "" {
+	// Extract command name (must be a pure literal word with no glob/pattern characters).
+	prog, progPat, ok := literalWordWithPattern(call.Args[0])
+	if !ok || prog == "" || progPat != wordNoPattern {
 		return "", false
 	}
 
@@ -252,8 +254,8 @@ func gitCallRiskText(argWords []*syntax.Word) (string, bool) {
 	if i >= len(argWords) {
 		return "", false
 	}
-	sub, ok := literalWordValue(argWords[i])
-	if !ok {
+	sub, subPat, ok := literalWordWithPattern(argWords[i])
+	if !ok || subPat != wordNoPattern {
 		return "", false
 	}
 	rest := argWords[i+1:]
@@ -267,7 +269,7 @@ func gitCallRiskText(argWords []*syntax.Word) (string, bool) {
 
 	case "status", "diff", "log", "show", "blame", "shortlog", "rev-parse", "rev-list",
 		"describe", "ls-files", "ls-tree", "cat-file", "merge-base", "name-rev",
-		"check-ignore", "for-each-ref", "show-ref", "symbolic-ref", "grep", "reflog", "whatchanged":
+		"check-ignore", "for-each-ref", "show-ref", "grep", "whatchanged":
 		args, allLit := literalWords(rest)
 		if !allLit {
 			return "", false
@@ -276,6 +278,38 @@ func gitCallRiskText(argWords []*syntax.Word) (string, bool) {
 			return "", false
 		}
 		return "", true
+
+	case "reflog":
+		args, allLit := literalWordsExactFirst(rest)
+		if !allLit {
+			return "", false
+		}
+		if len(args) > 0 && (args[0] == "delete" || args[0] == "expire") {
+			return "git reflog delete", true
+		}
+		if len(args) == 0 || args[0] == "show" || args[0] == "exists" {
+			if gitReadCommandHasUnsafeFlag(args) {
+				return "", false
+			}
+			return "", true
+		}
+		return "", false
+
+	case "symbolic-ref":
+		args, allLit := literalWords(rest)
+		if !allLit {
+			return "", false
+		}
+		for _, a := range args {
+			if a == "--" {
+				break
+			}
+			if a == "--delete" || a == "-d" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'd')) {
+				return "git symbolic-ref delete", true
+			}
+		}
+		// Any other symbolic-ref invocation (including setting a ref) fails closed.
+		return "", false
 
 	case "checkout", "switch":
 		args, allLit := literalWords(rest)
@@ -298,7 +332,13 @@ func gitCallRiskText(argWords []*syntax.Word) (string, bool) {
 		if sub == "merge" || sub == "revert" {
 			return gitMessageCommandRiskText(rest, false)
 		}
-		args, allLit := literalWords(rest)
+		var args []string
+		var allLit bool
+		if sub == "worktree" {
+			args, allLit = literalWordsExactFirst(rest)
+		} else {
+			args, allLit = literalWords(rest)
+		}
 		if !allLit {
 			return "", false
 		}
@@ -335,11 +375,20 @@ func gitCallRiskText(argWords []*syntax.Word) (string, bool) {
 		return gitMessageCommandRiskText(rest, false)
 
 	case "notes":
+		if len(rest) > 0 {
+			if _, p, ok := literalWordWithPattern(rest[0]); !ok || p != wordNoPattern {
+				return "", false
+			}
+		}
 		return gitNotesRiskText(rest)
 
 	case "stash":
 		if len(rest) > 0 {
-			if first, ok := literalWordValue(rest[0]); ok && (first == "drop" || first == "clear") {
+			first, firstPat, ok := literalWordWithPattern(rest[0])
+			if !ok || firstPat != wordNoPattern {
+				return "", false
+			}
+			if first == "drop" || first == "clear" {
 				return "git stash delete", true
 			}
 		}
@@ -703,8 +752,12 @@ func knownLocalDevCallRiskText(prog string, args []string, redirs []*syntax.Redi
 			switch args[0] {
 			case "test", "vet", "build", "fmt", "list", "doc", "version", "env", "mod":
 				for _, a := range args[1:] {
-					if a == "-exec" || strings.HasPrefix(a, "-exec=") || a == "-toolexec" || strings.HasPrefix(a, "-toolexec=") {
-						return "", false
+					if strings.HasPrefix(a, "-") {
+						flag := strings.TrimPrefix(strings.TrimPrefix(a, "-"), "-")
+						if flag == "exec" || strings.HasPrefix(flag, "exec=") ||
+							flag == "toolexec" || strings.HasPrefix(flag, "toolexec=") {
+							return "", false
+						}
 					}
 				}
 				if args[0] == "mod" {
@@ -782,6 +835,12 @@ func shellreadCommandAllows(prog string, args []string) bool {
 	return shellread.Command(b.String())
 }
 
+const (
+	wordNoPattern = iota
+	wordLeadingPattern
+	wordInnerPattern
+)
+
 func literalWords(words []*syntax.Word) ([]string, bool) {
 	out := make([]string, 0, len(words))
 	for _, w := range words {
@@ -794,48 +853,121 @@ func literalWords(words []*syntax.Word) ([]string, bool) {
 	return out, true
 }
 
+// literalWordsExactFirst is like literalWords, and additionally requires words[0] (a sub-subcommand such as
+// `git reflog <op>` or `git worktree <op>`) to contain no unquoted glob pattern characters.
+func literalWordsExactFirst(words []*syntax.Word) ([]string, bool) {
+	out := make([]string, 0, len(words))
+	for i, w := range words {
+		v, pat, ok := literalWordWithPattern(w)
+		if !ok {
+			return nil, false
+		}
+		if i == 0 && pat != wordNoPattern {
+			return nil, false
+		}
+		if !isSafeLiteralArgPattern(v, pat) {
+			return nil, false
+		}
+		out = append(out, v)
+	}
+	return out, true
+}
+
+// isSafeLiteralArgPattern rejects unquoted glob patterns that could expand into a CLI option (`-f`, `--delete`),
+// a force/delete git refspec (`+main`, `:branch`), or any leading-wildcard argument (`*`, `*.go`).
+// Non-leading path globs such as `src/*.go` or `src/views/chat/Interactions*.test.tsx` remain allowed.
+func isSafeLiteralArgPattern(val string, pat int) bool {
+	if pat == wordNoPattern {
+		return true
+	}
+	if pat == wordLeadingPattern {
+		return false
+	}
+	if strings.HasPrefix(val, "-") || strings.HasPrefix(val, "+") || strings.HasPrefix(val, ":") || strings.HasPrefix(val, "~") {
+		return false
+	}
+	return true
+}
+
 // literalWordValue extracts the unquoted value of w when w contains no shell expansions,
-// parameter references, command substitutions, process substitutions, or arithmetic evaluations.
+// parameter references, command substitutions, process substitutions, arithmetic evaluations,
+// brace expansions, or option-/leading-glob patterns that could alter argv classification.
 func literalWordValue(w *syntax.Word) (string, bool) {
+	v, pat, ok := literalWordWithPattern(w)
+	if !ok || !isSafeLiteralArgPattern(v, pat) {
+		return "", false
+	}
+	return v, true
+}
+
+// literalWordWithPattern extracts w after quote removal and records whether it contained an unquoted
+// pathname expansion character (`*`, `?`, `[`, or zsh's `^`, `#`). Unquoted brace syntax (`{`, `}`) fails
+// closed unless it is Git's literal reflog selector `@{<digits>}` (e.g. `stash@{0}`).
+func literalWordWithPattern(w *syntax.Word) (string, int, bool) {
 	if w == nil {
-		return "", true
+		return "", wordNoPattern, true
 	}
 	var b strings.Builder
+	pat := wordNoPattern
 	for _, part := range w.Parts {
 		switch p := part.(type) {
 		case *syntax.Lit:
 			raw := p.Value
 			for i := 0; i < len(raw); i++ {
-				if raw[i] == '\\' && i+1 < len(raw) {
-					i++
-					if raw[i] != '\n' {
-						b.WriteByte(raw[i])
+				c := raw[i]
+				switch c {
+				case '\\':
+					if i+1 < len(raw) {
+						i++
+						if raw[i] != '\n' {
+							b.WriteByte(raw[i])
+						}
 					}
 					continue
+				case '*', '?', '[', '^', '#':
+					if b.Len() == 0 {
+						pat = wordLeadingPattern
+					} else if pat == wordNoPattern {
+						pat = wordInnerPattern
+					}
+				case '{':
+					// Allow Git's literal reflog selector `@{<digits>}` (never a Bash brace expansion);
+					// reject all other unquoted braces.
+					if i > 0 && raw[i-1] == '@' {
+						end := strings.IndexByte(raw[i+1:], '}')
+						if end > 0 && isASCIIDigits(raw[i+1:i+1+end]) {
+							b.WriteString(raw[i : i+2+end])
+							i += 1 + end
+							continue
+						}
+					}
+					return "", wordNoPattern, false
+				case '}':
+					return "", wordNoPattern, false
 				}
-				b.WriteByte(raw[i])
+				b.WriteByte(c)
 			}
 		case *syntax.SglQuoted:
 			if p.Dollar {
-				return "", false
+				return "", wordNoPattern, false
 			}
 			b.WriteString(p.Value)
 		case *syntax.DblQuoted:
 			if p.Dollar {
-				return "", false
+				return "", wordNoPattern, false
 			}
 			for _, inner := range p.Parts {
 				lit, ok := inner.(*syntax.Lit)
 				if !ok {
-					return "", false
+					return "", wordNoPattern, false
 				}
 				b.WriteString(unescapeDoubleQuoted(lit.Value))
 			}
 		default:
-			return "", false
+			return "", wordNoPattern, false
 		}
 	}
-	return b.String(), true
+	return b.String(), pat, true
 }
 
 func unescapeDoubleQuoted(raw string) string {

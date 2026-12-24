@@ -327,6 +327,23 @@ describe("multiline line continuations and literal git commit heredocs", () => {
     }
   });
 
+  it("joins split tokens across POSIX backslash-newline line continuations without hiding destructive flags", () => {
+    const splitFind = "find . -del\\\nete";
+    const findIx: Interaction = { ...card, tool_input: { command: splitFind } };
+    expect(approvalAction(findIx)).toEqual({ verbs: ["delete_files"], impact: "irreversible", complex: false });
+    expect(confirmationImpact(findIx)).toBe("irreversible");
+
+    const splitBranch = "git branch -\\\nD feat/old";
+    const branchIx: Interaction = { ...card, tool_input: { command: splitBranch } };
+    expect(approvalAction(branchIx)).toEqual({ verbs: ["delete_files"], impact: "irreversible", complex: false });
+    expect(confirmationImpact(branchIx)).toBe("irreversible");
+
+    const splitPushForce = "git push --for\\\nce origin feat/x";
+    const pushIx: Interaction = { ...card, tool_input: { command: splitPushForce } };
+    expect(approvalAction(pushIx)).toEqual({ verbs: ["push"], impact: "irreversible", complex: false });
+    expect(confirmationImpact(pushIx)).toBe("irreversible");
+  });
+
   it("fails closed on git push --exec and --receive-pack", () => {
     for (const command of [
       "git push --exec=./hook.sh origin feat/x",
