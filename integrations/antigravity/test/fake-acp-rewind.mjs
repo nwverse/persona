@@ -153,6 +153,7 @@ const openService = () => {
 if (!JSON.parse(readFileSync(`${directory}/trajectory.json`, 'utf8')).lazyService) openService()
 const input = createInterface({ input: process.stdin })
 let prompts = 0
+let wakePermissions = 0
 let heldPrompt
 let pendingPermission
 input.on('line', (line) => {
@@ -247,6 +248,42 @@ input.on('line', (line) => {
     return
   }
   if (req.method === 'session/resume' || req.method === 'session/load') {
+    if (snapshot.wakeOnResume && !loaded.has(req.params.sessionId)) {
+      const plan = snapshot.wakeOnResumePlan || {}
+      const sessionId = req.params.sessionId
+      const update = (value) => send({ method: 'session/update', params: { sessionId, update: value } })
+      update({ sessionUpdate: 'tool_call', toolCallId: 'wake-tool', name: 'run_command', status: 'in_progress' })
+      if (plan.wakeAskPermission) {
+        const permId = `wake-perm-${++wakePermissions}`
+        pendingPermission = { permId, promptId: null, wakeExport: plan.wakeExport, wakeReply: plan.wakeReply, sessionId }
+        send({
+          id: permId,
+          method: 'session/request_permission',
+          params: {
+            sessionId,
+            toolCall: { toolCallId: 'wake-tool', name: 'run_command', rawInput: { CommandLine: 'echo wake' } },
+            options: [
+              { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+              { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+            ],
+          },
+        })
+      } else {
+        if (plan.wakeReply) update({ sessionUpdate: 'agent_message_chunk', content: { text: plan.wakeReply } })
+        if (plan.wakeExport) {
+          const transcript = `${directory}/config/brain/${sessionId}/.system_generated/logs/transcript_full.jsonl`
+          let index = readFileSync(transcript, 'utf8').trim().split('\n').length
+          const now = new Date().toISOString()
+          for (const step of [
+            { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo wake' } }] },
+            { type: 'GENERIC', content: 'done', status: 'DONE' },
+            { type: 'PLANNER_RESPONSE', content: plan.wakeReply || 'Wake answer.' },
+          ]) {
+            appendFileSync(transcript, JSON.stringify({ ...step, step_index: index++, status: 'DONE', created_at: now }) + '\n')
+          }
+        }
+      }
+    }
     if (snapshot.confirmEveryMcp || (snapshot.confirmFirstMcp && !loaded.has(req.params.sessionId))) {
       const args = req.params.mcpServers?.[0]?.args ?? []
       // Stand in for the initial proxy. Later resumes intentionally leave their receipt empty.
