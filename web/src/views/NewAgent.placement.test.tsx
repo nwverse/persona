@@ -415,6 +415,72 @@ describe("NewAgent automatic machine recommendation (for_dispatch=1)", () => {
     expect(chip(AUTO_MACHINE)?.textContent).toContain("Third");
   });
 
+  it("does not save an offline fallback over the manual computer choice", async () => {
+    localStorage.setItem("new.machine", "m2");
+    localStorage.setItem("new.machine.mode", "manual");
+    state.machines = MACHINES.map((machine) => machine.id === "m2" ? { ...machine, online: false } : machine);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/assistant/machine-resources?for_dispatch=1")) {
+        return json({
+          complete: true,
+          excluded_count: 0,
+          machines: [],
+          auto_machine_id: "m3",
+          hub_fallback: false,
+          recommendations: [{ machine_id: "m3", name: "Third", eligible: true, rank: 1, summary: "Third headroom" }],
+        });
+      }
+      if (url.includes("/dirs?")) return json({ path: "/a", parent: "/", entries: [] });
+      return json({});
+    }));
+
+    await act(async () => root.render(<NewAgent key="offline" open onClose={() => {}} />));
+    await flush();
+    expect(chip("m1")?.getAttribute("aria-pressed")).toBe("true");
+    expect(localStorage.getItem("new.machine")).toBe("m2");
+
+    await act(async () => root.render(<NewAgent key="offline" open={false} onClose={() => {}} />));
+    state.machines = MACHINES;
+    await act(async () => root.render(<NewAgent key="offline" open onClose={() => {}} />));
+    await flush();
+    expect(chip("m2")?.getAttribute("aria-pressed")).toBe("true");
+    expect(localStorage.getItem("new.machine")).toBe("m2");
+  });
+
+  it("does not overwrite the saved manual choice for an explicit preset", async () => {
+    localStorage.setItem("new.machine", "m2");
+    localStorage.setItem("new.machine.mode", "manual");
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/assistant/machine-resources?for_dispatch=1")) {
+        return json({
+          complete: true,
+          excluded_count: 0,
+          machines: [],
+          auto_machine_id: "m3",
+          hub_fallback: false,
+          recommendations: [{ machine_id: "m3", name: "Third", eligible: true, rank: 1, summary: "Third headroom" }],
+        });
+      }
+      if (url.includes("/dirs?")) return json({ path: "/a", parent: "/", entries: [] });
+      return json({});
+    }));
+    const preset = { machineId: "m1", cwd: "/a" };
+
+    await act(async () => root.render(<NewAgent key="preset" open preset={preset} onClose={() => {}} />));
+    await flush();
+    expect(chip("m1")?.getAttribute("aria-pressed")).toBe("true");
+    expect(localStorage.getItem("new.machine")).toBe("m2");
+    expect(localStorage.getItem("new.machine.mode")).toBe("manual");
+
+    await act(async () => root.render(<NewAgent key="preset" open={false} preset={preset} onClose={() => {}} />));
+    await act(async () => root.render(<NewAgent key="preset" open onClose={() => {}} />));
+    await flush();
+    expect(chip("m2")?.getAttribute("aria-pressed")).toBe("true");
+    expect(localStorage.getItem("new.machine")).toBe("m2");
+  });
+
   it.each(["typed", "browsed"] as const)("keeps a %s folder when a delayed recommendation names another computer", async (kind) => {
     const pending: ((response: Response) => void)[] = [];
     localStorage.setItem("new.cwd.m1", "/a");

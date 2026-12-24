@@ -461,8 +461,10 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     }
     autoMachineRef.current = false;
     setAutoMachine(false);
-    if (rememberMode) localStorage.setItem(AUTO_MACHINE_MODE_KEY, "manual");
-    localStorage.setItem("new.machine", next);
+    if (rememberMode) {
+      localStorage.setItem(AUTO_MACHINE_MODE_KEY, "manual");
+      localStorage.setItem("new.machine", next);
+    }
     setRawMid(next);
   };
   const targetOnline = online.some((m) => m.id === mid);
@@ -627,6 +629,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       const automatic = autoMachinePreference();
       autoMachineRef.current = automatic;
       setAutoMachine(automatic);
+      if (!automatic) setRawMid(localStorage.getItem("new.machine") ?? "");
       setWorkspace(null);
       return;
     }
@@ -634,6 +637,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       const automatic = autoMachinePreference();
       autoMachineRef.current = automatic;
       setAutoMachine(automatic);
+      if (!automatic) setRawMid(localStorage.getItem("new.machine") ?? "");
     }
     if (preset.prompt) {
       promptRevision.current++;
@@ -732,7 +736,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   useEffect(() => { if (open) hostLists.current.clear(); }, [open]);
   useEffect(() => {
     if (!open || !mid) return;
-    if (!autoMachineRef.current) localStorage.setItem("new.machine", mid);
+    // Only setMid persists an explicit pick; an automatic fallback must not replace the remembered computer.
     // another computer picked while the sheet is open: the choice made on the one before goes along if this one can run it
     const before = shownMid.current;
     if (before !== mid) setConfirmedAccount(undefined);
