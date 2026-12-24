@@ -1551,7 +1551,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }
     setPending((ps) => ps.filter((p) => !drop.has(p.id)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deliveryEchoes, live.firstRead, refusedNoRow]);
+  }, [deliveryEchoes, live.firstRead, refusedNoRow, outbox]); // outbox: a receipt can come after the transcript
 
   // Reconcile accepted sends past SENT_GRACE_MS even when the transcript is quiet. Queue reconciliation runs in a
   // layout effect before this timer, so a queue projection can claim a send at the deadline. Slash commands fast-settle,

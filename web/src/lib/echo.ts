@@ -14,12 +14,17 @@ export const CLOCK_SLACK_MS = 120_000;
 // i18n-ignore: matches the words the hub writes into the text it cut
 const CUT_MARK = "\n…（已截断";
 
+/** A picture as the terminal runner types it, before the message's words (node tuiMessageText): the transcript then has
+ *  no image item for it. */
+const TYPED_IMAGE = /\[Image attached: [^\]\n]*\]/g;
+
 /** Comparable form: the phone's image note, pasted wrappers and Claude's "[Image #21]" placeholders removed, no whitespace. */
 export function normalizeWords(s: string): string {
   return s
     .replace(/<attached_images>[\s\S]*?<\/attached_images>/g, "")
     .replace(/<[\\/]*pasted_content[^>]*>/g, "")
     .replace(/\[Image #\d+\]/g, "")
+    .replace(TYPED_IMAGE, "")
     .replace(/\s+/g, "");
 }
 
@@ -77,7 +82,8 @@ export function isEcho(sent: Sent, user: Seen): boolean {
   if (user.source || user.injected || user.from) return false;
   const at = timeOrNaN(user.ts);
   if (!Number.isNaN(at) && at < sent.at - (sent.inDoubt ? 5_000 : CLOCK_SLACK_MS)) return false;
-  if (user.images.length + (user.photos?.length ?? 0) < sent.images.length) return false;
+  const typed = user.text.match(TYPED_IMAGE)?.length ?? 0;
+  if (user.images.length + (user.photos?.length ?? 0) + typed < sent.images.length) return false;
   const cut = user.text.lastIndexOf(CUT_MARK);
   if (cut >= 0) {
     const start = normalizeWords(user.text.slice(0, cut));

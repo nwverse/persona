@@ -17,6 +17,7 @@ import { chosenManager, noteConversation, otherManager } from "./manager-choice"
 import { apiOp, isTransient, OP_OFFLINE_MS, OP_RETRY_MS } from "./ops";
 import { echoed, isEcho, type Seen, type Sent } from "./echo";
 import { parseUserText, type ChatLine, type UserMessage } from "./turns";
+import { timeOrNaN } from "./times";
 import type { Item } from "./types";
 import { beginMessageSend, messageDelivered, messageDeliveredWhileWorking, settleMessageEcho } from "./message-send";
 import { assertDelivered, isKept, showKept, type KeptReply } from "./undelivered";
@@ -59,6 +60,9 @@ export interface OutboxEntry {
   /** Degraded after an accepted send went past SENT_GRACE_MS without a transcript echo: stays visible with
    *  Check, Copy, and explicit Resend until the transcript echoes it, the user clears it, or FAILED_RETENTION_MS expires. */
   unconfirmedEcho?: true;
+  /** The hub's receipt says it went in (this page asked): it is not asked for again, and once the transcript has a later
+   *  message of the owner's its own copy is further up, so the bubble goes. */
+  delivered?: true;
   /** Why the computer sent the owner's message through a Claude session's message inbox (relay_reason): an uncertain
    *  one whose session runs an older Persona plugin says what fixes it. */
   relay?: string;
@@ -131,10 +135,17 @@ function degradeUnconfirmed(e: OutboxEntry, deliveredWorking = false): OutboxEnt
   };
 }
 
+/** The owner wrote again after `e` and the transcript has that message. The clocks get their slack, and a message that
+ *  is not the owner's own (a relay, a supervisor's) proves nothing. */
+function followed(e: OutboxEntry, users: Seen[]): boolean {
+  return users.some((u) => !u.source && !u.injected && !u.from && timeOrNaN(u.ts) > e.at + CLOCK_SLACK_MS);
+}
+
 /** What stays once the transcript moved: arrived ones go (one copy each); slash commands still fast-settle past
  *  SENT_GRACE_MS, whereas accepted user messages that have not echoed past SENT_GRACE_MS degrade in place to an
  *  unconfirmed bubble (Check / Copy / Resend / Delete) instead of vanishing, until the transcript echoes them, the
- *  user removes them, or FAILED_RETENTION_MS expires.
+ *  user removes them, or FAILED_RETENTION_MS expires. One the hub's receipt confirmed also goes once a later message of
+ *  the owner's is in: its copy may be on a page not loaded. Without a receipt it always stays.
  *  `users`: the latest user messages and the items the hub tied to a message (taggedSeen). `claimed`: the ones that
  *  already answered one, kept across calls. A definite new-id failure never settles by words alone: its Retry must
  *  stay until the bounded retention expires it. */
@@ -148,11 +159,11 @@ export function settle(
   const shown = echoed(list.filter((e) => e.state !== "failed" || (!e.newId && (e.restored || e.inDoubt))), users, outboxSent, claimed);
   const tied = new Set(users.flatMap((u) => u.client_msg_id ?? []));
   return list.flatMap((e) => {
-    if (shown.has(e) || (e.state === "failed" && !e.wordsOnly && tied.has(e.id))) return [];
+    if (shown.has(e) || (e.delivered && followed(e, users)) || (e.state === "failed" && !e.wordsOnly && tied.has(e.id))) return [];
     if (e.state === "failed") return now - e.at < FAILED_RETENTION_MS ? [e] : [];
     if (e.state === "sent" && now - (e.acceptedAt ?? e.at) >= SENT_GRACE_MS) {
       if (isFastSettleCommand(e) || now - e.at >= FAILED_RETENTION_MS) return [];
-      return [degradeUnconfirmed(e, Boolean(isDeliveredWorking?.(e)))];
+      return [degradeUnconfirmed(e, Boolean(e.delivered || isDeliveredWorking?.(e)))];
     }
     return [e];
   });
@@ -835,7 +846,7 @@ function readDelivery(mid: string, sid: string, id: string, refreshTranscript: b
     const receipt = op && messageOperation(op, mid, sid, id) ? op : undefined;
     const outcome = receipt && (receipt.state === "failed" || receipt.state === "unknown") ? operationOutcome(receipt) : undefined;
     if (receipt?.state === "done" || outcome?.body.delivered === "yes") {
-      update(key, id, { ...clearFailure, state: "sent", acceptedAt: Date.now(), clearable: undefined, newId: undefined, inDoubt: undefined, checkFailed: undefined, unconfirmedEcho: undefined });
+      update(key, id, { ...clearFailure, state: "sent", delivered: true, acceptedAt: Date.now(), clearable: undefined, newId: undefined, inDoubt: undefined, checkFailed: undefined, unconfirmedEcho: undefined });
       return "applied";
     }
     if (receipt?.state === "failed" || outcome?.body.delivered === "none") {
@@ -880,7 +891,7 @@ export function startOutboxRechecks(): () => void {
         if (split <= 0) continue;
         const mid = key.slice(0, split), sid = key.slice(split + 1);
         const jobs = entries
-          .filter((entry) => entry.state === "failed" && entry.inDoubt && (includeChecked || !entry.checkFailed) && !checks.has(entry))
+          .filter((entry) => entry.state === "failed" && entry.inDoubt && !entry.delivered && (includeChecked || !entry.checkFailed) && !checks.has(entry))
           .map((entry) => readDelivery(mid, sid, entry.id, false));
         // A burst can include several messages from the same chat. Read its open transcript once.
         if (jobs.length) void Promise.all(jobs).then((results) => {
@@ -958,7 +969,7 @@ export function retryOutboxEntry(mid: string, sid: string, id: string, clearDraf
   if (e.inDoubt) return { id, sent: checkOutbox(mid, sid, id).then((result) => result === "applied") };
   // A gap the hub never answered is retried with the same id (the hub does it at most once). A definite answer stays
   // on the old receipt, so this ordinary Retry is a new operation.
-  const next: OutboxEntry = { ...e, ...clearFailure, id: e.newId ? uuid() : e.id, newId: false, state: "sending", acceptedAt: undefined, at: Date.now() };
+  const next: OutboxEntry = { ...e, ...clearFailure, id: e.newId ? uuid() : e.id, newId: false, delivered: undefined, state: "sending", acceptedAt: undefined, at: Date.now() };
   const flight = beginMessageSend(mid, sid, next.id, next.text, { hasImages: next.images.length > 0 });
   noteWritten(next.id, next.at);
   write(key, list(key).map((x) => (x.id === id ? next : x)));

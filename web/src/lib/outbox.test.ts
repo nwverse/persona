@@ -775,6 +775,65 @@ describe("automatic delivery checks", () => {
     expect(fetcher.mock.calls.every(([path, init]) => path.startsWith("/api/v1/ops/") && !init.method)).toBe(true);
   });
 
+  // The terminal runner types a picture as "[Image attached: <path>]" before the words, so the transcript has no image item.
+  const typedPicture = (id: string, ts: string) =>
+    ({ id, text: "[Image attached: /tmp/example/image-1-1.png]\n\nIs the example report ready", images: [], ts });
+
+  it("recognises a sent picture the terminal typed as a path", () => {
+    const at = Date.now();
+    const sent = { id: "pic", text: "Is the example report ready", images: [{ media_type: "image/png", data: "AAAA" }], at };
+    expect(arrived(sent, [typedPicture("line-1", new Date(at + 1000).toISOString())])).toBe(true);
+    // two pictures sent, one typed: not its copy
+    expect(arrived({ ...sent, images: [...sent.images, ...sent.images] }, [typedPicture("line-1", new Date(at + 1000).toISOString())])).toBe(false);
+  });
+
+  it("lets go of a message the hub delivered once a later one is in the transcript, instead of sending it to the end for ever", async () => {
+    const at = Date.now();
+    keepFailed("m", "a", { id: "first", text: "An earlier question", images: [], at }, new ApiError(502, "Delivery unknown", { delivered: "unknown" }));
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(receipt("a", "first", "done"))));
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(outbox()["m/a"][0]).toMatchObject({ id: "first", state: "sent" });
+    // The loaded page starts after it: only a question written minutes later is there.
+    settleOutbox("m", "a", [{ id: "line-9", text: "A later question", images: [], ts: new Date(at + 300_000).toISOString() }]);
+    expect(outbox()["m/a"]).toBeUndefined();
+  });
+
+  it("keeps a message no receipt confirms, and a delivered one nothing later has followed", async () => {
+    const at = Date.now();
+    const later = { id: "line-9", text: "A later question", images: [], ts: new Date(at + 300_000).toISOString() };
+    keepFailed("m", "a", { id: "lost", text: "Never delivered", images: [], at }, new ApiError(502, "Delivery unknown", { delivered: "unknown" }));
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(receipt("a", "lost", "pending"))));
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    settleOutbox("m", "a", [later]);
+    expect(outbox()["m/a"]).toHaveLength(1);
+
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(receipt("a", "lost", "done"))));
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    settleOutbox("m", "a", [{ ...later, ts: new Date(at + 1000).toISOString() }, { ...later, id: "relay", source: { kind: "supervision" } }]);
+    expect(outbox()["m/a"]).toHaveLength(1);
+  });
+
+  it("does not make a delivered message look newly sent again at every focus", async () => {
+    const at = Date.now();
+    keepFailed("m", "a", { id: "first", text: "An earlier question", images: [], at }, new ApiError(502, "Delivery unknown", { delivered: "unknown" }));
+    const fetcher = vi.fn(() => Promise.resolve(receipt("a", "first", "done")));
+    vi.stubGlobal("fetch", fetcher);
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    await vi.advanceTimersByTimeAsync(SENT_GRACE_MS);
+    settleOutbox("m", "a", []);
+    expect(outbox()["m/a"][0]).toMatchObject({ state: "failed", inDoubt: true });
+    page.visibilityState = "visible";
+    browser.dispatchEvent(new Event("focus"));
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(outbox()["m/a"][0]).toMatchObject({ state: "failed", inDoubt: true });
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
   it("tries an inconclusive receipt again on a later recovery", async () => {
     sendInDoubt("a", "first");
     const fetcher = vi.fn((_input: string, _init: RequestInit) => Promise.resolve(receipt("a", "first", "done")))
