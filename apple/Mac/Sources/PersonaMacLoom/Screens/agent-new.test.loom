@@ -15,6 +15,48 @@ test "another computer brings its own last folder; an offline one cannot be pick
     expect(state("mid") == "laptop")
 }
 
+test "a folder typed first stays when another computer is picked" {
+    handle("appear")
+    advance(20)
+    type("folder", "-next")
+    tap("machine-laptop")
+    expect(state("mid") == "laptop" && state("cwd") == "/home/me/shop-api-next")
+}
+
+test "an emptied folder is filled in for the computer picked" {
+    handle("appear")
+    advance(20)
+    set(cwd: "")
+    tap("machine-laptop")
+    expect(state("cwd") == "/Users/me/code/weather")
+}
+
+test "another computer clears the launcher's name, then shows its own default" {
+    handle("appear")
+    advance(20)
+    expect(state("launcherName") == "Model Chat")
+    tap("machine-laptop")
+    expect(state("launcherName") == "")
+    advance(20)
+    expectCall("hub.get", args: ["/api/v1/machines/laptop/launchers?purpose=agent.new"], count: 1)
+    expect(state("launcherName") == "Opus 5.5")
+}
+
+test "a launcher answer for a computer no longer picked is dropped" {
+    handle("appear")
+    advance(20)
+    tap("machine-laptop")
+    set(mid: "server")
+    advance(20)
+    expect(state("launcherName") == "")
+}
+
+test "a failed launcher read follows the launcher, not the old name" {
+    scenario("launcher-failed")
+    expectCall("hub.get", args: ["/api/v1/machines/laptop/launchers?purpose=agent.new"], count: 1)
+    expect(element("launcher").exists && state("launcherName") == "")
+}
+
 test "start sends the computer, folder and first message and opens the new session" {
     handle("appear")
     advance(20)

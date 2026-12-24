@@ -6,23 +6,8 @@
       "sequence": [
         {
           "value": {
-            "machines": [
-              {
-                "id": "server",
-                "name": "Hub",
-                "online": true
-              }
-            ]
-          },
-          "delayMs": 2
-        },
-        {
-          "value": {
-            "launchers": [],
-            "default": {
-              "provider": "claude",
-              "model": "Opus 5.5"
-            }
+            "machine_id": "studio",
+            "launcher": "claude"
           },
           "delayMs": 2
         },
@@ -40,6 +25,16 @@
                 {"date": "2026-12-07", "in": 500, "out": 100, "cache_read": 0, "cache_write": 0, "req": 1}
               ],
               "stored": true
+            }
+          },
+          "delayMs": 2
+        },
+        {
+          "value": {
+            "launchers": [],
+            "default": {
+              "provider": "claude",
+              "model": "Opus 5.5"
             }
           },
           "delayMs": 2
@@ -82,6 +77,52 @@
             "composer",
             "整理今天的会议并准备要点"
           ]
+        }
+      ]
+    },
+    "no-computer": {
+      "libraries": {
+        "hub.get": {
+          "sequence": [
+            {
+              "value": {
+                "machine_id": ""
+              }
+            },
+            {
+              "value": {
+                "usage": {
+                  "days": [
+                    {"date": "2026-12-07", "in": 500, "out": 100, "cache_read": 0, "cache_write": 0, "req": 1}
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      },
+      "actions": [
+        {
+          "handle": "appear"
+        },
+        {
+          "advance": 20
+        }
+      ]
+    },
+    "unreachable": {
+      "libraries": {
+        "hub.get": {
+          "error": "http",
+          "delayMs": 2
+        }
+      },
+      "actions": [
+        {
+          "handle": "appear"
+        },
+        {
+          "advance": 20
         }
       ]
     },

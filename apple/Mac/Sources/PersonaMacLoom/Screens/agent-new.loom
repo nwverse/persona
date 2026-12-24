@@ -40,24 +40,32 @@ on appear() {
         mid = wanted != "" && machine(wanted) != nil ? wanted : first(filter(machines, m => m.online == true))?.id ?? ""
         cwd = (params.cwd ?? "") != "" ? params.cwd : lastFolder(mid)
         error = ""
-        if mid != "" {
-            try {
-                let l = await hub.get("/api/v1/machines/\(seg(mid))/launchers?purpose=agent.new")
-                launcherName = l.default?.model ?? l.default?.provider ?? ""
-            } catch err {
-                launcherName = ""
-            }
-        }
+        emit("loadLauncher", mid)
     } catch err {
         error = str(err)
     }
     loaded = true
 }
 
+// The default Start runs on that computer. No name (not read yet, or the read failed) shows "follow launcher"; an answer
+// that arrives after another computer was picked is dropped.
+on loadLauncher(id) {
+    launcherName = ""
+    if id != "" {
+        try {
+            let l = await hub.get("/api/v1/machines/\(seg(id))/launchers?purpose=agent.new")
+            if id == mid { launcherName = l.default?.model ?? l.default?.provider ?? "" }
+        } catch _ {}
+    }
+}
+
+// The folder follows the computer only while it is empty or still the one filled in for the computer before.
 on pick(id) {
     if online(id) && id != mid {
+        let filledIn = trim(cwd) == "" || cwd == lastFolder(mid)
         mid = id
-        cwd = lastFolder(id)
+        if filledIn { cwd = lastFolder(id) }
+        emit("loadLauncher", id)
     }
 }
 

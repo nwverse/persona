@@ -103,13 +103,27 @@ component Suggestion(key) {
 on fill(text) { draft = text }
 
 on appear() {
+    emit("loadModel")
+    emit("loadUsage")
+}
+
+// The model a new chat starts on, read where the hub starts it: the assistant's own computer (GET /api/v1/assistant
+// machine_id, as the web's model pill does), never just the first one listed. Unknown or failed: no chip.
+on loadModel() {
+    var name = ""
     try {
-        let machines = await hub.get("/api/v1/machines")
-        let mid = first(machines.machines ?? [])?.id ?? ""
+        let a = await hub.get("/api/v1/assistant")
+        let mid = a?.machine_id ?? ""
         if mid != "" {
             let l = await hub.get("/api/v1/machines/\(seg(mid))/launchers?purpose=assistant")
-            modelName = l.default?.model ?? ""
+            name = l.default?.model ?? ""
         }
+    } catch _ {}
+    modelName = name
+}
+
+on loadUsage() {
+    try {
         let u = await hub.get("/api/v1/usage/days?days=280")
         usageDays = u.usage?.days ?? []
     } catch err {

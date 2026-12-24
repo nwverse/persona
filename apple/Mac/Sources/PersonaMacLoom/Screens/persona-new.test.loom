@@ -36,6 +36,24 @@ test "the hub's usage draws the calendar line and the default model chip" {
     expect(state("modelName") == "Opus 5.5")
 }
 
+test "the model is the default on the assistant's own computer, not on the first one listed" {
+    handle("appear")
+    advance(20)
+    expectCall("hub.get", args: ["/api/v1/machines/studio/launchers?purpose=assistant"], count: 1)
+    expectCall("hub.get", args: ["/api/v1/machines"], count: 0)
+}
+
+test "no assistant computer: no model chip, and the calendar still draws" {
+    scenario("no-computer")
+    expect(!element("model").exists && element("usage-chart").exists)
+}
+
+test "a failed assistant read still asks for the usage calendar" {
+    scenario("unreachable")
+    expectCall("hub.get", args: ["/api/v1/usage/days?days=280"], count: 1)
+    expect(!element("model").exists && state("modelName") == "")
+}
+
 test "attachments and the profile open on the web" {
     tap("attach")
     expectCall("app.openWeb", args: ["/persona/new"], count: 1)

@@ -70,6 +70,16 @@
             }
           },
           "delayMs": 2
+        },
+        {
+          "value": {
+            "launchers": [],
+            "default": {
+              "provider": "claude",
+              "model": "Opus 5.5"
+            }
+          },
+          "delayMs": 2
         }
       ]
     },
@@ -145,6 +155,31 @@
         },
         {
           "advance": 20
+        }
+      ]
+    },
+    "launcher-failed": {
+      "state": {
+        "mid": "laptop",
+        "launcherName": "Model Chat"
+      },
+      "libraries": {
+        "hub.get": {
+          "error": "http",
+          "delayMs": 2
+        }
+      },
+      "actions": [
+        {
+          "handle": {
+            "name": "loadLauncher",
+            "args": [
+              "laptop"
+            ]
+          }
+        },
+        {
+          "advance": 10
         }
       ]
     },
