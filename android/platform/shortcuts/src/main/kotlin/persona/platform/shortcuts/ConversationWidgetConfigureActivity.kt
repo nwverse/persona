@@ -175,11 +175,11 @@ internal object ConversationWidgetPickerModel {
         val eligibleAssistant = assistant.conversations
             .distinctBy { it.key }
             .filter { conv ->
-                !conv.deleted && !conv.archived && !conv.isSpace &&
+                !conv.deleted && !conv.archived && !conv.isSpace && conv.origin != "aside" &&
                     conv.key !in seenKeys && conv.sessionId != backgroundId
             }
             .map { liveByKey[it.key] ?: it }
-            .filter { !it.deleted && !it.archived && !it.isSpace }
+            .filter { !it.deleted && !it.archived && !it.isSpace && it.origin != "aside" }
         val pinnedOptions = mutableListOf<ConversationWidgetOption>()
         val seenPinIds = HashSet<String>()
         for (rawPin in assistant.conversationPins) {
