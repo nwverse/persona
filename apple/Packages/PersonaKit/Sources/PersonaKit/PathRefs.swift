@@ -191,7 +191,8 @@ public nonisolated enum PathLinkURL {
 }
 
 /// An answer's Markdown, ready to have its paths linked (`linked`): where the paths are in it, outside code blocks,
-/// formulas and links (written or bare), and the code spans that are a whole path (the span is the link).
+/// formulas and links (written or bare), and the code spans that are a whole path (the span is the link). Linking them changes
+/// no bold, italics or strikethrough (`keepingEmphasis`).
 public nonisolated struct PathMarkdown: Sendable {
     public struct Spot: Sendable {
         public var range: NSRange
@@ -252,7 +253,7 @@ public nonisolated struct PathMarkdown: Sendable {
             }
             if spots.count >= limit { break }
         }
-        self.spots = Array(spots.prefix(limit))
+        self.spots = Self.keepingEmphasis(Array(spots.prefix(limit)), in: source, until: deadline)
         self.written = Array(written.prefix(limit))
         paths = PathRefs.unique(self.spots.map(\.ref))
         let ns = source as NSString
@@ -499,6 +500,89 @@ public nonisolated struct PathMarkdown: Sendable {
             out.append(Spot(range: r.range, ref: r, code: false))
         }
         return out.sorted { $0.range.location < $1.range.location }
+    }
+
+    /// The spots whose links leave the text's bold, italics and strikethrough as they are. Markdown opens and closes emphasis by the
+    /// characters on both sides of its marks, and a link has a bracket where the path had a letter: `**see /work/a.md**里` would
+    /// show its asterisks. No rule of ours says which marks pair up: the parser reads the paragraph with the link and without,
+    /// and a path whose link changes anything stays words. Only a path with a mark beside it, or at its own edge, is looked at,
+    /// so nearly every answer costs nothing here.
+    private static func keepingEmphasis(_ spots: [Spot], in source: String, until deadline: ContinuousClock.Instant) -> [Spot] {
+        let ns = source as NSString
+        func mark(_ at: Int) -> Bool { at >= 0 && at < ns.length && "*_~".utf16.contains(ns.character(at: at)) }
+        func touched(_ s: Spot) -> Bool {
+            let end = NSMaxRange(s.range)
+            return !s.code && [s.range.location - 1, s.range.location, end - 1, end].contains(where: mark)
+        }
+        guard spots.contains(where: touched) else { return spots }
+        var out: [Spot] = [], rest = spots[...]
+        while let first = rest.first {
+            guard touched(first) else { out.append(first); rest = rest.dropFirst(); continue }
+            let limit = 8000, block = paragraph(around: first.range.location, in: ns, limit: limit)
+            let here = rest.prefix { NSLocationInRange($0.range.location, block) }
+            rest = rest.dropFirst(here.count)
+            let asked = block.length <= limit ? here.filter(touched) : [] // a line longer than that is not worth its reading
+            /// What is emphasized in the paragraph, character by character, with `links` made in it.
+            func emphasis(_ links: [Spot]) -> [UInt32]? {
+                let text = NSMutableString(string: ns.substring(with: block))
+                for s in links.reversed() {
+                    text.replaceCharacters(in: NSRange(location: s.range.location - block.location, length: s.range.length),
+                                           with: "[" + ns.substring(with: s.range) + "](" + PathLinkURL.scheme + ":a)")
+                }
+                guard let words = try? AttributedString(markdown: SingleTildeEscape.apply(text as String), options: .init(interpretedSyntax: .full)) else { return nil }
+                return words.runs.flatMap { run in
+                    let kind = (run.inlinePresentationIntent ?? []).intersection([.stronglyEmphasized, .emphasized, .strikethrough])
+                    return words.unicodeScalars[run.range].map { $0.value << 8 | UInt32(truncatingIfNeeded: kind.rawValue) }
+                }
+            }
+            // Each by itself, since the others may not be there on the computer; then all of those together.
+            let written = asked.isEmpty ? nil : emphasis([])
+            var kept = written == nil ? [] : asked.filter { ContinuousClock.now < deadline && emphasis([$0]) == written }
+            if kept.count > 1, emphasis(kept) != written {
+                let alone = kept
+                kept = []
+                for s in alone where ContinuousClock.now < deadline && emphasis(kept + [s]) == written { kept.append(s) }
+            }
+            out += here.filter { s in !touched(s) || kept.contains { $0.range == s.range } }
+        }
+        return out
+    }
+
+    /// The lines around `at` that emphasis may go through: up to a blank one, a list's next item, a code block or a formula on each
+    /// side; a table's row by itself. With more than `limit` characters in them, the line alone.
+    private static func paragraph(around at: Int, in ns: NSString, limit: Int) -> NSRange {
+        func line(_ at: Int) -> NSRange { ns.lineRange(for: NSRange(location: at, length: 0)) }
+        func words(_ line: NSRange) -> Substring { ns.substring(with: line).drop(while: \.isWhitespace) }
+        /// A numbered item's number.
+        func number(_ words: Substring) -> Substring? {
+            let digits = words.prefix { $0.isASCII && $0.isNumber }, rest = words.dropFirst(digits.count)
+            return !digits.isEmpty && (rest.hasPrefix(". ") || rest.hasPrefix(") ")) ? digits : nil
+        }
+        // Four spaces in, a marker may be more of a paragraph's words, and so may a number but 1 under words that are no item.
+        func item(_ own: NSRange) -> Bool {
+            let whole = ns.substring(with: own), w = whole.drop { $0 == " " }
+            guard whole.count - w.count < 4 else { return false }
+            if ["- ", "* ", "+ "].contains(w.prefix(2)) { return true }
+            guard let n = number(w) else { return false }
+            guard n != "1", own.location > 0 else { return true }
+            let above = line(own.location - 1) // the item before it, or more of that item's words
+            return number(words(above)) != nil || ns.substring(with: above).hasPrefix("  ")
+        }
+        func outside(_ line: NSRange) -> Bool { let w = words(line); return w.isEmpty || ["```", "~~~", "$$", "\\[", "\\]"].contains { w.hasPrefix($0) } }
+        let own = line(at)
+        var first = own, out = own
+        if words(own).hasPrefix("|") { return own }
+        while out.location > 0, !item(first), out.length <= limit {
+            first = line(out.location - 1)
+            if outside(first) { break }
+            out = NSUnionRange(first, out)
+        }
+        while NSMaxRange(out) < ns.length, out.length <= limit {
+            let next = line(NSMaxRange(out))
+            if outside(next) || item(next) { break }
+            out = NSUnionRange(out, next)
+        }
+        return out.length <= limit ? out : own
     }
 
     /// A line's code spans: a run of backticks to the next run of the same length (the span, and what is in it).
