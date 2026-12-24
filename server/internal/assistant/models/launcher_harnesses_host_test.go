@@ -230,7 +230,7 @@ func TestHarnessPickerGroupsAndSaysWhy(t *testing.T) {
 	}
 	// a computer without Codex says so, and nothing runs instead
 	got = harnessPicker(t, true, claude)
-	if h := got["codex"]; h.State != assistantwire.HarnessUnavailable || h.Reason != i18n.T(i18n.ZhHans, "assistant-execution.reason_runtime_not_ready", i18n.Args{"runtime": "codex", "machine": "server"}) {
+	if h := got["codex"]; h.State != assistantwire.HarnessUnavailable || h.Reason != i18n.T(i18n.ZhHans, "assistant-models_launchers.harness_not_installed", i18n.Args{"harness": "Codex", "machine": "server"}) {
 		t.Errorf("codex on a computer without it %+v", h)
 	}
 	if h := got["claude"]; h.State != assistantwire.HarnessReady {

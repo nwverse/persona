@@ -101,5 +101,6 @@
   "harness_own_account": "{harness} は自身のアカウントでしか動かないため、{gateway} は使えません",
   "cell_not_offered": "{gateway} は {harness} に {model} を提供していません",
   "cell_quota": "{harness} の {model} の利用枠を使い切りました",
-  "cell_unknown": "{gateway} では {harness} で {model} が動くか分かっていません"
+  "cell_unknown": "{gateway} では {harness} で {model} が動くか分かっていません",
+  "harness_not_installed": "{machine} に {harness} がインストールされていません"
 }

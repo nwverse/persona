@@ -118,7 +118,7 @@
   "matrix_sort_aa": "AA 指数",
   "matrix_uses_other": "{count} 次",
   "matrix_uses_scope": "按最近 {days} 天所有电脑上 Agent 的请求次数统计，不区分经由哪个供应商",
-  "matrix_updated": "{when}更新",
+  "matrix_updated": "更新于{when}",
   "matrix_aa_scope": "Artificial Analysis 智能指数",
   "matrix_aa_none": "Artificial Analysis 智能指数：Persona 目前还没有它的数据来源",
   "matrix_no_data": "无数据",

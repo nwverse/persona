@@ -101,5 +101,6 @@
   "harness_own_account": "{harness} runs only on its own account, so it can’t use {gateway}",
   "cell_not_offered": "{gateway} doesn’t offer {model} to {harness}",
   "cell_quota": "The quota of {model} is used up for {harness}",
-  "cell_unknown": "{gateway} hasn’t said whether {harness} can run {model}"
+  "cell_unknown": "{gateway} hasn’t said whether {harness} can run {model}",
+  "harness_not_installed": "{harness} is not installed on {machine}"
 }

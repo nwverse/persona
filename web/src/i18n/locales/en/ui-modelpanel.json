@@ -119,7 +119,7 @@
   "matrix_uses_one": "{count} use",
   "matrix_uses_other": "{count} uses",
   "matrix_uses_scope": "Requests by Agents on all your computers in the last {days} days, whichever provider they used",
-  "matrix_updated": "updated {when}",
+  "matrix_updated": "Updated: {when}",
   "matrix_aa_scope": "Artificial Analysis Intelligence Index",
   "matrix_aa_none": "Artificial Analysis Intelligence Index: Persona has no data source for it yet",
   "matrix_no_data": "No data",

@@ -444,6 +444,10 @@ func (c *Component) launcherGateways(ctx context.Context, machine, purpose strin
 				switch {
 				case v.Blocked(): // what is missing (not installed, out of scope) before what the picker makes of it
 					h.Reason = verdictWhy(v, lang, true)
+					if slices.ContainsFunc(v.Reasons, func(r ExecReason) bool { return r.Code == proto.ReasonRuntimeNotReady }) {
+						args["machine"] = cmp.Or(d.Machines[machine].Name, machine)
+						h.Reason = i18n.T(lang, "assistant-models_launchers.harness_not_installed", args)
+					}
 				case i >= 0:
 					h.Reason = left[i].Reason
 				case unreadyWhy(v, lang) != "":
