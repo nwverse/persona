@@ -779,13 +779,8 @@ type skippedPreset struct {
 	Reason string
 }
 
-// joinSkipped renders the skipped presets for a task's why: "name: reason", in the order they were passed over.
 func joinSkipped(skipped []skippedPreset) string {
-	parts := make([]string, 0, len(skipped))
-	for _, s := range skipped {
-		parts = append(parts, s.Name+": "+s.Reason)
-	}
-	return strings.Join(parts, "; ")
+	return startdefaults.JoinNamedReasons(skipped, func(s skippedPreset) (string, string) { return s.Name, s.Reason })
 }
 
 // usablePresets splits the choices into those the source says can start now, in their stated order with weight 0
@@ -809,35 +804,12 @@ func usablePresets(choices []PresetChoice, source map[string]startCandidate) (us
 	return usable, skipped
 }
 
-// topPriorityGroup is the usable presets of the highest priority that has any, order and weights kept.
 func topPriorityGroup(usable []PresetChoice) []PresetChoice {
-	priorities := make([]int, len(usable))
-	for i, c := range usable {
-		priorities[i] = c.Priority
-	}
-	idxs := startdefaults.TopPriorityIndices(priorities)
-	if len(idxs) == 0 {
-		return nil
-	}
-	group := make([]PresetChoice, len(idxs))
-	for i, idx := range idxs {
-		group[i] = usable[idx]
-	}
-	return group
+	return startdefaults.TopPriorityItems(usable, func(c PresetChoice) int { return c.Priority })
 }
 
-// weightedPreset picks one of the usable presets of the winning priority group.
 func weightedPreset(roll func(int) int, usable []PresetChoice) PresetChoice {
-	priorities := make([]int, len(usable))
-	weights := make([]int, len(usable))
-	for i, c := range usable {
-		priorities[i], weights[i] = c.Priority, c.Weight
-	}
-	idx := startdefaults.PickWeightedIndex(roll, priorities, weights)
-	if idx < 0 {
-		return PresetChoice{}
-	}
-	return usable[idx]
+	return startdefaults.PickWeightedItem(roll, usable, func(c PresetChoice) int { return c.Priority }, func(c PresetChoice) int { return c.Weight })
 }
 
 // goalRefusal: a session.start that carried a goal was refused for it (an old node, an agent other than Claude Code or
