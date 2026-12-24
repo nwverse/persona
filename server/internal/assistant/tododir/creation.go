@@ -100,35 +100,10 @@ func ClaimPromotedDirectionIDs(directionID string, candidates []ClaimCandidate, 
 		}
 	}
 
-	reconcileEligible := func(c ClaimCandidate) bool {
-		if promotedAt <= 0 {
-			return true
-		}
-		return c.createdAt > 0 && c.createdAt < promotedAt && (c.updatedAt == 0 || c.updatedAt <= promotedAt)
-	}
-
 	claimed := make(map[string]bool)
 	queue := make([]string, 0)
 	for _, c := range byID {
-		if strings.TrimSpace(c.directionID) != "" {
-			continue
-		}
-		if !reconcileEligible(c) {
-			continue
-		}
-		direct := false
-		if c.supervisor != "" {
-			direct = c.supervisor == directionID
-		} else {
-			home := strings.TrimSpace(c.conversationID)
-			if home == "" {
-				home = strings.TrimSpace(c.origin)
-			}
-			if home == directionID && (previouslyEndedAt <= 0 || c.createdAt > previouslyEndedAt) {
-				direct = true
-			}
-		}
-		if direct {
+		if directClaimEligible(directionID, c, previouslyEndedAt, promotedAt) {
 			claimed[c.id] = true
 			queue = append(queue, c.id)
 		}
@@ -141,21 +116,10 @@ func ClaimPromotedDirectionIDs(directionID string, candidates []ClaimCandidate, 
 			if claimed[childID] {
 				continue
 			}
-			child := byID[childID]
-			if strings.TrimSpace(child.directionID) != "" {
-				continue
+			if childClaimEligible(directionID, byID[childID], previouslyEndedAt, promotedAt) {
+				claimed[childID] = true
+				queue = append(queue, childID)
 			}
-			if child.supervisor != "" && child.supervisor != directionID {
-				continue
-			}
-			if !reconcileEligible(child) {
-				continue
-			}
-			if child.supervisor == "" && previouslyEndedAt > 0 && child.createdAt <= previouslyEndedAt {
-				continue
-			}
-			claimed[childID] = true
-			queue = append(queue, childID)
 		}
 	}
 
@@ -168,4 +132,85 @@ func ClaimPromotedDirectionIDs(directionID string, candidates []ClaimCandidate, 
 	}
 	slices.Sort(out)
 	return out
+}
+
+// CanClaimPromotedDirection reports whether targetID is currently eligible to be claimed by directionID given a fresh
+// open-task snapshot. Callers run this under the to-do write lock right before writing direction_id so concurrent
+// supervision transfers, manual direction clears, or post-promotion edits cannot be overwritten with a stale direction.
+func CanClaimPromotedDirection(directionID, targetID string, candidates []ClaimCandidate, previouslyEndedAt, promotedAt int64) bool {
+	if directionID == "" || targetID == "" || len(candidates) == 0 {
+		return false
+	}
+	byID := make(map[string]ClaimCandidate, len(candidates))
+	for _, c := range candidates {
+		if c.id != "" {
+			byID[c.id] = c
+		}
+	}
+	cur, ok := byID[targetID]
+	if !ok {
+		return false
+	}
+	if directClaimEligible(directionID, cur, previouslyEndedAt, promotedAt) {
+		return true
+	}
+	if !childClaimEligible(directionID, cur, previouslyEndedAt, promotedAt) {
+		return false
+	}
+	// Walk partOf ancestors: either an ancestor already carries directionID (for example, claimed earlier in the same
+	// pass or already owned by directionID) or an ancestor is directly eligible, with no intermediate hop owned by
+	// another direction or supervised by another conversation.
+	seen := map[string]bool{targetID: true}
+	for pid := cur.partOf; pid != "" && !seen[pid]; {
+		seen[pid] = true
+		p, exists := byID[pid]
+		if !exists {
+			return false
+		}
+		if strings.TrimSpace(p.directionID) == directionID {
+			if p.supervisor != "" && p.supervisor != directionID {
+				return false
+			}
+			return true
+		}
+		if directClaimEligible(directionID, p, previouslyEndedAt, promotedAt) {
+			return true
+		}
+		if !childClaimEligible(directionID, p, previouslyEndedAt, promotedAt) {
+			return false
+		}
+		pid = p.partOf
+	}
+	return false
+}
+
+func reconcileClaimEligible(c ClaimCandidate, promotedAt int64) bool {
+	if promotedAt <= 0 {
+		return true
+	}
+	return c.createdAt > 0 && c.createdAt < promotedAt && (c.updatedAt == 0 || c.updatedAt <= promotedAt)
+}
+
+func directClaimEligible(directionID string, c ClaimCandidate, previouslyEndedAt, promotedAt int64) bool {
+	if strings.TrimSpace(c.directionID) != "" || !reconcileClaimEligible(c, promotedAt) {
+		return false
+	}
+	if c.supervisor != "" {
+		return c.supervisor == directionID
+	}
+	home := strings.TrimSpace(c.conversationID)
+	if home == "" {
+		home = strings.TrimSpace(c.origin)
+	}
+	return home == directionID && (previouslyEndedAt <= 0 || c.createdAt > previouslyEndedAt)
+}
+
+func childClaimEligible(directionID string, c ClaimCandidate, previouslyEndedAt, promotedAt int64) bool {
+	if strings.TrimSpace(c.directionID) != "" || !reconcileClaimEligible(c, promotedAt) {
+		return false
+	}
+	if c.supervisor != "" && c.supervisor != directionID {
+		return false
+	}
+	return c.supervisor != "" || previouslyEndedAt <= 0 || c.createdAt > previouslyEndedAt
 }

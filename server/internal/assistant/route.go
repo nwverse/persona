@@ -234,12 +234,9 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 		if d.Outside == nil && d.MachineID == "" && machine != "" {
 			d.MachineID = machine
 		}
-		if d.EndedAt != nil { // a direction again: since now, keeping its name, project and last progress
-			previouslyEndedAt = *d.EndedAt
-			d.At = now
-		}
+		previouslyEndedAt = convpins.ReopenDirectionFence(&d.EndedAt, &d.LastEndedAt, &d.At, now, true)
 	}
-	d.By, d.EndedAt = directionByUser, nil
+	d.By = directionByUser
 	if project != "" {
 		d.Project = project
 	}
@@ -375,16 +372,12 @@ func (s *Service) directionTodoOps() convpins.DirectionTodoOps {
 			s.todos.mu.RUnlock()
 			return ids
 		},
-		func(tid string) (string, bool) {
-			cur, ok := s.todoNow(tid)
-			return cur.DirectionID, ok && !cur.closedForGood() && !cur.Cancelled()
-		},
 		func(tid, dir string) bool {
 			cur, ok := s.todoNow(tid)
 			return ok && !cur.closedForGood() && supervisorOf(cur) == "" && cur.DirectionID == dir
 		},
-		func(ctx context.Context, tid string, edit db.TodoEdit) error {
-			_, err := s.editTodo(ctx, tid, edit)
+		func(ctx context.Context, tid string, edit db.TodoEdit, check func() error) error {
+			_, err := s.editTodoChecked(ctx, tid, edit, false, todoBlockerBindings{}, func(Todo) error { return check() })
 			return err
 		},
 		s.logf,
@@ -420,9 +413,9 @@ func (s *Service) backfillPromotedDirectionTodos(ctx context.Context) {
 	if !ok {
 		return
 	}
-	convpins.BackfillPromotedDirectionTodos(ctx, s.settings(ctx).Main, leaders, short, func(ctx context.Context, id string) (time.Time, bool) {
+	convpins.BackfillPromotedDirectionTodos(ctx, s.settings(ctx).Main, leaders, short, func(ctx context.Context, id string) (time.Time, time.Time, bool) {
 		d, known, loaded := s.directionSnapshot(ctx, id)
-		return d.At, loaded && known && d.Outside == nil && d.EndedAt == nil
+		return d.At, convpins.DerefTime(d.LastEndedAt), loaded && known && d.Outside == nil && d.EndedAt == nil
 	}, s.directionTodoOps())
 }
 
