@@ -158,13 +158,17 @@ func (s *Service) taskWorkCurrent(id string, work time.Time) bool {
 // Model calls and transcript reads can outlive a turn. Check both the observed
 // turn and fresh runtime state before applying their result, including review state.
 func (s *Service) taskCompletionCurrent(ctx context.Context, t Todo, work time.Time) bool {
-	cur, ok := s.todoNow(t.ID)
-	if !ok || cur.DoneAt != nil || cur.Title != t.Title || cur.Notes != t.Notes || autoDoneSkip(cur, work, true) != "" || !s.taskWorkCurrent(t.ID, work) ||
-		(cur.Supervision == nil) != (t.Supervision == nil) ||
-		cur.Supervision != nil && (!slices.Equal(cur.Supervision.DoneWhen, t.Supervision.DoneWhen) || cur.Supervision.Round != t.Supervision.Round) {
+	current, ok := s.todoNow(t.ID)
+	if !ok || current.DoneAt != nil || current.Title != t.Title || current.Notes != t.Notes || s.autoDoneSkipForWork(ctx, current, work, true) != "" || !s.taskWorkCurrent(t.ID, work) {
 		return false
 	}
-	return s.taskRuntimeSettled(ctx, cur) && s.taskWorkCurrent(t.ID, work)
+	if (current.Supervision == nil) != (t.Supervision == nil) {
+		return false
+	}
+	if current.Supervision != nil && (!slices.Equal(current.Supervision.DoneWhen, t.Supervision.DoneWhen) || current.Supervision.Round != t.Supervision.Round) {
+		return false
+	}
+	return s.taskRuntimeSettled(ctx, current) && s.taskWorkCurrent(t.ID, work)
 }
 
 func (s *Service) taskRuntimeSettled(ctx context.Context, t Todo) bool {
