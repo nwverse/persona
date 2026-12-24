@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/assistant"
@@ -116,7 +117,8 @@ type runsReader struct {
 	do    func(method, target, body, role string) *httptest.ResponseRecorder
 }
 
-// withRuns has two waiting and three working tasks; run_1 works for todo_003, run_2 for none.
+// withRuns has two waiting and three working tasks. run_1 works for todo_003 and run_3 for todo_004, which nobody
+// supervises, so they read as their Agents do; run_2 works for none.
 func withRuns(t *testing.T, test func(r *runsReader)) {
 	t.Helper()
 	now := time.Now()
@@ -126,13 +128,22 @@ func withRuns(t *testing.T, test func(r *runsReader)) {
 		r := &runsReader{t: t, node: &runsNode{during: during, rows: map[string]proto.Session{}}}
 		r.svc = cardsManagerOn(t, 2, 3, r.node, func(store *repositorystore.Store) assistant.Store {
 			r.store = &runsStore{workspaceReadStore: workspaceReadStore{Store: store}, during: during}
+			if err := store.Transaction(t.Context(), func(tx pgx.Tx) error {
+				_, err := tx.Exec(t.Context(), `DELETE FROM todo_supervision WHERE todo_id IN ('todo_003', 'todo_004')`)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
 			return r.store
 		})
 		r.do = asRole(r.svc)
-		r.move("run_1", "works")
 		r.move("run_2", "works")
-		if res := r.do(http.MethodPut, "/api/v1/tasks/todo_003/agents/server/run_1", "{}", "full"); res.Code != http.StatusOK {
-			t.Fatalf("link: %d %s", res.Code, res.Body)
+		for id, task := range map[string]string{"run_1": "todo_003", "run_3": "todo_004"} {
+			r.move(id, "works")
+			if res := r.do(http.MethodPut, "/api/v1/tasks/"+task+"/agents/server/"+id, "{}", "full"); res.Code != http.StatusOK {
+				t.Fatalf("link: %d %s", res.Code, res.Body)
+			}
+			r.move(id, "works") // the first one after the link writes the Agent's title and the task's stage
 		}
 		time.Sleep(time.Minute) // what the writes set off is over
 		test(r)
@@ -167,6 +178,12 @@ func (r *runsReader) tell() {
 }
 
 func (r *runsReader) move(id, what string) { r.set(id, what); r.tell() }
+
+// meanwhile does something at a moment of the next build.
+func (r *runsReader) meanwhile(moment string, do func()) {
+	r.store.building.Store(false) // the manager's look at a change reads the states too, and builds no list
+	r.store.during.set(moment, do)
+}
 
 func (r *runsReader) read(target, role string) string {
 	res := r.do(http.MethodGet, target, "", role)
@@ -227,7 +244,7 @@ func TestListBuiltWhileRunsChangeIsKept(t *testing.T) {
 					time.Sleep(time.Minute)
 				}
 				r.move("run_1", "works")
-				r.store.during.set(moment, func() { r.move("run_2", "works") })
+				r.meanwhile(moment, func() { r.move("run_2", "works") })
 				check(fmt.Sprintf("a run changed when %s, with a list from before %t", moment, kept), "1+1", "0+0")
 				time.Sleep(time.Minute)
 			}
@@ -241,6 +258,11 @@ type onFakeTime struct{ *testing.T }
 // Whatever the runs do, and whenever, a read of the kept list answers what a list built for it alone does.
 func TestKeptTaskListIsTheOneBuiltAnew(t *testing.T) {
 	withRuns(t, func(r *runsReader) {
+		working := r.anew()
+		r.move("run_1", "rests")
+		if r.anew() == working {
+			t.Fatal("the list does not follow the Agents")
+		}
 		titles := 0
 		rapid.Check(onFakeTime{t}, func(rt *rapid.T) {
 			same := func(what, got string) {
@@ -249,10 +271,11 @@ func TestKeptTaskListIsTheOneBuiltAnew(t *testing.T) {
 				}
 			}
 			r.move("run_1", "works")
+			r.move("run_3", "works")
 			time.Sleep(time.Minute)
-			untold := 0
+			var untold atomic.Int32
 			for range rapid.IntRange(2, 9).Draw(rt, "steps") {
-				id, what := rapid.SampledFrom([]string{"run_1", "run_1", "run_2"}).Draw(rt, "run"), rapid.SampledFrom(runMoves).Draw(rt, "does")
+				id, what := rapid.SampledFrom([]string{"run_1", "run_3", "run_2"}).Draw(rt, "run"), rapid.SampledFrom(runMoves).Draw(rt, "does")
 				switch step := rapid.SampledFrom([]string{"move", "move", "move while building", "tell late", "wait", "wait", "write", "two reads"}).Draw(rt, "step"); step {
 				case "move":
 					r.move(id, what)
@@ -262,17 +285,18 @@ func TestKeptTaskListIsTheOneBuiltAnew(t *testing.T) {
 						r.move("run_2", "works")
 					}
 					before := r.anew()
-					r.store.during.set(moment, func() { r.move(id, what) })
+					r.meanwhile(moment, func() { r.move(id, what) })
 					got := r.read(phoneTasksRead, "full")
 					missed := r.store.during.waiting()
 					r.store.during.set("", nil)
-					if after := r.anew(); untold == 0 && got != before && (missed || got != after) {
-						rt.Fatalf("a run changed when %s: the list read is\n%s\nbefore it was\n%s\nafter it\n%s", moment, got, before, after)
+					next := r.read(phoneTasksRead, "full")
+					if after := r.anew(); untold.Load() == 0 && (next != after || got != before && (missed || got != after)) {
+						rt.Fatalf("a run changed when %s: the list read is\n%s\nthe next one\n%s\nbefore it was\n%s\nafter it\n%s", moment, got, next, before, after)
 					}
 				case "tell late": // the manager hears of it within two seconds, and answers what it knows until then
 					r.set(id, what)
-					untold++
-					time.AfterFunc(time.Duration(rapid.IntRange(1, 2000).Draw(rt, "ms"))*time.Millisecond, func() { r.tell(); untold-- })
+					untold.Add(1)
+					time.AfterFunc(time.Duration(rapid.IntRange(1, 2000).Draw(rt, "ms"))*time.Millisecond, func() { r.tell(); untold.Add(-1) })
 				case "wait":
 					time.Sleep(rapid.SampledFrom([]time.Duration{time.Millisecond, 500 * time.Millisecond, 999 * time.Millisecond, time.Second,
 						1001 * time.Millisecond, 1100 * time.Millisecond, 3 * time.Second, time.Minute}).Draw(rt, "for"))
@@ -287,12 +311,13 @@ func TestKeptTaskListIsTheOneBuiltAnew(t *testing.T) {
 						reads.Go(func() { got[i] = r.read(phoneTasksRead, "full") })
 					}
 					reads.Wait()
-					if untold == 0 {
+					if untold.Load() == 0 {
 						same("the first of two reads at once", got[0])
 						same("the second of two reads at once", got[1])
 					}
 				}
-				if got := r.read(phoneTasksRead, "full"); untold == 0 {
+				// building one anew tells the manager how the tasks read, so not after every step
+				if got := r.read(phoneTasksRead, "full"); untold.Load() == 0 && rapid.Bool().Draw(rt, "compare") {
 					same("after the step", got)
 				}
 			}
