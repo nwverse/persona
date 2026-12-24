@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -175,5 +176,101 @@ func TestTagPromptItemSkipsReadWithoutBodyEvidence(t *testing.T) {
 	}
 	if e.Store.itemFullReads.Load() != 0 {
 		t.Fatal("metadata-only preview requested an unbounded full-body read")
+	}
+}
+
+func TestTagPreviewMatchesOnlyTopLevelContent(t *testing.T) {
+	raw := `{"projects":[{"content":"decoy-object"}],"aliases":["{\"content\":\"decoy-array\"}"],` +
+		`"note":"\"content\":\"decoy-string\"","content":"real body","pinned":"secret"}`
+	got := tagPreviewFromJSON(strings.NewReader(raw))
+	if got != "real body" {
+		t.Fatalf("preview = %q, want only the top-level content", got)
+	}
+	for _, banned := range []string{"decoy-object", "decoy-array", "decoy-string", "secret"} {
+		if strings.Contains(got, banned) {
+			t.Fatalf("preview leaked nested value %q: %q", banned, got)
+		}
+	}
+}
+
+func TestTagPreviewDecodesJSONEscapes(t *testing.T) {
+	raw := `{"content":"quote=\" slash=\\ newline=\n unicode=A","pinned":"secret"}`
+	got := tagPreviewFromJSON(strings.NewReader(raw))
+	want := `quote=" slash=\ newline= unicode=A`
+	if got != want {
+		t.Fatalf("escaped preview = %q, want %q", got, want)
+	}
+
+	backslash := string(rune(92))
+	pair := `{"content":"` + backslash + `uD83D` + backslash + `uDE00` + `","pinned":"secret"}`
+	got = tagPreviewFromJSON(strings.NewReader(pair))
+	want = string(utf16.DecodeRune(0xD83D, 0xDE00))
+	if got != want {
+		t.Fatalf("valid surrogate pair = %q, want %q", got, want)
+	}
+}
+
+func TestTagPreviewIsolatedSurrogatesDoNotConsumeFollowingBytes(t *testing.T) {
+	backslash := string(rune(92))
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "high before closing quote", raw: `{"content":"\uD83D","pinned":"secret"}`, want: "�"},
+		{name: "high before letter", raw: `{"content":"\uD83DA","pinned":"secret"}`, want: "�A"},
+		{name: "high before escape", raw: `{"content":"\uD83D\nA","pinned":"secret"}`, want: "� A"},
+		{name: "high before non-low escape", raw: `{"content":"` + backslash + `uD83D` + backslash + `u0041","pinned":"secret"}`, want: "�A"},
+		{name: "low surrogate before letter", raw: `{"content":"\uDC00A","pinned":"secret"}`, want: "�A"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tagPreviewFromJSON(strings.NewReader(tc.raw))
+			if got != tc.want {
+				t.Fatalf("preview = %q, want %q", got, tc.want)
+			}
+			if strings.Contains(got, "pinned") || strings.Contains(got, "secret") {
+				t.Fatalf("isolated surrogate consumed the closing quote and leaked fields: %q", got)
+			}
+		})
+	}
+}
+
+func TestTagPreviewDamagedJSONDoesNotPanic(t *testing.T) {
+	for _, raw := range []string{
+		`{"content":"abc`,
+		`{"content":"\uD83D`,
+		`{"content":"\u12`,
+		`{"projects":[1,2`,
+		`{"content":`,
+		`not json`,
+	} {
+		got := tagPreviewFromJSON(strings.NewReader(raw))
+		if n := utf8.RuneCountInString(got); n > tagItemBodyPreviewRunes {
+			t.Fatalf("damaged JSON produced %d preview runes", n)
+		}
+	}
+
+	raw := []byte(`{"content":"`)
+	raw = append(raw, 0xff)
+	raw = append(raw, `A","pinned":"secret"}`...)
+	got := tagPreviewFromJSON(bytes.NewReader(raw))
+	if !strings.ContainsRune(got, utf8.RuneError) || !strings.Contains(got, "A") {
+		t.Fatalf("a real mid-stream invalid UTF-8 byte was not handled as replacement text: %q", got)
+	}
+}
+
+func TestTagPreviewPartialUTF8AtByteCapDoesNotInventReplacement(t *testing.T) {
+	prefix, middle := `{"note":"`, `","content":"`
+	noteLen := tagItemBodyScanBytes - 1 - len(prefix) - len(middle)
+	if noteLen <= 0 {
+		t.Fatal("invalid test prefix length")
+	}
+	raw := prefix + strings.Repeat("x", noteLen) + middle + string(rune(0xE9)) + `","pinned":"secret"}`
+	got := tagPreviewFromJSON(strings.NewReader(raw))
+	if strings.ContainsRune(got, utf8.RuneError) {
+		t.Fatalf("a partial rune at the scan cap produced a replacement rune: %q", got)
+	}
+	if got != "" {
+		t.Fatalf("preview = %q, want no decoded text from a rune cut by the byte cap", got)
 	}
 }

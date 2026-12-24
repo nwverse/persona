@@ -286,6 +286,10 @@ func readTagJSONContentRune(r *bufio.Reader) (rune, error) {
 		if err := r.UnreadByte(); err != nil {
 			return 0, err
 		}
+		peek, peekErr := r.Peek(utf8.UTFMax)
+		if peekErr != nil && len(peek) > 0 && !utf8.FullRune(peek) {
+			return 0, io.EOF
+		}
 		decoded, _, err := r.ReadRune()
 		return decoded, err
 	}
@@ -315,11 +319,14 @@ func readTagJSONContentRune(r *bufio.Reader) (rune, error) {
 		if !ok {
 			return utf8.RuneError, nil
 		}
-		if first >= 0xD800 && first <= 0xDBFF {
-			var pair [6]byte
-			if _, err := io.ReadFull(r, pair[:]); err == nil && pair[0] == '\\' && pair[1] == 'u' {
-				if second, ok := hex4(pair[2:]); ok {
-					return utf16.DecodeRune(first, second), nil
+		if utf16.IsSurrogate(first) {
+			if first >= 0xD800 && first <= 0xDBFF {
+				pair, peekErr := r.Peek(6)
+				if peekErr == nil && pair[0] == '\\' && pair[1] == 'u' {
+					if second, ok := hex4(pair[2:]); ok && second >= 0xDC00 && second <= 0xDFFF {
+						_, _ = r.Discard(6)
+						return utf16.DecodeRune(first, second), nil
+					}
 				}
 			}
 			return utf8.RuneError, nil

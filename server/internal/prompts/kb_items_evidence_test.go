@@ -32,7 +32,7 @@ func TestKBItemsInputRendersBodyEvidence(t *testing.T) {
 }
 
 func TestKBItemsInputOmitsEvidenceSectionForBareItems(t *testing.T) {
-	for _, language := range []string{"", "English"} {
+	for _, language := range []string{"", "English", "日本語"} {
 		in := KBItemsInput{Language: language, Items: []KBItem{
 			{Key: "docs/one", Kind: "docs", Title: "Synthetic one"},
 			{Key: "docs/two", Kind: "docs", Title: "Synthetic two"},
@@ -43,6 +43,9 @@ func TestKBItemsInputOmitsEvidenceSectionForBareItems(t *testing.T) {
 		}
 		if strings.Contains(got, "body_bytes=") || strings.Contains(got, "body_preview=") || strings.Contains(got, "signals=") {
 			t.Fatalf("language %q rendered empty evidence:\n%s", language, got)
+		}
+		if !strings.HasSuffix(got, "\n") || strings.HasSuffix(got, "\n\n") {
+			t.Fatalf("language %q has an unexpected trailing newline count: %q", language, got[max(0, len(got)-20):])
 		}
 	}
 }
