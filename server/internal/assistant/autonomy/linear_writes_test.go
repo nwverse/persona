@@ -15,7 +15,8 @@ import (
 
 // The Linear extension keeps every write in confirm_always and leaves the card to the owner's tier. This runs its
 // shipped manifest through both real gates: under autonomous a trusted conversation's write needs no card, under guided
-// it does, a turn that read third-party content or a private write keeps its card, and a deny rule always refuses.
+// it does, a turn marked as holding third-party content or a private write keeps its card, and a deny rule always
+// refuses. It does not show that reading Linear marks a turn: a connector's read tools do not.
 func TestLinearManagementFollowsTheTier(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "extensions", "linear", "persona-extension.json"))
 	if err != nil {
@@ -74,7 +75,7 @@ func TestLinearManagementFollowsTheTier(t *testing.T) {
 			if dec := EvaluatePreparedCard(autonomous, ix, privacy(false), defaultRoutineCommandRisk); !dec.Allowed() || dec.ActionKind() != assistantwire.AutonomousActionExtensionWrite {
 				t.Errorf("autonomous: allowed=%v reason=%q", dec.Allowed(), dec.Reason())
 			}
-			for who, caller := range map[string]TrustDecision{"guided": guided, "no tier set": unset, "after third-party content": external, "guest": guest} {
+			for who, caller := range map[string]TrustDecision{"guided": guided, "no tier set": unset, "marked third-party content": external, "guest": guest} {
 				if dec := EvaluatePreparedCard(caller, ix, privacy(false), defaultRoutineCommandRisk); dec.Allowed() {
 					t.Errorf("%s: ran without a card", who)
 				}

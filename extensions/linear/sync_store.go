@@ -83,7 +83,8 @@ type syncLink struct {
 	Identifier string `json:"identifier,omitempty"`
 	URL        string `json:"url,omitempty"`
 	From       string `json:"from"`
-	Task       bool   `json:"task,omitempty"` // an Agent's task: Linear never changes it
+	Task       bool   `json:"task,omitempty"`    // an Agent's task: Linear never changes it
+	Working    bool   `json:"working,omitempty"` // a checklist item with work handed over: only shown, too
 	TeamID     string `json:"team_id,omitempty"`
 
 	// The value each side had when they last agreed or were last written.
@@ -175,18 +176,47 @@ func validSyncState(st syncState) bool {
 
 // snapshot is a copy safe to read while the sync runs.
 func (s *syncStore) snapshot() (syncState, bool) {
+	st, broken, _ := s.begin()
+	return st, broken
+}
+
+// begin is a snapshot and the generation of the settings in it, taken together: what a run
+// saves under that generation is refused once the settings have changed.
+func (s *syncStore) begin() (syncState, bool, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	data, _ := json.Marshal(s.st)
 	var out syncState
 	_ = json.Unmarshal(data, &out)
-	return out, s.broken
+	return out, s.broken, s.gen
 }
 
 // update applies a change and saves it; a change that cannot be saved is not kept.
 func (s *syncStore) update(change func(*syncState)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.apply(change)
+}
+
+// updateAt is update for a run begun under generation gen.
+func (s *syncStore) updateAt(gen int, change func(*syncState)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gen != gen {
+		return errSyncStopped
+	}
+	return s.apply(change)
+}
+
+// settings saves new settings and ends every run begun under the old ones in one step.
+func (s *syncStore) settings(change func(*syncState)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gen++
+	return s.apply(change)
+}
+
+func (s *syncStore) apply(change func(*syncState)) error {
 	if s.broken {
 		return errSyncRecord
 	}
@@ -201,19 +231,8 @@ func (s *syncStore) update(change func(*syncState)) error {
 	return nil
 }
 
-func (s *syncStore) putLink(l syncLink) error {
-	return s.update(func(st *syncState) { st.Links[l.IssueID] = l })
-}
-
 func (s *syncStore) generation() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.gen
-}
-
-// stop makes a run in progress send nothing more.
-func (s *syncStore) stop() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.gen++
 }

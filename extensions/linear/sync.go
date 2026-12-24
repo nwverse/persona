@@ -25,9 +25,11 @@ const (
 	syncSettle      = 2 * time.Minute   // when a write not found by then certainly did not happen
 	syncCreatesMost = 20                // new items a run makes on each side
 	syncEventGap    = 30 * time.Second
+	// A run steps over an item it cannot write, but takes this many in a row for an outage.
+	syncFailuresMost = 3
 
-	choicePersona = "persona" // keep Persona's values
-	choiceLinear  = "linear"  // take Linear's values
+	choicePersona = "persona" // keep Persona's value; followed by ":" and the field
+	choiceLinear  = "linear"  // take Linear's value; likewise
 	choiceUnlink  = "unlink"
 	choiceRetry   = "retry"
 	choiceAdd     = "add" // make a to-do of this issue
@@ -36,7 +38,8 @@ const (
 var (
 	errSyncStopped   = errors.New("the sync settings changed")
 	errSyncWorkspace = errors.New("the Linear API key belongs to another workspace")
-	errSyncMissing   = errors.New("many linked issues are missing at once")
+	errSyncMissing   = errors.New("the Linear API key cannot see the team of some linked issues")
+	errSyncFailing   = errors.New("several items in a row could not be written")
 	errSyncFull      = errors.New("the to-do sync holds as many links as it can")
 )
 
@@ -79,8 +82,7 @@ func (s *todoSync) configure(ctx context.Context, mode, teamID string, notes, ch
 			return err
 		}
 	}
-	s.store.stop() // a run in progress sends nothing more
-	return s.store.update(func(st *syncState) {
+	return s.store.settings(func(st *syncState) {
 		if mode != syncOff {
 			if st.Mode != syncAuto || st.TeamID != teamID || checklist && !st.Checklist {
 				st.Since = s.now().UTC().Truncate(time.Second)
@@ -140,7 +142,7 @@ func (s *todoSync) heard(todoID, what string) {
 func (s *todoSync) run(ctx context.Context) error {
 	s.running.Lock()
 	defer s.running.Unlock()
-	st, broken := s.store.snapshot()
+	st, broken, gen := s.store.begin()
 	if broken {
 		return errSyncRecord
 	}
@@ -151,7 +153,7 @@ func (s *todoSync) run(ctx context.Context) error {
 	s.kickMu.Lock()
 	s.lastRun = now
 	s.kickMu.Unlock()
-	c := &syncRun{s: s, st: st, gen: s.store.generation(), now: now}
+	c := &syncRun{s: s, st: st, gen: gen, now: now}
 	err := c.pass(ctx)
 	if errors.Is(err, errSyncStopped) {
 		return nil
@@ -159,7 +161,7 @@ func (s *todoSync) run(ctx context.Context) error {
 	if err == nil {
 		err = c.soft
 	}
-	saved := s.store.update(func(st *syncState) {
+	saved := s.store.updateAt(gen, func(st *syncState) {
 		st.LastRun, st.LastErr = now.UTC(), ""
 		if err == nil {
 			st.Fails, st.RetryAt = 0, time.Time{}
@@ -173,6 +175,9 @@ func (s *todoSync) run(ctx context.Context) error {
 	})
 	if s.changed != nil {
 		s.changed()
+	}
+	if errors.Is(saved, errSyncStopped) {
+		return nil
 	}
 	return cmp.Or(err, saved)
 }
@@ -198,11 +203,12 @@ func syncErrorCode(err error) string {
 }
 
 type syncRun struct {
-	s    *todoSync
-	st   syncState // as the run began; links are saved one by one as they change
-	gen  int
-	now  time.Time
-	soft error // a problem that did not stop the run
+	s      *todoSync
+	st     syncState // as the run began; links are saved one by one as they change
+	gen    int
+	now    time.Time
+	soft   error // a problem that did not stop the run
+	failed int   // items in a row that could not be written
 
 	rows   map[string]todoRow
 	issues map[string]syncIssue
@@ -231,19 +237,15 @@ func (c *syncRun) pass(ctx context.Context) error {
 	if c.issues, err = c.linked(ctx, ids); err != nil {
 		return err
 	}
-	// One deleted issue is the owner's doing; most of them at once is more likely a team the key
-	// can no longer see, and links should not be ended over that.
-	known, missing := 0, 0
-	for _, id := range ids {
-		if l := c.st.Links[id]; !l.Ended && l.Identifier != "" && c.st.Choices[id] != choiceUnlink {
-			known++
-			if _, ok := c.issues[id]; !ok {
-				missing++
-			}
-		}
+	hidden, err := c.outOfSight(ctx, ids)
+	if err != nil {
+		return err
 	}
-	if missing >= 5 && missing*2 > known {
-		return errSyncMissing
+	if len(ids) == 0 && c.st.Mode != syncAuto && len(c.st.Picks)+len(c.st.Choices) > 0 {
+		org, err := c.s.client().organization(ctx) // nothing read so far says which workspace this is
+		if err := cmp.Or(err, c.sameWorkspace(org)); err != nil {
+			return err
+		}
 	}
 	var fresh []syncIssue
 	if c.st.Mode == syncAuto {
@@ -260,24 +262,78 @@ func (c *syncRun) pass(ctx context.Context) error {
 			return cmp.Or(cmp.Compare(a.CreatedAt, b.CreatedAt), cmp.Compare(a.ID, b.ID))
 		})
 	}
-	for _, id := range ids {
-		if err := c.link(ctx, c.st.Links[id]); err != nil {
+	for i := range ids {
+		// Another start each run, so items that keep failing cannot shut out those behind them.
+		id := ids[(i+int(c.now.Unix()/60))%len(ids)]
+		if hidden[id] && c.st.Choices[id] != choiceUnlink {
+			continue
+		}
+		if err := c.stepOver(c.link(ctx, c.st.Links[id])); errors.Is(err, errSyncFailing) {
+			break
+		} else if err != nil {
 			return err
 		}
 	}
-	if err := c.added(ctx, list, fresh); err != nil {
+	c.failed = 0
+	if err := c.added(ctx, list, fresh); errors.Is(err, errSyncFailing) {
+		return nil // reported as c.soft
+	} else if err != nil {
 		return err
 	}
 	if c.st.Mode != syncAuto || slices.ContainsFunc(fresh, func(it syncIssue) bool { _, linked := c.st.Links[it.ID]; return !linked }) {
 		return nil
 	}
 	// Everything created so far is taken in: look back only a little next time.
-	return c.s.store.update(func(st *syncState) {
-		if at := c.now.Add(-time.Hour).UTC().Truncate(time.Second); c.s.store.gen == c.gen && at.After(st.Scan) {
+	return c.update(func(st *syncState) {
+		if at := c.now.Add(-time.Hour).UTC().Truncate(time.Second); at.After(st.Scan) {
 			st.Scan = at
 		}
 	})
 }
+
+// stepOver notes a failure that concerns one item and lets the run go on to the next.
+func (c *syncRun) stepOver(err error) error {
+	if err == nil {
+		c.failed = 0
+		return nil
+	}
+	for _, all := range []error{errSyncStopped, errSyncRecord, errSyncWorkspace, errSyncFull, errRateLimited, errToken} {
+		if errors.Is(err, all) {
+			return err
+		}
+	}
+	c.soft = err
+	if c.failed++; c.failed >= syncFailuresMost {
+		return errSyncFailing
+	}
+	return nil
+}
+
+// outOfSight are the linked issues that are missing because the key cannot see their team. They
+// are not deleted: their links wait.
+func (c *syncRun) outOfSight(ctx context.Context, ids []string) (map[string]bool, error) {
+	missing := slices.DeleteFunc(slices.Clone(ids), func(id string) bool {
+		_, found := c.issues[id]
+		return found || c.st.Links[id].Ended || c.st.Links[id].Identifier == ""
+	})
+	if len(missing) == 0 {
+		return nil, nil
+	}
+	teams, err := c.s.client().teams(ctx) // as it is now, not as it was cached
+	if err != nil {
+		return nil, err
+	}
+	hidden := map[string]bool{}
+	for _, id := range missing {
+		if !slices.ContainsFunc(teams, func(t team) bool { return t.ID == c.st.Links[id].TeamID }) {
+			hidden[id] = true
+			c.soft = errSyncMissing
+		}
+	}
+	return hidden, nil
+}
+
+func (c *syncRun) update(change func(*syncState)) error { return c.s.store.updateAt(c.gen, change) }
 
 // settledLongAgo reports a pair closed on both sides whose issue has not changed for a month.
 // It is no longer asked for by ID; reopening its to-do brings it back.
@@ -322,7 +378,7 @@ func (c *syncRun) end(l syncLink, notice string) error {
 
 func (c *syncRun) save(l syncLink) error {
 	c.st.Links[l.IssueID] = l
-	return c.s.store.putLink(l)
+	return c.update(func(st *syncState) { st.Links[l.IssueID] = l })
 }
 
 // answered drops a choice of the owner's once it is carried out or no longer applies.
@@ -331,7 +387,7 @@ func (c *syncRun) answered(id string) error {
 	if !ok {
 		return nil
 	}
-	return c.s.store.update(func(st *syncState) {
+	return c.update(func(st *syncState) {
 		if st.Choices[id] == was {
 			delete(st.Choices, id)
 		}
@@ -378,6 +434,8 @@ func (c *syncRun) link(ctx context.Context, l syncLink) error {
 		return cmp.Or(c.end(l, noticeUnlinked), c.answered(l.IssueID))
 	case choice == choiceAdd && l.Ended:
 		l = relinked(l)
+	case l.Ended:
+		return c.answered(l.IssueID) // from a page drawn before it ended
 	case choice == choiceRetry && l.Notice == noticeRefused:
 		l.Notice = ""
 	}
@@ -405,7 +463,11 @@ func (c *syncRun) link(ctx context.Context, l syncLink) error {
 		}
 	}
 	if l.Identifier == "" {
-		c.adopt(&l, it) // the answer to its creation was lost, the issue is there
+		// The answer to its creation was lost, the issue is there. What was sent is the starting
+		// point: an edit made in Linear since then is a change like any other.
+		c.adopt(&l, it)
+		l.Linear = syncSide{Title: l.Persona.Title, Status: statusOpen}
+		c.s.record(ctx, l, "create", l.Persona.Title)
 	}
 	linear := issueSide(it)
 	if linear.Status == "" {
@@ -429,7 +491,7 @@ func (c *syncRun) link(ctx context.Context, l syncLink) error {
 		}
 	}
 	persona := row.side()
-	l.Task = !row.personal()
+	l.Task, l.Working = !row.personal(), false
 	l.Identifier, l.URL, l.TeamID = it.Identifier, linearURL(it.URL), it.Team.ID
 
 	if p := l.Pending; p != nil {
@@ -440,6 +502,9 @@ func (c *syncRun) link(ctx context.Context, l syncLink) error {
 		if cur.get(p.Field) == p.Value {
 			base.set(p.Field, p.Value)
 			source.set(p.Field, p.Source)
+			if p.Side == fromLinear {
+				c.s.record(ctx, l, p.Field, p.Value)
+			}
 		} else if c.now.Sub(p.At) < syncSettle {
 			return nil
 		}
@@ -483,7 +548,7 @@ func (c *syncRun) field(ctx context.Context, l *syncLink, field, persona, linear
 	}
 	keep := ""
 	if waiting && shown == now { // the owner answered these very values
-		keep = choice
+		keep, _ = strings.CutSuffix(choice, ":"+field)
 	}
 	conflict := mine && theirs
 	switch {
@@ -492,7 +557,7 @@ func (c *syncRun) field(ctx context.Context, l *syncLink, field, persona, linear
 	case keep == choiceLinear && !l.Task || !conflict && !l.Task && !(field == fieldStatus && linear == statusCancelled):
 		// Linear's change alone, or the owner's choice of it. A canceled issue is only shown:
 		// a checklist has no such state.
-		if done, err := c.toPersona(ctx, l, field, linear, persona, settled); done || err != nil || l.Ended || l.Notice == noticeRefused {
+		if done, err := c.toPersona(ctx, l, field, linear, persona, keep == choiceLinear, settled); done || err != nil || l.Ended || l.Notice == noticeRefused {
 			return err
 		}
 	}
@@ -553,8 +618,8 @@ func (c *syncRun) toLinear(ctx context.Context, l *syncLink, field, value, linea
 }
 
 // toPersona writes to the owner's checklist only. done is false when the to-do turned out to
-// have an Agent's work open: then the change is shown, not made.
-func (c *syncRun) toPersona(ctx context.Context, l *syncLink, field, value, persona string, settled func()) (bool, error) {
+// have work handed over, or someone else renamed the issue: then the change is shown, not made.
+func (c *syncRun) toPersona(ctx context.Context, l *syncLink, field, value, persona string, chosen bool, settled func()) (bool, error) {
 	source := value
 	var title *string
 	var finished *bool
@@ -563,15 +628,24 @@ func (c *syncRun) toPersona(ctx context.Context, l *syncLink, field, value, pers
 			return false, nil
 		}
 		title = &value
+		// The to-do may carry the hub's mark of the owner's own request, which an Agent that is
+		// handed it later trusts. A teammate's words get there only if the owner takes them.
+		if !chosen {
+			mine, err := c.s.client().renamedByMe(ctx, l.IssueID, value)
+			if err != nil || !mine {
+				return false, err
+			}
+		}
 	} else {
 		finished = ptr(value != statusOpen)
 		if *finished {
-			open, err := c.s.hub.OpenWork(ctx, l.TodoID)
-			if err != nil || open {
-				return false, err
-			}
 			value = statusDone
 		}
+	}
+	open, err := c.s.hub.OpenWork(ctx, l.TodoID)
+	if err != nil || open {
+		l.Working = open
+		return false, err
 	}
 	// As in toLinear: what changed since the run began is looked at in the next one.
 	row, err := c.s.hub.Get(ctx, l.TodoID)
@@ -641,7 +715,8 @@ func (c *syncRun) makeIssue(ctx context.Context, l syncLink) error {
 		l.Pending = nil
 		return c.save(l)
 	}
-	l.Notice, l.Task = "", !row.personal()
+	// Not there under this ID, so it goes where the settings say now, whatever they said before.
+	l.Notice, l.Task, l.TeamID = "", !row.personal(), c.st.TeamID
 	text := "Persona: " + todoLink(row.ID)
 	if c.st.Notes && !l.Task {
 		if note := syncNote(row.Notes); note != "" {
@@ -704,15 +779,13 @@ func (c *syncRun) note(ctx context.Context, l syncLink) error {
 		return errSyncStopped
 	}
 	var err error
-	if l.From == fromPersona {
-		if l.Paired { // an issue the owner made by hand does not name the to-do yet
-			if err := c.s.client().syncAttach(ctx, l.IssueID, todoLink(l.TodoID)); err != nil && !notApplied(err) || errors.Is(err, errRateLimited) || errors.Is(err, errToken) {
-				return err
-			}
+	if l.From == fromLinear || l.Paired { // an issue made in Linear does not name the to-do yet
+		if err = c.s.client().syncAttach(ctx, l.IssueID, todoLink(l.TodoID)); err == nil {
+			c.s.record(ctx, l, "link", todoLink(l.TodoID))
 		}
+	}
+	if l.From == fromPersona && (err == nil || errors.Is(err, errRejected)) {
 		err = c.s.hub.NoteLink(ctx, l.TodoID, l.IssueID, strings.TrimSpace(l.Identifier+" "+l.URL))
-	} else {
-		err = c.s.client().syncAttach(ctx, l.IssueID, todoLink(l.TodoID))
 	}
 	switch {
 	case errors.Is(err, errRateLimited), errors.Is(err, errToken):
@@ -735,6 +808,9 @@ func relinked(l syncLink) syncLink {
 // added links what is new: what the owner picked, then, in automatic mode, their new to-dos
 // and new issues.
 func (c *syncRun) added(ctx context.Context, list []todoRow, fresh []syncIssue) error {
+	if err := c.dropHeld(); err != nil {
+		return err
+	}
 	byTodo := map[string]syncLink{}
 	for _, l := range c.st.Links {
 		if l.TodoID != "" && (!l.Ended || byTodo[l.TodoID].IssueID == "") {
@@ -748,10 +824,13 @@ func (c *syncRun) added(ctx context.Context, list []todoRow, fresh []syncIssue) 
 		if c.st.Choices[id] == choiceAdd {
 			it, err := c.s.client().syncIssue(ctx, id)
 			if err != nil && !errors.Is(err, errNotFound) {
-				return err
+				if err := c.stepOver(err); err != nil {
+					return err
+				}
+				continue
 			}
 			if err == nil && syncTitle(it.Title) != "" {
-				if err := c.fromIssue(ctx, it); err != nil {
+				if err := c.stepOver(c.fromIssue(ctx, it)); err != nil {
 					return err
 				}
 			}
@@ -761,21 +840,16 @@ func (c *syncRun) added(ctx context.Context, list []todoRow, fresh []syncIssue) 
 		}
 	}
 	for _, id := range c.st.Picks {
-		if l, linked := byTodo[id]; linked && !l.Ended {
-			// already linked
-		} else if linked && l.Notice == noticeUnlinked {
-			if err := c.save(relinked(l)); err != nil {
-				return err
-			}
-		} else if row, ok := c.rows[id]; ok {
-			if err := c.fromTodo(ctx, row); err != nil {
-				return err
-			}
-		}
-		if err := c.s.store.update(func(st *syncState) {
-			st.Picks = slices.DeleteFunc(st.Picks, func(p string) bool { return p == id })
-		}); err != nil {
+		done, err := c.pick(ctx, id, byTodo[id])
+		if err := c.stepOver(err); err != nil {
 			return err
+		}
+		if done {
+			if err := c.update(func(st *syncState) {
+				st.Picks = slices.DeleteFunc(st.Picks, func(p string) bool { return p == id })
+			}); err != nil {
+				return err
+			}
 		}
 		byTodo[id] = syncLink{TodoID: id, IssueID: "picked"}
 	}
@@ -817,8 +891,11 @@ func (c *syncRun) added(ctx context.Context, list []todoRow, fresh []syncIssue) 
 		if made == syncCreatesMost {
 			break
 		}
-		made++
-		if err := c.fromTodo(ctx, row); err != nil {
+		sent, err := c.fromTodo(ctx, row)
+		if sent {
+			made++
+		}
+		if err := c.stepOver(err); err != nil {
 			return err
 		}
 	}
@@ -831,11 +908,53 @@ func (c *syncRun) added(ctx context.Context, list []todoRow, fresh []syncIssue) 
 			break
 		}
 		made++
-		if err := c.fromIssue(ctx, it); err != nil {
+		if err := c.stepOver(c.fromIssue(ctx, it)); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// pick links a to-do the owner chose. done is false while the choice still stands: the to-do
+// cannot be read yet, or its title is held back until it is reworded.
+func (c *syncRun) pick(ctx context.Context, id string, l syncLink) (done bool, err error) {
+	if l.IssueID != "" && !l.Ended {
+		return true, nil
+	}
+	row, ok := c.rows[id]
+	if !ok {
+		if row, err = c.s.hub.Get(ctx, id); errors.Is(err, errTodoGone) {
+			return true, nil
+		} else if err != nil {
+			return false, err
+		}
+	}
+	if l.IssueID != "" { // linked before: its issue may be there still, or again
+		_, err := c.s.client().syncIssue(ctx, l.IssueID)
+		if err == nil {
+			return true, c.save(relinked(l))
+		} else if !errors.Is(err, errNotFound) {
+			return false, err
+		}
+	}
+	sent, err := c.fromTodo(ctx, row)
+	return sent || row.side().Status != statusOpen, err
+}
+
+// dropHeld forgets held titles that no longer wait: reworded, closed, or gone.
+func (c *syncRun) dropHeld() error {
+	old := slices.DeleteFunc(slices.Collect(maps.Keys(c.st.Held)), func(id string) bool {
+		row, ok := c.rows[id]
+		return ok && row.side().Status == statusOpen && (!mayLeave(row.Title) || row.side().Title == "")
+	})
+	if len(old) == 0 {
+		return nil
+	}
+	return c.update(func(st *syncState) {
+		for _, id := range old {
+			delete(st.Held, id)
+		}
+	})
 }
 
 func (c *syncRun) room() error {
@@ -845,28 +964,24 @@ func (c *syncRun) room() error {
 	return nil
 }
 
-func (c *syncRun) fromTodo(ctx context.Context, row todoRow) error {
+// fromTodo makes the issue of a to-do. sent is false when its title is held back.
+func (c *syncRun) fromTodo(ctx context.Context, row todoRow) (sent bool, err error) {
 	title := row.side().Title
 	if title == "" || !mayLeave(row.Title) || !mayLeave(title) {
 		if c.st.Held[row.ID] == title {
-			return nil
+			return false, nil
 		}
-		return c.s.store.update(func(st *syncState) {
+		return false, c.update(func(st *syncState) {
 			if st.Held == nil || len(st.Held) >= 200 {
 				st.Held = map[string]string{}
 			}
 			st.Held[row.ID] = title
 		})
 	}
-	if _, held := c.st.Held[row.ID]; held {
-		if err := c.s.store.update(func(st *syncState) { delete(st.Held, row.ID) }); err != nil {
-			return err
-		}
-	}
 	if err := c.room(); err != nil {
-		return err
+		return false, err
 	}
-	return c.makeIssue(ctx, syncLink{IssueID: newUUID(), TodoID: row.ID, From: fromPersona, TeamID: c.st.TeamID, CreatedAt: c.now.UTC()})
+	return true, c.makeIssue(ctx, syncLink{IssueID: newUUID(), TodoID: row.ID, From: fromPersona, CreatedAt: c.now.UTC()})
 }
 
 func (c *syncRun) fromIssue(ctx context.Context, it syncIssue) error {
@@ -875,6 +990,7 @@ func (c *syncRun) fromIssue(ctx context.Context, it syncIssue) error {
 	}
 	l := syncLink{IssueID: it.ID, From: fromLinear, CreatedAt: c.now.UTC()}
 	c.adopt(&l, it)
+	l.Linear.Status = statusOpen // a new to-do is open; an issue closed already is carried over next
 	return c.makeTodo(ctx, l)
 }
 

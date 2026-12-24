@@ -10,29 +10,42 @@ import (
 // What leaves Persona is screened first. The checks err on the side of holding a text back:
 // the owner sees which to-do was held and can reword it.
 var screens = []*regexp.Regexp{
-	// Keys and tokens by their published shapes, and "password: x" in a few languages.
+	// Keys and tokens by their published shapes.
 	regexp.MustCompile(`(?i)\b(?:sk|pk|rk)[-_][a-z0-9_-]{12,}`),
-	regexp.MustCompile(`\b(?:gh[pousr]_|github_pat_|glpat-|lin_(?:api|oauth)_|xox[abeprs]-|npm_|hf_|AIza)[A-Za-z0-9_-]{8,}`),
+	regexp.MustCompile(`\b(?:gh[pousr]_|github_pat_|glpat-|lin_(?:api|oauth)_|xox[abeprs]-|npm_|hf_|AIza|whsec_|GOCSPX-|ya29\.|shpat_|dop_v1_)[A-Za-z0-9_-]{8,}`),
 	regexp.MustCompile(`\b(?:AKIA|ASIA)[A-Z0-9]{12,}`),
 	regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}`),
+	regexp.MustCompile(`\b\d{8,}:[A-Za-z0-9_-]{20,}`),
 	regexp.MustCompile(`-----BEGIN `),
-	regexp.MustCompile(`(?i)(?:password|passwd|secret|token|api[ _-]?key|bearer|密码|口令|密钥|令牌|パスワード)\s*(?:[:=：＝]|是|は)\s*\S`),
+	// A word for a secret followed by one: "password: x", "密码为 x", "password hunter2".
+	regexp.MustCompile(secretWords + `\s*(?:[:=：＝]|是|为|為|は)\s*\S`),
+	regexp.MustCompile(secretWords + `\s*(?:[!-~]{3,}\d[!-~]*|[!-~]*\d[!-~]{3,})`),
+	regexp.MustCompile(secretWords + `\s+[a-z]{4} [a-z]{4} [a-z]{4} [a-z]{4}\b`),
 	regexp.MustCompile(`(?i)\bbearer\s+[a-z0-9._~+/-]{12,}`),
-	// Local paths.
+	// Local paths, also as host:/path and C:/path.
 	regexp.MustCompile(`(?:^|[^A-Za-z0-9_./:])(?:~|\.{1,2})?/(?:home|Users|root|etc|var|tmp|opt|mnt|usr|srv|private|Volumes|workspace|data)(?:/|\b)`),
+	regexp.MustCompile(`(?:^|[^A-Za-z0-9_./:])/(?:Applications|Library|System|media|nix|proc|sys|run|dev|boot|bin|sbin|lib|snap)/\S`),
 	regexp.MustCompile(`(?:^|[^A-Za-z0-9_])~/\S`),
+	regexp.MustCompile(`\b[A-Za-z0-9_.-]+:/[^/\s]`),
 	regexp.MustCompile(`(?i)\b[a-z]:\\\S`),
 	regexp.MustCompile(`\\\\[A-Za-z0-9._-]+\\`),
 	regexp.MustCompile(`(?i)\bfile://`),
-	// Computers and private addresses.
+	// Computers and private addresses. A bare nickname cannot be told from a word.
 	regexp.MustCompile(`\b(?:10|127)(?:\.\d{1,3}){3}\b|\b192\.168(?:\.\d{1,3}){2}\b|\b172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}\b|\b169\.254(?:\.\d{1,3}){2}\b|\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}\b`),
+	regexp.MustCompile(`(?i)\b(?:f[cd][0-9a-f]{2}|fe80):[0-9a-f:]+|(?:^|[\s\[(])::1\b`),
 	regexp.MustCompile(`(?i)\blocalhost\b|\b[a-z0-9-]+\.(?:local|lan|internal|intranet|corp|home\.arpa|ts\.net)\b`),
-	regexp.MustCompile(`(?i)(?:^|\s)(?:ssh\s+)?[a-z_][a-z0-9_-]*@[a-z0-9-]+(?::|\s|$)`),
+	regexp.MustCompile(`(?i)://[a-z0-9_-]+(?::\d+)?(?:[/\s]|$)`),
+	regexp.MustCompile(`(?i)\b[a-z][a-z0-9]*[-0-9][a-z0-9-]*:\d{2,5}\b`),
+	regexp.MustCompile(`(?i)\bssh\s+(?:-\S+\s+)*[a-z_][\w.@]*[-\d.@][\w.@-]*`),
+	regexp.MustCompile(`(?i)(?:^|\s)[a-z_][a-z0-9_-]*@[a-z0-9-]+(?::|\s|$)`),
 	regexp.MustCompile(`(?i)://[^/\s:@]+:[^/\s@]+@`),
-	// Persona's own identifiers and machinery.
+	// Persona's own identifiers and machinery, and chat identifiers.
 	regexp.MustCompile(`(?i)persona://|</?persona-|\b(?:todo|plan|dec|ix|sess|session|conv)_[0-9a-f]{8,}\b`),
+	regexp.MustCompile(`\b(?:oc|om|omt|ou|on|cli)_[0-9a-z]{8,}\b`),
 	regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`),
 }
+
+const secretWords = `(?i)(?:password|passwd|passphrase|passcode|\bpwd\b|secret|token|api[ _-]?key|bearer|密码|口令|密钥|令牌|验证码|授权码|パスワード|暗証番号)`
 
 var longWord = regexp.MustCompile(`[A-Za-z0-9+/_=-]{24,}`)
 

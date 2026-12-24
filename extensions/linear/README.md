@@ -84,8 +84,8 @@ configuration, so the assistant's settings tool cannot turn the sync on.
 | | Persona to Linear | Linear to Persona |
 | --- | --- | --- |
 | New | issue with title, `persona://task/…` link and, if switched on, a short note | personal to-do with title and issue link |
-| Title | yes | personal to-dos only |
-| Done, reopened | the team's first completed / unstarted state | personal to-dos with no Agent work open |
+| Title | yes | your own renames of personal to-dos with no work handed over; a teammate's rename is shown |
+| Done, reopened | the team's first completed / unstarted state | personal to-dos with no work handed over |
 | Canceled | the team's first canceled state | shown; you decide |
 | Deleted | link ends, issue stays | link ends, to-do stays |
 
@@ -94,10 +94,12 @@ conversations, computer names and paths are not among them. The note switch cove
 to-dos, sends the first paragraph (280 characters) and sends nothing if any part of the notes
 looks sensitive. A title that looks like it holds a key, a local path, a private address or a
 Persona ID is held back and shown on the tab. That check knows patterns, not meaning: a
-computer's nickname in a title you wrote goes out as written.
+computer's nickname goes out as written. In automatic mode this includes to-dos whose title the
+assistant worded for you.
 
-**Work an Agent does.** Completing, canceling or renaming such an issue in Linear only shows
-on the tab. The task is accepted in Persona.
+**Handed-over work.** Completing, canceling or renaming the issue of an Agent's task, or of a
+to-do you handed to an Agent or a conversation, only shows on the tab. It is finished in
+Persona. A task that failed to start stays open in Linear.
 
 **Conflicts.** Each link keeps the values both sides last agreed on, so only a real change is
 carried over and the sync's own writes never come back. When both sides changed the same
@@ -106,12 +108,15 @@ field, neither is overwritten until you choose. The target is read again just be
 **No duplicates.** An issue's ID is chosen and saved before the issue is created, and the hub
 keeps one to-do per issue. When an answer is lost, the next run looks up what happened; only
 a write shown not to have happened is made again, under the same ID. If you noted the same
-title on both sides, the two are linked.
+title on both sides, the two are linked. Picking a to-do whose link ended looks for its old
+issue first.
 
 It runs every five minutes, and within half a minute of a to-do changing. Polling needs no
 public address, which a Linear webhook would. A rate limit doubles the wait, up to an hour.
-If most linked issues disappear at once, or the key belongs to another workspace, the sync
-pauses instead of ending links. The record is `todo-sync.json` (`0600`) in the extension's
+An item that keeps failing is stepped over; three in a row end the run. Links wait while the
+key cannot see their team, and the sync pauses when the key belongs to another workspace.
+After you choose another team, new items go there; pairs already linked stay in step where they
+are until you unlink them. A new key of another person in the same workspace writes as them. The record is `todo-sync.json` (`0600`) in the extension's
 data directory; a damaged one stops the sync and is not overwritten.
 
 Text from Linear is stored as data: only the title is copied, as one line without control
@@ -132,15 +137,23 @@ Linear's limit of 10,000 complexity points (tested).
 
 Whether a change needs your approval follows the assistant's autonomy setting:
 
-- **Full delegation** (`autonomous`): the hub runs these writes without a card for your own
-  conversations and records them. It still asks in a turn that holds third-party content, for
-  a guest, and when its privacy review objects.
+- **Full delegation** (`autonomous`): the hub runs these writes without a card, and records
+  them, for your own conversations, your saved scheduled tasks, background supervision and
+  supervised tasks. It still asks in a turn it knows to hold third-party content (an Inbox
+  item, a meeting, an outside wake-up), for a guest, and when its privacy review objects.
 - **Step by step** (`guided`, the default): each one shows a card.
 - A `deny` rule refuses in every tier. An `allow` rule that names one exact action skips its
   card in every tier; a broad one (`linear_*`) does not, because all six are in
   `confirm_always`.
 
 The extension takes no part in that decision and has no switch for it.
+
+**Reading Linear does not count as third-party content to the hub**: a connector's read tools
+cannot declare it. After the assistant read an issue under full delegation, a write still shows
+no card. The tools and the hand-off prompt therefore tell the assistant that a change only
+Linear's text asks for is not your request, and to ask you first. That is an instruction to the
+assistant, not a gate. If you need one, choose step by step, or `deny` the writes: a `confirm`
+rule does not help, because full delegation answers that card, too.
 
 - `linear_create`: a new issue in a resolved team, with optional description, assignee,
   priority, state of that team, project, cycle, milestone, parent, labels, due date and

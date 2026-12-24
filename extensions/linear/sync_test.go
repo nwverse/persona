@@ -156,12 +156,12 @@ func TestSyncNeverClosesATask(t *testing.T) {
 			if l.Hints[fieldStatus].Linear != statusDone || l.Hints[fieldTitle].Linear != "Changed in Linear" {
 				t.Fatalf("not shown: %+v", l)
 			}
-			w.choose(choiceLinear) // not offered for a task, and refused if it comes anyway
+			w.choose(choiceLinear + ":" + fieldStatus) // not offered for a task, and refused if it comes anyway
 			if w.get("todo_1", "done_at") != nil || w.writes() != before {
 				t.Fatal("a choice closed a task")
 			}
 			w.set("todo_1", "done_at", "2026-12-03T09:00:00Z") // accepted in Persona
-			w.choose(choicePersona)
+			w.choose(choicePersona + ":" + fieldTitle)
 			if l := w.link(); len(l.Hints) != 0 || w.only().State.Type != "completed" || w.only().Title != "Build the exporter" {
 				t.Fatalf("%+v", l)
 			}
@@ -204,7 +204,7 @@ func TestSyncConflictWaitsForTheOwner(t *testing.T) {
 	}
 	t.Run("keep Persona", func(t *testing.T) {
 		w := setup(t)
-		w.choose(choicePersona)
+		w.choose(choicePersona + ":" + fieldTitle)
 		if w.only().Title != "Persona's title" || len(w.link().Conflicts) != 0 {
 			t.Fatalf("%+v", w.link())
 		}
@@ -212,7 +212,7 @@ func TestSyncConflictWaitsForTheOwner(t *testing.T) {
 	})
 	t.Run("take Linear", func(t *testing.T) {
 		w := setup(t)
-		w.choose(choiceLinear)
+		w.choose(choiceLinear + ":" + fieldTitle)
 		if w.get("todo_1", "title") != "Linear's title" || len(w.link().Conflicts) != 0 {
 			t.Fatalf("%+v", w.link())
 		}
@@ -221,7 +221,7 @@ func TestSyncConflictWaitsForTheOwner(t *testing.T) {
 	t.Run("changed again before the answer", func(t *testing.T) {
 		w := setup(t)
 		w.set("todo_1", "title", "Newer title")
-		w.choose(choiceLinear)
+		w.choose(choiceLinear + ":" + fieldTitle)
 		if w.get("todo_1", "title") != "Newer title" || w.link().Conflicts[fieldTitle].Persona != "Newer title" {
 			t.Fatalf("an answer to older values was used: %+v", w.link())
 		}
@@ -247,7 +247,7 @@ func TestSyncCanceledInLinearIsOnlyShown(t *testing.T) {
 	if w.get("todo_1", "done_at") != nil || w.link().Hints[fieldStatus].Linear != statusCancelled {
 		t.Fatalf("%+v", w.link())
 	}
-	w.choose(choiceLinear)
+	w.choose(choiceLinear + ":" + fieldStatus)
 	if w.get("todo_1", "done_at") == nil || w.only().State.Type != "canceled" {
 		t.Fatal("the owner's choice was not carried out")
 	}
@@ -504,28 +504,6 @@ func TestSyncReadsAgainBeforeItWrites(t *testing.T) {
 	}
 }
 
-func TestSyncPausesWhenMostIssuesVanish(t *testing.T) {
-	w := newSyncWorld(t)
-	w.on(syncAuto, false, false)
-	for i := range 6 {
-		w.todo(fmt.Sprintf("todo_%d", i), fmt.Sprintf("Idea %d", i), nil)
-	}
-	w.mustRun()
-	kept := w.issues
-	w.edit(func() { w.issues = map[string]*syncIssue{} })
-	if err := w.run(); !errors.Is(err, errSyncMissing) {
-		t.Fatal(err)
-	}
-	w.edit(func() { w.issues = kept })
-	w.mustRun()
-	for _, l := range w.state().Links {
-		if l.Ended {
-			t.Fatalf("%+v", l)
-		}
-	}
-	w.quiet()
-}
-
 func TestSyncOverMonthsStaysBounded(t *testing.T) {
 	w := newSyncWorld(t)
 	w.on(syncAuto, false, false)
@@ -556,7 +534,7 @@ func TestSyncTurnedOffMidRunSendsNothingMore(t *testing.T) {
 	for i := range 5 {
 		w.todo(fmt.Sprintf("todo_%d", i), fmt.Sprintf("Idea %d", i), nil)
 	}
-	w.onWrite = func() { w.a.sync.store.stop() }
+	w.onWrite = func() { w.stop() }
 	w.mustRun()
 	if len(w.issues) != 1 {
 		t.Fatalf("sent %d after it was turned off", len(w.issues)-1)
@@ -570,7 +548,7 @@ func TestSyncTurnedOffMidRunSendsNothingMore(t *testing.T) {
 	for i := range 5 {
 		w.set(fmt.Sprintf("todo_%d", i), "title", fmt.Sprintf("Renamed %d", i))
 	}
-	w.onWrite = func() { w.a.sync.store.stop() }
+	w.onWrite = func() { w.stop() }
 	w.mustRun()
 	if n := w.count("SyncUpdate"); n != 1 {
 		t.Fatalf("sent %d changes after it was turned off", n-1)
@@ -739,7 +717,7 @@ func TestSyncViewsCheck(t *testing.T) {
 			_ = os.WriteFile(filepath.Join(out, "sync-"+locale+".json"), []byte(viewJSON(t, v)), 0o600)
 		}
 	}
-	check("Keep Persona", "Use Linear", "accepted in Persona", "Not sent", "Something to pick", "persona://task/todo_c", "Unlink")
+	check("Keep Persona", "Use Linear", "handed over is finished in Persona", "Not sent", "Something to pick", "persona://task/todo_c", "Unlink")
 	if err := w.a.sync.store.update(func(st *syncState) {
 		for id, l := range st.Links {
 			for _, n := range []string{noticeLinearDeleted, noticePersonaDeleted, noticeWorkspace, noticeRefused} {

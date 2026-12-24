@@ -132,18 +132,18 @@ func attentionSection(t *texts, cur syncState, links []syncLink) wire.Section {
 			row(l, "unknown", t.s("sync.n.unknown"))
 		}
 		for _, f := range []string{fieldTitle, fieldStatus} {
-			keep := answer(l, choicePersona, "sync.keepPersona")
+			keep := answer(l, choicePersona+":"+f, "sync.keepPersona")
 			if d, ok := l.Conflicts[f]; ok {
 				actions := []wire.RowAction{keep}
-				if !l.Task {
-					actions = append(actions, answer(l, choiceLinear, "sync.keepLinear"))
+				if !l.Task && !l.Working {
+					actions = append(actions, answer(l, choiceLinear+":"+f, "sync.keepLinear"))
 				}
 				row(l, "conflict-"+f, t.f("sync.conflict", differ(t, f, d.Persona), differ(t, f, d.Linear)), actions...)
 			}
 			if d, ok := l.Hints[f]; ok {
 				text, actions := t.f("sync.hint", differ(t, f, d.Linear)), []wire.RowAction{keep}
-				if !l.Task {
-					actions = append(actions, answer(l, choiceLinear, "sync.keepLinear"))
+				if !l.Task && !l.Working {
+					actions = append(actions, answer(l, choiceLinear+":"+f, "sync.keepLinear"))
 				} else {
 					text += " " + t.s("sync.hintTask")
 				}
@@ -253,6 +253,8 @@ func cachedTodos(ctx context.Context, a *app, hub todoHub) ([]todoRow, error) {
 	return rows, nil
 }
 
+var syncChoices = []string{choicePersona + ":" + fieldTitle, choicePersona + ":" + fieldStatus, choiceLinear + ":" + fieldTitle, choiceLinear + ":" + fieldStatus, choiceUnlink, choiceRetry, choiceAdd}
+
 // syncAction carries out a press on the sync tab, or on an issue's page. The writes follow in
 // a run of their own, so the press answers at once.
 func (a *app) syncAction(ctx context.Context, r *ext.UIRequest) (string, error) {
@@ -285,13 +287,13 @@ func (a *app) syncAction(ctx context.Context, r *ext.UIRequest) (string, error) 
 			}
 		})
 	case "sync-choose":
-		if !slices.Contains([]string{choicePersona, choiceLinear, choiceUnlink, choiceRetry, choiceAdd}, v["choice"]) {
+		if !slices.Contains(syncChoices, v["choice"]) {
 			return "", errors.New("unknown choice")
 		}
 		if err := validID(v["id"]); err != nil {
 			return "", err
 		}
-		if _, linked := st.Links[v["id"]]; !linked && v["choice"] != choiceAdd {
+		if l, linked := st.Links[v["id"]]; (!linked || l.Ended) && v["choice"] != choiceAdd {
 			return "", errors.New("that link is gone")
 		}
 		err = s.store.update(func(st *syncState) {

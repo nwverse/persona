@@ -32,6 +32,8 @@ type syncWorld struct {
 	refuse   string
 	attached map[string]string
 	onWrite  func()
+	outsider bool // titles are changed by someone else
+	noTeam   bool // the key cannot see the team
 
 	todos     map[string]map[string]any
 	sources   map[string]string
@@ -153,6 +155,21 @@ func (w *syncWorld) link() syncLink {
 	return syncLink{}
 }
 
+// stop is what saving the settings does to a run in progress.
+func (w *syncWorld) stop() {
+	s := w.a.sync.store
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gen++
+}
+
+func (w *syncWorld) press(change func(*syncState)) {
+	w.t.Helper()
+	if err := w.a.sync.store.update(change); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
 func (w *syncWorld) choose(choice string) {
 	w.t.Helper()
 	id := w.link().IssueID
@@ -245,7 +262,17 @@ func (w *syncWorld) serveLinear(rw http.ResponseWriter, r *http.Request) {
 		for _, s := range syncStates {
 			nodes = append(nodes, s)
 		}
-		answer(map[string]any{"teams": map[string]any{"nodes": []any{map[string]any{"id": "team-eng", "key": "ENG", "name": "Engineering", "states": map[string]any{"nodes": nodes}}}}})
+		teams := []any{map[string]any{"id": "team-b", "key": "B", "name": "Other", "states": map[string]any{"nodes": nodes}}}
+		if !w.noTeam {
+			teams = append(teams, map[string]any{"id": "team-eng", "key": "ENG", "name": "Engineering", "states": map[string]any{"nodes": nodes}})
+		}
+		answer(map[string]any{"teams": map[string]any{"nodes": teams}})
+	case "SyncRenames":
+		it := w.issues[req.Variables["id"].(string)]
+		answer(map[string]any{"issue": map[string]any{"history": map[string]any{"nodes": []any{
+			map[string]any{"createdAt": "2026-12-01T10:00:00Z", "toTitle": it.Title, "actor": map[string]any{"isMe": !w.outsider}},
+			map[string]any{"createdAt": "2026-12-01T09:00:00Z", "toTitle": "Earlier", "actor": map[string]any{"isMe": true}},
+		}}}})
 	case "SyncIssues":
 		filter := req.Variables["filter"].(map[string]any)
 		out := []*syncIssue{}
@@ -327,6 +354,9 @@ func (w *syncWorld) serveHub(rw http.ResponseWriter, r *http.Request) {
 		out := map[string]any{"id": id, "title": row["title"], "created_at": row["created_at"], "updated_at": row["updated_at"]}
 		if l := w.linked[id]; l != nil {
 			out["linked_tasks"] = l
+		}
+		if h := row["handoffs"]; h != nil {
+			out["handoffs"] = h
 		}
 		return out
 	}

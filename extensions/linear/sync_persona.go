@@ -62,7 +62,7 @@ func (r todoRow) side() syncSide {
 	switch {
 	case r.CancelledAt != nil || r.DoneBy == "cancelled":
 		s.Status = statusCancelled
-	case r.DoneAt != nil:
+	case r.DoneAt != nil && r.StartError == "": // a task that failed to start is filed with done_at, too
 		s.Status = statusDone
 	}
 	return s
@@ -166,6 +166,14 @@ func (h *hubTodos) OpenWork(ctx context.Context, id string) (bool, error) {
 		if item.ID != id {
 			continue
 		}
+		// What was handed to a conversation or an Agent has no end on record.
+		var handed []json.RawMessage
+		if len(item.Handoffs) > 0 && json.Unmarshal(item.Handoffs, &handed) != nil {
+			return false, errTodoLater
+		}
+		if len(handed) > 0 {
+			return true, nil
+		}
 		var linked []struct{ Phase string }
 		if len(item.LinkedTasks) > 0 && json.Unmarshal(item.LinkedTasks, &linked) != nil {
 			return false, errTodoLater
@@ -197,6 +205,8 @@ func hubWriteError(err error) error {
 		switch {
 		case he.StatusCode == http.StatusGone: // a source key whose to-do the owner deleted
 			return errTodoGone
+		case he.StatusCode == http.StatusUnauthorized || he.StatusCode == http.StatusForbidden || he.StatusCode == http.StatusTooManyRequests:
+			return errTodoLater // about the caller, not about this change
 		case he.StatusCode >= 400 && he.StatusCode < 500:
 			return fmt.Errorf("%w (HTTP %d)", errTodoRefused, he.StatusCode)
 		}

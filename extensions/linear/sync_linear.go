@@ -179,3 +179,31 @@ func (c *client) syncAttach(ctx context.Context, issueID, url string) error {
 	}
 	return nil
 }
+
+const syncRenamesQuery = `query SyncRenames($id: String!) { issue(id: $id) { history(first: 50) { nodes { createdAt toTitle actor { isMe } } } } }`
+
+// renamedByMe reports whether the key's owner gave an issue the title it has. An older rename,
+// one by an integration, or none on record counts as someone else's.
+func (c *client) renamedByMe(ctx context.Context, id, title string) (bool, error) {
+	var out struct {
+		Issue *struct {
+			History connection[struct {
+				CreatedAt string `json:"createdAt"`
+				ToTitle   string `json:"toTitle"`
+				Actor     *struct {
+					IsMe bool `json:"isMe"`
+				} `json:"actor"`
+			}] `json:"history"`
+		} `json:"issue"`
+	}
+	if err := c.call(ctx, syncRenamesQuery, map[string]any{"id": id}, &out); err != nil || out.Issue == nil {
+		return false, err
+	}
+	last, mine := "", false
+	for _, h := range out.Issue.History.Nodes {
+		if h.ToTitle != "" && h.CreatedAt > last {
+			last, mine = h.CreatedAt, h.Actor != nil && h.Actor.IsMe && syncTitle(h.ToTitle) == title
+		}
+	}
+	return mine, nil
+}
