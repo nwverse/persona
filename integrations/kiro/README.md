@@ -127,7 +127,10 @@ Kiro stores one writer per session; keep one companion per Kiro installation.
 - Reading a conversation that has no worker (its history, after a companion restart every conversation) starts
   one to replay it. At most three such reading workers run at once: another read retires the longest-idle one
   (its content is kept) or waits for a load to finish. A reading worker retires after the ordinary 60 seconds,
-  an assistant's too, until it runs a turn. Sends, starts and policy or model changes are never held back.
+  an assistant's too, until it runs a turn. A send, start, policy or model change on a session whose read is
+  waiting goes ahead of the cap, and keeps the worker that load starts. A session whose reading worker was just
+  retired waits for that process to exit before it is loaded again or a new title is written, since Kiro refuses
+  a session another process holds.
 - Rename a conversation (`caps.rename`). The title is listed at once and written to the `title` at the top of
   Kiro's session file, which `--list-sessions` and Kiro's own lists show. A process holding the session writes its
   own copy back with each save (kiro-cli 3.14.0), so an idle worker is stopped first, and during a turn the title
@@ -209,8 +212,9 @@ identity file, so a companion restart still treats it as an assistant conversati
   uses its default. The session row reports the level in effect, cleared when the model no longer accepts it,
   and a request to change it in a running chat is refused (`unsupported`) because it can only be chosen when
   starting a session.
-- The permission mode is held in memory; after the companion restarts, sessions start on Kiro's own
-  approval (**Launcher default**). Kiro does not remember the selected model across processes, so the
+- The permission mode of each session is saved in the companion's state (`modes.json`), so after a companion
+  restart a session stays on the mode it last had, including for a send that carries no mode (a forwarded or
+  scheduled turn); a read-only session stays on `plan`. Kiro does not remember the selected model across processes, so the
   companion reapplies the chat's choice when it loads a conversation again; after a companion restart the
   session returns to Kiro's default model.
 - Only `v2` transcripts are discovered, because ACP `session/load` replay is verified only for that format.
