@@ -111,5 +111,19 @@
   "direct_api": "直接 API",
   "direct_api_badge": "API",
   "not_logged_in": "未サインイン",
-  "harness_hidden": "この一覧では非表示です。下で元に戻すと選べます"
+  "matrix_label": "{gateway} のエンジンとモデル",
+  "matrix_search": "モデルを検索",
+  "matrix_sort": "モデルの並べ替え",
+  "matrix_sort_uses": "使用頻度",
+  "matrix_sort_aa": "AA 指数",
+  "matrix_uses_other": "{count} 回",
+  "matrix_uses_scope": "直近 {days} 日間の全コンピュータでの Agent のリクエスト数。経由したプロバイダは区別しません",
+  "matrix_aa_scope": "Artificial Analysis インテリジェンス指数",
+  "matrix_aa_none": "Artificial Analysis インテリジェンス指数: Persona にはまだデータ元がありません",
+  "matrix_no_data": "データなし",
+  "matrix_current": "使用中",
+  "matrix_ready": "利用可能",
+  "matrix_off": "利用不可",
+  "matrix_unknown": "不明",
+  "matrix_hint": "セルを選ぶと、エンジンとモデルを同時に選べます"
 }

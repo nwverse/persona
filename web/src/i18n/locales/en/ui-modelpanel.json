@@ -111,5 +111,20 @@
   "direct_api": "Direct API",
   "direct_api_badge": "API",
   "not_logged_in": "Not signed in",
-  "harness_hidden": "Hidden in this list. Restore it below to choose it"
+  "matrix_label": "Engines and models of {gateway}",
+  "matrix_search": "Search models",
+  "matrix_sort": "Sort models by",
+  "matrix_sort_uses": "Usage",
+  "matrix_sort_aa": "AA index",
+  "matrix_uses_one": "{count} use",
+  "matrix_uses_other": "{count} uses",
+  "matrix_uses_scope": "By Agents’ requests on all your computers in the last {days} days, through any provider",
+  "matrix_aa_scope": "Artificial Analysis Intelligence Index",
+  "matrix_aa_none": "Artificial Analysis Intelligence Index: Persona has no data source for it yet",
+  "matrix_no_data": "No data",
+  "matrix_current": "In use",
+  "matrix_ready": "Available",
+  "matrix_off": "Unavailable",
+  "matrix_unknown": "Unknown",
+  "matrix_hint": "Pick a cell to choose an engine and a model together"
 }

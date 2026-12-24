@@ -1,5 +1,6 @@
 // Shared launcher-first model column (#10249). Selection and setup controls stay in Row and Flyout.
-import { foldGateways, gatewayOf, harnessOf, harnessOptions, harnessProvider, type LauncherGateway } from "../../lib/launcher-gateways";
+import { HarnessMatrix } from "./HarnessMatrix";
+import { foldGateways, gatewayOf, harnessOf, harnessProvider, matrixCurrent, type LauncherGateway } from "../../lib/launcher-gateways";
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { agyBindings, agyProduct, isAgyAccount, isAgyProvider } from "../../lib/agy-account-group";
@@ -41,7 +42,7 @@ import { settingsHref } from "../../lib/settings-href";
 import { Button, cx, Spinner, toast } from "../atoms";
 import { Icon } from "../icons";
 import { NARROW_QUERY, returnFocus, SHEET_QUERY, useMedia } from "../overlay";
-import { AxisChips, AxisColumn, HiddenLaunchersButton, LauncherColumn, LevelColumn, SAVED_SIDE, SpeedSwitch } from "./Columns";
+import { AxisColumn, HiddenLaunchersButton, LauncherColumn, LevelColumn, SAVED_SIDE, SpeedSwitch } from "./Columns";
 import { axisChoices, entryOf, pairSource, routeAxes, routeWords, runtimeName, sourceFor } from "../../lib/route-axes";
 import { effortTitle } from "../../lib/session-actions";
 import { AUTO_EFFORT } from "../../lib/session-models";
@@ -805,20 +806,32 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
         }
       }} />
   );
-  // the engines of the gateway an entry stands for, above its models; choosing one shows its own models and picks none
-  const harnessStrip = (provider: PanelProvider) => {
+  // a gateway several engines run on shows its engines × models in place of one engine's list (HarnessMatrix)
+  const matrixOf = (provider: PanelProvider) => {
     const gateway = gatewayOf(gateways, provider.id);
-    if (!gateway) return null;
+    return gateway?.models?.length ? gateway : undefined;
+  };
+  const harnessMatrix = (gateway: LauncherGateway) => {
+    const now = state.current;
+    const running = providers.find((p) => p.id === now?.provider);
+    const row = running?.models?.find((m) => m.id === now?.model);
     return (
-      <div data-panel-harnesses={gateway.id} className="mb-1.5 border-b border-line pt-1">
-        <AxisChips axis="runtime" title={t("ui-modelpanel.axis_runtime")} options={harnessOptions(gateway, visibleProviders)} selected={harnessOf(gateway, provider.id)?.runtime} frozen={picking}
-          onSelect={(runtime) => {
-            const next = harnessProvider(gateway, runtime, visibleProviders);
-            if (!next) return;
-            chooseSide(next.id);
-            setExpanded((now) => new Set([...Array.from(now).filter((id) => !harnessOf(gateway, id)), next.id]));
-          }} />
-      </div>
+      <HarnessMatrix gateway={gateway} frozen={picking} busy={state.busy}
+        current={matrixCurrent(gateway, now?.provider, [now?.model, row?.resolved, ...(row?.aliases ?? []), row?.providerDefault ? running?.defaultModel : undefined])}
+        blocked={(h) => harnessProvider(gateway, h.runtime, providers)?.unavailable}
+        onPick={(h, cell) => {
+          const target = harnessProvider(gateway, h.runtime, providers);
+          if (!target) return;
+          const known = sections.find((s) => s.provider?.id === target.id)?.rows.find((r) => r.kind === "model" && !r.model.providerDefault && (r.model.id === cell.model || r.model.resolved === cell.model));
+          chooseSide(target.id);
+          setExpanded((was) => new Set([...Array.from(was).filter((id) => !harnessOf(gateway, id)), target.id]));
+          if (known) void pick(known);
+          else {
+            // its list is not read yet: the hub already said this engine runs this model here
+            const setup: PanelConfig = { provider: target.id, model: cell.model, ...(target.runtime ? { runtime: target.runtime } : {}), ...(target.channel ? { channel: target.channel } : {}) };
+            void apply(() => onPick(setup), setup);
+          }
+        }} />
     );
   };
   // an engine moves to its route on the channel chosen now, else its own sign-in, else its first; a channel to the
@@ -1116,7 +1129,7 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
   }[];
 
   const room = phone ? "calc(100vw - 16px)" : "calc(100vw - 48px)";
-  const desktopWidth = dualView && view === "models" ? "520px" : routingMode === "axes" ? "800px" : "640px";
+  const desktopWidth = dualView && view === "models" ? "520px" : routingMode === "axes" || (side !== SAVED_SIDE && gatewayOf(gateways, side)?.models?.length) ? "800px" : "640px";
   // Never fall back to another launcher's recommendation. A queued model can also be
   // hidden in a collapsed family, so keep the exact catalog entry as a fallback.
   const provider = target && providers.find((p) => p.id === target.provider);
@@ -1302,11 +1315,12 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
                   ) : sideSection ? (
                     <div role="group" aria-label={sideSection.provider!.name} data-panel-section="provider">
                       {accountStrip(sideSection.provider!)}
-                      {harnessStrip(sideSection.provider!)}
                       {sideNote(sideSection.provider!, Boolean(routeNote))}
                       {routeNote && <div className="mb-1.5 px-1">{routeNote}</div>}
-                      {catalogActions(sideSection)}
-                      {renderBlocks(sideSection)}
+                      {matrixOf(sideSection.provider!) ? harnessMatrix(matrixOf(sideSection.provider!)!) : <>
+                        {catalogActions(sideSection)}
+                        {renderBlocks(sideSection)}
+                      </>}
                     </div>
                   ) : null
                 ) : empty ? (
@@ -1366,9 +1380,10 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
                             {expanded.has(s.provider!.id) && (
                               <div className="ml-2 border-l border-line pl-1">
                                 {accountStrip(s.provider!)}
-                                {harnessStrip(s.provider!)}
-                                {catalogActions(s)}
-                                {renderBlocks(s)}
+                                {matrixOf(s.provider!) ? harnessMatrix(matrixOf(s.provider!)!) : <>
+                                  {catalogActions(s)}
+                                  {renderBlocks(s)}
+                                </>}
                               </div>
                             )}
                           </div>

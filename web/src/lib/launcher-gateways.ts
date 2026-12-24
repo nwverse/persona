@@ -1,28 +1,67 @@
 // One gateway, several engines (docs/integrations/launchers.md "Several harnesses on one gateway"): the hub's launcher
-// lists say which of their launchers are one gateway's (`gateways`), so the model panel shows the gateway once and its
-// engines above its models. The hub decides what can be picked and why not; nothing here picks another engine instead.
-import { t } from "../i18n";
+// lists say which of their launchers are one gateway's (`gateways`), so the model panel shows the gateway once, with
+// its engines × models. The hub decides what can be picked and why not; nothing here picks another engine instead.
 import { isExecutionProviderId, parseExecutionProviderId } from "./execution-id";
 import type { PanelProvider } from "./model-panel";
-import type { AxisOption } from "./route-axes";
 
 export interface GatewayHarness {
   runtime: string;
   name: string;
   /** The launcher that runs it on this gateway; absent when none does. */
   launcher?: string;
-  state: "ready" | "off" | "unavailable";
+  state: "ready" | "off" | "unavailable" | "unknown";
   /** Unless ready, why it can't be picked, in the request's language. */
   reason?: string;
   /** Settings only: its default model and the ids it can use. */
   model?: string;
   models?: string[];
+  /** By GatewayModel.id: whether it runs each model; absent when the whole engine can't run here. */
+  cells?: Record<string, HarnessCell>;
+}
+
+export interface HarnessCell {
+  state: "ready" | "unavailable" | "unknown";
+  /** The model id a pick sends to this engine. */
+  model: string;
+  reason?: string;
+}
+
+/** One column of the matrix. A figure that is absent is not known: shown as such, never as zero. */
+export interface GatewayModel {
+  id: string;
+  name?: string;
+  uses?: number;
+  aa_index?: number;
 }
 
 export interface LauncherGateway {
   id: string;
   name: string;
   harnesses: GatewayHarness[];
+  models?: GatewayModel[];
+  /** How many days `uses` counts. */
+  use_days?: number;
+}
+
+export type MatrixSort = "uses" | "aa";
+
+/** The columns a search leaves, highest figure first; those without one last, in the hub's order. */
+export function matrixColumns(models: readonly GatewayModel[], sort: MatrixSort, query: string): GatewayModel[] {
+  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const figure = (m: GatewayModel) => (sort === "uses" ? m.uses : m.aa_index) ?? -1;
+  return models.filter((m) => words.every((w) => `${m.name ?? ""} ${m.id}`.toLowerCase().includes(w))).sort((a, b) => figure(b) - figure(a));
+}
+
+const bare = (id: string) => id.toLowerCase().replace(/^.*\//, "").replace(/\[1m\]$/, "").replace(/-(minimal|low|medium|high|xhigh|max)$/, "");
+
+/** The engine and column that `provider` running any of `ids` (a model, what an alias stands for) is; the column is ""
+ *  when the gateway lists none of them. */
+export function matrixCurrent(gateway: LauncherGateway, provider: string | undefined, ids: readonly (string | undefined)[]): { runtime: string; model: string } | undefined {
+  const h = harnessOf(gateway, provider);
+  if (!h) return undefined;
+  const wanted = new Set(ids.flatMap((x) => (x ? [bare(x)] : [])));
+  const column = gateway.models?.find((m) => wanted.has(bare(h.cells?.[m.id]?.model ?? m.id)) || wanted.has(bare(m.id)));
+  return { runtime: h.runtime, model: column?.id ?? "" };
 }
 
 /** The engine of `gateway` that provider `id` is: its launcher, or the hub's route on the gateway's channel. */
@@ -58,14 +97,3 @@ export const harnessProvider = (gateway: LauncherGateway, runtime: string, provi
   const own = providers.filter((p) => harnessOf(gateway, p.id)?.runtime === runtime);
   return own.find((p) => !isExecutionProviderId(p.id)) ?? own[0];
 };
-
-/** The gateway's engines as choices: one that can't be picked is greyed and says why. */
-export function harnessOptions(gateway: LauncherGateway, providers: readonly PanelProvider[]): AxisOption[] {
-  return gateway.harnesses.map((h) => {
-    const option = { id: h.runtime, label: h.name };
-    if (h.state !== "ready") return { ...option, disabled: true, reason: h.reason };
-    const p = harnessProvider(gateway, h.runtime, providers);
-    if (!p) return { ...option, disabled: true, reason: t("ui-modelpanel.harness_hidden") };
-    return p.unavailable ? { ...option, disabled: true, reason: p.unavailable } : option;
-  });
-}
