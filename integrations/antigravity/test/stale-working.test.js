@@ -908,3 +908,25 @@ test('an autonomous wake with a policy refusal follow-up keeps the owner until t
   await until('follow-up turn finished', () => fx.runtime.idle(), SLOW)
   assert.doesNotMatch(ownerMark(fx), /^p:\d+:\d+$/, 'finished follow-up leaves no owner residue')
 })
+
+test('a failed autonomous refusal follow-up clears the owner when no new turn starts', async (t) => {
+  const fx = await setupSession(t, {
+    triggerStale: 'none',
+    summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+    promptPlan: [
+      { toolStart: true, export: true, reply: 'First answer.', stopReason: 'end_turn', wakeOnFile: 'trigger-wake', wakeAskPermission: true, wakeExport: true },
+    ],
+    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 60_000 },
+  })
+  fx.node.resolve = () => ({ allow: false, message: 'Use the saved report instead.', reason: 'readonly_write', answered_by: 'assistant' })
+  await fx.node.peer.call('session.send', { session_id: SESSION, text: 'Go', assistant: true })
+  await until('foreground finished before wake', () => fx.runtime.idle() && fx.row()?.status !== 'working', SLOW)
+  writeFileSync(join(fx.home, 'trigger-wake'), '')
+  await until('wake permission reached the hub', () => fx.node.asked.length > 0, SLOW)
+  // The automatic follow-up is refused synchronously before any turn is created: the persisted supervision
+  // policy hash no longer matches the file. The wake owner must be released rather than left to suppress
+  // the quiet-window fallback after a restart.
+  syncPolicy(fx.policyRoot, RAW, 'Changed after the wake turn.')
+  fx.setSummary('CASCADE_RUN_STATUS_IDLE', 9)
+  await until('failed follow-up releases the owner marker', () => ownerMark(fx) === '', SLOW)
+})
