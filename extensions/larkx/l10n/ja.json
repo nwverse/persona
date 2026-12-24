@@ -1,5 +1,9 @@
 {
   "configuration": {
+    "agent_command_threads": {
+      "title": "カスタムコマンドの専用スレッド",
+      "description": "/work のようなコマンドを1件ずつ、または1行の JSON ルールで指定します。例: {\"command\":\"/work\",\"mode\":\"per_chat_ttl\",\"ttl_hours\":72,\"group\":\"work\",\"reset_flag\":\"--new\",\"ack_text\":\"Got it\",\"reply_in_thread\":true}。任意の reply_in_thread はネイティブの真偽値でなければなりません。true はそのコマンドの ack と最終返信を要求配下のスレッドで行い、false はメインチャットで現在の要求を引用します。省略時はグローバルの agent_reply_in_thread に従います。すでにトピック内の要求は、この値によらず常に元のトピックへ返信されます。通常コマンドと global ルールはチャットをまたいで履歴を共有し、per_chat_ttl はチャットごとに固定期間で分離、per_message はメッセージごとに新しい会話を開始します。コマンドは大文字小文字を区別せず、有効なコマンド Hook が優先され、予約コマンドは設定できません。空欄で無効になります。"
+    },
     "agent_reply_suffix": {
       "title": "/agent の返信の末尾",
       "description": "自分のコマンド（既定は /agent）や自分宛てのメンションへの返信に、AI による代答であることを示す一文を付けます。プッシュ通知や、末尾を個別に設定していないゲストへの返信にも使います。前後の空白を除いて 4 文字未満の場合は既定の文を使います。この文で終わるメッセージはアシスタントやコマンドフックを起動しません。"

@@ -82,5 +82,5 @@
   "context_changed": "変わったこと",
   "context_prior": "以前の判断",
   "review_details": "確認詳細",
-  "detail_items": "{count} 件"
+  "detail_items_other": "{count} 件"
 }

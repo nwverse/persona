@@ -268,6 +268,12 @@ func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, st
 	if a.isClosed() {
 		return
 	}
+	// Rebuild the bounded unified-recall hot projection from the effective
+	// (space/scope-resolved) state BEFORE warming the pool so the warm
+	// nucleus4k page can inject the fresh Seg 4 catalog. Read-only O(N) gate
+	// projection; swaps atomically.
+	eff := a.effectiveState(st)
+	a.rebuildRecallIndexAfterPublish(eff)
 	a.warmMemoryPoolForSnapshot(st)
 }
 

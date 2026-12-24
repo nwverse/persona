@@ -129,7 +129,7 @@
   "revoke": "撤销",
   "revoke_other_browsers": "撤销其他浏览器",
   "confirm_revoke_other_browsers": "全部撤销",
-  "revoked_other_browsers_toast": "已撤销 {count} 个浏览器",
+  "revoked_other_browsers_toast_other": "已撤销 {count} 个浏览器",
   "devices_title": "设备 {count}",
   "devices_group_browsers": "浏览器 {count}",
   "devices_group_links": "电脑 {count}",

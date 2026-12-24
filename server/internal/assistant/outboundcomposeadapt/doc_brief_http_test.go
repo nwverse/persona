@@ -835,20 +835,28 @@ func TestDocBriefProductionModeShadowCoreComposeBreakerAndTelemetry(t *testing.T
 			t.Fatalf("production ModeShadow must write 0 files to disk, got entries=%v err=%v", entries, err)
 		}
 
-		// (b) ActionLedger accounting: ModelCalled=true, CoveredByPrimitive=false, ClaimCLIObserve refuses,
-		//     PaidModelCalls=1, PaidZeroRenderCount=0, BreakerState=BreakerClosed.
+		// (b) ActionLedger accounting: ModelCalled=true, CoveredByPrimitive=false, ClaimCLIObserve settles
+		//     PlatformSent idempotently across multi-block shadow writes WITHOUT inflating CoveredCount or
+		//     recording false uncovered_bypass entries; PaidModelCalls=1, PaidZeroRenderCount=0, BreakerClosed.
 		rec, ok := ledger.Get(res.ActionID())
 		if !ok || !rec.ModelCalled() || rec.CoveredByPrimitive() || rec.ComposedAdopted() ||
 			rec.EligibilityOutcome() != outboundreceipt.EligibilityEligible {
 			t.Fatalf("ModeShadow ActionReceipt mismatch: ok=%v called=%v covered=%v adopted=%v elig=%s",
 				ok, rec.ModelCalled(), rec.CoveredByPrimitive(), rec.ComposedAdopted(), rec.EligibilityOutcome())
 		}
-		if ledger.ClaimCLIObserve(res.ActionID(), true, func(ch string) bool { return ch == "doc" }) {
-			t.Fatal("ClaimCLIObserve must refuse to claim an uncovered ModeShadow receipt")
+		for i := range 3 {
+			if !ledger.ClaimCLIObserve(res.ActionID(), true, func(ch string) bool { return ch == "doc" }) {
+				t.Fatalf("ModeShadow doc claim #%d should settle PlatformSent idempotently", i+1)
+			}
+		}
+		if recAfter, _ := ledger.Get(res.ActionID()); recAfter.CoveredByPrimitive() || recAfter.PlatformOutcome() != outboundreceipt.PlatformSent {
+			t.Fatalf("ModeShadow receipt after claim mismatch: covered=%v plat=%s", recAfter.CoveredByPrimitive(), recAfter.PlatformOutcome())
 		}
 		snap := ledger.CoverageSnapshot()
-		if snap.PaidModelCalls() != 1 || snap.PaidZeroRenderCount() != 0 || snap.BreakerState() != outboundreceipt.BreakerClosed {
-			t.Fatalf("ModeShadow ledger snapshot mismatch: paid=%d zeroRender=%d breaker=%s",
+		if snap.TotalEligibleExternal() != 1 || snap.CoveredCount() != 0 || snap.UncoveredBypassCount() != 0 ||
+			snap.PaidModelCalls() != 1 || snap.PaidZeroRenderCount() != 0 || snap.BreakerState() != outboundreceipt.BreakerClosed {
+			t.Fatalf("ModeShadow ledger snapshot mismatch: total=%d covered=%d bypass=%d paid=%d zeroRender=%d breaker=%s",
+				snap.TotalEligibleExternal(), snap.CoveredCount(), snap.UncoveredBypassCount(),
 				snap.PaidModelCalls(), snap.PaidZeroRenderCount(), snap.BreakerState())
 		}
 

@@ -1,10 +1,10 @@
 //go:build !persona_dev_resources || !linux
 
-package sandbox
+package sandboxinit
 
 import "io"
 
-const developmentResourcesBuilt = false
+const DevelopmentResourcesBuilt = false
 
-func runDevelopmentExec([]string, io.Writer) int          { return 2 }
+func RunDevelopmentExec([]string, io.Writer) int          { return 2 }
 func runDevelopmentChild([]string, string, io.Writer) int { return 2 }

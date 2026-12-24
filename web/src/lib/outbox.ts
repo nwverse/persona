@@ -7,7 +7,7 @@ import { conversationDeleted, conversationKeyDeleted, onConversationDeleted } fr
 import { t } from "../i18n";
 import { toast } from "../ui/atoms";
 import { api, ApiError, credentialOwner, errorText, getToken, isEdgeAuthError, isWriteBlockedByCompat, onCredentialChange, sessionPath } from "./api";
-import { recoverUnsentDraft } from "./drafts";
+import { recoverUnsentDraft, splitQuotes } from "./drafts";
 import { conversationKey } from "./assistant-chat";
 import { showLauncherNote } from "./assistant-start";
 import { removeStoredValue, storedValue, storeValue } from "./compatibility";
@@ -20,6 +20,9 @@ import { parseUserText, type ChatLine, type UserMessage } from "./turns";
 import type { Item } from "./types";
 import { beginMessageSend, messageDelivered, messageDeliveredWhileWorking, settleMessageEcho } from "./message-send";
 import { assertDelivered, isKept, showKept, type KeptReply } from "./undelivered";
+import { clearPayloadImages, deletePayloadImages, flushPayloadImages, readPayloadImages, savePayloadImages } from "./payload-images";
+import { registerSignInPreserver } from "./sign-in-preservation";
+import { credentialChangeTracker } from "./credential-change";
 
 export interface OutboxImage {
   mime: string;
@@ -62,6 +65,9 @@ export interface OutboxEntry {
   /** Why the computer sent the owner's message through a Claude session's message inbox (relay_reason): an uncertain
    *  one whose session runs an older Persona plugin says what fixes it. */
   relay?: string;
+  /** HTTP acceptance was confirmed by the hub's operation record. The message is delivered; do not start a fresh
+   *  transcript grace window or degrade it again while waiting for the echo. */
+  applied?: true;
   /** Brought back after a reload: even an unconfirmed send can settle by the transcript's words. */
   restored?: boolean;
   /** A reload recovered the message's words, but its images only lived in the old page. */
@@ -106,10 +112,14 @@ export function arrived(e: Described, users: Seen[]): boolean {
   return users.some((u) => isEcho(outboxSent(e), u));
 }
 
-/** Slash commands (e.g. /compact, /clear, /exit) may never echo verbatim in the transcript and still fast-settle
- *  at SENT_GRACE_MS instead of degrading into an unconfirmed bubble. */
+/** Slash commands may never echo verbatim in the transcript and still fast-settle at SENT_GRACE_MS. Accept only a
+ *  bare single-word command (`/compact`): a sentence that happens to begin with a slash is ordinary text and must
+ *  stay recoverable. */
 export function isFastSettleCommand(e: Pick<OutboxEntry, "text" | "images">): boolean {
-  return e.images.length === 0 && /^\/\S+/.test(parseUserText(e.text).text.trim());
+  if (e.images.length > 0) return false;
+  const parsed = parseUserText(e.text);
+  return parsed.files.length === 0 && parsed.contexts.length === 0 && parsed.photos.length === 0
+    && /^\/\w+$/.test(parsed.text.trim());
 }
 
 function isDeliveredWhileWorking(mid: string, sid: string, id: string): boolean {
@@ -123,6 +133,7 @@ function degradeUnconfirmed(e: OutboxEntry, deliveredWorking = false): OutboxEnt
   return {
     ...e,
     state: "failed",
+    applied: undefined,
     inDoubt: true,
     checkFailed: deliveredWorking ? undefined : true,
     unconfirmedEcho: true,
@@ -150,8 +161,12 @@ export function settle(
   return list.flatMap((e) => {
     if (shown.has(e) || (e.state === "failed" && !e.wordsOnly && tied.has(e.id))) return [];
     if (e.state === "failed") return now - e.at < FAILED_RETENTION_MS ? [e] : [];
+    if (e.state === "sent" && e.applied) {
+      // An operation Check already proved delivery. Waiting for the transcript is not another grace period.
+      return now - e.at < FAILED_RETENTION_MS ? [e] : [];
+    }
     if (e.state === "sent" && now - (e.acceptedAt ?? e.at) >= SENT_GRACE_MS) {
-      if (isFastSettleCommand(e) || now - e.at >= FAILED_RETENTION_MS) return [];
+      if ((!e.lostImages && isFastSettleCommand(e)) || now - e.at >= FAILED_RETENTION_MS) return [];
       return [degradeUnconfirmed(e, Boolean(isDeliveredWorking?.(e)))];
     }
     return [e];
@@ -294,7 +309,7 @@ function write(key: string, next: OutboxEntry[]) {
   for (const e of next) {
     const previous = before.find((x) => x.id === e.id);
     if (previous === e) continue; // another tab may already have settled this entry
-    if (e.state === "sent" && previous) acceptOutgoing(key, e.id, e.acceptedAt ?? e.at);
+    if (e.state === "sent" && previous && !e.applied) acceptOutgoing(key, e.id, e.acceptedAt ?? e.at);
     else keepOutgoing(key, e);
   }
 }
@@ -335,8 +350,24 @@ export function degradePendingToUnconfirmed(
 ) {
   const key = outboxKey(mid, sid);
   const existing = list(key);
-  if (existing.some((e) => e.id === sent.id && e.state === "failed")) return;
-  const degraded = degradeUnconfirmed({ ...sent, state: "sent" }, isDeliveredWhileWorking(mid, sid, sent.id));
+  const stored = existing.find((e) => e.id === sent.id);
+  if (stored?.state === "failed" || stored?.applied) return;
+  // A restored record or another tab may already carry images, a dialog target, retry metadata or send-time model
+  // choice. Degrade a merge rather than replacing that richer record with the pending bubble's smaller shape.
+  const merged: OutboxEntry = {
+    ...stored,
+    ...sent,
+    acceptedAt: sent.acceptedAt ?? stored?.acceptedAt,
+    images: sent.images.length ? sent.images : stored?.images ?? [],
+    launcher: sent.launcher ?? stored?.launcher,
+    model: sent.model ?? stored?.model,
+    editGroupId: sent.editGroupId ?? stored?.editGroupId,
+    reuseImagesFromItemId: sent.reuseImagesFromItemId ?? stored?.reuseImagesFromItemId,
+    afterRewind: sent.afterRewind ?? stored?.afterRewind,
+    lostImages: sent.images.length ? undefined : stored?.lostImages,
+    state: "sent",
+  };
+  const degraded = degradeUnconfirmed(merged, isDeliveredWhileWorking(mid, sid, sent.id));
   write(key, [...existing.filter((e) => e.id !== sent.id), degraded]);
 }
 
@@ -373,13 +404,17 @@ function failedWith(err: unknown): FailureDetails & Pick<OutboxEntry, "state" | 
   };
 }
 
+type EdgeAuthPayload = Pick<OutboxEntry, "text" | "images" | "editGroupId" | "reuseImagesFromItemId" | "afterRewind"> & {
+  /** The composer also held a quote/comment bar, including comment images already included in `images`. */
+  quote?: boolean;
+};
+
 /** Whether a message blocked by edge sign-in expiry can be safely recovered as a plain-text draft without losing
- *  structured or memory-only payload (images, context refs, uploaded files, photos, inline reference trailers, side
- *  markers, or edit/image-reuse metadata). */
-export function canRecoverEdgeAuthToDraft(
-  entry: Pick<OutboxEntry, "text" | "images" | "editGroupId" | "reuseImagesFromItemId" | "afterRewind">,
-): boolean {
-  if (entry.images.length > 0 || entry.reuseImagesFromItemId || entry.editGroupId || entry.afterRewind) return false;
+ *  structured or memory-only payload (images, context refs, uploaded files, photos, quotes, inline reference
+ *  trailers, side markers, or edit/image-reuse metadata). */
+export function canRecoverEdgeAuthToDraft(entry: EdgeAuthPayload): boolean {
+  if (entry.images.length > 0 || entry.reuseImagesFromItemId || entry.editGroupId || entry.afterRewind || entry.quote) return false;
+  if (splitQuotes(entry.text)) return false;
   const parsed = parseUserText(entry.text);
   if (parsed.contexts.length > 0 || parsed.files.length > 0 || parsed.photos.length > 0 || parsed.side || parsed.inlineTrailer) return false;
   return Boolean(parsed.text.trim());
@@ -387,10 +422,7 @@ export function canRecoverEdgeAuthToDraft(
 
 /** Recover a plain-text message back into the conversation's draft before dropping an outbox entry on edge auth expiry.
  *  Returns false when the message carries structured payload that a plain draft would lose. */
-function recoverEdgeAuthToDraft(
-  key: string,
-  entry: Pick<OutboxEntry, "text" | "images" | "editGroupId" | "reuseImagesFromItemId" | "afterRewind">,
-): boolean {
+function recoverEdgeAuthToDraft(key: string, entry: EdgeAuthPayload): boolean {
   if (!canRecoverEdgeAuthToDraft(entry)) return false;
   return recoverUnsentDraft(key, parseUserText(entry.text).text);
 }
@@ -449,9 +481,9 @@ if (typeof window !== "undefined") {
 }
 const lastRestore = new Map<string, { revision: number; entries: OutboxEntry[] | undefined; inFlight: string }>();
 
-/** Keeps one message's words until its transcript copy arrives (pictures stay in memory for same-tab navigation,
- *  never in localStorage where they would fill the quota). Storage can be full or refused; the message then lasts
- *  only as long as the page. */
+/** Keeps one message's words and image count in localStorage until its transcript copy arrives. Picture data stays in
+ *  memory for same-tab navigation and is also written to IndexedDB, so an in-flight image survives a full reload when
+ *  storage is available; it never fills the localStorage quota. */
 export function keepOutgoing(key: string, e: Outgoing) {
   if (conversationKeyDeleted(key)) return;
   keptRevision++;
@@ -459,25 +491,36 @@ export function keepOutgoing(key: string, e: Outgoing) {
   const hasImages = e.images.length > 0;
   if (!hasText && !hasImages) return;
   const storageKey = keptKey(key, e.id);
-  if (!hasText) {
-    keptImageOnly.set(storageKey, { ...e, images: cloneImages(e.images) });
+  if (hasImages) {
     keptImages.set(storageKey, cloneImages(e.images));
-    return;
+    // localStorage carries only the count; IndexedDB keeps the actual pictures across a real reload. The write is
+    // queued and the sign-in reload barrier waits for it before allowing the document to unload.
+    void savePayloadImages("outbox", storageKey, e.images);
   }
-  keptImageOnly.delete(storageKey);
+  if (!hasText) keptImageOnly.set(storageKey, { ...e, images: cloneImages(e.images) });
+  else keptImageOnly.delete(storageKey);
+  let imageCount = e.images.length;
+  if (e.lostImages && imageCount === 0) {
+    // A restored record can be flushed before IndexedDB hydration (or after a failed read). Keep the original count:
+    // writing zero would make the next reload believe there were never pictures and enable text-only resend.
+    try {
+      const previous = JSON.parse(storedValue(storageKey) ?? "null") as { images?: unknown } | null;
+      if (typeof previous?.images === "number" && Number.isFinite(previous.images)) imageCount = previous.images;
+    } catch {
+      // If the previous metadata is unreadable there is no count to preserve.
+    }
+  }
   try {
     storeValue(storageKey, JSON.stringify({
       id: e.id, text: e.text, at: e.at, launcher: e.launcher, model: e.model, newId: e.newId, inDoubt: e.inDoubt,
-      checkFailed: e.checkFailed, unconfirmedEcho: e.unconfirmedEcho,
+      checkFailed: e.checkFailed, unconfirmedEcho: e.unconfirmedEcho, applied: e.applied, lostImages: e.lostImages,
       error: e.error, code: e.code, dialog: e.dialog, dialogMachine: e.dialogMachine, dialogSession: e.dialogSession,
-      relay: e.relay, state: e.state, acceptedAt: e.acceptedAt, wordsOnly: e.wordsOnly, clearable: e.clearable, images: e.images.length,
+      relay: e.relay, state: e.state, acceptedAt: e.acceptedAt, wordsOnly: e.wordsOnly, clearable: e.clearable, images: imageCount,
       editGroupId: e.editGroupId, reuseImagesFromItemId: e.reuseImagesFromItemId, afterRewind: e.afterRewind, inboxItemId: e.inboxItemId,
     }));
-    if (hasImages) keptImages.set(storageKey, cloneImages(e.images));
-    else keptImages.delete(storageKey);
+    if (!hasImages && !e.lostImages) keptImages.delete(storageKey);
   } catch {
-    keptImages.delete(storageKey);
-    // only this page's copy then
+    // Storage can be full or refused; the current page's copy and its in-memory pictures stay usable.
   }
 }
 
@@ -511,6 +554,7 @@ export function forgetOutgoing(key: string, id: string) {
   const storageKey = keptKey(key, id);
   keptImages.delete(storageKey);
   keptImageOnly.delete(storageKey);
+  void deletePayloadImages("outbox", storageKey);
   try {
     removeStoredValue(storageKey);
   } catch {
@@ -588,8 +632,10 @@ export function restoreOutbox(mid: string, sid: string, inFlight: string[] = [])
     if (inFlight.includes(k.id) || list(key).some((e) => e.id === k.id)) return false;
     // Slash commands fast-settle past SENT_GRACE_MS because the transcript may never echo them verbatim.
     // Ordinary accepted user messages past SENT_GRACE_MS degrade to unconfirmed bubbles until echoed or FAILED_RETENTION_MS.
-    if (k.state === "sent" && now - (k.acceptedAt ?? k.at) >= SENT_GRACE_MS) {
-      if (isFastSettleCommand({ text: k.text, images: k.images }) || now - k.at >= FAILED_RETENTION_MS) {
+    if (k.state === "sent" && !k.applied && now - (k.acceptedAt ?? k.at) >= SENT_GRACE_MS) {
+      // A lost-image marker means the asynchronous picture read has not settled. Never fast-delete it before that
+      // read can prove whether this was an image-bearing command.
+      if ((!k.lostImages && isFastSettleCommand({ text: k.text, images: k.images })) || now - k.at >= FAILED_RETENTION_MS) {
         forgetOutgoing(key, k.id);
         return false;
       }
@@ -601,15 +647,45 @@ export function restoreOutbox(mid: string, sid: string, inFlight: string[] = [])
     }
     return true;
   });
-  if (back.length) setOutbox(key, [...list(key), ...restoredEntries(back, now)]);
+  if (back.length) {
+    setOutbox(key, [...list(key), ...restoredEntries(back, now)]);
+    void hydrateRestoredImages(key, back);
+  }
   lastRestore.set(key, { revision: keptRevision, entries: getState().outbox[key], inFlight: flying });
+}
+
+const hydratingImages = new Set<string>();
+
+/** Picture payloads arrive from IndexedDB just after the synchronous text/metadata restore. Merge them into the
+ *  existing bubble; never replace a newer in-memory entry or another tab's state. */
+async function hydrateRestoredImages(key: string, back: (Outgoing & { lostImages: boolean })[]) {
+  for (const k of back) {
+    if (!k.lostImages) continue;
+    const storageKey = keptKey(key, k.id);
+    if (hydratingImages.has(storageKey)) continue;
+    hydratingImages.add(storageKey);
+    try {
+      const images = await readPayloadImages("outbox", storageKey);
+      if (!images?.length) continue;
+      const current = list(key).find((e) => e.id === k.id);
+      if (!current || current.images.length || conversationKeyDeleted(key)) continue;
+      const missingReason = current.error === t("lib-outbox.not_confirmed_images");
+      update(key, k.id, {
+        images,
+        lostImages: undefined,
+        ...(missingReason ? { error: current.unconfirmedEcho ? t("lib-outbox.delivery_unknown") : t("lib-outbox.not_confirmed") } : {}),
+      });
+    } finally {
+      hydratingImages.delete(storageKey);
+    }
+  }
 }
 
 function restoredEntries(back: (Outgoing & { lostImages: boolean })[], now: number): OutboxEntry[] {
   return back.map(({ lostImages, images, ...k }): OutboxEntry => {
-    const expiredSent = k.state === "sent" && now - (k.acceptedAt ?? k.at) >= SENT_GRACE_MS;
+    const expiredSent = k.state === "sent" && !k.applied && now - (k.acceptedAt ?? k.at) >= SENT_GRACE_MS;
     if (k.state === "sent" && !expiredSent) {
-      return { ...k, images, restored: true, ...clearFailure, state: "sent" };
+      return { ...k, images, lostImages, restored: true, ...clearFailure, state: "sent" };
     }
     if (expiredSent) {
       return {
@@ -631,7 +707,35 @@ export function resetRestoredForTests() {
   lastRestore.clear();
   keptImages.clear();
   keptImageOnly.clear();
+  hydratingImages.clear();
 }
+
+// Before an edge-auth reload, make every live outbox entry's metadata durable and wait for its picture writes. Any
+// entry at all counts as unsent work: even a failed bubble with retry text must not be rushed into a document reload.
+function hasKeptOutgoingWork(): boolean {
+  if (keptImages.size > 0 || keptImageOnly.size > 0) return true;
+  if (typeof localStorage === "undefined") return false;
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      if (localStorage.key(i)?.startsWith(KEPT_PREFIX)) return true;
+    }
+  } catch {
+    return true; // unreadable durable state: do not risk a reload
+  }
+  return false;
+}
+
+registerSignInPreserver({
+  flush() {
+    for (const [key, entries] of Object.entries(getState().outbox)) {
+      for (const entry of entries) keepOutgoing(key, entry);
+    }
+  },
+  hasWork() {
+    return Object.values(getState().outbox).some((entries) => entries.length > 0) || hasKeptOutgoingWork();
+  },
+  pending: flushPayloadImages,
+});
 
 /** How the node says your own message went into a Claude outside Persona's terminals (session.send's answer). */
 export type DeliveryReply = { delivered_as?: string; relay_reason?: string };
@@ -689,7 +793,7 @@ async function deliver(mid: string, sid: string, e: OutboxEntry, clearDraft?: st
       return true;
     }
     flight.finish("delivered");
-    update(key, e.id, { ...clearFailure, state: "sent", acceptedAt: Date.now(), clearable: undefined });
+    update(key, e.id, { ...clearFailure, state: "sent", acceptedAt: Date.now(), applied: undefined, clearable: undefined });
     showLauncherNote(`${mid}/${sid}`, r?.launcher_note);
     // An outside-terminal Claude took it behind a question only the computer can answer (#5890).
     if (r?.waits_on_computer) toast(t("lib-outbox.waits_on_computer"), "info");
@@ -835,7 +939,10 @@ function readDelivery(mid: string, sid: string, id: string, refreshTranscript: b
     const receipt = op && messageOperation(op, mid, sid, id) ? op : undefined;
     const outcome = receipt && (receipt.state === "failed" || receipt.state === "unknown") ? operationOutcome(receipt) : undefined;
     if (receipt?.state === "done" || outcome?.body.delivered === "yes") {
-      update(key, id, { ...clearFailure, state: "sent", acceptedAt: Date.now(), clearable: undefined, newId: undefined, inDoubt: undefined, checkFailed: undefined, unconfirmedEcho: undefined });
+      update(key, id, {
+        ...clearFailure, state: "sent", acceptedAt: entry.acceptedAt ?? entry.at, applied: true,
+        clearable: undefined, newId: undefined, inDoubt: undefined, checkFailed: undefined, unconfirmedEcho: undefined,
+      });
       return "applied";
     }
     if (receipt?.state === "failed" || outcome?.body.delivered === "none") {
@@ -953,12 +1060,12 @@ export function retryOutbox(mid: string, sid: string, id: string, clearDraft?: s
 export function retryOutboxEntry(mid: string, sid: string, id: string, clearDraft?: string): { id: string; sent: Promise<boolean> } {
   const key = outboxKey(mid, sid);
   const e = list(key).find((x) => x.id === id);
-  if (!e || e.state !== "failed") return { id, sent: Promise.resolve(false) };
+  if (!e || e.state !== "failed" || e.lostImages) return { id, sent: Promise.resolve(false) };
   // Every entry point is held to the same rule: an uncertain send is checked, never posted again under a new id.
   if (e.inDoubt) return { id, sent: checkOutbox(mid, sid, id).then((result) => result === "applied") };
   // A gap the hub never answered is retried with the same id (the hub does it at most once). A definite answer stays
   // on the old receipt, so this ordinary Retry is a new operation.
-  const next: OutboxEntry = { ...e, ...clearFailure, id: e.newId ? uuid() : e.id, newId: false, state: "sending", acceptedAt: undefined, at: Date.now() };
+  const next: OutboxEntry = { ...e, ...clearFailure, id: e.newId ? uuid() : e.id, newId: false, applied: undefined, state: "sending", acceptedAt: undefined, at: Date.now() };
   const flight = beginMessageSend(mid, sid, next.id, next.text, { hasImages: next.images.length > 0 });
   noteWritten(next.id, next.at);
   write(key, list(key).map((x) => (x.id === id ? next : x)));
@@ -1034,8 +1141,11 @@ onConversationDeleted((mid, sid) => {
   restored.delete(key);
 });
 
+const credentialChanged = credentialChangeTracker();
 onCredentialChange(() => {
   // Keep durable words/op ids for recovery, but no private memory or in-page restore marks cross a credential boundary.
+  const clearImages = credentialChanged();
   for (const key of Object.keys(getState().outbox)) setOutbox(key, []);
-  for (const memory of [restored, claimedBy, written, sendTurns, keptImages, keptImageOnly, rechecks, homes]) memory.clear();
+  for (const memory of [restored, claimedBy, written, sendTurns, keptImages, keptImageOnly, rechecks, homes, hydratingImages]) memory.clear();
+  if (clearImages) void clearPayloadImages();
 });
