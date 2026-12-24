@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/reviewgate"
 	"github.com/nwverse/persona/server/internal/assistant/task/supervision"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -146,7 +147,7 @@ func (s *Service) ownerResultDelivery(ctx context.Context, self string, t Todo, 
 	}
 	turn, _ := s.turnOf(ctx, t.ID)
 	agents, gone, archived, ok := s.ownerResultAgents(ctx, t, turn)
-	if !ok || !taskAgentsSettledCurrent(t, s.proveStoppedAgents(ctx, t, currentTaskAgents(agents, gone)), gone) {
+	if !ok || !s.taskAgentsSettledCurrent(t, s.proveStoppedAgents(ctx, t, currentTaskAgents(agents, gone)), gone) {
 		return nil
 	}
 	delivery.archived = archived
@@ -272,6 +273,7 @@ func (s *Service) ownerResultAgentEnd(ctx context.Context, todo string, agent pr
 	}, &page) != nil || !ownerResultPageUsable(page, meta, false) {
 		return turnClose{}
 	}
+	page.Items = turnread.ResolveNeutralServerRestart(ctx, s, agent.MachineID, agent.SessionID, &agent, page.Items, page.More || page.HasMore != nil && *page.HasMore, page.History)
 	_, items := splitLastTurn(page.Items)
 	if end, closed := turnEndForSession(agent, items); closed {
 		return end

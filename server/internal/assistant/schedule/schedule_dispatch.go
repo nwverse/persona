@@ -25,6 +25,7 @@ import (
 // immediately before runTask; RunID then has the same watching meaning as it does for an initial run.
 type ScheduledRunDispatch struct {
 	TaskID          string    `json:"task_id"`
+	Definition      string    `json:"definition,omitempty"`
 	Kind            string    `json:"kind"`
 	Repeat          string    `json:"repeat"`
 	Title           string    `json:"title,omitempty"`
@@ -105,16 +106,18 @@ type ScheduledRunWatch struct {
 
 // scheduledDispatchTracker links an in-flight runTaskTracked call to its claimed delayed_waits entry.
 type scheduledDispatchTracker struct {
-	ctx        context.Context
-	occurrence time.Time
-	briefingAt time.Time
-	failed     *ScheduleRun
-	authorize  func(context.Context) error
-	blocked    error
-	waitID     string
-	token      string
-	watching   bool
-	baseline   scheduledrun.Baseline
+	ctx                context.Context
+	occurrence         time.Time
+	definition         string
+	calendarOccurrence bool
+	briefingAt         time.Time
+	failed             *ScheduleRun
+	authorize          func(context.Context) error
+	blocked            error
+	waitID             string
+	token              string
+	watching           bool
+	baseline           scheduledrun.Baseline
 	// onceID is the deterministic node idempotency key for this occurrence, derived from the persisted dispatch's
 	// due/startedAt so busy retries and a manager restart redeliver under the same key. Empty for direct RunTask
 	// calls, which derive the key from their due/now arguments.
@@ -141,16 +144,22 @@ type scheduledDispatchPlan struct {
 }
 
 func NewScheduledDispatchWait(t Task, due, startedAt, readyAt time.Time) DelayedWait {
+	return newOccurrenceWait(t, due, startedAt, readyAt, false)
+}
+
+func newOccurrenceWait(t Task, due, startedAt, readyAt time.Time, manual bool) DelayedWait {
 	identity := startedAt
 	if t.isBriefing() && !due.IsZero() {
 		identity = due
 	}
 	return DelayedWait{
-		ID:   scheduledrun.DispatchWaitID(t.ID, due, identity),
+		ID:   scheduledrun.DispatchWaitID(occurrenceKey(t.ID, manual, t.isBriefing()), due, identity),
 		Kind: DelayedScheduledDispatch,
 		At:   readyAt.UTC(),
 		Dispatch: &ScheduledRunDispatch{
 			TaskID:       t.ID,
+			Definition:   dispatchDefinition(t),
+			RunManual:    manual,
 			Kind:         t.Kind(),
 			Repeat:       t.Repeat,
 			Title:        t.Label(),
@@ -184,6 +193,12 @@ func findScheduledOccurrenceRun(runs []ScheduleRun, d *ScheduledRunDispatch) (Sc
 		if (d.Facts || d.Report) && d.PageID == "" && !d.Due.IsZero() && r.RefID == d.TaskID && r.Due.Equal(d.Due) {
 			return r, true
 		}
+		if d.RunManual {
+			if r.Manual && !r.Retried && r.RefID == d.TaskID && !d.Due.IsZero() && r.Due.Equal(d.Due) {
+				return r, true
+			}
+			continue
+		}
 		if scheduledrun.InitialRunMatches(d.TaskID, d.Due, d.StartedAt, r.RefID, r.Due, r.At, r.Manual, r.Retried) {
 			return r, true
 		}
@@ -212,10 +227,10 @@ func (s *Component) scheduledDispatchDecision(ctx context.Context, w DelayedWait
 	_, recorded := findScheduledOccurrenceRun(sc.Runs, d)
 	sc.Mu.Unlock()
 
-	if !found || recorded {
+	if !found || recorded || !cur.agentMode() {
 		return scheduledDispatchPlan{}, nil
 	}
-	if !cur.LastRun.Equal(d.StartedAt) {
+	if !cur.occurrenceStart(!d.RunManual && cur.Calendar()).Equal(d.StartedAt) {
 		// Before StartedAt: crash happened before assistant.tasks persisted started(now), so runDue still owns it.
 		// After StartedAt: a newer run already started since this occurrence.
 		return scheduledDispatchPlan{}, nil
@@ -225,11 +240,16 @@ func (s *Component) scheduledDispatchDecision(ctx context.Context, w DelayedWait
 			// Every re-armed one-off belongs to runDue, including one already due during recovery.
 			return scheduledDispatchPlan{}, nil
 		}
+		if !d.matchesDefinition(cur) {
+			return scheduledDispatchPlan{}, nil
+		}
 		return scheduledDispatchPlan{run: true, task: cur}, nil
 	}
 	if !cur.Enabled {
 		return scheduledDispatchPlan{}, nil
 	}
+	// Terminal schedule boundaries settle as a visible skip even when the definition was edited meanwhile; the
+	// definition guard below only gates executing a stale occurrence, never recording its end.
 	if !cur.Until.IsZero() && !now.Before(cur.Until) {
 		return scheduledDispatchPlan{skip: true, skipReason: i18n.T(s.lang(ctx), "assistant-schedule.until"), skipEnded: true, task: cur}, nil
 	}
@@ -245,6 +265,9 @@ func (s *Component) scheduledDispatchDecision(ctx context.Context, w DelayedWait
 		if !cur.At.IsZero() && !cur.At.After(now) {
 			return scheduledDispatchPlan{skip: true, skipReason: i18n.T(s.lang(ctx), "assistant-schedule.missed"), task: cur}, nil
 		}
+	}
+	if !d.matchesDefinition(cur) {
+		return scheduledDispatchPlan{}, nil
 	}
 	return scheduledDispatchPlan{run: true, task: cur}, nil
 }
@@ -374,12 +397,14 @@ func (s *Component) dispatchClaimedScheduledRun(ctx context.Context, cur Task, w
 		}
 	}
 	tracker := &scheduledDispatchTracker{
-		ctx:            ctx,
-		occurrence:     d.StartedAt,
-		waitID:         w.ID,
-		token:          token,
-		busyDeferrable: true,
-		onceID:         scheduledrun.DispatchOnceID(d.TaskID, d.Due, d.StartedAt),
+		ctx:                ctx,
+		occurrence:         d.StartedAt,
+		definition:         d.Definition,
+		calendarOccurrence: !d.RunManual && cur.Calendar(),
+		waitID:             w.ID,
+		token:              token,
+		busyDeferrable:     !d.RunManual || cur.isBriefing(),
+		onceID:             scheduledrun.DispatchOnceID(occurrenceKey(d.TaskID, d.RunManual, cur.isBriefing()), d.Due, d.StartedAt),
 	}
 	session, err := s.runTaskTracked(cur, d.Due, runNow, d.RunManual, false, tracker)
 	if s.retainBlockedWait(ctx, w, tracker.blocked) {
@@ -631,6 +656,11 @@ func (s *Component) recoverScheduledDispatchWatch(ctx context.Context, w Delayed
 	sc.Mu.Unlock()
 
 	if runFound && (run.Status != RunOK || run.Phase != "" && run.Phase != assistantwire.ScheduleAccepted && run.Phase != assistantwire.ScheduleRunning) {
+		// A terminal run may have saved its assessment before the progress escalation was committed.
+		if run.Status == RunOK && run.Phase == assistantwire.ScheduleSucceeded && task.TodoID != "" &&
+			task.Repeat != RepeatOnce && task.TodoProgress != nil && !task.TodoProgress.Escalated {
+			s.FinishScheduledTodo(ctx, task, run)
+		}
 		finishWatch := func() {
 			if err := s.completeScheduledDispatchWatch(context.Background(), w.ID, w.Claim, d.RunID); err != nil {
 				s.logf("clear completed scheduled watcher %s: %v", w.ID, err)

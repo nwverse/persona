@@ -175,11 +175,11 @@ internal object ConversationWidgetPickerModel {
         val eligibleAssistant = assistant.conversations
             .distinctBy { it.key }
             .filter { conv ->
-                !conv.deleted && !conv.archived && !conv.isSpace &&
+                !conv.deleted && !conv.archived && !conv.isSpace && conv.origin != "aside" &&
                     conv.key !in seenKeys && conv.sessionId != backgroundId
             }
             .map { liveByKey[it.key] ?: it }
-            .filter { !it.deleted && !it.archived && !it.isSpace }
+            .filter { !it.deleted && !it.archived && !it.isSpace && it.origin != "aside" }
         val pinnedOptions = mutableListOf<ConversationWidgetOption>()
         val seenPinIds = HashSet<String>()
         for (rawPin in assistant.conversationPins) {
@@ -203,11 +203,11 @@ internal object ConversationWidgetPickerModel {
 
         val otherCandidates = LinkedHashMap<SessionKey, Session>()
         for (conv in assistant.conversations) {
-            if (conv.deleted || conv.archived || conv.isSpace || conv.key in seenKeys) continue
+            if (conv.deleted || conv.archived || conv.isSpace || conv.origin == "aside" || conv.key in seenKeys) continue
             otherCandidates[conv.key] = liveByKey[conv.key] ?: conv
         }
         for (session in sessions) {
-            if (session.deleted || session.archived || session.isSpace || session.key in seenKeys) continue
+            if (session.deleted || session.archived || session.isSpace || session.origin == "aside" || session.key in seenKeys) continue
             if (session.sessionId.contains("@")) continue
             if (session.key !in otherCandidates) {
                 otherCandidates[session.key] = session

@@ -3310,8 +3310,11 @@ struct ChatView: View {
                     // Run on under the home indicator past the footer (`floatsComposer`) without taking its inset: safe
                     // areas land on the wrong end of the flipped list, which keeps its own room (`underFooter`).
                     .ignoresSafeArea(.container, edges: floatsComposer ? .bottom : [])
-                    // Only nonfloating footers fade the transcript (#3696).
-                    .overlay(alignment: .bottom) { Self.footerFog(under: under, floatsComposer: floatsComposer) }
+                    // Use the same overlap as the flipped list's content margin, including the bottom safe area.
+                    .overlay(alignment: .bottom) {
+                        Self.footerFog(under: under, floatsComposer: floatsComposer,
+                                       hasStatusRows: style == .assistant || footerPlan != nil)
+                    }
                     // The navigator and the arrow keep to the part of the list over the footer.
                     .overlay { if layout.on { EdgeScrubOverlay(state: scrub).padding(.bottom, under) } }
                     .modifier(EdgeScrubbing(on: layout.on, band: scrubBand, changed: scrubbed))
@@ -4182,6 +4185,13 @@ struct ChatView: View {
         if style == .dev, !s.assistant { switchTo(s.key) } else { Haptics.tap(); model.open(s.key) }
     }
 
+    /// Keep the pill and its backdrop in sync when the plan row scrolls into view or a question arrives.
+    private var footerPlan: ChatPlan? {
+        guard viewing == nil, let plan = latestPlan, visiblePlanCallID != plan.callID,
+              pendingCards.isEmpty || !ScreenStepsLogic.enabled else { return nil }
+        return plan
+    }
+
     private var mainFooter: some View {
             let column = VStack(alignment: .leading, spacing: Theme.Space.m) {
                 // Read once (#36129): unoptimized, every read of `session` kept its own copy of the whole row on the
@@ -4209,7 +4219,7 @@ struct ChatView: View {
                 }
                 // The newest plan while its line is out of view (#5602): which step of how many; tap, the whole plan.
                 // Folded while a card asks something (#2970): it sat over the card's buttons.
-                if viewing == nil, let plan = latestPlan, visiblePlanCallID != plan.callID, pendingCards.isEmpty || !ScreenStepsLogic.enabled {
+                if let plan = footerPlan {
                     footerPlanPill(plan)
                 }
                 // The assistant takes modes on Codex too (the node maps them to Codex's sandbox / approvals); a Codex thread
@@ -6137,8 +6147,8 @@ struct ChatView: View {
 
     /// The composer floats over the conversation as one Liquid Glass capsule (#27743): a chat on the shell's composer in
     /// a glass style, an Agents chat or the Assistant's (where the tab bar stands under it). The list then runs on under
-    /// the whole footer, the tab bar and the home indicator, to the screen's foot, with no fog and no band of page under
-    /// the composer; its newest end keeps that much room, so the last message still rests clear above the capsule.
+    /// the whole footer, the tab bar and the home indicator. Its newest end reserves that same space so the
+    /// last message rests clear above the first control, even as the footer grows.
     private var floatsComposer: Bool {
         usesShellComposer && !backgroundActivity && viewing == nil
             && StyleSpec.current.components != .beautiful && StyleSpec.current.usesGlass
@@ -6154,10 +6164,13 @@ struct ChatView: View {
                                trayOpen: dock.trayOpen)
     }
 
-    /// Floating controls have their own surfaces. A full-width fade above the glass would hide messages
-    /// only for them to reappear below the composer.
-    static func footerFog(under: CGFloat, floatsComposer: Bool) -> FooterFog? {
-        guard !floatsComposer else { return nil }
+    /// A lone glass composer floats freely. With status rows, finish the fade above the first control
+    /// and keep the entire overlap opaque so images cannot reappear between pills or under the field.
+    static func footerFog(under: CGFloat, floatsComposer: Bool, hasStatusRows: Bool) -> FooterFog? {
+        if floatsComposer {
+            guard hasStatusRows else { return nil }
+            return FooterFog(height: newestGap + under, solid: under)
+        }
         return FooterFog(height: newestGap + under, solid: under > 0 ? underDockSolid : 0)
     }
 
@@ -8290,7 +8303,8 @@ struct Composer: View, Equatable {
                                           saved: saved, includeMaintenance: composerOffersMaintenance)
         }
         let skills = plain && skillSource != nil
-            ? SlashList.Skills(phase: skillPicks.phase, matching: assistant || !query.isEmpty ? skillPicks.ranked(query) : [], bare: assistant)
+            ? SlashList.Skills(phase: skillPicks.phase, matching: assistant || !query.isEmpty ? skillPicks.ranked(query) : [], bare: assistant,
+                               complete: skillPicks.complete)
             : nil
         return SlashList.make(base: base, query: query, skills: skills)
     }
@@ -9294,6 +9308,17 @@ struct Composer: View, Equatable {
             routeAttachment = RouteAttachmentPrompt(conversation: key.sessionID, todoID: todoID, title: todo.title, raw: raw)
             return false
         }
+        // A skill picked for Persona (#6171) never goes straight to a task: the task's Agent would not take it, and the
+        // words and picks would be gone with the send (the web's `skills_route`). Nothing goes; Send says why.
+        if images.isEmpty, files.isEmpty, key.group == (model.hub?.group ?? ""), let todoID = TasksStore.shared.routes[key.sessionID],
+           ContextRef.carriesSkill(message) {
+            if let todo = TasksStore.shared.todos[todoID] {
+                model.toast = Toast(ContextRef.skillRouteNotice(task: todo.title), style: .error)
+                return false
+            }
+            // A route whose task is gone draws no chip to take it back: the message goes to Persona, as the box shows.
+            TasksStore.shared.routes[key.sessionID] = nil
+        }
         // Routed to a task ("Tell “xx”"): straight to its agent, not to Persona (docs/assistant/unified-entry.md「Routing」).
         // Not with videos: they are on this conversation's machine, the task's agent may be on another.
         if images.isEmpty, files.isEmpty, key.group == (model.hub?.group ?? ""), TasksStore.shared.sendRouted(key.sessionID, text: message) {
@@ -9550,6 +9575,8 @@ struct SlashList: Equatable {
         var phase: SkillPicks.Phase
         var matching: [CLISkill]
         var bare: Bool
+        /// The catalog said it lists everything; an empty one that does not says none were found (`notFoundLine`).
+        var complete = true
     }
 
     /// The chat's own rows (`base`, already matched to the word), then its skills; the quiet line says the skills are on
@@ -9568,6 +9595,8 @@ struct SlashList: Equatable {
             status = (rows.isEmpty || skills.matching.isEmpty) && !query.contains("/") ? loadingLine : nil
         case .failed where rows.isEmpty && query.isEmpty:
             status = failedLine
+        case .ready where rows.isEmpty && query.isEmpty && !skills.complete:
+            status = notFoundLine
         case _ where rows.isEmpty && query.isEmpty:
             status = noneLine
         default:
@@ -9578,6 +9607,8 @@ struct SlashList: Equatable {
 
     static let loadingLine = String(localized: "Loading skills…", comment: "Slash list: the chat's skills are still being read")
     static let noneLine = String(localized: "No skills here", comment: "Slash list: this chat has no skills to offer")
+    /// The catalog lists only what it could find (the local skill folders) and found none.
+    static let notFoundLine = String(localized: "No skills found", comment: "Slash list: the chat's skill folders hold none, though the runtime may have others")
     static let failedLine = String(localized: "Couldn't load skills right now", comment: "Slash list: the chat's skills could not be read (offline, timed out)")
 }
 

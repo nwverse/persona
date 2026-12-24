@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/codexq"
 	"github.com/nwverse/persona/server/internal/assistant/convattention"
 	"github.com/nwverse/persona/server/internal/assistant/convwork/convworkapply"
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
@@ -113,11 +114,11 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 			// A first list or an offline-to-working transition can be a reconnect to the same turn. Only a known stopped turn proves a new one and resets its persisted loop state.
 			newTurn := prev == proto.StatusDone || prev == proto.StatusIdle || prev == proto.StatusInterrupted
 			s.deliveryFollowupTurnStarted(sess.SessionID, newTurn)
-			s.justMeStarted(machine, sess.SessionID, newTurn, sess.WokeByTask) // meeting_justme.go
+			s.meetingHooks().JustMeStarted(machine, sess.SessionID, newTurn, sess.WokeByTask) // meeting_justme.go
 			if prev != proto.StatusBlocked && !wasWorking {
 				s.autonomyEngine().NoteExternalDataTurnListed(s.canonical(machine), sess.SessionID, newTurn) // a meeting's batch's too (autonomy/taint)
 			}
-			if s.meetingTurnStarted(machine, sess.SessionID, newTurn) {
+			if s.meetingHooks().TurnStarted(machine, sess.SessionID, newTurn) {
 				break // a meeting's batch: a side exchange, neither the turn tracker's nor a task's or the Agents' (meeting_turns.go)
 			}
 			s.takeTaskAnswerRetry(machine, sess.SessionID)
@@ -140,7 +141,7 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 			unsure = append(unsure, sess) // reconnectedTurnEnd, once the list is kept
 		case wasWorking && fleetstate.TurnEnded(&sess):
 			// After its finished push is decided against the mark; held while its background work runs.
-			defer s.justMeEnded(machine, sess.SessionID, backgroundRunning(sess))
+			defer s.meetingHooks().JustMeEnded(machine, sess.SessionID, backgroundRunning(sess))
 			s.clearDeliveryFollowupTurn(sess.SessionID)
 			s.turnEndSeen(machine, sess, now)
 			s.noteAgentSendReplyObserved(machine, sess, now)
@@ -180,7 +181,7 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 			}
 			// Stopped with no end seen (a restart, an interrupt, a card): a meeting turn there is over (meeting_turns.go).
 			s.clearDeliveryFollowupTurn(sess.SessionID)
-			s.meetingTurnStopped(machine, sess.SessionID, sess, prev == "")
+			s.meetingHooks().TurnStopped(machine, sess.SessionID, sess, prev == "")
 			if sess.Status == proto.StatusInterrupted || sess.Status == proto.StatusOffline {
 				s.clearAutopullQuietTurn(machine, sess.SessionID)
 				s.clearAutopullReplenishTurn(machine, sess.SessionID)
@@ -189,7 +190,7 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 				s.inOrder(func() { s.availability().AvailStopped(machine, id, now) }) // its round is over (availability/availability.go)
 			}
 		}
-		if sess.Status == proto.StatusWorking && backgroundRunning(sess) && !s.meetingTurnNow(machine, sess.SessionID) {
+		if sess.Status == proto.StatusWorking && backgroundRunning(sess) && !s.meetingHooks().TurnNow(machine, sess.SessionID) {
 			s.turnsBook().SawBackground(key, now)
 		}
 	}
@@ -241,8 +242,8 @@ func (s *Service) setSessions(machine string, list []proto.Session) {
 		s.inOrder(func() { s.a2aRecipientIdle(context.Background(), ref) })
 	}
 	s.sessionsChanged(machine)
-	s.searchIndex().Wake() // the chat search index reads what changed (searchindex)
-	s.historyWake()
+	s.searchIndex().ObserveSessions(machine, list) // the chat search index reads what changed (searchindex)
+	s.durableHistory().ObserveSessions(machine, list)
 	// Messages from other conversations, for those no longer running; the todos' links and herdr marks (newest list only).
 	s.fleet.q.lists.Put(machine, DeviceSessions{MachineID: machine, Sessions: list, Connected: connected}, s.inOrder, func(d DeviceSessions) { s.SessionsChanged(context.Background(), d) })
 }
@@ -257,7 +258,7 @@ func (s *Service) turnEndSeen(machine string, sess proto.Session, now time.Time)
 	b.mu.Unlock()
 	ref := SessionRef{MachineID: machine, SessionID: sess.SessionID}
 	s.autonomyEngine().ClearExternalDataTurnOnTurnEnded(s.canonical(ref.MachineID), ref.SessionID)
-	if s.meetingTurnEnded(machine, sess.SessionID) { // no finished push, and the other turns' stay as they were
+	if s.meetingHooks().TurnEnded(machine, sess.SessionID) { // no finished push, and the other turns' stay as they were
 		s.inOrder(func() { go s.turnEnded(context.Background(), ref, true) })
 		return
 	}
@@ -298,7 +299,7 @@ func (s *Service) reconnectedTurnEnd(machine string, sess proto.Session, observe
 	}
 	s.turnEndSeen(machine, sess, time.Now())
 	s.noteAgentSendReplyObserved(machine, sess, observedAt)
-	s.justMeEnded(machine, sess.SessionID, backgroundRunning(sess))
+	s.meetingHooks().JustMeEnded(machine, sess.SessionID, backgroundRunning(sess))
 }
 
 // reconnectedTaskEnd aggregates all unsure reconnect stops for one open task, todo, on one machine connection batch so
@@ -307,7 +308,7 @@ func (s *Service) reconnectedTurnEnd(machine string, sess proto.Session, observe
 func (s *Service) reconnectedTaskEnd(machine, todo string, conn time.Time, group []proto.Session, observedAt time.Time) {
 	ctx, now := context.Background(), time.Now()
 	for _, sess := range group {
-		if taskapp.SessionSettleVeto(sess, now) || taskapp.SessionPendingWorkVeto(sess) {
+		if taskapp.SessionSettleVeto(sess, now) || taskapp.SessionPendingWorkVeto(sess) || s.queuedFor(sess.SessionID) > 0 {
 			return
 		}
 	}
@@ -322,7 +323,7 @@ func (s *Service) reconnectedTaskEnd(machine, todo string, conn time.Time, group
 	s.turnEndSeen(machine, rep, time.Now())
 	for _, sess := range group {
 		s.noteAgentSendReplyObserved(machine, sess, observedAt)
-		s.justMeEnded(machine, sess.SessionID, backgroundRunning(sess))
+		s.meetingHooks().JustMeEnded(machine, sess.SessionID, backgroundRunning(sess))
 	}
 }
 
@@ -396,7 +397,7 @@ func (s *Service) fleetKeepPrevious(machine string, list []proto.Session) {
 	s.fleetKeep(machine, list, time.Time{}, nil, nil, false)
 }
 
-// fleetKeep is fleetKeepPrevious for a list that came on the node connection conn. The rows of unsure are kept as unknown without preserving prior working state: a stop not taken as the end of a turn, so neither working again nor a repeated stopped poll fires a spurious turn start or end.
+// fleetKeep lets queued answers recheck the observed stop before masking unsure reconnect rows. Only the node can deliver. Keep those rows unknown without prior working state so a repeated poll cannot fire a spurious turn start or end.
 func (s *Service) fleetKeep(machine string, list []proto.Session, conn time.Time, unsure []proto.Session, before map[string]turnPrev, reconnected bool) {
 	next := make(map[string]turnPrev, len(list))
 	for i := range list { // by index: a range value copies every (large) session it passes
@@ -419,13 +420,19 @@ func (s *Service) fleetKeep(machine string, list []proto.Session, conn time.Time
 		}
 		next[sess.SessionID] = p
 	}
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	for _, p := range s.fleet.interactions {
+		if p.codex && p.answerDelivery.IsQueued() {
+			id := p.ix.SessionID
+			codexq.RecheckOnIdle(p.answerRecheck, &p.ix, machine, before[id].Status, next[id].Status)
+		}
+	}
 	for i := range unsure {
 		p := next[unsure[i].SessionID]
 		p.Status, p.WorkingBeforeUnknown, p.ReconnectedBeforeUnknown = proto.StatusUnknown, false, false
 		next[unsure[i].SessionID] = p
 	}
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
 	if s.fleet.prev == nil {
 		s.fleet.prev = map[string]map[string]turnPrev{}
 	}
@@ -507,6 +514,7 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	}
 	tagsKnownBefore := f.rep.tagsKnown()
 	list = s.decorateSessionSnapshot(machine, list, complete, markPublishedStates)
+	f.told.Listed(toldHost{s}, machine, list)
 	var archived archiveread.Part
 	if apart {
 		list, archived = s.splitArchivedList(machine, list, mark)
@@ -549,7 +557,11 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	}
 	f.shown[machine] = fleetstate.AwaitingReply(s.withoutHubDeleted(machine, list))
 	f.shownMu.Unlock()
-	event, payload := f.sent.Prepare(s.toldList(machine, list, &f.spaces), hello.SessionsPatch)
+	msg := s.toldList(machine, list, &f.spaces)
+	if hello.TodosTold { // an older hub does not ask
+		msg.TodosTold = f.told.Named(toldHost{s}, machine, fleetinventory.RowTodos(list), fleetinventory.RowTodos(archived.Rows))
+	}
+	event, payload := f.sent.Prepare(msg, hello.SessionsPatch)
 	if event == "" {
 		if tagsKnownBefore {
 			f.rep.clearUnknownTag(machine)
@@ -995,7 +1007,7 @@ func (s *Service) listedSessions(ctx context.Context, machine string) ([]proto.S
 func (s *Service) decorateTodos(mid string, list []proto.Session) {
 	r := &s.fleet.rep
 	r.mu.RLock()
-	fleetinventory.DecorateTodoLinks(mid, list, r.links, r.completed, r.quiet)
+	fleetinventory.DecorateTodoLinks(mid, list, r.links, r.completed, r.quiet, s.agentPrefs().HideDispatchedAgents())
 	r.mu.RUnlock()
 }
 

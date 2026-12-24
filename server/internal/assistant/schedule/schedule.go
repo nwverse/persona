@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/schedulebackoff"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/schedulewatch"
@@ -94,6 +95,7 @@ type Task struct {
 	ID               string   `json:"id"`
 	Title            string   `json:"title"`
 	Tags             []string `json:"tags"`
+	Mode             string   `json:"mode,omitempty"` // Empty preserves the original Agent execution contract.
 	Prompt           string   `json:"prompt"`
 	PromptSelections bool     `json:"prompt_selections,omitempty"` // owner-approved envelope, never copied from a client Task
 	Repeat           string   `json:"repeat"`                      // once / daily / interval / cron
@@ -202,6 +204,9 @@ type Task struct {
 	// Set by the hub. DisabledAt is when Enabled last became false (or when a routine was created disabled). Zero on a
 	// routine saved before this transition was recorded: briefings say the disable time was not recorded, never LastRun.
 	DisabledAt time.Time `json:"disabled_at,omitempty"`
+	// CalendarCursor is set only while a manual run has moved LastRun past the last
+	// automatic start. A non-nil zero preserves the first outstanding calendar slot.
+	CalendarCursor *time.Time `json:"calendar_cursor,omitempty"`
 	// LastRun is when the latest run started (the scheduler's own mark, saved before the run goes); LastStatus and
 	// LastError are set when a run is recorded. The views show them with their own run's time (lastShown).
 	LastRun       time.Time                      `json:"last_run,omitempty"`
@@ -2524,6 +2529,9 @@ var (
 // CheckTask validates what the app or a tool set and tidies it (weekdays sorted, every day = none); the messages
 // are for the app.
 func CheckTask(t *Task, now time.Time) error {
+	if !t.agentMode() {
+		return errUnsupportedTaskMode
+	}
 	var err error
 	if t.Tags, err = normalizeTaskTags(t.Tags); err != nil {
 		return err
@@ -2784,6 +2792,19 @@ func spaceDisabled(host any, space string) bool {
 	return ok && gate.SpaceDisabled(space)
 }
 
+// taskSpaceDisabled also holds legacy-only workout report work when the module feature itself is available through a
+// claimed external provider. Ordinary tasks in the same space remain admitted by the feature-level space gate.
+func taskSpaceDisabled(host any, task Task) bool {
+	if spaceDisabled(host, task.Space) {
+		return true
+	}
+	if !task.HealthWorkoutReport() {
+		return false
+	}
+	gate, ok := host.(interface{ HealthWorkoutsDisabled() bool })
+	return ok && gate.HealthWorkoutsDisabled()
+}
+
 var errTaskSpaceDisabled = errors.New("task space module is disabled")
 
 func (c *Component) RunDue(ctx context.Context, now time.Time) {
@@ -2799,7 +2820,7 @@ func (c *Component) RunDue(ctx context.Context, now time.Time) {
 	batch := sc.planDue(now, loc, dueChecks{
 		lang: func() i18n.Lang { return c.lang(ctx) },
 		blocked: func(task Task) bool {
-			return spaceDisabled(c.host, task.Space) || task.ContinuesSource() && c.host.DirectionClearInProgress(ctx, task.MachineID, task.SessionID)
+			return taskSpaceDisabled(c.host, task) || task.ContinuesSource() && c.host.DirectionClearInProgress(ctx, task.MachineID, task.SessionID)
 		},
 		backoff:   func(task Task) (bool, bool) { return c.emptyHoldOf(ctx, task, now) },
 		busy:      func(task *Task, held map[string]time.Time) bool { return c.runDueBusyHold(ctx, task, now, held) },
@@ -3966,7 +3987,10 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 	case !streak: // the streak notice already said it failed, with this reason
 		failureDelivered = c.NotifyScheduleFailed(ctx, t, run, &m, text)
 	}
-	reran, escalated := c.fallBackOrEscalate(ctx, t, run, m.ID, text, !hasPendingWake && rec.ok && rec.usageLimit && !rec.resumes)
+	usageLimitFallback := rec.ok && rec.usageLimit
+	launcherFallback := isLauncherFallbackTurnFailure(failedSession, sessionCode, textCode, full)
+	fallbackEligible := !hasPendingWake && !rec.resumes && !failedSession.TurnErrorResumes && !alreadyNotified && (usageLimitFallback || launcherFallback)
+	reran, escalated := c.fallBackOrEscalate(ctx, t, run, m.ID, text, fallbackEligible)
 	delivered := true
 	if reran || escalated {
 		if c.host.Store() != nil {
@@ -4034,6 +4058,10 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 		}
 		// Keep this watcher (and its state-draft ownership) until the retry finishes, just as the old in-memory wait did.
 		c.RunScheduledLimitRetry(c.host.RunCtx(), w, persisted)
+		return
+	}
+	if safetyrefusal.BlocksAutoRetry(failedSession, cmp.Or(sessionCode, textCode)) || safetyrefusal.Text(full) {
+		c.host.Logf("task %s run %s: the provider refused the turn on safeguards; not sent again", t.ID, run.ID)
 		return
 	}
 	if !briefing && (alreadyNotified || (!transientTurn && isNonRetryableTurnFailure(failedSession, sessionCode, textCode, full))) {
@@ -4538,7 +4566,7 @@ func (c *Component) TasksView(ctx context.Context, keep func(Task) bool) []Task 
 	ctx, projected := telemetry.ListPhase(ctx, telemetry.ListTasks, telemetry.PhaseProject)
 	out := []Task{}
 	for _, t := range tasks {
-		if t.Done() || (keep != nil && !keep(t)) {
+		if !t.agentMode() || t.Done() || (keep != nil && !keep(t)) {
 			continue
 		}
 		t.Tags = append([]string{}, t.Tags...)
@@ -4578,6 +4606,7 @@ func (c *Component) TasksView(ctx context.Context, keep func(Task) bool) []Task 
 		}
 		// The apps show last_run with last_status: the time of the run that status is of, not of one still starting.
 		t.LastRun, t.StatusRun = t.LastShown(), time.Time{}
+		t.CalendarCursor = nil
 		out = append(out, t)
 	}
 	projected(len(out))
@@ -4604,7 +4633,7 @@ func keepLegacyCronRule(saved Task, draft *Task, hasCron bool) {
 // decodeTaskEdit fills sparse requests from the editable fields of the saved task.
 func decodeTaskEdit(raw map[string]json.RawMessage, old Task) (Task, error) {
 	fields := map[string]any{
-		"title": old.Title, "tags": old.Tags, "prompt": old.Prompt, "repeat": old.Repeat, "enabled": old.Enabled,
+		"mode": old.Mode, "title": old.Title, "tags": old.Tags, "prompt": old.Prompt, "repeat": old.Repeat, "enabled": old.Enabled,
 		"at": old.At, "time": old.Time, "weekdays": old.Weekdays, "every_minutes": old.EveryMinutes,
 		"cron": old.Cron, "permission_mode": old.PermissionMode, "session_id": old.SessionID,
 		"catch_up_window_minutes": old.CatchUpMinutes,
@@ -4637,6 +4666,9 @@ func decodeTaskEdit(raw map[string]json.RawMessage, old Task) (Task, error) {
 // body has them. A missing Until unmarshals as zero and would wipe a stored end time; null clears it.
 func editTask(old, in Task, now time.Time) Task {
 	t := old
+	if old.agentMode() {
+		t.Mode = in.Mode
+	}
 	t.Title, t.Tags, t.Repeat, t.Enabled = in.Title, slices.Clone(in.Tags), in.Repeat, in.Enabled
 	// An old client may echo the approved prompt when saving metadata. Any
 	// replacement is literal unless the owner uses the structured route.
@@ -4704,6 +4736,10 @@ func (c *Component) ScheduleRoutes() {
 	c.host.Handle("POST /api/v1/assistant/tasks", func(w http.ResponseWriter, r *http.Request) {
 		var raw map[string]json.RawMessage
 		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := checkAgentInput(raw); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
@@ -4812,6 +4848,10 @@ func (c *Component) ScheduleRoutes() {
 	editTaskRoute := func(w http.ResponseWriter, r *http.Request) {
 		var raw map[string]json.RawMessage
 		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := checkAgentInput(raw); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
@@ -5145,7 +5185,11 @@ func (c *Component) RunTaskNow(ctx context.Context, id string, now time.Time) (p
 	var pending []DelayedWait
 	if i >= 0 {
 		t = sc.Tasks[i]
-		if spaceDisabled(c.host, t.Space) {
+		if !t.agentMode() {
+			sc.Mu.Unlock()
+			return proto.Session{}, errUnsupportedTaskMode
+		}
+		if taskSpaceDisabled(c.host, t) {
 			sc.Mu.Unlock()
 			return proto.Session{}, errTaskSpaceDisabled
 		}
@@ -5157,13 +5201,19 @@ func (c *Component) RunTaskNow(ctx context.Context, id string, now time.Time) (p
 				return existing, err
 			}
 		}
+		// Ordinary calendar launches have their own occurrence. Briefings may
+		// instead claim an existing slot, and disabled tasks retain the legacy path.
+		if t.Calendar() && !t.isBriefing() && t.Enabled && (t.Until.IsZero() || now.Before(t.Until)) {
+			slot = now.UTC()
+		}
 		tasks := slices.Clone(sc.Tasks)
-		schedulebackoff.Reset(&tasks[i].DeterministicFails, &tasks[i].FailureBackoffUntil) // Run-now clears the backoff
-		// and the empty-answer streak: Run now is the owner's explicit retry (#26235).
+		// A manual launch is a separate attempt, not a re-arm of the schedule: it keeps the automatic failure
+		// backoff so the outstanding cadence is not released early (#40514). Only the empty-answer streak is an
+		// explicit owner retry and is cleared here (#26235); the manual outcome settles the deterministic backoff.
 		tasks[i].resetEmpty()
 		// A manual run is admitted durably too, including repeating tasks: its result must own the latest
 		// status, and a storage outage must not dispatch work from an unpersisted run marker.
-		tasks[i].Started(now)
+		tasks[i].startManual(now)
 		if t.Repeat == RepeatOnce {
 			tasks[i].Enabled = false
 		}

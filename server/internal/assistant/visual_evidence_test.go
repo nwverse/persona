@@ -589,8 +589,8 @@ func TestVisualEvidencePrivacyGateFailClosed(t *testing.T) {
 
 	t.Run("justMeNow private turn on task agent", func(t *testing.T) {
 		runBlockedCase(t, nil, func(_ *testing.T, s *Service, _ *fakeHub, _ *Todo, _ *acceptAsk) {
-			s.justMeSent("box", "s1")
-			s.justMeStarted("box", "s1", true, false)
+			s.meetingHooks().JustMeSent("box", "s1")
+			s.meetingHooks().JustMeStarted("box", "s1", true, false)
 		})
 	})
 }
@@ -1382,8 +1382,8 @@ func TestVisualEvidenceM2bBatchCompatibilityAndLegacyIdentity(t *testing.T) {
 	if batchRecommendEligible(todos[1], &visualAsk) {
 		t.Fatal("decision with visual_evidence must be excluded from M2b batch auto-collapse")
 	}
-	if got := batchIneligibleReasonKey(todos[1], &visualAsk); got != "assistant-reports.batch_reason_visual_evidence" {
-		t.Fatalf("batchIneligibleReasonKey = %q, want assistant-reports.batch_reason_visual_evidence", got)
+	if got, grant := batchIneligibleReasonKey(todos[1], &visualAsk), batchIneligibleReasonKey(todos[1], &acceptAsk{Recommend: "Allow", Options: []DecisionOption{{Label: "Allow", GrantsExecute: true}}}); got != "assistant-reports.batch_reason_visual_evidence" || grant != "assistant-reports.batch_reason_owner_knows" {
+		t.Fatalf("batchIneligibleReasonKey = %q and, for a grant, %q", got, grant)
 	}
 	if got := askRisk(legacyAsk, nil); got != assistantwire.OwnerAskRiskSafe {
 		t.Fatalf("legacy askRisk = %q, want %q", got, assistantwire.OwnerAskRiskSafe)
@@ -1633,8 +1633,8 @@ func TestDecisionTodoImagesPrivacyGateReadsAndUploadsNothing(t *testing.T) {
 		uploads.Add(1)
 		return map[string]any{"image_key": "img_v3_must_not_upload"}, nil
 	})
-	s.justMeSent("box", "s1")
-	s.justMeStarted("box", "s1", true, false)
+	s.meetingHooks().JustMeSent("box", "s1")
+	s.meetingHooks().JustMeStarted("box", "s1", true, false)
 
 	a := todoImageDecisionAsk()
 	s.accept.mu.Lock()

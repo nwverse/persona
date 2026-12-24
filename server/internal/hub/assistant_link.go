@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/hub/routeowner"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -64,17 +65,30 @@ type assistantState struct {
 // delay of the hub's own finished push (tests shorten it).
 var taskSettleDelay = func(c NotifyConfig) time.Duration { return c.doneDelay() }
 
+// authorizeProjectTodo asks the managers whose ptc_ credential tok is (httpauth/ptc.go); the verdict's manager decides.
+func (h *Hub) authorizeProjectTodo(ctx context.Context, tok string) (principal, bool, error) {
+	v, id, err := httpauth.PTCAsk(ctx, tok, h.listManagers, h.busConnOf, func(err error) bool { return errors.Is(err, errBusOffline) })
+	if v == nil {
+		return principal{}, false, err
+	}
+	return principal{ID: "ptc:" + string(v.CredentialID), Name: "project-todo", Role: httpauth.PTCRole, Manager: id, ptc: v}, true, nil
+}
+
 // assistantRoutesRelayed relays the apps' requests on the assistant's routes to it (http.request, forwardHTTP: the
 // caller's role goes with them); while it is not connected they are answered 503 assistant_offline.
 func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range assistantwire.Routes {
+		if httpauth.PTCRouteAllowed(pattern) { // an integration route: a ptc_ principal, to the manager that vouched for it
+			api.HandleFunc(pattern, httpauth.PTCOnly(func(r *http.Request) (string, bool) { p := principalOf(r.Context()); return p.Manager, p.ptc != nil }, h.forwardHTTP))
+			continue
+		}
+		if isUIPlacementsRoute(pattern) {
+			api.HandleFunc(pattern, h.forwardUIPlacements)
+			continue
+		}
 		switch pattern {
 		case assistantwire.RouteHealthCatalogMedia:
 			api.HandleFunc(pattern, h.forwardHealthCatalogMedia)
-			continue
-		case assistantwire.RouteUIPlacementsGet, assistantwire.RouteUIPlacementsPatch,
-			assistantwire.RoutePrivatePlacementsGet, assistantwire.RoutePrivatePlacementsPatch:
-			api.HandleFunc(pattern, h.forwardUIPlacements)
 			continue
 		case assistantwire.RouteCapabilityInspect:
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
@@ -223,14 +237,9 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 // storedTerminalTexts are the assistant's routes that keep text it later puts in an agent's prompt (a todo, its
 // decisions, a knowledge-base entry): an extension's token may not send terminal control characters on them either.
 var storedTerminalTexts = []string{
-	"POST /api/v1/todos",
-	"PATCH /api/v1/todos/{id}",
-	"POST /api/v1/todos/{id}/decisions",
-	assistantwire.RouteTaskCreate,
-	assistantwire.RouteTaskEdit,
-	assistantwire.RouteTaskRecordDecision,
-	"PUT /api/v1/kb/{kind}/{id}",
-	"PUT /api/v1/kb/docs/{id}/content",
+	"POST /api/v1/todos", "PATCH /api/v1/todos/{id}", "POST /api/v1/todos/{id}/decisions", assistantwire.RouteTodoCancel,
+	assistantwire.RouteTaskCreate, assistantwire.RouteTaskEdit, assistantwire.RouteTaskCancel, assistantwire.RouteTaskRecordDecision,
+	"PUT /api/v1/kb/{kind}/{id}", "PUT /api/v1/kb/docs/{id}/content",
 }
 
 // Bind the receipt and the relay to the same manager. A replacement connection must advertise its own
@@ -323,8 +332,8 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	// SecretHandoffGate: this hub checks who approves a hand-off card (secret_handoff.go). ArchivedApart: it takes a
 	// machine's archived rows apart from its list (fleet.archived, fleet_link.go). TodoAnswerDelivery: it settles the
 	// receipts of recorded answers (todo.answer_delivery, todo_receipts.go).
-	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true,
-		SessionsPatch: proto.DecodeChangedSessions, ContextViewPush: true, QuestionBodyPush: true, TodoAnswerDelivery: true,
+	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true, UIPlacementHubScope: h.hubID(),
+		SessionsPatch: proto.DecodeChangedSessions, TodosTold: proto.DecodeChangedSessions, ContextViewPush: true, QuestionBodyPush: true, TodoAnswerDelivery: true,
 		ModelOverrideWrites: true, ModelSwitchAll: true, NotifyOccurrences: true, UnverifiedP0Held: true}
 	if m, ok := h.mutesEvent(); ok { // the hub's mutes, before the manager pushes anything (fleet_link.go)
 		out.Mutes = m.Mutes
@@ -428,7 +437,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 	}
 	m := h.localMachine(p.Device)
 	if m == nil || h.machineUntrusted(m.cfg.ID) || h.isRevokedID(m.cfg.ID) {
-		return nil, noDevice(p.Device)
+		return nil, rpc.NotSent(noDevice(p.Device))
 	}
 	// The node is reached only while the machine is still from's (busNode.Call checks it again as it sends): a move
 	// after the check does not make this call reach the new manager's node.
@@ -481,7 +490,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 				Workspace json.RawMessage `json:"backend_workspace"`
 			}
 			if err := json.Unmarshal(identity, &in); err != nil {
-				return nil, err
+				return nil, rpc.NotSent(err)
 			}
 			identity = in.Workspace
 		}
@@ -494,7 +503,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			} `json:"plan"`
 		}
 		if json.Unmarshal(identity, &named) != nil || named.Plan.Source.Manager != from || named.Plan.Source.MachineID != p.Device {
-			return nil, &rpc.Error{Code: "invalid_params", Message: "workspace routing identity mismatch"}
+			return nil, rpc.NotSent(&rpc.Error{Code: "invalid_params", Message: "workspace routing identity mismatch"})
 		}
 	}
 	if p.Method == "session.items" && isBackfillItemsParams(p.Params) {
@@ -655,7 +664,7 @@ func init() {
 	deviceCall := func(h *Hub, ctx context.Context, c *busConn, p assistantwire.DeviceCall) (json.RawMessage, error) {
 		// A manager acts only on its own machines (ownership.go deviceCallAllowed); the list of them is its own too.
 		if err := h.deviceCallAllowed(c.managerID(), p); err != nil {
-			return nil, err
+			return nil, busCodedError(rpc.NotSent(err))
 		}
 		out, err := assistantLink{h}.deviceCallFrom(ctx, c.managerID(), p)
 		return out, busCodedError(err)
@@ -738,6 +747,10 @@ func notifyAnswer(out *pushOutcome) assistantwire.NotifyResult {
 // not have, one that is offline, a node link that dropped, a stale snapshot, a paused model. A node's own coded
 // refusal (*rpc.Error) goes as it is; anything else as its message.
 func busCodedError(err error) error {
+	return buswire.EncodeDispatchError(err, assistantBusError(err))
+}
+
+func assistantBusError(err error) error {
 	var re *rpc.Error
 	switch {
 	case err == nil || errors.As(err, &re):

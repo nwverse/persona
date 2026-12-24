@@ -54,6 +54,8 @@ func TestWorkerReportFindingsAdmission(t *testing.T) {
 	}{
 		{"done omitted", `"kind":"done"`, false, false},
 		{"done null", `"kind":"done","findings":null`, false, false},
+		{"done with empty findings", `"kind":"done","findings":[]`, true, false},
+		{"blocked with empty findings", `"kind":"blocked","findings":[]`, true, false},
 		{"done declares no findings", `"kind":"done","findings":[],"handoff_receipt":{}`, true, false},
 		{"blocked with findings", `"kind":"blocked","findings":[{"id":"finding-1"}],"handoff_receipt":{}`, true, false},
 		{"progress with empty findings", `"kind":"progress","findings":[]`, false, false},
@@ -71,6 +73,28 @@ func TestWorkerReportFindingsAdmission(t *testing.T) {
 			}
 			if (args.Findings != nil) != tc.preserve {
 				t.Fatalf("decoded findings = %v, want present: %t", args.Findings, tc.preserve)
+			}
+		})
+	}
+}
+
+func TestAdmitInvestigationOptIn(t *testing.T) {
+	args, err := DecodeWorkerReport(json.RawMessage(`{"kind":"done","findings":[{"id":"f1"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name            string
+		readonly, optIn bool
+		wantErr         bool
+	}{
+		{"writable without opt-in rejects", false, false, true},
+		{"writable with opt-in allows", false, true, false},
+		{"readonly without opt-in allows", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := AdmitInvestigationOptIn(args, tc.readonly, tc.optIn); (err != nil) != tc.wantErr {
+				t.Fatalf("AdmitInvestigationOptIn = %v, wantErr %t", err, tc.wantErr)
 			}
 		})
 	}

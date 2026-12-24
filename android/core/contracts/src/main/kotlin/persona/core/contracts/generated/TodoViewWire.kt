@@ -466,6 +466,15 @@ data class TodoExecutionPermission(
     val source: String = "",
     @SerialName("allowed_modes") val allowedModes: List<String> = emptyList(),
     val reason: String? = null,
+    /**
+     * Why an offer whose reason is unverified could not be verified, so the card can say what to do: agent_unknown
+     * (its computer, launcher and workspace resolved but nothing proves which agent the launcher runs),
+     * agent_settings (the agent's own settings decide its permission, so there is no mode Persona could grant),
+     * computer_offline (its computer is not connected), target_unresolved (its computer, folder or launcher could not
+     * be settled), card_outdated (the task's conversation or folder is no longer the one the card was raised for).
+     * Omitted for any other reason; a client shows its generic sentence for a value it does not know.
+     */
+    @SerialName("unverified_cause") val unverifiedCause: String? = null,
     val workspace: String? = null,
     @SerialName("role_label") val roleLabel: String? = null,
 )
@@ -484,6 +493,25 @@ data class OwnerAskOption(
      */
     @SerialName("leads_to") val leadsTo: String? = null,
     @SerialName("execution_permission") val executionPermission: TodoExecutionPermission? = null,
+)
+
+/**
+ * One validated external http(s) link attached to an owner ask.
+ */
+@Serializable
+data class OwnerAskLink(
+    /**
+     * Human-readable label for the link.
+     */
+    val label: String = "",
+    /**
+     * Validated http(s) URL.
+     */
+    val url: String = "",
+    /**
+     * Optional link kind (preview, recording, report, dashboard, diff).
+     */
+    val kind: String? = null,
 )
 
 /**
@@ -534,6 +562,14 @@ data class OwnerAsk(
      */
     val options: List<OwnerAskOption>? = null,
     /**
+     * Validated external http(s) link for this ask, excluding self to-do links; absent when none.
+     */
+    val link: String? = null,
+    /**
+     * Validated external http(s) links for this ask; absent when none.
+     */
+    val links: List<OwnerAskLink>? = null,
+    /**
      * It can wait for the briefing: listed under Can wait, not counted. Written only when true.
      */
     @SerialName("can_wait") val canWait: Boolean? = null,
@@ -555,6 +591,28 @@ data class OwnerAsk(
      * holds no card for the run (its kind is then question).
      */
     val interaction: InteractionID? = null,
+)
+
+/**
+ * Server guard blocking completion of an open to-do. Open: a newer hub may send other values.
+ */
+object TodoCloseGuardCode {
+    const val OUTSIDE_DECISION_PENDING = "outside_decision_pending"
+    const val INVESTIGATION_REVIEW_REQUIRED = "investigation_review_required"
+    const val INVESTIGATION_FINDINGS_OPEN = "investigation_findings_open"
+    const val INVESTIGATION_HANDOFF_OPEN = "investigation_handoff_open"
+    val ALL = listOf("outside_decision_pending", "investigation_review_required", "investigation_findings_open", "investigation_handoff_open")
+}
+
+/**
+ * A server guard blocking completion of an open to-do; absent when completion is allowed or closed.
+ */
+@Serializable
+data class TodoCloseGuard(
+    /**
+     * Machine-readable reason code matching the server close guard.
+     */
+    val code: String = "",
 )
 
 /**
@@ -607,6 +665,10 @@ data class TodoSummary(
      * Its steps; absent when it has none.
      */
     val steps: TodoStepCount? = null,
+    /**
+     * Server close blocker; absent when completion is allowed or the to-do is closed.
+     */
+    @SerialName("close_guard") val closeGuard: TodoCloseGuard? = null,
 )
 
 /**
@@ -1086,6 +1148,10 @@ data class TodoDecidePush(
      * ask.
      */
     val options: List<String>? = null,
+    /**
+     * Validated external http(s) link for the decision, excluding self to-do links; absent when none or redacted.
+     */
+    val link: String? = null,
 )
 
 /**

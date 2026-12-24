@@ -88,6 +88,8 @@ type Fold struct {
 	BackgroundUnreadSet               bool
 	// ListedInAgents marks an eligible Lark-originated assistant conversation moved into the Agents sidebar list (#37843).
 	ListedInAgents bool
+	// HiddenInAgents marks a conversation-dispatched Agent hidden from the Agents list while staying under its owning conversation (#40686).
+	HiddenInAgents bool
 	// UnreadDisplay contains the list-only representations for older clients
 	// when the selected Unread group differs from actual origin.
 	UnreadDisplay *UnreadDisplay
@@ -170,6 +172,8 @@ func (v *Item) matchesUnder(machine, session string) bool {
 func (v *Item) backgroundUnread() bool { return v.Fold != nil && v.Fold.BackgroundUnread }
 
 func (v *Item) listedInAgents() bool { return v.Fold != nil && v.Fold.ListedInAgents }
+
+func (v *Item) hiddenInAgents() bool { return v.Fold != nil && v.Fold.HiddenInAgents }
 
 // todo is the open to-do v is on ("" for none).
 func (v *Item) todo() string {
@@ -382,6 +386,7 @@ type snapshot struct {
 	binding binding
 	result  *result
 	expires time.Time
+	ended   bool // before its time (EndCursors)
 }
 
 // Index is safe for concurrent use. Its zero value is ready to use; do not copy
@@ -570,6 +575,15 @@ func (i *Index) Items(ids []string) []Item {
 		}
 	}
 	return out
+}
+
+// EndCursors ends every cursor given so far, as when its time is over: what its next page holds is not to be read any more.
+func (i *Index) EndCursors() {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	for _, s := range i.snapshots { // kept until then, to tell a cursor of another query as before
+		s.ended = true
+	}
 }
 
 func (i *Index) pruneSnapshots() {
