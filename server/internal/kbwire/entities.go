@@ -69,9 +69,6 @@ type Detail struct {
 	// (docs/assistant/meeting-minutes.md "Speakers (#17674)"), derived on read (Core, with or without the recording
 	// module). Absent when the recording has no speaker data.
 	Speakers *DetailSpeakers `json:"speakers,omitempty"`
-	// Explanations and PrivateAsks are owner-private meeting companion records read only on full-access detail views.
-	Explanations json.RawMessage `json:"explanations,omitempty"`
-	PrivateAsks  json.RawMessage `json:"private_asks,omitempty"`
 }
 
 // ProfileRecord is one writer's profile of a person and when it was written.

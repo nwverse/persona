@@ -31,6 +31,10 @@ func meetingGlossaryOf(v Settings) []string {
 	return settings.MeetingGlossary(v.MeetingGlossary)
 }
 
+func cleanGlossary(in []string) ([]string, error) {
+	return settings.CleanMeetingGlossary(in)
+}
+
 func (s *Service) readMeetingTranscriptionSettings(v *Settings, mode, glossary, extension json.RawMessage) string {
 	if code := settings.DecodeMeetingTranscriptionModeGlossary(&v.MeetingTranscriptionDefault, &v.MeetingGlossary, mode, glossary); code != "" {
 		return code

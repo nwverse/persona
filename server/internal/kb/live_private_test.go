@@ -1,7 +1,9 @@
 package kb
 
 import (
+	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -25,8 +27,13 @@ func TestReadPrivateLiveStaysOutOfEngineGet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Engine.Get: %v", err)
 	}
-	if len(detail.Explanations) != 0 || len(detail.PrivateAsks) != 0 {
-		t.Fatalf("Engine.Get leaked private companion data: exp=%s asks=%s", detail.Explanations, detail.PrivateAsks)
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatalf("marshal detail: %v", err)
+	}
+	if strings.Contains(string(raw), "Paxos") || strings.Contains(string(raw), "leaderless") ||
+		strings.Contains(string(raw), `"explanations"`) || strings.Contains(string(raw), `"private_asks"`) {
+		t.Fatalf("Engine.Get leaked private companion data: %s", raw)
 	}
 
 	// Store.ReadPrivateLive reads them for owner-authenticated detail views.
