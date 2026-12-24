@@ -126,12 +126,12 @@ export function UndeliveredBubble({ mid, sid, m, compacting, work }: { mid: stri
   const waiting = queued && !backgroundBlocked;
   const expired = m.reason === "receipt_expired";
   // a logical input still on its way goes by itself: nothing to delete until it expires
-  const canDelete = failed || !m.reason;
+  const canDelete = !(m.reason && !failed);
   const now = useNow(m.reason === "awaiting_receipt");
   // kept until the current work ends (or behind one that is): what that work is, and Send now where it can be stopped
   const waitsForWork = waiting && !m.reason && !m.computer && !compacting;
   const workNow = useNow(waitsForWork, WAIT_TICK_MS);
-  const detail = waitsForWork && waitDetail(m, work, workNow);
+  const detail = waitsForWork ? waitDetail(m, work, workNow) : "";
   const sendNow = waitsForWork && work?.interrupt;
   return (
     <div data-undelivered={m.id} data-undelivered-state={m.state} data-undelivered-reason={m.reason} data-undelivered-blocker={m.blocker} data-undelivered-queued={queued ? "" : undefined} data-undelivered-held={m.computer ? "" : undefined} className="flex flex-col gap-1.5">
@@ -141,7 +141,7 @@ export function UndeliveredBubble({ mid, sid, m, compacting, work }: { mid: stri
       <div role={failed ? "alert" : "status"} className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1 pl-[12%] text-submeta">
         <span className={`min-w-0 break-words ${failed ? "text-red" : waiting ? "text-ink-2" : "text-orange"}`}>
           {waiting && compacting ? t("chat-undeliveredbubbles.queued_default") : keptLine(m, failed, now)}
-          {detail && ` · ${detail}`}
+          {detail ? ` · ${detail}` : ""}
           {m.images ? ` · ${t("chat-undeliveredbubbles.images", { count: m.images })}` : ""}
         </span>
         {sendNow && (

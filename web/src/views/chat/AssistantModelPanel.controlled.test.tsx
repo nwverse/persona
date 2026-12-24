@@ -94,12 +94,12 @@ vi.mock("../../lib/assistant-pick", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/assistant-pick")>()),
   dropConversationPick: (...args: unknown[]) => mocks.dropConversationPick(...args),
 }));
-vi.mock("../../lib/conversation-switch-progress", () => ({ followConversationSwitch: async (...args: unknown[]) => mocks.followConversationSwitch(...args) }));
 vi.mock("../../lib/conversation-switch", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/conversation-switch")>()),
   conversationSwitchState: (...args: unknown[]) => mocks.conversationSwitchState(...args),
   prepareConversationSwitch: (...args: unknown[]) => mocks.prepareConversationSwitch(...args),
   submitConversationSwitch: (...args: unknown[]) => mocks.submitConversationSwitch(...args),
+  followConversationSwitch: async (...args: unknown[]) => mocks.followConversationSwitch(...args),
 }));
 // The panel takes the mode writes from their own module (session-mode-writes.ts, loaded with the panel).
 vi.mock("./session-mode-writes", async (importOriginal) => ({
