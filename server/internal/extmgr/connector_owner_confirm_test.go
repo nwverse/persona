@@ -21,6 +21,10 @@ type ownerConfirmConnector struct {
 	applied atomic.Int32
 	// undeclared: the manifest does not list the secure call in confirm_owner (a version from before it did).
 	undeclared bool
+	// upgradeAt: when set, the status check the registry makes on its way to that write declares the action, as an
+	// upgrade landing after the manager read the manifest does.
+	upgradeAt atomic.Bool
+	upgraded  atomic.Bool
 }
 
 const (
@@ -36,12 +40,15 @@ func (c *ownerConfirmConnector) Manifest() connector.Manifest {
 		Capabilities:  []connector.Capability{connector.CapStatus, connector.CapActions},
 		ConfirmAlways: []string{ownerConfirmCall, ownerConfirmSecureCall},
 	}
-	if !c.undeclared {
+	if !c.undeclared || c.upgraded.Load() {
 		m.ConfirmOwner = []string{ownerConfirmSecureCall}
 	}
 	return m
 }
-func (*ownerConfirmConnector) Status(context.Context) connector.Status {
+func (c *ownerConfirmConnector) Status(context.Context) connector.Status {
+	if c.upgradeAt.Load() {
+		c.upgraded.Store(true)
+	}
 	return connector.Status{State: connector.StateOK}
 }
 func (*ownerConfirmConnector) Actions() []proto.Tool {
@@ -234,5 +241,52 @@ func TestUndeclaredConfirmAlwaysWriteStaysWithTheTier(t *testing.T) {
 	res := h.callConnector(ctx, asker{machine: "box", session: "conv1"}, ownerConfirmSecureCall, json.RawMessage(ownerConfirmUnlockArgs))
 	if !allowed || res.IsError || c.applied.Load() != 1 {
 		t.Fatalf("undeclared write under the autonomous tier: allowed=%v reason=%q applied=%d result %+v", allowed, reason, c.applied.Load(), res)
+	}
+}
+
+// An upgrade that starts keeping the action for the owner may land after the manager read the manifest and before the
+// registry runs the write: the connector that runs it is asked again, live and on a replay, and the owner's own answer
+// still runs it.
+func TestConfirmOwnerHoldsWhenTheUpgradeLandsDuringApply(t *testing.T) {
+	yes := true
+	for _, tc := range []struct {
+		name    string
+		answer  proto.Resolution
+		applied int32
+	}{
+		{name: "autonomous", answer: autonomy.AutonomousCardResolution(proto.IxPermission)},
+		{name: "remembered", answer: proto.Resolution{Allow: &yes, Remembered: true}},
+		{name: "owner", answer: proto.Resolution{Allow: &yes}, applied: 1},
+	} {
+		check := func(t *testing.T, c *ownerConfirmConnector, err error) {
+			t.Helper()
+			if !c.upgraded.Load() {
+				t.Fatal("the upgrade did not land during the apply")
+			}
+			if n := c.applied.Load(); n != tc.applied {
+				t.Fatalf("applied %d time(s), want %d (err %v)", n, tc.applied, err)
+			}
+			if refused := errors.Is(err, approval.ErrNotApplied); refused != (tc.applied == 0) {
+				t.Fatalf("err=%v, want ErrNotApplied: %v", err, tc.applied == 0)
+			}
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			h, c := newOwnerConfirmManagerWith(t, &ownerConfirmConnector{undeclared: true})
+			var durable approval.Durable
+			h.opts.AskPrepared = func(ctx context.Context, _ proto.Interaction, op approval.Operation) (approval.Outcome, error) {
+				durable = *op.Durable
+				c.upgradeAt.Store(true)
+				text, err := op.Apply(ctx, tc.answer)
+				check(t, c, err)
+				return approval.Outcome{Text: text}, err
+			}
+			ctx := connector.WithOwnerCaller(context.Background())
+			h.callConnector(ctx, asker{machine: "box", session: "conv1"}, ownerConfirmSecureCall, json.RawMessage(ownerConfirmUnlockArgs))
+
+			h2, c2 := newOwnerConfirmManagerWith(t, &ownerConfirmConnector{undeclared: true})
+			c2.upgradeAt.Store(true)
+			_, err := h2.ExecuteDurableApproval(context.Background(), durable, tc.answer)
+			check(t, c2, err)
+		})
 	}
 }

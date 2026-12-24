@@ -251,6 +251,9 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 			// actions.do and the follow-up rule check run as the original call: its CallContext (origin device,
 			// conversation, track, categories) and owner mark, never the resolution request's.
 			applyCtx = origin.restore(applyCtx)
+			if !r.UserAllowed() || r.Remembered {
+				applyCtx = connector.WithoutOwnerAnswer(applyCtx) // checked again on the connector that runs the write
+			}
 			if confirmEach {
 				applyCtx = connector.ConfirmEach(applyCtx)
 			}

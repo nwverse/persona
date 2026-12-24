@@ -246,6 +246,9 @@ func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durabl
 	// Run as the original call (its CallContext and owner mark), not as the replaying request. A descriptor from
 	// before these fields decodes to no CallContext and no owner mark: nothing is invented.
 	applyCtx = meta.origin().restore(applyCtx)
+	if !r.UserAllowed() || r.Remembered {
+		applyCtx = connector.WithoutOwnerAnswer(applyCtx) // checked again on the connector that runs the write
+	}
 	if meta.ConfirmEach || inSpace(h.askerCwd(by)) {
 		applyCtx = connector.ConfirmEach(applyCtx)
 	}
