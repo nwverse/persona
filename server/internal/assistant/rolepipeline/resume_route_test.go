@@ -1,0 +1,496 @@
+package rolepipeline
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+type resumeRouteFixture struct {
+	*testCASStore
+	mu             sync.Mutex
+	facts          TaskFacts
+	factsSeq       []TaskFacts
+	sends          []map[string]any
+	sendResult     proto.SessionSendReceipt
+	sendErr        error
+	sendUnknown    bool
+	releasedSeats  []assistantwire.RolePipelineVerifySeat
+	failRelease    atomic.Bool
+	onFirstSave    func()
+	firstSaveFired bool
+}
+
+func (f *resumeRouteFixture) nextFacts() TaskFacts {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.factsSeq) > 0 {
+		out := f.factsSeq[0]
+		f.factsSeq = f.factsSeq[1:]
+		return out
+	}
+	return f.facts
+}
+
+func (f *resumeRouteFixture) host(t *testing.T, mux *http.ServeMux, boundMachine, boundSession string) *routeHostAdapter {
+	t.Helper()
+	h := NewRouteHost()
+	h.HandleTodoAndTaskFn = func(todoRoute, taskRoute string, fn http.HandlerFunc) {
+		mux.HandleFunc(todoRoute, fn)
+		mux.HandleFunc(taskRoute, fn)
+	}
+	h.HandleFn = func(pattern string, fn http.HandlerFunc) { mux.HandleFunc(pattern, fn) }
+	h.FullRoleFn = func(*http.Request) bool { return true }
+	h.EnabledFn = func(context.Context) bool { return true }
+	h.EnsureTodosLoadedFn = func(context.Context) error { return nil }
+	h.TodoOpenFn = func(context.Context, string) bool { return true }
+	h.LangFn = func(context.Context) string { return "en" }
+	h.LoadFn = func(context.Context, string) (*assistantwire.RolePipeline, error) { return f.load() }
+	h.SaveFn = func(_ context.Context, p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error) {
+		f.mu.Lock()
+		hook := f.onFirstSave
+		fire := hook != nil && !f.firstSaveFired
+		if fire {
+			f.firstSaveFired = true
+		}
+		f.mu.Unlock()
+		if fire {
+			hook()
+		}
+		return f.save(p, expected, now)
+	}
+	h.TaskFactsFn = func(context.Context, string) TaskFacts { return f.nextFacts() }
+	h.ProjectFn = func(_ context.Context, _ string, p *assistantwire.RolePipeline, now time.Time) *assistantwire.RolePipelineSummary {
+		return SummaryWithFacts(p, nil, now, TaskFacts{Lang: "en"})
+	}
+	h.ReleaseSeatsFn = func(_ context.Context, _ string, seats []assistantwire.RolePipelineVerifySeat) error {
+		if f.failRelease.CompareAndSwap(true, false) {
+			return errors.New("transient seat release error")
+		}
+		f.mu.Lock()
+		f.releasedSeats = append(f.releasedSeats, seats...)
+		f.mu.Unlock()
+		return nil
+	}
+	mh := NewManagerHost()
+	mh.OnFn = func(context.Context) bool { return true }
+	mh.LoadFn = h.LoadFn
+	mh.LoadReadOnlyFn = h.LoadFn
+	mh.SaveFn = h.SaveFn
+	mh.LogfFn = t.Logf
+	mh.TitleFn = func(string) string { return "Resume test task" }
+	mh.NotesFn = func(string) string { return "" }
+	mh.LangFn = h.LangFn
+	mh.AgentFn = func(string) (string, string, string, string, bool) {
+		if boundMachine == "" || boundSession == "" {
+			return "", "", "", "", false
+		}
+		return boundMachine, boundSession, "claude", "/repo", true
+	}
+	mh.UnknownFn = func(err error) bool { return err != nil && f.sendUnknown }
+	mh.ParallelDispatchFn = func(context.Context, string, *assistantwire.RolePipeline) {}
+	mh.DeliveryFn = func(string) DeliveryHost {
+		return &resumeDeliveryHost{fix: f}
+	}
+	h.RedispatchKeyedFn = func(ctx context.Context, id string, p *assistantwire.RolePipeline, key string, now time.Time) error {
+		return RedispatchStageWithKey(ctx, mh, id, p, key, now)
+	}
+	RegisterRoutes(h, func(s string) string { return s })
+	return h
+}
+
+type resumeDeliveryHost struct {
+	fix *resumeRouteFixture
+}
+
+func (d *resumeDeliveryHost) On(context.Context) bool { return true }
+func (d *resumeDeliveryHost) Load(context.Context) (*assistantwire.RolePipeline, error) {
+	return d.fix.load()
+}
+func (d *resumeDeliveryHost) Save(_ context.Context, p *assistantwire.RolePipeline, rev int64, now time.Time) (*assistantwire.RolePipeline, error) {
+	return d.fix.save(p, rev, now)
+}
+func (d *resumeDeliveryHost) Call(_ context.Context, _ string, _ string, params, out any) error {
+	raw, _ := json.Marshal(params)
+	var m map[string]any
+	_ = json.Unmarshal(raw, &m)
+	d.fix.mu.Lock()
+	d.fix.sends = append(d.fix.sends, m)
+	res, err := d.fix.sendResult, d.fix.sendErr
+	d.fix.mu.Unlock()
+	if out != nil {
+		b, _ := json.Marshal(res)
+		_ = json.Unmarshal(b, out)
+	}
+	return err
+}
+func (d *resumeDeliveryHost) Link(context.Context, assistantwire.RolePipelineStageSession) error {
+	return nil
+}
+func (d *resumeDeliveryHost) Release(context.Context, assistantwire.RolePipelineMachineID, assistantwire.RolePipelineSessionID) {
+}
+func (d *resumeDeliveryHost) TaskFactsFor(context.Context) TaskFacts { return d.fix.nextFacts() }
+func (d *resumeDeliveryHost) Logf(string, ...any)                    {}
+func (d *resumeDeliveryHost) Producer(_ context.Context, p *assistantwire.RolePipeline) (assistantwire.RolePipelineStageSession, bool) {
+	return StageSessionFor(p, 0)
+}
+func (d *resumeDeliveryHost) StartSeat(context.Context, *assistantwire.RolePipeline, assistantwire.RolePipelineStage, assistantwire.RolePipelineStageSession, string) (proto.Session, error) {
+	return proto.Session{}, nil
+}
+func (d *resumeDeliveryHost) LinkSeat(context.Context, assistantwire.RolePipelineStageSession, func(*assistantwire.RolePipeline) bool) error {
+	return nil
+}
+func (d *resumeDeliveryHost) ReleaseSeat(context.Context, assistantwire.RolePipelineVerifySeat) error {
+	return nil
+}
+func (d *resumeDeliveryHost) ReleaseProducers(context.Context) error { return nil }
+func (d *resumeDeliveryHost) NextStage(context.Context, *assistantwire.RolePipeline, assistantwire.RolePipelineDecision, time.Time) {
+}
+
+// P1-5: Both /todos and /tasks resume aliases on a bound stage whose receipt nudges were exhausted
+// must clear the escalation, persist a durable dispatch obligation with a stable key, actually send once,
+// confirm delivery, and allow subsequent receipt nudges again.
+func TestResumeAliasesDispatchEscalatedBoundStageAndClearEscalation(t *testing.T) {
+	for _, path := range []string{"/api/v1/todos/t1/pipeline/resume", "/api/v1/tasks/t1/pipeline/resume"} {
+		t.Run(path, func(t *testing.T) {
+			now := time.Now().UTC()
+			p := testPipeline(t, 2)
+			p.Current = 0
+			p.State = assistantwire.RolePipelineNeedsUser
+			p.BlockedAt = now.Add(-time.Minute)
+			BindStageSession(p, assistantwire.RolePipelineStageSession{
+				StageIndex: 0, MachineID: "box", SessionID: "dev-1", Agent: "claude", Cwd: "/repo",
+			}, now.Add(-2*time.Minute))
+			p.ReceiptNudge = &assistantwire.RolePipelineReceiptNudge{
+				StageIndex: 0, Round: 1, MachineID: "box", SessionID: "dev-1",
+				Count: ReceiptNudgeMax, Max: ReceiptNudgeMax, Escalated: true, EscalatedAt: p.BlockedAt,
+				PriorState: assistantwire.RolePipelineRunning,
+			}
+			fix := &resumeRouteFixture{
+				testCASStore: newTestCASStore(p),
+				facts:        TaskFacts{Lang: "en"},
+				sendResult:   proto.SessionSendReceipt{OK: true},
+			}
+			mux := http.NewServeMux()
+			fix.host(t, mux, "box", "dev-1")
+
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`)))
+			if w.Code != http.StatusOK {
+				t.Fatalf("POST %s status=%d body=%s", path, w.Code, w.Body.String())
+			}
+			if len(fix.sends) != 1 {
+				t.Fatalf("POST %s dispatches=%d, want 1", path, len(fix.sends))
+			}
+			got, _ := fix.load()
+			if got.State != assistantwire.RolePipelineRunning || got.ReceiptNudge != nil || got.Delivery != nil {
+				t.Fatalf("resumed bound stage state=%s nudge=%+v delivery=%+v", got.State, got.ReceiptNudge, got.Delivery)
+			}
+			if len(got.RecoveryOps) != 1 || got.RecoveryOps[0].Pending || got.RecoveryOps[0].Stale ||
+				got.RecoveryOps[0].DeliveredAt.IsZero() || got.RecoveryOps[0].DeliveredSession != "dev-1" {
+				t.Fatalf("durable dispatch obligation not settled on confirmed send: %+v", got.RecoveryOps)
+			}
+			if key, _ := fix.sends[0]["client_msg_id"].(string); key != got.RecoveryOps[0].EffectKey {
+				t.Fatalf("send client_msg_id=%q != op.EffectKey=%q", key, got.RecoveryOps[0].EffectKey)
+			}
+			// Subsequent automatic receipt nudges are no longer blocked by the old escalation.
+			ss, ok := StageSessionFor(got, 0)
+			if !ok {
+				t.Fatal("missing bound stage session")
+			}
+			act, changed := planReceiptNudge(Clone(got), ss, now.Add(time.Minute))
+			if !changed || !act.send {
+				t.Fatalf("cleared escalation still blocked future planReceiptNudge: act=%+v changed=%v", act, changed)
+			}
+		})
+	}
+
+	// Unconfirmed (unknown) send must never return 200 OK; the durable pending obligation stays open for reconciliation.
+	t.Run("unconfirmed-send-never-returns-ok", func(t *testing.T) {
+		now := time.Now().UTC()
+		p := testPipeline(t, 2)
+		p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now
+		BindStageSession(p, assistantwire.RolePipelineStageSession{
+			StageIndex: 0, MachineID: "box", SessionID: "dev-1", Agent: "claude", Cwd: "/repo",
+		}, now)
+		fix := &resumeRouteFixture{
+			testCASStore: newTestCASStore(p),
+			facts:        TaskFacts{Lang: "en"},
+			sendErr:      errors.New("connection dropped"),
+			sendUnknown:  true,
+		}
+		mux := http.NewServeMux()
+		fix.host(t, mux, "box", "dev-1")
+
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/todos/t1/pipeline/resume", strings.NewReader(`{}`)))
+		if w.Code == http.StatusOK {
+			t.Fatalf("unconfirmed send must not return HTTP 200: %s", w.Body.String())
+		}
+		got, _ := fix.load()
+		if got.Delivery == nil || len(got.RecoveryOps) != 1 || !got.RecoveryOps[0].Pending || string(got.Delivery.Key) != got.RecoveryOps[0].EffectKey {
+			t.Fatalf("unconfirmed send lost durable pending claim: delivery=%+v ops=%+v", got.Delivery, got.RecoveryOps)
+		}
+	})
+}
+
+// P1-6: Resume pins first document/round/blocked instance across CAS retries, refuses TaskFacts gates on both aliases,
+// and background personal Agent turns cannot bypass Waiting, DecisionOpen, or ReadFailed.
+func TestResumePinsSnapshotAndEnforcesTaskFactsGates(t *testing.T) {
+	t.Run("cas-loser-cannot-mutate-replacement-doc", func(t *testing.T) {
+		now := time.Now().UTC()
+		docA := testPipeline(t, 2)
+		docA.State, docA.BlockedAt = assistantwire.RolePipelineNeedsUser, now
+		BindStageSession(docA, assistantwire.RolePipelineStageSession{StageIndex: 0, MachineID: "box", SessionID: "dev-1"}, now)
+		docB := testPipeline(t, 2)
+		docB.CreatedAt = docA.CreatedAt.Add(time.Minute)
+		docB.State, docB.BlockedAt = assistantwire.RolePipelineNeedsUser, now.Add(time.Minute)
+		BindStageSession(docB, assistantwire.RolePipelineStageSession{StageIndex: 0, MachineID: "box", SessionID: "dev-2"}, now.Add(time.Minute))
+
+		fix := &resumeRouteFixture{
+			testCASStore: newTestCASStore(docA),
+			facts:        TaskFacts{Lang: "en"},
+			sendResult:   proto.SessionSendReceipt{OK: true},
+		}
+		fix.onFirstSave = func() {
+			// Replace docA with docB right before docA's CAS save executes.
+			fix.testCASStore.mu.Lock()
+			fix.testCASStore.rev++
+			docB.Revision = fix.testCASStore.rev
+			fix.testCASStore.doc = *Clone(docB)
+			fix.testCASStore.mu.Unlock()
+		}
+		mux := http.NewServeMux()
+		fix.host(t, mux, "box", "dev-2")
+
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/todos/t1/pipeline/resume", strings.NewReader(`{}`)))
+		if w.Code != http.StatusConflict {
+			t.Fatalf("CAS replacement race status=%d body=%s, want 409", w.Code, w.Body.String())
+		}
+		got, _ := fix.load()
+		if !got.CreatedAt.Equal(docB.CreatedAt) || got.State != assistantwire.RolePipelineNeedsUser || got.Revision != docB.Revision || len(fix.sends) != 0 {
+			t.Fatalf("CAS loser mutated replacement doc: got=%+v sends=%d", got, len(fix.sends))
+		}
+	})
+
+	for _, tc := range []struct {
+		name  string
+		facts TaskFacts
+		code  int
+	}{
+		{"read-failed", TaskFacts{ReadFailed: true}, http.StatusServiceUnavailable},
+		{"waiting", TaskFacts{Waiting: true}, http.StatusConflict},
+		{"decision-open", TaskFacts{DecisionOpen: true}, http.StatusConflict},
+		{"owner-held", TaskFacts{OwnerHeld: true}, http.StatusConflict},
+		{"done", TaskFacts{Done: true}, http.StatusConflict},
+	} {
+		for _, path := range []string{"/api/v1/todos/t1/pipeline/resume", "/api/v1/tasks/t1/pipeline/resume"} {
+			t.Run("gate-"+tc.name+"-"+path, func(t *testing.T) {
+				now := time.Now().UTC()
+				p := testPipeline(t, 2)
+				p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now
+				fix := &resumeRouteFixture{testCASStore: newTestCASStore(p), facts: tc.facts}
+				mux := http.NewServeMux()
+				fix.host(t, mux, "box", "dev-1")
+
+				w := httptest.NewRecorder()
+				mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`)))
+				if w.Code != tc.code {
+					t.Fatalf("gate %s on %s status=%d want=%d body=%s", tc.name, path, w.Code, tc.code, w.Body.String())
+				}
+				got, _ := fix.load()
+				if got.State != assistantwire.RolePipelineNeedsUser || got.Revision != 0 || len(fix.sends) != 0 {
+					t.Fatalf("gated resume mutated pipeline or sent: rev=%d state=%s sends=%d", got.Revision, got.State, len(fix.sends))
+				}
+			})
+		}
+	}
+}
+
+type personalGateHost struct {
+	*testCASStore
+	mu          sync.Mutex
+	facts       TaskFacts
+	onResolve   func()
+	sendCount   atomic.Int32
+	resolveDone chan struct{}
+}
+
+func (h *personalGateHost) ConnectorTool(string) bool { return true }
+func (h *personalGateHost) CallTool(context.Context, string, string, string, json.RawMessage, bool) (proto.ToolResult, bool) {
+	if h.onResolve != nil {
+		h.onResolve()
+	}
+	return proto.TextResult(`{"accounts":[{"account_id":"b","status":"active","assistant_control":"follow","sessions":[{"session_key":"check","can_send":true,"follow_lease":{"status":"active","remaining_turns":2,"allow_background":true}}]}]}`, false), true
+}
+func (h *personalGateHost) On(context.Context) bool { return true }
+func (h *personalGateHost) Load(context.Context) (*assistantwire.RolePipeline, error) {
+	return h.load()
+}
+func (h *personalGateHost) Save(_ context.Context, p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error) {
+	return h.save(p, expected, now)
+}
+func (h *personalGateHost) Title() string                                               { return "Personal task" }
+func (h *personalGateHost) Message(context.Context, *assistantwire.RolePipeline) string { return "go" }
+func (h *personalGateHost) Send(context.Context, string, json.RawMessage, string) (proto.ToolResult, bool) {
+	h.sendCount.Add(1)
+	return proto.TextResult(`{"session_key":"check"}`, false), true
+}
+func (h *personalGateHost) Advance(context.Context, *assistantwire.RolePipeline, assistantwire.RolePipelineDecision, time.Time) error {
+	return nil
+}
+func (h *personalGateHost) Logf(string, ...any) {}
+func (h *personalGateHost) ReleaseSeat(context.Context, assistantwire.RolePipelineVerifySeat) error {
+	return nil
+}
+func (h *personalGateHost) TaskFactsFor(context.Context) TaskFacts {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.facts
+}
+
+func TestBackgroundPersonalAgentRespectsTaskWaitAndOpenDecision(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		facts TaskFacts
+	}{
+		{"waiting", TaskFacts{Waiting: true}},
+		{"decision-open", TaskFacts{DecisionOpen: true}},
+		{"read-failed", TaskFacts{ReadFailed: true}},
+	} {
+		t.Run("claim-blocked-"+tc.name, func(t *testing.T) {
+			p := testPipeline(t, 2)
+			p.Stages[0].PersonalAgent = &assistantwire.RolePersonalAgent{AccountID: "b", SessionKey: "check", Background: true}
+			h := &personalGateHost{testCASStore: newTestCASStore(p), facts: tc.facts}
+			if _, err := ClaimTurn(t.Context(), h, p, "", "turn-1", time.Now().UTC()); err == nil {
+				t.Fatalf("ClaimTurn bypassed %s gate", tc.name)
+			}
+			if h.sendCount.Load() != 0 {
+				t.Fatalf("blocked ClaimTurn sent %d times", h.sendCount.Load())
+			}
+		})
+		t.Run("sendTurn-race-blocked-"+tc.name, func(t *testing.T) {
+			p := testPipeline(t, 2)
+			p.Stages[0].PersonalAgent = &assistantwire.RolePersonalAgent{AccountID: "b", SessionKey: "check", Background: true}
+			p.PersonalTurn = &assistantwire.RolePersonalTurn{ID: "turn-race", StartedAt: time.Now().UTC()}
+			h := &personalGateHost{testCASStore: newTestCASStore(p)}
+			h.onResolve = func() {
+				h.mu.Lock()
+				h.facts = tc.facts
+				h.mu.Unlock()
+			}
+			sendTurn(t.Context(), h, Clone(p), "")
+			if h.sendCount.Load() != 0 {
+				t.Fatalf("sendTurn bypassed %s gate after resolve: sends=%d", tc.name, h.sendCount.Load())
+			}
+			got, _ := h.load()
+			if got.PersonalTurn != nil {
+				t.Fatalf("blocked sendTurn did not clear unclaimed PersonalTurn: %+v", got.PersonalTurn)
+			}
+		})
+	}
+}
+
+// P1-7: Resuming a blocked parallel verification stage retains exact original seat credentials (StartedAt + role-seat)
+// atomically, retries failed releases, and never unlinks a later manual association on the same (machine, session).
+func TestResumeParallelRetainsSeatCredentialsAndNeverUnlinksManualRebind(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	origStartedAt := now.Add(-5 * time.Minute)
+	manualLinkedAt := now.Add(-1 * time.Minute)
+
+	p := parallelPipeline(t, 2, "@qa", "@sec")
+	p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now.Add(-2*time.Minute)
+	BindStageSession(p, assistantwire.RolePipelineStageSession{StageIndex: 0, MachineID: "box", SessionID: "dev-1", Agent: "claude", Cwd: "/repo"}, origStartedAt)
+	p.Stages[1].VerifySeats[0] = assistantwire.RolePipelineVerifySeat{
+		Role: "@qa", State: assistantwire.RolePipelineSeatStateFailed,
+		MachineID: "box", SessionID: "shared-sess", StartedAt: origStartedAt,
+	}
+	p.Stages[1].VerifySeats[1] = assistantwire.RolePipelineVerifySeat{
+		Role: "@sec", State: assistantwire.RolePipelineSeatStatePassed,
+		MachineID: "box", SessionID: "sec-sess", StartedAt: origStartedAt,
+	}
+
+	// Track live task links enforcing the exact same credential fence as Service.releaseRoleStageAgent.
+	type liveLink struct {
+		machine, session, source string
+		linkedAt                 time.Time
+		active                   bool
+	}
+	links := []liveLink{
+		{machine: "box", session: "shared-sess", source: "manual", linkedAt: manualLinkedAt, active: true},
+		{machine: "box", session: "sec-sess", source: "role-seat", linkedAt: origStartedAt, active: true},
+	}
+	var manualUnlinks, seatUnlinks int
+
+	fix := &resumeRouteFixture{
+		testCASStore: newTestCASStore(p),
+		facts:        TaskFacts{Lang: "en"},
+	}
+	fix.failRelease.Store(true) // First release attempt fails; credentials must stay persisted for retry.
+	mux := http.NewServeMux()
+	h := fix.host(t, mux, "box", "dev-1")
+	h.ReleaseSeatsFn = func(_ context.Context, _ string, seats []assistantwire.RolePipelineVerifySeat) error {
+		if fix.failRelease.CompareAndSwap(true, false) {
+			return errors.New("transient unlink failure")
+		}
+		for _, seat := range seats {
+			for i := range links {
+				if links[i].active && links[i].machine == string(seat.MachineID) && links[i].session == string(seat.SessionID) {
+					if links[i].source == "role-seat" && SameLinkTime(links[i].linkedAt, seat.StartedAt) {
+						links[i].active = false
+						seatUnlinks++
+					} else if links[i].source == "manual" && SameLinkTime(links[i].linkedAt, seat.StartedAt) {
+						links[i].active = false
+						manualUnlinks++
+					}
+				}
+			}
+		}
+		fix.mu.Lock()
+		fix.releasedSeats = append(fix.releasedSeats, seats...)
+		fix.mu.Unlock()
+		return nil
+	}
+
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/todos/t1/pipeline/resume", strings.NewReader(`{}`)))
+	if w.Code == http.StatusOK {
+		t.Fatalf("resume succeeded despite failed seat release: %s", w.Body.String())
+	}
+	mid, _ := fix.load()
+	if len(mid.RetiredSeats) != 2 || !mid.RetiredSeats[0].StartedAt.Equal(origStartedAt) || mid.RetiredSeats[0].SessionID != "shared-sess" {
+		t.Fatalf("retired seat credentials not persisted across release failure: %+v", mid.RetiredSeats)
+	}
+	if !HasPendingRecovery(mid) {
+		t.Fatal("failed seat release dropped from HasPendingRecovery")
+	}
+
+	// Retry via ReconcileRecovery: releases original role-seat, preserves newer manual link on shared-sess, and completes resume.
+	if err := ReconcileRecovery(t.Context(), h, "t1", now.Add(time.Second)); err != nil {
+		t.Fatalf("ReconcileRecovery failed: %v", err)
+	}
+	after, _ := fix.load()
+	if len(after.RetiredSeats) != 0 || HasPendingRecovery(after) {
+		t.Fatalf("ReconcileRecovery did not finish retired seats and pending resume: retired=%+v ops=%+v", after.RetiredSeats, after.RecoveryOps)
+	}
+	if manualUnlinks != 0 || !links[0].active {
+		t.Fatalf("resuming old parallel seat unlinked later manual association: manualUnlinks=%d active=%v", manualUnlinks, links[0].active)
+	}
+	if seatUnlinks != 1 || links[1].active {
+		t.Fatalf("matching old role-seat was not released: seatUnlinks=%d active=%v", seatUnlinks, links[1].active)
+	}
+	if !PendingParallelStarts(after) {
+		t.Fatalf("resumed parallel stage missing reserved start keys: %+v", after.Stages[1].VerifySeats)
+	}
+}

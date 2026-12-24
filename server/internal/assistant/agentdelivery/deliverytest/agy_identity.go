@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -27,6 +28,11 @@ type AGYDecisionFixture struct {
 	SetLink            func(*testing.T, string, bool)
 	LinkState          func(string) (time.Time, bool)
 	RollbackLink       func(string, time.Time)
+	ServeHTTP          http.HandlerFunc
+	TodoID             string
+	OtherTask          func(*testing.T) string
+	SetTaskLink        func(*testing.T, string, string, bool)
+	StaleRelinkAttempt func(*testing.T, string, proto.Session, func()) error
 	SupervisorMessages func() []string
 	Retry              func() error
 }
@@ -231,6 +237,11 @@ func CheckAGYDecisionIdentity(t *testing.T, setup func(*testing.T, string) AGYDe
 			if got := h.Receipt(); !got.SameAttempt(original) || !h.Blocked() || zero.Load() != 0 {
 				t.Fatalf("restart changed or used the original link: %+v, node effects=%d", got, zero.Load())
 			}
+			if strings.HasPrefix(scenario, "relinked-") {
+				if msgs := h.SupervisorMessages(); len(msgs) != 0 {
+					t.Fatalf("relinked AGY scenario must not hand back to supervisor: %v", msgs)
+				}
+			}
 		})
 	}
 	for _, check := range []struct{ name, entity string }{{"unbound", ""}, {"original-candidate", entityA}} {
@@ -409,6 +420,242 @@ func CheckAGYDecisionIdentity(t *testing.T, setup func(*testing.T, string) AGYDe
 		}
 		if got := h.Receipt(); !got.SameAttempt(&original) || !h.Blocked() || effects.Load() != 0 {
 			t.Fatalf("relinked native generation must not hand back: %+v effects=%d", got, effects.Load())
+		}
+		if msgs := h.SupervisorMessages(); len(msgs) != 0 {
+			t.Fatalf("relinked native generation must not deliver to supervisor: %v", msgs)
+		}
+	})
+	// P1-2: Controlled relink that saves a binding-pending intent retains its committed generation across restart.
+	for _, outcome := range []string{"wake-after-restart", "refusal-handback-after-restart"} {
+		t.Run("released-agy-controlled-relink/binding-pending-"+outcome, func(t *testing.T) {
+			h := setup(t, pane)
+			oldAt, _ := h.LinkState(pane)
+			h.SetLink(t, pane, false)
+			stopped := row(pane, entityA)
+			stopped.Status, stopped.State = proto.StatusOffline, ""
+			stopped.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopIdle}
+			ambiguous := row(entityB, pane)
+			ambiguous.Status, ambiguous.State, ambiguous.Capabilities = stopped.Status, stopped.State, stopped.Capabilities
+			h.List(stopped, ambiguous)
+			effects := noAGYEffects(t, h)
+			if code, body := h.Answer(); code != http.StatusAccepted {
+				t.Fatalf("binding-pending controlled relink status = %d: %s", code, body)
+			}
+			newAt, active := h.LinkState(pane)
+			original := h.Receipt()
+			if !active || newAt.IsZero() || newAt.Truncate(time.Microsecond).Equal(oldAt.Truncate(time.Microsecond)) {
+				t.Fatalf("binding-pending controlled relink rolled back new generation: old=%v new=%v active=%v", oldAt, newAt, active)
+			}
+			if original == nil || !original.BindingPending || !original.Resume.Required ||
+				original.ProbeSession != pane || string(original.Resume.Entity) != entityA ||
+				!original.ProbeLinkedAt.Equal(newAt.Truncate(time.Microsecond)) ||
+				!original.TemporaryLinkedAt.Equal(newAt.Truncate(time.Microsecond)) || effects.Load() != 0 {
+				t.Fatalf("binding-pending controlled relink receipt = %+v, effects=%d", original, effects.Load())
+			}
+			h.Restart()
+			if afterAt, stillActive := h.LinkState(pane); !stillActive || !afterAt.Truncate(time.Microsecond).Equal(newAt.Truncate(time.Microsecond)) {
+				t.Fatalf("committed relink generation did not survive restart: active=%v at=%v want=%v", stillActive, afterAt, newAt)
+			}
+			if outcome == "wake-after-restart" {
+				live := row(pane, entityA)
+				live.Status, live.State = proto.StatusWorking, proto.StateWorking
+				onlyOrig := row(entityA, pane)
+				onlyOrig.Status, onlyOrig.State, onlyOrig.Capabilities = stopped.Status, stopped.State, stopped.Capabilities
+				h.List(onlyOrig)
+				wire := InstallWakeNode(t, machine, live, false, "wake", nil, h.OnWake, h.OnNode, func(s proto.Session) { h.List(s) })
+				if err := h.Retry(); err != nil {
+					t.Fatal(err)
+				}
+				wire.Seen.Store(true)
+				if err := h.Retry(); err != nil {
+					t.Fatal(err)
+				}
+				got := h.Receipt()
+				if got == nil || got.Delivery != "sent" || got.BindingPending || got.ProbeID != original.ProbeID ||
+					!got.ProbeLinkedAt.Equal(original.ProbeLinkedAt) || wire.Calls.Load() != 1 || wire.Wakes.Load() != 1 || wire.Sends.Load() != 1 {
+					t.Fatalf("wake after restart did not settle once: receipt=%+v calls=%d wakes=%d sends=%d", got, wire.Calls.Load(), wire.Wakes.Load(), wire.Sends.Load())
+				}
+				return
+			}
+			refused := row(entityA, pane)
+			refused.Status, refused.State = proto.StatusOffline, ""
+			refused.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopUser}
+			h.List(refused)
+			for range 2 {
+				if err := h.Retry(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := h.Receipt()
+			if got == nil || got.Delivery != "none" || got.BindingPending || got.ProbeID != original.ProbeID ||
+				!got.ProbeLinkedAt.Equal(original.ProbeLinkedAt) || !got.TemporaryLinkedAt.IsZero() || effects.Load() != 0 {
+				t.Fatalf("refusal handback after restart failed: %+v effects=%d", got, effects.Load())
+			}
+			// P1-3: Refusal handback after restart must release the temporary relinked seat in memory and Postgres.
+			if _, stillActive := h.LinkState(pane); stillActive {
+				t.Fatal("temporary relinked seat remained active after refusal handback")
+			}
+			h.Restart()
+			if _, stillActive := h.LinkState(pane); stillActive {
+				t.Fatal("temporary relinked seat remained active in Postgres after second restart")
+			}
+			for range 2 {
+				if msgs := h.SupervisorMessages(); len(msgs) != 1 || !strings.Contains(msgs[0], got.Answer) {
+					t.Fatalf("supervisor didn't receive handback once: %v", msgs)
+				}
+			}
+		})
+	}
+	// P1-3: Controlled relink verifies full generation credentials under the write lock (zero writes/wakes on stale races).
+	for _, race := range []string{"dismissed-after-read", "same-task-relinked-and-released", "other-task-relinked-and-released"} {
+		t.Run("released-agy-controlled-relink/stale-race-"+race, func(t *testing.T) {
+			h := setup(t, pane)
+			h.SetLink(t, pane, false)
+			stopped := row(entityA, pane)
+			stopped.Status, stopped.State = proto.StatusOffline, ""
+			stopped.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopIdle}
+			h.List(stopped)
+			effects := noAGYEffects(t, h)
+			var expectedAt time.Time
+			err := h.StaleRelinkAttempt(t, pane, stopped, func() {
+				switch race {
+				case "dismissed-after-read":
+					w := httptest.NewRecorder()
+					h.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/api/v1/todos/"+h.TodoID+"/agents/box/"+pane, nil))
+					if w.Code != http.StatusOK {
+						t.Fatalf("dismiss %s: HTTP %d %s", pane, w.Code, w.Body)
+					}
+				case "same-task-relinked-and-released":
+					h.SetLink(t, pane, true)
+					expectedAt, _ = h.LinkState(pane)
+					h.SetLink(t, pane, false)
+				case "other-task-relinked-and-released":
+					other := h.OtherTask(t)
+					h.SetTaskLink(t, other, pane, true)
+					h.SetTaskLink(t, other, pane, false)
+				}
+			})
+			if !errors.Is(err, agentdelivery.ErrDecisionResumePending) {
+				t.Fatalf("stale relink (%s) = %v, want ErrDecisionResumePending", race, err)
+			}
+			if effects.Load() != 0 {
+				t.Fatalf("stale relink (%s) contacted node %d times, want 0", race, effects.Load())
+			}
+			afterAt, active := h.LinkState(pane)
+			if active {
+				t.Fatalf("stale relink (%s) wrote an active link at %v", race, afterAt)
+			}
+			if race == "same-task-relinked-and-released" && !afterAt.Truncate(time.Microsecond).Equal(expectedAt.Truncate(time.Microsecond)) {
+				t.Fatalf("stale relink overwrote newer released generation: got=%v want=%v", afterAt, expectedAt)
+			}
+			if race == "dismissed-after-read" && !afterAt.IsZero() {
+				t.Fatalf("dismissed link should remain absent from ownerAnswerLink, got %v", afterAt)
+			}
+		})
+	}
+	// P1-4: Same AGY entity claimed on another task by its native ID (active or released) blocks old pane relink and RPCs.
+	for _, release := range []bool{false, true} {
+		mode := "active"
+		if release {
+			mode = "released"
+		}
+		t.Run("released-agy-controlled-relink/native-id-claimed-other-task-"+mode, func(t *testing.T) {
+			h := setup(t, pane)
+			h.SetLink(t, pane, false)
+			stopped := row(entityA, pane)
+			stopped.Status, stopped.State = proto.StatusOffline, ""
+			stopped.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopIdle}
+			h.List(stopped)
+			effects := noAGYEffects(t, h)
+			err := h.StaleRelinkAttempt(t, pane, stopped, func() {
+				time.Sleep(2 * time.Millisecond)
+				other := h.OtherTask(t)
+				h.SetTaskLink(t, other, entityA, true)
+				if release {
+					h.SetTaskLink(t, other, entityA, false)
+				}
+			})
+			if !errors.Is(err, agentdelivery.ErrDecisionResumePending) {
+				t.Fatalf("native-id cross-task claim (%s) = %v, want ErrDecisionResumePending", mode, err)
+			}
+			if effects.Load() != 0 {
+				t.Fatalf("native-id cross-task claim (%s) contacted node %d times, want 0", mode, effects.Load())
+			}
+			if _, active := h.LinkState(pane); active {
+				t.Fatalf("native-id cross-task claim (%s) wrote an active pane link", mode)
+			}
+			// End-to-end answer also writes no link, sends no wake/RPC, and does not hand back to supervisor.
+			if code, body := h.Answer(); code != http.StatusAccepted {
+				t.Fatalf("answer after native-id cross-task claim (%s) = HTTP %d: %s", mode, code, body)
+			}
+			if _, active := h.LinkState(pane); active {
+				t.Fatalf("answer wrote an active pane link after native-id cross-task claim (%s)", mode)
+			}
+			if effects.Load() != 0 {
+				t.Fatalf("answer contacted node %d times after native-id cross-task claim (%s)", effects.Load(), mode)
+			}
+			if msgs := h.SupervisorMessages(); len(msgs) != 0 {
+				t.Fatalf("native-id cross-task claim (%s) handed back to supervisor: %v", mode, msgs)
+			}
+		})
+		t.Run("active-pane-blocked-before-rpc/native-id-claimed-other-task-"+mode, func(t *testing.T) {
+			h := setup(t, pane)
+			effects := noAGYEffects(t, h)
+			time.Sleep(2 * time.Millisecond)
+			other := h.OtherTask(t)
+			h.SetTaskLink(t, other, entityA, true)
+			if release {
+				h.SetTaskLink(t, other, entityA, false)
+			}
+			live := row(entityA, pane)
+			live.Status, live.State = proto.StatusWorking, proto.StateWorking
+			h.List(live)
+			if code, body := h.Answer(); code != http.StatusAccepted {
+				t.Fatalf("live send after native-id cross-task claim (%s) = HTTP %d: %s", mode, code, body)
+			}
+			if effects.Load() != 0 {
+				t.Fatalf("active pane sent %d RPCs after native-id cross-task claim (%s)", effects.Load(), mode)
+			}
+			if msgs := h.SupervisorMessages(); len(msgs) != 0 {
+				t.Fatalf("active pane handed back to supervisor after native-id cross-task claim (%s): %v", mode, msgs)
+			}
+		})
+	}
+	// P1-4: Native AGY refusal hands back once even when a released historical same-machine peer is still running.
+	t.Run("unlisted-native-agy-refusal-ignores-released-same-machine-peer", func(t *testing.T) {
+		h := setup(t, entityA)
+		h.SetLink(t, entityB, true)
+		h.SetLink(t, entityB, false) // released historical peer on the same machine
+		effects := noAGYEffects(t, h)
+		h.List()
+		if code, body := h.Answer(); code != http.StatusAccepted {
+			t.Fatalf("unlisted native answer status = %d: %s", code, body)
+		}
+		original := h.Receipt()
+		if original == nil || !original.BindingPending || original.ProbeSession != entityA || effects.Load() != 0 {
+			t.Fatalf("unexpected initial receipt: %+v", original)
+		}
+		h.Restart()
+		refused := row(entityA, "")
+		refused.Status, refused.State = proto.StatusOffline, ""
+		refused.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopUser}
+		peerB := row(entityB, "")
+		peerB.Status, peerB.State = proto.StatusWorking, proto.StateWorking
+		h.List(refused, peerB)
+		for range 2 {
+			if err := h.Retry(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r := h.Receipt()
+		if r == nil || r.Delivery != "none" || r.ProbeID != original.ProbeID || r.ProbeSession != entityA ||
+			string(r.Resume.Entity) != entityA || !r.ProbeLinkedAt.Equal(original.ProbeLinkedAt) || r.BindingPending || effects.Load() != 0 {
+			t.Fatalf("released same-machine peer blocked refusal handback: %+v effects=%d", r, effects.Load())
+		}
+		for range 2 {
+			if msgs := h.SupervisorMessages(); len(msgs) != 1 || !strings.Contains(msgs[0], r.Answer) {
+				t.Fatalf("supervisor didn't receive original handback once: %v", msgs)
+			}
 		}
 	})
 

@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
@@ -51,6 +50,11 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 	if current, ok := s.openTodoOfAgent(am.ID, c.SessionID); ok && current.ID != t.ID {
 		return preflight(agentdelivery.MarkResumePreflight(fmt.Errorf("%s is already active on another open task %s", agentLabel(c), current.ID)))
 	}
+	if entity != "" && entity != c.SessionID {
+		if current, ok := s.openTodoOfAgent(am.ID, entity); ok && current.ID != t.ID {
+			return FeedItem{}, false, agentdelivery.ErrDecisionResumePending
+		}
+	}
 	if current, ok := s.todoNow(t.ID); ok {
 		if active := s.otherRunningOwnerAnswerAgent(ctx, current, c); active != nil {
 			return FeedItem{}, false, agentdelivery.MarkResumePreflight(fmt.Errorf("%w: %s/%s", errOwnerAnswerActiveAgent,
@@ -58,15 +62,16 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 		}
 	}
 	if _, open := s.openTodoOfAgent(am.ID, c.SessionID); !open {
-		relinkedAt, relinkErr := s.relinkAgentForOwnerAnswer(ctx, t, c, link)
+		relinkedAt, relinkErr := s.relinkAgentForOwnerAnswer(ctx, t, c, link, entity)
 		if relinkErr != nil {
 			return preflight(relinkErr)
 		}
 		link.LinkedAt, link.ReleasedAt = relinkedAt, nil
-		ctx = s.withDecisionLink(ctx, t.ID, c, link)
+		ctx = agentdelivery.WithTemporaryDecisionLink(s.withDecisionLink(ctx, t.ID, c, link), relinkedAt)
 		defer func() {
-			if err != nil && !answer.startSucceeded && !answerResumeUncertain(err) {
-				s.rollbackResumeTodo(context.WithoutCancel(ctx), t.ID, am.ID, c.SessionID, relinkedAt)
+			if err != nil && !answer.startSucceeded && !answerResumeUncertain(err) &&
+				!(errors.Is(err, agentdelivery.ErrDecisionResumePending) && agentdelivery.DecisionProbeRetainsLink(ctx, relinkedAt)) {
+				_ = s.rollbackResumeTodo(context.WithoutCancel(ctx), t.ID, am.ID, c.SessionID, relinkedAt)
 			}
 		}()
 	}
@@ -84,6 +89,9 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 	}
 	if entity != c.SessionID && agentdelivery.HasDecisionProbe(ctx) {
 		answer.guard = func() error {
+			if !s.verifyDecisionEntityOwned(t.ID, c.MachineID, c.SessionID, entity, link.LinkedAt) {
+				return agentdelivery.ErrDecisionResumePending
+			}
 			if _, found := agentdelivery.OriginalDecisionSession(s.decisionRecipientSessions(ctx, c.MachineID), c.MachineID, c.SessionID, entity); !found {
 				return agentdelivery.ErrDecisionResumePending
 			}
@@ -107,16 +115,7 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 }
 
 func (s *Service) checkAnswerResumeGuard(id string, guard func(Todo) bool) error {
-	if guard != nil {
-		cur, ok := s.todoNow(id)
-		if !ok {
-			return db.ErrTodoNotFound
-		}
-		if !guard(cur) {
-			return db.ErrTodoCompleted
-		}
-	}
-	return nil
+	return agentdelivery.CheckTodoGuard(guard, func() (Todo, bool) { return s.todoNow(id) })
 }
 
 // ownerAnswerResumeCandidate resolves the latest non-dismissed task link even after release or omission.
@@ -140,19 +139,12 @@ func ownerAnswerLink(t Todo, c proto.Session) (TodoAgent, bool) {
 	}, sessionNamesID)
 }
 
-func decisionAddressLinked(t Todo, c proto.Session, matches func(time.Time) bool) bool {
-	a, ok := ownerAnswerLink(t, c)
-	return ok && a.active() && matches(a.LinkedAt)
-}
-
 func (s *Service) withDecisionLink(ctx context.Context, id string, c proto.Session, a TodoAgent) context.Context {
 	if !agentdelivery.IsAGYDecisionAddress(c.SessionID) || !agentdelivery.HasDecisionProbe(ctx) {
 		return ctx
 	}
-	address := proto.Session{SessionID: c.SessionID, MachineID: c.MachineID}
-	return agentdelivery.WithDecisionLink(ctx, a.LinkedAt, func() bool {
-		t, _ := s.todoNow(id)
-		return decisionAddressLinked(t, address, func(at time.Time) bool { return rolepipeline.SameLinkTime(a.LinkedAt, at) })
+	return agentdelivery.WithDecisionLink(ctx, a.LinkedAt, func(entity string) bool {
+		return s.verifyDecisionEntityOwned(id, c.MachineID, c.SessionID, entity, a.LinkedAt)
 	}, s.decisionRecipientSessions)
 }
 
@@ -162,19 +154,17 @@ func (s *Service) rememberUnlistedDecision(ctx context.Context, t Todo, text str
 	if !ok || !agentdelivery.HasDecisionProbe(ctx) {
 		return nil
 	}
-	i := slices.IndexFunc(t.Agents, func(a TodoAgent) bool { return a.active() && agentdelivery.IsAGYDecisionAddress(a.SessionID) })
-	if i < 0 {
-		return nil
-	}
-	a := t.Agents[i]
-	address := proto.Session{MachineID: a.MachineID, SessionID: a.SessionID}
-	ctx = s.withDecisionLink(ctx, t.ID, address, a)
-	return cmp.Or(agentdelivery.PrepareDecisionRecipient(ctx, address, decisionSendClientMsgID(t.ID, at, address.SessionID, text)), agentdelivery.ErrDecisionResumePending)
+	return agentdelivery.PrepareUnlistedDecision(t.Agents,
+		func(a TodoAgent) (string, string, bool) {
+			return a.MachineID, a.SessionID, a.active() && agentdelivery.IsAGYDecisionAddress(a.SessionID)
+		},
+		func(a TodoAgent, addr proto.Session) context.Context { return s.withDecisionLink(ctx, t.ID, addr, a) },
+		func(sid string) string { return decisionSendClientMsgID(t.ID, at, sid, text) })
 }
 
 func (s *Service) otherRunningOwnerAnswerAgent(ctx context.Context, t Todo, c proto.Session) *TodoAgent {
 	idx, ok := agentdelivery.OtherRunningAgent(t.Agents, c,
-		func(a TodoAgent) (string, string, bool) { return a.MachineID, a.SessionID, a.DismissedAt != nil },
+		func(a TodoAgent) (string, string, bool) { return a.MachineID, a.SessionID, !a.active() },
 		sessionNamesID, func(mid, sid string) (proto.Session, bool) {
 			row, _, ok := s.resolveTaskSession(ctx, mid, sid)
 			return row, ok
@@ -185,7 +175,7 @@ func (s *Service) otherRunningOwnerAnswerAgent(ctx context.Context, t Todo, c pr
 	return &t.Agents[idx]
 }
 
-func (s *Service) relinkAgentForOwnerAnswer(ctx context.Context, t Todo, c proto.Session, link TodoAgent) (time.Time, error) {
+func (s *Service) relinkAgentForOwnerAnswer(ctx context.Context, t Todo, c proto.Session, link TodoAgent, entity string) (time.Time, error) {
 	if err := othersTask(c, t, t.Origin); err != nil || t.DoneAt != nil {
 		return time.Time{}, cmp.Or(err, db.ErrTodoCompleted)
 	}
@@ -195,18 +185,47 @@ func (s *Service) relinkAgentForOwnerAnswer(ctx context.Context, t Todo, c proto
 	var relinkedAt time.Time
 	err := s.linkTodoAgentMembership(ctx, t.ID, c.MachineID, c.SessionID, link.Title, link.Cwd, cmp.Or(c.Agent, link.Agent), "", "answer_resume", "resume", todoAgentLinkMode{
 		beforeWrite: func() error {
-			cur, open := s.openTodoOfAgent(c.MachineID, c.SessionID)
-			if !open {
-				return nil
+			if cur, open := s.openTodoOfAgent(c.MachineID, c.SessionID); open {
+				if cur.ID != t.ID {
+					return agentdelivery.MarkResumePreflight(fmt.Errorf("%s is already active on another open task %s", agentLabel(c), cur.ID))
+				}
+				return agentdelivery.ErrDecisionResumePending
 			}
-			if cur.ID != t.ID {
-				return agentdelivery.MarkResumePreflight(fmt.Errorf("%s is already active on another open task %s", agentLabel(c), cur.ID))
-			}
-			return agentdelivery.ErrDecisionResumePending
+			return s.verifyOwnerAnswerRelinkLocked(t.ID, c.MachineID, c.SessionID, entity, link)
 		},
 		linkedAt: &relinkedAt,
 	})
 	return relinkedAt, err
+}
+
+func (s *Service) verifyOwnerAnswerRelinkLocked(todoID, mid, sid, entity string, want TodoAgent) error {
+	s.todos.mu.RLock()
+	defer s.todos.mu.RUnlock()
+	cur := s.todos.todos[todoID]
+	var curLinks []TodoAgent
+	if cur != nil {
+		curLinks = cur.Agents
+	}
+	return agentdelivery.VerifyRelinkGeneration(mid, sid, entity, want.MachineID, want.SessionID, cur != nil, cur != nil && cur.DoneAt != nil,
+		curLinks, want.LinkedAt, want.ReleasedAt, want.DismissedAt,
+		func(v func(bool, []TodoAgent) bool) { s.visitOtherTodosLocked(todoID, v) }, todoLinkMeta)
+}
+func (s *Service) verifyDecisionEntityOwned(todoID, mid, sid, entity string, wantLinkedAt time.Time) bool {
+	s.todos.mu.RLock()
+	defer s.todos.mu.RUnlock()
+	cur := s.todos.todos[todoID]
+	return cur != nil && agentdelivery.VerifyDecisionEntityOwned(mid, sid, entity, wantLinkedAt, cur.DoneAt == nil, cur.Agents,
+		func(v func(bool, []TodoAgent) bool) { s.visitOtherTodosLocked(todoID, v) }, todoLinkMeta)
+}
+func (s *Service) visitOtherTodosLocked(skip string, visit func(bool, []TodoAgent) bool) {
+	for oid, other := range s.todos.todos {
+		if oid != skip && !visit(other.DoneAt == nil, other.Agents) {
+			return
+		}
+	}
+}
+func todoLinkMeta(a TodoAgent) (string, string, time.Time, *time.Time, *time.Time) {
+	return a.MachineID, a.SessionID, a.LinkedAt, a.ReleasedAt, a.DismissedAt
 }
 
 func (s *Service) preflightUnlistedRefusal(ctx context.Context, t Todo, a *acceptAsk, r *decisionAnswerReceipt) error {

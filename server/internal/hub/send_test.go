@@ -3,7 +3,6 @@ package hub
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -395,29 +394,25 @@ func TestSendOnceRPCLimitsEnforceInboundRejectVsOversizedReply(t *testing.T) {
 type hubManagerDeletionFaultStore struct {
 	assistant.Store
 	clientoptest.DeletionFault
-}
-
-func (*hubManagerDeletionFaultStore) PutConversationDeletion(context.Context, string, string, json.RawMessage) error {
-	return errors.New("unexpected deletion write")
-}
-func (*hubManagerDeletionFaultStore) ConversationDeletedID(context.Context, string) (bool, error) {
-	return false, nil
-}
-func (s *hubManagerDeletionFaultStore) ConversationDeletion(context.Context, string, string) (json.RawMessage, bool, error) {
-	return nil, false, s.DeletionFault.Check()
+	clientoptest.LogicalFault
 }
 
 type hubManagerCountingDevices struct {
 	*mirrorDevices
-	calls  atomic.Int32
-	onCall func()
+	calls    atomic.Int32
+	failOnce atomic.Bool
+	onCall   func()
 }
 
+func (d *hubManagerCountingDevices) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
+	if out, ok := clientoptest.HandleManagerNodeCall(method); ok {
+		return out, nil
+	}
+	return d.mirrorDevices.CallNode(ctx, id, method, params)
+}
 func (d *hubManagerCountingDevices) Request(ctx context.Context, method string, params json.RawMessage) (any, bool, error) {
 	if method == devicewire.MethodCall {
-		d.calls.Add(1)
-		d.onCall()
-		return json.RawMessage(`{"ok":true}`), true, nil
+		return clientoptest.HandleManagerDeviceCall(params, &d.calls, &d.failOnce, d.onCall)
 	}
 	return d.mirrorDevices.Request(ctx, method, params)
 }
@@ -434,9 +429,10 @@ func TestSendOnceRealManagerDeletionReadErrorRecoversSameKey(t *testing.T) {
 	dialAssistantWithStore(t, h, srv.URL, false, st, func(o *assistant.BusOptions) { o.Devices = devs })
 	setBusNodeReady(h)
 	m := h.newManagedMachine(MachineConfig{ID: "box"})
+	m.online = true
 	registerMachine(h, m)
 	clientoptest.CheckSendOnceManagerDeletionFault(t, func(params map[string]any) error {
 		_, err := h.sendOnce(t.Context(), m, "session.send", params, "")
 		return err
-	}, &st.FailPre, &st.FailPost, &st.Dispatched, &devs.calls)
+	}, &st.FailPre, &st.FailPost, &st.Dispatched, &st.LogicalFault, &devs.failOnce, &devs.calls)
 }

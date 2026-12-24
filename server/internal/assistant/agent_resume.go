@@ -243,7 +243,7 @@ func (s *Service) reopenAndResumeTodo(ctx context.Context, machine, self string,
 }
 
 // rollbackResumeTodo undoes a controlled re-link when the send did not happen; when linkedAt is given, only that generation is released.
-func (s *Service) rollbackResumeTodo(ctx context.Context, todoID, mid, sid string, linkedAt ...time.Time) {
+func (s *Service) rollbackResumeTodo(ctx context.Context, todoID, mid, sid string, linkedAt ...time.Time) error {
 	now := time.Now().UTC()
 	s.todos.writing.Lock()
 	if len(linkedAt) > 0 {
@@ -255,12 +255,14 @@ func (s *Service) rollbackResumeTodo(ctx context.Context, todoID, mid, sid strin
 		s.todos.mu.RUnlock()
 		if !matched {
 			s.todos.writing.Unlock()
-			return
+			return nil
 		}
 	}
 	if st, ok := s.todoDB().(todoAgentReleaser); ok {
 		if err := st.ReleaseTodoAgent(ctx, todoID, mid, sid, now); err != nil {
+			s.todos.writing.Unlock()
 			s.logf("resume todo %s: rollback release: %v", todoID, err)
+			return err
 		}
 	}
 	s.todos.mu.Lock()
@@ -279,6 +281,7 @@ func (s *Service) rollbackResumeTodo(ctx context.Context, todoID, mid, sid strin
 	s.linksChanged(ctx)
 	s.todosChanged(ctx)
 	s.logf("resume todo %s: rolled back the re-link of %s/%s", todoID, mid, short(sid))
+	return nil
 }
 
 func eventMayResume(c proto.Session) error { return taskapp.EventMayResume(c, agentLabel(c)) }

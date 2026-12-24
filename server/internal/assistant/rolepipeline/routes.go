@@ -40,7 +40,6 @@ type RouteHost interface {
 	MarkReview(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error
 	Save(ctx context.Context, p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error)
 	ApplyReceipt(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected *assistantwire.RolePipeline, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error)
-	Resume(ctx context.Context, todoID string, now time.Time) (*assistantwire.RolePipeline, error)
 	CollaborationRoles(ctx context.Context) []assistantwire.CollaborationRole
 	PersonalAgents(ctx context.Context) []assistantwire.RolePersonalAgent
 	CurrentMachine(todoID string) string
@@ -281,13 +280,8 @@ func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
 			writeError(w, r, err)
 			return
 		}
-		id := r.PathValue("id")
-		if !s.TodoOpen(ctx, id) {
-			apierr.WriteCode(w, http.StatusConflict, "todo_not_open", errors.New("the to-do is not open"))
-			return
-		}
-		now := time.Now()
-		p, err := s.Resume(ctx, id, now)
+		id, now := r.PathValue("id"), time.Now()
+		p, err := Resume(ctx, s, id, now)
 		if err != nil {
 			writeError(w, r, err)
 			return

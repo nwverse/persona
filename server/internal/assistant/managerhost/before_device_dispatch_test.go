@@ -43,3 +43,23 @@ func TestBeforeDeviceDispatch(t *testing.T) {
 		t.Fatalf("unknown delivery error must not become not_dispatched: %v", unknown)
 	}
 }
+
+func TestFinishLogicalError(t *testing.T) {
+	pre := FinishLogicalError(errors.New("lease lost"), false, false)
+	if !errors.Is(pre, rpc.ErrNotSent) || !buswire.NotDispatched(DispatchError(t.Context(), pre)) {
+		t.Fatalf("pre-dispatch no-side-effect error = %v, want not_dispatched", pre)
+	}
+	post := FinishLogicalError(errors.New("transport lost"), true, false)
+	if errors.Is(post, rpc.ErrNotSent) || buswire.NotDispatched(DispatchError(t.Context(), post)) {
+		t.Fatalf("post-dispatch error must stay unknown: %v", post)
+	}
+	nested := rpc.NotSent(&rpc.Error{
+		Code:    rpc.CodeLimitExceeded,
+		Message: "inbound limit",
+		Data:    json.RawMessage(`{"delivered":"none","not_dispatched":true}`),
+	})
+	afterSideEffect := FinishLogicalError(nested, false, true)
+	if errors.Is(afterSideEffect, rpc.ErrNotSent) || buswire.NotDispatched(afterSideEffect) || buswire.NotDispatched(DispatchError(t.Context(), afterSideEffect)) {
+		t.Fatalf("nested not_dispatched after side effect must stay unknown: %v", afterSideEffect)
+	}
+}

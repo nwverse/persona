@@ -745,42 +745,153 @@ func hotSwapMatches(swap assistantwire.RolePipelineHotSwap, targetIdx int, in as
 		swap.Runtime == in.Runtime && swap.Model == in.Model && swap.Launcher == in.Launcher && swap.Reason == hotSwapReason(in.Reason)
 }
 
+type resumeSnapshot struct {
+	createdAt    time.Time
+	current      int
+	reworkRounds int
+	blockedAt    time.Time
+	stageID      assistantwire.RolePipelineStageID
+	verifyGen    int
+}
+
+func observedResumeSnapshot(p *assistantwire.RolePipeline) resumeSnapshot {
+	snap := resumeSnapshot{createdAt: p.CreatedAt, current: p.Current, reworkRounds: p.ReworkRounds, blockedAt: p.BlockedAt}
+	if p.Current >= 0 && p.Current < len(p.Stages) {
+		snap.stageID, snap.verifyGen = p.Stages[p.Current].ID, p.Stages[p.Current].VerifyGeneration
+	}
+	return snap
+}
+
 // Resume reopens a blocked/needs_user pipeline (granting an extra rework round if exhausted, or retrying the current
-// stage) and dispatches the target stage.
-func Resume(ctx context.Context, h ManagerHost, todoID string, now time.Time) (*assistantwire.RolePipeline, error) {
-	for attempt := 0; attempt < 4; attempt++ {
-		p, err := h.Load(ctx, todoID)
+// stage), atomically persists retired seat credentials and a durable pending dispatch obligation under a stable key,
+// and settles only after controlled redispatch succeeds.
+func Resume(ctx context.Context, host RecoverHost, todoID string, now time.Time) (*assistantwire.RolePipeline, error) {
+	lang := host.Lang(ctx)
+	key := string(proto.NewStartIdempotencyKey(now))
+	effectKey := string(proto.NewStartIdempotencyKey(now))
+	var pinned *resumeSnapshot
+	var saved *assistantwire.RolePipeline
+	var op assistantwire.RolePipelineRecoveryOp
+	committed := false
+	for attempt := 0; attempt < 8; attempt++ {
+		p, err := host.Load(ctx, todoID)
 		if err != nil {
 			return nil, err
 		}
 		if p == nil {
-			return nil, ErrNotFound
+			return nil, recoveryNotFoundErr(lang)
+		}
+		snap := observedResumeSnapshot(p)
+		if pinned == nil {
+			pinned = &snap
+		} else if *pinned != snap {
+			return nil, recoveryStaleErr(lang)
+		}
+		facts := host.TaskFacts(ctx, todoID)
+		if facts.ReadFailed {
+			return nil, localizeRecoveryError(ErrTaskFactsUnavailable, lang)
+		}
+		if !p.ArchivedAt.IsZero() || taskFactsClosed(facts) || facts.Waiting || facts.OwnerHeld || facts.DecisionOpen || facts.StartFailed {
+			return nil, actionNotAllowedErr(lang)
 		}
 		next := Clone(p)
-		rework, err := PrepareResume(next, now)
-		if err != nil {
+		if _, err := PrepareResume(next, now); err != nil {
 			return nil, err
 		}
-		saved, err := h.Save(ctx, next, p.Revision, now)
+		op = assistantwire.RolePipelineRecoveryOp{
+			Key: key, Action: assistantwire.RolePipelineRecoveryActionRetryStage, Revision: next.Revision,
+			At: now, Pending: true, DocCreatedAt: next.CreatedAt, EffectKey: effectKey,
+			StageIndex: next.Current, StageID: next.Stages[next.Current].ID,
+			ReworkRounds: next.ReworkRounds, StageGeneration: next.Stages[next.Current].VerifyGeneration,
+		}
+		if ss, ok := StageSessionFor(next, next.Current); ok {
+			op.MachineID, op.SessionID = ss.MachineID, ss.SessionID
+		}
+		recordPendingRecovery(next, op)
+		saved, err = host.Save(ctx, next, p.Revision, now)
 		if errors.Is(err, ErrConflict) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		if !rework && p.Current >= 0 && p.Current < len(p.Stages) && len(p.Stages[p.Current].VerifySeats) > 0 {
-			dh := h.Delivery(todoID)
-			_ = ReleaseRetiredSeats(ctx, dh, p.Stages[p.Current].VerifySeats, func(seat assistantwire.RolePipelineVerifySeat) error {
-				dh.Release(ctx, seat.MachineID, seat.SessionID)
-				return nil
-			})
-		}
-		if err := h.Dispatch(ctx, todoID, saved); err != nil {
-			return saved, fmt.Errorf("pipeline resumed, but the stage could not be dispatched: %w", err)
-		}
-		return saved, nil
+		committed = true
+		break
 	}
-	return nil, ErrConflict
+	if !committed {
+		return nil, recoveryConflictErr(lang)
+	}
+	if len(saved.RetiredSeats) > 0 {
+		var err error
+		saved, err = reconcileRetiredSeats(ctx, host, todoID, saved, now)
+		if err != nil {
+			return nil, localizeRecoveryError(err, lang)
+		}
+	}
+	var claimed *assistantwire.RolePipeline
+	var err error
+	for range 4 {
+		claimed, err = claimRecoveryOp(ctx, host, todoID, op, now)
+		if !errors.Is(err, ErrConflict) {
+			break
+		}
+	}
+	if err != nil {
+		return nil, localizeRecoveryError(err, lang)
+	}
+	final, _, err := finishRecoveryOp(ctx, host, todoID, op.Key, claimed, now, lang, true)
+	if err == nil {
+		return final, nil
+	}
+	if errors.Is(err, ErrConflict) {
+		if settled, ok, werr := waitAsyncResumeStart(ctx, host, todoID, op, now, lang); ok || werr != nil {
+			return settled, werr
+		}
+	}
+	return nil, err
+}
+
+func waitAsyncResumeStart(ctx context.Context, host RecoverHost, todoID string, op assistantwire.RolePipelineRecoveryOp, now time.Time, lang string) (*assistantwire.RolePipeline, bool, error) {
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for {
+		cur, err := host.Load(ctx, todoID)
+		if err != nil || cur == nil {
+			return nil, false, err
+		}
+		idx := recoveryOpIndex(cur, op)
+		if idx < 0 {
+			return nil, false, nil
+		}
+		curOp := cur.RecoveryOps[idx]
+		if !curOp.Pending {
+			if curOp.Stale {
+				return nil, true, recoveryStaleErr(lang)
+			}
+			if !curOp.DeliveredAt.IsZero() && curOp.DeliveredSession != "" {
+				return cur, true, nil
+			}
+			return nil, false, nil
+		}
+		if !curOp.DeliveredAt.IsZero() && curOp.DeliveredSession != "" {
+			if claimed, cerr := claimRecoveryOp(ctx, host, todoID, curOp, now); cerr == nil {
+				if final, _, ferr := finishRecoveryOp(ctx, host, todoID, op.Key, claimed, now, lang, true); ferr == nil {
+					return final, true, nil
+				}
+			}
+			return cur, true, nil
+		}
+		if !awaitingStageReceipt(cur, curOp) || cur.Delivery == nil || cur.Delivery.Target.SessionID != "" {
+			return nil, false, nil
+		}
+		if time.Now().After(deadline) {
+			return cur, true, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
 }
 
 // CreateDocument validates, stores and dispatches a new pipeline document.

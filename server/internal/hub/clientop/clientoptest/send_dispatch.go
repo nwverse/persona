@@ -9,8 +9,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -155,10 +158,10 @@ func CheckSendOnceRPCLimitsEnforce(t *testing.T, makeSend func(*testing.T, rpc.L
 	})
 }
 
-// CheckSendOnceManagerDeletionFault verifies a real Manager's pre-device deletion lookup error
-// releases the Hub key for same-key recovery, while a post-device recheck error stays unknown.
+// CheckSendOnceManagerDeletionFault verifies a real Manager's pre-device deletion lookup error,
+// second-hop logical conversation read/lease errors, and post-device failures against Hub sendOnce.
 func CheckSendOnceManagerDeletionFault(t *testing.T, send func(map[string]any) error,
-	failPre, failPost, dispatched *atomic.Bool, calls *atomic.Int32) {
+	failPre, failPost, dispatched *atomic.Bool, logical *LogicalFault, failDeviceOnce *atomic.Bool, calls *atomic.Int32) {
 	t.Helper()
 	failPre.Store(true)
 	params1 := map[string]any{"session_id": "s1", "client_msg_id": "mgr-pre-err-1", "text": "nudge"}
@@ -187,6 +190,257 @@ func CheckSendOnceManagerDeletionFault(t *testing.T, send func(map[string]any) e
 	if calls.Load() != 2 {
 		t.Fatalf("device calls after post-device error = %d, want 2", calls.Load())
 	}
+
+	// Second-hop logical conversation read error before any device call must release the Hub key (0->1 recovery).
+	before := calls.Load()
+	logical.FailRead.Store(true)
+	params3 := map[string]any{"session_id": "s1", "client_msg_id": "mgr-logical-read-1", "text": "nudge"}
+	if err := send(params3); err == nil || !errors.Is(err, rpc.ErrNotSent) {
+		t.Fatalf("second-hop logical read error = %v, want ErrNotSent", err)
+	}
+	if calls.Load() != before {
+		t.Fatalf("device calls on logical read error = %d, want %d", calls.Load(), before)
+	}
+	if err := send(params3); err != nil {
+		t.Fatalf("same-key retry after logical read recovery failed: %v", err)
+	}
+	if calls.Load() != before+1 {
+		t.Fatalf("device calls after logical read recovery = %d, want %d", calls.Load(), before+1)
+	}
+
+	// Second-hop pre-dispatch lease DB read error must also release the key, while post-dispatch failure stays unknown.
+	logical.SetConv(&db.LogicalConversation{
+		MachineID: "box", SessionID: "s1", Epoch: 1,
+		Segments: []logwire.Segment{{ID: "seg1", MachineID: "box", SessionID: "phys-1", Ordinal: 1, State: "active"}},
+	})
+	defer logical.SetConv(nil)
+	before = calls.Load()
+	logical.FailLease.Store(true)
+	params4 := map[string]any{"session_id": "s1", "client_msg_id": "mgr-logical-lease-1", "text": "nudge"}
+	if err := send(params4); err == nil || !errors.Is(err, rpc.ErrNotSent) {
+		t.Fatalf("pre-dispatch logical lease error = %v, want ErrNotSent", err)
+	}
+	if calls.Load() != before {
+		t.Fatalf("device calls on logical lease error = %d, want %d", calls.Load(), before)
+	}
+	if err := send(params4); err != nil {
+		t.Fatalf("same-key retry after logical lease recovery failed: %v", err)
+	}
+	if calls.Load() != before+1 {
+		t.Fatalf("device calls after logical lease recovery = %d, want %d", calls.Load(), before+1)
+	}
+
+	before = calls.Load()
+	failDeviceOnce.Store(true)
+	params5 := map[string]any{"session_id": "s1", "client_msg_id": "mgr-logical-post-1", "text": "nudge"}
+	if err := send(params5); err == nil || errors.Is(err, rpc.ErrNotSent) {
+		t.Fatalf("post-dispatch logical error = %v, want non-NotSent error", err)
+	}
+	if err := send(params5); rpcCode(err) != assistantwire.CodeChannelSendInDoubt {
+		t.Fatalf("same-key retry after post-dispatch logical error = %v, want %s", err, assistantwire.CodeChannelSendInDoubt)
+	}
+	if calls.Load() != before+1 {
+		t.Fatalf("device calls after post-dispatch logical error = %d, want %d", calls.Load(), before+1)
+	}
+
+	// P1-1: Lease expires before physical admission (zero device calls, no side effects) -> not_dispatched + 0->1 recovery.
+	before = calls.Load()
+	logical.ExpireLeaseOnce.Store(true)
+	params6 := map[string]any{"session_id": "s1", "client_msg_id": "mgr-logical-admit-lost-1", "text": "nudge"}
+	if err := send(params6); err == nil || !errors.Is(err, rpc.ErrNotSent) {
+		t.Fatalf("pre-admit expired lease error = %v, want ErrNotSent", err)
+	}
+	if calls.Load() != before {
+		t.Fatalf("device calls on pre-admit expired lease = %d, want %d", calls.Load(), before)
+	}
+	if err := send(params6); err != nil {
+		t.Fatalf("same-key retry after pre-admit expired lease failed: %v", err)
+	}
+	if calls.Load() != before+1 {
+		t.Fatalf("device calls after pre-admit lease recovery = %d, want %d", calls.Load(), before+1)
+	}
+
+	// P1-2: Zero-turn recovery persists a durable switch, then lease acquisition fails -> must stay unknown (not not_dispatched).
+	logical.SetConv(&db.LogicalConversation{
+		MachineID: "box", SessionID: "s1", Epoch: 2,
+		Segments: []logwire.Segment{
+			{ID: "seg1", MachineID: "box", SessionID: "phys-0", Ordinal: 1, State: "retired"},
+			{ID: "seg2", MachineID: "box", SessionID: "phys-vanished", Ordinal: 2, State: "active", Engine: "claude", Launcher: "claude"},
+		},
+	})
+	before = calls.Load()
+	swBefore := logical.SwitchWrites.Load()
+	logical.FailLease.Store(true)
+	params7 := map[string]any{"session_id": "s1", "client_msg_id": "mgr-logical-zero-turn-1", "text": "nudge"}
+	if err := send(params7); err == nil || errors.Is(err, rpc.ErrNotSent) {
+		t.Fatalf("lease failure after zero-turn switch write = %v, want non-NotSent unknown error", err)
+	}
+	if logical.SwitchWrites.Load() != swBefore+1 {
+		t.Fatalf("expected 1 durable zero-turn switch write, got %d", logical.SwitchWrites.Load()-swBefore)
+	}
+	if calls.Load() != before {
+		t.Fatalf("device send calls after zero-turn switch + lease failure = %d, want %d", calls.Load(), before)
+	}
+	if err := send(params7); rpcCode(err) != assistantwire.CodeChannelSendInDoubt {
+		t.Fatalf("same-key retry after zero-turn switch side effect = %v, want %s", err, assistantwire.CodeChannelSendInDoubt)
+	}
+	if calls.Load() != before {
+		t.Fatalf("device send calls after blocked retry = %d, want %d", calls.Load(), before)
+	}
+}
+
+// LogicalFault implements ports.LogicalConversationStore with controllable pre-dispatch read/lease faults.
+type LogicalFault struct {
+	mu              sync.Mutex
+	conv            *db.LogicalConversation
+	FailRead        atomic.Bool
+	FailLease       atomic.Bool
+	ExpireLeaseOnce atomic.Bool
+	SwitchWrites    atomic.Int32
+}
+
+// HandleManagerDeviceCall handles simulated manager-to-device calls for CheckSendOnceManagerDeletionFault.
+func HandleManagerDeviceCall(params json.RawMessage, calls *atomic.Int32, failOnce *atomic.Bool, onCall func()) (any, bool, error) {
+	var nc struct {
+		Method string `json:"method"`
+	}
+	if json.Unmarshal(params, &nc) == nil {
+		if raw, ok := HandleManagerNodeCall(nc.Method); ok {
+			return raw, true, nil
+		}
+	}
+	calls.Add(1)
+	onCall()
+	if failOnce.CompareAndSwap(true, false) {
+		return nil, true, errors.New("ambiguous transport failure after dispatch")
+	}
+	return json.RawMessage(`{"ok":true}`), true, nil
+}
+
+// HandleManagerNodeCall answers read-only probe methods used during zero-turn recovery switch tests.
+func HandleManagerNodeCall(method string) (json.RawMessage, bool) {
+	switch method {
+	case "assistant.segment.check":
+		return json.RawMessage(`{"registered":true,"engine":"claude","prepare":true}`), true
+	case "sessions.list":
+		return json.RawMessage(`{"sessions":[]}`), true
+	}
+	return nil, false
+}
+
+func (f *LogicalFault) SetConv(c *db.LogicalConversation) {
+	f.mu.Lock()
+	f.conv = c
+	f.mu.Unlock()
+}
+
+func (f *LogicalFault) LogicalConversation(_ context.Context, machine, sid string) (*db.LogicalConversation, error) {
+	if f.FailRead.CompareAndSwap(true, false) {
+		return nil, errors.New("transient logical conversation read error")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.conv != nil && f.conv.MachineID == machine && f.conv.SessionID == sid {
+		cp := *f.conv
+		return &cp, nil
+	}
+	return nil, nil
+}
+func (*LogicalFault) LogicalConversations(context.Context) ([]db.LogicalConversation, error) {
+	return nil, nil
+}
+func (*LogicalFault) AdoptConversationAliases(context.Context, string, string, string, string, string, []string) error {
+	return nil
+}
+func (f *LogicalFault) AcquireConversationLease(_ context.Context, req db.ConversationLeaseRequest) (*db.ConversationLease, *db.LogicalConversation, error) {
+	if f.FailLease.CompareAndSwap(true, false) {
+		return nil, nil, errors.New("transient logical lease read error")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.conv == nil {
+		return nil, nil, db.ErrConversationEpoch
+	}
+	cp := *f.conv
+	exp := time.Now().Add(time.Minute)
+	if f.ExpireLeaseOnce.CompareAndSwap(true, false) {
+		exp = time.Now().Add(-time.Second)
+	}
+	return &db.ConversationLease{
+		ID: "lease-1", Token: "tok-1", Machine: req.Machine, Session: req.Session,
+		Segment: "seg1", Epoch: cp.Epoch, Kind: req.Kind, ExpiresAt: exp,
+	}, &cp, nil
+}
+func (*LogicalFault) RenewConversationLease(context.Context, *db.ConversationLease, time.Duration) (time.Time, error) {
+	return time.Now().Add(time.Minute), nil
+}
+func (*LogicalFault) ReleaseConversationLease(context.Context, *db.ConversationLease) error {
+	return nil
+}
+func (f *LogicalFault) CheckConversationEpoch(_ context.Context, _, _ string, _ int64) (*db.LogicalConversation, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.conv, nil
+}
+func (f *LogicalFault) BeginConversationSwitch(_ context.Context, _, _ string, sw db.ConversationSwitch) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.conv != nil {
+		cp := sw
+		f.conv.Switch = &cp
+	}
+	f.SwitchWrites.Add(1)
+	return nil
+}
+func (*LogicalFault) ConversationSegmentDispatched(context.Context, string, string, string) (bool, error) {
+	return false, nil
+}
+func (*LogicalFault) MarkConversationSegmentDispatched(context.Context, string, string, string) error {
+	return nil
+}
+func (*LogicalFault) ConversationHistory(context.Context, string, string) (*db.ConversationHistory, error) {
+	return nil, nil
+}
+func (*LogicalFault) PutConversationPage(context.Context, db.ConversationPage) error { return nil }
+func (*LogicalFault) ConversationItems(context.Context, string, string, string, int, int, int, bool) ([]logwire.Item, error) {
+	return nil, nil
+}
+func (*LogicalFault) ConversationItem(context.Context, string, string, string, string) (*logwire.Item, error) {
+	return nil, nil
+}
+func (*LogicalFault) PutConversationSummary(context.Context, string, string, string, int64, string) error {
+	return nil
+}
+func (*LogicalFault) ConversationHistoryStats(context.Context) (db.ConversationHistoryStats, error) {
+	return db.ConversationHistoryStats{}, nil
+}
+func (*LogicalFault) PrepareConversationSegment(context.Context, string, string, string, logwire.Segment, db.SegmentRoute, int) error {
+	return nil
+}
+func (*LogicalFault) ActivateConversationSegment(context.Context, string, string, string, int64) error {
+	return nil
+}
+func (*LogicalFault) ConversationSwitch(context.Context, string, string, string) (*db.ConversationSwitch, error) {
+	return nil, nil
+}
+func (*LogicalFault) ObserveConversationSource(context.Context, string, string, string) error {
+	return nil
+}
+func (*LogicalFault) ObserveConversationRevision(context.Context, string, string, int64) error {
+	return nil
+}
+func (*LogicalFault) ConversationSegmentClosed(context.Context, string) error { return nil }
+func (*LogicalFault) EnqueueConversationInput(context.Context, string, string, string, int64, json.RawMessage) error {
+	return nil
+}
+func (*LogicalFault) ConversationInputReceipt(context.Context, string, string, string, json.RawMessage) (string, error) {
+	return "", nil
+}
+func (*LogicalFault) ClaimConversationInput(context.Context, string, string, int64) (*db.ConversationInput, error) {
+	return nil, nil
+}
+func (*LogicalFault) ResolveConversationInput(context.Context, string, string, string, string) error {
+	return nil
 }
 
 // DeletionFault injects one pre-dispatch and one post-dispatch conversation deletion read error.
@@ -202,4 +456,12 @@ func (f *DeletionFault) Check() error {
 		return errors.New("post-dispatch manager deletion recheck error")
 	}
 	return nil
+}
+
+func (*DeletionFault) PutConversationDeletion(context.Context, string, string, json.RawMessage) error {
+	return errors.New("unexpected deletion write")
+}
+func (*DeletionFault) ConversationDeletedID(context.Context, string) (bool, error) { return false, nil }
+func (f *DeletionFault) ConversationDeletion(context.Context, string, string) (json.RawMessage, bool, error) {
+	return nil, false, f.Check()
 }

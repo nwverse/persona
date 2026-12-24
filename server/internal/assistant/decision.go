@@ -778,6 +778,7 @@ func (s *Service) endAskWithTextDelivery(ctx context.Context, id string, asked t
 	s.todoPushOver(id)
 	s.updateAskCards(ctx, id, saved)
 	s.resumeRolePipelineForDecisionReceipt(ctx, id, saved)
+	s.cleanupTemporaryDecisionLink(ctx, id, saved)
 	return nil
 }
 

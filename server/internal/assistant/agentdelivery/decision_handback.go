@@ -1,6 +1,7 @@
 package agentdelivery
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"strings"
@@ -95,7 +96,7 @@ func RefuseDecisionResume(ctx context.Context, machine, session, entity, id stri
 	link, _ := ctx.Value(decisionLinkKey{}).(decisionLink)
 	agy := IsAGYDecisionAddress(session)
 	directRefusal := next.CanPreflightLocalRefusal() && entity == next.originalEntity()
-	if agy && (link.linkedAt.IsZero() || !link.current()) ||
+	if agy && (link.linkedAt.IsZero() || !link.current(cmp.Or(entity, next.originalEntity()))) ||
 		next.Resume.Submitted || next.Resume.Ready || next.ProbeID != "" && (!next.Resume.Required && !directRefusal ||
 		machine != next.ProbeMachine || session != next.ProbeSession || id != next.ProbeID ||
 		!next.checkLink(ctx) || next.Resume.Entity != "" && entity != string(next.Resume.Entity)) {
@@ -107,6 +108,9 @@ func RefuseDecisionResume(ctx context.Context, machine, session, entity, id stri
 	next.ProbeMachine, next.ProbeSession, next.ProbeID = machine, session, id
 	next.Resume.Required, next.Resume.Entity = true, wireids.SessionID(entity)
 	next.BindingPending, next.ProbeLinkedAt = false, link.linkedAt
+	if next.TemporaryLinkedAt.IsZero() && !link.temporaryLinkedAt.IsZero() && link.temporaryLinkedAt.Equal(link.linkedAt) {
+		next.TemporaryLinkedAt = link.temporaryLinkedAt
+	}
 	return p.handback(next, "resume_not_allowed")
 }
 

@@ -350,6 +350,15 @@ func EntryDeadline(ctx context.Context, err error) error {
 	return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error()}
 }
 
+// DispatchError encodes zero-dispatch evidence onto err when err already carries rpc.ErrNotSent/ErrNotWritten,
+// while leaving post-dispatch or ambiguous errors uncertified.
+func DispatchError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	return buswire.EncodeDispatchError(err, EntryDeadline(ctx, err))
+}
+
 // BeforeDeviceDispatch certifies a manager-side refusal before any device call runs,
 // keeping deadline coding while preserving zero-dispatch evidence across the bus.
 func BeforeDeviceDispatch(ctx context.Context, err error) error {
@@ -357,6 +366,38 @@ func BeforeDeviceDispatch(ctx context.Context, err error) error {
 		return nil
 	}
 	return buswire.EncodeDispatchError(rpc.NotSent(err), EntryDeadline(ctx, err))
+}
+
+// FinishLogicalError certifies a logical-call error as not_dispatched only when
+// neither device dispatch nor any durable side effect occurred. Once a durable
+// side effect occurred, any nested single-RPC not_dispatched/not_sent marker is
+// stripped so the overall call stays unknown.
+func FinishLogicalError(err error, dispatched, sideEffect bool) error {
+	if err == nil {
+		return nil
+	}
+	if !dispatched && !sideEffect {
+		return rpc.NotSent(err)
+	}
+	if !sideEffect || !errors.Is(err, rpc.ErrNotSent) && !errors.Is(err, rpc.ErrNotWritten) && !buswire.NotDispatched(err) {
+		return err
+	}
+	var re *rpc.Error
+	if errors.As(err, &re) {
+		cp := *re
+		if len(cp.Data) != 0 {
+			var data map[string]json.RawMessage
+			if json.Unmarshal(cp.Data, &data) == nil && data != nil {
+				delete(data, "not_dispatched")
+				if string(data["delivered"]) == `"none"` {
+					data["delivered"] = json.RawMessage(`"unknown"`)
+				}
+				cp.Data, _ = json.Marshal(data)
+			}
+		}
+		return &cp
+	}
+	return errors.New(err.Error())
 }
 
 // ServeRelayedHTTP executes a hub-relayed HTTPRequest against handler s and records the HTTPResponse. In the trace

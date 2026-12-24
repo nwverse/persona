@@ -68,6 +68,13 @@ func ClaimTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipelin
 	if p.PersonalTurn != nil && (p.PersonalTurn.ID != "" || device == "") {
 		return p, nil
 	}
+	if device == "" {
+		if facts := taskFactsOf(h, ctx); facts.ReadFailed {
+			return nil, ErrTaskFactsUnavailable
+		} else if factsBlockAuto(facts) {
+			return nil, ErrConflict
+		}
+	}
 	turn := &assistantwire.RolePersonalTurn{}
 	if device != "" || p.Stages[p.Current].PersonalAgent.Background {
 		turn.ID, turn.StartedAt = id, now.UTC()
@@ -113,6 +120,12 @@ func sendTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipeline
 		return
 	}
 	if !sameLiveTurn(p, live) || !h.On(ctx) {
+		return
+	}
+	if device == "" && factsBlockAuto(taskFactsOf(h, sendCtx)) {
+		cleared := Clone(live)
+		cleared.PersonalTurn = nil
+		saveTurn(ctx, h, cleared)
 		return
 	}
 	res, ok := h.Send(sendCtx, name, raw, device)

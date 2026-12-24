@@ -552,9 +552,6 @@ func (s *Service) rolePipelineRouteHost() rolepipeline.RouteHost {
 		})
 	}
 	h.ApplyReceiptFn = rolepipeline.GuardedReceiptWriter(s.rolePipelineManagerHost)
-	h.ResumeFn = func(ctx context.Context, todoID string, now time.Time) (*assistantwire.RolePipeline, error) {
-		return rolepipeline.Resume(ctx, s.rolePipelineManagerHost(), todoID, now)
-	}
 	h.CollaborationRolesFn = s.collaborationRoles
 	h.PersonalAgentsFn = func(ctx context.Context) []assistantwire.RolePersonalAgent {
 		return rolepipeline.PersonalAgents(ctx, s.ext, "")

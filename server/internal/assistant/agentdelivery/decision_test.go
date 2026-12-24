@@ -199,7 +199,7 @@ func TestDecisionDispatchRechecksOriginalLinkAfterClaim(t *testing.T) {
 				return nil
 			}
 			withLink := func(ctx context.Context, linkedAt time.Time) context.Context {
-				return agentdelivery.WithDecisionLink(ctx, linkedAt, func() bool { return current },
+				return agentdelivery.WithDecisionLink(ctx, linkedAt, func(string) bool { return current },
 					func(context.Context, string) []proto.Session { return []proto.Session{row} })
 			}
 			ctx := withLink(r.WithProbe(t.Context(), persist), at)

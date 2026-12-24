@@ -475,13 +475,21 @@ func TestRecordedDecisionAGYIdentityAcrossRestart(t *testing.T) {
 		store := &interruptedDecisionResume{database: database, WakeFault: deliverytest.WakeFault{Mode: "wake"}}
 		s, f := newQuietServiceTimed(t, overrideDB(database, store), superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour})
 		todo := onBoxTask(t, s, pane, "conv1", false, "The change is reviewed")
-		if _, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *Supervision) bool { v.State = reviewPending; return true }); err != nil {
-			t.Fatal(err)
-		}
+		_, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *Supervision) bool { v.State = reviewPending; return true })
+		mustDo(t, err)
 		reviewTask(t, s, todo.ID, ryokanDecision())
 		blockDecisionPipeline(t, s, todo, "box", pane)
+		setLink := func(t *testing.T, id, session string, add bool) {
+			if add {
+				mustDo(t, s.linkTodoAgent(t.Context(), id, "box", session, todo.Title, "/code/example", "agy"))
+				return
+			}
+			a, ok := ownerAnswerLink(todoNow(s, id), proto.Session{MachineID: "box", SessionID: session})
+			require(t, ok, "no link to release for %s", session)
+			mustDo(t, s.releaseStoppedAgents(t.Context(), id, []TodoAgent{a}))
+		}
 		return deliverytest.AGYDecisionFixture{
-			OnNode: func(method string, fn func(string, json.RawMessage) (any, error)) { f.answerNode(method, fn) },
+			OnNode: func(m string, fn func(string, json.RawMessage) (any, error)) { f.answerNode(m, fn) },
 			OnWake: func(fn func(string, json.RawMessage) (any, error)) {
 				f.answerNodeLoopback(devicewire.MethodResumeSessionOnce, fn)
 			},
@@ -497,20 +505,22 @@ func TestRecordedDecisionAGYIdentityAcrossRestart(t *testing.T) {
 			SupervisorAnswer: func(t *testing.T) {
 				deliveredSupervisorChoice(t, s, supervisorRef(), askOf(s, todo.ID).Options[1].Label, "agy-pending-answer")
 			},
-			SetLink: func(t *testing.T, session string, add bool) {
-				if add {
-					mustDo(t, s.linkTodoAgent(t.Context(), todo.ID, "box", session, todo.Title, "/code/example", "agy"))
-				} else if a, ok := ownerAnswerLink(todoNow(s, todo.ID), proto.Session{MachineID: "box", SessionID: session}); ok {
-					mustDo(t, s.releaseStoppedAgents(t.Context(), todo.ID, []TodoAgent{a}))
-				} else {
-					t.Fatalf("no link to release for %s", session)
-				}
-			},
+			SetLink: func(t *testing.T, session string, add bool) { setLink(t, todo.ID, session, add) },
 			LinkState: func(session string) (time.Time, bool) {
 				a, ok := ownerAnswerLink(todoNow(s, todo.ID), proto.Session{MachineID: "box", SessionID: session})
 				return a.LinkedAt, ok && a.active()
 			},
-			RollbackLink:       func(session string, at time.Time) { s.rollbackResumeTodo(t.Context(), todo.ID, "box", session, at) },
+			RollbackLink: func(session string, at time.Time) { s.rollbackResumeTodo(t.Context(), todo.ID, "box", session, at) },
+			ServeHTTP:    func(w http.ResponseWriter, r *http.Request) { s.ServeHTTP(w, r) },
+			TodoID:       todo.ID,
+			OtherTask:    func(t *testing.T) string { return mustCreateTodo(t, t.Context(), s, "Other task", "").ID },
+			SetTaskLink:  setLink,
+			StaleRelinkAttempt: func(t *testing.T, session string, stopped proto.Session, mutate func()) error {
+				stale := todoNow(s, todo.ID)
+				mutate()
+				_, _, err := s.resumeForOwnerAnswer(t.Context(), stale, stopped, "answer", nil, &ownerDecisionAnswer{})
+				return err
+			},
 			SupervisorMessages: func() []string { wakeRound(s); drainQueuedDigest(t, s, f); return idleDigestSends(f, "conv1") },
 			Retry:              func() error { return s.deliverRecordedDecision(t.Context(), todo.ID, askOf(s, todo.ID).AskedAt) },
 		}
@@ -528,15 +538,14 @@ func testStoppedDecisionWake(t *testing.T, mode, fault string, alias bool) {
 	stopped := deliverytest.StoppedWakeSession(stoppedBoxAgent(link.SessionID), mode, alias)
 	f.setSessions(link.MachineID, stopped)
 	live := boxAgent(stopped.SessionID)
-	live.Agent, live.Goal = stopped.Agent, stopped.Goal
+	live.Agent, live.Goal, live.Status, live.State = stopped.Agent, stopped.Goal, proto.StatusWorking, proto.StateWorking
 	live.SetAliases(stopped.Aliases())
-	live.Status, live.State = proto.StatusWorking, proto.StateWorking
 	wire := deliverytest.InstallWakeNode(t, link.MachineID, live, mode != "plain", fault,
 		func() string { return string(store.Key) },
 		func(fn func(string, json.RawMessage) (any, error)) {
 			f.answerNodeLoopback(devicewire.MethodResumeSessionOnce, fn)
 		},
-		func(method string, fn func(string, json.RawMessage) (any, error)) { f.answerNode(method, fn) },
+		func(m string, fn func(string, json.RawMessage) (any, error)) { f.answerNode(m, fn) },
 		func(row proto.Session) { f.setSessions(link.MachineID, row) })
 	deliverytest.CheckStoppedWakeRestart(t, mode, fault, alias, live, wire, deliverytest.StoppedWakeFixture{
 		Answer: func() (int, string) {

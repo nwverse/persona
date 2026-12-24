@@ -1100,8 +1100,10 @@ func ReconcileRecovery(ctx context.Context, host RecoverHost, todoID string, now
 	}
 	var errs []error
 	if len(p.RetiredSeats) > 0 {
-		if _, err := reconcileRetiredSeats(ctx, host, todoID, p, now); err != nil {
+		if next, err := reconcileRetiredSeats(ctx, host, todoID, p, now); err != nil {
 			errs = append(errs, err)
+		} else {
+			p = next
 		}
 	}
 	for _, op := range p.RecoveryOps {

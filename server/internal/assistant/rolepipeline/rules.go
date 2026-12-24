@@ -419,7 +419,7 @@ func PrepareResume(p *assistantwire.RolePipeline, now time.Time) (rework bool, e
 	if p == nil {
 		return false, ErrNotFound
 	}
-	if p.Delivery != nil {
+	if p.Delivery != nil || !p.ArchivedAt.IsZero() {
 		return false, ErrConflict
 	}
 	if p.State != assistantwire.RolePipelineNeedsUser {
@@ -446,6 +446,10 @@ func PrepareResume(p *assistantwire.RolePipeline, now time.Time) (rework bool, e
 				(last.Reason == "rework budget exhausted" || p.ReworkRounds >= p.MaxReworkRounds)
 		}
 	}
+	if len(stage.VerifySeats) > 0 {
+		retainSeats(p, stage.VerifySeats)
+	}
+	clearBlocked(p)
 	if exhausted {
 		to := PreviousProducingStage(p, p.Current)
 		if to < 0 || to >= len(p.Stages) || p.Stages[to].ReadOnly || p.Stages[to].Contract.Verdict {
@@ -472,11 +476,11 @@ func PrepareResume(p *assistantwire.RolePipeline, now time.Time) (rework bool, e
 		})
 		p.Current = to
 		p.State = assistantwire.RolePipelineStateRework
-		EnterParallelStage(p, to)
+		reserveParallelStage(p, to, now)
 		p.UpdatedAt = now
 		return true, nil
 	}
-	EnterParallelStage(p, p.Current)
+	reserveParallelStage(p, p.Current, now)
 	p.State = assistantwire.RolePipelineRunning
 	if n := len(p.Reworks); n > 0 && p.Reworks[n-1].ToStage == p.Current && p.Reworks[n-1].Round == p.ReworkRounds && p.ReworkRounds > 0 {
 		p.State = assistantwire.RolePipelineStateRework

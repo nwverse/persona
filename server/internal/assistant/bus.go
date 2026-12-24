@@ -1390,7 +1390,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 				if err == nil && p.Method == DeviceSessionItems {
 					out = s.logicalHistory().OverlayBranches(pre, machine, p.Params, out)
 				}
-				return out, entryDeadline(pre, err)
+				return out, managerhost.DispatchError(pre, err)
 			}
 			if out, handled, err := s.historyCall(pre, machine, p.Method, p.Params); handled {
 				if err != nil && p.Method == assistantwire.DeviceSessionItem {

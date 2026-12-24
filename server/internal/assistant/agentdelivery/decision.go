@@ -36,6 +36,7 @@ type decisionAnswerReceipt struct {
 	ProbePhase            proto.SessionDeliveryState `json:"probe_phase,omitempty"`
 	BindingPending        bool                       `json:"binding_pending,omitempty"`
 	ProbeLinkedAt         time.Time                  `json:"probe_linked_at,omitzero"`
+	TemporaryLinkedAt     time.Time                  `json:"temporary_linked_at,omitzero"`
 	Resume                decisionResume             `json:"resume,omitzero"`
 	GuardedRetry          bool                       `json:"guarded_retry,omitempty"`
 	DecisionAskedAt       time.Time                  `json:"decision_asked_at,omitzero"`
@@ -138,6 +139,9 @@ func prepareDecisionProbe(ctx context.Context, machine, session, msgID string, e
 		// observed before the first submission and in the same link generation.
 		bound := *r
 		bound.BindingPending = false
+		if bound.TemporaryLinkedAt.IsZero() && !link.temporaryLinkedAt.IsZero() && link.temporaryLinkedAt.Equal(link.linkedAt) {
+			bound.TemporaryLinkedAt = link.temporaryLinkedAt
+		}
 		return p.commit(bound)
 	}
 	intent := *r
@@ -145,6 +149,9 @@ func prepareDecisionProbe(ctx context.Context, machine, session, msgID string, e
 	intent.Resume.Required, intent.Resume.Entity = resume, entity
 	intent.ProbePhase, intent.NeedsReconcile = proto.SessionDeliveryPrepared, true
 	intent.BindingPending, intent.ProbeLinkedAt = !ready, link.linkedAt
+	if !link.temporaryLinkedAt.IsZero() && link.temporaryLinkedAt.Equal(link.linkedAt) {
+		intent.TemporaryLinkedAt = link.temporaryLinkedAt
+	}
 	var prior *decisionAnswerReceipt
 	if r.Delivery != Verifying { // a card already committed the answer and its pending receipt together
 		prior = r
@@ -316,7 +323,7 @@ func (r *decisionAnswerReceipt) SameAttempt(prev *DecisionAnswerReceipt) bool {
 	if !r.DecisionAskedAt.Equal(prev.DecisionAskedAt) || r.GuardedRetry != prev.GuardedRetry || r.HandbackReason != prev.HandbackReason || r.Resume != prev.Resume ||
 		r.Choice != prev.Choice || r.Delivery != prev.Delivery || r.DecisionBlock != prev.DecisionBlock ||
 		r.PipelineResumePending != prev.PipelineResumePending || r.ProbeID != prev.ProbeID || r.ProbePhase != prev.ProbePhase ||
-		r.ProbeMachine != prev.ProbeMachine || r.ProbeSession != prev.ProbeSession || r.BindingPending != prev.BindingPending || !r.ProbeLinkedAt.Equal(prev.ProbeLinkedAt) || !r.UpdatedAt.Equal(prev.UpdatedAt) {
+		r.ProbeMachine != prev.ProbeMachine || r.ProbeSession != prev.ProbeSession || r.BindingPending != prev.BindingPending || !r.ProbeLinkedAt.Equal(prev.ProbeLinkedAt) || !r.TemporaryLinkedAt.Equal(prev.TemporaryLinkedAt) || !r.UpdatedAt.Equal(prev.UpdatedAt) {
 		return false
 	}
 	if prev.Observed != nil || r.Observed != nil {
@@ -340,7 +347,7 @@ func (r *decisionAnswerReceipt) CanFinish(next *decisionAnswerReceipt) bool {
 	}
 	return r.Delivery == Verifying && next != nil && r.Observed != nil && next.Observed != nil && r.Observed.ID == next.Observed.ID &&
 		r.ProbePhase == next.ProbePhase && r.ProbeMachine == next.ProbeMachine && r.ProbeSession == next.ProbeSession && r.ProbeID == next.ProbeID &&
-		r.BindingPending == next.BindingPending && r.Resume.Entity == next.Resume.Entity && r.ProbeLinkedAt.Equal(next.ProbeLinkedAt)
+		r.BindingPending == next.BindingPending && r.Resume.Entity == next.Resume.Entity && r.ProbeLinkedAt.Equal(next.ProbeLinkedAt) && r.TemporaryLinkedAt.Equal(next.TemporaryLinkedAt)
 }
 
 // AnsweredAt preserves the original owner action even when its ledger entry
@@ -388,8 +395,11 @@ func (r *decisionAnswerReceipt) Settled(at time.Time) *decisionAnswerReceipt {
 	}
 	receipt := *r
 	receipt.UpdatedAt, receipt.PipelineResumePending = at, receipt.needsContinuation()
-	if receipt.Delivery == "sent" && receipt.ConfirmedAt.IsZero() {
-		receipt.ConfirmedAt = at
+	if receipt.Delivery == "sent" {
+		if receipt.ConfirmedAt.IsZero() {
+			receipt.ConfirmedAt = at
+		}
+		receipt.TemporaryLinkedAt = time.Time{}
 	}
 	receipt.Observed, receipt.NeedsReconcile = nil, false
 	return &receipt
