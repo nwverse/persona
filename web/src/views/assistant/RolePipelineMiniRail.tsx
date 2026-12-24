@@ -68,10 +68,8 @@ export default function RolePipelineMiniRail({ todo, className }: { todo: RolePi
   const currentActive = state === "ready" || state === "running" || attention || stopped !== undefined;
   // A review that already passed must not keep painting the old sent-back state orange. The projection clears these
   // while it is not actively reworking, and this guard keeps an older manager's summary from doing it too.
-  const finding = rework
-    ? data.last_finding || (data.last_swap ? `${data.last_swap.from_role} → ${data.last_swap.to_role}` : "")
-    : blocked ? data.last_finding || "" : "";
-  const swapTag = !attention && data.last_swap ? `${data.last_swap.from_role} → ${data.last_swap.to_role}` : "";
+  const finding = attention ? data.human_reason : undefined;
+  const swapTag = !finding && data.last_swap ? `${data.last_swap.from_role} → ${data.last_swap.to_role}` : "";
   return (
     <section data-role-pipeline-mini={state} aria-label={t("role-pipeline.mini_title")} className={cx("mt-1 flex min-w-0 flex-col gap-1", className)}>
       <div className="flex min-w-0 flex-wrap items-center gap-1 text-xs">
@@ -120,10 +118,9 @@ export default function RolePipelineMiniRail({ todo, className }: { todo: RolePi
           <VerifySeatPills seats={stage.verify_seats!} live={seatsLive && i === data.current} />
         </div>
       ) : null)}
-      {(data.last_head || data.last_artifact || finding || swapTag) && (
+      {(shortHead(data.last_head) || finding || swapTag) && (
         <div className="flex min-w-0 items-center gap-1.5 text-xs text-ink-3">
-          {data.last_head && <span className="shrink-0 font-mono">{shortHead(data.last_head)}</span>}
-          {data.last_artifact && <span className="max-w-[45%] shrink-0 truncate">{data.last_artifact}</span>}
+          {shortHead(data.last_head) && <span className="shrink-0 font-mono">{shortHead(data.last_head)}</span>}
           {finding && <span data-role-pipeline-mini-finding className={cx("min-w-0 truncate", attention && "text-orange")}>{finding}</span>}
           {swapTag && <span data-role-pipeline-mini-swap-tag className="min-w-0 truncate">{swapTag}</span>}
         </div>
