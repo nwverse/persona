@@ -253,15 +253,20 @@ func gitCallRiskText(argWords []*syntax.Word) (string, bool) {
 		w, wPat, ok := literalWordWithPattern(argWords[i])
 		if !ok {
 			// Dynamic global option (e.g. `--git-dir=$GIT_DIR`, `--work-tree=$DIR`, `$GIT_OPTS`):
-			// never allowlist, and continue best-effort scanning later words for an explicit Git redline.
-			return scanGitRedlineFrom(argWords[i+1:]), false
+			// mark prefix unsafe and continue advancing through subsequent global options (still
+			// consuming paired operands like `-C <dir>`) until the subcommand.
+			hasUnsafePrefix = true
+			i++
+			continue
 		}
 		if !strings.HasPrefix(w, "-") {
 			break
 		}
 		if wPat != wordNoPattern {
-			// Option-like glob before the subcommand: never allowlist, but still scan later words for redlines.
-			return scanGitRedlineFrom(argWords[i+1:]), false
+			// Option-like glob before the subcommand: mark prefix unsafe and continue scanning.
+			hasUnsafePrefix = true
+			i++
+			continue
 		}
 		switch w {
 		case "-C":
@@ -281,26 +286,29 @@ func gitCallRiskText(argWords []*syntax.Word) (string, bool) {
 				hasUnsafePrefix = true
 			}
 			i += 2
-		case "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env":
+		case "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--exec-path":
 			if i+1 >= len(argWords) {
 				return "", false
 			}
 			hasUnsafePrefix = true
 			i += 2
-		case "--no-pager", "--paginate", "-p", "--bare", "--no-replace-objects", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs":
+		case "--no-pager", "--paginate", "-p", "--bare", "--no-replace-objects",
+			"--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs":
+			i++
+		case "--no-optional-locks", "--no-advice", "--no-lazy-fetch",
+			"--html-path", "--man-path", "--info-path", "--version", "-v", "--help", "-h":
+			hasUnsafePrefix = true
 			i++
 		default:
 			if strings.HasPrefix(w, "--git-dir=") || strings.HasPrefix(w, "--work-tree=") {
 				i++
 				continue
 			}
-			if strings.HasPrefix(w, "--") && strings.Contains(w, "=") {
-				hasUnsafePrefix = true
-				i++
-				continue
-			}
-			// Unknown global flag: never allowlist, but continue best-effort scanning later words for redlines.
-			return scanGitRedlineFrom(argWords[i+1:]), false
+			// Any other global option (`--flag=val` or unknown standalone `--flag`/`-x`):
+			// mark prefix unsafe and keep advancing so paired options after it (`-C <dir>`, `-c <cfg>`)
+			// still consume their operands properly instead of mistaking operands for subcommands.
+			hasUnsafePrefix = true
+			i++
 		}
 	}
 	if i >= len(argWords) {
@@ -308,50 +316,15 @@ func gitCallRiskText(argWords []*syntax.Word) (string, bool) {
 	}
 	sub, subPat, ok := literalWordWithPattern(argWords[i])
 	if !ok || subPat != wordNoPattern {
-		return scanGitRedlineFrom(argWords[i+1:]), false
+		return "", false
 	}
 	text, subOK := gitSubcommandRiskText(sub, argWords[i+1:])
 	if hasUnsafePrefix {
-		// Never allowlist a command with an untrusted/globbed global option, but preserve any
+		// Never allowlist a command with an untrusted/dynamic/unknown global option, but preserve any
 		// explicit subcommand redline (`text`) so fallback scanning keeps DecisionIrreversible/DecisionOutward.
 		return text, false
 	}
 	return text, subOK
-}
-
-// scanGitRedlineFrom performs best-effort redline extraction after a dynamic or unknown git global
-// option (such as `git --git-dir=$GIT_DIR branch -D old` or `git $GIT_OPTS push -f origin main`).
-// Callers always return ok=false (fail-closed), so this can only add explicit Git redlines on top
-// of full-text fallback scanning and can never suppress any risk word.
-func scanGitRedlineFrom(words []*syntax.Word) string {
-	for i, w := range words {
-		sub, pat, ok := literalWordWithPattern(w)
-		if !ok || pat != wordNoPattern || strings.HasPrefix(sub, "-") {
-			continue
-		}
-		if redline, _ := gitSubcommandRiskText(sub, words[i+1:]); redline != "" {
-			return redline
-		}
-		// Only stop once we hit a known git subcommand (even if non-redline), so an operand value
-		// belonging to an unknown paired global option doesn't hide the real subcommand right after it.
-		if isKnownGitSubcommand(sub) {
-			return ""
-		}
-	}
-	return ""
-}
-
-func isKnownGitSubcommand(sub string) bool {
-	switch sub {
-	case "send-email", "rm", "status", "diff", "log", "show", "blame", "shortlog", "rev-parse", "rev-list",
-		"describe", "ls-files", "ls-tree", "cat-file", "merge-base", "name-rev",
-		"check-ignore", "for-each-ref", "show-ref", "grep", "whatchanged",
-		"reflog", "symbolic-ref", "checkout", "switch", "add", "stage", "restore", "fetch", "pull",
-		"merge", "rebase", "cherry-pick", "revert", "format-patch", "worktree",
-		"commit", "tag", "notes", "stash", "branch", "push", "clean", "reset":
-		return true
-	}
-	return false
 }
 
 func gitSubcommandRiskText(sub string, rest []*syntax.Word) (string, bool) {

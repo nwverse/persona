@@ -632,6 +632,30 @@ EOF
 			wantOwner: true,
 			wantClass: proto.DecisionOutward,
 		},
+		{
+			name:      "git_no_optional_locks_C_rm_status_does_not_false_positive",
+			command:   `git --no-optional-locks -C rm status`,
+			wantOwner: false,
+			wantClass: "",
+		},
+		{
+			name:      "redline_git_no_optional_locks_C_branch_reset_hard",
+			command:   `git --no-optional-locks -C branch reset --hard HEAD~1`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "redline_git_dynamic_git_dir_C_branch_push_force",
+			command:   `git --git-dir=$GIT_DIR -C branch push -f origin main`,
+			wantOwner: true,
+			wantClass: proto.DecisionIrreversible,
+		},
+		{
+			name:      "git_dynamic_git_dir_C_rm_status_does_not_false_positive",
+			command:   `git --git-dir=$GIT_DIR -C rm status`,
+			wantOwner: false,
+			wantClass: "",
+		},
 	}
 
 	for _, tc := range cases {
