@@ -33,7 +33,7 @@ import type { AgentDimensionFilters, AgentFacetCounts } from "../../../lib/agent
 import { DEFAULT_DIMENSION_FILTERS, hasActiveDimensionFilters, pagedFilterOf, setAgentListFilters, useAgentListFilters } from "../../../lib/agent-list-filters";
 import { activeFilterCount, agentFilterItem, agentFilterLit, AgentFilterMenuHost, chatListParts, filterChipsShown, type AgentFilterMenuControl, useAgentFilterMenu } from "../../agents/AgentFilterEntry";
 import { AGENT_GROUPINGS, HIGHLIGHTS_GROUPING, type AgentGrouping, type OrdinaryAgentGrouping, buildAgentGroups, buildSpaces, heldPlace, hostsOf, isHeldSeen, isQuiet, needsSeenOf, sessionHost, splitAgentSessions, type AgentGroup, type Space } from "../../../lib/agent-groups";
-import { runningNow, useActiveAgentsView, useAgentsSidebar } from "../../../lib/looks";
+import { isExtensionPageGroupId, runningNow, useActiveAgentsView, useAgentsSidebar } from "../../../lib/looks";
 import { isMuted } from "../../../lib/session-actions";
 import { engineName } from "../../../lib/engine-names";
 import { heldOrderFor, holdNotedSeen, noteShownUnseen, releaseAllSeen, releaseSeen, useSeenVisit } from "../../../lib/seen-rows";
@@ -298,13 +298,18 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
     [assistant?.conversations, liveChats, manager],
   );
   const unarchived = assistant?.sidebar?.unarchived_chat_count ?? allConversations.length;
-  const { phase, online, total, main: mainConversation, sections, more, order } = useNavPages();
+  const { phase, online, total, main: mainConversation, sections: allSections, more, order } = useNavPages();
   // On a hub with the work browser the sidebar lists only the Agents waiting on you; with Agents set to running now
   // (#16898, lib/looks.ts) it lists those Agents, by computer, as the Agents page does.
   const runningAgents = useActiveAgentsView();
-  // The Agents sidebar (#16898, lib/looks.ts `sidebar_view: "agents"`): the main chat and the Agents, no Pages and no
-  // Persona chats sections; Settings stays in the assistant menu above, ⌘, and the phone's tab bar.
+  // The Agents sidebar (#16898, lib/looks.ts `sidebar_view: "agents"`): the main chat and the Agents, no Pages, no
+  // user-created page groups (`u:*`), and no Persona chats sections; extension-owned page groups stay, and Settings
+  // stays in the assistant menu above, ⌘, and the phone's tab bar.
   const agentsSidebar = useAgentsSidebar();
+  const sections = useMemo(
+    () => (agentsSidebar ? allSections.filter((g) => isExtensionPageGroupId(g.id)) : allSections),
+    [agentsSidebar, allSections],
+  );
   // every page is in the list again, the ones used now and then (Scheduled tasks, Knowledge, Machines, Settings) under
   // More with the others (the owner, 2026-12-01: as before, folded away)
   const gridPages = useMemo(() => (agentsSidebar ? [] : sections.find((g) => !g.id)?.pages ?? []), [agentsSidebar, sections]);
@@ -313,10 +318,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const builtInPages = useMemo(() => gridPages.filter((p) => !p.k.startsWith("p:")), [gridPages]);
   const extensionPages = useMemo(() => gridPages.filter((p) => p.k.startsWith("p:")), [gridPages]);
   // a wide screen lists the pages in groups, as Lark does (SidebarPageList); a phone's drawer keeps the icons
-  const pageList = useMemo(() => {
-    const arranged = arrangePageList(sections, gridMore, order);
-    return agentsSidebar ? { ...arranged, top: [], more: [] } : arranged;
-  }, [agentsSidebar, sections, gridMore, order]);
+  const pageList = useMemo(() => arrangePageList(sections, gridMore, order), [sections, gridMore, order]);
   const mainWaiting = useMainWaiting(active ? mainConversation : undefined);
   const directionTree = useDirectionTree();
   const conversationTreeEnabled = useSidebarConversationTreeEnabled();

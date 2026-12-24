@@ -2863,11 +2863,11 @@ Agents. Only a template sets them; each is kept in this browser like the phone n
 nothing and draws the page as it always was, and Default puts it back.
 
 - `main_chat: "plain"`: the main conversation is questions and replies. The composer has no tray entries (Needs you,
-  In progress, To verify…), route chip, permission pill or context meter; the feed has no finished background round
+  In progress, To verify…), permission pill or context meter; the feed has no finished background round
   (supervision, another conversation's relay, a scheduled task) and no briefing, day summary or inbox suggestion
   (`web/src/lib/plain-chat.ts`). What waits on the owner stays: the decisions and the next unanswered question over the
-  composer, pending cards, plans, live cards, urgent calls, and a background round while it runs. Other conversations
-  are unchanged.
+  composer, an active task route chip (so routed sends stay visible and can be handed back), pending cards, plans, live
+  cards, urgent calls, and a background round while it runs. Other conversations are unchanged.
 - `agents_view: "active"`: the Agents list (the page, the sidebar's block, and the phone's drawer, where a hub with the
   work browser would show only Pending) shows only the Agents running now (`runningNow` in `web/src/lib/looks.ts`):
   those herdr or another terminal engine still has a pane for, on an online computer, not stopped by a restart. A

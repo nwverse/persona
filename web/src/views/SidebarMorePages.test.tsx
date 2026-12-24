@@ -11,6 +11,7 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 import { setSidebarCollapsed } from "../lib/layout";
+import { setLook } from "../lib/looks";
 import { getSidebarPrefs, resetSidebarPrefs, setPageGroup, setPageShown } from "../lib/sidebar-pages";
 import { addPageGroup } from "../lib/sidebar-page-more";
 import { reset } from "../lib/store";
@@ -344,5 +345,28 @@ describe("设置 › 通用 › 侧栏", () => {
     expect(host.textContent).not.toContain("显示「更多」");
     expect(getSidebarPrefs().hidden).toEqual(["kb"]);
     expect(host.textContent).toContain("位于「更多」中");
+  });
+
+  it("hides Pages and custom u: groups in Agents-only mode on both expanded Sidebar and collapsed SidebarRail while keeping Settings in the assistant menu (#40459)", async () => {
+    const work = addPageGroup([""], "自定义分组");
+    setPageGroup("kb", work);
+    setPageShown("settings", true);
+    setLook("sidebar_view", "agents");
+
+    // Expanded sidebar: Pages, More, and custom u: group are hidden; Settings stays in the assistant menu.
+    act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
+    await flush();
+    expect(host.querySelector(`[data-page-group="${work}"]`)).toBeNull();
+    expect(host.querySelector('a[href="/settings"]')).toBeNull();
+    expect(moreButton()).toBeUndefined();
+    expect(await headMenuRows()).toContain("设置");
+
+    // Collapsed rail: Pages icons, custom u: group, and rail More menu are hidden; Settings stays in the assistant menu.
+    act(() => root.render(<SidebarRail route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
+    await flush();
+    const railNav = host.querySelector<HTMLElement>('[data-sidebar-rail] nav[aria-label="页面"]')!;
+    expect(railNav.querySelectorAll("a")).toHaveLength(0);
+    expect(railNav.querySelectorAll("button")).toHaveLength(0);
+    expect(await headMenuRows()).toContain("设置");
   });
 });
