@@ -113,6 +113,26 @@ func TestIsIdleCompactionListEdge(t *testing.T) {
 	if _, ok := IsIdleCompactionListEdge(withPrompt, cAt.Add(time.Second), true, "d1"); ok {
 		t.Fatal("open user prompt after compaction must not match")
 	}
+	// Idle /compact tail that also contains a plain server-restart notice must still be recognized.
+	withRestartCompact := []proto.Item{
+		{ID: "u1", Role: "user", Kind: proto.KindText, Text: "fix", TS: t0.Add(-time.Second)},
+		{ID: "d1", Role: "system", Kind: "turn_duration", TS: t0},
+		{ID: "c0", Role: "system", Kind: proto.KindNotice, Text: transcript.CompactNotice, TS: cAt},
+		{ID: "r0", Role: "system", Kind: proto.KindNotice, Text: "All your subagents and background tasks have been stopped due to server restart.", TS: cAt},
+		{ID: "cb1", Role: "system", Kind: proto.KindNotice, Text: transcript.CompactedNotice, Compact: &proto.Compact{PreTokens: 300000}, TS: cAt},
+	}
+	if key, ok := IsIdleCompactionListEdge(withRestartCompact, cAt.Add(500*time.Millisecond), true, "d1"); !ok || key != "d1" {
+		t.Fatalf("idle compaction tail with plain server-restart notice = (%q, %v), want (d1, true)", key, ok)
+	}
+	// Lone server-restart notice without any compaction notice must NOT suppress a working edge.
+	loneRestart := []proto.Item{
+		{ID: "u1", Role: "user", Kind: proto.KindText, Text: "fix", TS: t0.Add(-time.Second)},
+		{ID: "d1", Role: "system", Kind: "turn_duration", TS: t0},
+		{ID: "r0", Role: "system", Kind: proto.KindNotice, Text: "All your subagents and background tasks have been stopped due to server restart.", TS: cAt},
+	}
+	if _, ok := IsIdleCompactionListEdge(loneRestart, cAt.Add(500*time.Millisecond), true, "d1"); ok {
+		t.Fatal("lone server-restart notice without compaction notice must not match IsIdleCompactionListEdge")
+	}
 }
 
 func TestClassifyAndConfirmUnconfirmedIdle(t *testing.T) {
@@ -857,11 +877,30 @@ func TestResumedTurnHasNoNewWork(t *testing.T) {
 		}
 	}
 
-	// 1. Clean ledger match (including trailing compaction notice at resumedAt).
+	// 1. Clean ledger match (including trailing compaction notice and plain server-restart notice at resumedAt).
 	if !ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
 		true, true, true, "turn-1#turn_duration", tDone, false, false, withCompact,
 		true, false, true, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}) {
 		t.Fatal("clean ledger match with trailing compaction notice must prove no new work")
+	}
+	withRestartCompactAtResumed := append(slices.Clone(closedItems),
+		proto.Item{ID: "c0", Role: "system", Kind: proto.KindNotice, Text: transcript.CompactNotice, TS: tResumed},
+		proto.Item{ID: "r0", Role: "system", Kind: proto.KindNotice, Text: "All your subagents and background tasks have been stopped due to server restart.", TS: tResumed},
+		proto.Item{ID: "c1", Role: "system", Kind: proto.KindNotice, Text: transcript.CompactedNotice, TS: tResumed},
+	)
+	if !ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
+		true, true, true, "turn-1#turn_duration", tDone, false, false, withRestartCompactAtResumed,
+		true, false, true, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}) {
+		t.Fatal("clean ledger match with /compact + plain server-restart notice at resumedAt must prove no new work")
+	}
+	// Task-bearing notice at resumedAt (e.g. real background task receipt) must still refuse.
+	withTaskAtResumed := append(slices.Clone(closedItems),
+		proto.Item{ID: "r1", Role: "system", Kind: proto.KindNotice, Text: "task-1", Task: &proto.TaskNote{Kind: "task", TaskID: "conv/task-1", Status: "completed"}, TS: tResumed},
+	)
+	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
+		true, true, true, "turn-1#turn_duration", tDone, false, false, withTaskAtResumed,
+		true, false, true, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}) {
+		t.Fatal("task-bearing notice at resumedAt must refuse")
 	}
 
 	// 2. Matched ledger turn taken up before a supervisor review boundary (hub clock <= hub clock).

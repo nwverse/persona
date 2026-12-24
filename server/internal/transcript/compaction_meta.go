@@ -21,6 +21,9 @@ func IsCompactionMetaItem(it proto.Item) (meta bool, compactNotice bool) {
 		case CompactNotice, CompactedNotice, CompactSummaryNotice:
 			return true, true
 		}
+		if isServerRestartNotice(it) {
+			return true, false
+		}
 		// A notice with no text is meta (e.g. a bridge's compact marker that
 		// carries its wording in a structured field). A text-bearing notice
 		// that is not one of the three stable compaction strings is treated as
@@ -102,6 +105,33 @@ func HasOpenTurn(items []proto.Item) bool {
 		case it.Kind == proto.KindText, it.Kind == proto.KindToolUse, it.Kind == proto.KindToolResult,
 			it.Kind == proto.KindThinking, it.Kind == proto.KindImage,
 			it.Role == "user", it.Wake, it.Task != nil, it.Injected != nil:
+			return true
+		}
+	}
+	return false
+}
+
+func isWordByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_'
+}
+
+// isServerRestartNotice reports whether it is a plain system notice recording that
+// background tasks or sub-agents were stopped by a runtime server restart. Allowed as
+// compaction-tail metadata (meta=true, compactNotice=false) so an idle /compact after
+// a restart does not look like new work, while a lone restart notice still refuses.
+func isServerRestartNotice(it proto.Item) bool {
+	if it.Role != "system" || it.Kind != proto.KindNotice || it.Wake || it.Task != nil || it.Injected != nil || it.ToolUseID != "" || it.ToolName != "" {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(it.Text))
+	if rest, ok := strings.CutPrefix(lower, "[notice]"); ok {
+		lower = strings.TrimSpace(rest)
+	}
+	for _, prefix := range []string{
+		"all your subagents and background tasks have been stopped due to server restart",
+		"all your background tasks have been stopped due to server restart",
+	} {
+		if rest, ok := strings.CutPrefix(lower, prefix); ok && (rest == "" || !isWordByte(rest[0])) {
 			return true
 		}
 	}
