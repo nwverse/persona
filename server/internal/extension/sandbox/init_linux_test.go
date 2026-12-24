@@ -52,6 +52,21 @@ func TestLinuxSiblingInitAndFallback(t *testing.T) {
 	check(self, SelfPath)
 }
 
+func TestInitProgramAccessCheckFallsBack(t *testing.T) {
+	dir := t.TempDir()
+	self := filepath.Join(dir, "personad")
+	init := filepath.Join(dir, "persona-sandbox-init")
+	if err := os.WriteFile(init, []byte("fixture"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if got := initProgramWithAccess(self, func(string) bool { return false }); got != self {
+		t.Fatalf("a helper the current process cannot execute must not be selected: %q", got)
+	}
+	if got := initProgram(self); got != init {
+		t.Fatalf("an executable helper was not selected: %q", got)
+	}
+}
+
 func TestLinuxSiblingInitInBubblewrap(t *testing.T) {
 	dir := os.Getenv("PERSONA_TEST_SANDBOX_BIN")
 	if dir == "" {

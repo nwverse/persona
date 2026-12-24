@@ -387,9 +387,16 @@ func sandboxSystemDirs() []string {
 // The manager and personad share a trusted install directory. Never search PATH
 // or the extension's working directory for an executable that runs before bwrap.
 func initProgram(self string) string {
+	return initProgramWithAccess(self, executableByCurrentUser)
+}
+
+// initProgramWithAccess is initProgram with the effective-permission check supplied by the caller, so the fallback
+// can be tested without creating a file owned by another user.
+func initProgramWithAccess(self string, canExecute func(string) bool) string {
 	if filepath.IsAbs(self) {
 		path := filepath.Join(filepath.Dir(self), "persona-sandbox-init")
-		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0 {
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() &&
+			info.Mode().Perm()&0111 != 0 && canExecute(path) {
 			return path
 		}
 	}
