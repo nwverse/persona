@@ -2,15 +2,11 @@ package recording
 
 import (
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/apierr"
 )
 
 func TestDayAudioPutAddsStableAudioUntilAndKeepsHeld(t *testing.T) {
@@ -83,42 +79,47 @@ func TestDayAudioPutAddsStableAudioUntilAndKeepsHeld(t *testing.T) {
 	if len(legacy.Held) != 1 || legacy.Held[0][0] != 0 || legacy.Held[0][1] <= 0 {
 		t.Fatalf("legacy decode held = %v, want the existing span", legacy.Held)
 	}
+
+	logs := dayAudioPutLogs(h)
+	if len(logs) != 2 {
+		t.Fatalf("day-audio PUT logs = %v, want two outcomes", logs)
+	}
+	for _, want := range []string{
+		"recording_id=33333333", "from_sample=2", "body_bytes=4", "held_spans_count=1",
+		"status=200", "error_code=ok", "audio_until=" + firstUntil,
+	} {
+		if !strings.Contains(logs[1], want) {
+			t.Fatalf("success log %q does not contain %q", logs[1], want)
+		}
+	}
+	for _, forbidden := range []string{meetingRec, "abcd", "efgh", "/tmp", "transcript text"} {
+		if strings.Contains(logs[1], forbidden) {
+			t.Fatalf("success log %q contains forbidden content %q", logs[1], forbidden)
+		}
+	}
+
+	bad := h.do(http.MethodPut, route+"?from_sample=nope", "", "abcd", http.StatusBadRequest)
+	wantCode(t, bad, codeBadAudio)
+	logs = dayAudioPutLogs(h)
+	last := logs[len(logs)-1]
+	for _, want := range []string{
+		"from_sample=-1", "body_bytes=4", "held_spans_count=0",
+		"status=400", "error_code=bad_audio", "audio_until=-",
+	} {
+		if !strings.Contains(last, want) {
+			t.Fatalf("error log %q does not contain %q", last, want)
+		}
+	}
 }
 
-func TestDayAudioPutLogCapturesOutcomeWithoutContent(t *testing.T) {
-	entry := newDayAudioPutLog(meetingRec, 4096)
-	entry.fromSample = 128
-	entry.audioUntil = "2026-12-26T08:00:00.123456789Z"
-	recorder := httptest.NewRecorder()
-	apierr.WriteCode(entry.wrap(recorder), http.StatusConflict, codeTranscriptionFinal,
-		errors.New("private /tmp/recording/audio.pcm transcript text that must not be logged"))
-	entry.heldSpans = 2
-
-	line := entry.line()
-	for _, want := range []string{
-		"day_audio_put",
-		"recording_id=33333333",
-		"from_sample=128",
-		"body_bytes=4096",
-		"held_spans_count=2",
-		"status=409",
-		"error_code=transcription_final",
-		"audio_until=2026-12-26T08:00:00.123456789Z",
-	} {
-		if !strings.Contains(line, want) {
-			t.Fatalf("log %q does not contain %q", line, want)
+func dayAudioPutLogs(h *hubFixture) []string {
+	h.s.mu.Lock()
+	defer h.s.mu.Unlock()
+	var out []string
+	for _, line := range h.s.logs {
+		if strings.HasPrefix(line, "day_audio_put ") {
+			out = append(out, line)
 		}
 	}
-	for _, forbidden := range []string{meetingRec, "/tmp", "private", "transcript text", "audio.pcm"} {
-		if strings.Contains(line, forbidden) {
-			t.Fatalf("log %q contains forbidden content %q", line, forbidden)
-		}
-	}
-
-	success := newDayAudioPutLog(meetingRec, 4)
-	success.fromSample = 0
-	apierr.WriteJSON(success.wrap(httptest.NewRecorder()), map[string]any{"held": [][2]float64{}})
-	if got := success.line(); !strings.Contains(got, "status=200") || !strings.Contains(got, "error_code=ok") {
-		t.Fatalf("success log = %q, want status=200 error_code=ok", got)
-	}
+	return out
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/modules/recording/writers"
+	"github.com/nwverse/persona/server/internal/modules/recordingdayaudio"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/transcribejob"
 )
@@ -555,9 +556,8 @@ func (s *Recordings) audioPut(w http.ResponseWriter, r *http.Request) {
 	}
 	query := r.URL.Query()
 	if rec.Kind == recordingwire.RecordingDay {
-		meta := newDayAudioPutLog(id, len(raw))
-		w = meta.wrap(w)
-		defer func() { s.logf("%s", meta.line()) }()
+		outcome, w := dayaudio.Start(w, r, id, len(raw))
+		defer outcome.Logf(s.logf)
 		if !s.meetingWritable(r.Context(), e) {
 			apierr.WriteCode(w, http.StatusForbidden, assistantwire.CodeKBReadOnly, i18n.Err("assistant-kb_routes.read_only"))
 			return
@@ -567,18 +567,12 @@ func (s *Recordings) audioPut(w http.ResponseWriter, r *http.Request) {
 			writeMeetingError(w, recordingwire.ErrBadAudio)
 			return
 		}
-		meta.fromSample = int64(from)
-		held, until, err := writersOf(e).PutDayAudioWithDeadline(id, int64(from), raw)
-		meta.audioUntil = dayAudioUntilRFC3339(until)
+		held, err := writersOf(e).PutDayAudio(id, int64(from), raw, outcome.UntilDestination())
 		if err != nil {
 			writeMeetingError(w, err)
 			return
 		}
-		meta.heldSpans = len(held)
-		apierr.WriteJSON(w, map[string]any{
-			"held":        held,
-			"audio_until": dayAudioUntilRFC3339(until),
-		})
+		outcome.WriteJSON(w, held)
 		return
 	}
 	at, ok := audioAt(query.Get("at"))

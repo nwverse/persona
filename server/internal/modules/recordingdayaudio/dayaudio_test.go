@@ -1,11 +1,11 @@
-package writers
+package dayaudio
 
 import (
 	"testing"
 	"time"
 )
 
-func TestParseDayAudioTTL(t *testing.T) {
+func TestParseTTL(t *testing.T) {
 	tests := []struct {
 		name string
 		raw  string
@@ -25,20 +25,20 @@ func TestParseDayAudioTTL(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := parseDayAudioTTL(tc.raw); got != tc.want {
-				t.Fatalf("parseDayAudioTTL(%q) = %s, want %s", tc.raw, got, tc.want)
+			if got := ParseTTL(tc.raw); got != tc.want {
+				t.Fatalf("ParseTTL(%q) = %s, want %s", tc.raw, got, tc.want)
 			}
 		})
 	}
 }
 
-func TestConfiguredDayAudioTTLReadsEnvironment(t *testing.T) {
-	t.Setenv(dayAudioTTLEnv, "72h")
-	if got := configuredDayAudioTTL(); got != 72*time.Hour {
-		t.Fatalf("configuredDayAudioTTL() = %s, want 72h", got)
+func TestConfiguredTTLReadsEnvironment(t *testing.T) {
+	t.Setenv(ttlEnv, "72h")
+	if got := ConfiguredTTL(); got != 72*time.Hour {
+		t.Fatalf("ConfiguredTTL() = %s, want 72h", got)
 	}
-	t.Setenv(dayAudioTTLEnv, "not-a-duration")
-	if got := configuredDayAudioTTL(); got != dayAudioTTL {
-		t.Fatalf("invalid environment value produced %s, want default %s", got, dayAudioTTL)
+	t.Setenv(ttlEnv, "not-a-duration")
+	if got := ConfiguredTTL(); got != defaultTTL {
+		t.Fatalf("invalid environment value produced %s, want default %s", got, defaultTTL)
 	}
 }

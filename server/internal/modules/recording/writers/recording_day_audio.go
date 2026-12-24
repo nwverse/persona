@@ -3,50 +3,15 @@ package writers
 import (
 	"errors"
 	"os"
-	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/modules/recordingdayaudio"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
-const (
-	// dayAudioTTL preserves the original staging window when the operator does not configure another one.
-	dayAudioTTL    = 36 * time.Hour
-	minDayAudioTTL = time.Hour
-	maxDayAudioTTL = 168 * time.Hour
-	dayAudioTTLEnv = "PERSONA_DAY_AUDIO_TTL"
-)
-
-// parseDayAudioTTL accepts a Go duration and keeps the staging window inside the supported range. Unset, empty and
-// malformed values use the default; a syntactically valid value outside the range is clamped.
-func parseDayAudioTTL(raw string) time.Duration {
-	ttl := dayAudioTTL
-	if raw = strings.TrimSpace(raw); raw != "" {
-		if parsed, err := time.ParseDuration(raw); err == nil {
-			ttl = parsed
-		}
-	}
-	return min(max(ttl, minDayAudioTTL), maxDayAudioTTL)
-}
-
-func configuredDayAudioTTL() time.Duration { return parseDayAudioTTL(os.Getenv(dayAudioTTLEnv)) }
-
-// PutDayAudio keeps the original result for callers that only reconcile held spans.
-func (w *Writers) PutDayAudio(rawID string, from int64, pcm []byte) (held [][2]float64, err error) {
-	held, _, err = w.PutDayAudioWithDeadline(rawID, from, pcm)
-	return held, err
-}
-
-// PutDayAudioWithDeadline also returns the recording's immutable staging deadline. The deadline is available for
-// outcome logging even when a later part of the upload fails.
-func (w *Writers) PutDayAudioWithDeadline(rawID string, from int64, pcm []byte) (held [][2]float64, until time.Time, err error) {
-	held, err = w.putDayAudio(rawID, from, pcm, &until)
-	return held, until, err
-}
-
 // Day audio is opt-in on the server. It never opens a transcription socket or
-// changes the device transcript, meeting gaps, or recap state.
-func (w *Writers) putDayAudio(rawID string, from int64, pcm []byte, untilOut *time.Time) (held [][2]float64, err error) {
+// changes the device transcript, meeting gaps, or recap state. untilOut optionally receives the staging deadline.
+func (w *Writers) PutDayAudio(rawID string, from int64, pcm []byte, untilOut ...*time.Time) (held [][2]float64, err error) {
 	if os.Getenv("PERSONA_DAY_AUDIO_STAGING") != "1" {
 		return nil, ErrNotHub
 	}
@@ -91,14 +56,13 @@ func (w *Writers) putDayAudio(rawID string, from int64, pcm []byte, untilOut *ti
 		if err := os.MkdirAll(st.audioPath(id), 0o700); err != nil {
 			return nil, err
 		}
-		due = now.UTC().Add(configuredDayAudioTTL())
-		deadline := due.Format(time.RFC3339Nano)
-		if err := st.writeRecordingFile(st.audioPath(id, recordingwire.DayAudioDeadlineFile), []byte(deadline)); err != nil {
+		due = now.UTC().Add(dayaudio.ConfiguredTTL())
+		if err := st.writeRecordingFile(st.audioPath(id, recordingwire.DayAudioDeadlineFile), []byte(due.Format(time.RFC3339Nano))); err != nil {
 			return nil, err
 		}
 	}
-	if untilOut != nil {
-		*untilOut = due
+	if len(untilOut) > 0 {
+		*untilOut[0] = due
 	}
 	if !now.Before(due) {
 		return nil, ErrTranscriptionFinal
