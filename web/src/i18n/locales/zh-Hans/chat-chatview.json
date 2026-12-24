@@ -119,6 +119,7 @@
   "rename_title": "重命名",
   "agent_device_label": "{agent}。{where}",
   "search_stopped": "已停止加载，已载入的记录仍会保留。",
+  "saved_copy": "先显示{time}保存的内容",
   "search_busy": "对话正在更新，请稍后重试。",
   "search_load_failed": "无法加载更早的消息，请重试。",
   "search_no_progress": "暂未获取到更早的记录，请稍后重试。",

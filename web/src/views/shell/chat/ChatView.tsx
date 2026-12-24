@@ -16,7 +16,7 @@ import { lazy, memo, Suspense, useCallback, useContext, useEffect, useEffectEven
 import { createPortal } from "react-dom";
 import { api, ApiError, errorText, isEdgeAuthError, sessionPath } from "../../../lib/api";
 import type { TextAnchor } from "../../../lib/comments";
-import { attentionReason, copyableSessionId, externalLink, failureReason, isStoppedAgent, resumeCommand, sessionCan, sessionCanRename, sessionDisplayTab, sessionHasRenameTitle, sessionMenuActions, sourceSubtitle, sessionTitle, sessionTitleDetail, shortPath, activityOf, stateOf, tabLabel, uuid, viewOf } from "../../../lib/format";
+import { attentionReason, copyableSessionId, externalLink, failureReason, isStoppedAgent, resumeCommand, sessionCan, sessionCanRename, sessionDisplayTab, sessionHasRenameTitle, sessionMenuActions, sourceSubtitle, sessionTitle, sessionTitleDetail, shortPath, activityOf, stateOf, tabLabel, uuid, viewOf, when } from "../../../lib/format";
 import { useHerdrTabName } from "../../../lib/agents-display";
 import { canAutoRename, startAutoRename, useAgentNaming } from "../../../lib/agent-naming";
 import { conversationPage } from "../../../lib/conversation-page";
@@ -5814,10 +5814,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           {returnPlace && !search.open && !picked && (
             <ReadingPositionPill onReturn={() => void restoreReadingPlace(returnPlace)} onDismiss={dismissReturnPlace} />
           )}
-          {live.cacheRefreshing && !viewingHistory && !embedded && (
+          {(live.cacheRefreshing || live.savedCopyAt !== undefined) && !viewingHistory && !embedded && (
             <div role="status" data-testid="chat-cache-updating"
               className="pointer-events-none rounded-full border border-line bg-surface px-3 py-1 text-label leading-none whitespace-nowrap text-ink-2 shadow-raised">
-              {t("chat-chatview.updating")}
+              {live.savedCopyAt !== undefined
+                ? t("chat-chatview.saved_copy", { time: when(new Date(live.savedCopyAt).toISOString()) })
+                : t("chat-chatview.updating")}
             </div>
           )}
         </div>

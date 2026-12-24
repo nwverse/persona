@@ -23,6 +23,7 @@ const transcript = vi.hoisted(() => ({
   loadingEarlier: false,
   notLive: false,
   cacheRefreshing: false,
+  savedCopyAt: undefined as number | undefined,
   error: "",
   loadEarlier: vi.fn(async () => undefined),
   lastOptions: undefined as Record<string, unknown> | undefined,
@@ -42,6 +43,7 @@ vi.mock("./useTranscript", () => ({
       loadingEarlier: transcript.loadingEarlier,
       notLive: transcript.notLive,
       cacheRefreshing: transcript.cacheRefreshing,
+      savedCopyAt: transcript.savedCopyAt,
       streaming: "",
       history: "leader-history",
       reload: vi.fn(),
@@ -103,6 +105,7 @@ beforeEach(() => {
   transcript.loadingEarlier = false;
   transcript.notLive = false;
   transcript.cacheRefreshing = false;
+  transcript.savedCopyAt = undefined;
   transcript.error = "";
   transcript.loadEarlier = vi.fn(async () => undefined);
   transcript.lastOptions = undefined;
@@ -165,6 +168,12 @@ describe("ChatView Phase 2A top overlay Flex stack, fold_background routing, and
       expect(child.className).not.toMatch(/\b(top-14|top-16|top-28|top-40|absolute)\b/);
     }
     expect(notLive!.className).toContain("pointer-events-auto");
+  });
+
+  it("says when an outdated saved copy is from", async () => {
+    transcript.savedCopyAt = Date.now() - 3 * 60 * 60_000;
+    await open();
+    expect(host.querySelector('[data-testid="chat-cache-updating"]')?.textContent).toBe("Showing the copy saved 3 hours ago");
   });
 
   it("does not mount the removed conversation outline for a direction or the main chat", async () => {

@@ -119,6 +119,7 @@
   "rename_title": "名前を変更",
   "agent_device_label": "{agent}。{where}",
   "search_stopped": "停止しました。読み込んだ記録はそのままです",
+  "saved_copy": "{time}に保存した内容を表示中",
   "search_busy": "記録を更新中です。しばらくしてから続けてください",
   "search_load_failed": "以前の記録を読み込めませんでした。もう一度お試しください",
   "search_no_progress": "以前の記録は読み込まれませんでした。後でもう一度お試しください",
