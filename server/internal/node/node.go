@@ -1039,6 +1039,7 @@ func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
 	n.state.beginLoad()
 	go func() {
 		ok := n.loadState(ctx)
+		n.noteVisitorProcesses() // of what the runtimes listed before
 		if ok {
 			close(n.stateReady)
 		} else {
@@ -1048,6 +1049,7 @@ func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
 		n.resumeAdoptedFailures(ok)
 		if !ok && n.reloadState(ctx) {
 			n.persistAdoptedCodexTasks(adopted)
+			n.noteVisitorProcesses()
 			n.ultracodeStateReloaded() // stored observations read in again; what was seen meanwhile of Persona's sessions written
 			close(n.stateReady)
 		}

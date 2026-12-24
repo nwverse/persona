@@ -82,5 +82,5 @@
   "context_changed": "新情况",
   "context_prior": "此前决定",
   "review_details": "复核详情",
-  "detail_items": "{count} 项"
+  "detail_items_other": "{count} 项"
 }

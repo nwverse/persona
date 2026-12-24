@@ -187,7 +187,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	// looked up (a re-read of the transcript's tail) and its claude is watched (#2474). Never take this fast path
 	// before hub state finishes loading or for any guest/revoked-guest session.
 	isGuestEarly, _, _, _, _ := n.guestSessionInfoFast(sid, in.Cwd)
-	if in.HookEventName == "PreToolUse" && in.ToolName == "Bash" && !bashNamesCua(toolInput) && !bashNamesOp(toolInput) && n.recordsLoaded() && !isGuestEarly && !n.isVisitorSession(sid) && !n.isAssistantSession(sid) && !req.WriteBoundary && !n.hasSessionContentTaint(sid) {
+	if in.HookEventName == "PreToolUse" && in.ToolName == "Bash" && !bashNamesCua(toolInput) && !bashNamesOp(toolInput) && !larkgateport.MaybeContainsCLIDocWrite(toolInput) && n.recordsLoaded() && !isGuestEarly && !n.isVisitorSession(sid) && !n.isAssistantSession(sid) && !req.WriteBoundary && !n.hasSessionContentTaint(sid) {
 		return nil, nil // not a conversation started with the write boundary or content taint either: checked below
 	}
 	createdAt := time.Now().UTC() // legacy client without occurrence transport
@@ -307,6 +307,9 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 				if out.decision == "deny" || (out.decision != "" && !req.WriteBoundary) {
 					return preToolDecision(out.decision, out.reason), nil
 				}
+			}
+			if reason, deny := n.docWriteRedirect(ctx, sid, in.Cwd, c.Command, ""); deny {
+				return preToolDecision("deny", reason), nil
 			}
 			if req.WriteBoundary {
 				if out, handled, err := n.hookWriteBoundary(ctx, in, ix, toolInput); handled || err != nil {
@@ -436,14 +439,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 				return permissionDecision(map[string]any{"behavior": "deny", "message": inboxMemoryWriteRefusal}), nil
 			}
 		}
-		if assistant && n.ownWorkspaceCall(in) { // its own directory, however the path spells it (assistant_workspace_allow.go)
-			n.logf("assistant %s: %s in its own directory allowed without a card", short(sid), in.ToolName)
-			var input map[string]any
-			_ = json.Unmarshal(in.ToolInput, &input)
-			return permissionDecision(map[string]any{"behavior": "allow", "updatedInput": input}), nil
-		}
-		if assistant && n.readOutsideCall(in) { // a read elsewhere, not of a space or a credential (assistant_read_outside.go)
-			n.logf("assistant %s: %s outside its directory allowed without a card", short(sid), in.ToolName)
+		if (assistant && (n.ownWorkspaceCall(in) || n.readOutsideCall(in))) || (larkgateport.IsReadOnlyPrepareMCPTool(in.ToolName, toolInput) && n.docPreparePermAllowed(ctx, sid, in.Cwd)) {
 			var input map[string]any
 			_ = json.Unmarshal(in.ToolInput, &input)
 			return permissionDecision(map[string]any{"behavior": "allow", "updatedInput": input}), nil
@@ -743,15 +739,7 @@ func toolSummary(name string, input json.RawMessage) string {
 	return hooks.ToolSummary(name, input)
 }
 
-// callerTools are the agents' own tools that act for the agent calling them: the manager's
-// (assistantwire.AgentToolNames: reporting to its supervisor; the decisions, thread, repositories and links of the
-// todo it works on), handing a subtask to another computer and reading it back (assistant/dispatch.go), and a task
-// leader's task_plan and task_review (assistant/task_leader.go), task_spawn, and file_transfer (its audit names
-// the Agent that moved a file, assistant/file_transfer.go) and the shared knowledge tools. The manager's come from the list it
-// reads itself, so a tool it adds there gets its caller here too (#9089: the repository tools were added to one list
-// only, and every agent's call of them reached the hub with no session).
-// onePasswordReadTools are the read-only 1Password metadata tools available to verified Persona Agent sessions
-// (never returning secret values, notes, or OTP codes, and always executed quietly without desktop approval prompts).
+// onePasswordReadTools are read-only 1Password metadata tools allowed quietly for verified Agent sessions.
 var onePasswordReadTools = []string{"onepassword_vaults", "onepassword_search", "onepassword_item"}
 
 func isOnePasswordReadTool(name string) bool {
@@ -760,7 +748,7 @@ func isOnePasswordReadTool(name string) bool {
 
 var callerTools = slices.Concat(assistantwire.AgentToolNames, assistantwire.A2AToolNames, onePasswordReadTools, []string{
 	"resource_status", "resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel", assistantwire.ResourceLaneTool, assistantwire.ResourceLaneControlTool,
-	"dispatch_start", "dispatch_read", "task_plan", "task_review", "task_spawn", "secret_store", "file_transfer",
+	"dispatch_start", "dispatch_read", "task_plan", "task_review", "task_spawn", "secret_store", "file_transfer", larkgateport.OutboundDocPrepareToolName,
 	assistantwire.KBAgentSearch, assistantwire.KBAgentRead, assistantwire.ExpandEventTool, assistantwire.AgentCommunicationTool, assistantwire.ArtifactToolName,
 })
 
