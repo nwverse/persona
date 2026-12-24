@@ -66,6 +66,9 @@ func FirstFactsDailyRun(tasks []Task, now time.Time, loc *time.Location) time.Ti
 func (sc *Schedule) nextDue(ctx context.Context, now time.Time, loc *time.Location, adjust func(context.Context, Task, time.Time, time.Time) time.Time) time.Time {
 	var next time.Time
 	for _, t := range sc.Tasks {
+		if !t.agentMode() {
+			continue
+		}
 		n := t.Next(now, loc)
 		n = schedulebackoff.ClampNext(t.Enabled, n, t.FailureBackoffUntil, now)
 		n = adjust(ctx, t, n, now)
@@ -171,7 +174,8 @@ func (t Task) CalendarDue(now time.Time, loc *time.Location) (first, due time.Ti
 		nextFn = func(after time.Time) time.Time { return rule.Next(after, loc) }
 	}
 
-	last := cmp.Or(t.LastRun, t.ArmedAt) // evaluate the first occurrence after creation, even when discovered late
+	cursor := t.calendarThrough()
+	last := cmp.Or(cursor, t.ArmedAt) // evaluate the first occurrence after creation, even when discovered late
 	switch {
 	case last.IsZero():
 		last = now.Add(-2 * time.Minute) // legacy task without an arming stamp (#664)
@@ -186,7 +190,7 @@ func (t Task) CalendarDue(now time.Time, loc *time.Location) (first, due time.Ti
 		return time.Time{}, time.Time{}
 	}
 	next := first
-	if t.Repeat == RepeatCron || t.CatchUpMinutes > 0 || t.LastRun.IsZero() {
+	if t.Repeat == RepeatCron || t.CatchUpMinutes > 0 || cursor.IsZero() {
 		// Times missed while the hub was down count once, as the latest of them. An opted-in daily rule may
 		// also cross more than one day; it still gets at most one run.
 		for n := nextFn(next); !n.IsZero() && !n.After(now); n = nextFn(n) {
@@ -221,6 +225,9 @@ func (sc *Schedule) planDue(now time.Time, loc *time.Location, checks dueChecks)
 	tasks := slices.Clone(sc.Tasks)
 	for i := range tasks {
 		t := &tasks[i]
+		if !t.agentMode() {
+			continue
+		}
 		if !t.SkipNextAt.IsZero() {
 			switch {
 			case !t.skipMatches(loc):
@@ -267,7 +274,7 @@ func (sc *Schedule) planDue(now time.Time, loc *time.Location, checks dueChecks)
 			first, next := t.CalendarDue(now, loc)
 			// A source conversation already running a turn (or starting one) holds the due task without consuming
 			// Enabled or advancing At; SessionsUpdated wakes this loop the moment the session goes idle.
-			if next.IsZero() || busyHold(t) || (!t.LastRun.IsZero() && waits(t, first)) {
+			if next.IsZero() || busyHold(t) || (!t.calendarThrough().IsZero() && waits(t, first)) {
 				continue
 			}
 			t.Started(now)
