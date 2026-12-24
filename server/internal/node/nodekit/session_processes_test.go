@@ -53,6 +53,7 @@ func TestSessionProcesses(t *testing.T) {
 		{"kept from before", nil, visitorProcess(parent, true), parent, true},
 		{"kept from before, its runtime runs it no more", []list{{pi, true, []proto.Session{second}}}, visitorProcess(parent, true), 0, false},
 		{"kept from before, listed by a command's runtime", []list{{of(child, parent), false, []proto.Session{runs}}}, visitorProcess(parent, true), parent, true},
+		{"kept from before, listed in the place of a command's runtime", []list{{of(child, other, parent).InPlaceOf(of(other, parent), "pi", "pi-1"), false, []proto.Session{runs}}}, visitorProcess(parent, true), parent, true},
 		{"kept from before, moved since", []list{{of(other), false, []proto.Session{runs}}}, visitorProcess(parent, true), other, false},
 		{"kept from before, listed elsewhere as not running", []list{{of(other), false, []proto.Session{not}}}, visitorProcess(parent, true), parent, true},
 		{"kept from before, listed elsewhere as not running, then by its own", []list{{of(other), false, []proto.Session{not}}, {pi, true, []proto.Session{runs}}}, visitorProcess(parent, true), parent, true},
