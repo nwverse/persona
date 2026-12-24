@@ -504,13 +504,17 @@ type hostModel struct {
 	sessions *sessionport.Client
 }
 
+// longModelCallSeconds is how long the minutes and the recap of a recording may take the model: the most the host gives
+// one call (model.complete's timeout_seconds). An hour of talk is minutes of writing.
+const longModelCallSeconds = 600
+
 func (m *hostModel) CompleteJSON(ctx context.Context, purpose, system, user string, maxTokens int) ([]byte, error) {
-	slot := ""
+	slot, seconds := "", 0
 	switch purpose {
 	case purposeMeetingMinutes:
-		slot = sessionport.ModelSlotMinutes
+		slot, seconds = sessionport.ModelSlotMinutes, longModelCallSeconds
 	case purposeKBCompress:
-		slot = sessionport.ModelSlotCompress
+		slot, seconds = sessionport.ModelSlotCompress, longModelCallSeconds
 	case purposeMeetingTitle:
 		slot = sessionport.ModelSlotTitle
 	case purposeMeetingAnswer:
@@ -524,7 +528,7 @@ func (m *hostModel) CompleteJSON(ctx context.Context, purpose, system, user stri
 	res, err := m.sessions.AssignedModel(ctx, slot, sessionport.ModelCompleteInput{
 		System:    system,
 		Messages:  []sessionport.ModelMessage{{Role: wire.ModelRoleUser, Content: user}},
-		MaxTokens: maxTokens,
+		MaxTokens: maxTokens, TimeoutSeconds: seconds,
 	})
 	if err != nil {
 		return nil, classifyModelError(err)

@@ -22,6 +22,7 @@ package summarywriter
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"sync/atomic"
 	"time"
@@ -172,6 +173,7 @@ type Service struct {
 	meetings     MeetingLister
 	pushChannels []string
 	keySeq       atomic.Uint64
+	process      string // this process's part of every save key (commit)
 }
 
 // New builds a Service over a store and model completer.
@@ -183,6 +185,7 @@ func New(store kbport.Store, model ModelCompleter, opts ...Option) *Service {
 		zone:        time.UTC,
 		ownerName:   "档案主人",
 		casAttempts: DefaultCASAttempts,
+		process:     rand.Text(),
 	}
 	for _, opt := range opts {
 		opt(s)
