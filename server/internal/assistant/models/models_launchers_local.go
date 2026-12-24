@@ -40,6 +40,41 @@ func (c *Component) ManagedOn(ctx context.Context, machine, name string) (Stored
 	return l, true
 }
 
+// ownUnderRegisteredName: a computer's own launcher whose name a local registration holds. A client is not given it:
+// an app keys a launcher by its name, and hiding one deletes by name, which would remove the registration.
+func ownUnderRegisteredName(stored []StoredLauncher, name, source string) bool {
+	return compat.Source(source) != "persona" &&
+		slices.ContainsFunc(stored, func(l StoredLauncher) bool { return l.Local && l.Name == name })
+}
+
+// shownProviders is providers as a client is given them.
+func (c *Component) shownProviders(ctx context.Context, providers []ModelProvider) []ModelProvider {
+	stored := c.StoredLaunchers(ctx)
+	return slices.DeleteFunc(slices.Clone(providers), func(p ModelProvider) bool {
+		name, ok := strings.CutPrefix(p.ID, "launcher.")
+		return ok && ownUnderRegisteredName(stored, name, p.Source)
+	})
+}
+
+// localCheckMachine is where "Test" runs a local launcher when no computer is named: the assistant's if the
+// registration covers it, else the first online one it covers. Elsewhere the name is that computer's own launcher,
+// whose answer would say nothing of the registration. "" for any other launcher: the assistant's, as before.
+func (c *Component) localCheckMachine(ctx context.Context, name string) (string, error) {
+	l, ok := c.ManagedNamed(ctx, name)
+	if !ok || !l.Local {
+		return "", nil
+	}
+	if id := c.host.Settings(ctx).machineID; id != "" && c.RegisteredOn(l, id) {
+		return id, nil
+	}
+	for _, d := range c.host.DeviceList(ctx) {
+		if d.Reachable && c.RegisteredOn(l, d.ID) {
+			return d.ID, nil
+		}
+	}
+	return "", errNoLauncherCheckMachine
+}
+
 // storedOn answers whether a name is a stored launcher's on machine: a local one only where it is registered.
 func (c *Component) storedOn(ctx context.Context) func(machine, name string) bool {
 	stored := c.StoredLaunchers(ctx)

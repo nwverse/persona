@@ -577,3 +577,113 @@ func TestLocalLauncherLeavesOtherComputersOfTheName(t *testing.T) {
 		})
 	}
 }
+
+// An app keys a launcher by its name, and hiding one deletes by name: what a client is shown holds a registered name
+// once, the registration. The list gives the other computers' own launcher of it too when asked.
+func TestLocalLauncherShowsARegisteredNameOnce(t *testing.T) {
+	name := localNames[0]
+	s, _ := localFixture(t)
+	get := func(path string, out any) {
+		t.Helper()
+		r := request(s, "GET", path, "")
+		if r.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", path, r.Code, r.Body)
+		}
+		if err := json.Unmarshal(r.Body.Bytes(), out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := func(query string) (named []string) {
+		t.Helper()
+		var out struct {
+			Launchers []LauncherView `json:"launchers"`
+		}
+		get("/api/v1/launchers"+query, &out)
+		for _, v := range out.Launchers {
+			if v.Name == name {
+				named = append(named, v.Source)
+			}
+		}
+		return named
+	}
+	if plain, asked := list(""), list("?same_name=1"); !slices.Equal(plain, []string{"zshrc"}) || !slices.Equal(asked, plain) {
+		t.Fatalf("without a registration: %v / %v", plain, asked)
+	}
+	savedLauncherView(t, s, "POST", "/api/v1/launchers", `{"name":"`+name+`","local":true,"share":"selected","scope_machines":["mac"]}`)
+	if got := list(""); !slices.Equal(got, []string{"persona"}) {
+		t.Fatalf("list: %v", got)
+	}
+	if got := list("?same_name=1"); !slices.Equal(got, []string{"persona", "zshrc"}) {
+		t.Fatalf("list with same_name: %v", got)
+	}
+	id := "launcher." + name
+	for _, path := range []string{"/api/v1/model-config", "/api/v1/model-config?view=inheritance",
+		"/api/v1/model-config/purposes/kb", "/api/v1/model-config/catalog"} {
+		var out struct {
+			Providers []struct {
+				ID string `json:"id"`
+			} `json:"providers"`
+			Purposes []struct {
+				ProviderIDs []string `json:"provider_ids"`
+			} `json:"purposes"`
+			Purpose struct {
+				ProviderIDs []string `json:"provider_ids"`
+			} `json:"purpose"`
+		}
+		get(path, &out)
+		rows := 0
+		for _, p := range out.Providers {
+			if p.ID == id {
+				rows++
+			}
+		}
+		if rows != 1 {
+			t.Fatalf("%s: %d providers %s", path, rows, id)
+		}
+		offered := [][]string{out.Purpose.ProviderIDs}
+		for _, p := range out.Purposes {
+			offered = append(offered, p.ProviderIDs)
+		}
+		for _, ids := range offered {
+			if i := slices.Index(ids, id); i >= 0 && slices.Contains(ids[i+1:], id) {
+				t.Fatalf("%s: offered twice in %v", path, ids)
+			}
+		}
+	}
+}
+
+// "Test" with no computer named runs the registration, not another computer's own launcher of the name.
+func TestLocalLauncherTestWithoutAComputerRunsWhereItIsRegistered(t *testing.T) {
+	name := localNames[0]
+	for _, c := range []struct {
+		what, scope, ran string
+		offline          bool
+	}{
+		{what: "the assistant's computer is registered", scope: `"share":"all"`, ran: "server/" + name},
+		{what: "another computer is", scope: `"share":"selected","scope_machines":["mac"]`, ran: "mac/" + name},
+		{what: "none that is online", scope: `"share":"selected","scope_machines":["mac"]`, offline: true},
+	} {
+		t.Run(c.what, func(t *testing.T) {
+			s, f := localFixture(t)
+			savedLauncherView(t, s, "POST", "/api/v1/launchers", `{"name":"`+name+`","local":true,`+c.scope+`}`)
+			f.mu.Lock()
+			if c.offline {
+				f.devices = []assistantwire.Device{{ID: "server", Online: true, Reachable: true}, {ID: "mac"}}
+			}
+			f.checked = nil
+			f.mu.Unlock()
+			r := request(s, "POST", "/api/v1/launchers/"+name+"/check", "")
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if c.offline {
+				if r.Code != http.StatusBadRequest || len(f.checked) != 0 {
+					t.Fatalf("%d %s, checked %v", r.Code, r.Body, f.checked)
+				}
+				return
+			}
+			if r.Code != http.StatusOK || !slices.Equal(f.checked, []string{c.ran}) {
+				t.Fatalf("%d %s, checked %v", r.Code, r.Body, f.checked)
+			}
+		})
+	}
+}

@@ -276,6 +276,9 @@ func providerOffersAPIEffort(p ModelProvider) bool {
 func (c *Component) purposeProviderIDs(p ModelPurpose, providers []ModelProvider, stored []StoredLauncher, roomHere []assistantwire.ConfiguredLauncher) []string {
 	ids := []string{}
 	for _, v := range providers {
+		if slices.Contains(ids, v.ID) { // a local registration and another computer's own launcher share one
+			continue
+		}
 		if v.Kind == proto.KindFallback {
 			if c.fallbackProviderCompatibleWith(p, v, providers, stored, roomHere, false) {
 				ids = append(ids, v.ID)
@@ -457,7 +460,7 @@ func (c *Component) ModelConfigRoutes() {
 		c.addModelUsage(ctx, purposes)
 		apierr.WriteJSON(w, map[string]any{
 			"purposes":                purposes,
-			"providers":               providers,
+			"providers":               c.shownProviders(ctx, providers),
 			"default_permission_mode": c.host.Settings(ctx).defaultPermissionMode,
 		})
 	})
@@ -492,7 +495,7 @@ func (c *Component) ModelConfigRoutes() {
 		}
 		apierr.WriteJSON(w, map[string]any{
 			"purpose":                 p,
-			"providers":               providers,
+			"providers":               c.shownProviders(ctx, providers),
 			"default_permission_mode": c.host.Settings(ctx).defaultPermissionMode,
 		})
 	}

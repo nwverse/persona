@@ -38,6 +38,10 @@ func (c *Component) LauncherRoutes() {
 		}
 		extension := r.Header.Get(assistantwire.RoleHeader) == roleExtension
 		views := c.withKeyMachines(ctx, c.launcherViewsFrom(ctx, zshrc, c.StoredLaunchers(ctx), !extension))
+		if r.URL.Query().Get("same_name") != "1" {
+			stored := c.StoredLaunchers(ctx)
+			views = slices.DeleteFunc(views, func(v LauncherView) bool { return ownUnderRegisteredName(stored, v.Name, v.Source) })
+		}
 		if b, ok := c.builtinClaude(ctx, zshrc); ok {
 			views = append(views, b)
 		}
@@ -397,7 +401,13 @@ func (c *Component) LauncherRoutes() {
 				break
 			}
 		}
-		machine, res, err := c.CheckModelProvider(ctx, provider, r.URL.Query().Get("machine"), r.URL.Query().Get("purpose"))
+		machine, res, err := r.URL.Query().Get("machine"), proto.LauncherCheck{}, error(nil)
+		if machine == "" {
+			machine, err = c.localCheckMachine(ctx, name)
+		}
+		if err == nil {
+			machine, res, err = c.CheckModelProvider(ctx, provider, machine, r.URL.Query().Get("purpose"))
+		}
 		if err != nil {
 			if errors.Is(err, errNoLauncherCheckMachine) {
 				apierr.Write(w, http.StatusBadRequest, err)
