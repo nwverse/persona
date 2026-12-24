@@ -139,6 +139,10 @@ class MeetingRecordingService : Service() {
         internal fun updateNotification(context: Context, state: MeetingRecordingUiState) {
             if (!state.isRecording) return
             ensureChannel(context)
+            // Notifications were refused: the recording goes on without the elapsed-time update.
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) return
             try {
                 NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, buildNotification(context, state))
             } catch (_: Throwable) {}
