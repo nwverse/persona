@@ -330,7 +330,7 @@ Core reads report saved execution gates even when `todos_v2` is disabled.
 | Read | Response |
 | --- | --- |
 | `GET /api/v1/tasks` | Flat `tasks` summaries with `counts` and an optional `next_cursor`. Pages have 50 rows by default. Set `limit` to 1–200 and pass `next_cursor` as `cursor` on the next read. Order is `updated_at` descending, then Manager and task ID ascending. `q` (at most 200 characters, else `400 invalid_task_search`) keeps the tasks whose title or notes contain its words, case and surrounding spaces ignored, before paging; `counts` still cover every task. A cursor goes on only with the `q` it was made with (`400 invalid_task_cursor` otherwise). Managers that take `q` name `tasks_search_v1` (#24893); the hub answers a read with `q` `409 task_search_unavailable` when a manager it would ask does not, rather than mix unfiltered rows into the page. `cards=waiting` adds the waiting tasks' cards ("Waiting tasks' cards" below). |
-| `GET /api/v1/tasks/revision` | Lightweight `{"revision": tag}` validator for the visible device list. |
+| `GET /api/v1/tasks/revision` | Lightweight `{"revision": tag}` validator for the visible device list. It also moves for a concern or a question of the owner's, whether or not the reader asked for owner rows. |
 | `GET /api/v1/tasks/{id}` | The task and its brief, acceptance criteria, retained conversation rounds and decisions. Full credentials also see stored links, gates and handoff history, and `blocks`: the open tasks waiting for this one to be done, each `{id, title}` (#26743). A task whose Agent did not start also carries `start_failure` (`code`, `args`, `machine`, `retry`) and `retry_with` ("Retrying on another launcher", #24265). Until an Agent works on it, `planned_run` (`machine_id`, `runtime`, `model`) says who its started plan names (#38647). |
 | `GET /api/v1/tasks/{id}/timeline` | Retained lifecycle facts in chronological order. An event can carry a `cause_ref` when its source is recorded. |
 | `GET /api/v1/tasks/{id}/rounds` | The task's conversation grouped into rounds, paged exactly like `GET /api/v1/todos/{id}/timeline`: `?before=<round id>&limit=<n>` (20 by default, at most 100) returns `{rounds,more}` oldest-first; an unknown cursor is `409 round_not_found` and an unknown task is `404 task_not_found`. Managers that serve it name `tasks_rounds_v1` (#34745). This is the round history the Web reads; `/timeline` stays the lifecycle event stream. |
@@ -347,6 +347,15 @@ page with its next list read. The hub stamps each card with its manager as it do
 and a scoped device get no `cards`, and a server that does not know the parameter sends none; the web then reads the
 details of up to 30 waiting tasks one by one.
 
+**The lists the manager keeps (#39998).** The manager answers a read of the task list from one it built before, for as
+long as that one holds. It keeps the four lists read last (`todolist.Projection`); the same list in another language
+counts as another one. They are read in turn: the list with the owner-only rows, for the page and the phones; the one
+without them; and one for each conversation asked about. Every list has the cards, and an answer leaves them out for a
+reader who has not asked for them. So a refresh of the page, which reads the open tasks and then the closed ones,
+builds the list once at most, unless something changes between the two reads. A write of the manager's own ends all of
+them, and the next read lets go of them. Until then they can hold up to four copies of closed tasks' notes, beside the
+limits of "Older closed tasks".
+
 **Older closed tasks (#36104, #39522).** The manager's book holds every to-do, but of a task that closed more than seven
 days before the manager started it holds only a header: its notes, reviews and brief stay in the database. A list reads
 them there for all such tasks at once. What was read is kept, decoded, for the next list: up to 32 MiB of notes and
@@ -355,6 +364,17 @@ all of it fits, what was used last stays and each list reads the rest again; one
 A task that is written moves into the book, whole, and leaves the cache, so the next read has the change. What a
 transaction reads is not kept, since it may not be committed. Each restart moves the seven days forward and so adds to
 the older tasks.
+
+**Saved states (#39893).** A list also needs every to-do's saved state, which holds the last review of its ledger, and to
+take the last one the database unpacks the ledger. So the manager keeps the states it has read, each with the versions
+of the rows it was read from (`xmin` and `ctid` of the to-do, its supervision and its repositories), and asks for the
+changed ones (`ListTodoStateChanges`): the database compares the versions and sends the states that differ, in one
+statement, so both are of one moment. Nothing has to tell the manager of a change: Postgres writes a new version of a row
+at every update, by whatever program, and a write that is rolled back leaves the old one. When the database's processes
+started is part of a version as well, since a database that was restored to an earlier moment, or lost its last commits
+in a crash, uses the same transaction numbers again; under a database role that may not see those processes nothing is
+kept. The state of a to-do that waits for the owner's decision is read each time, as it depends on the open decisions
+too. The states may take 8 MiB, in addition to the limits above; what does not fit is read each time.
 
 **Which to-dos are tasks.** A to-do is listed when it has task work: Agents, a plan, done-when criteria, pieces or a
 `part_of` request, prerequisites (`after`), a structured wait (`waiting_kind`), a task origin, repositories, an
@@ -2192,9 +2212,17 @@ they already do on seen (`docs/assistant/todo-status-sop.md` "Seen"):
   nobody asked for leave it as well: by a shared workspace, by a sub-Agent, after an engine switch, or by the creation id
   of a start that never answered.
   A start the hub keeps for a computer that is off takes the mark off when the Agent starts, also one put on meanwhile.
+  Resuming the to-do's stopped Agent on it (`agent_send` with `resume` and `todo_id`, #39777) takes it out once the
+  Agent has the message, not with the link, which is made before the owner is asked (`takeUpResumed`). A send that is
+  refused, declined or fails leaves the mark, and so does one whose answer never comes, though its link is kept.
+  A failed start that the resume reopened goes back to Someday with its failure.
+  The owner's hand-off to another engine or role (`POST /api/v1/todos/{id}/handoff` and its Task twin, #39784) takes it
+  out with the write that links the new Agent. The automatic starts on the same path do not: moving a computer's work,
+  the change of model after rework, and the dispatch executor. Both leave a mark put on after they were asked for: the
+  manager keeps the `state_revision` of each to-do's last Someday write (`taskapp.SomedayMarks`) and compares it, as
+  two marks with no date read the same.
   Other ways of putting an Agent on it leave the mark: those that go on with its work (a successor after its Agents
-  stopped, a checkpoint fork), resuming its stopped Agent (`agent_send`, #39777), and the owner's hand-off to another
-  engine or role (`POST /api/v1/todos/{id}/handoff`, #39784).
+  stopped, a checkpoint fork), and resuming an Agent that is still linked to it, without `todo_id`.
 - Neither is an edit: `updated_at` stays, as with seen. Both send the settled `{"type":"todos"}`.
 - The manager's `view` on every row of `GET /api/v1/todos` reads both (the redesign's status projection, the
   proposal's section 6.3, rows 12 and 13; `docs/assistant/todo-status-sop.md` "The hub's view"), but no client reads

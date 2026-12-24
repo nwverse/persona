@@ -180,6 +180,7 @@ CLASSIFICATION: dict[str, object] = {
     "manager_runtime_processes": Skip("managers/*/run/", PROCESS),
     "runtime_pipe": Skip("runtime.pipe", PROCESS),
     "runtime_pipe_staging": Skip("runtime.pipe.tmp-*", PROCESS),
+    "host_pressure_snapshot": Skip(".heavy-disk-pressure.json*", PROCESS),
     "hub_config_staging": Skip("hub.json.tmp-*", PROCESS),
     "container_config_staging": Skip("hub.json.new", PROCESS),
     "portable_backup_staging": Skip(".persona-backup-stage-*/", PROCESS),
@@ -187,6 +188,7 @@ CLASSIFICATION: dict[str, object] = {
     "node_package_publication": Skip(".node-packages.*/", PROCESS),
     "deployed_web_staging": Skip("web.new/", PROCESS),
     "knowledge_lock": Skip(".lock", PROCESS, "knowledge"),
+    "knowledge_heavy_disk_lock": Skip(".heavy-disk.lock", PROCESS, "knowledge"),
     # Diagnostics.
     "manager_logs": Skip("managers/*/manager.log*", LOGS),
     "runtime_logs": Skip("logs/", LOGS),
