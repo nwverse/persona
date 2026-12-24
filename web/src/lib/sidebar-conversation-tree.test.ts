@@ -79,6 +79,30 @@ describe("sidebar conversation tree preference", () => {
     expect(readSidebarConversationTreeEnabled()).toBe(true);
   });
 
+  it("pins a fresh profile as migrated so signing in later keeps the default-on setting", () => {
+    expect(readSidebarConversationTreeEnabled()).toBe(true);
+    expect(localStorage.getItem("persona.sidebar-conversation-tree.v2")).toBe("1");
+    expect(localStorage.getItem(key)).toBeNull();
+
+    // User now signs in (writing persona.token and theme) — must remain on, not flip to legacy off.
+    localStorage.setItem("persona.token", "new-session-token");
+    localStorage.setItem("persona.theme", "dark");
+    expect(readSidebarConversationTreeEnabled()).toBe(true);
+    expect(localStorage.getItem(key)).toBeNull();
+  });
+
+  it("keeps fresh sign-in via setToken / setPairedToken default-on without prior reads", async () => {
+    const { setPairedToken, setToken } = await import("./api");
+    setToken("fresh-token", "dev-1");
+    expect(localStorage.getItem("persona.sidebar-conversation-tree.v2")).toBe("1");
+    expect(readSidebarConversationTreeEnabled()).toBe(true);
+
+    localStorage.clear();
+    setPairedToken("paired-token", "dev-2");
+    expect(localStorage.getItem("persona.sidebar-conversation-tree.v2")).toBe("1");
+    expect(readSidebarConversationTreeEnabled()).toBe(true);
+  });
+
   it("defaults to On when storage is unavailable", () => {
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("Storage unavailable"); });
     expect(readSidebarConversationTreeEnabled()).toBe(true);
