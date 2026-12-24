@@ -70,7 +70,9 @@ func blockText(b block) string {
 	case "code":
 		text = plain(b.Code.RichText)
 	case "child_page":
-		text = plain(b.ChildPage.Title)
+		return childLine("Subpage", b.ChildPage.Title, b.ID)
+	case "child_database":
+		return childLine("Database", b.ChildDB.Title, b.ID)
 	case "to_do":
 		text = "- [ ] " + plain(b.Todo.RichText)
 		if b.Todo.Checked {
@@ -84,20 +86,39 @@ func blockText(b block) string {
 	return text
 }
 
+// childLine names a subpage or an inline database with its ID. It is a page of its own, read on request by that ID
+// instead of being inlined into its parent.
+func childLine(kind, title, id string) string {
+	title = strings.Join(strings.Fields(title), " ")
+	if title == "" {
+		title = "Untitled"
+	}
+	return "[" + kind + ": " + title + "] ID: " + id
+}
+
+// ownPage reports whether b is a page or database of its own rather than content of the page being read.
+func ownPage(b block) bool { return b.Type == "child_page" || b.Type == "child_database" }
+
+// blockPages is how many result pages (100 blocks each) one level is read for.
+const blockPages = 4
+
+// moreBlocks marks a level that has more blocks than were read, so a long page does not look complete.
+const moreBlocks = "[More blocks follow that are not shown]"
+
 func (a *app) readBlocks(ctx context.Context, id string, depth int) ([]string, error) {
 	if depth > 3 {
 		return nil, nil
 	}
 	var lines []string
 	cursor, seen := "", map[string]bool{}
-	for range 4 {
+	for n := 1; ; n++ {
 		page, err := a.client.children(ctx, id, cursor)
 		if err != nil {
 			return nil, err
 		}
 		for _, b := range page.Results {
 			lines = append(lines, blockText(b))
-			if b.HasChildren && depth < 3 {
+			if b.HasChildren && depth < 3 && !ownPage(b) {
 				children, err := a.readBlocks(ctx, b.ID, depth+1)
 				if err != nil {
 					return nil, err
@@ -112,6 +133,10 @@ func (a *app) readBlocks(ctx context.Context, id string, depth int) ([]string, e
 		}
 		if seen[*page.NextCursor] {
 			return nil, errors.New("Notion repeated its pagination cursor")
+		}
+		if n == blockPages {
+			lines = append(lines, moreBlocks)
+			break
 		}
 		seen[*page.NextCursor], cursor = true, *page.NextCursor
 	}
