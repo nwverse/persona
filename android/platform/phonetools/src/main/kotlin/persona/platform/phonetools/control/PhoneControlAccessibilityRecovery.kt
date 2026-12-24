@@ -25,8 +25,8 @@ import android.provider.Settings
  * Two safeguards keep an update/OEM reset from being recorded as the person's choice:
  *
  * 1. A removal (system-list observer or unbind with the entry already gone) inside [RECENT_CHANGE_WINDOW_MS] after
- *    process start or the last package update keeps [Intent.Wanted], because that is exactly when the system is known
- *    to strip accessibility services. Only a removal later in the session is treated as the person switching it off.
+ *    process start or the last package update keeps [Intent.Wanted] and can trigger one automatic write. Only a
+ *    removal later in the session is treated as the person switching it off.
  * 2. Recovery and reminders additionally require the Remote screen control master switch to be on. The switch is
  *    mirrored here from the pairing-scoped DataStore (the update receiver and app start can run before that store is
  *    read); when its value is unknown the service is neither restored nor reminded until the runtime reads it.
@@ -67,6 +67,8 @@ object PhoneControlAccessibilityRecovery {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var observer: ContentObserver? = null
+    private var wasListed = false
+    private var attemptedWindowStart: Long? = null
 
     /** Test seams for the time window; production uses wall clock and the process start time. Public so app-module tests can drive the window. */
     @Volatile
@@ -79,15 +81,11 @@ object PhoneControlAccessibilityRecovery {
     var lastUpdateSource: (Context) -> Long = { context -> readLastUpdateTime(context) }
 
     /**
-     * App-layer hook invoked whenever the service/list state changes (connect, removal, unbind). The app recomputes the
-     * shared notification from both services instead of cancelling it blindly.
+     * App-layer hook for service, system list and master-switch changes. The app recomputes the shared notification
+     * after recovery has had a chance to run.
      */
     @Volatile
     var onStateChanged: (() -> Unit)? = null
-
-    /** Called after a recovery attempt could not re-enable the service; the app posts the shared reminder. */
-    @Volatile
-    var onRecoveryNeeded: (() -> Unit)? = null
 
     private var processStartWallMillis: Long = System.currentTimeMillis()
 
@@ -107,13 +105,26 @@ object PhoneControlAccessibilityRecovery {
 
     /**
      * Mirrors the pairing-scoped Remote screen control master switch so the update receiver and early app start can
-     * gate recovery before the DataStore flow emits. Called by [PhoneToolSettings] on every change and after load.
+     * gate recovery before DataStore loads. A switch change also refreshes any reminder already on screen.
      */
     fun setMasterSwitch(context: Context, enabled: Boolean) {
-        prefs(context).edit()
+        if (mirrorMasterSwitch(context, enabled, editedInApp = true)) onStateChanged?.invoke()
+    }
+
+    @Synchronized
+    private fun mirrorMasterSwitch(context: Context, enabled: Boolean, editedInApp: Boolean = false): Boolean {
+        val changed = masterSwitch(context) != enabled
+        val preferences = prefs(context)
+        val skipLegacyMigration = editedInApp && !preferences.getBoolean(KEY_LEGACY_MIGRATED, false)
+        if (!changed && !skipLegacyMigration) return false
+
+        val edit = preferences.edit()
             .putBoolean(KEY_MASTER_KNOWN, true)
             .putBoolean(KEY_MASTER_ENABLED, enabled)
-            .apply()
+        // A choice recorded by this version is no evidence of an earlier system accessibility grant.
+        if (skipLegacyMigration) edit.putBoolean(KEY_LEGACY_MIGRATED, true)
+        edit.apply()
+        return changed
     }
 
     /** The last known master-switch value, or null before the pairing-scoped store has been read. */
@@ -123,7 +134,9 @@ object PhoneControlAccessibilityRecovery {
     }
 
     /** Called from [PhoneControlAccessibilityService.onServiceConnected]: the system bound the service, so the person wants it. */
+    @Synchronized
     fun onServiceConnected(context: Context) {
+        wasListed = true
         if (PrivacySafePauseStore.isPaused(context)) return
         setIntent(context, Intent.Wanted)
         onStateChanged?.invoke()
@@ -135,23 +148,18 @@ object PhoneControlAccessibilityRecovery {
      * while the entry stays listed) the intent stays Wanted so the system reset is recovered. Safe Pause removals are
      * excluded because that flow records and restores the list itself.
      */
-    fun onServiceUnbound(context: Context) {
-        if (PrivacySafePauseStore.isPaused(context)) return
-        if (intent(context) != Intent.Wanted) return
-        val component = component(context).flattenToString()
-        if (component !in readEnabledComponents(context).map { it.flattenToString() }) {
-            onComponentRemoved(context)
-        }
-    }
+    fun onServiceUnbound(context: Context) = onSystemListChanged(context)
 
     /**
      * Watches the system accessibility list while the process is alive. A removal outside the startup/update window
      * that is not our own Safe Pause write is the person switching the service off. Inside the window it is treated as
-     * a system reset and stays Wanted.
+     * a system reset and gets a bounded recovery attempt.
      */
+    @Synchronized
     fun startWatching(context: Context) {
         if (observer != null) return
         val appContext = context.applicationContext
+        wasListed = isListed(appContext) == true
         val contentObserver = object : ContentObserver(mainHandler) {
             override fun onChange(selfChange: Boolean) = onSystemListChanged(appContext)
         }
@@ -165,37 +173,34 @@ object PhoneControlAccessibilityRecovery {
         observer = contentObserver
     }
 
-    /** Pure decision for a list change; the observer and tests call this. */
+    /** Handles an actual transition of our component. Other services can edit this list independently. */
+    @Synchronized
     fun onSystemListChanged(context: Context) {
-        if (PrivacySafePauseStore.isPaused(context)) return
-        if (intent(context) != Intent.Wanted) return
-        val component = component(context).flattenToString()
-        val enabled = readEnabledComponents(context).map { it.flattenToString() }.toSet()
-        if (component !in enabled) {
+        val listed = isListed(context) ?: return
+        if (listed == wasListed) return
+        wasListed = listed
+        if (!listed && !PrivacySafePauseStore.isPaused(context) && intent(context) == Intent.Wanted) {
             onComponentRemoved(context)
         }
-    }
-
-    private fun onComponentRemoved(context: Context) {
-        if (withinRecentChangeWindow(context)) {
-            // System reset around update/startup: keep Wanted so recovery can put it back.
-            onStateChanged?.invoke()
-            return
-        }
-        setIntent(context, Intent.DisabledByUser)
         onStateChanged?.invoke()
     }
 
-    /**
-     * True while the removal can still be explained by an update or a freshly started process. The window starts at
-     * the later of process start and the package's last update time, so a reboot long after the update is covered by
-     * process start, and an update followed by a delayed broadcast is covered by lastUpdateTime.
-     */
-    fun withinRecentChangeWindow(context: Context): Boolean {
-        val now = nowSource()
-        val since = maxOf(processStartSource(), lastUpdateSource(context))
-        return now - since <= RECENT_CHANGE_WINDOW_MS
+    private fun onComponentRemoved(context: Context) {
+        val windowStart = recoveryWindowStart(context)
+        if (withinRecentChangeWindow(windowStart)) {
+            restore(context, windowStart = windowStart)
+        } else {
+            setIntent(context, Intent.DisabledByUser)
+        }
     }
+
+    /**
+     * A new process covers reboots and a new package timestamp covers updates, even if the broadcast arrives late.
+     */
+    private fun recoveryWindowStart(context: Context): Long = maxOf(processStartSource(), lastUpdateSource(context))
+
+    private fun withinRecentChangeWindow(windowStart: Long): Boolean =
+        nowSource() - windowStart <= RECENT_CHANGE_WINDOW_MS
 
     private fun readLastUpdateTime(context: Context): Long = runCatching {
         context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
@@ -226,8 +231,9 @@ object PhoneControlAccessibilityRecovery {
         return false
     }
 
-    fun isEnabled(context: Context): Boolean =
-        PrivacySafePauseStore.isAccessibilityServiceEnabled(
+    private fun isEnabled(context: Context): Boolean =
+        // Android can still report a live binding briefly after the secure list has dropped the service.
+        isListed(context) ?: PrivacySafePauseStore.isAccessibilityServiceEnabled(
             context = context,
             component = component(context),
             liveBound = PhoneControlAccessibilityService.instance.value != null,
@@ -237,25 +243,35 @@ object PhoneControlAccessibilityRecovery {
      * Brings the service back when the person wanted it, the master switch is on and it is currently off. Writes the
      * whole enabled-services list back with only this component added, preserving every other app's services.
      */
-    fun restore(context: Context, masterEnabled: Boolean? = null): Boolean {
+    @Synchronized
+    private fun restore(
+        context: Context,
+        masterEnabled: Boolean? = null,
+        windowStart: Long = recoveryWindowStart(context),
+    ): Boolean {
         if (PrivacySafePauseStore.isPaused(context)) return false
         if (isEnabled(context)) return true
         if (intent(context) != Intent.Wanted) return false
         if (!masterIsOn(context, masterEnabled)) return false
         if (!canWriteSecureSettings(context)) return false
         return runCatching {
-            val current = Settings.Secure.getString(
+            val component = component(context)
+            val current = enabledServiceList(context)
+            if (current.containsComponent(component)) return true
+
+            // A startup write and observer callbacks share one attempt. A delayed runtime recovery in the same
+            // process must also respect it if Android removes the service again.
+            if (attemptedWindowStart == windowStart) return false
+            if (withinRecentChangeWindow(windowStart)) attemptedWindowStart = windowStart
+
+            val listWritten = Settings.Secure.putString(
                 context.contentResolver,
                 Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-            ).orEmpty()
-            val merged = mergeComponent(current, component(context).flattenToString())
-            Settings.Secure.putString(
-                context.contentResolver,
-                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-                merged,
+                mergeComponent(current, component.flattenToString()),
             )
+            if (!listWritten) return false
+            wasListed = true
             Settings.Secure.putInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
-            true
         }.getOrDefault(false)
     }
 
@@ -269,7 +285,10 @@ object PhoneControlAccessibilityRecovery {
      * read by the runtime; null uses the last mirrored value. When neither is known the outcome is [Outcome.MasterUnknown]
      * and the caller waits for the runtime rather than assuming the switch is on.
      */
+    @Synchronized
     fun recover(context: Context, masterEnabled: Boolean? = null, legacyMasterEnabled: Boolean? = null): Outcome {
+        // The caller refreshes after recovery, so loading an enabled switch does not flash a reminder first.
+        if (masterEnabled != null) mirrorMasterSwitch(context, masterEnabled)
         if (PrivacySafePauseStore.isPaused(context)) return Outcome.Paused
         if (isEnabled(context)) return Outcome.AlreadyEnabled
         if (intent(context) == Intent.DisabledByUser) return Outcome.DisabledByUser
@@ -308,15 +327,14 @@ object PhoneControlAccessibilityRecovery {
     private fun component(context: Context): ComponentName =
         ComponentName(context, PhoneControlAccessibilityService::class.java)
 
-    private fun readEnabledComponents(context: Context): List<ComponentName> =
-        runCatching {
-            Settings.Secure.getString(
-                context.contentResolver,
-                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-            ).orEmpty()
-        }.getOrDefault("")
-            .split(':')
-            .mapNotNull { entry -> entry.trim().takeIf { it.isNotEmpty() }?.let(ComponentName::unflattenFromString) }
+    private fun isListed(context: Context): Boolean? =
+        runCatching { enabledServiceList(context).containsComponent(component(context)) }.getOrNull()
+
+    private fun enabledServiceList(context: Context): String =
+        Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
+
+    private fun String.containsComponent(component: ComponentName): Boolean =
+        split(':').any { ComponentName.unflattenFromString(it.trim()) == component }
 
     /** Pure merge: keeps every existing entry (including other apps) and appends [component] once. */
     internal fun mergeComponent(current: String, component: String): String {
@@ -326,8 +344,10 @@ object PhoneControlAccessibilityRecovery {
 
     fun resetForTest(context: Context) {
         prefs(context).edit().clear().apply()
-        observer?.let { runCatching { context.applicationContext.contentResolver.unregisterContentObserver(it) } }
-        observer = null
+        stopWatching(context)
+        wasListed = false
+        attemptedWindowStart = null
+        onStateChanged = null
         processStartWallMillis = System.currentTimeMillis()
     }
 }

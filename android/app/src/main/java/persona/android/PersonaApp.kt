@@ -108,10 +108,6 @@ class PersonaApp : Application() {
         // Shared accessibility recovery: one notification for the capsule and remote control, and a watcher that
         // distinguishes the person switching a service off from an update/restart reset.
         persona.android.accessibility.AccessibilityRecovery.install(this)
-        persona.platform.phonetools.control.PhoneControlAccessibilityRecovery.onRecoveryNeeded = {
-            // The runtime has already mirrored the real master switch; refresh the shared reminder from both services.
-            persona.android.accessibility.AccessibilityRecovery.refresh(this)
-        }
         backgroundScope.launch { persona.platform.shortcuts.SafePauseWidget.refreshData(this@PersonaApp) }
         // The core modules' words (errors, the data repositories' state) in the shown language (docs/protocol/i18n.md).
         persona.core.contracts.CoreText.words = { it.resolve(this) }

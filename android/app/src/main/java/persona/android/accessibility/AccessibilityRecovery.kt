@@ -17,9 +17,8 @@ import persona.platform.phonetools.control.PrivacySafePauseStore
  * keeper and remote screen control.
  *
  * Both services share one notification id and one channel, so when both need the person there is exactly one reminder
- * that opens Android's accessibility settings. Whenever either service connects, unbinds or changes its system-list
- * state, [refresh] recomputes the reminder from both services: one service connecting must not cancel the other's
- * still-needed reminder. Banking Safe Pause owns its own restore flow and suppresses every reminder here.
+ * that opens Android's accessibility settings. [refresh] recomputes it from both services when a service changes or
+ * the remote-control master switch changes. Banking Safe Pause owns its restore flow and suppresses the reminder.
  */
 object AccessibilityRecovery {
     private const val CHANNEL = "accessibility-recovery"
@@ -43,12 +42,6 @@ object AccessibilityRecovery {
         if (PrivacySafePauseStore.isPaused(context)) {
             clear(context)
             return false
-        }
-
-        // The runtime passes the real stored switch; mirror it so the recompute in refresh() can gate the reminder
-        // even before the pairing-scoped DataStore emits. Null (update receiver before load) leaves it unknown.
-        if (legacyRemoteControlEnabled != null) {
-            PhoneControlAccessibilityRecovery.setMasterSwitch(context, legacyRemoteControlEnabled)
         }
 
         val capsuleWanted = CapsuleKeeper.wanted(context) && !CapsuleKeeper.enabled(context)
@@ -121,6 +114,7 @@ object AccessibilityRecovery {
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setContentIntent(open)
+            .setOnlyAlertOnce(true)
             .setAutoCancel(true)
             .build()
         val _ = runCatching { manager.notify(NOTIFICATION_ID, notification) }

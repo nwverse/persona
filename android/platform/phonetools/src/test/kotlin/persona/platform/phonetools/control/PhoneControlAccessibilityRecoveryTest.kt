@@ -210,7 +210,7 @@ class PhoneControlAccessibilityRecoveryTest {
     // ---- startup/update window (review point 3) ----
 
     @Test
-    fun removalInsideProcessStartupWindowKeepsWantedAndCanRecover() {
+    fun removalInsideProcessStartupWindowKeepsWantedAndRecovers() {
         grantWriteSecureSettings()
         setMaster(true)
         markWanted()
@@ -224,11 +224,12 @@ class PhoneControlAccessibilityRecoveryTest {
         PhoneControlAccessibilityRecovery.onSystemListChanged(context)
 
         assertEquals(PhoneControlAccessibilityRecovery.Intent.Wanted, PhoneControlAccessibilityRecovery.intent(context))
-        assertEquals(PhoneControlAccessibilityRecovery.Outcome.Restored, PhoneControlAccessibilityRecovery.recover(context))
+        assertEquals("$thirdParty:$own", enabledList())
+        assertEquals(PhoneControlAccessibilityRecovery.Outcome.AlreadyEnabled, PhoneControlAccessibilityRecovery.recover(context))
     }
 
     @Test
-    fun removalInsideUpdateWindowKeepsWantedAndCanRecover() {
+    fun removalInsideUpdateWindowKeepsWantedAndRecovers() {
         grantWriteSecureSettings()
         setMaster(true)
         markWanted()
@@ -243,7 +244,8 @@ class PhoneControlAccessibilityRecoveryTest {
         PhoneControlAccessibilityRecovery.onSystemListChanged(context)
 
         assertEquals(PhoneControlAccessibilityRecovery.Intent.Wanted, PhoneControlAccessibilityRecovery.intent(context))
-        assertEquals(PhoneControlAccessibilityRecovery.Outcome.Restored, PhoneControlAccessibilityRecovery.recover(context))
+        assertEquals("$thirdParty:$own", enabledList())
+        assertEquals(PhoneControlAccessibilityRecovery.Outcome.AlreadyEnabled, PhoneControlAccessibilityRecovery.recover(context))
     }
 
     @Test

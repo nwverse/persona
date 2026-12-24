@@ -177,14 +177,12 @@ class PhoneControlRuntime(
         // StateFlow placeholder is false), so wait for it instead of reading the placeholder.
         scope.launch {
             val storedMaster = settings.readStoredRemoteControlEnabled()
-            val outcome = PhoneControlAccessibilityRecovery.recover(
+            PhoneControlAccessibilityRecovery.recover(
                 appContext,
                 masterEnabled = storedMaster,
                 legacyMasterEnabled = storedMaster,
             )
-            if (outcome == PhoneControlAccessibilityRecovery.Outcome.RestoreFailed) {
-                PhoneControlAccessibilityRecovery.onRecoveryNeeded?.invoke()
-            }
+            PhoneControlAccessibilityRecovery.onStateChanged?.invoke()
         }
         val initialMaster = isEffectiveEnabled()
         val initialPrivileged = !automation && !PrivacySafePauseStore.paused.value && settings.privilegedShellEnabled.value

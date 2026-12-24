@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.provider.Settings
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -17,7 +18,10 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import persona.android.R
 import persona.android.capsule.CapsuleKeeper
+import persona.core.contracts.HubScope
+import persona.platform.phonetools.PhoneToolSettings
 import persona.platform.phonetools.control.PhoneControlAccessibilityRecovery
 import persona.platform.phonetools.control.PhoneControlAccessibilityService
 import persona.platform.phonetools.control.PrivacySafePauseStore
@@ -28,6 +32,7 @@ class AccessibilityRecoveryTest {
     private lateinit var context: Context
     private lateinit var capsuleComponent: String
     private lateinit var remoteComponent: String
+    private val thirdPartyComponent = "com.other.app/.Helper"
 
     private var nowMs = 1_000_000L
     private var processStartMs = 1_000_000L
@@ -86,8 +91,28 @@ class AccessibilityRecoveryTest {
         PhoneControlAccessibilityRecovery.setMasterSwitch(context, enabled)
 
     private fun listContains(component: String): Boolean =
+        enabledServices().split(':').contains(component)
+
+    private fun enabledServices(): String =
         Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
-            .split(':').contains(component)
+
+    private fun writeEnabledServices(components: String) {
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, components)
+    }
+
+    private fun startWithRemoteEnabled(master: Boolean? = true) {
+        processStartMs = nowMs - 5_000L
+        writeEnabledServices("$thirdPartyComponent:$remoteComponent")
+        if (master != null) setMaster(master)
+        markRemoteWantedKeepMaster()
+        AccessibilityRecovery.install(context)
+        assertFalse(AccessibilityRecovery.recover(context))
+    }
+
+    private fun observeRemoteRemoval() {
+        writeEnabledServices(thirdPartyComponent)
+        PhoneControlAccessibilityRecovery.onSystemListChanged(context)
+    }
 
     // ---- notification recompute (review point 1) ----
 
@@ -237,25 +262,123 @@ class AccessibilityRecoveryTest {
         assertEquals(0, notifications().size)
     }
 
+    @Test
+    fun switchingRemoteControlOffDismissesExistingNotification() = runTest {
+        val settings = PhoneToolSettings(context, HubScope("accessibility-recovery", "remote"), backgroundScope)
+        settings.setRemoteControlEnabled(true)
+        markRemoteWantedKeepMaster()
+        AccessibilityRecovery.install(context)
+        assertTrue(AccessibilityRecovery.recover(context))
+        assertEquals(context.getString(R.string.app_accessibility_remote_off_title), notifications().single().extras.getString("android.title"))
+
+        settings.setRemoteControlEnabled(false)
+
+        assertTrue(notifications().isEmpty())
+    }
+
+    @Test
+    fun switchingRemoteControlOffKeepsOnlyCapsuleNotification() = runTest {
+        val settings = PhoneToolSettings(context, HubScope("accessibility-recovery", "both"), backgroundScope)
+        settings.setRemoteControlEnabled(true)
+        markRemoteWantedKeepMaster()
+        markCapsuleWanted()
+        AccessibilityRecovery.install(context)
+        assertTrue(AccessibilityRecovery.recover(context))
+        assertEquals(context.getString(R.string.app_accessibility_off_title), notifications().single().extras.getString("android.title"))
+
+        settings.setRemoteControlEnabled(false)
+
+        assertEquals(context.getString(R.string.app_capsule_keeper_off_title), notifications().single().extras.getString("android.title"))
+    }
+
     // ---- startup/update window (review point 3) ----
 
     @Test
-    fun removalInsideStartupWindowIsRecoveredInsteadOfRecordedAsUserDisable() {
+    fun observedRemovalInsideStartupWindowRestoresWithoutReminder() {
         shadowOf(context as Application).grantPermissions(Manifest.permission.WRITE_SECURE_SETTINGS)
-        setMaster(true)
-        markRemoteWanted()
-        processStartMs = nowMs - 5_000L
-        Settings.Secure.putString(
-            context.contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-            "com.other.app/.Helper",
-        )
+        startWithRemoteEnabled()
 
-        AccessibilityRecovery.recover(context)
+        observeRemoteRemoval()
 
         assertEquals(PhoneControlAccessibilityRecovery.Intent.Wanted, PhoneControlAccessibilityRecovery.intent(context))
-        assertTrue(listContains(remoteComponent))
-        assertEquals(0, notifications().size)
+        assertEquals("$thirdPartyComponent:$remoteComponent", enabledServices())
+        assertTrue(notifications().isEmpty())
+    }
+
+    @Test
+    fun secondObservedRemovalInsideStartupWindowDoesNotRestoreAgain() {
+        shadowOf(context as Application).grantPermissions(Manifest.permission.WRITE_SECURE_SETTINGS)
+        startWithRemoteEnabled()
+        observeRemoteRemoval()
+        assertEquals("$thirdPartyComponent:$remoteComponent", enabledServices())
+        PhoneControlAccessibilityRecovery.onServiceConnected(context)
+
+        observeRemoteRemoval()
+
+        assertEquals(thirdPartyComponent, enabledServices())
+        AccessibilityRecovery.recover(context)
+        assertEquals(thirdPartyComponent, enabledServices())
+        assertEquals(context.getString(R.string.app_accessibility_remote_off_title), notifications().single().extras.getString("android.title"))
+    }
+
+    @Test
+    fun observedRemovalWithoutPermissionPostsOneReminderOpeningAccessibilitySettings() {
+        startWithRemoteEnabled()
+
+        observeRemoteRemoval()
+
+        assertEquals(thirdPartyComponent, enabledServices())
+        val notification = notifications().single()
+        assertEquals(context.getString(R.string.app_accessibility_remote_off_title), notification.extras.getString("android.title"))
+        assertEquals(Settings.ACTION_ACCESSIBILITY_SETTINGS, shadowOf(notification.contentIntent).savedIntent.action)
+    }
+
+    @Test
+    fun observedRemovalDuringSafePauseDoesNotRestoreOrRemind() {
+        shadowOf(context as Application).grantPermissions(Manifest.permission.WRITE_SECURE_SETTINGS)
+        startWithRemoteEnabled()
+        PrivacySafePauseStore.setPaused(context, paused = true)
+
+        observeRemoteRemoval()
+
+        assertEquals(thirdPartyComponent, enabledServices())
+        assertEquals(PhoneControlAccessibilityRecovery.Intent.Wanted, PhoneControlAccessibilityRecovery.intent(context))
+        assertTrue(notifications().isEmpty())
+    }
+
+    @Test
+    fun observedRemovalWithMasterSwitchOffDoesNotRestoreOrRemind() {
+        shadowOf(context as Application).grantPermissions(Manifest.permission.WRITE_SECURE_SETTINGS)
+        startWithRemoteEnabled(master = false)
+
+        observeRemoteRemoval()
+
+        assertEquals(thirdPartyComponent, enabledServices())
+        assertTrue(notifications().isEmpty())
+    }
+
+    @Test
+    fun observedRemovalWithMasterSwitchUnknownDoesNotRestoreOrRemind() {
+        shadowOf(context as Application).grantPermissions(Manifest.permission.WRITE_SECURE_SETTINGS)
+        startWithRemoteEnabled(master = null)
+
+        observeRemoteRemoval()
+
+        assertEquals(thirdPartyComponent, enabledServices())
+        assertTrue(notifications().isEmpty())
+    }
+
+    @Test
+    fun unrelatedListChangeDoesNotReclassifyAnEarlierRemoval() {
+        startWithRemoteEnabled()
+        observeRemoteRemoval()
+        nowMs += PhoneControlAccessibilityRecovery.RECENT_CHANGE_WINDOW_MS
+        writeEnabledServices("$thirdPartyComponent:com.another.app/.Helper")
+
+        PhoneControlAccessibilityRecovery.onSystemListChanged(context)
+
+        assertEquals(PhoneControlAccessibilityRecovery.Intent.Wanted, PhoneControlAccessibilityRecovery.intent(context))
+        assertEquals(context.getString(R.string.app_accessibility_remote_off_title), notifications().single().extras.getString("android.title"))
     }
 
     @Test
@@ -345,6 +468,20 @@ class AccessibilityRecoveryTest {
 
         assertFalse(posted)
         assertEquals(0, notifications().size)
+    }
+
+    @Test
+    fun newMasterSwitchChoiceWithoutAccessibilityGrantIsNotMigrated() = runTest {
+        val settings = PhoneToolSettings(context, HubScope("accessibility-recovery", "fresh"), backgroundScope)
+        shadowOf(context as Application).grantPermissions(Manifest.permission.WRITE_SECURE_SETTINGS)
+        writeEnabledServices(thirdPartyComponent)
+        settings.setRemoteControlEnabled(true)
+
+        AccessibilityRecovery.recover(context, legacyRemoteControlEnabled = settings.readStoredRemoteControlEnabled())
+
+        assertEquals(PhoneControlAccessibilityRecovery.Intent.Unknown, PhoneControlAccessibilityRecovery.intent(context))
+        assertEquals(thirdPartyComponent, enabledServices())
+        assertTrue(notifications().isEmpty())
     }
 
     @Test

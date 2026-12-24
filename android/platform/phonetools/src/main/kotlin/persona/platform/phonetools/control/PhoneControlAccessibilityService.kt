@@ -72,9 +72,7 @@ class PhoneControlAccessibilityService : AccessibilityService() {
     override fun onUnbind(intent: Intent?): Boolean {
         val _ = _instance.compareAndSet(this, null)
         TaskStatusOverlay.recheckActiveWindow()
-        // The system unbinds a live service when the person switches it off in settings; an update or OEM force-stop
-        // kills the process without this callback, so a removal observed here is the user's choice. Safe Pause writes
-        // are excluded inside the recovery store.
+        // A service can unbind before the system-list observer runs. Use the same recovery and Safe Pause checks.
         PhoneControlAccessibilityRecovery.onServiceUnbound(this)
         PrivacySafePauseStore.onAccessibilityServiceDisconnected()
         return super.onUnbind(intent)

@@ -52,15 +52,10 @@ class PhoneToolSettings(context: Context, scope: HubScope, coroutineScope: Corou
     }
 
     /**
-     * Reads the stored master switch directly from the DataStore's first emission and mirrors it for the recovery
-     * path. The [remoteControlEnabled] StateFlow starts with a false placeholder, so collecting its first value can race
-     * the disk read; recovery and legacy migration must use this real value.
+     * Reads the stored master switch for recovery and legacy migration. The [remoteControlEnabled] StateFlow starts
+     * with a false placeholder, so its first value can race the disk read.
      */
-    suspend fun readStoredRemoteControlEnabled(): Boolean {
-        val enabled = store.data.first()[KEY_REMOTE_CONTROL] == true
-        PhoneControlAccessibilityRecovery.setMasterSwitch(appContext, enabled)
-        return enabled
-    }
+    suspend fun readStoredRemoteControlEnabled(): Boolean = store.data.first()[KEY_REMOTE_CONTROL] == true
 
     suspend fun setAllowNotificationOtpAutoLogin(allowed: Boolean) {
         store.edit { it[KEY_ALLOW_OTP] = allowed }
