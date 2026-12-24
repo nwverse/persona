@@ -17,6 +17,8 @@ const (
 	LarkPreviewMaxMentions = 20
 	// LarkPreviewMaxMentionRunes bounds one mention label.
 	LarkPreviewMaxMentionRunes = 80
+	// larkAllMentionMark follows the name in a mention of everyone that goes by another name (ParseCleanMentions).
+	larkAllMentionMark = " (all)"
 )
 
 var (
@@ -151,7 +153,11 @@ func LarkPreviewMentions(explicit []string, body string) []string {
 		if label == "" || len(out) >= LarkPreviewMaxMentions {
 			return
 		}
-		label = LarkExcerpt(label, LarkPreviewMaxMentionRunes)
+		if name, all := strings.CutSuffix(label, larkAllMentionMark); all { // cut the name, never the mark
+			label = LarkExcerpt(name, LarkPreviewMaxMentionRunes-len(larkAllMentionMark)) + larkAllMentionMark
+		} else {
+			label = LarkExcerpt(label, LarkPreviewMaxMentionRunes)
+		}
 		if !seen[label] {
 			seen[label] = true
 			out = append(out, label)
