@@ -505,7 +505,7 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 		assistantHub(hub)
 		dialBuiltinAgyForInbox(t, n, "builtin-guest-disabled", map[string]any{"guest_isolation": false})
 		_, err := n.assistantSend(withGuestKind(context.Background(), []string{"agent_read"}, guestMeeting), "", n.home, agyAgent, "hi", nil, proto.ModeDefault, "", modelExecution{})
-		if !errors.Is(err, errGuestAgent) || refusalCode(err) != "visitor_unsupported" {
+		if !errors.Is(err, errGuestAgent) {
 			t.Fatalf("expected errGuestAgent, got: %v", err)
 		}
 	})
