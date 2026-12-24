@@ -29,6 +29,21 @@ func TestVisitorProcessesOf(t *testing.T) {
 	}
 }
 
+func TestAVisitorsSessionStaysWhereItsCommandsRunFrom(t *testing.T) {
+	kept := visitorProcess(os.Getpid(), true)
+	inside, elsewhere := VisitorProcesses{}, VisitorProcesses{}
+	inside.Keep(kept, "s", []int{os.Getppid(), os.Getpid()})
+	inside.Add(os.Getppid(), "s", true)
+	if got := inside.Where("s", kept); got != kept {
+		t.Errorf("listed by its own command: %q, want %q", got, kept)
+	}
+	elsewhere.Keep(kept, "s", []int{os.Getppid()})
+	elsewhere.Add(os.Getppid(), "s", false)
+	if got, want := elsewhere.Where("s", kept), visitorProcess(os.Getppid(), false); got != want {
+		t.Errorf("moved to another process: %q, want %q", got, want)
+	}
+}
+
 func TestVisitorProcessEndsWithItsProcess(t *testing.T) {
 	if pid, alone := VisitorProcessRunning(visitorProcess(os.Getpid(), true)); pid != os.Getpid() || !alone {
 		t.Fatalf("this process: %d %v", pid, alone)

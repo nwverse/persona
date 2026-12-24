@@ -42,9 +42,18 @@ func (v VisitorProcesses) Add(pid int, session string, alone bool) {
 	v[pid] = append(v[pid], visitorAt{session, alone})
 }
 
-// Where is the process session runs in, as its record keeps it.
-func (v VisitorProcesses) Where(session string) string {
-	for _, pid := range slices.Sorted(maps.Keys(v)) {
+// Keep notes that session still runs where its record says (kept), when the runtime that lists it now, whose process and
+// its parents are line, was started from there: a command of the session's does not take it elsewhere.
+func (v VisitorProcesses) Keep(kept, session string, line []int) {
+	if pid, alone := VisitorProcessRunning(kept); slices.Contains(line[1:], pid) {
+		v.Add(pid, session, alone)
+	}
+}
+
+// Where is the process session runs in, as its record keeps it: where it was (kept) if it still runs there.
+func (v VisitorProcesses) Where(session, kept string) string {
+	was, _ := VisitorProcessRunning(kept)
+	for _, pid := range append([]int{was}, slices.Sorted(maps.Keys(v))...) {
 		for _, at := range v[pid] {
 			if at.session == session {
 				return visitorProcess(pid, at.alone)

@@ -335,6 +335,12 @@ func all(as []string, want string) bool {
 
 // piRuntime is a Pi runtime connected by process p.
 func (w *toolHub) piRuntime(p *testProc, runtime string) (rt *rpc.Peer, leave func()) {
+	p.procs.t.Helper()
+	return w.runtimeOf(p, runtime, "pi")
+}
+
+// runtimeOf is a runtime that runs agent, connected by process p.
+func (w *toolHub) runtimeOf(p *testProc, runtime, agent string) (rt *rpc.Peer, leave func()) {
 	t := p.procs.t
 	t.Helper()
 	if answer := p.order(procOrder{Do: "dial", Sock: filepath.Join(w.h.sockDir, "r.sock")}); answer != "ok" {
@@ -356,7 +362,7 @@ func (w *toolHub) piRuntime(p *testProc, runtime string) (rt *rpc.Peer, leave fu
 	}
 	go func() { _ = rt.Serve(t.Context(), conn) }()
 	companion := runtime == "pi-files"
-	hello := map[string]any{"runtime": runtime, "agent": "pi", "name": "Pi", "version": "1.0.0", "protocol": 1,
+	hello := map[string]any{"runtime": runtime, "agent": agent, "name": "Pi", "version": "1.0.0", "protocol": 1,
 		"caps": map[string]bool{"assistant": true, "send": true, "start": companion, "standing_memory": true}}
 	if companion {
 		hello["launchers"] = []map[string]string{{"name": "pi-web", "agent": "pi"}}
@@ -827,4 +833,60 @@ func testOtherLaunchers(t *testing.T, visitor bool) {
 		_ = json.Unmarshal(raw, &reply)
 		check(t, w, procs.wait("in-agy").child("command"), given, reply.SessionID)
 	})
+}
+
+// A runtime that a command in a visitor's session starts may also list that very session, under a runtime id of its own or
+// in the place of the session's own Pi. Its requests are the visitor's then: one that names no session, or another, is
+// refused, for a tool the hub runs and for one this node does. The session's other commands stay bound to it.
+func TestARuntimeThatListsTheVisitorsSessionItIsInIsBoundToIt(t *testing.T) {
+	const claude = "9e1a2b3c-4d5e-4f6a-8b9c-0d1e2f3a4b5c"
+	for _, c := range []struct{ name, visitor, runtime, agent string }{
+		{"in Claude Code", claude, "inner", "other"},
+		{"in Claude Code, as Pi", claude, "pi-5151", "pi"},
+		{"in a terminal's Pi", piVisitor, "inner", "other"},
+		{"in the place of a terminal's Pi", piVisitor, "pi-4242", "other"},
+		{"in the place of a terminal's Pi, as Pi", piVisitor, "pi-4242", "pi"},
+		{"in pi-web", piVisitor, "inner", "other"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			home := realHome(t)
+			w, procs := watchTools(newVisitorNodeHarness(t, home, map[string]json.RawMessage{piOwners: json.RawMessage(`{"launcher":"claude"}`), claude: json.RawMessage(`{"visitor":true,"launcher":"claude"}`)})), newTestProcs(t)
+			parent, shared := procs.start("parent"), c.name == "in pi-web"
+			if c.visitor == claude {
+				parent.asClaude(home, claude)
+			} else {
+				rt, _ := w.piRuntime(parent, map[bool]string{true: "pi-web", false: "pi-4242"}[shared])
+				w.startPiVisitor(procs.start("companion"))
+				w.runs(rt, proto.StatusWorking, time.Now(), piVisitor)
+				if own := callFrom(t, rt, piVisitor); own.IsError {
+					t.Errorf("the visitor's own Pi, for its session: %+v", own)
+				}
+			}
+			sibling := parent.child("sibling")
+			inner, _ := w.runtimeOf(parent.child("inner"), c.runtime, c.agent)
+			w.runs(inner, proto.StatusWorking, time.Now(), c.visitor, piMadeUp)
+			for _, tool := range []string{"example_tool", "mail_save_attachment"} {
+				for _, session := range []string{"", piMadeUp, piOwners} {
+					w.took()
+					var res proto.ToolResult
+					err := inner.Call(t.Context(), "mcp.call", map[string]any{"name": tool, "args": map[string]any{}, "session_id": session}, &res)
+					if asked := w.took(); err != nil || !res.IsError || len(asked) > 0 || !strings.Contains(res.Content[0].Text, i18n.T(i18n.Default, "assistant-tool_visibility.refused")) {
+						t.Errorf("%s for %q: %+v (%v), the hub was asked %v", tool, session, res, err, asked)
+					}
+				}
+			}
+			for _, session := range []string{"", piMadeUp} {
+				var list struct {
+					Tools []proto.Tool `json:"tools"`
+				}
+				if err := inner.Call(t.Context(), "mcp.tools", map[string]any{"session_id": session}, &list); err != nil || len(list.Tools) > 0 {
+					t.Errorf("listed %d tools for %q (%v)", len(list.Tools), session, err)
+				}
+			}
+			want := map[bool]string{true: "refused", false: c.visitor}[shared]
+			if as := w.calls(sibling, "", piOwners); !all(as, want) {
+				t.Errorf("another command of the visitor's asked as %q, want %s", as, want)
+			}
+		})
+	}
 }

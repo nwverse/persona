@@ -766,9 +766,8 @@ func (n *Node) isVisitorSession(id string) bool {
 	return n.sessionFlag(id, func(st sessionState) bool { return st.Visitor }, func(p *assistantProc) bool { return p.visitor })
 }
 
-// visitorIn says which visitor's session a request from the processes of line (the one that asks, then its parents) is of:
-// session; or unsure, the visitors' it may be of. What a request says of itself is not asked. self is a runtime's own
-// process, whose requests are not a command's (0 none).
+// visitorIn says which visitor's session a request from line (the process that asks, then its parents) is of: session; or
+// unsure, those it may be of. self is a runtime's own process, whose requests are not a command's (0 none).
 func (n *Node) visitorIn(line []int, self int) (session string, unsure []string) {
 	at, live := n.visitorsNow()
 	if !live {
@@ -830,6 +829,7 @@ func (n *Node) visitorsNow() (at nodekit.VisitorProcesses, live bool) {
 				}
 			}
 		case listed:
+			at.Keep(st.VisitorProcess, id, lineage(runtimeConnPID(h), parentPID))
 			if live = true; h.agent() == piAgent { // another's worker has a process of its own
 				at.Add(runtimeConnPID(h), id, nodekit.OwnPi(h.agent(), h.id()) && h.listLen() == 1)
 			}
@@ -849,7 +849,7 @@ func (n *Node) visitorsNow() (at nodekit.VisitorProcesses, live bool) {
 func (n *Node) noteVisitorProcesses() {
 	at, _ := n.visitorsNow()
 	for id, st := range n.state.visitors() {
-		if now := at.Where(id); now != st.VisitorProcess {
+		if now := at.Where(id, st.VisitorProcess); now != st.VisitorProcess {
 			n.state.update(id, func(st *sessionState) bool { st.VisitorProcess = now; return true })
 		}
 	}
@@ -889,14 +889,14 @@ func (n *Node) bindRequest(ctx context.Context, c net.Conn, req *sockRequest) bo
 	return len(unsure) == 0
 }
 
-// runtimeMayAsk says whether runtime h may ask for tools as session: not when it runs inside a visitor's session of
-// another, nor for a session it does not run while it runs a visitor's (unnamed: that is asked too).
+// runtimeMayAsk says whether runtime h may ask for tools as session: inside a visitor's session, only as that one; and
+// not for a session it does not run, or none, while it runs a visitor's (unnamed: that is asked too).
 func (n *Node) runtimeMayAsk(ctx context.Context, h *runtimeConn, session string, unnamed bool) bool {
 	if n.awaitStateLoaded(ctx) != nil {
 		return false
 	}
 	pid := runtimeConnPID(h)
-	if id, unsure := n.visitorIn(lineage(pid, parentPID), pid); len(unsure) > 0 || id != "" && !(n.runtimes.owns(h, id) && (session == id || session == "")) {
+	if id, unsure := n.visitorIn(lineage(pid, parentPID), pid); len(unsure) > 0 || id != "" && !(session == id && n.runtimes.owns(h, id)) {
 		return false
 	}
 	at, _ := n.visitorsNow()
