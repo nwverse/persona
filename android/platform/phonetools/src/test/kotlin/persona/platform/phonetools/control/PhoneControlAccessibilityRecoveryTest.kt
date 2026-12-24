@@ -24,12 +24,22 @@ class PhoneControlAccessibilityRecoveryTest {
     private lateinit var own: String
     private val thirdParty = "com.other.app/.HelperService"
 
+    private var nowMs = 1_000_000L
+    private var processStartMs = 1_000_000L
+    private var lastUpdateMs = 0L
+
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
         own = ComponentName(context, PhoneControlAccessibilityService::class.java).flattenToString()
         PhoneControlAccessibilityRecovery.resetForTest(context)
         PrivacySafePauseStore.resetForTest(context)
+        nowMs = 1_000_000L
+        processStartMs = 1_000_000L
+        lastUpdateMs = 0L
+        PhoneControlAccessibilityRecovery.nowSource = { nowMs }
+        PhoneControlAccessibilityRecovery.processStartSource = { processStartMs }
+        PhoneControlAccessibilityRecovery.lastUpdateSource = { lastUpdateMs }
         Settings.Secure.putString(
             context.contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
@@ -51,9 +61,19 @@ class PhoneControlAccessibilityRecoveryTest {
     private fun enabledList(): String =
         Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
 
+    private fun markWanted() {
+        PhoneControlAccessibilityRecovery.onServiceConnected(context)
+    }
+
+    private fun setMaster(enabled: Boolean) {
+        PhoneControlAccessibilityRecovery.setMasterSwitch(context, enabled)
+    }
+
+    // ---- basic intent / persistence ----
+
     @Test
     fun freshInstallNeverWantedDoesNotRecoverOrWrite() {
-        val outcome = PhoneControlAccessibilityRecovery.recover(context)
+        val outcome = PhoneControlAccessibilityRecovery.recover(context, masterEnabled = true)
 
         assertEquals(PhoneControlAccessibilityRecovery.Outcome.NotWanted, outcome)
         assertEquals("", enabledList())
@@ -62,7 +82,8 @@ class PhoneControlAccessibilityRecoveryTest {
     @Test
     fun serviceConnectedMarksWantedAndRecoverRestoresKeepingOtherServices() {
         grantWriteSecureSettings()
-        PhoneControlAccessibilityRecovery.onServiceConnected(context)
+        setMaster(true)
+        markWanted()
         Settings.Secure.putString(
             context.contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
@@ -80,7 +101,8 @@ class PhoneControlAccessibilityRecoveryTest {
 
     @Test
     fun alreadyEnabledIsReportedWithoutRewrite() {
-        PhoneControlAccessibilityRecovery.onServiceConnected(context)
+        setMaster(true)
+        markWanted()
         Settings.Secure.putString(
             context.contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
@@ -95,7 +117,8 @@ class PhoneControlAccessibilityRecoveryTest {
 
     @Test
     fun wantedWithoutPermissionFailsAndDoesNotWrite() {
-        PhoneControlAccessibilityRecovery.onServiceConnected(context)
+        setMaster(true)
+        markWanted()
 
         val outcome = PhoneControlAccessibilityRecovery.recover(context)
 
@@ -106,7 +129,8 @@ class PhoneControlAccessibilityRecoveryTest {
     @Test
     fun wantedWithPermissionRestoresAndEnablesAccessibilityMasterSwitch() {
         grantWriteSecureSettings()
-        PhoneControlAccessibilityRecovery.onServiceConnected(context)
+        setMaster(true)
+        markWanted()
 
         val outcome = PhoneControlAccessibilityRecovery.recover(context)
 
@@ -114,9 +138,25 @@ class PhoneControlAccessibilityRecoveryTest {
         assertEquals(1, Settings.Secure.getInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0))
     }
 
+    // ---- master switch gating (review point 2) ----
+
     @Test
-    fun userRemovingItFromSystemListWhileAliveMarksDisabledByUserAndRecoverySkips() {
-        PhoneControlAccessibilityRecovery.onServiceConnected(context)
+    fun masterSwitchOffBlocksRestoreAndReminderEvenWhenWanted() {
+        grantWriteSecureSettings()
+        setMaster(false)
+        markWanted()
+
+        val outcome = PhoneControlAccessibilityRecovery.recover(context)
+
+        assertEquals(PhoneControlAccessibilityRecovery.Outcome.MasterDisabled, outcome)
+        assertEquals("", enabledList())
+        assertFalse(PhoneControlAccessibilityRecovery.reminderNeeded(context))
+    }
+
+    @Test
+    fun masterSwitchOffDoesNotRecordUserDisableOnSystemRemoval() {
+        setMaster(false)
+        markWanted()
         Settings.Secure.putString(
             context.contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
@@ -124,15 +164,93 @@ class PhoneControlAccessibilityRecoveryTest {
         )
 
         PhoneControlAccessibilityRecovery.onSystemListChanged(context)
-        val outcome = PhoneControlAccessibilityRecovery.recover(context)
 
-        assertEquals(PhoneControlAccessibilityRecovery.Outcome.DisabledByUser, outcome)
-        assertEquals(thirdParty, enabledList())
+        assertEquals(PhoneControlAccessibilityRecovery.Intent.Wanted, PhoneControlAccessibilityRecovery.intent(context))
     }
 
     @Test
-    fun unbindAfterRemovalMarksDisabledByUserAndRecoverySkips() {
-        PhoneControlAccessibilityRecovery.onServiceConnected(context)
+    fun masterSwitchTurnedBackOnRecoversWantedService() {
+        grantWriteSecureSettings()
+        setMaster(false)
+        markWanted()
+        assertEquals(
+            PhoneControlAccessibilityRecovery.Outcome.MasterDisabled,
+            PhoneControlAccessibilityRecovery.recover(context),
+        )
+
+        setMaster(true)
+        val outcome = PhoneControlAccessibilityRecovery.recover(context)
+
+        assertEquals(PhoneControlAccessibilityRecovery.Outcome.Restored, outcome)
+        assertTrue(enabledList().split(':').contains(own))
+    }
+
+    @Test
+    fun unknownMasterSwitchDoesNotDefaultToEnabled() {
+        grantWriteSecureSettings()
+        markWanted()
+
+        val outcome = PhoneControlAccessibilityRecovery.recover(context)
+
+        assertEquals(PhoneControlAccessibilityRecovery.Outcome.MasterUnknown, outcome)
+        assertEquals("", enabledList())
+        assertFalse(PhoneControlAccessibilityRecovery.reminderNeeded(context))
+    }
+
+    @Test
+    fun explicitMasterEnabledArgumentIsUsedWithoutStoredMirror() {
+        grantWriteSecureSettings()
+        markWanted()
+
+        val outcome = PhoneControlAccessibilityRecovery.recover(context, masterEnabled = true)
+
+        assertEquals(PhoneControlAccessibilityRecovery.Outcome.Restored, outcome)
+    }
+
+    // ---- startup/update window (review point 3) ----
+
+    @Test
+    fun removalInsideProcessStartupWindowKeepsWantedAndCanRecover() {
+        grantWriteSecureSettings()
+        setMaster(true)
+        markWanted()
+        processStartMs = nowMs - 5_000L
+        Settings.Secure.putString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            thirdParty,
+        )
+
+        PhoneControlAccessibilityRecovery.onSystemListChanged(context)
+
+        assertEquals(PhoneControlAccessibilityRecovery.Intent.Wanted, PhoneControlAccessibilityRecovery.intent(context))
+        assertEquals(PhoneControlAccessibilityRecovery.Outcome.Restored, PhoneControlAccessibilityRecovery.recover(context))
+    }
+
+    @Test
+    fun removalInsideUpdateWindowKeepsWantedAndCanRecover() {
+        grantWriteSecureSettings()
+        setMaster(true)
+        markWanted()
+        processStartMs = nowMs - 10_000_000L
+        lastUpdateMs = nowMs - 10_000L
+        Settings.Secure.putString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            thirdParty,
+        )
+
+        PhoneControlAccessibilityRecovery.onSystemListChanged(context)
+
+        assertEquals(PhoneControlAccessibilityRecovery.Intent.Wanted, PhoneControlAccessibilityRecovery.intent(context))
+        assertEquals(PhoneControlAccessibilityRecovery.Outcome.Restored, PhoneControlAccessibilityRecovery.recover(context))
+    }
+
+    @Test
+    fun unbindInsideStartupWindowKeepsWanted() {
+        setMaster(true)
+        markWanted()
+        processStartMs = nowMs - 5_000L
         Settings.Secure.putString(
             context.contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
@@ -140,6 +258,23 @@ class PhoneControlAccessibilityRecoveryTest {
         )
 
         PhoneControlAccessibilityRecovery.onServiceUnbound(context)
+
+        assertEquals(PhoneControlAccessibilityRecovery.Intent.Wanted, PhoneControlAccessibilityRecovery.intent(context))
+    }
+
+    @Test
+    fun removalOutsideWindowMarksDisabledByUserAndRecoverySkips() {
+        setMaster(true)
+        markWanted()
+        processStartMs = nowMs - 10_000_000L
+        lastUpdateMs = 0L
+        Settings.Secure.putString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            thirdParty,
+        )
+
+        PhoneControlAccessibilityRecovery.onSystemListChanged(context)
 
         assertEquals(PhoneControlAccessibilityRecovery.Intent.DisabledByUser, PhoneControlAccessibilityRecovery.intent(context))
         assertEquals(
@@ -149,8 +284,26 @@ class PhoneControlAccessibilityRecoveryTest {
     }
 
     @Test
-    fun unbindWhileStillListedKeepsWanted() {
-        PhoneControlAccessibilityRecovery.onServiceConnected(context)
+    fun unbindOutsideWindowWithComponentGoneMarksDisabledByUser() {
+        setMaster(true)
+        markWanted()
+        processStartMs = nowMs - 10_000_000L
+        Settings.Secure.putString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            thirdParty,
+        )
+
+        PhoneControlAccessibilityRecovery.onServiceUnbound(context)
+
+        assertEquals(PhoneControlAccessibilityRecovery.Intent.DisabledByUser, PhoneControlAccessibilityRecovery.intent(context))
+    }
+
+    @Test
+    fun unbindWhileStillListedKeepsWantedRegardlessOfWindow() {
+        setMaster(true)
+        markWanted()
+        processStartMs = nowMs - 10_000_000L
         Settings.Secure.putString(
             context.contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
@@ -162,23 +315,12 @@ class PhoneControlAccessibilityRecoveryTest {
         assertEquals(PhoneControlAccessibilityRecovery.Intent.Wanted, PhoneControlAccessibilityRecovery.intent(context))
     }
 
-    @Test
-    fun listChangeWhileStillListedKeepsWanted() {
-        PhoneControlAccessibilityRecovery.onServiceConnected(context)
-        Settings.Secure.putString(
-            context.contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-            own,
-        )
-
-        PhoneControlAccessibilityRecovery.onSystemListChanged(context)
-
-        assertEquals(PhoneControlAccessibilityRecovery.Intent.Wanted, PhoneControlAccessibilityRecovery.intent(context))
-    }
+    // ---- safe pause ----
 
     @Test
     fun safePausePausedBlocksRecoveryAndDoesNotChangeIntent() {
-        PhoneControlAccessibilityRecovery.onServiceConnected(context)
+        setMaster(true)
+        markWanted()
         PrivacySafePauseStore.setPaused(context, paused = true)
 
         val outcome = PhoneControlAccessibilityRecovery.recover(context)
@@ -190,7 +332,8 @@ class PhoneControlAccessibilityRecoveryTest {
 
     @Test
     fun listRemovalDuringSafePauseDoesNotMarkDisabledByUser() {
-        PhoneControlAccessibilityRecovery.onServiceConnected(context)
+        setMaster(true)
+        markWanted()
         PrivacySafePauseStore.setPaused(context, paused = true)
         Settings.Secure.putString(
             context.contentResolver,
@@ -203,22 +346,27 @@ class PhoneControlAccessibilityRecoveryTest {
         assertEquals(PhoneControlAccessibilityRecovery.Intent.Wanted, PhoneControlAccessibilityRecovery.intent(context))
     }
 
+    // ---- legacy migration ----
+
     @Test
     fun legacyMasterSwitchOnMigratesOnceAndThenRecovers() {
-        val first = PhoneControlAccessibilityRecovery.recover(context, legacyMasterEnabled = true)
+        val first = PhoneControlAccessibilityRecovery.recover(
+            context,
+            masterEnabled = true,
+            legacyMasterEnabled = true,
+        )
         assertEquals(PhoneControlAccessibilityRecovery.Outcome.RestoreFailed, first)
         assertEquals(PhoneControlAccessibilityRecovery.Intent.Wanted, PhoneControlAccessibilityRecovery.intent(context))
 
-        // Second call must not re-run migration; explicit false does not downgrade an existing intent.
-        val second = PhoneControlAccessibilityRecovery.recover(context, legacyMasterEnabled = false)
-        assertEquals(PhoneControlAccessibilityRecovery.Outcome.RestoreFailed, second)
+        val second = PhoneControlAccessibilityRecovery.recover(context, masterEnabled = false)
+        assertEquals(PhoneControlAccessibilityRecovery.Outcome.MasterDisabled, second)
     }
 
     @Test
     fun legacyMasterSwitchOffDoesNotMigrate() {
-        val outcome = PhoneControlAccessibilityRecovery.recover(context, legacyMasterEnabled = false)
+        val outcome = PhoneControlAccessibilityRecovery.recover(context, masterEnabled = false)
 
-        assertEquals(PhoneControlAccessibilityRecovery.Outcome.NotWanted, outcome)
+        assertEquals(PhoneControlAccessibilityRecovery.Outcome.MasterDisabled, outcome)
         assertEquals(PhoneControlAccessibilityRecovery.Intent.Unknown, PhoneControlAccessibilityRecovery.intent(context))
     }
 

@@ -32,7 +32,8 @@ class CapsuleKeeperService : AccessibilityService() {
         CapsuleKeeper.attach(this)
         CapsuleKeeper.connected(true)
         CapsuleKeeper.wanted(this, true)
-        persona.android.accessibility.AccessibilityRecovery.clear(this)
+        // Recompute the shared reminder: the capsule connecting must not cancel a still-needed remote-control reminder.
+        persona.android.accessibility.AccessibilityRecovery.refresh(this)
         PrivacySafePauseStore.onAccessibilityServiceConnected(this)
         // Turning the keeper on is the user's request to stay connected, so it also clears an earlier stop.
         Notify.userInteraction(this)

@@ -17,8 +17,9 @@ import persona.platform.phonetools.control.PrivacySafePauseStore
  * keeper and remote screen control.
  *
  * Both services share one notification id and one channel, so when both need the person there is exactly one reminder
- * that opens Android's accessibility settings. Banking Safe Pause owns its own restore flow and suppresses every
- * reminder here.
+ * that opens Android's accessibility settings. Whenever either service connects, unbinds or changes its system-list
+ * state, [refresh] recomputes the reminder from both services: one service connecting must not cancel the other's
+ * still-needed reminder. Banking Safe Pause owns its own restore flow and suppresses every reminder here.
  */
 object AccessibilityRecovery {
     private const val CHANNEL = "accessibility-recovery"
@@ -27,16 +28,16 @@ object AccessibilityRecovery {
     /** Installs the process-wide hooks from the platform module and watches the system list from app start. */
     fun install(context: Context) {
         val appContext = context.applicationContext
-        PhoneControlAccessibilityRecovery.onServiceConnected = { clear(appContext) }
-        PhoneControlAccessibilityRecovery.onUserDisabled = { clear(appContext) }
+        PhoneControlAccessibilityRecovery.onStateChanged = { refresh(appContext) }
         PhoneControlAccessibilityRecovery.startWatching(appContext)
     }
 
     /**
-     * Runs both recoveries. [legacyRemoteControlEnabled] is the pairing-scoped master switch read once at startup for
-     * installs from before remote-control intent was recorded; null skips the legacy migration.
+     * Runs both recoveries and then recomputes the shared reminder. [legacyRemoteControlEnabled] is the pairing-scoped
+     * master switch read once by the startup path for installs from before intent was recorded; null means the value is
+     * not known yet, so remote control is neither restored nor reminded until the runtime reads the real switch.
      *
-     * Returns true when a reminder was posted (or was already up).
+     * Returns true when a reminder is posted (or was already up).
      */
     fun recover(context: Context, legacyRemoteControlEnabled: Boolean? = null): Boolean {
         if (PrivacySafePauseStore.isPaused(context)) {
@@ -44,26 +45,46 @@ object AccessibilityRecovery {
             return false
         }
 
+        // The runtime passes the real stored switch; mirror it so the recompute in refresh() can gate the reminder
+        // even before the pairing-scoped DataStore emits. Null (update receiver before load) leaves it unknown.
+        if (legacyRemoteControlEnabled != null) {
+            PhoneControlAccessibilityRecovery.setMasterSwitch(context, legacyRemoteControlEnabled)
+        }
+
         val capsuleWanted = CapsuleKeeper.wanted(context) && !CapsuleKeeper.enabled(context)
-        val capsuleRestored = !capsuleWanted || CapsuleKeeper.restore(context)
+        if (capsuleWanted) CapsuleKeeper.restore(context)
 
-        val remoteOutcome = PhoneControlAccessibilityRecovery.recover(context, legacyRemoteControlEnabled)
-        val remoteNeedsReminder = remoteOutcome == PhoneControlAccessibilityRecovery.Outcome.RestoreFailed
+        PhoneControlAccessibilityRecovery.recover(
+            context,
+            masterEnabled = legacyRemoteControlEnabled,
+            legacyMasterEnabled = legacyRemoteControlEnabled,
+        )
 
-        val capsuleNeedsReminder = capsuleWanted && !capsuleRestored
+        return refresh(context)
+    }
 
-        if (capsuleNeedsReminder || remoteNeedsReminder) {
-            show(context, capsuleNeedsReminder, remoteNeedsReminder)
+    /**
+     * Recomputes the single notification from the current state of both services. Shows the combined copy when both
+     * need attention, the service-specific copy when only one does, and cancels the notification only when neither is
+     * missing. Safe Pause always clears it.
+     */
+    fun refresh(context: Context): Boolean {
+        if (PrivacySafePauseStore.isPaused(context)) {
+            clear(context)
+            return false
+        }
+        val capsuleNeeded = CapsuleKeeper.wanted(context) && !CapsuleKeeper.enabled(context)
+        val remoteNeeded = PhoneControlAccessibilityRecovery.reminderNeeded(context)
+
+        if (capsuleNeeded || remoteNeeded) {
+            show(context, capsuleNeeded, remoteNeeded)
             return true
         }
-        // Nothing is missing now: remove a stale reminder (for example the person re-enabled the service).
-        if (CapsuleKeeper.enabled(context) && PhoneControlAccessibilityRecovery.isEnabled(context)) {
-            clear(context)
-        }
+        clear(context)
         return false
     }
 
-    /** Called when either service connects: the system bound it, so an earlier reminder is stale. */
+    /** Cancels the shared notification unconditionally (Safe Pause and teardown). */
     fun clear(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.cancel(NOTIFICATION_ID)
