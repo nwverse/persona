@@ -657,6 +657,26 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: prompts.RenderMeetingTranscriptionSetting(),
 			Value: "device or hub",
 		},
+		MeetingLiveExplainerKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_meeting_live_explainer"),
+			About: "off (the default): real-time auto-explanations stay off unless turned on for a specific meeting. on: automatically spot difficult, specialized or unfamiliar terms and concepts from live captions and show concise private explanations alongside the meeting, without occupying the main chat",
+			Value: "true or false (default false)",
+		},
+		MeetingLiveExplainerContextKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_meeting_live_explainer_context"),
+			About: "optional default topic or filter guidance for real-time auto-explanations (for example, a technical domain, business context, or course subject). Leave empty to use general rules; can be overridden per meeting",
+			Value: "a string up to 600 characters (default empty)",
+		},
+		MeetingPrivateAskEnabledKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_meeting_private_ask_enabled"),
+			About: "on (the default): allow asking private questions during meetings (visible only to you, never shared with the meeting room). off: hide the private question box on the Meetings page and refuse private question requests",
+			Value: "true or false (default true)",
+		},
+		MeetingPrivateAskModeKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_meeting_private_ask_mode"),
+			About: "direct (the default): answer in-meeting private questions using the independent direct API model with live captions, explanations and private Q&A history, running in parallel without queuing behind the main chat. main_chat: send private questions to the main chat conversation as before",
+			Value: `"direct" (default) or "main_chat"`,
+		},
 		DeliveryGateKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_delivery_gate"),
 			About: "Minimum delivery requirement for supervised code tasks. Opening a PR is not completion. " +
@@ -1564,6 +1584,10 @@ var CardTitleKeys = map[string]string{
 	"assistant.tool_folding_sensitive":              "title_tool_folding_sensitive",
 	"assistant.meeting_transcription_default":       "title_meeting_transcription_default",
 	"assistant.meeting_attendance_default":          "title_meeting_attendance_default",
+	MeetingLiveExplainerKey:                         "title_meeting_live_explainer",
+	MeetingLiveExplainerContextKey:                  "title_meeting_live_explainer_context",
+	MeetingPrivateAskEnabledKey:                     "title_meeting_private_ask_enabled",
+	MeetingPrivateAskModeKey:                        "title_meeting_private_ask_mode",
 	"assistant.minutes_days":                        "title_minutes_days",
 	"assistant.kb_topics":                           "title_kb_topics",
 	"assistant.main_background_folded":              "title_main_background_folded",

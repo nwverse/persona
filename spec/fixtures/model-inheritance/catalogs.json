@@ -1547,6 +1547,48 @@
       {
         "category_id": "kb",
         "effective": {"model": "claude-sonnet-5-5", "provider": "launcher.screening"},
+        "fields": ["provider", "model", "effort"],
+        "group": "Processing",
+        "id": "meeting.explainer",
+        "inheritance": {
+          "kind": "child",
+          "model_state": "inherited",
+          "overridden_fields": [],
+          "parent_id": "kb",
+          "root_id": "kb"
+        },
+        "kind": "api",
+        "machine_id": "server",
+        "name": "Live meeting explanations",
+        "override": {},
+        "parent": "kb",
+        "provider_ids": ["launcher.screening", "launcher.shared", "launcher.claude"],
+        "revision": 0
+      },
+      {
+        "category_id": "kb",
+        "effective": {"model": "claude-sonnet-5-5", "provider": "launcher.screening"},
+        "fields": ["provider", "model", "effort"],
+        "group": "Processing",
+        "id": "meeting.private_ask",
+        "inheritance": {
+          "kind": "child",
+          "model_state": "inherited",
+          "overridden_fields": [],
+          "parent_id": "kb",
+          "root_id": "kb"
+        },
+        "kind": "api",
+        "machine_id": "server",
+        "name": "Private meeting questions",
+        "override": {},
+        "parent": "kb",
+        "provider_ids": ["launcher.screening", "launcher.shared", "launcher.claude"],
+        "revision": 0
+      },
+      {
+        "category_id": "kb",
+        "effective": {"model": "claude-sonnet-5-5", "provider": "launcher.screening"},
         "fields": [],
         "group": "Processing",
         "id": "suggest.next",

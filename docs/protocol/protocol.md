@@ -1814,6 +1814,7 @@ Provider responses carry only the description and `has_key`, never secrets. Defa
  "model":"claude-opus-5-5",                           // assistant items only, optional: the model that wrote the item as the transcript records it (Claude Code's message.model, never its "<synthetic>";
                                                       // a Codex turn's turn_context model). Absent when the transcript does not say and from older nodes. Clients name it under the reply by its name for
                                                       // people, the id itself in the reply's detail, and say when it is not the model picked (#26534, docs/assistant/model-config.md "Model names")
+ "turn_model":"seed-lite",                            // optional on assistant items: model requested for this turn alone, ahead of session or switch attribution. Compare it with model.
  "model_switch":"seed-lite",                          // optional, kind=notice: the notice Claude Code writes when it confirms a switch of the model ("Set model to …") names the model it went to:
                                                       // the id the switch passed (Persona's live switch, a /model typed into the terminal), else the name the confirmation gives. A newer Claude Code's
                                                       // system /model line itself becomes no item: a switch is never a message the owner typed. Clients draw it on the next reply ("Switched to …"),
@@ -2872,6 +2873,7 @@ with its `shelved` rows), To verify, Parked, Persona reviewing and Finished.
 | PUT | `/api/v1/workspace-board/settings` | `{enabled}` → `{enabled,can_write}`; `full` only, missing `enabled` returns 400 |
 | GET | `/api/v1/navigation` | `{"start"?, "pages"?, "overview"?, "tabs"?}`: the page the apps open on, the sidebar's arrangement (#9071), Overview's extension cards (#9745) with its own sections (#10905) and the pages pinned to a phone's tab bar (#24479), one per hub, so the owner's for all their devices; each is left out until something is stored, see "Navigation" |
 | PUT | `/api/v1/navigation` | `{start?, pages?, overview?, tabs?}` → the record; `full` only; none of them, or one of another shape, returns 400 |
+| POST | `/api/v1/templates/settings` | `{settings: [{key, action?, value}], dry_run?}` → `{results: [{key, action, title?, status, text?, error?}], dry_run}`: a template's settings part (#16772), each persona_settings key through its own setter; full access only, see "Templates" |
 | GET | `/api/v1/agents/turn-changes/settings` | `{shown,configured,can_write}`: whether a finished Agent reply ends with the Changed files card (#23287), one per hub, off until someone turns it on; see "Changed files after each reply" |
 | PUT | `/api/v1/agents/turn-changes/settings` | `{shown, only_if_unset?}` → `{shown,configured,can_write}`; `full` only, missing `shown` returns 400 |
 | GET | `/api/v1/settings/web-fonts` | The default manager's shared web font choices `{sans, mono}`. Each choice is `{preset, family?}` and starts at `{"preset":"default"}` |
@@ -7081,7 +7083,7 @@ hub → node requests:
 | `desktop.status` | `{}` → `{vnc, port?, version?, security_types?, checked}`: the RFB handshake of a VNC server on the node's loopback, on `PERSONA_DESKTOP_VNC_PORT` when set, else the first of 5900-5909 that greets (#18142). The node reads the greeting and the offered security types only, never chooses one or signs in. Old nodes report unknown method (no VNC) |
 | `port.probe` | `{port}` → `{port, listening, http, title?}`: one GET / (Host is `localhost:<port>`) |
 | `model.http` | `{method?, url, header?, body?, timeout_ms?}` → `{status, header?, body?}`: one request of a direct API connection that sends through this computer (`docs/assistant/model-config.md` "Sending through a computer", capability `model_http`). `method` is `GET` or `POST` (left out: `POST`), `url` http(s) without user info; `body` is base64. The node sends it with its own network and proxy settings, never follows a redirect, reads the answer (a whole event stream) to its end, at most 16 MB, and returns it with `body` base64. `header` carries the key for this call only: the node never logs, keeps or repeats it, and errors name the URL at most. `timeout_ms` bounds the whole request (60 s when left out, at most 10 minutes); the manager's `rpc.cancel` ends it sooner. A node without the capability gets `node_outdated` from the manager |
-| `model.run` | `{launcher, configured?, model?, effort?, orchestrator?, system?, prompt, timeout_ms?}` → `{text, model?, usage?}` (`usage`: the CLI's `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, left out when it reported none): one request of an API purpose answered by a launcher's CLI on this computer (`docs/assistant/model-config.md` "Running API purposes on a launcher", capability `model_run`). The node runs the launcher once, headless, as a start does (its environment, settings and default model; `model` / `effort` override them, and `orchestrator` (`{planner?, executor?}`) supplies Antigravity Orchestrator role overrides only when `launcher` runs `agy` on an Orchestrator model), in a temporary directory removed afterwards, with no tools, no MCP servers, no hooks and no session kept; Claude Code gets `system` as its system prompt and `prompt` on stdin. `launcher` must be one this computer offers or the manager vouches for (`configured`), and only Claude Code / Codex / Antigravity (`agy`) launchers answer (`model_run_timeout`, `model_run_logged_out`, or CLI refusal when unsupported). At most two runs at a time on a computer, a run waiting for its slot within its time; `timeout_ms` bounds it (2 minutes when left out, at most 10) and `rpc.cancel` ends it sooner. Errors: code `model_run_timeout` (no answer in time), `model_run_logged_out` (the CLI is not logged in there), otherwise the end of what the CLI printed without keys, URLs or addresses. The prompt and the answer are never logged. A node without the capability gets `node_outdated` from the manager |
+| `model.run` | `{launcher, configured?, model?, effort?, orchestrator?, system?, prompt, timeout_ms?}` → `{text, model?, usage?}` (`usage`: the CLI's `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, left out when it reported none): one request of an API purpose answered by a launcher's CLI on this computer (`docs/assistant/model-config.md` "Running API purposes on a launcher", capability `model_run`). The node runs the launcher once, headless, as a start does (its environment, settings and default model; `model` / `effort` override them, and `orchestrator` (`{planner?, executor?}`) supplies Antigravity Orchestrator role overrides only when `launcher` runs `agy` on an Orchestrator model), in a temporary directory removed afterwards, with no tools, no MCP servers, no hooks and no session kept; Claude Code gets `system` as its system prompt and `prompt` on stdin. `launcher` must be one this computer offers or the manager vouches for (`configured`), and only Claude Code / Codex / Antigravity (`agy`) launchers answer, or a connected dynamic driver whose live descriptor declares `uses.model_invocation` and `behaviors.model_run` and whose registered invoker receives `driver.invoke` (`model_run_timeout`, `model_run_logged_out`, or CLI refusal when unsupported). At most two runs at a time on a computer, a run waiting for its slot within its time; `timeout_ms` bounds it (2 minutes when left out, at most 10) and `rpc.cancel` ends it sooner. Errors: code `model_run_timeout` (no answer in time), `model_run_logged_out` (the CLI is not logged in there), otherwise the end of what the CLI printed without keys, URLs or addresses. The prompt and the answer are never logged. A node without the capability gets `node_outdated` from the manager |
 | `clipboard.get` | `{}` → `{kind, text?, image?:{mime, data}}` (see `GET /api/v1/machines/{mid}/clipboard`): the clipboard of the session the node runs in; text first, else an image as PNG. Errors carry a code: `clipboard_unsupported` (message: a reason code, `no_display` / `no_tool` / `no_session` / `os`), `too_large`, `clipboard_failed` (message: what failed, never the content). Capability `clipboard` ([clipboard.md](../operations/clipboard.md)) |
 | `clipboard.set` | `{text}` or `{image:{mime:"image/png"\|"image/jpeg", data}}` → `{}`; also `clipboard_bad_image` when the bytes are not the image type named. Whether the user allowed it is the manager's to check, not the node's |
 | `preview.servers` | `{cwd}` → the `…/preview/servers` answer: the nearest `.claude/launch.json` from `cwd` up to the repository's root, each entry probed (capability `preview`, [preview](../web/preview.md)) |
@@ -7962,7 +7964,7 @@ An out-of-process agent driver can plug into `runtime.sock` using an additive, d
 | runtime → node | event `driver.descriptor.changed {descriptor}` | Pushes an updated `DriverDescriptor` when capabilities or metadata change dynamically. Sent only when the node advertised `"driver_spi"` in `runtime.hello` `features`. |
 | node → runtime | request `driver.health {launcher?, cwd?}` → `{ok, version?, detail?, error?, code?}` | Optional driver-level health probe when `descriptor.uses.health_probe` is true. |
 | node → runtime | request `driver.models {launcher?, refresh?}` → `{models: [{id, name?, efforts?, default_effort?, context_window?}], default_model?, locked?}` | Optional driver-level model discovery when `descriptor.uses.model_discovery` is true. |
-| node → runtime | request `driver.invoke {model?, prompt, system?, effort?, max_tokens?, timeout_ms?}` → `{ok, model?, text?, error?, code?}` | Optional one-shot model invocation when `descriptor.uses.model_invocation` is true. |
+| node → runtime | request `driver.invoke {launcher?, model?, prompt, system?, effort?, max_tokens?, timeout_ms?}` → `{ok, model?, text?, error?, code?}` | Optional one-shot model invocation when `descriptor.uses.model_invocation` is true. `launcher` preserves the selected runtime launcher; `timeout_ms` is the remaining node-side deadline, and `rpc.cancel` ends the invocation when the caller cancels. |
 | node → runtime | request `driver.takeover {action, session_id, cwd?, token?}` → `{ok, session_id?, token?, error?, code?}` | Optional unified driver takeover (`action`: `"prepare"` or `"commit"`) when `descriptor.takeover.supported` is true and `descriptor.takeover.kind` is `"driver"`. |
 
 ### Session history
@@ -9445,6 +9447,37 @@ Each write broadcasts `{"type":"agents"}` (the list) and `{"type":"agents.prefs"
 The web shows a prefs change at once and then PUTs it. When the PUT fails (other than a 404 / 405 from a hub without the route, where the change stays in localStorage only), it puts back the value from before unless a later change came, shows "Couldn't save the list settings: …", and reads `GET /agents/prefs` again once its PUTs are done, so a change the hub did not store never looks saved (#1880).
 - Pinned sessions always appear in "Pinned" at the top, followed by custom sections, then groups from `view.group`.
 - After a successful PUT, broadcasts `{"type":"agents.prefs"}`, and other clients GET again. When an old hub lacks this endpoint (404), clients store preferences only locally.
+
+## Templates
+
+A template (#16772, `schema/template.schema.json`, `docs/web/web.md` "Templates") is a named set of configuration the
+owner applies in one step. The apps apply its browser, navigation and extension parts through those parts' own routes;
+its `settings` part goes to `POST /api/v1/templates/settings`, answered by the default manager
+(`server/internal/assistant/settings/templates.go`, relayed by the hub like the other `assistantwire.Routes`).
+
+- Body: `{"settings": [{"key", "action"?, "value"}], "dry_run"?: bool}`, at most 64 items (more, no `settings`, or a body
+  that is not JSON: 400). `action` is `set` (the default), `add` or `remove`, as the setting takes it (persona_settings'
+  `list` names each key's actions and value).
+- Each item, in order, goes through the setter persona_settings uses for that key (its validation, its before → after
+  words and its write); items are independent, so one that fails does not stop the rest. The answer is one result per
+  item: `status` `change` (a dry run: it would change; `text` is the change in the owner's words) or `unchanged` (already
+  so), `applied` (written; `text` is what the setter said) or `failed` (`error`), `unsupported` (not one of the manager's
+  own settings: the hub's settings app and extensions have their own routes), `not_allowed` (a setting that grants
+  permissions, alters outbound safeguards, changes spend/retention/autonomy hard red lines, or requires an owner
+  approval card: every `Tier3HardRedLine` key from `SettingRiskTier` in `policy_tier.go`—including
+  `assistant.delivery_gate` / `assistant.done_needs_delivery`, `assistant.park_watch_auto_approve`,
+  `assistant.orchestration_policy`, `assistant.cross_space_borrow_enabled`, `execution.discovered_opt_in`,
+  `launchers.hidden`, `assistant.auto_approve_reversible_settings`, `assistant.spending_cap`,
+  `assistant.workflow_budget`, `assistant.outbound_privacy`, `assistant.outbound_identity`,
+  `assistant.outbound_user_confirm`, `assistant.outbound_compose_mode`, `assistant.outbound_doc_brief_mode`,
+  `assistant.agent_communication`, `assistant.standing_authorizations`, `modules` / `assistant.modules`,
+  `assistant.recording_audio_days` / `assistant.recording_days`, `assistant.recording_text_days`,
+  `assistant.minutes_days`, and sensitive secret keys—plus `assistant.inbox_automation`, `tasks.trust`, and direction
+  prompts) or `invalid`
+  (the setter refused the value or the action; `error` says why). `title` is the setting's name in the owner's language.
+- It is the owner's own action from the settings page, so it takes no card, as every other settings write there; it
+  requires `full` (an `answer` credential gets 403) and extension tokens never reach it (`extwire.RouteScopes` does not
+  list it). A hub from before answers 404: the apps then skip the settings part and say so.
 
 ## Navigation
 

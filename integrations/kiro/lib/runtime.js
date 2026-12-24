@@ -557,25 +557,28 @@ export function createKiroRuntime({
     s.idleTimer = undefined
   }
 
-  function discardWorker(s, acp) {
-    promote(acp)
+  function workerIdle(s) {
+    return !s.turn && !s.loading && !s.pendingPermissions && !s.modeChange && !s.policyChange
+  }
+
+  function detachWorker(s, acp) {
     if (s.acp === acp) {
       keepWorker(s)
       s.acp = undefined
       tellWorker(s, 0)
     }
-    void acp.stop().catch(() => log('Could not stop a retired Kiro worker'))
+    return acp.stop().catch(() => log('Could not stop a retired Kiro worker'))
+  }
+
+  function discardWorker(s, acp) {
+    promote(acp)
+    void detachWorker(s, acp)
   }
 
   // Like discardWorker, but waits: Kiro refuses to load a session another process still holds.
-  async function retireWorker(s, acp) {
+  function retireWorker(s, acp) {
     promote(acp)
-    if (s.acp === acp) {
-      keepWorker(s)
-      s.acp = undefined
-      tellWorker(s, 0)
-    }
-    await acp.stop().catch(() => log('Could not stop a retired Kiro worker'))
+    return detachWorker(s, acp)
   }
 
   // The worker may run a prompt only on the policy the conversation currently has, and only once
@@ -884,19 +887,15 @@ export function createKiroRuntime({
     let oldest
     for (const s of sessions.values()) {
       const acp = s.acp
-      if (acp?.readToken && !s.turn && !s.loading && !s.pendingPermissions && !s.modeChange && !s.policyChange &&
-          (!oldest || acp.readAt < oldest.acp.readAt)) oldest = { s, acp }
+      if (acp?.readToken && workerIdle(s) && (!oldest || acp.readAt < oldest.acp.readAt)) oldest = { s, acp }
     }
     if (!oldest) return false
     const { s, acp } = oldest
     const token = acp.readToken
     acp.readToken = undefined
-    keepWorker(s)
-    s.acp = undefined
-    tellWorker(s, 0)
     evicting++
     // The session waits for this process before another one loads it or its title is written (loaded, rename).
-    const stopping = acp.stop().catch(() => log('Could not stop a retired Kiro worker')).finally(() => {
+    const stopping = detachWorker(s, acp).finally(() => {
       evicting--
       if (s.evicting === stopping) s.evicting = undefined
       releaseRead(token)
@@ -1629,7 +1628,7 @@ export function createKiroRuntime({
     s.title = s.manualTitle = name
     s.titleUnsaved = true
     rt.sessionsChanged()
-    if (s.acp && !s.turn && !s.loading && !s.pendingPermissions && !s.modeChange && !s.policyChange) await retireWorker(s, s.acp)
+    if (s.acp && workerIdle(s)) await retireWorker(s, s.acp)
     if (s.evicting) await s.evicting
     await saveTitle(s)
   }

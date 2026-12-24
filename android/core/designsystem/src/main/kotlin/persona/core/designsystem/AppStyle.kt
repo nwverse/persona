@@ -234,6 +234,9 @@ class AppStyleStore(context: Context) {
 
     private fun readSidebarConversationTree(): Boolean {
         if (preferences.contains(KEY_SIDEBAR_CONVERSATION_TREE)) {
+            if (!preferences.getBoolean(KEY_SIDEBAR_CONVERSATION_TREE_MIGRATED, false)) {
+                preferences.edit().putBoolean(KEY_SIDEBAR_CONVERSATION_TREE_MIGRATED, true).apply()
+            }
             return try {
                 preferences.getBoolean(KEY_SIDEBAR_CONVERSATION_TREE, true)
             } catch (_: ClassCastException) {
@@ -243,9 +246,13 @@ class AppStyleStore(context: Context) {
         if (preferences.getBoolean(KEY_SIDEBAR_CONVERSATION_TREE_MIGRATED, false)) {
             return true
         }
-        val hasLegacyProfile = preferences.all.keys.any {
-            it != KEY_SIDEBAR_CONVERSATION_TREE && it != KEY_SIDEBAR_CONVERSATION_TREE_MIGRATED
-        } || app.getSharedPreferences("pairing", Context.MODE_PRIVATE).all.isNotEmpty()
+        val upgradedInstall = isUpgradedAppInstall()
+        val hasLegacyProfile = upgradedInstall ||
+            preferences.all.keys.any {
+                it != KEY_SIDEBAR_CONVERSATION_TREE && it != KEY_SIDEBAR_CONVERSATION_TREE_MIGRATED
+            } ||
+            hasModernHubData() ||
+            app.getSharedPreferences("pairing", Context.MODE_PRIVATE).all.isNotEmpty()
         if (hasLegacyProfile) {
             preferences.edit()
                 .putBoolean(KEY_SIDEBAR_CONVERSATION_TREE, false)
@@ -253,7 +260,22 @@ class AppStyleStore(context: Context) {
                 .apply()
             return false
         }
+        // Pin fresh installs as migrated on first boot so saving other appearance settings later
+        // (style, accent, density, etc.) never reclassifies this install as pre-upgrade.
+        preferences.edit()
+            .putBoolean(KEY_SIDEBAR_CONVERSATION_TREE_MIGRATED, true)
+            .apply()
         return true
+    }
+
+    private fun isUpgradedAppInstall(): Boolean {
+        val info = runCatching { app.packageManager.getPackageInfo(app.packageName, 0) }.getOrNull() ?: return false
+        return info.firstInstallTime > 0L && info.lastUpdateTime > info.firstInstallTime
+    }
+
+    private fun hasModernHubData(): Boolean {
+        val hubDir = java.io.File(app.noBackupFilesDir, "hub-data")
+        return java.io.File(hubDir, "groups.enc").exists() || java.io.File(hubDir, "active.enc").exists()
     }
 
     /**
