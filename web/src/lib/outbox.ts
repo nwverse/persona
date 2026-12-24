@@ -17,7 +17,7 @@ import { chosenManager, noteConversation, otherManager } from "./manager-choice"
 import { apiOp, isTransient, OP_OFFLINE_MS, OP_RETRY_MS } from "./ops";
 import { echoed, isEcho, type Seen, type Sent } from "./echo";
 import { parseUserText, type ChatLine, type UserMessage } from "./turns";
-import { timeNs, timeOrNaN } from "./times";
+import { timeOrNaN } from "./times";
 import type { Item } from "./types";
 import { beginMessageSend, messageDelivered, messageDeliveredWhileWorking, settleMessageEcho } from "./message-send";
 import { assertDelivered, isKept, showKept, type KeptReply } from "./undelivered";
@@ -67,7 +67,7 @@ export interface OutboxEntry {
   cancelled?: true;
   /** When the hub took it, by the hub's own clock (the receipt's created_at). */
   takenAt?: string;
-  /** The client_msg_ids of the messages near it that the hub took after it (noteOrder). */
+  /** The client_msg_ids of the messages near it that the hub took after it (outbox-receipts.ts). */
   before?: string[];
   /** Why the computer sent the owner's message through a Claude session's message inbox (relay_reason): an uncertain
    *  one whose session runs an older Persona plugin says what fixes it. */
@@ -181,7 +181,7 @@ export function noteWritten(id: string, at: number) {
 }
 
 /** Two minutes' slack for the computer's clock when comparing its times with this page's. */
-const CLOCK_SLACK_MS = 120_000;
+export const CLOCK_SLACK_MS = 120_000;
 
 /** When this tab sent a message, by its client_msg_id, still known after a reload (lib/own-sends.ts). */
 type SentAt = (id: string) => number | undefined;
@@ -210,7 +210,7 @@ function lineWritten(line: ChatLine, sentAt?: SentAt): number | undefined {
  *  that window (with the same two minutes' clock slack) are omitted so they never jump ahead of the newest page; they
  *  return in place once the pages covering their time load (or `historyFrom` is undefined because no older history
  *  remains). Sends on their way are always placed.
- *  A message sent from this tab goes by its own time (`sentAt`), and one the hub took after the failed one (noteOrder)
+ *  A message sent from this tab goes by its own time (`sentAt`), and one the hub took after the failed one (outbox-receipts.ts)
  *  comes after it, so two sent seconds apart keep their order after a reload. */
 export function placeFailed(lines: ChatLine[], list: OutboxEntry[], historyFrom?: number, sentAt?: SentAt): { before: Map<string, OutboxEntry[]>; rest: OutboxEntry[] } {
   const cutoff = historyFrom !== undefined && Number.isFinite(historyFrom) ? historyFrom - CLOCK_SLACK_MS : undefined;
@@ -248,7 +248,7 @@ const IN_DOUBT_REASONS: Record<string, string> = {
 /** The code's own words for an uncertain send, when it has some. One the inbox read and the session did not take,
  *  relayed because the session runs a Persona plugin from before busy delivery (plugin_outdated), says that reopening
  *  the session on the computer fixes it (docs/integrations/claude-integration.md "Owner input through the Persona plugin"). */
-function inDoubtReason(code: unknown, relay?: unknown): string | undefined {
+export function inDoubtReason(code: unknown, relay?: unknown): string | undefined {
   if (code === "peer_unconfirmed" && relay === "plugin_outdated") return t("lib-outbox.peer_unconfirmed_old_plugin");
   const key = typeof code === "string" ? IN_DOUBT_REASONS[code] : undefined;
   return key ? t(key) : undefined;
@@ -342,39 +342,12 @@ export function settleOutbox(mid: string, sid: string, users: Seen[]) {
     for (const e of before) if (!after.some((x) => x.id === e.id) && arrived(e, users)) settleMessageEcho(mid, sid, e.id);
     write(key, after);
   }
-  for (const e of after) if (e.delivered && e.takenAt) noteOrder(mid, sid, e, e.takenAt, users);
-}
-
-/** When the hub took a message sent with this id, by its receipt; undefined when it has none for this sign-in. One
- *  read per id: a receipt's time never changes. */
-const taken = new Map<string, Promise<string | undefined>>();
-function takenAt(mid: string, sid: string, id: string): Promise<string | undefined> {
-  const key = `${credentialOwner()}/${outboxKey(mid, sid)}/${id}`;
-  let read = taken.get(key);
-  if (!read) {
-    if (taken.size >= 200) taken.delete(taken.keys().next().value!);
-    taken.set(key, read = api<ClientOperation>(`/ops/${encodeURIComponent(id)}`)
-      .then((op) => messageOperation(op, mid, sid, id) ? op.created_at : undefined)
-      .catch((err: unknown) => {
-        if (!(err instanceof ApiError && err.status === 404)) taken.delete(key); // no answer now: ask again later
-        return undefined;
-      }));
+  for (const e of after) if (e.delivered && e.takenAt) {
+    void import("./outbox-receipts").then(({ takenAfter }) => takenAfter(mid, sid, e, users)).then((before) => {
+      const now = list(key).find((x) => x.id === e.id);
+      if (now?.delivered && before && (now.before ?? []).join() !== before.join()) update(key, e.id, { before });
+    }, () => {}); // without it the clocks' slack places the bubble, and the next change asks again
   }
-  return read;
-}
-
-/** Which messages sent within the clocks' slack of `e` the hub took after it: their computer's time cannot tell. Both
- *  times are the hub's. Only places the bubble (placeFailed); it never lets it go. */
-function noteOrder(mid: string, sid: string, e: OutboxEntry, at: string, users: Seen[]) {
-  const near = [...new Set(users.flatMap((u) => u.client_msg_id && u.client_msg_id !== e.id && isUUID(u.client_msg_id)
-    && Math.abs(timeOrNaN(u.ts) - e.at) <= CLOCK_SLACK_MS ? [u.client_msg_id] : []))].slice(-8);
-  if (!near.length) return;
-  void Promise.all(near.map((id) => takenAt(mid, sid, id))).then((times) => {
-    const mine = timeNs(at), key = outboxKey(mid, sid);
-    const before = near.filter((_, i) => { const other = timeNs(times[i]); return mine !== null && other !== null && other > mine; });
-    const now = list(key).find((x) => x.id === e.id);
-    if (now?.delivered && (now.before ?? []).join() !== before.join()) update(key, e.id, { before });
-  });
 }
 
 /** Promotes an accepted ChatView pending bubble that went past SENT_GRACE_MS without a transcript echo into an
@@ -391,10 +364,10 @@ export function degradePendingToUnconfirmed(
   write(key, [...existing.filter((e) => e.id !== sent.id), degraded]);
 }
 
-const clearFailure = { error: undefined, code: undefined, dialog: undefined, dialogMachine: undefined, dialogSession: undefined };
+export const clearFailure = { error: undefined, code: undefined, dialog: undefined, dialogMachine: undefined, dialogSession: undefined };
 type FailureDetails = Pick<OutboxEntry, keyof typeof clearFailure>;
 
-function failureDetails(err: unknown): FailureDetails {
+export function failureDetails(err: unknown): FailureDetails {
   const apiError = err instanceof ApiError ? err : undefined;
   const body = apiError?.code === "dialog_open" ? apiError.body : undefined;
   return {
@@ -680,7 +653,6 @@ function restoredEntries(back: (Outgoing & { lostImages: boolean })[], now: numb
 export function resetRestoredForTests() {
   restored.clear();
   asked.clear();
-  taken.clear();
   lastRestore.clear();
   keptImages.clear();
   keptImageOnly.clear();
@@ -799,7 +771,7 @@ export function outboxEntry(mid: string, sid: string, id: string): OutboxEntry |
   return list(outboxKey(mid, sid)).find((e) => e.id === id);
 }
 
-interface ClientOperation {
+export interface ClientOperation {
   id?: string;
   kind?: string;
   target?: { path?: string };
@@ -809,15 +781,8 @@ interface ClientOperation {
   model_input?: string;
 }
 
-/** Whether the model read the message, as the hub's receipt says: the one place that knows the field. A hub that does
- *  not say, or a computer that cannot tell, leaves it unconfirmed. */
-const modelInput = (op: ClientOperation): "read" | "cancelled" | "unconfirmed" =>
-  op.model_input === "read" || op.model_input === "cancelled" ? op.model_input : "unconfirmed";
-
 /** "unread": delivered, and nothing says the model read it. */
 export type OutboxCheck = "applied" | "unread" | "not_applied" | "unknown" | "unavailable" | "stale";
-// The hub retains client operations for 30 days. Give recent sends room for clock skew.
-const MISSING_OP_RETRY_MS = 24 * 60 * 60 * 1000;
 const checks = new WeakMap<OutboxEntry, Promise<OutboxCheck>>();
 const rechecks = new Map<string, Set<() => void>>();
 
@@ -832,28 +797,6 @@ export function registerOutboxRecheck(mid: string, sid: string, recheck: () => v
     mounted.delete(recheck);
     if (!mounted.size && rechecks.get(key) === mounted) rechecks.delete(key);
   };
-}
-
-function messageOperation(op: ClientOperation, mid: string, sid: string, id: string): boolean {
-  // Go stores r.URL.Path, already decoded once. Compare the raw ids directly: decoding the receipt again would turn a
-  // literal "%2F" in an id into a slash. Also accept the previously encoded form for compatibility.
-  const decoded = `/api/v1/sessions/${mid}/${sid}/messages`, encoded = `/api/v1${sessionPath(mid, sid)}/messages`;
-  return typeof op?.id === "string" && op.id.toLowerCase() === id.toLowerCase() && op.kind === "message" &&
-    (op.target?.path === decoded || op.target?.path === encoded);
-}
-
-/** The saved HTTP outcome, when the hub recorded one. A recovered operation may have no result. */
-function operationOutcome(op: ClientOperation): ApiError | undefined {
-  const saved = op.result;
-  if (!saved?.body || typeof saved.status !== "number") return;
-  try {
-    const bytes = Uint8Array.from(atob(saved.body), (c) => c.charCodeAt(0));
-    const body = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
-    const message = typeof body.error === "string" && body.error ? body.error : `HTTP ${saved.status}`;
-    return new ApiError(saved.status, message, body);
-  } catch {
-    // Missing or unreadable results have only the operation's state.
-  }
 }
 
 function refreshOutboxTranscript(key: string) {
@@ -901,41 +844,18 @@ function readDelivery(mid: string, sid: string, id: string, refreshTranscript: b
     if (!current()) return "stale";
     if (refreshTranscript) refreshOutboxTranscript(key);
     if (!current()) return "stale";
-    const receipt = op && messageOperation(op, mid, sid, id) ? op : undefined;
-    const outcome = receipt && (receipt.state === "failed" || receipt.state === "unknown") ? operationOutcome(receipt) : undefined;
-    if (receipt?.state === "done" || outcome?.body.delivered === "yes") {
-      // "later": the hub keeps it to send by itself, which is no delivery yet. A command never reaches the model.
-      const held = receipt && isKept(operationOutcome(receipt)?.body as KeptReply | undefined);
-      if (held || isFastSettleCommand(entry)) {
-        update(key, id, { ...clearFailure, state: "sent", acceptedAt: entry.state === "sent" ? entry.acceptedAt : Date.now(),
-          clearable: undefined, newId: undefined, inDoubt: undefined, checkFailed: undefined, unconfirmedEcho: undefined });
-        return "applied";
-      }
-      const read = receipt ? modelInput(receipt) : "unconfirmed";
-      if (read === "read") {
+    const receipts = await import("./outbox-receipts").catch(() => undefined);
+    if (!current()) return "stale";
+    const verdict = receipts?.judge(op, missing, entry, mid, sid);
+    if (verdict) {
+      if (verdict.gone) {
         settleMessageEcho(mid, sid, id);
         write(key, list(key).filter((e) => e.id !== id));
-        return "applied";
-      }
-      const cancelled = read === "cancelled" ? true : undefined;
-      if (!entry.delivered || entry.cancelled !== cancelled) {
-        update(key, id, { ...clearFailure, state: "failed", inDoubt: true, unconfirmedEcho: true, checkFailed: undefined, clearable: undefined, newId: false,
-          delivered: true, cancelled, takenAt: receipt?.created_at, error: t(cancelled ? "lib-outbox.cancelled" : "lib-outbox.delivered_unread") });
-      }
-      return "unread";
+      } else if (verdict.patch) update(key, id, verdict.patch);
+      return verdict.result;
     }
     if (entry.state === "sent") return "unknown"; // accepted when it was sent: it keeps its minute, then asks to be checked
-    if (receipt?.state === "failed" || outcome?.body.delivered === "none") {
-      const failure = outcome ? failureDetails(outcome) : { ...clearFailure, error: t("lib-outbox.delivery_failed") };
-      update(key, id, { ...failure, inDoubt: false, newId: true, checkFailed: undefined, unconfirmedEcho: undefined });
-      return "not_applied";
-    }
-    const age = Date.now() - entry.at;
-    if (missing && isUUID(id) && age >= 0 && age < MISSING_OP_RETRY_MS && !entry.lostImages && !inDoubtReason(entry.code, entry.relay)) {
-      // The hub claims UUID operations before sending. Reuse the ID so that a concurrent original send still wins once.
-      update(key, id, { ...clearFailure, error: t("lib-outbox.delivery_not_recorded"), inDoubt: false, newId: false, checkFailed: undefined, unconfirmedEcho: undefined });
-      return "not_applied";
-    }
+    if (!receipts) unavailable = true;
     // Pending and unknown keep the original id and the read-only fallback. This hint belongs to this page.
     if (!entry.checkFailed) setOutbox(key, list(key).map((e) => e === entry ? { ...e, checkFailed: true } : e));
     return unavailable ? "unavailable" : "unknown";

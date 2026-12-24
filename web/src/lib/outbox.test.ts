@@ -887,6 +887,7 @@ describe("automatic delivery checks", () => {
     kept(first, "An earlier question", at, at);
     await vi.advanceTimersByTimeAsync(250);
     settleOutbox("m", "a", [{ id: "q-before", client_msg_id: "33333333-3333-4333-8333-333333333333", text: "x", images: [], ts: new Date(at - 5000).toISOString() }, ...later(at + 9000)]);
+    await vi.dynamicImportSettled();
     await vi.advanceTimersByTimeAsync(0);
     expect([...placeFailed(lines, outbox()["m/a"]).before.keys()]).toEqual(["q-later"]);
   });

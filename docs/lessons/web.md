@@ -1570,7 +1570,7 @@ drawn as finished (`outgoing > 0`).
 
 Delivered is not read. The receipt says the computer took the message, and it can still be lost in the runtime's queue when
 the process ends, so neither the receipt nor a later message lets the bubble go: only its copy, or the hub's word that the
-model read it (`model_input: "read"`, `modelInput` in `web/src/lib/outbox.ts`; no field means unconfirmed). What keeps it
+model read it (`model_input: "read"`, `modelInput` in `web/src/lib/outbox-receipts.ts`; no field means unconfirmed). What keeps it
 from sinking is its place. It stands before the messages sent after it, told by this tab's own times or by the receipts'
 `created_at`, one clock at the hub, and it no longer counts as on its way.
 
