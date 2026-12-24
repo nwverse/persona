@@ -16,6 +16,7 @@ The iPhone (`HTMLReadScope`) and the web (`web/src/lib/html-read-scope.ts`) repl
 | A Windows path with a drive (`C:/…`) is absolute, never climbs above its drive, and the drive's root (`C:/`) counts as `/` does. | `windows_same_folder_file`, `windows_parent_sheet_inside_conversation_folder`, `windows_conversation_folder_is_home`, `windows_conversation_folder_is_drive_root`, `windows_climb_past_the_drive`, `windows_page_in_drive_root`, `windows_page_in_drive_root_subfolder` |
 | What the page itself asks for once it runs (the iPhone's page address) is held to the page's folder alone, by the same check; the conversation's folder only widens the files read in first. | `expected.script` in every case |
 | A reference resolves from the folder of the file that makes it (the page, or a style sheet), percent-decoded, without its query or fragment. | `percent_encoded_space`, `encoded_slashes_climb`, `encoded_dots_climb`, `query_and_fragment`, `nested_sheet_reference` |
+| With no read scope and the home folder unknown, a page named from it (`~/…`) asks for its files as written (`~/…`), each refused as for any page, and nothing that climbs out of the home folder, by the page's path or a reference; with the home folder known it reads by full paths. | `home_page_known_home`, `home_page_unknown_home`, `home_page_unknown_home_climb_inside`, `home_page_unknown_home_climb_out`, `home_page_unknown_home_back_into_a_folder_named_tilde`, `home_page_unknown_home_refused_reference`, `home_page_unknown_home_page_climbs_out`, `home_page_unknown_home_nested_sheet`, `home_page_unknown_home_nested_sheet_climb_out` |
 | A file is read only when it lies below a root, no folder or file name below that root starts with a dot, and its extension (any case) is one of `types`. | `outside_every_folder`, `climb_to_system_folder`, `hidden_folder_below_page`, `hidden_folder_below_conversation`, `hidden_file`, `not_a_web_type`, `upper_case_extension`, `nested_sheet_reference_outside`, `folder_reference` |
 
 The computer confines the same read again with links followed (`file/download`'s `within`, `docs/protocol/protocol.md`);
@@ -31,6 +32,9 @@ these cases cover only what the apps decide from paths.
 - `expected.roots`: the folders the page may read in, the page's folder first, each `{"folder", "subfolders"}` (`false`:
   only the files directly in it). `expected.path`: where the reference points, or `null` when it is no local file. `expected.read`: whether the preview reads it in first. `expected.script`: whether the page may read it once it
   runs (the iPhone's page address; the web has no such path).
+- `expected.open` (optional): where the reference is asked for with no read scope (either switch off), or `null`
+  when it is not read; a page named from an unknown home folder (`~/…`) asks for it as written (`~/…`). Both clients replay
+  it (`unscopedPageFolder` / `unscopedRef` on the web, `unscopedPageFolder` / `unscopedPath` on the iPhone).
 - All paths are made up.
 
 ## Verification

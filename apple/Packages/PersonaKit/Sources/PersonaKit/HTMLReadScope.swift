@@ -92,6 +92,34 @@ public nonisolated struct HTMLReadScope: Sendable, Equatable {
         return normalize(folder.isEmpty || folder.hasSuffix(":") ? String(folder) + "/" : String(folder))
     }
 
+    /// The folder of a file read with no read scope: as `pageFolder`, and with the home folder unknown, the folder of a
+    /// file named from it (`~/…`) as written (`~/…`, its computer resolving `~`), refused as for any file and never above
+    /// the home folder (the web's `unscopedPageFolder`, `spec/fixtures/html-preview-reads`).
+    public static func unscopedPageFolder(_ page: String, home: String?) -> String? {
+        home != nil || !fromHome(page) ? pageFolder(page, home: home) : asWritten { pageFolder(page, home: $0) }
+    }
+
+    /// Where a reference points with no read scope: as `localPath`, and from a folder written from `~` the same way under
+    /// stand-in home folders, as written and never out of the home folder (the web's `unscopedRef`).
+    public static func unscopedPath(dir: String?, ref: String) -> String? {
+        guard let dir, fromHome(dir) else { return localPath(dir: dir, ref: ref) }
+        return asWritten { localPath(dir: $0 + dir.dropFirst(), ref: ref) }
+    }
+
+    /// A path named from the home folder (`~`, `~/…`).
+    static func fromHome(_ path: String) -> Bool { path == "~" || path.hasPrefix("~/") }
+
+    /// What `at` gives under two different stand-in home folders, written from `~`; nil when it is refused or climbs out
+    /// of the home folder (it then lands apart under the two, and cannot come back into both).
+    private static func asWritten(_ at: (String) -> String?) -> String? {
+        func under(_ path: String?, _ stand: String) -> String? {
+            guard let path else { return nil }
+            return path == stand ? "~" : path.hasPrefix(stand + "/") ? "~" + path.dropFirst(stand.count) : nil
+        }
+        guard let path = under(at("/~"), "/~"), path == under(at("/~~"), "/~~") else { return nil }
+        return path
+    }
+
     /// Where a reference written in a page points from the folder `dir` (normalized), or nil when it is no local file: a
     /// URL, a network or absolute path, or one refused (`normalize`). The query and fragment go first, then
     /// percent-escapes are decoded once, then backslashes separate names.

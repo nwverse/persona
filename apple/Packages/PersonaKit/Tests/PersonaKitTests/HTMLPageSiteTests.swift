@@ -54,9 +54,12 @@ struct HTMLPageSiteTests {
     @Test func aRefusedPageHasNoFolderAndAnEmptyFolderHoldsNothing() throws {
         let colon = "/Users/me/site/report" + ":" + "final.html"
         for page in [colon, "C" + ":site\\index.html", "relative/index.html", ""] {
-            #expect(HTMLPageSite.folder(ofPage: page) == nil, "\(page)")
+            #expect(HTMLPageSite.folder(ofPage: page, home: "/Users/me") == nil, "\(page)")
         }
-        #expect(HTMLPageSite.folder(ofPage: "/Users/me/site/index.html") == "/Users/me/site")
+        #expect(HTMLPageSite.folder(ofPage: "/Users/me/site/index.html", home: nil) == "/Users/me/site")
+        // A page named from the home folder has its address in it when the home folder is known, and none otherwise.
+        #expect(HTMLPageSite.folder(ofPage: "~/site/index.html", home: "/Users/me") == "/Users/me/site")
+        #expect(HTMLPageSite.folder(ofPage: "~/site/index.html", home: nil) == nil)
         let outside = try #require(HTMLPageSite.address(of: "/Users/me/Documents/report.png"))
         for folder in ["", "relative/dir", "C" + ":site", "/Users/me/a" + ":" + "b"] {
             #expect(HTMLPageSite.file(for: outside, folder: folder) == nil, "\(folder)")

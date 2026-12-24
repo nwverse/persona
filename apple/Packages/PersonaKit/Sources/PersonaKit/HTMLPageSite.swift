@@ -20,10 +20,11 @@ public nonisolated enum HTMLPageSite {
         "mp3", "wav", "ogg", "oga", "m4a", "aac", "mp4", "m4v", "webm", "mov",
     ]
 
-    /// The folder a page's address answers for: the page's folder as its computer writes it, or nil when the page's
-    /// path is refused (`HTMLReadScope.normalize`), and then the page gets no address and nothing beside it is read.
-    public static func folder(ofPage page: String) -> String? {
-        HTMLReadScope.pageFolder(page, home: nil)
+    /// The folder a page's address answers for: the page's folder as its computer writes it (a page named from the home
+    /// folder, `~/…`, read against `home`), or nil when the page's path is refused (`HTMLReadScope.normalize`) or named
+    /// from an unknown home folder, and then the page gets no address.
+    public static func folder(ofPage page: String, home: String?) -> String? {
+        HTMLReadScope.pageFolder(page, home: home)
     }
 
     /// The page's address: its absolute path on the computer, percent-encoded.
