@@ -422,7 +422,7 @@ func MarkSetupNotice(notified map[string][]string, conv, code string) (map[strin
 
 // ClearSetupNotice removes all recorded setup notices for conv (e.g. after a successful delivery or launcher pick change).
 func ClearSetupNotice(notified map[string][]string, conv string) (map[string][]string, bool) {
-	if conv == "" || len(notified[conv]) == 0 {
+	if conv == "" || len(notified[conv]) == 0 || notified[conv][0] == safetyrefusal.NoticeCode { // that one ends with the refusal
 		return notified, false
 	}
 	next := maps.Clone(notified)

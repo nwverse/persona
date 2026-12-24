@@ -791,6 +791,8 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 					stale, keep, retry, err = true, false, 0, nil
 				} else if errors.Is(err, errStandalonePermissionStale) {
 					stale, err = true, nil
+				} else if errors.Is(err, safetyrefusal.ErrWaits) {
+					keep, compactDeferred, err = true, true, nil // another message took the one turn: it waits as before
 				}
 			}
 			lost := errors.Is(context.Cause(ctx), db.ErrWriterLeaseLost)
@@ -1084,7 +1086,7 @@ func (s *Service) recordSetupFailureLocked(machine, id string, err error, now ti
 	return wait, func(ctx context.Context) { s.reportRelaySetupHeld(ctx, machine, id, code, err) }
 }
 func (s *Service) scheduleQueuedRetry(machine, id string, err error) {
-	if machine == "" || id == "" || err == nil {
+	if machine == "" || id == "" || err == nil || errors.Is(err, safetyrefusal.ErrWaits) {
 		return
 	}
 	if supervisequeue.UsesSetupBackoff(relayFailureOf(err), err) {

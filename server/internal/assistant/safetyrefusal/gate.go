@@ -1,6 +1,7 @@
 package safetyrefusal
 
 import (
+	"context"
 	"maps"
 	"math"
 	"strings"
@@ -69,11 +70,11 @@ type Gate struct {
 	resumed map[string]bool
 }
 
-// Closed reports whether automatic messages wait outside conversation c.
-func (g *Gate) Closed(c proto.Session) bool {
+// Resumed reports whether conversation id has a resume no turn has used.
+func (g *Gate) Resumed(id string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return Refused(c) && !g.resumed[c.SessionID]
+	return g.resumed[id]
 }
 
 // Resume lets one turn into conversation id although its latest was refused.
@@ -95,25 +96,39 @@ func (g *Gate) Take(id string) bool {
 	return had
 }
 
-// Spend uses up the resume of the conversation that send's params name. The func it returns gives it back when the send
-// started no turn there: it failed, and not in doubt.
-func (g *Gate) Spend(params any, inDoubt func(error) bool) func(*error) {
-	p, _ := params.(map[string]any)
-	id, _ := p["session_id"].(string)
-	had := g.Take(id)
-	return func(err *error) {
-		if had && *err != nil && !inDoubt(*err) {
-			g.Resume(id)
-		}
-	}
+type automaticKey struct{}
+
+// Automatic marks what is sent with ctx as an automatic message. Anything else is a person's, and Admit lets it in.
+func Automatic(ctx context.Context) context.Context {
+	return context.WithValue(ctx, automaticKey{}, true)
 }
 
-// Over forgets the unused resume and the notice of each session of list that rests on a turn that ended normally.
+// Admit is the one place that decides about an automatic message as it is really sent into the conversation params name.
+// While refused, the message goes in only on the conversation's resume, which it takes: of two at once, the other gets
+// ErrWaits. done gives the resume back when the send started no turn: it failed, and not in doubt.
+func (g *Gate) Admit(ctx context.Context, params any, refused func(id string) bool, inDoubt func(error) bool) (done func(*error), err error) {
+	p, _ := params.(map[string]any)
+	id, _ := p["session_id"].(string)
+	if ctx.Value(automaticKey{}) == nil || !refused(id) {
+		return func(*error) {}, nil
+	}
+	if !g.Take(id) {
+		return nil, ErrWaits
+	}
+	return func(err *error) {
+		if *err != nil && !inDoubt(*err) {
+			g.Resume(id)
+		}
+	}, nil
+}
+
+// Over forgets the unused resume and the notice of each session of list that rests on a turn that ended normally. A row
+// that only stands in for a conversation whose computer is away says nothing about its turn.
 func (g *Gate) Over(list []proto.Session, told map[string][]string) (next map[string][]string, changed bool) {
 	next = told
 	for i := range list {
 		c := &list[i]
-		if c.Status == proto.StatusWorking || c.Starting || c.TurnError != "" {
+		if c.Status != proto.StatusDone && c.Status != proto.StatusIdle || c.LogicalPlaceholder || c.Starting || c.TurnError != "" {
 			continue
 		}
 		g.Take(c.SessionID)

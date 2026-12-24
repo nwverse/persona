@@ -1031,6 +1031,9 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 		s.clearDeliveryFollowupTurn(to)
 	}
 	steerIssuedAt := time.Now().UTC()
+	if !msg.fromPerson() {
+		ctx = safetyrefusal.Automatic(ctx)
+	}
 	if err := s.call(ctx, machine, DeviceAssistantSend, params, &res); err != nil {
 		if supervisequeue.IsSteerTimeout(err) {
 			go missingreply.NewWired(s, s, missingreply.WithAfterSettle(s.afterSettle), missingreply.WithAppendFeedOnce(s.appendFeedOnce), missingreply.WithHeldBy(s.heldBy), missingreply.WithHistorySource(s.historySource), missingreply.WithQueuedFor(s.queuedFor), missingreply.WithSendParams(s.sendParams), missingreply.WithClaimReply(s.humanSent.claimReply)).WatchSteerTimeout(s.runCtx(), machine, to, steerIssuedAt)
@@ -1874,7 +1877,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	if !msg.DeliveryQueued && f != relayFailedInDoubt && f != relayFailedNotNow && f != supervisequeue.FailureOriginUnavailable && !(interject && f == relayFailedBusy) {
 		return "", err
 	}
-	if !interject && msg.TriedAt.IsZero() {
+	if !interject && msg.TriedAt.IsZero() && !errors.Is(err, safetyrefusal.ErrWaits) { // waiting is no failure
 		b := &s.relays
 		b.mu.Lock()
 		if b.failedAt != nil {

@@ -34,6 +34,7 @@ type branchTestNode struct {
 	history         map[string]string
 	offline         bool
 	rewindErr       error
+	onRewind        func()
 	rewindCalls     []map[string]any
 	nodeBranches    map[string][]proto.BranchPoint
 	nodeSubtrees    map[string][]proto.Item
@@ -114,6 +115,9 @@ func (n *branchTestNode) dispatch(method string, params json.RawMessage) (json.R
 
 	case assistantwire.DeviceSessionRewind:
 		n.rewindCalls = append(n.rewindCalls, p)
+		if n.onRewind != nil {
+			n.onRewind()
+		}
 		if n.rewindErr != nil {
 			return nil, n.rewindErr
 		}
@@ -1396,13 +1400,17 @@ func TestRewindOutOfRefusalWaitsForOwner(t *testing.T) {
 		row := node.sessions["server/main-chat"]
 		row.TurnError = turnError
 		node.sessions["server/main-chat"] = row
+		look := func(when string) {
+			s.relays.mu.Lock()
+			defer s.relays.mu.Unlock()
+			if hold := s.relays.holdLocked("main-chat", relayMsg{Tool: noticeTool, At: time.Now()}, time.Now(), false); (hold > 0) != waits {
+				t.Errorf("refused=%v, %s: what waits goes in after %s", waits, when, hold)
+			}
+		}
+		node.onRewind = func() { look("rewound, not answered yet") } // the node may list it before it answers
 		if _, err := busNodeCall(t, bh, "server", assistantwire.DeviceSessionRewind, map[string]any{"session_id": "main-chat", "target_item_id": "u1#0"}); err != nil {
 			t.Fatal(err)
 		}
-		s.relays.mu.Lock()
-		hold := s.relays.holdLocked("main-chat", relayMsg{Tool: noticeTool, At: time.Now()}, time.Now(), false)
-		if s.relays.mu.Unlock(); (hold > 0) != waits {
-			t.Errorf("refused=%v: what waits goes in after %s", waits, hold)
-		}
+		look("answered")
 	}
 }

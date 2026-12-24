@@ -254,15 +254,21 @@ func (s *Service) reportSupervisionUnconfirmed(ctx context.Context, machine, to 
 
 // refusalCloses reports whether automatic messages wait outside conversation id on machine (safetyrefusal).
 func (s *Service) refusalCloses(ctx context.Context, machine, id string) bool {
+	return !s.relays.refusals.Resumed(id) && s.refused(ctx, machine, id)
+}
+func (s *Service) refusalClosesRow(machine string, c proto.Session) bool {
+	return !s.relays.refusals.Resumed(c.SessionID) && s.refusedRow(machine, c)
+}
+func (s *Service) refused(ctx context.Context, machine, id string) bool {
 	c, ok := s.nodeSession(machine, id) // what the node said last; the hub's copy of the row may be older
 	if s.devs == nil {
 		c, ok = s.session(ctx, machine, id)
 	}
-	return ok && s.refusalClosesRow(machine, c)
+	return ok && s.refusedRow(machine, c)
 }
-func (s *Service) refusalClosesRow(machine string, c proto.Session) bool {
+func (s *Service) refusedRow(machine string, c proto.Session) bool {
 	c.TurnErrorCode = sessionTurnErrorCode(c)
-	return s.relays.refusals.Closed(c) && (c.Assistant || s.listedAssistant(machine, c.SessionID))
+	return safetyrefusal.Refused(c) && (c.Assistant || s.listedAssistant(machine, c.SessionID))
 }
 
 // refusalStops is refusalCloses for a message that wants in now: the owner is told once that messages wait there.

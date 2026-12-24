@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/usagelimit"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -133,6 +134,9 @@ func (s *Component) scheduledLimitRetryDue(ctx context.Context, w DelayedWait) (
 		return Task{}, false, err
 	}
 	if w.Kind == DelayedOneOffRetry {
+		if s.refusalStops(ctx, cur) {
+			return Task{}, false, safetyrefusal.ErrWaits
+		}
 		return cur, true, nil
 	}
 	var res struct {

@@ -93,11 +93,7 @@ func (h scheduleHost) RunWaits(ctx context.Context, machine string, id string, d
 	if !due {
 		return h.s.logicalHistory().DirectionClearInProgress(ctx, machine, id)
 	}
-	if h.s.refusalStops(ctx, machine, id) {
-		return true
-	}
-	h.s.relays.refusals.Take(id) // the run it lets in uses up the owner's Resume updates
-	return false
+	return h.s.refusalStops(ctx, machine, id)
 }
 func (h scheduleHost) DirectionTaskPrompt(ctx context.Context, t schedule.Task, due time.Time, now time.Time, loc *time.Location, manual bool, kb bool) string {
 	return h.s.directionTaskPrompt(ctx, t, due, now, loc, manual, kb)

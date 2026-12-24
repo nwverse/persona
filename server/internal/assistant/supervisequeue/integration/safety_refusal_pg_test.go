@@ -53,6 +53,7 @@ type refusalHub struct {
 	mu     sync.Mutex
 	next   []string // what happens to the next messages: "lost", "dropped" or "busy"
 	paused map[string]int
+	away   bool // the computer is not connected
 }
 
 func (h *refusalHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
@@ -61,6 +62,9 @@ func (h *refusalHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) 
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.away {
+		return nil, rpc.NotSent(&rpc.Error{Code: assistant.CodeMachineOffline, Message: "offline"})
+	}
 	how := ""
 	if len(h.next) > 0 {
 		how, h.next = h.next[0], h.next[1:]
@@ -173,13 +177,19 @@ func (e *refusalEnv) row(status, turnError string) {
 func (e *refusalEnv) rests(status, turnError string) {
 	e.t.Helper()
 	e.row(status, turnError)
+	e.listed()
+}
+
+// listed has the assistant see the node's rows, with all that follows from them done.
+func (e *refusalEnv) listed() {
+	e.t.Helper()
 	e.hub.setupTestHub.mu.Lock()
 	rows := slices.Clone(e.hub.sessions)
 	e.hub.setupTestHub.mu.Unlock()
 	e.svc.SessionsChanged(e.t.Context(), assistant.DeviceSessions{MachineID: "server", Sessions: rows})
 	tick := time.NewTicker(15 * time.Millisecond)
 	defer tick.Stop()
-	for last, same := -1, 0; same < 6; <-tick.C {
+	for last, same := -1, 0; same < 20; <-tick.C {
 		now := len(e.hub.attemptsFor("side")) + len(e.hub.attemptsFor("conv_main")) + len(e.hub.pushSnapshot())
 		if same++; now != last {
 			last, same = now, 0
@@ -437,5 +447,84 @@ func TestRefusedMainTellsTheOwnerOnce(t *testing.T) {
 	}
 	if sent, told := len(e.hub.attemptsFor("conv_main"))+len(e.hub.attemptsFor("side")), e.notices("conv_main"); sent != 0 || told != 1 {
 		t.Fatalf("%d messages started turns, the owner was told %d times", sent, told)
+	}
+}
+
+// The first message that arrives in a refused conversation waits like any other: it goes in before the later ones, and at
+// once when the conversation is open.
+func TestWaitingIsNoFailedSend(t *testing.T) {
+	e := newRefusalEnv(t, refusedTurn)
+	e.rests(proto.StatusDone, refusedTurn)
+	for i := range 3 {
+		args := json.RawMessage(fmt.Sprintf(`{"id":"side","text":"MSG-%d"}`, i))
+		if res := e.svc.Tool(t.Context(), assistant.ToolCall{MachineID: "server", SessionID: "conv_main", Name: "conversation_send", Arguments: args}); res.IsError {
+			t.Fatal(toolResultText(res))
+		}
+		e.clock.Advance(time.Second)
+	}
+	e.rests(proto.StatusDone, "")
+	if got := e.wentIn(); !strings.HasPrefix(got, "MSG-0") {
+		t.Fatalf("open again after seconds: %q went in, %d wait", got, len(e.waiting()))
+	}
+	e.turns(4, "")
+	if got := e.wentIn(); got != "MSG-0 MSG-1 MSG-2" {
+		t.Fatalf("went in as %q", got)
+	}
+}
+
+// While the computer is away the manager lists a row in the conversation's place. Its turn has not ended: nothing goes
+// in, the owner is not told again, and Resume updates still stands.
+func TestRefusalOutlastsAComputerThatIsAway(t *testing.T) {
+	e := newRefusalEnv(t, refusedTurn, relayed(1), relayed(2))
+	e.rests(proto.StatusDone, refusedTurn)
+	before := e.waiting()
+	away := func() {
+		e.hub.mu.Lock()
+		e.hub.away = true
+		e.hub.mu.Unlock()
+		defer func() { e.hub.mu.Lock(); e.hub.away = false; e.hub.mu.Unlock() }()
+		e.hub.setupTestHub.mu.Lock()
+		e.hub.sessions[1] = proto.Session{SessionID: "side", MachineID: "server", Assistant: true, Status: proto.StatusOffline, LogicalPlaceholder: true}
+		e.hub.setupTestHub.mu.Unlock()
+		e.listed()
+	}
+	away()
+	e.rests(proto.StatusDone, refusedTurn)
+	if e.wentIn() != "" || e.notices("side") != 1 || fmt.Sprint(before) != fmt.Sprint(e.waiting()) {
+		t.Fatalf("%q went in, %d notices, waiting %v", e.wentIn(), e.notices("side"), e.waiting())
+	}
+	e.hub.next = []string{"busy"}
+	e.resume()
+	away()
+	e.clock.Advance(10 * time.Minute)
+	e.rests(proto.StatusDone, refusedTurn)
+	if got := e.wentIn(); got != "MSG-1" {
+		t.Fatalf("Resume updates, then away: %q went in", got)
+	}
+}
+
+// However many messages want in at the moment of "Resume updates", one goes in; the others wait.
+func TestResumeUpdatesLetsOneOfManyIn(t *testing.T) {
+	e := newRefusalEnv(t, refusedTurn)
+	e.rests(proto.StatusDone, refusedTurn)
+	for round := range 5 {
+		e.resume()
+		var wg sync.WaitGroup
+		for i := range 4 {
+			args := json.RawMessage(fmt.Sprintf(`{"id":"side","text":"MSG-%d%d"}`, round, i))
+			wg.Go(func() {
+				if res := e.svc.Tool(t.Context(), assistant.ToolCall{MachineID: "server", SessionID: "conv_main", Name: "conversation_send", Arguments: args}); res.IsError {
+					t.Error(toolResultText(res))
+				}
+			})
+		}
+		wg.Wait()
+		if n := len(e.hub.attemptsFor("side")); n != 4*round+1 {
+			t.Fatalf("round %d: %d messages went in, want one more than %d", round, n, 4*round)
+		}
+		if e.turns(4, ""); len(e.waiting()) != 0 {
+			t.Fatalf("round %d: %d wait in the open conversation", round, len(e.waiting()))
+		}
+		e.turns(1, refusedTurn)
 	}
 }

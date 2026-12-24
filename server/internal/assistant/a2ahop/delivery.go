@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/quotaroute"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -483,7 +484,7 @@ func (s *Engine) A2ADeliver(ctx context.Context, st a2aStore, cfg assistantwire.
 	now := s.a2aWakes.clock()
 	urgent := relaypriority.IsUrgent(t.Priority, t.OwnerAuthorized)
 	allowBusy, canInterrupt := relaypriority.A2ABusyEligible(e.Kind == "message", cfg.PriorityQueueEnabled(), cfg.UrgentInterruptEnabled(), t.Interrupt, urgent, sess.Assistant, sess.Agent, sess.Status, sess.Starting)
-	if sess.Assistant && s.d.RefusalStops(ctx, to.Machine, to.Session) {
+	if s.d.RefusalStops(ctx, to.Machine, to.Session) {
 		return deferOrExpire() // its latest turn was refused for safety (safetyrefusal)
 	}
 	if sess.Assistant && s.A2AOwnerTurnActive(to.Session, now) && !(canInterrupt && relaypriority.OwnerTurnPreemptAllowed(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), true, t.OwnerAuthorized)) {
@@ -640,7 +641,7 @@ func (s *Engine) A2ASendNode(ctx context.Context, st a2aStore, taskID string, se
 
 func (s *Engine) A2ASendNodeWithOutcome(ctx context.Context, st a2aStore, taskID string, seq int, to a2aRef, method string, params map[string]any, assistantWake bool) (receipt, reason string, noDelivery bool, err error) {
 	var out relaypriority.A2AReply
-	callErr := s.call(ctx, to.Machine, method, params, &out)
+	callErr := s.call(safetyrefusal.Automatic(ctx), to.Machine, method, params, &out)
 	receipt, reason = out.Receipt(method, to.Session, callErr, assistantWake)
 	if assistantWake && reason == relaypriority.NodeBusyWaitingReason && s.A2AOwnerTurnActive(to.Session, s.a2aWakes.clock()) {
 		reason = a2aOwnerTurnWaitingReason

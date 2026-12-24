@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/quotaroute"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -53,6 +54,9 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		workload = quotaroute.WorkloadInteractiveMain
 	}
 	ctx = models.WithGuardrailWorkload(ctx, workload)
+	if !manual {
+		ctx = safetyrefusal.Automatic(ctx)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute+policy.wait)
 	defer cancel()
 	loc := c.host.Location(ctx)

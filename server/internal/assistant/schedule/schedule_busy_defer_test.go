@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -641,32 +642,39 @@ func TestRunsWaitOutsideRefusedConversation(t *testing.T) {
 	}
 }
 
-// A run put off because its conversation was busy also waits when that turn is then refused, past the busy budget, and
+// A run that was not taken at first waits when the conversation's turn is then refused, past the busy budget, and
 // goes in once when the conversation is open again.
 func TestDeferredRunWaitsOutsideRefusedConversation(t *testing.T) {
-	now := time.Now().UTC().Truncate(time.Second)
-	task := Task{ID: "fu-refused", Title: "Follow up", Prompt: "follow up", Repeat: RepeatOnce, Enabled: true,
-		At: now.Add(-time.Minute), MachineID: "mac", SessionID: "chat-1", CreatedBy: "assistant"}
-	c, h, _ := newBusyScheduleHarness(t, task.ID, proto.Session{MachineID: "mac", SessionID: "chat-1", Status: proto.StatusIdle, State: proto.StateIdle})
-	c.busyBudget = func(string, int) time.Duration { return time.Nanosecond }
-	c.sched.Tasks = []Task{task}
-	h.sendFn = func(busyCallRecord) error {
-		if h.refused.CompareAndSwap(false, true) {
-			return &rpc.Error{Code: assistantwire.CodeConversationBusy, Message: "busy", Data: json.RawMessage(`{"delivered":"none"}`)}
-		}
-		return nil
-	}
-	c.RunDue(t.Context(), now)
-	waitForBusyCondition(t, 5*time.Second, "the first try", func() bool { return h.sendCount() == 1 })
-	settleBusyNoMoreCalls(t, h, 200*time.Millisecond)
-	if runs := busyTaskRuns(c, task.ID); len(runs) != 0 {
-		t.Fatalf("settled while it waits: %+v", runs)
-	}
-	h.sendFn = func(busyCallRecord) error { return nil }
-	h.refused.Store(false)
-	waitForBusyCondition(t, 10*time.Second, "the run in the open conversation", func() bool { return len(busyTaskRuns(c, task.ID)) > 0 })
-	if runs := busyTaskRuns(c, task.ID); h.sendCount() != 2 || len(runs) != 1 || runs[0].Status != RunOK {
-		t.Fatalf("sends=%d runs=%+v", h.sendCount(), runs)
+	for name, first := range map[string]error{
+		"the node was busy":                   &rpc.Error{Code: assistantwire.CodeConversationBusy, Message: "busy", Data: json.RawMessage(`{"delivered":"none"}`)},
+		"another message took Resume updates": rpc.NotSent(safetyrefusal.ErrWaits),
+	} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Now().UTC().Truncate(time.Second)
+			task := Task{ID: "fu-refused", Title: "Follow up", Prompt: "follow up", Repeat: RepeatOnce, Enabled: true,
+				At: now.Add(-time.Minute), MachineID: "mac", SessionID: "chat-1", CreatedBy: "assistant"}
+			c, h, _ := newBusyScheduleHarness(t, task.ID, proto.Session{MachineID: "mac", SessionID: "chat-1", Status: proto.StatusIdle, State: proto.StateIdle})
+			c.busyBudget = func(string, int) time.Duration { return time.Nanosecond }
+			c.sched.Tasks = []Task{task}
+			h.sendFn = func(busyCallRecord) error {
+				if h.refused.CompareAndSwap(false, true) {
+					return first
+				}
+				return nil
+			}
+			c.RunDue(t.Context(), now)
+			waitForBusyCondition(t, 5*time.Second, "the first try", func() bool { return h.sendCount() == 1 })
+			settleBusyNoMoreCalls(t, h, 200*time.Millisecond)
+			if runs := busyTaskRuns(c, task.ID); len(runs) != 0 {
+				t.Fatalf("settled while it waits: %+v", runs)
+			}
+			h.sendFn = func(busyCallRecord) error { return nil }
+			h.refused.Store(false)
+			waitForBusyCondition(t, 10*time.Second, "the run in the open conversation", func() bool { return len(busyTaskRuns(c, task.ID)) > 0 })
+			if runs := busyTaskRuns(c, task.ID); h.sendCount() != 2 || len(runs) != 1 || runs[0].Status != RunOK {
+				t.Fatalf("sends=%d runs=%+v", h.sendCount(), runs)
+			}
+		})
 	}
 }
 

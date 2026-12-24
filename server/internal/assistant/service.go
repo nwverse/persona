@@ -1373,7 +1373,11 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		return beforeNodeWrite(method, err)
 	}
 	if method == DeviceAssistantSend || a2aDeliveryMethod(method) {
-		defer s.relays.refusals.Spend(params, relayInDoubt)(&sendErr) // the turn "Resume updates" lets in
+		done, err := s.relays.refusals.Admit(ctx, params, func(id string) bool { return s.refused(ctx, device, id) }, relayInDoubt)
+		if err != nil {
+			return err
+		}
+		defer done(&sendErr)
 	}
 	p := DeviceCall{Device: device, Method: nodeMethod(method, params), Params: raw}
 	if devicewire.IsSessionStart(p.Method) {

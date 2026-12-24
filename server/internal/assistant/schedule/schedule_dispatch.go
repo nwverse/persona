@@ -3,10 +3,12 @@ package schedule
 import (
 	"cmp"
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -374,8 +376,8 @@ func (s *Component) claimScheduledDispatch(ctx context.Context, w DelayedWait, r
 		return proto.Session{}, err
 	}
 	if plan.run && restored && !w.Dispatch.RunManual && s.refusalStops(ctx, plan.task) {
-		s.rearmScheduledWait(ctx, claimed, true, errRefusalWaits)
-		return proto.Session{}, errRefusalWaits
+		s.rearmScheduledWait(ctx, claimed, true, safetyrefusal.ErrWaits)
+		return proto.Session{}, safetyrefusal.ErrWaits
 	}
 	if plan.run {
 		return s.dispatchClaimedScheduledRun(ctx, plan.task, claimed, token, restored)
@@ -412,6 +414,10 @@ func (s *Component) dispatchClaimedScheduledRun(ctx context.Context, cur Task, w
 	}
 	session, err := s.runTaskTracked(cur, d.Due, runNow, d.RunManual, false, tracker)
 	if s.retainBlockedWait(ctx, w, tracker.blocked) {
+		return session, err
+	}
+	if tracker.busyDeferred && errors.Is(tracker.busyErr, safetyrefusal.ErrWaits) {
+		s.rearmScheduledWait(ctx, w, true, tracker.busyErr) // another message took the one turn: no busy budget runs out
 		return session, err
 	}
 	if tracker.busyDeferred {

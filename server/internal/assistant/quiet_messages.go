@@ -133,6 +133,8 @@ func (s *Service) resumeUpdates(ctx context.Context, id string) (int, error) {
 	if machine := s.conversationMachine(ctx, id, ""); err == nil && s.refusalCloses(ctx, machine, id) {
 		s.relays.refusals.Resume(id)
 		go s.drainConversations(machine, []string{id})
+		s.schedule().WakeSchedule()
+		s.a2aSignal()
 	}
 	return n, err
 }

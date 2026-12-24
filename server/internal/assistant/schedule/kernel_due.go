@@ -136,7 +136,7 @@ type dueChecks struct {
 	blocked   func(Task) bool
 	backoff   func(Task) (bool, bool)
 	busy      func(*Task, map[string]time.Time) bool
-	refused   func(Task) bool // asked last: a run it lets in may use up the owner's Resume updates
+	refused   func(Task) bool // the conversation's latest turn was refused, so the run waits
 	ownerHold func(Task, time.Time) time.Duration
 	retire    func(Task) bool
 }
@@ -282,7 +282,7 @@ func (sc *Schedule) planDue(now time.Time, loc *time.Location, checks dueChecks)
 			first, next := t.CalendarDue(now, loc)
 			// A source conversation already running a turn (or starting one) holds the due task without consuming
 			// Enabled or advancing At; SessionsUpdated wakes this loop the moment the session goes idle.
-			if next.IsZero() || busyHold(t) || (!t.calendarThrough().IsZero() && waits(t, first)) || refused(t) {
+			if next.IsZero() || busyHold(t) || (!t.calendarThrough().IsZero() && waits(t, first)) || t.withinCatchUp(next, now) && refused(t) {
 				continue
 			}
 			t.Started(now)
