@@ -9,7 +9,7 @@ import { isOpenPipelineState, rolePipelineEffectiveState } from "./role-pipeline
 import { assistantEntries, entryStatus } from "../../lib/assistant-entries";
 import { withTrayFinished, withTrayRunning } from "../../lib/conversation-tray";
 import { tellHubOfKeptRestores } from "../../lib/todo-restore";
-import {  type TaskCardMetadata } from "../../lib/task-cards";
+import { taskInConversation, type TaskCardMetadata } from "../../lib/task-cards";
 import { directUserInteraction, directUserWaiting, projectDirectWaiting, takeDirectWaitingRequest } from "../../lib/direct-waiting";
 import { useRestoredTodos } from "../../lib/todo-restore";
 import { parkedTaskRoots } from "../../lib/parked-task-roots";
@@ -128,11 +128,12 @@ export class AssistantCardBoundary extends Component<{ kind: "plan" | "today"; i
 export function useTaskLookup() {
   const sessions = useStore((s) => s.sessions);
   const sessionSummaries = useStore((s) => s.sessionSummaries);
+  const agentSummaries = useStore((s) => s.agentSummaries);
   const taskRows = useStore((s) => s.taskRows);
   const interactions = useStore((s) => s.interactions);
   const answered = useStore((s) => s.answered);
-  return useMemo(() => answeredLookup(taskSessionLookup({ sessions, sessionSummaries, taskRows }), interactions, answered),
-    [sessions, sessionSummaries, taskRows, interactions, answered]);
+  return useMemo(() => answeredLookup(taskSessionLookup({ sessions, sessionSummaries, agentSummaries, taskRows }), interactions, answered),
+    [sessions, sessionSummaries, agentSummaries, taskRows, interactions, answered]);
 }
 
 // The cards in the conversation do not take the whole session list, the pending cards or the machines: their store
@@ -741,13 +742,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
       if (!todo.role_pipeline || !isOpenPipelineState(state)) return false;
       if (todo.done_at && state !== "failed") return false;
       if (manager && !sameManager(todo.manager, manager)) return false;
-      if (directWaiting) return true;
-      return (
-        todo.effective_direction_id === conversation ||
-        todo.direction_id === conversation ||
-        todo.supervision?.supervisor === conversation ||
-        todo.origin === conversation
-      );
+      return taskInConversation(todo, conversation, directWaiting);
     }),
   );
   const [pipelineMounted, setPipelineMounted] = useState(false);

@@ -881,10 +881,16 @@ private fun ChatPage(inputs: ChatPageInputs) {
         key, chrome, renderStyle, composerService, snapshot, sessionList, machines, allRequests, allMessages, session,
     )
     val decisionIds = remember(pageRequests.decisions) { pageRequests.decisions.map(ToDecideCard::id) }
+    val appContext = LocalContext.current.applicationContext
+    val decisionShownStore = remember(appContext) { DecisionCardShownStore(appContext) }
     val decisionState = rememberToDecideState(key)
+    val decisionAutoShow = remember(key, decisionState, decisionShownStore) {
+        ToDecideAutoShow(key, decisionState, decisionShownStore)
+    }
     val decisionIndex = decisionState.selected(decisionIds)
     val showingDecision = decisionIndex != null && pageTrays.assistantTrays.expanded == null && !decisionState.isCollapsed(decisionIds)
     val saveables = rememberChatPageSaveables(inputs)
+    LaunchedEffect(decisionIds, decisionAutoShow) { decisionAutoShow.onCards(decisionIds) }
     LaunchedEffect(decisionIds, decisionIndex) { decisionState.reconcile(decisionIds, decisionIndex) }
     LaunchedEffect(chrome.requestId, decisionIds) {
         val request = chrome.requestId ?: return@LaunchedEffect
@@ -912,7 +918,6 @@ private fun ChatPage(inputs: ChatPageInputs) {
     val openBackgroundList = remember(openBackground) { openBackground?.let { open -> { open(BackgroundDestination.List) } } }
     val feedback = persona.core.designsystem.LocalAppFeedback.current
     val ownSendStore = LocalOwnSendStore.current
-    val appContext = LocalContext.current.applicationContext
     val deliveryActions = remember(sender) { ChatDeliveryActions(sender) }
     val sendFlight = rememberChatSendFlightController(key)
     val compactResendController = rememberChatCompactResend(
@@ -1105,9 +1110,7 @@ private fun ChatPage(inputs: ChatPageInputs) {
     val compactOffline = connection == ConnectionState.WaitingForNetwork ||
         pageSession.managerOffline ||
         pageRequests.machine?.online == false
-    val compactRouted = pageRequests.tasks?.let { store ->
-        routedTask(store.routes.value, store.todos.value, key.sessionId) != null
-    } == true
+    val compactRouted = pageRequests.tasks?.let { isRoutedToTask(it, key.sessionId) } == true
     val messageActions = rememberChatRowActionPreparation(
         key, repository, chrome, scope, renderStyle, session, pageProjection.projection, readOnly, canSend,
         (!pageAwait.withdrawnTail && session?.isForegroundWorking == true) || messages.isNotEmpty(), pageReader.currentItems, messageMenuState,
@@ -2106,7 +2109,8 @@ private fun ChatPageActiveFooter(
             )
         }
     }
-    if (assistantChat) ctx.taskHost?.let { host ->
+    val plainMainChat = LocalNativeTemplateStore.current?.state?.collectAsStateWithLifecycle()?.value?.plainMainChat == true
+    if (assistantChat && !plainMainChat) ctx.taskHost?.let { host ->
         val managerChoice = ctx.pageSources.managerChoice.value
         val owner = session?.manager ?: managerChoice.shown
         val allRequests = ctx.pageSources.allRequests.value
@@ -2149,7 +2153,7 @@ private fun ChatPageActiveFooter(
         )
         TaskRouteChip(host)
     }
-    if (assistantChat && ctx.taskHost == null) ToDecideEntry(decisionIds, decisionState, showingDecision, showDecisions)
+    if (assistantChat && (ctx.taskHost == null || plainMainChat)) ToDecideEntry(decisionIds, decisionState, showingDecision, showDecisions)
     val claudeCommands = session?.canTypeClaudeCommands == true
     if (renderStyle == ChatRenderStyle.Assistant && SlashCommand.mainSuggestions(
             composer.value.text,

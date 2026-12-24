@@ -44,7 +44,9 @@ Read this before installing:
 
 ## Local command routes
 
-Keep private routing choices outside the package in `routes.json` in the extension data directory. `LARKX_ROUTES_FILE` overrides that path. Restart the extension after changes. A missing file keeps the built-in behavior. Invalid JSON, unknown top-level fields and duplicate commands fail initialization.
+Keep private routing choices outside the package in `routes.json` in the extension data directory. `LARKX_ROUTES_FILE` overrides that path. A missing file keeps the built-in behavior. Invalid JSON, unknown top-level fields and duplicate commands fail initialization.
+
+Edits are picked up without a restart: the next request or reply after the file changes (atomic replace or in-place write) reloads it. Only a regular file owned by you or root without group or world write access is reloaded. A file that fails to load, or is no longer private, is logged once and the last loaded routes stay in effect; a reply on a route with an `outbound_hook` then fails (and can be retried) instead of going out as unrendered text, until the file loads again. Deleting the file returns to the built-in behavior.
 
 Use `group_chat_filters` for non-DM chats and `dm_chat_filters` for direct chats. To leave a chat to another bot, deny its chat ID in both entries. Filters work without a `routes` array.
 
@@ -62,6 +64,8 @@ Use `group_chat_filters` for non-DM chats and `dm_chat_filters` for direct chats
 ```
 
 `agent` covers the configured assistant prefix and self-mentions. A matched custom command uses `routes`, including direct commands, command threads and commands inside `/agent`. Rejected commands produce no acknowledgement, reaction or Hub request. Inbox collection and separate command hooks are unchanged.
+
+Set `"bypass_chat_filters": true` on a route to let your own command through both filters (for example a command meant for every chat). It never applies to `agent_trusted_rules`: a trusted sender's trigger always honors the filters.
 
 An omitted or null section allows all chats, as does an omitted entry. An `allowlist` admits only listed IDs (none for `[]`). A `denylist` excludes only listed IDs (none for `[]`). IDs are nonblank strings with surrounding whitespace trimmed. Invalid entries log a warning and block that entry. An invalid section blocks both entries for that chat kind.
 
@@ -198,6 +202,8 @@ Guest requests are off by default. **允许指定访客私聊唤起助手** (`gu
 The extension sends no owner chat history, member roster, quoted content or incoming pictures with a guest request. The connector filters requests locally. The hub checks authorization and decides how to isolate, review and answer each one. A guest answer goes back to the exact request in the original DM as text only, without mentions or pictures. It quotes the request in the main stream or replies in the existing topic. The local request and send-once records survive restarts.
 
 **Guest DM reply suffix** (`guest_dm_reply_suffix`) lets you use a different AI disclosure for visitors when your guest and personal assistants use different models. Enter 4–100 characters in the channel settings. The connector trims surrounding whitespace and keeps up to 100 characters. If the result is empty or shorter than 4 characters, the reply inherits `agent_reply_suffix`. If both settings are blank or too short, the built-in disclosure still appears. Your own `/agent` replies and pushes keep their usual closing line, and custom routes keep their overrides. Messages ending in either disclosure cannot trigger the assistant, a guest turn or a command hook.
+
+When the hub refuses to start a visitor's conversation, it answers `guest_start_refused` with a reason written for the visitor. The extension tries again after 2, 5 and 15 seconds, then posts that reason under the request, once and with the guest DM reply suffix. Any other failure is only logged, since its text may name the owner's computers.
 
 **Per-visitor rules** (`guest_dm_visitor_rules`) is a list of at most 32 objects, one per sender: `sender_id` (required), optional `chat_id` (empty means every direct chat of that sender), and `rules` (required, up to 2000 characters). An exact sender+chat rule wins over the sender-wide rule, which wins over the global `guest_dm_owner_note`. The hub parses this setting as objects (`[]visitorRule`); it is not a list of strings, and the connector itself does not read it. It needs a hub that supports flat object lists in configuration and the per-visitor-rules runtime.
 
