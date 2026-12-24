@@ -193,12 +193,8 @@ func TestDynamicModelRunReachesDriverInvoke(t *testing.T) {
 	}
 
 	_ = runtimeConn.Close()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, _, _, ok := agentexec.LookupDynamicModelInvoker(registry, "ext.acme.model", "acme"); !ok {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
+	waitForRegistryDescriptor(t, registry, "ext.acme.model", false)
+	if _, _, _, ok := agentexec.LookupDynamicModelInvoker(registry, "ext.acme.model", "acme"); ok {
+		t.Fatal("dynamic model invoker remained admitted after runtime disconnect")
 	}
-	t.Fatal("dynamic model invoker remained admitted after runtime disconnect")
 }
