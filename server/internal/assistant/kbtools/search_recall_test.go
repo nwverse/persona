@@ -539,3 +539,60 @@ func TestMainFactsTimeout(t *testing.T) {
 		t.Fatal("late result delivered or caller deadline exhausted")
 	}
 }
+
+func TestRepliedChatStatusKeepsLexicalSearch(t *testing.T) {
+	h := newHost(t)
+	id, ref := archiveSemanticChat(t, h)
+	now := time.Now().UTC()
+	const query = "warehouse delivery"
+	const report = "warehouse delivery post-deploy check revision 123abc456 failures=12"
+	const decision = "warehouse delivery approved for Tuesday"
+	messages := []kb.SourceMessage{
+		{ID: "status", Text: report, SenderName: "Example", At: now},
+		{ID: "reply", Text: decision, Mine: true, At: now.Add(time.Minute)},
+	}
+	if n, err := h.e.Ingest(t.Context(), semanticArchiveSource{}, kb.SourceChat{ID: "warehouse", Kind: "dm"}, messages); err != nil || n != 2 {
+		t.Fatalf("ingest: %d, %v", n, err)
+	}
+	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
+	search := func(c *Component) string {
+		t.Helper()
+		out, err := c.Tool(ctx, "kb_search", []byte(`{"query":"warehouse delivery","messages":true}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	legacy := search(New(h))
+	if !strings.Contains(legacy, "failures=12") || !strings.Contains(legacy, "approved for Tuesday") {
+		t.Fatalf("missing archive evidence: %s", legacy)
+	}
+	path := "chats/" + id + "/messages/" + now.Format(time.DateOnly) + ".md"
+	for _, source := range []string{ref, "kb-backfill:chats:" + id + ":c01", path} {
+		reader := semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+			return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
+				{ID: "notice", Text: report, Status: "active", Layer: "fact", SourceRef: source},
+				{ID: "decision", Text: decision, Status: "active", Layer: "fact", SourceRef: source},
+			}}}
+		})
+		c := NewWithSync(h, reader)
+		facts := c.MainFacts(ctx, query)
+		if len(facts) != 1 || facts[0].Assistant("").Text != decision {
+			t.Fatalf("%s: automatic facts lost the decision or kept a status", source)
+		}
+		out := search(c)
+		if matches := semanticResults(t, out); len(matches) != 1 || matches[0].Text != decision {
+			t.Fatalf("%s: unexpected semantic results: %v", source, matches)
+		}
+		header, body, _ := strings.Cut(out, "\n")
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(header), &fields); err != nil {
+			t.Fatal(err)
+		}
+		delete(fields, "semantic_results")
+		raw, err := json.Marshal(fields)
+		if err != nil || string(raw)+"\n"+body != legacy {
+			t.Fatalf("%s: lexical response changed", source)
+		}
+	}
+}

@@ -136,11 +136,11 @@ func searchChatSources(ctx context.Context, e *kb.Engine) map[kbwire.SourceID]st
 }
 
 func searchChatSourceNotSensitive(e *kb.Engine, id, ref string) bool {
-	if id == "" {
+	if e == nil || e.Store == nil || id == "" || kb.SafeID(id) != id {
 		return false
 	}
 	chat, found, err := e.Store.ChatStrict(id)
-	return err == nil && found && string(kb.ChatRetainSourceID(chat)) == ref && len(chat.SensitiveCategories) == 0 && !kb.AutomatedFeed(chat)
+	return err == nil && found && (ref == "" || string(kb.ChatRetainSourceID(chat)) == ref) && len(chat.SensitiveCategories) == 0 && !kb.AutomatedFeed(chat)
 }
 
 // retainedSourceEntity resolves the coordinate of a retained document or backfill chunk to its local entity.
@@ -202,11 +202,23 @@ func searchEntityVisible(e *kb.Engine, kind, id string) bool {
 
 func visibleSearchSource(ctx context.Context, e *kb.Engine, entry memoryapp.Entry, chats *map[kbwire.SourceID]string) bool {
 	ref := entry.SourceRef()
-	if !isHexDigest(ref) {
-		return searchSourceNotSensitive(e, ref)
+	// Incremental messages use a digest. Older archive imports can name
+	// the same chat by entity or by path. Keep curated summaries separate.
+	if isHexDigest(ref) {
+		if *chats == nil {
+			*chats = searchChatSources(ctx, e)
+		}
+		return searchChatSourceNotSensitive(e, (*chats)[kbwire.SourceID(ref)], ref) && !kb.AutomatedStatus(entry.Assistant("").Text)
 	}
-	if *chats == nil {
-		*chats = searchChatSources(ctx, e)
+	if !searchSourceNotSensitive(e, ref) {
+		return false
 	}
-	return searchChatSourceNotSensitive(e, (*chats)[kbwire.SourceID(ref)], ref) && !kb.AutomatedStatus(entry.Assistant("").Text)
+	kind, id, _ := retainedSourceEntity(ref)
+	if rel, ok := strings.CutPrefix(ref, kb.KindChat+"/"); ok {
+		chat, file, _ := strings.Cut(rel, "/")
+		if strings.HasPrefix(file, "messages/") {
+			kind, id = kb.KindChat, chat
+		}
+	}
+	return kind != kb.KindChat || searchChatSourceNotSensitive(e, id, "") && !kb.AutomatedStatus(entry.Assistant("").Text)
 }
