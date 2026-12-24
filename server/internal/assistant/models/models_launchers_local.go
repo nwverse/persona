@@ -92,6 +92,14 @@ func LocalNodeRefused(err error) bool {
 	return json.Unmarshal(re.Data, &data) == nil && data.Capability == nodeproto.LocalLaunchers
 }
 
+// ScopeRefusalCode is the error code of LauncherScopeErr's refusal: the computer to update, or the provider's scope.
+func ScopeRefusalCode(err error) string {
+	if LocalNodeRefused(err) {
+		return proto.CodeNodeOutdated
+	}
+	return "launcher_out_of_scope"
+}
+
 // checkLocal is Check for a local launcher: a name, Claude Code, and nothing that names a gateway or a credential.
 // The model is optional (none passes no --model).
 func (in LauncherInput) checkLocal() error {

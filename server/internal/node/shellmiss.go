@@ -19,10 +19,7 @@ import (
 // machine. shellMisses reads those lines, startProbe decides which of them ends the start, and how.
 
 // What a start's screen says the tab's shell could not run is read in nodekit (shellmiss_screen.go).
-type (
-	shellMiss   = nodekit.ShellMiss
-	shellMissAt = nodekit.ShellMissAt
-)
+type shellMiss = nodekit.ShellMiss
 
 const (
 	missNotFound   = nodekit.ShellMissNotFound
@@ -75,14 +72,14 @@ func (e *startLineRejected) Error() string {
 // rejects: m, a not-found line after the start's typed line, is the shell answering for that line with its head cut
 // off: the start file itself (". " eaten, the file is not executable), or a tail of the line's first word ("nset"
 // for "unset").
-func (p *startProbe) rejects(m shellMissAt) bool {
-	if !m.AfterLast {
+func (p *startProbe) rejects(m shellMiss) bool {
+	if !m.AfterLast() {
 		return false
 	}
-	if p.startFile != "" && (m.Word == p.startFile || strings.Trim(m.Word, `'"`) == p.startFile) {
+	if p.startFile != "" && (m.Word() == p.startFile || strings.Trim(m.Word(), `'"`) == p.startFile) {
 		return true
 	}
-	return p.firstWord != "" && m.Word != "" && len(m.Word) < len(p.firstWord) && strings.HasSuffix(p.firstWord, m.Word)
+	return p.firstWord != "" && m.Word() != "" && len(m.Word()) < len(p.firstWord) && strings.HasSuffix(p.firstWord, m.Word())
 }
 
 // knows: word is a command the start's own line runs, which only that line's not-found line names in another language:
@@ -168,20 +165,20 @@ func (p *startProbe) verdict(screen string, shellBack func() bool) (refused erro
 	for _, m := range nodekit.ShellMisses(screen, p.anchor, p.knows, p.startFile) {
 		switch {
 		case p.rejects(m):
-			return &startLineRejected{line: m.Line}, ""
-		case m.Word == p.program:
+			return &startLineRejected{line: m.Line()}, ""
+		case m.Word() == p.program:
 			// The command itself: only it can print its own name back, wherever the line is (fish reprints the
 			// command after its error).
 			if p.launcher == "claude" {
-				return p.refusal(proto.CodeClaudeMissing, m.ShellMiss), ""
+				return p.refusal(proto.CodeClaudeMissing, m), ""
 			}
-			return p.refusal(proto.CodeLauncherMissing, m.ShellMiss), ""
-		case m.AfterLast && filepath.Base(m.Word) == "claude":
+			return p.refusal(proto.CodeLauncherMissing, m), ""
+		case m.AfterLast() && filepath.Base(m.Word()) == "claude":
 			if shellBack() {
-				return p.refusal(proto.CodeClaudeMissing, m.ShellMiss), ""
+				return p.refusal(proto.CodeClaudeMissing, m), ""
 			}
-		case m.AfterLast:
-			other = m.Line // an rc file's or PROMPT_COMMAND's noise, or a command the launcher runs first
+		case m.AfterLast():
+			other = m.Line() // an rc file's or PROMPT_COMMAND's noise, or a command the launcher runs first
 		}
 	}
 	return nil, other
@@ -195,7 +192,7 @@ const startMissWhere = "terminal"
 // with the launcher, the shell that could not run it and the shell the launchers are listed in (apierr.explain). A
 // launcher the node does not list either is plain launcher_missing: gone from the login shell too, not the terminal's.
 func (p *startProbe) refusal(code string, m shellMiss) error {
-	pane := m.Shell
+	pane := m.Shell()
 	if pane == "" {
 		pane = p.paneShell
 	}
@@ -203,28 +200,28 @@ func (p *startProbe) refusal(code string, m shellMiss) error {
 	if pane != "" {
 		tab += " (" + pane + ")"
 	}
-	if code == proto.CodeLauncherMissing && m.Kind == missNotFound && p.listed != nil && !p.listed() {
+	if code == proto.CodeLauncherMissing && m.Kind() == missNotFound && p.listed != nil && !p.listed() {
 		return refusal(code, fmt.Sprintf("%s has no command %s: it printed %q, and this computer does not list that launcher either "+
-			"(removed, or renamed?)", tab, m.Word, m.Line), map[string]any{"launcher": p.launcher, "missing": m.Word, "line": m.Line})
+			"(removed, or renamed?)", tab, m.Word(), m.Line()), map[string]any{"launcher": p.launcher, "missing": m.Word(), "line": m.Line()})
 	}
 	lshell, rc := launcherShell()
 	var msg string
 	switch {
 	case code == proto.CodeClaudeMissing && p.launcher != "claude":
 		msg = fmt.Sprintf("launcher %s ran in the new tab, but %s cannot find %s: it printed %q. "+
-			"Install Claude Code where that shell finds it, or put it on that shell's PATH", p.launcher, tab, m.Word, m.Line)
+			"Install Claude Code where that shell finds it, or put it on that shell's PATH", p.launcher, tab, m.Word(), m.Line())
 	case code == proto.CodeClaudeMissing:
 		msg = fmt.Sprintf("%s cannot find %s: it printed %q. Persona finds it from %s (%s); "+
-			"install Claude Code where the terminal's shell finds it, or put it on that shell's PATH", tab, m.Word, m.Line, lshell, rc)
-	case m.Kind != missNotFound:
+			"install Claude Code where the terminal's shell finds it, or put it on that shell's PATH", tab, m.Word(), m.Line(), lshell, rc)
+	case m.Kind() != missNotFound:
 		msg = fmt.Sprintf("%s cannot run %s, which starts launcher %s: it printed %q. "+
-			"The terminal runs where that file is missing or cannot be run (a container, another user?)", tab, m.Word, p.launcher, m.Line)
+			"The terminal runs where that file is missing or cannot be run (a container, another user?)", tab, m.Word(), p.launcher, m.Line())
 	default:
 		msg = fmt.Sprintf("%s has no command %s: it printed %q. Persona lists launchers from %s (%s), "+
 			"which has it; the terminal's shell reads other startup files (another shell, a container, or an rc file that returns early). "+
-			"Define %s where the terminal's shell reads it, or add it to Persona as a model provider", tab, m.Word, m.Line, lshell, rc, p.launcher)
+			"Define %s where the terminal's shell reads it, or add it to Persona as a model provider", tab, m.Word(), m.Line(), lshell, rc, p.launcher)
 	}
-	data := map[string]any{"launcher": p.launcher, "missing": m.Word, "kind": m.Kind, "line": m.Line,
+	data := map[string]any{"launcher": p.launcher, "missing": m.Word(), "kind": m.Kind(), "line": m.Line(),
 		"launcher_shell": lshell, "rc_file": rc, "where": startMissWhere}
 	if pane != "" { // the hub says "the default shell" without it
 		data["pane_shell"] = pane

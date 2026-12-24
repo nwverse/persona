@@ -52,11 +52,7 @@ func (s *Service) prepareOwnerTodoHandoff(ctx context.Context, todo Todo, req to
 		return ownerTodoHandoffPlan{}, http.StatusConflict, "machine_offline", machineOffline(m.Name)
 	}
 	if err := s.models().LauncherScopeErr(ctx, m.ID, req.Launcher); err != nil {
-		code := "launcher_out_of_scope"
-		if models.LocalNodeRefused(err) {
-			code = proto.CodeNodeOutdated
-		}
-		return ownerTodoHandoffPlan{}, http.StatusConflict, code, err
+		return ownerTodoHandoffPlan{}, http.StatusConflict, models.ScopeRefusalCode(err), err
 	}
 
 	// Unresolved approval, unknown-agent-state, and permission-escalation checks run before anything touches the predecessor.

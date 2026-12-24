@@ -9,13 +9,28 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
-// ShellMiss is a shell's own line saying it could not run a command.
+// ShellMiss is a shell's own line saying it could not run a command, read off a start's screen.
 type ShellMiss struct {
-	Word  string // the command it could not run, as the shell names it: a name or a path
-	Kind  string // ShellMissNotFound, ShellMissNoSuchFile, ShellMissPermission
-	Shell string // the shell the line names (bash, zsh, dash…); "" when it names none (a zsh function, Ubuntu's handler)
-	Line  string // the line as printed
+	word, kind, shell, line string
+	afterLast               bool
 }
+
+// Word is the command the shell could not run, as it names it: a name or a path.
+func (m ShellMiss) Word() string { return m.word }
+
+// Kind is ShellMissNotFound, ShellMissNoSuchFile or ShellMissPermission.
+func (m ShellMiss) Kind() string { return m.kind }
+
+// Shell is the shell the line names (bash, zsh, dash…); "" when it names none (a zsh function, Ubuntu's handler).
+func (m ShellMiss) Shell() string { return m.shell }
+
+// Line is the line as printed.
+func (m ShellMiss) Line() string { return m.line }
+
+// AfterLast says whether the line comes after the last one holding the start's anchor: a shell slow to read its rc file
+// has the terminal echo the typed command first, then prints the rc file's own lines, then its prompt and the command
+// again; only what comes after that is the command's.
+func (m ShellMiss) AfterLast() bool { return m.afterLast }
 
 // shellMissWords are what any of shellMissLines has in it: a screen without one is not read again for them.
 var shellMissWords = []string{"not found", "No such file", "no such file", "ermission denied", "Unknown command",
@@ -82,7 +97,7 @@ func localShellMiss(line string, known func(string) bool, startFile string) (She
 	if tail, ok := strings.CutPrefix(strings.TrimSpace(rest), startFile); shell != "" && startFile != "" && ok && known(startFile) {
 		for _, separator := range []string{":", "："} {
 			if reason, ok := strings.CutPrefix(strings.TrimSpace(tail), separator); ok && strings.TrimSpace(reason) != "" {
-				return ShellMiss{Word: startFile, Kind: ShellMissNoSuchFile, Shell: shell, Line: line}, true
+				return ShellMiss{word: startFile, kind: ShellMissNoSuchFile, shell: shell, line: line}, true
 			}
 		}
 	}
@@ -105,7 +120,7 @@ func localShellMiss(line string, known func(string) bool, startFile string) (She
 	if strings.Contains(word, "/") {
 		kind = ShellMissNoSuchFile
 	}
-	return ShellMiss{Word: word, Kind: kind, Shell: shell, Line: line}, true
+	return ShellMiss{word: word, kind: kind, shell: shell, line: line}, true
 }
 
 func shellMissOf(line string) (ShellMiss, bool) {
@@ -113,7 +128,7 @@ func shellMissOf(line string) (ShellMiss, bool) {
 	if !ok {
 		return ShellMiss{}, false
 	}
-	return ShellMiss{Word: word, Kind: kind, Shell: shell, Line: strings.TrimSpace(line)}, true
+	return ShellMiss{word: word, kind: kind, shell: shell, line: strings.TrimSpace(line)}, true
 }
 
 // startFileShellMiss handles Bash errors that name the exact start file. A drive colon or spaces in its path do not
@@ -125,12 +140,12 @@ func startFileShellMiss(line, startFile string, known func(string) bool) (ShellM
 	line = strings.TrimSpace(line)
 	if rest, ok := strings.CutPrefix(line, startFile+": "); ok {
 		if m, ok := shellMissOf("bash: " + rest); ok {
-			m.Line = line
+			m.line = line
 			return m, true
 		}
 		if known != nil {
 			if m, ok := localShellMiss("bash: "+rest, known, ""); ok {
-				m.Line = line
+				m.line = line
 				return m, true
 			}
 		}
@@ -138,20 +153,12 @@ func startFileShellMiss(line, startFile string, known func(string) bool) (ShellM
 	if prefix, rest, ok := cutShellPrefix(line); ok && shellPrefix(prefix) != "" {
 		if reason, ok := strings.CutPrefix(strings.TrimSpace(rest), startFile+": "); ok {
 			if m, ok := shellMissOf(prefix + ": /start-file: " + reason); ok {
-				m.Word, m.Line = startFile, line
+				m.word, m.line = startFile, line
 				return m, true
 			}
 		}
 	}
 	return ShellMiss{}, false
-}
-
-// ShellMissAt is a not-found line on a start's screen, and whether it comes after the last line holding the start's
-// anchor: a shell slow to read its rc file has the terminal echo the typed command first, then prints the rc file's
-// own lines, then its prompt and the command again; only what comes after that is the command's.
-type ShellMissAt struct {
-	ShellMiss
-	AfterLast bool
 }
 
 // fishTrace is a line of fish's backtrace after an error in a function, which repeats the function's arguments (the
@@ -162,7 +169,7 @@ var fishTrace = lazyre.New(`^\s*(?:in function '[^']*' with arguments '|with par
 // what came before it, an adopted pane's older scrollback, is not this start's. fish's backtrace holds the anchor too
 // but is no echo of the command: it does not move the last one. A line in another language counts when it names a
 // command known has (localShellMiss); known nil reads English lines only.
-func ShellMisses(screen, anchor string, known func(string) bool, startFile string) []ShellMissAt {
+func ShellMisses(screen, anchor string, known func(string) bool, startFile string) []ShellMiss {
 	if anchor == "" {
 		return nil
 	}
@@ -181,19 +188,21 @@ func ShellMisses(screen, anchor string, known func(string) bool, startFile strin
 	if first < 0 {
 		return nil
 	}
-	var out []ShellMissAt
+	var out []ShellMiss
 	for i := first + 1; i < len(lines); i++ {
 		if strings.Contains(lines[i], anchor) {
 			continue
 		}
-		if m, ok := shellMissOf(lines[i]); ok {
-			out = append(out, ShellMissAt{m, i > last})
-		} else if m, ok := startFileShellMiss(lines[i], startFile, known); ok {
-			out = append(out, ShellMissAt{m, i > last})
-		} else if known != nil {
-			if m, ok := localShellMiss(lines[i], known, startFile); ok {
-				out = append(out, ShellMissAt{m, i > last})
-			}
+		m, ok := shellMissOf(lines[i])
+		if !ok {
+			m, ok = startFileShellMiss(lines[i], startFile, known)
+		}
+		if !ok && known != nil {
+			m, ok = localShellMiss(lines[i], known, startFile)
+		}
+		if ok {
+			m.afterLast = i > last
+			out = append(out, m)
 		}
 	}
 	return out
