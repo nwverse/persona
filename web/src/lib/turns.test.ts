@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { CONTEXT_TOO_LONG_CODE, MEDIA_BUDGET_CODE } from "./api-errors";
 import { PERSONA_SERVERS } from "./compatibility";
 import { readPersonaToolCall } from "./persona-tool-call";
-import { chatLines, foldAPIErrors, freshWords, humanizeTool, insideFold, isLoopTick, mcpServerName, mergeItems, withoutFolded, withoutTrailingEmptyResponse, emptyResponseKey, unconfirmedEmptyResponses, withoutEmptyResponses, parseUserText, pickSubject, segments, openRecap, personaToolVerb, supervisionVisible, toolChip, toolDisplayName, toolLabel, formatDuration, withSessionTurnError } from "./turns";
+import { chatLines, foldAPIErrors, foregroundTurnOf, freshWords, humanizeTool, insideFold, isLoopTick, mcpServerName, mergeItems, withoutFolded, withoutTrailingEmptyResponse, emptyResponseKey, unconfirmedEmptyResponses, withoutEmptyResponses, parseUserText, pickSubject, segments, openRecap, personaToolVerb, supervisionVisible, toolChip, toolDisplayName, toolLabel, formatDuration, withSessionTurnError } from "./turns";
 import type { Item, Session } from "./types";
 
 const u = (seq: number, text: string, extra: Partial<Item> = {}): Item => ({ id: `u${seq}#0`, seq, role: "user", kind: "text", text, ...extra });
@@ -58,6 +58,83 @@ describe("segments", () => {
     expect(s[0].tools).toBe(5);
     expect(s[0].thoughts).toBe(2);
     expect(s[0].folds).toHaveLength(1);
+  });
+});
+
+describe("foregroundTurnOf boundaries (#40492 review follow-up)", () => {
+  const duration = (seq: number, userItemID?: string): Item => ({
+    id: `d${seq}#0`,
+    seq,
+    role: "system",
+    kind: "turn_duration" as Item["kind"],
+    ...(userItemID ? { turn_duration: { duration_ms: 1000, source: "test", user_item_id: userItemID } } : {}),
+  } as Item);
+  const wake = (seq: number, extra: Partial<Item> = {}): Item => ({
+    id: `w${seq}#0`,
+    seq,
+    role: "system",
+    kind: "notice",
+    text: "Background task finished",
+    wake: true,
+    ...extra,
+  });
+  const liveTool = (seq: number) => tool(seq, `call-live-${seq}`);
+
+  it("keeps the live tool when a late duration names the previous input after a wake started", () => {
+    const items = [
+      u(1, "first request"),
+      a(2, "first reply"),
+      wake(3, { task: { kind: "shell", status: "completed", task_id: "bg-1" } }),
+      liveTool(4),
+      duration(5, "u1#0"),
+    ];
+    const seg = segments(items).at(-1)!;
+    expect(seg.foregroundBoundary?.id).toBe("w3#0");
+    const fg = foregroundTurnOf(seg)!;
+    expect(fg.steps.some((step) => step.kind === "tool" && !step.result)).toBe(true);
+  });
+
+  it("does not advance the boundary for a wake that is still queued inside the current turn", () => {
+    const items = [u(1, "keep working"), liveTool(2), wake(3, { queued: true })];
+    const seg = segments(items).at(-1)!;
+    expect(seg.foregroundBoundary).toBeUndefined();
+    const fg = foregroundTurnOf(seg)!;
+    expect(fg.steps.some((step) => step.kind === "tool" && !step.result)).toBe(true);
+  });
+
+  it("accepts a duration bound to the segment's current input", () => {
+    const items = [u(1, "first request"), liveTool(2), u(3, "steer", { queued: true }), duration(4, "u3#0")];
+    const seg = segments(items).at(-1)!;
+    expect(seg.foregroundBoundary?.id).toBe("d4#0");
+    expect(foregroundTurnOf(seg)?.steps.some((step) => step.kind === "tool")).toBe(false);
+  });
+
+  it("ignores a duration naming the previous input once a queued follow-up opened the current segment", () => {
+    const items = [u(1, "first request"), liveTool(2), u(3, "steer", { queued: true }), duration(4, "u1#0")];
+    const seg = segments(items).at(-1)!;
+    expect(seg.foregroundBoundary).toBeUndefined();
+  });
+
+  it("accepts a duration without user_item_id from older nodes as a positional close", () => {
+    const items = [u(1, "first request"), liveTool(2), duration(3)];
+    const seg = segments(items).at(-1)!;
+    expect(seg.foregroundBoundary?.id).toBe("d3#0");
+  });
+
+  it("keeps a real wake and an Interrupted notice as boundaries", () => {
+    const items = [u(1, "go"), liveTool(2), wake(3), liveTool(4)];
+    const seg = segments(items).at(-1)!;
+    expect(seg.foregroundBoundary?.id).toBe("w3#0");
+    expect(foregroundTurnOf(seg)?.steps.some((step) => step.kind === "tool" && !step.result)).toBe(true);
+
+    const interrupted = [
+      u(1, "go"),
+      liveTool(2),
+      { id: "n3#0", seq: 3, role: "system", kind: "notice", text: "Interrupted" } as Item,
+    ];
+    const closed = segments(interrupted).at(-1)!;
+    expect(closed.foregroundBoundary?.id).toBe("n3#0");
+    expect(foregroundTurnOf(closed)?.steps).toHaveLength(0);
   });
 });
 

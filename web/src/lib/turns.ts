@@ -859,7 +859,19 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
       cur = open(`seg:${it.id}`);
       cur.start = it.ts;
     }
-    if (isWake(it) || isInterruptNotice(it) || (it.kind as string) === "turn_duration") cur.foregroundBoundary = it;
+    if (isWake(it)) {
+      // A queued wake has not started a new turn yet (server isSettledTurnInput); only a real wake is a boundary.
+      if (!it.queued) cur.foregroundBoundary = it;
+    } else if (isInterruptNotice(it)) {
+      cur.foregroundBoundary = it;
+    } else if ((it.kind as string) === "turn_duration") {
+      // settledInputGroup: a late duration for the previous input after a wake is ignored; no uid keeps the close.
+      const uid = (it as { turn_duration?: { user_item_id?: string } }).turn_duration?.user_item_id;
+      // A page without its opening input keeps the record visible (fail-open) rather than hiding live work.
+      if (!uid || (cur.foregroundBoundary?.wake !== true && uid.split("#")[0] === lastUserEntry)) {
+        cur.foregroundBoundary = it;
+      }
+    }
     if (attachedNotice) continue; // chatLines counts this notice with its launching tool
     if (it.ts) cur.end = it.ts;
     countUsage(cur, it);
