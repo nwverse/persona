@@ -126,7 +126,7 @@ func TestBoundItemsFollowMoves(t *testing.T) {
 	w.moveIssue(id, "proj-a")
 	w.mustRun()
 	w.at("todo_1", "dir-a|proj-a")
-	w.set("todo_1", "direction_id", "")
+	w.moveIssue(id, "")
 	w.mustRun()
 	w.at("todo_1", "|")
 	w.moveIssue(id, "proj-b")
@@ -215,8 +215,8 @@ func TestUnbindingAndPausingMoveNothing(t *testing.T) {
 
 func TestEndingADirectionDoesNotEmptyItsProject(t *testing.T) {
 	for name, after := range map[string]func(w *syncWorld){
-		"stays ended":                            func(*syncWorld) {},
-		"made current again before the next run": func(w *syncWorld) { w.edit(func() { w.directions["dir-a"].Ended = false }) },
+		"stays ended":   func(*syncWorld) {},
+		"current later": func(w *syncWorld) { w.mustRun(); w.edit(func() { w.directions["dir-a"].Ended = false }) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := newPlaces(t)
@@ -449,7 +449,7 @@ func TestPlacesSurviveLostAnswersRestartsAndRepeats(t *testing.T) {
 			w.at("todo_1", "dir-a|proj-a")
 			w.a.sync.kicked = true
 			for range 3 {
-				w.a.sync.heardDirection("dir-a", false)
+				w.a.sync.heardDirection("dir-a")
 				w.a.sync.heard("todo_1", "updated")
 			}
 			if w.quiet(); w.count("SyncCreate") != 1 || len(w.issues) != 1 {
@@ -716,19 +716,160 @@ func TestBindingViewsCheck(t *testing.T) {
 	check("consent")
 }
 
-func TestBindingEventsReachTheRecord(t *testing.T) {
+func TestBindingEventsStartARun(t *testing.T) {
 	w := newPlaces(t)
-	w.a.sync.kicked = true
-	if _, err := w.a.event(t.Context(), "leader.changed", mustJSON(wire.LeaderChangedEvent{ID: "dir-a", Title: "x", Ended: true})); err != nil {
-		t.Fatal(err)
+	for id, want := range map[string]bool{"dir-other": false, "dir-a": true} {
+		w.a.sync.kicked = false
+		if _, err := w.a.event(t.Context(), "leader.changed", mustJSON(wire.LeaderChangedEvent{ID: id, Title: "x", Ended: true})); err != nil {
+			t.Fatal(err)
+		}
+		w.a.sync.kickMu.Lock()
+		got := w.a.sync.kicked
+		w.a.sync.kickMu.Unlock()
+		if got != want {
+			t.Errorf("%s: a run is due: %v", id, got)
+		}
 	}
-	if !w.state().Bindings["proj-a"].Interrupted || w.state().Bindings["proj-b"].Interrupted {
-		t.Fatalf("%+v", w.state().Bindings)
+	w.on(syncOff, false, false) // the run that is due finds nothing to do
+}
+
+// Ending a direction clears its to-dos' labels. Once it is current again nothing tells that from
+// the owner taking each one out, so no issue leaves its project without a press.
+func TestADirectionEndedAndBackMovesNothing(t *testing.T) {
+	back := func(w *syncWorld) { w.edit(func() { w.directions["dir-a"].Ended = false }) }
+	for name, happen := range map[string]func(w *syncWorld){
+		"heard": func(w *syncWorld) { w.end("dir-a"); back(w) },
+		"while the extension is not running": func(w *syncWorld) {
+			w.edit(func() {
+				for _, row := range w.todos {
+					row["direction_id"] = ""
+				}
+			})
+			w.restart()
+		},
+		"while the sync is off": func(w *syncWorld) {
+			w.on(syncOff, false, false)
+			w.end("dir-a")
+			back(w)
+			w.on(syncAuto, false, false)
+		},
+		"while the binding is off": func(w *syncWorld) {
+			w.do("bind-off", map[string]string{"id": "proj-a"})
+			w.end("dir-a")
+			back(w)
+			w.do("bind-on", map[string]string{"id": "proj-a"})
+		},
+		"and a rate limit cuts the run short": func(w *syncWorld) {
+			w.end("dir-a")
+			back(w)
+			w.set("todo_0", "title", "Renamed 0")
+			w.set("todo_1", "title", "Renamed 1")
+			w.onWrite = func() { w.limited = true }
+			_ = w.run()
+			w.edit(func() { w.onWrite, w.limited = nil, false })
+			w.now = w.now.Add(2 * time.Hour)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newPlaces(t)
+			ids := []string{"todo_0", "todo_1", "todo_2", "todo_3", "todo_4", "todo_5"}
+			for _, id := range ids {
+				w.todo(id, "Item "+id, map[string]any{"direction_id": "dir-a"})
+			}
+			w.mustRun()
+			happen(w)
+			w.mustRun()
+			w.mustRun()
+			w.quiet()
+			for _, id := range ids {
+				w.at(id, "|proj-a")
+				if d := w.linkOf(id).Hints[fieldPlace]; d != (syncDiffer{"", "proj-a"}) {
+					t.Errorf("%s is not shown: %+v", id, w.linkOf(id))
+				}
+			}
+		})
 	}
-	w.now = w.now.Add(time.Minute)
-	w.mustRun()
-	if w.state().Bindings["proj-a"].Interrupted {
-		t.Fatal("kept after the run that heeded it")
+}
+
+func TestAToDoWithoutADirectionWaitsForTheOwner(t *testing.T) {
+	for choice, want := range map[string]string{choicePersona: "|", choiceLinear: "dir-a|proj-a", choiceKeep: "|proj-a"} {
+		t.Run(choice, func(t *testing.T) {
+			w := newPlaces(t)
+			w.todo("todo_1", "Taken out", map[string]any{"direction_id": "dir-a"})
+			w.mustRun()
+			w.set("todo_1", "direction_id", "")
+			w.mustRun()
+			w.quiet()
+			w.at("todo_1", "|proj-a")
+			w.a.invalidate()
+			v, err := w.a.render(t.Context(), uiReq("en", 18, pageState{Tab: tabSync}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, s := range []string{"until you move it out", "Move issue out", "Use Linear's", "Leave as is"} {
+				if !strings.Contains(viewJSON(t, v), s) {
+					t.Errorf("no %q on the tab", s)
+				}
+			}
+			w.choose(choice + ":" + fieldPlace)
+			w.at("todo_1", want)
+			if l := w.linkOf("todo_1"); len(l.Hints)+len(l.Conflicts) != 0 {
+				t.Errorf("still shown: %+v", l)
+			}
+			w.quiet()
+			w.set("todo_1", "direction_id", "dir-b") // the next real move is followed
+			w.mustRun()
+			w.at("todo_1", "dir-b|proj-b")
+		})
+	}
+}
+
+// A refused move rests by itself: the title and the status of the pair go on.
+func TestARefusedMoveStopsOnlyThePlace(t *testing.T) {
+	for _, side := range []string{"Linear", "Persona"} {
+		t.Run("refused by "+side, func(t *testing.T) {
+			w := newPlaces(t)
+			w.todo("todo_1", "Stuck", map[string]any{"direction_id": "dir-a"})
+			w.mustRun()
+			id, was, choice := w.linkOf("todo_1").IssueID, "dir-b|proj-a", choicePersona
+			w.edit(func() { w.noMove = true })
+			if side == "Linear" {
+				w.set("todo_1", "direction_id", "dir-b")
+			} else {
+				w.moveIssue(id, "proj-b")
+				was, choice = "dir-a|proj-b", choiceLinear
+			}
+			w.mustRun()
+			w.quiet() // not asked for again and again
+			w.restart()
+			w.a.sync.kicked = true
+			w.quiet()
+			w.at("todo_1", was)
+			if l := w.linkOf("todo_1"); l.Notice != "" || l.Refused == nil || len(l.Hints) != 1 {
+				t.Fatalf("%+v", l)
+			}
+			w.set("todo_1", "title", "New words")
+			w.each(func(it *syncIssue) { it.State = syncStates["st-done"] })
+			w.mustRun()
+			if w.only().Title != "New words" || w.get("todo_1", "done_at") == nil {
+				t.Fatal("title or status stopped with the move")
+			}
+			w.a.invalidate()
+			if v, err := w.a.render(t.Context(), uiReq("en", 18, pageState{Tab: tabSync})); err != nil || !strings.Contains(viewJSON(t, v), "The move was refused") {
+				t.Fatalf("not shown: %v", err)
+			}
+			w.choose(choice + ":" + fieldPlace) // tried again, and refused again
+			w.at("todo_1", was)
+			w.quiet()
+			w.edit(func() { w.noMove = false })
+			w.quiet()
+			w.choose(choice + ":" + fieldPlace)
+			w.at("todo_1", "dir-b|proj-b")
+			if l := w.linkOf("todo_1"); l.Refused != nil || len(l.Hints) != 0 {
+				t.Fatalf("%+v", l)
+			}
+			w.quiet()
+		})
 	}
 }
 
@@ -750,7 +891,9 @@ func TestPairsFromBeforeBindingsStay(t *testing.T) {
 	if l := w.linkOf("todo_1"); len(l.Hints)+len(l.Conflicts) != 0 {
 		t.Fatalf("%+v", l)
 	}
-	w.set("todo_1", "direction_id", "")
+	w.set("todo_1", "direction_id", "dir-a")
 	w.mustRun()
-	w.at("todo_1", "|") // a move made from here on is followed
+	w.set("todo_1", "direction_id", "dir-b")
+	w.mustRun()
+	w.at("todo_1", "dir-b|proj-b") // a move made from here on is followed
 }

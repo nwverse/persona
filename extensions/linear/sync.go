@@ -42,6 +42,7 @@ var (
 	errSyncWorkspace = errors.New("the Linear API key belongs to another workspace")
 	errSyncMissing   = errors.New("the Linear API key cannot see the team of some linked issues")
 	errSyncFailing   = errors.New("several items in a row could not be written")
+	errMoveRefused   = errors.New("a move was refused")
 	errSyncFull      = errors.New("the to-do sync holds as many links as it can")
 )
 
@@ -443,6 +444,9 @@ func (c *syncRun) send(ctx context.Context, l *syncLink, p syncPending, write fu
 	case errors.Is(err, errRateLimited), errors.Is(err, errToken):
 		l.Pending = nil // refused before anything was done: tried again later
 		return false, cmp.Or(c.save(*l), err)
+	case (notApplied(err) || errors.Is(err, errTodoRefused)) && p.Field == fieldPlace:
+		l.Pending = nil // only this move rests: the project may not take the issue's team
+		return false, cmp.Or(c.save(*l), errMoveRefused)
 	case notApplied(err), errors.Is(err, errTodoRefused):
 		l.Pending, l.Notice = nil, noticeRefused
 		return false, c.save(*l)
@@ -587,6 +591,9 @@ func (c *syncRun) field(ctx context.Context, l *syncLink, field, persona, linear
 		if field == fieldTitle && l.Notice == noticeHeld {
 			l.Notice = ""
 		}
+		if field == fieldPlace {
+			l.Refused = nil
+		}
 	}
 	mine, theirs := persona != l.Persona.get(field), linear != l.Linear.get(field)
 	if persona == linear || !mine && !theirs {
@@ -608,17 +615,28 @@ func (c *syncRun) field(ctx context.Context, l *syncLink, field, persona, linear
 		keep, _ = strings.CutSuffix(choice, ":"+field)
 	}
 	conflict := mine && theirs
+	// The hub clears the direction of its to-dos when it ends, and leaves no trace of that once it
+	// is current again. So a to-do without one says nothing about the owner's will.
+	cleared := field == fieldPlace && mine && !theirs && persona == ""
+	refused := field == fieldPlace && l.Refused != nil && *l.Refused == now
 	switch {
-	case outside && keep == choiceKeep:
+	case field == fieldPlace && keep == choiceKeep:
 		settled()
 		return nil
 	case outside: // one side has no counterpart to move the other to: only shown
+	case keep == "" && (cleared || refused): // waits for the owner
 	case keep == choicePersona || keep != choiceLinear && mine && !theirs:
-		return c.toLinear(ctx, l, field, persona, linear, settled)
+		if err := c.toLinear(ctx, l, field, persona, linear, settled); !errors.Is(err, errMoveRefused) {
+			return err
+		}
+		l.Refused = &now
 	case keep == choiceLinear && !l.Task || !conflict && !l.Task && !(field == fieldStatus && linear == statusCancelled):
 		// Linear's change alone, or the owner's choice of it. A canceled issue is only shown:
 		// a checklist has no such state.
-		if done, err := c.toPersona(ctx, l, field, linear, persona, keep == choiceLinear, settled); done || err != nil || l.Ended || l.Notice == noticeRefused {
+		done, err := c.toPersona(ctx, l, field, linear, persona, keep == choiceLinear, settled)
+		if errors.Is(err, errMoveRefused) {
+			l.Refused = &now
+		} else if done || err != nil || l.Ended || l.Notice == noticeRefused {
 			return err
 		}
 	}
@@ -986,7 +1004,7 @@ func (c *syncRun) note(ctx context.Context, l syncLink) error {
 // relinked opens a link the owner had taken apart. What differs now is theirs to settle.
 func relinked(l syncLink) syncLink {
 	l.Ended, l.Notice = false, ""
-	l.Persona, l.Linear, l.Placed = syncSide{}, syncSide{}, false
+	l.Persona, l.Linear, l.Placed, l.Refused = syncSide{}, syncSide{}, false, nil
 	return l
 }
 

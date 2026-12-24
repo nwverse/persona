@@ -13,7 +13,8 @@ import (
 // Bindings tie a Linear project to a Persona direction by ID. A pair of to-do and issue has a
 // place on each side: the bound project it is in, or none. Places go through the same
 // three-way comparison as titles, against the raw IDs last seen, so making, pausing or ending a
-// binding moves nothing by itself: only a move made since then is carried over.
+// binding moves nothing by itself: only a move made since then is carried over. A to-do that is
+// under no direction any more is only shown, because ending a direction does that to all of its.
 
 const (
 	bindProject   = "project"   // the project is yet to be made in Linear
@@ -41,15 +42,12 @@ type syncBinding struct {
 	DirectionNow string `json:"direction_now,omitempty"`
 	UseName      bool   `json:"use_name,omitempty"` // the owner wants Persona's name in Linear
 
-	Make   string    `json:"make,omitempty"`
-	Under  string    `json:"under,omitempty"` // the knowledge-base project a new direction is filed under
-	Sent   time.Time `json:"sent,omitzero"`
-	Known  []string  `json:"known,omitempty"` // the directions there were before one was asked for
-	Notice string    `json:"notice,omitempty"`
-	// Interrupted: the direction ended since the last run, which cleared its to-dos' labels. Were
-	// it current again by now, that would look like the owner moving every one of them.
-	Interrupted bool      `json:"interrupted,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
+	Make      string    `json:"make,omitempty"`
+	Under     string    `json:"under,omitempty"` // the knowledge-base project a new direction is filed under
+	Sent      time.Time `json:"sent,omitzero"`
+	Known     []string  `json:"known,omitempty"` // the directions there were before one was asked for
+	Notice    string    `json:"notice,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // syncPlaces is what this run may do with places.
@@ -165,7 +163,7 @@ func (c *syncRun) bind(ctx context.Context) error {
 		case !p.in(c.st.TeamID):
 			notice = noticeTeam
 		}
-		usable := notice == "" && b.On && !b.Interrupted
+		usable := notice == "" && b.On
 		if notice == "" {
 			b.ProjectNow, b.DirectionNow = oneLine(p.Name), oneLine(d.Name)
 			if usable {
@@ -207,17 +205,11 @@ func (c *syncRun) freeze(err error) error {
 // saveBinding writes what a run finds out. On, UseName and the binding's existence are the
 // owner's; a run that began before they changed is refused by its generation.
 func (c *syncRun) saveBinding(b syncBinding) error {
-	known := c.st.Bindings[b.ProjectID].Interrupted
-	b.Interrupted = false
 	if c.st.Bindings[b.ProjectID].same(b) {
 		return nil
 	}
 	c.st.Bindings[b.ProjectID] = b
-	return c.update(func(st *syncState) {
-		b := b
-		b.Interrupted = st.Bindings[b.ProjectID].Interrupted && !known // heard while this run was on
-		st.Bindings[b.ProjectID] = b
-	})
+	return c.update(func(st *syncState) { st.Bindings[b.ProjectID] = b })
 }
 
 func (b syncBinding) same(o syncBinding) bool { return string(mustJSON(b)) == string(mustJSON(o)) }
@@ -351,24 +343,9 @@ func (c *syncRun) gotDirection(b *syncBinding, d syncDirection) error {
 	return c.saveBinding(*b)
 }
 
-// heardDirection is a direction's change: one that ended has cleared its to-dos' labels.
-func (s *todoSync) heardDirection(id string, ended bool) {
-	st, broken := s.store.snapshot()
-	if broken || st.Mode == syncOff {
-		return
-	}
-	for key, b := range st.Bindings {
-		if b.DirectionID != id {
-			continue
-		}
-		if ended {
-			_ = s.store.update(func(st *syncState) {
-				if b, ok := st.Bindings[key]; ok {
-					b.Interrupted = true
-					st.Bindings[key] = b
-				}
-			})
-		}
+// heardDirection is a direction's change: only a bound one is worth a run.
+func (s *todoSync) heardDirection(id string) {
+	if st, broken := s.store.snapshot(); !broken && st.Mode != syncOff && bound(st, "", id) {
 		s.kick(3 * time.Second)
 	}
 }

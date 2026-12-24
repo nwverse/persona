@@ -47,6 +47,7 @@ type syncWorld struct {
 
 	projects   map[string]*syncProject
 	directions map[string]*fakeDirection
+	noMove     bool // Linear and the hub refuse every move
 	noLeaders  bool // the owner has not agreed to directions being read
 
 	hubURL, linearURL string
@@ -82,7 +83,7 @@ func (w *syncWorld) end(id string) {
 		}
 	})
 	w.a.sync.kicked = true // the test runs the sync itself
-	w.a.sync.heardDirection(id, true)
+	w.a.sync.heardDirection(id)
 }
 
 func (w *syncWorld) in(issueID string) (project string) {
@@ -377,6 +378,10 @@ func (w *syncWorld) serveLinear(rw http.ResponseWriter, r *http.Request) {
 		answer(map[string]any{"issueCreate": map[string]any{"success": true, "issue": it}})
 	case "SyncUpdate":
 		it := w.issues[req.Variables["id"].(string)]
+		if _, moves := input["projectId"]; moves && w.noMove {
+			fail(http.StatusOK, "INVALID_INPUT", "the issue's team is not in the project")
+			return
+		}
 		if title, ok := input["title"].(string); ok {
 			it.Title = title
 		}
@@ -499,6 +504,10 @@ func (w *syncWorld) serveHub(rw http.ResponseWriter, r *http.Request) {
 		answer(map[string]any{"leader": d})
 	case r.Method == http.MethodPatch && strings.HasPrefix(path, "/api/v1/todos/"):
 		row := w.todos[strings.TrimPrefix(path, "/api/v1/todos/")]
+		if w.noMove {
+			fail(http.StatusBadRequest, "invalid_request")
+			return
+		}
 		if v, _ := row["state_revision"].(float64); body["expected_version"] != v {
 			fail(http.StatusConflict, "version_conflict")
 			return

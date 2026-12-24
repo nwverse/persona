@@ -103,6 +103,9 @@ type syncLink struct {
 	Placed  bool   `json:"placed,omitempty"`
 	Dir     string `json:"direction_id,omitempty"`
 	Project string `json:"project_id,omitempty"`
+	// Refused: the places between which a move was refused. It is not tried again by itself until
+	// one of them changes; title and status go on.
+	Refused *syncDiffer `json:"refused,omitempty"`
 
 	Pending *syncPending `json:"pending,omitempty"`
 	Tries   []time.Time  `json:"tries,omitempty"`  // when the hub was asked for its to-do, until it answers

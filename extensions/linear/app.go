@@ -249,7 +249,7 @@ func (a *app) event(_ context.Context, method string, raw json.RawMessage) (any,
 		if err := json.Unmarshal(raw, &e); err != nil {
 			return nil, err
 		}
-		a.todoSync().heardDirection(e.ID, e.Ended)
+		a.todoSync().heardDirection(e.ID)
 	}
 	return nil, nil
 }

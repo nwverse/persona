@@ -34,16 +34,26 @@ func placeRow(t *texts, cur syncState, l syncLink, answer func(syncLink, string,
 		return t.s("bind.outside")
 	}
 	text := t.f("bind.moved", where(d.Persona, func(b syncBinding) string { return b.DirectionNow }), where(d.Linear, func(b syncBinding) string { return b.ProjectNow }))
+	outside, refused := d.Persona == placeOutside || d.Linear == placeOutside, l.Refused != nil && *l.Refused == d
 	var actions []wire.RowAction
-	if d.Persona == placeOutside || d.Linear == placeOutside {
-		actions = append(actions, answer(l, choiceKeep+":"+fieldPlace, "bind.leave"))
-	} else {
-		actions = append(actions, answer(l, choicePersona+":"+fieldPlace, "sync.keepPersona"))
+	if !outside {
+		mine := "sync.keepPersona"
+		if d.Persona == "" {
+			mine = "bind.moveOut"
+			text += " " + t.s("bind.stays")
+		}
+		if refused {
+			text += " " + t.s("bind.refused")
+		}
+		actions = append(actions, answer(l, choicePersona+":"+fieldPlace, mine))
 		if !l.Task && !l.Working {
 			actions = append(actions, answer(l, choiceLinear+":"+fieldPlace, "sync.keepLinear"))
 		} else {
 			text += " " + t.s("sync.hintTask")
 		}
+	}
+	if outside || refused || d.Persona == "" {
+		actions = append(actions, answer(l, choiceKeep+":"+fieldPlace, "bind.leave"))
 	}
 	if cur.Choices[l.IssueID] != "" {
 		text, actions = t.s("sync.working"), nil
