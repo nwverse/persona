@@ -313,13 +313,6 @@ func AppendRecallCatalogCandidate(cands []Candidate, data *RecallCatalogData) []
 	})
 }
 
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 // appendRecallCatalogSegment appends the value-free Seg 4 catalog as the final
 // standing item. It is sized strictly from the unused content budget after
 // Seg 0-3 are chosen, so it can never crowd or truncate a correctness segment.

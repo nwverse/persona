@@ -733,37 +733,6 @@ func scopeMatches(it RecallItem, scope string) bool {
 	return false
 }
 
-func errorSigMatches(it RecallItem, sig string) bool {
-	if it.Triggers == nil {
-		return false
-	}
-	want := NormalizeErrorSignature(sig)
-	if want == "" {
-		return false
-	}
-	for _, s := range it.Triggers.ErrorSigs {
-		got := NormalizeErrorSignature(s)
-		if got == "" {
-			continue
-		}
-		if got == want {
-			return true
-		}
-		if len(want) >= 8 && (strings.HasPrefix(got, want) || strings.HasPrefix(want, got)) {
-			return true
-		}
-	}
-	return false
-}
-
-func textContainsSig(it RecallItem, sig string) bool {
-	if sig == "" {
-		return false
-	}
-	return strings.Contains(strings.ToLower(it.Text), sig) ||
-		strings.Contains(strings.ToLower(it.DoInstead), sig)
-}
-
 func triggerContains(list []string, want string) bool {
 	if want == "" {
 		return false
