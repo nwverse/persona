@@ -1233,6 +1233,29 @@ func TestRolePipelineReportToolDoesNotInterceptWhileOff(t *testing.T) {
 		t.Fatalf("off report changed the pipeline: %+v", p)
 	}
 }
+
+// Rejected investigation findings on a non-multi-issue RolePipeline task must fail atomically before
+// mutating RolePipeline state into needs_user/blocked without delivering a supervision signal.
+func TestRolePipelineReportToolRejectsDisallowedFindingsBeforePipelineMutation(t *testing.T) {
+	s, f, todo := newSupervisedServiceOn(t, nil)
+	enablePipelineOffline(t, s)
+	agentTurn(s, f, proto.StatusWorking, "", 0)
+	saveTestPipeline(t, s, todo, []assistantwire.RolePipelineStage{
+		{Role: "@codeinsight", Prompt: "investigate the change"},
+		{Role: "@review", Prompt: "review the change"},
+	})
+	s.bindTestRoleStage(t.Context(), todo.ID, 0, "box", "s1", "claude", "", "/code/app", false, false, time.Now())
+
+	before := mustRolePipeline(t, s, todo.ID)
+	raw := json.RawMessage(`{"kind":"blocked","text":"Blocked on environment setup.","findings":[{"id":"f1","summary":"env broken","next":"fix env","source":"test"}]}`)
+	if _, err := s.reportToSupervisor(t.Context(), "box", "s1", raw, time.Now()); err == nil || !strings.Contains(err.Error(), "multi_issue_report") {
+		t.Fatalf("expected multi_issue_report refusal, got err=%v", err)
+	}
+	after := mustRolePipeline(t, s, todo.ID)
+	if after.Revision != before.Revision || after.State != assistantwire.RolePipelineRunning || len(after.Attempts) != 0 {
+		t.Fatalf("disallowed findings half-mutated pipeline: before=%+v after=%+v", before, after)
+	}
+}
 func TestOwnerUserCheckPassCompletesThePipelineAndCompletedCannotBeCancelled(t *testing.T) {
 	s, _, todo := acceptedForUserCheck(t)
 	enablePipelineOffline(t, s)

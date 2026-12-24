@@ -22,6 +22,14 @@ from pr_watch_common import CLAUDE_NON_VERBOSE_SETTINGS, WatchError, bounded, cl
 
 logger = logging.getLogger("pr_watch_review")
 
+# Finding categories mirror the trusted REVIEW.md action split. P0 always
+# enters bounded automatic repair; among P1 findings only local code and test
+# findings may be repaired automatically. Architecture, admission and product
+# P1 findings stop for the author or maintainers instead.
+FINDING_CATEGORIES = ("code", "test", "architecture", "admission", "product")
+MANUAL_REPAIR_CATEGORIES = ("architecture", "admission", "product")
+REPAIRABLE_P1_CATEGORIES = ("code", "test")
+
 SCHEMA = {
     "type": "object",
     "properties": {
@@ -34,10 +42,11 @@ SCHEMA = {
                     "path": {"type": "string"},
                     "line": {"type": "integer", "minimum": 1},
                     "severity": {"type": "string", "enum": ["P0", "P1", "P2"]},
+                    "category": {"type": "string", "enum": list(FINDING_CATEGORIES)},
                     "summary": {"type": "string", "minLength": 1},
                     "suggestion": {"type": "string", "minLength": 1},
                 },
-                "required": ["path", "line", "severity", "summary", "suggestion"],
+                "required": ["path", "line", "severity", "category", "summary", "suggestion"],
                 "additionalProperties": False,
             },
         },
@@ -58,6 +67,7 @@ Do not flag behavior-preserving edits, refactors or genuine data-dependent links
 3. Is an independent entry disguised as an internal or conditional control to bypass its owner?
 4. Does it replace a familiar interaction model without opt-in and lossless rollback?
 Every finding must cite a changed line in the head diff. Verify the path and line yourself with Read/Grep/Glob. Give a concise explanation and a concrete correction. A finding is blocking when it can cause a real defect; do not manufacture findings to justify your review.
+Classify every finding with the trusted REVIEW.md action category: use "architecture", "admission" or "product" for an architecture, Extension-First admission or product/taste gap that must stop for the author or maintainers and must never enter automatic repair; use "test" for a local test or verification-evidence gap; use "code" for local correctness, compatibility, security or other implementation findings. P0 findings always enter bounded automatic repair; only P1 findings categorized "code" or "test" may be repaired automatically inside the PR's scope.
 Return English findings in the required JSON schema, with an empty findings array when no defect is substantiated. Never use tools that write files, execute shell commands, call external services, delegate work or access secrets. Do not modify the repository, commit, push, comment, approve or merge. Do not ask questions or request plan approval.
 """
 
@@ -697,8 +707,12 @@ def parse_result(text, anchors):
         raise WatchError("reviewer response exceeds its size bound")
     parsed = []
     for finding in result["findings"][:20]:
-        if not isinstance(finding, dict) or set(finding) != {"path", "line", "severity", "summary", "suggestion"}:
+        if (not isinstance(finding, dict)
+                or set(finding) != {"path", "line", "severity", "category", "summary", "suggestion"}):
             raise WatchError("reviewer returned an invalid finding")
+        category = finding.get("category")
+        if category not in FINDING_CATEGORIES:
+            raise WatchError("reviewer returned an invalid finding category")
         path, line = finding["path"], finding["line"]
         if (not isinstance(path, str) or path.startswith("/") or ".." in Path(path).parts
                 or not isinstance(line, int) or isinstance(line, bool) or line < 1):
@@ -714,6 +728,7 @@ def parse_result(text, anchors):
             "path": path,
             "line": line,
             "severity": finding["severity"],
+            "category": category,
             "summary": finding["summary"].strip(),
             "suggestion": finding["suggestion"].strip(),
         }

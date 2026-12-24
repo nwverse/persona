@@ -978,6 +978,17 @@ func (a *recordingAPI) handleJustMe(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusConflict, "meeting_ended", "the meeting has ended")
 		return
 	}
+	snap := a.app.readCompanionPolicy(r.Context(), id)
+	if !privateAskEnabledFromPolicy(snap) {
+		writeAPIError(w, http.StatusForbidden, "private_ask_disabled", "private questions during meetings are turned off in Settings")
+		return
+	}
+	ref := parsePrivateAskRef(raw)
+	mode := privateAskModeFromPolicy(snap)
+	if mode == privateAskModeDirect && (a.app.sessions != nil || a.app.rooms == nil) {
+		a.handleJustMeDirect(w, r, id, state, msg, ref, snap)
+		return
+	}
 	imgs := make([]meetingroom.Image, len(msg.Images))
 	for i, img := range msg.Images {
 		imgs[i] = meetingroom.Image{Mime: img.Mime, Data: img.Data}
@@ -992,9 +1003,24 @@ func (a *recordingAPI) handleJustMe(w http.ResponseWriter, r *http.Request) {
 		writeSendError(w, err)
 		return
 	}
+	pa := docwriter.PrivateAsk{
+		ID:               strings.ToLower(strings.TrimSpace(msg.ID)),
+		Question:         strings.TrimSpace(msg.Text),
+		Mode:             privateAskModeMainChat,
+		State:            "answered",
+		RefExplanationID: ref.RefExplanationID,
+		RefTerm:          ref.RefTerm,
+		RefAt:            ref.RefAt,
+		AskedAt:          time.Now().UTC().Truncate(time.Second),
+	}
+	if updated, perr := a.app.replacePrivateAsk(r.Context(), id, pa, maxPrivateAsksPerMeeting); perr == nil {
+		a.app.publishLiveEvent(id, []string{"private_asks"}, map[string]int64{"private_asks": updated.PrivateAsksRev})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"mode":          privateAskModeMainChat,
 		"conversation":  map[string]string{"machine_id": res.Machine, "session_id": res.Session},
 		"client_msg_id": res.ClientMsgID,
+		"private_ask":   pa,
 	})
 }
 
@@ -1418,6 +1444,7 @@ func (a *runtimeApp) afterMeetingEnded(id string) {
 	if a == nil {
 		return
 	}
+	a.stopExplainer(id)
 	if a.background != nil {
 		a.background.wakeUp()
 	}

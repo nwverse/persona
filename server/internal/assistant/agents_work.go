@@ -3,15 +3,13 @@ package assistant
 import (
 	"context"
 	"errors"
-	"slices"
-	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/authrelay"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -143,9 +141,8 @@ const (
 	workByRule = "rule"
 )
 
-// retiredInferredCard: e is an older manager's card read off a reply's prose, which is retired when work loads.
 func retiredInferredCard(e db.SessionWork) bool {
-	return e.Work.By == workByConversationReply || e.Work.By == workByModel && (e.InteractionID != "" || len(e.Work.Questions) > 0)
+	return cardpolicy.RetiredInferredCard(e.Work.By, e.InteractionID, len(e.Work.Questions), workByConversationReply, workByModel)
 }
 
 // continueText (tasks_start.go) is what goes on a turn the model service cut off, as the chat's "Retry" on an API error card.
@@ -170,25 +167,12 @@ var answerKeys = map[string]string{answerSkip: "answer_skip", answerRetry: "answ
 	answerAuthed: "answer_authed", answerWait: "answer_wait", answerStop: "answer_stop", answerGo: "answer_go",
 	answerHold: "answer_hold", answerNotNow: "answer_not_now", answerOK: "answer_ok"}
 
-// answerLabel is answer a's label in l.
 func answerLabel(l i18n.Lang, a string) string {
-	if k, ok := answerKeys[a]; ok {
-		return workT(l, k)
-	}
-	return a
+	return cardpolicy.AnswerLabel(l, a, answerKeys, func(lang i18n.Lang, k string) string { return workT(lang, k) })
 }
 
-// canonicalAnswer is the answer a card's label a stands for, whatever language the card was shown in (a card stays
-// up across a change of language); any other text as it is.
 func canonicalAnswer(a string) string {
-	for name, k := range answerKeys {
-		for _, l := range i18n.Langs {
-			if workT(l, k) == a {
-				return name
-			}
-		}
-	}
-	return a
+	return cardpolicy.CanonicalAnswer(a, answerKeys, func(lang i18n.Lang, k string) string { return workT(lang, k) })
 }
 
 // workT is one of this file's texts in l.
@@ -288,22 +272,7 @@ type approval struct {
 	task       string // the todo whose text authorized it (agents_work_authorized.go); "" the user's own yes
 }
 
-// covers: a may stand for w's next step as far as the words go — w waits, and its step is no riskier than the approved
-// one (each risky word in it was in the approved step). No link: an authorization is the user's to give each time.
-// The words cannot tell a target apart (beta or master, one person or the group): applyApproval also wants the triage
-// model to say it is the same wait and the same step.
-func (a approval) covers(w *proto.WorkState) bool {
-	if a.then == "" || w.Phase != proto.WorkBlocked || w.Wait == "" || w.Link != nil {
-		return false
-	}
-	approved := strings.ToLower(a.then)
-	for _, word := range riskyWordsIn(w.Then) {
-		if !strings.Contains(approved, word) {
-			return false
-		}
-	}
-	return true
-}
+func (a approval) covers(w *proto.WorkState) bool { return cardpolicy.ApprovalCovers(a.then, w) }
 
 // triedTurn is a turn a triage was attempted on: a failed one is tried again after workRetryTriage, not every tick.
 // read is what an attempt read of the turn (triageRead), which the attempts after it on the same turn use again.
@@ -450,19 +419,7 @@ func (s *Service) putTriageSwitches(ctx context.Context, sw TriageSwitches) erro
 		s.work.loopSnapshot = loopSnapshot
 		s.work.loopInvalid = nil
 	}
-	var stale []db.SessionWork
-	for _, e := range s.work.entries {
-		off := !sw.wakes(e.Work) && (!sw.Enabled || continues(e.Work) || e.Work.On == proto.WaitExternal || e.Work.On == proto.WaitAgent ||
-			e.Work.CloseoutAsk == closeoutAskPending)
-		if e.InteractionID != "" && (!sw.Enabled || !sw.Decide) {
-			delete(s.work.cards, e.InteractionID)
-			e.InteractionID, e.Work.InteractionID = "", ""
-			stale = append(stale, *e)
-		} else if e.WakeAt != nil && off {
-			agentdelivery.ClearWakeOrRuntimeWait(e)
-			stale = append(stale, *e)
-		}
-	}
+	stale := agentdelivery.PruneStaleTriageEntries(s.work.entries, s.work.cards, sw.Enabled, sw.Decide, sw.wakes, continues, closeoutAskPending)
 	s.work.mu.Unlock()
 	if loopLocked {
 		s.work.loopSaveMu.Unlock()
@@ -761,6 +718,9 @@ func (s *Service) putWork(ctx context.Context, e db.SessionWork) {
 		if has && workRetiredForTurn(cur.Work, e.TurnAt) {
 			return e, false
 		}
+		if has && cur.Turn1FailoverDone {
+			e.Turn1FailoverDone = true
+		}
 		if has && cur.Work.Deferred && cur.TurnAt.Equal(e.TurnAt) {
 			e.Work.Deferred = true
 			e.InteractionID, e.Work.InteractionID, e.WakeAt, e.Work.WakeAt = "", "", nil, time.Time{}
@@ -808,22 +768,11 @@ func (s *Service) putWorkWith(ctx context.Context, key [2]string, cas bool, reso
 	s.publishSoon()
 }
 
-// supersededCardLocked takes down the card current still has when e, the work of a later turn of the same session,
-// replaces it (a turn whose start the manager did not hear of, triaged afterwards): one card per session, the latest
-// turn's (#6709). A retired retry needs only a strictly later row: retiredRetry has already checked its failure is gone.
-// Returns the card's id ("" when none goes) and whether it was out. Callers hold s.work.mu.
 func (s *Service) supersededCardLocked(current *db.SessionWork, e db.SessionWork) (string, bool) {
-	if current == nil || current.InteractionID == "" || current.InteractionID == e.InteractionID {
+	if current == nil {
 		return "", false
 	}
-	later := e.TurnAt.After(current.TurnAt.Add(2 * time.Second))
-	retired := current.Work.On == proto.WaitUser && current.Retries > 0 && e.Work.Phase == "" && e.Work.By == "rule" && e.TurnAt.After(current.TurnAt)
-	if !later && !retired {
-		return "", false
-	}
-	_, out := s.work.cards[current.InteractionID]
-	delete(s.work.cards, current.InteractionID)
-	return current.InteractionID, out
+	return cardpolicy.SupersededCard(current.InteractionID, current.TurnAt, current.Work.On, current.Retries, e.InteractionID, e.TurnAt, e.Work.Phase, e.Work.By, s.work.cards)
 }
 
 // cardSuperseded records the card supersededCardLocked took down for e's later turn. One that was out ends as the
@@ -850,6 +799,9 @@ func (s *Service) putTriageWork(e db.SessionWork, generation uint64) bool {
 	if s.work.generation[key] != generation || current != nil && (current.TurnAt.After(e.TurnAt) || retired || current.Work.Deferred && current.TurnAt.Equal(e.TurnAt)) {
 		s.work.mu.Unlock()
 		return false
+	}
+	if current != nil && current.Turn1FailoverDone {
+		e.Turn1FailoverDone = true
 	}
 	if e.Work.CI != nil && s.work.viewed[key] {
 		agentdelivery.CancelCIWatch(&e)
@@ -915,39 +867,18 @@ func (s *Service) loadedWorkReport(ctx context.Context) *WorkReport {
 		s.work.mu.Unlock()
 		return r
 	}
-	for _, e := range s.work.entries {
-		if !workShown(&e.Work) {
-			continue // unsure: nothing shown
-		}
-		if !r.On && !transientReported(e.Work) {
-			continue // triage off: report only mechanical retries and their stopped failures
-		}
-		w := e.Work
-		w.CI, w.RetiredAt, w.RetiredTurnAt, w.CloseoutAsk = nil, time.Time{}, time.Time{}, "" // internal state stays in the manager's store
-		w.TurnAt = e.TurnAt
-		r.Sessions = append(r.Sessions, SessionWork{MachineID: e.MachineID, SessionID: e.SessionID, Work: w})
-	}
+	r.Sessions = agentdelivery.CollectWorkReportSessions(s.work.entries, r.On, workShown, transientReported)
 	s.work.mu.Unlock()
-	r.Sessions = slices.DeleteFunc(r.Sessions, func(sw SessionWork) bool {
+	r.Sessions = agentdelivery.FinalizeWorkReportSessions(r.Sessions, func(sw SessionWork) bool {
 		return s.staleRuntimeExternalWork(sw.MachineID, sw.SessionID, sw.Work)
-	})
-	sort.Slice(r.Sessions, func(i, j int) bool {
-		a, b := r.Sessions[i], r.Sessions[j]
-		return a.MachineID+"/"+a.SessionID < b.MachineID+"/"+b.SessionID
 	})
 	return r
 }
 
-// workCards are the cards out (the snapshot's interactions besides ask_user's), oldest first.
 func (s *Service) workCards() []proto.Interaction {
 	s.work.mu.Lock()
-	out := make([]proto.Interaction, 0, len(s.work.cards))
-	for _, ix := range s.work.cards {
-		out = append(out, ix)
-	}
-	s.work.mu.Unlock()
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
-	return out
+	defer s.work.mu.Unlock()
+	return agentdelivery.SortedWorkCards(s.work.cards)
 }
 
 // ---- the hub's events ----
