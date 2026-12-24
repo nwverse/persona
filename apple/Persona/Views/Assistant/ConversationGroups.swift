@@ -15,7 +15,7 @@ nonisolated enum ConversationGroups {
     struct Section: Equatable, Identifiable {
         var group: ConversationGroup
         var sessions: [Session]
-        var id: String { group.tag }
+        var id: ExactText { ExactText(group.tag) }
     }
 
     /// The groups to draw. A saved list wins, an empty one too: no groups. While none was ever saved, All chats' filter
@@ -26,7 +26,7 @@ nonisolated enum ConversationGroups {
         var out: [ConversationGroup] = []
         for raw in filters ?? [] {
             let tag = conditional ? raw : raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !conditional && (tag.isEmpty || out.contains { $0.tag == tag }) { continue }
+            if !conditional && (tag.isEmpty || out.contains { ExactText($0.tag) == ExactText(tag) }) { continue }
             out.append(ConversationGroup(tag: tag, color: nextColor(out)))
             if conditional && out.count == limit { break }
         }
@@ -47,12 +47,12 @@ nonisolated enum ConversationGroups {
     /// Both keep the order the chats came in: the owner's, or the newest first.
     static func split(_ sessions: [Session], into groups: [ConversationGroup]) -> (sections: [Section], ungrouped: [Session]) {
         guard !groups.isEmpty else { return ([], sessions) }
-        var place: [String: Int] = [:]
-        for (i, group) in groups.enumerated() where place[group.tag] == nil { place[group.tag] = i }
+        var place: [ExactText: Int] = [:]
+        for (i, group) in groups.enumerated() where place[ExactText(group.tag)] == nil { place[ExactText(group.tag)] = i }
         var sections = groups.map { Section(group: $0, sessions: []) }
         var ungrouped: [Session] = []
         for session in sessions {
-            if let first = session.tags?.compactMap({ place[$0] }).min() {
+            if let first = session.tags?.compactMap({ place[ExactText($0)] }).min() {
                 sections[first].sessions.append(session)
             } else {
                 ungrouped.append(session)

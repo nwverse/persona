@@ -2333,6 +2333,9 @@ final class AppModel {
                 st.pinnedConversations = current.pinnedConversations
                 st.conversationPinsSupported = current.conversationPinsSupported
                 st.conversationPinsOrthogonal = current.conversationPinsOrthogonal
+                st.conversationGroups = current.conversationGroups
+                st.conversationGroupsConditional = current.conversationGroupsConditional
+                st.conversationTagFilters = current.conversationTagFilters
             }
             // Unchanged settings tell no reader (and write no snapshot): the tree's pushes used to read them again.
             if st != assistantConfig { assistantConfig = st }

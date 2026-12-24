@@ -16,6 +16,7 @@ struct SidebarChatsFixtureTests {
             var conversations: [Session]
             var running: [String]?
             var needs_you: [String]?
+            var filed: [String: [String]]?
             var recent_limit: Int?
         }
         struct Expected: Decodable, Equatable {
@@ -34,31 +35,27 @@ struct SidebarChatsFixtureTests {
         return root.cases
     }
 
+    /// The sidebar's own `arrange`, with the facts `chats(_:model:)` takes from the app read from the case.
     private func drawn(_ input: Case.Input) -> Case.Expected {
         let a = input.assistant
-        let all = AssistantLists(input.conversations, group: "").open
-        let orthogonal = a.conversationPinsOrthogonal, leaders = a.leaders ?? [], main = a.mainKey()
-        let pinned = AssistantSidebarGroups.pinned(all, pinnedIDs: a.pinnedConversations.map(\.conversationId), leaders: leaders,
-                                                   main: main, background: a.backgroundSupervisor, orthogonal: orthogonal)
-        let excluded = orthogonal ? [] : leaders, pinnedIDs = pinned.map(\.sessionID)
-        let withTasks = a.recentTaskChats == true, order = a.conversationOrder ?? []
-        let listed = AssistantSidebarGroups.ordered(all, leaders: excluded, pinned: pinnedIDs, main: main,
-                                                    background: a.backgroundSupervisor, withTasks: withTasks, order: order)
-        let split = ConversationGroups.split(listed, into: a.sidebarGroups)
-        let sections = AssistantSidebarGroups.sections(split.ungrouped, leaders: excluded, pinned: pinnedIDs, main: main,
-                                                       background: a.backgroundSupervisor, withTasks: withTasks, order: order,
-                                                       recentLimit: AssistantSidebarGroups.recentLimit(placement: input.recent_limit),
-                                                       runningConversationHomes: Set(input.running ?? []),
-                                                       needsYouConversationHomes: Set(input.needs_you ?? []))
+        var facts = AssistantSidebarGroups.Facts(
+            main: a.mainKey(), background: a.backgroundSupervisor, leaders: a.leaders ?? [],
+            pinnedIDs: a.pinnedConversations.map(\.conversationId), orthogonal: a.conversationPinsOrthogonal,
+            withTasks: a.recentTaskChats == true, order: a.conversationOrder ?? [], groups: a.sidebarGroups,
+            recentLimit: AssistantSidebarGroups.recentLimit(placement: input.recent_limit), running: Set(input.running ?? []),
+            filedChats: (input.filed ?? [:]).mapValues { Set($0.map { FiledChat(machineID: a.machineID, sessionID: $0) }) },
+            assistantMachine: a.machineID)
+        if a.conversationPinsOrthogonal { facts.needsYou = Set(input.needs_you ?? []) }
+        let chats = AssistantSidebarGroups.arrange(AssistantLists(input.conversations, group: "").open, facts)
         return Case.Expected(
-            directions: AssistantSidebarGroups.directions(all, leaders: leaders, main: main).map(\.id), pinned: pinnedIDs,
-            groups: split.sections.map { .init(tag: $0.group.tag, color: $0.group.color, chats: $0.sessions.map(\.sessionID)) },
-            waiting: sections.waiting.map(\.sessionID), recent: sections.recent.map(\.sessionID))
+            directions: chats.directions.map(\.id), pinned: chats.pinned.map(\.sessionID),
+            groups: chats.groups.map { .init(tag: $0.group.tag, color: $0.group.color, chats: $0.sessions.map(\.sessionID)) },
+            waiting: chats.sections.waiting.map(\.sessionID), recent: chats.sections.recent.map(\.sessionID))
     }
 
     @Test func everyCaseIsDrawnAsOnTheWeb() throws {
         let cases = try Self.cases()
-        #expect(cases.count >= 25)
+        #expect(cases.count >= 35)
         for c in cases { #expect(drawn(c.input) == c.expected, "\(c.name)") }
     }
 
@@ -86,9 +83,28 @@ struct SidebarChatsFixtureTests {
         #expect(kept.sidebarGroups == [ConversationGroup(tag: "a", color: "teal")] && !kept.conversationGroupsConditional)
     }
 
-    /// A color this app does not know is kept as the hub said it: an edit is checked against the exact list.
-    @Test func anUnknownColorIsKept() throws {
+    /// A color this app does not know is kept as the hub said it: an edit is checked against the exact list. One odd entry,
+    /// or a field that is no list at all, never drops the rest of the settings.
+    @Test func anOddListKeepsTheSettings() throws {
         #expect(try state(#","conversation_groups":[{"tag":"a","color":"mauve"}]"#).sidebarGroups.first?.color == "mauve")
+        let odd = try state(#","leaders":["d"],"conversation_groups":[{"tag":"a"},{"tag":"b","color":null}],"conversation_tag_filters":"x""#)
+        #expect(odd.leaders == ["d"] && odd.sidebarGroups.map(\.tag) == ["a", "b"] && odd.conversationTagFilters == nil)
+        #expect(try state(#","leaders":["d"],"conversation_groups":{}"#).leaders == ["d"])
+    }
+
+    /// Two tags the hub keeps apart stay two groups here, with two identities for the list.
+    @Test func namesAreComparedAsTheHubDoes() {
+        let one = ConversationGroup(tag: "Caf\u{e9}", color: "blue"), two = ConversationGroup(tag: "Cafe\u{301}", color: "blue")
+        #expect(one.tag == two.tag && one != two)
+        #expect(Set(ConversationGroups.split([], into: [one, two]).sections.map(\.id)).count == 2)
+    }
+
+    /// The groups are in Persona's chats as Forward To lists them too: a grouped chat is in no list below the groups.
+    @Test func aGroupedChatIsListedOnce() throws {
+        let c = try #require(try Self.cases().first { $0.name == "groups_split" })
+        let chats = AssistantSidebarGroups.arrange(c.input.conversations, .init(groups: c.input.assistant.sidebarGroups))
+        let ids = chats.groups.flatMap(\.sessions).map(\.sessionID) + (chats.sections.waiting + chats.sections.recent + chats.rest).map(\.sessionID)
+        #expect(ids.sorted() == c.input.conversations.map(\.sessionID).sorted())
     }
 
     @Test func newColorsGoRoundAndGrayComesLast() {
