@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"slices"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
 // PurgeLedgerSetting is the durable ledger row shared by the manager and
@@ -93,14 +95,21 @@ type PurgeReadback struct {
 
 // PurgeIntent tracks the local and per-installation deletion obligations.
 type PurgeIntent struct {
-	Tombstone    PurgeTombstone `json:"tombstone"`
-	Phase        PurgePhase     `json:"phase"`
-	ArchiveDone  bool           `json:"archive_done"`
-	ArtifactDone bool           `json:"artifact_done,omitempty"`
-	InboxDone    bool           `json:"inbox_done"`
-	Archive      KBForgotten    `json:"archive_counts"`
-	Inbox        int            `json:"inbox_count"`
-	Receipts     []PurgeReceipt `json:"receipts"`
+	Tombstone    PurgeTombstone     `json:"tombstone"`
+	Phase        PurgePhase         `json:"phase"`
+	ArchiveDone  bool               `json:"archive_done"`
+	ArtifactDone bool               `json:"artifact_done,omitempty"`
+	InboxDone    bool               `json:"inbox_done"`
+	Archive      KBForgotten        `json:"archive_counts"`
+	Inbox        int                `json:"inbox_count"`
+	Receipts     []PurgeReceipt     `json:"receipts"`
+	ArchiveScope *PurgeArchiveScope `json:"archive_scope,omitempty"`
+}
+
+// PurgeArchiveScope records the connector's exact chat identities before local deletion.
+// An empty scope proves no chats matched. Older intents without a scope need reconciliation.
+type PurgeArchiveScope struct {
+	Chats []kbwire.RetainPurgeChat `json:"chats,omitempty"`
 }
 
 // PurgeLedger resides in the manager database. Installations are retained
@@ -183,7 +192,7 @@ func MergePurgeRestore(saved, current PurgeLedger) (PurgeLedger, error) {
 			continue
 		}
 		t := live.Tombstone
-		i := PurgeIntent{Tombstone: t, Phase: PurgeFenced, InboxDone: !t.Selector.IncludeInbox}
+		i := PurgeIntent{Tombstone: t, Phase: PurgeFenced, InboxDone: !t.Selector.IncludeInbox, ArchiveScope: live.ArchiveScope}
 		for _, target := range saved.Installations {
 			i.Receipts = append(i.Receipts, t.PendingReceipt(target))
 		}

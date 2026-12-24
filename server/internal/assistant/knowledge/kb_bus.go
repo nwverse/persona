@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -216,7 +217,7 @@ func (c *Component) forgetWithIntent(ctx context.Context, p assistantwire.KBForg
 	}
 	st := memorypurge.StoreOf(c.host.Store())
 	if st == nil {
-		return c.forgetLocal(ctx, p.Source, p.ArchiveSources, false)
+		return c.forgetLocal(ctx, p.Source, p.ArchiveSources, nil)
 	}
 	c.kb.purgeRequests.Lock()
 	defer c.kb.purgeRequests.Unlock()
@@ -246,7 +247,13 @@ func (c *Component) forgetWithIntent(ctx context.Context, p assistantwire.KBForg
 	if intent.ArchiveDone {
 		return intent.Archive, nil
 	}
-	counts, err := c.forgetLocal(ctx, p.Source, p.ArchiveSources, true)
+	counts, err := c.forgetLocal(ctx, p.Source, p.ArchiveSources, func(chats []*kb.Chat) error {
+		refs := make([]kbwire.RetainPurgeChat, 0, len(chats))
+		for _, chat := range chats {
+			refs = append(refs, kbwire.RetainPurgeChat{ChatID: kbwire.ArchiveChatID(chat.ID), SourceID: kb.ChatRetainSourceID(chat), SourceEpoch: chat.SourceEpoch})
+		}
+		return memorypurge.PrepareArchive(ctx, st, intent.Tombstone, refs)
+	})
 	if errors.Is(err, ErrKBOff) {
 		// Keep the legacy off response, and keep the deletion pending.
 		return counts, nil
@@ -259,7 +266,8 @@ func (c *Component) forgetWithIntent(ctx context.Context, p assistantwire.KBForg
 	return counts, err
 }
 
-func (c *Component) forgetLocal(ctx context.Context, source string, archiveSources []string, verify bool) (assistantwire.KBForgotten, error) {
+func (c *Component) forgetLocal(ctx context.Context, source string, archiveSources []string, prepare func([]*kb.Chat) error) (assistantwire.KBForgotten, error) {
+	verify := prepare != nil
 	c.kb.purgeWork.Lock()
 	defer c.kb.purgeWork.Unlock()
 	// Fixed lock order sourceWrites → postWrites → itemWrites: it drains in-flight connector reads, post writes and
@@ -303,11 +311,12 @@ func (c *Component) forgetLocal(ctx context.Context, source string, archiveSourc
 			return nil
 		}
 	}
-	forget := e.ForgetSourceWithIndex
+	var f kb.Forgotten
 	if verify {
-		forget = e.PurgeSourceWithIndex
+		f, err = e.PurgeSourceWithPrepare(source, archiveSources, unindex, prepare)
+	} else {
+		f, err = e.ForgetSourceWithIndex(source, archiveSources, unindex)
 	}
-	f, err := forget(source, archiveSources, unindex)
 	if err != nil {
 		return assistantwire.KBForgotten{}, err
 	}

@@ -488,14 +488,18 @@ func (h *Manager) memoryReads(ctx context.Context, b MemoryReadBounds, scene *me
 	var work sync.WaitGroup
 	for i, target := range targets {
 		work.Go(func() {
-			if st != nil && !ps.memoryPurgeTargetAllowed(ledger, target) {
+			allowed, legacyAllowed := true, true
+			if st != nil {
+				allowed, legacyAllowed = ps.memoryPurgeReadPolicy(ledger, target)
+			}
+			if !allowed {
 				results[i] = memoryReadResult{read: MemorySourceRead{
 					Extension: target.source.Extension, Contribution: target.source.Contribution,
 					Name: target.source.ExtensionName, Err: memorypurge.ErrRevoked,
 				}}
 				return
 			}
-			results[i] = ps.readMemorySource(ctx, b, scene, cfg, target, targeted)
+			results[i] = ps.readMemorySource(ctx, b, scene, cfg, target, targeted, legacyAllowed)
 		})
 	}
 	work.Wait()
@@ -533,23 +537,23 @@ func (h *Manager) memoryReads(ctx context.Context, b MemoryReadBounds, scene *me
 	return out
 }
 
-func (ps *extensions) memoryPurgeTargetAllowed(ledger assistantwire.PurgeLedger, target memoryEngineTarget) bool {
+func (ps *extensions) memoryPurgeReadPolicy(ledger assistantwire.PurgeLedger, target memoryEngineTarget) (allowed, legacyAllowed bool) {
 	p := ps.reg.Snapshot(target.source.Extension)
 	for _, candidate := range memoryPurgeTargets(p) {
 		if candidate.Dataset == target.source.Contribution {
-			if !slices.Contains(ledger.Installations, candidate) || memorypurge.TargetBlocked(ledger, candidate) {
-				return false
+			legacyAllowed = slices.Contains(ledger.Installations, candidate) && !memorypurge.TargetBlocked(ledger, candidate)
+			if target.binding == nil {
+				return legacyAllowed, legacyAllowed
 			}
-			if target.binding != nil {
-				candidate.Dataset = target.binding.Dataset
-				if memorypurge.TargetBlocked(ledger, candidate) {
-					return false
-				}
+			candidate.Dataset = target.binding.Dataset
+			if archive, ok := ps.retainPurgeTarget(p); ok && archive == candidate && target.source.SupportsMethod(extension.MemorySourceRetainMethod) {
+				// A legacy pool cannot substitute for a separately verified scoped dataset.
+				return slices.Contains(ledger.Installations, candidate) && !memorypurge.TargetBlocked(ledger, candidate), legacyAllowed && len(ledger.Intents) == 0
 			}
-			return true
+			return legacyAllowed && !memorypurge.TargetBlocked(ledger, candidate), legacyAllowed
 		}
 	}
-	return false
+	return false, false
 }
 
 var errMemoryReadNotGranted = errors.New("memory read is outside the grant")
@@ -573,7 +577,7 @@ func (ps *extensions) validMemoryRead(r memoryReadResult) bool {
 	return r.lease.ctx != nil && r.lease.ctx.Err() == nil && ps.memorySourceCurrent(r.read.Extension, r.hp, r.epoch, r.generation)
 }
 
-func (ps *extensions) readMemorySource(ctx context.Context, b MemoryReadBounds, scene *memorySceneRead, cfg *memoryEngineConfig, target memoryEngineTarget, targeted bool) (out memoryReadResult) {
+func (ps *extensions) readMemorySource(ctx context.Context, b MemoryReadBounds, scene *memorySceneRead, cfg *memoryEngineConfig, target memoryEngineTarget, targeted, legacyAllowed bool) (out memoryReadResult) {
 	src, binding := target.source, target.binding
 	r := &out.read
 	*r = MemorySourceRead{Extension: src.Extension, Contribution: src.Contribution, Name: src.ExtensionName}
@@ -634,7 +638,9 @@ func (ps *extensions) readMemorySource(ctx context.Context, b MemoryReadBounds, 
 	tried, legacy := false, false
 	switch {
 	case binding != nil:
-		tried, legacy = readMemoryEngine(readCtx, caller, capabilities, lease.legacy, b, *binding, *scene, r)
+		policy := *binding
+		policy.AllowLegacyPool = policy.AllowLegacyPool && legacyAllowed
+		tried, legacy = readMemoryEngine(readCtx, caller, capabilities, lease.legacy, b, policy, *scene, r)
 	case scene != nil && out.hp != nil && ps.memory.readScene(readCtx, out.hp, gen, caller, b, scene.MemoryEntriesParams, r):
 		tried = true
 	case lease.reuse:

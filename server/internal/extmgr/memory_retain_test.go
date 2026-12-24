@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 type retainTrustTestStore struct {
@@ -60,6 +61,8 @@ func retainEvent(position kbwire.EventPosition, revision, content string) (kbwir
 	return event, kbwire.RetainMaterial{Ref: ref, ArchiveSource: "example", Categories: []string{}, Content: content}
 }
 
+func reserveTestRetain() (func(), error) { return func() {}, nil }
+
 func TestMemoryRetainProcessRPC(t *testing.T) {
 	h, _, binding := retainTestManager(t)
 	h.extensions.memory.replaceEngines(retainConfig(binding))
@@ -73,7 +76,7 @@ func TestMemoryRetainProcessRPC(t *testing.T) {
 		t.Fatal("configured declared primary was unavailable")
 	}
 	event, material := retainEvent(1, "event-1", "synthetic archived text")
-	if err := h.RetainMemorySource(ctx, consumer, event, material); err != nil {
+	if err := h.RetainMemorySource(ctx, consumer, event, material, reserveTestRetain); err != nil {
 		t.Fatalf("retain RPC: %v", err)
 	}
 }
@@ -115,13 +118,13 @@ func TestMemoryRetainWriteAndCategoryGrants(t *testing.T) {
 			wrong := binding
 			tc.edit(&wrong)
 			h.extensions.memory.replaceEngines(retainConfig(wrong))
-			if h.MemoryRetainConsumer() != "" || h.RetainMemorySource(t.Context(), consumer, event, material) == nil || calls != 0 {
+			if h.MemoryRetainConsumer() != "" || h.RetainMemorySource(t.Context(), consumer, event, material, reserveTestRetain) == nil || calls != 0 {
 				t.Fatal("ungranted writer dispatched")
 			}
 		})
 	}
 	h.extensions.memory.replaceEngines(nil)
-	if h.MemoryRetainConfigured() || h.MemoryRetainConsumer() != "" || h.RetainMemorySource(t.Context(), consumer, event, material) == nil || calls != 0 {
+	if h.MemoryRetainConfigured() || h.MemoryRetainConsumer() != "" || h.RetainMemorySource(t.Context(), consumer, event, material, reserveTestRetain) == nil || calls != 0 {
 		t.Fatal("implicit legacy discovery dispatched a retain")
 	}
 	h.extensions.memory.replaceEngines(retainConfig(binding))
@@ -130,18 +133,18 @@ func TestMemoryRetainWriteAndCategoryGrants(t *testing.T) {
 	if allowed, err := h.MemoryRetainAllowed(t.Context(), consumer, material.Categories); err != nil || allowed {
 		t.Fatalf("incomplete category grant: %t %v", allowed, err)
 	}
-	if err := h.RetainMemorySource(t.Context(), consumer, event, material); err == nil || calls != 0 {
+	if err := h.RetainMemorySource(t.Context(), consumer, event, material, reserveTestRetain); err == nil || calls != 0 {
 		t.Fatal("restricted material reached the process")
 	}
 	store.trusts[binding.Extension] = db.ExtensionTrust{Categories: []string{"health", "finance"}}
 	if allowed, err := h.MemoryRetainAllowed(t.Context(), consumer, material.Categories); err != nil || !allowed {
 		t.Fatalf("complete category grant: %t %v", allowed, err)
 	}
-	if err := h.RetainMemorySource(t.Context(), consumer, event, material); err != nil || calls != 1 {
+	if err := h.RetainMemorySource(t.Context(), consumer, event, material, reserveTestRetain); err != nil || calls != 1 {
 		t.Fatalf("authorized retain: calls=%d %v", calls, err)
 	}
 	material.Categories = nil
-	if err := h.RetainMemorySource(t.Context(), consumer, event, material); err == nil || calls != 1 {
+	if err := h.RetainMemorySource(t.Context(), consumer, event, material, reserveTestRetain); err == nil || calls != 1 {
 		t.Fatal("unclassified material reached the process")
 	}
 }
@@ -173,7 +176,7 @@ func TestMemoryRetainStableOperationRevisionAndPurgeFence(t *testing.T) {
 	}
 	event, material := retainEvent(1, "event-1", "synthetic material")
 	for _, want := range []error{context.DeadlineExceeded, errMemoryRetainPending, ErrMemoryResponseInvalid, nil} {
-		if err := h.RetainMemorySource(t.Context(), consumer, event, material); !errors.Is(err, want) {
+		if err := h.RetainMemorySource(t.Context(), consumer, event, material, reserveTestRetain); !errors.Is(err, want) {
 			t.Fatalf("want %v, got %v", want, err)
 		}
 	}
@@ -183,7 +186,7 @@ func TestMemoryRetainStableOperationRevisionAndPurgeFence(t *testing.T) {
 		}
 	}
 	updated, material2 := retainEvent(2, "event-2", "new synthetic material")
-	if err := h.RetainMemorySource(t.Context(), consumer, updated, material2); err != nil {
+	if err := h.RetainMemorySource(t.Context(), consumer, updated, material2, reserveTestRetain); err != nil {
 		t.Fatal(err)
 	}
 	last := calls[len(calls)-1]
@@ -204,7 +207,31 @@ func TestMemoryRetainStableOperationRevisionAndPurgeFence(t *testing.T) {
 	if _, err := memorypurge.ArchiveDone(t.Context(), st, intent.Tombstone, assistantwire.KBForgotten{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.RetainMemorySource(t.Context(), consumer, updated, material2); !errors.Is(err, memorypurge.ErrRevoked) || len(calls) != 5 {
+	if err := h.RetainMemorySource(t.Context(), consumer, updated, material2, reserveTestRetain); !errors.Is(err, memorypurge.ErrRevoked) || len(calls) != 5 {
 		t.Fatalf("engine with pending purge received a write: calls=%d %v", len(calls), err)
+	}
+}
+
+func TestMemoryRetainSettlesOnlyClassifiedProviderConflict(t *testing.T) {
+	h, store, binding := retainTestManager(t)
+	h.extensions.memory.replaceEngines(retainConfig(binding))
+	store.trusts = map[string]db.ExtensionTrust{binding.Extension: {Categories: []string{"health"}}}
+	conflict := &rpc.Error{Code: "conflict", Message: "The revision, scope, or operation conflicts with the recorded state."}
+	var response error = conflict
+	h.extensions.memory.caller = func(string) memoryCaller {
+		return memoryEngineCaller(func(context.Context, string, any, any) error { return response })
+	}
+	consumer := h.MemoryRetainConsumer()
+	event, material := retainEvent(2, "second", "synthetic archive revision")
+	if err := h.RetainMemorySource(t.Context(), consumer, event, material, reserveTestRetain); !errors.Is(err, conflict) {
+		t.Fatalf("ordinary conflict was settled: %v", err)
+	}
+	material.Categories = []string{"health"}
+	if err := h.RetainMemorySource(t.Context(), consumer, event, material, reserveTestRetain); !errors.Is(err, kbwire.ErrRetainClassifiedConflict) {
+		t.Fatalf("classified conflict was left pending: %v", err)
+	}
+	response = &rpc.Error{Code: "not_ready"}
+	if err := h.RetainMemorySource(t.Context(), consumer, event, material, reserveTestRetain); !errors.Is(err, response) {
+		t.Fatalf("transient error was settled: %v", err)
 	}
 }

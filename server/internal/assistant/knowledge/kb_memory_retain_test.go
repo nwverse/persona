@@ -12,15 +12,18 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
 type retainTestProvider struct {
-	configured bool
-	consumer   kbwire.EventConsumer
-	allow      func([]string) bool
-	write      func(kbwire.DurableEvent, kbwire.RetainMaterial) error
+	configured     bool
+	consumer       kbwire.EventConsumer
+	allow          func([]string) bool
+	write          func(kbwire.DurableEvent, kbwire.RetainMaterial) error
+	beforeDispatch func()
 }
 
 func (p *retainTestProvider) MemoryRetainConfigured() bool               { return p.configured }
@@ -28,7 +31,15 @@ func (p *retainTestProvider) MemoryRetainConsumer() kbwire.EventConsumer { retur
 func (p *retainTestProvider) MemoryRetainAllowed(_ context.Context, _ kbwire.EventConsumer, cats []string) (bool, error) {
 	return p.allow == nil || p.allow(cats), nil
 }
-func (p *retainTestProvider) RetainMemorySource(_ context.Context, _ kbwire.EventConsumer, event kbwire.DurableEvent, material kbwire.RetainMaterial) error {
+func (p *retainTestProvider) RetainMemorySource(_ context.Context, _ kbwire.EventConsumer, event kbwire.DurableEvent, material kbwire.RetainMaterial, reserve func() (func(), error)) error {
+	if p.beforeDispatch != nil {
+		p.beforeDispatch()
+	}
+	release, err := reserve()
+	if err != nil {
+		return err
+	}
+	release()
 	return p.write(event, material)
 }
 
@@ -44,6 +55,145 @@ func consumeRetainTest(t *testing.T, c *Component, e *kb.Engine, store *sourceEv
 	return c.consumeSourceEvents(t.Context(), e, consumer, 8, func(ctx context.Context, event kbwire.DurableEvent) error {
 		return c.settleMemoryRetainEvent(ctx, e, store, consumer, event, func() time.Time { return now })
 	})
+}
+
+func TestMemoryRetainSkipsInvalidChatSegments(t *testing.T) {
+	for _, tc := range []struct {
+		name, text, reason string
+		messages           int
+	}{
+		{"oversize day", strings.Repeat("synthetic words ", 2000), "exceeding the 1 MiB content limit", 40},
+		{"invalid UTF-8", "synthetic\xfftext", "invalid UTF-8 or a NUL character", 1},
+		{"NUL", "synthetic\x00text", "invalid UTF-8 or a NUL character", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, e, store, h := newSourceEventHarness(t)
+			var skipped bool
+			h.setLogf(func(format string, args ...any) {
+				skipped = skipped || strings.Contains(fmt.Sprintf(format, args...), tc.reason)
+			})
+			now := time.Now().UTC().Truncate(24 * time.Hour).Add(time.Hour)
+			var msgs []kb.SourceMessage
+			for i := range tc.messages {
+				msgs = append(msgs, kb.SourceMessage{ID: fmt.Sprintf("msg-%d", i), Text: tc.text, SenderName: "Example", At: now.Add(time.Duration(i) * time.Millisecond)})
+			}
+			if n, err := e.Ingest(t.Context(), kbSentSource{}, kb.SourceChat{ID: "bad-day", Kind: "dm"}, msgs); err != nil || n != len(msgs) {
+				t.Fatalf("ingest: %d, %v", n, err)
+			}
+			retainTestIngest(t, e, "later", "one", "later ordinary message", now)
+			stream := sourceEventHead(t, e, 2)
+			var sent []kbwire.RetainMaterial
+			p := &retainTestProvider{configured: true, consumer: "writer", write: func(_ kbwire.DurableEvent, material kbwire.RetainMaterial) error {
+				sent = append(sent, material)
+				return nil
+			}}
+			c.BindExtensions(p)
+			if n, err := consumeRetainTest(t, c, e, store, p.consumer, now); n != 2 || err != nil {
+				t.Fatalf("retained %d events: %v", n, err)
+			}
+			pos, err := store.KBEventCheckpoint(t.Context(), stream, p.consumer)
+			if err != nil || pos != 2 || len(sent) != 1 || !strings.Contains(sent[0].Content, "later ordinary message") || !skipped {
+				t.Fatalf("checkpoint=%d, sends=%d, reason logged=%v, err=%v", pos, len(sent), skipped, err)
+			}
+		})
+	}
+}
+
+func TestMemoryRetainClassificationConflictLetsNextEventThrough(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	now := time.Now().UTC().Truncate(24 * time.Hour).Add(time.Hour)
+	var sent []kbwire.RetainMaterial
+	p := &retainTestProvider{configured: true, consumer: "writer", write: func(_ kbwire.DurableEvent, material kbwire.RetainMaterial) error {
+		sent = append(sent, material)
+		first := sent[0]
+		if first.Ref.SourceID == material.Ref.SourceID && first.Ref.Day == material.Ref.Day && !slices.Equal(first.Categories, material.Categories) {
+			return kbwire.ErrRetainClassifiedConflict
+		}
+		return nil
+	}}
+	c.BindExtensions(p)
+	retainTestIngest(t, e, "thread", "one", "original ordinary message", now)
+	if n, err := consumeRetainTest(t, c, e, store, p.consumer, now); n != 1 || err != nil {
+		t.Fatalf("initial retain: %d, %v", n, err)
+	}
+	if _, err := e.ApplyUser(kb.KindChat, kb.ChatID("example", "thread"), kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
+		t.Fatal(err)
+	}
+	retainTestIngest(t, e, "thread", "two", "new classified message", now.Add(time.Second))
+	retainTestIngest(t, e, "later", "three", "later ordinary message", now)
+	stream := sourceEventHead(t, e, 3)
+	if n, err := consumeRetainTest(t, c, e, store, p.consumer, now); n != 2 || err != nil {
+		t.Fatalf("conflict stalled later events: %d, %v", n, err)
+	}
+	pos, err := store.KBRetainCheckpoint(t.Context(), stream, p.consumer)
+	if err != nil || pos.Position != 3 || pos.Progress != nil || len(sent) != 3 || !slices.Equal(sent[1].Categories, []string{"health"}) ||
+		!strings.Contains(sent[2].Content, "later ordinary message") {
+		t.Fatalf("checkpoint=%+v, sends=%d, err=%v", pos, len(sent), err)
+	}
+}
+
+func TestMemoryRetainRechecksClassificationAfterStaging(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	now := time.Now().UTC().Truncate(24 * time.Hour).Add(time.Hour)
+	retainTestIngest(t, e, "thread", "one", "synthetic sensitive source", now)
+	retainTestIngest(t, e, "later", "two", "later ordinary message", now)
+	stream := sourceEventHead(t, e, 2)
+	var sent []kbwire.RetainMaterial
+	p := &retainTestProvider{configured: true, consumer: "writer", write: func(_ kbwire.DurableEvent, material kbwire.RetainMaterial) error {
+		sent = append(sent, material)
+		return nil
+	}}
+	p.beforeDispatch = func() {
+		p.beforeDispatch = nil
+		state, err := store.KBRetainCheckpoint(t.Context(), stream, p.consumer)
+		if err != nil || state.Progress == nil || state.Progress.Pending == nil || len(state.Progress.Pending.Categories) != 0 {
+			t.Fatalf("fixture did not stage an ordinary request: %+v, %v", state, err)
+		}
+		if _, err := e.ApplyUser(kb.KindChat, kb.ChatID("example", "thread"), kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.BindExtensions(p)
+	if n, err := consumeRetainTest(t, c, e, store, p.consumer, now); n != 2 || err != nil {
+		t.Fatalf("classified source prevented later delivery: %d, %v", n, err)
+	}
+	if len(sent) != 1 || !strings.Contains(sent[0].Content, "later ordinary message") {
+		t.Fatalf("staged ordinary text escaped the final check: %d sends", len(sent))
+	}
+}
+
+func TestMemoryRetainPurgeCapturesChatScopeBeforeDeleting(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(24 * time.Hour).Add(time.Hour)
+	retainTestIngest(t, e, "thread", "one", "archived example", now)
+	retainTestIngest(t, e, "thread", "two", "revised example", now.Add(time.Second))
+	stream := sourceEventHead(t, e, 2)
+	p := &retainTestProvider{configured: true, consumer: "writer", write: func(kbwire.DurableEvent, kbwire.RetainMaterial) error { return nil }}
+	c.BindExtensions(p)
+	if n, err := consumeRetainTest(t, c, e, store, p.consumer, now); n != 2 || err != nil {
+		t.Fatalf("initial retain: %d, %v", n, err)
+	}
+	st := memorypurge.StoreOf(store)
+	if _, err := memorypurge.Accept(ctx, st, "forget-example", assistantwire.PurgeSelector{Source: "example"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if counts, err := c.forgetWithIntent(ctx, assistantwire.KBForget{Source: "example", PurgeID: "forget-example"}); err != nil || counts.Chats != 1 {
+		t.Fatalf("archive forget: %+v, %v", counts, err)
+	}
+	ledger, err := memorypurge.Load(ctx, st)
+	intent := ledger.Intents["forget-example"]
+	if err != nil || !intent.ArchiveDone || intent.ArchiveScope == nil || len(intent.ArchiveScope.Chats) != 1 {
+		t.Fatalf("lost source coordinates: %+v, %v", intent, err)
+	}
+	chatID := kb.ChatID("example", "thread")
+	if _, ok := e.Store.Chat(chatID); ok {
+		t.Fatal("forgotten chat was still in the archive")
+	}
+	got, err := store.KBRetainPurgeCandidates(ctx, p.consumer, []string{chatID})
+	if err != nil || len(got) != 1 || got[0].RetainPurgeChat != intent.ArchiveScope.Chats[0] || got[0].StreamID != stream || got[0].Revision != 2 {
+		t.Fatalf("expected only the newest revision of the selected segment: %+v, %v", got, err)
+	}
 }
 
 func TestMemoryRetainBindsOptionalProviders(t *testing.T) {

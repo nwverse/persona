@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
 // SettingKey is the manager's durable purge and tombstone ledger. One atomic
@@ -260,6 +261,27 @@ func ArchiveBlocked(l assistantwire.PurgeLedger) bool {
 		}
 	}
 	return false
+}
+
+// PrepareArchive keeps the selection across a crash between local deletion and engine cleanup.
+func PrepareArchive(ctx context.Context, st Store, t assistantwire.PurgeTombstone, chats []kbwire.RetainPurgeChat) error {
+	_, err := editIntent(ctx, st, t.ID, t.Epoch, func(i *assistantwire.PurgeIntent) bool {
+		if i.ArchiveDone || t.Selector.Artifact != nil {
+			return false
+		}
+		changed := i.ArchiveScope == nil
+		if changed {
+			i.ArchiveScope = &assistantwire.PurgeArchiveScope{}
+		}
+		for _, chat := range chats {
+			if !slices.Contains(i.ArchiveScope.Chats, chat) {
+				i.ArchiveScope.Chats = append(i.ArchiveScope.Chats, chat)
+				changed = true
+			}
+		}
+		return changed
+	})
+	return err
 }
 
 func InboxBlocked(l assistantwire.PurgeLedger) bool {

@@ -9,12 +9,14 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 const methodMemoryRetain = "memory.retain"
@@ -161,21 +163,25 @@ func retainParams(grant memoryRetainGrant, event kbwire.DurableEvent, material k
 	return memoryRetainParams{
 		Contribution: b.Contribution, ContractVersion: memoryContractVersion, OwnerID: b.OwnerID, SpaceID: "main", DatasetID: b.Dataset,
 		OperationID: "retain-" + retainIdentity(string(grant.consumer), string(event.StreamID), string(event.EventID), ref.Day),
-		SourceRef:   memoryRetainSourceRef{ID: string(ref.SourceID), Segment: retainIdentity(string(event.StreamID), string(ref.SourceEpoch), ref.Day), Revision: uint64(event.Position)},
+		SourceRef:   retainSourceCoordinate(event.StreamID, ref.SourceID, ref.SourceEpoch, ref.Day, event.Position),
 		Scope:       memoryRetainScope{Kind: "global", ID: "main"}, Visibility: kbwire.RetainArchiveVisibility,
 		Categories: material.Categories, Content: material.Content, Timestamp: ref.ObservedAt.UTC().Format(time.RFC3339Nano),
 	}
 }
 
+func retainSourceCoordinate(stream kbwire.EventStreamID, source kbwire.SourceID, epoch kbwire.SourceEpoch, day string, position kbwire.EventPosition) memoryRetainSourceRef {
+	return memoryRetainSourceRef{ID: string(source), Segment: retainIdentity(string(stream), string(epoch), day), Revision: uint64(position)}
+}
+
 // RetainMemorySource is called only with a staged source revision. Recheck
 // the grant and the purge policy before the process receives any text.
-func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventConsumer, event kbwire.DurableEvent, material kbwire.RetainMaterial) error {
+func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventConsumer, event kbwire.DurableEvent, material kbwire.RetainMaterial, reserve func() (func(), error)) error {
 	grant, ok := h.memoryRetainGrant()
 	if !ok || consumer != grant.consumer {
 		return errMemorySourceChanged
 	}
-	if event.Position <= 0 || event.StreamID == "" || event.EventID == "" || !slices.ContainsFunc(event.SourceRefs, material.Ref.Equal) ||
-		strings.TrimSpace(material.Content) == "" || len(material.Content) > kbwire.RetainContentMost ||
+	if reserve == nil || event.Position <= 0 || event.StreamID == "" || event.EventID == "" || !slices.ContainsFunc(event.SourceRefs, material.Ref.Equal) ||
+		strings.TrimSpace(material.Content) == "" || len(material.Content) > kbwire.RetainContentMost || !utf8.ValidString(material.Content) || strings.ContainsRune(material.Content, 0) ||
 		fmt.Sprintf("%x", sha256.Sum256([]byte(material.Content))) != material.Ref.Digest {
 		return ErrMemoryRequestInvalid
 	}
@@ -233,7 +239,18 @@ func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventC
 		if !allowed {
 			return errMemoryReadNotGranted
 		}
-		return fencedMemoryCaller{caller, current}.Call(ctx, methodMemoryRetain, params, &raw)
+		release, err := reserve()
+		if err != nil {
+			return err
+		}
+		defer release()
+		callCtx := rpc.WithAfterDispatched(ctx, release)
+		err = fencedMemoryCaller{caller, current}.Call(callCtx, methodMemoryRetain, params, &raw)
+		var remote *rpc.Error
+		if len(params.Categories) > 0 && errors.As(err, &remote) && remote.Code == "conflict" && current() && ctx.Err() == nil {
+			return kbwire.ErrRetainClassifiedConflict
+		}
+		return err
 	})
 	if err != nil {
 		return err

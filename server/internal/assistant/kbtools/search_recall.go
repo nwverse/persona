@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
+	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
 const semanticSearchTimeout = 1500 * time.Millisecond
@@ -69,11 +70,22 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	merged := memoryapp.MergeSearchSources(sources)
 	remaining := semanticSearchMaxBytes - 1 // brackets, with one separator charged per match below
 	seen := make(map[string]bool)
+	var chatSources map[kbwire.SourceID]string
 	var out []assistantwire.KBSemanticMatch
 	for _, entry := range merged.Entries() {
 		picked := entry.Assistant("")
-		if picked.OriginSpace != space || len(picked.Category) != 0 ||
-			!searchSourceMatches(entry.SourceRef(), kind, space, messages) || !searchSourceNotSensitive(e, entry.SourceRef()) {
+		ref := entry.SourceRef()
+		if picked.OriginSpace != space || len(picked.Category) != 0 || !searchSourceMatches(ref, kind, space, messages) {
+			continue
+		}
+		if isHexDigest(ref) {
+			if chatSources == nil {
+				chatSources = searchChatSources(readCtx, e)
+			}
+			if !searchChatSourceNotSensitive(e, chatSources[kbwire.SourceID(ref)], ref) {
+				continue
+			}
+		} else if !searchSourceNotSensitive(e, ref) {
 			continue
 		}
 		match := assistantwire.KBSemanticMatch{Engine: picked.MemoryExtension, ID: picked.ID, Text: picked.Text}
@@ -99,6 +111,9 @@ func searchSourceMatches(ref, kind, space string, messages bool) bool {
 	if sourceKind, _, ok := kb.SummarySourceEntity(ref); ok {
 		return space == "" && (kind == "" || kind == sourceKind)
 	}
+	if isHexDigest(ref) {
+		return space == "" && messages && (kind == "" || kind == kb.KindChat)
+	}
 	if kb.SearchPathMatches(ref, kind, messages) {
 		return true
 	}
@@ -109,8 +124,6 @@ func searchSourceMatches(ref, kind, space string, messages bool) bool {
 
 func hindsightSourceMatches(ref, kind string, messages bool) bool {
 	switch {
-	case isHexDigest(ref):
-		return kind == "" && messages
 	case strings.HasPrefix(ref, "doc-"):
 		return kind == "" && messages && isHexDigest(ref[len("doc-"):])
 	case strings.HasPrefix(ref, "legacy-md:"):
@@ -120,6 +133,31 @@ func hindsightSourceMatches(ref, kind string, messages bool) bool {
 	}
 	sourceKind, _, ok := backfillSourceEntity(ref)
 	return ok && (kind == "" || sourceKind == kind) && (messages || sourceKind != kb.KindChat)
+}
+
+func searchChatSources(ctx context.Context, e *kb.Engine) map[kbwire.SourceID]string {
+	bySource := make(map[kbwire.SourceID]string)
+	if e == nil || e.Store == nil {
+		return bySource
+	}
+	chats, err := e.Store.ChatsContext(ctx)
+	if err != nil {
+		return bySource
+	}
+	for _, chat := range chats {
+		if chat.Source != "" && chat.SourceID != "" {
+			bySource[kb.ChatRetainSourceID(chat)] = chat.ID
+		}
+	}
+	return bySource
+}
+
+func searchChatSourceNotSensitive(e *kb.Engine, id, ref string) bool {
+	if id == "" {
+		return false
+	}
+	chat, found, err := e.Store.ChatStrict(id)
+	return err == nil && found && string(kb.ChatRetainSourceID(chat)) == ref && len(chat.SensitiveCategories) == 0
 }
 
 func backfillSourceEntity(ref string) (kind, id string, ok bool) {

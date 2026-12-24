@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -20,15 +21,15 @@ func (f semanticReadFunc) PrimaryMemorySceneReads(_ context.Context, _ extmgr.Me
 	return []extmgr.MemorySourceRead{{Extension: "example-memory", Contribution: "memory", Dataset: "notes", SceneMatched: true, Pages: f(params, includeAssistantOnly)}}
 }
 
-type semanticMemoryReader struct{}
+type semanticMemoryReader struct{ chatRef string }
 
 func (semanticMemoryReader) PrimaryMemoryConfigured() bool { return true }
-func (semanticMemoryReader) PrimaryMemorySceneReads(context.Context, extmgr.MemoryReadBounds, wire.MemoryEntriesParams, bool) []extmgr.MemorySourceRead {
+func (r semanticMemoryReader) PrimaryMemorySceneReads(context.Context, extmgr.MemoryReadBounds, wire.MemoryEntriesParams, bool) []extmgr.MemorySourceRead {
 	return []extmgr.MemorySourceRead{{Extension: "hindsight-memory", Contribution: "memory", Dataset: "notes", SceneMatched: true,
 		Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
 			{ID: "semantic-1", Text: "Hindsight semantic result", SourceRef: "docs/semantic.json", Status: "active"},
 			{ID: "semantic-doc", Text: "Hindsight semantic document result", SourceRef: "doc-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", Status: "active"},
-			{ID: "semantic-hex", Text: "Hindsight semantic digest result", SourceRef: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", Status: "active"},
+			{ID: "semantic-hex", Text: "Hindsight semantic digest result", SourceRef: r.chatRef, Status: "active"},
 			{ID: "semantic-legacy", Text: "Hindsight semantic legacy note result", SourceRef: "legacy-md:memory-notes.md", Status: "active"},
 			{ID: "semantic-remember", Text: "Hindsight semantic remember result", SourceRef: "remember-remember-0123456789abcdef01234567", Status: "active"},
 			{ID: "semantic-backfill", Text: "Hindsight semantic topic result", SourceRef: "kb-backfill:topics:memory-lab:c03", Status: "active"},
@@ -240,7 +241,8 @@ func semanticResults(t *testing.T, output string) []assistantwire.KBSemanticMatc
 
 func TestKBSearchIncludesHindsightOpaqueSourceRefs(t *testing.T) {
 	h := newHost(t)
-	out, err := NewWithSync(h, semanticMemoryReader{}).Tool(context.Background(), "kb_search", []byte(`{"query":"semantic","limit":10}`))
+	_, ref := archiveSemanticChat(t, h)
+	out, err := NewWithSync(h, semanticMemoryReader{chatRef: ref}).Tool(t.Context(), "kb_search", []byte(`{"query":"semantic","limit":10}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +261,9 @@ func TestKBSearchIncludesHindsightOpaqueSourceRefs(t *testing.T) {
 
 func TestKBSearchOpaqueSourceRefsKeepKindAndMessageFilters(t *testing.T) {
 	h := newHost(t)
-	out, err := NewWithSync(h, semanticMemoryReader{}).Tool(context.Background(), "kb_search", []byte(`{"query":"semantic","kind":"topics","messages":false,"limit":10}`))
+	_, ref := archiveSemanticChat(t, h)
+	tool := NewWithSync(h, semanticMemoryReader{chatRef: ref})
+	out, err := tool.Tool(t.Context(), "kb_search", []byte(`{"query":"semantic","kind":"topics","messages":false,"limit":10}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,7 +282,7 @@ func TestKBSearchOpaqueSourceRefsKeepKindAndMessageFilters(t *testing.T) {
 		}
 	}
 
-	docsOut, err := NewWithSync(h, semanticMemoryReader{}).Tool(context.Background(), "kb_search", []byte(`{"query":"semantic","kind":"docs","messages":false,"limit":10}`))
+	docsOut, err := tool.Tool(t.Context(), "kb_search", []byte(`{"query":"semantic","kind":"docs","messages":false,"limit":10}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,6 +301,70 @@ func TestKBSearchOpaqueSourceRefsKeepKindAndMessageFilters(t *testing.T) {
 	}
 }
 
+type semanticArchiveSource struct{ kb.Source }
+
+func (semanticArchiveSource) Name() string { return "example" }
+
+func archiveSemanticChat(t *testing.T, h *fakeHost) (id, ref string) {
+	t.Helper()
+	src := semanticArchiveSource{}
+	const thread = "warehouse"
+	if n, err := h.e.Ingest(t.Context(), src, kb.SourceChat{ID: thread, Kind: "dm"}, []kb.SourceMessage{
+		{ID: "one", Text: "Example chat message", SenderName: "Example", At: time.Now().UTC()},
+	}); err != nil || n != 1 {
+		t.Fatalf("archived %d messages: %v", n, err)
+	}
+	events, err := h.e.Store.SourceEventReceipts(0, 1)
+	if err != nil || len(events) != 1 || len(events[0].SourceRefs) == 0 {
+		t.Fatalf("missing archive source receipt: %v", err)
+	}
+	return kb.ChatID(src.Name(), thread), string(events[0].SourceRefs[0].SourceID)
+}
+
+func TestKBSearchHidesEarlierChatMemoryAfterMarkingSensitive(t *testing.T) {
+	h := newHost(t)
+	id, ref := archiveSemanticChat(t, h)
+	const args = `{"query":"warehouse"}`
+	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
+	reader := semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
+			{ID: "archived", Text: "Old warehouse fact", SourceRef: ref, Status: "active"},
+			{ID: "unresolved", Text: "Unresolved archive reference", SourceRef: strings.Repeat("ab", 32), Status: "active"},
+		}}}
+	})
+	tool := NewWithSync(h, reader)
+	before, err := tool.Tool(ctx, "kb_search", []byte(args))
+	if err != nil || len(semanticResults(t, before)) != 1 || !strings.Contains(before, "Old warehouse fact") {
+		t.Fatalf("unclassified chat was absent or an unverified digest passed: %v %s", err, before)
+	}
+	if _, err := h.e.ApplyUser(kb.KindChat, id, kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := tool.Tool(ctx, "kb_search", []byte(args))
+	if err != nil || len(semanticResults(t, after)) != 0 {
+		t.Fatalf("earlier unclassified recall was visible after marking: %v %s", err, after)
+	}
+}
+
+func TestKBSearchChatsKindIncludesIncrementalArchiveMemory(t *testing.T) {
+	h := newHost(t)
+	_, ref := archiveSemanticChat(t, h)
+	tool := NewWithSync(h, semanticMemoryReader{chatRef: ref})
+	for _, tc := range []struct {
+		args string
+		want int
+	}{
+		{`{"query":"warehouse","kind":"chats"}`, 1},
+		{`{"query":"warehouse","kind":"chats","messages":false}`, 0},
+	} {
+		out, err := tool.Tool(t.Context(), "kb_search", []byte(tc.args))
+		matches := semanticResults(t, out)
+		if err != nil || len(matches) != tc.want || (tc.want > 0 && !strings.HasSuffix(string(matches[0].ID), "/semantic-hex")) {
+			t.Fatalf("%s got %+v, %v", tc.args, matches, err)
+		}
+	}
+}
+
 func TestHindsightSourceMatchesRejectsUnsafeOrUnscopedRefs(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -310,6 +378,7 @@ func TestHindsightSourceMatchesRejectsUnsafeOrUnscopedRefs(t *testing.T) {
 		{name: "document kind is unknown", ref: "doc-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", kind: "topics", messages: true},
 		{name: "document messages disabled", ref: "doc-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", messages: false},
 		{name: "bare digest default", ref: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", messages: true, want: true},
+		{name: "bare digest chats kind", ref: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", kind: "chats", messages: true, want: true},
 		{name: "bare digest kind is unknown", ref: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", kind: "docs", messages: true},
 		{name: "bare digest messages disabled", ref: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", messages: false},
 		{name: "bare digest wrong length", ref: "abcdef0123456789", messages: true},
@@ -337,8 +406,8 @@ func TestHindsightSourceMatchesRejectsUnsafeOrUnscopedRefs(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := hindsightSourceMatches(tt.ref, tt.kind, tt.messages); got != tt.want {
-				t.Fatalf("hindsightSourceMatches(%q, %q, %t) = %t, want %t", tt.ref, tt.kind, tt.messages, got, tt.want)
+			if got := searchSourceMatches(tt.ref, tt.kind, "", tt.messages); got != tt.want {
+				t.Fatalf("searchSourceMatches(%q, %q, %t) = %t, want %t", tt.ref, tt.kind, tt.messages, got, tt.want)
 			}
 		})
 	}

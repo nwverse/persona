@@ -158,8 +158,15 @@ func (h *Manager) resumeConnectorPurge(ctx context.Context, st memorypurge.Store
 // resolvePurgeEngine only admits an adapter for the exact live installation
 // and enabled dataset. Legacy memory_sources has no receipt/readback method.
 func (h *Manager) resolvePurgeEngine(target assistantwire.PurgeTarget) memorypurge.Engine {
-	if h.extensions == nil || h.opts.MemoryPurgeEngine == nil {
+	if h.extensions == nil {
 		return nil
+	}
+	if h.opts.MemoryPurgeEngine == nil {
+		grant, ok := h.memoryRetainGrant()
+		if !ok || grant.target != target {
+			return nil
+		}
+		return archiveMemoryPurge{manager: h, grant: grant}
 	}
 	for _, src := range h.extensions.reg.MemorySources() {
 		if !src.On {

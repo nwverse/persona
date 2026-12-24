@@ -31,16 +31,21 @@ func (e *Engine) ForgetSource(source string, archiveSources ...string) (Forgotte
 // ForgetSourceWithIndex removes derived index rows while the canonical files
 // still identify them, so a failed index write can be retried.
 func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, unindex func(string, []string) error) (Forgotten, error) {
-	return e.forgetSourceWithIndex(source, archiveSources, unindex, false)
+	return e.forgetSourceWithIndex(source, archiveSources, unindex, nil, false)
 }
 
 // PurgeSourceWithIndex invalidates mixed-source derived material before
 // removing its associations. The next cognition pass uses live sources.
 func (e *Engine) PurgeSourceWithIndex(source string, archiveSources []string, unindex func(string, []string) error) (Forgotten, error) {
-	return e.forgetSourceWithIndex(source, archiveSources, unindex, true)
+	return e.PurgeSourceWithPrepare(source, archiveSources, unindex, nil)
 }
 
-func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, unindex func(string, []string) error, purge bool) (Forgotten, error) {
+// PurgeSourceWithPrepare saves the connector's chat selection before any local file is removed.
+func (e *Engine) PurgeSourceWithPrepare(source string, archiveSources []string, unindex func(string, []string) error, prepare func([]*Chat) error) (Forgotten, error) {
+	return e.forgetSourceWithIndex(source, archiveSources, unindex, prepare, true)
+}
+
+func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, unindex func(string, []string) error, prepare func([]*Chat) error, purge bool) (Forgotten, error) {
 	if e.Store.ReadOnly() {
 		return Forgotten{}, ErrReadOnly
 	}
@@ -65,11 +70,27 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 	out := Forgotten{Items: map[string][]string{}}
 	owned := func(owner, name, id string) bool { return sourceOwns(source, sources, owner, name, id) }
 	names := map[string]bool{}
-	chats := e.Store.Chats()
+	var chats []*Chat
+	if prepare == nil {
+		chats = e.Store.Chats()
+	} else {
+		var err error
+		chats, err = e.Store.chatsForPurge()
+		if err != nil {
+			return out, err
+		}
+	}
+	var selected []*Chat
 	for _, c := range chats {
 		if owned(c.Connector, c.Source, c.ID) {
+			selected = append(selected, c)
 			out.Chats = append(out.Chats, c.ID)
 			names[c.Name], names[LogSourcePart(c.Name)] = true, true // as written before and since LogSourcePart
+		}
+	}
+	if prepare != nil {
+		if err := prepare(selected); err != nil {
+			return out, err
 		}
 	}
 	// Old timeline lines carry a display name rather than a chat ID. A shared
@@ -369,6 +390,24 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 		syncIndex = true
 	}
 	return out, nil
+}
+
+func (s *Store) chatsForPurge() ([]*Chat, error) {
+	ids, err := s.entityIDs(KindChat)
+	if err != nil {
+		return nil, err
+	}
+	chats := make([]*Chat, 0, len(ids))
+	for _, id := range ids {
+		chat, found, err := s.ChatStrict(id)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			chats = append(chats, chat)
+		}
+	}
+	return chats, nil
 }
 
 func sourceOwns(source string, sources []string, owner, name, id string) bool {

@@ -1,6 +1,9 @@
 package kbwire
 
-import "time"
+import (
+	"errors"
+	"time"
+)
 
 // Archive conversations belong to the unpartitioned knowledge base. Raw
 // archive material has assistant-only visibility, even when a chat is linked
@@ -10,6 +13,11 @@ const (
 	RetainArchiveVisibility = "assistant_only"
 	RetainContentMost       = 1 << 20
 	RetainLineDigestMost    = 4 << 20
+)
+
+var (
+	ErrRetainClassificationChanged = errors.New("memory retain source classification changed before dispatch")
+	ErrRetainClassifiedConflict    = errors.New("memory engine rejected the classified source identity")
 )
 
 // RetainMaterial is one verified source segment. Chat text exists only in the
@@ -48,4 +56,19 @@ type RetainCheckpoint struct {
 	Position EventPosition
 	Version  int64
 	Progress *RetainProgress
+}
+
+// RetainPurgeChat identifies an archived chat selected by the connector ownership check.
+type RetainPurgeChat struct {
+	ChatID      ArchiveChatID `json:"chat_id"`
+	SourceID    SourceID      `json:"source_id"`
+	SourceEpoch SourceEpoch   `json:"source_epoch,omitempty"`
+}
+
+// RetainPurgeCandidate is a segment that a writer could have delivered.
+type RetainPurgeCandidate struct {
+	RetainPurgeChat
+	StreamID EventStreamID
+	Day      string
+	Revision EventPosition
 }

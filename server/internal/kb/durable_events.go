@@ -36,7 +36,8 @@ func sourceDigest(raw []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func chatSourceID(c *Chat) kbwire.SourceID {
+// ChatRetainSourceID is the durable source coordinate sent to the memory engine.
+func ChatRetainSourceID(c *Chat) kbwire.SourceID {
 	// ChatID sanitizes its inputs for a path; the exact pair is the identity.
 	raw, _ := json.Marshal([]string{c.Source, c.SourceID})
 	return kbwire.SourceID(sourceDigest(raw))
@@ -100,7 +101,7 @@ func (s *Store) prepareSourceEvent(in *ingestIntent) error {
 	}
 	revision := kbwire.SourceRevision(rand.Text())
 	for i := range refs {
-		refs[i].SourceID = chatSourceID(&next)
+		refs[i].SourceID = ChatRetainSourceID(&next)
 		refs[i].SourceEpoch = epoch
 		refs[i].SourceRevision = revision
 		refs[i].ChatID = kbwire.ArchiveChatID(next.ID)
@@ -136,7 +137,7 @@ func (in *ingestIntent) validSourceEvent(c *Chat) bool {
 		return false
 	}
 	for _, ref := range event.SourceRefs {
-		if ref.ChatID != kbwire.ArchiveChatID(c.ID) || ref.SourceID != chatSourceID(c) || ref.SourceEpoch != c.SourceEpoch || ref.SourceRevision != c.SourceRevision ||
+		if ref.ChatID != kbwire.ArchiveChatID(c.ID) || ref.SourceID != ChatRetainSourceID(c) || ref.SourceEpoch != c.SourceEpoch || ref.SourceRevision != c.SourceRevision ||
 			ref.SourceEpoch == "" || ref.SourceRevision == "" || !event.ObservedAt.Equal(ref.ObservedAt) {
 			return false
 		}
@@ -350,7 +351,7 @@ func (s *Store) ReadSourceRef(ref kbwire.DurableSourceRef) (*Chat, []byte, kbwir
 	if err != nil || !ok {
 		return nil, nil, kbwire.SourceUnavailable, err
 	}
-	if chatSourceID(c) != ref.SourceID || c.SourceEpoch != ref.SourceEpoch {
+	if ChatRetainSourceID(c) != ref.SourceID || c.SourceEpoch != ref.SourceEpoch {
 		return nil, nil, kbwire.SourceUnavailable, nil
 	}
 	raw := chatSourceBytes(c)

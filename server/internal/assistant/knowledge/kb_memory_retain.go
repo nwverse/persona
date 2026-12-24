@@ -22,7 +22,7 @@ type MemoryRetainer interface {
 	MemoryRetainConfigured() bool
 	MemoryRetainConsumer() kbwire.EventConsumer
 	MemoryRetainAllowed(context.Context, kbwire.EventConsumer, []string) (bool, error)
-	RetainMemorySource(context.Context, kbwire.EventConsumer, kbwire.DurableEvent, kbwire.RetainMaterial) error
+	RetainMemorySource(context.Context, kbwire.EventConsumer, kbwire.DurableEvent, kbwire.RetainMaterial, func() (func(), error)) error
 }
 
 // BindExtensions attaches the archive history provider and optional primary
@@ -123,7 +123,7 @@ func (c *Component) settleMemoryRetainEvent(ctx context.Context, e *kb.Engine, s
 			return err
 		}
 		ref := event.SourceRefs[progress.NextRef]
-		material, err := c.retainMaterial(ctx, e, consumer, ref, progress.Pending)
+		material, err := c.retainMaterial(ctx, e, consumer, ref, progress.Pending, event.Position)
 		if err != nil {
 			return err
 		}
@@ -137,7 +137,15 @@ func (c *Component) settleMemoryRetainEvent(ctx context.Context, e *kb.Engine, s
 			if err := save(); err != nil {
 				return err
 			}
-			if err := c.memoryRetainer.RetainMemorySource(ctx, consumer, event, *material); err != nil {
+			err := c.memoryRetainer.RetainMemorySource(ctx, consumer, event, *material, func() (func(), error) {
+				return e.Store.ReserveRetainDispatch(*material)
+			})
+			switch {
+			case errors.Is(err, kbwire.ErrRetainClassificationChanged):
+				c.host.Logf("kb: skipped memory retain at position %d because the source classification or identity changed", event.Position)
+			case errors.Is(err, kbwire.ErrRetainClassifiedConflict):
+				c.host.Logf("kb: skipped memory retain at position %d because the engine rejected the classified source identity", event.Position)
+			case err != nil:
 				return err
 			}
 		}
@@ -154,7 +162,7 @@ func retainRetryDelay(attempt int) time.Duration {
 	return min(time.Minute*time.Duration(1<<min(max(attempt-1, 0), 6)), time.Hour)
 }
 
-func (c *Component) retainMaterial(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef, pending *kbwire.RetainPending) (*kbwire.RetainMaterial, error) {
+func (c *Component) retainMaterial(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef, pending *kbwire.RetainPending, position kbwire.EventPosition) (*kbwire.RetainMaterial, error) {
 	switch ref.Kind {
 	case kbwire.SourceRemember:
 		return c.retainRememberMaterial(ctx, e, consumer, ref, pending)
@@ -198,12 +206,21 @@ func (c *Component) retainMaterial(ctx context.Context, e *kb.Engine, consumer k
 		if !ok {
 			return nil, nil // Removed material is no longer eligible for replay.
 		}
+		if strings.ContainsRune(content, 0) {
+			c.host.Logf("kb: skipped memory retain chat segment at position %d containing a NUL character", position)
+			return nil, nil
+		}
 		material := pending.RetainMaterial
 		material.Content = content
 		return &material, nil
 	}
-	if len(raw) > kbwire.RetainContentMost || !utf8.Valid(raw) {
-		return nil, errors.New("source segment exceeds supported memory retain material")
+	if len(raw) > kbwire.RetainContentMost {
+		c.host.Logf("kb: skipped memory retain chat segment at position %d exceeding the 1 MiB content limit", position)
+		return nil, nil
+	}
+	if !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 {
+		c.host.Logf("kb: skipped memory retain chat segment at position %d with invalid UTF-8 or a NUL character", position)
+		return nil, nil
 	}
 	if strings.TrimSpace(string(raw)) == "" {
 		return nil, nil
@@ -250,14 +267,14 @@ func (c *Component) retainRememberMaterial(ctx context.Context, e *kb.Engine, co
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
+		if !ok || strings.ContainsRune(content, 0) {
 			return nil, nil
 		}
 		material := pending.RetainMaterial
 		material.Content = content
 		return &material, nil
 	}
-	if len(raw) > kbwire.RetainContentMost || !utf8.Valid(raw) || strings.TrimSpace(string(raw)) == "" {
+	if len(raw) > kbwire.RetainContentMost || !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 || strings.TrimSpace(string(raw)) == "" {
 		return nil, nil
 	}
 	return &kbwire.RetainMaterial{Ref: ref, ArchiveSource: kbwire.SourceRemember, Categories: cats, Content: string(raw)}, nil
@@ -274,6 +291,9 @@ func (c *Component) retainSummaryMaterial(ctx context.Context, e *kb.Engine, con
 	case kbwire.SourceAvailable:
 	default:
 		return nil, kbwire.ErrSourceEventGap
+	}
+	if strings.ContainsRune(material.Content, 0) {
+		return nil, nil
 	}
 	cats, valid := retainCategories(material.Categories)
 	if !valid {

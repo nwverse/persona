@@ -43,7 +43,7 @@ func TestMemoryEngineFixtureProgram(t *testing.T) {
 			if err := json.Unmarshal(raw, &p); err != nil {
 				return nil, err
 			}
-			if p.ContractVersion != 0 && mode != "v2" {
+			if p.ContractVersion != 0 && mode != "v2" && mode != "retain" {
 				return nil, &rpc.Error{Code: "invalid_params", Message: "json: unknown field contract_version"}
 			}
 			e := wire.MemoryEntry{ID: "shared", Text: "legacy pool", Status: "active"}

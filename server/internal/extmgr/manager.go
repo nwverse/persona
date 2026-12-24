@@ -70,8 +70,8 @@ type Devices interface {
 
 // Options are how the manager reaches what it needs.
 type Options struct {
-	// MemoryPurgeEngine supplies a manager-owned adapter with durable purge
-	// receipts and independent readback. Legacy providers have no adapter.
+	// MemoryPurgeEngine overrides the adapter for the granted archive writer.
+	// Adapters must supply durable receipts and independent readback.
 	MemoryPurgeEngine    func(assistantwire.PurgeTarget) memorypurge.Engine
 	BuiltinBootstraps    map[string]extension.BuiltinBootstrap
 	BuiltinModuleAliases []string

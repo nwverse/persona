@@ -23,6 +23,24 @@ func (d *DB) KBRetainCheckpoint(ctx context.Context, stream kbwire.EventStreamID
 	return state, err
 }
 
+// KBRetainPurgeCandidates returns only revisions the writer could have seen.
+// Include its next event because local cleanup may already have discarded a staged write.
+func (d *DB) KBRetainPurgeCandidates(ctx context.Context, consumer kbwire.EventConsumer, chatIDs []string) ([]kbwire.RetainPurgeCandidate, error) {
+	rows, err := d.pool.Query(ctx, `SELECT e.stream_id, ref->>'chat_id', e.source_id, e.source_epoch, COALESCE(ref->>'day',''), MAX(e.position)
+		FROM kb_event_checkpoints c JOIN kb_source_events e ON e.stream_id=c.stream_id AND e.position<=c.position+1
+		CROSS JOIN LATERAL jsonb_array_elements(e.source_refs) ref
+		WHERE c.consumer=$1 AND ref->>'chat_id'=ANY($2::text[]) AND COALESCE(ref->>'kind','') IN ('','chat','kb_summary')
+		GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, 3, 4, 5`, consumer, chatIDs)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (kbwire.RetainPurgeCandidate, error) {
+		var c kbwire.RetainPurgeCandidate
+		err := row.Scan(&c.StreamID, &c.ChatID, &c.SourceID, &c.SourceEpoch, &c.Day, &c.Revision)
+		return c, err
+	})
+}
+
 // SaveKBRetainProgress fences the staged request against a newer delivery,
 // acknowledgement or purge. A crash before the RPC leaves this same request
 // ready for retry. The caller may dispatch only after this write succeeds.
