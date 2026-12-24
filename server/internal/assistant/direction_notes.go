@@ -80,9 +80,10 @@ func (s *Service) setDirectionNotesMode(ctx context.Context, id, notes string, f
 		p := s.directionPrompt(ctx, id)
 		before = &p
 	}
+	legacyLeader := slices.Contains(s.settings(ctx).Leaders, id)
 	eligibleSide := !requireCurrent && s.ordinarySideEligible(ctx, id)
 	hostMachine := ""
-	if eligibleSide {
+	if eligibleSide || !legacyLeader {
 		hostMachine = s.directionMachine(ctx, s.settings(ctx), id)
 	}
 	b := &s.directions
@@ -98,9 +99,9 @@ func (s *Service) setDirectionNotesMode(ctx context.Context, id, notes string, f
 			b.mu.Unlock()
 			return "", nil, errNoDirection
 		}
-		d = &direction{MachineID: hostMachine, By: directionByUser, At: b.clock(), ConversationOnly: !s.supervisionRoleOf(ctx, id).IsLeader()}
+		d = &direction{MachineID: hostMachine, By: directionByUser, At: b.clock(), ConversationOnly: !legacyLeader}
 		b.m[id], created = d, true
-	} else if requireCurrent && !slices.Contains(s.settings(ctx).Leaders, id) {
+	} else if requireCurrent && !legacyLeader {
 		b.mu.Unlock()
 		return "", nil, errNoDirection
 	}
@@ -166,9 +167,10 @@ func (s *Service) setDirectionAutoReviewPolicy(ctx context.Context, id string, p
 		s.prefs.change.Lock()
 		defer s.prefs.change.Unlock()
 	}
+	legacyLeader := slices.Contains(s.settings(ctx).Leaders, id)
 	eligibleSide := !requireCurrent && s.ordinarySideEligible(ctx, id)
 	hostMachine := ""
-	if eligibleSide {
+	if eligibleSide || !legacyLeader {
 		hostMachine = s.directionMachine(ctx, s.settings(ctx), id)
 	}
 	b := &s.directions
@@ -184,9 +186,9 @@ func (s *Service) setDirectionAutoReviewPolicy(ctx context.Context, id string, p
 			b.mu.Unlock()
 			return "", errNoDirection
 		}
-		d = &direction{MachineID: hostMachine, By: directionByUser, At: b.clock(), ConversationOnly: !s.supervisionRoleOf(ctx, id).IsLeader()}
+		d = &direction{MachineID: hostMachine, By: directionByUser, At: b.clock(), ConversationOnly: !legacyLeader}
 		b.m[id], created = d, true
-	} else if requireCurrent && !slices.Contains(s.settings(ctx).Leaders, id) {
+	} else if requireCurrent && !legacyLeader {
 		b.mu.Unlock()
 		return "", errNoDirection
 	}

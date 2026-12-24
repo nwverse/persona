@@ -239,7 +239,7 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 			d.At = now
 		}
 	}
-	d.By, d.EndedAt = directionByUser, nil
+	d.By, d.EndedAt, d.ConversationOnly = directionByUser, nil, false
 	if project != "" {
 		d.Project = project
 	}
@@ -682,7 +682,7 @@ func (h directionHandoffHost) CommitSwap(ctx context.Context, oldID, oldMachine,
 			}); err != nil {
 				return err
 			}
-			b.m = nextDirs
+			b.m, b.loaded = nil, false
 			b.seats.Invalidate()
 			if archiveOld {
 				s.archived.mu.Lock()

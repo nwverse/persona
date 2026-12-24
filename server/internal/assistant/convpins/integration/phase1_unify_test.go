@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	g "github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
@@ -110,16 +111,23 @@ func TestPhase1ConversationDirectionNotesPolicyAndProgress(t *testing.T) {
 	if !archRes.IsError {
 		t.Fatalf("archived conversation should not report direction progress: %+v", archRes)
 	}
-	var dirBook map[string]struct {
-		Notes            string                  `json:"notes"`
-		AutoReviewPolicy w.AutoReviewPolicy      `json:"auto_review_policy"`
+	var legacyBook map[string]json.RawMessage
+	if _, err := st.Setting(ctx, settings.DirectionsKey, &legacyBook); err != nil {
+		t.Fatalf("read legacy directions book: %v", err)
+	}
+	if _, leaked := legacyBook["side-0001"]; leaked {
+		t.Fatalf("ordinary conversation record leaked into legacy assistant.directions: %+v", legacyBook)
+	}
+	var convBook map[string]struct {
+		Notes            string                    `json:"notes"`
+		AutoReviewPolicy w.AutoReviewPolicy        `json:"auto_review_policy"`
 		Progress         *w.LeaderProgressSnapshot `json:"progress"`
-		ConversationOnly bool                    `json:"conversation_only"`
+		ConversationOnly bool                      `json:"conversation_only"`
 	}
-	if _, err := st.Setting(ctx, settings.DirectionsKey, &dirBook); err != nil {
-		t.Fatalf("read directions book: %v", err)
+	if _, err := st.Setting(ctx, convpins.ConversationDirectionsKey, &convBook); err != nil {
+		t.Fatalf("read conversation directions book: %v", err)
 	}
-	entry, ok := dirBook["side-0001"]
+	entry, ok := convBook["side-0001"]
 	if !ok || !entry.ConversationOnly || entry.AutoReviewPolicy != w.AutoReviewPolicyBeforeLeader || entry.Progress == nil || entry.Progress.Reached != "Canary green" {
 		t.Fatalf("persisted conversation-only direction record mismatch: %+v", entry)
 	}
