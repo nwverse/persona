@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/spaceborrow"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
@@ -347,6 +348,7 @@ type relayBook struct {
 	now        func() time.Time
 	setup      supervisequeue.SetupTracker
 	offline    supervisequeue.OfflineTracker
+	refusals   safetyrefusal.Gate
 	patrol     atomic.Pointer[reconcile.ConversationPatrol]
 }
 

@@ -72,6 +72,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/reviews"
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/saved"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
@@ -1097,7 +1098,7 @@ func (s *Service) lang(ctx context.Context) i18n.Lang {
 }
 
 // call is a DeviceCall whose answer is read into out (nil: not read).
-func (s *Service) call(ctx context.Context, device, method string, params, out any) error {
+func (s *Service) call(ctx context.Context, device, method string, params, out any) (sendErr error) {
 	if !dispatchguard.WakeBypassed(ctx) {
 		if err := s.goalWakeBeforeSend(ctx, device, method, params); err != nil {
 			return beforeNodeWrite(method, rpc.NotSent(err))
@@ -1370,6 +1371,9 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	raw, err := json.Marshal(larkxComponent(s).PrepareVisitorStart(kept, wireParams))
 	if err != nil {
 		return beforeNodeWrite(method, err)
+	}
+	if method == DeviceAssistantSend || a2aDeliveryMethod(method) {
+		defer s.relays.refusals.Spend(params, relayInDoubt)(&sendErr) // the turn "Resume updates" lets in
 	}
 	p := DeviceCall{Device: device, Method: nodeMethod(method, params), Params: raw}
 	if devicewire.IsSessionStart(p.Method) {
@@ -1818,6 +1822,12 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 	for key, q := range logicalKept {
 		v := view(key[1], key[0])
 		v.Undelivered = append(v.Undelivered, q...) // a logical conversation's input that has not gone in (logical_undelivered.go)
+	}
+	s.relays.mu.Lock()
+	waiting := safetyrefusal.Waiting(s.relays.st.SetupNotified, func(id string) int { return len(s.relays.st.Queue[id]) })
+	s.relays.mu.Unlock()
+	for id, n := range waiting {
+		hosted(id).UpdatesPausedCount = n
 	}
 	for _, id := range s.heldConversations() {
 		hosted(id).Supervising = true // a supervision message started its turn: not pushed (supervise_digest.go)

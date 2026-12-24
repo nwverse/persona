@@ -165,9 +165,12 @@ func (s *Engine) A2AProcess(ctx context.Context, st a2aStore, cfg assistantwire.
 			continue
 		}
 		// Start the bounded delivery wait only when the task is active, not
-		// while it is behind another task in the recipient's FIFO.
-		if e.Kind == "message" && e.Delivery == a2aQueued && e.WaitingSince.IsZero() {
-			t.Events[i].WaitingSince = time.Now().UTC()
+		// while it is behind another task in the recipient's FIFO or outside a refused conversation (safetyrefusal).
+		if e.Kind == "message" && e.Delivery == a2aQueued && e.WaitingSince.IsZero() == !s.d.RefusalStops(ctx, t.Target().Machine, t.Target().Session) {
+			t.Events[i].WaitingSince = time.Time{}
+			if e.WaitingSince.IsZero() {
+				t.Events[i].WaitingSince = time.Now().UTC()
+			}
 			if err := s.A2ASave(ctx, st, t); err != nil {
 				return err
 			}
@@ -480,6 +483,9 @@ func (s *Engine) A2ADeliver(ctx context.Context, st a2aStore, cfg assistantwire.
 	now := s.a2aWakes.clock()
 	urgent := relaypriority.IsUrgent(t.Priority, t.OwnerAuthorized)
 	allowBusy, canInterrupt := relaypriority.A2ABusyEligible(e.Kind == "message", cfg.PriorityQueueEnabled(), cfg.UrgentInterruptEnabled(), t.Interrupt, urgent, sess.Assistant, sess.Agent, sess.Status, sess.Starting)
+	if sess.Assistant && s.d.RefusalStops(ctx, to.Machine, to.Session) {
+		return deferOrExpire() // its latest turn was refused for safety (safetyrefusal)
+	}
 	if sess.Assistant && s.A2AOwnerTurnActive(to.Session, now) && !(canInterrupt && relaypriority.OwnerTurnPreemptAllowed(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), true, t.OwnerAuthorized)) {
 		s.A2AHoldInTurn(ctx, t, i, to, from, sess) // the parent sees a child's report at its next tool call (a2a_inturn.go)
 		if _, err := s.A2ASetWaitingReason(ctx, st, t, i, a2aOwnerTurnWaitingReason); err != nil {

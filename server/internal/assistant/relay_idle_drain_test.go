@@ -457,3 +457,17 @@ func TestDelayedQueuedReceiptProtectsNewerOwnerTurn(t *testing.T) {
 	f.setSessions("server", c)
 	check("server", now.Add(time.Second), false)
 }
+
+// A node's rows do not say which are assistant conversations: one started in its own folder is one, an Agent is not.
+func TestRefusalClosesAssistantConversationsOnly(t *testing.T) {
+	d := newFleetDevs()
+	d.add("server", "Computer")
+	d.setSessions("server", []proto.Session{{SessionID: "own-folder", Cwd: "/home/u/trip", TurnError: "The model's safeguards flagged this request."},
+		{SessionID: "agent", Cwd: "/home/u/trip", TurnError: "The model's safeguards flagged this request."}})
+	s, _ := newQuietServiceWithOpts(t, nil, shortSuperviseTimings, Options{Devices: d})
+	stopHolds(t, s)
+	s.originSet(t.Context(), "server", "own-folder", OriginUser, "", "")
+	if own, agent := s.refusalCloses(t.Context(), "server", "own-folder"), s.refusalCloses(t.Context(), "server", "agent"); !own || agent {
+		t.Fatalf("closed: the conversation in its own folder %v, the ordinary Agent %v", own, agent)
+	}
+}

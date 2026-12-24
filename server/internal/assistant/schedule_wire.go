@@ -89,8 +89,15 @@ func (h scheduleHost) DefaultPermissionMode(ctx context.Context) string {
 func (h scheduleHost) DeviceWithErr(ctx context.Context, id string) (assistantwire.Device, bool, error) {
 	return h.s.deviceWithErr(ctx, id)
 }
-func (h scheduleHost) DirectionClearInProgress(ctx context.Context, machine string, id string) bool {
-	return h.s.logicalHistory().DirectionClearInProgress(ctx, machine, id)
+func (h scheduleHost) RunWaits(ctx context.Context, machine string, id string, due bool) bool {
+	if !due {
+		return h.s.logicalHistory().DirectionClearInProgress(ctx, machine, id)
+	}
+	if h.s.refusalStops(ctx, machine, id) {
+		return true
+	}
+	h.s.relays.refusals.Take(id) // the run it lets in uses up the owner's Resume updates
+	return false
 }
 func (h scheduleHost) DirectionTaskPrompt(ctx context.Context, t schedule.Task, due time.Time, now time.Time, loc *time.Location, manual bool, kb bool) string {
 	return h.s.directionTaskPrompt(ctx, t, due, now, loc, manual, kb)

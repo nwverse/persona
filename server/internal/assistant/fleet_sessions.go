@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/suggestnext"
@@ -836,6 +837,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		list[i].TurnErrorCode = sessionTurnErrorCode(list[i])
 		putUpstreamTurn(&list[i], upstream)
 		fleetstate.ClassifyTurnError(&list[i], userTurnError, models.TransientError)
+		list[i].SetUpdatesPaused(list[i].Assistant && safetyrefusal.Refused(list[i]), v.UpdatesPausedCount)
 		if staleBlockedTerminal {
 			list[i].Status = proto.StatusIdle // mask for workOf/decorateAwaits only; restored below
 		}

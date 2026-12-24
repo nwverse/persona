@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -501,6 +502,9 @@ func SetupHeldNotice(lang i18n.Lang, machine, conv, convName, code, launcher str
 	if code == InputUnconfirmed {
 		title = i18n.T(lang, "assistant-conversations.input_unconfirmed_title")
 		body = i18n.T(lang, "assistant-conversations.input_unconfirmed", i18n.Args{"conversation": convName})
+	} else if code == safetyrefusal.NoticeCode {
+		title = i18n.T(lang, "assistant-conversations.safety_refusal_hold_title")
+		body = i18n.T(lang, "assistant-conversations.safety_refusal_hold_body", i18n.Args{"name": convName})
 	} else if code == assistantwire.CodeSupervisionModelIncompatible {
 		title = i18n.T(lang, "assistant-conversations.relay_supervision_model_held_title")
 		body = i18n.T(lang, "assistant-conversations.relay_supervision_model_held", i18n.Args{"conversation": convName})

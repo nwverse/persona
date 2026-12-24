@@ -155,6 +155,18 @@ func (c *Component) runDueBusyHold(ctx context.Context, t *Task, now time.Time, 
 	return true
 }
 
+var errRefusalWaits = errors.New("the conversation's latest turn was refused for safety, so the run waits")
+
+// refusalStops reports whether t's run waits because the conversation it goes on in had its latest turn refused. A task
+// that starts a new conversation for each run waits for none.
+func (c *Component) refusalStops(ctx context.Context, t Task) bool {
+	machine, sid := t.MachineID, t.SessionID
+	if !t.ContinuesSource() {
+		machine, sid = cmp.Or(t.RunMachineID, t.MachineID), t.RunSessionID
+	}
+	return sid != "" && !t.startsFresh() && c.host.RunWaits(ctx, machine, sid, true)
+}
+
 func (c *Component) addBusyHold(key [2]string, taskID string) {
 	c.busyMu.Lock()
 	defer c.busyMu.Unlock()

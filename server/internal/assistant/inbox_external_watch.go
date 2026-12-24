@@ -187,6 +187,14 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 			"resume_only":   true,
 			"client_msg_id": key,
 		}
+		if s.refusalStops(ctx, machine, string(watch.SessionID)) {
+			if s.queueRelay(string(watch.SessionID), relayMsg{From: string(watch.ID), FromTitle: firstNonEmpty(watch.Title, work.Title), Tool: noticeTool, Text: prompts.RenderExternalWatchWake(delivery),
+				At: now.UTC(), ContentTaint: &proto.ContentTaint{SourceClass: proto.TaintSourceInbox}}) == 0 {
+				return errors.New("the watch's message could not be queued")
+			}
+			s.publish(ctx)
+			return nil
+		}
 		s.noteExternalWatchWake(machine, string(watch.SessionID), watch.ID, now, triggeredAt)
 		err = s.call(ctx, machine, DeviceAssistantSend, params, nil)
 		if err == nil {

@@ -26,6 +26,7 @@ import (
 var (
 	titleTopic               = titleguard.Topic
 	cleanTitleNoise          = titleguard.CleanNoise
+	contextBlock             = titleguard.ContextBlock
 	cutRunes                 = titleguard.CutRunes
 	stripTitleThinking       = titleguard.StripThinking
 	firstTitleLine           = titleguard.FirstLine
@@ -800,5 +801,3 @@ func stripTitleKindEcho(kind, topic string) string {
 	}
 	return strings.TrimSpace(topic)
 }
-
-var contextBlock = lazyre.New(`(?s)<` + compat.ContextPattern() + `\b[^>]*>.*?</` + compat.ContextPattern() + `>`)

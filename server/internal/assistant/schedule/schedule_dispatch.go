@@ -373,6 +373,10 @@ func (s *Component) claimScheduledDispatch(ctx context.Context, w DelayedWait, r
 		s.rearmScheduledWait(ctx, claimed, true, err)
 		return proto.Session{}, err
 	}
+	if plan.run && restored && !w.Dispatch.RunManual && s.refusalStops(ctx, plan.task) {
+		s.rearmScheduledWait(ctx, claimed, true, errRefusalWaits)
+		return proto.Session{}, errRefusalWaits
+	}
 	if plan.run {
 		return s.dispatchClaimedScheduledRun(ctx, plan.task, claimed, token, restored)
 	}

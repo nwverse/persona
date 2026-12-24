@@ -21,7 +21,7 @@ import (
 
 func (s *Service) quietMessageRoutes() {
 	s.handle(assistantwire.RouteConversationQuietMessages, keptwatch.QuietMessageHandler(decodeBody, s.postQuietMessage))
-	s.handle(assistantwire.RouteConversationRelaysDeliver, keptwatch.DeliverHandler(s.deliverKeptRelays))
+	s.handle(assistantwire.RouteConversationRelaysDeliver, keptwatch.DeliverHandler(s.resumeUpdates))
 }
 
 func (s *Service) postQuietMessage(ctx context.Context, rawTargetID string, in assistantwire.QuietMessageRequest, caller keptwatch.QuietCaller) (assistantwire.QuietMessageReceipt, *keptwatch.QuietMessageError) {
@@ -126,6 +126,16 @@ func (h quietServiceHost) DeliverObserved(ctx context.Context, machine, targetID
 	})
 }
 func (h quietServiceHost) QueuedFor(targetID string) int { return h.s.queuedFor(targetID) }
+
+// resumeUpdates is the owner's "deliver now", also "Resume updates" after a safety refusal: then one turn may go in.
+func (s *Service) resumeUpdates(ctx context.Context, id string) (int, error) {
+	n, err := s.deliverKeptRelays(ctx, id)
+	if machine := s.conversationMachine(ctx, id, ""); err == nil && s.refusalCloses(ctx, machine, id) {
+		s.relays.refusals.Resume(id)
+		go s.drainConversations(machine, []string{id})
+	}
+	return n, err
+}
 
 // deliverKeptRelays moves a snapshot as one owner-requested notice, preserving the kept provenance block.
 func (s *Service) deliverKeptRelays(ctx context.Context, id string) (int, error) {
