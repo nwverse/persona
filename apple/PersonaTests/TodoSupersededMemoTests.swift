@@ -89,13 +89,18 @@ struct TodoSupersededMemoTests {
             #expect(store.supersededFailedStarts(now: now.addingTimeInterval(Double(i))).contains("f-notes"))
         }
         #expect(store.supersededWorkedOut == 1, "the same list and views: nothing worked out again")
+        // worked out later in a stretch, the set serves earlier moments of the same stretch too
+        _ = store.supersededFailedStarts(now: now.addingTimeInterval(90 * 60))
+        #expect(store.supersededWorkedOut == 2, "another stretch: worked out")
+        #expect(store.supersededFailedStarts(now: now.addingTimeInterval(61 * 60)).contains("f-index"))
+        #expect(store.supersededWorkedOut == 2, "an earlier moment of the same stretch: reused")
         #expect(store.todosRevision == revisions.0 && store.viewsRevision == revisions.1)
         #expect(!changed.value, "nothing a view reads changed")
 
         page.list?.append(todo("done-index", "Rebuild search index", done: 1))
         await store.refresh(api: api)
         #expect(store.supersededFailedStarts(now: now) == ["f-notes", "f-window", "f-index"])
-        #expect(store.supersededWorkedOut == 2)
+        #expect(store.supersededWorkedOut == 3)
     }
 
     @Test func theTasksStoreAsksOnlyForAListWithEachTodoOnce() async {

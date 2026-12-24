@@ -27,6 +27,7 @@ final class TodoStore {
         didSet {
             todosRevision &+= 1
             byID = Self.index(todos)
+            listsEachTodoOnce = byID.count == todos.count
             let q = QuietTasks(todos)
             if q != quiet { quiet = q } // read by the badges and the Mac's menu bar: told only when it changes
             let f = Self.taskFollowers(todos)
@@ -349,6 +350,7 @@ final class TodoStore {
         let initialIndex = Self.index(initial)
         todos = initial
         byID = initialIndex
+        listsEachTodoOnce = initialIndex.count == initial.count
         quiet = QuietTasks(initial)
         taskFollowers = Self.taskFollowers(initial) // as `todos`' didSet would, which a stored initial value skips
         lastPushed = initialIndex
@@ -449,8 +451,9 @@ final class TodoStore {
         return ids
     }
 
-    /// Whether `byID` holds every to-do of `todos` (no id twice): a set worked out from one is the other's too.
-    var listsEachTodoOnce: Bool { byID.count == todos.count }
+    /// Whether `byID` holds every to-do of `todos` (no id twice): a set worked out from one is the other's too. Kept with
+    /// the list and not observed: reading it from a view's `body` does not make the view follow `todos` as well as `byID`.
+    @ObservationIgnored private(set) var listsEachTodoOnce = true
 
     /// The To-dos badge (the drawer, the Mac's sidebar): the current assistant's open todos, quiet tasks left out (#1731,
     /// the main conversation tells about them). The list itself still has them.
