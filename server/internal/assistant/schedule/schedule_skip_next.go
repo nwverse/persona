@@ -83,6 +83,9 @@ func (t *Task) ConsumeOwnerSkip(l i18n.Lang) ScheduleRun {
 	if t.LastRun.Before(at) {
 		t.Started(at)
 		t.ended(RunSkipped, reason, at)
+	} else if t.Calendar() && t.calendarThrough().Before(at) {
+		// A later manual result still owns the displayed time and status.
+		t.CalendarCursor = &at
 	}
 	return ScheduleRun{
 		ID: "run_" + randomHex(4), Kind: t.Kind(), RefID: t.ID, Title: t.Label(), SpaceAtRun: new(t.Space),

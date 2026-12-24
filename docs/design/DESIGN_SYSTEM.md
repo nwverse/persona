@@ -1199,7 +1199,7 @@ existing overview list style.
 
 ### 3.4 Lists and rows
 
-**Deferred owner decisions (#21149).** Decisions marked `can_wait` remain immediately visible and counted in the existing owner-decision entry. The server uses Needs you placement while retaining the deferred urgency marker; delaying a briefing or notification never hides the decision. Reuse the current decision row and actions, without generating a second card or an additional push. A plain awaiting-reply row remains in Can wait.
+**Deferred owner decisions (#21149).** Decisions marked `can_wait` remain immediately visible and counted in the existing owner-decision entry. The server uses Needs you placement while retaining the deferred urgency marker; delaying a briefing or notification never hides the decision. Reuse the current decision row and actions, without generating a second card or an additional push. On the web, a row listed for a delivery that waits on the owner opens its held decision as that same card, in the tray and in the task's side panel (`web/src/lib/decision-card.ts`); Mark done never stands in for the answer. A plain awaiting-reply row remains in Can wait.
 
 **Prose-only Assistant questions (#21623).** Ordinary prose does not create a Needs you entry, card, count or push.
 The assistant alone receives optional guidance in its next live context to read the reply and use a structured
