@@ -230,7 +230,7 @@ func (s *Component) scheduledDispatchDecision(ctx context.Context, w DelayedWait
 	if !found || recorded || !cur.agentMode() {
 		return scheduledDispatchPlan{}, nil
 	}
-	if !d.matchesDefinition(cur) || !cur.occurrenceStart(!d.RunManual && cur.Calendar()).Equal(d.StartedAt) {
+	if !cur.occurrenceStart(!d.RunManual && cur.Calendar()).Equal(d.StartedAt) {
 		// Before StartedAt: crash happened before assistant.tasks persisted started(now), so runDue still owns it.
 		// After StartedAt: a newer run already started since this occurrence.
 		return scheduledDispatchPlan{}, nil
@@ -240,11 +240,16 @@ func (s *Component) scheduledDispatchDecision(ctx context.Context, w DelayedWait
 			// Every re-armed one-off belongs to runDue, including one already due during recovery.
 			return scheduledDispatchPlan{}, nil
 		}
+		if !d.matchesDefinition(cur) {
+			return scheduledDispatchPlan{}, nil
+		}
 		return scheduledDispatchPlan{run: true, task: cur}, nil
 	}
 	if !cur.Enabled {
 		return scheduledDispatchPlan{}, nil
 	}
+	// Terminal schedule boundaries settle as a visible skip even when the definition was edited meanwhile; the
+	// definition guard below only gates executing a stale occurrence, never recording its end.
 	if !cur.Until.IsZero() && !now.Before(cur.Until) {
 		return scheduledDispatchPlan{skip: true, skipReason: i18n.T(s.lang(ctx), "assistant-schedule.until"), skipEnded: true, task: cur}, nil
 	}
@@ -260,6 +265,9 @@ func (s *Component) scheduledDispatchDecision(ctx context.Context, w DelayedWait
 		if !cur.At.IsZero() && !cur.At.After(now) {
 			return scheduledDispatchPlan{skip: true, skipReason: i18n.T(s.lang(ctx), "assistant-schedule.missed"), task: cur}, nil
 		}
+	}
+	if !d.matchesDefinition(cur) {
+		return scheduledDispatchPlan{}, nil
 	}
 	return scheduledDispatchPlan{run: true, task: cur}, nil
 }
