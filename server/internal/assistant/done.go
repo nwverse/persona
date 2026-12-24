@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
-	"github.com/nwverse/persona/server/internal/transcript"
 	"io"
 	"net/http"
 	"slices"
@@ -245,58 +244,7 @@ func (s *Service) lastTwoTurns(ctx context.Context, machine, sid string) (earlie
 }
 
 func fetchLastTurns(ctx context.Context, s *Service, machine, sid string, turns int) ([]proto.Item, []proto.Item, error) {
-	var res struct {
-		Items      []proto.Item `json:"items"`
-		History    string       `json:"history"`
-		HasMore    bool         `json:"has_more"`
-		MoreBefore bool         `json:"more_before"`
-		More       bool         `json:"more"`
-	}
-	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	if err := s.call(cctx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "turns": turns}, &res); err != nil {
-		return nil, nil, err
-	}
-	items := resolveNeutralServerRestart(cctx, s, machine, sid, nil, res.Items, res.HasMore || res.MoreBefore || res.More, res.History)
-	earlier, last := splitLastTurn(items)
-	return earlier, last, nil
-}
-
-func pageHasMore(p historyPage) bool {
-	return p.More || p.HasMore != nil && *p.HasMore
-}
-
-// resolveNeutralServerRestart drops a trailing server-restart notice after a closed turn only
-// when the full session transcript (backfilling earlier pages if needed) and session row prove
-// nothing was running when the restart arrived.
-func resolveNeutralServerRestart(ctx context.Context, s *Service, machine, sid string, row *proto.Session, items []proto.Item, hasMore bool, history string) []proto.Item {
-	if !transcript.HasTrailingServerRestartNoticeAfterTurnEnd(items) {
-		return items
-	}
-	if row == nil {
-		if c, ok, err := s.readNodeSession(machine, sid); err == nil && ok {
-			row = &c
-		}
-	}
-	return transcript.ResolveNeutralServerRestart(ctx, items, hasMore, history, row, func(bctx context.Context, beforeSeq int) ([]proto.Item, bool, string, error) {
-		var earlier struct {
-			Items      []proto.Item `json:"items"`
-			History    string       `json:"history"`
-			HasMore    bool         `json:"has_more"`
-			MoreBefore bool         `json:"more_before"`
-			More       bool         `json:"more"`
-			Partial    bool         `json:"partial"`
-		}
-		if err := s.call(bctx, machine, DeviceSessionItems, map[string]any{
-			"session_id": sid, "turns": 10, "before_seq": beforeSeq, "lazy_images": true,
-		}, &earlier); err != nil {
-			return nil, false, "", err
-		}
-		if earlier.Partial {
-			return nil, false, "", errors.New("partial earlier transcript page")
-		}
-		return earlier.Items, earlier.HasMore || earlier.MoreBefore || earlier.More, earlier.History, nil
-	})
+	return turnread.FetchLastTurns(ctx, s, machine, sid, turns)
 }
 
 var splitLastTurn = turnread.SplitLastTurn

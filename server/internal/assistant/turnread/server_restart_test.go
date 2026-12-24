@@ -1,4 +1,4 @@
-package assistant
+package turnread_test
 
 import (
 	"context"
@@ -11,45 +11,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
-
-type pagedRestartHub struct {
-	fakeHub
-	all          []proto.Item
-	row          proto.Session
-	failBefore   bool
-	partialEarly bool
-	calls        atomic.Int32
-}
-
-func (h *pagedRestartHub) DeviceCall(_ context.Context, call assistantwire.DeviceCall) (json.RawMessage, error) {
-	if call.Method != DeviceSessionItems {
-		return nil, fmt.Errorf("unexpected method %s", call.Method)
-	}
-	h.calls.Add(1)
-	var p struct {
-		Turns     int `json:"turns"`
-		BeforeSeq int `json:"before_seq"`
-	}
-	_ = json.Unmarshal(call.Params, &p)
-	if p.BeforeSeq > 0 && h.failBefore {
-		return nil, errors.New("earlier page unavailable")
-	}
-	items, hasMore := testPageItems(h.all, p.Turns, p.BeforeSeq)
-	resp := map[string]any{
-		"items":    items,
-		"has_more": hasMore,
-		"history":  "h1",
-		"partial":  p.BeforeSeq > 0 && h.partialEarly,
-	}
-	return json.Marshal(resp)
-}
 
 func testPageItems(all []proto.Item, turns, beforeSeq int) ([]proto.Item, bool) {
 	before := all
@@ -201,7 +170,7 @@ func TestFetchLastTurnsNeutralServerRestartEndToEnd(t *testing.T) {
 		failBefore   bool
 		partialEarly bool
 		wantRefused  bool
-		wantCalls    int32 // 0 means don't assert
+		wantCalls    int32
 	}{
 		{"one_prompt_finished", onePrompt, false, false, false, 1},
 		{"two_prompts_user_finished", twoPromptsUser, false, false, false, 2},
@@ -215,19 +184,39 @@ func TestFetchLastTurnsNeutralServerRestartEndToEnd(t *testing.T) {
 		{"plural_subagents_both_reported_accepted", pluralBothDone, false, false, false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			hub := &pagedRestartHub{all: tc.all, row: baseRow, failBefore: tc.failBefore, partialEarly: tc.partialEarly}
-			devs := devices.New(devices.Options{})
-			s := New(Options{Hub: hub, Devices: devs})
-			t.Cleanup(s.Close)
+			var calls atomic.Int32
+			base := platformtest.NewBase(t)
+			base.SetSessions("box", baseRow)
+			base.HandleCalls(func(_ context.Context, _ string, method string, params any) (any, error) {
+				if method != assistantwire.DeviceSessionItems {
+					return nil, fmt.Errorf("unexpected method %s", method)
+				}
+				calls.Add(1)
+				raw, _ := json.Marshal(params)
+				var p struct {
+					Turns     int `json:"turns"`
+					BeforeSeq int `json:"before_seq"`
+				}
+				_ = json.Unmarshal(raw, &p)
+				if p.BeforeSeq > 0 && tc.failBefore {
+					return nil, errors.New("earlier page unavailable")
+				}
+				items, hasMore := testPageItems(tc.all, p.Turns, p.BeforeSeq)
+				return map[string]any{
+					"items":    items,
+					"has_more": hasMore,
+					"history":  "h1",
+					"partial":  p.BeforeSeq > 0 && tc.partialEarly,
+				}, nil
+			})
 
-			items, ok := s.lastTurnItems(t.Context(), "box", "agy-1")
-			if !ok {
-				t.Fatal("lastTurnItems returned ok=false")
+			_, items, err := turnread.FetchLastTurns(t.Context(), base, "box", "agy-1", 1)
+			if err != nil {
+				t.Fatalf("FetchLastTurns: %v", err)
 			}
-			if tc.wantCalls > 0 && hub.calls.Load() != tc.wantCalls {
-				t.Fatalf("RPC calls = %d, want %d", hub.calls.Load(), tc.wantCalls)
+			if tc.wantCalls > 0 && calls.Load() != tc.wantCalls {
+				t.Fatalf("RPC calls = %d, want %d", calls.Load(), tc.wantCalls)
 			}
-			// Find the closed turn end key from the full synthetic transcript (for the judged ledger).
 			endKey, endAt := "", time.Time{}
 			for _, it := range tc.all {
 				if it.Kind == "turn_duration" {
@@ -238,11 +227,15 @@ func TestFetchLastTurnsNeutralServerRestartEndToEnd(t *testing.T) {
 			_, refused := roundbind.ReviewNoNewWork(t.Context(), tRestart, nil, time.Time{}, 0, nil, nil, time.Time{}, nil, false, time.Time{},
 				false, true, false, true, true, "box", "agy-1", endKey, endAt, endAt, endAt.Add(time.Second), 0, false, 1,
 				func(int) (string, string, time.Time) { return "box", "agy-1", t0.Add(-time.Minute) },
-				func(context.Context, string) ([]proto.Session, map[string]bool, bool, error) { return []proto.Session{c}, nil, true, nil },
+				func(context.Context, string) ([]proto.Session, map[string]bool, bool, error) {
+					return []proto.Session{c}, nil, true, nil
+				},
 				func(string, string) (proto.Session, bool, error) { return c, true, nil },
 				func(string) bool { return true }, func(string) (uint64, time.Time) { return 1, t0 }, func(string) int { return 0 },
 				func(proto.Session) bool { return false }, func(proto.Session) bool { return false },
-				func(_ []proto.Session, c proto.Session) bool { return taskapp.AgentSettled(c, false, time.Time{}, false) },
+				func(_ []proto.Session, c proto.Session) bool {
+					return taskapp.AgentSettled(c, false, time.Time{}, false)
+				},
 				func(proto.Session) ([]proto.Item, bool, string, time.Time, bool, bool, bool, bool) {
 					k, e := transcript.LastTurnEndForSession(c, items)
 					return items, true, k, e, k != "", false, k != "" && taskapp.TurnEndInterrupted(items), false
@@ -257,7 +250,6 @@ func TestFetchLastTurnsNeutralServerRestartEndToEnd(t *testing.T) {
 			if refused != tc.wantRefused {
 				t.Fatalf("%s: ReviewNoNewWork refused=%v, want %v (open=%v, tail=%d)", tc.name, refused, tc.wantRefused, transcript.HasOpenTurn(items), len(items))
 			}
-			// Also verify IsIdleCompactionListEdge agrees with acceptance.
 			if _, compactOK := roundbind.IsIdleCompactionListEdge(items, tRestart.Add(500*time.Millisecond), true, endKey); compactOK == tc.wantRefused {
 				t.Fatalf("%s: IsIdleCompactionListEdge=%v, want %v", tc.name, compactOK, !tc.wantRefused)
 			}

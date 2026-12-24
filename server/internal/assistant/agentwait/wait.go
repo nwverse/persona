@@ -3,14 +3,13 @@ package agentwait
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // Target is the machine and session a wait watches: both "" while they are not known yet, an error when the
@@ -99,26 +98,7 @@ func Wait(ctx context.Context, base platform.Base, receipt, inputID string, wait
 		c, ok := base.Session(pollCtx, machine, session)
 		if ok {
 			result.AgentState = c.Status
-			items := transcript.ResolveNeutralServerRestart(pollCtx, page.Items, page.HasMore || page.MoreBefore || page.More, page.History, &c,
-				func(bctx context.Context, beforeSeq int) ([]proto.Item, bool, string, error) {
-					var earlier struct {
-						Items      []proto.Item `json:"items"`
-						History    string       `json:"history"`
-						HasMore    bool         `json:"has_more"`
-						MoreBefore bool         `json:"more_before"`
-						More       bool         `json:"more"`
-						Partial    bool         `json:"partial"`
-					}
-					if err := base.Call(bctx, machine, assistantwire.DeviceSessionItems, map[string]any{
-						"session_id": session, "turns": 10, "before_seq": beforeSeq, "lazy_images": true,
-					}, &earlier); err != nil {
-						return nil, false, "", err
-					}
-					if earlier.Partial {
-						return nil, false, "", errors.New("partial earlier transcript page")
-					}
-					return earlier.Items, earlier.HasMore || earlier.MoreBefore || earlier.More, earlier.History, nil
-				})
+			items := turnread.ResolveNeutralServerRestart(pollCtx, base, machine, session, &c, page.Items, page.HasMore || page.MoreBefore || page.More, page.History)
 			if state, reply, detail, found := Observe(items, inputID, c); found {
 				observed := Result{State: state, Reply: reply, Detail: detail}
 				observed.InputID, observed.Machine, observed.Session, observed.Link = inputID, machine, session, result.Link
