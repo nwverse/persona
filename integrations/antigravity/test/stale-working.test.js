@@ -825,3 +825,86 @@ test('a user message taking over an autonomous wake replaces the owner marker in
   assert.notEqual(fx.row()?.status, 'working', 'takeover owner must recover immediately after the child exits')
   assert.equal(ownerMark(fx), '20')
 })
+
+
+test('autonomous wake clears its owner after the complete export, before the idle window', async (t) => {
+  const fx = await setupSession(t, {
+    triggerStale: 'none',
+    summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+    promptPlan: [{ ...wakePromptPlan[0], wakeReply: 'Answer.', wakeExport: true }],
+    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 60_000 },
+  })
+  await startAutonomousWake(fx)
+  assert.match(ownerMark(fx), /^p:\d+:\d+$/, 'owner exists while the wake is active')
+  // The native summary advances past the exported reply while staying IDLE.
+  fx.setSummary('CASCADE_RUN_STATUS_IDLE', 9)
+
+  // The fake exports the complete reply immediately; retirement must not wait for the idle window.
+  await until('wake export retired without waiting for the idle window', () =>
+    fx.runtime.idle() && fx.row()?.status !== 'working' && ownerMark(fx) === '', SLOW)
+})
+
+test('stopping an autonomous wake clears the owner marker', async (t) => {
+  const fx = await setupSession(t, {
+    triggerStale: 'none',
+    summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+    promptPlan: wakePromptPlan,
+    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 60_000 },
+  })
+  await startAutonomousWake(fx)
+  assert.match(ownerMark(fx), /^p:\d+:\d+$/)
+
+  await fx.node.peer.call('session.interrupt', { session_id: SESSION })
+  await until('stopped wake retired', () => fx.runtime.idle() && fx.row()?.status !== 'working', SLOW)
+  assert.equal(ownerMark(fx), '', 'Stop must not leave a live-owner marker behind')
+})
+
+test('completed wake with a live child and a stale RUNNING summary still falls back to the quiet window', async (t) => {
+  const fx = await setupSession(t, {
+    triggerStale: 'none',
+    summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+    promptPlan: [{ ...wakePromptPlan[0], wakeReply: 'Answer.', wakeExport: true }],
+    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 60_000 },
+  })
+  const childPid = await startAutonomousWake(fx)
+  fx.setSummary('CASCADE_RUN_STATUS_IDLE', 9)
+  // The wake exported and retired while its agy child stays alive; the native DB misreports RUNNING.
+  await until('wake export retired', () => fx.runtime.idle() && ownerMark(fx) === '', SLOW)
+  const transcriptPath = join(fx.brainDir, '.system_generated', 'logs', 'transcript_full.jsonl')
+  const staleAt = new Date(Date.now() - 25 * 60_000)
+  utimesSync(transcriptPath, staleAt, staleAt)
+  fx.setSummary('CASCADE_RUN_STATUS_RUNNING', 20, staleAt.toISOString())
+
+  // The old child is still alive after the companion restart, but without an owner record the quiet-window
+  // fallback must still recover instead of being suppressed by the live-child owner branch.
+  await fx.restart({ isPidDead: (pid) => (pid === childPid ? false : isPidDead(pid)) })
+  assert.notEqual(fx.row()?.status, 'working', 'completed wake must not suppress the stale-window fallback')
+})
+
+test('an autonomous wake with a policy refusal follow-up keeps the owner until the follow-up turn owns it', async (t) => {
+  const fx = await setupSession(t, {
+    triggerStale: 'none',
+    summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+    promptPlan: [
+      { toolStart: true, export: true, reply: 'First answer.', stopReason: 'end_turn', wakeOnFile: 'trigger-wake', wakeAskPermission: true, wakeExport: true },
+      { export: true, reply: 'Follow-up answer.', stopReason: 'end_turn' },
+    ],
+    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 300 },
+  })
+  fx.node.resolve = () => ({ allow: false, message: 'Use the saved report instead.', reason: 'readonly_write', answered_by: 'assistant' })
+  await fx.node.peer.call('session.send', { session_id: SESSION, text: 'Go', assistant: true })
+  await until('foreground finished before wake', () => fx.runtime.idle() && fx.row()?.status !== 'working', SLOW)
+  writeFileSync(join(fx.home, 'trigger-wake'), '')
+  await until('wake permission reached the hub', () => fx.node.asked.length > 0, SLOW)
+  fx.setSummary('CASCADE_RUN_STATUS_IDLE', 9)
+  await until('wake turn retired into the follow-up', () =>
+    fx.calls().filter((c) => c.method === 'session/prompt').length >= 2, SLOW)
+
+  // The automatic follow-up is a new user-like turn; while it is in flight the marker must stay live-owned.
+  await until('policy follow-up prompt dispatched', () =>
+    fx.calls().filter((c) => c.method === 'session/prompt').length >= 2, SLOW)
+  assert.match(ownerMark(fx), /^p:\d+:\d+$/, 'follow-up turn must not lose the live owner marker')
+  // The follow-up is a normal user turn: its own completion settles the marker (step mark if native stays RUNNING).
+  await until('follow-up turn finished', () => fx.runtime.idle(), SLOW)
+  assert.doesNotMatch(ownerMark(fx), /^p:\d+:\d+$/, 'finished follow-up leaves no owner residue')
+})
