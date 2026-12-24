@@ -1,0 +1,282 @@
+package integration_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"pgregory.net/rapid"
+
+	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	w "github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+// runsNode is a computer whose Agents the test moves.
+type runsNode struct {
+	cardsNode
+	during *buildHook
+	mu     sync.Mutex
+	rows   map[string]proto.Session
+}
+
+func (n *runsNode) list() []proto.Session {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := []proto.Session{{SessionID: "dir_example", Title: "Chat", Assistant: true, State: proto.StateIdle}}
+	for _, row := range n.rows {
+		out = append(out, row)
+	}
+	return out
+}
+
+func (n *runsNode) DeviceCall(ctx context.Context, call w.DeviceCall) (json.RawMessage, error) {
+	if call.Method != w.DeviceSessionsList {
+		return n.cardsNode.DeviceCall(ctx, call)
+	}
+	reply, err := json.Marshal(map[string]any{"sessions": n.list()})
+	n.during.at("the runs were read") // the answer is from before
+	return reply, err
+}
+
+// buildHook does something once, at one moment of the next build of a list.
+type buildHook struct {
+	mu     sync.Mutex
+	moment string
+	do     func()
+}
+
+var buildMoments = []string{"the states are read", "the runs were read", "the runs are on the rows"}
+
+func (h *buildHook) set(moment string, do func()) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.moment, h.do = moment, do
+}
+
+// waiting says whether the moment is still to come.
+func (h *buildHook) waiting() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.do != nil
+}
+
+func (h *buildHook) at(moment string) {
+	h.mu.Lock()
+	do := h.do
+	if h.moment != moment {
+		do = nil
+	}
+	if do != nil {
+		h.do = nil
+	}
+	h.mu.Unlock()
+	if do != nil {
+		do()
+	}
+}
+
+// runsStore counts the lists that are built and has their moments.
+type runsStore struct {
+	workspaceReadStore
+	during *buildHook
+}
+
+func (s *runsStore) ListTodoStateChanges(ctx context.Context, ids []string, known map[string]string) (map[string]db.TodoStateRow, map[string]string, error) {
+	s.during.at("the states are read")
+	return s.workspaceReadStore.ListTodoStateChanges(ctx, ids, known)
+}
+
+func (s *runsStore) TodoRolePipelines(ctx context.Context, ids []string) ([]*db.TodoRolePipelineRow, error) {
+	s.during.at("the runs are on the rows") // which these come after
+	return s.workspaceReadStore.TodoRolePipelines(ctx, ids)
+}
+
+// runsReader reads the task list of a manager whose Agents move, on fake time that starts now: what a change of the runs
+// sets off waits a second.
+type runsReader struct {
+	t     *testing.T
+	node  *runsNode
+	svc   *assistant.Service
+	store *runsStore
+	do    func(method, target, body, role string) *httptest.ResponseRecorder
+}
+
+// withRuns has two waiting and three working tasks; run_1 works for todo_003, run_2 for none.
+func withRuns(t *testing.T, test func(r *runsReader)) {
+	t.Helper()
+	now := time.Now()
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Until(now)) // the database's own clock is the real one
+		during := &buildHook{}
+		r := &runsReader{t: t, node: &runsNode{during: during, rows: map[string]proto.Session{}}}
+		r.svc = cardsManagerOn(t, 2, 3, r.node, func(store *repositorystore.Store) assistant.Store {
+			r.store = &runsStore{workspaceReadStore: workspaceReadStore{Store: store}, during: during}
+			return r.store
+		})
+		r.do = asRole(r.svc)
+		r.move("run_1", "works")
+		r.move("run_2", "works")
+		if res := r.do(http.MethodPut, "/api/v1/tasks/todo_003/agents/server/run_1", "{}", "full"); res.Code != http.StatusOK {
+			t.Fatalf("link: %d %s", res.Code, res.Body)
+		}
+		time.Sleep(time.Minute) // what the writes set off is over
+		test(r)
+		time.Sleep(time.Minute)
+	})
+}
+
+var runMoves = []string{"works", "asks", "rests", "is gone"}
+
+// set has the Agent id do something; the manager is not told.
+func (r *runsReader) set(id, what string) {
+	at := time.Now().UTC()
+	row := proto.Session{SessionID: id, Title: "Agent " + id, Status: proto.StatusWorking, State: proto.StateWorking, StateSince: at, UpdatedAt: at, Activity: "a step at " + at.String()}
+	switch what {
+	case "asks":
+		row.Status, row.State, row.PendingInteractions, row.Asks = proto.StatusBlocked, proto.StateNeedsYou, 1, "Which one?"
+	case "rests":
+		row.Status, row.State, row.Activity = proto.StatusIdle, proto.StateIdle, ""
+	}
+	r.node.mu.Lock()
+	defer r.node.mu.Unlock()
+	if r.node.rows[id] = row; what == "is gone" {
+		delete(r.node.rows, id)
+	}
+}
+
+func (r *runsReader) tell() {
+	r.svc.SessionsChanged(context.Background(), w.DeviceSessions{MachineID: "server", Sessions: r.node.list()})
+}
+
+func (r *runsReader) move(id, what string) { r.set(id, what); r.tell() }
+
+func (r *runsReader) read(target, role string) string {
+	res := r.do(http.MethodGet, target, "", role)
+	if res.Code != http.StatusOK {
+		r.t.Errorf("%s: %d %s", target, res.Code, res.Body)
+	}
+	return res.Body.String()
+}
+
+// anew is the phone's list worked out for this read alone: no list is kept for a caller that is not the owner's own app.
+func (r *runsReader) anew() string { return r.read(phoneTasksRead, "readonly") }
+
+// refresh says how many lists each of the page's two reads builds.
+func (r *runsReader) refresh() string {
+	built := func(target string) int32 {
+		before := r.store.builds.Load()
+		r.read(target, "full")
+		return r.store.builds.Load() - before
+	}
+	return fmt.Sprintf("%d+%d", built(openTasksRead), built(closedTasksRead))
+}
+
+// A refresh of the page builds the list once also while an Agent works, which changes the runs most seconds. The list is
+// good until the runs change again, whether that is while it is built or later.
+func TestListBuiltWhileRunsChangeIsKept(t *testing.T) {
+	withRuns(t, func(r *runsReader) {
+		check := func(what string, want ...string) {
+			t.Helper()
+			for i, want := range want {
+				if got := r.refresh(); got != want {
+					t.Errorf("%s, refresh %d: lists built %s, want %s", what, i+1, got, want)
+				}
+			}
+		}
+		check("nothing changed", "1+0", "0+0")
+		for _, id := range []string{"run_1", "run_2"} {
+			r.move(id, "works")
+			check(id+" went on", "1+0", "0+0")
+			time.Sleep(900 * time.Millisecond)
+			check(id+" went on 900 ms ago", "0+0")
+			r.move(id, "works")
+			check(id+" went on once more", "1+0", "0+0")
+			time.Sleep(200 * time.Millisecond)
+			check(id+"'s first step was looked at", "0+0")
+			time.Sleep(time.Minute)
+			check(id+" went on a minute ago", "0+0")
+		}
+		for _, moment := range buildMoments {
+			r.move("run_1", "works")
+			r.store.during.set(moment, func() { r.move("run_2", "works") })
+			check("a run changed when "+moment, "1+1", "0+0")
+			time.Sleep(time.Minute)
+		}
+	})
+}
+
+// Whatever the runs do, and whenever, a read of the kept list answers what a list built for it alone does.
+func TestKeptTaskListIsTheOneBuiltAnew(t *testing.T) {
+	withRuns(t, func(r *runsReader) {
+		titles := 0
+		rapid.Check(t, func(rt *rapid.T) {
+			same := func(what, got string) {
+				if want := r.anew(); got != want {
+					rt.Fatalf("%s: the list read is\n%s\nbuilt anew it is\n%s", what, got, want)
+				}
+			}
+			r.move("run_1", "works")
+			time.Sleep(time.Minute)
+			untold := 0
+			for range rapid.IntRange(2, 9).Draw(rt, "steps") {
+				id, what := rapid.SampledFrom([]string{"run_1", "run_1", "run_2"}).Draw(rt, "run"), rapid.SampledFrom(runMoves).Draw(rt, "does")
+				switch step := rapid.SampledFrom([]string{"move", "move", "move while building", "tell late", "wait", "wait", "write", "two reads"}).Draw(rt, "step"); step {
+				case "move":
+					r.move(id, what)
+				case "move while building": // the read itself may tell the state before or after
+					moment := rapid.SampledFrom(buildMoments).Draw(rt, "when")
+					if rapid.Bool().Draw(rt, "after another") {
+						r.move("run_2", "works")
+					}
+					before := r.anew()
+					r.store.during.set(moment, func() { r.move(id, what) })
+					got := r.read(phoneTasksRead, "full")
+					missed := r.store.during.waiting()
+					r.store.during.set("", nil)
+					if after := r.anew(); untold == 0 && got != before && (missed || got != after) {
+						rt.Fatalf("a run changed when %s: the list read is\n%s\nbefore it was\n%s\nafter it\n%s", moment, got, before, after)
+					}
+				case "tell late": // the manager hears of it within two seconds, and answers what it knows until then
+					r.set(id, what)
+					untold++
+					time.AfterFunc(time.Duration(rapid.IntRange(1, 2000).Draw(rt, "ms"))*time.Millisecond, func() { r.tell(); untold-- })
+				case "wait":
+					time.Sleep(rapid.SampledFrom([]time.Duration{time.Millisecond, 500 * time.Millisecond, 999 * time.Millisecond, time.Second,
+						1001 * time.Millisecond, 1100 * time.Millisecond, 3 * time.Second, time.Minute, 25 * time.Hour}).Draw(rt, "for"))
+					synctest.Wait()
+				case "write":
+					titles++
+					if res := r.do(http.MethodPatch, "/api/v1/tasks/todo_003", fmt.Sprintf(`{"title":"Title %d"}`, titles), "full"); res.Code != http.StatusOK {
+						rt.Fatalf("write: %d %s", res.Code, res.Body)
+					}
+				case "two reads":
+					var got [2]string
+					var reads sync.WaitGroup
+					for i := range got {
+						reads.Go(func() { got[i] = r.read(phoneTasksRead, "full") })
+					}
+					reads.Wait()
+					if untold == 0 {
+						same("the first of two reads at once", got[0])
+						same("the second of two reads at once", got[1])
+					}
+				}
+				if got := r.read(phoneTasksRead, "full"); untold == 0 {
+					same("after the step", got)
+				}
+			}
+			time.Sleep(3 * time.Second)
+			synctest.Wait()
+			same("at the end", r.read(phoneTasksRead, "full"))
+		})
+	})
+}

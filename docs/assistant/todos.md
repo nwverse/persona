@@ -356,6 +356,10 @@ builds the list once at most, unless something changes between the two reads. A 
 them, and the next read lets go of them. Until then they can hold up to four copies of closed tasks' notes, beside the
 limits of "Older closed tasks".
 
+An Agent at work changes the runs most seconds, and the manager looks at such a change a second later, together with the
+rest (`todoViewSettle`). A list built after the change shows it already and is kept (#40764). A change that comes while
+a list is built, or later, ends the list until it has been looked at, as does a look that finds a task's row different.
+
 **Older closed tasks (#36104, #39522).** The manager's book holds every to-do, but of a task that closed more than seven
 days before the manager started it holds only a header: its notes, reviews and brief stay in the database. A list reads
 them there for all such tasks at once. What was read is kept, decoded, for the next list: up to 32 MiB of notes and
