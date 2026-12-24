@@ -1783,7 +1783,7 @@ describe("covered and superseded hand-offs (#21809)", () => {
     };
     const narrowFailedTodos: Todo[] = [
       { id: "todo_idle_failed", title: "Idle failed start", origin: conversation, plan_id: plan.id, created_at: at, updated_at: at, done_at: at, phase: "idle", idle: { reason: "start_failed", since: at } },
-      { id: "todo_retry_failed", title: "Retry needed start", origin: conversation, plan_id: plan.id, created_at: at, updated_at: at, done_at: at, phase: "needs_you", needs: { kind: "retry", label: "Retry" } },
+      { id: "todo_retry_failed", title: "Retry needed start", origin: conversation, plan_id: plan.id, created_at: at, updated_at: at, done_at: at, phase: "needs_you", needs: { kind: "retry" } },
     ];
     getFeedState().plans[plan.id] = plan;
     await show({ id: "ev-narrow-failed", conversation, at, kind: "plan", ref: plan.id }, narrowFailedTodos, []);
