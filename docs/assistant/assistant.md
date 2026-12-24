@@ -781,7 +781,10 @@ user is cleared. Explicit structured asks are unaffected.
 Decision rights apply before either wait mode publishes a card. Internal execution questions name
 `decision_scope: "internal"` and actively wake their designated supervisor. Owner-only questions supply `why_owner`
 or `owner_action`; a personal unlock uses `owner_action: "personal_unlock"`, without asking for the credential itself.
-Calls with no decision-right metadata are rejected for clarification. Both modes keep that metadata in `ToolInput`;
+A call that says neither is not refused: it is the owner's in a turn the owner started in their own chat, and internal
+anywhere else (`docs/assistant/unified-entry.md`, "Asks go to the supervisor first (#3589)"). When it is read as
+internal, what the tool returns says so, and that a question only the owner can decide is taken back and asked once
+more with its reason. Both modes keep that metadata in `ToolInput`;
 asynchronous records restore the same routing after restart. Supervisor answers are attributed to the assistant in
 the receipt, never to the owner. An internal cancellation or expiry returns unanswered and takes no default or
 owner to-do. The owner-card lifecycle below applies to questions explicitly addressed to the owner.
@@ -2606,7 +2609,7 @@ operation then read as accepted and the bubble waited for the transcript and wen
   waiting quiet messages stays fail-closed. Nothing is guessed from
   the words: only the explicit argument decides. A `quote` (the owner's request) always wakes, so the two together are
   refused. While kept, a user-facing message shows above the composer (`queuedRelays`) and disappears once consumed.
-  Internal-only relays (the card ledger and non-owner card routing notes) stay in the delivery state but are not listed.
+  Internal-only relays (the card ledger, non-owner card routing notes, and supervision messages) stay in the delivery state but are not listed.
 - **External quiet bookkeeping notes** (#22439, `server/internal/assistant/quiet_messages.go`). External sessions,
   local scripts (`personad quiet-send` over `node.sock` `conversation.quiet_send`, `docs/integrations/script-cli.md`),
   full devices, and extensions or scoped tokens explicitly granted `conversations.quiet_write` can leave short
@@ -3327,7 +3330,7 @@ Assistant MCP tools (`assistant/conversations.go`, descriptions `prompts/mcp/ass
   - **A failed turn is a failure** (#4669): the node makes a Claude turn whose result is `is_error`, or whose whole answer is an auth / upstream error line (`assistantwire.ErrorOnlyText`, sharing `AuthErrorWords` with the triage's `userErrorWords` in `assistant/models/turn_error.go`), the session's `turn_error`: the apps show it failed, the push is ⚠️ and goes out however quick the turn was, and the hub logs `assistant <id>: turn failed (launcher …, kind …, code …)` without the error's words.
   - **Queue while running**: if target is running, already queued, or the owner is talking in it, persist in hub settings `assistant.relay` (survives restart), displayed above the input like typed queues
     (session `queued`). After its turn ends (no longer working), hub sends one at a time, by rank ("Messages from the system wait for the owner"). Don't write into running processes: Codex merges through `turn/steer`, not queueing.
-    They come after the user's own queued messages, and `queued_relayed` counts them: the apps only show and copy them.
+    They come after the user's own queued messages, and `queued_relayed` counts them: the apps only show and copy them. Internal-only relays and supervision messages stay in the delivery queue and drain normally once idle, but are omitted from `queued` and `queued_relayed`.
   - **A queued send in doubt (#10690) and direct supervision confirmation (#12567).** The manager saves the attempt time before sending. If the answer is lost or
     the manager stops, it checks the most recent three turns for the relay before sending again. It makes up to
     three checks, each with a 15-second timeout, and waits 10 seconds between checks. A match removes the relay

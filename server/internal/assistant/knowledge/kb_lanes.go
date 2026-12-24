@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kb/heavydisk"
 )
 
 // The knowledge base's background work runs in lanes (#4247), each in its own goroutine, so one lane's slow step (a
@@ -205,6 +206,14 @@ func (c *Component) kbCompressionLane(ctx context.Context, e *kb.Engine, scans *
 	if scans.writer == writer && !scans.due(now) {
 		return
 	}
+	// The full chat scan takes the same heavy-disk lock the archive scan held upstream (kb_heavy_disk.go): a host
+	// tool (backup/snapshot) holding it defers this pass, and because ran is not called the scan stays due.
+	session, ok := c.beginHeavyDisk(ctx, e, kbHeavyScan, true)
+	if !ok {
+		return
+	}
+	defer session.End()
+	ctx = heavydisk.WithSession(ctx, session)
 	scans.writer = writer
 	scans.ran(now, c.compressChats(ctx, e, writer, scans))
 }
@@ -274,6 +283,14 @@ type kbProjectScans struct {
 func (c *Component) kbProjectUpkeep(ctx context.Context, e *kb.Engine, scans *kbProjectScans) {
 	now := time.Now()
 	if scans.due(now) {
+		// The full project scan takes the same heavy-disk lock as chat compression (kbHeavyScan): a host tool holding
+		// it defers the scan and it stays due because ran is not called.
+		session, ok := c.beginHeavyDisk(ctx, e, kbHeavyScan, true)
+		if !ok {
+			return
+		}
+		defer session.End()
+		ctx = heavydisk.WithSession(ctx, session)
 		more := false
 		c.guarded(ctx, func() { more = e.RefreshProjects(ctx, kbRefreshProjectsMax) >= kbRefreshProjectsMax })
 		// A finished source can close a quiet project, unless an unfinished to-do keeps it open (#9427).
@@ -368,7 +385,22 @@ func (c *Component) kbIndexLane(ctx context.Context, e *kb.Engine, r *kbIndexRun
 	if !wanted && since < policy.indexEvery {
 		return false
 	}
-	stats, err := e.UpdateSearchIndex(ctx)
+	// The run holds the heavy-disk lock (kb_heavy_disk.go): a host tool holding it defers the run, which stays due. The
+	// run gives the lock back while it waits out pressure; a host tool that took it meanwhile ends the run early, as
+	// a deferral that keeps the batches it published and records no failure backoff.
+	session, ok := c.beginHeavyDisk(ctx, e, kbHeavyIndex, false)
+	if !ok && ctx.Err() == nil {
+		return false
+	}
+	defer session.End() // a panic in the update, recovered by RunLane, must not leak this process's share
+	// A stopped manager still goes through the update, which returns at its first check without touching the disk:
+	// the run is neither done nor failed, as before the lock.
+	stats, err := e.UpdateSearchIndex(heavydisk.WithSession(ctx, session))
+	session.End()
+	if errors.Is(err, heavydisk.ErrBusy) {
+		c.heavyDisk.yield(c.kbLogf(), kbHeavyIndex, "lock_held")
+		return true
+	}
 	r.last = time.Now()
 	switch {
 	case err != nil && (ctx.Err() != nil || errors.Is(err, memorypurge.ErrRevoked)): // shutdown or a purge stopped the run

@@ -315,6 +315,7 @@ type todoBook struct {
 	workCache           convworkapply.Cache
 	indexCache          fleetinventory.TodoIndexCache
 	cutoffs             fleetstate.CutoffIndex[Todo] // supersededCutoffs, between changes
+	marks               taskapp.SomedayMarks         // when each Someday mark was last written (todo_marks.go)
 	todos               map[string]*Todo
 	childrenByTodo      todoMembership
 	closedByRelation    todoMembership
@@ -625,6 +626,7 @@ func (s *Service) todosChanged(ctx context.Context) {
 	s.bumpTodoOverlapVersion()
 	s.todoRevisionChanged() // seen/restored/Someday come through here too, without moving updated_at
 	s.todoChangedSoon()
+	s.fleet.told.Changed(toldHost{s})
 	s.remindSoon()        // a reminder set, moved or done (todo_plan.go)
 	s.boardChanged()      // a to-do closed, reopened or gone leaves "Please verify"
 	s.interruptsSoon()    // an interrupted receipt of it may read cancelled, rerouted or done now (interruptions.go)
@@ -1190,6 +1192,14 @@ func (s *Service) todosWhere(ctx context.Context, conversation string, keep func
 		return !isAskTodo(t.ID) && (conversation == "*" && taskapp.WildcardTracked(t.Origin, t.Supervision != nil) || conversation != "*" && t.Origin == conversation) && (keep == nil || keep(t))
 	})
 	return list
+}
+
+func trackedTodoHeaders(b *todoBook, keep func(*Todo) bool) []Todo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return records.SelectLocked(b.todos, nil, func(t *Todo) bool {
+		return !isAskTodo(t.ID) && taskapp.WildcardTracked(t.Origin, t.Supervision != nil) && (keep == nil || keep(t))
+	}, func(t *Todo) (Todo, bool) { return copyTodoLocked(t), true })
 }
 
 // todoView is todo id as the apps get it.
