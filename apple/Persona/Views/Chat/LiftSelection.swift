@@ -116,7 +116,7 @@ private struct SelectableInLift: ViewModifier {
                         // knob over the first line or under the last is in it, to be dragged.
                         let reach = Theme.Lift.handleReach
                         let drawn = drawn
-                        LiftTextView(text: source(drawn.text), words: words, parts: drawn.parts, select: select, menu: menu,
+                        LiftTextView(text: source(drawn.text, parts: drawn.parts), words: words, parts: drawn.parts, select: select, menu: menu,
                                      place: place, segments: shown.segments)
                             .frame(width: geo.size.width + 2 * reach, height: geo.size.height + 2 * reach)
                             .offset(x: -reach, y: -reach)
@@ -141,15 +141,26 @@ private struct SelectableInLift: ViewModifier {
         return entry.selectable(parts: parts ?? [])
     }
 
-    /// The words as the chat draws them: a reply's paths that are there, written as code, are linked as words in the
-    /// body's font, not as code (`LinkedMarkdown.linkable`, `PathMarkdown.linked(plainCode:)`), and so laid out here.
-    private func source(_ text: String) -> String {
+    /// The words as the chat draws them: a file that is there is its name after its icon's place, in the body's font where
+    /// it was written as code (`LinkedMarkdown`, `PathText`), and so laid out here.
+    private func source(_ text: String, parts: [Int]) -> String {
         #if os(iOS)
-        guard case .reply = words, let scope else { return text }
-        let paths = PathMarkdown(text)
-        let there = LinkedMarkdown.linkable(paths, model: model, scope: scope)
-        guard !there.isEmpty else { return text }
-        return paths.linked(plainCode: true) { there.contains($0) }.markdown
+        guard case .reply = words else {
+            return PathText.linked(text, PathRefs.find(in: text), web: true, link: .clear, model: model, scope: scope, pin: nil).map { String($0.words.characters) } ?? text
+        }
+        guard let scope else { return text }
+        let all = PathMarkdown(text).nameable
+        // Each part of a long answer by itself, as its row draws it.
+        let lines = text.components(separatedBy: "\n"), starts = parts.filter { $0 > 0 && $0 < lines.count }
+        return zip([0] + starts, starts + [lines.count]).map { from, to in
+            let part = lines[from..<max(from, to)].joined(separator: "\n"), paths = PathMarkdown(part)
+            let there = LinkedMarkdown.linkable(paths, model: model, scope: scope)
+            guard !there.isEmpty else { return part }
+            let drawn = LinkedMarkdown.settled(there, model: model, scope: scope, pin: nil)
+            let names = LinkedMarkdown.names(paths, among: all).filter { drawn.contains($0.key) && model?.filePresence.kind($0.key, in: scope) == .file }
+            return paths.linked(plainCode: true, names: names, marks: drawn.contains, asCode: { !drawn.contains($0) }) { there.contains($0) }.markdown
+        }
+        .joined(separator: "\n")
         #else
         return text
         #endif
@@ -1215,7 +1226,9 @@ enum ReplyText {
     static func plain(_ text: String, look: Look) -> NSAttributedString {
         let style = NSMutableParagraphStyle()
         style.lineSpacing = look.size * ReplyMetrics.lineSpacing
-        return NSAttributedString(string: text, attributes: [.font: look.body, .foregroundColor: look.color, .paragraphStyle: style])
+        let out = NSMutableAttributedString(string: text, attributes: [.font: look.body, .foregroundColor: look.color, .paragraphStyle: style])
+        copyNoIcons(out)
+        return out
     }
 
     /// A reply laid out for `width` (what a table's picture is drawn at). parts: the lines its parts start on, for an
@@ -1262,6 +1275,16 @@ enum ReplyText {
             s.replaceCharacters(in: r, with: String(InlineCodeGap.thin))
             s.addAttribute(.replySource, value: "", range: r)
             r = text.range(of: mark, range: NSRange(location: NSMaxRange(r), length: text.length - NSMaxRange(r)))
+        }
+    }
+
+    /// The places of the icons before linked files (`PathMarkdown.mark`) keep their room and copy as nothing.
+    static func copyNoIcons(_ s: NSMutableAttributedString) {
+        let text = s.mutableString
+        var r = text.range(of: PathMarkdown.mark)
+        while r.location != NSNotFound {
+            s.addAttribute(.replySource, value: "", range: r)
+            r = text.range(of: PathMarkdown.mark, range: NSRange(location: NSMaxRange(r), length: text.length - NSMaxRange(r)))
         }
     }
 
@@ -1684,6 +1707,7 @@ enum ReplyText {
             // Blank lines at the start or the end of the reply take no part.
             while out.length > 0, out.string.hasSuffix("\n") { out.deleteCharacters(in: NSRange(location: out.length - 1, length: 1)) }
             ReplyText.unmarkGaps(out)
+            ReplyText.copyNoIcons(out)
             return out
         }
 
