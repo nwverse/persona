@@ -91,7 +91,7 @@ func (d handoffDeps) StopSession(ctx context.Context, id string, onlyIdle bool) 
 func (d handoffDeps) Terminal(ctx context.Context, kind, launcher string) bool {
 	_, engine := engineRuntimes[cmp.Or(kind, d.n.defaultKind())]
 	runtime, _ := d.n.startRuntimeIn(withStartHost(ctx, kind), launcher)
-	return !engine && runtime == nil && !isDesktopLauncher(launcher) && !isCodexAppLauncher(launcher) && !proto.IsExternalLauncher(launcher)
+	return !engine && runtime == nil && launcherAgentType(launcher) != cursorAgent && !isDesktopLauncher(launcher) && !isCodexAppLauncher(launcher) && !proto.IsExternalLauncher(launcher)
 }
 
 // SessionFolder is the folder a session was started in, also one that has another id since.

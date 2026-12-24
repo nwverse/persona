@@ -1200,3 +1200,37 @@ func TestAnAddressThatDoesNotParseIsNotShown(t *testing.T) {
 		t.Error("the refusal shows the sign-in")
 	}
 }
+
+func TestAFolderThatCannotBeReadDoesNotKeepTheCopyOpen(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	_, done, _ := r.admit("session.start", map[string]any{"cwd": tree})
+	done("s1", false)
+	r.workDeps.live["s1"] = tree
+	// What cannot be done to another account's folder, played by a copy that cannot be renamed.
+	dir := r.work.dir(sideWork, testID)
+	if os.Getuid() == 0 || os.Chmod(dir, 0o500) != nil {
+		t.Skip("the permission does not hold here")
+	}
+	defer os.Chmod(dir, 0o700)
+	if _, err := r.work.Shut(t.Context(), wire.CodeHandoffSealRequest{ID: testID}); err == nil {
+		t.Fatal("the rename went through")
+	}
+	if !slices.Equal(r.workDeps.stopped, []string{"s1"}) {
+		t.Errorf("stopped %v", r.workDeps.stopped)
+	}
+	r.refusedStart("after a revocation that got stuck", "session.start", map[string]any{"cwd": tree})
+}
+
+func TestAMessageDoesNotWakeASecondSession(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	_, done, _ := r.admit("session.start", map[string]any{"cwd": tree})
+	done("s1", false)
+	if _, _, err := r.admit("session.send", map[string]any{"session_id": "s1"}); err != nil {
+		t.Errorf("the one session cannot be woken: %v", err)
+	}
+	r.workDeps.live["s2"] = tree
+	_, _, err := r.admit("session.send", map[string]any{"session_id": "s1"})
+	wantCode(t, err, wire.CodeHandoffDenied)
+}

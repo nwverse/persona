@@ -61,7 +61,7 @@ files and links that leave the folders are refused.
 
 ## What comes back
 
-The copy is closed to its sessions, renamed and made read-only before it is read. The Agent that returned it may finish its
+The copy is closed to its sessions, renamed and made read-only (not on Windows) before it is read. The Agent that returned it may finish its
 turn and is then stopped. The node looks at the content once more before it deletes. A program that
 still has a file open, or changes the permissions back, could lose what it writes in the moment between. The source node checks the return against its own record:
 task, computers, commit, manifest hash, package hash, each file's hash and size, the folders, and each path (no `..`,
@@ -100,7 +100,7 @@ on each node for 30 days, so a repeated deletion gets the same answer.
 A node announces `code_handoff_v1`; the manager refuses to use one that does not. Turning the feature off stops new
 handoffs; those that exist can still be returned, closed and deleted.
 
-Not supported yet: Agents that run in another program than a terminal, switching the engine of a session in a copy, sending from a worktree Persona manages for a task (send from your own checkout), a third computer, several returns of one handoff, computers of another manager, and phone screens.
+Not supported yet: Agents that run in another program than a terminal (Cursor included), switching the engine of a session in a copy, sending from a worktree Persona manages for a task (send from your own checkout), a third computer, several returns of one handoff, computers of another manager, and phone screens.
 
 Code: `server/internal/repositorywire/code_handoff.go` (contract), `server/internal/node/workspace/codehandoff` (both
 nodes' sides), `server/internal/devices/codehandoff` (the manager), `server/internal/assistant/filetransfer` (the tool).

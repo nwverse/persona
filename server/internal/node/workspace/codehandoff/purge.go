@@ -1,6 +1,7 @@
 package codehandoff
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io/fs"
@@ -43,12 +44,15 @@ func (k *Keeper) Shut(ctx context.Context, req wire.CodeHandoffSealRequest) (*wi
 		r.Phase = wire.CodeHandoffSealed
 		return k.state(r), k.save(r)
 	}
-	// Closed first: from here on every start and message is refused, also when a session does not end at once.
+	// Closed first: with a reason recorded every start and message is refused, whatever goes wrong after it.
 	r.ToStop = k.sessionsOf(r)
-	if err := k.move(r, dir, "sealed", wire.CodeHandoffSealed); err != nil {
+	if err := k.save(r); err != nil {
 		return nil, err
 	}
 	if err := k.stop(ctx, r, false); err != nil {
+		return nil, err
+	}
+	if err := k.move(r, dir, "sealed", wire.CodeHandoffSealed); err != nil {
 		return nil, err
 	}
 	tree := filepath.Join(dir, r.Tree)
@@ -243,6 +247,9 @@ func (k *Keeper) stopLeft(ctx context.Context, id wire.CodeHandoffID) error {
 // writable takes the write permission of everything under dir away, or gives it back. It follows no link.
 func writable(dir string, on bool) error {
 	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrPermission) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -301,11 +308,14 @@ func openFolders(dir string) error {
 		return err
 	}
 	if st.Mode().Perm()&0o700 != 0o700 {
-		if err := os.Chmod(dir, 0o700); err != nil {
+		if err := os.Chmod(dir, 0o700); err != nil && !errors.Is(err, fs.ErrPermission) {
 			return err
 		}
 	}
-	return eachFolder(dir, openFolders)
+	if err := eachFolder(dir, openFolders); !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	return nil // another account's, as a container leaves them: whoever needs what is in it finds out
 }
 
 // shutFolders takes every access to the folders under dir away, bottom up.
@@ -321,12 +331,11 @@ func eachFolder(dir string, do func(string) error) error {
 	if err != nil {
 		return err
 	}
+	var first error // the others are still done
 	for _, e := range entries {
 		if e.IsDir() {
-			if err := do(filepath.Join(dir, e.Name())); err != nil {
-				return err
-			}
+			first = cmp.Or(first, do(filepath.Join(dir, e.Name())))
 		}
 	}
-	return nil
+	return first
 }

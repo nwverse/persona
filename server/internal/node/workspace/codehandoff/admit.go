@@ -130,6 +130,9 @@ func (k *Keeper) Admit(ctx context.Context, method string, params json.RawMessag
 	if strings.HasPrefix(method, "session.fork") && !r.Grant.Delegate {
 		return ctx, params, pass, onlyOne()
 	}
+	if k.twice(r, c.SessionID) {
+		return ctx, params, pass, onlyOne()
+	}
 	return ctx, params, pass, modesFit(r, c.PermissionMode, c.PlanThen)
 }
 
@@ -179,6 +182,21 @@ func onlyOne() error {
 func modeRefusal(r *record, mode string) error {
 	return refuse(wire.CodeHandoffDenied, "the permission mode %q goes beyond this handoff (%s); it allows %s", mode, r.Grant.Access,
 		strings.Join(wire.CodeHandoffModes(r.Grant.Access), ", "))
+}
+
+// twice reports whether waking session would put a second one into a copy that allows one: it does not run, and
+// another does, as after a clear, when the Agent goes on under a new id.
+func (k *Keeper) twice(r *record, session string) bool {
+	live := k.deps.Live()
+	if _, runs := live[session]; runs || session == "" || r.Grant.Delegate {
+		return false
+	}
+	for _, folder := range live {
+		if _, in := k.inWork(folder, r.Grant.ID); in {
+			return true
+		}
+	}
+	return false
 }
 
 // find is the handoff a call is about: the one whose copy its folder is in (inside), else the one its session works in.
@@ -249,12 +267,8 @@ func (k *Keeper) admitStart(ctx context.Context, found *record, c call, inside b
 		return params, pass, refuse(wire.CodeHandoffDenied, "a handed-off copy opens only with an Agent this computer can hold to the grant and stop: choose a terminal launcher")
 	}
 	again := c.ResumeSessionID != "" && k.holds(r, c.ResumeSessionID)
-	if again && !r.Grant.Delegate {
-		for id, folder := range k.deps.Live() { // it was cleared and goes on under another id
-			if _, in := k.inWork(folder, found.Grant.ID); in && id != c.ResumeSessionID {
-				return params, pass, onlyOne()
-			}
-		}
+	if again && k.twice(r, c.ResumeSessionID) {
+		return params, pass, onlyOne()
 	}
 	if again && !inside { // it goes on where it was, and nowhere else
 		c.Cwd = filepath.Join(k.dir(sideWork, id), r.Tree)
