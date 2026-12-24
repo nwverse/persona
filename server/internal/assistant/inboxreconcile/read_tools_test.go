@@ -138,11 +138,11 @@ func TestFormatReadToolsCleanHistoricalMailMIME(t *testing.T) {
 		t.Fatalf("empty mail text produced an empty section:\n%s", got)
 	}
 	prefixedBody := "邮箱 me@example.com 收到的邮件：\n主题：Notice\n\n" + quotedPrintable
-	if got := FormatDetail(mail.WithMailText(true).WithText("", "", "", prefixedBody, "")); strings.Contains(got, "Content-Type:") || !strings.Contains(got, "主题：Notice") {
+	if got := FormatDetail(mail.WithMailText(true).WithMailBody(true).WithText("", "", "", prefixedBody, "")); strings.Contains(got, "Content-Type:") || !strings.Contains(got, "主题：Notice") {
 		t.Fatalf("header-prefixed mail MIME was not cleaned:\n%s", got)
 	}
 	inlineBody := "邮箱 me@example.com 收到的邮件：\n" + inlineMIME + "\n后续正文"
-	if got := FormatDetail(mail.WithMailText(true).WithText("", "", "", inlineBody, "")); strings.Contains(got, "Content-Type:") || !strings.Contains(got, "后续正文") {
+	if got := FormatDetail(mail.WithMailText(true).WithMailBody(true).WithText("", "", "", inlineBody, "")); strings.Contains(got, "Content-Type:") || !strings.Contains(got, "后续正文") {
 		t.Fatalf("inline MIME cleanup dropped surrounding text:\n%s", got)
 	}
 
@@ -155,7 +155,40 @@ func TestFormatReadToolsCleanHistoricalMailMIME(t *testing.T) {
 	if got := FormatDetail(mailMIME.WithMailText(false)); !strings.Contains(got, "Content-Type: text/plain") {
 		t.Fatalf("chat text on a mail survivor was changed:\n%s", got)
 	}
-	if got := FormatDetail(chat.WithMailText(true)); strings.Contains(got, "Content-Type:") {
+	if got := FormatDetail(chat.WithMailText(true).WithMailBody(true)); strings.Contains(got, "Content-Type:") {
 		t.Fatalf("mail text on a chat survivor was not cleaned:\n%s", got)
+	}
+}
+
+func TestCleanMailContextCleansKnownMailSegmentsOnly(t *testing.T) {
+	mailContext := "mail header\n--=_mail Content-Type: text/mail Content-Transfer-Encoding: base64 Qm9keQ=="
+	chatContext := "chat quote\n--=_chat Content-Type: text/chat Content-Transfer-Encoding: base64 Qm9keQ=="
+	separator := "\n\n"
+	chatMemberThenMail := chatContext + separator + mailContext
+	mailThenChatMember := mailContext + separator + chatContext
+	for _, tc := range []struct {
+		name     string
+		text     string
+		segments []MailContextSegment
+		want     string
+	}{
+		{"chat member then mail survivor", chatMemberThenMail, []MailContextSegment{NewMailContextSegment(chatContext, false)}, "chat quote\n--=_chat Content-Type: text/chat Content-Transfer-Encoding: base64 Qm9keQ==" + separator + "mail header"},
+		{"mail survivor then chat member", mailThenChatMember, []MailContextSegment{NewMailContextSegment(chatContext, false)}, "mail header" + separator + "chat quote\n--=_chat Content-Type: text/chat Content-Transfer-Encoding: base64 Qm9keQ=="},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := CleanMailContext(tc.text, tc.segments, true); got != tc.want {
+				t.Fatalf("context cleaning = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	mailContext2 := "second mail\n--=_mail2 Content-Type: text/mail Content-Transfer-Encoding: base64 Qm9keQ=="
+	multi := mailContext + separator + chatContext + separator + mailContext2
+	wantMulti := "mail header" + separator + chatContext + separator + "second mail"
+	if got := CleanMailContext(multi, []MailContextSegment{NewMailContextSegment(chatContext, false)}, true); got != wantMulti {
+		t.Fatalf("multi-gap context cleaning = %q, want %q", got, wantMulti)
+	}
+	rawMail := "--=_raw Content-Type: text/mail Content-Transfer-Encoding: base64 Qm9keQ=="
+	if got := CleanMailContext(chatContext+separator+rawMail, []MailContextSegment{NewMailContextSegment(chatContext, false)}, true); got != chatContext+separator {
+		t.Fatalf("empty mail cleanup changed trailing separator = %q, want %q", got, chatContext+separator)
 	}
 }

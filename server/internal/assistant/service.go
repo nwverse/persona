@@ -44,6 +44,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/livecalls"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
+	"github.com/nwverse/persona/server/internal/assistant/machinehandoff"
 	"github.com/nwverse/persona/server/internal/assistant/machineresources"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
@@ -645,6 +646,55 @@ type Service struct {
 	topicsComponent atomic.Pointer[topics.Component]
 }
 
+// machineHandoff moves the owner's agents to another computer as one background job. It holds no state, so the root
+// makes one on each use; the to-do book, the main conversation and the to-do handoff stay here behind typed ports.
+type machineHandoffStore = machinehandoff.Store
+
+func (s *Service) machineHandoff() *machinehandoff.Component {
+	return assembly.NewMachineHandoff(newMachineHandoffPorts(s))
+}
+
+func (s *Service) machineHandoffRoutes() { s.machineHandoff().Routes() }
+
+func (s *Service) machineHandoffsLoop(ctx context.Context) { s.machineHandoff().Loop(ctx) }
+
+func newMachineHandoffPorts(s *Service) assembly.MachineHandoffPorts {
+	return assembly.MachineHandoffPorts{
+		Store:             s.store,
+		Logf:              func(format string, args ...any) { s.logf(format, args...) },
+		Device:            s.device,
+		DeviceList:        s.devices,
+		SameMachine:       s.sameMachine,
+		Handle:            s.handle,
+		Wake:              func() chan struct{} { return s.machineHandoffWake },
+		FeedItem:          s.feedItem,
+		DecoratedSession:  s.decoratedSession,
+		AppendFeedItem:    s.appendFeedItem,
+		BroadcastFeedItem: s.broadcastFeedItem,
+		EnsureTodosLoaded: func(ctx context.Context) error {
+			if err := s.ensureTodosLoaded(ctx); err != nil {
+				return errTodosUnavailable
+			}
+			return nil
+		},
+		HandoffTodo: func(machine, session string) (id, title string, ok bool) {
+			t, ok := s.openTodoOfAgent(machine, session)
+			if !ok || !machineHandoffOwnsAgent(t, machine, session) {
+				return "", "", false
+			}
+			return t.ID, t.Title, true
+		},
+		HandoffByOp: s.getTodoContextHandoffByOp,
+		ExecuteHandoff: func(ctx context.Context, todoID, opID, target string, source SessionRef) (*TodoContextHandoff, string, error) {
+			hd, _, code, err := s.executeOwnerTodoHandoff(ownerStart(ctx), todoID, todoHandoffPostRequest{
+				OperationID: opID, Machine: target, expectedSource: source,
+			})
+			return hd, code, err
+		},
+		Main: s.handoffMain,
+	}
+}
+
 var _ Handler = (*Service)(nil)
 
 // New makes the assistant; nothing runs until the hub calls it.
@@ -658,7 +708,7 @@ func New(o Options) *Service {
 		devicesList: devicelist.New[devicesListReply](time.Now), superviseTimes: *cmp.Or(newSuperviseTimes.Load(), new(superviseTimings))}
 	// The A2A engine owns its wake channel and shares the canonical wake/in-turn
 	// books below by pointer, so the Service and the engine are one writer per book.
-	s.a2aHop = a2ahop.New(newA2AHopDeps(s), &s.a2aWakes, &s.a2aInTurn)
+	s.a2aHop = assembly.NewA2AHop(s, s, &s.a2aWakes, &s.a2aInTurn, newA2AHopPorts(s))
 	if _, bus := o.Hub.(*BusHub); bus && !s.fleetOn() {
 		s.todoListResponses.sessions = new(todolist.SessionSnapshots)
 	}
@@ -786,7 +836,8 @@ func New(o Options) *Service {
 	assembly.RegisterOwnerStyle(reg, s.ownerstyle())
 	assembly.RegisterSearchIndex(reg, s.searchIndex())
 	assembly.RegisterUrgentCall(reg, s.urgentcall())
-	if s.legacyHealthOn() {
+	// Keep validation/retry semantics available in CLAIMED and FROZEN; a switched-off or omitted module stays absent.
+	if s.healthMod != nil || s.healthProjection(context.Background(), false).Authority != healthhost.AuthorityLegacy {
 		assembly.RegisterWorkouts(reg, s.workouts())
 	}
 	assembly.RegisterMemoryDreaming(reg, s.memoryDreams())
@@ -883,6 +934,9 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.deletedConversationRequest(r); err != nil {
 		apierr.Call(w, err)
+		return
+	}
+	if s.serveHealthCompat(w, r) {
 		return
 	}
 	s.serveTold(w, r, s.moduleRuntime.ServeHTTP)
