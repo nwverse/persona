@@ -71,7 +71,7 @@ func (s *Service) acceptanceCloseoutGaps(ctx context.Context, t Todo) ([]acceptg
 		if readErr != nil { // what the read, the computer and its session list say (acceptgap.ClassifyUnread)
 			row, listed := s.session(ctx, agent.MachineID, agent.SessionID)
 			missing := func() bool { return s.probeUnlistedSession(ctx, agent.MachineID, agent.SessionID, false).absent }
-			kind := acceptgap.ClassifyUnread(s.machineFresh(agent.MachineID), listed, sessionNotFound(readErr), row.Capabilities != nil && !row.Capabilities.Read, missing)
+			kind := acceptgap.ClassifyUnread(s.machineFresh(agent.MachineID), listed, errCode(readErr), row.Capabilities != nil && !row.Capabilities.Read, missing)
 			unread = append(unread, acceptgap.NewUnreadReport(cmp.Or(agent.Title, row.Title, agent.Agent), s.machineName(agent.MachineID), kind))
 			continue
 		}

@@ -246,13 +246,21 @@ const (
 	// UnreadNoTranscript: the computer, connected with its session list complete, lists the session, and either the
 	// session says it cannot be read or the read said not_found: its runtime keeps no transcript.
 	UnreadNoTranscript
+	// UnreadTooLarge: the node says the transcript is too large to read (transcript_too_large). The report is there, so
+	// the acceptance is refused, but trying again will not read it.
+	UnreadTooLarge
 )
 
 // ClassifyUnread is the kind of a failed read. fresh: the computer is connected with its session list complete;
-// listed: it lists the session; notFound: the read said not_found; unreadable: the listed session says it cannot be
-// read; confirmMissing asks the computer itself whether the session exists (only when that can change the answer).
-func ClassifyUnread(fresh, listed, notFound, unreadable bool, confirmMissing func() bool) UnreadKind {
+// listed: it lists the session; code: the node's error code for the read ("" for none); unreadable: the listed session
+// says it cannot be read; confirmMissing asks the computer itself whether the session exists (only when that can change
+// the answer). Only the node's codes are read, never an error's text: not_found and session_gone both say the node has
+// no such session or transcript.
+func ClassifyUnread(fresh, listed bool, code string, unreadable bool, confirmMissing func() bool) UnreadKind {
+	notFound := code == "not_found" || code == "session_gone"
 	switch {
+	case code == "transcript_too_large":
+		return UnreadTooLarge
 	case !fresh:
 		return UnreadMaybeLater
 	case listed && (unreadable || notFound):
@@ -270,19 +278,30 @@ func NewUnreadReport(worker, computer string, kind UnreadKind) UnreadReport {
 
 func (u UnreadReport) name() string { return fmt.Sprintf("the agent %q on %s", u.worker, u.computer) }
 
-// UnreadError refuses the acceptance while a worker's final report could not be read and might still be; nothing was
-// written. Workers whose session is gone or whose runtime keeps no transcript do not hold it: SkippedNote says so.
+// UnreadError refuses the acceptance while a worker's final report could not be read and might still be, or is too
+// large to read; nothing was written. Workers whose session is gone or whose runtime keeps no transcript do not hold
+// it: SkippedNote says so.
 func (g AcceptedGapCheck) UnreadError(todoID string) error {
-	var names []string
+	var later, large []string
 	for _, u := range g.unread {
-		if u.kind == UnreadMaybeLater {
-			names = append(names, u.name())
+		switch u.kind {
+		case UnreadMaybeLater:
+			later = append(later, u.name())
+		case UnreadTooLarge:
+			large = append(large, u.name())
 		}
 	}
-	if len(names) == 0 {
+	var why []string
+	if len(later) > 0 {
+		why = append(why, fmt.Sprintf("the final Closeout report of %s could not be read in full; retry task_review once that computer is connected and has listed its sessions (or record what is known with user_check or outcome cannot)", strings.Join(later, ", ")))
+	}
+	if len(large) > 0 {
+		why = append(why, fmt.Sprintf("the final Closeout report of %s is too large to read, and trying again will not read it: record the result with user_check or outcome cannot", strings.Join(large, ", ")))
+	}
+	if len(why) == 0 {
 		return nil
 	}
-	return fmt.Errorf("task %s: the final Closeout report of %s could not be read in full; nothing was written, retry task_review once that computer is connected and has listed its sessions (or record what is known with user_check or outcome cannot)", todoID, strings.Join(names, ", "))
+	return fmt.Errorf("task %s: %s; nothing was written", todoID, strings.Join(why, "; "))
 }
 
 // SkippedNote is one sentence per worker whose final report an acceptance went on without, saying why it was not read

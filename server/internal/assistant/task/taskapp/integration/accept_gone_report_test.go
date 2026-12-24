@@ -143,6 +143,22 @@ func TestAcceptanceWithAWorkerWhoseSessionIsGone(t *testing.T) {
 			e.wantSkippedNote(t, out, "its runtime keeps no transcript")
 		})
 	}
+	// Its round already judged: the stopped-worker check, which this sorting does not change, reads only not_found as gone.
+	t.Run("gone, the node says session_gone: accepted, saying whose report was not read", func(t *testing.T) {
+		e := unreadWorkerEnv(t, false, &rpc.Error{Code: "session_gone", Message: "session gone"}, nil)
+		out, err := e.acceptAnswer(t, 20*time.Second)
+		if err != nil {
+			t.Fatalf("a session the node says is gone held the acceptance: %v", err)
+		}
+		e.wantSkippedNote(t, out, "its session no longer exists")
+	})
+	t.Run("too large to read: refused, saying that trying again will not help", func(t *testing.T) {
+		e := unreadWorkerEnv(t, false, &rpc.Error{Code: "transcript_too_large", Message: "transcript too large"}, listedRow(true))
+		_, err := e.acceptAnswer(t, 3*time.Second)
+		if err == nil || !strings.Contains(err.Error(), "is too large to read") || !strings.Contains(err.Error(), "will not read it") || !strings.Contains(err.Error(), "user_check or outcome cannot") {
+			t.Fatalf("a report too large to read was not refused as one: %v", err)
+		}
+	})
 	t.Run("no longer listed, an ordinary read error: refused, naming the worker and the computer", func(t *testing.T) {
 		e := unreadWorkerEnv(t, false, nil, nil)
 		_, err := e.acceptAnswer(t, 3*time.Second)
