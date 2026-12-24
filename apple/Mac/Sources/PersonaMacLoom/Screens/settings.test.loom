@@ -216,3 +216,12 @@ test "recommendation updates open the grouped preview, ignore, and undo" {
     advance(20)
     expectCall("app.applyRecommendationSelection", count: 1)
 }
+
+// Strings are their keys here and fit one line, so this checks what lets a two-line note show whole: its height is its
+// text's (14 for one line), not a fixed 16 that covers the second line.
+test "a note is as tall as its text" {
+    handle("appear")
+    advance(20)
+    expect(element("note-closeToMenuBar").frame.height < 16)
+    expect(element("note-island").frame.height < 16)
+}
