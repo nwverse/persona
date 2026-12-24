@@ -1,5 +1,9 @@
 # Lessons: extension settings lifecycle
 
+- A successful budget deletion request can match nothing (#40771). Have the store report whether it
+  removed a budget while holding its lock. Check both the text and structured tool responses on a retry
+  so the assistant can tell the user whether anything changed.
+
 - Test consecutive pulls against the same alert history (#40747). Token Usage warns when a model exceeds
   five times its hourly average. Alerting at exactly five times consumes the daily reminder, so the next
   pull stays silent even if usage has since crossed the threshold.

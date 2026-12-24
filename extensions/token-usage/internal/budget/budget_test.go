@@ -1,6 +1,8 @@
 package budget
 
 import (
+	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -173,6 +175,16 @@ func TestSetRejectsBadBudgets(t *testing.T) {
 	}
 	if err := f.Set(Budget{Span: Daily, Limit: 0}); err == nil {
 		t.Fatal("a zero limit was accepted")
+	}
+}
+
+func TestMissingBudgetDoesNotCreateFile(t *testing.T) {
+	f := Open(t.TempDir())
+	if deleted, err := f.DeleteIfPresent(Daily, "alpha"); err != nil || deleted {
+		t.Fatalf("missing budget: deleted=%t, err=%v", deleted, err)
+	}
+	if _, err := os.Stat(f.path()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no budget file, got %v", err)
 	}
 }
 
