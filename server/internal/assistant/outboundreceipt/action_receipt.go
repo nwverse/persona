@@ -382,6 +382,7 @@ type ActionReceipt struct {
 	createdAt           time.Time
 	updatedAt           time.Time
 	breakerAccounted    bool
+	shadowModelCall     bool
 	cliObserveClaimed   bool
 }
 
@@ -859,6 +860,7 @@ func (l *ActionLedger) RecordModelCall(actionID string, call ModelCallRecord) {
 	rec := l.ensureLocked(id, now)
 	if rec != nil {
 		stampModelCallLocked(rec, call, now)
+		rec.shadowModelCall = false
 		if rec.modelCalled && !rec.breakerAccounted && (rec.callOutcome != CallOK || rec.airlockOutcome != AirlockPassed) {
 			logf, warnMsg, warnArgs = l.accountBreakerLocked(id, false, now)
 			rec.breakerAccounted = true
@@ -884,6 +886,7 @@ func (l *ActionLedger) RecordShadowModelCall(actionID string, call ModelCallReco
 	l.mu.Lock()
 	if rec := l.ensureLocked(id, now); rec != nil {
 		stampModelCallLocked(rec, call, now)
+		rec.shadowModelCall = true
 	}
 	l.mu.Unlock()
 }
@@ -904,12 +907,14 @@ func (l *ActionLedger) RecordRenderedCard(actionID, renderedCardHash string) {
 	if idx, exists := l.index[id]; exists {
 		rec := &l.slots[idx]
 		rec.renderedCardHash = strings.TrimSpace(renderedCardHash)
-		rec.composedAdopted = rec.renderedCardHash != "" &&
-			rec.candidateHash != "" &&
-			rec.renderedCardHash == rec.candidateHash &&
-			rec.airlockOutcome == AirlockPassed
+		if !rec.shadowModelCall {
+			rec.composedAdopted = rec.renderedCardHash != "" &&
+				rec.candidateHash != "" &&
+				rec.renderedCardHash == rec.candidateHash &&
+				rec.airlockOutcome == AirlockPassed
+		}
 		rec.updatedAt = now
-		if rec.modelCalled && !rec.breakerAccounted {
+		if rec.modelCalled && !rec.shadowModelCall && !rec.breakerAccounted {
 			logf, warnMsg, warnArgs = l.accountBreakerLocked(id, rec.composedAdopted, now)
 			rec.breakerAccounted = true
 		}
@@ -947,7 +952,7 @@ func (l *ActionLedger) RecordRenderAborted(actionID string) {
 	if idx, exists := l.index[id]; exists {
 		rec := &l.slots[idx]
 		rec.updatedAt = now
-		if rec.modelCalled && !rec.breakerAccounted {
+		if rec.modelCalled && !rec.shadowModelCall && !rec.breakerAccounted {
 			logf, warnMsg, warnArgs = l.accountBreakerLocked(id, false, now)
 			rec.breakerAccounted = true
 		}
