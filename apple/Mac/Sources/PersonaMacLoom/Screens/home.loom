@@ -758,12 +758,10 @@ OverviewFrame {
                                 for a in slice(liveAccounts(), 0, 3) key a.id {
                                     HStack(spacing: 8) {
                                         Text(a.name ?? a.provider ?? "").font(size: 12.5).color(cInk2).lineLimit(1).frame(width: 62)
-                                        ZStack(alignment: .leading) {
-                                            Rect().fill(cField).cornerRadius(2).frame(height: 4).fillWidth()
-                                            Rect().fill(quotaFill(tightest(a))).cornerRadius(2).frame(width: max(1, (100 - tightest(a)) / 100 * 43), height: 4)
-                                        }.frame(width: 43, height: 4)
-                                        Text(l10n("Overview.Left", round(tightest(a)))).font(size: 12.5, weight: .semibold).monospaced().color(quotaTone(tightest(a))).lineLimit(1).frame(width: 45)
-                                        if resetsAt(a) != nil { Text(l10n("Overview.Resets", shortDay(resetsAt(a)) + hm(resetsAt(a)))).font(size: 12).color(cInk3).lineLimit(1).grow() }
+                                        // As on the web, the bar gives way: what is left and when it resets are never cut.
+                                        Progress((100 - tightest(a)) / 100).tint(quotaFill(tightest(a))).background(cField).cornerRadius(2).frame(height: 4).grow()
+                                        Text(l10n("Overview.Left", round(tightest(a)))).font(size: 12.5, weight: .semibold).monospaced().color(quotaTone(tightest(a))).lineLimit(1).id("quota-left-\(a.id)")
+                                        if resetsAt(a) != nil { Text(l10n("Overview.Resets", shortDay(resetsAt(a)) + " " + hm(resetsAt(a)))).font(size: 12).color(cInk3).lineLimit(1) }
                                     }.frame(height: 19).fillWidth().margin(top: 10).id("quota-\(a.id)")
                                 }
                             }.fillWidth().id("tokens")

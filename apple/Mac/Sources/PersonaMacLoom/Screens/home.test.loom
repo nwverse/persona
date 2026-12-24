@@ -95,3 +95,10 @@ test "with nothing waiting the all-calm line shows only inside needs you" {
     expect(element("needs-you").exists && element("empty").exists)
     expect(count(state("cards")) == 0)
 }
+
+// Strings are their keys here: "Overview.Left" needs more than the 45 points this column once had for "86% left".
+test "what is left of a quota is never cut: the bar gives way" {
+    scenario("overview")
+    expect(element("quota-left-claude-1").frame.width > 80)
+    expect(element("quota-left-codex-1").frame.width > 80)
+}
