@@ -55,7 +55,7 @@ function draw(root: HTMLElement, page: Page) {
     block.append(body, button(`review-anchor-btn${page.counts?.[key] ? " review-anchor-btn-has" : ""}`));
     doc.append(block);
   });
-  const head = node("div", "review-panel-head", page.open ? button("review-panel-back") : null, (page.open || page.closeButton) && button("review-icon-btn"));
+  const head = node("div", "review-panel-head", page.open ? button("review-panel-back") : null, Boolean(page.open || page.closeButton) && button("review-icon-btn"));
   const body = node("div", "review-panel-body");
   for (const id of page.overview ?? []) {
     const item = button("review-overview-item");
