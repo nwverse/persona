@@ -388,11 +388,11 @@ func (c *Conn) callbacks() BackendCallbacks {
 			if c.store == nil {
 				return
 			}
-			chatKind := chatHint.Kind
-			if chatKind == "" {
-				chatKind = ChatKind(msg.ChatJID)
+			var skipInbox bool
+			var launch func()
+			if c.agent != nil {
+				skipInbox, launch = c.agent.prepareIncoming(msg, chatHint, isLive)
 			}
-			skipInbox := c.agent != nil && c.agent.shouldSkipInbox(msg, chatKind)
 			inserted, err := c.store.UpsertMessageWithOptions(msg, chatHint, isLive, skipInbox)
 			if err != nil {
 				log.Printf("whatsapp store message error: %v", err)
@@ -412,8 +412,8 @@ func (c *Conn) callbacks() BackendCallbacks {
 			if isLive && !skipInbox {
 				c.notifyInbox()
 			}
-			if c.agent != nil {
-				c.agent.onMessage(msg, chatHint, isLive)
+			if launch != nil {
+				launch()
 			}
 		},
 		OnReaction: func(chatJID, targetID, senderJID, emoji string) {

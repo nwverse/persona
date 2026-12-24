@@ -105,7 +105,7 @@ func ExtractMessageEvent(evt *events.Message, selfPN, selfLID string, r JIDResol
 	}
 
 	// 3. Normal content message
-	msgType, text, media, ctxInfo := extractBody(msg)
+	msgType, text, caption, media, ctxInfo := extractBodyWithCaption(msg)
 	if msgType == "" && text == "" && media == nil {
 		return ExtractedEvent{Kind: "ignore", LIDPairs: pairs}
 	}
@@ -156,6 +156,7 @@ func ExtractMessageEvent(evt *events.Message, selfPN, selfLID string, r JIDResol
 		Mine:                info.IsFromMe,
 		Type:                msgType,
 		Text:                text,
+		Caption:             caption,
 		At:                  info.Timestamp.UTC(),
 		ReplyToID:           replyID,
 		ReplyToSender:       replySender,
@@ -249,24 +250,29 @@ func mentionTokenForJID(raw string) string {
 }
 
 func extractBody(m *waE2E.Message) (msgType, text string, media *MediaMeta, ctxInfo *waE2E.ContextInfo) {
+	msgType, text, _, media, ctxInfo = extractBodyWithCaption(m)
+	return msgType, text, media, ctxInfo
+}
+
+func extractBodyWithCaption(m *waE2E.Message) (msgType, text, caption string, media *MediaMeta, ctxInfo *waE2E.ContextInfo) {
 	m = unwrapMessage(m)
 	if m == nil {
-		return "", "", nil, nil
+		return "", "", "", nil, nil
 	}
 	switch {
 	case m.GetConversation() != "":
-		return "TEXT", m.GetConversation(), nil, nil
+		return "TEXT", m.GetConversation(), "", nil, nil
 	case m.GetExtendedTextMessage() != nil:
 		et := m.GetExtendedTextMessage()
-		return "TEXT", et.GetText(), nil, et.GetContextInfo()
+		return "TEXT", et.GetText(), "", nil, et.GetContextInfo()
 	case m.GetImageMessage() != nil:
 		im := m.GetImageMessage()
-		caption := strings.TrimSpace(im.GetCaption())
+		capText := strings.TrimSpace(im.GetCaption())
 		t := "[图片]"
-		if caption != "" {
-			t = "[图片] " + caption
+		if capText != "" {
+			t = "[图片] " + capText
 		}
-		return "IMAGE", t, &MediaMeta{
+		return "IMAGE", t, capText, &MediaMeta{
 			Kind:   "image",
 			Mime:   im.GetMimetype(),
 			Size:   int64(im.GetFileLength()),
@@ -275,12 +281,12 @@ func extractBody(m *waE2E.Message) (msgType, text string, media *MediaMeta, ctxI
 		}, im.GetContextInfo()
 	case m.GetVideoMessage() != nil:
 		vm := m.GetVideoMessage()
-		caption := strings.TrimSpace(vm.GetCaption())
+		capText := strings.TrimSpace(vm.GetCaption())
 		t := "[视频]"
-		if caption != "" {
-			t = "[视频] " + caption
+		if capText != "" {
+			t = "[视频] " + capText
 		}
-		return "VIDEO", t, &MediaMeta{
+		return "VIDEO", t, capText, &MediaMeta{
 			Kind:     "video",
 			Mime:     vm.GetMimetype(),
 			Size:     int64(vm.GetFileLength()),
@@ -298,7 +304,7 @@ func extractBody(m *waE2E.Message) (msgType, text string, media *MediaMeta, ctxI
 		if sec := am.GetSeconds(); sec > 0 {
 			label = fmt.Sprintf("%s %ds", label, sec)
 		}
-		return "VOICE", label, &MediaMeta{
+		return "VOICE", label, "", &MediaMeta{
 			Kind:     kind,
 			Mime:     am.GetMimetype(),
 			Size:     int64(am.GetFileLength()),
@@ -314,10 +320,11 @@ func extractBody(m *waE2E.Message) (msgType, text string, media *MediaMeta, ctxI
 		if name != "" {
 			t = "[文件] " + name
 		}
-		if capText := strings.TrimSpace(dm.GetCaption()); capText != "" {
+		capText := strings.TrimSpace(dm.GetCaption())
+		if capText != "" {
 			t += "：" + capText
 		}
-		return "FILE", t, &MediaMeta{
+		return "FILE", t, capText, &MediaMeta{
 			Kind: "file",
 			Mime: dm.GetMimetype(),
 			Name: name,
@@ -325,7 +332,7 @@ func extractBody(m *waE2E.Message) (msgType, text string, media *MediaMeta, ctxI
 		}, dm.GetContextInfo()
 	case m.GetStickerMessage() != nil:
 		sm := m.GetStickerMessage()
-		return "STICKER", "[贴纸]", &MediaMeta{
+		return "STICKER", "[贴纸]", "", &MediaMeta{
 			Kind:   "sticker",
 			Mime:   sm.GetMimetype(),
 			Size:   int64(sm.GetFileLength()),
@@ -336,21 +343,21 @@ func extractBody(m *waE2E.Message) (msgType, text string, media *MediaMeta, ctxI
 		lm := m.GetLocationMessage()
 		name := firstNonEmpty(lm.GetName(), lm.GetAddress())
 		if name != "" {
-			return "LOCATION", fmt.Sprintf("[位置] %s (%.5f, %.5f)", name, lm.GetDegreesLatitude(), lm.GetDegreesLongitude()), nil, lm.GetContextInfo()
+			return "LOCATION", fmt.Sprintf("[位置] %s (%.5f, %.5f)", name, lm.GetDegreesLatitude(), lm.GetDegreesLongitude()), "", nil, lm.GetContextInfo()
 		}
-		return "LOCATION", fmt.Sprintf("[位置] (%.5f, %.5f)", lm.GetDegreesLatitude(), lm.GetDegreesLongitude()), nil, lm.GetContextInfo()
+		return "LOCATION", fmt.Sprintf("[位置] (%.5f, %.5f)", lm.GetDegreesLatitude(), lm.GetDegreesLongitude()), "", nil, lm.GetContextInfo()
 	case m.GetContactMessage() != nil:
 		cm := m.GetContactMessage()
 		name := strings.TrimSpace(cm.GetDisplayName())
 		if name == "" {
 			name = "联系人名片"
 		}
-		return "CONTACT", "[名片] " + name, nil, cm.GetContextInfo()
+		return "CONTACT", "[名片] " + name, "", nil, cm.GetContextInfo()
 	case m.GetContactsArrayMessage() != nil:
 		ca := m.GetContactsArrayMessage()
-		return "CONTACT", fmt.Sprintf("[名片] %s（%d 个联系人）", firstNonEmpty(ca.GetDisplayName(), "联系人"), len(ca.GetContacts())), nil, ca.GetContextInfo()
+		return "CONTACT", fmt.Sprintf("[名片] %s（%d 个联系人）", firstNonEmpty(ca.GetDisplayName(), "联系人"), len(ca.GetContacts())), "", nil, ca.GetContextInfo()
 	}
-	return "", "", nil, nil
+	return "", "", "", nil, nil
 }
 
 func matchesSelf(candidate, selfPN, selfLID string, r JIDResolver) bool {

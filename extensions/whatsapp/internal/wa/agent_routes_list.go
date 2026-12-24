@@ -55,37 +55,47 @@ func whatsappAgentRoutesList(m Message, cfg Config) bool {
 	if prefix == "" || !m.Mine || m.Edited || m.ViewOnce || m.Type == "SYSTEM" {
 		return false
 	}
-	if agentReplyText(m.Text, cfg.agentReplySuffix()) {
+	raw := agentCandidateText(m)
+	if agentReplyText(m.Text, cfg.agentReplySuffix()) || agentReplyText(raw, cfg.agentReplySuffix()) {
 		return false
 	}
-	text := strings.TrimSpace(stripLeadingMentions(strings.TrimSpace(m.Text)))
+	text := strings.TrimSpace(stripLeadingMentions(strings.TrimSpace(raw)))
 	text = strings.TrimRight(text, " 。.!！?？")
 	return strings.EqualFold(text, prefix)
 }
 
-func (a *agentRunner) routesListEvent(chatJID string, m Message) bool {
+func (a *agentRunner) prepareRoutesListEvent(chatJID string, m Message) (accepted bool, launch func()) {
 	if !whatsappAgentRoutesList(m, a.cfg()) {
-		return false
+		return false, nil
 	}
 	now := a.now()
 	if m.At.Before(a.since) || now.Sub(m.At) > agentMaxMessageAge {
-		return true
+		return false, nil
 	}
 	a.mu.Lock()
 	seen := a.recordRouteQueryLocked(a.msgKey(chatJID, m.ID), now)
 	a.mu.Unlock()
 	if seen {
-		return true
+		return true, nil
 	}
 	text := formatAgentRoutesList(a.cfg())
-	a.wg.Add(1)
-	go func() {
-		defer a.wg.Done()
-		ctx, cancel := context.WithTimeout(a.bgCtx(), 15*time.Second)
-		defer cancel()
-		a.answerStop(ctx, m, text)
-	}()
-	return true
+	return true, func() {
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			ctx, cancel := context.WithTimeout(a.bgCtx(), 15*time.Second)
+			defer cancel()
+			a.answerStop(ctx, m, text)
+		}()
+	}
+}
+
+func (a *agentRunner) routesListEvent(chatJID string, m Message) bool {
+	accepted, launch := a.prepareRoutesListEvent(chatJID, m)
+	if launch != nil {
+		launch()
+	}
+	return accepted
 }
 
 func formatAgentRouteSummaryLine(r agentPrefixRoute, defaultLauncher string) string {

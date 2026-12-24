@@ -358,10 +358,10 @@ func (a *agentRunner) matchTrustedAgent(m Message, cfg Config, chatJID, chatKind
 	}
 
 	suffix := cfg.agentReplySuffix()
-	if agentReplyText(m.Text, suffix) {
+	text := agentCandidateText(m)
+	if agentReplyText(m.Text, suffix) || agentReplyText(text, suffix) {
 		return "", "", nil, false
 	}
-	text := m.Text
 	mentioned := m.MentionsSelf
 	if mentioned {
 		text = stripStructuredSelfMentions(text, m.SelfMentionTokens)

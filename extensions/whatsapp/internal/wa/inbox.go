@@ -40,16 +40,8 @@ func (c *Conn) Collect(ctx context.Context) ([]connector.InboxThing, error) {
 		if ch.Kind != "dm" && ch.Kind != "group" {
 			continue
 		}
-		if c.cfg.Agent {
-			if c.isSelfChat(ch.JID) {
-				continue
-			}
-			if ch.Kind == "dm" && c.agent != nil && c.agent.isAgentMessageID(ch.JID, ch.LastMsgID) {
-				continue
-			}
-			if ch.Kind == "group" && c.agent != nil && ch.LastMentionID != "" && c.agent.isAgentMessageID(ch.JID, ch.LastMentionID) {
-				continue
-			}
+		if c.cfg.Agent && c.isSelfChat(ch.JID) {
+			continue
 		}
 
 		ctxText := c.buildInboxContext(ch)

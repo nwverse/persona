@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -74,21 +76,11 @@ type sessionStartOriginState struct {
 	compatOpID            string
 }
 
-type hubReadOnlyError struct {
-	err error
-}
-
-func (e *hubReadOnlyError) Error() string { return e.err.Error() }
-func (e *hubReadOnlyError) Unwrap() error { return e.err }
-
-func isReadOnlyHubError(err error) bool {
-	var re *hubReadOnlyError
-	return errors.As(err, &re)
-}
-
 var (
-	routeLabelTokenRe       = regexp.MustCompile(`^[\p{L}\p{N}._+:-]+(?:/[\p{L}\p{N}._+:-]+)?$`)
-	originFieldRejectPrefix = regexp.MustCompile(`(?i)\b(?:unknown|unexpected|unsupported)\s+field(?:\s+name)?(?:\s*:\s*|\s+)`)
+	routeLabelTokenRe          = regexp.MustCompile(`^[\p{L}\p{N}._+:-]+(?:/[\p{L}\p{N}._+:-]+)?$`)
+	originFieldRejectPrefix    = regexp.MustCompile(`(?i)\b(?:unknown|unexpected|unsupported)\s+field(?:\s+name)?(?:\s*:\s*|\s+)`)
+	routeHardUnavailableTextRe = regexp.MustCompile(`(?i)\byou(?:'|’)ve hit your [^·\n.]{0,40}\blimit\b|usage limit reached|usage_limit_exceeded|usageLimitExceeded|\b(?:individual|third-party) quota reached\b|quota exceeded|insufficient_quota|user location is not supported`)
+	routeRetryableTextRe       = regexp.MustCompile(`(?i)currently overloaded|\boverloaded\b|rate limit|too many requests|try again later|temporarily unavailable`)
 )
 
 func cleanRouteLabelToken(raw string) string {
@@ -209,53 +201,71 @@ func buildRouteCandidates(route *agentPrefixRoute, defaultLauncher, defaultMachi
 }
 
 func isHardCandidateUnavailable(err error) bool {
-	if err == nil {
+	if err == nil || errorAlreadyDelivered(err) || isAmbiguousDeliveryError(err) {
 		return false
-	}
-	if modelOrLauncherRefused(err) {
-		return true
 	}
 	he := hubErrorOf(err)
 	if he == nil {
 		return false
 	}
-	switch he.code {
-	case "quota_exceeded", "usage_limit", "rate_limit_exceeded", "model_not_found", "machine_offline", "host_unavailable":
+	switch strings.ToLower(strings.TrimSpace(he.code)) {
+	case "launcher_missing",
+		"launcher_out_of_scope",
+		"launcher_own_service",
+		"launcher_other_kind",
+		"launcher_disabled",
+		"launcher_unavailable",
+		"launcher_signed_out",
+		"launcher_incompatible",
+		"launcher_kind_missing",
+		"claude_missing",
+		"not_logged_in",
+		"claude_not_logged_in",
+		"codex_not_logged_in",
+		"codex_invalid_config_model",
+		"model_not_offered",
+		"model_unavailable",
+		"agy_companion_offline",
+		"agy_pool_full",
+		"agy_upgrading",
+		"agy_cold_start_timeout",
+		"agy_start_timeout",
+		"agy_incompatible",
+		"api_protocol":
 		return true
 	}
-	return he.status == http.StatusNotFound || he.status == http.StatusGone || he.status == http.StatusConflict
+	return routeHardUnavailableTextRe.MatchString(he.text) || routeHardUnavailableTextRe.MatchString(he.reason)
 }
 
-func isRetryableRouteStartError(err error, allowAmbiguous bool) bool {
-	if err == nil || errors.Is(err, context.Canceled) {
-		return false
-	}
-	if errorAlreadyDelivered(err) {
+func isRetryableRouteStartError(err error, allowAmbiguousTransport bool) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errorAlreadyDelivered(err) || isHardCandidateUnavailable(err) {
 		return false
 	}
 	if he := hubErrorOf(err); he != nil {
 		if he.retryable != nil {
 			return *he.retryable
 		}
-		if strings.EqualFold(he.delivered, "unknown") && !allowAmbiguous {
-			return false
-		}
+		deliveredNone := strings.EqualFold(strings.TrimSpace(he.delivered), "none")
 		switch he.status {
-		case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusRequestTimeout, http.StatusInternalServerError:
+		case http.StatusTooEarly, http.StatusTooManyRequests:
 			return true
+		case http.StatusRequestTimeout,
+			http.StatusInternalServerError,
+			http.StatusBadGateway,
+			http.StatusServiceUnavailable,
+			http.StatusGatewayTimeout:
+			return deliveredNone || allowAmbiguousTransport
 		}
-		return false
+		return (deliveredNone || allowAmbiguousTransport) && routeRetryableTextRe.MatchString(he.text)
 	}
-	if isReadOnlyHubError(err) {
+	if errors.Is(err, syscall.ECONNREFUSED) {
 		return true
 	}
-	if allowAmbiguous {
-		var netErr net.Error
-		if errors.As(err, &netErr) {
-			return true
-		}
+	if !allowAmbiguousTransport {
+		return false
 	}
-	return false
+	var ne net.Error
+	return errors.As(err, &ne) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 func shouldAbortRouteContinuation(err error) bool {
@@ -395,6 +405,34 @@ func (a *agentRunner) sleepRetry(ctx context.Context, d time.Duration) error {
 	}
 }
 
+func (a *agentRunner) orderedRouteCandidates(candidates []resolvedRouteCandidate, now time.Time, resumedCandidateKey string) []resolvedRouteCandidate {
+	if len(candidates) <= 1 {
+		return candidates
+	}
+	var active, cooled []resolvedRouteCandidate
+	for _, c := range candidates {
+		if a.isCandidateCooling(c.key, now) {
+			cooled = append(cooled, c)
+		} else {
+			active = append(active, c)
+		}
+	}
+	// Preserve conversation continuity by trying the resumed session's active candidate first when not cooled down.
+	if resumedCandidateKey != "" {
+		for i, c := range active {
+			if c.key == resumedCandidateKey && i > 0 {
+				reordered := make([]resolvedRouteCandidate, 0, len(active))
+				reordered = append(reordered, c)
+				reordered = append(reordered, active[:i]...)
+				reordered = append(reordered, active[i+1:]...)
+				active = reordered
+				break
+			}
+		}
+	}
+	return append(active, cooled...)
+}
+
 func (a *agentRunner) startRouteWithResilience(
 	ctx context.Context,
 	machineID, sessionID, resumedRouteTarget, resumedCandidateKey string,
@@ -404,34 +442,33 @@ func (a *agentRunner) startRouteWithResilience(
 ) (agentStarted, error) {
 	cfg := a.cfg()
 	candidates := buildRouteCandidates(route, defaultLauncher, cfg.AgentMachine, "", cfg.AgentPermissionMode)
+	primary := candidates[0]
 	hasFallbacks := len(candidates) > 1
 	hasResilience := hasFallbacks || route.Retry.MaxAttempts > 0
 
-	now := a.now()
-	var active, cooling []resolvedRouteCandidate
-	for _, c := range candidates {
-		if hasFallbacks && a.isCandidateCooling(c.key, now) {
-			cooling = append(cooling, c)
-		} else {
-			active = append(active, c)
-		}
-	}
-	ordered := append(active, cooling...)
-	primaryLabel := candidates[0].label()
+	ordered := a.orderedRouteCandidates(candidates, a.now(), resumedCandidateKey)
+	primaryLabel := primary.label()
+	cooldown := time.Duration(route.Retry.CooldownSeconds) * time.Second
 
 	var lastErr error
 	for _, cand := range ordered {
 		resMachine, resSession := "", ""
-		if sessionID != "" && machineID != "" && (resumedCandidateKey == "" || resumedCandidateKey == cand.key) &&
+		candResumed := false
+		if sessionID != "" && machineID != "" &&
+			((cand.index == 0 && resumedCandidateKey == "") || cand.key == resumedCandidateKey) &&
 			(resumedRouteTarget == "" || resumedRouteTarget == cand.target) {
 			resMachine, resSession = machineID, sessionID
+			candResumed = true
 		}
+		// Reuse one UUIDv4 X-Persona-Op-Id and client_msg_id across retries of the same candidate for idempotency.
+		// Keep strict-Hub origin-stripping fallback state and sticky ambiguous-delivery state candidate-scoped.
 		cid := newHubClientMsgID()
 		opID := newHubOpID()
 		originState := &sessionStartOriginState{}
-		maxTries := 1 + route.Retry.MaxAttempts
+		ambiguousSeen := false
+		allowAmbiguous := opID != "" && cid != ""
 
-		for attempt := 1; attempt <= maxTries; attempt++ {
+		for attempt := 0; attempt <= route.Retry.MaxAttempts; attempt++ {
 			direct := cand.target == agentRouteTargetSession || cand.target == agentRouteTargetMain
 			promptFn := func(resumed bool) string { return promptWithMode(resumed, direct) }
 
@@ -450,47 +487,73 @@ func (a *agentRunner) startRouteWithResilience(
 				s.actualTarget = cand.target
 				s.actualCandidateKey = cand.key
 				if cand.index > 0 {
-					s.fallbackFrom = primaryLabel
-					s.fallbackTo = startedCandidateLabel(s, cand)
+					if !candResumed || s.replaced {
+						s.fallbackFrom = primaryLabel
+						s.fallbackTo = startedCandidateLabel(s, cand)
+					}
+				} else if !candResumed || s.replaced {
+					launcherSwapped := strings.TrimSpace(s.launcher) != "" && primary.launcher != "" && !strings.EqualFold(strings.TrimSpace(s.launcher), primary.launcher)
+					modelSwapped := strings.TrimSpace(s.model) != "" && primary.model != "" && !strings.EqualFold(strings.TrimSpace(s.model), primary.model)
+					if launcherSwapped || modelSwapped {
+						from := primaryLabel
+						to := startedCandidateLabel(s, cand)
+						if from != "" && to != "" && from != to {
+							s.fallbackFrom = from
+							s.fallbackTo = to
+						}
+					}
 				}
 				return s, nil
 			}
 			lastErr = err
-			if errors.Is(err, context.Canceled) || errorAlreadyDelivered(err) {
+			if isAmbiguousDeliveryError(err) {
+				ambiguousSeen = true
+			}
+			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) || errorAlreadyDelivered(err) {
 				return agentStarted{}, err
 			}
-			// Ambiguous mutation delivery must NOT fail over to a different candidate (would risk double-execution).
-			if isAmbiguousDeliveryError(err) && !isReadOnlyHubError(err) {
-				if attempt < maxTries && route.Retry.MaxAttempts > 0 {
-					if serr := a.sleepRetry(ctx, routeRetryDelay(route.Retry, attempt, 0)); serr != nil {
-						return agentStarted{}, serr
+			if isHardCandidateUnavailable(err) {
+				if ambiguousSeen {
+					if hasFallbacks {
+						a.logf("whatsapp agent: route %s candidate %s unavailable after ambiguous attempt (%s); stopping without fallback", route.Prefix, cand.label(), safeHubMessage(err))
+					}
+					return agentStarted{}, err
+				}
+				if hasFallbacks && cooldown > 0 {
+					a.markCandidateCooldown(cand.key, cooldown, safeHubMessage(err), a.now())
+				}
+				a.logf("whatsapp agent: route %s candidate %s unavailable (%s); trying next fallback", route.Prefix, cand.label(), safeHubMessage(err))
+				break
+			}
+			if isRetryableRouteStartError(err, allowAmbiguous) {
+				if attempt < route.Retry.MaxAttempts {
+					var ra time.Duration
+					if he := hubErrorOf(err); he != nil {
+						ra = he.retryAfter
+					}
+					delay := routeRetryDelay(route.Retry, attempt+1, ra)
+					a.logf("whatsapp agent: route %s candidate %s attempt %d failed (%s); retrying in %s", route.Prefix, cand.label(), attempt+1, safeHubMessage(err), delay)
+					if serr := a.sleepRetry(ctx, delay); serr != nil {
+						return agentStarted{}, err
 					}
 					continue
 				}
-				return agentStarted{}, err
-			}
-			if isRetryableRouteStartError(err, false) && attempt < maxTries {
-				var ra time.Duration
-				if he := hubErrorOf(err); he != nil {
-					ra = he.retryAfter
-				}
-				if serr := a.sleepRetry(ctx, routeRetryDelay(route.Retry, attempt, ra)); serr != nil {
-					return agentStarted{}, serr
-				}
-				continue
-			}
-			// Candidate exhausted retries or hit hard unavailability: record cooldown when fallbacks exist and try next.
-			if hasFallbacks {
-				if isHardCandidateUnavailable(err) && route.Retry.CooldownSeconds > 0 {
-					a.markCandidateCooldown(cand.key, time.Duration(route.Retry.CooldownSeconds)*time.Second, safeHubMessage(err), a.now())
-				} else if isRetryableRouteStartError(err, false) {
-					cd := min(time.Duration(route.Retry.CooldownSeconds)*time.Second, maxTransientRouteCooldown)
-					if cd > 0 {
-						a.markCandidateCooldown(cand.key, cd, safeHubMessage(err), a.now())
+				if ambiguousSeen || !isConfirmedUndeliveredForFailover(err) {
+					if hasFallbacks {
+						a.logf("whatsapp agent: route %s candidate %s retries exhausted with ambiguous delivery (%s); stopping without fallback", route.Prefix, cand.label(), safeHubMessage(err))
 					}
+					return agentStarted{}, err
 				}
+				if hasFallbacks && cooldown > 0 {
+					tc := min(cooldown, maxTransientRouteCooldown)
+					a.markCandidateCooldown(cand.key, tc, safeHubMessage(err), a.now())
+				}
+				if hasFallbacks {
+					a.logf("whatsapp agent: route %s candidate %s retries exhausted (%s); trying next fallback", route.Prefix, cand.label(), safeHubMessage(err))
+				}
+				break
 			}
-			break
+			return agentStarted{}, err
 		}
 	}
 	return agentStarted{}, lastErr

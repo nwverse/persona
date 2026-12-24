@@ -380,3 +380,136 @@ func TestAgentRoutesAndTrustedValidationErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentTrustedSenderLimitsAndInboxPreservation(t *testing.T) {
+	raw := json.RawMessage(`{"agent":true,"agent_launchers":["codex"],"agent_machines":["mac2"],"agent_routes_list_prefix":"/routes",
+		"agent_trusted_rules":[{"sender_id":"+12025550101","scope":"all"}]}`)
+	if err := ValidateConfigJSON(raw); err != nil {
+		t.Fatal(err)
+	}
+	cfg := ParseConfig(raw)
+
+	t.Run("trusted limits: no launcher/machine pick, no stop, no routes list, no spoofing", func(t *testing.T) {
+		conn, be, fh, _, now := setupAgentTest(t, cfg, t.TempDir())
+		_ = conn.store.PutLIDMapping(regFLID, regFriend)
+		deliverLive(conn, regFromMsg("X1", regGroup, regOther, "Friend", "/agent 冒充昵称", *now), Chat{})
+		deliverLive(conn, regFromMsg("X2", regGroup, "66660001@lid", "+12025550101", "/agent 昵称写成手机号", *now), Chat{})
+		if regStarts(fh) != 0 {
+			t.Fatal("a renamed stranger was taken for the trusted sender")
+		}
+		deliverLive(conn, regFromMsg("T1", regGroup, regFLID, "Friend", "/agent codex mac2 查一下", *now), Chat{})
+		req, ok := fh.lastReq(http.MethodPost, "/assistant/conversations")
+		if !ok || req.Body["launcher"] != nil || req.Body["machine_id"] != nil {
+			t.Fatalf("trusted request: started=%v body launcher=%v machine=%v (must not pick them)", ok, req.Body["launcher"], req.Body["machine_id"])
+		}
+		n := len(be.sentTexts)
+		deliverLive(conn, regFromMsg("T2", regGroup, regFLID, "Friend", "/stop", *now), Chat{})
+		deliverLive(conn, regFromMsg("T3", regGroup, regFLID, "Friend", "/routes", *now), Chat{})
+		if fh.countPath(http.MethodPost, "/stop") != 0 || len(be.sentTexts) != n {
+			t.Fatal("a trusted sender could stop or list routes")
+		}
+	})
+
+	t.Run("trusted request does not hide earlier unanswered message", func(t *testing.T) {
+		conn, _, _, _, now := setupAgentTest(t, cfg, t.TempDir())
+		deliverLive(conn, regFromMsg("F1", regFriend, regFriend, "Friend", "明天几点见？", *now), Chat{})
+		if th, _ := conn.Collect(context.Background()); len(th) != 1 {
+			t.Fatalf("setup: %d", len(th))
+		}
+		deliverLive(conn, regFromMsg("F2", regFriend, regFriend, "Friend", "/agent 查下天气", now.Add(time.Second)), Chat{})
+		th, _ := conn.Collect(context.Background())
+		if len(th) != 1 || th[0].Read || th[0].Done != "" || th[0].Last != "F1" {
+			t.Fatalf("earlier unanswered message hidden after trusted /agent: %+v", th)
+		}
+	})
+
+	t.Run("stale trusted request that did not run stays in inbox", func(t *testing.T) {
+		conn, _, fh, _, now := setupAgentTest(t, cfg, t.TempDir())
+		deliverLive(conn, regFromMsg("F1", regFriend, regFriend, "Friend", "/agent 急事", now.Add(-11*time.Minute)), Chat{})
+		th, _ := conn.Collect(context.Background())
+		if regStarts(fh) != 0 || len(th) != 1 || th[0].Read {
+			t.Fatalf("stale trusted request neither ran nor stayed open in inbox: starts=%d items=%+v", regStarts(fh), th)
+		}
+	})
+
+	t.Run("reply matching routes list prefix is refused when suffix is blank", func(t *testing.T) {
+		c := cfg
+		c.AgentReplySuffix = " "
+		conn, be, fh, _, now := setupAgentTest(t, c, t.TempDir())
+		regStartOne(t, conn, fh, *now)
+		before := len(be.sentTexts)
+		if _, err := conn.agent.toolAgentReply(context.Background(), json.RawMessage(`{"text":"/routes","request":"REQ1"}`)); err == nil || len(be.sentTexts) != before {
+			t.Fatalf("reply reading as routes list command was posted: err=%v", err)
+		}
+	})
+}
+
+func TestAgentAmbiguousStartNeverFailsOverAndFollowUpStaysOnFallback(t *testing.T) {
+	makeCfg := func(retry, cooldown string) Config {
+		raw := json.RawMessage(`{"agent":true,"agent_model_aliases":[{"prefix":"/res","launcher":"primary","model":"p","retry_max_attempts":` + retry +
+			`,"retry_base_ms":100,"retry_max_ms":200,"cooldown_seconds":` + cooldown + `,"fallbacks":"launcher=backup,model=b"}]}`)
+		if err := ValidateConfigJSON(raw); err != nil {
+			t.Fatal(err)
+		}
+		return ParseConfig(raw)
+	}
+
+	type step struct {
+		code int
+		body map[string]any
+	}
+	for name, steps := range map[string][]step{
+		"504 on every attempt":                       {{504, map[string]any{"error": "timeout"}}, {504, map[string]any{"error": "timeout"}}},
+		"unmarked 500 on every attempt":              {{500, map[string]any{"error": "x"}}, {500, map[string]any{"error": "x"}}},
+		"delivered unknown then launcher refused":    {{503, map[string]any{"error": "x", "delivered": "unknown"}}, {409, map[string]any{"code": "launcher_missing", "error": "x", "delivered": "none"}}},
+		"unmarked 503 ambiguous then launcher gone":  {{503, map[string]any{"error": "upstream"}}, {409, map[string]any{"code": "launcher_missing", "error": "x", "delivered": "none"}}},
+	} {
+		t.Run("ambiguous/"+name, func(t *testing.T) {
+			conn, _, fh, _, now := setupAgentTest(t, makeCfg("1", "600"), t.TempDir())
+			conn.agent.sleepFn = func(context.Context, time.Duration) error { return nil }
+			var calls []string
+			fh.onStart = func(b map[string]any) (int, map[string]any) {
+				l, _ := b["launcher"].(string)
+				calls = append(calls, l)
+				if l == "primary" {
+					s := steps[min(len(calls), len(steps))-1]
+					return s.code, s.body
+				}
+				return http.StatusOK, map[string]any{"session": map[string]any{"machine_id": "m", "session_id": "backup1", "launcher": l}}
+			}
+			deliverLive(conn, regOwnMsg("R1", regFriend, "/res 转账", *now), Chat{})
+			if strings.Contains(strings.Join(calls, ","), "backup") {
+				t.Fatalf("ambiguous start failed over to backup: %v", calls)
+			}
+		})
+	}
+
+	for _, cd := range []string{"600", "0"} {
+		t.Run("follow_up_stays_on_fallback/cooldown="+cd, func(t *testing.T) {
+			conn, be, fh, _, now := setupAgentTest(t, makeCfg("0", cd), t.TempDir())
+			conn.agent.sleepFn = func(context.Context, time.Duration) error { return nil }
+			primaryDown := true
+			fh.onStart = func(b map[string]any) (int, map[string]any) {
+				l, _ := b["launcher"].(string)
+				if l == "primary" && primaryDown {
+					return http.StatusConflict, map[string]any{"code": "launcher_unavailable", "error": "x", "delivered": "none"}
+				}
+				return http.StatusOK, map[string]any{"session": map[string]any{"machine_id": "m", "session_id": "s_" + l, "launcher": l}}
+			}
+			deliverLive(conn, regOwnMsg("R1", regFriend, "/res 一", *now), Chat{})
+			if len(be.sentTexts) != 1 {
+				t.Fatalf("setup: %+v", be.sentTexts)
+			}
+			primaryDown = false
+			m := regOwnMsg("R2", regFriend, "/res 二", now.Add(time.Second))
+			m.ReplyToID = "R1"
+			deliverLive(conn, m, Chat{})
+			if n := fh.countPath(http.MethodPost, "/api/v1/sessions/m/s_backup/messages"); n != 1 {
+				t.Errorf("quoting fallback request did not continue backup conversation (%d messages, %d starts)", n, regStarts(fh))
+			}
+			if len(be.sentTexts) != 1 {
+				t.Errorf("fallback notice repeated on follow-up: %q", be.sentTexts[1].text)
+			}
+		})
+	}
+}

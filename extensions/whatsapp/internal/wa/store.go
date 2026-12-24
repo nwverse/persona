@@ -717,27 +717,29 @@ func (s *Store) UpsertMessageWithOptions(m Message, chatHint Chat, isLive, skipI
 		}
 	}
 
-	if strings.TrimSpace(chat.LastMsgID) == "" || m.At.Unix() >= chat.LastMsgTS.Unix() {
-		chat.LastMsgID = m.ID
-		chat.LastMsgTS = m.At
-		chat.LastMsgText = m.Text
-		chat.LastMsgFrom = senderName
-		chat.LastMsgMine = m.Mine
-	}
-	if isLive && inserted {
-		if m.Mine {
-			chat.UnreadCount = 0
-			chat.MentionCount = 0
-		} else if !skipInbox {
-			chat.UnreadCount++
-			if m.MentionedMe && chat.Kind == "group" {
-				chat.MentionCount++
+	if !skipInbox {
+		if strings.TrimSpace(chat.LastMsgID) == "" || m.At.Unix() >= chat.LastMsgTS.Unix() {
+			chat.LastMsgID = m.ID
+			chat.LastMsgTS = m.At
+			chat.LastMsgText = m.Text
+			chat.LastMsgFrom = senderName
+			chat.LastMsgMine = m.Mine
+		}
+		if isLive && inserted {
+			if m.Mine {
+				chat.UnreadCount = 0
+				chat.MentionCount = 0
+			} else {
+				chat.UnreadCount++
+				if m.MentionedMe && chat.Kind == "group" {
+					chat.MentionCount++
+				}
 			}
 		}
-	}
-	if !skipInbox && m.MentionedMe && !m.Mine && chat.Kind == "group" && m.At.Unix() >= chat.LastMentionTS.Unix() {
-		chat.LastMentionID = m.ID
-		chat.LastMentionTS = m.At
+		if m.MentionedMe && !m.Mine && chat.Kind == "group" && m.At.Unix() >= chat.LastMentionTS.Unix() {
+			chat.LastMentionID = m.ID
+			chat.LastMentionTS = m.At
+		}
 	}
 	chat.UpdatedAt = time.Now()
 	if err := putChatTx(tx, chat); err != nil {

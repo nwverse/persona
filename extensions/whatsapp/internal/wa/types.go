@@ -138,6 +138,7 @@ type Message struct {
 	Media         *MediaMeta
 
 	// Transient live-event metadata used by /agent triggers and safety guards (not persisted in SQLite).
+	Caption             string   // raw media caption without the "[图片] " / "[视频] " display prefix
 	MentionsSelf        bool     // structured ContextInfo.MentionedJID includes self PN or LID
 	SelfMentionTokens   []string // "@<user>" tokens matching self JIDs in MentionedJID
 	EphemeralExpiration uint32   // disappearing chat timer in seconds (0 = normal non-disappearing message)
@@ -216,8 +217,13 @@ type Backend interface {
 	IsConnected() bool
 	// StartLogin opens a fresh unpaired WhatsApp session for QR scan or 8-digit phone pairing.
 	StartLogin(ctx context.Context) (LoginSession, error)
+	// GenerateMessageID returns a fresh WhatsApp stanza message ID suitable for SendTextWithID.
+	GenerateMessageID() string
 	// SendText sends a text message (or quoted reply when replyTo is non-nil).
 	SendText(ctx context.Context, chatJID, text string, replyTo *Message) (SendReceipt, error)
+	// SendTextWithID sends a text message (or quoted reply) using an explicit caller-supplied message ID
+	// so retries can reuse a persisted stanza ID.
+	SendTextWithID(ctx context.Context, chatJID, messageID, text string, replyTo *Message) (SendReceipt, error)
 	// EditText edits a previously sent WhatsApp text message in place.
 	EditText(ctx context.Context, chatJID, messageID, text string) error
 	// SendReaction sets (or clears when emoji == "") a reaction on target message.

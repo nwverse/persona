@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"regexp"
 	"strings"
 	"text/template"
 )
@@ -40,16 +41,21 @@ func loadAgentChatTemplate() *template.Template {
 		panic("prompts: " + err.Error())
 	}
 	return template.Must(template.New("agent_chat.md").Funcs(template.FuncMap{
-		"ctx": sanitizeContextInline,
+		"ctx": ContextBody,
 	}).Parse(strings.ReplaceAll(string(raw), "\r\n", "\n")))
 }
 
-func sanitizeContextInline(s string) string {
-	s = strings.ReplaceAll(s, "<persona-context", "&lt;persona-context")
-	s = strings.ReplaceAll(s, "</persona-context>", "&lt;/persona-context&gt;")
-	s = strings.ReplaceAll(s, "<jarvis-context", "&lt;jarvis-context")
-	s = strings.ReplaceAll(s, "</jarvis-context>", "&lt;/jarvis-context&gt;")
-	return strings.TrimSpace(s)
+// closingTag matches anything a reader could take for the end of a <persona-context> or
+// <jarvis-context> block: either name, any case, and optional spaces around the slash or before '>'.
+var closingTag = regexp.MustCompile(`(?i)<\s*/\s*(?:jarvis|persona)-context\s*>`)
+
+// ContextBody sanitizes untrusted text placed inside a <persona-context> block so nothing from
+// chat history, quoted messages, display names, or knowledge-base summaries can close the block
+// and escape into the owner's request. Closing tags are removed, and any tag formed by that
+// removal has its leading '<' escaped as '&lt;'.
+func ContextBody(s string) string {
+	s = closingTag.ReplaceAllString(s, "")
+	return closingTag.ReplaceAllStringFunc(s, func(tag string) string { return "&lt;" + tag[1:] })
 }
 
 // RenderAgentChat renders the WhatsApp /agent prompt template for in.

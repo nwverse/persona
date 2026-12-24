@@ -21,10 +21,11 @@ func whatsappAgentStop(m Message, suffix string) bool {
 	if !m.Mine || m.Edited || m.ViewOnce || m.Type == "SYSTEM" {
 		return false
 	}
-	if agentReplyText(m.Text, suffix) {
+	raw := agentCandidateText(m)
+	if agentReplyText(m.Text, suffix) || agentReplyText(raw, suffix) {
 		return false
 	}
-	text := strings.TrimSpace(stripLeadingMentions(strings.TrimSpace(m.Text)))
+	text := strings.TrimSpace(stripLeadingMentions(strings.TrimSpace(raw)))
 	text = strings.TrimRight(text, " 。.!！")
 	for _, w := range agentStopWords {
 		if strings.EqualFold(text, w) {
@@ -53,32 +54,41 @@ func (a *agentRunner) stopTargetLocked(chatJID string, m Message) *AgentRun {
 	})
 }
 
-func (a *agentRunner) stopEvent(chatJID string, m Message) bool {
+func (a *agentRunner) prepareStopEvent(chatJID string, m Message) (accepted bool, launch func()) {
 	if !whatsappAgentStop(m, a.cfg().agentReplySuffix()) {
-		return false
+		return false, nil
 	}
 	now := a.now()
 	if m.At.Before(a.since) || now.Sub(m.At) > agentMaxMessageAge {
-		return true
+		return false, nil
 	}
 	a.mu.Lock()
 	if a.isHandledLocked(chatJID, m.ID) {
 		a.mu.Unlock()
-		return true
+		return true, nil
 	}
 	a.markHandledLocked(chatJID, m.ID, now)
 	run := a.stopTargetLocked(chatJID, m)
 	a.mu.Unlock()
 	a.save()
 	if run == nil {
-		return true
+		return true, nil
 	}
-	a.wg.Add(1)
-	go func() {
-		defer a.wg.Done()
-		a.stop(a.bgCtx(), run, m)
-	}()
-	return true
+	return true, func() {
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			a.stop(a.bgCtx(), run, m)
+		}()
+	}
+}
+
+func (a *agentRunner) stopEvent(chatJID string, m Message) bool {
+	accepted, launch := a.prepareStopEvent(chatJID, m)
+	if launch != nil {
+		launch()
+	}
+	return accepted
 }
 
 type stopResult struct {
@@ -117,7 +127,7 @@ func (a *agentRunner) stop(ctx context.Context, run *AgentRun, m Message) {
 		switch {
 		case err != nil:
 			a.logf("whatsapp agent: stop %s: %s", run.MessageID, safeHubMessage(err))
-			text = formatStopError(err)
+			text = waStopErrorText(err)
 		case res.Already:
 			text = "已经结束了，没有还在做的事；之后也不会再回复。"
 		default:
