@@ -841,9 +841,8 @@ func (n *Node) visitorsNow() (at nodekit.VisitorProcesses, live bool) {
 
 // noteVisitorProcesses keeps where each visitor's session runs, for when the node starts again.
 func (n *Node) noteVisitorProcesses() {
-	for id, st := range n.state.visitors() {
-		now := n.runtimes.runsIn(id, st.VisitorProcess)
-		n.state.update(id, func(st *sessionState) bool { was := st.VisitorProcess; st.VisitorProcess = now; return now != was })
+	if s := n.state; s != nil {
+		nodekit.NoteVisitorProcesses(&s.visitorNotes, s.visitors, s.update, func(st *sessionState) *string { return &st.VisitorProcess }, n.runtimes.runsIn)
 	}
 }
 
