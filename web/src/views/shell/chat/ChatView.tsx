@@ -2770,7 +2770,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       }
       const flight = beginMessageSend(mid, sid, id, out.text, { hasImages: out.images.length > 0 });
       const controlOrEdit = Boolean(out.edit || meta?.afterRewind) ||
-        (out.images.length === 0 && /^\/(compact|exit|quit)$/.test(out.text.trim()));
+        (out.images.length === 0 && /^\/((compact|exit|quit)$|goal(\s|$))/.test(out.text.trim()));
       const initialPlan = followUpSendPlan(row, {
         ...followUpOptionsRef.current,
         override: out.followUpOverride,
@@ -3104,6 +3104,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }
     if (getFeedState().routes[sid]) return false;
     return send({ text: "/compact", images: [] });
+  }, [send, sid]);
+  const sendGoalMessage = useCallback(async (text: string): Promise<boolean> => {
+    if (blockedRef.current) {
+      blockedRef.current.onClick?.();
+      return false;
+    }
+    if (getFeedState().routes[sid]) return false;
+    return send({ text, images: [] });
   }, [send, sid]);
   // The assistant's tasks (docs/assistant/unified-entry.md): the conversation's feed, and the main one's "Today" card.
   const earlierFeed = useFeed((s) => live.beforeClear ? s.beforeClearFeeds[sid] ?? NO_FEED : NO_FEED);
@@ -5237,6 +5245,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     state === "offline" ? t("chat-chatview.resume_placeholder") : t("chat-chatview.agent_placeholder")
   );
   const agentCompactBlocked = Boolean(composerDisabled || composerBlocked || hasTaskRoute);
+  const canManageGoal = Boolean(
+    session && !agentCompactBlocked && !readOnlySession && !viewingHistory && !composerLockedByHistory && !archivedHere &&
+    !session.deleted && canUseGoalCommand(session, isAssistant),
+  );
   // Assistant compaction calls the hub HTTP endpoint directly, so composer send disables (e.g. offlineLine) do not gate it.
   const compactBlocked = isAssistant ? Boolean(gate.blocked) : agentCompactBlocked;
   const childReadOnly = !footerTakeover && !assistant && !offlineLine && !refusedNoRow && session && !canCompose && childChat;
@@ -5968,7 +5980,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           </PageBoundary>
         )}
         {/* the goal it works toward, right over the composer as cindy's goal indicator (#5421) */}
-        {chromePlacements.showGoalBar && session?.goal && <Suspense fallback={null}><GoalBar goal={session.goal} /></Suspense>}
+        {chromePlacements.showGoalBar && session?.goal && (
+          <Suspense fallback={null}>
+            <GoalBar goal={session.goal} session={session} assistant={isAssistant} onSendGoalCommand={canManageGoal ? sendGoalMessage : undefined} />
+          </Suspense>
+        )}
         </div>
         {/* Host-protected Stop control for an active background round when the optional status bar is hidden or in WaitingView (#33413). */}
         {canStopBackgroundRound && (!chromePlacements.showRunningStatusBar || Boolean(wait)) && (

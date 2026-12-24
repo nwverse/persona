@@ -95,3 +95,15 @@ func TestRecommendedGrantNote(t *testing.T) {
 		t.Errorf("another option: %q", got)
 	}
 }
+
+// GrantCard sees a grant only in an option its own question recommends.
+func TestGrantCard(t *testing.T) {
+	grant, read := proto.QuestionOption{Label: "Allow", GrantsExecute: true}, proto.QuestionOption{Label: "Keep reading"}
+	for recommend, want := range map[string]bool{"Allow": true, " Allow ": true, "Keep reading": false, "": false} {
+		ix := proto.Interaction{Questions: []proto.Question{{Question: "A", Options: []proto.QuestionOption{read}, Recommend: "Keep reading"},
+			{Question: "B", Options: []proto.QuestionOption{grant, read}, Recommend: recommend}}}
+		if got := askround.GrantCard(ix); got != want {
+			t.Errorf("recommend %q: %v, want %v", recommend, got, want)
+		}
+	}
+}

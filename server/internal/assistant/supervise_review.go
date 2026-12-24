@@ -1555,7 +1555,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		} else {
 			phone = s.pushDecision(ctx, t.ID)
 		}
-		return supervisepure.NeedsUserReviewReply(t.ID, deadlineStr, permconfirm.NoDefaultReason(decision.Options, decision.Recommend, decision.WhyOwner), notHeld, waitBacklogHint, visualNotice,
+		return supervisepure.NeedsUserReviewReply(t.ID, deadlineStr, permconfirm.NoDefaultReason(decision.Options, decision.Recommend, decision.WhyOwner), directionwake.NoWaitReason(notHeld, decisionDeadline, grantsByPress(decision.Options, decision.Recommend)), waitBacklogHint, visualNotice,
 			reversible, grantsByPress(decision.Options, decision.Recommend), over, overSafetyCap, held, briefingOn, heldMainTold, phone, carded, conclusion.Recommend != "", background,
 			overCount, reworkCap, maxTotalReworkRounds), nil
 	case reviewParked:
