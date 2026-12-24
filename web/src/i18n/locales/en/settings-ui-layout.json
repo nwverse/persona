@@ -80,6 +80,7 @@
   "entry_var_context_ring": "Ring",
   "entry_var_model_compact": "Compact",
   "entry_var_model_full": "Full",
+  "entry_var_model_only": "Model only",
   "entry_var_permission_compact": "Icon only",
   "entry_var_permission_label": "With label",
   "entry_var_quota_percent": "Percent",

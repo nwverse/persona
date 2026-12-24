@@ -99,7 +99,7 @@ func (n *Node) resumeInTerminal(ctx context.Context, cwd string, argv []string, 
 	}
 	defer os.RemoveAll(dir)
 	file := filepath.Join(dir, "start.json")
-	b, _ := json.Marshal(codexStartFile{Argv: argv})
+	b, _ := json.Marshal(codexStartFile{Argv: nodekit.VisitorArgv(n.bin, id, argv, n.isVisitorSession)})
 	if err := os.WriteFile(file, b, 0o600); err != nil {
 		return nil, err
 	}

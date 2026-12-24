@@ -225,7 +225,10 @@ func CollectClientPreflight(ctx context.Context, store ClientStore, policy HubPo
 		return nil, err
 	}
 	if !ok || len(apps) == 0 {
-		return &ClientPreflight{coverage: NewCoverageBuilder().Build()}, nil
+		// No fresh report exists for any credential, but the registered tokens still count as
+		// unobserved manageable entries, matching the online collector's len(names) accounting.
+		coverage := NewCoverageBuilder().UnobservedManageable(len(names)).Build()
+		return &ClientPreflight{coverage: coverage}, nil
 	}
 	preflight := &ClientPreflight{coverage: NewCoverageBuilder().Build()}
 	// observedManageable tracks registered credentials that have a fresh report; rejectedManageable is the subset
@@ -245,9 +248,9 @@ func CollectClientPreflight(ctx context.Context, store ClientStore, policy HubPo
 			observedManageable[id] = struct{}{}
 		}
 		build, _ := strconv.Atoi(app.Build)
-		// The inventory only stores native platforms (the Hub filters web/cli before persisting), but use the shared
-		// platform predicate so the floor decision stays identical to the online preflight if that filter changes.
-		reason := policy.CheckClient(hubProtocol, build, app.ClientProtocol, app.MinHubProtocol, ApplyAppBuildFloor(app.Platform))
+		// The persisted inventory carries no channel, so the default unit is used; platform still
+		// selects platform-keyed floors (e.g. "ios"). The shared identity applies the web/CLI exemption.
+		reason := policy.CheckClient(hubProtocol, app.Platform, "", build, app.ClientProtocol, app.MinHubProtocol)
 		if reason == ClientCompatible() {
 			continue
 		}

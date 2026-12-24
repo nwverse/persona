@@ -229,6 +229,7 @@ func (n *Node) checkClaudeTakeoverStart(ctx context.Context, id string, r resume
 	if _, codex := n.codexLauncher(ctx, r.launcher); codex || !n.canLoadClaudeTakeoverHooks(ctx) {
 		return ctx, claudeTakeoverRefusal("fork_only")
 	}
+	ctx = context.WithValue(ctx, claudePluginsChecked{}, true)
 	if r.execution.Model != "" {
 		if agent, err := n.launcherModelCheck(ctx, r.launcher, r.execution.Model); err != nil || agent != "claude" {
 			return ctx, claudeTakeoverRefusal("fork_only")
@@ -240,9 +241,10 @@ func (n *Node) checkClaudeTakeoverStart(ctx context.Context, id string, r resume
 	return ctx, nil
 }
 
+// canLoadClaudeTakeoverHooks waits for a current version: the original Claude is stopped on its answer.
 func (n *Node) canLoadClaudeTakeoverHooks(ctx context.Context) bool {
 	_, err := os.Stat(filepath.Join(n.hooksPlugin("claude"), "hooks", "hooks.json"))
-	return err == nil && n.claudeLoadsPlugins(ctx)
+	return err == nil && n.claudePluginsBy(ctx, (*claude.VersionCache).Fresh)
 }
 
 // A wrapper that pins another profile would otherwise override the launch's environment assignment.

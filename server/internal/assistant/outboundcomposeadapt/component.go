@@ -534,6 +534,7 @@ type Component struct {
 	hook               *HookShadow
 	legacyHookFallback bool
 	completer          outboundcompose.Completer
+	ownerStyleSamples  OwnerStyleSamplesFunc
 	actionLedger       *outboundreceipt.ActionLedger
 	bridge             modeBridgeState
 	// bridgeContributors is the optional installed-extension lister used by the

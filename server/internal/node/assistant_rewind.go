@@ -193,8 +193,8 @@ func (n *Node) rewindClaudeAssistant(ctx context.Context, id string, o rewindOpt
 			version = tr.version
 		}
 	}
-	if version == "" {
-		version = n.claudeV.get(ctx)
+	if version == "" { // a current one: the pending rewind saved below stays when Claude Code refuses its anchor
+		version = n.claudeV.last.Fresh(ctx, claudeVersionOf)
 	}
 	if !versionAtLeast(version, roundMinClaude) {
 		return nil, rewindError(rewindUnsupported, "Rewinding an assistant conversation requires Claude Code 2.1.322 or later.")

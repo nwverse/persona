@@ -749,7 +749,7 @@ func TestFakeCodexRewindAppServer(t *testing.T) {
 		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": result})
 		fmt.Println(string(b))
 	}
-	os.Exit(0)
+	exitNodeTest(0)
 }
 
 func setupFakeCodexRewindBin(t *testing.T, thread, rollout, resumeOut, envOut string) {
