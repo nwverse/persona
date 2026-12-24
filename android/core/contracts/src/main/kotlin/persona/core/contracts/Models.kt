@@ -754,6 +754,8 @@ data class Session(
     @SerialName("assistant") val assistant: Boolean = false,
     /** The hub says the session matches an Agent directory hide rule. Older hubs leave this out. */
     @SerialName("hidden_by_directory") val hiddenByDirectory: Boolean = false,
+    /** Conversation-dispatched Agent hidden from the Agents list while remaining under its owning conversation (#40686). */
+    @SerialName("hidden_in_agents") val hiddenInAgents: Boolean = false,
     /** A conversation put away in the archive (kept, not listed in active history). */
     @SerialName("archived") val archived: Boolean = false,
     /** When archive state last changed; absent on older hubs. */

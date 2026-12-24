@@ -247,6 +247,8 @@ class AgentsPreferences @Inject constructor(
             ?: remove(useHerdrTabNameKey(scope))
         acknowledged.hideAgentIntroducedUnread?.let { enabled -> this[hideAgentIntroducedUnreadKey(scope)] = enabled }
             ?: remove(hideAgentIntroducedUnreadKey(scope))
+        acknowledged.hideDispatchedAgents?.let { enabled -> this[hideDispatchedAgentsKey(scope)] = enabled }
+            ?: remove(hideDispatchedAgentsKey(scope))
         if (acknowledged.groupingSupported) this[hubGroupingKey(scope)] = acknowledged.grouping?.wire.orEmpty()
         else remove(hubGroupingKey(scope))
         if (acknowledged.sortSupported) this[hubSortKey(scope)] = acknowledged.sort?.wire.orEmpty()
@@ -286,6 +288,7 @@ class AgentsPreferences @Inject constructor(
                     store.edit {
                         it.remove(useHerdrTabNameKey(pair.scope))
                         it.remove(hideAgentIntroducedUnreadKey(pair.scope))
+                        it.remove(hideDispatchedAgentsKey(pair.scope))
                         it.remove(hubGroupingKey(pair.scope))
                         it.remove(hubSortKey(pair.scope))
                         it.remove(hubSortByActivityKey(pair.scope))
@@ -412,6 +415,8 @@ class AgentsPreferences @Inject constructor(
     override val hideAgentIntroducedUnread: Flow<Boolean?> get() = combine(store.data, displayHubs.paired()) { p, hubs -> (hubs.firstOrNull { it.selected } ?: hubs.singleOrNull())?.let { p[hideAgentIntroducedUnreadKey(it.scope)] } }
     override suspend fun setHideAgentIntroducedUnread(enabled: Boolean) = setHideAgentIntroducedUnreadForHub(enabled, null)
     suspend fun setHideAgentIntroducedUnreadForHub(enabled: Boolean, namespace: String?) = saveDisplay(namespace) { it.setHideAgentIntroducedUnread(enabled) }
+    override val hideDispatchedAgents: Flow<Boolean?> get() = combine(store.data, displayHubs.paired()) { p, hubs -> (hubs.firstOrNull { it.selected } ?: hubs.singleOrNull())?.let { p[hideDispatchedAgentsKey(it.scope)] } }
+    override suspend fun setHideDispatchedAgents(enabled: Boolean) = saveDisplay { it.setHideDispatchedAgents(enabled) }
     suspend fun dismissAgentIntroducedUnreadHint() { store.edit { it[agentIntroducedUnreadHintDismissedKey] = true } }
     suspend fun range(scope: String, value: AgentRange) { store.edit { it[agentRangeKey(scope)] = value.name } }
     suspend fun compact(value: Boolean) {
@@ -520,6 +525,7 @@ private fun hubSortByActivityKey(scope: String) = booleanPreferencesKey("agents-
 private fun hubRowStyleKey(scope: String) = stringPreferencesKey("agents-hub-row-style:$scope")
 private fun hubDetailedRowStyleKey(scope: String) = stringPreferencesKey("agents-hub-detailed-row-style:$scope")
 private fun hideAgentIntroducedUnreadKey(scope: String) = booleanPreferencesKey("agents-hide-agent-introduced-unread:$scope")
+private fun hideDispatchedAgentsKey(scope: String) = booleanPreferencesKey("agents-hide-dispatched-agents:$scope")
 private val agentIntroducedUnreadHintDismissedKey = booleanPreferencesKey("agents-agent-introduced-unread-hint-dismissed")
 private fun Preferences.ownsLegacy(pair: AgentsDisplayHub) = this[migrationScope]?.let { it == pair.scope } ?: pair.selected
 private fun foldsKey(grouping: AgentGrouping) = stringSetPreferencesKey("folds-${grouping.name}")

@@ -4,6 +4,7 @@
 // on click. "Show details in Agent rows" does not gate it. Nothing renders while both window and token usage are unknown.
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { t } from "../../i18n";
+import { countUse } from "../../lib/ui-placement-activation";
 import { contextHint } from "../../lib/context-notes";
 import { contextLabel, contextTier, contextTooltip, contextUsage, currentContextTokens, type ContextTier, type ContextUsage } from "../../lib/context-usage";
 import { bareModel } from "../../lib/model-change";
@@ -240,7 +241,10 @@ export function ContextMeter({
       ref={buttonRef}
       type="button"
       data-ui-placement="core/composer.context-meter"
-      onClick={() => setOpenState(!isOpen)}
+      onClick={() => {
+        if (!isOpen) countUse("core/composer.context-meter", Boolean(menuLabel));
+        setOpenState(!isOpen);
+      }}
       aria-haspopup="dialog"
       aria-expanded={isOpen}
       aria-label={tip}

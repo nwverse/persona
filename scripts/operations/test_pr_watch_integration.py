@@ -325,6 +325,42 @@ class WatcherIntegrationTests(unittest.TestCase):
         self.assertEqual(state["findings"][0]["category"], "architecture")
         self.assertEqual(state["outcome"], "findings")
 
+    def test_same_anchor_distinct_root_causes_merge_and_park_for_manual_resolution(self):
+        self.env["FAKE_REVIEW_FINDINGS"] = json.dumps([
+            {"path": "fix.py", "line": 2, "severity": "P1", "category": "code",
+             "summary": "validation missing", "suggestion": "validate input",
+             "root_cause": "sql-injection"},
+            {"path": "fix.py", "line": 2, "severity": "P1", "category": "architecture",
+             "summary": "validation missing", "suggestion": "route through admission gate",
+             "root_cause": "admission-gap"},
+        ])
+        self.env["FAKE_VERIFIER_RECORD"] = json.dumps({"verdict": "confirm", "category": "code",
+                                                       "reason": "both confirmed"})
+        calls = self.run_watch()
+        current = json.loads(self.state_path.read_text())
+        self.assertEqual(current["pr"]["state"], "OPEN")
+        self.assertNotIn("merged", current)
+        self.assertFalse(any(call.get("argv", [])[:2] == ["pr", "merge"] for call in calls))
+        state = json.loads((self.root / "watch-state.json").read_text())["prs"]["example/one#7"]
+        self.assertEqual(state["semantic"], "findings")
+        self.assertEqual(state["outcome"], "findings")
+        self.assertEqual(len(state["findings"]), 1)
+        finding = state["findings"][0]
+        self.assertEqual(set(finding),
+                         {"path", "line", "severity", "category", "summary", "suggestion"})
+        self.assertEqual(finding["category"], "architecture")
+        self.assertEqual(finding["summary"], "validation missing")
+        self.assertEqual(finding["suggestion"],
+                         "(1) route through admission gate; (2) validate input")
+        reviewed = next(call for call in calls if call.get("review"))
+        body = reviewed["review"]["comments"][0]["body"]
+        self.assertIn("route through admission gate", body)
+        self.assertIn("validate input", body)
+        self.assertIn("require author or maintainer resolution", reviewed["review"]["body"])
+        verifier_calls = [call for call in calls
+                          if "reviewer" in call and "adversarial verifier" in call["prompt"]]
+        self.assertEqual(len(verifier_calls), 2)
+
     def test_invalid_inline_anchor_falls_back_to_a_grouped_review(self):
         self.env["FAKE_REJECT_INLINE"] = "1"
         self.env["FAKE_REVIEW_FINDINGS"] = json.dumps([{"path": "fix.py", "line": 2, "severity": "P0",

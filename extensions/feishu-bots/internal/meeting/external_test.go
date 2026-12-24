@@ -306,6 +306,97 @@ func TestAutoJoinExternalRulesDedupArbitrationAndConflicts(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 }
 
+func TestAutoJoinExternalInFlightJoinFailureDoesNotPoisonPeerEventKey(t *testing.T) {
+	joinEntered := make(chan struct{}, 1)
+	releaseFirst := make(chan struct{})
+	var attempt atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "tok", "expire": 7200})
+		case "/open-apis/vc/v1/bots/join":
+			n := attempt.Add(1)
+			if n == 1 {
+				joinEntered <- struct{}{}
+				<-releaseFirst
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 121005, "msg": "transient failure"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]string{"meeting_id": "mt_retry_ok"}})
+		case "/open-apis/vc/v1/bots/events":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": []any{}}})
+		case "/open-apis/vc/v1/bots/leave":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+		}
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(st, nil, nil)
+	now := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+	mgr.now = func() time.Time { return now }
+
+	bots := []store.BotConfig{
+		{
+			ID: "bot-a", Name: "Bot A", Enabled: true, AppID: "cli_a", AppSecret: "sec_a",
+			Meeting: store.MeetingConfig{AutoJoin: true},
+		},
+	}
+	clientOf := func(b store.BotConfig) *feishu.Client {
+		return feishu.NewClient(b.AppID, b.AppSecret, "feishu").WithBaseURL(srv.URL)
+	}
+
+	// Start request A which enters BotJoinMeeting and blocks before failing.
+	doneA := make(chan ExternalAutoJoinResult, 1)
+	go func() {
+		doneA <- mgr.AutoJoinExternal(context.Background(), ExternalAutoJoinRequest{
+			MeetingNo: "777888999",
+			Topic:     "Sync",
+			EventKey:  "ev-inflight-A",
+		}, bots, clientOf)
+	}()
+
+	<-joinEntered
+
+	// Request B arrives with a different event_key while A is only mid-join.
+	resB := mgr.AutoJoinExternal(context.Background(), ExternalAutoJoinRequest{
+		MeetingNo: "777888999",
+		Topic:     "Sync",
+		EventKey:  "ev-inflight-B",
+	}, bots, clientOf)
+	if resB.Joined || resB.Status != "already_joined" {
+		t.Fatalf("expected already_joined while A is mid-join, got %+v", resB)
+	}
+	if st.HasExternalMeetingEvent("ev-inflight-B", now, externalEventRetention) {
+		t.Fatal("ev-inflight-B must NOT be persisted while holder is only mid-join")
+	}
+
+	// Let A fail; retrying B with the same event_key must succeed rather than returning duplicate_event.
+	close(releaseFirst)
+	resA := <-doneA
+	if resA.Joined || resA.Status != "failed" {
+		t.Fatalf("expected A to fail, got %+v", resA)
+	}
+
+	resBRetry := mgr.AutoJoinExternal(context.Background(), ExternalAutoJoinRequest{
+		MeetingNo: "777888999",
+		Topic:     "Sync",
+		EventKey:  "ev-inflight-B",
+	}, bots, clientOf)
+	if !resBRetry.Joined || resBRetry.Status != "joined" || resBRetry.MeetingID != "mt_retry_ok" {
+		t.Fatalf("expected retry of ev-inflight-B to succeed after A failed, got %+v", resBRetry)
+	}
+
+	_ = mgr.Leave(context.Background(), "bot-a", "mt_retry_ok")
+	time.Sleep(50 * time.Millisecond)
+}
+
 func TestAutoJoinExternalEventRetentionAndBound(t *testing.T) {
 	st, err := store.Open(t.TempDir())
 	if err != nil {

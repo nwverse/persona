@@ -1032,3 +1032,34 @@ func TestAVisitorsSessionListedElsewhereAsNotRunning(t *testing.T) {
 		}
 	})
 }
+
+// A Pi that does not name its agent is told by its runtime's id. While it runs the visitor's session alone, a command there
+// that names no session is that session's. Beside a session of the owner's nothing tells whose it is, and it gets no tools;
+// once Pi runs only the owner's, its commands are the owner's.
+func TestAPiThatNamesNoAgentIsAPi(t *testing.T) {
+	home := realHome(t)
+	states := map[string]json.RawMessage{piOwners: json.RawMessage(`{"launcher":"pi"}`), piVisitor: json.RawMessage(`{"visitor":true,"launcher":"pi"}`)}
+	w, procs := watchTools(newVisitorNodeHarness(t, home, states)), newTestProcs(t)
+	pi, terminal := procs.start("pi"), procs.start("terminal")
+	rt, _ := w.runtimeOf(pi, "pi", "")
+	command := pi.child("command")
+	for _, c := range []struct {
+		runs []string
+		as   string // what a command naming none, or the owner's session, is asked as
+	}{{[]string{piOwners}, ""}, {[]string{piVisitor}, piVisitor}, {[]string{piVisitor, piOwners}, "refused"}, {[]string{piOwners}, ""}} {
+		w.runs(rt, proto.StatusIdle, time.Now(), c.runs...)
+		none, owners := c.as, c.as
+		if c.as == "" { // the owner's: as it is named
+			owners = piOwners
+		}
+		if as := w.calls(command, ""); !all(as, none) {
+			t.Errorf("while Pi runs %q, a command naming no session asked as %q, want %q", c.runs, as, none)
+		}
+		if as := w.calls(command, piOwners); !all(as, owners) {
+			t.Errorf("while Pi runs %q, a command naming the owner's asked as %q, want %q", c.runs, as, owners)
+		}
+		if as := w.calls(terminal, piOwners); !all(as, piOwners) {
+			t.Errorf("while Pi runs %q, the owner's terminal asked as %q", c.runs, as)
+		}
+	}
+}

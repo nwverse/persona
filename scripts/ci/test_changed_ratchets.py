@@ -3222,7 +3222,9 @@ class SlotRetirementLedgerTests(CommandCase):
 
 class RenamesCommandTests(unittest.TestCase):
     def repo(self):
-        return changed_ratchets.Repository(tempfile.mkdtemp(prefix="renames-"))
+        root = tempfile.mkdtemp(prefix="renames-")
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        return changed_ratchets.Repository(root)
 
     def test_every_rename_call_passes_l0_to_avoid_limit_truncation(self):
         # #34353 left -l0 only on the under= branch; the global move-smuggling scan needs it too.

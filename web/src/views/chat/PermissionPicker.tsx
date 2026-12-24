@@ -23,6 +23,7 @@ import { catalogSnapshot, subscribeCatalogs, t } from "../../i18n";
 export const PERMISSION_CHIP_BASE = "touch-hit flex h-[30px] min-w-0 max-w-full shrink items-center gap-1 rounded-full border border-transparent px-2.5 text-[13px] leading-none whitespace-nowrap transition-colors duration-150 hover:border-line-strong hover:bg-hover aria-expanded:border-line-strong aria-expanded:bg-hover focus-visible:rounded-full! @max-[300px]/composer:px-2";
 import { applyModes, preloadModeWrites, useModeSet } from "./SessionDialogs";
 import { whenIdle } from "../../ui/stream/idle";
+import { countUse } from "../../lib/ui-placement-activation";
 import { whenFirstMessages } from "../../lib/first-screen-gate";
 
 const PLAN = "plan";
@@ -127,7 +128,8 @@ export const PermissionPicker = memo(function PermissionPicker({ session, assist
   const inTurn = ["working", "needs_you"].includes(activityOf(session));
   const nextTurn = olderCodexNode(session) && inTurn ? t("chat-sessiondialogs.permission_next_turn") : undefined;
   const tip = session.bypass_pending ? bypassNote(session, assistant) : own && mode !== BYPASS_MODE ? own.detail : modeTip(mode);
-  const variant = useContext(ComposerLayout)?.variants["core/composer.permission-mode"];
+  const composerLayout = useContext(ComposerLayout);
+  const variant = composerLayout?.variants["core/composer.permission-mode"];
   const quiet = !needsAction && !bypass && variant === "compact";
   // the chip and the checked menu row read the same mapping: a listed session's own approval is the shield, Full access
   // the warning triangle (never the shield); only the pending wait turns the chip red.
@@ -172,7 +174,7 @@ export const PermissionPicker = memo(function PermissionPicker({ session, assist
         {!quiet && <span className={cx("min-w-0 truncate", !bypass && !needsAction && "@max-[300px]/composer:hidden")}>{label}</span>}
         {!quiet && !unavailable && <Icon name="chevron" size={14} stroke={2} className="shrink-0 @max-[300px]/composer:hidden" />}
       </button>
-      {menu.anchor && <Menu anchor={menu.anchor} onClose={menu.close} side="top" width={300} header={status || nextTurn} headerAsWritten items={pickerItems(session, (m) => void set({ permission_mode: m }), assistant, all)} />}
+      {menu.anchor && <Menu anchor={menu.anchor} onClose={menu.close} side="top" width={300} header={status || nextTurn} headerAsWritten items={pickerItems(session, (m) => { countUse("core/composer.permission-mode", composerLayout?.visibility["core/composer.permission-mode"] === "more"); void set({ permission_mode: m }); }, assistant, all)} />}
     </>
   );
 });

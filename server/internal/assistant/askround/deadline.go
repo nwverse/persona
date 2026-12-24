@@ -144,6 +144,11 @@ func RecommendsGrant(a DeadlineArgs) bool {
 	return false
 }
 
+// GrantCard reports whether an option question card ix recommends grants execution.
+func GrantCard(ix proto.Interaction) bool {
+	return slices.ContainsFunc(ix.Questions, func(q proto.Question) bool { return grantsLabel(q.Options, q.Recommend) })
+}
+
 func grantsLabel(options []proto.QuestionOption, label string) bool {
 	return slices.ContainsFunc(options, func(o proto.QuestionOption) bool {
 		return o.GrantsExecute && strings.TrimSpace(o.Label) == strings.TrimSpace(label)

@@ -144,6 +144,28 @@ func TestSpikeOverFiveTimesTheHourMean(t *testing.T) {
 	}
 }
 
+func TestSpikeWaitsUntilUsageExceedsFiveTimesTheMean(t *testing.T) {
+	f := Open("")
+	for _, pull := range []struct {
+		at, tokens string
+		want       int
+	}{
+		{"09:10", "5000", 0},
+		{"09:20", "5001", 1},
+		{"09:30", "6000", 0},
+	} {
+		st := stateWith(
+			"2026-11-11 09 alpha 900",
+			"2026-11-12 09 alpha 1100",
+			"2026-11-13 09 alpha "+pull.tokens,
+		)
+		got, err := f.Alerts(st, nowAt("2026-11-13 "+pull.at), loc)
+		if err != nil || len(got) != pull.want || (len(got) == 1 && got[0].Key != "spike:alpha") {
+			t.Errorf("%s tokens: want %d spike alerts, got %+v, err %v", pull.tokens, pull.want, got, err)
+		}
+	}
+}
+
 func TestSetRejectsBadBudgets(t *testing.T) {
 	f := Open("")
 	if err := f.Set(Budget{Span: "month", Limit: 10}); err == nil {

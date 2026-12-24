@@ -22,6 +22,7 @@ const (
 // Why a can_wait decision is pushed all the same, in the words task_review answers with.
 const (
 	NoWaitNeverDefault = "it cannot be undone or other people will see it"
+	NoWaitGrant        = "its deadline only reminds the user: only their own press grants execution"
 	NoWaitDeadline     = "its deadline is within 12 hours"
 	NoWaitBriefingSoon = "no daily briefing is due within 24 hours"
 	NoWaitBriefingTime = "no daily briefing is due at least 12 hours before its deadline"
@@ -81,6 +82,15 @@ func Waits(deadline time.Time, reversible, neverDefaultWhy bool, briefingDue, no
 		return false, NoWaitBriefingTime
 	}
 	return true, ""
+}
+
+// NoWaitReason is reason (Waits) for a decision that recommends granting execution when grants: a deadline of its own is
+// not one that cannot be undone, it only reminds. Without a deadline its why_owner is what keeps it from waiting.
+func NoWaitReason(reason string, deadline time.Time, grants bool) string {
+	if grants && !deadline.IsZero() && reason == NoWaitNeverDefault {
+		return NoWaitGrant
+	}
+	return reason
 }
 
 // WaitOver says why a decision held for a briefing since it was raised is pushed after all at now

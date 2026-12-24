@@ -66,7 +66,7 @@ func isPhysicalSecretOrForm(ix proto.Interaction) bool {
 		return true
 	}
 	switch strings.ToLower(canonicalInnerTool(ix.ToolName)) {
-	case proto.SecretRunTool, proto.SecretHandoffTool, proto.CommandInputTool,
+	case proto.SecretRunTool, proto.SecretHandoffTool, proto.CommandInputTool, proto.ScheduledScriptApprovalTool,
 		"secret_store", "personal_unlock", "auth_relay", "ask_user", "ui_confirm", "urgent_call":
 		return true
 	}
@@ -133,7 +133,7 @@ func isLowRiskInternalInteraction(ix proto.Interaction) bool {
 	}
 	inner := strings.ToLower(canonicalInnerTool(ix.ToolName))
 	switch inner {
-	case "", "message_send", "mail_send", "schedule_routine", "watch_source", "external_sources_write", "subscription_save", "todo_delete":
+	case "", "message_send", "mail_send", "schedule_routine", proto.ScheduledScriptApprovalTool, "watch_source", "external_sources_write", "subscription_save", "todo_delete":
 		return false
 	}
 	return !credentialOrLockWrite(ix.ToolName) && !IsPhoneWriteTool(inner)
@@ -199,6 +199,11 @@ func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpa
 		}
 		return evaluatePersonaSettingsCard(ix, !caller.Allowed())
 	case "schedule_followup":
+		if hasScript, err := schedulePayloadHasScript(ix.ToolInput); err != nil {
+			return denyGate("unparseable_schedule_payload")
+		} else if hasScript {
+			return denyGate("scheduled_script_owner_only")
+		}
 		return allowGate(assistantwire.AutonomousActionScheduleFollowup, extractScheduleTarget(ix.ToolInput), "autonomous_schedule_followup")
 	case "schedule_routine":
 		return evaluateScheduleRoutineCard(ix, routineCommandRisk)
@@ -268,6 +273,13 @@ func EvaluateHubCard(caller TrustDecision, ix proto.Interaction, hasAuthLink boo
 	if inner == "schedule_routine" {
 		return evaluateScheduleRoutineCard(ix, defaultRoutineCommandRisk)
 	}
+	if inner == "schedule_followup" {
+		if hasScript, err := schedulePayloadHasScript(ix.ToolInput); err != nil {
+			return denyGate("unparseable_schedule_payload")
+		} else if hasScript {
+			return denyGate("scheduled_script_owner_only")
+		}
+	}
 	if IsPhoneWriteTool(inner) {
 		return EvaluatePhoneWrite(caller, inner, ix.ToolInput, privacySpaceOutbound)
 	}
@@ -294,6 +306,11 @@ func defaultRoutineCommandRisk(cmd string) string {
 }
 
 func evaluateScheduleRoutineCard(ix proto.Interaction, routineCommandRisk func(string) string) GateDecision {
+	if hasScript, err := schedulePayloadHasScript(ix.ToolInput); err != nil {
+		return denyGate("unparseable_routine_payload")
+	} else if hasScript {
+		return denyGate("scheduled_script_owner_only")
+	}
 	cmds, err := extractRoutineRunIfCommands(ix.ToolInput)
 	if err != nil {
 		return denyGate("unparseable_routine_payload")
@@ -697,6 +714,54 @@ func extractRoutineRunIfCommands(raw json.RawMessage) ([]string, error) {
 		cmds = append(cmds, c)
 	}
 	return cmds, nil
+}
+
+// schedulePayloadHasScript reports whether a schedule tool card carries a
+// script mode or script payload at the top level or under task/changes.
+func schedulePayloadHasScript(raw json.RawMessage) (bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false, nil
+	}
+	if trimmed[0] != '{' {
+		return false, errors.New("schedule payload must be a JSON object")
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &top); err != nil {
+		return false, err
+	}
+	var inspect func(map[string]json.RawMessage) (bool, error)
+	inspect = func(obj map[string]json.RawMessage) (bool, error) {
+		for k, v := range obj {
+			switch {
+			case strings.EqualFold(k, "script"):
+				if !bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+					return true, nil
+				}
+			case strings.EqualFold(k, "mode"):
+				var mode string
+				if err := json.Unmarshal(v, &mode); err != nil {
+					return true, nil
+				}
+				if strings.TrimSpace(mode) != "" && !strings.EqualFold(strings.TrimSpace(mode), proto.TaskModeAgent) {
+					return true, nil
+				}
+			case strings.EqualFold(k, "task") || strings.EqualFold(k, "changes"):
+				sub := bytes.TrimSpace(v)
+				if len(sub) > 0 && sub[0] == '{' {
+					var nested map[string]json.RawMessage
+					if err := json.Unmarshal(sub, &nested); err != nil {
+						return false, err
+					}
+					if found, err := inspect(nested); err != nil || found {
+						return found, err
+					}
+				}
+			}
+		}
+		return false, nil
+	}
+	return inspect(top)
 }
 
 func extractWatchTarget(raw json.RawMessage) string {

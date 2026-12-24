@@ -195,3 +195,23 @@ func TestActiveConversationIDsAndSnapshotProgressHint(t *testing.T) {
 		t.Fatalf("stale progress hint should be omitted, got %q", got)
 	}
 }
+
+func TestOutsideDirectionWriteValuesOmitsEmptyConversationKey(t *testing.T) {
+	legacyOnly := map[string]*sampleDir{"lead-1": {Notes: "Leader"}}
+	got := OutsideDirectionWriteValues("prof", legacyOnly, func(d *sampleDir) bool { return d.ConversationOnly })
+	if _, hasConv := got[ConversationDirectionsKey]; hasConv {
+		t.Fatalf("empty conversation records must not add %s to CAS write set: %+v", ConversationDirectionsKey, got)
+	}
+	if _, hasDir := got[settings.DirectionsKey]; !hasDir || got[settings.ProfileKey] != "prof" {
+		t.Fatalf("missing profile or legacy directions key: %+v", got)
+	}
+
+	mixed := map[string]*sampleDir{
+		"lead-1": {Notes: "Leader"},
+		"side-1": {Notes: "Side", ConversationOnly: true},
+	}
+	gotMixed := OutsideDirectionWriteValues("prof", mixed, func(d *sampleDir) bool { return d.ConversationOnly })
+	if _, hasConv := gotMixed[ConversationDirectionsKey]; !hasConv {
+		t.Fatalf("non-empty conversation records must include %s: %+v", ConversationDirectionsKey, gotMixed)
+	}
+}

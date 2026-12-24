@@ -117,8 +117,8 @@ func (s *Service) createOutsideDirection(ctx context.Context, in directionCreate
 			d := &direction{Outside: &directionOutside{MachineID: ref.MachineID, SessionID: ref.SessionID}, Project: project,
 				By: directionByUser, At: now, Name: name, NameBy: directionByUser}
 			next[id] = d
-			legacyNext, convNext := convpins.SplitDirectionRecords(next, func(d *direction) bool { return d.ConversationOnly })
-			if err := createOutsideDirection(ctx, w, id, ref, map[string]any{settingsKey: profile, directionsKey: legacyNext, convpins.ConversationDirectionsKey: convNext}); err != nil {
+			values := convpins.OutsideDirectionWriteValues(profile, next, func(d *direction) bool { return d.ConversationOnly })
+			if err := createOutsideDirection(ctx, w, id, ref, values); err != nil {
 				return err
 			}
 			b.m = next

@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantskills"
@@ -23,11 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The scheduler reaches the rest of the assistant through its Host (#23799). The root pairs data from sibling
-// components, such as a workout report and the Health conversation for the day the workout started.
-
-// schedule is the Service's schedule component (internal/assistant/schedule). A Service gets it at its first use, a
-// Service a test builds as a literal too, with the empty books the Service's own fields had before the move (#23799).
+// schedule is the Service's schedule component (internal/assistant/schedule, #23799).
 func (s *Service) schedule() *schedule.Component {
 	if c := s.backgroundComponents.schedule.Load(); c != nil {
 		return c
@@ -43,12 +40,12 @@ func (s *Service) schedule() *schedule.Component {
 			return s.auditFleetAutonomy(ctx, machine, session, toolName, op, setting, summary, before, after, restoreTool, restoreArgs, proto.DecisionDirection, save)
 		},
 	)
+	c.SetScriptNodeCapable(func(m string) bool { return routinecheck.ScheduledScriptCapable(m, s.devs) })
 	s.backgroundComponents.schedule.CompareAndSwap(nil, c)
 	return s.backgroundComponents.schedule.Load()
 }
 
-// scheduleHost is the schedule component's Host: the Service it forwards to, held in a field (platform_host.go says
-// why).
+// scheduleHost forwards the schedule component's Host to Service.
 type scheduleHost struct {
 	platform.Base
 	platform.Routes

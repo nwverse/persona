@@ -1,5 +1,9 @@
 # Lessons: extension settings lifecycle
 
+- Test consecutive pulls against the same alert history (#40747). Token Usage warns when a model exceeds
+  five times its hourly average. Alerting at exactly five times consumes the daily reminder, so the next
+  pull stays silent even if usage has since crossed the threshold.
+
 - GitHub settings display a snapshot of Inbox mutes (#32388). Sending it back with an unrelated CI change
   can erase another device’s edits. Keep the writes separate. Applying a mute files open messages, so rolling
   back a connector preference cannot undo an early Inbox write.
