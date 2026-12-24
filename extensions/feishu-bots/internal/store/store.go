@@ -585,6 +585,7 @@ type stateFile struct {
 	PendingPermits       map[string]PendingPermit       `json:"pending_permits,omitempty"`
 	SeenChats            map[string]map[string]bool     `json:"seen_chats,omitempty"`
 	Meetings             []MeetingRecord                `json:"meetings,omitempty"`
+	ExternalEvents       map[string]time.Time           `json:"external_meeting_events,omitempty"`
 	PendingRegistrations map[string]PendingRegistration `json:"pending_registrations,omitempty"`
 	PendingCalendarAuths map[string]PendingCalendarAuth `json:"pending_calendar_auths,omitempty"`
 }
@@ -636,6 +637,7 @@ func emptyState() stateFile {
 		Permits:              map[string]PermitGrant{},
 		PendingPermits:       map[string]PendingPermit{},
 		SeenChats:            map[string]map[string]bool{},
+		ExternalEvents:       map[string]time.Time{},
 		PendingRegistrations: map[string]PendingRegistration{},
 		PendingCalendarAuths: map[string]PendingCalendarAuth{},
 	}
@@ -659,6 +661,9 @@ func ensureMaps(st *stateFile) {
 	}
 	if st.SeenChats == nil {
 		st.SeenChats = map[string]map[string]bool{}
+	}
+	if st.ExternalEvents == nil {
+		st.ExternalEvents = map[string]time.Time{}
 	}
 	if st.PendingRegistrations == nil {
 		st.PendingRegistrations = map[string]PendingRegistration{}
@@ -1106,6 +1111,74 @@ func (s *Store) ListMeetings(botID string) []MeetingRecord {
 		out = append(out, m)
 	}
 	return out
+}
+
+// HasExternalMeetingEvent reports whether an external auto-join event key is
+// recorded within the given retention window relative to now.
+func (s *Store) HasExternalMeetingEvent(key string, now time.Time, retention time.Duration) bool {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	at, ok := s.data.ExternalEvents[key]
+	if !ok {
+		return false
+	}
+	if retention > 0 && now.Sub(at) >= retention {
+		return false
+	}
+	return true
+}
+
+// RecordExternalMeetingEvent persists an external auto-join event key for
+// restart-resilient idempotency, pruning entries older than retention and
+// capping the stored set to maxEntries newest keys.
+func (s *Store) RecordExternalMeetingEvent(key string, now time.Time, retention time.Duration, maxEntries int) error {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.data.ExternalEvents == nil {
+		s.data.ExternalEvents = map[string]time.Time{}
+	}
+	if retention > 0 {
+		cutoff := now.Add(-retention)
+		for k, at := range s.data.ExternalEvents {
+			if !at.After(cutoff) {
+				delete(s.data.ExternalEvents, k)
+			}
+		}
+	}
+	s.data.ExternalEvents[key] = now
+	if maxEntries > 0 && len(s.data.ExternalEvents) > maxEntries {
+		type kv struct {
+			k string
+			t time.Time
+		}
+		all := make([]kv, 0, len(s.data.ExternalEvents))
+		for k, t := range s.data.ExternalEvents {
+			all = append(all, kv{k: k, t: t})
+		}
+		sort.Slice(all, func(i, j int) bool {
+			if all[i].t.Equal(all[j].t) {
+				return all[i].k < all[j].k
+			}
+			return all[i].t.Before(all[j].t)
+		})
+		for _, item := range all[:len(all)-maxEntries] {
+			delete(s.data.ExternalEvents, item.k)
+		}
+	}
+	return s.saveLocked()
 }
 
 // SaveRegistration persists a PendingRegistration keyed by bot_id.

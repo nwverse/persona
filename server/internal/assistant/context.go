@@ -136,10 +136,18 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	case c.Main:
 		cfg := s.settings(ctx)
 		c.BackgroundStarted = s.announceBackground(ctx) // until a message carrying it is delivered: its tasks are followed up in the background now (supervise_background.go)
-		names := s.leaderNames(ctx, cfg.Leaders)
 		hidden := s.privateSeats(ctx, cfg.Main)
-		c.SpaceSupervisors = s.supervisorSummaries(ctx, time.Now(), true)
-		livesnapshot.Directions(&c, cfg.Leaders, names, cfg.Main, hidden)
+		now := time.Now()
+		dirIDs := s.activeConversationLineIDs(ctx, cfg, cfg.Leaders, hidden, convpins.SnapshotActiveConversationCap)
+		names := s.leaderNames(ctx, dirIDs)
+		convpins.AnnotateSnapshotNames(dirIDs, names, func(id string) (*assistantwire.LeaderProgressSnapshot, bool) {
+			if d := s.directionOf(id); d != nil {
+				return d.Progress, d.ConversationOnly
+			}
+			return nil, false
+		}, now)
+		c.SpaceSupervisors = s.supervisorSummaries(ctx, now, true)
+		livesnapshot.Directions(&c, dirIDs, names, cfg.Main, hidden)
 		if !cleanRound && !background && s.autoSupervisionOn(ctx) {
 			s.live.mu.Lock()
 			snap := s.live.snap
