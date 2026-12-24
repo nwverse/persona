@@ -207,7 +207,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 	}
 	confirmEach := connector.ConfirmsEach(ctx)
 	// The connector's manifest keeps this action for the owner in every tier (Manifest.ConfirmOwner): the autonomous
-	// gate leaves the card alone (approval.Operation.OwnerOnly) and Apply refuses an autonomous resolution.
+	// gate leaves the card alone (approval.Operation.OwnerOnly) and Apply takes the owner's own fresh answer only.
 	ownerConfirm := h.connectorOwnerConfirms(prep.ConnectorID(), name)
 	moveSummary := ""
 	if moveCall != nil {
@@ -234,8 +234,13 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 			if err := applyCtx.Err(); err != nil {
 				return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, err)
 			}
-			if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !(!privacyReview && !confirmEach && !ownerConfirm && !inSpace(ix.Cwd) && proto.AutonomousAllowed(ix, r, time.Now())) {
+			if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !(!privacyReview && !confirmEach && !inSpace(ix.Cwd) && proto.AutonomousAllowed(ix, r, time.Now())) {
 				return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
+			}
+			// Read again when the write runs: the manifest may keep the action for the owner only since the card was
+			// made (an upgrade). Neither the hub's own answers nor a remembered one stand in for the owner here.
+			if (ownerConfirm || h.connectorOwnerConfirms(prep.ConnectorID(), name)) && (!r.UserAllowed() || r.Remembered) {
+				return "", fmt.Errorf("%w: only the owner's own answer runs %s", approval.ErrNotApplied, name)
 			}
 			if (privacyReview || files) && r.Remembered {
 				return "", fmt.Errorf("%w: outbound privacy review requires a fresh owner decision", approval.ErrNotApplied)

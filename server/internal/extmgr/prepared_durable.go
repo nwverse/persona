@@ -227,10 +227,14 @@ func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durabl
 		OutwardWrite:  d.DecisionClass() == proto.DecisionOutward,
 		Private:       d.Private() || meta.PrivacyReview || meta.ConfirmEach || inPrivacySpace,
 	}
-	// The manifest as it is now counts too: an upgrade that starts keeping the action for the owner covers a card made before it.
-	ownerConfirm := meta.OwnerConfirm || h.connectorOwnerConfirms(meta.ConnectorID, d.ToolName())
-	if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !(!meta.PrivacyReview && !meta.ConfirmEach && !ownerConfirm && !d.Private() && !inPrivacySpace && proto.AutonomousAllowed(ix, r, time.Now())) {
+	if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !(!meta.PrivacyReview && !meta.ConfirmEach && !d.Private() && !inPrivacySpace && proto.AutonomousAllowed(ix, r, time.Now())) {
 		return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
+	}
+	// An action its connector keeps for the owner in every tier takes the owner's own fresh answer only: neither the
+	// hub's own answers nor a remembered one. The manifest as it is now counts too, so an upgrade that starts keeping
+	// the action covers a card made before it.
+	if (meta.OwnerConfirm || h.connectorOwnerConfirms(meta.ConnectorID, d.ToolName())) && (!r.UserAllowed() || r.Remembered) {
+		return "", fmt.Errorf("%w: only the owner's own answer runs %s", approval.ErrNotApplied, d.ToolName())
 	}
 	if (meta.PrivacyReview || d.Private()) && r.Remembered {
 		return "", fmt.Errorf("%w: outbound privacy review requires a fresh owner decision", approval.ErrNotApplied)

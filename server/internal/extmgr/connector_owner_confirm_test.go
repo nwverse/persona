@@ -19,6 +19,8 @@ import (
 // (confirm_owner) and its ordinary write on a card (confirm_always).
 type ownerConfirmConnector struct {
 	applied atomic.Int32
+	// undeclared: the manifest does not list the secure call in confirm_owner (a version from before it did).
+	undeclared bool
 }
 
 const (
@@ -29,12 +31,15 @@ const (
 
 func (*ownerConfirmConnector) ID() string   { return "examplehome" }
 func (*ownerConfirmConnector) Name() string { return "Example Home" }
-func (*ownerConfirmConnector) Manifest() connector.Manifest {
-	return connector.Manifest{
+func (c *ownerConfirmConnector) Manifest() connector.Manifest {
+	m := connector.Manifest{
 		Capabilities:  []connector.Capability{connector.CapStatus, connector.CapActions},
-		ConfirmAlways: []string{ownerConfirmCall},
-		ConfirmOwner:  []string{ownerConfirmSecureCall},
+		ConfirmAlways: []string{ownerConfirmCall, ownerConfirmSecureCall},
 	}
+	if !c.undeclared {
+		m.ConfirmOwner = []string{ownerConfirmSecureCall}
+	}
+	return m
 }
 func (*ownerConfirmConnector) Status(context.Context) connector.Status {
 	return connector.Status{State: connector.StateOK}
@@ -52,9 +57,13 @@ func (c *ownerConfirmConnector) Do(context.Context, string, json.RawMessage) (st
 
 func newOwnerConfirmManager(t *testing.T) (*Manager, *ownerConfirmConnector) {
 	t.Helper()
+	return newOwnerConfirmManagerWith(t, &ownerConfirmConnector{})
+}
+
+func newOwnerConfirmManagerWith(t *testing.T, c *ownerConfirmConnector) (*Manager, *ownerConfirmConnector) {
+	t.Helper()
 	h := newTestManager(t)
 	h.store = newSentLedgerStore()
-	c := &ownerConfirmConnector{}
 	h.connectors = h.newConnectors(nil)
 	h.registerConnectors()
 	if err := h.addConnector(c); err != nil {
@@ -125,6 +134,12 @@ func TestConfirmOwnerApplyTakesOnlyTheOwnersAnswer(t *testing.T) {
 			t.Errorf("%s ran %d time(s) on an autonomous resolution", ownerConfirmSecureCall, n)
 		}
 		yes := true
+		if _, err := op.Apply(ctx, proto.Resolution{Allow: &yes, Remembered: true}); !errors.Is(err, approval.ErrNotApplied) {
+			t.Errorf("Apply with a remembered allow: err=%v, want ErrNotApplied", err)
+		}
+		if n := c.applied.Load(); n != 0 {
+			t.Errorf("%s ran %d time(s) before the owner's own answer", ownerConfirmSecureCall, n)
+		}
 		text, err := op.Apply(ctx, proto.Resolution{Allow: &yes})
 		return approval.Outcome{Text: text}, err
 	}
@@ -149,41 +164,75 @@ func TestConfirmOwnerLegacyAskRefusesAutonomousAnswer(t *testing.T) {
 	}
 }
 
-// The card outlives a manager restart: the replayed descriptor still takes only the owner's own answer.
+// The card outlives a manager restart: the replayed descriptor still takes only the owner's own answer. The
+// descriptor's own mark and the manifest as it is at the replay each hold on their own: the mark when the connector no
+// longer declares the action, the manifest when the card was made before the connector declared it.
 func TestConfirmOwnerDurableReplayTakesOnlyTheOwnersAnswer(t *testing.T) {
-	h1, c1 := newOwnerConfirmManager(t)
-	var raw []byte
-	h1.opts.AskPrepared = func(_ context.Context, _ proto.Interaction, op approval.Operation) (approval.Outcome, error) {
-		if op.Durable == nil {
-			t.Fatal("no durable descriptor")
-		}
-		var err error
-		if raw, err = json.Marshal(*op.Durable); err != nil {
-			t.Fatalf("marshal durable: %v", err)
-		}
-		return approval.Outcome{Clarifying: true, Text: approval.WaitingText}, nil
+	for _, tc := range []struct {
+		name                     string
+		madeUndeclared, replayed bool
+	}{
+		{name: "declared when made and at the replay"},
+		{name: "declared when made, not at the replay", replayed: true},
+		{name: "made before the connector declared it", madeUndeclared: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h1, c1 := newOwnerConfirmManagerWith(t, &ownerConfirmConnector{undeclared: tc.madeUndeclared})
+			var raw []byte
+			h1.opts.AskPrepared = func(_ context.Context, _ proto.Interaction, op approval.Operation) (approval.Outcome, error) {
+				if op.Durable == nil {
+					t.Fatal("no durable descriptor")
+				}
+				var err error
+				if raw, err = json.Marshal(*op.Durable); err != nil {
+					t.Fatalf("marshal durable: %v", err)
+				}
+				return approval.Outcome{Clarifying: true, Text: approval.WaitingText}, nil
+			}
+			ctx := connector.WithOwnerCaller(context.Background())
+			h1.callConnector(ctx, asker{machine: "box", session: "conv1"}, ownerConfirmSecureCall, json.RawMessage(ownerConfirmUnlockArgs))
+			if c1.applied.Load() != 0 {
+				t.Fatal("write ran before approval")
+			}
+			var restored approval.Durable
+			if err := json.Unmarshal(raw, &restored); err != nil {
+				t.Fatalf("unmarshal durable: %v", err)
+			}
+			h2, c2 := newOwnerConfirmManagerWith(t, &ownerConfirmConnector{undeclared: tc.replayed})
+			yes := true
+			for label, r := range map[string]proto.Resolution{
+				"an autonomous resolution": autonomy.AutonomousCardResolution(proto.IxPermission),
+				"a remembered allow":       {Allow: &yes, Remembered: true},
+			} {
+				if _, err := h2.ExecuteDurableApproval(context.Background(), restored, r); !errors.Is(err, approval.ErrNotApplied) {
+					t.Fatalf("durable replay with %s: err=%v, want ErrNotApplied", label, err)
+				}
+				if n := c2.applied.Load(); n != 0 {
+					t.Fatalf("%s ran %d time(s) on %s", ownerConfirmSecureCall, n, label)
+				}
+			}
+			if _, err := h2.ExecuteDurableApproval(context.Background(), restored, proto.Resolution{Allow: &yes}); err != nil {
+				t.Fatalf("durable replay with the owner's answer: %v", err)
+			}
+			if n := c2.applied.Load(); n != 1 {
+				t.Fatalf("the owner's replayed answer ran the write %d time(s), want 1", n)
+			}
+		})
 	}
+}
+
+// A connector that does not declare the action keeps today's behavior: the autonomous tier runs its confirm_always
+// write, live and on a replay. This is what #39136 reported for a write whose lock is named only in its arguments.
+func TestUndeclaredConfirmAlwaysWriteStaysWithTheTier(t *testing.T) {
+	h, c := newOwnerConfirmManagerWith(t, &ownerConfirmConnector{undeclared: true})
+	var (
+		allowed bool
+		reason  string
+	)
+	h.opts.AskPrepared = autonomousAssistant(t, &allowed, &reason)
 	ctx := connector.WithOwnerCaller(context.Background())
-	h1.callConnector(ctx, asker{machine: "box", session: "conv1"}, ownerConfirmSecureCall, json.RawMessage(ownerConfirmUnlockArgs))
-	if c1.applied.Load() != 0 {
-		t.Fatal("write ran before approval")
-	}
-	var restored approval.Durable
-	if err := json.Unmarshal(raw, &restored); err != nil {
-		t.Fatalf("unmarshal durable: %v", err)
-	}
-	h2, c2 := newOwnerConfirmManager(t)
-	if _, err := h2.ExecuteDurableApproval(context.Background(), restored, autonomy.AutonomousCardResolution(proto.IxPermission)); !errors.Is(err, approval.ErrNotApplied) {
-		t.Fatalf("durable replay with an autonomous resolution: err=%v, want ErrNotApplied", err)
-	}
-	if n := c2.applied.Load(); n != 0 {
-		t.Fatalf("%s ran %d time(s) on a replayed autonomous resolution", ownerConfirmSecureCall, n)
-	}
-	yes := true
-	if _, err := h2.ExecuteDurableApproval(context.Background(), restored, proto.Resolution{Allow: &yes}); err != nil {
-		t.Fatalf("durable replay with the owner's answer: %v", err)
-	}
-	if n := c2.applied.Load(); n != 1 {
-		t.Fatalf("the owner's replayed answer ran the write %d time(s), want 1", n)
+	res := h.callConnector(ctx, asker{machine: "box", session: "conv1"}, ownerConfirmSecureCall, json.RawMessage(ownerConfirmUnlockArgs))
+	if !allowed || res.IsError || c.applied.Load() != 1 {
+		t.Fatalf("undeclared write under the autonomous tier: allowed=%v reason=%q applied=%d result %+v", allowed, reason, c.applied.Load(), res)
 	}
 }

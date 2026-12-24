@@ -35,7 +35,8 @@
           "homeassistant_say"
         ],
         "confirm_owner": [
-          "homeassistant_secure_call"
+          "homeassistant_secure_call",
+          "homeassistant_automation_edit"
         ]
       }
     ],
