@@ -323,12 +323,9 @@ func (s *Service) deleteConversation(ctx context.Context, machine, id string) er
 		return &rpc.Error{Code: "conversation_busy", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.busy")}
 	}
 	cfg := s.settings(ctx)
-	if cfg.Main == id || s.isBackground(ctx, id) {
-		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.protected")}
-	}
-	if seat, _ := s.activeSupervisor(ctx, id); seat.IsDirection() || s.isLeader(ctx, id) {
-		// A lead chat is protected until its direction ends (#11392).
-		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.lead_protected")}
+	seat, _ := s.activeSupervisor(ctx, id)
+	if key := convpins.DeleteProtectionKey(cfg.Main == id || s.isBackground(ctx, id), seat.IsDirection() || s.isLeader(ctx, id), convpins.HasPin(cfg.PinnedConversations, id)); key != "" {
+		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), key)}
 	}
 	c, found := s.session(ctx, machine, id)
 	if !found || !c.Assistant {
@@ -459,8 +456,8 @@ func (s *Service) commitConversationDeletion(ctx context.Context, row deletedCon
 	s.prefs.change.Lock()
 	defer s.prefs.change.Unlock()
 	machine, id := row.Machine, row.ID
-	if s.isLeader(ctx, id) {
-		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.lead_protected")}
+	if key := convpins.DeleteProtectionKey(false, s.isLeader(ctx, id), convpins.HasPin(s.settings(ctx).PinnedConversations, id)); key != "" {
+		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), key)}
 	}
 	st := s.store()
 	if st == nil {

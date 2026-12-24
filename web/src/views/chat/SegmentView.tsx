@@ -558,7 +558,7 @@ export const SegmentView = memo(function SegmentView({
    *  it as a chip while the exchange runs, or once it was cut short (PlanCard.tsx PlanHead). */
   plan?: LatestPlan;
 }) {
-  const { preparingWindow, subagents, tasks, scope, workflowCalls = NO_WORKFLOW_CALLS, lineStyle, collaborationRoles: rolesOn, manager, closeoutSegment, children } = useChatContext();
+  const { watchSegment, preparingWindow, subagents, tasks, scope, workflowCalls = NO_WORKFLOW_CALLS, lineStyle, collaborationRoles: rolesOn, manager, closeoutSegment, children } = useChatContext();
   const processBlocks = useMessageProcessBlocks();
   const turnDone = !live && !seg.turnContinues;
   const showFinishedDetails = turnDone && !trace;
@@ -783,7 +783,7 @@ export const SegmentView = memo(function SegmentView({
     </Fragment>
   );
   return (
-    <section className="flex flex-col gap-3.5" style={{ "--seg-est": `${estimate}px` } as CSSProperties} data-segment data-segment-identity={identity} data-comment-turn={seg.user?.id}>
+    <section ref={watchSegment} className="flex flex-col gap-3.5" style={{ "--seg-est": `${estimate}px` } as CSSProperties} data-segment data-segment-identity={identity} data-comment-turn={seg.user?.id}>
       {mounted ? (
         internalReview ? (
           <div data-internal-card-review={internalReview.source} className="rounded-control border border-line bg-inset/60 px-3 py-2">

@@ -2,9 +2,12 @@ package proto
 
 // CodexConfig is the non-secret inventory remembered by the hub. Live owners and connection generations are never persisted.
 type CodexConfig struct {
-	BlockedIDs []string          `json:"blocked_ids,omitempty"`
-	Discovery  *bool             `json:"discovery,omitempty"`
-	Homes      []string          `json:"homes,omitempty"`
+	BlockedIDs []string `json:"blocked_ids,omitempty"`
+	Discovery  *bool    `json:"discovery,omitempty"`
+	Homes      []string `json:"homes,omitempty"`
+	// AutoHomes are the Homes only process discovery added, which the node may retire once idle. A home in Homes alone
+	// is configured or of unknown origin (a node or hub from before this field) and is never retired.
+	AutoHomes  []string          `json:"auto_homes,omitempty"`
 	LegacyHome string            `json:"legacy_home,omitempty"`
 	Servers    []CodexServer     `json:"servers,omitempty"`
 	Joined     map[string]string `json:"joined,omitempty"` // public session id -> stable instance id

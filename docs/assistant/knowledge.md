@@ -298,10 +298,10 @@ Heavy disk work also coordinates with host tools that load the same disk, such a
 Before it touches the disk, it takes the data directory's heavy-disk lock (`<data dir>/.heavy-disk.lock`, or the path in
 `PERSONA_HEAVY_DISK_LOCK`) with `flock(2)` `LOCK_EX | LOCK_NB`. This covers the one-time open maintenance, the archive lane's
 full-archive scan (compression, project rewrites, finished projects), recording retention, the daily prune, the index lane and the
-`kb/stats` disk walk. A host tool takes the same lock on the same file. Persona never truncates, renames, recreates or removes the file,
+`kb/stats` entry-count scan and disk walk. A host tool takes the same lock on the same file. Persona never truncates, renames, recreates or removes the file,
 and never changes its mode, because both sides must lock the same inode; an existing read-only file owned by the same user is enough.
 Taking the lock never waits. When another process holds it, the step stays due, logs one
-`kb: heavy-disk: step=<step> action=yield reason=lock_held` line, and retries in a later round. The index update and the disk walk give
+`kb: heavy-disk: step=<step> action=yield reason=lock_held` line, and retries in a later round. The index update, count scan and disk walk give
 the lock back while they wait out pressure at a yield point. If a host tool takes the lock meanwhile, they end early as a deferral, not a
 failure. The archive-lane steps above also defer to host resource pressure, for at most 30 minutes in a row so they cannot starve.
 Holders inside the Manager share one hold, so the heavy-lane limit still decides how much runs at once. A lock file that cannot be
@@ -1830,19 +1830,23 @@ and a disabled knowledge base (`kb.enabled: false`) returns 503 as before.
 
 ### Stats
 
-`GET /api/v1/kb/stats` answers `{entries, disk, search_index}` (`assistantwire.KBStats`), worked out in the manager so
-every client shows the same numbers:
+`GET /api/v1/kb/stats` answers `{entries, counts_ready, counts_pending, disk, search_index}` (`assistantwire.KBStats`),
+worked out in the manager so every client shows the same numbers:
 
-- **`entries`**: how many entries each kind's list shows (`Engine.List`, as `GET /api/v1/kb/{kind}`: a person marked
-  ignored, a document, meeting or event without a title and a merged project are in none), one field per kind, and
-  `total`, their sum. A recording counts under `recordings` whether or not an imported meeting is its too.
+- **`entries`**: how many entries each kind's list shows (`Engine.EntryCounts`, the same count as
+  `len(Engine.List(kind, ""))`: a person marked ignored, a document, meeting or event without a title and a merged
+  project are in none), one field per kind, and `total`, their sum. A recording counts under `recordings` whether or
+  not an imported meeting is its too. The scan runs in the background at most once a minute; requests return the last
+  completed snapshot. Until the first scan finishes, `counts_ready` is false, `counts_pending` is true and `entries`
+  holds zeros that mean "still counting", not a real empty knowledge base. The web Overview shows a counting state
+  until ready; older hubs omit these two fields and computed `entries` synchronously.
 - **`disk`**: the size of the files in the data directory in bytes (`kb.Store.DiskUse`: what the files hold, not the
   blocks they take; links are not followed). `bytes` leaves the search index out, since `.search/` is a cache worked
   out from the files that can be removed at any time, and `index_bytes` is the index's own, so the two add up to the
   directory. Notes directories outside it (`kb.extra_dirs`) and the history import's backups beside it
   (`kb-backups/`) are not counted. The walk stats every file, about a second at a few hundred thousand files, so the
   manager keeps a measure for 10 minutes (`kbStatsDiskEvery`) and says when it took it (`measured_at`); requests
-  during a walk wait for its answer.
+  return the last completed snapshot immediately and omit `disk` until the first walk finishes.
 - **`search_index`**: `ready` once the index's first build finished (`kb.Store.SearchIndexReady`), and `updated_at`
   when it last took in a change: the time its manifest was written, which an update does whenever it read, dropped
   or merged anything (`kb.Store.SearchIndexUpdated`; "Search index" below). Absent while there is no index; an index
