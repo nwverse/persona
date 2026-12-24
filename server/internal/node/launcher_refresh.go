@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -153,7 +154,7 @@ func (n *Node) refreshManagedLauncher(ctx context.Context, id, pane string) (boo
 		if process == config && (settings == "" || settings == config) {
 			return false, nil
 		}
-	} else if !modelswitch.LegacyManagedConfigDiffers(env, l) {
+	} else if !modelswitch.LegacyManagedConfigDiffers(env, l, netdiag.ProxyVars) {
 		return false, nil
 	}
 	if n.switchBusy(pctx, id) != "" {

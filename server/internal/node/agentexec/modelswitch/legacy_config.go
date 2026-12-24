@@ -1,14 +1,12 @@
 package modelswitch
 
-import (
-	"github.com/nwverse/persona/server/internal/node/netdiag"
-	"github.com/nwverse/persona/server/internal/proto"
-)
+import "github.com/nwverse/persona/server/internal/proto"
 
 // LegacyManagedConfigDiffers: for a pre-upgrade process, the node can verify only values which the launcher controls. Inherited proxy bypasses
 // and variables removed from the provider's arbitrary Env have no reliable provenance in an old process. A local
-// launcher has nothing here to compare with: its script exports its own gateway and sign-in.
-func LegacyManagedConfigDiffers(env map[string]string, l proto.ManagedLauncher) bool {
+// launcher has nothing here to compare with: its script exports its own gateway and sign-in. proxyVars are the
+// proxy variables the node knows.
+func LegacyManagedConfigDiffers(env map[string]string, l proto.ManagedLauncher, proxyVars []string) bool {
 	if l.Local {
 		return false
 	}
@@ -18,7 +16,7 @@ func LegacyManagedConfigDiffers(env map[string]string, l proto.ManagedLauncher) 
 			return true
 		}
 	}
-	for _, key := range netdiag.ProxyVars {
+	for _, key := range proxyVars {
 		if value, set := want[key]; set && env[key] != value {
 			return true
 		}

@@ -12,11 +12,11 @@ import (
 func TestLocalLauncherLeavesAnUnstampedProcessRunning(t *testing.T) {
 	env := map[string]string{"ANTHROPIC_BASE_URL": "https://script-gateway.example.com", "ANTHROPIC_AUTH_TOKEN": "script-fixture"}
 	l := proto.ManagedLauncher{Name: "mycc", Agent: "claude", Local: true, Env: "MYCC_OPTION=1"}
-	if modelswitch.LegacyManagedConfigDiffers(env, l) {
+	if modelswitch.LegacyManagedConfigDiffers(env, l, nil) {
 		t.Fatal("a local launcher's process was taken for one with other settings")
 	}
 	l.Local, l.BaseURL = false, "https://gateway.example.com"
-	if !modelswitch.LegacyManagedConfigDiffers(env, l) {
+	if !modelswitch.LegacyManagedConfigDiffers(env, l, nil) {
 		t.Fatal("a gateway launcher's process on another gateway was kept")
 	}
 }
