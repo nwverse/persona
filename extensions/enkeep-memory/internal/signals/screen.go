@@ -192,9 +192,9 @@ func knownObjects(st *store.State) []string {
 }
 
 // knownContractObjects returns the tool/host anchors that carry an established
-// pitfall contract: a non-empty fix or pitfall, a user edit, or a pinned rule.
-// A first error touching one of these is a precise contract-fingerprint hit
-// rather than a speculative repeat.
+// contract: a substantive fix, a user edit, or a pinned rule. A pitfall note
+// alone is not a verified contract. A first error touching one of these is a
+// precise contract-fingerprint hit rather than a speculative repeat.
 func knownContractObjects(st *store.State) []string {
 	var out []string
 	for _, e := range st.Entries {

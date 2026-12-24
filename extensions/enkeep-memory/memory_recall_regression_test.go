@@ -9,7 +9,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
-// P1-5: evidence session classes must flow through the adapter so the Gate 3
+// Evidence session classes must flow through the adapter so the Gate 3
 // dispatched_task / meta_dev / scheduled blacklist actually rejects them.
 func TestBuildIndexFromState_SessionClassBlacklist(t *testing.T) {
 	for _, class := range []string{"dispatched_task", "meta_dev", "scheduled"} {
@@ -34,7 +34,7 @@ func TestBuildIndexFromState_SessionClassBlacklist(t *testing.T) {
 	}
 }
 
-// P1-6: the MemoryClass fallback must prefer V06 and only use the legacy
+// The MemoryClass fallback must prefer V06 and only use the legacy
 // MemoryClass when V06 is empty.
 func TestRecallSourceMemoryClassFallback(t *testing.T) {
 	// V06 present wins.
@@ -51,7 +51,7 @@ func TestRecallSourceMemoryClassFallback(t *testing.T) {
 	}
 }
 
-// P1-10: session registry is TTL/LRU bounded rather than random eviction.
+// Session registry is TTL/LRU bounded rather than random eviction.
 func TestRecallSessionRegistryLRUAndTTL(t *testing.T) {
 	a := newApp()
 	t.Cleanup(a.Close)
@@ -80,23 +80,31 @@ func TestRecallSessionRegistryLRUAndTTL(t *testing.T) {
 	_ = s3
 }
 
-// P1-10: per-session injected cap trims FIFO.
+// Per-session cap bounds item ids and lineage markers together; an evicted
+// lineage marker must not permanently block a later same-lineage item.
 func TestRecallSessionInjectedCap(t *testing.T) {
 	s := newRecallSessionState(time.Now())
-	items := make([]memsrc.RecallItem, recallMaxInjectedPerSession+10)
+	const n = recallMaxInjectedPerSession + 40
+	items := make([]memsrc.RecallItem, n)
 	for i := range items {
-		items[i] = memsrc.RecallItem{ID: "id-" + string(rune('a'+i%26)) + "-" + itoaRoot(i), Kind: memsrc.RecallKindEntityFact}
+		items[i] = memsrc.RecallItem{
+			ID:         "id-" + itoaRoot(i),
+			Kind:       memsrc.RecallKindEntityFact,
+			LineageKey: "lin-" + itoaRoot(i),
+		}
 	}
 	s.commitLocked(items, memsrc.RecallTriggerTurnOpen)
-	if len(s.order) != recallMaxInjectedPerSession {
-		t.Fatalf("order len %d want exactly cap %d", len(s.order), recallMaxInjectedPerSession)
+	if len(s.injected) > recallMaxInjectedPerSession {
+		t.Fatalf("injected map len %d exceeds strict cap %d", len(s.injected), recallMaxInjectedPerSession)
 	}
-	if len(s.injected) != recallMaxInjectedPerSession {
-		t.Fatalf("injected map len %d want cap %d", len(s.injected), recallMaxInjectedPerSession)
+	if len(s.order) != len(s.injected) {
+		t.Fatalf("order %d != map %d (every key tracked)", len(s.order), len(s.injected))
 	}
-	// The earliest ids must have been evicted FIFO.
-	if _, ok := s.injected["id-a-0"]; ok {
-		t.Fatal("oldest injected id should be evicted")
+	if _, ok := s.injected["id-0"]; ok {
+		t.Fatal("oldest item id should be evicted")
+	}
+	if _, ok := s.injected["lineage:lin-0"]; ok {
+		t.Fatal("oldest lineage marker should be evicted too")
 	}
 }
 
@@ -110,4 +118,39 @@ func itoaRoot(i int) string {
 		i /= 10
 	}
 	return string(b)
+}
+
+// A persona MCP reference anywhere (including pitfall text) rejects the scope.
+func TestDeriveToolScope_PersonaMCPRejected(t *testing.T) {
+	e := &entry.Entry{
+		ID: "p", Facet: entry.Tools,
+		Object:  "mcp:persona:persona_tool_call",
+		Pitfall: "host: some remote failure detail",
+	}
+	if got := deriveRecallToolScope(e); got != "" {
+		t.Fatalf("persona MCP entry must yield empty scope, got %q", got)
+	}
+}
+
+// Free-text pitfall must not synthesize a cli: scope in Pass 1.
+func TestDeriveToolScope_FreeTextPitfallNotScoped(t *testing.T) {
+	e := &entry.Entry{
+		ID: "f", Facet: entry.Tools,
+		Pitfall: "cli: something failed while running the command",
+	}
+	if got := deriveRecallToolScope(e); got != "" {
+		t.Fatalf("free-text pitfall must not fabricate a scope, got %q", got)
+	}
+}
+
+// Structured explicit scope still wins even when pitfall is noisy.
+func TestDeriveToolScope_StructuredScopeWins(t *testing.T) {
+	e := &entry.Entry{
+		ID: "s", Facet: entry.Tools,
+		Object:  "cli:git",
+		Pitfall: "cli: something unrelated in prose",
+	}
+	if got := deriveRecallToolScope(e); got != "cli:git" {
+		t.Fatalf("structured cli:git must be returned, got %q", got)
+	}
 }

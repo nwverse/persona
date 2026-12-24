@@ -4100,7 +4100,7 @@ func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary,
 			be := &pagePoolCache.bases[baseIdx]
 			foundView := false
 			for i, v := range be.views {
-				if v.room == room && v.profile == profile && v.nonMainVerified == nonMainVerified && v.unifiedKey == unifiedKey && v.wireAppKey == wireAppKey && v.activeSrcKey == activeSrcKey {
+				if v.room == room && v.profile == profile && v.nonMainVerified == nonMainVerified && v.unifiedKey == unifiedKey && v.wireAppKey == wireAppKey && v.activeSrcKey == activeSrcKey && v.catalogKey == catalogKey {
 					if v.unifiedMeta == nil && view.unifiedMeta != nil {
 						be.views[i] = view
 					}

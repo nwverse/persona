@@ -6,7 +6,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 )
 
-// P2-3: an unknown object with >=2 errors must stay SigRetry and must not be
+// An unknown object with >=2 errors must stay SigRetry and must not be
 // upgraded to SigRepeat; an mcp:persona anchor is never a contract.
 func TestScreenUnknownObjectRepeatedErrorsStaysRetry(t *testing.T) {
 	st := newState()
@@ -39,7 +39,7 @@ func TestScreenUnknownObjectRepeatedErrorsStaysRetry(t *testing.T) {
 	}
 }
 
-// P2-3: an mcp:persona anchor with a fix is excluded from contracts.
+// An mcp:persona anchor with a fix is excluded from contracts.
 func TestKnownContractObjectsExcludesPersonaMCP(t *testing.T) {
 	st := newState()
 	st.Entries["p1"] = &entry.Entry{

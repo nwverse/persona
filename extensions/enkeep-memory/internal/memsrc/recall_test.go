@@ -438,7 +438,7 @@ func TestCatalogRenderBoundsAndNoLeak(t *testing.T) {
 		t.Fatal("catalog must be omitted when overhead-aware remaining < min")
 	}
 
-	// P1-2 boundary: existing item uses 3676 text + 3 overhead = 3679, leaving
+	// Overhead boundary: existing item uses 3676 text + 3 overhead = 3679, leaving
 	// room=121. The catalog text budget must subtract its own 3 B overhead
 	// (118 < 120) so it is omitted; forgetting the overhead would append and
 	// overflow the 3800 B content lock by up to 3 B.
@@ -499,7 +499,7 @@ func TestSanitizeRoute_OFamilyTokens(t *testing.T) {
 			t.Fatalf("route %q must be rejected", bad)
 		}
 	}
-	for _, good := range []string{"gemini-2.5-flash", "sprout-beta", "auto_model/sprout-beta"} {
+	for _, good := range []string{"gemini-2.5-flash", "local-flash", "auto_model/fast-model"} {
 		if _, ok := SanitizeRecallRefineRoute(good); !ok {
 			t.Fatalf("route %q should be allowed", good)
 		}

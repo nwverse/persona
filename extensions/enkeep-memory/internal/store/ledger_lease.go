@@ -437,7 +437,7 @@ func (s *Store) LedgerLoaded(dom LedgerDomain) bool {
 	}
 	s.ledgerMu.Lock()
 	defer s.ledgerMu.Unlock()
-	if !s.openOpts.LazyLedgers || s.split == nil || s.ledgerSlots == nil {
+	if !s.openOpts.LazyLedgers || !s.splitOn.Load() || s.ledgerSlots == nil {
 		return true
 	}
 	slot := s.ledgerSlots[norm]

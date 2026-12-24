@@ -84,15 +84,24 @@ func (a *app) recallSessionFor(id string) *recallSessionState {
 }
 
 // commitLocked records delivered ids and lineage markers and enforces the
-// per-session injected cap. Caller holds book.mu.
+// per-session injected-key cap. Both item ids and "lineage:<key>" markers go
+// through one FIFO queue so every map key is bounded and a lineage marker can
+// never outlive the cap as a permanent block. Caller holds book.mu.
 func (s *recallSessionState) commitLocked(items []memsrc.RecallItem, trigger string) {
-	for _, it := range items {
-		if _, exists := s.injected[it.ID]; !exists {
-			s.injected[it.ID] = struct{}{}
-			s.order = append(s.order, it.ID)
+	addKey := func(k string) {
+		if k == "" {
+			return
 		}
+		if _, exists := s.injected[k]; exists {
+			return
+		}
+		s.injected[k] = struct{}{}
+		s.order = append(s.order, k)
+	}
+	for _, it := range items {
+		addKey(it.ID)
 		if it.LineageKey != "" {
-			s.injected["lineage:"+it.LineageKey] = struct{}{}
+			addKey("lineage:" + it.LineageKey)
 		}
 		if trigger == memsrc.RecallTriggerToolError {
 			s.toolErrorBytes += memsrc.RenderRecallItemBytes(it)
@@ -447,21 +456,28 @@ func entryTexts(e *entry.Entry) []string {
 // and only falls back to conservative family inference. It never fabricates a
 // scope for Persona's own MCP tools or for anchor-free prose.
 func deriveRecallToolScope(e *entry.Entry) string {
-	raw := []string{e.Object, e.Type, e.Impact.Object, e.Pitfall}
+	// Structured anchors only: free-text Pitfall must never be treated as a
+	// scope token (it can contain phrases like "cli: something failed").
+	structured := []string{e.Object, e.Type, e.Impact.Object}
 	for _, sc := range e.Scopes {
 		if sc.Kind == entry.ScopeObject {
-			raw = append(raw, sc.Name)
+			structured = append(structured, sc.Name)
 		}
 	}
 
-	blob := strings.ToLower(strings.Join(raw, " "))
-	personaError := strings.Contains(blob, "mcp:persona") ||
-		strings.Contains(blob, "persona_tool") ||
-		strings.Contains(blob, "report_to_supervisor")
+	// Persona MCP blacklist is checked over structured anchors AND pitfall text
+	// (a protocol error may only appear in the pitfall). This short-circuits
+	// before any prefix matching so a persona error cannot synthesize a scope.
+	allText := strings.ToLower(strings.Join(append(append([]string{}, structured...), e.Pitfall), " "))
+	personaError := strings.Contains(allText, "mcp:persona") ||
+		strings.Contains(allText, "persona_tool") ||
+		strings.Contains(allText, "report_to_supervisor")
+	if personaError {
+		return ""
+	}
 
-	// Pass 1: explicit family-prefixed scopes, normalized to a single token.
-	// Persona MCP tokens are skipped rather than aborting other valid anchors.
-	for _, c := range raw {
+	// Pass 1: explicit family-prefixed structured scopes, normalized to one token.
+	for _, c := range structured {
 		tok := normalizeScopeToken(c)
 		if tok == "" || memsrc.IsBlacklistedToolScope(tok) {
 			continue
@@ -473,20 +489,15 @@ func deriveRecallToolScope(e *entry.Entry) string {
 		}
 	}
 
-	// A Persona protocol/parameter error with no independent environment anchor
-	// is handled platform side and must not enter the long-tail index.
-	if personaError {
-		return ""
-	}
-
-	// Pass 2: conservative family inference from well-known environment anchors.
+	// Pass 2: conservative family inference from structured anchors only.
+	blob := strings.ToLower(strings.Join(structured, " "))
 	switch {
 	case strings.Contains(blob, "ssh") || strings.Contains(blob, "remote host") || strings.Contains(blob, "host-"):
-		return "host:" + firstAnchorToken(raw)
+		return "host:" + firstAnchorToken(structured)
 	case strings.Contains(blob, "docker") || strings.Contains(blob, "container") || strings.Contains(blob, "podman"):
-		return "runtime:" + firstAnchorToken(raw)
+		return "runtime:" + firstAnchorToken(structured)
 	case strings.Contains(blob, "zsh") || strings.Contains(blob, "bash") || strings.Contains(blob, "heredoc") || strings.Contains(blob, "alias"):
-		return "shell:" + firstAnchorToken(raw)
+		return "shell:" + firstAnchorToken(structured)
 	case strings.Contains(blob, "git"):
 		return "cli:git"
 	}

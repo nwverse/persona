@@ -119,14 +119,14 @@ func TestMemoryRPC_RecallToolErrorAndAntiRepeat(t *testing.T) {
 		}
 		return out.(*memsrc.RecallResponse)
 	}
-	r1 := call()
-	if len(r1.Items) != 1 || r1.Items[0].ID != "tp-git-1" {
-		t.Fatalf("first tool_error should return the precise pitfall, got %+v", r1.Items)
+	first := call()
+	if len(first.Items) != 1 || first.Items[0].ID != "tp-git-1" {
+		t.Fatalf("first tool_error should return the precise pitfall, got %+v", first.Items)
 	}
 	// Second identical call in the same session is suppressed by anti-repeat.
-	r2 := call()
-	if len(r2.Items) != 0 {
-		t.Fatalf("repeat tool_error must be suppressed, got %+v", r2.Items)
+	second := call()
+	if len(second.Items) != 0 {
+		t.Fatalf("repeat tool_error must be suppressed, got %+v", second.Items)
 	}
 }
 

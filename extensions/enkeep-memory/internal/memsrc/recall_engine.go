@@ -145,8 +145,9 @@ func filterRecallDomain(items []RecallItem, req RecallRequest) []RecallItem {
 	return out
 }
 
-// selectToolErrorO1 performs the O(1) inverted-index precise lookup and then
-// re-applies the domain wall. It never falls back to fuzzy scanning.
+// selectToolErrorO1 performs bounded O(1) inverted-index lookups and then
+// applies the domain wall to every candidate before choosing the best one. It
+// never falls back to fuzzy scanning.
 func selectToolErrorO1(req RecallRequest, idx *RecallIndex, eligible []RecallItem, tr *RecallTrace) []RecallItem {
 	scope := normalizeToolScope(req.ToolScopes)
 	sig := NormalizeErrorSignature(req.ErrorSig)
@@ -157,17 +158,34 @@ func selectToolErrorO1(req RecallRequest, idx *RecallIndex, eligible []RecallIte
 		tr.RejectReasons["blacklisted_tool_scope"]++
 		return nil
 	}
-	hit, ok := idx.LookupToolError(scope, sig)
-	if !ok {
-		return nil
-	}
-	// The inverted index may hold an item the domain wall excludes.
+	eligibleByID := make(map[string]RecallItem, len(eligible))
 	for _, it := range eligible {
-		if it.ID == hit.ID {
-			return []RecallItem{it}
+		eligibleByID[it.ID] = it
+	}
+	cands := idx.LookupToolErrorCandidates(scope, sig)
+	var best RecallItem
+	bestScore := -1
+	found := false
+	for _, hit := range cands {
+		it, ok := eligibleByID[hit.ID]
+		if !ok {
+			continue // domain wall excluded this candidate
+		}
+		score := 0
+		if it.Verified {
+			score += 10
+		}
+		if it.Rank > best.Rank {
+			score += it.Rank
+		}
+		if !found || score > bestScore {
+			best, bestScore, found = it, score, true
 		}
 	}
-	return nil
+	if !found {
+		return nil
+	}
+	return []RecallItem{best}
 }
 
 // rankRecallCandidates applies deterministic rule scoring and returns at most
@@ -285,19 +303,20 @@ func dedupRecallItems(items []RecallItem, tr *RecallTrace) []RecallItem {
 
 	for _, it := range items {
 		cur := norm.NewBigramSet(it.Text)
+		lk := strings.TrimSpace(it.LineageKey)
 
-		// Gate 2a: lineage key.
-		if lk := strings.TrimSpace(it.LineageKey); lk != "" {
+		// Gate 2a: lineage key. The mapping is only ever written to an index
+		// that exists in out (after append or after a bigram merge), never to a
+		// pre-append len(out) that a later Gate 2b merge would leave stale.
+		if lk != "" {
 			if prior, ok := lineageSeen[lk]; ok {
 				if recallKindPriority(it.Kind) > recallKindPriority(out[prior].Kind) {
 					out[prior] = mergeRecallWinner(it, out[prior])
 					sets[prior] = cur
-					lineageSeen[lk] = prior
 				}
 				tr.RejectReasons["dup_lineage"]++
 				continue
 			}
-			lineageSeen[lk] = len(out)
 		}
 
 		// Gate 2b: bigram Jaccard against kept items.
@@ -313,11 +332,21 @@ func dedupRecallItems(items []RecallItem, tr *RecallTrace) []RecallItem {
 				out[dup] = mergeRecallWinner(it, out[dup])
 				sets[dup] = cur
 			}
+			// Bind this lineage to the surviving index so a later item sharing
+			// the key merges at the right place rather than a stale index.
+			if lk != "" {
+				if _, recorded := lineageSeen[lk]; !recorded {
+					lineageSeen[lk] = dup
+				}
+			}
 			tr.RejectReasons["dup_bigram"]++
 			continue
 		}
 		out = append(out, it)
 		sets = append(sets, cur)
+		if lk != "" {
+			lineageSeen[lk] = len(out) - 1
+		}
 	}
 	return out
 }
@@ -544,6 +573,11 @@ func catalogHandleMatches(it RecallItem, handleLower string) bool {
 				}
 			}
 		}
+	case RecallKindStanceTension:
+		switch handleLower {
+		case "stance", "verified-stance", "stance_tension", "tension", "deliberation":
+			return true
+		}
 	case RecallKindEntityFact:
 		if it.Triggers != nil {
 			for _, e := range it.Triggers.Entities {
@@ -554,7 +588,8 @@ func catalogHandleMatches(it RecallItem, handleLower string) bool {
 			}
 		}
 	case RecallKindPersonProfile:
-		if handleLower == "people" || handleLower == "person" || handleLower == "stance" || handleLower == "profile" {
+		switch handleLower {
+		case "people", "person", "key-people", "self-profile", "profile", "person_profile":
 			return true
 		}
 	}
@@ -801,7 +836,17 @@ func truncateBytes(s string, max int) string {
 		return s
 	}
 	if max <= 3 {
-		return s[:max]
+		// Return the longest valid UTF-8 prefix so a multi-byte rune is never
+		// split into an invalid sequence.
+		n := 0
+		for _, r := range s {
+			rb := len(string(r))
+			if n+rb > max {
+				break
+			}
+			n += rb
+		}
+		return s[:n]
 	}
 	max -= 3
 	for max > 0 && s[max]&0xC0 == 0x80 {

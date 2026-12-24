@@ -175,13 +175,19 @@ func BuildRecallIndex(sources []RecallSource, opts RecallIndexOptions) *RecallIn
 		RecallKindPersonProfile: {},
 	}
 	for _, src := range sources {
+		kind := deriveSourceKind(src)
 		if src.Tombstoned || src.Rejected {
-			idx.stats.WorkflowRejected["tombstone"]++
-			idx.stats.ToolRejected["tombstone"]++
-			idx.stats.OtherRejected["tombstone"]++
+			// Count each rejected source exactly once, attributed to its kind.
+			switch kind {
+			case RecallKindWorkflowCard:
+				idx.stats.WorkflowRejected["tombstone"]++
+			case RecallKindToolPitfall:
+				idx.stats.ToolRejected["tombstone"]++
+			default:
+				idx.stats.OtherRejected["tombstone"]++
+			}
 			continue
 		}
-		kind := deriveSourceKind(src)
 		switch kind {
 		case RecallKindWorkflowCard:
 			if it, reason, ok := projectWorkflow(src, opts); ok {
@@ -329,27 +335,55 @@ func (i *RecallIndex) Catalog() RecallCatalogData {
 	return i.catalog
 }
 
-// LookupToolError performs the O(1) precise inverted-index lookup. Both the
-// scope and signature are normalized with the same helpers used at build time.
-func (i *RecallIndex) LookupToolError(scope, sig string) (RecallItem, bool) {
+// LookupToolErrorCandidates performs bounded O(1) hash lookups and returns all
+// deduped candidates for a (scope, signature). It first tries the exact
+// normalized signature; on a miss it tries the request signature's token
+// prefixes from long to short, which covers the asymmetric case where the
+// stored fingerprint is shorter than the observed long error. The index itself
+// also contains prefixes of long stored signatures, so a short request matches
+// directly. Callers apply the domain wall and pick the best candidate.
+func (i *RecallIndex) LookupToolErrorCandidates(scope, sig string) []RecallItem {
 	if i == nil {
-		return RecallItem{}, false
+		return nil
 	}
 	sk := normalizeToolScope([]string{scope})
 	sg := NormalizeErrorSignature(sig)
 	if sk == "" || sg == "" {
-		return RecallItem{}, false
+		return nil
 	}
-	key := sk + "|" + sg
-	i.mu.RLock()
-	idxs := i.errorIndex[key]
-	i.mu.RUnlock()
-	if len(idxs) == 0 {
-		return RecallItem{}, false
+	keys := []string{sg}
+	pref := signaturePrefixes(sg) // ascending token count, 3..full
+	for k := len(pref) - 1; k >= 0; k-- {
+		if pref[k] == sg {
+			continue // already tried as the exact key
+		}
+		keys = append(keys, pref[k])
 	}
+
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	return i.items[idxs[0]], true
+	seen := map[int]bool{}
+	var out []RecallItem
+	for _, key := range keys {
+		for _, idx := range i.errorIndex[sk+"|"+key] {
+			if idx < 0 || idx >= len(i.items) || seen[idx] {
+				continue
+			}
+			seen[idx] = true
+			out = append(out, i.items[idx])
+		}
+	}
+	return out
+}
+
+// LookupToolError keeps the single-best convenience wrapper for callers that do
+// not need domain filtering; new selection code should use Candidates.
+func (i *RecallIndex) LookupToolError(scope, sig string) (RecallItem, bool) {
+	cs := i.LookupToolErrorCandidates(scope, sig)
+	if len(cs) == 0 {
+		return RecallItem{}, false
+	}
+	return cs[0], true
 }
 
 // ---- kind derivation ----
@@ -557,6 +591,10 @@ func projectTool(s RecallSource, opts RecallIndexOptions, day string) (RecallIte
 	if isSingleCodeBug(s) && !s.UserCorrected {
 		return RecallItem{}, "noise_code_bug", false
 	}
+	// Gate 3 shared provenance/session-class blacklist (dispatched/meta/scheduled).
+	if reason, bad := workflowNoiseBlacklisted(s); bad {
+		return RecallItem{}, reason, false
+	}
 
 	// Gate 4: speaker / domain compliance.
 	if s.AssistantOnly && !s.UserCorrected && !s.UserEdited {
@@ -709,7 +747,12 @@ func buildCatalogData(workflows, tools []RecallItem, sources []RecallSource) Rec
 	for k, v := range wb {
 		wd = append(wd, CatalogBucket{Name: k, Count: v})
 	}
-	sort.Slice(wd, func(i, j int) bool { return wd[i].Count > wd[j].Count })
+	sort.SliceStable(wd, func(i, j int) bool {
+		if wd[i].Count != wd[j].Count {
+			return wd[i].Count > wd[j].Count
+		}
+		return wd[i].Name < wd[j].Name
+	})
 
 	tb := map[string]int{}
 	for _, it := range tools {
@@ -726,7 +769,12 @@ func buildCatalogData(workflows, tools []RecallItem, sources []RecallSource) Rec
 	for k, v := range tb {
 		td = append(td, CatalogBucket{Name: k, Count: v})
 	}
-	sort.Slice(td, func(i, j int) bool { return td[i].Count > td[j].Count })
+	sort.SliceStable(td, func(i, j int) bool {
+		if td[i].Count != td[j].Count {
+			return td[i].Count > td[j].Count
+		}
+		return td[i].Name < td[j].Name
+	})
 
 	proj := map[string]bool{}
 	people, stance, dims := 0, 0, 0

@@ -222,7 +222,12 @@ func formatBuckets(buckets []CatalogBucket, limit int) string {
 	}
 	cp := make([]CatalogBucket, len(buckets))
 	copy(cp, buckets)
-	sort.SliceStable(cp, func(i, j int) bool { return cp[i].Count > cp[j].Count })
+	sort.SliceStable(cp, func(i, j int) bool {
+		if cp[i].Count != cp[j].Count {
+			return cp[i].Count > cp[j].Count
+		}
+		return cp[i].Name < cp[j].Name
+	})
 	if len(cp) > limit {
 		cp = cp[:limit]
 	}
