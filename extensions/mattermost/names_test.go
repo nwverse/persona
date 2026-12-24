@@ -302,3 +302,29 @@ func TestPostTimesFollowTheHubsCurrentZone(t *testing.T) {
 		t.Errorf("a post without a time reads %q", got)
 	}
 }
+
+// stalledHub never answers; it only gives up with its caller.
+type stalledHub struct{}
+
+func (stalledHub) RuntimeInfo(ctx context.Context) (wire.HubInfo, error) {
+	<-ctx.Done()
+	return wire.HubInfo{}, ctx.Err()
+}
+
+// A hub that does not name the zone costs the posts tool its zone budget, not the posts it has already read.
+func TestAStalledHubDoesNotFailThePostsTool(t *testing.T) {
+	old := zoneBudget
+	zoneBudget = 50 * time.Millisecond
+	t.Cleanup(func() { zoneBudget = old })
+	a := newDirectFake(t).app()
+	a.hub = stalledHub{}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	text, err := a.callTool(ctx, "mattermost_posts", json.RawMessage(`{"channel_id":"ch-alice"}`))
+	if err != nil {
+		t.Fatalf("the posts failed with the hub's zone: %v", err)
+	}
+	if !strings.Contains(text, "at 2026-11-11T00:30:00+08:00 by Alice Example (alice)") {
+		t.Errorf("want the zone given at start:\n%s", text)
+	}
+}

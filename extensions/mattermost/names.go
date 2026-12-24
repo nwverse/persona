@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"time"
+	_ "time/tzdata" // the hub names the user's zone; its machine may have no zoneinfo database
 
 	"github.com/nwverse/persona/sdk/go/wire"
 )
@@ -107,13 +108,19 @@ type zoneSource interface {
 	RuntimeInfo(context.Context) (wire.HubInfo, error)
 }
 
+// zoneBudget is how long a tool call waits for the hub to name the zone. The posts are already fetched by then, and a
+// hub that is slow to answer must not use up the time the author lookups still need.
+var zoneBudget = 2 * time.Second
+
 // zone is the user's time zone for one tool call: the hub's current one, so a change made after this program started
-// is picked up, or the one given at start when the hub cannot be asked.
+// is picked up, or the one given at start when the hub cannot be asked or does not answer within zoneBudget.
 func (a *app) zone(ctx context.Context) string {
 	a.mu.RLock()
 	hub, zone := a.hub, a.timezone
 	a.mu.RUnlock()
 	if hub != nil {
+		ctx, cancel := context.WithTimeout(ctx, zoneBudget)
+		defer cancel()
 		if info, err := hub.RuntimeInfo(ctx); err == nil {
 			return info.Timezone
 		}
