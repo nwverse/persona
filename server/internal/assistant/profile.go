@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"net/http"
@@ -30,12 +32,14 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
 	"github.com/nwverse/persona/server/internal/assistant/startops"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/todo/radar"
+	"github.com/nwverse/persona/server/internal/assistant/topics"
 	"github.com/nwverse/persona/server/internal/assistant/watchstall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -85,8 +89,7 @@ func (s *Service) assistantRel() string {
 // modelSettings are the settings in effect as the models read them (settingsView).
 func (s *Service) modelSettings(ctx context.Context) models.SettingsView {
 	v := s.settings(ctx)
-	return models.NewSettingsView(v.MachineID, v.Main, v.mainRouteMachine(), v.Launcher, v.DefaultPermissionMode, v.LimitFallbacks, v.collaborationRolesOn()).
-		WithAutomaticLimitFallbacks(autonomy.LimitFallbacksAuto(v.OrchestrationPolicy, v.LimitFallbacksOff, v.LimitFallbacks))
+	return models.NewSettingsView(v.MachineID, v.Main, v.mainRouteMachine(), v.Launcher, v.DefaultPermissionMode, v.LimitFallbacks, v.collaborationRolesOn())
 }
 
 // savedLauncher is the main chat's launcher as saved ("": none); false while the settings cannot be read.
@@ -131,6 +134,8 @@ type Settings struct {
 	Main          string `json:"main,omitempty"`
 	MainSelection string `json:"main_selection,omitempty"`  // private generation, including reselection and clear
 	MainMachineID string `json:"main_machine_id,omitempty"` // confirmed routing device of Main
+	// DaemonAlertTargets explicitly allowlists direction conversation ids for personad daemon-alert. Empty denies all.
+	DaemonAlertTargets []string `json:"daemon_alert_targets,omitempty"`
 	// MainRotatedFrom links the automatically archived predecessor of the current (or next) main chat.
 	MainRotatedFrom *SessionRef `json:"main_rotated_from,omitempty"`
 	// Former are the main conversations replaced since (newest first, POST /api/v1/assistant/main/new): their machine
@@ -153,6 +158,7 @@ type Settings struct {
 	ApprovalInlinePreview         *bool `json:"approval_inline_preview,omitempty"`
 	ApprovalInlinePreviewMaxChars *int  `json:"approval_inline_preview_max_chars,omitempty"`
 	CrossSpaceBorrow              *bool `json:"cross_space_borrow_enabled,omitempty"` // spaceborrow (#29609); nil is off
+	RequireOwnerAcceptance        *bool `json:"require_owner_acceptance,omitempty"`   // tasks.require_owner_acceptance (#38708); nil is off
 	// ApprovalMirrorTools replaces the write-tool allowlist for new main-conversation and direct-bot
 	// copies. Nil uses the default; an empty list disables both routes. Existing copies still finish.
 	ApprovalMirrorTools    *[]string `json:"approval_mirror_tools,omitempty"`
@@ -259,9 +265,10 @@ type Settings struct {
 	RecentTaskChats *bool `json:"recent_task_chats,omitempty"`
 	// ConversationOrder is the user's manual order of ordinary conversation ids (#12017). Empty keeps activity-time
 	// ordering. Clients append ids they do not currently hold so a limited read cannot silently discard the rest.
-	ConversationOrder        []string                        `json:"conversation_order,omitempty"`
-	PinnedConversations      []assistantwire.ConversationPin `json:"pinned_conversations,omitempty"`
-	PinnedDirectionsMigrated bool                            `json:"pinned_directions_migrated,omitempty"`
+	ConversationOrder        []string                              `json:"conversation_order,omitempty"`
+	PinnedConversations      []assistantwire.ConversationPin       `json:"pinned_conversations,omitempty"`
+	AgentConversations       []assistantwire.ConversationPlacement `json:"agent_conversations,omitempty"`
+	PinnedDirectionsMigrated bool                                  `json:"pinned_directions_migrated,omitempty"`
 	// ConversationTagFilters is the user's exact filter-entry order above the conversation list (#12018). Nil keeps
 	// the automatic all-in-use-tag row; a non-nil empty list is a deliberately customized empty row.
 	ConversationTagFilters []string `json:"conversation_tag_filters"`
@@ -270,13 +277,14 @@ type Settings struct {
 	ConversationGroups []assistantwire.ConversationGroup `json:"conversation_groups"`
 	// WorkGuide enables the on-demand work guide and tools. Nil defaults to on.
 	WorkGuide *bool `json:"work_guide,omitempty"`
-	// PromptRuntimeSlim selects runtime-specific Assistant instructions. An unset preference is off; autonomous turns it
-	// on whatever is saved, without rewriting it (promptRuntimeSlimOn).
+	// PromptRuntimeSlim selects runtime-specific Assistant instructions: default on when unset, explicit false opts out
+	// under guided, and autonomous keeps it on without rewriting it (promptRuntimeSlimOn).
 	PromptRuntimeSlim *bool `json:"prompt_runtime_slim,omitempty"`
 	// PromptDirect: stored false keeps the standard prompt profile under autonomous; unset or true there is the direct
 	// profile, and guided ignores it (directPromptOn).
 	PromptDirect *bool `json:"prompt_direct,omitempty"`
 	// AgentNotesDispatch, AgentNotesDispatchBytes and AgentBackgroundSearch are unset by default: off, 8 KiB, off.
+	UsageTaskOutcomes         *bool `json:"usage_task_outcomes,omitempty"`
 	AgentNotesDispatch        *bool `json:"agent_notes_dispatch,omitempty"`
 	AgentNotesDispatchBytes   *int  `json:"agent_notes_dispatch_bytes,omitempty"`
 	AgentBackgroundSearch     *bool `json:"agent_background_search,omitempty"`
@@ -321,6 +329,7 @@ type Settings struct {
 	IntegrationsV2 *bool `json:"integrations_v2,omitempty"`
 	// Record holds the feature channel and the Labs trials whose choice is a manager setting outside UILabs (#34178).
 	featurechanneladapt.Record
+	SwitchReferenceHandoff *bool `json:"switch_reference_handoff,omitempty"`
 	// CollaborationRoleCatalog is the retired parallel role catalog (#32131). The live roles of /model-roles are
 	// the one source now (docs/assistant/collaboration-roles.md); this field stays only so an N-1 settings
 	// document decodes and is written back without error or data loss. Nothing reads it as a role source.
@@ -347,10 +356,11 @@ type Settings struct {
 	// The reminders while a meeting records (#22603, meeting_guard_settings.go): after MeetingQuietMinutes with no speech
 	// (nil: 20, 0: never), at MeetingLimitMinutes of recording (nil: 180, 0: never); MeetingQuietAutoEnd ends a quiet
 	// meeting whose reminder nobody answered (nil: off, the owner's default).
-	MeetingQuietMinutes           *int    `json:"meeting_quiet_minutes,omitempty"`
-	MeetingLimitMinutes           *int    `json:"meeting_limit_minutes,omitempty"`
-	MeetingQuietAutoEnd           *bool   `json:"meeting_quiet_auto_end,omitempty"`
-	MeetingRoomWebRead            *bool   `json:"meeting_room_web_read,omitempty"`
+	MeetingQuietMinutes *int  `json:"meeting_quiet_minutes,omitempty"`
+	MeetingLimitMinutes *int  `json:"meeting_limit_minutes,omitempty"`
+	MeetingQuietAutoEnd *bool `json:"meeting_quiet_auto_end,omitempty"`
+	MeetingRoomWebRead  *bool `json:"meeting_room_web_read,omitempty"`
+	assistantwire.MeetingCompanionSettings
 	MeetingTranscriptionExtension *string `json:"meeting_transcription_extension,omitempty"`
 	// MeetingTranscriptionInstall pins MeetingTranscriptionExtension to the installation the owner named
 	// (transcribers.TranscriptionInstall): set with it on every PUT, never by the apps, never shown. Nil for the
@@ -361,7 +371,8 @@ type Settings struct {
 	DictationTranscriptionInstall   *string `json:"dictation_transcription_install,omitempty"`
 	// DeliveryGate: three-tier closeout gate for PR/Issue tasks (off, merged, live; delivery.go). nil falls back to
 	// DoneNeedsDelivery (true -> live, explicit false -> off) and otherwise defaults to merged.
-	DeliveryGate *string `json:"delivery_gate,omitempty"`
+	DeliveryGate            *string `json:"delivery_gate,omitempty"`
+	ExternalDeployVerifiers *bool   `json:"external_deploy_verifiers,omitempty"`
 	// DoneNeedsDelivery: legacy boolean toggle for live delivery gating (true -> live, false -> off; #3306,
 	// delivery.go). Kept for backward compatibility alongside DeliveryGate.
 	DoneNeedsDelivery *bool `json:"done_needs_delivery,omitempty"`
@@ -464,7 +475,7 @@ type Settings struct {
 	Leaders []string `json:"leaders,omitempty"`
 	// LimitFallbacks are the launchers, first choice first, that a conversation the owner relies on goes on with when a
 	// subscription's usage limit stops it, until that limit resets (#14435, limit_fallback.go). Empty (the default):
-	// it waits for the reset (autonomous: other launchers unless LimitFallbacksOff). persona_settings writes both, PUT not.
+	// it waits for the reset in every orchestration mode. Keep LimitFallbacksOff for older managers.
 	LimitFallbacks    []string `json:"limit_fallbacks,omitempty"`
 	LimitFallbacksOff bool     `json:"limit_fallbacks_off,omitempty"`
 	// MachineFallbacks are the backup computers, first choice first, that the main conversation, direction leaders, and
@@ -509,7 +520,9 @@ type Settings struct {
 	LoadAllTools *bool                         `json:"load_all_tools,omitempty"`
 	ToolSurface  assistantwire.ToolSurfaceMode `json:"sota_tool_surface,omitempty"`
 	// ToolFolding is the MCP tool-folding switch (#23568); an unset value defaults on (toolfold.ToolFoldingEnabled), explicit false is the rollback.
-	ToolFolding *bool `json:"tool_folding,omitempty"`
+	ToolFolding   *bool                       `json:"tool_folding,omitempty"`
+	CodeMode      *bool                       `json:"code_mode,omitempty"` // legacy assistant.code_mode projection; nil off
+	CodeModeLevel assistantwire.CodeModeLevel `json:"code_mode_level,omitempty"`
 	// ToolFoldingSensitive selects the high-sensitivity treatment: "exclude" (default scene baseline) or "fold" (fold-only).
 	ToolFoldingSensitive string `json:"tool_folding_sensitive,omitempty"`
 	// NextSuggestions: chats that have no suggestion of their own (Persona's conversations, Codex and the other
@@ -531,8 +544,8 @@ type Settings struct {
 	AutoSupervisionMode string `json:"auto_supervision_mode,omitempty"`
 	// SupervisionTriage is opt-in: eligible routine signals use the Sorting model before waking a supervisor.
 	SupervisionTriage *bool `json:"supervision_triage,omitempty"`
-	// PromptContextDedup enables grouped supervision entries and omits the About Me notes from compaction recovery.
-	// autonomous turns it on whatever is saved, without rewriting it (promptContextDedupOn).
+	// PromptContextDedup groups supervision entries and omits About Me notes from compaction recovery: default on when
+	// unset, explicit false opts out under guided, and autonomous keeps it on without rewriting it (promptContextDedupOn).
 	PromptContextDedup *bool `json:"prompt_context_dedup,omitempty"`
 	// ScheduleConclusionRelay relays scheduled runs' conclusions into the main conversation (#30415); on under autonomous.
 	ScheduleConclusionRelay *bool `json:"schedule_conclusion_relay,omitempty"`
@@ -550,6 +563,8 @@ type Settings struct {
 	SupervisionTodoIntervalMinutes *int `json:"supervision_todo_interval_minutes,omitempty"`
 	// SupervisionDedupWindowMinutes bounds elapsed-time semantic fingerprint suppression while the digest is on.
 	SupervisionDedupWindowMinutes *int `json:"supervision_dedup_window_minutes,omitempty"`
+	// SupervisionDirectionDenoise opts into folding identical routine notices across parallel tasks in one direction.
+	SupervisionDirectionDenoise *bool `json:"supervision_direction_denoise,omitempty"`
 	// StaleTodoEnabled defaults on. False suppresses supervisor, briefing and owner-escalation stale paths.
 	StaleTodoEnabled *bool `json:"stale_todo_enabled,omitempty"`
 	// StaleTodoAfterMinutes is the first no-next-step supervisor threshold (#25853). Nil uses 1440 minutes.
@@ -578,9 +593,9 @@ type Settings struct {
 	// follow-ups, task notices; prompts.BackgroundRounds). false is off (the default): the recent messages are every
 	// round's, as before. The summary is carried over either way.
 	MainHandoffSkipsBackground bool `json:"main_handoff_skips_background,omitempty"`
-	// UrgentRelay enables the opt-in urgent conversation_send priority channel: urgent/p0 messages jump ahead of normal
-	// queued relays, skip the 2-minute post-owner quiet window, and authorized interrupt: true sends reuse native
-	// Interject preemption on busy non-owner turns. false is off (the default).
+	// UrgentRelay enables opt-in queue and mid-turn priority for authorized conversation_send requests.
+	// false keeps normal FIFO (the default). true lets main/owner urgent and p0 messages preempt routine work,
+	// with aging to prevent starvation, and lets authorized interrupt: true sends use native mid-turn preemption.
 	UrgentRelay               bool  `json:"urgent_relay,omitempty"`
 	RelayNoInterruptOwnerTurn *bool `json:"relay_no_interrupt_owner_turn,omitempty"` // queue machine relays behind an active owner turn (#33479); nil/false off
 	// RelayQueueAlertMinutes reminds a wake-intended conversation_send sender once after its queued message waits at
@@ -628,11 +643,12 @@ func withProfileDigest(record storedSettings, digest *int) storedSettings {
 
 // settingsBook keeps the settings read last (with no database: the only copy).
 type settingsBook struct {
-	change      sync.Mutex // one change at a time
-	mu          sync.Mutex
-	profile     settings.ProfileCache[storedSettings]
-	mcpLanguage string
-	autonomy    *autonomy.Engine
+	change        sync.Mutex // one change at a time
+	mu            sync.Mutex
+	profile       settings.ProfileCache[storedSettings]
+	profileFlight settings.ProfileFlight
+	mcpLanguage   string
+	autonomy      *autonomy.Engine
 	// modelLedRetired: this manager moved a stored model_led to guided (retireModelLedPolicy), so the settings view
 	// carries orchestration_policy_notice for the clients to tell the owner once.
 	modelLedRetired atomic.Bool
@@ -680,9 +696,11 @@ func (v Settings) normalizedPins() []assistantwire.ConversationPin {
 
 func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings.ProfileEdit) error, edit profileEditOptions) (Settings, error) {
 	b := &s.prefs
+	b.profileFlight.Invalidate()
 	b.change.Lock()
 	var gateChanged, notify, migrated bool
 	defer func() {
+		b.profileFlight.Invalidate()
 		b.change.Unlock()
 		if edit.notify != nil {
 			*edit.notify = notify
@@ -696,8 +714,8 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 	mcpSettings := func(v Settings) settings.MCPToolSettings {
 		v = s.effective(ctx, v)
 		return settings.NewMCPToolSettings(v.ToolFolding, v.LoadAllTools, v.WorkGuide, v.Dashboards, v.OwnerReplyApproval,
-			v.WaitUntil != nil && *v.WaitUntil, v.MachineID, v.Main, v.mainRouteMachine(),
-			v.BackgroundSupervisor, cmp.Or(v.BackgroundSupervisorMachineID, v.MachineID), v.Leaders).WithBudgets(settings.EffectiveToolBudgets(v.ToolBudgets))
+			v.WaitUntil != nil && *v.WaitUntil, settings.BoolOn(v.ExternalDeployVerifiers), v.MachineID, v.Main, v.mainRouteMachine(),
+			v.BackgroundSupervisor, cmp.Or(v.BackgroundSupervisorMachineID, v.MachineID), v.Leaders).WithBudgets(settings.EffectiveToolBudgets(v.ToolBudgets)).WithCodeModeLevel(assistantwire.ResolveCodeModeLevel(string(v.CodeModeLevel), v.CodeMode))
 	}
 	before, floor := settings.MCPToolSettings{}, ""
 	var previous Settings
@@ -784,16 +802,16 @@ var (
 	todosV2DigestWindowOptions     = []int{0, 30, 60, 120}
 	// memoryExtensionStandingOptions are the standing budgets the owner may choose, in bytes: 4 KB (the default),
 	// 8 KB, 16 KB and 32 KB remain valid settings for older hubs.
-	memoryExtensionStandingOptions = []int{memoryExtensionStandingDefault, 8192, 16384, 32768}
+	memoryExtensionStandingOptions = []int{memoryapp.StandingDefault, 8192, 16384, 32768}
 )
 
 // memoryExtensionStandingBytes is the owner's choice of the memory extension's standing budget (Settings.
-// MemoryExtensionStandingBytes); an unset or unknown value is memoryExtensionStandingDefault.
+// MemoryExtensionStandingBytes); an unset or unknown value is memoryapp.StandingDefault.
 func (v Settings) memoryExtensionStandingBytes() int {
 	if v.MemoryExtensionStandingBytes != nil && slices.Contains(memoryExtensionStandingOptions, *v.MemoryExtensionStandingBytes) {
 		return *v.MemoryExtensionStandingBytes
 	}
-	return memoryExtensionStandingDefault
+	return memoryapp.StandingDefault
 }
 
 // memoryExtensionStandingBytes is the owner's choice as saved now (settingsLastGood: a failed read keeps the last one
@@ -805,11 +823,15 @@ func (s *Service) memoryExtensionStandingBytes(ctx context.Context) int {
 
 func (v Settings) workGuideOn() bool { return v.WorkGuide == nil || *v.WorkGuide }
 
-func (v Settings) hasTaskWorkspaceSettings() bool {
-	return len(v.Leaders) > 0 || string(v.OwnerWordsTriageEnabled) == "true" ||
+// hasTaskWorkspaceSettings reports whether any task-workspace setting is on, and returns the saved leader ids that
+// count. The external-source direction check reuses that same raw saved projection before the direction book has it.
+func (v Settings) hasTaskWorkspaceSettings() (bool, []string) {
+	leaders := v.Leaders
+	on := len(leaders) > 0 || string(v.OwnerWordsTriageEnabled) == "true" ||
 		v.todosV2PendingReviewSLAHours() != todosV2DefaultPendingReviewSLAHours ||
 		v.todosV2CanWaitSLAHours() != todosV2DefaultCanWaitSLAHours ||
 		v.todosV2DigestWindowMinutes() != todosV2DefaultDigestWindowMinutes || v.todosV2QuietHours() != ""
+	return on, leaders
 }
 
 func (v Settings) restartAutoResumeOn() bool { return settings.BoolOn(v.RestartAutoResume) }
@@ -822,15 +844,14 @@ func (v Settings) on(f featurechannel.Feature) bool {
 	return featurechanneladapt.FromSettings(v.Channel(), v.UILabs, v.Record, featurechannel.ModuleHealth()).On(f)
 }
 
-// promptContextDedupOn groups supervision entries and leaves About me out of compaction recovery: when saved on, or
-// under autonomous (autonomy.PromptSlimSetting).
+// promptContextDedupOn groups supervision entries and leaves About me out of compaction recovery (default on).
 func (v Settings) promptContextDedupOn() bool {
-	return autonomy.PromptSlimSetting(v.OrchestrationPolicy, v.PromptContextDedup)
+	return autonomy.PromptSlimDefaultOnSetting(v.OrchestrationPolicy, v.PromptContextDedup)
 }
 
-// promptRuntimeSlimOn selects runtime-specific Assistant instructions: when saved on, or under autonomous.
+// promptRuntimeSlimOn selects runtime-specific Assistant instructions (default on).
 func (v Settings) promptRuntimeSlimOn() bool {
-	return autonomy.PromptSlimSetting(v.OrchestrationPolicy, v.PromptRuntimeSlim)
+	return autonomy.PromptSlimDefaultOnSetting(v.OrchestrationPolicy, v.PromptRuntimeSlim)
 }
 
 // directPromptOn is whether the main conversation has the direct prompt profile (docs/assistant/assistant.md "Prompt
@@ -974,6 +995,11 @@ func (s *Service) notes(ctx context.Context) string {
 }
 
 func quietOn(v *bool) bool { return v == nil || *v }
+
+// namingPrefs converts the saved profile values to the naming component's preferences.
+func namingPrefs(v Settings) agentnaming.Prefs {
+	return agentnaming.NewPrefs(quietOn(v.AgentAutoNaming), agentnaming.Limit(v.AgentAutoNamingMax), agentnaming.Interval(v.AgentAutoNamingIntervalHours))
+}
 
 func inboxTriageEnabledOf(v Settings) bool    { return quietOn(v.InboxTriageEnabled) }
 func inboxTranslateEnabledOf(v Settings) bool { return quietOn(v.InboxTranslateEnabled) }
@@ -1307,27 +1333,18 @@ func (s *Service) settingsChanged(ctx context.Context) {
 	s.syncAutoSupervision(ctx)          // the automatic-supervision switch takes effect now (supervise_switch.go)
 	s.releaseOwnerAgentCards(ctx)       // Agents' cards a supervisor holds go to the owner once that switch is on (ask_owner.go)
 	s.transcriptionSettingsChanged(ctx) // only another contribution chosen drops the readiness answer
+	s.memoryDreams().Background().Wake()
 	s.ProfileChanged(ctx)
 	s.syncAgyIdleCompactionToNodes(ctx)
 	s.revalidateFailedStartDeferrals(ctx)
+	s.todos.workCache.Invalidate() // the Can wait SLA may have changed how long held decisions stay held (#39237)
+	s.syncInboxMainHandoff(ctx)
 	s.publish(ctx)
 }
 
 // assistantCwd is this manager's assistant directory on d, or "" while d has not reported its home.
 func (s *Service) assistantCwd(d Device) string {
-	return stateDirOn(d.Home, d.DataDir, identity.AssistantDirName(s.id))
-}
-
-// stateDirOn is the directory name in a machine's state directory: its data directory when it reported one (a custom
-// PERSONA_HOME), else ~/.persona; "" while it has not reported its home.
-func stateDirOn(home, dataDir, name string) string {
-	if home == "" {
-		return ""
-	}
-	if dataDir != "" {
-		return path.Join(dataDir, name)
-	}
-	return path.Join(home, ".persona", name)
+	return identity.StateDirOn(d.Home, d.DataDir, identity.AssistantDirName(s.id))
 }
 
 type assistantView struct {
@@ -1342,6 +1359,7 @@ type assistantView struct {
 	SystemDefaults            *workspacenaming.Rules  `json:"system_defaults,omitempty"`
 	Settings
 	Manager                       string `json:"manager"`
+	DirectionLimit                int    `json:"direction_limit,omitempty"`
 	ConversationGroupsConditional bool   `json:"conversation_groups_conditional"`
 	assistantwire.ConversationPinCapabilities
 	PermissionDefaults         permissionDefaults `json:"permission_defaults"`
@@ -1393,14 +1411,16 @@ type assistantView struct {
 	AutopullIdleDirections          bool   `json:"autopull_idle_directions"`
 	AutopullReplenishIdleDirections bool   `json:"autopull_replenish_idle_directions"`
 	PrioritizeOwnerRequests         bool   `json:"prioritize_owner_requests"`
+	SwitchReferenceHandoff          bool   `json:"switch_reference_handoff"`
 	CoveredByTask                   bool   `json:"covered_by_task"`
 	// RecordingDays, DeliveryGate and DoneNeedsDelivery are in effect, like MainTasksQuiet. RecordingDays is the old
 	// name of RecordingAudioDays, for clients from before #16412 (0: forever).
-	RecordingDays      int    `json:"recording_days"`
-	RecordingAudioDays int    `json:"recording_audio_days"`
-	RecordingTextDays  int    `json:"recording_text_days"`
-	DeliveryGate       string `json:"delivery_gate"`
-	DoneNeedsDelivery  bool   `json:"done_needs_delivery"`
+	RecordingDays      int                            `json:"recording_days"`
+	RecordingAudioDays int                            `json:"recording_audio_days"`
+	RecordingTextDays  int                            `json:"recording_text_days"`
+	DeliveryGate       string                         `json:"delivery_gate"`
+	DoneNeedsDelivery  bool                           `json:"done_needs_delivery"`
+	GitHubAuthStatus   assistantwire.GitHubAuthStatus `json:"github_auth_status"`
 	// MinutesDays is in effect: 0 means forever (the default); otherwise never fewer than RecordingTextDays.
 	MinutesDays int `json:"minutes_days"`
 	// KBTopics is in effect, like MainTasksQuiet.
@@ -1416,13 +1436,15 @@ type assistantView struct {
 	RecentTaskChats               bool     `json:"recent_task_chats"`
 	WorkGuide                     bool     `json:"work_guide"`
 	PromptRuntimeSlim             bool     `json:"prompt_runtime_slim"`
+	UsageTaskOutcomes             bool     `json:"usage_task_outcomes"`
 	AgentNotesDispatch            bool     `json:"agent_notes_dispatch"`
 	AgentNotesDispatchBytes       int      `json:"agent_notes_dispatch_bytes"`
 	assistantwire.ToolBudgetsView          // effective tool and pinned skill budgets
 	AgentBackgroundSearch         bool     `json:"agent_background_search"`
 	ConversationTopicsContext     bool     `json:"conversation_topics_context"`
 	ConversationTopicsAuto        bool     `json:"conversation_topics_auto"`
-	TasksKernel                   bool     `json:"tasks_kernel"` // Deprecated: Keep for clients that still check assistant.tasks-kernel.
+	TasksKernel                   bool     `json:"tasks_kernel"`       // Deprecated: Keep for clients that still check assistant.tasks-kernel.
+	TaskConversations             bool     `json:"task_conversations"` // explicit independent task starts are supported
 	TodosV2AutoSeen               string   `json:"todos_v2_auto_seen"`
 	TodosV2PendingReviewSLAHours  int      `json:"todos_v2_pending_review_sla_hours"`
 	TodosV2CanWaitSLAHours        int      `json:"todos_v2_can_wait_sla_hours"`
@@ -1457,10 +1479,11 @@ type assistantView struct {
 	MeetingTranscriptionExtension string   `json:"meeting_transcription_extension"`
 	MeetingTranscriptionReady     bool     `json:"meeting_transcription_ready"`
 	// The meeting reminders in effect (#22603): minutes (0: never) and the auto-end.
-	MeetingQuietMinutes             int    `json:"meeting_quiet_minutes"`
-	MeetingLimitMinutes             int    `json:"meeting_limit_minutes"`
-	MeetingQuietAutoEnd             bool   `json:"meeting_quiet_auto_end"`
-	MeetingRoomWebRead              bool   `json:"meeting_room_web_read"`
+	MeetingQuietMinutes int  `json:"meeting_quiet_minutes"`
+	MeetingLimitMinutes int  `json:"meeting_limit_minutes"`
+	MeetingQuietAutoEnd bool `json:"meeting_quiet_auto_end"`
+	MeetingRoomWebRead  bool `json:"meeting_room_web_read"`
+	assistantwire.MeetingCompanionView
 	DictationTranscriptionMode      string `json:"dictation_transcription_mode"`
 	DictationTranscriptionExtension string `json:"dictation_transcription_extension"`
 	DictationTranscriptionReady     bool   `json:"dictation_transcription_ready"`
@@ -1527,6 +1550,7 @@ type assistantView struct {
 	SupervisionDigestEnabled       bool `json:"supervision_digest_enabled"`
 	SupervisionTodoIntervalMinutes int  `json:"supervision_todo_interval_minutes"`
 	SupervisionDedupWindowMinutes  int  `json:"supervision_dedup_window_minutes"`
+	SupervisionDirectionDenoise    bool `json:"supervision_direction_denoise"`
 	StaleTodoEnabled               bool `json:"stale_todo_enabled"`
 	StaleTodoAfterMinutes          int  `json:"stale_todo_after_minutes"`
 	StaleTodoUnstartedAfterMinutes int  `json:"stale_todo_unstarted_after_minutes"`
@@ -1600,7 +1624,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	rotation := idleAutoRotateOf(v)
 	policy := supervisionDigestPolicyOf(v)
 	staleThresholds := staleTodoThresholdsOf(v)
-	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), ConversationGroupsConditional: convtags.GroupWritesSupported(s.store()), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(), FeatureChannels: featurechanneladapt.Channels(v.UILabs, v.Record, s.healthOn()),
+	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), DirectionLimit: leadersMost, ConversationGroupsConditional: convtags.GroupWritesSupported(s.store()), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(), FeatureChannels: featurechanneladapt.Channels(v.UILabs, v.Record, s.healthOn()),
 		InternalFleetAutonomy:         s.hello(ctx).Assistant.InternalFleetAutonomy,
 		TodoReadMetadata:              todoReadMetadataOf(v),
 		ApprovalPlainExplain:          v.ApprovalPlainExplain != nil && *v.ApprovalPlainExplain,
@@ -1625,6 +1649,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MeetingTranscriptionDefault: meetingTranscriptionDefaultOf(v), MeetingGlossary: meetingGlossaryOf(v),
 		MeetingTranscriptionExtension: meetingTranscriptionExtensionOf(v), MeetingTranscriptionReady: s.transcriptionReadyCached(),
 		MeetingQuietMinutes: meetingQuietMinutesOf(v), MeetingLimitMinutes: meetingLimitMinutesOf(v), MeetingQuietAutoEnd: meetingQuietAutoEndOf(v), MeetingRoomWebRead: meetingRoomWebReadOf(v),
+		MeetingCompanionView:       settings.MeetingCompanionProjection(v.MeetingCompanionSettings),
 		DictationTranscriptionMode: dictationModeOf(v), DictationTranscriptionExtension: dictationExtensionOf(v), DictationTranscriptionReady: dictationReady,
 		TaskWorkspacePreference:         s.taskWorkspacePreference(ctx),
 		WorkspaceCleanupRetention:       s.managedWorkspace().Retention(ctx),
@@ -1636,6 +1661,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		AutopullIdleDirections:          autopullIdleDirectionsOf(v),
 		AutopullReplenishIdleDirections: autopullReplenishIdleDirectionsOf(v),
 		PrioritizeOwnerRequests:         prioritizeOwnerRequestsOf(v),
+		SwitchReferenceHandoff:          settings.BoolOn(v.SwitchReferenceHandoff),
 		CoveredByTask:                   coveredByTaskOn(v),
 		MainBackgroundFolded:            quietOn(v.MainBackgroundFolded),
 		FoldRoutineRelayReplies:         v.foldRoutineRelayReplies(),
@@ -1643,6 +1669,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MainBackgroundToNotifications:   v.mainBackgroundToNotifications(),
 		WorkGuide:                       v.workGuideOn(),
 		PromptRuntimeSlim:               v.promptRuntimeSlimOn(),
+		UsageTaskOutcomes:               v.UsageTaskOutcomes != nil && *v.UsageTaskOutcomes,
 		AgentNotesDispatch:              v.NotesEnabled(),
 		AgentNotesDispatchBytes:         v.NotesBudget(),
 		ToolBudgetsView:                 settings.ToolBudgetsView(v.ToolBudgets),
@@ -1651,6 +1678,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ConversationTopicsAuto:          settings.BoolOn(v.ConversationTopicsAuto),
 		AutoApproveReversibleSettings:   s.autoApproveReversibleSettings(ctx, v),
 		TasksKernel:                     true,
+		TaskConversations:               true,
 		TodosV2AutoSeen:                 v.todosV2AutoSeenMode(),
 		TodosV2PendingReviewSLAHours:    v.todosV2PendingReviewSLAHours(),
 		TodosV2CanWaitSLAHours:          v.todosV2CanWaitSLAHours(),
@@ -1678,6 +1706,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		DeliveryGate:                    deliveryGateOf(v),
 		DoneNeedsDelivery:               deliveryGateOf(v) == deliveryGateLive, IdleCloseHours: int(idleclose.IdleAfter(v.IdleCloseHours) / time.Hour),
 		DoneCloseMinutes:               int(idleclose.DoneAfter(v.DoneCloseMinutes) / time.Minute),
+		GitHubAuthStatus:               s.githubAuthStatus(ctx),
 		ArchiveClosedDays:              int(s.archiveClosedAfter(ctx) / (24 * time.Hour)),
 		ReviewSamplePercent:            s.reviewSamplePercent(ctx),
 		InterjectBackground:            v.InterjectBackground != nil && *v.InterjectBackground,
@@ -1700,8 +1729,8 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		AgentCardsToOwner:              agentCardsToOwnerOf(v),
 		AgentCardSupervision:           agentCardSupervisionOf(v),
 		AgentAutoNaming:                quietOn(v.AgentAutoNaming),
-		AgentAutoNamingMax:             agentNamingLimit(v),
-		AgentAutoNamingIntervalHours:   agentNamingInterval(v),
+		AgentAutoNamingMax:             agentnaming.Limit(v.AgentAutoNamingMax),
+		AgentAutoNamingIntervalHours:   agentnaming.Interval(v.AgentAutoNamingIntervalHours),
 		InboxTriageEnabled:             inboxTriageEnabledOf(v),
 		InboxTranslateEnabled:          inboxTranslateEnabledOf(v),
 		SchedulesPaused:                schedulesPausedOf(v),
@@ -1713,6 +1742,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		SupervisionDigestEnabled:       supervisionDigestSwitchOn(v),
 		SupervisionTodoIntervalMinutes: supervisionTodoIntervalMinutesOf(v),
 		SupervisionDedupWindowMinutes:  supervisionDedupWindowMinutesOf(v),
+		SupervisionDirectionDenoise:    settings.BoolOn(v.SupervisionDirectionDenoise),
 		StaleTodoEnabled:               staleTodoEnabled(v),
 		StaleTodoAfterMinutes:          int(staleThresholds.Supervisor / time.Minute),
 		StaleTodoUnstartedAfterMinutes: int(radar.EarlyThreshold(v.StaleTodoUnstartedAfterMinutes) / time.Minute),
@@ -1750,7 +1780,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		topicsErr       error
 	)
 	if includeTopicSummaries {
-		topicsAvailable, topicsErr = s.attachConversationTopicSummaries(ctx, v.MachineID, sp, out.Conversations)
+		topicsAvailable, topicsErr = s.topics().AttachSummaries(ctx, v.MachineID, sp, out.Conversations)
 		if topicsErr != nil {
 			s.logf("conversation topics: list summary projection failed: %v", topicsErr)
 		}
@@ -1759,21 +1789,35 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 }
 
 func (s *Service) viewConversations(ctx context.Context, v Settings, withArchived bool, space string) []proto.Session {
-	convs := []proto.Session{}
-	if d, ok := s.device(ctx, v.MachineID); ok {
-		convs = s.appendMachineConversations(ctx, convs, d, "", space, true)
-	}
-	if space == "" {
-		convs = s.appendExtraViewConversations(ctx, v, true, convs)
-	}
-	// Choose the authoritative copy before an archived row can expose a stale remote duplicate.
-	if !withArchived {
-		convs = slices.DeleteFunc(convs, func(c proto.Session) bool { return c.Archived })
-	}
-	return convs
+	host := sidebar.NewConversationViewHost(
+		s.device,
+		func(ctx context.Context, machine string) ([]proto.Session, bool) {
+			m, found := s.fleetMachine(machine)
+			if !found {
+				return nil, false
+			}
+			s.seedFleetSessionViews(ctx)
+			return s.decorateInventory(m.ID, s.assistantSessions(ctx, m), false, resolvedAssistantSpaces), true
+		},
+		s.sessions,
+		s.fleetOn,
+		func(ctx context.Context, c proto.Session) (string, bool) {
+			return s.logicalHistory().ConversationRowSpace(ctx, c)
+		},
+		s.sameMachine,
+		s.canonical,
+		s.session,
+		func(ctx context.Context) []string { return s.assistantMachines(ctx, v) },
+		func(rows []proto.Session) []proto.Session { return s.dedupeAssistantConversations(v, rows) },
+		func(ctx context.Context, machine string, rows []proto.Session) []proto.Session {
+			return s.preserveOfflineConversations(ctx, v, machine, rows)
+		},
+	)
+	return sidebar.ViewConversations(ctx, host, v.MachineID, v.Main, v.MainMachineID, withArchived, space)
 }
 
 func (s *Service) publishSidebar(ctx context.Context) {
+	s.prefs.profileFlight.Invalidate()
 	var devices []Device
 	for _, m := range s.fleetMachines() {
 		devices = append(devices, Device{ID: m.ID, Home: m.Home, DataDir: m.DataDir})
@@ -1784,51 +1828,81 @@ func (s *Service) publishSidebar(ctx context.Context) {
 	})
 }
 
-func (s *Service) viewMachineConversations(ctx context.Context, d Device) []proto.Session {
-	if s.fleetOn() {
-		// Select the headless conversations before copying, decorating or serializing the inventory: coding
-		// sessions can outnumber them by thousands.
-		if m, found := s.fleetMachine(d.ID); found {
-			s.seedFleetSessionViews(ctx)
-			return s.decorateInventory(m.ID, s.assistantSessions(ctx, m), false, resolvedAssistantSpaces)
-		}
-		return nil
-	}
-	list, _ := s.sessions(ctx, d.ID)
-	return list
-}
-
-func (s *Service) appendMachineConversations(ctx context.Context, convs []proto.Session, d Device, machine, space string, withArchived bool) []proto.Session {
-	rows := s.viewMachineConversations(ctx, d)
-	return sidebar.Append(convs, rows, machine, space, withArchived, func(c proto.Session) (string, bool) {
-		// assistantSessions already removed every unresolved placeholder from this
-		// fleet snapshot. A separate main route still needs an independent lookup.
-		if c.LogicalPlaceholder && s.fleetOn() {
-			return c.Space, true
-		}
-		return s.logicalHistory().ConversationRowSpace(ctx, c)
-	})
-}
-
-func (s *Service) appendExtraViewConversations(ctx context.Context, v Settings, withArchived bool, convs []proto.Session) []proto.Session {
-	appendConv := func(machine string, c proto.Session) {
-		convs = sidebar.Append(convs, []proto.Session{c}, machine, "", withArchived, func(c proto.Session) (string, bool) { return s.logicalHistory().ConversationRowSpace(ctx, c) })
-	}
-	if v.MainMachineID != "" && !s.sameMachine(v.MainMachineID, v.MachineID) {
-		if c, ok := s.session(ctx, v.MainMachineID, v.Main); ok && c.Assistant {
-			appendConv(v.MainMachineID, c)
-		}
-	}
-	primaryCanon := s.canonical(v.MachineID)
-	for _, mid := range s.assistantMachines(ctx, v) {
-		if mid == "" || s.canonical(mid) == primaryCanon {
-			continue
-		}
-		if d, ok := s.device(ctx, mid); ok {
-			convs = s.appendMachineConversations(ctx, convs, d, d.ID, "", withArchived)
-		}
-	}
-	return s.dedupeAssistantConversations(v, convs)
+func (s *Service) preserveOfflineConversations(ctx context.Context, v Settings, machineFilter string, existing []proto.Session) []proto.Session {
+	host := sidebar.NewOfflinePreserveHost(
+		s.store(),
+		s.supervisors,
+		func(ctx context.Context, id string) (sidebar.PreservedDirectionSnapshot, bool, bool) {
+			d, found, loaded := s.directionSnapshot(ctx, id)
+			fallback := ""
+			if d.Told != nil {
+				fallback = d.Told.Name
+			}
+			return sidebar.NewPreservedDirectionSnapshot(d.MachineID, d.Name, fallback, d.At, d.Outside != nil, d.EndedAt != nil), loaded, found
+		},
+		s.sameMachine,
+		s.canonical,
+	).WithOfflineLedgers(
+		func(ctx context.Context, missing []string) ([]sidebar.PreservedDeletion, error) {
+			rows, err := s.deletedConversationsSnapshot(ctx)
+			var deleted []sidebar.PreservedDeletion
+			for _, row := range rows {
+				if slices.Contains(missing, row.ID) {
+					deleted = append(deleted, sidebar.NewPreservedDeletion(row.Machine, row.ID))
+				}
+			}
+			return deleted, err
+		},
+		func(ctx context.Context) (map[string]bool, error) {
+			rows, err := s.archiveSnapshot(ctx)
+			archived := make(map[string]bool, len(rows))
+			for id, row := range rows {
+				archived[id] = row != nil
+			}
+			return archived, err
+		},
+		s.readNotedSpaces,
+		s.logicalHistory().ReadLogicalIndex,
+		s.guestOf,
+	).WithOfflineViews(
+		func(ctx context.Context) map[string]*assistantwire.SessionView {
+			views, _, _, _ := s.seedBookSessionViews(ctx, v)
+			return views
+		},
+		func() map[string]assistantwire.SessionView {
+			s.fleet.rep.mu.RLock()
+			defer s.fleet.rep.mu.RUnlock()
+			return s.fleet.rep.sessions
+		},
+		func(missing []string) map[[2]string]time.Time {
+			seen := make(map[[2]string]time.Time)
+			s.fleet.mu.Lock()
+			defer s.fleet.mu.Unlock()
+			for k, at := range s.fleet.seen {
+				if slices.Contains(missing, k[1]) {
+					seen[k] = at
+				}
+			}
+			return seen
+		},
+		func(missing []string) map[string]time.Time {
+			feedAt := make(map[string]time.Time, len(missing))
+			s.tasks.mu.Lock()
+			defer s.tasks.mu.Unlock()
+			for _, id := range missing {
+				for _, it := range s.tasks.feed[id] {
+					if it.At.After(feedAt[id]) {
+						feedAt[id] = it.At
+					}
+				}
+			}
+			return feedAt
+		},
+		convtags.RowTags,
+	).WithOfflineMetadata(
+		s.titleOf, s.titleMachine, s.physicalAliases, models.FillRequestedModel, models.ReconcileFoldedEffort,
+	).WithOfflineDedupe(func(rows []proto.Session) []proto.Session { return s.dedupeAssistantConversations(v, rows) })
+	return sidebar.PreserveOffline(ctx, machineFilter, v.MachineID, v.Main, v.BackgroundSupervisor, v.normalizedPins(), existing, host)
 }
 
 func (s *Service) profileRoutes() {
@@ -1843,21 +1917,6 @@ func (s *Service) profileRoutes() {
 			apierr.Write(w, http.StatusBadRequest, fmt.Errorf("space %q: not a registered space", space))
 			return
 		}
-		cfg, membership, ok := s.settingsAndMembership(r.Context())
-		caps := convpins.Capabilities(r, space == "" && settings.Conditional(s.store()))
-		if ok && caps.ConversationPinsSupported && !cfg.PinnedDirectionsMigrated {
-			// Re-read the pair after the conditional edit. A concurrent writer may also have changed groups.
-			_, err := s.updateSettingsSaveChecked(r.Context(), func(*Settings) error { return nil }, profileEditOptions{changed: new(bool)})
-			if err != nil {
-				apierr.Write(w, http.StatusServiceUnavailable, convpins.ErrUnavailable)
-				return
-			}
-			cfg, membership, ok = s.settingsAndMembership(r.Context())
-		}
-		if !ok {
-			apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
-			return
-		}
 		isExt := r.Header.Get(RoleHeader) == roleExtension
 		topicsFilter := strings.TrimSpace(r.URL.Query().Get("topics"))
 		if topicsFilter != "" {
@@ -1865,53 +1924,78 @@ func (s *Service) profileRoutes() {
 				apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-model_pick.err_role"))
 				return
 			}
-			if topicsFilter != conversationTopicsFilterNeedsAction {
-				writeConversationTopicError(w, errors.New("invalid conversation topics filter"))
+			if topicsFilter != topics.FilterNeedsAction {
+				topics.WriteError(w, errors.New("invalid conversation topics filter"))
 				return
 			}
 		}
-		ctx := withCachedDevices(r.Context())
-		if !fullRole(r) || r.Header.Get(assistantwire.ExtensionHeader) != "" || space != "" {
-			cfg.PinnedConversations = nil
-		} else {
-			pins, err := convpins.Project(ctx, s.store(), cfg.normalizedPins(), s.sameMachine)
-			if err != nil {
-				apierr.Write(w, http.StatusServiceUnavailable, convpins.ErrUnavailable)
+		tag := strings.TrimSpace(r.URL.Query().Get("tag"))
+		serve := func(w http.ResponseWriter, r *http.Request) {
+			cfg, membership, ok := s.settingsAndMembership(r.Context())
+			caps := convpins.Capabilities(r, space == "" && settings.Conditional(s.store()))
+			if ok && caps.ConversationPinsSupported && !cfg.PinnedDirectionsMigrated {
+				// Re-read the pair after the conditional edit. A concurrent writer may also have changed groups.
+				_, err := s.updateSettingsSaveChecked(r.Context(), func(*Settings) error { return nil }, profileEditOptions{changed: new(bool)})
+				if err != nil {
+					apierr.Write(w, http.StatusServiceUnavailable, convpins.ErrUnavailable)
+					return
+				}
+				cfg, membership, ok = s.settingsAndMembership(r.Context())
+			}
+			if !ok {
+				apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
 				return
 			}
-			cfg.PinnedConversations = pins
-		}
-		out, topicsAvailable, topicsErr := s.viewWithSettingsAndTopics(ctx, s.effective(ctx, cfg), archived == "1" || archived == "true", !isExt, space)
-		if fullRole(r) && !isExt && r.Header.Get(assistantwire.ExtensionHeader) == "" && space == "" && out.MainBackgroundToNotifications {
-			out.BackgroundSeen = s.notifyLog().BackgroundSeen(ctx)
-		}
-		out.ConversationPinCapabilities = caps
-		if !isExt && fullRole(r) && space == SpaceHealth && featurechanneladapt.FromSettings(out.Channel(), out.Settings.UILabs, out.Record, featurechannel.ModuleHealth()).On(featurechannel.FeatureHealthMainChat()) {
-			out.Conversations, out.MainSessionID = s.healthTell().ProjectMainChat(ctx, out.Conversations, s.Session)
-		}
-		membership.Apply(out.Conversations, out.Manager, s.sameMachine)
-		if topicsFilter != "" {
-			if !topicsAvailable || topicsErr != nil {
-				writeConversationTopicError(w, errConversationTopicsUnavailable)
-				return
+			ctx := withCachedDevices(r.Context())
+			if !fullRole(r) || r.Header.Get(assistantwire.ExtensionHeader) != "" || space != "" {
+				cfg.PinnedConversations = nil
+			} else {
+				pins, err := convpins.Project(ctx, s.store(), cfg.normalizedPins(), s.sameMachine)
+				if err != nil {
+					apierr.Write(w, http.StatusServiceUnavailable, convpins.ErrUnavailable)
+					return
+				}
+				cfg.PinnedConversations = pins
 			}
-			out.Conversations = filterConversationsByTopics(out.Conversations, topicsFilter)
+			out, topicsAvailable, topicsErr := s.viewWithSettingsAndTopics(ctx, s.effective(ctx, cfg), archived == "1" || archived == "true", !isExt, space)
+			if fullRole(r) && !isExt && r.Header.Get(assistantwire.ExtensionHeader) == "" && space == "" && out.MainBackgroundToNotifications {
+				out.BackgroundSeen = s.notifyLog().BackgroundSeen(ctx)
+			}
+			out.ConversationPinCapabilities = caps
+			if !isExt && fullRole(r) && space == SpaceHealth && s.healthOn() && featurechanneladapt.FromSettings(out.Channel(), out.Settings.UILabs, out.Record, featurechannel.ModuleHealth()).On(featurechannel.FeatureHealthMainChat()) {
+				out.Conversations, out.MainSessionID = s.healthTell().ProjectMainChat(ctx, out.Conversations, s.Session)
+			}
+			membership.Apply(out.Conversations, out.Manager, s.sameMachine)
+			if topicsFilter != "" {
+				if !topicsAvailable || topicsErr != nil {
+					topics.WriteError(w, topics.ErrUnavailable)
+					return
+				}
+				out.Conversations = topics.FilterConversations(out.Conversations, topicsFilter)
+			}
+			if tag != "" {
+				out.Conversations = slices.DeleteFunc(out.Conversations, func(c proto.Session) bool { return !convtags.HasTag(c, tag) })
+			}
+			if isExt {
+				out.StartDefaults = nil // read with its own scope (GET /api/v1/assistant/start-defaults), not assistant.ask
+				out.AutoFreshSegment = nil
+				out.Conversations = s.extensionViewConversations(r.Context(), out.Conversations)
+			}
+			settings.WriteProfile(w, r, out, isExt)
 		}
-		if tag := strings.TrimSpace(r.URL.Query().Get("tag")); tag != "" {
-			out.Conversations = slices.DeleteFunc(out.Conversations, func(c proto.Session) bool { return !convtags.HasTag(c, tag) })
+		if isExt || r.Header.Get(assistantwire.ExtensionHeader) != "" {
+			serve(w, r)
+			return
 		}
-		if isExt {
-			out.StartDefaults = nil // read with its own scope (GET /api/v1/assistant/start-defaults), not assistant.ask
-			out.AutoFreshSegment = nil
-			out.Conversations = s.extensionViewConversations(r.Context(), out.Conversations)
-		}
-		settings.WriteProfile(w, r, out, isExt)
+		caps := convpins.Capabilities(r, space == "" && settings.Conditional(s.store()))
+		s.prefs.profileFlight.Serve(w, r, space, archived == "1" || archived == "true", topicsFilter, tag, fullRole(r), caps.ConversationPinsSupported, string(i18n.From(r.Context())), serve)
 	})
 	s.handle("PUT /api/v1/assistant", s.putSettings)
 	s.handle(assistantwire.RoutePatchAssistantSettings, s.putSettings)
 	admissionapi.RegisterRoutes(s.handle, admissionAPIHost{s})
 	settings.CopyRoutes(s.handle, settingsHost{s, s})
 	settings.ModelLedBundleRoutes(s.handle)
+	settings.TemplateRoutes(s.handle, settingsHost{s, s})
 	s.autonomyRoutes()
 	s.approvalExplanationRoute()
 	// warm: the app opened the chat tab; get a process ready so the first message skips claude's startup, and say what
@@ -1925,12 +2009,11 @@ func (s *Service) profileRoutes() {
 		// What the main conversation still needs, for the first screen's card (docs/assistant/onboarding.md 5.1); no probe, and
 		// bounded so that opening the tab stays quick.
 		out := map[string]any{"ok": true}
-		if rd := s.readinessQuick(r.Context(), readinessWaitWarm); rd != nil {
+		if rd := s.readiness().Quick(r.Context(), readiness.WaitWarm); rd != nil {
 			out["readiness"] = rd
 		}
 		apierr.WriteJSON(w, out)
 	})
-	s.memoryDreamRoutes()
 	s.handle("GET /api/v1/assistant/memory", func(w http.ResponseWriter, r *http.Request) {
 		var res json.RawMessage
 		op := map[string]any{"op": "list", "space": r.URL.Query().Get("space")}
@@ -1944,7 +2027,9 @@ func (s *Service) profileRoutes() {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(res)
 	})
-	provenance.Serve(provenance.NewHost(s, s, s.memory, s.skillImport().RestoreArchive, s.rulebooks().RestoreSnapshot, func(ctx context.Context) {
+	provenance.Serve(provenance.NewHost(s, s, s.memory, func(ctx context.Context, machine, space string) (string, string, error) {
+		return provenance.ResolveMemoryTarget(ctx, s, machine, s.settings(ctx).MachineID, space, s.trackKnown, s.spaceCwd, errNoAssistantMachine, errMemoryMachineOffline, badRequest)
+	}, s.skillImport().RestoreArchive, s.rulebooks().RestoreSnapshot, func(ctx context.Context) {
 		provenance.ResyncFleetSkills(ctx, s.ext, s.logicalHistory().PhysicalDevices(), s.DeviceList(ctx))
 	}))
 }
@@ -2005,23 +2090,9 @@ func (s *Service) warm(launcher string) {
 	}
 }
 
-// memory runs one memory operation (node/memory.go) on the assistant's machine.
+// memory runs one memory operation (node/memory.go) on the assistant's machine (or an explicit machine_id).
 func (s *Service) memory(ctx context.Context, op map[string]any, out any) error {
-	d, ok := s.device(ctx, s.settings(ctx).MachineID)
-	if !ok {
-		return errNoAssistantMachine
-	}
-	space, _ := op["space"].(string)
-	delete(op, "space")
-	if !s.trackKnown(ctx, space) {
-		return badRequest(fmt.Errorf("space %q: not a registered space", space))
-	}
-	cwd := s.spaceCwd(ctx, d, space) // a space keeps a memory of its own (docs/assistant/health.md)
-	if cwd == "" {
-		return errMemoryMachineOffline
-	}
-	op["cwd"] = cwd
-	return s.call(ctx, d.ID, DeviceAssistantMemory, op, out)
+	return provenance.RunMemoryOp(ctx, s, op, out, s.settings(ctx).MachineID, s.trackKnown, s.spaceCwd, errNoAssistantMachine, errMemoryMachineOffline, badRequest)
 }
 
 // assistantDefaultLauncher returns the main chat's effective default launcher without mutating s.prefs' cache.

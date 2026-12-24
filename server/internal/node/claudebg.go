@@ -7,9 +7,9 @@ import (
 	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/claude"
-	"github.com/nwverse/persona/server/internal/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -18,7 +18,7 @@ import (
 
 // Outside/bg Claude sessions (background daemons, the desktop app, and cli
 // claudes in terminals no engine owns) are classified, projected and delivered
-// by agentexec/claude.BgFlow behind the BgHost port. The placement rationale
+// by node/agentexec/claude.BgFlow behind the BgHost port. The placement rationale
 // lives with that type. This file keeps the exact node signatures white-box
 // tests and callers depend on, the bgw9bPort adapter, and the rpc/map effects.
 
@@ -29,13 +29,12 @@ const claudeAgentsList = "这个标签停在 Claude Code 的 agents 列表上：
 // claudeBgStatus maps a claude's sessions/<pid>.json status to the node's: waiting is a question or dialog of its
 // own, answered on the computer. shell (Claude Code 2.1.31x and later) is a turn that ended while a background command
 // or Monitor still runs, which older builds wrote as idle; the commands come from the transcript (#6363). Anything else
-// is unknown.
-var claudeBgStatus = map[string]string{
-	"busy": proto.StatusWorking, "idle": proto.StatusIdle, "shell": proto.StatusIdle, "waiting": proto.StatusBlocked,
-}
+// is unknown. The classification table itself lives in node/agentexec/claude (BgStatuses); this root var keeps the
+// exact map surface the other node files index.
+var claudeBgStatus = claude.BgStatuses
 
 // parkedClaudeSessions are the sessions only parked claudes have open, each with the background job it went to. The
-// selection state machine lives in agentexec/claude (ParkedSessions); this adapts the node process registry and keeps
+// selection state machine lives in node/agentexec/claude (ParkedSessions); this adapts the node process registry and keeps
 // the node parkedJob shape the placement code reads.
 func parkedClaudeSessions(procs []claudeProc) map[string]parkedJob {
 	in := make([]claude.ParkedProcess, 0, len(procs))
@@ -55,17 +54,11 @@ type parkedJob struct{ SessionID, Name string }
 
 // shownIn is the job's session when the pane shows it (its name is the pane's title), else "".
 func (j parkedJob) shownIn(a host.Agent) string {
-	if j.SessionID == "" || !validID(j.SessionID) || j.Name == "" || a.Title != j.Name {
-		return ""
-	}
-	return j.SessionID
+	return claude.ParkedJobShownIn(j.SessionID, j.Name, a.Title, validID)
 }
 
 // onAgentsList is a parked session's pane on the agents list, idle: the state herdr reads off the title is not its.
-func onAgentsList(a host.Agent) host.Agent {
-	a.AgentStatus = proto.StatusIdle
-	return a
-}
+func onAgentsList(a host.Agent) host.Agent { return claude.OnAgentsList(a) }
 
 // agentsListRefusal refuses a message to a parked session whose pane is on the agents list, nil for any other.
 func (n *Node) agentsListRefusal(id string) error {
@@ -168,7 +161,10 @@ func (a bgw9bPort) ReadSettingsMode(f, cwd, home string) (string, string, error)
 }
 
 func (a bgw9bPort) LiveClaudes() []claude.BgProc {
-	ps := a.n.liveClaudes()
+	return bgw9bProcs(a.n.liveClaudesIn(a.pass))
+}
+
+func bgw9bProcs(ps []claudeProc) []claude.BgProc {
 	out := make([]claude.BgProc, len(ps))
 	for i, c := range ps {
 		out[i] = bgw9bToProc(c)
@@ -341,7 +337,7 @@ func (a bgw9bPort) ZeroMeta() claude.BgMetaView { return quickMeta{} }
 func (a bgw9bPort) LastUsed(m claude.BgMetaView, st os.FileInfo) time.Time {
 	return lastUsed(bgw9bMetaOf(m), st)
 }
-func (a bgw9bPort) MapStatus(raw string) string { return claudeBgStatus[raw] }
+func (a bgw9bPort) MapStatus(raw string) string { return claude.MapBgStatus(raw) }
 func (a bgw9bPort) ReadDesktopIndex() claude.BgDesktopIndex {
 	return &bgw9bDesktopIndex{d: readClaudeDesktopIndex(a.n.home)}
 }
@@ -365,6 +361,9 @@ func (a bgw9bPort) CcPluginClassicPassedOver(id string, pid int) bool {
 }
 func (a bgw9bPort) CcPluginsInterruptCapable(id string, pid int) bool {
 	return a.n.ccPlugins.interruptCapable(id, pid)
+}
+func (a bgw9bPort) CanStopOutsideClaude(c claude.BgProc) bool {
+	return claude.CanStopOutsideProc(c, takeoverWriterPort{})
 }
 func (a bgw9bPort) ObservedEffort(id string) (string, int64, int) {
 	obs, pid := a.n.ccPlugins.observedEffort(id)
@@ -459,15 +458,7 @@ func (n *Node) claudeInPane(c claudeProc) bool {
 
 // claudeSessions lists live claudes outside Persona's panes that are not in seen.
 func (n *Node) claudeSessions(procs []claudeProc, seen map[string]bool, livePanes map[string]bool) []proto.Session {
-	return n.claudeSessionsIn(procs, seen, livePanes, nil)
-}
-
-func (n *Node) claudeSessionsIn(procs []claudeProc, seen map[string]bool, livePanes map[string]bool, pass *codexListPass) []proto.Session {
-	bg := make([]claude.BgProc, len(procs))
-	for i, c := range procs {
-		bg[i] = bgw9bToProc(c)
-	}
-	return claude.NewBgFlow(bgw9bPort{n: n, pass: pass}).SessionsIn(bg, seen, livePanes, outsidePaneGrace, paneClaudeForget)
+	return claude.NewBgFlow(bgw9bPort{n: n}).SessionsIn(bgw9bProcs(procs), nil, seen, livePanes, outsidePaneGrace, paneClaudeForget)
 }
 
 // outsideCapabilities: read always; send when its peer inbox is usable.

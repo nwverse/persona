@@ -29,6 +29,7 @@ func (s *Service) briefTaskInfo(ctx context.Context, t schedule.Task) modapi.Bri
 		ID:            t.ID,
 		Label:         label,
 		FallbackLabel: fallbackLabel,
+		HasDelivery:   t.Delivery != nil,
 		Contributions: t.RoutineContributions,
 		Facts:         t.Facts,
 		Report:        t.Report,
@@ -148,17 +149,17 @@ func (s *Service) briefAsked(f *briefFacts, shown []string) {
 	}
 	b := &s.accept
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.loadAcceptLocked(ctx) {
-		return
-	}
-	for _, id := range shown {
-		if a := b.asks[id]; a != nil && a.AskedAt.Equal(asked[id]) {
-			a.RemindedAt = time.Now().UTC()
-			a.ForBriefing = false // one that waited for a briefing is put to the owner on this card (decision_wait.go)
+	if s.loadAcceptLocked(ctx) {
+		for _, id := range shown {
+			if a := b.asks[id]; a != nil && a.AskedAt.Equal(asked[id]) {
+				a.RemindedAt = time.Now().UTC()
+				a.toldByBriefing()
+			}
 		}
+		s.saveAcceptLocked(ctx)
 	}
-	s.saveAcceptLocked(ctx)
+	b.mu.Unlock()
+	s.askChanged(ctx)
 }
 
 // presentBriefAcceptance annotates the response copy of the run's snapshot. Keep unknown

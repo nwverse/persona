@@ -47,13 +47,6 @@ const (
 	transcriptionBridgeTokenEnv  = "PERSONA_TRANSCRIPTION_BRIDGE_TOKEN"
 )
 
-// transcriptionBridgeConsumerIDs is the allowlist of extension ids permitted to
-// receive a grant. Wave C2c approves exactly the recording standard extension.
-// It stays narrow until a second independent production domain exists.
-var transcriptionBridgeConsumerIDs = map[string]struct{}{
-	"recording": {},
-}
-
 // Limits. The frame read limit mirrors transcriptionReadMost. The per-frame
 // write timeout bounds a stalled downstream consumer: coder applies the context
 // deadline to the write and closes the connection when it fires, so a slow
@@ -75,10 +68,11 @@ var ErrBridgeInstallMismatch = errors.New("transcription bridge: chosen transcri
 // transcriptionBridge is the host side of the seam. Its HTTP server listens on a
 // 0600 Unix socket; every request presents a live per-run token.
 type transcriptionBridge struct {
-	h    *Manager
-	path string
-	ln   net.Listener
-	srv  *http.Server
+	h         *Manager
+	path      string
+	ln        net.Listener
+	srv       *http.Server
+	consumers bridgeConsumers
 
 	// frameWriteWait bounds one downstream frame; tests shorten it to force the
 	// slow-consumer disconnect deterministically.
@@ -92,12 +86,34 @@ type transcriptionBridge struct {
 	closed   bool
 }
 
+// bridgeConsumers is the set of extension ids a local bridge may serve. The
+// composition root supplies it at construction; an empty set denies everyone.
+type bridgeConsumers map[string]struct{}
+
+func newBridgeConsumers(allowed ...string) bridgeConsumers {
+	consumers := make(bridgeConsumers, len(allowed))
+	for _, id := range allowed {
+		if id = strings.TrimSpace(id); id != "" {
+			consumers[id] = struct{}{}
+		}
+	}
+	return consumers
+}
+
+func (c bridgeConsumers) allows(extID string) bool {
+	_, ok := c[extID]
+	return ok
+}
+
 // bridgeGrant is one authorized run instance. Revoking it closes every session
 // that run opened.
 type bridgeGrant struct {
 	extID string
 	seq   uint64
 	hash  string
+	// runGeneration is the process generation whose Start event bound this grant. Reads and writes are under the
+	// owning bridge's mutex.
+	runGeneration uint64
 
 	mu       sync.Mutex
 	revoked  bool
@@ -155,7 +171,7 @@ func (g *bridgeGrant) isRevoked() bool {
 // directory). It is idempotent: a second call returns the running bridge. The
 // composition root assembles it for the controlled wiring; the production
 // recording cutover (later Wave C PRs) is what makes the extension use it.
-func (h *Manager) StartTranscriptionBridge(path string) (*transcriptionBridge, error) {
+func (h *Manager) StartTranscriptionBridge(path string, allowedConsumers ...string) (*transcriptionBridge, error) {
 	if h.transcriptionBridge != nil {
 		return h.transcriptionBridge, nil
 	}
@@ -177,6 +193,7 @@ func (h *Manager) StartTranscriptionBridge(path string) (*transcriptionBridge, e
 		h:              h,
 		path:           path,
 		ln:             ln,
+		consumers:      newBridgeConsumers(allowedConsumers...),
 		frameWriteWait: transcriptionBridgeFrameWait,
 		grants:         map[string]*bridgeGrant{},
 		seqByExt:       map[string]uint64{},
@@ -246,6 +263,39 @@ func (b *transcriptionBridge) issue(extID string) (socketPath, token string) {
 	return b.path, raw
 }
 
+// bindRunGeneration tags the grants issued for the run that just started. A later old exit can then revoke only its
+// own generation instead of the replacement's rotated grant.
+func (b *transcriptionBridge) bindRunGeneration(extID string, generation uint64) {
+	if b == nil || generation == 0 {
+		return
+	}
+	b.mu.Lock()
+	for _, g := range b.grants {
+		if g.extID == extID {
+			g.runGeneration = generation
+		}
+	}
+	b.mu.Unlock()
+}
+
+func (b *transcriptionBridge) revokeExtensionRun(extID string, generation uint64) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	var dead []*bridgeGrant
+	for hash, g := range b.grants {
+		if g.extID == extID && g.runGeneration == generation {
+			delete(b.grants, hash)
+			dead = append(dead, g)
+		}
+	}
+	b.mu.Unlock()
+	for _, g := range dead {
+		g.revoke()
+	}
+}
+
 // revokeExtension revokes every live grant for one extension id (process exit,
 // stop, disable, upgrade or uninstall).
 func (b *transcriptionBridge) revokeExtension(extID string) {
@@ -293,7 +343,7 @@ func (h *Manager) bindTranscriptionBridge(id string, spec *host.Spec) {
 	if b == nil {
 		return
 	}
-	if _, ok := transcriptionBridgeConsumerIDs[id]; !ok {
+	if !b.consumers.allows(id) {
 		return
 	}
 	prevStart := spec.StartEnv
@@ -317,22 +367,59 @@ func (h *Manager) revokeTranscriptionBridge(id string) {
 	}
 }
 
+// bridgeRevoker is the per-run grant revocation both the transcription and
+// audio bridges implement.
+type bridgeRevoker interface {
+	revokeExtension(extID string)
+}
+
 // bridgeRunObserver revokes the run's grant when its process ends (crash, idle
 // stop or restart). Explicit stop/disable is covered by the manager's reconcile
 // path calling revokeTranscriptionBridge directly. It implements host.Observer
 // explicitly so a nil next observer can never be promoted to a nil-method call.
 type bridgeRunObserver struct {
 	next   host.Observer
-	bridge *transcriptionBridge
+	bridge bridgeRevoker
 	id     string
 }
 
 func (o *bridgeRunObserver) Run(event, detail string) {
+	o.run(event, detail, 0)
+}
+
+func (o *bridgeRunObserver) RunGeneration(event, detail string, generation uint64) {
+	o.run(event, detail, generation)
+}
+
+func (o *bridgeRunObserver) run(event, detail string, generation uint64) {
+	if event == host.RunStart && generation != 0 {
+		if binder, ok := o.bridge.(interface {
+			bindRunGeneration(id string, generation uint64)
+		}); ok {
+			binder.bindRunGeneration(o.id, generation)
+		}
+	}
 	if event == host.RunExit || event == host.RunStop {
-		o.bridge.revokeExtension(o.id)
+		if generation != 0 {
+			if revoker, ok := o.bridge.(interface {
+				revokeExtensionRun(id string, generation uint64)
+			}); ok {
+				revoker.revokeExtensionRun(o.id, generation)
+			} else {
+				o.bridge.revokeExtension(o.id)
+			}
+		} else {
+			o.bridge.revokeExtension(o.id)
+		}
 	}
 	if o.next != nil {
-		o.next.Run(event, detail)
+		if next, ok := o.next.(interface {
+			RunGeneration(event, detail string, generation uint64)
+		}); ok {
+			next.RunGeneration(event, detail, generation)
+		} else {
+			o.next.Run(event, detail)
+		}
 	}
 }
 
@@ -350,15 +437,14 @@ func (o *bridgeRunObserver) Log(source, line string) {
 
 // resolveTarget returns the owner's chosen ref and its pinned install. The
 // injected resolver is the production seam to the assistant, which supplies the
-// installation identity the owner's choice is stored against. The default asks
-// the assistant over the bus; that wire choice carries the ref but not the
-// stored pin, so for a non-empty ref it resolves the current installation
-// identity from the same registry storage the assistant pins against
-// (assistant.transcriptionRefOf -> Manager.TranscriptionInstall). It must never
-// hand back the empty pin for an external ref: checkInstall treats an empty pin
-// as the unpinned choice and would accept any reinstall. A ref that no longer
-// names an installed transcription contribution fails closed. The empty ref is
-// the built-in/device-default choice and stays unpinned.
+// installation identity the owner's choice is stored against. When it is absent
+// the bus wire choice carries only the ref, never the persisted pin; resolving
+// that pin from the live registry would self-stamp the current installation
+// identity and let an uninstall/reinstall of the same id inherit the owner's
+// choice without re-selection, violating install isolation (extmgr AGENTS.md).
+// A non-empty external ref therefore fails closed and must arrive through the
+// authoritative injected target. The empty ref is the built-in/device-default
+// choice and stays unpinned.
 func (b *transcriptionBridge) resolveTarget(ctx context.Context) (ref, pinnedInstall string, err error) {
 	if b.h.opts.TranscriptionBridgeTarget != nil {
 		return b.h.opts.TranscriptionBridgeTarget(ctx)
@@ -367,15 +453,10 @@ func (b *transcriptionBridge) resolveTarget(ctx context.Context) (ref, pinnedIns
 	if !ok {
 		return "", "", ErrBridgeTargetUnavailable
 	}
-	ref = choice.Extension
-	if ref == "" {
+	if choice.Extension == "" {
 		return "", "", nil
 	}
-	pinnedInstall = b.h.TranscriptionInstall(ref)
-	if pinnedInstall == "" {
-		return ref, "", fmt.Errorf("%w: %q is not an installed transcription contribution", ErrBridgeTargetUnavailable, ref)
-	}
-	return ref, pinnedInstall, nil
+	return "", "", fmt.Errorf("%w: external transcription extension %q must be resolved with its persisted installation pin via the authoritative target", ErrBridgeTargetUnavailable, choice.Extension)
 }
 
 // checkInstall enforces the pinned installation identity. An empty pin means

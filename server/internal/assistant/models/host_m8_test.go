@@ -194,7 +194,7 @@ func managedProfileM8(t *testing.T, s *Component, id string) ModelProfileView {
 	return view.Profiles[i]
 }
 
-// rootHostM8 is the nil Host with the root's answers (models_wire.go's modelsHost) to what these tests reach and
+// rootHostM8 is the nil Host with the root's answers (kernel/assembly/models.go's modelsHost) to what these tests reach and
 // serviceHost leaves to the nil Host: where a conversation runs, the logical conversations' picks, index and execution
 // machine, whether a store is installed, and a context holding the request's devices. Each answers as the root's
 // Service does for these tests' hubs and stores and goes on to the Host it wraps (the nil Host's panic) where the root
@@ -204,6 +204,9 @@ type rootHostM8 struct {
 	Host
 	h *serviceHost
 }
+
+// PhysicalDeviceLayer is absent from this lightweight test host.
+func (rootHostM8) PhysicalDeviceLayer() DeviceLayer { return nil }
 
 // withRootHostM8 gives f's nil Host the root's answers (rootHostM8) once, before the test runs anything on it. It
 // wraps what already stands in for the nil Host; on a nil Host it wraps a new deviceSessionsHostT5, the stand-in

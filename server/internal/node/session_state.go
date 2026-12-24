@@ -8,14 +8,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/compaction/discussion"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/sessionexec/assistant"
 )
 
 // stateFile remembers which sessions Persona started and with which launcher. It lives in the hub's Postgres:
@@ -29,6 +29,7 @@ type stateFile struct {
 	// and switchShare.drain releases switchShare.mu before adoptSwitch takes it.
 	persistMu             sync.Mutex
 	mu                    sync.Mutex
+	visitorNotes          sync.Mutex              // noteVisitorProcesses alone, before the others
 	Sessions              map[string]sessionState `json:"sessions"`
 	olderStarts           map[string]bool
 	startAliases          map[string]string
@@ -58,21 +59,24 @@ type sessionState struct {
 	// CodexGoalPause records that Persona, not the user, paused this goal and may resume it.
 	CodexGoalPause *codexGoalPauseOwnership `json:"codex_goal_pause,omitempty"`
 
-	SegmentRetired bool `json:"segment_retired,omitempty"`
+	VisitorProcess string `json:"visitor_process,omitempty"` // where Pi last ran a visitor's session
+	SegmentRetired bool   `json:"segment_retired,omitempty"`
 	// RetiredAtEpoch and MinSegmentEpoch are the segment's optional monotonic fence (#18578): the logical epoch its
 	// last retirement named, and the lowest epoch a restore or send may still name once an activation sealed it.
 	// A manager from before sends no segment_epoch and is never refused by them; neither ever goes down.
-	RetiredAtEpoch         int64    `json:"retired_at_epoch,omitempty"`
-	MinSegmentEpoch        int64    `json:"min_segment_epoch,omitempty"`
-	SegmentOperation       string   `json:"segment_operation,omitempty"`
-	SegmentInputs          []string `json:"segment_inputs,omitempty"`
-	TaskInstructions       string   `json:"task_instructions,omitempty"`
-	TaskInstructionFile    string   `json:"task_instruction_file,omitempty"`
-	TaskInstructionChannel string   `json:"task_instruction_channel,omitempty"`
-	CreationID             string   `json:"creation_id,omitempty"`
-	Incarnation            string   `json:"incarnation,omitempty"`
-	TodoCreationID         string   `json:"todo_creation_id,omitempty"`
-	Pane                   string   `json:"pane,omitempty"`
+	RetiredAtEpoch         int64      `json:"retired_at_epoch,omitempty"`
+	MinSegmentEpoch        int64      `json:"min_segment_epoch,omitempty"`
+	SegmentOperation       string     `json:"segment_operation,omitempty"`
+	SegmentInputs          []string   `json:"segment_inputs,omitempty"`
+	TaskInstructions       string     `json:"task_instructions,omitempty"`
+	TaskInstructionFile    string     `json:"task_instruction_file,omitempty"`
+	TaskInstructionChannel string     `json:"task_instruction_channel,omitempty"`
+	CreationID             string     `json:"creation_id,omitempty"`
+	Incarnation            string     `json:"incarnation,omitempty"`
+	TodoCreationID         string     `json:"todo_creation_id,omitempty"`
+	Pane                   string     `json:"pane,omitempty"`
+	paneRun                *time.Time // local to this node, a distinct identity per confirmed terminal launch
+	ReclaimedHerdr         bool       `json:"reclaimed_herdr,omitempty"` // routing hint only, never a live binding
 	// PersonaTab reports that Pane was opened by Persona itself (not adopted via Run Agent Here), so a herdr restart
 	// that drops pane metadata tokens can safely restore persona_tab while the Agent is live there.
 	PersonaTab        bool   `json:"persona_tab,omitempty"`
@@ -86,6 +90,7 @@ type sessionState struct {
 	RuntimeAssistant  bool   `json:"runtime_assistant,omitempty"`   // the node started or addressed it as an assistant conversation
 	Origin            string `json:"origin,omitempty"`              // manager-recorded conversation source, for model-call authorization
 	OriginKnown       bool   `json:"origin_known,omitempty"`        // manager explicitly decided origin; false on pre-upgrade records
+	Visitor           bool   `json:"visitor,omitempty"`             // manager-vouched visitor-tree session; sticky across reloads/restarts
 	ConfigDir         string `json:"config_dir,omitempty"`
 	Cwd               string `json:"cwd"`
 	// MCPPolicy is the third-party MCP exposure this Agent started with. Nil on a row written before the policy keeps
@@ -102,7 +107,10 @@ type sessionState struct {
 	IsLeader                bool                          `json:"is_leader,omitempty"`
 	SupervisionInstructions string                        `json:"supervision_instructions,omitempty"`
 	SupervisionRole         assistantwire.SupervisionRole `json:"supervision_role,omitempty"`
-	StyleInstructions       string                        `json:"style_instructions,omitempty"` // the tone card it runs with; never a guest's
+	StyleInstructions       string                        `json:"style_instructions,omitempty"`    // the tone card it runs with; never a guest's
+	SessionProfile          string                        `json:"session_profile,omitempty"`       // manager-attested session profile ("router")
+	SystemPrompt            string                        `json:"system_prompt,omitempty"`         // manager-attested router custom prompt; never a guest's
+	RouterPreassignedID     string                        `json:"router_preassigned_id,omitempty"` // preassigned router session id when runtime chose a different final id
 	StartedAt               time.Time                     `json:"started_at"`
 	ExternalResume          bool                          `json:"external_resume,omitempty"`
 	LaunchTranscript        string                        `json:"launch_transcript,omitempty"`
@@ -145,6 +153,7 @@ type sessionState struct {
 	// precedence.
 	// PlanThen: the mode this session, started in plan mode, goes on in once its plan is approved (planthen.go).
 	PlanThen         string `json:"plan_then,omitempty"`
+	PlanSelfEntered  bool   `json:"plan_self_entered,omitempty"`
 	DispatchReadonly bool   `json:"dispatch_readonly,omitempty"` // hub-resolved readonly capability; survives resume/switch
 	AppMode          string `json:"app_mode,omitempty"`
 	AppModeExplicit  bool   `json:"app_mode_explicit,omitempty"`
@@ -392,6 +401,7 @@ func (v *sessionState) keepLaunchMetadata(previous sessionState) {
 	}
 	v.Cwd = cmp.Or(v.Cwd, previous.Cwd)
 	v.Launcher = cmp.Or(v.Launcher, previous.Launcher)
+	v.Visitor, v.VisitorProcess = v.Visitor || previous.Visitor, cmp.Or(v.VisitorProcess, previous.VisitorProcess)
 	v.InheritedTitle = cmp.Or(v.InheritedTitle, previous.InheritedTitle)
 	if v.StartedAt.IsZero() {
 		v.StartedAt = previous.StartedAt
@@ -402,6 +412,7 @@ func (v *sessionState) keepLaunchMetadata(previous sessionState) {
 	if !v.contentTaintCleared {
 		v.ContentTaint = proto.MergeContentTaint(v.ContentTaint, previous.ContentTaint)
 	}
+	nodekit.PreserveRouterState(&v.SessionProfile, &v.SystemPrompt, &v.RouterPreassignedID, &v.StartOpID, previous.SessionProfile, previous.SystemPrompt, previous.RouterPreassignedID, previous.StartOpID)
 }
 
 func (s *stateFile) contentTaint(id string) *proto.ContentTaint {
@@ -643,6 +654,21 @@ func (s *stateFile) update(id string, change func(v *sessionState) bool) bool {
 	return s.change(id, nil, change)
 }
 
+// claimVisitorThread installs the sticky mark before publishing a fresh
+// Codex thread. Never rewrite a record that appeared during startup.
+func (s *stateFile) claimVisitorThread(id, cwd, launcher string) bool {
+	if s == nil || id == "" {
+		return false
+	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	if _, exists := s.get(id); exists {
+		return false
+	}
+	initial := sessionState{Visitor: true, Cwd: cwd, Launcher: launcher}
+	return s.updateRecordPersistLocked(id, &initial, func(*sessionState) bool { return true })
+}
+
 func (s *stateFile) updateOrCreate(id string, initial sessionState, change func(v *sessionState) bool) {
 	s.change(id, &initial, change)
 }
@@ -681,6 +707,9 @@ func (s *stateFile) updateRecordLocked(id string, initial *sessionState, change 
 	}
 	if !change(&v) {
 		return sessionState{}, nil, true
+	}
+	if ok && s.Sessions[id].Visitor {
+		v.Visitor = true
 	}
 	s.storeLocked(id, v)
 	return v, s.persist, true
@@ -854,7 +883,12 @@ func (s *stateFile) hasGuestRoomID(roomID string) (sessionState, bool) {
 
 // storeLocked writes v as session id's record (mu held), keeping guestRooms right.
 func (s *stateFile) storeLocked(id string, v sessionState) {
-	if s.Sessions[id].GuestRoomID != v.GuestRoomID {
+	old := s.Sessions[id]
+	v.paneRun = nil
+	if v.Pane != "" && old.Pane == v.Pane && old.StartedAt.Equal(v.StartedAt) && old.Incarnation == v.Incarnation {
+		v.paneRun = old.paneRun
+	}
+	if old.GuestRoomID != v.GuestRoomID {
 		s.guestRooms = nil
 	}
 	if !v.contentTaintCleared {
@@ -921,12 +955,23 @@ func (s *stateFile) panes() map[string]string {
 	return out
 }
 
+// confirmPaneRun follows actual readiness. Neither a restored binding nor a
+// provisional start proves that this node ran the session.
+func (s *stateFile) confirmPaneRun(id, pane string, boot time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if v, ok := s.Sessions[id]; ok && pane != "" && v.Pane == pane {
+		v.paneRun = &boot
+		s.Sessions[id] = v
+	}
+}
+
 func (s *stateFile) setPane(id, pane string) {
 	s.update(id, func(v *sessionState) bool {
 		if v.Pane == pane {
 			return false
 		}
-		v.Pane = pane
+		v.Pane, v.ReclaimedHerdr = pane, false
 		v.OrcaTerminal = nil
 		return true
 	})
@@ -947,10 +992,104 @@ func (s *stateFile) forgetPane(pane string) {
 			if v.Pane != pane {
 				return false // bound to another pane since
 			}
-			v.Pane = ""
-			v.OrcaTerminal = nil
+			v.Pane, v.OrcaTerminal = "", nil
 			return true
 		})
+	}
+}
+
+// preserveLocked applies state.put's rules for an existing record to v (mu held).
+func (s *stateFile) preserveLocked(id string, v sessionState) (sessionState, bool) {
+	if _, revoked := s.revokedGuests[id]; revoked {
+		return v, false
+	}
+	if !v.contentTaintCleared {
+		s.pendingTaint.Reconcile(id, &v.ContentTaint, &v.contentTaintCleared)
+	}
+	if old, ok := s.Sessions[id]; ok {
+		v.mergeExisting(old)
+	} else if len(v.SegmentInputs) > 0 {
+		v.SegmentInputs = assistant.Merge(nil, v.SegmentInputs)
+	}
+	return v, true
+}
+
+func (v *sessionState) mergeExisting(old sessionState) {
+	if old.contentTaintCleared && !v.ContentTaint.Active() {
+		v.contentTaintCleared = true
+	}
+	v.keepLaunchMetadata(old)
+	v.ExternalResume = old.ExternalResume
+	if old.LaunchTranscript != "" {
+		v.LaunchTranscript = old.LaunchTranscript
+	}
+	v.SegmentRetired = old.SegmentRetired
+	v.RetiredAtEpoch = max(v.RetiredAtEpoch, old.RetiredAtEpoch)
+	v.MinSegmentEpoch = max(v.MinSegmentEpoch, old.MinSegmentEpoch)
+	if old.SegmentOperation != "" {
+		v.SegmentOperation = old.SegmentOperation
+	}
+	if len(old.SegmentInputs) > 0 {
+		v.SegmentInputs = old.SegmentInputs
+	} else if len(v.SegmentInputs) > 0 {
+		v.SegmentInputs = assistant.Merge(nil, v.SegmentInputs)
+	}
+	// Owned by state.update: older process snapshots cannot replace the
+	// idle clock, the latest compaction result, or the compaction latches.
+	v.IdleCompaction, v.Compaction = old.IdleCompaction, old.Compaction
+	v.AutomaticCompacts = old.AutomaticCompacts
+	v.DiscussionLedger = old.DiscussionLedger
+	v.CodexGoalPause = old.CodexGoalPause
+	v.AgyIdleUncompactable = old.AgyIdleUncompactable
+	v.AgyIdleCompacted = old.AgyIdleCompacted
+	if old.IsSubagent && !v.IsSubagent {
+		v.IsSubagent = true
+		v.ParentSessionID = cmp.Or(v.ParentSessionID, old.ParentSessionID)
+		v.ParentMachineID = cmp.Or(v.ParentMachineID, old.ParentMachineID)
+		v.SubagentOrigin = cmp.Or(v.SubagentOrigin, old.SubagentOrigin)
+	}
+	if v.OrcaTerminal == nil && v.Pane == old.Pane {
+		v.OrcaTerminal = old.OrcaTerminal
+	}
+	if v.Pane == old.Pane {
+		v.OrcaBackendWorkspace = v.OrcaBackendWorkspace || old.OrcaBackendWorkspace
+	}
+	if old.CreationID != "" {
+		v.CreationID, v.Incarnation = old.CreationID, old.Incarnation
+	}
+	if old.TodoCreationID != "" {
+		v.TodoCreationID = old.TodoCreationID
+	}
+	// A send can save its metadata after an interrupt recorded a newer Stop.
+	if v.StopCauseAt < old.StopCauseAt {
+		v.StopCause, v.StopCauseAt = old.StopCause, old.StopCauseAt
+	}
+	if v.RanAt == 0 {
+		v.RanAt = old.RanAt // owned by recordRunning
+	}
+	if old.RemoteAgent {
+		v.RemoteAgent = true // latch-only security posture: never cleared by later writes
+	}
+	if old.RuntimeAssistant && v.Pane == "" {
+		v.RuntimeAssistant = true // latch-only runtime assistant identity unless replaced by a terminal pane
+	}
+	if old.Guest != nil {
+		v.Guest = slices.Clone(old.Guest) // latch-only security posture: never cleared or altered by later writes
+	}
+	if k := specificGuestKind(old.GuestKind, v.GuestKind); k != "" {
+		v.GuestKind = k
+	} else if old.GuestKind != "" {
+		v.GuestKind = old.GuestKind
+	}
+	if old.GuestWebRead != nil {
+		wr := *old.GuestWebRead
+		v.GuestWebRead = &wr
+	}
+	if old.GuestRoomID != "" {
+		v.GuestRoomID = old.GuestRoomID
+	}
+	if old.RevokedGuestRoomID != "" {
+		v.RevokedGuestRoomID = old.RevokedGuestRoomID
 	}
 }
 
@@ -960,95 +1099,10 @@ func (s *stateFile) put(id string, v sessionState) bool {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
 	s.mu.Lock()
-	if _, revoked := s.revokedGuests[id]; revoked {
+	v, ok := s.preserveLocked(id, v)
+	if !ok {
 		s.mu.Unlock()
 		return false
-	}
-	if !v.contentTaintCleared {
-		s.pendingTaint.Reconcile(id, &v.ContentTaint, &v.contentTaintCleared)
-	}
-	if old, ok := s.Sessions[id]; ok {
-		if old.contentTaintCleared && !v.ContentTaint.Active() {
-			v.contentTaintCleared = true
-		}
-		v.keepLaunchMetadata(old)
-		v.ExternalResume = old.ExternalResume
-		if old.LaunchTranscript != "" {
-			v.LaunchTranscript = old.LaunchTranscript
-		}
-		v.SegmentRetired = old.SegmentRetired
-		v.RetiredAtEpoch = max(v.RetiredAtEpoch, old.RetiredAtEpoch)
-		v.MinSegmentEpoch = max(v.MinSegmentEpoch, old.MinSegmentEpoch)
-		if old.SegmentOperation != "" {
-			v.SegmentOperation = old.SegmentOperation
-		}
-		if len(old.SegmentInputs) > 0 {
-			v.SegmentInputs = old.SegmentInputs
-		} else if len(v.SegmentInputs) > 0 {
-			v.SegmentInputs = assistant.Merge(nil, v.SegmentInputs)
-		}
-		// Owned by state.update: older process snapshots cannot replace the
-		// idle clock, the latest compaction result, or the compaction latches.
-		v.IdleCompaction, v.Compaction = old.IdleCompaction, old.Compaction
-		v.AutomaticCompacts = old.AutomaticCompacts
-		v.DiscussionLedger = old.DiscussionLedger
-		v.CodexGoalPause = old.CodexGoalPause
-		v.AgyIdleUncompactable = old.AgyIdleUncompactable
-		v.AgyIdleCompacted = old.AgyIdleCompacted
-		if old.IsSubagent && !v.IsSubagent {
-			v.IsSubagent = true
-			v.ParentSessionID = cmp.Or(v.ParentSessionID, old.ParentSessionID)
-			v.ParentMachineID = cmp.Or(v.ParentMachineID, old.ParentMachineID)
-			v.SubagentOrigin = cmp.Or(v.SubagentOrigin, old.SubagentOrigin)
-		}
-		if v.OrcaTerminal == nil && v.Pane == old.Pane {
-			v.OrcaTerminal = old.OrcaTerminal
-		}
-		if v.Pane == old.Pane {
-			v.OrcaBackendWorkspace = v.OrcaBackendWorkspace || old.OrcaBackendWorkspace
-		}
-		if old.CreationID != "" {
-			v.CreationID, v.Incarnation = old.CreationID, old.Incarnation
-		}
-		if old.TodoCreationID != "" {
-			v.TodoCreationID = old.TodoCreationID
-		}
-		// A send can save its metadata after an interrupt recorded a newer Stop.
-		if v.StopCauseAt < old.StopCauseAt {
-			v.StopCause, v.StopCauseAt = old.StopCause, old.StopCauseAt
-		}
-		if v.RanAt == 0 {
-			v.RanAt = old.RanAt // owned by recordRunning
-		}
-		if v.StartOpID == "" && old.StartOpID != "" {
-			v.StartOpID = old.StartOpID
-		}
-		if old.RemoteAgent {
-			v.RemoteAgent = true // latch-only security posture: never cleared by later writes
-		}
-		if old.RuntimeAssistant && v.Pane == "" {
-			v.RuntimeAssistant = true // latch-only runtime assistant identity unless replaced by a terminal pane
-		}
-		if old.Guest != nil {
-			v.Guest = slices.Clone(old.Guest) // latch-only security posture: never cleared or altered by later writes
-		}
-		if k := specificGuestKind(old.GuestKind, v.GuestKind); k != "" {
-			v.GuestKind = k
-		} else if old.GuestKind != "" {
-			v.GuestKind = old.GuestKind
-		}
-		if old.GuestWebRead != nil {
-			wr := *old.GuestWebRead
-			v.GuestWebRead = &wr
-		}
-		if old.GuestRoomID != "" {
-			v.GuestRoomID = old.GuestRoomID
-		}
-		if old.RevokedGuestRoomID != "" {
-			v.RevokedGuestRoomID = old.RevokedGuestRoomID
-		}
-	} else if len(v.SegmentInputs) > 0 {
-		v.SegmentInputs = assistant.Merge(nil, v.SegmentInputs)
 	}
 	s.indexStartAlias(id, v.LaunchTranscript)
 	s.storeLocked(id, v)

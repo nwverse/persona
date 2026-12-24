@@ -130,7 +130,7 @@ nonisolated enum AssistantEntries {
 
     /// Whether an Agent is being started for a to-do with none up yet (#7552): the web's `startInFlight`.
     static func startInFlight(_ todo: TodoItem, plans: [String: TaskPlan]) -> Bool {
-        if todo.doneAt != nil || todo.failedToStart { return false }
+        if todo.effectiveDoneAt != nil || todo.hasStartFailureDiagnostic || todo.failedToStart { return false }
         if todo.agents.isEmpty, let plan = todo.planID.flatMap({ plans[$0] }),
            let task = plan.tasks.first(where: { $0.todoID == todo.id }),
            task.isCoveredOrSkipped || !(task.error ?? "").isEmpty { return false }
@@ -141,8 +141,9 @@ nonisolated enum AssistantEntries {
     }
 
     static func todoStatus(_ todo: TodoItem, lookup: TodosLogic.SessionLookup?, view: TodoSummary? = nil) -> Status {
-        if todo.failedToStart { return .failed }
-        if todo.doneAt != nil { return .done }
+        if todo.isSuperseded(view: view) { return .done }
+        if todo.failedToStart(view: view, lookup: lookup) { return .failed }
+        if todo.effectiveDoneAt(view: view, lookup: lookup) != nil { return .done }
         let active = todo.activeAgents
         if active.isEmpty {
             if !todo.isCancelled, let step = view?.activeStepTaskState {
@@ -197,6 +198,15 @@ nonisolated enum AssistantEntries {
         return a
     }
 
+    /// A decision held for the next briefing (`ask.for_briefing`): listed in To-dos and the briefing, not a conversation
+    /// Needs You row (the web's `heldForBriefing`). The hub's view is authoritative once present: `owner_decides`
+    /// means the hold ended (for example at the Can wait SLA).
+    static func heldForBriefing(_ todo: TodoItem, view: TodoSummary? = nil) -> Bool {
+        guard todo.effectiveDoneAt == nil, !todo.isCancelled, let a = openAsk(todo) else { return false }
+        guard a.outcome == "decide", a.isForBriefing else { return false }
+        return view?.reason != .ownerDecides
+    }
+
     /// It waits for the user's review while nothing of it runs or asks (the web's `awaitsReview`): rank 2.
     static func rank(_ todo: TodoItem, _ status: Status) -> Double {
         // TaskState has no interrupted / usage-limit cases: keep the raw status's rest semantics instead of letting
@@ -231,8 +241,8 @@ nonisolated enum AssistantEntries {
     /// whatever this says. An owner hold its Agent reported that the supervisor has not read yet (#13191) is the
     /// supervisor's however old.
     static func supervisorReviewing(_ todo: TodoItem, now: Date) -> Bool {
-        if todo.doneAt == nil, todo.delivery?.heldForSupervisor == true { return true }
-        guard todo.doneAt == nil, todo.supervision?.state == "pending_review", let since = todo.supervision?.pendingSince else { return false }
+        if todo.effectiveDoneAt == nil, todo.delivery?.heldForSupervisor == true { return true }
+        guard todo.effectiveDoneAt == nil, todo.supervision?.state == "pending_review", let since = todo.supervision?.pendingSince else { return false }
         return now.timeIntervalSince(since) < reviewOverdueAfter
     }
 
@@ -245,7 +255,7 @@ nonisolated enum AssistantEntries {
 
     /// Whether an open task awaits optional owner verification (`user_check`) with no urgent owner decision.
     static func isCalmUserCheck(_ todo: TodoItem) -> Bool {
-        todo.doneAt == nil && todo.reviewState == .userCheck && !userCheckEscalates(todo)
+        todo.effectiveDoneAt == nil && todo.reviewState == .userCheck && !userCheckEscalates(todo)
     }
 
     /// The task waits for the user's decision or review (the web's `taskAwaitsDecision`): an open task's ask, or its
@@ -255,7 +265,7 @@ nonisolated enum AssistantEntries {
     /// whatever ask it still carries: the hub's To-dos triage files it with the finished ones, and its row here has
     /// nothing to answer (`TodoItem.openAsk` is nil once it is done), so it would keep the badge up for good (#12974).
     static func awaitsDecision(_ todo: TodoItem, now: Date) -> Bool {
-        guard todo.doneAt == nil else { return false }
+        guard todo.effectiveDoneAt == nil else { return false }
         if todo.reviewState == .userCheck { return userCheckEscalates(todo) }
         if openAsk(todo) != nil { return true }
         let state = todo.supervision?.state
@@ -266,7 +276,7 @@ nonisolated enum AssistantEntries {
     /// or a calm `user_check` verification (which lives in the calm `verify` bucket, #23511).
     /// Other conversations keep the legacy `awaitsDecision` rule above; Agents and To-dos are separate surfaces.
     static func directUserDecision(_ todo: TodoItem) -> Bool {
-        guard todo.doneAt == nil else { return false }
+        guard todo.effectiveDoneAt == nil else { return false }
         if todo.reviewState == .userCheck { return userCheckEscalates(todo) }
         if let ask = openAsk(todo) {
             let hasQuestions = !(ask.question ?? "").isEmpty || !(ask.options ?? []).isEmpty
@@ -287,6 +297,17 @@ nonisolated enum AssistantEntries {
         item.kind == .message && item.ref != nil && item.sentAt == nil && item.filedAt == nil
     }
 
+    /// Whether a task belongs in this conversation's tray: its origin, its current supervisor in any state (#28499),
+    /// or its direction (`effectiveDirectionID` / `directionID`).
+    static func belongsToConversation(_ todo: TodoItem, conversation: String, everyTodo: Bool = false) -> Bool {
+        if everyTodo { return true }
+        guard !conversation.isEmpty else { return false }
+        return todo.origin == conversation
+            || todo.supervision?.supervisor == conversation
+            || todo.effectiveDirectionID == conversation
+            || todo.directionID == conversation
+    }
+
     /// Splits a conversation's things into the two entries (the web's `assistantEntries`). `main`: the main
     /// conversation's id (it watches every task and the Agents opened by hand); `messageWaits`: whether a message card
     /// still waits for Send (the app adds the inbox's word and Later); `decisionHidden`: a decision put off with Later or
@@ -295,7 +316,7 @@ nonisolated enum AssistantEntries {
     @MainActor static func split(conversation: String, main: String?, group: String = "", todos: [TodoItem], sessions: [Session],
                                  interactions: [Interaction], plans: [String: TaskPlan], feed: [FeedItem], now: Date = .now,
                                  restored: [String: Date] = [:], going: [DockAgent]? = nil,
-                                 views: [String: TodoSummary] = [:],
+                                 views: [String: TodoSummary] = [:], superseded: Set<String>? = nil,
                                  messageWaits: (FeedItem) -> Bool = AssistantEntries.messageWaits,
                                  decisionHidden: (TodoItem) -> Bool = { _ in false }, directUserOnly: Bool = false) -> Result {
         let lookup = TodosLogic.makeSessionLookup(sessions)
@@ -323,9 +344,9 @@ nonisolated enum AssistantEntries {
         for item in feed where [.task, .receipt, .review, .report].contains(item.kind) {
             if let id = item.ref, at[id] == nil { at[id] = byID[id]?.createdAt ?? item.at }
         }
-        // #28499: a task handed to this conversation for supervision belongs to its tray in every state, not only once
-        // it waits for the owner; the origin keeps it too, as does the main conversation for every task.
-        for todo in todos where (isMain || todo.origin == conversation || todo.supervision?.supervisor == conversation) && at[todo.id] == nil {
+        // #28499 / #40070: a task handed to this conversation for supervision or owned by this direction belongs to its
+        // tray in every state; the origin keeps it too, as does the main conversation for every task.
+        for todo in todos where belongsToConversation(todo, conversation: conversation, everyTodo: isMain) && at[todo.id] == nil {
             at[todo.id] = todo.createdAt ?? .distantPast
         }
 
@@ -336,7 +357,7 @@ nonisolated enum AssistantEntries {
         var home: [String: String] = [:]
         let slotOrder = todos.compactMap { t in at[t.id].map { (todo: t, at: $0, slot: slot[t.id] ?? "task:" + t.id) } }
             .sorted { ($0.at, $0.slot) < ($1.at, $1.slot) }
-        for (todo, _, _) in slotOrder where todo.doneAt == nil {
+        for (todo, _, _) in slotOrder where todo.effectiveDoneAt == nil {
             for a in todo.activeAgents {
                 let k = pair(a.machineID, a.sessionID)
                 if home[k] == nil || lookup(a.machineID, a.sessionID)?.todo?.id == todo.id { home[k] = todo.id }
@@ -346,7 +367,7 @@ nonisolated enum AssistantEntries {
         var placementWaits: [String: String] = [:]
         for plan in plans.values where plan.state == .started {
             for task in plan.tasks {
-                guard let id = task.todoID, let todo = byID[id], todo.doneAt == nil, todo.planID == nil || todo.planID == plan.id,
+                guard let id = task.todoID, let todo = byID[id], todo.effectiveDoneAt == nil, todo.planID == nil || todo.planID == plan.id,
                       let reason = task.placementWait, !reason.isEmpty else { continue }
                 placementWaits[id] = reason
             }
@@ -358,12 +379,12 @@ nonisolated enum AssistantEntries {
         var deciding: [Ranked] = [], verifying: [Ranked] = [], open: [Ranked] = [], shelved: [Ranked] = [], finished: [Finished] = []
         var starting: Set<String> = []
         // failed starts whose work is covered by a related active or finished to-do: closed, as the To-dos page has them (#3713, #21809)
-        let superseded = TodoTriageLogic.supersededFailedStarts(todos, now: now, views: views)
+        let superseded = superseded ?? TodoTriageLogic.supersededFailedStarts(todos, now: now, views: views)
         let activeSubtasks = TodosLogic.activeSubtaskStatuses(in: todos, lookup: lookup, views: views)
         for todo in todos {
             guard let when = at[todo.id] else { continue }
-            let isSuperseded = superseded.contains(todo.id) || views[todo.id]?.isSuperseded == true
-            let active = (todo.doneAt != nil || isSuperseded) ? [] : todo.activeAgents
+            let isSuperseded = superseded.contains(todo.id) || todo.isSuperseded(view: views[todo.id])
+            let active = (todo.effectiveDoneAt != nil || isSuperseded) ? [] : todo.activeAgents
             let own = active.filter { home[pair($0.machineID, $0.sessionID)] == todo.id }
             let all = isSuperseded ? .done : Self.status(todo, lookup: lookup, plans: plans, view: views[todo.id])
             // what the task waits on the user for is its own Agents' (an Agent another task holds asks there)
@@ -389,13 +410,15 @@ nonisolated enum AssistantEntries {
             let bucket = TodoTriageLogic.bucket(todo, triage)
             // First keep the legacy slot. Direct-user filtering removes rows from Needs You only; it never moves an
             // excluded permission, retry, failed start or supervisor review into In Progress.
-            let legacyWaits = status == .failed ? bucket == .open && !supervised
-                : !isSuperseded && todo.doneAt == nil && (status == .needsYou || status == .interrupted) && !held
-            let legacyDecision = !isSuperseded && awaitsDecision(todo, now: now)
-            let legacyDelivery = !isSuperseded && todo.doneAt == nil && todo.delivery?.waitsForOwner == true
+            let legacyDelivery = !isSuperseded && todo.effectiveDoneAt == nil && todo.delivery?.waitsForOwner == true
+            let briefingHeld = heldForBriefing(todo, view: views[todo.id]) && asks.isEmpty && !legacyDelivery
+            if briefingHeld, status != .working, status != .waiting { listed(); continue }
+            let legacyWaits = briefingHeld ? false : status == .failed ? bucket == .open && !supervised
+                : !isSuperseded && todo.effectiveDoneAt == nil && (status == .needsYou || status == .interrupted) && !held
+            let legacyDecision = !briefingHeld && !isSuperseded && awaitsDecision(todo, now: now)
             let userCheck = isCalmUserCheck(todo)
             let waits = !directAttention && legacyWaits
-            let decision = directAttention ? (status != .failed && !isSuperseded && directUserDecision(todo)) : legacyDecision
+            let decision = briefingHeld ? false : directAttention ? (status != .failed && !isSuperseded && directUserDecision(todo)) : legacyDecision
             let deliveryApproval = (!directAttention || status != .failed) && legacyDelivery
             if !asks.isEmpty, !directAttention || status != .failed { asking.append((row, asks.map { $0.createdAt ?? .distantPast }.min())); listed() }
             else if legacyWaits || legacyDecision || legacyDelivery {
@@ -702,6 +725,13 @@ struct AssistantActionBar: View {
     /// Whether the main conversation's Inbox wrap-up tray is open in the shared tray slot (mutually exclusive with
     /// `open` and `dock`).
     @State private var wrapUpOpen = false
+    /// Whether the role-pipeline dock card is open in the shared tray slot (mutually exclusive with `open`, `wrapUpOpen`, and `dock`).
+    @State private var pipelineOpen = false
+    @State private var pipelineSelectedID: String?
+    @State private var pipelineLingerDeadlines: [String: Date] = [:]
+    @State private var pipelineSeenActive: Set<String> = []
+    @State private var pipelinePrevStages: [String: (index: Int, kind: RolePipelineStageKind)] = [:]
+    @State private var pipelineHandoffFlash: String?
     private var store: TasksStore { .shared }
 
     private var entryRow: AnyLayout { AnyLayout(HStackLayout(spacing: Theme.Space.s)) }
@@ -710,12 +740,52 @@ struct AssistantActionBar: View {
         let _ = minute
         let content = Self.content(conversation, key: key, includeVerificationBatch: open == .verify)
         let row = entryRow
-        let inMain = conversation == AppModel.shared.assistantMain?.sessionID && AppModel.shared.api != nil
+        let model = AppModel.shared
+        let inMain = conversation == model.assistantMain?.sessionID && model.api != nil
+        let rolesOn = model.collaborationRolesEnabled
+        let pipelineManager = model.collaborationRolesManager
+        let pipelineTodos = rolesOn ? Array(store.todos.values) : []
+        let scopedPipelineTodos = rolesOn
+            ? pipelineTodos.filter { RolePipelineDockLogic.belongsToConversation($0, conversation: conversation, isMain: inMain, manager: pipelineManager) }
+            : []
+        let pipelineItems = rolesOn
+            ? RolePipelineDockLogic.visiblePipelines(
+                todos: pipelineTodos,
+                conversation: conversation,
+                isMain: inMain,
+                manager: pipelineManager,
+                lingerIDs: Set(pipelineLingerDeadlines.keys),
+                statusOf: { todo in Self.pipelineTaskStatus(todo, store: store) }
+            )
+            : []
+        let pipelineActiveCount = rolesOn
+            ? RolePipelineDockLogic.activeCount(todos: pipelineTodos, conversation: conversation, isMain: inMain, manager: pipelineManager)
+            : 0
+        let pipelineTrackKey = rolesOn
+            ? scopedPipelineTodos
+                .sorted { $0.id < $1.id }
+                .map { "\($0.id):\($0.rolePipeline?.state.rawValue ?? ""):\($0.rolePipeline?.current ?? -1)" }
+                .joined(separator: "|")
+            : ""
         let dockIDs = dock != nil ? QuestionDock.cards(own: dockOwn, conversation: conversation).map(\.id) : []
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             if let open {
-                tray(open, content)
+                tray(open, content, pipelineActiveCount: pipelineActiveCount)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if pipelineOpen, !pipelineItems.isEmpty {
+                MainPipelineDockCard(
+                    items: pipelineItems,
+                    selectedID: pipelineSelectedID,
+                    onSelect: { id in withAnimation(Theme.Motion.state) { pipelineSelectedID = id } },
+                    onOpenTask: { id in
+                        pipelineOpen = false
+                        pipelineSelectedID = nil
+                        store.detailTask = id
+                    },
+                    onSwapRole: { todo, role in await swapPipelineRole(todo: todo, role: role) },
+                    onCollapse: { withAnimation(Theme.Motion.state) { pipelineOpen = false } }
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             } else if wrapUpOpen, inMain {
                 WrapUpTray(conversation: conversation) { withAnimation(Theme.Motion.state) { wrapUpOpen = false } }
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -734,7 +804,24 @@ struct AssistantActionBar: View {
                                 } else {
                                     open = nil
                                     wrapUpOpen = false
+                                    pipelineOpen = false
                                     dock.show()
+                                }
+                            }
+                        }
+                    }
+                    if rolesOn, !pipelineItems.isEmpty {
+                        MainPipelineDockEntry(
+                            items: pipelineItems,
+                            expanded: pipelineOpen,
+                            handoffFlash: pipelineHandoffFlash
+                        ) {
+                            withAnimation(Theme.Motion.state) {
+                                open = nil
+                                wrapUpOpen = false
+                                pipelineOpen.toggle()
+                                if pipelineOpen, pipelineItems.count == 1 {
+                                    pipelineSelectedID = pipelineItems[0].id
                                 }
                             }
                         }
@@ -745,6 +832,7 @@ struct AssistantActionBar: View {
                         WrapUpEntry(conversation: conversation, open: wrapUpOpen) {
                             withAnimation(Theme.Motion.state) {
                                 open = nil
+                                pipelineOpen = false
                                 wrapUpOpen.toggle()
                             }
                         }
@@ -762,13 +850,15 @@ struct AssistantActionBar: View {
             .padding(.top, Theme.Space.s)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        // No fade of its own: the chat runs on behind the bar and fades out there (`FooterFog`, #3696).
+        // The capsules and tray carry their own backgrounds when the chat scrolls behind them.
         .onChange(of: conversation) {
-            open = nil; wrapUpOpen = false; expanded = []; drawn = []; planChoices = [:]
+            open = nil; wrapUpOpen = false; pipelineOpen = false; pipelineSelectedID = nil
+            pipelineLingerDeadlines = [:]; pipelineSeenActive = []; pipelinePrevStages = [:]; pipelineHandoffFlash = nil
+            expanded = []; drawn = []; planChoices = [:]
             acceptAllConfirmation = nil
         }
-        // One tray at a time: Needs You's, In Progress' or Finished's opening closes Wrap Up.
-        .onChange(of: open) { if open == nil { expanded = []; drawn = []; planChoices = [:] } else { wrapUpOpen = false } }
+        // One tray at a time: Needs You's, In Progress' or Finished's opening closes Wrap Up and the pipeline card.
+        .onChange(of: open) { if open == nil { expanded = []; drawn = []; planChoices = [:] } else { wrapUpOpen = false; pipelineOpen = false } }
         // The owner opened the summary (its entry, or its line in the transcript): what it shows no longer needs their look,
         // on every device (#24076); sent only while the hub says it is new.
         .onChange(of: open) { _, tray in
@@ -776,9 +866,31 @@ struct AssistantActionBar: View {
             SummaryCard.opened(Self.summary(conversation, key: key), scope: Self.summaryScope(conversation, key: key))
         }
         // The pager steps aside while a tray is open (#12831).
-        .onChange(of: open != nil || wrapUpOpen, initial: true) { _, tray in dock?.trayOpen = tray }
+        .onChange(of: open != nil || wrapUpOpen || pipelineOpen, initial: true) { _, tray in dock?.trayOpen = tray }
+        .onChange(of: pipelineItems.isEmpty) { _, empty in if empty { pipelineOpen = false; pipelineSelectedID = nil } }
+        .onChange(of: pipelineTrackKey, initial: true) {
+            guard rolesOn else { return }
+            updatePipelineTransitions(todos: scopedPipelineTodos)
+        }
+        .task(id: pipelineHandoffFlash) {
+            guard let flash = pipelineHandoffFlash else { return }
+            try? await Task.sleep(for: .milliseconds(1500))
+            if !Task.isCancelled, pipelineHandoffFlash == flash {
+                withAnimation(Theme.Motion.state) { pipelineHandoffFlash = nil }
+            }
+        }
+        .task(id: pipelineLingerDeadlines) {
+            guard let earliest = pipelineLingerDeadlines.values.min() else { return }
+            let remaining = earliest.timeIntervalSinceNow
+            if remaining > 0 {
+                try? await Task.sleep(for: .seconds(remaining))
+            }
+            guard !Task.isCancelled else { return }
+            let now = Date()
+            pipelineLingerDeadlines = pipelineLingerDeadlines.filter { $0.value > now }
+        }
         // Keeps QuestionDockState synchronized for scroll-collapse and non-occlusion without making ChatView observe TasksStore (#22140).
-        .onChange(of: dockIDs, initial: true) { _, ids in dock?.syncCards(ids) }
+        .onChange(of: dockIDs, initial: true) { _, ids in dock?.syncCards(ids, conversation: conversation) }
         .onChange(of: inMain) { _, inMain in if !inMain { wrapUpOpen = false } }
         // A card asked for a tray of this conversation (the Today card's "N tasks in progress").
         .onChange(of: store.trayRequest, initial: true) { _, request in
@@ -838,14 +950,18 @@ struct AssistantActionBar: View {
         let group = model.hub?.group ?? ""
         let todosByID = store.todos
         let todos = todosByID.values.sorted { ($0.createdAt ?? .distantPast, $0.id) > ($1.createdAt ?? .distantPast, $1.id) }
+        let views = TodoStore.shared.views
+        let now = Date.now
         // Only the tasks' own agents, which is all a task's status reads, and the agents going on as the dock had them: the
         // bar must not follow every agent's push (AllSessionsReadersTests, #3446).
         let entries = AssistantEntries.split(
             conversation: conversation, main: model.assistantMain?.sessionID, group: group, todos: todos,
-            sessions: todos.filter { $0.doneAt == nil || $0.failedToStart }.flatMap { store.sessions($0) },
+            sessions: todos.filter {
+                $0.effectiveDoneAt(view: views[$0.id]) == nil || $0.failedToStart(view: views[$0.id])
+            }.flatMap { store.sessions($0) },
             interactions: interactions, plans: store.plans,
-            feed: store.feed(conversation), restored: TodoRestores.load(), going: model.goingAgents,
-            views: TodoStore.shared.views,
+            feed: store.feed(conversation), now: now, restored: TodoRestores.load(), going: model.goingAgents,
+            views: views, superseded: store.supersededFailedStarts(now: now),
             // the hub's fields, the inbox's word on the item, and Later
             messageWaits: { item in
                 guard item.kind == .message, let id = item.ref, !store.isLater(item) else { return false }
@@ -853,7 +969,7 @@ struct AssistantActionBar: View {
             },
             decisionHidden: { store.decisionHidden($0) }, directUserOnly: isMain)
         let asks = (key.map { model.interactions(for: $0) } ?? [])
-            .filter { !isMain || Supervision.directUserRequest($0) }
+            .filter { $0.answerableHere && (!isMain || Supervision.directUserRequest($0)) } // a held card is not the user's yet (#38758)
             .sorted { ($0.createdAt ?? .distantPast) < ($1.createdAt ?? .distantPast) }
         var content = ActionTrayContent(entries, asks: asks.map { .init(id: $0.id, title: $0.askLine(includeToolName: false) ?? $0.title) })
         if includeVerificationBatch, model.api != nil {
@@ -894,7 +1010,10 @@ struct AssistantActionBar: View {
         let look: DockCapsule.Look = selected ? .selected : (!quiet && (tray == .needsYou || tray == .running) ? .active : .plain)
         return Button {
             Haptics.tap()
-            withAnimation(Theme.Motion.state) { open = selected ? nil : tray }
+            withAnimation(Theme.Motion.state) {
+                pipelineOpen = false
+                open = selected ? nil : tray
+            }
         } label: {
             HStack(spacing: Theme.Space.xs) {
                 ActionBarEntryMark(kind: Self.mark(tray), quiet: quiet)
@@ -940,13 +1059,26 @@ struct AssistantActionBar: View {
         }
     }
 
-    @ViewBuilder private func trayHeader(_ title: String, tray: ActionTray, content: ActionTrayContent) -> some View {
+    @ViewBuilder private func trayHeader(_ title: String, tray: ActionTray, content: ActionTrayContent, pipelineActiveCount: Int = 0) -> some View {
         // The count uses the quiet ink that still reads at 4.5:1 (#25573).
-        let heading = (Text(title).foregroundStyle(.primary)
-            + Text(CountBadge.text(content.count(tray)).map { " · \($0)" } ?? "").foregroundStyle(Theme.Reply.secondaryInk))
-            .font(Theme.Font.sectionHeader).monospacedDigit().lineLimit(1)
-            .accessibilityAddTraits(.isHeader)
-            .accessibilityIdentifier("action-tray.title")
+        let heading = HStack(spacing: Theme.Space.xs) {
+            (Text(title).foregroundStyle(.primary)
+                + Text(CountBadge.text(content.count(tray)).map { " · \($0)" } ?? "").foregroundStyle(Theme.Reply.secondaryInk))
+                .font(Theme.Font.sectionHeader).monospacedDigit().lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("action-tray.title")
+            if tray == .running, pipelineActiveCount > 0 {
+                Text(String(localized: "\(pipelineActiveCount) pipelines"))
+                    .font(Theme.Font.label)
+                    .foregroundStyle(Theme.accent)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .padding(.horizontal, Theme.Space.xs)
+                    .padding(.vertical, Theme.Space.xxs)
+                    .background(Theme.Fill.chip, in: .capsule)
+                    .accessibilityIdentifier("action-tray.pipeline-pulse")
+            }
+        }
         let finished = finishedLink(tray, content: content)
         let board = Button {
             open = nil
@@ -1055,6 +1187,43 @@ struct AssistantActionBar: View {
         .accessibilityIdentifier("action-tray.accept-all")
     }
 
+    private static func pipelineTaskStatus(_ todo: TodoItem, store: TasksStore) -> AssistantEntries.Status? {
+        let lookup = TodosLogic.makeSessionLookup(store.sessions(todo))
+        return AssistantEntries.status(todo, lookup: lookup, plans: store.plans, view: TodoStore.shared.views[todo.id])
+    }
+
+    private func updatePipelineTransitions(todos: [TodoItem]) {
+        var flashText: String?
+        let now = Date()
+        for todo in todos {
+            guard let rp = todo.rolePipeline else { continue }
+            if RolePipelineDockLogic.isActiveState(rp.state) {
+                pipelineSeenActive.insert(todo.id)
+                let currentKind = RolePipelineDockLogic.currentStage(rp)?.kind ?? .unknown("")
+                if let prev = pipelinePrevStages[todo.id], prev.index != rp.current {
+                    flashText = String(localized: "\(prev.kind.displayName) → \(currentKind.displayName)")
+                }
+                pipelinePrevStages[todo.id] = (rp.current, currentKind)
+            } else if rp.state == .completed, pipelineSeenActive.contains(todo.id), pipelineLingerDeadlines[todo.id] == nil {
+                pipelineSeenActive.remove(todo.id)
+                pipelineLingerDeadlines[todo.id] = now.addingTimeInterval(3)
+            }
+        }
+        if let flashText {
+            withAnimation(Theme.Motion.state) { pipelineHandoffFlash = flashText }
+        }
+    }
+
+    private func swapPipelineRole(todo: TodoItem, role: String) async {
+        guard let api = AppModel.shared.api else { return }
+        do {
+            try await api.hotSwapRolePipeline(todoID: todo.id, manager: todo.manager ?? AppModel.shared.collaborationRolesManager, role: role)
+            await TodoStore.shared.refresh()
+        } catch {
+            AppModel.shared.toast = Toast(error.shown ?? String(localized: "Couldn't swap role"), style: .error)
+        }
+    }
+
     private func acceptAll(_ request: AcceptAllVerifications.Request) async {
         guard acceptingAll == nil else { return }
         let model = AppModel.shared
@@ -1081,13 +1250,13 @@ struct AssistantActionBar: View {
         }
     }
 
-    private func tray(_ tray: ActionTray, _ content: ActionTrayContent) -> some View {
+    private func tray(_ tray: ActionTray, _ content: ActionTrayContent, pipelineActiveCount: Int = 0) -> some View {
         let rows = content.rows(tray)
         // Summary's tray is named by its card (#25535): "While you were away · 3".
         let title = tray == .summary ? content.summary?.view.title.flatMap { $0.isEmpty ? nil : $0 } ?? tray.title : tray.title
         let empty = tray == .summary ? content.summary == nil : rows.isEmpty && (tray != .running || content.shelved.isEmpty)
         return VStack(alignment: .leading, spacing: 0) {
-            trayHeader(title, tray: tray, content: content)
+            trayHeader(title, tray: tray, content: content, pipelineActiveCount: pipelineActiveCount)
                 .tapTargetHeight()
                 .padding(.leading, Theme.Space.m)
                 .padding(.trailing, Theme.Space.s)
@@ -1288,7 +1457,7 @@ struct AssistantActionBar: View {
                         }, showsTitle: false)
                         .padding(.horizontal, Theme.Space.m)
                     }
-                } else if let ask = todo.openAsk, todo.doneAt == nil {
+                } else if let ask = todo.openAsk, todo.effectiveDoneAt == nil {
                     // an owner decision or a to-do to verify: folded to a line, opened it is its Accept row, or the answerable
                     // decision row when the hub sent its options (`TodoAskRow`)
                     let brief = ask.row(for: todo)
@@ -1325,7 +1494,7 @@ struct AssistantActionBar: View {
                             }
                             actions(todo, status: status, lead: lead)
                             // finished work held for the owner's OK: nothing here approves it, Mark Done closes the task
-                            if todo.delivery?.waitsForOwner == true, todo.doneAt == nil, status != .interrupted {
+                            if todo.delivery?.waitsForOwner == true, todo.effectiveDoneAt == nil, status != .interrupted {
                                 HStack(spacing: Theme.Space.s) {
                                     Color.clear.scaledFrame(width: Theme.Size.markM, height: 0).accessibilityHidden(true)
                                     TrayMarkDone(todo: todo)
@@ -1361,6 +1530,7 @@ struct AssistantActionBar: View {
                                 subtitleLines: TurnErrorReason.invalid(lead) ? nil : 1, keepsSubtitle: true,
                                 mark: { taskMark(status: status, state: state, activity: activity, starting: isStarting) }) {
                             VStack(alignment: .leading, spacing: 0) {
+                                RolePipelineMiniRailIfPresent(todo: todo, status: status)
                                 actions(todo, status: status, lead: lead)
                                 RowStepsView(steps: steps, onOpenTask: {
                                     open = nil
@@ -1389,6 +1559,7 @@ struct AssistantActionBar: View {
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("action-tray.task")
                             .contextMenu { TaskRemoveMenuItem(todo: todo, state: state, pending: $removing) }
+                            RolePipelineMiniRailIfPresent(todo: todo, status: status)
                             actions(todo, status: status, lead: lead)
                         }
                     }

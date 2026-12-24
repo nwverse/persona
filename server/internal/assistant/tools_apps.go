@@ -231,7 +231,7 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 			nativeChild := func() bool { dispatch := s.cardDispatch(ctx, ix); return dispatch != "" && dispatch != ix.SessionID }
 			row, listed := s.nodeSession(ix.MachineID, ix.SessionID)
 			assistant := s.ixInAssistant(ctx, ix) || s.startedAssistantOn(ctx, ix.MachineID, ix.SessionID)
-			unlisted := !listed && !ix.Private && !s.justMeNow(ix.MachineID, ix.SessionID) && !s.unattendedAssistantConversation(ctx, ix.MachineID, ix.SessionID) &&
+			unlisted := !listed && !ix.Private && !s.meetingHooks().JustMeNow(ix.MachineID, ix.SessionID) && !s.unattendedAssistantConversation(ctx, ix.MachineID, ix.SessionID) &&
 				cardpolicy.NamesCardSource(ix, a.Machine, a.SessionID, s.canonical, byName) && !s.hiddenByDirectory(ix.MachineID, proto.Session{SessionID: ix.SessionID, Cwd: ix.Cwd}) &&
 				!(ix.Cwd == "" && s.workspaceDirHidden(ctx, ix.MachineID) != nil && !s.directorySessionSupervised(ix.MachineID, ix.SessionID))
 			if unlisted && assistant {
@@ -396,7 +396,7 @@ func (s *Service) answerApprovalCard(ctx context.Context, self string, ix proto.
 		}
 		return "", err
 	}
-	return cardreceipt.ApprovalResult(ix.Kind == proto.IxPlan, *allow, attributionSent, todo), nil
+	return cardreceipt.ApprovalResultForMode(ix.Kind == proto.IxPlan, *allow, attributionSent, s.planApprovalMode(ix), todo), nil
 }
 
 // answerScreenCard is interaction_answer on terminal dialog ix (a screen card): only the conversation supervising its
@@ -412,7 +412,7 @@ func (s *Service) answerScreenCard(ctx context.Context, self string, ix proto.In
 	if !routed || !supervisedScreen(ix) {
 		return "", fmt.Errorf("interaction %s is a screen (a terminal dialog) that was not handed to you as its task's supervisor: only the user can answer it in the app", ix.ID)
 	}
-	if why := userScreen(ix); why != "" {
+	if why := s.userScreenFor(ctx, ix); why != "" {
 		return "", fmt.Errorf("interaction %s %s: only the user decides it; hand it to them with ask_escalate (todo_id %s), with your recommendation", ix.ID, why, todo)
 	}
 	picked, err := screenPick(ix, answers, allow)

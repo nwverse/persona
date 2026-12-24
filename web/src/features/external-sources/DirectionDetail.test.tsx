@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n, t } from "../../i18n";
+import { DIRECTION_OUTLINE_LAB_KEY } from "../../lib/labs";
 import type { Todo } from "../../lib/todos";
 
 vi.hoisted(() => {
@@ -31,6 +32,8 @@ const { DirectionDetail } = await import("./DirectionDetail");
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const HOUR = 3_600_000;
+/** What the page reads with "Expand tasks & agents in sidebar" on, its default. */
+const TREE_READ = `${DIRECTION_TREE_PATH}?conversation_homes=1`;
 const iso = (agoMs: number) => new Date(Date.now() - agoMs).toISOString();
 
 const makeTodo = (id: string, title: string, patch: Partial<Todo> = {}): Todo => ({
@@ -75,6 +78,7 @@ afterEach(async () => {
   history.replaceState(null, "", "/");
   seed(initialState);
   resetDirectionTree();
+  localStorage.removeItem(DIRECTION_OUTLINE_LAB_KEY);
   vi.restoreAllMocks();
   await initI18n("zh-Hans");
 });
@@ -88,7 +92,7 @@ describe("Direction detail", () => {
     }));
     const read = apiMock.getMockImplementation()!;
     apiMock.mockImplementation((path, init) => {
-      if (path === DIRECTION_TREE_PATH) {
+      if (path === TREE_READ) {
         return Promise.resolve({ directions: [{ id: "dir_core", name: "Core Platform", counts: { needs_you: 1 }, tasks }] });
       }
       if (path === "/assistant/directions/dir_core") {
@@ -131,6 +135,29 @@ describe("Direction detail", () => {
     expect([...summary.querySelectorAll("li")].map((row) => row.textContent)).toEqual([active.title]);
   });
 
+  it("draws the direction's question outline only with its Labs switch on, and reads no outline while off", async () => {
+    const read = apiMock.getMockImplementation()!;
+    apiMock.mockImplementation((path, init) => path === TREE_READ
+      ? Promise.resolve({ directions: [{ id: "dir_core", name: "Core Platform", counts: { needs_you: 0 }, tasks: [] }] })
+      : read(path, init));
+    seed({ todos: [], assistant: { machine_id: "m1", main: "main", conversations: [] } });
+    await act(async () => root.render(<DirectionDetail id="dir_core" />));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flush();
+    expect(host.querySelector("h1")?.textContent).toBe("Core Platform");
+    expect(host.querySelector("[data-direction-detail-outline]")).toBeNull();
+    expect(apiMock.mock.calls.some(([path]) => path.includes("overview-outline"))).toBe(false);
+
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    localStorage.setItem(DIRECTION_OUTLINE_LAB_KEY, "1");
+    await act(async () => root.render(<DirectionDetail id="dir_core" />));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flush();
+    expect(host.querySelector("[data-direction-detail-outline]")).not.toBeNull();
+    expect(apiMock.mock.calls.some(([path]) => path.includes("overview-outline"))).toBe(true);
+  });
+
   it("renders all projected direction tasks when the assistant profile omits todos_v2", async () => {
     const tasks = Array.from({ length: 6 }, (_, index) => ({
       id: `projected-no-flag-${index}`,
@@ -139,7 +166,7 @@ describe("Direction detail", () => {
     }));
     const read = apiMock.getMockImplementation()!;
     apiMock.mockImplementation((path, init) => {
-      if (path === DIRECTION_TREE_PATH) {
+      if (path === TREE_READ) {
         return Promise.resolve({ directions: [{ id: "dir_core", name: "Core Platform", counts: { needs_you: 0 }, tasks }] });
       }
       return read(path, init);

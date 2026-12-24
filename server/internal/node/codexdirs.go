@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"slices"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -27,23 +27,11 @@ func isDefaultCodexHome(canon, def, legacy string) bool {
 }
 
 func (n *Node) codexDirBlockedBy(raw, canon, def, legacy string, patterns []string, pass *codexListPass) bool {
-	if len(patterns) == 0 || (raw == "" && canon == "") {
-		return false
-	}
-	if canon == "" {
-		canon = canonicalCodexHomeIn(raw, n.home, pass)
-	}
-	if isDefaultCodexHome(canon, def, legacy) {
-		return false
-	}
-	if raw != "" && isDefaultCodexHome(canonicalCodexHomeIn(raw, n.home, pass), def, legacy) {
-		return false
-	}
-	homeReal := realHome(n.home)
-	if raw != "" && proto.DirPatternMatchedOn(raw, n.home, homeReal, patterns) != "" {
-		return true
-	}
-	return canon != "" && proto.DirPatternMatchedOn(canon, n.home, homeReal, patterns) != ""
+	return codexhome.NewHomeBlocker(n.home, func() string {
+		return realHome(n.home)
+	}, func(raw string) string {
+		return canonicalCodexHomeIn(raw, n.home, pass)
+	}).Blocked(raw, canon, def, legacy, patterns)
 }
 
 // codexDirBlockedLocked checks whether home matches the active blocklist. Caller holds n.codices.mu.
@@ -148,6 +136,7 @@ func (n *Node) removeCodexHomesLocked(shouldRemove func(string) bool) ([]string,
 		delete(r.unknownDesktopAsks, id)
 		delete(r.config.Joined, id)
 	}
+	codexhome.DropHomeKeys(r.listedHomes, shouldRemove)
 	codexhome.DropHomeKeys(r.appThreadsGen, shouldRemove)
 	codexhome.DropHomeKeys(r.rolloutSnaps, shouldRemove)
 	codexhome.DropHomeKeys(r.stdioHomes, shouldRemove)

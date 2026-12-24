@@ -54,13 +54,16 @@ func WithWriterRefusal(err error) error {
 	return err
 }
 
-// UsesSetupBackoff shares the conversation's retry timer for a confirmed writer refusal.
+// UsesSetupBackoff shares the conversation's retry timer for a model mismatch or a confirmed writer refusal.
 // Keep FailureNotNow so the first send queues and an earlier uncertain attempt still gets reconciled.
 func UsesSetupBackoff(failure int, err error) bool {
 	if failure != FailureNotNow {
 		return failure == FailureSetup
 	}
 	code, _ := ErrorCode(err)
+	if code == assistantwire.CodeSupervisionModelIncompatible {
+		return errors.Is(err, rpc.ErrNotSent)
+	}
 	return code == assistantwire.CodeCodexWriterBusy && callerror.Delivered(err) == "none"
 }
 
@@ -176,7 +179,7 @@ func SetupErrorCode(err error) string {
 // JSON-RPC -32600 Invalid Request, or the node's code-less invalid-session answer) that should back off
 // exponentially and stop after the retry cap.
 func PermanentRPCError(err error) (code string, permanent bool) {
-	if err == nil {
+	if err == nil || OriginUnavailable(err) {
 		return "", false
 	}
 	var re *rpc.Error
@@ -233,10 +236,39 @@ type setupEntry struct {
 	until   time.Time
 }
 
-// SetupTracker tracks in-memory per-conversation exponential backoff for setup-class relay failures.
+// SetupTracker tracks in-memory per-conversation exponential backoff for setup-class relay failures, and which
+// conversations the owner was already pushed about for a refusal that FoldsRefusalNotice names.
 // Callers synchronize access under their relay queue mutex.
 type SetupTracker struct {
-	entries map[string]setupEntry
+	entries     map[string]setupEntry
+	refused     map[string]string          // conversation → the folded refusal code the owner was pushed about
+	unconfirmed map[string]unconfirmedRest // conversation → its rest with messages whose delivery is unconfirmed
+	unreachable Unreachable                // conversations that refuse every message; its own leaf lock
+}
+
+// Unreachable is the conversations that refuse every message. It has its own leaf lock, so unlike the rest of the
+// tracker it may be used without the relay queue mutex, and under the fleet lock.
+func (t *SetupTracker) Unreachable() *Unreachable { return &t.unreachable }
+
+// FoldsRefusalNotice reports whether a refusal for good with code refuses every later message to the same
+// conversation too, so the owner hears of it once rather than once per message (#36759): an Antigravity conversation
+// made under an account or sign-in this computer no longer uses.
+func FoldsRefusalNotice(code string) bool { return code == proto.CodeAgyChannelRequired }
+
+// RefusalNoticeDue reports whether the owner is pushed about conversation conv refusing a message for good with code,
+// and notes it. A code FoldsRefusalNotice names is pushed once per conversation until Clear (a message went in).
+func (t *SetupTracker) RefusalNoticeDue(conv, code string) bool {
+	if !FoldsRefusalNotice(code) {
+		return true
+	}
+	if t.refused[conv] == code {
+		return false
+	}
+	if t.refused == nil {
+		t.refused = map[string]string{}
+	}
+	t.refused[conv] = code
+	return true
 }
 
 // Record notes a setup-class failure for conversation conv on machine with setup code at now, advancing its
@@ -259,6 +291,14 @@ func (t *SetupTracker) Record(conv, machine, code string, base, maxCap time.Dura
 	cur.until = now.Add(delay)
 	t.entries[conv] = cur
 	return delay
+}
+
+// RemainingForRelay keeps a dedicated model hold off relays that use the conversation's own model.
+func (t *SetupTracker) RemainingForRelay(conv string, now time.Time, supervision bool) time.Duration {
+	if !supervision && t.Code(conv) == assistantwire.CodeSupervisionModelIncompatible {
+		return 0
+	}
+	return t.Remaining(conv, now)
 }
 
 // Remaining returns how much setup-failure backoff remains for conv at now (0 when eligible or untracked).
@@ -285,13 +325,40 @@ func (t *SetupTracker) Machine(conv string) string { return t.entries[conv].mach
 // Len returns how many conversations currently have tracked setup-failure backoff state.
 func (t *SetupTracker) Len() int { return len(t.entries) }
 
-// Clear removes setup-failure backoff state for conv and reports whether an entry existed.
+// Clear removes setup-failure backoff state for conv and reports whether an entry existed. It also forgets the folded
+// refusal conv was pushed about: after a message went in, a new refusal is news again.
 func (t *SetupTracker) Clear(conv string) bool {
+	t.clearRefusals(conv)
 	if _, ok := t.entries[conv]; !ok {
 		return false
 	}
 	delete(t.entries, conv)
 	return true
+}
+
+func (t *SetupTracker) clearRefusals(conv string) {
+	delete(t.refused, conv)
+	t.unreachable.Clear(conv) // a message went in, also one confirmed after an in-doubt send (#38803)
+}
+
+// Delivered clears only the holds this delivery proves resolved. A supervision notice
+// can outlive the in-memory timer across a restart or a profile refresh.
+func (t *SetupTracker) Delivered(notified map[string][]string, conv string, supervision bool) (map[string][]string, bool) {
+	const mismatch = assistantwire.CodeSupervisionModelIncompatible
+	if !supervision && t.Code(conv) == mismatch {
+		t.clearRefusals(conv)
+	} else {
+		t.Clear(conv)
+	}
+	if !supervision && SetupNoticeRecorded(notified, conv, mismatch) {
+		if len(notified[conv]) == 1 {
+			return notified, false
+		}
+		next := maps.Clone(notified)
+		next[conv] = []string{mismatch}
+		return next, true
+	}
+	return ClearSetupNotice(notified, conv)
 }
 
 // Conversations returns the sorted list of conversation IDs with tracked setup-failure state.
@@ -431,7 +498,13 @@ func ExtractMissingLauncher(err error, code string) string {
 func SetupHeldNotice(lang i18n.Lang, machine, conv, convName, code, launcher string) assistantwire.Notification {
 	title := i18n.T(lang, "assistant-conversations.relay_setup_held_title")
 	body := i18n.T(lang, "assistant-conversations.relay_setup_held_generic", i18n.Args{"conversation": convName})
-	if ToolSetupCode(code) {
+	if code == InputUnconfirmed {
+		title = i18n.T(lang, "assistant-conversations.input_unconfirmed_title")
+		body = i18n.T(lang, "assistant-conversations.input_unconfirmed", i18n.Args{"conversation": convName})
+	} else if code == assistantwire.CodeSupervisionModelIncompatible {
+		title = i18n.T(lang, "assistant-conversations.relay_supervision_model_held_title")
+		body = i18n.T(lang, "assistant-conversations.relay_supervision_model_held", i18n.Args{"conversation": convName})
+	} else if ToolSetupCode(code) {
 		// The launcher is there; its tools did not load. Nothing for the owner to fix first: delivery resumes by itself.
 		title = i18n.T(lang, "assistant-conversations.relay_tools_held_title")
 		body = i18n.T(lang, "assistant-conversations.relay_tools_held", i18n.Args{"conversation": convName})

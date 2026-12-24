@@ -8,6 +8,7 @@ import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { FOREGROUND_LIMIT_MS, PROBE_MS, unknownOutcomeText } from '../lib/work-progress.js'
 import { readTranscript } from '../lib/map.js'
 import { createAgyRuntime } from '../lib/runtime.js'
+import { BG_WAIT_GRACE_MS } from '../lib/turn-lifecycle.js'
 
 const RAW = '11111111-2222-4333-8444-555555555555'
 const SESSION = `agy-${RAW}`
@@ -263,7 +264,7 @@ test('a retry can time out after the foreground was already released (#31201)', 
   fx.exportSteps(input(2), { ...error, step_index: 3 })
   fx.poll(FOREGROUND_LIMIT_MS)
   await until('first deadline', () => fx.row()?.turn_error === unknownOutcomeText())
-  assert.equal(fx.row().turn_error_code, undefined)
+  assert.equal(fx.row().turn_error_code, 'foreground_unconfirmed')
   fx.exportSteps({ ...error, step_index: 4, error: error.error.replace('attempt 1', 'attempt 2') })
   fx.poll(4 * 60_000)
   await until('the second timeout ends the retry', () => fx.row()?.turn_error_code === 'context_stalled')
@@ -275,9 +276,9 @@ test('a second foreground deadline without a confirmed reply offers a fresh cont
   fx.exportSteps(input(2))
   fx.poll(FOREGROUND_LIMIT_MS)
   await until('first deadline', () => fx.row()?.turn_error === unknownOutcomeText())
-  assert.equal(fx.row().turn_error_code, undefined)
+  assert.equal(fx.row().turn_error_code, 'foreground_unconfirmed')
   fx.poll(FOREGROUND_LIMIT_MS)
-  assert.equal(fx.row().turn_error_code, undefined, 'polling one expired request is not a second failure')
+  assert.equal(fx.row().turn_error_code, 'foreground_unconfirmed', 'polling one expired request is not a second failure')
   await fx.send('try again')
   await until('second prompt', () => fx.calls().filter(method => method === 'session/prompt').length === 2)
   fx.exportSteps(input(3, 'try again'))
@@ -298,10 +299,10 @@ test('a late reply separates two foreground deadlines on the same session (#3120
   fx.exportSteps(input(4, 'next question'))
   fx.poll(FOREGROUND_LIMIT_MS)
   await until('another unknown outcome', () => fx.row()?.turn_error === unknownOutcomeText() && fx.row()?.status === 'idle')
-  assert.equal(fx.row().turn_error_code, undefined)
+  assert.equal(fx.row().turn_error_code, 'foreground_unconfirmed')
 })
 
-test('112 identical silent-shell observations release the foreground at 16 minutes without a cancel', async (t) => {
+test('112 identical silent-shell observations release the foreground as background at 16 minutes without a cancel', async (t) => {
   const logs = []
   const fx = await startHeldPrompt(t, { probe: PROBE_MS, log: line => logs.push(line) })
   fx.exportSteps(input(2))
@@ -316,6 +317,7 @@ test('112 identical silent-shell observations release the foreground at 16 minut
   await until('the unknown result releases the foreground', () => fx.row()?.status === 'idle' && fx.row().turn_error)
   assert.equal(fx.row().turn_error, unknownOutcomeText())
   assert.equal(fx.row().turn_error_kind, 'user', 'the manager cannot automatically retry an unknown result')
+  assert.equal(fx.row().turn_error_code, 'foreground_unconfirmed')
   assert.equal(fx.receipt(), '', 'an unknown result cannot be recorded as a reply')
   for (let sample = 2; sample < 112; sample++) fx.poll(PROBE_MS)
   assert.equal(statSync(log).size, 0)
@@ -471,7 +473,7 @@ test('a background command left by an earlier turn lets the next turn settle wit
   release()
 })
 
-test('unclosed live tool with a streamed DONE reply settles at 16 minutes and releases queued messages', async (t) => {
+test('backgrounded live tool with a streamed DONE reply settles at background grace and releases queued messages', async (t) => {
   const logs = []
   function staleToolThenReply({ msg, idx, text, send, ctx }) {
     if (idx === 0) {
@@ -503,8 +505,8 @@ test('unclosed live tool with a streamed DONE reply settles at 16 minutes and re
   fx.exportSteps({ step_index: 5, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: exportedAt, content: REPLY })
   const send = (text, id) => fx.node.peer.call('session.send', { session_id: SESSION, text, client_msg_id: id })
   assert.equal((await send('queued after stale tool', 'queued-1')).queued, true)
-  fx.poll(FOREGROUND_LIMIT_MS)
-  assert.ok(fx.receipt(), 'reply after stale live tool must settle as done instead of unknown')
+  fx.poll(BG_WAIT_GRACE_MS)
+  assert.ok(fx.receipt(), 'reply after a backgrounded live tool must settle at the background grace')
   await until('queued message delivered without parking queue', () => fx.row()?.last_text === 'Recovered queued after stale tool')
   assert.equal(fx.row()?.status, 'done')
   assert.equal(logs.some(line => line.includes('"event":"agy_queue_paused"')), false)
@@ -552,3 +554,4 @@ test('consecutive foreground deadlines park the queue with logs and send_now res
   assert.deepEqual(items.filter(item => item.client_msg_id === 'q-2').map(item => item.text), ['queued item 2'])
   assert.equal(fx.calls().filter(m => m === 'session/prompt').length, 4)
 })
+

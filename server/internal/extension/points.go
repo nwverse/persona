@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"net/http"
 	"net/url"
 	"path"
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -147,6 +149,52 @@ func checkShortcut(s ShortcutItem) error {
 			return fmt.Errorf("shortcut %s: param %s: a choice has 1 to 50 choices", s.ID, p.Name)
 		case p.Kind != "choice" && len(p.Choices) > 0:
 			return fmt.Errorf("shortcut %s: param %s: only a choice has choices", s.ID, p.Name)
+		}
+	}
+	if q := s.Quick; q != nil {
+		if s.UI != "" || len(s.Params) > 0 {
+			return fmt.Errorf("shortcut %s: a quick action has no page or legacy params", s.ID)
+		}
+		if !slices.Contains(wire.QuickInputKinds, q.InputKind) {
+			return fmt.Errorf("shortcut %s: quick input_kind is one of %s", s.ID, strings.Join(wire.QuickInputKinds, ", "))
+		}
+		if q.Audience != wire.QuickAudienceFull && q.Audience != wire.QuickAudienceAnswer {
+			return fmt.Errorf("shortcut %s: quick audience is full or answer", s.ID)
+		}
+		if len(q.Sources) == 0 || len(q.Sources) > 3 {
+			return fmt.Errorf("shortcut %s: quick sources list 1 to 3 entries", s.ID)
+		}
+		seenSources := map[string]bool{}
+		for _, source := range q.Sources {
+			if !slices.Contains(wire.QuickSources, source) || seenSources[source] {
+				return fmt.Errorf("shortcut %s: quick source %q is unknown or repeated", s.ID, source)
+			}
+			seenSources[source] = true
+		}
+		if q.Min != nil && (*q.Min < -1_000_000_000 || *q.Min > 1_000_000_000) ||
+			q.Max != nil && (*q.Max < -1_000_000_000 || *q.Max > 1_000_000_000) ||
+			q.Min != nil && q.Max != nil && *q.Min > *q.Max {
+			return fmt.Errorf("shortcut %s: quick integer bounds are ordered and within ±1000000000", s.ID)
+		}
+		switch q.InputKind {
+		case wire.QuickInputKindInteger:
+			if q.MaxTextBytes != 0 {
+				return fmt.Errorf("shortcut %s: max_text_bytes belongs to text input", s.ID)
+			}
+		case wire.QuickInputKindText:
+			if q.MaxTextBytes < 1 || q.MaxTextBytes > 8192 {
+				return fmt.Errorf("shortcut %s: text input needs max_text_bytes from 1 to 8192", s.ID)
+			}
+			if q.Min != nil || q.Max != nil {
+				return fmt.Errorf("shortcut %s: integer bounds belong to integer input", s.ID)
+			}
+		default:
+			if q.Min != nil || q.Max != nil || q.MaxTextBytes != 0 {
+				return fmt.Errorf("shortcut %s: input bounds do not belong to %s", s.ID, q.InputKind)
+			}
+		}
+		if q.RequiresOccurrence && !seenSources[wire.QuickSourceNotification] {
+			return fmt.Errorf("shortcut %s: requires_occurrence needs the notification source", s.ID)
 		}
 	}
 	return nil
@@ -331,12 +379,23 @@ func validateModelChannelItem(raw json.RawMessage) (string, error) {
 type APIItem struct {
 	ID     string `json:"id"`
 	Prefix string `json:"prefix"`
+	// Routes optionally limits the prefix to these "<METHOD> /<subpath>" routes, relative to /api/v1/<prefix>.
+	// Empty keeps the whole prefix, as older manifests did.
+	Routes []string `json:"routes,omitempty"`
 	// Features are added to the hub's (hello, /health): the apps show what needs them.
 	Features []string `json:"features,omitempty"`
 	// Events are the types of the events it pushes to the apps (api.broadcast).
 	Events []string `json:"events,omitempty"`
 	// Receipts are its sends the hub keeps a receipt of (GET /api/v1/ops/{id}): a retry reaches the plugin once.
 	Receipts []APIReceipt `json:"receipts,omitempty"`
+}
+
+func validAPIRouteMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	}
+	return false
 }
 
 // AssistantItem is a contribution to assistant: skills and a part of the assistant's instructions, in the package
@@ -731,6 +790,14 @@ var Points = map[string]Point{
 				return a.ID, fmt.Errorf("api %s: receipt %+v: a write method, a path from /, a kind (a-z0-9_)", a.ID, rc)
 			}
 		}
+		for _, route := range a.Routes {
+			method, path, ok := strings.Cut(route, " ")
+			if !ok || !validAPIRouteMethod(method) || !strings.HasPrefix(path, "/") ||
+				strings.Contains(path, "?") || strings.Contains(path, "#") || strings.ContainsFunc(path, unicode.IsSpace) ||
+				strings.Contains(path, "..") {
+				return a.ID, fmt.Errorf("api %s: route %q: <GET|HEAD|POST|PUT|PATCH|DELETE> /<path> under the prefix, without .., query or whitespace", a.ID, route)
+			}
+		}
 		return a.ID, nil
 	}},
 	"assistant": {Name: "assistant", Namespace: "assistant", Version: 1, Item: func(raw json.RawMessage) (string, error) {
@@ -1004,6 +1071,15 @@ var Points = map[string]Point{
 			return "", err
 		}
 		return p.ID, checkRepositoryProvider(p)
+	}},
+	// deployment_verifiers: a read-only verifier that checks whether a target environment is running a commit
+	// for repositories on the declared hosts or exact repositories (deploy.check; deployment.schema.json).
+	"deployment_verifiers": {Name: "deployment_verifiers", Namespace: "deploy", Version: 1, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
+		var p DeploymentVerifierItem
+		if err := strict(raw, &p); err != nil {
+			return "", err
+		}
+		return string(p.ID), checkDeploymentVerifier(p)
 	}},
 	// text_lookup: a dictionary the apps ask for the meaning of a word the user taps (text_lookup.state / lookup / save /
 	// remove, docs/extensions/extensions.md "Looking up a word"). Only English for now.

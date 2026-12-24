@@ -262,7 +262,7 @@ describe("message feedback before runtime execution", () => {
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant={assistant} />)); await flush();
     let sent!: Promise<boolean>;
     act(() => { sent = captured.onSend!({ text: "two lines\nof input", images: [] }); }); await flush();
-    const said = (words: string) => [...host.querySelectorAll("*")].filter((el) => el.childElementCount === 0 && el.textContent === words).length;
+    const said = (words: string) => [...host.querySelectorAll("*")].filter((el) => [...el.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && n.textContent === words)).length;
     // the status line says it (here "waiting for the hub", the test page being offline); the bubble only dims
     expect(host.querySelectorAll("[data-message-feedback]")).toHaveLength(1);
     expect(host.querySelector("[data-user-bubble]")?.textContent).not.toContain(t("chat-segmentview.sending"));
@@ -464,6 +464,21 @@ describe("the working chat's outgoing queue", () => {
     }
     expect(bodies).toHaveLength(1);
     expect(bodies[0].steer).toBe(true);
+  });
+
+  it.each([
+    { state: "working", interject: false, override: undefined, steer: false },
+    { state: "working", interject: false, override: "immediate", steer: true },
+    { state: "working", interject: undefined, override: undefined, steer: undefined },
+    { state: "idle", interject: false, override: undefined, steer: undefined },
+  ] as const)("sends the Codex Assistant delivery choice: %o", async ({ state, interject, override, steer }) => {
+    captured.assistant = { machine_id: "hub", conversations: [], interject_background: interject };
+    await open({ ...working, assistant: true, agent: "codex", state, status: state }, true);
+    const sent = sendFromBox({ text: "List two examples", images: [], followUpOverride: override });
+    await flush();
+    await finish(0, sent, json({ ok: true, queued: steer === false }));
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0].steer).toBe(steer);
   });
 
   it("sends steer: true on busy Agent sessions when interject_background is enabled and never calls /interrupt", async () => {
@@ -1288,20 +1303,27 @@ describe("accepted messages waiting for their transcript copy (#2792)", () => {
     expect(bodies).toEqual([]);
   });
 
-  it("expires a restored accepted bubble even when no further transcript arrives", async () => {
+  it("degrades a restored accepted user bubble to unconfirmed past SENT_GRACE_MS while fast-settling slash commands", async () => {
     vi.useFakeTimers();
     const key = "outbox-msg:hub/c1/accepted";
+    const cmdKey = "outbox-msg:hub/c1/cmd";
     keepOutgoing(outboxKey("hub", "c1"), { id: "accepted", text: "Waiting for a copy", images: [], at: Date.now(), state: "sent" });
+    keepOutgoing(outboxKey("hub", "c1"), { id: "cmd", text: "/compact", images: [], at: Date.now(), state: "sent" });
     try {
       act(() => root.render(<ChatView mid="hub" sid="c1" />));
       await act(async () => { await vi.advanceTimersByTimeAsync(100); });
       expect(host.querySelector('[data-outbox="accepted"] [data-user-bubble]')?.getAttribute("data-send-state")).toBe("sent");
+      expect(host.querySelector('[data-outbox="cmd"] [data-user-bubble]')?.getAttribute("data-send-state")).toBe("sent");
       expect(localStorage.getItem(key)).not.toBeNull();
 
       await act(async () => { await vi.advanceTimersByTimeAsync(SENT_GRACE_MS); });
       await act(async () => { await vi.advanceTimersByTimeAsync(100); });
-      expect(host.querySelector('[data-outbox="accepted"]')).toBeNull();
-      expect(localStorage.getItem(key)).toBeNull();
+      expect(host.querySelector('[data-outbox="cmd"]')).toBeNull();
+      expect(localStorage.getItem(cmdKey)).toBeNull();
+      expect(host.querySelector('[data-outbox="accepted"] [data-in-doubt="unknown"]')).not.toBeNull();
+      expect(host.querySelector('[data-outbox="accepted"]')?.textContent).toContain(t("chat-outboxbubbles.check"));
+      expect(host.querySelector('[data-outbox="accepted"]')?.textContent).toContain(t("chat-outboxbubbles.resend"));
+      expect(localStorage.getItem(key)).not.toBeNull();
       expect(bodies).toEqual([]);
     } finally {
       act(() => root.render(null));
@@ -1432,6 +1454,8 @@ describe("sending in order, and with no row yet", () => {
       first = captured.onSend!({ text: "for the task", images: [] });
       second = captured.onSend!({ text: "for persona", images: [] });
     });
+    // A cold send loads feed-actions before posting. Keep the route response blocked while it loads.
+    await act(async () => { await vi.dynamicImportSettled(); });
     await flush();
     expect(posts).toEqual(["route"]);
     open[0]();
@@ -1439,6 +1463,7 @@ describe("sending in order, and with no row yet", () => {
     expect(posts).toEqual(["route", "messages"]);
     open[1]();
     await act(async () => void (await Promise.all([first, second])));
+    expect(posts).toEqual(["route", "messages"]);
   });
 
   it("keeps an agent's box open but does not send before its row is here", async () => {
@@ -1594,6 +1619,40 @@ describe("sending in order, and with no row yet", () => {
       act(() => back!.click());
       // the main chat (`/`), or Overview for an Agent's
       expect(location.pathname).toBe(assistant ? "/" : "/overview");
+    } finally {
+      captured.features = [];
+      history.replaceState(null, "", "/");
+    }
+  });
+
+  it.each([false, true])("reads the assistant's conversation list again before a not-found Retry looks the chat up once more (assistant=%s)", async (assistant) => {
+    captured.session = undefined;
+    captured.features = [SESSIONS_LOOKUP_FEATURE];
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url.includes("/sessions?") ? "lookup" : /\/api\/v1\/assistant(?:$|\?)/.test(url) ? "assistant" : "other");
+      return Promise.resolve(json(url.includes("/sessions?") ? { sessions: [], remove: [], has_more: false, revision: "r", total: 0 } : {}));
+    }));
+    try {
+      history.replaceState(null, "", "/persona/link-0000");
+      act(() => root.render(<ChatView mid="hub" sid="link-0000" assistant={assistant} />));
+      await vi.waitFor(async () => {
+        await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+        expect(host.querySelector("[data-chat-not-found]")).not.toBeNull();
+      }, { timeout: 5000, interval: 20 });
+      const retry = [...host.querySelector("[data-chat-not-found]")!.querySelectorAll("button")].find((b) => b.textContent === t("sidebar.retry"));
+      expect(retry).toBeTruthy();
+      calls.length = 0;
+      act(() => retry!.click());
+      await vi.waitFor(async () => {
+        await flush();
+        expect(calls).toContain("lookup");
+      });
+      // A Persona conversation's `/persona/<id>` address may not name its computer: the list read first lets the page
+      // find where it runs before the lookup. An Agent's address always names its computer, so it only looks again.
+      const relevant = calls.filter((c) => c !== "other");
+      expect(relevant).toEqual(assistant ? ["assistant", "lookup"] : ["lookup"]);
     } finally {
       captured.features = [];
       history.replaceState(null, "", "/");

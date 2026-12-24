@@ -54,8 +54,17 @@ const (
 // artifacts.json/artifacts.md, recap.json/recap.md on delete) are listed as a
 // pair. The caller holds recMu and has resolved coreChanged.
 func kbdocCommitTouchedFiles(c kbdoc.Commit, coreChanged bool) []string {
+	return kbdocCommitTouchedFilesWithAux(c, coreChanged, nil)
+}
+
+func kbdocCommitTouchedFilesWithAux(c kbdoc.Commit, coreChanged bool, aux []AuxChange) []string {
 	seen := map[string]struct{}{}
 	add := func(name string) { seen[name] = struct{}{} }
+	for _, ch := range aux {
+		if name, ok := auxFileName(ch.Kind); ok {
+			add(name)
+		}
+	}
 
 	// The core meta/segments/transcript triple is written as one unit by
 	// commitRecording whenever the core changed or the domain is created.
@@ -140,6 +149,12 @@ type kbdocCommitGroup struct {
 // rollback/finish are no-ops (an empty journal would fail recovery's shape
 // check).
 func beginKBDocCommitGroup(st *Store, rid string, files []string) (*kbdocCommitGroup, error) {
+	return beginKBDocCommitGroupWithAux(st, rid, files, nil)
+}
+
+// beginKBDocCommitGroupWithAux also checks each aux CAS against the same
+// before-image snapshot, under recFilesMu, before the journal is written.
+func beginKBDocCommitGroupWithAux(st *Store, rid string, files []string, aux []AuxChange) (*kbdocCommitGroup, error) {
 	g := &kbdocCommitGroup{
 		st:   st,
 		rid:  rid,
@@ -157,6 +172,12 @@ func beginKBDocCommitGroup(st *Store, rid string, files []string) (*kbdocCommitG
 			return nil, err
 		}
 		g.undo.Files[name] = raw
+	}
+	for i, ch := range aux {
+		name, _ := auxFileName(ch.Kind)
+		if err := checkAuxDigest(fmt.Sprintf("aux[%d].expected_digest", i), g.undo.Files[name], ch.ExpectedDigest); err != nil {
+			return nil, err
+		}
 	}
 	if len(g.undo.Files) == 0 {
 		return g, nil
@@ -209,13 +230,31 @@ func (g *kbdocCommitGroup) rollback() error {
 }
 
 // finish removes the journal once every group write is durable. Removing the
-// journal is the group's commit marker, exactly as for the core triple journal.
+// journal under recFilesMu is the group's atomic commit point for concurrent
+// readers, exactly as for the core triple journal.
 func (g *kbdocCommitGroup) finish() error {
+	g.st.recFilesMu.Lock()
+	defer g.st.recFilesMu.Unlock()
 	if err := os.Remove(g.st.path(KindRecording, g.rid, kbdocCommitJournalFile)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	syncRecordingDir(g.st.path(KindRecording, g.rid))
 	return nil
+}
+
+// readKBDocCommitUndo returns an active or retained KBDoc commit-group journal
+// so readers overlay its before-images while a group commit is in flight or
+// awaiting recovery after a failed rollback. The caller holds recFilesMu.
+func (s *Store) readKBDocCommitUndo(id string) (*kbdocCommitUndo, error) {
+	var undo kbdocCommitUndo
+	ok, err := readJSON(s.path(KindRecording, id, kbdocCommitJournalFile), &undo)
+	if err != nil || !ok {
+		return nil, err
+	}
+	if undo.Version != 1 || undo.ID != id || len(undo.Files) == 0 {
+		return nil, fmt.Errorf("invalid kbdoc commit recovery for %s", id)
+	}
+	return &undo, nil
 }
 
 // recoverKBDocGroupLocked restores a leftover KBDoc group journal. The caller
@@ -300,7 +339,22 @@ func kbdocIdempotencyKeyHash(key string) string {
 // kbdocCommitDigest canonicalizes the request the way the Core decoded it.
 // Commit contains no map or clock fields, so a struct marshal is stable.
 func kbdocCommitDigest(c kbdoc.Commit) (string, error) {
-	raw, err := json.Marshal(c)
+	return kbdocCommitInputDigest(c, nil)
+}
+
+// kbdocCommitInputDigest also fingerprints host-only aux changes. An empty aux
+// slice has exactly the same canonical bytes as the public Commit alone.
+func kbdocCommitInputDigest(c kbdoc.Commit, aux []AuxChange) (string, error) {
+	var raw []byte
+	var err error
+	if len(aux) == 0 {
+		raw, err = json.Marshal(c)
+	} else {
+		raw, err = json.Marshal(struct {
+			Commit kbdoc.Commit `json:"commit"`
+			Aux    []AuxChange  `json:"aux"`
+		}{Commit: c, Aux: aux})
+	}
 	if err != nil {
 		return "", err
 	}

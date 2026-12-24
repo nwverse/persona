@@ -90,6 +90,8 @@ type probeTarget struct {
 	through http.RoundTripper
 	// auth is the credential header(s) the requests send (probeAuth*); send settles auto on the first request.
 	auth string
+	// purpose identifies this background probe for X-Persona-Purpose ("models.probe" or "models.discover").
+	purpose string
 }
 
 func sameProbeGateway(stored proto.ManagedLauncher, override, reqAPI string, reqAgent *string) bool {
@@ -112,6 +114,9 @@ func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (probeTarget
 			return t, i18n.Err("assistant-models_probe.err_no_provider", i18n.Args{"name": in.Name})
 		}
 		l := list[i]
+		if l.Local { // nothing to reach directly: its program answers for its gateway (launchers.check tests it)
+			return t, i18n.Err("assistant-models_probe.err_local", i18n.Args{"name": in.Name})
+		}
 		stored = &l.ManagedLauncher
 		via := l.ViaMachine
 		if in.ViaMachine != nil {
@@ -320,8 +325,22 @@ func (t probeTarget) keyRefused(res *http.Response) bool {
 	return credentialRefused(res.StatusCode, raw, t.atAnthropic())
 }
 
-// do sends one request with the custom headers first, then the version and the credential header(s) t.auth names
-// (send resolves auto before calling it).
+// sendsAnthropicVersion reports whether a probe request speaks the Anthropic Messages protocol and should carry the
+// default anthropic-version header. OpenAI Responses and Chat Completions probes (and Codex launcher discovery, whose
+// draft form may still carry api="messages") omit it so multi-protocol gateways do not filter /v1/models to
+// Anthropic-only models.
+func (t probeTarget) sendsAnthropicVersion(method string) bool {
+	if !MessagesAPI(t.Api) {
+		return false
+	}
+	if method == http.MethodGet && t.CapabilityProtocol() != "messages" {
+		return false
+	}
+	return true
+}
+
+// do sends one request with the custom headers first, then the Anthropic version (for Messages requests) and the
+// credential header(s) t.auth names (send resolves auto before calling it).
 func (t probeTarget) do(ctx context.Context, method, endpoint string, body []byte) (*http.Response, error) {
 	var reader io.Reader
 	if body != nil {
@@ -335,9 +354,9 @@ func (t probeTarget) do(ctx context.Context, method, endpoint string, body []byt
 		req.Header.Set(hd[0], hd[1])
 	}
 	modelhttp.SetDefaultUserAgent(req.Header)
-	modelhttp.Source{Role: "background"}.ApplyForURL(req.Header, endpoint) // a provider test or model list, no Agent's
+	modelhttp.Source{Role: "background", Purpose: cmp.Or(t.purpose, "models.probe")}.ApplyForURL(req.Header, endpoint) // a provider test or model list, no Agent's
 	modelhttp.SetOpenCodeSession(req.Header, endpoint, t.sessionID)
-	if req.Header.Get("anthropic-version") == "" {
+	if t.sendsAnthropicVersion(method) && req.Header.Get("anthropic-version") == "" {
 		req.Header.Set("anthropic-version", "2023-06-01")
 	}
 	if body != nil {
@@ -760,6 +779,7 @@ func (c *Component) ProviderDiscover(ctx context.Context, in ProbeInput) map[str
 // The wizard also asks for protocol capabilities. Catalog sync uses the model endpoint itself as evidence that an
 // ID is listed, regardless of whether the optional capability endpoint advertises it for this protocol.
 func discoverProviderModels(ctx context.Context, t probeTarget, capabilities bool) map[string]any {
+	t.purpose = "models.discover"
 	models := []proto.ProviderModel{}
 	guessed := map[string]bool{} // models whose "no thinking level" is only a guess (guessNoEffort)
 	enriched := func() []proto.ProviderModel {

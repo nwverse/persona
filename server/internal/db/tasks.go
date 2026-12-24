@@ -80,6 +80,40 @@ func (d *DB) TaskPlans(ctx context.Context, conversation string) ([]TaskPlanRow,
 	return scanTaskPlans(rows)
 }
 
+const hasOpenTaskPlanSQL = `SELECT EXISTS(SELECT 1 FROM task_plans WHERE conversation = $1 AND state = 'open')`
+
+// HasOpenTaskPlan checks for a pending decision without fetching any task payloads.
+func (d *DB) HasOpenTaskPlan(ctx context.Context, conversation string) (bool, error) {
+	var found bool
+	err := d.pool.QueryRow(ctx, hasOpenTaskPlanSQL, conversation).Scan(&found)
+	return found, err
+}
+
+// OpenTaskPlansForConversation lists only undecided plans, oldest first.
+func (d *DB) OpenTaskPlansForConversation(ctx context.Context, conversation string) ([]TaskPlanRow, error) {
+	rows, err := d.pool.Query(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans
+		WHERE conversation = $1 AND state = 'open' ORDER BY created_at`, conversation)
+	if err != nil {
+		return nil, err
+	}
+	return scanTaskPlans(rows)
+}
+
+const startedQueuedTaskPlansSQL = `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans
+		WHERE conversation = $1 AND state = 'started' AND has_queue IS NOT FALSE
+		AND COALESCE(has_queue, jsonb_path_exists(tasks, '$[*].queue ? (@.type() == "object")'))
+		ORDER BY created_at`
+
+// StartedQueuedTaskPlans lists started plans that can occupy queue slots. Match the
+// partial index and inspect JSON only for older writers that left has_queue NULL.
+func (d *DB) StartedQueuedTaskPlans(ctx context.Context, conversation string) ([]TaskPlanRow, error) {
+	rows, err := d.pool.Query(ctx, startedQueuedTaskPlansSQL, conversation)
+	if err != nil {
+		return nil, err
+	}
+	return scanTaskPlans(rows)
+}
+
 // OpenTaskPlans reads this manager's plans still waiting for the owner, across conversations.
 func (d *DB) OpenTaskPlans(ctx context.Context) ([]TaskPlanRow, error) {
 	rows, err := d.pool.Query(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans
@@ -122,10 +156,46 @@ func (d *DB) TaskPlansMadeSince(ctx context.Context, since time.Time) ([]TaskPla
 	return scanTaskPlans(rows)
 }
 
+// TaskPlansMadeSinceWindow reads the newest limit plans whose creation or update is inside the activity window,
+// returned oldest first. The inner query bounds JSON row reads before the assistant decodes its execution history.
+func (d *DB) TaskPlansMadeSinceWindow(ctx context.Context, since time.Time, limit int) ([]TaskPlanRow, error) {
+	if limit <= 0 {
+		return d.TaskPlansMadeSince(ctx, since)
+	}
+	rows, err := d.pool.Query(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM (
+		SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans
+		WHERE state IN ('started', 'dismissed') AND (created_at >= $1 OR updated_at >= $1)
+		ORDER BY GREATEST(created_at, updated_at) DESC, id DESC LIMIT $2
+	) recent ORDER BY GREATEST(created_at, updated_at), id`, since, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanTaskPlans(rows)
+}
+
 // StartedTaskPlansForTodo reads every started plan with this exact execution binding, including ambiguous matches.
 func (d *DB) StartedTaskPlansForTodo(ctx context.Context, todoID string) ([]TaskPlanRow, error) {
 	rows, err := d.pool.Query(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans
 		WHERE state = 'started' AND tasks @> jsonb_build_array(jsonb_build_object('todo_id', $1::text))`, todoID)
+	if err != nil {
+		return nil, err
+	}
+	return scanTaskPlans(rows)
+}
+
+// StartedTaskPlansForTodos reads every started plan with an exact execution binding for any of todoIDs, including
+// ambiguous matches. A plan is returned once even when several of its tasks match. No ids: none, without asking.
+func (d *DB) StartedTaskPlansForTodos(ctx context.Context, todoIDs []string) ([]TaskPlanRow, error) {
+	if len(todoIDs) == 0 {
+		return nil, nil
+	}
+	rows, err := d.pool.Query(ctx, `SELECT id, conversation, tasks, state, created_at, updated_at FROM task_plans p
+		WHERE p.state = 'started' AND EXISTS (
+			SELECT 1 FROM jsonb_array_elements(
+				CASE WHEN jsonb_typeof(p.tasks) = 'array' THEN p.tasks ELSE '[]'::jsonb END
+			) task
+			WHERE task->>'todo_id' = ANY($1)
+		)`, todoIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -429,6 +499,7 @@ func (d *DB) compareTaskQueue(ctx context.Context, id string, index int, todoID 
 
 const unstartedQueueTodo = `SELECT 1 FROM todos WHERE id = $1 AND plan_id = $2 AND origin <> ''
 	AND done_at IS NULL AND done_by <> 'cancelled' AND start_error = ''
+	AND (someday_until IS NULL OR someday_until <= now())
 	AND (reopened_at IS NULL OR reopened_at <= $3)`
 
 // UnstartedQueuedTodo reads durable eligibility immediately before dispatch.
@@ -517,6 +588,12 @@ func feedBody(f FeedRow) []byte {
 }
 
 func insertFeed(ctx context.Context, tx pgx.Tx, f FeedRow) error {
+	if f.Kind == "report" && f.Ref != "" {
+		w, _ := ctx.Value(dispatchWriter{}).(dispatchWriter)
+		if err := checkDispatchWriter(ctx, tx, f.Ref, w.machine, w.session); err != nil {
+			return err
+		}
+	}
 	// sent_at mirrors body.sent_at (0390) so that Feed finds the sent cards by index.
 	_, err := tx.Exec(ctx, `INSERT INTO assistant_feed (id, conversation, at, kind, ref, body, sent_at)
 		VALUES ($1, $2, $3, $4, $5, $6, ($6::jsonb->>'sent_at')::timestamptz)`,

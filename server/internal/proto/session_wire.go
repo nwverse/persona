@@ -46,7 +46,7 @@ const (
 
 // hierarchyWireLayout is the layout hash of SessionHierarchy and SessionChildren, whose members appendSession writes
 // on the row: while either differs, appendSession leaves every session to the reflect encoder, as for sessionWireLayout.
-const hierarchyWireLayout = 0xd8fc397d898f252d
+const hierarchyWireLayout = 0x9c34480062af3d69
 
 // hierarchyLayout hashes SessionHierarchy's fields, then SessionChildren's.
 func hierarchyLayout() uint64 {
@@ -161,6 +161,12 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 	w.str(`"ultracode_note":`, s.UltracodeNote, true)
 	if s.UltracodeLostAt != nil {
 		w.time(`"ultracode_lost_at":`, *s.UltracodeLostAt)
+	}
+	if s.SessionPending != nil {
+		if s.PendingPermissionMode != nil {
+			w.str(`"pending_permission_mode":`, *s.PendingPermissionMode, false)
+		}
+		w.boolean(`"permission_change_failed":`, s.PermissionChangeFailed, true)
 	}
 	if pending := s.PendingSwitchValue(); pending != nil {
 		w.value(`"pending_switch":`, pending)
@@ -376,6 +382,8 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 			w.value(`"archive_source":`, h.ArchiveSource)
 		}
 		w.boolean(`"agent_introduced":`, h.AgentIntroduced, true)
+		w.boolean(`"listed_in_agents":`, h.ListedInAgents, true)
+		w.boolean(`"hidden_in_agents":`, h.HiddenInAgents, true)
 		w.boolean(`"scheduled_run":`, h.ScheduledRun, true)
 		w.boolean(`"runtime_dispatch":`, h.RuntimeDispatch, true)
 		w.boolean(`"runtime_followup":`, h.RuntimeFollowup, true)

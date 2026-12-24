@@ -14,11 +14,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/quotaroute"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 const a2aConfirmFor = 10 * time.Minute
@@ -105,8 +107,15 @@ func (s *Engine) CollabLease(ctx context.Context, t *a2aTask) bool {
 		s.a2aWakes.groups.Live(ctx, t.Owner, t.ID, t.Request, t.Target(), t.Events[0].Text)
 }
 
+// CollabListening says whether t's message already went out when the owner took the turn back, so its answer may still
+// be read for a while. Every send checks CollabLease again.
+func (s *Engine) CollabListening(ctx context.Context, t *a2aTask) bool {
+	return t.State != a2aQueued && len(t.Events) > 0 && t.Events[0].Delivery != a2aQueued &&
+		s.a2aWakes.groups.Listening(ctx, t.Owner, t.ID, t.Request, t.Target(), t.Events[0].Text)
+}
+
 func (s *Engine) A2AProcess(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, t *a2aTask) error {
-	if !relaypriority.A2ATerminal(t.State) && !s.CollabLease(ctx, t) {
+	if !relaypriority.A2ATerminal(t.State) && !s.CollabLease(ctx, t) && !s.CollabListening(ctx, t) {
 		t.Fail("The collaboration turn is no longer authorized.", false)
 		return s.A2ASave(ctx, st, t)
 	}
@@ -357,7 +366,7 @@ func (s *Engine) A2ACheckQueueAlert(ctx context.Context, st a2aStore, cfg assist
 	if row, ok := s.A2ASessionRow(ctx, t.Target()); ok && strings.TrimSpace(row.Title) != "" {
 		label = strings.TrimSpace(row.Title) + " (" + label + ")"
 	}
-	text := relaypriority.FormatA2AQueueAlert(s.lang(ctx), t.ID, label, now.Sub(msgEv.At), msgEv.DeliveryReason, queuedBehindTask)
+	text := relaypriority.FormatA2AQueueAlert(s.lang(ctx), t.ID, label, now.Round(0).Sub(msgEv.At.Round(0)), msgEv.DeliveryReason, queuedBehindTask)
 	t.QueueAlerted = true
 	t.Append(a2aEvent{ID: "persona-queue-alert-" + t.ID, Kind: "progress", Text: text, Delivery: a2aQueued})
 	t.QueueAlertSeq = t.Events[len(t.Events)-1].Seq
@@ -563,6 +572,10 @@ func (s *Engine) A2ADeliver(ctx context.Context, st a2aStore, cfg assistantwire.
 			defer cancel()
 			if !s.CollabLease(wakeCtx, t) {
 				s.a2aWakes.abort(to, senderKey, now)
+				// Nothing went out: say so, or the task would hold the recipient's queue as if it might have.
+				if err := s.A2AReceipt(wakeCtx, st, taskID, seq, a2aQueued, ""); err != nil {
+					s.logf("A2A withdraw %s: %v", taskID, err)
+				}
 				s.A2ASignal()
 				return
 			}
@@ -676,6 +689,12 @@ func (s *Engine) BudgetA2AReceipt(ctx context.Context, t *a2aTask, e *a2aEvent, 
 	if e.Kind == "progress" {
 		budget = eventFYIBytes
 	}
+	if len(e.Text) <= budget {
+		return e.Text, nil
+	}
+	if !s.relayCanExpandEvent(ctx, to.Machine, to.Session) {
+		return textfmt.ClipBytes(e.Text, budget), nil
+	}
 	return s.budgetSystemEvent(ctx, to.Machine, to.Session, systemEvent{
 		budget: budget, key: DeliveryID(t.ID, e.Seq), title: "A2A task " + t.ID, source: MessageSource(from).Title,
 		status: firstNonEmpty(e.State, e.Kind), payload: e.Text,
@@ -709,7 +728,7 @@ func (s *Engine) A2ALaunchExecutable(ctx context.Context, dev Device, params map
 	if launcher == "" || launcher == "claude" || proto.IsExternalLauncher(launcher) {
 		return ""
 	}
-	if m, ok := s.models().ManagedNamed(ctx, launcher); ok {
+	if m, ok := s.models().ManagedOn(ctx, dev.ID, launcher); ok {
 		if m.AgentType() == "claude" || m.AgentType() == "agy" {
 			return ""
 		}
@@ -814,6 +833,9 @@ func (s *Engine) A2ALaunch(ctx context.Context, st a2aStore, t *a2aTask) error {
 		var err error
 		if launchCopy.Resolved != nil {
 			resolved = *launchCopy.Resolved
+			if block := s.models().ResolvedGuardrailBlock(models.WithGuardrailWorkload(ctx, quotaroute.WorkloadSubagentBatch), resolved); block != nil {
+				err = errors.New(block.QuotaNote)
+			}
 		} else {
 			ceiling, ceilingSource := launchCopy.CallerCeiling, launchCopy.CallerCeilingSource
 			if ceiling == "" {

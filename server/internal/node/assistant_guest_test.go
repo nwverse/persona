@@ -18,8 +18,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// testLegacyGuestMeetingDir deliberately uses the former state-directory
+// spelling so the wiring suites exercise both accepted state roots.
+const testLegacyGuestMeetingDir = compat.StateDir + "/guest-meeting"
 
 // A guest conversation's process (#5195): Persona's MCP server alone, told it is a guest's, no built-in tools, only
 // its own tools allowed, none of the extensions' servers or deny rules. An ordinary one keeps everything.
@@ -182,8 +187,8 @@ func TestAssistantGuestStartDoesNotReadUnusedSourceSettings(t *testing.T) {
 	}
 }
 
-// Its directory holds only its instructions; a path out of the home is refused. Tool names are plain identifiers.
-func TestGuestPrepareAndTools(t *testing.T) {
+// Its directory holds only its instructions; a path out of the home is refused.
+func TestGuestPrepareWritesOnlyInstructions(t *testing.T) {
 	n, _ := testNode(t)
 	out, err := n.assistantGuestPrepare(json.RawMessage(`{"dir":".persona/guest","claude_md":"# guest"}`))
 	if err != nil {
@@ -206,25 +211,48 @@ func TestGuestPrepareAndTools(t *testing.T) {
 			t.Errorf("%s accepted", bad)
 		}
 	}
-	for _, c := range []struct {
-		kind  string
-		tools []string
-		ok    bool
-	}{
-		{"", []string{"lark_agent_reply"}, true},
-		{"", nil, false},
-		{"", []string{"lark_agent_reply,Bash"}, false},
-		{"", []string{"mcp__persona__x"}, true}, // a name; the hub says which are a guest's
-		{"", []string{"Bash"}, false},
-		{"", []string{"a", "b", "c", "d", "e", "f", "g", "h"}, true},
-		{"", []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"}, false},
-		{guestMeeting, []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"}, true},
-		{guestMeeting, []string{"t01", "t02", "t03", "t04", "t05", "t06", "t07", "t08", "t09", "t10", "t11", "t12", "t13", "t14", "t15", "t16", "t17", "t18", "t19", "t20", "t21", "t22", "t23", "t24"}, true},
-		{guestMeeting, []string{"t01", "t02", "t03", "t04", "t05", "t06", "t07", "t08", "t09", "t10", "t11", "t12", "t13", "t14", "t15", "t16", "t17", "t18", "t19", "t20", "t21", "t22", "t23", "t24", "t25"}, false},
-	} {
-		if err := checkGuestToolsForKind(c.kind, c.tools); (err == nil) != c.ok {
-			t.Errorf("kind=%q %q: err %v, want ok %v", c.kind, c.tools, err, c.ok)
+}
+
+func startTestSockRelay(t *testing.T, n *Node) func(map[string]any) map[string]any {
+	t.Helper()
+	sockDir, err := os.MkdirTemp("/tmp", "pgrelay-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "n.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvDone := make(chan struct{})
+	t.Cleanup(func() { _ = ln.Close(); <-srvDone })
+	go func() {
+		defer close(srvDone)
+		for conn, err := ln.Accept(); err == nil; conn, err = ln.Accept() {
+			go n.serveSock(context.Background(), conn)
 		}
+	}()
+	return func(req map[string]any) map[string]any {
+		t.Helper()
+		conn, err := net.Dial("unix", sockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		line, _ := json.Marshal(req)
+		if _, err := conn.Write(append(line, '\n')); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := bufio.NewReader(conn).ReadBytes('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			t.Fatalf("unmarshal sock reply %q: %v", raw, err)
+		}
+		return resp
 	}
 }
 
@@ -237,48 +265,7 @@ func TestGuestRelayTellsTheHub(t *testing.T) {
 	n.mu.Lock()
 	n.processes.Register("guest-1", "", &assistantProc{id: "guest-1", cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}, exited: make(chan struct{})})
 	n.mu.Unlock()
-	sockDir, err := os.MkdirTemp("/tmp", "pgrelay-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	sockPath := filepath.Join(sockDir, "n.sock")
-	ln, err := net.Listen("unix", sockPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srvDone := make(chan struct{})
-	defer func() {
-		_ = ln.Close()
-		<-srvDone
-	}()
-	go func() {
-		defer close(srvDone)
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go n.serveSock(context.Background(), conn)
-		}
-	}()
-	relay := func(req map[string]any) {
-		t.Helper()
-		b, err := net.Dial("unix", sockPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		line, _ := json.Marshal(req)
-		if _, err := b.Write(append(line, '\n')); err != nil {
-			_ = b.Close()
-			t.Fatal(err)
-		}
-		if _, err := bufio.NewReader(b).ReadBytes('\n'); err != nil {
-			_ = b.Close()
-			t.Fatal(err)
-		}
-		_ = b.Close()
-	}
+	relay := startTestSockRelay(t, n)
 	relay(map[string]any{"kind": "mcp.tools", "assistant": true, "session_id": "guest-1"})
 	relay(map[string]any{"kind": "mcp.call", "assistant": true, "session_id": "guest-1", "name": "lark_agent_reply"})
 	n.mu.Lock()
@@ -918,135 +905,69 @@ func TestMeetingRoomTwelveToolsLocalGates(t *testing.T) {
 	}
 
 	// 2. MCP hooks (hooks.go: mcp.tools list + post-discovery filter, and mcp.call).
-	// Stop the spawned fake claude child and attach the test process's PID as the live assistant proc
-	// so n.mcpSession verifies assistant=true by unix peer PID lineage.
 	n.stopAssistant(roomID)
-	n.mu.Lock()
-	n.processes.Register(roomID, "", &assistantProc{id: roomID, cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}, exited: make(chan struct{})})
-	n.mu.Unlock()
-	t.Cleanup(func() {
+	setLive := func(id string, add bool) {
 		n.mu.Lock()
-		n.processes.Forget(roomID, "", n.processes.Session(roomID))
-		n.processes.Forget(badGuestID, "", n.processes.Session(badGuestID))
-		n.mu.Unlock()
-	})
-	sockDir, err := os.MkdirTemp("/tmp", "pmtg12-")
-	if err != nil {
-		t.Fatal(err)
+		defer n.mu.Unlock()
+		if add {
+			n.processes.Register(id, "", &assistantProc{id: id, cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}, exited: make(chan struct{})})
+		} else {
+			n.processes.Forget(id, "", n.processes.Session(id))
+		}
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	sockPath := filepath.Join(sockDir, "n.sock")
-	ln, err := net.Listen("unix", sockPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srvDone := make(chan struct{})
-	t.Cleanup(func() {
-		_ = ln.Close()
-		<-srvDone
-	})
-	go func() {
-		defer close(srvDone)
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go n.serveSock(context.Background(), conn)
-		}
-	}()
-	relay := func(req map[string]any) map[string]any {
-		t.Helper()
-		conn, err := net.Dial("unix", sockPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		line, _ := json.Marshal(req)
-		if _, err := conn.Write(append(line, '\n')); err != nil {
-			t.Fatal(err)
-		}
-		raw, err := bufio.NewReader(conn).ReadBytes('\n')
-		if err != nil {
-			t.Fatal(err)
-		}
-		var resp map[string]any
-		if err := json.Unmarshal(raw, &resp); err != nil {
-			t.Fatalf("unmarshal sock reply %q: %v", raw, err)
-		}
-		return resp
-	}
-
+	setLive(roomID, true)
+	t.Cleanup(func() { setLive(roomID, false); setLive(badGuestID, false) })
+	relay := startTestSockRelay(t, n)
+	mcpCount := func() int { fh.mu.Lock(); defer fh.mu.Unlock(); return len(fh.mcp) }
 	listResp := relay(map[string]any{"kind": "mcp.tools", "assistant": true, "session_id": roomID})
 	rawTools, _ := listResp["tools"].([]any)
 	if len(rawTools) != len(twelveTools) {
 		t.Fatalf("mcp.tools for 12-tool room returned %d tools (%v), want %d", len(rawTools), rawTools, len(twelveTools))
 	}
 	for _, item := range rawTools {
-		m, _ := item.(map[string]any)
-		if name, _ := m["name"].(string); name == "mail_list" {
+		if m, _ := item.(map[string]any); m["name"] == "mail_list" {
 			t.Fatalf("mcp.tools leaked owner-only tool mail_list to 12-tool meeting room")
 		}
 	}
-
-	callOK := relay(map[string]any{"kind": "mcp.call", "assistant": true, "session_id": roomID, "name": "phone_calendar_events"})
-	if isErr, _ := callOK["is_error"].(bool); isErr {
+	if callOK := relay(map[string]any{"kind": "mcp.call", "assistant": true, "session_id": roomID, "name": "phone_calendar_events"}); callOK["is_error"] == true {
 		t.Fatalf("mcp.call for allowed meeting tool failed: %v", callOK)
 	}
-	callDenied := relay(map[string]any{"kind": "mcp.call", "assistant": true, "session_id": roomID, "name": "mail_list"})
-	if isErr, _ := callDenied["is_error"].(bool); !isErr {
+	if callDenied := relay(map[string]any{"kind": "mcp.call", "assistant": true, "session_id": roomID, "name": "mail_list"}); callDenied["is_error"] != true {
 		t.Fatalf("mcp.call for owner-only tool must be denied: %v", callDenied)
 	}
-
-	fh.mu.Lock()
-	relayedBeforeBad := len(fh.mcp)
-	fh.mu.Unlock()
+	relayedBeforeBad := mcpCount()
 	if relayedBeforeBad != 2 {
 		t.Fatalf("expected 2 relayed MCP requests for meeting room (list + allowed call), got %d", relayedBeforeBad)
 	}
-
-	// Ordinary guest with 12 tools (even with verified assistant PID lineage) must be denied at both mcp.tools
-	// and mcp.call by checkGuestToolsForKind without relaying to hub.
-	n.mu.Lock()
-	n.processes.Forget(roomID, "", n.processes.Session(roomID))
-	n.processes.Register(badGuestID, "", &assistantProc{id: badGuestID, cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}, exited: make(chan struct{})})
-	n.mu.Unlock()
-	badList := relay(map[string]any{"kind": "mcp.tools", "assistant": true, "session_id": badGuestID})
-	if badTools, _ := badList["tools"].([]any); len(badTools) != 0 {
+	setLive(roomID, false)
+	setLive(badGuestID, true)
+	if badTools, _ := relay(map[string]any{"kind": "mcp.tools", "assistant": true, "session_id": badGuestID})["tools"].([]any); len(badTools) != 0 {
 		t.Fatalf("mcp.tools for 12-tool ordinary guest returned %v, want empty", badTools)
 	}
-	badCall := relay(map[string]any{"kind": "mcp.call", "assistant": true, "session_id": badGuestID, "name": "meeting_lines"})
-	if isErr, _ := badCall["is_error"].(bool); !isErr {
+	if badCall := relay(map[string]any{"kind": "mcp.call", "assistant": true, "session_id": badGuestID, "name": "meeting_lines"}); badCall["is_error"] != true {
 		t.Fatalf("mcp.call for 12-tool ordinary guest must be denied: %v", badCall)
 	}
-	fh.mu.Lock()
-	relayedAfterBad := len(fh.mcp)
-	fh.mu.Unlock()
-	if relayedAfterBad != relayedBeforeBad {
+	if relayedAfterBad := mcpCount(); relayedAfterBad != relayedBeforeBad {
 		t.Fatalf("12-tool ordinary guest relayed %d requests to hub, want 0", relayedAfterBad-relayedBeforeBad)
 	}
-	n.mu.Lock()
-	n.processes.Forget(badGuestID, "", n.processes.Session(badGuestID))
-	n.mu.Unlock()
-
+	setLive(badGuestID, false)
 	// 3. Mode / effort gate (modes.go: updateModes).
 	if err := n.setModes(context.Background(), roomID, "", "low"); err != nil {
 		t.Fatalf("setModes(effort=low) on 12-tool meeting room failed: %v", err)
-	}
-	if st, _ := n.state.get(roomID); st.AppEffort != "low" {
+	} else if st, _ := n.state.get(roomID); st.AppEffort != "low" {
 		t.Fatalf("12-tool meeting room effort = %q, want low", st.AppEffort)
 	}
 	if err := n.setModes(context.Background(), roomID, proto.ModeBypass, ""); err == nil {
 		t.Fatal("setModes allowed bypassPermissions on 12-tool meeting room")
-	}
-	if err := n.setModes(context.Background(), badGuestID, "", "low"); !errors.Is(err, errGuestAgent) {
+	} else if err := n.setModes(context.Background(), badGuestID, "", "low"); !errors.Is(err, errGuestAgent) {
 		t.Fatalf("setModes on 12-tool ordinary guest: %v, want errGuestAgent", err)
 	}
-
 	// 4. Cold compaction gate (assistant_compact.go: assistantCompact).
-	roomTranscript := filepath.Join(cwd, roomID+".jsonl")
-	if err := os.WriteFile(roomTranscript, []byte(`{"type":"user","message":{"role":"user","content":"previous turn"}}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
+	roomTranscript, badTranscript := filepath.Join(cwd, roomID+".jsonl"), filepath.Join(badGuestDir, badGuestID+".jsonl")
+	for _, p := range []string{roomTranscript, badTranscript} {
+		if err := os.WriteFile(p, []byte(`{"type":"user","message":{"role":"user","content":"previous turn"}}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	n.setPath(roomID, roomTranscript)
 	if err := n.assistantCompact(context.Background(), roomID, false); err != nil {
@@ -1057,18 +978,88 @@ func TestMeetingRoomTwelveToolsLocalGates(t *testing.T) {
 	n.mu.Unlock()
 	if compactedProc == nil {
 		t.Fatal("cold assistantCompact did not start Claude for 12-tool meeting room")
-	}
-	if st, _ := n.state.get(roomID); st.Compaction == nil || st.Compaction.State != proto.CompactionRunning {
+	} else if st, _ := n.state.get(roomID); st.Compaction == nil || st.Compaction.State != proto.CompactionRunning {
 		t.Fatalf("cold assistantCompact state = %+v, want running", st.Compaction)
 	}
 	n.stopAssistant(roomID)
-
-	badTranscript := filepath.Join(badGuestDir, badGuestID+".jsonl")
-	if err := os.WriteFile(badTranscript, []byte(`{"type":"user","message":{"role":"user","content":"previous turn"}}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	n.setPath(badGuestID, badTranscript)
 	if err := n.assistantCompact(context.Background(), badGuestID, false); !errors.Is(err, errGuestAgent) {
 		t.Fatalf("cold assistantCompact on 12-tool ordinary guest: %v, want errGuestAgent", err)
 	}
+}
+func TestVisitorUnisolatedStartPathsMarkNewSession(t *testing.T) {
+	checkMarked := func(t *testing.T, n *Node, id string, err error) {
+		t.Helper()
+		if err != nil || id == "" {
+			t.Fatalf("fresh visitor start failed: id=%q err=%v", id, err)
+		} else if st, ok := n.state.get(id); !ok || !st.Visitor {
+			t.Fatalf("session %q missing visitor mark: ok=%v st=%+v", id, ok, st)
+		}
+	}
+	t.Run("codex_terminal_requires_binding_and_prompt", func(t *testing.T) {
+		n, _, _, _ := codexWaitHerdr(t)
+		for _, p := range []map[string]any{{"session_id": newUUID()}, {"prompt": "visitor work"}} {
+			p["cwd"], p["launcher"], p["visitor"] = "~/proj", "codex", true
+			if _, err := request(t, n, "session.start", p); refusalCode(err) != "visitor_session_mismatch" {
+				t.Fatalf("unbound visitor start: %v", err)
+			}
+		}
+	})
+	t.Run("codex_terminal_prompt", func(t *testing.T) {
+		n, f, _, _ := codexStartHerdr(t, 200*time.Millisecond)
+		res, err := request(t, n, "session.start", map[string]any{"cwd": "~/proj", "launcher": "codex", "session_id": newUUID(), "prompt": "visitor work", "visitor": true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := decodeSessions(t, []any{res["session"]})[0].SessionID
+		checkMarked(t, n, id, nil)
+		// A command of its is told by the terminal it runs in, as another terminal's is not.
+		f.reply("pane.process_info", map[string]any{"process_info": map[string]any{"foreground_processes": []any{map[string]any{"pid": 990002, "name": "codex"}}}})
+		if got, unsure := n.visitorIn([]int{990003, 990002, 990001}, 0, 0); got != id || len(unsure) > 0 {
+			t.Errorf("a command in the visitor's terminal is %q's (%q), want %q", got, unsure, id)
+		}
+		n.mu.Lock()
+		n.agents, n.lastPanes = map[string]host.Agent{}, nil // as right after the node started again
+		n.mu.Unlock()
+		if got, _ := n.visitorIn([]int{990003, 990002, 990001}, 0, 0); got != id {
+			t.Errorf("before the terminals were listed, a command in the visitor's is %q's, want %q", got, id)
+		}
+		if got, unsure := n.visitorIn([]int{990005, 990004, 990001}, 0, 0); got != "" || len(unsure) > 0 {
+			t.Errorf("a command in another terminal is %q's (%q)", got, unsure)
+		}
+	})
+	t.Run("codex_app", func(t *testing.T) {
+		n, _, _, _ := codexAppNode(t)
+		s, err := startCodexApp(t, n, map[string]any{"cwd": t.TempDir(), "launcher": "codex-app", "prompt": "visitor work", "visitor": true})
+		checkMarked(t, n, s.SessionID, err)
+	})
+	t.Run("claude_desktop", func(t *testing.T) {
+		n, home := testNode(t)
+		t.Setenv("CLAUDE_CONFIG_DIR", "")
+		newFakeDesktopApp(t, home)
+		fakeClaudeOnPath(t)
+		shellLaunchers(t)
+		s, err := startDesktop(t, n, map[string]any{"cwd": filepath.Join(t.TempDir(), "p"), "launcher": "claude-desktop", "visitor": true})
+		checkMarked(t, n, s.SessionID, err)
+	})
+	t.Run("work_agent_pi", func(t *testing.T) {
+		n, f, home := herdrNode(t)
+		before := n.sessionsBefore(true)
+		seedAgents(t, n, f, agyTestAgent(agyTestPane, home, ""))
+		n.noteWorkAgent(context.Background(), n.hosts.Get(host.Herdr).(*herdrHost), agyTestPane, agyTestRow, home, "pi", "pi", "", "", "")
+		checkMarked(t, n, agyTestRow, n.noteUnisolatedVisitorStart(before, true, &proto.Session{SessionID: agyTestRow, Agent: "pi", Cwd: home}, nil, "pi"))
+		n.state.put("owner-preexisting", sessionState{Cwd: home, Launcher: "pi"})
+		if err := n.noteUnisolatedVisitorStart(n.sessionsBefore(true), true, &proto.Session{SessionID: "owner-preexisting", Agent: "pi", Cwd: home}, nil, "pi"); refusalCode(err) != "visitor_session_mismatch" {
+			t.Fatalf("existing owner session err = %v, want visitor_session_mismatch", err)
+		} else if st, _ := n.state.get("owner-preexisting"); st.Visitor {
+			t.Fatal("existing owner session was marked Visitor=true")
+		}
+		withCodexWaits(t)
+		n.mu.Lock()
+		w := n.watchManualCodexLocked(host.Agent{Agent: "codex", PaneID: "w1:p9", Cwd: home, AgentStatus: proto.StatusIdle})
+		n.mu.Unlock()
+		if b := n.sessionsBefore(true); !b[w.id] || refusalCode(n.noteUnisolatedVisitorStart(b, true, &proto.Session{SessionID: w.id, Agent: "codex", Cwd: home}, nil, "codex")) != "visitor_session_mismatch" {
+			t.Fatalf("manual waiting Codex row %s was not guarded by sessionsBefore", w.id)
+		}
+	})
 }

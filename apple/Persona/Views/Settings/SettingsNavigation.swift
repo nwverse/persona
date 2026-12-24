@@ -6,11 +6,11 @@ extension SettingsPage {
         switch self {
         case .models, .agents, .labs, .assistantProfile, .defaultPermissions, .claude, .codex, .agy, .modelConfiguration, .triage, .standingAuthorizations, .agentFollowUp,
              .integrations, .connectors, .plugins, .channels, .extensionSlot,
-             .mail, .feishuBot, .sent, .skills,
+             .feishuBot, .sent, .skills,
              .knowledgeSelection, .pluginMarket, .marketExtension, .pluginMarkets, .inboxSources, .sourcesGraph, .computers:
             true
         case .connector(_, let manager), .plugin(_, let manager), .pluginPage(_, _, _, let manager), .channel(_, let manager),
-             .subscriptions(_, let manager), .feishu(let manager):
+             .subscriptions(_, let manager), .feishu(let manager), .mail(let manager):
             manager == nil || model.settingsRoute(manager) == nil
         #if os(iOS)
         case .assistant: false
@@ -47,8 +47,8 @@ struct SettingsEntry: Identifiable {
         case always
         /// While the hub reports the feature.
         case hubFeature(String)
-        /// A module allowed by the shared HubModules rule: an older or unanswered hub leaves it on.
-        case hubModule(String)
+        /// An opt-in module offered by the current hub hello.
+        case hubModule(String, pairedOnly: Bool = false)
         /// While the hub has the extension manager.
         case extensionManager
         /// With a hub paired: not in demo mode.
@@ -80,8 +80,9 @@ struct SettingsEntry: Identifiable {
         switch shown {
         case .always: true
         case .hubFeature(let feature): model.hubFeatures.contains(feature)
-        case .hubModule(let id):
-            HubModules(hello: model.hubFeatures).allows(ModuleDescriptor(id: ModuleID(rawValue: id), hubGated: true, slots: []))
+        case .hubModule(let id, let pairedOnly):
+            (!pairedOnly || !model.isDemo) && HubModules(hello: model.hub?.currentFeatures ?? []).allows(
+                ModuleDescriptor(id: ModuleID(rawValue: id), hubGated: true, slots: [], requiresLiveHello: true))
         case .extensionManager: model.hubFeatures.hasExtensionFeature("manager")
         case .pairedHub: !model.isDemo
         case .webPublishing: !model.isDemo && WebPublishingAvailability.shared.isEnabled

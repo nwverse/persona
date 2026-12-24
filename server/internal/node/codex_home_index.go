@@ -6,8 +6,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -329,9 +329,9 @@ func (i *codexHomeIndex) logUnavailable(home string, failure codexHomeFailure) {
 	if failure.refresh == nil {
 		failure.refresh = c.refresh.Load()
 	}
-	var refreshMS int64
+	var refreshStarted time.Time
 	if refresh := failure.refresh; refresh != nil {
-		refreshMS = max(0, now.Sub(refresh.started).Milliseconds())
+		refreshStarted = refresh.started
 		if failure.scan == nil {
 			failure.scan = refresh.indexRun
 		}
@@ -340,15 +340,17 @@ func (i *codexHomeIndex) logUnavailable(home string, failure codexHomeFailure) {
 			rows = len(refresh.previous.rollouts)
 		}
 	}
-	var scanMS, probeMS int64
+	var scanStarted, probeStarted time.Time
 	if failure.scan != nil {
-		scanMS = max(0, now.Sub(failure.scan.started).Milliseconds())
+		scanStarted = failure.scan.started
 	}
 	if failure.probe != nil {
-		probeMS = max(0, now.Sub(failure.probe.started).Milliseconds())
+		probeStarted = failure.probe.started
 	}
-	i.logf("codex home unavailable home=%q reason=%s snapshot_rows=%d scan_ms=%d probe_ms=%d refresh_ms=%d suppressed=%d holder=%s held_ms=%d",
-		home, failure.reason, rows, scanMS, probeMS, refreshMS, suppressed, firstNonEmpty(failure.holder, "-"), failure.held.Milliseconds())
+	i.logf("%s", codexhome.UnavailableLogLine(codexhome.NewUnavailableLogInfo(
+		home, failure.reason, failure.holder, failure.held, rows, suppressed, now,
+		scanStarted, probeStarted, refreshStarted,
+	)))
 }
 
 // codexHomeStalled reports whether home already has a scan or probe that overran its wait
@@ -611,7 +613,8 @@ func (i *codexHomeIndex) probeWithFailure(home string, deadline time.Time, fn fu
 // A home which is slow to scan retains the identity and context the node last confirmed.
 // Historical display data stays separate from current ownership and operation authority.
 func (n *Node) unavailableCodexRow(s proto.Session) proto.Session {
-	return codexhome.UnavailableRow(s, codexhome.NewRowPorts(
+	var ownerThread remoteThread
+	row := codexhome.UnavailableRow(s, codexhome.NewRowPorts(
 		func(id string) (codexhome.AgentSnapshot, bool) {
 			agent, live := n.agent(id)
 			return codexhome.NewAgentSnapshot(agent.Agent, agent.PaneID, agent.TabID, agent.WorkspaceID, agent.AgentStatus), live
@@ -621,6 +624,7 @@ func (n *Node) unavailableCodexRow(s proto.Session) proto.Session {
 			if err != nil {
 				return codexhome.OwnerSnapshot{}, false
 			}
+			ownerThread = thread
 			edit, sendNow := ownerQueueControls(owner, thread)
 			return codexhome.NewOwnerSnapshot(owner.spec.ID, thread.status, thread.parent, thread.turn,
 				thread.title, thread.cwd, thread.model, thread.effort, thread.joined, edit, sendNow), true
@@ -628,4 +632,7 @@ func (n *Node) unavailableCodexRow(s proto.Session) proto.Session {
 		n.withdrawnQueuedIDs,
 		nativeCodexPaneCapabilities,
 	))
+	row.Plan = s.Plan
+	ownerThread.checklist.apply(&row, time.Time{})
+	return row
 }

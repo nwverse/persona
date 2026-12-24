@@ -64,7 +64,7 @@ func (n *Node) handleLarkCLIReadonlyCheck(ctx context.Context, c net.Conn, req s
 			return refuse("node-larkgate.runtime_denied")
 		}
 	}
-	if req.Guest || n.awaitStateLoaded(ctx) != nil || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) ||
+	if req.Guest || !n.localOwner(ctx, c) ||
 		len(req.Input) > 1<<20 || json.Unmarshal(req.Input, &in) != nil || !filepath.IsAbs(in.Cwd) {
 		return refuse("node-larkgate.runtime_denied")
 	}
@@ -143,6 +143,11 @@ func (n *Node) serveLarkCLIApproval(w http.ResponseWriter, r *http.Request, key 
 		reply.Reason = i18n.T(i18n.From(r.Context()), "node-larkgate.runtime_denied")
 		return
 	}
+	// Pre-exec shim boundary: checks inherited X-Persona-Outbound-Action-ID for wrapper-spawned lark-cli doc writes.
+	if reason, deny := n.docWriteRedirect(r.Context(), key.session, in.Cwd, command, larkgateport.NormalizeOutboundActionID(r.Header.Get("X-Persona-Outbound-Action-ID"))); deny {
+		reply.Reason = reason
+		return
+	}
 	confirmWrites := key.space || key.remote || n.isRemoteRuntimeSession(key.session) || identity.InSpace(in.Cwd)
 	mode, _ := n.modesOf(key.session)
 	guest, _, _, _, _ := n.guestSessionInfo(key.session, in.Cwd)
@@ -152,6 +157,10 @@ func (n *Node) serveLarkCLIApproval(w http.ResponseWriter, r *http.Request, key 
 	}
 	if bypass && origin != originInbox && decision != "allow" && !larkCallUserMessageSend(c) {
 		decision = "allow" // Full access means no approval cards (#25228); deny rules and Inbox limits refused above
+	}
+	if decision != "allow" && n.isAssistantSession(key.session) && !n.isDispatchReadonly(key.session) && !n.taintEnforcesSession(key.session) &&
+		larkgateport.AllowsLarkCLIApproval(cfg.Policy, mode, guest, key.remote || n.isRemoteRuntimeSession(key.session), origin == originInbox, larkCallUserMessageSend(c), known && larkCallRead(cfg.Gates, c)) {
+		decision = "allow"
 	}
 	if decision != "allow" {
 		lang := i18n.From(r.Context())

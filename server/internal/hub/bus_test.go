@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,7 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/hub/upgradetest"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram/upgradetest"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -240,7 +239,7 @@ func TestBusHello(t *testing.T) {
 			ContextViewPush:     true, // input notifications with visual evidence open the question for an answer (#24465)
 			QuestionBodyPush:    true,
 			TodoAnswerDelivery:  true, // a recorded answer is pending until its delivery settles (#25416)
-			ModelOverrideWrites: true, ModelSwitchAll: true,
+			ModelOverrideWrites: true, ModelSwitchAll: true, UnverifiedP0Held: true, TodosTold: true,
 			NotifyOccurrences: true,
 		}}
 	// Push grading is on unless the owner switched it off (#22529): the hello carries the switch and effective rules.
@@ -565,28 +564,11 @@ func receiveWithin[T any](t *testing.T, ch <-chan T, limit time.Duration, what s
 }
 
 func wantDialError(t *testing.T, ctx context.Context, address, token string, want error) {
-	t.Helper()
-	conn, err := bus.Dial(ctx, address, token, nil)
-	if conn != nil {
-		defer conn.CloseNow()
-	}
-	requireThat(t, errors.Is(err, want), "bus dial: %v, want %v", err, want)
+	upgradetest.WantDialError(t, ctx, address, token, want)
 }
 
 func testRPCPair(t *testing.T, onHub, onRemote rpc.Handler, remoteEvent rpc.EventHandler) (*rpc.Peer, *rpc.Peer) {
-	t.Helper()
-	near, far := net.Pipe()
-	hub, remote := rpc.New("h", near), rpc.New("r", far)
-	hub.OnRequest, remote.OnRequest, remote.OnEvent = onHub, onRemote, remoteEvent
-	var workers sync.WaitGroup
-	workers.Go(func() { _ = hub.Serve(t.Context(), near) })
-	workers.Go(func() { _ = remote.Serve(t.Context(), far) })
-	t.Cleanup(func() {
-		near.Close()
-		far.Close()
-		workers.Wait()
-	})
-	return hub, remote
+	return upgradetest.TestRPCPair(t, onHub, onRemote, remoteEvent)
 }
 
 // resultError discards a return value when a test checks only the operation's failure.

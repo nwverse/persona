@@ -5,13 +5,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The live status-line parser and the change/retry merge decision live in
-// agentexec/claude/statusline.go. This file keeps the watch-pump orchestration,
+// node/agentexec/claude/statusline.go. This file keeps the watch-pump orchestration,
 // the one-read-at-a-time goroutine and the wire push, plus same-name wrappers
 // for the white-box tests and the live-pane diagnostic.
 
@@ -44,7 +44,7 @@ const liveLines = 60
 func liveTicks() int { return max(1, int(liveEvery()/watchEvery)) }
 
 // liveWatch is a watch's status-line state machine; its one-read-at-a-time gate,
-// ordering lock and change/end projection live in agentexec/claude.LiveTracker.
+// ordering lock and change/end projection live in node/agentexec/claude.LiveTracker.
 type liveWatch = claude.LiveTracker
 
 // livePort adapts the Node status-line effects to claude.LivePort.
@@ -83,13 +83,7 @@ func (n *Node) pluginCompactionLive(id string, now time.Time) *proto.SessionLive
 		n.ccPlugins.endCompaction(id, c.Pid)
 		return nil
 	}
-	elapsed := int(now.Sub(c.Started) / time.Second)
-	every := max(1, ccPluginCompactionEveryS)
-	if elapsed < every {
-		elapsed = 1
-	} else {
-		elapsed -= elapsed % every
-	}
+	elapsed := claude.CompactionElapsedSeconds(now, c.Started, ccPluginCompactionEveryS)
 	return &proto.SessionLive{
 		Verb:     "Compacting conversation",
 		ElapsedS: elapsed,

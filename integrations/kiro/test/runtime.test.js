@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -78,6 +78,44 @@ test('discovery only marks a saved identity claimed by that session as started b
   const items = async (session_id) => (await call('session.items', { session_id })).items
   assert.equal((await items('persona-start'))[0].text, 'native-a')
   assert.equal((await items('kiro-native-b'))[0].text, 'native-b')
+})
+
+test('a worker runs behind what the node puts in front of its session, whenever it starts', async (t) => {
+  const { node, cwd, storage, call } = await setup(t, { features: ['input', 'visitor_run'] })
+  const runner = join(storage, 'runner.mjs')
+  const ran = join(storage, 'ran')
+  await writeFile(runner, `import { appendFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+const [log, id, command, ...args] = process.argv.slice(2)
+appendFileSync(log, id + '\\n')
+spawn(command, args, { stdio: 'inherit' }).on('exit', (code) => process.exit(code ?? 1))
+`)
+  await writeFile(ran, '')
+  const asked = []
+  node.visitorRun = (id) => {
+    asked.push(id)
+    return id === 'kiro-visitor' ? [process.execPath, runner, ran, id] : []
+  }
+  const workers = async () => (await readFile(ran, 'utf8')).split('\n').filter(Boolean)
+  const say = async (session_id, text) => {
+    await call('session.send', { session_id, text, client_msg_id: text })
+    await until(text, async () => (await call('session.items', { session_id })).items.some((i) => i.text === `echo: ${text}`))
+  }
+  await call('session.start', { cwd, session_id: 'kiro-visitor' })
+  await say('kiro-visitor', 'one')
+  assert.deepEqual(await workers(), ['kiro-visitor'])
+  await call('session.start', { cwd, session_id: 'kiro-owners' })
+  await say('kiro-owners', 'two')
+  assert.deepEqual(await workers(), ['kiro-visitor'])
+  assert.deepEqual(asked.slice(0, 2), ['kiro-visitor', 'kiro-owners'])
+  // Its worker is stopped once it is idle: the next one starts the same way.
+  await until('another worker', async () => {
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    await say('kiro-visitor', `again ${Date.now()}`)
+    return (await workers()).length > 1
+  }, 10_000)
+  node.visitorRun = () => { throw new Error('not told') }
+  await assert.rejects(call('session.start', { cwd, session_id: 'kiro-unknown' }), /not told/)
 })
 
 test('launch, stream, page, deduplicate and recover across node reconnect and companion restart', async (t) => {
@@ -1598,4 +1636,117 @@ test('a completed turn reports Kiro usage windows to the node', async (t) => {
   assert.equal(trial.label, 'Trial credits 500')
   assert.equal(trial.window_minutes, 120 * 1_440)
   assert.ok(!JSON.stringify(report).includes('me@example.com'), 'the command message must never be reported')
+})
+
+test('session.modes rejects with turn_running if a turn starts while cold session/load is pending', { timeout: 5_000 }, async (t) => {
+  const { node, cwd, storage, call } = await setup(t)
+  const hold = join(storage, 'load-hold')
+  await writeFile(hold, '')
+  const session = await seedSession(storage, cwd, { holdLoad: true })
+  const modesReq = call('session.modes', { ...session, model: 'model-a', permission_mode: 'bypassPermissions' })
+  // Attach a catch handler immediately so an expected rejection never surfaces unhandled if assertions fail early.
+  modesReq.catch(() => {})
+  let sendReq
+  try {
+    await until('native load started', () => access(join(storage, 'load-started')).then(() => true, () => false))
+    sendReq = call('session.send', { ...session, text: 'hold' })
+    await until('turn marked working before load completes', () =>
+      node.last('runtime.sessions')?.sessions.find((row) => row.session_id === session.session_id)?.status === 'working')
+  } finally {
+    await rm(hold, { force: true })
+  }
+  await assert.rejects(modesReq, { code: 'turn_running' })
+  await sendReq
+  await call('session.interrupt', session)
+  await until('interrupted turn settled', () =>
+    node.last('runtime.sessions')?.sessions.find((row) => row.session_id === session.session_id)?.status === 'done')
+  const row = node.last('runtime.sessions').sessions.find((r) => r.session_id === session.session_id)
+  assert.equal(row.model, 'auto')
+  assert.equal(row.permission_mode, 'default')
+  await call('session.send', { ...session, text: 'set model calls' })
+  await until('set model calls reply', async () =>
+    (await call('session.items', session)).items.some((item) => item.text === 'calls: 0'))
+})
+
+test('session.send waits for an in-flight session/set_model before dispatching session/prompt', { timeout: 5_000 }, async (t) => {
+  const { node, cwd, call } = await setup(t)
+  const { session } = await call('session.start', { cwd })
+  const session_id = session.session_id
+  const origCall = KiroAcp.prototype.call
+  let entered
+  const setModelEntered = new Promise((resolve) => { entered = resolve })
+  let release
+  const setModelGate = new Promise((resolve) => { release = resolve })
+  const order = []
+  t.mock.method(KiroAcp.prototype, 'call', async function (method, params, timeout) {
+    if (method === 'session/set_model') {
+      entered()
+      await setModelGate
+      const res = await origCall.call(this, method, params, timeout)
+      order.push('set_model:done')
+      return res
+    }
+    if (method === 'session/prompt') order.push('prompt:start')
+    return origCall.call(this, method, params, timeout)
+  })
+
+  const modesReq = call('session.modes', { session_id, model: 'model-a', permission_mode: 'bypassPermissions' })
+  let sendReq
+  try {
+    await setModelEntered
+    sendReq = call('session.send', { session_id, text: 'which model' })
+    await until('send entered while set_model is in flight', () =>
+      order.includes('prompt:start') ||
+      node.last('runtime.sessions')?.sessions.find((row) => row.session_id === session_id)?.status === 'working')
+    assert.deepEqual(order, [], 'session/prompt must not dispatch before session/set_model completes')
+  } finally {
+    release()
+  }
+  await Promise.all([modesReq, sendReq])
+  await until('model reply', async () =>
+    (await call('session.items', { session_id })).items.some((item) => item.text === 'model: model-a'))
+  assert.deepEqual(order, ['set_model:done', 'prompt:start'])
+  const row = await until('session row reflects model and mode', () => {
+    const r = node.last('runtime.sessions')?.sessions.find((item) => item.session_id === session_id)
+    return r?.model === 'model-a' && r?.permission_mode === 'bypassPermissions' ? r : undefined
+  })
+  assert.equal(row.model, 'model-a')
+  assert.equal(row.permission_mode, 'bypassPermissions')
+})
+
+test('session.interrupt cancels session.send while waiting on an in-flight session/set_model', { timeout: 5_000 }, async (t) => {
+  const { node, cwd, call } = await setup(t)
+  const { session } = await call('session.start', { cwd })
+  const session_id = session.session_id
+  const origCall = KiroAcp.prototype.call
+  let entered
+  const setModelEntered = new Promise((resolve) => { entered = resolve })
+  let release
+  const setModelGate = new Promise((resolve) => { release = resolve })
+  t.mock.method(KiroAcp.prototype, 'call', async function (method, params, timeout) {
+    if (method === 'session/set_model') {
+      entered()
+      await setModelGate
+    }
+    return origCall.call(this, method, params, timeout)
+  })
+
+  const modesReq = call('session.modes', { session_id, model: 'model-a' })
+  try {
+    await setModelEntered
+    const sendReq = call('session.send', { session_id, text: 'cancelled during model switch' })
+    const rejected = assert.rejects(sendReq, { code: 'not_delivered' })
+    await until('send marked working while set_model is in flight', () =>
+      node.last('runtime.sessions')?.sessions.find((row) => row.session_id === session_id)?.status === 'working')
+    await call('session.interrupt', { session_id })
+    await rejected
+  } finally {
+    release()
+  }
+  await modesReq
+  const row = await until('session row reflects switched model', () => {
+    const r = node.last('runtime.sessions')?.sessions.find((item) => item.session_id === session_id)
+    return r?.model === 'model-a' ? r : undefined
+  })
+  assert.equal(row.model, 'model-a')
 })

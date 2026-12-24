@@ -17,12 +17,8 @@ import (
 
 // ---- the brief of a task_plan task (#3822) ----
 
-// briefRequired refuses a plan's task without done_when (writable) or goal (read-only); continuations keep their brief.
-func briefRequired(t *PlanTask) error {
-	_, err := briefRequiredForPolicy(t, false)
-	return err
-}
-
+// briefRequiredForPolicy refuses a plan's task without done_when (writable) or goal (read-only); continuations keep
+// their brief.
 func briefRequiredForPolicy(t *PlanTask, modelLed bool) (string, error) {
 	return taskapp.CheckPlanBrief(t.Title, &t.Goal, &t.ContinuesWhy, t.Continues != "", t.DoneWhen, t.Readonly, modelLed)
 }
@@ -51,14 +47,8 @@ func (s *Service) readonlyWriteApproval(ctx context.Context, id string) (time.Ti
 			}
 		}
 	}
-	if readonlyAt.IsZero() {
-		if todo, ok := s.todoNow(id); ok {
-			for _, agent := range todo.Agents {
-				if agent.LinkedAt.After(readonlyAt) {
-					readonlyAt = agent.LinkedAt
-				}
-			}
-		}
+	if todo, ok := s.todoNow(id); ok && readonlyAt.IsZero() {
+		readonlyAt = taskapp.ReadonlyAgentsFallback(len(todo.Agents), func(i int) (string, time.Time) { return todo.Agents[i].Source, todo.Agents[i].LinkedAt })
 	}
 	return taskapp.OwnerReadonlyApproval(rows, readonlyAt)
 }
@@ -158,7 +148,7 @@ func (s *Service) takeOver(ctx context.Context, conversation string, t *PlanTask
 			return permconfirm.ErrExecutionPermissionChanged
 		}
 		if approved && grant.ExecutionMode != "" {
-			return s.bindExecutionGrant(t, grant)
+			return s.bindExecutionGrant(ctx, t, grant)
 		}
 		if approved && why != "" && why != "continuation" && cmp.Or(t.Permission, "default") == "default" {
 			t.ReadonlyOwnerApproved = true

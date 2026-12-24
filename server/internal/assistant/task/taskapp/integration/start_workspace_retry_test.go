@@ -293,12 +293,13 @@ func TestWorkspaceBaseDirOccupancyWarningAndSupervisionDetail(t *testing.T) {
 	const repoRoot = homeDir + "/code/app"
 
 	hub := newWorkspaceStartHub(homeDir, repoRoot)
-	s := assistant.New(assistant.Options{
+	s := newService(assistant.Options{
 		Hub:     hub,
 		Store:   func() assistant.Store { return store },
 		Modules: []modapi.Module{},
 		Logf:    t.Logf,
 	})
+	defer s.Close()
 
 	// 1. Dispatch Task A directly in <home>/workspace: verify advisory warning.
 	planOutA, err := runToolJSON(t, s, "conv1", "task_plan", map[string]any{
@@ -378,7 +379,7 @@ func TestWorkspaceBaseDirOccupancyWarningAndSupervisionDetail(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s2 := assistant.New(assistant.Options{
+	s2 := newService(assistant.Options{
 		Hub:     hub,
 		Store:   func() assistant.Store { return store },
 		Modules: []modapi.Module{},
@@ -571,12 +572,13 @@ func TestFailedStartRetryNeverAttachesClosedTodoSession(t *testing.T) {
 	hub.acquireErr = taskworkspace.FailureReason("worktree_in_use", "acquire", opBID, "", worktreeB, fmt.Errorf("worktree %s still busy on retry", worktreeB))
 	hub.wsMu.Unlock()
 
-	s := assistant.New(assistant.Options{
+	s := newService(assistant.Options{
 		Hub:     hub,
 		Store:   func() assistant.Store { return store },
 		Modules: []modapi.Module{},
 		Logf:    t.Logf,
 	})
+	defer s.Close()
 
 	// Retry 1: start fails -> must leave 0 agents on Todo B (never attach closedSessID).
 	code, body := resumeHTTPJSON(t, s, http.MethodPost, "/api/v1/todos/"+todoBID+"/retry", map[string]any{})

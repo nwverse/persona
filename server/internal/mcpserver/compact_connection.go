@@ -117,6 +117,15 @@ func sotaState(ctx context.Context) *sotaConnection {
 	return s
 }
 
+// keepsListStatic reports a client whose prompt cache keys on the exact tools/list it fetched: Antigravity
+// refetches after every list_changed, and a reordered declaration prefix discards the whole cached
+// conversation (#36669). Its searches still return the matches, called through persona_tool_call, but
+// never promote, so its list stays the startup list for the session.
+func (s *sotaConnection) keepsListStatic() bool {
+	client := s.clientBudget()
+	return client != nil && client.Client == assistantwire.CapabilityBudgetAntigravity
+}
+
 func (s *sotaConnection) budget() int {
 	if client := s.clientBudget(); client != nil {
 		return client.BudgetBytes
@@ -193,6 +202,12 @@ func (s *sotaConnection) finishPromotion(p sotaPromotion, send func(any) bool) b
 	}
 	startup, discovery := s.limits()
 	next := s.base.withPromotion(s.budget(), p.requested, startup, discovery)
+	if len(next.Promoted) == 0 {
+		// A returned folded hit can still be unpromotable (code_exec or an
+		// oversized declaration). Keep the last valid expansion in that case.
+		send(p.render(nil))
+		return false
+	}
 	if !send(p.render(next.Promoted)) || slices.Equal(s.visible.Promoted, next.Promoted) {
 		return false
 	}

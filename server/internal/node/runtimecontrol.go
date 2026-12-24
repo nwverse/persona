@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
@@ -84,9 +85,8 @@ func cleanLauncherModels(in []proto.AgentModel) []proto.AgentModel {
 	return models
 }
 
-// cleanLaunchers keeps the launchers a runtime may offer: names a launcher may have (shellcmd.NameRe, the shell's
-// rule), each once, agents that are ids, text clipped, the lists bounded. Its permission modes are Persona's once read
-// (proto.PermissionModeSet).
+// cleanLaunchers keeps unique runtime launchers with shell or runtime-id names, valid agents, clipped text and bounded
+// lists. Permission modes are Persona's once read (proto.PermissionModeSet).
 func cleanLaunchers(list []runtimeLauncher) []runtimeLauncher {
 	out := make([]runtimeLauncher, 0, len(list))
 	seen := map[string]bool{}
@@ -94,7 +94,7 @@ func cleanLaunchers(list []runtimeLauncher) []runtimeLauncher {
 		if len(out) == maxRuntimeLaunchers {
 			break
 		}
-		if !shellcmd.NameRe.MatchString(l.Name) || seen[l.Name] || l.Agent != "" && !runtimeIDRe.MatchString(l.Agent) {
+		if (!shellcmd.NameRe.MatchString(l.Name) && !runtimeIDRe.MatchString(l.Name)) || seen[l.Name] || l.Agent != "" && !runtimeIDRe.MatchString(l.Agent) {
 			continue
 		}
 		seen[l.Name] = true
@@ -201,6 +201,7 @@ type runtimeStartParams struct {
 	Model, PermissionMode, Effort string
 	PlanThen                      string // mode after approval for a Claude Desktop plan start
 	Orchestrator                  *proto.OrchestratorConfig
+	ModelSource                   modelhttp.Source
 	ClientMsgID                   string
 	Images                        []proto.Image
 	WorkspaceID                   string // a space of the runtime's to start in (one of its sessions' space_id)
@@ -219,6 +220,7 @@ type runtimeStartParams struct {
 	// Companions ignore the field; only an answer that actually says Starting is activated again.
 	DeferMCP        bool `json:"defer_mcp"`
 	EnforceReadonly bool `json:"enforce_readonly,omitempty"`
+	Visitor         bool // manager-vouched private-DM visitor session
 	Shell           bool // Launcher is a login shell's launcher: the runtime picks its own of that name (no caps.same_kind)
 	OpenElsewhere   bool // a running claude has Resume open: only a runtime running it may take it
 }
@@ -441,7 +443,7 @@ func (n *Node) liveRuntimeModels(ctx context.Context, h *runtimeConn, name, requ
 	}
 	params := map[string]any{"launcher": name, "refresh": refresh}
 	if h.agent() == agyAgent {
-		ch, err := n.agyChannelForRuntime(ctx, h, cmp.Or(requestedLauncher, name))
+		ch, err := n.agyChannelForRuntime(withAgyModelSource(ctx, modelRunSource("models.discover")), h, cmp.Or(requestedLauncher, name))
 		if err != nil {
 			return proto.LauncherModels{}, err
 		}
@@ -489,7 +491,7 @@ func (n *Node) runtimeLauncherCheck(ctx context.Context, h *runtimeConn, name, c
 		params["model"] = model
 	}
 	if h.agent() == agyAgent {
-		ch, err := n.agyChannelForRuntime(ctx, h, name)
+		ch, err := n.agyChannelForRuntime(withAgyModelSource(ctx, modelRunSource("launcher.check")), h, name)
 		if err != nil {
 			result = proto.LauncherCheck{Agent: agyAgent, Error: textfmt.LauncherErrorSummary(err.Error(), 400), Millis: int(time.Since(start).Milliseconds())}
 			return result, true

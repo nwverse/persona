@@ -32,19 +32,21 @@ func PickLauncher(own string, known bool) string {
 	return "agy"
 }
 
-// NormalizeAgyAuthError converts an Antigravity companion authentication refusal (including older
-// companions that emit code:"auth_required" or uncoded "Authentication required" after wire.js drops
-// numeric ACP -32000) into a sanitized proto.CodeAgyNotLoggedIn refusal with delivered:"none",
-// retryable:false, and safe launcher metadata. Raw upstream RPC data is always discarded so provider
-// payloads or paths never cross the boundary, and uncertain deliveries (delivered:"unknown"/"yes")
-// are never downgraded.
-func NormalizeAgyAuthError(isAgy bool, err error, launcher string) error {
+// NormalizeAgyPreExecError preserves refusals that happen before an Antigravity prompt.
+// For sign-in failures (including uncoded ACP -32000), expose only safe launcher
+// metadata. Never downgrade evidence of possible delivery.
+func NormalizeAgyPreExecError(isAgy bool, err error, launcher string) error {
 	if !isAgy || err == nil {
 		return err
 	}
 	var re *rpc.Error
 	if !errors.As(err, &re) {
 		return err
+	}
+	// Older companions refused these settings before session/prompt without
+	// attaching a receipt. Leave all explicit delivery evidence untouched.
+	if err == re && len(re.Data) == 0 && (re.Code == proto.CodeOrchestratorOverrideUnsupported || re.Code == "invalid_orchestrator_model") {
+		return &rpc.Error{Code: re.Code, Message: re.Message, Data: json.RawMessage(`{"delivered":"none","retryable":false}`)}
 	}
 	if len(re.Data) > 0 {
 		var meta struct {
@@ -75,4 +77,43 @@ func NormalizeAgyAuthError(isAgy bool, err error, launcher string) error {
 		Message: msg,
 		Data:    data,
 	}
+}
+
+// CopyStartLaunchParams mirrors shared launch parameters from turn into start before opening a new runtime session.
+func CopyStartLaunchParams(start, turn map[string]any, mode, system string, includePolicy bool) {
+	for _, key := range []string{"env", "channel", "model", "effort", "orchestrator"} {
+		if v, ok := turn[key]; ok {
+			start[key] = v
+		}
+	}
+	if mode != "" {
+		start["permission_mode"] = mode
+	}
+	if includePolicy && system != "" {
+		start["supervision_instructions"] = system
+	}
+}
+
+// IsUndeliveredAgyMCPUnavailable reports whether err is a confirmed-unsent agy_mcp_unavailable refusal.
+func IsUndeliveredAgyMCPUnavailable(err error) bool {
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != proto.CodeAgyMCPUnavailable || len(re.Data) == 0 {
+		return false
+	}
+	var meta struct {
+		Delivered string `json:"delivered"`
+	}
+	return json.Unmarshal(re.Data, &meta) == nil && meta.Delivered == "none"
+}
+
+// ReclaimFailedNewAgySession invokes reclaim(id) when a brand-new Antigravity session failed its first send with an
+// undelivered agy_mcp_unavailable refusal, preventing retries from accumulating orphan empty sessions.
+func ReclaimFailedNewAgySession(freshNewAgy bool, id string, err error, reclaim func(string)) bool {
+	if !freshNewAgy || id == "" || !IsUndeliveredAgyMCPUnavailable(err) {
+		return false
+	}
+	if reclaim != nil {
+		reclaim(id)
+	}
+	return true
 }

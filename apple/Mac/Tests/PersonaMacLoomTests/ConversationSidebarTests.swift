@@ -37,6 +37,20 @@ final class ConversationSidebarTests: XCTestCase {
         XCTAssertEqual(rows(direction["agents"]).map { $0["path"] }, [.string("/persona/chat")])
     }
 
+    func testMainRowNeedsYouFollowsItsVisibleConversationTasks() throws {
+        let immediate = try value(#"{"directions":[{"id":"main","secretary":true,"counts":{"needs_you":1},"tasks":[{"id":"decision","title":"Choose the rollout","state":"needs_you"}]}]}"#)
+        let chat = try value(#"{"session_id":"main","assistant":true,"pending_interactions":0}"#)
+        let withDecision = fields(project(expanded: immediate, enabled: true, sessions: [chat]))
+        XCTAssertEqual(fields(withDecision["main"])["needsYou"], .int(1))
+        XCTAssertEqual(rows(fields(withDecision["main"])["tasks"]).map { $0["id"] }, [.string("decision")])
+
+        // The hub leaves a held-for-briefing decision out of the tree; the row must not invent a badge from a stale scalar.
+        let heldOnly = try value(#"{"directions":[{"id":"main","secretary":true,"counts":{},"tasks":[]}]}"#)
+        let quiet = fields(project(expanded: heldOnly, enabled: true, sessions: [chat]))
+        XCTAssertEqual(fields(quiet["main"])["needsYou"], .int(0))
+        XCTAssertEqual(rows(fields(quiet["main"])["tasks"]), [])
+    }
+
     func testAttentionUsesScalarFallbackAndDoesNotCountUserChecksTwice() throws {
         let main = try value(#"{"directions":[{"id":"main","secretary":true,"counts":{"needs_you":3,"stuck":1,"review":3,"user_check":2}}]}"#)
         let chat = try value(#"{"session_id":"main","assistant":true,"pending_interactions":2}"#)
@@ -327,6 +341,41 @@ final class ConversationSidebarTests: XCTestCase {
                        ["arrow.triangle.turn.up.right.diamond", "arrow.triangle.turn.up.right.diamond"])
     }
 
+    @MainActor
+    func testSettingsScreenDefaultsConversationTreeOn() throws {
+        let profile = try loadBundledProfile()
+        let libraries = profile.libraries()
+        let document = try Document(data: profile.compile("settings", libraries: libraries).encoded())
+        let runtime = LoomRuntime(document: document, libraries: libraries, trust: .app)
+        XCTAssertEqual(fields(runtime.value(of: "settings"))["conversationTree"], .bool(true))
+    }
+
+    func testConversationTreeDefaultsCoerceLaunchArgumentsAndExplicitBooleans() throws {
+        let suite = "PersonaMacLoomTests.ConversationTree." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = ConversationSidebar.conversationTreeKey
+
+        // Unset key defaults to true.
+        XCTAssertTrue(ConversationSidebar.readConversationTreeEnabled(defaults: defaults))
+
+        // Explicit boolean false / true values persist cleanly.
+        defaults.set(false, forKey: key)
+        XCTAssertFalse(ConversationSidebar.readConversationTreeEnabled(defaults: defaults))
+        defaults.set(true, forKey: key)
+        XCTAssertTrue(ConversationSidebar.readConversationTreeEnabled(defaults: defaults))
+
+        // String-typed overrides (such as `-sidebar.conversationTree NO` in the argument domain) coerce via UserDefaults.bool(forKey:).
+        defaults.set("NO", forKey: key)
+        XCTAssertFalse(ConversationSidebar.readConversationTreeEnabled(defaults: defaults))
+        defaults.set("false", forKey: key)
+        XCTAssertFalse(ConversationSidebar.readConversationTreeEnabled(defaults: defaults))
+        defaults.set("0", forKey: key)
+        XCTAssertFalse(ConversationSidebar.readConversationTreeEnabled(defaults: defaults))
+        defaults.set("YES", forKey: key)
+        XCTAssertTrue(ConversationSidebar.readConversationTreeEnabled(defaults: defaults))
+    }
+
     private func value(_ json: String) throws -> Value { try ValueJSON.value(data: Data(json.utf8)) }
 
     private func fields(_ value: Value?) -> LoomRecord {
@@ -335,6 +384,51 @@ final class ConversationSidebarTests: XCTestCase {
     }
 
     private func rows(_ value: Value?) -> [LoomRecord] { (value?.asList ?? []).map { fields($0) } }
+
+    func testCanDeleteConversationProtectsPinnedChatsAndActiveDirectionsUntilUnpinned() throws {
+        let conversations = [
+            try value(#"{"session_id":"main","assistant":true,"title":"Main","status":"idle","state":"idle"}"#),
+            try value(#"{"session_id":"bg","assistant":true,"title":"Background","status":"idle","state":"idle"}"#),
+            try value(#"{"session_id":"ordinary","assistant":true,"title":"Ordinary","status":"idle","state":"idle"}"#),
+            try value(#"{"session_id":"pinned","assistant":true,"title":"Pinned","status":"idle","state":"idle"}"#),
+            try value(#"{"session_id":"lead","assistant":true,"title":"Direction","status":"idle","state":"idle"}"#),
+            try value(#"{"session_id":"working","assistant":true,"title":"Busy","status":"working","state":"working"}"#),
+        ]
+        let pinnedRoster = ConversationSidebar.AssistantRoster(Value.record([
+            "machine_id": .string("hub"),
+            "main": .string("main"),
+            "background_supervisor": .string("bg"),
+            "leaders": .list([.string("lead")]),
+            "conversation_pins_supported": .bool(true),
+            "conversation_pins_orthogonal": .bool(true),
+            "pinned_conversations": .list([
+                .record(["conversation_id": .string("pinned"), "machine_id": .string("hub")]),
+            ]),
+            "conversations": .list(conversations),
+        ]))
+
+        XCTAssertTrue(pinnedRoster.canDeleteConversation("ordinary"))
+        XCTAssertFalse(pinnedRoster.canDeleteConversation("pinned"))
+        XCTAssertFalse(pinnedRoster.canDeleteConversation("lead"))
+        XCTAssertFalse(pinnedRoster.canDeleteConversation("main"))
+        XCTAssertFalse(pinnedRoster.canDeleteConversation("bg"))
+        XCTAssertFalse(pinnedRoster.canDeleteConversation("working"))
+        XCTAssertFalse(pinnedRoster.canDeleteConversation("ordinary", features: []))
+
+        // Once unpinned, deletion eligibility is restored immediately while active directions stay protected.
+        let unpinnedRoster = ConversationSidebar.AssistantRoster(Value.record([
+            "machine_id": .string("hub"),
+            "main": .string("main"),
+            "background_supervisor": .string("bg"),
+            "leaders": .list([.string("lead")]),
+            "conversation_pins_supported": .bool(true),
+            "conversation_pins_orthogonal": .bool(true),
+            "pinned_conversations": .list([]),
+            "conversations": .list(conversations),
+        ]))
+        XCTAssertTrue(unpinnedRoster.canDeleteConversation("pinned"))
+        XCTAssertFalse(unpinnedRoster.canDeleteConversation("lead"))
+    }
 
     private func project(classic: Value? = nil, expanded: Value?, enabled: Bool, sessions: [Value] = [],
                          current: String? = nil, assistant: Value? = nil) -> Value {

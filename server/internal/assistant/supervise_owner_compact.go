@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -40,7 +41,7 @@ func (s *Service) ownerResultCompactTail(ctx context.Context, t Todo) bool {
 		return false
 	}
 	agents, gone, _, ok := s.ownerResultAgents(ctx, t, turn)
-	if !ok || !taskAgentsSettledCurrent(t, s.proveStoppedAgents(ctx, t, currentTaskAgents(agents, gone)), gone) {
+	if !ok || !s.taskAgentsSettledCurrent(t, s.proveStoppedAgents(ctx, t, currentTaskAgents(agents, gone)), gone) {
 		return false
 	}
 	for _, agent := range currentTaskAgents(agents, gone) {
@@ -54,6 +55,7 @@ func (s *Service) ownerResultCompactTail(ctx context.Context, t Todo) bool {
 		}, &page) != nil || !ownerResultPageUsable(page, meta, false) || len(page.Items) == 0 {
 			return false
 		}
+		page.Items = turnread.ResolveNeutralServerRestart(ctx, s, agent.MachineID, agent.SessionID, &agent, page.Items, page.More || page.HasMore != nil && *page.HasMore, page.History)
 		_, last := splitLastTurn(page.Items)
 		// The last paged turn must still be the judged result turn itself: its
 		// closing duration names the ledger turn key. A real resume appends a

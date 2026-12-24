@@ -9,14 +9,14 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/nwverse/persona/server/internal/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 )
 
 // ClaudeSetting is one Claude Code /config option the app may change. Only these keys are read or written;
 // everything else in settings.json (of each config directory, claudedirs.go) is preserved as is. The shape is shared
 // with the agy/omp/grok/codex catalogs, so the node keeps this exported record; the canonical catalog data and the
-// validation/merge cores live in agentexec/claude/runflow_w9b.go.
+// validation/merge cores live in node/agentexec/claude/runflow_w9b.go.
 type ClaudeSetting struct {
 	Key          string   `json:"key"`
 	Title        string   `json:"title"`
@@ -69,22 +69,32 @@ func (n *Node) readClaudeSettings() (map[string]any, error) {
 	return readSettingsFile(n.claudeSettingsPath())
 }
 
+// readSettingsFile is the node symbol white-box callers use; the read/decode core lives in
+// node/agentexec/claude (ReadSettingsRaw). The root keeps the historical generic-map surface:
+// the strict execution domain carries values as json.RawMessage, and this thin adapter decodes
+// them to the map[string]any node callers and tests index.
 func readSettingsFile(path string) (map[string]any, error) {
-	raw := map[string]any{}
-	b, err := os.ReadFile(path)
-	if err != nil && !os.IsNotExist(err) {
+	raw, err := claude.ReadSettingsRaw(path)
+	if err != nil {
 		return nil, err
 	}
-	if len(b) > 0 {
-		if err := json.Unmarshal(b, &raw); err != nil {
+	// A JSON null document decodes to a nil map; preserve that distinction from a missing file.
+	if raw == nil {
+		return nil, nil
+	}
+	out := make(map[string]any, len(raw))
+	for key, value := range raw {
+		var decoded any
+		if err := json.Unmarshal(value, &decoded); err != nil {
 			return nil, fmt.Errorf("%s is not valid JSON: %w", path, err)
 		}
+		out[key] = decoded
 	}
-	return raw, nil
+	return out, nil
 }
 
 // getClaudeSettings returns the editable options with their current values. The catalog projection, legacy-effort
-// handling and localized copy live in agentexec/claude (settings_view_w10c1.go); this reads the one file and maps the
+// handling and localized copy live in node/agentexec/claude (settings_view_w10c1.go); this reads the one file and maps the
 // typed views onto the shared ClaudeSetting record.
 func (n *Node) getClaudeSettings(lang i18n.Lang) ([]ClaudeSetting, error) {
 	path := n.claudeSettingsPath()
@@ -120,8 +130,9 @@ func (n *Node) setClaudeSetting(key string, value any) error {
 	return nil
 }
 
-// settingValue is key's value in raw (nil unset); a dotted key is one inside an object. The node keeps this
-// map[string]any read helper because several node callers read generic settings maps.
+// settingValue is key's value in raw (nil unset); a dotted key is one inside an object. The node
+// keeps this generic map[string]any helper because several node callers read decoded settings
+// maps; the typed json.RawMessage equivalent in the execution domain is claude.RawSettingValue.
 func settingValue(raw map[string]any, key string) any {
 	if obj, leaf, nested := strings.Cut(key, "."); nested {
 		m, _ := raw[obj].(map[string]any)
@@ -135,7 +146,7 @@ func settingValue(raw map[string]any, key string) any {
 var agentConfigMu sync.Mutex
 
 // writeConfigFile replaces path with data through a temp file of its own (so two writers never share one), keeping the
-// file's mode, or defMode for a new file. The atomic write rule lives in agentexec/claude (WriteSettingsFile).
+// file's mode, or defMode for a new file. The atomic write rule lives in node/agentexec/claude (WriteSettingsFile).
 func writeConfigFile(path string, data []byte, defMode os.FileMode) error {
 	return claude.WriteSettingsFile(path, data, defMode)
 }

@@ -8,7 +8,7 @@ if (process.argv.includes('models')) {
   const dir = process.argv[2]
   let catalog
   try { catalog = JSON.parse(readFileSync(`${dir}/trajectory.json`, 'utf8')).models } catch {}
-  if (Array.isArray(catalog) && catalog.length) {
+  if (Array.isArray(catalog)) {
     for (const m of catalog) console.log(`${m.modelId}\t${m.name}`)
   } else {
     console.log('test-model\tTest Model')
@@ -161,7 +161,25 @@ input.on('line', (line) => {
   if (!req.method && pendingPermission && req.id === pendingPermission.permId) {
     const done = pendingPermission
     pendingPermission = undefined
-    send({ id: done.promptId, result: { stopReason: 'end_turn' } })
+    if (done.wakeExport) {
+      const reply = done.wakeReply || 'Wake answer.'
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: done.sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { text: reply } } } })
+      const transcript = `${directory}/config/brain/${done.sessionId}/.system_generated/logs/transcript_full.jsonl`
+      let index = readFileSync(transcript, 'utf8').trim().split('\n').length
+      const now = new Date().toISOString()
+      const wakeSteps = [
+        { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo wake' } }] },
+        { type: 'GENERIC', content: 'done', status: 'DONE' },
+        { type: 'PLANNER_RESPONSE', content: reply },
+      ]
+      for (const step of wakeSteps) {
+        appendFileSync(transcript, JSON.stringify({
+          ...step, step_index: index++, status: 'DONE', created_at: now,
+        }) + '\n')
+      }
+    }
+    if (done.promptId) send({ id: done.promptId, result: { stopReason: 'end_turn' } })
     return
   }
   if (req.method === 'session/cancel' && heldPrompt) {
@@ -188,6 +206,13 @@ input.on('line', (line) => {
   }
   if (req.method === 'session/set_model' && Array.isArray(snapshot.rejectModels) && snapshot.rejectModels.includes(req.params?.modelId)) {
     send({ id: req.id, error: { code: -32000, message: `Unknown model ID: ${req.params.modelId}` } })
+    return
+  }
+  if (req.method === 'session/set_model' && snapshot.holdModels?.[req.params?.modelId]) {
+    // a model change that takes until the test lets it finish (holdModels: { modelId: file })
+    const file = `${directory}/${snapshot.holdModels[req.params.modelId]}`
+    const wait = () => existsSync(file) ? send({ id: req.id, result: {} }) : setTimeout(wait, 20)
+    setTimeout(wait, 20)
     return
   }
   if (req.method === 'session/set_mode' && snapshot.rejectAutoMode && req.params?.modeId === 'auto') {
@@ -222,7 +247,7 @@ input.on('line', (line) => {
     return
   }
   if (req.method === 'session/resume' || req.method === 'session/load') {
-    if (snapshot.confirmFirstMcp && !loaded.has(req.params.sessionId)) {
+    if (snapshot.confirmEveryMcp || (snapshot.confirmFirstMcp && !loaded.has(req.params.sessionId))) {
       const args = req.params.mcpServers?.[0]?.args ?? []
       // Stand in for the initial proxy. Later resumes intentionally leave their receipt empty.
       if (args[1] === '--receipt') writeFileSync(join(process.env.PERSONA_AGY_RECEIPT_DIR, args[2]), `${process.pid}\n`)
@@ -276,9 +301,43 @@ input.on('line', (line) => {
     if (plan.tool && !plan.toolStart && !plan.toolStartOnly) update(tool)
     if (plan.lateTool) setTimeout(() => update(tool), plan.lateTool)
     if (plan.wakeOnFile) {
+      const appendWakeExport = (reply) => {
+        const transcript = `${directory}/config/brain/${sessionId}/.system_generated/logs/transcript_full.jsonl`
+        let index = readFileSync(transcript, 'utf8').trim().split('\n').length
+        const now = new Date().toISOString()
+        for (const step of [
+          { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo wake' } }] },
+          { type: 'GENERIC', content: 'done', status: 'DONE' },
+          { type: 'PLANNER_RESPONSE', content: reply || 'Wake answer.' },
+        ]) {
+          appendFileSync(transcript, JSON.stringify({ ...step, step_index: index++, status: 'DONE', created_at: now }) + '\n')
+        }
+      }
       const waitWake = () => {
         if (existsSync(`${directory}/${plan.wakeOnFile}`)) {
-          update({ sessionUpdate: 'tool_call', toolCallId: 'wake-tool', name: 'run_command', status: 'in_progress' })
+          if (!plan.wakeAskPermission) {
+            update({ sessionUpdate: 'tool_call', toolCallId: 'wake-tool', name: 'run_command', status: 'in_progress' })
+          }
+          if (plan.wakeAskPermission) {
+            update({ sessionUpdate: 'tool_call', toolCallId: 'wake-tool', name: 'run_command', status: 'in_progress' })
+            const permId = `wake-perm-${++prompts}`
+            pendingPermission = { permId, promptId: null, wakeExport: plan.wakeExport, wakeReply: plan.wakeReply, sessionId }
+            send({
+              id: permId,
+              method: 'session/request_permission',
+              params: {
+                sessionId,
+                toolCall: { toolCallId: 'wake-tool', name: 'run_command', rawInput: { CommandLine: 'echo wake' } },
+                options: [
+                  { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+                  { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+                ],
+              },
+            })
+            return
+          }
+          if (plan.wakeReply) update({ sessionUpdate: 'agent_message_chunk', content: { text: plan.wakeReply } })
+          if (plan.wakeExport) appendWakeExport(plan.wakeReply)
           return
         }
         setTimeout(waitWake, 20)
@@ -317,11 +376,33 @@ input.on('line', (line) => {
           append('GENERIC', { content: plan.toolOutput, status: plan.toolStatus || 'DONE' })
         }
       }
+      if (snapshot.trackNative) {
+        const steps = readFileSync(transcript, 'utf8').trim().split('\n').map(JSON.parse)
+        snapshot.trajectory.steps = steps
+        writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+        const db = new DatabaseSync(`${directory}/config/conversation_summaries.db`)
+        db.prepare('UPDATE conversation_summaries SET step_count = ?, last_modified_time = ? WHERE conversation_id = ?')
+          .run(steps.length, now, sessionId)
+        db.close()
+      }
     }
     if (plan.error && !plan.export) return send({ id: req.id, error: { code: -32000, message: plan.error } })
     const finish = () => send({ id: req.id, result: { stopReason: plan.stopReason || 'end_turn' } })
     if (plan.holdForCancel) heldPrompt = finish
-    else finish()
+    else if (plan.holdUntil) {
+      // a reply that runs until the test lets it end (or cancels it)
+      heldPrompt = finish
+      const wait = () => {
+        if (heldPrompt !== finish) return
+        if (existsSync(`${directory}/${plan.holdUntil}`)) {
+          heldPrompt = undefined
+          finish()
+          return
+        }
+        setTimeout(wait, 20)
+      }
+      setTimeout(wait, 20)
+    } else finish()
     return
   }
   if (req.method === 'session/prompt' && snapshot.promptError) {

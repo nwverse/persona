@@ -1,20 +1,32 @@
-import { useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
-import { segmentPreview, type buildContextInspector, type ContextSegment, type InspectorBucketKey } from "../../lib/context-inspector";
+import {
+  formatToolPayload,
+  parseContextBlock,
+  PREVIEW_LIMIT,
+  segmentPreview,
+  type buildContextInspector,
+  type ContextSegment,
+  type InjectionSemanticKind,
+  type InspectorBucketKey,
+} from "../../lib/context-inspector";
+import { formatHitRate, type SessionInsights } from "../../lib/session-insights";
 import { formatTokens, USAGE_COLOR } from "../../lib/tokens";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
+import { useModalFocus } from "../../ui/overlay";
 
 export const INSPECTOR_COLORS: Record<InspectorBucketKey, string> = {
   system_and_rules: USAGE_COLOR.cache_write,
+  skills: "var(--hue-amber)",
   tools_and_mcp: USAGE_COLOR.cache_read,
-  persona_context: USAGE_COLOR.in,
+  injections: USAGE_COLOR.in,
   turns_and_outputs: USAGE_COLOR.out,
-  conversation: USAGE_COLOR.in,
+  conversation: "var(--hue-purple)",
   tool_outputs: USAGE_COLOR.out,
 };
-export const inspectorColor = (key: InspectorBucketKey, lab?: boolean): string =>
-  key === "persona_context" && lab ? "var(--hue-amber)" : INSPECTOR_COLORS[key];
+export const inspectorColor = (key: InspectorBucketKey) => INSPECTOR_COLORS[key];
 export const formatShare = (pct: number): string => {
   const clamped = Math.min(100, Math.max(0, Number.isFinite(pct) ? pct : 0));
   if (clamped > 0 && clamped < 0.5) return "<1%";
@@ -24,169 +36,341 @@ export const inspectorLabel = (key: InspectorBucketKey) =>
   key === "conversation" || key === "tool_outputs"
     ? t(`chat-sessioninsights.breakdown_${key}`)
     : t(`chat-sessioninsights.inspector_${key}`);
-const segmentLabel = (segment: ContextSegment) => segment.label || t(`chat-sessioninsights.inspector_kind_${segment.kind}`);
 
-function segmentBadge(segment: ContextSegment, assistant?: boolean, lab?: boolean): string | null {
-  if (segment.flag === "estimated") return t("chat-sessioninsights.breakdown_source_estimated");
-  if (lab) {
-    if (segment.kind === "tool" && segment.flag === "RW+") return null;
-    return t(`chat-sessioninsights.inspector_label_${segment.flag}`);
+function injectionKindLabel(kind?: InjectionSemanticKind): string | null {
+  if (!kind) return null;
+  if (kind === "recovery") return t("chat-sessioninsights.inspector_kind_recovery");
+  if (kind === "context") return t("chat-sessioninsights.inspector_kind_context");
+  return t(`chat-sessioninsights.inspector_inj_${kind}`);
+}
+
+function segmentLabel(s: ContextSegment) {
+  if (s.kind === "runtime") return t(s.id.startsWith("system") ? "chat-sessioninsights.inspector_prompt" : "chat-sessioninsights.inspector_builtin_tools");
+  if (s.label === "skills" && !s.document && s.kind === "system") return t("chat-sessioninsights.inspector_skills");
+  if (s.label?.startsWith("global ")) return t("chat-sessioninsights.inspector_global", { file: s.label.slice(7) });
+  if (s.label) return s.label;
+  if (s.flag === "INJ" && s.contextKind) return injectionKindLabel(s.contextKind) ?? t(`chat-sessioninsights.inspector_kind_${s.kind}`);
+  return t(`chat-sessioninsights.inspector_kind_${s.kind}`);
+}
+
+const history = (key: InspectorBucketKey) => key === "turns_and_outputs" || key === "conversation" || key === "tool_outputs";
+const scopeLabel = (s: ContextSegment) => s.document ? t(`chat-sessioninsights.inspector_scope_${s.document.scope}`) : "";
+const size = (tokens: number) => t("chat-sessioninsights.inspector_size", { tokens: formatTokens(tokens) });
+const counts = (s: ContextSegment) => s.server && t("chat-sessioninsights.inspector_tool_counts", { eager: s.server.eager_tools, lazy: s.server.lazy_tools });
+
+function segmentExcerpt(s: ContextSegment): string | undefined {
+  if (s.document?.description) return s.document.description;
+  if (s.server) return s.server.configured_only ? t("chat-sessioninsights.inspector_configured") : counts(s);
+  if (s.document && s.flag === "INJ") return s.document.preview.slice(0, 200);
+  if (!s.itemId) return undefined;
+  const raw = s.parts[0]?.text;
+  if (!raw) return undefined;
+  if (s.flag === "INJ") {
+    const parsed = parseContextBlock(raw);
+    if (parsed) return parsed.body.slice(0, 200);
+    return raw.replace(/^<[^>]+>/, "").replace(/<\/[^>]+>$/, "").trim().slice(0, 200);
   }
-  return assistant ? t(`chat-sessioninsights.inspector_label_${segment.flag}`) : segment.flag;
+  return raw.slice(0, 200);
 }
 
-function Segment({ segment, total, assistant, lab, unavailable, onJumpToItem }: {
-  segment: ContextSegment;
-  total: number;
-  assistant?: boolean;
-  lab?: boolean;
-  unavailable?: boolean;
-  onJumpToItem?: (id: string) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const preview = open ? segmentPreview(segment) : null;
-  const badge = segmentBadge(segment, assistant, lab);
-  return (
-    <div className="min-w-0 border-b border-line last:border-b-0" data-inspector-segment={segment.kind}>
-      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}
-        className="flex min-h-11 w-full items-center gap-2 rounded-lg px-2 py-2 text-left hover:bg-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
-        <Icon name="chevron" size={12} className={cx("shrink-0 text-ink-3", !open && "-rotate-90")} />
-        <span className="min-w-0 flex-1 break-words">{segmentLabel(segment)}</span>
-        {badge && (
-          <span
-            className="shrink-0 rounded-chip bg-hover-2 px-1.5 py-0.5 text-submeta text-ink-3"
-            title={t(`chat-sessioninsights.inspector_flag_${segment.flag}`)}
-          >
-            {badge}
-          </span>
-        )}
-        <span className="shrink-0 text-right text-submeta tabular-nums text-ink-3">
-          {unavailable
-            ? t("chat-sessioninsights.breakdown_not_reported")
-            : segment.weight === 0
-              ? t("chat-sessioninsights.inspector_unmeasured")
-              : t("chat-sessioninsights.inspector_size", { tokens: formatTokens(segment.tokens) })}
-          {!unavailable && segment.weight > 0 && <span className="block">{formatShare(total > 0 ? (segment.tokens / total) * 100 : 0)}</span>}
-        </span>
-      </button>
-      {preview && <div className="min-w-0 space-y-2 px-2 pb-3" data-inspector-payload>
-        {!lab && <p className="text-submeta text-ink-3">{t(`chat-sessioninsights.inspector_flag_${segment.flag}`)}</p>}
-        {segment.kind === "runtime" && <p className="text-ink-3">{t("chat-sessioninsights.inspector_runtime_missing")}</p>}
-        {segment.kind === "tools" && <p className="text-ink-3">{t("chat-sessioninsights.inspector_tools_missing")}</p>}
-        {preview.text ? <pre className={cx("overflow-y-auto whitespace-pre-wrap break-words rounded-lg bg-inset p-2.5 font-mono text-submeta text-ink [overflow-wrap:anywhere]", lab ? "max-h-56" : "max-h-48")}>{preview.text}</pre>
-          : segment.kind !== "runtime" && <p className="text-ink-3">{t("chat-sessioninsights.inspector_payload_missing")}</p>}
-        {preview.truncated && <p className="text-submeta text-ink-3">{t("chat-sessioninsights.inspector_truncated")}</p>}
-        {segment.itemId && onJumpToItem && <button type="button" onClick={() => onJumpToItem(segment.itemId!)}
-          className="min-h-9 rounded-lg px-2 text-accent hover:bg-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">{t("chat-sessioninsights.inspector_jump")}</button>}
-      </div>}
+function rowScopeTag(s: ContextSegment): string | null {
+  if (s.document && s.bucket === "system_and_rules") return scopeLabel(s);
+  if (s.flag === "INJ" && s.contextKind) {
+    const kindText = injectionKindLabel(s.contextKind);
+    const label = segmentLabel(s);
+    if (kindText && kindText.toLowerCase() !== label.toLowerCase()) return kindText;
+  }
+  return null;
+}
+
+function formatToolSections(segment: ContextSegment): { sections: { label?: string; text: string; isJson: boolean }[]; truncated: boolean } {
+  const rawParts = segment.parts
+    .map(p => ({ role: p.role, text: p.text ?? (p.input ? JSON.stringify(p.input) : "") }))
+    .filter(p => p.text.trim().length > 0);
+  if (!rawParts.length) return { sections: [], truncated: Boolean(segment.truncated) };
+  const multi = rawParts.length > 1;
+  let room = PREVIEW_LIMIT;
+  let truncated = Boolean(segment.truncated);
+  const sections: { label?: string; text: string; isJson: boolean }[] = [];
+  for (const part of rawParts) {
+    if (room <= 0) {
+      truncated = true;
+      break;
+    }
+    const formatted = formatToolPayload(part.text);
+    const clipped = formatted.text.length > room;
+    const text = clipped ? formatted.text.slice(0, room) : formatted.text;
+    room -= text.length;
+    truncated ||= formatted.truncated || clipped;
+    const label = multi && part.role
+      ? t(part.role === "input" ? "chat-sessioninsights.inspector_tool_input" : "chat-sessioninsights.inspector_tool_output")
+      : undefined;
+    sections.push({ label, text, isJson: formatted.isJson });
+  }
+  return { sections, truncated };
+}
+
+function Reader({ segment: s, onJumpToItem }: { segment: ContextSegment; onJumpToItem?: (id: string) => void }) {
+  const { text, truncated } = segmentPreview(s);
+  const server = s.server;
+  const parsedBlock = !server && !s.document && s.flag === "INJ" && text ? parseContextBlock(text) : null;
+  const badge = scopeLabel(s) || (server ? t(server.configured_only ? "chat-sessioninsights.inspector_configured" : "chat-sessioninsights.inspector_tools_and_mcp")
+    : s.flag !== "estimated" ? t(`chat-sessioninsights.inspector_label_${s.flag}`) : null);
+  const injKindChip = s.flag === "INJ" && s.contextKind ? injectionKindLabel(s.contextKind) : null;
+  const contextMetaChips = useMemo(() => {
+    const chips: string[] = [];
+    if (injKindChip && injKindChip !== badge) chips.push(injKindChip);
+    const attrs = parsedBlock?.attrs ?? s.contextAttrs;
+    if (attrs?.from && attrs?.to) chips.push(`${attrs.from} → ${attrs.to}`);
+    if (attrs?.model) chips.push(attrs.model);
+    if (s.document?.description && s.flag === "INJ") chips.push(s.document.description);
+    return chips;
+  }, [injKindChip, badge, parsedBlock, s.contextAttrs, s.document?.description, s.flag]);
+
+  const toolPayload = s.kind === "tool" ? formatToolSections(s) : null;
+  const isMarkdownBody = !server && s.kind !== "tool" && s.kind !== "tools" && s.kind !== "runtime";
+  const bodyText = parsedBlock ? parsedBlock.body : text;
+  const displayTruncated = toolPayload ? toolPayload.truncated : truncated;
+
+  return <div className="mx-auto max-w-3xl space-y-3 text-label [overflow-wrap:anywhere]" data-inspector-payload>
+    <div className="flex flex-wrap items-center gap-1.5 text-submeta text-ink-3">
+      {badge && <span className="rounded-chip bg-hover-2 px-2 py-0.5 text-ink-2">{badge}</span>}
+      {contextMetaChips.map(chip => (
+        <span key={chip} data-inspector-context-chip className="rounded-chip bg-inset px-2 py-0.5 text-ink-2">{chip}</span>
+      ))}
+      {s.tokens > 0 && <span className="tabular-nums">{size(s.tokens)}</span>}
+      {s.itemId && onJumpToItem && <button type="button" onClick={() => onJumpToItem(s.itemId!)}
+        className="ml-auto min-h-8 rounded-lg px-2 text-submeta text-accent hover:bg-hover">{t("chat-sessioninsights.inspector_jump")}</button>}
     </div>
-  );
+    <h3 className="text-meta font-semibold leading-snug text-ink">{segmentLabel(s)}</h3>
+    {s.document?.description && s.flag !== "INJ" && <p className="text-label leading-relaxed text-ink-2">{s.document.description}</p>}
+    {server ? <>
+      <p className="text-submeta text-ink-3">{server.configured_only ? t("chat-sessioninsights.inspector_configured_hint") : counts(s)}</p>
+      {(["eager", "lazy"] as const).map(kind => {
+        const names = server[`${kind}_tool_names`];
+        if (!names?.length) return null;
+        return <section key={kind} className="space-y-1.5">
+          <h4 className="text-submeta font-medium text-ink-2">{t(`chat-sessioninsights.inspector_${kind}`)} · {names.length}</h4>
+          <div className="flex flex-wrap gap-1.5">{names.map(name =>
+            <code key={name} className="rounded-md bg-inset px-2 py-0.5 font-mono text-submeta text-ink-2">{name}</code>)}</div>
+        </section>;
+      })}
+      <p className="text-submeta text-ink-3">{t("chat-sessioninsights.inspector_trim")}</p>
+    </> : toolPayload ? <>
+      {toolPayload.sections.length > 0 ? <div className="space-y-2.5">
+        {toolPayload.sections.map((section, idx) => (
+          <section key={idx} className="space-y-1">
+            {section.label && <h4 className="text-submeta font-medium text-ink-3">{section.label}</h4>}
+            <pre data-inspector-json={section.isJson ? "true" : undefined}
+              className="overflow-x-auto overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-line bg-inset p-3 font-mono text-submeta leading-relaxed text-ink-2 [overflow-wrap:anywhere]">{section.text}</pre>
+          </section>
+        ))}
+      </div> : <p className="text-ink-3">{t("chat-sessioninsights.inspector_payload_missing")}</p>}
+      {displayTruncated && <p className="text-submeta text-ink-3">{t("chat-sessioninsights.inspector_truncated")}</p>}
+    </> : <>
+      {s.kind === "tools" && <p className="text-submeta text-ink-3">{t("chat-sessioninsights.inspector_tools_missing")}</p>}
+      {bodyText ? (
+        isMarkdownBody ? (
+          <div data-inspector-markdown className="rounded-lg border border-line bg-inset/40 px-3.5 py-3 text-ink-2">
+            <MarkdownOnDemand text={bodyText} small compact readOnly />
+          </div>
+        ) : (
+          <pre className="overflow-x-auto whitespace-pre-wrap break-words rounded-lg border border-line bg-inset p-3 font-mono text-submeta leading-relaxed text-ink-2 [overflow-wrap:anywhere]">{bodyText}</pre>
+        )
+      ) : (
+        <p className="text-ink-3">{t(s.kind === "runtime" ? "chat-sessioninsights.inspector_runtime_missing" : "chat-sessioninsights.inspector_payload_missing")}</p>
+      )}
+      {displayTruncated && <p className="text-submeta text-ink-3">{t("chat-sessioninsights.inspector_truncated")}</p>}
+    </>}
+  </div>;
 }
 
-export function ContextInspector({ data, selected, assistant, lab, onSelect, onBack, onJumpToItem }: {
+export function ContextInspector({ data, selected, title, current: currentTokens, model, insights, loading, compact, bar, onSelect, onBack, onJumpToItem }: {
   data: ReturnType<typeof buildContextInspector>;
   selected: InspectorBucketKey;
-  assistant?: boolean;
-  lab?: boolean;
+  title: string;
+  current: number;
+  model?: string;
+  insights: SessionInsights;
+  loading: boolean;
+  compact: ReactNode;
+  bar: (select: (key: InspectorBucketKey) => void) => ReactNode;
   onSelect: (key: InspectorBucketKey) => void;
   onBack: () => void;
   onJumpToItem?: (id: string) => void;
 }) {
-  const bucket = data.buckets.find((b) => b.key === selected) ?? data.buckets[0];
-  const activeKey = bucket?.key ?? selected;
-  const bucketSegments = bucket?.segments ?? [];
-  const topSegments = data.top.filter((segment) =>
-    segment.bucket ? segment.bucket === activeKey : activeKey === "turns_and_outputs",
-  );
-  const topIds = lab ? new Set(topSegments.map((s) => s.id)) : null;
-  const remainingSegments = topIds ? bucketSegments.filter((s) => !topIds.has(s.id)) : bucketSegments;
-  const showTop = topSegments.length > 0 && (!lab || remainingSegments.length > 0);
-  const mapSegments = lab && showTop ? remainingSegments : bucketSegments;
-  const bucketUnavailable = Boolean(bucket?.unavailable);
+  const root = useRef<HTMLDivElement>(null);
+  const tree = useRef<HTMLDivElement>(null);
+  const heading = useId();
+  useModalFocus(root);
+  const [query, setQuery] = useState("");
+  const [choice, setChoice] = useState<{ section: string; id: string }>();
+  const [reading, setReading] = useState(false);
+  const [collapsed, setCollapsed] = useState(() => new Set<string>([
+    ...data.buckets.filter(b => history(b.key) && b.key !== selected).map(b => b.key),
+    "send_order",
+  ]));
+  const filter = query.trim().toLowerCase();
+  const matches = useMemo(() => (s: ContextSegment) => !filter || [segmentLabel(s), scopeLabel(s), rowScopeTag(s), s.document?.description,
+    s.server?.eager_tool_names?.join(" "), s.server?.lazy_tool_names?.join(" "), segmentPreview(s).text]
+    .some(value => value?.toLowerCase().includes(filter)), [filter]);
+  const sections = useMemo(() => {
+    const bucketSections = data.buckets.map(b => {
+      const top = history(b.key) ? data.top.filter(s => s.bucket === b.key && matches(s)) : [];
+      const segments = b.segments.filter(s => !top.includes(s) && matches(s));
+      const count = (b.key === "skills" || b.key === "tools_and_mcp") ? [...top, ...segments].filter(s => s.document || s.server).length : 0;
+      const tok = b.unavailable ? "—" : formatTokens(b.tokens);
+      return {
+        key: b.key as string,
+        bucketKey: b.key,
+        isOrder: false,
+        label: inspectorLabel(b.key),
+        color: inspectorColor(b.key),
+        meta: count > 0 ? `${count} · ${tok}` : tok,
+        top,
+        segments,
+        rows: [...top, ...segments],
+      };
+    });
+    const orderRows = data.sendOrder.filter(matches);
+    const orderSection = {
+      key: "send_order",
+      bucketKey: undefined as InspectorBucketKey | undefined,
+      isOrder: true,
+      label: t("chat-sessioninsights.inspector_view_order"),
+      color: "var(--ink-3)",
+      meta: t("chat-sessioninsights.inspector_order_count", { count: orderRows.length }),
+      top: [] as ContextSegment[],
+      segments: orderRows,
+      rows: orderRows,
+    };
+    return [...bucketSections, orderSection];
+  }, [data, matches]);
+  const current = sections.find(s => s.key === selected);
+  const chosenSection = choice ? sections.find(s => s.key === choice.section) : undefined;
+  const active = (chosenSection && chosenSection.rows.find(s => s.id === choice!.id))
+    || current?.rows[0]
+    || (filter ? sections.find(s => !s.isOrder && s.rows.length)?.rows[0] : undefined);
+  const { context, tokens } = insights;
+  const hit = tokens && formatHitRate(tokens.cacheHitRate);
 
-  return <div className="flex min-h-0 flex-1 flex-col" data-context-inspector>
-    <div className={cx("shrink-0 border-b border-line px-4", lab ? "py-2.5" : "space-y-2 py-3")}>
-      {!lab && (
-        <button type="button" onClick={onBack} className="min-h-9 rounded px-2 text-ink-3 hover:bg-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
-          {t("chat-sessioninsights.inspector_back")}
+  useEffect(() => {
+    if (filter || choice) return;
+    tree.current?.querySelector(`[data-inspector-group="${selected}"]`)?.scrollIntoView?.({ block: "start" });
+  }, [selected, loading, filter, choice]);
+
+  const select = (key: InspectorBucketKey) => {
+    setQuery("");
+    setChoice(undefined);
+    setReading(false);
+    setCollapsed(old => { const next = new Set(old); next.delete(key); return next; });
+    onSelect(key);
+    tree.current?.querySelector(`[data-inspector-group="${key}"]`)?.scrollIntoView?.({ block: "start" });
+  };
+  const row = (s: ContextSegment, sectionKey: string, fallbackKey: InspectorBucketKey, orderIndex?: number) => {
+    const subtitle = segmentExcerpt(s);
+    const scopeTag = rowScopeTag(s);
+    const bucketKey = s.bucket ?? fallbackKey;
+    return <button type="button" data-inspector-segment={s.kind} key={s.id} aria-pressed={active === s}
+      onClick={() => { setChoice({ section: sectionKey, id: s.id }); onSelect(bucketKey); setReading(true); }}
+      className={cx("flex min-h-9 w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left text-label",
+        active === s ? "bg-hover-2 text-ink" : "text-ink-2 hover:bg-hover")}>
+      {orderIndex !== undefined && (
+        <span className="mt-0.5 inline-flex shrink-0 items-center gap-1.5 text-submeta tabular-nums text-ink-3">
+          <span aria-hidden className="size-2 rounded-full" style={{ backgroundColor: inspectorColor(bucketKey) }} />
+          <span className="w-4 text-right">{orderIndex}</span>
+        </span>
+      )}
+      <span className="min-w-0 flex-1">
+        <span className="flex items-center gap-1.5">
+          <span className="min-w-0 truncate font-medium">{segmentLabel(s)}</span>
+          {scopeTag && (
+            <span data-inspector-row-tag className="shrink-0 rounded-chip bg-inset px-1.5 py-0.5 text-submeta font-normal text-ink-3">
+              {scopeTag}
+            </span>
+          )}
+        </span>
+        {subtitle && <span className="mt-0.5 line-clamp-2 text-submeta text-ink-3 [overflow-wrap:anywhere]">{subtitle}</span>}
+      </span>
+      {s.tokens > 0 && <span className="mt-0.5 shrink-0 text-submeta tabular-nums text-ink-3">{formatTokens(s.tokens)}</span>}
+    </button>;
+  };
+
+  return <div ref={root} role="dialog" tabIndex={-1} aria-labelledby={heading} data-context-inspector
+    className="@container absolute inset-0 z-40 flex min-w-0 flex-col overflow-hidden bg-surface text-ink outline-none">
+    <header className="space-y-2.5 border-b border-line px-4 py-3 @min-[44rem]:px-6">
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" data-insights-back onClick={onBack} className="-ml-2 inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-label text-ink-2 hover:bg-hover">
+          <Icon name="chevronLeft" size={15} />{t("chat-sessioninsights.inspector_back")}
         </button>
-      )}
-      <div
-        className={lab ? "flex flex-wrap gap-1.5" : "grid grid-cols-2 gap-1"}
-        role="group"
-        aria-label={t("chat-sessioninsights.breakdown_section")}
-      >
-        {data.buckets.map((b) => {
-          const isSelected = b.key === activeKey;
-          return (
-            <button
-              type="button"
-              key={b.key}
-              aria-pressed={isSelected}
-              onClick={() => onSelect(b.key)}
-              className={cx(
-                "flex items-center gap-1.5 rounded-lg text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent",
-                lab
-                  ? cx(
-                      "min-h-8 max-w-full border px-2 py-1 text-submeta transition-colors",
-                      isSelected ? "border-line-strong bg-hover-2 font-medium text-ink" : "border-transparent text-ink-3 hover:bg-hover hover:text-ink",
-                    )
-                  : cx(
-                      "min-h-11 px-2 py-1",
-                      isSelected ? "bg-hover-2 font-medium" : "text-ink-3 hover:bg-hover",
-                    ),
-              )}
-            >
-              <span aria-hidden className="size-2 shrink-0 rounded-full" style={{ backgroundColor: inspectorColor(b.key, lab) }} />
-              <span className="min-w-0 truncate" title={inspectorLabel(b.key)}>{inspectorLabel(b.key)}</span>
-            </button>
-          );
-        })}
+        <h2 id={heading} className="text-meta font-semibold">{t("chat-sessioninsights.inspector_title")}</h2>
+        <span className="min-w-0 flex-1 truncate text-label text-ink-3">{title}</span>
+        {model && <span className="max-w-40 truncate rounded-chip bg-inset px-2 py-0.5 text-submeta text-ink-2">{model}</span>}
+        <input type="search" value={query} onChange={e => { setQuery(e.target.value); setReading(false); }}
+          aria-label={t("chat-sessioninsights.inspector_search")} placeholder={t("chat-sessioninsights.inspector_search")}
+          className="min-h-8 min-w-0 flex-auto rounded-lg border border-line bg-inset px-2.5 text-label @min-[56rem]:max-w-64" />
+        {compact}
       </div>
-    </div>
-    <div className="min-h-0 overflow-y-auto overscroll-contain px-4 py-3" key={activeKey}>
-      {!lab && <h3 className="font-medium">{inspectorLabel(activeKey)}</h3>}
-      <p className={cx("text-submeta text-ink-3", lab ? "mb-2.5" : "my-2")}>
-        {t(lab ? "chat-sessioninsights.inspector_scope_short" : "chat-sessioninsights.inspector_scope")}
-      </p>
-      {bucketUnavailable && (
-        <p className="mb-2.5 rounded-lg bg-inset px-2.5 py-2 text-submeta text-ink-3" data-inspector-unavailable>
-          {t("chat-sessioninsights.inspector_unavailable")}
-        </p>
-      )}
-      {showTop && <section className="mb-3 rounded-lg bg-inset p-2" data-inspector-top>
-        <h4 className="mb-1 px-1 font-medium">{t("chat-sessioninsights.inspector_top")}</h4>
-        {topSegments.map((segment) => (
-          <Segment
-            key={segment.id}
-            segment={segment}
-            total={bucket?.tokens ?? 0}
-            assistant={assistant}
-            lab={lab}
-            unavailable={bucketUnavailable}
-            onJumpToItem={onJumpToItem}
-          />
-        ))}
-      </section>}
-      {bucket && mapSegments.length > 0 && (
-        <div className="border-l-2 border-line pl-2" data-inspector-map>
-          {mapSegments.map((segment) => (
-            <Segment
-              key={segment.id}
-              segment={segment}
-              total={bucket.tokens}
-              assistant={assistant}
-              lab={lab}
-              unavailable={bucketUnavailable}
-              onJumpToItem={lab ? onJumpToItem : undefined}
-            />
-          ))}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-submeta tabular-nums text-ink-3">
+        <div className="min-w-32 flex-1 basis-full @min-[44rem]:basis-32">
+          {bar(select)}
         </div>
-      )}
-      {!bucketSegments.length && (
-        <p className="py-3 text-ink-3">{t("chat-sessioninsights.inspector_empty")}</p>
-      )}
-      {data.limited && <p className="mt-2 text-submeta text-ink-3">{t("chat-sessioninsights.inspector_limited")}</p>}
+        {context && <span className="font-medium text-ink">{formatTokens(context.tokens)} / {formatTokens(context.window)} ({context.used}%)</span>}
+        {!context && currentTokens > 0 && <span>{t("context.current_tokens", { tokens: formatTokens(currentTokens) })}</span>}
+        {hit && <span>{t("chat-sessioninsights.cache_hit_rate")} {hit}</span>}
+        {tokens && <span>{t("chat-sessioninsights.tokens_section")} {formatTokens(tokens.total)}</span>}
+      </div>
+    </header>
+    <div className="flex min-h-0 flex-1">
+      <div ref={tree} data-inspector-tree className={cx("w-full overflow-y-auto overscroll-contain p-3 @min-[44rem]:block @min-[44rem]:w-[34%] @min-[44rem]:min-w-72 @min-[44rem]:max-w-sm @min-[44rem]:border-r @min-[44rem]:border-line", reading && "hidden")}>
+        {loading && <p role="status" className="px-2 py-1 text-submeta text-ink-3">{t("chat-sessioninsights.inspector_loading")}</p>}
+        {sections.map(b => {
+          if (filter && !b.rows.length) return null;
+          const open = !collapsed.has(b.key) || (Boolean(filter) && !b.isOrder);
+          return <section
+            key={b.key}
+            data-inspector-group={b.bucketKey}
+            data-inspector-order-group={b.isOrder ? "" : undefined}
+            className={cx("mb-1.5", b.isOrder && "mt-2 border-t border-line pt-2")}
+          >
+            <button type="button" aria-expanded={open} disabled={Boolean(filter) && !b.isOrder} onClick={() => {
+              if (!open) {
+                if (b.bucketKey) select(b.bucketKey);
+                else setCollapsed(old => { const next = new Set(old); next.delete(b.key); return next; });
+              } else {
+                setCollapsed(old => new Set(old).add(b.key));
+              }
+            }} className="flex min-h-9 w-full items-center gap-2 rounded-lg px-2 text-left text-label font-semibold hover:bg-hover">
+              <Icon name="chevron" size={12} className={cx("shrink-0 text-ink-3", !open && "-rotate-90")} />
+              <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: b.color }} />
+              <span className="min-w-0 flex-1 truncate">{b.label}</span>
+              <span className="shrink-0 text-submeta font-normal tabular-nums text-ink-3">{b.meta}</span>
+            </button>
+            {open && <div className="pl-3" data-inspector-order-list={b.isOrder ? "" : undefined}>
+              {b.top.length > 0 && <div data-inspector-top>
+                <p className="px-2.5 py-1 text-submeta text-ink-3">{t("chat-sessioninsights.inspector_top")}</p>
+                {b.top.map(s => row(s, b.key, b.bucketKey ?? selected))}
+              </div>}
+              {b.segments.map((s, index) => <div key={`${b.key}-${s.id}`}>
+                {!b.isOrder && s.document && s.document.scope !== b.segments[index - 1]?.document?.scope &&
+                  <p className="px-2.5 py-1 text-submeta font-medium text-ink-3">{scopeLabel(s)}</p>}
+                {row(s, b.key, b.bucketKey ?? selected, b.isOrder ? index + 1 : undefined)}
+              </div>)}
+              {!loading && !b.rows.length && <p className="px-2.5 pb-2 text-submeta text-ink-3">{t("chat-sessioninsights.inspector_empty")}</p>}
+            </div>}
+          </section>;
+        })}
+        {filter && !active && <p className="p-3 text-label text-ink-3">{t("chat-sessioninsights.inspector_no_results")}</p>}
+        {data.limited && <p className="p-2 text-submeta text-ink-3">{t("chat-sessioninsights.inspector_limited")}</p>}
+        <p className="p-2 text-submeta text-ink-3">{t("chat-sessioninsights.inspector_scope")}</p>
+      </div>
+      <div key={active?.id} data-inspector-reader className={cx("min-w-0 flex-1 overflow-y-auto overscroll-contain p-4 @min-[44rem]:block @min-[44rem]:p-6", !reading && "hidden")}>
+        <button type="button" onClick={() => setReading(false)} className="mb-3 inline-flex min-h-8 items-center text-label text-accent @min-[44rem]:hidden">
+          <Icon name="chevronLeft" size={14} />{t("chat-sessioninsights.breakdown_section")}
+        </button>
+        {active ? <Reader segment={active} onJumpToItem={onJumpToItem} />
+          : <p className="text-label text-ink-3">{t(loading ? "chat-sessioninsights.inspector_loading" : filter ? "chat-sessioninsights.inspector_no_results" : "chat-sessioninsights.inspector_empty")}</p>}
+      </div>
     </div>
   </div>;
 }

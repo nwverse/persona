@@ -25,9 +25,10 @@ import (
 	"github.com/nwverse/persona/server/internal/errreport/nodeerrors"
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/machineops"
 	"github.com/nwverse/persona/server/internal/mcpserver"
 	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/node/machineops"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodecmd/commandport"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -111,6 +112,9 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 	case ossandbox.Command:
 		stop()
 		return true, ossandbox.Run(rest)
+	case nodekit.VisitorRunCommand:
+		stop()
+		os.Exit(nodekit.RunVisitor(rest, os.Stderr))
 	case sandbox.AgentExecCommand:
 		stop()
 		return true, sandbox.RunAgentExec(rest)
@@ -159,6 +163,8 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		os.Exit(scriptcli.FileSession(ctx, rest, os.Stdout, os.Stderr))
 	case "quiet-send":
 		os.Exit(scriptcli.QuietSend(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
+	case "daemon-alert":
+		os.Exit(scriptcli.DaemonAlert(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
 	case "decision":
 		os.Exit(scriptcli.Decision(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
 	case "ops":
@@ -261,8 +267,13 @@ func runNode(ctx context.Context, args []string, b Build) error {
 	// Serving itself, it starts children: whatever a parent that exec'd into it left is reaped first, as the resident
 	// node does above. A relay starts none, so it skips the scan.
 	osproc.ReapInherited()
+	// When the hub drops an SSH session, the stdio node's stderr pipe closes while shutdown is still stopping
+	// companion runners and cleanup hooks. Handling SIGPIPE via signal.Notify (not signal.Ignore) turns broken-pipe
+	// stderr writes into EPIPE instead of killing the process, while exec'd children keep the default SIGPIPE behavior.
+	stopSIGPIPE := handleStdioSIGPIPE()
+	defer stopSIGPIPE()
 	nodeerrors.Report(b.Version) // its error lines become error reports for the manager (internal/errreport/nodeerrors)
-	n, err := node.New(b.Version, bindMachineProbes, bindTelemetryRelay, bindStopLoss)
+	n, err := node.New(b.Version, node.WithCodexUsageCLI(node.SystemCodexUsageCLI), bindMachineProbes, bindTelemetryRelay, bindStopLoss)
 	if err != nil {
 		return err
 	}
@@ -272,13 +283,23 @@ func runNode(ctx context.Context, args []string, b Build) error {
 	defer telemetry.StartNode(b.Version, telemetry.HubBlock(identity.HomeDir()), log.Printf).Stop()
 	// A resident node that starts later (a Mac's at the desktop sign-in, or one a deploy restarted) takes the
 	// connection over once that cuts no work: this one then ends cleanly, and the hub's next is relayed there.
-	local := node.DefaultLocalConfig()
+	local := standaloneLocalConfig(log.Default(), node.StartClaudePlugin)
 	n.ResidentSocket = local.AttachPath
-	if err = node.ServeStandalone(ctx, n, local, os.Stdin, os.Stdout); stdioEndedClean(ctx, err) {
+	if err = serveStandalone(ctx, n, local, os.Stdin, os.Stdout); stdioEndedClean(ctx, err) {
 		err = nil
 	}
 	stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	n.StopUnusedHerdr(stop) // a herdr it started and nobody used does not outlive it (#10114)
 	return err
+}
+
+var serveStandalone = node.ServeStandalone
+
+func standaloneLocalConfig(logger *log.Logger, startPlugin func(context.Context, *log.Logger)) node.LocalConfig {
+	local := node.DefaultLocalConfig()
+	if startPlugin != nil {
+		local.OnStandaloneClaimed = func(ctx context.Context) { startPlugin(ctx, logger) }
+	}
+	return local
 }

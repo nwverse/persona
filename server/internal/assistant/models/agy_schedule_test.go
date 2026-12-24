@@ -65,7 +65,7 @@ func TestAgyProfileFallbackOrderAndRevalidation(t *testing.T) {
 	} {
 		profiles.PoolMode = test.mode
 		row := proto.Session{Launcher: current.Launcher, TurnError: "failed", TurnErrorKind: test.kind}
-		got := component.LimitFallbackOrder(t.Context(), current, configured, test.kind == proto.TurnErrorUsageLimit, false, 8, nil)
+		got := component.LimitFallbackOrder(t.Context(), current, configured, test.kind == proto.TurnErrorUsageLimit)
 		if !slices.Equal(got, test.expected) {
 			t.Errorf("%s %s: order %v, want %v", test.mode, test.kind, got, test.expected)
 		}
@@ -86,7 +86,7 @@ func TestAgyProfileFallbackOrderAndRevalidation(t *testing.T) {
 			row := proto.Session{Launcher: current.Launcher, TurnError: "failed", TurnErrorKind: kind}
 			for _, saved := range [][]string{{"claude"}, {"claude", "agy@home"}} {
 				setSettings(t, component, func(settings *rootSettings) { settings.LimitFallbacks = saved })
-				got := component.LimitFallbackOrder(t.Context(), current, saved, false, false, 8, nil)
+				got := component.LimitFallbackOrder(t.Context(), current, saved, false)
 				if !slices.Equal(got, saved) {
 					t.Errorf("%s %s: order %v, want %v", mode, kind, got, saved)
 				}
@@ -108,30 +108,23 @@ func TestAgyProfileTimeoutDoesNotEnableAutonomousFallback(t *testing.T) {
 	host.setDevsT5(devices)
 	node.call = func(string, json.RawMessage) (any, error) { return nil, context.DeadlineExceeded }
 	current := ConversationExecution{Machine: "l4", Launcher: "agy"}
-	available := func(context.Context) ([]proto.Launcher, error) {
-		t.Fatal("profile timeout triggered autonomous launcher discovery")
-		return nil, nil
-	}
-	if got := component.LimitFallbackOrder(t.Context(), current, nil, true, true, 8, available); len(got) != 0 {
+	if got := component.LimitFallbackOrder(t.Context(), current, nil, true); len(got) != 0 {
 		t.Fatalf("unexpected fallback on timeout: %v", got)
 	}
 }
 
-func TestLimitFallbackAutonomousNativeAgy(t *testing.T) {
+func TestLimitFallbackNativeAgyRequiresNamedBackup(t *testing.T) {
 	component, host := launcherHealthHub(t)
 	devices := newFleetDevsT5()
 	node := devices.add("l4", "l4")
 	host.setDevsT5(devices)
-	available := func(context.Context) ([]proto.Launcher, error) {
-		return []proto.Launcher{{Name: "agy"}, {Name: "agy@work"}, {Name: "claude"}}, nil
-	}
 	for _, profiles := range [][]assistantwire.AgyProfileView{nil, {{Launcher: "agy"}}} {
 		node.call = func(string, json.RawMessage) (any, error) {
 			return assistantwire.AgyProfiles{PoolMode: assistantwire.AgyPoolExplicit, Profiles: profiles}, nil
 		}
 		current := ConversationExecution{Machine: "l4", Launcher: "agy"}
-		if got := component.LimitFallbackOrder(t.Context(), current, nil, true, true, 8, available); !slices.Equal(got, []string{"claude"}) {
-			t.Fatalf("native AGY lost autonomous fallback: %v", got)
+		if got := component.LimitFallbackOrder(t.Context(), current, nil, true); len(got) != 0 {
+			t.Fatalf("native AGY acquired an unconfigured backup: %v", got)
 		}
 	}
 }
@@ -197,5 +190,64 @@ func TestAgyScheduleUsesHeadroomThenConcurrencyThenPriority(t *testing.T) {
 	}
 	if !slices.Equal(names, []string{"agy@first", "agy@later", "agy@busy", "agy@low", "agy@unknown"}) {
 		t.Fatalf("dispatch order: %v", names)
+	}
+}
+
+func TestLimitFallbackStillAllowedSameLauncherOtherModel(t *testing.T) {
+	component, _ := launcherHealthHub(t)
+	ctx := t.Context()
+	current := ConversationExecution{Machine: "server", Launcher: "claude", Model: "model-a"}
+	row := proto.Session{Launcher: "claude", TurnErrorKind: proto.TurnErrorUsageLimit}
+	chain := StoredLauncher{ManagedLauncher: proto.ManagedLauncher{
+		Name: "mchain", Kind: proto.KindFallback,
+		Fallbacks: []proto.FallbackTarget{
+			{Provider: "launcher.claude", Model: "model-a"},
+			{Provider: "launcher.claude", Model: "model-b"},
+		},
+	}}
+	ctxWithChain := WithManagedSnapshot(ctx, []StoredLauncher{chain})
+	for _, tc := range []struct {
+		name  string
+		ctx   context.Context
+		saved []string
+		from  ConversationExecution
+		to    ConversationExecution
+		want  bool
+	}{
+		{"explicit same launcher other model", ctx, []string{"claude"}, current, ConversationExecution{Machine: "server", Launcher: "claude", Model: "model-b"}, true},
+		{"explicit same launcher same model", ctx, []string{"claude"}, current, current, false},
+		{"other launcher configured", ctx, []string{"codex"}, current, ConversationExecution{Machine: "server", Launcher: "claude", Model: "model-b"}, false},
+		{"chain forward same launcher", ctxWithChain, []string{"mchain"}, current, ConversationExecution{Machine: "server", Launcher: "claude", Model: "model-b"}, true},
+		{"chain backward same launcher", ctxWithChain, []string{"mchain"}, ConversationExecution{Machine: "server", Launcher: "claude", Model: "model-b"}, current, false},
+		{"chain unlisted model", ctxWithChain, []string{"mchain"}, current, ConversationExecution{Machine: "server", Launcher: "claude", Model: "model-c"}, false},
+	} {
+		setSettings(t, component, func(s *rootSettings) { s.LimitFallbacks = tc.saved })
+		allowed, known := component.LimitFallbackStillAllowed(tc.ctx, tc.from, tc.to, row)
+		if !known || allowed != tc.want {
+			t.Errorf("%s: got (%v, %v), want (%v, true)", tc.name, allowed, known, tc.want)
+		}
+	}
+}
+
+func TestStoredLaunchersNilAndUninitialized(t *testing.T) {
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name string
+		c    *Component
+	}{
+		{"nil receiver", nil},
+		{"zero component", &Component{}},
+		{"nil host", New(nil)},
+	} {
+		if got := tc.c.StoredLaunchers(ctx); len(got) != 0 {
+			t.Errorf("%s: StoredLaunchers = %v, want empty", tc.name, got)
+		}
+		if got, known := tc.c.StoredLaunchersKnown(ctx); len(got) != 0 || !known {
+			t.Errorf("%s: StoredLaunchersKnown = (%v, %v), want (nil, true)", tc.name, got, known)
+		}
+	}
+	snap := []StoredLauncher{{ManagedLauncher: proto.ManagedLauncher{Name: "snap"}}}
+	if got, known := (*Component)(nil).StoredLaunchersKnown(WithManagedSnapshot(ctx, snap)); !known || len(got) != 1 || got[0].Name != "snap" {
+		t.Errorf("nil receiver with snapshot = (%v, %v), want snap", got, known)
 	}
 }

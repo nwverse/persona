@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -174,7 +175,7 @@ func TestInputPreviewsWithHighlightsSupportsNonUserTurns(t *testing.T) {
 	items := []proto.Item{
 		{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Ordinary question"},
 		{ID: "a1#0", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "Ordinary answer"},
-		{ID: "sup#0", Seq: 3, Role: "user", Kind: proto.KindText, Source: &proto.MessageSource{Kind: proto.SourceSupervision, Title: "Release review"}, Text: "Verify release"},
+		{ID: "sup#0", Seq: 3, TS: time.Unix(100, 0).UTC(), Role: "user", Kind: proto.KindText, Source: &proto.MessageSource{Kind: proto.SourceSupervision, Title: "Release review"}, Text: "Verify release"},
 		{ID: "a2#0", Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "Release accepted with PR #99."},
 	}
 	refs := []proto.UserInputRef{{ID: "sup#0", Seq: 3}}
@@ -186,7 +187,10 @@ func TestInputPreviewsWithHighlightsSupportsNonUserTurns(t *testing.T) {
 	}
 	// With highlights: explicitly requested non-user turn returns title + answer excerpt.
 	hi := UserInputPreviewsForWithHighlights(items, refs)
-	want := []proto.UserInputPosition{{ID: "sup#0", Seq: 3, Preview: "Release review", Answer: "Release accepted with PR #99."}}
+	want := []proto.UserInputPosition{{ID: "sup#0", Seq: 3, TS: items[2].TS, Preview: "Release review", Answer: "Release accepted with PR #99."}}
+	if projected := NavigationInputPreviews(navigationTestRows(items), refs, true); !slices.EqualFunc(projected, want, proto.UserInputPosition.Equal) {
+		t.Fatalf("projected highlighted previews: %+v, want %+v", projected, want)
+	}
 	if !reflect.DeepEqual(hi, want) {
 		t.Fatalf("highlighted previews:\ngot:  %+v\nwant: %+v", hi, want)
 	}
@@ -234,6 +238,48 @@ func TestWrappedSupervisionTimelineHighlights(t *testing.T) {
 			}
 			if len(got) != 1 || !reflect.DeepEqual(got[0].Marks, want) {
 				t.Fatalf("highlights = %+v, want one turn with %v", got, want)
+			}
+		})
+	}
+}
+
+func TestSupervisionPromotionMatchesSupervisionUserAction(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		tool    string
+		input   string
+		result  string
+		visible bool
+	}{
+		{"urgent call", "mcp__persona__urgent_call", `{}`, "Urgent alert sent.", true},
+		{"accepted review plain text", "mcp__persona__task_review", `{"verdict":"accepted"}`, "Accepted.", true},
+		{"accepted review user_check", "mcp__persona__task_review", `{"verdict":"accepted","user_check":true}`, `{"background":true,"message":"Accepted."}`, true},
+		{"internal accepted review", "mcp__persona__task_review", `{"verdict":"accepted"}`, `{"background":true,"message":"Accepted."}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items := []proto.Item{
+				{ID: "wake", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Check the work.", Source: &proto.MessageSource{Kind: proto.SourceSupervision}},
+				{Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "call", ToolName: tc.tool, ToolInput: json.RawMessage(tc.input)},
+				{Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "call", Text: tc.result},
+				{Seq: 4, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "finish", ToolName: "supervision_finish"},
+				{Seq: 5, Role: "user", Kind: proto.KindToolResult, ToolUseID: "finish", Text: `{"visibility":"silent"}`},
+			}
+			got := UserInputPositionsWithHighlights(items, true, nil, []string{"wake"})
+			compact := NewCompactHighlightIndex(nil, []string{"wake"})
+			compact.Add(items[:2])
+			compact.Add(items[2:])
+			if indexed := compact.Index("history").Inputs; !slices.EqualFunc(indexed, got, proto.UserInputPosition.Equal) {
+				t.Fatalf("streaming highlights = %+v, want %+v", indexed, got)
+			}
+			if !tc.visible {
+				if len(got) != 0 {
+					t.Fatalf("internal round must stay hidden: %+v", got)
+				}
+				return
+			}
+			want := []string{proto.MarkStarred}
+			if len(got) != 1 || !reflect.DeepEqual(got[0].Marks, want) {
+				t.Fatalf("highlights = %+v, want one promoted turn with %v", got, want)
 			}
 		})
 	}

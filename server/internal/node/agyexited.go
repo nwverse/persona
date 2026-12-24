@@ -3,7 +3,8 @@ package node
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyinput"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -90,9 +91,12 @@ func (n *Node) projectAgyExits(list []proto.Session, terminalCapabilities bool, 
 			if panes == nil {
 				panes = n.agyLivePanes()
 			}
-			if _, inPane := panes[conversation]; !inPane && !n.runtimes.agyCompanionOwnsWrite(conversation, now, now) &&
-				!n.agyOutsideReachable(conversation) {
-				agyInTerminalRow(s)
+			if _, inPane := panes[conversation]; !inPane && !n.runtimes.agyCompanionOwnsWrite(conversation, now, now) {
+				if n.agyOutsideReachable(conversation) {
+					agyinput.ClearModelControls(s)
+				} else {
+					agyInTerminalRow(s)
+				}
 			}
 			continue
 		}
@@ -178,6 +182,7 @@ func agyInTerminalRow(s *proto.Session) {
 	}
 	caps.Send, caps.Interrupt = false, false
 	s.Capabilities, s.ReadOnlyReason = &caps, proto.ReadOnlyAgyTerminal
+	agyinput.ClearModelControls(s)
 }
 
 // agyAtRest: the companion lists the row as not running (done, idle, or a state it cannot tell).

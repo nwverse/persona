@@ -9,8 +9,8 @@ Subcommands:
   prune                apply the retention policy and drop data no snapshot uses
   copy-offsite         copy new snapshots to the S3-compatible repository, then apply the same retention there
   daily                dr-daily, prune and copy-offsite in turn
-  check [--offsite]    read back a sample of the repository's data
-  drill [...]          restore the latest snapshots into scratch space and check them
+  check [--offsite]    read back a sample of the repository's data, then of the off-site copy (--offsite: only the copy)
+  drill [...]          restore the latest snapshots into scratch space and check them (--offsite: from the copy)
   status [--json]      the last results; exits 1 when the hourly backup is stale or failing
 
 restic does the deduplication, compression, encryption and retention. This script decides what goes in, keeps the
@@ -115,6 +115,7 @@ CLASSIFICATION: dict[str, object] = {
     "todo_bindings": KEEP,
     "agy_hooks_opt_out": KEEP,
     "cursor_hooks_opt_out": KEEP,
+    "cursor_usage_opt_out": KEEP,
     "phone_screen": KEEP,
     "node_daemons": KEEP,
     "managed_agents": KEEP,
@@ -126,6 +127,7 @@ CLASSIFICATION: dict[str, object] = {
     # Programs, caches and generated files.
     "active_web": Skip("web/", REBUILT),
     "installed_program_directory": Skip("bin/", REBUILT),
+    "manager_programs": Skip("managers/*/bin/", REBUILT),
     "previous_web": Skip("web.prev/", REBUILT),
     "deployed_web_previous": Skip("web.old/", REBUILT),
     "client_apps": Skip("apps/", REBUILT),
@@ -134,18 +136,23 @@ CLASSIFICATION: dict[str, object] = {
     "docker_other": Skip("docker/*", REBUILT),
     "runtime_cache": Skip("cache/", REBUILT),
     "extension_cache": Skip("extensions/cache/", REBUILT),
+    "extension_machine_tools": Skip("extensions/machine-tools/", REBUILT),
     "legacy_extension_cache": Skip("plugins/cache/", REBUILT),
+    "legacy_extension_machine_tools": Skip("plugins/machine-tools/", REBUILT),
     "health_catalog": Skip("health-assets/catalog/", REBUILT),
     "manager_health_catalog": Skip("managers/*/health-assets/catalog/", REBUILT),
     "manager_cache": Skip("managers/*/cache/", REBUILT),
     "manager_extension_cache": Skip("managers/*/extensions/cache/", REBUILT),
+    "manager_extension_machine_tools": Skip("managers/*/extensions/machine-tools/", REBUILT),
     "manager_legacy_extension_cache": Skip("managers/*/plugins/cache/", REBUILT),
+    "manager_legacy_extension_machine_tools": Skip("managers/*/plugins/machine-tools/", REBUILT),
     "node_runtime_packages": Skip("runtime-packages/", REBUILT),
     "assistant_bin": Skip("assistant-bin/", REBUILT),
     "assistant_bins": Skip("assistant-bins/", REBUILT),
     "generated_launcher_settings": Skip("launcher-settings/", REBUILT),
     "agent_plugin": Skip("agent-plugin/", REBUILT),
     "node_mcp_allow_config": Skip("mcp-allow-*.json", REBUILT),
+    "node_op_guard": Skip("op-guard/", REBUILT),  # the hub sends the owner's choice again when the node connects
     "agent_claude_hooks": Skip("claude-hooks/", REBUILT),
     "agent_claude_settings": Skip("claude-settings.json", REBUILT),
     "claude_live_replies": Skip("claude-live-replies/", REBUILT),
@@ -173,8 +180,12 @@ CLASSIFICATION: dict[str, object] = {
     "locks": Skip("*.lock", PROCESS),
     "run_markers": Skip("*.run", PROCESS),
     "node_attach": Skip("node-attach.*", PROCESS),
+    "manager_node_attach": Skip("managers/*/node-attach.*", PROCESS),
+    "manager_node_sockets": Skip("managers/*/*.sock", PROCESS),
+    "manager_runtime_processes": Skip("managers/*/run/", PROCESS),
     "runtime_pipe": Skip("runtime.pipe", PROCESS),
     "runtime_pipe_staging": Skip("runtime.pipe.tmp-*", PROCESS),
+    "host_pressure_snapshot": Skip(".heavy-disk-pressure.json*", PROCESS),
     "hub_config_staging": Skip("hub.json.tmp-*", PROCESS),
     "container_config_staging": Skip("hub.json.new", PROCESS),
     "portable_backup_staging": Skip(".persona-backup-stage-*/", PROCESS),
@@ -182,6 +193,7 @@ CLASSIFICATION: dict[str, object] = {
     "node_package_publication": Skip(".node-packages.*/", PROCESS),
     "deployed_web_staging": Skip("web.new/", PROCESS),
     "knowledge_lock": Skip(".lock", PROCESS, "knowledge"),
+    "knowledge_heavy_disk_lock": Skip(".heavy-disk.lock", PROCESS, "knowledge"),
     # Diagnostics.
     "manager_logs": Skip("managers/*/manager.log*", LOGS),
     "runtime_logs": Skip("logs/", LOGS),
@@ -223,6 +235,7 @@ CLASSIFICATION: dict[str, object] = {
     "node_plugins": Skip("node-plugins/", DEVICE),
     "node_usage": Skip("usage/", DEVICE),
     "node_sandbox_status": Skip("agent-sandbox-status.json", DEVICE),
+    "node_fold_grants": Skip("fold-grants.json", DEVICE),
     "codex_start": Skip("codex-start-*/", DEVICE),
     "desktop_seen": Skip("desktop-seen.json", DEVICE),
     "agy_proxy": Skip("agy-proxy", DEVICE),
@@ -243,6 +256,11 @@ CLASSIFICATION: dict[str, object] = {
     "worker_report_outbox": Skip("report-outbox/", QUEUE),
     "node_spool": Skip("node-spool.jsonl*", QUEUE),
     "node_owner_lines": Skip("owner-lines.json*", QUEUE),
+    "manager_node_spool": Skip("managers/*/node-spool.jsonl*", QUEUE),
+    "manager_node_owner_lines": Skip("managers/*/owner-lines.json*", QUEUE),
+    "manager_worker_report_outbox": Skip("managers/*/report-outbox/", QUEUE),
+    "manager_start_requests": Skip("managers/*/start-requests/", QUEUE),
+    "manager_finished_terminal_tails": Skip("managers/*/finished-terminal-tails/", QUEUE),
     # Privacy.
     "meeting_audio": Skip("recordings/*/attachments/audio/", PRIVACY, "knowledge"),
 }
@@ -574,7 +592,36 @@ def is_within(child: Path, parent: Path) -> bool:
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Running restic
+# Running restic (with automatic low-priority I/O & CPU throttling outside systemd)
+
+
+def in_systemd_scope(env: dict[str, str] | None = None) -> bool:
+    """Return True when running inside a systemd unit/scope that already governs scheduling priority."""
+    source = os.environ if env is None else env
+    return bool(source.get("INVOCATION_ID", "").strip())
+
+
+def low_priority_prefix(env: dict[str, str] | None = None) -> list[str]:
+    """Build ['ionice', '-c3', 'nice', '-n', '19'] (using available tools) when running outside systemd."""
+    if in_systemd_scope(env):
+        return []
+    prefix: list[str] = []
+    ionice = shutil.which("ionice")
+    if ionice:
+        prefix.extend([ionice, "-c3"])
+    nice = shutil.which("nice")
+    if nice:
+        prefix.extend([nice, "-n", "19"])
+    return prefix
+
+
+def wrap_low_priority(cmd: list[str], env: dict[str, str] | None = None) -> list[str]:
+    """Prefix a heavy I/O or compression command with ionice/nice outside systemd without double-wrapping."""
+    if not cmd:
+        return list(cmd)
+    if Path(cmd[0]).name in ("ionice", "nice"):
+        return list(cmd)
+    return [*low_priority_prefix(env), *cmd]
 
 
 class Runner:
@@ -599,7 +646,7 @@ class Runner:
 
     def args(self, *rest: str) -> list[str]:
         options = list(self.offsite.options) if self.offsite else []
-        return [self.cfg.restic, *options, *rest]
+        return wrap_low_priority([self.cfg.restic, *options, *rest])
 
     def redact(self, text: str) -> str:
         for secret in self.secrets:
@@ -739,8 +786,8 @@ def recorded(name: str):
                     print(f"{name}: failed: {exc}", file=sys.stderr, flush=True)
                     record(cfg, name, started, str(exc))
                     return 1
-            skipped = isinstance(details, dict) and details.pop("_skipped", False)
-            record(cfg, name, started, None, details if isinstance(details, dict) else None, skipped=bool(skipped))
+                skipped = isinstance(details, dict) and details.pop("_skipped", False)
+                record(cfg, name, started, None, details if isinstance(details, dict) else None, skipped=bool(skipped))
             print(f"{name}: {'skipped' if skipped else 'ok'} in {time.monotonic() - started:.0f}s", flush=True)
             return 0
 
@@ -849,8 +896,10 @@ def cmd_dr_daily(cfg: Config, args: argparse.Namespace) -> dict:
     staging.mkdir(mode=0o700)
     try:
         archive = staging / DR_ARCHIVE_NAME
-        proc = subprocess.run([cfg.personad, "dr", "backup", "--home", str(cfg.persona_home), "--output", str(archive),
-                               "--key-file", str(cfg.dr_key_file), "--json"], text=True, capture_output=True)
+        proc = subprocess.run(
+            wrap_low_priority([cfg.personad, "dr", "backup", "--home", str(cfg.persona_home), "--output", str(archive),
+                               "--key-file", str(cfg.dr_key_file), "--json"]),
+            text=True, capture_output=True)
         if proc.returncode != 0:
             raise BackupError(f"personad dr backup exited {proc.returncode}: {(proc.stderr or '').strip()[-800:]}")
         size = archive.stat().st_size
@@ -908,21 +957,42 @@ def cmd_daily(cfg: Config, args: argparse.Namespace) -> int:
     return max(codes)
 
 
+def cmd_check(cfg: Config, args: argparse.Namespace) -> int:
+    """The primary repository, then the off-site copy when one is configured; `--offsite` checks only the copy."""
+    if args.offsite:
+        return check_offsite(cfg, args)
+    return max(check_primary(cfg, args), check_offsite(cfg, args))
+
+
 @recorded("check")
-def cmd_check(cfg: Config, args: argparse.Namespace) -> dict:
+def check_primary(cfg: Config, args: argparse.Namespace) -> dict:
     restic_version(cfg)
-    offsite = load_offsite(cfg) if args.offsite else None
-    if args.offsite and offsite is None:
-        raise BackupError("the off-site copy is not configured")
+    Runner(cfg).run("check", f"--read-data-subset={cfg.check_subset}", "--retry-lock", "30m")
+    return {"repository": "primary", "read_data_subset": cfg.check_subset}
+
+
+@recorded("check-offsite")
+def check_offsite(cfg: Config, args: argparse.Namespace) -> dict:
+    """Also catches packs that went missing in the bucket (a lifecycle rule, a mistaken delete)."""
+    offsite = load_offsite(cfg)
+    if offsite is None:
+        if args.offsite:
+            raise BackupError("the off-site copy is not configured")
+        print("check-offsite: the off-site copy is not configured", flush=True)
+        return {"_skipped": True}
+    restic_version(cfg)
     Runner(cfg, offsite).run("check", f"--read-data-subset={cfg.check_subset}", "--retry-lock", "30m")
-    return {"repository": "offsite" if offsite else "primary", "read_data_subset": cfg.check_subset}
+    return {"repository": "offsite", "read_data_subset": cfg.check_subset}
 
 
 @recorded("drill")
 def cmd_drill(cfg: Config, args: argparse.Namespace) -> dict:
     restic_version(cfg)
-    runner = Runner(cfg)
-    details: dict[str, object] = {}
+    offsite = load_offsite(cfg) if args.offsite else None
+    if args.offsite and offsite is None:
+        raise BackupError("the off-site copy is not configured")
+    runner = Runner(cfg, offsite)
+    details: dict[str, object] = {"repository": "offsite" if offsite else "primary"}
     scratch_parent = expand(args.scratch) if args.scratch else private_dir(cfg)
     scratch_parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     scratch = Path(tempfile.mkdtemp(prefix="drill-", dir=scratch_parent))
@@ -964,7 +1034,7 @@ def cmd_drill(cfg: Config, args: argparse.Namespace) -> dict:
                       "--key-file", str(cfg.dr_key_file), "--json"]
             if args.record_drill:
                 verify += ["--record-drill", "--operator", "persona-backup"]
-            result = subprocess.run(verify, text=True, capture_output=True)
+            result = subprocess.run(wrap_low_priority(verify), text=True, capture_output=True)
             if result.returncode != 0:
                 raise BackupError(f"personad dr verify exited {result.returncode}: {(result.stderr or '').strip()[-800:]}")
             details["dr_verify"] = "ok"
@@ -981,7 +1051,8 @@ def check_dump(cfg: Config, runner: Runner, part: str) -> int:
         dump = subprocess.Popen(runner.args("dump", "latest", "--host", cfg.host, "--tag", f"{DB_TAG},{part}",
                                             f"/{part}.pgdump"), env=runner.env(), stdout=subprocess.PIPE,
                                 stderr=dump_log)
-        restore = subprocess.Popen([cfg.pg_restore, "--file=/dev/null"], stdin=subprocess.PIPE, stderr=restore_log)
+        restore = subprocess.Popen(wrap_low_priority([cfg.pg_restore, "--file=/dev/null"]),
+                                   stdin=subprocess.PIPE, stderr=restore_log)
         assert dump.stdout is not None and restore.stdin is not None
         try:
             while True:
@@ -1025,7 +1096,7 @@ def cmd_status(cfg: Config, args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps({"commands": status, "problems": problems}, indent=2, sort_keys=True))
     else:
-        for name in ("run", "dr-daily", "prune", "copy-offsite", "check", "drill"):
+        for name in ("run", "dr-daily", "prune", "copy-offsite", "check", "check-offsite", "drill"):
             entry = status.get(name) or {}
             line = f"{name}: {entry.get('last_result', 'never run')}"
             if entry.get("last_success"):
@@ -1036,6 +1107,9 @@ def cmd_status(cfg: Config, args: argparse.Namespace) -> int:
         for problem in problems:
             print(f"problem: {problem}")
     return 1 if problems else 0
+
+
+VERIFYING_COMMANDS = ("check", "check-offsite", "drill")
 
 
 def status_problems(status: dict, stale_after_hours: float, now: datetime.datetime) -> list[str]:
@@ -1050,8 +1124,14 @@ def status_problems(status: dict, stale_after_hours: float, now: datetime.dateti
         if hours > stale_after_hours:
             problems.append(f"the last successful hourly backup was {hours:.1f} hours ago")
     for name, entry in status.items():
-        if isinstance(entry, dict) and int(entry.get("consecutive_failures") or 0) >= 2:
-            problems.append(f"{name} failed {entry['consecutive_failures']} times in a row")
+        if not isinstance(entry, dict):
+            continue
+        failures = int(entry.get("consecutive_failures") or 0)
+        if failures >= 2:
+            problems.append(f"{name} failed {failures} times in a row")
+        elif name in VERIFYING_COMMANDS and entry.get("last_result") == "failed":
+            # A failed check or drill can mean lost or damaged data, so one failure is enough to report.
+            problems.append(f"the last {name} failed: {str(entry.get('last_error') or '')[-300:]}")
     return problems
 
 
@@ -1085,10 +1165,11 @@ def parser() -> argparse.ArgumentParser:
     sub.add_parser("copy-offsite", help="copy snapshots to the S3-compatible repository")
     sub.add_parser("daily", help="dr-daily, prune and copy-offsite")
     sub.add_parser("check", help="read back a sample of the data").add_argument(
-        "--offsite", action="store_true", help="check the S3-compatible copy")
+        "--offsite", action="store_true", help="check only the S3-compatible copy")
     drill = sub.add_parser("drill", help="restore the latest snapshots into scratch space and check them")
     drill.add_argument("--scratch", help="directory for the temporary restore (default: the state directory)")
     drill.add_argument("--no-files", action="store_true", help="check only the database dumps")
+    drill.add_argument("--offsite", action="store_true", help="restore from the S3-compatible copy instead")
     drill.add_argument("--dr-verify", action="store_true",
                        help="also run personad dr verify on the latest DR archive (needs the hub's database server)")
     drill.add_argument("--record-drill", action="store_true",

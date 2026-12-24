@@ -1,11 +1,23 @@
 package sessionlist
 
 import (
+	"context"
 	"maps"
 	"reflect"
 	"sort"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/telemetry"
 )
+
+// QueryContext is Query as the sessions list's collect phase, a span in a traced request (telemetry.ListPhase,
+// #38442).
+func (i *Index) QueryContext(ctx context.Context, options Options) (Page, error) {
+	_, collected := telemetry.ListPhase(ctx, telemetry.ListSessions, telemetry.PhaseCollect)
+	page, err := i.Query(options)
+	collected(len(page.Sessions))
+	return page, err
+}
 
 // Query returns a full list or, with Since, collapsed changes since a retained
 // revision. Continuations are frozen: both their order and revision remain
@@ -209,7 +221,7 @@ func (f filters) matches(r *record) bool {
 	todo := v.todo()
 	paneSource := f.paneSource(v)
 	return (f.ID != "" || f.IncludeHidden || !v.HiddenByDirectory) && (f.ID == "" || f.ID == v.ID) && (!f.NoPrivate || !v.Private) &&
-		(!f.AgentsOnly || (!v.Assistant && !v.Private)) &&
+		(!f.AgentsOnly || ((!v.Assistant || v.listedInAgents()) && !v.hiddenInAgents() && !v.Private)) &&
 		(!f.Roots || !v.hiddenByRoots(f.CrossMachineHierarchy)) &&
 		(f.Under == "" || v.matchesUnder(f.UnderMachine, f.Under)) &&
 		(f.State == "" || f.State == stateOf(v, f.Roots, f.CrossMachineHierarchy)) &&
@@ -321,7 +333,7 @@ func (f filters) paneSource(v Item) string {
 func addCount(c *Counts, v Item, f filters, delta int) {
 	c.Total += delta
 	state := stateOf(v, f.Roots, f.CrossMachineHierarchy)
-	if f.Roots && !v.Assistant && state != "offline" {
+	if f.Roots && (!v.Assistant || v.listedInAgents()) && !v.hiddenInAgents() && state != "offline" {
 		c.ActiveAgentsByMachine[v.Machine] += delta
 		if c.ActiveAgentsByMachine[v.Machine] == 0 {
 			delete(c.ActiveAgentsByMachine, v.Machine)

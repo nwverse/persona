@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"maps"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -38,7 +39,7 @@ func TestCompletedTodoOwnershipDoesNotBecomeActiveWork(t *testing.T) {
 		report.Completed[0].TodoID != "cancelled" || report.Completed[0].SessionID != "cancelled-history" ||
 		!report.Completed[0].Cancelled || report.Completed[0].Task ||
 		report.Completed[1].TodoID != "done" || report.Completed[1].SessionID != "history" ||
-		report.Completed[1].Cancelled || report.Completed[1].Task {
+		report.Completed[1].Cancelled || !report.Completed[1].Task { // a conversation opened it: hide_dispatched_agents asks (#40716)
 		t.Fatalf("completed ownership: %+v", report.Completed)
 	}
 	if _, ok := e.s.openTodoOfAgent("box", "history"); ok {
@@ -49,13 +50,41 @@ func TestCompletedTodoOwnershipDoesNotBecomeActiveWork(t *testing.T) {
 	}
 }
 
+// Every writer of a to-do's links or lifecycle shows in the kept cutoffs, also for one closed long ago.
+func TestCutoffsFollowWritersOfALongClosedTodo(t *testing.T) {
+	s, ctx, old := newFleetTestNoStore(t).s, context.Background(), time.Now().Add(-30*24*time.Hour)
+	agents := []TodoAgent{{MachineID: "mac", SessionID: "a"}, {MachineID: "mac", SessionID: "b"}, {MachineID: "mac", SessionID: "c"},
+		{MachineID: "mac", SessionID: "d", Source: "space", Via: spaceKey("mac", "/sp")}}
+	putTodo(s, Todo{ID: "open"})
+	putTodo(s, Todo{ID: "old", DoneAt: &old, Spaces: []TodoSpace{{MachineID: "mac", Space: "/sp"}}, Agents: agents})
+	before := s.supersededCutoffs()
+	for i, write := range []func(){
+		func() { _ = s.linkTodoAgent(ctx, "open", "mac", "a", "", "", "") },
+		func() { _ = s.linkReviewer(ctx, "old", "mac", "r", "", "", "") },
+		func() { _ = s.releaseRoleStageAgent(ctx, "old", agents[1]) },
+		func() { s.rollbackResumeTodo(ctx, "old", "mac", "c") },
+		func() { _, _ = s.linkTodoSpace(ctx, "open", "mac", "/sp") },
+		func() { s.applyTodoRow(ctx, "old", db.TodoRow{ID: "old"}, nil) },
+		func() { s.applyTodoRow(ctx, "old", db.TodoRow{ID: "old", DoneAt: &old}, nil) },
+		func() { _ = s.removeTodo(ctx, "old") },
+	} {
+		write()
+		kept := s.supersededCutoffs()
+		s.todos.touched() // the next read walks the whole book
+		if whole := s.supersededCutoffs(); maps.Equal(before, kept) || !maps.Equal(kept, whole) {
+			t.Errorf("write %d: before %v, kept %v, whole book %v", i, before, kept, whole)
+		}
+		before = kept
+	}
+}
+
 func TestCompletedTodoOwnershipDecoratesAndClearsWithoutTaskSignals(t *testing.T) {
 	ft := newFleetTestNoStore(t)
 	ft.d.setSessions("mac", []proto.Session{{SessionID: "history"}, {SessionID: "active"}})
 	report := &TodoReport{
 		Links: []TodoLink{{MachineID: "mac", SessionID: "active", TodoID: "current", Title: "Current task", Task: true}},
 		Completed: []TodoLink{
-			{MachineID: "mac", SessionID: "history", TodoID: "done", Title: "Completed task"},
+			{MachineID: "mac", SessionID: "history", TodoID: "done", Title: "Completed task", Task: true},
 			{MachineID: "mac", SessionID: "active", TodoID: "old", Title: "Older task"},
 		},
 	}

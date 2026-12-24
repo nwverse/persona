@@ -11,7 +11,6 @@ func managerFields() []managerField {
 	return []managerField{
 		{name: "sidebar_keep_place", feature: featurechannel.FeatureSidebarKeepPlace()},
 		{name: "verify_drawer", feature: featurechannel.FeatureVerifyDrawer()},
-		{name: "todo_detail_layout", feature: featurechannel.FeatureTodoDetailLayout()},
 		{name: "review_report", feature: featurechannel.FeatureReviewReport()},
 		{name: "code_projects", feature: featurechannel.FeatureCodeProjects()},
 		{name: "focused_directions", feature: featurechannel.FeatureFocusedDirections()},
@@ -30,6 +29,10 @@ func managerFields() []managerField {
 		{name: "sidebar_derived_nav", feature: featurechannel.FeatureSidebarDerivedNav()},
 		{name: "intelligent_ui_v1", feature: featurechannel.FeatureIntelligentUIV1()},
 		{name: "visual_answers_lane2b", feature: featurechannel.FeatureVisualAnswersLane2B()},
+		{name: "kb_topic_tree", feature: featurechannel.FeatureKBTopicTree()},
+		{name: "side_workspace", feature: featurechannel.FeatureSideWorkspace()},
+		{name: "selection_menu", feature: featurechannel.FeatureSelectionMenu()},
+		{name: "session_insights", feature: featurechannel.FeatureSessionInsights()},
 	}
 }
 
@@ -47,13 +50,8 @@ func labsWindows() []labsWindow {
 // channel, and each device applies its own choice.
 func deviceFeatures() []featurechannel.Feature {
 	return []featurechannel.Feature{
-		featurechannel.FeatureTerminalWebGL(),
 		featurechannel.FeatureTerminalLocalOutput(),
 		featurechannel.FeatureGraphNarrow(),
-		featurechannel.FeatureKBTopicTree(),
-		featurechannel.FeatureSideWorkspace(),
-		featurechannel.FeatureSelectionMenu(),
-		featurechannel.FeatureSessionInsights(),
 		featurechannel.FeatureHealthWorkspace(),
 		featurechannel.FeatureHealthDashboard(),
 		featurechannel.FeatureTerminalNativeVT(),

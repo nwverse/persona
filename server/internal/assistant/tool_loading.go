@@ -36,7 +36,7 @@ func (s *Service) loadToolPlan(ctx context.Context, self string, tools []proto.T
 	}
 	if folding {
 		opts = append(opts, toolfold.WithFolding(true), toolfold.WithLoadAll(loadAll), toolfold.WithSizes(foldadapt.BudgetSizes(tools, scene, folding, loadAll)),
-			toolfold.WithSensitivity(s.capabilitySensitivity()), s.fleet.telemetry.PinOption(ctx, scene))
+			toolfold.WithSensitivity(s.capabilitySensitivity()), s.fleet.telemetry.PinOption(ctx, scene), toolfold.WithSupervising((&supervisionPolicyHost{s}).OwnsOpenSupervision(ctx, self)))
 	}
 	plan := toolfold.Decide(toolfold.NewInput(scene, foldadapt.Names(tools), opts...))
 	return foldadapt.ApplyMarks(tools, plan), plan.Fold()
@@ -108,6 +108,20 @@ func (s *Service) SaveToolFolding(ctx context.Context, on bool) error {
 }
 func (s *Service) SaveToolFoldingSensitive(ctx context.Context, mode string) error {
 	return s.saveToolSetting(ctx, func(v *Settings) error { v.ToolFoldingSensitive = mode; return nil })
+}
+func (s *Service) CodeModeLevel(ctx context.Context) assistantwire.CodeModeLevel {
+	v := s.settings(ctx)
+	return assistantwire.ResolveCodeMode(v.CodeModeLevel, v.CodeMode)
+}
+func (s *Service) SaveCodeMode(ctx context.Context, before, after assistantwire.CodeModeLevel) error {
+	return s.saveToolSetting(ctx, func(v *Settings) error {
+		if assistantwire.ResolveCodeMode(v.CodeModeLevel, v.CodeMode) != before {
+			return errors.New("code mode has changed; request a fresh setting change")
+		}
+		on := after.AllowsRead()
+		v.CodeModeLevel, v.CodeMode = after, &on
+		return nil
+	})
 }
 func adaptSettingsChange(summary string, cardText func(i18n.Lang) string, apply func(context.Context) (string, error), err error) (*ownChange, error) {
 	if err != nil {

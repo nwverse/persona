@@ -3,6 +3,7 @@
 // hub's direction tree lists under it, each task to its agents and theirs; folded by default, kept per leader. The
 // secretary's group has no row of its own (the main chat's row is it). A hub without the tree keeps the plain rows.
 import { readFileSync } from "node:fs";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { join } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -25,6 +26,9 @@ import type { Session } from "../lib/types";
 import { Sidebar } from "./shell/navigation/Sidebar";
 import { SidebarDirectionsSection } from "./SidebarDirections";
 import { SessionRow } from "./shell/navigation/SidebarRows";
+import { NAV_CONVERSATION_CREATE_DIRECTION, SIDEBAR_CONVERSATIONS_REGION } from "./sidebar-placements";
+import type { PublicPlacements } from "../lib/ui-placements-client";
+import { uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope } from "../lib/ui-placements-wire";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -70,6 +74,7 @@ const mainChatRow = () => host.querySelector<HTMLAnchorElement>("[data-main-chat
 
 beforeEach(() => {
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   screen.narrow = false;
   leaders = ["lead-a", "lead-b"];
   tree = TREE;
@@ -118,16 +123,17 @@ async function renderSidebar() {
 }
 
 describe("the 常驻 rows' disclosure", () => {
-  it("starts folded on #4610's row, with its name and what it has going, and no row for the secretary", async () => {
+  it("starts folded on #4610's row, with its name and what it has going, and no row for the secretary when conversation trees are off", async () => {
+    writeSidebarConversationTreeEnabled(false);
     await renderSidebar();
     const rows = [...host.querySelectorAll<HTMLElement>("[data-direction]")].map((el) => el.dataset.direction);
     expect(rows).toEqual(["lead-a", "lead-b"]);
     const lead = direction("lead-a")!;
     expect(lead.querySelector('a[href="/persona/lead-a"]')!.textContent).toContain("Product");
-    // its tasks waiting on you in words, what runs under it as the arc alone (#6626)
-    expect(lead.querySelector('a[href="/persona/lead-a"]')!.textContent).toContain("待处理 1");
+    // Needs-you subtasks take priority: blue alert ring-dot and "等你 1" badge
+    expect(lead.querySelector('a[href="/persona/lead-a"]')!.textContent).toContain("等你 1");
     expect(lead.querySelector('a[href="/persona/lead-a"]')!.textContent).not.toContain("进行中");
-    expect(lead.querySelector('a[href="/persona/lead-a"] [data-shape="arc"][data-state="working"]')).not.toBeNull();
+    expect(lead.querySelector('a[href="/persona/lead-a"] [data-shape="alert"][data-state="needs_you"]')).not.toBeNull();
     expect(host.textContent).not.toContain("书记官");
     expect(disclosure("lead-a").getAttribute("aria-expanded")).toBe("false");
     // #6214: the fold says the action in words, and flips to "collapse" once open
@@ -149,7 +155,7 @@ describe("the 常驻 rows' disclosure", () => {
     expect(localStorage.getItem("fold:direction:lead-a")).toBe("0");
     const open = direction("lead-a")!;
     await act(async () => { await vi.dynamicImportSettled(); });
-    expect([...open.querySelectorAll('a[href^="/todos?id="]')].map((a) => a.getAttribute("href"))).toEqual(["/todos?id=t-ask", "/todos?id=t-run"]);
+    expect([...open.querySelectorAll('a[href^="/todos?id="]')].map((a) => a.getAttribute("href"))).toEqual(["/todos?id=t-ask&standalone=1", "/todos?id=t-run&standalone=1"]);
     expect([...open.querySelectorAll("[data-task-state]")].map((el) => el.textContent)).toEqual(["需要你", "进行中"]);
     // the task's fold says it opens the agents, apart from the link to the to-do of the same name
     const task = open.querySelector<HTMLButtonElement>(`button[aria-label="${t("sidebar.task_agents", { name: "Pick the icon" })}"]`)!;
@@ -192,7 +198,8 @@ describe("the 常驻 rows' disclosure", () => {
     expect(taskLinks()).toEqual([]);
   });
 
-  it("leaves the sidebar as it was with no leader, the secretary's tasks and all", async () => {
+  it("leaves the sidebar as it was with no leader when conversation trees are off", async () => {
+    writeSidebarConversationTreeEnabled(false);
     leaders = undefined;
     tree = { directions: [TREE.directions[2]] };
     await renderSidebar();
@@ -317,6 +324,7 @@ describe("the main chat's opt-in disclosure", () => {
   };
 
   it("keeps the original pinned markup when the preference is off even with a saved open fold", async () => {
+    writeSidebarConversationTreeEnabled(false);
     localStorage.setItem("fold:direction:main", "0");
     await renderSidebar();
     expectPlainMainChat();
@@ -348,7 +356,9 @@ describe("the main chat's opt-in disclosure", () => {
     expect(toggle!.getAttribute("aria-label")).toBe(t("sidebar.direction_tasks_collapse", { name: t("sidebar.main_chat") }));
     expect(localStorage.getItem("fold:direction:main")).toBe("0");
     const main = direction("main")!;
-    expect(main.querySelector('a[href="/todos?id=t-own"]')?.textContent).toContain("Own task");
+    const ownLink = main.querySelector<HTMLAnchorElement>('a[href^="/todos?id=t-own"]');
+    expect(ownLink?.getAttribute("href")).toBe("/todos?id=t-own&standalone=1");
+    expect(ownLink?.textContent).toContain("Own task");
     expect(main.querySelector("[data-task-state]")?.textContent).toBe(t("lib-state-labels.direction_stuck"));
     const agent = main.querySelector<HTMLAnchorElement>('a[href="/s/mac/main-worker"]');
     expect(agent?.getAttribute("aria-label")).toBe(t("sidebar.open_task_agent", { name: "Own task" }));
@@ -376,12 +386,15 @@ describe("the main chat's opt-in disclosure", () => {
     expect(main?.contains(mainChatRow())).toBe(true);
     act(() => disclosure("lead-a").click());
     await flush();
-    expect(direction("lead-a")?.querySelector('a[href="/todos?id=t-ask"]')?.textContent).toContain("Pick the icon");
-    expect(host.querySelector('a[href="/todos?id=t-own"]')).toBeNull();
+    const askLink = direction("lead-a")?.querySelector<HTMLAnchorElement>('a[href^="/todos?id=t-ask"]');
+    expect(askLink?.getAttribute("href")).toBe("/todos?id=t-ask&standalone=1");
+    expect(askLink?.textContent).toContain("Pick the icon");
+    expect(host.querySelector('a[href^="/todos?id=t-own"]')).toBeNull();
 
     act(() => disclosure("main").click());
     await flush();
-    const ownTask = host.querySelector('a[href="/todos?id=t-own"]');
+    const ownTask = host.querySelector<HTMLAnchorElement>('a[href^="/todos?id=t-own"]');
+    expect(ownTask?.getAttribute("href")).toBe("/todos?id=t-own&standalone=1");
     expect(ownTask?.closest("[data-direction]")).toBe(main);
     expect(direction("lead-b")?.querySelector("span[aria-hidden].invisible")).not.toBeNull();
   });
@@ -663,7 +676,9 @@ describe("pinned direction trailing-edge alignment (#25978)", () => {
     // Task titles keep a minimum floor, multi-agent count shrinks before the state slot, and single-agent icons align flush.
     const multiRow = dirA.querySelector<HTMLElement>('[data-tree-branch="todo:t-multi"] [data-tree-branch-row]')!;
     const singleRow = dirA.querySelector<HTMLElement>('[data-tree-branch="todo:t-single"] [data-tree-branch-row]')!;
-    expect(multiRow.querySelector<HTMLAnchorElement>('a[href="/todos?id=t-multi"]')!.className.split(/\s+/)).toContain("min-w-7");
+    const multiLink = multiRow.querySelector<HTMLAnchorElement>('a[href^="/todos?id=t-multi"]')!;
+    expect(multiLink.getAttribute("href")).toBe("/todos?id=t-multi&standalone=1");
+    expect(multiLink.className.split(/\s+/)).toContain("min-w-7");
     const countSpan = [...multiRow.querySelectorAll("span")].find((el) => /Agent/.test(el.textContent ?? "") && !el.hasAttribute("data-task-state"))!;
     expect(countSpan.className.split(/\s+/)).toContain("shrink-[100]");
     expect(countSpan.className.split(/\s+/)).toContain("@max-[264px]:hidden");
@@ -772,7 +787,7 @@ describe("ordinary conversation disclosure", () => {
     await renderSidebar();
     expect(slot("other")).toBe("disclosure");
     expect(slot("plain")).toBe("spacer");
-    expect(chatLink("other").querySelector('[data-shape="arc"][data-state="working"]')).not.toBeNull();
+    expect(chatLink("other").querySelector('[data-shape="alert"][data-state="needs_you"]')).not.toBeNull();
     expect(chatLink("other").textContent).toContain(t("sidebar.leader_needs_you", { count: 1 }));
     expect(direction("other")?.querySelector("[data-conversation-children]")).toBeNull();
 
@@ -792,7 +807,7 @@ describe("ordinary conversation disclosure", () => {
     expect(body.querySelector('a[href="/s/garden/soil"]')).not.toBeNull();
     expect(body.querySelector('a[href="/s/garden/light"]')).not.toBeNull();
     act(() => body.querySelector<HTMLAnchorElement>("[data-conversation-agent-todo]")!.click());
-    expect(location.pathname + location.search).toBe("/todos?id=t-map");
+    expect(location.pathname + location.search).toBe("/todos?id=t-map&standalone=1");
     act(() => body.querySelector<HTMLAnchorElement>("[data-conversation-agent]")!.click());
     expect(location.pathname).toBe("/s/garden/map");
 
@@ -933,5 +948,69 @@ describe("pinned direction drag handle styles", () => {
     expect(handle).not.toContain("padding-inline-start");
     expect(ruleBody('[data-direction-dragging] [data-direction-drag-handle]')).toContain("cursor: grabbing");
     expect(stylesCss).not.toContain(".direction-drag-grip");
+  });
+});
+
+describe("SidebarDirectionsSection create-direction action", () => {
+  const makePlacements = (visibility: "hidden" | "pinned"): PublicPlacements => {
+    const bucket = {
+      scope: uIPlacementScope("global"),
+      region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+      entries: [{ id: uIPlacementID(NAV_CONVERSATION_CREATE_DIRECTION), visibility, binding: { hosts: ["web"] } }],
+    };
+    return {
+      layout: {
+        owner: { kind: "hub_public", hub_scope: "hub-1", manager_id: uIPlacementManagerID("default") },
+        revision: uIPlacementRevision("rev-1"),
+        baseline: [bucket],
+        overrides: [],
+      },
+      recommendation: { digest: "d1", baseline: [bucket] },
+    };
+  };
+
+  it("renders nothing for 0 directions when hidden or without onCreateDirection, and shows the heading + button when enabled", () => {
+    const onCreate = vi.fn();
+
+    // 1. Default hidden: 0 directions returns null even if callback is provided.
+    act(() => {
+      root.render(
+        <SidebarDirectionsSection
+          directions={[]}
+          nameOf={(d) => d.id}
+          renderRow={(d) => <span>{d.id}</span>}
+          reg={() => () => {}}
+          hover={() => {}}
+          go={() => (e) => e.preventDefault()}
+          onCreateDirection={onCreate}
+          placements={makePlacements("hidden")}
+        />,
+      );
+    });
+    expect(host.querySelector("[data-directions-section]")).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_CREATE_DIRECTION}"]`)).toBeNull();
+
+    // 2. Enabled + onCreateDirection: renders heading + button even with 0 directions, and invokes callback on click.
+    act(() => {
+      root.render(
+        <SidebarDirectionsSection
+          directions={[]}
+          nameOf={(d) => d.id}
+          renderRow={(d) => <span>{d.id}</span>}
+          reg={() => () => {}}
+          hover={() => {}}
+          go={() => (e) => e.preventDefault()}
+          onCreateDirection={onCreate}
+          createPlacementId={NAV_CONVERSATION_CREATE_DIRECTION}
+          placements={makePlacements("pinned")}
+        />,
+      );
+    });
+    expect(host.querySelector("[data-directions-section]")).not.toBeNull();
+    const btn = host.querySelector<HTMLButtonElement>(`[data-ui-placement="${NAV_CONVERSATION_CREATE_DIRECTION}"]`)!;
+    expect(btn).not.toBeNull();
+    expect(btn.getAttribute("aria-label")).toBe(t("sidebar.new_direction"));
+    act(() => btn.click());
+    expect(onCreate).toHaveBeenCalledTimes(1);
   });
 });

@@ -474,6 +474,42 @@ describe("the assistant's feed among the chat's lines (docs/assistant/unified-en
     expect(ids.filter((i) => !i.startsWith("day-"))).toEqual(["s1", "feed-early", "s2", "feed-mid"]);
   });
 
+  it("keeps a standalone card between two background folds at nanosecond and same-instant boundaries", () => {
+    const fold = (id: string, seq: number, ts: string, through: number): Extract<ChatLine, { kind: "background_fold" }> => ({
+      kind: "background_fold",
+      id,
+      item: {
+        id, seq, role: "assistant", kind: "fold", ts,
+        fold: { items: 4, tools: 1, thoughts: 0, through_seq: through, through_id: `r${through}`, scope: "background", rounds: 1 },
+      } as Item,
+    });
+    const card = (id: string, at: string): FeedItem => ({
+      id, conversation: "c1", at, kind: "message", body: { text: `standalone ${id}` },
+    });
+    const ids = (lines: ChatLine[], cards: FeedItem[], from?: number) =>
+      displayLines(lines, cards, from).filter((row) => row.kind !== "day").map((row) => row.id);
+
+    const a = fold("fold-a", 10, "2026-12-21T10:00:00.100000001Z", 13);
+    const b = fold("fold-b", 20, "2026-12-21T10:00:00.100000003Z", 23);
+    const between = card("card-between", "2026-12-21T10:00:00.100000002Z");
+    // Date.parse rounds all three to the same millisecond; timeNs keeps the card between A and B.
+    expect(ids([a, b], [between])).toEqual(["fold-a", "feed-card-between", "fold-b"]);
+
+    const same = "2026-12-21T10:00:00.200000000Z";
+    const sameA = fold("fold-same-a", 30, same, 33);
+    const sameB = fold("fold-same-b", 40, same, 43);
+    const sameCard = card("card-same", same);
+    expect(ids([sameA, sameB], [sameCard])).toEqual(["fold-same-a", "feed-card-same", "fold-same-b"]);
+
+    // An older page supplies A and a card older than A within the same millisecond. `from` is a millisecond floor,
+    // so it must not drop that card; each row is emitted once after the page load.
+    const oldCard = card("card-old", "2026-12-21T10:00:00.100000000Z");
+    const from = Date.parse(a.item.ts!);
+    const loaded = ids([a, b], [oldCard, between], from);
+    expect(loaded).toEqual(["feed-card-old", "fold-a", "feed-card-between", "fold-b"]);
+    expect(new Set(loaded).size).toBe(loaded.length);
+  });
+
   it("holds back feed items older than the loaded page until that page loads, so the newest page never reads as the start", () => {
     // The main conversation shows its newest page; the feed holds the whole history. Days-old cards and their day lines
     // used to stack on top of that page, as if the conversation began there with its messages gone.
@@ -545,6 +581,26 @@ describe("a task whose agent did not start (#1077, #1142)", () => {
     expect(startFailure(todo(), {})).toBeUndefined(); // may still be starting
   });
 
+  it("keeps retained follow-up diagnostics out of the initial-failure card (#39513)", () => {
+    const core = todo({ start_error: "readonly_unsupported", phase: "idle", idle: { reason: "finished" } });
+    expect(startFailure(core, plans)).toBeUndefined();
+    expect(startInFlight(core, plans)).toBe(false);
+    const legacy = todo({
+      start_error: "launcher_missing",
+      view: { phase: "ready", section: "just_finished", reason: "finished_unseen", rank: 0 },
+    });
+    expect(startFailure(legacy, plans)).toBeUndefined();
+    expect(startInFlight(legacy, plans)).toBe(false);
+    const prior = [{ machine_id: "box", session_id: "round-1", linked_at: "2026-11-04T09:00:00Z" }];
+    for (const view of [
+      { phase: "working", section: "working", reason: "persona_working", rank: 0 },
+      { phase: "needs_you", section: "needs_you", reason: "interrupted", rank: 0 },
+    ] as const) {
+      expect(startFailure(todo({ start_error: "launcher_missing", done_at: "2026-11-04T10:00:00Z", agents: prior, view }), plans)).toBeUndefined();
+    }
+    expect(startFailure(todo({ start_error: "launcher_missing", phase: "idle", idle: { reason: "start_failed" } }), plans)).toBe("launcher_missing");
+  });
+
   it("is starting only while a dispatch is in flight, never for a to-do nobody dispatched (#7552)", () => {
     const own = todo({ origin: undefined, plan_id: undefined });
     expect(startInFlight(own, {})).toBe(false); // todo_create, made by hand: no plan, no start
@@ -554,6 +610,25 @@ describe("a task whose agent did not start (#1077, #1142)", () => {
     const taking = { p2: { id: "p2", conversation: "c1", state: "started" as const, tasks: [{ title: "", prompt: "", machine: "box", cwd: "/code/app", todo_id: "t1" }] } };
     expect(startInFlight(own, taking)).toBe(true); // a plan took over the to-do (it keeps no plan_id)
     expect(startInFlight(own, { p2: { ...taking.p2, state: "dismissed" } })).toBe(false);
+  });
+
+  it.each([
+    [false, { phase: "idle" }],
+    [false, { phase: "idle", idle: { reason: "not_started" } }],
+    [false, { phase: "idle", idle: { reason: "finished" } }],
+    [false, { phase: "waiting" }],
+    [false, { phase: "needs_you" }],
+    [false, { phase: "pending_review" }],
+    [false, { phase: "done" }],
+    [false, { phase: "cancelled" }],
+    [false, { phase: "on_hold" as never }],
+    [false, { phase: "working", working: { reason: "running" } }],
+    [false, { phase: "working", working: { reason: "background" } }],
+    [false, { phase: "working", working: { reason: "reviewing" } }],
+    [true, { phase: "working", working: { reason: "starting" } }],
+    [true, { phase: "working" }],
+  ] satisfies [boolean, Partial<Todo>][])("answers %s for a Core row at %j, though its old plan still names it (#40216)", (starting, core) => {
+    expect(startInFlight(todo(core), {})).toBe(starting);
   });
 
   describe("removing it", () => {

@@ -14,7 +14,7 @@ whether there's a pending interaction, and whether the user has looked at it in 
 | `idle` Seen | Finished and seen, waiting for input | `idle` (seen in herdr) | Or herdr still says `done` but it was viewed in the App | Gray |
 | Just finished (a kind of `idle`) | The triage found the turn done before anybody looked, less than three hours ago ("Just finished" below, #9751, `work.just_finished`) | — | Session Triage on, and the turn Unread before the triage took it out | Green, a plain dot |
 | `offline` Not running | Not in the host, only a transcript. An Agent of a terminal engine is read-only (#4754): a message is refused (`agent_stopped`), and Resume on its terminal page brings it back (`--resume`) | — | — | Light gray |
-| `interrupted` Interrupted by restart | Was running before a restart, and the restart took herdr's panes with it (#1917) | — | The record has a pane, the start time is earlier than this node's start, and there's no live agent now. "No live agent" needs evidence (#25955): the pane's host has answered this node since it started (a host that fails or times out has not; until then the row stays `offline` and no stop cause is recorded), and no claude process has the session open | Light gray, with "Continue" |
+| `interrupted` Interrupted by restart | Was running before a restart, and the restart took herdr's panes with it (#1917) | — | The record has a pane, no explicit clean stop cause (`task_completed`, `exit`, `idle`, `user`, `timeout`), the session predates the actual machine boot or terminal-host restart boundary (rather than a `personad`-only hot restart, #40735), its last running sighting (when present) falls inside the restart window, and there's no live agent now. "No live agent" needs evidence (#25955): the pane's host has answered this node since it started (a host that fails or times out has not; until then the row stays `offline` and no stop cause is recorded), and no claude process has the session open | Light gray, with "Continue" |
 | `unknown` Unknown | The host recognized the agent but can't tell its state | `unknown` | — | Gray |
 
 A session or summary row may also carry `unseen_result: true` while a card is pending.
@@ -206,7 +206,7 @@ Deciding "Needs you" / "done" and pushing are the hub's existing logic (based on
 - **opencode** (`docs/integrations/opencode.md`): herdr's opencode plugin reports `working` (turn start, tool execution, after a permission answer), `blocked` (`permission.asked`, `question.asked`, errors) and `idle` (turn end).
   With Persona's plugin installed, the plugin also reports `blocked` while it's waiting on a permission card (or a question that can only be answered in the terminal); node combines both: herdr's word stands, and the plugin saying `blocked` counts as "Needs you".
 - **pi** (`docs/integrations/pi.md`): same; the extension having a card waiting on the phone counts as "Needs you".
-- **Cursor CLI** (`server/internal/agentexec/cursor/cursor_pane.go`, `cursorStatus`): herdr's word, corrected by the turn Persona's
+- **Cursor CLI** (`server/internal/node/agentexec/cursor/cursor_pane.go`, `cursorStatus`): herdr's word, corrected by the turn Persona's
   Cursor hooks report. Between beforeSubmitPrompt and stop the row is `working` even when herdr reads the screen as
   idle, unless the transcript has since written `turn_ended`; a `blocked` while the hooks say no turn runs (after a stop,
   or before the first prompt) is an answered approval's words still on screen and reads `idle`. Without hooks, a linked
@@ -242,7 +242,7 @@ A Claude Code session of Claude's desktop app takes its status from its own `ses
 ### Hook turn signals
 
 herdr's state is often wrong (`done` while still working, #2069), and the title glyph and the transcript's latest write are only inference. Claude sessions Persona starts carry Persona's hooks; sessions the user starts themselves, once `claude_global_hooks` is on, get global report-only hooks (`../integrations/claude-integration.md` ("Global report-only hooks"))
-that report the same `UserPromptSubmit` / `Stop`. Both feed the same counter: they say directly when a turn starts and ends, and node decides from that (`judgeHookTurn` in `server/internal/hooks/hookturn.go`, called by `claudeStatus`).
+that report the same `UserPromptSubmit` / `Stop`. Both feed the same counter: they say directly when a turn starts and ends, and node decides from that (`judgeHookTurn` in `server/internal/node/hooks/hookturn.go`, called by `claudeStatus`).
 Borrowing moshi-hook's approach, node keeps per session in memory:
 
 | Field | Source | Purpose |
@@ -291,7 +291,7 @@ Decisions (when herdr says `done` / `idle` / `unknown`; `blocked` and `working` 
 A `UserPromptSubmit` without a `Stop` (whether local commands do this hasn't been tested) takes the same path.
 
 **Dedup of done pushes**: the assistant manager sends the push on working → done, and state flapping (working → done → working → done) could push twice for one turn. node puts the `Stop` reply signature into `hook.event` (`stop_sig`),
-and before sending a "done" push the assistant manager compares: same session, same signature, no new `UserPromptSubmit` in between, then no second push (`Service.stopDuplicate` in `server/internal/assistant/fleet_completion.go`).
+and before sending a "done" push the assistant manager compares: same session, same signature, no new `UserPromptSubmit` in between, then no second push (`StopSigs.StopDuplicate` in `server/internal/assistant/donealert/turns.go`).
 Global report-only `Stop`s carry the signature too and are deduped the same way. Without a signature (no hooks, `Stop` without a reply) nothing is blocked; a new prompt clears the record, so two turns that happen to reply the same ("OK") both push. After a manager restart the record is lost; worst case one extra push.
 
 **The same pid-reuse defense is used for "open elsewhere"** (`openelsewhere.go`): the `sessions/<pid>.json` Claude Code writes carries `procStart` (on Linux it's field 22 of `/proc/<pid>/stat`; verified to match).
@@ -412,8 +412,11 @@ of its own. `spec/fixtures/agent-view` pins every case.
 
 Decided by the owner on 2026-11-25 (#15397): **D-A** Awaiting your reply is `done`, reason `asks`, never counted in
 Needs you; **D-B** `unknown` (and a state this hub does not know) is `idle`, reason `host_unknown`; **D-C**
-`interrupted` is `error`, reason `restart_interrupted{resumable}`, which carries the "Continue" remedy. Before this,
-`agentState` had no interrupted branch, so an interrupted session read as `unknown`.
+`interrupted` is `error`, reason `restart_interrupted{resumable}`, which carries the "Continue" remedy. When the
+node supplies no state, the manager preserves the legacy pair `status=interrupted`, `state=unknown`. This keeps
+Continue available on older clients that do not read `view`. A peer can also explicitly report an offline state
+with an interrupted status. The computed view and current fallback clients keep the restart reason in that case.
+Waiting input and active work retain their precedence. An unknown state still blocks a planned switch.
 
 - **Needs you first, from fleetcount.** The phase is `needs_you` when fleetcount's Agents list
   (`fleetcount.AgentsNeedsYou` on the badge surface, `spec/fixtures/needs-you`) has a row for the session, by its cards
@@ -542,7 +545,7 @@ working, and an error counts with the others, as the iPhone draws its spaces. Ch
 
 The manager tells each computer's spaces in order with its list (`fleet.sessions`' `spaces`, each with a key), and
 the hub orders the spaces of all the computers a page covers by those keys, compared byte by byte
-(`server/internal/hub/sessions_space_order.go`): it merges the managers' order and decides nothing of it.
+(`server/internal/hub/sessions_list.go`): it merges the managers' order and decides nothing of it.
 
 The iPhone and iPad draw By Project's spaces in it (#19276, `docs/apple/ios.md` "Information architecture"); with an older hub
 they keep the rule above, worked out on the rows they hold.

@@ -103,9 +103,41 @@ func modelRunSourceSupported(source, agent string, builtinCompanion bool) bool {
 	return true
 }
 
+// dynamicDriverModelRunSupported requires both halves of the driver SPI
+// contract. A descriptor missing either block grants nothing.
+func dynamicDriverModelRunSupported(d *proto.DriverDescriptorWire) bool {
+	return d != nil && d.Uses != nil && d.Uses.ModelInvocation && d.Behaviors != nil && d.Behaviors.ModelRun
+}
+
+func dynamicModelRunLauncherSupported(l proto.Launcher) bool {
+	return !l.RemoteAgent && l.ModelRun && dynamicDriverModelRunSupported(l.Driver)
+}
+
 func modelRunLauncherSupported(l proto.Launcher) bool {
+	if l.RemoteAgent {
+		return false
+	}
+	// The node sets ModelRun only after verifying the live driver's descriptor
+	// and invoker. Its descriptor supplies the same two capability facts here.
+	if dynamicModelRunLauncherSupported(l) {
+		return true
+	}
 	agent := viewAgent(LauncherView{Name: l.Name, Agent: l.Agent})
-	return modelRunSourceSupported(l.Source, agent, l.BuiltinCompanion || l.ModelRun) && !l.RemoteAgent
+	return modelRunSourceSupported(l.Source, agent, l.BuiltinCompanion || l.ModelRun)
+}
+
+func (v LauncherView) modelRunSupported() bool {
+	return modelRunLauncherSupported(proto.Launcher{
+		Name: v.Name, Source: v.Source, Agent: v.Agent, BuiltinCompanion: v.builtinCompanion,
+		ModelRun: v.modelRun, RemoteAgent: v.remoteAgent, Driver: v.driver,
+	})
+}
+
+func (p ModelProvider) modelRunSupported() bool {
+	return modelRunLauncherSupported(proto.Launcher{
+		Source: p.Source, Agent: p.Agent, BuiltinCompanion: p.builtinCompanion,
+		ModelRun: p.modelRun, RemoteAgent: p.remoteAgent, Driver: p.driver,
+	})
 }
 
 // The zero modelRunViewStatus is a refusal.
@@ -124,8 +156,10 @@ var (
 func (c *Component) modelRunView(ctx context.Context, name, machine string) modelRunViewStatus {
 	// Catalog reconciliation resolves model bindings and can reach this check again.
 	views := c.LauncherViewsFrom(ctx, c.ZshrcLaunchers(ctx, false), c.StoredLaunchers(ctx))
+	saved, ok := c.ManagedNamed(ctx, name)
+	elsewhere := ok && !c.RegisteredOn(saved, machine) // the name is machine's own launcher there
 	for _, v := range views {
-		if v.Name != name {
+		if v.Name != name || elsewhere && v.Source == "persona" {
 			continue
 		}
 		if v.Source == "persona" {
@@ -135,7 +169,7 @@ func (c *Component) modelRunView(ctx context.Context, name, machine string) mode
 			return modelRunViewRefused
 		}
 		if v.ModelRunMachines == nil {
-			if modelRunSourceSupported(v.Source, viewAgent(v), v.builtinCompanion) {
+			if v.modelRunSupported() {
 				return modelRunViewSupported
 			}
 			return modelRunViewRefused
@@ -184,7 +218,11 @@ func MessagesAPI(api string) bool { return api == "" || api == "messages" }
 // ones without an address, a default model or a key are skipped. "" when there is none.
 func FallbackAPIProviderFrom(stored []StoredLauncher, hidden []string) string {
 	usable := func(l StoredLauncher) bool {
-		return l.Kind != proto.KindFallback && !proto.IsExternalLauncher(l.Name) && !slices.Contains(hidden, l.Name) && l.BaseURL != "" && l.Model != "" && l.KeySealed != ""
+		if l.Kind == proto.KindFallback || proto.IsExternalLauncher(l.Name) || slices.Contains(hidden, l.Name) || l.BaseURL == "" || l.Model == "" || l.KeySealed == "" {
+			return false
+		}
+		_, unlisted := UnlistedGatewayModel(l, "")
+		return !unlisted
 	}
 	for _, l := range stored {
 		if l.Kind == "api" && usable(l) {
@@ -260,13 +298,23 @@ func (c *Component) ResolveModel(ctx context.Context, id string) (assistantwire.
 
 // ResolveModelRecord is resolveModel on id's record r when the caller has read it already (nil: it reads it).
 func (c *Component) ResolveModelRecord(ctx context.Context, id string, r *ModelRecord) (assistantwire.ModelBinding, error) {
+	b, _, err := c.resolveModelRecord(ctx, id, r)
+	return b, err
+}
+
+// resolveModelRecord also returns the evaluated record, including the owner record of a shared purpose.
+func (c *Component) resolveModelRecord(ctx context.Context, id string, r *ModelRecord) (assistantwire.ModelBinding, ModelRecord, error) {
 	e := c.modelEvaluator(ctx)
 	p, err := e.definition(id)
 	if err != nil {
-		return assistantwire.ModelBinding{}, err
+		return assistantwire.ModelBinding{}, ModelRecord{}, err
 	}
 	result, err := e.evaluate(p, r, nil)
-	return result.effective, err
+	if err != nil {
+		return result.effective, result.record, err
+	}
+	result.effective, err = c.resolveConfiguredFamilyAlias(ctx, result.effective)
+	return result.effective, result.record, err
 }
 
 func LauncherProvider(name string) string {
@@ -299,7 +347,20 @@ func (s *Component) apiConfig(ctx context.Context, b assistantwire.ModelBinding,
 				if l.Kind == proto.KindFallback {
 					return s.fallbackAPIConfig(ctx, stored, name, b, connect)
 				}
-				if l.Kind != "api" && !MessagesAPI(l.API) {
+				if b.Model == "" {
+					if model, unlisted := UnlistedGatewayModel(l, ""); unlisted {
+						if connect {
+							if refreshed := s.refreshExpiredGatewayCatalog(ctx, l); refreshed.GatewayCatalog != l.GatewayCatalog {
+								l = refreshed
+								model, unlisted = UnlistedGatewayModel(l, "")
+							}
+						}
+						if unlisted {
+							return c, i18n.Err("assistant-model_profiles.err_tier_model_not_listed", i18n.Args{"launcher": l.Name, "model": model})
+						}
+					}
+				}
+				if l.Local || l.Kind != "api" && !MessagesAPI(l.API) {
 					break // no gateway the manager can call: its CLI answers on a computer (models_run.go)
 				}
 				if err := checkAPITransport(l.Kind, l.API, l.Proxy, l.NoProxy, l.HeadersSealed != ""); err != nil {
@@ -327,6 +388,10 @@ func (s *Component) apiConfig(ctx context.Context, b assistantwire.ModelBinding,
 			// is an error (#12027).
 			viaMachine := s.host.Settings(ctx).machineID
 			if connect && name != "claude" {
+				// A node too old for a local launcher would run its own launcher of the name.
+				if err := s.LauncherScopeErr(ctx, viaMachine, name); LocalNodeRefused(err) {
+					return c, err
+				}
 				status := s.modelRunView(ctx, name, viaMachine)
 				if status != modelRunViewSupported {
 					if viaMachine != "" && (status == modelRunViewUnavailable || status == modelRunViewUnlisted) {
@@ -490,6 +555,9 @@ func (s *Component) fallbackAPIConfig(ctx context.Context, stored []StoredLaunch
 	hasFirst := false
 	hidden := s.HiddenLaunchers(ctx)
 	for _, t := range fallback.Expand(managedLaunchersOf(stored), name, b.Model, b.Effort) {
+		if _, unlisted := unlistedFallbackTarget(stored, t, b.Model); unlisted {
+			continue
+		}
 		if ln, ok := strings.CutPrefix(t.Provider, "launcher."); ok && (proto.IsExternalLauncher(ln) || slices.Contains(hidden, ln)) {
 			continue
 		}

@@ -1,6 +1,6 @@
 {
   "name": "task_plan",
-  "description": "Main/lead, readonly, user_requested, preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work task-plan.md.\n\nwait_seconds only observes one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit: normal receipt. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply.",
+  "description": "Main/lead,readonly,user_requested,preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. persona-work task-plan.md.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply",
   "input_schema": {
     "type": "object",
     "required": [
@@ -32,6 +32,21 @@
             "why"
           ],
           "properties": {
+            "task_type": {
+              "type": "string",
+              "enum": [
+                "architecture",
+                "complex_plan",
+                "plan",
+                "research",
+                "development",
+                "frontend",
+                "review",
+                "visual",
+                "diagnose",
+                "unknown"
+              ]
+            },
             "read_scopes": {
               "type": "object",
               "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",
@@ -150,7 +165,7 @@
             },
             "cwd": {
               "type": "string",
-              "description": "abs/~/; Space opt."
+              "description": "abs/~/; Space opt"
             },
             "workspace": {
               "type": [
@@ -355,7 +370,7 @@
                 "research",
                 "coordinate"
               ],
-              "description": "research to check another PR (no delivery_pr)"
+              "description": "Research only"
             },
             "completion_mode": {
               "type": "string",
@@ -369,7 +384,7 @@
             },
             "user_requested": {
               "type": "boolean",
-              "description": "user's last msg asked"
+              "description": "last user msg asked"
             },
             "owner_step": {
               "type": "string",
@@ -381,7 +396,7 @@
             },
             "why": {
               "type": "string",
-              "description": "Chinese: dir/model"
+              "description": "Chinese dir/model"
             },
             "done_when": {
               "type": "array",
@@ -389,7 +404,7 @@
               "items": {
                 "type": "string"
               },
-              "description": "Checkable (Chinese); only guided writes need"
+              "description": "Checkable Chinese; guided writes only"
             },
             "goal": {
               "type": "string",
@@ -401,7 +416,7 @@
               "items": {
                 "type": "string"
               },
-              "description": "Forbidden (Chinese)"
+              "description": "Forbidden Chinese"
             },
             "due": {
               "type": "string",
@@ -409,7 +424,7 @@
             },
             "continues": {
               "type": "string",
-              "description": "prior todo+continues_why"
+              "description": "Prior todo"
             },
             "scope_revision": {
               "type": "string"
@@ -459,18 +474,18 @@
             },
             "audience": {
               "type": "string",
-              "description": "autonomous=caller; human=owner",
               "enum": [
                 "human",
                 "autonomous"
-              ]
+              ],
+              "description": "Caller/owner"
             },
             "direction_id": {
               "type": "string"
             },
             "part_of": {
               "type": "string",
-              "description": "matter root; own acceptance"
+              "description": "Matter root"
             },
             "after": {
               "type": "array",
@@ -481,7 +496,7 @@
             },
             "todo_id": {
               "type": "string",
-              "description": "own todo, no live Agent"
+              "description": "Own todo"
             },
             "inbox_item": {
               "type": "string",

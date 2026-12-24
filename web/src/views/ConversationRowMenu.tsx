@@ -1,11 +1,13 @@
 // Loaded when a sidebar conversation menu opens; the first screen does not carry its delete and arrange controls (#12017).
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { placementMenuItem } from "../lib/ui-placement-menu";
 import { canStartFreshSession, COMPACT_FEATURE, NEW_MAIN_FEATURE } from "../lib/compaction";
 import { canConvertDirectionToPin, canPinConversation, endDirectionAndPin, setConversationPinned } from "../lib/assistant-conversation-pin-actions";
 import { conversationPinsOrthogonal, isConversationPinned } from "../lib/assistant-conversation-pins";
 import { groupOf } from "../lib/conversation-group-actions";
-import { groupWriteCurrent, type GroupWriteContext } from "../lib/conversation-groups-scope";
-import type { GroupEditorSource } from "./use-sidebar-groups";
+import { groupHoldText } from "../lib/conversation-group-hold";
+import { groupWriteCurrent } from "../lib/conversation-groups-scope";
+import type { GroupEditorSource, RowGroups } from "./use-sidebar-groups";
 import { useCanDeleteConversation } from "../lib/conversation-delete";
 import { canFileSessionToDirection, useDirectionSessionsOn } from "../lib/direction-sessions-gate";
 import { useDirectionTree } from "../lib/direction-tree";
@@ -167,10 +169,8 @@ export interface ConversationRowMenuProps {
    *  chat is in (""): New group… / Move to group › / Remove from group. `onGroup`'s "" takes it out of its group. */
   groups?: readonly ConversationGroup[];
   group?: string;
-  /** Captured at menu open. The row may have been decorated or replaced before this module loads. */
-  groupSource?: {
-    action: GroupWriteContext;
-    chat: Session;
+  /** The groups as the sidebar has them now, or why this chat's cannot be changed at the moment (use-sidebar-groups.ts). */
+  groupSource?: RowGroups & {
     onChoose?: () => void;
     edit: (source: GroupEditorSource) => void;
   };
@@ -440,29 +440,33 @@ function DefaultCanDeleteBridge({
 
 function DefaultMainCapabilitiesBridge({
   s,
+  active = true,
   render,
 }: {
   s: Session;
+  active?: boolean;
   render: (caps: MainCapabilities) => ReactNode;
 }) {
-  const canCompact = useStore((st) => hubHas(st.features, COMPACT_FEATURE));
-  const canClearMain = useStore((st) => hubHas(st.features, CLEAR_MAIN_FEATURE));
-  const canNewMain = useStore((st) => hubHas(st.features, NEW_MAIN_FEATURE));
+  const canCompact = useStore((st) => active && hubHas(st.features, COMPACT_FEATURE));
+  const canClearMain = useStore((st) => active && hubHas(st.features, CLEAR_MAIN_FEATURE));
+  const canNewMain = useStore((st) => active && hubHas(st.features, NEW_MAIN_FEATURE));
   const clearingMain = useMainClearing(s.session_id);
-  return <>{render({ canCompact, canClearMain, canNewMain, clearingMain })}</>;
+  return <>{render(active ? { canCompact, canClearMain, canNewMain, clearingMain } : NO_MAIN_CAPABILITIES)}</>;
 }
 
 function DefaultMoveDirectionBridge({
   s,
+  active = true,
   render,
 }: {
   s: Session;
+  active?: boolean;
   render: (canMove: boolean) => ReactNode;
 }) {
   const enabled = useDirectionSessionsOn();
-  const tree = useDirectionTree();
+  const tree = useDirectionTree(active);
   const assistant = useStore((st) => st.assistant);
-  const canMove = enabled && canFileSessionToDirection(s, { tree, assistant });
+  const canMove = active && enabled && canFileSessionToDirection(s, { tree, assistant });
   return <>{render(canMove)}</>;
 }
 
@@ -475,6 +479,7 @@ interface ConversationRowMenuBodyProps {
   canConvertToPin: boolean;
   orthogonalPins: boolean;
   builtIn?: boolean;
+  anchor: HTMLElement;
   at: MenuAt;
   canDelete: boolean;
   canMoveToDirection: boolean;
@@ -486,7 +491,7 @@ interface ConversationRowMenuBodyProps {
   hasCustomItems: boolean;
   controlledItems?: readonly MenuItem[];
   orderItems: MenuItem[];
-  groupMenu?: { groups: readonly ConversationGroup[]; group: string; choose: NonNullable<ConversationRowMenuProps["onGroup"]> };
+  groupMenu?: { groups: readonly ConversationGroup[]; group: string; /** Why nothing here can be chosen now: the items stay, greyed. */ blocked?: string; choose: NonNullable<ConversationRowMenuProps["onGroup"]> };
   menuPlacements: ResolvedSidebarConversationMenuPlacements;
   effectiveEpoch: number;
   deletingGen: number;
@@ -518,6 +523,7 @@ function ConversationRowMenuBody({
   canConvertToPin,
   orthogonalPins,
   builtIn,
+  anchor,
   at,
   canDelete,
   canMoveToDirection,
@@ -634,6 +640,18 @@ function ConversationRowMenuBody({
     scope: effectiveEpoch,
     onClose: () => { if (isMenuCurrent()) onCloseRef.current(); },
   });
+  const hostingDialog = deleting || startingNewMain || movingToDirection || managingDirection || assistantMenu.dialogOpen;
+  const closedDetachedAnchorRef = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    if (anchor.isConnected) {
+      closedDetachedAnchorRef.current = null;
+      return;
+    }
+    if (hostingDialog || !isMenuCurrent() || closedDetachedAnchorRef.current === anchor) return;
+    closedDetachedAnchorRef.current = anchor;
+    onCloseRef.current();
+  });
+  const hasDirections = useStore((st) => Boolean(st.assistant?.leaders?.length));
   const baseItems: MenuItem[] = hasCustomItems
     ? [...(controlledItems ?? [])]
     : (deps?.buildItems ?? conversationMenuItems)(
@@ -645,6 +663,7 @@ function ConversationRowMenuBody({
           canPin,
           canConvertToPin,
           orthogonalPins,
+          hasDirections,
           builtIn,
           canDelete,
           onDelete: openDelete,
@@ -667,7 +686,7 @@ function ConversationRowMenuBody({
       for (const action of overflow) context.push({ ...action, keepOpen: true });
     }
     baseItems.unshift(...context);
-    const project = leader && menuPlacements.showProject && assistantMenu.items.find((item) => item.key === "conversation-project");
+    const project = menuPlacements.showProject && assistantMenu.items.find((item) => item.key === "conversation-project");
     if (project) baseItems.unshift({ ...project, keepOpen: true });
   }
   if (leader && !main && !builtIn && !orthogonalPins) {
@@ -683,44 +702,10 @@ function ConversationRowMenuBody({
       },
     });
   }
-  if (groupMenu && !builtIn) {
-    const pick = (action: { kind: "new" } | { kind: "move"; tag: string }) => () => {
-      if (isMenuCurrent()) groupMenu.choose(action);
-    };
-    const groupItems: MenuItem[] = [
-      // projected through core/navigation.conversation-group
-      { key: "group-new", label: t("conversation-groups.new_group"), icon: "tag", onSelect: pick({ kind: "new" }) },
-    ];
-    if (groupMenu.groups.length > 0) {
-      groupItems.push(
-        // projected through core/navigation.conversation-group
-        {
-        key: "group-move",
-        label: t("conversation-groups.move_to_group"),
-        icon: "cornerDownRight",
-        onSelect: () => {},
-        children: [
-          ...groupMenu.groups.map((g): MenuItem => ({
-            key: `group:${g.tag}`,
-            label: g.tag,
-            lead: <span aria-hidden className="size-2.5 shrink-0 rounded-full" style={{ background: hue(g.color) }} />,
-            radio: true,
-            checked: g.tag === groupMenu.group,
-            onSelect: pick({ kind: "move", tag: g.tag }),
-          })),
-          // projected through core/navigation.conversation-group
-          { key: "group-new-sub", label: t("conversation-groups.new_group"), icon: "tag", divider: true, onSelect: pick({ kind: "new" }) },
-        ],
-      });
-    }
-    if (groupMenu.group) {
-      groupItems.push(
-        // projected through core/navigation.conversation-group
-        { key: "group-out", label: t("conversation-groups.remove_from_group"), icon: "logout", onSelect: pick({ kind: "move", tag: "" }) },
-      );
-    }
+  const grouping = conversationGroupItems(groupMenu, builtIn, isMenuCurrent);
+  if (grouping.length) {
     if (baseItems[0]) baseItems[0] = { ...baseItems[0], divider: true };
-    baseItems.unshift(...groupItems);
+    baseItems.unshift(...grouping);
   }
   // "Open in new tab" heads the menu, above the groups; the direction's details, another way to open, stay beside it
   const tabAt = baseItems.findIndex((it) => it.key === "open-tab");
@@ -746,22 +731,38 @@ function ConversationRowMenuBody({
     [priorMainSessions, s.manager],
   );
   const projectedItems = applySidebarConversationMenuPlacements(baseItems, menuPlacements);
+  const pinnedKeys = new Set(
+    projectedItems
+      .filter((item) => {
+        const id = placementIDForConversationMenuKey(item.key);
+        return Boolean(id && menuPlacements.pinned.includes(id));
+      })
+      .map((item) => item.key),
+  );
+  const menuFormFactor = menuPlacements.formFactor ?? "regular";
+  const countedItems = projectedItems.map((item) => {
+    const id = placementIDForConversationMenuKey(item.key);
+    if (id) {
+      const surface = (mainContextMenuOn || sideChat) && !pinnedKeys.has(item.key) ? "overflow" : "direct";
+      return placementMenuItem(menuFormFactor, "core/navigation.sidebar-conversation-menu", id, surface, item);
+    }
+    if (item.key === CONVERSATION_NEW_SEGMENT || item.key === "new-segment") {
+      return placementMenuItem(menuFormFactor, "core/conversation.header", CONVERSATION_NEW_SEGMENT, "overflow", item);
+    }
+    if (item.key === "conversation-project") {
+      return placementMenuItem(menuFormFactor, "core/conversation.header-overflow", "core/conversation.project", "overflow", item);
+    }
+    return item;
+  });
   const groupedItems = mainContextMenuOn || sideChat
     ? groupMainSidebarMenu(
-        projectedItems,
-        new Set(
-          projectedItems
-            .filter((item) => {
-              const id = placementIDForConversationMenuKey(item.key);
-              return Boolean(id && menuPlacements.pinned.includes(id));
-            })
-            .map((item) => item.key),
-        ),
+        countedItems,
+        pinnedKeys,
         mainContextMenuOn ? priorMainItems : [],
         mainContextMenuOn && priorMainsLoading,
         mainContextMenuOn,
       )
-    : projectedItems;
+    : countedItems;
   const items = fenceMenuItems(groupedItems, effectiveEpoch, pendingActionsRef.current, isMenuCurrent, isOpCurrent);
   const viewProps: ConversationRowMenuViewProps = {
     s,
@@ -803,14 +804,68 @@ function ConversationRowMenuBody({
   return <ConversationRowMenuView {...viewProps} />;
 }
 
+function conversationGroupItems(
+  groupMenu: ConversationRowMenuBodyProps["groupMenu"],
+  builtIn: boolean | undefined,
+  isMenuCurrent: () => boolean,
+): MenuItem[] {
+  if (groupMenu && !builtIn) {
+    const blocked = Boolean(groupMenu.blocked);
+    const pick = (action: { kind: "new" } | { kind: "move"; tag: string }) => () => {
+      if (isMenuCurrent()) groupMenu.choose(action);
+    };
+    const groupItems: MenuItem[] = [
+      // projected through core/navigation.conversation-group
+      { key: "group-new", label: t("conversation-groups.new_group"), icon: "tag", disabled: blocked, detail: groupMenu.blocked, onSelect: pick({ kind: "new" }) },
+    ];
+    if (groupMenu.groups.length > 0) {
+      groupItems.push(
+        // projected through core/navigation.conversation-group
+        {
+          key: "group-move",
+          label: t("conversation-groups.move_to_group"),
+          icon: "cornerDownRight",
+          disabled: blocked,
+          onSelect: () => {},
+          children: blocked ? undefined : [
+            ...groupMenu.groups.map((g): MenuItem => ({
+              key: `group:${g.tag}`,
+              label: g.tag,
+              lead: <span aria-hidden className="size-2.5 shrink-0 rounded-full" style={{ background: hue(g.color) }} />,
+              radio: true,
+              checked: g.tag === groupMenu.group,
+              onSelect: pick({ kind: "move", tag: g.tag }),
+            })),
+            // projected through core/navigation.conversation-group
+            { key: "group-new-sub", label: t("conversation-groups.new_group"), icon: "tag", divider: true, onSelect: pick({ kind: "new" }) },
+          ],
+        },
+      );
+    }
+    if (groupMenu.group) {
+      groupItems.push(
+        // projected through core/navigation.conversation-group
+        { key: "group-out", label: t("conversation-groups.remove_from_group"), icon: "logout", disabled: blocked, onSelect: pick({ kind: "move", tag: "" }) },
+      );
+    }
+    return groupItems;
+  }
+  return [];
+}
+
+export function conversationGroupMenuItems(source: NonNullable<ConversationRowMenuProps["groupSource"]>, anchor: HTMLElement): MenuItem[] {
+  const menu = sidebarGroupMenu(source, anchor);
+  return conversationGroupItems(menu, false, () => Boolean(source.action && groupWriteCurrent(source.action)));
+}
+
 function sidebarGroupMenu(source: NonNullable<ConversationRowMenuProps["groupSource"]>, anchor: HTMLElement): ConversationRowMenuBodyProps["groupMenu"] {
-  const { action, chat, onChoose, edit } = source;
-  if (!groupWriteCurrent(action)) return;
+  const { chat, onChoose, edit } = source;
+  if (!source.action) return { groups: source.groups, group: groupOf(chat.tags, source.groups), blocked: groupHoldText(source.hold), choose: () => {} };
+  const { action } = source;
   return {
     groups: action.expected,
     group: groupOf(chat.tags, action.expected),
     choose: choice => {
-      if (!groupWriteCurrent(action)) return;
       onChoose?.();
       if (choice.kind === "new") edit({ action, anchor, chat });
       else void import("../lib/conversation-groups-save").then(m => m.moveToGroup(action, chat, choice.tag));
@@ -1044,6 +1099,7 @@ export function ConversationRowMenu({ s, main, leader, pinned, builtIn, anchor, 
       canConvertToPin={canConvertToPin}
       orthogonalPins={orthogonalPins}
       builtIn={builtIn}
+      anchor={anchor}
       at={p}
       canDelete={canDelete}
       canMoveToDirection={canMoveToDirection}
@@ -1080,15 +1136,28 @@ export function ConversationRowMenu({ s, main, leader, pinned, builtIn, anchor, 
   );
 
   const withMoveDirection = (canDelete: boolean, mainCaps: MainCapabilities) => {
-    if (!orthogonalPins && !main && !builtIn && !leader && !hasCustomItems && deps?.canMoveToDirection === undefined) {
-      return <DefaultMoveDirectionBridge s={s} render={(canMove) => renderBody(canDelete, mainCaps, canMove)} />;
+    // Keep the bridge mounted across `leader` / `orthogonalPins` flips so ConversationRowMenuBody and <Menu> never remount.
+    if (!main && !builtIn && !hasCustomItems && deps?.canMoveToDirection === undefined) {
+      return (
+        <DefaultMoveDirectionBridge
+          s={s}
+          active={!orthogonalPins && !leader}
+          render={(canMove) => renderBody(canDelete, mainCaps, canMove)}
+        />
+      );
     }
     return renderBody(canDelete, mainCaps, Boolean(deps?.canMoveToDirection));
   };
 
   const withMainCaps = (canDelete: boolean) => {
-    if ((main || s.assistant) && !builtIn && !hasCustomItems && mainCapsDep === undefined) {
-      return <DefaultMainCapabilitiesBridge s={s} render={(caps) => withMoveDirection(canDelete, caps)} />;
+    if (!builtIn && !hasCustomItems && mainCapsDep === undefined) {
+      return (
+        <DefaultMainCapabilitiesBridge
+          s={s}
+          active={Boolean(main || s.assistant)}
+          render={(caps) => withMoveDirection(canDelete, caps)}
+        />
+      );
     }
     return withMoveDirection(canDelete, controlledMainCaps ?? NO_MAIN_CAPABILITIES);
   };

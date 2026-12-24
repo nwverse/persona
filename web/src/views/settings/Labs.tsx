@@ -10,12 +10,13 @@ import { navigate } from "../../lib/router";
 import type { ConfigurationDocument, ConfigurationGroup, ConfigurationSource } from "../../lib/configuration/contract";
 import { ConfigurationController, type FormState } from "../../lib/configuration/controller";
 import type { ConfigurationGuidance } from "../../lib/configuration/guidance";
-import { TERMINAL_LABS_ID, TERMINAL_LOCAL_OUTPUT_LABS_ID, unseenLabs, visibleLabs, type LabId } from "../../lib/labs-catalog";
+import { TERMINAL_LOCAL_OUTPUT_LABS_ID, unseenLabs, visibleLabs, type LabId } from "../../lib/labs-catalog";
 import { labsProfileMatches, useLabsInputs } from "../../lib/labs-seen";
 import { markLabsSeen } from "../../lib/labs-seen-write";
 import { agentsHighlightsLabsSource } from "../../lib/labs-agents-highlights";
 import { kbTopicTreeLabsSource } from "../../lib/labs-kb-topic-tree";
 import { collaborationRolesSettingsHref, collaborationWorkspaceLabsSource } from "../../lib/labs-collaboration-workspace";
+import { switchReferenceHandoffLabsSource } from "../../lib/labs-switch-reference-handoff";
 import { coveredByTaskLabsSource } from "../../lib/labs-covered-by-task";
 import { sidebarKeepPlaceLabsSource } from "../../lib/labs-sidebar-keep-place";
 import { codeProjectsLabsSource } from "../../lib/labs-code-projects";
@@ -23,7 +24,6 @@ import { sidebarDerivedNavLabsSource } from "../../lib/labs-sidebar-derived-nav"
 import { DerivedClickPopoverOption } from "./DerivedClickPopoverOption";
 import { verifyDrawerLabsSource } from "../../lib/labs-verify-drawer";
 import { uiLabSource } from "../../lib/ui-lab-source";
-import { todoDetailLayoutLabsSource } from "../../lib/labs-todo-detail-layout";
 import { reviewReportLabsSource } from "../../lib/labs-review-report";
 import { sessionInsightsLabsSource } from "../../lib/labs-session-insights";
 import { graphNarrowLabsSource } from "../../lib/labs-graph-narrow";
@@ -39,10 +39,11 @@ import { MODEL_ROLES_FEATURE } from "../../lib/model-profiles";
 import { useStore } from "../../lib/store";
 import { workspaceLabsSource } from "../../lib/labs-workspace";
 import { selectionAutofocusLabsSource } from "../../lib/labs-selection-autofocus";
+import { directionOutlineLabsSource } from "../../lib/labs-direction-outline";
 import { selectionMenuLabsSource } from "../../lib/labs-selection-menu";
 import { meetingAutoJoinLabsSource } from "./labs-meeting-auto-join";
 import { onlineMeetingsLabsSource } from "./labs-online-meetings";
-import { TERMINAL_LABS_FIELD, TERMINAL_LOCAL_OUTPUT_FIELD, terminalLabsSource, terminalLocalOutputLabsSource } from "../../lib/labs-terminal";
+import { TERMINAL_LOCAL_OUTPUT_FIELD, terminalLocalOutputLabsSource } from "../../lib/labs-terminal";
 import { Icon } from "../../ui/icons";
 import { StatusMark } from "../../ui/StatusMark";
 import { Button, cx, Dialog, Loading } from "../../ui/atoms";
@@ -63,14 +64,10 @@ export interface LabsModule {
   guidance?: ConfigurationGuidance;
 }
 
-const terminal = terminalLabsSource();
 const terminalLocalOutput = terminalLocalOutputLabsSource();
-const kbTopicTree = kbTopicTreeLabsSource();
-const sideWorkspace = workspaceLabsSource();
-const sessionInsights = sessionInsightsLabsSource();
 const graphNarrow = graphNarrowLabsSource();
-const selectionMenu = selectionMenuLabsSource();
 const selectionAutofocus = selectionAutofocusLabsSource();
+const directionOutline = directionOutlineLabsSource();
 const meetingAutoJoin = meetingAutoJoinLabsSource();
 const onlineMeetings = onlineMeetingsLabsSource();
 function labTocTitle(doc: ConfigurationDocument, group: ConfigurationGroup): string | undefined {
@@ -447,6 +444,8 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
   // The order here also preserves the existing full Labs dialog.
   const cards = {
     timeline_highlights: manager && form(timelineHighlightsLabsSource(manager), { fieldBadge: badge("timeline_highlights") }),
+    switch_reference_handoff: manager && anchored("switch-reference-handoff-lab",
+      form(switchReferenceHandoffLabsSource(manager), { fieldBadge: badge("switch_reference_handoff") })),
     agents_highlights: manager && agentsHighlightsPlacement.placement === "labs"
       ? targeted(agentsHighlightsPlacement.target?.target, form(agentsHighlightsLabsSource(manager), { fieldBadge: badge("agents_highlights") }))
       : null,
@@ -469,7 +468,6 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
     online_meetings: anchored("online-meetings-lab", form(onlineMeetings)),
     readable_work_rows: manager && anchored("readable-work-rows-lab", form(readableWorkRowsLabsSource(manager))),
     health_strength_atlas: healthManager && form(healthStrengthAtlasLabsSource(healthManager)),
-    todo_detail_layout: anchored("todo-detail-layout-lab", form(todoDetailLayoutLabsSource(manager), { fieldBadge: badge("todo_detail_layout", "layout") })),
     health_main_chat: healthManager && anchored("health-main-chat-lab",
       form(healthMainChatLabsSource(healthManager))),
     health_workspace: anchored("health-workspace-lab", <HealthWorkspaceLab labCard={labCard} />),
@@ -482,12 +480,11 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
         })}
       </div>
     ),
-    terminal: form(terminal, { fieldBadge: badge(TERMINAL_LABS_ID, TERMINAL_LABS_FIELD) }),
     terminal_local_output: form(terminalLocalOutput, { fieldBadge: badge(TERMINAL_LOCAL_OUTPUT_LABS_ID, TERMINAL_LOCAL_OUTPUT_FIELD) }),
     sidebar_keep_place: sidebarKeepPlacePlacement.placement === "labs"
       ? targeted(sidebarKeepPlacePlacement.target?.target, form(sidebarKeepPlaceLabsSource(manager), { fieldBadge: badge("sidebar_keep_place", "keep_place") }))
       : null,
-    kb_topic_tree: form(kbTopicTree),
+    kb_topic_tree: form(kbTopicTreeLabsSource(manager), { fieldBadge: badge("kb_topic_tree", "topic_tree") }),
     code_projects: form(codeProjectsLabsSource(manager), { fieldBadge: badge("code_projects", "enabled") }),
     sidebar_derived_nav: form(sidebarDerivedNavLabsSource(manager), {
       fieldExtra: (field, _ctl, state) => field.id === "derived_nav" ? (
@@ -500,12 +497,13 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
       ) : undefined,
     }),
     verify_drawer: anchored("verify-drawer-lab", form(verifyDrawerLabsSource(manager), { fieldBadge: badge("verify_drawer", "enabled") })),
-    side_workspace: anchored("side-workspace-lab", form(sideWorkspace)),
+    side_workspace: anchored("side-workspace-lab", form(workspaceLabsSource(manager), { fieldBadge: badge("side_workspace", "enabled") })),
     review_report: anchored("review-report-lab", form(reviewReportLabsSource(manager), { fieldBadge: badge("review_report") })),
-    session_insights: anchored("session-insights-lab", form(sessionInsights)),
+    session_insights: anchored("session-insights-lab", form(sessionInsightsLabsSource(manager), { fieldBadge: badge("session_insights") })),
     graph_narrow: anchored("graph-narrow-lab", <GraphNarrowLab labCard={labCard} />),
-    selection_menu: anchored("selection-menu-lab", form(selectionMenu)),
+    selection_menu: anchored("selection-menu-lab", form(selectionMenuLabsSource(manager), { fieldBadge: badge("selection_menu", "enabled") })),
     selection_autofocus: anchored("selection-autofocus-lab", form(selectionAutofocus)),
+    direction_outline: anchored("direction-outline-lab", form(directionOutline)),
   };
 
   if (!labCard) {
@@ -519,11 +517,11 @@ function LabCards({ manager, newIds = [], labCard }: { manager: string; newIds?:
 
   const categoryCards: Partial<Record<V2CategoryId, readonly (keyof typeof cards)[]>> = {
     appearance: ["rpg_role_icons", "visual_answers", "readable_work_rows", "graph_narrow"],
-    "interface-layout": ["focused_directions", "sidebar_keep_place", "code_projects", "sidebar_derived_nav", "side_workspace", "todo_detail_layout", "task_detail_tabs", "verify_drawer"],
-    assistant: ["timeline_highlights", "main_context_menu", "session_insights", "selection_menu", "selection_autofocus"],
+    "interface-layout": ["focused_directions", "sidebar_keep_place", "code_projects", "sidebar_derived_nav", "side_workspace", "task_detail_tabs", "verify_drawer"],
+    assistant: ["timeline_highlights", "switch_reference_handoff", "main_context_menu", "session_insights", "selection_menu", "selection_autofocus", "direction_outline"],
     knowledge: ["kb_topic_tree"],
     automation: ["collaboration_workspace", "covered_by_task", "review_report"],
-    agents: ["agents_highlights", "terminal", "terminal_local_output"],
+    agents: ["agents_highlights", "terminal_local_output"],
     integrations: ["meeting_auto_join", "online_meetings", "health_main_chat", "health_workspace", "health_dashboard", "health_strength_atlas"],
   };
   return (

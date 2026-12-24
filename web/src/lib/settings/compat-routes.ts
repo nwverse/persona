@@ -51,7 +51,7 @@ const LEGACY_TABS = new Map<string, SettingsV2Route>(Object.entries({
 // Fragments that identify a page on their own, including sections moved out of General, Advanced or Persona.
 // Other fragments keep their original spelling and use the destination of their tab.
 const ANCHORED_CATEGORIES = {
-  general: ["settings-translation", "translate-auto", "translate-model", "translate-reply-display", "about-persona"],
+  general: ["settings-translation", "translate-auto", "translate-model", "translate-reply-display", "templates", "template-default", "template-import", "about-persona"],
   appearance: [
     "appearance", "theme", "text-size", "chat-width", "chat-composer-width", "surface-style", "glass-translucency", "theme-color", "extension-theme",
     "typography", "font", "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "sidebar-pages",
@@ -63,7 +63,12 @@ const ANCHORED_CATEGORIES = {
   notifications: ["messages-entry", "messages-sources", "messages-collab", "messages-collab-lark", "messages-collab-lark-template", "messages-agents", "system", "notify-system", "notify-quiet", "done", "attention-decay", "extension-alerts"],
   shortcuts: ["shortcuts-all", "shortcuts-terminal"],
   assistant: ["avatar", "managers"],
-  memory: ["knows", "memory-dreaming", "standing-memory", "direction-notes", "task-lessons"],
+  memory: [
+    "knows", "memory-files", "memory-dreaming", "memory-dreaming-switch", "standing-memory", "direction-notes", "task-lessons",
+    "memory-quality", "memory-quality-repeat-memory-cooldown", "memory-quality-preference-source-evidence",
+    "memory-quality-task-outcome-evidence", "memory-quality-style-regression-gate", "memory-quality-weighted-lexical-ranking",
+    "memory-quality-unique-project-alias", "memory-quality-budget-fairness", "memory-quality-quality-report",
+  ],
   knowledge: ["knowledge-topics", "knowledge-items", "knowledge-messages", "knowledge-docs", "knowledge-source-overrides"],
   automation: [
     "proactive", "routines", "watches", "park-watch-auto-approve", "watch-stall-guard", "inbox-twin", "quiet-tasks", "background-folded", "follow-up-behavior",
@@ -89,7 +94,7 @@ const ANCHORED_CATEGORIES = {
     "settings-model-groups", "model-profiles", "discovered-tools", "settings-discovered-tools", "execution-channels",
     "main-compact-window", "idle-auto-compact", "agy-idle-auto-compact", "idle-release",
   ],
-  agents: ["settings-claude", "settings-codex", "settings-agy", "settings-omp", "settings-grok", "agent-preferences", "agent-open", "agent-details", "highlights"],
+  agents: ["settings-claude", "settings-codex", "settings-agy", "settings-omp", "settings-grok", "agent-preferences", "agent-open", "agent-default-view", "agent-details", "highlights"],
   repositories: ["repositories", "repository-mirror-defaults", "repository-mirror-default-mode", "repository-mirror-default-interval"],
   skills: ["skills", "cli-skills", "saved-prompts", "context-budget", "tools-mcp", "main-tool-surface"],
   integrations: ["integrations"],

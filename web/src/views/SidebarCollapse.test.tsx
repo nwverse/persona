@@ -2,6 +2,7 @@
 // The sidebar folds (#2524): to a rail of icons with its button or ⌘⌥B / Ctrl+Alt+B (kept across reloads), and each of
 // its blocks under its title: Pages, Agents, and the groups inside Agents, each fold kept in this browser.
 import { act } from "react";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // the feature modules (the health page is one: docs/web/web.md "Modules")
@@ -18,6 +19,7 @@ import { adoptSidebarOmitted, getSidebarPrefs, setPageGroup, setPageShown } from
 import { addPageGroup } from "../lib/sidebar-page-more";
 import { startRoute } from "../lib/start-page";
 import { getState, refresh, reset } from "../lib/store";
+import { optInModuleFeatures, optInModules } from "../test/opt-in-modules";
 import type { AssistantInfo, Session } from "../lib/types";
 import { eventChord, getBindings, matchShortcut } from "../lib/shortcuts";
 import { checkBinding } from "../lib/shortcut-catalog";
@@ -62,7 +64,9 @@ const withAgent = async () => {
 };
 
 beforeEach(() => {
+  optInModules("health");
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   setSidebarCollapsed(false);
   vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response("{}", { headers: { "Content-Type": "application/json" } }))));
   history.replaceState(null, "", "/");
@@ -197,7 +201,7 @@ describe("localized page names in the drawer and desktop sidebar (#3579)", { tim
   afterEach(() => initI18n("zh-Hans"), 30_000);
 
   it("masks entries in the list, groups and More without changing routes, modules or saved destinations", async () => {
-    Object.assign(getState(), { conn: "online", features: ["navigation_sidebar_visibility_v1"] });
+    Object.assign(getState(), { conn: "online", features: [...optInModuleFeatures("health"), "navigation_sidebar_visibility_v1"] });
     const group = addPageGroup([""], "Work");
     setPageGroup("kb", group);
     setPageShown("routines", false);
@@ -552,7 +556,7 @@ describe("the main conversation: Persona chats' first row, pinned (the owner, 20
     await flush();
     expect(newChats()).toEqual([]);
     await load();
-    // one entry: the compose icon at the end of the Persona chats title, as on the phone's sidebar, folded or not; not a row
+    // one entry: the "+" icon at the end of the Persona chats title, matching Agents' add button, folded or not; not a row
     expect(newChats()).toHaveLength(1);
     const icon = newChats()[0];
     expect(icon.textContent).toBe("");
@@ -595,8 +599,8 @@ describe("the main conversation: Persona chats' first row, pinned (the owner, 20
     expect(rows.slice(1).some((a) => a.textContent?.includes("整理周报"))).toBe(true);
     // the pages come before it
     expect(host.querySelector('a[href="/overview"]')!.compareDocumentPosition(mainRow()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    // a row: its name, then its pending count, in its name too
-    expect(mainRow().textContent).toBe("主对话2");
+    // a row: its name, then its pending count (direction hint with conversation trees enabled by default), in its name too
+    expect(mainRow().textContent).toBe(`主对话${t("sidebar.leader_needs_you", { count: 2 })}`);
     expect(mainRow().getAttribute("data-main-waiting")).toBe("2");
     expect(mainRow().getAttribute("aria-label")).toBe(t("sidebar.main_waiting_badge_title", { count: 2 }));
     expect(mainRow().title).toContain("主对话");

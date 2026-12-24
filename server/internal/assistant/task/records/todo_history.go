@@ -19,12 +19,14 @@ var _ TodoReader = (*db.DB)(nil)
 // TodoHistory keeps only the identifiers of closed rows whose details are
 // absent from the book. The book lock protects membership, never database I/O.
 type TodoHistory[T any] struct {
-	reader  TodoReader
-	decode  func(db.TodoSupervisionRow) *T
-	cutoff  time.Time
-	cold    map[string]bool
-	written map[string]bool // notes published independently of the ledger
+	reader   TodoReader
+	decode   func(db.TodoSupervisionRow) *T
+	cutoff   time.Time
+	cold     map[string]bool
+	written  map[string]bool // notes published independently of the ledger
+	handoffs map[string]*T   // minimal retained handoff records for cold parents, keyed by parent id
 	historyCache[todoDetail[T]]
+	states historyCache[todoState] // every to-do's, open ones too (States)
 }
 
 type todoDetail[T any] struct {
@@ -37,7 +39,8 @@ func NewTodoHistory[T any](store any, decode func(db.TodoSupervisionRow) *T) *To
 	if !ok {
 		return nil
 	}
-	return &TodoHistory[T]{reader: reader, decode: decode, cutoff: time.Now().Add(-7 * 24 * time.Hour), cold: map[string]bool{}}
+	return &TodoHistory[T]{reader: reader, decode: decode, cutoff: time.Now().Add(-7 * 24 * time.Hour), cold: map[string]bool{},
+		historyCache: historyCache[todoDetail[T]]{limit: todoHistoryBytes}, states: historyCache[todoState]{limit: briefHistoryBytes}}
 }
 
 // Index is called for terminal rows only. A failed start can still be open.
@@ -50,11 +53,40 @@ func (h *TodoHistory[T]) Index(id string, done time.Time) bool {
 }
 
 // Promote is called before publishing a committed write or deletion. A
-// racing batch can populate the FIFO but cannot replace a live book row.
+// racing batch can still keep what it read but cannot replace a live book row.
 func (h *TodoHistory[T]) Promote(id string) {
 	if h != nil {
 		delete(h.cold, id)
 		delete(h.written, id)
+		delete(h.handoffs, id)
+		h.drop(id)
+	}
+}
+
+// SetHandoff stores a minimal handoff record for a cold parent under the book lock.
+func (h *TodoHistory[T]) SetHandoff(id string, v *T) {
+	if h == nil {
+		return
+	}
+	if v == nil {
+		delete(h.handoffs, id)
+		return
+	}
+	if h.handoffs == nil {
+		h.handoffs = map[string]*T{}
+	}
+	h.handoffs[id] = v
+}
+
+// VisitHandoffs iterates retained cold-parent handoff records under the caller's book lock.
+func (h *TodoHistory[T]) VisitHandoffs(fn func(parentID string, v *T)) {
+	if h == nil {
+		return
+	}
+	for id, v := range h.handoffs {
+		if v != nil {
+			fn(id, v)
+		}
 	}
 }
 
@@ -76,7 +108,7 @@ func (h *TodoHistory[T]) RowWritten(id string, hasLedger bool) {
 	h.written[id] = true
 }
 
-func (h *TodoHistory[T]) load(ctx context.Context, reader TodoReader, ids []string, out map[string]*todoDetail[T]) error {
+func (h *TodoHistory[T]) load(ctx context.Context, reader TodoReader, ids []string, keep keepRecord[todoDetail[T]]) error {
 	rows, err := reader.TodoDetailsByID(ctx, ids)
 	if err != nil {
 		return err
@@ -94,7 +126,7 @@ func (h *TodoHistory[T]) load(ctx context.Context, reader TodoReader, ids []stri
 				continue
 			}
 		}
-		out[row.ID] = d
+		keep(row.ID, d, len(row.Notes)+len(row.Ledger))
 	}
 	return nil
 }
@@ -123,8 +155,9 @@ func (h *TodoHistory[T]) BatchLocked(ctx context.Context, mu *sync.RWMutex, sele
 	if len(tx) != 0 {
 		reader = tx[0]
 	}
-	batch, err := h.fetch(ctx, ids, func(ctx context.Context, missing []string, out map[string]*todoDetail[T]) error {
-		return h.load(ctx, reader, missing, out)
+	// a transaction may read what it never commits
+	batch, err := h.fetch(ctx, ids, len(tx) == 0, func(ctx context.Context, missing []string, keep keepRecord[todoDetail[T]]) error {
+		return h.load(ctx, reader, missing, keep)
 	})
 	mu.RLock()
 	if err != nil {
@@ -161,8 +194,8 @@ func (h *TodoHistory[T]) WarmLocked(ctx context.Context, mu *sync.RWMutex, id st
 		return nil
 	}
 	mu.Unlock()
-	batch, err := h.fetch(ctx, []string{id}, func(ctx context.Context, missing []string, out map[string]*todoDetail[T]) error {
-		return h.load(ctx, h.reader, missing, out)
+	batch, err := h.fetch(ctx, []string{id}, true, func(ctx context.Context, missing []string, keep keepRecord[todoDetail[T]]) error {
+		return h.load(ctx, h.reader, missing, keep)
 	})
 	mu.Lock()
 	if !h.cold[id] {

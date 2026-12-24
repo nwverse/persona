@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/identity"
 	"maps"
 	"net/http"
 	"slices"
@@ -13,7 +14,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/deployverify"
 	"github.com/nwverse/persona/server/internal/assistant/githubdiag"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/update"
@@ -75,6 +78,12 @@ type hubBuildReader interface {
 	HubBuild(ctx context.Context) (version, commit string, err error)
 }
 
+// deployReceipt identifies the PR's commit in the running build and how the manifest named it.
+type deployReceipt struct {
+	sha    string
+	byHead bool
+}
+
 // deployProbe is how a Service checks deploys: the hub's build and the forge. Nil fields are the real ones.
 type deployProbe struct {
 	hubBuild func(ctx context.Context) (version, commit string, err error)
@@ -86,11 +95,14 @@ type deployProbe struct {
 	// githubDown: GitHub failed to answer until then (a hub that cannot reach it waits on no timeouts meanwhile).
 	githubDown    time.Time
 	githubFailure error
+	githubSoft    deployverify.GitHubSoft
 
 	// listPaths are where the deployed-commits file is looked for (nil: deployedFiles; tests set their own), files
 	// the ones read (deployed_commits.go).
-	listPaths []string
-	files     update.DeploymentFiles
+	listPaths  []string
+	files      update.DeploymentFiles
+	authStatus githubdiag.StatusCache
+	external   deployverify.Checker
 }
 
 // prSeen is sweepPRs' last look at a to-do's PR: against which hub commit, what it said, when.
@@ -151,7 +163,11 @@ func (s *Service) checkPRDeployment(ctx context.Context, pr string, checkMerge b
 		return deployResult{State: deployUnverified}
 	}
 	// A repaired receipt changes what we know about the running build, including during a GitHub pause.
-	l := s.deployedListFor(hub)
+	paths := s.deploy.listPaths
+	if paths == nil {
+		paths = update.DeployedCommitPaths(identity.HomeDir())
+	}
+	l := s.deploy.files.For(hub, paths)
 	hasList := l != nil && strings.EqualFold(l.Repository(), repo)
 	var receipt deployReceipt
 	if hasList {
@@ -176,17 +192,26 @@ func (s *Service) checkPRDeployment(ctx context.Context, pr string, checkMerge b
 		if paused {
 			cacheable = false
 			r.Err = errors.New("GitHub merge verification is paused; retry after the pause")
+		} else if err, ok := s.deploy.githubSoft.Cooldown(deployverify.SoftKeys(repo, number), func() bool { return s.githubAuthAvailable(ctx) }); ok {
+			cacheable = false
+			r.Err = err
 		} else if merged, sha, err := s.forge().PRMerge(ctx, repo, number); err != nil {
 			r.Err = err
-			cacheable = !errors.Is(err, errGitHubUnconfigured)
-		} else if merged {
-			r.Merge = sha
+			cacheable = deployverify.SoftKey(repo, number, err) == ""
+			if !cacheable {
+				s.deploy.githubSoft.Note(deployverify.SoftKey(repo, number, err), err, s.logf)
+			}
 		} else {
-			r.NotMerged = true
+			s.deploy.githubSoft.Clear(deployverify.SoftKeys(repo, number)...)
+			if merged {
+				r.Merge = sha
+			} else {
+				r.NotMerged = true
+			}
 		}
 	} else {
 		r = s.compareGitHub(ctx, repo, number, hub)
-		cacheable = !errors.Is(r.Err, errGitHubUnconfigured)
+		cacheable = deployverify.SoftKey(repo, number, r.Err) == ""
 		if hasList && (r.State == deployUnknown || r.State == deployUnverified) {
 			r.State, r.Err = l.ResolveUncertainDeploy(ctx, s.forge(), repo, r.State, r.Merge, r.Err)
 		}
@@ -215,16 +240,14 @@ func (s *Service) compareGitHub(ctx context.Context, repo string, number int, hu
 	if down {
 		return deployResult{State: deployUnknown, Hub: hub, Err: fmt.Errorf("GitHub verification paused until %s; original failure: %v", resume.UTC().Format(time.RFC3339), reason)}
 	}
+	if err, ok := s.deploy.githubSoft.Cooldown(deployverify.SoftKeys(repo, number), func() bool { return s.githubAuthAvailable(ctx) }); ok {
+		return deployResult{State: deployUnknown, Hub: hub, Err: err}
+	}
 	r := s.compareGitHubNow(ctx, repo, number, hub)
 	if r.State == deployUnknown && !errors.Is(r.Err, errForgeNotFound) && !errors.Is(r.Err, errForgeUnprocessable) {
-		if errors.Is(r.Err, errGitHubUnconfigured) {
-			// Missing local GitHub authentication is not evidence that GitHub is down; allow immediate recovery once connected.
-			s.logf("deploy verification unavailable: %v; no global pause for unconfigured authentication", r.Err)
-			return r
-		}
-		if githubdiag.IsPermission(r.Err) {
-			// Authorization failures are not evidence that GitHub is down for other PRs.
-			s.logf("deploy verification unavailable: %v; no global pause for permission errors", r.Err)
+		if deployverify.SoftKey(repo, number, r.Err) != "" {
+			// Local authentication and authorization failures are not evidence that GitHub is down for other PRs.
+			s.deploy.githubSoft.Note(deployverify.SoftKey(repo, number, r.Err), r.Err, s.logf)
 			return r
 		}
 		p.mu.Lock()
@@ -237,10 +260,22 @@ func (s *Service) compareGitHub(ctx context.Context, repo string, number int, hu
 	return r
 }
 
+func (s *Service) githubAuthAvailable(ctx context.Context) bool {
+	if s.deploy.forge != nil {
+		if _, ok := s.deploy.forge.(githubForge); !ok {
+			return false
+		}
+	}
+	return s.githubAuthReady(ctx)
+}
+
 func (s *Service) compareGitHubNow(ctx context.Context, repo string, number int, hub string) deployResult {
 	f := s.forge()
 	r := deployResult{Hub: hub}
 	merged, sha, err := f.PRMerge(ctx, repo, number)
+	if err == nil {
+		s.deploy.githubSoft.Clear(deployverify.SoftKeys(repo, number)...)
+	}
 	switch {
 	case err != nil:
 		r.State, r.Err = deployUnknown, fmt.Errorf("the PR: %w", err)
@@ -407,10 +442,8 @@ func (s *Service) watchDeploy(ctx context.Context, id string, w deployWatch) {
 }
 
 func (s *Service) saveStagesLocked(ctx context.Context, id string) {
-	if st := s.store(); st != nil {
-		if err := st.PutSetting(ctx, reportStagesKey, s.reports.stages); err != nil {
-			s.logf("task %s: stages: %v", id, err)
-		}
+	if err := s.putStages(ctx, s.reports.stages); err != nil {
+		s.logf("task %s: stages: %v", id, err)
 	}
 }
 
@@ -419,7 +452,7 @@ var prStatusPassMost = time.Minute
 
 // sweepPRStatusesBounded is sweepPRStatuses, then sweepParkIssues, with its own deadline (prStatusPassMost).
 func (s *Service) sweepPRStatusesBounded(now time.Time) {
-	ctx, cancel := context.WithTimeout(context.Background(), prStatusPassMost)
+	ctx, cancel := s.tasks.turns.judging.Detach(context.Background(), prStatusPassMost) // ended by the stop (stopTasks)
 	defer cancel()
 	s.refreshServingCriterionBuilds(ctx)
 	s.sweepPRStatuses(ctx, now)
@@ -431,7 +464,7 @@ func (s *Service) sweepPRStatusesBounded(now time.Time) {
 func (s *Service) sweepDeploys(now time.Time) {
 	defer s.sweepTopicFollowupsBounded(now)
 	defer s.sweepParkRepliesBounded(now)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := s.tasks.turns.judging.Detach(context.Background(), 2*time.Minute) // ended by the stop (stopTasks)
 	defer cancel()
 	b := &s.reports
 	watches := s.todoStages(ctx)
@@ -443,11 +476,11 @@ func (s *Service) sweepDeploys(now time.Time) {
 	// second timer (#12371).
 	defer s.sweepPRFollowupsBounded(now)
 	hub, err := s.runningHubCommit(ctx)
+	defer s.sweepParkDeployments(now, hub)
 	if err != nil {
 		s.logf("deploys: the hub's health: %v", err)
 		return
 	}
-	defer s.sweepParkDeployments(now, hub)
 	s.sweepPRs(ctx, now, hub, watches)
 	for id, stage := range watches {
 		if stage.Deploy == nil {
@@ -474,7 +507,7 @@ func (s *Service) sweepDeploys(now time.Time) {
 			if kept {
 				s.setTaskStageOn(ctx, id, "deploy", "", "", false, w.PR)
 				if w.Reply != "" {
-					s.askAcceptance(t, w.MachineID, w.SessionID, w.Reply)
+					s.askAcceptance(ctx, t, w.MachineID, w.SessionID, w.Reply)
 				}
 			}
 		case r.State == deployUnverified:
@@ -647,9 +680,10 @@ func (s *Service) unwatchDeploy(ctx context.Context, id string, since time.Time)
 // githubForge uses the signed-in connector, else the hub user's authenticated GitHub CLI.
 // Production never falls back to anonymous HTTP. Custom API bases are used by transport tests.
 type githubForge struct {
-	base   string
-	client *http.Client
-	via    func(ctx context.Context, path string, out any) (bool, error)
+	base       string
+	client     *http.Client
+	via        func(ctx context.Context, path string, out any) (bool, error)
+	configPath string
 }
 
 var githubHTTP = &http.Client{Timeout: 15 * time.Second}
@@ -669,7 +703,7 @@ func (s *Service) forge() prForge {
 	if s.deploy.forge != nil {
 		return s.deploy.forge
 	}
-	g := githubForge{base: "https://api.github.com", client: githubHTTP}
+	g := githubForge{base: "https://api.github.com", client: githubHTTP, configPath: s.repositoryConfig}
 	if c, ok := s.ext.(githubGetter); ok {
 		g.via = c.GitHubGet
 	}
@@ -680,91 +714,61 @@ var (
 	errForgeNotFound      = githubdiag.ErrNotFound
 	errForgeUnprocessable = githubdiag.ErrUnprocessable
 	errGitHubUnconfigured = githubdiag.ErrUnconfigured
-	hasGitHubCLI          = githubdiag.HasCLI
 )
 
+func (s *Service) githubExtensionConnected(ctx context.Context, g githubForge) bool {
+	if g.via == nil {
+		return false
+	}
+	if st, ok := s.ext.(githubConnectorStatus); ok {
+		return st.GitHubConnected(ctx)
+	}
+	return true
+}
+
+func (s *Service) githubAuthStatus(ctx context.Context) assistantwire.GitHubAuthStatus {
+	if s.deploy.forge != nil {
+		if g, ok := s.deploy.forge.(githubForge); ok {
+			if g.base != "https://api.github.com" {
+				return s.deploy.authStatus.StaticReady(githubdiag.ReasonCustomBase)
+			}
+			return s.deploy.authStatus.Status(ctx, s.githubExtensionConnected(ctx, g), cmp.Or(g.configPath, s.repositoryConfig))
+		}
+		return s.deploy.authStatus.StaticReady(githubdiag.ReasonForgeOverride)
+	}
+	g, _ := s.forge().(githubForge)
+	return s.deploy.authStatus.Status(ctx, s.githubExtensionConnected(ctx, g), g.configPath)
+}
+
+func (s *Service) githubAuthReady(ctx context.Context) bool {
+	return s.githubAuthStatus(ctx).State == assistantwire.GitHubAuthReady
+}
+
+func (s *Service) resetFailedPRSeenOnAuthRecovery(ctx context.Context) {
+	if !s.deploy.authStatus.CheckRecovered(s.githubAuthStatus(ctx)) {
+		return
+	}
+	s.deploy.mu.Lock()
+	clear(s.deploy.seen)
+	s.deploy.mu.Unlock()
+}
+
 func (g githubForge) get(ctx context.Context, path string, out any) error {
-	return githubdiag.Get(ctx, g.base, g.client, g.via, path, out)
+	return githubdiag.GetWithConfig(ctx, g.base, g.client, g.via, g.configPath, path, out)
 }
 
 func (g githubForge) IsPR(ctx context.Context, repo string, number int) (bool, error) {
-	var issue struct {
-		PR *struct{} `json:"pull_request"`
-	}
-	err := g.get(ctx, fmt.Sprintf("/repos/%s/issues/%d", repo, number), &issue)
-	if errors.Is(err, errForgeNotFound) {
-		// Issue access and PR access can differ. A readable repository alone does not establish PR permissions.
-		var pr struct {
-			Number int `json:"number"`
-		}
-		err := g.get(ctx, fmt.Sprintf("/repos/%s/pulls/%d", repo, number), &pr)
-		if err == nil {
-			if pr.Number != number {
-				return false, fmt.Errorf("PR identity could not be confirmed for %s#%d", repo, number)
-			}
-			return true, nil
-		}
-		if !errors.Is(err, errForgeNotFound) {
-			return false, err
-		}
-		var prs []struct{}
-		if err := g.get(ctx, "/repos/"+repo+"/pulls?state=all&per_page=1", &prs); err != nil {
-			return false, err
-		}
-		if prs == nil {
-			return false, fmt.Errorf("PR access could not be confirmed for %s", repo)
-		}
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return issue.PR != nil, nil
+	return githubdiag.IsPR(ctx, g.get, repo, number)
 }
 
 func (g githubForge) PRMerge(ctx context.Context, repo string, number int) (bool, string, error) {
-	var pr struct {
-		Merged bool   `json:"merged"`
-		SHA    string `json:"merge_commit_sha"`
-	}
-	if err := g.get(ctx, fmt.Sprintf("/repos/%s/pulls/%d", repo, number), &pr); err != nil {
-		return false, "", err
-	}
-	return pr.Merged, pr.SHA, nil
+	return githubdiag.PRMerge(ctx, g.get, repo, number)
 }
 
 func (g githubForge) IssueState(ctx context.Context, repo string, number int) (string, error) {
-	var issue struct {
-		State string `json:"state"`
-	}
-	if err := g.get(ctx, fmt.Sprintf("/repos/%s/issues/%d", repo, number), &issue); err != nil {
-		return "", err
-	}
-	return strings.ToLower(strings.TrimSpace(issue.State)), nil
+	return githubdiag.IssueState(ctx, g.get, repo, number)
 }
 
-// compareEmptyPage is a page number well past page 1; GitHub caps a compare at 10,000 commits.
-const compareEmptyPage = 1000
-
 func (g githubForge) Contains(ctx context.Context, repo, base, head string) (bool, bool, error) {
-	var c struct {
-		Status string `json:"status"`
-	}
-	// Only the status is read. per_page=1 alone still returns the first commit and up to 300 files with their patches
-	// (1.3 MB on a busy main). Files come only on page 1, and status, ahead_by and behind_by repeat on every page, so a
-	// high page number carries the status with no files and at most one commit.
-	err := g.get(ctx, fmt.Sprintf("/repos/%s/compare/%s...%s?per_page=1&page=%d", repo, base, head, compareEmptyPage), &c)
-	if errors.Is(err, errForgeNotFound) || errors.Is(err, errForgeUnprocessable) {
-		return false, false, nil
-	}
-	if err != nil {
-		return false, false, err
-	}
-	switch c.Status {
-	case "ahead", "identical":
-		return true, true, nil
-	case "behind", "diverged":
-		return false, true, nil
-	}
-	return false, false, fmt.Errorf("compare status %q", c.Status)
+	return githubdiag.Contains(ctx, g.get, repo, base, head)
 }

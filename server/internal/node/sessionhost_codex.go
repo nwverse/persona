@@ -66,6 +66,7 @@ type codexHandover struct {
 	Proc runnerRecord `json:"proc"`
 	// Key is the process key: the runner's name and the session its persona MCP server reports until the thread exists.
 	Key          string `json:"key"`
+	VisitorID    string `json:"visitor_id,omitempty"`
 	MemDir       string `json:"mem_dir,omitempty"`
 	ResumeHome   string `json:"resume_home,omitempty"`
 	ResumeThread string `json:"resume_thread,omitempty"`
@@ -277,7 +278,7 @@ func (r codexRunner) handOff(_ string, p *assistantProc, cursor uint64, gp runne
 	if p.agent != r.agent {
 		return nil, fmt.Errorf("a %s conversation in a %s runner", p.agent, r.agent)
 	}
-	h := codexHandover{Version: codexHandoverVersion, Agent: r.agent, Proc: p.snapshot(cursor, gp), Key: c.key, MemDir: c.memDir,
+	h := codexHandover{Version: codexHandoverVersion, Agent: r.agent, Proc: p.snapshot(cursor, gp), Key: c.key, VisitorID: c.visitorID, MemDir: c.memDir,
 		ResumeHome: c.resumeSource.home, ResumeThread: c.resumeSource.thread, ResumePath: c.resumeSource.path}
 	if h.Proc.Conv == "" {
 		return nil, errors.New("the conversation has no session id yet")
@@ -369,7 +370,7 @@ func (r codexRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hos
 	p := &assistantProc{runner: runner, id: id, agent: r.agent, launcher: rec.Launcher, cwd: rec.Cwd, cmd: cmd, stdin: runner,
 		exited: make(chan struct{}), exitDone: make(chan struct{}), stderrDone: make(chan struct{}), born: rec.Born, lastActive: rec.LastActive, parentTextAt: rec.ParentTextAt,
 		mode: rec.Mode, effort: rec.Effort, canBypass: rec.CanBypass, model: rec.Model, fingerprint: rec.Fingerprint, procKey: rec.ProcKey,
-		instructions: rec.Instructions, catalogDigest: rec.CatalogDigest, personaMCPOnly: rec.PersonaMCPOnly, categories: sessionCategoriesState{value: rec.Categories, known: rec.CategoriesSet},
+		instructions: rec.Instructions, catalogDigest: rec.CatalogDigest, personaMCPOnly: rec.PersonaMCPOnly, codexRoutine: rec.CodexRoutine, categories: sessionCategoriesState{value: rec.Categories, known: rec.CategoriesSet},
 		writeLaunchPolicy: rec.WritePolicy,
 		guest:             rec.Guest, origin: rec.Origin, compactIdleAt: rec.CompactIdleAt, declaredWindow: rec.DeclaredWindow, endpoint: rec.Endpoint,
 		busy: rec.Busy, finalMessage: rec.FinalMessage, context: rec.Context, tasks: slices.Clone(rec.Tasks), tasksObserved: rec.TasksObserved,
@@ -383,7 +384,7 @@ func (r codexRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hos
 	if files == nil {
 		files = map[string][]string{}
 	}
-	c := &codexConn{n: n, p: p, key: h.Key, memDir: h.MemDir, pending: map[int64]chan codexReply{}, asks: map[string]context.CancelFunc{},
+	c := &codexConn{n: n, p: p, key: h.Key, visitorID: h.VisitorID, memDir: h.MemDir, pending: map[int64]chan codexReply{}, asks: map[string]context.CancelFunc{},
 		files: files, resumeSource: codexSource{home: h.ResumeHome, thread: h.ResumeThread, path: h.ResumePath},
 		nextID: max(h.NextID, slices.Max(append([]int64{0}, h.Pending...))), threadID: h.ThreadID, turnID: h.TurnID, endedTurnID: h.EndedTurnID,
 		speedModel: h.SpeedModel, serviceTier: h.ServiceTier, refuseAsks: h.RefuseAsks}

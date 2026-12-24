@@ -7,12 +7,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/appointments"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
+	"github.com/nwverse/persona/server/internal/assistant/exttranscribe"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
@@ -23,7 +24,6 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -37,7 +37,6 @@ import (
 
 // Extensions is the manager's extensions, connectors and bots (internal/extmgr.Manager).
 type Extensions interface {
-	waterExtensions
 	Hello(res json.RawMessage)
 	BusUp() // returns once its report went: the outbox goes after it (outbox.go)
 	Request(ctx context.Context, method string, params json.RawMessage) (any, bool, error)
@@ -47,27 +46,6 @@ type Extensions interface {
 	// AssistantSaid takes the assistant's events that are its (handled false: they go to the hub).
 	AssistantSaid(event string, params json.RawMessage) bool
 	http.Handler
-}
-
-// waterExtensions exposes only the legacy water migration, never arbitrary extension files.
-type waterExtensions interface {
-	WaterExtension(ctx context.Context, readState bool) (*assistantwire.WaterExtension, error)
-	DisableWaterExtension(w http.ResponseWriter, r *http.Request, storageKey string) bool
-}
-
-func (b *BusHub) WaterExtension(ctx context.Context, readState bool) (*assistantwire.WaterExtension, error) {
-	if e := b.opts.Extensions; e != nil {
-		return e.WaterExtension(ctx, readState)
-	}
-	return nil, nil
-}
-
-func (b *BusHub) DisableWaterExtension(w http.ResponseWriter, r *http.Request, storageKey string) bool {
-	if e := b.opts.Extensions; e != nil {
-		return e.DisableWaterExtension(w, r, storageKey)
-	}
-	apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("assistant-health_intake.unavailable")) // as the Health module answers
-	return false
 }
 
 // localAppCall is an app.call the manager's extensions answer.
@@ -193,6 +171,24 @@ type domainTrackKinds interface {
 	DomainTrackKindsJSON(context.Context) (json.RawMessage, error)
 }
 
+// extTranscribe makes the transcription component on the Service's current jobs and contributions. It holds no state
+// of its own, so each use makes it, also for a Service a test builds as a literal.
+func (s *Service) extTranscribe() *exttranscribe.Component {
+	return assembly.NewExtTranscribe(s, transcriptionInfoTimeout, assembly.ExtTranscribePorts{
+		Jobs:         func() *exttranscribe.Jobs { return &s.extTr },
+		Transcribers: func() exttranscribe.Transcribers { return s.trans },
+		TranscriptionTarget: func(ctx context.Context) (string, error) {
+			ref, _, err := s.transcriptionTarget(ctx)
+			return ref, err
+		},
+	})
+}
+
+// transcriptionRequest answers the manager's transcription.extension (bus.go); false for any other method.
+func (s *Service) transcriptionRequest(ctx context.Context, method string, params json.RawMessage) (any, bool, error) {
+	return s.extTranscribe().Request(ctx, method, params)
+}
+
 // SetExtensions gives the service the extensions' tools (before Run).
 func (s *Service) SetExtensions(e ExtensionTools) {
 	s.ext = e
@@ -201,13 +197,14 @@ func (s *Service) SetExtensions(e ExtensionTools) {
 	s.knowledge.BindHistory(history)
 	aliases, _ := e.(settings.ModuleAliases)
 	s.moduleChanges.BindAliases(aliases)
+	s.moduleChanges.InvalidateHealthProjection()
 	s.integrationReads, _ = e.(integrationReads)
 	s.trackKindsExt, _ = e.(domainTrackKinds)
 	s.heard, _ = e.(ownerHeard)
 	if r, ok := e.(models.LauncherSecrets); ok {
 		s.refs = r // Hand-off and storage need the original provider. Only modelsHost adapts it.
 	}
-	s.trans, _ = e.(transcribers)
+	s.trans, _ = e.(exttranscribe.Transcribers)
 	s.repoExt, _ = e.(repository.Extensions)
 	s.repoStarted = nil
 	if started, ok := e.(interface{ Started() <-chan struct{} }); ok && s.repoExt != nil {
@@ -250,13 +247,13 @@ func (b *BusHub) applyPreparedHub(ctx context.Context, interactionID string, r p
 }
 
 func (b *BusHub) discardPreparedHub(ctx context.Context, interactionID, status string) {
+	if b == nil || b.client == nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	_, _ = buswire.Call(ctx, b.client, assistantwire.FleetApprovalDiscardMethod,
-		assistantwire.FleetApprovalDiscard{
-			InteractionID: wireids.InteractionID(interactionID),
-			Status:        assistantwire.FleetApprovalDiscardStatus(status),
-		})
+		assistantwire.FleetApprovalDiscard{InteractionID: wireids.InteractionID(interactionID), Status: assistantwire.FleetApprovalDiscardStatus(status)})
 }
 
 // askPreparedHub coordinates a hub-owned retained setting. Only its opaque ID

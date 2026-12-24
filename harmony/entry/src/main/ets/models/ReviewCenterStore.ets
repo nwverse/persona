@@ -366,12 +366,13 @@ export class ReviewCenterStore {
     if (!model.owns(this.boundGeneration, this.boundScope)) return;
     if (type === 'hello') {
       Promise.resolve().then(() => {
-        if (model === this.boundModel && model.owns(this.boundGeneration, this.boundScope) && model.connected && !model.demo) {
+        if (model === this.boundModel && model.owns(this.boundGeneration, this.boundScope) && model.isExternalReviewModuleAllowed()) {
           void this.refreshList(model);
         }
       });
       return;
     }
+    if (!model.isExternalReviewModuleAllowed()) return;
     const signal = isReviewDigestNotification(type, payload);
     if (!signal.shouldRefresh) return;
     void this.refreshList(model);
@@ -452,6 +453,12 @@ export class ReviewCenterStore {
     }
     if (!model.connected) {
       this.listError = 'review_share_error_offline';
+      return;
+    }
+    if (!model.isExternalReviewModuleAllowed()) {
+      this.unsupported = true;
+      this.listError = '';
+      this.setSummaryList([]);
       return;
     }
     const generation = model.connectionGeneration();
@@ -696,6 +703,7 @@ export class ReviewCenterStore {
     explicit?: ClientModel
   ): Promise<ReviewCreateResult | undefined> {
     const model = this.resolveModel(explicit);
+    if (this.mutating) return undefined;
     this.mutationError = '';
     if (!canSubmitReviewCreate({ title, markdown: draft.markdown, passcode, confirmed })) {
       this.mutationError = !confirmed
@@ -707,6 +715,11 @@ export class ReviewCenterStore {
     }
     if (!model || !model.profile.id || model.demo || !model.connected) {
       this.mutationError = 'review_share_error_offline';
+      return undefined;
+    }
+    if (!model.isExternalReviewModuleAllowed()) {
+      this.unsupported = true;
+      this.mutationError = 'review_center_unsupported';
       return undefined;
     }
 
@@ -1045,6 +1058,7 @@ export class ReviewCenterStore {
     const generation = model.connectionGeneration();
     const scope = model.scope();
     const epoch = this.scopeEpoch;
+    const inOriginalView = this.captureDetailVisit(cleanId, model);
     const admit = (): boolean => this.isScopeCurrent(model, generation, scope, epoch);
 
     this.detailMutationVersion++;
@@ -1055,7 +1069,8 @@ export class ReviewCenterStore {
       const raw = await this.requestJson(repo, reviewShareInvitePath(cleanId, cleanInviteId), 'DELETE', {}, admit);
       if (!admit()) return false;
       const invite = parseReviewInviteSummary(asRecord(raw['invite']));
-      if (invite.id && this.detail && this.detail.review.id === cleanId) {
+      if (invite.id && inOriginalView() && this.detail && this.detail.review.id === cleanId) {
+        this.detailMutationVersion++;
         const nextInvites = this.detail.invites.map((item: ReviewInviteSummary): ReviewInviteSummary =>
           item.id === invite.id ? invite : item
         );
@@ -1063,7 +1078,7 @@ export class ReviewCenterStore {
       }
       return true;
     } catch (error) {
-      if (this.isScopeCurrent(model, generation, scope, epoch)) {
+      if (inOriginalView()) {
         this.mutationError = classifyReviewError(error as Object);
       }
       return false;
@@ -1075,7 +1090,7 @@ export class ReviewCenterStore {
   async sendDigest(snapshotId: string, explicit?: ClientModel): Promise<ReviewDigestResult | undefined> {
     const cleanId = snapshotId.trim();
     const model = this.resolveModel(explicit);
-    if (!cleanId || !model || model.demo) return undefined;
+    if (!cleanId || !model || model.demo || this.digestBusy) return undefined;
     const generation = model.connectionGeneration();
     const scope = model.scope();
     const epoch = this.scopeEpoch;

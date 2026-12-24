@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -247,6 +248,7 @@ type Item struct {
 	Title    string    `json:"title"`
 	URL      string    `json:"url,omitempty"`
 	At       time.Time `json:"at,omitempty"`
+	EndAt    time.Time `json:"end_at,omitzero"`
 	Where    string    `json:"where,omitempty"` // where it came from (a chat id, "calendar"…)
 	Projects []string  `json:"projects,omitempty"`
 	Note     string    `json:"note,omitempty"`
@@ -275,6 +277,11 @@ type Item struct {
 	contentOmitted  bool
 	contentNonBlank bool   // decoded Content has a non-whitespace character; valid with contentOmitted
 	contentSum      uint64 // FNV-1a of the decoded Content bytes, for change detection without retaining it
+	// Derived event metadata parsed from a bounded content prefix (events only; never serialized).
+	derivedEndAt  time.Time
+	derivedEndRaw string
+	derivedURL    string
+	derivedWhere  string
 }
 
 // Store reads and writes the data dir. Writes of one entity are serialized; files are replaced atomically.
@@ -282,9 +289,10 @@ type Store struct {
 	prompt                  atomic.Pointer[promptSnapshot]
 	readOnly                bool
 	Dir                     string
-	projectList, peopleList entryIndex    // immutable rows, published under metaMu
-	meta                    metaCache     // decoded chats' and projects' meta.json (meta_cache.go)
-	itemMeta                itemMetaCache // item JSON metadata without Content (items_meta_cache.go)
+	projectList, peopleList entryIndex       // immutable rows, published under metaMu
+	entryBudget             entryIndexBudget // shared byte ceiling for both indexes
+	meta                    metaCache        // decoded chats' and projects' meta.json (meta_cache.go)
+	itemMeta                itemMetaCache    // item JSON metadata without Content (items_meta_cache.go)
 	// itemAliases is the lazily loaded canonical-name lookup used by link-stub ingestion.
 	itemAliases itemAliasIndex
 	mu          sync.Mutex
@@ -300,7 +308,16 @@ type Store struct {
 	// The order of the six: recMu, meetMu, liveMu, audio mutex, recFilesMu, metaMu.
 	// recordings is the recording module's write side once it hooked a knowledge base on this store (recording_port.go:
 	// the audio touch points of delete, retention and the trim); nil without the module.
-	recordings        atomic.Pointer[recordingwire.Provider]
+	recordings atomic.Pointer[recordingwire.Provider]
+	// audioRanges is the Core-owned in-place PCM range store (Wave C2b, Tracking #36339): one state per logical
+	// recording id for the extension bridge's sample-offset reads and writes. It shares the same attachments/audio
+	// layout and recFilesMu as the module writers; its dropped/final state is independent of the module's audioRec.
+	audioRangeMapMu sync.Mutex
+	audioRanges     map[string]*audioRangeRec
+	// audioRangeSyncPCM / audioRangeSyncDir are test-only durability fault seams; nil uses the real fsync. They let
+	// tests prove a failed PCM or directory sync is returned instead of a false persistent confirmation.
+	audioRangeSyncPCM func(*os.File) error
+	audioRangeSyncDir func(string) error
 	recordingWrite    func(string, []byte) error // per-store candidate fault injection
 	recordingReadWait func()                     // per-store read-entry observation for concurrency tests
 	itemMetaReadDone  func()                     // per-store metadata-miss observation for cancellation tests
@@ -354,12 +371,36 @@ type Store struct {
 	archiveClosed bool                       // under mu, after the manager starts releasing the data directory
 	// search is the search index over the files (search_index.go): its own locks, leaves.
 	search searchIndex
+	// searchGate bounds concurrent foreground scans across every Engine over this Store (settings changes build a
+	// new Engine), and records the latest search for background yielding. Allocated on first use.
+	searchGate atomic.Pointer[searchGate]
 	// commStyle caches chat and person IDs that hold a non-empty communication_style (communication_style.go): leaf locks.
 	commStyle commStyleIndex
 	// indexMu serializes atomic updates to INDEX.md (catalog_index.go): leaf lock.
 	indexMu        sync.Mutex
 	indexRequested atomic.Uint64
 	indexWritten   uint64 // requests covered by the last successful render, under indexMu
+	// mutationVersion advances on every store mutation so short-TTL read caches invalidate immediately.
+	mutationVersion atomic.Uint64
+	// chatFactsIdx and sources keep chat scalar facts and the project source catalog across calls
+	// (source_catalog_cache.go). Lock order: metaMu, then sources.mu (held across a build), then chatFactsIdx.mu and
+	// meta.mu, both leaves.
+	chatFactsIdx chatFactsIndex
+	sources      sourceCatalogCache
+}
+
+// MutationVersion returns the store's monotonic write counter for cache invalidation.
+func (s *Store) MutationVersion() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.mutationVersion.Load()
+}
+
+func (s *Store) bumpMutationVersion() {
+	if s != nil {
+		s.mutationVersion.Add(1)
+	}
 }
 
 func NewStore(dir string) (*Store, error) {
@@ -369,7 +410,7 @@ func NewStore(dir string) (*Store, error) {
 		}
 	}
 	s := &Store{Dir: dir}
-	s.itemMeta.configureFromEnv()
+	s.configureCacheLimits()
 	if err := s.recoverRecordings(); err != nil {
 		return nil, err
 	}
@@ -378,6 +419,21 @@ func NewStore(dir string) (*Store, error) {
 	}
 	_ = writeIfMissing(filepath.Join(dir, "README.md"), prompts.RenderKBReadme)
 	return s, nil
+}
+
+// configureCacheLimits applies the environment overrides shared by writable and read-only stores. Calling it more
+// than once before use is harmless; indexes keep pointing at the same shared budget.
+func (s *Store) configureCacheLimits() {
+	s.meta.configureFromEnv()
+	s.itemMeta.configureFromEnv()
+	s.entryBudget.maxBytes.Store(itemMetaEnvLimit(entryIndexEnvBytes, defaultEntryIndexCacheBytes))
+	s.projectList.budget = &s.entryBudget
+	s.peopleList.budget = &s.entryBudget
+	s.chatFactsIdx.configureFromEnv()
+	s.itemAliases.configureFromEnv()
+	s.topicMarks.configureFromEnv()
+	s.distillHashes.configureFromEnv()
+	s.distillLogCounts.configureFromEnv()
 }
 
 // SafeID turns a source id into a directory name.
@@ -657,6 +713,9 @@ func (s *Store) Item(kind, id string) (*Item, bool) {
 	it.Persisted = true
 	it.contentNonBlank = strings.TrimSpace(it.Content) != ""
 	it.contentSum = contentFingerprint(it.Content)
+	if kind == KindEvent || it.Kind == KindEvent {
+		it.applyDerivedEventMeta(prefixUTF8(it.Content, eventMetaMaxScanBytes))
+	}
 	return &it, true
 }
 
@@ -675,6 +734,9 @@ func (s *Store) ItemStrict(kind, id string) (*Item, bool, error) {
 	it.Persisted = true
 	it.contentNonBlank = strings.TrimSpace(it.Content) != ""
 	it.contentSum = contentFingerprint(it.Content)
+	if kind == KindEvent || it.Kind == KindEvent {
+		it.applyDerivedEventMeta(prefixUTF8(it.Content, eventMetaMaxScanBytes))
+	}
 	return &it, true, nil
 }
 
@@ -726,6 +788,28 @@ func (s *Store) PutSummary(kind, id, text string) error {
 	return s.putSummary(kind, id, text, false)
 }
 
+// Match only explicit main-chat headers. A date or time alone may be part of the update.
+var personaLogPrefix = lazyre.New(`^(?:(?:(?:\d{4}-)?\d{2}-\d{2}[ T])?\d{2}:\d{2} · )?Persona · `)
+
+// sanitizeLogBody keeps the text in one column so guest readers can reject ambiguous legacy lines.
+func sanitizeLogBody(source, line string) string {
+	body := strings.Join(strings.Fields(line), " ")
+	if source == "Persona" {
+		for {
+			prefix := personaLogPrefix.FindString(body)
+			if prefix == "" {
+				break
+			}
+			body = body[len(prefix):]
+		}
+	}
+	// Adjacent separators share a space, so one pass can miss every other dot.
+	for strings.Contains(body, logSep) {
+		body = strings.ReplaceAll(body, logSep, " — ")
+	}
+	return clip(body, 200)
+}
+
 // AppendLog adds a line to a project's timeline (its time in the archive's zone).
 func (s *Store) AppendLog(slug string, at time.Time, source, line string) error {
 	return s.appendProjectLog(slug, at, source, line, "")
@@ -757,9 +841,9 @@ func (s *Store) appendProjectLog(slug string, at time.Time, source, line, opID s
 	timestamp := at.In(zone).Format("2006-01-02 15:04")
 	if opID == "" {
 		changed = true
-		return appendFile(path, logHeader(zone), fmt.Sprintf("- %s · %s · %s\n", timestamp, source, oneLine(line)))
+		return appendFile(path, logHeader(zone), fmt.Sprintf("- %s · %s · %s\n", timestamp, source, sanitizeLogBody(source, line)))
 	}
-	record := fmt.Sprintf(" · %s · %s%s%s -->", oneLine(source), oneLine(line), replayLogMarker, opIDReceiptSum(opID))
+	record := keyedProjectLogRecord(source, line, opID)
 	changed, err = appendKeyedProjectLog(path, logHeader(zone), timestamp, record)
 	return err
 }
@@ -1103,6 +1187,9 @@ func (s *Store) PruneBySource(now time.Time, textDays int, attachmentDays func(s
 		}
 	}
 	removed += s.sweepAttachmentPoolLocked(livePool)
+	if removed > 0 {
+		s.bumpMutationVersion()
+	}
 	return removed
 }
 

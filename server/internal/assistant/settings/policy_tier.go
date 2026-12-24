@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -27,9 +28,10 @@ func SettingRiskTier(key, action string, hasFields, payloadGuardOK bool) RiskTie
 	// Retention setters can reduce the window. A key alone cannot prove the
 	// previous data will be retained, so require the owner for every write.
 	case DeliveryGateKey, ParkWatchAutoApproveKey, OrchestrationPolicyKey,
-		CrossSpaceBorrowKey, DiscoveredOptInKey, AutoApproveReversibleSettingsKey,
-		"assistant.outbound_privacy", "assistant.outbound_identity", "assistant.outbound_compose_mode", "assistant.outbound_doc_brief_mode", "assistant.agent_communication",
-		"assistant.standing_authorizations", "assistant.modules", "assistant.recording_audio_days",
+		CrossSpaceBorrowKey, DiscoveredOptInKey, LaunchersHiddenKey, AutoApproveReversibleSettingsKey,
+		SpendingCapSettingToolKey, WorkflowBudgetSettingToolKey,
+		"assistant.outbound_privacy", "assistant.outbound_identity", OutboundUserConfirmKey, "assistant.outbound_compose_mode", "assistant.outbound_doc_brief_mode", "assistant.agent_communication",
+		"assistant.standing_authorizations", "assistant.modules", db.ModulesSettingKey, "assistant.recording_audio_days",
 		"assistant.recording_text_days", "assistant.minutes_days":
 		return Tier3HardRedLine
 	}
@@ -90,11 +92,13 @@ func SensitiveKey(key string) bool {
 // Keep automatic approval explicit even when the shared UI catalog grows.
 func displaySetting(key string) bool {
 	switch key {
-	case UIPlacementsKey, "assistant.main_background_folded", "assistant.recent_task_chats", "assistant.briefing_waits",
+	case UIPlacementsKey, HideDispatchedAgentsKey, "assistant.main_background_folded", "assistant.recent_task_chats", "assistant.briefing_waits",
 		"labs.todo_detail_layout", "labs.verify_drawer", "labs.review_report", "labs.sidebar_keep_place",
 		"labs.code_projects", "labs.focused_directions", "labs.task_detail_tabs", "labs.rpg_role_icons",
+		"labs.kb_topic_tree", "labs.side_workspace", "labs.session_insights", "labs.selection_menu",
 		"labs.main_context_menu", "labs.hide_leader_view_bar", "labs.sidebar_derived_click_popover", "labs.timeline_highlights",
-		"labs.agents_highlights", "labs.visual_answers_density", "labs.intelligent_ui_v1":
+		"labs.agents_highlights", "labs.visual_answers_density", "labs.intelligent_ui_v1",
+		"labs.readable_work_rows", "labs.covered_by_task", "labs.health_strength_atlas":
 		return true
 	default:
 		return false
@@ -164,6 +168,7 @@ func fleetSetting(key string) bool {
 		"assistant.sidebar_derived_nav",
 		"assistant.kb_topics",
 		"assistant.memory_dreaming",
+		"assistant.memory_dreaming_leaders",
 		"assistant.memory_extension_standing_bytes",
 		"assistant.auto_supervision_mode",
 		"assistant.auto_supervision_messages",

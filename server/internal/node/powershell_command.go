@@ -10,9 +10,9 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/agentexec/agy"
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 )
 
 // localShellQuote quotes a value for this node's login shell. POSIX quoting stays
@@ -123,6 +123,15 @@ func localCallableCommand(command string) string {
 		return "Get-Command -Name " + powerShellQuote(command) + " -ErrorAction Stop | Out-Null"
 	}
 	return "command -v " + shellQuote(command) + " >/dev/null"
+}
+
+// localProgramCommand succeeds when program is a file on the shell's PATH, or the path of one, as `personad launch`
+// finds a local launcher's: a shell function or alias of the name does not count.
+func localProgramCommand(program string) string {
+	if runtime.GOOS == "windows" {
+		return "Get-Command -CommandType Application -Name " + powerShellQuote(program) + " -ErrorAction Stop | Out-Null"
+	}
+	return `sh -c 'command -v "$0" >/dev/null' ` + shellQuote(program)
 }
 
 func powerShellAgyFileSignIn(dataDir, command string) string {

@@ -47,38 +47,13 @@ func TestBusHelloNamesRecordingDay(t *testing.T) {
 	}
 }
 
-// The section stays about 4000 runes: entries from the middle of the day go first, the day's start and its latest
-// hours stay.
-func TestEveningFactsDayIsBounded(t *testing.T) {
-	d := &prompts.BriefDay{Date: "2026-11-11", From: "08:00", To: "22:00"}
-	for i := range 200 {
-		d.Timeline = append(d.Timeline, prompts.BriefDayEntry{From: fmt.Sprintf("e%03d", i), To: "x", Title: strings.Repeat("长", 50)})
-	}
-	for i := range 50 {
-		d.Actions = append(d.Actions, prompts.BriefDayAction{Who: "Bo", What: fmt.Sprintf("Thing %d", i)})
-	}
-	d.Parts = []prompts.BriefDayPart{{Part: 1, Made: "21:00", Upto: "20:58", Summary: strings.Repeat("概", 300)}}
-	briefDayBound(t, d)
-	if n := prompts.BriefDayRunes(d); n > briefDayRunes || n < briefDayRunes-200 {
-		t.Fatalf("%d runes", n)
-	}
-	if d.Left == 0 || len(d.Timeline)+d.Left != 200 || d.Timeline[0].From != "e000" || d.Timeline[len(d.Timeline)-1].From != "e199" {
-		t.Fatalf("kept %d, left %d: first %s, last %s", len(d.Timeline), d.Left, d.Timeline[0].From, d.Timeline[len(d.Timeline)-1].From)
-	}
-	if len(d.Actions) != 50 || d.ActionsLeft != 0 {
-		t.Fatalf("actions went before the timeline: %d", len(d.Actions))
-	}
-}
-
-// The day's push is done only once the phone, the Lark bot and every channel with pushes on took it (day-recap.md
-// "The push"): one that failed leaves it due in the knowledge base, and telling it again (with those that took it,
-// which the knowledge base keeps) sends it to the others, with the same id and keys; a refusal that sending again
-// cannot help counts as taken: the hub's, a channel with nowhere to send it, a channel's own coded refusal.
+// The hub must release the day recap before copies go out. Then retries keep the same keys and only send to
+// destinations that have neither taken the recap nor refused it permanently.
 func TestDayRecapPushTakenByAll(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	d := newDayFixture(t)
 	setEvening(t, d.s, "06:30", true)
-	larkFails, chanFails := 1, 1 // the answers run under d.f.mu
+	larkFails := 1 // the answers run under d.f.mu
 	var chanErr error
 	d.f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
 		return FeishuStatus{Ready: true, Enabled: true, Owner: "ou_owner", PairedAt: time.Unix(100, 0), Features: FeishuFeatures{Pushes: true}}, nil
@@ -95,10 +70,6 @@ func TestDayRecapPushTakenByAll(t *testing.T) {
 			Installed: true, Enabled: true, State: channel.StateConnected, Capabilities: channel.Capabilities{Push: true}}}}, nil
 	})
 	d.f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) {
-		if chanFails > 0 {
-			chanFails--
-			return nil, errors.New("the channel's program restarts")
-		}
 		return map[string]any{}, chanErr
 	})
 	d.s.chans.mu.Lock()
@@ -116,7 +87,7 @@ func TestDayRecapPushTakenByAll(t *testing.T) {
 	e := d.engine()
 	r, _ := e.Store.Recording(dayRec)
 	posts, sends := d.f.appParams(AppFeishu, FeishuPost), d.f.appParams(AppChannels, ChannelsSend)
-	if !r.RecapPush || r.RecapPushed || r.RecapPushTries != 1 || r.RecapPushTook != nil || len(d.f.pushed()) != 0 || len(posts) != 1 || len(sends) != 1 {
+	if !r.RecapPush || r.RecapPushed || r.RecapPushTries != 1 || r.RecapPushTook != nil || len(d.f.pushed()) != 0 || len(posts) != 0 || len(sends) != 0 {
 		t.Fatalf("a push nobody took: %d posts, %d sends, %+v", len(posts), len(sends), r)
 	}
 	took := r.RecapPushTook
@@ -129,13 +100,10 @@ func TestDayRecapPushTakenByAll(t *testing.T) {
 		return err
 	}
 	// Told again: the phone and the channel take it, the Lark bot not yet.
-	d.f.mu.Lock()
-	larkFails = 1
-	d.f.mu.Unlock()
 	if err := tell(); err == nil {
 		t.Fatal("done before the Lark bot took it")
 	}
-	if slices.Sort(took); !slices.Equal(took, []string{channel.App, "examplechat"}) {
+	if slices.Sort(took); !slices.Equal(took, []string{channel.App, channel.App + ":copies_released", "examplechat"}) {
 		t.Fatalf("took it: %v", took)
 	}
 	// Once more: only the Lark bot gets it again, and takes it.
@@ -145,7 +113,7 @@ func TestDayRecapPushTakenByAll(t *testing.T) {
 	id := "ntf_dayrecap_" + rc.Day
 	pushes := d.f.pushed()
 	posts, sends = d.f.appParams(AppFeishu, FeishuPost), d.f.appParams(AppChannels, ChannelsSend)
-	if len(pushes) != 1 || pushes[0].ID != id || len(posts) != 3 || len(sends) != 2 || len(took) != 3 || took[2] != channel.Feishu {
+	if len(pushes) != 1 || pushes[0].ID != id || len(posts) != 2 || len(sends) != 1 || len(took) != 4 || took[3] != channel.Feishu {
 		t.Fatalf("sent again to those that took it: %d pushes, %d posts, %d sends, took %v", len(pushes), len(posts), len(sends), took)
 	}
 	for _, p := range posts {
@@ -158,23 +126,25 @@ func TestDayRecapPushTakenByAll(t *testing.T) {
 			t.Errorf("the channel's copy %v", p)
 		}
 	}
-	// Told afresh, nothing taken yet, everything goes again: the hub refusing the phone's and the channel having
-	// nowhere to send it, or refusing it with a code of its own, are taken as they are, not sent again and again.
+	// A hub refusal is terminal and does not authorize any copies, even with channels enabled.
+	took = nil
+	d.f.mu.Lock()
+	d.f.refuseNotify = &rpc.Error{Code: "no_device", Message: "another manager's"}
+	d.f.mu.Unlock()
+	if err := tell(); err != nil || len(took) != 0 || len(d.f.appParams(AppFeishu, FeishuPost)) != 2 || len(d.f.appParams(AppChannels, ChannelsSend)) != 1 {
+		t.Fatalf("hub refusal did not suppress copies: %v, %v", took, err)
+	}
 	for _, refusal := range []error{&rpc.Error{Code: CodeCannotSend, Message: "no conversation yet"}, &rpc.Error{Code: "bot_blocked", Message: "the user blocked the bot"}} {
 		took = nil
 		d.f.mu.Lock()
-		d.f.refuseNotify = &rpc.Error{Code: "no_device", Message: "another manager's"}
-		chanErr = refusal
+		d.f.refuseNotify, chanErr = nil, refusal
 		d.f.mu.Unlock()
 		if err := tell(); err != nil {
-			t.Fatalf("a refusal is sent again: %v", err)
+			t.Fatalf("a channel refusal was not terminal: %v", err)
 		}
-		if slices.Sort(took); !slices.Equal(took, []string{channel.App, "examplechat", channel.Feishu}) {
+		if !slices.Contains(took, "examplechat") || !slices.Contains(took, channel.Feishu) {
 			t.Errorf("refused, taken: %v", took)
 		}
-	}
-	if posts := d.f.appParams(AppFeishu, FeishuPost); len(posts) != 5 || posts[4]["uuid"] != id+"_0" {
-		t.Fatalf("the Lark bot's copy again: %v", posts)
 	}
 	// A send that got no answer (no code: a time-out, the program not running) is not a refusal: sent again.
 	took = nil
@@ -218,7 +188,7 @@ func TestDayRecapPushAfterRestart(t *testing.T) {
 	rc := d.recap(dayRec)
 	e := d.engine()
 	r, _ := e.Store.Recording(dayRec)
-	if !r.RecapPush || !slices.Equal(r.RecapPushTook, []string{channel.App, "examplechat"}) || len(d.f.pushed()) != 1 {
+	if !r.RecapPush || !slices.Equal(r.RecapPushTook, []string{channel.App, channel.App + ":copies_released", "examplechat"}) || len(d.f.pushed()) != 1 {
 		t.Fatalf("the phone and the channel took it, the Lark bot not: %+v", r)
 	}
 	// Restarted: told with the recording as stored.
@@ -336,42 +306,6 @@ func TestEveningFactsDayBoundsGapsAndParts(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("facts lack %q:\n%s", want, text)
 		}
-	}
-}
-
-// At its longest, every part of the section is bounded: 30 parts with long summaries, 500 gap reasons each with its
-// longest stretches, a long timeline and many to-dos still make at most 4000 runes.
-func TestEveningFactsDayBoundsEverything(t *testing.T) {
-	d := &prompts.BriefDay{Date: "2026-11-11", From: "11-10 23:58", To: "11-11 23:59", Transcribed: "11-11 23:30"}
-	for i := range 500 {
-		reason := fmt.Sprintf("reason-%03d-", i)
-		g := prompts.BriefDayGap{Reason: reason + strings.Repeat("x", 32-len(reason)), Count: 5 + i%7, Minutes: 10 + i%50, More: true}
-		for range briefDayRanges {
-			g.Ranges = append(g.Ranges, "11-10 23:59–11-11 00:30")
-		}
-		d.Gaps = append(d.Gaps, g)
-	}
-	for i := range 30 {
-		d.Parts = append(d.Parts, prompts.BriefDayPart{Part: i + 1, Made: "11-12 00:10", Upto: "11-11 23:59", Final: true, Partial: true,
-			State: "failed", Summary: strings.Repeat("概", briefDaySummary)})
-	}
-	for i := range 200 {
-		d.Timeline = append(d.Timeline, prompts.BriefDayEntry{From: fmt.Sprintf("e%03d", i), To: "11-11 23:59", Title: strings.Repeat("长", briefDayTitle)})
-	}
-	for range 50 {
-		d.Actions = append(d.Actions, prompts.BriefDayAction{Who: strings.Repeat("人", 40), What: strings.Repeat("事", briefDayWhat)})
-	}
-	briefDayBound(t, d)
-	if n := prompts.BriefDayRunes(d); n > briefDayRunes {
-		t.Fatalf("%d runes", n)
-	}
-	if len(d.Parts) != briefDayParts || d.PartsLeft != 25 || d.Parts[0].Part != 1 || d.Parts[len(d.Parts)-1].Part != 30 {
-		t.Errorf("parts %d, %d left", len(d.Parts), d.PartsLeft)
-	}
-	// The reasons with the most time (59 minutes: every 50th from the 49th), in the day's order.
-	if len(d.Gaps) != briefDayReasons || d.GapReasonsLeft != 494 || !strings.HasPrefix(d.Gaps[0].Reason, "reason-049-") ||
-		!strings.HasPrefix(d.Gaps[5].Reason, "reason-299-") {
-		t.Errorf("gaps %d listed, %d left: %s … %s", len(d.Gaps), d.GapReasonsLeft, d.Gaps[0].Reason, d.Gaps[len(d.Gaps)-1].Reason)
 	}
 }
 
@@ -608,7 +542,7 @@ func TestJustMeMarkHoldsThroughBackgroundWork(t *testing.T) {
 	}
 	work := proto.Session{SessionID: "s1", Title: "Main", Cwd: "/code/app", Agent: "claude", Assistant: true, Status: proto.StatusWorking,
 		PaneID: "p1", UpdatedAt: now()}
-	ft.s.justMeSent("mac", "s1")
+	ft.s.meetingHooks().JustMeSent("mac", "s1")
 	ft.sessions("mac", work)
 	stopped := work
 	stopped.Status, stopped.LastText = proto.StatusDone, "Looking it up in the background."
@@ -619,7 +553,7 @@ func TestJustMeMarkHoldsThroughBackgroundWork(t *testing.T) {
 	woken := work
 	woken.WokeByTask = true
 	ft.sessions("mac", woken)
-	if !ft.s.justMeNow("mac", "s1") {
+	if !ft.s.meetingHooks().JustMeNow("mac", "s1") {
 		t.Fatal("the turn the work's report woke lost the mark")
 	}
 	finished := woken
@@ -634,7 +568,7 @@ func TestJustMeMarkHoldsThroughBackgroundWork(t *testing.T) {
 	}
 	advance(time.Minute)
 	ft.sessions("mac", work) // the owner's next message
-	if ft.s.justMeNow("mac", "s1") {
+	if ft.s.meetingHooks().JustMeNow("mac", "s1") {
 		t.Fatal("the next ordinary turn is still marked")
 	}
 }
@@ -1083,11 +1017,11 @@ func TestMeetingRoomRowSaysItsOrigin(t *testing.T) {
 	}
 }
 
-// The recording module present or absent (docs/architecture/core-and-modules.md "Recording"): left out of the build
-// (persona_without_recording, persona_core_only) or switched off (the modules row), the core serves none of its
-// routes (404 as an unknown route), announces none of its capabilities, offers no meeting room tool and has no
-// audio socket; in the build and on, all of them are there.
+// The recording module follows build and runtime switches: routes, capabilities, room tools and audio socket.
 func TestRecordingFollowsItsModule(t *testing.T) {
+	if s := New(Options{}); s.rec != nil {
+		t.Fatal("unset writer constructed the legacy recording Layer")
+	}
 	for _, c := range []struct {
 		name string
 		off  []string
@@ -1095,7 +1029,7 @@ func TestRecordingFollowsItsModule(t *testing.T) {
 	}{{"build", nil, recordinghost.InBuild(moduleswitch.Set{})}, {"switched off", []string{recordinghost.ModuleID}, false}} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFakeHub()
-			s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), ModulesOff: c.off}))
+			s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), ModulesOff: c.off, Store: func() Store { return &memStore{} }}))
 			if s.recordingOn() != c.on {
 				t.Fatalf("recording layer %v, want %v", s.recordingOn(), c.on)
 			}

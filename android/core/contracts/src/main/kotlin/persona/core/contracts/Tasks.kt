@@ -21,6 +21,7 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
 import persona.core.contracts.generated.CollaborationRoleSlug
 import persona.core.contracts.generated.RolePipelineStageKind
+import persona.core.contracts.generated.RolePipelineSummary
 import persona.core.contracts.generated.TodoDecisionOption
 import persona.core.contracts.generated.TodoCounts
 import persona.core.contracts.generated.TodoBoardProjection
@@ -310,6 +311,8 @@ data class Todo(
     @WireTime @SerialName("seen_at") val seenAt: String? = null,
     /** Why the task's agent did not start (#1077): the hub ended the todo with it; "Retry" clears it (#1396). */
     @SerialName("start_error") val startError: String? = null,
+    /** Authoritative superseded state for this failed start; absent from older managers. */
+    @SerialName("failed_start_superseded") val failedStartSuperseded: Boolean? = null,
     /** Opened from the main conversation while "Notify main-chat tasks only in the main chat" was on (#1731): not in the to-dos badge. */
     val quiet: Boolean = false,
     val agents: List<TodoAgent> = emptyList(),
@@ -384,10 +387,15 @@ data class Todo(
     /** Server-classified item kind (`"task"` or `"personal"` on GET /api/v1/todos, #26743); null on older hubs. */
     @SerialName("item_type") val itemType: String? = null,
     val prerequisites: List<TaskPrerequisite>? = null,
+    /** Compact role-orchestration pipeline summary (`role_pipeline`); null when absent or on older hubs. */
+    @SerialName("role_pipeline") val rolePipeline: RolePipelineSummary? = null,
+    /** Owning direction conversation (`direction_id`) and effective direction (`effective_direction_id`); null when unset. */
+    @SerialName("direction_id") val directionId: String? = null,
+    @SerialName("effective_direction_id") val effectiveDirectionId: String? = null,
 ) {
     val isDone: Boolean get() = doneAt != null
     /** Closed by cancellation, including the legacy supervision-only representation; never counted as completed (#5732). */
-    val isCancelled: Boolean get() = cancelledAt != null || doneBy == "cancelled" || doneBy == "review" && doneAt != null && supervision?.state == "cancelled"
+    val isCancelled: Boolean get() = cancelledAt != null || doneBy == "cancelled" || doneBy == "review" && supervision?.state == "cancelled"
     val cancellationReason: String? get() = if (isCancelled) cancelledReason ?: doneReason else null
     val activeAgents get() = agents.filter { it.releasedAt == null }
     val currentAgents: List<TodoAgent> get() = activeAgents
@@ -457,6 +465,47 @@ data class DecisionReview(
     @SerialName("dismissal_id") val dismissalId: String? = null,
 )
 
+/**
+ * One screenshot attached to a decision card's visual evidence (`ask.visual_evidence.screenshots`, #38512).
+ * All fields default safely for forward/backward compatibility with older hubs.
+ */
+@Serializable
+data class DecisionVisualScreenshot(
+    val label: String? = null,
+    val caption: String? = null,
+    @SerialName("img_key") val imgKey: String? = null,
+    @SerialName("preview_url") val previewUrl: String? = null,
+    @SerialName("image_url") val imageUrl: String? = null,
+    val unavailable: Boolean = false,
+    @SerialName("rejected_reason") val rejectedReason: String? = null,
+)
+
+/**
+ * One metric comparison row attached to a decision card's visual evidence (`ask.visual_evidence.metrics`, #38512).
+ */
+@Serializable
+data class DecisionVisualMetric(
+    val metric: String = "",
+    val before: String = "",
+    val after: String = "",
+    val delta: String? = null,
+    val status: String? = null,
+)
+
+/**
+ * Structured visual evidence folded into a pending decision card (`ask.visual_evidence`, #38512).
+ * Older hubs omit this field entirely.
+ */
+@Serializable
+data class DecisionVisualEvidence(
+    val screenshots: List<DecisionVisualScreenshot> = emptyList(),
+    val metrics: List<DecisionVisualMetric> = emptyList(),
+    val links: List<TodoCardLink> = emptyList(),
+) {
+    val hasAny: Boolean
+        get() = screenshots.isNotEmpty() || metrics.isNotEmpty() || links.isNotEmpty()
+}
+
 @Serializable
 data class TodoAsk(
     val outcome: String? = null,
@@ -490,6 +539,8 @@ data class TodoAsk(
     @SerialName("terminal_option") val terminalOption: String? = null,
     /** The hub-declared secondary actions (#24104, schema/wire/card-actions); the menu reads ask_in_direction's target. */
     val card: PendingCard? = null,
+    /** Optional visual evidence (screenshots, metrics, links) shown on decision cards (#38512). */
+    @SerialName("visual_evidence") val visualEvidence: DecisionVisualEvidence? = null,
 ) {
     /** True when any decision option grants or switches execution permissions and requires full confirmation. */
     val hasExecutionOffer: Boolean

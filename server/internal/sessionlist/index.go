@@ -43,7 +43,7 @@ type Item struct {
 	Private bool
 	// HiddenByDirectory remains indexed for explicit inspection, but is excluded by default.
 	HiddenByDirectory bool
-	// Assistant marks a Persona conversation, excluded from the Agents list and active Agent aggregate.
+	// Assistant marks a Persona conversation, excluded from the Agents list and active Agent aggregate unless Fold.ListedInAgents is set.
 	Assistant bool
 	// Subagent marks a delegated subagent session. Under Options.Roots, subagents (including orphans whose parent is
 	// archived or not listed) are excluded from the main Agents list so they never leak as top-level rows.
@@ -86,6 +86,10 @@ type Fold struct {
 	LegacyBackgroundWaiting           bool
 	BackgroundUnread                  bool
 	BackgroundUnreadSet               bool
+	// ListedInAgents marks an eligible Lark-originated assistant conversation moved into the Agents sidebar list (#37843).
+	ListedInAgents bool
+	// HiddenInAgents marks a conversation-dispatched Agent hidden from the Agents list while staying under its owning conversation (#40686).
+	HiddenInAgents bool
 	// UnreadDisplay contains the list-only representations for older clients
 	// when the selected Unread group differs from actual origin.
 	UnreadDisplay *UnreadDisplay
@@ -166,6 +170,10 @@ func (v *Item) matchesUnder(machine, session string) bool {
 }
 
 func (v *Item) backgroundUnread() bool { return v.Fold != nil && v.Fold.BackgroundUnread }
+
+func (v *Item) listedInAgents() bool { return v.Fold != nil && v.Fold.ListedInAgents }
+
+func (v *Item) hiddenInAgents() bool { return v.Fold != nil && v.Fold.HiddenInAgents }
 
 // todo is the open to-do v is on ("" for none).
 func (v *Item) todo() string {
@@ -378,6 +386,7 @@ type snapshot struct {
 	binding binding
 	result  *result
 	expires time.Time
+	ended   bool // before its time (EndCursors)
 }
 
 // Index is safe for concurrent use. Its zero value is ready to use; do not copy
@@ -566,6 +575,15 @@ func (i *Index) Items(ids []string) []Item {
 		}
 	}
 	return out
+}
+
+// EndCursors ends every cursor given so far, as when its time is over: what its next page holds is not to be read any more.
+func (i *Index) EndCursors() {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	for _, s := range i.snapshots { // kept until then, to tell a cursor of another query as before
+		s.ended = true
+	}
 }
 
 func (i *Index) pruneSnapshots() {

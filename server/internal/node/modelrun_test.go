@@ -13,11 +13,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec"
-	"github.com/nwverse/persona/server/internal/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/modelhttp"
-	"github.com/nwverse/persona/server/internal/node/agygeminidir"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agygeminidir"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -40,14 +40,6 @@ func runModel(t *testing.T, p proto.ModelRunParams) (any, error) {
 	n := &Node{home: home, dir: filepath.Join(home, ".persona"), logger: log.New(io.Discard, "", 0)}
 	raw, _ := json.Marshal(p)
 	return n.modelRun(context.Background(), raw)
-}
-
-func runCode(err error) string {
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		return re.Code
-	}
-	return ""
 }
 
 // model.run runs claude once, headless, with no tools, MCP servers, hooks or session, the system prompt from a file and
@@ -90,16 +82,16 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"pong","m
 	}
 
 	fakeClaudeHome(t, `printf '{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login"}\n'`)
-	if _, err := runModel(t, proto.ModelRunParams{Launcher: "claude", Prompt: "ping"}); runCode(err) != proto.CodeModelRunLoggedOut {
+	if _, err := runModel(t, proto.ModelRunParams{Launcher: "claude", Prompt: "ping"}); refusalCode(err) != proto.CodeModelRunLoggedOut {
 		t.Fatalf("logged out: %v", err)
 	}
 
 	fakeClaudeHome(t, "sleep 5\n")
-	if _, err := runModel(t, proto.ModelRunParams{Launcher: "claude", Prompt: "ping", TimeoutMS: 300}); runCode(err) != proto.CodeModelRunTimeout {
+	if _, err := runModel(t, proto.ModelRunParams{Launcher: "claude", Prompt: "ping", TimeoutMS: 300}); refusalCode(err) != proto.CodeModelRunTimeout {
 		t.Fatalf("timeout: %v", err)
 	}
 
-	if _, err := runModel(t, proto.ModelRunParams{Launcher: "reboot", Prompt: "ping"}); err == nil || runCode(err) != "" {
+	if _, err := runModel(t, proto.ModelRunParams{Launcher: "reboot", Prompt: "ping"}); err == nil || refusalCode(err) != "" {
 		t.Fatalf("not a launcher: %v", err)
 	}
 }
@@ -214,14 +206,14 @@ printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_toke
 
 	// Logged-out 401 detection.
 	fakeModelRunCLIHome(t, "codex", "codex", `printf '{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized: Missing bearer or basic authentication in header"}}\n'; exit 1`)
-	if _, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Prompt: "ping"}); runCode(err) != proto.CodeModelRunLoggedOut {
+	if _, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Prompt: "ping"}); refusalCode(err) != proto.CodeModelRunLoggedOut {
 		t.Fatalf("codex logged out: %v", err)
 	}
 
 	// Bad model / API error surfaced from turn.failed.
 	fakeModelRunCLIHome(t, "codex", "codex", `printf '{"type":"turn.failed","error":{"message":"The model bad-x is not supported"}}\n'; exit 1`)
-	if _, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Model: "bad-x", Prompt: "ping"}); err == nil || !strings.Contains(err.Error(), "not supported") || runCode(err) != "" {
-		t.Fatalf("codex bad model: %v (code=%q)", err, runCode(err))
+	if _, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Model: "bad-x", Prompt: "ping"}); err == nil || !strings.Contains(err.Error(), "not supported") || refusalCode(err) != "" {
+		t.Fatalf("codex bad model: %v (code=%q)", err, refusalCode(err))
 	}
 
 	// Quota / usage limit errors return CodeModelRunQuota; rate limit / 429 errors return CodeModelRunRateLimit.
@@ -280,8 +272,8 @@ exit 1`,
 	} {
 		fakeModelRunCLIHome(t, "codex", "codex", tc.script)
 		_, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Prompt: "ping"})
-		if err == nil || runCode(err) != tc.wantCode || !strings.Contains(err.Error(), tc.wantSubstr) {
-			t.Fatalf("codex %s: err=%v code=%q, want code=%q substr=%q", tc.name, err, runCode(err), tc.wantCode, tc.wantSubstr)
+		if err == nil || refusalCode(err) != tc.wantCode || !strings.Contains(err.Error(), tc.wantSubstr) {
+			t.Fatalf("codex %s: err=%v code=%q, want code=%q substr=%q", tc.name, err, refusalCode(err), tc.wantCode, tc.wantSubstr)
 		}
 	}
 
@@ -293,7 +285,7 @@ exit 1`,
 
 	// Timeout returns CodeModelRunTimeout.
 	fakeModelRunCLIHome(t, "codex", "codex", "sleep 5\n")
-	if _, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Prompt: "ping", TimeoutMS: 300}); runCode(err) != proto.CodeModelRunTimeout {
+	if _, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Prompt: "ping", TimeoutMS: 300}); refusalCode(err) != proto.CodeModelRunTimeout {
 		t.Fatalf("codex timeout: %v", err)
 	}
 }
@@ -397,11 +389,8 @@ func TestModelRunCodexQuotaAndRateLimitOnBash(t *testing.T) {
 		t.Skip("no bash")
 	}
 	home := t.TempDir()
-	binDir := filepath.Join(home, "bin")
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	exe := filepath.Join(binDir, "codex")
+	binDir := mkdir(t, filepath.Join(home, "node_modules", "@openai", "codex", "bin"))
+	exe := filepath.Join(binDir, "codex.js")
 	// Exercise the shell compatibility route even on Windows with a native Codex installed.
 	withCodexLaunchers(t, map[string][]string{"codex": {exe}})
 	t.Setenv("HOME", home)
@@ -413,14 +402,9 @@ func TestModelRunCodexQuotaAndRateLimitOnBash(t *testing.T) {
 	launcherCache.Unlock()
 	probeCache.Lock()
 	oldAt, oldGot := probeCache.at, probeCache.got
-	probeCache.at = map[string]time.Time{"codex": time.Now()}
-	probeCache.got = map[string]proto.LauncherDetail{"codex": {Agent: "codex"}}
+	probeCache.at, probeCache.got = map[string]time.Time{"codex": time.Now()}, map[string]proto.LauncherDetail{"codex": {Agent: "codex"}}
 	probeCache.Unlock()
-	t.Cleanup(func() {
-		probeCache.Lock()
-		probeCache.at, probeCache.got = oldAt, oldGot
-		probeCache.Unlock()
-	})
+	t.Cleanup(func() { probeCache.Lock(); probeCache.at, probeCache.got = oldAt, oldGot; probeCache.Unlock() })
 
 	for _, tc := range []struct {
 		name, script, wantCode, wantSubstr string
@@ -500,8 +484,8 @@ exit 1`,
 			t.Fatal(err)
 		}
 		_, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Prompt: "ping"})
-		if err == nil || runCode(err) != tc.wantCode || !strings.Contains(err.Error(), tc.wantSubstr) {
-			t.Fatalf("codex %s: err=%v code=%q, want code=%q substr=%q", tc.name, err, runCode(err), tc.wantCode, tc.wantSubstr)
+		if err == nil || refusalCode(err) != tc.wantCode || !strings.Contains(err.Error(), tc.wantSubstr) {
+			t.Fatalf("codex %s: err=%v code=%q, want code=%q substr=%q", tc.name, err, refusalCode(err), tc.wantCode, tc.wantSubstr)
 		}
 	}
 	// Silent non-zero exit after streamed item.completed content must neither set a limit code nor leak item text.
@@ -509,8 +493,8 @@ exit 1`,
 	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"+modelRunCodexCatalogFixture+silentExit), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Prompt: "ping"}); err == nil || runCode(err) != "" || strings.Contains(err.Error(), "Quota") || strings.Contains(err.Error(), "429") {
-		t.Fatalf("codex silent exit after item content: err=%v code=%q", err, runCode(err))
+	if _, err := runModel(t, proto.ModelRunParams{Launcher: "codex", Prompt: "ping"}); err == nil || refusalCode(err) != "" || strings.Contains(err.Error(), "Quota") || strings.Contains(err.Error(), "429") {
+		t.Fatalf("codex silent exit after item content: err=%v code=%q", err, refusalCode(err))
 	}
 }
 
@@ -622,7 +606,7 @@ printf '{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","
 	// Fast logged-out cancellation when agy starts waiting 60s for interactive OAuth callback.
 	fakeModelRunCLIHome(t, "agy", "agy", `echo "Authentication required. Please visit the URL to log in:"; echo "Waiting for authentication (timeout 60s)..."; sleep 30`)
 	start := time.Now()
-	if _, err := runModel(t, proto.ModelRunParams{Launcher: "agy", Prompt: "ping", TimeoutMS: 5000}); runCode(err) != proto.CodeModelRunLoggedOut {
+	if _, err := runModel(t, proto.ModelRunParams{Launcher: "agy", Prompt: "ping", TimeoutMS: 5000}); refusalCode(err) != proto.CodeModelRunLoggedOut {
 		t.Fatalf("agy fast logged out: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
@@ -643,7 +627,7 @@ printf '{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","
 
 	// Timeout returns CodeModelRunTimeout.
 	fakeModelRunCLIHome(t, "agy", "agy", "sleep 5\n")
-	if _, err := runModel(t, proto.ModelRunParams{Launcher: "agy", Prompt: "ping", TimeoutMS: 300}); runCode(err) != proto.CodeModelRunTimeout {
+	if _, err := runModel(t, proto.ModelRunParams{Launcher: "agy", Prompt: "ping", TimeoutMS: 300}); refusalCode(err) != proto.CodeModelRunTimeout {
 		t.Fatalf("agy timeout: %v", err)
 	}
 }
@@ -706,7 +690,7 @@ func TestModelRunAgyTimeoutAfterSuccessReturnsTimeout(t *testing.T) {
 printf '{"event":"result","result":{"conversation_id":"c-to","status":"SUCCESS","response":"too slow","num_turns":1}}\n'
 sleep 5
 `)
-	if _, err := runModel(t, proto.ModelRunParams{Launcher: "agy", Prompt: "ping", TimeoutMS: 200}); runCode(err) != proto.CodeModelRunTimeout {
+	if _, err := runModel(t, proto.ModelRunParams{Launcher: "agy", Prompt: "ping", TimeoutMS: 200}); refusalCode(err) != proto.CodeModelRunTimeout {
 		t.Fatalf("expected timeout after SUCCESS+sleep, got: %v", err)
 	}
 }
@@ -749,9 +733,9 @@ func TestModelRunAgyFirstCancellationDeterminesOutcome(t *testing.T) {
 			}
 			timeout := &rpc.Error{Code: proto.CodeModelRunTimeout}
 			answer, err := runAgyModelCommandIn(ctx, onAuth, cmd, proto.ModelRunParams{Launcher: "agy"}, "", timeout)
-			if context.Cause(parent) != context.DeadlineExceeded || runCode(err) != tc.wantCode ||
+			if context.Cause(parent) != context.DeadlineExceeded || refusalCode(err) != tc.wantCode ||
 				(tc.wantCode == "" && (err != nil || answer.Text != "ok")) {
-				t.Fatalf("parent=%v answer=%q code=%q (want %q) err=%v", context.Cause(parent), answer.Text, runCode(err), tc.wantCode, err)
+				t.Fatalf("parent=%v answer=%q code=%q (want %q) err=%v", context.Cause(parent), answer.Text, refusalCode(err), tc.wantCode, err)
 			}
 		})
 	}
@@ -1034,7 +1018,7 @@ func TestModelRunWaitsForASlot(t *testing.T) {
 			<-modelRunSlots
 		}
 	}()
-	if _, err := runModel(t, proto.ModelRunParams{Launcher: "claude", Prompt: "ping", TimeoutMS: 200}); runCode(err) != proto.CodeModelRunTimeout {
+	if _, err := runModel(t, proto.ModelRunParams{Launcher: "claude", Prompt: "ping", TimeoutMS: 200}); refusalCode(err) != proto.CodeModelRunTimeout {
 		t.Fatalf("busy: %v", err)
 	}
 	if _, err := os.Stat(ran); !os.IsNotExist(err) {
@@ -1247,21 +1231,19 @@ func fakeModelRunCLIHome(t *testing.T, bin, agent, script string) string {
 		t.Skip("no zsh")
 	}
 	home := t.TempDir()
-	binDir := filepath.Join(home, "bin")
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	binDir := mkdir(t, filepath.Join(home, "bin"))
 	exe := filepath.Join(binDir, bin)
+	target := exe
 	if bin == "codex" {
 		isolateModelRunCodexEnv(t)
 		script = modelRunCodexCatalogFixture + script
+		target = filepath.Join(mkdir(t, filepath.Join(home, "node_modules", "@openai", "codex", "bin")), "codex.js")
 	}
-	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"+script), 0o755); err != nil {
-		t.Fatal(err)
+	mustNoErr(t, os.WriteFile(target, []byte("#!/bin/sh\n"+script), 0o755))
+	if target != exe {
+		mustNoErr(t, os.Symlink(target, exe))
 	}
-	if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte("export PATH="+shellQuote(binDir)+":$PATH\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, filepath.Join(home, ".zshrc"), "export PATH="+shellQuote(binDir)+":$PATH\n")
 	t.Setenv("HOME", home)
 	t.Setenv("SHELL", "/bin/zsh")
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
@@ -1273,13 +1255,8 @@ func fakeModelRunCLIHome(t *testing.T, bin, agent, script string) string {
 	launcherCache.Unlock()
 	probeCache.Lock()
 	oldAt, oldGot := probeCache.at, probeCache.got
-	probeCache.at = map[string]time.Time{bin: time.Now()}
-	probeCache.got = map[string]proto.LauncherDetail{bin: {Agent: agent}}
+	probeCache.at, probeCache.got = map[string]time.Time{bin: time.Now()}, map[string]proto.LauncherDetail{bin: {Agent: agent}}
 	probeCache.Unlock()
-	t.Cleanup(func() {
-		probeCache.Lock()
-		probeCache.at, probeCache.got = oldAt, oldGot
-		probeCache.Unlock()
-	})
+	t.Cleanup(func() { probeCache.Lock(); probeCache.at, probeCache.got = oldAt, oldGot; probeCache.Unlock() })
 	return home
 }

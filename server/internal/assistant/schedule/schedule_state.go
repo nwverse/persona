@@ -22,6 +22,7 @@ const TaskStateMaxBytes = 4096
 
 var errTaskStateChanged = i18n.Err("assistant-schedule.task_state_changed")
 var errTaskStateDraftChanged = errors.New("scheduled run state changed while it was being saved")
+var errTaskStateRunIDKey = errors.New("schedule_state_set run_key must be the 32-hex key from the current scheduled prompt, not schedule_run_id (run_...). Pass only the run_key value printed after \"call schedule_state_set with run_key\"")
 
 // TaskStateNote holds the task's durable cursor. A revision also covers an explicit
 // clear so a run based on an older revision cannot restore the deleted state.
@@ -202,31 +203,65 @@ func (c *Component) ToolScheduleStateSet(ctx context.Context, machine, session s
 		State json.RawMessage `json:"state"`
 	}
 	if err := json.Unmarshal(args, &input); err != nil {
+		c.logTaskStateRejection("invalid_arguments", "", taskStateHistory{})
 		return "", err
+	}
+	if scheduleStateRunIDPrefix(input.RunKey) {
+		c.logTaskStateRejection("run_id_instead_of_run_key", input.RunKey, taskStateHistory{})
+		return "", errTaskStateRunIDKey
 	}
 	text, err := resolveScheduleStateText(input.Text, input.State)
 	if err != nil {
+		c.logTaskStateRejection("invalid_state_text", input.RunKey, taskStateHistory{})
 		return "", err
 	}
 	if input.RunKey == "" || text == nil || machine == "" || session == "" {
+		reason := "missing_caller"
+		switch {
+		case input.RunKey == "":
+			reason = "missing_run_key"
+		case text == nil:
+			reason = "missing_text"
+		}
+		c.logTaskStateRejection(reason, input.RunKey, taskStateHistory{})
 		return "", fmt.Errorf("schedule_state_set requires the current run key and text")
 	}
 	if err := validateTaskState(*text); err != nil {
+		c.logTaskStateRejection("state_too_large", input.RunKey, taskStateHistory{})
 		return "", err
 	}
-	items, ok := c.taskStateItems(ctx, machine, session)
-	if !ok || !currentTaskStateRun(items, input.RunKey) {
-		return "", fmt.Errorf("the run key must come from the current scheduled turn")
+	history := c.readTaskStateHistory(ctx, machine, session)
+	if !history.read {
+		c.logTaskStateRejection("history_unreadable", input.RunKey, history)
+		return "", fmt.Errorf("could not read the current scheduled turn. Retry when the conversation is available")
+	}
+	if idx, current := latestRunPrompt(history.items); idx >= 0 && current != input.RunKey {
+		// An active scheduled prompt exists in this conversation but its key differs from the supplied one: this is
+		// usually a typo, not a stale turn, so tell the model to copy the exact key instead of giving up (#40662).
+		// Never include either key or any fragment of it in the error (#9043).
+		c.logTaskStateRejection("run_key_mismatch", input.RunKey, history)
+		return "", fmt.Errorf("the run key must come from the current scheduled turn: an active scheduled prompt exists in this conversation, but the supplied run_key does not match the run_key in its latest scheduled prompt; check for typos and copy the exact run_key verbatim from the latest scheduled prompt. A supervision wake can continue an open run only while its prompt is still the latest scheduled prompt in recent history. Otherwise stage state on the next scheduled run with its new key")
+	}
+	if !currentTaskStateRun(history.items, input.RunKey) {
+		c.logTaskStateRejection("run_key_not_current", input.RunKey, history)
+		return "", fmt.Errorf("the run key must come from the current scheduled turn. A supervision wake can continue an open run only while its prompt is still the latest scheduled prompt in recent history. Otherwise stage state on the next scheduled run with its new key")
 	}
 	c.sched.Mu.Lock()
-	defer c.sched.Mu.Unlock()
 	draft, ok := c.sched.StateDrafts[input.RunKey]
-	if !ok || (!draft.deadline.IsZero() && !c.scheduleNow().Before(draft.deadline)) {
+	if !ok {
+		c.sched.Mu.Unlock()
+		c.logTaskStateRejection("draft_missing", input.RunKey, history)
+		return "", fmt.Errorf("this scheduled run is no longer accepting state. A supervision wake cannot reopen it. Stage state on the next scheduled run")
+	}
+	if !draft.deadline.IsZero() && !c.scheduleNow().Before(draft.deadline) {
 		delete(c.sched.StateDrafts, input.RunKey)
-		return "", fmt.Errorf("this scheduled run is no longer accepting state")
+		c.sched.Mu.Unlock()
+		c.logTaskStateRejection("draft_expired", input.RunKey, history)
+		return "", fmt.Errorf("this scheduled run is no longer accepting state. A supervision wake cannot reopen it. Stage state on the next scheduled run")
 	}
 	draft.Machine, draft.Session, draft.Text = machine, session, *text
 	c.sched.StateDrafts[input.RunKey] = draft
+	c.sched.Mu.Unlock()
 	return "State staged, but not yet saved. The hub attempts to save it after confirming that this run succeeded.", nil
 }
 
@@ -314,18 +349,101 @@ func runKeyFromTail(rest string) (string, bool) {
 // waits for its background work (finishTaskStateRun). A run's prompt further back is not found: its key is refused.
 const TaskStateTurns = 4
 
-// taskStateItems are the conversation's latest taskStateTurns turns, as the node pages them; ok is false when the node
+// taskStateHistory is one page of the conversation's recent turns plus the read's coverage markers. The markers are
+// diagnostics only: a partial or fallback page is not proof that the run's prompt was superseded.
+type taskStateHistory struct {
+	items    []proto.Item
+	hasMore  bool
+	partial  bool
+	fallback bool
+	read     bool
+}
+
+// readTaskStateHistory reads the latest taskStateTurns turns as the node pages them. read is false when the node
 // could not be asked.
-func (c *Component) taskStateItems(ctx context.Context, machine, sid string) (items []proto.Item, ok bool) {
+func (c *Component) readTaskStateHistory(ctx context.Context, machine, sid string) taskStateHistory {
 	var res struct {
-		Items []proto.Item `json:"items"`
+		Items    []proto.Item `json:"items"`
+		HasMore  bool         `json:"has_more"`
+		Partial  bool         `json:"partial"`
+		Fallback bool         `json:"fallback"`
 	}
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	if err := c.host.Call(cctx, machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": sid, "turns": TaskStateTurns, "lazy_images": true}, &res); err != nil {
-		return nil, false
+		return taskStateHistory{}
 	}
-	return res.Items, true
+	return taskStateHistory{items: res.Items, hasMore: res.HasMore, partial: res.Partial, fallback: res.Fallback, read: true}
+}
+
+// taskStateItems are the conversation's latest taskStateTurns turns, as the node pages them; ok is false when the node
+// could not be asked.
+func (c *Component) taskStateItems(ctx context.Context, machine, sid string) (items []proto.Item, ok bool) {
+	history := c.readTaskStateHistory(ctx, machine, sid)
+	return history.items, history.read
+}
+
+// taskStateKeyShape is the non-secret classification of a supplied run key. The original key is never logged.
+type taskStateKeyShape struct {
+	runPrefix bool
+	hex32     bool
+	length    string
+}
+
+func classifyTaskStateKey(key string) taskStateKeyShape {
+	return taskStateKeyShape{
+		runPrefix: scheduleStateRunIDPrefix(key),
+		hex32:     isTaskStateHex32(key),
+		length:    taskStateKeyLengthBucket(len(key)),
+	}
+}
+
+func scheduleStateRunIDPrefix(key string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(key)), "run_")
+}
+
+func isTaskStateHex32(key string) bool {
+	if len(key) != 32 {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func taskStateKeyLengthBucket(n int) string {
+	switch {
+	case n == 0:
+		return "0"
+	case n <= 16:
+		return "1_16"
+	case n <= 31:
+		return "17_31"
+	case n == 32:
+		return "32"
+	case n <= 64:
+		return "33_64"
+	default:
+		return "65_plus"
+	}
+}
+
+// logTaskStateRejection records why a state-set call was refused without the key, prompt or state text. The history
+// fields separate a short or truncated window from a page that was readable but carried a different run's prompt.
+func (c *Component) logTaskStateRejection(reason, key string, history taskStateHistory) {
+	shape := classifyTaskStateKey(key)
+	promptFound := false
+	if history.read {
+		i, _ := latestRunPrompt(history.items)
+		promptFound = i >= 0
+	}
+	c.logf("schedule_state_set rejected reason=%s run_key_run_prefix=%t run_key_hex32=%t run_key_length=%s history_read=%t history_items=%d history_has_more=%t history_partial=%t history_fallback=%t prompt_found=%t",
+		reason, shape.runPrefix, shape.hex32, shape.length, history.read, len(history.items),
+		history.hasMore, history.partial, history.fallback, promptFound)
 }
 
 // currentTaskStateRun reports whether key belongs to the conversation's current scheduled run: the latest scheduled
@@ -557,15 +675,17 @@ func runPromptAnswered(items []proto.Item, key string) bool {
 }
 
 // currentRunEvidenceSlice returns the exact current-run slice. Queued or automated continuations stay in the turn;
-// a later ordinary user turn cuts it off so its answer can never authorize the earlier run.
+// a later ordinary user turn cuts it off. The boolean reports whether the slice reaches the latest item.
 func currentRunEvidenceSlice(items []proto.Item, key string) ([]proto.Item, bool) {
 	start, current := latestRunPrompt(items)
 	if start < 0 || current != key {
 		return nil, false
 	}
-	end := len(items)
 	for i := start + 1; i < len(items); i++ {
 		it := items[i]
+		if it.Role == "user" && it.Kind == proto.KindImage && !schedulewatch.IsToolResultMedia(it) && !it.Queued {
+			return items[start:i], false
+		}
 		if it.Role != "user" || it.Kind != proto.KindText || strings.TrimSpace(it.Text) == "" {
 			continue
 		}
@@ -576,17 +696,16 @@ func currentRunEvidenceSlice(items []proto.Item, key string) ([]proto.Item, bool
 		if source != nil && (source.Kind == proto.SourceConversation || source.Kind == proto.SourceSupervision) {
 			continue
 		}
-		end = i
-		break
+		return items[start:i], false
 	}
-	return items[start:end], true
+	return items[start:], true
 }
 
 // currentRunTerminalEvidence accepts merged automated continuations and normal replies without turn_duration, but
 // never borrows a later ordinary user turn's answer or end marker. It is a terminal boundary, not success by itself.
 func currentRunTerminalEvidence(items []proto.Item, key string) bool {
-	turn, ok := currentRunEvidenceSlice(items, key)
-	return ok && schedulewatch.RunHasTerminalOutput(turn, 0, TurnDurationKind)
+	turn, _ := currentRunEvidenceSlice(items, key)
+	return schedulewatch.RunHasTerminalOutput(turn, 0, TurnDurationKind)
 }
 
 // currentRunSuccessOutput adds upstream's strong output predicate to the exact current-run boundary. Placeholder,

@@ -21,12 +21,6 @@ func (s *Service) nonOwnerCardTarget(ctx context.Context, machine, sessionID str
 	return to, standalone
 }
 
-// cardTodo resolves the session's owning to-do once; loaded=false means the store could not be read (Unknown).
-func (s *Service) cardTodo(ctx context.Context, machine, sessionID string) (t Todo, found, loaded bool) {
-	t, found, loaded, _ = s.cardTodoCwd(ctx, machine, sessionID, "")
-	return t, found, loaded
-}
-
 // errCardSessionCwdUnknown marks an uncertain session-presence read so callers fail ownership Unknown.
 var errCardSessionCwdUnknown = errors.New("card session cwd state unknown")
 
@@ -247,12 +241,6 @@ type goneFallbackOutcome struct {
 	terminal     bool
 }
 
-// fallbackGoneCardReviewerCurrent is the drain terminal-path recovery for a CARD relay whose reviewer rung is gone or
-func (s *Service) fallbackGoneCardReviewerCurrent(ctx context.Context, machine, goneID string, msg relayMsg) (string, string, bool) {
-	o := s.fallbackGoneCardReviewerCurrentOutcome(ctx, machine, goneID, msg)
-	return o.dst, o.machine, o.committed
-}
-
 // fallbackGoneCardReviewerCurrentOutcome is the richer form the drain uses to decide whether the old head leaves.
 func (s *Service) fallbackGoneCardReviewerCurrentOutcome(ctx context.Context, machine, goneID string, msg relayMsg) goneFallbackOutcome {
 	if msg.Card == "" || goneID == "" {
@@ -354,7 +342,9 @@ func (s *Service) fallbackGoneCardReviewerCurrentOutcome(ctx context.Context, ma
 			// Close off the relay lock: resolution takes fleet/store locks and must not nest under r.mu.
 			b.mu.Unlock()
 			relayUnlocked = true
-			_ = s.resolveRememberedOccurrence(ix, proto.Resolution{Dismiss: true, Reason: "internal_reviewer_unavailable"})
+			if !cardpolicy.InternalQuestion(ix) || !s.holdUnroutedInternalAgentCard(ix, "reviewer_self") {
+				_ = s.resolveRememberedOccurrence(ix, proto.Resolution{Dismiss: true, Reason: "internal_reviewer_unavailable"})
+			}
 			return goneFallbackOutcome{terminal: true}
 		}
 		return goneFallbackOutcome{}
@@ -484,11 +474,6 @@ func (s *Service) bumpCardOwnershipGen() {
 // cardOwnershipGenNow reads the ownership generation.
 func (s *Service) cardOwnershipGenNow() uint64 { return s.fleet.cardOwnershipGen.Load() }
 
-// repointGoneOccurrenceRoute repoints the sampled occurrence when it no longer defers and sync excluded it; caller may hold r.mu.
-func (s *Service) repointGoneOccurrenceRoute(old, dst, dstMachine string, o goneCardOccurrence) bool {
-	return s.repointGoneOccurrenceRouteChecked(old, dst, dstMachine, o, 0, false)
-}
-
 // repointGoneOccurrenceRouteGen additionally rejects the repoint when ownership generation moved after resolution.
 func (s *Service) repointGoneOccurrenceRouteGen(old, dst, dstMachine string, o goneCardOccurrence, gen uint64) bool {
 	return s.repointGoneOccurrenceRouteChecked(old, dst, dstMachine, o, gen, true)
@@ -529,11 +514,6 @@ func (s *Service) goneBlockedOccurrenceCreatedAt(old string, msg relayMsg) (time
 		return time.Time{}, false
 	}
 	return wantCreated, true
-}
-
-// migrateCardRouteForMsgLocked moves one migrated card relay's live route old->dst for its exact occurrence. Caller holds
-func (s *Service) migrateCardRouteForMsgLocked(old, dst, machine string, msg relayMsg, gen uint64) bool {
-	return s.migrateCardRouteForMsgOwnedLocked(old, dst, machine, "", msg, gen, "")
 }
 
 // migrateCardRouteForMsgOwnedLocked additionally binds the route to todoID (the current owning task for the new rung)
@@ -667,52 +647,6 @@ func (s *Service) goneCardDestinations(ctx context.Context, fallback, exclude st
 		out[cardID] = goneDest{to: dst, machine: machine, todo: todo, createdAt: createdAt}
 	}
 	return out
-}
-
-// relocateQueuedRelay moves exactly msg (by relayMsgID) from from's queue to to's after a late repoint; false if a concurrent migration already moved it (no duplicate append) or the durable save failed (in-memory mutation rolled back).
-func (s *Service) relocateQueuedRelay(from, to string, msg relayMsg) bool {
-	if from == "" || to == "" || from == to {
-		return false
-	}
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	id := relayMsgID(from, msg)
-	q := b.st.Queue[from]
-	idx := slices.IndexFunc(q, func(m relayMsg) bool { return relayMsgID(from, m) == id })
-	if idx < 0 {
-		return false
-	}
-	moved := q[idx]
-	b.st.Queue[from] = append(q[:idx], q[idx+1:]...)
-	if len(b.st.Queue[from]) == 0 {
-		delete(b.st.Queue, from)
-	}
-	toID := relayMsgID(to, moved)
-	appended := false
-	if !slices.ContainsFunc(b.st.Queue[to], func(m relayMsg) bool { return relayMsgID(to, m) == toID }) {
-		b.st.Queue[to] = append(b.st.Queue[to], moved)
-		appended = true
-	}
-	if err := s.saveRelayLocked(); err != nil {
-		// Durable write failed: undo both in-memory moves so the caller keeps the wake on the live rung.
-		if appended {
-			tq := b.st.Queue[to]
-			if ti := slices.IndexFunc(tq, func(m relayMsg) bool { return relayMsgID(to, m) == toID }); ti >= 0 {
-				b.st.Queue[to] = append(tq[:ti], tq[ti+1:]...)
-				if len(b.st.Queue[to]) == 0 {
-					delete(b.st.Queue, to)
-				}
-			}
-		}
-		sq := b.st.Queue[from]
-		restored := append(sq, relayMsg{})
-		copy(restored[idx+1:], restored[idx:])
-		restored[idx] = moved
-		b.st.Queue[from] = restored
-		return false
-	}
-	return true
 }
 
 // syncGoneBackgroundCardRoutes repoints routes naming gone old to to (usually Main) with migration; only standalone Inbox cards move; except is the exact deferred occurrence.
@@ -943,13 +877,8 @@ func (s *Service) closeUnavailableInternalReviewer(ix proto.Interaction, src, to
 	default:
 		return false
 	}
-	if src == cardAgentQuestion && ix.ToolName != "ask_user" {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if !s.internalAgentReviewExpected(ctx, ix) {
-			return false
-		}
-		return s.holdUnroutedInternalAgentCard(ix, reason)
+	if src == cardAgentQuestion || src == cardAskUser {
+		return s.holdUnroutedInternalAgentCard(ix, reason) // false without an Assistant install: an Agent's question is then the owner's
 	}
 	s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_unavailable", map[string]any{"id": ix.ID, "source": src, "reason": reason})
 	_ = s.resolveRemembered(ix.ID, proto.Resolution{Dismiss: true, Reason: "internal_reviewer_unavailable"}, false)
@@ -977,7 +906,7 @@ func (s *Service) unroutedInternalAgentCard(ix proto.Interaction) bool {
 	}
 	source := s.inputCardSource(ix, false)
 	switch source {
-	case cardAgentPermission, cardAgentQuestion, cardDeviceControl:
+	case cardAgentPermission, cardAgentQuestion, cardDeviceControl, cardAskUser:
 		return s.internalCard(ix)
 	case cardAgentPlan:
 		return !secretOrForm(ix) && !ix.Private && !ix.OutwardWrite && !ix.DecisionClass.Valid() && !ix.OwnerProposal && ix.ApprovalBatchID == "" && userApproval(ix) == ""
@@ -1049,17 +978,6 @@ var errStandalonePermissionStale = errors.New("the main conversation no longer h
 
 func (msg relayMsg) standalonePermission() bool {
 	return msg.Card != "" && cardpolicy.StandalonePermissionTool(msg.Tool)
-}
-
-// liveRouteRung returns the card's current route rung and canonical machine under the fleet lock.
-func (s *Service) liveRouteRung(cardID string) (string, string) {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	p := s.fleet.interactions[cardID]
-	if p == nil || p.route == nil {
-		return "", ""
-	}
-	return p.route.at(), p.route.machineAt()
 }
 
 // enqueueCardRelayLive enqueues a freshly routed card relay and reconciles it to the route's CURRENT rung in one r.mu

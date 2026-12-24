@@ -34,7 +34,23 @@ The web settings editor exposes the independent translation row. Native SwiftUI 
 
 The background supervisor follows Conversation defaults. It can choose its own launcher, model or effort with a sparse,
 revision-checked `PATCH /api/v1/model-config/purposes/assistant.supervise`. Its record is `model_config.assistant.supervise`.
-The choice applies when the supervisor's conversation starts and to each new message. See [Background supervisor](unified-entry.md#background-supervisor-4927).
+The background conversation uses this default unless the owner has picked a model for that chat.
+See [Background supervisor](unified-entry.md#background-supervisor-4927).
+
+For an automatic supervision message, an explicit supervision provider, model, pool or backup chain takes priority
+for that turn, even when the main chat or a leader receives it. Without one, the recipient keeps its own choice.
+A custom role prompt alone never selects a different model. The owner's next message retains the conversation's pick.
+If the dedicated model is incompatible with the receiving conversation, Persona keeps the message queued
+and notifies the owner once per affected conversation. Change or clear the Background supervisor model in
+Settings, or switch the conversation to a compatible engine. Retries back off from 30 seconds to one hour.
+A settings change can wake the queue early. Ordinary relays can still use the conversation's own model.
+Successful supervision delivery clears the notice so a later mismatch can be reported again. The node also
+waits if a busy process would have to run the message on a different model.
+
+The manager checks the selected account and model before dispatch. During a known quota wait, a queued message
+keeps its delivery ID and a pending decision stays available for revalidation. Both wait until the reset.
+An interrupted turn that the runtime will resume keeps its existing grace period. Unrelated models and accounts
+remain eligible. An ordinary rate limit never starts a node-side search through the model catalog.
 
 ### The background supervisor in the catalog
 
@@ -77,6 +93,22 @@ A managed provider with `kind: "fallback"` defines a reusable, ordered degradati
 - **Launcher purposes**: when a launcher purpose binds a fallback provider, launch resolution selects the first compatible, healthy underlying launcher available on the target computer (preferring targets with available quota headroom) and expands remaining launcher targets into `LimitFallbackOrder` for mid-conversation quota handoffs.
 - **Testing**: `POST /api/v1/launchers/test` and `POST /api/v1/launchers/{name}/check` probe targets in order, reporting per-target results and succeeding if at least one target passes.
 
+### Ordered candidates on an API purpose
+
+An API purpose with its own record, except `review.plan`, accepts `"candidates": {"mode": "custom", "custom": [{"provider": "launcher.<name>", "model": "<id>"}]}` through the revision-checked PUT / PATCH route. Its effective binding remains the first candidate; the custom list supplies up to eight ordered direct-API fallbacks. `off` or `null` removes the list, and a binding-only save preserves it. Without a custom list, existing single-model behavior is unchanged.
+
+The chain follows a shared purpose's owner record and can combine a purpose's own list with its inherited binding. It skips held, offline, circuit-open, and terminal-cooldown targets, and advances within the same request on model-unavailable and other degradable failures. Existing purpose fallback settings remain later alternatives. Usage, health, terminal cooldowns, and degradation logs name the concrete target that ran or failed.
+
+### Ordered backup model chains on a launcher purpose
+
+An editable `kind: "launcher"` purpose (`assistant`, `agent.new`, `inbox.agent`, `lark.agent`, `larkx.guest`, `larkx.guest.agent`, `meeting.room`, `review.code`, `assistant.main`, `assistant.supervise`, `owner_words.progress`, `schedule.default`, `health.workout`, `task.*`) accepts `"fallbacks": [{"provider": "launcher.<name>", "model": "<id>", "effort": "<level>"}]` through the revision-checked `PUT` / `PATCH /api/v1/model-config/purposes/{id}` route. Up to eight ordered backups may be configured; `null` or `[]` clears the list, and sparse binding saves or profile switches preserve it. When unset, existing single-model behavior is unchanged and the field is omitted on the wire.
+
+- **Defaults for model-less scheduled tasks and the workout analysis** (#38845): `schedule.default` is the model of a scheduled follow-up or routine running in its own conversation that names no tier, launcher, model or effort (follow-ups returning to their origin conversation keep that conversation's model), and `health.workout` is the model of the automatic post-workout analysis (a Health-space task whose id starts with `workout-`). Both are `launcher` purposes that inherit Conversation defaults until they get a binding of their own, so a hub that sets neither resolves exactly as before, and setting one never reads or writes the main chat's record. A task's own record or tier still wins; the task's baseline is `health.workout` for a workout report and `schedule.default` for every other task. They are edited through `PUT` / `PATCH /api/v1/model-config/purposes/{id}` and through `persona_settings` (`model_config.schedule.default`, `model_config.health.workout`), with the same revision, compatibility and provider-delete checks as other launcher overrides. When `health.workout` is set, a workout report whose Health chat runs on a different model or has no matching pick starts in its own Health conversation on `health.workout` rather than falling back to the main chat. They are deliberately not rows of the legacy catalog (`GET /api/v1/model-config`), so older clients see the same list; the inheritance view lists them under Conversation defaults. Code: `server/internal/assistant/models/scheduled_defaults.go`.
+
+- **Validation and visibility**: writes fail closed on unknown, unconfigured, wrong-kind, composite-fallback, hidden, or purpose-incompatible launchers, on duplicate `(provider, model, effort)` entries, on entries matching the primary binding, and on non-empty backup chains when an opt-in purpose has no primary. Hidden launchers are omitted from reads and skipped at runtime unless explicitly authorized in context.
+- **Inheritance**: shared read-only `schedule` uses `assistant`'s backup chain. An editable child purpose with its own `fallbacks` uses its own chain; a child that explicitly overrides its primary model binding without setting `fallbacks` stays scoped and does not inherit parent backups; a child with neither a model override nor `fallbacks` inherits its parent's backup chain and filters each backup through the child's own compatibility rules at runtime.
+- **Short cooldown failover and half-open recovery**: observed upstream outages (`503 no_account`, `no eligible upstream account`, `529 overloaded`, or repeated consecutive `429 rate_limit` hits) open a bounded per-`(purpose, provider, model)` cooldown (`30s` initial, doubling up to `5m` cap) so an unhealthy model does not poison another healthy model on the same launcher or a backup launcher. While primary is cooling down or unavailable on the target computer, unpicked runs select the first healthy, machine-eligible backup. When cooldown expires, a single bounded half-open probe (`2m` timeout) tests primary while concurrent calls remain on the healthy backup; a healthy reply or check closes the circuit and restores primary traffic, while a probe failure immediately re-opens cooldown with bounded backoff. When every candidate is in cooldown, resolution degrades safely to the eligible candidate whose cooldown expires soonest. Explicit user `model_pick` selections always take precedence and are never overridden by a purpose backup chain.
+
 ## Execution form
 
 `ModelPurpose.launch` is a read-only value derived from the purpose's `kind` and ID or parent, not from its provider.
@@ -84,8 +116,8 @@ It is returned by the model-configuration list and detail endpoints, never store
 
 | Purpose | `kind` | `launch` | Execution |
 | --- | --- | --- | --- |
-| `assistant`, `schedule`, `task.*`, `assistant.supervise`, `meeting.room`, `inbox.agent`, `lark.agent` | `launcher` | `headless` | Background process, without a terminal panel (`meeting.room`: always Claude Code's CLI, #7980) |
-| `agent.new` | `launcher` | `engine` | Interactive Agent in the target computer's terminal host |
+| `assistant`, `schedule`, `schedule.default`, `health.workout`, `task.*`, `assistant.supervise`, `meeting.room`, `inbox.agent`, `lark.agent` | `launcher` | `headless` | Background process, without a terminal panel (`meeting.room`: always Claude Code's CLI, #7980) |
+| `agent.new`, `larkx.guest.agent` | `launcher` | `engine` | Interactive Agent in the target computer's terminal host |
 | `kb`, `inbox.triage`, `agent.delegate`, `meeting.minutes`, other API purposes, `extension.*` | `api` | omitted | HTTP requests sent directly by the assistant; with a Claude Code, Codex, or Antigravity launcher that has no Messages gateway picked, one isolated headless CLI run (`claude -p`, `codex exec`, or `agy -p`) per request on the main chat's computer (#5823, #12027) |
 | `plugin.*` | `plugin` | omitted | The plugin's own model service |
 
@@ -225,8 +257,13 @@ only the prompt and the answer travel.
   CLI, `~/.zshrc` / `PATH` launcher, built-in Antigravity companion launcher, or a managed launcher that does not speak
   Messages — on that computer and in its scope. A managed launcher that speaks Messages keeps being called over HTTP with
   its own address and key, as before; direct API connections are unchanged. Other CLIs/runtimes without a verified
-  zero-tool contract (such as `omp` or external runtimes) are not offered. A launcher deleted since it was picked fails
-  with "can't call this provider", never a run.
+  zero-tool contract (such as `omp` or external runtimes) are not offered, except the verified dynamic drivers below. A
+  launcher deleted since it was picked fails with "can't call this provider", never a run.
+- **A verified dynamic driver**: a connected runtime may advertise the driver SPI with both `uses.model_invocation` and
+  `behaviors.model_run`. The node admits it only while a dynamic `ModelInvoker` is registered at the same adapter key,
+  marks its launcher `model_run: true`, and sends the run over `driver.invoke`; a non-empty effort must be in that
+  descriptor's effort vocabulary. The manager additionally requires the descriptor facts and rejects remote-agent
+  launchers. Disconnecting the runtime revokes both registry entries, so later requests fail closed.
 - **An external Antigravity companion on the node's own sign-in** (#28936): the node yields to an external `agy`
   companion (`docs/integrations/runtimes.md`, "Antigravity CLI"), and its `agy` launcher is then offered here too when the
   node verified, as the companion said hello, that the run would be the same account: the companion's own process
@@ -263,6 +300,19 @@ only the prompt and the answer travel.
   prompt or the answer. A call that never ran (paused, nothing configured) is not logged. Extensions' `model.complete` calls are logged the same way, one
   line per request to the model. Each logged call is also added to the manager's `model_usage` table, one row per UTC
   day, purpose, route, provider and model (calls, failures, the four token sums); a write drops the days older than 60.
+  For `inbox.judge`, the manager also keeps `inbox_judge_hourly` for the current UTC day and seven
+  complete days, pruned on writes. Only `state = 'counted'` sums to daily calls and failures for
+  hours recorded since migration. Group by operation (`done_auto`, `done_manual`, `link_auto`,
+  `link_manual`, `dispatch_reuse`, `acceptance`, or `other`). Each concrete fallback attempt follows
+  the same counting rules. Excluded calls have their own state. The last effort encoded for HTTP or
+  sent to the launcher is observed at the manager. A node may ignore an optional lowering
+  (`low_optional`), and `default` leaves the effort to the provider.
+  Other states count outcomes separately. A successful call can still fail JSON decoding or
+  evidence checks. A negative match without a proposed candidate is a valid decision.
+  Immediate, deferred, truncated JSON and recovery retries do not count as final failures.
+  Automatic completion records `unjudged` only when saved on the turn, which can still recover later.
+  Each row holds only the hour, bounded categories (including elapsed time bands), and counters.
+  No prompt, answer, identifier or error text is stored in this breakdown.
   `GET /api/v1/model-config` gives each listed purpose its last 7 UTC days as `usage` (its own calls and those of the
   unlisted uses under it: Information processing's titles, translation and the rest), and the web's Settings › Models
   shows "Last 7 days: N calls · M tokens" under a purpose with calls (#10498), then the failure rate and count when any
@@ -307,7 +357,7 @@ only the prompt and the answer travel.
     top-level `--gemini_dir` for `agy -p`, `--gemini-dir` for `agy acp`; shell launchers get it on their command line
     and pass it on, and the login shell, a wrapper's `$HOME` paths and the macOS keychain sign-in resolve as usual. Whether
     an agy takes the flag is asked once per binary (path, mtime, size) or per shell launcher for an hour with
-    `agy acp --help` (`server/internal/node/agygeminidir`; at most 10 seconds and a quarter of the request's remaining
+    `agy acp --help` (`server/internal/node/agentexec/agy/agygeminidir`; at most 10 seconds and a quarter of the request's remaining
     time, so a wrapper that hangs cannot use up the run's own time); an agy that does not list it, or refuses it at run time (`flags provided but not defined`, which
     also drops the cached answer), gets the folder as `HOME/.gemini` under a replaced `HOME` (and `USERPROFILE` on
     Windows) with a macOS `Library/Keychains` link, as before. The auto-updater stays off through
@@ -344,6 +394,11 @@ only the prompt and the answer travel.
   open-plan overlap refreshes wait up to 50 s on a CLI launcher (inside their 2-minute refresh window). CLI launcher
   calls request `DisableThinking` so non-suffixed models lower to optional `low` effort, direct API calls keep their
   configured thinking behavior, and any unavailable check logs the underlying error reason.
+  The same question within 10 minutes (the instructions, the proposal, the candidates by task and text, and the models
+  it runs on) takes the answer it had, so a plan's check at its start, or `agent_start`'s second one, does not wait for
+  the model again (#39847). A task made in between is a new candidate and is asked about. Not kept: a failed call, an
+  answer that names no candidate or whose quotes do not hold, and the answer of a fallback standing in for the model.
+  A check set to run on a chain (a fallback provider, or the user's own candidates) is asked every time.
 - **Purposes that call tools**: no API purpose uses the provider's native tool calling. Inbox event grouping
   (`inbox_group.go`) asks for its tools in its JSON answer and the manager runs them, so it works unchanged, each step
   within its 45 seconds; a step that runs out of time falls back to the rule grouping, as any failed model call does.
@@ -765,6 +820,17 @@ GET `/api/v1/model-config/purposes/lark.agent` returns this purpose's own revisi
 
 The web catalog includes the separate row and a reset-to-follow action. Android uses its existing `/agent` model entry and editor. The Apple editor edits a child with writable `fields` in place and redirects a read-only one to its category (#5925, #6029).
 
+## Agents started by private-chat guests
+
+With `guest_dm_full_session=true`, **Agents for private-chat guests** (`larkx.guest.agent`) sets the default for work
+delegated from the visitor's DM, including planned tasks and nested Agents. The conversation itself uses `larkx.guest`.
+The new use follows **Agents** (`agent.new`) until configured. Leaving it empty preserves existing launch behavior,
+including a spawned task following its parent. Explicit launcher, model and role choices still take precedence.
+Visitor isolation and read-only checks still apply to the selected launcher and its backups.
+
+In `persona_settings`, set `model_config.larkx.guest.agent` to a launcher provider or a sparse provider, model and
+effort object. Approve the change on the confirmation card. Set it to `null` to follow Agents again.
+
 ## AI twin override (#4232)
 
 `inbox.agent`, the model the Inbox's AI twin starts its handling chats on (`docs/assistant/inbox.md`, "AI twin: handling chats and suggestions"), is set apart exactly like Lark /agent: an editable launcher purpose with `parent` and `category_id` `agent.new`, the same fields, validation (Agents' launchers only, no effort on Codex) and API, its own revision, and **Follow Agents** to reset. The twin is a high-volume, short-lived background job, so people run it on a cheaper or faster model than the Agents they start themselves; before this, that meant changing every new Agent too.
@@ -869,7 +935,7 @@ Listing the models on a provider (Settings › Model providers) makes the choice
   with the provider it resolves to now or `available: false` and why. `modes` and `most` (8) say what the hub takes.
 - PUT / PATCH take `"candidates": {"mode": "off"}`, `{"mode": "custom", "custom": [{"provider": "launcher.<name>", "model": "<id>"}]}` (1 to 8 entries; each provider one of the purpose's
   `provider_ids` that can be called directly, the model a model ID or empty for the provider's default), or `null` to go back to the extension's lists, with the purpose's `revision` like its
-  other fields. Other purposes refuse it (400). Changing the purpose's provider or model keeps the candidate setting. The record is `model_config.extension.<id>` (`candidates`); the requested lists
+  other fields. Launcher purposes and `review.plan` refuse it (400). Changing the purpose's provider or model keeps the candidate setting. The record is `model_config.extension.<id>` (`candidates`); the requested lists
   are kept apart in `model_candidates.requested.<id>`, written only when a list is new or was last seen over an hour ago.
 - `direct_provider_ids` lists the IDs of managed providers the selected manager can call directly for this purpose. Each eligible connection has a configured URL and key. Offer only its intersection with the purpose's `provider_ids`. An empty array means no eligible connection. Older hubs omit the field. Their editors can narrow the purpose’s provider list to visible, keyed, managed API or directly callable Messages connections; the hub still validates the write.
 - `configured_model` is the saved model ID for a custom entry. It can be `""` to follow the provider’s current default, while `model` gives the effective ID for display. Open the editor with `configured_model ?? model` so reordering or changing another entry preserves an explicit provider default. Requested entries have only the resolved `model`.
@@ -1018,7 +1084,9 @@ model is chosen and scanned by a name for people; the name a gateway or runtime 
   (`Item.model`); a click or tap shows the name exactly as reported, with a copy button. On the web a reply with a
   cost card names it there instead, with the id and its copy button (#28697). When that model is not the one
   picked for the reply (`Same` is false: a fallback, a gateway re-route, a swap) the reply says so plainly in the
-  warning colour, "Answered by X (you picked Y)". Which model was picked for a reply is known after a switch (its
+  warning colour, "Answered by X (you picked Y)". A dedicated supervision request travels with its input source and
+  is projected as `turn_model` on that turn's assistant items. It takes precedence for that reply alone. Without it,
+  the pick is known after a switch (its
   notice) and, for the replies since the model last changed, from `requested_model` (never `model_pick`, the next
   message's); before a change nothing explains, nothing is compared. `Same` compares what the two name, never their
   text: in any case and with any separators, by id or by the name an id reads as ("seed Lite" and `seed-lite`, "Opus
@@ -1055,8 +1123,8 @@ The model panel of a Persona chat switches that conversation to another launcher
   When such a pick left a segment on a connection whose new-conversation profile is signed out, Clear starts the new
   segment on the connection the conversation last ran on, says so in the conversation, and moves a direction pin on the
   signed-out connection there too.
-- **Shell launchers' private profiles** (#11694): a conversation whose newest transcript is in another, non-managed launcher's private profile (`<PERSONA_HOME>/profiles/<launcher>`, for example a shell function that sets a gateway and its token in its environment) resumes on a selected launcher that sets no profile of its own only where that launcher is signed in. When `claude auth status`, run as the start runs it, says the launcher is signed out of that profile, the node copies the transcript and its directory (subagents, tool results) into the first profile where it says signed in, Persona's own profile of the launcher, then the user's own setup (`claude_start_dir`, the service's or login shell's `CLAUDE_CONFIG_DIR`, else `~/.claude`), and resumes there. The original copy stays, so picking the previous launcher again resumes the newest copy as any switch does. Signed in where it is, a state Claude Code can't tell, no signed-in profile, or a live process that has the conversation keep the resume where it is. Answers are kept per launcher and profile (10 minutes signed in, otherwise a minute). Code: `server/internal/node/assistant_resume_signin.go`.
-- **Which conversations** (#9248): every assistant conversation may have a pick: the main one, a leader, the background supervisor, a scheduled task's and a one-off conversation (#6911 had limited it to the main one so that a pick nobody saw could not lock a leader onto a small model; the pick is now published as `model_pick` on its conversation, so what the apps show is what runs). A conversation that is no assistant conversation (an Agent, an unknown id) is refused (`err_not_assistant`). A pick an older build had stored for a side conversation applies again, and shows. The web draws the picker on all of them. Without a pick it shows what the next message runs on: Model configuration › Main chat for the main conversation, a leader and every conversation a scheduled task started (origin `task`; the hub follows Main chat for all of them, also once the task moved on to a new one, `startedByTask`); the background supervisor's own purpose (`assistant.supervise`, read with `?purpose=assistant.supervise`) for the supervisor, which the hub uses for a message typed to it as for the ones it relays; what it started with for the others. The hub's own messages to a conversation (supervision, notices, another conversation's) run on its pick like typed ones (`RelayOnPick`); one the pick can't run is sent on what the conversation ran last and the reason goes to the log. iOS and Android still draw it on the main chat only (not yet changed).
+- **Shell launchers' private and external profiles** (#11694): a conversation whose newest transcript is in another, non-managed shell launcher's private profile (`<PERSONA_HOME>/profiles/<launcher>`) or in an external `CLAUDE_CONFIG_DIR` owned by another non-managed shell launcher (a PATH wrapper script, alias, or shell function such as `~/.claude-gpt`) resumes on a selected launcher that sets no profile of its own only where that launcher is signed in. When `claude auth status`, run as the start runs it, says the launcher is signed out of that profile, the node copies the transcript and its directory (subagents, tool results) into the first profile where it says signed in, Persona's own profile of the launcher, then the user's own setup (`claude_start_dir`, the service's or login shell's `CLAUDE_CONFIG_DIR`, else `~/.claude`), and resumes there. The original copy stays, so picking the previous launcher again resumes the newest copy as any switch does. The user's own setup (`~/.claude`, `claude_start_dir`, service or login-shell `CLAUDE_CONFIG_DIR`), managed connections (both private profiles and custom `CLAUDE_CONFIG_DIR` entries), arbitrary non-launcher `config_dir` paths, scoped nodes, a state Claude Code can't tell, no signed-in profile, or a live process holding the conversation (including release compaction or a running subagent) keep the resume where it is. Answers are kept per launcher and profile (10 minutes signed in, otherwise a minute). Code: `server/internal/node/assistant_resume_signin.go`.
+- **Which conversations** (#9248): every assistant conversation may have a pick: the main one, a leader, the background supervisor, a scheduled task's and a one-off conversation (#6911 had limited it to the main one so that a pick nobody saw could not lock a leader onto a small model; the pick is now published as `model_pick` on its conversation, so what the apps show is what runs). A conversation that is no assistant conversation (an Agent, an unknown id) is refused (`err_not_assistant`). A pick an older build had stored for a side conversation applies again, and shows. The web draws the picker on all of them. Without a pick it shows what the next message runs on: Model configuration › Main chat for the main conversation, a leader and every conversation a scheduled task started (origin `task`; the hub follows Main chat for all of them, also once the task moved on to a new one, `startedByTask`); the background supervisor's own purpose (`assistant.supervise`, read with `?purpose=assistant.supervise`) for the supervisor, which the hub uses for a message typed to it as for the ones it relays; what it started with for the others. Ordinary notices and messages from other conversations use the saved pick (`RelayOnPick`) and can keep the previous process if a legacy pick fails. Automatic supervision follows the stricter binding and delivery rules above. iOS and Android still draw it on the main chat only (not yet changed).
 - **Kept on the hub side** (`assistant/models/model_pick.go`): `PUT /api/v1/assistant/conversations/{id}/model` `{launcher, model?, effort?}` keeps the pick in the manager's settings `assistant.model_picks` (Postgres, by session id with its computer; at most 512, the oldest go first but never the main conversation's; a change is computed under the book's lock and written outside it, so reading the picks never waits on the database); `DELETE` on the same path goes back to the default. Assistant conversations are never deleted (they archive, and `DELETE /api/v1/sessions/{mid}/{sid}` refuses them), so an archived one keeps its pick for when it comes back. Every device sees it as `model_pick` on the conversation (absent: it follows the default), so a client can tell "the default" from "picked for this chat" and offer a reset. Feature `assistant_model_pick`; an older hub keeps nothing, and the apps send the pick with each message there as before. API details: `docs/protocol/protocol.md`, "REST (App → hub)".
 - **Picked when the conversation starts**: `POST /api/v1/assistant/conversations` takes `launcher`, `model` and `effort` for the first message, checked like a message's pick (a model ID, typed ones kept; refused for a launcher that sets its own model or takes none, before anything starts), and keeps what was named as the new conversation's pick when it named a launcher, a model or a runtime and channel, under a purpose too (#26324: an extension's `lark.agent` conversation keeps the model it opened with; under a purpose an effort alone counts as well). A guest conversation and a scheduled task's run keep none, and so does a start that names nothing (the inbox's own `inbox.agent` conversations, for example). Exception: when a scheduled task starts a **new** conversation and the task itself pins launcher / model / effort (its `task.<id>` model record) or runs a tier, the hub seeds that conversation's pick with the binding the start actually settled on, so the composer shows the task's model and a manual reply in the chat keeps it; the task's own scheduled rounds still send the explicit `task.<id>` binding and are not changed by the pick. A task without its own binding keeps following Main chat as above, and an existing pick (an owner choice or a reconciled start) is never overwritten. A task's source conversation (one that continues the conversation it was created from) is not seeded. A bare `effort` does not override model configuration or create a pick: older iOS builds send their saved effort without a launcher or model, and the hub cannot tell that apart from an intentional override. The Apple starter keeps effort only for the current draft. A launcher that isn't on the computer follows the bounded recovery rule above: it can run again after fresh discovery, use an explicitly configured substitute, or fail; it never silently falls back to built-in `claude`, and no pick is kept when the start fails. An older app that sends only `launcher` now gets that launcher kept for the conversation too. The apps name nothing when nothing was picked: the web's new-conversation panel and, since #11472, the iOS starter's model menu (a model picked under a launcher goes as `launcher` + `model`, its Default entry as `launcher` alone).
 - **Applied to every message that picks nothing** (`sendModel`, `sendOnPick`, `ApplyPick`): the pick's launcher, model and effort, checked and fingerprinted like a message's pick (`ApplyPickedModel`); an effort sent with the message wins over the pick's. A pick without a model runs what its start ran: Model configuration › Main chat's model when the launcher is the one configured there (and that model's later changes), else the launcher's own default (`ApplyModel`). An effort the apps set later through `POST …/modes` (#2416) becomes the pick's effort (the manager sees the hub's `session.modes` call go through, `NodeCallDone`), so the next message doesn't put the old one back. A launcher or model sent with the message (an older app, an extension) wins for that message. It also becomes the conversation's pick from then on when the conversation already has one, is an extension's `lark.agent` conversation (#26324, #26454) or was switched to another engine (its active part keeps it); otherwise it is for that message only, so the main conversation and a scheduled task's follow Main chat again on the next one. A scheduled task's follow-up into the conversation and a rich view's message run on the pick too, and `POST /api/v1/assistant/warm` with no launcher warms the main conversation's pick, on the main conversation's machine.
@@ -1158,6 +1226,7 @@ When a Claude Code / Codex launcher provider is selected in “Model Settings,�
 - **“Default” means empty**: Empty here means inherit. If neither provider nor model was selected, the “Default” row shows the inherited model (the one under “In Effect”); with a selected provider, it shows that provider's default model (the list's default entry).
 - **IDs outside the list still work**: The list may be incomplete (new gateway models, different settings on other computers). If the ID entered in search has no exact match, add a “Use ‘…’” row. Already-configured models outside the list still appear, marked “Not in list.” Saving remains separate from paid-availability testing.
 - **Tier aliases on a direct call (#9165)**: the `/model` list includes Claude Code's tier aliases (`opus`, `sonnet`, `haiku`, `fable`, `best`, `opusplan`, `[1m]` or not), which a launcher's CLI resolves on its computer. When a purpose runs on a Persona-managed provider as a direct API call instead, `apiConfig` (`assistant/models/models_tier_alias.go`) sends the model the provider's tier field names (`sonnet_model` for `sonnet`; `opus_model` for `opus`, `best` and `opusplan`; `haiku_model`, else `small_model`, for `haiku`, as on a computer), never the alias itself, which no gateway serves. A provider with no model for that tier (or another alias in it) refuses the call with `assistant-models.err_tier_alias_unresolved`, so the use shows as not usable instead of failing at the gateway. A purpose that runs a launcher's CLI on a computer still passes the alias to the CLI.
+- **Logical family aliases (#36631)**: a managed provider's default, small, subagent, custom, or tier model fields, or a purpose binding can use `family:<name>` instead of pinning a concrete minor version. Optional `:min-context.<tokens>` and `:effort.<level>` constraints require the corresponding catalog capability; an effort-suffixed model ID satisfies the effort constraint only when the catalog reports no effort metadata. When `AllEfforts` is present, it alone is projected through the provider's runtime vocabulary; the lossy Claude-projected `Efforts` list is not consulted separately. Thus a Codex-only level such as `ultra` counts only where the provider supports it. Before a provider is published to or pulled by a node, every launcher model field is resolved in that delivered copy. A catalog refresh that changes any resolved field changes the delivered `Rev` and publishes the new configuration; a refresh with the same result leaves `Rev` and pulled node entries unchanged. An invalid field unused by a direct API binding does not block that binding, while node delivery still refuses the unresolved provider. Resolution reads only the last complete saved gateway catalog, never refreshes it as part of model selection, and never rewrites the stored alias. Numbered generations sort numerically, then by their eight-digit date suffix, with stable ID tie-breaks independent of catalog order. A missing catalog or no matching listed model returns `assistant-models.err_family_alias_unresolved`; malformed constraints return `assistant-models.err_family_alias_invalid`. Every value outside the explicit `family:` namespace remains an unchanged concrete model ID.
 - **Without a list**: Plugins use their own lists (as before); API providers have no list. Old hubs, outdated nodes (404), or listing failures fall back to the original text field, with the failure reason and “Retry” below.
 - Thinking effort: the web client lists only levels supported by the selected model; Android still uses free-form input.
 
@@ -1245,6 +1314,31 @@ What each purpose is for, in one sentence, comes with the purpose from the manag
 `GET /api/v1/model-config` returns the six ordered categories, separately editable purposes, and `providers`.
 Extensions can supply their own purposes (`extension.<id>`, see "Extensions' own purposes").
 `GET /api/v1/model-config/purposes/{id}` returns one purpose with its available providers, including read-only uses.
+
+### Redacted extension catalog
+
+An extension explicitly granted `models.catalog.read` can call `GET /api/v1/model-config/catalog` and
+`GET /api/v1/model-config/providers/{id}/models`. The scope is never inherited through legacy `hub_api` or an
+every-scope token. These routes do not open the full configuration or any write to the extension.
+
+The catalog response has `purposes`, `tiers`, and `providers`. It includes the built-in purposes and only the calling
+extension's own purpose; other extensions' purposes are omitted. A purpose has `id`, `provider`, and `model`, using its
+effective binding. A tier has `id` and `candidates`; each candidate has `provider` and `model`. A provider has `id`,
+`kind`, `model` (its default), `managed`, optional `hidden`, `models`, and optional `model_sync`. Gateway `model_sync`
+has `state`, optional `synced_at`, and `unlisted_models`. Saved models have `id` and only capability metadata:
+`context_window`, `max_output_tokens`, `efforts`, `all_efforts`, `default_effort`, `no_effort`, `image_input`, and
+`tool_calls`.
+
+The provider-models response has only `models`. Each online row has `id`, optional `context_window`, `efforts`,
+`default_effort`, and `default`; custom rows and display names are omitted. The existing `refresh=1` query still asks
+the provider for a fresh read. An extension's `machine` query is ignored: the manager picks the default online reader,
+and no machine or cache location is returned. Provider failures use a generic error because an upstream error can
+contain an address or credential.
+
+Both projections use allowlist types. They never return API keys, tokens, authentication headers, `base_url`, proxy or
+environment settings, machine identities or names, local paths, display names, descriptions, profile prose or history,
+usage, prices, provenance, or raw configuration maps. Model configuration and profile writes remain full-credentials
+only; granting write access would require a separate security evaluation.
 
 `Purpose` includes `id`, `name`, `group`, `kind` and the localized `description` for built-in purposes.
 `fields` and `provider_ids` constrain the editor. `override` and `revision` describe the saved choice.

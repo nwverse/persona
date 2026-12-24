@@ -13,7 +13,6 @@ import (
 	todoview "github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/stoploss"
 )
@@ -72,7 +71,7 @@ func (h taskRoutesHost) ScopeTodo(fn http.HandlerFunc, allowed func(http.Respons
 
 func (h taskRoutesHost) ExtensionSeesTask(ctx context.Context, w http.ResponseWriter, id string) bool {
 	verdict, decided, err := h.s.extensionTodoVerdict(ctx, id, nil, nil)
-	return !writeTaskSubjectRefusal(w, verdict, decided, err, assistantwire.CodeTaskNotFound, i18n.Err("assistant-task_reads.not_found"))
+	return !taskRefusal().Refuse(w, !decided || verdict == todoHidden, verdict == todoUntold, err)
 }
 
 func (h taskRoutesHost) EnsureTodosLoaded(ctx context.Context) error {
@@ -99,15 +98,38 @@ func (h taskRoutesHost) WriteRepositoriesError(w http.ResponseWriter, err error)
 }
 
 func (s *Service) taskWritten(t Todo) assistantwire.TaskWritten {
-	return taskview.Written(s.taskManagerID(), &todoview.Facts{
-		ID: t.ID, Title: t.Title, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,
-		DoneAt: t.DoneAt, ReopenedAt: t.ReopenedAt, SeenAt: t.SeenAt, CancelledAt: t.CancelledAt,
-		DueAt: t.DueAt, Priority: t.Priority, Project: t.Project, Quiet: t.Quiet, ExternalRun: t.ExternalRun,
-	}, t.Cancelled(), t.Notes)
+	return taskview.Written(s.taskManagerID(), (&todoview.Facts{
+		ID: t.ID, Title: t.Title, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, StartError: t.StartError,
+		DoneAt: t.DoneAt, ReopenedAt: t.ReopenedAt, SeenAt: t.SeenAt, CancelledAt: t.CancelledAt, Agents: projectionAgents(t.Agents),
+		DueAt: t.DueAt, Priority: t.Priority, Project: t.Project, Quiet: t.Quiet, StateRevision: t.StateRevision, ExternalRun: t.ExternalRun,
+	}).WithSessions(true, s.nodeSession), t.Cancelled(), t.Notes)
 }
 
 func (s *Service) writeTaskReply(w http.ResponseWriter, t Todo) {
 	apierr.WriteJSON(w, assistantwire.TaskWriteReply{Task: s.taskWritten(t)})
+}
+
+// restoreTask is the Core task twin of the legacy inactive restore. Personal checklist rows use their module route.
+func (s *Service) restoreTask(w http.ResponseWriter, r *http.Request) {
+	if !s.markAllowed(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	current, ok := s.todoNow(id)
+	if !ok || !taskapp.ClassifyTodo(todoRowOf(current), false, workspaceHasTaskWork(current, false)).HasTask() {
+		writeTaskNotFound(w)
+		return
+	}
+	t, err := s.restoreTodo(r.Context(), id)
+	if errors.Is(err, db.ErrTodoNotFound) {
+		writeTaskNotFound(w)
+		return
+	}
+	if err != nil {
+		apierr.Write(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.writeTaskReply(w, t)
 }
 
 // CommitInboxTask uses the same request topology lock and book publication as other task creation.
@@ -141,7 +163,7 @@ func (s *Service) CommitInboxTask(ctx context.Context, row db.TodoRow, commit fu
 		return assistantwire.TaskWritten{}, err
 	}
 	s.todos.mu.Lock()
-	out := s.addTodoRowLocked(row)
+	out := s.addTodoRowLocked(ctx, row)
 	s.todos.mu.Unlock()
 	return s.taskWritten(out), nil
 }

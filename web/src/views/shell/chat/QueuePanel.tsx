@@ -12,7 +12,7 @@
 // Every change goes through the hub and the rows follow its next push; a
 // reorder keeps its new order on screen until then. Its own chunk: drawn only while something is queued
 // (QueueStrip.tsx loads it).
-import { COMPOSER_INPUT } from "../../../lib/dock-focus";
+import { COMPOSER_INPUT, focusComposerInput } from "../../../lib/dock-focus";
 import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { api, enc, errorText, fileDownloadURL, fileThumbURL, sessionPath } from "../../../lib/api";
 import { activityOf } from "../../../lib/format";
@@ -27,7 +27,7 @@ import type { BackgroundTask, Session } from "../../../lib/types";
 import { hasFinePointer } from "../../../lib/viewport";
 import { Button, Collapse, cx, Spinner, toast } from "../../../ui/atoms";
 import { Icon, type IconName } from "../../../ui/icons";
-import { SignedImg } from "../../../ui/SignedImg";
+import { ChatPicture, type PictureSource } from "../../chat/ChatPicture";
 import { t } from "../../../i18n";
 import { AmbientBackgroundWaitBar, CompactBackgroundWaitLabel, QueueWaitCausePill, QueueWaitInspector, ResolveOffline } from "../../chat/QueueBackgroundWait";
 import { useQueueEntries, type QueueCandidate, type QueueEntry, type QueueSnapshot } from "../../chat/queue-entries";
@@ -122,8 +122,12 @@ interface Drag {
   to: number;
 }
 
-function relayNote(noWake: boolean) {
-  return t(noWake ? "chat-queuepanel.relayed_note_no_wake" : "chat-queuepanel.relayed_note");
+function relayNote(noWake: boolean, deferred: boolean) {
+  return t(noWake
+    ? "chat-queuepanel.relayed_note_no_wake"
+    : deferred
+      ? "chat-queuepanel.relayed_note_deferred"
+      : "chat-queuepanel.relayed_note");
 }
 
 export function QueuePanel(props: QueuePanelProps) {
@@ -247,7 +251,12 @@ function QueuePanelBody({
   const ownRows = rows.filter((r) => r.own);
   const relayedRows = useMemo(() => rows.slice(own).map((row) => ({ row, source: relayedFrom(row.raw) })), [rows, own]);
   const quietCount = relayedRows.filter(({ source }) => source?.noWake).length;
-  const mixedRelays = quietCount > 0 && quietCount < relayedRows.length;
+  const deferredCount = relayedRows.filter(({ source }) => source?.deferred).length;
+  const deliverableCount = quietCount + deferredCount;
+  const relayKinds = new Set(relayedRows.map(({ source }) => source?.noWake ? "quiet" : source?.deferred ? "deferred" : "normal"));
+  const allQuiet = relayKinds.size === 1 && relayKinds.has("quiet");
+  const allDeferred = relayKinds.size === 1 && relayKinds.has("deferred");
+  const mixedRelays = relayKinds.size > 1;
   const visibleOptimistic = withdraw?.del ? optimistic.filter((p) => p.id !== withdraw.id) : optimistic;
   const shown = [...order.map((i) => ownRows[i]), ...visibleOptimistic.map((p): Row => ({ ...p, i: -1, own: true }))];
   // Codex supports steering even during POST (#21867). Headless Claude can acknowledge the write
@@ -346,7 +355,7 @@ function QueuePanelBody({
     const at = document.activeElement;
     if (!hasFinePointer() || !(always || !at || at === document.body || region.current?.contains(at))) return;
     const box = region.current?.closest("[data-composer-top]")?.parentElement ?? composerEl.current;
-    box?.querySelector<HTMLElement>(COMPOSER_INPUT)?.focus({ preventScroll: true });
+    focusComposerInput(box?.querySelector<HTMLElement>(COMPOSER_INPUT), { preventScroll: true });
   };
   const holdFor = (mine: { order: number[]; queue: string }) => {
     if (holdTimer.current !== null) clearTimeout(holdTimer.current);
@@ -640,6 +649,7 @@ function QueuePanelBody({
   // over it (and the empty list's padding) would stand alone at the card's top.
   const compacting = session.compaction?.state === "running";
   const showRelayTiming = !compacting && !mixedRelays;
+  const relaySummaryKey = allQuiet ? "chat-queuepanel.relayed_summary_quiet" : "chat-queuepanel.relayed_summary";
   const deliverRelays = () => void run(DELIVER_RELAYS, async (ctx) => {
     const isCurrent = () => ctx.isSameSession() && (isChatActive?.() ?? mounted.current);
     try {
@@ -668,24 +678,25 @@ function QueuePanelBody({
           data-queue-relayed-summary
           onClick={() => setRelayedOpen((o) => !o)}
           className={cx("touch-hit flex h-8 min-w-0 flex-1 items-center gap-1.5 pr-3 pl-[15px] leading-none whitespace-nowrap text-ink-3 transition-colors hover:bg-hover hover:text-ink",
-            compacting ? "text-submeta" : "text-label")}
+            compacting || allQuiet ? "text-submeta" : "text-label")}
         >
           {/* in the rows' 20 px handle column (ROW_COLUMN), so the summary's words line up with every row's */}
           <span aria-hidden className="flex size-5 shrink-0 items-center justify-center">
             <Icon name="chat" size={13} stroke={2} />
           </span>
           <span className="min-w-0 flex-1 truncate text-left">
-            <span className={compacting ? undefined : "font-medium text-ink-2"}>{t("chat-queuepanel.relayed_summary", { count: relayedRows.length })}</span>
-            {showRelayTiming && <span data-queue-relayed-when> · {relayNote(quietCount > 0)}</span>}
+            <span className={compacting || allQuiet ? undefined : "font-medium text-ink-2"}>{t(relaySummaryKey, { count: relayedRows.length })}</span>
+            {showRelayTiming && <span data-queue-relayed-when> · {relayNote(allQuiet, allDeferred)}</span>}
           </span>
           <Icon name="chevron" size={13} className={cx("shrink-0 transition-transform duration-200", relayedOpen && "rotate-180")} />
         </button>
-        {quietCount > 0 && canEdit && !compacting && (
+        {deliverableCount > 0 && canEdit && !compacting && (
           <ResolveOffline offline={offline}>
             {(isOffline) => !isOffline && (
               <Button
                 data-queue-deliver-now
                 className="touch-hit"
+                tone={allQuiet ? "quiet" : undefined}
                 disabled={locked}
                 busy={busy === DELIVER_RELAYS}
                 onClick={deliverRelays}
@@ -703,7 +714,7 @@ function QueuePanelBody({
               key={row.id}
               raw={source?.text ?? row.raw}
               from={source?.from}
-              note={relayNote(source?.noWake ?? false)}
+              note={relayNote(source?.noWake ?? false, source?.deferred ?? false)}
               showNote={!showRelayTiming}
               n={own + pos + 1}
               mid={session.machine_id}
@@ -937,7 +948,7 @@ const SEND_NOW_PILL = "touch-hit inline-flex h-6 shrink-0 items-center gap-1 rou
 const ON_ACTIVE = "opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100";
 
 /** Small 28 px thumbnails for photos attached to a queued message (#10871). Uses local preview data URLs when freshly
- *  queued from this page, otherwise loads from the session's machine (file/thumb -> inline file/download -> icon fallback). */
+ *  queued from this page, otherwise loads from the session's machine (file/thumb -> inline file/download -> icon fallback, ChatPicture.tsx). */
 function QueuedPhotoThumbs({ paths, previews, count, mid, cwd, resolveThumbURL, resolveDownloadURL }: {
   paths: string[];
   previews?: string[];
@@ -947,7 +958,6 @@ function QueuedPhotoThumbs({ paths, previews, count, mid, cwd, resolveThumbURL, 
   resolveThumbURL?: (path: string, size: number) => string;
   resolveDownloadURL?: (path: string, options: { inline?: boolean }) => string;
 }) {
-  const [stage, setStage] = useState<Record<string, number>>({});
   if (count <= 0) return null;
   const shownCount = Math.min(count, MAX_PHOTO_THUMBS);
   const extra = count - shownCount;
@@ -957,52 +967,54 @@ function QueuedPhotoThumbs({ paths, previews, count, mid, cwd, resolveThumbURL, 
         const local = previews?.[i];
         const path = paths[i];
         const key = local ? `preview-${i}` : path || `preview-${i}`;
-        const candidates: string[] = [];
-        if (local) candidates.push(local);
+        // the page's own copy first, then the machine's thumbnail and the file; a failed one tries again (ChatPicture.tsx)
+        const sources: PictureSource[] = [];
+        if (local) sources.push({ url: local, stage: "local" });
         if (path) {
           if (resolveThumbURL) {
             const thumb = resolveThumbURL(path, PHOTO_THUMB_SIZE);
-            if (thumb) candidates.push(thumb);
+            if (thumb) sources.push({ url: thumb, stage: "thumb" });
           } else if (mid && !resolveDownloadURL) {
             try {
-              candidates.push(fileThumbURL(mid, path, cwd, PHOTO_THUMB_SIZE));
+              sources.push({ url: fileThumbURL(mid, path, cwd, PHOTO_THUMB_SIZE), stage: "thumb" });
             } catch {
               // environments without storage (e.g. Node static markup) fall back to the icon tile
             }
           }
           if (resolveDownloadURL) {
             const download = resolveDownloadURL(path, { inline: true });
-            if (download) candidates.push(download);
+            if (download) sources.push({ url: download, stage: "original" });
           } else if (mid && !resolveThumbURL) {
             try {
-              candidates.push(fileDownloadURL(mid, path, cwd, { inline: true }));
+              sources.push({ url: fileDownloadURL(mid, path, cwd, { inline: true }), stage: "original" });
             } catch {
               // environments without storage (e.g. Node static markup) fall back to the icon tile
             }
           }
         }
-        const cur = stage[key] ?? 0;
-        const src = candidates[cur];
+        const fallback = (
+          <span data-queue-photo-fallback className="flex size-full items-center justify-center text-ink-3">
+            <Icon name="image" size={13} />
+          </span>
+        );
         return (
           <span
             key={key}
             className="relative inline-flex size-7 shrink-0 items-center justify-center overflow-hidden rounded-chip border border-line bg-field text-ink-3"
           >
-            {src ? (
-              <SignedImg
-                src={src}
+            {sources.length ? (
+              <ChatPicture
+                kind="queue"
+                mid={resolveThumbURL || resolveDownloadURL ? undefined : mid || undefined}
+                sources={sources}
                 alt=""
                 loading="lazy"
                 decoding="async"
                 data-queue-photo-thumb
-                onError={() => setStage((s) => ({ ...s, [key]: (s[key] ?? 0) + 1 }))}
                 className="size-full object-cover"
+                fallback={fallback}
               />
-            ) : (
-              <span data-queue-photo-fallback className="flex size-full items-center justify-center text-ink-3">
-                <Icon name="image" size={13} />
-              </span>
-            )}
+            ) : fallback}
           </span>
         );
       })}

@@ -47,7 +47,14 @@ type SwitchSnapshot struct {
 	agent             string
 	pickedAt          time.Time
 	pick              db.PickVersion
+	visitor           bool
 }
+
+// WithVisitor returns a copy of s marked with whether the inspected conversation is a confirmed visitor session.
+func (s SwitchSnapshot) WithVisitor(v bool) SwitchSnapshot { s.visitor = v; return s }
+
+// Visitor reports whether the inspected conversation is a confirmed private-DM visitor session.
+func (s SwitchSnapshot) Visitor() bool { return s.visitor }
 
 func NewSnapshot(ref assistantwire.SessionRef, row proto.Session, c *db.LogicalConversation, current models.ConversationExecution, pickedAt time.Time) (SwitchSnapshot, error) {
 	s := SwitchSnapshot{logical: ref, physical: ref, epoch: 1, execution: current, agent: row.Agent, pickedAt: pickedAt}
@@ -152,7 +159,7 @@ var errChanged = errors.New("the conversation changed independently; its newer s
 func (q ConditionalSwitch) Operation() OperationKey { return q.key }
 
 func offlineRow(ref assistantwire.SessionRef, e models.ConversationExecution) proto.Session {
-	return proto.Session{MachineID: ref.MachineID, SessionID: ref.SessionID, Assistant: true,
+	return proto.Session{MachineID: ref.MachineID, SessionID: ref.SessionID, Assistant: true, LogicalPlaceholder: true,
 		Launcher: e.Launcher, Model: e.Model, Effort: e.Effort, PermissionMode: e.PermissionMode}
 }
 

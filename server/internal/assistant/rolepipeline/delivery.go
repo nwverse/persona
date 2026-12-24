@@ -3,6 +3,7 @@ package rolepipeline
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -50,6 +51,17 @@ func ClaimDelivery(ctx context.Context, h DeliveryHost, p *assistantwire.RolePip
 	target.At = now
 	next.Delivery = &assistantwire.RoleStageDelivery{Key: proto.NewStartIdempotencyKey(now), PriorState: p.State, Target: target, Previous: previous}
 	return h.Save(ctx, next, p.Revision, now)
+}
+
+// PrepareDelivery attaches a durable handoff claim to next before it is saved, so the rework state and the locked
+// routing intent commit with the same compare-and-set write. It does not touch the store.
+func PrepareDelivery(next *assistantwire.RolePipeline, target assistantwire.RolePipelineStageSession, previous assistantwire.RolePipelineSessionID, now time.Time) error {
+	if !delivering(next) || next.Current != target.StageIndex || next.Delivery != nil {
+		return ErrConflict
+	}
+	target.At = now
+	next.Delivery = &assistantwire.RoleStageDelivery{Key: proto.NewStartIdempotencyKey(now), PriorState: next.State, Target: target, Previous: previous}
+	return nil
 }
 
 // FinishDelivery commits only the operation that still owns the stage. An unknown
@@ -120,9 +132,15 @@ func FinishDelivery(ctx context.Context, h DeliveryHost, op *assistantwire.RoleS
 	return nil
 }
 
+// RecoveryHost checks the receipt of a keyed start before adopting it.
+type RecoveryHost interface {
+	DeliveryHost
+	CheckRecovered(context.Context, assistantwire.RolePipelineStageSession) error
+}
+
 // ReconcileDelivery uses read-only receipts on restart and after a lost reply.
 // A missing receipt alone cannot establish that the write never ran.
-func ReconcileDelivery(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, now time.Time) error {
+func ReconcileDelivery(ctx context.Context, h RecoveryHost, p *assistantwire.RolePipeline, now time.Time) error {
 	if !h.On(ctx) || p == nil || p.Delivery == nil {
 		return nil
 	}
@@ -156,7 +174,11 @@ func ReconcileDelivery(ctx context.Context, h DeliveryHost, p *assistantwire.Rol
 			return err
 		}
 		if status.State == proto.StartStatusStarted && status.SessionID != "" {
-			return FinishDelivery(ctx, h, op, assistantwire.RolePipelineSessionID(status.SessionID), "", nil, now)
+			target.SessionID = assistantwire.RolePipelineSessionID(status.SessionID)
+			if target.SessionID == op.Previous {
+				return ErrConflict
+			}
+			return FinishDelivery(ctx, h, op, target.SessionID, "", h.CheckRecovered(ctx, target), now)
 		}
 		if status.State != proto.StartStatusUnknown || !status.RetrySafe || now.Sub(target.At) < 5*time.Minute {
 			return nil
@@ -171,15 +193,28 @@ func SendStage(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipelin
 	if err != nil {
 		return err
 	}
-	op := claimed.Delivery
-	send, cancel := context.WithTimeout(ctx, 20*time.Second)
+	return SendClaimedStage(ctx, h, claimed.Delivery, text, unknown)
+}
+
+// SendClaimedStage sends the stage message for a delivery claim already persisted with the document. A definite
+// refusal finishes the claim as a blocked receipt; an unknown outcome leaves the claim for ReconcileDelivery.
+func SendClaimedStage(ctx context.Context, h DeliveryHost, op *assistantwire.RoleStageDelivery, text string, unknown func(error) bool) error {
+	if op == nil {
+		return ErrConflict
+	}
+	target := op.Target
+	wait := 20 * time.Second
+	if strings.HasPrefix(string(target.SessionID), "agy-") {
+		wait = 2 * time.Minute
+	}
+	send, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	var reply struct {
 		OK     bool `json:"ok"`
 		Queued bool `json:"queued"`
 		Waits  bool `json:"waits_on_computer"`
 	}
-	err = h.Call(send, string(target.MachineID), assistantwire.DeviceSessionSend, map[string]any{"session_id": string(target.SessionID), "client_msg_id": string(op.Key), "text": text}, &reply)
+	err := h.Call(send, string(target.MachineID), assistantwire.DeviceSessionSend, map[string]any{"session_id": string(target.SessionID), "client_msg_id": string(op.Key), "text": text}, &reply)
 	if err != nil && (unknown(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 		return err
 	}
@@ -189,7 +224,8 @@ func SendStage(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipelin
 	if err == nil && !reply.OK {
 		err = errors.New("the computer did not accept the stage handoff")
 	}
-	return FinishDelivery(context.WithoutCancel(ctx), h, op, target.SessionID, "", err, time.Now())
+	finishErr := FinishDelivery(context.WithoutCancel(ctx), h, op, target.SessionID, "", err, time.Now())
+	return errors.Join(err, finishErr)
 }
 
 // Outstanding snapshots only unresolved deliveries while the manager holds its cache lock.
@@ -208,8 +244,9 @@ func Outstanding(byTodo map[string]*assistantwire.RolePipeline) map[string]*assi
 
 // PrepareWorkspace runs after the claim so concurrent dispatch cannot create two worktrees.
 func PrepareWorkspace(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, prev assistantwire.RolePipelineStageSession, create func() (string, error)) (string, error) {
-	cwd := ExistingPipelineWorktree(p, p.Current)
-	if prev.Worktree && prev.Cwd != "" {
+	var cwd string
+	writer, sameCheckout := WriterFor(p, prev)
+	if prev.Worktree || sameCheckout && writer.Worktree {
 		cwd = prev.Cwd
 	}
 	if cwd == "" {

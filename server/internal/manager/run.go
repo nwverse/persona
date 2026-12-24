@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/causaltrace"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
@@ -134,6 +135,7 @@ func (e *env) runBoundManager(ctx context.Context, build update.Build, dir, host
 	// OTLP export when the environment (or the host's hub.json) names a Collector, as the hub's own manager does
 	// (managercli.Assistant), from the process that runs the manager, not a development run's supervisor; the
 	// computers' names are added once its extensions know them (extmgr.Manager.Run).
+	defer causaltrace.StartSampleLog(dir, causaltrace.ProcessManager)()
 	defer telemetry.Start("persona-manager", build.Version, telemetry.HubBlock(hostDataDir), nil, log.Printf).Stop()
 	var watch *binaryWatch
 	supervised, worker := shouldWatchBinary(e.getenv), managerupdate.IsUpdateWorker(dir, build)
@@ -159,6 +161,7 @@ func (e *env) runBoundManager(ctx context.Context, build update.Build, dir, host
 		var idle atomic.Pointer[assistant.Idle]
 		var pendingFn atomic.Pointer[func(bool)]
 		var pendingState atomic.Bool
+		var handoverFn atomic.Pointer[func(context.Context, func(context.Context, string) error) (bool, bool, error)]
 		setPending := func(v bool) {
 			pendingState.Store(v)
 			if fn := pendingFn.Load(); fn != nil {
@@ -170,14 +173,37 @@ func (e *env) runBoundManager(ctx context.Context, build update.Build, dir, host
 		if watch != nil {
 			go func() {
 				defer close(watched)
-				if watch.nextWith(run, func() assistant.Idle {
-					if p := idle.Load(); p != nil {
-						return *p
+				for {
+					if !watch.nextWith(run, func() assistant.Idle {
+						if p := idle.Load(); p != nil {
+							return *p
+						}
+						return nil
+					}, setPending) {
+						return
 					}
-					return nil
-				}, setPending) {
+					if assistantwire.HotHandoverEnabled() && !worker && restart != nil {
+						if hfn := handoverFn.Load(); hfn != nil && *hfn != nil {
+							if tookBack, canContinue, herr := (*hfn)(run, func(cctx context.Context, spec string) error {
+								return watch.execHotHandover(cctx, env, spec)
+							}); herr != nil {
+								if tookBack {
+									fmt.Fprintf(out, "manager: hot handover failed (%v); resumed via takeback\n", herr)
+									continue
+								}
+								if canContinue && run.Err() == nil {
+									fmt.Fprintf(out, "manager: hot handover aborted before cutover (%v); continuing\n", herr)
+									continue
+								}
+								fmt.Fprintf(out, "manager: hot handover takeback failed (%v); stopping\n", herr)
+								stop()
+								return
+							}
+						}
+					}
 					renew.Store(true)
 					stop()
+					return
 				}
 			}()
 		} else {
@@ -204,6 +230,9 @@ func (e *env) runBoundManager(ctx context.Context, build update.Build, dir, host
 			Ready:                func(p assistant.Idle) { idle.Store(&p) },
 			HubVersion:           watch.setHubVersion,
 			PreferManagerPackage: watch.setPreferPackage,
+			Handover: func(fn func(context.Context, func(context.Context, string) error) (bool, bool, error)) {
+				handoverFn.Store(&fn)
+			},
 			PendingRestart: func(fn func(bool)) {
 				pendingFn.Store(&fn)
 				if pendingState.Load() {
@@ -334,6 +363,7 @@ func runBuiltinBound(ctx context.Context, build update.Build, out io.Writer, hom
 		var idle atomic.Pointer[assistant.Idle]
 		var pendingFn atomic.Pointer[func(bool)]
 		var pendingState atomic.Bool
+		var handoverFn atomic.Pointer[func(context.Context, func(context.Context, string) error) (bool, bool, error)]
 		setPending := func(v bool) {
 			pendingState.Store(v)
 			if fn := pendingFn.Load(); fn != nil {
@@ -352,22 +382,48 @@ func runBuiltinBound(ctx context.Context, build update.Build, out io.Writer, hom
 			}
 			go func() {
 				defer close(watched)
-				if watch.nextWith(run, func() assistant.Idle {
-					if p := idle.Load(); p != nil {
-						return *p
+				for {
+					if !watch.nextWith(run, func() assistant.Idle {
+						if p := idle.Load(); p != nil {
+							return *p
+						}
+						return nil
+					}, setPending) {
+						return
 					}
-					return nil
-				}, setPending) {
+					if assistantwire.HotHandoverEnabled() && !worker && !drained.Load() && restart != nil {
+						if hfn := handoverFn.Load(); hfn != nil && *hfn != nil {
+							if tookBack, canContinue, herr := (*hfn)(run, func(cctx context.Context, spec string) error {
+								return watch.execHotHandover(cctx, env, spec)
+							}); herr != nil {
+								if tookBack {
+									fmt.Fprintf(out, "assistant: hot handover failed (%v); resumed via takeback\n", herr)
+									continue
+								}
+								if canContinue && run.Err() == nil {
+									fmt.Fprintf(out, "assistant: hot handover aborted before cutover (%v); continuing\n", herr)
+									continue
+								}
+								fmt.Fprintf(out, "assistant: hot handover takeback failed (%v); stopping\n", herr)
+								stop()
+								return
+							}
+						}
+					}
 					renew.Store(true)
 					stop()
+					return
 				}
 			}()
 		} else {
 			close(watched)
 		}
-		err = runAssistant(run, build, nil, assistant.MainHooks{
+		err = runAssistantSampled(run, build, home, assistant.MainHooks{
 			Ready:      func(p assistant.Idle) { idle.Store(&p) },
 			HubVersion: watch.setHubVersion,
+			Handover: func(fn func(context.Context, func(context.Context, string) error) (bool, bool, error)) {
+				handoverFn.Store(&fn)
+			},
 			PendingRestart: func(fn func(bool)) {
 				pendingFn.Store(&fn)
 				if pendingState.Load() {

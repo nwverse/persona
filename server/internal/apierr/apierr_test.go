@@ -75,6 +75,24 @@ func TestCallNotFoundIs404(t *testing.T) {
 	}
 }
 
+func TestCallSessionImageMissingItem(t *testing.T) {
+	for _, tc := range []struct {
+		code   string
+		status int
+	}{
+		{proto.CodeNotFound, http.StatusNotFound},
+		{"", http.StatusBadGateway},
+		{"deadline", http.StatusGatewayTimeout},
+	} {
+		rec := httptest.NewRecorder()
+		err := fmt.Errorf("session.image: %w", &rpc.Error{Code: tc.code, Message: "item 5#media0 not found"})
+		body := call(t, rec, rec, err)
+		if rec.Code != tc.status || tc.code == proto.CodeNotFound && (body["code"] != tc.code || body["retryable"] != false) {
+			t.Errorf("code %q: got %d %v, want %d", tc.code, rec.Code, body, tc.status)
+		}
+	}
+}
+
 // A session's history the node can't read says why (data.reason, #11388): reason stays in the body, error is the
 // sentence for it in the request's language and detail the node's words; with no language the node's words stay the
 // error. A not_found with no or an unknown reason (an older node, a runtime's own answer, a missing file) keeps the
@@ -129,6 +147,7 @@ func TestPlainStartRefusalLocalization(t *testing.T) {
 	for _, code := range []string{
 		"readonly_unsupported", "directory_untypable", "directory_missing", "directory_unavailable", "omp_options", proto.CodeAgyCompanionOffline,
 		proto.CodeAgyPoolFull, proto.CodeAgyUpgrading, proto.CodeAgyColdStartTimeout, proto.CodeAgyIncompatible,
+		proto.CodeOrchestratorOverrideUnsupported,
 		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive,
 	} {
 		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
@@ -144,6 +163,49 @@ func TestPlainStartRefusalLocalization(t *testing.T) {
 	}
 }
 
+// A start refused for its Codex wrapper script names the script in the reader's language, in the HTTP answer and in a
+// session's start_error; the same codes without a reason keep the words they had.
+func TestCodexWrapperRefusalNamesTheScript(t *testing.T) {
+	const script = "~/.local/bin/codex:3"
+	for code, reasons := range reasonKeys {
+		for reason, key := range reasons {
+			if !strings.HasPrefix(reason, "wrapper_") {
+				continue
+			}
+			for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+				want := i18n.T(lang, key, i18n.Args{"script": script})
+				if !strings.Contains(want, script) || strings.Contains(want, "{") {
+					t.Fatalf("%s %s: %q does not name the script", lang, key, want)
+				}
+				refusal := &rpc.Error{Code: code, Message: "node words", Data: json.RawMessage(`{"delivered":"none","reason":"` + reason + `","script":"` + script + `"}`)}
+				rec := httptest.NewRecorder()
+				if body := call(t, langWriter{rec, lang}, rec, refusal); body["error"] != want || body["detail"] != refusal.Message {
+					t.Fatalf("%s %s %s: %v, want %q", lang, code, reason, body, want)
+				}
+				if got := Sentence(lang, code, map[string]any{"reason": reason, "script": script}); got != want {
+					t.Fatalf("%s %s %s: start error %q, want %q", lang, code, reason, got, want)
+				}
+			}
+		}
+	}
+	if got := Sentence(i18n.En, "codex_launcher", nil); got != "" {
+		t.Fatalf("a launcher refusal without a reason became %q", got)
+	}
+}
+
+func TestCallExplainsOrchestratorOverrideRefusal(t *testing.T) {
+	const code = proto.CodeOrchestratorOverrideUnsupported
+	for _, lang := range []i18n.Lang{"", i18n.En, i18n.ZhHans, i18n.Ja} {
+		refusal := &rpc.Error{Code: code, Message: "ACP diagnostic", Data: json.RawMessage(`{"delivered":"none","retryable":false}`)}
+		rec := httptest.NewRecorder()
+		body := call(t, WithMachine(langWriter{rec, lang}, "Studio"), rec, OnMachine(refusal, "Studio"))
+		if rec.Code != http.StatusConflict || body["code"] != code || body["error"] != i18n.T(lang, "rpc-errors."+code) ||
+			body["delivered"] != "none" || body["retryable"] != false || body["detail"] != refusal.Message {
+			t.Errorf("%s: %d %v", lang, rec.Code, body)
+		}
+	}
+}
+
 func TestAgyCompanionLauncherRefusalLocalization(t *testing.T) {
 	const reason = "agy_companion_launcher_unsupported"
 	refusal := &rpc.Error{Code: proto.CodeLauncherIncompatible, Message: "node diagnostic",
@@ -153,6 +215,19 @@ func TestAgyCompanionLauncherRefusalLocalization(t *testing.T) {
 		body := CallStatusBody(langWriter{httptest.NewRecorder(), lang}, http.StatusConflict, refusal)
 		if want == "" || want == "rpc-errors."+reason || body["error"] != want || body["reason"] != reason || body["delivered"] != "none" {
 			t.Errorf("%s companion refusal = %v, want %q", lang, body, want)
+		}
+	}
+}
+
+func TestAssistantAgentSwitchNewConversationRefusalLocalization(t *testing.T) {
+	const reason = "assistant_agent_switch_new_conversation"
+	refusal := &rpc.Error{Code: proto.CodeLauncherIncompatible, Message: "node diagnostic",
+		Data: json.RawMessage(`{"reason":"assistant_agent_switch_new_conversation","delivered":"none"}`)}
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		want := i18n.T(lang, "rpc-errors."+reason)
+		body := CallStatusBody(langWriter{httptest.NewRecorder(), lang}, http.StatusConflict, refusal)
+		if want == "" || want == "rpc-errors."+reason || body["error"] != want || body["code"] != proto.CodeLauncherIncompatible || body["reason"] != reason || body["delivered"] != "none" {
+			t.Errorf("%s agent-switch refusal = %v, want %q", lang, body, want)
 		}
 	}
 }
@@ -489,6 +564,8 @@ func TestRPCFailureLocalePreservesOutcomeAndDiagnostics(t *testing.T) {
 		{"not loaded", &rpc.Error{Code: proto.CodeNotLoaded, Message: "the runtime's own words"}, "rpc-errors.not_loaded"},
 		// an Antigravity send refused because agy could not reach Google to load the Persona tools (#31745)
 		{"agy google unreachable", &rpc.Error{Code: proto.CodeAgyMCPUnavailable, Message: "the runtime's own words", Data: json.RawMessage(`{"delivered":"none","retryable":true,"reason":"google_unreachable"}`)}, "rpc-errors.agy_google_unreachable"},
+		// a model or thinking effort change refused while Antigravity replies (#37054)
+		{"agy turn running", &rpc.Error{Code: "busy", Message: "Antigravity session is busy", Data: json.RawMessage(`{"delivered":"none","retryable":true,"reason":"agy_turn_running"}`)}, "assistant-conversation_segments.agy_turn_running"},
 		{"agy mcp unavailable", &rpc.Error{Code: proto.CodeAgyMCPUnavailable, Message: "Antigravity could not load Persona tools. Try again.", Data: json.RawMessage(`{"delivered":"none","retryable":true,"reason":"receipt_unavailable"}`)}, "rpc-errors.agy_mcp_unavailable"},
 		// an owner's message to an Agent with older ones held for it (devices held.go, #10661)
 		{"held ahead", &rpc.Error{Code: "held_ahead", Message: "the manager's own words", Data: json.RawMessage(`{"delivered":"none"}`)}, "rpc-errors.held_ahead"},
@@ -1153,5 +1230,16 @@ func TestAgyEligibilityRefusalLocalization(t *testing.T) {
 		if body["error"] != i18n.T(lang, "rpc-errors.agy_eligibility") || body["delivered"] != "none" || body["retryable"] != false {
 			t.Errorf("%s: %d %v", lang, rec.Code, body)
 		}
+	}
+}
+
+func TestTerminalUnsupportedCall(t *testing.T) {
+	w := langWriter{httptest.NewRecorder(), "en"}
+	Call(w, &rpc.Error{Code: "unsupported", Message: "unsupported: messages only",
+		Data: json.RawMessage(`{"reason":"terminal_unsupported","retryable":false}`)})
+	var body map[string]any
+	if json.Unmarshal(w.Body.Bytes(), &body) != nil || w.Code != http.StatusConflict || body["code"] != "unsupported" ||
+		body["retryable"] != false || body["detail"] != "unsupported: messages only" || !strings.Contains(fmt.Sprint(body["error"]), "terminal") {
+		t.Fatalf("terminal refusal: %d %s", w.Code, w.Body)
 	}
 }

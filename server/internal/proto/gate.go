@@ -45,15 +45,37 @@ type CommandGateRule struct {
 	Reason      string            `json:"reason,omitempty"`
 }
 
+// CommandGateMode controls how strictly the assistant's Bash command gate intervenes on owner sessions.
+// The zero value ("") behaves identically to CommandGateModeDefault.
+type CommandGateMode string
+
+const (
+	CommandGateModeDefault        CommandGateMode = "default"
+	CommandGateModeConnectorsOnly CommandGateMode = "connectors_only"
+	CommandGateModeOff            CommandGateMode = "off"
+)
+
+// Valid reports whether m is a supported non-empty CommandGateMode value.
+func (m CommandGateMode) Valid() bool {
+	switch m {
+	case CommandGateModeDefault, CommandGateModeConnectorsOnly, CommandGateModeOff:
+		return true
+	default:
+		return false
+	}
+}
+
 // CommandGatePolicy holds opt-in, file-only operator overrides for the assistant's Bash command gate.
-// Every flag defaults to false and Rules defaults to empty (strictest behavior). Hard redlines (outward writes,
-// credential paths, explicit deny/confirm connector rules, and Inbox mutation/outbound boundaries) are never
-// relaxed by custom allow rules. (Full access itself lets an owner's local, non-Inbox conversation through without
-// cards, #25228; explicit custom deny/confirm entries in Rules still take precedence over Full access.)
+// Every flag defaults to false, Mode defaults to "" (same as "default"), TrustedCLIs defaults to empty,
+// and Rules defaults to empty (strictest behavior). Hard redlines (credential paths, explicit deny/confirm
+// connector rules, guest/plan boundaries, and Inbox mutation/outbound boundaries) are never relaxed.
 type CommandGatePolicy struct {
-	AllowLocalDownloadPaths     bool `json:"allow_local_download_paths,omitempty"`
-	RelaxNonGatedBypassScripts  bool `json:"relax_non_gated_bypass_scripts,omitempty"`
-	AllowInboxLocalReadOnlyBash bool `json:"allow_inbox_local_readonly_bash,omitempty"`
+	Mode                        CommandGateMode `json:"mode,omitempty"`
+	AllowLocalDownloadPaths     bool            `json:"allow_local_download_paths,omitempty"`
+	RelaxNonGatedBypassScripts  bool            `json:"relax_non_gated_bypass_scripts,omitempty"`
+	AllowInboxLocalReadOnlyBash bool            `json:"allow_inbox_local_readonly_bash,omitempty"`
+	UnattendedFullAccess        bool            `json:"unattended_full_access,omitempty"`
+	TrustedCLIs                 []string        `json:"trusted_clis,omitempty"`
 	// Rules are ordered operator-defined rules for local Bash commands in owner, local, non-space, non-remote,
 	// non-guest, non-Inbox Assistant conversations. Omitted on the wire when empty.
 	Rules []CommandGateRule `json:"rules,omitempty"`
@@ -78,6 +100,9 @@ type AssistantLark struct {
 	// OutboundVoiceGate propagates the active outbound voice gate mode ("advisory" or "strict") to nodes.
 	// Omitted on the wire when "off" or unset so default behavior stays unchanged.
 	OutboundVoiceGate OutboundVoiceGateMode `json:"outbound_voice_gate,omitempty"`
+	// OutboundDocBriefMode propagates the active outbound document composition mode ("shadow" or "enforce") to nodes.
+	// Omitted on the wire when "off" or unset so default behavior stays unchanged.
+	OutboundDocBriefMode OutboundComposeMode `json:"outbound_doc_brief_mode,omitempty"`
 	// ApprovalInlinePreview controls whether outward message approval cards render an inline target and body
 	// preview on the first screen. Unset (omitted) shows it; only "off" hides it.
 	ApprovalInlinePreview ApprovalInlinePreview `json:"approval_inline_preview,omitempty"`
@@ -213,6 +238,36 @@ func NormalizeApprovalInlinePreviewMaxChars(value *int) *int {
 	}
 	n := *value
 	return &n
+}
+
+// OutboundComposeMode is AssistantLark.OutboundDocBriefMode, a closed set: off (default), shadow, or enforce.
+type OutboundComposeMode string
+
+const (
+	OutboundComposeModeOff     OutboundComposeMode = "off"
+	OutboundComposeModeShadow  OutboundComposeMode = "shadow"
+	OutboundComposeModeEnforce OutboundComposeMode = "enforce"
+)
+
+// Valid reports whether m is a supported OutboundComposeMode value.
+func (m OutboundComposeMode) Valid() bool {
+	switch m {
+	case OutboundComposeModeOff, OutboundComposeModeShadow, OutboundComposeModeEnforce:
+		return true
+	default:
+		return false
+	}
+}
+
+// WithOutboundDocBriefMode applies the manager's active outbound document composition mode ("shadow" or "enforce");
+// "off" and unknown values are omitted so default wire payloads stay unchanged.
+func (cfg AssistantLark) WithOutboundDocBriefMode(mode OutboundComposeMode) AssistantLark {
+	if mode == OutboundComposeModeShadow || mode == OutboundComposeModeEnforce {
+		cfg.OutboundDocBriefMode = mode
+	} else {
+		cfg.OutboundDocBriefMode = ""
+	}
+	return cfg
 }
 
 // WithAutoMemoryOff is cfg with manager.json's assistant.auto_memory switch (AutoMemoryOff).

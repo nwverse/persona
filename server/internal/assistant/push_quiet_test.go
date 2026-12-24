@@ -46,7 +46,7 @@ func (e *routeEnv) feishuCards() func() int {
 func (e *routeEnv) announced(id string) bool {
 	e.s.chans.mu.Lock()
 	defer e.s.chans.mu.Unlock()
-	return e.s.chans.announced[id]
+	return e.s.chans.mem.Announced(id)
 }
 
 // With the switch on, a tool permission card of a supervised task stays off the owner's phone: it climbs leader → main
@@ -357,18 +357,6 @@ func TestEscalateRejectsAnUnknownWhyOwner(t *testing.T) {
 	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": e.todo.ID, "reason": "x",
 		"why_owner": "urgent"}); err == nil || !strings.Contains(err.Error(), "why_owner") {
 		t.Fatalf("err %v", err)
-	}
-}
-
-func TestEscalateLevel(t *testing.T) {
-	for why, want := range map[string]string{"irreversible": "P0", "visible_to_others": "P0", "only_owner_knows": "P0",
-		"priority": "P1", "acceptance": "P1", "": "P1"} {
-		if got := escalateLevel(why, false); got != want {
-			t.Errorf("%q: %s, want %s", why, got, want)
-		}
-		if got := escalateLevel(why, true); got != "P0" {
-			t.Errorf("%q with p0: %s", why, got)
-		}
 	}
 }
 

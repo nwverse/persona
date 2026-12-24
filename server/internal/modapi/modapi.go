@@ -2,7 +2,7 @@
 // feature module declares about itself (Info, the manifest of schema/module.schema.json), what it is (Module), and the
 // one way it reaches the core (Host). It holds types, constants, the list of client-only module ids and the list of
 // modules installed extensions may supply, imports nothing but the standard library and other contract packages
-// (internal/wireids and internal/assistantwire), and is a contract package
+// (internal/wireids and internal/assistantwire among them), and is a contract package
 // (internal/archguard/testdata/contracts.txt): the core (internal/assistant/kernel serves Host) and the modules
 // (internal/modules/<id>) both import it, never each other.
 package modapi
@@ -116,6 +116,10 @@ type Info struct {
 	ChannelKinds    []string `json:"channel_kinds,omitempty"`    // channel kinds it adds
 	FrameHandlers   []string `json:"frame_handlers,omitempty"`   // hub frame / hello hooks
 	PushCategories  []string `json:"push_categories,omitempty"`  // notification categories
+
+	// RecordCollections are the exact structured-record collections this module may use through Host.Records.
+	// An omitted list gives no access; the host validates and snapshots it when the module loads.
+	RecordCollections []string `json:"record_collections,omitempty"`
 }
 
 // DefaultOff reports whether the manifest declares the module opt-in ("default": "off").
@@ -153,6 +157,12 @@ type Host interface {
 	Prompts() PromptPort
 	// OwnerUtterances is the queue of the owner's own words and its triage (owner_utterances.go): built-in modules only.
 	OwnerUtterances() OwnerUtterancePort
+	// Schedules serves the declared built-in schedules slot for this module:
+	// live consumer registration and manager/owner-scoped owned tasks.
+	Schedules() SchedulePort
+	// Records is the module's isolated structured-record store. It is always safe to call; every collection must
+	// be declared in Info.RecordCollections, and calls fail with ErrRecordCollectionDenied when none are declared.
+	Records() RecordsPort
 }
 
 // FullDeviceRequest reports whether the hub relayed a request with full device credentials.
@@ -234,7 +244,15 @@ func WithImpliedOff(off []string) []string {
 // "default": "off" (kept in sync by internal/modules/all and scripts/test/test_module_schema.py), and stays listed
 // here so core-only builds still know the opt-in ids. Only the host adds to this list.
 func OptInModules() []string {
-	return []string{"execution-pools", "personal-todos", "task-workspace"}
+	return []string{"execution-pools", "health", "personal-todos", "recording", "task-workspace"}
+}
+
+// OptInUpgradePreserveModules lists the opt-in built-in modules that were previously default-on before
+// becoming opt-in ("default": "off"). Existing deployments upgrading without an explicit owner choice
+// inherit enabled once so prior workflows are not silently disabled, while fresh installations stay off.
+// Every id here must be in OptInModules (kept in sync by internal/modules/all).
+func OptInUpgradePreserveModules() []string {
+	return []string{"health", "recording"}
 }
 
 // TasksExperimentModules lists the opt-in modules that require the Tasks Kernel setting at manager startup.

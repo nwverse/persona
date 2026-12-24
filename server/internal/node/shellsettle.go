@@ -7,9 +7,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -206,16 +207,7 @@ func shellQuestion(screen string) string {
 	return ""
 }
 
-// lastLine is screen's last line that is not blank, trimmed.
-func lastLine(screen string) string {
-	lines := strings.Split(strings.ReplaceAll(screen, "\r\n", "\n"), "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		if l := strings.TrimSpace(lines[i]); l != "" {
-			return l
-		}
-	}
-	return ""
-}
+func lastLine(screen string) string { return nodekit.LastLine(screen) }
 
 // settleShell waits until the shell of the tab a start made, pane, is at rest before the start types into it: only
 // shells in front of the pane (or a host that cannot say) and its screen unchanged for shellQuietFor. After

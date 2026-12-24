@@ -89,6 +89,7 @@ func UserInputPositionsWithHighlights(items []proto.Item, metaOnly bool, pending
 	}
 	for i := range out {
 		if p, ok := byRef[out[i].Ref()]; ok {
+			out[i].TS = p.TS
 			out[i].Preview = p.Preview
 			out[i].Answer = p.Answer
 			out[i].Attachments = p.Attachments
@@ -242,7 +243,7 @@ func navigationHighlightLine(seq int, line []byte, meta *Meta) []proto.Item {
 		return ParseLine(seq, line, meta)
 	default:
 		if h.UUID != "" {
-			meta.tree = treeLine{uuid: h.UUID, parent: h.ParentUUID, sidechain: h.IsSidechain}
+			meta.tree = treeLine{seq: seq, uuid: h.UUID, parent: h.ParentUUID, sidechain: h.IsSidechain}
 		}
 		return nil
 	}
@@ -634,7 +635,7 @@ func evaluateTurnHighlights(turn []highlightEvent, origin string, pendingSet, st
 			hasDecision = true
 		}
 		switch use.supervisionTool {
-		case "notify_user", "ask_user":
+		case "notify_user", "ask_user", "urgent_call":
 			promoted = true
 		case "supervision_finish":
 			switch res.supervisionFinishVis {
@@ -645,7 +646,7 @@ func evaluateTurnHighlights(turn []highlightEvent, origin string, pendingSet, st
 			}
 		case "task_review":
 			internalAccepted := use.taskReviewVerdict == "accepted" && !use.taskReviewUserCheck && res.taskReviewBackground
-			if !internalAccepted && use.taskReviewVerdict == "needs_user" {
+			if !internalAccepted && (use.taskReviewVerdict == "accepted" || use.taskReviewVerdict == "needs_user") {
 				promoted = true
 			}
 		}

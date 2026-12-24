@@ -2,33 +2,91 @@ package node
 
 import (
 	"context"
-	"log"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/hooks"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func planThenOf(mode, then string) string {
-	return secgate.PlanThenOf(mode, then, permissionModes)
-}
+func planThenOf(mode, then string) string { return secgate.PlanThenOf(mode, then, permissionModes) }
 func planThenFlags(mode, then string) string {
 	return secgate.PlanThenFlags(mode, then, permissionModes)
 }
 func (n *Node) isDispatchReadonly(id string) bool {
-	if n.state != nil {
-		st, ok := n.state.get(id)
-		return ok && st.DispatchReadonly
+	if n.state == nil {
+		return false
 	}
-	return false
+	st, ok := n.state.get(id)
+	return ok && st.DispatchReadonly
 }
-
-// planThen is the mode session id goes on in after its plan, "" when its start named none.
 func (n *Node) planThen(id string) string {
 	if st, ok := n.state.get(id); ok {
 		return st.PlanThen
 	}
 	return ""
+}
+func (n *Node) exitPlanThen(id string) string {
+	if st, ok := n.state.get(id); ok {
+		return secgate.ExitPlanThen(st.DispatchReadonly, st.PlanThen, st.AppMode)
+	}
+	return ""
+}
+func preserveOrClearPlanThen(st *sessionState, fallbackPrev, newMode string, keepSelf bool) bool {
+	if st == nil {
+		return false
+	}
+	next, changed := secgate.PreserveOrClearPlanThen(st.AppMode, st.PlanThen, fallbackPrev, newMode, st.DispatchReadonly)
+	if changed {
+		st.PlanThen = next
+	}
+	if newMode != "" && !keepSelf && st.PlanSelfEntered {
+		st.PlanSelfEntered, changed = false, true
+	}
+	return changed
+}
+func (n *Node) preserveSessionPlanThen(id, prevMode, newMode string) {
+	if n.state == nil || newMode == "" {
+		return
+	}
+	n.state.update(id, func(st *sessionState) bool { return preserveOrClearPlanThen(st, prevMode, newMode, false) })
+}
+func (n *Node) enterPlanMode(id, prevMode string) {
+	if n.state == nil || id == "" {
+		return
+	}
+	n.state.updateOrCreate(id, sessionState{}, func(st *sessionState) bool {
+		nextThen, nextSelf, changed := secgate.EnterPlanState(st.AppMode, st.PlanThen, prevMode, st.PlanSelfEntered, st.DispatchReadonly)
+		if changed {
+			st.PlanThen, st.PlanSelfEntered = nextThen, nextSelf
+		}
+		return changed
+	})
+}
+func (n *Node) prepareExitPlan(id string, raw []byte, ix *proto.Interaction) {
+	var self bool
+	if n.state != nil {
+		st, _ := n.state.get(id)
+		self = st.PlanSelfEntered
+	}
+	secgate.PrepareExitPlan(raw, ix, n.exitPlanThen(id), self)
+}
+func (n *Node) clearPlanSelfEntered(id string) {
+	if n.state != nil && id != "" {
+		n.state.update(id, func(st *sessionState) bool { ch := st.PlanSelfEntered; st.PlanSelfEntered = false; return ch })
+	}
+}
+func (n *Node) resolvePlanApproval(id, from string, ix proto.Interaction, res proto.Resolution, desktop bool) string {
+	n.clearPlanSelfEntered(id)
+	mode := secgate.ResolvedPlanAfterMode(ix.PlanThen, res.Mode, proto.ModeBypass, n.isDispatchReadonly(id))
+	if desktop {
+		mode = desktopStartMode(mode) // Desktop drops bypassPermissions, including a saved plan_then choice.
+	}
+	if n.peer != nil && res.ModeActor != nil {
+		_ = n.peer.Notify(proto.EventModeSet, proto.ModeSetEvent{SessionID: id, From: from, To: mode, Actor: res.ModeActor})
+	}
+	return mode
 }
 
 // How long, and how often, the node looks at the terminal while a plan waits to be decided. Long: a plan approved in
@@ -48,61 +106,14 @@ type terminalDecided = hooks.TerminalDecision
 
 type terminalDecidedKey = hooks.TerminalKey
 
+type planWatchPort struct{ updateDeps }
+
+func (p planWatchPort) ReadPane(ctx context.Context, pane string) (string, error) {
+	return p.n.readPane(ctx, pane, "visible", 60)
+}
+
 // planAfterTerminal watches the TUI footer while a plan card is open: when the terminal decides the plan it calls
 // decidedHere once and moves the session to the recorded PlanThen mode if the terminal picked another.
 func (n *Node) planAfterTerminal(id string, decidedHere func()) (stop func()) {
-	want := n.planThen(id)
-	// Both read here, not in the goroutine: a test shortens them (fastPlanThen) and puts them back when it ends, which
-	// can come before a watch it stopped at once has even started (#3942).
-	ctx, cancel := context.WithTimeout(context.Background(), planThenWatch)
-	every := planThenEvery
-	go func() {
-		defer cancel()
-		t := time.NewTicker(every)
-		defer t.Stop()
-		told := false
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-			}
-			pane, err := n.paneFor(ctx, id)
-			if err != nil {
-				return // its tab is gone
-			}
-			screen, err := n.readPane(ctx, pane, "visible", 60)
-			if err != nil {
-				return
-			}
-			cur := tuiMode(screen)
-			if cur == "" {
-				continue // a dialog is up
-			}
-			if !told && decidedHere != nil {
-				told = true
-				decidedHere()
-			}
-			switch {
-			case cur == "plan":
-				return // sent back in the terminal: it plans again, and its next plan is a new card
-			case want == "" || cur == want:
-				return
-			default:
-				// Its own time: the watch may be nearly over when the approval is seen.
-				sctx, done := context.WithTimeout(context.Background(), planThenSet)
-				_, err := n.tuiSetMode(sctx, id, pane, want)
-				done()
-				if err != nil {
-					log.Printf("plan %s: approved in the terminal in %s, could not move to %s: %v", short(id), cur, want, err)
-					return
-				}
-				n.noteModes(id, want, "")
-				n.notifySessions()
-				log.Printf("plan %s: approved in the terminal in %s, moved to %s as its start said", short(id), cur, want)
-				return
-			}
-		}
-	}()
-	return cancel
+	return modelpool.WatchPlanAfterTerminal(planThenWatch, planThenEvery, planThenSet, id, short(id), n.planThen(id), decidedHere, planWatchPort{updateDeps{n}})
 }

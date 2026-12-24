@@ -5,12 +5,14 @@ import { SidebarOrderMark } from "./SidebarOrderMark";
 import { t } from "../i18n";
 import { isSpaceMuted } from "../lib/agent-filter";
 import { isQuiet, sessionHost, type AgentMutes, type Space } from "../lib/agent-groups";
+import { useActiveAgentsView } from "../lib/looks";
 import { engineName } from "../lib/engine-names";
 import { activityOf, baseName, sessionTitle } from "../lib/format";
 import { filedSessionRoute } from "../lib/filed-session-route";
 import { holdSidebarScroll } from "../lib/sidebar-api";
+import { sessionRowKey } from "../lib/child-sessions";
 import { sidebarKeepPlace } from "../lib/labs";
-import { openNewAgent } from "../lib/new-agent";
+import { openNewAgent } from "../lib/new-agent-open";
 import { useHeldSeenOrder } from "../lib/seen-rows";
 import type { RepoMachine, RepoTree, RepoWorktree } from "../lib/agent-repos-core";
 import { showsWorktreeLevel } from "../lib/agent-repos-level";
@@ -21,7 +23,7 @@ import { href, navigate, type Route } from "../lib/router";
 import { rememberSessionRow, useStore } from "../lib/store";
 import { SectionAddView } from "./SectionAdd";
 import { useAgentRowStyle, type AgentRowStyle } from "../lib/agents-display";
-import { treeStateLabel, type LooseGroup, type TodoTree, type TreeProject, type TreeAgent, type TreeState, type TreeTodo } from "../lib/todo-tree";
+import { agentTreeState, treeStateLabel, type LooseGroup, type TodoTree, type TreeProject, type TreeAgent, type TreeState, type TreeTodo } from "../lib/todo-tree";
 import { findTodoForSpace, openTodoFromTag } from "../lib/todos";
 import type { AgentState, Machine, Session } from "../lib/types";
 import { Collapse, cx, SidebarFoldChevron } from "../ui/atoms";
@@ -45,6 +47,8 @@ import { WindowedRows } from "./WindowedRows";
 import { workspacePin, type WorkspaceTarget } from "../lib/workspace-catalog";
 import { selectWorkspace, useWorkspaceSelection } from "../lib/workspace-selection";
 import { DirectionCountsText, DirectionStateText } from "./DirectionMarks";
+
+export const TREE_BRANCH_ROW_BASE = "relative z-10 flex w-full min-w-0 select-none items-center rounded-control py-1 text-label text-ink-2 hover:bg-hover [@media(pointer:coarse)]:min-h-11";
 import { storedValue, storeValue } from "../lib/compatibility";
 import { repoPlacementKey } from "../lib/sidebar-code-projects";
 import { spaceGroupLabel } from "../lib/space-name";
@@ -76,6 +80,14 @@ const TreeStateText = memo(function TreeStateText({ state, label, wait }: { stat
 const within = (sessions: readonly Session[], activeKey: string) => (activeKey && holdsRow(sessions, activeKey) ? activeKey : "");
 /** `activeKey` for an agent's branch (it and the agents it spawned), else "". */
 const withinAgent = (a: TreeAgent, activeKey: string): string => (activeKey && (rowKey(a.session) === activeKey || a.children.some((c) => withinAgent(c, activeKey))) ? activeKey : "");
+
+/** Panel-side guard for Core `nestAgents`: when any id contains `/`, rebuild flat unique nodes keyed by `sessionRowKey`
+ *  without touching Core `todo-tree.ts`. Fast path keeps `agents` as-is. */
+function uniqueAgentNodes(agents: TreeAgent[], sessions: readonly Session[]): TreeAgent[] {
+  return sessions.some((s) => s.machine_id.includes("/") || s.session_id.includes("/"))
+    ? sessions.map((s) => ({ key: sessionRowKey(s.machine_id, s.session_id), session: s, state: agentTreeState(s), children: [], folded: false }))
+    : agents;
+}
 
 /** Agents "By to-do" (#2526, #6458): the open to-dos at the top level, each over its agents (a spawned agent under the
  *  one that spawned it), then "Not on a to-do" (the ones opened in a terminal too, #6591), all rows of one kind; `after`
@@ -157,10 +169,7 @@ export function TreeBranch({ branch, top, folded, onToggle, toggleLabel, icon, t
   const row = (
     <div
       data-tree-branch-row
-      className={cx(
-        "relative z-10 flex w-full min-w-0 select-none items-center rounded-control py-1 text-label text-ink-2 hover:bg-hover [@media(pointer:coarse)]:min-h-11",
-        alignDirectionEnd ? "gap-2 pl-6 sidebar-direction-end" : "gap-1.5 pl-2 pr-2",
-      )}
+      className={cx(TREE_BRANCH_ROW_BASE, alignDirectionEnd ? "gap-2 pl-6 sidebar-direction-end" : "gap-1.5 pl-2 pr-2")}
     >
       {onToggle ? (
         <button
@@ -252,16 +261,17 @@ export function GroupBranch({ branch, name, hint, icon, n, state, label, folded,
  *  source mark, as everywhere (#6591). */
 const LooseBranch = memo(function LooseBranch({ g, section, ...p }: { g: LooseGroup; section?: boolean } & TreeRowProps) {
   const [folded, toggle] = useFolded(g.key, g.folded, { follow: true, holds: holdsRow(g.sessions, p.activeKey) });
+  const agents = useMemo(() => uniqueAgentNodes(g.agents, g.sessions), [g.agents, g.sessions]);
   return (
     <GroupBranch branch={g.key} name={g.name} hint={g.hint} icon="layers" n={g.sessions.length} state={g.state} label={g.label} folded={folded} onToggle={toggle} section={section}>
-      <WindowedRows items={g.agents} holds={(a) => withinAgent(a, p.activeKey) !== ""} render={(a) => <TreeAgentRows key={a.key} a={a} depth={0} {...p} activeKey={withinAgent(a, p.activeKey)} />} />
+      <WindowedRows items={agents} holds={(a) => withinAgent(a, p.activeKey) !== ""} render={(a) => <TreeAgentRows key={a.key} a={a} depth={0} {...p} activeKey={withinAgent(a, p.activeKey)} />} />
     </GroupBranch>
   );
 });
 
 /** One todo and its agents under its own folding line (`top`: at the list's top level, "By to-do"); a direction tree's
  *  task (#4352) says its task state. */
-export const TreeTodoRows = memo(function TreeTodoRows({ td, top, alignDirectionEnd, ...p }: { td: TreeTodo; top?: boolean; alignDirectionEnd?: boolean } & TreeRowProps) {
+export const TreeTodoRows = memo(function TreeTodoRows({ td, top, alignDirectionEnd, standaloneTodo, ...p }: { td: TreeTodo; top?: boolean; alignDirectionEnd?: boolean; standaloneTodo?: boolean } & TreeRowProps) {
   const [folded, toggle] = useFolded(td.key, td.folded, { follow: true, holds: holdsRow(td.sessions, p.activeKey) });
   const count = td.sessions.length;
   const single = td.taskState && count === 1 ? td.sessions[0] : undefined;
@@ -269,7 +279,7 @@ export const TreeTodoRows = memo(function TreeTodoRows({ td, top, alignDirection
   // the link takes the touch row's height (touch-hit; the words truncate inside it, which would clip its square), so a
   // finger just off the words opens the to-do rather than folding it
   const title = td.todoId ? (
-    <a href={href({ name: "todos", id: td.todoId })} onClick={(e) => { if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return; e.preventDefault(); openTodoFromTag(td.todoId!, navigate, p.onNavigate); }} className="touch-hit min-w-7 flex-1 font-medium text-ink hover:underline"><span className="block truncate">{td.name}</span></a>
+    <a href={href({ name: "todos", id: td.todoId, ...(standaloneTodo && { standalone: true }) })} onClick={(e) => { if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return; e.preventDefault(); openTodoFromTag(td.todoId!, navigate, p.onNavigate, standaloneTodo); }} className="touch-hit min-w-7 flex-1 font-medium text-ink hover:underline"><span className="block truncate">{td.name}</span></a>
   ) : (
     <button type="button" onClick={toggle} className="min-w-7 flex-1 truncate text-left">{td.name}</button>
   );
@@ -280,6 +290,7 @@ export const TreeTodoRows = memo(function TreeTodoRows({ td, top, alignDirection
   ) : (
     <TreeStateText state={td.state} label={td.statusLabel} wait={td.wait} />
   );
+  const agents = useMemo(() => uniqueAgentNodes(td.agents, td.sessions), [td.agents, td.sessions]);
   return (
     <TreeBranch
       branch={td.todoId ? `todo:${td.todoId}` : td.key}
@@ -297,7 +308,7 @@ export const TreeTodoRows = memo(function TreeTodoRows({ td, top, alignDirection
         {state}
       </>}
     >
-      {unfolds && <WindowedRows items={td.agents} holds={(a) => withinAgent(a, p.activeKey) !== ""} render={(a, i) => <TreeAgentRows key={a.key} a={a} depth={0} {...p} alignDirectionEnd={alignDirectionEnd} taskTitle={td.name} position={i + 1} activeKey={withinAgent(a, p.activeKey)} />} />}
+      {unfolds && <WindowedRows items={agents} holds={(a) => withinAgent(a, p.activeKey) !== ""} render={(a, i) => <TreeAgentRows key={a.key} a={a} depth={0} {...p} alignDirectionEnd={alignDirectionEnd} taskTitle={td.name} position={i + 1} activeKey={withinAgent(a, p.activeKey)} />} />}
     </TreeBranch>
   );
 });
@@ -324,23 +335,24 @@ function keepPlaceGo(go: GoFn, s: Session): GoFn {
   return (to, open) => {
     const click = go(to, open);
     return (e) => {
-      if (sidebarKeepPlace()) holdSidebarScroll(`s:${s.machine_id}/${s.session_id}`);
+      if (sidebarKeepPlace()) holdSidebarScroll(sessionRowKey(s.machine_id, s.session_id));
       click(e);
     };
   };
 }
 
 /** A single Agent is the conversation's child, with a separate route to any backing to-do. */
-export function ConversationAgentRow({ session, todo, needsYou, keyPrefix, reg, hover, go }: {
+export function ConversationAgentRow({ session, todo, needsYou, standaloneTodo, keyPrefix, reg, hover, go }: {
   session: Session;
   todo?: { id: string; title: string };
   needsYou?: boolean;
+  standaloneTodo?: boolean;
 } & Pick<TreeRowProps, "keyPrefix" | "reg" | "hover" | "go">) {
   const conversations = useStore((s) => s.assistant?.conversations);
   const rpgIcons = useRpgRoleIcons();
   const to = filedSessionRoute(session, session, conversations);
-  const todoRoute: Route | undefined = todo && { name: "todos", id: todo.id };
-  const key = `${keyPrefix}s:${session.machine_id}/${session.session_id}`;
+  const todoRoute: Route | undefined = todo && { name: "todos", id: todo.id, ...(standaloneTodo && { standalone: true }) };
+  const key = `${keyPrefix}${sessionRowKey(session.machine_id, session.session_id)}`;
   const ref = useMemo(() => reg(key), [reg, key]);
   const state = needsYou ? "needs_you" : activityOf(session);
   const title = sessionTitle(session);
@@ -383,9 +395,10 @@ export function ConversationAgentRow({ session, todo, needsYou, keyPrefix, reg, 
 /** An agent and, folded under it, the agents it spawned for the same todo. */
 const TreeAgentRows = memo(function TreeAgentRows({ a, depth, showHost, keyPrefix = "", reg, hover, activeKey, go, onRowMenu, taskTitle, position = 1, alignDirectionEnd }: { a: TreeAgent; depth: number; taskTitle?: string; position?: number; alignDirectionEnd?: boolean } & TreeRowProps) {
   const subtree = (n: TreeAgent): Session[] => n.children.flatMap((c) => [c.session, ...subtree(c)]);
-  const [folded, toggle] = useFolded(keyPrefix + a.key + ":children", a.folded, { follow: true, holds: holdsRow(subtree(a), activeKey) });
   const s = a.session;
-  const key = `${keyPrefix}s:${s.machine_id}/${s.session_id}`;
+  const rowId = sessionRowKey(s.machine_id, s.session_id);
+  const [folded, toggle] = useFolded(keyPrefix + rowId + ":children", a.folded, { follow: true, holds: holdsRow(subtree(a), activeKey) });
+  const key = `${keyPrefix}${rowId}`;
   const slotWidth = depth === 0 ? "w-5" : "w-3";
   return (
     <div style={!alignDirectionEnd && depth ? { paddingLeft: 12 } : undefined}>
@@ -499,16 +512,17 @@ export function RepoMachineSection({ m, flat, machines, reg, hover, activeKey, g
 function RepoSection({ tree, reg, hover, activeKey, go, onRowMenu, selected, conversations, renderConversation, arrangeConversationDown, preloadConversationArrange, ...actions }: { tree: RepoTree; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn; onRowMenu: RowMenuFn; selected?: string; conversations?: readonly Session[]; renderConversation?: (s: Session) => React.ReactElement } & WorkspaceTreeActions & ConversationArrangeProps) {
   const [folded, toggle] = useFolded(tree.key, false, { holds: holdsConversation(conversations, activeKey) || tree.worktrees.some((w) => holdsRow(w.navigationTree ?? w.tree, activeKey) || holdsWorkspace(w, selected)) });
   const row = (s: Session) => {
-    const key = `s:${s.machine_id}/${s.session_id}`;
+    const key = rowKey(s);
     return <SessionRow key={key} s={s} k={key} reg={reg} hover={hover} active={activeKey === key} to={{ name: "session", mid: s.machine_id, sid: s.session_id }} go={go} onMenu={onRowMenu} />;
   };
   // A lone main checkout, or a lone tree named like its repository, needs no extra level. A host's workspace drawn so
   // gives the heading its marks and its menu, as a space's heading has them By project.
   const flat = !showsWorktreeLevel(tree);
+  const name = tree.name || t("sidebar.other");
   const lone = flat ? tree.worktrees[0]! : undefined;
   const target = lone?.target && actions.onWorkspaceMenu ? lone.target : undefined;
   const unread = <HiddenConversationUnread conversations={conversations} show={folded} />;
-  const right = <>{target ? <span className={cx(MENU_HIDES, MENU_TOUCH_ROOM)}>{unread}</span> : unread}{target && <HeadingMenuButton label={t("workspace-tree.actions", { name: tree.name })} onOpen={(el) => actions.onWorkspaceMenu!(target, el)} />}</>;
+  const right = <>{target ? <span className={cx(MENU_HIDES, MENU_TOUCH_ROOM)}>{unread}</span> : unread}{target && <HeadingMenuButton label={t("workspace-tree.actions", { name })} onOpen={(el) => actions.onWorkspaceMenu!(target, el)} />}</>;
   const conversationRows = conversations?.length && renderConversation ? (
     <div data-code-project-chats={tree.key} {...conversationArrangeProps({ arrangeConversationDown, preloadConversationArrange })} className={cx("flex flex-col gap-px", !flat && "ml-2 mt-1 border-l sidebar-guide pl-2")}>
       <WindowedRows items={conversations} holds={(c) => activeKey === `j:${c.session_id}`} render={renderConversation} />
@@ -519,7 +533,7 @@ function RepoSection({ tree, reg, hover, activeKey, go, onRowMenu, selected, con
       title={
         <span className="flex min-w-0 items-center gap-1.5">
           <Icon name="folder" size={12} stroke={2} className="shrink-0 text-ink-3" />
-          <span className="truncate">{tree.name}</span>
+          <span className="truncate">{name}</span>
           {lone?.workspace && <SpaceMarks pinned={workspacePin(lone.workspace) !== undefined} muted={false} />}
           {lone?.workspace?.available === false && <span title={t("workspace-tree.unavailable")} className="shrink-0 text-ink-3"><Icon name="warning" size={11} /><span className="sr-only">{t("workspace-tree.unavailable")}</span></span>}
         </span>
@@ -687,7 +701,7 @@ export function SpaceSection({ sp, machineName, shells, online = true, reg, hove
       }
     >
       <WindowedRows items={sp.sessions} holds={(s) => rowKey(s) === activeKey} render={(s) => (
-        <SessionRow key={s.session_id} s={s} k={`s:${s.machine_id}/${s.session_id}`} reg={reg} hover={hover} active={activeKey === `s:${s.machine_id}/${s.session_id}`} to={{ name: "session", mid: s.machine_id, sid: s.session_id }} go={go} tab showTodoTag onMenu={onRowMenu} />
+        <SessionRow key={s.session_id} s={s} k={rowKey(s)} reg={reg} hover={hover} active={activeKey === rowKey(s)} to={{ name: "session", mid: s.machine_id, sid: s.session_id }} go={go} tab showTodoTag onMenu={onRowMenu} />
       )} />
       {hasShells && shells && <ShellPaneRows mid={sp.machineId} online={online} spaces={shells} reg={reg} hover={hover} activeKey={activeKey} go={go} onNodeMenu={onNodeMenu} />}
     </Section>
@@ -1145,6 +1159,9 @@ function TabRow({ t: tab, ...p }: { t: HerdrTab } & TreeProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the tab is read from `latest`; its key names the tab
     [onNodeMenu, tab.key],
   );
+  // Running now (#16898): the herdr tab name and the Agent session name each get their own line instead of competing
+  // for one line; the default list keeps its inline tab prefix.
+  const stacked = useActiveAgentsView();
   const row = (
     <SessionRow
       s={tab.lead}
@@ -1157,7 +1174,8 @@ function TabRow({ t: tab, ...p }: { t: HerdrTab } & TreeProps) {
       // a long tab name stops at 40% of the line, truncated, so it never runs under the "N agents" button (endRoom) or
       // hides the agent's title, and a long title never hides it either (SessionRow)
       prefix={tab.label}
-      prefixClass="min-w-0 truncate text-[11.5px] text-ink-3 tabular-nums"
+      prefixClass={stacked ? "block line-clamp-2 whitespace-normal break-words text-submeta leading-4 text-ink-3 tabular-nums" : "min-w-0 truncate text-[11.5px] text-ink-3 tabular-nums"}
+      stackPrefix={stacked}
       showTodoTag={single}
       onMenu={single ? onRowMenu : onTabMenu}
       menuLabel={single ? undefined : t("sidebar.tab_actions")}
@@ -1313,7 +1331,7 @@ export function LooseSection({ sessions, reg, hover, activeKey, go, onRowMenu }:
   return (
     <Section title={t("sidebar.other_agents")} folded={folded} onToggle={toggle} right={<SessionTally sessions={sessions} folded={folded} />}>
       <WindowedRows items={sessions} holds={(s) => rowKey(s) === activeKey} render={(s) => (
-        <SessionRow key={s.session_id} s={s} k={`s:${s.machine_id}/${s.session_id}`} reg={reg} hover={hover} active={activeKey === `s:${s.machine_id}/${s.session_id}`} to={{ name: "session", mid: s.machine_id, sid: s.session_id }} go={go} onMenu={onRowMenu} />
+        <SessionRow key={s.session_id} s={s} k={rowKey(s)} reg={reg} hover={hover} active={activeKey === rowKey(s)} to={{ name: "session", mid: s.machine_id, sid: s.session_id }} go={go} onMenu={onRowMenu} />
       )} />
     </Section>
   );

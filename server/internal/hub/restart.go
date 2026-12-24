@@ -20,6 +20,7 @@ const restartBackIn = 3 * time.Second
 
 // beginStop runs once, when the stop is asked for, before the hub's context ends.
 func (h *Hub) beginStop() {
+	h.slot.Drain() // a release: clients' next requests go to the next slot, the ones under way finish first
 	if h.stopping.Swap(true) {
 		return
 	}
@@ -75,7 +76,7 @@ func (h *Hub) rememberLiveText(machineID, sessionID, text string) {
 	h.deltas[key] = text
 }
 
-// sendLiveText follows a subscription's backlog with the session's live text, if a message is being generated. Queued
+// sendLiveText replays the active reply without waiting for watch setup or a potentially slow backlog. Queued
 // under h.mu, as the deltas forwarded to subscribers are (toSubscribersWith): a clear forwarded between the read and the
 // queue reached the client before the text it cleared, which then stayed (#1966).
 func (h *Hub) sendLiveText(c *client, machineID, sessionID string) {
@@ -89,9 +90,7 @@ func (h *Hub) sendLiveText(c *client, machineID, sessionID string) {
 	}
 }
 
-func (h *Hub) forgetLiveText(machineID string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+func (h *Hub) forgetLiveTextLocked(machineID string) {
 	for k := range h.deltas {
 		if k[0] == machineID {
 			delete(h.deltas, k)

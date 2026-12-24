@@ -5,10 +5,21 @@ import { setTimeout as delay } from 'node:timers/promises'
 const RPC_TIMEOUT = 20_000
 const STDIO_DRAIN_TIMEOUT = 1_000
 
+// Script entry points (test fixtures, wrappers) must run through the current Node
+// binary: spawning a .mjs file directly fails with EFTYPE on Windows.
+export function launch(bin, args) {
+  if (/\.(?:c|m)?js$/i.test(bin)) return { command: process.execPath, args: [bin, ...args] }
+  return { command: bin, args }
+}
+
 export class HermesAcp {
-  constructor({ bin, cwd, env, onUpdate, onPermission, onExit }) {
+  constructor({ bin, before = [], cwd, env, onUpdate, onPermission, onExit }) {
     this.processGroup = process.platform !== 'win32'
-    const child = spawn(bin, ['acp'], { cwd, env, detached: this.processGroup, stdio: ['pipe', 'pipe', 'pipe'] })
+    const { command, args } = launch(bin, ['acp'])
+    const argv = [...before, command, ...args] // before: what the node puts in front (rt.visitorRun)
+    const child = spawn(argv.shift(), argv, {
+      cwd, env, detached: this.processGroup, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+    })
     this.child = child
     this.pending = new Map()
     this.nextId = 0

@@ -407,7 +407,7 @@ func NodeSendError(w http.ResponseWriter, err error) (int, map[string]any) {
 	}
 	refreshUserMessage := func(status int, code string, src error, body map[string]any) {
 		delete(body, "user_message")
-		attachCallUserMessage(w, status, code, src, body)
+		attachCallUserMessage(l, machineOfWriter(w), status, code, src, body)
 	}
 	switch {
 	case errors.Is(err, ErrReconnecting), errors.Is(err, rpc.ErrSuspended),
@@ -508,6 +508,17 @@ func CallStatus(w http.ResponseWriter, status int, err error) {
 // CallStatusBody is the body CallStatus writes, for a caller that adds to it (a to-do's answer says delivered on
 // every refusal).
 func CallStatusBody(w http.ResponseWriter, status int, err error) map[string]any {
+	return CallStatusBodyFor(i18n.OfWriter(w), machineOfWriter(w), status, err)
+}
+
+// CallBodyFor builds the body Call would write with an explicit language and computer name.
+func CallBodyFor(lang i18n.Lang, machine string, err error) map[string]any {
+	return CallStatusBodyFor(lang, machine, callStatus(err), err)
+}
+
+// CallStatusBodyFor builds a call error body without an HTTP response writer, for example for a stored receipt.
+func CallStatusBodyFor(lang i18n.Lang, machine string, status int, err error) map[string]any {
+	machine = strings.TrimSpace(machine)
 	code := NodeCode(err)
 	var re *rpc.Error
 	if errors.As(err, &re) && re.Code != "" {
@@ -528,10 +539,10 @@ func CallStatusBody(w http.ResponseWriter, status int, err error) map[string]any
 		if launcher := proto.SignInLauncher(data.Launcher); launcher != "" {
 			body["launcher"] = launcher
 		}
-		if machine := machineOfWriter(w); machine != "" {
+		if machine != "" {
 			body["machine_name"] = machine
 		}
-		body["error"] = Sentence(i18n.OfWriter(w), proto.CodeAgyNotLoggedIn, body)
+		body["error"] = Sentence(lang, proto.CodeAgyNotLoggedIn, body)
 		return body
 	}
 	body := Body(status, code, err)
@@ -558,16 +569,16 @@ func CallStatusBody(w http.ResponseWriter, status int, err error) map[string]any
 		}
 		body["code"] = code
 		if hubWords(code) {
-			explain(body, code, re.Message, i18n.OfWriter(w))
+			explain(body, code, re.Message, lang)
 		}
 	}
 	if re != nil && code == "assistant_control_failed" {
 		// The SDK's reason must stay visible in clients that show only the summary.
-		body["error"] = i18n.T(i18n.OfWriter(w), "apierr-apierr.assistant_control_failed", i18n.Args{"reason": re.Message})
+		body["error"] = i18n.T(lang, "apierr-apierr.assistant_control_failed", i18n.Args{"reason": re.Message})
 		if _, hasDetail := body["detail"]; !hasDetail {
 			body["detail"] = re.Message
 		}
-	} else if l := i18n.OfWriter(w); re != nil && code == proto.CodeNotFound && l != "" {
+	} else if re != nil && code == proto.CodeNotFound && lang != "" {
 		// What the node says is not there (#9551): a summary in the request's language, its words (which session,
 		// which file) the detail. Only here: the hub's own 404s keep the words they wrote.
 		if _, hasDetail := body["detail"]; !hasDetail {
@@ -577,11 +588,11 @@ func CallStatusBody(w http.ResponseWriter, status int, err error) map[string]any
 		if reason, _ := body["reason"].(string); notFoundKeys[reason] != "" {
 			key = notFoundKeys[reason]
 		}
-		body["error"] = i18n.T(l, key)
+		body["error"] = i18n.T(lang, key)
 	} else if !hubWords(code) {
-		localizeFailure(body, status, err, i18n.OfWriter(w))
+		localizeFailure(body, status, err, lang)
 	}
-	attachCallUserMessage(w, status, code, err, body)
+	attachCallUserMessage(lang, machine, status, code, err, body)
 	return body
 }
 
@@ -594,8 +605,7 @@ var modesMachineUserKeys = map[string]string{
 	proto.CodeModesTUIFailed:         "apierr-apierr.modes_tui_failed_machine",
 }
 
-func attachCallUserMessage(w http.ResponseWriter, status int, code string, err error, body map[string]any) {
-	machine := machineOfWriter(w)
+func attachCallUserMessage(lang i18n.Lang, machine string, status int, code string, err error, body map[string]any) {
 	if machine == "" {
 		machine, _ = body["machine_name"].(string)
 	}
@@ -607,7 +617,7 @@ func attachCallUserMessage(w http.ResponseWriter, status int, code string, err e
 		}
 		return
 	}
-	msg := callUserMessage(i18n.OfWriter(w), status, code, err, body, machine)
+	msg := callUserMessage(lang, status, code, err, body, machine)
 	if msg == "" {
 		return
 	}
@@ -817,6 +827,8 @@ var rpcFailureKeys = map[string]string{
 	proto.CodeAgyStartTimeout:   "rpc-errors.agy_start_timeout",
 	proto.CodeAgyIncompatible:   "rpc-errors.agy_incompatible",
 	proto.CodeAgyMCPUnavailable: "rpc-errors.agy_mcp_unavailable",
+	// Per-session Antigravity role overrides are checked before the prompt.
+	proto.CodeOrchestratorOverrideUnsupported: "rpc-errors.orchestrator_override_unsupported",
 	// Exclusive task workspace concurrency refusals (#21106)
 	proto.CodeWorkspaceStartInFlight: "rpc-errors.workspace_start_in_flight",
 	proto.CodeWorkspaceSessionActive: "rpc-errors.workspace_session_active",
@@ -911,6 +923,8 @@ var rpcFailureKeys = map[string]string{
 	"omp_options":        "rpc-errors.omp_options",
 	// a call that would drive an agy conversation an agy in a terminal has open (node/agypresence.go, #13603)
 	"agy_in_terminal": "rpc-errors.agy_in_terminal",
+	// session.modes for an Antigravity conversation in a wrapped external-terminal agy (node/agyoutside.go)
+	proto.CodeAgyModelInTerminal: "rpc-errors.agy_model_in_terminal",
 	// a message to an omp session the node cannot resume: no usable session file (node/ompresume.go)
 	"omp_resume_unknown": "rpc-errors.omp_resume_unknown",
 	// a resume Orca does not carry out from the phone: an omp session's (node/ompresume.go), and an older node's refusal of
@@ -981,25 +995,43 @@ var reasonKeys = map[string]map[string]string{
 	"agent_busy": {"terminal_changed": "rpc-errors.agent_busy_terminal_changed"},
 	// an Antigravity send whose Persona tools did not load because agy could not reach Google (#31745)
 	proto.CodeAgyMCPUnavailable: {"google_unreachable": "rpc-errors.agy_google_unreachable"},
+	// a model or thinking effort change (each effort is a model variant) while Antigravity replies (#37054)
+	"busy": {"agy_turn_running": "assistant-conversation_segments.agy_turn_running"},
 	"codex_launch_preferences": {
 		"unreadable": "rpc-errors.codex_launch_preferences_unreadable",
 		"custom":     "rpc-errors.codex_launch_preferences_custom",
 		"shell":      "rpc-errors.codex_launch_preferences_shell",
 		"quoting":    "rpc-errors.codex_launch_preferences_quoting",
 	},
+	// a start refused for what the wrapper script behind codex does (node/codex_start.go codexWrapperRefusal, #40293)
+	"codex_launcher":       codexWrapperKeys,
+	"codex_resume":         {"wrapper_resume": "node-codex-start.wrapper_resume"},
+	"readonly_unsupported": codexWrapperKeys,
 	"not_running": {
 		"directory_gone": "rpc-errors.not_running_directory_gone",
 		"resume_timeout": "rpc-errors.not_running_resume_timeout",
 		"agent_exited":   "rpc-errors.not_running_agent_exited",
 	},
 	"pane_foreground_unknown":  {"unreadable": "rpc-errors.pane_foreground_unreadable"},
-	"unsupported":              {"engine_unsupported": "rpc-errors.engine_unsupported"},
+	"unsupported":              {"engine_unsupported": "rpc-errors.engine_unsupported", "terminal_unsupported": "rpc-errors.terminal_unsupported"},
 	proto.CodeModesUnsupported: {"session_modes_unavailable": "rpc-errors.session_modes_unavailable"},
 	proto.CodeLauncherIncompatible: {
-		"agy_companion_launcher_unsupported":  "rpc-errors.agy_companion_launcher_unsupported",
-		"inbox_launcher_unsupported":          "rpc-errors.inbox_launcher_unsupported",
-		"runtime_launcher_switch_unsupported": "rpc-errors.runtime_launcher_switch_unsupported",
+		"agy_companion_launcher_unsupported":      "rpc-errors.agy_companion_launcher_unsupported",
+		"assistant_agent_switch_new_conversation": "rpc-errors.assistant_agent_switch_new_conversation",
+		"inbox_launcher_unsupported":              "rpc-errors.inbox_launcher_unsupported",
+		"runtime_launcher_switch_unsupported":     "rpc-errors.runtime_launcher_switch_unsupported",
 	},
+}
+
+// codexWrapperKeys word why Codex is not started through a wrapper script, naming it (data script, "~/bin/codex:3").
+var codexWrapperKeys = map[string]string{
+	"wrapper_remote":      "node-codex-start.wrapper_remote",
+	"wrapper_arguments":   "node-codex-start.wrapper_arguments",
+	"wrapper_lookup":      "node-codex-start.wrapper_lookup",
+	"wrapper_unreadable":  "node-codex-start.wrapper_unreadable",
+	"wrapper_permissions": "node-codex-start.wrapper_permissions",
+	"wrapper_unverified":  "node-codex-start.wrapper_unverified",
+	"wrapper_hook":        "node-codex-start.wrapper_hook",
 }
 
 // reasonKey is the key reasonKeys words a refusal by, its code and data reason; "" for any other. A stopped Agent's
@@ -1021,10 +1053,10 @@ func reasonKey(code string, data map[string]any) string {
 }
 
 // reasonArgs are the arguments a refusal's data gives its words: detail (the engine's or Orca's own words), engine (its
-// name), seconds, program, max, and what a stopped Agent's terminal holds now: its title and folder.
+// name), seconds, program, max, what a stopped Agent's terminal holds now (its title and folder), and a wrapper script.
 func reasonArgs(data map[string]any) i18n.Args {
 	args := i18n.Args{}
-	for _, k := range []string{"detail", "program", "title", "folder"} {
+	for _, k := range []string{"detail", "program", "title", "folder", "script"} {
 		if s, _ := data[k].(string); s != "" {
 			args[k] = s
 		}
@@ -1365,6 +1397,8 @@ var wordedWithoutAction = map[string]bool{
 	proto.CodeCodexInvalidConfigModel: true,
 	proto.CodeClaudeNotLoggedIn:       true,
 	proto.CodeAgyNotLoggedIn:          true,
+	// Resolve the role mismatch in the chat or in Antigravity settings.
+	proto.CodeOrchestratorOverrideUnsupported: true,
 	// Post-dispatch agy registration timeout (#24107): the hub words the accurate sentence (with last_error when the
 	// bridge has a reason); the recovery is the task's retry / launcher switch, not a structured HTTP action.
 	proto.CodeAgyStartTimeout: true,
@@ -1462,9 +1496,15 @@ func Summary(l i18n.Lang, code string, data map[string]any) string {
 // "terminal", node/shellmiss.go) what it could not run (missing, kind), that shell (pane_shell) and the shell and rc
 // file the launchers are listed in (launcher_shell, rc_file). What a 409 says, and a session's start_error.
 func Sentence(l i18n.Lang, code string, data map[string]any) string {
+	if code == "codex_launcher" || code == "codex_resume" || code == "readonly_unsupported" {
+		if k := reasonKey(code, data); k != "" {
+			return i18n.T(l, k, reasonArgs(data))
+		}
+	}
 	switch code {
 	case "readonly_unsupported", proto.CodeDirectoryUntypable, proto.CodeDirectoryMissing, proto.CodeDirectoryUnavailable, "omp_options", proto.CodeAgyCompanionOffline,
 		proto.CodeAgyPoolFull, proto.CodeAgyUpgrading, proto.CodeAgyColdStartTimeout, proto.CodeAgyIncompatible,
+		proto.CodeOrchestratorOverrideUnsupported,
 		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive: // refusal needs no request parameters
 		return i18n.T(l, rpcFailureKeys[code])
 	}
@@ -1550,6 +1590,9 @@ func Sentence(l i18n.Lang, code string, data map[string]any) string {
 			key = v
 		}
 	}
+	if arg("program") != "" && i18n.Has(key+"_program") {
+		key += "_program" // a local launcher whose program is not there or cannot be run
+	}
 	if arg("machine_name") == "" && i18n.Has(key+"_here") {
 		key += "_here" // "this computer"
 	}
@@ -1558,7 +1601,7 @@ func Sentence(l i18n.Lang, code string, data map[string]any) string {
 		pane = i18n.T(l, "apierr-apierr.terminal_default_shell")
 	}
 	return i18n.T(l, key, i18n.Args{"machine": arg("machine_name"), "launcher": arg("launcher"), "missing": arg("missing"),
-		"pane_shell": pane, "launcher_shell": arg("launcher_shell"), "rc_file": arg("rc_file")})
+		"pane_shell": pane, "launcher_shell": arg("launcher_shell"), "rc_file": arg("rc_file"), "program": arg("program")})
 }
 
 // Reason is the failure in an error body read back from another hub or service: the original text when the summary

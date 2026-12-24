@@ -6,9 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -208,7 +208,7 @@ func (n *Node) supervisorResumeAllowed(id, mode, launcher string) error {
 		return refusal("resume_not_allowed", "Supervisor resume must keep the session's original launcher and permission mode.", nil)
 	}
 	if _, live := n.agent(id); live {
-		return refusal("resume_not_allowed", "The session is running again; refresh it before sending.", nil)
+		return refusal("resume_not_allowed", "The session is running again; refresh it before sending.", map[string]any{"retryable": true})
 	}
 	if cause == proto.StopUnknown {
 		// A Codex thread archived in Codex itself was put away there, likely by the user: as an Agent archived in
@@ -222,7 +222,7 @@ func (n *Node) supervisorResumeAllowed(id, mode, launcher string) error {
 		// An earlier start of it ended uncertain (a line typed into a shell, a stalled Agent, an unanswered call): it may
 		// still come up, and a second resume must not start it twice (#8214).
 		return refusal("resume_not_allowed", fmt.Sprintf("An earlier resume of the session may still be starting; "+
-			"look again in %s, or check its terminal.", resumeSettle), nil)
+			"look again in %s, or check its terminal.", resumeSettle), map[string]any{"retryable": true})
 	}
 	if cause == proto.StopUsageLimit || cause == proto.StopTransientError {
 		st, _ := n.state.get(id)
@@ -276,49 +276,22 @@ const resumeSettle = 5 * time.Minute
 
 // resumeStarts remembers, in memory, the resumes whose outcome was uncertain. A node that starts again forgets them:
 // by then its listing shows whether the Agent came up.
-type resumeStarts struct {
-	mu sync.Mutex
-	at map[string]time.Time
-}
+type resumeStarts struct{ sessionexec.RecentStarts }
 
 // begin notes a resume of id starting at now. done ends it: a start that ran nothing for sure lets the next resume go
 // at once. Any other is kept until the Agent is seen running (seen), a stop cause is recorded after it (the node's
 // guard reads only an unknown cause as unsettled), or resumeSettle passes.
 func (r *resumeStarts) begin(id string, now time.Time) (done func(err error)) {
-	r.mu.Lock()
-	if r.at == nil {
-		r.at = map[string]time.Time{}
-	}
-	for k, t := range r.at {
-		if now.Sub(t) >= resumeSettle {
-			delete(r.at, k)
-		}
-	}
-	r.at[id] = now
-	r.mu.Unlock()
+	drop := r.Begin(id, now, resumeSettle)
 	return func(err error) {
-		if err == nil || !startFailedForSure(err) {
-			return
+		if err != nil && startFailedForSure(err) {
+			drop()
 		}
-		r.mu.Lock()
-		if r.at[id].Equal(now) {
-			delete(r.at, id)
-		}
-		r.mu.Unlock()
 	}
 }
 
-// seen: id's Agent was seen running, so whatever start brought it up has settled.
-func (r *resumeStarts) seen(id string) {
-	r.mu.Lock()
-	delete(r.at, id)
-	r.mu.Unlock()
-}
+func (r *resumeStarts) seen(id string) { r.Seen(id) }
 
-// settling: a resume of id started less than resumeSettle before now and its outcome was uncertain.
 func (r *resumeStarts) settling(id string, now time.Time) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	t, ok := r.at[id]
-	return ok && now.Sub(t) < resumeSettle
+	return r.Within(id, now, resumeSettle, 0)
 }

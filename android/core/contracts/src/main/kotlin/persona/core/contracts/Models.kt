@@ -754,6 +754,8 @@ data class Session(
     @SerialName("assistant") val assistant: Boolean = false,
     /** The hub says the session matches an Agent directory hide rule. Older hubs leave this out. */
     @SerialName("hidden_by_directory") val hiddenByDirectory: Boolean = false,
+    /** Conversation-dispatched Agent hidden from the Agents list while remaining under its owning conversation (#40686). */
+    @SerialName("hidden_in_agents") val hiddenInAgents: Boolean = false,
     /** A conversation put away in the archive (kept, not listed in active history). */
     @SerialName("archived") val archived: Boolean = false,
     /** When archive state last changed; absent on older hubs. */
@@ -1340,6 +1342,7 @@ data class Item(
      * Folded onto the following reply's model label rather than drawn as a standalone row. Absent on older hubs.
      */
     @SerialName("model_switch") val modelSwitch: String? = null,
+    @SerialName("turn_model") val turnModel: String? = null,
     /** What the model requests this item stands for used (#5426). Older hubs omit it. */
     val usage: List<TokenUsage> = emptyList(),
     /**
@@ -1811,6 +1814,12 @@ data class Interaction(
     @SerialName("can_queue_answer") val canQueueAnswer: Boolean? = null,
     /** The delivery state of the answer to this terminal Codex question. See [AnswerDelivery] (#18270). */
     @SerialName("answer_delivery") val answerDelivery: String? = null,
+    /** When the manager accepted the queued answer (RFC 3339, #19397). */
+    @WireTime @SerialName("answer_queued_at") val answerQueuedAt: String? = null,
+    /** Structured reason why a queued answer is waiting before delivery (#19397). */
+    @SerialName("answer_wait_reason") val answerWaitReason: String? = null,
+    /** Whether the user may explicitly interrupt the turn to deliver the queued answer now (#19397). */
+    @SerialName("can_interrupt_answer") val canInterruptAnswer: Boolean? = null,
     /** Opt-in card rendering format (e.g. `"markdown"`); absent keeps literal text. */
     @SerialName("format") val format: String? = null,
     /** Explicit independent review card report markdown (`tool_name == "persona_session_review"`). */
@@ -1837,6 +1846,8 @@ data class Interaction(
     val isSessionReview: Boolean get() = kind == "question" && toolName == SESSION_REVIEW_TOOL
     val answerDeliveryState: AnswerDelivery? get() = AnswerDelivery.entries.firstOrNull { it.wire == answerDelivery }
     val answerLocked: Boolean get() = answerDeliveryState?.locksAnswer == true
+    val canInterruptQueuedAnswer: Boolean
+        get() = answerDeliveryState == AnswerDelivery.Queued && canInterruptAnswer == true
 
     val sessionKey: SessionKey get() = SessionKey(machineId, sessionId)
     /** Aggregate surfaces count the authoritative request; conversation views still show both cards. */

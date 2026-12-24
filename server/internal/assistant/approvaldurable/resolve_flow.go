@@ -160,7 +160,7 @@ func (f ResolveFlow) ResolvePreparedAnswerAt(p ResolvePort, ctx context.Context,
 		<-attempt.Done
 		return f.ResolvePreparedAnswerAt(p, ctx, card, r, remember, authorized, matches)
 	}
-	if a.DetachedWaitElapsedLocked(p.PersistentOwnerProposal(ix), time.Now()) {
+	if now, persistent := time.Now(), p.PersistentOwnerProposal(ix); a.DetachedWaitElapsedLocked(persistent, now) || a.OneShotElapsedLocked(ix.ExpiresAt, persistent, now) {
 		// The original deadline can elapse while a stored row is being read.
 		// A delayed timer must not extend the owner's execution authority.
 		gen := a.DecisionGen
@@ -348,6 +348,28 @@ func (f ResolveFlow) EndPreparedIfBy(p ResolvePort, card ClarifyCard, status, re
 		f.FinishPrepared(p, card, status)
 		return true
 	}
+}
+
+// EndPreparedByID routes a lifecycle ending through the prepared card's one
+// terminal boundary. False means no live prepared card exists; the caller keeps
+// its non-prepared path. The existence read and the claim are separate: the
+// claim itself rechecks identity, terminal state and in-flight attempts.
+func (f ResolveFlow) EndPreparedByID(p ResolvePort, id, status, text, by string) bool {
+	p.FleetLock()
+	card := p.CardByID(id)
+	prepared := card != nil && card.Prepared() != nil
+	p.FleetUnlock()
+	if !prepared {
+		return false
+	}
+	// A live prepared card exists even when an owner claim or another terminal
+	// callback wins the arbitration. Returning false here would send the root's
+	// lifecycle caller down its non-prepared fallback, which records a second
+	// cancellation and can remove the card while the owner apply is still in
+	// flight. The winner owns publication; losing the claim only means this
+	// caller has nothing further to finish.
+	f.EndPreparedIfBy(p, card, status, "", text, nil, by)
+	return true
 }
 
 // FinishPrepared publishes one terminal state and hands the original caller its

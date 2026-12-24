@@ -98,7 +98,7 @@ enum ToolPresentation {
         case "WebFetch": String(localized: "Open Web Page")
         case "WebSearch": String(localized: "Web Search")
         case "Task", "Agent": String(localized: "Subtask")
-        case "TodoWrite": String(localized: "Update To-dos")
+        case "TodoWrite": String(localized: "Update Plan")
         // Claude Code's task list (TodoWrite's successor) and its background tasks.
         case "TaskCreate": String(localized: "Add To-Do")
         case "TaskUpdate": String(localized: "Update To-Do")
@@ -231,7 +231,7 @@ enum ToolPresentation {
         // ask_user is the Persona assistant's own question tool (docs/assistant/assistant.md); it takes the same questions.
         case "AskUserQuestion", "ask_user": return i["questions"]?.array?.first?["question"]?.string ?? ""
         case "ExitPlanMode": return PlanText.title(s("plan") ?? "")
-        case "TodoWrite": return PlanProgress.summary(ChatPlan(callID: call.id, todos: ChatPlan.todos(i["todos"]?.array ?? [])))
+        case "TodoWrite": return PlanProgress.timeline(ChatPlan(callID: call.id, todos: ChatPlan.todos(i["todos"]?.array ?? [])))
         // A task-list call names its to-do; an update without one, its number (the hub resolves them in folds).
         case "TaskCreate": return s("subject") ?? firstLine(s("description") ?? "")
         case "TaskUpdate": return s("subject") ?? s("activeForm") ?? s("taskId").map { "#" + $0 } ?? ""
@@ -491,12 +491,7 @@ struct ToolCallRow: View {
                 head
             }
 
-            if let plan, openPlan != nil {
-                // The plan in one line: how far along, as a thin bar; its whole list in the plan sheet (#5602).
-                PlanBar(done: plan.done, total: plan.total)
-                    .padding(.leading, AppStyle.current.usesBeautifulUI ? pad : detailLeading)
-                    .padding(.trailing, pad)
-                    .padding(.bottom, Theme.Space.m)
+            if plan != nil, openPlan != nil {
                 if isOpen { details }
             } else if base == "TodoWrite", openPlan == nil || isOpen {
                 if AppStyle.current.usesBeautifulUI {
@@ -553,7 +548,7 @@ struct ToolCallRow: View {
                 verbText
                     .lineLimit(1)
                     .layoutPriority(1)
-                subjectText(plan.map(PlanProgress.summary) ?? ToolPresentation.subject(call))
+                subjectText(plan.map(PlanProgress.timeline) ?? ToolPresentation.subject(call))
                 Spacer(minLength: 4)
                 taskBadge
                 ToolOutcomeMark(call: call)
@@ -570,8 +565,13 @@ struct ToolCallRow: View {
         .accessibilityIdentifier(headerID)
     }
 
+    // A snapshot can also come from a task tool. Only its plan row opens the sheet.
+    private var rowVerb: String {
+        plan == nil ? ToolPresentation.verb(call) : String(localized: "Update Plan")
+    }
+
     private var verbText: Text {
-        Text(ToolPresentation.verb(call)).font(onTimeline ? Theme.Font.secondaryMedium : Theme.Font.secondaryStrong)
+        Text(rowVerb).font(onTimeline ? Theme.Font.secondaryMedium : Theme.Font.secondaryStrong)
     }
 
     private func subjectText(_ subject: String) -> some View {
@@ -585,7 +585,7 @@ struct ToolCallRow: View {
     /// The row's head: BeautifulUI's tool row — kind icon (a chevron once open), the verb, the subject in a chip. A call
     /// with nothing to name (Enter Plan Mode, List Agents) draws no empty box beside its verb.
     private var chipHeader: some View {
-        let subject = plan.map(PlanProgress.summary) ?? ToolPresentation.subject(call)
+        let subject = plan.map(PlanProgress.timeline) ?? ToolPresentation.subject(call)
         return VStack(alignment: .leading, spacing: Theme.Space.xxs) {
             ToolChipRow(chip(subject), isOpen: isOpen, isRunning: call.isRunning, chipStyle: subject.isEmpty ? .plain : .boxed,
                         action: tapped) {
@@ -621,7 +621,7 @@ struct ToolCallRow: View {
         BeautifulUI.ToolCall(
             id: call.id,
             .symbol(Theme.Icon.styled(ToolPresentation.symbol(call.name))),
-            label: ToolPresentation.verb(call),
+            label: rowVerb,
             chip: subject,
             // Paths, patterns and commands in the code face; a description someone wrote (often Chinese) in the text face.
             monospacedChip: subject.unicodeScalars.allSatisfy(\.isASCII)
@@ -726,7 +726,7 @@ struct ToolDetail: View {
             if let openFile {
                 Button { openFile(p) } label: {
                     HStack(spacing: Theme.Space.xs) {
-                        ThemedIcon(FileViewer.symbol(for: p)).font(Theme.Font.label)
+                        ThemedIcon(FileViewer.symbol(for: p)).font(Theme.Font.label).foregroundStyle(FileGlyph(p).tint ?? Theme.accent)
                         Text(p).lineLimit(2).truncationMode(.head)
                         ThemedIcon(Theme.Icon.openDocument).font(Theme.Font.label)
                     }
@@ -1080,10 +1080,13 @@ struct ResultBlock: View {
 struct FullOutputSheet: View {
     var itemID: String
     var load: ((String) async throws -> String)?
+    /// Oversized chat diffs opened in two-axis `MonoTextView` instead of an inline `VStack` (#38733).
+    var diffLines: [DiffText.Line]? = nil
     /// The bar's title: Tool Output, or what the text is (a card's command: its tool's name).
     var title: String = String(localized: "Tool Output")
     @Environment(\.dismiss) private var dismiss
     @State private var text: String?
+    @State private var attributed: NSAttributedString?
     @State private var error: String?
 
     init(itemID: String, load: ((String) async throws -> String)?) {
@@ -1099,10 +1102,20 @@ struct FullOutputSheet: View {
         _text = State(initialValue: text)
     }
 
+    /// Oversized diff rendered with GitPane's `DiffText.attributed` inside two-axis `MonoTextView` (#38733).
+    init(diffLines: [DiffText.Line], title: String = String(localized: "What changed")) {
+        itemID = ""
+        load = nil
+        self.diffLines = diffLines
+        self.title = title
+    }
+
     var body: some View {
         NavigationStack {
             Group {
-                if let text {
+                if let attributed {
+                    MonoTextView(text: attributed, inset: UIEdgeInsets(top: 6, left: 0, bottom: 6, right: 12))
+                } else if let text {
                     // Every line read whole: long ones wrap (#6605); cut at the edge they did not say they scrolled.
                     MonoTextView(text: MonoText.plain(text, color: .label, size: 12), wraps: true)
                 } else if let error {
@@ -1125,6 +1138,20 @@ struct FullOutputSheet: View {
             }
         }
         .task {
+            if let diffLines {
+                if attributed == nil {
+                    attributed = DiffText.attributed(diffLines)
+                    text = diffLines.map { line in
+                        switch line.kind {
+                        case .add: "+" + line.text
+                        case .del: "-" + line.text
+                        case .context: " " + line.text
+                        case .hunk, .info: line.text
+                        }
+                    }.joined(separator: "\n")
+                }
+                return
+            }
             guard text == nil, let load else { return }
             do { text = try await load(itemID) } catch { if let msg = error.shown { self.error = msg } }
             #if DEBUG
@@ -1148,7 +1175,7 @@ struct DiffFileHeader: View {
 
     var body: some View {
         let header = HStack(spacing: Theme.Space.sm) {
-            ThemedIcon(FileViewer.symbol(for: path)).font(Theme.Font.label).foregroundStyle(.secondary)
+            ThemedIcon(FileViewer.symbol(for: path)).font(Theme.Font.label).foregroundStyle(FileGlyph(path).tint ?? Color.secondary)
             Text((path as NSString).lastPathComponent).font(Theme.Font.captionStrong).foregroundStyle(.primary).lineLimit(1)
                 .layoutPriority(1) // the folder gives way first: at the largest sizes the two cut each other to a letter
             Text((path as NSString).deletingLastPathComponent).font(Theme.Font.caption).foregroundStyle(.secondary)
@@ -1290,6 +1317,10 @@ nonisolated enum ToolDiffMemo {
 }
 
 struct DiffView: View {
+    /// Maximum lines expanded inline inside a chat row; larger diffs open in a two-axis `MonoTextView` sheet
+    /// so tapping Show All never lays out thousands of eager SwiftUI rows on the main thread (#38733).
+    static let inlineExpandLimit = 200
+
     var lines: [DiffText.Line]
     /// Until Show All (`ToolDiffMemo.Content.short`), at most `maxLines` of it.
     var short: [DiffText.Line]
@@ -1301,6 +1332,7 @@ struct DiffView: View {
     var pinKey: String
     @Environment(\.chatPin) private var pin
     @State private var full = false
+    @State private var showFullSheet = false
     @State private var moreRight = false
 
     /// Old and new text compared (`LineDiff`): unchanged lines as context, a stretch of more than a few of them folded
@@ -1325,7 +1357,8 @@ struct DiffView: View {
     }
 
     var body: some View {
-        let shown = full ? lines : Array(short.prefix(maxLines))
+        let usesSheet = lines.count > Self.inlineExpandLimit
+        let shown = (full && !usesSheet) ? lines : Array(short.prefix(maxLines))
         // Something is left out: lines past the cap, or a folded stretch (folding always takes away a row).
         let clipped = shown.count < lines.count
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
@@ -1348,16 +1381,23 @@ struct DiffView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Theme.codeBackground)
             .clipShape(.rect(cornerRadius: Theme.Radius.control, style: .continuous))
-            if clipped || full {
+            if clipped || (full && !usesSheet) {
                 // Held in place: the rows it adds would push the diff's top, and the call's head above it, up under the
                 // top bar of the upside-down chat (docs/lessons/ios.md, "Every expander inside a chat row needs the pin").
                 // Show All N Lines / Show Less (3.10.1 `.all`, #23900).
-                DisclosureButton(kind: .all(lines.count, unit: .lines), open: full, identifier: "diff-block.fold") {
-                    toggleInPlace(pin, pinKey, animation: Theme.Motion.standard, closing: full) { full.toggle() }
+                DisclosureButton(kind: .all(lines.count, unit: .lines), open: usesSheet ? false : full, identifier: "diff-block.fold") {
+                    if usesSheet {
+                        showFullSheet = true
+                    } else {
+                        toggleInPlace(pin, pinKey, animation: Theme.Motion.standard, closing: full) { full.toggle() }
+                    }
                 }
             }
         }
         .chatPinned(pinKey)
+        .sheet(isPresented: $showFullSheet) {
+            FullOutputSheet(diffLines: lines)
+        }
     }
 
     private func line(_ l: DiffText.Line) -> some View {
@@ -1404,18 +1444,20 @@ struct TodoList: View {
         }
     }
 
-    /// Persona' own: a check, a dotted ring or an empty one, the finished ones struck through.
+    /// Keep completed steps readable when reviewing the plan.
     private var checklist: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
             ForEach(Array(todos.enumerated()), id: \.offset) { _, t in
                 let status = t["status"]?.string ?? "pending"
-                HStack(alignment: .top, spacing: Theme.Space.s) {
-                    ThemedIcon(status == "completed" ? Theme.Icon.successFilled : status == "in_progress" ? "circle.dotted.circle" : Theme.Icon.unchecked)
-                        .foregroundStyle(status == "completed" ? Theme.positive : status == "in_progress" ? Theme.busy : .secondary)
-                    Text(status == "in_progress" ? (t["activeForm"]?.string ?? t["content"]?.string ?? "") : (t["content"]?.string ?? ""))
-                        .font(Theme.Font.caption)
-                        .strikethrough(status == "completed", color: .secondary)
-                        .foregroundStyle(status == "completed" ? .secondary : .primary)
+                let active = status == "in_progress"
+                let done = status == "completed"
+                let content = t["content"]?.string ?? ""
+                HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
+                    ThemedIcon(done ? Theme.Icon.successFilled : active ? Theme.Icon.inProgress : Theme.Icon.unchecked)
+                        .foregroundStyle(done ? Theme.positive : active ? Theme.busy : .secondary)
+                    Text(active ? t["activeForm"]?.string ?? content : content)
+                        .font(active ? Theme.Font.secondaryMedium : Theme.Font.secondary)
+                        .foregroundStyle(Color.primary.opacity(active ? 1 : done ? 0.78 : 0.48))
                 }
             }
         }
@@ -1453,7 +1495,12 @@ enum PlanProgress {
         return ""
     }
 
-    /// "Step 3 of 4 · Make both sizes' layouts", the step it is on after how far along; once all are done, that alone.
+    /// A finished checklist can still be followed by more tools in the same turn.
+    static func timeline(_ plan: ChatPlan) -> String {
+        plan.allDone ? String(localized: "\(plan.done)/\(plan.total)") : summary(plan)
+    }
+
+    /// Keep the active step beside the count when available.
     static func summary(_ plan: ChatPlan) -> String {
         [text(plan), plan.allDone ? nil : plan.current].compactMap { $0 }.joined(separator: " · ")
     }

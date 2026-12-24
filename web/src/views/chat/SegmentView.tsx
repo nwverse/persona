@@ -557,7 +557,7 @@ export const SegmentView = memo(function SegmentView({
    *  it as a chip while the exchange runs, or once it was cut short (PlanCard.tsx PlanHead). */
   plan?: LatestPlan;
 }) {
-  const { preparingWindow, subagents, tasks, scope, workflowCalls = NO_WORKFLOW_CALLS, lineStyle, collaborationRoles: rolesOn, manager, closeoutSegment, children } = useChatContext();
+  const { watchSegment, preparingWindow, subagents, tasks, scope, workflowCalls = NO_WORKFLOW_CALLS, lineStyle, collaborationRoles: rolesOn, manager, closeoutSegment, children } = useChatContext();
   const processBlocks = useMessageProcessBlocks();
   const turnDone = !live && !seg.turnContinues;
   const showFinishedDetails = turnDone && !trace;
@@ -587,15 +587,26 @@ export const SegmentView = memo(function SegmentView({
   }, [mid, sid, scope, expandFold, subagents, tasks, live, turnDone, seg.id, workflowCalls, trace, lineStyle, rolesOn, manager, plan, seg.cut, liveLabel]);
   const identity = segmentIdentity(seg);
   const resolvedLineId = lineId ?? identity;
-  const workOpen = useWorkGroupExpansion(live || seg.cut ? `${scope}${turnWorkId(identity)}` : undefined, live);
+  const workIdentity = processBlocks.combineThinkingAndWork ? identity : `${identity}:work`;
+  const workOpen = useWorkGroupExpansion(live || seg.cut ? `${scope}${turnWorkId(workIdentity)}` : undefined, live);
   const wasLive = useRef(live);
   if (live) wasLive.current = true;
   const workAnswer = useRef<HTMLDivElement>(null);
   const replyAnswer = useRef<HTMLDivElement>(null);
   const last = steps.findLast((s) => s.kind !== "thinking" || Boolean(s.item.text?.trim()));
+  const lastText = steps.findLast((s): s is Extract<Step, { kind: "text" }> => s.kind === "text" && Boolean(s.item.text?.trim()));
+  const streamingDuplicatesLastText =
+    incomingStreaming !== undefined &&
+    Boolean(incomingStreaming.trim()) &&
+    lastText !== undefined &&
+    lastText.item.text?.trim() === incomingStreaming.trim();
   // A finished segment that already holds its persisted non-narration final reply must never let a
   // stale streaming/ended preview retire that final answer into the collapsed work group.
-  const streaming = !live && last?.kind === "text" && !last.item.narration ? undefined : incomingStreaming;
+  // Likewise, a stale live preview that matches the latest persisted narration step must not render
+  // a second copy below the expanded work timeline.
+  const streaming = (!live && last?.kind === "text" && !last.item.narration) || streamingDuplicatesLastText
+    ? undefined
+    : incomingStreaming;
   const newWords = streaming !== undefined && (last?.kind !== "text" || last.item.text?.trimEnd() !== streaming.trimEnd());
   const nodes = useMemo(
     () => workBlocks(steps, { live, turnStart, streaming: newWords, identity, interrupted: seg.cut, collaborationRoles, isOpen: (g) => workOpen ?? inOpenedFold(scope, g.seq) }),
@@ -767,7 +778,7 @@ export const SegmentView = memo(function SegmentView({
     </Fragment>
   );
   return (
-    <section className="flex flex-col gap-3.5" style={{ "--seg-est": `${estimate}px` } as CSSProperties} data-segment data-segment-identity={identity} data-comment-turn={seg.user?.id}>
+    <section ref={watchSegment} className="flex flex-col gap-3.5" style={{ "--seg-est": `${estimate}px` } as CSSProperties} data-segment data-segment-identity={identity} data-comment-turn={seg.user?.id}>
       {mounted ? (
         internalReview ? (
           <div data-internal-card-review={internalReview.source} className="rounded-control border border-line bg-inset/60 px-3 py-2">

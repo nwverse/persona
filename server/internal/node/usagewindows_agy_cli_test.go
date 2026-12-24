@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/agy"
-	"github.com/nwverse/persona/server/internal/agentexec/agy/usagedir"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/usagedir"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -24,18 +24,6 @@ const agyUsageCLISample = `{"status":"SUCCESS","command":{"name":"usage","data":
 	`{"name":"Claude and GPT models","buckets":[` +
 	`{"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},` +
 	`{"id":"3p-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}`
-
-func agyWindowSummary(windows []proto.UsageWindow) []string {
-	var out []string
-	for _, w := range windows {
-		reset := "open"
-		if w.ResetsAt != nil {
-			reset = w.ResetsAt.Format(time.RFC3339)
-		}
-		out = append(out, w.Label+"|"+w.Model+"|"+strconv.FormatFloat(w.UsedPercent, 'f', 3, 64)+"|"+reset)
-	}
-	return out
-}
 
 func TestProbeAgyWrapperUsageCLIProcess(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -108,13 +96,13 @@ func TestProbeAgyWrapperUsagePrefersCLIWithCachedIdentity(t *testing.T) {
 	oldCLI, oldACP, oldNow := agyUsageCLIProbe, agyUsageACPProbe, agyUsageNow
 	t.Cleanup(func() {
 		agyUsageCLIProbe, agyUsageACPProbe, agyUsageNow = oldCLI, oldACP, oldNow
-		agyWrapperState.reset()
+		agyWrapperState.Reset()
 	})
-	agyWrapperState.reset()
+	agyWrapperState.Reset()
 	now := time.Date(2026, 12, 4, 8, 0, 0, 0, time.UTC)
 	agyUsageNow = func() time.Time { return now }
 	window := []proto.UsageWindow{{Label: "5h", WindowMinutes: 300, UsedPercent: 25}}
-	identity := agyUserIdentity{name: "a@example.com", plan: "Google AI Ultra", accountKey: agyAccountKey("a@example.com")}
+	identity := agyUserIdentity{Name: "a@example.com", Plan: "Google AI Ultra", AccountKey: agyAccountKey("a@example.com")}
 
 	var calls []string
 	cliResult, acpWorks, statusWorks := agyUsageCLIRead, true, true
@@ -134,14 +122,17 @@ func TestProbeAgyWrapperUsagePrefersCLIWithCachedIdentity(t *testing.T) {
 		if !statusWorks {
 			return account, agyUserIdentity{}, false
 		}
-		account.Name, account.Plan, account.AccountKey = identity.plan, identity.plan, identity.accountKey
-		account.AccountLabel = identity.name
+		account.Name, account.Plan, account.AccountKey = identity.Plan, identity.Plan, identity.AccountKey
+		account.AccountLabel = identity.Name
 		return account, identity, true
 	}
+	target := agyUsageLauncher{name: "agy-a", path: "/bin/agy-a"}
+	source := target.sourceKey()
+	var kept map[string]proto.UsageNodeAccount
 	round := func(name string, wantCalls string, wantName string) {
 		t.Helper()
 		calls = nil
-		account := probeAgyWrapperUsage(t.Context(), agyUsageLauncher{name: "agy-a", path: "/bin/agy-a"})
+		account := probeAgyWrapperUsage(t.Context(), target)
 		if got := strings.Join(calls, ","); got != wantCalls {
 			t.Errorf("%s: calls %q, want %q", name, got, wantCalls)
 		}
@@ -151,6 +142,10 @@ func TestProbeAgyWrapperUsagePrefersCLIWithCachedIdentity(t *testing.T) {
 			}
 			return
 		}
+		kept = mergeUsage(kept, map[string]proto.UsageNodeAccount{source: account}, now)
+		if got := kept[source]; got.AccountKey != account.AccountKey || got.AccountLabel != account.AccountLabel || got.Plan != account.Plan || !got.SampledAt.Equal(now) {
+			t.Errorf("%s: merged reading changed identity or time: %+v", name, got)
+		}
 		wantLabel, wantTitle := wantName, account.Plan
 		if wantName == "Antigravity" {
 			wantLabel, wantTitle = "", "Antigravity"
@@ -158,7 +153,7 @@ func TestProbeAgyWrapperUsagePrefersCLIWithCachedIdentity(t *testing.T) {
 		if len(account.Windows) != 1 || account.AccountLabel != wantLabel || account.Name != wantTitle {
 			t.Errorf("%s: account %+v, want name %q", name, account, wantName)
 		}
-		if wantName == identity.name && (account.AccountKey != identity.accountKey || account.Plan != identity.plan) {
+		if wantName == identity.Name && (account.AccountKey != identity.AccountKey || account.Plan != identity.Plan) {
 			t.Errorf("%s: identity not kept: %+v", name, account)
 		}
 		if wantName == "Antigravity" && (account.AccountKey != "" || account.Plan != "") {
@@ -166,42 +161,44 @@ func TestProbeAgyWrapperUsagePrefersCLIWithCachedIdentity(t *testing.T) {
 		}
 	}
 
-	round("first read learns the account through ACP", "acp", identity.name)
-	round("next read uses the subcommand with the cached account", "cli", identity.name)
+	round("first read learns the account through ACP", "acp", identity.Name)
+	round("next read uses the subcommand with the cached account", "cli", identity.Name)
 	now = now.Add(agyWrapperIdentityTTL - time.Minute)
-	round("still fresh", "cli", identity.name)
+	round("still fresh", "cli", identity.Name)
 	now = now.Add(2 * time.Minute)
-	round("a due account is re-read through ACP", "acp", identity.name)
+	round("a due account is re-read through ACP", "acp", identity.Name)
 
 	cliResult = agyUsageCLIFailed
-	round("a failed subcommand falls back to ACP the same round", "cli,acp", identity.name)
-	round("a failed subcommand is not remembered as unsupported", "cli,acp", identity.name)
+	round("a failed subcommand falls back to ACP the same round", "cli,acp", identity.Name)
+	round("a failed subcommand is not remembered as unsupported", "cli,acp", identity.Name)
 
 	cliResult = agyUsageCLIUnsupported
-	round("an old agy falls back to ACP", "cli,acp", identity.name)
-	round("an old agy is not asked again", "acp", identity.name)
+	round("an old agy falls back to ACP", "cli,acp", identity.Name)
+	round("an old agy is not asked again", "acp", identity.Name)
 	now = now.Add(agyUsageCLIRetry)
 	cliResult = agyUsageCLIRead
-	round("after a day the account is due first", "acp", identity.name)
-	round("and the subcommand is tried again", "cli", identity.name)
+	round("after a day the account is due first", "acp", identity.Name)
+	round("and the subcommand is tried again", "cli", identity.Name)
 
-	// ACP without an account: the identity is retried after agyWrapperIdentityRetry, the subcommand reads meanwhile.
-	agyWrapperState.reset()
+	// Anonymous readings after expiry cannot renew the last confirmed identity.
+	now = now.Add(agyWrapperIdentityTTL + time.Minute)
 	statusWorks = false
 	round("ACP quota without an account", "acp", "Antigravity")
+	now = now.Add(time.Minute)
 	round("anonymous subcommand reads until the retry", "cli", "Antigravity")
 	now = now.Add(agyWrapperIdentityRetry)
 	statusWorks = true
-	round("the account is read again", "acp", identity.name)
+	round("the account is read again", "acp", identity.Name)
 
 	// A broken ACP worker on a new agy: the subcommand still reports the quota, without an account.
-	agyWrapperState.reset()
+	agyWrapperState.Reset()
+	now = now.Add(time.Minute)
 	acpWorks = false
 	round("ACP failure falls back to the subcommand", "acp,cli", "Antigravity")
 	round("subcommand only until the retry", "cli", "Antigravity")
 
 	// Both broken on an old agy: one ACP start per round after the first.
-	agyWrapperState.reset()
+	agyWrapperState.Reset()
 	cliResult = agyUsageCLIUnsupported
 	round("old agy with a failing ACP", "acp,cli", "")
 	now = now.Add(agyWrapperIdentityRetry)
@@ -212,16 +209,16 @@ func TestProbeAgyWrapperUsageInvalidatesIdentityOnEmptyOrFailure(t *testing.T) {
 	oldCLI, oldACP, oldNow := agyUsageCLIProbe, agyUsageACPProbe, agyUsageNow
 	t.Cleanup(func() {
 		agyUsageCLIProbe, agyUsageACPProbe, agyUsageNow = oldCLI, oldACP, oldNow
-		agyWrapperState.reset()
+		agyWrapperState.Reset()
 	})
 
 	launcher := agyUsageLauncher{name: "agy-a", path: "/bin/agy-a"}
-	idA := agyUserIdentity{name: "a@example.com", plan: "Pro", accountKey: agyAccountKey("a@example.com")}
-	idB := agyUserIdentity{name: "b@example.com", plan: "Ultra", accountKey: agyAccountKey("b@example.com")}
+	idA := agyUserIdentity{Name: "a@example.com", Plan: "Pro", AccountKey: agyAccountKey("a@example.com")}
+	idB := agyUserIdentity{Name: "b@example.com", Plan: "Ultra", AccountKey: agyAccountKey("b@example.com")}
 	window := []proto.UsageWindow{{Label: "5h", WindowMinutes: 300, UsedPercent: 25}}
 
 	t.Run("CLI empty windows invalidates cached identity for next recovery", func(t *testing.T) {
-		agyWrapperState.reset()
+		agyWrapperState.Reset()
 		now := time.Date(2026, 12, 4, 8, 0, 0, 0, time.UTC)
 		agyUsageNow = func() time.Time { return now }
 
@@ -237,14 +234,14 @@ func TestProbeAgyWrapperUsageInvalidatesIdentityOnEmptyOrFailure(t *testing.T) {
 		agyUsageACPProbe = func(context.Context, agyUsageLauncher) (proto.UsageNodeAccount, agyUserIdentity, bool) {
 			calls = append(calls, "acp")
 			return proto.UsageNodeAccount{
-				UsageAccount: proto.UsageAccount{Provider: agyAgent, Name: acpID.name, Plan: acpID.plan, SampledAt: now, Windows: window},
-				AccountKey:   acpID.accountKey,
+				UsageAccount: proto.UsageAccount{Provider: agyAgent, Name: acpID.Name, Plan: acpID.Plan, SampledAt: now, Windows: window},
+				AccountKey:   acpID.AccountKey,
 			}, acpID, true
 		}
 
 		// Prime cached identity a@example.com via ACP.
 		account := probeAgyWrapperUsage(t.Context(), launcher)
-		if strings.Join(calls, ",") != "acp" || account.Name != idA.name {
+		if strings.Join(calls, ",") != "acp" || account.Name != idA.Name {
 			t.Fatalf("prime: calls=%v account=%+v", calls, account)
 		}
 
@@ -262,13 +259,13 @@ func TestProbeAgyWrapperUsageInvalidatesIdentityOnEmptyOrFailure(t *testing.T) {
 		cliWindows = window
 		acpID = idB
 		account = probeAgyWrapperUsage(t.Context(), launcher)
-		if strings.Join(calls, ",") != "acp" || account.Name != idB.name || account.AccountKey != idB.accountKey {
+		if strings.Join(calls, ",") != "acp" || account.Name != idB.Name || account.AccountKey != idB.AccountKey {
 			t.Fatalf("recovery after empty CLI: calls=%v account=%+v", calls, account)
 		}
 	})
 
 	t.Run("CLI failure followed by ACP failure invalidates cached identity", func(t *testing.T) {
-		agyWrapperState.reset()
+		agyWrapperState.Reset()
 		now := time.Date(2026, 12, 4, 8, 0, 0, 0, time.UTC)
 		agyUsageNow = func() time.Time { return now }
 
@@ -291,8 +288,8 @@ func TestProbeAgyWrapperUsageInvalidatesIdentityOnEmptyOrFailure(t *testing.T) {
 				return proto.UsageNodeAccount{}, agyUserIdentity{}, false
 			}
 			return proto.UsageNodeAccount{
-				UsageAccount: proto.UsageAccount{Provider: agyAgent, Name: acpID.name, Plan: acpID.plan, SampledAt: now, Windows: window},
-				AccountKey:   acpID.accountKey,
+				UsageAccount: proto.UsageAccount{Provider: agyAgent, Name: acpID.Name, Plan: acpID.Plan, SampledAt: now, Windows: window},
+				AccountKey:   acpID.AccountKey,
 			}, acpID, true
 		}
 
@@ -312,13 +309,13 @@ func TestProbeAgyWrapperUsageInvalidatesIdentityOnEmptyOrFailure(t *testing.T) {
 		acpWorks = true
 		acpID = idB
 		account = probeAgyWrapperUsage(t.Context(), launcher)
-		if strings.Join(calls, ",") != "acp" || account.Name != idB.name || account.AccountKey != idB.accountKey {
+		if strings.Join(calls, ",") != "acp" || account.Name != idB.Name || account.AccountKey != idB.AccountKey {
 			t.Fatalf("recovery after failure: calls=%v account=%+v", calls, account)
 		}
 	})
 
 	t.Run("ACP failure followed by empty CLI invalidates identity rather than caching retry", func(t *testing.T) {
-		agyWrapperState.reset()
+		agyWrapperState.Reset()
 		now := time.Date(2026, 12, 4, 8, 0, 0, 0, time.UTC)
 		agyUsageNow = func() time.Time { return now }
 
@@ -337,8 +334,8 @@ func TestProbeAgyWrapperUsageInvalidatesIdentityOnEmptyOrFailure(t *testing.T) {
 				return proto.UsageNodeAccount{}, agyUserIdentity{}, false
 			}
 			return proto.UsageNodeAccount{
-				UsageAccount: proto.UsageAccount{Provider: agyAgent, Name: idB.name, Plan: idB.plan, SampledAt: now, Windows: window},
-				AccountKey:   idB.accountKey,
+				UsageAccount: proto.UsageAccount{Provider: agyAgent, Name: idB.Name, Plan: idB.Plan, SampledAt: now, Windows: window},
+				AccountKey:   idB.AccountKey,
 			}, idB, true
 		}
 
@@ -352,7 +349,7 @@ func TestProbeAgyWrapperUsageInvalidatesIdentityOnEmptyOrFailure(t *testing.T) {
 		acpWorks = true
 		cliWindows = window
 		account = probeAgyWrapperUsage(t.Context(), launcher)
-		if strings.Join(calls, ",") != "acp" || account.Name != idB.name || account.AccountKey != idB.accountKey {
+		if strings.Join(calls, ",") != "acp" || account.Name != idB.Name || account.AccountKey != idB.AccountKey {
 			t.Fatalf("recovery: calls=%v account=%+v", calls, account)
 		}
 	})
@@ -379,7 +376,7 @@ dd if=/dev/zero bs=1024 count=1050 2>/dev/null | tr '\0' 'x'
 
 // The monotonic-clock TTL cache state machine that backs
 // TestCachedAgyUserStatusRefreshesOnBackwardClockStep moved to
-// agentexec/usagequota/orchestrator (IdentityCache) with a fake loader in
+// node/agentexec/usagequota/orchestrator (IdentityCache) with a fake loader in
 // identity_cache_rules_test.go (W10-1b4, #33387); the root global cache stays
 // for the Node-coupled agy suites below and delegates its freshness edge to
 // usagequota.Fresh.
@@ -390,8 +387,8 @@ func TestProbeAgyWrapperUsageCLIReadsOnTheUsageOnlyDirectory(t *testing.T) {
 		t.Skip("POSIX shell fixture and links")
 	}
 	oldNow := agyUsageNow
-	t.Cleanup(func() { agyUsageNow = oldNow; agyWrapperState.reset() })
-	agyWrapperState.reset()
+	t.Cleanup(func() { agyUsageNow = oldNow; agyWrapperState.Reset() })
+	agyWrapperState.Reset()
 	agyUsageNow = func() time.Time { return time.Date(2026, 12, 4, 8, 0, 0, 0, time.UTC) }
 	dir, source := t.TempDir(), filepath.Join(t.TempDir(), ".gemini")
 	token, calls := filepath.Join(source, "antigravity-cli", agy.LegacyTokenFile), filepath.Join(dir, "calls")

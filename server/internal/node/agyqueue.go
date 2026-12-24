@@ -2,11 +2,10 @@ package node
 
 import (
 	"context"
-	"slices"
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 )
 
@@ -14,6 +13,9 @@ import (
 // `<preview>... (alt+m to send immediately)` without writing USER_INPUT to transcript.jsonl until consumed (#14871).
 // agyQueues tracks both full prompts sent through Persona while busy (until consumed in transcript.jsonl or idle) and
 // previews read off busy agy panes so Session.Queued stays populated and deduplicated.
+//
+// The queue map and its mutex stay on the node (white-box tests construct and inspect the records directly); the
+// bookkeeping state machine lives in agentexec/agy/queuebook.go behind the QueueBook port.
 
 // agyQueuePollEvery is how often a busy agy pane's screen is read in the background for queued lines. Tests shorten it.
 var agyQueuePollEvery = 2 * time.Second
@@ -24,6 +26,9 @@ type agyQueuedItem struct {
 	watch *agySendWatch
 	at    time.Time
 }
+
+// Text implements agy.QueueBookItem.
+func (i *agyQueuedItem) Text() string { return i.text }
 
 type agyPaneQueue struct {
 	session      string
@@ -43,10 +48,106 @@ func (p *agyPaneQueue) matchesConversation(conversation string) bool {
 	return conversation == "" || p.conversation == "" || p.conversation == conversation
 }
 
+// MatchesConversation implements agy.QueueBookPane.
+func (p *agyPaneQueue) MatchesConversation(conversation string) bool {
+	return p.matchesConversation(conversation)
+}
+
+// agyQueueSession adapts the pane record to agy.QueueBookPane.
+func (p *agyPaneQueue) Session() string { return p.session }
+
+// SetSession adapts the pane record to agy.QueueBookPane.
+func (p *agyPaneQueue) SetSession(id string) { p.session = id }
+
+// Conversation adapts the pane record to agy.QueueBookPane.
+func (p *agyPaneQueue) Conversation() string { return p.conversation }
+
+// SetConversation adapts the pane record to agy.QueueBookPane.
+func (p *agyPaneQueue) SetConversation(conversation string) { p.conversation = conversation }
+
+// Tracked adapts the pane record to agy.QueueBookPane.
+func (p *agyPaneQueue) Tracked() []agy.QueueBookItem {
+	items := make([]agy.QueueBookItem, len(p.tracked))
+	for i, item := range p.tracked {
+		items[i] = item
+	}
+	return items
+}
+
+// SetTracked adapts the pane record to agy.QueueBookPane.
+func (p *agyPaneQueue) SetTracked(items []agy.QueueBookItem) {
+	tracked := make([]*agyQueuedItem, len(items))
+	for i, item := range items {
+		tracked[i] = item.(*agyQueuedItem)
+	}
+	p.tracked = tracked
+}
+
+// ScreenQueued adapts the pane record to agy.QueueBookPane.
+func (p *agyPaneQueue) ScreenQueued() []string { return p.screenQueued }
+
+// SetScreenQueued adapts the pane record to agy.QueueBookPane.
+func (p *agyPaneQueue) SetScreenQueued(lines []string) { p.screenQueued = lines }
+
+// ScreenAt adapts the pane record to agy.QueueBookPane.
+func (p *agyPaneQueue) ScreenAt() time.Time { return p.screenAt }
+
+// SetScreenAt adapts the pane record to agy.QueueBookPane.
+func (p *agyPaneQueue) SetScreenAt(at time.Time) { p.screenAt = at }
+
+// ScreenGen adapts the pane record to agy.QueueBookPane.
+func (p *agyPaneQueue) ScreenGen() uint64 { return p.screenGen }
+
+// SetScreenGen adapts the pane record to agy.QueueBookPane.
+func (p *agyPaneQueue) SetScreenGen(gen uint64) { p.screenGen = gen }
+
+// Reading adapts the pane record to agy.QueueBookPane.
+func (p *agyPaneQueue) Reading() bool { return p.reading }
+
+// SetReading adapts the pane record to agy.QueueBookPane.
+func (p *agyPaneQueue) SetReading(reading bool) { p.reading = reading }
+
+// Repoll adapts the pane record to agy.QueueBookPane.
+func (p *agyPaneQueue) Repoll() bool { return p.repoll }
+
+// SetRepoll adapts the pane record to agy.QueueBookPane.
+func (p *agyPaneQueue) SetRepoll(repoll bool) { p.repoll = repoll }
+
 type agyQueues struct {
 	mu     sync.Mutex
 	byPane map[string]*agyPaneQueue
 }
+
+// Lock implements agy.QueueBook.
+func (q *agyQueues) Lock() { q.mu.Lock() }
+
+// Unlock implements agy.QueueBook.
+func (q *agyQueues) Unlock() { q.mu.Unlock() }
+
+// PaneLocked implements agy.QueueBook.
+func (q *agyQueues) PaneLocked(pane, id, conversation string) agy.QueueBookPane {
+	return q.paneQueueLocked(pane, id, conversation)
+}
+
+// CurrentPane implements agy.QueueBook.
+func (q *agyQueues) CurrentPane(pane string) agy.QueueBookPane {
+	p := q.byPane[pane]
+	if p == nil {
+		return nil
+	}
+	return p
+}
+
+// EachPane implements agy.QueueBook. The callback may delete entries (Go allows
+// deleting the current map key during a range).
+func (q *agyQueues) EachPane(yield func(pane string, p agy.QueueBookPane)) {
+	for pane, p := range q.byPane {
+		yield(pane, p)
+	}
+}
+
+// DeletePane implements agy.QueueBook.
+func (q *agyQueues) DeletePane(pane string) { delete(q.byPane, pane) }
 
 func (q *agyQueues) paneQueueLocked(pane, id, conversation string) *agyPaneQueue {
 	if q.byPane == nil {
@@ -65,13 +166,40 @@ func (q *agyQueues) paneQueueLocked(pane, id, conversation string) *agyPaneQueue
 	return p
 }
 
-// agyPreviewMatchesText reports whether a TUI queue preview (possibly truncated with "..." or "…") represents fullText.
-func agyPreviewMatchesText(preview, fullText string) bool {
-	return agy.PreviewMatchesText(preview, fullText)
+// agyQueueBookDeps binds the node watch factory, screen reader and notify
+// helper into the queue bookkeeping engine.
+func (n *Node) agyQueueBookDeps() agy.QueueBookDeps {
+	return agy.QueueBookDeps{
+		Now:        time.Now,
+		PollEvery:  func() time.Duration { return agyQueuePollEvery },
+		CheckWatch: n.agyQueueCheckWatch,
+		NewItem: func(text string, watch any, at time.Time) agy.QueueBookItem {
+			return &agyQueuedItem{text: text, watch: watch.(*agySendWatch), at: at}
+		},
+		ReadPane: func(ctx context.Context, pane string) (string, error) {
+			return n.readPane(ctx, pane, "visible", 80)
+		},
+		ParseLines: nodekit.ParseAgyQueuedLines,
+		Notify:     func() { _ = n.notifySessionsSoon() },
+	}
 }
 
-func agyScreenShowsQueued(lines []string, text string, beforeCount int) bool {
-	return agy.ScreenShowsQueued(lines, text, beforeCount)
+// agyQueueCheckWatch locks the item's watch and reports whether its prompt was
+// consumed in the transcript. The lock and watch mutation stay identical to the
+// historical inlined body; white-box tests hold the same item mutex.
+func (n *Node) agyQueueCheckWatch(item agy.QueueBookItem, id, pane string) bool {
+	it := item.(*agyQueuedItem)
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	if it.watch == nil {
+		if w := n.watchAgySend(id, pane, it.text, it.at); w != nil {
+			w.off, w.info, w.rest = 0, nil, nil
+			w.requireTime = true
+			it.watch = w
+		}
+	}
+	done := it.watch != nil && (it.watch.lost || it.watch.took() || it.watch.lost)
+	return done
 }
 
 // recordAgyQueued records a prompt accepted into agy's TUI queue while busy.
@@ -79,22 +207,7 @@ func (n *Node) recordAgyQueued(id, pane, text string, watch *agySendWatch, scree
 	if pane == "" {
 		return
 	}
-	conv := n.agyConversation(id, pane)
-	q := &n.agyQueues
-	q.mu.Lock()
-	p := q.paneQueueLocked(pane, id, conv)
-	p.tracked = append(p.tracked, &agyQueuedItem{
-		text:  text,
-		watch: watch,
-		at:    time.Now(),
-	})
-	if screenLines != nil {
-		p.screenQueued = slices.Clone(screenLines)
-		p.screenAt = time.Now()
-		p.screenGen++
-		p.repoll = false
-	}
-	q.mu.Unlock()
+	agy.QueueBookRecord(n.agyQueueBookDeps(), &n.agyQueues, pane, id, n.agyConversation(id, pane), text, watch, screenLines)
 }
 
 // agyQueuedFor returns the currently queued messages for a busy agy pane, pruning any tracked prompts already consumed
@@ -103,133 +216,11 @@ func (n *Node) agyQueuedFor(id, pane string) []string {
 	if pane == "" {
 		return nil
 	}
-	conv := n.agyConversation(id, pane)
-	q := &n.agyQueues
-	q.mu.Lock()
-	p := q.paneQueueLocked(pane, id, conv)
-	trackedSnap := slices.Clone(p.tracked)
-	q.mu.Unlock()
-
-	// Check transcript consumption outside q.mu because watch.took reads the transcript file.
-	var consumed []*agyQueuedItem
-	for _, item := range trackedSnap {
-		item.mu.Lock()
-		if item.watch == nil {
-			if w := n.watchAgySend(id, pane, item.text, item.at); w != nil {
-				w.off, w.info, w.rest = 0, nil, nil
-				w.requireTime = true
-				item.watch = w
-			}
-		}
-		done := item.watch != nil && (item.watch.lost || item.watch.took() || item.watch.lost)
-		item.mu.Unlock()
-		if done {
-			consumed = append(consumed, item)
-		}
-	}
-
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	cur := q.byPane[pane]
-	if cur != p {
-		if cur != nil && cur.matchesConversation(conv) {
-			return combineAgyQueued(cur.tracked, cur.screenQueued)
-		}
-		return nil
-	}
-	needPollNow := false
-	if len(consumed) > 0 {
-		consumedSet := make(map[*agyQueuedItem]bool, len(consumed))
-		for _, item := range consumed {
-			consumedSet[item] = true
-		}
-		kept := p.tracked[:0]
-		var removed []*agyQueuedItem
-		for _, item := range p.tracked {
-			if consumedSet[item] {
-				removed = append(removed, item)
-			} else {
-				kept = append(kept, item)
-			}
-		}
-		clear(p.tracked[len(kept):])
-		p.tracked = kept
-		if len(removed) > 0 {
-			// Drop matching stale screen previews immediately so a consumed prompt does not flash back before the next poll.
-			if len(p.screenQueued) > 0 {
-				for _, item := range removed {
-					for i, preview := range p.screenQueued {
-						if agyPreviewMatchesText(preview, item.text) {
-							p.screenQueued = slices.Delete(p.screenQueued, i, i+1)
-							break
-						}
-					}
-				}
-			}
-			p.screenGen++
-			needPollNow = true
-		}
-	}
-
-	if needPollNow && p.reading {
-		p.repoll = true
-	}
-	if !p.reading && (needPollNow || p.screenAt.IsZero() || time.Since(p.screenAt) >= agyQueuePollEvery) {
-		p.reading = true
-		p.repoll = false
-		p.screenAt = time.Now()
-		gen := p.screenGen
-		go n.pollAgyPaneQueue(pane, p, gen)
-	}
-	return combineAgyQueued(p.tracked, p.screenQueued)
-}
-
-func combineAgyQueued(tracked []*agyQueuedItem, screenQueued []string) []string {
-	texts := make([]string, len(tracked))
-	for i, item := range tracked {
-		texts[i] = item.text
-	}
-	return agy.CombineQueued(texts, screenQueued)
+	return agy.QueueBookItemsFor(n.agyQueueBookDeps(), &n.agyQueues, pane, id, n.agyConversation(id, pane))
 }
 
 func (n *Node) pollAgyPaneQueue(pane string, p *agyPaneQueue, gen uint64) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	screen, err := n.readPane(ctx, pane, "visible", 80)
-	cancel()
-
-	var lines []string
-	if err == nil {
-		lines = nodekit.ParseAgyQueuedLines(screen)
-	}
-
-	q := &n.agyQueues
-	q.mu.Lock()
-	var changed, repoll bool
-	var nextGen uint64
-	if q.byPane[pane] == p {
-		if err == nil && p.screenGen == gen {
-			before := combineAgyQueued(p.tracked, p.screenQueued)
-			p.screenQueued = lines
-			after := combineAgyQueued(p.tracked, p.screenQueued)
-			changed = !slices.Equal(before, after)
-		}
-		if p.repoll {
-			p.repoll = false
-			p.screenAt = time.Now()
-			nextGen = p.screenGen
-			repoll = true
-		} else {
-			p.reading = false
-		}
-	}
-	q.mu.Unlock()
-
-	if repoll {
-		go n.pollAgyPaneQueue(pane, p, nextGen)
-	}
-	if changed {
-		n.notifySessionsSoon()
-	}
+	agy.QueueBookPoll(n.agyQueueBookDeps(), &n.agyQueues, pane, p, gen)
 }
 
 func (n *Node) hasAgyQueued(id, pane string) bool {
@@ -237,47 +228,13 @@ func (n *Node) hasAgyQueued(id, pane string) bool {
 	if id != "" && pane != "" {
 		conv = n.agyConversation(id, pane)
 	}
-	q := &n.agyQueues
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if pane != "" {
-		if p := q.byPane[pane]; p != nil && (id == "" || p.session == "" || p.session == id) && p.matchesConversation(conv) && (len(p.tracked) > 0 || len(p.screenQueued) > 0) {
-			return true
-		}
-	}
-	if id != "" {
-		for _, p := range q.byPane {
-			if p.session == id && p.matchesConversation(conv) && (len(p.tracked) > 0 || len(p.screenQueued) > 0) {
-				return true
-			}
-		}
-	}
-	return false
+	return agy.QueueBookHas(&n.agyQueues, id, pane, conv)
 }
 
 func (n *Node) clearAgyQueue(id, pane string) {
-	q := &n.agyQueues
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if pane != "" {
-		delete(q.byPane, pane)
-	}
-	if id != "" {
-		for k, p := range q.byPane {
-			if p.session == id {
-				delete(q.byPane, k)
-			}
-		}
-	}
+	agy.QueueBookClear(&n.agyQueues, id, pane)
 }
 
 func (n *Node) forgetAgyQueues(live map[string]bool) {
-	q := &n.agyQueues
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	for pane, p := range q.byPane {
-		if !live[pane] && !p.reading {
-			delete(q.byPane, pane)
-		}
-	}
+	agy.QueueBookForget(&n.agyQueues, live)
 }

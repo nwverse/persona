@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -36,6 +37,7 @@ type entry struct {
 	Type             string          `json:"type"`
 	Subtype          string          `json:"subtype"`
 	UUID             string          `json:"uuid"`
+	SessionID        string          `json:"sessionId"`
 	ParentUUID       string          `json:"parentUuid"`
 	DurationMS       json.RawMessage `json:"durationMs"`
 	Timestamp        time.Time       `json:"timestamp"`
@@ -108,9 +110,11 @@ type attachment struct {
 		Name string `json:"name"` // kind "peer": the Claude session that sent it
 		Body string `json:"body"`
 	} `json:"origin"`
-	Content      json.RawMessage `json:"content"`      // skill listing, nested memory, hook context
-	Files        json.RawMessage `json:"files"`        // instruction files
-	AddedBlocks  json.RawMessage `json:"addedBlocks"`  // MCP instruction deltas
+	Content      json.RawMessage `json:"content"`     // skill listing, nested memory, hook context
+	Files        json.RawMessage `json:"files"`       // instruction files
+	AddedBlocks  json.RawMessage `json:"addedBlocks"` // MCP instruction deltas
+	AddedNames   json.RawMessage `json:"addedNames"`
+	RemovedNames json.RawMessage `json:"removedNames"`
 	AddedLines   json.RawMessage `json:"addedLines"`   // agent/tool listing deltas
 	SystemPrompt json.RawMessage `json:"systemPrompt"` // prompt snapshot
 	Context      json.RawMessage `json:"context"`      // session context
@@ -136,6 +140,9 @@ type block struct {
 
 // Meta is session-level information collected while parsing.
 type Meta struct {
+	// Only the immediately following SDK stop summary may close this reply.
+	sdkReply, sdkSession string
+	sdkPending           map[string]bool
 	// Developer info for the chat header (all from fields Claude Code writes on each line).
 	GitBranch string
 	Version   string
@@ -311,6 +318,8 @@ type Meta struct {
 	// A native plan event and the successful update_plan tool receipt can describe the same revision.
 	codexPlanCalls []codexPlanCall
 	codexLastPlan  json.RawMessage
+	// CodexPlanAt includes explicit clears, whose Plan is nil.
+	CodexPlanAt time.Time
 	// codexPending: the ids of backgrounded commands whose terminal record has not been read. A command can finish in
 	// a later turn, so task_started does not clear it; the id leaves when its completed/failed record is read.
 	// codexPendingIDs keeps them oldest first and codexPendingKept (codex.go) bounds them.
@@ -634,9 +643,12 @@ func ParseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		}
 		if !meta.Codex {
 			meta.observeActivity(*it)
+			meta.trackSDKTools(*it)
 		}
 		meta.trackActivity(*it)
-		it.PlanSnapshot = meta.trackPlan(*it)
+		if snapshot := meta.trackPlan(*it); snapshot != nil {
+			it.PlanSnapshot = snapshot
+		}
 		if it.Wake || it.Role == "user" && !it.Queued && it.ToolUseID == "" && (it.Kind == proto.KindText || it.Kind == proto.KindImage) {
 			// A new turn's words start afresh (TurnAnswer): a photo with no caption and a command that runs the model
 			// start one too, though they do not reach ClaudeTurnStarted.
@@ -712,12 +724,55 @@ var lineJSON = jsonv2.JoinOptions(json.DefaultOptionsV1(), json.ReportErrorsWith
 // unmarshalLine is json.Unmarshal reading data once (lineJSON); err only says whether it failed.
 func unmarshalLine(data []byte, v any) error { return jsonv2.Unmarshal(data, v, lineJSON) }
 
+// A summary must never clear a tool call still waiting for a result.
+func (m *Meta) trackSDKTools(it proto.Item) {
+	if m.Entrypoint != "sdk-cli" {
+		return
+	}
+	switch {
+	case it.Role == "user" && it.Kind == proto.KindText && !it.Queued, it.Kind == "turn_duration":
+		clear(m.sdkPending)
+	case it.Kind == proto.KindToolUse:
+		if m.sdkPending == nil {
+			m.sdkPending = make(map[string]bool)
+		}
+		m.sdkPending[it.ToolUseID] = true
+	case it.Kind == proto.KindToolResult && it.ToolUseID != "":
+		delete(m.sdkPending, it.ToolUseID)
+	}
+}
+
+// The SDK can omit turn_duration. A hook invocation alone cannot prove that
+// the remaining hooks allowed the turn to finish.
+func cleanStopSummary(line []byte) bool {
+	var summary struct {
+		HookInfos []struct {
+			Command string `json:"command"`
+		} `json:"hookInfos"`
+		HookErrors []json.RawMessage `json:"hookErrors"`
+		Failed     []int             `json:"failedHookErrorIndexes"`
+		Prevented  *bool             `json:"preventedContinuation"`
+	}
+	if json.Unmarshal(line, &summary) != nil || summary.Prevented == nil || *summary.Prevented ||
+		summary.HookErrors == nil || len(summary.HookErrors) > 0 || len(summary.Failed) > 0 {
+		return false
+	}
+	for _, info := range summary.HookInfos {
+		if strings.TrimSpace(info.Command) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
+	reply, session := meta.sdkReply, meta.sdkSession
+	meta.sdkReply, meta.sdkSession = "", ""
 	var e entry
 	if err := unmarshalLine(line, &e); err != nil {
 		return nil
 	}
-	meta.tree = treeLine{uuid: e.UUID, parent: e.ParentUUID, sidechain: e.IsSidechain, assistant: e.Type == "assistant",
+	meta.tree = treeLine{seq: seq, uuid: e.UUID, parent: e.ParentUUID, sidechain: e.IsSidechain, assistant: e.Type == "assistant",
 		user: e.Type == "user" && !e.IsMeta, system: e.Type == "system", turnEnd: e.Type == "system" && e.Subtype == "turn_duration",
 		compact: e.Type == "system" && e.Subtype == "compact_boundary", ts: e.Timestamp, raw: line}
 	if e.Type == "user" {
@@ -736,7 +791,14 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		meta.Version, meta.VersionAt = e.Version, e.Timestamp
 	}
 	if e.Entrypoint != "" {
-		meta.Surface, meta.Entrypoint = ClaudeSurface(e.Entrypoint), e.Entrypoint
+		meta.Entrypoint = e.Entrypoint
+		if surface := ClaudeSurface(e.Entrypoint); meta.Surface != SurfaceT3Code || surface == SurfaceDesktop || surface == SurfaceT3Code {
+			meta.Surface = surface
+		}
+	}
+	if !meta.Codex && meta.Surface != SurfaceDesktop && meta.Surface != SurfaceT3Code &&
+		(e.Type == "attachment" || e.Type == "system") && T3CodeClaudeLine(line) {
+		meta.Surface = SurfaceT3Code
 	}
 	if meta.StartedAt.IsZero() && !e.Timestamp.IsZero() {
 		meta.StartedAt = e.Timestamp
@@ -909,6 +971,13 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		}
 		var text string
 		switch e.Subtype {
+		case "stop_hook_summary":
+			if reply == "" || e.ParentUUID != reply || e.SessionID != session || e.Entrypoint != "sdk-cli" ||
+				e.IsSidechain || e.UUID == "" || len(meta.sdkPending) > 0 || !cleanStopSummary(line) {
+				return nil
+			}
+			meta.tree.turnEnd = true
+			fallthrough
 		case "turn_duration":
 			meta.endTurn(seq, e.Timestamp)
 			meta.turnSucceeded = meta.turnWorked && meta.TurnError == ""
@@ -916,6 +985,10 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 				meta.resetUpstreamStreak()
 			}
 			meta.turnWorked, meta.turnProgress, meta.turnErrorCounted = false, false, false // the turn's work is done: Claude Code's own continuation after a limit opens with no prompt
+			if e.Subtype == "stop_hook_summary" {
+				// Use the existing end marker without inventing an elapsed time.
+				return []proto.Item{mk(0, "system", "turn_duration")}
+			}
 			ms, ok := recordedMilliseconds(e.DurationMS)
 			if !ok || strings.TrimSpace(e.ParentUUID) == "" {
 				return nil
@@ -1174,11 +1247,25 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			}
 		}
 		meta.claudeReply(&e, blocks, len(out) > 0)
+		var round string
+		if mid := strings.TrimSpace(e.Message.ID); mid != "" && !e.IsAPIErrorMessage && !e.IsSidechain && !meta.Sidechain {
+			sum := sha256.Sum256([]byte("claude-message\x00" + mid))
+			round = hex.EncodeToString(sum[:])
+		}
 		for i := range out {
+			if out[i].Kind == proto.KindToolUse || out[i].Kind == proto.KindText {
+				out[i].AssistantRound = round
+			}
 			out[i].Model = model
 		}
 		if len(out) > 0 {
 			meta.replyUsage(&e, &out[0])
+			last := out[len(out)-1]
+			if e.Entrypoint == "sdk-cli" && e.SessionID != "" && !e.IsSidechain && !meta.Sidechain &&
+				e.Message.StopReason == "end_turn" && !e.IsAPIErrorMessage && e.Message.Model != "<synthetic>" &&
+				last.Kind == proto.KindText && strings.TrimSpace(last.Text) != "" && !ReplyPlaceholder(last.Text) && !assistantwire.CutOff(last.Text) {
+				meta.sdkReply, meta.sdkSession = e.UUID, e.SessionID
+			}
 		}
 		return out
 	}

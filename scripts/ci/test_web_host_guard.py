@@ -35,6 +35,16 @@ def chat_path(file):
 
 
 HOST = SHELL_CHAT + "ChatView.tsx"
+# #40706 guard prep: the stopped-Agent surface is retiring ahead of the slots.json removal. The
+# parser stops pinning these composer-essential names (in both snapshots) while the Phase-1 catalog
+# still declares them; the product PR drops the declarations, migration and source together. Keep
+# this list explicit and delete it when the retirement lands.
+RETIRED_COMPOSER_ESSENTIALS = frozenset({
+    (HOST, "stoppedLine"),
+    (HOST, "StoppedAgentLine"),
+    (SHELL_CHAT + "ReadOnlyAgentLine.tsx", "canResume"),
+    (SHELL_CHAT + "ReadOnlyAgentLine.tsx", "resumeAgent"),
+})
 WEB = slots.local().web
 BINDING = WEB["bindings"]["placements"]
 ANCHOR = '<ChatHeaderActions actions={toolbar} />'
@@ -260,7 +270,8 @@ class PathCanonTests(unittest.TestCase):
 class WebHostTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.parse = staticmethod(cls.enterClassContext(guard.parser()))
+        # The shared parser serves the entire suite, including time spent in Git fixtures.
+        cls.parse = staticmethod(cls.enterClassContext(guard.parser(timeout_seconds=600)))
 
     def check(self, before, after, *expected):
         candidate = {**before, **after}
@@ -462,9 +473,135 @@ class WebHostTests(unittest.TestCase):
         ):
             with self.subTest(file=file, old=old):
                 path = chat_path(file)
+                if not (ROOT / path).is_file():
+                    # #40706 deletes StoppedAgentLine.tsx in the product change; its mutation
+                    # case is retired together with the file (covered by the ledger e2e tests).
+                    continue
                 source = (ROOT / path).read_text(encoding="utf-8")
+                if old not in source:
+                    # #40706 deletes the retired stopped-line anchors with the surface; their
+                    # replacement shapes are covered by
+                    # test_stopped_resume_vocabulary_keeps_live_composer_controls below.
+                    continue
+                self.assertTrue(self.page_diff({path: source}, {path: source.replace(old, new, 1)}))
+
+    def test_stopped_resume_vocabulary_keeps_live_composer_controls(self):
+        # #40706 guard prep: a stopped resumable Agent renders the standard Composer and resumes on
+        # send. The evolved parser treats the old stopped-line gates and the new canCompose /
+        # takeover-controller spellings as the same tokens, but every live control stays pinned.
+        chat = chat_path("ChatView.tsx")
+        readonly = chat_path("ReadOnlyAgentLine.tsx")
+        old_chat = header() + '''
+export default function ChatView(session) {
+  const canCompose = sessionCan(session, "send");
+  const stoppedLine = composerSlot(session) === "stopped";
+  const stoppedTakeover = Boolean(stoppedLine && takeover);
+  const footerTakeover = readOnlyTakeover || stoppedTakeover;
+  const composerDisabled = Boolean(offlineLine) || (!noRow && !hydrating && !sessionCan(session, "send"));
+  const readOnlyContinue = !childChat && !footerTakeover && (!stoppedLine || terminalAvailable === false);
+  return (
+    <div>
+      {foregroundWorking && canStopForeground ? <StopButton stopping={stopping} onStop={interrupt} /> : undefined}
+      {(commandQueueHeld || docked) && !stoppedLine && canCompose && (
+        <CommandWaitingNotice interactions={docked} onAnswer={answer} />
+      )}
+      {session && (footerTakeover || takeoverPending) && <CodexReadOnlyLine />}
+      {readOnlyContinue && session ? <ReadOnlyAgentLine /> : stoppedLine && !stoppedTakeover ? (
+        <StoppedAgentLine onTerminal={openTerminal} />
+      ) : !readOnlyTakeover && !stoppedTakeover && (
+        <CollapsibleComposer disabled={composerDisabled}>
+          <Composer onSend={send} onStop={interrupt} disabled={composerDisabled} />
+        </CollapsibleComposer>
+      )}
+    </div>
+  );
+}
+'''
+        new_chat = header() + '''
+export default function ChatView(session) {
+  const canDirectSend = sessionCan(session, "send");
+  const resumeOnSend = canResumeOnSend(session);
+  const canCompose = canDirectSend || resumeOnSend;
+  const footerTakeover = readOnlyTakeover || Boolean(claudeTakeover && !resumeOnSend);
+  const menuTakeoverOnly = Boolean(resumeOnSend && takeover);
+  const hasTakeoverController = footerTakeover || menuTakeoverOnly;
+  const composerDisabled = Boolean(offlineLine) || (!noRow && !hydrating && !canCompose);
+  const readOnlyContinue = !childChat && !footerTakeover && !resumeOnSend;
+  return (
+    <div>
+      {foregroundWorking && canStopForeground ? <StopButton stopping={stopping} onStop={interrupt} /> : undefined}
+      {(commandQueueHeld || docked) && canDirectSend && (
+        <CommandWaitingNotice interactions={docked} onAnswer={answer} />
+      )}
+      {session && (hasTakeoverController || takeoverPending) && <CodexReadOnlyLine />}
+      {readOnlyContinue && session ? <ReadOnlyAgentLine /> : !readOnlyTakeover && (
+        <CollapsibleComposer disabled={composerDisabled}>
+          <Composer onSend={send} onStop={interrupt} disabled={composerDisabled} />
+        </CollapsibleComposer>
+      )}
+    </div>
+  );
+}
+'''
+        old_readonly = '''
+export default function ReadOnlyAgentLine({ session, onResumed }) {
+  const canResume = machine?.online && terminalResume(session) === "available";
+  const resuming = resume.phase === "resuming";
+  const startNew = () => { openNewAgent({}); };
+  return (
+    <div>
+      {canResume && <Button busy={resuming} onClick={() => void resumeAgent(mid, sid)}>Resume</Button>}
+      <Button disabled={resuming} onClick={startNew}>Start new</Button>
+    </div>
+  );
+}
+'''
+        new_readonly = '''
+export default function ReadOnlyAgentLine({ session, onResumed }) {
+  const startNew = () => { openNewAgent({}); };
+  return (
+    <div>
+      <Button onClick={startNew}>Start new</Button>
+    </div>
+  );
+}
+'''
+        # The refactor must not look like a gate/control change to the governance comparison.
+        self.assertFalse(self.page_diff({chat: old_chat}, {chat: new_chat}))
+        self.assertFalse(self.page_diff({readonly: old_readonly}, {readonly: new_readonly}))
+
+        # The retired vocabulary emits no essential token, even while the Phase-1 source still has it.
+        catalog = slots.local()
+        owners = guard.discovery.Ownership((ROOT / guard.discovery.CLASSIFICATION).read_text(encoding="utf-8"))
+        with guard.parser(timeout_seconds=600) as parse:
+            _, chat_filters = guard.page_entries({chat: old_chat}, parse, owners, catalog)
+            _, readonly_filters = guard.page_entries({readonly: old_readonly}, parse, owners, catalog)
+        chat_tokens = {value.split(":", 1)[0] for _, value in chat_filters}
+        readonly_tokens = {value.split(":", 1)[0] for _, value in readonly_filters}
+        self.assertNotIn("stoppedLine", chat_tokens)
+        self.assertNotIn("StoppedAgentLine", chat_tokens)
+        self.assertNotIn("canResume", readonly_tokens)
+        self.assertNotIn("resumeAgent", readonly_tokens)
+
+        # Live controls keep their handlers and gates in the new stopped-resume shape.
+        mutations = (
+            ("Composer onSend removed", chat, new_chat, "onSend={send}", "onSend={undefined}"),
+            ("Composer onStop removed", chat, new_chat, "onStop={interrupt}", "onStop={undefined}"),
+            ("StopButton onStop removed", chat, new_chat,
+             "<StopButton stopping={stopping} onStop={interrupt} />",
+             "<StopButton stopping={stopping} onStop={undefined} />"),
+            ("CommandWaitingNotice removed", chat, new_chat,
+             "{(commandQueueHeld || docked) && canDirectSend && (", "{false && ("),
+            ("startNew onClick removed", readonly, new_readonly, "onClick={startNew}", ""),
+        )
+        for label, path, source, old, new in mutations:
+            with self.subTest(label=label):
                 self.assertIn(old, source)
                 self.assertTrue(self.page_diff({path: source}, {path: source.replace(old, new, 1)}))
+        # A new unregistered conditional control is still rejected even inside the resumed Composer branch.
+        injected = new_chat.replace(
+            "</div>", "{extraGate && <BrandNewControl onClick={runExtra} />}\n    </div>", 1)
+        self.assertTrue(self.page_diff({chat: new_chat}, {chat: injected}))
 
     def test_display_projection_cannot_be_replaced_with_an_unconditional_mode(self):
         for path, old, new in (
@@ -888,6 +1025,185 @@ function projectTurnDisplay(opts) {
                      choice + "<button onClick={publish} />"):
             with self.subTest(edit=edit[:90]):
                 self.assertTrue(compare(before, source.replace(choice, edit)))
+
+    def test_workbench_catalog_credits_registered_new_region_only(self):
+        path = guard.WORKBENCH_CATALOG
+        registry = (ROOT / guard.parity.WEB).read_text(encoding="utf-8")
+        catalog = slots.local()
+        owners = guard.discovery.Ownership("")
+        source = (ROOT / path).read_text(encoding="utf-8")
+        # The catalog lists core/agents.launch-bar itself since #38962, so the region added here takes a name nothing
+        # uses, registered under that name in a copy of the live registry, in launch-bar's place.
+        registry = registry.replace('"core/agents.launch-bar"', '"core/agents.fixture-launch-bar"')
+        new_region = """  {
+    id: "core/agents.fixture-launch-bar",
+    domain: "agents",
+    scene: "agents",
+    containerKind: "ordered_with_more",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_agents_launch_bar",
+    descKey: "settings-ui-layout.slot_agents_launch_bar_desc",
+    icon: "plus",
+    clients: ["web"],
+    variants: [],
+    items: [
+      { id: "core/agents.launch-machine", titleKey: "k", descKey: "d", icon: "machine", defaultVisibility: "pinned" },
+      { id: "core/agents.launch-workspace", titleKey: "k", descKey: "d", icon: "folder", defaultVisibility: "pinned" },
+    ],
+  },
+"""
+        tail = source.rindex("];")
+        added = source[:tail] + new_region + source[tail:]
+
+        def compare(old, new, file_path=path, live=registry):
+            prior = {file_path: old}
+            base, _ = guard.page_entries(prior, self.parse, owners, catalog)
+            head, _ = guard.page_entries(
+                {file_path: new}, self.parse, owners, catalog,
+                lambda paths: {guard.parity.WEB: live} if guard.parity.WEB in paths else {}, prior,
+            )
+            return guard.violations(base, head)
+
+        self.assertEqual(compare(source, added), [])
+        self.assertTrue(compare(source, added, live=registry.replace("core/agents.fixture-launch-bar", "core/agents.other")))
+        for name, bad in (
+            ("unregistered-item", new_region.replace("core/agents.launch-workspace", "core/agents.unknown")),
+            ("host-protected-item", new_region.replace('defaultVisibility: "pinned"', 'hostProtected: true, defaultVisibility: "pinned"', 1)),
+            ("invalid-client", new_region.replace('clients: ["web"]', 'clients: ["desktop"]')),
+            ("duplicate-client", new_region.replace('clients: ["web"]', 'clients: ["web", "web"]')),
+            ("empty-items", new_region.replace(
+                '      { id: "core/agents.launch-machine", titleKey: "k", descKey: "d", icon: "machine", defaultVisibility: "pinned" },\n'
+                '      { id: "core/agents.launch-workspace", titleKey: "k", descKey: "d", icon: "folder", defaultVisibility: "pinned" },\n',
+                "",
+            )),
+            ("handler-on-item", new_region.replace('defaultVisibility: "pinned"', 'onClick: launch, defaultVisibility: "pinned"', 1)),
+            ("duplicate-new-region", new_region * 2),
+            ("duplicate-existing-region", new_region.replace("core/agents.fixture-launch-bar", "core/navigation.sidebar-header")
+             .replace("core/agents.launch-machine", "core/navigation.search-chats")
+             .replace("core/agents.launch-workspace", "core/navigation.theme")),
+        ):
+            with self.subTest(case=name):
+                self.assertTrue(compare(source, source[:tail] + bad + source[tail:]))
+
+        other_path = "web/src/views/settings-v2/other-catalog.ts"
+        self.assertTrue(compare("export const WORKBENCH_REGIONS = [];\n",
+                                f"export const WORKBENCH_REGIONS = [\n{new_region}];\n", file_path=other_path))
+
+    def test_workbench_secondary_scene_credits_registered_preview_zone_without_exempting_scene(self):
+        path = "web/src/views/settings-v2/layout-workbench/preview/scenes/FilesScene.tsx"
+        registry = (ROOT / guard.parity.WEB).read_text(encoding="utf-8")
+        catalog = slots.local()
+        owners = guard.discovery.Ownership("")
+        source = (ROOT / path).read_text(encoding="utf-8")
+        zone = """        {sideWorkspaceRegion && (
+          <PreviewZone
+            regionId="core/shell.side-workspace"
+            activeRegionId={activeRegionId}
+            focusedItemId={focusedItemId}
+            onSelectZone={onSelectZone}
+          >
+            {sideWorkspaceSplit.exposed.map((entry) => (
+              <div
+                key={entry.item.id}
+                data-ui-placement={entry.item.id}
+                onClick={pickItem("core/shell.side-workspace", entry.item.id)}
+              >
+                <IconButton icon={entry.item.icon} label={t(entry.item.titleKey)} size={24} iconSize={12} onClick={() => {}} />
+              </div>
+            ))}
+          </PreviewZone>
+        )}
+"""
+        decl = (
+            'const filePreviewRegion = regionsById.get("core/files.preview")!;\n'
+            '  const sideWorkspaceRegion = regionsById.get("core/shell.side-workspace");\n'
+            '  const sideWorkspaceSplit = visibleForBar(sideWorkspaceRegion?.items ?? [], showHidden);'
+        )
+        added = source.replace(
+            'const filePreviewRegion = regionsById.get("core/files.preview")!;', decl,
+        ).replace(
+            '        <PreviewZone\n          regionId="core/files.workspace-tabs"',
+            zone + '        <PreviewZone\n          regionId="core/files.workspace-tabs"',
+        )
+
+        def compare(old, new, file_path=path, live=registry):
+            prior = {file_path: old}
+            base, _ = guard.page_entries(prior, self.parse, owners, catalog)
+            head, _ = guard.page_entries(
+                {file_path: new}, self.parse, owners, catalog,
+                lambda paths: {guard.parity.WEB: live} if guard.parity.WEB in paths else {}, prior,
+            )
+            return guard.violations(base, head)
+
+        self.assertEqual(compare(source, added), [])
+        self.assertTrue(compare(source, added, live=registry.replace("core/shell.side-workspace", "core/shell.other")))
+        for name, bad_zone in (
+            ("unregistered-region", zone.replace("core/shell.side-workspace", "core/shell.unknown")),
+            ("non-noop-icon-button", zone.replace("onClick={() => {}}", "onClick={() => launch()}")),
+            ("hijacked-select-zone", zone.replace("onSelectZone={onSelectZone}", "onSelectZone={launch}")),
+            ("mismatched-pick-region", zone.replace('pickItem("core/shell.side-workspace"', 'pickItem("core/files.workspace-tabs"')),
+            ("extra-action-button", zone.replace("</PreviewZone>", '<button type="button" onClick={publish} /></PreviewZone>')),
+            ("duplicate-new-zone", zone * 2),
+            ("duplicate-existing-zone", zone.replace("core/shell.side-workspace", "core/files.workspace-tabs")),
+        ):
+            with self.subTest(case=name):
+                mutated = added.replace(zone, bad_zone)
+                if name == "duplicate-existing-zone":
+                    mutated = mutated.replace('regionsById.get("core/shell.side-workspace")',
+                                              'regionsById.get("core/files.workspace-tabs")')
+                self.assertTrue(compare(source, mutated))
+
+        non_scene = "web/src/views/files/NotAScene.tsx"
+        self.assertTrue(compare(source, added, file_path=non_scene))
+
+        # Newly added scene file (no base file in prior) still credits its registered zone,
+        # while rejecting unregistered zones and cross-scene duplicates.
+        shared_path = "web/src/views/settings-v2/layout-workbench/preview/previewShared.tsx"
+        shared_src = (ROOT / shared_path).read_text(encoding="utf-8")
+        new_scene_path = "web/src/views/settings-v2/layout-workbench/preview/scenes/SideWorkspaceScene.tsx"
+        new_scene = """import { t } from "../../../../../i18n";
+import { IconButton } from "../../../../../ui/atoms";
+import { createPickItem, PreviewZone, visibleForBar, type PreviewSceneCommonProps } from "../previewShared";
+
+export function SideWorkspaceScene({ regionsById, activeRegionId, focusedItemId, showHidden, onSelectZone, onSelectItem }: PreviewSceneCommonProps) {
+  const pickItem = createPickItem(onSelectItem);
+  const sideWorkspaceRegion = regionsById.get("core/shell.side-workspace");
+  const sideWorkspaceSplit = visibleForBar(sideWorkspaceRegion?.items ?? [], showHidden);
+  return (
+    <PreviewZone regionId="core/shell.side-workspace" activeRegionId={activeRegionId} focusedItemId={focusedItemId} onSelectZone={onSelectZone}>
+      {sideWorkspaceSplit.exposed.map((entry) => (
+        <div key={entry.item.id} data-ui-placement={entry.item.id} onClick={pickItem("core/shell.side-workspace", entry.item.id)}>
+          <IconButton icon={entry.item.icon} label={t(entry.item.titleKey)} size={24} iconSize={12} onClick={() => {}} />
+        </div>
+      ))}
+    </PreviewZone>
+  );
+}
+"""
+        def read_with_shared(paths):
+            out = {}
+            if guard.parity.WEB in paths:
+                out[guard.parity.WEB] = registry
+            if shared_path in paths:
+                out[shared_path] = shared_src
+            return out
+
+        base_empty, _ = guard.page_entries({}, self.parse, owners, catalog)
+        head_new, _ = guard.page_entries({new_scene_path: new_scene}, self.parse, owners, catalog, read_with_shared, {})
+        self.assertEqual(guard.violations(base_empty, head_new), [])
+
+        head_new_bad, _ = guard.page_entries(
+            {new_scene_path: new_scene.replace("core/shell.side-workspace", "core/shell.unknown")},
+            self.parse, owners, catalog, read_with_shared, {},
+        )
+        self.assertTrue(guard.violations(base_empty, head_new_bad))
+
+        # Adding the same registered zone in two scene files in one PR must fail snapshot-wide deduplication.
+        base_pair, _ = guard.page_entries({path: source}, self.parse, owners, catalog)
+        head_dup_across, _ = guard.page_entries(
+            {path: added, new_scene_path: new_scene}, self.parse, owners, catalog, read_with_shared, {path: source},
+        )
+        self.assertTrue(guard.violations(base_pair, head_dup_across))
 
     PROJECTION_HOST = "web/src/views/assistant/TaskOutcomesProbe.tsx"
     PROJECTION_BINDING = "web/src/views/assistant/task-outcomes-placements.ts"
@@ -1642,6 +1958,11 @@ export function TypeSelect({ types, value, onChange }) {
                 # Message renderers can compose content without owning an action. Require a real JSX mount.
                 mounts = {e["owner"] for e in self.parse(path, source)["entries"] if e["kind"] == "mount"}
                 for name in set.union(*roles.values()):
+                    if (path, name) in RETIRED_COMPOSER_ESSENTIALS:
+                        # The parser intentionally retired this essential pin before the catalog
+                        # entry is removed; assert the token stays gone so a stale pin cannot revive it.
+                        self.assertFalse(any(value.startswith(name + ":essential ") for _, value in filters), name)
+                        continue
                     root = catalog.root_hosts.get(path, {})
                     module = catalog.module_hosts.get(path, {})
                     if name in module.get("bindings", ()):
@@ -1698,9 +2019,10 @@ export function TypeSelect({ types, value, onChange }) {
         self.assertFalse(self.page_diff({path: source}, {path: restyled}))
 
     def test_conversation_row_callers_still_reject_bare_marks(self):
-        for path in ("web/src/views/shell/navigation/SidebarRows.tsx", "web/src/views/shell/navigation/AllChatsPopover.tsx"):
+        # All Persona chats draws the sidebar's own row (#38161): a mark beside that row is still a new one
+        for path, anchor in (("web/src/views/shell/navigation/SidebarRows.tsx", "{renderConversationRowDecorations("),
+                             ("web/src/views/shell/navigation/AllChatsPopover.tsx", "<SessionRow\n")):
             source = (ROOT / path).read_text(encoding="utf-8")
-            anchor = "{renderConversationRowDecorations("
             self.assertEqual(source.count(anchor), 1)
             for mark in ('<Icon name="target" />', '<PrioritySignal />'):
                 with self.subTest(path=path, mark=mark):
@@ -1747,8 +2069,8 @@ export function TypeSelect({ types, value, onChange }) {
              "onClick={openDirection} data-direction-indicator", "conversation-row/react/bindings/renderConversationRowDecorations"),
             ("web/src/views/shell/navigation/SidebarRows.tsx", "{renderConversationRowDecorations(",
              "<span onClick={openDirection} />{renderConversationRowDecorations(", "row-actions/react/bindings/link"),
-            ("web/src/views/shell/navigation/AllChatsPopover.tsx", "{renderConversationRowDecorations(",
-             "<span onClick={openDirection} />{renderConversationRowDecorations(", "row-actions/react/bindings/AllChatsPopover"),
+            ("web/src/views/shell/navigation/AllChatsPopover.tsx", "<SessionRow\n",
+             "<span onClick={openDirection} /><SessionRow\n", "row-actions/react/bindings/AllChatsPopover"),
             ("web/src/views/AgentRowMenu.tsx", "onSelect: () => onRename(s)", "onSelect: null", "context-menu"),
             ("web/src/views/extensions/ExtensionPlaces.tsx", "onLinkClick(e, to)", "exportCard(e, to)", "bindings/head"),
             ("desktop/src/live.ts", 'action: "hang-up"', 'action: "share"', "liveMenu"),
@@ -1812,6 +2134,52 @@ export function TypeSelect({ types, value, onChange }) {
         self.assertFalse(self.page_diff(before, after))
         self.assertTrue(self.page_diff(before, {**after, path: after[path].replace("<ExtraButton />", "<><ExtraButton /><ExtraButton /></>")}))
 
+    def test_extraction_preserves_only_the_original_mount_when_callers_grow(self):
+        host = CHAT + "Panel.tsx"
+        other = CHAT + "Other.tsx"
+        third = CHAT + "Third.tsx"
+        child = CHAT + "Extra.tsx"
+        catalog = slots.local()
+        owners = guard.discovery.Ownership((ROOT / guard.discovery.CLASSIFICATION).read_text(encoding="utf-8"))
+
+        def diff(old_sources, new_sources):
+            def read(paths, sources):
+                return {path: sources[path] if path in sources else (ROOT / path).read_text(encoding="utf-8")
+                        for path in paths if path in sources or (ROOT / path).is_file()}
+            old, _ = guard.page_entries(old_sources, self.parse, owners, catalog,
+                                        read=lambda paths: read(paths, old_sources))
+            new, _ = guard.page_entries(new_sources, self.parse, owners, catalog,
+                                        read=lambda paths: read(paths, new_sources), previous=old_sources)
+            return "\n".join(guard.violations(old, new))
+
+        before = {
+            host: 'import { Extra } from "./Extra"; export const Panel = () => <Extra />',
+            child: 'export const Extra = () => <button onClick={launch} />',
+        }
+        added = {
+            **before,
+            other: 'import { Extra } from "./Extra"; export const Other = () => <Extra />',
+        }
+        failures = diff(before, added)
+        self.assertIn(other, failures)
+        self.assertNotIn(child + ":", failures)
+        self.assertNotIn(host + ":", failures)
+
+        changed = {**added, child: added[child].replace("launch", "exportAll")}
+        self.assertIn(child, diff(before, changed))
+
+        gated = {host: 'import { Extra } from "./Extra"; export const Panel = () => ready && <Extra />',
+                 child: before[child]}
+        widened = {**added, host: 'import { Extra } from "./Extra"; export const Panel = () => <Extra />'}
+        self.assertIn(host, diff(gated, widened))
+
+        duplicate_base = {**added}
+        duplicate_head = {
+            **duplicate_base,
+            third: 'import { Extra } from "./Extra"; export const Third = () => <Extra />',
+        }
+        self.assertIn(third, diff(duplicate_base, duplicate_head))
+
     def test_extract_from_a_registered_toolbar_without_changing_its_target(self):
         path = "web/src/views/inbox/InboxBar.tsx"
         button = '<IconButton icon="dots" onClick={menu.open} />'
@@ -1868,10 +2236,39 @@ export function TypeSelect({ types, value, onChange }) {
     def test_real_composer_toolbar_rejects_an_extra_control(self):
         path = SHELL_CHAT + "Composer.tsx"
         source = (ROOT / path).read_text(encoding="utf-8")
-        marker = "{composerPlacements.leadingPermission && leading}"
-        self.assertEqual(source.count(marker), 1)
-        added = source.replace(marker, marker + '<button id="future-tool" />')
-        self.check({HOST: header(), path: source}, {path: added}, "future-tool")
+        before = {HOST: header(), path: source}
+        self.check(before, {path: source})
+        for marker in (
+            "{showStop && <StopButton stopping={stopping} onStop={onStop!} />}",
+            "{inComposerLeft.map(({ id }) => slotNode(id))}",
+            "{inComposerRight.map(({ id }) => slotNode(id))}",
+        ):
+            with self.subTest(marker=marker):
+                self.assertEqual(source.count(marker), 1)
+                added = source.replace(marker, marker + '<button id="future-tool" />')
+                self.check(before, {path: added}, "future-tool")
+
+    def test_inline_calls_follow_rendered_returns_and_local_helpers(self):
+        for expression in (
+            '(() => <button id="future-tool" />)()',
+            '(function () { return <><button id="future-tool" /></>; })()',
+            '(() => { const tool = <button id="future-tool" />; '
+            'const render = () => tool; return <>{items.map(() => render())}</>; })()',
+            '(() => { function render() { if (ready) return <button id="future-tool" />; } return render(); })()',
+        ):
+            with self.subTest(expression=expression):
+                self.check({HOST: header()}, {HOST: header("{" + expression + "}")}, "future-tool")
+
+    def test_inline_calls_ignore_copy_handlers_and_independent_surfaces(self):
+        before = header('''{(() => <button className="old" onClick={() => <span />}>Old</button>)()}''')
+        after = header('''{(() => {
+            const unused = () => <button id="unused" />;
+            return <>
+              <button className="new" onClick={() => <button id="handler" />}>New</button>
+              <form><button /></form><Dialog><button /></Dialog><Modal><button /></Modal>
+            </>;
+        })()}''')
+        self.check({HOST: before}, {HOST: after})
 
     def test_real_header_copy_identifiers_and_local_controls(self):
         source = (ROOT / HOST).read_text(encoding="utf-8")
@@ -1915,12 +2312,15 @@ export function TypeSelect({ types, value, onChange }) {
         seam_sources = {"web/src/views/chat/chat-surface.tsx"}
         # ChatView statically mounts SwarmBoardSlot, which lazy-mounts SwarmBoardBar; the lazy edge is resolved
         # from the same snapshot and both modules are part of the real header reachability graph (#34453).
-        lazy_sources = {CHAT + "SwarmBoardSlot.tsx", CHAT + "SwarmBoardBar.tsx"}
+        # MessageActions lazy-mounts MessageOutlineSlot the same way, once its placement is visible (#39086).
+        lazy_sources = {CHAT + "SwarmBoardSlot.tsx", CHAT + "SwarmBoardBar.tsx", CHAT + "MessageOutlineSlot.tsx"}
+        # The Composer slot renderer also reaches the statically imported dictation control.
+        slot_sources = {CHAT + "ComposerDictation.tsx"}
         self.assertEqual(loaded - set(WEB["builders"]["callers"]) - {HOST, BINDING, guard.parity.WEB},
                          WEB["bindings"]["renderers"].keys() | set(WEB["bindings"]["children"]) |
                          WEB["builders"]["arrays"].keys() |
                          (WEB["container"]["shellHeaders"].keys() - set(WEB["builders"]["callers"])) |
-                         seam_sources | lazy_sources)
+                         seam_sources | lazy_sources | slot_sources)
 
     def test_fragments_conditions_and_duplicate_mounts(self):
         before = {HOST: header('<FooToggle />')}

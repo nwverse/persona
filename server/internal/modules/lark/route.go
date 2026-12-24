@@ -24,8 +24,7 @@ func (t *feishuTopic) target() feishuTarget {
 	return feishuTarget{ChatID: t.Chat, InThread: true}
 }
 
-// runTo is where a run's messages go, from its channel values (Ext): under the owner's "/read" in its group
-// (the lark module's read.go), the topic it was asked in, else the private chat.
+// runTo resolves a run's destination from Ext: /read in its group, its topic (NoDetour keeps cards in-thread), or DM.
 func runTo(ext map[string]string) feishuTarget {
 	if readRun(ext) {
 		return feishuTarget{ChatID: ext[readChatKey], InThread: ext[readThreadKey] != "", NoDetour: true, Read: true}
@@ -33,14 +32,18 @@ func runTo(ext map[string]string) feishuTarget {
 	if ext["chat"] == "" || ext["thread"] == "" {
 		return feishuTarget{}
 	}
-	return (&feishuTopic{Chat: ext["chat"], Thread: ext["thread"]}).target()
+	return feishuTarget{ChatID: ext["chat"], InThread: true, NoDetour: true}
 }
 
 // threadRoutes tries the to-do's active agent, its opening or asking conversation, then the main conversation.
 // It skips targets that are disabled or unavailable. If no route is available, it returns the last failure.
-func (s core) threadRoutes(ctx context.Context, todoID string, f FeishuFeatures) ([]botTarget, error) {
+func (s core) threadRoutes(ctx context.Context, todoID string, f FeishuFeatures, isolated ...bool) ([]botTarget, error) {
 	l := s.botLang(ctx)
-	return botcard.SelectThreadRoutes(l, append(s.h.ThreadRouteCandidates(ctx, todoID), botTarget{Kind: targetMain}),
+	tried := s.h.ThreadRouteCandidates(ctx, todoID)
+	if len(isolated) == 0 || !isolated[0] {
+		tried = append(tried, botTarget{Kind: targetMain})
+	}
+	return botcard.SelectThreadRoutes(l, tried,
 		func(c botTarget) error { return s.botAllowed(l, f, c) },
 		func(sid string) bool { return s.h.SessionExists(ctx, "", sid) },
 		func(c botTarget) error { _, err := s.h.ResolveTarget(ctx, c); return err })

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -32,6 +33,13 @@ const (
 	DefaultTransientDispatchMaxDelay = 60 * time.Second
 	// DefaultTransientWatchMaxDelay caps watched-turn exponential backoff (base RunRetryDelay -> 3m, 6m, 12m, cap 15m).
 	DefaultTransientWatchMaxDelay = 15 * time.Minute
+
+	// defaultToolStartupMaxRetries bounds pre-delivery retries for slow MCP tool-startup refusals so repeated waits
+	// do not monopolize a task's sending lock.
+	defaultToolStartupMaxRetries = 2
+	// toolStartupFirstRetryDelay and toolStartupSecondRetryDelay space tool-startup retries (10s -> 25s).
+	toolStartupFirstRetryDelay  = 10 * time.Second
+	toolStartupSecondRetryDelay = 25 * time.Second
 )
 
 // transientRetryConfig holds the bounded exponential-backoff policy for transient scheduled-task failures.
@@ -65,6 +73,21 @@ func (p transientRetryConfig) canRetryWatch(legacyFinalRetry bool, attempt int) 
 
 func (p transientRetryConfig) dispatchDelay(retryNumber int, errText string, now time.Time, int64n func(int64) int64) time.Duration {
 	return transientBackoffDelayWithHint(p.dispatchBase, p.dispatchMax, retryNumber, transcript.ProviderRetryAfter(errText, now), true, int64n)
+}
+
+func (p transientRetryConfig) toolStartupMaxRetries() int {
+	return min(p.dispatchMaxRetries, defaultToolStartupMaxRetries)
+}
+
+func (p transientRetryConfig) toolStartupDelay(retryNumber int) time.Duration {
+	step := toolStartupFirstRetryDelay
+	if retryNumber >= 2 {
+		step = toolStartupSecondRetryDelay
+	}
+	if p.dispatchMax > 0 && p.dispatchMax < step {
+		return p.dispatchMax
+	}
+	return step
 }
 
 func (p transientRetryConfig) watchDelay(retryNumber int, fallbackBase time.Duration, errText string, now time.Time, int64n func(int64) int64) time.Duration {
@@ -189,7 +212,13 @@ func permanentPreDeliveryRefusal(err error) bool {
 func isTransientPreDeliveryError(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) ||
 		errors.Is(err, apierr.ErrOffline) || errors.Is(err, assistantwire.ErrNoDevice) ||
-		nodeOutdated(err) || taskConfigurationRefusal(err) || scheduledrun.IsBusyRefusal(err) {
+		nodeOutdated(err) || taskConfigurationRefusal(err) {
+		return false
+	}
+	if retry, matched, _ := classifyToolStartupPreDeliveryError(err); matched {
+		return retry && !errors.As(err, new(nativeThreadStartedError))
+	}
+	if scheduledrun.IsBusyRefusal(err) {
 		return false
 	}
 	if nodePreparationTimeout(err) {
@@ -204,6 +233,46 @@ func isTransientPreDeliveryError(err error) bool {
 		return cls == "401" || cls == "429" || cls == "5xx"
 	}
 	return ClassifyTransientErrorText(err.Error()) != ""
+}
+
+// toolStartupPreDeliveryReason reports whether err is a retryable confirmed-unsent MCP tool-startup refusal and
+// returns its structured reason (or RPC code fallback) for retry budget selection and logging.
+func toolStartupPreDeliveryReason(err error) (bool, string) {
+	retry, matched, reason := classifyToolStartupPreDeliveryError(err)
+	if !matched || !retry || errors.As(err, new(nativeThreadStartedError)) {
+		return false, ""
+	}
+	return true, reason
+}
+
+// classifyToolStartupPreDeliveryError classifies coded Codex and Antigravity MCP tool-startup refusals.
+// Deterministic catalog/configuration gaps (persona_tools_missing_tools, missing_tools, discovery_failed, or
+// retryable:false) return matched=true, retry=false so they never fall through to text heuristics.
+func classifyToolStartupPreDeliveryError(err error) (retry, matched bool, reason string) {
+	var re *rpc.Error
+	if !errors.As(err, &re) {
+		return false, false, ""
+	}
+	switch re.Code {
+	case "persona_tools_startup_timeout", "persona_tools_startup_failed", "persona_tools_missing_tools", proto.CodeAgyMCPUnavailable:
+	default:
+		return false, false, ""
+	}
+	if re.Code == "persona_tools_missing_tools" || len(re.Data) == 0 {
+		return false, true, ""
+	}
+	var data struct {
+		Delivered string `json:"delivered"`
+		Retryable bool   `json:"retryable"`
+		Reason    string `json:"reason"`
+	}
+	if json.Unmarshal(re.Data, &data) != nil || data.Delivered != "none" || !data.Retryable {
+		return false, true, ""
+	}
+	if re.Code == proto.CodeAgyMCPUnavailable && (data.Reason == "missing_tools" || data.Reason == "discovery_failed") {
+		return false, true, ""
+	}
+	return true, true, cmp.Or(data.Reason, re.Code)
 }
 
 // nodePreparationTimeout: the node ran out of time preparing the message (a start's profile or launcher checks, or its
@@ -245,7 +314,7 @@ func isTransientTurnFailure(sess proto.Session, sessionCode, textCode, text stri
 		return false
 	}
 	code := cmp.Or(sessionCode, textCode)
-	if isPermanentTurnCode(code) {
+	if isPermanentTurnCode(code) || safetyrefusal.BlocksAutoRetry(sess, code) || safetyrefusal.Text(text) {
 		return false
 	}
 	if cls := ClassifyTransientErrorText(text); cls != "" {
@@ -274,7 +343,7 @@ func isNonRetryableTurnFailure(sess proto.Session, sessionCode, textCode, text s
 		return true
 	}
 	code := cmp.Or(sessionCode, textCode)
-	if isPermanentTurnCode(code) || code == proto.TurnErrorAuthFailed {
+	if isPermanentTurnCode(code) || code == proto.TurnErrorAuthFailed || safetyrefusal.BlocksAutoRetry(sess, code) {
 		return true
 	}
 	return proto.UnrecoverableTurnErrorCode(text) != "" ||

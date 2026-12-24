@@ -587,7 +587,7 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
                   cancel: () => setOwnerConfirmed((c) => { const rows = { ...c.rows }; delete rows[i]; return { ...c, rows }; }),
                 } : undefined}
               />
-              {!tTask.readonly && collaborationRolesOn && (() => {
+              {collaborationRolesOn && (() => {
                 const summary = planPipelineSummary(tTask.role_pipeline);
                 return summary ? (
                   <div data-plan-pipeline-summary className="mt-1 truncate text-submeta text-ink-3">{summary}</div>
@@ -850,13 +850,7 @@ function PlanTaskRow({ n, planId, taskIndex, conversation, open, task, permissio
       } else if (recData) {
         if (recData.auto_machine_id) {
           const autoRec = recData.recommendations.find((r) => r.machine_id === recData.auto_machine_id);
-          const detail = recData.auto_reason.trim() || formatRecommendationSummary(autoRec);
-          if (recData.hub_fallback) {
-            placementTone = "warn";
-            placementNote = detail || t("assistant-tasks.plan_machine_hub_fallback", { name: autoName });
-          } else {
-            placementNote = detail;
-          }
+          placementNote = recData.auto_reason.trim() || formatRecommendationSummary(autoRec);
         } else {
           placementTone = "warn";
           placementNote = t("assistant-tasks.plan_machine_no_match");

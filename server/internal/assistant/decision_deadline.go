@@ -49,12 +49,7 @@ func (a *acceptAsk) deadlineText(l i18n.Lang, loc *time.Location, now time.Time,
 		}
 		return i18n.T(l, "assistant-reports.deadline_manual_resume_overdue", args)
 	}
-	return deadlineText(l, loc, a.Deadline, a.Reversible, now)
-}
-
-// defaultReason is the reason a decision taken by default at deadline records, in the owner's language.
-func defaultReason(l i18n.Lang, loc *time.Location, deadline time.Time) string {
-	return askround.DefaultReason(l, loc, deadline)
+	return askround.CardDeadlineText(l, loc, a.Deadline, a.Reversible && !findingDropCard(a.Reason, a.Options), grantsByPress(a.Options, a.Recommend), now)
 }
 
 // sweepDecisionDeadlines handles every decision whose deadline passed unanswered: the supervised tasks' and the
@@ -139,15 +134,14 @@ func (s *Service) handleTaskDeadline(ctx context.Context, id string, asked, now 
 		b.mu.Unlock()
 		return
 	}
-	_, findingDrop := findingDropID(a.Reason)
-	if !findingDrop && a.Reversible && a.Recommend != "" && !a.manualTerminalRecommendation(t.Agents) {
+	if !findingDropCard(a.Reason, a.Options) && !grantsByPress(a.Options, a.Recommend) && a.Reversible && a.Recommend != "" && !a.manualTerminalRecommendation(t.Agents) {
 		b.mu.Unlock()
 		result, err := s.acceptTryAsDismissalLocked(ctx, id, "", asked, true)
 		switch {
 		case err != nil:
 			// A failed delivery keeps the deadline handled: the owner decides instead.
 			s.logf("task %s: deadline passed, the recommendation did not reach the agent: %v", id, err)
-			s.remindOverdue(ctx, id, asked)
+			s.remindOverdue(ctx, id, asked, now)
 		case result.taken:
 			s.logf("task %s: deadline passed unanswered: recommendation taken by default", id)
 		}
@@ -170,7 +164,7 @@ func (s *Service) handleTaskDeadline(ctx context.Context, id string, asked, now 
 	}
 	b.mu.Unlock()
 	s.logf("task %s: deadline passed without an executable default: reminded, not taken", id)
-	s.remindOverdue(ctx, id, asked)
+	s.remindOverdue(ctx, id, asked, now)
 }
 
 // deadlineAnswered marks the deadline of task id's decision asked at handled, because the owner answered it with a
@@ -187,8 +181,13 @@ func (s *Service) deadlineAnswered(ctx context.Context, id string, asked time.Ti
 
 // remindOverdue reminds the owner of task id's decision that cannot be undone and is past its deadline: the decision
 // push again (it says it is overdue), and its card again when it had one.
-func (s *Service) remindOverdue(ctx context.Context, id string, asked time.Time) {
-	_, _ = s.pushDecisionAbout(ctx, id, asked)
+func (s *Service) remindOverdue(ctx context.Context, id string, asked, now time.Time) {
+	held, _ := s.askCopy(id)
+	if sent, _ := s.pushDecisionAbout(ctx, id, asked); sent && !s.attentionMode().HoldsDecisions(ctx) && s.endWait(ctx, id, asked, now) {
+		if t, ok := s.todoNow(id); ok { // one still held for a briefing is not pushed a second time, and told as when it is
+			s.tellMainOfHeld(ctx, t, &held)
+		}
+	}
 	a, err := s.askRound(ctx, id, asked.Format(timeKeyLayout))
 	if err != nil || a == nil || a.MessageID == "" || a.DueAt.IsZero() || a.AgentReply != nil {
 		return
@@ -229,13 +228,6 @@ func (s *Service) remindOverdue(ctx context.Context, id string, asked time.Time)
 }
 
 // ---- ask_user ----
-
-type askDeadline = askround.Deadline
-
-// askDeadlineArgs are ask_user's deadline arguments.
-type askDeadlineArgs = askround.DeadlineArgs
-
-var askDeadlineOf = askround.DeadlineOf
 
 // askTodoDeadlineDue: question a's to-do is past its deadline, unanswered and not handled yet, or its default was
 // being sent when the assistant stopped (ByDefault, not answered, no claim held any more).
@@ -322,11 +314,11 @@ func (s *Service) askTodoDue(ctx context.Context, id string, inline bool, now ti
 		// The owner's own decision, past its deadline: P0 even in the hub's low-distraction mode.
 		s.push(withCard(ctx, askDeadlineCardSource(a)), Notification{Subtitle: "Persona", DeviceID: s.settings(ctx).MachineID,
 			Title: i18n.T(l, "assistant-ask_todo.overdue_title"),
-			Body:  clip(oneLine(t.Title), 120) + "\n" + deadlineText(l, loc, a.Deadline, false, now),
+			Body:  clip(oneLine(t.Title), 120) + "\n" + askround.CardDeadlineText(l, loc, a.Deadline, false, a.RecommendsGrant(), now),
 			Level: assistantwire.LevelP0, RelatedKey: "ask-overdue:" + id + "@" + a.Deadline.UTC().Format(time.RFC3339)})
 		return nil
 	}
-	reason := defaultReason(l, loc, a.Deadline)
+	reason := askround.DefaultReason(l, loc, a.Deadline)
 	var choices []askChoice
 	for j, q := range a.Questions {
 		if j < len(a.Recommends) {
@@ -420,7 +412,7 @@ func (s *Service) askDefaultFailed(ctx context.Context, id string) {
 // deadline: its recommended options, taken by default. Otherwise that it waits as a to-do, saying when its options are
 // taken by default (a deadline after the card's wait), or that its deadline passed and, as it cannot be undone, nothing
 // was taken.
-func (s *Service) askExpiredResult(ctx context.Context, ix proto.Interaction, t Todo, d askDeadline) string {
+func (s *Service) askExpiredResult(ctx context.Context, ix proto.Interaction, t Todo, d askround.Deadline) string {
 	moved := prompts.QuestionMovedToTodo{TodoID: t.ID, Title: t.Title}
 	if d.At.IsZero() {
 		return prompts.RenderQuestionMovedToTodo(moved)
@@ -435,7 +427,7 @@ func (s *Service) askExpiredResult(ctx context.Context, ix proto.Interaction, t 
 	// The card waited until the deadline (it may end a moment before it).
 	choices := s.askTodoDue(ctx, t.ID, true, maxTime(now, d.At))
 	if choices == nil {
-		moved.Overdue = !d.Reversible
+		moved.Overdue, moved.OwnerOnly = !d.Reversible, askround.GrantCard(ix)
 		return prompts.RenderQuestionMovedToTodo(moved)
 	}
 	q := prompts.QuestionDefaulted{Deadline: d.At.In(loc).Format("01-02 15:04"), TodoID: t.ID}

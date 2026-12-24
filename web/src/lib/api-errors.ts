@@ -202,8 +202,19 @@ export function agyQuotaLimit(text?: string): { resetsInMs?: number } | undefine
   return { resetsInMs: ((h * 60 + min) * 60 + sec) * 1000 };
 }
 
+const REFUSAL_MARKERS = ["safeguards flagged", "[frontier_llm]", "safety classifier refused", "safety_classifier", "safety refusal", "content_filter",
+  "flagged for possible cybersecurity risk", "flagged for possible biological risk", "limited access to this content for safety reasons",
+  "safeguards sometimes flag", '"stop_reason":"refusal"', '"stop_reason": "refusal"'];
+
+/** A turn the model's safeguards declined, whichever service says so: the hub's safetyrefusal.Text, held to the same
+ *  samples (its testdata/texts.json). */
+export function safeguardsError(text?: string): boolean {
+  const s = (text ?? "").toLowerCase();
+  return REFUSAL_MARKERS.some((m) => s.includes(m)) || (s.includes("can't help with this") && s.includes("start a new session to continue"));
+}
+
 function fixCode(s: string): string | undefined {
-  if (s.includes("safeguards flagged this message") || s.includes("[frontier_llm]")) return "safeguards";
+  if (safeguardsError(s)) return "safeguards";
   if ((STATUS_400.test(s) || s.includes("not representable")) && TOOL_SEARCH.some((m) => s.includes(m))) return "tool_search_unsupported";
   if (inlineMediaBudgetError(s)) return MEDIA_BUDGET_CODE;
   if (imageLimitError(s)) return IMAGE_LIMIT_CODE;
@@ -216,7 +227,9 @@ function fixCode(s: string): string | undefined {
 }
 
 const STATUS_RE = /^\s*(\d{3})\b/;
-const REQUEST_RE = /\b(?:req(?:uest)?(?:[ _-]?id)?)[:=\s"]+([A-Za-z0-9_-]{8,})/i;
+// A bare "Request" followed by ordinary prose is not an ID label. Keep explicit labels and the
+// legacy "Req <id>" / "Request <numeric or digit-bearing id>" forms.
+const REQUEST_RE = /\b(?:req(?:[ _-]?id)?[:=\s"]+|request[ _-]?id[:=\s"]+|request["\s]*[:=][\s"]*|request\s+(?=[A-Za-z0-9_-]*\d))([A-Za-z0-9_-]{8,})/i;
 const SESSION_RE = /\bsession(?:[ _-]?id)?[:=\s"]+([A-Za-z0-9_:-]{6,})/i;
 
 /** Permanent conversation failures take precedence over generic upstream statuses and retry hints. */

@@ -19,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/codemode"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -487,6 +488,12 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			return nil, rerr
 		}
 		p.Name = compat.MCPToolIdentity(p.Name)
+		if codexReadonlyRoutine() {
+			p.Arguments = readonlyRoutineCall(p.Name, p.Arguments)
+			if p.Arguments == nil {
+				return nil, &rpcError{Code: -32602, Message: "Read-only routines only support knowledge queries and routine results"}
+			}
+		}
 		if toolSet() == assistantwire.ReadonlyReportsToolSet && !assistantwire.IsReadonlyReportTool(p.Name) {
 			return nil, &rpcError{Code: -32602, Message: "This MCP server exposes only task reporting tools"}
 		}
@@ -520,72 +527,31 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 				return toolResult(proto.TextResult(err.Error(), true)), nil
 			}
 		}
-		if p.Name == fileTransferTool { // a path on this computer relative to the agent's directory (file_transfer.go)
-			p.Arguments = fileTransferArgs(p.Arguments, workingDir())
+		convID := resolveMetaConversationID(
+			p.Meta.ConversationID, p.Meta.ConversationID2,
+			p.Meta.CascadeID, p.Meta.CascadeID2,
+			p.Meta.SessionID, p.Meta.SessionID2,
+		)
+		if p.Name == codeExecTool {
+			return handleCodeExecCall(ctx, p.Arguments, convID)
 		}
-		var copied *clipboardCopy // phone_clipboard_set with file: read here, on the agent's machine (clipboard_file.go)
-		if p.Name == clipboardSetTool {
-			args, c, err := clipboardFileArgs(p.Arguments)
-			if err != nil {
-				return toolResult(proto.TextResult(err.Error(), true)), nil
-			}
-			p.Arguments, copied = args, c
-		}
-		// Phone round trips, approvals and ask_user can take a while (the user may need to unlock the phone).
-		// Only the explicit read-only KB query set gets the shorter ceiling in quick_read_timeout.go.
-		ctx, cancel, quickRead := withToolCallTimeout(ctx, p.Name)
-		defer cancel()
-		// pane: an agent's MCP server has no session id of its own; the node knows the session in its pane
-		// (report_to_supervisor and the todo tools need to know whose call it is: node callerTools).
-		// op_id names this one call: the same on every try while callNode waits out a hub switch, and handed on to
-		// the hub by the node, so the call is one operation wherever it is answered.
-		call := map[string]any{"kind": "mcp.call", "away_ok": true, "name": p.Name, "args": p.Arguments,
-			"session_id": sessionID(), "assistant": isAssistant(), "guest": isGuest(), "pane": nodeclient.HookPane(os.Getenv),
-			"op_id": newOpID()}
-		req.seen.attach(call, p.Name)
-		if compactSurface && p.Name == "schedule_followup" {
-			call["compact_schedule_once"] = true
-		}
-		if via != "" {
-			call["via"] = string(via)
-		}
-		if thread := os.Getenv("CODEX_THREAD_ID"); thread != "" {
-			call["codex_thread_id"] = thread
-		}
-		for _, cid := range []string{p.Meta.ConversationID, p.Meta.ConversationID2, p.Meta.CascadeID, p.Meta.CascadeID2, p.Meta.SessionID, p.Meta.SessionID2} {
-			if cid = strings.TrimSpace(cid); cid != "" {
-				call["mcp_conversation_id"] = cid
-				break
-			}
-		}
-		if token := os.Getenv("PERSONA_A2A_TOKEN"); token != "" {
-			call["a2a_token"] = token
-		}
-		if token := os.Getenv(nodeclient.ReadonlyReportTokenEnv); token != "" {
-			call["readonly_report_token"] = token
-		}
-		if set := toolSet(); set != "" {
-			call["tool_set"] = set // the node runs no tool outside the narrower set here (node/hooks.go)
-		}
-		if scope := mcpScope(); scope != "" {
-			call["mcp_scope"] = scope
-		}
-		if mcpWaitFrom(ctx) != nil {
-			call["wait_updates"] = true // an older node ignores this and returns only its final line
-		}
-		line, err := nodeclient.DurableReportCall(ctx, call, callNode)
+		res, quickRead, err := invokeTool(ctx, toolInvokeParams{
+			Name:           p.Name,
+			Arguments:      p.Arguments,
+			ConversationID: convID,
+			Via:            via,
+			CompactSurface: compactSurface,
+			Seen:           req.seen,
+		})
 		if err != nil {
-			if quickRead && !errors.Is(err, nodeclient.ErrNoNode) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			if quickRead && !errors.Is(err, nodeclient.ErrNoNode) && errors.Is(err, context.DeadlineExceeded) {
 				return toolResult(proto.TextResult(quickKBTimeoutText(p.Name), true)), nil
 			}
+			var badResp badNodeResponseError
+			if errors.As(err, &badResp) {
+				return toolResult(proto.TextResult(fmt.Sprintf("bad response from Persona node (%v)", badResp.err), true)), nil
+			}
 			return toolResult(proto.TextResult(callFailure(ctx, err), true)), nil
-		}
-		var res proto.ToolResult
-		if err := json.Unmarshal(line, &res); err != nil {
-			return toolResult(proto.TextResult(fmt.Sprintf("bad response from Persona node (%v)", err), true)), nil
-		}
-		if copied != nil {
-			res = copied.answer(res)
 		}
 		appendFoldParams(&res, foldSchema)
 		appendCurrentSchema(ctx, p.Name, &res)
@@ -593,6 +559,110 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		return toolResult(res), nil
 	}
 	return nil, &rpcError{Code: -32601, Message: "method not found: " + req.Method}
+}
+
+type toolInvokeParams struct {
+	Name           string
+	Arguments      json.RawMessage
+	ConversationID string
+	Via            assistantwire.MCPCallVia
+	CodeWriteHash  string
+	CompactSurface bool
+	Seen           schemaViews
+}
+
+type badNodeResponseError struct{ err error }
+
+func (e badNodeResponseError) Error() string { return e.err.Error() }
+func (e badNodeResponseError) Unwrap() error { return e.err }
+
+func resolveMetaConversationID(candidates ...string) string {
+	for _, cid := range candidates {
+		if cid = strings.TrimSpace(cid); cid != "" {
+			return cid
+		}
+	}
+	return ""
+}
+
+// invokeTool sends one real mcp.call through callNode with a fresh UUIDv4 op_id and
+// the current session's full identity fields, returning the raw proto.ToolResult
+// before guardToolResult. Both ordinary tools/call and local code_exec sub-calls use
+// this exact path so every manager gate, visibility check, approval card and op_id
+// idempotency receipt applies identically with zero gate duplication.
+func invokeTool(ctx context.Context, in toolInvokeParams) (proto.ToolResult, bool, error) {
+	if in.CodeWriteHash != "" && (in.Name == clipboardSetTool || in.Name == fileTransferTool) {
+		return proto.ErrorResult("write_not_allowed", "This local tool is unavailable inside Code Mode.", 0), false, nil
+	}
+	args := in.Arguments
+	if in.Name == fileTransferTool { // a path on this computer relative to the agent's directory (file_transfer.go)
+		args = fileTransferArgs(args, workingDir())
+	}
+	var copied *clipboardCopy // phone_clipboard_set with file: read here, on the agent's machine (clipboard_file.go)
+	if in.Name == clipboardSetTool {
+		a, c, err := clipboardFileArgs(args)
+		if err != nil {
+			return proto.TextResult(err.Error(), true), false, nil
+		}
+		args, copied = a, c
+	}
+	// Phone round trips, approvals and ask_user can take a while (the user may need to unlock the phone).
+	// Only the explicit read-only KB query set gets the shorter ceiling in quick_read_timeout.go.
+	callCtx, cancel, quickRead := withToolCallTimeout(ctx, in.Name)
+	defer cancel()
+	// pane: an agent's MCP server has no session id of its own; the node knows the session in its pane
+	// (report_to_supervisor and the todo tools need to know whose call it is: node callerTools).
+	// op_id names this one call: the same on every try while callNode waits out a hub switch, and handed on to
+	// the hub by the node, so the call is one operation wherever it is answered.
+	call := map[string]any{"kind": "mcp.call", "away_ok": true, "name": in.Name, "args": args,
+		"session_id": sessionID(), "assistant": isAssistant(), "guest": isGuest(), "pane": nodeclient.HookPane(os.Getenv),
+		"op_id": newOpID()}
+	in.Seen.attach(call, in.Name)
+	if in.CompactSurface && in.Name == "schedule_followup" {
+		call["compact_schedule_once"] = true
+	}
+	if in.Via != "" {
+		call["via"] = string(in.Via)
+	}
+	if in.CodeWriteHash != "" {
+		call["code_write_hash"] = in.CodeWriteHash
+	}
+	if thread := os.Getenv("CODEX_THREAD_ID"); thread != "" {
+		call["codex_thread_id"] = thread
+	}
+	if in.ConversationID != "" {
+		call["mcp_conversation_id"] = in.ConversationID
+	}
+	if token := os.Getenv("PERSONA_A2A_TOKEN"); token != "" {
+		call["a2a_token"] = token
+	}
+	if token := os.Getenv(nodeclient.ReadonlyReportTokenEnv); token != "" {
+		call["readonly_report_token"] = token
+	}
+	if set := toolSet(); set != "" {
+		call["tool_set"] = set // the node runs no tool outside the narrower set here (node/hooks.go)
+	}
+	if scope := mcpScope(); scope != "" {
+		call["mcp_scope"] = scope
+	}
+	if mcpWaitFrom(callCtx) != nil {
+		call["wait_updates"] = true // an older node ignores this and returns only its final line
+	}
+	line, err := nodeclient.DurableReportCall(callCtx, call, callNode)
+	if err != nil {
+		if callCtx.Err() != nil && ctx.Err() == nil && !errors.Is(err, nodeclient.ErrNoNode) {
+			return proto.ToolResult{}, quickRead, callCtx.Err()
+		}
+		return proto.ToolResult{}, quickRead, err
+	}
+	var res proto.ToolResult
+	if err := json.Unmarshal(line, &res); err != nil {
+		return proto.ToolResult{}, quickRead, badNodeResponseError{err: err}
+	}
+	if copied != nil {
+		res = copied.answer(res)
+	}
+	return res, quickRead, nil
 }
 
 // checkCallParams rejects a tools/call the node must not run (MCP: invalid params are -32602): the tool handlers
@@ -618,7 +688,7 @@ func checkCallParams(name *string, args *json.RawMessage) *rpcError {
 var (
 	dialNode             = nodeclient.DialInterruptible
 	retryEvery           = 500 * time.Millisecond
-	toolsListTimeout     = 15 * time.Second
+	toolsListTimeout     = 45 * time.Second
 	afterInflightCleanup func(key string)
 	watchStarted         func()
 )
@@ -647,30 +717,100 @@ func hasCallOpID(req any) bool {
 // While no node listens (ErrNoNode), nothing was sent so every peer can retry. When the manager announced receiver-side
 // op_id deduplication (opIDDedupEnabled) and the request carries an op_id, a transport drop after sending is also
 // retried with the same op_id; older managers without that announcement keep the send-once guard.
+// When PERSONA_MANAGER_HOT_HANDOVER is enabled and the call carries an op_id, transient handover/offline errors are
+// also retried inside handoverCallRetryWindow (15s) preserving the same op_id.
 func callNode(ctx context.Context, req any) ([]byte, error) {
 	var redialUntil time.Time
-	canResend := opIDDedupEnabled(ctx) && hasCallOpID(req)
-	for {
+	hasOpID := hasCallOpID(req)
+	hotHandover := assistantwire.HotHandoverEnabled() && hasOpID
+	call, _ := req.(map[string]any)
+	_, codeWrite := call["code_write_hash"]
+	canResend := opIDDedupEnabled(ctx) && hasOpID && !codeWrite
+	for attempt := 0; ; attempt++ {
 		line, err := dialNode(ctx, req)
-		if err == nil || ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return line, err
 		}
-		if !errors.Is(err, nodeclient.ErrNoNode) && !canResend {
+		retryTransientReply := false
+		if err == nil {
+			if !hotHandover || !isRetryableHandoverReply(line, canResend) {
+				return line, nil
+			}
+			retryTransientReply = true
+		} else if !errors.Is(err, nodeclient.ErrNoNode) && !canResend {
 			return line, err
 		}
 		now := time.Now()
 		if redialUntil.IsZero() {
-			redialUntil = now.Add(callRedialFor)
+			budget := callRedialFor
+			if retryTransientReply {
+				budget = handoverCallRetryWindow
+			}
+			redialUntil = now.Add(budget)
+		} else if retryTransientReply {
+			if capUntil := now.Add(handoverCallRetryWindow); capUntil.Before(redialUntil) {
+				redialUntil = capUntil
+			}
 		}
 		if !now.Before(redialUntil) {
 			return line, err
 		}
+		wait := retryEvery
+		if hotHandover {
+			wait = handoverRetryBackoff(attempt)
+		}
+		if rem := time.Until(redialUntil); rem < wait {
+			wait = rem
+		}
+		if wait <= 0 {
+			return line, err
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
+			if err == nil {
+				err = ctx.Err()
+			}
 			return nil, err
-		case <-time.After(retryEvery):
+		case <-timer.C:
 		}
 	}
+}
+
+// handoverCallRetryWindow bounds bounded callNode retries during a manager hot handover (aligned with 15s hold).
+var handoverCallRetryWindow = 15 * time.Second
+
+func handoverRetryBackoff(attempt int) time.Duration {
+	step := retryEvery / 4
+	if step <= 0 {
+		step = 50 * time.Millisecond
+	}
+	for i := 0; i < attempt && step < retryEvery; i++ {
+		step *= 2
+	}
+	if step > retryEvery {
+		return retryEvery
+	}
+	return step
+}
+
+func isRetryableHandoverReply(line []byte, canResend bool) bool {
+	var res proto.ToolResult
+	if json.Unmarshal(line, &res) != nil || !res.IsError {
+		return false
+	}
+	for _, c := range res.Content {
+		low := strings.ToLower(c.Text)
+		if strings.Contains(low, "persona hub is not connected") {
+			return true
+		}
+		if canResend && (strings.Contains(low, "assistant_offline") ||
+			strings.Contains(low, "manager handover")) {
+			return true
+		}
+	}
+	return false
 }
 
 // callFailure is the tool result text for a call callNode could not complete. Only ErrNoNode means nothing was sent;
@@ -701,6 +841,7 @@ func newOpID() string {
 
 // listTools asks the local node for the tools until ctx ends: the node may still be starting or reconnecting to the hub.
 func listTools(ctx context.Context) (toolSnapshot, error) {
+	var lastErr error
 	for {
 		tools, err := listToolsOnce(ctx, toolSnapshot{})
 		if err == nil {
@@ -709,12 +850,33 @@ func listTools(ctx context.Context) (toolSnapshot, error) {
 		if errors.Is(err, errSupersededCatalog) && ctx.Err() == nil {
 			continue
 		}
+		if !isDiscoveryContextError(err) {
+			lastErr = err
+		}
 		select {
 		case <-ctx.Done():
-			return toolSnapshot{}, err
+			return toolSnapshot{}, finishListToolsError(ctx, err, lastErr)
 		case <-time.After(retryEvery):
 		}
 	}
+}
+
+func isDiscoveryContextError(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, errDiscoveryTimeout) || errors.Is(err, errDiscoveryCanceled)
+}
+
+func finishListToolsError(ctx context.Context, err, lastErr error) error {
+	if lastErr == nil {
+		return err
+	}
+	base := err
+	if !isDiscoveryContextError(base) && ctx.Err() != nil {
+		base = describeDiscoveryError(ctx.Err())
+	} else {
+		base = describeDiscoveryError(base)
+	}
+	return fmt.Errorf("%w (last upstream error: %w)", base, lastErr)
 }
 
 func listToolsOnce(ctx context.Context, previous toolSnapshot) (toolSnapshot, error) {
@@ -750,7 +912,13 @@ func describeDiscoveryError(err error) error {
 	}
 }
 
-func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (toolSnapshot, error) {
+func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSnapshot, err error) {
+	space := previous.Space
+	defer func() {
+		if err == nil {
+			snap.Space = space
+		}
+	}()
 	req := map[string]any{"kind": "mcp.tools", "away_ok": true, "assistant": isAssistant(), "session_id": sessionID(), "guest": isGuest(),
 		"pane": nodeclient.HookPane(os.Getenv), "input": map[string]string{"revision": previous.Revision, "session": previous.Session}}
 	if !foldAliasMode() && isAssistant() {
@@ -790,12 +958,28 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (toolSnapsho
 	if err := json.Unmarshal(line, &res); err != nil {
 		return toolSnapshot{}, fmt.Errorf("bad response from Persona node: %w", err)
 	}
+	space = res.Space
 	if res.Error != "" { // the node could not reach the hub (node/hooks.go)
 		return toolSnapshot{}, fmt.Errorf("Persona node could not list tools: %s", res.Error)
 	}
 	if res.Unchanged {
 		previous.Revision, previous.Session, previous.OpIDDedup = res.Revision, res.Session.String(), res.OpIDDedup
 		return previous, nil
+	}
+	readonlyReports := toolSet() == assistantwire.ReadonlyReportsToolSet
+	if readonlyReports {
+		// The reporting helper always advertises the allowlisted catalog whole,
+		// even when talking to an older Manager that marks it folded.
+		res.Tools = assistantwire.ReadonlyReportTools(res.Tools, compat.MCPToolIdentity)
+		res.Folding = false
+		res.SOTASurface = false
+		res.SOTAScene = ""
+		res.SOTALoading = nil
+		res.ReadHints = nil
+	}
+	routine := codexReadonlyRoutine()
+	if routine {
+		narrowRoutineCatalog(&res)
 	}
 	tools := []map[string]any{}
 	var work map[string]bool
@@ -805,8 +989,20 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (toolSnapsho
 	// Its advertisement is exactly the two meta-tools; every permitted tool is kept
 	// in the local fold snapshot (regardless of the manager's folding flag) so
 	// search and persona_tool_call dispatch by the original name still work.
-	aliasMode := foldAliasMode()
-	compact := res.Folding && res.SOTASurface && !aliasMode
+	// Read-only routine grants and reporting helpers use only direct names, including on the
+	// compatibility registration. An alias-only dispatcher cannot run them.
+	aliasMode := foldAliasMode() && !routine && !readonlyReports
+	codeLevel := codemode.Resolve(string(res.CodeModeLevel), &res.CodeMode)
+	worker := !isAssistant()
+	if !codeModeAllowed(res.CodeMode && codeLevel.AllowsRead(), routine, readonlyReports) || worker && !workerCodeModeAllowed(res) {
+		codeLevel = codemode.LevelOff
+	} else if worker {
+		codeLevel = codemode.LevelRead
+	}
+	codeMode := codeLevel.AllowsRead()
+	primary := codeLevel == codemode.LevelPrimary
+	folding := res.Folding || primary
+	compact := res.Folding && res.SOTASurface && !aliasMode && !primary
 	scene := toolfold.SceneMain // Compact replies from older managers were main-only.
 	if res.SOTAScene != "" {
 		scene, _ = toolfold.ParseScene(res.SOTAScene)
@@ -818,11 +1014,12 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (toolSnapsho
 			languageSuffix = prompts.MCPLanguageGuidance(*lang)
 		}
 	}
+	var codeCatalog []codemode.ToolSpec
 	for _, t := range res.Tools {
 		if os.Getenv("PERSONA_MCP_EXCLUDE_A2A") == "1" && assistantwire.IsA2ATool(t.Name) {
 			continue
 		}
-		if !aliasMode && t.WorkGuideTool && !res.HideWorkSearch && isAssistant() && !isGuest() && toolSet() == "" {
+		if !primary && !aliasMode && t.WorkGuideTool && !res.HideWorkSearch && isAssistant() && !isGuest() && toolSet() == "" {
 			if work == nil {
 				work = make(map[string]bool)
 			}
@@ -843,6 +1040,14 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (toolSnapsho
 				schema, description = withClipboardFile(schema, description)
 			}
 		}
+		if codeMode && !foldMetaNames[t.Name] && !codemode.IsMetaTool(t.Name) && (!worker || t.Access == proto.ToolAccessRead) {
+			codeCatalog = append(codeCatalog, codemode.NewToolSpec(t.Name, string(t.Access), description).
+				WithGroup(foldGroup(t.Name)).
+				WithInputSchema(schema))
+		}
+		if codeMode && t.Name == codeExecTool {
+			continue
+		}
 		switch {
 		case aliasMode:
 			// The alias namespace advertises only the synthesized meta-tools below;
@@ -852,7 +1057,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (toolSnapsho
 			}
 			foldEntries = append(foldEntries, toolfold.NewEntry(t.Name, foldGroup(t.Name), description, schema))
 			continue
-		case res.Folding:
+		case folding:
 			// Protocol-layer folding (#23568): the manager plan marks the fixed scene
 			// core eager and every other permitted tool deferred. The advertisement is
 			// the eager core (sorted below) plus the two synthesized meta-tools;
@@ -862,18 +1067,25 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (toolSnapsho
 			if foldMetaNames[t.Name] {
 				continue
 			}
-			if t.DeferLoading && !compact {
+			deferLoading := t.DeferLoading || routine
+			if primary {
+				deferLoading = !toolfold.CodePrimaryDirect(t.Name)
+			}
+			if deferLoading && !compact {
 				foldEntries = append(foldEntries, toolfold.NewEntry(t.Name, foldGroup(t.Name), description, schema))
-				continue
+				if !routine {
+					continue
+				}
 			}
 			foldCore[t.Name] = true
 		}
 		tool := map[string]any{"name": t.Name, "description": description, "inputSchema": schema}
-		if isAssistant() && !t.DeferLoading && !compact {
+		if !compact && (isAssistant() && (primary || !t.DeferLoading) || !t.DeferLoading && t.Name == "report_to_supervisor") {
 			// Claude Code keeps these loaded up front (#5838); the tools the manager deferred and other MCP servers'
-			// stay behind ToolSearch (#7317).
+			// stay behind ToolSearch (#7317). Agent sessions also keep report_to_supervisor loaded up front so
+			// read-only/plan Claude Code workers never lose the reporting channel behind ToolSearch (#39513).
 			meta := map[string]any{"anthropic/alwaysLoad": true}
-			if t.PinnedLoading {
+			if isAssistant() && t.PinnedLoading && !primary {
 				meta[pinnedLoadingMeta] = true
 			}
 			tool["_meta"] = meta
@@ -884,8 +1096,13 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (toolSnapsho
 		// Exactly the two fixed meta-tools in the canonical order; no core prefix and
 		// no work-search ad, so the old alias namespace costs ~1 KB instead of a
 		// second full catalog. The fold snapshot covers every permitted tool.
-		return toolSnapshot{Tools: []map[string]any{foldMetaTool(foldSearchTool), foldMetaTool(foldCallTool)},
-			Revision: res.Revision, Session: res.Session.String(), OpIDDedup: res.OpIDDedup,
+		aliasTools := []map[string]any{foldMetaTool(foldSearchTool), foldMetaTool(foldCallTool)}
+		if codeMode {
+			aliasTools = append(aliasTools, codeExecToolDef())
+			foldEntries = append(foldEntries, codeExecEntry())
+		}
+		return toolSnapshot{Tools: aliasTools,
+			Revision: res.Revision, Session: res.Session.String(), OpIDDedup: res.OpIDDedup, CodeMode: codeMode, CodeModeLevel: codeLevel, CodeCatalog: codeCatalog,
 			Fold: newFoldState(foldEntries, map[string]bool{}, res.ReadHints...)}, nil
 	}
 	// The advertised prefix has the same order after a reconnect. Folding adds its meta-tools after the sorted core.
@@ -894,18 +1111,28 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (toolSnapsho
 			return strings.Compare(a["name"].(string), b["name"].(string))
 		})
 	}
-	if res.Folding && (len(tools) > 0 || len(foldEntries) > 0) {
+	if folding && (primary || len(tools) > 0 || len(foldEntries) > 0) {
 		if compact {
 			if state := sotaState(ctx); state != nil {
 				state.setBudgets(res.SOTABudgets)
 			}
 			return sotaCatalog(ctx, toolSnapshot{Revision: res.Revision, Session: res.Session.String(),
-				OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage}, scene, tools, res.SOTALoading), nil
+				OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: codeMode, CodeModeLevel: codeLevel, CodeCatalog: codeCatalog}, scene, tools, res.SOTALoading), nil
 		}
 		sortTools()
-		tools = append(tools, foldMetaTool(foldSearchTool), foldMetaTool(foldCallTool))
+		if routine {
+			search := foldMetaTool(foldSearchTool)
+			search["description"] = "Find available knowledge and routine result tools. Call each tool directly by its listed name."
+			tools = append(tools, search)
+		} else {
+			tools = append(tools, foldMetaTool(foldSearchTool), foldMetaTool(foldCallTool))
+		}
+		if codeMode {
+			tools = append(tools, codeExecToolDef())
+			foldEntries = append(foldEntries, codeExecEntry())
+		}
 		return toolSnapshot{Tools: tools, WorkGuide: work, Revision: res.Revision, Session: res.Session.String(),
-			OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, Fold: newFoldState(foldEntries, foldCore, res.ReadHints...)}, nil
+			OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: codeMode, CodeModeLevel: codeLevel, CodeCatalog: codeCatalog, Fold: newFoldState(foldEntries, foldCore, res.ReadHints...)}, nil
 	}
 	if len(work) > 0 {
 		cwd, err := os.Getwd()
@@ -916,9 +1143,12 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (toolSnapsho
 			tools = append(tools, workSearchTool)
 		}
 	}
+	if codeMode {
+		tools = append(tools, codeExecToolDef())
+	}
 	sortTools()
 	return toolSnapshot{Tools: tools, WorkGuide: work, Revision: res.Revision, Session: res.Session.String(),
-		OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage}, nil
+		OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: codeMode, CodeModeLevel: codeLevel, CodeCatalog: codeCatalog}, nil
 }
 
 // The assistant's processes start this server with PERSONA_ASSISTANT / PERSONA_SESSION_ID (node/assistant.go): it

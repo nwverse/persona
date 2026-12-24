@@ -640,7 +640,7 @@ func (w *failingRoundStore) PutSetting(ctx context.Context, key string, v any) e
 func restartOnStore(t *testing.T, hub *rrHub, st assistant.Store) *assistant.Service {
 	t.Helper()
 	base := &settleIntegrationDevices{Devices: devices.New(devices.Options{}), hub: hub.settleIntegrationHub}
-	s := assistant.New(assistant.Options{
+	s := newService(assistant.Options{
 		Hub:     hub,
 		Devices: &rrDevices{settleIntegrationDevices: base, rr: hub},
 		Store:   func() assistant.Store { return st },
@@ -682,6 +682,7 @@ func TestRoundStartWriteFailureAcrossRestart(t *testing.T) {
 			Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: conn1, Rev: 10,
 		})
 		hub.setItems(parentID)
+		rr5BackdateLedger(t, database) // before the service reads it: a ledger written behind a live service is another service's
 
 		st := &failingRoundStore{DB: database}
 		s := restartOnStore(t, hub, st)
@@ -702,7 +703,6 @@ func TestRoundStartWriteFailureAcrossRestart(t *testing.T) {
 			t.Fatalf("expected 1 todo, got %d", len(list.Todos))
 		}
 		todoID := list.Todos[0].ID
-		rr5BackdateLedger(t, database)
 
 		t1 := time.Now().UTC()
 		hub.setItems(parentID, closedCodexItems(t1, "r5adv5a-p1", "Round 1 partial work, not done.")...)

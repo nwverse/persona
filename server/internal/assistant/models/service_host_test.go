@@ -41,7 +41,7 @@ import (
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
 
-// serviceHost is the Host the root package's Service is for the component (models_wire.go's modelsHost), as the root's
+// serviceHost is the Host the root package's Service is for the component (kernel/assembly/models.go's modelsHost), as the root's
 // tests built that Service: on the root's fake hub (fake_test.go's fakeHub, most with the machine "server"), with an
 // in-memory store or none, no device layer (Service.devs nil: no fleet), no trust source and no settings of its own
 // saved. The tests that moved here from the root package built such a Service only to reach the component
@@ -51,6 +51,9 @@ import (
 // names, so the moved tests set and read them as they did. The Host is embedded nil: a method none of these tests
 // needs panics instead of answering a guess, and whoever moves the next test adds it here the same way.
 type serviceHostStub struct{ Host }
+
+// PhysicalDeviceLayer is absent from this lightweight test host.
+func (serviceHostStub) PhysicalDeviceLayer() DeviceLayer { return nil }
 
 type serviceHost struct {
 	serviceHostStub

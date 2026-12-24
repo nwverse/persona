@@ -105,6 +105,7 @@ func SettingDecisionClass(key, action string, hasFields bool) DecisionClass {
 	// 3: outward identity, voice gate, and reply-relay behavior.
 	switch key {
 	case "assistant.outbound_identity",
+		"assistant.outbound_user_confirm",
 		"assistant.outbound_voice_gate",
 		"assistant.outbound_compose_mode",
 		"assistant.outbound_doc_brief_mode",
@@ -119,6 +120,7 @@ func SettingDecisionClass(key, action string, hasFields bool) DecisionClass {
 		key == "assistant.limit_fallbacks",
 		key == "assistant.meeting_transcription_default",
 		key == "execution.discovered_opt_in",
+		key == "launchers.hidden",
 		strings.HasPrefix(key, "model_profiles."),
 		strings.HasPrefix(key, "model_config."),
 		strings.HasPrefix(key, "models."):
@@ -154,6 +156,7 @@ func SettingDecisionClass(key, action string, hasFields bool) DecisionClass {
 		key == "assistant.blocked_herdr_sessions",
 		key == "agents.blocked_claude_dirs",
 		key == "agents.blocked_codex_dirs",
+		key == "agents.op_guard",
 		strings.HasPrefix(key, "extension."):
 		return DecisionOwnerKnows
 	}

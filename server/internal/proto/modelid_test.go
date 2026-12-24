@@ -39,6 +39,34 @@ func TestModelIDRuleText(t *testing.T) {
 	}
 }
 
+func TestGatewayChatModelID(t *testing.T) {
+	for _, ok := range []string{
+		"vendor/chat-model-20261128-loadtest",
+		"provider/model-v2-20261128-preview",
+		"org/next-pro",
+		"realtime/chat-model-20261128",
+		"flux-gw/next-pro",
+	} {
+		if !GatewayChatModelID(ok) {
+			t.Errorf("GatewayChatModelID(%q) = false, want true", ok)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		"-flag",
+		"text-embedding-3-large",
+		"openai/text-embedding-3-large",
+		"whisper-1",
+		"openai/tts-1",
+		"embedding/v1",
+		"tts/hd",
+	} {
+		if GatewayChatModelID(bad) {
+			t.Errorf("GatewayChatModelID(%q) = true, want false", bad)
+		}
+	}
+}
+
 func TestTrimModelWindow(t *testing.T) {
 	for in, want := range map[string]string{
 		"  claude-opus-5-5  ":  "claude-opus-5-5",
@@ -203,5 +231,33 @@ func TestCatalogVariantGroups(t *testing.T) {
 	}
 	if got := ResolveCatalogModelEffort(rows, "sample[1m]", "high", CatalogResolveOptions{}); got.ConcreteModel != "Sample-high[1m]" {
 		t.Fatalf("window duplicated: %+v", got)
+	}
+}
+
+func TestClampEffort(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		effort    string
+		supported []string
+		want      string
+	}{
+		{"empty supported returns request", "medium", nil, "medium"},
+		{"exact match returned", "high", []string{"high", "medium"}, "high"},
+		{"strongest below request in unsorted slice", "xhigh", []string{"max", "medium", "high"}, "high"},
+		{"weakest when all offered are higher and unsorted", "low", []string{"high", "medium"}, "medium"},
+		{"weakest skips unrecognized first entry", "low", []string{"custom", "max", "medium", "high"}, "medium"},
+		{"all unrecognized falls back to first entry", "low", []string{"custom-a", "custom-b"}, "custom-a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClampEffort(tc.effort, tc.supported); got != tc.want {
+				t.Fatalf("ClampEffort(%q, %v) = %q, want %q", tc.effort, tc.supported, got, tc.want)
+			}
+		})
+	}
+
+	catalog := []AgentModel{{ID: "unsorted", Efforts: []string{"high", "medium"}}}
+	got := ResolveCatalogModelEffort(catalog, "unsorted", "low", CatalogResolveOptions{ClampUnsupported: true})
+	if !got.Matched || got.WireEffort != "medium" || got.EffectiveEffort != "medium" {
+		t.Fatalf("ResolveCatalogModelEffort unsorted clamp = %+v, want medium", got)
 	}
 }

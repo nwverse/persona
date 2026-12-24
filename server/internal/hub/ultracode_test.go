@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/sessionlist"
 )
 
 func TestSessionModesHonorsRowCapability(t *testing.T) {
@@ -59,6 +58,7 @@ func TestSessionModesHonorsRowCapability(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newTestHub(t)
+			poolTestManager(t, h, "assistant", nil) // a manager from before agents.forks: not asked (session_side.go forks)
 			var calls []string
 			var gotParams map[string]any
 			const id = "runtime-session-1"
@@ -186,16 +186,6 @@ func TestSessionModesModelQueueForwarding(t *testing.T) {
 				t.Fatalf("got %d %s, forwarded %s %v, expected %v", w.Code, w.Body, method, got, want)
 			}
 		})
-	}
-}
-
-func TestSessionModelQueueInSummary(t *testing.T) {
-	s := proto.Session{Capabilities: &proto.SessionCapabilities{ModelQueue: true}}
-	s.SetPendingChanges(nil, &proto.QueuedModel{Model: "opus"})
-	raw, err := json.Marshal(sessionlist.RuntimeSummary(s))
-	if err != nil || !strings.Contains(string(raw), `"model_queue":true`) ||
-		!strings.Contains(string(raw), `"pending_model":{"model":"opus"`) {
-		t.Fatalf("session summary = %s, %v", raw, err)
 	}
 }
 

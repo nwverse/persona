@@ -22,7 +22,7 @@ vi.mock("../../lib/store", async (load) => ({
   listenSession: () => () => {},
 }));
 vi.mock("../../lib/panel", async (load) => ({ ...(await load<typeof import("../../lib/panel")>()), usePanel: () => null }));
-vi.mock("../session/TerminalPanel", () => ({ TerminalPanel: () => <div data-test-terminal /> }));
+vi.mock("../session/TerminalPanel", () => ({ TerminalPanel: ({ onUnsupported }: { onUnsupported: () => void }) => <div data-test-terminal onClick={onUnsupported} /> }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }) }));
 
 import { applyCompleteSessions, reset, setOutbox } from "../../lib/store";
@@ -61,6 +61,7 @@ async function open(view: React.ReactElement, session = row()) {
   act(() => root.render(view));
   for (let i = 0; i < 6; i++) await settle();
 }
+const backToChat = () => Array.from(host.querySelectorAll("button")).find((button) => button.textContent === t("agentmenus.back_to_chat"))!;
 const terminalButton = () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("lib-terminals.terminal")}"]`);
 const dot = () => terminalButton()?.parentElement?.querySelector("[data-terminal-waits]") ?? null;
 const agent = { kind: "agent", mid: "mac", sid: "s1" } as const;
@@ -191,6 +192,11 @@ it("keeps the chosen terminal mounted across a temporary inventory or session me
   await settle();
   expect(host.querySelector("[data-test-terminal]")).toBe(terminal);
   expect(terminal!.closest("[inert]")).toBeNull();
+  // A failed native Codex home scan can also return an unknown row with all controls cleared.
+  act(() => applyCompleteSessions([row({ status: "unknown", capabilities: { read: false, send: false, terminal: false } })]));
+  await settle();
+  expect(host.querySelector("[data-test-terminal]")).toBe(terminal);
+  expect(terminal!.closest("[inert]")).toBeNull();
   act(() => applyCompleteSessions([row()]));
   act(() => root.render(<ChatView mid="mac" sid="s1" inPage terminalAvailable />));
   await settle();
@@ -217,4 +223,114 @@ it("keeps an explicit terminal URL on an unavailable surface for a history-only 
   expect(host.querySelector("[data-terminal-unavailable]")).toBeNull();
   expect(host.querySelector("[data-test-terminal]")).not.toBeNull();
   expect(host.querySelector("[data-test-terminal]")!.closest("[inert]")).toBeNull();
+});
+
+it.each([false, true])("a blocked message-only session opens chat without a terminal entry (phone %s)", async (phone) => {
+  media.phone = phone;
+  const { navigate } = await import("../../lib/router");
+  act(() => navigate({ name: "session", mid: "mac", sid: "s1", view: "term" }, true));
+  await open(<ChatView mid="mac" sid="s1" inPage />, row({
+    status: "blocked", state: "needs_you", capabilities: { read: true, send: true, terminal: false },
+  }));
+  expect(host.querySelector("[data-test-terminal]")).toBeNull();
+  const fallback = host.querySelector("[data-terminal-unavailable]");
+  expect(fallback?.textContent).toContain(t("chat-chatview.terminal_unsupported"));
+  const back = backToChat();
+  expect(back.textContent).toContain(t("agentmenus.back_to_chat"));
+  act(() => back.click());
+  await settle();
+  expect(location.search).toContain("view=chat");
+  expect(terminalButton()).toBeNull();
+  expect((await menuItems()).some((x) => x.includes(t("lib-terminals.terminal")))).toBe(false);
+});
+
+it.each(["capabilities", "refusal"])("retires an open terminal when the session denies access through %s", async (source) => {
+  const { navigate } = await import("../../lib/router");
+  act(() => navigate({ name: "session", mid: "mac", sid: "s1", view: "term" }, true));
+  await open(<ChatView mid="mac" sid="s1" inPage />);
+  const terminal = host.querySelector<HTMLElement>("[data-test-terminal]")!;
+  expect(terminal).not.toBeNull();
+  if (source === "capabilities") {
+    act(() => applyCompleteSessions([row({ capabilities: { read: true, send: true, terminal: false } })]));
+  } else {
+    act(() => terminal.click());
+  }
+  await settle();
+  expect(host.querySelector("[data-test-terminal]")).toBeNull();
+  expect(host.querySelector("[data-terminal-unavailable]")?.textContent).toContain(t("chat-chatview.terminal_unsupported"));
+  act(() => backToChat().click());
+  await settle();
+  expect(location.search).toContain("view=chat");
+  expect(terminalButton()).toBeNull();
+});
+
+it("keeps a refusal through inventory refreshes but lets the same session open its new terminal", async () => {
+  const { navigate } = await import("../../lib/router");
+  act(() => navigate({ name: "session", mid: "mac", sid: "s1", view: "term" }, true));
+  const legacy = row({ host: "botmux", pane_id: "botmux:s1" });
+  await open(<ChatView mid="mac" sid="s1" inPage />, legacy);
+  act(() => host.querySelector<HTMLElement>("[data-test-terminal]")!.click());
+  await settle();
+  act(() => applyCompleteSessions([{ ...legacy, title: "Updated" }]));
+  await settle();
+  expect(host.querySelector("[data-test-terminal]")).toBeNull();
+  act(() => backToChat().click());
+  await settle();
+  expect(terminalButton()).toBeNull();
+  act(() => applyCompleteSessions([row({ host: "herdr", pane_id: "w1:p1", capabilities: { read: true, send: true, terminal: true } })]));
+  await settle();
+  expect(terminalButton()).not.toBeNull();
+  act(() => terminalButton()!.click());
+  await settle();
+  expect(host.querySelector("[data-test-terminal]")).not.toBeNull();
+});
+
+it("does not pollute persona.sessionView on passive ?view=term or ⋯ › Resume in terminal, and persists explicit header switches", async () => {
+  const { navigate } = await import("../../lib/router");
+  const { readView } = await import("../../lib/session-view");
+  const { setAgentDefaultView } = await import("../../lib/agent-default-view-write");
+  try {
+    // Passive ?view=term opens terminal without persisting per-agent memory.
+    act(() => navigate({ name: "session", mid: "mac", sid: "s1", view: "term" }, true));
+    await open(<ChatView mid="mac" sid="s1" inPage />);
+    expect(host.querySelector("[data-test-terminal]")?.closest("[inert]")).toBeNull();
+    expect(readView("mac", "s1")).toBeUndefined();
+
+    // Returning without ?view= lands on Chat (default).
+    act(() => navigate({ name: "session", mid: "mac", sid: "s1" }, true));
+    await settle();
+    expect(host.querySelector("[data-test-terminal]")?.closest("[inert]")).not.toBeNull();
+
+    // ⋯ › Resume in terminal opens terminal without polluting persona.sessionView.
+    act(() => applyCompleteSessions([row({ status: "offline", state: "offline", capabilities: { read: true, terminal: true } })]));
+    await settle();
+    act(() => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-chatview.more_actions")}"]`)!.click());
+    await settle();
+    openAgentMore();
+    const resumeItem = [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')]
+      .find((item) => item.textContent?.includes(t("chat-chatview.resume_in_terminal")));
+    expect(resumeItem).toBeDefined();
+    act(() => resumeItem!.click());
+    await settle();
+    expect(location.search).toContain("view=term");
+    expect(readView("mac", "s1")).toBeUndefined();
+
+    // Explicit header toggle persists per-agent memory.
+    const chatBtn = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-chatview.chat")}"]`)!;
+    act(() => chatBtn.click());
+    await settle();
+    expect(readView("mac", "s1")).toBe("chat");
+    act(() => terminalButton()!.click());
+    await settle();
+    expect(readView("mac", "s1")).toBe("term");
+
+    // Default Agent view setting applies to unremembered agents.
+    setAgentDefaultView("term");
+    act(() => navigate({ name: "session", mid: "mac", sid: "s2" }, true));
+    await open(<ChatView key="s2" mid="mac" sid="s2" inPage />, row({ session_id: "s2" }));
+    expect(host.querySelector("[data-test-terminal]")?.closest("[inert]")).toBeNull();
+    expect(readView("mac", "s2")).toBeUndefined();
+  } finally {
+    setAgentDefaultView("chat");
+  }
 });

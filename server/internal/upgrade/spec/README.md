@@ -11,7 +11,7 @@ transition graph (see [Trace refinement](#trace-refinement)).
 
 - Sync revision: `origin/main` @ `24c3dc11cfb` (contains #35790).
 - Checker: TLC `tla2tools.jar` **v1.8.0** (official release), SHA-256
-  `b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7`, on
+  `146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89`, on
   OpenJDK 21.
 - One command reproduces everything: `bash tools/run_suite.sh`
   (or `bash scripts/ci/upgrade_formal.sh` from the repository root).
@@ -107,7 +107,7 @@ pattern is the durable anchor.
 | `RestoreAll` | `update/install.go:171` |
 | Watch driver / rename target / history marker | `server/internal/update/watch.go:31 / 98 / 81` |
 | **B2** `Unclaim` (`.watch` → pending) | `update/watch.go:104` |
-| **B2** boot calls `Unclaim` before the phase branch | `server/internal/hub/selfupdate.go:358` |
+| **B2** boot calls `Unclaim` before the phase branch | `server/internal/hub/updateprogram/boot.go:43` |
 | Real boot recovery entry for drills | `hub/selfupdate.go:470` (`BootRecoveryForTest`) |
 | Begin-cutover save callback wiring | `server/internal/hub/selfupdate_cutover.go:49` |
 | Watchdog atomic claim before rename | `server/internal/hubcli/updatewatch.go:58` |

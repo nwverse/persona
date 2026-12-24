@@ -427,6 +427,12 @@ def voice_lint_values():
         yield case["expected"]["definition"], f"{where}.expected.value", case["expected"]["value"]
 
 
+def assistant_timeline():
+    """Every source entry's placement eligibility and stable anchor (#37328)."""
+    for where, c in domain_cases("assistant-timeline"):
+        yield "TimelineEntryMeta", f"{where}.input.meta", c["input"]["meta"]
+
+
 def ui_placements():
     for c in cases("ui-placements/wire.json"):
         for side, members in (
@@ -438,9 +444,23 @@ def ui_placements():
     for case in cases("ui-placements/entry-presentation.json"):
         yield "UIPlacementRecommendation", f"{case['name']}.input.recommendation", case["input"]["recommendation"]
         yield "UIPlacementPatch", f"{case['name']}.input.patch", case["input"]["patch"]
+    for case in cases("ui-placements/timeline.json"):
+        for key, definition in (("layout", "UIPlacementLayout"), ("recommendation", "UIPlacementRecommendation"), ("patch", "UIPlacementPatch")):
+            yield definition, f"{case['name']}.input.{key}", case["input"][key]
+
+
+def ui_placement_usage():
+    for c in cases("ui-placements/usage.json"):
+        for key, definition in (
+            ("policy", "UIPlacementUsagePolicy"),
+            ("bucket", "UIPlacementUsageBucket"),
+            ("batch", "UIPlacementUsageBatch"),
+        ):
+            yield definition, f"{c['name']}.input.{key}", c["input"][key]
 
 
 SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
+           "assistant-timeline.schema.json": assistant_timeline,
            "capabilities-catalog.schema.json": capabilities_catalogs,
            "card-actions.schema.json": card_actions,
            "card-links.schema.json": card_links,
@@ -469,6 +489,7 @@ SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
            "todo-external-run.schema.json": todo_external_runs,
            "todo-view.schema.json": todo_views, "todo-wait.schema.json": todo_waits,
            "ui-placements.schema.json": ui_placements,
+           "ui-placement-usage.schema.json": ui_placement_usage,
            "voice-lint.schema.json": voice_lint_values,
            "weekly-review.schema.json": weekly_reviews}
 
@@ -610,6 +631,10 @@ def scan_handwritten(schemas, read, tracked):
 
     copies, decoders = set(), set()
     for rel in tracked:
+        # Standalone marketplace extensions under top-level extensions/ are independent Go/TS modules
+        # that cannot import server/internal/* packages and maintain their own generated wire copies.
+        if rel.startswith("extensions/"):
+            continue
         _, dot, suffix = rel.rpartition(".")
         language = LANGUAGE_BY_SUFFIX.get(dot + suffix)
         if rel in generated or language not in declarations:
@@ -796,6 +821,7 @@ class WireSchema(unittest.TestCase):
         schemas = {"ids.schema.json": {"x-out": {"go": "server/internal/wireids/ids_gen.go"}, "$defs": {"InteractionID": {}}}}
         files = {
             "server/internal/archguard/testdata/domainrules/planted/internal/assistantwire/wire.go": "type InteractionID string\n",
+            "extensions/voice/internal/assistantwire/wire_gen.go": "type InteractionID string\n",
             "server/internal/assistantwire/wire.go": "type InteractionID string\n",
         }
         copies, _ = scan_handwritten(schemas, files.__getitem__, sorted(files))

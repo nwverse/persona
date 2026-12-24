@@ -1,4 +1,4 @@
-import { isHubModuleAllowed, RECORDING_MODULE_FEATURE } from './HubModules.ts';
+import { HEALTH_MODULE_FEATURE, isOptInHubModuleAllowed, RECORDING_MODULE_FEATURE, WEEKLY_REVIEW_MODULE_FEATURE } from './HubModules.ts';
 
 /**
  * Pure TypeScript Settings v2 taxonomy, gating, routing, search, Hub status, and modified detection.
@@ -62,6 +62,8 @@ export interface SettingsV2EntryMeta {
   assistantScoped: boolean;
   requiresPairedHub: boolean;
   requiresRecordingModule?: boolean;
+  requiresHealthModule?: boolean;
+  requiresWeeklyReviewModule?: boolean;
   requiresScreenSharing?: boolean;
   requiresAlarms?: boolean;
   /** Direct native navigation page identifier (normally same as `id`). */
@@ -74,6 +76,8 @@ export interface SettingsV2EntryMeta {
 
 export interface SettingsV2VisibilityContext {
   pairedHub: boolean;
+  /** Whether the paired hub currently has an active live connection; omitted defaults to `pairedHub`. */
+  connected?: boolean;
   features: string[];
   hasScreenSharing: boolean;
   hasAlarms: boolean;
@@ -197,7 +201,7 @@ function categoryMultilingualTerms(id: SettingsV2CategoryId): string[] {
     case 'automation': return ['automation', '自动化', '自動化', 'schedules', 'routines', '定时任务', 'triage', 'watches', 'follow-up', 'orchestration', 'autonomous', '自主', 'done close', 'idle close', 'inbox automation', 'command source', 'run-script', 'zero-token', 'unread quiet', '已完成自动关闭', '空闲关闭', '收件箱自动化', '命令源', '脚本自动化', '未读折叠', '完了後停止', 'コマンドソース', 'スクリプト自動化', '未読折りたたみ'];
     case 'safety': return ['safety', 'permissions', '安全', '权限', '権限', 'approval', 'privacy', '隐私', 'ledger', 'authorizations'];
     case 'models': return ['models', '模型', 'モデル', 'launchers', 'providers', '启动器', 'ランチャー'];
-    case 'agents': return ['agents', 'agent', 'エージェント', 'claude', 'codex', 'agy', 'antigravity', 'folders', 'cli'];
+    case 'agents': return ['agents', 'agent', 'エージェント', 'claude', 'codex', 'agy', 'antigravity', 'folders', 'cli', 'template', 'templates', 'agent console', '模板', '控制台', 'テンプレート', 'コンソール'];
     case 'repositories': return ['repositories', 'repo', 'repos', 'git', 'github', 'gitlab', '代码库', '仓库', 'リポジトリ'];
     case 'skills': return ['skills', 'skill', 'cli', 'shared', 'saved prompts', '技能', '提示词', 'スキル', 'プロンプト'];
     case 'integrations': return ['integrations', '集成', '連携', 'channels', 'connectors', 'inbox sources', 'extensions', '频道', '连接器'];
@@ -256,7 +260,7 @@ const ENTRIES: SettingsV2EntryMeta[] = [
     searchTerms: ['memory', '记忆', 'メモリ'] },
   { id: 'about_me', category: 'memory', titleKey: 'settings_v2_about_me_title', assistantScoped: true, requiresPairedHub: true, routePage: 'assistant',
     searchTerms: ['about me', 'notes', 'persona notes', '关于我', '说明', '私について'] },
-  { id: 'weekly_review', category: 'memory', titleKey: 'weekly_review_title', assistantScoped: true, requiresPairedHub: true,
+  { id: 'weekly_review', category: 'memory', titleKey: 'weekly_review_title', assistantScoped: true, requiresPairedHub: true, requiresWeeklyReviewModule: true,
     searchTerms: ['weekly review', '每周回顾', '週間レビュー'] },
 
   // Intelligence > Knowledge (single-entry category routing directly to 'phone_knowledge_selection')
@@ -304,6 +308,8 @@ const ENTRIES: SettingsV2EntryMeta[] = [
     searchTerms: ['codex', 'openai', 'cli'] },
   { id: 'phone_agy_config', category: 'agents', titleKey: 'phone_agy_config', assistantScoped: true, requiresPairedHub: true,
     searchTerms: ['agy', 'antigravity', 'cli'] },
+  { id: 'phone_agent_templates', category: 'agents', titleKey: 'native_templates_title', assistantScoped: false, requiresPairedHub: true,
+    searchTerms: ['template', 'templates', 'agent console', 'default', 'plain', 'short', '模板', '控制台', '精简', 'テンプレート', 'コンソール'] },
 
   // Capabilities > Repositories
   { id: 'repositories', category: 'repositories', titleKey: 'repos_title', assistantScoped: true, requiresPairedHub: true, routePage: 'v2_category:repositories',
@@ -324,7 +330,7 @@ const ENTRIES: SettingsV2EntryMeta[] = [
     searchTerms: ['meetings', 'recording', 'feishu meeting', 'lark meeting', '会议', '录音', '飞书会议', '会議', 'Feishu ミーティング'] },
   { id: 'phone_live_screen', category: 'modules', titleKey: 'phone_live_screen', assistantScoped: false, requiresPairedHub: true, requiresScreenSharing: true,
     searchTerms: ['live screen', 'screen sharing', '实时画面', 'ライブ画面'] },
-  { id: 'phone_health_reports', category: 'modules', titleKey: 'phone_health_reports', assistantScoped: false, requiresPairedHub: false,
+  { id: 'phone_health_reports', category: 'modules', titleKey: 'phone_health_reports', assistantScoped: false, requiresPairedHub: false, requiresHealthModule: true,
     searchTerms: ['health', 'health reports', '健康', '健康报告', 'ヘルス'] },
   { id: 'phone_native_alarms', category: 'modules', titleKey: 'phone_native_alarms', assistantScoped: false, requiresPairedHub: false, requiresAlarms: true,
     searchTerms: ['alarms', 'timers', '闹钟', '计时器', 'アラーム'] },
@@ -466,8 +472,15 @@ export function formatSettingsV2CategoryPage(category: SettingsV2CategoryId): st
 
 function entryVisible(entry: SettingsV2EntryMeta, ctx: SettingsV2VisibilityContext): boolean {
   if (entry.requiresPairedHub && !ctx.pairedHub) return false;
+  const liveConnected = ctx.connected ?? ctx.pairedHub;
   if (entry.requiresRecordingModule) {
-    if (!isHubModuleAllowed(RECORDING_MODULE_FEATURE, ctx.features)) return false;
+    if (!isOptInHubModuleAllowed(RECORDING_MODULE_FEATURE, ctx.features, liveConnected)) return false;
+  }
+  if (entry.requiresHealthModule) {
+    if (!isOptInHubModuleAllowed(HEALTH_MODULE_FEATURE, ctx.features, liveConnected)) return false;
+  }
+  if (entry.requiresWeeklyReviewModule) {
+    if (!isOptInHubModuleAllowed(WEEKLY_REVIEW_MODULE_FEATURE, ctx.features, liveConnected)) return false;
   }
   if (entry.requiresScreenSharing && !ctx.hasScreenSharing) return false;
   if (entry.requiresAlarms && !ctx.hasAlarms) return false;

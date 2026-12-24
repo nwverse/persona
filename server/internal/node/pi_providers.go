@@ -1,18 +1,16 @@
 package node
 
 // pi and Persona's model providers (#8194). The pure catalog-to-pi mapping lives in
-// server/internal/agentexec/light/provider.go; this file keeps the Node-side secret pulls (ensureManaged) and the
+// server/internal/node/agentexec/light/provider.go; this file keeps the Node-side secret pulls (ensureManaged) and the
 // manager default lookup over the node's peer.
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"time"
 
-	light "github.com/nwverse/persona/server/internal/agentexec/light"
+	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // piProviderPrefix starts the id of every provider pi gets from Persona.
@@ -51,33 +49,12 @@ func (n *Node) piProviders(ctx context.Context) piProvidersAnswer {
 	}
 	n.managed.mu.Unlock()
 	slices.Sort(names)
-	out := piProvidersAnswer{Providers: []piProvider{}}
-	for _, name := range names {
-		pctx, cancel := context.WithTimeout(ctx, piProviderPull)
-		err := n.ensureManaged(pctx, name)
-		cancel()
-		l, ok := n.managedLauncher(name)
-		switch {
-		case err != nil:
-			var re *rpc.Error
-			if errors.As(err, &re) && re.Message != "" {
-				err = errors.New(re.Message)
-			}
-			out.Skipped = append(out.Skipped, piSkipped{Launcher: name, Error: err.Error()})
-			continue
-		case !ok:
-			continue // left the catalog meanwhile
-		case l.Withheld:
-			out.Skipped = append(out.Skipped, piSkipped{Launcher: name, Error: errManagerAway(name).Error()})
-			continue
-		}
-		p, ok := piProviderOf(l)
-		if !ok {
-			out.Skipped = append(out.Skipped, piSkipped{Launcher: name, Error: "no API key for pi to send (it takes no sign-in of its own)"})
-			continue
-		}
-		out.Providers = append(out.Providers, p)
-	}
+	out := light.PullProviders(ctx, names, light.ProviderPullDeps{
+		EnsureManaged:   n.ensureManaged,
+		ManagedLauncher: n.managedLauncher,
+		AwayError:       errManagerAway,
+		PullTimeout:     piProviderPull,
+	})
 	if len(out.Providers) > 0 {
 		out.Default = n.piAgentsDefault(ctx, out.Providers)
 	}

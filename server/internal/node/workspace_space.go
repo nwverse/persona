@@ -14,10 +14,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
+	"github.com/nwverse/persona/server/internal/node/taskworkspace/local/managedworkspace"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
-	"github.com/nwverse/persona/server/internal/taskworkspace/local/managedworkspace"
 )
 
 func init() {
@@ -508,14 +508,14 @@ func (n *Node) applySpaceClaudeLaunch(ctx context.Context, launcher, cwd, settin
 	if settingsPath != "" || mergedOwn {
 		return oursPath, dirs, nil
 	}
-	if managed, ok := n.managedLauncher(launcher); ok {
+	if managed, ok := n.managedLauncher(launcher); ok && !managed.Local {
 		merged, err := n.mergeManagedSettings(launcher, managed, oursPath)
 		if err != nil {
 			return settingsPath, dirs, fmt.Errorf("merge managed launcher settings for Space workspace: %w", err)
 		}
 		return merged, dirs, nil
 	}
-	if launcher != "" && launcher != "claude" {
+	if launcher != "" && launcher != "claude" && !n.localLauncher(launcher) {
 		probe, err := n.launcherProbe(ctx, launcher)
 		if err != nil {
 			return settingsPath, dirs, fmt.Errorf("inspect launcher settings for Space workspace: %w", err)

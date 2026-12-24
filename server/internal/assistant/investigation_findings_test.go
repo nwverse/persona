@@ -136,6 +136,11 @@ func TestInvestigationGuardSupervisorMessages(t *testing.T) {
 				if tc.label != "" && !strings.Contains(text, tc.label) {
 					t.Errorf("%s message = %q, want supervisor %q", guard.key, text, tc.label)
 				}
+				for _, want := range []string{"task_get", "task_review", "findings_review", "version", "IDs"} {
+					if !strings.Contains(text, want) {
+						t.Errorf("%s message = %q, missing actionable review hint %q", guard.key, text, want)
+					}
+				}
 				if tc.label == "" && tc.supervisor != "" && strings.Contains(text, tc.supervisor) {
 					t.Errorf("unnamed message exposed supervisor reference: %q", text)
 				}
@@ -237,8 +242,12 @@ func TestInvestigationFindingsParkAndAcceptRequireEveryDisposition(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: "logs", FollowUp: follow.ID}); err == nil {
-		t.Fatal("unrelated follow-up was accepted")
+	after := []string{todo.ID}
+	if _, err := s.editTodo(ctx, follow.ID, db.TodoEdit{After: &after}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: "logs", FollowUp: follow.ID}); err == nil || !strings.Contains(err.Error(), `verdict="findings"`) || strings.Contains(err.Error(), `verdict="accepted"`) {
+		t.Fatalf("expected a findings retry for an unsupervised successor: %v", err)
 	}
 	if err := s.superviseTodo(ctx, follow.ID, "conv1", []string{investigateLogs.Next}, 0); err != nil {
 		t.Fatal(err)
@@ -2079,5 +2088,41 @@ func TestPieceFindingAutoBindTargetsRequestRoot(t *testing.T) {
 		"follow_up_todo_id": followUp.ID,
 	}); err != nil {
 		t.Fatalf("piece closeout after sibling root bind failed: %v", err)
+	}
+}
+
+func TestReviewInvestigationFindingsCoalescesBoundCriteriaFeed(t *testing.T) {
+	ctx := t.Context()
+	s, todo := findingTask(t, nil)
+	report := reportFindings(t, s, todo, []investigationFinding{
+		{ID: "f1", Summary: "Log 1", Next: "Check log 1", Source: "report#f1"},
+		{ID: "f2", Summary: "Log 2", Next: "Check log 2", Source: "report#f2"},
+		{ID: "f3", Summary: "Log 3", Next: "Check log 3", Source: "report#f3"},
+	})
+	if _, err := confirmTestFindings(s, todo.ID, report.Version,
+		findingDisposition{ID: "f1", Done: "Checked 1"},
+		findingDisposition{ID: "f2", Done: "Checked 2"},
+		findingDisposition{ID: "f3", Done: "Checked 3"},
+	); err != nil {
+		t.Fatalf("confirm findings: %v", err)
+	}
+	items, _, err := s.feed(ctx, todo.Origin, time.Time{})
+	if err != nil {
+		t.Fatalf("feed: %v", err)
+	}
+	var closeoutRouted []FeedItem
+	for _, it := range items {
+		if it.Ref == todo.ID && it.Kind == feedRouted {
+			closeoutRouted = append(closeoutRouted, it)
+		}
+	}
+	if len(closeoutRouted) != 1 {
+		t.Fatalf("expected 1 coalesced feedRouted item for 3 bound criteria, got %d: %+v", len(closeoutRouted), closeoutRouted)
+	}
+	body := string(closeoutRouted[0].Body)
+	for _, want := range []string{"Check log 1", "Check log 2", "Check log 3"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("coalesced feedRouted body %q missing %q", body, want)
+		}
 	}
 }

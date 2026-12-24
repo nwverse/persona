@@ -408,7 +408,7 @@ func CutOff(answer string) bool {
 	}
 	return startsWithAny(answer, APIErrorMarkers) || startsWithAny(answer, refusalMarkers) ||
 		UsageLimitText(answer) || ContextTooLongCanonicalLine(answer) || InlineMediaBudgetCanonicalLine(answer) ||
-		unsupportedAccountModel().MatchString(answer)
+		strings.HasPrefix(answer, "The '") && unsupportedAccountModel().MatchString(answer)
 }
 
 func startsWithAny(s string, prefixes []string) bool {
@@ -435,6 +435,7 @@ type StartEnded struct {
 	Code      string            `json:"code,omitempty"`
 	Data      json.RawMessage   `json:"data,omitempty"`
 	Started   *StartedSession   `json:"started,omitempty"`
+	Start     StartKey          `json:"start,omitempty"`
 }
 
 // AgentStartResultID identifies one node dispatch, including a refusal with no session.

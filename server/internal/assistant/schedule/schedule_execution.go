@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"reflect"
 	"slices"
@@ -219,9 +220,12 @@ func (c *Component) taskExecutionOn(ctx context.Context, t Task, machine string,
 		}
 		return ex, nil
 	}
-	d, ok := c.host.Device(ctx, machine)
 	if machine == "" {
 		return ex, c.host.MissingAssistantMachine(ctx)
+	}
+	d, ok, err := c.lookupDevice(ctx, machine)
+	if err != nil {
+		return ex, deviceInventoryErr(err)
 	}
 	if !ok || !d.Online {
 		return ex, i18n.Err("assistant-schedule.execution_offline")
@@ -360,7 +364,7 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 	// execution-aware clients. Preserve an equal effective binding rather than creating new pins.
 	if changed && raw["model_revision"] == nil && raw["model"] == nil && raw["cwd"] == nil && raw["execution_machine_id"] == nil && string(patch.Provider) != "null" && string(patch.Effort) != "null" {
 		if b != old.Binding {
-			base, err := c.TaskModelBaseline(ctx, c.TaskMachine(ctx, *t))
+			base, err := c.TaskModelBaseline(ctx, t.ID, c.TaskMachine(ctx, *t))
 			if err != nil {
 				return nil, err
 			}
@@ -388,7 +392,7 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 			return nil, nil
 		}
 		t.StartGrant = nil // a conversation-backed task cannot use a schedule start grant
-		return &models.ModelRecord{Revision: old.Revision + 1, Binding: b}, nil
+		return &models.ModelRecord{Revision: old.Revision + 1, Binding: b, Fallbacks: old.Fallbacks}, nil
 	}
 	p := models.TaskModelPurpose(t.ID, c.TaskMachine(ctx, *t))
 	base, _, err := c.host.Models().ModelBaseline(ctx, p)
@@ -408,7 +412,10 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 	if err := models.CheckModelID(effective.Model); err != nil {
 		return nil, err
 	}
-	d, ok := c.host.Device(ctx, p.MachineID)
+	d, ok, err := c.lookupDevice(ctx, p.MachineID)
+	if err != nil {
+		return nil, deviceInventoryErr(err)
+	}
 	if !ok || !d.Online {
 		return nil, i18n.Err("assistant-schedule.execution_offline")
 	}
@@ -459,7 +466,7 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 			t.StartGrant = nil
 		}
 	}
-	return &models.ModelRecord{Revision: old.Revision + 1, Binding: b}, nil
+	return &models.ModelRecord{Revision: old.Revision + 1, Binding: b, Fallbacks: old.Fallbacks}, nil
 }
 
 func (c *Component) validateTaskExecutionModel(ctx context.Context, p models.ModelPurpose, b assistantwire.ModelBinding, catalogKnown bool) error {
@@ -525,6 +532,7 @@ var errTaskEditGone = i18n.Err("assistant-schedule.gone")
 func taskEditConfig(t Task) Task {
 	t.RunMachineID, t.RunSessionID, t.RunLauncher, t.RunExecution = "", "", "", nil
 	t.LastRun, t.StatusRun = time.Time{}, time.Time{}
+	t.CalendarCursor = nil
 	t.LastPhase, t.LastPhaseAt = "", time.Time{}
 	t.LastSessionID, t.LastStatus, t.LastError = "", "", ""
 	t.TodoProgress, t.StateNote = nil, nil
@@ -575,6 +583,10 @@ func MergeTaskEditRuntime(task *Task, before, current Task) error {
 		task.RunLauncher, task.RunExecution = current.RunLauncher, current.RunExecution
 	}
 	task.LastRun, task.StatusRun = current.LastRun, current.StatusRun
+	task.CalendarCursor = current.CalendarCursor
+	if !task.Calendar() {
+		task.CalendarCursor = nil
+	}
 	task.LastPhase, task.LastPhaseAt = current.LastPhase, time.Time{}
 	task.LastSessionID, task.LastStatus, task.LastError = current.LastSessionID, current.LastStatus, current.LastError
 	task.TodoProgress = current.TodoProgress
@@ -712,8 +724,17 @@ func compatibleTaskExecution(old, next TaskExecution) bool {
 }
 
 type taskRunModel struct {
-	effective assistantwire.ModelBinding
-	override  assistantwire.ModelBinding
+	effective      assistantwire.ModelBinding
+	override       assistantwire.ModelBinding
+	defaultBinding assistantwire.ModelBinding
+}
+
+func (m taskRunModel) hasDefaultOverride() bool {
+	return m.defaultBinding != (assistantwire.ModelBinding{})
+}
+
+func (m taskRunModel) hasDefaultRouteOverride() bool {
+	return m.defaultBinding.Provider != "" || m.defaultBinding.Model != ""
 }
 
 // taskRunSnapshot pairs the task's directory/computer with its model record under the writers' lock order. A task
@@ -744,6 +765,9 @@ func (c *Component) taskRecordSnapshot(ctx context.Context, t Task) (Task, taskR
 		t = sc.Tasks[i]
 	}
 	sc.Mu.Unlock()
+	if !t.agentMode() {
+		return t, taskRunModel{}, errUnsupportedTaskMode
+	}
 	if err := c.checkTaskExecutionSpace(ctx, t, c.TaskMachine(ctx, t)); err != nil {
 		return t, taskRunModel{}, err
 	}
@@ -758,12 +782,16 @@ func (c *Component) taskRecordSnapshot(ctx context.Context, t Task) (Task, taskR
 		t.RunGrantBasis = t.GrantBasis() // a grant given under the tier, which grantBasis names
 		return t, taskRunModel{}, nil
 	}
+	def, err := c.host.Models().ModelRecord(ctx, models.TaskDefaultPurpose(t.ID))
+	if err != nil {
+		return t, taskRunModel{}, err
+	}
 	b, err := c.host.Models().ResolveModelRecord(ctx, "task."+t.ID, &r)
 	t.RunGrantBasis = t.GrantBasis()
 	if r.Binding != (assistantwire.ModelBinding{}) {
 		t.RunGrantBasis = t.GrantBasis(b)
 	}
-	return t, taskRunModel{effective: b, override: r.Binding}, err
+	return t, taskRunModel{effective: b, override: r.Binding, defaultBinding: def.Binding}, err
 }
 
 // Only explicit pre-delivery refusals permit starting a replacement conversation.
@@ -777,4 +805,23 @@ func taskConversationUnavailable(err error, id string) bool {
 // Use the launcher's own capability metadata when it advertises model-specific thinking levels.
 func (c *Component) checkTaskModelCapabilities(ctx context.Context, machine string, b assistantwire.ModelBinding) error {
 	return c.host.Models().PickedModelEffortRefusal(ctx, machine, strings.TrimPrefix(b.Provider, "launcher."), b.Model, b.Effort)
+}
+
+func (c *Component) lookupDevice(ctx context.Context, id string) (assistantwire.Device, bool, error) {
+	if host, ok := c.host.(interface {
+		DeviceWithErr(context.Context, string) (assistantwire.Device, bool, error)
+	}); ok {
+		return host.DeviceWithErr(ctx, id)
+	}
+	d, ok := c.host.Device(ctx, id)
+	return d, ok, nil
+}
+
+// deviceInventoryErr wraps transient device-list query failures so pre-delivery retry recognizes them
+// rather than misclassifying a hub RPC/DB timeout as an offline computer.
+func deviceInventoryErr(err error) error {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return err
+	}
+	return fmt.Errorf("device inventory temporarily unavailable: %w", err)
 }

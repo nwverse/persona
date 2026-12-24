@@ -12,6 +12,9 @@ vi.hoisted(() => {
 const seen = vi.hoisted(() => ({
   help: undefined as boolean | undefined, helpMounts: 0,
   palette: undefined as boolean | undefined, newAgent: undefined as boolean | undefined, mounts: 0,
+  stagedMounted: false, stagedPreset: undefined as unknown, stagedRev: undefined as number | undefined,
+  triggerSidebarNewAgent: undefined as (() => void) | undefined,
+  toggleSidebar: undefined as (() => void) | undefined,
   fail: false, failNewAgent: false, failed: 0,
   sidebarFull: 0, sidebarRail: 0, panelLoads: 0, splitLoads: 0, trayLoads: 0, usageLoads: 0,
 }));
@@ -33,11 +36,34 @@ vi.mock("./views/NewAgent", () => ({
     return null;
   },
 }));
+vi.mock("./pages/staged-new-agent/StagedNewAgentPage", () => {
+  const StagedNewAgentPage = ({ preset, presetRev, onToggleSidebar }: { preset?: unknown; presetRev?: number; onToggleSidebar?: () => void }) => {
+    seen.stagedMounted = true;
+    seen.stagedPreset = preset;
+    seen.stagedRev = presetRev;
+    if (onToggleSidebar) seen.toggleSidebar = onToggleSidebar;
+    return <div data-staged-new-agent-loaded />;
+  };
+  return {
+    StagedNewAgentPage,
+    StagedNewAgentRoute: (props: { preset?: unknown; presetRev?: number; onToggleSidebar?: () => void }) =>
+      <StagedNewAgentPage {...props} />,
+  };
+});
 vi.mock("./views/shell/navigation/Sidebar", () => ({
-  Sidebar: () => { seen.sidebarFull++; return null; },
+  Sidebar: ({ onNewAgent }: { onNewAgent?: () => void }) => {
+    seen.sidebarFull++;
+    seen.triggerSidebarNewAgent = onNewAgent;
+    return null;
+  },
   SidebarRail: () => { seen.sidebarRail++; return null; },
 }));
-vi.mock("./views/Home", () => ({ Home: () => null }));
+vi.mock("./views/Home", () => ({
+  Home: ({ onToggleSidebar }: { onToggleSidebar?: () => void }) => {
+    seen.toggleSidebar = onToggleSidebar;
+    return null;
+  },
+}));
 vi.mock("./views/shell/overlays/NewWorktreeHost", () => ({ NewWorktreeHost: () => null }));
 vi.mock("./views/shell/overlays/SidePanel", () => {
   seen.panelLoads++;
@@ -113,6 +139,11 @@ beforeEach(() => {
   localStorage.clear();
   setToken("tok");
   seen.palette = seen.newAgent = seen.help = undefined;
+  seen.stagedMounted = false;
+  seen.stagedPreset = undefined;
+  seen.stagedRev = undefined;
+  seen.triggerSidebarNewAgent = undefined;
+  seen.toggleSidebar = undefined;
   seen.helpMounts = 0;
   seen.mounts = seen.failed = 0;
   seen.fail = seen.failNewAgent = false;
@@ -236,7 +267,7 @@ describe("root overlays", () => {
     expect(seen.palette).toBe(true);
     expect(seen.mounts).toBe(1);
 
-    await act(async () => openNewAgent({}));
+    await act(async () => openNewAgent({ workSession: true }));
     await flush();
     await until(() => expect(seen.newAgent).toBe(true));
   });
@@ -257,7 +288,7 @@ describe("root overlays", () => {
     // reported as a warning (a chunk that would not load); the overlay still closes as before
     expect(reported.list[0]).toEqual({ boundary: "overlay_boundary", chunk: true });
     // the rest of the shell still works
-    await act(async () => openNewAgent({}));
+    await act(async () => openNewAgent({ workSession: true }));
     await until(() => expect(seen.newAgent).toBe(true));
 
     seen.fail = false;
@@ -272,14 +303,67 @@ describe("root overlays", () => {
     await act(async () => root.render(<App />));
     await flush();
     seen.failNewAgent = true;
-    await act(async () => openNewAgent({}));
+    await act(async () => openNewAgent({ workSession: true }));
     await until(() => expect(seen.failed).toBeGreaterThan(0));
     await flush();
     expect(seen.newAgent).toBeUndefined();
 
     seen.failNewAgent = false;
-    await act(async () => openNewAgent({}));
+    await act(async () => openNewAgent({ workSession: true }));
     await until(() => expect(seen.newAgent).toBe(true));
     error.mockRestore();
+  });
+
+  it("routes New Agent to the staged /agents/new page by default, forwards consecutive sidebar presets, keeps workSession modal, and closes the mobile drawer", async () => {
+    await act(() => refresh());
+    await act(async () => root.render(<App />));
+    await flush();
+
+    const drawerOpen = () => host.querySelector("[data-sidebar-column]")?.classList.contains("translate-x-0") ?? false;
+
+    // Space '+' preset -> navigates to /agents/new and mounts the staged page instead of the modal
+    await act(async () => openNewAgent({ machineId: "mac", cwd: "/work/space-a" }));
+    await until(() => expect(seen.stagedMounted).toBe(true));
+    expect(location.pathname).toBe("/agents/new");
+    expect(seen.newAgent).toBeUndefined();
+    expect(seen.stagedPreset).toEqual({ machineId: "mac", cwd: "/work/space-a" });
+    const rev1 = seen.stagedRev ?? 0;
+    expect(rev1).toBeGreaterThan(0);
+
+    // Open mobile drawer while on /agents/new, then trigger another worktree workspace '+' from the sidebar
+    act(() => seen.toggleSidebar?.());
+    await flush();
+    expect(drawerOpen()).toBe(true);
+
+    const workspace = { machineId: "mac", workspaceId: "ws-2", host: "orca", cwd: "/work/repo-b", label: "Repo B" };
+    await act(async () => openNewAgent({ machineId: "mac", cwd: "/work/repo-b", workspace }));
+    await flush();
+    expect(location.pathname).toBe("/agents/new");
+    expect(drawerOpen()).toBe(false);
+    expect(seen.stagedPreset).toEqual({ machineId: "mac", cwd: "/work/repo-b", workspace });
+    const rev2 = seen.stagedRev ?? 0;
+    expect(rev2).toBeGreaterThan(rev1);
+
+    // Plain '+' from sidebar resets the previous space/workspace preset and closes mobile drawer if reopened
+    act(() => seen.toggleSidebar?.());
+    await flush();
+    expect(drawerOpen()).toBe(true);
+    await act(async () => seen.triggerSidebarNewAgent?.());
+    await flush();
+    expect(drawerOpen()).toBe(false);
+    expect(seen.stagedPreset).toBeNull();
+    expect(seen.stagedRev ?? 0).toBeGreaterThan(rev2);
+
+    // Work session preset still opens the modal dialog
+    await act(async () => openNewAgent({ workSession: true }));
+    await until(() => expect(seen.newAgent).toBe(true));
+  });
+
+  it("mounts the staged /agents/new page directly on direct visits without any Lab opt-in", async () => {
+    history.replaceState(null, "", "/agents/new");
+    await act(() => refresh());
+    await act(async () => root.render(<App />));
+    await until(() => expect(seen.stagedMounted).toBe(true));
+    expect(location.pathname).toBe("/agents/new");
   });
 });

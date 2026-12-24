@@ -1,11 +1,12 @@
-import { memo, useCallback, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactElement, type ReactNode } from "react";
 import { t } from "../../i18n";
+import { isSelectableAgentSession } from "../../lib/agent-selection-key";
 import { awaitsReply, justFinished } from "../../lib/agent-groups";
 import { useScopedInteractions, useScopedMachines } from "../../lib/current-assistant";
 import { backgroundWaiting, baseName, sessionPreview, sessionTitle, stateOf } from "../../lib/format";
 import { machineWithHub } from "../../lib/mesh";
 import { plainMarkdown } from "../../lib/plain-markdown";
-import { href, navigate, type Route } from "../../lib/router";
+import { navigate, type Route } from "../../lib/router";
 import { rowLine } from "../../lib/row-line";
 import { runtimeAgents, runtimeOrder, supportsPagedAgents } from "../../lib/runtime-list";
 import { useAgentSessions } from "../../lib/sessions";
@@ -16,16 +17,17 @@ import { rememberSessionRow, useStore } from "../../lib/store";
 import type { Interaction, Session } from "../../lib/types";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { PHONE, useMedia } from "../../lib/viewport";
-import { Button, cx, IconButton, StatePill } from "../../ui/atoms";
+import { Button, cx } from "../../ui/atoms";
 import { CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
-import { Icon } from "../../ui/icons";
-import { When } from "../../ui/When";
 import { AgentRowMenu } from "../AgentMenus";
+import { AgentSelectionScope } from "./AgentSelectionScope";
+import { AgentsDirectoryRow, type RowMenuTarget } from "./AgentsDirectoryRow";
 import { DeleteSessionDialog, RenameDialog } from "../chat/SessionDialogs";
 import { lazyDialog } from "../LazyOverlay";
 import { NoComputers, useAddComputer } from "../machines/AddComputerEntry";
 import { HISTORY_ICON } from "../SidebarParts";
 import { unreadShown } from "../../lib/session-unread";
+import { AGENT_FILTER_GROUP_CLASS, agentFilterChipClass, AgentFilterChipFace } from "./AgentsAtoms";
 import {
   AGENTS_DIR_FILTERS,
   AGENTS_DIR_NEW_AGENT,
@@ -56,6 +58,15 @@ function urgencyRank(s: Session, pending: number): number {
   if (st === "working") return 1;
   if (unreadShown(s)) return 2;
   return 3;
+}
+
+// One avatar element per session object: a card whose session did not change is handed the one it has.
+const avatars = new WeakMap<Session, ReactElement>();
+function avatarFor(s: Session): ReactElement {
+  const made = <CodingAgentAvatar session={s} size={32} ring="surface" />;
+  const kept = avatars.get(s) ?? made;
+  avatars.set(s, kept);
+  return kept;
 }
 
 /** Main-area directory for `/agents`: lists active sessions directly with title, computer, state, last line,
@@ -92,24 +103,25 @@ export function AgentsDirectory({
   const [filter, setFilter] = useState<FilterKind>("all");
   const effectiveFilter: FilterKind = dirPlacements.showFilters ? filter : "all";
   const [newTerminalOpen, setNewTerminalOpen] = useState(false);
-  const [rowMenu, setRowMenu] = useState<{ s: Session; anchor: HTMLElement } | null>(null);
+  const [rowMenu, setRowMenu] = useState<RowMenuTarget | null>(null);
   const [renaming, setRenaming] = useState<Session | null>(null);
   const [deleting, setDeleting] = useState<Session | null>(null);
   const [linkTarget, setLinkTarget] = useState<Session | null>(null);
   const [moveTarget, setMoveTarget] = useState<Session | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
 
   const sessions = useMemo(() => {
     const merged = new Map<string, Session>();
     for (const s of pagedSnap.rows) {
-      if (!s.assistant) merged.set(sessionKey(s), s);
+      if ((!s.assistant || s.listed_in_agents) && !s.hidden_in_agents) merged.set(sessionKey(s), s);
     }
     if (fullSessions) {
       for (const s of fullSessions) {
-        if (!s.assistant) merged.set(sessionKey(s), s);
+        if ((!s.assistant || s.listed_in_agents) && !s.hidden_in_agents) merged.set(sessionKey(s), s);
       }
     }
     for (const s of storeSessions) {
-      if (!s.assistant) merged.set(sessionKey(s), s);
+      if ((!s.assistant || s.listed_in_agents) && !s.hidden_in_agents) merged.set(sessionKey(s), s);
     }
     const list = [...merged.values()];
     list.sort((a, b) => {
@@ -176,7 +188,10 @@ export function AgentsDirectory({
   const activeSessionKey = route.name === "session" ? `${route.mid}/${route.sid}` : "";
 
   return (
-    <div data-testid="agents-directory" className="mx-auto w-full max-w-[960px] px-3 py-4 sm:px-6 sm:py-5">
+    <div ref={containerRef} data-testid="agents-directory" className="mx-auto w-full max-w-[960px] px-3 py-4 sm:px-6 sm:py-5">
+      <AgentSelectionScope visibleSessions={filtered} scopeKey={effectiveFilter} containerRef={containerRef}>
+      {(selection, selectionBar) => (<>
+      {selectionBar}
       {/* Toolbar: session count + state filters on the left; structured controls on the right. */}
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -184,7 +199,7 @@ export function AgentsDirectory({
             {t("paged-agents.count", { count: totalCount })}
           </span>
           {dirPlacements.showFilters && sessions.length > 0 && (
-            <div role="group" aria-label={t("agentspage.title")} data-ui-placement={AGENTS_DIR_FILTERS} className="inline-flex flex-wrap items-center gap-1 rounded-full bg-inset p-0.5 shadow-hairline">
+            <div role="group" aria-label={t("agentspage.title")} data-ui-placement={AGENTS_DIR_FILTERS} className={AGENT_FILTER_GROUP_CLASS}>
               {filterChips.filter((c) => c.show).map((chip) => {
                 const selected = effectiveFilter === chip.id;
                 return (
@@ -195,19 +210,13 @@ export function AgentsDirectory({
                     data-dir-filter={chip.id}
                     aria-pressed={selected}
                     onClick={() => setFilter(chip.id)}
-                    className={cx(
-                      "inline-flex min-h-7 items-center gap-1.5 rounded-full px-2.5 py-1 text-label font-medium whitespace-nowrap transition-colors",
-                      selected
-                        ? "bg-surface text-ink shadow-btn"
-                        : "text-ink-2 hover:bg-hover hover:text-ink",
-                    )}
+                    className={agentFilterChipClass(selected)}
                   >
-                    <span>{chip.label}</span>
-                    {chip.id !== "all" && chip.count > 0 && (
-                      <span className={cx("tabular-nums", chip.id === "needs" ? "font-semibold text-status-needs-ink" : "text-ink-3")}>
-                        {chip.count}
-                      </span>
-                    )}
+                    <AgentFilterChipFace
+                      label={chip.label}
+                      count={chip.id === "all" ? 0 : chip.count}
+                      urgent={chip.id === "needs"}
+                    />
                   </button>
                 );
               })}
@@ -329,98 +338,30 @@ export function AgentsDirectory({
             const preview = rawPreview && !rawPreview.lead && fallbackPreview && rawPreview.text === stateName(st)
               ? undefined
               : rawPreview;
-            const isActive = activeSessionKey === key;
-            const sessionHref = href({ name: "session", mid: s.machine_id, sid: s.session_id });
-
+            const selecting = selection.active && isSelectableAgentSession(s);
             return (
-              <li
+              <AgentsDirectoryRow
                 key={key}
-                data-agent-directory-row={key}
-                className={cx(
-                  "group relative flex items-start gap-3 rounded-card bg-surface px-3.5 py-3 shadow-hairline transition-colors hover:bg-hover/60 sm:px-4",
-                  isActive && "ring-1 ring-accent",
-                )}
-              >
-                <div className="mt-0.5 shrink-0">
-                  <CodingAgentAvatar session={s} size={32} ring="surface" />
-                </div>
-
-                <a
-                  href={sessionHref}
-                  onClick={(e) => {
-                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-                    e.preventDefault();
-                    openSession(s);
-                  }}
-                  className="min-w-0 flex-1 text-left focus-visible:outline-2 focus-visible:outline-accent"
-                >
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <span className="min-w-0 truncate text-card-title font-medium text-ink">
-                      {title}
-                    </span>
-                    <StatePill state={st} awaiting={awaiting} waiting={waiting} />
-                    {pending > 0 && (
-                      <span
-                        data-pending-approvals={pending}
-                        className="inline-flex items-center gap-1 rounded-full bg-status-needs/12 px-2 py-0.5 text-submeta font-medium whitespace-nowrap text-status-needs-ink tabular-nums"
-                      >
-                        <Icon name="warning" size={11} stroke={2} className="shrink-0" />
-                        {t("agentspage.dir_pending", { count: pending })}
-                      </span>
-                    )}
-                    {s.todo?.title && (
-                      <span className="inline-block max-w-full sm:max-w-48 truncate align-middle rounded-full bg-field px-2 py-0.5 text-submeta text-ink-2">
-                        {s.todo.title}
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-label text-ink-2">
-                    <span className="inline-flex min-w-0 items-center gap-1 truncate">
-                      <Icon name="machine" size={12} stroke={1.9} className="shrink-0 text-ink-3" />
-                      <span className="truncate">{machineName}</span>
-                    </span>
-                    {folder && (
-                      <span className="inline-flex min-w-0 items-center gap-1 truncate text-ink-3">
-                        <Icon name="folder" size={12} stroke={1.9} className="shrink-0" />
-                        <span className="truncate">{folder}</span>
-                      </span>
-                    )}
-                    {s.updated_at && (
-                      <When at={s.updated_at} className="text-submeta text-ink-3 sm:hidden" />
-                    )}
-                  </div>
-
-                  <p className="mt-1.5 truncate text-meta text-ink-3">
-                    {preview ? (
-                      <>
-                        {preview.lead && (
-                          <span className={cx("font-medium", preview.tone === "needs" ? "text-status-needs-ink" : preview.tone === "reply" ? "text-ink-2" : "text-ink-2")}>
-                            {preview.lead}
-                          </span>
-                        )}
-                        {preview.text}
-                      </>
-                    ) : fallbackPreview || t("agentspage.dir_no_messages")}
-                  </p>
-                </a>
-
-                <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
-                  {s.updated_at && (
-                    <When at={s.updated_at} className="hidden text-submeta whitespace-nowrap text-ink-3 sm:inline" />
-                  )}
-                  {/* host-protected row overflow trigger */}
-                  <IconButton
-                    icon="more"
-                    size={28}
-                    label={t("chat-chatview.more_actions")}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setRowMenu({ s, anchor: e.currentTarget });
-                    }}
-                  />
-                </div>
-              </li>
+                s={s}
+                avatar={avatarFor(s)}
+                active={activeSessionKey === key}
+                title={title}
+                state={st}
+                awaiting={awaiting}
+                waiting={waiting}
+                pending={pending}
+                machineName={machineName}
+                folder={folder}
+                lead={preview?.lead}
+                tone={preview?.tone}
+                line={preview ? preview.text : fallbackPreview || t("agentspage.dir_no_messages")}
+                selectionOn={selection.active}
+                selecting={selecting}
+                selected={selecting && selection.isSelected(s)}
+                toggle={selection.toggle}
+                openSession={openSession}
+                setRowMenu={setRowMenu}
+              />
             );
           })}
         </ul>
@@ -445,11 +386,13 @@ export function AgentsDirectory({
         <AgentRowMenu
           s={rowMenu.s}
           anchor={rowMenu.anchor}
+          at={rowMenu.at}
           onClose={() => setRowMenu(null)}
           onRename={setRenaming}
           onDelete={setDeleting}
           onLinkTodo={setLinkTarget}
           onMoveToDirection={setMoveTarget}
+          onSelectRow={selection.enter}
         />
       )}
       {renaming && <RenameDialog open session={renaming} onClose={() => setRenaming(null)} />}
@@ -465,6 +408,8 @@ export function AgentsDirectory({
       <MoveToDirectionDialog open={Boolean(moveTarget)} session={moveTarget} onClose={() => setMoveTarget(null)} />
       <NewTerminalDialog open={newTerminalOpen} onClose={() => setNewTerminalOpen(false)} />
       {adding.dialog}
+      </>)}
+      </AgentSelectionScope>
     </div>
   );
 }

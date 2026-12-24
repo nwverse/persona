@@ -1,26 +1,27 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"errors"
-	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
+	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
-	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/writeboundary"
 )
 
 type runtimeCompaction struct {
+	generation       string // for idle-only sends, only the matching companion result can settle the prompt
 	runtime          *runtimeConn
 	state            *proto.Compaction
 	prevStatus       string
@@ -31,11 +32,8 @@ type runtimeCompaction struct {
 	awaitingFinalRow bool
 	postCompactWork  bool
 	silent           bool
-	revision         int64
-	turnError        string
-	sawWork          bool
+	proof            *compactbeforeinput.RuntimeSettlement
 	checkpoint       chan struct{}
-	settled          chan error
 	done             chan struct{}
 	doneOnce         sync.Once
 	mu               sync.Mutex
@@ -153,7 +151,17 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	} else {
 		cwd = n.runtimeAssistantCwd(id, "", st)
 	}
-	isInbox := n.assistantOrigin(id) == originInbox && !isGuest
+	visitor := !isGuest && n.isVisitorSession(id)
+	visitorIsolated := visitor && host != nil && n.runtimeSupportsGuest(host)
+	useGuestPolicy := isGuest || visitorIsolated
+	noOwnerData := isGuest || visitor
+	if visitorIsolated {
+		guestKind = guestVisitor
+		guestTools = n.visitorRuntimeTools(ctx, id)
+	} else if visitor {
+		n.logVisitorWithoutIsolation(id, cmp.Or(host.agent(), st.Launcher, "runtime"))
+	}
+	isInbox := n.assistantOrigin(id) == originInbox && !noOwnerData
 	if isInbox && host != nil && !n.runtimeSupportsInbox(host) {
 		return nil, refusal(
 			proto.CodeLauncherIncompatible,
@@ -164,12 +172,12 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	var agyChannel *agyChannelSpec
 	if host != nil && host.agent() == agyAgent && st.Launcher != "" {
 		var err error
-		agyChannel, err = n.agyChannelForRuntime(ctx, host, st.Launcher)
+		agyChannel, err = n.agyChannelForRuntime(n.withSessionAgySource(ctx, id), host, st.Launcher)
 		if err != nil {
 			return nil, err
 		}
 	}
-	main := isAssistant && st.IsMain && !isGuest && !isInbox
+	main := isAssistant && st.IsMain && !noOwnerData && !isInbox
 	writeProfile, err := n.runtimeWriteBoundary(ctx, host, cwd, main)
 	if err != nil {
 		return nil, err
@@ -180,22 +188,28 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	if err != nil {
 		return nil, err
 	}
+	if host != nil && host.agent() == agyAgent && id != "" && !noOwnerData {
+		n.prewarmMCPDiscovery(id, isAssistant || isInbox, localext.AgyPrewarmQuery(id, isAssistant || isInbox))
+	}
 	var agyCompaction *agyCompactionCursor
 	localAgy := localAgyCompactionRuntime(host)
-	if (isAssistant || isInbox) && !isGuest && localAgy {
+	if (isAssistant || isInbox) && !noOwnerData && localAgy {
 		agyCompaction = n.observeAgyCompactionsLocked(id, false)
 		defer n.observeAgyCompactionsLocked(id, false)
 	}
 	n.publishSessionsSoon()
 	compactText := "/compact"
-	if (isAssistant || isInbox) && !isGuest {
+	if (isAssistant || isInbox) && !noOwnerData {
 		compactText = n.assistantCompactCommand(id)
 	}
 	params := nodekit.CompactParams(id, compactText, cwd, localAgy, silent)
+	if compaction.generation != "" {
+		params["compaction_generation"] = compaction.generation
+	}
 	if main && host != nil && host.agent() == agyAgent {
 		writeboundary.ApplyRuntimeProfile(params, writeProfile, host.supportsWriteProfiles())
 	}
-	if isGuest {
+	if noOwnerData {
 		params["assistant"] = true
 		params["mode"] = proto.ModeDefault
 		if env := n.guestEnvForRuntime(host); env != nil {
@@ -224,22 +238,17 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 		params["inbox_policy"] = n.inboxRuntimePolicy(cwd)
 	}
 	var compactPendingGuest *pendingGuestStart
-	if isGuest {
-		compactGuestToken := randHex(16)
-		compactPendingGuest = n.runtimes.beginGuestStart(host, compactGuestToken, guestKind, guestTools, st.Launcher, cwd, st.GuestRoomID, id)
+	if useGuestPolicy {
+		compactRoomID := ""
+		if isGuest {
+			compactRoomID = st.GuestRoomID
+		}
+		compactPendingGuest = n.beginRuntimeGuestPolicy(host, params, guestKind, guestTools, st.Launcher, cwd, compactRoomID, id, false)
 		defer func() {
 			if compactPendingGuest != nil {
 				n.runtimes.abortGuestStart(compactPendingGuest)
 			}
 		}()
-		params["guest_policy"] = guestRuntimePolicy{
-			Kind:              guestKind,
-			Tools:             slices.Clone(guestTools),
-			Cwd:               cwd,
-			StripBuiltinTools: true,
-			IsolateOwnerSetup: true,
-		}
-		params["guest_token"] = compactGuestToken
 	}
 	var reply struct {
 		Queued         bool   `json:"queued"`
@@ -248,7 +257,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	sentAt := time.Now()
 	finishAgy := n.runtimes.agyWorkBegin(host, "session.send", id)
 	err = host.peer.Call(callCtx, "session.send", params, &reply)
-	guestEscalated := err == nil && isGuest && reply.PermissionMode != "" && reply.PermissionMode != proto.ModeDefault
+	guestEscalated := err == nil && useGuestPolicy && reply.PermissionMode != "" && reply.PermissionMode != proto.ModeDefault
 	if guestEscalated {
 		err = errors.New("guest runtime compaction escalated permission mode")
 	}
@@ -333,7 +342,8 @@ func (b *runtimeRegistry) beginCompaction(ctx context.Context, host *runtimeConn
 	if row.Starting || row.Status == proto.StatusWorking || row.Status == proto.StatusBlocked {
 		return nil, refusal("busy", "Wait for the current turn to finish before compacting.", nil)
 	}
-	if onlyRunning {
+	// A silent, running-only request requires the loaded worker's explicit proof.
+	if onlyRunning && (!silent || row.Capabilities == nil || !row.Capabilities.IdleCompactIfFull || b.owner[id] != host) {
 		return nil, refusal("not_running", "The runtime cannot confirm this conversation is already running.", nil)
 	}
 	prevStatus := row.Status
@@ -341,10 +351,14 @@ func (b *runtimeRegistry) beginCompaction(ctx context.Context, host *runtimeConn
 		prevStatus = ""
 	}
 	compaction := &runtimeCompaction{
-		runtime: host, prevStatus: prevStatus, prevUpdatedAt: row.UpdatedAt, silent: silent, revision: row.Rev, turnError: row.TurnError,
-		settled: make(chan error, 1), done: make(chan struct{}),
+		runtime: host, prevStatus: prevStatus, prevUpdatedAt: row.UpdatedAt, silent: silent,
+		done:  make(chan struct{}),
 		state: &proto.Compaction{State: proto.CompactionRunning, StartedAt: time.Now().UTC()},
 	}
+	if onlyRunning {
+		compaction.generation = randHex(16)
+	}
+	compaction.proof = compactbeforeinput.NewRuntimeSettlement(row, silent, compaction.generation)
 	if silent {
 		compaction.prevLastText = row.LastText
 		compaction.checkpoint = make(chan struct{})
@@ -357,22 +371,8 @@ func (b *runtimeRegistry) beginCompaction(ctx context.Context, host *runtimeConn
 }
 
 func (c *runtimeCompaction) settle(failure string) {
-	c.settleTurn(failure, "")
-}
-
-// The first terminal result owns both the message and its classification. A
-// later session refresh must not rewrite the cause of a silent compaction.
-func (c *runtimeCompaction) settleTurn(message, kind string) {
-	if c.state == nil || c.state.State != proto.CompactionRunning {
-		return
-	}
-	var failure error
-	if message != "" {
-		failure = &rpc.Error{Code: kind, Message: message}
-	}
-	select {
-	case c.settled <- failure:
-	default:
+	if c.state.Running() {
+		c.proof.Settle(failure, "")
 	}
 }
 
@@ -392,6 +392,10 @@ func (b *runtimeRegistry) compactionCheckpoint(h *runtimeConn, id string) {
 }
 
 func (b *runtimeRegistry) settleCompaction(h *runtimeConn, id, failure string) bool {
+	return b.settleGeneration(h, id, failure, "", false)
+}
+
+func (b *runtimeRegistry) settleGeneration(h *runtimeConn, id, failure, generation string, checkpoint bool) bool {
 	if b == nil || h == nil || id == "" {
 		return false
 	}
@@ -401,39 +405,17 @@ func (b *runtimeRegistry) settleCompaction(h *runtimeConn, id, failure string) b
 	if compact == nil || compact.runtime != h || compact.state == nil || compact.state.State != proto.CompactionRunning {
 		return false
 	}
-	compact.settle(failure)
-	return true
+	return compact.proof.Notify(generation, failure, checkpoint)
 }
 
 func (c *runtimeCompaction) observe(row proto.Session) {
-	if c.state == nil || c.state.State != proto.CompactionRunning {
-		return
-	}
-	switch row.Status {
-	case proto.StatusWorking, proto.StatusBlocked:
-		c.sawWork = true
-	case proto.StatusIdle, proto.StatusDone:
-		if c.silent && row.Compaction.Running() {
-			return
-		}
-		if c.sawWork || row.Rev != c.revision || row.TurnError != c.turnError {
-			c.settleTurn(row.TurnError, row.TurnErrorKind)
-		}
+	if c.state.Running() && c.proof != nil {
+		c.proof.Observe(row)
 	}
 }
 
-func (n *Node) awaitRuntimeCompaction(id string, compaction *runtimeCompaction, lang i18n.Lang) {
-	timer := time.NewTimer(assistantCompactTimeout)
-	defer timer.Stop()
-	var failure error
-	select {
-	case failure = <-compaction.settled:
-	case <-compaction.runtime.peer.Done():
-		failure = errors.New(i18n.T(lang, "rpc-errors.unreachable"))
-	case <-timer.C:
-		failure = errors.New(i18n.T(lang, "rpc-errors.timeout"))
-	}
-	n.finishRuntimeCompaction(id, compaction, failure)
+func (n *Node) awaitRuntimeCompaction(id string, c *runtimeCompaction, lang i18n.Lang) {
+	n.finishRuntimeCompaction(id, c, c.proof.Await(c.runtime.peer.Done(), assistantCompactTimeout, lang))
 }
 
 func (n *Node) finishRuntimeCompaction(id string, compaction *runtimeCompaction, failure error) {
@@ -471,53 +453,3 @@ func (n *Node) finishRuntimeCompaction(id string, compaction *runtimeCompaction,
 }
 
 const handoffSummaryMaxBytes = textfmt.HandoffSummaryMaxBytes
-
-func (n *Node) agyRuntimeHandoffSummary(host *runtimeConn, id string, items []proto.Item) (string, int) {
-	if !localAgyCompactionRuntime(host) {
-		return "", 0
-	}
-	conversation, ok := strings.CutPrefix(id, agyAgent+"-")
-	if !ok || !validID(conversation) {
-		return "", 0
-	}
-	dir := n.agyRootFor(conversation)
-	root, err := agyBrain(dir, conversation)
-	if err != nil {
-		return "", 0
-	}
-	defer root.Close()
-	h, _, err := n.agyRead(root, filepath.Join(dir, conversation), conversation, nil)
-	if err != nil || h.CheckpointSummary() == "" {
-		return "", 0
-	}
-	after := h.CheckpointSeq()
-	if h.CheckpointSeqLatest() {
-		for _, it := range items {
-			if it.Compact != nil || (it.Kind == proto.KindNotice && it.Text == transcript.CompactedNotice) {
-				after = max(after, it.Seq)
-			}
-		}
-	}
-	return textfmt.ClipHandoffSummaryBytes(h.CheckpointSummary(), handoffSummaryMaxBytes), after
-}
-
-func (n *Node) assistantHandoffRuntime(ctx context.Context, id string, skipBackground bool) (Handoff, error) {
-	ctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
-	defer cancel()
-	host, err := n.runtimeFor(ctx, "session.items", id)
-	if err != nil {
-		return Handoff{}, err
-	}
-	if host == nil {
-		return Handoff{}, refusal("gone", "The runtime conversation history is unavailable.", nil)
-	}
-	var page struct {
-		Items []proto.Item `json:"items"`
-	}
-	params := map[string]any{"session_id": id, "limit": handoffPageLimit}
-	if err := host.peer.Call(ctx, "session.items", params, &page); err != nil {
-		return Handoff{}, err
-	}
-	summary, after := n.agyRuntimeHandoffSummary(host, id, page.Items)
-	return Handoff{Summary: summary, Recent: recentTurns(page.Items, after, skipBackground)}, nil
-}

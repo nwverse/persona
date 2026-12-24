@@ -96,6 +96,28 @@ async function fixture(t, options = {}) {
   return { n, home, catalog, settings, sessionId, row, session, calls }
 }
 
+function customizeFakeAcp(home, replacements) {
+  const original = fileURLToPath(new URL('./fake-acp-models.mjs', import.meta.url))
+  let source = readFileSync(original, 'utf8')
+  for (const [from, to] of replacements) {
+    assert.ok(source.includes(from), `fake ACP source must contain ${JSON.stringify(from)}`)
+    source = source.replace(from, to)
+  }
+  const fake = join(home, 'fake-acp-custom.mjs')
+  writeFileSync(fake, source)
+  const bin = join(home, 'agy')
+  writeFileSync(bin, `#!/bin/sh\nexec '${process.execPath}' '${fake}' '${home}' "$@"\n`)
+  chmodSync(bin, 0o755)
+}
+
+function assertFallbackAttribution(logs, expected, refreshed = false) {
+  const matches = logs.filter((line) => line.includes('falling back to the ACP default model'))
+  assert.equal(matches.length, 1)
+  const prefix = `agy: unknown settings.json model "${expected.requested_model}"${refreshed ? ' after catalog refresh' : ''}; falling back to the ACP default model`
+  assert.ok(matches[0].startsWith(`${prefix}; {`))
+  assert.deepEqual(JSON.parse(matches[0].slice(prefix.length + 2)), expected)
+}
+
 async function modePermissionFixture(t, controls = {}, startParams = {}) {
   const f = await fixture(t, { noStart: true })
   f.catalog({ models: entries, refuseAuto: controls.refuseAuto, settingsModeUpdates: controls.settingsModeUpdates })
@@ -320,6 +342,90 @@ test('an explicit caller model overrides the configured default', async (t) => {
   const result = await n.peer.call('session.start', { cwd: home, model: entries[2].modelId })
   assert.equal(result.session.model, entries[2].modelId)
   assert.equal(result.session.effort, 'low')
+})
+
+test('an unknown initial settings model logs ACP default fallback attribution', async (t) => {
+  const logs = []
+  const requested = 'missing-settings-model'
+  const { n, home, settings } = await fixture(t, { noStart: true, log: (line) => logs.push(line) })
+  settings({ model: requested, agentMode: 'default' })
+  const { session } = await n.peer.call('session.start', { cwd: home })
+  assertFallbackAttribution(logs, {
+    conversation_id: session.session_id,
+    channel_id: 'native',
+    requested_model: requested,
+    actual_model: 'gemini-future',
+    reason: 'not_in_catalog',
+  })
+})
+
+test('an unresolved settings model after refresh logs ACP default fallback attribution', async (t) => {
+  const logs = []
+  const requested = 'missing-after-refresh'
+  const sessionId = 'agy-11111111-2222-3333-4444-555555555555'
+  const { n, home, catalog, settings, modelsCalls } = await fixture(t, { noStart: true, log: (line) => logs.push(line) })
+  await until('startup catalog is ready', () => modelsCalls().length === 1 && n.last('runtime.launchers')?.launchers[0].models.length === entries.length)
+  // Older ACP can omit both the current model and configuration on resume.
+  customizeFakeAcp(home, [
+    ['availableModels: settings().models', 'availableModels: []'],
+    ['currentModelId: model', 'currentModelId: undefined'],
+  ])
+  settings({ model: requested, agentMode: 'default' })
+  catalog({ models: entries, omitResumeConfig: true })
+  await n.peer.call('session.modes', { session_id: sessionId, effort: 'low' })
+  assertFallbackAttribution(logs, {
+    conversation_id: sessionId,
+    channel_id: 'native',
+    requested_model: requested,
+    actual_model: 'unknown',
+    reason: 'unresolved_after_refresh',
+  }, true)
+})
+
+test('an empty model catalog at start is unresolved when no model selection was attempted', async (t) => {
+  const logs = []
+  const { n, home, settings, calls } = await fixture(t, {
+    noStart: true, initialCatalog: { models: [] }, log: (line) => logs.push(line),
+  })
+  const requested = 'missing-at-start'
+  settings({ model: requested, agentMode: 'default' })
+  const { session } = await n.peer.call('session.start', { cwd: home })
+  assert.equal(calls().some(c => c.method === 'session/set_model'), false)
+  assertFallbackAttribution(logs, {
+    conversation_id: session.session_id,
+    channel_id: 'native',
+    requested_model: requested,
+    actual_model: 'gemini-future',
+    reason: 'unresolved_after_refresh',
+  }, true)
+})
+
+test('a settings model rejected after refresh logs ACP default fallback attribution', async (t) => {
+  const logs = []
+  const { n, home, catalog, settings, calls, modelsCalls } = await fixture(t, { noStart: true, log: (line) => logs.push(line) })
+  await until('startup catalog is ready', () => modelsCalls().length === 1 && n.last('runtime.launchers')?.launchers[0].models.length === entries.length)
+  customizeFakeAcp(home, [
+    ['availableModels: settings().models', 'availableModels: []'],
+    [
+      'if (!settings().models.some((entry) => entry.modelId === params.modelId))',
+      'if (params.modelId === settings().rejectSetModel || !settings().models.some((entry) => entry.modelId === params.modelId))',
+    ],
+    [
+      "error = { code: -32602, message: 'Model unavailable' }",
+      "error = { code: -32602, message: params.modelId === settings().rejectSetModel ? 'Unknown model' : 'Model unavailable' }",
+    ],
+  ])
+  settings({ model: entries[1].name, agentMode: 'default' })
+  catalog({ models: entries, rejectSetModel: entries[1].modelId })
+  const { session } = await n.peer.call('session.start', { cwd: home })
+  assert.deepEqual(calls().filter((call) => call.method === 'session/set_model').map((call) => call.params.modelId), [entries[1].modelId])
+  assertFallbackAttribution(logs, {
+    conversation_id: session.session_id,
+    channel_id: 'native',
+    requested_model: entries[1].name,
+    actual_model: 'gemini-future',
+    reason: 'rejected_after_refresh',
+  }, true)
 })
 
 test('changing permissions alone does not apply the configured model', async (t) => {
@@ -1127,6 +1233,21 @@ test('session.start fails closed on mismatched ACP orchestrator override and clo
   assert.equal(f.n.last('runtime.sessions')?.sessions?.length ?? 0, 0)
 })
 
+test('a resumed send reports an unsupported Orchestrator override before sending the prompt', async (t) => {
+  const f = await fixture(t, { noStart: true, initialCatalog: { models: orchEntries } })
+  f.settings({ model: 'Orchestrator (Neon)', orchestrator: { planner: 'Gemini 4 Neon (High)' } })
+  const turn = { session_id: resumedSession, client_msg_id: 'follow-up', text: 'Continue', model: 'gemini-pro-orchestrator-neon' }
+  await assert.rejects(
+    f.n.peer.call('session.send', { ...turn, orchestrator: { planner: 'gemini-4-neon-xhigh' } }),
+    (err) => err.code === 'orchestrator_override_unsupported' &&
+      err.data?.delivered === 'none' && err.data.retryable === false,
+  )
+  const prompts = () => f.calls().filter((call) => call.method === 'session/prompt')
+  assert.equal(prompts().length, 0)
+  await f.n.peer.call('session.send', { ...turn, orchestrator: { planner: 'gemini-4-neon-high' } })
+  await until('one corrected prompt sent', () => prompts().length === 1)
+})
+
 test('session.modes rolls back model and persisted .persona-model when ACP orchestrator override is unsupported (#18756)', async (t) => {
   const f = await fixture(t, { noStart: true })
   f.catalog({ models: orchEntries })
@@ -1426,6 +1547,24 @@ test('session.modes clears stale effort on orchestrator rollback when prior mode
   )
 })
 
+for (const [source, reply] of [
+  ['currentModeId', { modeResult: { currentModeId: 'default' } }],
+  ['modes', { modeResult: { modes: { currentModeId: 'accept-edits' } } }],
+  ['config option', { modeResult: { currentModeId: 'plan', configOptions: [{ id: 'mode', currentValue: 'default' }] } }],
+  ['mode category', { modeResult: { configOptions: [{ id: 'agent_mode', category: 'mode', currentValue: 'auto' }] } }],
+  ['mode notification', { modeUpdateBeforeResponse: { mode: 'default' } }],
+]) {
+  test(`readonly plan rejects a conflicting ${source} before the first prompt`, async t => {
+    const { n, home, calls } = await fixture(t, { noStart: true, initialCatalog: { models: entries, ...reply } })
+    await assert.rejects(n.peer.call('session.start', {
+      cwd: home, permission_mode: 'plan', readonly: true, prompt: 'Review this change',
+    }), { code: 'readonly_unsupported' })
+    assert.ok(calls().some(call => call.method === 'session/set_mode' && call.params.modeId === 'plan'))
+    assert.ok(calls().some(call => call.method === 'session/close'))
+    assert.ok(!calls().some(call => call.method === 'session/prompt'))
+  })
+}
+
 test('same-value current_mode_update during set_mode confirms the request instead of downgrading bypassPermissions', async (t) => {
   const f = await modePermissionFixture(t, {}, { permission_mode: 'acceptEdits' })
   const rawId = toAgyId(f.sessionId)
@@ -1480,4 +1619,14 @@ test('different-value current_mode_update during set_mode keeps the native state
   assert.equal(f.row()?.permission_mode, 'bypassPermissions')
   assert.equal(readFileSync(modeFile, 'utf8').trim(), 'bypassPermissions')
   assert.equal(f.n.asked.length, 0)
+})
+
+test('the next explicit main pick replaces a supervision model on the same session', async (t) => {
+  const { n, calls } = await fixture(t, { noStart: true })
+  const picks = [entries[1].modelId, entries[0].modelId, entries[1].modelId]
+  for (const [i, model] of picks.entries()) {
+    await n.peer.call('session.send', { session_id: resumedSession, text: 'Turn ' + i, model })
+    await until('prompt sent', () => calls().filter(call => call.method === 'session/prompt').length === i + 1)
+  }
+  assert.deepEqual(calls().filter(call => call.method === 'session/set_model').map(call => call.params.modelId), picks)
 })

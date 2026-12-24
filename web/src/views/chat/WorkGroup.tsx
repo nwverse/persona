@@ -9,6 +9,8 @@ import type { WorkflowCalls } from "../../lib/workflow-reads";
 import type { Step } from "../../lib/turns";
 import { Collapse, cx, Spinner } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+
+export const WORK_GROUP_HEADER_BASE = "flex w-full min-w-0 items-center gap-1.5 py-[2px] text-left select-none [@media(pointer:coarse)]:-my-[7.5px] [@media(pointer:coarse)]:min-h-10";
 import { ActionRow } from "./ActionRow";
 import { useFreshWords } from "./fresh-words";
 import { inOpenedFold, openFoldRange, useExpanded, useLiveOverride } from "./expanded";
@@ -293,7 +295,9 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
   }, [foldKey, expandFold, attempt]);
   const compactHeader = !p.nested && !g.live;
   // An opened outermost summary's header stays at the top of the chat while its steps scroll (#32808, work-head.ts);
-  // pinned until its fold has run, so it holds its place while the steps go.
+  // pinned until its fold has run, so it holds its place while the steps go. The mark and its stuck watch follow the
+  // pin, not the open state: a header folded while stuck stays pinned through the fold's run and keeps its opaque
+  // stuck fill over the steps going away.
   const outermostOpen = open && !p.nested;
   const [pinned, setPinned] = useState(outermostOpen);
   if (outermostOpen && !pinned) setPinned(true);
@@ -305,12 +309,12 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
   const box = useRef<HTMLDivElement>(null);
   const mark = useRef<HTMLSpanElement>(null);
   useEffect(() => {
-    if (!outermostOpen) return;
+    if (!pinned) return;
     let stop: (() => void) | undefined;
     let gone = false;
     headWatch.load().then((m) => { if (!gone && mark.current && box.current) stop = m.watchWorkHead(mark.current, box.current); }, () => {});
     return () => { gone = true; stop?.(); };
-  }, [outermostOpen]);
+  }, [pinned]);
   const chevron = <Icon name="chevronRight" size={14} stroke={2.2} className={cx("shrink-0 transition-transform duration-150 motion-reduce:transition-none", p.nested ? "text-ink-3" : "text-tool-ink")} style={{ transform: open ? "rotate(90deg)" : "none" }} />;
   const disclosure = opens && chevron;
   const leadingIcon = p.nested && actions?.text && actions.icon
@@ -328,7 +332,7 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
       data-group-id={g.id}
       data-ui-placement={!p.nested ? (p.thinkingBlock ? "core/message.thinking-block" : "core/message.work-steps") : undefined}
     >
-      {outermostOpen && <span aria-hidden className="relative block h-0"><span ref={mark} className="pointer-events-none absolute left-0 h-px w-px" /></span>}
+      {pinned && <span aria-hidden className="relative block h-0"><span ref={mark} className="pointer-events-none absolute left-0 h-px w-px" /></span>}
       {planSlot(
         !p.nested && p.plan,
         topLiveCapsule ? (
@@ -356,7 +360,7 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
             aria-expanded={opens ? open : undefined}
             title={titleText}
             // on a touch screen 40 tall, the margin taking back what it adds, so nothing around it moves
-            className={cx("flex w-full min-w-0 items-center gap-1.5 py-[2px] text-left select-none [@media(pointer:coarse)]:-my-[7.5px] [@media(pointer:coarse)]:min-h-10", compactHeader && "motion-safe:animate-[fade-in_220ms_var(--ease-out-strong)_both]", opens ? "cursor-pointer transition-opacity hover:opacity-80" : "cursor-default")}
+            className={cx(WORK_GROUP_HEADER_BASE, compactHeader && "motion-safe:animate-[fade-in_220ms_var(--ease-out-strong)_both]", opens ? "cursor-pointer transition-opacity hover:opacity-80" : "cursor-default")}
           >
             {!compactHeader && leadingIcon && <span className="inline-flex h-[1lh] shrink-0 items-center text-tool-ink">{leadingIcon}</span>}
             <span className={cx("min-w-0 translate-y-[1px] truncate text-[length:var(--chat-secondary)]", p.nested ? "font-medium text-work-step-ink" : "text-tool-ink")}>{heading}</span>

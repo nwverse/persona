@@ -38,7 +38,7 @@ function turnView(s: Session, state: string): AgentView {
     if (s.background_waiting) return { phase: "working", reason: { kind: "background", waiting: true }, rank: 32 };
     return { phase: "working", reason: { kind: "background" }, rank: 31 };
   }
-  if (state !== "idle" && state !== "unread" && state !== "offline" && s.status === "interrupted") {
+  if (state !== "idle" && state !== "unread" && s.status === "interrupted") {
     const reason: AgentReason = { kind: "restart_interrupted" };
     if (!s.capabilities || s.capabilities.send || s.capabilities.terminal) reason.resumable = true;
     return { phase: "error", reason, rank: 0 };
@@ -77,7 +77,7 @@ function turnView(s: Session, state: string): AgentView {
 }
 
 function listed(s: Session): boolean {
-  return !s.assistant && !s.hidden_by_directory;
+  return !s.assistant && !s.hidden_by_directory && !s.hidden_in_agents;
 }
 
 function localParent(s: Session): string | undefined {

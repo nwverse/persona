@@ -47,12 +47,59 @@ func messageWaits(it *assistantwire.FeedItem) bool {
 	return b.SentAt == "" && b.FiledAt == "" && b.DismissedAt == ""
 }
 
-// inConversation says a task belongs in this conversation's tray: its origin, or a task it currently supervises in
-// any state (a handed-over task is the supervisor's responsibility while it runs, #28499); the main conversation has
-// every task (lib/task-cards.ts taskInConversation).
+// VisitTodoConversations calls yield once for each distinct non-empty conversation ID that holds t in its tray:
+// its origin, its current supervisor (in any state, #28499), its resolved effective_direction_id, and its explicit
+// direction_id.
+func VisitTodoConversations(t *assistantwire.TrayTodo, yield func(wireids.ConversationID)) {
+	var seen [4]wireids.ConversationID
+	n := 0
+	emit := func(id wireids.ConversationID) {
+		if id == "" {
+			return
+		}
+		for i := range n {
+			if seen[i] == id {
+				return
+			}
+		}
+		seen[n] = id
+		n++
+		yield(id)
+	}
+	emit(wireids.ConversationID(t.Origin))
+	if t.Supervision != nil {
+		emit(wireids.ConversationID(t.Supervision.Supervisor))
+	}
+	emit(t.EffectiveDirectionID)
+	emit(t.DirectionID)
+}
+
+// HasTodoConversation reports whether t belongs to at least one conversation tray.
+func HasTodoConversation(t *assistantwire.TrayTodo) bool {
+	return t.Origin != "" ||
+		(t.Supervision != nil && t.Supervision.Supervisor != "") ||
+		t.EffectiveDirectionID != "" ||
+		t.DirectionID != ""
+}
+
+// inConversation says a task belongs in this conversation's tray: its origin, a task it currently supervises in
+// any state (a handed-over task is the supervisor's responsibility while it runs, #28499), or its direction
+// (effective_direction_id / direction_id); the main conversation has every task (lib/task-cards.ts taskInConversation).
 func inConversation(t *todo, conversation string, everyTodo bool) bool {
-	supervised := t.Supervision != nil && t.Supervision.Supervisor == conversation
-	return everyTodo || t.Origin == conversation || supervised
+	if everyTodo {
+		return true
+	}
+	if conversation == "" {
+		return false
+	}
+	target := wireids.ConversationID(conversation)
+	matched := false
+	VisitTodoConversations(t, func(id wireids.ConversationID) {
+		if id == target {
+			matched = true
+		}
+	})
+	return matched
 }
 
 // startFailure says the to-do's start failed, by its own start_error or, from a hub before #1077, its plan's.
@@ -84,6 +131,9 @@ func startInFlight(t *todo, plans map[string]assistantwire.TrayPlan) bool {
 	if t.PlanID != "" {
 		return true
 	}
+	if len(plans) == 0 {
+		return false
+	}
 	for _, id := range slices.Sorted(maps.Keys(plans)) {
 		p := plans[id]
 		if p.State == "dismissed" {
@@ -106,8 +156,31 @@ func later(a, b time.Time) bool { return !a.IsZero() && !b.IsZero() && ms(a) > m
 // current plan's row only, by their anchor time (lib/task-cards.ts taskCardSlots).
 func taskSlots(conversation string, metadata []assistantwire.TaskCard, feed []assistantwire.FeedItem,
 	plans map[string]assistantwire.TrayPlan, todos []*todo, byID map[wireids.TodoID]*todo, everyTodo bool) []*slot {
-	slots := map[string]*slot{}
-	var order []string // insertion order, which the web's Map keeps
+	hasConvPlan := false
+	for _, p := range plans {
+		if p.Conversation == conversation {
+			hasConvPlan = true
+			break
+		}
+	}
+	if !hasConvPlan && len(metadata) == 0 && len(feed) == 0 {
+		seen := make(map[wireids.TodoID]struct{}, len(todos))
+		out := make([]*slot, 0, len(todos))
+		for _, t := range todos {
+			if !inConversation(t, conversation, everyTodo) {
+				continue
+			}
+			if _, ok := seen[t.ID]; ok {
+				continue
+			}
+			seen[t.ID] = struct{}{}
+			out = append(out, &slot{id: "task:" + string(t.ID), todo: t.ID, plan: t.PlanID, at: t.CreatedAt, updated: t.UpdatedAt})
+		}
+		sort.SliceStable(out, func(i, j int) bool { return slotBefore(out[i], out[j]) })
+		return out
+	}
+	slots := make(map[string]*slot, len(todos)+len(metadata))
+	order := make([]string, 0, len(todos)+len(metadata)) // insertion order, which the web's Map keeps
 	put := func(s *slot) {
 		if _, ok := slots[s.id]; !ok {
 			order = append(order, s.id)
@@ -138,25 +211,27 @@ func taskSlots(conversation string, metadata []assistantwire.TaskCard, feed []as
 			linked[todoID] = id
 		}
 	}
-	for _, pid := range slices.Sorted(maps.Keys(plans)) {
-		p := plans[pid]
-		if p.Conversation != conversation {
-			continue
-		}
-		at := p.CreatedAt
-		if at.IsZero() {
-			for i := range feed {
-				if feed[i].Kind == "plan" && feed[i].Ref == string(p.ID) {
-					at = feed[i].At
-					break
+	if hasConvPlan {
+		for _, pid := range slices.Sorted(maps.Keys(plans)) {
+			p := plans[pid]
+			if p.Conversation != conversation {
+				continue
+			}
+			at := p.CreatedAt
+			if at.IsZero() {
+				for i := range feed {
+					if feed[i].Kind == "plan" && feed[i].Ref == string(p.ID) {
+						at = feed[i].At
+						break
+					}
 				}
 			}
-		}
-		for index, task := range p.Tasks {
-			id := fmt.Sprintf("plan:%s:%d", p.ID, index)
-			put(&slot{id: id, plan: p.ID, todo: task.TodoID, at: at, updated: at})
-			if task.TodoID != "" {
-				bind(task.TodoID, id)
+			for index, task := range p.Tasks {
+				id := fmt.Sprintf("plan:%s:%d", p.ID, index)
+				put(&slot{id: id, plan: p.ID, todo: task.TodoID, at: at, updated: at})
+				if task.TodoID != "" {
+					bind(task.TodoID, id)
+				}
 			}
 		}
 	}

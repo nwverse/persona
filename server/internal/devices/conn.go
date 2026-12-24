@@ -287,7 +287,7 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 	peer.Limits = rpc.Limits{FrameBytes: nodeproto.RPCReadLimit, ConcurrentRequests: 128, PendingCalls: 256, ControlReserve: 16,
 		Mode: rpc.LimitsModeFromEnv(), ControlMethods: []string{"node.info", "engine.use", proto.MethodDebugTraceQuery, nodeproto.MethodStopLossSync}, OnLimit: rpc.LogLimit("node:"+m.cfg.ID, m.d.logf)}
 	peer.EnableLanes(nodeproto.ControlLane, nodeproto.BulkLane)
-	peer.Cancels = map[string]bool{proto.MethodModelHTTP: true, proto.MethodModelRun: true, proto.MethodRoutineCheck: true,
+	peer.Cancels = map[string]bool{proto.MethodModelHTTP: true, proto.MethodModelRun: true, proto.MethodRoutineCheck: true, proto.MethodScheduledScript: true,
 		"file.copy": true, "file.zip": true, nodeproto.StopIfIdle: true, nodeproto.RetireGuarded: true, nodeproto.SessionClose: true, nodeproto.SessionArchiveGuarded: true, "usage.windows.refresh": true}
 	for _, rm := range devicewire.ReadCallMethods() {
 		peer.Cancels[rm] = true
@@ -369,6 +369,7 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 			Replay:           replay,
 			ManagerEpoch:     mgrEpoch,
 			ManagerScope:     mgrScope,
+			Probation:        m.d.opts.IsProbation != nil && m.d.opts.IsProbation(),
 		})
 		if err != nil {
 			m.d.putBackReplay(m.cfg.ID, replay) // the node may never have seen it: the next connection asks again
@@ -467,6 +468,8 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 	launchersReady, listed, now := make(chan struct{}), make(chan struct{}), time.Now().UTC()
 	m.mu.Lock()
 	m.peer, m.info, m.online, m.err, m.lastSeen, m.connectedAt = c.peer, c.info, true, "", now, now
+	m.listBase.attached()
+	m.sessionGeneration = new(byte)
 	m.launchersReady, m.sessionsListed, m.initialListDone, m.sessionsComplete, m.sessionsReady = launchersReady, false, false, false, listed
 	m.sessionsUnforwarded = false
 	m.reloadUntil, m.herdrAsked, m.via, m.path = time.Time{}, time.Time{}, via, ""
@@ -519,7 +522,7 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 		m.d.logf("[%s] node %s speaks node protocol %d (min manager %d, missing %v): this manager speaks %d (min node %d), %s: update it",
 			m.cfg.ID, info.Version, info.Protocol, info.ProtocolMin, compat.Missing, nodeproto.Version, nodeproto.MinVersion, compat.Incompatible)
 	} else if v := m.d.nodeTarget(info); buildDiffers(v, info.Version) {
-		m.d.logf("[%s] node %s is not build %s (node protocol %d): %s", m.cfg.ID, info.Version, v, info.Protocol, nodeVersionMismatchLog(m.cfg.Kind, info))
+		m.d.logf("[%s] node %s is not build %s (node protocol %d): %s", m.cfg.ID, info.Version, v, info.Protocol, nodeVersionMismatchLog(m.cfg.Kind, m.d.opts.ManagerID, info))
 	}
 	m.d.reportNow()
 	m.d.learnUID(p, info.MachineUID)
@@ -611,12 +614,20 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 	return err
 }
 
-func nodeVersionMismatchLog(kind string, info proto.NodeInfo) string {
+func nodeVersionMismatchLog(kind, managerID string, info proto.NodeInfo) string {
 	if isMacBundleManaged(info) {
 		return "managed by Persona Link.app; hub node update skipped"
 	}
 	if kind == "local" && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
-		return "the resident node has not switched; the hub retries the idle restart while this executable is still running"
+		resident := slices.Contains(info.Capabilities, nodeproto.NodeResume) || info.NodeUpdate && nodeHas(info, nodeproto.NodeUpdate)
+		switch {
+		case !resident:
+			return "no resident node serves this connection; the manager starts this node from its own program, so it changes when the manager is updated"
+		case managerID == "" || managerID == assistantwire.AssistantID:
+			return "the resident node has not switched; the hub retries the idle restart while this executable is still running"
+		case !(info.NodeUpdate && nodeHas(info, nodeproto.NodeUpdate)):
+			return "this resident node has no automatic updates, as when it was started by hand; restart it with the new program"
+		}
 	}
 	return "an update is offered"
 }

@@ -89,6 +89,7 @@ type KBProjectInput struct {
 	Owner      string
 	Pinned     string
 	Name, Kind string
+	Goal       string
 	Aliases    []string
 	Tags       []string
 	Summary    string
@@ -171,12 +172,15 @@ func RenderKBProjectInput(in KBProjectInput) string {
 
 // KBItem is one document, meeting or event to tag.
 type KBItem struct {
-	Pinned string
-	Key    string // kind/id
-	Kind   string // docs | meetings | events
-	Title  string
-	At     time.Time // local time; zero when unknown
-	Where  string
+	Pinned      string
+	Key         string // kind/id
+	Kind        string // docs | meetings | events
+	Title       string
+	At          time.Time // local time; zero when unknown
+	Where       string
+	Signals     []string // owner-related signals reported by the source
+	BodyBytes   int      // stored decoded body size; zero when unknown
+	BodyPreview string   // bounded opening text, quoted by the input template
 }
 
 // KBItemsInput is a batch of items to tag (kb/items_input).

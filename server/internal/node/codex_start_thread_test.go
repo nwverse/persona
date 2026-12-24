@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -15,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
@@ -35,19 +38,6 @@ func testCodexControlSocket(t *testing.T) (home, socket string) {
 		t.Fatal(err)
 	}
 	return home, filepath.Join(dir, "app-server-control.sock")
-}
-
-func listenCodexControlSocket(t *testing.T, socket string) *net.UnixListener {
-	t.Helper()
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { listener.Close() })
-	if err := os.Chmod(socket, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return listener
 }
 
 func codexStartSettingsFixture(t *testing.T) (*Node, *fakeHerdr, string, *remoteFixture, string) {
@@ -125,7 +115,7 @@ func TestCodexStartSettingsWithoutEffortOnSharedDaemon(t *testing.T) {
 				if err := os.WriteFile(n.codexConfigPath(), []byte("developer_instructions = 'Configured policy.'\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				prompt = taskFallback("Review the change.", e.TaskInstructions)
+				prompt = nodekit.TaskFallback("Review the change.", e.TaskInstructions)
 			}
 			s, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", append([]string{"codex"}, tc.flags...), e, prompt, "w1", "", "")
 			if err != nil {
@@ -221,7 +211,7 @@ func TestCodexStartThreadTracksImmediateFileChange(t *testing.T) {
 		return map[string]any{"thread": map[string]any{"id": remoteOther}}, method == "thread/start"
 	}
 	rf.mu.Unlock()
-	prepared, err := n.prepareCodexEffort(t.Context(), n.defaultHost().(host.Launcher), []string{"codex"}, cwd, modelExecution{})
+	prepared, err := n.prepareCodexEffort(t.Context(), n.defaultHost().(host.Launcher), []string{"codex"}, cwd, modelExecution{}, "")
 	if err != nil || prepared == nil || prepared.raw != remoteOther {
 		t.Fatalf("prepare new thread: %+v, %v", prepared, err)
 	}

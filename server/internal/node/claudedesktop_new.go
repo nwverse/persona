@@ -11,14 +11,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 )
 
 // Claude Desktop new-session orchestration (docs/integrations/claude-integration.md
 // "New sessions in the desktop app", #5480) is sunk behind desktop.DesktopNewPort
-// in agentexec/claude/desktop/startflow.go. This file keeps the launcher/terminal
+// in node/agentexec/claude/desktop/startflow.go. This file keeps the launcher/terminal
 // routing, the test-overridable knobs and the thin node adapter. The four-step
 // protocol (CLI seed -> mode stamp -> app import -> first message) is documented
 // with the orchestrator there.
@@ -51,7 +51,7 @@ var (
 		if err != nil {
 			return err
 		}
-		argv := append(prefix, "-p", "--session-id", id, "/rename "+title)
+		argv := desktop.SeedArgv(prefix, id, title)
 		cmd := exec.CommandContext(ctx, program, argv...)
 		cmd.Dir = dir
 		cmd.Env = desktopSeedEnv(os.Environ())
@@ -89,9 +89,10 @@ func (n *Node) withDesktopLauncher(list []proto.Launcher) (out []proto.Launcher,
 	return desktop.DesktopNewWithLauncher(list, true, true, false)
 }
 
-// isDesktopLauncher: name is the desktop app's launcher, not a login shell's of that name.
+// isDesktopLauncher: name is the desktop app's launcher, not a login shell's of that name. The classification core
+// lives in the desktop package; the node supplies its live shell-launcher set.
 func isDesktopLauncher(name string) bool {
-	return name == claudeDesktopLauncher && !shellLauncherNames()[name]
+	return desktop.IsLauncher(name, shellLauncherNames())
 }
 
 // errDesktopLauncherInTerminal refuses the desktop app's launcher where a terminal would run it; errCodexAppLauncherInTerminal
@@ -106,11 +107,13 @@ var (
 // nothing says the launcher of) runs plain claude or codex; a new start with one is refused (session.start sends it to
 // its app before this; Run Agent Here and a work session would type it into a shell).
 func terminalLauncher(launcher, resume string) (string, error) {
+	if command, refuseNew, handled := desktop.TerminalLauncher(launcher, resume, shellLauncherNames()); handled {
+		if refuseNew {
+			return "", errDesktopLauncherInTerminal
+		}
+		return command, nil
+	}
 	switch {
-	case isDesktopLauncher(launcher) && resume == "":
-		return "", errDesktopLauncherInTerminal
-	case isDesktopLauncher(launcher):
-		return "claude", nil
 	case isCodexAppLauncher(launcher) && resume == "":
 		return "", errCodexAppLauncherInTerminal
 	case isCodexAppLauncher(launcher):
@@ -153,24 +156,6 @@ func (n *Node) resumeDesktopSession(ctx context.Context, p runtimeStartParams) (
 	return n.desktopNewFlow().ResumeSession(ctx, newDesktopRequest(p))
 }
 
-// The verified resume protocol imports a transcript by id; it has no verified native environment selector.
-// Refuse explicit environment selections before any seed, import, or send instead of silently changing projects.
-func claudeDesktopProjectSelectionError(projectID string) error {
-	code, message := desktop.DesktopNewProjectSelectionIssue(projectID)
-	if code == "" {
-		return nil
-	}
-	return refusal(code, message, nil)
-}
-
-func (n *Node) checkClaudeDesktopProject(projectID, cwd string) error {
-	code, message, bad := desktop.DesktopNewCheckProject(projectID, cwd, n.home, realPath)
-	if !bad {
-		return nil
-	}
-	return refusal(code, message, nil)
-}
-
 // awaitDesktopImport waits for the app's index to list session id.
 func (n *Node) awaitDesktopImport(ctx context.Context, id string) bool {
 	return n.desktopNewFlow().AwaitImport(ctx, id)
@@ -186,7 +171,7 @@ func (n *Node) desktopPlanReady(id string) bool {
 func desktopStartMode(mode string) string { return desktop.StartMode(mode) }
 
 // stampDesktopMode writes mode as the permissionMode of the user lines of the transcript at path that name none. The
-// byte transform lives in agentexec/claude/desktop; the node supplies its atomic writer.
+// byte transform lives in node/agentexec/claude/desktop; the node supplies its atomic writer.
 func stampDesktopMode(path, mode string) error {
 	return desktop.StampMode(path, mode, writeFileAtomic)
 }

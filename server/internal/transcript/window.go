@@ -179,6 +179,7 @@ func (f *File) openWindow(fh *os.File, st os.FileInfo, strict bool) (fresh []pro
 			return nil, false, err
 		}
 	}
+	branches, known := f.loadBranches(fh, st, starts, lastNL, strict)
 	w.start, w.starts, w.degraded = b, starts[:b], degraded
 	parseAt := int64(0)
 	if b <= n {
@@ -208,6 +209,14 @@ func (f *File) openWindow(fh *os.File, st os.FileInfo, strict bool) (fresh []pro
 	}
 	f.firstHash = crc32.ChecksumIEEE(first)
 	f.partialMeta = true
+	f.treeWhole, f.branchesEnd = false, 0
+	if known && f.restoreBranches(branches) {
+		fresh = withoutLines(fresh, f.tree.hidden)
+	}
+	if f.treeWhole {
+		f.tree.syncWithdrawn(fresh)
+	}
+	f.noteParsed()
 	f.persistItemIndex(fh, st)
 	return fresh, true, nil
 }
@@ -387,10 +396,7 @@ func (f *File) seeded(fh *os.File, w *window, b int, end int64, ids map[string]b
 		}
 	}
 	size := func(n int) int64 { return w.lineStart(n+1, end) - w.starts[n-1] }
-	var plan Meta
-	if !w.codex {
-		plan = planSeed(w.plan, b, f.meta.Sidechain, chunkReader(fh, w, end), size)
-	}
+	plan := planSeed(w.plan, b, f.meta.Sidechain, w.codex, chunkReader(fh, w, end), size)
 	usage, codexTotal := f.seedUsage(seedLines{line: readLine, size: size,
 		head: func(n int, most int64) []byte {
 			head := make([]byte, min(size(n), most))
@@ -425,6 +431,7 @@ func (f *File) seeded(fh *os.File, w *window, b int, end int64, ids map[string]b
 		Ultracode: ultra.Ultracode, UltracodeAt: ultra.UltracodeAt, UltracodeSince: ultra.UltracodeSince, ultracodeCommand: ultra.ultracodeCommand,
 		usage: usage, codexTotal: tokenuse.CodexTotalFrom(codexTotal), sawUser: sawUser,
 		codexPending: pending, codexPendingIDs: pendingIDs,
+		codexPlanCalls: plan.codexPlanCalls, codexLastPlan: plan.codexLastPlan, CodexPlanAt: plan.CodexPlanAt,
 		planItems: plan.planItems, desktopPlanDeltas: plan.desktopPlanDeltas, planUses: plan.planUses, planPending: plan.planPending, Plan: plan.Plan}
 }
 
@@ -683,7 +690,7 @@ func (f *File) readOlderBlock(hi int, limit int64, commit bool) (block olderBloc
 		if f.tree == nil {
 			f.tree = &branchTree{}
 		}
-		if f.coldInputs != nil || f.coldHighlights != nil {
+		if f.treeWhole || f.coldInputs != nil || f.coldHighlights != nil {
 			older = withoutLines(older, f.tree.hidden)
 			f.tree.syncWithdrawn(older)
 		} else {
@@ -727,6 +734,8 @@ func (f *File) readOlderBlock(hi int, limit int64, commit bool) (block olderBloc
 			f.win = nil
 		}
 		w.degraded = w.degraded || degraded
+		f.noteParsed()
+		f.saveBranches(fh, st)
 		f.persistItemIndex(fh, st)
 	}
 	block.items, block.firstLine, block.bytes = older, b, int64(len(data))

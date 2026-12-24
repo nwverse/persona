@@ -183,8 +183,16 @@ reference agent_placements.task_id
 reference assistant_conversation_topics.todo_id
 reference assistant_custody.todo_id
 reference checkpoint_forks.parent_todo_id
+reference dispatch_wait_records.todo_id
+reference dispatch_wait_wake_outbox.todo_id
 reference interactions.todo_id
 reference model_routing.todo_id
+reference overview_outline_nodes.source_todo_id
+reference project_todo_adopt_evidence.todo_id
+reference project_todo_followups.todo_id
+reference project_todo_instances.todo_id
+reference project_todo_mappings.todo_id
+reference project_todo_projections.todo_id
 reference supervised_jobs.todo_id
 reference supervision_triage.todo_id
 reference task_brief_todos.continues
@@ -194,6 +202,7 @@ reference task_workspace_tasks.task_id
 reference task_workspace_utterances.task_id
 reference todo_appointments.projected_todo_id
 reference todo_blockers.target_ref
+reference todo_instance_events.todo_id
 reference todo_role_pipelines.todo_id
 reference todo_source_keys.todo_id
 reference todos.after_ids

@@ -15,13 +15,14 @@ import { Button, copyText, cx, EASE, IconButton } from "../../ui/atoms";
 import { dataSaverEnabled } from "../../lib/lazy-page";
 import { loadSideQuestionTabs } from "../../lib/side-chat";
 import { preloadSideQuestionPanels } from "../../lib/panel";
-import { copySelection } from "../../lib/selection-snapshot";
+import { copySelection as copySelectionText } from "../../lib/selection-snapshot";
 import { AttachmentTray } from "../../ui/AttachmentTray";
 import { Icon } from "../../ui/icons";
 import { NumberDot } from "./CommentNumber";
 import { resolveSelectionToolbarPlacements, SELECTION_SAVE_ENTRY, selectionMenuEntries, type SelectionMenuEntryID, type SelectionToolbarEntryID } from "./selection-toolbar-placements";
 import { SelectionMenu, type SelectionMenuRow } from "../shell/chat/SelectionMenu";
 import { t } from "../../i18n";
+import { countUse } from "../../lib/ui-placement-activation";
 
 export interface CommentBarAnchor {
   /** Preferred left/right x coordinate in viewport pixels. */
@@ -135,6 +136,32 @@ let activeBar: ActiveBar | null = null;
 type Translation = { kind: "loading" } | { kind: "ready"; text: string } | { kind: "failed" };
 
 // Pointer actions in the popover leave the browser's selection on the source words. Keyboard focus still works.
+/** What one line of a box has room for, when it holds one line: its font and the width its words may take. */
+interface LineRoom { el: HTMLTextAreaElement; font: string; room: number }
+
+/** Read only when the page is already laid out (right after the box's height was read). A box of more than one line,
+ *  or with letter spacing a canvas does not measure, has none. */
+function lineRoom(el: HTMLTextAreaElement): LineRoom | null {
+  const css = getComputedStyle(el);
+  const px = (v: string) => parseFloat(v) || 0;
+  const line = px(css.lineHeight) || px(css.fontSize) * 1.5;
+  const inner = el.clientHeight - px(css.paddingTop) - px(css.paddingBottom);
+  if (!line || inner > line * 1.5 || el.scrollHeight > el.clientHeight) return null;
+  if (css.letterSpacing !== "normal" && px(css.letterSpacing) !== 0) return null;
+  // a few pixels short of the width, for the caret and rounding between the canvas and the box
+  const room = el.clientWidth - px(css.paddingLeft) - px(css.paddingRight) - 6;
+  return room > 0 ? { el, font: `${css.fontStyle} ${css.fontWeight} ${css.fontSize} ${css.fontFamily}`, room } : null;
+}
+
+let measurer: CanvasRenderingContext2D | null | undefined;
+/** Whether `text` takes less than `room` on one line in `font`, measured on a canvas, which lays nothing out. */
+function fitsOneLine(text: string, font: string, room: number): boolean {
+  if (measurer === undefined) measurer = typeof document === "undefined" ? null : document.createElement("canvas").getContext("2d");
+  if (!measurer) return false;
+  measurer.font = font;
+  return measurer.measureText(text).width <= room;
+}
+
 function keepSelection(event: SyntheticEvent) {
   event.preventDefault();
 }
@@ -243,8 +270,8 @@ export function CommentBar({
   shortcutHint,
   selectionText,
   selectionRange,
-  onSideQuestion,
-  onShareImage,
+  onSideQuestion: rawOnSideQuestion,
+  onShareImage: rawOnShareImage,
   onTranslateSelection,
   portal,
   menuAt,
@@ -324,6 +351,7 @@ export function CommentBar({
   const preview = showSelectionActions ? translation : undefined;
   const startTranslation = async () => {
     if (!onTranslateSelection) return;
+    countUse("core/message.selection-translate", menuOpenRef.current);
     const request = Symbol();
     translationRequest.current = request;
     const isCurrent = () => translationRequest.current === request;
@@ -347,6 +375,18 @@ export function CommentBar({
   const viewportHeight = useSyncExternalStore(subscribeResize, getViewportHeight, () => 800);
   const narrow = isPhone || isTouch || viewportWidth <= 639;
   const selectionPlacements = useMessageActions(resolveSelectionToolbarPlacements, isPhone || viewportWidth <= 639);
+  const copySelection = (text: string, range?: Range | null) => {
+    countUse("core/message.selection-copy", menuOpenRef.current);
+    return copySelectionText(text, range ?? undefined);
+  };
+  const onShareImage = rawOnShareImage && (() => {
+    countUse("core/message.selection-share", menuOpenRef.current);
+    rawOnShareImage();
+  });
+  const onSideQuestion = rawOnSideQuestion && (() => {
+    countUse("core/message.selection-ask-on-side", menuOpenRef.current);
+    rawOnSideQuestion();
+  });
   const mobileDocked = narrow;
   const paneDocked = !narrow && !anchor;
   const docked = mobileDocked || paneDocked;
@@ -387,7 +427,10 @@ export function CommentBar({
     anchor ? placeCommentBar(anchor, floatingWidth, 44, viewportWidth, viewportHeight, bounds) : { left: EDGE, top: EDGE },
   );
 
+  const lastInitial = useRef(initialValue);
   useEffect(() => {
+    if (lastInitial.current === initialValue) return;
+    lastInitial.current = initialValue;
     setBody(initialValue);
   }, [initialValue]);
 
@@ -433,21 +476,35 @@ export function CommentBar({
   // still fit, or the box is at its cap, it keeps its height unmeasured, since collapsing it to measure lays the whole
   // page out on every key (docs/lessons/web.md "Composer: one layout per key"). Its height places the bar below.
   const sizedFor = useRef<{ body: string; el: HTMLTextAreaElement | null }>({ body: "", el: null });
+  // While the box holds one line, what one line has room for: its font and width, read just after the box was measured
+  // (the page is laid out then, so reading them costs nothing). A note that is still one line and narrower than that is
+  // not measured at all: reading the box's height on a key lays out the whole page whenever the key changed anything
+  // else on it, as a card's note does, writing itself to the composer's card on every key (#36790).
+  const lineFit = useRef<LineRoom | null>(null);
   const [boxHeight, setBoxHeight] = useState(0);
   useLayoutEffect(() => {
     const el = field.current;
     if (!el) return;
     const was = sizedFor.current;
     sizedFor.current = { body, el };
+    const line = lineFit.current;
+    if (line?.el === el && was.el === el && body !== "" && !body.includes("\n") && fitsOneLine(body, line.font, line.room)) return;
     const breaks = (text: string) => text.split("\n").length;
-    if (was.el === el && body.length > was.body.length && breaks(body) >= breaks(was.body) && (el.scrollHeight <= el.clientHeight || el.offsetHeight >= 96)) return;
+    if (was.el === el && body.length > was.body.length && breaks(body) >= breaks(was.body) && (el.scrollHeight <= el.clientHeight || el.offsetHeight >= 96)) {
+      lineFit.current = lineRoom(el);
+      return;
+    }
     // A new empty box at its own height that already shows everything (its placeholder too) is left as it is: no height
     // to write and no new box height, so the bar is placed once, on a page already laid out. Writing the height it
     // already had, and the placement measuring the bar again for it, laid the page out twice more as the bar opened
     // on every selection (#36422).
-    if (was.el !== el && body === "" && !el.style.height && el.scrollHeight <= el.clientHeight) return;
+    if (was.el !== el && body === "" && !el.style.height && el.scrollHeight <= el.clientHeight) {
+      lineFit.current = lineRoom(el);
+      return;
+    }
     el.style.height = "auto";
     const height = el.scrollHeight > 0 ? Math.min(el.scrollHeight, 96) : 0;
+    lineFit.current = lineRoom(el); // before the height is written, while the page is still laid out
     if (height) el.style.height = `${height}px`;
     setBoxHeight(height);
   }, [body, field]);
@@ -522,7 +579,7 @@ export function CommentBar({
       case "core/message.selection-ask-on-side":
         return { id, label: t("side-question.action"), icon: "sideSessions", hint: window.personaDesktop ? `${mod}E` : undefined, onSelect: () => onSideQuestion?.() };
       case "core/message.selection-add-image":
-        return { id, label: t("chat-comments.add_images"), icon: "image", onSelect: () => fileInput.current?.click() };
+        return { id, label: t("chat-comments.add_images"), icon: "image", onSelect: () => { if (fileInput.current) countUse(id, true); fileInput.current?.click(); } };
       case SELECTION_SAVE_ENTRY:
         // after the menu has given the focus back to what had it
         return { id, label: t("chat-comments.add_comment"), icon: "chat", accel: "c", onSelect: () => requestAnimationFrame(() => field.current?.focus({ preventScroll: true })) };
@@ -561,7 +618,7 @@ export function CommentBar({
       className={cx(
         "fixed z-40 flex flex-col gap-1 rounded-[12px] border p-1.5 text-ink transition-[border-color,box-shadow,background-color] duration-150",
         focused
-          ? "border-accent bg-surface shadow-[0_0_0_1.5px_var(--accent),var(--shadow-overlay)]"
+          ? "comment-bar-focused"
           : paneDocked
             ? "border-line bg-surface/95 shadow-overlay backdrop-blur-sm hover:border-line-strong"
             : "border-line bg-surface/95 shadow-raised hover:border-line-strong",
@@ -774,7 +831,7 @@ export function CommentBar({
                         icon="image"
                         label={t("chat-comments.add_images")}
                         className={cx(selectionText && selectionButtonClass)}
-                        onClick={() => fileInput.current?.click()}
+                        onClick={() => { if (fileInput.current) countUse(id); fileInput.current?.click(); }}
                       />
                     </span>
                   );

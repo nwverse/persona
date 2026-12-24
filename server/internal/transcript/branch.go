@@ -45,10 +45,12 @@ import (
 // Clients hold items they were already sent. A branch is abandoned when the next message or system line is written (or
 // when the node itself rewound, File.Rewound), so the history token (Span.History) carries how many abandoned branches the file has:
 // it changes then, and a client that sees it change starts over (docs/protocol/protocol.md "Continuity of items"), as it does for a
-// file that was rewritten. The token is a function of the file, so it is the same across node restarts.
+// file that was rewritten. The token is a function of the file, so it is the same across node restarts, and for a big
+// file opened by its end once the file was read whole (branch_record.go).
 
 // treeLine is what parseLine saw of a line's place in the tree.
 type treeLine struct {
+	seq          int
 	uuid, parent string
 	sidechain    bool
 	assistant    bool // the line is the assistant's (a reply, a tool call): the message it grew from was answered
@@ -71,6 +73,7 @@ type treeLine struct {
 // visible-record replay; hasOutcome is false for a structural-only skipped tool result or compact summary.
 // round: it is a supervision message sent as a round of the background supervisor (prompts.IsSuperviseRound, #7315).
 type treeRec struct {
+	seq          int // the line's number in the file (0: Tail's, which does not know it)
 	uuid, parent string
 	prompt       bool
 	reply        bool
@@ -254,14 +257,23 @@ func (t *branchTree) earlierPromptUnder(parent, excludeUUID string) string {
 }
 
 // manualRootOf is the manual root an abandoned line lies under, "" when it lies under another.
+// The walk stops round a cycle (a corrupt file) with Brent's cycle check, matching goesOnFrom.
 func (t *branchTree) manualRootOf(uuid string) string {
-	for u := uuid; t.hidden[u]; u = t.up[u] {
+	if !t.hidden[uuid] {
+		return ""
+	}
+	if t.manual[uuid] {
+		return uuid
+	}
+	tortoise, power, lam := uuid, 1, 1
+	for u, ok := t.up[uuid]; ok && t.hidden[u] && u != tortoise; u, ok = t.up[u] {
 		if t.manual[u] {
 			return u
 		}
-		if _, ok := t.up[u]; !ok {
-			break
+		if lam == power {
+			tortoise, power, lam = u, power*2, 0
 		}
+		lam++
 	}
 	return ""
 }
@@ -516,6 +528,7 @@ func (tl treeLine) rec(items []proto.Item) treeRec {
 		}
 	}
 	return treeRec{
+		seq:     tl.seq,
 		uuid:    tl.uuid,
 		parent:  tl.parent,
 		prompt:  prompt,

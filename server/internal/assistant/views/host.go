@@ -28,7 +28,7 @@ import (
 
 // Host is what the views take from the rest of the assistant: the platform's base, and what they ask of the other
 // parts, each the root Service's member or helper it names (docs/server/architecture.md "The assistant root
-// package"). The root's views_wire.go implements it.
+// package"). The assembly package's viewsHost implements it from typed root function ports.
 type Host interface {
 	platform.Base
 	platform.Routes
@@ -64,7 +64,7 @@ type Host interface {
 	ExitRedacts(ctx context.Context, text string, sid string, space string) bool
 	// GuestOf is Service.guestOf.
 	GuestOf(ctx context.Context, machine string, session string) ([]string, bool, error)
-	// HealthCardAction is Service.healthCardAction.
+	// HealthCardAction is healthtell.Component.CardAction.
 	HealthCardAction(w http.ResponseWriter, r *http.Request, st ViewActionStore, conversation string, key string, in wire.ViewActionInput)
 	// IsBackground is Service.isBackground.
 	IsBackground(ctx context.Context, id string) bool
@@ -152,6 +152,7 @@ type Component struct {
 	inlineReconcile           inlineReconcileState        // views_inline.go: coalesced working-session inline-view reconciles and bounded retries
 	pages                     pagesRuntime                // pages_actions.go, pages_events.go: the pages' events, taps and turns (Dashboards)
 	timelineImportanceChat    timelineImportanceChatModel // nil: purposeModel("timeline.importance"); tests may supply one
+	timelineImportanceChatFP  string                      // valid only for the lifetime of the installed chat override
 	timelineImportanceEvents  timelineHighlightsNotifications
 	timelineImportanceWorkers timelineImportanceWorkerBook
 	viewActions               viewActionWakeBook // view_actions.go: pending card actions waiting for their conversation

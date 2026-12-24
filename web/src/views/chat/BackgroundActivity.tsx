@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, credentialOwner, errorText, getToken } from "../../lib/api";
-import { buildTaskIndex } from "../../lib/tasks";
+import { buildSessionTaskIndex } from "../../lib/tasks";
 import { chatLines, mergeItems, segments } from "../../lib/turns";
 import type { Item } from "../../lib/types";
 import { lineItemIds } from "../../lib/chat-search";
@@ -110,6 +110,7 @@ function ActivityBody({ mid, sid, updatedAt, rev, live, collaborationRoles, focu
   }, [detachBackground, focusTarget, seedItems, seedHistory, seedHasMore, tr.items, tr.history]);
   const feed = useFeed((s) => s.feeds[sid] ?? NO_FEED);
   const assistantPlans = useFeed((s) => s.plans);
+  const assistantTodos = useStore((s) => s.todos);
   const interactions = useStore((s) => s.interactions);
   const session = useStore(() => getSession(mid, sid));
   const sessionState = session ? activityOf(session) : "unknown";
@@ -208,8 +209,9 @@ function ActivityBody({ mid, sid, updatedAt, rev, live, collaborationRoles, focu
       }),
       feed,
       tr.hasMore ? oldest : undefined,
+      { plans: assistantPlans, todos: assistantTodos },
     ).activity,
-    [mergedTranscript, tr.hasMore, oldest, feed, live, needsYou, statusUnknown, activePending, latestReplyNeedsAttention, pushGrading, detachBackground, collaborationRoles],
+    [mergedTranscript, tr.hasMore, oldest, feed, live, needsYou, statusUnknown, activePending, latestReplyNeedsAttention, pushGrading, detachBackground, collaborationRoles, assistantPlans, assistantTodos],
   );
   const roundTimes = useMemo(
     () => activity.map(({ line, feed: items }) => ({ id: line.id, ts: roundTimestamp(line, items) })),
@@ -262,7 +264,7 @@ function ActivityBody({ mid, sid, updatedAt, rev, live, collaborationRoles, focu
   };
 
   const bodyRef = useRef<HTMLDivElement>(null);
-  const tasks = useMemo(() => buildTaskIndex(mergedTranscript), [mergedTranscript]);
+  const tasks = useMemo(() => buildSessionTaskIndex(mergedTranscript, mid, sid, session), [mergedTranscript, mid, sid, session]);
   const ctx = useMemo<ChatContextValue>(() => ({ tasks, subagents: NO_SUBAGENTS, scope: `${mid}/${sid}:background:`, workflowCalls: NO_WORKFLOW_CALLS, collaborationRoles }), [tasks, mid, sid, collaborationRoles]);
   const focusedRoundId = useMemo(() => {
     if (!focusTarget?.itemId) return undefined;

@@ -11,6 +11,7 @@ import { addQuote, cancelNote, getQuotes, removeQuote, setCommentImages, setNote
 import { focusComposer } from "../../lib/card-keys";
 import { selectionAutofocusLab } from "../../lib/labs";
 import { dataSaverEnabled } from "../../lib/lazy-page";
+import { uiLabPreference } from "../../lib/ui-lab-preferences";
 import { useLinkManager, useShownManager } from "../../lib/manager-choice";
 import { modelPurpose } from "../../lib/model-config";
 import { focusKind } from "../../lib/shortcuts";
@@ -49,18 +50,9 @@ interface PinEdit {
   originalImages?: readonly CommentImage[];
 }
 
-// Settings › Labs "Menu for selected words" (#31799): off by default, in this browser only. The Labs page
-// (lib/labs-selection-menu.ts) writes the key, a test holds the two equal. Read at each right click, so turning it on or
-// off applies to the next one; off, the browser keeps its own menu over the words.
+// Read at each right click so a shared change applies to the next selection.
 export const SELECTION_MENU_LAB_KEY = "persona.labs.selection_menu";
-
-function selectionMenuLab(): boolean {
-  try {
-    return localStorage.getItem(SELECTION_MENU_LAB_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
+const selectionMenuLab = uiLabPreference("selection_menu").read;
 
 /** A right click, or a Mac's Control-click: the press that asks for a context menu. */
 function contextPress(e: PointerEvent): boolean {
@@ -69,6 +61,19 @@ function contextPress(e: PointerEvent): boolean {
 
 function pointIn(range: Range, x: number, y: number): boolean {
   return [...range.getClientRects()].some((r) => x >= r.left - 2 && x <= r.right + 2 && y >= r.top - 2 && y <= r.bottom + 2);
+}
+
+/** The tall table whose header holds the words: that header stays at the top of the chat as the table scrolls
+ *  (ui/table-head.css), so its words are placed, and jumped to, where it is at rest, at the table's top. */
+function tableOfHead(range: Range): HTMLElement | null | undefined {
+  const at = range.commonAncestorContainer;
+  return (at instanceof Element ? at : at.parentElement)?.closest("[data-tall-table] > table > thead")?.parentElement;
+}
+
+/** How far down its table that header is now. */
+function headMoved(range: Range): number {
+  const table = tableOfHead(range);
+  return table ? table.firstElementChild!.getBoundingClientRect().top - table.getBoundingClientRect().top - table.clientTop : 0;
 }
 
 const DOT = 16;
@@ -104,7 +109,7 @@ function rectInBounds(range: Range, bounds: DOMRect): CommentBarAnchor | null {
  *  drawn (ChatView landRow); without it, the scroller's own smooth scroll. */
 export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
   scroller: RefObject<HTMLDivElement | null>;
-  jump?: (words: Range, topOffset: number) => void;
+  jump?: (words: HTMLElement | Range, topOffset: number) => void;
   visitMessage?: (anchor: TextAnchor | undefined, flash: (range?: Range) => void, active: () => boolean, quote: string) => void;
   onAddImages?: CommentImagePicker;
 }) {
@@ -360,21 +365,26 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
         read(true);
       } else soon();
     };
+    // A scroll or a resize makes no selection: with no bar, pin or menu open it has nothing to move, and reading the
+    // selection lays the page out (Selection.isCollapsed), once more after every switch of chat scrolled to its end (#37406).
+    const soonIfOpen = () => {
+      if (draftRef.current || editingPinRef.current || menuOpen.current) soon();
+    };
     const el = scroller.current;
     document.addEventListener("selectionchange", soon);
     document.addEventListener("pointerdown", down, true);
     document.addEventListener("pointerup", up, true);
     document.addEventListener("pointercancel", up, true);
-    el?.addEventListener("scroll", soon, { passive: true });
-    window.addEventListener("resize", soon);
+    el?.addEventListener("scroll", soonIfOpen, { passive: true });
+    window.addEventListener("resize", soonIfOpen);
     return () => {
       cancelAnimationFrame(frame);
       document.removeEventListener("selectionchange", soon);
       document.removeEventListener("pointerdown", down, true);
       document.removeEventListener("pointerup", up, true);
       document.removeEventListener("pointercancel", up, true);
-      el?.removeEventListener("scroll", soon);
-      window.removeEventListener("resize", soon);
+      el?.removeEventListener("scroll", soonIfOpen);
+      window.removeEventListener("resize", soonIfOpen);
     };
   }, [can, read, scroller]);
 
@@ -523,6 +533,9 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
   const draftAnchor = draft?.anchor;
   // An attachment can create a numbered quote while its draft is still open.
   const draftMarkId = selectionQuote?.comment?.anchor ? (selectionQuote.id ?? null) : null;
+  // The same marks keep the same array: a note being written changes the quote list on every key (drafts.ts setNote),
+  // not where any mark is, and a new array would measure every mark again, laying the page out on each key (#36790).
+  const lastMarks = useRef<{ id: string | null; n: number; target: TextAnchor | Range }[]>([]);
   const marks = useMemo(() => {
     let n = 0;
     const out: { id: string | null; n: number; target: TextAnchor | Range }[] = [];
@@ -532,6 +545,9 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
       if (q.comment.anchor && q.id) out.push({ id: q.id, n, target: q.comment.anchor });
     }
     if (draftRange && !draftMarkId) out.push({ id: null, n: 0, target: draftAnchor ?? draftRange });
+    const prev = lastMarks.current;
+    if (prev.length === out.length && prev.every((m, i) => m.id === out[i].id && m.n === out[i].n && m.target === out[i].target)) return prev;
+    lastMarks.current = out;
     return out;
   }, [list, draftRange, draftAnchor, draftMarkId]);
   const selectionNumber = useMemo(() => {
@@ -594,9 +610,10 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
       if (!range || range.collapsed || !el.contains(range.commonAncestorContainer)) continue;
       nextRanges.set(m.id, range);
       if (m.id === null && nativeHighlight) continue;
+      const moved = headMoved(range);
       const rects = Array.from(range.getClientRects?.() ?? [])
         .filter((r) => r.width > 0 && r.height > 0)
-        .map((r) => ({ x: Math.round(r.left - base.left + el.scrollLeft), y: Math.round(r.top - base.top + el.scrollTop), w: Math.round(r.width), h: Math.round(r.height) }));
+        .map((r) => ({ x: Math.round(r.left - base.left + el.scrollLeft), y: Math.round(r.top - moved - base.top + el.scrollTop), w: Math.round(r.width), h: Math.round(r.height) }));
       if (rects.length) out.push({ id: m.id, n: m.n, rects });
     }
     rangesNow.current = nextRanges;
@@ -700,7 +717,7 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
       (cur.range.startContainer.isConnected && cur.range.endContainer.isConnected ? cur.range : null);
     if (liveRange) {
       if (navigationNow.current.jump) {
-        navigationNow.current.jump(liveRange, -el.clientHeight / 3);
+        navigationNow.current.jump(tableOfHead(liveRange) ?? liveRange, -el.clientHeight / 3);
       } else {
         const target =
           liveRange.startContainer.nodeType === Node.ELEMENT_NODE

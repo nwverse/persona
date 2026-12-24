@@ -181,6 +181,15 @@ export interface PendingSwitch {
   at?: string;
 }
 
+/** Session.pending_model (docs/protocol/protocol.md "Queuing a model change"): a model, and maybe its effort, picked while
+ *  the session worked, which it switches to once the turn is over; `error` says the switch did not happen. */
+export interface QueuedModel {
+  model: string;
+  effort?: string;
+  at?: string;
+  error?: string;
+}
+
 /** One earlier stretch of a conversation that moved between Claude Code and Codex (Session.engine_history, #5054): the
  *  session that ran it, its engine ("claude" / "codex"), and when the conversation was switched away from it. */
 export interface EngineLeg {
@@ -197,6 +206,8 @@ export interface SessionCapabilities {
   read?: boolean;
   send?: boolean;
   interrupt?: boolean;
+  /** A model picked while it works waits for the turn to end (pending_model) instead of being refused (#38181). */
+  model_queue?: boolean;
   queue_edit?: boolean;
   queue_send_now?: boolean;
   approve?: boolean;
@@ -382,6 +393,12 @@ export interface Session {
    *  with now). `launcher` above stays the one it runs on until then (docs/protocol/protocol.md "Switching a running Agent
    *  to another provider"). */
   pending_switch?: PendingSwitch;
+  /** A model picked while it works, for after this turn (`capabilities.model_queue`, #38181). */
+  pending_model?: QueuedModel;
+  pending_permission_mode?: string;
+  permission_change_failed?: boolean;
+  pending_effort?: string;
+  effort_change_failed?: boolean;
   /** The model its transcript says answered, which a gateway may name otherwise than the one asked for. */
   model?: string;
   /** A Persona-managed session: the last model ID its process was started with, "" its launcher's default; absent from
@@ -608,6 +625,10 @@ export interface Session {
   /** The extension whose token opened it, by id (docs/protocol/protocol.md "Origin of assistant chats"): noted when it
    *  opened, never backfilled; absent for any other and on older hubs. */
   opened_by?: string;
+  /** Eligible Lark-originated assistant conversation moved from Persona chats into the Agents sidebar section (#37843). */
+  listed_in_agents?: boolean;
+  /** Conversation-dispatched Agent hidden from the Agents list while remaining under its owning conversation and task (#40686). */
+  hidden_in_agents?: boolean;
   /** The channels messages came into it from, newest first (docs/extensions/channels.md "Source markers"). */
   channels?: string[];
   todo?: { id: string; title: string };
@@ -651,9 +672,24 @@ export interface ConversationTopicSummary {
   version?: number;
 }
 
+export interface ContextMCPServer {
+  name: string;
+  eager_tools: number;
+  lazy_tools: number;
+  estimated_tokens: number;
+  configured_only?: boolean;
+}
+
+export interface ContextRuleSource {
+  label: string;
+  estimated_tokens: number;
+}
+
 /** Structured context window occupancy split with exact/estimated honesty marker (proto.ContextBreakdown, #12542).
  *  Omitted categories are unavailable; explicit 0 means genuinely zero. */
 export interface ContextBreakdown {
+  mcp_servers?: ContextMCPServer[];
+  rule_sources?: ContextRuleSource[];
   source: "exact" | "estimated";
   system_and_rules?: number;
   tools_and_mcp?: number;
@@ -957,6 +993,7 @@ export interface Item {
    *  as the switch named it (proto.Item.ModelSwitch, #26534). Drawn as a marker on the next reply, never as a message;
    *  absent from older hubs, which reported a switch as a user message "/model <id>". */
   model_switch?: string;
+  turn_model?: string;
   /** The language an assistant reply is written in, "zh", "ja" or "en" (proto.Item.TextLang, #21695): set by the hub,
    *  absent when it can't tell and from older hubs. A reply already in the interface language gets no Translate button
    *  (lib/reply-translation.ts offersTranslation). */
@@ -1149,6 +1186,8 @@ export interface Injected {
 
 export interface ItemsPage {
   items: Item[];
+  /** Source-authoritative display metadata, present only for a negotiated timeline read. */
+  timeline_entries?: import("./assistant-timeline-wire").TimelineEntryMeta[];
   clear_floor_seq?: number;
   has_more?: boolean;
   more_after?: boolean;
@@ -1500,6 +1539,8 @@ export interface Launcher {
   /** How its last check or start went on the computer the list is for (GET /machines/{mid}/launchers,
    *  docs/server/launcher-health.md); absent: never checked, a failure too old to count, or an older hub. */
   health?: LauncherHealth;
+  /** Structured native sign-in status ("not_logged_in" when known signed out); absent when authenticated or unknown. */
+  auth_status?: string;
   /** A Persona-managed provider pi on this computer can use too (docs/integrations/pi.md "Persona's model providers");
    *  absent for every other launcher and from an older hub. */
   pi?: boolean;
@@ -1676,11 +1717,12 @@ export interface ConversationPin {
   machine_id: string;
 }
 
-/** Receipt returned by POST / DELETE /api/v1/assistant/conversations/{id}/pin (#31269). */
+/** Receipt returned by POST / DELETE /api/v1/assistant/conversations/{id}/pin (#31269, #40229). */
 export interface ConversationPinReceipt {
   conversation_id: string;
   pinned: boolean;
   changed: boolean;
+  ended?: boolean;
 }
 
 /** Receipt returned by POST /api/v1/assistant/directions/{id}/end-and-pin (#31269). */
@@ -1746,6 +1788,8 @@ export interface GitHubAuthStatus {
 }
 
 export interface AssistantInfo extends TodoReadMetadata {
+  /** Which supervision messages are sent: `all`, `outcomes` or `off` (#16417). Absent from an older hub. */
+  auto_supervision_mode?: string;
   /** Omitted by older hubs; zero is an authoritative empty list. */
   sidebar?: { unarchived_chat_count: number } | null;
   /** The assistant can save and track an owner-confirmed move in its main chat. */
@@ -1753,12 +1797,15 @@ export interface AssistantInfo extends TodoReadMetadata {
   /** Opt in to the Sorting model for complex approval explanations. Omitted by older managers. */
   approval_plain_explain?: boolean;
   auto_approve_reversible_settings?: boolean;
-  todo_detail_layout?: UILabChoice;
   verify_drawer?: UILabChoice;
   review_report?: UILabChoice;
   health_main_chat?: UILabChoice;
   sidebar_keep_place?: UILabChoice;
   code_projects?: UILabChoice;
+  kb_topic_tree?: UILabChoice;
+  side_workspace?: UILabChoice;
+  session_insights?: UILabChoice;
+  selection_menu?: UILabChoice;
   /** Hide the pinned Focused/Full log switch bar in direction conversations (#33228); null until a choice is saved. */
   hide_leader_view_bar?: UILabChoice;
   /** Derived-sidebar chat rows open the derived work popover on plain click; null means the historical default (on). */
@@ -1769,6 +1816,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   feature_channel_changes?: Partial<Record<FeatureChannel, { on: string[]; off: string[] }>>;
   /** The manager that answered, including the default whose request carried no manager header. */
   manager?: string;
+  /** Owner switch for the usage page's task outcomes section (#33451); off/absent hides it and issues no queries. */
+  usage_task_outcomes?: boolean;
   dictation_transcription_mode?: "auto" | "hub" | "device";
   dictation_transcription_extension?: string;
   dictation_transcription_ready?: boolean;
@@ -1786,11 +1835,14 @@ export interface AssistantInfo extends TodoReadMetadata {
   /** Starting sections within the same chat. Older managers omit the setting. */
   auto_fresh_segment?: AutoFreshSegmentSettings;
   timezone?: string;
+  timezone_picked?: boolean;
   notes?: string;
   notes_effective?: string;
   /** The current directions' opaque ids, in hub order: a conversation-backed id indexes `conversations`; an external
    *  one has no Persona conversation and gets its target from the direction tree or `/assistant/leaders` (#8236). */
   leaders?: string[];
+  /** Active direction hard cap advertised by the manager (read-only, #40229); omitted on older hubs. */
+  direction_limit?: number;
   /** Ordinary pinned Persona conversations in hub order (newest pin first; edited via pin endpoints, read-only on PUT/PATCH, #31269). */
   pinned_conversations?: ConversationPin[];
   /** True when both the current Hub and Manager support ordinary conversation pins and end-and-pin (#31269). */
@@ -1852,6 +1904,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   workspace_checkpoint_rewind?: boolean;
   /** Covered-by task relation (#31238); off by default and absent from older hubs. */
   covered_by_task?: boolean;
+  /** Off by default. Older assistants omit the field. */
+  switch_reference_handoff?: boolean;
   /** Experimental Agents Highlights tab Labs toggle (#18803, #18807); off by default and absent from older hubs. */
   agents_highlights?: boolean;
   /** null until saved, absent on managers without this UI lab. */

@@ -5,6 +5,7 @@ import (
 	"context"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/startdefaults"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -28,6 +29,13 @@ func AgentStartHost(m assistantwire.Device, asked string) string {
 		return h
 	}
 	return ""
+}
+
+// DefaultGoalRefusedOn reports whether the hub already knows m's node refuses a /goal start: an engine that runs only
+// its own launchers, or a launcher source known not to accept a goal.
+func DefaultGoalRefusedOn(m assistantwire.Device, params map[string]any, agent StartAgent) bool {
+	host, _ := params["host"].(string)
+	return AgentStartHost(m, host) != "" || startdefaults.DefaultGoalRefusedSource(agent.Source)
 }
 
 // StartInsteadNote is what a start's answer says the engine ran in place of what was asked (proto.StartInstead: the
@@ -54,7 +62,7 @@ func RanLauncher(asked string, in *proto.StartInstead, ran proto.Session) string
 // kept in Persona's agent, hub.json's word for it there, the machine's last list's, else what its name says (codex,
 // traex and omp by name, else Claude Code).
 func (c *Component) launcherKindOn(ctx context.Context, machine, name string) string {
-	if m, ok := c.ManagedNamed(ctx, name); ok {
+	if m, ok := c.ManagedOn(ctx, machine, name); ok {
 		return m.AgentType()
 	}
 	if l, ok := c.ConfiguredLauncher(ctx, machine, name); ok && l.AgentType != "" {

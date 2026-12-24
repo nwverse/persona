@@ -102,6 +102,7 @@ export function groupLabel(group: V2GroupMeta): string {
 /** Extra Settings v2-specific search entries beyond the shared Settings index. */
 export const V2_EXTRA_SEARCH: readonly {
   category: V2CategoryId;
+  integrationSub?: string;
   anchor: string;
   labelKey: string;
   keywordsKey: string;
@@ -118,6 +119,8 @@ export const V2_EXTRA_SEARCH: readonly {
   { category: "skills", anchor: "cli-skills", labelKey: "settings-v2.skills_cli_title", keywordsKey: "settings-v2.search_cli_skills_keywords" },
   { category: "skills", anchor: "saved-prompts", labelKey: "settings-savedprompts.title", keywordsKey: "settings-v2.search_saved_prompts_keywords" },
   { category: "automation", anchor: "admission", labelKey: "settings-admission.title", keywordsKey: "settings-admission.search_keywords" },
+  { category: "automation", integrationSub: "admission", anchor: "admission-global", labelKey: "settings-admission.section_global", keywordsKey: "settings-admission.search_keywords" },
+  { category: "automation", integrationSub: "admission", anchor: "admission-per-machine", labelKey: "settings-admission.section_machines_override", keywordsKey: "settings-admission.search_keywords" },
 ];
 
 const norm = (s: string) => s.toLocaleLowerCase().replace(/\s+/g, "");
@@ -154,6 +157,7 @@ export function searchV2Settings(
       push({
         key: `${extra.category}/${extra.anchor}/${title}`,
         category: extra.category,
+        integrationSub: extra.integrationSub,
         anchor: extra.anchor,
         title,
       });
@@ -225,7 +229,13 @@ export function detectModifiedCategories(
     }
     if (assistant.default_permission_mode && assistant.default_permission_mode !== "default") modified.add("safety");
     if (assistant.owner_reply_approval === true) modified.add("safety");
-    if (assistant.meeting_attendance_default && assistant.meeting_attendance_default !== "off") modified.add("integrations");
+    if (
+      (assistant.meeting_attendance_default && assistant.meeting_attendance_default !== "off")
+      || assistant.meeting_live_explainer === true
+      || (typeof assistant.meeting_live_explainer_context === "string" && assistant.meeting_live_explainer_context.trim() !== "")
+      || assistant.meeting_private_ask_enabled === false
+      || (typeof assistant.meeting_private_ask_mode === "string" && assistant.meeting_private_ask_mode !== "direct")
+    ) modified.add("integrations");
     if (typeof assistant.main_compact_window === "number" && assistant.main_compact_window !== 400_000) modified.add("models");
   }
   const decisions = Array.isArray(assistant?.features)

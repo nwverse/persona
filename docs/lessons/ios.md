@@ -267,6 +267,12 @@ the fix and 448 KB after; the Assistant page went from 906 to 573 KB and a conve
   own brought the sidebar to 252, the shell to 498 and the session to 496 KB. The
   deepest path moves as one is cut (here to the composer's notes, then to `ChatLines.flatLines`): probe after each round.
 
+## The async `URLSession.download(for:delegate:)` never reports progress (2026-12-21, #37542)
+
+- **What happened**: every download of a file to the iPhone read its progress from the task delegate it gave the async `download(for:delegate:)` (`urlSession(_:downloadTask:didWriteData:…)`). The bar of a 300 MB video stood at its start until the whole file was there. A standalone 40 MB download with a Content-Length got 0 calls on the iOS 27.0 simulator and on macOS; the same delegate on a session's own `downloadTask(with:)` got 179.
+- **Rule**: the delegate passed to the async `download(for:delegate:)` is documented for life-cycle and authentication callbacks, and the download callbacks never reach it (measured; the other async methods were not). For progress, make the task yourself (`session.dataTask(with:)`, `task.delegate = …`, `resume()`: a task delegate set that way gets every `didReceive data`, and challenges still reach the session's delegate), or watch `countOfBytesReceived` of the task `urlSession(_:didCreateTask:)` hands you.
+- **Testing it**: a URLProtocol stub that calls `didFailWithError` right after `didLoad` loses those bytes before the delegate sees them; let it pause first, as a network would.
+
 ## A closure as a lock's whole state grows on every read (2026-11-22, #12624)
 
 A TestFlight iPhone with Developing Persona on crashed in the stack guard of a URLSession delegate-queue thread: ICU and
@@ -426,6 +432,17 @@ steady typing.
   test that first waited for Needs You saw one row without the fix: the query had made the cards, and their fold capped
   it. `testNeedsYouAtTheLargestTextSize` lets the page settle without asking for anything, and counts the rows at its
   first look.
+
+## A grid's cards are only as tall as what they hold (#38461)
+
+- `LazyVGrid` sizes a row to its tallest cell but leaves every cell at its own height, at the row's top (`GridItem`'s
+  alignment). More's cards ended up 5 pt apart in a row at the default size and 6 pt at xxxLarge.
+- SF Symbols at one font are not one height: Meetings' people were 5 pt taller than Overview's grid at `Font.title`. A
+  count's capsule (`CountBadge`) hangs below a title's line in a first-baseline `HStack`: with the symbols in one
+  frame, the cards with a count were still 1 pt taller.
+- Equal rows: a layout that offers each cell its row's height (`ExtensionColumnsLayout`, `EqualColumns`), and a cell
+  that fills it (`.frame(maxHeight: .infinity)`, a `Spacer` between head and foot). Equal cards across rows: a symbol in
+  a fixed `scaledFrame`, a capsule that hangs over its line (negative vertical padding as big as its own).
 
 ## A split's posture belongs to SwiftUI (#4206)
 
@@ -788,7 +805,21 @@ from colliding with its buttons.
   `shouldBreakLineByWordBeforeCharacterAt` holds TextKit to those places (`WordBreaks`, `LiftLayout.follow`).
 - **MarkdownUI draws every font at a whole point.** It sizes a run as `round(size × scale)`, so inline code at 0.88 em of 17 is 15, not
   14.96, and the first heading at 1.3 em is 22. A text view laid out to match it at the unrounded size ended a line of code most of a
-  point short. Size em values with `ReplyMetrics.points`.
+  point short. Size em values with `ReplyMetrics.points`. Nested ems multiply first and round once: code at 0.94 em in a cell at
+  0.88 em is `round(size × 0.88 × 0.94)`, not 0.94 of the rounded cell size (1 pt apart at the smallest text size).
+- **A table that fits gets exact column widths, measured as drawn** (#39801). `FittedTable` planned "fits" when the
+  columns' narrowest added up to the width and gave each column a range, its narrowest to its widest, for the Grid to share.
+  It does not share it: with a column of one long code word, the Grid drew a short label column near its widest (111 pt
+  where its share was 28 pt), and the table ran past the reply's right edge, clipped, with no fade and nothing to scroll
+  (400 pt drawn in a 330 pt reply). Narrowest widths shared out by the plan alone did not help while a range was left. Now a
+  table that fits has each column's width fixed at its share of the width (`TablePlan.shared`), and short of room no column of
+  words goes under about four characters (`readableLine`; a label column two characters a line read worse than scrolling):
+  the table scrolls instead. Inline code was also measured
+  in the body font while drawn monospaced at 0.94 em; cells are measured run by run in their drawn faces (`CellFonts`).
+  MarkdownUI spaces and pads the Grid by the border width it reads above the table, not the one the theme's table sets on
+  its label: 1 pt (its default) where the plan counted the 0.5 pt rule, so every fitting table ran 2 pt past (`gridGap`).
+  Never add a margin instead. `TableWidthTests` checks a table's drawn bounds (a lifted copy reports them, `LiftTables`)
+  against the reply's width in a plain reply, a quote, a list and Persona's box.
 - **A `Markdown` inside another's block loses the em around it and in its theme's `text`.** Its root reads the size its text style
   arrives at, scales that with the text size, and sets it in points (scale back to 1), after its theme's `text`. A reply's
   translation under each block (#20951) set `FontSize(.em(0.94))` in `text` and drew at the reply's full size, a table cell's
@@ -2271,6 +2302,14 @@ Formulas / diagrams (`MarkdownRenderer`, `docs/apple/ios.md` ("Math and diagrams
 - Version snapshot cache keys (`MarkdownRenderer.version`): bad images already in simulator caches persist unless key changes.
 - **A picture in a line of `Text` stands on the baseline by its bottom** (2026-12-20, #36057): the descendant-union crop above is the page's line box, so every inline formula rode about half an em high and stretched its line; the export's fixed "0.2 of its height" offset was a guess that still left it high. Measure instead: an empty inline-block's bottom is the baseline, the `.strut` rects are the TeX box. Then the one that cost three rounds: SwiftUI ignores `UIImage.withBaselineOffset(fromBottom:)` and `withAlignmentRectInsets` in `Text(Image)`, and an `Image(size:renderer:)` drawing below its own size is cut off. What works through MarkdownUI's bare `Text(image)` is a `TextRenderer` that draws the formula's run lower (`InlineFormulaBaselines`), found by its size, with `displayPadding` for what lands under the line; only on messages that hold a formula, since any custom `TextRenderer` made a long paragraph about 2.5 times as slow to draw. A pixel test through `ImageRenderer` (an upright `H` in front of the formula against the words' `H`) caught the ignored baseline before any screenshot did.
 
+## A place for a drawn icon inside a line of `Text` (2026-12-24, #40074)
+
+- An icon drawn by a `TextRenderer` needs a place in the words. **EM QUAD (U+2001) lets the line break after it**, so an icon ended a line with its name on the next; FIGURE SPACE (U+2007) does not break on either side, and two are about as wide as the text is high in SF Pro and SF Rounded. New York has neither and falls back to another face, without changing the line's height (measured with CoreText on a Mac). `CTTypesetterSuggestLineBreak` answers this in a second, without a build.
+- **`Text.Layout.CharacterIndex` counts what MarkdownUI drew**, which is neither the block's `renderMarkdown()` nor its `renderPlainText()`: headings lose their `#`s, `  \n` and `<br>` become one line break and eat the space after them, an inline picture is one character only once it is loaded. Counting in the Markdown drew icons in paragraphs and lists and left blanks in headings and table cells; sample every kind of block, not only the paragraph (`iconsAreDrawnInEveryKindOfBlock`).
+- **The offsets start from 0 again after every line break**, though the `Text` is one; an empty line is a layout line without runs, and a line that only wraps goes on counting. An icon after a break was missing, or drawn in another word's place when the numbers happened to meet. A few lines of `swiftc` with a `TextRenderer` that prints each run's offsets, drawn by `ImageRenderer` on the Mac, show it in seconds (`DrawnPlaces`).
+- Text laid out elsewhere to lie over the chat's (Select Text) needs the same places, or its lines drift from the ones on screen.
+- **Characters that only make room leave with the words.** Copy was covered; a selected table (copied from the linked Markdown), the sentence sent with a looked-up word, the system's Share and Translate, a drag, and one `textSelection` were not. When words get a character nobody wrote, list every reader of what is drawn (`textSelection`, `renderPlainText()`, `UITextView.text`, `text(in:)`), not only the app's own Copy. A one-file app in the simulator that calls `_share:`, `_translate:` and `_define:` on a `UITextView` shows in a minute that all three read the selection through `text(in:)`, Look Up the words before and after it as well, and that dragging is on on the iPhone too.
+
 ## Live-view invalid token: `URLComponents.fragment` double-encodes percent (2026-11-04, #1498)
 
 - App live view said invalid token, hub logged 401; same page after web sign-in worked.
@@ -2319,6 +2358,8 @@ Formulas / diagrams (`MarkdownRenderer`, `docs/apple/ios.md` ("Math and diagrams
 
 - **Content-rule `url-filter` does not support |**: `^(about|data):` fails whole-list compilation, silently through `try?`, falling back to Cannot isolate networking. Use one `ignore-previous-rules` per protocol.
 - **`loadHTMLString(_, baseURL: nil)` uses `applewebdata://…`, not about:**: about-only rules / navigation checks block the page itself. Supply `about:blank` `baseURL` and allow both protocols.
+- **A page loaded at about:blank cannot run a script that builds it (2026-12-22, #38241)**: with scripts on, `fetch("data.json")`, `img.src = "shots/a.png"` and a module's relative `import` resolve against `about:blank` and never reach the computer, and `localStorage` throws (an opaque origin), so a page that builds its tables from a JSON file beside it stays empty while the top line says scripts and network are on. Inlining what the markup names (`HTMLResources`) cannot cover what a script asks for at run time. The file preview now loads the page from its own `WKURLSchemeHandler` address (`persona-page://file/<path>`), which gives it an origin and answers relative reads from the page's folder; a `data:` module script would break its own relative imports, so module scripts are not inlined. Answer a `WKURLSchemeTask` only while it is still open: after `stop` it must not be answered.
+- **Switches kept on a page's model reset with it**: Refresh and reopening build a new `FileViewerModel`, so the scripts / network choice went back to off; a choice the user makes for a file belongs in a store keyed by the file (`HTMLPreviewChoices`), read when the file loads.
 
 ## Token / key fields trigger Save Password? despite oneTimeCode (2026-11-04, #1512)
 
@@ -3019,6 +3060,19 @@ HTTP failures live in `Shared/APIClient.swift`, not PersonaKit's model-response 
   identity whenever it empties. A group title drew as light with a plain `Button` in place of its `Menu` (0.231 both ways), so a title's
   contrast is no proxy for the edge there. The probe: a run-lock ticket attaches `xcrun lldb -p` to the app while the UI test waits on
   a file and dumps `[[[UIApplication sharedApplication] keyWindow] recursiveDescription]`.
+- Rows left do not save it either (2026-12-21, #36577). From an iPhone on a build with that rebuild: two group titles' Mark All Seen,
+  rows still listed, and the film covered the page from under the search field to a hairline above the toast; the two group
+  titles left (each with its `Menu`) were drawn sharp over it, FYI's own title (a plain button) under it. Read the edge's model,
+  not only its frame: the edge view's `_ivarDescription` names its `elementModel` (`PocketElementModel`), and
+  `expr -l objc -O -- (id)<model>` prints `elementCount`, `elementsByStyle` and `cachedRegion`, its `_ivarDescription` each
+  element's view and screen rect. With a group title stuck the iOS 27.0 simulator registered three floating elements: the
+  title's content and two from inside its `Menu`'s UIKit button (`HostingUIButton`: the words and the chevron). After each batch
+  it dropped them (the window's inset left, the edge back to 156 pt at alpha 0) while the cleared titles stayed in the
+  collection view as hidden header cells still holding those views; the iPhone kept the film, so the device keeps something
+  the simulator drops (inferred: the simulator never draws it). So a list title holds no `Menu` (its choices are the page's dialog: the stuck title then
+  registers its content and its button, both in the header cell), and every batch from the list rebuilds it, as History and
+  back did on the iPhone. Rebuilt, the probe reads a new edge view and model each time. Addresses get reused after a rebuild
+  (the new collection view can take the old one's), so compare the edge view and its model, not the collection view alone.
 
 ## Rolling recording
 
@@ -3076,6 +3130,17 @@ The watch only prunes by age. Segments the phone has not confirmed stay up to `u
 - An `accessibilityIdentifier` on a container covers the identifiers of the buttons laid out directly in it (the drawer's
   `assistant-sidebar` over its header, a popover's list over its actions); a scroll view or list in between keeps its rows'.
   Put a container's identifier on the part that holds rows, and let UI tests also accept the covering one.
+
+## A cover presented from a live card goes when the card does (2026-12-22, #38698)
+
+- A `fullScreenCover` or sheet lives as long as the view that presents it: when that view's identity changes or it leaves,
+  the presentation is dismissed without a word. Pending cards are keyed by the hub's id (`PendingCards`' `ForEach`, the
+  pager's `.id(card.id)`), and the hub withdraws a terminal's question and makes it again (another dialog revision is
+  another id) while the phone's terminal is up, so the terminal View Terminal brought up closed seconds later.
+- Present from the page that hosts the cards, and keep what is shown in the page's state (`CardTerminalPresenter`, keyed
+  by the session); the card only asks for it. A view drawn from live data does not own a presentation meant to outlast it.
+- Test it by changing the data under the open presentation (`/mock/card-churn`): opening and closing it alone passes
+  either way.
 
 ## The link card's pooled web views share one script handler table (2026-11-10, #150)
 

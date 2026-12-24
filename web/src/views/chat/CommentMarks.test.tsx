@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { pinDraftPreview } from "../../test/composer-placements";
 import { act, StrictMode, useRef, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,7 +7,7 @@ import { currentLanguage, t } from "../../i18n";
 import { setToken } from "../../lib/api";
 import { anchorOf, jumpToComment } from "../../lib/comment-marks";
 import { textQuote } from "../../lib/comments";
-import { addQuote, getQuotes, removeQuote, setQuotes, storedQuotes } from "../../lib/drafts";
+import { addQuote, getQuotes, removeQuote, setNote, setQuotes, storedQuotes } from "../../lib/drafts";
 import { SELECTION_AUTOFOCUS_KEY } from "../../lib/labs";
 import * as viewport from "../../lib/viewport";
 import { LinkManager } from "../../lib/manager-choice";
@@ -80,7 +81,7 @@ function ChatPane({
   text: string;
   version?: string;
   hidden?: boolean;
-  jump?: (words: Range, topOffset: number) => void;
+  jump?: (words: HTMLElement | Range, topOffset: number) => void;
   visitMessage?: ComponentProps<typeof CommentMarks>["visitMessage"];
   lightMessage?: (message: HTMLElement) => void;
   actions?: Partial<ChatActions>;
@@ -262,6 +263,28 @@ describe("selected transcript text actions", () => {
     });
     return host;
   }
+
+  it("reads no selection on a scroll or a resize while no bar, pin or menu is open (#37406)", async () => {
+    const { host } = mountPane(<ChatPane draftKey={draftKey} itemId="reply" text="Some words to scroll past" />);
+    const scroller = host.firstElementChild!;
+    const read = vi.spyOn(document, "getSelection");
+    try {
+      await act(async () => {
+        scroller.dispatchEvent(new Event("scroll"));
+        window.dispatchEvent(new Event("resize"));
+        await new Promise(requestAnimationFrame);
+      });
+      expect(read).not.toHaveBeenCalled();
+      // a change of selection is still read
+      await act(async () => {
+        document.dispatchEvent(new Event("selectionchange"));
+        await new Promise(requestAnimationFrame);
+      });
+      expect(read).toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+    }
+  });
 
   it.each([
     { gesture: "default", focus: false },
@@ -684,6 +707,20 @@ describe("CommentMarks multi-instance CSS.highlights coordination", () => {
     expect(highlightTexts("persona-comment-flash")).toEqual([quote]);
   });
 
+  it("does not measure its marks again while a note is written, a key at a time (#36790)", () => {
+    const key = "test-note-typing";
+    const id = seedComment(key, "m1", "Persisted draft highlight.", "Persisted");
+    const entry = mountPane(<ChatPane draftKey={key} itemId="m1" text="Persisted draft highlight." />);
+    expect(highlightTexts("persona-comment")).toEqual(["Persisted"]);
+    const measured = vi.spyOn(Range.prototype, "getClientRects");
+    for (const body of ["a", "ab", "abc"]) act(() => setNote(key, id, body));
+    expect(storedQuotes(key)[0].comment?.body).toBe("abc");
+    expect(measured).not.toHaveBeenCalled();
+    expect(highlightTexts("persona-comment")).toEqual(["Persisted"]);
+    measured.mockRestore();
+    unmountPane(entry);
+  });
+
   it("requests an unmounted reply by id before looking up and flashing its passage", () => {
     const key = "test-deferred-comment";
     const text = "Bring back the earlier words.";
@@ -867,7 +904,8 @@ describe("CommentMarks multi-instance CSS.highlights coordination", () => {
       window.requestAnimationFrame = origRaf;
     }
   });
-  it("hands the focus to the composer, caret at the end, once a comment is saved with a pointer", async () => {
+  it.each(["editor", "preview via Enter", "preview via button"])("places the caret at the draft end after comment save from %s", async (from) => {
+    pinDraftPreview();
     await overlay.preloadCommentBar();
     window.matchMedia = vi.fn().mockImplementation((query: string) => ({
       matches: query === "(any-pointer: fine)",
@@ -883,28 +921,42 @@ describe("CommentMarks multi-instance CSS.highlights coordination", () => {
       cb(0);
       return 1;
     };
-    const dock = document.createElement("div");
-    dock.setAttribute("data-chat-dock", "");
-    const composer = document.createElement("textarea");
-    composer.setAttribute("data-composer-input", "");
-    composer.value = "Words typed before the comment";
-    composer.getClientRects = () => [new DOMRect(0, 700, 600, 40)] as unknown as DOMRectList;
-    dock.append(composer);
-    document.body.append(dock);
     try {
+      const { Composer } = await import("../shell/chat/Composer");
       const key = "test-save-focuses-composer";
-      const entry = mountPane(<ChatPane draftKey={key} itemId="m1" text="A passage to comment on." />);
+      const entry = mountPane(<>
+        <ChatPane draftKey={key} itemId="m1" text="A passage to comment on." />
+        <div data-chat-dock><Composer draftKey={key} draftPreview placeholder="" /></div>
+      </>);
+      const composer = entry.host.querySelector("textarea")!;
+      const text = "Words typed before the comment";
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(composer, text);
+        composer.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      composer.setSelectionRange(2, from === "preview via button" ? 9 : 2);
+      await act(async () => vi.dynamicImportSettled());
+      if (from !== "editor") {
+        const toggle = entry.host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composeroverlays.message_preview")}"]`)!;
+        await act(async () => toggle.click());
+        expect(document.activeElement?.getAttribute("role")).toBe("region");
+      }
+      const target = entry.host.querySelector<HTMLElement>("[data-chat-dock] [data-composer-input]")!;
+      target.getClientRects = () => [new DOMRect(0, 700, 600, 40)] as unknown as DOMRectList;
       seedComment(key, "m1", "A passage to comment on.", "passage");
-      act(() => entry.host.querySelector<HTMLButtonElement>('[data-comment-pin="1"]')!.click());
-      const save = document.querySelector<HTMLButtonElement>("[data-comment-bar] [data-comment-save]")!;
+      await act(async () => entry.host.querySelector<HTMLButtonElement>('[data-comment-pin="1"]')!.click());
+      const bar = document.querySelector<HTMLElement>("[data-comment-bar]")!;
       expect(document.activeElement).not.toBe(composer);
-      act(() => save.click());
+      act(() => {
+        if (from === "preview via Enter") bar.querySelector("textarea")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+        else bar.querySelector<HTMLButtonElement>("[data-comment-save]")!.click();
+      });
       expect(document.querySelector("[data-comment-bar]")).toBeNull();
       expect(document.activeElement).toBe(composer);
-      expect(composer.selectionStart).toBe(composer.value.length);
+      expect(composer.value).toBe(text);
+      expect([composer.selectionStart, composer.selectionEnd]).toEqual([text.length, text.length]);
     } finally {
       window.requestAnimationFrame = origRaf;
-      dock.remove();
     }
   });
 

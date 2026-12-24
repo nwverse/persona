@@ -6,14 +6,25 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func setMechanicalTodo(s *Service, todo Todo) {
+	s.todos.mu.Lock()
+	defer s.todos.mu.Unlock()
+	copy := copyTodoLocked(&todo)
+	s.todos.todos[todo.ID] = &copy
+}
 
 func TestMechanicalSignalTable(t *testing.T) {
 	for _, tc := range []struct {
@@ -22,22 +33,12 @@ func TestMechanicalSignalTable(t *testing.T) {
 		wantDelivery string
 	}{
 		{name: "open upstream review stays for supervisor"},
-		{name: "merged and passing advances delivery without acceptance", setup: func(_ *testing.T, _ *Service, f *fakeHub, _ *Todo, _ *proto.Session, _ time.Time) {
-			f.answerNode("git.pr", func(string, json.RawMessage) (any, error) {
-				return map[string]any{"pr": map[string]any{
-					"url": "https://github.com/example/repo/pull/12", "state": "MERGED", "head_oid": "head-1", "mergeable": "MERGEABLE",
-					"checks_state": "passing", "checks_complete": true, "reviews_complete": true, "threads_complete": true, "threads": []any{},
-				}}, nil
-			})
+		{name: "merged and passing advances delivery without acceptance", setup: func(_ *testing.T, _ *Service, f *fakeHub, todo *Todo, _ *proto.Session, _ time.Time) {
+			mechanicalPR(f, todo.PRURL, "MERGED", "passing", true, true, true, []any{})
 		}, wantDelivery: deliveryMerged},
 		{name: "merged delivery gate stays for supervisor", setup: func(_ *testing.T, _ *Service, f *fakeHub, todo *Todo, _ *proto.Session, _ time.Time) {
 			todo.Delivery.State = deliveryMerged
-			f.answerNode("git.pr", func(string, json.RawMessage) (any, error) {
-				return map[string]any{"pr": map[string]any{
-					"url": todo.PRURL, "state": "MERGED", "head_oid": "head-1", "mergeable": "MERGEABLE", "checks_state": "passing",
-					"checks_complete": true, "reviews_complete": true, "threads_complete": true, "threads": []any{},
-				}}, nil
-			})
+			mechanicalPR(f, todo.PRURL, "MERGED", "passing", true, true, true, []any{})
 		}},
 		{name: "current future wake defers", setup: func(t *testing.T, s *Service, _ *fakeHub, _ *Todo, c *proto.Session, now time.Time) {
 			at := now.Add(time.Hour)
@@ -75,10 +76,7 @@ func TestMechanicalSignalTable(t *testing.T) {
 			if tc.setup != nil {
 				tc.setup(t, s, f, &todo, &c, now)
 			}
-			s.todos.mu.Lock()
-			copy := copyTodoLocked(&todo)
-			s.todos.todos[todo.ID] = &copy
-			s.todos.mu.Unlock()
+			setMechanicalTodo(s, todo)
 			g := superviseSignal{Todo: todo.ID, Kind: sigIdle, Machine: c.MachineID, Session: c.SessionID, Key: "turn-1"}
 			handled, retry := s.mechanicalSignal(context.Background(), g, now)
 			got := todoNow(s, todo.ID)
@@ -206,10 +204,7 @@ func TestMechanicalSignalFailsOpen(t *testing.T) {
 			if tc.mutate != nil {
 				tc.mutate(t, s, f, &todo, &c, now)
 			}
-			s.todos.mu.Lock()
-			copy := copyTodoLocked(&todo)
-			s.todos.todos[todo.ID] = &copy
-			s.todos.mu.Unlock()
+			setMechanicalTodo(s, todo)
 			g := tc.signal
 			g.Todo = todo.ID
 			g.Key = "turn-1"
@@ -252,10 +247,7 @@ func TestScreenMechanicalSignalsDefersIdleWithReportSiblingAndWake(t *testing.T)
 	todo.Delivery = nil
 	c.Loop = &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(4 * time.Minute)}
 	f.setSessions("box", c)
-	s.todos.mu.Lock()
-	copy := copyTodoLocked(&todo)
-	s.todos.todos[todo.ID] = &copy
-	s.todos.mu.Unlock()
+	setMechanicalTodo(s, todo)
 	s.supervise.mu.Lock()
 	s.supervise.init()
 	s.supervise.mu.Unlock()
@@ -300,10 +292,7 @@ func TestScreenMechanicalSignalsDeferredIdleLeavesDigestBatch(t *testing.T) {
 		Loop: &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(10 * time.Minute)}}
 	other := Todo{ID: "todo-other", Title: "other work", Agents: []TodoAgent{{MachineID: "box", SessionID: "other-session", Source: "leader"}},
 		Supervision: &Supervision{Supervisor: "conv1", DoneWhen: []string{"finished"}, UpdatedAt: now.Add(-time.Hour)}}
-	s.todos.mu.Lock()
-	copy := copyTodoLocked(&other)
-	s.todos.todos[other.ID] = &copy
-	s.todos.mu.Unlock()
+	setMechanicalTodo(s, other)
 	f.setSessions("box", sess, proto.Session{SessionID: "other-session", MachineID: "box", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: now})
 	idle := superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "turn-wake", Detail: "waiting for the scheduled wakeup",
 		At: now.Add(-50 * time.Minute), batchTo: "conv1", batchUntil: now.Add(-time.Second)}
@@ -314,21 +303,14 @@ func TestScreenMechanicalSignalsDeferredIdleLeavesDigestBatch(t *testing.T) {
 
 	before := len(assistantSendsTo(f, "conv1"))
 	wakeRound(s, idle, superviseSignal{Todo: other.ID, Kind: sigInterrupted, Key: "other-1", At: now.Add(-50 * time.Minute)})
-	sends := assistantSendsTo(f, "conv1")
-	var text string
-	for _, send := range sends[before:] {
-		part, _ := send["text"].(string)
-		text += part + "\n"
-	}
+	text := strings.Join(f.noticesTo("conv1")[before:], "\n")
 	if strings.Contains(text, todo.ID+"，signal=idle") {
 		t.Fatalf("batch release reclaimed the deferred idle: %s", text)
 	}
 	if !strings.Contains(text, "signal=interrupted") {
 		t.Fatalf("the other to-do did not release the digest control: %s", text)
 	}
-	s.supervise.mu.Lock()
-	deferred, ok := s.supervise.pending[idle.id()]
-	s.supervise.mu.Unlock()
+	deferred, ok := pendingSuperviseSignal(s, todo.ID, sigIdle)
 	if !ok || deferred.batchTo != "" || !deferred.batchUntil.IsZero() {
 		t.Fatalf("deferred idle retained its batch: pending=%v signal=%+v", ok, deferred)
 	}
@@ -340,10 +322,7 @@ func TestScreenMechanicalSignalsDefersIdleDuringWakeupTurn(t *testing.T) {
 	c.Status, c.State = proto.StatusWorking, proto.StateWorking
 	c.Loop = &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(-5 * time.Second)}
 	f.setSessions("box", c)
-	s.todos.mu.Lock()
-	copy := copyTodoLocked(&todo)
-	s.todos.todos[todo.ID] = &copy
-	s.todos.mu.Unlock()
+	setMechanicalTodo(s, todo)
 	s.supervise.mu.Lock()
 	s.supervise.init()
 	s.supervise.mu.Unlock()
@@ -365,10 +344,7 @@ func TestPRConflictIsNeverMechanicalWithoutAgents(t *testing.T) {
 			s, f, todo, _, now := mechanicalFixture(t)
 			todo.Agents = nil
 			todo.Supervision.Supervisor = supervisor
-			s.todos.mu.Lock()
-			copy := copyTodoLocked(&todo)
-			s.todos.todos[todo.ID] = &copy
-			s.todos.mu.Unlock()
+			setMechanicalTodo(s, todo)
 			g := superviseSignal{Todo: todo.ID, Kind: sigPRConflict, Key: todo.PRURL + "@head-1"}
 			if handled, retry := s.mechanicalSignal(context.Background(), g, now); handled || !retry.IsZero() {
 				t.Fatalf("actionable conflict was suppressed: handled=%v, retry=%v", handled, retry)
@@ -391,17 +367,7 @@ func TestSendDigestRoutesOpenReviewForSupervision(t *testing.T) {
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	f.known["conv1"] = true
 	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID, v.MainMachineID = "conv1", "server", "server" })
-	b := &s.supervise
-	b.mu.Lock()
-	b.init()
-	g := superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "turn-1", Machine: c.MachineID, Session: c.SessionID, At: time.Now().Add(-time.Minute)}
-	b.pending[g.id()] = g
-	b.last = time.Time{}
-	b.mu.Unlock()
-	// signal normally writes the durable outbox before sendDigest. This fixture seeds pending directly, so establish the
-	// same prerequisite rather than testing a direct delivery that production would never attempt (#5732).
-	s.updateSupervisePending(func(pending map[string]superviseSignal) { pending[g.id()] = g })
-	s.sendDigest(context.Background())
+	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "turn-1", Machine: c.MachineID, Session: c.SessionID})
 	if got := todoNow(s, todo.ID); got.Supervision.State != "" || len(got.Supervision.Reviews) != 0 || got.DoneAt != nil {
 		t.Fatalf("digest fabricated a park or closed the task: %+v", got)
 	}
@@ -424,19 +390,119 @@ func TestMechanicalDeliveryPersistenceFailureFailsOpen(t *testing.T) {
 	}
 	st := s.store().(*memStore)
 	st.FailPuts(errors.New("disk unavailable"))
-	f.answerNode("git.pr", func(string, json.RawMessage) (any, error) {
-		return map[string]any{"pr": map[string]any{
-			"url": todo.PRURL, "state": "MERGED", "head_oid": "head-1", "mergeable": "MERGEABLE", "checks_state": "passing",
-			"checks_complete": true, "reviews_complete": true, "threads_complete": true, "threads": []any{},
-		}}, nil
-	})
-	s.todos.mu.Lock()
-	copy := copyTodoLocked(&todo)
-	s.todos.todos[todo.ID] = &copy
-	s.todos.mu.Unlock()
+	mechanicalPR(f, todo.PRURL, "MERGED", "passing", true, true, true, []any{})
+	setMechanicalTodo(s, todo)
 	handled, retry := s.mechanicalSignal(context.Background(), superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "turn-1", Machine: "box", Session: c.SessionID}, now)
 	got := todoNow(s, todo.ID)
 	if handled || !retry.IsZero() || got.Delivery == nil || *got.Delivery != old || got.Supervision.State != "" {
 		t.Fatalf("failed delivery persistence was consumed: handled=%v retry=%v todo=%+v", handled, retry, got)
 	}
+}
+
+func TestSupervisionIdleShell(t *testing.T) {
+	supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, todo Todo) {
+		setSettings(t, s, func(v *Settings) { v.AutoSupervisionMode = supervisionModeOutcomes })
+		todo.Supervision.State, todo.Supervision.Round = reviewRework, 1
+		setMechanicalTodo(s, todo)
+		c := reviewWorker(proto.StatusDone)
+		c.State = proto.StateUnread
+		c.Background = []proto.BackgroundTask{{ID: "job", Kind: proto.BackgroundTaskKindShell, StartedAt: time.Now().Add(-15 * time.Minute)}}
+		c.BackgroundStalledSince = proto.UnixTime32Of(time.Now().Add(-12 * time.Minute))
+		wake := func(text string) {
+			c.LastText, c.UpdatedAt = text, time.Now()
+			f.setSessions("box", c)
+			s.superviseJudged(t.Context(), todo, c.UpdatedAt, taskDoneCheck{Verdict: verdictNotDone, Reason: text}, nil)
+			time.Sleep(time.Second) // sleep-ok: advance the virtual digest clock
+		}
+		wake("first")
+		time.Sleep(148 * time.Second) // sleep-ok: simulated incident interval
+		wake("second")
+		time.Sleep(149 * time.Second) // sleep-ok: simulated incident interval
+		wake("third")
+		if n := len(assistantSendsTo(f, "conv1")); n != 1 {
+			t.Errorf("same stalled job sent %d wakes, want 1", n)
+		}
+		c.BackgroundStalledSince = 0
+		c.BackgroundWorking, c.BackgroundWaiting, c.State = true, true, proto.StateWorking
+		wake("waiting")
+		if n := len(assistantSendsTo(f, "conv1")); n != 1 {
+			t.Errorf("live wait brought wakes to %d, want 1", n)
+		}
+		idle, ok := pendingSuperviseSignal(s, todo.ID, sigIdle)
+		for _, kind := range []string{sigFailed, sigReview, sigNeedsYou, sigDecide, sigTimedOut, sigStuck, sigInterrupted} {
+			kept, held := s.partitionFinalWakeSignals(t.Context(), []superviseSignal{idle, {Todo: todo.ID, Kind: kind}}, time.Now(), "drain")
+			if !ok || len(kept) != 1 || kept[0].Kind != kind || len(held) != 1 || held[0].Kind != sigIdle {
+				t.Fatalf("lost %s or released waiting idle", kind)
+			}
+		}
+		c.Background, c.BackgroundWorking, c.BackgroundWaiting, c.State = nil, false, false, proto.StateUnread
+		wake("third")
+		if n := len(assistantSendsTo(f, "conv1")); n != 2 {
+			t.Errorf("real stop brought wakes to %d, want 2", n)
+		}
+	})
+}
+
+// What signalAgain asks of a signal it holds back is what raising that signal would do, and asking leaves the turn
+// ledger, the outbox and what was told as they were. The watch's source names the kinds: a new one is looked at here first.
+func TestAskingAnswersWhatRaisingDoes(t *testing.T) {
+	s, _, todo := newSupervisedServiceOn(t, planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}})
+	stopSupervisionTimers(s)
+	s.turnOf(t.Context(), todo.ID) // reads the ledger, which a turn's signal is written to
+	todo.Supervision.Waits = &OwnerWait{At: time.Now()}
+	kinds := map[string]string{"sigStalled": sigStalled, "sigForegroundStalled": sigForegroundStalled, "sigNoProgress": sigNoProgress, "sigOrphaned": sigOrphaned,
+		"sigEstimateDue": sigEstimateDue, "sigNeedsYou": sigNeedsYou, "sigReview": sigReview, "sigTimedOut": sigTimedOut, "sigAllStopped": sigAllStopped}
+	src, err := os.ReadFile("supervise_signals.go")
+	mustDo(t, err)
+	_, watch, _ := strings.Cut(string(src), "\nfunc watchSignals(")
+	watch, _, _ = strings.Cut(watch, "\n}\n")
+	for _, name := range regexp.MustCompile(`\bsig[A-Z]\w+`).FindAllString(watch, -1) {
+		failSupervisionIf(t, kinds[name] == "", "watchSignals names %s, which this test does not know", name)
+	}
+	b, stretch := &s.supervise, rapid.SampledFrom([]string{"", "before", "now"})
+	reporters := rapid.SampledFrom([]map[string]reporter{{}, {todo.Origin: {StoppedAt: &todo.CreatedAt}}})
+	state := func() string {
+		raw, err := json.Marshal([]any{s.tasks.turns.doc, b.pending, b.sent, b.taken, storedSupervisePending(t, s)})
+		mustDo(t, err)
+		return string(raw)
+	}
+	for _, kind := range kinds {
+		g := superviseSignal{Todo: todo.ID, Kind: kind, Key: "now", Session: "s1"}
+		if !s.relays.timings().routineSupervisionSuppressed(todo, g, time.Now()) {
+			continue // raised, never held back
+		}
+		rapid.Check(t, func(r *rapid.T) {
+			setSettings(t, s, func(v *Settings) { v.AutoSupervisionMode = rapid.SampledFrom(supervisionModes).Draw(r, "mode") })
+			s.reporters.loaded, s.reporters.m = true, reporters.Draw(r, "stopped")
+			b.init()
+			b.sent, b.taken = map[string]string{g.id(): stretch.Draw(r, "told")}, map[string]string{g.id(): stretch.Draw(r, "being told")}
+			b.pending = map[string]superviseSignal{g.id(): {Todo: todo.ID, Kind: kind, Key: rapid.SampledFrom([]string{"", "before"}).Draw(r, "in the outbox")}}
+			before, ask := state(), g
+			ask.askOnly = true
+			answer := s.signalReplacing(nil, ask)
+			after := state()
+			s.signalReplacing(nil, g)
+			if added := b.pending[g.id()].Key == "now"; answer != added || after != before {
+				r.Fatalf("%s: asked %v, raised and added %v; asking changed\n%s\nto\n%s", kind, answer, added, before, after)
+			}
+		})
+	}
+}
+
+// The queue marks a cue it takes as told. Whatever became of the task since, that changes nothing for the queue's own copy.
+func TestAQueuedEstimateCueIsJudgedAsBeforeItsMark(t *testing.T) {
+	s, _, todo, brief := startEstimateTask(t, nil, map[string]any{"expect_minutes": 30})
+	key, told := estimateDueKey(brief), brief
+	told.EstimateDueToldAt = &todo.CreatedAt
+	failSupervisionIf(t, !s.estimateDueCurrent(todo, told, key, true), "the queue's own copy is dropped")
+	rapid.Check(t, func(r *rapid.T) {
+		task, b, v, key := todo, brief, *todo.Supervision, rapid.SampledFrom([]string{key, "of another estimate", ""}).Draw(r, "key")
+		task.Supervision, v.State = &v, rapid.SampledFrom([]string{"", reviewPending, reviewNeedsUser, reviewParked, reviewUserCheck}).Draw(r, "state")
+		task.DoneAt, b.EstimateSourceNow = rapid.SampledFrom([]*time.Time{nil, &todo.CreatedAt}).Draw(r, "done"), rapid.SampledFrom([]string{brief.EstimateSourceNow, "learned"}).Draw(r, "source")
+		before := s.estimateDueCurrent(task, b, key, false)
+		b.EstimateDueToldAt = &todo.CreatedAt
+		if own, other := s.estimateDueCurrent(task, b, key, true), s.estimateDueCurrent(task, b, key, false); own != before || other {
+			r.Fatalf("before the mark %v, after it the queue's copy %v, any other %v", before, own, other)
+		}
+	})
 }

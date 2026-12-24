@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,6 +29,7 @@ var (
 	_ platform.Routes        = (*Service)(nil)
 	_ platform.SessionLookup = (*Service)(nil)
 	_ platform.Request       = (*Service)(nil)
+	_ platform.ModelSource   = (*Service)(nil)
 )
 
 func (s *Service) Store() Store                                  { return s.store() }
@@ -67,6 +69,9 @@ func (s *Service) DecoratedSession(machine, sid string) (proto.Session, bool) {
 	return s.decoratedSession(machine, sid)
 }
 func (s *Service) RequestLang(r *http.Request) i18n.Lang { return s.requestLang(r) }
+func (s *Service) ConversationModelSource(ctx context.Context, machine, sid string) modelhttp.Source {
+	return s.conversationModelSource(ctx, machine, sid)
+}
 
 // settingsHost connects settings operations to their existing profile and model owners, the Service in a field.
 type settingsHost struct {
@@ -223,6 +228,26 @@ func (h settingsHost) TierPermissionModes(ctx context.Context, launcher string) 
 	return h.s.models().PermissionModesForLauncher(ctx, "", launcher, nil)
 }
 
+func (h settingsHost) PrepareTemplateSetting(ctx context.Context, key, action string, value json.RawMessage, l i18n.Lang) (settings.TemplateAction, bool, bool, error) {
+	o, found, err := h.s.lookupManagedOwnSetting(ctx, key)
+	if err != nil || !found || action == "" {
+		return settings.TemplateAction{}, found, false, err
+	}
+	title := settingCardTitle(o, l)
+	ch, err := h.s.prepareOwnSettingAction(ctx, o, action, value)
+	if err != nil {
+		return settings.NewTemplateAction(title, "", nil, nil), true, !settings.IsTemplatePrepareFailure(ctx, h.s.store(), o.Key, err, errAssistantSettingsUnread), err
+	}
+	if ch == nil || ch.apply == nil {
+		var summary string
+		if ch != nil {
+			summary = ch.summary
+		}
+		return settings.NewTemplateAction(title, summary, nil, nil), true, false, nil
+	}
+	return settings.NewTemplateAction(title, "", ch.card, ch.apply), true, false, nil
+}
+
 func (s *Service) turnResumeHost() turnresume.Host {
 	return turnresume.NewHost(s,
 		turnresume.WithReadOnlyPhysical(func(ctx context.Context, m, method string, p any) (json.RawMessage, error) {
@@ -237,6 +262,7 @@ func (s *Service) turnResumeHost() turnresume.Host {
 		turnresume.WithMainRoute(s.mainRouteForResume),
 		turnresume.WithDefaultLauncher(s.assistantDefaultLauncher),
 		turnresume.WithLauncherAgent(func(ctx context.Context, m, l string) string { return s.models().LauncherAgent(ctx, m, l) }),
+		turnresume.WithConversationDisabled(s.healthWriteDisabled),
 	)
 }
 

@@ -829,9 +829,9 @@ struct AssistantSidebar: View {
     var onOpenExtension: ((ExtensionNavRoute) -> Void)? = nil
     /// Health: the health space's page (docs/assistant/health.md); nil leaves the row out.
     var openHealth: (() -> Void)? = nil
-    /// The `health` module provides Health's page (#14278); while it is off the row is left out. Observed: a hello that
+    /// Without the module the same row opens existing conversations read-only. Observed: a hello that
     /// turns it on or off draws the sidebar again.
-    private var hasHealth: Bool { Modules.registry.shellPage(id: SidebarRoute.healthPage) != nil }
+    private var hasHealth: Bool { model.showsHealthDestination }
     /// A domain space (#13500, docs/apple/ios.md "Domain spaces"): its home and space-bound composer; and New
     /// space. nil leaves the Spaces section out.
     var openSpace: ((String) -> Void)? = nil
@@ -910,6 +910,14 @@ struct AssistantSidebar: View {
     /// The same for Archived's count: it reads every session too (all of them redrew this while it was closed).
     private var shownArchived: Int {
         ui.feed.archived(drawer?.isOut ?? true ? model.archivedConversations.count : nil)
+    }
+
+    /// What the directions list and the moves out now, the same way: a closed drawer is not drawn again for them.
+    private var shownFilings: SidebarFeed.Filings {
+        guard drawer?.isOut ?? true else { return ui.feed.filings(nil) }
+        let filings = DirectionFilings.shared
+        guard filings.shows(model) else { return ui.feed.filings(.init()) }
+        return ui.feed.filings(.init(chats: filings.filedChats, moving: Set(filings.pending.keys)))
     }
 
     @ViewBuilder private var whole: some View {
@@ -1667,7 +1675,7 @@ extension AssistantSidebar {
     #if os(iOS) && canImport(PersonaNavigationSchedules)
     @ViewBuilder private func shellSyncedPages(openInbox: @escaping () -> Void, onMachines: @escaping () -> Void) -> some View {
         let extensionPlaces = onOpenExtension == nil ? [] : ExtensionSlots.shared.pages
-        let extensionByID = Dictionary(uniqueKeysWithValues: extensionPlaces.map { (SidebarNavigationCatalog.extensionID(for: $0), $0) })
+        let extensionByID = Dictionary(extensionPlaces.map { (SidebarNavigationCatalog.extensionID(for: $0), $0) }, uniquingKeysWith: { first, _ in first })
         let available = SidebarNavigationCatalog.availablePages(
             hasMessages: openMessages != nil,
             hasStarred: openStarred != nil && StarredStore.shared.count != nil,
@@ -1750,6 +1758,15 @@ extension AssistantSidebar {
     }
     #endif
 
+    /// Whether this hub offers a fixed place at all (`SidebarPlaceAvailability`); `showsEntry` is the user's own choice.
+    private func offersPlace(_ key: String) -> Bool {
+        #if os(iOS) && canImport(PersonaNavigationSchedules)
+        SidebarPlaceAvailability.current.offers(key)
+        #else
+        true
+        #endif
+    }
+
     /// Fixed rows and the compact drawer live outside the editable page catalog.
     private func showsEntry(_ key: String) -> Bool {
         #if os(iOS) && canImport(PersonaNavigationSchedules)
@@ -1800,10 +1817,11 @@ extension AssistantSidebar {
 
     /// First among the places: Meetings (#8731; Recordings before), a place like the rows under it, so a tap opens the page
     /// and its Start Meeting starts one (#5517: as Record, the tap recorded at once). While something records, the row says
-    /// what (`MeetingWords.running`) and opens it.
+    /// what (`MeetingWords.running`) and opens it. Not there while the hub grants no recording, there are no
+    /// meetings to read (`RecordingModule.showsLibrary`) and nothing records (`SidebarPlaceAvailability`).
     @ViewBuilder private var meetingRow: some View {
         #if os(iOS)
-        if let openRecordingsPage, showsEntry("recordings") {
+        if let openRecordingsPage, offersPlace("recordings"), showsEntry("recordings") {
             action(MeetingWords.running ?? MeetingWords.place,
                    Theme.Icon.meeting, id: "sidebar-meeting-recording", place: .recordings, run: openRecordingsPage)
         }
@@ -2206,8 +2224,9 @@ extension AssistantSidebar {
         // whoever opened them (#4873, #5195), under Waiting for You (#28606); everything else is one tap away in All Chats
         // (#4331). One function lists them, which Forward To lists Persona's chats by too (#28723).
         let tree = model.sidebarConversationTree
-        let chats = AssistantSidebarGroups.chats(all, model: model, tasks: taskChats.known(on: model.api),
-                                                 open: attentionOpen)
+        let filed = shownFilings
+        let chats = AssistantSidebarGroups.chats(all, model: model, tasks: taskChats.known(on: model.api), open: attentionOpen,
+                                                 filedChats: filed.chats, keeps: filed.moving.union(current.map { [$0] } ?? []))
         let directions = chats.directions
         if !directions.isEmpty {
             let directionIDs = directions.map(\.id)
@@ -2240,7 +2259,8 @@ extension AssistantSidebar {
         // A segment of its own (#28975): unoptimized, every slot of the list's chain above holds a copy of what is here,
         // and this section put the sidebar and the shell over their stack ceilings (`MainPagesStackTests`).
         waitingSection(sections, tree: tree).stackSegment()
-        if !sections.recent.isEmpty || sections.foldAt == .recent {
+        let showsRecent = !sections.recent.isEmpty || sections.foldAt == .recent
+        if showsRecent {
             recentHeading(sections.recent, fold: sections.foldAt == .recent ? sections.folded : nil, tree: tree)
         }
         // The Tab Bar layout's drawer ends the chats with View All Chats, as the web's sidebar does (#25970), and the
@@ -2249,16 +2269,34 @@ extension AssistantSidebar {
         if tabDrawer {
             viewAllChatsRow
         } else {
+            if isShell, showsRecent {
+                VStack { Divider() }.padding(.horizontal, Theme.Space.m).padding(.vertical, Theme.Space.s)
+            }
             allChatsRow
             archivedRow(archived)
+        }
+    }
+
+    /// Read the live value here so a changed total does not rebuild the conversation list.
+    struct SidebarChatTotal: View {
+        @Environment(AppModel.self) private var model
+
+        var body: some View {
+            if let count = model.sidebarUnarchivedChatCount {
+                Text(count, format: .number)
+                    .font(Theme.Font.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(Color.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
         }
     }
 
     /// View All Chats under the chats, in the Tab Bar layout's drawer (#25970, the owner: as the web's sidebar ends
     /// its Persona chats, `SidebarFooterLink`): the words and a chevron after them, in the Recent heading's size and
     /// color. It stays while Recent is folded or empty, so every chat is always one tap away (on the heading, as
-    /// #24480 had it, All went with an empty Recent). No count beside it: the web counts the chats it holds, but the hub
-    /// sends no total, and a count is the hub's to give (docs/architecture/server-first-logic.md).
+    /// #24480 had it, All went with an empty Recent). Older hubs omit the total (#26180).
     private var viewAllChatsRow: some View {
         Button { ui.autoList = AutoConversationsRoute(source: nil) } label: {
             HStack(spacing: Theme.Space.xxs) {
@@ -2268,6 +2306,7 @@ extension AssistantSidebar {
                     .lineLimit(1)
                 ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.captionStrong).foregroundStyle(Color.secondary)
                 Spacer(minLength: 0)
+                SidebarChatTotal()
             }
             .padding(.horizontal, Theme.Space.m)
             .padding(.vertical, Theme.Sidebar.rowPadding)
@@ -2291,8 +2330,10 @@ extension AssistantSidebar {
                 Text("All Chats").font(Theme.Font.body).foregroundStyle(Color.primary).lineLimit(1)
                 Spacer(minLength: Theme.Space.xs)
                 ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.labelStrong).foregroundStyle(.tertiary)
+                    .sidebarTrailingSlot(isShell)
             }
-            .padding(.horizontal, Theme.Space.m)
+            .padding(.leading, Theme.Space.m)
+            .padding(.trailing, isShell ? 0 : Theme.Space.m)
             .padding(.vertical, Theme.Sidebar.rowPadding)
             .scaledFrame(minHeight: Theme.Sidebar.row)
             .contentShape(.rect)
@@ -2305,14 +2346,25 @@ extension AssistantSidebar {
     @ViewBuilder private func archivedRow(_ n: Int) -> some View {
         if n > 0 {
             Button { ui.showArchived = true } label: {
-                Label("Archived (\(n))", systemImage: Theme.Icon.archive)
-                    .font(Theme.Font.secondary)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .padding(.horizontal, Theme.Space.m)
-                    .padding(.vertical, Theme.Space.m)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(.rect)
+                Group {
+                    if isShell {
+                        HStack {
+                            Text("Archived")
+                            Spacer(minLength: Theme.Space.xs)
+                            Text(n, format: .number).monospacedDigit().sidebarTrailingSlot()
+                        }
+                    } else {
+                        Label("Archived (\(n))", systemImage: Theme.Icon.archive)
+                    }
+                }
+                .font(Theme.Font.secondary)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .padding(.leading, Theme.Space.m)
+                .padding(.trailing, isShell ? 0 : Theme.Space.m)
+                .padding(.vertical, Theme.Space.m)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(.rect)
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("sidebar-archived")
@@ -2447,6 +2499,7 @@ extension AssistantSidebar {
                 DisclosureChevron(open: open)
                     .font(Theme.Font.captionStrong)
                     .foregroundStyle(Theme.accent)
+                    .sidebarTrailingSlot(isShell && !tabDrawer)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.leading, Theme.Space.m)
@@ -3106,8 +3159,17 @@ nonisolated enum AssistantSidebarGroups {
         }
     }
 
-    /// How many conversations the sidebar's Recent lists (#4873); the rest are in All Chats.
-    static let recentLimit = 5
+    /// How many conversations the sidebar's Recent lists (#4873) while the hub's `core/navigation.sidebar-conversations`
+    /// placement sets no limit; the rest are in All Chats.
+    static let defaultRecentLimit = 5
+
+    /// Recent's places for the region's placement `limit` (#28869), as the web reads it (`projectSidebarConversations`):
+    /// none set, or one the hub should never send (below 0), keeps `defaultRecentLimit`; 0 lists every ordinary chat;
+    /// any other number is the count. The attention limit is not part of it (#28606).
+    static func recentLimit(placement: Int?) -> Int {
+        guard let placement, placement >= 0 else { return defaultRecentLimit }
+        return placement == 0 ? Int.max : placement
+    }
 
     /// How many chats waiting on you, running or unread show together before a row folds the rest (#28606). Not measured
     /// from anyone's chats: 8 was picked first, then set to the most that still leaves Recent's first other chat on the
@@ -3145,19 +3207,32 @@ nonisolated enum AssistantSidebarGroups {
         enum FoldPlace: Equatable { case waiting, recent }
     }
 
-    /// `open`: the rows past the limit are shown too (a tap on the fold row).
+    /// `recentLimit`: Recent's places for the other chats (`recentLimit(placement:)`); `limit`: the attention limit.
+    /// `open`: the rows past the limit are shown too (a tap on the fold row). `filed`: the chats a direction drawn above
+    /// lists (`filed(_:under:)`), which Recent does not repeat, as on the web (`personaChatOrder`). A chat the owner moved
+    /// to Agents (`listedInAgents`) is not in Recent either. One waiting on you is in Waiting for You whichever it is: the
+    /// app's Agents list does not draw the moved ones, so nothing else would say so.
     static func sections(_ sessions: [Session], leaders: [String], pinned: [String] = [], main: SessionKey?, background: String?,
                          tasks: AssistantTaskChats = .none, withTasks: Bool = false, order: [String] = [],
-                         limit: Int = attentionLimit, open: Bool = false, runningConversationHomes: Set<String> = [],
-                         needsYouConversationHomes: Set<String> = []) -> Sections {
-        let listed = ordered(sessions, leaders: leaders, pinned: pinned, main: main, background: background, tasks: tasks,
-                             withTasks: withTasks, order: order)
+                         recentLimit: Int = defaultRecentLimit, limit: Int = attentionLimit, open: Bool = false,
+                         runningConversationHomes: Set<String> = [],
+                         needsYouConversationHomes: Set<String> = [], filed: Set<SessionKey> = []) -> Sections {
+        sections(listed: ordered(sessions, leaders: leaders, pinned: pinned, main: main, background: background, tasks: tasks,
+                                 withTasks: withTasks, order: order),
+                 recentLimit: recentLimit, limit: limit, open: open, runningConversationHomes: runningConversationHomes,
+                 needsYouConversationHomes: needsYouConversationHomes, filed: filed)
+    }
+
+    /// `sections` of a list already in its order (`ordered`).
+    static func sections(listed: [Session], recentLimit: Int, limit: Int = attentionLimit, open: Bool,
+                         runningConversationHomes: Set<String>, needsYouConversationHomes: Set<String>,
+                         filed: Set<SessionKey>) -> Sections {
         func rowAttention(_ s: Session) -> Attention? {
             if needsYouConversationHomes.contains(s.sessionID) { return .waiting }
             return attention(of: s)
         }
         let waiting = listed.filter { rowAttention($0) == .waiting }
-        let rest = listed.filter { rowAttention($0) != .waiting }
+        let rest = listed.filter { rowAttention($0) != .waiting && $0.listedInAgents != true && !filed.contains($0.key) }
         let over = Array((waiting + rest.filter {
             !runningConversationHomes.contains($0.sessionID) && rowAttention($0) != nil
         }).dropFirst(limit))
@@ -3187,8 +3262,9 @@ nonisolated enum AssistantSidebarGroups {
     /// by time; Recent is the first `recentLimit` of that that neither waits on you, works nor is unread (#28606: those
     /// are `sections`' own), as on the web.
     static func recent(_ sessions: [Session], leaders: [String], pinned: [String] = [], main: SessionKey?, background: String?, tasks: AssistantTaskChats = .none,
-                       withTasks: Bool = false, order: [String] = []) -> [Session] {
-        sections(sessions, leaders: leaders, pinned: pinned, main: main, background: background, tasks: tasks, withTasks: withTasks, order: order).recent
+                       withTasks: Bool = false, order: [String] = [], recentLimit: Int = defaultRecentLimit) -> [Session] {
+        sections(sessions, leaders: leaders, pinned: pinned, main: main, background: background, tasks: tasks, withTasks: withTasks,
+                 order: order, recentLimit: recentLimit).recent
     }
 
     /// Recent's list before any limit: the chats `recent` describes, in the user's order, then by time.
@@ -3203,49 +3279,117 @@ nonisolated enum AssistantSidebarGroups {
         return ConversationOrder.sorted(newestFirst(rest), by: order)
     }
 
-    /// The sidebar's Persona chats as it lists them (#28723, #31269): Directions, then Pinned, then Waiting for You
-    /// and Recent (`sections`), then the rest of Recent's list (`ordered`, All Chats' only). The sidebar draws
-    /// Directions, Pinned, Waiting for You and Recent from it, and Forward To lists Persona's chats by it.
+    /// The sidebar's Persona chats as it lists them (#28723, #31269): Directions, then Pinned, then the owner's groups,
+    /// then Waiting for You and Recent (`sections`), then the rest of Recent's list (`ordered`, All Chats' only). The
+    /// sidebar draws them from it, and Forward To lists Persona's chats by it.
     struct Chats {
         var directions: [DirectionEntry]
         var pinned: [Session]
         /// Outside (external) directions folded into Pinned in orthogonal mode (#32533); empty on legacy hubs.
         var pinnedOutside: [DirectionEntry] = []
+        /// The groups in the owner's order, empty ones too (`ConversationGroups`). A chat in one is in no list below it,
+        /// also while it waits on the owner.
+        var groups: [ConversationGroups.Section] = []
         var sections: Sections
         var rest: [Session]
     }
 
-    /// `all`: the open conversations the sidebar shows; `tasks`: the scheduled tasks' chats it knows (`AssistantTaskChatsStore`);
-    /// `open`: the rows past the attention limit are shown too (Forward To lists them in their place).
-    @MainActor static func chats(_ all: [Session], model: AppModel, tasks: AssistantTaskChats, open: Bool) -> Chats {
-        let main = model.assistantMain
-        let background = model.assistantConfig?.backgroundSupervisor
-        let orthogonal = model.conversationPinsOrthogonal
-        var running = Set((model.sidebarConversationTree?.conversations ?? []).lazy.filter(\.running).map(\.id))
-        var needsYou = Set<String>()
-        if orthogonal, let treeLeaders = model.directionTree?.leaders {
+    /// What the order is made from, as values: the hub's settings, the direction tree and the open page. The app fills it
+    /// in `chats`; the cases shared with the web do in `SidebarChatsFixtureTests` (`spec/fixtures/sidebar-chats`), so
+    /// both go through `arrange`.
+    struct Facts {
+        var main: SessionKey?
+        var background: String?
+        var leaders: [String] = []
+        var outside: [String: DirectionTree.Direction] = [:]
+        var pinnedIDs: [String] = []
+        var orthogonal = false
+        var tasks = AssistantTaskChats.none
+        var withTasks = false
+        var order: [String] = []
+        var groups: [ConversationGroup] = []
+        var recentLimit = AssistantSidebarGroups.defaultRecentLimit
+        /// The chats with work running, or something waiting on the owner, under them in the tree.
+        var running: Set<String> = []
+        var needsYou: Set<String> = []
+        /// What the directions list, when their rows are drawn with it; none for a list without those rows (Forward To).
+        var filedChats: [String: Set<FiledChat>] = [:]
+        /// The chats a direction lists that stay in Recent all the same: the open one, whose row says where you are, one on
+        /// its way to or from a direction (`keeps`), and one with something of its own waiting on the owner, which the
+        /// row under a direction does not say (`asking`).
+        var keeps: Set<SessionKey> = []
+        var asking: Set<String> = []
+        var assistantMachine: String?
+        /// The rows past the attention limit are shown too (Forward To lists them in their place).
+        var open = false
+    }
+
+    /// `all` (the open conversations) as the sidebar lists them.
+    static func arrange(_ all: [Session], _ f: Facts) -> Chats {
+        let pinnedRows = pinned(all, pinnedIDs: f.pinnedIDs, leaders: f.leaders, main: f.main, background: f.background,
+                                orthogonal: f.orthogonal)
+        let shownPinnedIDs = pinnedRows.map(\.sessionID)
+        let allDirections = directions(all, leaders: f.leaders, main: f.main, outside: f.outside)
+        let listed = ordered(all, leaders: f.orthogonal ? [] : f.leaders, pinned: shownPinnedIDs, main: f.main,
+                             background: f.background, tasks: f.tasks, withTasks: f.withTasks, order: f.order)
+        let groups = ConversationGroups.split(listed.filter { $0.listedInAgents != true }, into: f.groups).sections
+        let grouped = Set(groups.flatMap { $0.sessions.map(\.key) })
+        let free = grouped.isEmpty ? listed : listed.filter { !grouped.contains($0.key) }
+        var filedRows = Set<SessionKey>()
+        if !f.filedChats.isEmpty {
+            let leaders = Set(f.leaders)
+            // Orthogonal pins draw only the pinned directions and the outside ones; the others are ordinary rows.
+            let shown = f.orthogonal
+                ? shownPinnedIDs.filter(leaders.contains) + allDirections.filter { $0.session == nil && $0.canDisclose }.map(\.id)
+                : allDirections.filter(\.canDisclose).map(\.id)
+            filedRows = filed(free, under: shown, chats: f.filedChats, assistantMachine: f.assistantMachine)
+                .filter { !f.keeps.contains($0) && !f.asking.contains($0.sessionID) }
+        }
+        let drawn = sections(listed: free, recentLimit: f.recentLimit, open: f.open, runningConversationHomes: f.running,
+                             needsYouConversationHomes: f.needsYou, filed: filedRows)
+        let shown = Set((drawn.waiting + drawn.recent).map(\.sessionID))
+        return Chats(directions: f.orthogonal ? [] : allDirections, pinned: pinnedRows,
+                     pinnedOutside: f.orthogonal ? allDirections.filter { $0.session == nil } : [],
+                     groups: groups, sections: drawn, rest: free.filter { !shown.contains($0.sessionID) })
+    }
+
+    /// The chats among `sessions` that the directions drawn now list under them: `chats` is each direction's
+    /// (`DirectionFilings.filedChats`), `shown` the ids of the ones drawn with something to open.
+    static func filed(_ sessions: [Session], under shown: [String], chats: [String: Set<FiledChat>],
+                      assistantMachine: String?) -> Set<SessionKey> {
+        let listed = shown.reduce(into: [String: [FiledChat]]()) { out, id in
+            for chat in chats[id] ?? [] { out[chat.sessionID, default: []].append(chat) }
+        }
+        guard !listed.isEmpty else { return [] }
+        return Set(sessions.lazy.filter { s in
+            listed[s.sessionID]?.contains { $0.names(s, assistantMachine: assistantMachine) } == true
+        }.map(\.key))
+    }
+
+    /// `arrange` with the app's facts. `all`: the open conversations the sidebar shows; `tasks`: the scheduled tasks' chats
+    /// it knows (`AssistantTaskChatsStore`); `open`, `filedChats`, `keeps`: `Facts`. Recent's places follow the hub's
+    /// `core/navigation.sidebar-conversations` placement limit (`recentLimit(placement:)`).
+    @MainActor static func chats(_ all: [Session], model: AppModel, tasks: AssistantTaskChats, open: Bool,
+                                 filedChats: [String: Set<FiledChat>] = [:], keeps: Set<SessionKey> = []) -> Chats {
+        let homes = model.sidebarConversationTree?.conversations ?? []
+        var f = Facts(main: model.assistantMain, background: model.assistantConfig?.backgroundSupervisor,
+                      leaders: model.assistantLeaders, outside: model.outsideDirections,
+                      pinnedIDs: model.conversationPinsSupported ? model.pinnedConversationIDs : [],
+                      orthogonal: model.conversationPinsOrthogonal, tasks: tasks, withTasks: model.recentTaskChats,
+                      order: model.conversationOrder, filedChats: filedChats, keeps: keeps,
+                      assistantMachine: model.assistantConfig?.machineID, open: open)
+        f.recentLimit = recentLimit(placement: model.hub?.sidebarShellPlacements.sidebar?.limit)
+        f.running = Set(homes.lazy.filter(\.running).map(\.id))
+        if f.orthogonal, let treeLeaders = model.directionTree?.leaders {
             for node in treeLeaders {
-                if node.running { running.insert(node.id) }
-                if node.counts.needsYou > 0 { needsYou.insert(node.id) }
+                if node.running { f.running.insert(node.id) }
+                if node.counts.needsYou > 0 { f.needsYou.insert(node.id) }
             }
         }
-        let pinnedIDs = model.conversationPinsSupported ? model.pinnedConversationIDs : []
-        let pinnedRows = Self.pinned(all, pinnedIDs: pinnedIDs, leaders: model.assistantLeaders, main: main,
-                                     background: background, orthogonal: orthogonal)
-        let shownPinnedIDs = pinnedRows.map(\.sessionID)
-        let excludedLeaders = orthogonal ? [] : model.assistantLeaders
-        let drawn = Self.sections(all, leaders: excludedLeaders, pinned: shownPinnedIDs, main: main, background: background, tasks: tasks,
-                                  withTasks: model.recentTaskChats, order: model.conversationOrder, open: open,
-                                  runningConversationHomes: running, needsYouConversationHomes: needsYou)
-        let shown = Set((drawn.waiting + drawn.recent).map(\.sessionID))
-        let list = ordered(all, leaders: excludedLeaders, pinned: shownPinnedIDs, main: main, background: background, tasks: tasks,
-                           withTasks: model.recentTaskChats, order: model.conversationOrder)
-        let allDirections = directions(all, leaders: model.assistantLeaders, main: main, outside: model.outsideDirections)
-        return Chats(directions: orthogonal ? [] : allDirections,
-                     pinned: pinnedRows,
-                     pinnedOutside: orthogonal ? allDirections.filter { $0.session == nil } : [],
-                     sections: drawn,
-                     rest: list.filter { !shown.contains($0.sessionID) })
+        if !filedChats.isEmpty {
+            f.asking = Set(homes.lazy.filter { SidebarConversationTaskPresentation.countsWithLooseRequests($0).needsYou > 0 }.map(\.id))
+        }
+        return arrange(all, f)
     }
 
     /// Newest first, a fixed order for equal times (the sidebar's Recent).
@@ -3318,6 +3462,18 @@ final class SidebarFeed {
     func conversations(_ live: [Session]?) -> [Session] {
         if let live { last = live }
         return last
+    }
+
+    /// The chats the directions list (`DirectionFilings.filedChats`) and the ones on their way to or from one.
+    struct Filings {
+        var chats: [String: Set<FiledChat>] = [:]
+        var moving: Set<SessionKey> = []
+    }
+    private var lastFilings = Filings()
+
+    func filings(_ live: Filings?) -> Filings {
+        if let live { lastFilings = live }
+        return lastFilings
     }
 
     private var archivedCount = 0

@@ -326,6 +326,9 @@ type NativeLoopID string
 
 // Item is one content block of a Claude Code transcript.
 type Item struct {
+	// AssistantRound binds blocks emitted by one native assistant message.
+	// Absent when the source cannot prove the boundary. Never a tool-call id.
+	AssistantRound string `json:"assistant_round,omitempty"`
 	// Stored identifies an incomplete durable copy. Its source can be requested from
 	// the existing full-item/image routes; availability still depends on the runtime.
 	Stored    *StoredItem     `json:"stored,omitempty"`
@@ -411,6 +414,8 @@ type Item struct {
 	// (never its "<synthetic>" placeholder), a Codex turn's turn_context model. Absent when the transcript does not
 	// say, on other roles, and from older nodes. Clients draw a divider where the model of the replies changes.
 	Model string `json:"model,omitempty"`
+	// TurnModel is the request for this reply alone, when it overrides the conversation choice.
+	TurnModel string `json:"turn_model,omitempty"`
 	// ModelSwitch is the model a switch of the model went to, on the notice Claude Code writes when it confirms one
 	// ("Set model to …"): the id the switch passed (Persona's own live switch, a /model typed into the terminal), else
 	// the name the confirmation gives. The apps draw it as a marker on the next reply, never as a message the owner
@@ -442,6 +447,9 @@ type Item struct {
 	// TTFTMS is the observed time-to-first-token in milliseconds from turn send/request start to the first
 	// assistant token/chunk during live streaming execution. Nil when not observed (such as historical replays).
 	TTFTMS *int64 `json:"ttft_ms,omitempty"`
+	// StreamTextSpanMS sums first-to-last text chunk intervals within uninterrupted
+	// runs on a live item. This includes transport delays, not provider decode time.
+	StreamTextSpanMS *int64 `json:"stream_text_span_ms,omitempty"`
 	// ToolViews are out-of-band declarative views attached to a tool_result by the node when recording the turn,
 	// rendered inline in conversation UIs and never included in model context.
 	ToolViews []wire.View `json:"tool_views,omitempty"`
@@ -653,6 +661,8 @@ type TaskResultTurnID string
 // MessageSource preserves an input's provenance without changing the model's role.
 // ConversationID is a stable session id, never a peer's display name (Item.From).
 type MessageSource struct {
+	// TurnModel records the resolved request of a dedicated supervision turn in its native transcript.
+	TurnModel      string `json:"turn_model,omitempty"`
 	Kind           string `json:"kind"`
 	ConversationID string `json:"conversation_id,omitempty"`
 	Title          string `json:"title,omitempty"`
@@ -679,7 +689,7 @@ const (
 	SourceConversation  = "conversation"
 	SourcePatrol        = "patrol"
 	SourceFollowup      = "followup"
-	SourceAutoContinue  = "auto-continue" // a hub-generated continuation after a transient error or usage-limit reset
+	SourceAutoContinue  = "auto-continue" // an automatic continuation of existing work, including after a non-owner refusal
 	SourceSupervision   = "supervision"
 	SourceNotice        = "notice"         // a notice relayed by Persona
 	SourceScheduledTask = "scheduled_task" // a scheduler outside Persona, e.g. a Codex heartbeat

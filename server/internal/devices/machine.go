@@ -68,7 +68,8 @@ type MachineConfig struct {
 	// ClaudeGlobalHooks: the node puts report-only hooks into its default claude config directory (hub/config.go).
 	ClaudeGlobalHooks bool `json:"claude_global_hooks,omitempty"`
 	// UsageWindows false: the node does not read the agents' subscription rate-limit windows (hub/config.go, #2432).
-	UsageWindows *bool `json:"usage_windows,omitempty"`
+	UsageWindows                  *bool    `json:"usage_windows,omitempty"`
+	UsageWindowsDisabledProviders []string `json:"usage_windows_disabled_providers,omitempty"`
 	// ExtraPath are directories in front of the node's PATH (hub/config.go, #10127).
 	ExtraPath []string `json:"extra_path,omitempty"`
 }
@@ -122,6 +123,7 @@ type Machine struct {
 	sessionsListed      bool                     // the current connection has really supplied a snapshot, successful empty ones included
 	initialListDone     bool                     // at least one sessions.list RPC succeeded on the current connection
 	sessionsComplete    bool                     // the latest accepted session list itself is complete (combined with initialListDone on read)
+	sessionGeneration   *byte                    // unique identity of the installed node connection, under mu
 	sessionsReady       chan struct{}            // closed once the current connection's first sessions.list has been handled
 	lists               proto.SessionListDecoder // decodes the node's lists, only the sessions whose bytes changed (onEvent)
 	listBase            listBase                 // the node's last list as it wrote it: what its sessions.patch applies to
@@ -154,6 +156,9 @@ type Machine struct {
 	// deployIdleSkip: set while an automatic update of a node that cannot hand over waits for its machine to be idle
 	// (deploy.go waitAutoDeployIdle); a manual Redeploy closes it, and the run goes on at once.
 	deployIdleSkip chan struct{}
+	// startsOut counts the calls that start or bring back a session (putsAgentUp) the node has yet to answer: no row of
+	// its list says one is under way. startsBegun counts every one there was (deploy_idle.go stdioRestartHolders).
+	startsOut, startsBegun atomic.Int64
 	// deployNotice: the last target a failed automatic update was told to the owner for (deploy_notice.go), under its
 	// own lock: deciding reads and writes the Store.
 	deployNotice deployNoticeState
@@ -165,6 +170,7 @@ type Machine struct {
 	deployRetry                time.Duration // how long a node update waits before asking a busy node again (tests: shorter)
 	deployIdleCheckTimeout     time.Duration // per-probe sessions.list timeout while waiting for idle (deploy_idle.go; tests: shorter)
 	deployIdleLogEvery         time.Duration // how often at most the wait for idle logs a change of what holds it (deploy_idle.go)
+	deployIdleLogRepeat        time.Duration // how often the wait for idle is logged again while what holds it stays the same
 	reconnectGrace             time.Duration // shown as it was this long after its node disconnected (warm.go; tests: shorter)
 	reloadUntil                time.Time     // a resident announced exec; never extends display/reconnect grace
 	storeWait                  time.Duration // how long a node event waits on the store (nodeStoreWait; tests: shorter)
@@ -269,7 +275,7 @@ type Machine struct {
 
 func newMachine(d *Devices, cfg MachineConfig) *Machine {
 	m := &Machine{cfg: cfg, d: d, watched: map[string]bool{}, lastSeq: map[string]int{}, kick: make(chan struct{}, 1),
-		timings: defaultTailcatTimings, deployRetry: 2 * time.Second, deployIdleLogEvery: deployIdleLogEvery, reconnectGrace: reconnectGrace,
+		timings: defaultTailcatTimings, deployRetry: 2 * time.Second, deployIdleLogEvery: deployIdleLogEvery, deployIdleLogRepeat: deployIdleLogRepeat, reconnectGrace: reconnectGrace,
 		linkUp: make(chan struct{}, 1), first: make(chan struct{}), attWake: make(chan struct{}, 1), storeWait: nodeStoreWait}
 	if d != nil {
 		if floor := d.metrics.activeEpochOf(cfg.ID); floor > 0 {
@@ -680,7 +686,9 @@ func (m *Machine) open(ctx context.Context, via string) (*nodePipe, error) {
 	}, nil
 }
 
-func (m *Machine) callOnce(ctx context.Context, method string, params any, out any, snapshot *sessionSnapshot) error {
+func (m *Machine) callOnce(ctx context.Context, method string, params any, out any, snapshot *sessionSnapshot) (resultErr error) {
+	invoked := false
+	defer markNodePreflight(method, &invoked, &resultErr)
 	m.mu.Lock()
 	p := m.peer
 	info := m.info
@@ -707,6 +715,13 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 	}
 	if p != nil && devicewire.IsSessionStart(method) && !nodeHas(info, nodeproto.StartIdempotency) && proto.KeyOfStart(params) != "" {
 		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(i18n.From(ctx), "assistant-tasks.start_replay_requires_update")}
+	}
+	if !nodeHas(info, nodeproto.VisitorCodex) && proto.VisitorCodexRequest(params) {
+		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: "This computer's Persona needs an update to run visitor sessions.", Data: json.RawMessage(`{"capability":"visitor_codex_v1"}`)}
+	}
+	if missing := proto.MissingVisitorCapability(info, params); missing != "" {
+		// An older node does not recognize the visitor mark and would run the session with the owner's local tools and memory.
+		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: "This computer's Persona needs an update to run visitor sessions.", Data: json.RawMessage(`{"capability":"` + missing + `"}`)}
 	}
 	if info.Version != "" && info.EngineHosts == nil && devicewire.IsSessionStart(method) && proto.StartHost(params) != "" {
 		// An older node ignores host and would start in its engine instead (#2576): refused, nothing started.
@@ -936,7 +951,7 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		return err
 	}
 	// A peer is reported online for the handshake before it has received its managed launcher catalog.
-	if method == assistantwire.DeviceLaunchersModels && launchersReady != nil {
+	if runsLauncher(method) && launchersReady != nil && m.awaitsCatalog(ctx, method, launchersReady) {
 		select {
 		case <-launchersReady:
 		case <-p.Done():
@@ -1004,6 +1019,7 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		}
 		defer releaseGate()
 	}
+	invoked = true
 	if dial, ok := params.(devicewire.PortDial); method == devicewire.MethodPortDial && ok && dial.ID != "" {
 		return m.callPortDial(ctx, p, dial, out)
 	}
@@ -1324,7 +1340,7 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		if full == nil {
 			if ask {
 				m.d.logf("[%s] a sessions.patch did not apply to the last list: asking the node for its whole list", m.cfg.ID)
-				m.queueNote(nodeproto.EventSessionsResync, json.RawMessage(`{}`))
+				m.requestWholeList(true)
 			}
 			return
 		}
@@ -1363,7 +1379,7 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			m.listBase.forget()
 		} else {
 			if incomplete {
-				m.listBase.forget()
+				m.listBase.lost() // the node writes whole lists until a complete one: no request is outstanding
 			} else {
 				m.listBase.take(list, raws, patched)
 			}
@@ -1657,7 +1673,7 @@ func (m *Machine) passOn(ctx context.Context, method string, params json.RawMess
 // others wrote into the computer's Agent sessions (assistantwire.MethodOwnerLines, #22405). A node sends it only to a
 // manager that asked for it; should one come all the same, it stops here.
 func managerOnly(method string) bool {
-	return method == assistantwire.MethodOwnerLines || method == assistantwire.NodeGoalWait || method == assistantwire.NodeTerminalReclaim
+	return method == assistantwire.NodeVisitorBind || method == assistantwire.MethodOwnerLines || method == assistantwire.NodeGoalWait || method == assistantwire.NodeTerminalReclaim
 }
 
 // machinePending: a question, plan or permission from this machine is waiting on the phone.
@@ -1721,4 +1737,38 @@ func legacyRunnerCount(info proto.NodeInfo, online bool) int {
 		}
 	}
 	return len(sessions)
+}
+
+// runsLauncher: method has the node run a launcher, or say what one is. A new node method that does either belongs
+// here, or in devicewire.LauncherParam when the node reads the name from `launcher` or `name`.
+func runsLauncher(method string) bool {
+	if devicewire.IsSessionStart(method) || devicewire.LauncherParam(method) != "" {
+		return true
+	}
+	switch method {
+	// These name a launcher too.
+	case "session.switch", "session.modes", "session.a2a.send", "panes.agent", "model.run", "launchers.show",
+		"launchers.repair", "assistant.content", "assistant.segment.check", "assistant.segment.prepare",
+		assistantwire.DeviceAssistantAnswerAgain, assistantwire.DeviceAssistantResumeTurn, assistantwire.DeviceChannelStart,
+		assistantwire.DeviceCLICapabilities, assistantwire.DeviceSkillInspect, "skills.list",
+		// These name none, and run or read the one on the session's record.
+		"session.a2a.wake", "session.fork", "session.skills", "assistant.compact", proto.ClaudeTakeoverPrepare, proto.ClaudeTakeoverCommit:
+		return true
+	}
+	return false
+}
+
+// awaitsCatalog: method waits until this connection has its launcher catalog (sent). Model discovery always does; the
+// others only where the computer has a launcher of its own CLI registered (#4406), which its node would run as its
+// shell launcher of the same name until told. That is asked only while the catalog is still on its way.
+func (m *Machine) awaitsCatalog(ctx context.Context, method string, sent <-chan struct{}) bool {
+	if method == assistantwire.DeviceLaunchersModels {
+		return true
+	}
+	select {
+	case <-sent:
+		return false
+	default:
+	}
+	return m.d.opts.LocalLaunchers != nil && m.d.opts.LocalLaunchers(ctx, m.cfg.ID)
 }

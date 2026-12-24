@@ -1,5 +1,23 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A cache keyed by a published snapshot's identity keeps every snapshot it still holds alive (#39834). The
+  archive publishes a new `*map` on every write, so a cache of eight entries held eight record maps and eight
+  projections of every machine's rows. Keep only the current snapshot and key entries by what callers share:
+  machines taking turns on one snapshot had kept replacing each other's single cached tail.
+  Measure retained heap across several generations with a fresh identity each time; one reused `&variable`
+  hides the leak.
+
+- Check quota against the model the relay will actually run (#38746). A refusal before the node write
+  must preserve the reset time in both the relay queue and the pending signals that need revalidation.
+  Match family limits against the launcher's cached aliases in both the last turn and shared health.
+  A managed model ID can omit its tier name (#39409).
+  Test a busy process too. It can otherwise accept the message using its previous model.
+
+- Test the Codex policy before the approval callback as well as the callback itself (#38497).
+  With a read-only sandbox and approvals disabled, Codex can reject an unannotated tool before the
+  node sees it. Exercise a real app-server with a local fixture and check both a permitted report and
+  an unrelated call. A grant on a dispatcher would cover every tool it can invoke.
+
 - An empty Codex start can have a thread ID before it has a rollout. Recording the owner after
   `assistant.send` returns can add `extension_discover` to the catalog. Check resumability before
   replacing that live process for a catalog change. Keep its original digest so an idle send after
@@ -193,6 +211,13 @@
   panicked dozens of unrelated tests. Read what the constructor needs where the manager starts (`main.go`, next to the
   real store) and pass it in through `Options` (`ModulesOff`, `docs/architecture/core-and-modules.md` "The switch").
 
+- Carry the capability alongside plan mode when replacing a worker (#36723). A bare plan mode requests read-only
+  execution. The same mode with an explicit workspace or full capability starts a plan that can proceed after approval.
+  Test both the node request and the saved capability. Checking only the initial mode misses a silent downgrade.
+- Check the final worker after a task handoff (#36579). The first start can carry the approved mode while a later
+  role dispatch silently starts another worker with its own defaults and an old worktree. Test the final task binding,
+  outgoing permission mode and directory together, including rework after a read-only review.
+
 - Claude Code's permission modes do not come from a runtime's optional capability list (#13233). `proto.Launcher.PermissionModes` is defined for non-Claude agents; applying a partial list to a Claude-compatible custom launcher drops an inherited bypass choice and silently returns the conversation to the profile's settings. Resolve the backend first: Claude accepts `proto.PermissionModes`, while a non-Claude runtime's declared list stays authoritative. Cover the manager's start params and a non-Claude control. Existing nonempty assistant profiles are not reseeded, so their `permissions.defaultMode` and unrelated settings survive node upgrades; pin that boundary with a real temporary profile rather than rewriting it to make a test pass.
 
 - Persist permission-mode provenance, not just the effective value (#13653). The same saved `auto` can be an inherited default or a deliberate choice, and those cannot be distinguished later from `AppMode` or a transcript. Carry the manager default separately from `permission_mode`, mark explicit choices, and test legacy resume, current-default resume, a live process and an explicit choice. Apply the manager default only to Claude Code resumes: another runtime declaring the same mode does not make its saved mode an inherited Claude value. Older peers omit the provenance fields and keep the old behavior.
@@ -227,7 +252,7 @@
 
 - A lookup that runs before a card is registered reads only what it needs, from memory (#22157). The generic-title resolver of #22103 checked a session's space policy through `s.session`, a full `session.get`; on a followed machine that also decorates the row with its unified state (deletion and archive ledgers, subagents, quiet marks under `tasks.quiet.mu`), so every card with a generic title waited on a publishing snapshot and the database, and the same #11572 fixture hung again even on a session-list hit. Policy checks read `fleetSessionRow` (the row, assistant flag and space `session.get` starts from) and ask the hub's device list only with the fleet off. The fixture's gate is the regression: fix the lookup, never the gate.
 
-- Moving temporary model outages to a durable manager retry must not swallow the node's other bounded recovery paths (#10444). Keep unavailable-model chains, recent transient 404s, safeguards refusals, gateway-quota recovery and tool-search resends on their existing contracts; only the outage classes owned by the new scheduler change. Tests of node-internal recovery can use a recoverable missing-model failure, while scheduled failure-fallback tests need a permanent error such as 401. Run the combined recovery tests after merging newer origin-attestation and delivery changes. Exercise the real hub interrupt and owner-message paths too: a direct `UserStopped` test misses a hub that notifies only Assistant, and `/exit` or `/quit` starts no turn that could cancel the wake.
+- Moving temporary model outages to a durable manager retry must not swallow the node's other bounded recovery paths (#10444). Keep unavailable-model chains, recent transient 404s, gateway-quota recovery and tool-search resends on their existing contracts (a safeguards refusal ends the turn and is never resent); only the outage classes owned by the new scheduler change. Tests of node-internal recovery can use a recoverable missing-model failure, while scheduled failure-fallback tests need a permanent error such as 401. Run the combined recovery tests after merging newer origin-attestation and delivery changes. Exercise the real hub interrupt and owner-message paths too: a direct `UserStopped` test misses a hub that notifies only Assistant, and `/exit` or `/quit` starts no turn that could cancel the wake.
 
 - Negotiate external runtime supervision policy explicitly, and isolate per-session rule layers outside `~/.persona/assistant` (#11173). Hardcoding `SourceKind == SourceRuntime` as unsupported blocks capable runtimes like Antigravity CLI, while dropping the guard or concatenating `supervision_instructions` into user message text weakens compaction durability and role isolation (#10338, #11121). Gate policy delivery on explicit `caps.supervision_policy` / `capabilities.supervision_policy` (defaulting absent or unknown to unsupported so DSH and older runtimes keep exact fail-closed behavior). On `agy acp`, verify append vs. replace semantics empirically before choosing a channel: `_meta.antigravity.systemPrompt.append` accumulates across `session/resume` calls and cannot be cleared on demotion, whereas per-session managed directories under `<agyDir>/persona-supervision/<rawId>` passed via `additionalDirectories` load into `<user_rules>` on every turn, reflect atomic edits and deletions on the next turn, leave shared `~/.persona/assistant/AGENTS.md` untouched, keep concurrent ordinary chats isolated, and fail closed with `assistant_supervision_runtime` when ACP lacks `additionalDirectories`, disk writes fail, or policy exceeds the two-file 48,000-byte (`AGENTS.md` + `GEMINI.md`) cap.
 
@@ -1088,6 +1113,20 @@ only owner, as for Claude. The node words the refusal with the row's background 
 through `session.queue.send_now` with `stop_background` (agy stops its background commands with it); the runtime's
 queue stays. A message already answered `queued` stays queued, and Send now asks before stopping anything.
 
+## A refusal that does not say "not delivered" is retried as if it might have gone in (#36759)
+
+After native Antigravity on a computer switched from OAuth to an API key, every conversation made under OAuth refused
+each message with `channel_required` (#36259), and relays to them were retried every 20 seconds for a day. The runtime
+raised the refusal without `delivered`. The node's send-once ledger (`sessionexec.Deliveries`) turns any error that
+does not say `delivered: "none"` into `delivered: "unknown"` and keeps that answer for the relay's `once_id` for
+30 minutes, so the manager read it as in doubt (`ReplyInDoubt`): it looked for the line three times, sent again, got
+the kept answer back in milliseconds, and started over. In-doubt tries tell nobody, the queue head never left, and the
+messages behind it waited. A runtime refusal raised before anything reached the model must say so
+(`delivered: "none"`), and `retryable: false` when sending again cannot help; such an input also leaves the runtime's
+own queue instead of being parked at its head. The manager then handles it once as a refusal for good: the head leaves
+and its sender is told. Refuse the whole backlog that would fail the same way at once, not one turn setup per input: a
+conversation with 103 queued inputs, worked through one setup each, ran the runtime out of heap three times (#37348).
+
 ## A failed input can leave an idle recipient waiting (#30212)
 
 A prepared segment needs the public conversation's role and launch settings before its first input.
@@ -1749,6 +1788,12 @@ message with a picture is still refused: the node gives that line no client mess
 words, so nothing vouches for a picture on it. Before writing what a provenance gate accepts, trace each kind of
 message to the record that vouches for it (here `humanSends.has` refuses an empty id) and test the ones it refuses.
 
+The node also probes the tool catalog while the manager waits for `assistant.send` to return. Reading only the
+persisted origin omitted `extension_discover` for the owner, while reading only the machine's start count advertised
+`home_terminal_read` to routine runs. The outward-reader check also withheld `page` and `web_publish` until the owner
+origin was saved. Compare full catalogs on both sides of the origin write with these features enabled. The listing uses
+the matched start's origin and space while calls still use their own authorization checks.
+
 ## A record naming a machine is not a copy on that machine (#25091)
 
 #24554 ranked competing projections of one assistant conversation and hid the weaker copies from the published list,
@@ -2005,3 +2050,25 @@ A real sign-in attempt through ego lite ran into four walls in a row:
   inherit the caller's environment. The value has to go in on the script's stdin (`docs/extensions/secret-providers.md`,
   "The hand-off to one Agent run"). `secret_env` also refuses values under 16 bytes, so an account name goes in the prompt
   (#30248, #30256).
+
+## A predicate over a whole tool list must not ask the manager per tool (2026-12-23, #39437)
+
+- `ExtensionAssistantTool`, `ToolAccess` and the other by-name questions to the extension manager look cheap, but each one
+  resolves every offer: it walks the registry and rebuilds the assistant's own tool list, which reads settings from the
+  database. Asked inside a loop over the listed tools, one discovery costs a full rebuild and a query per tool. A few
+  sessions listing at once then saturate the database pool, and tool discovery times out for every runtime.
+- A pass over a list takes one snapshot (`exttools.OfferSource`) and answers each name from it. By-name questions are for
+  a single call. A snapshot also decides the whole list on one installation, so a reinstall in the middle cannot mix two.
+- A fake that answers from a map hides this. `exttoolstest.RequireOneResolution` counts the resolutions; run it on the
+  real manager and add each new whole-list pass to it.
+
+## "todo state changed" can be a refused transition, not a lost race (2026-12-24, #40038)
+
+- `db.ErrTodoStateConflict` has two sources: a row that moved since it was read, and a step the state table
+  (`assistant/todo/state/transition.go`) does not have. Only the first is worth another try. A failed start was dropped
+  for as long as its to-do was parked, because no waiting state led to `start_failed`, and the log read like a race.
+  Reproduce with the to-do at rest before you add a retry around the write.
+- An outcome that is true whatever the to-do does meanwhile (a start failed) needs a step from every open state. When
+  you add an execution state, decide that step for it too.
+- Two tools that refuse and name each other need one rule that both read (`startfailure.NextStep`), and a test over the
+  states rather than over the messages.

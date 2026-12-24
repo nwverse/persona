@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/quotaroute"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -25,17 +26,33 @@ type taskAttemptResult struct {
 }
 
 func (c *Component) finishFailure(result taskAttemptResult) (proto.Session, error) {
+	if result.prepareFactsOnFail {
+		factsCtx, cancelFacts := context.WithTimeout(db.Background(context.Background()), routineFactsTimeout)
+		c.prepareRoutineFacts(factsCtx, &result.task, result.run.At, nil)
+		cancelFacts()
+	}
 	ctx, cancel := context.WithTimeout(db.Background(context.Background()), 30*time.Second)
 	defer cancel()
-	if result.prepareFactsOnFail {
-		c.prepareRoutineFacts(ctx, &result.task, result.run.At, nil)
-	}
 	return c.failTaskRun(ctx, result.task, result.run, result.err, result.unknown)
 }
 
 func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool, transientAttempt int, dispatch *scheduledDispatchTracker) taskAttemptResult {
+	if t.owned() {
+		return c.runOwnedSlotOnce(t, due, now, manual, retried, dispatch)
+	}
+	if t.scriptMode() {
+		return c.runScriptTaskOnce(t, due, now, manual, retried, dispatch)
+	}
+	if !t.agentMode() {
+		return taskAttemptResult{task: t, err: errUnsupportedTaskMode, handled: true}
+	}
 	policy := taskExecutionPolicyOf(c.host.Hello(context.Background()))
 	ctx := devicewire.WithTaskExecutionWait(devicewire.WithTaskExecutionEvidence(dispatch.ctx))
+	workload := quotaroute.WorkloadBackgroundRoutine
+	if manual {
+		workload = quotaroute.WorkloadInteractiveMain
+	}
+	ctx = models.WithGuardrailWorkload(ctx, workload)
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute+policy.wait)
 	defer cancel()
 	loc := c.host.Location(ctx)
@@ -52,6 +69,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		return taskAttemptResult{err: c.SkipRun(run, ErrTaskBusy), handled: true}
 	}
 	defer c.sched.End(t.ID)
+	dispatched := t
 	fallback, fallbackFrom := t.fallback, t.fallbackFrom
 	t, model, err := c.taskRunSnapshot(ctx, t, fallback)
 	// Capture dispatch-time NoticeOrigin before launcher fallback clears t.SessionID so a main-targeted task
@@ -74,6 +92,17 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		// Task/model admission precedes normal fact preparation; its failure still needs this run's fixed facts.
 		return taskAttemptResult{task: t, run: run, err: err, prepareFactsOnFail: true}
 	}
+	if block := c.taskGuardrailBlock(ctx, t, model, manual); block != nil {
+		if t.Repeat == RepeatOnce && !manual {
+			if holdErr := c.holdGuardrailOneOff(ctx, dispatched, block.GuardrailRetryAt()); holdErr == nil {
+				return taskAttemptResult{task: t, run: run, handled: true}
+			} else {
+				c.host.Logf("task %s: hold a guardrail-blocked one-off: %v", t.ID, holdErr)
+			}
+		}
+		c.skipGuardrailRun(run, block.QuotaNote)
+		return taskAttemptResult{task: t, run: run, handled: true}
+	}
 	briefingSnapshot := t
 	if t.PageID != "" {
 		t.SessionID = ""
@@ -92,6 +121,11 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	// A retry continues a run that was already admitted. A one-off follow-up must never be condition-skipped.
 	hasRunIf := !manual && !retried && t.Repeat != RepeatOnce && t.RunIf != nil
 	if hasRunIf {
+		if dispatch.definition != "" {
+			if err := dispatch.check(ctx); err != nil {
+				return taskAttemptResult{task: t, run: run, err: err, handled: true}
+			}
+		}
 		checkTask := t
 		if checkTask.startsFresh() || (checkTask.SessionID != "" && !checkTask.PushesOnlyAsked() && c.quietConversation(ctx, checkTask.SessionID)) {
 			checkTask.SessionID = ""
@@ -114,6 +148,11 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		}
 		pageHeader := t.PageHeader
 		t, model = refreshed, refreshedModel
+		if block := c.taskGuardrailBlock(ctx, t, model, manual); block != nil {
+			run.Kind, run.Title, run.SpaceAtRun = t.Kind(), t.Label(), new(t.Space)
+			c.skipGuardrailRun(run, block.QuotaNote)
+			return taskAttemptResult{task: t, run: run, handled: true}
+		}
 		run.NoticeOrigin = failureNoticeOrigin{MachineID: t.MachineID, SessionID: t.SessionID}
 		run.NoticeOriginSet = true
 		run.Push = freezePushMode(t.Push)
@@ -130,7 +169,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		}
 	}
 	legacyExecution := policy.legacyFallback && t.SessionID == "" && t.Space == "" && t.StartGrant == nil &&
-		t.ExecutionMachineID == "" && t.Cwd == "" && model.override == (assistantwire.ModelBinding{})
+		t.ExecutionMachineID == "" && t.Cwd == "" && model.override == (assistantwire.ModelBinding{}) && !model.hasDefaultOverride()
 	fresh := t.startsFresh()
 	if fresh {
 		// Override the destination only for this dispatch. Keeping the origin on the saved task
@@ -148,14 +187,20 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			return taskAttemptResult{err: c.SkipRun(run, err), handled: true}
 		}
 	}
+	factsCtx, cancelFacts := context.WithTimeout(ctx, routineFactsTimeout)
 	var skipQuiet func() bool
 	if !hasRunIf {
-		skipQuiet = c.quietBriefingPreflight(ctx, t, run, loc)
+		skipQuiet = c.quietBriefingPreflight(factsCtx, t, run, loc)
 	}
 	if dispatch.briefingAt.IsZero() {
 		dispatch.briefingAt = time.Now()
 	}
-	if c.prepareRoutineFacts(ctx, &t, dispatch.briefingAt, skipQuiet) {
+	skipped := c.prepareRoutineFacts(factsCtx, &t, dispatch.briefingAt, skipQuiet)
+	if factsCtx.Err() != nil && ctx.Err() == nil {
+		c.host.Logf("task %s: routine facts exceeded budget (%s): %v", t.ID, routineFactsTimeout, factsCtx.Err())
+	}
+	cancelFacts()
+	if skipped {
 		return taskAttemptResult{handled: true}
 	}
 	if t.TodoID != "" && t.Repeat != RepeatOnce {
@@ -187,6 +232,9 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		t.kbDir = knowledgeDir // the hint names where the knowledge base is, not the default
 	}
 	t.WakeText = c.TaskWakeText(ctx, t) // what answered in the chat it waited on (schedule_wake_on.go)
+	if taskSpaceDisabled(c.host, t) {
+		return taskAttemptResult{task: t, run: run, err: errTaskSpaceDisabled}
+	}
 	t, workout, err := c.host.PrepareWorkoutRun(ctx, t)
 	defer workout.Release()
 	// Allocate before delivery so even identical consecutive prompts can be distinguished.
@@ -205,6 +253,11 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	// retry: it goes on in the round's conversation, which has its earlier work, and its plans ask.
 	clean := t.SessionID == "" && !retried && t.GrantEligible() && t.LiveGrant(t.RunGrantBasis) != nil
 	if fallback != nil && !workout.UsesOngoingChat() {
+		t.SessionID = ""
+	}
+	if fallback == nil && t.HealthWorkoutReport() && t.SessionID != "" && (t.Tier != "" || model.override != (assistantwire.ModelBinding{}) || model.hasDefaultOverride()) &&
+		!c.workoutSessionMatchesBinding(ctx, t.MachineID, t.SessionID, model.effective) {
+		run.ConversationReason = "execution_changed"
 		t.SessionID = ""
 	}
 	if t.SessionID != "" {
@@ -283,7 +336,19 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	}
 	machine := c.TaskMachine(ctx, t)
 	binding := model.effective
-	if machine != "" && machine == c.host.SettingsMachineID(ctx) && t.SessionID == "" && t.Tier == "" && model.override == (assistantwire.ModelBinding{}) {
+	if t.SessionID == "" && t.Tier == "" && model.override == (assistantwire.ModelBinding{}) && !model.hasDefaultRouteOverride() {
+		// Recover only an inherited default at dispatch, never an explicit task model or a source conversation.
+		resolved, err := c.recoverUnlistedTaskDefault(ctx, machine, binding)
+		if err != nil {
+			return taskAttemptResult{task: t, run: run, err: err}
+		}
+		if resolved != binding {
+			// A substitute is temporary and must not use the grant or legacy compatibility of the usual route.
+			clean, legacyExecution, t.RunGrantBasis = false, false, ""
+		}
+		binding = resolved
+	}
+	if machine != "" && machine == c.host.SettingsMachineID(ctx) && t.SessionID == "" && t.Tier == "" && model.override == (assistantwire.ModelBinding{}) && !model.hasDefaultRouteOverride() {
 		// Recover only an inherited launcher at dispatch, not when reading settings or continuing a source chat.
 		resolved, err := c.recoverTaskLauncher(ctx, machine, binding)
 		if err != nil {

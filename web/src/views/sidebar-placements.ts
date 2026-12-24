@@ -19,11 +19,16 @@ import type {
 } from "../lib/ui-placements-wire";
 
 export type SidebarHeaderVariant = "icon" | "icon-label";
+export type SidebarConversationVariant = "three-column" | "default" | "compact";
 export type SidebarSpacesVariant = "icon-label" | "icon" | "icon-badge";
 export type SidebarUsageVariant = "summary" | "compact" | "icon";
 
 export function normalizeSidebarHeaderVariant(variant?: string): SidebarHeaderVariant {
   return variant === "icon-label" ? "icon-label" : "icon";
+}
+
+export function normalizeSidebarConversationVariant(variant?: string): SidebarConversationVariant {
+  return variant === "three-column" || variant === "compact" ? variant : "default";
 }
 
 export function normalizeSidebarSpacesVariant(variant?: string): SidebarSpacesVariant {
@@ -55,6 +60,7 @@ export const NAV_CONVERSATION_WAITING_SECTION = "core/navigation.conversation-wa
 export const NAV_CONVERSATION_RECENT_SECTION = "core/navigation.conversation-recent-section" satisfies WebUIPlacementEntryID;
 export const NAV_CONVERSATION_DIRECTION_TODOS = "core/navigation.conversation-direction-todos" satisfies WebUIPlacementEntryID;
 export const NAV_CONVERSATION_DIRECTION_DETAILS = "core/navigation.conversation-direction-details" satisfies WebUIPlacementEntryID;
+export const NAV_CONVERSATION_CREATE_DIRECTION = "core/navigation.conversation-create-direction" satisfies WebUIPlacementEntryID;
 
 type RowDecorationID = Extract<ShellContribution, {
   role: "row-decoration"; region: typeof SIDEBAR_CONVERSATIONS_REGION;
@@ -105,11 +111,12 @@ export const sidebarConversationsPlacementBinding = {
     [NAV_CONVERSATION_DIRECTION_TODOS]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [NAV_CONVERSATION_DIRECTION_DETAILS]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [NAV_CONVERSATION_ROW_TODO_TAG]: { defaultVisibility: "pinned" as UIPlacementVisibility },
-    [NAV_CONVERSATION_ROW_MACHINE]: { defaultVisibility: "pinned" as UIPlacementVisibility },
+    [NAV_CONVERSATION_ROW_MACHINE]: { defaultVisibility: "hidden" as UIPlacementVisibility },
     [NAV_CONVERSATION_ROW_ORIGIN]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [NAV_CONVERSATION_ROW_TIMESTAMP]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [NAV_CONVERSATION_ROW_SECONDARY_HINTS]: { defaultVisibility: "pinned" as UIPlacementVisibility },
-    [NAV_CONVERSATION_ROW_DIRECTION_BADGE]: { defaultVisibility: "hidden" as UIPlacementVisibility },
+    [NAV_CONVERSATION_ROW_DIRECTION_BADGE]: { defaultVisibility: "pinned" as UIPlacementVisibility },
+    [NAV_CONVERSATION_CREATE_DIRECTION]: { defaultVisibility: "hidden" as UIPlacementVisibility },
   },
 } as const;
 
@@ -308,11 +315,14 @@ export interface ProjectedSidebarConversations {
   showRecentSection: boolean;
   showDirectionTodos: boolean;
   showDirectionDetails: boolean;
+  showCreateDirection: boolean;
   rowDisplay: SidebarRowDisplayPrefs;
   /** Effective Recent conversations count (`MAX_SAFE_INTEGER` when placement limit is `0`). */
   recentLimit: number;
   /** Raw projected placement limit when available (`undefined` if unconfigured). */
   limit?: number;
+  /** Effective sidebar conversation layout style (`"default"` until initialized or opted into `"three-column"` / `"compact"`). */
+  variant: SidebarConversationVariant;
   /** Effective scoped list indentation in 4px units and alignment anchor. */
   indent: SidebarConversationIndent;
 }
@@ -331,8 +341,10 @@ export const DEFAULT_SIDEBAR_CONVERSATIONS: ProjectedSidebarConversations = {
   showRecentSection: true,
   showDirectionTodos: true,
   showDirectionDetails: true,
+  showCreateDirection: false,
   rowDisplay: DEFAULT_ROW_DISPLAY,
   recentLimit: RECENT_DEFAULT,
+  variant: "default",
   indent: DEFAULT_SIDEBAR_CONVERSATION_INDENT,
 };
 
@@ -374,23 +386,25 @@ export function projectSidebarConversations(
     showCreate: actions.includes(NAV_CONVERSATION_CREATE),
     showStatusCounts: on(NAV_CONVERSATION_STATUS_COUNTS),
     showHoverCard: on(NAV_CONVERSATION_HOVER_CARD),
-    showViewAll: on(NAV_CONVERSATION_VIEW_ALL),
+    showViewAll: visById.get(NAV_CONVERSATION_VIEW_ALL) !== "hidden",
     showPinnedSection: on(NAV_CONVERSATION_PINNED_SECTION),
     showTagGroups: on(NAV_CONVERSATION_TAG_GROUPS),
     showWaitingSection: on(NAV_CONVERSATION_WAITING_SECTION),
     showRecentSection: on(NAV_CONVERSATION_RECENT_SECTION),
     showDirectionTodos: on(NAV_CONVERSATION_DIRECTION_TODOS),
     showDirectionDetails: on(NAV_CONVERSATION_DIRECTION_DETAILS),
+    showCreateDirection: visById.get(NAV_CONVERSATION_CREATE_DIRECTION) === "pinned",
     rowDisplay: {
       todoTag: on(NAV_CONVERSATION_ROW_TODO_TAG),
-      directionBadge: pinnedOnly(NAV_CONVERSATION_ROW_DIRECTION_BADGE),
-      machineBadge: on(NAV_CONVERSATION_ROW_MACHINE),
+      directionBadge: on(NAV_CONVERSATION_ROW_DIRECTION_BADGE),
+      machineBadge: pinnedOnly(NAV_CONVERSATION_ROW_MACHINE),
       originMark: on(NAV_CONVERSATION_ROW_ORIGIN),
       timestamp: on(NAV_CONVERSATION_ROW_TIMESTAMP),
       secondaryHints: on(NAV_CONVERSATION_ROW_SECONDARY_HINTS),
     },
     recentLimit: limit === 0 ? Number.MAX_SAFE_INTEGER : limit ?? defaultLimit,
     limit,
+    variant: normalizeSidebarConversationVariant(bucket.variant),
     indent: resolveSidebarConversationIndent(bucket.indent, choice),
   };
 }

@@ -19,6 +19,24 @@ func SpaceRow(space, cwd string) bool {
 	return space != "" || identity.InSpace(cwd)
 }
 
+// WithoutSpaces is list without the spaces' conversations (SpaceSession), list itself when it has none. list is not changed.
+func WithoutSpaces(list []proto.Session) []proto.Session {
+	for i := range list {
+		if !SpaceSession(&list[i]) {
+			continue
+		}
+		out := make([]proto.Session, i, len(list)-1)
+		copy(out, list[:i])
+		for j := i + 1; j < len(list); j++ {
+			if !SpaceSession(&list[j]) {
+				out = append(out, list[j])
+			}
+		}
+		return out
+	}
+	return list
+}
+
 // IndexedRow is row's item in the paged index (row stamped with manager when stamp), folded under (rootMachine, root)
 // ("" for none; empty rootMachine means mid, Fold.Root / RootMachine), raw its encoding and indexed what the index
 // holds under id (the zero Item for none). When indexed's Full is raw with the same pane_source, its Summary is what
@@ -134,6 +152,8 @@ func IndexedFold(mid string, row *proto.Session, root, rootMachine, todo string,
 		Root: root, RootMachine: rootMachine, State: row.FoldedState(), Todo: todo,
 		BackgroundUnread:    row.BackgroundUnread(),
 		BackgroundUnreadSet: row.State == proto.StateUnread && row.Hierarchy != nil && row.Hierarchy.BackgroundUnread != proto.BoolUnset,
+		ListedInAgents:      row.IsListedInAgents(),
+		HiddenInAgents:      row.IsHiddenInAgents(),
 		BackgroundWaiting:   row.BackgroundWaiting && kids.Working == 0 && kids.NeedsYou == 0,
 	}
 	if kids.Total > 0 && localKids.Total < kids.Total {

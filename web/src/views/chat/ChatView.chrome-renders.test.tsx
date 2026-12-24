@@ -68,6 +68,7 @@ import { closePanel, getPanel, openPanel } from "../../lib/panel";
 import { currentPlatform } from "../../lib/shortcuts";
 import { useShortcuts } from "../../lib/use-shortcuts";
 import { ITEM_COALESCE_MS } from "../../lib/item-coalescer";
+import { forgetSharedConversationStates } from "../../lib/conversation-switch";
 import { withContexts } from "../../lib/context-xml";
 import { inlineBody } from "../../lib/inline-message";
 import { skillContext } from "../../lib/skill-mentions";
@@ -78,6 +79,7 @@ import type { Interaction, Item, Machine, Session } from "../../lib/types";
 import type { Todo } from "../../lib/todos";
 import { t } from "../../i18n";
 import { ChatView } from "../shell/chat/ChatView";
+import { DIRECTION_CLEAR_FEATURE } from "./useDirectionClear";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -103,9 +105,12 @@ let fetcher: ReturnType<typeof vi.fn<(url: string, init?: RequestInit) => Promis
 // An agent's header loads its compare menu lazily (ChatView: import("../../lib/compare-runs")) and finished replies
 // load their bar lazily (MessageActions: import("../shell/chat/ReplyBar")), each drawing again when it arrives. Loaded here first,
 // neither arrives mid-test under a full parallel run and counts as a render caused by pushes or turn transitions.
+// Stop sends its request through a lazily loaded module (ChatView: import("../../../lib/interrupt-agent"), #39367); loaded
+// here, the first Stop's POST goes out inside its own test, not into the next test's fetch.
 beforeAll(async () => {
   await import("../../lib/compare-runs");
   await import("../shell/chat/ReplyBar");
+  await import("../../lib/interrupt-agent");
 });
 
 beforeEach(() => {
@@ -325,6 +330,40 @@ it("counts the cards behind the decision on the row that swaps them (#24301)", a
   expect(swap()!.textContent).toContain(t("chat-interactions.pending", { count: 2 }));
 });
 
+it("leaves a card its task's supervisor holds out of the count on the row that swaps them (#38758)", async () => {
+  const round = "2026-11-24T09:00:00Z";
+  const task: Todo = {
+    id: "task3", title: "Release checks", created_at: round, updated_at: round,
+    agents: [{ machine_id: "mac", session_id: "s1", linked_at: round }],
+    ask: { outcome: "decide", asked_at: round, verdict: "Needs your decision", question: "How should the release proceed?",
+      options: [{ label: "Try a staged rollout", leads_to: "" }, { label: "Wait for verification", leads_to: "" }] },
+  };
+  const fallback = fetcher.getMockImplementation() as typeof fetch;
+  fetcher.mockImplementation(async (url: string, init?: RequestInit) => {
+    const path = new URL(String(url), location.origin).pathname;
+    return path.endsWith("/todos") ? Response.json({ todos: [task] }) : fallback(url, init);
+  });
+  const card = (id: string, question: string) => ({
+    id, machine_id: "mac", session_id: "s1", kind: "screen", screen: ` ${question}\n ❯ 1. Yes\n   2. No`,
+    dialog: { question, rev: id, options: [{ key: "1", label: "Yes" }, { key: "2", label: "No" }] },
+  }) as Interaction;
+  const swap = () => host.querySelector<HTMLButtonElement>("[data-chat-dock-above] [data-chat-cards-fold]");
+  const swapped = async (interactions: Interaction[]) => {
+    Object.assign(getState(), { interactions });
+    await open(<ChatView mid="mac" sid="s1" inPage />, row({ todo: { id: task.id, title: task.title }, status: "needs_you", state: "needs_you" }));
+    await act(async () => { await refreshTodos(); await import("../assistant/TaskDecision"); });
+    await vi.waitFor(() => expect(swap()).not.toBeNull());
+    await act(async () => { swap()!.click(); });
+    await vi.waitFor(() => expect(swap()!.textContent).toContain("Overwrite the file?"));
+    return swap()!;
+  };
+  const held = { ...card("scr_mac_s1_b", "Overwrite the file?"), delegating: true };
+  // one of the user's and one held behind the decision: one, not two
+  const mixed = await swapped([card("scr_mac_s1_a", "Do you want to proceed?"), held]);
+  expect(mixed.textContent).toContain(t("chat-interactions.pending", { count: 1 }));
+  expect(mixed.querySelector("[data-fold-needs]")).not.toBeNull();
+});
+
 it("a completed task remains a labelled, clickable owner, not a prompt to link it again", async () => {
   const router = await import("../../lib/router");
   const navigate = vi.spyOn(router, "navigate").mockImplementation(() => {});
@@ -370,17 +409,28 @@ it("active task ownership suppresses a stale completed association", async () =>
   expect(host.querySelector("[data-completed-todo]")).toBeNull();
 });
 
-it("a stopped closed-task session says why and does not promise it can receive messages", async () => {
-  const reason = "Stopped because its to-do was closed. Resume from the terminal to continue.";
+it("a stopped resumable closed-task session keeps the standard composer and non-resumable closed-task session stays read-only", async () => {
   act(() => applyCompleteSessions([row({
-    status: "offline", state: "offline", read_only_reason: reason,
+    status: "offline", state: "offline",
     capabilities: { read: true, terminal: true },
     completed_todo: { id: "done-task", title: "Disposable task", cancelled: true },
   })]));
   act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
   await act(async () => { await vi.dynamicImportSettled(); });
   for (let i = 0; i < 6; i++) await settle();
-  expect(host.querySelector("[data-stopped-agent]")?.textContent).toContain(reason);
+  expect(host.querySelector("[data-stopped-agent]")).toBeNull();
+  expect(host.querySelector("[data-completed-todo]")?.textContent).toContain(t("chat-closed.continue"));
+  expect(host.querySelector("textarea")).not.toBeNull();
+
+  const reason = "The terminal is no longer available.";
+  act(() => applyCompleteSessions([row({
+    status: "offline", state: "offline", read_only_reason: reason,
+    capabilities: { read: true, terminal: false },
+    completed_todo: { id: "done-task", title: "Disposable task", cancelled: true },
+  })]));
+  await act(async () => { await vi.dynamicImportSettled(); });
+  for (let i = 0; i < 6; i++) await settle();
+  expect(host.querySelector("[data-readonly-agent-line]")?.textContent).toContain(reason);
   expect(host.querySelector("[data-completed-todo]")?.textContent).not.toContain(t("chat-closed.continue"));
   expect(host.querySelector("textarea")).toBeNull();
 });
@@ -408,6 +458,29 @@ it("an agent's page: pushed items leave its header and composer alone, a session
   await settle();
   expect(renders.info).toBeGreaterThan(0);
   expect(renders.modes).toBeGreaterThan(0);
+});
+
+it("an available direction clear leaves the header memoized through transcript pushes", async () => {
+  forgetSharedConversationStates();
+  const session = row({ assistant: true });
+  getState().assistant = { machine_id: "mac", launcher: "agy", main: "main-chat", leaders: ["s1"], conversations: [session] };
+  getState().features = [DIRECTION_CLEAR_FEATURE];
+  const fallback = fetcher.getMockImplementation() as typeof fetch;
+  fetcher.mockImplementation((url: string, init?: RequestInit) => {
+    if (url.endsWith("/segments?machine_id=mac")) {
+      return Promise.resolve(Response.json({ direction_clear: true, epoch: 2 }));
+    }
+    return fallback(url, init);
+  });
+  await open(<ChatView mid="mac" sid="s1" assistant />, session);
+  expect(fetcher.mock.calls.some(([url]) => url.endsWith("/segments?machine_id=mac"))).toBe(true);
+  await act(async () => { await vi.dynamicImportSettled(); });
+  await settle();
+  zero();
+
+  for (let seq = 1; seq <= 3; seq++) await push(seq);
+  await vi.waitFor(() => expect(host.textContent).toContain("row 3"));
+  expect(renders.info).toBe(0);
 });
 
 it("a pushed reply renders its own words once, mounting them fading, and no other words", async () => {

@@ -21,7 +21,7 @@ import (
 
 // Host is what the notifications log takes from the rest of the assistant: the platform's base and routes, and what
 // it asks of the other parts, each in its own words (docs/server/architecture.md "The assistant root package"). The
-// root's notifylog_wire.go implements it.
+// kernel/assembly notifications-log adapter implements it.
 type Host interface {
 	platform.Base
 	platform.Routes
@@ -42,8 +42,8 @@ type Host interface {
 }
 
 // Component is the notifications log on a Host, with the state the Service held before the move. The log's lock and
-// its records stay the root's (notifylog_wire.go): the root's delivery follow-ups, owner quotes and snapshot read
-// take the same lock, the follow-ups mark the records in place, and a test of the to-do lane reads the records there.
+// its records stay the root's (push_delivery_followup.go): the root's delivery follow-ups, owner quotes and
+// snapshot read take the same lock, the follow-ups mark the records in place, and a test of the to-do lane reads the records there.
 // New is handed both.
 type Component struct {
 	host  Host
@@ -59,6 +59,9 @@ type Component struct {
 	claims map[string]bool
 	// pendingFailures are push.delivery_failed events that came before their record (pendingDeliveryFailureMaxAge).
 	pendingFailures map[string]pendingDeliveryFailure
+	// pendingOutbox holds final replay outcomes that arrived before their notification record.
+	pendingOutbox map[string]pendingOutboxResult
+	outboxDirty   bool // an updated receipt still needs a successful ledger write
 	// view is the log as of its last change, for readers that must not wait on mu while a Postgres write holds it
 	// (View). nil until the log has been read once.
 	view atomic.Pointer[notificationView]

@@ -40,7 +40,7 @@ The Inbox is the busiest single domain on every side, and most of its changes al
   hook (1045); `assistant/bus.go` the needs-you tell after each handshake (292-298) and the dispatch to `inboxRequest`
   (696); `assistant/tools.go` five names in `toolNames` (38-39) and five `runTool` cases (221-230); `extwire/scopes.go`
   the 31 Inbox scope entries (22-52); `assistant/handler.go` four Inbox methods on `Handler` (99-105), called only from
-  `assistant/inbox_bus.go`.
+  `assistant/inbox_hub.go`.
 - **Ten files outside the Inbox core** (`inbox*.go` less the task bridge's files) **reach its in-memory state**
   (`inboxBook`, `s.inbox`). Five write no item: `assistant/context.go` (`followingInboxItems`, 529-532),
   `assistant/tasks_draft_decisions.go` (88-89, 111-118), `assistant/service.go` (350), and through `b := &s.inbox`
@@ -97,7 +97,7 @@ a communication center. "Inbox" is the user-facing Inbox, not #7563's durable in
   AppInbox calls. No step moves their code, so `docs/design/proposals/inbox-sources-migration.md` ("Order") goes on as
   designed: the issues of P1-P5, M1 and M2 are closed; M3 (Lark) and M4 (mail) remain.
 - **The hub**, which no step changes. It relays the routes, merges, pages and localizes lists, merges deltas, caches
-  answers, and keeps reply and hand-off receipts and the roster's needs-you count. `hub/bus_forward.go` picks Inbox
+  answers, and keeps reply and hand-off receipts and the roster's needs-you count. `hub/bus_broadcast.go` picks Inbox
   answers by path (`strings.HasPrefix(r.URL.Path, "/api/v1/inbox")` at 245, with `/api/v1/translate` beside it);
   comments in `hub/inbox_answers.go`, `hub/inbox_delta.go` and `hub/inbox_forms.go` name it. The answer-only regexes in
   `hub/devicetokens.go` are a security boundary and stay hand-edited.
@@ -380,7 +380,7 @@ repository and the facade; and the client steps wait for the client domain guard
   open PRs add: `inbox_replay` (#6539), `message_send` (#9782, described there, staying in `toolNames` at S5) and
   #4512's three scopes. Two open PRs add files that reach the book, allowed apart with their counts until they land or
   close: `outbound_messages.go` (#9782, a reader) and `tasks_inbox_existing.go` (#9744, the bridge's). In
-  `server/internal/assistant/inbox_listed_keys_test.go`, `TestListedKeys` fills every exported field by reflection and
+  `server/internal/assistant/inboxread/integration/inbox_listed_keys_test.go`, `TestListedKeys` fills every exported field by reflection and
   pins the 43 key paths `listed()` leaves out, with `tier_was` (#4512) and `reply_approval` (#9790, #10580, #10587)
   added ahead of their PRs. `inbox_every_block` follows `inbox_list` in `spec/fixtures/wire/inbox.json`, whose bytes
   stay unchanged, and Android's `WireFixturesTest` decodes it. Deferred: the agreement test with `hub/devicetokens.go`,
@@ -390,7 +390,7 @@ repository and the facade; and the client steps wait for the client domain guard
 
 ### S3. Seams in quiet files
 - **Change:** pure moves in package assistant, in files no open PR touches. `clipRunesTo`
-  (`assistant/inbox_merge.go:50`, also used by the urgent-call files) and `cardLocks` (`assistant/inbox_bus.go:144`,
+  (`assistant/inbox_merge.go:50`, also used by the urgent-call files) and `cardLocks` (`assistant/inbox_hub.go`,
   also used by `assistant/tasks.go`) move to neutral files. The Inbox half of `assistant/extension_context.go`
   (`inboxExtensionCache`, `inboxExtensionContext`) moves to an inbox-prefixed file; `projectExtensionContext` stays for
   `assistant/todo_outcome.go:542`. `assistant/tasks_draft_decisions.go` reads the book through the first two Reader

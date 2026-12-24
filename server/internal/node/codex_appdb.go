@@ -2,16 +2,14 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 	"io"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/appdb"
-	cdxdesktop "github.com/nwverse/persona/server/internal/agentexec/codex/codexdesktop"
-	"github.com/nwverse/persona/server/internal/node/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sqlitecli"
 )
@@ -73,22 +71,15 @@ func (t codexAppThread) origin() codexOrigin {
 }
 
 func (t codexAppThread) computeOrigin() codexOrigin {
-	ts := strings.TrimSpace(t.ThreadSource)
-	source := strings.TrimSpace(t.Source)
-	o := codexOrigin{
-		desktop:      true,
-		agentCreated: ts == "agent_created_thread",
-		exec:         source == "exec" || t.Originator == "codex_exec" || strings.HasPrefix(t.Originator, "codex_sdk"),
-		sub:          ts == "subagent",
+	o := codexdesktop.AppThreadOriginParts(t.ThreadSource, t.Source, t.Originator)
+	return codexOrigin{
+		desktop:      o.Desktop(),
+		agentCreated: o.AgentCreated(),
+		exec:         o.Exec(),
+		sub:          o.Sub(),
+		parent:       o.Parent(),
+		guardian:     o.Guardian(),
 	}
-	if !strings.HasPrefix(source, "{") {
-		o.sub = o.sub || source == "subagent"
-		return o
-	}
-	var sub bool
-	o.parent, o.guardian, sub = codexSourceObject(json.RawMessage(source))
-	o.sub = o.sub || sub
-	return o
 }
 
 type codexAppDB struct {
@@ -209,25 +200,14 @@ func cachedCodexArchivedInDBMaps(home string) [2]map[string]bool {
 			real = realPath(home)
 			realResolved = true
 		}
-		var merged map[string]bool
+		entries := make([]appdb.ArchivedEntry, 0, len(byHome))
 		for _, c := range byHome {
-			if c == nil || c.realHome != real || len(c.archived) == 0 {
+			if c == nil {
 				continue
 			}
-			if merged == nil {
-				merged = c.archived
-				continue
-			}
-			cp := make(map[string]bool, len(merged)+len(c.archived))
-			for k, v := range merged {
-				cp[k] = v
-			}
-			for k, v := range c.archived {
-				cp[k] = v
-			}
-			merged = cp
+			entries = append(entries, appdb.NewArchivedEntry(c.realHome, c.archived))
 		}
-		return merged
+		return appdb.MergeArchivedForRealHome(real, entries)
 	}
 	codexAppDBs.Lock()
 	appArch := lookup(codexAppDBs.byHome)
@@ -261,7 +241,7 @@ func readCodexAppThreads(ctx context.Context, db string, ids []string) (map[stri
 	// The discovery filter and source classification live in
 	// codexdesktop.ReadDiscoverableAppThreads (W10-1a2); the node keeps its
 	// registry DTO and the injectable sqlite program seam.
-	rows, err := cdxdesktop.ReadDiscoverableAppThreads(ctx, db, ids, codexSQLiteProgram)
+	rows, err := codexdesktop.ReadDiscoverableAppThreads(ctx, db, ids, codexSQLiteProgram)
 	if err != nil {
 		return nil, err
 	}
@@ -360,46 +340,7 @@ func (n *Node) linkCodexSidesIn(list []proto.Session, pass *codexListPass) {
 		}
 	}
 	linkSideSessions(list, parents)
-}
-
-// readCodexAppProjects reads the migrated App's projects and their roots from its state database (#6388): the
-// projects the App moved out of local-projects, so a chat's project is still found by its cwd (codexAppState.project).
-// A database without these tables or columns answers nothing and leaves the json's projects alone.
-func readCodexAppProjects(home string) map[string]codexAppProject {
-	db := codexAppDBPath(home)
-	if db == "" {
-		return nil
-	}
-	var rows []struct {
-		ID   string `json:"id"`
-		Name string `json:"name"`
-		Root string `json:"root"`
-	}
-	if err := querySQLite(context.Background(), db,
-		`SELECT p.id AS id, p.name AS name, r.root AS root FROM projects p LEFT JOIN project_roots r ON r.project_id = p.id`, &rows); err != nil {
-		return nil
-	}
-	out := map[string]codexAppProject{}
-	type builtProject struct {
-		name  string
-		roots []string
-	}
-	built := map[string]*builtProject{}
-	for _, r := range rows {
-		p := built[r.ID]
-		if p == nil {
-			p = &builtProject{}
-			built[r.ID] = p
-		}
-		p.name = r.Name
-		if root := stripWinExtendedPath(r.Root); root != "" {
-			p.roots = append(p.roots, root)
-		}
-	}
-	for id, p := range built {
-		out[id] = appdb.NewCodexAppProject(p.name, p.roots)
-	}
-	return out
+	n.codexPendingRows(list)
 }
 
 // querySQLite runs q against a SQLite database with the system sqlite3 and decodes the json rows into into

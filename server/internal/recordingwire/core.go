@@ -262,13 +262,17 @@ const (
 	MeetingPartTranscription MeetingPart = PartTranscription
 	MeetingPartInterim       MeetingPart = PartInterim
 	MeetingPartSpeakers      MeetingPart = PartSpeakers
+	MeetingPartExplainer     MeetingPart = PartExplainer
+	MeetingPartExplanations  MeetingPart = PartExplanations
+	MeetingPartPrivateAsks   MeetingPart = PartPrivateAsks
 )
 
 // Known: p is one of the parts above.
 func (p MeetingPart) Known() bool {
 	switch p {
 	case MeetingPartPhotos, MeetingPartArtifacts, MeetingPartRoom, MeetingPartAsks, MeetingPartPrivate, MeetingPartFollowup, MeetingPartLines,
-		MeetingPartTopics, MeetingPartHighlights, MeetingPartTranscription, MeetingPartInterim, MeetingPartSpeakers:
+		MeetingPartTopics, MeetingPartHighlights, MeetingPartTranscription, MeetingPartInterim, MeetingPartSpeakers,
+		MeetingPartExplainer, MeetingPartExplanations, MeetingPartPrivateAsks:
 		return true
 	}
 	return false
@@ -302,6 +306,7 @@ type CalendarItem struct {
 	ID     ItemID
 	Title  string
 	At     time.Time
+	EndAt  time.Time
 	Folded bool
 }
 

@@ -2,8 +2,7 @@ package lark
 
 import (
 	"cmp"
-	"crypto/sha256"
-	"fmt"
+	"github.com/nwverse/persona/server/internal/botcard"
 	"slices"
 	"strings"
 	"unicode"
@@ -37,19 +36,11 @@ func reservedModelWord(word string) bool {
 		"/工作台", "/主页", "/今日", "/今天", "/收件箱": // i18n-ignore: workbench commands
 		return true
 	}
-	return strings.Contains(strings.TrimPrefix(word, "/"), "/") || slices.Contains(botCommandNames, word) || agentCommandNames[word] ||
+	return strings.Contains(strings.TrimPrefix(word, "/"), "/") || botcard.IsCommandName(word) || botcard.IsAgentCommandName(word) ||
 		slices.Contains([]string{"/agent", "/compact", "/home", "/today", "/inbox", "/decision", "/todo", "/ai", "/topics", "/roundtable", "/review"}, word)
 }
 
 // A stable selector lets the user choose a connection without publishing its internal key.
-func channelSelector(id string) string {
-	if id == "" {
-		return "–"
-	}
-	sum := sha256.Sum256([]byte(id))
-	return fmt.Sprintf("@%x", sum[:4])
-}
-
 func modelWord(word string) string {
 	if rest, ok := strings.CutPrefix(word, "/／"); ok { // i18n-ignore: user input prefix with full-width slash
 		return "/" + rest
@@ -156,7 +147,7 @@ func (c *modelCommand) consume(key string, cat assistantwire.ChatModelCatalog) b
 		var match string
 		for _, v := range cat.Choices {
 			ch := v.Spec.Channel
-			if ch != "" && (strings.EqualFold(ch, id) || channelSelector(ch) == "@"+id) {
+			if ch != "" && (strings.EqualFold(ch, id) || botcard.ChannelSelector(ch) == "@"+id) {
 				if match != "" && match != ch {
 					c.problem = conflictingModel
 					return true

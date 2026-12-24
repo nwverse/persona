@@ -75,6 +75,7 @@
   "press_not_sent": "この操作は届きませんでした：{error}\nカードをもう一度押すとやり直せます。",
   "working_on_it": "処理中…",
   "view_action_sent": "送信しました。アシスタントが続きます。",
+  "view_action_frozen": "✓ 送信済み：{label}",
   "no_such_machine": "そのコンピューターは見つかりません。",
   "cannot_start": "起動できませんでした：{error}",
   "started": "開始しました",
@@ -104,7 +105,7 @@
   "confirm_always_title": "このセッションでは常に許可しますか？",
   "confirm_always_text": "この会話では同じ種類の操作を再び確認しません。",
   "help_intro": "メッセージを送るとPersonaと話せます（テキスト、画像、ファイル、転送したチャット履歴に対応）。私のメッセージに返信すると、そのチャットの続きになります。\n\n",
-  "help_main": "- `/main` メインチャットに戻る\n- `/new` 新しいチャットを始める（次のメッセージから）\n- `/list` 最近のチャット。タップで切り替え\n",
+  "help_main": "- `/main` メインチャットに戻る\n- `/new` 新しいチャットを始める（次のメッセージから）\n- `/list` 最近のチャット。タップで切り替え\n- `/new --task <依頼>` 共有メモリを使う独立タスクを開始\n",
   "help_agents": "- `/agents` お使いのコンピューター上のエージェント。タップでここから話せます\n- `/start` コンピューターで新しいエージェントを起動\n",
   "help_tasks": "- `/tasks` 判断待ちの項目と進行中のタスクの一覧\n- `/decisions` 原因別にまとめた判断待ち一覧（安全な推奨項目を一括確認）\n",
   "help_workbench": "- `/home` ワークベンチ：全体をまとめたピン留めカード、各所へのボタン付き · `/today` 今日の概要 · `/inbox` 受信箱（AI の下書き、あなたとして返信）\n",
@@ -143,6 +144,12 @@
   "model_change_unknown": "モデル {model} は現在のランチャーの一覧にありません。",
   "model_change_done": "現在のチャットのモデルを {model} に設定しました。次のメッセージから有効になります。",
   "model_error": "モデルの操作に失敗しました: {error}",
+  "refusal_resend": "{model} に切り替えて再送",
+  "refusal_switch": "{model} に切り替える",
+  "refusal_resend_hint": "自動では再送していません。別のモデルを選ぶと、そのモデルでメッセージを再送します。",
+  "refusal_switch_hint": "自動では再送していません。別のモデルを選んでから、メッセージを送信してください。",
+  "refusal_resent": "モデルを切り替え、メッセージを再送しました。",
+  "refusal_message_gone": "元のメッセージを読み取れません。/modellist でモデルを切り替えて、もう一度送信してください。",
   "help_models": "- `/rt` 設定とショートカットを表示、`/model` このチャットの設定を変更\n- `/modellist` 現在のチャットのモデル一覧\n- `/modelchange モデルID` 現在のチャットのモデルを切り替え\n",
   "help_title": "使い方",
   "main_off": "Personaとのチャットはオフです。",
@@ -361,5 +368,6 @@
   "edit_reason_overstepped": "権限を超えている",
   "edit_reason_other": "その他",
   "edit_reason_invalid": "選択された編集理由が無効です",
-  "edit_reason_requires_edit": "許可時の編集理由は本文を編集した場合のみ選択できます。選択を解除するか本文を編集してください"
+  "edit_reason_requires_edit": "許可時の編集理由は本文を編集した場合のみ選択できます。選択を解除するか本文を編集してください",
+  "new_task_needs_text": "新しいタスクの最初の指示を送信してください。独立した会話で実行します。"
 }

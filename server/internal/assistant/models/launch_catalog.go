@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func (d ExecDecl) launchFacts() (launch.LaunchFacts, bool) {
@@ -228,6 +229,19 @@ func FormatLaunchNotices(r assistantwire.ResolvedLaunchWire, lang i18n.Lang) str
 	return launchadapt.FormatNoticesForReceipt(r, string(lang)).Text
 }
 
+const ReadonlyFallbackReasonEnforcedUnavailable = "enforced_readonly_unavailable"
+
+// FormatReadonlyFallbackReceipt renders the extra task_plan detail for a tier fallback.
+func FormatReadonlyFallbackReceipt(r assistantwire.ResolvedLaunchWire, lang i18n.Lang) string {
+	fallback := r.ReadonlyFallback
+	if fallback == nil || fallback.Preferred == "" || fallback.Actual == "" || fallback.Reason != ReadonlyFallbackReasonEnforcedUnavailable {
+		return ""
+	}
+	return i18n.T(lang, "assistant-execution.notice_readonly_fallback", i18n.Args{
+		"preferred": fallback.Preferred, "actual": fallback.Actual,
+	})
+}
+
 // PreflightTaskDraft validates the input and checks placement-independent tasks against the available computers.
 func (c *Component) PreflightTaskDraft(ctx context.Context, req LaunchResolveReq) error {
 	if _, df := kitoutcome.Unpack(launchadapt.DraftFromTaskPlan(req.Draft)); df != nil {
@@ -240,7 +254,7 @@ func (c *Component) PreflightTaskDraft(ctx context.Context, req LaunchResolveReq
 	if req.EntryPoint == "" {
 		req.EntryPoint = "task_plan"
 	}
-	wire, _, err := c.ResolveLaunch(ctx, req)
+	wire, _, err := c.resolveLaunchCandidates(ctx, req)
 	if err != nil && req.Draft.Preset != "" {
 		_, pickErr := c.PickTierCandidate(ctx, req.Draft.Preset, TierFacts{
 			Launcher: strings.TrimSpace(req.Draft.Launcher), Model: strings.TrimSpace(req.Draft.Model), TaskDispatch: true,
@@ -263,7 +277,7 @@ func (c *Component) PreflightTaskDraft(ctx context.Context, req LaunchResolveReq
 	// for placement unless every candidate independently rules it out.
 	for i := range devices {
 		req.Draft.Machine, req.Target = devices[i].ID, &devices[i]
-		_, _, candidateErr := c.ResolveLaunch(ctx, req)
+		_, _, candidateErr := c.resolveLaunchCandidates(ctx, req)
 		if !IsEffortRefusal(candidateErr) {
 			return nil
 		}
@@ -314,6 +328,10 @@ type LaunchResolveReq struct {
 
 	SkipModelDefaults, IgnorePresetPermission, AllowUnlistedMachine, AllowUnlistedExplicitLauncher, AllowManagedAgyReadonly, RequireLauncher, LauncherDefaultEffort, SkipPresenceCheck bool
 	DeferUnhealthyKinds                                                                                                                                                                []string
+	// ExcludeFamilies restricts tier and fallback selection to candidates outside those model families.
+	ExcludeFamilies []string
+	// ExcludeLauncher and ExcludeModel exclude a failed Turn-1 (launcher, model) candidate during automatic failover.
+	ExcludeLauncher, ExcludeModel string
 	// KeepLegacyDefaults preserves launch defaults for dedicated review, repair, and recovery starts.
 	KeepLegacyDefaults bool
 	// RequireCompatibleEffort applies task effort preflight to dispatch entries that don't use tier quota routing.
@@ -334,6 +352,10 @@ func (c *Component) modelStartDefaults(ctx context.Context, skipModel bool) assi
 	if err != nil {
 		return assistantwire.LaunchDefaultsInput{}
 	}
+	return launchDefaults(b, skipModel)
+}
+
+func launchDefaults(b assistantwire.ModelBinding, skipModel bool) assistantwire.LaunchDefaultsInput {
 	launcher, _ := strings.CutPrefix(b.Provider, "launcher.")
 	out := assistantwire.LaunchDefaultsInput{Launcher: launcher, Effort: b.Effort, Capability: b.PermissionMode}
 	if !skipModel && b.Model != "" && proto.ValidModelID(b.Model) {
@@ -671,7 +693,7 @@ func (c *Component) resolvedStartAgent(ctx context.Context, machine string, list
 			return a
 		}
 	} // a provider Persona stores names its own kind below, which proves it
-	if managed, ok := c.ManagedNamed(ctx, launcher); ok {
+	if managed, ok := c.ManagedOn(ctx, machine, launcher); ok {
 		k := managed.AgentType()
 		return StartAgent{Agent: k, Snapshot: k, Source: "persona"}
 	}
@@ -759,6 +781,52 @@ func HealthBlockedLauncher(err error) string {
 
 // ResolveLaunch is the single unified server-side pipeline: draftFrom<entry> -> launch.Resolve -> ResolvedLaunchWire.
 func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
+	ctx = req.launchContext(ctx)
+	wire, pick, err := c.resolveLaunchCandidates(ctx, req)
+	if err != nil {
+		return wire, pick, err
+	}
+	// Direct starts often discard the pick. Enforce the guardrail on the actual resolved binding here,
+	// before any caller can start it or attribute a refusal to launcher health.
+	if !pick.GuardrailBlocked() {
+		if block := c.ResolvedGuardrailBlock(ctx, wire); block != nil {
+			if pick == nil {
+				pick = block
+			} else {
+				pick.absorbGuardrailBlock(block)
+			}
+		}
+	}
+	if pick.GuardrailBlocked() {
+		return assistantwire.ResolvedLaunchWire{}, pick, errors.New(pick.QuotaNote)
+	}
+	return wire, pick, nil
+}
+
+// ResolveTaskPlacement returns quota refusals on the pick so task placement can try another computer.
+// Keep the draft's workload in scope even when an explicit launcher produced no tier pick.
+func (c *Component) ResolveTaskPlacement(ctx context.Context, req LaunchResolveReq) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
+	ctx = req.launchContext(ctx)
+	wire, pick, err := c.resolveLaunchCandidates(ctx, req)
+	if err == nil {
+		pick = c.CheckResolvedTaskQuota(ctx, wire, pick)
+	}
+	return wire, pick, err
+}
+
+func (req LaunchResolveReq) launchContext(ctx context.Context) context.Context {
+	if ep := strings.TrimSpace(req.EntryPoint); ep != "" {
+		ctx = withEntryPoint(ctx, ep)
+	} else if req.DraftFn != nil {
+		if draft, fail := kitoutcome.Unpack(req.DraftFn(req.Draft)); fail == nil {
+			ctx = withDraftEntryPoint(ctx, launchadapt.EntryPointOf(draft))
+		}
+	}
+	return ctx
+}
+
+// Previews use only candidate resolution. Admission belongs to the eventual start.
+func (c *Component) resolveLaunchCandidates(ctx context.Context, req LaunchResolveReq) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
 	noSelection := !hasLaunchSelection(req.Draft.Launcher, req.Draft.Runtime, req.Draft.Channel)
 	allowTierEffortFallback := req.TaskDispatch && noSelection &&
 		strings.TrimSpace(req.Draft.Model) == "" && strings.TrimSpace(req.Draft.Effort) == ""
@@ -789,6 +857,11 @@ func (c *Component) ResolveLaunch(ctx context.Context, req LaunchResolveReq) (as
 			wire.Notices = append(wire.Notices, assistantwire.LaunchNoticeWire{
 				Kind: assistantwire.LaunchNoticePairSwitchedReadonly, Original: strings.Join(skippedReadonly, ", "),
 			})
+			wire.ReadonlyFallback = &assistantwire.ReadonlyFallbackWire{
+				Preferred: strings.Join(skippedReadonly, ", "),
+				Actual:    cmp.Or(wire.LegacyLauncher, wire.Runtime),
+				Reason:    ReadonlyFallbackReasonEnforcedUnavailable,
+			}
 		}
 		if err == nil || (!allowTierEffortFallback && !allowTierReadonlyFallback) {
 			return wire, pick, err
@@ -924,6 +997,25 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 		} else if isFB {
 			modelDefs.Launcher = strings.TrimPrefix(resolved.Provider, "launcher.")
 			modelDefs.Model, modelDefs.Effort = resolved.Model, resolved.Effort
+		}
+	}
+	if modelDefs.Launcher != "" && len(req.ExcludeFamilies) > 0 && !explicitSel && !spaceSel && pick == nil {
+		effModel := cmp.Or(modelDefs.Model, c.cachedLauncherDefaultModel(ctx, targetMachine, modelDefs.Launcher))
+		if familyExcluded(CandidateFamily(c.LauncherAgent(ctx, targetMachine, modelDefs.Launcher), effModel), req.ExcludeFamilies) {
+			if cands, cerr := c.LauncherCandidates(WithPoolMachine(ctx, targetMachine), fallbackPurpose); cerr == nil {
+				for _, cand := range cands {
+					candL, isL := strings.CutPrefix(strings.TrimSpace(cand.Provider), "launcher.")
+					if !isL || candL == "" || proto.IsExternalLauncher(candL) {
+						continue
+					}
+					candM := strings.TrimSpace(cand.Model)
+					candEff := cmp.Or(candM, c.cachedLauncherDefaultModel(ctx, targetMachine, candL))
+					if !familyExcluded(CandidateFamily(c.LauncherAgent(ctx, targetMachine, candL), candEff), req.ExcludeFamilies) {
+						modelDefs.Launcher, modelDefs.Model, modelDefs.Effort = candL, candM, strings.TrimSpace(cand.Effort)
+						break
+					}
+				}
+			}
 		}
 	}
 	if effLauncher := cmp.Or(selLauncher, spaceDefs.Launcher, modelDefs.Launcher); proto.IsExternalLauncher(effLauncher) {
@@ -1080,6 +1172,9 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 			}
 		}
 	} else if defL := cmp.Or(spaceDefs.Launcher, modelDefs.Launcher); defL != "" && targetMachine != "" && !hostRuntime && len(swapNotes) == 0 {
+		if scopeErr := c.LauncherScopeErr(ctx, targetMachine, defL); LocalNodeRefused(scopeErr) {
+			return assistantwire.ResolvedLaunchWire{}, pick, scopeErr // update that computer: no other launcher runs in its place
+		}
 		if mr, ok := d.Machines[targetMachine]; ok && (mr.Known || c.LauncherScopeErr(ctx, targetMachine, defL) != nil) &&
 			(!launcherPresent(mr, defL) || c.LauncherScopeErr(ctx, targetMachine, defL) != nil) {
 			c.host.PlacementHit(ctx, targetMachine, "launcher_missing", i18n.Args{"launcher": defL})
@@ -1322,6 +1417,14 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 			}
 		}
 	}
+	if len(req.ExcludeFamilies) > 0 {
+		effLauncher := cmp.Or(wire.LegacyLauncher, wire.Runtime)
+		effModel := cmp.Or(wire.EffectiveModel(), c.cachedLauncherDefaultModel(ctx, targetMachine, effLauncher))
+		if family := CandidateFamily(cmp.Or(wire.Agent, wire.Runtime, c.LauncherAgent(ctx, targetMachine, effLauncher)), effModel); familyExcluded(family, req.ExcludeFamilies) {
+			return assistantwire.ResolvedLaunchWire{}, pick, i18n.Err("assistant-start.candidate_family_excluded",
+				i18n.Args{"candidate": i18n.Verbatim(cmp.Or(effModel, effLauncher)), "family": i18n.Verbatim(family)})
+		}
+	}
 	return wire, pick, nil
 }
 
@@ -1400,8 +1503,19 @@ func (c *Component) selectLaunch(ctx context.Context, req *LaunchResolveReq, dra
 		}
 	}
 	rolesEnabled := !personStart(ctx) && !req.KeepLegacyDefaults && c.collaborationRolesEnabled(ctx)
+	guest, err := c.visitorLaunchDefaults(ctx, targetMachine, *req, draftIn)
+	if err != nil {
+		return launchSelection{}, err
+	}
 	var modelDefs assistantwire.LaunchDefaultsInput
-	if !rolesEnabled {
+	if guest != nil {
+		modelDefs = *guest
+		// A model alone from the space may belong to a different launcher.
+		// Keep the guest pair together for both placement and launch.
+		if guest.Launcher != "" && !hasLaunchSelection(spaceDefs.Launcher, spaceDefs.Runtime, spaceDefs.Channel) {
+			spaceDefs.Model = ""
+		}
+	} else if !rolesEnabled {
 		modelDefs = c.modelStartDefaults(ctx, req.SkipModelDefaults)
 	} else if req.TaskDispatch && req.EntryPoint == "task_plan" && !req.IgnorePresetPermission {
 		// A role supplies its own engine and model. With no role or space permission
@@ -1411,11 +1525,20 @@ func (c *Component) selectLaunch(ctx context.Context, req *LaunchResolveReq, dra
 	if pinned { // the agent.new default's model and effort are another launcher's
 		modelDefs.Model, modelDefs.Effort = "", ""
 	}
-	if !rolesEnabled && !pinned {
+	if !rolesEnabled && !pinned && guest == nil {
 		// A start that chose nothing itself joins the profile's balanced pool, when it has one (balanced_default_tier.go);
 		// a direction lead's pin comes first.
 		if tier := c.autoBalancedPreset(ctx, *req, draftIn, spaceDefs); tier != "" {
 			draftIn.Preset = tier
+		}
+	}
+
+	if req.Keep != nil {
+		prof, _ := c.ActiveTiers(ctx)
+		if !KeepsTier(prof, map[string]any{"launcher": draftIn.Launcher, "model": draftIn.Model, "tier": draftIn.Preset}, req.Keep.Prev) {
+			req.Keep = nil
+		} else if strings.TrimSpace(draftIn.Preset) == "" {
+			draftIn.Preset = req.Keep.Prev.Tier
 		}
 	}
 
@@ -1426,6 +1549,8 @@ func (c *Component) selectLaunch(ctx context.Context, req *LaunchResolveReq, dra
 	if requestedPreset != "" || useDefaultRole {
 		facts := TierFacts{
 			Machine: targetMachine, Launcher: strings.TrimSpace(draftIn.Launcher), Model: strings.TrimSpace(draftIn.Model), Keep: req.Keep, TaskDispatch: req.TaskDispatch,
+			ExcludeFamilies: req.ExcludeFamilies,
+			excludeLauncher: strings.TrimSpace(req.ExcludeLauncher), excludeModel: strings.TrimSpace(req.ExcludeModel),
 			effectiveDefault: useDefaultRole, legacyLaunch: !rolesEnabled,
 			runtimeOverride: strings.TrimSpace(draftIn.Runtime), channelOverride: strings.TrimSpace(draftIn.Channel),
 			launchRejected: rejected,
@@ -1433,6 +1558,10 @@ func (c *Component) selectLaunch(ctx context.Context, req *LaunchResolveReq, dra
 		if rolesEnabled && (useDefaultRole || req.retryDefaultRole) && !hasLaunchSelection(facts.Launcher, facts.runtimeOverride, facts.channelOverride) {
 			facts.Launcher = strings.TrimSpace(spaceDefs.Launcher)
 			facts.runtimeOverride, facts.channelOverride = strings.TrimSpace(spaceDefs.Runtime), strings.TrimSpace(spaceDefs.Channel)
+			// Constrain an automatic role to the guest binding without dropping the role's read-only policy.
+			if guest != nil && !hasLaunchSelection(facts.Launcher, facts.runtimeOverride, facts.channelOverride) {
+				facts.Launcher, facts.Model = guest.Launcher, guest.Model
+			}
 		}
 		picked, err := c.PickTierCandidate(ctx, draftIn.Preset, facts)
 		if err != nil {
@@ -1449,6 +1578,11 @@ func (c *Component) selectLaunch(ctx context.Context, req *LaunchResolveReq, dra
 				draftIn.Model = picked.ResolvedModel
 			}
 			if !picked.Bypass {
+				// A matching role retains its configured model in Tier. Use the
+				// guest model the candidate check accepted for this launch.
+				if guest != nil && picked.ResolvedModel != "" {
+					picked.Tier.Model = picked.ResolvedModel
+				}
 				pi := launchadapt.BuildPresetInput(assistantwire.PresetMergeInput{
 					Name: picked.Name, Description: picked.description, Launcher: picked.Tier.Launcher, Model: picked.Tier.Model,
 					Effort: picked.Tier.Effort, Speed: picked.Tier.Speed, PermissionMode: picked.Tier.PermissionMode,
@@ -1606,7 +1740,7 @@ func (c *Component) TaskStartCompatibilityModel(ctx context.Context, req LaunchR
 	if req.Caller.Ceiling == "" {
 		req.Caller.Ceiling, req.Caller.Outbound = "full", "allowed"
 	}
-	resolved, _, err := c.ResolveLaunch(ctx, req)
+	resolved, _, err := c.resolveLaunchCandidates(ctx, req)
 	if blocked := HealthBlockedLauncher(err); blocked != "" {
 		// the caller's launcher-health path decides whether this is only a transient failure; the resolve judged the
 		// draft's model, so the gate judges it too
@@ -1680,9 +1814,35 @@ func IsTerminalLauncherSource(source, agent string) bool {
 	return source == "" || source == "zshrc" || source == "path" || source == "persona" || source == "builtin" && agent == "claude"
 }
 
+// ResolveTimeoutContinue checks the retained session even when the current launcher defaults are unavailable.
+// A missing default permits a node-side resume. A quota refusal must survive that fallback.
+func (c *Component) ResolveTimeoutContinue(ctx context.Context, machine, todo string, last proto.Session, prev *assistantwire.LaunchDefaultsInput) (assistantwire.ResolvedLaunchWire, error) {
+	launcher, model := last.Launcher, sessionObservedModel(&last)
+	if prev != nil {
+		launcher = cmp.Or(launcher, prev.Launcher, prev.Runtime)
+		model = cmp.Or(model, prev.Model)
+	}
+	if launcher != "" {
+		if block := c.TaskGuardrailBlock(withEntryPoint(ctx, "timeout_continue"), machine, launcher, model); block != nil {
+			return assistantwire.ResolvedLaunchWire{}, errors.New(block.QuotaNote)
+		}
+	}
+	wire, pick, err := c.ResolveLaunch(ctx, LaunchResolveReq{
+		Draft:              assistantwire.LaunchDraftInput{Machine: machine, Todo: todo, Launcher: launcher, Model: model},
+		DraftFn:            launchadapt.DraftFromTimeoutContinue,
+		SpaceDefaults:      prev,
+		KeepLegacyDefaults: true,
+		Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
+	})
+	if err != nil && !pick.GuardrailBlocked() {
+		return assistantwire.ResolvedLaunchWire{Machine: wireids.MachineID(machine)}, nil
+	}
+	return wire, err
+}
+
 // ResolveTaskSuccessor chooses the next worker on the stopped session's computer.
 // A nil pick keeps the original launcher and legacy permission handling.
-func (c *Component) ResolveTaskSuccessor(sctx context.Context, m assistantwire.Device, last proto.Session, todoID, runtime string, prev *assistantwire.ResolvedLaunchWire) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
+func (c *Component) ResolveTaskSuccessor(sctx context.Context, m assistantwire.Device, last proto.Session, todoID, runtime string, prev *assistantwire.ResolvedLaunchWire, confirmedMode, planCap string, fit *StartAgent) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
 	req := LaunchResolveReq{
 		Draft: assistantwire.LaunchDraftInput{
 			Machine: m.ID, Workdir: last.Cwd, Launcher: last.Launcher,
@@ -1722,6 +1882,17 @@ func (c *Component) ResolveTaskSuccessor(sctx context.Context, m assistantwire.D
 		d := prev.DefaultsInput()
 		req.SpaceDefaults = &d
 	}
+	// The native mode of an enforced read-only session may itself be writable.
+	// Keep the independent restriction even without a collaboration role.
+	if prev != nil && prev.Capability == "readonly" {
+		req.Draft.Capability, req.Draft.ReadonlyWork, req.FailClosedReadonly = "readonly", true, true
+	}
+	// A verified task selection takes precedence over a new role default.
+	// Keep the previous ceiling and any enforced read-only phase.
+	if confirmedMode != "" && !req.Draft.ReadonlyWork {
+		req.Draft.LegacyPermissionMode, req.Draft.Capability = confirmedMode, planCap
+		req.OutAgent = fit
+	}
 	resolved, pick, err := c.ResolveLaunch(sctx, req)
 	if err != nil {
 		return assistantwire.ResolvedLaunchWire{}, nil, err
@@ -1733,7 +1904,7 @@ func (c *Component) ResolveTaskSuccessor(sctx context.Context, m assistantwire.D
 	if !req.KeepLegacyDefaults {
 		// A named workspace grant with a plan phase is still writable after approval.
 		// Passing its mode alone into the draft would instead request read-only work.
-		if resolved.Capability != "readonly" {
+		if confirmedMode == "" && resolved.Capability != "readonly" {
 			mode := last.PermissionMode
 			inherit := mode != "" && resolved.Sources.Capability == "launcher_default" &&
 				dispatchcap.Covers(resolved.Capability, dispatchcap.ModeRequiredCeiling(mode)) &&

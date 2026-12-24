@@ -65,6 +65,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _proc  # noqa: E402
 import sleep_ratchet  # noqa: E402
 import web_font_ratchet  # noqa: E402
 import everyday_copy_ratchet  # noqa: E402
@@ -681,6 +682,11 @@ def ui_governance_failures(change):
         placement_errors, notes = ui_placement_failures(change, migrating=bool(moves))
         failures.extend(placement_errors)
 
+        # Newly ledger-retired source paths are skipped by the base-catalog host comparison below:
+        # the trusted base catalog still pins their slots, while the merge tree has deleted the source
+        # and the retirement record (validated by Catalog.losses) accounts for every locked slot.
+        retired_paths = set()
+
         # Only new registrations and edited hosts need a lookup in the merged tree.
         touched = set(change.touched)
         paths = catalogs[-1].source_paths
@@ -740,8 +746,12 @@ def ui_governance_failures(change):
                 scripts.update(p for p in exempt & web if p in clients)
             exact = catalog.web and web_host_guard.relevant(before, changed, catalog.web)
             if scripts or exact:
+                # Only the trusted base catalog still pins a ledger-retired path; the candidate
+                # catalog has already dropped its slots, so pass the ledger to the base pass alone.
+                pass_retired = retired_paths if i == 0 else set()
                 failures.extend(web_host_guard.check(change, catalog.web or {}, scripts, owners, catalog,
-                                                     exact=exact, extended=bool(i), moves=moves, canon=canon))
+                                                     exact=exact, extended=bool(i), moves=moves, canon=canon,
+                                                     retired_paths=pass_retired))
         for path in sorted(core):
             if path.endswith((".html", ".xml", ".json")):
                 source = moved[path][0] if path in moved else before.get(path, b"")
@@ -1234,8 +1244,8 @@ def run_domain_carry(server, work):
         raise CheckError("changed ratchets: go is not on PATH, so the records the moves carried in the domain counts "
                          "cannot be counted; run merge-pr.sh where Go is installed")
     try:
-        result = subprocess.run(DOMAIN_CARRY + [work], cwd=server, capture_output=True, encoding="utf-8", errors="replace",
-                                timeout=GO_TIMEOUT)
+        result = _proc.run(DOMAIN_CARRY + [work], cwd=server, capture_output=True, encoding="utf-8", errors="replace",
+                          timeout=GO_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise CheckError("changed ratchets: TestDomainCarry ran over {0} s".format(GO_TIMEOUT))
     except OSError as error:

@@ -91,13 +91,8 @@ func (s *Service) saveSupervisionHoldsLocked(ctx context.Context) error {
 	if !b.holdsDirty {
 		return nil
 	}
-	if st := s.store(); st != nil {
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		if err := st.PutSetting(cctx, supervisionHoldsKey, b.holds); err != nil {
-			s.logf("supervise: save push holds: %v", err)
-			return err
-		}
+	if err := s.tasks.turns.judging.LogErr(s.tasks.turns.judging.DetachPut(ctx, 5*time.Second, s.store(), supervisionHoldsKey, b.holds), s.logf, "supervise: save push holds: %v"); err != nil {
+		return err
 	}
 	b.holdsDirty = false
 	return nil
@@ -207,13 +202,8 @@ func (s *Service) saveStallsHandledLocked(ctx context.Context) error {
 	if !b.stallsHandledDirty {
 		return nil
 	}
-	if st := s.store(); st != nil {
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		if err := st.PutSetting(cctx, supervisionStallsHandledKey, b.stallsHandled); err != nil {
-			s.logf("supervise: save handled stalls: %v", err)
-			return err
-		}
+	if err := s.tasks.turns.judging.LogErr(s.tasks.turns.judging.DetachPut(ctx, 5*time.Second, s.store(), supervisionStallsHandledKey, b.stallsHandled), s.logf, "supervise: save handled stalls: %v"); err != nil {
+		return err
 	}
 	b.stallsHandledDirty = false
 	return nil
@@ -452,7 +442,6 @@ func (s *Service) holdPushesForLease(ctx context.Context, id string, hold superv
 		b.mu.Unlock()
 		return supervisionHoldLease{}, err
 	}
-	delete(b.sideLinks, id)
 	if byRelay := b.pendingHolds[id]; len(byRelay) > 0 && hold.RelayID != "" {
 		delete(byRelay, hold.RelayID)
 		if len(byRelay) == 0 {
@@ -562,7 +551,6 @@ func (s *Service) releasePushes(ctx context.Context, id string) error {
 			delete(b.pendingHolds, key)
 		}
 	}
-	delete(b.sideLinks, key)
 	err := s.saveSupervisionHoldsLocked(ctx)
 	b.mu.Unlock()
 	if changed {
@@ -626,7 +614,6 @@ func (s *Service) clearSupervisionHold(ctx context.Context, id string, endedAt t
 	}
 	changed := false
 	if endedAt.IsZero() {
-		delete(b.sideLinks, id)
 		delete(b.activeHolds, id)
 		if held {
 			delete(b.holds, id)

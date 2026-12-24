@@ -3,6 +3,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { registerModule, resetModulesForTest } from "../../core/module-host";
 import { initI18n, t } from "../../i18n";
 import { setPairedToken } from "../../lib/api";
 import { UI_PLACEMENTS_FEATURE } from "../../lib/early-contract";
@@ -11,6 +12,8 @@ import { resetMessagePinsForTests } from "../../lib/message-pins";
 import { setStarredEnabled, setStarredSummary } from "../../lib/starred-summary";
 import { setStarredRows } from "../../lib/starred-rows";
 import { connect, reset as resetStore } from "../../lib/store";
+import { externalReview } from "../../modules/external-review/module";
+import { optInModuleFeatures, optInModules } from "../../test/opt-in-modules";
 import { usageKey } from "../../lib/turn-usage";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
 import {
@@ -23,7 +26,7 @@ import {
   type UIPlacementBucket,
   type UIPlacementOwnerRef,
 } from "../../lib/ui-placements-wire";
-import { clearCheckpointSession, registerCheckpointSession } from "../../lib/rewind-checkpoints";
+import { clearCheckpointSession, registerCheckpointSession, watchCheckpointSession } from "../../lib/rewind-checkpoints";
 import { ChatActionsContext, liveValue, type ChatActions } from "./chat-actions";
 import { LatestReplyId } from "./latest-message-time";
 import { MessageActions } from "../shell/chat/MessageActions";
@@ -142,7 +145,8 @@ async function connectHub(withPlacements = true) {
   FakeSocket.last.onopen?.();
   FakeSocket.last.push({
     type: "hello",
-    features: withPlacements ? [UI_PLACEMENTS_FEATURE] : [],
+    // The hub serves external reviews, a default-off module since #39824, so "Publish review snapshot…" is on offer.
+    features: [...(withPlacements ? [UI_PLACEMENTS_FEATURE] : []), ...optInModuleFeatures("external-review")],
     ...(withPlacements ? { ui_placements_owner: PUBLIC_OWNER } : {}),
   });
   await flush();
@@ -170,6 +174,9 @@ beforeEach(async () => {
   mediaListeners.clear();
   localStorage.clear();
   resetStore();
+  resetModulesForTest();
+  registerModule(externalReview);
+  optInModules("external-review");
   resetMessagePinsForTests();
   clearCheckpointSession("m/s");
   setStarredRows(new Map());
@@ -194,6 +201,7 @@ beforeEach(async () => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  resetModulesForTest();
   resetMessagePinsForTests();
   setStarredRows(new Map());
   setStarredSummary(undefined, false);
@@ -497,6 +505,56 @@ describe("MessageActions + ReplyBar live `core/message.footer` integration", () 
     act(() => { host.querySelector("p")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
     await flush(3);
     expect(menuLabels()[0]).toBe(t("rewind.menu"));
+  });
+
+  it("reads the chat's checkpoints only when a menu that can rewind opens, and updates the open menu (#36533)", async () => {
+    const rewindRun = vi.fn(async () => {});
+    const richChat: ChatActions = {
+      ...chat,
+      rewind: { block: liveValue(""), code: true, run: rewindRun, checkpointFork: vi.fn() },
+    };
+    const load = vi.fn(async () => [{ turn: 1, ref: "refs/persona/checkpoints/s/1", hash: "a", created_at: "", changed: 1 }]);
+    watchCheckpointSession("m/s", [
+      { id: "u1", role: "user", kind: "text", text: "one" },
+      { id: "u2", role: "user", kind: "text", text: "two" },
+    ] as unknown as Parameters<typeof watchCheckpointSession>[1], load);
+    const current = makePublicSnapshot({
+      revision: "rev-fork-on-request",
+      overrides: [{
+        scope: uIPlacementScope("web:regular"),
+        region_id: MESSAGE_FOOTER_REGION,
+        order: ["core/message.rewind-fork", "core/message.copy", "core/message.quote"].map((id) => uIPlacementID(id)),
+        entries: [
+          { id: uIPlacementID("core/message.rewind-conversation"), visibility: "hidden" },
+          { id: uIPlacementID("core/message.rewind-code"), visibility: "hidden" },
+          { id: uIPlacementID("core/message.rewind-fork"), visibility: "more" },
+        ],
+      }],
+    });
+    installPlacementsFetch(() => current);
+    await connectHub(true);
+    await act(async () => {
+      root.render(
+        <ChatActionsContext.Provider value={richChat}>
+          <MessageActions text="Rewindable message" isUser side messageId="u2" onDelete={() => {}}>
+            <p>Rewindable message</p>
+          </MessageActions>
+        </ChatActionsContext.Provider>,
+      );
+    });
+    await flush();
+    expect(load).not.toHaveBeenCalled();
+
+    act(() => { host.querySelector("p")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
+    await flush(3);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(menuLabels()[0]).toBe(t("rewind.menu"));
+
+    act(() => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+    act(() => { host.querySelector("p")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
+    await flush(3);
+    expect(load).toHaveBeenCalledTimes(1);
+    clearCheckpointSession("m/s");
   });
 
   it("shows More when selection is the only adopted action available on a user bubble", async () => {

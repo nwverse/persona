@@ -8,17 +8,15 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdiscovery"
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexmodel"
-	"github.com/nwverse/persona/server/internal/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/shellcmd"
@@ -188,19 +186,9 @@ func (n *Node) setCodexTerminalSettings(ctx context.Context, id string, t codexT
 	n.forgetMeta(n.transcriptPath(id)) // a change made at the computer a moment ago counts
 	now := n.codexTerminalSettingsOf(id, t, n.metaOf(id))
 	target, listed := codexModelEffortsIn(t.home, cmp.Or(model, now.model))
-	switch {
-	case effort != "":
-		levels := codexEffortLevels // a model the cache does not name takes any of Codex's levels, as on the app-server
-		if listed {
-			levels = target.levels
-		}
-		if err := codexEffortRefusal(levels, effort); err != nil {
-			return false, err
-		}
-	case listed && slices.Contains(target.levels, now.effort):
-		// A model alone: Codex would put the new model on that model's default level. The app-server route keeps the
-		// thread's effort when the new model takes it, and so does this one.
-		effort = now.effort
+	effort, err := target.metadata().TerminalEffort(listed, effort, now.effort)
+	if err != nil {
+		return false, err
 	}
 	if (model == "" || model == now.model) && (effort == "" || effort == now.effort) {
 		return false, nil // what it runs with already
@@ -253,7 +241,7 @@ func (n *Node) typeCodexSettings(ctx context.Context, id string, t codexTerminal
 	var once sync.Once
 	release := func() { once.Do(unlock) }
 	defer release()
-	if err := n.codexReady(ctx, t.pane, target.tier != ""); err != nil {
+	if err := n.codexReady(ctx, t.pane, true); err != nil {
 		return err // a draft in the box, a dialog on the screen, the agent gone: nothing typed
 	}
 	before, _ := n.readPane(ctx, t.pane, "visible", 60)
@@ -308,7 +296,7 @@ func (n *Node) forgetMeta(path string) {
 
 // codexModelArgsCommand is the /model line that switches a Codex to model and / or effort ("" leaves either out): a
 // model id held to the rule every model is (proto.ValidModelID: one word, no leading dash) and a level that is one
-// lower-case word (whether the model takes it is checked before, codexEffortRefusal). Both empty is no command: a bare
+// lower-case word (whether the model takes it is checked before, TerminalEffort). Both empty is no command: a bare
 // /model opens Codex's picker.
 func codexModelArgsCommand(model, effort string) (string, error) {
 	return codexmodel.ModelArgsCommand(model, effort)
@@ -473,62 +461,25 @@ func codexBinaryVersion(ctx context.Context, exe string) string {
 }
 
 // codexSessionVersions caches the Codex version each rollout's session_meta names (codexRolloutVersion): it never
-// changes, and serves as fallback when the pane process's executable cannot be read.
-var codexSessionVersions = struct {
-	sync.Mutex
-	byPath map[string]string
-}{byPath: map[string]string{}}
+// changes, and serves as fallback when the pane process's executable cannot be read. The cache core lives in
+// codexdiscovery; the node keeps the rollout-meta reader.
+var codexSessionVersions = codexdiscovery.NewSessionVersionCache()
 
 // codexSessionVersion is the Codex version that started the session whose rollout is path, "" when it names none.
 func codexSessionVersion(path string) string {
-	codexSessionVersions.Lock()
-	v, ok := codexSessionVersions.byPath[path]
-	codexSessionVersions.Unlock()
-	if ok {
-		return v
-	}
-	if v = codexRolloutVersion(path); v != "" { // none yet is not kept: a new rollout may not have its session_meta yet
-		codexSessionVersions.Lock()
-		if len(codexSessionVersions.byPath) >= 1024 {
-			codexSessionVersions.byPath = map[string]string{}
-		}
-		codexSessionVersions.byPath[path] = v
-		codexSessionVersions.Unlock()
-	}
-	return v
+	return codexSessionVersions.Version(path, codexRolloutVersion)
 }
 
 // codexHomeEfforts caches what each Codex home's models_cache.json says about its models' efforts, read again when the
-// file changes: the session list asks on every refresh of a terminal-route Codex row.
-var codexHomeEfforts = struct {
-	sync.Mutex
-	byHome map[string]codexHomeEffortsEntry
-}{byHome: map[string]codexHomeEffortsEntry{}}
-
-type codexHomeEffortsEntry struct {
-	mod    time.Time
-	size   int64
-	models map[string]codexModelEfforts
-}
+// file changes: the session list asks on every refresh of a terminal-route Codex row. The generic file cache lives in
+// codexmodel; the node keeps the root model record type and its parser.
+var codexHomeEfforts = codexmodel.NewHomeFileCache[codexModelEfforts]()
 
 // codexModelEffortsIn is what home's models_cache.json says about model's efforts (hidden models too); listed is false
 // when it names no such model, or home has no cache to read.
 func codexModelEffortsIn(home, model string) (e codexModelEfforts, listed bool) {
-	if home == "" || model == "" {
-		return codexModelEfforts{}, false
-	}
-	st, err := os.Stat(filepath.Join(home, "models_cache.json"))
-	if err != nil {
-		return codexModelEfforts{}, false
-	}
-	codexHomeEfforts.Lock()
-	defer codexHomeEfforts.Unlock()
-	cached, ok := codexHomeEfforts.byHome[home]
-	if !ok || !cached.mod.Equal(st.ModTime()) || cached.size != st.Size() {
+	return codexHomeEfforts.Lookup(codexmodel.ModelsCachePath(home), home, model, func(home string) map[string]codexModelEfforts {
 		models, _ := readCodexHomeModelEfforts(home)
-		cached = codexHomeEffortsEntry{mod: st.ModTime(), size: st.Size(), models: models}
-		codexHomeEfforts.byHome[home] = cached
-	}
-	e, listed = cached.models[model]
-	return e, listed
+		return models
+	})
 }

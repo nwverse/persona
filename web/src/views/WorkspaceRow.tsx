@@ -5,9 +5,11 @@
 // first screen carries for every lazy page.
 import { useEffect, useId, useMemo, useRef, type ReactNode } from "react";
 import { t } from "../i18n";
+import { pickerChatAgents } from "../lib/workspace-chat";
 import { useStore } from "../lib/store";
 import { usePublicUIPlacements } from "../lib/ui-placements-client";
 import { PHONE, useMedia } from "../lib/viewport";
+import type { StatusMarkState } from "../lib/types";
 import type { WorkspaceTab } from "../lib/workspace";
 import { cx, Menu, useMenu, type MenuItem } from "../ui/atoms";
 import { Icon, type IconName } from "../ui/icons";
@@ -119,12 +121,17 @@ function WorkspaceSegments({ items, value, onChange, add, end }: {
   );
 }
 
-/** The New tab (#35847): the pages the conversation can open, as cards, to choose one (lib/workspace.ts pickPage). It
- *  takes the focus when the + or a closed tab's × brought it, so the keyboard goes on from there; never from a tab chosen
- *  in the row, whose arrow keys keep moving along the tabs. With its placement hidden it shows nothing and goes. */
+type NewTabChoice = { id: string; label: string; icon: IconName; agent?: string };
+
+/** The New tab (#35847): the pages the conversation can open, as cards, to choose one (lib/workspace.ts pickPage). Laid
+ *  out as the app's other empty states are (views/chat/ChatEmptyState.tsx, #36746): near the top and centred, the
+ *  title in ChatEmptyHead's size, the cards on the surface of its prompts, five or six three to a row rather than four
+ *  and a stray one. A Persona chat's Agent is named once, over its pages. It takes the focus when the + or a closed
+ *  tab's × brought it, so the keyboard goes on from there; never from a tab chosen in the row, whose arrow keys keep
+ *  moving along the tabs. With its placement hidden it shows nothing and goes. */
 export function NewTabPage({ pages, onPick, onGone, note }: {
-  /** `detail`: a second line, the Agent a Persona chat's page is of. */
-  pages: readonly { id: string; label: string; icon: IconName; detail?: string }[];
+  /** `agent`: the Agent a Persona chat's page is of, written once over that Agent's pages. */
+  pages: readonly NewTabChoice[];
   onPick: (id: string) => void;
   onGone: () => void;
   /** Why some pages are not there yet. */
@@ -145,60 +152,119 @@ export function NewTabPage({ pages, onPick, onGone, note }: {
     if (was && was !== document.body && (!was.closest("[data-workspace-tabs]") || was.closest('[role="tab"]'))) return;
     grid.current?.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
   }, []);
+  // the conversation's own pages, then each Agent's under its name (a Persona chat's followed Agent)
+  const groups: { agent?: string; pages: NewTabChoice[] }[] = [];
+  for (const p of pages) {
+    const last = groups.at(-1);
+    if (last && last.agent === p.agent) last.pages.push(p);
+    else groups.push({ agent: p.agent, pages: [p] });
+  }
   return (
-    <section aria-labelledby={heading} data-workspace-new-tab="" className="@container flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-8">
-      <div className="m-auto flex w-full max-w-xl flex-col gap-3">
-        <h2 id={heading} className="text-submeta font-medium text-ink-3">{t("sidepanel.new_tab_heading")}</h2>
-        <div ref={grid} className="grid grid-cols-2 gap-2 @lg:grid-cols-4">
-          {pages.map((p) => placed.newTab && (
-            <button
-              key={p.id}
-              type="button"
-              data-ui-placement={WORKSPACE_NEW_TAB}
-              data-workspace-page={p.id}
-              onClick={() => onPick(p.id)}
-              className="flex min-w-0 flex-col items-start gap-2 rounded-card border border-line bg-inset p-3 text-left text-meta text-ink hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
-            >
-              <Icon name={p.icon} size={16} className="shrink-0 text-ink-2" />
-              <span className="flex max-w-full min-w-0 flex-col">
-                <span className="truncate font-medium">{p.label}</span>
-                {p.detail && <span className="truncate text-submeta text-ink-3">{p.detail}</span>}
-              </span>
-            </button>
-          ))}
-        </div>
-        {note && <p className="text-submeta text-ink-3">{note}</p>}
+    <section aria-labelledby={heading} data-workspace-new-tab="" className="flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-6 pt-14 pb-8 text-center">
+      <h2 id={heading} className="text-[length:var(--chat-body)] font-semibold text-balance text-ink">{t("sidepanel.new_tab_heading")}</h2>
+      <div ref={grid} className="flex w-full flex-col items-center">
+        {groups.map((g, i) => (
+          <div key={g.agent ?? `own-${i}`} className={cx("flex w-full flex-col items-center", g.agent ? "mt-6" : "mt-5")}>
+            {g.agent && placed.newTab && (
+              <p data-workspace-agent="" title={g.agent} className="mb-2 flex max-w-md items-start justify-center gap-1.5 text-label text-ink-3">
+                <Icon name="agent" size={13} className="mt-0.5 shrink-0" />
+                <span className="line-clamp-2 text-left">{g.agent}</span>
+              </p>
+            )}
+            {/* five or six go three to a row, not four and a stray one or two */}
+            <div className={cx("flex flex-wrap justify-center gap-2", g.pages.length > 4 && "max-w-96")}>
+              {g.pages.map((p) => placed.newTab && (
+                <button
+                  key={p.id}
+                  type="button"
+                  data-ui-placement={WORKSPACE_NEW_TAB}
+                  data-workspace-page={p.id}
+                  onClick={() => onPick(p.id)}
+                  className="flex min-h-20 w-28 flex-col items-center justify-center gap-2 rounded-card border border-line bg-surface px-1 py-3 text-meta text-ink shadow-hairline transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent motion-reduce:transition-none"
+                >
+                  <Icon name={p.icon} size={20} className="shrink-0 text-ink-2" />
+                  <span className="leading-snug font-medium text-balance">{p.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        ))}
       </div>
+      {note && (
+        <p className="mt-4 flex max-w-80 items-start justify-center gap-1.5 text-label text-ink-3">
+          <Icon name="agent" size={13} className="mt-0.5 shrink-0" />
+          <span className="text-left">{note}</span>
+        </p>
+      )}
     </section>
   );
 }
 
+/** The leading mark for a picker Agent: a finished to-do keeps "done"; a cancelled one is a neutral offline ring (its
+ *  own tag carries the state); an open Worker without a live session falls back to "offline" so its hollow ring lines
+ *  up with every other row (#40305). */
+function pickerMark(a: ChatAgent): StatusMarkState {
+  if (a.closed === "done") return "done";
+  if (a.closed === "cancelled") return "offline";
+  return a.state ?? "offline";
+}
+
+/** The state a menu row's pill draws: undefined for a cancelled task, whose tag replaces the pill. */
+function pickerRowState(a: ChatAgent): StatusMarkState | undefined {
+  return a.closed === "cancelled" ? undefined : pickerMark(a);
+}
+
+/** Display-only subject for a session the roster does not list (a spawned sub-agent or an archived conversation):
+ *  enough for the trigger to show a mark, title and machine instead of a bare chevron (#40305). */
+export type SubjectPickerFallback = { key: string; label: string; state: StatusMarkState; mid?: string };
+
 /** The Agent a Persona chat's workspace follows, as the slim bar's title: its state, name and computer; a menu of the
- *  chat's Agents changes it, the tab shown staying. */
-export function SubjectPicker({ agents, shown, onPick }: { agents: readonly ChatAgent[]; shown?: ChatAgent; onPick: (a: ChatAgent) => void }) {
+ *  chat's Agents changes it, the tab shown staying. Open Workers come first; finished history follows under a heading
+ *  with a divider and a status mark, capped to the recent few (#40267). A cancelled Agent is hidden unless it is the one
+ *  explicitly shown, so an opened cancelled panel keeps its title and check. */
+export function SubjectPicker({ agents, shown, fallback, onPick }: { agents: readonly ChatAgent[]; shown?: ChatAgent; fallback?: SubjectPickerFallback; onPick: (a: ChatAgent) => void }) {
   const menu = useMenu();
   const machines = useStore((s) => s.machines);
   const where = (mid: string) => machines.find((m) => m.id === mid)?.name || mid;
-  const items: MenuItem[] = agents.map((a) => ({
-    key: a.key, label: a.label, state: a.state, hint: where(a.mid), radio: true, checked: a === shown, onSelect: () => onPick(a),
-  }));
+  const groups = useMemo(() => pickerChatAgents(agents, shown?.key), [agents, shown?.key]);
+  const items: MenuItem[] = groups.rows.map((row) => {
+    const a = row.agent;
+    const cancelled = a.closed === "cancelled";
+    return {
+      key: a.key, label: a.label,
+      // A closed to-do's session may be archived and absent; the to-do state still marks it Done. A cancelled task
+      // carries its own tag, so a stale session phase must not paint it as still working.
+      state: pickerRowState(a),
+      // The cancelled row has no state mark of its own; a neutral offline ring keeps its title at the same left edge
+      // as the rows above and below without adding a competing "Offline" pill.
+      lead: cancelled ? <StatusMark state="offline" label={false} /> : undefined,
+      tag: cancelled ? t("sidepanel.agent_cancelled") : undefined,
+      dim: cancelled,
+      divider: row.historyStart,
+      hint: where(a.mid), radio: true, checked: a === shown, onSelect: () => onPick(a),
+    };
+  });
+  const shownState = shown ? pickerMark(shown) : fallback?.state;
+  const shownLabel = shown?.label ?? fallback?.label ?? "";
+  const shownMid = shown?.mid ?? fallback?.mid;
+  const subjectKey = shown?.key ?? fallback?.key ?? "";
   return (
     <div className="min-w-0 flex-1">
       <button
         type="button"
-        data-workspace-subject={shown?.key ?? ""}
+        data-workspace-subject={subjectKey}
         aria-haspopup="menu"
         aria-expanded={Boolean(menu.anchor)}
         aria-label={t("sidepanel.pick_agent")}
         onClick={menu.open}
         className="touch-hit -ml-1.5 flex max-w-full min-w-0 items-center gap-1.5 rounded-control px-1.5 py-1 text-left hover:bg-hover"
       >
-        {shown?.state && <StatusMark state={shown.state} size="sm" label={false} />}
-        <span className={cx("min-w-0 truncate", PANEL_TITLE_TEXT)}>{shown?.label ?? ""}</span>
-        {shown && <span className="shrink-0 text-submeta text-ink-3">· {where(shown.mid)}</span>}
+        {shownState && <StatusMark state={shownState} size="sm" label={false} />}
+        <span className={cx("min-w-0 truncate", PANEL_TITLE_TEXT)}>{shownLabel}</span>
+        {shownMid && <span className="shrink-0 text-submeta text-ink-3">· {where(shownMid)}</span>}
         <Icon name="chevron" size={12} stroke={2.1} className="shrink-0 text-ink-3" />
       </button>
-      {menu.anchor && <Menu anchor={menu.anchor} onClose={menu.close} items={items} width={320} />}
+      {menu.anchor && <Menu anchor={menu.anchor} onClose={menu.close} items={items} width={320} maxHeight={360} />}
     </div>
   );
 }

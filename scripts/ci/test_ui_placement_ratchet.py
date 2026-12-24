@@ -13,7 +13,7 @@ import changed_ratchets
 import ui_placement_parity as parity
 import ui_placement_ratchet as ratchet
 from ui_governance import budgets, discovery, gates, pages, policy, registry, slots
-from ui_governance.parity import Default, Key
+from ui_governance.parity import Default, Key, check_behavior, server_scopes
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST = "web/src/views/ConversationActions.tsx"
@@ -112,6 +112,36 @@ class GuardTests(unittest.TestCase):
         self.write(new, source)
         self.assertEqual(self.run_guard("--base", base)[0], 0)
 
+    def retire_a_host(self):
+        """A registered host whose slot is dropped with a retirement record, its file still there; the base commit."""
+        path = "apple/PersonaWatch/OldPanel.swift"
+        self.write(path, "struct OldPanel {}")
+        data = json.loads((self.root / slots.PATH).read_bytes())
+        row = dict(client="watchos", surface="tools", adapter="swiftui", binding={path: {"containers": ["OldPanel"]}})
+        data["slots"].append(row)
+        self.write(slots.PATH, json.dumps(data))
+        self.git("init", "-qb", "main")
+        base = self.commit("Register the watch host")
+        self.git("switch", "-qc", "change")
+        data["slots"].remove(row)
+        data.setdefault("retirements", []).append(dict(
+            path=path, issue="#1", reason="The old panel was removed with its page.",
+            slots=[dict(client="watchos", surface="tools", adapter="swiftui", role="containers", symbol="OldPanel")]))
+        self.write(slots.PATH, json.dumps(data))
+        return path, base
+
+    def test_a_retirement_passes_once_its_file_is_gone_from_the_merge_base(self):
+        path, base = self.retire_a_host()
+        (self.root / path).unlink()
+        self.assertEqual(self.run_guard("--base", base)[0], 0, self.run_guard("--base", base)[1])
+
+    def test_a_retirement_is_refused_while_its_file_is_there(self):
+        _, base = self.retire_a_host()
+        status, output = self.run_guard("--base", base)
+        self.assertEqual(status, 1)
+        self.assertIn("source still exists in the merge", output)
+        self.assertIn("removed managed slot watchos / tools", output)
+
     def test_page_controls_are_incremental_only(self):
         self.write("web/package-lock.json", (ROOT / "web/package-lock.json").read_text(encoding="utf-8"))
         self.git("init", "-qb", "main")
@@ -157,6 +187,15 @@ class GuardTests(unittest.TestCase):
             (lambda data: data["web"]["entry_choices"][0].update(scope="ios:regular"), "unexpected Web entry fields"),
             (lambda data: data["web"]["entry_choices"][-1]["variants"].reverse(), "wrong Web variants or default"),
             (lambda data: data["web"]["entry_choices"][-2]["visibilities"].insert(1, "more"), "unsupported Web visibility"),
+            (lambda data: data["web"]["slots"].append("in-composer-left"), "missing Web composer docks"),
+            (lambda data: data["web"]["composer_slots"].update(capability="other"), "composer_slots capability"),
+            (lambda data: data["web"]["composer_slots"].update(query="view=1"), "composer_slots capability"),
+            (lambda data: data["web"]["composer_slots"]["slots"].pop(), "composer_slots capability"),
+            (lambda data: data["web"]["composer_slots"]["defaults"].pop(), "fifteen distinct defaults"),
+            (lambda data: data["web"]["composer_slots"]["defaults"][0].update(slot="in-composer-right"), "wrong leading composer default"),
+            (lambda data: data["web"]["composer_slots"]["defaults"][3].update(slot="in-composer-right"), "wrong status or meter"),
+            (lambda data: data["web"]["composer_slots"]["defaults"][1].update(slot="in-composer-left"), "wrong trailing composer default"),
+            (lambda data: data["web"].update(slot_defaults=[]), "slot_defaults moved"),
             (lambda data: data["cases"].pop(), "four distinct"),
             (lambda data: data["cases"][0]["after"].clear(), "non-minimal"),
             (lambda data: data["cases"][0]["inComposer"].remove("module/voice/dictation"), "incomplete Web plan"),
@@ -171,6 +210,15 @@ class GuardTests(unittest.TestCase):
                 status, output = self.run_guard()
                 self.assertEqual(status, 1, output)
                 self.assertIn(diagnostic, output)
+
+    def test_composer_slot_views_keep_legacy_and_incremental_lists(self):
+        original = (ROOT / parity.BEHAVIOR).read_text(encoding="utf-8")
+        scopes = dict(server_scopes(catalog_sources(ROOT)))
+        data = json.loads(original)
+        self.assertEqual(data["web"]["slots"], ["in-composer", "bottom-bar"])
+        self.assertEqual(data["web"]["composer_slots"]["slots"],
+                         ["in-composer-left", "in-composer-right", "bottom-bar"])
+        check_behavior(data, scopes)
 
     def test_effective_defaults_and_form_factor_drift(self):
         sources = {path: (self.root / path).read_text(encoding="utf-8") for path in ratchet.parity_paths(self.root)}
@@ -1025,8 +1073,11 @@ class RegionBudgetTests(unittest.TestCase):
         self.assertEqual(low.scopes["web:regular"], 1)
 
     def test_parse_accepts_the_repository_manifest(self):
-        table = budgets.parse((ROOT / budgets.PATH).read_bytes())
-        self.assertEqual(len(table.regions), 66)
+        data = (ROOT / budgets.PATH).read_bytes()
+        table = budgets.parse(data)
+        # Compare every row and independently pin the current manifest size.
+        self.assertEqual(len(table.regions), 70)
+        self.assertEqual(sorted(table.regions), sorted(row["region"] for row in json.loads(data)["regions"]))
         self.assertIsNone(budgets.parse(None).budget_for("core/x", "web:compact"))
 
     def test_parse_rejects_malformed_and_illegal_manifests(self):

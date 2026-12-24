@@ -8,20 +8,20 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
+	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -43,6 +43,7 @@ type codexRegistry struct {
 	paneReads          codexPaneReads
 	assistantMisses    *lru[string, codexAssistantMiss]
 	lastRows           map[string]proto.Session // immutable last observations, reused when their home is inaccessible
+	listedHomes        map[string]int           // threads per home when a list last read it (codexhome.ListCoverage)
 	listSeq, savedSeq  uint64
 	config             proto.CodexConfig
 	blockedDirs        []string        // from the hub: patterns of CODEX_HOME directories kept out (codexdirs.go)
@@ -51,6 +52,8 @@ type codexRegistry struct {
 	foundHomes         []string        // non-default homes observed in live codex processes, including blocked ones
 	liveHomeProcs      map[string]int  // canonical home → running codex process count from latest scan
 	claudeIDs          map[string]bool
+	writerScan         uint64
+	writers            codexhome.WriterSnapshot
 	liveRollouts       map[string]string          // rollout id → what holds it open (codexHolder)
 	liveEndpoints      map[string]string          // rollout id → resolved shared endpoint when held by a --listen app-server
 	liveCanQuit        map[string]bool            // rollout id → standalone CLI in a safe-quit terminal
@@ -162,9 +165,8 @@ func (n *Node) configureCodex(c proto.CodexConfig) {
 			r.config.BlockedIDs = append(r.config.BlockedIDs, id)
 		}
 	}
-	if c.Discovery != nil {
-		v := *c.Discovery
-		r.config.Discovery = &v
+	if r.writers.ConfigureDiscovery(&r.writerScan, &r.config, c.Discovery, r.liveEndpoints, r.liveCanQuit) {
+		r.byPane, r.byPanePID, r.byPanePIDStart = nil, nil, nil
 	}
 	if c.LegacyHome != "" && len(r.threads) == 0 {
 		r.config.LegacyHome = canonicalCodexHome(c.LegacyHome, n.home)
@@ -176,6 +178,7 @@ func (n *Node) configureCodex(c proto.CodexConfig) {
 	}
 	homes := append(slices.Clone(c.Homes), n.codexHome(), c.LegacyHome)
 	explicitHomes := len(c.Homes)
+	echo := codexhome.RestoreDiscovered(r.configuredHomes, r.autoHomes, r.handed, c.AutoHomes, func(h string) string { return canonicalCodexHome(h, n.home) })
 	if n.sessionScope == nil {
 		homes = append(homes, os.Getenv("CODEX_HOME"))
 	}
@@ -184,7 +187,7 @@ func (n *Node) configureCodex(c proto.CodexConfig) {
 		if p == "" || n.codexDirBlockedLocked(p) || n.codexTemporaryHome(p) {
 			continue
 		}
-		if i >= explicitHomes || !r.handed || !r.autoHomes[p] {
+		if i >= explicitHomes || !echo(home, p) {
 			codexhome.ProtectHome(r.configuredHomes, r.autoHomes, p)
 		}
 		if !slices.Contains(r.config.Homes, p) {
@@ -195,11 +198,12 @@ func (n *Node) configureCodex(c proto.CodexConfig) {
 		return n.codexDirBlockedLocked(h) || n.codexTemporaryHome(h)
 	})
 	for _, s := range c.Servers {
-		s.Home = canonicalCodexHome(s.Home, n.home)
+		raw := s.Home
+		s.Home = canonicalCodexHome(raw, n.home)
 		if s.ID == "" || s.Home == "" || s.Endpoint == "" || n.codexDirBlockedLocked(s.Home) || n.codexTemporaryHome(s.Home) {
 			continue
 		}
-		if !r.handed || !strings.HasPrefix(s.ID, "discovered-") || !r.autoHomes[s.Home] {
+		if !strings.HasPrefix(s.ID, "discovered-") || !echo(raw, s.Home) {
 			codexhome.ProtectHome(r.configuredHomes, r.autoHomes, s.Home)
 		}
 		i := slices.IndexFunc(r.config.Servers, func(v proto.CodexServer) bool { return v.ID == s.ID })
@@ -250,6 +254,7 @@ func (n *Node) rememberCodex() {
 		return
 	}
 	cfg, report := cloneCodexConfig(r.config), r.report
+	cfg.AutoHomes = codexhome.DiscoveredIn(cfg.Homes, r.autoHomes)
 	r.mu.Unlock()
 	if report != nil {
 		report(cfg)
@@ -410,6 +415,9 @@ func (n *Node) discoverCodex() {
 		r.mu.Unlock()
 		return
 	}
+	r.writerScan++
+	writerScan := r.writerScan
+	writers := codexhome.NewWriterScan(writerScan)
 	scan, checked := r.scan, r.checked
 	r.mu.Unlock()
 	// The TUI's environment identifies the pane's home before any rollout or
@@ -427,8 +435,6 @@ func (n *Node) discoverCodex() {
 	byPane := map[string]string{}
 	byPanePID := map[string]int{}
 	byPanePIDStart := map[string]string{}
-	liveHomeProcs := map[string]int{}
-	var scannedHomes []string
 	for _, p := range found {
 		if n.herdrSessionBlocked(p.herdrSession) {
 			continue
@@ -437,11 +443,9 @@ func (n *Node) discoverCodex() {
 		if home == "" || n.codexTemporaryHome(home) {
 			continue
 		}
-		liveHomeProcs[home]++
-		if !slices.Contains(scannedHomes, home) {
-			scannedHomes = append(scannedHomes, home)
-		}
-		if n.codexDirBlocked(home) {
+		blocked := n.codexDirBlocked(home)
+		writers.Observe(home, blocked, p.desktop, p.endpoint)
+		if blocked {
 			continue
 		}
 		var pane string
@@ -473,53 +477,29 @@ func (n *Node) discoverCodex() {
 			}
 		}
 	}
-	r.mu.Lock()
-	r.byPane = byPane
-	r.byPanePID = byPanePID
-	r.byPanePIDStart = byPanePIDStart
-	r.liveHomeProcs = liveHomeProcs
-	for _, h := range scannedHomes {
-		if !slices.Contains(r.foundHomes, h) {
-			r.foundHomes = append(r.foundHomes, h)
-		}
-	}
-	r.mu.Unlock()
 	claudeIDs := map[string]bool{}
 	for _, path := range n.globProjects("*", "*.jsonl") {
 		claudeIDs[strings.TrimSuffix(filepath.Base(path), ".jsonl")] = true
 	}
 	r.mu.Lock()
+	if writerScan != r.writerScan {
+		r.mu.Unlock()
+		return
+	}
 	r.claudeIDs = claudeIDs
 	r.mu.Unlock()
 	changed := false
-	liveRollouts := map[string]string{}
-	liveEndpoints := map[string]string{}
-	liveCanQuit := map[string]bool{}
-	stdioHomes := map[string]bool{}
-	for _, p := range found {
-		if n.herdrSessionBlocked(p.herdrSession) {
-			continue
-		}
-		home := canonicalCodexHome(firstNonEmpty(p.home, n.codexHome()), n.home)
-		if home != "" && !n.codexDirBlocked(home) && !n.codexTemporaryHome(home) && p.endpoint == "stdio://" {
-			stdioHomes[home] = true
-		}
-	}
-	for pid, paths := range openCodexRollouts(found) {
+	rollouts, filesComplete := scanOpenRollouts(found)
+	complete = complete && filesComplete
+	for pid, paths := range rollouts {
 		for _, p := range found {
 			if p.pid != pid {
 				continue
-			}
-			holder := codexHolderCLI
-			if p.endpoint != "" {
-				holder = codexHolderAppServer
 			}
 			home := canonicalCodexHome(firstNonEmpty(p.home, n.codexHome()), n.home)
 			if n.codexDirBlocked(home) || n.codexTemporaryHome(home) {
 				continue
 			}
-			sharedEndpoint := codexhome.ResolvedEndpoint(home, p.endpoint, codexhome.ControlEndpoint(home))
-			canQuit := p.endpoint == "" && runtime.GOOS != "windows" && p.hasTakeoverTerminal()
 			for _, path := range paths {
 				if !pathWithin(path, home) { // Windows paths do not tell case apart (codex_desktop.go)
 					continue
@@ -533,26 +513,31 @@ func (n *Node) discoverCodex() {
 						}
 					}
 					id := n.registerCodex(home, thread, path)
-					liveRollouts[id] = holder
-					if sharedEndpoint != "" {
-						liveEndpoints[id] = sharedEndpoint
-					}
-					if prev, exists := liveCanQuit[id]; !exists {
-						liveCanQuit[id] = canQuit
-					} else {
-						liveCanQuit[id] = prev && canQuit
-					}
+					writers.Hold(id, home, p.endpoint, p.hasTakeoverTerminal())
 				}
 			}
 		}
 	}
 	r.mu.Lock()
-	r.liveRollouts = liveRollouts
-	r.liveEndpoints = liveEndpoints
-	r.liveCanQuit = liveCanQuit
-	r.stdioHomes = stdioHomes
+	snapshot, ok := writers.Finish(r.writerScan, complete, r.liveRollouts, r.stdioHomes, r.desktopHomes, r.liveHomeProcs)
+	if !ok {
+		r.mu.Unlock()
+		return
+	}
+	r.writers = snapshot
+	r.liveRollouts, r.liveEndpoints, r.liveCanQuit = writers.Holders, writers.Endpoints, writers.CanQuit
+	r.byPane = byPane
+	r.byPanePID = byPanePID
+	r.byPanePIDStart = byPanePIDStart
+	r.liveHomeProcs = writers.Procs
+	for _, h := range writers.Homes {
+		if !slices.Contains(r.foundHomes, h) {
+			r.foundHomes = append(r.foundHomes, h)
+		}
+	}
+	r.stdioHomes = writers.Stdio
+	r.desktopHomes = writers.Desktop
 	r.mu.Unlock()
-	desktopHomes := map[string]bool{}
 	for _, p := range found {
 		if n.herdrSessionBlocked(p.herdrSession) {
 			continue
@@ -560,9 +545,6 @@ func (n *Node) discoverCodex() {
 		home := canonicalCodexHome(firstNonEmpty(p.home, n.codexHome()), n.home)
 		if home == "" || n.codexDirBlocked(home) || n.codexTemporaryHome(home) {
 			continue
-		}
-		if p.desktop {
-			desktopHomes[home] = true
 		}
 		r.mu.Lock()
 		if !n.codexDirBlockedLocked(home) {
@@ -582,9 +564,6 @@ func (n *Node) discoverCodex() {
 		}
 		r.mu.Unlock()
 	}
-	r.mu.Lock()
-	r.desktopHomes = desktopHomes
-	r.mu.Unlock()
 	if n.pruneStaleCodexHomes(time.Now(), complete) {
 		changed = true
 	}
@@ -848,8 +827,11 @@ func (n *Node) codexSharedReadOnlyReason(home, endpoint string) string {
 // row's decoration (ultracodeRow) also resolved the data directory and rebuilt that name. The lookup results live for
 // one pass, with node caches for existence checks and directory names when polling. A nil pass looks everything up each time.
 type codexListPass struct {
+	writers          *codexhome.WriterSnapshot
+	inventory        localext.ContextInventory
 	unavailable      map[string]bool             // previously observed rows whose filesystem is unavailable on this pass
-	unavailableHomes map[string]bool             // Codex homes whose index or filesystem reads were unavailable on this pass
+	unavailableHomes map[string]string           // Codex homes whose index or filesystem reads were unavailable on this pass, and why
+	coverage         *codexhome.ListCoverage     // which of them the list still covers
 	refreshingHomes  map[string]bool             // homes where a rollout lookup may have used a completed snapshot
 	rolloutSnapshots map[string]*rolloutSnapshot // completed rollouts pinned during a home index scan or cache contention
 	index            *codexHomeIndex
@@ -872,7 +854,8 @@ type codexListPass struct {
 	guests           *guestDirMemo
 	// runtimes is the runtime session each Codex thread is listed as (thread → session, runtimecodex.go): the list
 	// has that session's row, so the thread's own is left out and its subagents hang off the session.
-	runtimes map[string]codexClaim
+	runtimes    map[string]codexClaim
+	runtimeRows map[string]*proto.Session
 	// paginated is codexPaginatedThreads by Codex home: each call globs the home for the App's databases and stats
 	// them, which every row's codexAppHistoryPath did (#5970).
 	paginated map[string]map[string]codexAppThread
@@ -995,18 +978,22 @@ func (p *codexListPass) archivedInDB(home, thread string) bool {
 }
 
 func (p *codexListPass) markHomeUnavailable(home string, failure codexHomeFailure) {
-	if p == nil || home == "" || p.unavailableHomes[home] {
+	if p == nil || home == "" || p.homeUnavailable(home) {
 		return
 	}
 	if p.unavailableHomes == nil {
-		p.unavailableHomes = make(map[string]bool)
+		p.unavailableHomes = make(map[string]string)
 	}
-	p.unavailableHomes[home] = true
+	p.unavailableHomes[home] = failure.reason
 	p.index.logUnavailable(home, failure)
 }
 
 func (p *codexListPass) homeUnavailable(home string) bool {
-	return p != nil && home != "" && p.unavailableHomes[home]
+	if p == nil || home == "" {
+		return false
+	}
+	_, unavailable := p.unavailableHomes[home]
+	return unavailable
 }
 
 func (p *codexListPass) useRolloutRefresh(home string, refresh *rolloutRefresh) codexHomeFailure {
@@ -1315,7 +1302,7 @@ func (p *codexListPass) guestDirs() *guestDirMemo {
 		return nil
 	}
 	if p.guests == nil {
-		p.guests = &guestDirMemo{pass: p, seen: map[guestDirKey]bool{}, roots: map[string][][]string{}}
+		p.guests = &guestDirMemo{pass: p, seen: map[guestDirKey]bool{}}
 	}
 	return p.guests
 }
@@ -1363,17 +1350,19 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 	n.codices.mu.Lock()
 	previous := n.codices.lastRows
 	sources := make(map[string]codexSource, len(n.codices.threads))
+	writers := n.codices.writers
+	pass.coverage = codexhome.NewListCoverage(cfg.Homes, n.codices.listedHomes, n.codices.liveHomeProcs,
+		writers.Observed() && (cfg.Discovery == nil || *cfg.Discovery))
 	for k, v := range n.codices.threads {
 		sources[k] = v
+		pass.coverage.Thread(v.home)
 	}
-	liveRollouts := make(map[string]string, len(n.codices.liveRollouts))
-	for k, v := range n.codices.liveRollouts {
-		liveRollouts[k] = v
+	for _, c := range n.codices.remotes {
+		pass.coverage.Activate(c.spec.Home)
 	}
-	liveEndpoints := make(map[string]string, len(n.codices.liveEndpoints))
-	for k, v := range n.codices.liveEndpoints {
-		liveEndpoints[k] = v
-	}
+	pass.writers = &writers
+	liveRollouts := maps.Clone(n.codices.liveRollouts)
+	liveEndpoints := maps.Clone(n.codices.liveEndpoints)
 	n.codices.mu.Unlock()
 	out := make([]proto.Session, 0, len(previous)+4)
 	projects := map[string]string{}
@@ -1407,13 +1396,13 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 		if ok && !seen[id] && !pass.runtimeOf(src.thread).live &&
 			(!n.agentFiltered("codex", src.path) || n.keptSessions()[id]) {
 			seen[id] = true
-			row := n.unavailableCodexRow(last)
-			if row.Title == "" { // only a row from the owner alone: a listed row always has one
-				row.Title = "Codex"
-				if row.Cwd != "" {
-					row.Title = filepath.Base(row.Cwd)
-				}
+			if last.Status == proto.StatusOffline && pass.coverage.Carries(src.home, pass.unavailableHomes[src.home]) {
+				out = append(out, last) // nothing runs in the home: its last row still holds
+				return
 			}
+			pass.coverage.Activate(src.home)
+			row := n.unavailableCodexRow(last)
+			row.Title = codexhome.RowTitle(row.Title, row.Cwd) // empty only on a row from the owner alone
 			out = append(out, row)
 			if pass.unavailable == nil {
 				pass.unavailable = make(map[string]bool)
@@ -1422,6 +1411,20 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 		}
 	}
 	suppressed := map[string]bool{}
+	type runtimePlanSource struct {
+		id  string
+		src codexSource
+	}
+	runtimePlans := map[string]runtimePlanSource{}
+	noteRuntimePlan := func(session, id string, src codexSource) {
+		if pass.runtimeRows[session] == nil {
+			return
+		}
+		if _, duplicate := runtimePlans[session]; duplicate {
+			id = ""
+		}
+		runtimePlans[session] = runtimePlanSource{id, src}
+	}
 	for id, src := range sources {
 		if n.codexDirBlockedIn(src.home, pass) {
 			continue
@@ -1456,6 +1459,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 		// A runtime's session is this thread: the conversation is listed once, as that session. While the session
 		// runs, always; once it does not, unless another program has the thread (elsewhere, below).
 		if claim.live {
+			noteRuntimePlan(claim.session, id, src)
 			suppressed[id] = true
 			continue
 		}
@@ -1562,6 +1566,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 		}
 		observation.apply(&s, m)
 		if c, t, err := n.codexOwner(id); err == nil {
+			t.checklist.apply(&s, m.codexPlanAt)
 			elsewhere = true
 			s.SourceKind, s.SourceInstanceID, s.Status, s.Attached = "codex_app_server", c.spec.ID, t.status, t.joined
 			s.Capabilities.QueueEdit, s.Capabilities.QueueSendNow = ownerQueueControls(c, t)
@@ -1676,6 +1681,8 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 			}
 		} else if origin.cli {
 			s.AgentName, s.AgentSurface = "Codex CLI", transcript.SurfaceCLI
+		} else if transcript.CodexSurface(origin.originator) == transcript.SurfaceT3Code {
+			s.AgentName, s.AgentSurface = "T3 Code", transcript.SurfaceT3Code
 		}
 		if !nativeQueueRead[src.home] {
 			if !pass.refreshingRollouts(src.home) {
@@ -1701,6 +1708,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 		}
 		if claim.session != "" {
 			if !elsewhere {
+				noteRuntimePlan(claim.session, id, src)
 				suppressed[id] = true
 				continue // nothing else has the thread: the runtime's session, though not running, is the conversation
 			}
@@ -1753,13 +1761,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 		if n.codexBlockedIn(id, pass) {
 			markCodexConflict(&s)
 		}
-		if s.Title == "" {
-			if s.Cwd != "" {
-				s.Title = filepath.Base(s.Cwd)
-			} else {
-				s.Title = "Codex"
-			}
-		}
+		s.Title = codexhome.RowTitle(s.Title, s.Cwd)
 		// The rollout belongs to the thread across writer transitions. Approval
 		// authority still belongs to the joined runtime and is independent.
 		if !ownerAmbiguous && !s.IsSubagent && s.ParentThreadID == "" && s.SourceKind != "identity_conflict" &&
@@ -1769,6 +1771,11 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 		}
 		seen[id] = true
 		out = append(out, s)
+	}
+	for session, source := range runtimePlans {
+		if source.id != "" {
+			n.runtimeCodexChecklist(pass.runtimeRows[session], source.id, source.src, pass)
+		}
 	}
 	// A subagent of a thread a runtime's session is (codex_thread): that session is its parent and its root, in place
 	// of the thread's own row, which is not listed.
@@ -1792,27 +1799,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 	for id, row := range pass.liveRows {
 		if !pass.unavailable[id] && !pass.homeUnavailable(sources[id].home) {
 			if src, known := sources[id]; known {
-				if prev, ok := previous[id]; ok {
-					if row.SourceKind == "" {
-						row.SourceKind = prev.SourceKind
-					}
-					if row.AgentName == "" {
-						row.AgentName = prev.AgentName
-					}
-					if row.AgentSurface == "" {
-						row.AgentSurface = prev.AgentSurface
-					}
-					if row.Title == "" {
-						row.Title = prev.Title
-					}
-				}
-				if row.SourceKind == "" {
-					row.SourceKind = "codex_history"
-				}
-				if row.SourceThreadID == "" {
-					row.SourceThreadID = src.thread
-				}
-				saved[id] = row
+				saved[id] = codexhome.LiveRow(row, previous[id], src.thread)
 			}
 		}
 	}
@@ -1846,6 +1833,9 @@ func (r *codexRegistry) publishQuestionSources(seq uint64, pass *codexListPass, 
 		if pass.homeUnavailable(src.home) || pass.unavailable[id] {
 			sources[id], unknown[id] = src, true
 		}
+	}
+	if pass.coverage != nil {
+		r.listedHomes = pass.coverage.Published(func(h string) bool { return pass.homeUnavailable(h) || pass.refreshingRollouts(h) })
 	}
 	r.lastRows, r.desktopAsks, r.unknownDesktopAsks, r.savedSeq = rows, sources, unknown, seq
 }

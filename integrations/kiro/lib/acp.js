@@ -18,15 +18,19 @@ export function launch(bin, args) {
 // are rediscovered after a restart.
 export const ACP_ARGS = Object.freeze(['acp', '--agent-engine', 'v2'])
 
-export function acpArgs(effort) {
-  return effort ? [...ACP_ARGS, '--effort', effort] : ACP_ARGS
+// `--agent` picks the agent (ACP mode) a session starts or loads on; Kiro reads agent configs once
+// per process, so a supervised conversation's worker is started on its own policy agent.
+export function acpArgs(effort, agent) {
+  if (!effort && !agent) return ACP_ARGS
+  return [...ACP_ARGS, ...(agent ? ['--agent', agent] : []), ...(effort ? ['--effort', effort] : [])]
 }
 
 export class KiroAcp {
-  constructor({ bin, args = ACP_ARGS, cwd, env, onUpdate, onNotify, onPermission, onExit }) {
+  constructor({ bin, args = ACP_ARGS, before = [], cwd, env, onUpdate, onNotify, onPermission, onExit }) {
     this.processGroup = process.platform !== 'win32'
     const { command, args: commandArgs } = launch(bin, args)
-    const child = spawn(command, commandArgs, {
+    const argv = [...before, command, ...commandArgs] // before: what the node puts in front (rt.visitorRun)
+    const child = spawn(argv.shift(), argv, {
       cwd, env, detached: this.processGroup, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     })
     this.child = child
@@ -55,13 +59,18 @@ export class KiroAcp {
       exited.resolve()
       // The process may exit before its last response is read. Bound the drain
       // in case inherited pipes keep stdio open after the process has gone.
-      drainTimer = setTimeout(() => {
-        disconnect()
-        child.stdout.destroy()
-        child.stderr.destroy()
-        child.stdin.destroy()
-      }, STDIO_DRAIN_TIMEOUT)
-      if (this.processGroup) this.signal('SIGKILL')
+      if (!this.closed) {
+        drainTimer = setTimeout(() => {
+          disconnect()
+          child.stdout.destroy()
+          child.stderr.destroy()
+          child.stdin.destroy()
+        }, STDIO_DRAIN_TIMEOUT)
+        drainTimer.unref?.()
+      }
+      if (this.processGroup) {
+        try { this.signal('SIGKILL') } catch {}
+      }
     })
     child.once('close', () => {
       exited.resolve()
@@ -111,7 +120,9 @@ export class KiroAcp {
     }
     let outcome
     try { outcome = await onPermission?.(msg.params) } catch {}
-    this.write({ id: msg.id, result: { outcome: outcome ?? { outcome: 'cancelled' } } })
+    try {
+      this.write({ id: msg.id, result: { outcome: outcome ?? { outcome: 'cancelled' } } })
+    } catch {}
   }
 
   get writable() {
@@ -122,8 +133,9 @@ export class KiroAcp {
 
   write(message, onFailure) {
     if (!this.writable) return false
+    const line = JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n'
     try {
-      this.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n', (error) => {
+      this.child.stdin.write(line, (error) => {
         if (!error) return
         this.fail()
         onFailure?.(new Error('Kiro ACP disconnected'))
@@ -156,7 +168,11 @@ export class KiroAcp {
           ? fail(Object.assign(new Error(`Kiro ACP ${method} failed (${Number(msg.error.code) || 'unknown'})`), { rpc: msg.error }))
           : finish(resolve, msg.result),
       })
-      if (!this.write({ id, method, params }, fail)) fail(new Error('Kiro ACP disconnected'))
+      try {
+        if (!this.write({ id, method, params }, fail)) fail(new Error('Kiro ACP disconnected'))
+      } catch (error) {
+        fail(error)
+      }
     })
   }
 
@@ -179,14 +195,18 @@ export class KiroAcp {
     // Node emits a spawn error when there is no PID. Wait for that handler to
     // reject pending calls and settle the drain before reporting a stopped worker.
     if (!this.child.pid) return this.drained
-    this.child.stdin.end()
+    let stdinEnded = false
+    try {
+      this.child.stdin.end()
+      stdinEnded = true
+    } catch {}
     const timer = new AbortController()
     const exited = (ms) => Promise.race([
       this.exited.then(() => true),
       delay(ms, false, { signal: timer.signal, ref: false }),
     ])
     try {
-      if (!(await exited(1_000))) {
+      if (!(stdinEnded && await exited(1_000))) {
         this.signal('SIGTERM')
         if (!(await exited(2_000))) {
           this.signal('SIGKILL')

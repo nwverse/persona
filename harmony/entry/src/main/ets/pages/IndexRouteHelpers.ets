@@ -12,6 +12,7 @@ import { ProjectCatalog, ProjectWorktree } from '../models/ProjectCatalog';
 import { NavigationContext } from '../models/NavigationContext';
 import { AgentReconnectRetryCoordinator, AgentStartBlocker, resolveDefaultAgentFolder } from '../core/NewAgentStart';
 import { Pairing, PairingTarget } from '../platform/Pairing';
+import { classifyUnrecognizedPairQr, phonePairScanner } from '../platform/PhonePairScanner';
 import { PairingSsh } from '../models/PairingSsh';
 import { phonePasswordLogin } from '../platform/PhonePasswordLogin';
 import { isPairingAddress } from '../core/WireCompatibility';
@@ -21,9 +22,9 @@ import { nativeVoipCall } from '../platform/NativeVoipCall';
 import { toastCenter } from '../models/ToastCenter';
 import { Haptics } from '../platform/Haptics';
 import { tr, trError } from '../design/Strings';
-import { decodeContinuationState } from '../core/ContinuationState';
+import { CONTINUATION_STATE_VERSION, decodeContinuationState, restoreContinuationScroll } from '../core/ContinuationState';
 import { formatSharedDraftText } from '../core/XiaoYiRoutes';
-import type { ShareHandoffEnvelope } from '../core/ShareExtensionFlow';
+import type { ShareHandoffClaim, ShareHandoffEnvelope } from '../core/ShareExtensionFlow';
 import { formatSharedMediaUrisSummary } from '../core/ShareExtensionFlow';
 import type { StarredSnapshot } from '../core/StarredMessages';
 import type { ExtensionUINavigationEffect } from '../models/ExtensionUI';
@@ -223,6 +224,18 @@ export function dispatchXiaoYiRoute(host: IndexXiaoYiRouteHost): void {
   if (!dest) { model.pendingXiaoYiRoute = ''; return; }
   if (dest !== 'settings_xiaoyi' && (!model.profile.id || host.navigationRestoredScope !== model.scope())) return;
   model.pendingXiaoYiRoute = '';
+  // Session and meetings resolve the addressed owner below. Other destinations operate on
+  // the current model only: neither a delayed XiaoYi receipt nor an old widget card may open
+  // another workspace or manager.
+  const card = Wire.bool(parsed, 'cardRoute');
+  const profile = Wire.text(parsed, 'profile');
+  const manager = Wire.text(parsed, 'manager');
+  if (card && (profile || manager) && !profile) return;
+  if (dest !== 'session' && dest !== 'meetings') {
+    if ((profile && profile !== model.profile.id) ||
+      (manager && (!profile || manager !== (model.profile.manager || '')))) return;
+    if (card && profile && (model.profile.manager || '') !== manager) return;
+  }
   host.closeOverlays();
   if (dest === 'usage') { host.openTokenUsage(); return; }
   if (dest === 'search') { host.openFullSearch(); return; }
@@ -232,10 +245,10 @@ export function dispatchXiaoYiRoute(host: IndexXiaoYiRouteHost): void {
   if (dest === 'agents') { host.openSpace('agents'); return; }
   if (dest === 'session') {
     const machine = Wire.text(parsed, 'machine'), session = Wire.text(parsed, 'session');
-    const profile = Wire.text(parsed, 'profile') || model.profile.id;
-    const manager = Wire.text(parsed, 'manager') || model.profile.manager;
-    if (profile && machine && session) {
-      model.openNotification(Wire.payload(['profile', 'manager', 'machine', 'session'], [profile, manager, machine, session])).catch(() => {});
+    const targetProfile = profile || (card ? '' : model.profile.id);
+    const targetManager = manager || (!card && targetProfile === model.profile.id ? model.profile.manager : '');
+    if (targetProfile && machine && session) {
+      model.openNotification(Wire.payload(['profile', 'manager', 'machine', 'session'], [targetProfile, targetManager, machine, session])).catch(() => {});
     }
     return;
   }
@@ -248,14 +261,11 @@ export function dispatchXiaoYiRoute(host: IndexXiaoYiRouteHost): void {
   }
   if (dest === 'todos') { host.openSpace(model.todosPageVisible() ? 'todo' : 'persona'); return; }
   if (dest === 'meetings') {
-    const targetProfile = Wire.text(parsed, 'profile');
-    const targetManager = Wire.text(parsed, 'manager');
-    if (targetManager && !targetProfile) {
-      return;
-    }
-    if (targetProfile && (model.profile.id !== targetProfile || (targetManager && model.profile.manager !== targetManager))) {
-      model.prepareShareHandoffTarget(targetProfile, targetManager).then((ok: boolean) => {
-        if (ok) host.openSpace('recordings');
+    if (manager && !profile) return;
+    if (profile && (model.profile.id !== profile || ((card || manager) && (model.profile.manager || '') !== manager))) {
+      model.prepareShareHandoffTarget(profile, manager).then((ok: boolean) => {
+        // The generic handoff treats an absent manager as the saved default, but a scoped card does not.
+        if (ok && (!card || (model.profile.id === profile && (model.profile.manager || '') === manager))) host.openSpace('recordings');
       }).catch(() => {});
       return;
     }
@@ -321,43 +331,29 @@ export interface IndexContinuationHost {
 export function dispatchPendingContinuation(host: IndexContinuationHost): void {
   const model = host.model;
   if (!model.pendingContinuation || !model.ready) return;
+  restoreContinuationScroll();
   const state = decodeContinuationState(model.pendingContinuation);
-  if (!state) {
+  if (!state || state.version !== CONTINUATION_STATE_VERSION || (state.demoMode !== model.demo && (model.demo || !!model.profile.id))) {
     model.pendingContinuation = '';
     model.clearPendingContinuationDraft();
     return;
   }
-  const isDemo = model.demo;
-  const isMultiManager = Array.isArray(model.managers) && model.managers.length > 1;
-  if (state.demoMode) {
-    if (!isDemo && !!model.profile.id) {
-      model.pendingContinuation = '';
-      model.clearPendingContinuationDraft();
-      return;
-    }
-    if (!isDemo && !model.profile.id) model.useDemo();
-  } else {
-    const mismatchProfile = !state.profileScope || (!!model.profile.id && model.profile.id !== state.profileScope);
-    const mismatchManager = state.version >= 2
-      ? (!!model.profile.id && state.managerId !== model.profile.manager)
-      : ((!!state.managerId && !!model.profile.id && model.profile.manager !== state.managerId) ||
-        (!state.managerId && isMultiManager));
-    if (isDemo || mismatchProfile || mismatchManager) {
-      model.pendingContinuation = '';
-      model.clearPendingContinuationDraft();
-      return;
-    }
+  if (state.demoMode && !model.demo) {
+    const pending = model.pendingContinuation;
+    model.useDemo(true).then((): void => {
+      // If navigation is still restoring, ShellRoutes consumes the pending state when ready.
+      if (host.model === model && model.demo && model.pendingContinuation === pending) dispatchPendingContinuation(host);
+    });
+    return;
   }
-  if (!model.profile.id || host.navigationRestoredScope !== model.scope()) return;
   const currentScope = model.demo ? 'demo' : model.profile.id;
   const currentManager = model.demo ? '' : model.profile.manager;
-  if (!state.demoMode &&
-    (currentScope !== state.profileScope ||
-      (state.version >= 2 ? state.managerId !== currentManager : (!state.managerId && isMultiManager) || (!!state.managerId && state.managerId !== currentManager)))) {
+  if (model.profile.id && (state.demoMode !== model.demo || state.profileScope !== currentScope || state.managerId !== currentManager)) {
     model.pendingContinuation = '';
     model.clearPendingContinuationDraft();
     return;
   }
+  if (!model.profile.id || host.navigationRestoredScope !== model.scope()) return;
   model.pendingContinuation = '';
   host.closeOverlays();
   const sectionSpaces: readonly string[] = ['persona', 'agents', 'inbox', 'settings', 'projects', 'todo', 'knowledge', 'health', 'devices', 'schedules', 'recordings', 'applications', 'overview', 'resources'];
@@ -377,6 +373,7 @@ export function dispatchPendingContinuation(host: IndexContinuationHost): void {
     matchedTarget = pool.find((item: ResourceRow) => item.machine === state.machineId && (item.session || item.id) === state.sessionId);
   }
   if (matchedTarget) {
+    restoreContinuationScroll(state);
     const targetSid = matchedTarget.session || matchedTarget.id;
     const alreadySelected = model.selected.machine === matchedTarget.machine &&
       (model.selected.session || model.selected.id) === targetSid;
@@ -637,13 +634,28 @@ export function runIndexConfirmScannedPairing(host: IndexPairingHost, value: str
   });
 }
 
-export async function runIndexChoosePairingPhoto(host: IndexPairingHost): Promise<void> {
+export async function runIndexChoosePairingPhoto(host: IndexPairingHost, useSystemScan: boolean = false): Promise<void> {
   if (host.getScanning() || host.model.busy) return;
   const revision = host.nextScanRevision();
   const active = (): boolean => host.isPhotoActive(revision);
   host.setScanning(true);
   host.model.error = '';
   try {
+    if (useSystemScan) {
+      const abilityCtx = host.uiContext.getHostContext() as common.UIAbilityContext;
+      if (!abilityCtx) return;
+      const raw = await phonePairScanner.scanWithSystemUI(abilityCtx);
+      if (!active() || !raw) return;
+      try {
+        Pairing.parse(raw);
+      } catch (_) {
+        host.model.error = classifyUnrecognizedPairQr(raw);
+        return;
+      }
+      host.setScanning(false);
+      runIndexConfirmScannedPairing(host, raw);
+      return;
+    }
     const options = new photoAccessHelper.PhotoSelectOptions();
     options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
     options.maxSelectNumber = 1;
@@ -651,12 +663,21 @@ export async function runIndexChoosePairingPhoto(host: IndexPairingHost): Promis
     if (!active() || !selected.photoUris.length) return;
     const found = await detectBarcode.decode({ uri: selected.photoUris[0] }, { scanTypes: [scanCore.ScanType.QR_CODE] });
     if (!active()) return;
-    const codes = Array.from(new Set<string>(found.map((item: scanBarcode.ScanResult) => item.originalValue)));
+    const codes = Array.from(new Set<string>(found.map((item: scanBarcode.ScanResult) => item.originalValue).filter((v: string) => !!v)));
     if (codes.length !== 1) throw new Error('phone_pair_photo_invalid');
+    try {
+      Pairing.parse(codes[0]);
+    } catch (_) {
+      throw new Error(classifyUnrecognizedPairQr(codes[0]));
+    }
     host.setScanning(false);
     runIndexConfirmScannedPairing(host, codes[0]);
   } catch (err) {
-    if (active() && (err as BusinessError).code !== 13900012) host.model.error = 'phone_pair_photo_invalid';
+    const code = (err as BusinessError).code;
+    const msg = (err as Error).message;
+    if (active() && code !== 13900012 && code !== 1000500002) {
+      host.model.error = msg === 'phone_pair_computer_link' ? msg : (useSystemScan ? 'phone_pair_qr_unrecognized' : 'phone_pair_photo_invalid');
+    }
   } finally {
     if (revision === host.getScanRevision()) host.setScanning(false);
   }
@@ -805,44 +826,50 @@ export interface IndexShareHandoffHost {
 
 export async function runIndexApplyShareHandoff(
   host: IndexShareHandoffHost,
-  handoff: ShareHandoffEnvelope
+  claim: ShareHandoffClaim
 ): Promise<void> {
-  if (!handoff || handoff.autoSend !== false) return;
-  if (handoff.targetManagerId && !handoff.targetProfileId) return;
-  const initialOwner = host.currentModel();
-  if (handoff.targetProfileId) {
-    const switched = await initialOwner.prepareShareHandoffTarget(handoff.targetProfileId, handoff.targetManagerId).catch(() => false);
-    if (!switched) return;
+  const handoff = claim.envelope;
+  let transferred = false;
+  try {
+    if (handoff.autoSend !== false || handoff.mode !== 'draft' || claim.until <= Date.now()) return;
+    if (!handoff.targetProfileId) return;
+    const initialOwner = host.currentModel();
+    if (!await initialOwner.prepareShareHandoffTarget(
+      handoff.targetProfileId, handoff.targetManagerId).catch(() => false)) return;
+    const targetOwner = host.currentModel();
+    if (claim.until <= Date.now() || targetOwner !== initialOwner) return;
+    if (targetOwner.demo || targetOwner.profile.id !== handoff.targetProfileId) return;
+    if (targetOwner.profile.manager !== handoff.targetManagerId) return;
+    const stagedText = handoff.draftText ||
+      formatSharedDraftText(handoff.title, handoff.text, handoff.url) ||
+      formatSharedMediaUrisSummary(handoff.mediaUris);
+    if (!stagedText) return;
+    const result = await targetOwner.setPendingShareDraft(claim, stagedText);
+    if (result === 'delivered') {
+      transferred = true;
+      await claim.acknowledge();
+      return;
+    }
+    if (result !== 'staged') return;
+    transferred = true;
+    if (host.currentModel() !== targetOwner || targetOwner.profile.id !== handoff.targetProfileId ||
+      targetOwner.profile.manager !== handoff.targetManagerId || targetOwner.demo) {
+      targetOwner.clearPendingShareDraft();
+      return;
+    }
+    host.closeDrawerOverlays();
+    await openShareDestination(host, targetOwner, handoff);
+  } catch (_) {
+    host.currentModel().error = transferred ? 'request_updated' : 'cache_unavailable';
+  } finally {
+    // Once staged, the model owns the claim until the matching chat saves the draft.
+    if (!transferred) await claim.release();
   }
-  const targetOwner = host.currentModel();
-  if (handoff.targetProfileId && (targetOwner.demo || targetOwner.profile.id !== handoff.targetProfileId)) return;
-  if (handoff.targetManagerId && (targetOwner.demo || targetOwner.profile.manager !== handoff.targetManagerId)) return;
+}
+
+async function openShareDestination(host: IndexShareHandoffHost, targetOwner: ClientModel, handoff: ShareHandoffEnvelope): Promise<void> {
   const scope = targetOwner.scope();
   const generation = targetOwner.connectionGeneration();
-  const profileScope = targetOwner.demo ? 'demo' : targetOwner.profile.id;
-  const currentManager = targetOwner.demo ? '' : targetOwner.profile.manager;
-  host.closeDrawerOverlays();
-  if (handoff.mode === 'todo' && (handoff.todoTitle || handoff.draftText)) {
-    if (targetOwner.connected || targetOwner.demo) {
-      await targetOwner.createTodoFromText(
-        handoff.todoTitle || handoff.draftText,
-        handoff.title,
-        handoff.todoDueDate,
-        handoff.todoDueAt,
-        handoff.todoLocation,
-        tr('nlp_detected_location')
-      ).catch(() => {});
-    } else {
-      targetOwner.setPendingShareTodo(handoff, tr('nlp_detected_location'));
-    }
-    host.openSpace(targetOwner.todosPageVisible() ? 'todo' : 'persona');
-    return;
-  }
-  const stagedText = handoff.draftText ||
-    formatSharedDraftText(handoff.title, handoff.text, handoff.url) ||
-    formatSharedMediaUrisSummary(handoff.mediaUris);
-  if (!stagedText) return;
-  targetOwner.setPendingShareDraft(profileScope, handoff.targetMachineId, handoff.targetSessionId, stagedText, currentManager);
   if (handoff.targetMachineId && handoff.targetSessionId) {
     const targetProfile = handoff.targetProfileId || targetOwner.profile.id;
     const targetManager = handoff.targetManagerId || targetOwner.profile.manager;

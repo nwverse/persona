@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -43,7 +44,7 @@ const (
 	// instead of waiting silently through the whole outage (#19627 ARK R8 P2, inline 4813565442).
 	sentinelNotReadyMostDefault = 4
 	// sentinelRecoveryPromptMarker tags the hub's automatic resume instruction so logs and tests can identify it.
-	sentinelRecoveryPromptMarker = "[sentinel-recovery]"
+	sentinelRecoveryPromptMarker = taskapp.SentinelRecoveryMarker
 )
 
 // sentinelRecoveryGap is the mutable spacing used by the planner (overridable in tests).
@@ -145,11 +146,7 @@ func (s *Service) loadSentinelRecovery(ctx context.Context) sentinelRecoveryDoc 
 // mutateSentinelDoc instead.
 func (s *Service) saveSentinelRecovery(ctx context.Context, doc sentinelRecoveryDoc) {
 	if st := s.store(); st != nil {
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		if err := st.PutSetting(cctx, sentinelRecoveryKey, doc); err != nil {
-			s.logf("sentinel recovery: save budget: %v", err)
-		}
+		s.tasks.turns.judging.LogErr(s.tasks.turns.judging.DetachPut(ctx, 5*time.Second, st, sentinelRecoveryKey, doc), s.logf, "sentinel recovery: save budget: %v")
 		return
 	}
 	// Storeless fallback: publish the document through the atomic pointer. Production writes reach here only
@@ -295,7 +292,7 @@ func (s *Service) maybeSentinelRecoveryDoc(ctx context.Context, t Todo, agents [
 
 	// Budget exhausted: emit the user-level interrupted escalation once.
 	if ep.Attempts >= cap {
-		s.escalateSentinelRecovery(ctx, t, agents, now, ep, sentinelEscalationDetail(ep.Attempts))
+		s.escalateSentinelRecovery(ctx, t, agents, now, ep, taskapp.SentinelEscalationDetail(ep.Attempts))
 		return
 	}
 
@@ -500,9 +497,9 @@ func (s *Service) dispatchSentinelNudge(sweepCtx context.Context, t Todo, d sent
 			delete(b.sentinelInflight, t.ID)
 			b.sentinelInflightMu.Unlock()
 		}()
-		// Detach from the sweep's context: the loop's context is tied to manager lifetime, while a resume is allowed
-		// its own multi-minute budget exactly like the background offline-resume path in sendTaskInput.
-		s.deliverSentinelNudge(context.WithoutCancel(sweepCtx), t, d)
+		nctx, cancel := s.tasks.turns.judging.Ctx(context.WithoutCancel(sweepCtx))
+		defer cancel()
+		s.deliverSentinelNudge(nctx, t, d)
 	}()
 }
 
@@ -675,14 +672,5 @@ func firstAgentSession(agents []proto.Session) string {
 }
 
 func sentinelRecoveryMsgID(todoID, episodeKey string, attempt int) string {
-	return "sentinel-recovery:" + todoID + ":" + episodeKey + ":" + strconv.Itoa(attempt)
-}
-
-// sentinelEscalationDetail is the sanitized owner-facing cause. It contains only the fixed sentinel name and the
-// attempt count — never transcript tails, paths or errors. Repository-facing supervision detail is English (the
-// existing Chinese verdict words are legacy prompt data); this string is rendered through the supervision signal line.
-func sentinelEscalationDetail(attempts int) string {
-	return "The agent's turn ended with the runtime sentinel \"No response requested.\" (often after an interrupted tool " +
-		"call or a node OOM cascade); " + strconv.Itoa(attempts) + " automatic resume nudge(s) did not produce completed " +
-		"work, so the task needs an owner check of the task or node state."
+	return taskapp.SentinelRecoveryMsgID(todoID, episodeKey, attempt)
 }

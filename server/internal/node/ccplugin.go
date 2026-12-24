@@ -17,9 +17,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/claude/peer"
-	"github.com/nwverse/persona/server/internal/hooks"
-	"github.com/nwverse/persona/server/internal/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -229,7 +229,7 @@ var ccPluginInstalledFor = func(n *Node, dir string) bool {
 // ccPluginRejoined: no plugin of session id's claude c has polled this node yet, the node started a moment ago, and c
 // can have one (ccPluginRejoinWindow); true once its first poll came within ccPluginRejoinWait.
 func (n *Node) ccPluginRejoined(ctx context.Context, c claudeProc, id string) bool {
-	if time.Since(n.bootAt) > ccPluginRejoinWindow || c.dir == "" || !ccPluginInstalledFor(n, filepath.Dir(c.dir)) {
+	if time.Since(n.boot.node) > ccPluginRejoinWindow || c.dir == "" || !ccPluginInstalledFor(n, filepath.Dir(c.dir)) {
 		return false
 	}
 	deadline := time.Now().Add(ccPluginRejoinWait)
@@ -620,7 +620,7 @@ type ccPluginPermDoneRequest struct {
 }
 
 // The Claude Code plugin session/delivery state machine lives in
-// agentexec/claude/peer (plugin_registry.go). This node-side wrapper adds the
+// node/agentexec/claude/peer (plugin_registry.go). This node-side wrapper adds the
 // process-long permission ledger (resident.PermLedger) and keeps the historical
 // lowercase names so the Node orchestration and its white-box tests read
 // unchanged. The map/HTTP/ask orchestration stays in ccplugin.go.
@@ -816,9 +816,6 @@ func ccPluginNeedle(text string) string { return peer.PluginNeedle(text) }
 func ccPluginSeen(path string, offset int64, needle string) bool {
 	return peer.PluginSeen(path, offset, needle)
 }
-
-// ccPluginName stays available to root call sites/tests.
-const ccPluginName = peer.PluginName
 
 // setPermIdleTTLForTest shortens the ledger idle window for a test.
 func setPermIdleTTLForTest(d time.Duration) func() {

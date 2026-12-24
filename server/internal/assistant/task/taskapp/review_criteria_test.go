@@ -73,6 +73,27 @@ func TestReviewCriteriaWithModelLedPolicy(t *testing.T) {
 	}
 }
 
+// One refusal names every problem, so a single corrected review can pass (#36515).
+func TestCompleteReviewCriteriaNamesEveryProblemAtOnce(t *testing.T) {
+	doneWhen := []string{"Build", "Test", "Docs"}
+	err := CompleteReviewCriteriaError(doneWhen, []assistantwire.ReviewCheck{
+		{Criterion: "Build", Evidence: "red"}, {Criterion: "Old", Met: true, Evidence: "x"},
+	})
+	if err == nil {
+		t.Fatal("want a refusal")
+	}
+	for _, want := range []string{"4 problems", `(1) current done_when "Build" is not met`, `(2) check 2 names unknown current done_when "Old"`,
+		`(3) current done_when "Test" has no check`, `(4) current done_when "Docs" has no check`, "nothing was written"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal %q lacks %q", err, want)
+		}
+	}
+	single := CompleteReviewCriteriaError(doneWhen[:1], nil)
+	if want := `accepted: current done_when "Build" has no check; supply exactly one met check with non-empty evidence for every criterion; nothing was written`; single == nil || single.Error() != want {
+		t.Fatalf("single problem = %v, want the unchanged %q", single, want)
+	}
+}
+
 func TestCompleteReviewCriteriaRejectsInvalidChecks(t *testing.T) {
 	doneWhen := []string{"Build", "Test"}
 	valid := []assistantwire.ReviewCheck{{Criterion: doneWhen[0], Met: true, Evidence: "build proof"}, {Criterion: doneWhen[1], Met: true, Evidence: "test proof"}}
@@ -94,5 +115,20 @@ func TestCompleteReviewCriteriaRejectsInvalidChecks(t *testing.T) {
 				t.Fatalf("complete review error = %v, want %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestAllCriteriaEvidenced(t *testing.T) {
+	if AllCriteriaEvidenced(nil) {
+		t.Fatal("no criteria must not count as all evidenced")
+	}
+	if AllCriteriaEvidenced([]db.TodoCriterion{{State: "met"}, {State: "met"}}) != true {
+		t.Fatal("all met -> true")
+	}
+	if AllCriteriaEvidenced([]db.TodoCriterion{{State: "met"}, {State: "not_met"}}) {
+		t.Fatal("one not_met -> false")
+	}
+	if AllCriteriaEvidenced([]db.TodoCriterion{{State: "pending"}}) {
+		t.Fatal("pending -> false")
 	}
 }

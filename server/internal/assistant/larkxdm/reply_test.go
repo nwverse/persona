@@ -67,6 +67,8 @@ type testHost struct {
 	reviewSystems   []string
 	nextSessionID   func() string
 	startReturnID   func(testStartCall) string
+	startErr        error
+	sendErr         error
 	raiseHook       func(context.Context, assistantwire.OutsideDecisionRequest) (string, error)
 	sessionReusable func(context.Context, string, string) bool
 	reusableChecks  []string
@@ -107,14 +109,18 @@ func (h *testHost) StartGuest(_ context.Context, machine, id, key, prompt string
 	if !fullSession && (len(tools) > 1 || purpose != "") {
 		h.researchTools = append(h.researchTools, append([]string(nil), tools...))
 	}
+	if h.startErr != nil {
+		return "", h.startErr
+	}
 	if h.startReturnID != nil {
 		return h.startReturnID(req), nil
 	}
 	return id, nil
 }
-func (h *testHost) SendOnce(_ context.Context, _, session, text, clientMessageID string) error {
+func (h *testHost) SendOnce(_ context.Context, _ string, p map[string]any) error {
+	text, _ := p["text"].(string)
 	h.starts = append(h.starts, text)
-	return nil
+	return h.sendErr
 }
 func (h *testHost) SessionReusable(ctx context.Context, machine, session string) bool {
 	h.reusableChecks = append(h.reusableChecks, machine+"/"+session)
