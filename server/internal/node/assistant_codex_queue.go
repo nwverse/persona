@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -67,35 +66,6 @@ func (e assistantCodexQueueEntry) TextOnly() bool {
 		}
 	}
 	return true
-}
-
-// personaBlockRe matches one leading generated <persona-...> block. The context
-// snapshot is stored as its own text input item ahead of the user's words, so
-// the wire text of a queued assistant message starts with it; the queue strip
-// must show the owner's words, not the snapshot (Claude's projection stores
-// only the user text).
-var personaBlockRe = lazyre.New(`(?s)^\s*<persona-[a-z0-9-]+(?:\s[^>]*)?>.*?</persona-[a-z0-9-]+>\s*`)
-
-// assistantCodexDisplayText strips leading persona context/view-error blocks
-// from a wire queue text, leaving the user's own words.
-func assistantCodexDisplayText(full string) string {
-	s := full
-	for {
-		loc := personaBlockRe.FindStringIndex(s)
-		if loc == nil {
-			break
-		}
-		s = s[loc[1]:]
-	}
-	return strings.TrimSpace(s)
-}
-
-func assistantCodexDisplayTexts(texts []string) []string {
-	out := make([]string, len(texts))
-	for i, t := range texts {
-		out[i] = assistantCodexDisplayText(t)
-	}
-	return out
 }
 
 // assistantCodexInputText joins the text items of an outgoing input payload the
@@ -406,7 +376,7 @@ func (n *Node) assistantCodexEditQueue(ctx context.Context, p *assistantProc, ke
 		Images: assistantCodexQueueImages(entries),
 	}
 	for i, e := range entries {
-		answer.Queue[i] = assistantCodexDisplayText(e.Text())
+		answer.Queue[i] = codexqueue.DisplayText(e.Text())
 	}
 	seen := map[int]bool{}
 	for _, k := range keep {
