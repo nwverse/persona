@@ -2877,11 +2877,9 @@ test('the processes sessions run in are told when they change, and again to a no
   await n.ready
   await until('runtime ready', () => rt.ready)
   await until('told on connecting', () => n.last('runtime.session_pids')?.pids?.early === 5000)
-  assert.equal(rt.sessionPid('early', 5000), false, 'nothing new')
-  assert.equal(rt.sessionPid('late', 5001), true)
-  assert.equal(rt.sessionPid('early', 0), true)
+  rt.sessionPid('late', 5001)
+  rt.sessionPid('early', 0)
   await until('told as they change', () => JSON.stringify(n.last('runtime.session_pids')?.pids) === '{"late":5001}')
-  assert.throws(() => rt.sessionPid('late', -1), TypeError)
   const hellos = n.hellos
   n.peer.close(new Error('drop for reconnect'))
   await until('told again', () => n.hellos > hellos && n.last('runtime.session_pids')?.pids?.late === 5001)
