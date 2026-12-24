@@ -272,16 +272,18 @@ type DayStagingSnapshot = dayStagingSnapshot
 // policySnapshot is one consistent read of the settings the recording rules need. Main is null when the owner has no
 // main conversation on this Manager.
 type policySnapshot struct {
-	Main                 *SessionRef         `json:"main,omitempty"`
-	Guard                GuardPolicySnapshot `json:"guard"`
-	DebugSpeakerImport   bool                `json:"debug_speaker_import"`
-	RoomReadPolicy       bool                `json:"room_read_policy"`
-	Glossary             []string            `json:"glossary"`
-	DayStaging           DayStagingSnapshot  `json:"day_staging"`
-	LiveExplainerEnabled bool                `json:"live_explainer_enabled"`
-	LiveExplainerContext string              `json:"live_explainer_context,omitempty"`
-	PrivateAskEnabled    *bool               `json:"private_ask_enabled,omitempty"`
-	PrivateAskMode       string              `json:"private_ask_mode,omitempty"`
+	Main                   *SessionRef         `json:"main,omitempty"`
+	Guard                  GuardPolicySnapshot `json:"guard"`
+	DebugSpeakerImport     bool                `json:"debug_speaker_import"`
+	RoomReadPolicy         bool                `json:"room_read_policy"`
+	Glossary               []string            `json:"glossary"`
+	DayStaging             DayStagingSnapshot  `json:"day_staging"`
+	LiveExplainerSupported bool                `json:"live_explainer_supported,omitempty"`
+	LiveExplainerEnabled   bool                `json:"live_explainer_enabled"`
+	LiveExplainerContext   string              `json:"live_explainer_context,omitempty"`
+	PrivateAskSupported    bool                `json:"private_ask_supported,omitempty"`
+	PrivateAskEnabled      bool                `json:"private_ask_enabled,omitempty"`
+	PrivateAskMode         string              `json:"private_ask_mode,omitempty"`
 }
 
 // PolicySnapshot is the exported alias of the policy read.

@@ -497,9 +497,9 @@ class BudgetTests(unittest.TestCase):
 class DedupeAndCapTests(unittest.TestCase):
     def test_dedupe_keeps_first_order_and_highest_severity(self):
         findings = [
-            {"path": "a.py", "line": 1, "severity": "P2", "summary": "same", "suggestion": "s"},
-            {"path": "a.py", "line": 1, "severity": "P0", "summary": "same", "suggestion": "s"},
-            {"path": "a.py", "line": 2, "severity": "P1", "summary": "other", "suggestion": "s"},
+            {"path": "a.py", "line": 1, "severity": "P2", "category": "code", "summary": "same", "suggestion": "s"},
+            {"path": "a.py", "line": 1, "severity": "P0", "category": "code", "summary": "same", "suggestion": "s"},
+            {"path": "a.py", "line": 2, "severity": "P1", "category": "code", "summary": "other", "suggestion": "s"},
         ]
         out = r.dedupe_findings(findings)
         self.assertEqual([(f["summary"], f["severity"]) for f in out],
@@ -507,8 +507,8 @@ class DedupeAndCapTests(unittest.TestCase):
 
     def test_p2_cap_keeps_all_blockers_and_first_p2(self):
         findings = [
-            {"path": "a.py", "line": i, "severity": sev, "summary": "%s-%d" % (sev, i),
-             "suggestion": "s"}
+            {"path": "a.py", "line": i, "severity": sev, "category": "code",
+             "summary": "%s-%d" % (sev, i), "suggestion": "s"}
             for i, sev in enumerate(["P2", "P1", "P2", "P0", "P2", "P1", "P2"], start=1)
         ]
         kept = r.cap_p2_findings(findings, 2)

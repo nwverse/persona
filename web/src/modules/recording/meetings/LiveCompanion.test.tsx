@@ -11,6 +11,7 @@ import type { Recording } from "./recorder";
 
 const mockHub = vi.hoisted(() => ({
   listeners: new Map<string, Set<(msg: Record<string, unknown>) => void>>(),
+  explainerSupported: true,
   explainer: { enabled: false, context: "" },
   explanations: [] as LiveExplanation[],
   privateAsks: [] as PrivateAsk[],
@@ -20,6 +21,7 @@ const mockHub = vi.hoisted(() => ({
   explainerPuts: [] as Array<Record<string, unknown>>,
   justMePosts: [] as Array<Record<string, unknown>>,
   justMeHandler: null as null | ((body: Record<string, unknown>) => Record<string, unknown>),
+  sessionItems: [] as Array<Record<string, unknown>>,
 }));
 
 vi.mock("../../../lib/store", async (orig) => ({
@@ -43,13 +45,16 @@ vi.mock("../../../lib/api", async (orig) => ({
         next: 10,
         fed: 0,
         attendance: "off",
-        explainer: { ...mockHub.explainer },
+        ...(mockHub.explainerSupported ? { explainer: { ...mockHub.explainer } } : {}),
         explanations: [...mockHub.explanations],
         private_asks: [...mockHub.privateAsks],
         private_ask_enabled: mockHub.privateAskEnabled,
         private_ask_mode: mockHub.privateAskMode,
         revs: { ...mockHub.revs },
       };
+    }
+    if (path.includes("/items?")) {
+      return { items: [...mockHub.sessionItems] };
     }
     if (path.endsWith("/explainer") && init?.method === "PUT") {
       mockHub.explainerPuts.push(init.json ?? {});
@@ -65,6 +70,7 @@ vi.mock("../../../lib/api", async (orig) => ({
       const ask: PrivateAsk = {
         id: String(body.id ?? "a1"),
         question: String(body.text ?? ""),
+        mode: "direct",
         ref_explanation_id: typeof body.ref_explanation_id === "string" ? body.ref_explanation_id : undefined,
         ref_term: typeof body.ref_term === "string" ? body.ref_term : undefined,
         ref_at: typeof body.ref_at === "number" ? body.ref_at : undefined,
@@ -75,7 +81,7 @@ vi.mock("../../../lib/api", async (orig) => ({
       };
       mockHub.privateAsks = [...mockHub.privateAsks, ask];
       mockHub.revs.private_asks++;
-      return { mode: "direct", ask };
+      return { mode: "direct", private_ask: ask };
     }
     return {};
   }),
@@ -121,6 +127,7 @@ beforeEach(async () => {
   await initI18n("en");
   if (recording.locales) await addCatalogs(recording.locales);
   mockHub.listeners.clear();
+  mockHub.explainerSupported = true;
   mockHub.explainer = { enabled: false, context: "" };
   mockHub.explanations = [];
   mockHub.privateAsks = [];
@@ -130,6 +137,7 @@ beforeEach(async () => {
   mockHub.explainerPuts = [];
   mockHub.justMePosts = [];
   mockHub.justMeHandler = null;
+  mockHub.sessionItems = [];
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
@@ -246,6 +254,7 @@ describe("LiveExplainer + LiveAsk parallel companion", () => {
     expect(mockHub.justMePosts).toHaveLength(1);
     expect(mockHub.justMePosts[0]).toMatchObject({
       text: "How much fragmentation does it eliminate?",
+      accept_direct: true,
       ref_explanation_id: "exp_1",
       ref_term: "PagedAttention",
       ref_at: 12,
@@ -254,6 +263,99 @@ describe("LiveExplainer + LiveAsk parallel companion", () => {
     expect(askRows).toHaveLength(1);
     expect(askRows[0].getAttribute("data-state")).toBe("answered");
     expect(askRows[0].textContent).toContain("Direct answer for: How much fragmentation does it eliminate?");
+    expect(askRows[0].textContent).toContain("fast-direct");
+  });
+
+  it("reads direct POST answers immediately from private_ask without waiting for a live GET poll", async () => {
+    mockHub.justMeHandler = (body) => ({
+      mode: "direct",
+      private_ask: {
+        id: String(body.id),
+        question: String(body.text),
+        mode: "direct",
+        state: "answered",
+        answer: "Immediate direct reply from POST",
+        model: "instant-model",
+        asked_at: "2026-12-24T10:03:00Z",
+      },
+    });
+    // Note: mockHub.privateAsks stays empty so live GET cannot backfill the answer.
+    await mountHarness();
+
+    const askInput = host.querySelector('[data-testid="meeting-ask-input"]') as HTMLInputElement;
+    await act(async () => {
+      setInputValue(askInput, "Fast question?");
+    });
+    await act(async () => {
+      (host.querySelector('[data-testid="meeting-ask-send"]') as HTMLButtonElement).click();
+    });
+
+    const row = host.querySelector('[data-testid="meeting-ask"]') as HTMLElement;
+    expect(row.getAttribute("data-state")).toBe("answered");
+    expect(row.textContent).toContain("Immediate direct reply from POST");
+    expect(row.textContent).toContain("instant-model");
+  });
+
+  it("preserves main_chat mode and conversation coordinates across subsequent live syncs", async () => {
+    mockHub.privateAskMode = "main_chat";
+    mockHub.justMeHandler = (body) => {
+      const id = String(body.id);
+      const clientMsgId = `just-me-${id}`;
+      const record: PrivateAsk = {
+        id,
+        question: String(body.text),
+        mode: "main_chat",
+        state: "answered",
+        conversation: { machine_id: "m1", session_id: "s-main" },
+        client_msg_id: clientMsgId,
+        asked_at: "2026-12-24T10:04:00Z",
+      };
+      mockHub.privateAsks = [record];
+      mockHub.revs.private_asks++;
+      mockHub.sessionItems = [
+        { role: "user", kind: "text", client_msg_id: clientMsgId, text: String(body.text) },
+        { role: "assistant", kind: "text", text: "Answer read from main chat." },
+      ];
+      return {
+        mode: "main_chat",
+        conversation: { machine_id: "m1", session_id: "s-main" },
+        client_msg_id: clientMsgId,
+        private_ask: record,
+      };
+    };
+
+    await mountHarness();
+
+    const askInput = host.querySelector('[data-testid="meeting-ask-input"]') as HTMLInputElement;
+    await act(async () => {
+      setInputValue(askInput, "Check my notes");
+    });
+    await act(async () => {
+      (host.querySelector('[data-testid="meeting-ask-send"]') as HTMLButtonElement).click();
+    });
+    // Trigger another live refresh to confirm sync does not clobber main_chat mode or coordinates.
+    await act(async () => {
+      fireHub("meeting_live", {
+        type: "meeting_live",
+        recording_id: baseRec.id,
+        changed: ["private_asks"],
+        revs: { private_asks: mockHub.revs.private_asks + 1 },
+      });
+    });
+
+    const row = host.querySelector('[data-testid="meeting-ask"]') as HTMLElement;
+    expect(row.getAttribute("data-state")).toBe("answered");
+    expect(row.textContent).toContain("Answer read from main chat.");
+    expect(row.textContent).toContain("Open in the main chat");
+  });
+
+  it("hides explainer controls when an older manager omits live explainer support", async () => {
+    mockHub.explainerSupported = false;
+    await mountHarness();
+
+    expect(host.querySelector('[data-testid="meeting-explainer-panel"]')).toBeNull();
+    expect(host.querySelector('[data-testid="meeting-explainer-toggle"]')).toBeNull();
+    expect(mockHub.explainerPuts).toHaveLength(0);
   });
 
   it("displays all private Q&As without the legacy 3-item truncation", async () => {
