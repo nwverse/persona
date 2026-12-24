@@ -3,7 +3,6 @@ package node
 import (
 	"cmp"
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -373,10 +372,7 @@ func (n *Node) prepareClaudePendingRewind(ctx context.Context, id string, p *ass
 }
 
 // clearRewind forgets the rewind st waited to go on from, whose first message has gone in.
-func (st *sessionState) clearRewind() bool {
-	if !st.PendingRewindReset && st.PendingRewindAnchor == "" && st.PendingRewindCutUUID == "" {
-		return false
-	}
+func (st *sessionState) clearRewind() {
 	switch {
 	case st.PendingRewindReset: // a new file, which none of them is in
 		st.RewindCuts = nil
@@ -384,7 +380,6 @@ func (st *sessionState) clearRewind() bool {
 		st.RewindCuts = append(slices.Clone(st.RewindCuts), *st.PendingRewindCut)
 	}
 	st.PendingRewindAnchor, st.PendingRewindCutUUID, st.PendingRewindReset, st.PendingRewindCut = "", "", false, nil
-	return true
 }
 
 // restorePendingRewindReset restores the backed-up transcript file if starting the fresh replacement failed.
@@ -663,83 +658,32 @@ func (st *sessionState) hold(held []assistantInput) bool {
 	return len(held) > 0
 }
 
-// sendHeld gives conversation id the messages a rewind took back, in their order. The first one starts the conversation again
-// from the rewind point; the ones behind it wait in Claude Code's queue as before. Every send comes through here first
-// (assistantSend), so a newer message waits for them; one that does not go in stays for the next send or connection. It ends
-// with n's connection, whatever ctx is: the next one goes on from the state this one left (awaitHeldSends).
+// sendHeld gives conversation id the messages a rewind took back, in order: the first starts it again from the rewind point, the
+// others wait in Claude Code's queue as before. Every send comes through here first (assistantSend), so a newer message waits for
+// them. It ends with n's connection, whatever ctx is; one that does not go in stays for the next send or connection.
 func (n *Node) sendHeld(ctx context.Context, id string) {
-	if st, _ := n.state.get(id); len(st.RewindHeld) == 0 || runtimeextras.SendingHeld(ctx) {
+	next := func() []assistantwire.RewindHeld { st, _ := n.state.get(id); return st.RewindHeld }
+	if len(next()) == 0 || runtimeextras.SendingHeld(ctx) {
 		return
 	}
 	defer n.execution().Held().Take(id)()
-	conn := n.serveCtx
-	if conn == nil { // never served
-		conn = context.Background()
-	}
-	for conn.Err() == nil {
-		st, _ := n.state.get(id)
-		if len(st.RewindHeld) == 0 {
-			return
-		}
-		if err := n.sendHeldMessage(conn, id, st.RewindHeld[0]); err != nil {
-			n.logf("assistant %s: %d message(s) held for a rewind did not go in again yet: %v", short(id), len(st.RewindHeld), err)
-			return
-		}
-	}
-}
-
-// sendHeldMessage sends the first held message, which leaves the state with the send (inputAccepted). One the conversation
-// refuses for good goes to the manager, which shows it to the owner as not delivered, so that the ones behind it can go in.
-func (n *Node) sendHeldMessage(conn context.Context, id string, held assistantwire.RewindHeld) error {
-	ctx, cancel := context.WithTimeout(runtimeextras.WithSendingHeld(conn), 150*time.Second) // as recoverAssistantSend
-	defer cancel()
-	if !runtimeextras.HeldRetry(held) {
+	send := func(ctx context.Context, m assistantwire.RewindHeld) error {
 		launcher, execution, err := n.recoveryExecution(ctx, id)
-		if err == nil {
-			// The files it names were let in with its first send; they are looked at again like any.
-			sctx := context.WithValue(runtimeextras.WithInput(ctx, runtimeextras.HeldTurnInput(held), withClientMsgID), taskInputKey{}, true)
-			sctx = withSkillOwner(sctx, held.SkillOwner)
-			if held.Supervision {
-				sctx = context.WithValue(sctx, supervisionDeliveryKey{}, true)
-			}
-			_, err = n.assistantSend(sctx, id, "", launcher, held.Text, held.Images, "", "", execution)
-		}
-		if err == nil || !runtimeextras.HeldRefused(err) {
+		if err != nil {
 			return err
 		}
-		if kerr := runtimeextras.KeepHeldRefused(ctx, n.peer, id, held, err); kerr != nil {
-			return errors.Join(err, kerr)
+		ctx = context.WithValue(runtimeextras.WithInput(ctx, runtimeextras.HeldTurnInput(m), withClientMsgID), taskInputKey{}, true) // it may name files, as it did
+		if m.Supervision {
+			ctx = context.WithValue(ctx, supervisionDeliveryKey{}, true)
 		}
+		_, err = n.assistantSend(withSkillOwner(ctx, m.SkillOwner), id, "", launcher, m.Text, m.Images, "", "", execution)
+		return err
 	}
-	n.state.update(id, (*sessionState).popHeld)
-	return nil
-}
-
-// popHeld takes the first held message out: it went in, or never will.
-func (st *sessionState) popHeld() bool {
-	if len(st.RewindHeld) == 0 {
-		return false
+	drop := func() {
+		n.state.update(id, func(st *sessionState) bool { return runtimeextras.PopHeld(&st.RewindHeld) })
 	}
-	st.RewindHeld = slices.Clone(st.RewindHeld[1:])
-	return true
-}
-
-// awaitHeldSends returns once no held message is being sent. The connection has ended, so none starts; the one under way
-// finishes before its process and the state go to the next connection, which would send it again otherwise.
-func (n *Node) awaitHeldSends() {
-	if n.state == nil {
-		return
-	}
-	n.state.mu.Lock()
-	var ids []string
-	for id, st := range n.state.Sessions {
-		if len(st.RewindHeld) > 0 {
-			ids = append(ids, id)
-		}
-	}
-	n.state.mu.Unlock()
-	for _, id := range ids {
-		n.execution().Held().Take(id)()
+	if err := runtimeextras.SendHeld(n.serveCtx, n.peer, id, next, send, drop); err != nil {
+		n.logf("assistant %s: %d message(s) held for a rewind did not go in again yet: %v", short(id), len(next()), err)
 	}
 }
 

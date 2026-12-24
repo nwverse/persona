@@ -7,6 +7,8 @@ package sessionexec
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 )
@@ -109,6 +111,16 @@ func (q *Queue) tailOf(id string) chan struct{} {
 func (q *Queue) Take(id string) func() {
 	release, _ := q.Enter(context.Background(), id)
 	return release
+}
+
+// Wait returns once everything queued now, for any key, is done.
+func (q *Queue) Wait() {
+	q.mu.Lock()
+	tails := slices.Collect(maps.Values(q.tail))
+	q.mu.Unlock()
+	for _, done := range tails {
+		<-done
+	}
 }
 
 func (q *Queue) TryTake(id string) (func(), bool) {

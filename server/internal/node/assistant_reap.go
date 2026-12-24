@@ -476,7 +476,7 @@ func (n *Node) reapAssistants(ctx context.Context) {
 			}
 			n.cacheWarmPool().close()
 			n.stopAtConnectionEnd(ids, spare)
-			n.awaitHeldSends()
+			n.execution().Held().Wait()
 			return
 		case now := <-prune.C:
 			compaction.Prune(ctx, n.dir, now)

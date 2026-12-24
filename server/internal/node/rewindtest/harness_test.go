@@ -89,11 +89,10 @@ func fakeClaude(home string, argv []string) int {
 		return 0 // a probe
 	}
 	appendLine(filepath.Join(home, "starts"), argv)
-	for {
+	for tick := time.NewTicker(10 * time.Millisecond); ; <-tick.C {
 		if _, err := os.Stat(filepath.Join(home, "slow")); err != nil {
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 	path := transcriptPath(home)
 	parent := argAfter(argv, "--resume-session-at")

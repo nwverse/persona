@@ -70,7 +70,7 @@ func (n *Node) sessionSelectedSkills(ctx context.Context, id, text string) ([]as
 	if len(refs) == 0 {
 		return nil, nil
 	}
-	owner := skillOwnerFrom(ctx)
+	owner, _ := ctx.Value(skillOwnerKey{}).(string)
 	catalog, err := n.sessionSkillCatalog(ctx, owner, id)
 	if err != nil {
 		return nil, err

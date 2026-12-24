@@ -25,9 +25,7 @@ func TestCallNodeErrorsAndRawResult(t *testing.T) {
 		contains string
 	}{
 		{"outdated", errors.New("unknown method session.rewind"), 409, `"code":"node_outdated"`},
-		{"refusal", &rpc.Error{Code: "rewind_busy", Message: "busy", Data: json.RawMessage(`{"detail":"test detail"}`)}, 409, `"detail":"test detail"`},
-		// what the browser tells a turn that did not stop in time from a chat that changed by, as the manager passes it on after a stop
-		{"reason", &rpc.Error{Code: "rewind_busy", Message: "busy", Data: json.RawMessage(`{"reason":"not_stopped","delivered":"unknown"}`)}, 409, `"reason":"not_stopped"`},
+		{"refusal", &rpc.Error{Code: "rewind_busy", Message: "busy", Data: json.RawMessage(`{"delivered":"unknown","reason":"not_stopped"}`)}, 409, `"reason":"not_stopped"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rn.mu.Lock()

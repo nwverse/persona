@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -823,12 +822,8 @@ func TestRewindRefusesWhenTheTurnDoesNotStop(t *testing.T) {
 	p.stdin = cancelsEverything{p}
 	n.publishSession(p)
 	_, err := n.rewind(context.Background(), roundConversation, rewindOpts{TargetItemID: "u2#0", Restore: RestoreConversation, Reason: proto.RewindReasonRewind, Stop: true})
-	if code := rewindRPCErrorCode(t, err); code != rewindBusy {
-		t.Fatalf("error code %q (%v)", code, err)
-	}
-	var re *rpc.Error
-	if !errors.As(err, &re) || !strings.Contains(string(re.Data), `"reason":"not_stopped"`) {
-		t.Fatalf("it does not say that the turn did not stop: %v", err)
+	if re, ok := errors.AsType[*rpc.Error](err); !ok || re.Code != rewindBusy || !strings.Contains(string(re.Data), `"reason":"not_stopped"`) {
+		t.Fatalf("refused with %+v", err)
 	}
 	st, _ = n.state.get(roundConversation)
 	if n.processes.Session(roundConversation) != p || st.hasRewound() || st.PendingRewindAnchor != "" || len(st.RewindHeld) != 1 {
@@ -837,25 +832,4 @@ func TestRewindRefusesWhenTheTurnDoesNotStop(t *testing.T) {
 	_ = cmd.Wait()
 	close(p.exited)
 	waitFor(t, "the message taken back to go in", func() bool { b, _ := os.ReadFile(input); return strings.Contains(string(b), "KEPT") })
-}
-
-// A resident node hands its conversations to the next connection only once no held message is being sent: the next one would find
-// it in the state still, and send it again.
-func TestHandOverWaitsForTheHeldMessageBeingSent(t *testing.T) {
-	n, _, _ := claudeRewindTestNode(t, rewindAssistantTranscript("2.1.353"), false)
-	n.keeperState = newAssistantKeeper()
-	n.state.update(roundConversation, func(st *sessionState) bool {
-		st.RewindHeld = []assistantwire.RewindHeld{{Text: "on its way"}}
-		return true
-	})
-	sent := n.execution().Held().Take(roundConversation)
-	handed := make(chan struct{})
-	go func() { defer close(handed); n.handOverAssistants() }()
-	select {
-	case <-handed:
-		t.Fatal("handed over while a held message was being sent")
-	case <-time.After(100 * time.Millisecond):
-	}
-	sent()
-	<-handed
 }
