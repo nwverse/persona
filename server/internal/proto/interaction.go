@@ -396,8 +396,8 @@ type Interaction struct {
 	// GatedCommand is set by the node gate from the submitted command. Runtime-supplied values are discarded.
 	GatedCommand *GatedCommandSummary `json:"gated_command,omitempty"`
 	// MessagePreview is the outgoing message of a single recognized send/reply call, set by the node gate so the
-	// card can show the target, mentions and full body up front. It is display-only and grants nothing; runtime-
-	// supplied values are discarded.
+	// card can show the target, mentions and full body up front. It decides nothing in the node's gate, but the manager
+	// may let the send go with no card because of it (see ApprovalMessagePreview). Runtime-supplied values are discarded.
 	MessagePreview *ApprovalMessagePreview `json:"message_preview,omitempty"`
 	// LoopPathsVerified confirms the executing node checked fixed loop operands.
 	LoopPathsVerified bool `json:"loop_paths_verified,omitempty"`

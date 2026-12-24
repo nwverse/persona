@@ -2880,9 +2880,10 @@ once and nothing is lost.
 
 **Expand main chat tasks in the sidebar** (#22401) is no longer in Labs: #29760 replaced it with **Expand tasks & agents
 in sidebar** under Settings › Appearance › Icons & Navigation (`web/src/lib/sidebar-conversation-tree.ts`), on by default
-(#40317) and stored in this browser (`"0"` when explicitly turned off). When on, Main and ordinary chats, including pinned ones,
-expand inline to their open tasks and Agents with progress rings, attention counts, and hover summaries. Turning it off
-immediately restores the compact classic sidebar.
+for fresh browser profiles (#40317) and stored in this browser (`"0"` when explicitly turned off; pre-upgrade profiles with
+existing Persona browser state and no saved opt-in are migrated once via `persona.sidebar-conversation-tree.v2` so legacy
+off choices stay off). When on, Main and ordinary chats, including pinned ones, expand inline to their open tasks and Agents
+with progress rings, attention counts, and hover summaries. Turning it off immediately restores the compact classic sidebar.
 
 **Right-hand workspace** (#30419, `web/src/lib/labs-workspace.ts`) is off by default.
 Turning it on puts the panel beside an Agent or Persona chat under a row of tabs (see "Side
