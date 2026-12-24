@@ -80,8 +80,7 @@ func TestClaudeStartSettings(t *testing.T) {
 	}
 	writeFile(t, filepath.Join(home, ".claude/settings.work.json"), `{"env":{"ANTHROPIC_AUTH_TOKEN":"tok","ANTHROPIC_BASE_URL":"https://gw.example.com"}}`)
 	withLauncherSettings(t, map[string]string{"work": "~/.claude/settings.work.json"})
-	n.setManaged([]proto.ManagedLauncher{{Name: "m", BaseURL: "https://managed.example.com", Model: "m1", APIKey: "k"},
-		{Name: "mycc", Local: true, Args: []string{"--settings=~/.claude/settings.work.json"}}}) // its own --settings
+	n.setManaged([]proto.ManagedLauncher{{Name: "m", BaseURL: "https://managed.example.com", Model: "m1", APIKey: "k"}, {Name: "mycc", Local: true, Args: []string{"--settings=~/.claude/settings.work.json"}}}) // its own --settings
 	ctx, merged := context.Background(), func(name string) string { return filepath.Join(n.dir, "launcher-settings", name) }
 	for _, kind := range []string{"claude", "assistant"} {
 		ours, plugin := filepath.Join(n.dir, kind+"-settings.json"), filepath.Join(n.dir, kind+"-hooks")

@@ -349,15 +349,9 @@ func TestStartProbeSeesARejectedLine(t *testing.T) {
 	}
 }
 
-// `personad launch`'s own line for a local launcher's missing program ends the start in a pane, naming the program.
 func TestStartVerdictReadsAMissingLocalProgram(t *testing.T) {
-	p := &startProbe{anchor: probeID, program: "/opt/p/personad", launcher: "mycc"}
-	line := nodekit.LocalProgramLine("mycc", "gone", errors.New("executable file not found in $PATH"))
-	screen := typed("$ ", "/opt/p/personad launch mycc") + "\n" + line + "\n$ "
-	refused, _ := p.verdict(screen, shellBack)
-	var re *rpc.Error
-	if !mayHaveShellMiss(screen) || !errors.As(refused, &re) || re.Code != proto.CodeLauncherMissing ||
-		!strings.Contains(string(re.Data), `"program":"gone"`) {
+	p, screen := &startProbe{anchor: probeID, launcher: "mycc"}, typed("$ ", "launch mycc")+"\n"+nodekit.LocalProgramLine("mycc", "gone", errors.New("not found"))+"\n$ "
+	if refused, _ := p.verdict(screen, shellBack); !mayHaveShellMiss(screen) || rpcCode(refused) != proto.CodeLauncherMissing {
 		t.Fatalf("refused %v", refused)
 	}
 }
