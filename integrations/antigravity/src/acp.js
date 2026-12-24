@@ -18,7 +18,9 @@ DEFAULT_MCP_DISCOVERY_BACKOFF_MS=[500,1e3,2e3],
 // retries cannot spin in a tight loop. Normal 5s timeouts exceed every entry here and incur zero extra delay.
 DEFAULT_MCP_PRELOAD_TIMEOUT_BACKOFF_MS=[0,250,500,1e3,2e3],
 TERMINAL_MCP_RECEIPT_ISSUES=new Set(["empty_catalog","discovery_failed","proxy_exited"]),
-MCP_PRELOAD_DETAIL_MAX=240,
+// Only empty_catalog and discovery_failed are definite failures. Real agy closes mcp-proxy's stdin on a 5s preload
+// timeout, so the proxy writes proxy_exited on every ordinary timeout and must not short-circuit preload_timeout.
+DEFINITE_MCP_RECEIPT_ISSUES=new Set(["empty_catalog","discovery_failed"]),
 // A cold worker whose first discovery never confirms is flagged stale too (so it cannot be reused forever), but a
 // worker that genuinely cannot start the tools must not trigger an unbounded replace loop. Each replacement of a
 // cold-failing generation spends one budget token; after the limit the worker is left in place until the cooldown
@@ -479,10 +481,10 @@ _mcpUnavailable(method, reason, detail) {
     ? new RpcError("Antigravity can’t reach Google right now. Check the network connection, then try again.", "agy_mcp_unavailable", data)
     : new RpcError("Antigravity could not load Persona tools. Try again.", "agy_mcp_unavailable", data);
 }
-_prepareMcp(params, child, probe) {
-  // A retry re-prepares the same probe/receipt. Do not unlink it here: the reset at the receipt path truncates in
-  // place so the inode stays valid for the proxy's fs.watch lifetime. Unlinking killed a still-starting proxy on
-  // every discovery retry under load (2026-12-18 23:51 incident: three fresh workers all died the same way).
+_prepareMcp(params, child, probe, replaceReceipt = false) {
+  // A discovery_unconfirmed retry re-prepares the same probe/receipt in place so the inode stays valid for a still-
+  // starting proxy's fs.watch lifetime (#12-18 incident). A preload_timeout retry passes replaceReceipt=true because
+  // agy already closed the timed-out proxy's stdin and a late proxy_exited write must go to the unlinked old inode.
   probe.receipt = undefined;
   probe.child = child;
   probe.offset = params.mcpServers.length ? this._nativeLogOffset(child) : -1;
@@ -510,11 +512,12 @@ _prepareMcp(params, child, probe) {
     // replaces it only for terminal proxy states.
     const retryPrepare = probe.receiptPrepared === true;
     if (!retryPrepare) removeMcpReceipt(previous?.mcpReceipt);
+    else if (replaceReceipt) removeMcpReceipt(receipt);
     // A history read can finish before this resume is recorded. Its cleanup
     // must no longer own the path when we create the replacement receipt.
     if (previous?.inspectOnly) previous.mcpReceipt = undefined;
     // The same probe's receipt already exists from the triggering/resumed prepare: reset it in place so the proxy's
-    // watched inode stays valid. A missing path (first prepare, or a directory rebuilt after deletion) is created wx.
+    // watched inode stays valid. A missing path (first prepare, replaced after timeout, or rebuilt dir) is created wx.
     if (!resetOrCreateReceipt(receipt)) {
       throw this._mcpUnavailable("mcp.setup", "receipt_unavailable");
     }
@@ -530,9 +533,10 @@ _prepareMcp(params, child, probe) {
 }
 _mcpPreloadIssue(probe) {
   const receiptIssue = probe.receipt ? mcpReceiptIssue(probe.receipt) : undefined;
-  // A definite terminal receipt failure (discovery_failed / empty_catalog / proxy_exited) must never be masked as a
-  // retryable preload_timeout even when agy's native log also printed the preload failure marker.
-  if (TERMINAL_MCP_RECEIPT_ISSUES.has(receiptIssue)) return receiptIssue;
+  // Definite non-timeout receipt failures (discovery_failed / empty_catalog) must never be masked as retryable
+  // preload_timeout. proxy_exited is NOT definite: agy closes mcp-proxy's stdin on a 5s preload timeout, so
+  // proxy_exited alongside the timeout marker is preload_timeout and without it keeps its bounded retries.
+  if (DEFINITE_MCP_RECEIPT_ISSUES.has(receiptIssue)) return receiptIssue;
   const issue = this._sawMcpPreloadTimeout(probe.child, probe.offset) ? "preload_timeout" : receiptIssue;
   // agy starts no MCP server while it cannot fetch its account settings from Google (seen on 1.5.30), so a failed
   // preload whose native log says so is a network problem rather than a Persona tools problem.
@@ -635,12 +639,12 @@ async _recoverMcpPreload({ sessionId, params, originMethod, probe, seq, signal, 
   // count of 2; definite receipt failures stop immediately without blind retries.
   let lastResult = previousResult;
   let googleUnreachable = reason === "google_unreachable";
-  let lastNativeError = extractMcpPreloadError(this._readNativeLogDelta(child, probe.offset));
+  let lastNativeError = classifyMcpPreloadError(this._readNativeLogDelta(child, probe.offset));
   let attemptElapsedMs = lastAttemptMs;
   for (let attempt = 0; ; attempt++) {
     if (signal?.aborted) throw abortError(signal);
     if (this.closed) throw this.closeError || stoppedError();
-    if (TERMINAL_MCP_RECEIPT_ISSUES.has(reason)) break;
+    if (DEFINITE_MCP_RECEIPT_ISSUES.has(reason)) break;
     // The resume RPC can return before a heavily loaded mcp-proxy finishes tools/list and writes its pid into this
     // attempt's receipt. Poll that receipt first; when it confirms, discovery already succeeded and resending resume
     // would make _prepareMcp unlink the live receipt and kill the half-started proxy. The last resume's result is
@@ -658,7 +662,7 @@ async _recoverMcpPreload({ sessionId, params, originMethod, probe, seq, signal, 
     }
     if (reason === "discovery_unconfirmed" && probe.receipt) {
       const currentIssue = mcpReceiptIssue(probe.receipt);
-      if (TERMINAL_MCP_RECEIPT_ISSUES.has(currentIssue)) {
+      if (DEFINITE_MCP_RECEIPT_ISSUES.has(currentIssue)) {
         reason = currentIssue;
         break;
       }
@@ -694,26 +698,27 @@ async _recoverMcpPreload({ sessionId, params, originMethod, probe, seq, signal, 
     if (remainingMs <= 0) break;
     this.log(JSON.stringify({ event: "agy_mcp_preload", method: originMethod, outcome: "retrying", reason, attempt: attempt + 1 }));
     const attemptStarted = Date.now();
+    const replaceReceipt = reason === "preload_timeout";
     let res;
     try {
       res = await this.call("session/resume", resumeParams, Math.min(timeoutMs || remainingMs, remainingMs), {
         signal, opSeq: seq, expectedProc: child, assertLoaded,
-        prepareParams: (p) => this._prepareMcp(p, child, probe),
+        prepareParams: (p) => this._prepareMcp(p, child, probe, replaceReceipt),
       });
     } catch (err) {
       if (signal?.aborted) throw abortError(signal);
       if (this.closed) throw this.closeError || stoppedError();
       if (err?.code === "cancelled" && !this._sessionSeqValid(sessionId, child, seq)) reason = "session_changed";
       else if (err?.acpTimeout) {
-        // A session/resume timeout after Google was unreachable still reflects Google outage rather than Persona
-        // MCP failure unless the native log saw Google recover. Preserve google_unreachable so the hub classifies it.
+        // Preserve google_unreachable unless Google recovered, and preserve preload_timeout when the recovery budget
+        // cuts off the last retry so callers (e.g. scheduled runs) still see retryable:true.
         const logDelta = this._readNativeLogDelta(child, probe.offset);
-        const detail = extractMcpPreloadError(logDelta);
+        const detail = classifyMcpPreloadError(logDelta);
         if (detail) lastNativeError = detail;
         const googleReached = logDelta.includes(GOOGLE_REACHED_MARKER);
         if (googleReached) googleUnreachable = false;
         else if (logDelta.includes(GOOGLE_UNREACHABLE_MARKER)) googleUnreachable = true;
-        reason = googleUnreachable ? "google_unreachable" : "retry_timeout";
+        reason = googleUnreachable ? "google_unreachable" : reason === "preload_timeout" ? "preload_timeout" : "retry_timeout";
       }
       else throw err;
       break;
@@ -727,7 +732,7 @@ async _recoverMcpPreload({ sessionId, params, originMethod, probe, seq, signal, 
     }
     lastResult = res;
     const logDelta = this._readNativeLogDelta(child, probe.offset);
-    const detail = extractMcpPreloadError(logDelta);
+    const detail = classifyMcpPreloadError(logDelta);
     if (detail) lastNativeError = detail;
     reason = this._mcpPreloadIssue(probe);
     if (!reason) {
@@ -1015,14 +1020,23 @@ async _ensureSessionLoadedAttempt(sessionId, cwd, mcpServers = [], additionalDir
   if (this.inbox || this.guest) this._assertInboxAttested();
   const seq = this._beginSessionOp(sessionId);
   const probe = {};
+  const servers = Array.isArray(mcpServers) ? mcpServers : [];
+  const extraDirs = (Array.isArray(additionalDirectories) ? additionalDirectories.filter(Boolean) : []).map(dir => sessionPath(dir, this.launchCwd));
+  const mcpKey = JSON.stringify(servers), extraDirsKey = JSON.stringify(extraDirs);
+  const loadKey = !inspectOnly && !opts?.expectedProc ? `${mcpKey}\0${extraDirsKey}` : "";
   let lock;
   try {
-    // Two overlapping resumes must never use the same discovery confirmation.
+    // Two overlapping resumes must never use the same discovery confirmation; a queued caller waiting on an identical
+    // load shares an agy_mcp_unavailable outcome instead of spending a second 45s budget back-to-back.
     if (this.verifyPersonaMcp && !this.guest) {
       const locks = this.mcpLoads ??= new Map();
-      while (locks.has(sessionId)) await awaitSignal(locks.get(sessionId), signal);
-      lock = Promise.withResolvers();
-      locks.set(sessionId, lock.promise);
+      while (locks.has(sessionId)) {
+        const existing = locks.get(sessionId);
+        await awaitSignal(existing.promise, signal);
+        if (loadKey && existing.key === loadKey && existing.error) throw existing.error;
+      }
+      lock = { ...Promise.withResolvers(), key: loadKey, error: null };
+      locks.set(sessionId, lock);
     }
     // A live send may renew tool discovery on this same loaded session. It
     // must never start a process or load an evicted session to do so.
@@ -1030,9 +1044,6 @@ async _ensureSessionLoadedAttempt(sessionId, cwd, mcpServers = [], additionalDir
     else await this.ensureStarted(0, opts);
     if (signal?.aborted) throw abortError(signal);
     if (this.inbox || this.guest) this._assertInboxAttested();
-    const servers = Array.isArray(mcpServers) ? mcpServers : [];
-    const extraDirs = (Array.isArray(additionalDirectories) ? additionalDirectories.filter(Boolean) : []).map(dir => sessionPath(dir, this.launchCwd));
-    const mcpKey = JSON.stringify(servers), extraDirsKey = JSON.stringify(extraDirs);
     const loaded = this.loadedSessions.get(sessionId);
     if (loaded?.loadedAt > 0 && (!loaded.inspectOnly || inspectOnly) && loaded.extraDirsKey === extraDirsKey &&
         (servers.length ? loaded.mcpKey === mcpKey && (!loaded.mcpReceipt || !mcpReceiptIssue(loaded.mcpReceipt)) : loaded.mcpKey)) return;
@@ -1082,6 +1093,9 @@ async _ensureSessionLoadedAttempt(sessionId, cwd, mcpServers = [], additionalDir
     }
     return res;
   } catch (error) {
+    if (lock && error?.code === "agy_mcp_unavailable" && this.mcpStaleCause !== "cold_discovery_unconfirmed") {
+      lock.error = error;
+    }
     if (probe.child) this.evictSession(sessionId, probe.child, seq);
     throw error;
   } finally {
@@ -1182,35 +1196,29 @@ function describeMcpReceipt(path) {
   return "unparseable";
 }
 
-function sanitizeMcpPreloadError(raw) {
-  if (!raw) return "";
-  let text = String(raw)
-    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)([^\s"'<>`]+)/gi, (_m, scheme, rest) => {
-      const authEnd = rest.search(/[/?#]/);
-      let auth = authEnd >= 0 ? rest.slice(0, authEnd) : rest;
-      let tail = authEnd >= 0 ? rest.slice(authEnd) : "";
-      const at = auth.lastIndexOf("@");
-      if (at >= 0) auth = "[REDACTED]@" + auth.slice(at + 1);
-      const q = tail.search(/[?#]/);
-      if (q >= 0) tail = tail.slice(0, q) + "?[REDACTED]";
-      return scheme + auth + tail;
-    })
-    .replace(/\b(Bearer|Basic|Token)\s+[^\s"',;)\]}]+/gi, "$1 [REDACTED]")
-    .replace(/(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|password|passwd|secret|token|authorization|cookie|x-api-key|x-goog-api-key)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s"',;)\]}]+)/gi, "$1[REDACTED]")
-    .replace(/\b(?:eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9_]{10,}|AIza[0-9A-Za-z_-]{20,}|ya29\.[0-9A-Za-z_-]{10,})\b/g, "[REDACTED]")
-    .replace(/\s+/g, " ")
-    .trim();
-  return text.length > MCP_PRELOAD_DETAIL_MAX ? `${text.slice(0, MCP_PRELOAD_DETAIL_MAX - 3)}...` : text;
-}
-
-function extractMcpPreloadError(logDelta) {
+// Classify the native preload error into a closed set of known causes so raw upstream text (which may contain
+// credentials or tokens in arbitrary formats) is never written to logs.
+function classifyMcpPreloadError(logDelta) {
   if (!logDelta) return "";
   const prefix = MCP_PRELOAD_TIMEOUT_MARKER + ":";
   const idx = logDelta.lastIndexOf(prefix);
   if (idx < 0) return "";
   const rest = logDelta.slice(idx + prefix.length);
   const end = rest.search(/[\r\n]/);
-  return sanitizeMcpPreloadError((end >= 0 ? rest.slice(0, end) : rest).trim());
+  const line = (end >= 0 ? rest.slice(0, end) : rest).trim();
+  if (!line) return "";
+  if (/context deadline exceeded|timed? ?out|i\/o timeout/i.test(line)) return "timeout";
+  if (/context cance(l|ll)ed/i.test(line)) return "canceled";
+  if (/connection refused|econnrefused/i.test(line)) return "connection_refused";
+  if (/connection reset|econnreset|broken pipe|epipe/i.test(line)) return "connection_reset";
+  if (/\beof\b|closed pipe/i.test(line)) return "eof";
+  if (/no such host|\bdns\b|eai_again|enotfound/i.test(line)) return "dns_error";
+  if (/executable file not found|no such file or directory|\benoent\b/i.test(line)) return "not_found";
+  if (/permission denied|\beacces\b|\beperm\b/i.test(line)) return "permission_denied";
+  if (/\b40[13]\b|unauthorized|forbidden|authentication/i.test(line)) return "auth_error";
+  if (/\b50[0234]\b|bad gateway|service unavailable/i.test(line)) return "http_5xx";
+  if (/\btls\b|x509|certificate/i.test(line)) return "tls_error";
+  return "other";
 }
 
 function isPidDead(pid, killFn = process.kill) {

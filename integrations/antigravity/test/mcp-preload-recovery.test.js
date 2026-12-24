@@ -61,9 +61,18 @@ async function preload(msg, sessionId, config) {
   })
   proxies.set(sessionId, proxy)
   const listed = new Promise((resolve) => {
-    proxy.once('error', resolve)
-    proxy.once('exit', resolve)
-    proxy.stdin.on('error', resolve)
+    let settled = false
+    let timedOut = false
+    let timer
+    const done = (flag = false) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(flag)
+    }
+    proxy.once('error', () => done(timedOut))
+    proxy.once('exit', () => done(timedOut))
+    proxy.stdin.on('error', () => done(timedOut))
     createInterface({ input: proxy.stdout }).on('line', (line) => {
       const response = JSON.parse(line)
       if (response.id === 1) {
@@ -72,11 +81,23 @@ async function preload(msg, sessionId, config) {
           jsonrpc: '2.0', id: 2, method: 'tools/list', params: { fail: config.failList },
         }) + '\\n')
       }
-      if (response.id === 2) resolve()
+      if (response.id === 2) done(false)
     })
+    if (Number(config.preloadTimeoutMs) > 0) {
+      timer = setTimeout(() => {
+        timedOut = true
+        // Real agy closes mcp-proxy stdin when preload times out, causing proxy to exit and write proxy_exited.
+        try { proxy.stdin.end() } catch {}
+        if (config.waitProxyExitOnTimeout) {
+          timer = setTimeout(() => done(true), 2000)
+        } else {
+          done(true)
+        }
+      }, Number(config.preloadTimeoutMs))
+    }
   })
   proxy.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize' }) + '\\n')
-  await listed
+  return await listed
 }
 
 createInterface({ input: process.stdin, crlfDelay: Infinity }).on('close', () => {
@@ -131,7 +152,10 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on('close', () =>
         })
         if (receiptPath) setTimeout(() => writeFileSync(receiptPath, process.pid + '\\n'), Number(c.lateReceiptMs))
         return
-      } else await preload(msg, msg.params.sessionId, c)
+      } else {
+        const timedOut = await preload(msg, msg.params.sessionId, c)
+        if (timedOut && logFile) appendFileSync(logFile, c.warnLine || ${JSON.stringify(PRELOAD_WARN)})
+      }
       if (c.receiptStatus) {
         const server = msg.params?.mcpServers?.find(({ name }) => name === 'persona')
         const receiptName = server?.args?.[server.args.indexOf('--receipt') + 1]
@@ -565,10 +589,14 @@ describe('agy acp MCP preload timeout detection and recovery', () => {
       { warnOnResumeCount: 5, resumeDelays: [0, 800] },
       { mcpPreloadRetryLimit: 2, mcpPreloadRecoveryBudgetMs: 120 },
     )
-    await assert.rejects(client.ensureSessionLoaded('s-budget', dir, MCP_SERVERS), { code: 'agy_mcp_unavailable' })
+    await assert.rejects(client.ensureSessionLoaded('s-budget', dir, MCP_SERVERS), (err) => {
+      assert.equal(err.code, 'agy_mcp_unavailable')
+      assert.deepEqual(err.data, { delivered: 'none', retryable: true, reason: 'preload_timeout' })
+      return true
+    })
     assert.equal(calls().filter((c) => c.method === 'session/resume').length, 2)
     assert.notEqual(client.loadedSessions.get('s-budget')?.mcpKey, JSON.stringify(MCP_SERVERS))
-    assert.equal(preloadLogs(logs).at(-1)?.reason, 'retry_timeout')
+    assert.equal(preloadLogs(logs).at(-1)?.reason, 'preload_timeout')
   })
 
   it('resets appliedModel/appliedMode/appliedEffort/appliedOrch after session/resume in ensureSessionLoaded and newSession recovery', TIMEOUT, async (t) => {
@@ -1220,7 +1248,6 @@ describe('budget-driven preload_timeout retries, definite receipt failures, and 
   for (const [receiptStatus, cfg] of [
     ['discovery_failed', { preload: true, failList: true, warnOnResumeCount: 10 }],
     ['empty_catalog', { preload: true, warnOnResumeCount: 10 }],
-    ['proxy_exited', { receiptStatus: 'proxy_exited', warnOnResumeCount: 10 }],
   ]) {
     it(`reports definite receipt failure ${receiptStatus} immediately without mistaking it for preload_timeout`, TIMEOUT, async (t) => {
       const { dir, client, calls, logs } = makeHarness(t, cfg, { verifyPersonaMcp: true, mcpPreloadRecoveryBudgetMs: 5_000 })
@@ -1237,6 +1264,135 @@ describe('budget-driven preload_timeout retries, definite receipt failures, and 
       assert.equal(failed?.receiptState, receiptStatus)
     })
   }
+
+  it('recovers when agy closes mcp-proxy stdin on preload timeout (proxy_exited + timeout marker) across >2 retries', TIMEOUT, async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-preload-close-proxy-'))
+    const timedUpstream = join(dir, 'timed-upstream.mjs')
+    // Answers tools/list once readyMs have elapsed from t0 (simulating a shared hub flight outlasting >3 preloads).
+    writeFileSync(timedUpstream, `import { createInterface } from 'node:readline'
+const t0 = Number(process.argv[2]), readyMs = Number(process.argv[3])
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n')
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const m = JSON.parse(line)
+  if (m.id === undefined) return
+  if (m.method === 'initialize') return send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'persona', version: '1' } } })
+  if (m.method === 'tools/list') {
+    const wait = Math.max(10, t0 + readyMs - Date.now())
+    setTimeout(() => send({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'ask_user', inputSchema: { type: 'object' } }] } }), wait)
+  }
+})
+`)
+    const { client, calls } = makeHarness(
+      t,
+      { preload: true, preloadTimeoutMs: 180, waitProxyExitOnTimeout: true },
+      { verifyPersonaMcp: true, mcpPreloadRecoveryBudgetMs: 5_000, mcpPreloadTimeoutBackoffMs: [0] },
+      dir,
+    )
+    await client.ensureStarted()
+    const t0 = Date.now()
+    const servers = [{ name: 'persona', command: process.execPath, args: [PROXY, process.execPath, timedUpstream, String(t0), '850'], env: [] }]
+    await client.ensureSessionLoaded('s-real-proxy-timeout', dir, servers)
+    const resumes = calls().filter((c) => c.method === 'session/resume')
+    assert.ok(resumes.length >= 4, `expected >= 4 resumes past the old limit of 2, got ${resumes.length}`)
+    assert.equal(client.mcpPromptIssue('s-real-proxy-timeout'), undefined)
+  })
+
+  it('keeps bounded 2 retries for proxy_exited without timeout marker and recovers from a one-shot proxy crash', TIMEOUT, async (t) => {
+    // 1. Continuous proxy_exited without timeout marker retries twice (3 resumes total), then reports proxy_exited.
+    {
+      const { dir, client, calls, logs } = makeHarness(
+        t,
+        { receiptStatus: 'proxy_exited' },
+        { verifyPersonaMcp: true, mcpPreloadRecoveryBudgetMs: 5_000 },
+      )
+      const servers = proxiedMcp(dir, [{ name: 'ask_user', inputSchema: { type: 'object' } }])
+      await assert.rejects(client.ensureSessionLoaded('s-proxy-crash-all', dir, servers), (err) => {
+        assert.equal(err.code, 'agy_mcp_unavailable')
+        assert.deepEqual(err.data, { delivered: 'none', retryable: false, reason: 'proxy_exited' })
+        return true
+      })
+      assert.equal(calls().filter((c) => c.method === 'session/resume').length, 3, 'proxy_exited without timeout keeps 2 retries')
+      assert.equal(preloadLogs(logs).at(-1)?.receiptState, 'proxy_exited')
+    }
+
+    // 2. Proxy that crashes once on startup recovers on retry.
+    {
+      const dir = mkdtempSync(join(tmpdir(), 'agy-proxy-crash-once-'))
+      const flag = join(dir, 'crashed')
+      const crashOnce = join(dir, 'crash-once.mjs')
+      writeFileSync(crashOnce, `import { existsSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+const [flag, ...rest] = process.argv.slice(2)
+if (!existsSync(flag)) { writeFileSync(flag, ''); process.exit(1) }
+const p = spawn(process.execPath, rest, { stdio: 'inherit' })
+p.on('exit', (c) => process.exit(c ?? 0))
+process.on('SIGTERM', () => p.kill())
+`)
+      const catalog = join(dir, 'catalog.json')
+      writeFileSync(catalog, JSON.stringify([{ name: 'ask_user', inputSchema: { type: 'object' } }]))
+      const servers = [{ name: 'persona', command: process.execPath, args: [PROXY, process.execPath, crashOnce, flag, UPSTREAM, catalog], env: [] }]
+      const { client, calls } = makeHarness(t, { preload: true }, { verifyPersonaMcp: true }, dir)
+      await client.ensureSessionLoaded('s-proxy-crash-once', dir, servers)
+      assert.equal(calls().filter((c) => c.method === 'session/resume').length, 2)
+      assert.equal(client.mcpPromptIssue('s-proxy-crash-once'), undefined)
+    }
+  })
+
+  it('replaces the receipt inode on preload_timeout retry so a late-exiting old proxy cannot spoil the next attempt', TIMEOUT, async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-late-exit-'))
+    const slowExit = join(dir, 'slow-exit.mjs')
+    const flag = join(dir, 'first')
+    // First spawn hangs and takes 400ms to exit on SIGTERM; second spawn answers immediately.
+    writeFileSync(slowExit, `import { existsSync, writeFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const flag = process.argv[2]
+const first = !existsSync(flag)
+if (first) writeFileSync(flag, '')
+process.on('SIGTERM', () => setTimeout(() => process.exit(0), first ? 400 : 0))
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n')
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const m = JSON.parse(line)
+  if (m.id === undefined) return
+  if (m.method === 'initialize') return send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'persona', version: '1' } } })
+  if (m.method === 'tools/list' && !first) send({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'ask_user', inputSchema: { type: 'object' } }] } })
+})
+`)
+    const servers = [{ name: 'persona', command: process.execPath, args: [PROXY, process.execPath, slowExit, flag], env: [] }]
+    const { client } = makeHarness(
+      t,
+      { preload: true, preloadTimeoutMs: 150 },
+      { verifyPersonaMcp: true, mcpPreloadRecoveryBudgetMs: 5_000, mcpPreloadTimeoutBackoffMs: [0] },
+      dir,
+    )
+    await client.ensureSessionLoaded('s-late-exit', dir, servers)
+    // Wait past the old proxy's 400ms delayed exit and verify the confirmed receipt is still live and unspoiled.
+    await new Promise((r) => setTimeout(r, 600))
+    assert.equal(client.mcpPromptIssue('s-late-exit'), undefined, 'late-exiting old proxy must not write proxy_exited into the new receipt')
+  })
+
+  it('shares an agy_mcp_unavailable preload failure with an overlapping load for the same session instead of doubling the wait', TIMEOUT, async (t) => {
+    const { dir, client, calls } = makeHarness(
+      t,
+      { warnOnResumeCount: 100, resumeDelayMs: 120 },
+      { verifyPersonaMcp: true, mcpPreloadRecoveryBudgetMs: 400, mcpPreloadTimeoutBackoffMs: [0] },
+    )
+    const servers = proxiedMcp(dir, [{ name: 'ask_user', inputSchema: { type: 'object' } }])
+    const started = Date.now()
+    const [r1, r2] = await Promise.allSettled([
+      client.ensureSessionLoaded('s-dup-fail', dir, servers),
+      new Promise((r) => setTimeout(r, 40)).then(() => client.ensureSessionLoaded('s-dup-fail', dir, servers)),
+    ])
+    const elapsed = Date.now() - started
+    assert.equal(r1.status, 'rejected')
+    assert.equal(r2.status, 'rejected')
+    assert.equal(r1.reason.code, 'agy_mcp_unavailable')
+    assert.equal(r2.reason.code, 'agy_mcp_unavailable')
+    assert.equal(r2.reason.data?.reason, 'preload_timeout')
+    assert.equal(r2.reason.data?.retryable, true)
+    assert.ok(elapsed < 900, `second waiter must not run a second full budget, took ${elapsed}ms`)
+    const resumes = calls().filter((c) => c.method === 'session/resume').length
+    assert.ok(resumes <= 6, `expected single recovery round, got ${resumes} resumes`)
+  })
 
   it('paces fast-failing preload_timeout retries so they cannot spin in a tight loop until the budget ends', TIMEOUT, async (t) => {
     const { dir, client, calls } = makeHarness(
@@ -1303,29 +1459,35 @@ describe('budget-driven preload_timeout retries, definite receipt failures, and 
     }
   })
 
-  it('logs shortened native preload error with URL credentials and secrets redacted alongside receipt state', TIMEOUT, async (t) => {
-    const rawWarn =
-      "W1224 01:02:03.000000 120 session_handlers.go:401] Failed to preload the session's MCP servers: " +
-      'server "persona" at https://alice:super-secret-pw@hub.example.com:8443/mcp?token=tok_secret_123&api_key=k_secret_456#frag ' +
-      'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signatureSecret999 ' +
-      'x-api-key=rawApiSecret777 context deadline exceeded ' + 'z'.repeat(300) + '\n'
-    const { dir, client, logs } = makeHarness(
-      t,
-      { warnOnResumeCount: 10, warnLine: rawWarn },
-      { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 },
-    )
-    const servers = proxiedMcp(dir, [{ name: 'agents_list', inputSchema: { type: 'object' } }])
-    await assert.rejects(client.ensureSessionLoaded('s-sanitize', dir, servers), { code: 'agy_mcp_unavailable' })
-    const failed = preloadLogs(logs).at(-1)
-    assert.equal(failed?.outcome, 'failed')
-    assert.equal(failed?.reason, 'preload_timeout')
-    assert.equal(failed?.receiptState, 'empty')
-    assert.equal(typeof failed?.nativeError, 'string')
-    assert.ok(failed.nativeError.length > 0 && failed.nativeError.length <= 240, `length=${failed.nativeError.length}`)
-    assert.ok(failed.nativeError.includes('server "persona"'), failed.nativeError)
-    assert.ok(failed.nativeError.includes('https://[REDACTED]@hub.example.com:8443/mcp?[REDACTED]'), failed.nativeError)
-    for (const secret of ['super-secret-pw', 'tok_secret_123', 'k_secret_456', 'eyJhbGciOiJIUzI1NiJ9', 'signatureSecret999', 'rawApiSecret777']) {
-      assert.equal(failed.nativeError.includes(secret), false, `secret leaked: ${secret} in ${failed.nativeError}`)
+  it('logs only closed-set native preload error causes and receipt state without ever logging raw upstream text or secrets', TIMEOUT, async (t) => {
+    const secrets = [
+      'super-secret-pw', 'tok_secret_123', 'github_pat_secret999', 'S3CRETjsonVal', 'ApiKeySecret888',
+    ]
+    for (const [label, detail, wantCause] of [
+      ['timeout with JSON/env/URL secrets', `{"token":"${secrets[3]}"} PERSONA_A2A_TOKEN=${secrets[1]} https://bob:${secrets[0]}@hub.example.com/mcp?key=${secrets[2]} context deadline exceeded`, 'timeout'],
+      ['connection refused with ApiKey header', `Authorization: ApiKey ${secrets[4]} dial tcp 127.0.0.1:1: connect: connection refused`, 'connection_refused'],
+      ['EOF', `reading header: unexpected EOF (${secrets[1]})`, 'eof'],
+      ['unrecognized error', `custom failure {"password":"${secrets[0]}"} github_pat=${secrets[2]}`, 'other'],
+    ]) {
+      await t.test(label, async (t) => {
+        const rawWarn = `W1224 01:02:03.000000 120 session_handlers.go:401] Failed to preload the session's MCP servers: ${detail}\n`
+        const { dir, client, logs } = makeHarness(
+          t,
+          { warnOnResumeCount: 10, warnLine: rawWarn },
+          { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 },
+        )
+        const servers = proxiedMcp(dir, [{ name: 'agents_list', inputSchema: { type: 'object' } }])
+        await assert.rejects(client.ensureSessionLoaded('s-classify', dir, servers), { code: 'agy_mcp_unavailable' })
+        const failed = preloadLogs(logs).at(-1)
+        assert.equal(failed?.outcome, 'failed')
+        assert.equal(failed?.reason, 'preload_timeout')
+        assert.equal(failed?.receiptState, 'empty')
+        assert.equal(failed?.nativeError, wantCause)
+        const serialized = JSON.stringify(logs)
+        for (const secret of secrets) {
+          assert.equal(serialized.includes(secret), false, `secret leaked: ${secret}`)
+        }
+      })
     }
   })
 })
