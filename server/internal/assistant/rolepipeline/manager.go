@@ -769,7 +769,11 @@ func Resume(ctx context.Context, h ManagerHost, todoID string, now time.Time) (*
 			return nil, err
 		}
 		if !rework && p.Current >= 0 && p.Current < len(p.Stages) && len(p.Stages[p.Current].VerifySeats) > 0 {
-			ReleaseSeats(ctx, h.Delivery(todoID), p.Stages[p.Current].VerifySeats)
+			dh := h.Delivery(todoID)
+			_ = ReleaseRetiredSeats(ctx, dh, p.Stages[p.Current].VerifySeats, func(seat assistantwire.RolePipelineVerifySeat) error {
+				dh.Release(ctx, seat.MachineID, seat.SessionID)
+				return nil
+			})
 		}
 		if err := h.Dispatch(ctx, todoID, saved); err != nil {
 			return saved, fmt.Errorf("pipeline resumed, but the stage could not be dispatched: %w", err)

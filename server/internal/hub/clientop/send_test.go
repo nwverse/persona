@@ -140,6 +140,8 @@ func TestSendOutcomeDispatchBoundary(t *testing.T) {
 		{context.DeadlineExceeded, db.SendStateUnknown},
 		{rpc.NotSent(rpc.ErrDropped), db.SendStateUnknown},
 		{rpc.NotSent(&rpc.Error{Data: json.RawMessage(`{"delivered":"unknown"}`)}), db.SendStateUnknown},
+		{rpc.NotSent(&rpc.Error{Code: rpc.CodeLimitExceeded, Data: json.RawMessage(`{"delivered":"none","not_dispatched":true}`)}), ""},
+		{&rpc.Error{Code: rpc.CodeLimitExceeded, Message: "rpc: outgoing reply is too large"}, db.SendStateUnknown},
 	} {
 		if got := SendOutcome(tc.err); got != tc.want {
 			t.Errorf("%v: got %q, want %q", tc.err, got, tc.want)

@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -347,6 +348,15 @@ func EntryDeadline(ctx context.Context, err error) error {
 		return err
 	}
 	return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error()}
+}
+
+// BeforeDeviceDispatch certifies a manager-side refusal before any device call runs,
+// keeping deadline coding while preserving zero-dispatch evidence across the bus.
+func BeforeDeviceDispatch(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	return buswire.EncodeDispatchError(rpc.NotSent(err), EntryDeadline(ctx, err))
 }
 
 // ServeRelayedHTTP executes a hub-relayed HTTPRequest against handler s and records the HTTPResponse. In the trace

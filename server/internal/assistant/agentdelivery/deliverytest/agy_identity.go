@@ -25,6 +25,8 @@ type AGYDecisionFixture struct {
 	WakeReceiptLost    func() bool
 	SupervisorAnswer   func(*testing.T)
 	SetLink            func(*testing.T, string, bool)
+	LinkState          func(string) (time.Time, bool)
+	RollbackLink       func(string, time.Time)
 	SupervisorMessages func() []string
 	Retry              func() error
 }
@@ -277,6 +279,138 @@ func CheckAGYDecisionIdentity(t *testing.T, setup func(*testing.T, string) AGYDe
 			}
 		})
 	}
+	t.Run("released-agy-controlled-relink/wake", func(t *testing.T) {
+		h := setup(t, pane)
+		oldAt, active := h.LinkState(pane)
+		if !active || oldAt.IsZero() {
+			t.Fatalf("expected initial active link, got active=%v at=%v", active, oldAt)
+		}
+		h.SetLink(t, pane, false)
+		stopped := row(entityA, pane)
+		stopped.Status, stopped.State = proto.StatusOffline, ""
+		stopped.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopIdle}
+		live := row(pane, entityA)
+		live.Status, live.State = proto.StatusWorking, proto.StateWorking
+		h.List(stopped)
+		wire := InstallWakeNode(t, machine, live, false, "wake", nil, h.OnWake, h.OnNode, func(s proto.Session) { h.List(s) })
+		check(t, h, http.StatusAccepted, true)
+		newAt, active := h.LinkState(pane)
+		if !active || newAt.IsZero() || newAt.Truncate(time.Microsecond).Equal(oldAt.Truncate(time.Microsecond)) {
+			t.Fatalf("controlled relink did not commit a new active generation: old=%v new=%v active=%v", oldAt, newAt, active)
+		}
+		if r := h.Receipt(); !r.ProbeLinkedAt.Equal(newAt.Truncate(time.Microsecond)) || r.BindingPending {
+			t.Fatalf("controlled relink persisted stale generation: receipt=%+v newAt=%v", r, newAt)
+		}
+		if !h.WakeReceiptLost() || wire.Calls.Load() != 1 || wire.Wakes.Load() != 1 || wire.Sends.Load() != 0 {
+			t.Fatalf("before restart: wake RPCs=%d launches=%d sends=%d", wire.Calls.Load(), wire.Wakes.Load(), wire.Sends.Load())
+		}
+		h.Restart()
+		check(t, h, http.StatusAccepted, true)
+		wire.Seen.Store(true)
+		check(t, h, http.StatusOK, false)
+		if wire.Calls.Load() != 1 || wire.Wakes.Load() != 1 || wire.Sends.Load() != 1 || wire.Echoes.Load() != 1 {
+			t.Fatalf("controlled relink wake did not deliver once: wake RPCs=%d launches=%d sends=%d probes=%d", wire.Calls.Load(), wire.Wakes.Load(), wire.Sends.Load(), wire.Echoes.Load())
+		}
+	})
+	t.Run("released-agy-controlled-relink/refusal-handback", func(t *testing.T) {
+		h := setup(t, pane)
+		oldAt, _ := h.LinkState(pane)
+		h.SetLink(t, pane, false)
+		effects := noAGYEffects(t, h)
+		refused := row(entityA, pane)
+		refused.Status, refused.State = proto.StatusOffline, ""
+		refused.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopUser}
+		h.List(refused)
+		if code, body := h.Answer(); code != http.StatusOK {
+			t.Fatalf("controlled relink refusal status = %d: %s", code, body)
+		}
+		r := h.Receipt()
+		if r == nil || r.Delivery != "none" || r.ProbeSession != pane || string(r.Resume.Entity) != entityA ||
+			r.ProbeLinkedAt.IsZero() || r.ProbeLinkedAt.Equal(oldAt.Truncate(time.Microsecond)) || r.BindingPending || effects.Load() != 0 {
+			t.Fatalf("controlled relink refusal did not hand back under new generation: %+v oldAt=%v effects=%d", r, oldAt, effects.Load())
+		}
+		if _, active := h.LinkState(pane); active {
+			t.Fatal("controlled relink refusal did not roll back its committed generation")
+		}
+		for range 2 {
+			messages := h.SupervisorMessages()
+			if len(messages) != 1 || !strings.Contains(messages[0], r.Answer) {
+				t.Fatalf("supervisor didn't receive refusal handback once: %v", messages)
+			}
+		}
+		// Verify generation-scoped rollback never releases a newer generation.
+		h.SetLink(t, pane, true)
+		gen2, active := h.LinkState(pane)
+		if !active || gen2.IsZero() {
+			t.Fatalf("expected active relinked generation: active=%v at=%v", active, gen2)
+		}
+		h.RollbackLink(pane, r.ProbeLinkedAt)
+		if after, stillActive := h.LinkState(pane); !stillActive || !after.Truncate(time.Microsecond).Equal(gen2.Truncate(time.Microsecond)) {
+			t.Fatalf("stale generation rollback clobbered newer generation: active=%v after=%v gen2=%v", stillActive, after, gen2)
+		}
+		h.RollbackLink(pane, gen2)
+		if _, stillActive := h.LinkState(pane); stillActive {
+			t.Fatal("matching generation rollback did not release link")
+		}
+	})
+	t.Run("unlisted-native-agy-refusal-hands-back-after-restart", func(t *testing.T) {
+		h := setup(t, entityA)
+		effects := noAGYEffects(t, h)
+		h.List() // empty inventory on first answer
+		if code, body := h.Answer(); code != http.StatusAccepted {
+			t.Fatalf("unlisted native answer status = %d: %s", code, body)
+		}
+		original := h.Receipt()
+		if original == nil || !original.BindingPending || original.Resume.Required ||
+			original.ProbeSession != entityA || string(original.Resume.Entity) != entityA ||
+			original.ProbePhase != proto.SessionDeliveryPrepared || original.ProbeLinkedAt.IsZero() || original.ProbeID == "" ||
+			effects.Load() != 0 {
+			t.Fatalf("unlisted native answer did not record direct prepared intent: %+v", original)
+		}
+		h.Restart()
+		refused := row(entityA, "")
+		refused.Status, refused.State = proto.StatusOffline, ""
+		refused.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopUser}
+		h.List(refused)
+		for range 2 {
+			if err := h.Retry(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r := h.Receipt()
+		if r == nil || r.Delivery != "none" || r.ProbeID != original.ProbeID || r.ProbeSession != entityA ||
+			string(r.Resume.Entity) != entityA || !r.ProbeLinkedAt.Equal(original.ProbeLinkedAt) || r.BindingPending || effects.Load() != 0 {
+			t.Fatalf("unlisted native refusal did not hand back under original key: %+v effects=%d", r, effects.Load())
+		}
+		for range 2 {
+			messages := h.SupervisorMessages()
+			if len(messages) != 1 || !strings.Contains(messages[0], r.Answer) {
+				t.Fatalf("supervisor didn't receive unlisted native handback once: %v", messages)
+			}
+		}
+	})
+	t.Run("unlisted-native-agy-relinked-generation-stays-pending", func(t *testing.T) {
+		h := setup(t, entityA)
+		effects := noAGYEffects(t, h)
+		h.List()
+		if code, body := h.Answer(); code != http.StatusAccepted {
+			t.Fatalf("unlisted native answer status = %d: %s", code, body)
+		}
+		original := *h.Receipt()
+		h.SetLink(t, entityA, false)
+		h.SetLink(t, entityA, true)
+		h.Restart()
+		refused := row(entityA, "")
+		refused.Status, refused.State = proto.StatusOffline, ""
+		refused.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopUser}
+		h.List(refused)
+		if err := h.Retry(); err != nil {
+			t.Fatal(err)
+		}
+		if got := h.Receipt(); !got.SameAttempt(&original) || !h.Blocked() || effects.Load() != 0 {
+			t.Fatalf("relinked native generation must not hand back: %+v effects=%d", got, effects.Load())
+		}
+	})
 
 }
 

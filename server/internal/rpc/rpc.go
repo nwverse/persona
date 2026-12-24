@@ -1004,6 +1004,9 @@ func (p *Peer) waitCancel(done <-chan error, sent <-chan time.Time, replies <-ch
 
 func decodeReply(m message, out any) error {
 	if m.Error != nil {
+		if isInboundLimitNotDispatched(m.Error) {
+			return NotSent(m.Error)
+		}
 		return m.Error
 	}
 	if out != nil && len(m.Result) > 0 {

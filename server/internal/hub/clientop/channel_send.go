@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -79,12 +80,15 @@ func channelOutcome(err error) string {
 		if len(re.Data) != 0 && json.Unmarshal(re.Data, &reply) != nil {
 			return db.SendStateUnknown
 		}
+		if reply.OK || reply.Queued || reply.Held || reply.Waits || reply.Compact {
+			return db.SendStateUnknown
+		}
 		switch reply.Delivered {
 		case "none":
 			return ""
 		case "":
 			switch re.Code {
-			case proto.CodeAgentStopped, "dialog_open", "input_draft", "not_delivered":
+			case proto.CodeAgentStopped, "dialog_open", "input_draft", "not_delivered", nodeproto.CodeRestarting:
 				return ""
 			}
 		default:

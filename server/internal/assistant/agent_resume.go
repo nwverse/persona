@@ -242,13 +242,22 @@ func (s *Service) reopenAndResumeTodo(ctx context.Context, machine, self string,
 	return s.runTool(ctx, machine, self, "agent_send", sendArgs)
 }
 
-// rollbackResumeTodo undoes an activateResumeTodo re-link when the send does not happen (a refusal after the link, a
-// declined confirmation, or a node start that failed for a known reason): the link is released again so the to-do is
-// unassigned as before. A start whose result is unknown keeps the link, as the session may still come up. Best
-// effort: a failure here only logs, the caller's original error stands.
-func (s *Service) rollbackResumeTodo(ctx context.Context, todoID, mid, sid string) {
+// rollbackResumeTodo undoes a controlled re-link when the send did not happen; when linkedAt is given, only that generation is released.
+func (s *Service) rollbackResumeTodo(ctx context.Context, todoID, mid, sid string, linkedAt ...time.Time) {
 	now := time.Now().UTC()
 	s.todos.writing.Lock()
+	if len(linkedAt) > 0 {
+		s.todos.mu.RLock()
+		t := s.todos.todos[todoID]
+		matched := t != nil && agentdelivery.HasLinkGeneration(t.Agents, linkedAt[0], func(a TodoAgent) (time.Time, bool) {
+			return a.LinkedAt, a.MachineID == mid && a.SessionID == sid && a.active()
+		})
+		s.todos.mu.RUnlock()
+		if !matched {
+			s.todos.writing.Unlock()
+			return
+		}
+	}
 	if st, ok := s.todoDB().(todoAgentReleaser); ok {
 		if err := st.ReleaseTodoAgent(ctx, todoID, mid, sid, now); err != nil {
 			s.logf("resume todo %s: rollback release: %v", todoID, err)
@@ -258,8 +267,7 @@ func (s *Service) rollbackResumeTodo(ctx context.Context, todoID, mid, sid strin
 	if t, ok := s.todos.todos[todoID]; ok {
 		for i := range t.Agents {
 			if t.Agents[i].MachineID == mid && t.Agents[i].SessionID == sid && t.Agents[i].ReleasedAt == nil {
-				t.Agents[i].ReleasedAt = &now
-				t.UpdatedAt = now
+				t.Agents[i].ReleasedAt, t.UpdatedAt = &now, now
 			}
 		}
 	}

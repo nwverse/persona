@@ -506,6 +506,11 @@ func TestRecordedDecisionAGYIdentityAcrossRestart(t *testing.T) {
 					t.Fatalf("no link to release for %s", session)
 				}
 			},
+			LinkState: func(session string) (time.Time, bool) {
+				a, ok := ownerAnswerLink(todoNow(s, todo.ID), proto.Session{MachineID: "box", SessionID: session})
+				return a.LinkedAt, ok && a.active()
+			},
+			RollbackLink:       func(session string, at time.Time) { s.rollbackResumeTodo(t.Context(), todo.ID, "box", session, at) },
 			SupervisorMessages: func() []string { wakeRound(s); drainQueuedDigest(t, s, f); return idleDigestSends(f, "conv1") },
 			Retry:              func() error { return s.deliverRecordedDecision(t.Context(), todo.ID, askOf(s, todo.ID).AskedAt) },
 		}

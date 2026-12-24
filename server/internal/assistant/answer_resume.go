@@ -57,17 +57,16 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 				active.MachineID, active.SessionID))
 		}
 	}
-	// A stopped row usually retains its task link. A released link must be reactivated before resumeAllowed's
-	// open-task supervision check and restored if this start definitely did not happen. The router has already
-	// established that this answer is for t and that no linked Agent can receive it, so the explicit agent_send
-	// "latest released Agent" restriction does not apply here.
 	if _, open := s.openTodoOfAgent(am.ID, c.SessionID); !open {
-		if err := s.relinkAgentForOwnerAnswer(ctx, t, c, link); err != nil {
-			return preflight(err)
+		relinkedAt, relinkErr := s.relinkAgentForOwnerAnswer(ctx, t, c, link)
+		if relinkErr != nil {
+			return preflight(relinkErr)
 		}
+		link.LinkedAt, link.ReleasedAt = relinkedAt, nil
+		ctx = s.withDecisionLink(ctx, t.ID, c, link)
 		defer func() {
 			if err != nil && !answer.startSucceeded && !answerResumeUncertain(err) {
-				s.rollbackResumeTodo(context.WithoutCancel(ctx), t.ID, am.ID, c.SessionID)
+				s.rollbackResumeTodo(context.WithoutCancel(ctx), t.ID, am.ID, c.SessionID, relinkedAt)
 			}
 		}()
 	}
@@ -120,49 +119,25 @@ func (s *Service) checkAnswerResumeGuard(id string, guard func(Todo) bool) error
 	return nil
 }
 
-// ownerAnswerResumeCandidate resolves the latest non-dismissed task link even after the active link was released or
-// omitted from the machine's list. It never chooses a subagent. The node's own resume guards remain authoritative.
+// ownerAnswerResumeCandidate resolves the latest non-dismissed task link even after release or omission.
 func (s *Service) ownerAnswerResumeCandidate(ctx context.Context, t Todo) (proto.Session, bool) {
-	links := slices.Clone(t.Agents)
-	slices.SortFunc(links, func(a, b TodoAgent) int { return b.LinkedAt.Compare(a.LinkedAt) })
 	pipeline, err := s.loadRolePipeline(ctx, t.ID)
 	if err != nil {
 		s.logf("task %s: owner answer resume pipeline lookup: %v", t.ID, err)
 	}
-	for _, a := range links {
-		if a.DismissedAt != nil || a.ReleasedAt != nil && rolepipeline.IsReleasedReadonlyStageCandidate(pipeline, a.MachineID, a.SessionID) {
-			continue
-		}
-		c, _, ok := s.resolveTaskSession(ctx, a.MachineID, a.SessionID)
-		if !ok || c.IsSubagent {
-			continue
-		}
-		c.MachineID = a.MachineID
-		c.Cwd = cmp.Or(c.Cwd, a.Cwd)
-		c.Agent = cmp.Or(c.Agent, a.Agent)
-		return c, true
-	}
-	return proto.Session{}, false
+	return agentdelivery.SelectResumeCandidate(t.Agents, func(a TodoAgent) (string, string, string, string, time.Time, bool) {
+		return a.MachineID, a.SessionID, a.Cwd, a.Agent, a.LinkedAt, a.DismissedAt != nil || a.ReleasedAt != nil && rolepipeline.IsReleasedReadonlyStageCandidate(pipeline, a.MachineID, a.SessionID)
+	}, func(mid, sid string) (proto.Session, bool) {
+		c, _, ok := s.resolveTaskSession(ctx, mid, sid)
+		return c, ok
+	})
 }
 
 // ownerAnswerLink finds the task link represented by c, including a listed companion/alias row.
 func ownerAnswerLink(t Todo, c proto.Session) (TodoAgent, bool) {
-	var alias TodoAgent
-	aliases := 0
-	agy := agentdelivery.IsAGYDecisionAddress(c.SessionID)
-	for _, a := range t.Agents {
-		if a.DismissedAt != nil || a.MachineID != c.MachineID || !sessionNamesID(c, a.SessionID) {
-			continue
-		}
-		if a.SessionID == c.SessionID && (!agy || a.active()) {
-			return a, true
-		}
-		if !agy || alias.SessionID == "" || a.active() && (!alias.active() || a.LinkedAt.After(alias.LinkedAt)) {
-			alias = a
-		}
-		aliases++
-	}
-	return alias, aliases == 1 || agy && aliases > 0
+	return agentdelivery.SelectDecisionLink(t.Agents, c, func(a TodoAgent) (string, string, time.Time, bool, bool) {
+		return a.MachineID, a.SessionID, a.LinkedAt, a.active(), a.DismissedAt != nil
+	}, sessionNamesID)
 }
 
 func decisionAddressLinked(t Todo, c proto.Session, matches func(time.Time) bool) bool {
@@ -197,40 +172,65 @@ func (s *Service) rememberUnlistedDecision(ctx context.Context, t Todo, text str
 	return cmp.Or(agentdelivery.PrepareDecisionRecipient(ctx, address, decisionSendClientMsgID(t.ID, at, address.SessionID, text)), agentdelivery.ErrDecisionResumePending)
 }
 
-// otherRunningOwnerAnswerAgent returns another linked Agent that can actually receive a send. An unreleased link is
-// not proof that its process runs: a successor can leave the stopped predecessor's link active. A list/read failure
-// is not treated as a running competitor; the existing node resume guards still reject real conflicts.
 func (s *Service) otherRunningOwnerAnswerAgent(ctx context.Context, t Todo, c proto.Session) *TodoAgent {
-	for i := range t.Agents {
-		a := &t.Agents[i]
-		if a.DismissedAt != nil || a.MachineID != c.MachineID || a.SessionID == c.SessionID || sessionNamesID(c, a.SessionID) {
-			continue
-		}
-		row, _, ok := s.resolveTaskSession(ctx, a.MachineID, a.SessionID)
-		if !ok || stoppedAgent(row) || row.Status == proto.StatusOffline || row.Status == proto.StatusInterrupted ||
-			row.Capabilities != nil && !row.Capabilities.Send {
-			continue
-		}
-		return a
+	idx, ok := agentdelivery.OtherRunningAgent(t.Agents, c,
+		func(a TodoAgent) (string, string, bool) { return a.MachineID, a.SessionID, a.DismissedAt != nil },
+		sessionNamesID, func(mid, sid string) (proto.Session, bool) {
+			row, _, ok := s.resolveTaskSession(ctx, mid, sid)
+			return row, ok
+		}, stoppedAgent)
+	if !ok {
+		return nil
 	}
-	return nil
+	return &t.Agents[idx]
 }
 
-// relinkAgentForOwnerAnswer reactivates the exact session selected by the router. It deliberately does not revive a
-// dismissed link: dismissal is an explicit removal. The normal task-state and ownership guards still apply.
-func (s *Service) relinkAgentForOwnerAnswer(ctx context.Context, t Todo, c proto.Session, link TodoAgent) error {
-	if err := othersTask(c, t, t.Origin); err != nil {
-		return err
-	}
-	if t.DoneAt != nil {
-		return db.ErrTodoCompleted
+func (s *Service) relinkAgentForOwnerAnswer(ctx context.Context, t Todo, c proto.Session, link TodoAgent) (time.Time, error) {
+	if err := othersTask(c, t, t.Origin); err != nil || t.DoneAt != nil {
+		return time.Time{}, cmp.Or(err, db.ErrTodoCompleted)
 	}
 	if active := s.otherRunningOwnerAnswerAgent(ctx, t, c); active != nil {
-		return agentdelivery.MarkResumePreflight(fmt.Errorf("%w: %s/%s", errOwnerAnswerActiveAgent,
-			active.MachineID, active.SessionID))
+		return time.Time{}, agentdelivery.MarkResumePreflight(fmt.Errorf("%w: %s/%s", errOwnerAnswerActiveAgent, active.MachineID, active.SessionID))
 	}
-	return s.linkTodoAgentWithSource(ctx, t.ID, c.MachineID, c.SessionID, link.Title, link.Cwd,
-		cmp.Or(c.Agent, link.Agent), "", "answer_resume", "resume")
+	var relinkedAt time.Time
+	err := s.linkTodoAgentMembership(ctx, t.ID, c.MachineID, c.SessionID, link.Title, link.Cwd, cmp.Or(c.Agent, link.Agent), "", "answer_resume", "resume", todoAgentLinkMode{
+		beforeWrite: func() error {
+			cur, open := s.openTodoOfAgent(c.MachineID, c.SessionID)
+			if !open {
+				return nil
+			}
+			if cur.ID != t.ID {
+				return agentdelivery.MarkResumePreflight(fmt.Errorf("%s is already active on another open task %s", agentLabel(c), cur.ID))
+			}
+			return agentdelivery.ErrDecisionResumePending
+		},
+		linkedAt: &relinkedAt,
+	})
+	return relinkedAt, err
+}
+
+func (s *Service) preflightUnlistedRefusal(ctx context.Context, t Todo, a *acceptAsk, r *decisionAnswerReceipt) error {
+	if !r.CanPreflightLocalRefusal() {
+		return nil
+	}
+	worker, found := s.decisionRecipient(ctx, t.ID, *r)
+	pinned := agentdelivery.PinDecisionSession(worker, r.ProbeSession)
+	link, linked := ownerAnswerLink(t, pinned)
+	am, ok := s.device(ctx, pinned.MachineID)
+	if !found || !linked || link.SessionID != r.ProbeSession || !link.active() || !r.MatchesLink(link.LinkedAt) ||
+		!ok || !am.Reachable || s.otherRunningOwnerAnswerAgent(ctx, t, pinned) != nil {
+		return nil
+	}
+	ownerCtx := s.withDecisionLink(ctx, t.ID, pinned, link)
+	return agentdelivery.PreflightLocalRefusal(ownerCtx, worker, r.ProbeSession, r.ProbeID, func(p proto.Session) error {
+		if cur, open := s.openTodoOfAgent(am.ID, p.SessionID); open && cur.ID != t.ID {
+			return fmt.Errorf("%s is already active on another open task %s", agentLabel(p), cur.ID)
+		}
+		if err := s.resumeAllowed(ownerCtx, t.Origin, am, p, i18n.T(s.lang(ownerCtx), "assistant-tasks.answer_resume_why"), nil, resumeReview{}); err != nil && s.bindDecision(ctx, t.ID, a, r, true) {
+			return err
+		}
+		return nil
+	}, answerResumeCanTakeOver, agentUnavailable("assistant-tasks.route_agents_stopped"))
 }
 
 // noteAnswerTakeover records why the owner's answer could not stay with the original session. The supervisor handoff

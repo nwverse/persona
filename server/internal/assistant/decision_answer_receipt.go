@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
@@ -37,11 +36,8 @@ func answerBlocked(a *acceptAsk) bool {
 // answerRecorded refuses any other answer to a blocked round (#25534): only its recorded answer can be sent again.
 type answerRecorded struct{ error }
 
-func (e answerRecorded) Unwrap() error { return e.error }
-
-func errAnswerRecorded(a *acceptAsk) error {
-	return errRecordedChoice(a.Answer.Choice)
-}
+func (e answerRecorded) Unwrap() error     { return e.error }
+func errAnswerRecorded(a *acceptAsk) error { return errRecordedChoice(a.Answer.Choice) }
 
 func errRecordedChoice(choice string) error {
 	return answerRecorded{i18n.Err("assistant-reports.answer_recorded", i18n.Args{"answer": clip(oneLine(choice), 80)})}
@@ -76,7 +72,7 @@ func (s *Service) handBlockedAnswer(ctx context.Context, id, asked string) (acce
 }
 
 func decisionReceiptKey(askedAt time.Time) string {
-	return "todo:decision@" + askedAt.UTC().Format(timeKeyLayout)
+	return agentdelivery.ReceiptKey(askedAt, timeKeyLayout)
 }
 
 func decisionAnswerResult(a *acceptAsk) acceptResult {
@@ -332,34 +328,21 @@ func (s *Service) recordedDeliveryFailure(ctx context.Context, id string, askedA
 	return decisionAnswerResult(&acceptAsk{Answer: &receipt}), nil
 }
 
-type decisionAnswerSendBook struct{ running sync.Map }
+type decisionAnswerSendBook = agentdelivery.SendBook
 
 func (s *Service) scheduleDecisionAnswer(id string, askedAt time.Time) {
-	key := decisionAnswerSendKey(id, askedAt)
-	if !s.beginDecisionAnswerSend(key) {
-		return
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-		defer cancel()
-		defer s.endDecisionAnswerSend(key)
+	s.decisionSends.Schedule(decisionAnswerSendKey(id, askedAt), 3*time.Minute, func(ctx context.Context) {
 		if err := s.deliverRecordedDecision(ctx, id, askedAt); err != nil {
 			s.logf("task %s: recorded decision delivery: %v", id, err)
 		}
-	}()
+	})
 }
 
-func (s *Service) beginDecisionAnswerSend(key string) bool {
-	_, busy := s.decisionSends.running.LoadOrStore(key, true)
-	return !busy
-}
-
-func (s *Service) endDecisionAnswerSend(key string) {
-	s.decisionSends.running.Delete(key)
-}
+func (s *Service) beginDecisionAnswerSend(key string) bool { return s.decisionSends.Begin(key) }
+func (s *Service) endDecisionAnswerSend(key string)        { s.decisionSends.End(key) }
 
 func decisionAnswerSendKey(id string, askedAt time.Time) string {
-	return id + "@" + askedAt.UTC().Format(time.RFC3339Nano)
+	return agentdelivery.SendKey(id, askedAt)
 }
 
 // deliverRecordedDecision retries the exact committed answer through the same route as the first attempt. In
@@ -624,11 +607,14 @@ func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptAsk, r de
 		}
 	} else {
 		live, _ := filterTaskRouteAgents(s.taskAgents(ctx, t), true)
-		worker, ok := r.OriginalTarget(live)
-		if !ok || !s.bindDecision(ctx, t.ID, a, &r, true) {
+		if worker, ok := r.OriginalTarget(live); ok {
+			if !s.bindDecision(ctx, t.ID, a, &r, true) {
+				return decisionAnswerResult(a), nil
+			}
+			item, err = s.sendToTaskAgent(send, t.Origin, t.ID, agentdelivery.PinDecisionSession(worker, r.ProbeSession), r.RelayText, relay, r.Answer, guard)
+		} else if err = s.preflightUnlistedRefusal(send, t, a, &r); err == nil {
 			return decisionAnswerResult(a), nil
 		}
-		item, err = s.sendToTaskAgent(send, t.Origin, t.ID, agentdelivery.PinDecisionSession(worker, r.ProbeSession), r.RelayText, relay, r.Answer, guard)
 	}
 	if _, unconfirmed := errors.AsType[*completedNodeWriteError](err); unconfirmed || errors.Is(err, agentdelivery.ErrDecisionResumePending) {
 		return decisionAnswerResult(&acceptAsk{Answer: &r}), nil

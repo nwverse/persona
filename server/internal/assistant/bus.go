@@ -1309,13 +1309,13 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		if method == devicewire.MethodCall || method == devicewire.MethodReadCall || method == devicewire.MethodRetireCall {
 			var p devicewire.NodeCall
 			if err := json.Unmarshal(params, &p); err != nil {
-				return nil, err
+				return nil, managerhost.BeforeDeviceDispatch(ctx, err)
 			}
 			if method == devicewire.MethodReadCall && !devicewire.IsReadCallMethod(p.Method) {
-				return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: "devices.read_call requires a read-only node method"}
+				return nil, managerhost.BeforeDeviceDispatch(ctx, &rpc.Error{Code: bus.CodeInvalidParams, Message: "devices.read_call requires a read-only node method"})
 			}
 			if method == devicewire.MethodRetireCall && !nodeproto.SupportsRetireCancel(p.Method) {
-				return nil, &rpc.Error{Code: bus.CodeInvalidParams, Message: "devices.retire_call requires a cancellable retirement method"}
+				return nil, managerhost.BeforeDeviceDispatch(ctx, &rpc.Error{Code: bus.CodeInvalidParams, Message: "devices.retire_call requires a cancellable retirement method"})
 			}
 			// The caller's time bounds the manager's own steps before the node call too (#18578): a database that
 			// cannot answer the checks below answers CodeDeadline in time instead of holding the caller past its own
@@ -1330,7 +1330,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			if method == devicewire.MethodCall && p.Method == "session.modes" {
 				release, commit, err := s.models().BeginPickEffort(pre, machine, p.Params)
 				if err != nil {
-					return nil, entryDeadline(pre, err)
+					return nil, managerhost.BeforeDeviceDispatch(pre, err)
 				}
 				if release != nil {
 					defer release()
@@ -1347,11 +1347,11 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			if conversationWrite(p.Method) {
 				leave, err := s.admitConversationWrite(pre, p.Params, check)
 				if err != nil {
-					return nil, entryDeadline(pre, err)
+					return nil, managerhost.BeforeDeviceDispatch(pre, err)
 				}
 				defer leave()
 			} else if err := check(); err != nil {
-				return nil, entryDeadline(pre, err)
+				return nil, managerhost.BeforeDeviceDispatch(pre, err)
 			}
 			if devicewire.IsSessionStart(p.Method) {
 				finish := s.beginPlacementBind(ctx, machine, p.Params)

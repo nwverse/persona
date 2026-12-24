@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop/clientoptest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -358,4 +361,82 @@ func TestSendReplaySkipsManagerSideEffects(t *testing.T) {
 		h.bus.current = map[string]*busConn{devicesOwner: {peer: peer}}
 		return sendAs(h, m, body)
 	})
+}
+
+func TestSendOnceReleasesNodeRestartingAndKeepsWrittenEvidence(t *testing.T) {
+	clientoptest.CheckSendOnceNodeRestarting(t, func(t *testing.T, handler rpc.Handler) func(map[string]any) error {
+		h := newTestHub(t)
+		h.store = newSentStore()
+		m := newMachine(h, MachineConfig{ID: "box"})
+		registerMachine(h, m)
+		m.peer, _ = testRPCPair(t, nil, handler, nil)
+		return func(params map[string]any) error {
+			_, err := h.sendOnce(t.Context(), m, "session.send", params, "")
+			return err
+		}
+	})
+}
+
+func TestSendOnceRPCLimitsEnforceInboundRejectVsOversizedReply(t *testing.T) {
+	clientoptest.CheckSendOnceRPCLimitsEnforce(t, func(t *testing.T, limits rpc.Limits, handler rpc.Handler) (*rpc.Peer, func(map[string]any) error) {
+		h := newTestHub(t)
+		h.store = newSentStore()
+		m := newMachine(h, MachineConfig{ID: "box"})
+		registerMachine(h, m)
+		client, _ := clientoptest.LimitedRPCPair(t, limits, handler)
+		m.peer = client
+		return client, func(params map[string]any) error {
+			_, err := h.sendOnce(t.Context(), m, "session.send", params, "")
+			return err
+		}
+	})
+}
+
+type hubManagerDeletionFaultStore struct {
+	assistant.Store
+	clientoptest.DeletionFault
+}
+
+func (*hubManagerDeletionFaultStore) PutConversationDeletion(context.Context, string, string, json.RawMessage) error {
+	return errors.New("unexpected deletion write")
+}
+func (*hubManagerDeletionFaultStore) ConversationDeletedID(context.Context, string) (bool, error) {
+	return false, nil
+}
+func (s *hubManagerDeletionFaultStore) ConversationDeletion(context.Context, string, string) (json.RawMessage, bool, error) {
+	return nil, false, s.DeletionFault.Check()
+}
+
+type hubManagerCountingDevices struct {
+	*mirrorDevices
+	calls  atomic.Int32
+	onCall func()
+}
+
+func (d *hubManagerCountingDevices) Request(ctx context.Context, method string, params json.RawMessage) (any, bool, error) {
+	if method == devicewire.MethodCall {
+		d.calls.Add(1)
+		d.onCall()
+		return json.RawMessage(`{"ok":true}`), true, nil
+	}
+	return d.mirrorDevices.Request(ctx, method, params)
+}
+
+func TestSendOnceRealManagerDeletionReadErrorRecoversSameKey(t *testing.T) {
+	h := newTestHub(t)
+	h.store, h.bus.idents = newSentStore(), &memIdents{}
+	mux := http.NewServeMux()
+	h.busRoutes(mux)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	st := &hubManagerDeletionFaultStore{Store: newMemStore()}
+	devs := &hubManagerCountingDevices{mirrorDevices: mirrorOf(h), onCall: func() { st.Dispatched.Store(true) }}
+	dialAssistantWithStore(t, h, srv.URL, false, st, func(o *assistant.BusOptions) { o.Devices = devs })
+	setBusNodeReady(h)
+	m := h.newManagedMachine(MachineConfig{ID: "box"})
+	registerMachine(h, m)
+	clientoptest.CheckSendOnceManagerDeletionFault(t, func(params map[string]any) error {
+		_, err := h.sendOnce(t.Context(), m, "session.send", params, "")
+		return err
+	}, &st.FailPre, &st.FailPost, &st.Dispatched, &devs.calls)
 }

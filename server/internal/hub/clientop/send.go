@@ -235,7 +235,7 @@ func SendOutcome(err error) string {
 			Delivered string `json:"delivered"`
 		}
 		_ = json.Unmarshal(re.Data, &d)
-		if d.Delivered == db.SendStateUnknown || re.Code == devicewire.CodeDeadline && !notSent && d.Delivered != "none" {
+		if d.Delivered == db.SendStateUnknown || (re.Code == devicewire.CodeDeadline || re.Code == rpc.CodeLimitExceeded) && !notSent && d.Delivered != "none" {
 			return db.SendStateUnknown
 		}
 		return ""

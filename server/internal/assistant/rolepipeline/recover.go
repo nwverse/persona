@@ -690,13 +690,13 @@ func claimRecoveryOp(ctx context.Context, host RecoverHost, todoID string, expec
 }
 
 func releaseRecoveryClaim(ctx context.Context, host RecoverHost, todoID string, expected assistantwire.RolePipelineRecoveryOp, now time.Time, stale bool) {
-	_, _ = updateRecoveryOp(ctx, host, todoID, expected, now, func(_ *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp) error {
+	_, _ = updateRecoveryOp(ctx, host, todoID, expected, now, func(p *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp) error {
 		op.ClaimedAt, op.ClaimUntil = time.Time{}, time.Time{}
 		if op.Action == assistantwire.RolePipelineRecoveryActionNudgeReceipt && op.DeliveredAt.IsZero() {
-			stale = stale || manualNudgeExhausted(op)
-			if stale {
-				op.NudgeRetryAt = time.Time{}
+			if stale || manualNudgeExhausted(op) {
+				retireManualNudge(p, op, now)
 			}
+			return nil
 		}
 		if stale && (len(op.RetiredSeats) == 0 || !op.SeatsReleasedAt.IsZero()) {
 			op.Pending, op.Stale = false, true

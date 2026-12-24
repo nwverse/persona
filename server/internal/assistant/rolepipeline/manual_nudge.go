@@ -68,20 +68,37 @@ func manualNudgeExhausted(op *assistantwire.RolePipelineRecoveryOp) bool {
 		!op.NudgeDispatching && !manualNudgeAwaitingReceipt(op) && (op.NudgeChecks >= receiptNudgeAttemptsMax || op.NudgeAttempts >= receiptNudgeAttemptsMax)
 }
 
-// Retire an exhausted owner and its exact automatic reservation in the
-// same write. A preflight check limit is not evidence about a device call.
-func closeExhaustedNudge(p *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp, now time.Time) {
+// Retire a manual owner and atomically hand back terminal outcomes or guarded-retry
+// evidence (RetryUnseen and charged attempts) to the matching automatic reservation.
+func retireManualNudge(p *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp, now time.Time) {
 	op.Pending, op.Stale = false, true
 	op.ClaimedAt, op.ClaimUntil, op.NudgeRetryAt = time.Time{}, time.Time{}, time.Time{}
-	if op.NudgeDelivery != proto.SessionDeliveryRejected &&
-		(op.NudgeDelivery != proto.SessionDeliveryNotSent || op.NudgeAttempts < receiptNudgeAttemptsMax) {
+	if op.NudgeDispatching || manualNudgeAwaitingReceipt(op) {
 		return
 	}
-	if prior := interruptedAutomaticNudge(p); prior != nil && prior.LastKey == op.EffectKey {
-		n := manualReminder(p, *op, now)
-		n.Delivery, n.NextAt = op.NudgeDelivery, now
-		p.ReceiptNudge = n
+	prior := interruptedAutomaticNudge(p)
+	if prior == nil || prior.LastKey != op.EffectKey {
+		return
 	}
+	terminal := op.NudgeDelivery == proto.SessionDeliveryRejected ||
+		op.NudgeDelivery == proto.SessionDeliveryNotSent && op.NudgeAttempts >= receiptNudgeAttemptsMax
+	progressed := op.NudgeRetryUnseen || op.NudgeAttempts > prior.Attempts
+	if !terminal && !progressed {
+		return
+	}
+	n := *prior
+	if n.Max <= 0 {
+		n.Max = ReceiptNudgeMax
+	}
+	if n.Attempts == 0 && op.NudgeAttempts > 0 {
+		n.Count++
+	}
+	n.Attempts = max(n.Attempts, op.NudgeAttempts)
+	n.RetryUnseen = n.RetryUnseen || op.NudgeRetryUnseen
+	n.Dispatching = false
+	n.Delivery = op.NudgeDelivery
+	n.LastAt, n.NextAt = now, now
+	p.ReceiptNudge = &n
 }
 
 // Charge observations against their own backoff. Once the reminder may be
@@ -90,7 +107,7 @@ func prepareManualNudge(p *assistantwire.RolePipeline, op *assistantwire.RolePip
 	op.ClaimedAt, op.ClaimUntil = time.Time{}, time.Time{}
 	if recoveryTargetMatches(p, *op) {
 		if manualNudgeExhausted(op) {
-			closeExhaustedNudge(p, op, now)
+			retireManualNudge(p, op, now)
 			return errRecoveryStale
 		}
 		if op.NudgeDispatching || manualNudgeAwaitingReceipt(op) {
@@ -107,7 +124,7 @@ func prepareManualNudge(p *assistantwire.RolePipeline, op *assistantwire.RolePip
 			return ErrTaskFactsUnavailable
 		}
 	}
-	op.Pending, op.Stale, op.NudgeRetryAt = false, true, time.Time{}
+	retireManualNudge(p, op, now)
 	return errRecoveryStale
 }
 
@@ -313,7 +330,7 @@ func recordManualNudge(ctx context.Context, h DeliveryHost, op assistantwire.Rol
 			claim.NudgeDelivery = status
 			claim.NudgeSubmitted = status != proto.SessionDeliveryNotSent && status != proto.SessionDeliveryRejected
 			if manualNudgeExhausted(claim) {
-				closeExhaustedNudge(next, claim, now)
+				retireManualNudge(next, claim, now)
 			} else {
 				claim.NudgeRetryAt = now.Add(ReceiptNudgeDelay * time.Duration(claim.NudgeAttempts))
 			}

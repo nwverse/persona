@@ -123,9 +123,7 @@ func (s *Service) syncRolePipelineLifecycle(ctx context.Context, expected Todo, 
 	s.todos.writing.Lock()
 	cur, ok := s.todoNow(expected.ID)
 	if ok && verdict == rolepipeline.TaskReviewSuperseded {
-		s.todos.mu.RLock()
-		_, ok = s.todos.supersededTargetLocked(&cur, now)
-		s.todos.mu.RUnlock()
+		_, ok = s.todoSupersededFor([]listedTodo{{Todo: cur}}, now)[cur.ID]
 	}
 	if ok && cur.CreatedAt.Equal(expected.CreatedAt) && cur.StartError == expected.StartError &&
 		rolepipeline.SameLifecycleTimes(cur.DoneAt, expected.DoneAt, cur.ReopenedAt, expected.ReopenedAt) {

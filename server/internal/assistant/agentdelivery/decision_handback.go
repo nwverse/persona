@@ -58,6 +58,31 @@ func (r decisionAnswerReceipt) MayHandBack(phase proto.SessionDeliveryState, una
 // A later local preflight failure cannot rule out a previously submitted wake.
 var ErrDecisionResumePending = errors.New("the original session resume awaits confirmation")
 
+// CanPreflightLocalRefusal reports a never-submitted direct receipt whose
+// original entity is already known and can be checked locally for a refusal.
+func (r decisionAnswerReceipt) CanPreflightLocalRefusal() bool {
+	return !r.Resume.Required && !r.Resume.Submitted && !r.Resume.Ready && !r.GuardedRetry &&
+		r.ProbePhase == proto.SessionDeliveryPrepared && r.originalEntity() != ""
+}
+
+// PreflightLocalRefusal records a local resume refusal against an unsubmitted
+// receipt whose original entity and link generation were already verified.
+func PreflightLocalRefusal(ctx context.Context, worker proto.Session, probeSession, probeID string,
+	check func(proto.Session) error, canTakeOver func(error) bool, stopped error) error {
+	if CanReceiveOwnerAnswer(worker) {
+		return nil
+	}
+	pinned := PinDecisionSession(worker, probeSession)
+	cause := check(pinned)
+	if cause == nil || !canTakeOver(MarkResumePreflight(cause)) {
+		return nil
+	}
+	if err := RefuseDecisionResume(ctx, pinned.MachineID, pinned.SessionID, DecisionEntity(worker), probeID); err != nil {
+		return err
+	}
+	return stopped
+}
+
 // RefuseDecisionResume records the original target and the handoff obligation
 // together. In particular there must be no prepared wake for a locally
 // forbidden resume, even if admitting the supervisor signal fails next.
@@ -69,8 +94,9 @@ func RefuseDecisionResume(ctx context.Context, machine, session, entity, id stri
 	next := *p.receipt
 	link, _ := ctx.Value(decisionLinkKey{}).(decisionLink)
 	agy := IsAGYDecisionAddress(session)
+	directRefusal := next.CanPreflightLocalRefusal() && entity == next.originalEntity()
 	if agy && (link.linkedAt.IsZero() || !link.current()) ||
-		next.Resume.Submitted || next.Resume.Ready || next.ProbeID != "" && (!next.Resume.Required ||
+		next.Resume.Submitted || next.Resume.Ready || next.ProbeID != "" && (!next.Resume.Required && !directRefusal ||
 		machine != next.ProbeMachine || session != next.ProbeSession || id != next.ProbeID ||
 		!next.checkLink(ctx) || next.Resume.Entity != "" && entity != string(next.Resume.Entity)) {
 		return ErrDecisionResumePending
