@@ -38,14 +38,38 @@ const type = (value: string) => act(() => {
   field().dispatchEvent(new Event("input", { bubbles: true }));
 });
 
-it("does not call a reply unsent when it may have arrived", async () => {
+const sentId = (n: number) => (api.mock.calls[n][1] as { json: { client_msg_id: string } }).json.client_msg_id;
+
+it.each([
+  ["the hub does not know", new ApiError(502, "No answer", { delivered: "unknown" })],
+  ["a proxy timed out", new ApiError(504, "<html>gateway</html>", {})],
+  ["the request timed out", new ApiError(408, "Timed out", {})],
+  ["the connection dropped", new TypeError("Failed to fetch")],
+])("does not call a reply unsent when %s, and sends it again under the same id", async (_, lost) => {
   type("On my way");
-  for (const lost of [new ApiError(502, "No answer", { delivered: "unknown" }), new ApiError(504, "<html>gateway</html>", {}), new TypeError("Failed to fetch")]) {
-    api.mockRejectedValueOnce(lost);
-    await act(async () => send().click());
-    expect(alertText()).toBe(t("assistant-urgentcall.fallback_send_unconfirmed"));
-    expect(field().value).toBe("On my way");
-  }
+  api.mockRejectedValueOnce(lost).mockResolvedValue({});
+  await act(async () => send().click());
+  expect(alertText()).toBe(t("assistant-urgentcall.fallback_send_unconfirmed"));
+  expect(field().value).toBe("On my way");
+
+  await act(async () => send().click());
+  expect(api).toHaveBeenCalledTimes(2);
+  expect(sentId(1)).toBe(sentId(0));
+  expect(alertText()).toBeUndefined();
+
+  type("On my way"); // the same words again are a new message
+  await act(async () => send().click());
+  expect(sentId(2)).not.toBe(sentId(0));
+});
+
+it("keeps what is typed while a reply is on its way", async () => {
+  let answer!: (v: unknown) => void;
+  api.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+  type("On my way");
+  await act(async () => send().click());
+  type("Ten minutes");
+  await act(async () => answer({}));
+  expect(field().value).toBe("Ten minutes");
 });
 
 it("says why a reply was not sent, keeps it in the field, and clears the message on the next attempt", async () => {
