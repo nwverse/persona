@@ -19,10 +19,14 @@ var screens = []*regexp.Regexp{
 	regexp.MustCompile(`-----BEGIN `),
 	// A word for a secret followed by one: "password: x", "密码为 x", "password hunter2".
 	regexp.MustCompile(secretWords + `\s*(?:[:=：＝]|是|为|為|は)\s*\S`),
-	regexp.MustCompile(`(?:验证码|授权码|暗証番号|密码|口令|パスワード)\s*\d{4,}`),
-	regexp.MustCompile(`\bPIN(?:\s*(?:码|碼|code|is|是|为|:|：))?\s*\d{4,8}\b|(?i:\bpin\s*(?:code|is|:|：|码)\s*\d{4,8}\b)`),
+	regexp.MustCompile(`(?:验证码|授权码|暗証番号|密码|口令|パスワード)\s*[(（【「\[]?\s*\d{4,}`),
+	regexp.MustCompile(`\bPIN(?:\s*(?:码|碼|code|is|是|为|:|：))?\s*[(（\[]?\s*\d{4,8}\b|(?i:\bpin\s*(?:code|is|:|：|码)\s*[(（\[]?\s*\d{4,8}\b)`),
 	regexp.MustCompile(secretWords + `\s+[a-z]{4} [a-z]{4} [a-z]{4} [a-z]{4}\b`),
 	regexp.MustCompile(`(?i)\bbearer\s+[a-z0-9._~+/-]{12,}`),
+	// Numbers: four digits after a word for a password unless they read as a year, eight after a
+	// word that also names other things.
+	regexp.MustCompile(`(?i)(?:password|passwd|passphrase|passcode|\bpwd\b)(?:\s+is\s+|\s*[(（【「\[]\s*|\s+)(?:\d{5,}|[03-9]\d{3}|1[0-8]\d\d|2[1-9]\d\d)\b`),
+	regexp.MustCompile(`(?i)(?:\bsecret|\btoken|api[ _-]?key|bearer|密钥|令牌)(?:\s+is\s+|\s*[(（【「\[]\s*|\s*)\d{8,}\b`),
 	// Local paths, also as host:/path and C:/path.
 	regexp.MustCompile(`(?:^|[^A-Za-z0-9_./:])(?:~|\.{1,2})?/(?:home|Users|root|etc|var|tmp|opt|mnt|usr|srv|private|Volumes|workspace|data)(?:/|\b)`),
 	regexp.MustCompile(`(?:^|[^A-Za-z0-9_./:])/(?:Applications|Library|System|media|nix|proc|sys|run|dev|boot|bin|sbin|lib|snap)/\S`),

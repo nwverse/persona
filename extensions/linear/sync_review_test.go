@@ -573,3 +573,114 @@ func TestMayLeaveSecretsInWords(t *testing.T) {
 		}
 	}
 }
+
+// Only the to-do the hub made for an issue is linked to it: a personal item with the notes the
+// sync wrote, made once it was asked for. Anything else that looks like it is left alone, the
+// tab says so, and nothing is made twice.
+func TestSyncLinksOnlyTheTodoTheHubMade(t *testing.T) {
+	const notes = "Linear ENG-1\nhttps://linear.app/example/issue/ENG-1"
+	for name, tc := range map[string]struct {
+		over  map[string]any
+		early bool // made before the hub was asked
+		title string
+		alone bool // the one the hub made cannot be read yet
+		more  int  // further copies
+	}{
+		"an older item":          {map[string]any{"owner_requested": false}, true, "An older note", false, 0},
+		"only an older item":     {map[string]any{"owner_requested": false}, true, "An older note", true, 0},
+		"only an Agent's task":   {map[string]any{"owner_requested": false, "item_type": "task", "origin": "conv"}, false, "Build the exporter", true, 0},
+		"an Agent's task":        {map[string]any{"owner_requested": false, "item_type": "task", "origin": "conv"}, false, "Build the exporter", false, 0},
+		"an older Agent's task":  {map[string]any{"owner_requested": false, "item_type": "task", "origin": "conv"}, true, "Build the exporter", false, 0},
+		"a second item, as late": {map[string]any{"owner_requested": false}, false, "A copy of the notes", false, 6},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newSyncWorld(t)
+			w.on(syncAuto, false, true)
+			tc.over["notes"] = notes
+			if tc.early {
+				w.todo("todo_other", tc.title, tc.over)
+				w.set("todo_other", "created_at", w.now.Add(-time.Hour).Format(time.RFC3339))
+				w.now = w.now.Add(time.Minute)
+			}
+			w.issue("issue-1", "Fix the footer", "st-todo")
+			w.hubLoseAt = "/from-source"
+			_ = w.run()
+			if !tc.early {
+				w.todo("todo_other", tc.title, tc.over)
+			}
+			for i := range tc.more {
+				w.todo(fmt.Sprintf("todo_copy%d", i), tc.title, tc.over)
+			}
+			w.edit(func() { w.untold["todo_from_1"] = tc.alone })
+			before := w.writes()
+			for range 3 {
+				_ = w.run()
+				if w.only().Title != "Fix the footer" || w.get("todo_other", "title") != tc.title {
+					t.Fatalf("a title was changed: %q, %q", w.only().Title, w.get("todo_other", "title"))
+				}
+				if got := w.link().TodoID; got != "" && got != "todo_from_1" {
+					t.Fatal("linked to an item the hub did not make for it")
+				}
+			}
+			for _, path := range w.hubWrites[before:] {
+				if strings.Contains(path, "todo_other") {
+					t.Fatalf("wrote to it: %s", path)
+				}
+			}
+			if w.link().TodoID == "" {
+				v, err := w.a.render(t.Context(), uiReq("en", 18, pageState{Tab: tabSync}))
+				if err != nil || !strings.Contains(viewJSON(t, v), "looks like it") {
+					t.Fatalf("nothing on the tab: %v", err)
+				}
+			}
+			w.edit(func() { w.hubLoseAt = ""; clear(w.untold) })
+			w.mustRun()
+			w.mustRun()
+			if got := w.state().Links["issue-1"]; got.TodoID != "todo_from_1" || got.Unsure || len(w.sources) != 1 {
+				t.Fatalf("%+v", got)
+			}
+			if w.issues["issue-1"].Title != "Fix the footer" {
+				t.Fatal("the title was changed afterwards")
+			}
+			for _, it := range w.issues { // the other item is one of its own by now, or a task
+				if it.ID != "issue-1" && it.Title != tc.title {
+					t.Fatalf("made twice: %+v", it)
+				}
+			}
+			w.quiet()
+		})
+	}
+}
+
+// Picked after the pair was taken apart, the to-do the hub made goes back to its own issue.
+func TestSyncPickingTheHubsTodoFindsItsIssue(t *testing.T) {
+	w := newSyncWorld(t)
+	w.on(syncAuto, false, true)
+	w.issue("issue-1", "Fix the footer", "st-todo")
+	w.hubLoseAt = "/from-source"
+	_ = w.run()
+	w.hubLoseAt = ""
+	w.choose(choiceUnlink)
+	w.press(func(st *syncState) { st.Picks = []string{"todo_from_1"} })
+	w.mustRun()
+	w.mustRun()
+	if w.only(); w.link().TodoID != "todo_from_1" || w.link().Ended || len(w.state().Picks) != 0 {
+		t.Fatalf("%+v", w.state())
+	}
+	w.quiet()
+}
+
+func TestMayLeaveNumericSecrets(t *testing.T) {
+	for _, bad := range []string{
+		"password 12345678", "passcode 482913", "pwd 123456", "token 1234567890", "api key 12345678", "password is 12345678", "Password (12345678)", "密码（12345678）", "验证码（482913）", "PIN（4821）", "PIN (4821)", "密码是 1234", "令牌 12345678",
+	} {
+		if mayLeave(bad) {
+			t.Errorf("let %q leave", bad)
+		}
+	}
+	for _, fine := range []string{"API key 2026 rotation plan", "token budget 2027", "password is 8 characters", "密码（至少8位）", "token (OAuth2)", "Token 2027 roadmap", "password rules for 2027", "Password 2027 policy", "Pin 2027 roadmap to the top", "密钥 2026 轮换计划"} {
+		if !mayLeave(fine) {
+			t.Errorf("held back %q", fine)
+		}
+	}
+}

@@ -5,6 +5,8 @@ import "maps"
 // The To-do sync tab's words, by locale.
 var syncWords = map[string]map[string]string{
 	"en": {
+		"sync.n.unsure":          "Persona has not confirmed the to-do for this issue. Something looks like it but may not be it, so nothing was linked or changed. Persona is asked again in every run; you can also unlink.",
+		"sync.n.alike":           "Not synced: its notes are the ones Persona writes for an issue's to-do. Pick it below to sync it as an item of its own.",
 		"sync.n.unknownTodo":     "Persona has not confirmed the to-do for this issue. It is looked for in every run. A checklist item that may be it (same title, or edited and added at that moment) waits until then; after unlinking you can pick it.",
 		"sync.e.missing":         "The API key cannot see the team of some linked issues. Their links wait until it can; you can also unlink them.",
 		"tab.sync":               "To-do sync",
@@ -57,6 +59,8 @@ var syncWords = map[string]map[string]string{
 		"sync.e.linear":          "Linear could not be reached or did not answer clearly. It is tried again later.",
 	},
 	"zh-Hans": {
+		"sync.n.unsure":          "Persona 还没确认为这个工作项建的待办。有条目看起来像它，但不能确定，所以没有关联，也没有改动。每轮同步都会再问，你也可以解除关联。",
+		"sync.n.alike":           "没有同步：它的说明与 Persona 为某个工作项写的说明相同。如需单独同步，请在下方选择它。",
 		"sync.n.unknownTodo":     "Persona 还没确认为这个工作项建的待办，每轮同步都会再查。在此之前，个人清单里可能就是它的条目（同名，或恰在那时新增又改过）会等待；解除关联后可以手动选择它。",
 		"sync.e.missing":         "API Key 看不到部分已关联工作项所在的团队。这些关联会保留并等待，你也可以逐条解除。",
 		"tab.sync":               "待办同步",
@@ -109,6 +113,8 @@ var syncWords = map[string]map[string]string{
 		"sync.e.linear":          "连不上 Linear 或没有得到明确结果，稍后重试。",
 	},
 	"ja": {
+		"sync.n.unsure":          "この課題の ToDo を Persona がまだ確認していません。似た項目がありますが確実ではないため、リンクも変更もしていません。同期のたびに確認します。リンクの解除もできます。",
+		"sync.n.alike":           "同期していません：メモが、課題の ToDo に Persona が付けるものと同じです。別の項目として同期するには下で選んでください。",
 		"sync.n.unknownTodo":     "この課題の ToDo を Persona がまだ確認していません。同期のたびに確認します。それまで、該当しうる個人リスト項目（同じタイトル、またはその時に追加され編集されたもの）は待機します。リンクを解除すれば手動で選べます。",
 		"sync.e.missing":         "API キーから一部のリンク済み課題のチームが見えません。見えるようになるまでリンクを保留します。解除もできます。",
 		"tab.sync":               "ToDo 同期",

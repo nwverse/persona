@@ -92,7 +92,8 @@ type syncLink struct {
 	Linear  syncSide `json:"linear"`
 
 	Pending *syncPending `json:"pending,omitempty"`
-	Tries   []time.Time  `json:"tries,omitempty"` // when the hub was asked for its to-do, until it answers
+	Tries   []time.Time  `json:"tries,omitempty"`  // when the hub was asked for its to-do, until it answers
+	Unsure  bool         `json:"unsure,omitempty"` // something looks like that to-do, but may not be it
 	// Conflicts: fields both sides changed. Hints: fields Linear changed on a task.
 	Conflicts map[string]syncDiffer `json:"conflicts,omitempty"`
 	Hints     map[string]syncDiffer `json:"hints,omitempty"`
@@ -121,6 +122,7 @@ type syncState struct {
 	Picks   []string            `json:"picks,omitempty"`   // to-dos the owner picked
 	Held    map[string]string   `json:"held,omitempty"`    // to-dos not sent, by ID, with their title
 	Next    string              `json:"next,omitempty"`    // the linked issue the next run begins with
+	Alike   map[string]string   `json:"alike,omitempty"`   // to-dos not synced because their notes are those of an issue\'s to-do
 
 	RetryAt time.Time `json:"retry_at,omitzero"`
 	Fails   int       `json:"fails,omitempty"`

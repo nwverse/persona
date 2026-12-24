@@ -110,7 +110,9 @@ keeps one to-do per issue. When an answer is lost, the next run looks up what ha
 a write shown not to have happened is made again, under the same ID. If you noted the same
 title on both sides, the two are linked. Picking a to-do whose link ended looks for its old
 issue first. A to-do made for an issue names it in its notes, so it is recognized when the hub's
-answer was lost, however often. In case you rewrite those notes while the answer is missing,
+answer was lost, however often. Only a personal item with exactly those notes, no older than
+the request, and the only one of its kind is linked. Otherwise nothing is linked or renamed,
+the tab says so, and the hub, which keeps one to-do per issue, is asked again. In case you rewrite those notes while the answer is missing,
 two kinds of unmarked checklist items wait: one with that very title, and one you edited that
 appeared within a minute of the hub being asked. They go on once the hub answers; the tab says
 so, and after unlinking the pair you can pick them. Everything else goes on.

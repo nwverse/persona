@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -129,7 +130,11 @@ func attentionSection(t *texts, cur syncState, links []syncLink) wire.Section {
 		case l.Notice == noticeRefused:
 			row(l, "refused", t.s("sync.n.refused"), answer(l, choiceRetry, "sync.retry"), answer(l, choiceUnlink, "sync.unlink"))
 		case l.Pending != nil && l.TodoID == "":
-			row(l, "unknown", t.s("sync.n.unknownTodo"), answer(l, choiceUnlink, "sync.unlink"))
+			text := t.s("sync.n.unknownTodo")
+			if l.Unsure {
+				text = t.s("sync.n.unsure")
+			}
+			row(l, "unknown", text, answer(l, choiceUnlink, "sync.unlink"))
 		case l.Pending != nil:
 			row(l, "unknown", t.s("sync.n.unknown"))
 		}
@@ -152,6 +157,13 @@ func attentionSection(t *texts, cur syncState, links []syncLink) wire.Section {
 				row(l, "hint-"+f, text, actions...)
 			}
 		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(cur.Alike)) {
+		if len(sec.Items) >= syncRowsMost {
+			break
+		}
+		sec.Items = append(sec.Items, wire.Component{Type: wire.ComponentRow, Key: boundedKey("sync-alike-", id), Title: clipText(cur.Alike[id], 2000),
+			Subtitle: t.s("sync.n.alike"), Icon: "warning", IconColor: "orange", Action: &wire.Action{ID: "open-todo", Open: todoLink(id)}})
 	}
 	held := make([]string, 0, len(cur.Held))
 	for id := range cur.Held {
