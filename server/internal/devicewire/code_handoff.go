@@ -64,13 +64,16 @@ type CodeHandoffView struct {
 	Source     CodeHandoffComputer `json:"source"`
 	Target     CodeHandoffComputer `json:"target"`
 	Repository string              `json:"repository"`
-	Commit     string              `json:"commit"`
-	Dirs       []string            `json:"dirs"`
-	Access     string              `json:"access"` // read or edit
-	Delegate   bool                `json:"delegate,omitempty"`
-	Files      int                 `json:"files"`
-	Bytes      int64               `json:"bytes"`
-	Omitted    int                 `json:"omitted,omitempty"`
+	// Remote is the address of the repository's remote without a sign-in, "" when it has none.
+	Remote   string   `json:"remote,omitempty"`
+	Commit   string   `json:"commit"`
+	Dirs     []string `json:"dirs"`
+	Exclude  []string `json:"exclude,omitempty"`
+	Access   string   `json:"access"` // read or edit
+	Delegate bool     `json:"delegate,omitempty"`
+	Files    int      `json:"files"`
+	Bytes    int64    `json:"bytes"`
+	Omitted  int      `json:"omitted,omitempty"`
 	// Path is the copy's folder on the target while it is open.
 	Path string `json:"path,omitempty"`
 	// Unreturned is how many changed files a closed copy still holds; -1 when that computer could not tell.
@@ -84,6 +87,9 @@ type CodeHandoffView struct {
 	CanReturn  bool `json:"can_return,omitempty"`
 	CanRevoke  bool `json:"can_revoke,omitempty"`
 	CanDiscard bool `json:"can_discard,omitempty"`
+	// Remembered: the owner's yes to this handoff still covers another like it. CanRevoke is then set too, also after
+	// the end: revoking withdraws the yes.
+	Remembered bool `json:"remembered,omitempty"`
 }
 
 // CodeHandoffList answers GET /api/v1/code-handoffs, newest first. Enabled is the switch for new ones

@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 
 	wire "github.com/nwverse/persona/server/internal/repositorywire"
 )
@@ -23,7 +24,8 @@ func (k *Keeper) Shut(ctx context.Context, req wire.CodeHandoffSealRequest) (*wi
 		return nil, err
 	}
 	if r.Phase == wire.CodeHandoffSealed || r.Phase == wire.CodeHandoffPurging || r.Phase == wire.CodeHandoffPurgedNow {
-		return k.state(r), nil
+		err := k.stop(ctx, r, false)
+		return k.state(r), err
 	}
 	if req.Reason != wire.CodeHandoffExpired {
 		req.Reason = wire.CodeHandoffClosed
@@ -42,13 +44,12 @@ func (k *Keeper) Shut(ctx context.Context, req wire.CodeHandoffSealRequest) (*wi
 		return k.state(r), k.save(r)
 	}
 	// Closed first: from here on every start and message is refused, also when a session does not end at once.
+	r.ToStop = k.sessionsOf(r)
 	if err := k.move(r, dir, "sealed", wire.CodeHandoffSealed); err != nil {
 		return nil, err
 	}
-	for _, id := range r.Sessions {
-		if err := k.deps.StopSession(ctx, id); err != nil {
-			k.deps.Logf("code handoff %s: a session did not stop: %v", req.ID, err)
-		}
+	if err := k.stop(ctx, r, false); err != nil {
+		return nil, err
 	}
 	tree := filepath.Join(dir, r.Tree)
 	r.Unreturned = -1 // not known: it counts as changed
@@ -103,7 +104,7 @@ func (k *Keeper) provePurge(ctx context.Context, r *record, req wire.CodeHandoff
 	}
 	returned := req.Proof == wire.CodeHandoffPurgeReturned
 	switch {
-	case returned && (r.Phase != wire.CodeHandoffFrozen || r.Out == nil || req.ContentDigest == "" || req.ContentDigest != r.Out.ContentDigest):
+	case returned && (r.Phase != wire.CodeHandoffFrozen && r.Phase != wire.CodeHandoffSealed || r.Out == nil || req.ContentDigest == "" || req.ContentDigest != r.Out.ContentDigest):
 		return refuse(wire.CodeHandoffMismatch, "the copy is not the one whose changes were stored, so it stays")
 	case returned:
 	case req.Proof != wire.CodeHandoffPurgeUnchanged && req.Proof != wire.CodeHandoffPurgeDiscard:
@@ -118,6 +119,9 @@ func (k *Keeper) provePurge(ctx context.Context, r *record, req wire.CodeHandoff
 		return err
 	}
 	tree := filepath.Join(dir, r.Tree)
+	if err := writable(tree, false); err != nil {
+		return err
+	}
 	s, err := scanTree(ctx, tree)
 	if err != nil {
 		return err
@@ -163,6 +167,9 @@ func (k *Keeper) finishPurge(r *record) (*wire.CodeHandoffPurged, error) {
 		return nil, err
 	}
 	if r.Phase != wire.CodeHandoffPurging {
+		if r.ToStop == nil && r.Side == sideWork { // the Agent that returned it ends once its turn is over
+			r.ToStop = k.sessionsOf(r)
+		}
 		r.Phase, r.Purged = wire.CodeHandoffPurging, &wire.CodeHandoffPurged{}
 		if ok {
 			r.Purged.Files, r.Purged.Bytes = measure(dir)
@@ -186,6 +193,75 @@ func (k *Keeper) finishPurge(r *record) (*wire.CodeHandoffPurged, error) {
 	r.Phase, r.Purged.Deleted, r.Purged.At = wire.CodeHandoffPurgedNow, true, k.now().UTC()
 	r.Tree, r.Out, r.Unreturned = "", nil, 0
 	return r.Purged, k.save(r)
+}
+
+// sessionsOf are the sessions to end with a handoff: the recorded ones and any other that runs in its folder.
+func (k *Keeper) sessionsOf(r *record) []string {
+	ids := slices.Clone(r.Sessions)
+	for id, folder := range k.deps.Live() {
+		if _, in := k.inWork(folder, r.Grant.ID); in && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// stop ends r's sessions that still have to end and records which did not.
+func (k *Keeper) stop(ctx context.Context, r *record, onlyIdle bool) error {
+	if len(r.ToStop) == 0 {
+		return nil
+	}
+	var left []string
+	live := k.deps.Live()
+	for _, id := range r.ToStop {
+		if err := k.deps.StopSession(ctx, id, onlyIdle); err != nil {
+			k.deps.Logf("code handoff %s: a session did not stop: %v", r.Grant.ID, err)
+		}
+		if _, ran := live[id]; ran {
+			left = append(left, id)
+		}
+	}
+	live = k.deps.Live()
+	r.ToStop = slices.DeleteFunc(left, func(id string) bool { _, runs := live[id]; return !runs })
+	return k.save(r)
+}
+
+// stopLeft tries again what stop could not do. After a return it waits for the Agent's turn to end.
+func (k *Keeper) stopLeft(ctx context.Context, id wire.CodeHandoffID) error {
+	release, err := k.lock(sideWork, id)
+	if err != nil {
+		return err
+	}
+	defer release()
+	r, err := k.load(sideWork, id)
+	if err != nil {
+		return err
+	}
+	return k.stop(ctx, r, r.Reason == "")
+}
+
+// writable takes the write permission of everything under dir away, or gives it back. It follows no link.
+func writable(dir string, on bool) error {
+	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type()&^fs.ModeDir != 0 { // a link or something odd
+			return nil
+		}
+		st, err := d.Info()
+		if err != nil {
+			return err
+		}
+		mode := st.Mode().Perm() &^ 0o222
+		if on {
+			mode |= 0o200
+		}
+		if mode == st.Mode().Perm() {
+			return nil
+		}
+		return os.Chmod(p, mode)
+	})
 }
 
 // measure counts what is about to be deleted.

@@ -192,11 +192,11 @@ func TestHandoffHoldsItsAgent(t *testing.T) {
 }
 
 func TestHandoffCardNamesWhatIsAsked(t *testing.T) {
-	v := devicewire.CodeHandoffView{Repository: "project", Commit: "0123456789abcdef", Dirs: []string{"app", "lib"}, Access: "edit", Files: 3, Bytes: 2048,
+	v := devicewire.CodeHandoffView{Repository: "project", Remote: "https://code.example.com/project", Exclude: []string{"app/private"}, Omitted: 4, Commit: "0123456789abcdef", Dirs: []string{"app", "lib"}, Access: "edit", Files: 3, Bytes: 2048,
 		Source: devicewire.CodeHandoffComputer{Name: "Laptop"}, Target: devicewire.CodeHandoffComputer{Name: "Builder"}, ExpiresAt: time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)}
 	for _, l := range []i18n.Lang{"en", "zh-Hans", "ja"} {
 		text := HandoffCard(l, v, time.UTC)
-		for _, want := range []string{"project", "0123456789ab", "app, lib", "Laptop", "Builder", "2026-12-31 10:00", "3", "2.0 KB"} {
+		for _, want := range []string{"project", "0123456789ab", `"app", "lib"`, "code.example.com/project", `"app/private"`, "Laptop", "Builder", "2026-12-31 10:00", "3", "2.0 KB"} {
 			if !strings.Contains(text, want) {
 				t.Errorf("%s: the card lacks %q:\n%s", l, want, text)
 			}
@@ -212,5 +212,18 @@ func TestHandoffIsNeverSaidToBeDeletedEarly(t *testing.T) {
 	text, err := told(v, errors.New("BOX: offline"))
 	if err != nil || !strings.Contains(text, "not confirmed yet") || !strings.Contains(text, "not finished") {
 		t.Errorf("told %q, %v", text, err)
+	}
+}
+
+func TestHandoffCardSaysWhatIsWidest(t *testing.T) {
+	v := devicewire.CodeHandoffView{Repository: "project", Dirs: []string{"."}, Access: "edit", Delegate: true}
+	narrow := v
+	narrow.Delegate = false
+	if HandoffCard("en", v, time.UTC) == HandoffCard("en", narrow, time.UTC) || !strings.Contains(HandoffCard("en", v, time.UTC), "whole repository") {
+		t.Errorf("the card hides that it may be passed on, or that all of it goes:\n%s", HandoffCard("en", v, time.UTC))
+	}
+	v.Dirs = []string{"app\nPermission: read only", "a\u202eb"}
+	if text := HandoffCard("en", v, time.UTC); strings.Contains(text, "\nPermission: read only") || strings.Contains(text, "\u202e") {
+		t.Errorf("a folder's name passes for the card's own text:\n%s", text)
 	}
 }

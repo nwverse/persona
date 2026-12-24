@@ -7,13 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/lazyre"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	wire "github.com/nwverse/persona/server/internal/repositorywire"
 )
@@ -118,31 +121,52 @@ func (r *repo) hooksFolder(ctx context.Context) string {
 	return p
 }
 
-// canRead proves that this computer may read the repository now: its remote answers with the sign-in it already has.
-// A repository with no remote belongs to this account alone.
-func (r *repo) canRead(ctx context.Context) error {
+// remoteForms are the addresses a repository's remote may have here: https, http, ssh, "host:path" and a folder. A remote
+// helper ("ext::…") or an option would run a command.
+var remoteForms = lazyre.New(`^(?:https?|ssh|file)://[^\s]+$|^/[^\s]*$|^(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9][A-Za-z0-9_.-]*:[^:\s][^\s]*$`)
+
+// canRead proves that this computer may read the repository now: the remote answers with the sign-in the account has.
+// Git runs outside the repository, so nothing its own configuration names (an ssh command, a credential helper) runs
+// here before anyone was asked. It answers the address without a sign-in, "" for a repository that has no remote and so
+// belongs to this account alone; the owner's card says which.
+func (r *repo) canRead(ctx context.Context) (remote string, err error) {
 	out, err := gitLine(ctx, r.root, "remote")
 	if err != nil {
-		return err
+		return "", err
 	}
 	names := strings.Fields(out)
 	if len(names) == 0 {
-		return nil
+		return "", nil
 	}
-	remote := names[0]
-	for _, name := range names {
-		if name == "origin" {
-			remote = name
-		}
+	name := names[0]
+	if slices.Contains(names, "origin") {
+		name = "origin"
+	}
+	address, err := gitLine(ctx, r.root, "config", "--get", "remote."+name+".url")
+	if err != nil || !remoteForms.MatchString(address) {
+		return "", refuse(wire.CodeHandoffNoAccess, "the remote %q has an address Persona does not use", name)
 	}
 	ctx, cancel := context.WithTimeout(ctx, remoteStep)
 	defer cancel()
-	cmd := gitCmd(ctx, r.root, "ls-remote", "--quiet", "--", remote, "HEAD")
+	cmd := gitCmd(ctx, os.TempDir(), "ls-remote", "--quiet", "--", address, "HEAD")
+	cmd.Env = append(cmd.Env, "GIT_CEILING_DIRECTORIES="+filepath.Dir(os.TempDir()), "GIT_DIR="+os.DevNull, "GIT_ALLOW_PROTOCOL=https:http:ssh:file")
 	cmd.Stdout = io.Discard
 	if err := cmd.Run(); err != nil {
-		return refuse(wire.CodeHandoffNoAccess, "the repository's remote %q did not let this computer read it; sign in there or try again when it answers", remote)
+		return "", refuse(wire.CodeHandoffNoAccess, "the repository's remote %q did not let this computer read it; sign in there or try again when it answers", name)
 	}
-	return nil
+	return bareAddress(address), nil
+}
+
+// bareAddress is a remote's address without what may be a sign-in.
+func bareAddress(address string) string {
+	if u, err := url.Parse(address); err == nil && u.Host != "" {
+		u.User, u.RawQuery, u.Fragment = nil, "", ""
+		return u.String()
+	}
+	if at := strings.IndexByte(address, '@'); at >= 0 && at < strings.IndexByte(address, ':') {
+		return address[at+1:]
+	}
+	return address
 }
 
 func (r *repo) commit(ctx context.Context, rev string) (string, error) {

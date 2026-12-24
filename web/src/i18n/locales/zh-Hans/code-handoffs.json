@@ -14,6 +14,7 @@
   "reason_expired": "已过期",
   "reason_revoked": "已撤销",
   "route": "{source} → {target}",
+  "remote": "仓库地址：{remote}",
   "commit": "提交 {commit}",
   "whole": "整个仓库",
   "folders": "目录：{folders}",
@@ -23,6 +24,7 @@
   "delegate_yes": "允许转派",
   "delegate_no": "不可转派",
   "until": "有效期至 {at}",
+  "returned_badge": "已派回",
   "returned": "已派回 {count} 个改动文件，放在分支 {branch}，没有推送或合并。",
   "returned_none": "已派回，没有改动。",
   "base_moved": "代码送出之后，仓库又有了新的提交。",
@@ -33,10 +35,13 @@
   "deleted": "{target} 已于 {at} 删除 {count} 个文件（{size}）。",
   "last_error": "上次尝试：{error}",
   "return": "取回改动",
+  "finish": "用完并删除",
   "revoke": "撤销",
+  "forget": "下次重新确认",
   "discard": "放弃改动",
   "revoke_title": "撤销 {target} 的访问？",
   "revoke_body": "那边的 Agent 会停止，副本随即关闭。还没送回的改动会保留，直到你取回或放弃。",
   "discard_title": "放弃 {target} 上的改动？",
-  "discard_body": "副本会连同 {count} 个改动文件一起删除。这些改动没有别的副本，删除后无法恢复。"
+  "discard_body": "副本会连同 {count} 个改动文件一起删除。这些改动没有别的副本，删除后无法恢复。",
+  "discard_body_unknown": "副本会和其中没送回的改动一起删除。这些改动没有别的副本，删除后无法恢复。"
 }

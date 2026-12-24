@@ -3,6 +3,7 @@ package codehandoff
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	wire "github.com/nwverse/persona/server/internal/repositorywire"
@@ -28,9 +29,9 @@ func (s *Service) advance(ctx context.Context, id string, change func(*handoff) 
 		}
 		if h.phase() != was {
 			h.Error = ""
-			if err := s.save(ctx, h); err != nil {
-				return none, err
-			}
+		}
+		if err := s.save(ctx, h); err != nil {
+			return none, err
 		}
 	}
 	steps := map[devicewire.CodeHandoffPhase]func(context.Context, *handoff) error{
@@ -60,9 +61,9 @@ func (s *Service) advance(ctx context.Context, id string, change func(*handoff) 
 // deliver packs on the source, carries the package and opens it on the target.
 func (s *Service) deliver(ctx context.Context, h *handoff) error {
 	err := s.tryDeliver(ctx, h)
-	if refused(err) != "" { // it will not work later either: what arrived goes, and nothing was ever opened
-		h.Failed, h.Proof = true, wire.CodeHandoffPurgeUnchanged
-		h.set(devicewire.CodeHandoffDeleting)
+	if refused(err) != "" { // it will not work later either: what arrived is closed, in case it was opened, and goes
+		h.Failed = true
+		h.set(devicewire.CodeHandoffClosing)
 	}
 	return err
 }
@@ -188,6 +189,9 @@ func (s *Service) closeCopy(ctx context.Context, h *handoff) error {
 	err := s.call(ctx, h.target(), longStep, wire.MethodCodeHandoffSeal, wire.CodeHandoffSealRequest{ID: h.Grant.ID, Reason: reason}, &state)
 	if err != nil && refused(err) != wire.CodeHandoffUnknown { // unknown: nothing had arrived there
 		return err
+	}
+	if state.Running > 0 {
+		return fmt.Errorf("%s: %d sessions in the copy have not stopped yet", s.computer(h.target()).Name, state.Running)
 	}
 	if h.Unreturned = state.Unreturned; h.Unreturned != 0 {
 		h.set(devicewire.CodeHandoffClosed)

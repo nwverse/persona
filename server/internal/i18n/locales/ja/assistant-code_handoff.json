@@ -1,7 +1,11 @@
 {
-  "card": "リポジトリ {repository} のコードを {target} に送りますか？\n\n送信元：{source}、コミット {commit}\nフォルダ：{folders}（{files} 件、{size}）\n権限：{access}\n期限：{until}\n\n{target} でリポジトリにサインインする必要はありません。そのコンピュータの Agent と、Agent が使うモデルサービスは、これらのファイルを読めます。コピーを削除しても、すでに読まれた内容はそれぞれの記録に残ります。",
+  "card": "リポジトリ {repository} のコードを {target} に送りますか？\n\nリポジトリのアドレス：{remote}\n送信元：{source}、コミット {commit}\nフォルダ：{folders}（{files} 件、{size}）\n権限：{access}\n期限：{until}\n\n{target} でリポジトリにサインインする必要はありません。そのコンピュータの Agent と、Agent が使うモデルサービスは、これらのファイルを読めます。コピーを削除しても、すでに読まれた内容はそれぞれの記録に残ります。",
   "whole": "リポジトリ全体",
   "access_read": "読み取りのみ。変更は受け取りません",
   "access_edit": "変更できます。変更は別のブランチに戻り、プッシュはされません",
-  "no_delegate": "。ほかへの受け渡しはできません"
+  "no_delegate": "。ほかへの受け渡しはできません",
+  "no_remote": "リモートなし。読み取り権限は確認できません",
+  "delegate": "。そのコンピュータのほかの Agent に渡せます",
+  "omitted": "。ほかに {count} ファイルは送りません",
+  "excluded": "。除外：{names}"
 }

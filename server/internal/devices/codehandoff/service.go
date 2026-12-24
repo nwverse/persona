@@ -83,14 +83,17 @@ type detail struct {
 	Life       time.Duration                `json:"life"`
 	Repository string                       `json:"repository"`
 	Root       string                       `json:"root"`
+	Remote     string                       `json:"remote,omitempty"`
 	Within     string                       `json:"within,omitempty"`
 	Commit     string                       `json:"commit"`
 	Dirs       []string                     `json:"dirs"`
 	Exclude    []string                     `json:"exclude,omitempty"`
 	// ConfirmedAt is when the owner allowed this very handoff; zero when an earlier yes covered it.
-	ConfirmedAt time.Time               `json:"confirmed_at,omitzero"`
-	Sent        wire.CodeHandoffPackage `json:"sent"`
-	Path        string                  `json:"path,omitempty"`
+	ConfirmedAt time.Time `json:"confirmed_at,omitzero"`
+	// Withdrawn: the owner took that yes back.
+	Withdrawn bool                    `json:"withdrawn,omitempty"`
+	Sent      wire.CodeHandoffPackage `json:"sent"`
+	Path      string                  `json:"path,omitempty"`
 
 	Reason      devicewire.CodeHandoffReason `json:"reason,omitempty"`
 	Unreturned  int                          `json:"unreturned,omitempty"`
@@ -249,16 +252,28 @@ func (s *Service) computer(id string) devicewire.CodeHandoffComputer {
 
 func (s *Service) view(h *handoff) devicewire.CodeHandoffView {
 	v := devicewire.CodeHandoffView{ID: h.Grant.ID, Phase: h.phase(), Reason: h.Reason, TodoID: h.Grant.TodoID,
-		Source: s.computer(h.source()), Target: s.computer(h.target()), Repository: h.Repository, Commit: h.Commit, Dirs: h.Dirs,
+		Source: s.computer(h.source()), Target: s.computer(h.target()), Repository: h.Repository, Remote: h.Remote, Commit: h.Commit, Dirs: h.Dirs, Exclude: h.Exclude,
 		Access: string(h.Grant.Access), Delegate: h.Grant.Delegate, Files: h.Sent.Files, Bytes: h.Sent.Bytes, Omitted: h.Sent.Omitted,
 		Unreturned: h.Unreturned, Returned: h.Returned, Deleted: h.Deleted, Error: h.Error, CreatedAt: h.row.CreatedAt, ExpiresAt: h.Grant.ExpiresAt,
+		Remembered: s.remembered(h),
 		CanReturn:  h.mayReturn(),
-		CanRevoke:  h.is(devicewire.CodeHandoffPreparing, devicewire.CodeHandoffSent),
+		CanRevoke:  h.mayRevoke() || s.remembered(h),
 		CanDiscard: h.is(devicewire.CodeHandoffClosed)}
 	if h.is(devicewire.CodeHandoffSent) {
 		v.Path = h.Path
 	}
 	return v
+}
+
+// mayRevoke: there is access to end. A return under way is included until its changes are stored: a copy that cannot be
+// collected must not keep itself open that way.
+func (h *handoff) mayRevoke() bool {
+	return h.is(devicewire.CodeHandoffPreparing, devicewire.CodeHandoffSent) || h.is(devicewire.CodeHandoffReturning) && h.Returned == nil && h.Reason == ""
+}
+
+// remembered: the owner allowed h itself, lately, and has not taken that back.
+func (s *Service) remembered(h *handoff) bool {
+	return !h.ConfirmedAt.IsZero() && !h.Withdrawn && s.now().Sub(h.ConfirmedAt) < consentLasts
 }
 
 func (h *handoff) mayReturn() bool {
@@ -287,7 +302,7 @@ func (h *handoff) may(c devicewire.CodeHandoffCaller, returning bool) error {
 		return nil
 	case c.Session != "" && c.Machine == h.Caller.Machine && c.Session == h.Caller.Session:
 		return nil
-	case returning && string(c.Machine) == h.target() && strings.Contains(strings.ReplaceAll(c.Cwd, `\`, "/")+"/", "/"+h.row.ID+"/"):
+	case returning && string(c.Machine) == h.target() && h.Path != "" && (c.Cwd == h.Path || strings.HasPrefix(strings.ReplaceAll(c.Cwd, `\`, "/"), strings.ReplaceAll(h.Path, `\`, "/")+"/")):
 		return nil
 	}
 	return refuse(wire.CodeHandoffDenied, "only whoever sent a handoff, or the Agent working in it, may do that")
@@ -330,12 +345,13 @@ func (s *Service) Send(ctx context.Context, req devicewire.CodeHandoffSend) (dev
 		Repository: req.Repository, Commit: cmp.Or(req.Commit, "HEAD"), Dirs: req.Dirs, Exclude: h.Exclude, Within: h.Within, Check: true}, &h.Sent); err != nil {
 		return none, err
 	}
-	h.Root, h.Commit, h.Dirs, h.Repository = h.Sent.Root, h.Sent.Commit, h.Sent.Dirs, baseName(h.Sent.Root)
+	h.Root, h.Remote, h.Commit, h.Dirs, h.Repository = h.Sent.Root, h.Sent.Remote, h.Sent.Commit, h.Sent.Dirs, baseName(h.Sent.Root)
 	covered, err := s.covered(ctx, h)
 	if err != nil {
 		return none, err
 	}
-	if !covered {
+	// Without a remote nothing shows that this Agent may read the repository, so the owner says so each time.
+	if !covered || h.Remote == "" && !req.Caller.Assistant {
 		if req.Confirm == nil {
 			return none, refuse(wire.CodeHandoffDenied, "the owner has to confirm this handoff first; nothing was sent")
 		}
@@ -379,12 +395,43 @@ func (s *Service) covered(ctx context.Context, h *handoff) (bool, error) {
 		return false, err
 	}
 	return slices.ContainsFunc(all, func(was *handoff) bool {
-		return !was.ConfirmedAt.IsZero() && s.now().Sub(was.ConfirmedAt) < consentLasts && was.Reason != devicewire.CodeHandoffRevoked &&
-			was.source() == h.source() && was.target() == h.target() && was.Root == h.Root && was.Life >= h.Life &&
+		return s.remembered(was) && was.sameRoute(h) && was.Life >= h.Life && was.Grant.MaxBytes >= h.Grant.MaxBytes &&
 			(was.Grant.Access == wire.CodeHandoffEdit || h.Grant.Access == wire.CodeHandoffRead) && (was.Grant.Delegate || !h.Grant.Delegate) &&
 			!slices.ContainsFunc(h.Dirs, func(d string) bool { return !withinAny(d, was.Dirs) }) &&
 			!slices.ContainsFunc(was.Exclude, func(x string) bool { return !withinAny(x, h.Exclude) })
 	}), nil
+}
+
+// sameRoute: the same repository, by its folder and its remote, to the same computer.
+func (h *handoff) sameRoute(o *handoff) bool {
+	return h.source() == o.source() && h.target() == o.target() && h.Root == o.Root && h.Remote == o.Remote
+}
+
+// withdraw takes back every yes that covers handoffs on h's route, whichever of them it was given to.
+func (s *Service) withdraw(ctx context.Context, h *handoff) error {
+	all, err := s.list(ctx)
+	if err != nil {
+		return err
+	}
+	for _, was := range all {
+		if was.row.ID == h.row.ID || !was.sameRoute(h) {
+			continue
+		}
+		for try := 0; was.ConfirmedAt != (time.Time{}) && !was.Withdrawn; try++ {
+			was.Withdrawn = true
+			if err = s.save(ctx, was); err == nil {
+				break
+			}
+			if try == 5 {
+				return fmt.Errorf("an earlier yes could not be taken back: %w", err)
+			}
+			if was, err = s.load(ctx, was.row.ID); err != nil { // another step wrote it meanwhile
+				return err
+			}
+		}
+	}
+	h.Withdrawn = true
+	return nil
 }
 
 func withinAny(p string, dirs []string) bool {
@@ -409,20 +456,20 @@ func (s *Service) Return(ctx context.Context, id string, c devicewire.CodeHandof
 	})
 }
 
-// Revoke ends the access now. Changes nobody took back are kept, closed, until they are taken back or given up.
+// Revoke ends the access now and takes back the owner's yes for this repository and computer. Changes nobody took back
+// are kept, closed, until they are taken back or given up. After the end it only takes the yes back.
 func (s *Service) Revoke(ctx context.Context, id string, c devicewire.CodeHandoffCaller) (devicewire.CodeHandoffView, error) {
 	return s.advance(ctx, id, func(h *handoff) error {
 		if err := h.may(c, false); err != nil {
 			return err
 		}
-		if h.Reason != "" || h.is(devicewire.CodeHandoffDeleted, devicewire.CodeHandoffFailed) {
-			return nil
+		if err := s.withdraw(ctx, h); err != nil {
+			return err
 		}
-		if !h.is(devicewire.CodeHandoffPreparing, devicewire.CodeHandoffSent) {
-			return refuse(wire.CodeHandoffClosed, "the changes are already on their way back")
+		if h.mayRevoke() {
+			h.Reason = devicewire.CodeHandoffRevoked
+			h.set(devicewire.CodeHandoffClosing)
 		}
-		h.Reason = devicewire.CodeHandoffRevoked
-		h.set(devicewire.CodeHandoffClosing)
 		return nil
 	})
 }

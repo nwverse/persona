@@ -1,7 +1,11 @@
 {
-  "card": "要把仓库 {repository} 的代码送到 {target} 吗？\n\n来源：{source}，提交 {commit}\n目录：{folders}（{files} 个文件，{size}）\n权限：{access}\n期限：{until}\n\n{target} 不需要登录这个仓库。那台电脑上的 Agent 和它使用的模型服务能读到这些文件。以后删除副本时，它们已经读到的内容仍会留在各自的记录里。",
+  "card": "要把仓库 {repository} 的代码送到 {target} 吗？\n\n仓库地址：{remote}\n来源：{source}，提交 {commit}\n目录：{folders}（{files} 个文件，{size}）\n权限：{access}\n期限：{until}\n\n{target} 不需要登录这个仓库。那台电脑上的 Agent 和它使用的模型服务能读到这些文件。以后删除副本时，它们已经读到的内容仍会留在各自的记录里。",
   "whole": "整个仓库",
   "access_read": "只读，不收回改动",
   "access_edit": "可以修改；改动送回到单独的分支，不会推送",
-  "no_delegate": "；不能转派"
+  "no_delegate": "；不能转派",
+  "no_remote": "没有远端，Persona 无法核对谁有权读取",
+  "delegate": "；可以转给那台电脑上的其他 Agent",
+  "omitted": "；另有 {count} 个文件不送",
+  "excluded": "；排除：{names}"
 }

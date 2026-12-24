@@ -42,12 +42,12 @@ Rules are enforced by programs, not by prompts:
 
 | Rule | Where |
 | --- | --- |
-| The sender may read the repository | The source node: an Agent can send only the repository it works in, the read guard applies, and the repository's remote must answer `git ls-remote` with the sign-in that computer already has. A repository without a remote belongs to the node's account. |
+| The sender may read the repository | The source node: an Agent can send only the repository it works in, the read guard applies, and the repository's remote must answer `git ls-remote` with the sign-in that account already has. Git asks from outside the repository, so nothing the repository's own configuration names is run. |
 | Both computers are confirmed; a read-only Agent cannot allow changes | The manager, before the card and again after it |
-| The owner agrees | A card names the repository, folders, computer, permission and time. It is asked for the first handoff of a repository to a computer, after 30 days, and whenever more folders, a higher permission or a longer time is asked. A revoked handoff's consent no longer counts. |
-| `read` takes nothing back; `edit` may never push | The receiving node allows only `plan` or an enforced read-only session for `read`, and `default`, `acceptEdits` or `plan` for `edit`. The source refuses a return of a `read` handoff. Terminals started in a copy get `GIT_ALLOW_PROTOCOL=none`. |
-| No passing on | One session per handoff unless `delegate` is true (then more on the same computer). `file_transfer` and the dispatch tools refuse a session that works in the copy. |
-| Expiry and revocation | Both sides keep the time. Closing stops the sessions, renames the copy and removes its folder permissions. |
+| The owner agrees | A card names the repository and its remote, the folders and what is left out, both computers, the permission and the time. It is asked for the first handoff of a repository to a computer, after 30 days, when the folder or the remote is another one, and whenever more folders, a higher permission, a longer time or a larger size is asked. For an Agent's repository without a remote it is asked every time, since nothing shows who may read it. Revoking any handoff withdraws the consent for that repository and computer, also after the handoff ended. |
+| `read` takes nothing back; `edit` may never push | The receiving node starts a `read` session only in a terminal, in `plan` mode and enforced as read-only; `edit` allows `default`, `acceptEdits` and `plan`. Every start method is checked, and a terminal start once more where its final folder is known. Panes and plain shells are not opened in a copy. The source refuses a return of a `read` handoff. Terminals started in a copy get `GIT_ALLOW_PROTOCOL=none`. |
+| No passing on | One session per handoff unless `delegate` is true (then more on the same computer). `file_transfer`, web publishing and the dispatch tools refuse a session that works in the copy. |
+| Expiry and revocation | Both sides keep the time. Closing refuses new messages, renames the copy, removes its folder permissions and stops its sessions; one that does not stop is reported and tried again. |
 
 Defaults: 7 days (30 at most), 200 MB (1 GB at most), 20,000 files at most.
 
@@ -61,12 +61,17 @@ files and links that leave the folders are refused.
 
 ## What comes back
 
-The copy is renamed before it is read, so late writes miss it. The source node checks the return against its own record:
+The copy is closed to its sessions, renamed and made read-only before it is read. The Agent that returned it may finish its
+turn and is then stopped. The node looks at the content once more before it deletes; only a program of the same account
+that changes permissions back in that moment could still lose a write. The source node checks the return against its own record:
 task, computers, commit, manifest hash, package hash, each file's hash and size, the folders, and each path (no `..`,
-absolute path, backslash, colon, control character, spelling of `.git`, new or changed link, or name that differs only
-in case). It then writes objects with Git plumbing and creates `persona/handoff/<id>` on top of the commit that was
+absolute path, backslash, colon, control character, spelling of `.git`, new or changed link, or second spelling of a
+file or folder). It then writes objects with Git plumbing and creates `persona/handoff/<id>` on top of the commit that was
 sent. An existing branch is never replaced. The work tree, index and other branches stay as they are, and nothing is
 pushed or merged. When the repository has moved on, the answer says so.
+
+A handoff is taken back once. If the copy changed after that, it is kept, closed, and its owner can only copy those
+changes on that computer or give them up.
 
 New files that `.gitignore` leaves out are not taken back. The first try lists them; `drop_ignored` accepts losing them.
 

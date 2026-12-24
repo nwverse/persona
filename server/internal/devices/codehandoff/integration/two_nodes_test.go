@@ -54,6 +54,7 @@ type computer struct {
 	id    string
 	home  string
 	addr  string
+	bin   string // the only programs its node finds
 	mu    sync.Mutex
 	conns []net.Conn
 	down  bool
@@ -67,7 +68,18 @@ func newComputer(t *testing.T, id string) *computer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &computer{t: t, id: id, home: home}
+	c := &computer{t: t, id: id, home: home, bin: filepath.Join(home, "test-bin")}
+	// Git and a shell alone: a terminal engine or an Agent of this machine must not be started by a test.
+	if err := os.Mkdir(c.bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"git", "sh", "uname", "ps"} {
+		if path, err := exec.LookPath(name); err == nil {
+			if err := os.Symlink(path, filepath.Join(c.bin, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -109,7 +121,7 @@ func (c *computer) serve(conn net.Conn) {
 		return
 	}
 	cmd := exec.Command(exe)
-	cmd.Env = []string{nodeEnv + "=1", "HOME=" + c.home, "PERSONA_HOME=" + filepath.Join(c.home, ".persona"), "PATH=" + os.Getenv("PATH"),
+	cmd.Env = []string{nodeEnv + "=1", "HOME=" + c.home, "PERSONA_HOME=" + filepath.Join(c.home, ".persona"), "PATH=" + c.bin,
 		"TMPDIR=" + c.home, "LANG=C", "SHELL=/bin/sh", "GIT_CONFIG_NOSYSTEM=1", "XDG_RUNTIME_DIR=" + c.home, "GOCOVERDIR=" + c.home}
 	cmd.Dir = c.home
 	in, err := cmd.StdinPipe()
@@ -226,6 +238,28 @@ func (m *memory) CodeHandoffs(context.Context, int) ([]db.CodeHandoff, error) {
 	return out, nil
 }
 
+func newMemory() *memory { return &memory{rows: map[string]db.CodeHandoff{}} }
+
+// onPostgres keeps the handoffs in the real table and no settings: both nodes run on this machine and so have one
+// machine id, which a manager that remembers it would take for one computer.
+type onPostgres struct {
+	*memory
+	db *db.DB
+}
+
+func (s onPostgres) AddCodeHandoff(ctx context.Context, h db.CodeHandoff) error {
+	return s.db.AddCodeHandoff(ctx, h)
+}
+func (s onPostgres) UpdateCodeHandoff(ctx context.Context, h db.CodeHandoff) (bool, error) {
+	return s.db.UpdateCodeHandoff(ctx, h)
+}
+func (s onPostgres) CodeHandoff(ctx context.Context, id string) (db.CodeHandoff, bool, error) {
+	return s.db.CodeHandoff(ctx, id)
+}
+func (s onPostgres) CodeHandoffs(ctx context.Context, limit int) ([]db.CodeHandoff, error) {
+	return s.db.CodeHandoffs(ctx, limit)
+}
+
 func newStore(t *testing.T) devices.Store {
 	if url := os.Getenv(dbtest.Env); url != "" {
 		store, err := db.Open(t.Context(), url, db.ManagerSet)
@@ -233,9 +267,9 @@ func newStore(t *testing.T) devices.Store {
 			t.Fatal(err)
 		}
 		t.Cleanup(store.Close)
-		return store
+		return onPostgres{newMemory(), store}
 	}
-	return &memory{rows: map[string]db.CodeHandoff{}}
+	return newMemory()
 }
 
 type noHub struct{}
@@ -541,8 +575,17 @@ func TestTheWorkersNodeHoldsTheGrant(t *testing.T) {
 			t.Errorf("%s in a read-only copy: %v", mode, err)
 		}
 	}
-	if err := f.startSession(v.Path, "plan"); code(err) == wire.CodeHandoffDenied { // no Agent is installed there, so it ends later
+	if err := f.startSession("~"+strings.TrimPrefix(v.Path, f.worker.home), "bypassPermissions"); code(err) != wire.CodeHandoffDenied {
+		t.Errorf("a path from the home got past the grant: %v", err)
+	}
+	raw, _ := json.Marshal(map[string]any{"cwd": v.Path, "launcher": "claude", "permission_mode": "bypassPermissions"})
+	if _, err := f.d.CallNode(t.Context(), "worker", "session.start.work", raw); code(err) != wire.CodeHandoffDenied {
+		t.Errorf("the work-session method got past the grant: %v", err)
+	}
+	if err := f.startSession(v.Path, "plan"); err == nil || strings.HasPrefix(code(err), "code_handoff") { // no terminal engine is there, so it ends later
 		t.Errorf("plan in a read-only copy: %v", err)
+	} else {
+		t.Logf("a start that fits ends on: %s: %v", code(err), err)
 	}
 	put(t, v.Path, map[string]string{"app/main.txt": "changed anyway\n"})
 	c := worker
@@ -707,5 +750,67 @@ func TestDeletionGoesOnAfterRestarts(t *testing.T) {
 	}
 	if f.git(f.repo, "rev-parse", got.Returned.Branch) != branch {
 		t.Error("the branch changed")
+	}
+}
+
+func TestRevokingTakesTheYesBack(t *testing.T) {
+	f := newFleet(t)
+	agent := f.request().Caller
+	first := f.send(f.request())
+	if _, err := f.d.CodeHandoffs().Return(t.Context(), string(first.ID), agent, false); err != nil {
+		t.Fatal(err)
+	}
+	second := f.send(f.request()) // covered by the first yes
+	if len(f.asked) != 1 {
+		t.Fatalf("asked %d times", len(f.asked))
+	}
+	if _, err := f.d.CodeHandoffs().Revoke(t.Context(), string(second.ID), devicewire.CodeHandoffCaller{}); err != nil {
+		t.Fatal(err)
+	}
+	third := f.send(f.request())
+	if len(f.asked) != 2 {
+		t.Error("after a revocation the same went again without asking")
+	}
+	// The yes to a finished handoff can be taken back too.
+	if done, err := f.d.CodeHandoffs().Return(t.Context(), string(third.ID), agent, false); err != nil || !done.Remembered || !done.CanRevoke {
+		t.Fatalf("finished as %+v, %v", done, err)
+	}
+	if v, err := f.d.CodeHandoffs().Revoke(t.Context(), string(third.ID), devicewire.CodeHandoffCaller{}); err != nil || v.Phase != devicewire.CodeHandoffDeleted || v.Remembered {
+		t.Fatalf("taken back as %+v, %v", v, err)
+	}
+	f.allow = false
+	if _, err := f.d.CodeHandoffs().Send(t.Context(), f.request()); err == nil || len(f.asked) != 3 {
+		t.Errorf("sent without a yes: %v, asked %d times", err, len(f.asked))
+	}
+}
+
+func TestAnotherRemoteIsAskedFor(t *testing.T) {
+	f := newFleet(t)
+	f.send(f.request())
+	f.git(f.repo, "remote", "remove", "origin")
+	for range 2 { // nothing shows who may read it, so no yes is kept
+		f.send(f.request())
+	}
+	if len(f.asked) != 3 || f.asked[0].Remote != f.remote || f.asked[2].Remote != "" {
+		t.Errorf("asked %+v", f.asked)
+	}
+}
+
+func TestAnUnreadableFileDoesNotKeepTheCopyOpen(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads every file")
+	}
+	f := newFleet(t)
+	v := f.send(f.request())
+	if err := os.Chmod(filepath.Join(v.Path, "app/main.txt"), 0); err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.d.CodeHandoffs().Return(t.Context(), string(v.ID), devicewire.CodeHandoffCaller{}, false)
+	if err == nil || got.Phase != devicewire.CodeHandoffSent || !got.CanRevoke {
+		t.Fatalf("returned as %+v, %v", got, err)
+	}
+	got, err = f.d.CodeHandoffs().Revoke(t.Context(), string(v.ID), devicewire.CodeHandoffCaller{})
+	if err != nil || got.Phase != devicewire.CodeHandoffClosed || exists(v.Path) {
+		t.Errorf("revoked as %+v, %v", got, err)
 	}
 }

@@ -42,15 +42,23 @@ const (
 	outgoingName = "out.pkg"
 
 	tombstoneAge = 30 * 24 * time.Hour
-	startingFor  = 10 * time.Minute // how long a start that never answered holds the one session a grant allows
+	startingFor  = 2 * time.Minute // how long a start that may have made a session holds the place of the one a grant allows
 )
 
 // Deps is what the package asks of the node.
 type Deps interface {
 	// MayRead is the node's read guard for a path whose links are already followed.
 	MayRead(path string) error
-	// StopSession ends a session that runs in a copy.
-	StopSession(ctx context.Context, session string) error
+	// Expand is path as the node reads it: "~/" is the home.
+	Expand(path string) string
+	// StopSession ends a session that runs in a copy; onlyIdle leaves one that is in the middle of a turn.
+	StopSession(ctx context.Context, session string, onlyIdle bool) error
+	// SessionFolder is the folder a session was started in, "" when it is not known.
+	SessionFolder(session string) string
+	// Live are the running sessions with their folders.
+	Live() map[string]string
+	// Terminal reports whether a start goes to a terminal Agent, whose mode and environment this node sets itself.
+	Terminal(ctx context.Context, kind, launcher string) bool
 	Logf(format string, args ...any)
 }
 
@@ -81,8 +89,10 @@ type record struct {
 	// The package this node prepared: the source's files, or the copy's changes.
 	Out *wire.CodeHandoffPackage `json:"out,omitempty"`
 
-	Root    string                   `json:"root,omitempty"` // source: the repository's folder
-	Applied *wire.CodeHandoffApplied `json:"applied,omitempty"`
+	Root          string                   `json:"root,omitempty"`    // source: the repository's folder
+	Omitted       []string                 `json:"omitted,omitempty"` // source: what was left out
+	Applied       *wire.CodeHandoffApplied `json:"applied,omitempty"`
+	AppliedSHA256 string                   `json:"applied_sha256,omitempty"` // the package Applied came from
 
 	Tree       string                `json:"tree,omitempty"` // work: the copy's folder in work/<id>
 	FrozenFrom wire.CodeHandoffPhase `json:"frozen_from,omitempty"`
@@ -90,6 +100,7 @@ type record struct {
 	Unreturned int                   `json:"unreturned,omitempty"`
 	Sessions   []string              `json:"sessions,omitempty"`
 	StartingAt time.Time             `json:"starting_at,omitzero"`
+	ToStop     []string              `json:"to_stop,omitempty"` // sessions that must end and have not been seen to
 
 	Purged *wire.CodeHandoffPurged `json:"purged,omitempty"`
 }
@@ -234,16 +245,23 @@ func syncDir(dir string) {
 	}
 }
 
-// makeDir makes this handoff's folder and returns its identity for the record.
-func (k *Keeper) makeDir(side string, id wire.CodeHandoffID) (string, error) {
-	dir := k.dir(side, id)
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		if errors.Is(err, fs.ErrExist) {
-			return "", refuse(wire.CodeHandoffMismatch, "a folder for handoff %s is already there without a record", id)
-		}
-		return "", err
+// makeDir makes this handoff's folder. The record is written before it, so a stop never leaves a folder nobody knows.
+func (k *Keeper) makeDir(r *record) (err error) {
+	if _, there, err := k.ownDir(r); err != nil || there {
+		return err
 	}
-	return localws.FileID(dir)
+	r.DirID = ""
+	if err := k.save(r); err != nil {
+		return err
+	}
+	dir := k.dir(r.Side, r.Grant.ID)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return err
+	}
+	if r.DirID, err = localws.FileID(dir); err != nil {
+		return err
+	}
+	return k.save(r)
 }
 
 // ownDir is this handoff's folder, checked to be the very one that was made for it. It is absent with ok false.
@@ -252,11 +270,17 @@ func (k *Keeper) ownDir(r *record) (dir string, ok bool, err error) {
 	if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
 		return dir, false, nil
 	}
+	if r.DirID == "" { // a stop came between making it and recording it: only an empty folder can be that one
+		if err := os.Remove(dir); err != nil {
+			return "", false, refuse(wire.CodeHandoffMismatch, "the folder of handoff %s is not the one Persona made", r.Grant.ID)
+		}
+		return dir, false, nil
+	}
 	got, err := localws.FileID(dir)
 	if err != nil {
 		return "", false, err
 	}
-	if got != r.DirID || r.DirID == "" {
+	if got != r.DirID {
 		return "", false, refuse(wire.CodeHandoffMismatch, "the folder of handoff %s is not the one Persona made", r.Grant.ID)
 	}
 	return dir, true, nil
@@ -331,6 +355,11 @@ func (k *Keeper) Sweep(ctx context.Context) {
 
 func (k *Keeper) sweepOne(ctx context.Context, r *record) error {
 	id, now := r.Grant.ID, k.now()
+	if len(r.ToStop) > 0 {
+		if err := k.stopLeft(ctx, id); err != nil {
+			return err
+		}
+	}
 	switch {
 	case r.Side == sideSource && r.Phase == wire.CodeHandoffReceiving && now.Sub(r.UpdatedAt) > time.Hour:
 		release, err := k.lock(sideSource, id)
@@ -356,9 +385,9 @@ func (k *Keeper) sweepOne(ctx context.Context, r *record) error {
 		}
 		return nil
 	case r.Side == sideWork && r.Phase == wire.CodeHandoffActive && now.Before(r.Grant.ExpiresAt),
-		r.Phase == wire.CodeHandoffFrozen && r.Out == nil && now.Sub(r.UpdatedAt) > time.Hour:
+		r.Phase == wire.CodeHandoffFrozen && r.Out == nil && now.Before(r.Grant.ExpiresAt) && now.Sub(r.UpdatedAt) > time.Hour:
 		return k.restore(r)
-	case r.Side == sideWork && !now.Before(r.Grant.ExpiresAt) && slices.Contains([]wire.CodeHandoffPhase{wire.CodeHandoffReceiving, wire.CodeHandoffActive}, r.Phase):
+	case r.Side == sideWork && !now.Before(r.Grant.ExpiresAt) && slices.Contains([]wire.CodeHandoffPhase{wire.CodeHandoffReceiving, wire.CodeHandoffActive, wire.CodeHandoffFrozen}, r.Phase):
 		_, err := k.Shut(ctx, wire.CodeHandoffSealRequest{ID: id, Reason: wire.CodeHandoffExpired})
 		return err
 	}

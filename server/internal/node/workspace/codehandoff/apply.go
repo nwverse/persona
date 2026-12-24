@@ -35,7 +35,7 @@ func (k *Keeper) Apply(ctx context.Context, req wire.CodeHandoffApplyRequest) (*
 		return nil, refuse(wire.CodeHandoffDenied, "this handoff is read-only: no change is taken back")
 	case req.ManifestDigest != r.ManifestDigest || r.ManifestDigest == "":
 		return nil, refuse(wire.CodeHandoffMismatch, "the return was made from other files than were sent")
-	case r.Applied != nil && r.InSHA256 == req.SHA256:
+	case r.Applied != nil && r.AppliedSHA256 == req.SHA256:
 		return r.Applied, nil
 	case r.Applied != nil || r.Phase != wire.CodeHandoffActive:
 		return nil, refuse(wire.CodeHandoffClosed, "the changes of this handoff were already taken back")
@@ -53,7 +53,7 @@ func (k *Keeper) Apply(ctx context.Context, req wire.CodeHandoffApplyRequest) (*
 		return nil, err
 	}
 	var ret wire.CodeHandoffReturn
-	if err := readList(incoming, &ret); err != nil {
+	if err := readList(ctx, incoming, r.Grant.MaxBytes, &ret); err != nil {
 		return nil, err
 	}
 	src, err := openRepo(ctx, r.Root)
@@ -69,13 +69,13 @@ func (k *Keeper) Apply(ctx context.Context, req wire.CodeHandoffApplyRequest) (*
 	if base, err := src.commit(ctx, manifest.Commit); err != nil || base != manifest.Commit {
 		return nil, refuse(wire.CodeHandoffMismatch, "the repository no longer has the commit that was sent")
 	}
-	applied, err := src.store(ctx, dir, incoming, id, &ret)
+	applied, err := src.store(ctx, dir, incoming, &ret)
 	if err != nil {
 		return nil, err
 	}
 	head, err := src.commit(ctx, "HEAD")
 	applied.BaseMoved = err != nil || head != manifest.Commit
-	r.Applied = applied
+	r.Applied, r.AppliedSHA256 = applied, req.SHA256
 	if err := k.save(r); err != nil {
 		return nil, err
 	}
@@ -100,12 +100,15 @@ func checkReturn(ret *wire.CodeHandoffReturn, r *record, m *wire.CodeHandoffMani
 	for _, f := range m.Files {
 		sent[f.Path], after[f.Path] = f, true
 	}
-	for _, p := range m.Omitted {
+	for _, p := range r.Omitted {
 		after[p] = true
 	}
-	folded := make(map[string]string, len(after)) // a second spelling is the same file on some systems
+	// Every file and folder by the name some system takes it for: a second spelling is the same file there.
+	folded := map[string]string{}
 	for p := range after {
-		folded[strings.ToLower(p)] = p
+		for ; p != "."; p = path.Dir(p) {
+			folded[foldPath(p)] = p
+		}
 	}
 	total, last := int64(0), ""
 	for _, c := range ret.Changes {
@@ -120,7 +123,7 @@ func checkReturn(ret *wire.CodeHandoffReturn, r *record, m *wire.CodeHandoffMani
 		if !withinAny(f.Path, m.Dirs) {
 			return badPath(f.Path, "it is outside the folders that were handed off")
 		}
-		if protected(f.Path, hooks) || slices.Contains(m.Omitted, f.Path) {
+		if protected(f.Path, hooks) || slices.Contains(r.Omitted, f.Path) {
 			return badPath(f.Path, "it was not sent, so it cannot be changed")
 		}
 		was, had := sent[f.Path]
@@ -143,10 +146,12 @@ func checkReturn(ret *wire.CodeHandoffReturn, r *record, m *wire.CodeHandoffMani
 		if total += f.Size; f.Size > r.Grant.MaxBytes || total > r.Grant.MaxBytes {
 			return refuse(wire.CodeHandoffTooLarge, "the changes are over the %d MB limit", r.Grant.MaxBytes>>20)
 		}
-		if other, ok := folded[strings.ToLower(f.Path)]; ok && other != f.Path {
-			return badPath(f.Path, "it differs from "+other+" only in upper and lower case")
+		for p := f.Path; p != "."; p = path.Dir(p) {
+			if other, ok := folded[foldPath(p)]; ok && other != p {
+				return badPath(f.Path, "it is another spelling of "+strconv.Quote(other))
+			}
+			folded[foldPath(p)] = p
 		}
-		folded[strings.ToLower(f.Path)] = f.Path
 		after[f.Path] = true
 	}
 	// A file where a kept path needs a folder (or below a link) would drop or redirect files nobody named.
@@ -170,12 +175,13 @@ func checkReturn(ret *wire.CodeHandoffReturn, r *record, m *wire.CodeHandoffMani
 	return nil
 }
 
-// store writes ret's changes on top of its commit and names the result id's branch.
-func (r *repo) store(ctx context.Context, dir, incoming string, id wire.CodeHandoffID, ret *wire.CodeHandoffReturn) (*wire.CodeHandoffApplied, error) {
+// store writes ret's changes on top of its commit and names the result the handoff's branch.
+func (r *repo) store(ctx context.Context, dir, incoming string, ret *wire.CodeHandoffReturn) (*wire.CodeHandoffApplied, error) {
+	id := ret.Grant.ID
 	if len(ret.Changes) == 0 {
 		return &wire.CodeHandoffApplied{Commit: ret.Commit}, nil
 	}
-	ids, err := r.writeBlobs(ctx, dir, incoming, ret.Changes)
+	ids, err := r.writeBlobs(ctx, dir, incoming, ret)
 	if err != nil {
 		return nil, err
 	}
@@ -241,7 +247,8 @@ func (r *repo) existing(ctx context.Context, ref, tree, base string) (string, er
 }
 
 // writeBlobs stores the changed files' contents and returns their object ids by the change's index.
-func (r *repo) writeBlobs(ctx context.Context, dir, incoming string, changes []wire.CodeHandoffChange) ([]string, error) {
+func (r *repo) writeBlobs(ctx context.Context, dir, incoming string, ret *wire.CodeHandoffReturn) ([]string, error) {
+	changes := ret.Changes
 	var with []int
 	for i, c := range changes {
 		if c.Op != wire.CodeHandoffDelete {
@@ -256,7 +263,7 @@ func (r *repo) writeBlobs(ctx context.Context, dir, incoming string, changes []w
 	defer os.RemoveAll(tmp)
 	var paths strings.Builder
 	n := 0
-	if _, err := walkArchive(incoming, func(i int, size int64, rd io.Reader) error {
+	if _, err := walkArchive(ctx, incoming, ret.Grant.MaxBytes, func(i int, size int64, rd io.Reader) error {
 		if i >= len(with) {
 			return badPackage(fmt.Errorf("more files than its list names"))
 		}

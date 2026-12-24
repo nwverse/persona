@@ -1,12 +1,14 @@
 package codehandoff
 
 import (
+	"errors"
 	"path"
 	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/identity"
 	wire "github.com/nwverse/persona/server/internal/repositorywire"
 )
 
@@ -38,14 +40,39 @@ func checkPath(p string) error {
 // gitDirName reports whether a file system may read name as .git: whatever its case, with the trailing dots and spaces
 // Windows drops, the invisible characters HFS+ ignores, or as the short name NTFS gives it.
 func gitDirName(name string) bool {
+	name = foldName(name)
+	return name == ".git" || name == "git~1"
+}
+
+// foldName is the name some file system may take name for, so names that are one file anywhere compare equal.
+func foldName(name string) string {
 	name = strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Cf, r) {
+		if unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Variation_Selector, r) {
 			return -1
 		}
-		return unicode.ToLower(r)
+		return r
 	}, name)
-	name = strings.TrimRight(name, ". ")
-	return name == ".git" || name == "git~1"
+	// Case folding, not lower case alone: a long s or a Kelvin sign is an s or a k to macOS and Windows.
+	name = strings.Map(simpleFold, identity.FoldName(name))
+	return strings.TrimRight(name, ". ")
+}
+
+// simpleFold is the smallest rune r is a spelling of.
+func simpleFold(r rune) rune {
+	low := r
+	for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+		low = min(low, f)
+	}
+	return unicode.ToLower(low)
+}
+
+// foldPath is foldName of each part.
+func foldPath(p string) string {
+	parts := strings.Split(p, "/")
+	for i, part := range parts {
+		parts[i] = foldName(part)
+	}
+	return strings.Join(parts, "/")
 }
 
 // runsByItself are paths a tool runs or reads commands from when someone opens the repository: Git hooks and the
@@ -59,9 +86,9 @@ var runsByItself = []string{
 
 // protected reports whether p is one of runsByItself in any folder, or under hooks, the repository's own hooks folder.
 func protected(p, hooks string) bool {
-	low := "/" + strings.ToLower(p) + "/"
+	low := "/" + foldPath(p) + "/"
 	return slices.ContainsFunc(runsByItself, func(s string) bool { return strings.Contains(low, "/"+s+"/") }) ||
-		hooks != "" && within(p, hooks)
+		hooks != "" && within(foldPath(p), foldPath(hooks))
 }
 
 // localSettings is the one protected file an Agent makes by itself while it works; a new one is left behind, not refused.
@@ -89,7 +116,11 @@ func cleanDirs(in []string, what string) ([]string, error) {
 		out = append(out, d)
 	}
 	slices.Sort(out)
-	return slices.Compact(out), nil
+	out = slices.Compact(out)
+	// A folder inside another one adds nothing, and would make the owner's card say less than is sent.
+	return slices.DeleteFunc(slices.Clone(out), func(d string) bool {
+		return slices.ContainsFunc(out, func(o string) bool { return o != d && within(d, o) })
+	}), nil
 }
 
 // checkLink refuses a link that could lead out of the copy: its target must be relative, go up only at its start, stay
@@ -135,6 +166,9 @@ const (
 func checkManifest(m *wire.CodeHandoffManifest) error {
 	if m.Version != wire.CodeHandoffManifestVersion {
 		return refuse(wire.CodeHandoffUnsupported, "the package has format %d, which this computer does not know", m.Version)
+	}
+	if !slices.IsSortedFunc(m.Files, func(a, b wire.CodeHandoffFile) int { return strings.Compare(a.Path, b.Path) }) {
+		return badPackage(errors.New("its list is out of order"))
 	}
 	if len(m.Files) == 0 || len(m.Files) > wire.CodeHandoffMaxFiles {
 		return refuse(wire.CodeHandoffTooLarge, "a handoff holds between 1 and %d files", wire.CodeHandoffMaxFiles)

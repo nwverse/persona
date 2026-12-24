@@ -892,7 +892,7 @@ func (n *Node) checkStart(cwd, launcher, resume, mode, effort, agentType string)
 	if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
 		return "", "", startDirectoryRefusal(cwd, err)
 	}
-	return cwd, launcher, nil
+	return cwd, launcher, n.codeHandoffs().CheckStart(cwd, mode) // every terminal start ends here, whatever asked for it
 }
 
 // A nil stat error here means the path exists but is not a directory.

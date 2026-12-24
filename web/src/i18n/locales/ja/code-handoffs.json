@@ -14,6 +14,7 @@
   "reason_expired": "期限切れ",
   "reason_revoked": "取り消し",
   "route": "{source} → {target}",
+  "remote": "リポジトリのアドレス：{remote}",
   "commit": "コミット {commit}",
   "whole": "リポジトリ全体",
   "folders": "フォルダ：{folders}",
@@ -23,6 +24,7 @@
   "delegate_yes": "受け渡し可",
   "delegate_no": "受け渡し不可",
   "until": "期限：{at}",
+  "returned_badge": "返却済み",
   "returned": "変更された {count} ファイルがブランチ {branch} に戻りました。プッシュもマージもしていません。",
   "returned_none": "変更なしで戻りました。",
   "base_moved": "送信後にリポジトリが更新されています。",
@@ -33,10 +35,13 @@
   "deleted": "{target} が {at} に {count} ファイル（{size}）を削除しました。",
   "last_error": "前回の試行：{error}",
   "return": "変更を受け取る",
+  "finish": "終了して削除",
   "revoke": "取り消す",
+  "forget": "次回は確認する",
   "discard": "変更を破棄",
   "revoke_title": "{target} のアクセスを取り消しますか？",
   "revoke_body": "そこの Agent は停止し、コピーは閉じられます。戻っていない変更は、受け取るか破棄するまで保持されます。",
   "discard_title": "{target} の変更を破棄しますか？",
-  "discard_body": "コピーは、変更された {count} ファイルとともに削除されます。ほかに控えはなく、元に戻せません。"
+  "discard_body": "コピーは、変更された {count} ファイルとともに削除されます。ほかに控えはなく、元に戻せません。",
+  "discard_body_unknown": "コピーは、戻っていない変更とともに削除されます。ほかに控えはなく、元に戻せません。"
 }

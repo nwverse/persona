@@ -20,7 +20,7 @@ import (
 )
 
 // Open checks the received package and makes the copy from it. The copy has no Git folder, no history and no remote.
-func (k *Keeper) Open(_ context.Context, req wire.CodeHandoffOpenRequest) (*wire.CodeHandoffOpened, error) {
+func (k *Keeper) Open(ctx context.Context, req wire.CodeHandoffOpenRequest) (*wire.CodeHandoffOpened, error) {
 	id := req.Grant.ID
 	release, err := k.lock(sideWork, id)
 	if err != nil {
@@ -54,7 +54,7 @@ func (k *Keeper) Open(_ context.Context, req wire.CodeHandoffOpenRequest) (*wire
 		return nil, err
 	}
 	var m wire.CodeHandoffManifest
-	if err := readList(incoming, &m); err != nil {
+	if err := readList(ctx, incoming, r.Grant.MaxBytes, &m); err != nil {
 		return nil, err
 	}
 	if !sameGrant(m.Grant, r.Grant) || m.Digest() != req.ManifestDigest {
@@ -67,7 +67,10 @@ func (k *Keeper) Open(_ context.Context, req wire.CodeHandoffOpenRequest) (*wire
 	if err := removeTree(tree); err != nil { // an earlier try that was cut short
 		return nil, err
 	}
-	if err := unpack(incoming, tree, m.Files); err != nil {
+	if err := unpack(ctx, incoming, tree, &m); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			err = refuse(wire.CodeHandoffUnsupported, "two of the files have names that are one on this computer")
+		}
 		return nil, errors.Join(err, removeTree(tree))
 	}
 	if err := writeJSON(k.manifestPath(sideWork, id), &m); err != nil {
@@ -82,7 +85,8 @@ func (k *Keeper) Open(_ context.Context, req wire.CodeHandoffOpenRequest) (*wire
 }
 
 // unpack makes files in a new folder. Every name goes through an os.Root, and links come last, so no write follows one.
-func unpack(archive, tree string, files []wire.CodeHandoffFile) error {
+func unpack(ctx context.Context, archive, tree string, m *wire.CodeHandoffManifest) error {
+	files := m.Files
 	if err := os.Mkdir(tree, 0o700); err != nil {
 		return err
 	}
@@ -92,7 +96,7 @@ func unpack(archive, tree string, files []wire.CodeHandoffFile) error {
 	}
 	defer root.Close()
 	n := 0
-	if _, err := walkArchive(archive, func(i int, size int64, rd io.Reader) error {
+	if _, err := walkArchive(ctx, archive, m.Grant.MaxBytes, func(i int, size int64, rd io.Reader) error {
 		if i >= len(files) {
 			return badPackage(errors.New("more files than its list names"))
 		}
@@ -309,12 +313,19 @@ func (k *Keeper) Collect(ctx context.Context, req wire.CodeHandoffCollectRequest
 	if err := k.move(r, dir, "frozen", wire.CodeHandoffFrozen); err != nil {
 		return nil, err
 	}
+	// The Agent that returns it still runs, and its folder is this one under any name: now nothing in it can be written.
+	if err := writable(filepath.Join(dir, r.Tree), false); err != nil {
+		return nil, errors.Join(err, k.thaw(r, dir))
+	}
 	pkg, err := k.collect(ctx, r, dir, m, req.DropIgnored)
 	if err == nil {
 		r.Out = pkg
 		err = k.save(r)
 	}
 	if err != nil {
+		if refusalCode(err) == "" && ctx.Err() == nil { // the copy is open again, so the caller has to know it is not under way
+			err = refuse(wire.CodeHandoffUnsupported, "the copy cannot be read: %v. Mend it and return again", err)
+		}
 		return nil, errors.Join(err, k.thaw(r, dir))
 	}
 	return pkg, nil
@@ -376,7 +387,10 @@ func (k *Keeper) thaw(r *record, dir string) error {
 		}
 		return errors.Join(k.save(r), shutFolders(filepath.Join(dir, r.Tree)))
 	}
-	return k.moveTo(r, dir, treeName, wire.CodeHandoffActive)
+	if err := k.moveTo(r, dir, treeName, wire.CodeHandoffActive); err != nil {
+		return err
+	}
+	return writable(filepath.Join(dir, treeName), true)
 }
 
 func (k *Keeper) collect(ctx context.Context, r *record, dir string, m *wire.CodeHandoffManifest, dropIgnored bool) (pkg *wire.CodeHandoffPackage, err error) {
@@ -520,7 +534,7 @@ func (k *Keeper) Status(_ context.Context, req wire.CodeHandoffRef) (*wire.CodeH
 }
 
 func (k *Keeper) state(r *record) *wire.CodeHandoffState {
-	s := &wire.CodeHandoffState{Phase: r.Phase, Unreturned: r.Unreturned}
+	s := &wire.CodeHandoffState{Phase: r.Phase, Unreturned: r.Unreturned, Running: len(r.ToStop)}
 	if r.Side == sideWork && r.Phase == wire.CodeHandoffActive {
 		s.Path = filepath.Join(k.dir(sideWork, r.Grant.ID), r.Tree)
 	}

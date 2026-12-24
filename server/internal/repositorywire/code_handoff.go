@@ -109,8 +109,8 @@ type CodeHandoffFile struct {
 	Target string `json:"target,omitempty"`
 }
 
-// CodeHandoffManifest is what was sent. Omitted are the paths of the commit inside Dirs that were left out; a
-// return may not write them.
+// CodeHandoffManifest is what was sent. Omitted counts the commit's files inside Dirs that were left out; their names
+// stay on the source, which refuses a return that writes one.
 type CodeHandoffManifest struct {
 	Version    int               `json:"version"`
 	Grant      CodeHandoffGrant  `json:"grant"`
@@ -118,7 +118,7 @@ type CodeHandoffManifest struct {
 	Commit     string            `json:"commit"`
 	Dirs       []string          `json:"dirs"`
 	Files      []CodeHandoffFile `json:"files"`
-	Omitted    []string          `json:"omitted,omitempty"`
+	Omitted    int               `json:"omitted,omitempty"`
 }
 
 // CodeHandoffManifestVersion is the manifest and return format this build reads and writes.
@@ -183,7 +183,9 @@ type CodeHandoffPackage struct {
 	ManifestDigest string        `json:"manifest_digest"`
 	Root           string        `json:"root,omitempty"`
 	Commit         string        `json:"commit"`
-	Dirs           []string      `json:"dirs,omitempty"`
+	// Remote is the address of the repository's remote without any sign-in, "" when it has none.
+	Remote       string   `json:"remote,omitempty"`
+	Dirs         []string `json:"dirs,omitempty"`
 	Files          int           `json:"files"`
 	Bytes          int64         `json:"bytes"`
 	Omitted        int           `json:"omitted,omitempty"`
@@ -297,14 +299,17 @@ type CodeHandoffState struct {
 	Path  string           `json:"path,omitempty"`
 	// Unreturned counts the paths that differ from what was sent and that the source does not have.
 	Unreturned int `json:"unreturned,omitempty"`
+	// Running counts the sessions that were told to stop and have not.
+	Running int `json:"running,omitempty"`
 }
 
-// CodeHandoffModes are the permission modes a session may run in under an access level, the default first.
+// CodeHandoffModes are the permission modes a session may run in under an access level, the default first. A read-only
+// session is enforced as such on top of its mode.
 func CodeHandoffModes(a CodeHandoffAccess) []string {
 	if a == CodeHandoffEdit {
 		return []string{"default", "acceptEdits", "plan"}
 	}
-	return []string{"plan", "default"}
+	return []string{"plan"}
 }
 
 // CodeHandoffModeAllowed reports whether a session under a may run in mode.

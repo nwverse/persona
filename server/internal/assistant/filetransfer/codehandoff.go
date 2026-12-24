@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devices/codehandoff"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -35,7 +37,8 @@ type HandoffHost interface {
 }
 
 // passesOn are the tools that hand work or files to someone else.
-var passesOn = []string{"task_spawn", "task_plan", "leader_task_plan", "task_dispatch", "dispatch_start", "agent_start", "agent_send", "agent_send_advanced", "a2a_send", "file_transfer"}
+var passesOn = []string{"task_spawn", "task_plan", "leader_task_plan", "task_dispatch", "dispatch_start", "agent_start", "agent_send", "agent_send_advanced", "agent_switch", "agent_transfer", "task_external_run",
+	"a2a_send", "file_transfer", "web_publish", assistantwire.ArtifactToolName}
 
 // HandoffRefuses is why a session that works in a handed-off copy may not call tool; "" when it may. The node holds
 // the same line where sessions start; here it covers what never starts one there.
@@ -47,7 +50,7 @@ func HandoffRefuses(ctx context.Context, s *codehandoff.Service, machine, cwd, t
 	switch {
 	case err != nil:
 		return "Persona cannot tell what this Agent's code handoff allows just now, so nothing was passed on; try again in a moment"
-	case !ok || v.Delegate && tool != "file_transfer":
+	case !ok || v.Delegate && !slices.Contains([]string{"file_transfer", "web_publish", assistantwire.ArtifactToolName}, tool):
 		return ""
 	}
 	return "this Agent works in the code handoff " + string(v.ID) + ", which may not be passed on: do the work here, then return it with code_handoff"
@@ -234,13 +237,31 @@ func listHandoffs(ctx context.Context, svc *codehandoff.Service, c devicewire.Co
 // HandoffCard is what the owner reads before a repository's files go to a computer.
 func HandoffCard(l i18n.Lang, v devicewire.CodeHandoffView, loc *time.Location) string {
 	access := i18n.T(l, "assistant-code_handoff.access_"+v.Access)
-	if !v.Delegate {
+	if v.Delegate {
+		access += i18n.T(l, "assistant-code_handoff.delegate")
+	} else {
 		access += i18n.T(l, "assistant-code_handoff.no_delegate")
 	}
-	dirs := strings.Join(v.Dirs, ", ")
-	if dirs == "." {
-		dirs = i18n.T(l, "assistant-code_handoff.whole")
+	dirs := i18n.T(l, "assistant-code_handoff.whole")
+	if len(v.Dirs) != 1 || v.Dirs[0] != "." {
+		dirs = quoted(v.Dirs)
 	}
-	return i18n.T(l, "assistant-code_handoff.card", i18n.Args{"repository": v.Repository, "commit": fmt.Sprintf("%.12s", v.Commit), "source": v.Source.Name,
+	if v.Omitted > 0 {
+		dirs += i18n.T(l, "assistant-code_handoff.omitted", i18n.Args{"count": v.Omitted})
+	}
+	if len(v.Exclude) > 0 {
+		dirs += i18n.T(l, "assistant-code_handoff.excluded", i18n.Args{"names": quoted(v.Exclude)})
+	}
+	remote := cmp.Or(v.Remote, i18n.T(l, "assistant-code_handoff.no_remote"))
+	return i18n.T(l, "assistant-code_handoff.card", i18n.Args{"repository": strconv.Quote(v.Repository), "remote": remote, "commit": fmt.Sprintf("%.12s", v.Commit), "source": v.Source.Name,
 		"target": v.Target.Name, "folders": dirs, "files": v.Files, "size": ByteSize(v.Bytes), "access": access, "until": v.ExpiresAt.In(loc).Format("2006-01-02 15:04")})
+}
+
+// quoted names cannot pass for the card's own words, nor turn its direction.
+func quoted(names []string) string {
+	out := make([]string, len(names))
+	for i, name := range names {
+		out[i] = strconv.QuoteToGraphic(name)
+	}
+	return strings.Join(out, ", ")
 }

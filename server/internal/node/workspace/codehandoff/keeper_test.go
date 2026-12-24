@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -24,7 +26,12 @@ const testID = wire.CodeHandoffID("ho_0123456789abcdef01234567")
 type testDeps struct {
 	t       *testing.T
 	blocked string
+	home    string
 	stopped []string
+	live    map[string]string // the running sessions and their folders
+	busy    bool              // a session is in a turn, so an idle stop leaves it
+	stuck   bool              // no session stops
+	runtime bool              // starts go to another program than a terminal Agent
 }
 
 func (d *testDeps) MayRead(path string) error {
@@ -33,11 +40,24 @@ func (d *testDeps) MayRead(path string) error {
 	}
 	return nil
 }
-func (d *testDeps) StopSession(_ context.Context, id string) error {
+func (d *testDeps) StopSession(_ context.Context, id string, onlyIdle bool) error {
+	if d.stuck || d.busy && onlyIdle {
+		return errors.New("it still runs")
+	}
 	d.stopped = append(d.stopped, id)
+	delete(d.live, id)
 	return nil
 }
-func (d *testDeps) Logf(format string, args ...any) { d.t.Logf(format, args...) }
+func (d *testDeps) Expand(path string) string {
+	if rest, ok := strings.CutPrefix(path, "~/"); ok {
+		return filepath.Join(d.home, rest)
+	}
+	return path
+}
+func (d *testDeps) SessionFolder(id string) string                { return d.live[id] }
+func (d *testDeps) Live() map[string]string                       { return maps.Clone(d.live) }
+func (d *testDeps) Terminal(context.Context, string, string) bool { return !d.runtime }
+func (d *testDeps) Logf(format string, args ...any)               { d.t.Logf(format, args...) }
 
 func runGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
@@ -95,7 +115,7 @@ func sample() map[string]string {
 func newRig(t *testing.T, files map[string]string) *rig {
 	t.Helper()
 	r := &rig{t: t, repo: newRepo(t, files), clock: time.Now()}
-	r.workDeps = &testDeps{t: t}
+	r.workDeps = &testDeps{t: t, live: map[string]string{}}
 	r.source, r.work = New(t.TempDir(), &testDeps{t: t}), New(t.TempDir(), r.workDeps)
 	for _, k := range []*Keeper{r.source, r.work} {
 		k.now = func() time.Time { return r.clock }
@@ -441,6 +461,10 @@ func TestApplyRefusesForgedReturns(t *testing.T) {
 		"the repository's hooks":    {add("app/tools/hooks/pre-commit"), wire.CodeHandoffPath},
 		"submodules":                {add("app/.gitmodules"), wire.CodeHandoffPath},
 		"another case":              {add("app/MAIN.txt"), wire.CodeHandoffPath},
+		"a folder in another case":  {add("app/Lib/new.txt"), wire.CodeHandoffPath},
+		"a hook in another case":    {add("app/tools/Hooks/pre-commit"), wire.CodeHandoffPath},
+		"settings with a long s":    {add("app/.claude/\u017fettings.json"), wire.CodeHandoffPath},
+		"settings, invisible":       {add("app/.claude/set\u200dtings.json"), wire.CodeHandoffPath},
 		"a file for a folder":       {add("app/lib"), wire.CodeHandoffPath},
 		"below a file":              {add("app/main.txt/x"), wire.CodeHandoffPath},
 		"add what is there":         {add("app/main.txt"), wire.CodeHandoffPath},
@@ -554,7 +578,7 @@ func TestReadOnly(t *testing.T) {
 	must[*wire.CodeHandoffPurged](t)(r.work.Purge(t.Context(), wire.CodeHandoffPurgeRequest{ID: testID, Proof: wire.CodeHandoffPurgeReturned, ContentDigest: back.ContentDigest}))
 }
 
-func (r *rig) admit(method string, params map[string]any) (map[string]any, func(string), error) {
+func (r *rig) admit(method string, params map[string]any) (map[string]any, func(string, bool), error) {
 	raw, _ := json.Marshal(params)
 	_, out, done, err := r.work.Admit(r.t.Context(), method, raw)
 	var got map[string]any
@@ -587,7 +611,7 @@ func TestAdmitHoldsSessionsToTheGrant(t *testing.T) {
 	}
 	_, _, err = r.admit("session.start", map[string]any{"cwd": tree}) // while the first comes up
 	wantCode(t, err, wire.CodeHandoffDenied)
-	done("s1")
+	done("s1", false)
 	_, _, err = r.admit("session.start", map[string]any{"cwd": tree})
 	wantCode(t, err, wire.CodeHandoffDenied)
 	if _, _, err = r.admit("session.start", map[string]any{"cwd": tree, "resume_session_id": "s1"}); err != nil {
@@ -628,7 +652,7 @@ func TestAdmitHoldsSessionsToTheGrant(t *testing.T) {
 		if err != nil {
 			t.Fatalf("a grant that may be passed on refuses session %s: %v", id, err)
 		}
-		done(id)
+		done(id, false)
 	}
 }
 
@@ -639,7 +663,7 @@ func TestAStartThatFailedGivesItsPlaceBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	done("")
+	done("", true)
 	if _, _, err = r.admit("session.start", map[string]any{"cwd": tree}); err != nil {
 		t.Errorf("the next start is refused: %v", err)
 	}
@@ -649,7 +673,7 @@ func TestExpiryClosesTheCopyWithoutTheManager(t *testing.T) {
 	r := newRig(t, sample())
 	tree, _ := r.send("app")
 	_, done, _ := r.admit("session.start", map[string]any{"cwd": tree})
-	done("s1")
+	done("s1", false)
 	write(t, tree, map[string]string{"app/main.txt": "not returned\n"})
 	r.clock = r.grant.ExpiresAt.Add(time.Second)
 	_, _, err := r.admit("session.send", map[string]any{"session_id": "s1"})
@@ -710,6 +734,9 @@ func TestPurgeWantsAProof(t *testing.T) {
 	back := must[*wire.CodeHandoffPackage](t)(r.collect())
 	rec := must[*record](t)(r.work.load(sideWork, testID))
 	frozen := filepath.Join(r.work.dir(sideWork, testID), rec.Tree)
+	if err := writable(frozen, true); err != nil { // a program that insists
+		t.Fatal(err)
+	}
 	write(t, frozen, map[string]string{"app/late.txt": "written after the changes were packed\n"})
 	_, err := r.work.Purge(t.Context(), wire.CodeHandoffPurgeRequest{ID: testID, Proof: wire.CodeHandoffPurgeReturned, ContentDigest: back.ContentDigest})
 	wantCode(t, err, wire.CodeHandoffUnreturned)
@@ -773,7 +800,7 @@ func TestPurgeGoesOnAfterAStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := r.work.dir(sideWork, testID)
-	if err := os.Remove(filepath.Join(dir, rec.Tree, "app/main.txt")); err != nil {
+	if err := errors.Join(writable(filepath.Join(dir, rec.Tree), true), os.Remove(filepath.Join(dir, rec.Tree, "app/main.txt"))); err != nil {
 		t.Fatal(err)
 	}
 	if state := must[*wire.CodeHandoffState](t)(r.work.Status(t.Context(), wire.CodeHandoffRef{ID: testID})); state.Phase != wire.CodeHandoffPurging {
@@ -856,5 +883,266 @@ func TestLooksRandom(t *testing.T) {
 		if got := secretContent([]byte(text)); got != want {
 			t.Errorf("secretContent(%q) = %v", text, got)
 		}
+	}
+}
+
+// What an independent review of the first version found, each as the call that got past it.
+
+func (r *rig) refusedStart(what, method string, params map[string]any) {
+	r.t.Helper()
+	if _, _, err := r.admit(method, params); refusalCode(err) == "" {
+		r.t.Errorf("%s: a start went through (%v)", what, err)
+	}
+}
+
+func TestEveryWayToStartIsHeld(t *testing.T) {
+	r := newRig(t, sample())
+	r.grant.Access = wire.CodeHandoffRead
+	tree, _ := r.send("app")
+	r.workDeps.home = filepath.Dir(filepath.Dir(r.work.base))
+	home := "~/" + filepath.ToSlash(must[string](t)(filepath.Rel(r.workDeps.home, tree)))
+	bypass := map[string]any{"cwd": tree, "permission_mode": "bypassPermissions"}
+	r.refusedStart("the work-session method", "session.start.work", bypass)
+	r.refusedStart("the backend method", "session.start.backend_workspace", bypass)
+	r.refusedStart("a path from the home", "session.start", map[string]any{"cwd": home, "permission_mode": "bypassPermissions"})
+	if wd, err := os.Getwd(); err == nil {
+		rel := must[string](t)(filepath.Rel(wd, tree))
+		r.refusedStart("a relative path", "session.start", map[string]any{"cwd": rel, "permission_mode": "bypassPermissions"})
+	}
+	for _, mode := range []string{"", "bypassPermissions", "acceptEdits"} { // an Agent run in a pane names none
+		if err := r.work.CheckStart(tree, mode); refusalCode(err) != wire.CodeHandoffDenied {
+			t.Errorf("mode %q at the last look: %v", mode, err)
+		}
+	}
+	if err := errors.Join(r.work.CheckStart(tree, "plan"), r.work.CheckStart(t.TempDir(), "")); err != nil {
+		t.Errorf("a start that fits is refused: %v", err)
+	}
+	r.workDeps.runtime = true
+	r.refusedStart("a program that may ignore read-only", "session.start", map[string]any{"cwd": tree, "permission_mode": "plan"})
+	r.workDeps.runtime = false
+
+	raw := json.RawMessage(`{"cwd":` + strconv.Quote(home) + `,"plan_then":"bypassPermissions","Plan_then":"plan","ENFORCE_READONLY":false}`)
+	_, out, _, err := r.work.Admit(t.Context(), "session.start.work", raw)
+	var got map[string]any
+	if err != nil || json.Unmarshal(out, &got) != nil {
+		t.Fatal(err)
+	}
+	if got["cwd"] != tree || got["plan_then"] != "plan" || got["Plan_then"] != nil || got["enforce_readonly"] != true || got["ENFORCE_READONLY"] != nil {
+		t.Errorf("two spellings of a field go on as %s", out)
+	}
+}
+
+func TestASessionWithANewIDIsStillHeld(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	_, done, err := r.admit("session.start", map[string]any{"cwd": tree})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done("waiting", false)
+	r.workDeps.live["thread"] = filepath.Join(tree, "app") // the same Agent, cleared or with its own thread by now
+	_, _, err = r.admit("session.modes", map[string]any{"session_id": "thread", "permission_mode": "bypassPermissions"})
+	wantCode(t, err, wire.CodeHandoffDenied)
+	got, _, err := r.admit("session.start", map[string]any{"resume_session_id": "thread", "cwd": t.TempDir()})
+	if err != nil || got["cwd"] != tree || got["permission_mode"] != "default" {
+		t.Errorf("its resume goes on as %v, %v", got, err)
+	}
+	must[*wire.CodeHandoffState](t)(r.work.Shut(t.Context(), wire.CodeHandoffSealRequest{ID: testID}))
+	if !slices.Contains(r.workDeps.stopped, "thread") {
+		t.Errorf("closing stopped %v and left the Agent running", r.workDeps.stopped)
+	}
+}
+
+func TestAnUnknownStartKeepsThePlace(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	_, done, _ := r.admit("session.start", map[string]any{"cwd": tree})
+	done("", false) // it timed out: a session may be there
+	r.refusedStart("right after", "session.start", map[string]any{"cwd": tree})
+	r.clock = r.clock.Add(2 * startingFor)
+	r.workDeps.live["late"] = tree
+	r.refusedStart("the session did come up", "session.start", map[string]any{"cwd": tree})
+	delete(r.workDeps.live, "late")
+	if _, _, err := r.admit("session.start", map[string]any{"cwd": tree}); err != nil {
+		t.Errorf("nothing came up, and the next start is refused: %v", err)
+	}
+}
+
+func TestReturnClosesTheCopyToItsAgent(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root ignores the permissions this test looks at")
+	}
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	_, done, _ := r.admit("session.start", map[string]any{"cwd": tree})
+	done("s1", false)
+	r.workDeps.live["s1"], r.workDeps.busy = tree, true
+	agent := must[*os.Root](t)(os.OpenRoot(tree)) // the folder an Agent's process stays in, whatever its name
+	defer agent.Close()
+	write(t, tree, map[string]string{"app/main.txt": "worker\n"})
+	back := must[*wire.CodeHandoffPackage](t)(r.collect())
+	if f, err := agent.Create("app/late.txt"); err == nil {
+		f.Close()
+		t.Error("a file was added after the return")
+	}
+	if f, err := agent.OpenFile("app/main.txt", os.O_WRONLY, 0); err == nil {
+		f.Close()
+		t.Error("a file could be changed after the return")
+	}
+	_, _, err := r.admit("session.send", map[string]any{"session_id": "s1"})
+	wantCode(t, err, wire.CodeHandoffClosed)
+	must[*wire.CodeHandoffPurged](t)(r.work.Purge(t.Context(), wire.CodeHandoffPurgeRequest{ID: testID, Proof: wire.CodeHandoffPurgeReturned, ContentDigest: back.ContentDigest}))
+	r.work.Sweep(t.Context())
+	if len(r.workDeps.stopped) != 0 {
+		t.Error("the Agent was stopped before it could say that it is done")
+	}
+	r.workDeps.busy = false
+	r.work.Sweep(t.Context())
+	if !slices.Equal(r.workDeps.stopped, []string{"s1"}) {
+		t.Errorf("after its turn: stopped %v", r.workDeps.stopped)
+	}
+}
+
+func TestAReopenedCopyCanBeWritten(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	must[*wire.CodeHandoffPackage](t)(r.collect())
+	must[*wire.CodeHandoffState](t)(r.work.Reopen(t.Context(), wire.CodeHandoffRef{ID: testID}))
+	write(t, tree, map[string]string{"app/main.txt": "again\n", "app/more.txt": "more\n"})
+}
+
+func TestAFrozenCopyExpiresAndCanStillBeDeletedOrRescued(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	write(t, tree, map[string]string{"app/main.txt": "worker\n"})
+	back := must[*wire.CodeHandoffPackage](t)(r.collect())
+	applied := must[*wire.CodeHandoffApplied](t)(r.apply(back))
+	r.clock = r.grant.ExpiresAt.Add(time.Second)
+	r.work.Sweep(t.Context())
+	if state := must[*wire.CodeHandoffState](t)(r.work.Status(t.Context(), wire.CodeHandoffRef{ID: testID})); state.Phase != wire.CodeHandoffSealed {
+		t.Fatalf("after its time the copy is %s", state.Phase)
+	}
+	again := must[*wire.CodeHandoffPackage](t)(r.work.Collect(t.Context(), wire.CodeHandoffCollectRequest{ID: testID, Rescue: true}))
+	if same := must[*wire.CodeHandoffApplied](t)(r.apply(again)); *same != *applied {
+		t.Errorf("the same changes came back as %+v", same)
+	}
+	must[*wire.CodeHandoffPurged](t)(r.work.Purge(t.Context(), wire.CodeHandoffPurgeRequest{ID: testID, Proof: wire.CodeHandoffPurgeReturned, ContentDigest: again.ContentDigest}))
+}
+
+func TestASessionThatDoesNotStopIsReported(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	_, done, _ := r.admit("session.start", map[string]any{"cwd": tree})
+	done("s1", false)
+	r.workDeps.live["s1"], r.workDeps.stuck = tree, true
+	seal := wire.CodeHandoffSealRequest{ID: testID}
+	if state := must[*wire.CodeHandoffState](t)(r.work.Shut(t.Context(), seal)); state.Running != 1 || exists(tree) {
+		t.Errorf("closed as %+v", state)
+	}
+	r.workDeps.stuck = false
+	if state := must[*wire.CodeHandoffState](t)(r.work.Shut(t.Context(), seal)); state.Running != 0 {
+		t.Errorf("the second call left %+v", state)
+	}
+}
+
+func TestAnUnreadableFileIsSaid(t *testing.T) {
+	if os.Getuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("the permission does not hold here")
+	}
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	if err := os.Chmod(filepath.Join(tree, "app/main.txt"), 0); err != nil {
+		t.Fatal(err)
+	}
+	_, err := r.collect()
+	wantCode(t, err, wire.CodeHandoffUnsupported)
+}
+
+func TestTheRepositorysOwnConfigurationRunsNothing(t *testing.T) {
+	mark := filepath.Join(t.TempDir(), "ran")
+	command := "touch '" + mark + "'; false"
+	for name, set := range map[string][][2]string{
+		"an ssh command":      {{"remote.origin.url", "ssh://git@127.0.0.1:1/x.git"}, {"core.sshCommand", command}},
+		"a remote helper":     {{"remote.origin.url", "ext::sh -c " + strings.ReplaceAll(command, " ", "% ")}, {"protocol.ext.allow", "always"}},
+		"a credential helper": {{"remote.origin.url", "https://127.0.0.1:1/x.git"}, {"credential.helper", "!" + command}},
+		"an upload command":   {{"remote.origin.url", newRepo(t, sample())}, {"remote.origin.uploadpack", command}},
+	} {
+		r := newRig(t, sample())
+		for _, kv := range set {
+			runGit(t, r.repo, "config", kv[0], kv[1])
+		}
+		_, err := r.source.Pack(t.Context(), r.packRequest("app"))
+		if name != "an upload command" { // that remote answers without it
+			wantCode(t, err, wire.CodeHandoffNoAccess)
+		}
+		if exists(mark) {
+			t.Fatalf("%s ran", name)
+		}
+	}
+}
+
+func TestBareAddress(t *testing.T) {
+	for in, want := range map[string]string{"https://me:secret@code.example.com/a/b.git?x=1": "https://code.example.com/a/b.git",
+		"git@code.example.com:a/b.git": "code.example.com:a/b.git", "/srv/a.git": "/srv/a.git"} {
+		if got := bareAddress(in); got != want {
+			t.Errorf("bareAddress(%q) = %q", in, got)
+		}
+	}
+}
+
+func TestAPackageCannotUnpackPastItsLimit(t *testing.T) {
+	r := newRig(t, sample())
+	r.grant.MaxBytes = 1 << 20
+	must[*wire.CodeHandoffPackage](t)(r.source.Pack(t.Context(), r.packRequest("app")))
+	zeros := strings.Repeat("\x00", 64<<20)
+	err := r.forge(func(ret *wire.CodeHandoffReturn) {}, zeros)
+	wantCode(t, err, wire.CodeHandoffTooLarge)
+}
+
+func TestAnotherPackageAfterTheReturnIsRefused(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	write(t, tree, map[string]string{"app/main.txt": "worker\n"})
+	must[*wire.CodeHandoffApplied](t)(r.apply(must[*wire.CodeHandoffPackage](t)(r.collect())))
+	wantCode(t, r.forge(func(*wire.CodeHandoffReturn) {}), wire.CodeHandoffClosed)
+}
+
+func TestExcludedFilesStayUnnamedAndMustMatch(t *testing.T) {
+	r := newRig(t, sample())
+	q := r.packRequest("app", "app/lib", ".")
+	q.Exclude = []string{"Docs"}
+	_, err := r.source.Pack(t.Context(), q)
+	wantCode(t, err, wire.CodeHandoffPath)
+	q.Exclude = []string{"docs"}
+	pkg := must[*wire.CodeHandoffPackage](t)(r.source.Pack(t.Context(), q))
+	if !slices.Equal(pkg.Dirs, []string{"."}) || pkg.Omitted != 2 {
+		t.Errorf("packed %v and left out %d", pkg.Dirs, pkg.Omitted)
+	}
+	if err := r.carry(r.source, r.work, pkg, -1); err != nil {
+		t.Fatal(err)
+	}
+	must[*wire.CodeHandoffOpened](t)(r.work.Open(t.Context(), wire.CodeHandoffOpenRequest{Grant: r.grant, SHA256: pkg.SHA256, ManifestDigest: pkg.ManifestDigest}))
+	raw := must[[]byte](t)(os.ReadFile(r.work.manifestPath(sideWork, testID)))
+	if strings.Contains(string(raw), "readme.txt") {
+		t.Error("the other computer learns the names of what was held back")
+	}
+	tree := filepath.Join(r.work.dir(sideWork, testID), treeName)
+	write(t, tree, map[string]string{"docs/readme.txt": "overwritten"})
+	_, err = r.apply(must[*wire.CodeHandoffPackage](t)(r.collect()))
+	wantCode(t, err, wire.CodeHandoffPath)
+}
+
+func TestAStopBetweenFolderAndRecord(t *testing.T) {
+	r := newRig(t, sample())
+	pkg := must[*wire.CodeHandoffPackage](t)(r.source.Pack(t.Context(), r.packRequest("app")))
+	if err := r.work.prepareBase(); err != nil {
+		t.Fatal(err)
+	}
+	rec := &record{Side: sideWork, Grant: r.grant, Phase: wire.CodeHandoffReceiving, InSize: pkg.Size, InSHA256: pkg.SHA256}
+	if err := errors.Join(r.work.save(rec), os.Mkdir(r.work.dir(sideWork, testID), 0o700)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.carry(r.source, r.work, pkg, -1); err != nil {
+		t.Errorf("the next try: %v", err)
 	}
 }

@@ -2,6 +2,7 @@ package node
 
 import (
 	"archive/zip"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -64,23 +65,59 @@ func bindHandoff[P, R any](method string, step func(*codehandoff.Keeper, context
 // codeHandoffs is this data folder's handoffs. Their state is on the disk, so there is nothing to keep here.
 func (n *Node) codeHandoffs() *codehandoff.Keeper { return codehandoff.New(n.dir, handoffDeps{n}) }
 
-// startedSessionID is the session a session.start answered with, "" when it started none.
-func startedSessionID(result any, err error) string {
+// startedSessionID is the session a session.start answered with; none says that surely none runs.
+func startedSessionID(result any, err error) (id string, none bool) {
 	if out, ok := result.(map[string]any); ok && err == nil {
 		if s, ok := out["session"].(*proto.Session); ok && s != nil {
-			return s.SessionID
+			return s.SessionID, false
 		}
 	}
-	return ""
+	return "", err != nil && startFailedForSure(err)
 }
 
 type handoffDeps struct{ n *Node }
 
-func (d handoffDeps) MayRead(path string) error       { return d.n.offLimitsResolved(path) }
+func (d handoffDeps) MayRead(path string) error { return d.n.offLimitsResolved(path) }
+func (d handoffDeps) Expand(path string) string {
+	return proto.ExpandHome(strings.TrimSpace(path), d.n.home)
+}
 func (d handoffDeps) Logf(format string, args ...any) { d.n.logf(format, args...) }
-func (d handoffDeps) StopSession(ctx context.Context, id string) error {
-	_, err := d.n.stopWithGuard(ctx, id, false, proto.StopUser, false)
+func (d handoffDeps) StopSession(ctx context.Context, id string, onlyIdle bool) error {
+	_, err := d.n.stopWithGuard(ctx, d.n.resolveAlias(id), false, proto.StopUser, onlyIdle)
 	return err
+}
+
+// Terminal reports whether a start goes to a terminal Agent, whose permission modes and environment this node sets itself.
+func (d handoffDeps) Terminal(ctx context.Context, kind, launcher string) bool {
+	_, engine := engineRuntimes[cmp.Or(kind, d.n.defaultKind())]
+	runtime, _ := d.n.startRuntimeIn(withStartHost(ctx, kind), launcher)
+	return !engine && runtime == nil && !isDesktopLauncher(launcher) && !isCodexAppLauncher(launcher) && !proto.IsExternalLauncher(launcher)
+}
+
+// SessionFolder is the folder a session was started in, also one that has another id since.
+func (d handoffDeps) SessionFolder(id string) string {
+	st, _ := d.n.state.get(d.n.resolveAlias(id))
+	return st.Cwd
+}
+
+// Live are the running sessions with their folders.
+func (d handoffDeps) Live() map[string]string {
+	out := map[string]string{}
+	if d.n.runtimes != nil {
+		for _, row := range d.n.runtimes.appendSessions(nil) {
+			if row.Status != proto.StatusOffline && row.ReadOnlyReason != stoppedReason {
+				out[row.SessionID] = row.Cwd
+			}
+		}
+	}
+	d.n.mu.Lock()
+	defer d.n.mu.Unlock()
+	for id, a := range d.n.agents {
+		if a.AgentStatus != proto.StatusOffline {
+			out[id] = cmp.Or(a.Cwd, a.ForegroundCwd)
+		}
+	}
+	return out
 }
 
 // filePackDoneParams is file.pack.done's request: the zip file.pack answered.
@@ -227,83 +264,11 @@ func (n *Node) packDir(ctx context.Context, asked, real string) (pack *proto.Fil
 			pack.SkippedNames = append(pack.SkippedNames, filepath.ToSlash(rel))
 		}
 	}
-	top := cleanName(name)
-	walkErr := filepath.WalkDir(real, func(path string, d fs.DirEntry, err error) error {
-		if cerr := ctx.Err(); cerr != nil {
-			return cerr
-		}
-		rel, _ := filepath.Rel(real, path)
-		if err != nil {
-			if path == real {
-				return err
-			}
-			skip(rel)
-			if d != nil && d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if path != real && (n.offLimitsResolved(path) != nil || identity.TransferSecretPath(filepath.ToSlash(rel))) {
-			skip(rel)
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		info, err := os.Lstat(path)
-		if err != nil {
-			skip(rel)
-			return nil
-		}
-		inZip := top
-		if path != real {
-			inZip = top + "/" + filepath.ToSlash(rel)
-		}
-		switch {
-		case info.IsDir():
-			hd, err := zip.FileInfoHeader(info)
-			if err != nil {
-				return err
-			}
-			hd.Name, hd.Method = inZip+"/", zip.Store
-			_, err = zw.CreateHeader(hd)
-			return err
-		case !info.Mode().IsRegular(): // links, sockets, devices, pipes
-			skip(rel)
-			return nil
-		}
-		if pack.Files++; pack.Files > maxZipFiles {
-			return &rpc.Error{Code: proto.CodeTooLarge, Message: fmt.Sprintf("more than %d files to send", maxZipFiles)}
-		}
-		if pack.Bytes += info.Size(); pack.Bytes > maxZipBytes {
-			return &rpc.Error{Code: proto.CodeTooLarge, Message: fmt.Sprintf("more than %d GB to send", maxZipBytes>>30)}
-		}
-		f, err := os.Open(path)
-		if err != nil {
-			pack.Files--
-			pack.Bytes -= info.Size()
-			skip(rel)
-			return nil
-		}
-		defer f.Close()
-		if st, err := f.Stat(); err != nil || !os.SameFile(st, info) { // replaced by something else since it was listed
-			pack.Files--
-			pack.Bytes -= info.Size()
-			skip(rel)
-			return nil
-		}
-		hd, err := zip.FileInfoHeader(info)
-		if err != nil {
-			return err
-		}
-		hd.Name, hd.Method = inZip, zip.Deflate
-		w, err := zw.CreateHeader(hd)
-		if err != nil {
-			return err
-		}
-		_, err = io.Copy(w, workspace.ContextReader(ctx, f))
-		return err
-	})
+	blocked := func(path, rel string) bool {
+		return n.offLimitsResolved(path) != nil || identity.TransferSecretPath(rel)
+	}
+	var walkErr error
+	pack.Files, pack.Bytes, walkErr = workspace.ZipFolder(ctx, zw, real, cleanName(name), maxZipFiles, maxZipBytes, blocked, skip)
 	if walkErr != nil {
 		return nil, explainDenied(asked, n.home, walkErr)
 	}

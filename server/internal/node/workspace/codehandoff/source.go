@@ -7,20 +7,24 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	wire "github.com/nwverse/persona/server/internal/repositorywire"
 )
 
-func newReader(raw []byte) io.Reader { return bytes.NewReader(raw) }
-
 const namesShown = 10
 
+// some names the first few, quoted: a name can hold anything, and this text is read by people and Agents.
 func some(names []string) string {
-	if len(names) > namesShown {
-		return strings.Join(names[:namesShown], ", ") + ", …"
+	shown := make([]string, 0, namesShown+1)
+	for _, name := range names[:min(len(names), namesShown)] {
+		shown = append(shown, strconv.Quote(name))
 	}
-	return strings.Join(names, ", ")
+	if len(names) > namesShown {
+		shown = append(shown, "…")
+	}
+	return strings.Join(shown, ", ")
 }
 
 // lfsPointer starts the small text Git LFS keeps in place of a file.
@@ -44,14 +48,6 @@ func (k *Keeper) Pack(ctx context.Context, req wire.CodeHandoffPackRequest) (*wi
 	if err != nil {
 		return nil, err
 	}
-	src, err := k.source(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	commit, err := src.commit(ctx, req.Commit)
-	if err != nil {
-		return nil, err
-	}
 	release, err := k.lock(sideSource, req.Grant.ID)
 	if err != nil {
 		return nil, err
@@ -64,33 +60,38 @@ func (k *Keeper) Pack(ctx context.Context, req wire.CodeHandoffPackRequest) (*wi
 		}
 	}
 	if err == nil {
-		if !req.Check && rec.Phase == wire.CodeHandoffActive && sameGrant(rec.Grant, req.Grant) && rec.Out != nil && rec.Out.Commit == commit &&
-			slices.Equal(rec.Out.Dirs, dirs) && rec.Root == src.root {
-			return rec.Out, nil
+		if !req.Check && rec.Phase == wire.CodeHandoffActive && sameGrant(rec.Grant, req.Grant) && rec.Out != nil && rec.Out.Commit == req.Commit &&
+			slices.Equal(rec.Out.Dirs, dirs) && rec.Root == req.Repository {
+			return rec.Out, nil // the same call again, whether or not the remote answers just now
 		}
 		return nil, refuse(wire.CodeHandoffMismatch, "handoff %s was already packed for something else", req.Grant.ID)
 	}
 	if refusalCode(err) != wire.CodeHandoffUnknown {
 		return nil, err
 	}
+	src, remote, err := k.source(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	commit, err := src.commit(ctx, req.Commit)
+	if err != nil {
+		return nil, err
+	}
 	manifest := &wire.CodeHandoffManifest{Version: wire.CodeHandoffManifestVersion, Grant: req.Grant,
 		Repository: filepath.Base(src.root), Commit: commit, Dirs: dirs}
-	entries, err := src.pick(ctx, manifest, exclude)
+	entries, omitted, err := src.pick(ctx, manifest, exclude)
 	if err != nil {
 		return nil, err
 	}
 	var out *archiveWriter
-	rec = &record{Side: sideSource, Grant: req.Grant, Phase: wire.CodeHandoffReceiving, Root: src.root}
+	rec = &record{Side: sideSource, Grant: req.Grant, Phase: wire.CodeHandoffReceiving, Root: src.root, Omitted: omitted}
 	if !req.Check {
-		if rec.DirID, err = k.makeDir(sideSource, req.Grant.ID); err != nil {
-			return nil, err
-		}
 		defer func() {
 			if err != nil {
 				_ = k.dropUnfinished(rec)
 			}
 		}()
-		if err = k.save(rec); err != nil { // before any content, so a stop leaves nothing unregistered
+		if err = k.makeDir(rec); err != nil {
 			return nil, err
 		}
 		if out, err = newArchive(filepath.Join(k.dir(sideSource, req.Grant.ID), outgoingName)); err != nil {
@@ -105,9 +106,8 @@ func (k *Keeper) Pack(ctx context.Context, req wire.CodeHandoffPackRequest) (*wi
 	if err = checkManifest(manifest); err != nil {
 		return nil, err
 	}
-	pkg := &wire.CodeHandoffPackage{ID: req.Grant.ID, ManifestDigest: manifest.Digest(), Root: src.root, Commit: commit, Dirs: dirs,
-		Files: len(manifest.Files), Bytes: total, Omitted: len(manifest.Omitted),
-		OmittedNames: manifest.Omitted[:min(len(manifest.Omitted), namesShown)]}
+	pkg := &wire.CodeHandoffPackage{ID: req.Grant.ID, ManifestDigest: manifest.Digest(), Root: src.root, Commit: commit, Remote: remote, Dirs: dirs,
+		Files: len(manifest.Files), Bytes: total, Omitted: len(omitted), OmittedNames: omitted[:min(len(omitted), namesShown)]}
 	if req.Check {
 		return pkg, nil
 	}
@@ -151,33 +151,33 @@ func (w *archiveWriter) abortUnless(err *error) {
 }
 
 // source is the repository req names, once this computer and the caller are shown to have access to it.
-func (k *Keeper) source(ctx context.Context, req wire.CodeHandoffPackRequest) (*repo, error) {
-	src, err := openRepo(ctx, req.Repository)
+func (k *Keeper) source(ctx context.Context, req wire.CodeHandoffPackRequest) (src *repo, remote string, err error) {
+	src, err = openRepo(ctx, req.Repository)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	for _, p := range []string{src.root, src.common} {
 		if err := k.deps.MayRead(p); err != nil {
-			return nil, refuse(wire.CodeHandoffNoAccess, "%s is not open to handoffs: %v", src.root, err)
+			return nil, "", refuse(wire.CodeHandoffNoAccess, "%s is not open to handoffs: %v", src.root, err)
 		}
 	}
 	if req.Within != "" {
 		own, err := openRepo(ctx, req.Within)
 		if err != nil || own.common != src.common {
-			return nil, refuse(wire.CodeHandoffNoAccess, "an Agent can hand off only the repository it works in")
+			return nil, "", refuse(wire.CodeHandoffNoAccess, "an Agent can hand off only the repository it works in")
 		}
 	}
-	return src, src.canRead(ctx)
+	remote, err = src.canRead(ctx)
+	return src, remote, err
 }
 
-// pick lists the commit's files under the manifest's folders and fills in what is left out.
-func (r *repo) pick(ctx context.Context, m *wire.CodeHandoffManifest, exclude []string) ([]treeEntry, error) {
+// pick lists the commit's files under the manifest's folders, and those of them that are left out.
+func (r *repo) pick(ctx context.Context, m *wire.CodeHandoffManifest, exclude []string) (picked []treeEntry, omitted []string, err error) {
 	all, err := r.list(ctx, m.Commit)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	used := make([]bool, len(m.Dirs))
-	var picked []treeEntry
+	used, excluded := make([]bool, len(m.Dirs)), make([]bool, len(exclude))
 	var secrets, repos []string
 	total := int64(0)
 	for _, e := range all {
@@ -187,12 +187,15 @@ func (r *repo) pick(ctx context.Context, m *wire.CodeHandoffManifest, exclude []
 		for i, d := range m.Dirs {
 			used[i] = used[i] || within(e.path, d)
 		}
+		for i, x := range exclude {
+			excluded[i] = excluded[i] || within(e.path, x)
+		}
 		if withinAny(e.path, exclude) || protected(e.path, r.hooks) {
-			m.Omitted = append(m.Omitted, e.path)
+			omitted = append(omitted, e.path)
 			continue
 		}
 		if err := checkPath(e.path); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		switch {
 		case e.mode == modeRepo:
@@ -204,23 +207,27 @@ func (r *repo) pick(ctx context.Context, m *wire.CodeHandoffManifest, exclude []
 		picked = append(picked, e)
 	}
 	if i := slices.Index(used, false); i >= 0 {
-		return nil, refuse(wire.CodeHandoffPath, "the commit has nothing at %q", m.Dirs[i])
+		return nil, nil, refuse(wire.CodeHandoffPath, "the commit has nothing at %q", m.Dirs[i])
+	}
+	if i := slices.Index(excluded, false); i >= 0 { // a misspelled exclusion would send what it was meant to hold back
+		return nil, nil, refuse(wire.CodeHandoffPath, "the exclusion %q matches nothing in those folders", exclude[i])
 	}
 	switch {
 	case len(repos) > 0:
-		return nil, refuse(wire.CodeHandoffUnsupported, "submodules are not supported yet: %s. Exclude them or name other folders", some(repos))
+		return nil, nil, refuse(wire.CodeHandoffUnsupported, "submodules are not supported yet: %s. Exclude them or name other folders", some(repos))
 	case len(secrets) > 0:
-		return nil, secretRefusal(secrets)
+		return nil, nil, secretRefusal(secrets)
 	case len(picked) == 0:
-		return nil, refuse(wire.CodeHandoffPath, "nothing is left to send")
+		return nil, nil, refuse(wire.CodeHandoffPath, "nothing is left to send")
 	case len(picked) > wire.CodeHandoffMaxFiles:
-		return nil, refuse(wire.CodeHandoffTooLarge, "%d files are over the %d a handoff takes; name fewer folders", len(picked), wire.CodeHandoffMaxFiles)
+		return nil, nil, refuse(wire.CodeHandoffTooLarge, "%d files are over the %d a handoff takes; name fewer folders", len(picked), wire.CodeHandoffMaxFiles)
 	case total > m.Grant.MaxBytes:
-		return nil, refuse(wire.CodeHandoffTooLarge, "%d MB are over the %d MB limit; name fewer folders", total>>20, m.Grant.MaxBytes>>20)
+		return nil, nil, refuse(wire.CodeHandoffTooLarge, "%d MB are over the %d MB limit; name fewer folders", total>>20, m.Grant.MaxBytes>>20)
 	}
 	slices.SortFunc(picked, func(a, b treeEntry) int { return strings.Compare(a.path, b.path) })
-	slices.Sort(m.Omitted)
-	return picked, nil
+	slices.Sort(omitted)
+	m.Omitted = len(omitted)
+	return picked, omitted, nil
 }
 
 func secretRefusal(names []string) error {
@@ -328,12 +335,6 @@ func (k *Keeper) Receive(_ context.Context, req wire.CodeHandoffReceiveRequest) 
 			return nil, err
 		}
 		r = &record{Side: side, Grant: req.Grant, Phase: wire.CodeHandoffReceiving, InSize: req.Size, InSHA256: req.SHA256}
-		if r.DirID, err = k.makeDir(side, id); err != nil {
-			return nil, err
-		}
-		if err := k.save(r); err != nil {
-			return nil, err
-		}
 	case err != nil:
 		return nil, err
 	}
@@ -349,6 +350,12 @@ func (k *Keeper) Receive(_ context.Context, req wire.CodeHandoffReceiveRequest) 
 		return nil, refuse(wire.CodeHandoffExpired, "the handoff has expired")
 	case side == sideSource && r.Grant.Access != wire.CodeHandoffEdit:
 		return nil, refuse(wire.CodeHandoffDenied, "this handoff is read-only: no change is taken back")
+	case side == sideSource && r.Applied != nil && r.AppliedSHA256 != req.SHA256:
+		return nil, refuse(wire.CodeHandoffClosed, "the changes of this handoff were already taken back")
+	case r.Phase == wire.CodeHandoffReceiving:
+		if err := k.makeDir(r); err != nil {
+			return nil, err
+		}
 	}
 	dir, err := k.mustDir(r)
 	if err != nil {

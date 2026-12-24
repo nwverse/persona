@@ -14,6 +14,7 @@
   "reason_expired": "Expired",
   "reason_revoked": "Revoked",
   "route": "{source} → {target}",
+  "remote": "Repository address: {remote}",
   "commit": "Commit {commit}",
   "whole": "Whole repository",
   "folders": "Folders: {folders}",
@@ -23,6 +24,7 @@
   "delegate_yes": "May be passed on",
   "delegate_no": "May not be passed on",
   "until": "Until {at}",
+  "returned_badge": "Returned",
   "returned": "{count} changed files came back to the branch {branch}. Nothing was pushed or merged.",
   "returned_none": "It came back without changes.",
   "base_moved": "The repository has moved on since the code was sent.",
@@ -33,10 +35,13 @@
   "deleted": "{target} deleted {count} files ({size}) on {at}.",
   "last_error": "Last try: {error}",
   "return": "Take changes back",
+  "finish": "Finish and delete",
   "revoke": "Revoke",
+  "forget": "Ask me again next time",
   "discard": "Give up changes",
   "revoke_title": "Revoke access on {target}?",
   "revoke_body": "The Agent there stops and the copy is closed. Changes that have not come back are kept until you take them back or give them up.",
   "discard_title": "Give up the changes on {target}?",
-  "discard_body": "The copy is deleted with its {count} changed files. They exist nowhere else and cannot be recovered."
+  "discard_body": "The copy is deleted with its {count} changed files. They exist nowhere else and cannot be recovered.",
+  "discard_body_unknown": "The copy is deleted with any changes that were not taken back. They exist nowhere else and cannot be recovered."
 }

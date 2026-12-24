@@ -2,7 +2,9 @@ package codehandoff
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -20,7 +22,7 @@ import (
 
 const (
 	listName    = "list.json"
-	maxListSize = 64 << 20
+	maxListSize = 16 << 20
 )
 
 type archiveWriter struct {
@@ -80,8 +82,9 @@ func (w *archiveWriter) abort() {
 	os.Remove(w.file.Name())
 }
 
-// walkArchive calls blob for each numbered entry and returns the list's bytes. A nil blob only looks for the list.
-func walkArchive(path string, blob func(i int, size int64, r io.Reader) error) ([]byte, error) {
+// walkArchive calls blob for each numbered entry and returns the list's bytes. A nil blob only looks for the list. It
+// unpacks at most limit bytes of files, whatever the package claims to hold, and stops with ctx.
+func walkArchive(ctx context.Context, path string, limit int64, blob func(i int, size int64, r io.Reader) error) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -91,7 +94,8 @@ func walkArchive(path string, blob func(i int, size int64, r io.Reader) error) (
 	if err != nil {
 		return nil, badPackage(err)
 	}
-	tr := tar.NewReader(gz)
+	// Room for the list and for a tar header, its padding and a long name with each file.
+	tr := tar.NewReader(&boundedReader{ctx: ctx, r: gz, left: limit + maxListSize + 4096*(wire.CodeHandoffMaxFiles+2)})
 	for i := 0; ; i++ {
 		h, err := tr.Next()
 		if err != nil {
@@ -104,7 +108,14 @@ func walkArchive(path string, blob func(i int, size int64, r io.Reader) error) (
 			if h.Size > maxListSize {
 				return nil, badPackage(errors.New("the list is too long"))
 			}
-			return io.ReadAll(tr)
+			raw, err := io.ReadAll(tr)
+			if err == nil && bytes.Count(raw, []byte("{")) > 4*wire.CodeHandoffMaxFiles+16 { // before it becomes far more memory
+				err = badPackage(errors.New("the list has too many entries"))
+			}
+			return raw, err
+		}
+		if h.Size > limit {
+			return nil, refuse(wire.CodeHandoffTooLarge, "a file in the package is over the size limit")
 		}
 		if h.Name != strconv.Itoa(i) {
 			return nil, badPackage(errors.New("entries out of order"))
@@ -117,13 +128,34 @@ func walkArchive(path string, blob func(i int, size int64, r io.Reader) error) (
 	}
 }
 
+type boundedReader struct {
+	ctx  context.Context
+	r    io.Reader
+	left int64
+}
+
+func (b *boundedReader) Read(p []byte) (int, error) {
+	if err := b.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if b.left <= 0 {
+		return 0, refuse(wire.CodeHandoffTooLarge, "the package unpacks to more than its limit")
+	}
+	n, err := b.r.Read(p[:min(int64(len(p)), b.left)])
+	b.left -= int64(n)
+	return n, err
+}
+
 func badPackage(err error) error {
+	if refusalCode(err) != "" || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
 	return refuse(wire.CodeHandoffMismatch, "the package does not read: %v", err)
 }
 
 // readList decodes a package's list strictly: a field this build does not know is a format it does not know.
-func readList(path string, out any) error {
-	raw, err := walkArchive(path, nil)
+func readList(ctx context.Context, path string, limit int64, out any) error {
+	raw, err := walkArchive(ctx, path, limit, nil)
 	if err != nil {
 		return err
 	}
@@ -179,7 +211,7 @@ func checkIncoming(path string, r *record, sum string) error {
 }
 
 func decodeStrict(raw []byte, out any) error {
-	dec := json.NewDecoder(newReader(raw))
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(out); err != nil {
 		return badPackage(fmt.Errorf("its list: %w", err))
