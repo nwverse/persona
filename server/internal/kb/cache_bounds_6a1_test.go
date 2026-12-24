@@ -120,6 +120,14 @@ func TestEntryIndexesShareOneByteBudget(t *testing.T) {
 	if s.projectList.complete || s.projectList.ranked != nil {
 		t.Fatal("evicted project index kept a complete ranking")
 	}
+
+	ro, err := OpenReadOnly(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ro.projectList.budget != &ro.entryBudget || ro.peopleList.budget != &ro.entryBudget {
+		t.Fatal("read-only store did not use the shared entry-index budget")
+	}
 }
 
 // Maintenance clears its per-pass bitsets and membership maps before returning, even when no merge is needed.

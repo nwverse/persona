@@ -410,6 +410,20 @@ func NewStore(dir string) (*Store, error) {
 		}
 	}
 	s := &Store{Dir: dir}
+	s.configureCacheLimits()
+	if err := s.recoverRecordings(); err != nil {
+		return nil, err
+	}
+	if err := s.recoverIngests(); err != nil {
+		return nil, err
+	}
+	_ = writeIfMissing(filepath.Join(dir, "README.md"), prompts.RenderKBReadme)
+	return s, nil
+}
+
+// configureCacheLimits applies the environment overrides shared by writable and read-only stores. Calling it more
+// than once before use is harmless; indexes keep pointing at the same shared budget.
+func (s *Store) configureCacheLimits() {
 	s.meta.configureFromEnv()
 	s.itemMeta.configureFromEnv()
 	s.entryBudget.maxBytes.Store(itemMetaEnvLimit(entryIndexEnvBytes, defaultEntryIndexCacheBytes))
@@ -420,14 +434,6 @@ func NewStore(dir string) (*Store, error) {
 	s.topicMarks.configureFromEnv()
 	s.distillHashes.configureFromEnv()
 	s.distillLogCounts.configureFromEnv()
-	if err := s.recoverRecordings(); err != nil {
-		return nil, err
-	}
-	if err := s.recoverIngests(); err != nil {
-		return nil, err
-	}
-	_ = writeIfMissing(filepath.Join(dir, "README.md"), prompts.RenderKBReadme)
-	return s, nil
 }
 
 // SafeID turns a source id into a directory name.
