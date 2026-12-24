@@ -30,7 +30,7 @@ func TestRapidClassifyUnread(t *testing.T) {
 			want = UnreadGone
 		}
 		if got != want {
-			rt.Fatalf("ClassifyUnread(fresh %t, listed %t, %q, unreadable %t, confirmed %t) = %d, want %d", fresh, listed, code, unreadable, confirmed, got, want)
+			rt.Fatalf("ClassifyUnread(fresh %t, listed %t, %q, unreadable %t, confirmed %t) = %v, want %v", fresh, listed, code, unreadable, confirmed, got, want)
 		}
 		if asked && (!fresh || listed || !notFound || code == "transcript_too_large") {
 			rt.Fatalf("asked the computer when its answer could not decide: fresh %t, listed %t, %q", fresh, listed, code)
@@ -38,7 +38,7 @@ func TestRapidClassifyUnread(t *testing.T) {
 	})
 	// The recorded example: a gone session a bridge reports as session_gone.
 	if got := ClassifyUnread(true, false, "session_gone", false, func() bool { return true }); got != UnreadGone {
-		t.Fatalf("session_gone on a connected computer that confirms it = %d, want gone", got)
+		t.Fatalf("session_gone on a connected computer that confirms it = %v, want gone", got)
 	}
 }
 

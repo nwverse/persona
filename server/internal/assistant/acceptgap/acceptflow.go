@@ -233,22 +233,23 @@ type UnreadReport struct {
 }
 
 // UnreadKind says why a worker's final report could not be read. Only UnreadGone and UnreadNoTranscript let an
-// acceptance go on without it; the stopped-worker check has settled the worker's round by then.
-type UnreadKind int
+// acceptance go on without it; the stopped-worker check has settled the worker's round by then. The zero UnreadKind is
+// UnreadMaybeLater.
+type UnreadKind struct{ name string }
 
-const (
+var (
 	// UnreadMaybeLater: the computer is away, its session list is not complete yet, the read timed out or failed some
 	// other way. The report might still be read.
-	UnreadMaybeLater UnreadKind = iota
+	UnreadMaybeLater = UnreadKind{}
 	// UnreadGone: the computer, connected with its session list complete, does not list the session, confirms it has no
 	// such session, and the read said not_found.
-	UnreadGone
+	UnreadGone = UnreadKind{"gone"}
 	// UnreadNoTranscript: the computer, connected with its session list complete, lists the session, and either the
 	// session says it cannot be read or the read said not_found: its runtime keeps no transcript.
-	UnreadNoTranscript
+	UnreadNoTranscript = UnreadKind{"no transcript"}
 	// UnreadTooLarge: the node says the transcript is too large to read (transcript_too_large). The report is there, so
 	// the acceptance is refused, but trying again will not read it.
-	UnreadTooLarge
+	UnreadTooLarge = UnreadKind{"too large"}
 )
 
 // ClassifyUnread is the kind of a failed read. fresh: the computer is connected with its session list complete;
