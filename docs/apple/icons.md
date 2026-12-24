@@ -23,7 +23,7 @@ everywhere, and no other meaning uses `doc.on.doc`.
 - **Files are one table.** `FileGlyph` (`apple/Persona/Code/FileGlyph.swift`) gives a file its symbol and color by its
   name wherever the app lists one: the files list, a sent or attached file, the `@` list, a reply's files, changed and
   reviewed files, an archive and the Info sheet (#39885); a sent video's or recording's card keeps its Play mark.
-  The Beautiful UI style's own prompt bar takes the symbol in its one ink, and the share sheet, an extension without the
+  The BeautifulUI style's own prompt bar takes the symbol in its one ink, and the share sheet, an extension without the
   table, keeps the plain file.
   The web has the same kinds and extensions (`spec/fixtures/file-kinds`). PDF is red, documents indigo
   (`Theme.Hue.document`), slides orange, sheets green, pictures teal, video purple and sound pink; every other kind takes
