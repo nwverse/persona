@@ -151,3 +151,31 @@ func TestLauncherModelsStopsWaitingWhenPeerCloses(t *testing.T) {
 		}
 	})
 }
+
+// A node knows a launcher only once its catalog is applied: until then a local one (#4406) would run as the computer's
+// shell launcher of the same name, so nothing that runs a launcher goes out before.
+func TestLauncherRunsWaitForTheCatalog(t *testing.T) {
+	for _, method := range []string{"session.start", "session.start.work", "session.send", "session.switch", "assistant.send",
+		"assistant.warm", "launchers.check", "model.run"} {
+		t.Run(method, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := newTestDevices(t)
+				m := newMachine(d, MachineConfig{ID: "box"})
+				m.peer, m.launchersReady = rpc.New("n", io.Discard), make(chan struct{})
+				d.addEntry(m)
+				ctx, cancel := context.WithCancel(t.Context())
+				result := make(chan error, 1)
+				go func() {
+					_, err := d.CallNode(ctx, "box", method, json.RawMessage(`{}`))
+					result <- err
+				}()
+				synctest.Wait()
+				cancel()
+				if err := <-result; !errors.Is(err, rpc.ErrNotSent) {
+					t.Fatalf("%s before the catalog apply: %v", method, err)
+				}
+				m.peer.Close(rpc.ErrClosed)
+			})
+		})
+	}
+}

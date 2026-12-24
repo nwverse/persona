@@ -949,7 +949,7 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		return err
 	}
 	// A peer is reported online for the handshake before it has received its managed launcher catalog.
-	if method == assistantwire.DeviceLaunchersModels && launchersReady != nil {
+	if runsLauncher(method) && launchersReady != nil {
 		select {
 		case <-launchersReady:
 		case <-p.Done():
@@ -1734,4 +1734,15 @@ func legacyRunnerCount(info proto.NodeInfo, online bool) int {
 		}
 	}
 	return len(sessions)
+}
+
+// runsLauncher: method has the node run a launcher, or say what one is. It knows a managed one only once its catalog is
+// applied: until then a local launcher (#4406) would run as the computer's shell launcher of the same name.
+func runsLauncher(method string) bool {
+	switch method {
+	case assistantwire.DeviceLaunchersModels, "assistant.send", "assistant.warm", "session.send", "session.switch",
+		"launchers.check", "model.run":
+		return true
+	}
+	return devicewire.IsSessionStart(method)
 }
