@@ -4,6 +4,7 @@
 import { useEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { api, ApiError, errorText } from "../../lib/api";
+import { useComposition } from "../../lib/ime";
 import { Icon } from "../../ui/icons";
 import { isConfirmedUndeliveredError } from "../inbox/outbound-senders";
 import type { IncomingCallView } from "./IncomingCall";
@@ -17,6 +18,7 @@ export function UrgentCallFallback({ call, onDone }: { call: IncomingCallView; o
   const [sending, setSending] = useState(false);
   const [failure, setFailure] = useState("");
   const startedAt = useRef(Date.now());
+  const ime = useComposition();
 
   useEffect(() => {
     const opener = call.context_packet?.opening_line || call.happening || call.body || call.title;
@@ -107,8 +109,10 @@ export function UrgentCallFallback({ call, onDone }: { call: IncomingCallView; o
           type="text"
           value={reply}
           onChange={(e) => setReply(e.target.value)}
+          {...ime.handlers}
+          onBlur={ime.onBlur}
           onKeyDown={(e) => {
-            if (e.key === "Enter") void sendMessage();
+            if (e.key === "Enter" && !ime.busy(e.nativeEvent)) void sendMessage();
           }}
           placeholder={t("assistant-urgentcall.fallback_reply_placeholder")}
           aria-label={t("assistant-urgentcall.fallback_reply_placeholder")}

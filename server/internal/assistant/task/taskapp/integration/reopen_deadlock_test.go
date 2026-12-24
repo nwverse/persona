@@ -2120,11 +2120,13 @@ func TestUnconfirmedStartUnlistedWorkerInspectsTranscript(t *testing.T) {
 // unavailable, explicit acceptance still succeeds via the read-only history fallback.
 func TestResumedReadOnlyHistoryJudgesClosedTurnBeforeFallback(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		judgeFail bool
+		name       string
+		judgeFail  bool
+		doneReport bool
 	}{
-		{"judges_closed_turn_before_accept", false},
-		{"judge_unavailable_falls_back_to_readonly_history_accept", true},
+		{"judges_closed_turn_before_accept", false, false},
+		{"judge_unavailable_falls_back_to_readonly_history_accept", true, false},
+		{"judge_unavailable_after_done_report", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, hub, _, todoID, sid := setupReopenDeadlockEnv(t, `{"verdict":"done","reason":"Round one done"}`)
@@ -2153,6 +2155,11 @@ func TestResumedReadOnlyHistoryJudgesClosedTurnBeforeFallback(t *testing.T) {
 				Capabilities: &proto.SessionCapabilities{Read: true},
 				UpdatedAt:    t2, Rev: 20,
 			})
+			if tc.doneReport {
+				if _, err := runAgentToolOn(t, s, "box", sid, "report_to_supervisor", map[string]any{"kind": "done", "text": "Follow-up done", "phase": "done"}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if tc.judgeFail {
 				hub.setJudge("", true)
 			} else {
@@ -2167,8 +2174,8 @@ func TestResumedReadOnlyHistoryJudgesClosedTurnBeforeFallback(t *testing.T) {
 			if err != nil {
 				t.Fatalf("expected task_review(accepted) to succeed, got err=%v res=%q judged=%d", err, res, judged)
 			}
-			if judged == 0 {
-				t.Fatalf("expected reconciliation to attempt judging the readable closed turn first, got judged=0")
+			if judged != 1 {
+				t.Fatalf("one accept must attempt exactly one judgment, got %d", judged)
 			}
 			got := readReopenTodo(t, s, todoID)
 			if got.DoneAt == nil || got.Supervision == nil || got.Supervision.ResumedAt != nil || got.Supervision.State != "accepted" {
@@ -2417,4 +2424,37 @@ func TestUncoveredUnlistedRoundTransientReadFailureAndNotFound(t *testing.T) {
 			t.Fatalf("explicit not_found on unlisted worker refused forever: %v", err)
 		}
 	})
+}
+
+func TestTaskGetUnconfirmedStartOnly(t *testing.T) {
+	e := setupReviewedListOnlyEnv(t)
+	e.setReadFailure(true, nil)
+	e.listOnlyStart(t, 20, time.Now().UTC().Add(time.Second))
+	if readReopenTodo(t, e.s, e.id).Supervision.ResumedAt != nil {
+		t.Fatal("expected only an unconfirmed start")
+	}
+	view, err := runToolOn(t, e.s, "server", "main0001", "task_get", map[string]any{"id": e.id})
+	if err != nil || !strings.Contains(view, "new_round_pending") {
+		t.Fatalf("task_get omitted pending round: %v %s", err, view)
+	}
+	if err := e.accept(t); err == nil {
+		t.Fatal("accepted an unconfirmed start")
+	}
+}
+
+func TestUnlistedHeardStartWithoutDone(t *testing.T) {
+	e := setupReviewedListOnlyEnv(t)
+	e.s.TurnStarted(t.Context(), assistant.SessionRef{MachineID: "box", SessionID: e.sid})
+	if readReopenTodo(t, e.s, e.id).Supervision.ResumedAt == nil {
+		t.Fatal("expected a resumed round")
+	}
+	t2 := time.Now().UTC()
+	e.hub.setItems(e.sid, append(closedClaudeItems(e.t1, "turn-1", "Round 1 done."), closedClaudeItems(t2, "turn-2", "Follow-up finished.")...)...)
+	setBoxSessions(e.s, e.hub)
+	e.canary.drain(t, e.s, e.hub, boxSession("other001", proto.StatusIdle, proto.StateIdle, 1, t2, nil))
+	before := e.hub.judgeCalls.Load()
+	err := e.accept(t)
+	if calls := e.hub.judgeCalls.Load() - before; err != nil || calls != 1 {
+		t.Fatalf("expected acceptance with one transcript judgment before restart, got %d calls, err=%v", calls, err)
+	}
 }

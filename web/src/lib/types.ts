@@ -627,6 +627,8 @@ export interface Session {
   opened_by?: string;
   /** Eligible Lark-originated assistant conversation moved from Persona chats into the Agents sidebar section (#37843). */
   listed_in_agents?: boolean;
+  /** Conversation-dispatched Agent hidden from the Agents list while remaining under its owning conversation and task (#40686). */
+  hidden_in_agents?: boolean;
   /** The channels messages came into it from, newest first (docs/extensions/channels.md "Source markers"). */
   channels?: string[];
   todo?: { id: string; title: string };

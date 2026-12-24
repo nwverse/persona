@@ -1,6 +1,8 @@
 package publicshare
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -22,7 +24,10 @@ const (
 	reviewMaxQuoteAffixLen = 256
 )
 
-var sectionKeyPattern = lazyre.New(`^[A-Za-z0-9._:-]{1,128}$`)
+var (
+	sectionKeyPattern = lazyre.New(`^[A-Za-z0-9._:-]{1,128}$`)
+	clientIDPattern   = lazyre.New(`^[A-Za-z0-9_-]{16,64}$`)
+)
 
 func ValidSectionKey(key string) bool { return sectionKeyPattern.MatchString(key) }
 
@@ -112,8 +117,49 @@ func profile(w http.ResponseWriter, r *http.Request, store Store, snap *db.Revie
 	})
 }
 
+// retryableCommentID is the ID of the comment a reviewer sends with clientID, the same on every try, so the comment's
+// primary key keeps a retry from storing a second one, also while the first is still being saved.
+func retryableCommentID(snapshotID, reviewerID, clientID string) string {
+	sum := sha256.Sum256([]byte("review-comment\x00" + snapshotID + "\x00" + reviewerID + "\x00" + clientID))
+	return hex.EncodeToString(sum[:16])
+}
+
+func sameOptional[T comparable](a, b *T) bool {
+	return a == b || a != nil && b != nil && *a == *b
+}
+
+func writeComment(w http.ResponseWriter, status int, comment db.ReviewComment, authorName string, inv *db.ReviewSnapshotInvite) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"comment": comment,
+		"viewer":  Viewer(authorName, inv),
+	})
+}
+
+// lockedComment answers a comment sent to a locked review: refused, unless it is a retry of one saved before the lock.
+func lockedComment(w http.ResponseWriter, r *http.Request, store Store, snap *db.ReviewSnapshot, reviewer *db.ReviewReviewerIdentity, inv *db.ReviewSnapshotInvite, clientID string) {
+	if clientID != "" {
+		comments, err := store.ReviewComments(r.Context(), snap.ID, reviewer.ID)
+		if err != nil {
+			Error(w, http.StatusServiceUnavailable, "unavailable", "Failed to load review comments")
+			return
+		}
+		id := retryableCommentID(snap.ID, reviewer.ID, clientID)
+		for _, comment := range comments {
+			if comment.ID == id {
+				writeComment(w, http.StatusOK, comment, reviewer.DisplayName, inv)
+				return
+			}
+		}
+	}
+	Error(w, http.StatusLocked, "locked", "Comments are locked for this review")
+}
+
 func (access *Access) comment(w http.ResponseWriter, r *http.Request, store Store, gateway Gateway, snap *db.ReviewSnapshot, reviewer *db.ReviewReviewerIdentity, inv *db.ReviewSnapshotInvite, ipHash string, now time.Time) {
 	var req struct {
+		// ClientID names this comment across retries; pages loaded before it existed send none.
+		ClientID    string  `json:"client_id"`
 		SectionKey  string  `json:"section_key"`
 		ParentID    *string `json:"parent_id"`
 		Body        string  `json:"body"`
@@ -125,6 +171,14 @@ func (access *Access) comment(w http.ResponseWriter, r *http.Request, store Stor
 		QuoteEnd    *int    `json:"quote_end"`
 	}
 	if !decodePublicJSON(w, r, &req, 16<<10) {
+		return
+	}
+	if req.ClientID != "" && !clientIDPattern.MatchString(req.ClientID) {
+		Error(w, http.StatusBadRequest, "invalid_request", "Invalid client_id")
+		return
+	}
+	if snap.Locked {
+		lockedComment(w, r, store, snap, reviewer, inv, req.ClientID)
 		return
 	}
 	sectionKey := strings.TrimSpace(req.SectionKey)
@@ -197,6 +251,9 @@ func (access *Access) comment(w http.ResponseWriter, r *http.Request, store Stor
 		Error(w, http.StatusInternalServerError, "internal", "Failed to allocate comment ID")
 		return
 	}
+	if req.ClientID != "" {
+		cid = retryableCommentID(snap.ID, reviewer.ID, req.ClientID)
+	}
 	var inviteID, inviteLabel string
 	if inv != nil {
 		inviteID = inv.ID
@@ -227,15 +284,19 @@ func (access *Access) comment(w http.ResponseWriter, r *http.Request, store Stor
 		Error(w, http.StatusBadRequest, "invalid_parent", "Parent comment not found")
 		return
 	}
+	if errors.Is(err, db.ErrReviewCommentExists) {
+		if created.SectionKey != sectionKey || created.Body != body || created.QuoteText != quoteText ||
+			!sameOptional(created.ParentID, parentID) || !sameOptional(created.QuoteStart, quoteStart) || !sameOptional(created.QuoteEnd, quoteEnd) {
+			Error(w, http.StatusConflict, "client_id_reused", "client_id was already used for another comment")
+			return
+		}
+		writeComment(w, http.StatusOK, created, authorName, inv)
+		return
+	}
 	if err != nil {
 		Error(w, http.StatusServiceUnavailable, "unavailable", "Failed to save comment")
 		return
 	}
 	gateway.WakeDigest()
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"comment": created,
-		"viewer":  Viewer(authorName, inv),
-	})
+	writeComment(w, http.StatusCreated, created, authorName, inv)
 }

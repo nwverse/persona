@@ -6,7 +6,7 @@
   "typeDeclarations": {
     "src/types/queue-journal.d.ts": "723a40543bb9b7652dd2373a3f7cc650fa6ddc35343a01db68138754e7f474d2",
     "src/types/runtime-sdk.d.ts": "060385527c318962793e4e1d2cc2e24001434390888a5c23d85f47db0c49b83b",
-    "src/types/turn-lifecycle-dependencies.d.ts": "3f59fca80c85323c39b50d4d6ebeaaaf9f009c68c579aad9e172eca014a60f25"
+    "src/types/turn-lifecycle-dependencies.d.ts": "757980822278abd4fdc90b66a4f2167cfd41f2079a030e23c20d9f915218fb94"
   },
   "files": {
     "src/acp.js": {
@@ -15,9 +15,9 @@
       "outSha256": "e89aaac6e34c8d5fa89813bb4fdc1583025c5dd0a07bb6b176b283c10d049701"
     },
     "src/background.js": {
-      "srcSha256": "aff826d6aae304938df42901117187e6f8a760016347da1440666148a113f7af",
+      "srcSha256": "211c3cd01b888a03582577dd27be379179520cac566f9bed33a3ae62353ad341",
       "out": "lib/background.js",
-      "outSha256": "4e1043b244f840acae6cecb32a44e7898dfb644f305d262469872b904b5fcc66"
+      "outSha256": "e9bb5a0bfbffeba325531aded3842d103ef27468e7001e8b1f30e6e9d4b6316d"
     },
     "src/cold-history.ts": {
       "srcSha256": "55c6e20b7b9460023b0cd50bcfe8de6cd69e88a74e717213606014a5a26e0689",
@@ -160,9 +160,9 @@
       "outSha256": "7ca8b7504a0cbf5decf6fb7fdb8054bb58ba92bd4543d600ab989b015e6dc70d"
     },
     "src/turn-lifecycle.ts": {
-      "srcSha256": "e77c6cbc4d1d17b21e05a50f9a0ca6f68f95fd764a0fc8401e79430f23dbdb03",
+      "srcSha256": "4646d686ea3e025b7521dbecafcc8649209709b2ef1382a0897fd34c83b0ca1d",
       "out": "lib/turn-lifecycle.js",
-      "outSha256": "408e225af832663ac56cab5281d400554072a8cb38e3b62a361df9781efdd44c"
+      "outSha256": "1836e7e747d649f46b43383b9696ec5a62fe6dd29eb77aae384c7dec5f45e39b"
     },
     "src/turn-machine.ts": {
       "srcSha256": "6018e9b9571b6f241a40f31d5cfe6102a87cf310e976834401351f9f8019a6d0",
@@ -180,9 +180,9 @@
       "outSha256": "ce78aa2924d3f1baab5cd23731dcd82ac12d55a25d111fcb4e3228e3e413c5b9"
     },
     "src/work-progress.ts": {
-      "srcSha256": "930ae8402f126bd63f7af7a5436cd367d7ea4dbfeeafd6383feb4379d3535452",
+      "srcSha256": "f16cc3240525efd8827b2240cbcbe9c4dc0ecabb86d86d00686b76cfd854019b",
       "out": "lib/work-progress.js",
-      "outSha256": "9845ccbfd72cb84753d985a6735c328f0cf23829e71b5b158ce0c7dd3fb93c87"
+      "outSha256": "fd42480b7510a516fe7269767ba26c04af451096b18af4684702c773c31365ce"
     }
   }
 }

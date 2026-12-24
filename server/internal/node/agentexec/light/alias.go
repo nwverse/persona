@@ -16,3 +16,6 @@ type Provider = providerRecord
 type Skipped = skippedRecord
 type Default = defaultChoice
 type ProvidersAnswer = providersAnswer
+type ItemsParams = itemsParams
+type LivePane = livePane
+type ProviderPullDeps = providerPullDeps

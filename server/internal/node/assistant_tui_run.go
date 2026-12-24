@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/tuisubmit"
+	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 )
 
 // run starts the interactive Claude Code and serves the node until stdin ends, the node stops it, or Claude Code

@@ -4,6 +4,7 @@ import { type SignOutDiagnostics, type SignOutReason, storedCredentials, storeCr
 import { MANAGER_HEADER, defaultManager, managerHeaderFor, shownManager } from "./manager-choice";
 import { BASE } from "./base";
 import { EDGE_AUTH_ERROR_CODE, edgeAuthStatus, hubAuthRejected, hubRequestId, intercepted, reloadForSignIn, responseContentType } from "./edge-auth";
+import { noteSignInRecovered } from "./sign-in-preservation";
 import { requestCrumb } from "./error-hook";
 import { currentLanguage, t } from "../i18n";
 import { HubUnreachableError, isNetworkFailure, isProgramError } from "./network-failure";
@@ -370,7 +371,7 @@ export class HubTimeoutError extends Error {
   }
 }
 
-type ApiOptions = RequestInit & { json?: unknown; query?: Record<string, string>; token?: string; tokenOwner?: string; isAuthContextCurrent?: () => boolean; onResponse?: (headers: Headers, status: number) => void; readBlob?: (response: Response, signal?: AbortSignal | null) => Promise<Blob>; allowHtmlResponse?: boolean; allowNotModified?: boolean; dedupe?: boolean; skipManagerSelection?: boolean };
+type ApiOptions = RequestInit & { passiveReport?: boolean; json?: unknown; query?: Record<string, string>; token?: string; tokenOwner?: string; isAuthContextCurrent?: () => boolean; onResponse?: (headers: Headers, status: number) => void; readBlob?: (response: Response, signal?: AbortSignal | null) => Promise<Blob>; allowHtmlResponse?: boolean; allowNotModified?: boolean; dedupe?: boolean; skipManagerSelection?: boolean };
 type CallOptions = ApiOptions & { timeout?: number; lane?: "background" };
 
 /** Detach in-flight GET entries so subsequent reads issue a fresh request (writes, store mutations, resets). */
@@ -507,8 +508,9 @@ async function call<T>(path: string, init: CallOptions, binary: boolean): Promis
   if (isRequestBlockedByCompat(method, requestPath)) {
     return Promise.reject(compatBlockedError(requestPath));
   }
-  if (!read) inFlightGets.clear();
+  if (!read && !init.passiveReport) inFlightGets.clear();
   const limit = timeout ?? (read ? READ_TIMEOUT_MS : 0);
+  if (init.passiveReport) return runRequest<T>(requestPath, rest, binary, false, limit);
   const canDedupe = !binary && read && dedupe !== false && init.body === undefined && init.json === undefined && !init.isAuthContextCurrent;
   const context = read && lane === "background" ? backgroundContext(requestPath, rest) : undefined;
   if (context) rest.priority ??= "low";
@@ -518,12 +520,13 @@ async function call<T>(path: string, init: CallOptions, binary: boolean): Promis
 }
 
 async function runRequest<T>(path: string, init: ApiOptions, binary: boolean, read: boolean, limit: number, checkContext?: () => void): Promise<T> {
+  const clearGets = !read && !init.passiveReport;
   if (!limit) {
     try {
       checkContext?.();
       return await request<T>(path, init, binary);
     } finally {
-      if (!read) inFlightGets.clear();
+      if (clearGets) inFlightGets.clear();
     }
   }
   // The caller's own signal still aborts as before (an AbortError); only the time running out becomes HubTimeoutError.
@@ -553,7 +556,7 @@ async function runRequest<T>(path: string, init: ApiOptions, binary: boolean, re
   } catch (e) {
     throw late && isAbort(e) ? new HubTimeoutError() : e;
   } finally {
-    if (!read) inFlightGets.clear();
+    if (clearGets) inFlightGets.clear();
     clearTimeout(timer);
     outer?.removeEventListener("abort", forward);
   }
@@ -671,6 +674,27 @@ function throwIntercepted(method: string, path: string, res: Response, owner: st
   );
 }
 
+/** Clear a deferred edge-sign-in notice only after a response that both belongs to this auth context and carries
+ *  evidence that it reached the hub. Proxy HTML errors, unread bodies, opted-out HTML and stale request generations do
+ *  not prove recovery. */
+function noteHubResponseRecovered(
+  res: Response,
+  options: {
+    notModified?: boolean;
+    isJson?: boolean;
+    readFailed: boolean;
+    allowHtmlResponse?: boolean;
+    owner: string | undefined;
+    token: string | undefined;
+    isAuthContextCurrent?: () => boolean;
+  },
+): void {
+  const { notModified = false, isJson = false, readFailed, allowHtmlResponse, owner, token, isAuthContextCurrent } = options;
+  if (readFailed || allowHtmlResponse || !authMatches(owner, token, true, isAuthContextCurrent)) return;
+  const fromHub = res.ok || notModified || isJson || Boolean(hubRequestId(res)) || hubAuthRejected(res);
+  if (fromHub) noteSignInRecovered();
+}
+
 function parseResponseBody(text: string): { data: Record<string, unknown>; isJson: boolean } {
   try {
     const nonEmpty = text.trim() !== "";
@@ -730,6 +754,10 @@ async function runSharedGet(key: string, entry: InFlightGet, path: string, init:
         if (!notModified && !allowHtmlResponse && !readFailed && edgeAuthStatus(res.status) && !isJson && intercepted(res)) {
           throwIntercepted(method, path, res, owner, init.token);
         }
+        noteHubResponseRecovered(res, {
+          notModified, isJson, readFailed, allowHtmlResponse, owner, token: init.token,
+          isAuthContextCurrent: init.isAuthContextCurrent,
+        });
         if (!res.ok && !notModified) {
           throwHttpError(method, path, res, data, isJson, readFailed, owner, init.token);
         }
@@ -748,7 +776,7 @@ async function runSharedGet(key: string, entry: InFlightGet, path: string, init:
 }
 
 async function request<T>(path: string, init: ApiOptions, binary = false): Promise<T> {
-  const { onResponse, isAuthContextCurrent, readBlob, allowHtmlResponse, allowNotModified, dedupe: _dedupe, skipManagerSelection: _skipManagerSelection, ...fetchOptions } = init;
+  const { onResponse, passiveReport, isAuthContextCurrent, readBlob, allowHtmlResponse, allowNotModified, dedupe: _dedupe, skipManagerSelection: _skipManagerSelection, ...fetchOptions } = init;
   const owner = init.token === undefined ? credentialOwner() : init.tokenOwner;
   const headers = buildHeaders(path, init);
   let body = init.body;
@@ -768,6 +796,10 @@ async function request<T>(path: string, init: ApiOptions, binary = false): Promi
     if (!isAbort(e)) requestCrumb(method, path, 0);
     throw unreachable(e);
   }
+  if (passiveReport) {
+    if (!res.ok || intercepted(res)) throw new ApiError(res.status, res.statusText, {}, false);
+    return (res.status === 204 ? undefined : compatibleEnvelope(parseResponseBody((await bodyText(res)).text).data)) as T;
+  }
   // Hand a 304 to the caller that sent a validator or opted into handling a stray 304.
   const notModified = res.status === 304 && (allowNotModified || headers.has("If-None-Match"));
   // The session visualization route is the one /api route whose own answer is a text/html fragment (#10321): its
@@ -776,6 +808,7 @@ async function request<T>(path: string, init: ApiOptions, binary = false): Promi
     throwIntercepted(method, path, res, owner, init.token, isAuthContextCurrent);
   }
   if (binary && res.ok) {
+    noteHubResponseRecovered(res, { readFailed: false, allowHtmlResponse, owner, token: init.token, isAuthContextCurrent });
     onResponse?.(res.headers, res.status);
     return (await (readBlob ? readBlob(res, init.signal) : res.blob().catch((e: unknown) => { throw isAbort(e) ? e : unreachable(e); }))) as T;
   }
@@ -784,6 +817,7 @@ async function request<T>(path: string, init: ApiOptions, binary = false): Promi
   if (!notModified && !allowHtmlResponse && !readFailed && edgeAuthStatus(res.status) && !isJson && intercepted(res)) {
     throwIntercepted(method, path, res, owner, init.token, isAuthContextCurrent);
   }
+  noteHubResponseRecovered(res, { notModified, isJson, readFailed, allowHtmlResponse, owner, token: init.token, isAuthContextCurrent });
   if (!res.ok && !notModified) {
     throwHttpError(method, path, res, data, isJson, readFailed, owner, init.token, isAuthContextCurrent);
   }

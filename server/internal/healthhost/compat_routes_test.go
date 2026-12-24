@@ -3,6 +3,7 @@ package healthhost
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -10,17 +11,19 @@ import (
 )
 
 type recordingCompatTransport struct {
-	calls  int
-	suffix string
-	query  string
-	header http.Header
+	calls          int
+	installationID string
+	suffix         string
+	query          string
+	header         http.Header
 }
 
-func (t *recordingCompatTransport) ServeModuleCompat(_ http.ResponseWriter, r *http.Request, suffix string) error {
+func (t *recordingCompatTransport) ServeInternalHTTP(_ http.ResponseWriter, r *http.Request, installationID, path string, header http.Header) error {
 	t.calls++
-	t.suffix = suffix
+	t.installationID = installationID
+	t.suffix = strings.TrimPrefix(path, compatInternalPrefix)
 	t.query = r.URL.RawQuery
-	t.header = r.Header.Clone()
+	t.header = header.Clone()
 	return nil
 }
 
