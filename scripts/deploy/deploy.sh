@@ -400,6 +400,7 @@ prepare_build_output() {
 prepare_build_outputs() {
   local target prog
   for target in "${PLATFORMS[@]}"; do
+    if [[ "$target" == linux-* ]]; then prepare_build_output "bin/persona-sandbox-init-$target"; fi
     for prog in personad persona-node persona-manager persona-link persona-hub; do
       prepare_build_output "bin/$prog-$target"
     done
@@ -505,6 +506,30 @@ install_bin() {
   [ "$id" != "$HUB" ] || role=hub
   host=$(field "$id" ssh); host=${host:-$id}
   via=$(field "$id" via)
+  if [[ "$plat" == linux-* ]]; then
+    # Stage the helper on the destination filesystem and verify it before replacing a live executable.
+    local helper="bin/persona-sandbox-init-$plat" probe
+    probe='set -e
+      mkdir -p "$PERSONA_HOME/bin"
+      tmp=$(mktemp "$PERSONA_HOME/bin/.persona-sandbox-init.XXXXXXXX")
+      trap '\''rm -f "$tmp"'\'' EXIT
+      cat > "$tmp"
+      chmod 755 "$tmp"
+      "$tmp" version >/dev/null
+      mv -f "$tmp" "$PERSONA_HOME/bin/persona-sandbox-init"'
+    if is_here "$id"; then
+      root=$(state_root "$role") || return 1
+      PERSONA_HOME="$root" sh -c "$probe" < "$helper" || return 1
+    elif [ -n "$via" ]; then
+      local relay escaped
+      relay=$(field "$via" ssh); relay=${relay:-$via}
+      escaped=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$(state_prefix "$role")
+$probe") || return 1
+      ssh -o ConnectTimeout=10 "$relay" "ssh -o BatchMode=yes -o ConnectTimeout=15 $host $escaped" < "$helper" || return 1
+    else
+      remote_state "$host" "$probe" "$role" < "$helper" || return 1
+    fi
+  fi
   if is_here "$id"; then
     root=$(state_root "$role")
     mkdir -p "$root/bin" || return 1
@@ -915,6 +940,13 @@ build_go() {
       GO_BUILD_PKG+=("./cmd/$p")
       PACKAGES+=("$p-$plat")
     done
+    if [[ "$plat" == linux-* ]]; then
+      GO_BUILD_OS+=(linux)
+      GO_BUILD_ARCH+=("${plat#*-}")
+      GO_BUILD_OUT+=("bin/persona-sandbox-init-$plat")
+      GO_BUILD_PKG+=("./cmd/persona-sandbox-init")
+      PACKAGES+=("persona-sandbox-init-$plat")
+    fi
   done
   # The Windows node programs, named with .exe as the release names them (publish.sh): no machine this script installs
   # runs Windows, but the hub keeps them for Redeploy. Without them the hub's version has no Windows build of its own,
