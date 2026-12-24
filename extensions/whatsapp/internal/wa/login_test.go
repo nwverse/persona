@@ -66,9 +66,9 @@ type fakeBackend struct {
 	onSendText     func(chatJID, text string, replyTo *Message) (SendReceipt, error)
 	onSendTextWith func(chatJID, messageID, text string, replyTo *Message) (SendReceipt, error)
 	onEditText     func(chatJID, messageID, text string) error
-	backfillReq []BackfillAnchor
-	onBackfill  func(anchor BackfillAnchor, count int)
-	avatars     map[string]*AvatarData
+	backfillReq    []BackfillAnchor
+	onBackfill     func(anchor BackfillAnchor, count int)
+	avatars        map[string]*AvatarData
 }
 
 type fakeSent struct {

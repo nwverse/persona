@@ -64,18 +64,18 @@ type fakeHubReq struct {
 type fakeHub struct {
 	srv *httptest.Server
 
-	mu             sync.Mutex
-	reqs           []fakeHubReq
-	nextSessionSeq int
-	startStatus    int
-	startResp      map[string]any
-	startLauncher  string
-	modesErrStatus int
-	modesErrBody   map[string]any
-	msgErrStatus   int
-	msgErrBody     map[string]any
-	stopStatus     int
-	stopResp       map[string]any
+	mu                sync.Mutex
+	reqs              []fakeHubReq
+	nextSessionSeq    int
+	startStatus       int
+	startResp         map[string]any
+	startLauncher     string
+	modesErrStatus    int
+	modesErrBody      map[string]any
+	msgErrStatus      int
+	msgErrBody        map[string]any
+	stopStatus        int
+	stopResp          map[string]any
 	sessions          []hubSession
 	itemsBySession    map[string][]hubTurnItem
 	fullByItemID      map[string]hubTurnItem
