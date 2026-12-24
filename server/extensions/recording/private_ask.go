@@ -55,12 +55,17 @@ func (a *runtimeApp) privateAskTimeoutOr() time.Duration {
 }
 
 // privateAskEnabledFromPolicy reports whether private questions are permitted by the policy snapshot.
-// An older Manager that omits PrivateAskSupported preserves legacy Just Me (via main_chat only).
+// Any explicit private_ask_enabled value (including false from an N-1 Manager predating private_ask_supported)
+// is honored; only when both private_ask_supported is absent AND private_ask_enabled is absent (a pre-companion
+// Manager) does legacy Just Me default to enabled (via main_chat only).
 func privateAskEnabledFromPolicy(snap sessionport.PolicySnapshot) bool {
-	if !snap.PrivateAskSupported {
-		return true
+	if snap.PrivateAskEnabled.Set() {
+		return snap.PrivateAskEnabled.Bool()
 	}
-	return snap.PrivateAskEnabled
+	if snap.PrivateAskSupported {
+		return false
+	}
+	return true
 }
 
 // privateAskModeFromPolicy selects direct mode ONLY when a supporting Manager explicitly announces direct mode.

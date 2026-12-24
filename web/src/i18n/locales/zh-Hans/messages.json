@@ -51,7 +51,7 @@
   "read_only_notice": "{name} 为只读消息源",
   "edited": "已编辑",
   "recalled": "消息已撤回",
-  "thread_replies": "{count} 条回复",
+  "thread_replies_other": "{count} 条回复",
   "collab_loading": "正在载入群",
   "collab_run_queued": "排队中",
   "collab_run_running": "进行中",

@@ -224,6 +224,7 @@ func (s *Service) Program() ext.Program {
 		Schedules: map[string]ext.ScheduleRunner{
 			"meeting-auto-join": s.runMeetingSchedule,
 		},
+		HTTP: s.httpHandler(),
 	}
 }
 

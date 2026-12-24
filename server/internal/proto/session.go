@@ -733,6 +733,10 @@ const (
 	// CodeModesUnsupported: the session does not support the requested mode or settings change here.
 	CodeModesUnsupported    = "modes_unsupported"
 	CodeEffortChangePending = "effort_change_pending"
+	// CodeAgyModelInTerminal: an Antigravity conversation open in a wrapped external-terminal agy. Persona reaches
+	// the running agy for messages, but agy has no remote switch for model, effort or permission mode: change it there
+	// with /model and /effort.
+	CodeAgyModelInTerminal = "agy_model_in_terminal"
 	// CodeModesProcessUnknown: Allow Everything needs a restart, and Persona cannot tell which Claude Code process runs
 	// the session yet, so it could not tell when that process exits.
 	CodeModesProcessUnknown = "modes_process_unknown"

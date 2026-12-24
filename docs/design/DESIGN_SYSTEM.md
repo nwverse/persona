@@ -210,6 +210,7 @@ Needs you is blue on every client (`docs/design/DECISIONS.md`, 11-11). Android r
 | `Diff` | add `#1D7A4C`/`#4CC38A`, del `#C62B33`/`#FF6369`, changed `#8A6A00`/`#E3B341` | `apple/Shared/Design/Theme.swift:170-176` |
 | `Hue` (categories only) | blue, orange, green, purple, indigo, pink, gray; with red, amber, yellow, teal, also an extension's 11 named colors (UI version 6, `ExtensionUIStyle.color`), on marks only, never text. The one exception is a `scene`'s shapes (UI version 11, #12544): they are content, like a picture's pixels, so the extension colors them (`#RRGGBB`); its pins and every control around the model keep these colors and the app's ink. On the web they also color a file's icon by its kind (#39885; `../web/web.md`, "File paths in messages") | `apple/Shared/Design/Theme.swift` |
 | `ModeTone` (permission modes, #3719) | asks first: secondary ink; plans: teal `#0E7C86`/`#4FD1C5`; acts within limits (Auto-Edit, Auto): `Hue.purple`; allows everything: `danger`. None is an agent state's color | `apple/Shared/Design/Theme.swift` (`Theme.ModeTone`) |
+| `FileGlyph.tint` (a file's icon by its kind, #39885) | PDF `Hue.red`, documents `Hue.document` `#5856D6`/`#7674F4`, slides `Hue.orange`, sheets `Hue.green`, pictures `Hue.teal`, video `Hue.purple`, sound `Hue.pink`; every other kind the color of its place, gray on a file's card. The kind, never a state; 3:1 or better on the system's pages, cards and sheets, and on a file card's tile (14% of the color on `Fill.well`) over a page or a sheet (`FileGlyphTests`); it is not for a tile inside another card. Same kinds on the web (`spec/fixtures/file-kinds`) | `apple/Persona/Code/FileGlyph.swift` |
 | `Shell` (same in every style) | composer `#FFFFFF`/`#1F1F21`, stroke `#E3E3E3`/`#3A3A3C`, ink `#0D0D0D`/`#F2F2F2`, segment `#E6E6E6`/`#3A3A3C`, drawer `#F9F9F9`/`#171717` | `apple/Shared/Design/Theme.swift:840-873` |
 | `ChatBox` | user `#E3EDFD`/`#1C2F47`, persona `#F0F0F3`/`#2A2A2E` | `apple/Shared/Design/ChatLayoutTokens.swift:18-23` |
 | `UsageColor` | input, output, cache write, cache read; color-blind checked; same on web. `projectOther` (web `--project-other`), By project's non-development projects (#16530, development takes the accent); a By project chart's other columns at `Theme.Heat.unpicked` (55%) | `apple/Shared/Design/UsageColor.swift:8-19`, `web/src/styles.css` |
@@ -376,7 +377,7 @@ Apple has no shadow tokens. Shadows are inline literals:
 | Message action bar | black 0.25, r10, y4 | `apple/Persona/Views/Chat/MessageMenu.swift:498` |
 | Drawer card (under iPhone Duo's side bars, the sidebar over the page) | black 0.18, r24 | `apple/Persona/Views/Assistant/AssistantSidebar.swift:219` |
 
-The Glass style relies on Liquid Glass and has no shadow. The vendored BeautifulUI package has real elevation tokens that Persona does not read. Web has seven shadow tokens (`web/src/styles.css`, using flat tonal block separation with whisper `1px` hairlines `--shadow-hairline`, `--shadow-card`, and `--shadow-btn` on grounded surfaces with zero drop shadow, reserving elevation shadows strictly for `--shadow-raised` and `--shadow-overlay`) plus `--shadow-knob` for the switch knob and `--shadow-ring-new`, the AI purple's 1.5px inset ring around an entry that is new and waits for a look (the task tray's Summary). Android has four literals. See DS-08.
+The Glass style relies on Liquid Glass and has no shadow. The vendored BeautifulUI package has real elevation tokens that Persona does not read. Web has seven shadow tokens (`web/src/styles.css`, using flat tonal block separation with whisper `1px` hairlines `--shadow-hairline`, `--shadow-card`, and `--shadow-btn` on grounded surfaces with zero drop shadow, reserving elevation shadows strictly for `--shadow-raised` and `--shadow-overlay`) plus `--shadow-knob` for the switch knob `--shadow-ring-new`, the AI purple's 1.5px inset ring around an entry that is new and waits for a look (the task tray's Summary), and `--shadow-edge-needs`, the 2px inset leading edge in the needs-you status color on a Task Story diagram node that waits for the owner. Android has four literals. See DS-08.
 
 The built-in Mochi face on Android uses `Tokens.Mochi.DarkOffline` for the body gradient on the dark offline disc (#12090). It keeps the online dark outline and uses a lighter shadow, while the eyes, cheek and all other appearance and state combinations keep their colors. See `docs/apple/persona.md`.
 
@@ -567,7 +568,8 @@ on-demand model panel, not the everyday Assistant home (#6887).
 - Files (iOS `FileAttachmentsBar`, #8361): + › Files never types into the draft. Each file is a card in a row above the
   field that scrolls sideways like the photos' strip, 6 pt apart: `box56` tall and `box160` wide (a new size: a name of
   about 14 characters whole, and the next card showing) on `Fill.well` with the card radius,
-  a `well`-sized tile of the file's kind (`FileViewer.symbol`, accent tint; `danger` and the error mark once failed), its
+  a `well`-sized tile of the file's kind (`FileGlyph`: its symbol on a tint of its color, gray for a kind without one;
+  `danger` and the error mark once failed), its
   name on one line truncated in the middle, and under it how far it got ("1.3 MB / 2.4 MB"), Waiting, its size, or
   Failed · Tap to Retry, a thin accent bar along the bottom while it waits or uploads, and the photos' ✕ at the top
   corner (hit through `tapTargetOutset(.all)`). Up to 10, three uploading at once; a tap on a failed card tries again. Send waits for them as for a video.
@@ -847,7 +849,7 @@ The bar uses one row, 13 px medium text, 8 px horizontal and 6 px vertical paddi
     `Processing` rather than `"Delivered, waiting for the chat history"`).
 - Files sent with a message (iOS `AttachedFileCards`, #8361; web `FileCards`, Android `FileCards.kt`): above your bubble,
   right-aligned, one card each, at most `box280` wide: a video or a recording plays (`AttachedVideoCard`), any other file
-  opens the file viewer (`AttachedDocumentCard`: an `avatarL` tile of its kind in the accent's tint, the name in
+  opens the file viewer (`AttachedDocumentCard`: an `avatarL` tile of its kind, as in the composer's cards, the name in
   `secondaryMedium` truncated in the middle, its size in `label`; Copy Path on a long press). More than four show three and
   an "N More Files" row (`tapTarget` tall) in the accent color that opens the rest in place (Show Less folds them). A file the computer no
   longer has is dimmed to 0.6 with the missing-file mark and "No longer on the computer", and takes no tap.
@@ -1199,7 +1201,7 @@ existing overview list style.
 
 ### 3.4 Lists and rows
 
-**Deferred owner decisions (#21149).** Decisions marked `can_wait` remain immediately visible and counted in the existing owner-decision entry. The server uses Needs you placement while retaining the deferred urgency marker; delaying a briefing or notification never hides the decision. Reuse the current decision row and actions, without generating a second card or an additional push. A plain awaiting-reply row remains in Can wait.
+**Deferred owner decisions (#21149).** Decisions marked `can_wait` remain immediately visible and counted in the existing owner-decision entry. The server uses Needs you placement while retaining the deferred urgency marker; delaying a briefing or notification never hides the decision. Reuse the current decision row and actions, without generating a second card or an additional push. On the web, a row listed for a delivery that waits on the owner opens its held decision as that same card, in the tray and in the task's side panel (`web/src/lib/decision-card.ts`); Mark done never stands in for the answer. A plain awaiting-reply row remains in Can wait.
 
 **Prose-only Assistant questions (#21623).** Ordinary prose does not create a Needs you entry, card, count or push.
 The assistant alone receives optional guidance in its next live context to read the reply and use a structured

@@ -75,6 +75,15 @@ func AdmitReportFindings(a *assistantwire.WorkerReportArgs) error {
 	return nil
 }
 
+// AdmitInvestigationOptIn validates non-empty findings against stage readonly status and investigation opt-in.
+// Readonly stages auto-initialize Supervision.Investigation during recordInvestigationFindings.
+func AdmitInvestigationOptIn(a assistantwire.WorkerReportArgs, readonly, hasInvestigation bool) error {
+	if a.Findings != nil && len(*a.Findings) > 0 && !readonly && !hasInvestigation {
+		return errors.New("report_to_supervisor findings require a task started with multi_issue_report: true")
+	}
+	return nil
+}
+
 func isWorkerWatchPlaceholder(w assistantwire.AgentWatchRequest) bool {
 	c := w.Condition
 	if c.Machine != "" || c.Command != "" || w.Target != "" || w.Wake != "" ||

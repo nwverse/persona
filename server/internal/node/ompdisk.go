@@ -6,7 +6,6 @@ package node
 
 import (
 	"path/filepath"
-	"time"
 
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -83,23 +82,15 @@ func (n *Node) ompSession(id string) (ompDiskSession, bool) {
 // the pane goes beats resuming into a second omp. Directories are compared as physical paths, so a pane opened
 // through a symlink still matches the file's directory.
 func (n *Node) ompDiskWrittenByLivePane(s ompDiskSession) bool {
-	if s.Cwd == "" {
-		return false
-	}
 	panes := n.ompFallbackPanes()
 	if len(panes) == 0 {
 		return false
 	}
-	cwd := realPath(filepath.Clean(s.Cwd))
-	for _, p := range panes {
-		if p.cwd == "" || realPath(filepath.Clean(p.cwd)) != cwd {
-			continue
-		}
-		if s.ID == p.session || p.seen.IsZero() || !s.Modified.Before(p.seen.Add(-2*time.Second)) {
-			return true
-		}
+	live := make([]light.LivePane, len(panes))
+	for i, p := range panes {
+		live[i] = light.LivePane{Dir: p.cwd, Session: p.session, Seen: p.seen}
 	}
-	return false
+	return light.DiskWrittenByLivePane(s, live)
 }
 
 // ompOfflineRows are the stopped sessions no live row covers, as the list wants them.
@@ -109,11 +100,7 @@ func (n *Node) ompOfflineRows(seen map[string]bool) []proto.Session {
 		if seen[d.ID] || d.ID == "" || n.ompDiskWrittenByLivePane(d) {
 			continue // a live row covers it, or a live pane may be writing it
 		}
-		s := proto.Session{
-			SessionID: d.ID, Agent: ompAgent, Launcher: ompAgent, Status: proto.StatusOffline,
-			Title: d.Title, Cwd: d.Cwd, UpdatedAt: d.Modified, Rev: d.Modified.UnixMilli(),
-		}
-		out = append(out, s)
+		out = append(out, light.OfflineSessionRow(d))
 	}
 	return out
 }

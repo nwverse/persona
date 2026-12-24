@@ -208,7 +208,7 @@ func (n *Node) supervisorResumeAllowed(id, mode, launcher string) error {
 		return refusal("resume_not_allowed", "Supervisor resume must keep the session's original launcher and permission mode.", nil)
 	}
 	if _, live := n.agent(id); live {
-		return refusal("resume_not_allowed", "The session is running again; refresh it before sending.", nil)
+		return refusal("resume_not_allowed", "The session is running again; refresh it before sending.", map[string]any{"retryable": true})
 	}
 	if cause == proto.StopUnknown {
 		// A Codex thread archived in Codex itself was put away there, likely by the user: as an Agent archived in
@@ -222,7 +222,7 @@ func (n *Node) supervisorResumeAllowed(id, mode, launcher string) error {
 		// An earlier start of it ended uncertain (a line typed into a shell, a stalled Agent, an unanswered call): it may
 		// still come up, and a second resume must not start it twice (#8214).
 		return refusal("resume_not_allowed", fmt.Sprintf("An earlier resume of the session may still be starting; "+
-			"look again in %s, or check its terminal.", resumeSettle), nil)
+			"look again in %s, or check its terminal.", resumeSettle), map[string]any{"retryable": true})
 	}
 	if cause == proto.StopUsageLimit || cause == proto.StopTransientError {
 		st, _ := n.state.get(id)

@@ -826,8 +826,8 @@ func (n *Node) agyServeConversation(ctx context.Context, method, id, pane, fixed
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("read Antigravity transcript: %w", err), true
 		}
-		if err == nil && fixedConv == "" && convNow() == conversation {
-			h.SetItems(n.agyEchoItems(id, h.Items()))
+		if err == nil && convNow() == conversation {
+			h.SetItems(n.agyEchoItems(id, n.agyEchoItems(agyAgent+"-"+conversation, h.Items())))
 		}
 		if method == "session.image" {
 			media, found := h.Media()[p.ItemID]
@@ -1053,9 +1053,7 @@ func (n *Node) pollAgyPane(w *watch) {
 		if h.Token() == "" || convNow() != conversation {
 			return
 		}
-		if a.fixedConv == "" {
-			h.SetItems(n.agyEchoItems(w.id, h.Items()))
-		}
+		h.SetItems(n.agyEchoItems(w.id, n.agyEchoItems(agyAgent+"-"+conversation, h.Items())))
 	}
 	since := a.since
 	initial := a.history == ""
