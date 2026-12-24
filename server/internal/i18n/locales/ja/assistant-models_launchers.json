@@ -82,5 +82,20 @@
   "err_fallback_effort": "フォールバックの思考の強さ {effort} はサポートされていません",
   "err_fallback_fields": "フォールバックプロバイダーで設定できるのは name、display_name、fallbacks のみです",
   "err_fallback_kind_change": "フォールバックプロバイダーと他の接続タイプは相互に変更できません",
-  "err_fallback_no_target": "フォールバックプロバイダー {name} に利用可能なターゲットがありません"
+  "err_fallback_no_target": "フォールバックプロバイダー {name} に利用可能なターゲットがありません",
+  "harness_off": "{gateway} ではまだ {harness} が有効になっていません。設定 › モデル で有効にしてください",
+  "harness_unsupported": "{harness} は設定済みのゲートウェイに追加できません。{gateway} が対応しているかを無料で確認できないためです",
+  "harness_not_listed": "{gateway} の {harness} は非表示か、このコンピュータでまだ準備ができていません",
+  "err_harness_read_only": "{launcher} は {gateway} のゲートウェイで動きます。変更や無効化はそちらで行ってください",
+  "err_harness_kind": "{gateway} ではほかのエンジンを使えません。共有できるゲートウェイのアドレスがありません",
+  "err_harness_unsupported": "このゲートウェイでは {harness} を有効にできません",
+  "err_harness_unreachable": "Persona サーバーが {gateway} に接続できず、{harness} が動くか確認できません。何も変更していません",
+  "err_harness_key": "{gateway} が {harness} 用に保存済みのキーを拒否しました。何も変更していません",
+  "err_harness_protocol": "{gateway} は {harness} に必要なインターフェースを提供していません。何も変更していません",
+  "err_harness_unconfirmed": "{gateway} で {harness} が動くか確認できませんでした。しばらくしてからやり直してください。何も変更していません",
+  "err_harness_models": "{gateway} で {harness} が使えるモデルを読み取れません: {error}",
+  "err_harness_no_models": "{gateway} には {harness} が使えるモデルがありません。何も変更していません",
+  "err_harness_model": "{model} は {harness} が使えるモデルではありません",
+  "err_harness_changed": "このゲートウェイの設定が変更されました。開き直してからやり直してください",
+  "err_harness_list": "harnesses が必要です"
 }

@@ -1,4 +1,5 @@
 import { managedProvider } from "../../lib/compatibility";
+import { LauncherHarnesses } from "./LauncherHarnesses";
 import { formatTokens } from "../../lib/tokens";
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { api, enc, errorText } from "../../lib/api";
@@ -53,6 +54,8 @@ interface LauncherView extends ProviderView {
   pi?: boolean;
   /** A managed channel's read-only alias (docs/assistant/execution-spec.md): edited on the Channels card. */
   channel?: string;
+  /** Another engine on the gateway of this provider: shown and changed there, not as a provider of its own. */
+  harness_of?: string;
   machines?: string[];
   hidden?: boolean;
   /** zshrc: the rc files it was found in; absent from older hubs (all ~/.zshrc). */
@@ -178,7 +181,7 @@ export function Models() {
     return list.filter((l) => [l.name, l.display_name, providerTitle(l), isTraeCli(l.name) ? "traecli" : undefined, l.model, l.small_model, l.base_url,
       ...(l.machines ?? []).map(name)].some((v) => v?.toLowerCase().includes(q)));
   }, [list, query, machines, sync]);
-  const managed = shown.filter((l) => managedProvider(l.source));
+  const managed = shown.filter((l) => managedProvider(l.source) && !l.harness_of);
   const builtin = builtinRows(shown);
   const rc = rcGroups(shown);
   // a wrapper script on PATH or a runtime's launcher (agy, omp): a computer's, but not from an rc file
@@ -484,7 +487,7 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
       footer={
         l && (
           <>
-            {l.channel ? null : l.hidden ? (
+            {l.channel || l.harness_of ? null : l.hidden ? (
               <Button tone="secondary" onClick={() => void restore()}>
                 {t("settings.restore")}
               </Button>
@@ -514,7 +517,7 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
                 )}
               </>
             )}
-            {managedProvider(l.source) && !l.channel && (
+            {managedProvider(l.source) && !l.channel && !l.harness_of && (
               <Button tone="secondary" onClick={() => onEdit(l)}>
                 {t("settings.edit")}
               </Button>
@@ -596,6 +599,8 @@ export function LauncherDetailDialog({ name, onClose, onChanged, onEdit, onCopyL
               )}
             </KV>
           )}
+
+          {managedProvider(l.source) && !l.channel && !l.harness_of && (!l.kind || l.kind === "launcher") && <LauncherHarnesses name={l.name} onChanged={onChanged} />}
 
           {/* how much is left comes before trying it, as in the app */}
           {l.kind !== "api" && (managedProvider(l.source) || l.source === "zshrc" || l.source === "path") && <LauncherQuota name={l.name} />}

@@ -2,6 +2,7 @@
 // pre-session configuration strip (computer, workspace/folder, options, quick empty start) directly
 // above a unified ChatView-style composer. Zero sessions are created on the hub until the user sends
 // a first message or clicks the quick empty-start action.
+import type { LauncherGateway } from "../../lib/launcher-gateways";
 import { Fragment, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
 import { agentId, providerAgent } from "../../lib/agent-kind";
@@ -183,6 +184,7 @@ export function StagedNewAgentPage({
   const [launcher, setLauncher] = useState("");
   const [launchers, setLaunchers] = useState<Launcher[]>([]);
   const [skipped, setSkipped] = useState<UnavailableLauncher[]>([]);
+  const [gateways, setGateways] = useState<LauncherGateway[]>([]);
   const [providerNames, setProviderNames] = useState<Named[]>([]);
   const [unified, setUnified] = useState(true);
   const [modelDefault, setModelDefault] = useState("");
@@ -638,6 +640,7 @@ export function StagedNewAgentPage({
     hostCarry.current = null;
     setLaunchers([]);
     setSkipped([]);
+    setGateways([]);
     setProviderNames([]);
     setHelpFor("");
     setDropped(null);
@@ -669,6 +672,7 @@ export function StagedNewAgentPage({
           const effective = hasUnified ? resolveFollowBinding(r.default, config ? (config.purpose.effective ?? {}) : null) : null;
           setLaunchers(ls);
           setSkipped(r.unavailable ?? []);
+          setGateways(r.gateways ?? []);
           setTiers(r.tiers ?? []);
           setDefaultOpens(r.default_opens);
           setLaunchersOf(mid);
@@ -776,6 +780,7 @@ export function StagedNewAgentPage({
       const namesList = namesNow.current;
       setLaunchers(ls);
       setSkipped(r.unavailable ?? []);
+      setGateways(r.gateways ?? []);
       setTiers(r.tiers ?? []);
       setDefaultOpens(r.default_opens);
       setUnified(hasUnified);
@@ -1927,6 +1932,7 @@ export function StagedNewAgentPage({
                       configured={unified ? configured : null}
                       tiers={tiers}
                       unavailable={skipped}
+                      gateways={gateways}
                       follow={unified ? { label: t("newagent.follow_row"), active: launcher === "", detail: followDetail, warning: defaultBlock?.reason } : undefined}
                       fallback={modelDefault || t("chat-modelpill.default_model")}
                       speed={speedOptions && speedKey ? { options: speedOptions, value: speed, onChange: (value) => setSpeedChoice({ key: speedKey, value }) } : undefined}

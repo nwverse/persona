@@ -237,5 +237,13 @@
   "cursor_default_permission_mode_title": "権限設定",
   "cursor_default_permission_mode_label": "デフォルトの権限モード",
   "cursor_default_permission_mode_hint": "権限モードを明示せずに新しい Cursor セッションを開始するときに適用されます。既存セッションは再開時に元のモードを維持します。",
-  "cursor_default_permission_mode_saved": "Cursor のデフォルト権限モードを保存しました"
+  "cursor_default_permission_mode_saved": "Cursor のデフォルト権限モードを保存しました",
+  "harnesses_title": "利用できるエンジン",
+  "harnesses_note": "このプロバイダのアドレス、キー、コンピュータを共有するので、入力し直す必要はありません。有効にする前にゲートウェイへ確認します。モデルは実行しません。",
+  "harness_own": "既存",
+  "harness_enable": "有効にする",
+  "harness_disable": "無効にする",
+  "harness_model": "既定のモデル",
+  "harness_recheck": "モデルを読み直す",
+  "harness_saved": "エンジンの設定を保存しました"
 }

@@ -8,6 +8,7 @@
 // (the session's own first, at most three at a time).
 // Forgetting a typed model ID and whether an Agent's engine can switch, which only the model panels use, are in
 // lib/session-model-more.ts and load with them.
+import type { LauncherGateway } from "./launcher-gateways";
 import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { ApiError, credentialOwner, errorText, onCredentialChange } from "./api";
@@ -130,6 +131,8 @@ export interface AssistantLaunchers {
   launchers: AssistantLauncher[];
   def?: LauncherDefault | null;
   unavailable: UnavailableLauncher[];
+  /** The gateways several engines run on (lib/launcher-gateways.ts). */
+  gateways?: LauncherGateway[];
 }
 
 const assistantMachines = new Map<string, { info?: AssistantLaunchers; loading?: boolean; error?: string }>();
@@ -205,7 +208,7 @@ export function readAssistantLaunchers(mid: string, o: { again?: boolean; defaul
       } else {
         mergedMain.delete(key);
       }
-      assistantMachines.set(key, { info: { launchers: (r.launchers ?? []).filter(runsAssistant), def: r.default, unavailable: r.unavailable ?? [] } });
+      assistantMachines.set(key, { info: { launchers: (r.launchers ?? []).filter(runsAssistant), def: r.default, unavailable: r.unavailable ?? [], ...(r.gateways?.length ? { gateways: r.gateways } : {}) } });
     },
     // the ones shown stay; with none, say why
     (e) => void assistantMachines.set(key, had?.info ? { info: had.info } : { error: errorText(e) }),

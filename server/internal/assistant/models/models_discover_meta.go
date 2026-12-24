@@ -276,7 +276,7 @@ func (c *Component) promoteStoredImageInput(ctx context.Context, name, expectedB
 		return nil
 	}
 	idx := slices.IndexFunc(list, func(l StoredLauncher) bool {
-		return l.Name == name && l.ChannelAlias == ""
+		return l.Name == name && !l.derived()
 	})
 	if idx < 0 || strings.TrimSpace(list[idx].BaseURL) != strings.TrimSpace(expectedBase) {
 		return nil
@@ -314,7 +314,7 @@ func (c *Component) refreshStoredImageInputMetadata(ctx context.Context) {
 	}
 	var names []string
 	for _, l := range list {
-		if l.ChannelAlias != "" || strings.TrimSpace(l.BaseURL) == "" {
+		if l.derived() || strings.TrimSpace(l.BaseURL) == "" {
 			continue
 		}
 		if slices.ContainsFunc(l.Models, func(m proto.ProviderModel) bool {

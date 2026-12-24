@@ -1069,6 +1069,7 @@ function AssistantModelPanelView({
     state,
     scope: "assistant",
     machineId: mid,
+    gateways: info?.gateways,
     initialView: "routes",
     recommended: picks,
     onPick,

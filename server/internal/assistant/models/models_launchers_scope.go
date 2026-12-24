@@ -94,7 +94,7 @@ func (l StoredLauncher) SavedRev() string {
 // its model list and save times, so a change of the models alone leaves it.
 func (l StoredLauncher) ProcRevFor(keySealed string) string {
 	l.Models, l.Rev, l.ProcRev, l.Created, l.Updated, l.KeySealed = nil, "", "", time.Time{}, time.Time{}, keySealed
-	l.GatewayCatalog = nil
+	l.GatewayCatalog, l.Harnesses = nil, nil
 	raw, _ := json.Marshal(l)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:12])
@@ -380,7 +380,7 @@ func (c *Component) openFor(ctx context.Context, l StoredLauncher, keys []Machin
 }
 
 func (c *Component) keySealedFor(l StoredLauncher, keys []MachineKey, machine string) string {
-	return launcherkey.Sealed(l.KeySealed, l.Name, machine, keys, c.host.SameMachine)
+	return launcherkey.Sealed(l.KeySealed, l.keyOwner(), machine, keys, c.host.SameMachine)
 }
 
 // NodeLaunchersFor is what machine is told: the providers in its scope without their secrets (catalog), and, for a

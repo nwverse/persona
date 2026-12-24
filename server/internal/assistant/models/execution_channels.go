@@ -472,6 +472,7 @@ func (c StoredChannel) Alias(r ChannelRun) StoredLauncher {
 // WithChannelAliases is the managed launchers as every reader sees them: real, then each channel's aliases in order.
 // A real launcher keeps its name: an alias of the same name (which a save refuses) is left out.
 func WithChannelAliases(owned []StoredLauncher, channels []StoredChannel, caps map[string]proto.RuntimeCapability) []StoredLauncher {
+	owned = withLauncherHarnesses(owned)
 	if len(channels) == 0 {
 		return owned
 	}
@@ -511,11 +512,11 @@ func (c *Component) RuntimeCaps(ctx context.Context) map[string]proto.RuntimeCap
 	return caps
 }
 
-// persistedLaunchers is list without the channels' aliases: what launchers.managed keeps.
+// persistedLaunchers is list without what is made on read (the channels' aliases, launchers' harnesses): what launchers.managed keeps.
 func persistedLaunchers(list []StoredLauncher) []StoredLauncher {
 	out := make([]StoredLauncher, 0, len(list))
 	for _, l := range list {
-		if l.ChannelAlias == "" {
+		if !l.derived() {
 			out = append(out, l)
 		}
 	}
@@ -853,7 +854,7 @@ func checkChannelRuns(c StoredChannel, r execChannelRecords, caps map[string]pro
 		return i18n.Err("assistant-execution.err_channel_field", i18n.Args{"channel": c.Name, "field": "aliases"})
 	}
 	own := map[string]bool{}
-	for _, l := range r.owned {
+	for _, l := range withLauncherHarnesses(r.owned) {
 		own[l.Name] = true
 	}
 	if own[c.Name] && !slices.Contains(replaced, c.Name) {
@@ -934,6 +935,17 @@ func (c *StoredChannel) foldLauncher(l StoredLauncher, slot proto.ChannelReplace
 		return i18n.Err("assistant-execution.err_replace", i18n.Args{"launcher": l.Name, "channel": c.Name})
 	}
 	c.KeepAliasName(n)
+	// The harnesses turned on for the launcher fold with it, under the names they have; one the channel can't run is
+	// refused rather than dropped.
+	for _, h := range l.Harnesses {
+		rc := caps[h.Runtime]
+		hp, ok := c.runtimeProtocol(rc)
+		hn := ChannelAliasName{Runtime: h.Runtime, Name: h.Name, Model: h.Model}
+		if !ok || !rc.Managed || slices.ContainsFunc(c.AliasNames, hn.sameSlot) || !c.placeBaseURL(hp, harnessBase(h.Runtime, l.BaseURL)) {
+			return i18n.Err("assistant-execution.err_replace", i18n.Args{"launcher": h.Name, "channel": c.Name})
+		}
+		c.AliasNames = slices.Insert(c.AliasNames, len(c.AliasNames)-1, hn) // the launcher's own name stays last
+	}
 	return nil
 }
 
@@ -1262,7 +1274,7 @@ func (s *Component) channelPoolModel(ctx context.Context, launcher, model string
 func ChannelAliasTitle(l StoredLauncher) string {
 	channel := strings.TrimSpace(l.DisplayName)
 	if channel == "" {
-		channel = l.ChannelAlias
+		channel = cmp.Or(l.ChannelAlias, l.HarnessOf)
 	}
 	if l.Kind == "api" {
 		return channel

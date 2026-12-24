@@ -129,6 +129,10 @@ export interface PanelProvider {
   idNote?: string;
   /** Another harness that can use it too, said after the group's name ("pi can use it too"). */
   alsoNote?: string;
+  /** The providers it stands for when a gateway's engines are folded into one entry (lib/launcher-gateways.ts), and the
+   *  engine whose group it is listed in, whichever is chosen. */
+  members?: string[];
+  group?: string;
   /** A direct API connection (no CLI): its channel says so, beside the gateway's CLI launcher (lib/route-axes.ts). */
   direct?: boolean;
 }

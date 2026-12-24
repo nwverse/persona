@@ -85,6 +85,11 @@ type StoredLauncher struct {
 	// ChannelAlias is the channel the launcher is an alias of (execution_channels.go): made on every read, never
 	// stored.
 	ChannelAlias string `json:"-"`
+	// Harnesses are the other harnesses turned on for this launcher's gateway (launcher_harnesses.go); an older hub
+	// ignores them and runs the launcher as before.
+	Harnesses []LauncherHarness `json:"harnesses,omitempty"`
+	// HarnessOf is the launcher this one is a harness of: made on every read, never stored.
+	HarnessOf string `json:"-"`
 }
 
 // LauncherView is one launcher for the app: where it comes from, which machines have it; never the key.
@@ -149,6 +154,8 @@ type LauncherView struct {
 	// "Launchers are aliases"): clients show it read-only and edit it through the channel, as the launcher routes
 	// refuse to change it on its own (err_alias_read_only). Empty for a launcher of its own.
 	Channel string `json:"channel,omitempty"`
+	// HarnessOf (managed, read-only) is the launcher whose gateway this one runs another harness on.
+	HarnessOf string `json:"harness_of,omitempty"`
 	// Managed only: the device scope (docs/integrations/launchers.md "Device scope and on-demand delivery"). LegacyScope:
 	// saved before scopes, read as all (work computers too) + push + use. KeyMachines: the computers with a key of their own.
 	Share         string   `json:"share,omitempty"`
@@ -197,8 +204,8 @@ func launcherView(l StoredLauncher) LauncherView {
 		Models: l.Models, OpusModel: l.OpusModel, SonnetModel: l.SonnetModel, HaikuModel: l.HaikuModel, FableModel: l.FableModel,
 		SubagentForce: l.SubagentForce, HasHeaders: l.HeadersSealed != "", HasEnv: l.EnvSealed != "", Proxy: l.Proxy, NoProxy: l.NoProxy, TimeoutMS: l.TimeoutMS,
 		CompactWindow: l.CompactWindow, MaxContext: l.MaxContext, DisableOneMillionSuffix: l.DisableOneMillionSuffix, Effort: l.Effort, Origin: l.Source,
-		Channel: l.ChannelAlias,
-		Share:   l.share(), ScopeMachines: l.ScopeMachines, RemoteBaseURL: l.RemoteBaseURL, MachineBaseURLs: l.MachineBaseURLs, Delivery: l.delivery(), OwnService: l.ownService(), LegacyScope: l.Share == "",
+		Channel: l.ChannelAlias, HarnessOf: l.HarnessOf,
+		Share: l.share(), ScopeMachines: l.ScopeMachines, RemoteBaseURL: l.RemoteBaseURL, MachineBaseURLs: l.MachineBaseURLs, Delivery: l.delivery(), OwnService: l.ownService(), LegacyScope: l.Share == "",
 		Pi: l.PiAPI() != "" && l.share() != ShareNone, ViaMachine: l.ViaMachine, keySealed: l.KeySealed}
 	if l.Kind == proto.KindFallback {
 		v.Share, v.Delivery, v.OwnService, v.LegacyScope, v.Pi = "", "", "", false, false

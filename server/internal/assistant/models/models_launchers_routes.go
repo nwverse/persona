@@ -281,8 +281,8 @@ func (c *Component) LauncherRoutes() {
 			apierr.Write(w, http.StatusNotFound, i18n.Err("assistant-models_launchers.err_not_managed"))
 			return
 		}
-		if old.ChannelAlias != "" {
-			apierr.Write(w, http.StatusBadRequest, errChannelAlias(*old))
+		if old.derived() {
+			apierr.Write(w, http.StatusBadRequest, errDerived(*old))
 			return
 		}
 		if err := c.checkScope(r.Context(), in.scopeInput); err != nil {
@@ -324,13 +324,21 @@ func (c *Component) LauncherRoutes() {
 			return
 		}
 		if i := slices.IndexFunc(list, func(l StoredLauncher) bool { return l.Name == name }); i >= 0 {
-			if list[i].ChannelAlias != "" {
+			if list[i].derived() {
 				c.models.Mu.Unlock()
-				apierr.Write(w, http.StatusBadRequest, errChannelAlias(list[i]))
+				apierr.Write(w, http.StatusBadRequest, errDerived(list[i]))
 				return
 			}
 			// Check dependencies, delete and publish the confirmed snapshot under the configuration lock.
 			uses, err := c.ProviderModelUses(WithManagedSnapshot(ctx, list), LauncherProvider(name))
+			for _, h := range list[i].Harnesses { // its other harnesses go with it
+				if err != nil {
+					break
+				}
+				var more []string
+				more, err = c.ProviderModelUses(WithManagedSnapshot(ctx, list), LauncherProvider(h.Name))
+				uses = append(uses, more...)
+			}
 			if err == nil && len(uses) == 0 {
 				err = c.storeManagedLaunchers(ctx, slices.Delete(list, i, i+1))
 			}
@@ -394,6 +402,7 @@ func (c *Component) LauncherRoutes() {
 	})
 	// "Refresh key": the provider extension is asked again for the launcher's keys that are references (the secret was
 	// rotated in it); until then what is kept answers every use (launcher_secrets.go). Never a value in the answer.
+	c.launcherHarnessRoutes()
 	c.host.Handle("POST /api/v1/launchers/{name}/refresh-key", c.refreshLauncherKey)
 	c.host.Handle("POST /api/v1/launchers/{name}/refresh-models", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -703,7 +712,7 @@ func (c *Component) MachineLauncherRoutes() {
 			}
 			j := slices.IndexFunc(stored, func(m StoredLauncher) bool { return m.Name == l.Name })
 			if j >= 0 && proto.CanonicalLauncherSource(l.Source) == "persona" {
-				if stored[j].ChannelAlias != "" {
+				if stored[j].derived() {
 					return ChannelAliasTitle(stored[j])
 				}
 				return stored[j].DisplayName
@@ -753,6 +762,17 @@ func (c *Component) MachineLauncherRoutes() {
 			}
 			if len(skipped) > 0 {
 				out["unavailable"] = skipped
+			}
+			names := make([]string, len(shown))
+			for i, l := range shown {
+				names[i] = l.Name
+			}
+			scope := ""
+			if purpose == "assistant" {
+				scope = purpose
+			}
+			if g := c.launcherGateways(ctx, mid, scope, lang, names, skipped); len(g) > 0 {
+				out["gateways"] = g
 			}
 		}
 		apierr.WriteJSON(w, out)

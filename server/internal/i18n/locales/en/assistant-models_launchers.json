@@ -82,5 +82,20 @@
   "err_fallback_effort": "Fallback thinking effort {effort} is not supported",
   "err_fallback_fields": "Fallback providers only accept name, display_name and fallbacks",
   "err_fallback_kind_change": "Cannot change a fallback provider to or from another connection type",
-  "err_fallback_no_target": "Fallback provider {name} has no usable target"
+  "err_fallback_no_target": "Fallback provider {name} has no usable target",
+  "harness_off": "{harness} is not turned on for {gateway} yet. Turn it on in Settings › Models",
+  "harness_unsupported": "{harness} can’t be added to a gateway that is already set up: Persona can’t check for free whether {gateway} serves it",
+  "harness_not_listed": "{harness} on {gateway} is hidden or not ready on this computer",
+  "err_harness_read_only": "{launcher} runs on the gateway of {gateway}. Change or turn it off there",
+  "err_harness_kind": "{gateway} can’t run other engines: it has no gateway address of its own that they could share",
+  "err_harness_unsupported": "{harness} can’t be turned on for this gateway",
+  "err_harness_unreachable": "The Persona server can’t reach {gateway}, so it can’t check whether {harness} runs there. Nothing was changed",
+  "err_harness_key": "{gateway} refused the saved key for {harness}. Nothing was changed",
+  "err_harness_protocol": "{gateway} doesn’t offer the interface {harness} needs. Nothing was changed",
+  "err_harness_unconfirmed": "{gateway} didn’t say whether it can run {harness}. Try again later. Nothing was changed",
+  "err_harness_models": "Can’t read the models {harness} can use on {gateway}: {error}",
+  "err_harness_no_models": "{gateway} has no model that {harness} can use. Nothing was changed",
+  "err_harness_model": "{model} is not one of the models {harness} can use on this gateway",
+  "err_harness_changed": "This gateway’s settings changed in the meantime. Open it again and retry",
+  "err_harness_list": "harnesses is required"
 }

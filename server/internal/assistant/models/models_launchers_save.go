@@ -498,8 +498,8 @@ func (c *Component) SaveLauncher(ctx context.Context, in LauncherInput, old *Sto
 			return StoredLauncher{}, i18n.Err("assistant-models_launchers.err_not_managed")
 		}
 		old = &list[i]
-		if old.ChannelAlias != "" {
-			return StoredLauncher{}, errChannelAlias(*old)
+		if old.derived() {
+			return StoredLauncher{}, errDerived(*old)
 		}
 		if old.API == "chat" && in.API != "chat" {
 			return StoredLauncher{}, errChatProtocolChange
@@ -708,6 +708,7 @@ var errNoSettingsBatch = errors.New("the store cannot write several settings in 
 // storeManagedAnd is storeManagedLaunchers that also writes more (other settings) in the same transaction: all of it
 // or nothing. A store that cannot is errNoSettingsBatch, nothing written.
 func (c *Component) storeManagedAnd(ctx context.Context, list []StoredLauncher, more map[string]any) error {
+	list = withLauncherHarnesses(list)
 	keys, err := c.ReadMachineKeys(ctx)
 	if err != nil {
 		return err
@@ -721,6 +722,7 @@ func (c *Component) storeManagedAnd(ctx context.Context, list []StoredLauncher, 
 
 // storeManagedWithKeys is storeManagedAnd with the computers' keys as they are to be (old: as read).
 func (c *Component) storeManagedWithKeys(ctx context.Context, list []StoredLauncher, old, keys []MachineKey, more map[string]any) error {
+	list = withLauncherHarnesses(list) // as the launchers are now, not as they were read
 	_, publicationErr := c.NodeLaunchers(list)
 	if publicationErr == nil {
 		for _, k := range keys {

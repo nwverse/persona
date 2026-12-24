@@ -1,4 +1,5 @@
 // Shared launcher-first model column (#10249). Selection and setup controls stay in Row and Flyout.
+import { foldGateways, gatewayOf, harnessOf, harnessOptions, harnessProvider, type LauncherGateway } from "../../lib/launcher-gateways";
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { agyBindings, agyProduct, isAgyAccount, isAgyProvider } from "../../lib/agy-account-group";
@@ -40,7 +41,7 @@ import { settingsHref } from "../../lib/settings-href";
 import { Button, cx, Spinner, toast } from "../atoms";
 import { Icon } from "../icons";
 import { NARROW_QUERY, returnFocus, SHEET_QUERY, useMedia } from "../overlay";
-import { AxisColumn, HiddenLaunchersButton, LauncherColumn, LevelColumn, SAVED_SIDE, SpeedSwitch } from "./Columns";
+import { AxisChips, AxisColumn, HiddenLaunchersButton, LauncherColumn, LevelColumn, SAVED_SIDE, SpeedSwitch } from "./Columns";
 import { axisChoices, entryOf, pairSource, routeAxes, routeWords, runtimeName, sourceFor } from "../../lib/route-axes";
 import { effortTitle } from "../../lib/session-actions";
 import { AUTO_EFFORT } from "../../lib/session-models";
@@ -121,6 +122,8 @@ export interface ModelPanelProps {
   onInspect?: (config: PanelConfig | null, view: "models" | "routes", display?: PanelConfig | null) => void;
   /** Machine ID for browser-local hidden launcher choices (when set, unavailable/redundant launchers can be hidden and restored). */
   machineId?: string;
+  /** The gateways several engines run on: each is one entry, its engines above its models (lib/launcher-gateways.ts). */
+  gateways?: readonly LauncherGateway[];
   intent?: ModelPickerIntent;
   onManageAccounts?: () => void;
 }
@@ -150,7 +153,7 @@ interface Geometry {
 
 const rowsOf = (list: HTMLElement | null) => (list ? [...list.querySelectorAll<HTMLElement>("[data-panel-row], [data-panel-launcher]")] : []);
 
-export function ModelPanel({ effortFocus, anchor, onClose, providers, state, scope, onPick, onPickAccount = onPick, onApplyCurrent, onReload, onCheckQuota, onForget, quotas, currentExtra, currentExtraReset, header, follow, presets, onPreset, engines, onHelp, onConfigure, held, initialView, recommended, routeChannelLabel, banner, routeNote, onInspect, machineId, intent, onManageAccounts }: ModelPanelProps): ReactNode {
+export function ModelPanel({ effortFocus, anchor, onClose, providers, state, scope, onPick, onPickAccount = onPick, onApplyCurrent, onReload, onCheckQuota, onForget, quotas, currentExtra, currentExtraReset, header, follow, presets, onPreset, engines, onHelp, onConfigure, held, initialView, recommended, routeChannelLabel, banner, routeNote, onInspect, machineId, gateways, intent, onManageAccounts }: ModelPanelProps): ReactNode {
   const store = usePanelStore(scope, machineId);
   const accountData = useAgyProfiles(machineId ?? "", providers.some(provider => isAgyAccount(provider.id)));
   const profiles = accountData.data?.profiles ?? [];
@@ -260,11 +263,16 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
     () => shownProviders.filter((p) => isAgyAccount(p.id) || !entryOf(axes, p.id)?.alias || p.id === state.current?.provider),
     [shownProviders, axes, state.current?.provider],
   );
-  const { accounts, products } = useMemo(() => agyProduct(visibleProviders, isAgyAccount(side) ? side : state.current?.provider),
-    [visibleProviders, side, state.current?.provider]);
+  const { accounts, products } = useMemo(() => {
+    const product = agyProduct(visibleProviders, isAgyAccount(side) ? side : state.current?.provider);
+    return { accounts: product.accounts, products: foldGateways(product.products, gateways, side, state.current?.provider) };
+  }, [visibleProviders, side, state.current?.provider, gateways]);
   const visibleSections = useMemo(() => {
     const byId = new Map(sections.map(section => [section.provider?.id, section]));
-    return products.flatMap(provider => byId.get(provider.id) ?? []);
+    return products.flatMap(provider => {
+      const section = byId.get(provider.id);
+      return section ? [provider.members ? { ...section, provider } : section] : [];
+    });
   }, [products, sections]);
   useEffect(() => {
     if (side !== SAVED_SIDE && !shownProviders.some((p) => p.id === side)) {
@@ -272,20 +280,22 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
     }
   }, [side, shownProviders, visibleProviders, state.current?.provider]);
   const canHideLauncher = useCallback(
-    (p: PanelProvider) => Boolean(machineId) && p.id !== state.current?.provider && (Boolean(p.unavailable || p.locked) || visibleProviders.length > 1),
+    (p: PanelProvider) => Boolean(machineId) && !(p.members ?? [p.id]).includes(state.current?.provider ?? "") && (Boolean(p.unavailable || p.locked) || visibleProviders.length > 1),
     [machineId, state.current?.provider, visibleProviders.length],
   );
   const hideLauncher = useCallback(
     (id: string) => {
-      if (id === state.current?.provider) return;
-      hiddenStore.hide(id);
-      if (side === id) {
-        const next = visibleProviders.find((p) => p.id !== id)?.id ?? state.current?.provider ?? SAVED_SIDE;
+      // a gateway's entry hides with all its engines
+      const ids = products.find((p) => p.id === id)?.members ?? [id];
+      if (ids.includes(state.current?.provider ?? "")) return;
+      for (const x of ids) hiddenStore.hide(x);
+      if (ids.includes(side)) {
+        const next = visibleProviders.find((p) => !ids.includes(p.id))?.id ?? state.current?.provider ?? SAVED_SIDE;
         setSide(next);
         setSelectedKey(null);
       }
     },
-    [state.current?.provider, hiddenStore, side, visibleProviders],
+    [state.current?.provider, hiddenStore, side, visibleProviders, products],
   );
   const matches = products.filter((p) =>
     query
@@ -795,6 +805,22 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
         }
       }} />
   );
+  // the engines of the gateway an entry stands for, above its models; choosing one shows its own models and picks none
+  const harnessStrip = (provider: PanelProvider) => {
+    const gateway = gatewayOf(gateways, provider.id);
+    if (!gateway) return null;
+    return (
+      <div data-panel-harnesses={gateway.id} className="mb-1.5 border-b border-line pt-1">
+        <AxisChips axis="runtime" title={t("ui-modelpanel.axis_runtime")} options={harnessOptions(gateway, visibleProviders)} selected={harnessOf(gateway, provider.id)?.runtime} frozen={picking}
+          onSelect={(runtime) => {
+            const next = harnessProvider(gateway, runtime, visibleProviders);
+            if (!next) return;
+            chooseSide(next.id);
+            setExpanded((now) => new Set([...Array.from(now).filter((id) => !harnessOf(gateway, id)), next.id]));
+          }} />
+      </div>
+    );
+  };
   // an engine moves to its route on the channel chosen now, else its own sign-in, else its first; a channel to the
   // chosen engine's route on it (a channel the engine has no route on is greyed and can't be chosen)
   const chooseRuntime = (runtime: string) => {
@@ -1276,6 +1302,7 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
                   ) : sideSection ? (
                     <div role="group" aria-label={sideSection.provider!.name} data-panel-section="provider">
                       {accountStrip(sideSection.provider!)}
+                      {harnessStrip(sideSection.provider!)}
                       {sideNote(sideSection.provider!, Boolean(routeNote))}
                       {routeNote && <div className="mb-1.5 px-1">{routeNote}</div>}
                       {catalogActions(sideSection)}
@@ -1339,6 +1366,7 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
                             {expanded.has(s.provider!.id) && (
                               <div className="ml-2 border-l border-line pl-1">
                                 {accountStrip(s.provider!)}
+                                {harnessStrip(s.provider!)}
                                 {catalogActions(s)}
                                 {renderBlocks(s)}
                               </div>

@@ -110,5 +110,6 @@
   "restore_all_launchers": "Show all hidden",
   "direct_api": "Direct API",
   "direct_api_badge": "API",
-  "not_logged_in": "Not signed in"
+  "not_logged_in": "Not signed in",
+  "harness_hidden": "Hidden in this list. Restore it below to choose it"
 }

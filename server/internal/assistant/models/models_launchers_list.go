@@ -866,6 +866,7 @@ func (s *Component) AskLauncherModels(ctx context.Context, machine, name string,
 		res = s.oneRowPerModel(ctx, name, s.presetModels(ctx, machine, name, res, l, managed))
 	}
 	res = s.ApplyChannelModelEdges(ctx, name, res)
+	res = onlyHarnessModels(storedLauncher, res)
 	claude := res.Agent == "" || res.Agent == "claude"
 	var saved map[string]proto.ProviderModel
 	if claude && !proto.IsExternalLauncher(name) {

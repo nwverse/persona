@@ -4,6 +4,7 @@
 // launcher and its engine come with it, and the engine's mark stays on the pill and on every row. A "Follow Model
 // settings" row on top goes back to the default, the profile's presets are a group of their own, the thinking effort and
 // Claude Code's ultracode switch are in the chosen model's flyout. The panel's data is lib/new-agent-panel.ts.
+import type { LauncherGateway } from "../lib/launcher-gateways";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { startCatalogHost, type PickerTier, type UnavailableLauncher } from "../lib/launcher-models";
 import type { ModelBinding } from "../lib/model-config";
@@ -66,6 +67,8 @@ export interface NewAgentModelProps {
   tiers: PickerTier[];
   /** Persona-managed providers left out on this computer, with why (#8109): listed off in the panel. */
   unavailable?: UnavailableLauncher[];
+  /** The computer's gateways that several engines run on (the hub's `gateways`). */
+  gateways?: LauncherGateway[];
   /** The "Follow Model settings" row; absent without model settings to follow (an older hub). */
   follow?: { active: boolean; detail?: string; warning?: string; label: string };
   /** What the pill says while no launcher is known to run (the model settings run something else, or none is read). */
@@ -133,7 +136,7 @@ export function NewAgentModel(props: NewAgentModelProps) {
 /** The panel while it is open: the computer's launchers with their lists, read again behind the ones shown once per
  *  opening (the one that runs first; not the ones that can't start here, whose rows are off anyway; at most three at a
  *  time, as each may start its agent's CLI on the computer). */
-function NewAgentPanel({ mid, host, startHost, launchers, choice, runs, configured, tiers, unavailable, follow, speed, ultracode, onChoice, onAccountChoice, onPreset, onFollow, onHelp, onConfigure, anchor, onClose, intent, onManageAccounts, exhaustedLauncher }: NewAgentModelProps & { anchor: HTMLElement; onClose: () => void }) {
+function NewAgentPanel({ gateways, mid, host, startHost, launchers, choice, runs, configured, tiers, unavailable, follow, speed, ultracode, onChoice, onAccountChoice, onPreset, onFollow, onHelp, onConfigure, anchor, onClose, intent, onManageAccounts, exhaustedLauncher }: NewAgentModelProps & { anchor: HTMLElement; onClose: () => void }) {
   const version = useModelLists();
   const active = useRef(false);
   useLayoutEffect(() => {
@@ -177,6 +180,7 @@ function NewAgentPanel({ mid, host, startHost, launchers, choice, runs, configur
   return (
     <ModelPanel
       machineId={mid}
+      gateways={gateways}
       intent={intent && target ? { ...intent, launcher: target.id } : undefined}
       onManageAccounts={onManageAccounts}
       quotas={quotas}

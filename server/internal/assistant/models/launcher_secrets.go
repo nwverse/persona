@@ -65,16 +65,16 @@ func (c *Component) OpenManagedKey(ctx context.Context, l StoredLauncher, sealed
 	if l.ChannelAlias != "" && sealed != "" && sealed == l.KeySealed {
 		return c.openChannelKey(ctx, l.ChannelAlias, sealed)
 	}
-	return c.openLauncherKey(ctx, sealed, l.Name, machine)
+	return c.openLauncherKey(ctx, sealed, l.keyOwner(), machine)
 }
 
 // openRoutedManagedKey resolves and opens l's key for via. The trimmed via selects a computer's own key when present;
 // only a nonempty via reads the machine-key store. It returns the selected sealed value so a caller's reference error
 // handling inspects the credential actually opened, not necessarily l's global key.
 func (c *Component) openRoutedManagedKey(ctx context.Context, l StoredLauncher, via string) (key, sealed, routed string, err error) {
-	selection, err := launcherkey.Resolve(l.KeySealed, l.Name, via, func() ([]MachineKey, error) {
+	selection, err := launcherkey.Resolve(l.KeySealed, l.keyOwner(), via, func() ([]MachineKey, error) {
 		keys, err := c.launcherMachineKeys(ctx)
-		return keys[l.Name], err
+		return keys[l.keyOwner()], err
 	}, c.host.SameMachine)
 	if err != nil {
 		return "", selection.Sealed(), selection.Via(), err

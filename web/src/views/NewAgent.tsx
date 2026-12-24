@@ -4,6 +4,7 @@
 // engine come with it; views/NewAgentModel.tsx), where the profile's presets (#2225), the thinking effort and Claude Code's
 // ultracode switch (#3428: off each time, never remembered) also are. On top, the recent setups (#2134): a tap fills every
 // field with one that started an agent before, and never starts.
+import type { LauncherGateway } from "../lib/launcher-gateways";
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { hubLabel } from "../lib/mesh";
 import { api, ApiError, credentialOwner, enc, errorText, getToken, isAbort, subscribeCredentialOwner } from "../lib/api";
@@ -274,6 +275,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
   const [launchers, setLaunchers] = useState<Launcher[]>([]);
   // the providers left out on this computer, with why (#8109): listed off in the model panel, "How to fix" opens one
   const [skipped, setSkipped] = useState<UnavailableLauncher[]>([]);
+  const [gateways, setGateways] = useState<LauncherGateway[]>([]);
   // the model configuration's providers' names (#5029): titles for a launcher ID this computer's list doesn't have (a
   // preset's, a recent setup's, the default's)
   const [providerNames, setProviderNames] = useState<Named[]>([]);
@@ -719,6 +721,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
     hostCarry.current = null;
     setLaunchers([]);
     setSkipped([]);
+    setGateways([]);
     setProviderNames([]);
     setHelpFor("");
     setDropped(null);
@@ -752,6 +755,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
           const effective = hasUnified ? resolveFollowBinding(r.default, config ? (config.purpose.effective ?? {}) : null) : null;
           setLaunchers(ls);
           setSkipped(r.unavailable ?? []);
+          setGateways(r.gateways ?? []);
           setTiers(r.tiers ?? []);
           setDefaultOpens(r.default_opens);
           setLaunchersOf(mid);
@@ -870,6 +874,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
       const names = namesNow.current;
       setLaunchers(ls);
       setSkipped(r.unavailable ?? []);
+      setGateways(r.gateways ?? []);
       setTiers(r.tiers ?? []);
       setDefaultOpens(r.default_opens);
       setUnified(hasUnified);
@@ -1695,6 +1700,7 @@ function AgentForm({ open, onClose, preset }: NewAgentProps) {
                     configured={unified ? configured : null}
                     tiers={tiers}
                     unavailable={skipped}
+                    gateways={gateways}
                     follow={unified ? { label: t("newagent.follow_row"), active: launcher === "", detail: followDetail, warning: defaultBlock?.reason } : undefined}
                     fallback={modelDefault || t("chat-modelpill.default_model")}
                     speed={speedOptions && speedKey ? { options: speedOptions, value: speed, onChange: (value) => setSpeedChoice({ key: speedKey, value }) } : undefined}

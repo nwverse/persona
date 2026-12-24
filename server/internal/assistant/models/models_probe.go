@@ -130,7 +130,7 @@ func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (probeTarget
 		if err != nil {
 			return t, i18n.Err("assistant-models_probe.err_open_headers")
 		}
-		storedRefresh := l.ChannelAlias == "" &&
+		storedRefresh := !l.derived() &&
 			strings.TrimSpace(in.APIKey) == "" &&
 			in.Headers == nil &&
 			strings.TrimSpace(in.Preset) == "" &&

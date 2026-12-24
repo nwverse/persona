@@ -237,5 +237,13 @@
   "cursor_default_permission_mode_title": "权限设置",
   "cursor_default_permission_mode_label": "默认权限模式",
   "cursor_default_permission_mode_hint": "新建 Cursor 会话且未单独指定权限模式时生效；已存在的会话恢复时会保留原模式。",
-  "cursor_default_permission_mode_saved": "已保存 Cursor 默认权限模式"
+  "cursor_default_permission_mode_saved": "已保存 Cursor 默认权限模式",
+  "harnesses_title": "可用的引擎",
+  "harnesses_note": "它们共用这个供应商的地址、密钥和电脑范围，不用重新填写。启用时会先向网关确认，不会运行模型。",
+  "harness_own": "原有",
+  "harness_enable": "启用",
+  "harness_disable": "关闭",
+  "harness_model": "默认模型",
+  "harness_recheck": "重新读取模型",
+  "harness_saved": "已保存引擎设置"
 }

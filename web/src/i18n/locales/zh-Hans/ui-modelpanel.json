@@ -110,5 +110,6 @@
   "restore_all_launchers": "恢复全部隐藏项",
   "direct_api": "直接 API",
   "direct_api_badge": "API",
-  "not_logged_in": "未登录"
+  "not_logged_in": "未登录",
+  "harness_hidden": "已在这个列表里隐藏，在下方恢复后才能选"
 }

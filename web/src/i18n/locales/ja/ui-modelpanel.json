@@ -110,5 +110,6 @@
   "restore_all_launchers": "非表示をすべて表示",
   "direct_api": "直接 API",
   "direct_api_badge": "API",
-  "not_logged_in": "未サインイン"
+  "not_logged_in": "未サインイン",
+  "harness_hidden": "この一覧では非表示です。下で元に戻すと選べます"
 }

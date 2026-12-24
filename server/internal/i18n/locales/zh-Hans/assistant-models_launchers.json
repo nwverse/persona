@@ -82,5 +82,20 @@
   "err_fallback_effort": "不支持降级思考档位 {effort}",
   "err_fallback_fields": "降级组合供应商仅支持 name、display_name 和 fallbacks",
   "err_fallback_kind_change": "不能将降级组合供应商与其他接入类型互相转换",
-  "err_fallback_no_target": "降级组合供应商 {name} 当前没有可用目标"
+  "err_fallback_no_target": "降级组合供应商 {name} 当前没有可用目标",
+  "harness_off": "还没有为 {gateway} 启用 {harness}。请到 设置 › 模型 里启用",
+  "harness_unsupported": "{harness} 不能加到已有的网关上：Persona 无法免费确认 {gateway} 是否支持它",
+  "harness_not_listed": "{gateway} 上的 {harness} 已隐藏，或在这台电脑上还没准备好",
+  "err_harness_read_only": "{launcher} 用的是 {gateway} 的网关，请在那里修改或关闭",
+  "err_harness_kind": "{gateway} 不能启用其他引擎：它没有可以共用的网关地址",
+  "err_harness_unsupported": "这个网关不能启用 {harness}",
+  "err_harness_unreachable": "Persona 服务器连不上 {gateway}，无法确认它能不能运行 {harness}。没有做任何更改",
+  "err_harness_key": "{gateway} 拒绝了为 {harness} 使用已保存的密钥。没有做任何更改",
+  "err_harness_protocol": "{gateway} 没有提供 {harness} 需要的接口。没有做任何更改",
+  "err_harness_unconfirmed": "{gateway} 没有说明能不能运行 {harness}，请稍后再试。没有做任何更改",
+  "err_harness_models": "读不到 {harness} 在 {gateway} 上能用的模型：{error}",
+  "err_harness_no_models": "{gateway} 上没有 {harness} 能用的模型。没有做任何更改",
+  "err_harness_model": "{model} 不在 {harness} 能用的模型里",
+  "err_harness_changed": "这个网关的设置刚刚变了，请重新打开后再试",
+  "err_harness_list": "缺少 harnesses"
 }
