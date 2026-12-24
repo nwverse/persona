@@ -170,11 +170,11 @@ func TestDynamicModelRunReachesDriverInvoke(t *testing.T) {
 	callCtx, callCancel = context.WithTimeout(ctx, 20*time.Second)
 	var answer proto.ModelRunAnswer
 	err = hub.Call(callCtx, "model.run", map[string]any{
-		"launcher": "ext.acme.myagent",
-		"model":    "ext.acme.myagent",
-		"prompt":   "hello driver",
-		"system":   "be concise",
-		"effort":   "high",
+		"launcher":   "ext.acme.myagent",
+		"model":      "ext.acme.myagent",
+		"prompt":     "hello driver",
+		"system":     "be concise",
+		"effort":     "high",
 		"timeout_ms": 900000,
 	}, &answer)
 	callCancel()
