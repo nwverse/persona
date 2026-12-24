@@ -91,6 +91,9 @@ final class TodoStore {
     /// When the owner last read the list themselves (`ownerRead`): within `pushes.cooldown` of it, pushed reads wait only
     /// `pushes.ownerFloor` after the last one, so the hub's echo of their write and an Agent starting on it show soon.
     @ObservationIgnored private var ownerReadAt: ContinuousClock.Instant?
+    /// An owner read took over a push that waited for the cooldown (`ownerRead`) when `readsBegun` was this: the push stays
+    /// owed until a read begun after it succeeds; if that read fails, the push is put back (`fetch`).
+    @ObservationIgnored private var pushCoveredAfter: Int?
     /// The pushed read's wait for the cooldown to pass: cancelled by a push that cannot wait (`pushed(now:)`).
     @ObservationIgnored private var cooldownWait: Task<Void, Never>?
     /// A push that cannot wait came while the pushed reads' loop was waiting: the next read goes at once.
@@ -474,6 +477,7 @@ final class TodoStore {
         listReadEnded = nil
         pushUrgent = false
         ownerReadAt = nil
+        pushCoveredAfter = nil
         pushDirty = false
         pushAPI = nil
         revision = nil
@@ -554,8 +558,17 @@ final class TodoStore {
         if cooldownWait != nil {
             pushDirty = false
             pushUrgent = false
+            pushCoveredAfter = readsBegun
             cooldownWait?.cancel()
         }
+    }
+
+    /// A read numbered `readNumber` ended: one begun after a takeover (`pushCoveredAfter`) settles the push it took over,
+    /// read if it succeeded, put back to be read again if it failed.
+    private func coveredPushSettled(by readNumber: Int, succeeded: Bool) {
+        guard let after = pushCoveredAfter, readNumber > after else { return }
+        pushCoveredAfter = nil
+        if !succeeded { pushed() }
     }
 
     /// Whether a pushed read now is within the owner's window (`ownerRead`).
@@ -808,6 +821,7 @@ final class TodoStore {
             recount()
             error = nil
             viewsRead = true
+            coveredPushSettled(by: readNumber, succeeded: true)
             // The Core list carries narrow summaries. Active and pending-review rows get their rich detail row on first
             // load or when `updatedAt` changes, fetched off the main actor with bounded concurrency and cached by version.
             let targets = coreDetailTargets(rows, api: api)
@@ -860,10 +874,12 @@ final class TodoStore {
             if due != nil { due = nil }
             error = nil
             viewsRead = true
+            coveredPushSettled(by: readNumber, succeeded: true)
         } catch {
             guard generation == requestedGeneration, mutationRevision == requestedRevision, !Task.isCancelled else { return }
             if let shown = error.shown { self.error = shown }
             viewsRead = true
+            coveredPushSettled(by: readNumber, succeeded: false) // a push it took over is read again
         }
     }
 
