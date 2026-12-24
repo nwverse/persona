@@ -203,7 +203,8 @@ func TestCodexIndexRetainsObservedRowsWhenWorkersAreBusy(t *testing.T) {
 				if len(before) != 1 || before[0].SessionID != id || incomplete {
 					t.Fatalf("initial list = %v, incomplete %t", before, incomplete)
 				}
-				time.Sleep(2 * time.Second) // past the index's freshness, its worker's slot returned
+				synctest.Wait() // the index worker has returned its slot
+				n.codices.index.homes[canonicalCodexHome(n.codexHome(), n.home)].fresh = time.Time{}
 				defer testhome.FillSlots(codexHomeScanSlots)()
 				if change != nil {
 					change(n, canonicalCodexHome(n.codexHome(), n.home))
