@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The same hand-off asked twice while its card waits is one card, answered for both; once allowed it goes again
@@ -240,6 +241,7 @@ func TestRecipientArchivedResumeAndConfirmProposal(t *testing.T) {
 		func(context.Context, string, string) (proto.Session, bool) { return proto.Session{}, false },
 		false, nil,
 		func(context.Context, string) ([]proto.Session, error) { return []proto.Session{stoppedArchived}, nil },
+		nil,
 	)
 	if _, err := Bind(ctx, dev, stoppedArchived, "", false, archiveOnly); err == nil {
 		t.Fatal("non-resume Bind accepted archive-only row")
@@ -266,7 +268,7 @@ func TestRecipientArchivedResumeAndConfirmProposal(t *testing.T) {
 		func(string, string) (proto.Session, bool) {
 			return archivedDesktop, true
 		},
-		nil,
+		nil, nil,
 	)
 	dr, err := Bind(ctx, dev, archivedDesktop, "", true, desktopLookup)
 	if err != nil {
@@ -304,5 +306,45 @@ func TestRecipientArchivedResumeAndConfirmProposal(t *testing.T) {
 	}
 	if asks != 3 {
 		t.Fatalf("a2a_send desktop ConfirmProposal asks = %d, want 3", asks)
+	}
+}
+
+// A running chat that switched computers needs the one it runs on. A stopped one is started at its address, its first.
+func TestRecipientNeedsTheComputerThatTakesTheMessage(t *testing.T) {
+	running := proto.Session{SessionID: "desk0001", MachineID: "first", Agent: "codex", SourceKind: "codex_app_server", AgentSurface: transcript.SurfaceDesktop,
+		SourceThreadID: "thread-1", Status: proto.StatusIdle, Capabilities: &proto.SessionCapabilities{Read: true, Send: true}}
+	stopped := running
+	stopped.SourceKind, stopped.Status, stopped.Capabilities = "codex_history", proto.StatusOffline, &proto.SessionCapabilities{Read: true, Terminal: true}
+	for _, tc := range []struct {
+		name             string
+		row              proto.Session
+		movedTo          string
+		firstUp, movedUp bool
+		ok               bool
+	}{
+		{name: "not moved, up", row: running, firstUp: true, ok: true},
+		{name: "not moved, away", row: running},
+		{name: "moved, only the current one up", row: running, movedTo: "second", movedUp: true, ok: true},
+		{name: "moved, only the first one up", row: running, movedTo: "second", firstUp: true},
+		{name: "moved to a computer that is gone", row: running, movedTo: "gone", firstUp: true},
+		{name: "stopped after a move, only the current one up", row: stopped, movedTo: "second", movedUp: true},
+		{name: "stopped after a move, only the first one up", row: stopped, movedTo: "second", firstUp: true, ok: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.row.SetExecutionMachineID(wireids.MachineID(tc.movedTo))
+			lookup := NewSessionLookup(func(_ context.Context, machine, id string) (proto.Session, bool) {
+				return tc.row, machine == "first" && id == tc.row.SessionID
+			}, true, nil, nil, func(_ context.Context, id string) (online, reachable, known bool) {
+				return tc.movedUp, tc.movedUp, id == "second"
+			})
+			first := assistantwire.Device{ID: "first", Name: "First", Reachable: tc.firstUp}
+			r, err := Bind(t.Context(), first, tc.row, "", StoppedAgent(tc.row), lookup)
+			if again := r.Check(t.Context(), first, tc.row); (err == nil) != tc.ok || (again == nil) != tc.ok {
+				t.Fatalf("Bind = %v, Check = %v, want ok %v", err, again, tc.ok)
+			}
+			if desktop, summary := r.Desktop("First", "", "", "words", "summary"); desktop == nil || summary == "summary" {
+				t.Fatal("the owner is not asked about a moved desktop chat")
+			}
+		})
 	}
 }

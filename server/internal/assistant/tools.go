@@ -870,7 +870,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		var recipient *outboundonce.Recipient
 		if a.Task != nil {
 			current, _ := s.openTodoOfAgent(am.ID, c.SessionID)
-			recipient, err = outboundonce.Bind(ctx, am, c, current.ID, resume != "", outboundonce.NewSessionLookup(s.session, s.fleetOn(), s.decoratedSession, s.sessions))
+			recipient, err = outboundonce.Bind(ctx, am, c, current.ID, resume != "", outboundonce.NewSessionLookup(s.session, s.fleetOn(), s.decoratedSession, s.sessions, s.machineLink))
 			if err != nil {
 				return "", err
 			}

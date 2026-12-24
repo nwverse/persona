@@ -2061,3 +2061,12 @@ A real sign-in attempt through ego lite ran into four walls in a row:
   a single call. A snapshot also decides the whole list on one installation, so a reinstall in the middle cannot mix two.
 - A fake that answers from a map hides this. `exttoolstest.RequireOneResolution` counts the resolutions; run it on the
   real manager and add each new whole-list pass to it.
+
+## A moved conversation's address is not where it runs, and the device list hides it (2026-12-24, #40036)
+
+A conversation that switched computers keeps its first one as `machine_id`, so asking whether the device a tool was
+given is online asks about the address. The hub's device list makes that easy to miss: `LogicalProjectStates` shows a
+computer online while a conversation that started there runs on one that is. The list can therefore neither say that the
+first computer is away nor that the current one is, once another conversation has moved away from it. Read the row's
+`ExecutionMachineID` and that computer's own link (`machineLink`). A fake hub whose list is not projected behaves
+differently from the real one. A stopped Agent is the exception: its resume starts at the address.

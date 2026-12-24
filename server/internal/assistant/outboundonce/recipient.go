@@ -48,16 +48,34 @@ func StoppedAgent(c proto.Session) bool {
 	return false
 }
 
-// SessionLookup resolves the exact session row, falling back to an archive-only snapshot only for archived resumes.
+// SessionLookup resolves the exact session row, falling back to an archive-only snapshot only for archived resumes,
+// and a computer's own link by its id.
 type SessionLookup struct {
 	exact     func(context.Context, string, string) (proto.Session, bool)
 	fleet     bool
 	decorated func(string, string) (proto.Session, bool)
 	list      func(context.Context, string) ([]proto.Session, error)
+	link      func(context.Context, string) (online, reachable, known bool)
 }
 
-func NewSessionLookup(exact func(context.Context, string, string) (proto.Session, bool), fleet bool, decorated func(string, string) (proto.Session, bool), list func(context.Context, string) ([]proto.Session, error)) SessionLookup {
-	return SessionLookup{exact, fleet, decorated, list}
+func NewSessionLookup(exact func(context.Context, string, string) (proto.Session, bool), fleet bool, decorated func(string, string) (proto.Session, bool), list func(context.Context, string) ([]proto.Session, error), link func(context.Context, string) (online, reachable, known bool)) SessionLookup {
+	return SessionLookup{exact, fleet, decorated, list, link}
+}
+
+// up says whether the computer that takes a message for row, whose address is on dev, can be reached. A chat that
+// switched computers keeps its first one as its address and is reached where it runs now. That computer is asked about
+// by its own link: the device list shows a computer online through the chats that moved away from it. A stopped agent
+// is started at its address.
+func (l SessionLookup) up(ctx context.Context, dev assistantwire.Device, row proto.Session) bool {
+	on := string(row.ExecutionMachineID())
+	if on == "" || on == dev.ID || StoppedAgent(row) {
+		return dev.Reachable || dev.Online
+	}
+	if l.link == nil {
+		return false
+	}
+	online, reachable, known := l.link(ctx, on)
+	return known && (online || reachable)
 }
 
 func (l SessionLookup) find(ctx context.Context, machine, id string, allowArchived bool) (proto.Session, bool) {
@@ -107,12 +125,12 @@ func Bind(ctx context.Context, dev assistantwire.Device, listed proto.Session, t
 	}
 	archivedResume := allowArchived && (listed.Archived || live.Archived) && StoppedAgent(listed) && StoppedAgent(live)
 	r := &Recipient{dev.ID, live, todoID, archivedResume, lookup}
-	return r, r.validate(dev, listed, live)
+	return r, r.validate(ctx, dev, listed, live)
 }
 
 var errRecipient = errors.New("the task recipient changed or became unavailable; nothing was sent")
 
-func (r *Recipient) validate(dev assistantwire.Device, listed, live proto.Session) error {
+func (r *Recipient) validate(ctx context.Context, dev assistantwire.Device, listed, live proto.Session) error {
 	if dev.ID != r.machine || !SameTarget(r.row, listed) || !SameTarget(r.row, live) {
 		return errRecipient
 	}
@@ -126,7 +144,7 @@ func (r *Recipient) validate(dev assistantwire.Device, listed, live proto.Sessio
 		}
 		return StoppedAgent(row) || row.Status != proto.StatusOffline && row.Capabilities != nil && row.Capabilities.Send
 	}
-	if !dev.Reachable && !dev.Online || !available(listed) || !available(live) {
+	if !available(listed) || !available(live) || !r.lookup.up(ctx, dev, live) {
 		return errRecipient
 	}
 	return nil
@@ -141,7 +159,7 @@ func (r *Recipient) Check(ctx context.Context, dev assistantwire.Device, listed 
 	if !ok {
 		return errRecipient
 	}
-	return r.validate(dev, listed, live)
+	return r.validate(ctx, dev, listed, live)
 }
 
 // CheckTask is called on the same open-task lookup used to decide whether to adopt.
