@@ -207,7 +207,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	proc := n.processes.Session(sid)
 	n.mu.Unlock()
 	if proc != nil {
-		ix.Cwd = identity.CardCwd(proc.cwd, in.Cwd)
+		ix.Cwd, ix.ExecutionCwd = identity.CardCwd(proc.cwd, in.Cwd), secgate.ExecutionCwdFor(in.HookEventName, in.ToolName, in.Cwd)
 	}
 	if p := n.transcriptPath(sid); p != "" {
 		if st, err := os.Stat(p); err == nil {
