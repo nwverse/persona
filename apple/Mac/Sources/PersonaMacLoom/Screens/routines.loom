@@ -15,11 +15,13 @@ state now = 0 from time.now(60000)
 state timeZone = ""
 
 func everyLabel(m) = m >= 1440 && m % 1440 == 0 ? (m == 1440 ? l10n("Routines.EveryDay") : l10n("Routines.EveryDays", m / 1440)) : m >= 60 ? (m % 60 == 0 ? l10n("Routines.EveryHours", m / 60) : l10n("Routines.EveryHoursMinutes", floor(m / 60), m % 60)) : l10n("Routines.EveryMinutes", m)
-func cadence(t) = t.repeat == "daily" ? l10n("Routines.Daily", t.time ?? "") : t.repeat == "interval" ? everyLabel(t.every_minutes ?? 0) : t.repeat == "once" ? l10n("Routines.Once") : (t.cron ?? t.repeat ?? "")
 // Title keywords the web matches for the row's glyph (views/assistant/Routines.tsx taskIcon).
 func taskIcon(t) = contains(str(t.title ?? ""), "早") || contains(lower(str(t.title ?? "")), "morning") ? "sun.max" : contains(str(t.title ?? ""), "巡检") || contains(lower(str(t.title ?? "")), "patrol") ? "magnifyingglass" : contains(str(t.title ?? ""), "报告") || contains(str(t.title ?? ""), "周报") || contains(lower(str(t.title ?? "")), "report") ? "doc.text" : t.repeat == "once" ? "bell" : "clock" // i18n-ignore: title keywords
-func daysWord(t) = count(t.weekdays ?? []) == 0 ? l10n("Routines.EveryDay") : join(t.weekdays ?? [], ",") == "1,2,3,4,5" ? l10n("Routines.EveryWeekday") : l10n("Routines.EveryDay")
-func rule(t) = t.repeat == "once" ? ((t.session_id ?? "") != "" ? l10n("Routines.FollowUpSame") : l10n("Routines.FollowUpNew")) : t.repeat == "interval" ? everyLabel(t.every_minutes ?? 0) : l10n("Routines.RuleDaily", daysWord(t), t.time ?? "") + (t.inbox == "every" ? " · " + l10n("Routines.InboxEvery") : t.inbox == "worthy" ? " · " + l10n("Routines.InboxWorthy") : "")
+// The rule in words (lib/routines.ts ruleText): the days a daily task keeps to, or a cron task's own expression.
+func isoDays(t) = sort(map(t.weekdays ?? [], d => d == 0 ? 7 : d))
+func daysWord(t) = count(isoDays(t)) == 0 || count(isoDays(t)) == 7 ? l10n("Routines.EveryDay") : join(isoDays(t), ",") == "1,2,3,4,5" ? l10n("Routines.EveryWeekday") : join(isoDays(t), ",") == "6,7" ? l10n("Routines.EveryWeekend") : l10n("Routines.Weekly", join(map(isoDays(t), d => split(l10n("Routines.DayNames"), ",")[d - 1]), l10n("Routines.DaySeparator")))
+func cronWord(t) = (t.cron_text ?? "") != "" ? (t.cron ?? "") + " · " + t.cron_text : l10n("Routines.RuleCron", t.cron ?? "")
+func rule(t) = t.repeat == "once" ? ((t.session_id ?? "") != "" ? l10n("Routines.FollowUpSame") : l10n("Routines.FollowUpNew")) : t.repeat == "interval" ? everyLabel(t.every_minutes ?? 0) : t.repeat == "cron" ? cronWord(t) : l10n("Routines.RuleDaily", daysWord(t), t.time ?? "") + (t.inbox == "every" ? " · " + l10n("Routines.InboxEvery") : t.inbox == "worthy" ? " · " + l10n("Routines.InboxWorthy") : "")
 func lastFailed(t) = (t.last_status ?? t.last_phase ?? "") == "failed"
 func gearLine(t) = join(filter([(t.permission_mode ?? "") == "auto" || (t.permission_mode ?? "") == "bypassPermissions" ? l10n("Routines.AutoApprove") : "", (t.effort ?? "") == "" ? "" : l10n("Routines.Effort", t.effort ?? "")], x => x != ""), " · ")
 
@@ -86,7 +88,7 @@ component RoutineRow(t) {
                         .padding(h: 7, v: 2).background(cHover2).cornerRadius(10).id("created-\(t.id)")
                 }
             }
-            Text(rule(t)).font(size: 12).color(cInk2).lineLimit(1)
+            Text(rule(t)).font(size: 12).color(cInk2).lineLimit(1).id("rule-\(t.id)")
             if nextLine(t) != "" { Text(nextLine(t)).font(size: 11.5).color(cInk3).lineLimit(1) }
             if gearLine(t) != "" {
                 HStack(spacing: 4) {
@@ -158,8 +160,8 @@ Page(title: l10n("Nav.Routines")) {
                                             Image(u.repeat == "once" ? "bell" : "repeat").frame(width: 12, height: 12).color(cAccentInk)
                                             Text(u.title ?? "").font(size: 13, weight: .medium).color(cInk).lineLimit(1)
                                         }
-                                        Text((u.repeat == "once" ? ((u.session_id ?? "") != "" ? l10n("Routines.FollowUpSame") : l10n("Routines.FollowUpNew")) : cadence(u)) + " · " + until(secs(u.next_run)))
-                                            .font(size: 11.5).color(cInk3).lineLimit(1)
+                                        Text(rule(u) + " · " + until(secs(u.next_run)))
+                                            .font(size: 11.5).color(cInk3).lineLimit(1).id("next-rule-\(u.id)")
                                     }.grow()
                                 }.padding(h: 14).frame(height: 58).fillWidth().border(cLine, bottom: 1).id("next-\(u.id)")
                             }

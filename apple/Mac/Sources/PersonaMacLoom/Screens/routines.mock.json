@@ -162,6 +162,75 @@
           "advance": 20
         }
       ]
+    },
+    "rules": {
+      "libraries": {
+        "hub.get": {
+          "sequence": [
+            {
+              "value": {
+                "tasks": [
+                  {
+                    "id": "wd",
+                    "title": "Brief",
+                    "repeat": "daily",
+                    "time": "09:00",
+                    "weekdays": [
+                      1,
+                      2,
+                      3,
+                      4,
+                      5
+                    ],
+                    "next_run": "2030-01-02T09:00:00Z"
+                  },
+                  {
+                    "id": "mwf",
+                    "title": "Gym",
+                    "repeat": "daily",
+                    "time": "07:00",
+                    "weekdays": [
+                      1,
+                      3,
+                      5
+                    ]
+                  },
+                  {
+                    "id": "we",
+                    "title": "Call",
+                    "repeat": "daily",
+                    "time": "10:00",
+                    "weekdays": [
+                      6,
+                      7
+                    ]
+                  },
+                  {
+                    "id": "cron",
+                    "title": "Report",
+                    "repeat": "cron",
+                    "cron": "0 10 1 * *",
+                    "cron_text": "monthly"
+                  },
+                  {
+                    "id": "cron2",
+                    "title": "Report 2",
+                    "repeat": "cron",
+                    "cron": "0 10 1 * *"
+                  }
+                ]
+              },
+              "delayMs": 2
+            },
+            {
+              "value": {
+                "runs": []
+              },
+              "delayMs": 2
+            }
+          ]
+        }
+      }
     }
   },
   "state": {
