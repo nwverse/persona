@@ -103,9 +103,41 @@ func modelRunSourceSupported(source, agent string, builtinCompanion bool) bool {
 	return true
 }
 
+// dynamicDriverModelRunSupported requires both halves of the driver SPI
+// contract. A descriptor missing either block grants nothing.
+func dynamicDriverModelRunSupported(d *proto.DriverDescriptorWire) bool {
+	return d != nil && d.Uses != nil && d.Uses.ModelInvocation && d.Behaviors != nil && d.Behaviors.ModelRun
+}
+
+func dynamicModelRunLauncherSupported(l proto.Launcher) bool {
+	return !l.RemoteAgent && l.ModelRun && dynamicDriverModelRunSupported(l.Driver)
+}
+
 func modelRunLauncherSupported(l proto.Launcher) bool {
+	if l.RemoteAgent {
+		return false
+	}
+	// The node sets ModelRun only after verifying the live driver's descriptor
+	// and invoker. Its descriptor supplies the same two capability facts here.
+	if dynamicModelRunLauncherSupported(l) {
+		return true
+	}
 	agent := viewAgent(LauncherView{Name: l.Name, Agent: l.Agent})
-	return modelRunSourceSupported(l.Source, agent, l.BuiltinCompanion || l.ModelRun) && !l.RemoteAgent
+	return modelRunSourceSupported(l.Source, agent, l.BuiltinCompanion || l.ModelRun)
+}
+
+func (v LauncherView) modelRunSupported() bool {
+	return modelRunLauncherSupported(proto.Launcher{
+		Name: v.Name, Source: v.Source, Agent: v.Agent, BuiltinCompanion: v.builtinCompanion,
+		ModelRun: v.modelRun, RemoteAgent: v.remoteAgent, Driver: v.driver,
+	})
+}
+
+func (p ModelProvider) modelRunSupported() bool {
+	return modelRunLauncherSupported(proto.Launcher{
+		Source: p.Source, Agent: p.Agent, BuiltinCompanion: p.builtinCompanion,
+		ModelRun: p.modelRun, RemoteAgent: p.remoteAgent, Driver: p.driver,
+	})
 }
 
 // The zero modelRunViewStatus is a refusal.
@@ -135,7 +167,7 @@ func (c *Component) modelRunView(ctx context.Context, name, machine string) mode
 			return modelRunViewRefused
 		}
 		if v.ModelRunMachines == nil {
-			if modelRunSourceSupported(v.Source, viewAgent(v), v.builtinCompanion) {
+			if v.modelRunSupported() {
 				return modelRunViewSupported
 			}
 			return modelRunViewRefused

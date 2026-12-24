@@ -1,6 +1,6 @@
 //go:build persona_dev_resources && linux
 
-package sandbox
+package sandboxinit
 
 // Production binaries do not contain the development resource implementation.
-const developmentResourcesBuilt = true
+const DevelopmentResourcesBuilt = true
