@@ -223,14 +223,9 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 // storedTerminalTexts are the assistant's routes that keep text it later puts in an agent's prompt (a todo, its
 // decisions, a knowledge-base entry): an extension's token may not send terminal control characters on them either.
 var storedTerminalTexts = []string{
-	"POST /api/v1/todos",
-	"PATCH /api/v1/todos/{id}",
-	"POST /api/v1/todos/{id}/decisions",
-	assistantwire.RouteTaskCreate,
-	assistantwire.RouteTaskEdit,
-	assistantwire.RouteTaskRecordDecision,
-	"PUT /api/v1/kb/{kind}/{id}",
-	"PUT /api/v1/kb/docs/{id}/content",
+	"POST /api/v1/todos", "PATCH /api/v1/todos/{id}", "POST /api/v1/todos/{id}/decisions", assistantwire.RouteTodoCancel,
+	assistantwire.RouteTaskCreate, assistantwire.RouteTaskEdit, assistantwire.RouteTaskCancel, assistantwire.RouteTaskRecordDecision,
+	"PUT /api/v1/kb/{kind}/{id}", "PUT /api/v1/kb/docs/{id}/content",
 }
 
 // Bind the receipt and the relay to the same manager. A replacement connection must advertise its own
@@ -324,7 +319,7 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	// machine's archived rows apart from its list (fleet.archived, fleet_link.go). TodoAnswerDelivery: it settles the
 	// receipts of recorded answers (todo.answer_delivery, todo_receipts.go).
 	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true,
-		SessionsPatch: proto.DecodeChangedSessions, ContextViewPush: true, QuestionBodyPush: true, TodoAnswerDelivery: true,
+		SessionsPatch: proto.DecodeChangedSessions, TodosTold: proto.DecodeChangedSessions, ContextViewPush: true, QuestionBodyPush: true, TodoAnswerDelivery: true,
 		ModelOverrideWrites: true, ModelSwitchAll: true, NotifyOccurrences: true, UnverifiedP0Held: true}
 	if m, ok := h.mutesEvent(); ok { // the hub's mutes, before the manager pushes anything (fleet_link.go)
 		out.Mutes = m.Mutes

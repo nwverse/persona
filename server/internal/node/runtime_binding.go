@@ -198,7 +198,7 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 	}
 	assistant := p.Assistant && h.assistant() && owned && n.isAssistantSession(p.SessionID)
 	if isGuest && (!runtimeSessionID(p.SessionID) || !owned || !n.runtimeSupportsGuest(h) || checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, p.Name)) ||
-		!isGuest && !owned && p.SessionID != "" && n.isRouterSession(p.SessionID) {
+		!isGuest && !owned && p.SessionID != "" && (n.isRouterSession(p.SessionID) || h.agent() == piAgent && n.isVisitorSession(p.SessionID)) {
 		return toolVisibilityDenied(), nil
 	}
 	if !assistant && slices.Contains(callerTools, p.Name) && !owned {
@@ -559,6 +559,12 @@ func (n *Node) attestSessionGuest(reg *runtimeRegistry, h *runtimeConn, params j
 			return nil, &rpc.Error{Code: "session_conflict", Message: err.Error()}
 		}
 		return nil, &rpc.Error{Code: "invalid_worker_pid", Message: err.Error()}
+	}
+	// The companion waits for this answer before loading MCP. No registry
+	// lock is held while the manager checks and records the new session.
+	if err := rec.ConfirmVisitor(sid); err != nil {
+		reg.clearAttestedWorkerPID(h, sid, workerPID)
+		return nil, err
 	}
 	if n.state != nil {
 		if !requireFresh {

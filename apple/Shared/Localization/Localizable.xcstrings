@@ -90,6 +90,50 @@
         }
       }
     },
+    "Switching to %@. You can send messages now.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switching to %@. You can send messages now."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在切换到 %@，可以先发消息。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ に切り替えています。メッセージはもう送れます。"
+          }
+        }
+      }
+    },
+    "The switch didn't work. This chat still uses its earlier connection. You can try again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The switch didn't work. This chat still uses its earlier connection. You can try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有切换成功，这个对话还在用原来的连接。可以再试一次。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切り替えできませんでした。このチャットは元の接続のままです。もう一度お試しください。"
+          }
+        }
+      }
+    },
     "Waiting for authorization…": {
       "localizations": {
         "en": {
@@ -64337,28 +64381,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "接続の切り替え結果を確認中…"
-          }
-        }
-      }
-    },
-    "Connection switch saved for your next message.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Connection switch saved for your next message."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "连接切换已保存，将在下一条消息时生效。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "接続の切り替えを保存しました。次のメッセージから反映されます。"
           }
         }
       }
@@ -149091,6 +149113,30 @@
         }
       }
     },
+    "No skills found": {
+      "comment": "Slash list: the chat's skill folders hold none, though the runtime may have others",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No skills found"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スキルが見つかりません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没找到技能"
+          }
+        }
+      }
+    },
     "No skills here": {
       "comment": "Slash list: this chat has no skills to offer",
       "extractionState": "manual",
@@ -221158,6 +221204,30 @@
           "stringUnit": {
             "state": "translated",
             "value": "Skills"
+          }
+        }
+      }
+    },
+    "Skills only work with Persona. Tap × next to “%@” to send this to Persona, or remove the skills.": {
+      "comment": "Persona conversation: Send refused because a picked skill would go straight to a task; the argument is the task's title as its chip over the box shows it",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skills only work with Persona. Tap × next to “%1$@” to send this to Persona, or remove the skills."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スキルはPersonaにだけ渡せます。「%1$@」の横の×をタップしてPersonaに送るか、スキルを外してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "技能只能交给 Persona 用。点任务「%1$@」旁的 × 改为发给 Persona，或者去掉技能。"
           }
         }
       }
@@ -317218,6 +317288,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "网页发布"
+          }
+        }
+      }
+    },
+    "External reviews [Integrations Module]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "External reviews"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外部レビュー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外部评审"
+          }
+        }
+      }
+    },
+    "Share a snapshot with reviewers and collect their comments. [Integrations Module]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Share a snapshot with reviewers and collect their comments."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スナップショットを共有して、レビュアーからコメントを集めます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "与评审人分享快照，收集他们的意见。"
           }
         }
       }

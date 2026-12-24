@@ -2110,7 +2110,12 @@ how it was answered: on a device, by an extension, with a credential that names 
 
 An extension's token is never shown a private card, one of the health space, or one whose space cannot be told, and a card's
 `resolution.values` (what was filled into its fields on the phone, such as a password) and the answering device's id and name in
-`answered_via` are left out (see "Never shown to extensions"). A page may then hold fewer cards than `limit` while the cursor still says there is more.
+`answered_via` are left out (see "Never shown to extensions"). A page may then hold fewer cards than `limit` while the cursor still
+says there is more. What names a to-do the extension is not shown is left out of a card as well, also when the to-do was deleted since:
+its `todo_id`, the to-dos its `tool_input` names by id, its `task_title`, and its `session_title` when a session without a title was
+given its to-do's. The `summary` of what the assistant asks about such a to-do itself, as before it deletes one, goes too. Other words
+on a card are its own. For a card kept before whose title it is was recorded, `session_title` is there only while the session still
+has it. While the to-dos cannot be read the answer is 503.
 
 #### Recommendations and who decided
 
@@ -2221,7 +2226,7 @@ extensions configured in `manager.json`, and `trust: owner` extensions included 
   whatever its fields are called (`routes.Unnamed`, `taskview.Names`): a field that holds the id of any other to-do is
   left out, or empty where the field is always there (a prerequisite's `todo_id`, a wait's `target`), and its title
   gives way to the words for a to-do that is not named ("Related to-do"), in a field and inside a sentence, the title
-  it had before and one a line cuts short included. An entry of a list that is about such a to-do is left out, unless
+  it had before, one a line cuts short and one written with other white space or in another Unicode form included. An entry of a list that is about such a to-do is left out, unless
   the list counts what a row waits for (`prerequisites`, `prerequisite_blockers`, `active_blockers`, a queue's
   `blockers`, a plan's `overlaps`): there it stays, with an empty id, so an empty `prerequisite_blockers` still means
   that the gate was passed. A row's own `title` and `notes` are the owner's words and are not reworded. A refusal
@@ -2230,7 +2235,12 @@ extensions configured in `manager.json`, and `trust: owner` extensions included 
   feeds, the replies to its own writes included, and for `todo.decision` and `leader.report`; an Inbox row keeps the
   message's own words, and what the manager writes beside it follows the rule. A line the manager writes into a chat
   about no single to-do is left out when it tells of such a to-do. A to-do that no longer exists is left out of the
-  fields that link a row to another to-do. Knowledge-base and space files are the owner's, read as they are kept. An
+  fields that link a row to another to-do. One that was deleted while the extension was not shown it stays unnamed
+  everywhere its id is, with the title beside the id: the manager keeps the ids of those deleted, never a title, for good
+  (`deleted_request_gates`; what names a to-do may outlive it for any time, so an id that was dropped would name it again).
+  Any deleted to-do is taken for one until its deletion is judged, a second or so later, as `todo.changed` is, and stays one when
+  it never is (one made and deleted within that second, or the manager stopped in it). A sentence that
+  has only the title a deleted to-do had, and no id, is not recognised. Knowledge-base and space files are the owner's, read as they are kept. An
   answer that names no such to-do leaves byte for byte as it was built. The list's `counts` are a device's, which
   count, as numbers, the to-dos it is not shown too. What told a to-do's history stays: a run's link keeps a directory
   in the
@@ -2244,6 +2254,20 @@ extensions configured in `manager.json`, and `trust: owner` extensions included 
   their rows filtered fail-closed by the same rule (hiding rows for hidden or untold to-dos, private or hidden-space
   cards and sessions, hidden routines and provider contributions, #12216).
   A manager from before #10941 lists such a to-do as any other, and the hub cannot tell which manager it relays to.
+- **The to-do of a session and of a card**: `GET /api/v1/sessions` in every form, `/sessions/{mid}/{sid}/info`, a chat's items,
+  `GET /api/v1/interactions`, the answer to a session an extension starts and the extension's socket name a to-do only when the
+  extension is shown it. That is a row's `todo`, `completed_todo` and `creation_id` and the `todo_id` of its `archive_source`, the
+  `task_id` of a session's info, a card's `todo_id` and the to-dos its `tool_input` names by id (`todo_id`, `id`, `ids`,
+  `todo_ids`), its `task_title`, its `session_title` when a session without a title was given its to-do's, and a task notice's
+  `todo_id`. The `summary` of a card the assistant words with the title of such a to-do goes as well. A row or card about any other
+  to-do reads as one on none, and the list's filters (`todo=`), counts, search and totals take it so. The manager says which may be
+  named, with each computer's list. One that may no longer be named is taken back as soon as what speaks against it is known, before
+  it is judged again; a new one is named once it is judged, usually in the list after the one that first has it. A change of that
+  alone sends the socket the list and the pending cards that read otherwise now, and a read with `since` has the rows it changed.
+  When one is taken back, or no row and no card of a computer names it any more, cursors given before answer `cursor_expired`. While
+  the manager is away, and until it has said so to a hub that just started, no to-do is named. What a session is called and where it
+  runs is its own: its title, its tab's and its space's name, its directory and its branch, a card's other words and a chat's are
+  what they are, also when they were named after its to-do.
 - **Inbox visibility boundaries (`inbox.read`, `inbox.write`)**: every extension-reachable Inbox route enforces the live
   `ai_visible` chat visibility boundary fail-closed (`503 inbox_unavailable` when configuration cannot be read; `404` on
   hidden items, hidden merged members, hidden rules, or hidden parents; `skipped` `reason: "missing"` on bulk routes; no-op
@@ -2531,6 +2555,7 @@ The way out is a shorter data directory (`PERSONA_HOME`) or manager directory (`
   - Handle each missing value independently. Older hosts may supply neither value, and older extensions can ignore both.
 - The first time it's used after the hub starts, it probes once: whether `bwrap` exists, whether it can create a network namespace, whether it can do the mounts a real start does (`/proc`, `/dev`, tmpfs for `/tmp` and `/run`, read-only remount of the root, running `true` once with temp directories as package / data / run directories), and whether `systemd-run --user --scope` works.
   In containers or on machines with restricted user namespaces, it can often create namespaces but can't mount `/proc`; that counts as no sandbox, and `why` says "bwrap can't set up the sandbox mounts: …".
+  A probe that was cut short (its deadline, 10 seconds for the `bwrap` checks and 10 more for `systemd-run`, or killed by SIGKILL or SIGTERM, as on a very busy machine) says nothing about the machine; any other signal, such as a seccomp filter's SIGSYS or a crash, is an answer of no. This includes `systemd-run`: only one that answers no lets extensions run without a scope. The extension stays stopped with `status: starting`, `sandbox.active: false` and a reason saying the check is being retried; the manager probes again after 2 seconds, then at doubling intervals up to 30 seconds, one probe for all that wait, and starts it in the sandbox once a probe succeeds, with an `assistant_pages` event when it contributes UI. A probe that answers no ends the retries with the refusal below. The manager's start, lists, details and settings changes wait at most half a second for a probe; a slower one goes on in the background and the extension waits for it in the same way.
 
 **macOS**: `sandbox-exec`, with a profile that allows by default, then denies all outbound network (allowing only the hub proxy's local port and unix sockets in its own run directory), denies all writes (allowing only the data directory, run directory and `/dev`),
 and denies reading the home directory (allowing only the package, data and run directories). There is no network namespace, so the proxy uses a local TCP port plus credentials; there are no resource limits. Tested on macOS 27.2 on 2026-11-05: writing data works, writing / reading the home directory doesn't,
@@ -6062,8 +6087,8 @@ Extensions contribute `events` to subscribe to things happening on the hub. Thes
 | Event | Parameters |
 | --- | --- |
 | `inbox.changed` | `id`, `source`, `kind`, `title`: new or updated Inbox item (if more than 50 items are stored at once, only the first 50 are sent; needs `inbox.read`) |
-| `agent.needs_you` | `machine_id`, `machine`, `session_id`, `interaction_id`, `kind`, `summary`: an Agent is waiting for your answer or approval (needs `agents.attention` or `agents.read`; never of a card it is not shown, "Never shown to extensions") |
-| `agent.finished` | `machine_id`, `machine`, `session_id`, `title`: an Agent finished (needs `agents.attention` or `agents.read`; never of a chat it is not shown) |
+| `agent.needs_you` | `machine_id`, `machine`, `session_id`, `interaction_id`, `kind`, `summary`: an Agent is waiting for your answer or approval (needs `agents.attention` or `agents.read`; never of a card it is not shown, "Never shown to extensions"); `summary` is empty when it is what the assistant asks about a to-do the extension is not shown, when the card is answered already, and when the assistant cannot tell within a few seconds |
+| `agent.finished` | `machine_id`, `machine`, `session_id`, `title`: an Agent finished (needs `agents.attention` or `agents.read`; never of a chat it is not shown); `title` is empty when it names a to-do the extension is not shown, also as the name of the chat, which `GET /api/v1/sessions` has, and when the assistant cannot tell within a few seconds |
 | `agent.changed` | `machine_id`, `session_id`, `ended?`: a chat's state changed, a card of it was raised or is over, or (`ended: true`) a turn of it just ended; it says nothing of what changed (needs `agents.read`; never of a chat or a card it is not shown; see "Agent changes") |
 | `todo.changed` | `id`, `title`, `thread?`, `responsible?`, `done?`, `supervisor?`, `kind?`, `what`: a to-do was created, deleted, or its title, whether it is done, its supervisor, its responsible party, or the thread it is bound to changed (needs `todos.read`, see below; never of a to-do it is not shown, "Never shown to extensions") |
 | `assistant.entries.changed` | `id`, `record_id`, `status`, `rulebook?`: an entry was marked wrong (`wrong`), or a managed rulebook write made one active (`active`) or retired one (`superseded`, `wrong`) with its `rulebook`; needs `assistant.entries.read` (see "Unified entries ledger", "Managed rulebooks") |
@@ -6705,6 +6730,34 @@ Other errors have only `message`, a human-readable sentence without secrets or m
 
 Use the official SDK for extensions ("Writing extensions: SDK, templates and command line" below); public extensions, including WeChat, use it too. `connector/serve`'s runner, which also accepts the standalone handshake, is left only for the connector conformance kit and tests.
 
+### Host pressure: `host.pressure`
+
+`host.pressure` (#39913) tells background work how busy the foreground of the manager's machine is, so a long pass can slow down or step aside before interactive work feels it. The program calls it with `{}` and gets one debounced grade:
+
+```json
+{"version": 1, "tier": "L1", "reasons": ["io_psi"], "retry_after_ms": 9000,
+ "sampled_at": "2026-01-02T03:04:05Z", "sampled_at_unix": 1767323045, "sampled_at_unix_ms": 1767323045000,
+ "foreground_known": true, "foreground_active": 0, "db_fg_waiting": 0, "db_fg_utilization": 0.2,
+ "db_saturated_delta": 0, "db_lock_contention_delta": 0, "io_some_avg10": 18.5, "io_full_avg10": 2.1,
+ "cpu_some_avg10": 3.0, "load_per_cpu": 0.4, "manager_mem_bytes": 268435456,
+ "manager_mem_soft_limit_bytes": 1073741824, "manager_mem_ratio": 0.25}
+```
+
+- **Tiers**: `L0` normal (run at your own pace), `L1` elevated (stretch the gaps between background steps), `L2` high (yield, and ask again after `retry_after_ms`, `0` at `L0`). `reasons` is never null; its stable strings name the signals behind the tier, highest first: `db_fg_wait`, `db_fg_util`, `db_pool_saturated`, `db_lock_contention`, `fg_active`, `io_psi`, `cpu_psi`, `load`, `mem_soft_limit`; `sampler_unavailable` means the process that answered runs no sampler (always `L0`). Ignore a reason you do not know.
+- **Readings** (flat, next to the tier; the shapes are `server/internal/extension/hostpressure/pressurewire`): active foreground knowledge requests, the foreground database pool's waiters and utilization (0–1), its saturation and lock-refusal counts since the previous sample (#39183), Linux PSI (`/proc/pressure/io`, `/proc/pressure/cpu`) avg10 percentages, the 1-minute load average per CPU, and the manager's live Go heap, its soft memory limit and their ratio ([profiling.md](../operations/profiling.md), "Memory guard"). Zero means the machine or process does not expose that signal; `foreground_known` says whether the foreground and database readings were read. They are counts and ratios only, no user data.
+- **Debounce**: each signal has an entry threshold and a lower hold threshold per tier, the same thresholds the knowledge-history import yields on. The tier rises after two consecutive samples (a foreground pool waiter raises `L2` at once), stays at least 10 seconds in `L1` and 15 in `L2`, and falls only after three consecutive lower samples. The built-in manager samples about once a second (`server/internal/extension/hostpressure`).
+- **No permission**: the extension host answers it itself, like `host.busy`, for every installed extension. It needs no scope in the manifest, and the answer is the same for everyone.
+- **Calling it and older hubs**: Go calls it raw and reads the outcome with `ext.ReadPressure`:
+
+  ```go
+  var p ext.Pressure
+  err := hub.Call(ctx, ext.MethodHostPressure, struct{}{}, &p)
+  p, err = ext.ReadPressure(p, err)
+  ```
+
+  A hub from before `host.pressure` answers `unknown_method`. `ReadPressure` makes that `L0` with reason `unsupported` and no error. Any other failure is `L0` plus the error. A tier the SDK does not know reads as `L0` with reason `unknown_tier`. All of this fails open, so a caller never holds back because the grade could not be read. A typed `Hub.HostPressure` wrapper waits for a second extension that reads host pressure (#39951). A program on a computer ("Programs running on computers") asks the node running it, which runs no sampler and answers `L0` with `sampler_unavailable`.
+- **Snapshot file for host jobs**: the same sampler replaces `~/.persona/.heavy-disk-pressure.json` about once a second while the built-in manager runs connected (a process that is not admitted, a superseded or refused one standing by, and a development update supervisor never sample, so only one process writes the file), so a job on the same machine (a scheduled backup of the runtime directory, say) can read the grade without credentials. It holds the same fields. Each write goes to an exclusively created temporary file in the same directory (named after the process id), set to `0600`, then renamed over the target. A reader opening it with `O_NOFOLLOW` therefore always finds a regular, single-link, `0600` file with one complete compact JSON line under 16 KiB. The file is not synced to disk. A `sampled_at_unix` more than a few seconds old means no signal: the manager stopped, or a standby process stopped its sampler. `PERSONA_HEAVY_DISK_PRESSURE` moves the file (an absolute path) or switches it off (`off`). Stopping the sampler removes its own temporary files (never another process's) and leaves the last snapshot to age ([runtime-layout.md](../operations/runtime-layout.md)).
+
 ## Programs running on computers (`node` section, #1830)
 
 The hub stores only desired state: if an extension is enabled, configured, selects this computer in `node.machines`, and has a program for its OS, it should run there (`extmgr/extension_nodes.go`),
@@ -6849,7 +6902,7 @@ and public extension programs use `ext` directly; the conformance kit and the hu
 | Package | Contents |
 | --- | --- |
 | `wire` | Generated types: manifest, protocol frames/error codes, `initialize`, `UIParams`, View/components, `ActionResult`… (do not edit manually) |
-| `ext` | Runtime: `ext.Main(ext.Program{…})` speaks the protocol over stdin/stdout (`initialize`, `ping`, `manifest`, `not_initialized` / `wrong_protocol` / `unknown_method` / `no_contribution`), dispatches calls by namespace to `Namespaces`; `UI` routes `ui.render` / `ui.action` by contribution id (empty action result redraws); `HTTP` serves on the hub-supplied socket (`/health` answered by SDK; when the hub closes stdin or sends SIGTERM, `Main` stops accepting connections and waits up to 5 seconds for the requests in flight before it returns); `Hub.Call` / `Notify` / `Badge` / `Invalidate` / `Busy` (`host.busy`); `Env()` accepts three sets of env names; `Init.Info()` accepts `extension` and legacy `plugin`; errors use `*ext.Error{Code, Message}`; system placements ("System-level placements"): widgets are `Page`s with `placement: widget`, identified by `UIRequest.Widget()` / `Family()`; `Shortcuts` routes `shortcut.run` by contribution id (`ShortcutRequest` has `Values`, returns `wire.ShortcutResult{Text, View}`); `Schedules` routes `schedule.run` by job contribution id (`ScheduleRunner func(context.Context, *Hub, wire.ScheduleRunParams) (wire.ScheduleRunResult, error)`, #13402, see "Scheduled jobs (#13402)"); `(*Init).On(point, id) bool` reports whether a contribution is active in `initialize.active` (true when an older host sent no active map), used to skip a switched-off `notification_categories` id before sending |
+| `ext` | Runtime: `ext.Main(ext.Program{…})` speaks the protocol over stdin/stdout (`initialize`, `ping`, `manifest`, `not_initialized` / `wrong_protocol` / `unknown_method` / `no_contribution`), dispatches calls by namespace to `Namespaces`; `UI` routes `ui.render` / `ui.action` by contribution id (empty action result redraws); `HTTP` serves on the hub-supplied socket (`/health` answered by SDK; when the hub closes stdin or sends SIGTERM, `Main` stops accepting connections and waits up to 5 seconds for the requests in flight before it returns); `Hub.Call` / `Notify` / `Badge` / `Invalidate` / `Busy` (`host.busy`); `ReadPressure` with `MethodHostPressure` reads `host.pressure` (fail-open `L0` on an older hub); `Env()` accepts three sets of env names; `Init.Info()` accepts `extension` and legacy `plugin`; errors use `*ext.Error{Code, Message}`; system placements ("System-level placements"): widgets are `Page`s with `placement: widget`, identified by `UIRequest.Widget()` / `Family()`; `Shortcuts` routes `shortcut.run` by contribution id (`ShortcutRequest` has `Values`, returns `wire.ShortcutResult{Text, View}`); `Schedules` routes `schedule.run` by job contribution id (`ScheduleRunner func(context.Context, *Hub, wire.ScheduleRunParams) (wire.ScheduleRunResult, error)`, #13402, see "Scheduled jobs (#13402)"); `(*Init).On(point, id) bool` reports whether a contribution is active in `initialize.active` (true when an older host sent no active map), used to skip a switched-off `notification_categories` id before sending |
 | `exttest` | Conformance checks in the extension's own `go test`: `exttest.Check(t, manifest, exttest.Serve(t, program))` (or `exttest.Program(t, path)` for a built program): handshake, error codes, snake_case, every `ui` contribution rendered in its slot (widgets once per `families` entry) with View checks (`schema/extension`, plus https, item/character counts and card limits), every shortcut called once through `shortcut.run` (empty values; may reject with text, not `unknown_method` / `no_contribution`), exit after stdin closes. `personad extension test` uses the hub's stricter checks (same as install/render validation) |
 
 ```go

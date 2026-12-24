@@ -397,10 +397,11 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     );
     const validCategories = new Set(Object.values(SETTINGS_CATEGORY_GROUPS).flat());
 
-    expect(WORKBENCH_REGIONS.length).toBe(53);
+    expect(WORKBENCH_REGIONS.length).toBe(54);
     for (const id of [
       "core/agents.launch-bar",
       "core/composer.trailing-actions",
+      "core/composer.draft-tools",
       "core/composer.attachments-menu",
       "core/conversation.checkpoint-fork",
       "core/conversation.background-drawer",
@@ -2297,11 +2298,12 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     const agentsRowEntries = [
       webEntry("core/agents.row-seen", "more"),
       webEntry("core/agents.row-promote-unread", "hidden"),
+      webEntry("core/agents.row-attach", "more"),
+      webEntry("core/agents.row-open-spatial", "more"),
+      webEntry("core/agents.row-open-split", "more"),
+      webEntry("core/agents.row-pin", "more"),
+      webEntry("core/agents.row-select", "hidden"),
       ...[
-        "core/agents.row-attach",
-        "core/agents.row-open-spatial",
-        "core/agents.row-open-split",
-        "core/agents.row-pin",
         "core/agents.row-rename",
         "core/agents.row-mute",
         "core/agents.row-hand-off",
@@ -2431,15 +2433,17 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // The leader timeline retirement (#35466) leaves 13 default-hidden controls; the
     // task outcomes settings row and core/message.background-activity (default hidden =
     // folded, #36137) each add one, core/message.add-to-outline (#38708) adds one,
-    // and core/files.touched-only and the chat header tag group each add one.
-    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("18");
+    // and core/files.touched-only, the chat header tag group, core/agents.row-select and draft preview each add one.
+    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("20");
     expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
-    // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, and Keep in Unread are all opt-in.
+    // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, Keep in Unread, and Select are all opt-in.
     expect(host.querySelector('[data-vis-btn="core/agents.row-promote-unread:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector('[data-vis-btn="core/agents.row-select:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/inbox.handoff-images:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.auto-rename:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/navigation.conversation-row-direction-badge:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/composer.follow-up-mode:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector('[data-vis-btn="core/composer.draft-preview:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.direction-handoff:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector(`[data-vis-btn="${CONVERSATION_CHAT_WIDTH}:hidden"]`)?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-default-hidden-badge="core/navigation.fullscreen"]')).not.toBeNull();

@@ -31,6 +31,15 @@ var (
 	ErrVisitorBusy       = errors.New("visitor isolation changed while the previous assistant process is busy")
 )
 
+// CodedGuestRefusal is err as the hub is answered: guest, the refusal of a guest on an agent whose built-in tools the node
+// cannot take away, has the code the hub tells it by.
+func CodedGuestRefusal(err, guest error) error {
+	if !errors.Is(err, guest) {
+		return err
+	}
+	return &rpc.Error{Code: "visitor_unsupported", Message: err.Error()}
+}
+
 type visitorCtxKey struct{}
 
 // WithVisitor marks ctx as carrying a hub-endorsed visitor session into runtime start/send helpers.
@@ -265,6 +274,30 @@ func RemoveClaudeTranscriptFiles(transcript, sessionID string) error {
 	return nil
 }
 
+// RuntimeEnv converts a process environment to the runtime wire format.
+func RuntimeEnv(entries []string) map[string]string {
+	env := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		if name, value, ok := strings.Cut(entry, "="); ok {
+			env[name] = value
+		}
+	}
+	return env
+}
+
+// GuestRuntimeEnv starts with only the operation guard and a clean PATH.
+// No owner skills, profiles, gate wrappers or proxy leases enter the worker.
+func GuestRuntimeEnv(dir, home string, guard func([]string, string) []string) map[string]string {
+	if dir == "" && home != "" {
+		dir = filepath.Join(home, ".persona")
+	}
+	env := RuntimeEnv(guard(nil, dir))
+	if _, ok := env["PATH"]; !ok {
+		env["PATH"] = cmp.Or(os.Getenv("PATH"), "/usr/bin:/bin")
+	}
+	return env
+}
+
 // ApplyGuestPolicyParams attaches guest_policy and guest_token (and optional assistant/mode/env) onto a runtime RPC map.
 func ApplyGuestPolicyParams(params map[string]any, token string, policy any, env map[string]string, forceDefaultMode bool) {
 	params["guest_token"] = token
@@ -394,11 +427,11 @@ func CheckAttestedGuestStart(attestedID string, attested bool, sessionID, permMo
 		if attestedID != sessionID {
 			clean(attestedID)
 		}
-		return errors.New("guest session failed isolation attestation")
+		return &rpc.Error{Code: "visitor_start_unconfirmed", Message: "guest session failed isolation attestation"}
 	}
 	if permMode != "" && permMode != "default" {
 		clean(sessionID)
-		return errors.New("guest session escalated permission mode")
+		return &rpc.Error{Code: "visitor_start_unconfirmed", Message: "guest session escalated permission mode"}
 	}
 	return nil
 }

@@ -5,11 +5,12 @@
 // - Supports all four scenarios (A: refactoring/slimming, B: P95 & noise band, C: ratio scope &
 //   definition migration + collaboration, D: independent business/freshness/collection status),
 //   three-state attribution, proactive supervisor guidance proposals, and four-way independent controls.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { t } from "../../../i18n";
 import { errorText } from "../../../lib/api";
 import { Button, IconButton, toast } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
+import { Tabs, TabPanel, type TabItem } from "../../../ui/Tabs";
 import {
   decideDirectionOkrProposal,
   fetchDirectionOkrBoard,
@@ -20,6 +21,7 @@ import {
   unmuteDirectionOkrGuidance,
   updateDirectionOkrControls,
   type OkrBoard,
+  type OkrCycleHistory,
   type OkrCyclePhase,
   type OkrCycleStatus,
   type OkrDecisionAction,
@@ -60,7 +62,15 @@ function phaseStatusLabel(phase: OkrCyclePhase, status: OkrCycleStatus): string 
   }
 }
 
-export function DirectionOkrSection({
+export function DirectionOkrSection(props: DirectionOkrSectionProps) {
+  // Every identity-scoped value (board, guidance, history, selected KR, forms and busy flags)
+  // belongs to this instance. Remounting on identity change clears it synchronously and makes
+  // all in-flight response guards fail, including old history finally blocks.
+  const identityKey = `${props.directionId}\u0000${props.manager ?? ""}\u0000${props.owner}`;
+  return <DirectionOkrSectionInner key={identityKey} {...props} />;
+}
+
+function DirectionOkrSectionInner({
   directionId,
   manager,
   owner,
@@ -70,13 +80,23 @@ export function DirectionOkrSection({
 }: DirectionOkrSectionProps) {
   const [board, setBoard] = useState<OkrBoard | null>(null);
   const [guidance, setGuidance] = useState<OkrGuidanceStatus | null>(null);
-  const [history, setHistory] = useState<OkrHistoryPage | null>(null);
-  const [historyLoaded, setHistoryLoaded] = useState(false);
+  const [historyResult, setHistoryResult] = useState<{
+    key: string;
+    page: OkrHistoryPage;
+  } | null>(null);
+  const [historyLoadedKey, setHistoryLoadedKey] = useState<string | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [archiveCycles, setArchiveCycles] = useState<OkrCycleHistory[]>([]);
+  const [archiveLoaded, setArchiveLoaded] = useState(false);
+  const [archiveLoading, setArchiveLoading] = useState(false);
+  const [historyRequested, setHistoryRequested] = useState(false);
+  const [archiveRequested, setArchiveRequested] = useState(false);
+  const [historyNonce, setHistoryNonce] = useState(0);
   const [loading, setLoading] = useState(true);
   const [unavailable, setUnavailable] = useState(false);
   const [loadError, setLoadError] = useState<unknown>(null);
 
+  const krTabsId = useId();
   const [selectedMetricId, setSelectedMetricId] = useState<string>("");
   const [timeWindow, setTimeWindow] = useState<OkrTimeWindow>("30d");
   const [controlsOpen, setControlsOpen] = useState(false);
@@ -85,17 +105,33 @@ export function DirectionOkrSection({
   const [localReload, setLocalReload] = useState(0);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
-  const mountedDirectionRef = useRef(directionId);
-  mountedDirectionRef.current = directionId;
-
+  const aliveRef = useRef(true);
   useEffect(() => {
-    setSelectedMetricId("");
-    setControlsOpen(false);
-    setHistory(null);
-    setHistoryLoaded(false);
-    setUnavailable(false);
-    setLoadError(null);
-  }, [directionId, manager, owner]);
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  const activeMetricBoard = useMemo(() => {
+    if (!board?.metrics.length) return null;
+    if (selectedMetricId) {
+      const match = board.metrics.find((m) => m.metric.id === selectedMetricId);
+      if (match) return match;
+    }
+    return board.metrics[0] ?? null;
+  }, [board, selectedMetricId]);
+
+  const activeSeries = useMemo(
+    () => (activeMetricBoard ? selectPrimarySeries(activeMetricBoard) : null),
+    [activeMetricBoard],
+  );
+  const cycleId = board?.cycle?.cycle.id ?? "";
+  const tenureId = board?.tenure_id ?? "";
+  const activeSeriesId = activeSeries?.series.id ?? "";
+  const detailKey = `${cycleId}\u0000${activeSeriesId}`;
+  const detailKeyRef = useRef(detailKey);
+  detailKeyRef.current = detailKey;
 
   useEffect(() => {
     const ac = new AbortController();
@@ -108,7 +144,7 @@ export function DirectionOkrSection({
       fetchDirectionOkrBoard(directionId, opts),
       fetchDirectionOkrGuidance(directionId, opts),
     ]).then(([boardRes, guidanceRes]) => {
-      if (ac.signal.aborted) return;
+      if (ac.signal.aborted || !aliveRef.current) return;
 
       if (boardRes.status === "rejected") {
         if (isOkrUnavailableError(boardRes.reason)) {
@@ -139,37 +175,145 @@ export function DirectionOkrSection({
   }, [directionId, manager, owner, refreshTick, localReload]);
 
   const reloadAll = useCallback(() => {
-    setHistoryLoaded(false);
+    if (!aliveRef.current) return;
+    setHistoryNonce((n) => n + 1);
     setLocalReload((n) => n + 1);
   }, []);
 
-  const loadHistory = useCallback(async () => {
-    if (historyLoading || !board) return;
-    setHistoryLoading(true);
-    try {
-      const cycleId = board.cycle?.cycle.id;
-      const page = await fetchDirectionOkrHistory(directionId, {
-        manager,
-        owner,
-        tenureId: board.tenure_id || undefined,
-        cycleId,
-        limit: 50,
-      });
-      if (mountedDirectionRef.current !== directionId) return;
-      setHistory(page);
-      setHistoryLoaded(true);
-    } catch {
-      // History is supplementary; avoid disruptive toasts on disclosure open.
-    } finally {
-      if (mountedDirectionRef.current === directionId) {
-        setHistoryLoading(false);
-      }
+  const requestHistory = useCallback(() => {
+    if (!aliveRef.current) return;
+    setHistoryRequested(true);
+    setArchiveRequested(true);
+    setHistoryNonce((n) => n + 1);
+  }, []);
+
+  // Current-cycle entries and evidence are always scoped to the selected primary series.
+  // Changing KR/series changes detailKey: the old page is hidden immediately, its request is
+  // aborted, and (once history has been requested) a new request is issued for the new series.
+  useEffect(() => {
+    if (!historyRequested) return;
+    const key = detailKey;
+    const seriesId = activeSeriesId;
+    const currentCycleId = cycleId;
+    const ac = new AbortController();
+    let cancelled = false;
+
+    setHistoryResult(null);
+    setHistoryLoadedKey(null);
+
+    if (!currentCycleId || !seriesId) {
+      setHistoryLoading(false);
+      setHistoryLoadedKey(key);
+      return () => {
+        cancelled = true;
+        ac.abort();
+      };
     }
-  }, [board, directionId, historyLoading, manager, owner]);
+
+    setHistoryLoading(true);
+    fetchDirectionOkrHistory(directionId, {
+      manager,
+      owner,
+      tenureId: tenureId || undefined,
+      cycleId: currentCycleId,
+      seriesId,
+      limit: 50,
+      signal: ac.signal,
+    })
+      .then((page) => {
+        if (
+          cancelled ||
+          ac.signal.aborted ||
+          !aliveRef.current ||
+          detailKeyRef.current !== key
+        ) {
+          return;
+        }
+        setHistoryResult({ key, page });
+        setHistoryLoadedKey(key);
+      })
+      .catch(() => {
+        // History is supplementary; avoid disruptive toasts on disclosure open.
+      })
+      .finally(() => {
+        if (
+          !cancelled &&
+          !ac.signal.aborted &&
+          aliveRef.current &&
+          detailKeyRef.current === key
+        ) {
+          setHistoryLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      ac.abort();
+    };
+  }, [
+    activeSeriesId,
+    cycleId,
+    directionId,
+    historyNonce,
+    historyRequested,
+    manager,
+    owner,
+    tenureId,
+  ]);
+
+  // Archived cycles are direction-level and deliberately NOT derived from the active-cycle
+  // detail response. This request has no cycle_id or series_id and follows cursors if needed.
+  useEffect(() => {
+    if (!archiveRequested) return;
+    const ac = new AbortController();
+    let cancelled = false;
+
+    setArchiveLoading(true);
+    setArchiveLoaded(false);
+
+    const load = async () => {
+      const cycles: OkrCycleHistory[] = [];
+      const seenCursors = new Set<string>();
+      let cursor: string | undefined;
+      try {
+        for (;;) {
+          const page = await fetchDirectionOkrHistory(directionId, {
+            manager,
+            owner,
+            tenureId: tenureId || undefined,
+            cursor,
+            limit: 50,
+            signal: ac.signal,
+          });
+          if (cancelled || ac.signal.aborted || !aliveRef.current) return;
+          cycles.push(...page.cycles);
+          const next = page.next_cursor;
+          if (!page.has_more || !next || seenCursors.has(next)) break;
+          seenCursors.add(next);
+          cursor = next;
+        }
+        if (cancelled || !aliveRef.current) return;
+        setArchiveCycles(cycles);
+        setArchiveLoaded(true);
+      } catch {
+        // Archived cycles are supplementary too; keep the disclosure recoverable.
+      } finally {
+        if (!cancelled && !ac.signal.aborted && aliveRef.current) {
+          setArchiveLoading(false);
+        }
+      }
+    };
+
+    void load();
+    return () => {
+      cancelled = true;
+      ac.abort();
+    };
+  }, [archiveRequested, directionId, historyNonce, manager, owner, tenureId]);
 
   const handleToggleControl = useCallback(
     async (key: OkrControlKey, value: boolean) => {
-      if (!board || !canWrite) return;
+      if (!board || !canWrite || !aliveRef.current) return;
       setBusyControl(key);
       try {
         const updated = await updateDirectionOkrControls(
@@ -181,6 +325,7 @@ export function DirectionOkrSection({
           },
           { manager, owner },
         );
+        if (!aliveRef.current) return;
         setBoard((prev) =>
           prev
             ? {
@@ -197,17 +342,18 @@ export function DirectionOkrSection({
         );
         toast(t("task-workspace.okr_controls_saved"), "ok");
       } catch (err) {
+        if (!aliveRef.current) return;
         toast(t("task-workspace.okr_action_failed", { error: errorText(err) }), "error");
         reloadAll();
       } finally {
-        setBusyControl(null);
+        if (aliveRef.current) setBusyControl(null);
       }
     },
     [board, canWrite, directionId, manager, owner, reloadAll],
   );
 
   const handleUnmute = useCallback(async () => {
-    if (!canWrite) return;
+    if (!canWrite || !aliveRef.current) return;
     setBusyControl("unmute");
     try {
       await unmuteDirectionOkrGuidance(
@@ -215,19 +361,21 @@ export function DirectionOkrSection({
         { tenure_id: board?.tenure_id || undefined },
         { manager, owner },
       );
+      if (!aliveRef.current) return;
       toast(t("task-workspace.okr_unmuted_toast"), "ok");
       reloadAll();
     } catch (err) {
+      if (!aliveRef.current) return;
       toast(t("task-workspace.okr_action_failed", { error: errorText(err) }), "error");
     } finally {
-      setBusyControl(null);
+      if (aliveRef.current) setBusyControl(null);
     }
   }, [board?.tenure_id, canWrite, directionId, manager, owner, reloadAll]);
 
   const handleDecide = useCallback(
-    async (action: OkrDecisionAction, feedback?: string) => {
+    async (action: OkrDecisionAction, feedback?: string): Promise<boolean> => {
       const proposal = guidance?.proposal;
-      if (!proposal || !canWrite) return;
+      if (!proposal || !canWrite || !aliveRef.current) return false;
       setBusyProposalAction(action);
       try {
         await decideDirectionOkrProposal(
@@ -242,6 +390,7 @@ export function DirectionOkrSection({
           },
           { manager, owner },
         );
+        if (!aliveRef.current) return false;
         const toastKey =
           action === "accept"
             ? "task-workspace.okr_toast_adopted"
@@ -252,11 +401,16 @@ export function DirectionOkrSection({
                 : "task-workspace.okr_toast_muted";
         toast(t(toastKey), "ok");
         reloadAll();
+        return true;
       } catch (err) {
+        if (!aliveRef.current) return false;
+        // Preserve an adjustment draft and its proposal exactly as typed. Other actions can
+        // safely refresh after a conflict or transient failure.
+        if (action !== "adjust") reloadAll();
         toast(t("task-workspace.okr_action_failed", { error: errorText(err) }), "error");
-        reloadAll();
+        return false;
       } finally {
-        setBusyProposalAction(null);
+        if (aliveRef.current) setBusyProposalAction(null);
       }
     },
     [board?.tenure_id, canWrite, directionId, guidance, manager, owner, reloadAll],
@@ -265,7 +419,7 @@ export function DirectionOkrSection({
   const handleRollover = useCallback(
     async (action: OkrRolloverAction, nextTitle?: string) => {
       const cycleSnap = board?.cycle;
-      if (!cycleSnap || !canWrite) return;
+      if (!cycleSnap || !canWrite || !aliveRef.current) return;
       setBusyProposalAction(action);
       try {
         const nowIso = new Date().toISOString();
@@ -297,42 +451,34 @@ export function DirectionOkrSection({
           },
           { manager, owner },
         );
+        if (!aliveRef.current) return;
         toast(t("task-workspace.okr_toast_rollover_done"), "ok");
         reloadAll();
       } catch (err) {
+        if (!aliveRef.current) return;
         toast(t("task-workspace.okr_action_failed", { error: errorText(err) }), "error");
         reloadAll();
       } finally {
-        setBusyProposalAction(null);
+        if (aliveRef.current) setBusyProposalAction(null);
       }
     },
     [board, canWrite, directionId, manager, owner, reloadAll],
   );
 
-  const activeMetricBoard = useMemo(() => {
-    if (!board?.metrics.length) return null;
-    if (selectedMetricId) {
-      const match = board.metrics.find((m) => m.metric.id === selectedMetricId);
-      if (match) return match;
-    }
-    return board.metrics[0] ?? null;
-  }, [board, selectedMetricId]);
-
-  const activeSeries = useMemo(
-    () => (activeMetricBoard ? selectPrimarySeries(activeMetricBoard) : null),
-    [activeMetricBoard],
-  );
+  const history = historyResult?.key === detailKey ? historyResult.page : null;
+  const currentHistoryLoaded = historyLoadedKey === detailKey;
 
   const disclosureEntries = useMemo(() => {
-    if (history?.entries?.length) return history.entries;
-    if (activeSeries?.recent_entries?.length) return activeSeries.recent_entries;
+    // A loaded detail page is already series-scoped. Before it arrives, only show the active
+    // series' own recent entries; direction-wide recent_changes may belong to another KR.
+    if (history) return history.entries ?? [];
+    if (activeSeries) return activeSeries.recent_entries ?? [];
     return board?.recent_changes ?? [];
-  }, [activeSeries, board?.recent_changes, history?.entries]);
+  }, [activeSeries, board?.recent_changes, history]);
 
   const pastCycles = useMemo(() => {
-    const activeCycleId = board?.cycle?.cycle.id;
-    return (history?.cycles ?? []).filter((c) => c.cycle.id !== activeCycleId);
-  }, [board?.cycle?.cycle.id, history?.cycles]);
+    return archiveCycles.filter((c) => c.cycle.id !== cycleId);
+  }, [archiveCycles, cycleId]);
 
   // Silent graceful degradation when host does not support OKR records or routes.
   if (unavailable) return null;
@@ -459,6 +605,18 @@ export function DirectionOkrSection({
     );
   }
 
+  const metricCard = activeMetricBoard && (
+    <OkrMetricCard
+      metricBoard={activeMetricBoard}
+      controls={board.controls}
+      evidence={history?.evidence ?? []}
+      timeWindow={timeWindow}
+      onSelectWindow={setTimeWindow}
+      onRefresh={reloadAll}
+      nowMs={nowMs}
+    />
+  );
+
   return (
     <section
       className="tw-okr-section"
@@ -547,49 +705,34 @@ export function DirectionOkrSection({
         />
       )}
 
-      {/* Multi-KR selector strip when a cycle tracks 2–4 key results */}
-      {board.metrics.length > 1 && (
-        <div
-          className="tw-okr-kr-strip"
-          role="tablist"
-          aria-label={t("task-workspace.okr_kr_list_label")}
-          data-testid="tw-okr-kr-strip"
-        >
-          {board.metrics.map((mb) => {
-            const primary = selectPrimarySeries(mb);
-            const selected = activeMetricBoard?.metric.id === mb.metric.id;
-            return (
-              <button
-                key={mb.metric.id}
-                type="button"
-                role="tab"
-                aria-selected={selected}
-                className="tw-okr-kr-tab"
-                data-testid={`tw-okr-kr-tab-${mb.metric.id}`}
-                onClick={() => setSelectedMetricId(mb.metric.id)}
-              >
-                <span className="truncate">{mb.metric.title}</span>
-                <span className="shrink-0 text-submeta text-ink-3 tabular-nums">
-                  {formatOkrPercent(primary?.progress_ratio, 0)}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      {/* Active Key Result detail + three-state attribution + SVG trend chart */}
-      {activeMetricBoard && (
-        <OkrMetricCard
-          metricBoard={activeMetricBoard}
-          controls={board.controls}
-          evidence={history?.evidence ?? []}
-          timeWindow={timeWindow}
-          onSelectWindow={setTimeWindow}
-          onRefresh={reloadAll}
-          nowMs={nowMs}
-        />
-      )}
+      {/* Multi-KR selector strip when a cycle tracks 2–4 key results + Active Key Result detail */}
+      {board.metrics.length > 1 && activeMetricBoard ? (
+        <>
+          <Tabs
+            idBase={krTabsId}
+            label={t("task-workspace.okr_kr_list_label")}
+            value={activeMetricBoard.metric.id}
+            onChange={setSelectedMetricId}
+            data-testid="tw-okr-kr-strip"
+            items={board.metrics.map((mb): TabItem<string> => {
+              const primary = selectPrimarySeries(mb);
+              return {
+                id: mb.metric.id,
+                label: mb.metric.title,
+                testId: `tw-okr-kr-tab-${mb.metric.id}`,
+                trailing: (
+                  <span className="shrink-0 text-submeta text-ink-3 tabular-nums">
+                    {formatOkrPercent(primary?.progress_ratio, 0)}
+                  </span>
+                ),
+              };
+            })}
+          />
+          <TabPanel idBase={krTabsId} id={activeMetricBoard.metric.id}>
+            {metricCard}
+          </TabPanel>
+        </>
+      ) : metricCard}
 
       {/* Collapsible recent changes & milestones */}
       {hasCycle && (
@@ -598,9 +741,11 @@ export function DirectionOkrSection({
           entries={disclosureEntries}
           evidence={history?.evidence ?? []}
           pastCycles={pastCycles}
-          historyLoaded={historyLoaded}
+          historyLoaded={currentHistoryLoaded}
           historyLoading={historyLoading}
-          onRequestHistory={loadHistory}
+          archiveLoaded={archiveLoaded}
+          archiveLoading={archiveLoading}
+          onRequestHistory={requestHistory}
         />
       )}
     </section>
