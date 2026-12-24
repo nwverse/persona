@@ -2754,10 +2754,10 @@ nonisolated struct APIClient: Sendable {
         var machineID: String?
         var sessionID: String?
         var notes: String?
-        var notesAt: Date?
+        var notesAt: String?
 
         init(id: String, name: String? = nil, ended: Bool? = nil, external: Bool? = nil,
-             machineID: String? = nil, sessionID: String? = nil, notes: String? = nil, notesAt: Date? = nil) {
+             machineID: String? = nil, sessionID: String? = nil, notes: String? = nil, notesAt: String? = nil) {
             self.id = id
             self.name = name
             self.ended = ended
@@ -2777,7 +2777,8 @@ nonisolated struct APIClient: Sendable {
             machineID = (try? c.decodeIfPresent(String.self, forKey: .machineID)) ?? nil
             sessionID = (try? c.decodeIfPresent(String.self, forKey: .sessionID)) ?? nil
             notes = (try? c.decodeIfPresent(String.self, forKey: .notes)) ?? nil
-            notesAt = (try? c.decodeIfPresent(Date.self, forKey: .notesAt)) ?? nil
+            let rawNotesAt: String? = (try? c.decodeIfPresent(String.self, forKey: .notesAt)) ?? nil
+            notesAt = rawNotesAt?.isEmpty == false ? rawNotesAt : nil
         }
 
         private enum CodingKeys: String, CodingKey {

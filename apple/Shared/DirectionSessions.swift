@@ -68,19 +68,20 @@ nonisolated struct DirectionFilingAnswer: Decodable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey { case direction, previous, changed }
 }
 
-/// `GET /api/v1/assistant/directions/{id}`: its name, whether it has ended, standing notes and revision timestamp,
-/// the sessions placed in it (quiet ones too) and whether those could be read.
+/// `GET /api/v1/assistant/directions/{id}`: its name, whether it has ended, standing notes and raw RFC 3339 revision
+/// timestamp (preserved verbatim as a string so millisecond precision survives CAS round-trips), the sessions placed
+/// in it (quiet ones too) and whether those could be read.
 nonisolated struct DirectionRead: Decodable, Hashable, Sendable {
     var id: String
     var name: String
     var endedAt: Date?
     var notes: String
-    var notesAt: Date?
+    var notesAt: String?
     var sessions: [DirectionTree.FiledSession]
     /// What places sessions could not be read: `sessions` is empty rather than partial.
     var sessionsUnavailable: Bool
 
-    init(id: String, name: String = "", endedAt: Date? = nil, notes: String = "", notesAt: Date? = nil,
+    init(id: String, name: String = "", endedAt: Date? = nil, notes: String = "", notesAt: String? = nil,
          sessions: [DirectionTree.FiledSession] = [], sessionsUnavailable: Bool = false) {
         self.id = id
         self.name = name
@@ -97,7 +98,8 @@ nonisolated struct DirectionRead: Decodable, Hashable, Sendable {
         name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
         endedAt = try? c.decodeIfPresent(Date.self, forKey: .endedAt)
         notes = (try? c.decodeIfPresent(String.self, forKey: .notes)) ?? ""
-        notesAt = try? c.decodeIfPresent(Date.self, forKey: .notesAt)
+        let rawNotesAt: String? = (try? c.decodeIfPresent(String.self, forKey: .notesAt)) ?? nil
+        notesAt = rawNotesAt?.isEmpty == false ? rawNotesAt : nil
         sessions = (try? c.decodeIfPresent([DirectionTree.FiledSession].self, forKey: .sessions)) ?? []
         sessionsUnavailable = (try? c.decodeIfPresent(Bool.self, forKey: .sessionsUnavailable)) ?? false
     }
@@ -109,14 +111,15 @@ nonisolated struct DirectionRead: Decodable, Hashable, Sendable {
 }
 
 /// Result of `GET /api/v1/assistant/directions/{id}` or `PUT /api/v1/assistant/directions/{id}/notes` for standing notes.
+/// Keeps `notes_at` as the raw RFC 3339 wire string so millisecond precision is preserved for CAS writes.
 nonisolated struct DirectionNotesResult: Decodable, Hashable, Sendable {
     static let maxCharacters = 4000
     static let conflictCode = "notes_changed"
 
     var notes: String
-    var notesAt: Date?
+    var notesAt: String?
 
-    init(notes: String = "", notesAt: Date? = nil) {
+    init(notes: String = "", notesAt: String? = nil) {
         self.notes = notes
         self.notesAt = notesAt
     }
@@ -124,7 +127,8 @@ nonisolated struct DirectionNotesResult: Decodable, Hashable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         notes = (try? c.decodeIfPresent(String.self, forKey: .notes)) ?? ""
-        notesAt = try? c.decodeIfPresent(Date.self, forKey: .notesAt)
+        let rawNotesAt: String? = (try? c.decodeIfPresent(String.self, forKey: .notesAt)) ?? nil
+        notesAt = rawNotesAt?.isEmpty == false ? rawNotesAt : nil
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -133,18 +137,19 @@ nonisolated struct DirectionNotesResult: Decodable, Hashable, Sendable {
     }
 }
 
-/// Payload sent to `PUT /api/v1/assistant/directions/{id}/notes`. Includes `notes_at` (as RFC 3339 or explicit `null`
-/// when `includeExpectedRevision` is true) so concurrent edits return 409 `notes_changed` instead of silently overwriting.
+/// Payload sent to `PUT /api/v1/assistant/directions/{id}/notes`. Includes `notes_at` (as the raw RFC 3339 string or
+/// explicit `null` when `includeExpectedRevision` is true) so concurrent edits return 409 `notes_changed` instead of
+/// silently overwriting, without truncating fractional seconds.
 nonisolated struct DirectionNotesWriteBody: Encodable, Sendable {
     var notes: String
-    var notesAt: Date?
+    var notesAt: String?
     var includeExpectedRevision: Bool
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(notes, forKey: .notes)
         if includeExpectedRevision {
-            if let notesAt {
+            if let notesAt, !notesAt.isEmpty {
                 try c.encode(notesAt, forKey: .notesAt)
             } else {
                 try c.encodeNil(forKey: .notesAt)
@@ -162,7 +167,7 @@ nonisolated struct DirectionNotesWriteBody: Encodable, Sendable {
 nonisolated struct DirectionNotesConflict: Error, Equatable, Sendable {
     var message: String
     var serverNotes: String
-    var serverNotesAt: Date?
+    var serverNotesAt: String?
 
     static func parse(from error: APIError) -> DirectionNotesConflict? {
         guard error.status == 409, error.code == DirectionNotesResult.conflictCode else { return nil }
@@ -225,7 +230,7 @@ nonisolated struct ConversationNotesEntry: Identifiable, Hashable, Sendable {
     var isPinned: Bool
     var isDirection: Bool
     var notes: String
-    var notesAt: Date?
+    var notesAt: String?
 }
 
 nonisolated enum ConversationNotesLogic {
@@ -363,7 +368,7 @@ extension APIClient {
     func saveDirectionNotes(
         _ id: String,
         notes: String,
-        expectedAt: Date? = nil,
+        expectedAt: String? = nil,
         includeExpectedRevision: Bool = true
     ) async throws -> DirectionNotesResult {
         let path = "/api/v1/assistant/directions/\(Self.directionPathSegment(id))/notes"

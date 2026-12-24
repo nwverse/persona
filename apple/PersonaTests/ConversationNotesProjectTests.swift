@@ -67,20 +67,20 @@ struct ConversationNotesProjectTests {
         #expect(empty.notes == "")
         #expect(empty.notesAt == nil)
 
-        // First write sends explicit `"notes_at":null` and returns saved notes + timestamp.
+        // First write sends explicit `"notes_at":null` and returns saved notes + timestamp verbatim.
         let savedAt = "2026-12-25T10:00:00.123Z"
         hub.on("PUT", "/api/v1/assistant/directions/side-1/notes",
                json: #"{"notes":"Keep replies concise.","notes_at":"\#(savedAt)"}"#)
         let saved = try await hub.client.saveDirectionNotes("side-1", notes: "Keep replies concise.", expectedAt: nil)
         #expect(saved.notes == "Keep replies concise.")
-        #expect(saved.notesAt != nil)
+        #expect(saved.notesAt == savedAt)
         let firstBody = try #require(hub.sent("PUT", "/api/v1/assistant/directions/side-1/notes").first?.body)
         let firstJSON = try #require(try JSONSerialization.jsonObject(with: firstBody) as? [String: Any])
         #expect(firstJSON["notes"] as? String == "Keep replies concise.")
         #expect(firstJSON["notes_at"] is NSNull)
 
-        // Concurrent edit returns 409 notes_changed -> parsed into DirectionNotesConflict.
-        let serverAt = "2026-12-25T10:05:00.000Z"
+        // Concurrent edit returns 409 notes_changed -> parsed into DirectionNotesConflict with raw server notes_at.
+        let serverAt = "2026-12-25T10:05:00.456Z"
         let conflictBody = Data(#"{"code":"notes_changed","error":"Notes changed elsewhere","notes":"Remote text","notes_at":"\#(serverAt)"}"#.utf8)
         hub.on("PUT", "/api/v1/assistant/directions/side-1/notes") { _ in
             throw APIError(
@@ -96,8 +96,79 @@ struct ConversationNotesProjectTests {
         } catch let conflict as DirectionNotesConflict {
             #expect(conflict.message == "Notes changed elsewhere")
             #expect(conflict.serverNotes == "Remote text")
-            #expect(conflict.serverNotesAt != nil)
+            #expect(conflict.serverNotesAt == serverAt)
         }
+        let secondBody = try #require(hub.sent("PUT", "/api/v1/assistant/directions/side-1/notes").last?.body)
+        let secondJSON = try #require(try JSONSerialization.jsonObject(with: secondBody) as? [String: Any])
+        #expect(secondJSON["notes_at"] as? String == savedAt)
+    }
+
+    @Test func directionNotesWriteBodyPreservesMillisecondPrecisionForCAS() throws {
+        let timestamp = "2026-12-24T10:15:30.123Z"
+        let body = DirectionNotesWriteBody(notes: "Preserve ms", notesAt: timestamp, includeExpectedRevision: true)
+        let data = try JSON.encoder.encode(body)
+        let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(json["notes"] as? String == "Preserve ms")
+        #expect(json["notes_at"] as? String == timestamp)
+
+        let nilBody = DirectionNotesWriteBody(notes: "First write", notesAt: nil, includeExpectedRevision: true)
+        let nilData = try JSON.encoder.encode(nilBody)
+        let nilJSON = try #require(try JSONSerialization.jsonObject(with: nilData) as? [String: Any])
+        #expect(nilJSON["notes_at"] is NSNull)
+    }
+
+    @Test func retryingFailedProjectLoadPreservesUnsavedDraftNotesAndActiveConflict() async throws {
+        let hub = FakeHub()
+        let initialAt = "2026-12-24T10:15:30.123Z"
+        let conflictAt = "2026-12-24T10:16:45.789Z"
+        hub.on("GET", "/api/v1/assistant/directions/chat-retry",
+               json: #"{"id":"chat-retry","name":"Ops","notes":"Saved v1","notes_at":"\#(initialAt)","sessions":[]}"#)
+        hub.on("GET", "/api/v1/assistant/conversations/chat-retry/project") { _ in
+            throw APIError(status: 503, message: "Temporary outage")
+        }
+        hub.on("GET", "/api/v1/kb/projects",
+               json: #"{"items":[{"kind":"projects","id":"ops","name":"Ops"}]}"#)
+
+        let model = ConversationNotesProjectModel()
+        await model.load(conversationID: "chat-retry", api: hub.client)
+        #expect(model.notesStatus == .ready)
+        #expect(model.baselineNotes == "Saved v1")
+        #expect(model.baseNotesAt == initialAt)
+        if case .failed = model.projectStatus {
+            // expected initial project failure
+        } else {
+            Issue.record("Expected projectStatus to be .failed, got \(model.projectStatus)")
+        }
+
+        // User edits standing notes and hits a 409 notes_changed conflict.
+        model.draftNotes = "Unsaved local draft"
+        let conflictBody = Data(#"{"code":"notes_changed","error":"Updated elsewhere","notes":"Remote v2","notes_at":"\#(conflictAt)"}"#.utf8)
+        hub.on("PUT", "/api/v1/assistant/directions/chat-retry/notes") { _ in
+            throw APIError(status: 409, message: "Updated elsewhere", fields: ["code": "notes_changed"], rawBody: conflictBody)
+        }
+        #expect(await model.saveNotes() == false)
+        #expect(model.draftNotes == "Unsaved local draft")
+        #expect(model.notesConflict?.serverNotes == "Remote v2")
+        #expect(model.notesConflict?.serverNotesAt == conflictAt)
+
+        // Now project endpoint recovers and user taps Retry on the project section.
+        hub.on("GET", "/api/v1/assistant/conversations/chat-retry/project",
+               json: #"{"conversation_id":"chat-retry","project":"ops","name":"Ops"}"#)
+        let notesGetsBeforeRetry = hub.sent("GET", "/api/v1/assistant/directions/chat-retry").count
+        await model.retryProject(conversationID: "chat-retry", api: hub.client)
+
+        #expect(model.projectStatus == .ready)
+        #expect(model.projectView?.project == "ops")
+        #expect(model.draftNotes == "Unsaved local draft")
+        #expect(model.notesConflict?.serverNotes == "Remote v2")
+        #expect(model.notesConflict?.serverNotesAt == conflictAt)
+        #expect(hub.sent("GET", "/api/v1/assistant/directions/chat-retry").count == notesGetsBeforeRetry)
+
+        // Forced reload while dirty/conflicted must also preserve draftNotes and notesConflict.
+        await model.load(conversationID: "chat-retry", api: hub.client, force: true)
+        #expect(model.draftNotes == "Unsaved local draft")
+        #expect(model.notesConflict?.serverNotes == "Remote v2")
+        #expect(model.notesConflict?.serverNotesAt == conflictAt)
     }
 
     @Test func modelLoadsSavesRecoversConflictAndBindsProject() async throws {

@@ -23,7 +23,7 @@ import SwiftUI
     private(set) var conversationID: String = ""
     private(set) var notesStatus: NotesStatus = .idle
     private(set) var baselineNotes: String = ""
-    private(set) var baseNotesAt: Date?
+    private(set) var baseNotesAt: String?
     var draftNotes: String = ""
     private(set) var savingNotes = false
     private(set) var notesError: String?
@@ -80,28 +80,76 @@ import SwiftUI
         return out
     }
 
+    private static func scopeKey(conversationID: String, api: APIClient?) -> String {
+        "\(conversationID)|\(api?.group ?? "")|\(api?.managerID ?? api?.shownManager ?? "")"
+    }
+
     /// Loads standing notes and knowledge-base project binding for `conversationID`.
     /// Safe to call repeatedly from `.task(id:)`: skips redundant loads for the same conversation and scope.
+    /// Forced reloads for the same conversation preserve unsaved `draftNotes` and any active `notesConflict`.
     func load(conversationID: String, api: APIClient?, force: Bool = false) async {
-        let scopeKey = "\(conversationID)|\(api?.group ?? "")|\(api?.managerID ?? api?.shownManager ?? "")"
-        if !force, loadedScopeKey == scopeKey, notesStatus == .ready { return }
+        let scopeKey = Self.scopeKey(conversationID: conversationID, api: api)
+        let sameScope = loadedScopeKey == scopeKey
+        if !force, sameScope, notesStatus == .ready { return }
+        let preserveNotesDraft = sameScope && (isNotesDirty || notesConflict != nil)
         self.conversationID = conversationID
         self.requestAPI = api
         self.loadedScopeKey = scopeKey
-        notesError = nil
-        notesConflict = nil
         projectError = nil
+        if !preserveNotesDraft {
+            notesError = nil
+            notesConflict = nil
+        }
         guard let api else {
-            notesStatus = .failed(String(localized: "Can't reach the hub"))
+            if !preserveNotesDraft {
+                notesStatus = .failed(String(localized: "Can't reach the hub"))
+            }
             projectStatus = .unavailable
             return
         }
-        notesStatus = .loading
         projectStatus = .loading
+        if preserveNotesDraft {
+            await loadProject(id: conversationID, api: api, scopeKey: scopeKey)
+        } else {
+            notesStatus = .loading
+            async let notesTask: Void = loadNotes(id: conversationID, api: api, scopeKey: scopeKey)
+            async let projectTask: Void = loadProject(id: conversationID, api: api, scopeKey: scopeKey)
+            _ = await (notesTask, projectTask)
+        }
+    }
 
-        async let notesTask: Void = loadNotes(id: conversationID, api: api, scopeKey: scopeKey)
-        async let projectTask: Void = loadProject(id: conversationID, api: api, scopeKey: scopeKey)
-        _ = await (notesTask, projectTask)
+    /// Retries loading standing notes only, leaving project state untouched and preserving unsaved edits/conflicts.
+    func retryNotes(conversationID: String, api: APIClient?) async {
+        let scopeKey = Self.scopeKey(conversationID: conversationID, api: api)
+        let sameScope = loadedScopeKey == scopeKey
+        self.conversationID = conversationID
+        self.requestAPI = api
+        self.loadedScopeKey = scopeKey
+        if sameScope && (isNotesDirty || notesConflict != nil) { return }
+        notesError = nil
+        notesConflict = nil
+        guard let api else {
+            notesStatus = .failed(String(localized: "Can't reach the hub"))
+            return
+        }
+        notesStatus = .loading
+        await loadNotes(id: conversationID, api: api, scopeKey: scopeKey)
+    }
+
+    /// Retries loading the conversation's knowledge-base project binding and choices only,
+    /// without touching standing notes, unsaved `draftNotes`, or any active `notesConflict`.
+    func retryProject(conversationID: String, api: APIClient?) async {
+        let scopeKey = Self.scopeKey(conversationID: conversationID, api: api)
+        self.conversationID = conversationID
+        self.requestAPI = api
+        self.loadedScopeKey = scopeKey
+        projectError = nil
+        guard let api else {
+            projectStatus = .unavailable
+            return
+        }
+        projectStatus = .loading
+        await loadProject(id: conversationID, api: api, scopeKey: scopeKey)
     }
 
     private func loadNotes(id: String, api: APIClient, scopeKey: String) async {
@@ -144,9 +192,9 @@ import SwiftUI
     }
 
     /// Saves `draftNotes` via `PUT /api/v1/assistant/directions/{id}/notes`.
-    /// When `overrideExpectedAt` is provided (conflict overwrite), sends the server's latest revision timestamp.
+    /// When `overrideExpectedAt` is provided (conflict overwrite), sends the server's latest revision timestamp verbatim.
     @discardableResult
-    func saveNotes(overrideExpectedAt: Date?? = nil) async -> Bool {
+    func saveNotes(overrideExpectedAt: String?? = nil) async -> Bool {
         guard let api = requestAPI, !conversationID.isEmpty, !savingNotes, !isNotesTooLong else { return false }
         let expected = overrideExpectedAt ?? baseNotesAt
         let value = draftNotes
@@ -312,7 +360,7 @@ struct ConversationNotesProjectSection: View {
                     .font(Theme.Font.caption)
                     .foregroundStyle(Theme.danger)
                 Button {
-                    retry()
+                    retry(notesOnly: true)
                 } label: {
                     Text("Retry").lineLimit(1)
                 }
@@ -442,7 +490,7 @@ struct ConversationNotesProjectSection: View {
                     .font(Theme.Font.caption)
                     .foregroundStyle(Theme.danger)
                 Button {
-                    retry()
+                    retry(projectOnly: true)
                 } label: {
                     Text("Retry").lineLimit(1)
                 }
@@ -555,8 +603,16 @@ struct ConversationNotesProjectSection: View {
         projectExpanded.toggle()
     }
 
-    private func retry() {
-        Task { await editor.load(conversationID: key.sessionID, api: requestAPI, force: true) }
+    private func retry(notesOnly: Bool = false, projectOnly: Bool = false) {
+        Task {
+            if projectOnly {
+                await editor.retryProject(conversationID: key.sessionID, api: requestAPI)
+            } else if notesOnly {
+                await editor.retryNotes(conversationID: key.sessionID, api: requestAPI)
+            } else {
+                await editor.load(conversationID: key.sessionID, api: requestAPI, force: true)
+            }
+        }
     }
 
     private func restore() {
