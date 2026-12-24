@@ -72,14 +72,20 @@ func (m *Manager) AutoJoinExternal(
 	}
 
 	// 2. Single-bot-per-meeting arbitration before touching Feishu APIs.
-	if holderBotID, holderMeetingID, holderRec, held := m.meetingHolder(meetingNo); held {
-		if eventKey != "" {
+	// Only persist event_key when the meeting is confirmed active (not merely mid-join),
+	// so a concurrent join failure never suppresses legitimate retries of another event_key.
+	if holderBotID, holderMeetingID, holderRec, active, held := m.meetingHolder(meetingNo); held {
+		if active && eventKey != "" {
 			m.recordExternalEvent(eventKey, now)
+		}
+		reason := fmt.Sprintf("meeting %s is already attended by bot %q", meetingNo, holderBotID)
+		if !active {
+			reason = fmt.Sprintf("meeting %s is currently being joined by bot %q", meetingNo, holderBotID)
 		}
 		res := ExternalAutoJoinResult{
 			Joined:    false,
 			Status:    "already_joined",
-			Reason:    fmt.Sprintf("meeting %s is already attended by bot %q", meetingNo, holderBotID),
+			Reason:    reason,
 			BotID:     holderBotID,
 			MeetingID: holderMeetingID,
 		}
@@ -238,15 +244,19 @@ func (m *Manager) attemptExternalJoin(
 	}
 
 	// If another goroutine won single-bot arbitration for this meeting while we were preparing,
-	// report already_joined and record event_key because this extension holds the meeting.
-	if holderBotID, holderMeetingID, holderRec, held := m.meetingHolder(meetingNo); held {
-		if eventKey != "" {
+	// report already_joined; record event_key only if that holder is already active in the meeting.
+	if holderBotID, holderMeetingID, holderRec, active, held := m.meetingHolder(meetingNo); held {
+		if active && eventKey != "" {
 			m.recordExternalEvent(eventKey, now)
+		}
+		reason := fmt.Sprintf("meeting %s is already attended by bot %q", meetingNo, holderBotID)
+		if !active {
+			reason = fmt.Sprintf("meeting %s is currently being joined by bot %q", meetingNo, holderBotID)
 		}
 		res := ExternalAutoJoinResult{
 			Joined:    false,
 			Status:    "already_joined",
-			Reason:    fmt.Sprintf("meeting %s is already attended by bot %q", meetingNo, holderBotID),
+			Reason:    reason,
 			BotID:     holderBotID,
 			MeetingID: holderMeetingID,
 		}
@@ -284,17 +294,17 @@ func isNonRetryableJoinConflict(err error) bool {
 	return false
 }
 
-func (m *Manager) meetingHolder(meetingNo string) (botID string, meetingID string, rec *store.MeetingRecord, held bool) {
+func (m *Manager) meetingHolder(meetingNo string) (botID string, meetingID string, rec *store.MeetingRecord, active bool, held bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if holder := m.activeByMeeting[meetingNo]; holder != nil {
 		cp := holder.record
-		return holder.bot.ID, holder.record.MeetingID, &cp, true
+		return holder.bot.ID, holder.record.MeetingID, &cp, true, true
 	}
 	if holderBot, joining := m.joiningByMeeting[meetingNo]; joining {
-		return holderBot, "", nil, true
+		return holderBot, "", nil, false, true
 	}
-	return "", "", nil, false
+	return "", "", nil, false, false
 }
 
 // claimOrDetectDuplicateExternalEvent returns true if eventKey is already processed
