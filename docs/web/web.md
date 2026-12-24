@@ -501,6 +501,55 @@ with Vite's own Oxc `minify` (no `esbuild`), and `e2e/agent-sharing-fixture.mjs`
 `startup-preload` names its first-screen files only once the bundle is cut, so it reads Rollup's and Rolldown's output
 alike; its checks and budgets are unchanged.
 
+### The first screen's stylesheet
+
+`src/styles.css` builds into one file with the rules of every page. On the main conversation's address the page first
+links only a part of it, `assets/first-screen-<hash>.css`: the rules for what is drawn before the rest of the words are
+in. The whole file takes that part's place afterwards. Any other address links the whole file from the start: it draws a
+page that loads on demand, which needs those rules at once. Everything here happens in the build; the dev server serves
+one stylesheet.
+
+- **Which one is linked** (`preloadScript` and `stylesheetScript` in `src/startup-preload.ts`). The inline script at the
+  top of `<head>` reads the address by the rule of `isMainConversationAddress` (`src/lib/first-screen-gate.ts`) and starts
+  the download. A second one writes the link where it always stood, so the order of the page's styles stays the same.
+  `FIRST_SCREEN_BUDGET` counts the part: it measures the main conversation's first screen.
+
+- **What the part holds** (`src/first-screen-css.ts`). Every rule but those that need a class that none of the code
+  running before then names: the first screen's chunks, the main conversation's early entries, `main.tsx`'s own lazy
+  imports, the Markdown worker (its HTML carries classes), `index.html`, and the frames of the side panel and the search
+  dialog, which open with the part when the whole file cannot be had. A class inside `:not()`, `:is()`, `:where()` or
+  `:has()` never leaves a rule out. Keyframes, custom properties and rules without a class always stay.
+- **When the whole file comes** (`src/lib/rest-styles.ts`). With the rest of the client catalog (`i18nRest` in
+  `src/i18n/index.ts`): after the main conversation's first messages, or at the first click or key. The page of an
+  address (`routes` or `page` in `src/lib/lazy-page.ts`) waits for it, so it is not drawn without its rules. A piece of
+  the drawn page or a dialog waits up to 3 seconds once its words are in, then goes on with the part. Until the whole
+  file applies, the part stays in the page. So a new page of an address that the conversation can open must name its
+  `routes`, or say `page: true`; one that is also drawn beside the conversation says `page: false`. Sign-in, a report
+  opened from a chat and the small pages of `src/views/TodosSplitGate.tsx` do not wait: the part has nearly every rule
+  they draw with, so they open even when the file cannot be had.
+- **The order of the rules does not change.** The whole file is the same bytes as before the split. It goes right after
+  the part, before the stylesheets that lazy pages add, and the part leaves once it applies. Vite's loader would append it
+  after them, so the build takes it out of the lazy chunks' lists of files to load.
+- **When it does not come**, the drawn conversation stays: the part has every rule of the first screen, and nothing the
+  conversation draws waits longer than the 3 seconds above. The browser does the downloading: a failed file is asked for
+  again after 30 seconds, or by the next page that needs it, and a request that nothing answers is left to the browser,
+  as for any other file. A page that needs the file fails as when its own script is gone (`src/lib/chunk-recovery.ts`):
+  the page reloads once by itself, at its own address, which links the whole file from the start, and shows **This page
+  didn't load** when it fails again. Until the file is in, what the conversation, a side panel or a dialog loads later
+  can lack some rules: a few spacings mostly, but an extension's graph stays blank until then. Tests:
+  `src/views/missing-styles.test.tsx`.
+
+A class name put together at run time (`` `mark-${kind}` ``) is in no code as a whole, so its rules would be missing
+until the whole file is in. Write class names whole, as Tailwind needs anyway.
+
+A cold visit to the main conversation downloads the part's rules twice, about 26 KB more in brotli, after its first
+messages. The second file is not cut down to the rules the first one lacks: rules with equal weight are decided by their
+order, so the part's rules that must win over a later-loaded one would have to be found and repeated, and the result
+would no longer be the stylesheet that was tested. The offline shell keeps both files, since `index.html` names them. On
+a navigation the service worker leaves the whole file to the page for up to 15 seconds (`laterIn` and `broughtByPage` in
+`src/lib/`), so it does not download beside the first screen after a deploy. A worker that installs (a first visit, or a
+new `sw.js`) fetches both at once.
+
 ## Subpaths (#2563)
 
 The hub often does not get its own port but sits under a subpath of an existing site: a reverse proxy strips the prefix from `https://<domain>/<prefix>/` and forwards to the hub's plaintext port,

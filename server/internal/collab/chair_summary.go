@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/collabwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -17,9 +16,6 @@ import (
 
 // ErrNoChair is a summary asked of a run that has no chair to write it.
 var ErrNoChair = errors.New("collab: the run has no chair")
-
-// summaryWait bounds how long the chair may take over a summary.
-const summaryWait = 10 * time.Minute
 
 // PostChairSummary appends text as the chair's summary of runID, without changing the run.
 func (e *Engine) PostChairSummary(ctx context.Context, groupID collabwire.GroupID, runID collabwire.GroupRunID, chairID collabwire.ParticipantID, text string) (collabwire.GroupMessage, error) {
@@ -117,9 +113,7 @@ func (x *Executor) Summarize(groupID collabwire.GroupID, runID collabwire.GroupR
 }
 
 func (x *Executor) summarize(groupID collabwire.GroupID, runID collabwire.GroupRunID, language string) (result error) {
-	ctx, cancel := context.WithTimeout(x.ctx, summaryWait)
-	defer cancel()
-	e := x.engine
+	ctx, e := x.ctx, x.engine
 	run, err := e.GetRun(ctx, runID)
 	if err != nil {
 		return err
@@ -164,7 +158,7 @@ func (x *Executor) summarize(groupID collabwire.GroupID, runID collabwire.GroupR
 	if !budget.Allowed {
 		return ErrGuardrailTripped
 	}
-	turnCtx, stop := context.WithDeadline(ctx, budget.Deadline)
+	turnCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	t := &inflightTurn{permit: permit, member: chair, cancel: stop}
 	if !x.track(t) {
@@ -180,7 +174,7 @@ func (x *Executor) summarize(groupID collabwire.GroupID, runID collabwire.GroupR
 		return err
 	}
 	prompt := renderChairSummaryPrompt(g, run, chair, members, permit, msgs, language)
-	out, err := x.transport.DispatchTurn(turnCtx, collabwire.TurnDispatchRequest{Permit: permit, Member: chair, Prompt: prompt,
+	out, err := x.send(turnCtx, collabwire.TurnDispatchRequest{Permit: permit, Member: chair, Prompt: prompt,
 		Context: collabwire.TurnContextPack{Permit: permit, GroupName: g.Name, Topic: run.Topic, Agenda: run.Agenda}})
 	if err != nil {
 		return err
