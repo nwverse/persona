@@ -130,6 +130,7 @@ type testProc struct {
 	pid   int
 	conn  net.Conn
 	in    *bufio.Reader
+	ended bool
 }
 
 func newTestProcs(t *testing.T) *testProcs {

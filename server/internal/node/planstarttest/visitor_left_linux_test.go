@@ -42,6 +42,7 @@ func visitorRun(t *testing.T, rt *rpc.Peer, session string) []string {
 
 func (p *testProc) end() {
 	p.procs.t.Helper()
+	p.ended = true
 	mark := procinfo.StartMark(p.pid)
 	proc, _ := os.FindProcess(p.pid)
 	_ = proc.Kill()
@@ -67,21 +68,24 @@ func TestACommandThatLeftAVisitorsSessionIsItsOwn(t *testing.T) {
 	program := procs.startBehind("program", visitorRun(t, rt, piOther))
 	left := program.detached("left")
 	below := left.child("its-child")
+	beside := program.child("beside")                                                        // it has not left the program, and nothing lists the session
 	another := procs.startBehind("another", nodekit.VisitorRunPrefix(os.Args[0], piVisitor)) // of a session there is no record of
 	unknown := another.detached("unknown")
 	named := []string{"", piOwners, piMadeUp, piOther}
 	check := func(when string) {
 		t.Helper()
-		for _, p := range []*testProc{left, below} {
+		for _, p := range []*testProc{program, beside, left, below} {
+			if p.ended {
+				continue
+			}
+			w.checkLocal(p, true, when)
 			if as := w.calls(p, named...); !all(as, piOther) {
-				t.Errorf("%s: a command that left (%s) asked as %q", when, p.name, as)
+				t.Errorf("%s: %s asked as %q", when, p.name, as)
 			}
 		}
-		w.checkLocal(below, true, when)
 		if got := w.lists(left, piOwners); got != piOther {
 			t.Errorf("%s: a command that left was listed the tools of %q", when, got)
 		}
-		w.checkLocal(left, true, when)
 		if as := w.calls(unknown, append(named, piVisitor)...); !all(as, "refused") {
 			t.Errorf("%s: a command that left a session there is no record of asked as %q", when, as)
 		}
@@ -94,8 +98,11 @@ func TestACommandThatLeftAVisitorsSessionIsItsOwn(t *testing.T) {
 		}
 	}
 	check("while the program runs")
+	w = watchTools(newVisitorNodeHarness(t, home, restarted(t, w.h)))
+	check("after the node started again beside the program")
 	keeper := parentOf(left.pid)
 	program.end()
+	beside.ended = true // with the program, whose group it is in
 	another.end()
 	check("after the program ended")
 	w = watchTools(newVisitorNodeHarness(t, home, restarted(t, w.h)))
@@ -138,6 +145,11 @@ func TestACommandThatLeftAVisitorsTerminalPiIsAVisitors(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = shell.Process.Kill(); _ = shell.Wait() })
 	pi := procs.wait("pi")
+	command := pi.child("command")
+	if as := w.calls(command, "", piOwners); !all(as, "refused") {
+		t.Errorf("before Pi has told its session, a command of its asked as %q", as)
+	}
+	w.checkLocal(command, true, "before Pi has told its session")
 	rt, _ := w.piRuntime(pi, "pi-4242")
 	if err := rt.Notify("runtime.sessions", map[string]any{"sessions": []any{map[string]any{"session_id": piVisitor, "cwd": h.cwd, "agent": "pi", "status": proto.StatusIdle, "pane_id": "w1:p1"}}}); err != nil {
 		t.Fatal(err)
@@ -145,7 +157,7 @@ func TestACommandThatLeftAVisitorsTerminalPiIsAVisitors(t *testing.T) {
 	if err := <-started; err != nil {
 		t.Fatal(err)
 	}
-	command, left := pi.child("command"), pi.detached("left")
+	left := pi.detached("left")
 	named := []string{"", piOwners, piVisitor}
 	if as := w.calls(command, named...); !all(as, piVisitor) {
 		t.Errorf("a command of Pi's asked as %q", as)
@@ -157,6 +169,13 @@ func TestACommandThatLeftAVisitorsTerminalPiIsAVisitors(t *testing.T) {
 	if as := w.calls(command, piOwners); !all(as, piOwners) {
 		t.Errorf("a command of Pi's, once it runs a session of the owner's, asked as %q", as)
 	}
+	w.checkLocal(command, false, "once Pi runs a session of the owner's")
+	if res := callFrom(t, rt, piOwners); res.IsError {
+		t.Errorf("Pi asking for the owner's session was answered %+v", res)
+	}
+	if as := w.calls(left, "", piOwners); !all(as, "refused") {
+		t.Errorf("once Pi runs a session of the owner's, a command that left asked as %q", as)
+	}
 	pi.end()
 	if err := shell.Wait(); err == nil || shell.ProcessState.ExitCode() != 137 {
 		t.Errorf("the terminal saw Pi end as %v", err)
@@ -165,4 +184,27 @@ func TestACommandThatLeftAVisitorsTerminalPiIsAVisitors(t *testing.T) {
 		t.Errorf("after Pi ended a command that left asked as %q", as)
 	}
 	w.checkLocal(left, true, "after Pi ended")
+}
+
+// Only the parent of a visitor's program is taken for one: a program of the owner's that is called with much the same words
+// keeps its tools, and so does what it starts.
+func TestAnOwnersProgramIsNoVisitorsParent(t *testing.T) {
+	w, procs := watchTools(newVisitorNodeHarness(t, realHome(t), map[string]json.RawMessage{piOwners: json.RawMessage(`{"launcher":"pi-web"}`)})), newTestProcs(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, nodekit.VisitorRunCommand), []byte("\""+os.Args[0]+"\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("/bin/sh", nodekit.VisitorRunCommand, "--keep", "mine", "all", "of", "it")
+	cmd.Dir, cmd.Env = dir, append(os.Environ(), procs.env("owners")...)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	owners := procs.wait("owners")
+	for _, p := range []*testProc{owners, owners.child("owners-command")} {
+		if as := w.calls(p, piOwners); !all(as, piOwners) {
+			t.Errorf("the owner's %s asked as %q", p.name, as)
+		}
+		w.checkLocal(p, false, "below a program with much the same words")
+	}
 }

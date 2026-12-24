@@ -145,3 +145,13 @@ func (s *SessionProcesses) Where(session, kept string) string {
 	}
 	return now.kept
 }
+
+// In are the sessions that run in process pid, as its runtimes listed them last.
+func (s *SessionProcesses) In(pid int) (sessions []string) {
+	for session, at := range s.at {
+		if in, _ := VisitorProcessRunning(at.kept); in == pid && at.live {
+			sessions = append(sessions, session)
+		}
+	}
+	return sessions
+}

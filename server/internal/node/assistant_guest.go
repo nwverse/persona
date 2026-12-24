@@ -770,7 +770,7 @@ func (n *Node) isVisitorSession(id string) bool {
 // unsure, those it may be of. from is where in line a session may run; self is a runtime's own process, whose requests are
 // not a command's (0 none).
 func (n *Node) visitorIn(line []int, from, self int) (session string, unsure []string) {
-	if session, unsure = n.visitorAbove(line[min(from, len(line)):], self); session == "" && len(unsure) == 0 {
+	if session, unsure = n.visitorAbove(line[min(from, len(line)):], self); session == "" && len(unsure) == 0 && !n.runsOwners(nodekit.VisitorProgram(line)) {
 		return nodekit.VisitorLeft(line, n.isVisitorSession, func(pid int) bool { return len(n.panesForKnownPID(pid)) > 0 })
 	}
 	return session, unsure
@@ -779,6 +779,12 @@ func (n *Node) visitorIn(line []int, from, self int) (session string, unsure []s
 // visitorRun answers a runtime what goes in front of the program of a session's own process (nodekit.VisitorRun).
 func (n *Node) visitorRun(ctx context.Context, params json.RawMessage) (any, error) {
 	return nodekit.VisitorRun(params, n.bin, n.awaitStateLoaded(ctx), n.isVisitorSession)
+}
+
+// runsOwners says whether a runtime has told that sessions run in process pid, and none of them is a visitor's.
+func (n *Node) runsOwners(pid int) bool {
+	sessions := n.runtimes.sessionsIn(pid)
+	return len(sessions) > 0 && !slices.ContainsFunc(sessions, n.isVisitorSession)
 }
 
 // visitorAbove is visitorIn by the sessions known to run in line.

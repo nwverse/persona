@@ -8,18 +8,26 @@ import (
 )
 
 // VisitorLeft says whose request one from line (the process that asks, then its parents) is, when no session is known to
-// run there: a command that has left the program of a visitor's session is that session's for as long as it runs, also
-// once the session has ended (RunVisitor). It is unsure, of a session it cannot name, where the session is not known.
-// An Agent in a terminal (inPane) is told by the terminal, whoever started the program that keeps the terminals.
+// run there: what runs below the parent of a visitor's program (RunVisitor) is that session's for as long as it runs, the
+// program itself, what it started and what has left it, also once the session has ended. It is unsure, of a session it
+// cannot name, where the session is not known. An Agent in a terminal (inPane) is told by the terminal, whoever started the
+// program that keeps the terminals.
 func VisitorLeft(line []int, visitor func(session string) bool, inPane func(pid int) bool) (session string, unsure []string) {
-	mark, below := detachedFrom(line)
+	mark, program, below := belowVisitorsParent(line)
 	switch {
-	case mark == "" || slices.ContainsFunc(below, inPane):
+	case mark == "" || program == 0 && slices.ContainsFunc(below, inPane):
 		return "", nil
 	case visitor(mark):
 		return mark, nil
 	}
 	return "", []string{mark, ""} // two: a request that names the only one there may be would be let through
+}
+
+// VisitorProgram is the program of a visitor's session that line goes through (0 none, or it has left it). The program may
+// run a session of the owner's by now, as a Pi does whose user opened one there.
+func VisitorProgram(line []int) int {
+	_, program, _ := belowVisitorsParent(line)
+	return program
 }
 
 // VisitorRunFeature is the node hello feature of a node that answers runtime.visitor_run.
@@ -75,17 +83,17 @@ func VisitorTyped(bin, mark, command, program string, quote func(string) string)
 	return command
 }
 
-// detachedFrom says for line (a process, then its parents) whose the process is once it has left the program it was
-// started by: mark, and below, the part of line under the parent kept for that ("" none, or it is still below the program). Of
-// several such parents the outermost counts, which nothing below it can choose.
-func detachedFrom(line []int) (mark string, below []int) {
+// belowVisitorsParent finds in line (a process, then its parents) the parent kept for a visitor's program: its mark, the
+// program when line goes through it (0: the process has left it), and below, the part of line under that parent. mark is ""
+// where there is none. Of several the outermost counts, which nothing below it can choose.
+func belowVisitorsParent(line []int) (mark string, program int, below []int) {
 	for i, pid := range slices.Backward(line) {
-		if mark, program := keptVisitor(pid); mark != "" {
-			if i == 0 || line[i-1] == program {
-				return "", nil
+		if mark, runs := keptVisitor(pid); mark != "" && i > 0 {
+			if line[i-1] != runs {
+				runs = 0
 			}
-			return mark, line[:i]
+			return mark, runs, line[:i]
 		}
 	}
-	return "", nil
+	return "", 0, nil
 }

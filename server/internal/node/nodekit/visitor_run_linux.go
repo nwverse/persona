@@ -30,8 +30,8 @@ func keptVisitor(pid int) (mark string, program int) {
 	if err != nil {
 		return "", 0
 	}
-	args := strings.SplitN(string(line), "\x00", 5)
-	if len(args) < 5 || args[1] != VisitorRunCommand || args[2] != keepFlag {
+	args := strings.SplitN(string(line), "\x00", 6)
+	if len(args) < 6 || args[1] != VisitorRunCommand || args[2] != keepFlag || args[4] != "--" {
 		return "", 0
 	}
 	name, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
@@ -128,7 +128,8 @@ func keepVisitor(program string, argv []string) error {
 		_ = syscall.Kill(pid, syscall.SIGKILL)
 		return err
 	}
-	_ = os.WriteFile("/proc/self/comm", fmt.Appendf(nil, keeperName, pid), 0)
+	nameProgram := func(pid int) { _ = os.WriteFile("/proc/self/comm", fmt.Appendf(nil, keeperName, pid), 0) }
+	nameProgram(pid)
 	closeStdio()
 	to := pid
 	if !terminal {
@@ -151,6 +152,7 @@ func keepVisitor(program string, argv []string) error {
 			os.Exit(0) // no process is left
 		}
 		if done == pid && !ended.Swap(true) {
+			nameProgram(0) // its id may be another process's from now on
 			if to < 0 {
 				_ = syscall.Kill(to, syscall.SIGKILL)
 			}

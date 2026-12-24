@@ -193,18 +193,23 @@ func TestWhatLeavesTheProgramIsKept(t *testing.T) {
 			})
 			t.Cleanup(func() { _ = syscall.Kill(left, syscall.SIGKILL) })
 			eventually(t, "the command to leave the program", func() bool { p, _ := procinfo.Parent(left); return p == parent })
-			if got, below := detachedFrom(parents(left)); got != mark || len(below) != 1 || below[0] != left {
-				t.Errorf("while the program runs it is %q's, below %v", got, below)
+			if got, through, below := belowVisitorsParent(parents(left)); got != mark || through != 0 || len(below) != 1 || below[0] != left {
+				t.Errorf("while the program runs it is %q's, through %d, below %v", got, through, below)
 			}
-			if got, _ := detachedFrom(parents(program)); got != "" {
-				t.Errorf("the program itself is told as having left: %q", got)
+			if got, through, _ := belowVisitorsParent(parents(program)); got != mark || through != program {
+				t.Errorf("the program itself is %q's, through %d", got, through)
 			}
 			_ = in.Close()
 			_ = cmd.Wait()
 			if c.group {
 				eventually(t, "the command to end with the program", func() bool { return !runs(left) })
-			} else if got, _ := detachedFrom(parents(left)); got != mark {
-				t.Errorf("after the program ended it is %q's", got)
+			} else {
+				if got, _, _ := belowVisitorsParent(parents(left)); got != mark {
+					t.Errorf("after the program ended it is %q's", got)
+				}
+				if VisitorProgram([]int{program, parent}) != 0 {
+					t.Error("the ended program is still taken for the one that runs")
+				}
 			}
 			_ = syscall.Kill(left, syscall.SIGKILL)
 			eventually(t, "the parent to end", func() bool { return !runs(parent) })
@@ -228,8 +233,25 @@ func TestWhatLeavesTheProgramIsKept(t *testing.T) {
 			_, program := keptVisitor(outer)
 			return program > 0
 		})
-		eventually(t, "it to be the outer one's", func() bool { got, _ := detachedFrom(parents(left)); return got == mark })
+		eventually(t, "it to be the outer one's", func() bool { got, _, _ := belowVisitorsParent(parents(left)); return got == mark })
 	})
+}
+
+// A command that runs under the id of the program after that has ended is the session's like every other there.
+func TestTheProgramsIDIsAnothersOnceItEnded(t *testing.T) {
+	cmd := command(t, `echo $$; echo $PPID; (setsid sh -c 'echo $$; exec sleep 300' &); read x`)
+	in, _ := cmd.StdinPipe()
+	out := start(t, cmd)
+	program, parent, left := number(t, out), number(t, out), number(t, out)
+	t.Cleanup(func() { _ = syscall.Kill(left, syscall.SIGKILL) })
+	eventually(t, "the command to leave the program", func() bool { p, _ := procinfo.Parent(left); return p == parent })
+	_ = in.Close()
+	_ = cmd.Wait()
+	for _, line := range [][]int{{left, parent}, {program, parent}, {left, program, parent}} {
+		if got, unsure := VisitorLeft(line, func(string) bool { return true }, func(int) bool { return false }); got != mark || len(unsure) > 0 {
+			t.Errorf("%v is %q's (%q)", line, got, unsure)
+		}
+	}
 }
 
 // In a terminal the program is in the foreground: it reads, is interrupted, stopped and continued as without the parent.
