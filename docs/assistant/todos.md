@@ -357,8 +357,8 @@ them, and the next read lets go of them. Until then they can hold up to four cop
 limits of "Older closed tasks".
 
 An Agent at work changes the runs most seconds, and the manager looks at such a change a second later, together with the
-rest (`todoViewSettle`). A list built after the change shows it already and is kept (#40764). A change that comes while
-a list is built, or later, ends the list until it has been looked at, as does a look that finds a task's row different.
+rest (`todoViewSettle`). A list built after the last change shows it already and is kept (#40764). One that a change came
+after, while it was built or later, is built again at the next read, as is one whose rows the look found different.
 
 **Older closed tasks (#36104, #39522).** The manager's book holds every to-do, but of a task that closed more than seven
 days before the manager started it holds only a header: its notes, reviews and brief stay in the database. A list reads

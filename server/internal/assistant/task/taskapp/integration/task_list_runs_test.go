@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -121,6 +123,9 @@ type runsReader struct {
 // supervises, so they read as their Agents do; run_2 works for none.
 func withRuns(t *testing.T, test func(r *runsReader)) {
 	t.Helper()
+	if os.Getenv(dbtest.Env) == "" {
+		t.Skip(dbtest.Env + " not set") // skipped inside the bubble, the test would count as passed
+	}
 	now := time.Now()
 	synctest.Test(t, func(t *testing.T) {
 		time.Sleep(time.Until(now)) // the database's own clock is the real one
@@ -255,7 +260,13 @@ func TestListBuiltWhileRunsChangeIsKept(t *testing.T) {
 // onFakeTime hides the test from rapid, which else ends early: it holds fake time against the test's real deadline.
 type onFakeTime struct{ *testing.T }
 
-// Whatever the runs do, and whenever, a read of the kept list answers what a list built for it alone does.
+// revision is what a client that has a list asks to learn whether that one still holds.
+func (r *runsReader) revision() string {
+	return r.do(http.MethodGet, "/api/v1/tasks/revision", "", "full").Header().Get(w.TaskRevisionHeader)
+}
+
+// Whatever the runs do, and whenever, a read of the kept list answers what a list built for it alone does. And a client
+// that is told that the revision of its list still holds has that list.
 func TestKeptTaskListIsTheOneBuiltAnew(t *testing.T) {
 	withRuns(t, func(r *runsReader) {
 		working := r.anew()
@@ -274,6 +285,7 @@ func TestKeptTaskListIsTheOneBuiltAnew(t *testing.T) {
 			r.move("run_3", "works")
 			time.Sleep(time.Minute)
 			var untold atomic.Int32
+			clients := map[string]string{} // the lists read, by revision
 			for range rapid.IntRange(2, 9).Draw(rt, "steps") {
 				id, what := rapid.SampledFrom([]string{"run_1", "run_3", "run_2"}).Draw(rt, "run"), rapid.SampledFrom(runMoves).Draw(rt, "does")
 				switch step := rapid.SampledFrom([]string{"move", "move", "move while building", "tell late", "wait", "wait", "write", "two reads"}).Draw(rt, "step"); step {
@@ -317,8 +329,16 @@ func TestKeptTaskListIsTheOneBuiltAnew(t *testing.T) {
 					}
 				}
 				// building one anew tells the manager how the tasks read, so not after every step
-				if got := r.read(phoneTasksRead, "full"); untold.Load() == 0 && rapid.Bool().Draw(rt, "compare") {
-					same("after the step", got)
+				compare := untold.Load() == 0 && rapid.Bool().Draw(rt, "compare")
+				if has, ok := clients[r.revision()]; ok && compare && rapid.Bool().Draw(rt, "by revision") {
+					same("the revision of an earlier list still holds", has)
+				}
+				res := r.do(http.MethodGet, phoneTasksRead, "", "full")
+				if tag := res.Header().Get(w.TaskRevisionHeader); tag != "" {
+					clients[tag] = res.Body.String()
+				}
+				if compare {
+					same("after the step", res.Body.String())
 				}
 			}
 			time.Sleep(3 * time.Second)
