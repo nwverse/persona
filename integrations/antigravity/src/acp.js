@@ -29,6 +29,7 @@ isPositivePid=pid=>Number.isSafeInteger(pid)&&pid>0,
 isOwnedLoaded=session=>(session?.loadedAt||0)>0&&!session.inspectOnly,
 existingCwd=dir=>dir&&existsSync(dir)?dir:process.env.HOME||"/tmp",
 extraDirsOf=(dirs,cwd)=>(Array.isArray(dirs)?dirs.filter(Boolean):[]).map(dir=>sessionPath(dir,cwd)),
+isChildExited=child=>!child?.pid||child.exitCode!==null||child.signalCode!==null,
 // A cold worker whose first discovery never confirms is flagged stale too (so it cannot be reused forever), but a
 // worker that genuinely cannot start the tools must not trigger an unbounded replace loop. Each replacement of a
 // cold-failing generation spends one budget token; after the limit the worker is left in place until the cooldown
@@ -137,12 +138,10 @@ this.killGraceMs=options.killGraceMs??3e3,this.dying=new Set,this.killReasons=ne
   const flight=(async()=>{
     try {
       if(prevFlights.length)await awaitSignal(Promise.all(prevFlights.map(p=>p.catch(()=>{}))),startupAbort.signal);
-      if(this.closed)throw this.closeError||stoppedError();
-      if(startupAbort.signal.aborted)throw abortError(startupAbort.signal);
+      this._throwIfStartCancelled(startupAbort.signal);
       if(this.proc&&this.readyPromise)return await awaitSignal(this.readyPromise,startupAbort.signal);
       if(this.beforeStart)await this.beforeStart(startupAbort.signal);
-      if(this.closed)throw this.closeError||stoppedError();
-      if(startupAbort.signal.aborted)throw abortError(startupAbort.signal);
+      this._throwIfStartCancelled(startupAbort.signal);
       return await (this.readyPromise=this._start(startupAbort.signal));
     } catch (error) {
       // All callers share this flight; release a failed start's pool reservation exactly once.
@@ -176,8 +175,7 @@ async _start(startupSignal) {
   // A failed or aborted start can clear this.proc before the old process exits.
   while (this.dying.size) {
     await awaitSignal(Promise.all([...this.dying]), startupSignal);
-    if (this.closed) throw this.closeError || stoppedError();
-    if (startupSignal?.aborted) throw abortError(startupSignal);
+    this._throwIfStartCancelled(startupSignal);
   }
   const parent = this.launchCwd, childEnv = this._childEnv();
   const csrfToken = randomBytes(32).toString("hex");
@@ -212,7 +210,7 @@ async _start(startupSignal) {
   if (child.pid) {
     try { writeOwnerFile(launchDirectory, process.pid, child.pid); } catch {}
   }
-  this.proc=child,this.startedAt=startedAt,this.nativeLogs.set(child,paths),this.loadedSessions.clear(),child.on("error",err=>{this.log(`agy acp process error: ${err.message}`),this._forget(child,err),(!child.pid||child.exitCode!==null||child.signalCode!==null)&&this._removeNativeLog(child)}),createInterface({input:child.stdout,crlfDelay:1/0}).on("line",line=>{const trimmed=line.trim();if(!trimmed)return;let msg;try{msg=JSON.parse(trimmed)}catch{return}this._onMessage(msg,child)}),child.stderr.on("data",chunk=>{if(this.oauthAuthChildren?.has(child))return;const s=String(chunk).trim();s&&this.log(`agy acp stderr: ${s}`)}),child.stdin.on("error",err=>{this.log(`agy acp stdin error: ${err.message}`),this._forget(child,err)&&this._kill(child,"error")}),child.on("exit",(code,sig)=>{const reason=this.killReasons.get(child)||(code===0&&!sig?"normal":"unexpected");this.log(`agy acp exited (code=${code}, sig=${sig}, reason=${reason})`),this._forget(child,new Error(`agy acp exited (${code??sig})`)),this._removeNativeLog(child)}),child.on("close",()=>{this._removeNativeLog(child)}),child.pid&&this.emit("process",child.pid);const stale=()=>{if(this.closed)throw this.closeError||stoppedError();if(startupSignal?.aborted)throw abortError(startupSignal);if(this.proc!==child)throw new Error("agy acp process changed during startup")};let init;try{init=await this._rawCall("initialize",{protocolVersion:1,clientCapabilities:this.onElicitationRequest?{elicitation:{form:{},url:{}}}:{},clientInfo:{name:"persona",version:"0.1.0"}},this.initTimeoutMs,startupSignal);stale();this.authMethods=Array.isArray(init?.authMethods)?init.authMethods.filter(m=>typeof m?.id==="string").map(m=>({id:m.id})):[];if(this.authMethod&&Array.isArray(init?.authMethods)&&init.authMethods.some(m=>m?.id===this.authMethod))await this._rawCall("authenticate",{methodId:this.authMethod},this.initTimeoutMs,startupSignal);stale()}catch(err){throw this._forget(child,err)&&this._kill(child,startupSignal?.aborted?"start_aborted":"error"),err}return this.agentVersion=init?.agentInfo?.version||"",this.supportsAdditionalDirectories=!!(init?.agentCapabilities?.sessionCapabilities?.additionalDirectories||init?.agentCapabilities?.session_capabilities?.additionalDirectories),this.ready=!0,init}_assertInboxAttested(){if(!this.inbox&&!this.guest)return;if(!this.proc||!this.proc.pid||this.proc!==this.attestedProc||this.proc.pid!==this.attestedPid)throw new RpcError(this.guest?"Guest worker must be attested before loading or resuming a session":"Inbox worker must be attested before loading or resuming a session",this.guest?"guest_policy_error":"inbox_policy_error")}_forget(child,err){if(this.proc!==child)return!1;this.proc=null,this.startedAt=0,this.ready=!1,this.readyPromise=null,this.attestedProc=null,this.attestedPid=0,this.loadedSessions.clear(),this._clearMcpStale(),this.availableModels=null,this.authMethods=[],this.agentVersion="",this.supportsAdditionalDirectories=!1;const pending=[...this.pending.values()];this.pending.clear();this.late.clear();for(const p of pending)p.reject(err);return this.emit("process",0),!0}_kill(child,reason="unknown"){child&&!this.killReasons.has(child)&&this.killReasons.set(child,formatKillReason(reason));try{child.stdin?.end()}catch{}if(!child.pid||child.exitCode!==null||child.signalCode!==null)return Promise.resolve();const gone=new Promise(resolve=>{const timer=setTimeout(()=>{if(!(child.exitCode!==null||child.signalCode!==null)){const why=this.killReasons.get(child)||"unknown";this.log(`agy acp did not exit ${this.killGraceMs}ms after SIGTERM (reason=${why}), killing it`);try{child.kill("SIGKILL")}catch{}}},this.killGraceMs);timer.unref?.(),child.once("exit",()=>{clearTimeout(timer),resolve()});try{child.kill("SIGTERM")}catch{}});return this.dying.add(gone),gone.then(()=>{this.dying.delete(gone),this.emit("dyingSettled")}),gone}assertWritable(){if(this.closed)throw this.closeError||stoppedError();if(!this.proc||!this.proc.stdin.writable)throw new Error("agy acp process is not writable")}_send(obj){this.assertWritable();this.proc.stdin.write(`${JSON.stringify(obj)}
+  this.proc=child,this.startedAt=startedAt,this.nativeLogs.set(child,paths),this.loadedSessions.clear(),child.on("error",err=>{this.log(`agy acp process error: ${err.message}`),this._forget(child,err),isChildExited(child)&&this._removeNativeLog(child)}),createInterface({input:child.stdout,crlfDelay:1/0}).on("line",line=>{const trimmed=line.trim();if(!trimmed)return;let msg;try{msg=JSON.parse(trimmed)}catch{return}this._onMessage(msg,child)}),child.stderr.on("data",chunk=>{if(this.oauthAuthChildren?.has(child))return;const s=String(chunk).trim();s&&this.log(`agy acp stderr: ${s}`)}),child.stdin.on("error",err=>{this.log(`agy acp stdin error: ${err.message}`),this._forget(child,err)&&this._kill(child,"error")}),child.on("exit",(code,sig)=>{const reason=this.killReasons.get(child)||(code===0&&!sig?"normal":"unexpected");this.log(`agy acp exited (code=${code}, sig=${sig}, reason=${reason})`),this._forget(child,new Error(`agy acp exited (${code??sig})`)),this._removeNativeLog(child)}),child.on("close",()=>{this._removeNativeLog(child)}),child.pid&&this.emit("process",child.pid);const stale=()=>{this._throwIfStartCancelled(startupSignal);if(this.proc!==child)throw new Error("agy acp process changed during startup")};let init;try{init=await this._rawCall("initialize",{protocolVersion:1,clientCapabilities:this.onElicitationRequest?{elicitation:{form:{},url:{}}}:{},clientInfo:{name:"persona",version:"0.1.0"}},this.initTimeoutMs,startupSignal);stale();this.authMethods=Array.isArray(init?.authMethods)?init.authMethods.filter(m=>typeof m?.id==="string").map(m=>({id:m.id})):[];if(this.authMethod&&Array.isArray(init?.authMethods)&&init.authMethods.some(m=>m?.id===this.authMethod))await this._rawCall("authenticate",{methodId:this.authMethod},this.initTimeoutMs,startupSignal);stale()}catch(err){throw this._forget(child,err)&&this._kill(child,startupSignal?.aborted?"start_aborted":"error"),err}return this.agentVersion=init?.agentInfo?.version||"",this.supportsAdditionalDirectories=!!(init?.agentCapabilities?.sessionCapabilities?.additionalDirectories||init?.agentCapabilities?.session_capabilities?.additionalDirectories),this.ready=!0,init}_policyError(detail){return new RpcError(`${this.guest?"Guest":"Inbox"} ${detail}`,this.guest?"guest_policy_error":"inbox_policy_error")}_assertInboxAttested(){if(!this.inbox&&!this.guest)return;if(!this.proc||!this.proc.pid||this.proc!==this.attestedProc||this.proc.pid!==this.attestedPid)throw this._policyError("worker must be attested before loading or resuming a session")}_forget(child,err){if(this.proc!==child)return!1;this.proc=null,this.startedAt=0,this.ready=!1,this.readyPromise=null,this.attestedProc=null,this.attestedPid=0,this.loadedSessions.clear(),this._clearMcpStale(),this.availableModels=null,this.authMethods=[],this.agentVersion="",this.supportsAdditionalDirectories=!1;const pending=[...this.pending.values()];this.pending.clear();this.late.clear();for(const p of pending)p.reject(err);return this.emit("process",0),!0}_kill(child,reason="unknown"){child&&!this.killReasons.has(child)&&this.killReasons.set(child,formatKillReason(reason));try{child.stdin?.end()}catch{}if(isChildExited(child))return Promise.resolve();const gone=new Promise(resolve=>{const timer=setTimeout(()=>{if(!isChildExited(child)){const why=this.killReasons.get(child)||"unknown";this.log(`agy acp did not exit ${this.killGraceMs}ms after SIGTERM (reason=${why}), killing it`);try{child.kill("SIGKILL")}catch{}}},this.killGraceMs);timer.unref?.(),child.once("exit",()=>{clearTimeout(timer),resolve()});try{child.kill("SIGTERM")}catch{}});return this.dying.add(gone),gone.then(()=>{this.dying.delete(gone),this.emit("dyingSettled")}),gone}assertWritable(){if(this.closed)throw this.closeError||stoppedError();if(!this.proc||!this.proc.stdin.writable)throw new Error("agy acp process is not writable")}_send(obj){this.assertWritable();this.proc.stdin.write(`${JSON.stringify(obj)}
 `)}_reply(child,obj){try{if(child&&child===this.proc&&child.stdin.writable){child.stdin.write(`${JSON.stringify(obj)}
 `);return}this.log(`agy acp: dropped the answer to request ${obj.id}, the agy process that asked is gone`)}catch(err){this.log(`agy acp: could not answer request ${obj.id}: ${err?.message||err}`)}}_checkProxy(){return this._proxyFlight??=Promise.resolve().then(()=>this.proxy.check()).finally(()=>{this._proxyFlight=null})}_rawCall(method, params, timeoutMs = 60_000, signal, late, onSent) {
   if (signal?.aborted) return Promise.reject(abortError(signal));
@@ -363,7 +361,32 @@ _canRefreshAuth() {
 _markPromptActivity(sessionId) {
   for (const attempt of this.promptAttempts) if (!sessionId || attempt.sessionId === sessionId) attempt.started = true;
 }
-_onMessage(msg,child){if(child===this.proc&&msg&&typeof msg=="object"&&!Array.isArray(msg)){if(msg.id!==void 0&&(msg.result!==void 0||msg.error!==void 0)){const entry=this.pending.get(msg.id);if(!entry){const late=this.late.get(msg.id);if(!late)return;this.late.delete(msg.id),msg.error===void 0&&late(msg.result);return}if(msg.error){const err=new Error(msg.error.message||`ACP error ${msg.error.code}`);err.acpResponse=!0,err.code=msg.error.code,msg.error.data!==void 0&&(err.data=msg.error.data),entry.reject(err)}else entry.resolve(msg.result);return}if(msg.id!==void 0&&msg.method){this._markPromptActivity(msg.params?.sessionId);this._onServerRequest(msg.id,msg.method,msg.params,child);return}if(msg.method==="session/update"&&msg.params&&typeof msg.params=="object"&&!Array.isArray(msg.params)){this._markPromptActivity(msg.params.sessionId);this.recordContextWindow(msg.params),this.emit("update",msg.params)}}}recordContextWindow({sessionId,update}){if(!sessionId||update?.sessionUpdate!=="usage_update")return;const size=update.size;if(!Number.isSafeInteger(size)||size<0||size>2147483647)return;const session=this.loadedSessions.get(sessionId);(session?.contextWindow??0)!==size&&(session?session.contextWindow=size:this.loadedSessions.set(sessionId,{contextWindow:size}),this.emit("contextWindowChanged",sessionId,size))}async _onServerRequest(id,method,params,child){if(child!==this.proc){this._reply(child,{jsonrpc:"2.0",id,error:{code:-32e3,message:"agy acp process is gone"}});return}try{if(method==="session/request_permission"&&this.onPermissionRequest){this.permissionRequests++;try{const result=await this.onPermissionRequest(params);this._reply(child,{jsonrpc:"2.0",id,result})}finally{this.permissionRequests--}return}if(method==="session/request_permission"){if(this.inbox||this.guest){this._reply(child,{jsonrpc:"2.0",id,result:{outcome:{outcome:"cancelled"}}});return}const opts=Array.isArray(params?.options)?params.options:[],allow=opts.find(o=>o?.kind==="allow_once"||o?.kind==="allow_always")||opts[0];this._reply(child,{jsonrpc:"2.0",id,result:allow?.optionId?{outcome:{outcome:"selected",optionId:allow.optionId}}:{outcome:{outcome:"cancelled"}}});return}if(method==="elicitation/create"){if(this.onElicitationRequest){this.permissionRequests++;try{const result=await this.onElicitationRequest(params);this._reply(child,{jsonrpc:"2.0",id,result})}finally{this.permissionRequests--}return}this._reply(child,{jsonrpc:"2.0",id,result:{action:"cancel"}});return}this._reply(child,{jsonrpc:"2.0",id,error:{code:-32601,message:`Method not found: ${method}`}})}catch(err){this._reply(child,{jsonrpc:"2.0",id,error:{code:-32e3,message:err?.message||"Internal error"}})}}async listSessions(){const res=await this.call("session/list",{},2e4);return Array.isArray(res?.sessions)?res.sessions:[]}_removeNativeLog(child) {
+_onMessage(msg,child){if(child===this.proc&&msg&&typeof msg=="object"&&!Array.isArray(msg)){if(msg.id!==void 0&&(msg.result!==void 0||msg.error!==void 0)){const entry=this.pending.get(msg.id);if(!entry){const late=this.late.get(msg.id);if(!late)return;this.late.delete(msg.id),msg.error===void 0&&late(msg.result);return}if(msg.error){const err=new Error(msg.error.message||`ACP error ${msg.error.code}`);err.acpResponse=!0,err.code=msg.error.code,msg.error.data!==void 0&&(err.data=msg.error.data),entry.reject(err)}else entry.resolve(msg.result);return}if(msg.id!==void 0&&msg.method){this._markPromptActivity(msg.params?.sessionId);this._onServerRequest(msg.id,msg.method,msg.params,child);return}if(msg.method==="session/update"&&msg.params&&typeof msg.params=="object"&&!Array.isArray(msg.params)){this._markPromptActivity(msg.params.sessionId);this.recordContextWindow(msg.params),this.emit("update",msg.params)}}}recordContextWindow({sessionId,update}){if(!sessionId||update?.sessionUpdate!=="usage_update")return;const size=update.size;if(!Number.isSafeInteger(size)||size<0||size>2147483647)return;const session=this.loadedSessions.get(sessionId);(session?.contextWindow??0)!==size&&(session?session.contextWindow=size:this.loadedSessions.set(sessionId,{contextWindow:size}),this.emit("contextWindowChanged",sessionId,size))}async _onServerRequest(id, method, params, child) {
+  const reply = (body) => this._reply(child, { jsonrpc: "2.0", id, ...body });
+  const runInteractive = async (handler) => {
+    this.permissionRequests++;
+    try { reply({ result: await handler(params) }); } finally { this.permissionRequests--; }
+  };
+  if (child !== this.proc) { reply({ error: { code: -32e3, message: "agy acp process is gone" } }); return; }
+  try {
+    if (method === "session/request_permission") {
+      if (this.onPermissionRequest) { await runInteractive(this.onPermissionRequest); return; }
+      if (this.inbox || this.guest) { reply({ result: { outcome: { outcome: "cancelled" } } }); return; }
+      const opts = Array.isArray(params?.options) ? params.options : [];
+      const allow = opts.find(o => o?.kind === "allow_once" || o?.kind === "allow_always") || opts[0];
+      reply({ result: allow?.optionId ? { outcome: { outcome: "selected", optionId: allow.optionId } } : { outcome: { outcome: "cancelled" } } });
+      return;
+    }
+    if (method === "elicitation/create") {
+      if (this.onElicitationRequest) { await runInteractive(this.onElicitationRequest); return; }
+      reply({ result: { action: "cancel" } });
+      return;
+    }
+    reply({ error: { code: -32601, message: `Method not found: ${method}` } });
+  } catch (err) {
+    reply({ error: { code: -32e3, message: err?.message || "Internal error" } });
+  }
+}async listSessions(){const res=await this.call("session/list",{},2e4);return Array.isArray(res?.sessions)?res.sessions:[]}_removeNativeLog(child) {
   const paths = this.nativeLogs.get(child);
   if (!paths) return;
   const removed = this._removeLaunchPaths(paths);
@@ -418,16 +441,7 @@ _readNativeLogDelta(child, startOffset) {
   try {
     fd = openSync(file, constants.O_RDONLY);
     const size = fstatSync(fd).size;
-    if (size <= startOffset) return "";
-    const len = size - startOffset;
-    const buf = Buffer.allocUnsafe(len);
-    let off = 0;
-    while (off < len) {
-      const n = readSync(fd, buf, off, len - off, startOffset + off);
-      if (n <= 0) break;
-      off += n;
-    }
-    return buf.subarray(0, off).toString("utf8");
+    return size <= startOffset ? "" : readFdRange(fd, startOffset, size - startOffset);
   } catch {
     return "";
   } finally {
@@ -483,6 +497,14 @@ _logMcpPreload(method, outcome, extra) {
 _throwIfStopped(signal) {
   if (signal?.aborted) throw abortError(signal);
   if (this.closed) throw this.closeError || stoppedError();
+}
+_throwIfStartCancelled(signal) {
+  if (this.closed) throw this.closeError || stoppedError();
+  if (signal?.aborted) throw abortError(signal);
+}
+_markMcpHealthy(sessionId) {
+  this._clearMcpStale();
+  this._resetColdStaleBudget(sessionId);
 }
 _mcpUnavailable(method, reason, detail) {
   this._logMcpPreload(method, "failed", {
@@ -671,8 +693,7 @@ async _recoverMcpPreload({ sessionId, params, originMethod, probe, seq, signal, 
         reason = "session_changed";
         break;
       }
-      this._clearMcpStale();
-      this._resetColdStaleBudget(sessionId);
+      this._markMcpHealthy(sessionId);
       this._logMcpPreload(originMethod, "recovered", { attempt, waitedReceipt: true });
       return lastResult;
     }
@@ -745,8 +766,7 @@ async _recoverMcpPreload({ sessionId, params, originMethod, probe, seq, signal, 
     noteNativeError();
     reason = this._mcpPreloadIssue(probe);
     if (!reason) {
-      this._clearMcpStale();
-      this._resetColdStaleBudget(sessionId);
+      this._markMcpHealthy(sessionId);
       this._logMcpPreload(originMethod, "recovered", { attempt: attempt + 1 });
       return res;
     }
@@ -832,8 +852,7 @@ _markColdWorkerStale(child, now = Date.now(), budgetKey) {
     }
     cooldownUntil = 0;
     generations = 0;
-    if (budget) { budget.cooldownUntil = 0; budget.generations = 0; }
-    else { this.mcpColdCooldownUntil = 0; this.mcpColdMarkedGenerations = 0; }
+    if (budget) budget.cooldownUntil = 0;
   }
   if (generations >= this.mcpColdStaleReplaceLimit) {
     cooldownUntil = now + this.mcpColdStaleCooldownMs;
@@ -907,10 +926,7 @@ async newSession({ cwd, mcpServers = [], additionalDirectories = [] }, { timeout
   if (signal?.aborted) throw abortError(signal);
   const servers = Array.isArray(mcpServers) ? mcpServers : [];
   if ((this.inbox || this.guest) && servers.length > 0) {
-    throw new RpcError(
-      this.guest ? "Guest session/new cannot inject MCP servers before attestation" : "Inbox session/new cannot inject MCP servers before attestation",
-      this.guest ? "guest_policy_error" : "inbox_policy_error",
-    );
+    throw this._policyError("session/new cannot inject MCP servers before attestation");
   }
   const seq = this._beginSessionOp();
   const probe = {};
@@ -948,8 +964,7 @@ async newSession({ cwd, mcpServers = [], additionalDirectories = [] }, { timeout
       if (reason) {
         configured = await this._recoverMcpPreload({ sessionId: id, params, originMethod: "session/new", probe, seq, signal, timeoutMs, reason, previousResult: res, lastAttemptMs: Date.now() - started });
       } else {
-        this._clearMcpStale();
-        this._resetColdStaleBudget(id);
+        this._markMcpHealthy(id);
       }
       if (this._recordLoadedSession(id, probe.child, seq, started, {
         mcpKey: JSON.stringify(servers), extraDirsKey: JSON.stringify(extraDirs), mcpReceipt: probe.receipt, acpModel: acpModelId(configured ?? {}),
@@ -1079,8 +1094,7 @@ async _ensureSessionLoadedAttempt(sessionId, cwd, mcpServers = [], additionalDir
     if (reason) {
       res = await this._recoverMcpPreload({ sessionId, params, originMethod: "session/resume", probe, seq, signal, timeoutMs, reason, previousResult: res, budgetMs: coldRetryBudgetMs, assertLoaded: opts?.assertLoaded, lastAttemptMs: Date.now() - started });
     } else {
-      this._clearMcpStale();
-      this._resetColdStaleBudget(sessionId);
+      this._markMcpHealthy(sessionId);
     }
     opts?.assertLoaded?.();
     const optionsReset = { appliedModel: undefined, appliedMode: undefined, appliedEffort: undefined, appliedOrch: undefined };
@@ -1116,7 +1130,16 @@ async prompt(sessionId, promptBlocks, opts) {
   }
   return this.call("session/prompt", { sessionId, prompt: promptBlocks }, 0, opts);
 }
-async cancel(sessionId,path="cancel"){this.notify("session/cancel",{sessionId},path)}async closeSession(sessionId,{noSpawn=!1}={}){if(this.evictSession(sessionId),noSpawn){if(!this.proc||this.closed)return{};try{return await this._rawCall("session/close",{sessionId},1e4)}catch(error){if(error?.authRecovery)throw error;return{}}}if((this.inbox||this.guest)&&!this.proc)return{};try{return await this.call("session/close",{sessionId},1e4)}catch(error){if(error?.authRecovery)throw error;return{}}}recycle(reason="agy acp recycled",quiet=!1,killReason){const child=this.proc,err=reason instanceof Error?reason:new Error(reason);return child&&(this.recycledChildren??=new WeakSet).add(child),!child||!this._forget(child,err)?Promise.resolve():(quiet||this.log(`agy acp: replacing the process (${err.message})`),this._kill(child,killReason??reason))}stop(err,reason){if(!this.closeError&&err)this.closeError=err;const stopErr=this.closeError||stoppedError();this.closeError?this.startAbort.abort(this.closeError):this.startAbort.abort();this.closed=!0;const child=this.proc;return child&&(this._forget(child,stopErr),this._kill(child,reason??(err?`error:${formatKillReason(err)}`:"shutdown"))),Promise.all([...this.dying,...[...this.startFlights].map(f=>f.catch(()=>{}))]).then(()=>{for(const c of[...this.nativeLogs.keys()])(!c?.pid||c.exitCode!==null||c.signalCode!==null)&&this._removeNativeLog(c)})}}function stoppedError(){return new Error("agy acp client stopped")}
+async cancel(sessionId,path="cancel"){this.notify("session/cancel",{sessionId},path)}async closeSession(sessionId, { noSpawn = false } = {}) {
+  this.evictSession(sessionId);
+  if (noSpawn ? (!this.proc || this.closed) : ((this.inbox || this.guest) && !this.proc)) return {};
+  try {
+    return await (noSpawn ? this._rawCall("session/close", { sessionId }, 1e4) : this.call("session/close", { sessionId }, 1e4));
+  } catch (error) {
+    if (error?.authRecovery) throw error;
+    return {};
+  }
+}recycle(reason="agy acp recycled",quiet=!1,killReason){const child=this.proc,err=reason instanceof Error?reason:new Error(reason);return child&&(this.recycledChildren??=new WeakSet).add(child),!child||!this._forget(child,err)?Promise.resolve():(quiet||this.log(`agy acp: replacing the process (${err.message})`),this._kill(child,killReason??reason))}stop(err,reason){if(!this.closeError&&err)this.closeError=err;const stopErr=this.closeError||stoppedError();this.closeError?this.startAbort.abort(this.closeError):this.startAbort.abort();this.closed=!0;const child=this.proc;return child&&(this._forget(child,stopErr),this._kill(child,reason??(err?`error:${formatKillReason(err)}`:"shutdown"))),Promise.all([...this.dying,...[...this.startFlights].map(f=>f.catch(()=>{}))]).then(()=>{for(const c of[...this.nativeLogs.keys()])isChildExited(c)&&this._removeNativeLog(c)})}}function stoppedError(){return new Error("agy acp client stopped")}
 const LAUNCH_PREFIX = "persona-agy-", OWNER_FILE = ".persona-owner", LEGACY_ORPHAN_MAX_AGE_MS = 7 * 864e5, DEFAULT_ORPHAN_SCAN_LIMIT = 256;
 const activeLaunchDirs = new Map, activeLaunchIds = new Set;
 let exitHookRegistered = false;
@@ -1236,20 +1259,24 @@ function writeOwnerFile(directory, pid, childPid) {
   });
 }
 
+function readFdRange(fd, start, len) {
+  const buf = Buffer.allocUnsafe(len);
+  let off = 0;
+  while (off < len) {
+    const n = readSync(fd, buf, off, len - off, start + off);
+    if (n <= 0) break;
+    off += n;
+  }
+  return buf.subarray(0, off).toString("utf8");
+}
+
 function readOwnerFile(filePath, expectedUid) {
   let fd;
   try {
     fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
     const st = fstatSync(fd);
     if (!st.isFile() || st.size <= 0 || st.size > 1024 || (expectedUid !== undefined && st.uid !== expectedUid)) return null;
-    const buf = Buffer.allocUnsafe(st.size);
-    let off = 0;
-    while (off < st.size) {
-      const n = readSync(fd, buf, off, st.size - off, off);
-      if (n <= 0) break;
-      off += n;
-    }
-    return JSON.parse(buf.subarray(0, off).toString("utf8"));
+    return JSON.parse(readFdRange(fd, 0, st.size));
   } catch { return null; } finally { if (fd !== undefined) try { closeSync(fd); } catch {} }
 }
 
@@ -1271,7 +1298,7 @@ function trackLaunchDir(paths, child = null) {
     exitHookRegistered = true;
     process.on("exit", () => {
       for (const { child: c, paths: p } of [...activeLaunchDirs.values()]) {
-        if (!c?.pid || c.exitCode !== null || c.signalCode !== null || isPidDead(c.pid)) {
+        if (isChildExited(c) || isPidDead(c.pid)) {
           removeLaunchPathsSync(p);
           untrackLaunchDir(p);
         }
@@ -1330,6 +1357,7 @@ function sweepOrphanLaunchDirs({
   const normPath = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
   let cwdId = "", cwdReal = "";
   try { const cs = statSync(process.cwd(), { bigint: true }); cwdId = `${cs.dev}:${cs.ino}`; cwdReal = normPath(realpathSync(process.cwd())); } catch {}
+  const isOwnedDir = (entry) => !entry.isSymbolicLink() && entry.isDirectory() && (uid === undefined || Number(entry.uid) === uid);
   for (const name of entries) {
     if (!name.startsWith(LAUNCH_PREFIX)) continue;
     if (stats.scanned >= maxEntries) break;
@@ -1343,14 +1371,13 @@ function sweepOrphanLaunchDirs({
     if (!inCwd && cwdReal && !st.isSymbolicLink() && st.isDirectory()) {
       try { const rp = normPath(realpathSync(fullPath)); inCwd = cwdReal === rp || cwdReal.startsWith(rp + (rp.endsWith(sep) ? "" : sep)); } catch {}
     }
-    if (st.isSymbolicLink() || !st.isDirectory() || (uid !== undefined && Number(st.uid) !== uid) ||
-        activeLaunchIds.has(dirId) || inCwd || !canRemoveLaunchDir(fullPath, st, { now, legacyMaxAgeMs, kill, uid })) {
+    if (!isOwnedDir(st) || activeLaunchIds.has(dirId) || inCwd || !canRemoveLaunchDir(fullPath, st, { now, legacyMaxAgeMs, kill, uid })) {
       stats.skipped++;
       continue;
     }
     try {
       const again = lstatSync(fullPath, { bigint: true });
-      if (again.isSymbolicLink() || !again.isDirectory() || `${again.dev}:${again.ino}` !== dirId || (uid !== undefined && Number(again.uid) !== uid)) {
+      if (!isOwnedDir(again) || `${again.dev}:${again.ino}` !== dirId) {
         stats.skipped++;
         continue;
       }
