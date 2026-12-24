@@ -109,13 +109,13 @@ describe("confirmed conversation deletion", () => {
     markConversationDeleted("hub", "trip"); act(() => root.render(<ChatView mid="hub" sid="trip" assistant />)); await flush();
     await vi.waitFor(async () => { await flush(); expect(host.textContent).toContain(t("conversation-delete.deleted_title")); }); expect(host.querySelector('textarea,[contenteditable="true"]')).toBeNull(); expect(host.textContent).not.toContain("Trip planning");
   });
-  it.each(["active direction", "pinned chat"] as const)("offers no Delete for an %s until that ends (#40579)", async (kind) => {
+  it.each(["an active direction", "a pinned chat"] as const)("offers no Delete for %s until that ends (#40579)", async (kind) => {
     const deletes = () => [...document.querySelectorAll('[role="menuitem"]')].filter((e) => e.textContent?.trim() === t("conversation-menu.delete"));
     const opened = async () => {
       await menu();
       await vi.waitFor(async () => { await flush(); expect(document.querySelectorAll('[role="menuitem"]').length).toBeGreaterThan(1); });
     };
-    if (kind === "active direction") getState().assistant!.leaders = ["trip", "other-dir"];
+    if (kind === "an active direction") getState().assistant!.leaders = ["trip", "other-dir"];
     else getState().assistant!.pinned_conversations = [{ conversation_id: "trip", machine_id: "hub" }];
     await opened();
     expect(deletes()).toEqual([]);
