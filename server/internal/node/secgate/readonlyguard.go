@@ -435,7 +435,16 @@ func ReadPaths(tool string, raw json.RawMessage, cwd, cardCwd string) (loop, rea
 // Ordinary permission requests keep the original generic path proof and never load gate metadata.
 // The external proof requires at least one handled external command and an allowed whole inspection.
 func ReadPathsWithDispatch(tool string, raw json.RawMessage, cwd, cardCwd string, dispatchReadonly bool, external readonlycmd.ExternalClassifier) (loop, read, externalRead bool) {
-	if tool != "Bash" || cardCwd != cwd {
+	if tool != "Bash" {
+		return false, false, false
+	}
+	// The hook cwd can drift into a subdirectory of the launch/card root after
+	// the model's own `cd`s. Exact string equality cleared the proof for every
+	// later inspection there and flooded cards. Accept only a physical subtree
+	// (symlinks resolved); a cwd that resolves outside the card root fails
+	// closed. The read proof then resolves relative paths from the real cwd but
+	// bounds them to the card root.
+	if !readonlycmd.WithinPhysicalRoot(cwd, cardCwd) {
 		return false, false, false
 	}
 	if !dispatchReadonly {
@@ -451,7 +460,7 @@ func ReadPathsWithDispatch(tool string, raw json.RawMessage, cwd, cardCwd string
 		}
 	}
 	loop = LoopPaths(tool, raw, cwd)
-	read = readonlycmd.WorkspaceReadWithExternal(raw, cwd, external)
+	read = readonlycmd.WorkspaceReadAt(raw, cwd, cardCwd, external)
 	return loop, read, read && externalSeen
 }
 

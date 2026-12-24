@@ -202,9 +202,15 @@ func TestReadPaths(t *testing.T) {
 	if loop, read := ReadPaths("Bash", json.RawMessage(`{"command":"ls"}`), cwd, cwd); loop || !read {
 		t.Fatalf("loop=%v read=%v for ls", loop, read)
 	}
+	// A card asked from the launch root while the hook runs in a physical
+	// subdirectory is the #40452 cwd-drift case: a bare inspection there is
+	// still proven once the subtree (symlinks resolved) is aligned.
+	if loop, read := ReadPaths("Bash", json.RawMessage(`{"command":"ls"}`), cwd, filepath.Dir(cwd)); loop || !read {
+		t.Fatalf("subdir cwd drift: loop=%v read=%v, want read proven", loop, read)
+	}
 	for _, c := range []struct {
 		tool, input, cardCwd string
-	}{{"Bash", `{"command":"ls elsewhere"}`, cwd}, {"Bash", `{"command":"ls"}`, filepath.Dir(cwd)}, {"Read", `{"file_path":"a"}`, cwd}} {
+	}{{"Bash", `{"command":"ls elsewhere"}`, cwd}, {"Read", `{"file_path":"a"}`, cwd}} {
 		if loop, read := ReadPaths(c.tool, json.RawMessage(c.input), cwd, c.cardCwd); loop || read {
 			t.Errorf("proved %s %s from %s", c.tool, c.input, c.cardCwd)
 		}
