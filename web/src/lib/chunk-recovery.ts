@@ -14,15 +14,6 @@ export function isChunkError(e: unknown): boolean {
   return /dynamically imported module|Importing a module script failed|error loading dynamically|not a valid JavaScript MIME type|ChunkLoadError/i.test(msg);
 }
 
-/** The page's whole stylesheet did not come (lib/rest-styles.ts). Shown as a file of the build that would not load, but
- *  the page is not reloaded for it: the file is asked for again in the background, and what is drawn stays. */
-export class StylesMissingError extends Error {
-  name = "ChunkLoadError";
-  constructor() {
-    super("the page's stylesheet did not load");
-  }
-}
-
 /** Whether to reload for this error: a chunk error, and not one we already reloaded for in the last minute. */
 export function reloadsFor(
   e: unknown,
@@ -30,7 +21,7 @@ export function reloadsFor(
   now: number,
   match: (error: unknown) => boolean = isChunkError,
 ): boolean {
-  return !(e instanceof StylesMissingError) && match(e) && (lastReload === null || now - lastReload > RELOAD_WINDOW_MS);
+  return match(e) && (lastReload === null || now - lastReload > RELOAD_WINDOW_MS);
 }
 
 function lastReload(): number | null {

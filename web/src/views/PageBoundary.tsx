@@ -5,8 +5,7 @@ import { Component, type ErrorInfo, type ReactNode } from "react";
 import { Button } from "../ui/atoms";
 import { t } from "../i18n";
 import { reportBoundary } from "../lib/error-hook";
-import { isChunkError, reloadClearingShell, reloadForStaleChunk, reloadPage, reloadsFor, StylesMissingError } from "../lib/chunk-recovery";
-import { wholeStyles } from "../lib/rest-styles";
+import { isChunkError, reloadClearingShell, reloadForStaleChunk, reloadPage, reloadsFor } from "../lib/chunk-recovery";
 
 export { isChunkError, reloadForStaleChunk, reloadPage, reloadsFor };
 
@@ -19,8 +18,6 @@ export class PageBoundary extends Component<{ children: ReactNode; page: string 
 
   componentDidCatch(error: unknown, info: ErrorInfo) {
     if (reloadForStaleChunk(error)) return;
-    // the page's rules can still come (lib/rest-styles.ts keeps asking): it is drawn then
-    if (error instanceof StylesMissingError) void Promise.resolve(wholeStyles()).then(() => this.state.error === error && this.setState({ error: null }));
     // shown to the user: a render crash (fatal), or a chunk that still would not load after the reload (warning). The
     // first chunk failure, which only reloads, is the expected cost of a redeploy and not reported.
     reportBoundary(error, "page_boundary", isChunkError(error), info.componentStack);

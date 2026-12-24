@@ -92,7 +92,7 @@ worker.addEventListener("activate", (e) => {
 
 worker.addEventListener("fetch", (e) => {
   const req = e.request;
-  switch (strategy(new URL(req.url), worker.location.origin, req.method, req.mode, req.destination)) {
+  switch (strategy(new URL(req.url), worker.location.origin, req.method, req.mode)) {
     case "shell":
       return e.respondWith(shell(e));
     case "asset":

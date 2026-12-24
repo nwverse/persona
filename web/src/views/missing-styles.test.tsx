@@ -5,7 +5,6 @@
 import { act, Suspense, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PART, stylesServer } from "../lib/rest-styles.test-fixture";
 import type { Route } from "../lib/router";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -18,46 +17,20 @@ let host: HTMLElement;
 let root: Root;
 let show: (route: Route, dialog?: boolean) => Promise<void>;
 
-let server: ReturnType<typeof stylesServer>;
-
+const whole = () => document.head.querySelector<HTMLLinkElement>('link[href="./all.css"]');
 const text = () => host.textContent;
 const later = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+const comes = () => act(async () => whole()!.onload!(new Event("load")));
 
-/** Until the file is asked for again. */
-async function asked() {
-  for (let s = 0; !server.out() && s <= 60; s++) await later(1_000);
-  expect(server.out()).toBeDefined();
-}
-
-/** The request that is out, or the next one, brings the file. */
-async function comes() {
-  await asked();
-  server.out()!.answers().end();
-  await later(0);
-  await act(async () => server.applies());
-}
-
-/** The request that is out, or the next one, ends the way `how` says. */
-async function fails(how: How) {
-  await asked();
-  const request = server.out()!;
-  if (how === "404") request.answers(404);
-  else if (how === "offline") request.fails();
-  await later(how === "no answer" ? 20_000 : 0);
-  expect(server.link()).toBeNull();
-}
-
-/** Every request fails until the page that waits says that it did not load. */
-async function saysSo(how: How) {
-  expect(text()).toBe("loading");
-  for (let n = 0; text() === "loading" && n < 4; n++) await fails(how);
-  expect(text()).toContain("This page didn't load");
+/** A 404 and a lost network are an error of the link. */
+async function fails(_: How) {
+  await act(async () => void whole()!.dispatchEvent(new Event("error")));
 }
 
 /** The main conversation as App.tsx draws it, its first messages in, with a `piece` of its own from another chunk. */
 async function start(piece: boolean) {
   history.replaceState(null, "", "/");
-  document.head.innerHTML = PART;
+  document.head.innerHTML = '<link rel="stylesheet" href="./part.css" data-whole-href="./all.css">';
   const { startI18n, i18nRest } = await import("../i18n");
   const { deferMainRestCatalog, openFirstScreenGate } = await import("../lib/first-screen-gate");
   const { lazyPage } = await import("../lib/lazy-page");
@@ -80,9 +53,9 @@ async function start(piece: boolean) {
     </>,
   ));
   await show(CHAT);
-  expect(server.asked).toEqual([]); // not before the first messages
+  expect(whole()).toBeNull(); // not before the first messages
   await act(async () => openFirstScreenGate());
-  await vi.waitFor(() => expect(server.asked).toHaveLength(1));
+  await vi.waitFor(() => expect(whole()).not.toBeNull());
   await act(async () => void (await import("../i18n/locales/en/_meta.json?catalog=client-rest" as string))); // the words are in
 }
 
@@ -91,7 +64,6 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   vi.spyOn(console, "error").mockImplementation(() => {}); // React names the error a boundary caught
   vi.stubGlobal("caches", undefined);
-  server = stylesServer();
   sessionStorage.clear();
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
@@ -99,7 +71,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   act(() => root.unmount());
-  if (server.out()) await comes(); // the module's listeners go with its part
+  if (whole()) await comes(); // the module's listeners go with its part
   host.remove();
   document.head.innerHTML = "";
   vi.useRealTimers();
@@ -111,66 +83,34 @@ describe.each<How>(["404", "offline", "no answer"])("the whole stylesheet: %s", 
   describe.each([["without", false], ["with", true]])("%s a part of the chat that loads on demand", (_, piece) => {
     const chat = piece ? "chatpiece" : "chat";
 
-    it("leaves the chat drawn, and is had later without a reload", async () => {
+    it("leaves the chat drawn without a reload, and is had later", async () => {
       await start(piece);
-      await fails(how);
-      await later(3_000);
+      if (how !== "no answer") await fails(how);
+      await later(30_000);
       expect(text()).toBe(chat);
-      await fails(how);
-      expect(text()).toBe(chat);
-      expect(sessionStorage.length).toBe(0); // no reload by itself (lib/chunk-recovery.ts)
+      expect(sessionStorage.length).toBe(0);
       await comes();
       expect(document.head.querySelectorAll("link")).toHaveLength(1);
       expect(text()).toBe(chat);
     });
 
-    it("a page that needs it says so in its own place; the chat is still there after, and the page opens once it can", async () => {
+    it("a page that needs it waits, and recovers as from a script that is gone", async () => {
       await start(piece);
+      await show(SETTINGS);
+      expect(text()).toBe("loading");
+      if (how === "no answer") return;
       await fails(how);
-      await show(SETTINGS);
-      await saysSo(how);
-      await show(CHAT);
-      await later(3_000);
-      expect(text()).toBe(chat);
-      await show(SETTINGS);
-      expect(text()).toBe("loading"); // opened again, it tries again
-      await comes();
-      expect(text()).toBe("settings");
-      expect(sessionStorage.length).toBe(0);
-    });
-
-    it("a page that said so is drawn once the file comes after all", async () => {
-      await start(piece);
-      await show(SETTINGS);
-      await saysSo(how);
-      await comes();
-      expect(text()).toBe("settings");
+      expect(text()).toBe("loading"); // it asked once more
+      await fails(how);
+      expect(sessionStorage.length).toBe(1); // it reloads, at an address that links the whole file itself
     });
 
     it("a dialog opens all the same", async () => {
       await start(piece);
       await show(CHAT, true);
-      await fails(how);
+      if (how !== "no answer") await fails(how);
       await later(3_000);
       expect(text()).toBe(`${chat}dialog`);
     });
   });
-});
-
-it("a page whose file comes in the moment it gives up is drawn", async () => {
-  await start(false);
-  await later(3_000);
-  await show(SETTINGS);
-  const body = server.out()!.answers();
-  await later(10_000);
-  body.more(); // slow, so the request goes on for longer than the page waits
-  body.end();
-  await later(9_999);
-  expect(text()).toBe("loading");
-  await act(async () => {
-    vi.advanceTimersByTime(1); // the page gives up
-    server.applies();
-  });
-  expect(document.head.querySelectorAll("link")).toHaveLength(1);
-  expect(text()).toBe("settings");
 });

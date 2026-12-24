@@ -8,7 +8,7 @@
 // is drawn the moment its chunk is in. A failed load (the hub was redeployed under the page, or it is offline) is not
 // kept: the next render, preload or link asks again, and PageBoundary shows it in the meantime.
 import { createElement, use, useEffect, useLayoutEffect, useReducer, useState, useSyncExternalStore, type ComponentType } from "react";
-import { pageStyles } from "./rest-styles";
+import { restStyles } from "./rest-styles";
 import { routeAt, type Route } from "./router";
 
 type Loader = () => Promise<unknown>;
@@ -56,7 +56,7 @@ export function lazyPage<P extends object>(load: () => Promise<ComponentType<P>>
   let loading: Promise<ComponentType<P>> | null = null;
   const once = () =>
     (loading ??= load().then(async (p) => {
-      if (isPage) await pageStyles();
+      if (isPage) await restStyles();
       return p;
     }).then(
       (p) => (page = p),

@@ -530,17 +530,13 @@ one stylesheet.
 - **The order of the rules does not change.** The whole file is the same bytes as before the split. It goes right after
   the part, before the stylesheets that lazy pages add, and the part leaves once it applies. Vite's loader would append it
   after them, so the build takes it out of the lazy chunks' lists of files to load.
-- **When it does not come** (a deploy took it away, the network is gone, or nothing comes for 20 seconds), the drawn
-  conversation stays usable with the part: nothing it draws waits longer than the 3 seconds above, and the page is not
-  reloaded for it. The file is asked for again after 1, 4 and 15 seconds, then every 30, and at once when the network is
-  back or the page is shown again; a hidden page does not ask. It is downloaded with `fetch` and then linked from the
-  browser's cache, because removing a link does not end its request: open ones would add up, and over HTTP/1.1 six of
-  them block everything else the page asks the hub for. The service worker leaves that download alone (`strategy` in
-  `src/lib/sw-routes.ts`), since it does not hear that the page gave up; a copy it keeps is used first, without a
-  download. From the second failure on the page also looks for a new build (`src/lib/new-version.ts`), which ends in the
-  usual reload or notice when a deploy is the cause. Only a page that needs the file says **This page didn't load**, in
-  its own place, when its request and another one failed. Opened again it asks at once, and it is drawn by itself once
-  the file comes. Tests: `src/views/missing-styles.test.tsx`.
+- **When it does not come**, the drawn conversation stays: it has every rule it needs, and nothing it draws waits longer
+  than the 3 seconds above. The browser does the downloading: a failed file is asked for again after 30 seconds, or by
+  the next page that needs it, and a request that nothing answers is left to the browser, as for any other file. A page
+  that needs the file fails as when its own script is gone (`src/lib/chunk-recovery.ts`): the page reloads once by
+  itself, at an address that links the whole file from the start, and shows **This page didn't load** when it fails
+  again. Until the file is in, a side panel or a dialog can have a few spacings off. Tests:
+  `src/views/missing-styles.test.tsx`.
 
 A class name put together at run time (`` `mark-${kind}` ``) is in no code as a whole, so its rules would be missing
 until the whole file is in. Write class names whole, as Tailwind needs anyway.
