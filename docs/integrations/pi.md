@@ -248,9 +248,16 @@ disconnected and after the node restarts. The owner's sessions in pi-web ask
 through Pi's connection, which names them, and keep their tools. So do the
 owner's other sessions, terminals, timers and Agents.
 
-This decides whose request an ordinary command is. It is not a sandbox. A
-process that no longer has a parent in the visitor's session is not told as
-theirs, and on Windows the system does not tell the node which process asks.
+This decides whose request an ordinary command is. It is not a sandbox. Its
+limits:
+
+- A process that no longer has a parent in the visitor's session is not told as
+  theirs.
+- A command left running after pi-web stops listing the visitor's session is
+  treated as the owner's, like any other command there.
+- On Windows the node cannot yet tell which process is calling (#40033), so
+  commands in a visitor's session there are treated as the owner's.
+
 Persona restricts its own tools and omits owner memory, but Pi retains its local
 file and shell permissions: a visitor on a launcher without isolation can act as
 the owner's system user on that computer. Use a computer and working directory
