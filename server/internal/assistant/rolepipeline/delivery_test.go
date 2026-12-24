@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 
 type deliveryFixture struct {
 	*testCASStore
+	mu              sync.Mutex
 	onLink          func()
 	call            func(string, any, any) error
 	links, releases int
@@ -36,21 +39,26 @@ func (h *deliveryFixture) CheckRecovered(context.Context, assistantwire.RolePipe
 	return h.recoveryErr
 }
 func (h *deliveryFixture) Link(context.Context, assistantwire.RolePipelineStageSession) error {
+	h.mu.Lock()
 	h.links++
-	if h.onLink != nil {
-		h.onLink()
+	onLink := h.onLink
+	h.mu.Unlock()
+	if onLink != nil {
+		onLink()
 	}
 	return h.linkErr
 }
 func (h *deliveryFixture) Release(context.Context, assistantwire.RolePipelineMachineID, assistantwire.RolePipelineSessionID) {
+	h.mu.Lock()
 	h.releases++
+	h.mu.Unlock()
 }
 func (h *deliveryFixture) Logf(string, ...any) {}
 
 func TestStageStartReconcilesWithoutResending(t *testing.T) {
 	ctx, now := t.Context(), time.Now()
 	p := testPipeline(t, 2)
-	p.HotSwaps = []assistantwire.RolePipelineHotSwap{{StageIndex: 0, ToRole: p.Stages[0].Role, At: now}}
+	p.HotSwaps = []assistantwire.RolePipelineHotSwap{{StageIndex: 0, ToRole: p.Stages[0].Role, At: now, RequestKey: "current", Reason: "Finish the current stage"}}
 	h := &deliveryFixture{testCASStore: newTestCASStore(p)}
 	target := assistantwire.RolePipelineStageSession{MachineID: "box", Cwd: "/work"}
 	claimed, err := ClaimDelivery(ctx, h, p, target, "prior", now)
@@ -59,6 +67,15 @@ func TestStageStartReconcilesWithoutResending(t *testing.T) {
 	}
 	if _, err := ClaimDelivery(ctx, h, p, target, "prior", now); !errors.Is(err, ErrConflict) {
 		t.Fatalf("second dispatch: %v", err)
+	}
+	claimed.HotSwaps = append(claimed.HotSwaps, assistantwire.RolePipelineHotSwap{StageIndex: 1, ToRole: p.Stages[1].Role, At: now.Add(time.Second), RequestKey: "future", Reason: "Wait for the next stage"})
+	claimed, err = h.Save(ctx, claimed, claimed.Revision, now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed.Delivery.HotSwapKey != hotSwapKey(claimed.HotSwaps[0]) ||
+		!strings.Contains(StageMessage(claimed, 0, "en", "Current work", ""), claimed.HotSwaps[0].Reason) {
+		t.Fatalf("future switch hid the current handoff: %+v", claimed)
 	}
 	if _, err := Decide(claimed, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "doc"}, now); !errors.Is(err, ErrConflict) {
 		t.Fatalf("pending report: %v", err)
@@ -86,7 +103,7 @@ func TestStageStartReconcilesWithoutResending(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ := h.load()
-	if !got.HotSwaps[0].HandoffSent || got.Delivery != nil || !StageBoundToAgent(got, "box", "next") || h.releases != 1 {
+	if !got.HotSwaps[0].HandoffSent || got.HotSwaps[1].HandoffSent || got.Delivery != nil || !StageBoundToAgent(got, "box", "next") || h.releases != 1 {
 		t.Fatalf("confirmed: %+v", got)
 	}
 	if err := ReconcileDelivery(ctx, h, restarted, now); !errors.Is(err, ErrConflict) || h.links != 2 || h.releases != 1 {
@@ -341,5 +358,48 @@ func TestStageRecoveryRejectsMismatchedReceipt(t *testing.T) {
 	got, err := h.load()
 	if err != nil || got.Delivery != nil || got.State != assistantwire.RolePipelineNeedsUser || h.links != 0 || h.releases != 0 {
 		t.Fatalf("contradictory receipt: %+v, %v", got, err)
+	}
+}
+
+type checkedReleaseHost struct {
+	*deliveryFixture
+	unlinkErr error
+}
+
+func (h *checkedReleaseHost) ReleaseDelivery(ctx context.Context, machine assistantwire.RolePipelineMachineID, session assistantwire.RolePipelineSessionID) error {
+	if h.unlinkErr != nil {
+		return h.unlinkErr
+	}
+	h.Release(ctx, machine, session)
+	return nil
+}
+
+func TestCancelledDeliveryRemainsClaimedUntilLateStartIsReleased(t *testing.T) {
+	ctx, now := t.Context(), time.Now().UTC()
+	p := testPipeline(t, 2)
+	p.State, p.ArchivedAt = assistantwire.RolePipelineCancelled, now
+	p.Delivery = &assistantwire.RoleStageDelivery{Key: "late", Target: assistantwire.RolePipelineStageSession{MachineID: "box"}}
+	h := &checkedReleaseHost{deliveryFixture: &deliveryFixture{testCASStore: newTestCASStore(p)}, unlinkErr: errors.New("unlink failed")}
+	h.call = func(method string, params, out any) error {
+		if method != proto.MethodStartStatus || params.(proto.StartStatusParams).IdempotencyKey != p.Delivery.Key {
+			t.Fatalf("unexpected device operation %s %+v", method, params)
+		}
+		*out.(*proto.StartStatus) = proto.StartStatus{State: proto.StartStatusStarted, SessionID: "late"}
+		return nil
+	}
+	if err := ReconcileDelivery(ctx, h, p, now); !errors.Is(err, h.unlinkErr) {
+		t.Fatalf("release failure=%v", err)
+	}
+	pending, _ := h.load()
+	if pending.Delivery == nil || pending.Delivery.Key != p.Delivery.Key || h.releases != 0 {
+		t.Fatalf("lost claim after unsuccessful cleanup: %+v", pending)
+	}
+	h.unlinkErr = nil
+	if err := ReconcileDelivery(ctx, h, pending, now.Add(time.Minute)); !errors.Is(err, ErrConflict) {
+		t.Fatalf("cancelled handoff=%v", err)
+	}
+	done, _ := h.load()
+	if done.Delivery != nil || h.releases != 1 || h.links != 0 {
+		t.Fatalf("delivery=%+v releases=%d links=%d", done.Delivery, h.releases, h.links)
 	}
 }

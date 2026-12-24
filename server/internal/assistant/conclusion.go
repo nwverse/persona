@@ -524,6 +524,10 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 	}
 	var earlier []string
 	if old := b.asks[t.ID]; old != nil {
+		if old.Answer.HandbackPending() && !acceptAskStale(old, t) {
+			b.mu.Unlock()
+			return false
+		}
 		if in.Outcome != outcomeDecide && (old.AskedAt.IsZero() || !old.Conclusion && !acceptAskStale(old, t)) {
 			// A "Please verify" card is going out, or is up for this round: it is this conclusion. A decision is not: it
 			// stands in for a "Please verify" still being written, which then gives way (postAsk, #3804).

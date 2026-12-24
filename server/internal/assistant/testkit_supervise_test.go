@@ -2443,3 +2443,17 @@ func installStaleTestTodo(s *Service, task Todo) {
 	s.todos.todos[task.ID] = &task
 	s.todos.loaded = true
 }
+
+func decisionHandbackSlot(todo, key string) string {
+	return (superviseSignal{Todo: todo, Kind: sigIdle, Key: key, Handoff: true}).id()
+}
+
+func idleDigestSends(f *fakeHub, conversation string) []string {
+	var out []string
+	for _, send := range assistantSendsTo(f, conversation) {
+		if text, _ := send["text"].(string); strings.Contains(text, "signal="+sigIdle) {
+			out = append(out, text)
+		}
+	}
+	return out
+}

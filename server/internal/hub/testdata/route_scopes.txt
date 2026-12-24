@@ -1423,6 +1423,7 @@ todos.write          POST /api/v1/tasks/{id}/decisions
 -                    POST /api/v1/tasks/{id}/pipeline/dispatch
 -                    POST /api/v1/tasks/{id}/pipeline/hot-swap
 -                    POST /api/v1/tasks/{id}/pipeline/receipt
+-                    POST /api/v1/tasks/{id}/pipeline/recover
 -                    POST /api/v1/tasks/{id}/pipeline/resume
 tasks.plan           POST /api/v1/tasks/{id}/plans
 -                    POST /api/v1/tasks/{id}/reconcile/confirm
@@ -1465,6 +1466,7 @@ todos.write          POST /api/v1/todos/{id}/decisions
 -                    POST /api/v1/todos/{id}/pipeline/dispatch
 -                    POST /api/v1/todos/{id}/pipeline/hot-swap
 -                    POST /api/v1/todos/{id}/pipeline/receipt
+-                    POST /api/v1/todos/{id}/pipeline/recover
 -                    POST /api/v1/todos/{id}/pipeline/resume
 tasks.plan           POST /api/v1/todos/{id}/plans
 -                    POST /api/v1/todos/{id}/reconcile/confirm

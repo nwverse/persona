@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"pgregory.net/rapid"
@@ -26,32 +25,12 @@ import (
 	"time"
 )
 
-// testModelRoles are the live worker roles pipeline tests start from. They live in /model-roles, the one source
-// (docs/assistant/collaboration-roles.md), and carry real launchers rather than bare runtimes.
-func testModelRoles() map[string]assistantwire.ModelTier {
-	return map[string]assistantwire.ModelTier{
-		"codeinsight": {Launcher: "claude", DisplayName: "Code Insight", Description: "Read-only investigation."},
-		"dev":         {Launcher: "isoline-claude", DisplayName: "Developer", Description: "Implements the change."},
-		"fast":        {Launcher: "codex", DisplayName: "Fast Fixer"},
-		"review":      {Launcher: "claude", DisplayName: "Reviewer", Description: "Checks the exact commit."},
-		"summarizer":  {Launcher: "claude", DisplayName: "Summarizer", PipelineKind: assistantwire.RolePipelineStageKindCustom},
-	}
+func (s *Service) applyRolePipelineReceipt(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
+	return rolepipeline.ApplyPipelineReceipt(ctx, s.rolePipelineManagerHost(), todoID, in, expected, now)
 }
 
-// seedModelRoles installs roles as the live catalog of s's models component, the way Settings › Models saves them.
-func seedModelRoles(t testing.TB, s *Service, roles map[string]assistantwire.ModelTier) {
-	t.Helper()
-	st := s.store()
-	if st == nil {
-		t.Fatal("seed model roles: no store")
-	}
-	profiles := models.ModelProfiles{Revision: 1, Profiles: []assistantwire.ModelProfile{{ID: "test", Name: "Test", Tiers: roles}}}
-	if err := st.PutSetting(t.Context(), models.ModelProfilesKey, profiles); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.PutSetting(t.Context(), models.ModelProfileStateKey, models.ModelProfileState{Active: "test"}); err != nil {
-		t.Fatal(err)
-	}
+func (s *Service) hotSwapRole(ctx context.Context, todoID string, in assistantwire.RolePipelineHotSwapRequest, now time.Time) (*assistantwire.RolePipeline, error) {
+	return rolepipeline.HotSwap(ctx, s.rolePipelineRouteHost(), todoID, in, now)
 }
 
 // enablePipelineOffline turns the Labs switch on when the service has no settings store; tests that only exercise
@@ -60,34 +39,6 @@ func enablePipelineOffline(t testing.TB, s *Service) {
 	t.Helper()
 	on := true
 	setSettings(t, s, func(v *Settings) { v.CollaborationRoles = &on })
-}
-
-// saveTestPipeline normalizes stages against the test roles and saves the document, for a service without a store.
-func saveTestPipeline(t testing.TB, s *Service, todo Todo, stages []assistantwire.RolePipelineStage) *assistantwire.RolePipeline {
-	t.Helper()
-	p, err := rolepipeline.Normalize(todo.ID, todo.Title, assistantwire.RolePipelineStartRequest{Stages: stages}, 2, time.Now(), testCollaborationRoles())
-	require(t, err == nil, "%v", err)
-	saved, err := s.saveRolePipeline(t.Context(), p, 0, time.Now())
-	require(t, err == nil, "%v", err)
-	return saved
-}
-
-// enablePipeline turns the Labs switch on and installs roles (testModelRoles plus extra) as the live catalog.
-func enablePipeline(t testing.TB, s *Service, extra map[string]assistantwire.ModelTier) {
-	t.Helper()
-	on := true
-	setSettings(t, s, func(v *Settings) { v.CollaborationRoles = &on })
-	roles := testModelRoles()
-	maps.Copy(roles, extra)
-	seedModelRoles(t, s, roles)
-}
-func testCollaborationRoles() []assistantwire.CollaborationRole {
-	tiers := testModelRoles()
-	out := make([]assistantwire.CollaborationRole, 0, len(tiers))
-	for _, id := range rolepipeline.Order(tiers) {
-		out = append(out, rolepipeline.FromTier(id, tiers[id]))
-	}
-	return out
 }
 
 // pipelineTestStore keeps the pipeline rows of this test across service restarts, as the database does.
@@ -183,19 +134,19 @@ func TestRolePipelineRoutesGatedAndDurableAcrossRestart(t *testing.T) {
 	}
 	// A restart reads the same document from the store.
 	restarted := newServiceOn(t, f, st)
+	putTodo(restarted, todo) // This store persists the pipeline rows only.
 	p, err := restarted.loadRolePipeline(ctx, todo.ID)
 	require(t, !(err != nil || p == nil || p.Title != "Bug fix" || p.MaxReworkRounds != 2 || p.Revision != created.Pipeline.Revision), "after restart: %+v %v", p, err)
 	// Hot-swap changes the role in place and records the handoff; the runtime follows the role catalog and the
 	// workspace and permission are untouched.
 	w = pipelinePost(t, restarted, "/api/v1/todos/"+todo.ID+"/pipeline/hot-swap",
 		`{"role":"@fast","reason":"smaller change"}`)
-	require(t, !(w.Code != http.StatusOK), "hot-swap: %d %s", w.Code, w.Body.String())
-	var swapped assistantwire.RolePipelineResponse
-	_ = json.Unmarshal(w.Body.Bytes(), &swapped)
-	if swapped.Pipeline == nil || swapped.Pipeline.Stages[0].Role != "@fast" || swapped.Pipeline.Stages[0].Launcher != "codex" ||
-		swapped.Pipeline.Stages[0].Model != "" || len(swapped.Pipeline.HotSwaps) != 1 ||
-		swapped.Pipeline.HotSwaps[0].HandoffSent || swapped.Pipeline.HotSwaps[0].FromRole != "@codeinsight" {
-		t.Fatalf("swapped = %+v", swapped.Pipeline)
+	require(t, w.Code == http.StatusConflict, "hot-swap with no runner: %d %s", w.Code, w.Body.String())
+	swapped := mustRolePipeline(t, restarted, todo.ID)
+	if swapped.Stages[0].Role != "@fast" || swapped.Stages[0].Launcher != "codex" ||
+		swapped.Stages[0].Model != "" || len(swapped.HotSwaps) != 1 ||
+		swapped.HotSwaps[0].HandoffSent || swapped.HotSwaps[0].FromRole != "@codeinsight" {
+		t.Fatalf("swapped = %+v", swapped)
 	}
 	// Receipts advance the same durable document end to end.
 	head := strings.Repeat("e", 40)
@@ -226,15 +177,17 @@ func TestRolePipelineRestartAfterCancel(t *testing.T) {
 		`{"role":"@review","kind":"review","prompt":"review it"}]}`
 	path := "/api/v1/todos/" + todo.ID + "/pipeline"
 	require(t, pipelinePost(t, s, path, body).Code == http.StatusOK, "create pipeline")
-	h := rolePipelineManagerHost{s}.Delivery(todo.ID)
+	h := s.rolePipelineManagerHost().Delivery(todo.ID)
 	p, err := rolepipeline.ClaimDelivery(t.Context(), h, mustRolePipeline(t, s, todo.ID), assistantwire.RolePipelineStageSession{MachineID: "box"}, "", time.Now())
 	require(t, err == nil, "claim: %v", err)
 	require(t, pipelinePost(t, s, path, body).Code == http.StatusConflict, "replaced an unconfirmed handoff")
 	require(t, pipelinePost(t, s, path+"/cancel", `{}`).Code == http.StatusOK, "cancel")
-	again := pipelinePost(t, s, path, body)
-	require(t, again.Code == http.StatusOK, "create after cancel: %d %s", again.Code, again.Body.String())
+	require(t, pipelinePost(t, s, path, body).Code == http.StatusConflict, "replaced an unconfirmed cancelled handoff")
+	require(t, mustRolePipeline(t, s, todo.ID).Delivery.Key == p.Delivery.Key, "lost the cancelled delivery key")
 	err = rolepipeline.FinishDelivery(t.Context(), h, p.Delivery, "late", "claude", nil, time.Now())
 	require(t, err == rolepipeline.ErrConflict, "stale delivery: %v", err)
+	again := pipelinePost(t, s, path, body)
+	require(t, again.Code == http.StatusOK, "create after cancellation settled: %d %s", again.Code, again.Body.String())
 	out := mustRolePipeline(t, s, todo.ID)
 	require(t, out.State == assistantwire.RolePipelineRunning && out.Revision > p.Revision && out.Delivery == nil && len(out.StageSessions) == 0, "recreated pipeline = %+v", out)
 }
@@ -268,8 +221,9 @@ func TestRolePipelineAcceptsValidModelRoleHandles(t *testing.T) {
 		{Role: "@qa_1", Prompt: "check it"},
 	}}, time.Now())
 	require(t, !(err != nil || string(created.Stages[0].Role) != "@qa_1"), "create with an underscore handle: %+v %v", created, err)
-	if _, err := s.hotSwapRole(t.Context(), todo.ID, assistantwire.RolePipelineHotSwapRequest{Role: "@0-verify"}, time.Now()); err != nil {
-		t.Fatalf("hot-swap to a leading-digit handle: %v", err)
+	swapped, err := s.hotSwapRole(t.Context(), todo.ID, assistantwire.RolePipelineHotSwapRequest{Role: "@0-verify"}, time.Now())
+	if !errors.Is(err, rolepipeline.ErrConflict) || swapped == nil || swapped.Stages[0].Role != "@0-verify" {
+		t.Fatalf("leading-digit handle should be accepted and wait for a worker: %+v %v", swapped, err)
 	}
 }
 func TestRolePipelineStageZeroKeepsItsRoleOverTheDefault(t *testing.T) {
@@ -317,8 +271,8 @@ func TestTodoRolePipelineSummaryProjectionAndLiveUpdates(t *testing.T) {
 	if _, _, err := s.applyRolePipelineReceipt(t.Context(), todo.ID, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "a.md"}, pipeline.Revision, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.hotSwapRole(t.Context(), todo.ID, assistantwire.RolePipelineHotSwapRequest{Role: "@fast"}, time.Now()); err != nil {
-		t.Fatal(err)
+	if _, err := s.hotSwapRole(t.Context(), todo.ID, assistantwire.RolePipelineHotSwapRequest{Role: "@fast"}, time.Now()); !errors.Is(err, rolepipeline.ErrConflict) {
+		t.Fatalf("hot-swap without an available worker: %v", err)
 	}
 	list, _ = s.listedTodos(t.Context(), false)
 	if rp := list[0].RolePipeline; rp == nil || rp.Current != 1 || rp.LastSwap == nil || rp.LastSwap.ToRole != "@fast" || !rp.Stages[0].Done {
@@ -331,7 +285,7 @@ func TestTodoRolePipelineSummaryProjectionAndLiveUpdates(t *testing.T) {
 		t.Fatal(err)
 	}
 	list, _ = s.listedTodos(t.Context(), false)
-	if rp := list[0].RolePipeline; rp == nil || rp.State != "rework" || rp.LastFinding != "timer leak" || !rp.Stages[2].SentBack || rp.ReworkRounds != 1 {
+	if rp := list[0].RolePipeline; rp == nil || rp.State != "rework" || rp.LastFinding == "" || rp.LastFinding != rp.HumanReason || strings.Contains(rp.LastFinding, "timer leak") || !strings.Contains(rp.TechnicalDetail, "timer leak") || !rp.Stages[2].SentBack || rp.ReworkRounds != 1 {
 		t.Fatalf("summary rework: %+v", rp)
 	}
 	off := false
@@ -362,7 +316,7 @@ func TestRolePipelineSummaryClearsReworkAfterPass(t *testing.T) {
 	}
 	list, err := s.listedTodos(t.Context(), false)
 	require(t, !(err != nil || len(list) != 1 || list[0].RolePipeline == nil), "rework summary: %+v %v", list, err)
-	if rp := list[0].RolePipeline; rp.State != assistantwire.RolePipelineStateRework || !rp.Stages[1].SentBack || rp.LastFinding != "timer leak" {
+	if rp := list[0].RolePipeline; rp.State != assistantwire.RolePipelineStateRework || !rp.Stages[1].SentBack || rp.LastFinding == "" || rp.LastFinding != rp.HumanReason || strings.Contains(rp.LastFinding, "timer leak") || !strings.Contains(rp.TechnicalDetail, "timer leak") {
 		t.Fatalf("active rework should carry its sent-back stage and finding: %+v", rp)
 	}
 	if _, _, err := s.applyRolePipelineReceipt(t.Context(), todo.ID, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: second}, 0, time.Now()); err != nil {
@@ -503,12 +457,6 @@ func TestRoleStageHandoffStartsNewRuntimeAndReleasesPrevious(t *testing.T) {
 	require(t, len(starts) == 1, "handoff starts = %+v", starts)
 	prompt, _ := starts[0]["prompt"].(string)
 	require(t, strings.Contains(prompt, "Shape the design on codex."), "missing stage prompt: %q", prompt)
-}
-func mustRolePipeline(t *testing.T, s *Service, todoID string) *assistantwire.RolePipeline {
-	t.Helper()
-	p, err := s.loadRolePipeline(t.Context(), todoID)
-	require(t, err == nil && p != nil, "pipeline %s = %+v %v", todoID, p, err)
-	return p
 }
 func TestAgentStartRolePipelineStartsFirstStage(t *testing.T) {
 	s, f := newQuietService(t)
@@ -1264,12 +1212,6 @@ func TestOwnerUserCheckPassCompletesThePipelineAndCompletedCannotBeCancelled(t *
 		t.Fatalf("failed cancel changed the completed pipeline: %+v", p)
 	}
 }
-func require(t testing.TB, ok bool, format string, args ...any) {
-	t.Helper()
-	if !ok {
-		t.Fatalf(format, args...)
-	}
-}
 func parallelDoc(t *testing.T, s *Service, title string) (Todo, string) {
 	todo, now, head := roleTestTodo(t, s, title, "server", "writer", "claude", "/code/app"), time.Now(), strings.Repeat("a", 40)
 	_, err := s.createRolePipelineDocument(t.Context(), todo, assistantwire.RolePipelineStartRequest{Stages: []assistantwire.RolePipelineStage{{Role: "@dev", Prompt: "fix"}, {Role: "@review", Kind: assistantwire.RoleStageReview, ParallelRoles: []assistantwire.CollaborationRoleSlug{"@review", "@codeinsight"}, Prompt: "verify"}}}, now)
@@ -1348,10 +1290,13 @@ func TestParallelVerifyStartsReadOnlySeatsLinksImmediately(t *testing.T) {
 		s.todos.mu.RUnlock()
 		return active == 0 && len(startsOf(f)) == 2
 	})
-	require(t, !slices.ContainsFunc(startsOf(f), func(st map[string]any) bool {
-		return st["readonly"] != true || st["enforce_readonly"] != true || st["permission_mode"] != "plan"
-	}), "seat start params = %+v", startsOf(f))
 	p := mustRolePipeline(t, s, todo.ID)
+	seats := p.Stages[1].VerifySeats
+	require(t, !slices.ContainsFunc(startsOf(f), func(st map[string]any) bool {
+		key := proto.KeyOfStart(st)
+		return key == "" || key != seats[0].StartRPCKey && key != seats[1].StartRPCKey || key == seats[0].StartKey || key == seats[1].StartKey ||
+			st["readonly"] != true || st["enforce_readonly"] != true || st["permission_mode"] != "plan"
+	}), "seat start params = %+v", startsOf(f))
 	require(t, p.State == assistantwire.RolePipelineCancelled && len(p.Attempts) == 2 && p.Stages[1].VerifySeats[1].SessionID == "" && p.Stages[1].VerifySeats[1].State == assistantwire.RolePipelineSeatStatePending, "cancelled pipeline changed: %s %d %+v", p.State, len(p.Attempts), p.Stages[1].VerifySeats)
 	require(t, func() bool { _, ok := rolePipelineAgent(todoNow(s, todo.ID)); return !ok }(), "an Agent stayed active after cancel")
 }
@@ -1796,13 +1741,13 @@ func TestRolePipelinePreservesAutonomousPlanBypassAcrossReadonlyRework(t *testin
 					require(t, err == nil, "stage %d: %v", receipt.StageIndex, err)
 				}
 				if store.failBindings.Store(tc.fail); path == "rework" {
-					s.dispatchRoleStage(ctx, todoNow(s, todo.ID), mustRolePipeline(t, s, todo.ID))
-				} else if _, err = s.resumeRolePipeline(ctx, todo.ID, time.Now()); !tc.refused {
+					err = s.dispatchRoleStage(ctx, todoNow(s, todo.ID), mustRolePipeline(t, s, todo.ID))
+				} else if _, err = rolepipeline.Resume(ctx, s.rolePipelineRouteHost(), todo.ID, time.Now()); !tc.refused {
 					require(t, err == nil, "resume: %v", err)
 				}
 				if tc.refused {
 					p := mustRolePipeline(t, s, todo.ID)
-					require(t, len(startsOf(f)) == 0 && p.State == assistantwire.RolePipelineNeedsUser, "%s with starts %+v", p.State, startsOf(f))
+					require(t, len(startsOf(f)) == 0 && (p.State == assistantwire.RolePipelineNeedsUser || tc.fail && err != nil), "%s err=%v with starts %+v", p.State, err, startsOf(f))
 					return
 				}
 				waitFor(t, "next writer", func() bool { return len(startsOf(f)) == 1 })
@@ -1914,4 +1859,51 @@ func TestRolePipelineResumeBlockedEndpoint(t *testing.T) {
 	// Repeating resume while already in rework is refused cleanly.
 	wAgain := pipelinePost(t, s, "/api/v1/todos/"+todo.ID+"/pipeline/resume", `{}`)
 	require(t, wAgain.Code == http.StatusConflict || wAgain.Code == http.StatusBadRequest, "expected refusal on non-needs_user resume, got %d %s", wAgain.Code, wAgain.Body.String())
+}
+
+func TestRolePipelineDonePatchClosesCurrentTaskOccurrence(t *testing.T) {
+	for _, reopen := range []bool{false, true} {
+		name := "failed start"
+		if reopen {
+			name = "reopened after initial read"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := newServiceOn(t, newFakeHub().withMachine(), newPipelineTestStore())
+			enablePipeline(t, s, nil)
+			todo, err := s.createTodo(t.Context(), "Finish the collaboration", "", "conv1", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			saveTestPipeline(t, s, todo, []assistantwire.RolePipelineStage{{Role: "@dev", Prompt: "finish"}})
+			done, open := true, false
+			if reopen {
+				if _, err := s.editTodo(t.Context(), todo.ID, db.TodoEdit{Done: &done}); err != nil {
+					t.Fatal(err)
+				}
+				var reopened bool
+				s.editWriteHook = func(id string) {
+					if id == todo.ID && !reopened {
+						reopened = true
+						if _, err := s.editTodo(t.Context(), id, db.TodoEdit{Done: &open}); err != nil {
+							t.Fatal(err)
+						}
+						if p := mustRolePipeline(t, s, id); p.State == assistantwire.RolePipelineCancelled {
+							t.Fatal("concurrent reopen did not reopen the pipeline")
+						}
+					}
+				}
+			} else if err := s.failTodo(t.Context(), todo.ID, "The worker could not start"); err != nil {
+				t.Fatal(err)
+			}
+
+			out, err := s.editTodo(t.Context(), todo.ID, db.TodoEdit{Done: &done})
+			if err != nil || !out.closedForGood() {
+				t.Fatalf("completion = %+v, %v", out, err)
+			}
+			p := mustRolePipeline(t, s, todo.ID)
+			if p.State != assistantwire.RolePipelineCancelled || !p.ClosedAt.Equal(*out.DoneAt) || p.ClosedReason != assistantwire.RolePipelineClosedTaskClosed {
+				t.Fatalf("pipeline did not close with this completion: %+v", p)
+			}
+		})
+	}
 }

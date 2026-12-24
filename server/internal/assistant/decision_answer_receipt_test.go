@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery/deliverytest"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -38,22 +40,9 @@ func recordedDecisionFixture(t *testing.T) (*Service, *fakeHub, Todo, *db.DB, ac
 	return s, f, todo, database, *a
 }
 
-func decisionRowsForRound(t *testing.T, database *db.DB, id string, a acceptAsk) []db.TodoDecisionRow {
-	t.Helper()
-	rows, err := database.ListTodoDecisions(context.Background(), id, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	askID := decisionReceiptKey(a.AskedAt)
-	return slices.DeleteFunc(rows, func(row db.TodoDecisionRow) bool { return row.AskID != askID })
-}
-
 func assertDecisionRecorded(t *testing.T, s *Service, database *db.DB, todoID string, a acceptAsk) {
 	t.Helper()
-	rows := decisionRowsForRound(t, database, todoID, a)
-	if len(rows) != 1 {
-		t.Fatalf("round decisions: %+v", rows)
-	}
+	deliverytest.CheckDecisionRows(t, database, todoID, decisionReceiptKey(a.AskedAt))
 	if got := askOf(s, todoID); got == nil || got.AcceptedAt.IsZero() || got.Answer == nil {
 		t.Fatalf("ask receipt not settled: %+v", got)
 	}
@@ -107,58 +96,62 @@ func TestRecordedDecisionDeliverySuccess(t *testing.T) {
 
 func TestRecordedDecisionUnknownKeepsReceiptAndRetryIsIdempotent(t *testing.T) {
 	s, f, todo, database, a := recordedDecisionFixture(t)
-	failSends(f, context.DeadlineExceeded)
-	rec := answerAsk(s, todo.ID, map[string]string{})
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("unknown accept: %d %s", rec.Code, rec.Body)
-	}
-	var reply map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &reply); err != nil || reply["delivered"] != "pending" {
-		t.Fatalf("pending reply: %s", rec.Body)
-	}
-	assertDecisionRecorded(t, s, database, todo.ID, a)
-	if got := askOf(s, todo.ID).Answer; got.Delivery != decisionAnswerPending {
-		t.Fatalf("delivery receipt: %+v", got)
-	}
-
-	// A repeated click returns the same durable receipt and never inserts a second decision or starts another send.
-	before := len(sentToAgent(f))
-	again := answerAsk(s, todo.ID, map[string]string{})
-	if again.Code != http.StatusAccepted {
-		t.Fatalf("repeat accept: %d %s", again.Code, again.Body)
-	}
-	assertDecisionRecorded(t, s, database, todo.ID, a)
-	if sends := len(sentToAgent(f)); sends != before {
-		t.Fatalf("repeat caused a send: %d -> %d", before, sends)
-	}
-
-	failSends(f, nil)
-	f.answerNode(proto.MethodSessionEchoStatus, func(string, json.RawMessage) (any, error) {
-		return proto.SessionEchoStatus{State: proto.EchoKnownUnseen}, nil
+	deliverytest.CheckUnknownAnswer(t, waitFor, deliverytest.UnknownAnswer{
+		Key:      decisionAnswerSendKey(todo.ID, a.AskedAt),
+		Fail:     func(err error) { failSends(f, err) },
+		Accept:   func() *httptest.ResponseRecorder { return answerAsk(s, todo.ID, map[string]string{}) },
+		Recorded: func() { assertDecisionRecorded(t, s, database, todo.ID, a) },
+		Receipt:  func() *decisionAnswerReceipt { return askOf(s, todo.ID).Answer },
+		Waiting:  func() bool { return s.rolePipelineTaskFacts(t.Context(), todo, time.Now()).Waiting },
+		Sends:    func() int { return len(sentToAgent(f)) },
+		Retry: func() {
+			f.answerNode(proto.MethodSessionEchoStatus, deliverytest.DecisionUnseen)
+			f.mu.Lock()
+			f.hello.TodoAnswerDelivery = true
+			f.mu.Unlock()
+			s.scheduleDecisionAnswer(todo.ID, a.AskedAt)
+		},
+		Told: func() []assistantwire.TodoAnswerDelivery { return answerDeliveriesTold(f) },
 	})
-	f.mu.Lock()
-	f.hello.TodoAnswerDelivery = true // the hub settles the receipts of the writes answered pending (#25289)
-	f.mu.Unlock()
-	s.scheduleDecisionAnswer(todo.ID, a.AskedAt)
-	waitFor(t, "recorded decision delivery", func() bool {
-		got := askOf(s, todo.ID)
-		return got != nil && got.Answer != nil && got.Answer.Delivery == decisionAnswerSent
-	})
-	waitFor(t, "the hub told how the answer went", func() bool { return len(answerDeliveriesTold(f)) > 0 })
-	want := assistantwire.TodoAnswerDelivery{Ref: decisionAnswerSendKey(todo.ID, a.AskedAt), Delivered: "yes"}
-	for _, told := range answerDeliveriesTold(f) {
-		if told != want {
-			t.Fatalf("told the hub %+v, want %+v", told, want)
+}
+
+func TestRecordedStoppedDecisionRestartHandsBackOnce(t *testing.T) {
+	deliverytest.CheckHandbackRestart(t, todoTestDB, waitFor, func(t *testing.T, database *db.DB, st Store, stop proto.StopCause) deliverytest.Handback {
+		s, f, todo := newDecisionAnswerServiceOn(t, st)
+		askRyokanDecision(t, s, f, todo.ID)
+		a, link := askOf(s, todo.ID), todo.Agents[0]
+		s.stopSuperviseTimers()
+		if stop != "" {
+			worker := stoppedBoxAgent(link.SessionID)
+			worker.Capabilities.StopCause = stop
+			f.setSessions(link.MachineID, worker)
+		} else {
+			agentAtWork(f, todo)
 		}
-	}
-	if sends := len(sentToAgent(f)); sends != before+1 {
-		t.Fatalf("retry sends: %d -> %d", before, sends)
-	}
-	third := answerAsk(s, todo.ID, map[string]string{})
-	if third.Code != http.StatusOK {
-		t.Fatalf("sent replay: %d %s", third.Code, third.Body)
-	}
-	assertDecisionRecorded(t, s, database, todo.ID, a)
+		return deliverytest.Handback{Task: todo.ID, Machine: link.MachineID, Session: link.SessionID, AskedAt: a.AskedAt, Choice: a.Recommend,
+			OnNode: func(method string, reply deliverytest.NodeReply) { f.answerNode(method, reply) },
+			Accept: func() *httptest.ResponseRecorder { return answerAsk(s, todo.ID, map[string]string{}) },
+			AskAgain: func() bool {
+				return s.askConclusion(t.Context(), todoNow(s, todo.ID), conclusionInput{Outcome: outcomeDecide, Note: "Another decision"})
+			},
+			Pending: func() bool {
+				return slices.ContainsFunc(pendingFor(s, todo.ID), func(g superviseSignal) bool { return g.Handoff })
+			},
+			Restart: func() {
+				agentAtWork(f, todo) // the original worker is now available but must not receive the answer
+				s = newServiceOn(t, f, database)
+				s.stopSuperviseTimers()
+				setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
+				if _, err := s.acceptAskLocked(todo.ID); err != nil {
+					t.Fatal(err)
+				}
+			},
+			Replay:  func() { s.replayPendingDecisionAnswers(t.Context(), 0) },
+			Wake:    func() { wakeRound(s) },
+			Receipt: func() *decisionAnswerReceipt { return askOf(s, todo.ID).Answer },
+			Sent:    func() []map[string]any { return assistantSendsTo(f, "conv1") },
+		}
+	})
 }
 
 func TestRecordedDecisionRecoveryAfterRestart(t *testing.T) {
@@ -168,6 +161,7 @@ func TestRecordedDecisionRecoveryAfterRestart(t *testing.T) {
 		t.Fatalf("accept: %d %s", rec.Code, rec.Body)
 	}
 	failSends(f, nil)
+	f.answerNode(proto.MethodSessionEchoStatus, deliverytest.DecisionUnseen)
 	restarted := newServiceOn(t, f, database)
 	restarted.replayPendingDecisionAnswers(context.Background(), 2*decisionSweepEvery)
 	waitFor(t, "restarted decision delivery", func() bool {
@@ -177,6 +171,40 @@ func TestRecordedDecisionRecoveryAfterRestart(t *testing.T) {
 	assertDecisionRecorded(t, restarted, database, todo.ID, a)
 	if told := answerDeliveriesTold(f); len(told) != 0 { // a hub whose hello does not take it is told nothing
 		t.Fatalf("told an older hub %+v", told)
+	}
+}
+
+func TestRolePipelineDeliveredDecisionResumesAfterHubRetellWindow(t *testing.T) {
+	s, f, todo, database, ask := recordedDecisionFixture(t)
+	link := todo.Agents[0]
+	f.setSessions(link.MachineID, proto.Session{MachineID: link.MachineID, SessionID: link.SessionID,
+		Agent: "claude", Cwd: "/code/app", State: proto.StateWorking, Status: proto.StatusWorking})
+	blockDecisionPipeline(t, s, todo, link.MachineID, link.SessionID)
+	now := time.Now().UTC()
+	if err := s.userDecided(t.Context(), todo.ID, ask.AskedAt); err != nil {
+		t.Fatal(err)
+	}
+	// The previous manager wrote the receipt and stopped before resuming.
+	// This receipt is deliberately older than the Hub retell window.
+	ask.AcceptedAt = now.Add(time.Second)
+	ask.Answer = &decisionAnswerReceipt{Choice: ask.Recommend, Answer: ask.Recommend,
+		Delivery: decisionAnswerSent, PipelineResumePending: true, UpdatedAt: now.Add(-48 * time.Hour)}
+	if err := database.PutSetting(t.Context(), acceptanceKey, map[string]*acceptAsk{todo.ID: &ask}); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.hello.TodoAnswerDelivery = true
+	f.mu.Unlock()
+	restarted := newServiceOn(t, f, database)
+	setCollaborationRoles(t, restarted, true)
+	before := len(sentToAgent(f))
+	restarted.replayPendingDecisionAnswers(t.Context(), 0)
+	got := mustRolePipeline(t, restarted, todo.ID)
+	if got.State != assistantwire.RolePipelineRunning || len(sentToAgent(f)) != before || len(answerDeliveriesTold(f)) != 0 {
+		t.Fatalf("restart failed to resume the confirmed answer without resending: %+v", got)
+	}
+	if a := askOf(restarted, todo.ID); a == nil || a.Answer == nil || a.Answer.PipelineResumePending {
+		t.Fatalf("confirmed resume remained pending: %+v", a)
 	}
 }
 
@@ -204,12 +232,32 @@ func TestRecordedFreeTextRecoveryStaysADirectOwnerMessage(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("record text: %d %s", rec.Code, rec.Body)
 	}
-	if got := askOf(s, todo.ID).Answer; got == nil || got.Answer != "" || got.Delivery != decisionAnswerPending {
-		t.Fatalf("free-text receipt: %+v", got)
+	intent := askOf(s, todo.ID).Answer
+	if intent == nil || intent.Answer != "" || intent.Delivery != decisionAnswerPending || intent.ProbeID == "" {
+		t.Fatalf("free-text receipt: %+v", intent)
 	}
 	failSends(f, nil)
+	// A network break alone cannot authorize a retry. Require both the echo
+	// and the guarded send to use the exact original recipient and key.
+	var methods []string
+	for _, method := range []string{proto.MethodSessionEchoStatus, proto.MethodSessionSendUnseen} {
+		f.answerNode(method, func(machine string, raw json.RawMessage) (any, error) {
+			var p proto.SessionEchoParams
+			if json.Unmarshal(raw, &p) != nil || machine != intent.ProbeMachine || string(p.SessionID) != intent.ProbeSession || string(p.ClientMsgID) != intent.ProbeID {
+				return nil, errors.New("different decision recipient or key")
+			}
+			methods = append(methods, method)
+			if method == proto.MethodSessionEchoStatus {
+				return proto.SessionEchoStatus{State: proto.EchoKnownUnseen}, nil
+			}
+			return proto.SessionSendReceipt{OK: true}, nil
+		})
+	}
 	if err := s.deliverRecordedDecision(context.Background(), todo.ID, a.AskedAt); err != nil {
 		t.Fatal(err)
+	}
+	if !slices.Equal(methods, []string{proto.MethodSessionEchoStatus, proto.MethodSessionSendUnseen}) {
+		t.Fatalf("unexpected free-text recovery: %v", methods)
 	}
 	assertDecisionRecorded(t, s, database, todo.ID, a)
 	feedBody, rawBody := latestRoutedForTodo(t, s, todo.Origin, todo.ID)
@@ -291,9 +339,7 @@ func TestRecordedDecisionConfirmedWriteNeverRedelivers(t *testing.T) {
 		t.Fatalf("initial sends = %d, want 1", sends)
 	}
 	st.failRouted.Store(false)
-	f.answerNode(proto.MethodSessionEchoStatus, func(string, json.RawMessage) (any, error) {
-		return proto.SessionEchoStatus{State: proto.EchoKnownUnseen}, nil
-	})
+	f.answerNode(proto.MethodSessionEchoStatus, deliverytest.DecisionUnseen)
 	if err := s.deliverRecordedDecision(context.Background(), todo.ID, a.AskedAt); err != nil {
 		t.Fatal(err)
 	}
@@ -347,5 +393,227 @@ func TestRecordedDecisionEchoWithoutALiveAgentKeepsTheReceiptPending(t *testing.
 	}
 	if got := len(sentToAgent(f)); got != sent {
 		t.Fatalf("an unanswerable echo sent the answer anyway: %d -> %d sends", sent, got)
+	}
+}
+
+func blockDecisionPipeline(t *testing.T, s *Service, todo Todo, machine, session string) {
+	t.Helper()
+	enablePipeline(t, s, nil)
+	p := saveTestPipeline(t, s, todo, []assistantwire.RolePipelineStage{{Role: "@dev", Prompt: "Continue the work"}})
+	now := time.Now().UTC()
+	rolepipeline.BindStageSession(p, assistantwire.RolePipelineStageSession{StageIndex: 0, MachineID: assistantwire.RolePipelineMachineID(machine), SessionID: assistantwire.RolePipelineSessionID(session)}, now)
+	p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now
+	if _, err := s.saveRolePipeline(t.Context(), p, p.Revision, now); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConfirmedDecisionSettlesLocallyAfterRestart(t *testing.T) {
+	deliverytest.CheckLocalSettlement(t, todoTestDB, func(t *testing.T, database *db.DB, st Store) deliverytest.Settlement {
+		s, f, todo := newDecisionAnswerServiceOn(t, st)
+		askRyokanDecision(t, s, f, todo.ID)
+		a, link := askOf(s, todo.ID), todo.Agents[0]
+		agentAtWork(f, todo)
+		blockDecisionPipeline(t, s, todo, link.MachineID, link.SessionID)
+		return deliverytest.Settlement{Task: todo.ID, Machine: link.MachineID, Session: link.SessionID, Asked: a.AskedAt,
+			OnNode: func(method string, reply deliverytest.NodeReply) { f.answerNode(method, reply) },
+			Accept: func() *httptest.ResponseRecorder { return answerAsk(s, todo.ID, map[string]string{}) },
+			List: func(rows ...proto.Session) {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				f.sessions[link.MachineID] = slices.Clone(rows)
+				f.sessionsFail[link.MachineID] = 0
+				if len(rows) == 0 {
+					f.sessionsFail[link.MachineID] = 100 // Stay offline until the original worker returns.
+				}
+			},
+			Restart: func() {
+				s = newServiceOn(t, f, database)
+				setCollaborationRoles(t, s, true)
+				if err := s.ensureTodosLoaded(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			},
+			Settle: func() {
+				var calls []DeviceCall
+				ctx := context.WithValue(t.Context(), deviceCallsForTest{}, &calls)
+				err := s.deliverRecordedDecision(ctx, todo.ID, a.AskedAt)
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				if err != nil || len(calls) != 0 {
+					t.Fatalf("local settlement: %v, node calls: %v", err, calls)
+				}
+			},
+			Resume:  func() { s.replayPendingDecisionAnswers(t.Context(), 0) },
+			Blocked: func() bool { return mustRolePipeline(t, s, todo.ID).State == assistantwire.RolePipelineNeedsUser },
+		}
+	})
+}
+
+type interruptedDecisionResume struct {
+	database *db.DB
+	deliverytest.WakeFault
+}
+
+func (st *interruptedDecisionResume) PutAcceptanceSettings(ctx context.Context, asks, outside any) error {
+	return deliverytest.PutWakeSettings(&st.WakeFault, asks.(map[string]*acceptAsk), func(a *acceptAsk) *decisionAnswerReceipt { return a.Answer },
+		func() error { return st.database.PutAcceptanceSettings(ctx, asks, outside) })
+}
+func (st *interruptedDecisionResume) ReleaseTodoAgent(ctx context.Context, todoID, mid, sid string, at time.Time) error {
+	return deliverytest.ReleaseWithFault(&st.WakeFault, func() error { return st.database.ReleaseTodoAgent(ctx, todoID, mid, sid, at) })
+}
+
+func TestRecordedStoppedDecisionConfirmsDeliveryAfterRestart(t *testing.T) {
+	for _, mode := range []string{"plain", "compacted", "with-goal"} {
+		for _, fault := range []string{"none", "queue", "wake", "before-rpc", "lost-reply"} {
+			t.Run(mode+"/"+fault, func(t *testing.T) { testStoppedDecisionWake(t, mode, fault, false) })
+		}
+	}
+	t.Run("alias/wake", func(t *testing.T) { testStoppedDecisionWake(t, "plain", "wake", true) })
+}
+
+func answerCodeBody(s *Service, id string) (int, string) {
+	out := answerAsk(s, id, map[string]string{})
+	return out.Code, out.Body.String()
+}
+func TestRecordedDecisionAGYIdentityAcrossRestart(t *testing.T) {
+	deliverytest.CheckAGYDecisionIdentity(t, func(t *testing.T, pane string) deliverytest.AGYDecisionFixture {
+		database := todoTestDB(t)
+		store := &interruptedDecisionResume{database: database, WakeFault: deliverytest.WakeFault{Mode: "wake"}}
+		s, f := newQuietServiceTimed(t, overrideDB(database, store), superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour})
+		todo := onBoxTask(t, s, pane, "conv1", false, "The change is reviewed")
+		_, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *Supervision) bool { v.State = reviewPending; return true })
+		mustDo(t, err)
+		reviewTask(t, s, todo.ID, ryokanDecision())
+		blockDecisionPipeline(t, s, todo, "box", pane)
+		setLink := func(t *testing.T, id, session string, add bool) {
+			if add {
+				mustDo(t, s.linkTodoAgent(t.Context(), id, "box", session, todo.Title, "/code/example", "agy"))
+			} else if a, ok := ownerAnswerLink(todoNow(s, id), proto.Session{MachineID: "box", SessionID: session}); ok {
+				mustDo(t, s.releaseStoppedAgents(t.Context(), id, []TodoAgent{a}))
+			} else {
+				t.Fatalf("no link to release for %s", session)
+			}
+		}
+		return deliverytest.AGYDecisionFixture{
+			OnNode: func(m string, fn func(string, json.RawMessage) (any, error)) { f.answerNode(m, fn) },
+			OnWake: func(fn func(string, json.RawMessage) (any, error)) {
+				f.answerNodeLoopback(devicewire.MethodResumeSessionOnce, fn)
+			},
+			List:    func(rows ...proto.Session) { f.setSessions("box", rows...) },
+			Answer:  func() (int, string) { return answerCodeBody(s, todo.ID) },
+			Receipt: func() *decisionAnswerReceipt { return askOf(s, todo.ID).Answer },
+			Blocked: func() bool { return mustRolePipeline(t, s, todo.ID).State == assistantwire.RolePipelineNeedsUser },
+			Restart: func() {
+				store.Mode = "none"
+				s = newServiceOn(t, f, overrideDB(database, store))
+				setCollaborationRoles(t, s, true)
+			},
+			Fault: &store.WakeFault,
+			SupervisorAnswer: func(t *testing.T) {
+				deliveredSupervisorChoice(t, s, supervisorRef(), askOf(s, todo.ID).Options[1].Label, "agy-pending-answer")
+			},
+			SetLink: func(t *testing.T, session string, add bool) { setLink(t, todo.ID, session, add) },
+			LinkState: func(session string) (time.Time, bool) {
+				a, ok := ownerAnswerLink(todoNow(s, todo.ID), proto.Session{MachineID: "box", SessionID: session})
+				return a.LinkedAt, ok && a.active()
+			},
+			RollbackLink: func(session string, at time.Time) { s.rollbackResumeTodo(t.Context(), todo.ID, "box", session, at) },
+			ServeHTTP:    s.ServeHTTP,
+			TodoID:       todo.ID,
+			OtherTask:    func(t *testing.T) string { return mustCreateTodo(t, t.Context(), s, "Other task", "").ID },
+			SetTaskLink:  setLink,
+			ClaimTaskLink: func(t *testing.T, id, sid string) {
+				s.todos.writing.Lock()
+				err := s.writeTodoAgentMembership(t.Context(), id, "box", sid, todo.Title, "/code/example", "agy", "", "manual", "", todoAgentLinkMode{})
+				s.todos.writing.Unlock()
+				mustDo(t, err)
+			},
+			StaleRelinkAttempt: func(t *testing.T, _ string, stopped proto.Session, mutate func()) error {
+				stale := todoNow(s, todo.ID)
+				mutate()
+				_, _, err := s.resumeForOwnerAnswer(t.Context(), stale, stopped, "answer", nil, &ownerDecisionAnswer{})
+				return err
+			},
+			SupervisorMessages: func() []string { wakeRound(s); drainQueuedDigest(t, s, f); return idleDigestSends(f, "conv1") },
+			Retry:              func() error { return s.deliverRecordedDecision(t.Context(), todo.ID, askOf(s, todo.ID).AskedAt) },
+			Sweep:              func() { s.replayPendingDecisionAnswers(t.Context(), 0) },
+		}
+	})
+}
+func testStoppedDecisionWake(t *testing.T, mode, fault string, alias bool) {
+	t.Helper()
+	database := todoTestDB(t)
+	store := &interruptedDecisionResume{database: database, WakeFault: deliverytest.WakeFault{Mode: fault}}
+	s, f, todo := newDecisionAnswerServiceOn(t, overrideDB(database, store))
+	askRyokanDecision(t, s, f, todo.ID)
+	link := todo.Agents[0]
+	blockDecisionPipeline(t, s, todo, link.MachineID, link.SessionID)
+	stopped := deliverytest.StoppedWakeSession(stoppedBoxAgent(link.SessionID), mode, alias)
+	f.setSessions(link.MachineID, stopped)
+	live := boxAgent(stopped.SessionID)
+	live.Agent, live.Goal, live.Status, live.State = stopped.Agent, stopped.Goal, proto.StatusWorking, proto.StateWorking
+	live.SetAliases(stopped.Aliases())
+	wire := deliverytest.InstallWakeNode(t, link.MachineID, live, mode != "plain", fault, func() string { return string(store.Key) },
+		func(fn func(string, json.RawMessage) (any, error)) {
+			f.answerNodeLoopback(devicewire.MethodResumeSessionOnce, fn)
+		},
+		func(m string, fn func(string, json.RawMessage) (any, error)) { f.answerNode(m, fn) },
+		func(row proto.Session) { f.setSessions(link.MachineID, row) })
+	deliverytest.CheckStoppedWakeRestart(t, mode, fault, alias, live, wire, deliverytest.StoppedWakeFixture{
+		Answer:  func() (int, string) { return answerCodeBody(s, todo.ID) },
+		State:   func() assistantwire.RolePipelineState { return mustRolePipeline(t, s, todo.ID).State },
+		Receipt: func() *decisionAnswerReceipt { return askOf(s, todo.ID).Answer },
+		Restart: func() { s = newServiceOn(t, f, database); setCollaborationRoles(t, s, true) },
+		List:    func(rows ...proto.Session) { f.setSessions(link.MachineID, rows...) },
+		Cut:     store.Cut.Load,
+	})
+}
+
+func TestRecordedFreeTextDecisionResumeRefusalDoesNotStartSuccessor(t *testing.T) {
+	s, f, todo, _, a := recordedDecisionFixture(t)
+	sid := todo.Agents[0].SessionID
+	f.setSessions("box", stoppedBoxAgent(sid))
+	f.answerNode(DeviceSessionStart, func(_ string, raw json.RawMessage) (any, error) {
+		var in map[string]any
+		if json.Unmarshal(raw, &in) != nil || in["resume_session_id"] != sid || in["prompt"] != nil {
+			t.Errorf("another session was started: %s", raw)
+		}
+		return nil, &rpc.Error{Code: "resume_not_allowed", Message: "the original session cannot be opened"}
+	})
+	before, sends := len(startCalls(f)), len(sentToAgent(f))
+	out := answerTodoAsk(s, todo.ID, decisionReceiptKey(a.AskedAt), `{"text":"Use the smaller rollout"}`)
+	got := askOf(s, todo.ID).Answer
+	if out.Code != http.StatusOK || got == nil || got.Delivery != decisionAnswerNone || len(startCalls(f)) != before+1 || len(sentToAgent(f)) != sends || len(todoNow(s, todo.ID).Agents) != 1 {
+		t.Fatalf("refused text did not hand back without starting a successor: HTTP %d %s, receipt=%+v, starts=%v", out.Code, out.Body, got, startCalls(f)[before:])
+	}
+}
+
+func TestRolePipelineSeatReplayKeepsSomedayUntilExplicitHandoff(t *testing.T) {
+	ctx := t.Context()
+	database := todoTestDB(t)
+	s, _ := newQuietServiceTimed(t, database, superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour})
+	todo := mustCreateTodo(t, ctx, s, "Example task", "")
+	until := time.Now().UTC().Truncate(time.Microsecond).Add(24 * time.Hour)
+	_, err := s.setTodoSomeday(ctx, todo.ID, &until)
+	mustDo(t, err)
+	enablePipeline(t, s, nil)
+	p := saveTestPipeline(t, s, todo, []assistantwire.RolePipelineStage{{Role: "@dev", Prompt: "Continue the work"}})
+	host := &roleLinkHost{personalHost: personalHost{s, todo}}
+	seat := assistantwire.RolePipelineStageSession{MachineID: "box", SessionID: "role-worker", At: until.Add(-25 * time.Hour)}
+	for range 2 {
+		mustDo(t, host.LinkSeat(ctx, seat, func(c *assistantwire.RolePipeline) bool { return c != nil && c.CreatedAt.Equal(p.CreatedAt) }))
+		row, err := database.GetTodo(ctx, todo.ID)
+		links, linkErr := database.ListAllTodoAgents(ctx)
+		if cur := todoNow(s, todo.ID); err != nil || linkErr != nil || row.SomedayUntil == nil || !row.SomedayUntil.Equal(until) ||
+			cur.SomedayUntil == nil || !cur.SomedayUntil.Equal(until) || len(links) != 1 || !links[0].LinkedAt.Equal(seat.At) {
+			t.Fatalf("seat replay changed the fixed link or Someday: row=%+v links=%+v errors=%v %v", row, links, err, linkErr)
+		}
+	}
+	_, err = s.TodoLink(ctx, TodoLinkParams{TodoID: todo.ID, MachineID: "box", SessionID: "explicit-handoff"})
+	mustDo(t, err)
+	row, err := database.GetTodo(ctx, todo.ID)
+	if cur := todoNow(s, todo.ID); err != nil || row.SomedayUntil != nil || cur.SomedayUntil != nil || len(cur.Agents) != 2 {
+		t.Fatalf("explicit handoff failed to clear Someday with the new link: row=%+v links=%+v err=%v", row, cur.Agents, err)
 	}
 }

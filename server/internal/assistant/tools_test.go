@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -1218,7 +1219,14 @@ func TestTracksNodeWriteClassification(t *testing.T) {
 		want   bool
 	}{
 		{"session send", DeviceSessionSend, true},
+		{"session send once", DeviceSessionSendOnce, true},
+		{"session send if unseen", proto.MethodSessionSendUnseen, true},
 		{"session start", DeviceSessionStart, true},
+		{"keyed wake", devicewire.MethodResumeSessionOnce, true},
+		{"work session start", devicewire.MethodStartWorkSession, true},
+		{"backend session start", devicewire.MethodStartBackendSession, true},
+		{"answer again", assistantwire.DeviceAssistantAnswerAgain, true},
+		{"turn resume", assistantwire.DeviceAssistantResumeTurn, true},
 		{"task terminal close", devicewire.MethodCloseTaskTerminal, true},
 		{"unrelated method", DeviceSessionItems, false},
 	} {

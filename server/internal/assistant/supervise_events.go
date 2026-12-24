@@ -469,6 +469,7 @@ func (s *Service) supervisedWorking(ctx context.Context, t Todo) {
 		s.clearBacklogHintForTask(t.Supervision.Supervisor, t.ID)
 	}
 	s.autoReviewWorking(ctx, t)
+	resumeRolePipelineOnWorking(ctx, s, t.ID)
 	// Retire the previous stop before any early return or outbox deletion. Exact-key retraction owns every idle form;
 	// a later signal-id sweep could erase a newer idle admitted while the old one's final write was in flight.
 	if !s.retractSupervisedIdle(ctx, t.ID) {

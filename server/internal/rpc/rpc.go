@@ -813,7 +813,7 @@ func (p *Peer) call(ctx context.Context, method string, params, out any, grace t
 	}
 	id, ch, err := p.register(method, detail, false)
 	if err != nil {
-		return err
+		return NotSent(err)
 	}
 	var writing <-chan error
 	afterDispatched := afterDispatchedOf(ctx)
@@ -830,11 +830,15 @@ func (p *Peer) call(ctx context.Context, method string, params, out any, grace t
 	}()
 	label := (message{ID: MessageID(id), Method: method}).writeLabel(detail)
 	obs, writeErr := p.sendPrepared(ctx, p.lanes.request(method), label, true, func() ([]byte, error) {
-		return p.prepareCallWithHeader(id, method, traceOf(ctx), lineageOf(ctx), p.outboundEpoch(ctx), params)
+		body, err := p.prepareCallWithHeader(id, method, traceOf(ctx), lineageOf(ctx), p.outboundEpoch(ctx), params)
+		return body, NotSent(err)
 	})
 	fireDispatched()
 	writing = obs.completion
 	if writeErr != nil {
+		if _, sizeRefused := writeErr.(writeLimitError); sizeRefused || writeErr == errFrameBudget {
+			return NotSent(writeErr) // a local request size refusal, before the transport write
+		}
 		cause := ctx.Err()
 		if cause != nil && errors.Is(writeErr, ErrNotSent) && errors.Is(writeErr, cause) {
 			return taggedCause{writeErr, ErrNotWritten}
@@ -1000,6 +1004,9 @@ func (p *Peer) waitCancel(done <-chan error, sent <-chan time.Time, replies <-ch
 
 func decodeReply(m message, out any) error {
 	if m.Error != nil {
+		if isInboundLimitNotDispatched(m.Error) {
+			return NotSent(m.Error)
+		}
 		return m.Error
 	}
 	if out != nil && len(m.Result) > 0 {

@@ -327,3 +327,25 @@ func ExternalRun(run *assistantwire.TodoExternalRun) *assistantwire.TaskExternal
 		Summary: assistantwire.TaskExternalRunSummary(run.Summary), URL: assistantwire.TaskExternalRunURL(run.URL),
 	}
 }
+
+// ApplyPipelineAttention folds an owner-action-required collaboration pipeline into the task's unified "needs you"
+// phase, so a blocked, escalated or failed pipeline surfaces where every client already looks for the owner's action.
+func ApplyPipelineAttention(task *assistantwire.TaskSummary, rp *assistantwire.RolePipelineSummary) {
+	if task == nil || rp == nil || rp.OwnerActionRequired == nil || !*rp.OwnerActionRequired {
+		return
+	}
+	if task.Phase == assistantwire.CoreTaskPhaseDone || task.Phase == assistantwire.CoreTaskPhaseCancelled {
+		return
+	}
+	if task.Phase == assistantwire.CoreTaskPhaseNeedsYou && task.Needs != nil {
+		return
+	}
+	task.Phase = assistantwire.CoreTaskPhaseNeedsYou
+	task.Wait, task.Idle, task.Working = nil, nil, nil
+	kind := assistantwire.CoreTaskNeedsKindDecision
+	switch rp.EffectiveState {
+	case assistantwire.RolePipelineEffectiveStateFailed, assistantwire.RolePipelineEffectiveStateInterrupted:
+		kind = assistantwire.CoreTaskNeedsKindRetry
+	}
+	task.Needs = &assistantwire.CoreTaskNeeds{Kind: kind, Since: utcTime(rp.UpdatedAt)}
+}

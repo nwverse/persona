@@ -72,6 +72,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/reviews"
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/saved"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
@@ -544,7 +545,7 @@ type Service struct {
 	live               contextState                 // context.go
 	rulebooksComponent rulebooksRef                 // settings_tool.go: the managed rulebooks and tone cards (internal/assistant/rulebooks, tonecards)
 	todos              todoBook                     // todos.go
-	rolePipelines      rolePipelineBook             // role_pipeline.go: the collaboration role stages of a task
+	rolePipelines      rolepipeline.Book            // role_pipeline.go: the collaboration role stages of a task
 	personalHandoffs   singleflight.Group           // concurrent retries of the same personal to-do hand-off
 	work               workBook                     // agents_work.go: the Agents business
 	reply              replyBook                    // agents_reply.go: the reminders of questions left unanswered
@@ -999,7 +1000,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.serveHealthCompat(w, r) {
 		return
 	}
-	s.serveTold(w, r, s.moduleRuntime.ServeHTTP)
+	s.serveTold(w, withRequestLang(r), s.moduleRuntime.ServeHTTP)
 }
 
 // fullRole: the request came from a device that may do everything (RoleHeader; none: a test's own request). The
@@ -1098,6 +1099,8 @@ func (s *Service) lang(ctx context.Context) i18n.Lang {
 
 // call is a DeviceCall whose answer is read into out (nil: not read).
 func (s *Service) call(ctx context.Context, device, method string, params, out any) error {
+	wireMethod := method
+	method = devicewire.SessionPolicyMethod(method)
 	if !dispatchguard.WakeBypassed(ctx) {
 		if err := s.goalWakeBeforeSend(ctx, device, method, params); err != nil {
 			return beforeNodeWrite(method, rpc.NotSent(err))
@@ -1371,7 +1374,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	if err != nil {
 		return beforeNodeWrite(method, err)
 	}
-	p := DeviceCall{Device: device, Method: nodeMethod(method, params), Params: raw}
+	p := DeviceCall{Device: device, Method: nodeMethod(wireMethod, params), Params: raw}
 	if devicewire.IsSessionStart(p.Method) {
 		if del, ok := devicewire.ShareDelegationOf(ctx); ok {
 			d := del

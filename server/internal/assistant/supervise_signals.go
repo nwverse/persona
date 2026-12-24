@@ -355,10 +355,7 @@ func (g superviseSignal) id() string {
 	if g.Kind == sigWriteConflict && g.WriteConflict != nil {
 		return g.Todo + "|" + g.Kind + "@" + g.WriteConflict.PeerTodo
 	}
-	if g.Kind == sigDraftPR {
-		return g.Todo + "|" + g.Kind + "@" + g.PRURL
-	}
-	if g.Kind == sigPRConflict && g.PRURL != "" {
+	if g.Kind == sigDraftPR || g.Kind == sigPRConflict && g.PRURL != "" {
 		return g.Todo + "|" + g.Kind + "@" + g.PRURL
 	}
 	if g.Kind == sigRecovered && hasTodoDelivery(g) || g.Kind == sigOwnerWords || g.Kind == sigBgJobAlert || g.Kind == sigBgJobEscalated || g.Kind == sigBgJobCompleted {
@@ -406,8 +403,8 @@ func (g superviseSignal) id() string {
 	if g.inboxForwardFailed() {
 		return g.Todo + "|" + g.Kind + ":forward-failed@" + g.Key
 	}
-	if g.Kind == sigNeedsUserExternalInfo {
-		// The key includes the source event ID and the decision round, so feedback can share a digest.
+	if g.Kind == sigNeedsUserExternalInfo || g.decisionHandback() {
+		// One slot per source event or owner ask, independent of ordinary idle stretches.
 		return g.Todo + "|" + g.Kind + "@" + g.Key
 	}
 	if g.Kind == sigDirectionIdle {
@@ -415,6 +412,9 @@ func (g superviseSignal) id() string {
 		return g.Kind + "@" + g.Key
 	}
 	return g.Todo + "|" + g.Kind
+}
+func (g superviseSignal) decisionHandback() bool {
+	return supervisequeue.IsDecisionHandoff(g.Kind, g.Key, g.Handoff)
 }
 func (g superviseSignal) inboxForwardFailed() bool {
 	return g.Kind == sigInbox && g.Report == inboxForwardFailure && g.Inbox != nil
@@ -963,7 +963,7 @@ func (s *Service) retractSupervisedIdle(ctx context.Context, todoID string) bool
 	defer b.dedupMu.Unlock()
 	keys := map[string]struct{}{}
 	collect := func(g superviseSignal) {
-		if g.Todo == todoID && g.Kind == sigIdle {
+		if g.Todo == todoID && g.Kind == sigIdle && !g.decisionHandback() {
 			keys[g.Key] = struct{}{}
 		}
 	}

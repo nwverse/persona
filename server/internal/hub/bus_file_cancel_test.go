@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery/deliverytest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -72,39 +73,31 @@ func setBusNodeReady(h *Hub) {
 	h.devices.upOpen = map[string]bool{devicesOwner: true}
 }
 
+func managedReminderHub(t *testing.T, handler rpc.Handler) deliverytest.ManagedHub {
+	h := newTestHub(t)
+	h.store = newSentStore()
+	manager := playManager(t, h, handler)
+	setBusNodeReady(h)
+	m := h.byID["m1"]
+	m.mu.Lock()
+	m.peer = &busNode{h: h, id: m.cfg.ID}
+	m.mu.Unlock()
+	return deliverytest.ManagedHub{
+		Call: assistantLink{h}.DeviceCall, Hold: &h.bus.handover, Peer: manager.peer,
+		Replace: func(replaced bool) {
+			h.bus.mu.Lock()
+			defer h.bus.mu.Unlock()
+			h.bus.current[busAssistant].replaced = replaced
+		},
+	}
+}
+
 func TestBusOrdinaryCallRunsOnAfterCallerCancel(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h := newTestHub(t)
-		started, ended := make(chan struct{}), make(chan string, 1)
-		playManager(t, h, func(ctx context.Context, method string, params json.RawMessage) (any, error) {
-			if method != devicewire.MethodCall {
-				return map[string]any{}, nil
-			}
-			close(started)
-			select {
-			case <-ctx.Done():
-				ended <- "cancelled"
-			case <-time.After(300 * time.Millisecond):
-				ended <- "ran on"
-			}
-			return map[string]any{}, nil
-		})
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan error, 1)
-		go func() {
-			done <- h.callBusAsIs(ctx, assistantwire.AssistantID, devicewire.MethodCall,
-				devicewire.NodeCall{MachineID: "m1", Method: "session.send", Params: json.RawMessage(`{}`)}, nil)
-		}()
-		receiveWithin(t, started, time.Second, "manager did not receive session.send")
-		cancel()
-		requireErrorIs(t, <-done, context.Canceled)
-		select {
-		case got := <-ended:
-			requireThat(t, got == "ran on", "ordinary devices.call was %q; the manager must run on", got)
-		case <-time.After(time.Second):
-			t.Fatal("manager's ordinary call did not finish")
-		}
-	})
+	deliverytest.CheckManagedDispatchTimeout(t, managedReminderHub)
+}
+
+func TestBusNodeRemindersDuringHandover(t *testing.T) {
+	deliverytest.CheckManagedHandover(t, managedReminderHub)
 }
 
 func TestBusFileCallFallsBackOnlyForOldManager(t *testing.T) {

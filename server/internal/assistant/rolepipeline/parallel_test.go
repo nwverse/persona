@@ -21,7 +21,7 @@ func parallelRoles() []assistantwire.CollaborationRole {
 	}
 }
 
-func parallelPipeline(t *testing.T, maxRework int, roles ...string) *assistantwire.RolePipeline {
+func parallelProducer(t *testing.T, maxRework int, roles ...string) *assistantwire.RolePipeline {
 	t.Helper()
 	slugs := make([]assistantwire.CollaborationRoleSlug, len(roles))
 	for i, r := range roles {
@@ -38,7 +38,13 @@ func parallelPipeline(t *testing.T, maxRework int, roles ...string) *assistantwi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: strings.Repeat("a", 40)}, now); err != nil {
+	return p
+}
+
+func parallelPipeline(t *testing.T, maxRework int, roles ...string) *assistantwire.RolePipeline {
+	t.Helper()
+	p := parallelProducer(t, maxRework, roles...)
+	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: strings.Repeat("a", 40)}, p.CreatedAt); err != nil {
 		t.Fatal(err)
 	}
 	return p
@@ -501,6 +507,11 @@ func TestSeatWritesRefuseTerminalPipeline(t *testing.T) {
 func TestPendingSeatTimeoutWithoutStartedAtUsesLastUpdate(t *testing.T) {
 	now := time.Now()
 	p := parallelPipeline(t, 2, "@review", "@qa")
+	// A legacy assignment has no durable reservation or transport keys.
+	p.Stages[1].VerifySeats = InitialSeats(p.Stages[1].ParallelRoles)
+	for i := range p.Stages[1].VerifySeats {
+		p.Stages[1].VerifySeats[i].MachineID = "box"
+	}
 	if _, ok := NextSeatDeadline(p, 1, SeatTimeout); !ok {
 		t.Fatal("pending seats without StartedAt have no timeout deadline")
 	}

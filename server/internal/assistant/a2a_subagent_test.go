@@ -125,11 +125,7 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 
 	// 5. Simulated restart: even a 90-day-old A2A subagent still listed recovers full provenance
 	// via A2ALaunchesForTargets (no 30-day or 2000-row truncation).
-	st.mu.Lock()
-	oldRow := st.rows[tk.ID]
-	oldRow.Created = time.Now().Add(-90 * 24 * time.Hour).UTC()
-	st.rows[tk.ID] = oldRow
-	st.mu.Unlock()
+	st.SetCreated(tk.ID, time.Now().Add(-90*24*time.Hour).UTC())
 	restarted := New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)})
 	subRef := tk.Target()
 	boxRows := []proto.Session{
@@ -391,18 +387,14 @@ func TestSubagentCheckedWarmRefreshZeroQueriesAndPerMachinePrune(t *testing.T) {
 	if !rows1[2].IsSubagent || rows1[2].A2ATaskID() != "task-warm-1" {
 		t.Fatalf("sub-1 not decorated on cold pass: %+v %+v", rows1[2], rows1[2].Hierarchy)
 	}
-	st.mu.Lock()
-	afterCold := st.launchQueries
-	st.mu.Unlock()
+	afterCold := st.LaunchQueries()
 	if afterCold == 0 {
 		t.Fatal("expected cold pass to query A2ALaunchesForTargets")
 	}
 
 	// Pass 2: unchanged warm refresh (live + archived) MUST perform ZERO A2ALaunchesForTargets queries.
 	_ = buildComplete([]string{"live-1", "live-2", "sub-1"}, []string{"arch-1"})
-	st.mu.Lock()
-	afterWarm := st.launchQueries
-	st.mu.Unlock()
+	afterWarm := st.LaunchQueries()
 	if afterWarm != afterCold {
 		t.Fatalf("warm refresh queried A2ALaunchesForTargets %d extra times (cold=%d warm=%d); archived negative cache was pruned prematurely",
 			afterWarm-afterCold, afterCold, afterWarm)
@@ -690,9 +682,7 @@ func TestSubagentCheckedRetainsArchivedAcrossPublishAndRefresh(t *testing.T) {
 		t.Fatal("sub-1 missing expected A2A subagent provenance after live refresh")
 	}
 
-	st.mu.Lock()
-	afterCold := st.launchQueries
-	st.mu.Unlock()
+	afterCold := st.LaunchQueries()
 	if afterCold == 0 {
 		t.Fatal("expected cold pass to query A2ALaunchesForTargets")
 	}
@@ -701,9 +691,7 @@ func TestSubagentCheckedRetainsArchivedAcrossPublishAndRefresh(t *testing.T) {
 	for round := range 4 {
 		s.publishList("mac")
 		buf = s.decoratedInto("mac", buf)
-		st.mu.Lock()
-		got := st.launchQueries
-		st.mu.Unlock()
+		got := st.LaunchQueries()
 		if got != afterCold {
 			t.Fatalf("warm alternating round %d queried A2ALaunchesForTargets %d extra times (cold=%d now=%d)",
 				round, got-afterCold, afterCold, got)
@@ -713,9 +701,7 @@ func TestSubagentCheckedRetainsArchivedAcrossPublishAndRefresh(t *testing.T) {
 	// Consecutive publishList calls with node-listed archived rows MUST also make ZERO queries.
 	for round := range 3 {
 		s.publishList("mac")
-		st.mu.Lock()
-		got := st.launchQueries
-		st.mu.Unlock()
+		got := st.LaunchQueries()
 		if got != afterCold {
 			t.Fatalf("warm consecutive publish %d queried A2ALaunchesForTargets %d extra times", round, got-afterCold)
 		}
@@ -775,9 +761,7 @@ func BenchmarkSubagentCheckedAlternatingPublishAndRefresh(b *testing.B) {
 	s.publishList("mac")
 	buf = s.decoratedInto("mac", buf)
 
-	st.mu.Lock()
-	startQueries := st.launchQueries
-	st.mu.Unlock()
+	startQueries := st.LaunchQueries()
 
 	b.ReportAllocs()
 	n := 0
@@ -789,9 +773,7 @@ func BenchmarkSubagentCheckedAlternatingPublishAndRefresh(b *testing.B) {
 		buf = s.decoratedInto("mac", buf)
 	}
 
-	st.mu.Lock()
-	queries := st.launchQueries - startQueries
-	st.mu.Unlock()
+	queries := st.LaunchQueries() - startQueries
 	b.ReportMetric(float64(queries)/float64(n), "queries/op")
 }
 

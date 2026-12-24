@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -266,7 +267,7 @@ func TestCompactSendFailureDoesNotStartSuccessorOrReleaseLink(t *testing.T) {
 	})
 	_, err := s.routeToTaskAs(ownerAnswerRoute(t.Context(), time.Now()), todo.Origin, todo.ID,
 		"Please fix the remaining tests", "", "", func(cur Todo) bool { return cur.ID == todo.ID })
-	if err == nil || !answerResumePostStartError(err) || answerResumeCanTakeOver(err) {
+	if err == nil || !agentdelivery.ResumeFailedAfterStart(err) || answerResumeCanTakeOver(err) {
 		t.Fatalf("post-start compaction failure was treated as pre-start: %v", err)
 	}
 	if len(startCalls(f)) != 1 || len(sentToAgent(f)) != 0 {
@@ -295,7 +296,7 @@ func TestFullContextStartRefusalCanFallBack(t *testing.T) {
 	})
 	_, err := s.routeToTaskAs(ownerAnswerRoute(t.Context(), time.Now()), todo.Origin, todo.ID,
 		"Please continue", "", "", func(cur Todo) bool { return cur.ID == todo.ID })
-	if err == nil || answerResumePostStartError(err) || !answerResumeCanTakeOver(err) {
+	if err == nil || agentdelivery.ResumeFailedAfterStart(err) || !answerResumeCanTakeOver(err) {
 		t.Fatalf("definite start refusal was classified as post-start: %v", err)
 	}
 	starts := startCalls(f)
@@ -369,7 +370,7 @@ func TestOwnerAnswerPreflightTimeoutCanFallBack(t *testing.T) {
 }
 
 func TestPreflightTimeoutIsNotAnUncertainStart(t *testing.T) {
-	err := answerResumePreflightError{error: context.DeadlineExceeded}
+	err := agentdelivery.MarkResumePreflight(context.DeadlineExceeded)
 	if answerResumeUncertain(err) {
 		t.Fatal("a preflight timeout was classified as an uncertain start")
 	}

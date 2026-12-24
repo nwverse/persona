@@ -376,10 +376,10 @@ func (s *Service) relayLocked(ctx context.Context) bool {
 		}
 	}
 	normalizeRelayStateMaps(&rs)
-	// Older missing-PR events shared the generic report slot. Restore them under their source slot so a new
+	// Older missing-PR reports and decision handbacks shared generic slots. Restore their source identities.
 	pending := make(map[string]superviseSignal, len(rs.SupervisePending))
 	for id, g := range rs.SupervisePending {
-		if g.Kind == sigReport && (g.DeliveryAssociationPR != "" || strings.HasPrefix(g.Key, "missing-delivery-pr:")) {
+		if g.decisionHandback() || g.Kind == sigReport && (g.DeliveryAssociationPR != "" || strings.HasPrefix(g.Key, "missing-delivery-pr:")) {
 			id = g.id()
 		}
 		if previous, found := pending[id]; !found || g.At.After(previous.At) {

@@ -25,6 +25,14 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+func TestDecisionResumePreflightBeforeHubConnect(t *testing.T) {
+	hub := NewBusHub(BusOptions{})
+	_, err := hub.DeviceCall(t.Context(), DeviceCall{Device: "box", Method: devicewire.MethodResumeSessionOnce})
+	if !errors.Is(err, bus.ErrOffline) || !errors.Is(err, rpc.ErrNotSent) {
+		t.Fatalf("a disconnected manager's wake should be known unwritten: %v", err)
+	}
+}
+
 // The hub relays assistantwire.Routes (it does not run this package): they are exactly the ones the assistant serves.
 func TestRoutesAreTheWireOnes(t *testing.T) {
 	needsLarkLayer(t)

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -1445,10 +1446,10 @@ func TestAskSideConversationFallbacksAndEdgeCases(t *testing.T) {
 	markArchived := func(e *routeEnv, id string) {
 		e.s.archived.mu.Lock()
 		e.s.archived.loaded = true
-		if e.s.archived.m == nil {
-			e.s.archived.m = map[string]*convArchived{}
-		}
-		e.s.archived.m[id] = &convArchived{MachineID: "server", At: now}
+		rows := make(map[string]*convArchived, len(e.s.archived.m)+1)
+		maps.Copy(rows, e.s.archived.m)
+		rows[id] = &convArchived{MachineID: "server", At: now}
+		e.s.archived.m = rows
 		e.s.archived.mu.Unlock()
 	}
 

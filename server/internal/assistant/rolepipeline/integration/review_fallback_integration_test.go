@@ -20,7 +20,7 @@ func TestTaskReviewFallbackSyncCapturesReturnedRerouteState(t *testing.T) {
 		t.Fatalf("accepted user_check: %s", toolResultText(res))
 	}
 	revBefore := st.pipelineRevision(id)
-	st.mutatePipelineReadFrom(id, 3, func(p *assistantwire.RolePipeline) {
+	st.mutatePipelineReadFrom(id, 4, func(p *assistantwire.RolePipeline) {
 		p.State = assistantwire.RolePipelineCancelled
 		p.ClosedReason = assistantwire.RolePipelineClosedTaskAccepted
 	})

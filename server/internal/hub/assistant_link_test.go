@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery/deliverytest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -335,6 +336,36 @@ func TestAssistantLinkDeviceCall(t *testing.T) {
 	if err != nil || string(raw) != `{"ok":true}` || n.lastSend(t)["rename"] == nil {
 		t.Fatalf("a node method goes to the node: %s %v", raw, err)
 	}
+}
+
+func TestPipelineRemindersThroughPausedHub(t *testing.T) {
+	deliverytest.CheckPausedHubReminders(t, func(t *testing.T, handle func(context.Context, string, json.RawMessage) (any, error)) (
+		func(context.Context, assistantwire.DeviceCall) (json.RawMessage, error), func(context.Context) error, func()) {
+		h := newTestHub(t)
+		h.store, h.bus.idents = newSentStore(), &memIdents{}
+		pipeNodeRPC(t, h, "m1", handle)
+		client := dialAssistant(t, h, serveTestBusHub(t, h).URL, false, func(o *assistant.BusOptions) { o.Devices = nil })
+		return client.bh.DeviceCall, h.pauseForSwitch, h.quiesce.resume
+	})
+}
+
+func TestDecisionWakeDowngradeThroughHub(t *testing.T) {
+	deliverytest.CheckWakeDowngradeThroughHub(t, "m1", func(t *testing.T, handle func(context.Context, string, json.RawMessage) (any, error)) (
+		func(context.Context, assistantwire.DeviceCall) (json.RawMessage, error), func(bool)) {
+		h := newTestHub(t)
+		h.bus.idents = &memIdents{}
+		peer := pipeNodeRPC(t, h, "m1", handle)
+		m := h.byID["m1"]
+		client := dialAssistant(t, h, serveTestBusHub(t, h).URL, false, func(o *assistant.BusOptions) { o.Devices = nil })
+		return client.bh.DeviceCall, func(online bool) {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			m.peer = nil
+			if online {
+				m.peer = peer
+			}
+		}
+	})
 }
 
 // seedTasks gives the assistant its scheduled tasks as if it had saved them. It reads them on first use, so this is

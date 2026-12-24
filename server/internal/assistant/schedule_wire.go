@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -584,6 +585,10 @@ func (s *Service) callDevice(ctx context.Context, call DeviceCall) (json.RawMess
 		}
 		var ok bool
 		res, ok, err = s.logicalCall(ctx, call.Device, call.Method, call.Params)
+		// A send-once must reach the hub for admission. The logical root can only refuse it here.
+		if ok && err != nil && call.Method == DeviceSessionSendOnce {
+			return nil, beforeNodeWrite(call.Method, err)
+		}
 		if !ok {
 			if err = s.checkRoutedWake(ctx, call.Method); err != nil {
 				return nil, err
@@ -594,6 +599,9 @@ func (s *Service) callDevice(ctx context.Context, call DeviceCall) (json.RawMess
 				}
 				return s.hub.DeviceCall(fctx, call)
 			})
+			if errors.Is(err, roundbind.ErrSendNotStarted) {
+				err = beforeNodeWrite(devicewire.SessionPolicyMethod(call.Method), err)
+			}
 		}
 		return res, err
 	}

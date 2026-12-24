@@ -96,7 +96,7 @@ func (r *reading) canonicalPlace() placement {
 	f, state := r.f, r.f.Canonical
 	section := string(state.Section)
 	blocker := -1
-	var ledger *assistantwire.TodoWait // the to-do's own external wait, when only it puts the row in Waiting
+	var projectedWait *assistantwire.TodoWait // a repository gate, prerequisite or external wait outside the stored axes
 	// Generic bindings record their run status separately from local execution. Only an open, idle local
 	// axis can read from that binding. A persisted local review, wait or close keeps its canonical section.
 	external := f.ExternalRun != nil && state.Lifecycle == "open" && state.ExecutionState == "idle"
@@ -135,10 +135,14 @@ func (r *reading) canonicalPlace() placement {
 			return b.State == assistantwire.TodoBlockerStateActive
 		})
 		switch {
-		case blocker >= 0 || f.BlockerReadFailed:
+		case section == "todo" && f.RepoGate != nil:
+			section, projectedWait = "waiting", copyWait(*f.RepoGate)
+		case blocker >= 0:
 			section = "waiting"
+		case section != "waiting" && len(f.BlockerWaits) > 0:
+			section, projectedWait = "waiting", copyWait(f.BlockerWaits[0])
 		case section == "todo" && state.ExecutionState == "idle" && f.StartQueuedAt.IsZero() && f.ledgerWait() != nil:
-			section, ledger = "waiting", f.ledgerWait()
+			section, projectedWait = "waiting", f.ledgerWait()
 		}
 	}
 	// A stored can_wait row stays deferred only while its decision is still held for the briefing;
@@ -196,14 +200,11 @@ func (r *reading) canonicalPlace() placement {
 	switch section {
 	case "waiting":
 		switch {
+		case projectedWait != nil:
+			p.wait = projectedWait
 		case blocker >= 0:
 			p.blocker = &f.ActiveBlockers[blocker]
 			p.wait = copyWait(BlockerWait(*p.blocker))
-		case ledger != nil:
-			p.wait = ledger
-		case state.Section != "waiting":
-			// The stored blocker graph was unavailable. Keep the established read-error affordance.
-			p.wait = copyWait(f.BlockerWaits[0])
 		default:
 			p.wait, p.blocker = canonicalExternalWait(f)
 		}

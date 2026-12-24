@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -122,7 +123,7 @@ func (h *roleTestHub) DeviceCall(_ context.Context, p assistant.DeviceCall) (jso
 		return json.Marshal(map[string]any{"sessions": sessions})
 	case assistantwire.DeviceSessionItems:
 		return json.Marshal(map[string]any{"items": []proto.Item{}})
-	case assistantwire.DeviceSessionSend:
+	case assistantwire.DeviceSessionSend, assistantwire.DeviceSessionSendOnce:
 		var params struct {
 			SessionID   string `json:"session_id"`
 			Text        string `json:"text"`
@@ -608,5 +609,26 @@ func TestCoreTaskPipelineSummaryReconcilesOwnPlacementNotWaitingChildRollup(t *t
 	}
 	if parentTask.RolePipeline.EffectiveState != assistantwire.RolePipelineEffectiveStateBlocked {
 		t.Fatalf("Core task effective_state = %q, want %q from parent's own placement", parentTask.RolePipeline.EffectiveState, assistantwire.RolePipelineEffectiveStateBlocked)
+	}
+
+	const id = "t_parent_own"
+	const action = `{"action":"unblock","expected_revision":1,"idempotency_key":"resume-parent"}`
+	// The parent can be resumed through its own task placement. A replay through
+	// the to-do alias must describe that same revision with the child rollup.
+	for _, alias := range []string{"tasks", "todos"} {
+		path := alias + "/" + id + "/pipeline"
+		before := pipelineResult(t, pipelineRequest(svc, path, "full", "en", ""))
+		if listed := listedPipeline(t, svc, alias, id); !reflect.DeepEqual(before.Summary, listed) {
+			t.Fatalf("%s direct and list differ: %+v / %+v", path, before.Summary, listed)
+		}
+		out := pipelineResult(t, pipelineRequest(svc, path+"/recover", "full", "en", action))
+		listed := listedPipeline(t, svc, alias, id)
+		current := pipelineResult(t, pipelineRequest(svc, path, "full", "en", ""))
+		if out.Replayed != (alias == "todos") || !reflect.DeepEqual(out.Summary, listed) || !reflect.DeepEqual(current.Summary, listed) {
+			t.Fatalf("%s recovery, list and direct differ: %+v / %+v / %+v", path, out.Summary, listed, current.Summary)
+		}
+	}
+	if len(hub.sent()) != 1 {
+		t.Fatalf("replayed parent dispatched %d times", len(hub.sent()))
 	}
 }
