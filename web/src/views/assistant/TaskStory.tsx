@@ -326,7 +326,7 @@ export function TaskStoryScene({ todo, glance, current, description, decision, c
     {decision}
     {criteria}
     {hasOrigin && <DisclosureSection testId="task-story-origin" lazy headerClassName={FOLD}
-      header={t("task-story.origin_decisions", { count: story.priorDecisions.length })} bodyClassName="space-y-2 pb-2 pl-5">
+      header={showPriorDecisions ? t("task-story.origin_decisions", { count: story.priorDecisions.length }) : t("task-story.origin")} bodyClassName="space-y-2 pb-2 pl-5">
       {origin}
       {showOrigin && story.origin &&
         <EventList events={[story.origin]} todoId={todo.id} placementId={TASK_STORY_ORIGIN_EVENT} />}

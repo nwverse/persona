@@ -49,5 +49,10 @@ describe("Task Story diagram server adapter", () => {
     expect(model.nodes).toHaveLength(5);
     expect(model.edges).toContainEqual({ from: "request", to: "current", kind: "recorded" });
     expect(model.edges).toContainEqual({ from: "request", to: "outcome", kind: "recorded" });
+    const direct = model.layout.edges.find((edge) => edge.from === "request" && edge.to === "outcome");
+    const adjacent = model.layout.edges.find((edge) => edge.from === "key-decision" && edge.to === "completed-work");
+    expect(direct?.path).toContain(" C ");
+    expect(direct?.path).not.toBe(adjacent?.path);
+    expect(model.layout.height).toBeGreaterThan(200);
   });
 });

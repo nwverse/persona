@@ -51,6 +51,14 @@ func ProbePrepareAndWarm(
 	return digest
 }
 
+// DiscoveryVisibility returns the visibility decision carried by res, defaulting to open for older managers.
+func DiscoveryVisibility(res assistantwire.MCPToolsReply) assistantwire.ToolVisibilityDecision {
+	if res.ToolVisibility == nil {
+		return assistantwire.ToolVisibilityDecision{Mode: assistantwire.ToolVisibilityOpen}
+	}
+	return *res.ToolVisibility
+}
+
 // EvictSession invalidates every discovery variant when a session's schema is outdated.
 func EvictSession(c *assistantwire.VisibilityCache[Key, Snapshots], id string) {
 	c.Mu.Lock()

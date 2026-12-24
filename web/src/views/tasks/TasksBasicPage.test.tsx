@@ -24,6 +24,7 @@ import {
 import { TasksBasicPage } from "./TasksBasicPage";
 import { TaskDetailView } from "./TaskDetailView";
 
+const storyPagePlacementState = vi.hoisted(() => ({ visible: true }));
 vi.mock("../../lib/ui-placements-client", async (original) => {
   const actual = await original<typeof import("../../lib/ui-placements-client")>();
   const fixture = await import("../assistant/task-story-placements.test-fixture");
@@ -31,7 +32,7 @@ vi.mock("../../lib/ui-placements-client", async (original) => {
     layout: { owner: { kind: "hub_public", hub_scope: "tasks-test", manager_id: "assistant" }, revision: "tasks-test", baseline: [], overrides: [] },
     recommendation: { digest: "tasks-test", baseline: [] },
   } as unknown as PublicPlacements;
-  return { ...actual, usePublicUIPlacements: () => snapshot };
+  return { ...actual, usePublicUIPlacements: () => storyPagePlacementState.visible ? snapshot : undefined };
 });
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -240,6 +241,7 @@ beforeEach(() => {
   resetRoster();
   reset();
   resetTasksRailCollapsedForTest();
+  storyPagePlacementState.visible = true;
   mockObservers.length = 0;
   vi.stubGlobal(
     "IntersectionObserver",
@@ -2418,6 +2420,7 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
   it("uses served reopened criteria instead of stale detail-level verified proof", async () => {
     const detail = makeRichDetail({ id: "todo_story_reopened", title: "Reopened Story criterion", images: [], ask: null, start_error: "" });
     detail.criteria = [{ criterion: "Zero board requests", state: "met", evidence: "Old proof" }];
+    storyPagePlacementState.visible = false;
     Object.assign(detail.task, {
       reopened_at: "2026-12-24T11:00:00Z",
       supervision: { supervisor: "main", done_when: ["Zero board requests"], criteria: [{ criterion: "Zero board requests", state: "met", by: "judge", at: "2026-12-24T10:00:00Z", evidence: "Old proof" }] },
@@ -2427,7 +2430,7 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
       current: { status: "working", delivery_state: "unknown", evidence: [] },
       next_action: { action: "monitor_running", reason: "agent_running", age_seconds: 0, evidence: [] },
       criteria_known: true,
-      criteria: [{ criterion: "Zero board requests", state: "unknown", verification: "unknown", evidence: [] }],
+      criteria: [{ criterion: "Zero board requests", state: "unknown", verification: "unknown", evidence_text: "Current proof", evidence: [] }],
       latest_change: null,
       blockers_known: true,
       blockers: [],
@@ -2455,6 +2458,8 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(criterion.textContent).toContain("Zero board requests");
     expect(criterion.textContent).not.toContain("Verified");
     expect(criterion.querySelector(".text-green")).toBeNull();
+    act(() => criterion.querySelector<HTMLButtonElement>("button")!.click());
+    expect(criterion.textContent).toContain("Current proof");
     expect(host.querySelector("[data-task-story-current]")?.getAttribute("data-task-story-source-revision")).toBe("reopened-story-revision");
   });
 

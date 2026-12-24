@@ -341,6 +341,15 @@ final class ConversationSidebarTests: XCTestCase {
                        ["arrow.triangle.turn.up.right.diamond", "arrow.triangle.turn.up.right.diamond"])
     }
 
+    @MainActor
+    func testSettingsScreenDefaultsConversationTreeOn() throws {
+        let profile = try loadBundledProfile()
+        let libraries = profile.libraries()
+        let document = try Document(data: profile.compile("settings", libraries: libraries).encoded())
+        let runtime = LoomRuntime(document: document, libraries: libraries, trust: .app)
+        XCTAssertEqual(fields(runtime.value(of: "settings"))["conversationTree"], .bool(true))
+    }
+
     private func value(_ json: String) throws -> Value { try ValueJSON.value(data: Data(json.utf8)) }
 
     private func fields(_ value: Value?) -> LoomRecord {
