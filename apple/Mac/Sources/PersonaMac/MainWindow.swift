@@ -2,6 +2,7 @@ import AppKit
 import LoomCore
 import LoomUI
 import PersonaMacKit
+import PersonaMacLoom
 import PersonaWire
 
 /// The main window: the sidebar screen on the left, the current route's screen on the right.
@@ -13,7 +14,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     private let sidebarItem: NSSplitViewItem
     private let detail = NSViewController()
     private var sidebar: HostedScreen?
-    private var conversationSidebar: Value?
+    private var conversationFingerprint: Int?
     private var sidebarClock: Task<Void, Never>?
     private var current: HostedScreen?
     private var compatibilityGuideView: CompatibilityGuideView?
@@ -329,11 +330,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
         sidebar?.set("sidebarOmitted", .list(keys.map(Value.string)))
     }
 
-    func conversationsChanged(_ projection: Value) {
-        guard projection != conversationSidebar else { return }
-        conversationSidebar = projection
+    func conversationsChanged(_ projection: ConversationSidebar.Projection) {
+        guard projection.fingerprint != conversationFingerprint else { return }
+        conversationFingerprint = projection.fingerprint
         updateSidebarNow()
-        sidebar?.set("conversations", projection)
+        sidebar?.set("conversations", projection.value)
     }
 
     private func updateSidebarNow() { sidebar?.set("now", .int(Int(Date().timeIntervalSince1970))) }
