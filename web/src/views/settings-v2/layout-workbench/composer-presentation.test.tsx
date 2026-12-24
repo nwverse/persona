@@ -72,7 +72,7 @@ const SIX_CONTROLS: readonly {
   variants: readonly string[];
 }[] = [
   { id: "core/composer.context-meter", slot: "bottom-bar", variants: ["bar", "ring", "percent"] },
-  { id: "core/composer.model", slot: "in-composer", variants: ["full", "compact"] },
+  { id: "core/composer.model", slot: "in-composer", variants: ["full", "model", "compact"] },
   { id: "core/composer.status-quota", slot: "bottom-bar", variants: ["summary", "percent"] },
   { id: "core/composer.status-workspace", slot: "bottom-bar", variants: ["workspace-branch", "branch", "compact"] },
   { id: "core/composer.status-source", slot: "bottom-bar", variants: ["label", "icon"] },
@@ -568,6 +568,7 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
 
     // 6. Verify all 5 other controls expose exact server variants in RegionEditorBody and update preview live.
     const variantChecks: readonly [string, string][] = [
+      ["core/composer.model", "model"],
       ["core/composer.model", "compact"],
       ["core/composer.status-quota", "percent"],
       ["core/composer.status-workspace", "branch"],
