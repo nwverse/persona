@@ -412,6 +412,69 @@ struct AssistantRefetchTests {
         #expect(store.todos.map(\.id) == ["v2"], "the pushed change landed after all")
     }
 
+    /// A read begun before the takeover settles nothing: here it ends well, the owner's own read then fails, and the push
+    /// it took over is read again.
+    @Test func aReadBegunBeforeTheTakeoverDoesNotSettleThePush() async throws {
+        let hub = PushedHub(), clock = PushClock()
+        let store = store(hub, clock: clock)
+        defer { store.forget() }
+        let api = FakeHub().client
+        hub.version = 1
+        store.pushed(api: api)
+        try await cooling(clock, store)
+        clock.tick(.seconds(1))
+        // an automatic read (a reconnect) begins and is held; then the hub pushes a change, which waits for the cooldown
+        hub.holdNext = true
+        let older = store.reloadAutomatically(api: api)
+        try await waitForRefreshTest { store.loading }
+        hub.version = 2
+        store.pushed(api: api)
+        try await waitForRefreshTest { clock.sleeping == 1 }
+        // the owner pulls: a read after the held one, which fails
+        hub.failNext = true
+        let pull = Task { await store.refresh(api: api) }
+        for _ in 0..<20 { await Task.yield() }
+        hub.release() // the older read ends well, with the list from before the push
+        await older.value
+        await pull.value
+        #expect(store.todos.map(\.id) == ["v1"], "the older read had the list from before the push")
+        #expect(store.pushing, "the push it took over is back")
+        try await cooling(clock, store)
+        clock.tick(.seconds(2)) // within the owner's window: 2 s after the pushed read at 0
+        try await waitForRefreshTest { !store.pushing && !store.loading } // the push, put back, read it
+        #expect(store.todos.map(\.id) == ["v2"], "the pushed change landed after all")
+    }
+
+    /// The owner's read that took a push over is thrown away (the owner changed something meanwhile, here a to-do ticked
+    /// while it was out): the push is read again, as after a failure.
+    @Test func anOwnerReadThrownAwayPutsTheTakenOverPushBack() async throws {
+        let hub = PushedHub(), clock = PushClock()
+        let store = store(hub, clock: clock)
+        defer { store.forget() }
+        let api = FakeHub().client
+        hub.version = 1
+        store.pushed(api: api)
+        try await cooling(clock, store)
+        clock.tick(.seconds(1))
+        hub.version = 2
+        store.pushed(api: api)
+        try await cooling(clock, store)
+        #expect(clock.sleeping == 1, "the push waits for the cooldown")
+        // the owner pulls (held), and ticks a to-do before it answers: its answer is thrown away
+        hub.holdNext = true
+        let pull = Task { await store.refresh(api: api) }
+        try await waitForRefreshTest { store.loading }
+        let row = try #require(store.todos.first)
+        _ = store.toggleDone(row, done: true, api: api, onFailure: { _ in })
+        hub.release()
+        await pull.value
+        #expect(store.pushing, "the push it took over is back")
+        try await cooling(clock, store)
+        clock.tick(.seconds(2))
+        try await waitForRefreshTest { !store.pushing && !store.loading } // the push, put back, read it
+        #expect(store.todos.map(\.id) == ["v2"], "the pushed change landed after all")
+    }
+
     /// When the owner's read that took the push over succeeds, nothing more is read for it.
     @Test func aSucceededOwnerReadSettlesTheTakenOverPush() async throws {
         let hub = PushedHub(), clock = PushClock()

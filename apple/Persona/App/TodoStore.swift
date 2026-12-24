@@ -552,7 +552,8 @@ final class TodoStore {
     /// A read the owner caused (a write's confirmation, a pull, a page coming up): within a cooldown after it, pushed reads
     /// are kept only `ownerFloor` apart instead of a cooldown, so the hub's echo of the owner's own write and an Agent
     /// starting on it show within about that, while a busy hub's pushes still read at most once per floor. A push already
-    /// waiting for the cooldown is covered by this read, which starts after it: it reads nothing more.
+    /// waiting for the cooldown is covered by this read, which starts after it: it reads nothing more, unless that read
+    /// fails or its answer is thrown away (`coveredPushSettled`), and then it is read again.
     private func ownerRead() {
         ownerReadAt = pushes.now()
         if cooldownWait != nil {
@@ -754,6 +755,11 @@ final class TodoStore {
         let requestedRevision = mutationRevision
         readsBegun += 1
         let readNumber = readsBegun
+        // An answer thrown away (the owner changed something meanwhile, or the store moved on) did not read a push
+        // this read took over: it goes again (`coveredPushSettled`).
+        func discarded() {
+            if generation == requestedGeneration { coveredPushSettled(by: readNumber, succeeded: false) }
+        }
         activeReadRevision = requestedRevision
         loading = true
         defer {
@@ -764,7 +770,7 @@ final class TodoStore {
         }
         do {
             let answer = try await read(api, lastRead?.etag)
-            guard generation == requestedGeneration, mutationRevision == requestedRevision, !Task.isCancelled else { return }
+            guard generation == requestedGeneration, mutationRevision == requestedRevision, !Task.isCancelled else { discarded(); return }
             let page: TodosPage
             if answer.list != nil {
                 page = answer
@@ -782,6 +788,7 @@ final class TodoStore {
             } else if let kept = lastRead?.page {
                 page = kept
             } else {
+                discarded()
                 return // a 304 to a tag this store did not send
             }
             // The revision these rows are current at: the answer's own, else one asked before this read began; none
@@ -867,7 +874,7 @@ final class TodoStore {
             await readPlaces(api, listChanged: answer.list != nil, generation: requestedGeneration)
             if v1.isOn(), generation == requestedGeneration { v1.answered(readNumber) }
         } catch let apiErr where TodosLogic.isOldHub(apiErr) {
-            guard generation == requestedGeneration, mutationRevision == requestedRevision, !Task.isCancelled else { return }
+            guard generation == requestedGeneration, mutationRevision == requestedRevision, !Task.isCancelled else { discarded(); return }
             // Older hub without todos: hide entrance without error
             isSupported = false
             spacesSupported = false
@@ -876,7 +883,7 @@ final class TodoStore {
             viewsRead = true
             coveredPushSettled(by: readNumber, succeeded: true)
         } catch {
-            guard generation == requestedGeneration, mutationRevision == requestedRevision, !Task.isCancelled else { return }
+            guard generation == requestedGeneration, mutationRevision == requestedRevision, !Task.isCancelled else { discarded(); return }
             if let shown = error.shown { self.error = shown }
             viewsRead = true
             coveredPushSettled(by: readNumber, succeeded: false) // a push it took over is read again
