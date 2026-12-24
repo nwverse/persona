@@ -799,9 +799,6 @@ func (a *agentRunner) runChat(ctx context.Context, chatJID, chatKind string, m M
 
 	var s agentStarted
 	var err error
-	if !m.Mine && resumedRouteTarget == agentRouteTargetSession {
-		resume, resumeMachine, resumedRouteTarget, resumedCandidateKey = "", "", "", ""
-	}
 	if route != nil {
 		s, err = a.startRouteWithResilience(cctx, resumeMachine, resume, resumedRouteTarget, resumedCandidateKey, promptWithMode, cfg.AgentLauncher, route)
 	} else {

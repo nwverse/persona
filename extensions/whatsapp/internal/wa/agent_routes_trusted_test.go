@@ -3,6 +3,7 @@ package wa
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -741,5 +742,158 @@ func TestAgentTrustedRequestNeverEntersOwnersDirectSession(t *testing.T) {
 		m2.ReplyToID = "O2"
 		deliverLive(conn, m2, Chat{})
 		assertOwnDefaultConversation(t, conn, fh, "T2", "sess_stored_direct")
+	})
+
+	t.Run("trusted sender goes on in their own direct session", func(t *testing.T) {
+		raw := json.RawMessage(`{"agent":true,"agent_permission_mode":"default","agent_prefix_routes":[{"prefix":"/code","target":"session","launcher":"codex","permission_mode":"bypassPermissions"}],"agent_trusted_rules":[{"sender_id":"+12025550101","scope":"all","prefixes":["/agent","/code"]}]}`)
+		if err := ValidateConfigJSON(raw); err != nil {
+			t.Fatal(err)
+		}
+		cfg := ParseConfig(raw)
+		for _, quote := range []bool{false, true} {
+			t.Run(fmt.Sprintf("quote=%v", quote), func(t *testing.T) {
+				conn, _, fh, _, now := setupAgentTest(t, cfg, t.TempDir())
+				deliverLive(conn, regFromMsg("T1", regGroup, regFriend, "Friend", "/code 看一下日志", *now), Chat{})
+				t1 := conn.agent.runs[len(conn.agent.runs)-1]
+				if t1.MessageID != "T1" || t1.RouteTarget != agentRouteTargetSession || t1.SessionID == "" {
+					t.Fatalf("setup: %+v", t1)
+				}
+				m2 := regFromMsg("T2", regGroup, regFriend, "Friend", "/code 再看下昨天的", now.Add(time.Second))
+				if quote {
+					m2.ReplyToID = t1.MessageID
+				}
+				deliverLive(conn, m2, Chat{})
+				t2 := conn.agent.runs[len(conn.agent.runs)-1]
+				if t2.MessageID != "T2" || t2.SessionID != t1.SessionID {
+					t.Fatalf("trusted sender follow-up left their own direct session: %s -> %s (sessions POSTs=%d)",
+						t1.SessionID, t2.SessionID, fh.countPath(http.MethodPost, "/api/v1/sessions"))
+				}
+			})
+		}
+	})
+
+	t.Run("full 60-combination direct session isolation matrix", func(t *testing.T) {
+		routeDefs := map[string]string{
+			"direct":         `{"prefix":"/code","target":"session","launcher":"codex","permission_mode":"bypassPermissions"}`,
+			"backup":         `{"prefix":"/code","target":"session","launcher":"primary","permission_mode":"bypassPermissions","cooldown_seconds":600,"fallbacks":"target=session,launcher=backup,permission_mode=bypassPermissions"}`,
+			"conv_to_direct": `{"prefix":"/code","target":"conversation","launcher":"primary","cooldown_seconds":600,"fallbacks":"target=session,launcher=backup,permission_mode=bypassPermissions"}`,
+		}
+		for routeName, routeJSON := range routeDefs {
+			raw := json.RawMessage(`{"agent":true,"agent_permission_mode":"default","agent_prefix_routes":[` + routeJSON + `],"agent_trusted_rules":[{"sender_id":"+12025550101","scope":"all"}]}`)
+			if err := ValidateConfigJSON(raw); err != nil {
+				t.Fatal(err)
+			}
+			cfg := ParseConfig(raw)
+			for _, restart := range []bool{false, true} {
+				for _, what := range []string{"plain", "quote_request", "quote_answer", "quote_followup", "quote_last_answer"} {
+					for _, sender := range []string{regFriend, regFLID} {
+						t.Run(fmt.Sprintf("%s/restart=%v/%s/%s", routeName, restart, what, sender), func(t *testing.T) {
+							dir := t.TempDir()
+							conn, be, fh, _, now := setupAgentTest(t, cfg, dir)
+							conn.agent.sleepFn = func(context.Context, time.Duration) error { return nil }
+							_ = conn.store.PutLIDMapping(regFLID, regFriend)
+
+							primary := func(b map[string]any) bool { l, _ := b["launcher"].(string); return l == "primary" }
+							down := map[string]any{"code": "launcher_unavailable", "error": "x", "delivered": "none"}
+							if routeName != "direct" {
+								fh.onSessionStart = func(b map[string]any) (int, map[string]any) {
+									if primary(b) {
+										return http.StatusConflict, down
+									}
+									return http.StatusOK, map[string]any{"session": map[string]any{"machine_id": "m", "session_id": "bk", "launcher": "backup"}}
+								}
+							}
+							if routeName == "conv_to_direct" {
+								seq := 0
+								fh.onStart = func(b map[string]any) (int, map[string]any) {
+									if primary(b) {
+										return http.StatusConflict, down
+									}
+									seq++
+									return http.StatusOK, map[string]any{"session": map[string]any{"machine_id": "m", "session_id": fmt.Sprintf("own%d", seq)}}
+								}
+							}
+
+							seqMsg := 0
+							send := func(mine bool, fromJID, text, quoteID string) (*AgentRun, []fakeHubReq) {
+								seqMsg++
+								*now = now.Add(time.Second)
+								m := regFromMsg(fmt.Sprintf("M%d", seqMsg), regGroup, fromJID, "Friend", text, *now)
+								m.Mine, m.ReplyToID = mine, quoteID
+								fh.mu.Lock()
+								before := len(fh.reqs)
+								fh.mu.Unlock()
+								deliverLive(conn, m, Chat{})
+								r := conn.agent.runs[len(conn.agent.runs)-1]
+								if r.MessageID != m.ID || r.SessionID == "" {
+									t.Fatalf("setup: %q did not start: %+v", text, r)
+								}
+								fh.mu.Lock()
+								defer fh.mu.Unlock()
+								return r, append([]fakeHubReq(nil), fh.reqs[before:]...)
+							}
+							answer := func(r *AgentRun) string {
+								if _, err := conn.agent.toolAgentReply(context.Background(), json.RawMessage(fmt.Sprintf(`{"text":"好了","request":%q}`, r.MessageID))); err != nil {
+									t.Fatal(err)
+								}
+								return be.sentTexts[len(be.sentTexts)-1].id
+							}
+							doRestart := func() {
+								at := *now
+								conn, be, _, _, now = setupAgentTest(t, cfg, dir)
+								conn.agent.hub, *now = fh.api(), at
+								conn.agent.sleepFn = func(context.Context, time.Duration) error { return nil }
+								_ = conn.store.PutLIDMapping(regFLID, regFriend)
+							}
+
+							o1, _ := send(true, regOwner, "/code 改登录页", "")
+							ids := map[string]string{"quote_request": o1.MessageID, "quote_answer": answer(o1)}
+							last := o1
+							for range 3 {
+								q, _ := send(true, regOwner, "/agent 再改", last.MessageID)
+								if q.SessionID != o1.SessionID {
+									t.Fatalf("owner follow-up left direct session: %s", q.SessionID)
+								}
+								last = q
+							}
+							ids["quote_followup"], ids["quote_last_answer"] = last.MessageID, answer(last)
+							if restart {
+								doRestart()
+							}
+							fh.mu.Lock()
+							fh.modesErrStatus = http.StatusForbidden
+							fh.modesErrBody = map[string]any{"code": "permission_mode_refused", "reason": "not_opened", "error": "x"}
+							fh.mu.Unlock()
+
+							for i := range 2 {
+								r, reqs := send(false, sender, "/agent 帮我看看", ids[what])
+								if r.SessionID == o1.SessionID {
+									t.Fatalf("trusted request %d entered owner's direct session", i+1)
+								}
+								foundDefault := false
+								for _, q := range reqs {
+									if q.Method == http.MethodPost && (q.Path == "/api/v1/sessions/"+o1.MachineID+"/"+o1.SessionID+"/messages" || q.Path == "/api/v1/sessions") {
+										t.Fatalf("trusted request %d called %s", i+1, q.Path)
+									}
+									if q.Method == http.MethodPost && q.Path == "/api/v1/assistant/conversations" && q.Body["permission_mode"] == agentPermissionDefault {
+										foundDefault = true
+									}
+								}
+								if !foundDefault {
+									t.Fatalf("trusted request %d did not open own default conversation: %+v", i+1, reqs)
+								}
+								if restart {
+									doRestart()
+								}
+							}
+							back, _ := send(true, regOwner, "/agent 接着改", last.MessageID)
+							if back.SessionID != o1.SessionID {
+								t.Fatalf("owner lost direct session after trusted requests: %s", back.SessionID)
+							}
+						})
+					}
+				}
+			}
+		}
 	})
 }
