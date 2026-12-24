@@ -147,7 +147,7 @@ const StarredMessages = lazyPage(() => import("./views/StarredMessages").then((m
 const PublishedPages = lazyPage(() => import("./views/artifacts/PublishedPages").then((m) => m.PublishedPages), { routes: ["published"] });
 const ArtifactSignIn = lazyPage(() => import("./views/artifacts/ArtifactSignIn").then((m) => m.ArtifactSignIn));
 const FileOpenPage = lazyPage(() => import("./views/FileOpenPage").then((m) => m.FileOpenPage));
-const ReportPage = lazyPage(() => import("./views/ReportPage").then((m) => m.ReportPage));
+const ReportPage = lazyPage(() => import("./views/ReportPage").then((m) => m.ReportPage), { page: true });
 const Knowledge = lazyPage(() => import("./views/knowledge/Knowledge").then((m) => m.Knowledge), { routes: ["kb"] });
 const TasksBasicPage = lazyPage(() => import("./views/tasks/TasksBasicPage").then((m) => m.TasksBasicPage), { routes: ["tasks"] });
 const ScopedTasksPage = lazyPage(() => import("./views/TodosLinkPages").then((m) => m.ScopedTasksPage), { listed: false, page: true });

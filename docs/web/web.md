@@ -516,13 +516,15 @@ one stylesheet.
 
 - **What the part holds** (`src/first-screen-css.ts`). Every rule but those that need a class that none of the code
   running before then names: the first screen's chunks, the main conversation's early entries, `main.tsx`'s own lazy
-  imports, the Markdown worker (its HTML carries classes) and `index.html`. A class inside `:not()`, `:is()`, `:where()`
-  or `:has()` never leaves a rule out. Keyframes, custom properties and rules without a class always stay.
+  imports, the Markdown worker (its HTML carries classes), `index.html`, and the frames of the side panel and the search
+  dialog, which open with the part when the whole file cannot be had. A class inside `:not()`, `:is()`, `:where()` or
+  `:has()` never leaves a rule out. Keyframes, custom properties and rules without a class always stay.
 - **When the whole file comes** (`src/lib/rest-styles.ts`). With the rest of the client catalog (`i18nRest` in
-  `src/i18n/index.ts`): after the main conversation's first messages, or at the first click or key. The page of an address
-  (`routes` or `page` in `src/lib/lazy-page.ts`) waits for it, so none is drawn without its rules. A piece of the drawn
-  page or a dialog waits up to 3 seconds once its words are in, then goes on with the part. Until the whole file applies,
-  the part stays in the page. So a new lazy page of an address must name its `routes`, or say `page: true`.
+  `src/i18n/index.ts`): after the main conversation's first messages, or at the first click or key. The page of an
+  address (`routes` or `page` in `src/lib/lazy-page.ts`) waits for it, so none is drawn without its rules. A piece of
+  the drawn page or a dialog waits up to 3 seconds once its words are in, then goes on with the part. Until the whole
+  file applies, the part stays in the page. So a new page of an address that the conversation can open must name its
+  `routes`, or say `page: true`. Sign-in goes on with the part, as a dialog does.
 - **The order of the rules does not change.** The whole file is the same bytes as before the split. It goes right after
   the part, before the stylesheets that lazy pages add, and the part leaves once it applies. Vite's loader would append it
   after them, so the build takes it out of the lazy chunks' lists of files to load.

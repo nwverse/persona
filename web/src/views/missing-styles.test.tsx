@@ -147,3 +147,18 @@ describe.each<How>(["404", "offline", "no answer"])("the whole stylesheet: %s", 
     });
   });
 });
+
+it("a page whose file comes in the moment it gives up is drawn", async () => {
+  await start(false);
+  await later(3_000);
+  await show(SETTINGS);
+  await fails("404");
+  await asked();
+  await act(async () => {
+    whole()!.dispatchEvent(new Event("error")); // the page gives up
+    window.dispatchEvent(new Event("online")); // asks at once
+    whole()!.onload!(new Event("load"));
+  });
+  expect(document.head.querySelectorAll("link")).toHaveLength(1);
+  expect(text()).toBe("settings");
+});

@@ -67,6 +67,7 @@ function follow(part: HTMLLinkElement): Sheet {
       [...failures].forEach((l) => l());
     };
     link.onload = () => {
+      if (out !== link) return; // it came at the very end of its time, and is no longer in the page
       clearTimeout(timer);
       events.abort();
       part.remove();

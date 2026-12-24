@@ -271,9 +271,17 @@ function startupPreload(idle: Set<string>): Plugin {
         if (sheet?.type !== "asset" || others.length) throw new Error(`startup-preload: expected one stylesheet for the page, found ${[whole, ...others].filter(Boolean).join(", ") || "none"}`);
         const direct = group(ctx.chunk.dynamicImports.flatMap((file) => chunks.find((c) => c.fileName === file) ?? []), new Set());
         const before = new Set([...first, ...early, ...direct]);
+        // The frames of what opens over or beside the conversation, which draws with the part too when the whole file
+        // cannot be had: without their rules the side panel takes the conversation's place.
+        const frames = ["SidePanel", "Palette"].map((name) => {
+          const id = normalizePath(fileURLToPath(new URL(`./src/views/shell/overlays/${name}.tsx`, import.meta.url)));
+          const code = chunks.map((c) => c.modules[id]?.code).find(Boolean);
+          if (!code) throw new Error(`startup-preload: ${id} is not in the bundle, so the classes of its frame are unknown`);
+          return code;
+        });
         const worker = Object.values(ctx.bundle).filter((f) => f.fileName.includes("markdown.worker"));
         if (!worker.length) throw new Error("startup-preload: the Markdown worker is not in the bundle, so the classes of its HTML are unknown");
-        const css = firstScreenCss(String(sheet.source), [html, ...chunks.filter((c) => before.has(c.fileName)).map((c) => c.code), ...worker.map((f) => (f.type === "chunk" ? f.code : String(f.source)))].join("\n"));
+        const css = firstScreenCss(String(sheet.source), [html, ...frames, ...chunks.filter((c) => before.has(c.fileName)).map((c) => c.code), ...worker.map((f) => (f.type === "chunk" ? f.code : String(f.source)))].join("\n"));
         const file = `assets/first-screen-${createHash("sha256").update(css).digest("hex").slice(0, 8)}.css`;
         const link = `<link rel="stylesheet" crossorigin href="./${whole}">`;
         if (html.split(link).length !== 2) throw new Error(`startup-preload: index.html does not link ${whole} once, as ${link}`);

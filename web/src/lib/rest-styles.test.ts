@@ -100,7 +100,10 @@ describe("a whole stylesheet that does not come", () => {
     await later(1_000);
     const second = whole()!;
     expect(second.getAttribute("href")).toBe("./all.css?1"); // the browser would join the same address to the first request
+    const { onload } = first;
     first.dispatchEvent(new Event("error"));
+    onload!.call(first, new Event("load")); // it came in the moment it was given up on: the part has to stay
+    expect(links()).toEqual(["./part.css", "./all.css?1"]);
     expect(whole()).toBe(second);
     await later(39_999);
     expect(whole()).toBe(second);
