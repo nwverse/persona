@@ -548,8 +548,9 @@ The file, and the helper it `exec`s, are read statement by statement up to the c
 `unset`, and `env -u`, `env -i` or `exec -c` on the agent's command or on the `exec` that hands over to the helper. Such a variable is not shown from the
 function, and is listed as unset when the shell had it, unless a later assignment or `export` with a value brings it back. Only what certainly runs is listed:
 a variable taken out in a branch, after `&&` or `||`, in a subshell or a pipeline is left out and marks the environment as not fully known, and a sourced file
-or `eval` leaves nothing listed, since a variable listed as unset makes callers read the default config directory. Nothing is read past a construct the
-parser does not follow.
+or `eval` leaves nothing listed, since a variable listed as unset makes callers read the default config directory. Assigning a variable the file was handed a
+value the parsers do not read (without `export`, `declare`, `+=`) keeps the value shown and marks the environment as not fully known; what `read`,
+`printf -v` or a `for` loop's variable changes is not seen. Nothing is read past a construct the parser does not follow.
 
 `command -p`, `command --` and `command command`, and `env`, are read the same way, for the launcher's own name, the agents and `env`; `command -v` and `-V`
 are the shell's own lookups. With `-p` the file is looked for on the system's default path, and if there is none the call fails instead of reaching the

@@ -62,10 +62,12 @@ func (e *fileEnv) takeOut(name string, certain bool) {
 	}
 }
 
-// set notes that the file gives name a value, or may: it is not certainly gone.
-func (e *fileEnv) set(name string) {
-	if _, spelled := e.script[name]; !spelled && (e.gone[name] || e.hidden[name]) {
-		e.unsure = true
+// set notes that the file gives name a value, or may: it is not certainly gone. read: the wrapper parsers follow this
+// form of assignment, so a value they spell out in script is the one it gives.
+func (e *fileEnv) set(name string, read bool) {
+	_, given := e.given[name]
+	if _, spelled := e.script[name]; spelled && !read || !spelled && (given || e.gone[name]) {
+		e.unsure = true // the value the agent gets is not the one it was given, or not the one in script
 	}
 	delete(e.gone, name)
 }
@@ -102,7 +104,7 @@ func (e *fileEnv) statement(head string, s *syntax.Stmt, maybe, last bool) bool 
 			return e.call(head[c.Pos().Offset():c.End().Offset()], maybe, last)
 		}
 		for _, a := range c.Assigns {
-			e.set(a.Name.Value)
+			e.set(a.Name.Value, !a.Append)
 		}
 	case *syntax.DeclClause:
 		return e.call(head[c.Pos().Offset():c.End().Offset()], maybe, last)
@@ -183,7 +185,7 @@ func (e *fileEnv) declare(words []string) {
 		case strings.HasPrefix(word, "$"): // what it names is not known
 			e.restore()
 		case assigns:
-			e.set(strings.TrimSuffix(name, "+"))
+			e.set(strings.TrimSuffix(name, "+"), words[0] == "export" && !strings.HasSuffix(name, "+"))
 		case unexport:
 			e.takeOut(word, false)
 		}
@@ -217,7 +219,7 @@ func (e *fileEnv) forward(words []string, last bool) bool {
 			e.takeOut(name, agent || execed)
 		case value != untouched:
 			e.hidden[name] = true
-			e.set(name)
+			e.set(name, true)
 		}
 	}
 	e.unsure = e.unsure || i < 0
