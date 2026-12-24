@@ -54,7 +54,7 @@ func TestShouldDenyMatrix(t *testing.T) {
 		t.Fatalf("EvaluateWithServer(spoofed server) = %+v, want deny_tool_not_readonly", v)
 	}
 
-	if ToolMatcher != "PowerShell|Write|Edit|MultiEdit|NotebookEdit|ExitPlanMode" {
+	if ToolMatcher != "PowerShell|Write|Edit|MultiEdit|NotebookEdit|EnterPlanMode|ExitPlanMode" {
 		t.Fatalf("ToolMatcher = %q, want built-in matcher", ToolMatcher)
 	}
 	if DispatchMatcher != "*" {
