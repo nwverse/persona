@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import en from "../src/i18n/locales/en/public-review.json";
 import ja from "../src/i18n/locales/ja/public-review.json";
 import zh from "../src/i18n/locales/zh-Hans/public-review.json";
-import { MAX_COMMENT_CHARS, ReviewViewerController, sendErrorText } from "./viewer";
+import { isCommentForm, MAX_COMMENT_CHARS, ReviewViewerController, sendErrorText } from "./viewer";
 
 // A comment or a name that fails to send leaves the document on the page and says why beside the form (#40571).
 
@@ -12,14 +12,13 @@ function jsonResponse(status: number, body: unknown) {
 
 const review = { id: "r1", title: "Doc", markdown: "# Doc\n\nText.", locked: false, expires_at: null, created_at: "2026-12-11T00:00:00Z", assets: [] };
 const earlier = { id: "c0", parent_id: null, section_key: "sec-1", author_name: "Ann", body: "Earlier", is_mine: false, created_at: "2026-12-11T01:00:00Z" };
-const opened = (named: boolean) => jsonResponse(200, {
-  status: "active", requires_passcode: false, unlocked: true, review, comments: [earlier],
+const mine = (id: string, parent: string | null, body: string) => ({ id, parent_id: parent, section_key: "sec-1", author_name: "Dee", body, is_mine: true, created_at: "2026-12-11T02:00:00Z" });
+const opened = (named: boolean, ...more: unknown[]) => jsonResponse(200, {
+  status: "active", requires_passcode: false, unlocked: true, review, comments: [earlier, ...more],
   viewer: named ? { display_name: "Dee", has_name: true } : { display_name: "", has_name: false },
 });
-const posted = (id: string, parent: string | null) => jsonResponse(201, {
-  comment: { id, parent_id: parent, section_key: "sec-1", author_name: "Dee", body: "Looks good", is_mine: true, created_at: "2026-12-11T02:00:00Z" },
-  viewer: { display_name: "Dee", has_name: true },
-});
+const posted = (id: string, parent: string | null) => jsonResponse(201, { comment: mine(id, parent, "Looks good"), viewer: { display_name: "Dee", has_name: true } });
+const method = (call: Parameters<typeof fetch>) => call[1]?.method ?? "GET";
 
 /** A controller on an open review, with what the hub answers next. */
 async function open(named: boolean, ...next: (Response | Error)[]) {
@@ -42,7 +41,8 @@ describe("a comment that fails to send on the shared review page", () => {
   });
 
   it("keeps the document, the comments and the text when the connection is lost, and sends on the next try", async () => {
-    const { ctrl } = await open(true, new TypeError("Failed to fetch"), posted("c1", null));
+    // the next try first looks whether the comment arrived after all (it did not), then sends it
+    const { ctrl, fetchMock } = await open(true, new TypeError("Failed to fetch"), opened(true), posted("c1", null));
     ctrl.selectSection("sec-1");
     ctrl.setDraftBody(null, "Looks good");
 
@@ -53,12 +53,55 @@ describe("a comment that fails to send on the shared review page", () => {
     expect(ctrl.state.activeSection).toBe("sec-1");
     expect(ctrl.state.draftCommentBody).toBe("Looks good");
     expect(ctrl.state.busy).toBe(false);
-    expect(sendErrorText(ctrl.state.errorCode, "comment")).toBe("comment_failed");
+    expect(isCommentForm(ctrl.state.errorAt, "sec-1", null)).toBe(true);
+    expect(sendErrorText(ctrl.state.errorCode, "comment")).toBe("comment_unconfirmed");
 
     expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(true);
     expect(ctrl.state.errorCode).toBe("");
+    expect(ctrl.state.errorAt).toBeNull();
     expect(ctrl.state.comments.map((c) => c.id)).toEqual(["c0", "c1"]);
     expect(ctrl.state.draftCommentBody).toBe("");
+    expect(fetchMock.mock.calls.map(method)).toEqual(["GET", "POST", "GET", "POST"]);
+  });
+
+  it("does not send a comment twice when it arrived and only the answer was lost", async () => {
+    const { ctrl, fetchMock } = await open(true, new TypeError("Failed to fetch"), opened(true, mine("c1", null, "Looks good")));
+    ctrl.selectSection("sec-1");
+    ctrl.setDraftBody(null, "Looks good");
+    expect(await ctrl.submitComment("sec-1", " Looks good ", null)).toBe(false);
+
+    expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(true);
+    expect(ctrl.state.comments.map((c) => c.id)).toEqual(["c0", "c1"]);
+    expect(ctrl.state.draftCommentBody).toBe("");
+    expect(ctrl.state.errorCode).toBe("");
+    expect(fetchMock.mock.calls.map(method)).toEqual(["GET", "POST", "GET"]);
+  });
+
+  it("sends a different text after a lost answer without looking for the first", async () => {
+    const { ctrl, fetchMock } = await open(true, new TypeError("Failed to fetch"), posted("c2", null));
+    expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(false);
+    expect(await ctrl.submitComment("sec-1", "Looks good to me", null)).toBe(true);
+    expect(fetchMock.mock.calls.map(method)).toEqual(["GET", "POST", "POST"]);
+  });
+
+  it("shows a failure only under the form that was sent", async () => {
+    const { ctrl } = await open(true, jsonResponse(503, { code: "unavailable" }));
+    ctrl.selectSection("sec-1");
+    const sending = ctrl.submitComment("sec-1", "Looks good", null);
+    ctrl.selectSection("sec-2"); // the reader moves on before the answer is in
+    expect(await sending).toBe(false);
+    expect(isCommentForm(ctrl.state.errorAt, "sec-2", null)).toBe(false);
+    expect(isCommentForm(ctrl.state.errorAt, "sec-1", "c0")).toBe(false);
+    expect(isCommentForm(ctrl.state.errorAt, "sec-1", null)).toBe(true);
+    expect(ctrl.state.errorAt?.form).toBe("comment");
+
+    // opening the name popover neither takes the note over nor clears it
+    const seq = ctrl.state.errorSeq;
+    ctrl.openNicknameModal();
+    expect(isCommentForm(ctrl.state.errorAt, "sec-1", null)).toBe(true);
+    ctrl.closeNicknameModal();
+    expect(sendErrorText(ctrl.state.errorCode, "comment")).toBe("comment_failed");
+    expect(ctrl.state.errorSeq).toBe(seq);
   });
 
   it("keeps a reply open with its text when the hub says there were too many attempts", async () => {
@@ -71,17 +114,21 @@ describe("a comment that fails to send on the shared review page", () => {
     expect(ctrl.state.phase).toBe("ready");
     expect(ctrl.state.replyToId).toBe("c0");
     expect(ctrl.state.draftReplyBody).toBe("Agreed");
+    expect(isCommentForm(ctrl.state.errorAt, "sec-1", "c0")).toBe(true);
+    expect(isCommentForm(ctrl.state.errorAt, "sec-1", null)).toBe(false);
     expect(sendErrorText(ctrl.state.errorCode, "comment")).toBe("rate_limited");
 
-    // leaving the reply takes its note with it: it does not move under the new comment's form
+    // leaving the reply takes its note with it
     ctrl.setReplyTo(null);
     expect(ctrl.state.errorCode).toBe("");
+    expect(ctrl.state.errorAt).toBeNull();
   });
 
   it.each([
     [500, "internal", "comment_failed"],
     [503, "unavailable", "comment_failed"],
-    [400, "invalid_comment", "comment_too_long"],
+    [400, "invalid_comment", "comment_invalid"],
+    [400, "invalid_parent", "comment_failed"],
     [400, "invalid_quote", "comment_failed"],
   ] as const)("stays on the document after a %i %s", async (status, code, text) => {
     const { ctrl } = await open(true, jsonResponse(status, { code }));
@@ -109,6 +156,15 @@ describe("a comment that fails to send on the shared review page", () => {
     expect(ctrl.state.phase).toBe("ready");
     expect(ctrl.state.review?.locked).toBe(true);
     expect(sendErrorText(ctrl.state.errorCode, "comment")).toBe("");
+    expect(ctrl.state.errorAt).toBeNull();
+  });
+
+  it("marks the review locked when the first comment's name is saved and the comment is refused", async () => {
+    const { ctrl } = await open(false, jsonResponse(200, { viewer: { display_name: "Dee", has_name: true } }), jsonResponse(423, { code: "locked" }));
+    expect(await ctrl.submitComment("sec-1", "Looks good", null, "Dee")).toBe(false);
+    expect(ctrl.state.phase).toBe("ready");
+    expect(ctrl.state.review?.locked).toBe(true);
+    expect(ctrl.state.errorAt).toBeNull();
   });
 });
 
@@ -125,10 +181,12 @@ describe("a name that fails to save on the shared review page", () => {
     expect(ctrl.state.phase).toBe("ready");
     expect(ctrl.state.nicknamePrompt.open).toBe(true);
     expect(ctrl.state.viewer.display_name).toBe("Dee");
+    expect(ctrl.state.errorAt).toEqual({ form: "name" });
     expect(sendErrorText(ctrl.state.errorCode, "name")).toBe("name_failed");
 
     ctrl.closeNicknameModal();
     expect(ctrl.state.errorCode).toBe("");
+    expect(ctrl.state.errorAt).toBeNull();
   });
 
   it("says a refused name cannot be used", async () => {
@@ -139,6 +197,28 @@ describe("a name that fails to save on the shared review page", () => {
     expect(sendErrorText(ctrl.state.errorCode, "name")).toBe("name_invalid");
   });
 
+  it("tells a refused name beside the first comment when it was typed there", async () => {
+    const { ctrl } = await open(false, jsonResponse(400, { code: "invalid_display_name" }));
+    ctrl.setDraftBody(null, "Looks good");
+    expect(await ctrl.submitComment("sec-1", "Looks good", null, "\u0000")).toBe(false);
+    expect(ctrl.state.nicknamePrompt.open).toBe(false);
+    expect(isCommentForm(ctrl.state.errorAt, "sec-1", null)).toBe(true);
+    expect(sendErrorText(ctrl.state.errorCode, "comment")).toBe("name_invalid");
+    expect(ctrl.state.draftCommentBody).toBe("Looks good");
+  });
+
+  it("cannot be cancelled once the name is on its way, so the waiting comment is not sent behind a closed popover", async () => {
+    const { ctrl } = await open(false, jsonResponse(200, { viewer: { display_name: "Dee", has_name: true } }), posted("c1", null));
+    expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(false); // no name yet: the popover asks
+    expect(ctrl.state.nicknamePrompt.open).toBe(true);
+    const saving = ctrl.saveNickname("Dee");
+    ctrl.closeNicknameModal();
+    expect(ctrl.state.nicknamePrompt.open).toBe(true);
+    expect(await saving).toBe(true);
+    expect(ctrl.state.nicknamePrompt.open).toBe(false);
+    expect(ctrl.state.comments.map((c) => c.id)).toEqual(["c0", "c1"]);
+  });
+
   it("keeps a first comment's text when the name typed beside it is saved but the comment is not", async () => {
     const { ctrl } = await open(false, jsonResponse(200, { viewer: { display_name: "Dee", has_name: true } }), jsonResponse(503, { code: "unavailable" }), posted("c1", null));
     ctrl.setDraftBody(null, "Looks good");
@@ -147,6 +227,7 @@ describe("a name that fails to save on the shared review page", () => {
     expect(ctrl.state.viewer.has_name).toBe(true);
     expect(ctrl.state.nicknamePrompt.open).toBe(false);
     expect(ctrl.state.draftCommentBody).toBe("Looks good");
+    expect(isCommentForm(ctrl.state.errorAt, "sec-1", null)).toBe(true);
     expect(sendErrorText(ctrl.state.errorCode, "comment")).toBe("comment_failed");
 
     expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(true);
@@ -158,21 +239,23 @@ describe("what a failed send says", () => {
   it("names the reason for each form", () => {
     expect(sendErrorText("", "comment")).toBe("");
     expect(sendErrorText("locked", "comment")).toBe("");
-    expect(sendErrorText("network_error", "comment")).toBe("comment_failed");
+    expect(sendErrorText("network_error", "comment")).toBe("comment_unconfirmed");
+    expect(sendErrorText("invalid_response", "comment")).toBe("comment_unconfirmed");
+    expect(sendErrorText("unavailable", "comment")).toBe("comment_failed");
     expect(sendErrorText("network_error", "name")).toBe("name_failed");
     expect(sendErrorText("rate_limited", "comment")).toBe("rate_limited");
     expect(sendErrorText("rate_limited", "name")).toBe("rate_limited");
     expect(sendErrorText("display_name_required", "comment")).toBe("name_required");
     expect(sendErrorText("invalid_display_name", "comment")).toBe("name_invalid");
     expect(sendErrorText("invalid_display_name", "name")).toBe("name_invalid");
-    expect(sendErrorText("invalid_comment", "comment")).toBe("comment_too_long");
+    expect(sendErrorText("invalid_comment", "comment")).toBe("comment_invalid");
   });
 
   it("has its words in English, Chinese and Japanese", () => {
-    for (const key of ["comment_failed", "comment_too_long", "name_failed", "name_invalid", "name_required", "rate_limited"] as const) {
+    for (const key of ["comment_failed", "comment_unconfirmed", "comment_invalid", "name_failed", "name_invalid", "name_required", "rate_limited"] as const) {
       for (const words of [en, zh, ja]) expect(words[key], key).toBeTruthy();
     }
-    for (const words of [en, zh, ja]) expect(words.comment_too_long).toContain("{max}");
+    for (const words of [en, zh, ja]) expect(words.comment_invalid).toContain("{max}");
     expect(MAX_COMMENT_CHARS).toBe(4000);
   });
 });

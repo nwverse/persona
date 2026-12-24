@@ -12,7 +12,7 @@ import {
   type RenderedSection,
   type SelectionQuote,
 } from "./markdown";
-import { MAX_COMMENT_CHARS, ReviewViewerController, sendErrorText, threadsForSection, type CommentThreadNode, type ReviewViewerState } from "./viewer";
+import { isCommentForm, MAX_COMMENT_CHARS, ReviewViewerController, sendErrorText, threadsForSection, type CommentThreadNode, type ReviewViewerState } from "./viewer";
 
 // The public review page (/r/<token>, #25936; reworked in #29513): the frozen document in a readable column with each
 // paragraph's comment count in the gutter, quotes drawn as one continuous highlight, and a side panel (a bottom sheet on
@@ -99,6 +99,41 @@ let overviewOpen = false;
 let draftName = "";
 /** What is typed in the name popover while it is open: a save that fails draws the page again and must keep it. */
 let popoverName: string | null = null;
+/** The failed send (state.errorSeq) already read out: its note is an alert on the first draw only, plain text after. */
+let announcedError = 0;
+
+/** Why a form's send did not go through, in the page's error style. A screen reader hears it once, when it appears. */
+function errorNote(className: string, text: string, state: ReviewViewerState): HTMLElement {
+  const note = el("p", className, text);
+  if (state.errorSeq !== announcedError) {
+    note.setAttribute("role", "alert");
+    const seq = state.errorSeq;
+    queueMicrotask(() => {
+      announcedError = seq;
+    });
+  }
+  return note;
+}
+
+/** After a failed send drew the page again: the caret goes back to the form that says why (the name field when the
+ *  name is what was refused), so it can be put right and sent again from the keyboard. */
+function focusFailedForm() {
+  const s = controller.state;
+  const at = s.errorAt;
+  if (s.phase !== "ready" || !at || !s.errorCode) return;
+  if (at.form === "name") {
+    root?.querySelector<HTMLInputElement>(".review-name-pop input")?.focus({ preventScroll: true });
+    return;
+  }
+  if (s.nicknamePrompt.open) return; // the popover holds the caret
+  const form = at.parentId
+    ? root?.querySelector<HTMLElement>(`.review-thread[data-comment-id="${CSS.escape(at.parentId)}"] .review-composer-reply`)
+    : s.activeSection === at.sectionKey ? root?.querySelector<HTMLElement>(".review-composer-new") : null;
+  if (!form) return;
+  const text = sendErrorText(s.errorCode, "comment");
+  const name = text === "name_invalid" || text === "name_required" ? form.querySelector<HTMLInputElement>(".review-composer-name") : null;
+  (name ?? form.querySelector<HTMLTextAreaElement>("textarea"))?.focus({ preventScroll: true });
+}
 let lastPanelKey = "";
 const PENDING_QUOTE = "__pending";
 
@@ -486,6 +521,7 @@ function renderNamePopover(state: ReviewViewerState): HTMLElement {
   input.setAttribute("aria-label", t("public-review.nickname_title"));
   const row = el("div", "review-actions");
   const cancel = button("review-btn review-btn-quiet", t("public-review.cancel"));
+  cancel.disabled = state.busy;
   cancel.addEventListener("click", () => controller.closeNicknameModal());
   const save = el("button", "review-btn review-btn-primary", t("public-review.save_name"));
   save.type = "submit";
@@ -493,15 +529,15 @@ function renderNamePopover(state: ReviewViewerState): HTMLElement {
   row.append(cancel, save);
   form.addEventListener("submit", (e) => {
     e.preventDefault();
-    void controller.saveNickname(input.value);
+    void controller.saveNickname(input.value).then((ok) => {
+      if (!ok) focusFailedForm();
+    });
   });
   form.append(el("p", "review-hint", t("public-review.nickname_help")), input);
-  const failed = sendErrorText(state.errorCode, "name");
+  const failed = state.errorAt?.form === "name" ? sendErrorText(state.errorCode, "name") : "";
   if (failed) {
     if (failed === "name_invalid") input.setAttribute("aria-invalid", "true");
-    const note = el("p", "review-error", t(`public-review.${failed}`));
-    note.setAttribute("role", "alert");
-    form.append(note);
+    form.append(errorNote("review-error", t(`public-review.${failed}`), state));
   }
   form.append(row);
   pop.append(form);
@@ -739,11 +775,10 @@ function renderComposer(sectionKey: string, parentId: string | null, replyAuthor
 
   const row = el("div", "review-actions");
   // Why the last send did not go through, beside the form that was sent: a reply's form as well as a new comment's.
-  const failed = state.nicknamePrompt.open ? "" : sendErrorText(state.errorCode, "comment");
+  const failed = isCommentForm(state.errorAt, sectionKey, parentId) ? sendErrorText(state.errorCode, "comment") : "";
   if (failed) {
-    const note = el("p", "review-error review-actions-note", t(`public-review.${failed}`, { max: MAX_COMMENT_CHARS.toLocaleString(lang) }));
-    note.setAttribute("role", "alert");
-    row.append(note);
+    if (nameInput && (failed === "name_invalid" || failed === "name_required")) nameInput.setAttribute("aria-invalid", "true");
+    row.append(errorNote("review-error review-actions-note", t(`public-review.${failed}`, { max: MAX_COMMENT_CHARS.toLocaleString(lang) }), state));
   }
   if (parentId) {
     const cancel = button("review-btn review-btn-quiet", t("public-review.cancel"));
@@ -769,12 +804,7 @@ function renderComposer(sectionKey: string, parentId: string | null, replyAuthor
         textarea.value = "";
         return;
       }
-      // The page was drawn again with the reason beside the form: put the caret back in it, so the text can be sent
-      // again from the keyboard. Not when the name popover or another page took over.
-      const s = controller.state;
-      if (s.phase !== "ready" || s.nicknamePrompt.open || !sendErrorText(s.errorCode, "comment")) return;
-      const again = parentId ? `.review-thread[data-comment-id="${CSS.escape(parentId)}"] textarea` : ".review-composer-new textarea";
-      root?.querySelector<HTMLTextAreaElement>(again)?.focus({ preventScroll: true });
+      focusFailedForm();
     });
   });
   form.append(textarea, row);
