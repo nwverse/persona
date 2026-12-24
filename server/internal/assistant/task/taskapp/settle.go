@@ -689,6 +689,43 @@ func SupersededAgents(
 	return gone
 }
 
+// WithPersonWait attaches persisted triage work state to any background-running session in agents
+// whose current turn stopped on a person before the next list publish.
+func WithPersonWait(
+	agents []proto.Session,
+	stoppedOnPerson func(proto.Session) bool,
+	sameTurn func(proto.Session, time.Time) bool,
+	workEntry func(string, string) (proto.WorkState, time.Time, bool),
+) []proto.Session {
+	for i, c := range agents {
+		if !todoruntime.BackgroundRunning(c) || stoppedOnPerson(c) {
+			continue
+		}
+		if w, turnAt, ok := workEntry(c.MachineID, c.SessionID); ok && sameTurn(c, turnAt) {
+			if w.TurnAt.IsZero() {
+				w.TurnAt = turnAt
+			}
+			if c.Work = &w; stoppedOnPerson(c) {
+				agents[i] = c
+			}
+		}
+	}
+	return agents
+}
+
+// OwnTaskInput reports whether a message with a conversation source (#26538) is the task's own
+// input rather than another conversation's: its start prompt, words from the conversation that
+// handed it out or supervises it, or words matching the task's notes.
+func OwnTaskInput(startIDPrefix, origin, supervisor, notes string, it proto.Item, source *proto.MessageSource) bool {
+	switch id := source.ConversationID; {
+	case strings.HasPrefix(it.ClientMsgID, startIDPrefix):
+		return true
+	case id != "" && (id == origin || supervisor != "" && id == supervisor):
+		return true
+	}
+	return notes != "" && SameTaskRequest(it.Text, notes)
+}
+
 // CurrentTaskAgents filters out superseded sessions listed in gone.
 func CurrentTaskAgents(agents []proto.Session, gone map[[2]string]bool) []proto.Session {
 	if len(gone) == 0 {
@@ -701,6 +738,61 @@ func CurrentTaskAgents(agents []proto.Session, gone map[[2]string]bool) []proto.
 		}
 	}
 	return out
+}
+
+// TaskAgentsSettledCurrent reports whether every active unsuperseded agent link is accounted for in
+// agents and passes settledIn.
+func TaskAgentsSettledCurrent(
+	agentCount int,
+	agentAt func(int) (machine, sid string, active bool),
+	agents []proto.Session,
+	gone map[[2]string]bool,
+	settledIn func([]proto.Session, proto.Session) bool,
+) bool {
+	expected := 0
+	for i := range agentCount {
+		m, sid, active := agentAt(i)
+		if active && !gone[[2]string{m, sid}] {
+			expected++
+		}
+	}
+	agents = CurrentTaskAgents(agents, gone)
+	if expected == 0 || len(agents) != expected {
+		return false
+	}
+	for _, c := range agents {
+		if !settledIn(agents, c) {
+			return false
+		}
+	}
+	return true
+}
+
+// FormatTaskSettleHolders formats the settle holders for active unsuperseded agents using proven
+// stopped-row promotion and unreachable-machine status.
+func FormatTaskSettleHolders(
+	activeCount int,
+	activeAt func(int) (machine, sid, title string),
+	cur []proto.Session,
+	proven map[[2]string]bool,
+	unreachable map[string]bool,
+	settledIn func([]proto.Session, proto.Session) bool,
+) string {
+	return FormatSettleHolders(activeCount, func(i int) (string, string, string, bool, bool, bool, proto.Session) {
+		m, sid, title := activeAt(i)
+		if unreachable[m] {
+			return m, sid, title, false, true, false, proto.Session{}
+		}
+		c, ok := FindListedMachineSession(cur, m, sid)
+		if !ok {
+			return m, sid, title, false, false, false, proto.Session{}
+		}
+		check := c
+		if proven[[2]string{c.MachineID, c.SessionID}] && (check.Status == proto.StatusUnknown || ProvenStoppedRow(check)) {
+			check.Status = proto.StatusIdle
+		}
+		return m, sid, title, true, false, settledIn(cur, check), c
+	})
 }
 
 // DistinctActiveAgentCount counts distinct active (non-released, non-dismissed) task agents
@@ -1016,7 +1108,7 @@ func SameUnnamedTurn(
 	endKey string,
 	endAt time.Time,
 ) bool {
-	if entryKey != "" || endKey == "" || entryState == "before" || entryMachine != c.MachineID || entrySession != c.SessionID {
+	if entryKey != "" || endKey == "" || entryState == "before" || entryMachine != c.MachineID || !proto.SessionNamesID(c, entrySession) {
 		return false
 	}
 	if open := TurnOpenItemID(items); entryOpen != "" && open != "" {
@@ -1082,7 +1174,14 @@ func TurnSignalMatches(sigKind, sigKey, sigRecipient, gKind, gKey, gRecipient, g
 		return false
 	}
 	at, err := time.Parse(time.RFC3339Nano, raw)
-	return err == nil && "review@"+at.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano) == stored
+	return err == nil && OrdinaryReviewKey(at) == stored
+}
+
+// OrdinaryReviewKey names the review a task waits for since at. updated_at is a PostgreSQL timestamptz. A review raised
+// before restarting must have the same identity as the watch obtains after reading that timestamp back at microsecond
+// precision.
+func OrdinaryReviewKey(at time.Time) string {
+	return "review@" + at.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
 }
 
 // NormalJSON marshals raw as a canonical sorted-key JSON object string when possible.
@@ -1407,19 +1506,6 @@ func ComputeDoneSignals(
 		}
 	}
 	return mergedPR, build
-}
-
-// AllCriteriaEvidenced reports whether criteria is non-empty and every criterion is "met".
-func AllCriteriaEvidenced(count int, stateAt func(i int) string) bool {
-	if count == 0 {
-		return false
-	}
-	for i := range count {
-		if stateAt(i) != "met" {
-			return false
-		}
-	}
-	return true
 }
 
 // ApplyRuntimeDoneRules enforces structured runtime delivery and owner-action verdict overrides.

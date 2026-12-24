@@ -37,6 +37,12 @@ const (
 
 	DefaultMeetingQACooldownSec = 10
 	MaxMeetingQACooldownSec     = 3600
+
+	RegStatusPending   = "pending"
+	RegStatusCompleted = "completed"
+	RegStatusExpired   = "expired"
+	RegStatusDenied    = "denied"
+	RegStatusFailed    = "failed"
 )
 
 // BotConfig defines one independent Feishu bot instance.
@@ -385,24 +391,159 @@ type MeetingRecord struct {
 	Error      string    `json:"error,omitempty"`
 }
 
+// PendingRegistration tracks an in-progress or recently finished Feishu device-code
+// app registration for one bot_id. DeviceCode and AppSecret are always sealed with
+// KeyRing (AES-256-GCM) before hitting disk and stripped by Redacted().
+type PendingRegistration struct {
+	BotID             string    `json:"bot_id"`
+	Region            string    `json:"region"` // "feishu" | "lark"
+	DeviceCode        string    `json:"device_code,omitempty"`
+	VerificationURL   string    `json:"verification_url,omitempty"`
+	UserCode          string    `json:"user_code,omitempty"`
+	ExpiresAt         time.Time `json:"expires_at,omitzero"`
+	IntervalSec       int       `json:"interval_sec,omitempty"`
+	Status            string    `json:"status"` // pending | completed | expired | denied | failed
+	LastError         string    `json:"last_error,omitempty"`
+	ConfigureNote     string    `json:"configure_note,omitempty"`
+	AppID             string    `json:"app_id,omitempty"`
+	AppSecret         string    `json:"app_secret,omitempty"`
+	OwnerOpenID       string    `json:"owner_open_id,omitempty"`
+	EnableGroupAllMsg bool      `json:"enable_group_all_msg,omitempty"`
+	EnableMeeting     bool      `json:"enable_meeting,omitempty"`
+	CreatedAt         time.Time `json:"created_at,omitzero"`
+	UpdatedAt         time.Time `json:"updated_at,omitzero"`
+}
+
+// Redacted returns a copy of PendingRegistration with all secret credentials removed.
+func (r PendingRegistration) Redacted() PendingRegistration {
+	cp := r
+	cp.DeviceCode = ""
+	cp.AppSecret = ""
+	return cp
+}
+
+// PluginSettings holds extension-wide defaults inherited by newly created bots.
+type PluginSettings struct {
+	DefaultDomain      string `json:"default_domain,omitempty"` // feishu | lark
+	DefaultOwnerOpenID string `json:"default_owner_open_id,omitempty"`
+	DefaultRouteMode   string `json:"default_route_mode,omitempty"`  // per_thread | per_chat | new_each
+	DefaultPermitMode  string `json:"default_permit_mode,omitempty"` // ask_owner | owner_only | allow_all
+	DefaultSpace       string `json:"default_space,omitempty"`
+	DefaultLauncher    string `json:"default_launcher,omitempty"`
+	DefaultMachineID   string `json:"default_machine_id,omitempty"`
+	DefaultShadow      bool   `json:"default_shadow,omitempty"`
+}
+
+// DefaultPluginSettings returns the fallback plugin defaults when none are stored yet.
+func DefaultPluginSettings() PluginSettings {
+	return PluginSettings{
+		DefaultDomain:     "feishu",
+		DefaultRouteMode:  RoutePerThread,
+		DefaultPermitMode: PermitAskOwner,
+	}
+}
+
+// Validate normalizes and validates PluginSettings before persistence.
+func (p *PluginSettings) Validate() error {
+	p.DefaultDomain = strings.ToLower(strings.TrimSpace(p.DefaultDomain))
+	if p.DefaultDomain == "" {
+		p.DefaultDomain = "feishu"
+	}
+	if p.DefaultDomain != "feishu" && p.DefaultDomain != "lark" {
+		return fmt.Errorf("invalid default_domain %q: want feishu or lark", p.DefaultDomain)
+	}
+
+	p.DefaultOwnerOpenID = strings.TrimSpace(p.DefaultOwnerOpenID)
+	if len(p.DefaultOwnerOpenID) > 80 || hasControlOrSpace(p.DefaultOwnerOpenID) {
+		return fmt.Errorf("invalid default_owner_open_id %q", p.DefaultOwnerOpenID)
+	}
+
+	p.DefaultRouteMode = strings.TrimSpace(p.DefaultRouteMode)
+	if p.DefaultRouteMode == "" {
+		p.DefaultRouteMode = RoutePerThread
+	}
+	switch p.DefaultRouteMode {
+	case RoutePerThread, RoutePerChat, RouteNewEach:
+	default:
+		return fmt.Errorf("invalid default_route_mode %q", p.DefaultRouteMode)
+	}
+
+	p.DefaultPermitMode = strings.TrimSpace(p.DefaultPermitMode)
+	if p.DefaultPermitMode == "" {
+		p.DefaultPermitMode = PermitAskOwner
+	}
+	switch p.DefaultPermitMode {
+	case PermitOwnerOnly, PermitAskOwner, PermitAllowAll:
+	default:
+		return fmt.Errorf("invalid default_permit_mode %q", p.DefaultPermitMode)
+	}
+
+	p.DefaultSpace = strings.TrimSpace(p.DefaultSpace)
+	if len(p.DefaultSpace) > 64 || hasControlChar(p.DefaultSpace) {
+		return fmt.Errorf("invalid default_space %q", p.DefaultSpace)
+	}
+	p.DefaultLauncher = strings.TrimSpace(p.DefaultLauncher)
+	if len(p.DefaultLauncher) > 64 || hasControlChar(p.DefaultLauncher) {
+		return fmt.Errorf("invalid default_launcher %q", p.DefaultLauncher)
+	}
+	p.DefaultMachineID = strings.TrimSpace(p.DefaultMachineID)
+	if len(p.DefaultMachineID) > 64 || hasControlChar(p.DefaultMachineID) {
+		return fmt.Errorf("invalid default_machine_id %q", p.DefaultMachineID)
+	}
+	return nil
+}
+
+// NewBotConfig builds a BotConfig initialized from the plugin's defaults.
+func (p PluginSettings) NewBotConfig(botID string, enabled bool) BotConfig {
+	eff := p
+	if eff.DefaultDomain != "feishu" && eff.DefaultDomain != "lark" {
+		eff.DefaultDomain = "feishu"
+	}
+	switch eff.DefaultRouteMode {
+	case RoutePerThread, RoutePerChat, RouteNewEach:
+	default:
+		eff.DefaultRouteMode = RoutePerThread
+	}
+	switch eff.DefaultPermitMode {
+	case PermitOwnerOnly, PermitAskOwner, PermitAllowAll:
+	default:
+		eff.DefaultPermitMode = PermitAskOwner
+	}
+	return BotConfig{
+		ID:            strings.TrimSpace(botID),
+		Enabled:       enabled,
+		Domain:        eff.DefaultDomain,
+		OwnerOpenID:   eff.DefaultOwnerOpenID,
+		Space:         eff.DefaultSpace,
+		Launcher:      eff.DefaultLauncher,
+		MachineID:     eff.DefaultMachineID,
+		RouteMode:     eff.DefaultRouteMode,
+		PermitMode:    eff.DefaultPermitMode,
+		DefaultShadow: eff.DefaultShadow,
+	}
+}
+
 type stateFile struct {
-	Bots            map[string]BotConfig       `json:"bots"`
-	Sessions        map[string]SessionBinding  `json:"sessions"`
-	ShadowBriefs    []ShadowBrief              `json:"shadow_briefs,omitempty"`
-	PendingConfirms map[string]PendingConfirm  `json:"pending_confirms,omitempty"`
-	Permits         map[string]PermitGrant     `json:"permits,omitempty"`
-	PendingPermits  map[string]PendingPermit   `json:"pending_permits,omitempty"`
-	SeenChats       map[string]map[string]bool `json:"seen_chats,omitempty"`
-	Meetings        []MeetingRecord            `json:"meetings,omitempty"`
+	Settings             PluginSettings                 `json:"settings,omitempty"`
+	Bots                 map[string]BotConfig           `json:"bots"`
+	Sessions             map[string]SessionBinding      `json:"sessions"`
+	ShadowBriefs         []ShadowBrief                  `json:"shadow_briefs,omitempty"`
+	PendingConfirms      map[string]PendingConfirm      `json:"pending_confirms,omitempty"`
+	Permits              map[string]PermitGrant         `json:"permits,omitempty"`
+	PendingPermits       map[string]PendingPermit       `json:"pending_permits,omitempty"`
+	SeenChats            map[string]map[string]bool     `json:"seen_chats,omitempty"`
+	Meetings             []MeetingRecord                `json:"meetings,omitempty"`
+	PendingRegistrations map[string]PendingRegistration `json:"pending_registrations,omitempty"`
 }
 
 // Store provides thread-safe atomic persistence in the extension's private data directory (0600).
 type Store struct {
-	mu         sync.RWMutex
-	path       string
-	keyring    *KeyRing
-	secretErrs map[string]string
-	data       stateFile
+	mu            sync.RWMutex
+	path          string
+	keyring       *KeyRing
+	secretErrs    map[string]string
+	regSecretErrs map[string]string
+	data          stateFile
 }
 
 // Open loads or initializes the state file under dir.
@@ -435,12 +576,13 @@ func Open(dir string) (*Store, error) {
 
 func emptyState() stateFile {
 	return stateFile{
-		Bots:            map[string]BotConfig{},
-		Sessions:        map[string]SessionBinding{},
-		PendingConfirms: map[string]PendingConfirm{},
-		Permits:         map[string]PermitGrant{},
-		PendingPermits:  map[string]PendingPermit{},
-		SeenChats:       map[string]map[string]bool{},
+		Bots:                 map[string]BotConfig{},
+		Sessions:             map[string]SessionBinding{},
+		PendingConfirms:      map[string]PendingConfirm{},
+		Permits:              map[string]PermitGrant{},
+		PendingPermits:       map[string]PendingPermit{},
+		SeenChats:            map[string]map[string]bool{},
+		PendingRegistrations: map[string]PendingRegistration{},
 	}
 }
 
@@ -463,6 +605,9 @@ func ensureMaps(st *stateFile) {
 	if st.SeenChats == nil {
 		st.SeenChats = map[string]map[string]bool{}
 	}
+	if st.PendingRegistrations == nil {
+		st.PendingRegistrations = map[string]PendingRegistration{}
+	}
 }
 
 func (s *Store) saveLocked() error {
@@ -475,6 +620,39 @@ func (s *Store) saveLocked() error {
 		return err
 	}
 	return os.Rename(tmp, s.path)
+}
+
+// GetSettings returns the extension-wide default settings with fallback values applied.
+func (s *Store) GetSettings() PluginSettings {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := s.data.Settings
+	if out.DefaultDomain == "" {
+		out.DefaultDomain = "feishu"
+	}
+	if out.DefaultRouteMode == "" {
+		out.DefaultRouteMode = RoutePerThread
+	}
+	if out.DefaultPermitMode == "" {
+		out.DefaultPermitMode = PermitAskOwner
+	}
+	return out
+}
+
+// SaveSettings validates and persists extension-wide default settings without altering existing bots.
+func (s *Store) SaveSettings(cfg PluginSettings) (PluginSettings, error) {
+	if err := cfg.Validate(); err != nil {
+		return PluginSettings{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev := s.data.Settings
+	s.data.Settings = cfg
+	if err := s.saveLocked(); err != nil {
+		s.data.Settings = prev
+		return PluginSettings{}, err
+	}
+	return cfg, nil
 }
 
 // ListBots returns all bots sorted by ID.
@@ -536,8 +714,12 @@ func (s *Store) DeleteBot(id string) (bool, error) {
 	delete(s.data.Bots, id)
 	delete(s.data.Permits, id)
 	delete(s.data.SeenChats, id)
+	delete(s.data.PendingRegistrations, id)
 	if s.secretErrs != nil {
 		delete(s.secretErrs, id)
+	}
+	if s.regSecretErrs != nil {
+		delete(s.regSecretErrs, id)
 	}
 	for k, v := range s.data.Sessions {
 		if v.BotID == id {
@@ -824,6 +1006,86 @@ func (s *Store) ListMeetings(botID string) []MeetingRecord {
 		out = append(out, m)
 	}
 	return out
+}
+
+// SaveRegistration persists a PendingRegistration keyed by bot_id.
+// DeviceCode and AppSecret are encrypted with KeyRing when marshaled to disk.
+func (s *Store) SaveRegistration(reg PendingRegistration) (PendingRegistration, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reg.BotID = strings.TrimSpace(reg.BotID)
+	if !validID.MatchString(reg.BotID) {
+		return PendingRegistration{}, fmt.Errorf("invalid bot_id %q", reg.BotID)
+	}
+	if reg.Region == "" {
+		reg.Region = "feishu"
+	}
+	if reg.Status == "" {
+		reg.Status = RegStatusPending
+	}
+	now := time.Now().UTC()
+	if reg.CreatedAt.IsZero() {
+		if prev, ok := s.data.PendingRegistrations[reg.BotID]; ok && !prev.CreatedAt.IsZero() {
+			reg.CreatedAt = prev.CreatedAt
+		} else {
+			reg.CreatedAt = now
+		}
+	}
+	reg.UpdatedAt = now
+	prev, hadPrev := s.data.PendingRegistrations[reg.BotID]
+	s.data.PendingRegistrations[reg.BotID] = reg
+	if err := s.saveLocked(); err != nil {
+		if hadPrev {
+			s.data.PendingRegistrations[reg.BotID] = prev
+		} else {
+			delete(s.data.PendingRegistrations, reg.BotID)
+		}
+		return PendingRegistration{}, err
+	}
+	if s.regSecretErrs != nil && !IsSealed(reg.DeviceCode) && !IsSealed(reg.AppSecret) {
+		delete(s.regSecretErrs, reg.BotID)
+	}
+	return reg, nil
+}
+
+// GetRegistration returns the stored registration state for botID, if any.
+func (s *Store) GetRegistration(botID string) (PendingRegistration, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	r, ok := s.data.PendingRegistrations[strings.TrimSpace(botID)]
+	return r, ok
+}
+
+// ListRegistrations returns all stored registration records sorted by BotID.
+func (s *Store) ListRegistrations() []PendingRegistration {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]PendingRegistration, 0, len(s.data.PendingRegistrations))
+	for _, r := range s.data.PendingRegistrations {
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].BotID < out[j].BotID })
+	return out
+}
+
+// DeleteRegistration removes the registration state for botID.
+func (s *Store) DeleteRegistration(botID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	id := strings.TrimSpace(botID)
+	prev, ok := s.data.PendingRegistrations[id]
+	if !ok {
+		return false, nil
+	}
+	delete(s.data.PendingRegistrations, id)
+	if s.regSecretErrs != nil {
+		delete(s.regSecretErrs, id)
+	}
+	if err := s.saveLocked(); err != nil {
+		s.data.PendingRegistrations[id] = prev
+		return false, err
+	}
+	return true, nil
 }
 
 // NewID generates a short collision-resistant hex identifier with prefix.
