@@ -66,11 +66,10 @@ describe("the whole stylesheet", () => {
       fails();
       await vi.advanceTimersByTimeAsync(5_000);
     }
-    await vi.advanceTimersByTimeAsync(25_000);
-    expect(links()).toEqual(["./part.css", "./all.css"]);
-    fails();
-    await vi.advanceTimersByTimeAsync(29_999);
+    await vi.advanceTimersByTimeAsync(24_999); // half a minute from the last one, not from each
     expect(links()).toEqual(["./part.css"]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(links()).toEqual(["./part.css", "./all.css"]);
     vi.useRealTimers();
   });
 
