@@ -2,9 +2,11 @@ package planstarttest_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -112,12 +114,14 @@ func TestACommandThatLeftAVisitorsSessionIsItsOwn(t *testing.T) {
 	waitUntil(t, "nothing of the visitor's is left", func() bool { return procinfo.StartMark(keeper) == "" })
 }
 
-// A Pi that Persona starts in a terminal for a visitor: what leaves it is a visitor's, and can name no session. Once Pi
-// runs a session of the owner's, its commands are the owner's again, and those that left before are not.
-func TestACommandThatLeftAVisitorsTerminalPiIsAVisitors(t *testing.T) {
+// terminalPi is a Pi that the node starts in a terminal for a visitor, through a real shell. told waits until the start has
+// its session, which Pi's runtime lists then.
+func terminalPi(t *testing.T) (w *toolHub, procs *testProcs, pi *testProc, shell *exec.Cmd, told func(rt *rpc.Peer)) {
+	t.Helper()
 	home := realHome(t)
-	h := newVisitorNodeHarness(t, home, map[string]json.RawMessage{piOwners: json.RawMessage(`{"launcher":"pi"}`)})
-	w, procs := watchTools(h), newTestProcs(t)
+	h := newVisitorNodeHarness(t, home, map[string]json.RawMessage{
+		piOwners: json.RawMessage(`{"launcher":"pi"}`), piOther: json.RawMessage(`{"visitor":true,"launcher":"pi","stop_cause":"exit"}`)})
+	w, procs = watchTools(h), newTestProcs(t)
 	script := "#!/bin/sh\n" + strings.Join(procs.env("pi"), " ") + ` exec "` + os.Args[0] + "\"\n"
 	if err := os.WriteFile(filepath.Join(home, ".local", "bin", "pi"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
@@ -139,24 +143,34 @@ func TestACommandThatLeftAVisitorsTerminalPiIsAVisitors(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("nothing was typed")
 	}
-	shell := exec.Command("/bin/bash", "-c", line+"\nexit $?")
+	shell = exec.Command("/bin/bash", "-c", line+"\nexit $?")
 	if err := shell.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = shell.Process.Kill(); _ = shell.Wait() })
-	pi := procs.wait("pi")
+	return w, procs, procs.wait("pi"), shell, func(rt *rpc.Peer) {
+		t.Helper()
+		if err := rt.Notify("runtime.sessions", map[string]any{"sessions": []any{map[string]any{"session_id": piVisitor, "cwd": h.cwd, "agent": "pi", "status": proto.StatusIdle, "pane_id": "w1:p1"}}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-started; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A Pi that Persona starts in a terminal for a visitor: Pi and what it starts are a visitor's for as long as they run,
+// whichever session Pi runs, and what leaves it can name no session. The owner's session has its tools in a terminal of the
+// owner's own.
+func TestACommandThatLeftAVisitorsTerminalPiIsAVisitors(t *testing.T) {
+	w, procs, pi, shell, told := terminalPi(t)
 	command := pi.child("command")
 	if as := w.calls(command, "", piOwners); !all(as, "refused") {
 		t.Errorf("before Pi has told its session, a command of its asked as %q", as)
 	}
 	w.checkLocal(command, true, "before Pi has told its session")
 	rt, _ := w.piRuntime(pi, "pi-4242")
-	if err := rt.Notify("runtime.sessions", map[string]any{"sessions": []any{map[string]any{"session_id": piVisitor, "cwd": h.cwd, "agent": "pi", "status": proto.StatusIdle, "pane_id": "w1:p1"}}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-started; err != nil {
-		t.Fatal(err)
-	}
+	told(rt)
 	left := pi.detached("left")
 	named := []string{"", piOwners, piVisitor}
 	if as := w.calls(command, named...); !all(as, piVisitor) {
@@ -166,15 +180,26 @@ func TestACommandThatLeftAVisitorsTerminalPiIsAVisitors(t *testing.T) {
 		t.Errorf("a command that left asked as %q", as)
 	}
 	w.runs(rt, proto.StatusIdle, time.Now(), piOwners)
-	if as := w.calls(command, piOwners); !all(as, piOwners) {
-		t.Errorf("a command of Pi's, once it runs a session of the owner's, asked as %q", as)
+	for _, p := range []*testProc{pi, command, left} {
+		if as := w.calls(p, "", piOwners); !all(as, "refused") {
+			t.Errorf("once Pi runs a session of the owner's, %s asked as %q", p.name, as)
+		}
+		w.checkLocal(p, true, "once Pi runs a session of the owner's")
 	}
-	w.checkLocal(command, false, "once Pi runs a session of the owner's")
-	if res := callFrom(t, rt, piOwners); res.IsError {
+	if res := callFrom(t, rt, piOwners); !res.IsError {
 		t.Errorf("Pi asking for the owner's session was answered %+v", res)
 	}
-	if as := w.calls(left, "", piOwners); !all(as, "refused") {
-		t.Errorf("once Pi runs a session of the owner's, a command that left asked as %q", as)
+	owners := procs.start("owners")
+	ownersRT, _ := w.piRuntime(owners, "pi-4343")
+	w.runs(ownersRT, proto.StatusIdle, time.Now(), piOwners)
+	if res := callFrom(t, ownersRT, piOwners); res.IsError {
+		t.Errorf("the owner's Pi asking for its session was answered %+v", res)
+	}
+	for _, p := range []*testProc{owners, owners.child("owners-command"), owners.orphan("timer")} {
+		if as := w.calls(p, piOwners); !all(as, piOwners) {
+			t.Errorf("the owner's %s asked as %q", p.name, as)
+		}
+		w.checkLocal(p, false, "in a terminal of the owner's")
 	}
 	pi.end()
 	if err := shell.Wait(); err == nil || shell.ProcessState.ExitCode() != 137 {
@@ -184,6 +209,70 @@ func TestACommandThatLeftAVisitorsTerminalPiIsAVisitors(t *testing.T) {
 		t.Errorf("after Pi ended a command that left asked as %q", as)
 	}
 	w.checkLocal(left, true, "after Pi ended")
+}
+
+// Whatever runtimes list, and whichever process below a visitor's program they run in, the program and all that it started
+// have none of the owner's tools; and where the program's session is known, those of no other visitor's either.
+func TestAVisitorsProgramIsAVisitorsWhateverRuntimesList(t *testing.T) {
+	check := func(t *testing.T, w *toolHub, program *testProc, rt *rpc.Peer, runtime, agent, own string) {
+		command, left := program.child("command"), program.detached("left")
+		see := func(when string) {
+			t.Helper()
+			for _, p := range []*testProc{program, command, left} {
+				for _, named := range []string{"", piOwners, piMadeUp} {
+					as := w.calls(p, named)
+					if own != "" && !all(as, own) || slices.ContainsFunc(as, func(s string) bool { return s != "refused" && s != piVisitor && s != piOther }) {
+						t.Errorf("%s: %s, naming %q, asked as %q", when, p.name, named, as)
+					}
+				}
+				w.checkLocal(p, true, when)
+			}
+		}
+		see("at first")
+		lists := func(rt *rpc.Peer, status string, sessions ...string) {
+			t.Helper()
+			rows := []any{}
+			for _, id := range sessions {
+				rows = append(rows, map[string]any{"session_id": id, "cwd": w.h.cwd, "agent": "pi", "status": status, "updated_at": time.Now(), "pane_id": "w1:p1"})
+			}
+			if err := rt.Notify("runtime.sessions", map[string]any{"sessions": rows}); err != nil {
+				t.Fatal(err)
+			}
+			visitorRun(t, rt, "") // once this is answered, the node has the list
+		}
+		for _, sessions := range [][]string{{piOwners}, {piMadeUp}, {piOther}, {piVisitor, piOwners}, {piOwners, piMadeUp}, {piVisitor}} {
+			lists(rt, proto.StatusIdle, sessions...)
+			see(fmt.Sprintf("the program lists %q", sessions))
+		}
+		beside, _ := w.runtimeOf(left, "beside", "other")
+		again, _ := w.runtimeOf(command, runtime, agent)
+		lists(beside, proto.StatusIdle, piVisitor)
+		lists(beside, proto.StatusIdle)
+		for _, sessions := range [][]string{{piOwners}, {piMadeUp}, {piVisitor}, {}, {piOwners}} {
+			lists(again, proto.StatusIdle, sessions...)
+			see(fmt.Sprintf("a command lists %q", sessions))
+			lists(beside, proto.StatusIdle, sessions...)
+			see(fmt.Sprintf("what left lists %q", sessions))
+		}
+		lists(again, proto.StatusOffline, piVisitor)
+		see("its session is offline")
+	}
+	t.Run("a terminal's", func(t *testing.T) {
+		w, _, pi, _, told := terminalPi(t)
+		rt, _ := w.piRuntime(pi, "pi-4242")
+		told(rt)
+		check(t, w, pi, rt, "pi-4242", "pi", "")
+	})
+	t.Run("a session's own", func(t *testing.T) {
+		w := watchTools(newVisitorNodeHarness(t, realHome(t), map[string]json.RawMessage{
+			piOwners: json.RawMessage(`{"launcher":"pi-web"}`), piVisitor: json.RawMessage(`{"visitor":true,"launcher":"kiro","stop_cause":"exit"}`),
+			piOther: json.RawMessage(`{"visitor":true,"launcher":"kiro","stop_cause":"exit"}`)}))
+		procs := newTestProcs(t)
+		bridge, _ := w.runtimeOf(procs.start("runtime"), "kiro", "kiro")
+		program := procs.startBehind("program", visitorRun(t, bridge, piOther))
+		rt, _ := w.runtimeOf(program, "worker", "other")
+		check(t, w, program, rt, "worker", "other", piOther)
+	})
 }
 
 // Only the parent of a visitor's program is taken for one: a program of the owner's that is called with much the same words

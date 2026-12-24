@@ -7,11 +7,11 @@ import (
 	"strings"
 )
 
-// VisitorLeft says whose request one from line (the process that asks, then its parents) is, when no session is known to
-// run there: what runs below the parent of a visitor's program (RunVisitor) is that session's for as long as it runs, the
-// program itself, what it started and what has left it, also once the session has ended. It is unsure, of a session it
-// cannot name, where the session is not known. An Agent in a terminal (inPane) is told by the terminal, whoever started the
-// program that keeps the terminals.
+// VisitorLeft says whose request one from line (the process that asks, then its parents) is by the parent of a visitor's
+// program (RunVisitor) alone, whatever a runtime tells to run there: what runs below it is that session's for as long as it
+// runs, the program itself, what it started and what has left it, also once the session has ended. It is unsure, of a
+// session it cannot name, where the session is not known. An Agent in a terminal (inPane) is told by the terminal, whoever
+// started the program that keeps the terminals.
 func VisitorLeft(line []int, visitor func(session string) bool, inPane func(pid int) bool) (session string, unsure []string) {
 	mark, program, below := belowVisitorsParent(line)
 	switch {
@@ -21,18 +21,6 @@ func VisitorLeft(line []int, visitor func(session string) bool, inPane func(pid 
 		return mark, nil
 	}
 	return "", []string{mark, ""} // two: a request that names the only one there may be would be let through
-}
-
-// VisitorProgram is the program of a visitor's session that line goes through (0 none, or it has left it). The program may
-// run a session of the owner's by now, as a Pi does whose user opened one there.
-func VisitorProgram(line []int) int {
-	_, program, _ := belowVisitorsParent(line)
-	return program
-}
-
-// OwnersRun says whether sessions, all that a runtime tells to run in a process, are the owner's.
-func OwnersRun(sessions []string, visitor func(session string) bool) bool {
-	return len(sessions) > 0 && !slices.ContainsFunc(sessions, visitor)
 }
 
 // VisitorRunFeature is the node hello feature of a node that answers runtime.visitor_run.

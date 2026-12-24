@@ -207,7 +207,7 @@ func TestWhatLeavesTheProgramIsKept(t *testing.T) {
 				if got, _, _ := belowVisitorsParent(parents(left)); got != mark {
 					t.Errorf("after the program ended it is %q's", got)
 				}
-				if VisitorProgram([]int{program, parent}) != 0 {
+				if _, through, _ := belowVisitorsParent([]int{program, parent}); through != 0 {
 					t.Error("the ended program is still taken for the one that runs")
 				}
 			}

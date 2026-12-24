@@ -1025,16 +1025,6 @@ func (b *runtimeRegistry) runsIn(id, kept string) string {
 	return b.processes.Where(id, kept)
 }
 
-// sessionsIn are the sessions that run in process pid, as nodekit.SessionProcesses.In says.
-func (b *runtimeRegistry) sessionsIn(pid int) []string {
-	if b == nil || pid <= 0 {
-		return nil
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.processes.In(pid)
-}
-
 func (b *runtimeRegistry) pidOf(runtime string) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()

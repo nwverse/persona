@@ -254,10 +254,10 @@ owner's other sessions, terminals, timers and Agents.
 On Linux, Persona starts a visitor's terminal `pi` through `personad visitor-run`
 (`server/internal/node/nodekit/visitor_left.go`). It stays the parent of Pi and
 of the commands that leave it. So both are a visitor's for as long as they run,
-before Pi has told its session and after it has ended, and get none of the
-owner's tools. Only while Pi says that it runs a session of the owner's are Pi
-and the commands below it the owner's; those that left it are not. Pi's exit code, signals and terminal are as
-without it, and it ends once none of those commands is left. A program that a
+before Pi has told its session and after it has ended, whichever session a
+runtime lists there, and get none of the owner's tools. For a session of the
+owner's, open Pi in a terminal of your own. Pi's exit code, signals and terminal
+are as without it, and it ends once none of those commands is left. A program that a
 visitor's command starts first, such as a tmux server, counts as the visitor's
 until that program ends; started again by the owner, it is the owner's. An Agent
 in a terminal of Persona's engine is told by its terminal.

@@ -748,10 +748,13 @@ func (n *Node) isVisitorSession(id string) bool {
 
 // visitorIn says which visitor's session a request from line (the process that asks, then its parents) is of: session; or
 // unsure, those it may be of. from is where in line a session may run; self is a runtime's own process, whose requests are
-// not a command's (0 none).
+// not a command's (0 none). Below a visitor's program it is a visitor's or unsure, never the owner's: that program's session
+// if it is known, else the visitor's that is told to run there.
 func (n *Node) visitorIn(line []int, from, self int) (session string, unsure []string) {
-	if session, unsure = n.visitorAbove(line[min(from, len(line)):], self); session == "" && len(unsure) == 0 && !nodekit.OwnersRun(n.runtimes.sessionsIn(nodekit.VisitorProgram(line)), n.isVisitorSession) {
-		return nodekit.VisitorLeft(line, n.isVisitorSession, func(pid int) bool { return len(n.panesForKnownPID(pid)) > 0 })
+	session, unsure = n.visitorAbove(line[min(from, len(line)):], self)
+	left, may := nodekit.VisitorLeft(line, n.isVisitorSession, func(pid int) bool { return len(n.panesForKnownPID(pid)) > 0 })
+	if left != "" || session == "" && len(unsure) == 0 {
+		return left, may
 	}
 	return session, unsure
 }
