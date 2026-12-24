@@ -2,7 +2,9 @@ package meetingbook
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -256,5 +258,23 @@ func TestPolicySnapshotAnnouncesCompanionSupportAndIsolatesDayUploadError(t *tes
 	}
 	if snap.DayStaging.UploadEnabled {
 		t.Fatal("day audio upload must fail closed to false when setting read fails")
+	}
+	// New-Manager / N-1-Extension rolling upgrade: explicit false MUST stay present in JSON
+	// so older extensions decoding into *bool never mistake false for nil (enabled).
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal policy snapshot: %v", err)
+	}
+	if !strings.Contains(string(raw), `"private_ask_enabled":false`) {
+		t.Fatalf("explicit private_ask_enabled=false missing from wire JSON: %s", raw)
+	}
+	var legacyExt struct {
+		PrivateAskEnabled *bool `json:"private_ask_enabled"`
+	}
+	if err := json.Unmarshal(raw, &legacyExt); err != nil {
+		t.Fatalf("legacy unmarshal: %v", err)
+	}
+	if legacyExt.PrivateAskEnabled == nil || *legacyExt.PrivateAskEnabled {
+		t.Fatalf("N-1 extension decoded private_ask_enabled=%v, want explicit false", legacyExt.PrivateAskEnabled)
 	}
 }

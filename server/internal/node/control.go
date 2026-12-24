@@ -869,7 +869,7 @@ func (n *Node) checkStart(cwd, launcher, resume, mode, effort, agentType string)
 	if launcher == "" {
 		launcher = "claude"
 	}
-	if !validNodeLauncherName(launcher) {
+	if !validNodeLauncherName(launcher) && n.runtimeOf(launcher) == nil {
 		return "", "", fmt.Errorf("invalid launcher %q", launcher)
 	}
 	if resume != "" && !validID(resume) {

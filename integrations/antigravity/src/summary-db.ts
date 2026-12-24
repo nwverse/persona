@@ -336,7 +336,7 @@ function regularFileStat(target: string, ignoreEmpty = false): SummaryDbStat {
   }
 }
 
-export function summaryFileSignature(target: string): string {
+function summaryFileSignature(target: string): string {
   return fileStat(target).stamp;
 }
 
