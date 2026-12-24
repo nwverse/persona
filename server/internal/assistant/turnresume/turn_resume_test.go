@@ -1,10 +1,12 @@
 package turnresume
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -188,20 +190,6 @@ func TestRestartFailureEndStillAllowsRecovery(t *testing.T) {
 	}
 }
 
-func TestSweepExpiresUnsettledOldTurn(t *testing.T) {
-	h := newResumeHarness()
-	now := time.Now()
-	h.fs.rows[rapidOwnerID].CreatedAt = now.Add(-3 * time.Hour)
-	// A recent update cannot turn an old input back into a resume candidate.
-	h.fs.rows[rapidOwnerID].UpdatedAt = now.Add(-time.Minute)
-	for range 2 {
-		New(h.host).Sweep(t.Context(), now)
-	}
-	if row := h.row(); row.State != db.TurnNeedsManual || h.sends() != 0 || len(h.fh.restartNotices) != 0 {
-		t.Fatalf("expired owner turn: state=%s sends=%d restart notices=%d", row.State, h.sends(), len(h.fh.restartNotices))
-	}
-}
-
 func TestSettleLedgerAcceptsVerifiedFinalAnswer(t *testing.T) {
 	h := newResumeHarness()
 	h.fh.items = append(h.fh.items, proto.Item{ID: "a2#0", Seq: 13, Role: "assistant", Kind: proto.KindText, Text: "final answer"})
@@ -345,6 +333,7 @@ type fakeTurnStore struct {
 	ownerCalls   int
 	claimCalls   int
 	finishStates map[string]string
+	blocked      []string // rows whose conversation cannot be read
 }
 
 func newFakeTurnStore(conv *db.LogicalConversation) *fakeTurnStore {
@@ -355,7 +344,10 @@ func newFakeTurnStore(conv *db.LogicalConversation) *fakeTurnStore {
 	}
 }
 
-func (s *fakeTurnStore) LogicalConversation(_ context.Context, _, _ string) (*db.LogicalConversation, error) {
+func (s *fakeTurnStore) LogicalConversation(_ context.Context, _, session string) (*db.LogicalConversation, error) {
+	if slices.Contains(s.blocked, session) {
+		return nil, errors.New("conversation unavailable")
+	}
 	return s.conv, nil
 }
 func (s *fakeTurnStore) LogicalConversations(_ context.Context) ([]db.LogicalConversation, error) {
@@ -377,7 +369,7 @@ func (s *fakeTurnStore) RecordOwnerTurnInput(_ context.Context, machine, session
 		Machine: machine, Session: session, ClientMsgID: id, Epoch: epoch,
 		SegmentID: seg.ID, SegmentMachine: seg.MachineID, SegmentSession: seg.SessionID,
 		OwnerGeneration: s.ownerGen, StopGeneration: s.stopGen, OwnerTextHash: hash,
-		ConfigFingerprint: fp, State: db.TurnPending,
+		ConfigFingerprint: fp, State: db.TurnPending, CreatedAt: time.Now(),
 	}
 	return nil
 }
@@ -395,7 +387,7 @@ func (s *fakeTurnStore) RecordSystemTurnInput(_ context.Context, machine, sessio
 		Machine: machine, Session: session, ClientMsgID: id, Epoch: epoch,
 		SegmentID: seg.ID, SegmentMachine: seg.MachineID, SegmentSession: seg.SessionID,
 		OwnerGeneration: s.ownerGen, StopGeneration: s.stopGen, OwnerTextHash: hash,
-		ConfigFingerprint: fp, State: db.TurnPending,
+		ConfigFingerprint: fp, State: db.TurnPending, CreatedAt: time.Now(),
 	}
 	return nil
 }
@@ -412,6 +404,17 @@ func (s *fakeTurnStore) RecoverableTurns(_ context.Context, _, _ string, _ int) 
 		}
 	}
 	return out, nil
+}
+func (s *fakeTurnStore) InterruptedTurns(ctx context.Context, started time.Time, after db.TurnExecution, limit int) ([]db.TurnExecution, error) {
+	rows, err := s.RecoverableTurns(ctx, "", "", limit)
+	key := func(a, b db.TurnExecution) int {
+		return cmp.Or(a.UpdatedAt.Compare(b.UpdatedAt), cmp.Compare(a.ClientMsgID, b.ClientMsgID))
+	}
+	rows = slices.DeleteFunc(rows, func(t db.TurnExecution) bool {
+		return !t.CreatedAt.Before(started) || after.ClientMsgID != "" && key(t, after) <= 0
+	})
+	slices.SortFunc(rows, key)
+	return rows[:min(limit, len(rows))], err
 }
 func (s *fakeTurnStore) ConversationTurnControls(_ context.Context, _, _ string) (int64, int64, string, error) {
 	return s.ownerGen, s.stopGen, s.latest, nil

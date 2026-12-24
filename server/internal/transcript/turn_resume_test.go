@@ -155,7 +155,7 @@ func TestAssessTurnResumeAbsorbedOwnerInput(t *testing.T) {
 		{"answered multipart", []proto.Item{owner, image, answer}, TurnResumeAlreadyAnswered},
 		{"stopped", []proto.Item{owner, image, stop}, TurnResumeStopped},
 		{"newer owner input", []proto.Item{owner, newer}, TurnResumeNewInput},
-		{"withdrawn", []proto.Item{withdrawn}, TurnResumeNoOwner},
+		{"withdrawn", []proto.Item{withdrawn}, TurnResumeStopped},
 		{"belongs to another delivery", []proto.Item{unrelated}, TurnResumeNoOwner},
 		{"relay with the same text", []proto.Item{relay}, TurnResumeNoOwner},
 		{"only visible outside the transcript", []proto.Item{answer}, TurnResumeNoOwner},

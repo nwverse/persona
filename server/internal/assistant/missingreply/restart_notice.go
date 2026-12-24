@@ -1,10 +1,16 @@
 package missingreply
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -12,8 +18,23 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-type restartReplyHost interface {
-	RestartOwnsReply(context.Context, string, string, string) bool
+// SettledSession resolves an end event and classifies its failure without
+// logging words from the runtime, which may include a credential.
+func (c *Component) SettledSession(ctx context.Context, machine, sid string) (sess proto.Session, failed, ok bool) {
+	sess, ok = c.host.DecoratedSession(machine, sid)
+	if !ok {
+		sess, ok = c.host.Session(ctx, machine, sid)
+	}
+	if !ok || !sess.Assistant || sess.Status == proto.StatusWorking || sess.Starting || sess.IsDeleted() {
+		return sess, false, false
+	}
+	sess.TurnError, sess.TurnErrorKind = models.LatestTurnError(sess)
+	failed = strings.TrimSpace(sess.TurnError) != ""
+	if failed {
+		c.host.Logf("assistant %s: turn failed (launcher %s, kind %s, code %s)", sid, cmp.Or(sess.Launcher, "claude"),
+			cmp.Or(sess.TurnErrorKind, "-"), cmp.Or(sess.TurnErrorCode, models.TurnErrorCode(sess.TurnError), "-"))
+	}
+	return sess, failed, true
 }
 
 type restartReplyStore interface {
@@ -25,15 +46,92 @@ type turnReplyNoticeStore interface {
 	FinishTurnWithNotice(context.Context, db.TurnExecution, string, db.FeedRow) (settled, inserted bool, err error)
 }
 
-// RestartOwnsReply keeps the ordinary retry and the restart scan from both
-// handling a pre-boot input.
-func (h funcHost) RestartOwnsReply(ctx context.Context, machine, session, input string) bool {
-	store, ok := h.Store().(restartReplyStore)
-	if !ok || h.e.started.IsZero() || input == "" {
-		return false
+// RecoverSettled runs the ordinary missing-reply recovery for a turn that ended while this
+// manager was running. A turn from before its start belongs to the restart scan.
+func (c *Component) RecoverSettled(ctx context.Context, machine string, sess proto.Session) {
+	if ctx.Err() != nil || sess.IsDeleted() ||
+		sess.Capabilities != nil && sess.Capabilities.StopCause == proto.StopRestart {
+		return
 	}
-	owns, err := store.TurnRestartOwnsReply(ctx, machine, session, input, h.e.started)
-	return err != nil || owns
+	h, wired := c.host.(funcHost)
+	if !wired {
+		c.Recover(ctx, machine, sess)
+		return
+	}
+	New(&turnReplyHost{Host: h, machine: machine, started: h.e.started, publish: h.e.publishNotice}).Recover(ctx, machine, sess)
+}
+
+var errRestartOwnsReply = errors.New("the restart recovery owns this turn")
+
+// turnReplyHost ties one Recover call to the turn ledger. It learns the owner input from the
+// page Recover reads, and settles that turn in the transaction that writes its notice.
+type turnReplyHost struct {
+	Host
+	machine string
+	started time.Time
+	publish func(context.Context, string, assistantwire.FeedItem)
+	input   string // the owner input's client_msg_id
+}
+
+// HistorySource withholds the page of a turn the restart scan owns, so only one of the two
+// recoveries can act on it.
+func (h *turnReplyHost) HistorySource(ctx context.Context, machine, method string, params, out any) error {
+	if err := h.Host.HistorySource(ctx, machine, method, params, out); err != nil || method != assistantwire.DeviceSessionItems {
+		return err
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return err
+	}
+	var page struct {
+		Items []struct {
+			ClientMsgID string `json:"client_msg_id"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &page); err != nil || len(page.Items) == 0 {
+		return err
+	}
+	h.input = page.Items[0].ClientMsgID
+	store, ok := h.Store().(restartReplyStore)
+	if !ok || h.started.IsZero() || h.input == "" {
+		return nil
+	}
+	p, _ := params.(map[string]any)
+	sid, _ := p["session_id"].(string)
+	owns, err := store.TurnRestartOwnsReply(ctx, machine, sid, h.input, h.started)
+	if err == nil && owns {
+		err = errRestartOwnsReply
+	}
+	return err
+}
+
+// AppendFeedOnce commits the notice, with the ref and body it was given, together with the
+// ledger row of its turn. A turn the ledger never recorded keeps the plain feed write.
+func (h *turnReplyHost) AppendFeedOnce(ctx context.Context, id, conversation, kind, ref string, body any) (bool, error) {
+	// The caller's context outlives its own deadline on purpose, but not this manager.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(h.RunCtx(), cancel)()
+	if store, ok := h.Store().(turnReplyNoticeStore); ok && kind == assistantwire.FeedNotice && h.input != "" {
+		turn, err := store.TurnExecutionForReply(ctx, h.machine, conversation, h.input)
+		if err != nil {
+			return false, err
+		}
+		if turn != nil {
+			if turn.State == db.TurnResuming || turn.CreatedAt.Before(h.started) {
+				return false, nil // the ordinary retry does not own this turn
+			}
+			_, inserted, err := finishTurnNotice(ctx, store, h.publish, *turn, "missing reply retry exhausted", id, ref, body)
+			return inserted, err
+		}
+	}
+	return h.Host.AppendFeedOnce(ctx, id, conversation, kind, ref, body)
+}
+
+// replyNoticeID names the one notice of an owner input. The ordinary recovery uses the same
+// id, so the feed keeps a single notice whichever of the two writes it.
+func replyNoticeID(machine, sid, input string) string {
+	return fmt.Sprintf("assistant-reply-%x", sha256.Sum256([]byte(machine+"\x00"+sid+"\x00"+input)))
 }
 
 // RestartNotice binds the existing conversation notice to the transaction
@@ -48,43 +146,27 @@ func RestartNotice(h platform.Base, publish func(context.Context, string, assist
 		if itemID == "" {
 			id = replyNoticeID(turn.Machine, turn.Session, "restart:"+turn.ClientMsgID)
 		}
-		return finishTurnNotice(ctx, store, publish, turn, reason, id, i18n.T(h.Lang(ctx), "injected.restart_interrupted"))
+		settled, _, err := finishTurnNotice(ctx, store, publish, turn, reason, id, itemID,
+			assistantwire.FeedNoticeBody{Text: i18n.T(h.Lang(ctx), "injected.restart_interrupted")})
+		return settled, err
 	}
 }
 
-func (h funcHost) finishMissingReply(ctx context.Context, machine, session string, owner proto.Item, id, text string) error {
-	if store, ok := h.Store().(turnReplyNoticeStore); ok && owner.ClientMsgID != "" {
-		turn, err := store.TurnExecutionForReply(ctx, machine, session, owner.ClientMsgID)
-		if err != nil {
-			return err
-		}
-		if turn != nil {
-			if turn.State == db.TurnResuming || turn.CreatedAt.Before(h.e.started) {
-				return nil // the ordinary retry does not own this turn
-			}
-			_, err := finishTurnNotice(ctx, store, h.e.publishNotice, *turn, "missing reply retry exhausted", id, text)
-			return err
-		}
-	}
-	_, err := h.AppendFeedOnce(ctx, id, session, assistantwire.FeedNotice, "", assistantwire.FeedNoticeBody{Text: text})
-	return err
-}
-
-func finishTurnNotice(ctx context.Context, store turnReplyNoticeStore, publish func(context.Context, string, assistantwire.FeedItem), turn db.TurnExecution, reason, id, text string) (bool, error) {
-	body, err := json.Marshal(assistantwire.FeedNoticeBody{Text: text})
+func finishTurnNotice(ctx context.Context, store turnReplyNoticeStore, publish func(context.Context, string, assistantwire.FeedItem), turn db.TurnExecution, reason, id, ref string, content any) (settled, inserted bool, err error) {
+	body, err := json.Marshal(content)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	at := time.Now().UTC()
-	settled, inserted, err := store.FinishTurnWithNotice(ctx, turn, reason, db.FeedRow{
-		ID: id, Conversation: turn.Session, At: at, Kind: assistantwire.FeedNotice, Body: body,
+	settled, inserted, err = store.FinishTurnWithNotice(ctx, turn, reason, db.FeedRow{
+		ID: id, Conversation: turn.Session, At: at, Kind: assistantwire.FeedNotice, Ref: ref, Body: body,
 	})
 	if inserted && publish != nil {
 		publish(ctx, turn.Session, assistantwire.FeedItem{
-			ID: id, Conversation: turn.Session, At: at, Kind: assistantwire.FeedNotice, Body: body,
+			ID: id, Conversation: turn.Session, At: at, Kind: assistantwire.FeedNotice, Ref: ref, Body: body,
 		})
 	}
-	return settled, err
+	return settled, inserted, err
 }
 
 // ReplyAttempted reads the ordinary missing-reply claim before restart recovery

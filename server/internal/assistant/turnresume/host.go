@@ -17,6 +17,7 @@ type Ledger interface {
 	RecordSystemTurnInput(context.Context, string, string, string, int64, []byte, []byte) error
 	RecordTurnStop(context.Context, string, string) error
 	RecoverableTurns(context.Context, string, string, int) ([]db.TurnExecution, error)
+	InterruptedTurns(context.Context, time.Time, db.TurnExecution, int) ([]db.TurnExecution, error)
 	ConversationTurnControls(context.Context, string, string) (int64, int64, string, error)
 	MarkTurnCheckpoint(context.Context, db.TurnExecution, int64, string, string, string) (bool, error)
 	ClaimTurnResume(context.Context, db.TurnResumeFence, string, time.Duration) (*db.TurnResumeClaim, error)
@@ -167,7 +168,10 @@ func NewHost(base platform.Base, opts ...Option) Host {
 }
 
 // Component is the turn-resume recovery; it holds no mutable state.
-type Component struct{ host Host }
+type Component struct {
+	host    Host
+	scanned db.TurnExecution // the last row of the sweep's previous page
+}
 
 // New builds the component on h.
 func New(h Host) *Component { return &Component{host: h} }

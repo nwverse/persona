@@ -106,7 +106,7 @@ func (s *Service) assistantTurnSettled(ctx context.Context, machine, sid string)
 	s.readiness().RememberMainSuccess(ctx, machine, sess)
 	s.spawnedTurnSettled(ctx, sess, failed)
 	s.recoverCardWakes(ctx, machine, sess)
-	reply.Recover(ctx, machine, sess) // queued relay input takes precedence
+	reply.RecoverSettled(ctx, machine, sess) // queued relay input takes precedence
 	s.drainIfIdle(ctx, machine, sess.SessionID)
 	if !failed {
 		s.inboxPostEvery(ctx, machine, sid) // a task set to put every run in the Inbox (inbox_post.go)

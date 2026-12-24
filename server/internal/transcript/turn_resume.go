@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -47,6 +48,7 @@ type TurnResumeBoundary struct {
 	hasFinalAnswer    bool
 	continuationEnded bool
 	continuationSeen  bool
+	lastActivity      time.Time
 }
 
 func (b TurnResumeBoundary) OwnerSeq() int           { return b.ownerSeq }
@@ -57,6 +59,12 @@ func (b TurnResumeBoundary) ToolCalls() int          { return b.toolCalls }
 func (b TurnResumeBoundary) HasFinalAnswer() bool    { return b.hasFinalAnswer }
 func (b TurnResumeBoundary) ContinuationEnded() bool { return b.continuationEnded }
 func (b TurnResumeBoundary) ContinuationSeen() bool  { return b.continuationSeen }
+
+// LastActivity is when the turn last showed work of its own: the owner's input, model
+// output, a tool call or its result. Notices, errors, placeholders and results written for
+// killed calls do not count, since a restarted runtime can add them to a long-dead turn.
+// It is zero when the transcript carries no time for any of these.
+func (b TurnResumeBoundary) LastActivity() time.Time { return b.lastActivity }
 
 // MatchesOwnerFailure ties a settled session's error to the owner's own
 // transcript segment. Runtimes can add an API Error prefix to the transcript.
@@ -202,6 +210,7 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 	// The checkpoint is the last durable item of the owner's own segment, initialized to the
 	// owner input itself for a turn killed before any model output.
 	out.lastSeq, out.lastItemID = owner.Seq, owner.ID
+	out.lastActivity = owner.TS
 	uses := make(map[string]proto.Item)
 	results := make(map[string]proto.Item)
 	contUses := make(map[string]proto.Item)
@@ -234,7 +243,9 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 					return out, TurnResumeNewInput
 				}
 				continuationPrompts++
-				if continuationPrompts > 1 {
+				// Ordinary missing-reply follow-ups before the restart belong to the owner's
+				// turn, however many there were. Only a claimed continuation is limited to one.
+				if continuationID != "" && continuationPrompts > 1 {
 					return out, TurnResumeNewInput
 				}
 				// Older peers can preserve the generated prompt without echoing its
@@ -269,6 +280,9 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 			continue
 		}
 		inOwnerOpening = false
+		if phase != phaseInserted && it.TS.After(out.lastActivity) && isTurnActivity(it) {
+			out.lastActivity = it.TS
+		}
 		switch phase {
 		case phaseOwner:
 			switch {
@@ -372,6 +386,20 @@ func unknownToolOutcome(result proto.Item) bool {
 	switch result.Outcome.Status {
 	case proto.OutcomeInterrupted, proto.OutcomeTimedOut, proto.OutcomeBackground:
 		return true
+	default:
+		return false
+	}
+}
+
+func isTurnActivity(it proto.Item) bool {
+	switch it.Kind {
+	case proto.KindToolUse:
+		return true
+	case proto.KindToolResult:
+		return !unknownToolOutcome(it)
+	case proto.KindThinking, proto.KindText:
+		return it.Role == "assistant" && !it.IsError && !assistantwire.CutOff(it.Text) &&
+			!ReplyPlaceholder(strings.TrimSpace(it.Text))
 	default:
 		return false
 	}

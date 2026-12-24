@@ -24,9 +24,11 @@ import (
 const (
 	turnResumeScanEvery = 15 * time.Second
 	turnResumeMinAge    = 8 * time.Second
-	turnResumeMaxAge    = 30 * time.Minute
-	turnResumeClaimTTL  = 2 * time.Minute
-	turnResumeBatch     = 50
+	// turnResumeMaxIdle bounds how long before the manager started the turn may have
+	// last been active and still count as interrupted by the restart.
+	turnResumeMaxIdle  = 30 * time.Minute
+	turnResumeClaimTTL = 2 * time.Minute
+	turnResumeBatch    = 50
 	// turnResumeStallAfterGone is how long a process-gone continuation with no
 	// final answer is observed before it is handed to manual recovery. The clock
 	// only starts once assistant.execution says the runtime is no longer live;
@@ -84,33 +86,29 @@ func (c *Component) Sweep(ctx context.Context, started time.Time) {
 	if ledger == nil || ctx.Err() != nil {
 		return
 	}
-	rows, err := ledger.RecoverableTurns(ctx, "", "", turnResumeBatch)
+	// This startup worker only recovers inputs admitted by an earlier manager
+	// incarnation. A normal empty answer from the current process belongs to
+	// the existing missing-reply path, not a restart recovery.
+	rows, err := ledger.InterruptedTurns(ctx, started, c.scanned, turnResumeBatch)
 	if err != nil {
 		c.host.Logf("turn resume: scan: %v", err)
 		return
 	}
+	// Rows that cannot be judged yet stay open. The next sweep starts behind them, and
+	// wraps around after the last page, so they never keep later rows out of the batch.
+	c.scanned = db.TurnExecution{}
+	if len(rows) == turnResumeBatch {
+		c.scanned = rows[len(rows)-1]
+	}
 	now := time.Now()
-	for i := range rows {
+	for _, t := range rows {
 		if ctx.Err() != nil {
 			return
-		}
-		t := rows[i]
-		// This startup worker only recovers inputs admitted by an earlier manager
-		// incarnation. A normal empty answer from the current process belongs to
-		// the existing missing-reply path, not a restart recovery.
-		if !t.CreatedAt.Before(started) {
-			continue
-		}
-		if t.State != db.TurnResuming && now.Sub(t.CreatedAt) > turnResumeMaxAge {
-			// A stale ledger row alone is not evidence of a restart interruption.
-			// Settle it so the oldest rows cannot pin the scan's entire batch.
-			c.finish(ctx, t, db.TurnNeedsManual, "restart recovery window elapsed")
-			continue
 		}
 		if now.Sub(t.UpdatedAt) < turnResumeMinAge {
 			continue
 		}
-		c.RecoverOne(ctx, t)
+		c.reconcile(ctx, t, nil, started)
 	}
 }
 
@@ -176,10 +174,12 @@ func (c *Component) fetchScope(ctx context.Context, machineID, physicalSession, 
 }
 
 func (c *Component) RecoverOne(ctx context.Context, t db.TurnExecution) {
-	c.reconcile(ctx, t, nil)
+	c.reconcile(ctx, t, nil, time.Now())
 }
 
-func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *proto.Session) {
+// reconcile settles or continues one unfinished turn. end is the session whose end event
+// asked for it, nil for a scan by the manager that started at started.
+func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *proto.Session, started time.Time) {
 	endEvent := end != nil
 	if gate, ok := c.host.(conversationDisabledHost); ok && gate.ConversationDisabled(ctx, t.Machine, t.Session) {
 		return
@@ -274,6 +274,20 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 			!proto.SilentTurnKind(end.TurnErrorKind) && (end.Capabilities == nil || end.Capabilities.StopCause != proto.StopRestart) &&
 			boundary.MatchesOwnerFailure(end.TurnError) {
 			c.finish(ctx, t, db.TurnNeedsManual, "runtime turn failed before restart")
+		}
+		return
+	}
+	// Judge the interruption by the turn's own last activity: a long turn can have been
+	// admitted hours before the restart that killed it. The admission is itself an owner
+	// action, so it is the least this can be when the transcript has no later time.
+	lastActive, known := boundary.LastActivity(), !boundary.LastActivity().IsZero()
+	if t.CreatedAt.After(lastActive) {
+		lastActive = t.CreatedAt
+	}
+	if started.Sub(lastActive) > turnResumeMaxIdle {
+		// Without a readable time, neither resume nor settle; a later scan looks again.
+		if known {
+			c.finish(ctx, t, db.TurnNeedsManual, "no turn activity shortly before the restart")
 		}
 		return
 	}
@@ -422,7 +436,7 @@ func (c *Component) SettleLedger(ctx context.Context, machine string, sess proto
 			return
 		}
 		for _, t := range rows {
-			c.reconcile(ctx, t, &sess)
+			c.reconcile(ctx, t, &sess, time.Time{})
 		}
 		return
 	}

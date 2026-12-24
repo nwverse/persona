@@ -301,6 +301,30 @@ func (d *DB) RecoverableTurns(ctx context.Context, machine, session string, limi
 	return out, rows.Err()
 }
 
+// InterruptedTurns returns one page of the unfinished turns recorded before started, oldest
+// update first, continuing after the row the previous page ended with (zero starts over).
+// Paging lets a scan pass rows it cannot settle yet instead of reading them every time.
+func (d *DB) InterruptedTurns(ctx context.Context, started time.Time, after TurnExecution, limit int) ([]TurnExecution, error) {
+	rows, err := d.pool.Query(ctx, `SELECT `+turnExecutionColumns+` FROM conversation_turn_executions
+	 WHERE state IN ('pending','running','recoverable','resuming') AND created_at < $1
+	   AND (updated_at,logical_machine,logical_session,client_msg_id) > ($2::timestamptz,$3::text,$4::text,$5::text)
+	 ORDER BY updated_at,logical_machine,logical_session,client_msg_id LIMIT $6`,
+		started, after.UpdatedAt, after.Machine, after.Session, after.ClientMsgID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TurnExecution
+	for rows.Next() {
+		t, err := scanTurnExecution(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *t)
+	}
+	return out, rows.Err()
+}
+
 // ConversationTurnControls returns the durable latest-input and Stop fences.
 func (d *DB) ConversationTurnControls(ctx context.Context, machine, session string) (ownerGen, stopGen int64, latest string, err error) {
 	err = d.pool.QueryRow(ctx, `SELECT owner_generation,stop_generation,latest_owner_input

@@ -3,6 +3,7 @@ package db
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 )
@@ -249,5 +250,47 @@ func TestTurnResumeSystemTurnDoesNotCancelActiveOwnerTurn(t *testing.T) {
 	}
 	if ok, err := d.TurnExecutionExists(ctx, owner.Machine, owner.Session, "sys-turn:cron-2"); err != nil || !ok {
 		t.Fatalf("system turn after settled owner turn should be recorded: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestInterruptedTurnsPagesUnfinishedRowsBeforeStart(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	for _, chat := range []string{"chat-a", "chat-b", "chat-c", "chat-done"} {
+		if err := d.AdoptConversation(ctx, "m", chat, "segment-"+chat, "claude", "source-"+chat); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.RecordOwnerTurnInput(ctx, "m", chat, "owner-"+chat, 1, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := d.FinishTurnExecution(ctx, "m", "chat-done", "owner-chat-done", "", TurnDone, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Equal update times must not make a page boundary skip or repeat a row.
+	if _, err := d.pool.Exec(ctx, `UPDATE conversation_turn_executions SET updated_at=now()`); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now().Add(time.Minute)
+	var got []string
+	var after TurnExecution
+	for range 4 {
+		rows, err := d.InterruptedTurns(ctx, started, after, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range rows {
+			got = append(got, row.Session)
+		}
+		if len(rows) < 2 {
+			break
+		}
+		after = rows[len(rows)-1]
+	}
+	if !slices.Equal(got, []string{"chat-a", "chat-b", "chat-c"}) {
+		t.Fatalf("paged rows = %v", got)
+	}
+	if rows, err := d.InterruptedTurns(ctx, time.Now().Add(-time.Hour), TurnExecution{}, 2); err != nil || len(rows) != 0 {
+		t.Fatalf("rows recorded after the start: %d err=%v", len(rows), err)
 	}
 }

@@ -1,7 +1,6 @@
 package missingreply
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -10,7 +9,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -23,32 +21,12 @@ import (
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
-// SettledSession resolves an end event and classifies its failure without
-// logging words from the runtime, which may include a credential.
-func (c *Component) SettledSession(ctx context.Context, machine, sid string) (sess proto.Session, failed, ok bool) {
-	sess, ok = c.host.DecoratedSession(machine, sid)
-	if !ok {
-		sess, ok = c.host.Session(ctx, machine, sid)
-	}
-	if !ok || !sess.Assistant || sess.Status == proto.StatusWorking || sess.Starting || sess.IsDeleted() {
-		return sess, false, false
-	}
-	sess.TurnError, sess.TurnErrorKind = models.LatestTurnError(sess)
-	failed = strings.TrimSpace(sess.TurnError) != ""
-	if failed {
-		c.host.Logf("assistant %s: turn failed (launcher %s, kind %s, code %s)", sid, cmp.Or(sess.Launcher, "claude"),
-			cmp.Or(sess.TurnErrorKind, "-"), cmp.Or(sess.TurnErrorCode, models.TurnErrorCode(sess.TurnError), "-"))
-	}
-	return sess, failed, true
-}
-
 // Recover looks at the latest settled exchange in an Assistant chat. Session.LastText can
 // still hold an earlier answer when the current turn has only tools. Use the transcript and its
 // input provenance instead. Missing or ambiguous evidence costs us a recovery, never a replay.
 func (c *Component) Recover(ctx context.Context, machine string, sess proto.Session) {
 	sid := sess.SessionID
-	if ctx.Err() != nil || sid == "" || sess.IsDeleted() || Stopped(sess) ||
-		sess.Capabilities != nil && sess.Capabilities.StopCause == proto.StopRestart ||
+	if sid == "" || Stopped(sess) ||
 		len(sess.Queued) > 0 || todoruntime.BackgroundRunning(sess) || c.host.QueuedFor(sid) > 0 {
 		return
 	}
@@ -73,9 +51,6 @@ func (c *Component) Recover(ctx context.Context, machine string, sess proto.Sess
 	if !ok || (owner.ClientMsgID == "" && (page.HasMore == nil || *page.HasMore)) || !missingFinalReply(reply) {
 		return
 	}
-	if h, ok := c.host.(restartReplyHost); ok && h.RestartOwnsReply(ctx, machine, sid, owner.ClientMsgID) {
-		return
-	}
 	if !retried && sess.TurnError != "" {
 		return
 	}
@@ -83,7 +58,7 @@ func (c *Component) Recover(ctx context.Context, machine string, sess proto.Sess
 		return
 	}
 
-	id := replyNoticeID(machine, sid, owner.ID)
+	id := fmt.Sprintf("assistant-reply-%x", sha256.Sum256([]byte(machine+"\x00"+sid+"\x00"+owner.ID)))
 	lang := c.host.Lang(ctx)
 	if !retried {
 		// A second completion event can arrive before the follow-up reaches the transcript.
@@ -115,26 +90,14 @@ func (c *Component) Recover(ctx context.Context, machine string, sess proto.Sess
 	// Keep the notice if the client reloads. Its ID also covers an uncertain send
 	// that arrived and later ended without an answer.
 	text := i18n.T(lang, "injected.answer_again_failed")
-	writeCtx, writeCancel := context.WithTimeout(c.host.RunCtx(), 10*time.Second)
+	writeCtx, writeCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer writeCancel()
 	if !c.replyInputCurrent(writeCtx, machine, sid, owner) {
 		return
 	}
-	var err error
-	if h, ok := c.host.(interface {
-		finishMissingReply(context.Context, string, string, proto.Item, string, string) error
-	}); ok {
-		err = h.finishMissingReply(writeCtx, machine, sid, owner, id, text)
-	} else {
-		_, err = c.host.AppendFeedOnce(writeCtx, id, sid, assistantwire.FeedNotice, "", assistantwire.FeedNoticeBody{Text: text})
-	}
-	if err != nil {
+	if _, err := c.host.AppendFeedOnce(writeCtx, id, sid, assistantwire.FeedNotice, "", assistantwire.FeedNoticeBody{Text: text}); err != nil {
 		c.host.Logf("assistant %s: could not record the missing reply notice", textfmt.Short(sid))
 	}
-}
-
-func replyNoticeID(machine, sid, input string) string {
-	return fmt.Sprintf("assistant-reply-%x", sha256.Sum256([]byte(machine+"\x00"+sid+"\x00"+input)))
 }
 
 // missingReplyExchange returns the owner input and the output after it (or after Persona's follow-up).
