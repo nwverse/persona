@@ -84,7 +84,7 @@
   "err_fallback_kind_change": "フォールバックプロバイダーと他の接続タイプは相互に変更できません",
   "err_fallback_no_target": "フォールバックプロバイダー {name} に利用可能なターゲットがありません",
   "harness_off": "{gateway} ではまだ {harness} が有効になっていません。設定 › モデル で有効にしてください",
-  "harness_unsupported": "{harness} は設定済みのゲートウェイに追加できません。{gateway} が対応しているかを無料で確認できないためです",
+  "harness_unsupported": "{harness} は設定済みのゲートウェイに追加できません。{gateway} が対応しているかを Persona が無料で確認できないためです",
   "harness_not_listed": "{gateway} の {harness} は非表示か、このコンピュータでまだ準備ができていません",
   "err_harness_read_only": "{launcher} は {gateway} のゲートウェイで動きます。変更や無効化はそちらで行ってください",
   "err_harness_kind": "{gateway} ではほかのエンジンを使えません。共有できるゲートウェイのアドレスがありません",

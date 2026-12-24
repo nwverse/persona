@@ -358,6 +358,19 @@ func pickerGateway(t *testing.T, f *serviceHost, query string) LauncherGateway {
 	return out.Gateways[0]
 }
 
+// syncedGateway syncs the computer's launchers, as its connection and a manual refresh do, until the picker shows want:
+// a refresh asked for while another runs in the background is left to the next one.
+func syncedGateway(t *testing.T, s *Component, f *serviceHost, want func(LauncherGateway) bool) (g LauncherGateway) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		s.RefreshZshrcLaunchers(context.Background())
+		if g = pickerGateway(t, f, ""); want(g) {
+			break
+		}
+	}
+	return g
+}
+
 func rowOf(g LauncherGateway, runtime string) GatewayHarness {
 	i := slices.IndexFunc(g.Harnesses, func(h GatewayHarness) bool { return h.Runtime == runtime })
 	return g.Harnesses[i]
@@ -369,9 +382,10 @@ func TestMatrixJudgesEveryCell(t *testing.T) {
 	if code, raw := putHarnesses(t, f, `{"harnesses":[{"runtime":"codex"},{"runtime":"agy"}]}`); code != 200 {
 		t.Fatal(code, raw)
 	}
+	f.mu.Lock()
 	f.launcherList = []proto.Launcher{{Name: "claude"}, {Name: "codex", Agent: "codex"}, {Name: "agy", Agent: "agy"}}
-	s.RefreshZshrcLaunchers(context.Background()) // the sync a computer's connection and a manual refresh run
-	g := pickerGateway(t, f, "")
+	f.mu.Unlock()
+	g := syncedGateway(t, s, f, func(g LauncherGateway) bool { return rowOf(g, "codex").State == HarnessReady })
 	uses := map[string]int64{}
 	for _, m := range g.Models {
 		if m.Uses == nil || m.AAIndex != nil {
@@ -394,9 +408,10 @@ func TestMatrixJudgesEveryCell(t *testing.T) {
 		}
 	}
 	// Codex goes from the computer: the next read says so for the whole row, and Claude Code stays
+	f.mu.Lock()
 	f.launcherList = []proto.Launcher{{Name: "claude"}}
-	s.RefreshZshrcLaunchers(context.Background())
-	g = pickerGateway(t, f, "")
+	f.mu.Unlock()
+	g = syncedGateway(t, s, f, func(g LauncherGateway) bool { return rowOf(g, "codex").State == HarnessUnavailable })
 	if h := rowOf(g, "codex"); h.State != HarnessUnavailable || h.Reason == "" || h.Cells != nil {
 		t.Errorf("codex removed from the computer: %+v", h)
 	}
