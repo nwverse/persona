@@ -4,9 +4,10 @@ import { t } from "../i18n";
 import { api, ApiError, credentialOwner, sessionPath } from "./api";
 import type { Seen } from "./echo";
 import { isUUID } from "./format";
-import { checkOutbox, clearFailure, CLOCK_SLACK_MS, failureDetails, inDoubtReason, isFastSettleCommand, outboxEntry, outboxKey, retryOutboxEntry, type ClientOperation, type OutboxCheck, type OutboxEntry } from "./outbox";
+import { checkOutbox, clearFailure, CLOCK_SLACK_MS, failureDetails, heldOnComputer, inDoubtReason, isFastSettleCommand, outboxEntry, outboxKey, retryOutboxEntry, type ClientOperation, type OutboxCheck, type OutboxEntry } from "./outbox";
 import { timeNs, timeOrNaN } from "./times";
 import { isKept, type KeptReply } from "./undelivered";
+import { toast } from "../ui/atoms";
 
 // The hub retains client operations for 30 days. Give recent sends room for clock skew.
 const MISSING_OP_RETRY_MS = 24 * 60 * 60 * 1000;
@@ -101,6 +102,16 @@ export async function resendOutbox(mid: string, sid: string, id: string, onCheck
   onCheck?.(checked);
   if (checked !== "not_applied" || outboxEntry(mid, sid, id)?.inDoubt) return false;
   return retryOutboxEntry(mid, sid, id).sent;
+}
+
+export async function runReceiptAction(mid: string, sid: string, entry: OutboxEntry, resend: boolean, waiting: boolean): Promise<void> {
+  const notify = (result: OutboxCheck) => {
+    if (result === "unavailable") toast(t("lib-outbox.delivery_check_failed"), "error");
+    else if (result === "unread") toast(t(waiting ? "lib-outbox.delivered_waiting_echo" : "lib-outbox.delivered_unread"), "info");
+    else if (result === "unknown") toast(t(heldOnComputer(entry) ? "lib-outbox.still_held" : "lib-outbox.still_unknown"), "info");
+  };
+  if (resend) await resendOutbox(mid, sid, entry.id, notify);
+  else notify(await checkOutbox(mid, sid, entry.id));
 }
 
 /** One read per id: a receipt's time never changes. */

@@ -5,7 +5,7 @@
 import { useRef, useState } from "react";
 import { findContextBlocks } from "../../lib/compatibility";
 import { contextBody } from "../../lib/context-body";
-import { checkOutbox, discardOutbox, entryReason, heldOnComputer, outboxMessage, retryOutbox, waitsForCompaction, type OutboxCheck, type OutboxEntry } from "../../lib/outbox";
+import { discardOutbox, entryReason, heldOnComputer, outboxMessage, retryOutbox, waitsForCompaction, type OutboxEntry } from "../../lib/outbox";
 import { navigate } from "../../lib/router";
 import { parseUserText, tagAttrs } from "../../lib/turns";
 import { copyText, toast } from "../../ui/atoms";
@@ -56,27 +56,20 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, sett
   const retrySendLabel = useChatActions()?.retrySendLabel;
   const [checking, setChecking] = useState<string>();
   const checkLock = useRef(false);
-  const run = async (e: OutboxEntry, resend: boolean) => {
+  const run = async (e: OutboxEntry, resend: boolean, waiting = false) => {
     if (checkLock.current) return;
     checkLock.current = true;
     setChecking(e.id);
-    const notify = (result: OutboxCheck) => {
-      if (result === "unavailable") toast(t("lib-outbox.delivery_check_failed"), "error");
-      else if (result === "unread") toast(t("lib-outbox.delivered_unread"), "info");
-      else if (result === "unknown") toast(t(heldOnComputer(e) ? "lib-outbox.still_held" : "lib-outbox.still_unknown"), "info");
-    };
     try {
-      if (resend) {
-        const receipts = await import("../../lib/outbox-receipts").catch(() => undefined);
-        if (receipts) await receipts.resendOutbox(mid, sid, e.id, notify);
-        else notify("unavailable");
-      } else notify(await checkOutbox(mid, sid, e.id));
+      const receipts = await import("../../lib/outbox-receipts").catch(() => undefined);
+      if (receipts) await receipts.runReceiptAction(mid, sid, e, resend, waiting);
+      else toast(t("lib-outbox.delivery_check_failed"), "error");
     } finally {
       checkLock.current = false;
       setChecking(undefined);
     }
   };
-  const check = (e: OutboxEntry) => run(e, false);
+  const check = (e: OutboxEntry, waiting: boolean) => run(e, false, waiting);
   const handleRetry = (e: OutboxEntry) => run(e, true);
   const retry = (e: OutboxEntry, clearDraft?: string) => void retryOutbox(mid, sid, e.id, clearDraft);
   const handleCopyMessage = (e: OutboxEntry) => {
@@ -89,7 +82,7 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, sett
   return (
     <>
       {visible.map((e) => {
-        const waiting = e.unconfirmedEcho && !e.cancelled && settledAt < (Date.parse(e.takenAt ?? "") || e.at);
+        const waiting = Boolean(e.unconfirmedEcho && !e.cancelled && settledAt < (Date.parse(e.takenAt ?? "") || e.at));
         const canResend = Boolean(e.unconfirmedEcho && !waiting && canRetry && !e.lostImages);
         const canUseCurrent = hasCurrentTerminal && (!e.dialogMachine || e.dialogMachine === mid) && (!e.dialogSession || e.dialogSession === sid);
         const target = e.dialogMachine && e.dialogSession
@@ -131,8 +124,8 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, sett
                     {t("chat-outboxbubbles.clear_and_send")}
                   </button>
                 )}
-                {e.inDoubt && e.checkFailed && !waiting && (
-                  <button type="button" disabled={checking === e.id} aria-busy={checking === e.id} onClick={() => void check(e)} className="whitespace-nowrap font-medium text-accent-ink hover:underline">
+                {e.inDoubt && e.checkFailed && (
+                  <button type="button" disabled={checking === e.id} aria-busy={checking === e.id} onClick={() => void check(e, waiting)} className="whitespace-nowrap font-medium text-accent-ink hover:underline">
                     {t(checking === e.id ? "chat-outboxbubbles.checking" : "chat-outboxbubbles.check")}
                   </button>
                 )}
