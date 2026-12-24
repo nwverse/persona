@@ -1,0 +1,152 @@
+// @vitest-environment jsdom
+// The whole stylesheet cannot be had while the owner stays in the main conversation, then opens a page or a dialog:
+// a deploy took the file away (404), the network is gone, nothing answers. Each with and without a part of the drawn
+// chat that loads on demand: that one waited for the file, so the chat went away with it (#39902).
+import { act, Suspense, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Route } from "../lib/router";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+type How = "404" | "offline" | "no answer";
+const CHAT: Route = { name: "persona" };
+const SETTINGS: Route = { name: "settings" };
+
+let host: HTMLElement;
+let root: Root;
+let show: (route: Route, dialog?: boolean) => Promise<void>;
+
+const whole = () => document.head.querySelector<HTMLLinkElement>('link[href="./all.css"]');
+const text = () => host.textContent;
+const later = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+const comes = () => act(async () => whole()!.onload!(new Event("load")));
+
+/** Until the file is asked for again. */
+async function asked() {
+  for (let s = 0; !whole() && s <= 60; s++) await later(1_000);
+  expect(whole()).not.toBeNull();
+}
+
+/** The request that is out, or the next one, ends the way `how` says; a 404 and a lost network are an error of the link. */
+async function fails(how: How) {
+  await asked();
+  if (how === "no answer") for (let s = 0; whole() && s <= 60; s += 20) await later(20_000);
+  else await act(async () => void whole()!.dispatchEvent(new Event("error")));
+  expect(whole()).toBeNull();
+}
+
+/** The main conversation as App.tsx draws it, its first messages in, with a `piece` of its own from another chunk. */
+async function start(piece: boolean) {
+  history.replaceState(null, "", "/");
+  document.head.innerHTML = '<link rel="stylesheet" href="./part.css" data-whole-href="./all.css">';
+  const { startI18n, i18nRest } = await import("../i18n");
+  const { deferMainRestCatalog, openFirstScreenGate } = await import("../lib/first-screen-gate");
+  const { lazyPage } = await import("../lib/lazy-page");
+  const { lazyDialog } = await import("./LazyOverlay");
+  const { PageBoundary } = await import("./PageBoundary");
+  const { WholeStyles } = await import("./WholeStyles");
+  // as hold-lazy-imports.ts wraps every import in the build
+  const chunk = <T,>(it: T) => () => Promise.resolve(i18nRest()).then(() => it);
+  const Piece = lazyPage(chunk(() => <p>piece</p>));
+  const Settings = lazyPage(chunk(() => <p>settings</p>), { routes: ["settings"] });
+  const Dialog = lazyDialog(chunk(({ open }: { open: boolean; onClose: () => void }) => (open ? <p>dialog</p> : null)));
+  await startI18n("en", deferMainRestCatalog);
+  const main = (route: Route): ReactNode =>
+    route.name === "settings" ? <Settings /> : <div>chat{piece && <Suspense fallback={null}><Piece /></Suspense>}</div>;
+  show = (route, dialog = false) => act(async () => root.render(
+    <>
+      <PageBoundary page={route.name}>
+        <Suspense fallback={<p>loading</p>}><WholeStyles route={route} loading={<p>loading</p>}>{main(route)}</WholeStyles></Suspense>
+      </PageBoundary>
+      <Dialog open={dialog} onClose={() => {}} />
+    </>,
+  ));
+  await show(CHAT);
+  expect(whole()).toBeNull(); // not before the first messages
+  await act(async () => openFirstScreenGate());
+  await vi.waitFor(() => expect(whole()).not.toBeNull());
+  await act(async () => void (await import("../i18n/locales/en/_meta.json?catalog=client-rest" as string))); // the words are in
+}
+
+beforeEach(() => {
+  vi.resetModules();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  vi.spyOn(console, "error").mockImplementation(() => {}); // React names the error a boundary caught
+  vi.stubGlobal("caches", undefined);
+  sessionStorage.clear();
+  host = document.body.appendChild(document.createElement("div"));
+  root = createRoot(host);
+});
+
+afterEach(async () => {
+  act(() => root.unmount());
+  if (whole()) await comes(); // the module's listeners go with its part
+  host.remove();
+  document.head.innerHTML = "";
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe.each<How>(["404", "offline", "no answer"])("the whole stylesheet: %s", (how) => {
+  describe.each([["without", false], ["with", true]])("%s a part of the chat that loads on demand", (_, piece) => {
+    const chat = piece ? "chatpiece" : "chat";
+
+    it("leaves the chat drawn, and is had later without a reload", async () => {
+      await start(piece);
+      await fails(how);
+      await later(3_000);
+      expect(text()).toBe(chat);
+      await fails(how);
+      expect(text()).toBe(chat);
+      expect(sessionStorage.length).toBe(0); // no reload by itself (lib/chunk-recovery.ts)
+      await asked();
+      await comes();
+      expect(document.head.querySelectorAll("link")).toHaveLength(1);
+      expect(text()).toBe(chat);
+    });
+
+    it("a page that needs it says so in its own place, with a retry; the chat is still there after", async () => {
+      await start(piece);
+      await fails(how);
+      await show(SETTINGS);
+      expect(text()).toBe("loading");
+      await fails(how);
+      if (text() === "loading") await fails(how);
+      expect(text()).toBe("This page didn't loadRetry");
+      await show(CHAT);
+      await later(3_000);
+      expect(text()).toBe(chat);
+      await show(SETTINGS);
+      expect(text()).toBe("loading"); // opened again, it tries again
+      await fails(how);
+      if (text() === "loading") await fails(how);
+      await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === "Retry")!.click());
+      expect(text()).toBe("loading");
+      expect(whole()).not.toBeNull();
+      await comes();
+      expect(text()).toBe("settings");
+      expect(sessionStorage.length).toBe(0);
+    });
+
+    it("a page that said so is drawn once the file comes after all", async () => {
+      await start(piece);
+      await show(SETTINGS);
+      await fails(how);
+      if (text() === "loading") await fails(how);
+      expect(text()).toContain("Retry");
+      await asked();
+      await comes();
+      expect(text()).toBe("settings");
+    });
+
+    it("a dialog opens all the same", async () => {
+      await start(piece);
+      await show(CHAT, true);
+      await fails(how);
+      await later(3_000);
+      expect(text()).toBe(`${chat}dialog`);
+    });
+  });
+});

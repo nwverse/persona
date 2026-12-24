@@ -5,8 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   appTooOldCoordinator, CHECK_GAP_MS, hasDraft, hasOverlay, hasVerifiedSavedDraft, holdReload, isNewBuild,
   KEEP_SHELL_MESSAGE, mayReload, newVersionChecker, PREPARE_MAX_MS, prepareShell, QUIET_MS, reloadHeld,
-  runningEntry, shellEntry, shellFingerprint, type Calm,
+  runningEntry, shellEntry, shellFingerprint, startNewVersion, type Calm,
 } from "./new-version";
+import { STYLES_MISSING } from "./rest-styles";
 import { KEEP_SHELL_MESSAGE as WORKER_KEEP_SHELL_MESSAGE } from "./sw-shell";
 
 const shell = (entry: string, css = "styles-CCCC.css") =>
@@ -425,5 +426,30 @@ describe("old-tab app_too_old draft protection", () => {
     expect(log2).toEqual(["notify:saved=false:held=Recording in progress"]);
     reloadNow?.();
     expect(log2).toEqual(["notify:saved=false:held=Recording in progress", "reload"]);
+  });
+});
+
+describe("a stylesheet of this build that fails to load again (lib/rest-styles.ts)", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    document.head.innerHTML = "";
+  });
+
+  it("looks for a new build at once, and says so on a page in use", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("PROD", true);
+    document.head.innerHTML = '<script type="module" crossorigin src="./assets/index-RUN.js"></script>';
+    let served = shell("index-RUN.js");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(served, { headers: { "Content-Type": "text/html" } })));
+    const notify = vi.fn();
+    startNewVersion(notify);
+    dispatchEvent(new Event("pointerdown"));
+    await vi.advanceTimersByTimeAsync(0);
+    served = shell("index-NEW.js"); // a deploy, which took the open page's files away
+    dispatchEvent(new Event(STYLES_MISSING));
+    await vi.advanceTimersByTimeAsync(PREPARE_MAX_MS);
+    expect(notify).toHaveBeenCalledOnce();
   });
 });

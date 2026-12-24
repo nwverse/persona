@@ -129,9 +129,14 @@ function onIntent(e: Event) {
   if (!(a instanceof HTMLAnchorElement) || asked.get(a) === a.href) return;
   asked.set(a, a.href);
   const r = routeAt(a.href);
-  const load = r && routeLoaders.get(r.name);
+  if (r) preloadRoute(r);
+}
+
+/** Loads the page of `r` ahead of its render. */
+export function preloadRoute(r: Route): void {
+  const load = routeLoaders.get(r.name);
   if (load) void load().catch(() => {});
-  else if (r) void routeIntents.get(r.name)?.(r)?.catch(() => {});
+  else void routeIntents.get(r.name)?.(r)?.catch(() => {});
 }
 
 /**

@@ -1,36 +1,125 @@
 // The page's whole stylesheet, in place of the first screen's part of it (src/first-screen-css.ts). It is asked for with
-// the rest of the words (src/i18n/index.ts), which every lazily loaded page waits for, so none is drawn without its
-// rules. The whole file goes right after the part it replaces: its rules keep their order among themselves and before the
-// stylesheets that lazily loaded pages add.
+// the rest of the words (src/i18n/index.ts). The whole file goes right after the part it replaces: its rules keep their
+// order among themselves and before the stylesheets that lazily loaded pages add.
+//
+// It can fail to come: the network goes, a deploy took the file away, nothing answers. The part has every rule of what
+// the main conversation draws by itself, so that stays usable: the file is asked for again in the background, and only a
+// page of its own (views/WholeStyles.tsx), which needs the other rules, says that it did not load.
+import { StylesMissingError } from "./chunk-recovery";
 import { restCatalogAskedByInput } from "./first-screen-gate";
 
-let whole: Promise<void> | undefined;
+/** A request without an answer for this long has failed. The next ones get twice and three times as long: a line too slow
+ *  for the first would otherwise never finish one. */
+const ANSWER_MS = 20_000;
+/** The waits between requests; the last one repeats. */
+const AGAIN_MS = [1_000, 4_000, 15_000, 60_000];
+/** How long a piece of a drawn page, or an overlay, waits for the whole file, its words being in, before it goes on with
+ *  the part. */
+const PIECE_MS = 3_000;
+/** On window, when the file failed again: a deploy may have taken it away (lib/new-version.ts looks). */
+export const STYLES_MISSING = "persona:styles-missing";
 
-/** Resolves once the whole stylesheet applies; undefined when the page has it already (the dev server, a build that
- *  links it itself). A failed load is not kept: the next lazy import asks again. */
-export function restStyles(): Promise<void> | undefined {
-  if (whole) return whole;
+interface Sheet {
+  /** Resolves once the whole file applies. Never rejects. */
+  arrived: Promise<void>;
+  /** Asks now, unless a request is out. */
+  ask: () => void;
+  /** Called at each failure. */
+  failures: Set<() => void>;
+}
+
+let sheet: Sheet | null | undefined; // null: the page has the whole file
+
+function missing(): Sheet | null {
+  if (sheet !== undefined) return sheet;
   const part = typeof document === "undefined" ? null : document.querySelector<HTMLLinkElement>("link[data-whole-href]");
-  if (!part) return undefined;
-  return (whole = new Promise<void>((resolve, reject) => {
-    const link = document.createElement("link");
+  // the dev server and other addresses link the whole file themselves
+  return (sheet = part && follow(part));
+}
+
+function follow(part: HTMLLinkElement): Sheet {
+  const failures = new Set<() => void>();
+  const events = new AbortController();
+  let out: HTMLLinkElement | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let failed = 0;
+  let done!: () => void;
+  const arrived = new Promise<void>((resolve) => { done = resolve; });
+  const ask = () => {
+    if (out) return;
+    clearTimeout(timer);
+    const link = (out = document.createElement("link"));
     link.rel = "stylesheet";
     link.crossOrigin = "";
     // Nothing drawn yet needs it, so what is still on its way goes first, unless a press asked for it: the page that opens
     // then waits for it.
-    if (!restCatalogAskedByInput()) link.fetchPriority = "low";
+    if (!failed && !restCatalogAskedByInput()) link.fetchPriority = "low";
     link.href = part.dataset.wholeHref!;
-    link.onload = () => {
-      part.remove();
-      resolve();
-    };
-    link.onerror = () => {
+    const fail = () => {
+      if (out !== link) return; // given up on already
+      clearTimeout(timer);
       link.remove();
-      whole = undefined;
-      // Named as a file of the build that did not load, so the page recovers from it as from a script that is gone:
-      // one reload by itself, then the error with Reload (lib/chunk-recovery.ts isChunkError).
-      reject(Object.assign(new Error("the page's stylesheet did not load"), { name: "ChunkLoadError" }));
+      out = undefined;
+      timer = setTimeout(again, AGAIN_MS[Math.min(failed, AGAIN_MS.length - 1)]);
+      if (++failed > 1) dispatchEvent(new Event(STYLES_MISSING));
+      [...failures].forEach((l) => l());
     };
+    link.onload = () => {
+      clearTimeout(timer);
+      events.abort();
+      part.remove();
+      sheet = null;
+      done();
+    };
+    link.onerror = fail;
+    timer = setTimeout(fail, ANSWER_MS * Math.min(failed + 1, 3));
     part.after(link);
+  };
+  // Nobody looks at a hidden page: it asks when it is shown.
+  const again = () => {
+    if (failed && document.visibilityState !== "hidden") ask();
+  };
+  addEventListener("online", again, { signal: events.signal });
+  document.addEventListener("visibilitychange", again, { signal: events.signal });
+  ask();
+  return { arrived, ask, failures };
+}
+
+/** Asks for the whole file. Resolves once it applies, however long that takes; undefined when it does. Never rejects. */
+export function wholeStyles(): Promise<void> | undefined {
+  return missing()?.arrived;
+}
+
+/** As wholeStyles, for what can be drawn with the part: resolves without the file after PIECE_MS. */
+export function pieceStyles(): Promise<void> | undefined {
+  const whole = wholeStyles();
+  return whole && Promise.race([whole, new Promise<void>((resolve) => { setTimeout(resolve, PIECE_MS); })]);
+}
+
+let page: Promise<void> | undefined;
+
+/** For a page that needs the whole file: resolves once it applies. Asks at once, and rejects when that and another try
+ *  failed, or nothing answered in ANSWER_MS. The next call tries again. Undefined when the file applies. */
+export function pageStyles(): Promise<void> | undefined {
+  const s = missing();
+  if (!s || page) return page;
+  return (page = new Promise<void>((resolve, reject) => {
+    let failed = false;
+    const end = (settle: () => void) => () => {
+      clearTimeout(timer);
+      s.failures.delete(onFailure);
+      page = undefined;
+      settle();
+    };
+    const giveUp = end(() => reject(new StylesMissingError()));
+    const onFailure = () => {
+      if (failed) return giveUp();
+      failed = true;
+      setTimeout(s.ask, AGAIN_MS[0]); // the background may be at its longest wait
+    };
+    const timer = setTimeout(giveUp, ANSWER_MS);
+    s.failures.add(onFailure);
+    void s.arrived.then(end(resolve));
+    s.ask();
   }));
 }

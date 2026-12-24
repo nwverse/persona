@@ -18,6 +18,7 @@ import { BASE } from "./base";
 import { clientCompatRefusal, onClientCompatRefusal, type ClientCompatRefusal } from "./api";
 import { reloadClearingShell } from "./chunk-recovery";
 import { reloadHeld } from "./reload-holds";
+import { STYLES_MISSING } from "./rest-styles";
 import { onHello } from "./store";
 
 export { holdReload, reloadHeld } from "./reload-holds";
@@ -290,6 +291,7 @@ function begin(notify: (reloadNow: () => void, held?: string) => void) {
   });
   document.addEventListener("visibilitychange", () => void (document.visibilityState === "hidden" ? checker.tick() : checker.check()));
   addEventListener("online", () => void checker.check());
+  addEventListener(STYLES_MISSING, () => void checker.check(true));
   setInterval(() => void checker.check(), CHECK_EVERY_MS);
   setInterval(() => checker.waiting() && checker.tick(), WAIT_TICK_MS);
   // at once too: a hello that came before this module loaded would otherwise leave the first check to the interval
