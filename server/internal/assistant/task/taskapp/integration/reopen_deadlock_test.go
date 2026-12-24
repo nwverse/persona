@@ -33,6 +33,7 @@ type reopenDeadlockHub struct {
 	failItemsErr    error
 	onDeviceCall    func(context.Context, assistant.DeviceCall)
 	afterDeviceCall func(assistant.DeviceCall)
+	listPending     sync.Map // machine -> true: reconnected, its session list not complete yet (accept_gone_report_test.go)
 }
 
 func (h *reopenDeadlockHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
