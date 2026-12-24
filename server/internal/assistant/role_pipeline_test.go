@@ -18,10 +18,10 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"pgregory.net/rapid"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1566,11 +1566,7 @@ func roleStartReply(a map[string]any, sess *proto.Session) *proto.StartInstead {
 	return nil
 }
 
-func roleExecutionService(t *testing.T, mode string) (*Service, *fakeHub) {
-	return roleExecutionServiceOn(t, managerDB(t), mode)
-}
-
-func roleExecutionServiceOn(t *testing.T, store Store, mode string) (*Service, *fakeHub) {
+func roleExecutionService(t *testing.T, store Store, mode string) (*Service, *fakeHub) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, store)
 	f.mu.Lock()
@@ -1587,7 +1583,7 @@ func roleExecutionServiceOn(t *testing.T, store Store, mode string) (*Service, *
 
 func TestRoleExecutionPermissionHandoffPostgres(t *testing.T) {
 	ctx := t.Context()
-	s, f := roleExecutionService(t, "acceptEdits")
+	s, f := roleExecutionService(t, managerDB(t), "acceptEdits")
 	f.answerNode(proto.MethodGitStatus, engineIdentity)
 	const cwd = "/wt/app/actual"
 	f.answerNode(DeviceWorktreePrepare, ownBranchPrepare(func(branch string) (map[string]any, error) {
@@ -1705,7 +1701,7 @@ func TestRoleExecutionPermissionHandoffPostgres(t *testing.T) {
 
 func TestRoleExecutionReplacementPostgres(t *testing.T) {
 	ctx := t.Context()
-	s, f := roleExecutionService(t, "")
+	s, f := roleExecutionService(t, managerDB(t), "")
 	todo, err := s.createTodo(ctx, "Repair retry", "", "conv1", "plan_retry")
 	require(t, err == nil, "%v", err)
 	require(t, s.savePlan(ctx, &TaskPlan{ID: todo.PlanID, Conversation: "prior-owner", State: planStarted, Tasks: []PlanTask{{
@@ -1731,45 +1727,28 @@ func TestRoleExecutionReplacementPostgres(t *testing.T) {
 	require(t, ok && string(ss.SessionID) == active.SessionID && ss.Cwd == "/code/app" && len(starts) == 1 && starts[0]["permission_mode"] == proto.ModeBypass, "replacement %+v; starts %+v", ss, starts)
 }
 
-// planReadFails is a store whose started-plan query fails while the test says so.
-type planReadFails struct {
-	base *repositorystore.Store
-	fail atomic.Bool
-}
-
-func (s *planReadFails) StartedTaskPlansForTodo(ctx context.Context, id string) ([]db.TaskPlanRow, error) {
-	if s.fail.Load() {
-		return nil, errors.New("started plans: read failed")
-	}
-	return s.base.StartedTaskPlansForTodo(ctx, id)
-}
-
 // A rework after a read-only review keeps full bypass only when the plan in force for the to-do, or the access its
 // conversation has, allows it. Each case names the to-do's own plan (plan_id) and another started plan.
 func TestRolePipelinePreservesAutonomousPlanBypassAcrossReadonlyRework(t *testing.T) {
 	const bypass, edits = proto.ModeBypass, "acceptEdits"
 	mine := func(mode string) PlanTask { return PlanTask{TodoID: "mine", Permission: mode} }
 	unnamed := func(mode string) PlanTask { return PlanTask{Permission: mode} }
-	plan := func(conversation, state string, tasks ...PlanTask) *TaskPlan {
-		return &TaskPlan{Conversation: conversation, State: state, Tasks: tasks}
-	}
+	plan := func(conversation, state string, tasks ...PlanTask) *TaskPlan { return &TaskPlan{Conversation: conversation, State: state, Tasks: tasks} }
 	for _, tc := range []struct {
 		name       string
 		own, other *TaskPlan
 		noPlanID   bool // the to-do has no plan_id; without it a nil own is a plan that is gone
-		limited    bool // its conversation itself may only accept edits
 		fail       bool
-		refused    bool // no rework starts: which task is the to-do's is not clear, or its conversation may not go so far
+		refused    bool // no rework starts: which task is the to-do's is not clear
 		want       string
 	}{
 		{name: "own plan names it", own: plan("conv1", planStarted, mine(bypass)), want: bypass},
 		{name: "legacy own plan names nobody", own: plan("conv1", planStarted, unnamed(bypass)), want: bypass},
 		{name: "newer plan names it", own: plan("conv1", planStarted, unnamed(bypass)), other: plan("conv1", planStarted, mine(edits)), want: edits},
 		{name: "no plan_id and a plan that limits it", noPlanID: true, other: plan("conv1", planStarted, mine(edits)), want: edits},
-		{name: "no plan_id and a plan that allows bypass", noPlanID: true, limited: true, other: plan("conv1", planStarted, mine(bypass)), want: bypass, refused: true},
+		{name: "no plan_id and a plan that allows bypass", noPlanID: true, other: plan("conv1", planStarted, mine(bypass)), want: bypass},
 		{name: "no plan at all", noPlanID: true, want: bypass},
-		{name: "another conversation's plan", limited: true, own: plan("conv1", planStarted, unnamed(edits)), other: plan("conv2", planStarted, mine(bypass)), want: edits},
-		{name: "another conversation's plan and full access", own: plan("conv1", planStarted, unnamed(edits)), other: plan("conv2", planStarted, mine(bypass)), want: edits},
+		{name: "another conversation's plan", own: plan("conv1", planStarted, unnamed(edits)), other: plan("conv2", planStarted, mine(bypass)), want: edits},
 		{name: "own plan is gone", other: plan("conv1", planStarted, mine(bypass)), want: bypass},
 		{name: "own plan was dismissed", own: plan("conv1", planDismissed, mine(bypass)), other: plan("conv1", planStarted, mine(edits)), want: edits},
 		{name: "own plan names it twice", own: plan("conv1", planStarted, mine(bypass), mine(edits)), refused: true},
@@ -1780,24 +1759,9 @@ func TestRolePipelinePreservesAutonomousPlanBypassAcrossReadonlyRework(t *testin
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			store := &planReadFails{base: repositorystore.New(managerDB(t))}
-			s, f := roleExecutionServiceOn(t, overrideRepos(store.base, store), edits)
-			if tc.limited {
-				setSettings(t, s, func(v *Settings) { v.MachineID = "box" })
-				f.mu.Lock()
-				f.sessions["box"] = append(f.sessions["box"], proto.Session{MachineID: "box", SessionID: "conv1", Assistant: true, PermissionMode: edits})
-				f.mu.Unlock()
-				home := s.conversationMachine(ctx, "conv1", "")
-				s.recordCustodyResolvedLaunch(ctx, home, "conv1", assistantwire.ResolvedLaunchWire{Machine: "box", Runtime: "claude",
-					LegacyLauncher: "claude", Capability: "workspace", LegacyMode: edits}, launchCustodyMeta{ParentKind: db.CustodyParentConversation, ParentSession: "conv1", Origin: "chat"})
-				ceiling, _ := s.callerCapabilityCeiling(ctx, home, "conv1", true)
-				require(t, ceiling != "full", "the conversation is not limited: %s", ceiling)
-			}
-			planID := "plan_own"
-			if tc.noPlanID {
-				planID = ""
-			}
-			todo, err := s.createTodo(ctx, "Fix retries", "", "conv1", planID)
+			store := &countingPlanHistoryStore{Store: repositorystore.New(managerDB(t))}
+			s, f := roleExecutionService(t, overrideRepos(store.Store, store), edits)
+			todo, err := s.createTodo(ctx, "Fix retries", "", "conv1", map[bool]string{false: "plan_own"}[tc.noPlanID])
 			require(t, err == nil, "%v", err)
 			for id, p := range map[string]*TaskPlan{"plan_own": tc.own, "plan_other": tc.other} {
 				if p == nil {
@@ -1815,7 +1779,6 @@ func TestRolePipelinePreservesAutonomousPlanBypassAcrossReadonlyRework(t *testin
 				{Role: "@dev", Prompt: "implement"}, {Role: "@review", Prompt: "review", ReadOnly: true},
 			}}, time.Now())
 			require(t, err == nil, "%v", err)
-
 			// The first writer ran with full bypass and has left; its custody does not say for which to-do.
 			s.bindTestRoleStage(ctx, todo.ID, 0, "box", "writer", "claude", "", "/wt/app", false, true, time.Now())
 			writer := assistantwire.ResolvedLaunchWire{Machine: "box", Runtime: "claude", LegacyLauncher: "claude", Capability: "full", LegacyMode: bypass, Workdir: "/wt/app"}
@@ -1833,17 +1796,8 @@ func TestRolePipelinePreservesAutonomousPlanBypassAcrossReadonlyRework(t *testin
 				_, _, err = s.applyRolePipelineReceipt(ctx, todo.ID, receipt, 0, time.Now())
 				require(t, err == nil, "stage %d: %v", receipt.StageIndex, err)
 			}
-
-			store.fail.Store(tc.fail)
-			cur := todoNow(s, todo.ID)
-			granted := ""
-			if tc.want == bypass {
-				granted = bypass
-			}
-			if mode, _ := s.autonomousPlanStagePermission(ctx, cur); mode != granted {
-				t.Errorf("granted %q, want %q", mode, granted)
-			}
-			s.dispatchRoleStage(ctx, cur, mustRolePipeline(t, s, todo.ID))
+			store.failBindings.Store(tc.fail)
+			s.dispatchRoleStage(ctx, todoNow(s, todo.ID), mustRolePipeline(t, s, todo.ID))
 			if tc.refused {
 				require(t, len(startsOf(f)) == 0, "a rework started: %+v", startsOf(f))
 				return
@@ -1854,4 +1808,56 @@ func TestRolePipelinePreservesAutonomousPlanBypassAcrossReadonlyRework(t *testin
 			}
 		})
 	}
+}
+
+// Full bypass is granted only by the one task that the plans in force (started, of the to-do's conversation) clearly give
+// the to-do, or passed on by a conversation that has it when they say nothing. Unclear or foreign plans grant nothing.
+func TestRapidAutonomousPlanStagePermission(t *testing.T) {
+	f, ctx := newFakeHub().withMachine(), t.Context()
+	f.sessions["box"] = []proto.Session{{MachineID: "box", SessionID: "full", Assistant: true, PermissionMode: proto.ModeBypass}, {MachineID: "box", SessionID: "limited", Assistant: true, PermissionMode: "acceptEdits"}}
+	s := newServiceOn(t, f, nil)
+	s.recordCustodyResolvedLaunch(ctx, "box", "writer", assistantwire.ResolvedLaunchWire{Runtime: "claude", Capability: "full", LegacyMode: proto.ModeBypass}, launchCustodyMeta{})
+	for _, id := range []string{"full", "limited"} {
+		ceiling, _ := s.callerCapabilityCeiling(ctx, s.conversationMachine(ctx, id, ""), id, true)
+		require(t, (ceiling == "full") == (id == "full"), "%s conversation: %s", id, ceiling)
+	}
+	rapid.Check(t, func(t *rapid.T) {
+		pick := func(label string, of ...string) string { return rapid.SampledFrom(of).Draw(t, label) }
+		origin := pick("origin", "full", "limited")
+		todo := Todo{ID: "mine", Origin: origin, PlanID: pick("plan_id", "own", "own", "", "gone"), Agents: []TodoAgent{{MachineID: "box", SessionID: "writer"}},
+			Supervision: &Supervision{Supervisor: pick("supervisor", "", origin, "lead")}}
+		s.tasks.plans = map[string]*TaskPlan{}
+		// Tasks of started plans that name the to-do, one of them foreign; tasks of its own plan in force, by the name they
+		// carry ("": reserved for it, or a legacy plan's only one); nothing: that plan is gone, has no say or is unclear.
+		named, foreign, own, nothing := []PlanTask{}, false, map[string][]PlanTask{}, todo.PlanID != ""
+		for _, id := range []string{"own", "other"} {
+			p := &TaskPlan{ID: id, Conversation: pick("conversation", origin, origin, "elsewhere"), State: pick("state", planStarted, planStarted, planOpen, planDismissed)}
+			inForce := p.State == planStarted && p.Conversation == origin && todo.Supervision.Supervisor != "lead"
+			for range rapid.IntRange(0, 2).Draw(t, "tasks") {
+				task := PlanTask{TodoID: pick("todo", "", "mine", "else"), ReservedTodoID: pick("reserved", "", "", "mine", "else"), Permission: pick("permission", proto.ModeBypass, "acceptEdits", "")}
+				if p.Tasks = append(p.Tasks, task); p.State == planStarted && task.TodoID == "mine" {
+					named, foreign = append(named, task), foreign || !inForce
+				}
+				if id == todo.PlanID && inForce && (task.TodoID == "mine" || task.TodoID == "" && task.ReservedTodoID == "mine") {
+					own[task.TodoID] = append(own[task.TodoID], task)
+				}
+			}
+			if s.tasks.plans[id] = p; id == todo.PlanID && inForce {
+				if nothing = len(p.Tasks) == 1 && p.Tasks[0].TodoID == "" && p.Tasks[0].ReservedTodoID == "else"; !nothing && len(p.Tasks) == 1 && p.Tasks[0].TodoID == "" {
+					own[""] = p.Tasks
+				}
+			}
+		}
+		by := own[""]
+		if len(own["mine"]) > 0 {
+			by, nothing = own["mine"], false
+		} else if len(named) > 0 {
+			by, nothing = named, foreign
+		}
+		mode := append(by, PlanTask{})[0].Permission // "" when no task is the to-do's
+		want := !nothing && len(by) < 2 && (mode == proto.ModeBypass || mode == "" && origin == "full")
+		if got, _ := s.autonomousPlanStagePermission(ctx, todo); (got == proto.ModeBypass) != want {
+			t.Fatalf("granted %q, want bypass %v: %+v, plans %+v and %+v", got, want, todo, s.tasks.plans["own"], s.tasks.plans["other"])
+		}
+	})
 }

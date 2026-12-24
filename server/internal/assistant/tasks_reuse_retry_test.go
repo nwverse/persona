@@ -22,6 +22,7 @@ type countingPlanHistoryStore struct {
 	Store        *repositorystore.Store
 	reads        atomic.Int64
 	bindingReads atomic.Int64
+	failBindings atomic.Bool
 }
 
 func (c *countingPlanHistoryStore) TaskPlansMadeSince(ctx context.Context, since time.Time) ([]db.TaskPlanRow, error) {
@@ -35,7 +36,9 @@ func (c *countingPlanHistoryStore) TaskPlansMadeSinceWindow(ctx context.Context,
 }
 
 func (c *countingPlanHistoryStore) StartedTaskPlansForTodo(ctx context.Context, todoID string) ([]db.TaskPlanRow, error) {
-	c.bindingReads.Add(1)
+	if c.bindingReads.Add(1); c.failBindings.Load() {
+		return nil, errors.New("started plans: read failed")
+	}
 	return c.Store.StartedTaskPlansForTodo(ctx, todoID)
 }
 

@@ -83,8 +83,7 @@ func TestRelayedRequestsShareTheHandler(t *testing.T) {
 	if body := get(first); !strings.Contains(body, `"title":"first"`) {
 		t.Fatalf("first service: %s", body)
 	}
-	kept := http.NewServeMux() // stands in for the handler: a func value cannot be compared
-	kept.Handle("/", b.httpH)
+	kept := &struct{ http.Handler }{b.httpH} // stands in for the handler: a func value cannot be compared
 	b.httpH = kept
 	get(first)
 	if b.httpH != http.Handler(kept) {
