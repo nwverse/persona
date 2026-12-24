@@ -390,8 +390,8 @@ func (s *Service) directionTodoOps() convpins.DirectionTodoOps {
 				_, rep := s.reporterOf(ctx, cur.Origin)
 				return cur.Supervision != nil, cur.DoneAt != nil, cur.Cancelled(), slices.ContainsFunc(cur.Agents, func(a TodoAgent) bool { return a.active() }), rep, ok
 			},
-			func(ctx context.Context, tid, dir string) error {
-				return s.superviseTodo(ctx, tid, dir, nil, 0, "plan")
+			func(ctx context.Context, tid, dir string) (bool, error) {
+				return s.superviseTodoGuarded(ctx, tid, dir, nil, 0, true, "plan")
 			},
 			func(ctx context.Context, tid string) {
 				if updated, ok := s.todoNow(tid); ok && updated.DoneAt == nil {
