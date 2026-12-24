@@ -63,6 +63,15 @@ function pointIn(range: Range, x: number, y: number): boolean {
   return [...range.getClientRects()].some((r) => x >= r.left - 2 && x <= r.right + 2 && y >= r.top - 2 && y <= r.bottom + 2);
 }
 
+/** How far down its table a tall table's header is while it stays at the top of the chat (ui/table-head.css), for words in
+ *  it: a mark is placed in the chat's content, where the header is at rest, or it would be left on a row as the chat scrolls. */
+function headMoved(range: Range): number {
+  const at = range.commonAncestorContainer;
+  const head = (at instanceof Element ? at : at.parentElement)?.closest("[data-tall-table] > table > thead");
+  const table = head?.parentElement;
+  return head && table ? head.getBoundingClientRect().top - table.getBoundingClientRect().top - table.clientTop : 0;
+}
+
 const DOT = 16;
 const FLASH_MS = 1400;
 const MAX_TRANSLATION_RUNES = 32_000; // POST /translate/message counts Unicode code points.
@@ -597,9 +606,10 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
       if (!range || range.collapsed || !el.contains(range.commonAncestorContainer)) continue;
       nextRanges.set(m.id, range);
       if (m.id === null && nativeHighlight) continue;
+      const moved = headMoved(range);
       const rects = Array.from(range.getClientRects?.() ?? [])
         .filter((r) => r.width > 0 && r.height > 0)
-        .map((r) => ({ x: Math.round(r.left - base.left + el.scrollLeft), y: Math.round(r.top - base.top + el.scrollTop), w: Math.round(r.width), h: Math.round(r.height) }));
+        .map((r) => ({ x: Math.round(r.left - base.left + el.scrollLeft), y: Math.round(r.top - moved - base.top + el.scrollTop), w: Math.round(r.width), h: Math.round(r.height) }));
       if (rects.length) out.push({ id: m.id, n: m.n, rects });
     }
     rangesNow.current = nextRanges;

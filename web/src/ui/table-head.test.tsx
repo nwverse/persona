@@ -120,6 +120,38 @@ describe("a tall table's header row", () => {
     delete (document.documentElement as { clientHeight?: number }).clientHeight;
   });
 
+  it("follows a fold that opens: the box it was in no longer scrolls, the chat around it does", () => {
+    const fold = document.createElement("div");
+    fold.setAttribute("data-fold-scroll", "");
+    chat.append(fold);
+    const { table, wrap } = render(fold);
+    height(chat, "clientHeight", 600);
+    laidOut(table, 1500, 120, table, fold);
+    expect(wrap.hasAttribute("data-tall-table")).toBe(true);
+    // Expand: the box grows to hold it all, and the table itself keeps its size
+    fold.removeAttribute("data-fold-scroll");
+    laidOut(table, 1500, 1560, fold, fold);
+    expect(wrap.hasAttribute("data-tall-table")).toBe(true);
+    // the chat is watched too: taller than the table now
+    laidOut(table, 1500, 1700, chat);
+    expect(wrap.hasAttribute("data-tall-table")).toBe(false);
+  });
+
+  it("does not read a table again, or one not laid out yet, when only the area's height changes", () => {
+    const { table, wrap } = render();
+    let reads = 0;
+    for (const [el, key] of [[table, "offsetHeight"], [table, "clientHeight"], [table, "offsetTop"], [table, "scrollWidth"], [table.tHead!, "offsetHeight"]] as const) {
+      Object.defineProperty(el, key, { configurable: true, get: () => { reads++; return 0; } });
+    }
+    height(chat, "clientHeight", 600);
+    const obs = FakeResize.all.find((o) => o.targets.includes(chat))!;
+    const areaReport = () => act(() => obs.report([{ target: chat } as unknown as ResizeObserverEntry], obs as unknown as ResizeObserver));
+    // a document's chunk off screen has had no report of its own: reading it would lay the chunk out
+    areaReport();
+    expect(reads).toBe(0);
+    expect(wrap.hasAttribute("data-tall-table")).toBe(false);
+  });
+
   it("adds no second header and nothing to a copied table", () => {
     const { table, wrap } = render();
     const before = tableHtml(table);
@@ -155,7 +187,7 @@ describe("table-head.css", () => {
       }
     }
     // only the keyframes are outside it
-    expect(css.slice(close + 1).trim()).toMatch(/^@keyframes md-table-head \{[^]*\}$/);
+    expect(css.slice(close + 1).trim()).toMatch(/^@keyframes md-table-head[^]*\}$/);
     expect(css.slice(close + 1)).not.toMatch(/animation|\.md-table/);
   });
 
@@ -170,6 +202,6 @@ describe("table-head.css", () => {
   it("stops under a sticky bar already at the top, and not in an exported image", () => {
     expect(css).toMatch(/view-timeline-inset:\s*var\(--sticky-top, 0px\) 0px;/);
     for (const rule of css.match(/^\s*\.md-table[^{]*>\s*table[^{]*\{/gm) ?? []) expect(rule).toContain(":not([data-export-sheet] *)");
-    expect(css.match(/^\s*\.md-table[^{]*>\s*table[^{]*\{/gm)).toHaveLength(2);
+    expect(css.match(/^\s*\.md-table[^{]*>\s*table[^{]*\{/gm)).toHaveLength(3);
   });
 });

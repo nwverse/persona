@@ -202,3 +202,67 @@ test("a table still streaming gets its header at the top once it outgrows the ch
     }, TABLE)).toEqual({ end: true, top: true });
   }
 });
+
+/** The middle of a header or body cell's first words, in the window. */
+function words(page: Page, cell: string) {
+  return page.locator(`${TABLE} ${cell}`).first().evaluate((el) => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const r = range.getClientRects()[0]!;
+    return { left: r.left + 1, right: r.right - 1, y: r.top + r.height / 2 };
+  });
+}
+
+test("a selection dragged up the table goes to the rows in view, and to the header only where it is at rest", async ({ openApp }) => {
+  const page = await openApp({ path: `/persona/${MAIN_ID}`, viewport: { width: 1280, height: 800 }, apiOverride: chat(`${filler(4)}\n\n${table(60)}\n\n${filler(30)}`) });
+  await page.locator(TABLE).waitFor();
+  const read = await settled(page, 900, (r) => r.headTop <= 0 && r.headTop > -2);
+  const drag = async (from: { left: number; y: number }, to: { left: number; y: number }) => {
+    await page.mouse.move(from.left, from.y);
+    await page.mouse.down();
+    await page.mouse.move(to.left, to.y, { steps: 8 });
+    const text = await page.evaluate(() => getSelection()!.toString());
+    await page.mouse.up();
+    return text;
+  };
+  const chatTop = await page.evaluate(() => document.querySelector("[data-chat-scroll]")!.getBoundingClientRect().top);
+  const x = (await words(page, "th")).left + 20;
+  // up to the pinned header's middle, from a row well below it
+  const text = await drag({ left: x, y: chatTop + 400 }, { left: x, y: chatTop + read.headTop + read.headHeight / 2 });
+  expect(text).toContain("Service ");
+  expect(text).not.toContain(HEAD[1]);
+  expect(text).not.toMatch(/Service 1\b/);
+
+  await page.evaluate(() => getSelection()!.removeAllRanges());
+  await settled(page, -120, (r) => r.headTop > 100);
+  const head = await words(page, "th");
+  const row = await words(page, "tbody tr:nth-child(2) td");
+  const whole = await drag({ left: row.right, y: row.y }, { left: head.left, y: head.y });
+  expect(whole).toContain(HEAD[1]);
+  expect(whole).toMatch(/Service 1\b/);
+});
+
+test("a comment on the header's words is marked where the header is at rest, not on the row it was over", async ({ openApp }) => {
+  const page = await openApp({ path: `/persona/${MAIN_ID}`, viewport: { width: 1280, height: 800 }, apiOverride: chat(`${filler(4)}\n\n${table(60)}\n\n${filler(30)}`) });
+  await page.locator(TABLE).waitFor();
+  await settled(page, 900, (r) => r.headTop <= 0 && r.headTop > -2);
+  const head = await words(page, "th:nth-child(2)");
+  await page.mouse.move(head.left, head.y);
+  await page.mouse.down();
+  await page.mouse.move(head.right, head.y, { steps: 8 });
+  await page.mouse.up();
+  const bar = page.locator("[data-comment-bar]");
+  await bar.getByRole("textbox").click();
+  await page.keyboard.type("Which checks?");
+  await bar.getByRole("button", { name: "Save comment", exact: true }).click();
+  const pin = page.locator('[data-comment-pin="1"]');
+  await expect(pin).toBeAttached();
+  // from the table's top edge, in the chat's content
+  const place = () => pin.evaluate((el, selector) => el.getBoundingClientRect().top - document.querySelector(selector)!.getBoundingClientRect().top, TABLE);
+  await expect.poll(async () => Math.abs(await place()) < 40).toBe(true);
+  // and still there when the marks are measured again, further down
+  await at(page, 1300);
+  await page.setViewportSize({ width: 1279, height: 790 });
+  await at(page, 1300);
+  expect(Math.abs(await place())).toBeLessThan(40);
+});
