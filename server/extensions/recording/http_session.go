@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/extensions/recording/docwriter"
 	"github.com/nwverse/persona/server/extensions/recording/livealgo"
 	"github.com/nwverse/persona/server/extensions/recording/materialalgo"
+	matwire "github.com/nwverse/persona/server/extensions/recording/materialalgo/wire"
 	"github.com/nwverse/persona/server/extensions/recording/meetingprompts"
 	"github.com/nwverse/persona/server/extensions/recording/meetingroom"
 	"github.com/nwverse/persona/server/extensions/recording/sessionport"
@@ -978,15 +979,26 @@ func (a *recordingAPI) handleJustMe(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusConflict, "meeting_ended", "the meeting has ended")
 		return
 	}
-	snap := a.app.readCompanionPolicy(r.Context(), id)
+	snap, err := a.app.readCompanionPolicy(r.Context(), id)
+	if err != nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "policy_unavailable", "could not verify private question policy")
+		return
+	}
 	if !privateAskEnabledFromPolicy(snap) {
 		writeAPIError(w, http.StatusForbidden, "private_ask_disabled", "private questions during meetings are turned off in Settings")
 		return
 	}
 	ref := parsePrivateAskRef(raw)
 	mode := privateAskModeFromPolicy(snap)
-	if mode == privateAskModeDirect && (a.app.sessions != nil || a.app.rooms == nil) {
+	// Negotiate direct answers explicitly: only clients announcing accept_direct=true against a Manager
+	// announcing PrivateAskSupported + direct mode enter the direct pipeline. Existing iOS/older Web clients
+	// keep the legacy main-chat response shape with required conversation coordinates.
+	if ref.AcceptDirect && mode == privateAskModeDirect && (a.app.sessions != nil || a.app.rooms == nil) {
 		a.handleJustMeDirect(w, r, id, state, msg, ref, snap)
+		return
+	}
+	if a.app.rooms == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "unavailable", "main chat is unavailable")
 		return
 	}
 	imgs := make([]meetingroom.Image, len(msg.Images))
@@ -1003,11 +1015,17 @@ func (a *recordingAPI) handleJustMe(w http.ResponseWriter, r *http.Request) {
 		writeSendError(w, err)
 		return
 	}
+	var conv *docwriter.SessionRef
+	if res.Machine != "" && res.Session != "" {
+		conv = &docwriter.SessionRef{MachineID: matwire.MachineID(res.Machine), SessionID: matwire.SessionID(res.Session)}
+	}
 	pa := docwriter.PrivateAsk{
 		ID:               strings.ToLower(strings.TrimSpace(msg.ID)),
 		Question:         strings.TrimSpace(msg.Text),
 		Mode:             privateAskModeMainChat,
 		State:            "answered",
+		Conversation:     conv,
+		ClientMsgID:      res.ClientMsgID,
 		RefExplanationID: ref.RefExplanationID,
 		RefTerm:          ref.RefTerm,
 		RefAt:            ref.RefAt,

@@ -15,7 +15,7 @@ vi.hoisted(() => {
   };
 });
 
-import { isLookMode, look, LOOK_NAMES, runningNow, setLook } from "./looks";
+import { isExtensionPageGroupId, isLookMode, look, LOOK_NAMES, runningNow, setLook } from "./looks";
 
 const machines: Machine[] = [
   { id: "machine-on", name: "Online", online: true },
@@ -78,5 +78,15 @@ describe("runningNow", () => {
     ];
     const { live } = splitAgentSessions(all, machines);
     expect(runningNow(live, machines).map((s) => s.session_id)).toEqual(["working", "idle", "waits"]);
+  });
+});
+
+describe("isExtensionPageGroupId", () => {
+  it("keeps only non-empty extension-owned group ids and excludes top-level and user u: groups (#40459)", () => {
+    expect(isExtensionPageGroupId("")).toBe(false);
+    expect(isExtensionPageGroupId("u:1")).toBe(false);
+    expect(isExtensionPageGroupId("u:work")).toBe(false);
+    expect(isExtensionPageGroupId("ext:mail")).toBe(true);
+    expect(isExtensionPageGroupId("lark")).toBe(true);
   });
 });

@@ -418,6 +418,10 @@ func (c *Component) composeEnforceCore(
 	panicked = false
 
 	if c.actionLedger != nil && actionID != "" {
+		var warnings []string
+		if res.Adopted() {
+			warnings = res.PreSendWarnings()
+		}
 		callRec := outboundreceipt.NewModelCallRecord(
 			res.ModelCalled(),
 			res.ModelName(),
@@ -427,7 +431,7 @@ func (c *Component) composeEnforceCore(
 			mapCoreCallOutcome(res),
 			outboundreceipt.HashPayload(res.CandidateText()),
 			mapCoreAirlockOutcome(res),
-			res.PreSendWarnings()...,
+			warnings...,
 		)
 		c.actionLedger.RecordModelCall(actionID, callRec)
 		if res.ModelCalled() {
@@ -453,6 +457,169 @@ func (c *Component) composeEnforceCore(
 	}
 	emit(FunnelStageFailed, WithFunnelReason(failReason), WithFunnelFindings(len(res.GuardCodes()), sanitizeFunnelCodes(res.GuardCodes())), WithFunnelLatencyMS(res.LatencyMS()))
 	return freezeCoreResult(pendingID, actionID, env, res, hasExplicitIntent)
+}
+
+func (c *Component) allowLegacyShadowHook() bool {
+	return c != nil && c.hook != nil && (c.legacyHookFallback || c.host == nil)
+}
+
+func (c *Component) checkShadowEligibility(
+	pendingID, actionID string,
+	env visiblewrite.Envelope,
+	req AsyncPublishRequest,
+) (FrozenPublishResult, bool) {
+	channel := env.Channel().String()
+	origin := env.Origin().String()
+	hasExplicitIntent := reqHasExplicitIntent(req)
+	if req.Verbatim() || req.UserEdited() {
+		elig := outboundreceipt.EligibilitySkippedOther
+		skipReason := FunnelReasonOwnerAuthored
+		if req.Verbatim() {
+			elig = outboundreceipt.EligibilitySkippedVerbatim
+			skipReason = FunnelReasonUnknown
+		}
+		if c.actionLedger != nil && actionID != "" {
+			c.actionLedger.UpdateEligibility(actionID, channel, origin, outboundreceipt.AudienceExternalHuman, false, elig)
+		}
+		c.RecordComposeSkipped(req, skipReason)
+		res := freezeHookBaseline(pendingID, env, newComposeOutcome(outboundcompose.OutcomeSkippedIneligible, outboundcompose.FallbackNone, nil, 0), nil, nil)
+		res.actionToken = actionID
+		return res, false
+	}
+	if !hasExplicitIntent {
+		if eligible, reason := outboundcompose.CheckEligibility(env, req.Verbatim(), req.UserEdited()); !eligible {
+			if c.actionLedger != nil && actionID != "" {
+				c.actionLedger.UpdateEligibility(actionID, channel, origin, outboundreceipt.AudienceExternalHuman, false, outboundreceipt.EligibilitySkippedOther)
+			}
+			c.RecordComposeSkipped(req, mapEligibilitySkipReason(reason))
+			res := freezeHookBaseline(pendingID, env, newComposeOutcome(outboundcompose.OutcomeSkippedIneligible, outboundcompose.FallbackNone, nil, 0), nil, nil)
+			res.actionToken = actionID
+			return res, false
+		}
+	}
+	return FrozenPublishResult{}, true
+}
+
+func (c *Component) dispatchShadow(
+	runCtx context.Context,
+	pendingID string,
+	env visiblewrite.Envelope,
+	pack outboundcompose.ContextPack,
+	req AsyncPublishRequest,
+) FrozenPublishResult {
+	actionID := cmp.Or(req.eventID, pendingID)
+	// Evaluate verbatim / user-edited / trivial-draft eligibility BEFORE model lookup so
+	// ineligible shadow drafts never misreport skipped_no_model or invoke fallback hooks.
+	if ineligibleRes, ok := c.checkShadowEligibility(pendingID, actionID, env, req); !ok {
+		return ineligibleRes
+	}
+	if completer := c.resolveCoreCompleter(runCtx); completer != nil {
+		return c.composeShadowCore(runCtx, pendingID, env, pack, req, completer)
+	}
+	if c.allowLegacyShadowHook() {
+		c.runModeBridge(runCtx)
+		prep := visiblewrite.PrepareEnvelope(env)
+		wireReq := buildMessageEnforceRequest(env, prep, pack)
+		ran, skipReason, count, providers, latency, timedOut := c.hook.prepareMessageShadow(runCtx, wireReq)
+		c.recordHookPrepareShadowFunnel(env.Channel().String(), env.Origin().String(), req.identity, req.eventID, ran, skipReason, count, providers, latency, timedOut)
+		res := freezeDirectBaseline(pendingID, env)
+		res.actionToken = actionID
+		return res
+	}
+	if c.actionLedger != nil && actionID != "" {
+		c.actionLedger.UpdateEligibility(actionID, env.Channel().String(), env.Origin().String(), outboundreceipt.AudienceExternalHuman, false, outboundreceipt.EligibilitySkippedNoModel)
+	}
+	c.RecordComposeSkipped(req, FunnelReasonNoProvider)
+	res := freezeDirectBaseline(pendingID, env)
+	res.actionToken = actionID
+	return res
+}
+
+func (c *Component) composeShadowCore(
+	runCtx context.Context,
+	pendingID string,
+	env visiblewrite.Envelope,
+	pack outboundcompose.ContextPack,
+	req AsyncPublishRequest,
+	completer outboundcompose.Completer,
+) FrozenPublishResult {
+	channel := env.Channel().String()
+	origin := env.Origin().String()
+	actionID := cmp.Or(req.eventID, pendingID)
+	emit := func(stage string, extra ...FunnelOption) {
+		opts := []FunnelOption{
+			WithFunnelEventID(req.eventID),
+			WithFunnelChannel(channel),
+			WithFunnelOrigin(origin),
+			WithFunnelIdentity(req.identity),
+			WithFunnelMode(FunnelModeShadow),
+		}
+		c.RecordFunnelEvent(NewFunnelEvent(FunnelCheckerCompose, stage, append(opts, extra...)...))
+	}
+	freezeShadowBaseline := func(oc composeOutcome) FrozenPublishResult {
+		res := freezeHookBaseline(pendingID, env, oc, nil, nil)
+		res.actionToken = actionID
+		return res
+	}
+
+	// Breaker isolation (aligned with doc shadow): NEVER call AllowPaidGeneration or ReleaseProbe
+	// in ModeShadow so shadow never steals or wedges a ModeEnforce HalfOpen probe slot.
+	if c.actionLedger != nil && c.actionLedger.BreakerState() != outboundreceipt.BreakerClosed {
+		if actionID != "" {
+			c.actionLedger.UpdateEligibility(actionID, channel, origin, outboundreceipt.AudienceExternalHuman, false, outboundreceipt.EligibilitySkippedBreakerOpen)
+		}
+		emit(FunnelStageSkipped, WithFunnelReason(FunnelReasonUnavailable))
+		return freezeShadowBaseline(newComposeOutcome(outboundcompose.OutcomeFallbackCircuitOpen, outboundcompose.FallbackCircuitOpen, nil, 0))
+	}
+
+	nowFn := c.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	intent := buildEffectiveCoreIntent(req, env, pack)
+
+	if c.actionLedger != nil && actionID != "" {
+		c.actionLedger.UpdateEligibility(actionID, channel, origin, outboundreceipt.AudienceExternalHuman, false, outboundreceipt.EligibilityEligible)
+	}
+	res := outboundcompose.CoreCompose(runCtx, completer, intent, env, pack, req.deadline, nowFn)
+
+	if c.actionLedger != nil && actionID != "" {
+		var warnings []string
+		if res.Adopted() {
+			warnings = res.PreSendWarnings()
+		}
+		callRec := outboundreceipt.NewModelCallRecord(
+			res.ModelCalled(),
+			res.ModelName(),
+			res.InputTokens(),
+			res.OutputTokens(),
+			res.LatencyMS(),
+			mapCoreCallOutcome(res),
+			outboundreceipt.HashPayload(res.CandidateText()),
+			mapCoreAirlockOutcome(res),
+			warnings...,
+		)
+		c.actionLedger.RecordShadowModelCall(actionID, callRec)
+	}
+
+	if res.ModelCalled() {
+		emit(FunnelStageInvoked, WithFunnelLatencyMS(res.LatencyMS()))
+	}
+	if res.Adopted() {
+		emit(FunnelStageApplied, WithFunnelLatencyMS(res.LatencyMS()))
+	} else {
+		failReason := FunnelReasonProviderError
+		switch res.Fallback() {
+		case outboundcompose.FallbackTimeout:
+			failReason = FunnelReasonTimeout
+		case outboundcompose.FallbackGuard, outboundcompose.FallbackLengthBudget:
+			failReason = FunnelReasonAirlockRejected
+		case outboundcompose.FallbackEmptyOutput:
+			failReason = FunnelReasonEmptyCandidate
+		}
+		emit(FunnelStageFailed, WithFunnelReason(failReason), WithFunnelFindings(len(res.GuardCodes()), sanitizeFunnelCodes(res.GuardCodes())), WithFunnelLatencyMS(res.LatencyMS()))
+	}
+	return freezeShadowBaseline(newComposeOutcome(res.Outcome(), res.Fallback(), res.GuardCodes(), res.LatencyMS()))
 }
 
 func buildEffectiveCoreIntent(req AsyncPublishRequest, env visiblewrite.Envelope, pack outboundcompose.ContextPack) outboundcompose.OutboundIntent {
@@ -588,17 +755,22 @@ func freezeCoreResult(pendingID, eventID string, env visiblewrite.Envelope, res 
 	}
 	frozenEnv := cloneEnvelope(env, pendingID, finalText)
 	oc := newComposeOutcome(res.Outcome(), res.Fallback(), res.GuardCodes(), res.LatencyMS())
+	var warnings []string
+	if res.Adopted() {
+		warnings = res.PreSendWarnings()
+	}
 	return FrozenPublishResult{
 		pendingActionID:        pendingID,
 		actionToken:            eventID,
 		finalText:              finalText,
 		baselineText:           baseline,
+		adopted:                res.Adopted(),
 		composed:               res.Adopted() && finalText != baseline,
 		usedBaseline:           !res.Adopted() || finalText == baseline,
 		degraded:               res.Degraded(),
 		degradedExplicitIntent: res.Degraded() && hasExplicitIntent,
 		candidateHash:          outboundreceipt.HashPayload(res.CandidateText()),
-		preSendWarnings:        res.PreSendWarnings(),
+		preSendWarnings:        warnings,
 		rendererVersion:        rendererVer,
 		canonicalPayloadHash:   visiblewrite.CanonicalPayloadHash(frozenEnv),
 		outcome:                oc,

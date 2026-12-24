@@ -11,6 +11,7 @@
 import type { TaskDetailRow, TaskSummary } from "../features/tasks/types";
 import type { CoreTaskWait } from "./task-wait-wire";
 import type { TodoWait, TodoWaitKind } from "./todo-wait-wire";
+import { sessionKey } from "./child-sessions";
 import { sameManager } from "./manager-choice";
 import type { Todo, TodoAgent } from "./todos";
 import type { Session } from "./types";
@@ -218,7 +219,7 @@ export function withLinkedAgents(todos: readonly Todo[], sessions: Iterable<Link
         if (!id) return;
         const rows = target.get(id) ?? new Map<string, LinkSession>();
         target.set(id, rows);
-        const key = `${s.machine_id}/${s.session_id}`;
+        const key = sessionKey(s.machine_id, s.session_id);
         if (!rows.has(key)) rows.set(key, s);
       };
       for (const s of sessions) {

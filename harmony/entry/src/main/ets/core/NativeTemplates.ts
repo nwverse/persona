@@ -93,7 +93,12 @@ export interface ActiveTerminalAgentInput {
   readonly machineGroup?: string;
   readonly machineManager?: string;
   readonly paneId?: string;
+  readonly paneSource?: string;
   readonly source?: string;
+  readonly spaceKind?: string;
+  readonly host?: string;
+  readonly sourceKind?: string;
+  readonly sourceInstanceId?: string;
   readonly state?: string;
   readonly status?: string;
   readonly hiddenByDirectory?: boolean;
@@ -746,6 +751,45 @@ function machineRefKey(id: string, group?: string, manager?: string): string {
   return (group || '') + '|' + (manager || '') + '|' + id;
 }
 
+/**
+ * Resolves where a session was opened, matching `server/internal/sessionorigin.Of` and
+ * Harmony's `agentPaneSource`:
+ * 1. Explicit `pane_source` from the session-list summary wins when present.
+ * 2. Desktop markers (`space_kind === 'codex_app'`, `host` in paseo/cindy/t3code, or native Orca
+ *    chat `source_kind === 'runtime' && source_instance_id === 'orca'`) take precedence even when
+ *    a row also carries a terminal or botmux pane.
+ * 3. Explicit `source` (if already projected by a caller) is honored next.
+ * 4. Otherwise derive from `pane_id`: `botmux:*` -> `'feishu'`, any other non-empty pane -> `'terminal'`.
+ */
+export function resolveActiveAgentOrigin(session: ActiveTerminalAgentInput): string {
+  const paneSource = (session.paneSource || '').trim().toLowerCase();
+  if (paneSource) return paneSource;
+
+  const spaceKind = (session.spaceKind || '').trim().toLowerCase();
+  const host = (session.host || '').trim().toLowerCase();
+  const sourceKind = (session.sourceKind || '').trim().toLowerCase();
+  const sourceInstanceId = (session.sourceInstanceId || '').trim().toLowerCase();
+  if (
+    spaceKind === 'codex_app' ||
+    host === 'paseo' ||
+    host === 'cindy' ||
+    host === 't3code' ||
+    (sourceKind === 'runtime' && sourceInstanceId === 'orca')
+  ) {
+    return 'desktop';
+  }
+
+  const explicitSource = (session.source || '').trim().toLowerCase();
+  if (explicitSource) return explicitSource;
+
+  const pane = (session.paneId || '').trim();
+  if (!pane) return 'unknown';
+  const marker = pane.indexOf(':');
+  const paneHost = marker < 0 ? '' : pane.slice(0, marker).toLowerCase();
+  if (paneHost === 'botmux') return 'feishu';
+  return 'terminal';
+}
+
 export function isRunningTerminalAgent(
   session: ActiveTerminalAgentInput,
   onlineMachineKeys: ReadonlySet<string>,
@@ -755,8 +799,7 @@ export function isRunningTerminalAgent(
     return false;
   }
   const hasPane = !!(session.paneId && session.paneId.trim());
-  const isTerminalSource = session.source ? session.source === 'terminal' : hasPane;
-  if (!isTerminalSource || !hasPane) return false;
+  if (!hasPane || resolveActiveAgentOrigin(session) !== 'terminal') return false;
   const state = (session.state || '').trim().toLowerCase();
   const status = (session.status || '').trim().toLowerCase();
   if (state === 'offline' || state === 'unknown' || status === 'offline' || status === 'unknown') {
