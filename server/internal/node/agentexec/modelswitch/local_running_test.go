@@ -34,3 +34,21 @@ func TestLocalLauncherConfigDirectoryIsUnknownUnlessRegistered(t *testing.T) {
 		t.Fatalf("dir = %q, known %v, want the registered one", dir, known)
 	}
 }
+
+// A registered model, in the record or in its arguments, is what the program runs: a switch needs none picked. Without
+// one, what the script runs cannot be seen.
+func TestLocalLauncherSwitchNeedsNoModelWhenOneIsRegistered(t *testing.T) {
+	for _, c := range []struct {
+		l    proto.ManagedLauncher
+		want bool
+	}{
+		{proto.ManagedLauncher{Local: true, Model: "opus"}, true},
+		{proto.ManagedLauncher{Local: true, Args: []string{"--model=opus"}}, true},
+		{proto.ManagedLauncher{Local: true, Args: []string{"--verbose"}}, false},
+		{proto.ManagedLauncher{Model: "opus"}, false},
+	} {
+		if got := modelswitch.LocalNamesModel(c.l); got != c.want {
+			t.Errorf("LocalNamesModel(%+v) = %v", c.l, got)
+		}
+	}
+}

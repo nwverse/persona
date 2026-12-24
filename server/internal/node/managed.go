@@ -558,7 +558,7 @@ type launcherEnvResponse struct {
 func (resp *launcherEnvResponse) claudeArgs(args []string, nodeDir string, warn func(string)) ([]string, error) {
 	launcherArgs := nodekit.LauncherArgsBesidePromptFile(runtime.GOOS, nodeDir, resp.Args, args)
 	if resp.Local {
-		return claudePowerShellArgs(context.Background(), nodeDir, resp.localClaudeArgv(args, launcherArgs))
+		return resp.localClaudeArgv(args, launcherArgs), nil // no --settings of Persona's, as a shell launcher gets none
 	}
 	// Translate gateway tiers before assembling the command, then use the arguments Claude will actually see.
 	args = gatewayModelArgsFor(args, resp.Env, resp.DisableOneMillionSuffix, warn)

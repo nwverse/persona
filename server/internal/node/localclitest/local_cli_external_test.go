@@ -44,8 +44,14 @@ func TestMain(m *testing.M) {
 	}
 	for _, k := range []string{"PERSONA_HOME", "PERSONA_ASSISTANT", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ZDOTDIR",
 		"PERSONA_NODE_SESSION_DIR", "PERSONA_MODEL_SOURCE_HOSTS", "XDG_CONFIG_HOME", "TMUX", "TMUX_PANE", "HERDR_PANE_ID",
-		"HERDR_SOCKET_PATH", "HERDR_SESSION", "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL"} {
+		"HERDR_SOCKET_PATH", "HERDR_SESSION"} {
 		_ = os.Unsetenv(k)
+	}
+	// A developer's own Claude Code settings in the environment are not the fixture's.
+	for _, kv := range os.Environ() {
+		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "ANTHROPIC_") || strings.HasPrefix(k, "CLAUDE_") {
+			_ = os.Unsetenv(k)
+		}
 	}
 	os.Exit(m.Run())
 }
@@ -796,6 +802,73 @@ func TestLocalLauncherCheckNamesTheModelThatAnswered(t *testing.T) {
 		if res.OK != ok || !ok && (!strings.Contains(res.Error, "claude-opus-9-20261201") || !strings.Contains(res.Error, model)) {
 			t.Fatalf("%q: %+v", model, res)
 		}
+	}
+}
+
+// A run uses more than one model, and a gateway may answer an alias with another vendor's: any of the run's models
+// satisfies the one asked for, and an alias answered by a model that is not Claude's names no family to compare.
+func TestLocalLauncherCheckReadsEveryModelThatAnswered(t *testing.T) {
+	name := names[0]
+	h := start(t, name, local(name))
+	write(t, filepath.Join(h.home, ".claude.json"), `{"hasCompletedOnboarding":true}`, 0o600)
+	answer := func(usage string) {
+		fakeexe.WriteMode(t, h.script, "#!/bin/sh\n"+
+			`echo '{"type":"result","subtype":"success","result":"ok","modelUsage":{`+usage+`}}'`+"\n", 0o700)
+	}
+	for _, c := range []struct {
+		usage, asked string
+		ok           bool
+	}{
+		{`"claude-haiku-4-5-20251001":{},"claude-opus-9":{}`, "opus", true},
+		{`"claude-haiku-4-5-20251001":{},"claude-opus-9":{}`, "claude-opus-9", true},
+		{`"claude-haiku-4-5-20251001":{},"claude-opus-9":{}`, "sonnet", false},
+		{`"glm-5":{}`, "opus", true},
+		{`"glm-5":{},"claude-haiku-4-5-20251001":{}`, "sonnet", true},
+		{`"glm-5":{}`, "claude-opus-9", false},
+	} {
+		answer(c.usage)
+		var res proto.LauncherCheck
+		h.call("launchers.check", map[string]any{"name": name, "model": c.asked}, &res)
+		if res.OK != c.ok {
+			t.Fatalf("%s answered by %s: %+v", c.asked, c.usage, res)
+		}
+	}
+}
+
+// A work session on a local launcher needs the registered program, not a claude on PATH.
+func TestLocalLauncherStartsWorkWithoutAClaudeOnPath(t *testing.T) {
+	name := names[0]
+	h := start(t, name, local(name))
+	if err := os.Remove(filepath.Join(h.home, "bin", "claude")); err != nil {
+		t.Fatal(err)
+	}
+	options := func() error {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		var res map[string]any
+		return h.manager.Call(ctx, "session.start.options", map[string]any{"name": name}, &res)
+	}
+	if err := options(); err != nil {
+		t.Fatalf("session.start.options: %v", err)
+	}
+	gone := local(name)
+	gone.Program, gone.Rev = "mycc-gone", "2"
+	h.register(gone)
+	if err := options(); err == nil || !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("a program that is not there: %v", err)
+	}
+}
+
+// What an unanswering program printed is quoted without its credentials.
+func TestLocalLauncherThatDoesNotAnswerKeepsItsSecrets(t *testing.T) {
+	const token = "sk-synthetic-4406-000111222333444555666777888999"
+	name := names[0]
+	h := start(t, name, local(name))
+	fakeexe.WriteMode(t, h.script, "#!/bin/sh\nIFS= read -r line\n"+
+		"echo 'error: export ANTHROPIC_AUTH_TOKEN="+token+"' >&2\nexit 3\n", 0o700)
+	_, err := h.send(name)
+	if err == nil || !strings.Contains(err.Error(), "error: export") || strings.Contains(err.Error(), token) {
+		t.Fatalf("err = %v", err)
 	}
 }
 

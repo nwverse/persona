@@ -73,7 +73,9 @@ func ranModel(reported, asked string) bool {
 	case "best", "opusplan", "default", "inherit":
 		return true
 	case "opus", "sonnet", "haiku", "fable":
-		return strings.Contains(strings.ToLower(reported), alias)
+		// A gateway may answer an alias with another vendor's model, which names no family to compare.
+		low := strings.ToLower(reported)
+		return strings.Contains(low, alias) || !strings.Contains(low, "claude")
 	}
 	if i := strings.LastIndexByte(reported, '-'); i > 0 && len(reported)-i == 9 && strings.Trim(reported[i+1:], "0123456789") == "" {
 		if proto.SameLauncherModel(reported[:i], asked) {
@@ -276,7 +278,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 	if agent == "claude" {
 		if r, ok := modelpool.ParseClaudeResult(text); ok {
 			isError := r.IsError()
-			res.Model, res.Answer = r.Model(), clipText(textfmt.StripTerminalEscapes(r.Result()), 200)
+			res.Model, res.Answer = r.Answered(func(m string) bool { return ranModel(m, o.model) }), clipText(textfmt.StripTerminalEscapes(r.Result()), 200)
 			if turn.on && r.Subtype() == "error_max_turns" {
 				// The model answered with a tool call, which the one turn allowed did not run: the request went through.
 				isError, res.Answer = false, ""

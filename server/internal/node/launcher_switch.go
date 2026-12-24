@@ -503,7 +503,7 @@ func (n *Node) switchModel(launcher, cwd, dir string, dirKnown bool) (string, bo
 				return "", true
 			}
 		}
-		return "", false
+		return "", modelswitch.LocalNamesModel(l)
 	}
 	if !dirKnown {
 		dir = n.defaultClaudeDir()

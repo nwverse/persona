@@ -2,6 +2,8 @@ package modelpool
 
 import (
 	"encoding/json"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/aiwire"
@@ -15,6 +17,7 @@ type ClaudeResult struct {
 	isError bool
 	bare    bool // an error whose result was empty: it says only its subtype
 	model   string
+	models  []string // every model the run used, sorted
 	millis  int
 	usage   aiwire.Usage
 }
@@ -26,6 +29,14 @@ func (r ClaudeResult) Bare() bool          { return r.bare }
 func (r ClaudeResult) Model() string       { return r.model }
 func (r ClaudeResult) Millis() int         { return r.millis }
 func (r ClaudeResult) Usage() aiwire.Usage { return r.usage }
+
+// Answered is the first of the run's models match accepts, else Model.
+func (r ClaudeResult) Answered(match func(string) bool) string {
+	if i := slices.IndexFunc(r.models, match); i >= 0 {
+		return r.models[i]
+	}
+	return r.model
+}
 
 // ParseClaudeResult reads the last JSON result line of a `claude -p --output-format json` answer. It tolerates banner
 // text, shell-integration escapes (#3412) and the verbose single-line event array (#24079).
@@ -97,7 +108,8 @@ func parseClaudeResultJSON(body string) (ClaudeResult, bool) {
 	if len(r.Usage) > 0 && json.Unmarshal(r.Usage, &usage) == nil {
 		c.usage = usage
 	}
-	for m := range r.ModelUsage {
+	c.models = slices.Sorted(maps.Keys(r.ModelUsage))
+	for _, m := range c.models {
 		if c.model == "" || len(m) > len(c.model) { // the main model; the small one is usually a prefix-free other name
 			c.model = m
 		}

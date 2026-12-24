@@ -905,7 +905,7 @@ func watchAssistantStderr(logger *log.Logger, p *assistantProc, stderr io.ReadCl
 			}
 		}
 		if strings.Contains(l, "rror") {
-			logger.Printf("assistant %s: %s", id[:8], l)
+			logger.Printf("assistant %s: %s", id[:8], redactSecrets(l))
 		}
 		if clean := strings.TrimSpace(ansiRe.ReplaceAllString(l, "")); clean != "" {
 			if tail = append(tail, clean); len(tail) > assistantStderrTail {
@@ -1061,7 +1061,7 @@ func (n *Node) awaitLocalLauncher(ctx context.Context, p *assistantProc, resume 
 	}
 	text := i18n.T(i18n.From(ctx), "node-assistant-start.local_no_answer", i18n.Args{"launcher": p.launcher})
 	if lines := p.stderrLines(); len(lines) > 0 {
-		text += " " + strings.Join(lines, " | ")
+		text += " " + redactSecrets(strings.Join(lines, " | "))
 	}
 	return refusal(assistantwire.CodeAssistantStartFailed, text, map[string]any{"launcher": p.launcher})
 }
