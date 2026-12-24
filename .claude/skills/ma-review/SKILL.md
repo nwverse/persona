@@ -67,8 +67,10 @@ Then use:
 - `docs/operations/pr-review-automation.md` for isolation and evidence mechanics, and
   `.claude/skills/pr-review-merge-loop/SKILL.md` for the existing watcher's entry point.
 
-This MA policy deliberately blocks **P0 and P1**. The existing watcher's P1-as-note behavior is not approval
-under this skill; do not change that watcher or silently fall back to its less restrictive severity policy.
+This MA policy deliberately blocks **P0 and P1**. The shipped `pr_watch.py` applies the same P0/P1 blocking
+policy, with automatic repair limited to P0 and local code/test P1 findings while architecture, admission
+and product P1 findings stop for the author or maintainers; its pass is still not a substitute for this
+skill's review evidence, so never fall back to a less restrictive severity policy.
 
 ## Extension-First admission: first fitting rung wins
 

@@ -1186,11 +1186,29 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 			}
 		}
 	}
-	if a.Kind == upReportDone {
-		readonly, err := s.readonlyStage(ctx, t.ID)
+	var doneWhen []string
+	if t.Supervision != nil {
+		doneWhen = t.Supervision.DoneWhen
+	}
+	reports, err := cleanCriterionReports(a.Criteria, doneWhen)
+	if err != nil {
+		return "", err
+	}
+	readonly, err := s.readonlyStage(ctx, t.ID)
+	if err != nil {
+		return "", err
+	}
+	var findings []investigationFinding
+	if a.Findings != nil {
+		if err := supervisequeue.AdmitInvestigationOptIn(a, readonly, t.Supervision != nil && t.Supervision.Investigation != nil); err != nil {
+			return "", err
+		}
+		findings, err = cleanInvestigationFindings(*a.Findings)
 		if err != nil {
 			return "", err
 		}
+	}
+	if a.Kind == upReportDone {
 		if err := gate.RequireReport(readonly && supervised, t.Supervision != nil && !t.Supervision.Investigation.unreportedEmpty(), a.Findings != nil); err != nil {
 			return "", err
 		}
@@ -1222,17 +1240,6 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	}
 	if a.Watch != nil {
 		return s.parkAgentWatch(ctx, t, machine, session, *a.Watch, text, now)
-	}
-	reports, err := cleanCriterionReports(a.Criteria, t.Supervision.DoneWhen)
-	if err != nil {
-		return "", err
-	}
-	var findings []investigationFinding
-	if a.Findings != nil {
-		findings, err = cleanInvestigationFindings(*a.Findings)
-		if err != nil {
-			return "", err
-		}
 	}
 	allowed, retryAfter := s.upReports.AllowRetry(machine, session, now, reportLimit, reportWindow)
 	if !allowed {

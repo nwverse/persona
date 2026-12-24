@@ -26,7 +26,7 @@ type workStartOptions struct {
 
 func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, host string, configured, readCatalog bool) (workStartOptions, error) {
 	opts := workStartOptions{ModelMode: "default"}
-	if !validNodeLauncherName(name) {
+	if !validNodeLauncherName(name) && n.runtimeOf(name) == nil {
 		return opts, workStartRefused("work_launcher_unavailable", "Choose an available launcher on this computer.")
 	}
 	ctx = withStartHost(ctx, host)

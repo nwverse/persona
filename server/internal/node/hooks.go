@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -161,6 +160,9 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	}
 	if !req.ReportOnly && in.PermissionMode != "" {
 		n.followClaudeResumeMode(sid, in.PermissionMode, false) // herdr's restore resumes it in this mode (#18250)
+		if in.PermissionMode != proto.ModePlan {
+			n.clearPlanSelfEntered(sid)
+		}
 	}
 	n.rememberTranscript(in)
 	if !req.Resume { // the event was reported on the first attempt
@@ -174,7 +176,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			return preToolDecision("deny", reason), nil
 		}
 		if in.ToolName == "EnterPlanMode" {
-			n.preserveSessionPlanThen(sid, in.PermissionMode, proto.ModePlan)
+			n.enterPlanMode(sid, in.PermissionMode)
 		}
 		if name, ok := compat.PersonaMCPTool(in.ToolName); ok && !n.localToolVisibleThrough(ctx, n.canonicalAssistantSession(sid), name, toolfold.SOTAAuthority(name)) {
 			return preToolDecision("deny", i18n.Err("assistant-tool_visibility.refused").Error()), nil
@@ -285,7 +287,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 				return preToolDecision("deny", why), nil
 			}
 			// Its own 1Password CLI calls (op_gate.go, #17679), unless the owner turned the guard off on this machine
-			// (op_guard.go opGuardAllowed, #25340).
+			// (op_guard.go secgate.OpGuardAllowed, #25340).
 			if why := opBashVerdictOn(n.dir, c.Command); why != "" {
 				n.logf("refused a direct op call in Bash for %s: 1Password authorizes per process chain", in.SessionID)
 				return preToolDecision("deny", why), nil
@@ -334,11 +336,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		if isGuest, _, _, _, _ := n.guestSessionInfo(sid, in.Cwd); isGuest {
 			return permissionDecision(map[string]any{"behavior": "deny", "message": "Guest sessions cannot change permission mode."}), nil
 		}
-		var p struct {
-			Plan string `json:"plan"`
-		}
-		_ = json.Unmarshal(in.ToolInput, &p)
-		ix.Kind, ix.Plan, ix.PlanThen = proto.IxPlan, p.Plan, n.exitPlanThen(sid)
+		n.prepareExitPlan(sid, in.ToolInput, &ix)
 		// The terminal's own dialog may decide the plan while the card still waits (the card is not always
 		// withdrawn then): the footer is watched from now, until the card is answered.
 		ctx, answered, stop := n.decided.Watch(ctx, in)
@@ -359,28 +357,12 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		}
 		stopWatch()
 		if !*res.Approve {
-			msg := res.ReceiptMessage
-			if msg == "" {
-				// Older manager: keep the legacy composition; current managers send the unified actor-attributed receipt.
-				msg = "用户在手机上打回了这个计划。"
-				if strings.TrimSpace(res.Feedback) != "" {
-					msg += "修改意见：" + res.Feedback
-				}
-			}
-			return permissionDecision(map[string]any{"behavior": "deny", "message": msg}), nil
+			return permissionDecision(map[string]any{"behavior": "deny", "message": secgate.PlanDenyMessage(res)}), nil
 		}
 		n.receipts.Save(ix, res, hooks.PermissionScope(in), hooks.PermissionKey(in))
-		mode := secgate.ResolvedPlanAfterMode(ix.PlanThen, res.Mode, proto.ModeBypass, n.isDispatchReadonly(sid))
-		if n.peer != nil && res.ModeActor != nil {
-			_ = n.peer.Notify(proto.EventModeSet, proto.ModeSetEvent{SessionID: sid, From: in.PermissionMode, To: mode, Actor: res.ModeActor})
-		}
-		var input map[string]any
-		_ = json.Unmarshal(in.ToolInput, &input)
+		mode := n.resolvePlanApproval(sid, in.PermissionMode, ix, res, false)
 		// A bare allow does not close the plan dialog; it needs updatedInput plus a setMode update (2.1.310).
-		return permissionDecision(map[string]any{
-			"behavior": "allow", "updatedInput": input,
-			"updatedPermissions": []any{map[string]any{"type": "setMode", "mode": mode, "destination": "session"}},
-		}), nil
+		return permissionDecision(secgate.PlanAllowDecision(in.ToolInput, mode)), nil
 
 	case in.HookEventName == "PermissionRequest" && in.ToolName == "AskUserQuestion":
 		if !hooks.QuestionInteraction(in, &ix) {
@@ -420,6 +402,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		}
 		var input map[string]any
 		_ = json.Unmarshal(in.ToolInput, &input)
+		n.clearPlanSelfEntered(sid)
 		n.receipts.Save(ix, res, hooks.PermissionScope(in), hooks.PermissionKey(in))
 		input["answers"] = res.Answers
 		return permissionDecision(map[string]any{"behavior": "allow", "updatedInput": input}), nil
@@ -433,7 +416,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		foldMeta := compat.IsFoldMetaTool(in.ToolName)
 		foldInner, foldArgs, foldOK := compat.FoldInnerCall(in.ToolName, toolInput)
 		ix.Kind, ix.Summary = proto.IxPermission, toolSummary(in.ToolName, toolInput)
-		ix.LoopPathsVerified, ix.ReadPathsVerified = secgate.ReadPaths(in.ToolName, toolInput, in.Cwd, ix.Cwd)
+		ix.LoopPathsVerified, ix.ReadPathsVerified, ix.ExternalReadVerified = secgate.ReadPathsWithDispatch(in.ToolName, toolInput, in.Cwd, ix.Cwd, n.isDispatchReadonly(sid), n.dispatchReadonlyClassifier(ctx, sid, nil))
 		ix.WorkspaceWriteVerified = !foldMeta && !n.isDispatchReadonly(sid) && ix.Cwd == in.Cwd && secgate.WorkspaceWrite(in.PermissionMode, in.ToolName, toolInput, in.Cwd)
 		if foldOK {
 			ix.ToolName = compat.FoldCanonicalName(in.ToolName, toolInput)
@@ -544,6 +527,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		if !assistant { // Claude may not take it: its safety checks keep their dialog (allowwatch.go, #3752)
 			n.watchAllow(sid, n.allowPane(req, sid))
 		}
+		n.clearPlanSelfEntered(sid)
 		n.receipts.Save(ix, res, hooks.PermissionScope(in), hooks.PermissionKey(in))
 		return permissionDecision(d), nil
 	}
