@@ -5,6 +5,7 @@ import en from "../src/i18n/locales/en/public-review.json";
 import zh from "../src/i18n/locales/zh-Hans/public-review.json";
 import ja from "../src/i18n/locales/ja/public-review.json";
 import { resolveInviteToken } from "./api";
+import { markFocus, restoreFocus } from "./focus";
 import {
   applyQuoteHighlights,
   extractSelectionQuote,
@@ -262,6 +263,8 @@ function allThreads(state: ReviewViewerState): CommentThreadNode[] {
 function render(state: ReviewViewerState) {
   if (!root) return;
   const panelScroll = root.querySelector<HTMLElement>(".review-panel-body")?.scrollTop ?? 0;
+  // taken before anything is built: building the page moves the document's own nodes out of the old one
+  const focused = markFocus(root);
   const masthead = el("header", "review-masthead");
 
   if (state.phase === "ready" && state.review) {
@@ -388,6 +391,7 @@ function render(state: ReviewViewerState) {
       nodes.push(renderFloatingCount(state));
     }
     root.replaceChildren(...nodes);
+    restoreFocus(root, focused);
     document.documentElement.classList.toggle("review-sheet-open", sheetOpen);
 
     const panelKey = `${state.activeSection ?? ""}|${overviewOpen}`;
@@ -481,6 +485,7 @@ function render(state: ReviewViewerState) {
   }
 
   root.replaceChildren(masthead, box, el("footer", "review-footer", t("public-review.footer_note")));
+  restoreFocus(root, focused);
 }
 
 /** Who you are on this page: your name and the invite it came with, and where to change it (a light popover). */

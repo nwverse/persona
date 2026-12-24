@@ -1,0 +1,252 @@
+package integration_test
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant"
+	g "github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
+	w "github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compaction"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+func TestPhase1ConversationDirectionNotesPolicyAndProgress(t *testing.T) {
+	ctx := t.Context()
+	st := newMemTodoStore()
+	seedProfileRaw(t, st, "main-0001", nil)
+	side := idleAssistant("side-0001")
+	side.Title = "Release prep"
+	archived := idleAssistant("arch-0001")
+	archived.Archived = true
+	noPolicy := idleAssistant("nopol-0001")
+	noPolicy.SourceKind = proto.SourceRuntime
+	noPolicy.Capabilities = &proto.SessionCapabilities{Send: true}
+	worker := codingAgent("work-0001", proto.StatusIdle)
+
+	svc, _ := newHandoffService(t, st, idleAssistant("main-0001"), side, archived, noPolicy, worker)
+
+	// 1. PUT notes & auto-review-policy lazily materialize a conversation-only record for an eligible non-main conversation
+	//    without promoting it into assistant.leaders or pinning it.
+	putNotes := func(id, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPut, g.Root+"/directions/"+id+"/notes", strings.NewReader(body))
+		svc.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := putNotes("arch-0001", `{"notes":"x"}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("archived conversation notes PUT = %d, want 404 (%s)", rec.Code, rec.Body)
+	}
+	if rec := putNotes("nopol-0001", `{"notes":"x"}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("runtime-without-policy conversation notes PUT = %d, want 404 (%s)", rec.Code, rec.Body)
+	}
+	if rec := putNotes("main-0001", `{"notes":"x"}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("main conversation notes PUT = %d, want 404 (%s)", rec.Code, rec.Body)
+	}
+	rec := putNotes("side-0001", `{"notes":"Always verify canary metrics before rollout."}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ordinary conversation notes PUT = %d: %s", rec.Code, rec.Body)
+	}
+	var notesResp struct {
+		Notes   string     `json:"notes"`
+		NotesAt *time.Time `json:"notes_at"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &notesResp); err != nil || notesResp.Notes != "Always verify canary metrics before rollout." || notesResp.NotesAt == nil {
+		t.Fatalf("unexpected notes response: %s (%v)", rec.Body, err)
+	}
+
+	// Auto-review policy works on the same ordinary conversation without adding it to leaders.
+	policyRec := httptest.NewRecorder()
+	policyReq := httptest.NewRequest(http.MethodPut, g.Root+"/directions/side-0001/auto-review-policy", strings.NewReader(`{"auto_review_policy":"before_leader"}`))
+	svc.ServeHTTP(policyRec, policyReq)
+	if policyRec.Code != http.StatusOK {
+		t.Fatalf("ordinary conversation auto-review-policy PUT = %d: %s", policyRec.Code, policyRec.Body)
+	}
+	if saved := g.Read[assistant.Settings](t, st, settings.ProfileKey); len(saved.PinnedConversations) != 0 {
+		t.Fatalf("notes/policy write unexpectedly pinned conversation: %+v", saved.PinnedConversations)
+	}
+
+	// 2. Saved notes are injected into the ordinary conversation's own role policy via SendParams when idle.
+	params, err := svc.SendParams(ctx, assistant.SendParams{MachineID: "mac", SessionID: "side-0001", Params: map[string]any{}})
+	if err != nil {
+		t.Fatalf("SendParams for noted ordinary conversation: %v", err)
+	}
+	instr, _ := params["supervision_instructions"].(string)
+	if !strings.Contains(instr, "Always verify canary metrics before rollout.") {
+		t.Fatalf("ordinary conversation policy missing saved notes: %q", instr)
+	}
+
+	// 3. Clearing notes restores the conversation cleanly.
+	if rec := putNotes("side-0001", `{"notes":""}`); rec.Code != http.StatusOK {
+		t.Fatalf("clear notes = %d: %s", rec.Code, rec.Body)
+	}
+	paramsAfterClear, err := svc.SendParams(ctx, assistant.SendParams{MachineID: "mac", SessionID: "side-0001", Params: map[string]any{}})
+	if err != nil {
+		t.Fatalf("SendParams after clearing notes: %v", err)
+	}
+	if got, _ := paramsAfterClear["supervision_instructions"].(string); strings.Contains(got, "canary metrics") {
+		t.Fatalf("cleared notes still present in policy: %q", got)
+	}
+
+	// 4. Ordinary non-main conversation can report goal-level progress via leader_progress; main and ineligible cannot.
+	progArgs := json.RawMessage(`{"reached":"Canary green","doing":"Preparing phased rollout","links":["https://example.com/pull/42"]}`)
+	res := svc.Tool(ctx, assistant.ToolCall{Name: "leader_progress", MachineID: "mac", SessionID: "side-0001", Arguments: progArgs})
+	if res.IsError {
+		t.Fatalf("ordinary conversation leader_progress failed: %+v", res)
+	}
+	mainRes := svc.Tool(ctx, assistant.ToolCall{Name: "leader_progress", MachineID: "mac", SessionID: "main-0001", Arguments: progArgs})
+	if !mainRes.IsError {
+		t.Fatalf("main conversation should not report direction progress: %+v", mainRes)
+	}
+	archRes := svc.Tool(ctx, assistant.ToolCall{Name: "leader_progress", MachineID: "mac", SessionID: "arch-0001", Arguments: progArgs})
+	if !archRes.IsError {
+		t.Fatalf("archived conversation should not report direction progress: %+v", archRes)
+	}
+	var dirBook map[string]struct {
+		Notes            string                  `json:"notes"`
+		AutoReviewPolicy w.AutoReviewPolicy      `json:"auto_review_policy"`
+		Progress         *w.LeaderProgressSnapshot `json:"progress"`
+		ConversationOnly bool                    `json:"conversation_only"`
+	}
+	if _, err := st.Setting(ctx, settings.DirectionsKey, &dirBook); err != nil {
+		t.Fatalf("read directions book: %v", err)
+	}
+	entry, ok := dirBook["side-0001"]
+	if !ok || !entry.ConversationOnly || entry.AutoReviewPolicy != w.AutoReviewPolicyBeforeLeader || entry.Progress == nil || entry.Progress.Reached != "Canary green" {
+		t.Fatalf("persisted conversation-only direction record mismatch: %+v", entry)
+	}
+}
+
+func TestPhase1TransferAndPinnedConversationProtection(t *testing.T) {
+	ctx := t.Context()
+	st := newMemTodoStore()
+	seedProfileRaw(t, st, "main-0001", nil)
+	now := time.Now().UTC()
+
+	sideA := idleAssistant("side-a-0001")
+	sideA.Title = "Checkout flow"
+	sideB := idleAssistant("side-b-0002")
+	sideB.Title = "Payments reliability"
+	archived := idleAssistant("arch-0003")
+	archived.Archived = true
+	noPolicy := idleAssistant("nopol-0004")
+	noPolicy.SourceKind = proto.SourceRuntime
+	noPolicy.Capabilities = &proto.SessionCapabilities{Send: true}
+	worker := codingAgent("agent-0001", proto.StatusIdle)
+
+	st.todos["todo_phase1"] = db.TodoRow{ID: "todo_phase1", Title: "Fix checkout retry", Origin: "main-0001", CreatedAt: now, UpdatedAt: now}
+	st.agents = append(st.agents, db.TodoAgentRow{TodoID: "todo_phase1", MachineID: "mac", SessionID: "agent-0001", Title: "Fix checkout retry", Cwd: "/code/app", Agent: "claude", LinkedAt: now})
+	st.sups["todo_phase1"] = db.TodoSupervisionRow{TodoID: "todo_phase1", Supervisor: "main-0001", SupervisorSource: "plan", UpdatedAt: now}
+
+	svc, _ := newHandoffService(t, st, idleAssistant("main-0001"), sideA, sideB, archived, noPolicy, worker)
+
+	// 1. Main transfers an open task to ordinary conversation side-a-0001 via agent_transfer.
+	tr1 := svc.Tool(ctx, assistant.ToolCall{
+		Name: "agent_transfer", MachineID: "mac", SessionID: "main-0001",
+		Arguments: json.RawMessage(`{"machine":"mac","session_id":"agent-0001","supervisor":"side-a-0001"}`),
+	})
+	if tr1.IsError {
+		t.Fatalf("main -> ordinary conversation transfer failed: %+v", tr1)
+	}
+	if got := st.sups["todo_phase1"].Supervisor; got != "side-a-0001" {
+		t.Fatalf("supervisor after main->sideA = %q, want side-a-0001", got)
+	}
+
+	// 2. Ordinary conversation side-a-0001 hands off its own supervised task to side-b-0002.
+	tr2 := svc.Tool(ctx, assistant.ToolCall{
+		Name: "agent_transfer", MachineID: "mac", SessionID: "side-a-0001",
+		Arguments: json.RawMessage(`{"machine":"mac","session_id":"agent-0001","supervisor":"side-b-0002"}`),
+	})
+	if tr2.IsError {
+		t.Fatalf("sideA -> sideB own-task transfer failed: %+v", tr2)
+	}
+	if got := st.sups["todo_phase1"].Supervisor; got != "side-b-0002" {
+		t.Fatalf("supervisor after sideA->sideB = %q, want side-b-0002", got)
+	}
+
+	// 3. side-a-0001 can no longer move a task now supervised by side-b-0002.
+	trRefused := svc.Tool(ctx, assistant.ToolCall{
+		Name: "agent_transfer", MachineID: "mac", SessionID: "side-a-0001",
+		Arguments: json.RawMessage(`{"machine":"mac","session_id":"agent-0001","supervisor":"main-0001"}`),
+	})
+	if !trRefused.IsError {
+		t.Fatalf("non-owning ordinary conversation transferred another conversation's task: %+v", trRefused)
+	}
+
+	// 4. Archived and no-policy targets are refused via HTTP supervisor route too.
+	for _, bad := range []string{"arch-0003", "nopol-0004"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, g.Root+"/agents/mac/agent-0001/supervisor", strings.NewReader(`{"supervisor":"`+bad+`"}`))
+		svc.ServeHTTP(rec, req)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("POST supervisor=%s returned %d, want 409 (%s)", bad, rec.Code, rec.Body)
+		}
+	}
+
+	// 5. Put task back under main and verify notes injection on TodoHandoff for an ordinary noted conversation.
+	recNotes := httptest.NewRecorder()
+	svc.ServeHTTP(recNotes, httptest.NewRequest(http.MethodPut, g.Root+"/directions/side-b-0002/notes", strings.NewReader(`{"notes":"Check idempotency keys on every retry."}`)))
+	if recNotes.Code != http.StatusOK {
+		t.Fatalf("PUT notes side-b-0002 = %d: %s", recNotes.Code, recNotes.Body)
+	}
+	handoff, err := svc.TodoHandoff(ctx, assistant.TodoHandoff{TodoID: "todo_phase1", MachineID: "mac", Cwd: "/code/app", Agent: "claude", Text: "Run retry tests", New: true})
+	if err != nil || !strings.Contains(handoff.Text, "Check idempotency keys on every retry.") {
+		t.Fatalf("TodoHandoff did not inject ordinary conversation notes: err=%v text=%q", err, handoff.Text)
+	}
+
+	// 6. Pinning grants delete protection (en/zh-Hans/ja), long compaction profile, and node keep retention.
+	pinStore := new(g.Store)
+	seed(t, pinStore, assistant.Settings{})
+	pinSvc, pinHost := manager(pinStore)
+	edit(t, pinSvc, "POST", pin, true)
+	if got := pinSvc.Context(ctx, assistant.ContextParams{MachineID: "mac", SessionID: g.Other}).CompactProfile; got != compaction.Delivery() {
+		t.Fatalf("pinned conversation compaction profile = %q, want %q", got, compaction.Delivery())
+	}
+	if got := pinSvc.Context(ctx, assistant.ContextParams{MachineID: "mac", SessionID: second}).CompactProfile; got != compaction.Discussion() {
+		t.Fatalf("unpinned ordinary conversation compaction profile = %q, want %q", got, compaction.Discussion())
+	}
+	pinHost.mu.Lock()
+	var kept []string
+	if pinHost.profile != nil {
+		for _, ref := range pinHost.profile.Keep {
+			kept = append(kept, ref.SessionID)
+		}
+	}
+	pinHost.mu.Unlock()
+	if !slices.Contains(kept, g.Other) {
+		t.Fatalf("pinned conversation %s missing from keptSessions profile.Keep: %v", g.Other, kept)
+	}
+
+	// Verify delete refusal returns conversation_protected with localized unpin guidance in en/zh-Hans/ja.
+	for _, tc := range []struct {
+		lang i18n.Lang
+		want string
+	}{
+		{i18n.En, "Unpin"},
+		{i18n.ZhHans, "取消置顶"},
+		{i18n.Ja, "ピン留めを解除"},
+	} {
+		if msg := i18n.T(tc.lang, "assistant-conversation_delete.pinned_protected"); !strings.Contains(msg, tc.want) {
+			t.Fatalf("%s pinned_protected i18n = %q, want %q", tc.lang, msg, tc.want)
+		}
+	}
+	recDel := httptest.NewRecorder()
+	pinSvc.ServeHTTP(recDel, httptest.NewRequest(http.MethodDelete, chat, strings.NewReader(`{"machine_id":"mac"}`)))
+	var body struct{ Code, Error string }
+	_ = json.Unmarshal(recDel.Body.Bytes(), &body)
+	if recDel.Code != http.StatusBadRequest || body.Code != "conversation_protected" || !strings.Contains(body.Error, "Unpin") {
+		t.Fatalf("delete pinned = %d %s (want conversation_protected)", recDel.Code, recDel.Body)
+	}
+
+	// Unpinning allows deleting the conversation normally.
+	edit(t, pinSvc, "DELETE", pin, true)
+	new(g.Trace).Do(t, pinSvc, "DELETE", chat, `{"machine_id":"mac"}`, 200)
+}

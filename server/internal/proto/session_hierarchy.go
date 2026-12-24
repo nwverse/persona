@@ -784,6 +784,22 @@ func SessionNamesID(row Session, id string) bool {
 	return slices.Contains(row.Aliases(), id)
 }
 
+// UniqueSessionNamed resolves an exact ID or alias on its original machine.
+// Multiple different sessions claiming the same name are inconclusive.
+func UniqueSessionNamed(rows []Session, machine, id string) (Session, bool) {
+	var found Session
+	for _, row := range rows {
+		if row.MachineID != machine || row.SessionID == "" || !SessionNamesID(row, id) {
+			continue
+		}
+		if found.SessionID != "" && found.SessionID != row.SessionID {
+			return Session{}, false
+		}
+		found = row
+	}
+	return found, found.SessionID != ""
+}
+
 // Aliases are the other session ids the row's conversation is known by on its machine (SessionHierarchy.Aliases);
 // nil when none. Shared with the row's other copies: not to be changed.
 func (s *Session) Aliases() []string {
