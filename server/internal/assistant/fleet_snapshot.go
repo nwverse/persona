@@ -46,7 +46,7 @@ func (s *Service) seedFleetSessionViews(ctx context.Context) {
 	needTodos := !r.got && r.links == nil && r.completed == nil && r.quiet == nil && r.originWork == nil
 	r.mu.RUnlock()
 	if needTodos {
-		if _, err := s.loadTodoInventory(ctx); err == nil {
+		if err := s.ensureTodosLoaded(ctx); err == nil {
 			if report := s.loadedTodoReport(); report != nil {
 				r.mu.Lock()
 				if !r.got {
