@@ -38,7 +38,7 @@ import { ago, sessionTitle, shortPath } from "./lib/format";
 import type { Session } from "./lib/types";
 import { useTabLookup } from "./lib/tab-lookup";
 import { ConnectionPill } from "./views/ConnectionPill";
-import { EdgeAuthBanner } from "./views/EdgeAuthBanner";
+import { watchEdgeAuthPreservation } from "./lib/edge-auth-notice";
 import { NARROW, useKeyboardFrame, useMedia } from "./lib/viewport";
 import { usePhoneNavMode } from "./lib/phone-nav";
 import { connect, disconnect, getState, reset, subscribe, type State, useHubUnreachable, useStore } from "./lib/store";
@@ -528,6 +528,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   const route = useRoute();
   // an error report's breadcrumb: the kind of page only (its name), never the ids or the query in its address
   useEffect(() => navigationCrumb(route.name), [route.name]);
+  useEffect(() => watchEdgeAuthPreservation(), []);
   const conn = useStore((s) => s.conn);
   const readOnlySession = useStore((s) => s.readOnlySession);
   const readOnlyExpiresAt = useStore((s) => s.readOnlyExpiresAt);
@@ -1057,7 +1058,6 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
             </Button>
           </div>
         )}
-        <EdgeAuthBanner />
         {/* a narrow screen has no sidebar on screen: what a module keeps live away from its page is a strip over it (#20622) */}
         {narrow && <ShellLive place="top" />}
         <Collapse open={conn !== "online" && loaded && !offline} lazy unclipped className="shrink-0">
