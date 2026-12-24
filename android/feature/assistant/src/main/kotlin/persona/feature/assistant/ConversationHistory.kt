@@ -77,7 +77,7 @@ internal class ConversationHistory(private val management: AssistantManagement?,
 
     /** The archived conversations to show: the last read, less deleted tombstones, restoring ones, and open ones. */
     fun shownArchived(open: Set<SessionKey>): List<Session> =
-        archived.orEmpty().filter { !it.deleted && it.key !in deleted && it.key !in restoring && it.key !in open }
+        archived.orEmpty().filter { !it.deleted && !it.isSideChat && it.key !in deleted && it.key !in restoring && it.key !in open }
 
     /** [sessions] with the titles renamed here. */
     fun titled(sessions: List<Session>): List<Session> =
@@ -161,7 +161,7 @@ internal class ConversationHistory(private val management: AssistantManagement?,
         }
         val selected = activeTag
         if (selected != null && !repository.assistant.value.conversationTagFilters.customized &&
-            tagged(sessions).none { it.tags?.contains(selected) == true }) activeTag = null
+            tagged(sessions).none { !it.isSideChat && it.tags?.contains(selected) == true }) activeTag = null
     }
 
     private fun clearRemovedSelection(entries: List<String>?) {

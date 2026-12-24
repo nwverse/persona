@@ -15,6 +15,9 @@ func BashInspectionWithNodeProof(ix proto.Interaction, loopProven, readProven, e
 	if externalProven {
 		external = func(string, []string, string) (bool, bool) { return true, true }
 	}
-	inspection = !ix.OutwardWrite && ix.GatedCommand == nil && readonlycmd.SafeCardWithExternal(ix.ToolInput, ix.Cwd, loopProven, external)
+	// The node's readProven is the exact-input, filesystem-resolved proof for the
+	// execution cwd and any validated literal cd chain. The hub still parses the
+	// whole command; the proof only lets its lexical card scope propagate cd.
+	inspection = !ix.OutwardWrite && ix.GatedCommand == nil && readonlycmd.SafeCardWithNodeReadProof(ix.ToolInput, ix.Cwd, loopProven, external, readProven)
 	return inspection && readProven, inspection && !readProven, inspection && !readProven
 }
