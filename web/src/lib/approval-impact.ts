@@ -45,7 +45,15 @@ function commandImpact([program, ...args]: string[]): Impact {
     }
     const gitVerb = args[i];
     const flags = args.slice(i + 1);
-    if (gitVerb === "push") return "push";
+    if (gitVerb === "push") {
+      return flags.some((f, idx) => {
+        if (f === "--delete" || f === "-d") return true;
+        if (f.startsWith("-") && !f.startsWith("--") && f.slice(1).includes("d")) return true;
+        if (idx > 0 && ["-o", "--push-option", "--repo", "--receive-pack", "--exec"].includes(flags[idx - 1])) return false;
+        const ref = f.startsWith("+") ? f.slice(1) : f;
+        return ref.startsWith(":") && ref !== ":";
+      }) ? "irreversible" : "push";
+    }
     if (gitVerb === "send-email") return "send";
     if (configured) return "unknown";
     if (gitVerb === "status" && flags.every(a => /^(?:-s|-b|-sb|--short|--branch|--porcelain)$/.test(a))) return null;
@@ -92,14 +100,22 @@ export function literalShellCommands(source: string): string[][] | null {
   return commands;
 }
 
+const IMPACT_RANK: ApprovalImpact[] = [
+  "irreversible", "money", "in_person", "deploy", "publish", "push", "send", "external", "remote_read", "unknown",
+];
+
 function shellImpact(source: string): Impact {
   const normalized = source.replace(/^[ \t\n]+|[ \t\n]+$/g, "").replace(/\$\{IFS\}|\$IFS\b/g, " ");
   const commands = literalShellCommands(normalized);
   if (!commands) return "unknown";
+  let worst: Impact = null;
   for (const words of commands) {
     const impact = commandImpact(words);
-    if (impact) return impact;
+    if (impact && (worst === null || IMPACT_RANK.indexOf(impact) < IMPACT_RANK.indexOf(worst))) {
+      worst = impact;
+    }
   }
+  if (worst) return worst;
   return normalized !== source && source.includes("$") ? "unknown" : null;
 }
 

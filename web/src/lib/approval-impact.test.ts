@@ -19,6 +19,8 @@ describe("the effect of a tool approval", () => {
     ["sh -c 'custom-script'", "unknown"], ["tool-from-extension", "unknown"],
     ["ls $(custom-script)", "unknown"], ["ls; 'unfinished", "unknown"],
     ["cat <(custom-script)", "unknown"], ["npm test", "unknown"], ["", "unknown"],
+    ["git add a.go && git commit -m 'msg' && git push origin feat/x", "push"],
+    ["git add a.go && git commit -m 'msg'", "unknown"],
   ])("%s", (command, expected) => {
     expect(approvalImpact(card("Bash", { command }))).toBe(expected);
   });

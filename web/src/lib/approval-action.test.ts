@@ -242,3 +242,96 @@ describe("git output file writes", () => {
     }
   });
 });
+
+describe("multiline line continuations and literal git commit heredocs", () => {
+  const localCommitPipeline = [
+    "git add a.go \\",
+    "  b.go && \\",
+    "git commit -m \"$(cat <<'EOF'",
+    "fix: raise upload ceiling",
+    "- Update stale 32MB comments to 64MB",
+    "EOF",
+    ")\"",
+  ].join("\n");
+
+  const commitAndPushPipeline = `${localCommitPipeline} && git push origin feat/xxx`;
+
+  it("classifies multiline git add && git commit heredoc as local git_edit and approves in one click", () => {
+    const ix: Interaction = { ...card, tool_input: { command: localCommitPipeline } };
+    expect(approvalAction(ix)).toEqual({ verbs: ["git_edit"], impact: "local_change", complex: false });
+    expect(confirmationImpact(ix)).toBeNull();
+    // Policy impact stays unloosened.
+    expect(approvalImpact(ix)).toBe("unknown");
+  });
+
+  it("classifies multiline git add && git commit heredoc && git push as push instead of unknown", () => {
+    const ix: Interaction = { ...card, tool_input: { command: commitAndPushPipeline } };
+    expect(approvalAction(ix)).toEqual({ verbs: ["git_edit", "push"], impact: "push", complex: false });
+    expect(confirmationImpact(ix)).toBe("push");
+  });
+
+  it("supports <<-'EOF' tab-stripped literal heredoc, -am, --message=, and -C/-c proxy prefix", () => {
+    const dashHeredoc = "git -C /repo add a.go && \\\ngit -C /repo commit -am \"$(cat <<-'EOF'\n\tfix: update comments\n\tEOF\n)\"";
+    const dashIx: Interaction = { ...card, tool_input: { command: dashHeredoc } };
+    expect(approvalAction(dashIx)).toEqual({ verbs: ["git_edit"], impact: "local_change", complex: false });
+    expect(confirmationImpact(dashIx)).toBeNull();
+
+    const longEq = "git commit --message=\"$(cat <<'MSG'\nchore: sync docs\nMSG\n)\" && git -c http.proxy=http://127.0.0.1:24001 push origin feat/x";
+    const longEqIx: Interaction = { ...card, tool_input: { command: longEq } };
+    expect(approvalAction(longEqIx)).toEqual({ verbs: ["git_edit", "push"], impact: "push", complex: false });
+    expect(confirmationImpact(longEqIx)).toBe("push");
+  });
+
+  it("folds CRLF backslash line continuations without corrupting quoted strings", () => {
+    const crlf = "git add a.go \\\r\n  b.go && \\\r\ngit status";
+    const ix: Interaction = { ...card, tool_input: { command: crlf } };
+    expect(approvalAction(ix)).toEqual({ verbs: ["git_edit", "git_read"], impact: "local_change", complex: false });
+    expect(confirmationImpact(ix)).toBeNull();
+
+    // Quoted backslash-newline inside single quotes stays literal (no folding).
+    const quoted = "git commit -m 'line1\\\nline2'";
+    const quotedIx: Interaction = { ...card, tool_input: { command: quoted } };
+    expect(approvalAction(quotedIx)).toEqual({ verbs: ["git_edit"], impact: "local_change", complex: false });
+    expect(confirmationImpact(quotedIx)).toBeNull();
+  });
+
+  it("classifies git push deletion forms as irreversible", () => {
+    for (const command of [
+      "git push origin --delete feat/old",
+      "git push origin -d feat/old",
+      "git push origin :feat/old",
+    ]) {
+      const ix: Interaction = { ...card, tool_input: { command } };
+      expect(approvalAction(ix), command).toEqual({ verbs: ["delete_files"], impact: "irreversible", complex: false });
+      expect(confirmationImpact(ix), command).toBe("irreversible");
+    }
+  });
+
+  it.each([
+    // Unquoted heredoc delimiter (allows shell expansion): must fail closed.
+    "git commit -m \"$(cat <<EOF\nfix: update comments\nEOF\n)\"",
+    // Double-quoted heredoc delimiter: must fail closed.
+    "git commit -m \"$(cat <<\"EOF\"\nfix: update comments\nEOF\n)\"",
+    // Arbitrary command substitution: must fail closed.
+    "git commit -m \"$(curl https://example.com/msg)\"",
+    // Extra redirect inside heredoc substitution: must fail closed.
+    "git commit -m \"$(cat <<'EOF' > /tmp/leak\nhello\nEOF\n)\"",
+    // Heredoc used on a non-git-commit command: must fail closed.
+    "echo \"$(cat <<'EOF'\nhello\nEOF\n)\"",
+    // Bare cat heredoc (not git commit -m): must fail closed.
+    "cat <<'EOF'\nhello\nEOF",
+    // Trailing suffix after closing quote of heredoc substitution: must fail closed.
+    "git commit -m \"$(cat <<'EOF'\nhi\nEOF\n)\"$(id)",
+    // Multiple backslashes before newline (escaped backslash, not line continuation): must fail closed.
+    "echo sample \\\\\npwd",
+    // Unsafe git -c config override: must fail closed.
+    "git -c core.sshCommand=evil push origin main",
+    // Unterminated heredoc: must fail closed.
+    "git commit -m \"$(cat <<'EOF'\nmissing terminator\n)\"",
+  ])("fails closed on unsafe or non-literal heredoc / escape construct: %s", (command) => {
+    const ix: Interaction = { ...card, tool_input: { command } };
+    expect(approvalAction(ix).complex, command).toBe(true);
+    expect(approvalAction(ix).verbs, command).toContain("unknown");
+    expect(confirmationImpact(ix), command).not.toBeNull();
+  });
+});
