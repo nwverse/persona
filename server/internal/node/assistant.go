@@ -21,7 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
@@ -41,7 +40,6 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/transcript"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The assistant (the app's "Chat" tab) runs Claude Code headless — `<launcher> -p --input-format stream-json
@@ -2420,18 +2418,16 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 		}
 		p.printed()
 		var ev struct {
-			Type        string                   `json:"type"`
-			Subtype     string                   `json:"subtype"`
-			SessionID   string                   `json:"session_id"`
-			Tasks       json.RawMessage          `json:"tasks"`
-			Tools       []string                 `json:"tools"`
-			Version     string                   `json:"claude_code_version"`
-			Response    assistantControlResponse `json:"response"`
-			Command     string                   `json:"command_uuid"` // command_lifecycle: the user message it is about
-			State       string                   `json:"state"`        // and what became of it (assistant_queue.go)
-			ClientMsgID string                   `json:"client_msg_id"`
-			ModelLine   string                   `json:"model_line"`
-			Event       struct {
+			Type      string                   `json:"type"`
+			Subtype   string                   `json:"subtype"`
+			SessionID string                   `json:"session_id"`
+			Tasks     json.RawMessage          `json:"tasks"`
+			Tools     []string                 `json:"tools"`
+			Version   string                   `json:"claude_code_version"`
+			Response  assistantControlResponse `json:"response"`
+			Command   string                   `json:"command_uuid"` // command_lifecycle: the user message it is about
+			State     string                   `json:"state"`        // and what became of it (assistant_queue.go)
+			Event     struct {
 				Type  string `json:"type"`
 				Delta struct {
 					Type        string `json:"type"`
@@ -2484,6 +2480,8 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			// the bridge's notice that it runs claude -p instead (assistant_tui_bridge.go fallback) is no start: the
 			// print-mode command's own first line is, and one that exits before printing any fails the start as it
 			// would without the bridge
+		case ev.Type == "persona_input_delivery" || ev.Type == "persona_input_recovery_warning":
+			// Recovery can speak before the interactive or print-mode process starts.
 		default:
 			p.started()
 		}
@@ -2575,7 +2573,9 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 		case "control_response":
 			p.controlResponse(ev.Response)
 		case "persona_input_delivery":
-			n.reportTUIInput(p.id, devicewire.ModelInputReport{ClientMsgID: wireids.ClientMsgID(ev.ClientMsgID), ModelLine: ev.ModelLine, State: devicewire.ModelInputState(ev.State)})
+			n.scheduleTUIInputReports(p.id)
+		case "persona_input_recovery_warning":
+			n.warnTUIInputRecovery(p.id, p)
 		case "command_lifecycle":
 			if ev.State == "started" {
 				n.ttft.arm(p.id, time.Now(), ev.Command)

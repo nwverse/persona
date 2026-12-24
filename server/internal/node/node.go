@@ -315,6 +315,7 @@ type Node struct {
 	layouts             map[string]layout       // host kind -> space / slot names from its last snapshot
 	processes           assistant.Processes[*assistantProc]
 	exitErrors          map[string]assistantExitError     // unexpected mid-turn assistant exits (assistant_turn_failure.go)
+	tuiInputReportWake  chan string                       // coalesced by the durable input journal
 	assistantCategories map[string]sessionCategoriesState // session id -> last manager-attested categories (categories_env.go)
 	spare               *assistantProc                    // warm process waiting for the next new conversation
 
@@ -721,18 +722,19 @@ func New(version string, args ...any) (*Node, error) {
 		return nil, err
 	}
 	n := &Node{
-		Version: version,
-		bootAt:  time.Now().UTC(), // sessions started before this were the previous herdr server's (interrupted.go)
-		home:    home,
-		dir:     dir,
-		exe:     exe,
-		bin:     bin,
-		logger:  log.New(errreport.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
-		files:   map[string]*transcript.File{},
-		paths:   map[string]string{},
-		watches: map[string]*watch{},
-		agents:  map[string]host.Agent{},
-		panes:   map[string]string{},
+		Version:            version,
+		bootAt:             time.Now().UTC(), // sessions started before this were the previous herdr server's (interrupted.go)
+		home:               home,
+		dir:                dir,
+		exe:                exe,
+		bin:                bin,
+		logger:             log.New(errreport.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
+		tuiInputReportWake: make(chan string, 32),
+		files:              map[string]*transcript.File{},
+		paths:              map[string]string{},
+		watches:            map[string]*watch{},
+		agents:             map[string]host.Agent{},
+		panes:              map[string]string{},
 
 		metas:    map[string]quickMeta{},
 		bgScans:  map[string]*bgScan{},
@@ -1055,6 +1057,7 @@ func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
 		}
 	}()
 	go n.retryWorkerReports(ctx)
+	go n.retryTUIInputReports(ctx)
 	if n.spool != nil {
 		n.replayed = make(chan struct{})
 		go func() {

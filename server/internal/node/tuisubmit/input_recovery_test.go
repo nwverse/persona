@@ -51,7 +51,7 @@ func TestTUIInputRecoveryFences(t *testing.T) {
 		{ID: "second", Token: "token-second", Line: json.RawMessage(`{}`), Sent: time.Now()},
 	}
 	for _, in := range inputs {
-		if staged, err := j.stage(in, path, 41); !staged || err != nil {
+		if staged, err := j.stage(in, path, CaptureInputPane(41)); !staged || err != nil {
 			t.Fatalf("stage %s: %v, %v", in.ID, staged, err)
 		}
 		appendRows(queue(in))
@@ -63,17 +63,21 @@ func TestTUIInputRecoveryFences(t *testing.T) {
 		t.Fatal(err)
 	}
 	j = open()
-	if retry, _, err := j.recover(func(int) bool { return false }); len(retry) != 0 || err == nil {
-		t.Fatalf("the old pane can still read: retry %v, error %v", retry, err)
-	}
 	// The old process reads and combines both inputs just before it dies.
 	// The parent never received that event or persisted the consumption.
-	appendRows(map[string]any{"type": "queue-operation", "operation": "dequeue"},
-		map[string]any{"type": "user", "uuid": "merged", "message": map[string]any{"content": []map[string]string{
-			{"type": "text", "text": tuiDeliveryMarker(inputs[0].Token)},
-			{"type": "text", "text": tuiDeliveryMarker(inputs[1].Token)},
-		}}})
-	retry, outcomes, err := j.recover(func(int) bool { return true })
+	checks := 0
+	retry, outcomes, err := j.recover(t.Context(), func(InputPane) bool {
+		checks++
+		if checks == 1 {
+			return false
+		}
+		appendRows(map[string]any{"type": "queue-operation", "operation": "dequeue"},
+			map[string]any{"type": "user", "uuid": "merged", "message": map[string]any{"content": []map[string]string{
+				{"type": "text", "text": tuiDeliveryMarker(inputs[0].Token)},
+				{"type": "text", "text": tuiDeliveryMarker(inputs[1].Token)},
+			}}})
+		return true
+	})
 	if err != nil || len(retry) != 0 || len(outcomes) != 2 {
 		t.Fatalf("merged read: retry %v, outcomes %v, error %v", retry, outcomes, err)
 	}
@@ -109,16 +113,16 @@ func TestTUIInputRecoveryDoesNotSpendATryTwice(t *testing.T) {
 		t.Fatal(err)
 	}
 	in := tuiPendingInput{ID: "input", Token: "token", Line: json.RawMessage(`{}`), Sent: time.Now()}
-	if ok, err := j.stage(in, transcript, 41); !ok || err != nil {
+	if ok, err := j.stage(in, transcript, CaptureInputPane(41)); !ok || err != nil {
 		t.Fatalf("initial stage: %v, %v", ok, err)
 	}
 	appendQueue(in)
-	dead := func(int) bool { return true }
-	retry, _, err := j.recover(dead)
+	dead := func(InputPane) bool { return true }
+	retry, _, err := j.recover(t.Context(), dead)
 	if len(retry) != 1 || !retry[0].Retried || err != nil {
 		t.Fatalf("first restart: %v, %v", retry, err)
 	}
-	if ok, err := j.stage(retry[0], transcript, 42); !ok || err != nil {
+	if ok, err := j.stage(retry[0], transcript, CaptureInputPane(42)); !ok || err != nil {
 		t.Fatalf("stage replay: %v, %v", ok, err)
 	}
 	appendQueue(in)
@@ -130,7 +134,7 @@ func TestTUIInputRecoveryDoesNotSpendATryTwice(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer j.lock.Close()
-	retry, outcomes, err := j.recover(dead)
+	retry, outcomes, err := j.recover(t.Context(), dead)
 	if err != nil || len(retry) != 0 || len(outcomes) != 1 || outcomes[0].ID != in.ID || outcomes[0].Status != tuiInputUnconfirmed {
 		t.Fatalf("second restart: retry %v, outcomes %v, error %v", retry, outcomes, err)
 	}
@@ -160,7 +164,7 @@ func TestTUIInputRecoveryPreservesCancellationAndAmbiguity(t *testing.T) {
 			}
 			defer j.lock.Close()
 			in := tuiPendingInput{ID: "one", Token: "marker", Line: json.RawMessage(`{}`), Sent: time.Now()}
-			if ok, err := j.stage(in, path, 41); !ok || err != nil {
+			if ok, err := j.stage(in, path, CaptureInputPane(41)); !ok || err != nil {
 				t.Fatalf("stage: %v, %v", ok, err)
 			}
 			marker := tuiDeliveryMarker(in.Token)
@@ -180,7 +184,7 @@ func TestTUIInputRecoveryPreservesCancellationAndAmbiguity(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			retry, outcomes, err := j.recover(func(int) bool { return true })
+			retry, outcomes, err := j.recover(t.Context(), func(InputPane) bool { return true })
 			if err != nil || len(retry) != 0 || !slices.EqualFunc(outcomes, []tuiPendingInput{{Status: tc.want}}, func(a, b tuiPendingInput) bool {
 				return a.Status == b.Status
 			}) {

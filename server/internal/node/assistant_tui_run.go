@@ -20,20 +20,21 @@ func (b *tuiBridge) run(ctx context.Context, lines <-chan []byte, stdout io.Writ
 	defer cancel()
 	b.tr = tuisubmit.NewTranslator()
 	if b.spec.InputJournal != "" {
-		journal, err := tuisubmit.OpenInputJournal(b.spec.InputJournal)
-		if err != nil {
-			fmt.Fprintln(b.stderr, "assistant-tui: could not open the pending input journal:", err)
-			return 1
+		journal, replay, outcomes, err := tuisubmit.PrepareInputJournal(ctx, b.spec.InputJournal)
+		switch {
+		case err == nil:
+			defer journal.Close()
+			b.inputJournal, b.replayInputs = journal, replay
+			b.emitInputOutcomes(outcomes)
+			if journal.Quarantined() {
+				b.inputRecoveryWarning("preserved a damaged pending input journal")
+			}
+		case ctx.Err() == nil:
+			b.inputRecoveryWarning(err.Error())
 		}
-		defer journal.Close()
-		b.inputJournal = journal
-		replay, outcomes, err := journal.Recover()
-		if err != nil {
-			fmt.Fprintln(b.stderr, "assistant-tui: could not reconcile pending inputs:", err)
-			return 1
-		}
-		b.replayInputs = replay
-		b.emitInputOutcomes(outcomes)
+	}
+	if ctx.Err() != nil {
+		return 0
 	}
 	ready := make(chan error, 1)
 	go func() {
@@ -47,7 +48,9 @@ func (b *tuiBridge) run(ctx context.Context, lines <-chan []byte, stdout io.Writ
 		if err == nil && b.inputJournal != nil {
 			pid, pidErr := b.tmuxRun(ctx, "display-message", "-p", "-t", tuiPane, "#{pane_pid}")
 			if pidErr == nil {
-				_, _ = fmt.Sscan(pid, &b.inputPanePID)
+				var panePID int
+				_, _ = fmt.Sscan(pid, &panePID)
+				b.inputPane = tuisubmit.CaptureInputPane(panePID)
 			}
 		}
 		ready <- err
@@ -106,6 +109,11 @@ func (b *tuiBridge) run(ctx context.Context, lines <-chan []byte, stdout io.Writ
 			return 0
 		}
 	}
+}
+
+func (b *tuiBridge) inputRecoveryWarning(reason string) {
+	fmt.Fprintln(b.stderr, "assistant-tui: pending message recovery unavailable:", reason)
+	b.out.emit(map[string]any{"type": "persona_input_recovery_warning"})
 }
 
 // control answers a control request line (true), or says the line is a message (false). Before Claude Code is ready
@@ -221,7 +229,7 @@ func (b *tuiBridge) submitInput(ctx context.Context, line []byte, index int, ret
 			path = b.path
 		}
 		b.mu.Unlock()
-		marker, send, err := b.inputJournal.StageLine(line, path, b.inputPanePID, retry)
+		marker, send, err := b.inputJournal.StageLine(line, path, b.inputPane, retry)
 		if err != nil || !send {
 			return err
 		}

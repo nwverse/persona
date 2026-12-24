@@ -3,9 +3,11 @@ package tuisubmit
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -27,6 +29,8 @@ const (
 	tuiInputCancelled   = devicewire.ModelInputCancelled
 )
 
+const tuiRecoveryWait = time.Second
+
 type tuiPendingInput struct {
 	ID        string          `json:"id"`
 	Token     string          `json:"token"`
@@ -36,6 +40,8 @@ type tuiPendingInput struct {
 	Offset    int64           `json:"offset,omitempty"`
 	Anchor    [32]byte        `json:"anchor"`
 	PanePID   int             `json:"pane_pid,omitempty"`
+	PaneStart string          `json:"pane_start,omitempty"`
+	PaneBoot  string          `json:"pane_boot,omitempty"`
 	Retried   bool            `json:"retried,omitempty"`
 	Status    tuiInputStatus  `json:"status,omitempty"`
 	ModelLine string          `json:"model_line,omitempty"`
@@ -44,31 +50,87 @@ type tuiPendingInput struct {
 // A bridge holds the session lock for its lifetime. Its child must also be
 // gone before a replacement can conclude that the transcript stopped growing.
 type InputJournal struct {
-	mu     sync.Mutex
-	path   string
-	lock   *os.File
-	inputs []tuiPendingInput
+	mu          sync.Mutex
+	path        string
+	lock        *os.File
+	inputs      []tuiPendingInput
+	quarantined bool
 }
 
 func OpenInputJournal(path string) (*InputJournal, error) {
+	return OpenInputJournalContext(context.Background(), path)
+}
+
+func OpenInputJournalContext(ctx context.Context, path string) (*InputJournal, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
 	}
-	lock, err := lockTUIInputs(path + ".lock")
+	ctx, cancel := context.WithTimeout(ctx, 2*tuiRecoveryWait)
+	defer cancel()
+	lock, err := lockTUIInputs(ctx, path+".lock")
 	if err != nil {
 		return nil, err
 	}
 	j := &InputJournal{path: path, lock: lock}
-	data, err := os.ReadFile(path)
-	if err == nil {
-		err = json.Unmarshal(data, &j.inputs)
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := j.load(); err != nil {
 		_ = lock.Close()
 		return nil, err
 	}
 	return j, nil
 }
+
+// PrepareInputJournal leaves the bridge holding the journal only when it can
+// safely track new inputs. The bridge can start without recovery on error.
+func PrepareInputJournal(ctx context.Context, path string) (*InputJournal, [][]byte, []devicewire.ModelInputReport, error) {
+	j, err := OpenInputJournalContext(ctx, path)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	lines, outcomes, err := j.Recover(ctx)
+	if err != nil {
+		_ = j.Close()
+		return nil, nil, nil, err
+	}
+	return j, lines, outcomes, nil
+}
+
+func readTUIInputs(path string) ([]tuiPendingInput, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, errors.New("input journal is not a regular file")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var inputs []tuiPendingInput
+	if err := json.Unmarshal(data, &inputs); err != nil {
+		return nil, err
+	}
+	return inputs, nil
+}
+
+func (j *InputJournal) load() error {
+	inputs, err := readTUIInputs(j.path)
+	switch {
+	case err == nil:
+		j.inputs = inputs
+	case errors.Is(err, os.ErrNotExist):
+	default:
+		damaged := j.path + ".damaged-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		if err := os.Rename(j.path, damaged); err != nil {
+			return fmt.Errorf("preserve damaged input journal: %w", err)
+		}
+		j.quarantined = true
+		return secretkey.SyncDir(filepath.Dir(j.path))
+	}
+	return nil
+}
+
+func (j *InputJournal) Quarantined() bool { return j.quarantined }
 
 func writeTUIInputFile(path string, data []byte) error {
 	dir := filepath.Dir(path)
@@ -88,6 +150,7 @@ func writeTUIInputFile(path string, data []byte) error {
 }
 
 func (j *InputJournal) save(inputs []tuiPendingInput) error {
+	inputs = unacknowledgedInputs(j.path, inputs)
 	raw, err := json.Marshal(inputs)
 	if err != nil {
 		return err
@@ -111,13 +174,13 @@ func (j *InputJournal) stopped(in tuiPendingInput) bool {
 // stage takes the replay budget durably before the first keystroke. If the
 // process dies between this write and the paste, its successor leaves the
 // outcome unconfirmed.
-func (j *InputJournal) stage(in tuiPendingInput, path string, pid int) (bool, error) {
+func (j *InputJournal) stage(in tuiPendingInput, path string, pane InputPane) (bool, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.stopped(in) {
 		return false, nil
 	}
-	in.Path, in.PanePID = path, pid
+	in.Path, in.PanePID, in.PaneStart, in.PaneBoot = path, pane.pid, pane.start, pane.boot
 	in.Offset, in.Anchor = tuiTranscriptAnchor(path)
 	next := append([]tuiPendingInput(nil), j.inputs...)
 	for i, prior := range next {
@@ -130,22 +193,44 @@ func (j *InputJournal) stage(in tuiPendingInput, path string, pid int) (bool, er
 		next[i] = in
 		return true, j.save(next)
 	}
+	// Cleanup can remove the original row while an earlier recovery still
+	// holds a replay candidate. Only an existing pending row authorizes replay.
+	if in.Retried {
+		return false, nil
+	}
 	next = append(next, in)
 	return true, j.save(next)
 }
 
-func (j *InputJournal) recover(gone func(int) bool) ([]tuiPendingInput, []tuiPendingInput, error) {
+func (j *InputJournal) recover(ctx context.Context, gone func(InputPane) bool) ([]tuiPendingInput, []tuiPendingInput, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	wait, cancel := context.WithTimeout(ctx, tuiRecoveryWait)
+	defer cancel()
+	panes := make(map[InputPane]struct{})
+	for _, in := range j.inputs {
+		if in.Status == "" && in.PanePID > 1 && !j.stopped(in) {
+			panes[InputPane{pid: in.PanePID, start: in.PaneStart, boot: in.PaneBoot}] = struct{}{}
+		}
+	}
+	settled := waitTUIRecovery(wait, func() bool {
+		for pane := range panes {
+			if gone(pane) {
+				delete(panes, pane)
+			}
+		}
+		return len(panes) == 0
+	})
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	var retry, outcomes []tuiPendingInput
-	next := append([]tuiPendingInput(nil), j.inputs...)
-	changed := false
+	next := unacknowledgedInputs(j.path, append([]tuiPendingInput(nil), j.inputs...))
+	changed := len(next) != len(j.inputs)
 	for i, in := range next {
 		if in.Status == "" {
 			if j.stopped(in) {
 				in.Status = tuiInputCancelled
-			} else if in.PanePID > 1 && !gone(in.PanePID) {
-				return nil, nil, errors.New("the earlier Claude Code process may still be reading its queue")
 			} else {
 				read, cancelled, queued := in.inspect()
 				switch {
@@ -153,7 +238,7 @@ func (j *InputJournal) recover(gone func(int) bool) ([]tuiPendingInput, []tuiPen
 					in.Status, in.ModelLine = tuiInputRead, read
 				case cancelled:
 					in.Status = tuiInputCancelled
-				case queued && in.PanePID > 1 && !in.Retried:
+				case settled && queued && in.PanePID > 1 && !in.Retried:
 					in.Retried = true
 					retry = append(retry, in)
 					continue
@@ -170,6 +255,22 @@ func (j *InputJournal) recover(gone func(int) bool) ([]tuiPendingInput, []tuiPen
 		return retry, outcomes, j.save(next)
 	}
 	return retry, outcomes, nil
+}
+
+func waitTUIRecovery(ctx context.Context, ready func() bool) bool {
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		if ready() {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-tick.C:
+		}
+	}
+	return false
 }
 
 func tuiTranscriptAnchor(path string) (int64, [32]byte) {
@@ -340,7 +441,7 @@ func (j *InputJournal) Close() error { return j.lock.Close() }
 
 // StageLine persists the input and then tells the bridge what identity to put
 // in the prompt. Messages without an owner delivery ID pass through unchanged.
-func (j *InputJournal) StageLine(line []byte, path string, pid int, retry bool) (string, bool, error) {
+func (j *InputJournal) StageLine(line []byte, path string, pane InputPane, retry bool) (string, bool, error) {
 	var u struct {
 		ID   string    `json:"client_msg_id"`
 		UUID string    `json:"uuid"`
@@ -350,14 +451,14 @@ func (j *InputJournal) StageLine(line []byte, path string, pid int, retry bool) 
 		return "", true, nil
 	}
 	in := tuiPendingInput{ID: u.ID, Token: u.UUID, Line: line, Sent: u.Sent, Retried: retry}
-	send, err := j.stage(in, path, pid)
+	send, err := j.stage(in, path, pane)
 	return tuiDeliveryMarker(in.Token), send, err
 }
 
 // Recover checks the former pane's process and transcript before the bridge
 // starts another Claude. The caller stages each returned line before typing.
-func (j *InputJournal) Recover() ([][]byte, []devicewire.ModelInputReport, error) {
-	retry, outcomes, err := j.recover(tuiPaneProcessGone)
+func (j *InputJournal) Recover(ctx context.Context) ([][]byte, []devicewire.ModelInputReport, error) {
+	retry, outcomes, err := j.recover(ctx, tuiPaneProcessGone)
 	lines := make([][]byte, 0, len(retry))
 	for _, in := range retry {
 		lines = append(lines, in.Line)
@@ -369,25 +470,17 @@ func (j *InputJournal) Observe(line []byte) []devicewire.ModelInputReport {
 	return inputReports(j.observe(line))
 }
 
-func ReadInputReports(path string) ([]devicewire.ModelInputReport, bool) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, false
+func (in tuiPendingInput) report() devicewire.ModelInputReport {
+	return devicewire.ModelInputReport{
+		ClientMsgID: wireids.ClientMsgID(in.ID), State: in.Status, ModelLine: in.ModelLine,
 	}
-	var inputs []tuiPendingInput
-	if json.Unmarshal(raw, &inputs) != nil {
-		return nil, false
-	}
-	return inputReports(inputs), true
 }
 
 func inputReports(inputs []tuiPendingInput) []devicewire.ModelInputReport {
 	var out []devicewire.ModelInputReport
 	for _, in := range inputs {
 		if in.Status != "" {
-			out = append(out, devicewire.ModelInputReport{
-				ClientMsgID: wireids.ClientMsgID(in.ID), ModelLine: in.ModelLine, State: in.Status,
-			})
+			out = append(out, in.report())
 		}
 	}
 	return out

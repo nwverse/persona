@@ -1,0 +1,147 @@
+package tuisubmit
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/devicewire"
+)
+
+// ForEachInputJournal visits the session IDs with journal snapshots on disk.
+func ForEachInputJournal(ctx context.Context, dir string, visit func(string)) {
+	entries, _ := os.ReadDir(dir)
+	for _, file := range entries {
+		if ctx.Err() != nil {
+			return
+		}
+		if id, ok := strings.CutSuffix(file.Name(), ".json"); ok {
+			visit(id)
+		}
+	}
+}
+
+// RunInputReports uses one sender for the connection. Journal updates wake it
+// immediately, and the scan retries failures and wakes that did not fit.
+func RunInputReports(ctx context.Context, dir string, wake <-chan string, send func(context.Context, devicewire.ModelInputReport) error,
+	result func(string, bool, error)) {
+	flush := func(id string) {
+		notice, err := FlushInputReports(ctx, filepath.Join(dir, id+".json"), send)
+		if errors.Is(err, os.ErrNotExist) || ctx.Err() != nil {
+			err = nil
+		}
+		if notice || err != nil {
+			result(id, notice, err)
+		}
+	}
+	tick := time.NewTicker(30 * time.Second)
+	defer tick.Stop()
+	ForEachInputJournal(ctx, dir, flush)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case id := <-wake:
+			flush(id)
+		case <-tick.C:
+			ForEachInputJournal(ctx, dir, flush)
+		}
+	}
+}
+
+func readInputAcks(path string) ([]devicewire.ModelInputReport, error) {
+	raw, err := os.ReadFile(path + ".acks")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var acks []devicewire.ModelInputReport
+	err = json.Unmarshal(raw, &acks)
+	return acks, err
+}
+
+func writeInputAcks(path string, acks []devicewire.ModelInputReport) error {
+	raw, err := json.Marshal(acks)
+	if err != nil {
+		return err
+	}
+	return writeTUIInputFile(path+".acks", raw)
+}
+
+func unacknowledgedInputs(path string, inputs []tuiPendingInput) []tuiPendingInput {
+	acks, err := readInputAcks(path)
+	if len(acks) == 0 || err != nil {
+		return inputs
+	}
+	reported := make(map[devicewire.ModelInputReport]bool, len(acks))
+	for _, ack := range acks {
+		reported[ack] = true
+	}
+	return slices.DeleteFunc(inputs, func(in tuiPendingInput) bool {
+		return reported[in.report()]
+	})
+}
+
+// FlushInputReports records acknowledgements separately so a resident bridge
+// can own and write the journal without waiting on a network call. The report
+// lock also serializes sends across overlapping node connections.
+func FlushInputReports(ctx context.Context, path string, send func(context.Context, devicewire.ModelInputReport) error) (unconfirmed bool, err error) {
+	wait, cancel := context.WithTimeout(ctx, tuiRecoveryWait)
+	defer cancel()
+	lock, err := lockTUIInputs(wait, path+".report.lock")
+	if err != nil {
+		return false, err
+	}
+	defer lock.Close()
+	inputs, err := readTUIInputs(path)
+	if err != nil {
+		return false, err
+	}
+	acks, err := readInputAcks(path)
+	if err != nil {
+		return false, err
+	}
+	reports := inputReports(inputs)
+	active := make(map[devicewire.ModelInputReport]bool, len(reports))
+	for _, proof := range reports {
+		active[proof] = true
+	}
+	oldLen := len(acks)
+	acks = slices.DeleteFunc(acks, func(proof devicewire.ModelInputReport) bool {
+		if !active[proof] {
+			return true
+		}
+		delete(active, proof)
+		return false
+	})
+	if len(acks) != oldLen {
+		if err := writeInputAcks(path, acks); err != nil {
+			return false, err
+		}
+	}
+	for _, proof := range reports {
+		if !active[proof] || !proof.Valid() {
+			continue
+		}
+		call, cancel := context.WithTimeout(ctx, 8*time.Second)
+		err := send(call, proof)
+		cancel()
+		if err != nil {
+			return unconfirmed, err
+		}
+		acks = append(acks, proof)
+		if err := writeInputAcks(path, acks); err != nil {
+			return unconfirmed, err
+		}
+		delete(active, proof)
+		unconfirmed = unconfirmed || proof.State == devicewire.ModelInputUnconfirmed
+	}
+	return unconfirmed, nil
+}

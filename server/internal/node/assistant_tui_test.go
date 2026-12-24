@@ -75,7 +75,7 @@ func TestTUIQueuedOwnerMessagesSurviveReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := &tuiBridge{dir: dir, path: path, inputJournal: first, inputPanePID: 2_147_483_646}
+	old := &tuiBridge{dir: dir, path: path, inputJournal: first, inputPane: tuisubmit.CaptureInputPane(2_147_483_646)}
 	run(old, writeQueue, line("first", "first queued"), line("second", "second queued"))
 	if err := first.Close(); err != nil {
 		t.Fatal(err)
@@ -85,11 +85,11 @@ func TestTUIQueuedOwnerMessagesSurviveReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer replacement.Close()
-	replay, outcomes, err := replacement.Recover()
+	replay, outcomes, err := replacement.Recover(t.Context())
 	if err != nil || len(outcomes) != 0 {
 		t.Fatalf("recover: outcomes %v, error %v", outcomes, err)
 	}
-	next := &tuiBridge{dir: dir, path: path, inputJournal: replacement, inputPanePID: 43, replayInputs: replay}
+	next := &tuiBridge{dir: dir, path: path, inputJournal: replacement, inputPane: tuisubmit.CaptureInputPane(43), replayInputs: replay}
 	run(next, func(message string) error {
 		text, _, _ := strings.Cut(message, "\n\n<persona-context>\nPersona delivery reference:")
 		typed = append(typed, text)
@@ -202,6 +202,12 @@ func TestPrintModeStartNeverRunsTheBridge(t *testing.T) {
 
 // A failed interactive start explains itself, then hands input to print mode and inherits its output and status.
 func TestBridgeFallsBackToPrintModeVisibly(t *testing.T) {
+	testBridgePrintFallback(t, false)
+	t.Run("unavailable_journal", func(t *testing.T) { testBridgePrintFallback(t, true) })
+}
+
+func testBridgePrintFallback(t *testing.T, unavailableJournal bool) {
+	t.Helper()
 	dir := t.TempDir()
 	printer := filepath.Join(dir, "print")
 	// claude -p stand-in: echoes each line back and exits 7 when stdin ends
@@ -209,7 +215,11 @@ func TestBridgeFallsBackToPrintModeVisibly(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir) // no tmux
-	spec, _ := json.Marshal(tuiSpec{Session: "s1", Cwd: dir, TUI: []string{"claude"}, Print: []string{printer}})
+	config := tuiSpec{Session: "s1", Cwd: dir, TUI: []string{"claude"}, Print: []string{printer}}
+	if unavailableJournal {
+		config.InputJournal = filepath.Join(printer, "inputs.json") // The parent is a file.
+	}
+	spec, _ := json.Marshal(config)
 	in := string(spec) + "\n" + `{"type":"user","message":{"content":[{"type":"text","text":"hi"}]}}` + "\n"
 	r, w := io.Pipe()
 	out, errb := tuiTestOut{closeAt: "got ", closer: w}, tuiTestOut{} // stdin stays open while the start fails, as the node's does
@@ -220,6 +230,12 @@ func TestBridgeFallsBackToPrintModeVisibly(t *testing.T) {
 		t.Fatalf("status %d, stderr %s", status, errb.String())
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if unavailableJournal {
+		if len(lines) != 3 || !strings.Contains(lines[0], "persona_input_recovery_warning") {
+			t.Fatalf("expected one recovery warning before fallback: %q", lines)
+		}
+		lines = lines[1:]
+	}
 	if len(lines) != 2 || !strings.Contains(lines[0], tuiFallbackSubtype) || !strings.Contains(lines[0], "tmux is not installed") ||
 		lines[1] != `got {"type":"user","message":{"content":[{"type":"text","text":"hi"}]}}` {
 		t.Fatalf("output:\n%s", out.String())

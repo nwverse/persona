@@ -229,48 +229,40 @@ func (n *Node) recoverTUIInputsAfterConfig(ctx context.Context) {
 			return
 		}
 	}
-	entries, _ := os.ReadDir(filepath.Join(n.dir, "claude-inputs"))
-	for _, file := range entries {
-		if id, ok := strings.CutSuffix(file.Name(), ".json"); ok {
-			n.recoverTUIInputs(ctx, id)
-		}
-	}
+	tuisubmit.ForEachInputJournal(ctx, filepath.Join(n.dir, "claude-inputs"), func(id string) { n.recoverTUIInputs(ctx, id) })
 }
 
 func (n *Node) recoverTUIInputs(ctx context.Context, id string) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nodekit.StartContext(ctx)
 	path := n.tuiInputPath(id)
 	if path == "" || ctx.Err() != nil {
 		return
 	}
-	reports, ok := tuisubmit.ReadInputReports(path)
-	if !ok {
+	if _, err := os.Lstat(path); err != nil {
 		return
-	}
-	for _, proof := range reports {
-		n.reportTUIInput(id, proof)
 	}
 	st, known := n.state.get(id)
 	if !known || st.SegmentRetired || st.Visitor || st.Origin == originInbox || st.TaskID != "" ||
 		st.SupervisionInstructions != "" || st.SupervisionRole != "" {
 		return
 	}
-	j, err := tuisubmit.OpenInputJournal(path)
+	j, err := tuisubmit.OpenInputJournalContext(ctx, path)
 	if err != nil {
 		return // the resident bridge may still own it
 	}
 	if st.StopCause.UserStopped() {
 		_ = n.stopTUIInputs(id)
 	}
-	retry, outcomes, err := j.Recover()
+	retry, outcomes, err := j.Recover(ctx)
 	_ = j.Close()
 	if err != nil {
 		return
 	}
-	for _, in := range outcomes {
-		n.reportTUIInput(id, in)
+	if j.Quarantined() {
+		n.warnTUIInputRecovery(id, nil)
+	}
+	if len(outcomes) != 0 {
+		n.scheduleTUIInputReports(id)
 	}
 	if len(retry) == 0 {
 		return
@@ -290,16 +282,33 @@ func (n *Node) recoverTUIInputs(ctx context.Context, id string) {
 	}
 }
 
-func (n *Node) reportTUIInput(session string, proof devicewire.ModelInputReport) {
-	if n.peer == nil || !proof.Valid() {
-		return
+func (n *Node) scheduleTUIInputReports(session string) {
+	select {
+	case n.tuiInputReportWake <- session:
+	default: // the next scan picks up any journal whose wake did not fit
 	}
-	if proof.State == devicewire.ModelInputUnconfirmed {
-		n.rememberAssistantExitError(session, i18n.T(i18n.Default, "hub-send.model_input_unconfirmed"), "delivery_unknown", nil)
+}
+
+func (n *Node) retryTUIInputReports(ctx context.Context) {
+	if n.dir != "" {
+		tuisubmit.RunInputReports(ctx, filepath.Join(n.dir, "claude-inputs"), n.tuiInputReportWake,
+			func(ctx context.Context, proof devicewire.ModelInputReport) error {
+				return n.peer.Call(ctx, "session.model_input", proof, nil)
+			}, n.noteTUIInputReport)
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
-		_ = n.peer.Call(ctx, "session.model_input", proof, nil)
-	}()
+}
+
+func (n *Node) noteTUIInputReport(session string, unconfirmed bool, err error) {
+	if err != nil {
+		n.logf("assistant %s: could not report pending message outcomes: %v", short(session), err)
+	}
+	if unconfirmed {
+		n.rememberAssistantExitError(session, i18n.T(i18n.Default, "hub-send.model_input_unconfirmed"), "delivery_unknown", n.localSessionProc(session))
+		n.notifySessionsSoon()
+	}
+}
+
+func (n *Node) warnTUIInputRecovery(session string, p *assistantProc) {
+	n.rememberAssistantExitError(session, i18n.T(i18n.Default, "hub-send.model_input_recovery_unavailable"), "delivery_unknown", p)
+	n.notifySessionsSoon()
 }

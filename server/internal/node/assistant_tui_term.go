@@ -81,7 +81,7 @@ type tuiBridge struct {
 	typeText     func(context.Context, string) error // types a message in place of submit (tests)
 	inputJournal *tuisubmit.InputJournal
 	replayInputs [][]byte
-	inputPanePID int
+	inputPane    tuisubmit.InputPane
 }
 
 // tmuxRun runs a tmux command against the private server.
