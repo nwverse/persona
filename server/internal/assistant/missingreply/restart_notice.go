@@ -37,17 +37,14 @@ func (c *Component) SettledSession(ctx context.Context, machine, sid string) (se
 	return sess, failed, true
 }
 
-type restartReplyStore interface {
-	TurnRestartOwnsReply(context.Context, string, string, string, time.Time) (bool, error)
-}
-
 type turnReplyNoticeStore interface {
 	TurnExecutionForReply(context.Context, string, string, string) (*db.TurnExecution, error)
 	FinishTurnWithNotice(context.Context, db.TurnExecution, string, db.FeedRow) (settled, inserted bool, err error)
 }
 
-// RecoverSettled runs the ordinary missing-reply recovery for a turn that ended while this
-// manager was running. A turn from before its start belongs to the restart scan.
+// RecoverSettled runs the ordinary missing-reply recovery for a settled turn. One from before
+// this manager's start belongs to the restart scan, unless its process outlived the restart:
+// the scan never touches a live process, so nobody else would ask for the reply.
 func (c *Component) RecoverSettled(ctx context.Context, machine string, sess proto.Session) {
 	if ctx.Err() != nil || sess.IsDeleted() ||
 		sess.Capabilities != nil && sess.Capabilities.StopCause == proto.StopRestart {
@@ -58,7 +55,8 @@ func (c *Component) RecoverSettled(ctx context.Context, machine string, sess pro
 		c.Recover(ctx, machine, sess)
 		return
 	}
-	New(&turnReplyHost{Host: h, machine: machine, started: h.e.started, publish: h.e.publishNotice}).Recover(ctx, machine, sess)
+	live := h.e.processLive != nil && h.e.processLive(ctx, machine, sess.SessionID)
+	New(&turnReplyHost{Host: h, machine: machine, started: h.e.started, live: live, publish: h.e.publishNotice}).Recover(ctx, machine, sess)
 }
 
 var errRestartOwnsReply = errors.New("the restart recovery owns this turn")
@@ -69,6 +67,7 @@ type turnReplyHost struct {
 	Host
 	machine string
 	started time.Time
+	live    bool // the conversation's process is running
 	publish func(context.Context, string, assistantwire.FeedItem)
 	input   string // the owner input's client_msg_id
 }
@@ -92,17 +91,29 @@ func (h *turnReplyHost) HistorySource(ctx context.Context, machine, method strin
 		return err
 	}
 	h.input = page.Items[0].ClientMsgID
-	store, ok := h.Store().(restartReplyStore)
-	if !ok || h.started.IsZero() || h.input == "" {
+	store, ok := h.Store().(turnReplyNoticeStore)
+	if !ok || h.input == "" {
 		return nil
 	}
 	p, _ := params.(map[string]any)
 	sid, _ := p["session_id"].(string)
-	owns, err := store.TurnRestartOwnsReply(ctx, machine, sid, h.input, h.started)
-	if err == nil && owns {
+	turn, err := store.TurnExecutionForReply(ctx, machine, sid, h.input)
+	if err == nil && turn != nil && h.scanOwns(turn) {
 		err = errRestartOwnsReply
 	}
 	return err
+}
+
+// scanOwns reports whether the restart recovery decides turn. It keeps a turn it already
+// continued or settled, whatever the process does now.
+func (h *turnReplyHost) scanOwns(turn *db.TurnExecution) bool {
+	if turn.State == db.TurnResuming || turn.AutoResumeCount > 0 {
+		return true
+	}
+	if h.started.IsZero() || !turn.CreatedAt.Before(h.started) {
+		return false
+	}
+	return !h.live || turn.FinishedAt != nil
 }
 
 // AppendFeedOnce commits the notice, with the ref and body it was given, together with the
@@ -118,7 +129,7 @@ func (h *turnReplyHost) AppendFeedOnce(ctx context.Context, id, conversation, ki
 			return false, err
 		}
 		if turn != nil {
-			if turn.State == db.TurnResuming || turn.CreatedAt.Before(h.started) {
+			if h.scanOwns(turn) {
 				return false, nil // the ordinary retry does not own this turn
 			}
 			_, inserted, err := finishTurnNotice(ctx, store, h.publish, *turn, "missing reply retry exhausted", id, ref, body)

@@ -436,7 +436,7 @@ func (d *DB) ClaimTurnResume(ctx context.Context, f TurnResumeFence, token strin
 			return err
 		}
 		if pending {
-			return decline(TurnClaimInputPending, TurnCancelled)
+			return decline(TurnClaimInputPending, "") // a later scan claims it once the delivery settles
 		}
 		var approval bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(
@@ -505,18 +505,6 @@ func (d *DB) FinishTurnExecution(ctx context.Context, machine, session, input, t
 		return false, err
 	}
 	return tag.RowsAffected() == 1, nil
-}
-
-// TurnRestartOwnsReply tells ordinary missing-reply recovery to leave a
-// recorded pre-boot input to restart recovery. Include terminal rows so a
-// repeated end event cannot start a second recovery after the notice commits.
-func (d *DB) TurnRestartOwnsReply(ctx context.Context, machine, session, input string, started time.Time) (bool, error) {
-	var owns bool
-	err := d.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversation_turn_executions
-	 WHERE client_msg_id=$3 AND created_at < $4 AND
-	   ((logical_machine=$1 AND logical_session=$2) OR (segment_machine=$1 AND segment_session=$2)))`,
-		machine, session, input, started).Scan(&owns)
-	return owns, err
 }
 
 // TurnExecutionForReply finds the ledger entry for a transcript input addressed

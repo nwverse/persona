@@ -2011,6 +2011,11 @@ export function projectChatLines(items: Item[], input: ChatLinesOptions) {
     const continuesOwner = b.kind === "turn" && ownerTurn !== undefined && continuesOwnerTurn(ownerTurn, b.turn.ordered, pairedByUseId, ambiguousUseIds);
     if (b.kind === "turn" && b.turn.users.length) {
       flush(b.turn.users[0]?.ts);
+      // A restart cut the turn before off and this one carries it on: it was not left without an answer.
+      if (injectedOf(b.turn.users[0])?.state === "restart_continued") {
+        const cutOff = out.findLast((line) => line.kind === "segment");
+        if (cutOff) delete cutOff.seg.emptyResponse;
+      }
       turnHasOwner = detachMain && b.turn.users.some((it) => {
         if (it.kind === "image") return Boolean(it.client_msg_id);
         if (it.kind !== "text" || it.from) return false;

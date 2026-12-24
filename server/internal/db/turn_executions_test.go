@@ -81,10 +81,6 @@ func TestFinishTurnWithNoticeRollsBackAndPersistsOnce(t *testing.T) {
 	if err != nil || len(feed) != 1 || feed[0].ID != notice.ID || feed[0].Kind != notice.Kind {
 		t.Fatalf("feed reload: %v, %v", feed, err)
 	}
-	owns, err := d.TurnRestartOwnsReply(ctx, turn.Machine, turn.Session, turn.ClientMsgID, time.Now())
-	if err != nil || !owns {
-		t.Fatalf("terminal restart ownership: %t %v", owns, err)
-	}
 }
 
 func TestFinishTurnWithNoticeRejectsObsoleteTurns(t *testing.T) {

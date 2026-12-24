@@ -1,10 +1,13 @@
 package turnresume
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -81,4 +84,51 @@ func TestSweepUnreadInputYieldsToOwner(t *testing.T) {
 			h.expect(t, db.TurnCancelled, 0, 0)
 		})
 	}
+}
+
+// The page clips a long first row after an engine switch inside its handoff, so neither the
+// delivery id nor the clipped text identifies the input. Its full text does.
+func TestSweepSettlesAnsweredInputBehindHandoff(t *testing.T) {
+	started := time.Now()
+	h, delivered := unreadInput(started)
+	full := delivered[0]
+	full.ClientMsgID = ""
+	full.Text = prompts.RenderSegmentHandoff(prompts.SegmentHandoff{Language: "en", Summary: strings.Repeat("background ", 900)}) + "\ncheck logs"
+	clipped := full
+	clipped.Text, clipped.FullSize = full.Text[:4096], len(full.Text)
+	h.fh.fullItems = map[string]proto.Item{full.ID: full}
+	h.fh.items = []proto.Item{clipped, {ID: "a2#0", Seq: 13, Role: "assistant", Kind: proto.KindText, Text: "final answer", TS: started.Add(-time.Minute)}}
+	// Later rounds of Persona's own must not use up the full-text reads.
+	for i := range maxHydrateUserItems + 1 {
+		h.fh.items = append(h.fh.items, proto.Item{ID: fmt.Sprintf("s%d#0", i), Seq: 20 + i, Role: "user", Kind: proto.KindText,
+			Text: "report", FullSize: 9000, Source: &proto.MessageSource{Kind: proto.SourceSupervision}, TS: started.Add(-time.Second)})
+	}
+	h.sweepTwice(t, started)
+	h.expect(t, db.TurnDone, 0, 0)
+}
+
+// Whatever keeps an input from being identified, a finished answer after it means nothing
+// was interrupted.
+func TestSweepNeverNotifiesWhenAnAnswerFollowed(t *testing.T) {
+	started := time.Now()
+	h, _ := unreadInput(started)
+	h.fh.items = append(h.fh.items,
+		proto.Item{ID: "u5#0", Seq: 30, Role: "user", Kind: proto.KindText, Text: "reworded by the runtime", TS: started.Add(-90 * time.Second)},
+		proto.Item{ID: "a5#0", Seq: 31, Role: "assistant", Kind: proto.KindText, Text: "answer", TS: started.Add(-time.Minute)})
+	h.sweepTwice(t, started)
+	h.pass(turnResumeInputGrace + time.Second)
+	h.sweepTwice(t, started)
+	h.expect(t, db.TurnNeedsManual, 0, 0)
+}
+
+func TestSweepDoesNotResumeKilledCommand(t *testing.T) {
+	started := time.Now()
+	h := longTurn(started, 5*time.Minute, time.Minute)
+	code := 137
+	h.fh.items = append(h.fh.items,
+		proto.Item{ID: "b#0", Seq: 13, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "b", ToolName: "Bash", TS: started.Add(-30 * time.Second)},
+		proto.Item{ID: "br#0", Seq: 14, Role: "user", Kind: proto.KindToolResult, ToolUseID: "b", IsError: true, TS: started.Add(-time.Second),
+			Text: "Exit code 137", Outcome: &proto.ToolOutcome{Status: proto.OutcomeFailed, ExitCode: &code}})
+	h.sweepTwice(t, started)
+	h.expect(t, db.TurnNeedsManual, 0, 1)
 }

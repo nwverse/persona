@@ -27,6 +27,10 @@ const (
 	// turnResumeMaxIdle bounds how long before the manager started the turn may have
 	// last been active and still count as interrupted by the restart.
 	turnResumeMaxIdle = 30 * time.Minute
+	// turnResumeNoticeAge is how long after its last activity a turn may still get a notice
+	// or a continuation. Without it, the first scan after an upgrade would leave a notice in
+	// every old conversation with an unfinished turn.
+	turnResumeNoticeAge = 24 * time.Hour
 	// turnResumeInputGrace is how long an accepted input may be missing from the
 	// transcript after a restart. It can still be queued for another delivery.
 	turnResumeInputGrace = 3 * time.Minute
@@ -48,6 +52,16 @@ func continuationProcessLive(state string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// ProcessRunning tells whether the node knows a process to be running for the conversation,
+// at work or not. Anything it cannot say for sure is no.
+func ProcessRunning(h Host) func(ctx context.Context, machine, session string) bool {
+	return func(ctx context.Context, machine, session string) bool {
+		raw, err := h.ReadOnlyPhysical(ctx, machine, "assistant.execution", map[string]any{"session_id": session})
+		var execution proto.AssistantExecution
+		return err == nil && json.Unmarshal(raw, &execution) == nil && execution.State == proto.ExecutionRunning
 	}
 }
 
@@ -248,7 +262,7 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		return transcript.AssessTurnResume(items, hasMore, t.ClientMsgID, t.OwnerTextHash)
 	}
 	boundary, reason := assess(pageItems)
-	if reason == transcript.TurnResumeNoOwner && len(t.OwnerTextHash) == 32 && c.hydrateTruncatedUserItems(ctx, active.MachineID, active.SessionID, pageItems) {
+	if reason == transcript.TurnResumeNoOwner && len(t.OwnerTextHash) == 32 && c.hydrateTruncatedUserItems(ctx, active.MachineID, active.SessionID, pageItems, !transcript.IsSystemTurnID(t.ClientMsgID)) {
 		boundary, reason = assess(pageItems)
 	}
 	switch reason {
@@ -262,40 +276,50 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 	if t.State == db.TurnResuming {
 		// An end event for the original turn can race with a claim that is
 		// about to send. Only the exact continuation's own end can settle early.
+		if boundary.ContinuationEnded() && transcript.HasUserVisibleAction(boundary.LaterItems(pageItems)) {
+			c.finish(ctx, t, db.TurnDone, "the continuation reached the owner")
+			return
+		}
 		claimExpired := t.ClaimExpiresAt != nil && time.Now().After(*t.ClaimExpiresAt)
 		if boundary.ContinuationEnded() || !endEvent && (claimExpired || boundary.ContinuationSeen()) &&
-			resumeStallManual(execution.State, time.Since(t.UpdatedAt)) {
+			resumeStallManual(execution.State, time.Since(t.UpdatedAt)) && !c.abandoned(ctx, t, lastActivity(t, boundary)) {
 			c.manual(ctx, t, "continuation ended without a final answer", boundary.OwnerItemID())
 		}
 		return
 	}
 	if endEvent {
-		// The settled session's error must belong to this owner turn. A stop
-		// during teardown leaves the row for startup, as does a synthetic
-		// no-output or stopped error. Only the startup sweep can dispatch.
-		if reason == transcript.TurnResumeEligible && ctx.Err() == nil &&
-			!proto.SilentTurnKind(end.TurnErrorKind) && (end.Capabilities == nil || end.Capabilities.StopCause != proto.StopRestart) &&
-			boundary.MatchesOwnerFailure(end.TurnError) {
+		// A stop during teardown leaves the row for startup, as does a synthetic no-output
+		// or stopped error. Only the startup sweep can dispatch.
+		if reason != transcript.TurnResumeEligible || ctx.Err() != nil ||
+			end.Capabilities != nil && end.Capabilities.StopCause == proto.StopRestart {
+			return
+		}
+		switch {
+		case end.TurnError == "" && end.Status != proto.StatusInterrupted && end.Status != proto.StatusOffline &&
+			transcript.HasUserVisibleAction(boundary.OwnerItems(pageItems)):
+			c.finish(ctx, t, db.TurnDone, "the turn reached the owner")
+		case !proto.SilentTurnKind(end.TurnErrorKind) && boundary.MatchesOwnerFailure(end.TurnError):
+			// The session's error must belong to this owner turn.
 			c.finish(ctx, t, db.TurnNeedsManual, "runtime turn failed before restart")
 		}
 		return
 	}
 	if reason == transcript.TurnResumeNoOwner {
-		c.awaitInput(ctx, t, started)
+		c.awaitInput(ctx, t, pageItems)
+		return
+	}
+	if reason == transcript.TurnResumeEligible && transcript.LastCallReachedUser(boundary.OwnerItems(pageItems)) {
+		c.finish(ctx, t, db.TurnDone, "the turn reached the owner")
 		return
 	}
 	// Judge the interruption by the turn's own last activity: a long turn can have been
-	// admitted hours before the restart that killed it. The admission is itself an owner
-	// action, so it is the least this can be when the transcript has no later time.
-	lastActive, known := boundary.LastActivity(), !boundary.LastActivity().IsZero()
-	if t.CreatedAt.After(lastActive) {
-		lastActive = t.CreatedAt
+	// admitted hours before the restart that killed it.
+	lastActive := lastActivity(t, boundary)
+	if c.abandoned(ctx, t, lastActive) {
+		return
 	}
 	if started.Sub(lastActive) > turnResumeMaxIdle {
-		// Without a readable time, neither resume nor settle; a later scan looks again.
-		if known {
-			c.finish(ctx, t, db.TurnNeedsManual, "no turn activity shortly before the restart")
-		}
+		c.manual(ctx, t, idleTurn, boundary.OwnerItemID())
 		return
 	}
 	if reason == transcript.TurnResumeEligible {
@@ -382,24 +406,53 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		c.host.Logf("turn resume %s: continuation send failed: %v", shortID(t.Session), callErr)
 		return
 	}
-	c.host.Logf("turn resume %s: sent one tooled continuation after %d verified tool calls", shortID(t.Session), boundary.ToolCalls())
+	c.host.Logf("turn resume %s: sent one tooled continuation after %d verified tool calls", shortID(t.Session), boundary.ToolCalls()-len(boundary.DanglingCalls()))
+}
+
+// lastActivity is when the turn last did anything. The admission of its input is itself an
+// owner action, so it is the least this can be when the transcript has no later time.
+func lastActivity(t db.TurnExecution, b transcript.TurnResumeBoundary) time.Time {
+	if t.CreatedAt.After(b.LastActivity()) {
+		return t.CreatedAt
+	}
+	return b.LastActivity()
+}
+
+// abandoned settles a turn that has been silent for turnResumeNoticeAge, for good and
+// without a notice: one after so long would only bring an old conversation back up.
+func (c *Component) abandoned(ctx context.Context, t db.TurnExecution, lastActive time.Time) bool {
+	if time.Since(lastActive) <= turnResumeNoticeAge {
+		return false
+	}
+	c.finish(ctx, t, db.TurnNeedsManual, "the turn has been inactive for over a day")
+	return true
 }
 
 // inputMissing marks a turn whose accepted input the transcript does not show yet.
 const inputMissing = "waiting for the input to reach the transcript"
 
+// idleTurn settles a turn that did nothing for turnResumeMaxIdle before the restart. The
+// owner may have moved on, so it is never continued, only reported.
+const idleTurn = "the turn was idle too long before the restart to continue it"
+
 // awaitInput gives an input that the transcript lacks time to be delivered: the runtime
 // may have accepted it without reading it, and it can be sent again after a restart. The
 // wait starts when the ledger first records it, so later restarts do not extend it.
-func (c *Component) awaitInput(ctx context.Context, t db.TurnExecution, started time.Time) {
+func (c *Component) awaitInput(ctx context.Context, t db.TurnExecution, items []proto.Item) {
+	if c.abandoned(ctx, t, t.CreatedAt) {
+		return
+	}
 	if t.Reason == inputMissing {
-		if time.Since(t.UpdatedAt) >= turnResumeInputGrace {
+		if time.Since(t.UpdatedAt) < turnResumeInputGrace {
+			return
+		}
+		if transcript.AnsweredSince(items, t.CreatedAt) {
+			// The input could not be identified, but the conversation went on to an answer.
+			c.finish(ctx, t, db.TurnNeedsManual, "an answer followed an input the transcript does not identify")
+		} else {
 			c.manual(ctx, t, transcript.TurnResumeNoOwner, "")
 		}
 		return
-	}
-	if started.Sub(t.CreatedAt) > turnResumeMaxIdle {
-		return // nothing dates this input near the restart
 	}
 	if _, err := c.ledger().HoldTurn(ctx, t, inputMissing); err != nil {
 		c.host.Logf("turn resume %s: could not record the wait for its input: %v", shortID(t.Session), err)
@@ -523,7 +576,7 @@ func (c *Component) manual(ctx context.Context, t db.TurnExecution, reason, owne
 	}
 	if changed {
 		c.host.Logf("turn resume %s: needs manual continuation: %s", shortID(t.Session), reason)
-		if t.State != db.TurnResuming && reason != "turn ended with model safety refusal" {
+		if t.State != db.TurnResuming && reason != idleTurn && reason != "turn ended with model safety refusal" {
 			c.notifyInterruptedChannel(ctx, t)
 		}
 	}
@@ -630,13 +683,15 @@ const maxHydrateUserItems = 4
 
 // hydrateTruncatedUserItems loads full text for at most maxHydrateUserItems
 // clipped user items (such as long scheduled or inbox prompts without a
-// client_msg_id) so hash matching can verify them accurately.
-func (c *Component) hydrateTruncatedUserItems(ctx context.Context, machineID, physicalSession string, items []proto.Item) bool {
+// client_msg_id) so hash matching can verify them accurately. For an owner's turn it
+// skips the rounds Persona opened itself, which can outnumber the limit.
+func (c *Component) hydrateTruncatedUserItems(ctx context.Context, machineID, physicalSession string, items []proto.Item, owner bool) bool {
 	hydrated := false
 	checked := 0
 	for i := len(items) - 1; i >= 0 && checked < maxHydrateUserItems; i-- {
 		it := items[i]
-		if it.Role != "user" || it.Kind != proto.KindText || it.ClientMsgID != "" || it.FullSize <= 0 || it.ID == "" {
+		if it.Role != "user" || it.Kind != proto.KindText || it.ClientMsgID != "" || it.FullSize <= 0 || it.ID == "" ||
+			owner && (it.From != "" || it.Injected != nil || prompts.ItemSource(it) != nil || prompts.ParseInjected(it.Text) != nil) {
 			continue
 		}
 		checked++

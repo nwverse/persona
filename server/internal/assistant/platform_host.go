@@ -279,5 +279,5 @@ func (s *Service) turnResumeComponent() *turnresume.Component {
 }
 
 func missingReplyOf(s *Service) *missingreply.Component {
-	return missingreply.NewWired(s, s, missingreply.WithManagerStart(s.born), missingreply.WithNoticePublisher(s.broadcastFeedItem), missingreply.WithAfterSettle(s.afterSettle), missingreply.WithAppendFeedOnce(s.appendFeedOnce), missingreply.WithHeldBy(s.heldBy), missingreply.WithHistorySource(s.historySource), missingreply.WithQueuedFor(s.queuedFor), missingreply.WithSendParams(s.sendParams), missingreply.WithClaimReply(s.humanSent.claimReply))
+	return missingreply.NewWired(s, s, missingreply.WithManagerStart(s.born), missingreply.WithProcessLive(turnresume.ProcessRunning(s.turnResumeHost())), missingreply.WithNoticePublisher(s.broadcastFeedItem), missingreply.WithAfterSettle(s.afterSettle), missingreply.WithAppendFeedOnce(s.appendFeedOnce), missingreply.WithHeldBy(s.heldBy), missingreply.WithHistorySource(s.historySource), missingreply.WithQueuedFor(s.queuedFor), missingreply.WithSendParams(s.sendParams), missingreply.WithClaimReply(s.humanSent.claimReply))
 }

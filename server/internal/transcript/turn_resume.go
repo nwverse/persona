@@ -3,6 +3,7 @@ package transcript
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -76,7 +77,38 @@ func resumeFailureText(text string) string {
 	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(text), "API Error:"))
 }
 
-// DanglingCalls returns the tool calls whose result is absent (killed while running). The resume
+// OwnerItems is the owner's own segment of items, without its input.
+func (b TurnResumeBoundary) OwnerItems(items []proto.Item) []proto.Item {
+	return itemsBetween(items, b.ownerSeq, b.lastSeq)
+}
+
+// LaterItems is what follows the owner's own segment, the continuation included.
+func (b TurnResumeBoundary) LaterItems(items []proto.Item) []proto.Item {
+	return itemsBetween(items, b.lastSeq, math.MaxInt)
+}
+
+func itemsBetween(items []proto.Item, after, through int) []proto.Item {
+	var out []proto.Item
+	for _, it := range items {
+		if it.Seq > after && it.Seq <= through {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// LastCallReachedUser reports that the last tool call of items succeeded in reaching the
+// owner. An earlier one says nothing about the work a later call was still doing.
+func LastCallReachedUser(items []proto.Item) bool {
+	for i := len(items) - 1; i >= 0; i-- {
+		if items[i].Kind == proto.KindToolUse {
+			return HasUserVisibleAction(items[i:])
+		}
+	}
+	return false
+}
+
+// DanglingCalls returns the tool calls whose result is absent or says the call was cut off. The resume
 // prompt names them so the model can verify whether they took effect before repeating anything.
 func (b TurnResumeBoundary) DanglingCalls() []TurnResumeDanglingCall {
 	if len(b.dangling) == 0 {
@@ -121,6 +153,20 @@ const AutoResumeClientIDPrefix = "turn-resume:"
 // continuation message rather than an owner input.
 func IsAutoResumeContinuationID(id string) bool {
 	return strings.HasPrefix(id, AutoResumeClientIDPrefix)
+}
+
+// InjectedInput reads a user line as one Persona wrote for the model. The continuation sent
+// after a restart is told by its ID; other text under that ID is not Persona's.
+func InjectedInput(it proto.Item) *proto.Injected {
+	in := prompts.ParseInjected(it.Text)
+	if !IsAutoResumeContinuationID(it.ClientMsgID) {
+		return in
+	}
+	if in == nil || in.State != "answer_again" {
+		return nil
+	}
+	in.State, in.Line = "restart_continued", "重启后已自动接着回答" // i18n-ignore: hub/injected.go translates it
+	return in
 }
 
 // SystemTurnClientIDPrefix marks a manager-initiated (non-owner) turn in the
@@ -169,7 +215,7 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 		if it.Role != "user" || it.ToolUseID != "" || (it.Kind != proto.KindText && it.Kind != proto.KindImage) {
 			continue
 		}
-		if rawID != "" && it.ClientMsgID == rawID {
+		if rawID != "" && (it.ClientMsgID == rawID || systemTurn && it.ClientMsgID == proto.SegmentOnceIDPrefix+rawID) {
 			ownerIndex = i
 			break
 		}
@@ -261,7 +307,8 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 			// A different authenticated owner delivery is the one transcript-level
 			// preemption. The durable control row is the primary fence; this is the
 			// matching in-transcript check.
-			if it.ClientMsgID != "" && it.ClientMsgID != rawID {
+			// IDs the manager assigns to its own once-only deliveries are not the owner's.
+			if it.ClientMsgID != "" && it.ClientMsgID != rawID && !strings.HasPrefix(it.ClientMsgID, proto.SegmentOnceIDPrefix) {
 				return out, TurnResumeNewInput
 			}
 			if phase == phaseOwner && inOwnerOpening && isSameOwnerPromptPart(owner, it) {
@@ -379,16 +426,60 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 	return out, TurnResumeEligible
 }
 
+// Results a runtime writes for a call it cut off, as seen in its transcripts. They say how the
+// call ended, not what it did.
+const (
+	claudeCutOff       = "This command was cut off: it was killed while Claude Code was shutting down"
+	claudeSessionEnded = "[Tool call interrupted: the session ended before this call's result was recorded"
+	codexAborted       = "aborted by user after "
+)
+
+// unknownToolOutcome reports that a recorded result does not tell what the call did: it was
+// stopped, still running, or ended by a signal.
 func unknownToolOutcome(result proto.Item) bool {
-	if result.Outcome == nil {
+	lead := strings.TrimLeft(result.Text, " \t\r\n")
+	if strings.HasPrefix(lead, codexAborted) {
+		return true
+	}
+	if result.IsError && (strings.HasPrefix(lead, claudeSessionEnded) || strings.HasPrefix(lead, claudeInterrupted) ||
+		strings.Contains(result.Text, claudeCutOff)) {
+		return true
+	}
+	o := result.Outcome
+	if o == nil {
 		return false
 	}
-	switch result.Outcome.Status {
+	switch o.Status {
 	case proto.OutcomeInterrupted, proto.OutcomeTimedOut, proto.OutcomeBackground:
 		return true
-	default:
-		return false
 	}
+	if o.ExitCode != nil {
+		switch *o.ExitCode {
+		case 130, 137, 143: // ended by SIGINT, SIGKILL or SIGTERM
+			return true
+		}
+	}
+	return result.IsError && strings.Contains(o.Tail, claudeCutOff)
+}
+
+// AnsweredSince reports whether the transcript ends its work after since with a finished
+// answer in a turn that Persona did not open itself. It needs no identified input.
+func AnsweredSince(items []proto.Item, since time.Time) bool {
+	automated, answered := false, false
+	for _, it := range items {
+		if it.Role == "user" && it.ToolUseID == "" && it.Kind == proto.KindText {
+			automated = it.From != "" || it.Injected != nil || prompts.ItemSource(it) != nil || prompts.ParseInjected(it.Text) != nil
+			continue
+		}
+		switch {
+		case automated:
+		case clearsResumeAnswer(it):
+			answered = false
+		case isFinalResumeAnswer(it) && it.TS.After(since):
+			answered = true
+		}
+	}
+	return answered
 }
 
 func isTurnActivity(it proto.Item) bool {
@@ -482,7 +573,8 @@ func matchesTurnTextHash(text string, wantHash []byte) bool {
 	if string(digest[:]) == string(wantHash) {
 		return true
 	}
-	trimmed := strings.TrimSpace(text)
+	// The first message after an engine switch follows a handoff the hash does not cover.
+	trimmed := strings.TrimSpace(StripAutomaticPromptContext(text))
 	if trimmed == text {
 		return false
 	}

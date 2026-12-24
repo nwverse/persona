@@ -53,7 +53,7 @@ func TestSweepNotifiesLongTurnWithUnknownWrite(t *testing.T) {
 	h.expect(t, db.TurnNeedsManual, 0, 1)
 }
 
-func TestSweepSettlesInactiveOldTurnSilently(t *testing.T) {
+func TestSweepReportsInactiveOldTurnWithoutResuming(t *testing.T) {
 	started := time.Now()
 	h := longTurn(started, 3*time.Hour, 3*time.Hour-time.Minute)
 	// Neither a recent ledger write nor lines a restarted runtime adds are activity of the turn.
@@ -65,7 +65,7 @@ func TestSweepSettlesInactiveOldTurnSilently(t *testing.T) {
 		proto.Item{ID: "sa#0", Seq: 16, Role: "assistant", Kind: proto.KindText, Text: "noted", TS: started},
 	)
 	h.sweepTwice(t, started)
-	h.expect(t, db.TurnNeedsManual, 0, 0)
+	h.expect(t, db.TurnNeedsManual, 0, 1)
 }
 
 func TestSweepSettlesAnsweredOldTurnAsDone(t *testing.T) {
@@ -85,14 +85,40 @@ func TestSweepWaitsForUnreadableOldTurn(t *testing.T) {
 	h.sweepTwice(t, started)
 	h.expect(t, db.TurnPending, 0, 0)
 
-	h.fh.items = append([]proto.Item(nil), items...)
+	h.fh.items = items
+	h.sweepTwice(t, started)
+	h.expect(t, db.TurnResuming, 1, 0)
+}
+
+// Readable but undated, an old turn has nothing to show it was at work when the restart came.
+func TestSweepReportsUndatedOldTurn(t *testing.T) {
+	started := time.Now()
+	h := longTurn(started, 40*time.Minute, time.Minute)
 	for i := range h.fh.items {
-		h.fh.items[i].TS = time.Time{} // readable, with no time to judge by
+		h.fh.items[i].TS = time.Time{}
 	}
 	h.sweepTwice(t, started)
-	h.expect(t, db.TurnPending, 0, 0)
+	h.expect(t, db.TurnNeedsManual, 0, 1)
+}
 
-	h.fh.items = items
+// notify_user ends a turn like an answer does, but not the work a later call was still doing.
+func TestSweepSettlesTurnThatReachedOwner(t *testing.T) {
+	started := time.Now()
+	notify := func(h *resumeHarness) {
+		at := started.Add(-30 * time.Second)
+		h.fh.items = append(h.fh.items,
+			proto.Item{ID: "n#0", Seq: 13, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "n", ToolName: "mcp__persona__notify_user", TS: at},
+			proto.Item{ID: "nr#0", Seq: 14, Role: "user", Kind: proto.KindToolResult, ToolUseID: "n", Text: `{"ok":true}`, TS: at})
+	}
+	h := longTurn(started, 5*time.Minute, time.Minute)
+	notify(h)
+	h.sweepTwice(t, started)
+	h.expect(t, db.TurnDone, 0, 0)
+
+	h = longTurn(started, 5*time.Minute, time.Minute)
+	notify(h)
+	h.fh.items = append(h.fh.items, proto.Item{ID: "later#0", Seq: 15, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "later", ToolName: "Read", TS: started.Add(-time.Second)})
+	h.comp.SettleLedger(t.Context(), "m1", proto.Session{SessionID: "s1", Status: proto.StatusInterrupted})
 	h.sweepTwice(t, started)
 	h.expect(t, db.TurnResuming, 1, 0)
 }

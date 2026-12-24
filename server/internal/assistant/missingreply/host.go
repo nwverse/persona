@@ -60,6 +60,7 @@ func New(h Host) *Component { return &Component{host: h} }
 type edges struct {
 	started        time.Time
 	publishNotice  func(context.Context, string, assistantwire.FeedItem)
+	processLive    func(ctx context.Context, machine, sid string) bool
 	AfterSettle    func(ctx context.Context, settled func(context.Context, string, string), machine, sid string)
 	AppendFeedOnce func(ctx context.Context, id, conversation, kind, ref string, body any) (bool, error)
 	HeldBy         func(ctx context.Context, machine, session string) *proto.Interaction
@@ -73,6 +74,11 @@ type edges struct {
 type Option func(*edges)
 
 func WithManagerStart(started time.Time) Option { return func(e *edges) { e.started = started } }
+
+// WithProcessLive tells whether the conversation's process is known to be running, at work or not.
+func WithProcessLive(live func(ctx context.Context, machine, sid string) bool) Option {
+	return func(e *edges) { e.processLive = live }
+}
 
 func WithNoticePublisher(publish func(context.Context, string, assistantwire.FeedItem)) Option {
 	return func(e *edges) { e.publishNotice = publish }
