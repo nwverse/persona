@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
@@ -68,10 +67,8 @@ func TestKBMeetingsListFoldsJoinEntries(t *testing.T) {
 	if ids, _, named := list("/api/v1/kb/recordings"); !slices.Equal(ids, []string{rec}) || named[rec] != "join-1" {
 		t.Fatalf("recordings %v, meeting_id %v", ids, named)
 	}
-	rr := httptest.NewRecorder()
-	serveHTTP(s, rr, httptest.NewRequest(http.MethodGet, "/api/v1/kb/stats", nil))
-	var stats assistantwire.KBStats
-	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &stats) != nil || stats.Entries.Meetings != 2 {
-		t.Fatalf("stats: %d %s", rr.Code, rr.Body)
+	stats := readyKBStats(t, s)
+	if stats.Entries.Meetings != 2 {
+		t.Fatalf("stats meetings = %d, want 2", stats.Entries.Meetings)
 	}
 }

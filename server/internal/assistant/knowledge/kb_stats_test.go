@@ -46,6 +46,27 @@ func waitKBCountsRefresh(t *testing.T, s *Component) {
 	}
 }
 
+// readyKBStats GETs /kb/stats until the first asynchronous count snapshot is available.
+func readyKBStats(t *testing.T, s *Component) assistantwire.KBStats {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rr := httptest.NewRecorder()
+		serveHTTP(s, rr, httptest.NewRequest(http.MethodGet, "/api/v1/kb/stats", nil))
+		var stats assistantwire.KBStats
+		if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &stats) != nil {
+			t.Fatalf("stats: %d %s", rr.Code, rr.Body)
+		}
+		if stats.CountsReady {
+			return stats
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("counts did not become ready: %s", rr.Body)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // GET /api/v1/kb/stats counts what each kind's list shows, returns the latest disk snapshot in O(1), refreshes disk
 // usage asynchronously at most every kbStatsDiskEvery (the search index apart), and reports the search index state.
 func TestKBStats(t *testing.T) {
