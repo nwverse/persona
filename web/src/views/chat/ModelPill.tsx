@@ -12,6 +12,7 @@
 // (#5033): the same pill over what the assistant's computer can run Persona chats on, its panel saying whether the chat
 // follows the default.
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
+import { countUse } from "../../lib/ui-placement-activation";
 import { ComposerLayout } from "../shell/chat/composer-layout/host";
 import { catalogSnapshot, subscribeCatalogs, t } from "../../i18n";
 import { safeguardsError } from "../../lib/api-errors";
@@ -88,7 +89,7 @@ export function ModelPill({
   failed,
   disabled,
   open,
-  onOpen,
+  onOpen: rawOnOpen,
   onPreload,
   effortControl,
   workflow,
@@ -194,7 +195,7 @@ export function ModelPill({
       {workflow && !pending && <UltraMark size={12} label={workflow.label} title={workflow.title} className={cx("ml-0.5", ULTRA_HIDDEN)} />}
       {!unknown && loading && <span className="ml-0.5 flex shrink-0"><Spinner size={12} /></span>}
       {!unknown && failed && !loading && <Icon name="warning" stroke={2} className="ml-0.5 size-[12px] shrink-0 text-red @max-[520px]/composer:size-[11px]" />}
-      {onOpen && <Icon name="chevron" stroke={2} className="size-[14px] shrink-0 text-ink-2 @max-[520px]/composer:size-[13px]" />}
+      {rawOnOpen && <Icon name="chevron" stroke={2} className="size-[14px] shrink-0 text-ink-2 @max-[520px]/composer:size-[13px]" />}
     </>
   );
   const shell = cx(
@@ -209,7 +210,7 @@ export function ModelPill({
   );
   // the clip is inside, so the touch target (touch-hit) can reach past the pill's 30 px
   const inner = "flex h-full min-w-0 flex-1 items-center gap-1 overflow-hidden";
-  if (!onOpen) {
+  if (!rawOnOpen) {
     return (
       <span data-model-pill="label" title={title} data-ui-placement="core/composer.model" className={shell}>
         <span className="sr-only">{accessibleLabel}</span>
@@ -217,6 +218,10 @@ export function ModelPill({
       </span>
     );
   }
+  const onOpen = (anchor: HTMLElement, effortOnly: boolean) => {
+    if (!open && !previewVariant) countUse("core/composer.model", layout?.visibility["core/composer.model"] === "more");
+    rawOnOpen(anchor, effortOnly);
+  };
   return (
     <button
       ref={buttonRef}
