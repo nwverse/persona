@@ -44,6 +44,8 @@ type LogicalDeviceState struct {
 	running    map[[2]string]bool
 	sweepAfter [2]string
 	watches    map[[2]string]json.RawMessage
+	// subagentWatches and subagentFollows are bound by public id (logical_subagents.go).
+	subagentWatches, subagentFollows map[[2]string]subagentBinding
 	// handoffs holds back, for a while, a handoff for the defaults that failed (follow_handoff.go).
 	handoffs convswitch.FollowHandoffs
 }
@@ -172,7 +174,7 @@ func (s *Component) NodeSessionNoDB(machine, session string) (proto.Session, boo
 	_, index := s.LogicalIndexCached()
 	if index != nil {
 		if c, err := s.w.PhysicalLogicalIndex(index, machine, session); err == nil && c != nil {
-			if machine != c.MachineID || session != c.SessionID {
+			if !ld.namesRoot(c, machine, session) {
 				return proto.Session{}, false
 			}
 			return ld.logicalRow(c, false)
@@ -223,6 +225,75 @@ func (c *Component) PhysicalDevices() ports.Devices {
 // RootMachine is the id c is registered under when machine names the same computer (conversationhistory.RootMachine).
 func (c *Component) RootMachine(root *db.LogicalConversation, machine, session string) string {
 	return conversationhistory.RootMachine(c.PhysicalDevices(), root, machine, session)
+}
+
+// ReadRootMachine returns the registered id if unambiguous, or the requested id otherwise.
+// Callers that need to know whether the index was readable also get the read error.
+func (s *Component) ReadRootMachine(machine, session string) (string, error) {
+	_, index, err := s.ReadLogicalIndex(false)
+	if err != nil {
+		return machine, err
+	}
+	return s.indexedRootMachine(index, machine, session), nil
+}
+
+func (s *Component) indexedRootMachine(index map[[2]string]*db.LogicalConversation, machine, session string) string {
+	c, _ := s.w.PhysicalLogicalIndex(index, machine, session)
+	return s.RootMachine(c, machine, session)
+}
+
+// SameConversationMachine says whether a and b name the computer of conversation session: one id, or two ids of the
+// computer its one root is on. While the index cannot be read, only one id is the same.
+func (s *Component) SameConversationMachine(session, a, b string) bool {
+	if a == b || a == "" || b == "" {
+		return a == b
+	}
+	_, index, err := s.ReadLogicalIndex(false)
+	return err == nil && s.indexedRootMachine(index, a, session) == s.indexedRootMachine(index, b, session)
+}
+
+// SwitchMachine resolves the public root before looking up a durable operation.
+// Only a session with no logical record may proceed under its original id for adoption.
+func (s *Component) SwitchMachine(ctx context.Context, machine, session string) (string, error) {
+	_, index, err := s.ReadLogicalIndex(false)
+	if err != nil {
+		return "", err
+	}
+	root, err := s.w.PhysicalLogicalIndex(index, machine, session)
+	if err != nil || root == nil {
+		return machine, err
+	}
+	if root.Deleted || root.SessionID != session || s.RootMachine(root, machine, session) != root.MachineID {
+		return "", s.host.Refusal(ctx, "private_segment")
+	}
+	return root.MachineID, nil
+}
+
+// SwitchInputPending checks the same queue as the switch even when a saved
+// batch names the computer by a different id.
+func (s *Component) SwitchInputPending(ctx context.Context, st LogicalSwitchStore, machine, session string) (bool, error) {
+	root, err := s.SwitchMachine(ctx, machine, session)
+	if err != nil {
+		return false, err
+	}
+	return st.ConversationInputPending(ctx, root, session)
+}
+
+// SwitchSource also checks the durable rows before inspection or replay. Unlike the
+// live index, the store includes deleted roots and may already reflect a new segment.
+func (s *Component) SwitchSource(ctx context.Context, st LogicalConversationStore, machine, session string) (string, *db.LogicalConversation, error) {
+	root, err := s.SwitchMachine(ctx, machine, session)
+	if err != nil {
+		return "", nil, err
+	}
+	c, err := s.host.LogicalConversation(ctx, st, root, session)
+	if err != nil {
+		return "", nil, err
+	}
+	if c != nil && (c.MachineID != root || c.SessionID != session || c.Deleted) {
+		return "", nil, s.host.Refusal(ctx, "private_segment")
+	}
+	return root, c, nil
 }
 
 // SessionRoot maps a physical segment on machines to its public root; ordinary or unreadable ids stay as-is.
@@ -502,7 +573,14 @@ func (d *logicalDevices) logicalRow(c *db.LogicalConversation, resolveSpace bool
 			row.Space = sp
 		}
 	}
+	row.Subagents = d.projectSubagents(c, row.Subagents)
 	return row, true
+}
+
+// namesRoot says whether machine, by any id of its computer, and session name root c itself, not one of its private
+// segments.
+func (d *logicalDevices) namesRoot(c *db.LogicalConversation, machine, session string) bool {
+	return conversationhistory.RootMachine(d.Devices, c, machine, session) == c.MachineID && c.SessionID == session
 }
 
 func (d *logicalDevices) Session(machine, session string) (proto.Session, bool) {
@@ -521,7 +599,7 @@ func (d *logicalDevices) ReadSession(machine, session string, useLastGood bool) 
 		return proto.Session{}, false, err
 	}
 	if c != nil {
-		if machine != c.MachineID || session != c.SessionID {
+		if !d.namesRoot(c, machine, session) {
 			return proto.Session{}, false, nil
 		}
 		row, ok := d.logicalRow(c, true)
@@ -632,9 +710,12 @@ func (d *logicalDevices) SessionsWhere(machine string, keep func(*proto.Session)
 
 func (d *logicalDevices) Watched(machine, session string) bool {
 	d.s.logical.mu.Lock()
-	_, ok := d.s.logical.watches[[2]string{machine, session}]
+	key := [2]string{machine, session}
+	_, ok := d.s.logical.watches[key]
+	_, sub := d.s.logical.subagentWatches[key]
+	_, followed := d.s.logical.subagentFollows[key]
 	d.s.logical.mu.Unlock()
-	return ok || d.Devices.Watched(machine, session)
+	return ok || sub || followed || d.Devices.Watched(machine, session)
 }
 
 func (d *logicalDevices) CallNode(ctx context.Context, machine, method string, raw json.RawMessage) (json.RawMessage, error) {
@@ -667,6 +748,9 @@ func (d *logicalDevices) Follow(ctx context.Context, machine, session string, on
 	if !ok {
 		return d.Devices.Follow(ctx, machine, session, on)
 	}
+	if parent, agent, ok := splitSubagent(session); ok {
+		return d.followSubagent(ctx, st, machine, session, parent, agent, on)
+	}
 	c, err := d.s.host.LogicalConversation(ctx, st, machine, session)
 	if err != nil {
 		return err
@@ -677,7 +761,7 @@ func (d *logicalDevices) Follow(ctx context.Context, machine, session string, on
 	if c.Deleted {
 		return db.ErrConversationDeleted
 	}
-	if conversationhistory.RootMachine(d.Devices, c, machine, session) != c.MachineID || c.SessionID != session {
+	if !d.namesRoot(c, machine, session) {
 		return d.s.host.Refusal(ctx, "private_segment")
 	}
 	a, ok := c.Active()

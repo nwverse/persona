@@ -347,7 +347,7 @@ func (s *Service) logicalSwitchInFlight(ctx context.Context, machine, id string)
 	if !ok {
 		return nil
 	}
-	c, err := st.LogicalConversation(ctx, machine, id)
+	c, err := s.physicalLogicalConversation(ctx, st, machine, id)
 	if err != nil || c == nil || c.Deleted || c.Switch == nil || c.Switch.Phase == "active" {
 		return nil
 	}
@@ -470,6 +470,9 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	id, _ := p["session_id"].(string)
 	if id == "" {
 		return nil, false, nil
+	}
+	if out, handled, err := s.logicalHistory().SubagentCall(ctx, st, machine, method, id, raw); handled {
+		return out, true, err
 	}
 	c, err := s.physicalLogicalConversation(ctx, st, machine, id)
 	if err != nil {
@@ -947,7 +950,7 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 	if !ok {
 		return false, nil
 	}
-	c, err := st.LogicalConversation(ctx, machine, session)
+	c, err := s.physicalLogicalConversation(ctx, st, machine, session)
 	if err != nil {
 		s.logf("load logical conversation model (%s/%s): %v", machine, short(session), err)
 		return true, i18n.Err("assistant-model_pick.err_unreadable")
@@ -1301,7 +1304,7 @@ func (s *Service) NodeEvent(machine, event string, raw json.RawMessage) bool {
 // lane (#19908: supervise_owner_result.go, todo_context_snapshot.go) until that lane can name the component, and
 // visibleSegments also conversations_switch_fresh_segment_test.go, whose import of the component would add a root
 // test line. physicalHistoryCall, logicalHistoryPage and logicalFullItem serve the topics component's adapter
-// (topics_wire.go), and logicalPageLimit, a one-line copy over histguard's, the root's topics test
+// (kernel/assembly/topics.go), and logicalPageLimit, a one-line copy over histguard's, the root's topics test
 // (conversation_topics_test.go), until those files are next edited.
 func visibleSegments(c *db.LogicalConversation) []logwire.Segment {
 	return logicalhistory.VisibleSegments(c)

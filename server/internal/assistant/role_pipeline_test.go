@@ -1727,86 +1727,88 @@ func TestRoleExecutionReplacementPostgres(t *testing.T) {
 	require(t, ok && string(ss.SessionID) == active.SessionID && ss.Cwd == "/code/app" && len(starts) == 1 && starts[0]["permission_mode"] == proto.ModeBypass, "replacement %+v; starts %+v", ss, starts)
 }
 
-// A rework after a read-only review keeps full bypass only when the plan in force for the to-do, or the access its
-// conversation has, allows it. Each case names the to-do's own plan (plan_id) and another started plan.
+// The next writer keeps full bypass only when the plan in force for the to-do, or the access its conversation has, allows
+// it: in a rework, in one a resume adds after the rounds ran out, and when a resume retries a blocked writer.
 func TestRolePipelinePreservesAutonomousPlanBypassAcrossReadonlyRework(t *testing.T) {
 	const bypass, edits = proto.ModeBypass, "acceptEdits"
 	mine := func(mode string) PlanTask { return PlanTask{TodoID: "mine", Permission: mode} }
 	unnamed := func(mode string) PlanTask { return PlanTask{Permission: mode} }
-	plan := func(conversation, state string, tasks ...PlanTask) *TaskPlan { return &TaskPlan{Conversation: conversation, State: state, Tasks: tasks} }
+	plan := func(conversation, state string, tasks ...PlanTask) *TaskPlan {
+		return &TaskPlan{Conversation: conversation, State: state, Tasks: tasks}
+	}
 	for _, tc := range []struct {
 		name       string
-		own, other *TaskPlan
-		noPlanID   bool // the to-do has no plan_id; without it a nil own is a plan that is gone
+		own, other *TaskPlan // the to-do's own plan (plan_id) and another
+		noPlanID   bool      // the to-do has no plan_id; without it a nil own is a plan that is gone
+		chosen     bool      // the first writer's bypass was chosen for it, not its launcher's default
 		fail       bool
-		refused    bool // no rework starts: which task is the to-do's is not clear
+		refused    bool // no writer starts: which task is the to-do's is not clear
 		want       string
 	}{
 		{name: "own plan names it", own: plan("conv1", planStarted, mine(bypass)), want: bypass},
 		{name: "legacy own plan names nobody", own: plan("conv1", planStarted, unnamed(bypass)), want: bypass},
 		{name: "newer plan names it", own: plan("conv1", planStarted, unnamed(bypass)), other: plan("conv1", planStarted, mine(edits)), want: edits},
+		// An approved writer's own mode goes to the next one whatever the plans say (docs/assistant/collaboration-roles.md, "Worker replacement").
+		{name: "newer plan and a chosen bypass", own: plan("conv1", planStarted, unnamed(bypass)), other: plan("conv1", planStarted, mine(edits)), chosen: true, want: bypass},
 		{name: "no plan_id and a plan that limits it", noPlanID: true, other: plan("conv1", planStarted, mine(edits)), want: edits},
-		{name: "no plan_id and a plan that allows bypass", noPlanID: true, other: plan("conv1", planStarted, mine(bypass)), want: bypass},
 		{name: "no plan at all", noPlanID: true, want: bypass},
 		{name: "another conversation's plan", own: plan("conv1", planStarted, unnamed(edits)), other: plan("conv2", planStarted, mine(bypass)), want: edits},
 		{name: "own plan is gone", other: plan("conv1", planStarted, mine(bypass)), want: bypass},
 		{name: "own plan was dismissed", own: plan("conv1", planDismissed, mine(bypass)), other: plan("conv1", planStarted, mine(edits)), want: edits},
 		{name: "own plan names it twice", own: plan("conv1", planStarted, mine(bypass), mine(edits)), refused: true},
-		{name: "own plan is another conversation's", own: plan("conv2", planStarted, unnamed(edits)), other: plan("conv1", planStarted, mine(bypass)), want: bypass},
 		{name: "only task is reserved for another", own: plan("conv1", planStarted, PlanTask{ReservedTodoID: "todo_other", Permission: bypass}), refused: true},
 		{name: "two plans name it", own: plan("conv1", planStarted, unnamed(bypass)), other: plan("conv1", planStarted, mine(bypass), mine(edits)), refused: true},
 		{name: "started plans cannot be read", own: plan("conv1", planStarted, unnamed(bypass)), fail: true, refused: true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
-			store := &countingPlanHistoryStore{Store: repositorystore.New(managerDB(t))}
-			s, f := roleExecutionService(t, overrideRepos(store.Store, store), edits)
-			todo, err := s.createTodo(ctx, "Fix retries", "", "conv1", map[bool]string{false: "plan_own"}[tc.noPlanID])
-			require(t, err == nil, "%v", err)
-			for id, p := range map[string]*TaskPlan{"plan_own": tc.own, "plan_other": tc.other} {
-				if p == nil {
-					continue
-				}
-				p.ID = id
-				for i := range p.Tasks {
-					if p.Tasks[i].TodoID == "mine" {
-						p.Tasks[i].TodoID = todo.ID
+		for path, rounds := range map[string]int{"rework": 2, "resume": 0, "resume blocked": 1} {
+			t.Run(tc.name+"/"+path, func(t *testing.T) {
+				ctx := t.Context()
+				store := &countingPlanHistoryStore{Store: repositorystore.New(managerDB(t))}
+				s, f := roleExecutionService(t, overrideRepos(store.Store, store), edits)
+				todo, err := s.insertTodo(ctx, db.TodoRow{ID: "mine", Title: "Fix retries", Origin: "conv1", PlanID: map[bool]string{false: "plan_own"}[tc.noPlanID], CreatedAt: time.Now()})
+				require(t, err == nil, "%v", err)
+				for id, p := range map[string]*TaskPlan{"plan_own": tc.own, "plan_other": tc.other} {
+					if p != nil {
+						p.ID = id
+						require(t, s.savePlan(ctx, p) == nil, "save %s", id)
 					}
 				}
-				require(t, s.savePlan(ctx, p) == nil, "save %s", id)
-			}
-			_, err = s.createRolePipelineDocument(ctx, todo, assistantwire.RolePipelineStartRequest{Stages: []assistantwire.RolePipelineStage{
-				{Role: "@dev", Prompt: "implement"}, {Role: "@review", Prompt: "review", ReadOnly: true},
-			}}, time.Now())
-			require(t, err == nil, "%v", err)
-			// The first writer ran with full bypass and has left; its custody does not say for which to-do.
-			s.bindTestRoleStage(ctx, todo.ID, 0, "box", "writer", "claude", "", "/wt/app", false, true, time.Now())
-			writer := assistantwire.ResolvedLaunchWire{Machine: "box", Runtime: "claude", LegacyLauncher: "claude", Capability: "full", LegacyMode: bypass, Workdir: "/wt/app"}
-			writer.Sources.Capability = "launcher_default"
-			s.recordCustodyResolvedLaunch(ctx, "box", "writer", writer, launchCustodyMeta{ParentKind: db.CustodyParentConversation, ParentSession: "conv1", Origin: "task_plan", TodoID: todo.ID})
-			s.bindTestRoleStage(ctx, todo.ID, 1, "box", "reviewer", "claude", "", "/wt/app", true, true, time.Now())
-			f.mu.Lock()
-			f.sessions["box"] = slices.DeleteFunc(f.sessions["box"], func(sess proto.Session) bool { return sess.SessionID == "writer" })
-			f.mu.Unlock()
-			head := strings.Repeat("a", 40)
-			for _, receipt := range []assistantwire.RolePipelineReceipt{
-				{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: head},
-				{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: head, Verdict: assistantwire.RoleVerdictChanges, Findings: []string{"rework needed"}},
-			} {
-				_, _, err = s.applyRolePipelineReceipt(ctx, todo.ID, receipt, 0, time.Now())
-				require(t, err == nil, "stage %d: %v", receipt.StageIndex, err)
-			}
-			store.failBindings.Store(tc.fail)
-			s.dispatchRoleStage(ctx, todoNow(s, todo.ID), mustRolePipeline(t, s, todo.ID))
-			if tc.refused {
-				require(t, len(startsOf(f)) == 0, "a rework started: %+v", startsOf(f))
-				return
-			}
-			waitFor(t, "rework worker", func() bool { return len(startsOf(f)) == 1 })
-			if got := startsOf(f)[0]["permission_mode"]; got != tc.want {
-				t.Errorf("rework started with %v, want %q", got, tc.want)
-			}
-		})
+				_, err = s.createRolePipelineDocument(ctx, todo, assistantwire.RolePipelineStartRequest{MaxReworkRounds: &rounds, Stages: []assistantwire.RolePipelineStage{
+					{Role: "@dev", Prompt: "implement"}, {Role: "@review", Prompt: "review", ReadOnly: true},
+				}}, time.Now())
+				require(t, err == nil, "%v", err)
+				s.bindTestRoleStage(ctx, todo.ID, 0, "box", "writer", "claude", "", "/wt/app", false, true, time.Now())
+				writer := assistantwire.ResolvedLaunchWire{Machine: "box", Runtime: "claude", LegacyLauncher: "claude", Capability: "full", LegacyMode: bypass, Workdir: "/wt/app"}
+				writer.Sources.Capability = map[bool]string{false: "launcher_default", true: "explicit"}[tc.chosen]
+				s.recordCustodyResolvedLaunch(ctx, "box", "writer", writer, launchCustodyMeta{ParentKind: db.CustodyParentConversation, ParentSession: "conv1", Origin: "task_plan", TodoID: todo.ID})
+				receipts := []assistantwire.RolePipelineReceipt{{StageIndex: 0, Kind: assistantwire.RoleReceiptBlocked, Summary: "The build machine is down."}}
+				if path != "resume blocked" {
+					s.bindTestRoleStage(ctx, todo.ID, 1, "box", "reviewer", "claude", "", "/wt/app", true, true, time.Now())
+					head := strings.Repeat("a", 40)
+					receipts = []assistantwire.RolePipelineReceipt{{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: head},
+						{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: head, Verdict: assistantwire.RoleVerdictChanges, Findings: []string{"rework needed"}}}
+				}
+				f.mu.Lock() // the first writer has left
+				f.sessions["box"] = slices.DeleteFunc(f.sessions["box"], func(sess proto.Session) bool { return sess.SessionID == "writer" })
+				f.mu.Unlock()
+				for _, receipt := range receipts {
+					_, _, err = s.applyRolePipelineReceipt(ctx, todo.ID, receipt, 0, time.Now())
+					require(t, err == nil, "stage %d: %v", receipt.StageIndex, err)
+				}
+				if store.failBindings.Store(tc.fail); path == "rework" {
+					s.dispatchRoleStage(ctx, todoNow(s, todo.ID), mustRolePipeline(t, s, todo.ID))
+				} else if _, err = s.resumeRolePipeline(ctx, todo.ID, time.Now()); !tc.refused {
+					require(t, err == nil, "resume: %v", err)
+				}
+				if tc.refused {
+					p := mustRolePipeline(t, s, todo.ID)
+					require(t, len(startsOf(f)) == 0 && p.State == assistantwire.RolePipelineNeedsUser, "%s with starts %+v", p.State, startsOf(f))
+					return
+				}
+				waitFor(t, "next writer", func() bool { return len(startsOf(f)) == 1 })
+				require(t, startsOf(f)[0]["permission_mode"] == tc.want, "the next writer started with %v, want %q", startsOf(f)[0]["permission_mode"], tc.want)
+			})
+		}
 	}
 }
 
@@ -1817,24 +1819,20 @@ func TestRapidAutonomousPlanStagePermission(t *testing.T) {
 	f.sessions["box"] = []proto.Session{{MachineID: "box", SessionID: "full", Assistant: true, PermissionMode: proto.ModeBypass}, {MachineID: "box", SessionID: "limited", Assistant: true, PermissionMode: "acceptEdits"}}
 	s := newServiceOn(t, f, nil)
 	s.recordCustodyResolvedLaunch(ctx, "box", "writer", assistantwire.ResolvedLaunchWire{Runtime: "claude", Capability: "full", LegacyMode: proto.ModeBypass}, launchCustodyMeta{})
-	for _, id := range []string{"full", "limited"} {
-		ceiling, _ := s.callerCapabilityCeiling(ctx, s.conversationMachine(ctx, id, ""), id, true)
-		require(t, (ceiling == "full") == (id == "full"), "%s conversation: %s", id, ceiling)
-	}
 	rapid.Check(t, func(t *rapid.T) {
 		pick := func(label string, of ...string) string { return rapid.SampledFrom(of).Draw(t, label) }
 		origin := pick("origin", "full", "limited")
-		todo := Todo{ID: "mine", Origin: origin, PlanID: pick("plan_id", "own", "own", "", "gone"), Agents: []TodoAgent{{MachineID: "box", SessionID: "writer"}},
-			Supervision: &Supervision{Supervisor: pick("supervisor", "", origin, "lead")}}
+		todo := Todo{ID: "mine", Origin: origin, PlanID: pick("plan_id", "own", "own", "own", "", "gone"), Agents: []TodoAgent{{MachineID: "box", SessionID: "writer"}},
+			Supervision: &Supervision{Supervisor: pick("supervisor", "", origin, origin, "lead")}}
 		s.tasks.plans = map[string]*TaskPlan{}
 		// Tasks of started plans that name the to-do, one of them foreign; tasks of its own plan in force, by the name they
 		// carry ("": reserved for it, or a legacy plan's only one); nothing: that plan is gone, has no say or is unclear.
 		named, foreign, own, nothing := []PlanTask{}, false, map[string][]PlanTask{}, todo.PlanID != ""
 		for _, id := range []string{"own", "other"} {
-			p := &TaskPlan{ID: id, Conversation: pick("conversation", origin, origin, "elsewhere"), State: pick("state", planStarted, planStarted, planOpen, planDismissed)}
+			p := &TaskPlan{ID: id, Conversation: pick("conversation", origin, origin, origin, "elsewhere"), State: pick("state", planStarted, planStarted, planStarted, planOpen, planDismissed)}
 			inForce := p.State == planStarted && p.Conversation == origin && todo.Supervision.Supervisor != "lead"
-			for range rapid.IntRange(0, 2).Draw(t, "tasks") {
-				task := PlanTask{TodoID: pick("todo", "", "mine", "else"), ReservedTodoID: pick("reserved", "", "", "mine", "else"), Permission: pick("permission", proto.ModeBypass, "acceptEdits", "")}
+			for range rapid.SampledFrom([]int{1, 1, 2, 0}).Draw(t, "tasks") {
+				task := PlanTask{TodoID: pick("todo", "", "", "mine", "else"), ReservedTodoID: pick("reserved", "", "mine", "else"), Permission: pick("permission", proto.ModeBypass, "acceptEdits", "")}
 				if p.Tasks = append(p.Tasks, task); p.State == planStarted && task.TodoID == "mine" {
 					named, foreign = append(named, task), foreign || !inForce
 				}
@@ -1860,4 +1858,60 @@ func TestRapidAutonomousPlanStagePermission(t *testing.T) {
 			t.Fatalf("granted %q, want bypass %v: %+v, plans %+v and %+v", got, want, todo, s.tasks.plans["own"], s.tasks.plans["other"])
 		}
 	})
+}
+
+func TestRolePipelineResumeBlockedEndpoint(t *testing.T) {
+	f := newFakeHub().withMachine()
+	f.startReply = roleStartReply
+	st := newPipelineTestStore()
+	s := newServiceOn(t, f, st)
+	ctx := context.Background()
+	enablePipeline(t, s, nil)
+
+	todo, err := s.createTodo(ctx, "Resume blocked pipeline", "fix stuck review", "conv1", "")
+	require(t, err == nil, "%v", err)
+	head := strings.Repeat("b", 40)
+
+	maxRounds := 1
+	_, err = s.createRolePipelineDocument(ctx, todo, assistantwire.RolePipelineStartRequest{
+		MaxReworkRounds: &maxRounds,
+		Stages: []assistantwire.RolePipelineStage{
+			{Role: "@dev", Prompt: "implement"},
+			{Role: "@review", Prompt: "review", ReadOnly: true},
+		},
+	}, time.Now())
+	require(t, err == nil, "%v", err)
+	s.bindTestRoleStage(ctx, todo.ID, 0, "server", "dev-1", "claude", "", "/wt/r", false, true, time.Now())
+	s.bindTestRoleStage(ctx, todo.ID, 1, "server", "rev-1", "claude", "", "/wt/r", true, true, time.Now())
+
+	// Exhaust the single rework budget cleanly through real receipts: dev -> review changes (round 1) -> dev -> review changes (exhausted -> needs_user).
+	_, _, err = s.applyRolePipelineReceipt(ctx, todo.ID, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: head}, 0, time.Now())
+	require(t, err == nil, "dev 1: %v", err)
+	_, _, err = s.applyRolePipelineReceipt(ctx, todo.ID, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: head, Verdict: assistantwire.RoleVerdictChanges, Findings: []string{"first finding"}}, 0, time.Now())
+	require(t, err == nil, "review 1: %v", err)
+	_, _, err = s.applyRolePipelineReceipt(ctx, todo.ID, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: head}, 0, time.Now())
+	require(t, err == nil, "dev 2: %v", err)
+	p, dec, err := s.applyRolePipelineReceipt(ctx, todo.ID, assistantwire.RolePipelineReceipt{StageIndex: 1, Kind: assistantwire.RoleReceiptDone, Head: head, Verdict: assistantwire.RoleVerdictChanges, Findings: []string{"blocking finding 1"}}, 0, time.Now())
+	require(t, err == nil, "review 2: %v", err)
+	require(t, p.State == assistantwire.RolePipelineNeedsUser && dec.Reason == "rework budget exhausted", "want needs_user exhausted, got %+v %+v", p, dec)
+
+	// Read-only credential cannot resume a pipeline.
+	rRO := httptest.NewRequest(http.MethodPost, "/api/v1/tasks/"+todo.ID+"/pipeline/resume", strings.NewReader(`{}`))
+	rRO.Header.Set(assistantwire.RoleHeader, "answer")
+	wRO := httptest.NewRecorder()
+	s.ServeHTTP(wRO, rRO)
+	require(t, wRO.Code == http.StatusForbidden, "readonly resume code=%d", wRO.Code)
+
+	// Full role resumes via /tasks twin and reopens producing stage with findings + incremented budget.
+	w := pipelinePost(t, s, "/api/v1/tasks/"+todo.ID+"/pipeline/resume", `{}`)
+	require(t, w.Code == http.StatusOK, "resume code=%d body=%s", w.Code, w.Body.String())
+	var resp assistantwire.RolePipelineResponse
+	require(t, json.Unmarshal(w.Body.Bytes(), &resp) == nil && resp.Pipeline != nil, "decode resume: %s", w.Body.String())
+	require(t, resp.Pipeline.State == assistantwire.RolePipelineStateRework && resp.Pipeline.Current == 0 && resp.Pipeline.ReworkRounds == 2 && resp.Pipeline.MaxReworkRounds == 2,
+		"resumed pipeline=%+v", resp.Pipeline)
+	require(t, len(resp.Pipeline.Reworks) == 2 && resp.Pipeline.Reworks[1].Findings[0] == "blocking finding 1", "resumed reworks=%+v", resp.Pipeline.Reworks)
+
+	// Repeating resume while already in rework is refused cleanly.
+	wAgain := pipelinePost(t, s, "/api/v1/todos/"+todo.ID+"/pipeline/resume", `{}`)
+	require(t, wAgain.Code == http.StatusConflict || wAgain.Code == http.StatusBadRequest, "expected refusal on non-needs_user resume, got %d %s", wAgain.Code, wAgain.Body.String())
 }

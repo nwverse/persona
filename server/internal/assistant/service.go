@@ -641,9 +641,69 @@ type Service struct {
 	// repomirrorsComponent is the repomirrors component (repositories.go: repomirrors() reads it, and makes it for a
 	// Service a test builds as a literal).
 	repomirrorsComponent atomic.Pointer[repomirrors.Component]
-	// topicsComponent is the conversation topics component (topics_wire.go: topics() reads it, and makes it for a
-	// Service a test builds as a literal).
+	// topicsComponent is the conversation topics component (topics() below reads it, and makes it for a Service a test
+	// builds as a literal).
 	topicsComponent atomic.Pointer[topics.Component]
+}
+
+// topics returns the conversation topics component, making it on first use. The component keeps its workers and book
+// in the Service's atomic pointer; its Host adapter and typed ports live in kernel/assembly.
+func (s *Service) topics() *topics.Component {
+	if c := s.topicsComponent.Load(); c != nil {
+		return c
+	}
+	s.topicsComponent.CompareAndSwap(nil, assembly.NewTopics(s, s, newTopicsPorts(s),
+		topics.WithExtensionSource(func() any { return s.ext }),
+		topics.WithSpaceHidden(s.extensionHides),
+		topics.WithSpaceDomain(func(ctx context.Context, space string) string { return s.spaceProfile(ctx, space).Domain }),
+		topics.WithOutwardReader(s.outwardReader)))
+	return s.topicsComponent.Load()
+}
+
+func newTopicsPorts(s *Service) assembly.TopicsPorts {
+	return assembly.TopicsPorts{
+		ConversationLink: func(session, machine string) string {
+			return s.logicalHistory().ConversationLink(session, machine, s.id)
+		},
+		AutoOn:              s.conversationTopicsAutoOn,
+		ContextOn:           s.conversationTopicsContextOn,
+		ConversationEvent:   s.conversationEvent,
+		HistoryEligible:     s.historyEligible,
+		HistorySession:      s.historySession,
+		IsBackgroundSession: s.isBackgroundSession,
+		IsGuest:             s.isGuest,
+		KnowledgeModel:      func() topics.JSONModel { return s.models().PurposeModel("kb") },
+		LogicalChanged:      func() { s.logicalHistory().LogicalChanged() },
+		LogicalConversationSpace: func(ctx context.Context, c *db.LogicalConversation) (string, bool) {
+			return s.logicalHistory().LogicalConversationSpace(ctx, c)
+		},
+		LogicalFullItem: s.logicalFullItem,
+		LogicalHistoryPage: func(ctx context.Context, st topics.LogicalStore, c *db.LogicalConversation, p historyParams) (historyPage, error) {
+			return s.logicalHistoryPage(ctx, st, c, p)
+		},
+		NoteSpace:           s.conversationTopicNoteSpace,
+		Persistent:          s.conversationTopicBoardPersistent,
+		PhysicalAliases:     s.physicalAliases,
+		PhysicalHistoryCall: s.physicalHistoryCall,
+		PhysicalSameMachine: s.physicalSameMachine,
+		RecoverySpace:       s.conversationTopicsRecoverySpace,
+		RequestMachine:      s.conversationTopicRequestMachine,
+		SourceExecutionIdentity: func(ctx context.Context, machine string, row proto.Session, listed bool) string {
+			if agent := sessionEngineAgent(row); listed && models.AssistantKind(agent) != "" {
+				if id := proto.AssistantExecutionIdentity(agent, row.SourceKind, row.SourceInstanceID, row.Launcher); id != "" {
+					return id
+				}
+			}
+			launcher := s.settings(ctx).Launcher
+			agent := s.models().LauncherAgent(ctx, machine, launcher)
+			return proto.AssistantExecutionIdentity(cmp.Or(models.AssistantKind(agent), "claude"), "", "", launcher)
+		},
+		SpaceConversationOnMachine: s.spaceConversationOnMachine,
+		TodoJourney:                s.conversationTopicTodoJourney,
+		TodoOpen:                   s.conversationTopicTodoOpen,
+		TodoViews:                  s.conversationTopicTodoViews,
+		WithRequestDeviceMemo:      withRequestDeviceMemo,
+	}
 }
 
 // machineHandoff moves the owner's agents to another computer as one background job. It holds no state, so the root
@@ -1668,12 +1728,7 @@ func (s *Service) Resync(ctx context.Context) {
 func (s *Service) seedBookSessionViews(ctx context.Context, cfg Settings) (map[string]*SessionView, func(string, string) *SessionView, map[string]shownTitle, bool) {
 	views := map[string]*SessionView{}
 	view := func(id, machine string) *SessionView {
-		v := views[id]
-		if v == nil {
-			v = &SessionView{MachineID: machine, SessionID: id}
-			views[id] = v
-		}
-		return v
+		return swarmboard.SessionViewOf(views, id, func() string { return machine })
 	}
 	titles, ok := s.conversationTitles()
 	partial := !ok
@@ -1721,17 +1776,20 @@ func (s *Service) seedBookSessionViews(ctx context.Context, cfg Settings) (map[s
 func (s *Service) snapshot(ctx context.Context) Snapshot {
 	cfg := s.settings(ctx)
 	views, view, titles, partial := s.seedBookSessionViews(ctx, cfg)
+	hosted := func(id string) *SessionView { // a missing row's computer is the one hosting id
+		return swarmboard.SessionViewOf(views, id, func() string { return s.directionMachine(ctx, cfg, id) })
+	}
 	snap := Snapshot{Partial: partial, TasksKernel: true}
 	directions, ok := s.directionViews(ctx)
 	snap.Partial = snap.Partial || !ok
 	for id, d := range directions {
-		view(id, s.directionMachine(ctx, cfg, id)).Direction = d
+		hosted(id).Direction = d
 	}
 	// The same canonical name as the direction tree is the active conversation's
 	// identity on every client. Keep its stored ordinary title for when it ends.
 	for id, name := range s.directionSessionNames(ctx, cfg, titles) {
 		if d := s.directionOf(id); name != "" && (d == nil || d.Outside == nil) {
-			view(id, s.directionMachine(ctx, cfg, id)).Title = name
+			hosted(id).Title = name
 		}
 	}
 	snap.Tasks = s.schedule().TaskViews(ctx)
@@ -1745,7 +1803,7 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 	queued, ok := s.queuedRelays()
 	snap.Partial = snap.Partial || !ok
 	for id, q := range queued {
-		view(id, s.directionMachine(ctx, cfg, id)).Queued = q
+		hosted(id).Queued = q
 	}
 	kept, ok := s.keptMessages().Views(ctx)
 	snap.Partial = snap.Partial || !ok
@@ -1762,7 +1820,7 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 		v.Undelivered = append(v.Undelivered, q...) // a logical conversation's input that has not gone in (logical_undelivered.go)
 	}
 	for _, id := range s.heldConversations() {
-		view(id, s.directionMachine(ctx, cfg, id)).Supervising = true // a supervision message started its turn: not pushed (supervise_digest.go)
+		hosted(id).Supervising = true // a supervision message started its turn: not pushed (supervise_digest.go)
 	}
 	if cfg.Main != "" { // Keep the machine supplied by earlier runtime fields when they created the row.
 		view(cfg.Main, cfg.mainRouteMachine()).Title = mainTitle // never its first message, a model's name or a rename (#1313)
