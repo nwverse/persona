@@ -464,7 +464,7 @@ struct CodeTreeRowView: View {
                     .scaledFrame(width: Theme.Size.iconS, height: Theme.Size.iconS)
                 }
                 ThemedIcon(n.isDir ? Theme.Icon.folder : FileViewer.symbol(for: n.name))
-                    .foregroundStyle(n.isDir ? Theme.accent : FileGlyph(n.name).tint ?? Color.secondary)
+                    .foregroundStyle(n.isDir ? Theme.accent : viewed ? Color.secondary : FileGlyph(n.name).tint ?? Color.secondary)
                     .scaledFrame(width: Theme.Size.iconS, height: Theme.Size.iconS)
                 Text(n.name).font(Theme.Font.secondary).foregroundStyle(viewed ? Color.secondary : Color.primary)
                     .lineLimit(1).truncationMode(.middle)
