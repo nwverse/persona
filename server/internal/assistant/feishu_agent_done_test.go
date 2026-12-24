@@ -3,6 +3,9 @@
 package assistant
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -92,6 +95,61 @@ func TestFeishuAgentDoneCard(t *testing.T) {
 				t.Fatalf("posted %d cards, want still 1", len(got))
 			}
 		})
+	}
+}
+
+// Core attaches the shared story only after the existing AgentDone routing/privacy gates. The
+// blocker remains the Agent's reported body and gains the canonical single-task scene link.
+func TestFeishuAgentDoneBlockedTaskStory(t *testing.T) {
+	needsLarkLayer(t)
+	ft := newFleetTest(t)
+	answerAgentDoneBotFeatures(ft, FeishuFeatures{Main: true, Cards: true, Sync: true, Pushes: true})
+	ctx := context.Background()
+	todo, err := ft.s.createTodo(ctx, "Fix sign-in", "notes", "conv1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ft.s.linkTodoAgent(ctx, todo.ID, "mac", "s1", "Fix sign-in", "/code/app", "claude"); err != nil {
+		t.Fatal(err)
+	}
+	ft.s.todos.mu.Lock()
+	current := ft.s.todos.todos[todo.ID]
+	current.Brief = &TaskBrief{briefRecord: briefRecord{Goal: "Restore owner sign-in", Reason: "The release is waiting"}}
+	current.StateRevision = 12
+	ft.s.todos.mu.Unlock()
+	sess := agentSession()
+	sess.Work = &proto.WorkState{Phase: proto.WorkBlocked, Line: "Need the owner to approve access"}
+	head, text := doneAlertIn(i18n.En, sess, false)
+	notice := ft.s.taskStoryNoticeFor(ctx, todoNow(ft.s, todo.ID))
+	webResponse := serve(ft.s, http.MethodGet, "/api/v1/todos/"+todo.ID+"/journey", "")
+	if webResponse.Code != http.StatusOK {
+		t.Fatalf("read Web blocker story: %d %s", webResponse.Code, webResponse.Body.String())
+	}
+	var projected assistantwire.TodoJourney
+	if err := json.Unmarshal(webResponse.Body.Bytes(), &projected); err != nil {
+		t.Fatal(err)
+	}
+	if notice == nil || projected.Story == nil || notice.SourceRevision == "" || notice.SourceRevision != projected.Story.SourceRevision ||
+		notice.Goal != projected.Story.Goal.Text || notice.WhyNow != projected.Story.Origin.Reason {
+		t.Fatalf("blocker Web/Feishu story diverged: Web=%+v Feishu=%+v", projected.Story, notice)
+	}
+	ft.s.feishuAgentDone("mac", sess, head, text, "Mac", false)
+	posts := waitAgentDonePosts(ft, 1)
+	if len(posts) != 1 {
+		t.Fatalf("blocked task posted %d cards, want 1", len(posts))
+	}
+	card, _ := posts[0]["card"].(string)
+	for _, want := range []string{"Restore owner sign-in", "The release is waiting", "Need the owner to approve access", `"default_url":"https://hub.example/todos/` + todo.ID + `"`} {
+		if !strings.Contains(card, want) {
+			t.Errorf("blocked production card lacks %q: %s", want, card)
+		}
+	}
+	if strings.Contains(strings.ToLower(card), "verified") {
+		t.Errorf("reported blocker became verified: %s", card)
+	}
+	fallback, _ := posts[0]["fallback"].(string)
+	if !strings.Contains(fallback, "Restore owner sign-in") || !strings.Contains(fallback, "The release is waiting") {
+		t.Errorf("blocked card fallback lost story: %q", fallback)
 	}
 }
 

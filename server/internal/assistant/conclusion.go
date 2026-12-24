@@ -147,6 +147,29 @@ func acceptedNote(l i18n.Lang, a *acceptAsk) string {
 	return i18n.T(l, "assistant-reports.accepted")
 }
 
+// decisionResolvedNote keeps the existing what/outcome note and adds who resolved it and when.
+// AcceptedAt and the actor flags come from the durable decision round, never from card prose.
+func decisionResolvedNote(l i18n.Lang, loc *time.Location, a *acceptAsk) string {
+	note := acceptedNote(l, a)
+	if !decideAsk(a) || a.AcceptedAt.IsZero() {
+		return note
+	}
+	whoKey := "decision_resolved_by_owner"
+	switch {
+	case a.ByDefault:
+		whoKey = "decision_resolved_by_default"
+	case a.Superseded, a.BySupervisor:
+		whoKey = "decision_resolved_by_supervisor"
+	case a.AgentReply != nil && a.AgentReply.Handled:
+		whoKey = "decision_resolved_by_agent"
+	}
+	when := a.AcceptedAt.In(loc).Format("2006-01-02 15:04")
+	resolved := i18n.T(l, "assistant-reports.decision_resolved_at", i18n.Args{
+		"who": i18n.T(l, "assistant-reports."+whoKey), "when": when,
+	})
+	return strings.Join([]string{note, resolved}, "\n")
+}
+
 // conclusionCard is a conclusion's card: for non-decision outcomes, the verdict line, the link, and "Got it";
 // for decisions (outcomeDecide), a dedicated decision header/tag, concise first-screen headline and compact
 // options (strictly bounded so primary buttons stay in the mobile first screen), and a collapsed detail panel
@@ -232,6 +255,16 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		color, tagColor = botcard.Grey, botcard.Neutral
 	}
 	delivery := currentDelivery(t)
+	story := a.Story
+	if story == nil {
+		story = s.decisionStoryNoticeFor(ctx, t, &a)
+	}
+	policyAsk := a
+	policyAsk.Story = story
+	policyBlocked := s.askPolicyBlocked(ctx, t, &policyAsk)
+	if policyBlocked {
+		story = nil
+	}
 	c := botcard.NewCard(title, color, clipWordSafe(oneLine(verdictText(l, &a, delivery)), decisionSummaryMaxRunes)).
 		Tag(i18n.T(l, "assistant-reports.tag_decision"), tagColor)
 
@@ -255,6 +288,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		}
 	}
 	c.Markdown(botcard.EscapeMarkdown(verdictLine))
+	c.Note(story.text(l))
 
 	optionsNeedDetail := hasOptionLeadsOverflow(&a)
 	var clippedRecommend string
@@ -296,7 +330,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	}
 	var visualCue string
 	visual := a.VisualEvidence
-	if visual.HasAny() && s.askPolicyBlocked(ctx, t, &a) {
+	if visual.HasAny() && policyBlocked {
 		visual = nil
 	}
 	hasVisual := visual.HasAny() && visualEvidenceSummary(l, visual) != ""
@@ -324,7 +358,10 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		return false
 	}
 	deadlineShownInMeta := tryMeta(deadlineLine)
-	costShownInMeta := tryMeta(costLine)
+	costShownInMeta := false
+	if story == nil || story.Impact == "" {
+		costShownInMeta = tryMeta(costLine)
+	}
 	tryMeta(visualCue)
 	tryMeta(originShort)
 	if len(metaParts) > 0 {
@@ -411,7 +448,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 	}
 
 	if !a.AcceptedAt.IsZero() {
-		noteText := acceptedNote(l, &a)
+		noteText := decisionResolvedNote(l, loc, &a)
 		appendTail := func(dst *botcard.Card) {
 			dst.Note(noteText)
 			appendLinksTo(dst)
@@ -607,6 +644,7 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 		if a.ForBriefing {
 			a.RaisedBy = in.RaisedBy
 		}
+		a.Story = s.decisionStoryNoticeFor(ctx, t, &a)
 	}
 	if a.Reason == "" && in.Outcome == outcomeDone {
 		a.Reason = i18n.T(l, "assistant-reports.verdict_done_default")

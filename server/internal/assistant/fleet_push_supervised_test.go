@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A turn of an Agent on a supervised task sends neither the phone's "finished" push nor the Lark card, whoever
@@ -58,6 +59,46 @@ func TestSupervisedAgentFinishIsNotPushed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Worker-only state and story churn never becomes an owner alert: the supervisor follows up and
+// uses the existing conclusion path only when the task reaches an owner-material outcome.
+func TestSupervisedWorkerChurnStaysSilent(t *testing.T) {
+	runSupervisedBubble(t, "blocked, reply, failure and normal worker turns", true, func(t *testing.T, e *supervisedEnv) {
+		todo := e.task("conv1", "conv1")
+		e.holdDone()
+		turns := []struct {
+			name  string
+			apply func(*proto.Session)
+		}{
+			{"blocked", func(s *proto.Session) {
+				s.Work = &proto.WorkState{Phase: proto.WorkBlocked, Line: "Waiting for a worker-only resource"}
+			}},
+			{"awaiting reply", func(s *proto.Session) {
+				s.AwaitsReply, s.State, s.LastText = true, proto.StateNeedsYou, "Which worker branch should I use?"
+			}},
+			{"failure", func(s *proto.Session) { s.TurnError = "worker process failed" }},
+			{"normal", func(s *proto.Session) { s.LastText = "Worker finished one step" }},
+		}
+		for i, turn := range turns {
+			sess := supAgentSession()
+			turn.apply(&sess)
+			driveAgentDone(e.fleetTest, sess)
+			e.finishNow()
+			e.s.todos.mu.Lock()
+			if current := e.s.todos.todos[todo.ID]; current != nil {
+				current.StateRevision++
+				current.Notes = fmt.Sprintf("worker-only story change %d: %s", i, turn.name)
+			}
+			e.s.todos.mu.Unlock()
+		}
+		if got := e.agentDoneCards(); len(got) != 0 {
+			t.Fatalf("worker churn posted %d cards, want none: %+v", len(got), got)
+		}
+		if got := e.donePushes(); len(got) != 0 {
+			t.Fatalf("worker churn pushed %d notifications, want none: %+v", len(got), got)
+		}
+	})
 }
 
 // An Agent nobody supervises (on no to-do, or on a to-do the user made, which has no ledger) is pushed and gets its

@@ -213,6 +213,9 @@ func (s *Service) retryAcceptance(now time.Time) {
 			b.mu.Unlock()
 			s.prepareDecisionTodoImages(t, &cp)
 			visualUpdated := s.prepareVisualEvidence(ctx, t, &cp)
+			if decideAsk(&cp) && visualUpdated {
+				cp.Story = s.decisionStoryNoticeFor(ctx, t, &cp)
+			}
 			mid, err := s.chat().Post(ctx, larkhost.Target{}, "", s.acceptCard(ctx, t, cp, false), askSummary(s.botLang(ctx), &cp), acceptCardKey(id, cp.AskedAt))
 			if err != nil {
 				if visualUpdated {
@@ -221,6 +224,9 @@ func (s *Service) retryAcceptance(now time.Time) {
 					b.mu.Lock()
 					if cur := b.asks[id]; cur != nil && cur.AskedAt.Equal(cp.AskedAt) {
 						cur.VisualEvidence = cp.VisualEvidence.Clone()
+						if decideAsk(&cp) {
+							cur.Story = ownCopy(cp.Story)
+						}
 						s.saveAcceptLocked(ctx)
 					}
 					b.mu.Unlock()
@@ -233,6 +239,9 @@ func (s *Service) retryAcceptance(now time.Time) {
 			if a := b.asks[id]; a != nil && a.AskedAt.Equal(cp.AskedAt) {
 				if visualUpdated {
 					a.VisualEvidence = cp.VisualEvidence.Clone()
+					if decideAsk(&cp) {
+						a.Story = ownCopy(cp.Story)
+					}
 				}
 				a.MessageID, a.Messages = mid, append(a.Messages, mid)
 				if cp.AcceptedAt.IsZero() && !a.AcceptedAt.IsZero() {

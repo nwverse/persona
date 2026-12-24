@@ -501,6 +501,9 @@ func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bo
 		if c := fullCostOfWaiting(a); c != "" {
 			parts = append(parts, c)
 		}
+		if a.Story != nil {
+			parts = append(parts, a.Story.Goal, a.Story.WhyNow, a.Story.Impact)
+		}
 		for _, o := range a.Options {
 			parts = append(parts, o.Label, o.LeadsTo)
 		}

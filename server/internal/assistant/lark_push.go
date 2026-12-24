@@ -195,9 +195,23 @@ func (s *Service) feishuAgentDone(machine string, sess proto.Session, head, text
 			head = strings.Replace(head, donealert.Title(sess), clip(oneLine(tab), 70), 1)
 		}
 		failed, blocked := doneAlertState(sess)
+		var story *taskStoryNotice
+		if task, found := s.taskOf(ctx, s.canonical(machine), session); found {
+			story = s.taskStoryNoticeFor(ctx, task)
+			if story != nil {
+				story.Scene = todoLink(s.webBase(ctx), task.ID)
+				if s.askPolicyBlocked(ctx, task, &acceptAsk{Reason: text, Story: story}) {
+					story = nil
+				}
+			}
+		}
+		storyText, taskLink := "", ""
+		if story != nil {
+			storyText, taskLink = story.text(s.botLang(ctx)), story.Scene
+		}
 		return assistantwire.LarkAgentDone{
 			Head: s.agentDoneHead(ctx, machine, session, head, failed, blocked), Text: text, Place: place,
-			Secondary: secondary, ThreadTitle: label + " · " + s.machineName(machine),
+			Secondary: secondary, ThreadTitle: label + " · " + s.machineName(machine), StoryText: storyText, TaskLink: taskLink,
 			AwaitsReply: sess.AwaitsReply, Failed: failed, Blocked: blocked,
 		}, true
 	})

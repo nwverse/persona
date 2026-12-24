@@ -429,7 +429,10 @@ func TestNonDecisionConclusionCardsUnchanged(t *testing.T) {
 // direct open_url navigation links (including the Persona to-do page), and show the resolution note.
 func TestDecisionCardEndedStateHidesButtonsKeepsCollapsible(t *testing.T) {
 	needsLarkLayer(t)
-	s, _, todo, _, _ := conclusionService(t, false)
+	s, f, todo, _, _ := conclusionService(t, false)
+	f.mu.Lock()
+	f.hello.Locale = string(i18n.En)
+	f.mu.Unlock()
 	now := time.Now().UTC()
 	ask := acceptAsk{
 		Conclusion: true, Outcome: outcomeDecide, Headline: "Enable Region-B daily schedule?", Reason: "Enable Region-B daily schedule?",
@@ -439,8 +442,12 @@ func TestDecisionCardEndedStateHidesButtonsKeepsCollapsible(t *testing.T) {
 			{Label: "Hold", LeadsTo: "Keeps paused."},
 		},
 		CostOfWaiting: "Delays next run.",
-		Link:          "https://code.example.com/team/service-alpha/-/merge_requests/102",
-		AskedAt:       now.Add(-time.Minute), AcceptedAt: now, Chosen: "Enable", OptionTaken: true,
+		Story: &taskStoryNotice{
+			Goal: "Keep the nightly rollout safe", WhyNow: "The next rollout window is tonight",
+			Impact: "Delays next run.", SourceRevision: "9", Scene: "/todos/" + todo.ID,
+		},
+		Link:    "https://code.example.com/team/service-alpha/-/merge_requests/102",
+		AskedAt: now.Add(-time.Minute), AcceptedAt: now, Chosen: "Enable", OptionTaken: true,
 	}
 	js := s.conclusionCard(context.Background(), todo, ask).JSON()
 	if err := botcard.ValidateOverflowActions(js); err != nil {
@@ -463,7 +470,162 @@ func TestDecisionCardEndedStateHidesButtonsKeepsCollapsible(t *testing.T) {
 	if !strings.Contains(js, `"tag":"collapsible_panel"`) || !strings.Contains(js, `"expanded":false`) {
 		t.Errorf("ended decision card should retain collapsed detail panel:\n%s", js)
 	}
+	for _, want := range []string{"Goal: Keep the nightly rollout safe", "Why now: The next rollout window is tonight", "Impact: Delays next run.", "Chosen: Enable", "Decided by you", now.In(s.location(context.Background())).Format("2006-01-02 15:04")} {
+		if !strings.Contains(js, want) {
+			t.Errorf("ended decision card lost story/resolution fact %q:\n%s", want, js)
+		}
+	}
 	decisioncard.AssertStyledDecisionPanelAndCardLimits(t, js, true)
+}
+
+// The Web Journey route and Feishu ask use the same story revision and fields. A lost first
+// response followed by a manager-state reload retries that snapshot under the original delivery key.
+func TestDecisionStoryNoticeSurvivesRetry(t *testing.T) {
+	needsLarkLayer(t)
+	s, f, todo, _, _ := conclusionServiceOn(t, todoTestDB(t), false)
+	f.mu.Lock()
+	f.hello.Locale = string(i18n.En)
+	f.mu.Unlock()
+	waitsForReview(t, s, f, todo.ID, "The owner needs to choose.")
+	s.todos.mu.Lock()
+	s.todos.todos[todo.ID].StateRevision = 41
+	s.todos.todos[todo.ID].UpdatedAt = time.Unix(1_700_000_100, 0).UTC()
+	s.todos.mu.Unlock()
+
+	type attempt struct{ card, uuid string }
+	var attempts []attempt
+	f.answerApp(AppFeishu, FeishuPost, func(raw json.RawMessage) (any, error) {
+		var in struct {
+			Card string `json:"card"`
+			UUID string `json:"uuid"`
+		}
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, err
+		}
+		attempts = append(attempts, attempt{card: in.Card, uuid: in.UUID})
+		if len(attempts) == 1 {
+			return nil, errLarkDown // the provider outcome is lost; the durable ask survives
+		}
+		return map[string]any{"message_id": "om_decision_retry"}, nil
+	})
+	reviewTask(t, s, todo.ID, ryokanDecision())
+	a := askOf(s, todo.ID)
+	if a == nil || a.Story == nil || a.MessageID != "" {
+		t.Fatalf("decision after lost post = %+v, want a pending cardless ask with story", a)
+	}
+	wantStory := *a.Story
+	webResponse := serve(s, http.MethodGet, "/api/v1/todos/"+todo.ID+"/journey", "")
+	if webResponse.Code != http.StatusOK {
+		t.Fatalf("read Web Journey story: %d %s", webResponse.Code, webResponse.Body.String())
+	}
+	var projected assistantwire.TodoJourney
+	if err := json.Unmarshal(webResponse.Body.Bytes(), &projected); err != nil {
+		t.Fatal(err)
+	}
+	shared := projected.Story
+	if shared == nil || shared.SourceRevision == "" || shared.SourceRevision != wantStory.SourceRevision {
+		t.Fatalf("Web/Feishu story revision diverged: Web=%+v Feishu=%+v", shared, wantStory)
+	}
+	if !shared.Goal.Known || shared.Goal.Text != wantStory.Goal || shared.Origin.Reason != wantStory.WhyNow || wantStory.Scene != "/todos/"+todo.ID {
+		t.Fatalf("Web/Feishu story fields diverged: Web=%+v Feishu=%+v", shared, wantStory)
+	}
+	pending := shared.PendingDecision
+	if pending == nil || pending.Ask.CostOfWaiting != wantStory.Impact || !pending.AskedAt.Equal(wantStory.DecisionAskedAt) || pending.Ask.Recommend != a.Recommend {
+		t.Fatalf("Web/Feishu pending decision diverged: Web=%+v Feishu story=%+v ask=%+v", pending, wantStory, a)
+	}
+	if wantStory.SourceRevision == "" || wantStory.Impact == "" || a.Recommend == "" || !wantStory.DecisionAskedAt.Equal(a.AskedAt) {
+		t.Fatalf("decision story lost revision/impact or existing recommendation: story=%+v ask=%+v", wantStory, a)
+	}
+	if len(attempts) != 1 || attempts[0].uuid == "" || !strings.Contains(attempts[0].card, "Goal:") || !strings.Contains(attempts[0].card, wantStory.Goal) ||
+		!strings.Contains(attempts[0].card, "Impact:") || !strings.Contains(attempts[0].card, wantStory.Impact) || !strings.Contains(attempts[0].card, pending.Ask.Recommend) {
+		t.Fatalf("first decision attempt lacks shared story fields/key: %+v", attempts)
+	}
+
+	// Drop all process-local acceptance state. The next sweep must reload the same story and round.
+	s.accept.mu.Lock()
+	s.accept.asks = nil
+	s.accept.loaded = false
+	s.accept.mu.Unlock()
+	s.retryAcceptance(a.AskedAt.Add(10 * time.Minute))
+	restored := askOf(s, todo.ID)
+	if restored == nil || restored.Story == nil || *restored.Story != wantStory || restored.MessageID != "om_decision_retry" {
+		t.Fatalf("restored decision = %+v, want unchanged story and one delivered retry", restored)
+	}
+	s.retryAcceptance(a.AskedAt.Add(20 * time.Minute))
+	if len(attempts) != 2 || attempts[0].uuid != attempts[1].uuid {
+		t.Fatalf("decision retry changed identity or delivered again: %+v", attempts)
+	}
+	for _, want := range []string{"Goal:", "Impact:", "https://hub.example.com/todos/" + todo.ID} {
+		if !strings.Contains(attempts[1].card, want) {
+			t.Errorf("retried decision card lacks %q: %s", want, attempts[1].card)
+		}
+	}
+}
+
+func TestTaskStoryNoticeKeepsUnknownAndRevision(t *testing.T) {
+	at := time.Unix(1_700_000_200, 0).UTC()
+	todo := Todo{ID: "todo_story", Title: "Task title", StateRevision: 12, UpdatedAt: at, Brief: &TaskBrief{
+		briefRecord: briefRecord{Goal: "Ship the owner-visible result", Reason: "The release is waiting"},
+	}}
+	story := taskStoryNoticeOf(todo)
+	if story == nil || story.Goal != "Ship the owner-visible result" || story.WhyNow != "The release is waiting" ||
+		story.SourceRevision != "12" || !story.AsOf.Equal(at) || story.Scene != "/todos/todo_story" {
+		t.Fatalf("task story = %+v", story)
+	}
+	decision := decisionStoryNoticeOf(todo, &acceptAsk{CostOfWaiting: "Verification slips"})
+	if decision.Impact != "Verification slips" {
+		t.Fatalf("decision story = %+v", decision)
+	}
+	unknown := taskStoryNoticeOf(Todo{ID: "todo_unknown"})
+	if unknown == nil || unknown.Goal != "" || unknown.WhyNow != "" || unknown.text(i18n.En) != "" {
+		t.Fatalf("missing history invented story context: %+v", unknown)
+	}
+	sharedUnknown := taskStoryNoticeFromShared(&assistantwire.TodoStory{
+		Task: assistantwire.TodoStoryTask{ID: assistantwire.TodoJourneyID("todo_unknown"), Title: "Known title", TitleKnown: true},
+		Goal: assistantwire.TodoStoryText{Known: false}, SourceRevision: "shared-unknown",
+	})
+	if sharedUnknown == nil || sharedUnknown.Goal != "" || sharedUnknown.SourceRevision != "shared-unknown" {
+		t.Fatalf("unknown shared goal fell back to task title: %+v", sharedUnknown)
+	}
+}
+
+func TestTaskStoryNoticeLegacyFallback(t *testing.T) {
+	needsLarkLayer(t)
+	s, _, _, _, _ := conclusionService(t, false)
+	at := time.Unix(1_700_000_300, 0).UTC()
+	legacy := Todo{ID: "todo_not_in_shared_projection", Title: "Legacy title", StateRevision: 12, UpdatedAt: at, Brief: &TaskBrief{
+		briefRecord: briefRecord{Goal: "Legacy goal", Reason: "Legacy reason"},
+	}}
+	story := s.taskStoryNoticeFor(context.Background(), legacy)
+	if story == nil || story.Goal != "Legacy goal" || story.WhyNow != "Legacy reason" || story.SourceRevision != "12" || story.Scene != "/todos/"+legacy.ID {
+		t.Fatalf("legacy task fallback = %+v", story)
+	}
+	ask := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: at, CostOfWaiting: "Legacy impact", Recommend: "Approve"}
+	decision := s.decisionStoryNoticeFor(context.Background(), legacy, &ask)
+	if decision == nil || decision.Impact != "Legacy impact" || decision.SourceRevision != "12" || !decision.DecisionAskedAt.Equal(at) {
+		t.Fatalf("legacy decision fallback = %+v", decision)
+	}
+}
+
+func TestDecisionStoryHonorsOutboundPrivacy(t *testing.T) {
+	needsLarkLayer(t)
+	s, _, todo, _, _ := conclusionService(t, false)
+	todo.Spaces = append(todo.Spaces, TodoSpace{MachineID: "box", Space: SpaceHealth})
+	ask := acceptAsk{
+		Conclusion: true, Outcome: outcomeDecide, Headline: "Approve safe update?", Reason: "Approve safe update?", AskedAt: time.Now().UTC(),
+		Story: &taskStoryNotice{
+			Goal: "Sensitive story goal", WhyNow: "Sensitive story why", Impact: "Sensitive story impact", Scene: "/todos/" + todo.ID,
+		},
+	}
+	js := s.decisionConclusionCard(context.Background(), todo, ask).JSON()
+	for _, private := range []string{"Sensitive story goal", "Sensitive story why", "Sensitive story impact"} {
+		if strings.Contains(js, private) {
+			t.Errorf("privacy-blocked decision leaked %q: %s", private, js)
+		}
+	}
+	if !strings.Contains(js, "Approve safe update?") {
+		t.Fatalf("privacy gate removed the existing safe decision instead of only its story: %s", js)
+	}
 }
 
 // TestDecisionTightOptionAndCostBudgets verifies 80-rune caps on leads_to and cost_of_waiting:

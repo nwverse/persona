@@ -554,9 +554,14 @@ func sanitizeAgentDoneBody(text string) string {
 }
 
 // agentDoneCard is a background agent's finished card and its plain-text fallback: the push's view,
-// and open (the conversation's button, nil without a web address) as its one button.
+// optional story context and task-scene link, and open (the conversation's button, nil without a web address).
 func agentDoneCard(l i18n.Lang, v assistantwire.LarkAgentDone, open botcard.Button) (*botcard.Card, string) {
 	clean := sanitizeAgentDoneBody(v.Text)
+	storyText := v.StoryText
+	var taskScene botcard.Button
+	if isWebLink(v.TaskLink) {
+		taskScene = botcard.PageBtn(i18n.T(l, "assistant-feishu_cards.link_todo"), v.TaskLink)
+	}
 	title, color, tag := agentDoneState(v)
 	note := func(clipped bool) string {
 		n := i18n.T(l, "assistant-feishu_cards.agent_done_note", i18n.Args{"place": v.Place})
@@ -583,19 +588,23 @@ func agentDoneCard(l i18n.Lang, v assistantwire.LarkAgentDone, open botcard.Butt
 		clipped = len([]rune(clean)) > limit
 		lead, rest := leadAndRest(body, agentDoneLead)
 		card = botcard.NewCard(title, color, title).Subtitle(dotJoin(i18n.T(l, "assistant-feishu_cards.agent_done_note", i18n.Args{"place": v.Place}), v.Secondary)).
-			Tag(i18n.T(l, tag), color).Markdown(botcard.CardMarkdown(lead)).
+			Tag(i18n.T(l, tag), color)
+		card.Markdown(botcard.EscapeMarkdown(storyText)).Markdown(botcard.CardMarkdown(lead)).
 			Panel(i18n.T(l, "assistant-feishu_cards.agent_done_more"), false, botcard.CardMarkdown(rest))
 		meta := []string{botcard.EscapeMarkdown(hint)}
 		if clipped {
 			meta = append([]string{botcard.EscapeMarkdown(i18n.T(l, "assistant-feishu_cards.only_beginning"))}, meta...)
 		}
-		card.Meta(meta...).Buttons(open)
+		card.Meta(meta...).Buttons(open, taskScene)
 		if len(card.JSON()) <= assistantwire.AnswerCardMaxBytes || limit <= agentDoneClip/8 {
 			break
 		}
 		limit /= 2
 	}
-	fallback := fallbackText.Replace(v.Head) + "\n\n" + fallbackText.Replace(body) + "\n" + fallbackText.Replace(note(clipped)) +
-		"\n" + fallbackText.Replace(hint)
+	fallback := fallbackText.Replace(v.Head) + "\n\n"
+	if storyText != "" {
+		fallback += fallbackText.Replace(storyText) + "\n"
+	}
+	fallback += fallbackText.Replace(body) + "\n" + fallbackText.Replace(note(clipped)) + "\n" + fallbackText.Replace(hint)
 	return card, strings.TrimSpace(fallback)
 }
