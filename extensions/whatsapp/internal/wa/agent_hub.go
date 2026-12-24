@@ -222,20 +222,6 @@ func parseRetryAfter(header string, bodySeconds float64, now time.Time) time.Dur
 	return 0
 }
 
-// hubReadOnlyError marks an error returned by a pure read-only Hub GET (such as GET /api/v1/assistant)
-// before any mutating POST has occurred, so failover knows no write was delivered.
-type hubReadOnlyError struct {
-	err error
-}
-
-func (e *hubReadOnlyError) Error() string { return e.err.Error() }
-func (e *hubReadOnlyError) Unwrap() error { return e.err }
-
-func isReadOnlyHubError(err error) bool {
-	var re *hubReadOnlyError
-	return errors.As(err, &re)
-}
-
 func errorAlreadyDelivered(err error) bool {
 	var he *hubError
 	return errors.As(err, &he) && he.delivered != "" && !strings.EqualFold(strings.TrimSpace(he.delivered), "none")
@@ -245,7 +231,7 @@ func errorAlreadyDelivered(err error) bool {
 // error (or an explicit delivered != "none" response) where delivery to an existing session is
 // uncertain, so continuations must abort instead of opening a replacement conversation.
 func isAmbiguousContinuationTransportError(err error) bool {
-	if err == nil || isReadOnlyHubError(err) {
+	if err == nil {
 		return false
 	}
 	if errorAlreadyDelivered(err) || errors.Is(err, context.DeadlineExceeded) {
@@ -270,53 +256,6 @@ func isAmbiguousContinuationTransportError(err error) bool {
 	}
 	var ne net.Error
 	return errors.As(err, &ne) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
-}
-
-// isAmbiguousDeliveryError reports whether err leaves request delivery uncertain (everything in
-// isAmbiguousContinuationTransportError plus unmarked HTTP 500). Callers may retry the SAME
-// candidate with identical idempotency keys, but must NOT open a replacement session or fail over
-// to a different candidate with fresh IDs.
-func isAmbiguousDeliveryError(err error) bool {
-	if err == nil || isReadOnlyHubError(err) {
-		return false
-	}
-	if isAmbiguousContinuationTransportError(err) {
-		return true
-	}
-	var he *hubError
-	if errors.As(err, &he) {
-		if strings.EqualFold(strings.TrimSpace(he.delivered), "none") {
-			return false
-		}
-		return he.status == http.StatusInternalServerError
-	}
-	return false
-}
-
-// isConfirmedUndeliveredForFailover reports whether a retryable error affirmatively proves the Hub
-// did not accept/deliver the candidate's request (connection refused, explicit delivered:"none", or
-// pre-processing 425/429 rejection), making failover to a different candidate safe once retries finish.
-func isConfirmedUndeliveredForFailover(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) {
-		return false
-	}
-	if isReadOnlyHubError(err) {
-		return true
-	}
-	if isAmbiguousDeliveryError(err) {
-		return false
-	}
-	if errors.Is(err, syscall.ECONNREFUSED) {
-		return true
-	}
-	var he *hubError
-	if errors.As(err, &he) {
-		if strings.EqualFold(strings.TrimSpace(he.delivered), "none") {
-			return true
-		}
-		return he.status == http.StatusTooEarly || he.status == http.StatusTooManyRequests
-	}
-	return false
 }
 
 func conversationGone(err error) bool {

@@ -57,79 +57,77 @@ var (
 	agentNotDeliveredGrace = 10 * time.Minute
 
 	errReadsAsRequest = errors.New("refused: reply text matches a configured trigger prefix or command")
-	errSendAmbiguous  = errors.New("reply delivery timed out; delivery unconfirmed")
 
 	leadingMentionsRe = regexp.MustCompile(`^(?:@\S+\s+)+`)
 )
 
 // AgentRun tracks one WhatsApp /agent request and its lifecycle (persisted for 72h).
 type AgentRun struct {
-	MessageID              string           `json:"message_id"`
-	ChatJID                string           `json:"chat_jid"`
-	Chat                   string           `json:"chat,omitempty"`
-	ChatKind               string           `json:"chat_kind,omitempty"` // dm | group
-	SenderJID              string           `json:"sender_jid,omitempty"`
-	SenderName             string           `json:"sender_name,omitempty"`
-	RequestMine            bool             `json:"request_mine,omitempty"`
-	RequestText            string           `json:"request_text,omitempty"`
-	EphemeralExpiration    uint32           `json:"ephemeral_expiration,omitempty"`
-	ReplyID                string           `json:"reply_id,omitempty"`
-	ReplyIDs               []string         `json:"reply_ids,omitempty"`
-	Task                   string           `json:"task"`
-	State                  string           `json:"state"` // running, waiting, replied, failed, stopped
-	Replies                int              `json:"replies,omitempty"`
-	Working                bool             `json:"working,omitempty"`
-	ProgressTries          int              `json:"progress_tries,omitempty"`
-	ProgressRetryAt        *time.Time       `json:"progress_retry_at,omitempty"`
-	ProgressWaiting        bool             `json:"progress_waiting,omitempty"`
-	ProgressSendID         string           `json:"progress_send_id,omitempty"`
-	LiveSendID             string           `json:"live_send_id,omitempty"`
-	LiveMessageID          string           `json:"live_message_id,omitempty"`
-	LiveCreatedAt          *time.Time       `json:"live_created_at,omitempty"`
-	LiveDigest             string           `json:"live_digest,omitempty"`
-	LiveUpdatedAt          *time.Time       `json:"live_updated_at,omitempty"`
-	LiveEdits              int              `json:"live_edits,omitempty"`
-	MachineID              string           `json:"machine_id,omitempty"`
-	SessionID              string           `json:"session_id,omitempty"`
-	JoinedAt               *time.Time       `json:"joined_at,omitempty"`
-	ClientMsgID            string           `json:"client_msg_id,omitempty"`
-	DeliveryPending        bool             `json:"delivery_pending,omitempty"`
-	AnchorSeen             bool             `json:"anchor_seen,omitempty"`
-	EmptySince             *time.Time       `json:"empty_since,omitempty"`
-	BackgroundWaitSince    *time.Time       `json:"background_wait_since,omitempty"`
-	WaitBaselinePending    bool             `json:"wait_baseline_pending,omitempty"`
-	WaitRev                int64            `json:"wait_rev,omitempty"`
-	WaitUpdatedAt          *time.Time       `json:"wait_updated_at,omitempty"`
-	WaitObservedBusy       bool             `json:"wait_observed_busy,omitempty"`
-	WaitOpenTodos          bool             `json:"wait_open_todos,omitempty"`
-	LastObservedRev        int64            `json:"last_observed_rev,omitempty"`
-	LastObservedSeq        int              `json:"last_observed_seq,omitempty"`
-	FullRead               *answerReadRetry `json:"full_read,omitempty"`
-	MergedInto             string           `json:"merged_into,omitempty"`
-	PostTries              int              `json:"post_tries,omitempty"`
-	PostRetryAt            *time.Time       `json:"post_retry_at,omitempty"`
-	PendingBodyDigest      string           `json:"pending_body_digest,omitempty"`
-	PendingChunkIDs        []string         `json:"pending_chunk_ids,omitempty"`
-	PendingSentChunks      int              `json:"pending_sent_chunks,omitempty"`
-	PendingDispatchedChunk int              `json:"pending_dispatched_chunk,omitempty"` // 1-based index of chunk in flight on wire
-	PendingFallbackBody    string           `json:"pending_fallback_body,omitempty"`
-	PendingFallbackError   string           `json:"pending_fallback_error,omitempty"`
-	Error                  string           `json:"error,omitempty"`
-	StartedAt              time.Time        `json:"started_at"`
-	EndedAt                *time.Time       `json:"ended_at,omitempty"`
-	Replaces               string           `json:"replaces,omitempty"`
-	NamedLauncher          string           `json:"named_launcher,omitempty"`
-	NamedMachine           string           `json:"named_machine,omitempty"`
-	MatchedPrefix          string           `json:"matched_prefix,omitempty"`
-	RoutePrefix            string           `json:"route_prefix,omitempty"`
-	RouteTarget            string           `json:"route_target,omitempty"`
-	RouteSource            string           `json:"route_source,omitempty"`
-	RouteKey               string           `json:"route_key,omitempty"`
-	RouteLauncher          string           `json:"route_launcher,omitempty"`
-	RouteModel             string           `json:"route_model,omitempty"`
-	RouteEffort            string           `json:"route_effort,omitempty"`
-	RouteCandidateKey      string           `json:"route_candidate_key,omitempty"`
-	MainSession            bool             `json:"main_session,omitempty"`
+	MessageID            string           `json:"message_id"`
+	ChatJID              string           `json:"chat_jid"`
+	Chat                 string           `json:"chat,omitempty"`
+	ChatKind             string           `json:"chat_kind,omitempty"` // dm | group
+	SenderJID            string           `json:"sender_jid,omitempty"`
+	SenderName           string           `json:"sender_name,omitempty"`
+	RequestMine          bool             `json:"request_mine,omitempty"`
+	RequestText          string           `json:"request_text,omitempty"`
+	EphemeralExpiration  uint32           `json:"ephemeral_expiration,omitempty"`
+	ReplyID              string           `json:"reply_id,omitempty"`
+	ReplyIDs             []string         `json:"reply_ids,omitempty"`
+	Task                 string           `json:"task"`
+	State                string           `json:"state"` // running, waiting, replied, failed, stopped
+	Replies              int              `json:"replies,omitempty"`
+	Working              bool             `json:"working,omitempty"`
+	ProgressTries        int              `json:"progress_tries,omitempty"`
+	ProgressRetryAt      *time.Time       `json:"progress_retry_at,omitempty"`
+	ProgressWaiting      bool             `json:"progress_waiting,omitempty"`
+	ProgressSendID       string           `json:"progress_send_id,omitempty"`
+	LiveSendID           string           `json:"live_send_id,omitempty"`
+	LiveMessageID        string           `json:"live_message_id,omitempty"`
+	LiveCreatedAt        *time.Time       `json:"live_created_at,omitempty"`
+	LiveDigest           string           `json:"live_digest,omitempty"`
+	LiveUpdatedAt        *time.Time       `json:"live_updated_at,omitempty"`
+	LiveEdits            int              `json:"live_edits,omitempty"`
+	MachineID            string           `json:"machine_id,omitempty"`
+	SessionID            string           `json:"session_id,omitempty"`
+	JoinedAt             *time.Time       `json:"joined_at,omitempty"`
+	ClientMsgID          string           `json:"client_msg_id,omitempty"`
+	DeliveryPending      bool             `json:"delivery_pending,omitempty"`
+	AnchorSeen           bool             `json:"anchor_seen,omitempty"`
+	EmptySince           *time.Time       `json:"empty_since,omitempty"`
+	BackgroundWaitSince  *time.Time       `json:"background_wait_since,omitempty"`
+	WaitBaselinePending  bool             `json:"wait_baseline_pending,omitempty"`
+	WaitRev              int64            `json:"wait_rev,omitempty"`
+	WaitUpdatedAt        *time.Time       `json:"wait_updated_at,omitempty"`
+	WaitObservedBusy     bool             `json:"wait_observed_busy,omitempty"`
+	WaitOpenTodos        bool             `json:"wait_open_todos,omitempty"`
+	LastObservedRev      int64            `json:"last_observed_rev,omitempty"`
+	LastObservedSeq      int              `json:"last_observed_seq,omitempty"`
+	FullRead             *answerReadRetry `json:"full_read,omitempty"`
+	MergedInto           string           `json:"merged_into,omitempty"`
+	PostTries            int              `json:"post_tries,omitempty"`
+	PostRetryAt          *time.Time       `json:"post_retry_at,omitempty"`
+	PendingBodyDigest    string           `json:"pending_body_digest,omitempty"`
+	PendingChunkIDs      []string         `json:"pending_chunk_ids,omitempty"`
+	PendingSentChunks    int              `json:"pending_sent_chunks,omitempty"`
+	PendingFallbackBody  string           `json:"pending_fallback_body,omitempty"`
+	PendingFallbackError string           `json:"pending_fallback_error,omitempty"`
+	Error                string           `json:"error,omitempty"`
+	StartedAt            time.Time        `json:"started_at"`
+	EndedAt              *time.Time       `json:"ended_at,omitempty"`
+	Replaces             string           `json:"replaces,omitempty"`
+	NamedLauncher        string           `json:"named_launcher,omitempty"`
+	NamedMachine         string           `json:"named_machine,omitempty"`
+	MatchedPrefix        string           `json:"matched_prefix,omitempty"`
+	RoutePrefix          string           `json:"route_prefix,omitempty"`
+	RouteTarget          string           `json:"route_target,omitempty"`
+	RouteSource          string           `json:"route_source,omitempty"`
+	RouteKey             string           `json:"route_key,omitempty"`
+	RouteLauncher        string           `json:"route_launcher,omitempty"`
+	RouteModel           string           `json:"route_model,omitempty"`
+	RouteEffort          string           `json:"route_effort,omitempty"`
+	RouteCandidateKey    string           `json:"route_candidate_key,omitempty"`
+	MainSession          bool             `json:"main_session,omitempty"`
 }
 
 func (r AgentRun) isOpen() bool { return r.State == "running" || r.State == "waiting" }
@@ -257,26 +255,19 @@ func (a *agentRunner) load() {
 	if st.HandledIDs != nil {
 		a.handledIDs = st.HandledIDs
 	}
-	// Recover any run interrupted by a process restart without duplicating a start or an in-flight reply.
+	// Recover any run interrupted by a process restart: preserve persisted reply chunk IDs in sent_ids
+	// so the sweep loop can retry remaining chunks under the same stable stanza ID without closing the run,
+	// and never duplicate an interrupted start.
 	now := a.now().UTC()
 	for _, r := range a.runs {
 		if r == nil {
 			continue
 		}
-		if r.isOpen() && r.PendingDispatchedChunk > 0 {
-			for _, id := range r.PendingChunkIDs {
-				if id != "" {
-					a.sentIDs[a.msgKey(r.ChatJID, id)] = now
-					a.sentIDs[id] = now
-				}
+		for _, id := range r.PendingChunkIDs {
+			if id != "" {
+				a.sentIDs[a.msgKey(r.ChatJID, id)] = now
+				a.sentIDs[id] = now
 			}
-			r.State = "failed"
-			r.EndedAt = &now
-			r.Error = "reply delivery unconfirmed after restart"
-			r.PendingDispatchedChunk = 0
-			r.PendingFallbackBody, r.PendingFallbackError = "", ""
-			r.PostRetryAt = nil
-			continue
 		}
 		if r.isOpen() && r.SessionID == "" && r.PendingFallbackBody == "" {
 			if r.Replies != 0 || r.ChatJID == "" || r.MessageID == "" {
@@ -677,13 +668,6 @@ func (a *agentRunner) prepareIncoming(m Message, chatHint Chat, isLive bool) (sk
 			defer a.wg.Done()
 			a.runChat(a.bgCtx(), chatJID, chatKind, m, task, matchedPrefix)
 		}()
-	}
-}
-
-// onMessage handles a message directly (used by unit tests that invoke onMessage outside OnMessage).
-func (a *agentRunner) onMessage(m Message, chatHint Chat, isLive bool) {
-	if _, launch := a.prepareIncoming(m, chatHint, isLive); launch != nil {
-		launch()
 	}
 }
 
@@ -1196,7 +1180,6 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 			run.PendingBodyDigest = bodyDigest
 			run.PendingChunkIDs = ids
 			run.PendingSentChunks = 0
-			run.PendingDispatchedChunk = 0
 		}
 		startIdx := run.PendingSentChunks
 		if startIdx < 0 || startIdx > len(chunks) {
@@ -1221,39 +1204,16 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 			}
 			msgID := chunkIDs[i]
 			a.mu.Lock()
-			run.PendingDispatchedChunk = i + 1
 			a.recordSentIDLocked(chatJID, msgID, a.now())
 			a.mu.Unlock()
-			// Persist the stable stanza ID and in-flight marker before WhatsApp can accept the message,
-			// so a crash or timeout right after transmission never resends this chunk blindly.
+			// Persist the stable stanza ID before WhatsApp can accept the message, so any retry
+			// after a timeout, disconnect, or process restart reuses the exact same ID.
 			if err := a.saveChecked(); err != nil {
-				a.mu.Lock()
-				run.PendingDispatchedChunk = 0
-				a.mu.Unlock()
 				return fmt.Errorf("persisting the reply identity before sending: %w", err)
 			}
 
 			rec, err := a.conn.backend.SendTextWithID(ctx, chatJID, msgID, chunks[i], &quote)
 			if err != nil {
-				if errors.Is(err, context.DeadlineExceeded) {
-					nowUTC := a.now().UTC()
-					a.mu.Lock()
-					run.PendingDispatchedChunk = 0
-					if run.isOpen() {
-						run.State = "failed"
-						run.EndedAt = &nowUTC
-						run.Error = errSendAmbiguous.Error()
-						run.PendingFallbackBody, run.PendingFallbackError = "", ""
-						run.PostRetryAt = nil
-					}
-					a.mu.Unlock()
-					a.save()
-					return errSendAmbiguous
-				}
-				a.mu.Lock()
-				run.PendingDispatchedChunk = 0
-				a.mu.Unlock()
-				a.save()
 				return err
 			}
 			if rec.ID == "" {
@@ -1263,7 +1223,6 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 			a.mu.Lock()
 			a.recordSentIDLocked(chatJID, rec.ID, a.now())
 			run.PendingSentChunks = i + 1
-			run.PendingDispatchedChunk = 0
 			if run.ReplyID == "" {
 				run.ReplyID = rec.ID
 			}
@@ -1286,7 +1245,6 @@ func (a *agentRunner) postReplyOpts(ctx context.Context, run *AgentRun, text str
 	run.PendingBodyDigest = ""
 	run.PendingChunkIDs = nil
 	run.PendingSentChunks = 0
-	run.PendingDispatchedChunk = 0
 	run.FullRead = nil
 	run.AnchorSeen = true
 	wasOpen := run.isOpen()
@@ -1447,11 +1405,20 @@ func agentPostWait(tries int) time.Duration {
 
 func (a *agentRunner) postFailed(ctx context.Context, run *AgentRun, err error, now time.Time) {
 	a.mu.Lock()
+	if errors.Is(err, errNotConnected) && run.isOpen() {
+		wait := agentPostWait(max(run.PostTries, 1))
+		at := now.Add(wait).UTC()
+		run.PostRetryAt = &at
+		a.mu.Unlock()
+		a.save()
+		a.logf("whatsapp agent: reply to %s delayed while disconnected (retry in %s)", run.MessageID, wait)
+		return
+	}
 	run.PostTries++
 	tries := run.PostTries
 	ended := run.State == "failed"
 	if !ended && run.isOpen() {
-		if errors.Is(err, errReadsAsRequest) || errors.Is(err, errSendAmbiguous) || tries >= agentPostTries {
+		if errors.Is(err, errReadsAsRequest) || tries >= agentPostTries {
 			end := now.UTC()
 			run.State, run.EndedAt, run.PostRetryAt, ended = "failed", &end, nil, true
 			run.Error = fmt.Sprintf("reply delivery failed after %d attempts: %s", tries, scrubError(err))

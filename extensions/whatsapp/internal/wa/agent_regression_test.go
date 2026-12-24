@@ -281,7 +281,42 @@ func TestAgentNoFalseTriggersAndBlankSuffixLoopGuard(t *testing.T) {
 }
 
 func TestAgentReplyDeliveryIdempotencyAndChunkProgress(t *testing.T) {
-	t.Run("timeout does not send twice and passes stable message ID", func(t *testing.T) {
+	distinctIDs := func(ids []string) map[string]bool {
+		m := map[string]bool{}
+		for _, id := range ids {
+			m[id] = true
+		}
+		return m
+	}
+
+	t.Run("timeout retries under one stable message ID and recovers on next attempt", func(t *testing.T) {
+		conn, be, fh, _, now := setupAgentTest(t, regCfg(), t.TempDir())
+		run := regStartOne(t, conn, fh, *now)
+		fh.mu.Lock()
+		fh.rawSessions = []json.RawMessage{
+			json.RawMessage(fmt.Sprintf(`{"machine_id":%q,"session_id":%q,"status":"done","state":"unread","rev":2}`, run.MachineID, run.SessionID)),
+		}
+		fh.rawItemsBySession[run.SessionID] = rawSettledAnswer("REQ1", "最终答复")
+		fh.mu.Unlock()
+
+		var sentIDs []string
+		be.onSendTextWith = func(_, msgID, _ string, _ *Message) (SendReceipt, error) {
+			sentIDs = append(sentIDs, msgID)
+			if len(sentIDs) == 1 {
+				return SendReceipt{}, context.DeadlineExceeded
+			}
+			return SendReceipt{ID: msgID, At: *now}, nil
+		}
+		for range 10 {
+			*now = now.Add(2 * time.Minute)
+			conn.agent.sweep(context.Background(), *now)
+		}
+		if len(sentIDs) != 2 || len(distinctIDs(sentIDs)) != 1 || sentIDs[0] == "" || run.State != "replied" {
+			t.Fatalf("expected retry under one stable non-empty ID and eventual reply, got ids=%v state=%s", sentIDs, run.State)
+		}
+	})
+
+	t.Run("persistent timeout stays bounded and never allocates a second ID", func(t *testing.T) {
 		conn, be, fh, _, now := setupAgentTest(t, regCfg(), t.TempDir())
 		run := regStartOne(t, conn, fh, *now)
 		fh.mu.Lock()
@@ -296,16 +331,16 @@ func TestAgentReplyDeliveryIdempotencyAndChunkProgress(t *testing.T) {
 			sentIDs = append(sentIDs, msgID)
 			return SendReceipt{}, context.DeadlineExceeded
 		}
-		for range 40 {
+		for range 80 {
 			*now = now.Add(2 * time.Minute)
 			conn.agent.sweep(context.Background(), *now)
 		}
-		if len(sentIDs) != 1 || sentIDs[0] == "" {
-			t.Fatalf("expected exactly one send with a non-empty stable ID, got %v", sentIDs)
+		if len(sentIDs) == 0 || len(sentIDs) > agentPostTries || len(distinctIDs(sentIDs)) != 1 || sentIDs[0] == "" {
+			t.Fatalf("expected bounded retries under a single stable ID, got %d sends across %d distinct IDs (%v)", len(sentIDs), len(distinctIDs(sentIDs)), sentIDs)
 		}
 	})
 
-	t.Run("crash between send and post-send save does not repeat", func(t *testing.T) {
+	t.Run("crash between send and post-send save resends under the exact same ID", func(t *testing.T) {
 		dir := t.TempDir()
 		conn, be, fh, _, now := setupAgentTest(t, regCfg(), dir)
 		run := regStartOne(t, conn, fh, *now)
@@ -317,25 +352,145 @@ func TestAgentReplyDeliveryIdempotencyAndChunkProgress(t *testing.T) {
 		fh.rawItemsBySession[run.SessionID] = rawSettledAnswer("REQ1", "最终答复")
 		fh.mu.Unlock()
 
+		var firstID string
 		var atSend []byte
-		be.onSendText = func(_, _ string, _ *Message) (SendReceipt, error) {
+		be.onSendTextWith = func(_, msgID, _ string, _ *Message) (SendReceipt, error) {
+			firstID = msgID
 			atSend, _ = os.ReadFile(stateFile)
-			return SendReceipt{ID: "WA_OK", At: *now}, nil
+			return SendReceipt{ID: msgID, At: *now}, nil
 		}
 		*now = now.Add(time.Minute)
 		conn.agent.sweep(context.Background(), *now)
-		if len(be.sentTexts) != 1 {
-			t.Fatalf("setup: sent %d", len(be.sentTexts))
+		if firstID == "" || len(be.sentTexts) != 1 {
+			t.Fatalf("setup: firstID=%q sent=%d", firstID, len(be.sentTexts))
 		}
 		if err := os.WriteFile(stateFile, atSend, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		conn2, be2, _, _, now2 := setupAgentTest(t, regCfg(), dir)
 		conn2.agent.hub = fh.api()
-		*now2 = now.Add(time.Minute)
-		conn2.agent.sweep(context.Background(), *now2)
-		if len(be2.sentTexts) != 0 {
-			t.Fatalf("the answer was posted again after restart: %q", be2.sentTexts[0].text)
+		var secondIDs []string
+		be2.onSendTextWith = func(_, msgID, _ string, _ *Message) (SendReceipt, error) {
+			secondIDs = append(secondIDs, msgID)
+			return SendReceipt{ID: msgID, At: *now2}, nil
+		}
+		for range 5 {
+			*now2 = now2.Add(time.Minute)
+			conn2.agent.sweep(context.Background(), *now2)
+		}
+		if len(secondIDs) != 1 || secondIDs[0] != firstID || conn2.agent.runs[0].State != "replied" {
+			t.Fatalf("expected restart to resend under same ID %q, got %v (state=%s)", firstID, secondIDs, conn2.agent.runs[0].State)
+		}
+	})
+
+	t.Run("restart during long answer part 2 resumes part 2 under same ID without repeating part 1", func(t *testing.T) {
+		dir := t.TempDir()
+		conn, be, fh, _, now := setupAgentTest(t, regCfg(), dir)
+		run := regStartOne(t, conn, fh, *now)
+		stateFile := filepath.Join(dir, agentStateFile)
+		longBody := "开头标记\n\n" + strings.Repeat("一段很长的正文。\n\n", 1400) + "结尾标记"
+		fh.mu.Lock()
+		fh.rawSessions = []json.RawMessage{
+			json.RawMessage(fmt.Sprintf(`{"machine_id":%q,"session_id":%q,"status":"done","state":"unread","rev":2}`, run.MachineID, run.SessionID)),
+		}
+		fh.rawItemsBySession[run.SessionID] = rawSettledAnswer("REQ1", longBody)
+		fh.mu.Unlock()
+
+		var part1ID, part2ID string
+		var atPart2 []byte
+		calls := 0
+		be.onSendTextWith = func(_, msgID, text string, _ *Message) (SendReceipt, error) {
+			calls++
+			if calls == 1 {
+				part1ID = msgID
+				return SendReceipt{ID: msgID, At: *now}, nil
+			}
+			part2ID = msgID
+			atPart2, _ = os.ReadFile(stateFile)
+			return SendReceipt{}, errors.New("killed mid-send")
+		}
+		*now = now.Add(time.Minute)
+		conn.agent.sweep(context.Background(), *now)
+		if part1ID == "" || part2ID == "" || len(atPart2) == 0 {
+			t.Fatalf("setup: part1ID=%q part2ID=%q disk=%d", part1ID, part2ID, len(atPart2))
+		}
+		if err := os.WriteFile(stateFile, atPart2, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		conn2, be2, _, _, now2 := setupAgentTest(t, regCfg(), dir)
+		conn2.agent.hub = fh.api()
+		var afterIDs []string
+		var sawHead, sawTail bool
+		be2.onSendTextWith = func(_, msgID, text string, _ *Message) (SendReceipt, error) {
+			afterIDs = append(afterIDs, msgID)
+			if strings.Contains(text, "开头标记") {
+				sawHead = true
+			}
+			if strings.Contains(text, "结尾标记") {
+				sawTail = true
+			}
+			return SendReceipt{ID: msgID, At: *now2}, nil
+		}
+		for range 5 {
+			*now2 = now2.Add(time.Minute)
+			conn2.agent.sweep(context.Background(), *now2)
+		}
+		if sawHead || !sawTail || len(afterIDs) == 0 || afterIDs[0] != part2ID || conn2.agent.runs[0].State != "replied" {
+			t.Fatalf("restart chunk resume failed: sawHead=%v sawTail=%v afterIDs=%v wantFirst=%q state=%s", sawHead, sawTail, afterIDs, part2ID, conn2.agent.runs[0].State)
+		}
+	})
+
+	t.Run("restart during interim final=false send still accepts final answer", func(t *testing.T) {
+		dir := t.TempDir()
+		conn, be, fh, _, now := setupAgentTest(t, regCfg(), dir)
+		regStartOne(t, conn, fh, *now)
+		stateFile := filepath.Join(dir, agentStateFile)
+		var disk []byte
+		be.onSendTextWith = func(_, msgID, _ string, _ *Message) (SendReceipt, error) {
+			disk, _ = os.ReadFile(stateFile)
+			return SendReceipt{ID: msgID, At: *now}, nil
+		}
+		if _, err := conn.agent.toolAgentReply(context.Background(), json.RawMessage(`{"text":"开始查了","request":"REQ1","final":false}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stateFile, disk, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		conn2, be2, _, _, _ := setupAgentTest(t, regCfg(), dir)
+		conn2.agent.hub = fh.api()
+		if _, err := conn2.agent.toolAgentReply(context.Background(), json.RawMessage(`{"text":"查好了：三点","request":"REQ1"}`)); err != nil || len(be2.sentTexts) != 1 {
+			t.Fatalf("final answer after interim crash was rejected: err=%v sent=%d", err, len(be2.sentTexts))
+		}
+	})
+
+	t.Run("disconnected WhatsApp does not consume retry budget", func(t *testing.T) {
+		conn, be, fh, _, now := setupAgentTest(t, regCfg(), t.TempDir())
+		run := regStartOne(t, conn, fh, *now)
+		fh.mu.Lock()
+		fh.rawSessions = []json.RawMessage{
+			json.RawMessage(fmt.Sprintf(`{"machine_id":%q,"session_id":%q,"status":"done","state":"unread","rev":2}`, run.MachineID, run.SessionID)),
+		}
+		fh.rawItemsBySession[run.SessionID] = rawSettledAnswer("REQ1", "断线恢复后的答复")
+		fh.mu.Unlock()
+		be.mu.Lock()
+		be.connected = false
+		be.mu.Unlock()
+		for range 120 {
+			*now = now.Add(30 * time.Second)
+			conn.agent.sweep(context.Background(), *now)
+		}
+		if !run.isOpen() || len(be.sentTexts) != 0 {
+			t.Fatalf("expected run to remain open while offline, got state=%s sent=%d", run.State, len(be.sentTexts))
+		}
+		be.mu.Lock()
+		be.connected = true
+		be.mu.Unlock()
+		for range 5 {
+			*now = now.Add(time.Minute)
+			conn.agent.sweep(context.Background(), *now)
+		}
+		if run.State != "replied" || len(be.sentTexts) != 1 || !strings.Contains(be.sentTexts[0].text, "断线恢复后的答复") {
+			t.Fatalf("expected delivery after reconnect, got state=%s sent=%+v", run.State, be.sentTexts)
 		}
 	})
 
@@ -654,5 +809,76 @@ func TestAgentRealHubErrorCodesModelNotOfferedAndLauncherMissing(t *testing.T) {
 		!strings.Contains(be.sentTexts[0].text, "指定的模型「o9-mini」在启动器「codex」上不可用") ||
 		!strings.Contains(be.sentTexts[0].text, "gpt-5、gpt-5-mini") {
 		t.Fatalf("unexpected model_not_offered message: %+v", be.sentTexts)
+	}
+}
+
+func TestAgentDelegatedResultWithInjectedTaskReportReachesChat(t *testing.T) {
+	for _, followUp := range []bool{false, true} {
+		t.Run(fmt.Sprintf("follow_up=%v", followUp), func(t *testing.T) {
+			conn, be, fh, _, now := setupAgentTest(t, regCfg(), t.TempDir())
+			run := regStartOne(t, conn, fh, *now)
+			if followUp {
+				if _, err := conn.agent.toolAgentReply(context.Background(), json.RawMessage(`{"text":"第一件事好了","request":"REQ1"}`)); err != nil {
+					t.Fatal(err)
+				}
+				*now = now.Add(time.Minute)
+				deliverLive(conn, regOwnMsg("REQ2", regFriend, "/agent 再查一下天气", *now), Chat{})
+				if run = conn.agent.runs[len(conn.agent.runs)-1]; run.MessageID != "REQ2" || regStarts(fh) != 1 {
+					t.Fatal("setup: REQ2 did not continue in the existing conversation")
+				}
+			}
+			posted := len(be.sentTexts)
+			q := json.RawMessage(fmt.Sprintf(`{"id":"q","seq":11,"role":"user","kind":"text","client_msg_id":%q,"text":"... request 填 %s ..."}`, run.ClientMsgID, run.MessageID))
+			page := []json.RawMessage{
+				q,
+				json.RawMessage(`{"id":"a1","seq":12,"role":"assistant","kind":"text","text":"已经派给另一个 Agent 去查了。"}`),
+			}
+			setSession := func(rev int) {
+				fh.mu.Lock()
+				fh.rawSessions = []json.RawMessage{
+					json.RawMessage(fmt.Sprintf(`{"machine_id":%q,"session_id":%q,"status":"done","state":"unread","rev":%d}`, run.MachineID, run.SessionID, rev)),
+				}
+				fh.mu.Unlock()
+			}
+			setTodo := func(doneJSON string) {
+				fh.mu.Lock()
+				fh.rawTodos = []json.RawMessage{
+					json.RawMessage(fmt.Sprintf(`{"id":"todo_1","title":"查天气","done_at":%s,"origin":%q,"supervision":{"supervisor":%q,"state":"working"}}`, doneJSON, run.SessionID, run.SessionID)),
+				}
+				fh.mu.Unlock()
+			}
+
+			fh.mu.Lock()
+			fh.rawItemsBySession[run.SessionID] = page
+			fh.mu.Unlock()
+			setSession(20)
+			setTodo("null")
+			for range 4 {
+				*now = now.Add(time.Minute)
+				conn.agent.sweep(context.Background(), *now)
+			}
+			if len(be.sentTexts) != posted || run.State != "waiting" {
+				t.Fatalf("did not wait for delegated todo: posts=%d state=%s", len(be.sentTexts)-posted, run.State)
+			}
+
+			// Hub injects the completed task report as a role:"user" item with "injected" metadata
+			// (matching server/internal/proto/item.go Injected).
+			taskNotice := json.RawMessage(`{"id":"n1","seq":13,"role":"user","kind":"text","text":"[任务通知] 查天气 已完成","injected":{"kind":"task_notice","state":"done","title":"查天气","line":"查天气 已完成"}}`)
+			fh.mu.Lock()
+			fh.rawItemsBySession[run.SessionID] = append(page,
+				taskNotice,
+				json.RawMessage(`{"id":"a2","seq":14,"role":"assistant","kind":"text","text":"最终结果：明天有雨。"}`),
+			)
+			fh.mu.Unlock()
+			setSession(30)
+			setTodo(`"2026-12-24T12:06:00Z"`)
+			for range 6 {
+				*now = now.Add(time.Minute)
+				conn.agent.sweep(context.Background(), *now)
+			}
+			if len(be.sentTexts) != posted+1 || !strings.Contains(be.sentTexts[posted].text, "最终结果：明天有雨。") || run.State != "replied" {
+				t.Fatalf("expected final delegated result, got posts=%+v state=%s", be.sentTexts[posted:], run.State)
+			}
+		})
 	}
 }

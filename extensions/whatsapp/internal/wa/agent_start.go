@@ -29,10 +29,6 @@ type agentStarted struct {
 	keepTitle            bool
 	clientMsgID          string
 	deliveryPending      bool
-	actualTarget         string
-	actualCandidateKey   string
-	fallbackFrom         string
-	fallbackTo           string
 }
 
 type hubSendAck struct {

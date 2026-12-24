@@ -83,14 +83,6 @@ func (a *agentRunner) prepareStopEvent(chatJID string, m Message) (accepted bool
 	}
 }
 
-func (a *agentRunner) stopEvent(chatJID string, m Message) bool {
-	accepted, launch := a.prepareStopEvent(chatJID, m)
-	if launch != nil {
-		launch()
-	}
-	return accepted
-}
-
 type stopResult struct {
 	Conversation bool `json:"conversation"`
 	Tasks        []struct {
