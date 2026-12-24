@@ -130,7 +130,7 @@ func (s *Service) convswitch() *convswitch.Component {
 	if c := s.convswitchComponent.Load(); c != nil {
 		return c
 	}
-	s.convswitchComponent.CompareAndSwap(nil, assembly.NewConvSwitch(s, s, assembly.ConvSwitchPorts{
+	s.convswitchComponent.CompareAndSwap(nil, assembly.NewConvSwitch(s, s, s.physicalSameMachine, assembly.ConvSwitchPorts{
 		AccessibleConversationOnMachine: func(ctx context.Context, machine, self, id string) (proto.Session, error) {
 			return s.accessibleConversationOnMachine(ctx, machine, self, id)
 		},
@@ -322,7 +322,7 @@ func (l logicalSwitches) Apply(ctx context.Context, q convswitch.ConditionalSwit
 		return convswitch.Receipt{}, err
 	}
 	if q.Reset() {
-		if err := modelsNow.ResetConversationPick(q.PickContext(ctx, ""), id); err != nil {
+		if err := modelsNow.ResetConversationPick(models.WithPickMachine(q.PickContext(ctx, ""), m), id); err != nil {
 			return convswitch.Receipt{}, err
 		}
 		return q.Operation().Accepted(""), nil
@@ -764,7 +764,9 @@ func (s *Service) logicalSwitchNoticeContext(ctx context.Context, c *db.LogicalC
 		title = strings.TrimSpace(row.Title)
 	}
 	if title == "" {
-		title = i18n.T(l, "assistant-conversation_segments.switch_expired_untitled")
+		titles, _ := s.conversationTitles()
+		names := s.directionNames(ctx, s.settings(ctx), titles, true)
+		title = cmp.Or(strings.TrimSpace(names[c.SessionID]), strings.TrimSpace(titles[c.SessionID].title), i18n.T(l, "assistant-conversation_segments.switch_expired_untitled"))
 	}
 	for _, seg := range c.Segments {
 		if seg.ID == op.SourceSegment {
@@ -804,15 +806,16 @@ func (s *Service) logicalSwitchExpiredNotice(ctx context.Context, c *db.LogicalC
 
 // logicalSwitchRejectedNotice tells the owner that c's switch was deterministically rejected (for example,
 // preparation refused/unavailable or first-turn delivery refused) and stayed on its source launcher: in the main
-// conversation and in c itself when that is another conversation. Each notice is written once per operation.
+// conversation and in c itself when that is another conversation.
 func (s *Service) logicalSwitchRejectedNotice(ctx context.Context, c *db.LogicalConversation, op *db.ConversationSwitch, reason string) {
 	if c == nil || op == nil || logicalhistory.ClearIntent(op) != nil {
 		return
 	}
 	title, target, source, targets := s.logicalSwitchNoticeContext(ctx, c, op)
 	text := convswitch.RejectedNoticeText(s.lang(ctx), title, target, source, reason, op.Error)
+	key := convswitch.RejectionNoticeKey(c, op, reason)
 	for _, conversation := range targets {
-		id := "switch-rejected-" + op.OperationID + "-" + conversation
+		id := "switch-rejected-" + key + "-" + conversation
 		if _, err := s.appendFeedOnce(ctx, id, conversation, feedNotice, "", noticeBody{Text: text}); err != nil {
 			s.logf("assistant: switch %s rejected: notice in %s: %v", op.OperationID, short(conversation), err)
 		}
@@ -1108,6 +1111,9 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalhistory.Lo
 			// A failed receipt lookup leaves the earlier prepare unconfirmed. Only
 			// a definite failure of the initial prepare can reject it here.
 			if err != nil && method == "assistant.segment.prepare" && logicalNotTaken(err) {
+				if p.MachineFallback != nil {
+					s.models().NoteAssistantSignInRefusal(ctx, p.MachineID, p.Launcher, params, busError(err))
+				}
 				reason, refusal := "preparation refused", (*rpc.Error)(nil)
 				if clear != nil && errors.As(busError(err), &refusal) && refusal.Code == proto.TurnErrorNotLoggedIn {
 					reason = logicalhistory.ClearNotLoggedIn // a Clear keeps the node's reason for its receipt (directionClearReceipt)
