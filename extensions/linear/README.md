@@ -130,6 +130,35 @@ data directory; a damaged one stops the sync and is not overwritten.
 Text from Linear is stored as data: only the title is copied, as one line without control
 characters. Descriptions and comments are not read by the sync.
 
+## Projects and directions
+
+A binding ties one Linear project to one Persona direction, by ID. It works while the to-do
+sync is on, starts turned off, and is turned on, paused or ended by itself on the **To-do
+sync** tab. Pair two that exist, or have one made for the other. A new direction needs a
+knowledge-base project; the hub does not list those to extensions, so the choice is among the
+ones your directions already use.
+
+- **New items** go to the counterpart: a to-do of the direction becomes an issue in the
+  project, an issue of the project a to-do of the direction. A to-do filed this way is marked
+  personal, so the direction's lead does not pull it and start an Agent on it.
+- **Moves** between bound places, or out of one, are followed. A move to a place that is not
+  bound is shown, as is Linear's move of a task or of handed-over work. When both sides moved,
+  you choose.
+- **Nothing is migrated.** Pairs linked before, and what a pause or an unbinding leaves apart,
+  start from where they are.
+- **Names decide nothing.** Persona's new name for a direction is carried to the project, after
+  the same check as titles. A rename in Linear is shown: an extension cannot rename a direction.
+- **Ending a direction, archiving a project or unbinding** takes nothing with it. The hub clears
+  the label of a direction's open to-dos when it ends; that is not carried to Linear.
+- **Lost access** pauses a binding. New to-dos of its direction wait rather than land in the team
+  without a project. Directions of hidden spaces are never offered.
+
+A lost answer is looked up. A project is made under an ID chosen first. The hub has no such key
+for a direction, so one that cannot be found afterwards is only made again when you say so.
+
+Should a direction end and be made current again while the extension is not running, its cleared
+labels look like moves; its issues then leave the project.
+
 ## Assistant tools
 
 Reads: `linear_assigned`, `linear_issues` (server-side filters), `linear_issue`,
@@ -201,7 +230,8 @@ initiatives, members, mutations), check every page in five locales and three UI 
 with the view checker, and cover filters, inline edits, project writes, the assistant
 hand-off, caching, error codes and persistent replay. The to-do sync runs against a synthetic
 Linear and a synthetic hub that keep state: both directions, conflicts, repeated and concurrent
-runs, restarts, lost answers, rate limits, deletions and what is sent. No real workspace
+runs, restarts, lost answers, rate limits, deletions and what is sent; and bindings: two
+projects, equal names, moves, pauses, unbinding, lost access and making the other end. No real workspace
 content is used.
 
 ## Public API

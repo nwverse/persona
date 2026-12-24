@@ -20,6 +20,7 @@ const (
 
 	fieldTitle  = "title"
 	fieldStatus = "status"
+	fieldPlace  = "place"
 
 	fromPersona = "persona"
 	fromLinear  = "linear"
@@ -41,20 +42,27 @@ const (
 type syncSide struct {
 	Title   string `json:"title"`
 	Status  string `json:"status"`
+	Place   string `json:"place,omitempty"` // the bound project it is in
 	Version string `json:"version,omitempty"`
 }
 
 func (s syncSide) get(field string) string {
-	if field == fieldTitle {
+	switch field {
+	case fieldTitle:
 		return s.Title
+	case fieldPlace:
+		return s.Place
 	}
 	return s.Status
 }
 
 func (s *syncSide) set(field, value string) {
-	if field == fieldTitle {
+	switch field {
+	case fieldTitle:
 		s.Title = value
-	} else {
+	case fieldPlace:
+		s.Place = value
+	default:
 		s.Status = value
 	}
 }
@@ -91,6 +99,11 @@ type syncLink struct {
 	Persona syncSide `json:"persona"`
 	Linear  syncSide `json:"linear"`
 
+	// Where the two were last seen: the to-do's direction and the issue's project, bound or not.
+	Placed  bool   `json:"placed,omitempty"`
+	Dir     string `json:"direction_id,omitempty"`
+	Project string `json:"project_id,omitempty"`
+
 	Pending *syncPending `json:"pending,omitempty"`
 	Tries   []time.Time  `json:"tries,omitempty"`  // when the hub was asked for its to-do, until it answers
 	Unsure  bool         `json:"unsure,omitempty"` // something looks like that to-do, but may not be it
@@ -117,12 +130,13 @@ type syncState struct {
 	Scan      time.Time `json:"scan,omitzero"`  // new issues are looked for from here on
 	Org       string    `json:"org,omitempty"`
 
-	Links   map[string]syncLink `json:"links"`             // by issue ID
-	Choices map[string]string   `json:"choices,omitempty"` // the owner's answers waiting to be carried out, by issue ID
-	Picks   []string            `json:"picks,omitempty"`   // to-dos the owner picked
-	Held    map[string]string   `json:"held,omitempty"`    // to-dos not sent, by ID, with their title
-	Next    string              `json:"next,omitempty"`    // the linked issue the next run begins with
-	Alike   map[string]string   `json:"alike,omitempty"`   // to-dos not synced because their notes are those of an issue\'s to-do
+	Links    map[string]syncLink    `json:"links"`              // by issue ID
+	Choices  map[string]string      `json:"choices,omitempty"`  // the owner's answers waiting to be carried out, by issue ID
+	Picks    []string               `json:"picks,omitempty"`    // to-dos the owner picked
+	Held     map[string]string      `json:"held,omitempty"`     // to-dos not sent, by ID, with their title
+	Next     string                 `json:"next,omitempty"`     // the linked issue the next run begins with
+	Alike    map[string]string      `json:"alike,omitempty"`    // to-dos not synced because their notes are those of an issue's to-do
+	Bindings map[string]syncBinding `json:"bindings,omitempty"` // by project ID
 
 	RetryAt time.Time `json:"retry_at,omitzero"`
 	Fails   int       `json:"fails,omitempty"`
@@ -173,6 +187,11 @@ func validSyncState(st syncState) bool {
 	}
 	for id, l := range st.Links {
 		if id == "" || l.IssueID != id || (l.From != fromPersona && l.From != fromLinear) {
+			return false
+		}
+	}
+	for id, b := range st.Bindings {
+		if id == "" || b.ProjectID != id {
 			return false
 		}
 	}

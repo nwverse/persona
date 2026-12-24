@@ -31,6 +31,7 @@ const (
 
 	choicePersona = "persona" // keep Persona's value; followed by ":" and the field
 	choiceLinear  = "linear"  // take Linear's value; likewise
+	choiceKeep    = "keep"    // leave both as they are; likewise, for places
 	choiceUnlink  = "unlink"
 	choiceRetry   = "retry"
 	choiceAdd     = "add" // make a to-do of this issue
@@ -96,6 +97,7 @@ func (s *todoSync) configure(ctx context.Context, mode, teamID string, notes, ch
 						st.Links[id] = l
 					}
 				}
+				st.Bindings = nil
 			}
 			st.TeamID, st.Team, st.Org, st.Notes, st.Checklist = teamID, name, org, notes, checklist
 		}
@@ -211,6 +213,7 @@ type syncRun struct {
 	soft   error // a problem that did not stop the run
 	failed int   // items in a row that could not be written
 
+	places  syncPlaces
 	rows    map[string]todoRow
 	partial bool // the hub left out to-dos it cannot tell of yet
 	issues  map[string]syncIssue
@@ -263,6 +266,9 @@ func (c *syncRun) pass(ctx context.Context) error {
 		slices.SortFunc(fresh, func(a, b syncIssue) int {
 			return cmp.Or(cmp.Compare(a.CreatedAt, b.CreatedAt), cmp.Compare(a.ID, b.ID))
 		})
+	}
+	if err := c.bind(ctx); err != nil {
+		return err
 	}
 	// A run cut short leaves off somewhere; the next one goes on from there, so items that keep
 	// failing cannot shut out those behind them.
@@ -431,6 +437,9 @@ func (c *syncRun) send(ctx context.Context, l *syncLink, p syncPending, write fu
 		return true, nil
 	case errors.Is(err, errTodoGone):
 		return false, c.end(*l, noticePersonaDeleted)
+	case errors.Is(err, errTodoChanged):
+		l.Pending = nil // compared again in the next run
+		return false, c.save(*l)
 	case errors.Is(err, errRateLimited), errors.Is(err, errToken):
 		l.Pending = nil // refused before anything was done: tried again later
 		return false, cmp.Or(c.save(*l), err)
@@ -497,7 +506,7 @@ func (c *syncRun) link(ctx context.Context, l syncLink) error {
 		}
 		c.s.record(ctx, l, "create", l.Persona.Title)
 	}
-	linear := issueSide(it)
+	linear := c.linearSide(it)
 	if linear.Status == "" {
 		linear.Status = l.Linear.Status
 	}
@@ -518,11 +527,15 @@ func (c *syncRun) link(ctx context.Context, l syncLink) error {
 			return nil
 		}
 	}
-	persona := row.side()
+	persona := c.personaSide(row)
+	placed := c.placed(&l, row, it)
 	l.Task, l.Working = !row.personal(), false
 	l.Identifier, l.URL, l.TeamID = it.Identifier, linearURL(it.URL), it.Team.ID
 
 	if p := l.Pending; p != nil {
+		if p.Field == fieldPlace && !placed {
+			return nil
+		}
 		cur, base, source := linear, &l.Linear, &l.Persona
 		if p.Side == fromPersona {
 			cur, base, source = persona, &l.Persona, &l.Linear
@@ -535,20 +548,27 @@ func (c *syncRun) link(ctx context.Context, l syncLink) error {
 				return err
 			}
 			if p.Side == fromLinear {
-				c.s.record(ctx, l, p.Field, p.Value)
+				c.s.record(ctx, l, p.Field, c.words(p.Field, p.Value))
 			}
 		} else if c.now.Sub(p.At) < syncSettle {
 			return nil
 		}
 		l.Pending = nil
 	}
-	for _, field := range []string{fieldTitle, fieldStatus} {
+	fields := []string{fieldTitle, fieldStatus}
+	if placed {
+		fields = append(fields, fieldPlace)
+	}
+	for _, field := range fields {
 		if err := c.field(ctx, &l, field, persona.get(field), linear.get(field), choice); err != nil {
 			return err
 		}
 		if l.Ended || l.Notice == noticeRefused {
 			return c.answered(l.IssueID)
 		}
+	}
+	if placed {
+		c.seen(&l, row, it)
 	}
 	l.Persona.Version, l.Linear.Version = persona.Version, linear.Version
 	if err := cmp.Or(c.save(l), c.answered(l.IssueID)); err != nil {
@@ -573,6 +593,11 @@ func (c *syncRun) field(ctx context.Context, l *syncLink, field, persona, linear
 		settled()
 		return nil
 	}
+	outside := field == fieldPlace && (persona == placeOutside || linear == placeOutside)
+	if outside && (persona == placeOutside || persona == "") && (linear == placeOutside || linear == "") {
+		settled() // neither is in a bound place
+		return nil
+	}
 	now := syncDiffer{Persona: persona, Linear: linear}
 	shown, waiting := l.Conflicts[field]
 	if !waiting {
@@ -584,6 +609,10 @@ func (c *syncRun) field(ctx context.Context, l *syncLink, field, persona, linear
 	}
 	conflict := mine && theirs
 	switch {
+	case outside && keep == choiceKeep:
+		settled()
+		return nil
+	case outside: // one side has no counterpart to move the other to: only shown
 	case keep == choicePersona || keep != choiceLinear && mine && !theirs:
 		return c.toLinear(ctx, l, field, persona, linear, settled)
 	case keep == choiceLinear && !l.Task || !conflict && !l.Task && !(field == fieldStatus && linear == statusCancelled):
@@ -613,6 +642,8 @@ func (c *syncRun) toLinear(ctx context.Context, l *syncLink, field, value, linea
 			return nil
 		}
 		input["title"] = value
+	} else if field == fieldPlace {
+		input["projectId"] = nullable(value)
 	} else {
 		id, err := c.stateFor(ctx, l.TeamID, value)
 		if err != nil {
@@ -632,7 +663,7 @@ func (c *syncRun) toLinear(ctx context.Context, l *syncLink, field, value, linea
 	} else if err != nil {
 		return err
 	}
-	if side := issueSide(it); side.Status != "" && side.get(field) != linear {
+	if side := c.linearSide(it); side.Status != "" && side.get(field) != linear {
 		return nil
 	}
 	var got syncIssue
@@ -644,11 +675,11 @@ func (c *syncRun) toLinear(ctx context.Context, l *syncLink, field, value, linea
 		return err
 	}
 	settled()
-	l.Linear.set(field, issueSide(got).get(field)) // as Linear keeps it
+	l.Linear.set(field, c.linearSide(got).get(field)) // as Linear keeps it
 	if err := c.save(*l); err != nil {
 		return err
 	}
-	c.s.record(ctx, *l, field, value)
+	c.s.record(ctx, *l, field, c.words(field, value))
 	return nil
 }
 
@@ -671,6 +702,10 @@ func (c *syncRun) toPersona(ctx context.Context, l *syncLink, field, value, pers
 				return false, err
 			}
 		}
+	} else if field == fieldPlace {
+		if value != "" && c.places.direction[value] == "" {
+			return false, nil
+		}
 	} else {
 		finished = ptr(value != statusOpen)
 		if *finished {
@@ -684,12 +719,15 @@ func (c *syncRun) toPersona(ctx context.Context, l *syncLink, field, value, pers
 	}
 	// As in toLinear: what changed since the run began is looked at in the next one.
 	row, err := c.s.hub.Get(ctx, l.TodoID)
-	if errors.Is(err, errTodoGone) || err == nil && (row.side().get(field) != persona || !row.personal()) {
+	if errors.Is(err, errTodoGone) || err == nil && (c.personaSide(row).get(field) != persona || !row.personal()) {
 		return true, nil
 	} else if err != nil {
 		return false, err
 	}
 	done, err := c.send(ctx, l, syncPending{Side: fromPersona, Field: field, Value: value, Source: source}, func() error {
+		if field == fieldPlace {
+			return c.s.hub.File(ctx, row, c.places.direction[value])
+		}
 		return c.s.hub.UpdatePersonal(ctx, l.TodoID, title, finished)
 	})
 	if !done || err != nil {
@@ -744,6 +782,9 @@ func (c *syncRun) makeIssue(ctx context.Context, l syncLink) error {
 			return nil
 		}
 	}
+	if c.places.held[row.DirectionID] {
+		return nil // its project is out of reach for now
+	}
 	title := row.side().Title
 	if title == "" || !mayLeave(row.Title) || !mayLeave(title) {
 		l.Notice = noticeHeld
@@ -760,9 +801,10 @@ func (c *syncRun) makeIssue(ctx context.Context, l syncLink) error {
 	}
 	// An issue starts open; a to-do already closed is carried over as a change after this.
 	l.Persona = syncSide{Title: title, Status: statusOpen, Version: row.side().Version}
+	l.Placed, l.Dir, l.Project = true, row.DirectionID, c.places.project[row.DirectionID]
 	var it syncIssue
 	done, err := c.send(ctx, &l, syncPending{Side: fromLinear, Value: title}, func() (err error) {
-		it, err = c.s.client().syncCreate(ctx, l.IssueID, l.TeamID, title, text)
+		it, err = c.s.client().syncCreate(ctx, l.IssueID, l.TeamID, l.Project, title, text)
 		return err
 	})
 	if !done || err != nil {
@@ -774,6 +816,14 @@ func (c *syncRun) makeIssue(ctx context.Context, l syncLink) error {
 	}
 	c.s.record(ctx, l, "create", title+"\n\n"+text)
 	return c.note(ctx, l)
+}
+
+// words is a field's value as a person reads it.
+func (c *syncRun) words(field, value string) string {
+	if field == fieldPlace {
+		return c.places.name[value]
+	}
+	return value
 }
 
 // record adds a write to the ledger, after the link's new state is saved: a write is then
@@ -936,7 +986,7 @@ func (c *syncRun) note(ctx context.Context, l syncLink) error {
 // relinked opens a link the owner had taken apart. What differs now is theirs to settle.
 func relinked(l syncLink) syncLink {
 	l.Ended, l.Notice = false, ""
-	l.Persona, l.Linear = syncSide{}, syncSide{}
+	l.Persona, l.Linear, l.Placed = syncSide{}, syncSide{}, false
 	return l
 }
 
@@ -992,7 +1042,7 @@ func (c *syncRun) added(ctx context.Context, list []todoRow, fresh []syncIssue) 
 	for _, row := range ideas {
 		// The same idea noted on both sides by hand: link the two instead of doubling them.
 		if same := issueTitles[row.side().Title]; len(same) == 1 && titles[row.side().Title] == 1 {
-			l := syncLink{IssueID: same[0].ID, TodoID: row.ID, From: fromPersona, Paired: true, Task: !row.personal(), Persona: row.side(), CreatedAt: c.now.UTC()}
+			l := syncLink{IssueID: same[0].ID, TodoID: row.ID, From: fromPersona, Paired: true, Placed: true, Task: !row.personal(), Persona: row.side(), CreatedAt: c.now.UTC()}
 			c.adopt(&l, same[0])
 			if err := c.room(); err != nil {
 				return err
@@ -1143,8 +1193,12 @@ func (c *syncRun) room() error {
 	return nil
 }
 
-// fromTodo makes the issue of a to-do. sent is false when its title is held back.
+// fromTodo makes the issue of a to-do. sent is false when its title is held back, or it waits
+// for its project.
 func (c *syncRun) fromTodo(ctx context.Context, row todoRow) (sent bool, err error) {
+	if c.places.held[row.DirectionID] {
+		return false, nil
+	}
 	title := row.side().Title
 	if title == "" || !mayLeave(row.Title) || !mayLeave(title) {
 		if c.st.Held[row.ID] == title {
@@ -1170,6 +1224,7 @@ func (c *syncRun) fromIssue(ctx context.Context, it syncIssue) error {
 	l := syncLink{IssueID: it.ID, From: fromLinear, CreatedAt: c.now.UTC()}
 	c.adopt(&l, it)
 	l.Linear.Status = statusOpen // a new to-do is open; an issue closed already is carried over next
+	l.Placed = true              // and in no direction: the issue's project is carried over next, too
 	return c.makeTodo(ctx, l)
 }
 
