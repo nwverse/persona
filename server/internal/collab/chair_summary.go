@@ -158,8 +158,8 @@ func (x *Executor) summarize(groupID collabwire.GroupID, runID collabwire.GroupR
 	if !budget.Allowed {
 		return ErrGuardrailTripped
 	}
-	turnCtx, stop := context.WithCancel(ctx)
-	defer stop()
+	turnCtx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
 	t := &inflightTurn{permit: permit, member: chair, cancel: stop}
 	if !x.track(t) {
 		return ErrStaleTurnPermit
@@ -176,13 +176,19 @@ func (x *Executor) summarize(groupID collabwire.GroupID, runID collabwire.GroupR
 	prompt := renderChairSummaryPrompt(g, run, chair, members, permit, msgs, language)
 	out, err := x.send(turnCtx, collabwire.TurnDispatchRequest{Permit: permit, Member: chair, Prompt: prompt,
 		Context: collabwire.TurnContextPack{Permit: permit, GroupName: g.Name, Topic: run.Topic, Agenda: run.Agenda}})
+	if err != nil && errors.Is(context.Cause(turnCtx), collabwire.ErrOwnerTookOver) {
+		return fmt.Errorf("%w: %w", collabwire.ErrOwnerTookOver, err)
+	}
 	if err != nil {
 		return err
+	}
+	text := strings.TrimSpace(out.Text)
+	if errors.Is(context.Cause(turnCtx), collabwire.ErrOwnerTookOver) {
+		return x.fileLateSummary(permit, text)
 	}
 	if err := turnCtx.Err(); err != nil {
 		return err
 	}
-	text := strings.TrimSpace(out.Text)
 	if text == "" {
 		return fmt.Errorf("%w: the chair gave no summary", ErrInvalidInput)
 	}
@@ -190,7 +196,23 @@ func (x *Executor) summarize(groupID collabwire.GroupID, runID collabwire.GroupR
 	if tokens <= 0 {
 		tokens = EstimateTokens(prompt) + EstimateTokens(text)
 	}
-	return e.commitChair(turnCtx, permit, text, tokens)
+	if err := e.commitChair(turnCtx, permit, text, tokens); !errors.Is(err, ErrStaleTurnPermit) {
+		return err
+	}
+	return x.fileLateSummary(permit, text) // the takeover was saved while the answer was on its way here
+}
+
+// fileLateSummary keeps what the chair answered after the owner took over: a late reply like any member's, never a
+// summary. The engine accepts it only from the turn the takeover revoked.
+func (x *Executor) fileLateSummary(permit collabwire.TurnPermit, text string) error {
+	if text != "" {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(x.ctx), cancelTimeout)
+		defer cancel()
+		if _, err := x.engine.SubmitTurn(ctx, collabwire.SubmitTurnRequest{Permit: permit, Text: text}); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: %w", collabwire.ErrOwnerTookOver, context.Canceled)
 }
 
 // The summary is dispatched by Summarize, so notify observers without issuing a
