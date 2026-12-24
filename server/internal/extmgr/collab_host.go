@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -66,6 +67,7 @@ type collabHost struct {
 	engine     collabport.Engine
 	adapter    collabport.MessagingAdapter
 	handler    http.Handler
+	stopping   atomic.Bool // the manager is going: no turn sends or listens any more
 	// executor hands issued turns to the members (collab_executor.go).
 	executor collabport.Executor
 	// transport, when set, reaches the members instead of the real transports (the tests).
@@ -215,6 +217,7 @@ func (h *Manager) collabStarted(eng collabport.Engine, factory collabport.Engine
 
 // stopCollab cancels the turns in flight (the manager stopping, a test ending).
 func (h *Manager) stopCollab() {
+	h.collab.stopping.Store(true)
 	h.collab.mu.Lock()
 	x := h.collab.executor
 	h.collab.mu.Unlock()

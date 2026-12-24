@@ -45,13 +45,74 @@ type syncWorld struct {
 	hubDown   bool
 	untold    map[string]bool
 
+	projects   map[string]*syncProject
+	directions map[string]*fakeDirection
+	noMove     bool // Linear and the hub refuse every move
+	noLeaders  bool // the owner has not agreed to directions being read
+
 	hubURL, linearURL string
+}
+
+type fakeDirection struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Project  string `json:"project,omitempty"`
+	Ended    bool   `json:"ended,omitempty"`
+	External bool   `json:"external,omitempty"`
+}
+
+// project and direction make one end of a binding by hand.
+func (w *syncWorld) project(id, name string) {
+	w.edit(func() {
+		w.projects[id] = &syncProject{ID: id, Name: name, Teams: connection[named]{Nodes: []named{{ID: "team-eng"}}}}
+	})
+}
+
+func (w *syncWorld) direction(id, name string) {
+	w.edit(func() { w.directions[id] = &fakeDirection{ID: id, Name: name, Project: "kb-home"} })
+}
+
+// end is what the hub does when a direction ends: it clears the label of its open to-dos.
+func (w *syncWorld) end(id string) {
+	w.edit(func() {
+		w.directions[id].Ended = true
+		for _, row := range w.todos {
+			if row["direction_id"] == id && row["done_at"] == nil {
+				row["direction_id"] = ""
+			}
+		}
+	})
+	w.a.sync.kicked = true // the test runs the sync itself
+	w.a.sync.heardDirection(id)
+}
+
+func (w *syncWorld) in(issueID string) (project string) {
+	w.edit(func() {
+		if project = "(no issue)"; w.issues[issueID] != nil {
+			project = w.issues[issueID].projectID()
+		}
+	})
+	return project
+}
+
+func (w *syncWorld) moveIssue(id, project string) {
+	w.edit(func() {
+		if w.issues[id] == nil {
+			w.t.Errorf("no issue %q to move", id)
+			return
+		}
+		w.issues[id].Project = nil
+		if project != "" {
+			w.issues[id].Project = &struct{ ID string }{project}
+		}
+	})
 }
 
 func newSyncWorld(t *testing.T) *syncWorld {
 	w := &syncWorld{t: t, dir: t.TempDir(), now: time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC), org: "org-1",
 		issues: map[string]*syncIssue{}, mine: map[string]bool{}, attached: map[string]string{}, todos: map[string]map[string]any{},
-		sources: map[string]string{}, linked: map[string][]map[string]string{}, outcomes: map[string]string{}, untold: map[string]bool{}}
+		sources: map[string]string{}, linked: map[string][]map[string]string{}, outcomes: map[string]string{}, untold: map[string]bool{},
+		projects: map[string]*syncProject{}, directions: map[string]*fakeDirection{}}
 	linear, hub := httptest.NewServer(http.HandlerFunc(w.serveLinear)), httptest.NewServer(http.HandlerFunc(w.serveHub))
 	t.Cleanup(linear.Close)
 	t.Cleanup(hub.Close)
@@ -304,19 +365,68 @@ func (w *syncWorld) serveLinear(rw http.ResponseWriter, r *http.Request) {
 			fail(http.StatusOK, "INVALID_INPUT", "id already used")
 			return
 		}
+		project, _ := input["projectId"].(string)
+		if project != "" && w.projects[project] == nil {
+			fail(http.StatusOK, "INVALID_INPUT", "Entity not found: Project")
+			return
+		}
 		it := w.newIssue(id, input["title"].(string), "st-backlog")
 		w.mine[id] = true
+		if project != "" {
+			it.Project = &struct{ ID string }{project}
+		}
 		answer(map[string]any{"issueCreate": map[string]any{"success": true, "issue": it}})
 	case "SyncUpdate":
 		it := w.issues[req.Variables["id"].(string)]
+		if _, moves := input["projectId"]; moves && w.noMove {
+			fail(http.StatusOK, "INVALID_INPUT", "the issue's team is not in the project")
+			return
+		}
 		if title, ok := input["title"].(string); ok {
 			it.Title = title
 		}
 		if s, ok := input["stateId"].(string); ok {
 			it.State = syncStates[s]
 		}
+		if p, ok := input["projectId"]; ok {
+			it.Project = nil
+			if p != nil {
+				it.Project = &struct{ ID string }{p.(string)}
+			}
+		}
 		it.UpdatedAt = w.now.Format(time.RFC3339)
 		answer(map[string]any{"issueUpdate": map[string]any{"success": true, "issue": it}})
+	case "SyncProjects":
+		filter := req.Variables["filter"].(map[string]any)
+		out := []*syncProject{}
+		if ids, ok := filter["id"].(map[string]any); ok {
+			for _, id := range ids["in"].([]any) {
+				if p := w.projects[id.(string)]; p != nil {
+					out = append(out, p)
+				}
+			}
+		} else {
+			for _, p := range w.projects {
+				out = append(out, p)
+			}
+		}
+		answer(map[string]any{"organization": map[string]any{"id": w.org}, "projects": map[string]any{"nodes": out}})
+	case "ProjectCreate":
+		id := input["id"].(string)
+		if w.projects[id] != nil {
+			fail(http.StatusOK, "INVALID_INPUT", "id already used")
+			return
+		}
+		p := &syncProject{ID: id, Name: input["name"].(string)}
+		for _, team := range input["teamIds"].([]any) {
+			p.Teams.Nodes = append(p.Teams.Nodes, named{ID: team.(string)})
+		}
+		w.projects[id] = p
+		answer(map[string]any{"projectCreate": map[string]any{"success": true, "project": map[string]any{"id": id, "name": p.Name}}})
+	case "ProjectUpdate":
+		p := w.projects[req.Variables["id"].(string)]
+		p.Name = input["name"].(string)
+		answer(map[string]any{"projectUpdate": map[string]any{"success": true, "project": map[string]any{"id": p.ID, "name": p.Name}}})
 	case "SyncAttach":
 		w.attached[input["issueId"].(string)] = input["url"].(string)
 		answer(map[string]any{"attachmentCreate": map[string]any{"success": true}})
@@ -380,6 +490,39 @@ func (w *syncWorld) serveHub(rw http.ResponseWriter, r *http.Request) {
 			}
 		}
 		answer(map[string]any{"items": rows})
+	case strings.HasPrefix(path, "/api/v1/assistant/") && w.noLeaders:
+		fail(http.StatusForbidden, "permission_denied")
+	case r.Method == http.MethodGet && path == "/api/v1/assistant/leaders":
+		rows := []any{}
+		for _, d := range w.directions {
+			rows = append(rows, d)
+		}
+		answer(map[string]any{"leaders": rows})
+	case r.Method == http.MethodPost && path == "/api/v1/assistant/directions":
+		d := &fakeDirection{ID: fmt.Sprintf("dir_new%d", len(w.directions)), Name: body["name"].(string), Project: body["project"].(string), External: true}
+		w.directions[d.ID] = d
+		answer(map[string]any{"leader": d})
+	case r.Method == http.MethodPatch && strings.HasPrefix(path, "/api/v1/todos/"):
+		row := w.todos[strings.TrimPrefix(path, "/api/v1/todos/")]
+		if w.noMove {
+			fail(http.StatusBadRequest, "invalid_request")
+			return
+		}
+		if v, _ := row["state_revision"].(float64); body["expected_version"] != v {
+			fail(http.StatusConflict, "version_conflict")
+			return
+		}
+		for _, k := range []string{"direction_id", "item_type"} {
+			if v, ok := body[k]; ok {
+				row[k] = v
+			}
+		}
+		v, _ := row["state_revision"].(float64)
+		row["state_revision"] = v + 1
+		if kind, ok := body["item_type"]; ok {
+			row["stored_type"] = kind // the lists show a derived type where none is stored
+		}
+		answer(map[string]any{"todo": row})
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/api/v1/todos/"):
 		id := strings.TrimPrefix(path, "/api/v1/todos/")
 		if w.untold[id] {

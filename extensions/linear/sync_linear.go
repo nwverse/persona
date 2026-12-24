@@ -3,12 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 )
 
 // The to-do sync reads and writes only what it needs: an issue's identity, title, state and
 // team. Descriptions and comments are never read here.
-const syncIssueFields = `id identifier title url createdAt updatedAt trashed state { id name type } team { id key name }`
+const syncIssueFields = `id identifier title url createdAt updatedAt trashed state { id name type } team { id key name } project { id }`
 
 type syncIssue struct {
 	ID         string                         `json:"id"`
@@ -20,6 +21,14 @@ type syncIssue struct {
 	Trashed    bool                           `json:"trashed"`
 	State      state                          `json:"state"`
 	Team       struct{ ID, Key, Name string } `json:"team"`
+	Project    *struct{ ID string }           `json:"project"`
+}
+
+func (it syncIssue) projectID() string {
+	if it.Project == nil {
+		return ""
+	}
+	return it.Project.ID
 }
 
 const (
@@ -119,7 +128,7 @@ const syncCreateMutation = `mutation SyncCreate($input: IssueCreateInput!) { iss
 
 // syncCreate creates an issue under an ID this extension chose, so a lost answer can be looked
 // up and the same request can never make a second issue.
-func (c *client) syncCreate(ctx context.Context, id, teamID, title, description string) (syncIssue, error) {
+func (c *client) syncCreate(ctx context.Context, id, teamID, projectID, title, description string) (syncIssue, error) {
 	var out struct {
 		Create struct {
 			Success bool      `json:"success"`
@@ -127,6 +136,9 @@ func (c *client) syncCreate(ctx context.Context, id, teamID, title, description 
 		} `json:"issueCreate"`
 	}
 	input := map[string]any{"id": id, "teamId": teamID, "title": title, "description": description}
+	if projectID != "" {
+		input["projectId"] = projectID
+	}
 	if err := c.call(ctx, syncCreateMutation, map[string]any{"input": input}, &out); err != nil {
 		return syncIssue{}, err
 	}
@@ -206,4 +218,75 @@ func (c *client) renamedByMe(ctx context.Context, id, title string) (bool, error
 		}
 	}
 	return mine, nil
+}
+
+const projectNameMost = 80 // Linear's limit on a project's name
+
+type syncProject struct {
+	ID         string            `json:"id"`
+	Name       string            `json:"name"`
+	ArchivedAt string            `json:"archivedAt"`
+	Trashed    bool              `json:"trashed"`
+	Teams      connection[named] `json:"teams"`
+}
+
+func (p syncProject) closed() bool { return p.Trashed || p.ArchivedAt != "" }
+
+func (p syncProject) in(teamID string) bool {
+	return slices.ContainsFunc(p.Teams.Nodes, func(t named) bool { return t.ID == teamID })
+}
+
+const syncProjectsQuery = `query SyncProjects($filter: ProjectFilter, $after: String) {
+  organization { id }
+  projects(first: 50, after: $after, filter: $filter, includeArchived: true) {
+    nodes { id name archivedAt trashed teams(first: 50) { nodes { id } } }
+    pageInfo { hasNextPage endCursor }
+  }
+}`
+
+// syncProjects reads projects by ID; one that is gone or out of sight is absent.
+func (c *client) syncProjects(ctx context.Context, ids []string) (map[string]syncProject, string, error) {
+	found, org := map[string]syncProject{}, ""
+	for len(ids) > 0 {
+		n := min(len(ids), syncPageSize)
+		var out struct {
+			Organization struct{ ID string }     `json:"organization"`
+			Projects     connection[syncProject] `json:"projects"`
+		}
+		if err := c.call(ctx, syncProjectsQuery, map[string]any{"filter": map[string]any{"id": map[string]any{"in": ids[:n]}}, "after": nil}, &out); err != nil {
+			return nil, "", err
+		}
+		if out.Projects.PageInfo.HasNextPage {
+			return nil, "", errors.New("Linear returned more projects than were asked for")
+		}
+		for _, p := range out.Projects.Nodes {
+			found[p.ID] = p
+		}
+		org, ids = out.Organization.ID, ids[n:]
+	}
+	return found, org, nil
+}
+
+// createProject makes a project under an ID chosen here, as syncCreate does an issue.
+func (c *client) createProject(ctx context.Context, id, name, teamID string) error {
+	made, err := c.projectCreate(ctx, map[string]any{"id": id, "name": name, "teamIds": []string{teamID}})
+	if err == nil && made["id"] != id {
+		err = errors.New("Linear answered with another project")
+	}
+	return err
+}
+
+func (c *client) renameProject(ctx context.Context, id, name string) error {
+	_, err := c.projectUpdate(ctx, id, map[string]any{"name": name})
+	return err
+}
+
+// openProjects are the team's projects a binding can take, newest first.
+func (c *client) openProjects(ctx context.Context, teamID string) ([]syncProject, error) {
+	var out struct {
+		Projects connection[syncProject] `json:"projects"`
+	}
+	filter := map[string]any{"accessibleTeams": map[string]any{"some": map[string]any{"id": map[string]any{"eq": teamID}}}}
+	err := c.call(ctx, syncProjectsQuery, map[string]any{"filter": filter, "after": nil}, &out)
+	return slices.DeleteFunc(out.Projects.Nodes, syncProject.closed), err
 }
