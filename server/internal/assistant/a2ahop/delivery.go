@@ -728,7 +728,7 @@ func (s *Engine) A2ALaunchExecutable(ctx context.Context, dev Device, params map
 	if launcher == "" || launcher == "claude" || proto.IsExternalLauncher(launcher) {
 		return ""
 	}
-	if m, ok := s.models().ManagedNamed(ctx, launcher); ok {
+	if m, ok := s.models().ManagedOn(ctx, dev.ID, launcher); ok {
 		if m.AgentType() == "claude" || m.AgentType() == "agy" {
 			return ""
 		}

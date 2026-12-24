@@ -39,9 +39,13 @@ func (s *Service) healthRoutes(catalogDir string) {
 // router runs unchanged; history never matches and therefore always stays with R.
 func (s *Service) serveHealthCompat(w http.ResponseWriter, r *http.Request) bool {
 	transport, _ := s.ext.(healthhost.CompatTransport)
-	return healthhost.Compat(w, r, func() healthhost.Projection {
+	water := healthhost.NewWaterExtensions(s.hub)
+	if water == nil {
+		water = healthhost.NewWaterExtensions(s.ext)
+	}
+	return healthhost.CompatWithWater(w, r, func() healthhost.Projection {
 		return s.healthProjection(r.Context(), false)
-	}, transport)
+	}, transport, water)
 }
 
 var errHealthDisabled = spacework.ErrHealthDisabled
@@ -133,7 +137,10 @@ func (h healthHost) StrengthStore() healthhost.StrengthStore {
 	return healthAs[healthhost.StrengthStore](h.s.store())
 }
 func (h healthHost) WaterExtensions() healthhost.WaterExtensions {
-	return healthAs[healthhost.WaterExtensions](h.s.hub)
+	if water := healthAs[healthhost.WaterExtensions](h.s.hub); water != nil {
+		return water
+	}
+	return healthhost.NewWaterExtensions(h.s.ext)
 }
 func (h healthHost) Notify(ctx context.Context, n assistantwire.Notification) (assistantwire.NotifyResult, error) {
 	ctx = withCardLedger(ctx, cardHealthWater, n.SessionID)

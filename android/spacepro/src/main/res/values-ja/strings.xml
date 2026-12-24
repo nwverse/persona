@@ -692,6 +692,7 @@
     <string name="spacepro_agent_close">エージェントを閉じる</string>
     <string name="spacepro_agent_close_confirm_title">実行中のエージェントを閉じますか？</string>
     <string name="spacepro_agent_close_confirm_body">実行中のエージェントを停止し、ターミナルタブを閉じます。会話ログはコンピューターに残ります。</string>
+    <string name="spacepro_agent_close_external_claude_confirm_body">外部ターミナルで動いている Claude プロセスのみを終了し、元のターミナルシェルはそのまま残します。会話ログはコンピューターに残ります。</string>
     <string name="spacepro_agent_close_confirm_action">閉じるを確定</string>
     <string name="spacepro_agent_delete">チャットを削除</string>
     <string name="spacepro_agent_delete_confirm_title">Persona の一覧から削除しますか？</string>
@@ -1478,6 +1479,7 @@
     <string name="spacepro_transcript_load_older">以前のメッセージを読み込む</string>
     <string name="spacepro_transcript_loading_older">以前のメッセージを読み込み中…</string>
     <string name="spacepro_transcript_show_full">全文を表示（%1$s）</string>
+    <string name="spacepro_transcript_full_unavailable">全文を取得できませんでした。もう一度お試しください。</string>
     <string name="spacepro_transcript_expanding_full">全文を読み込み中…</string>
     <string name="spacepro_transcript_retry_full">全文を再試行（%1$s）</string>
     <string name="spacepro_transcript_jump_to_latest">最新へ移動</string>

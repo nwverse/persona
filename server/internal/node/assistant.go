@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/codexspare"
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
@@ -238,6 +239,8 @@ type assistantProc struct {
 
 	turnError     string // the latest turn failed on the model service, as Codex's app-server said it (#2571)
 	turnErrorKind string // proto.TurnErrorTransient, User or UsageLimit
+	// localFirstTurn: what a new conversation on a local launcher owes after its first turn (assistant_start.go)
+	localFirstTurn *localFirstTurn
 
 	// written: the user's messages written to Claude, in order, until its command_lifecycle says it started, cancelled
 	// or finished them; the ones it said it queued are the conversation's queue (assistant_queue.go, #4342).
@@ -1648,7 +1651,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		p.mu.Unlock()
 		if idle {
 			missingMCPRebuild := n.missingPersonaMCP.RebuildPending(p.id)
-			mcpSchemaStale = n.staleCatalog(ctx, p) || missingMCPRebuild
+			mcpSchemaStale = n.staleCatalog(ctx, p, true) || missingMCPRebuild
 			timing.Mark("catalog_checked", true) // the hub's tool catalog, asked on every idle send (mcp.tools)
 			// Registering the owner after an empty start can change the visible tools.
 			// Until Codex writes a rollout, this process is the only copy of the thread.
@@ -2679,6 +2682,10 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				kinds = n.claudeResultKinds(p.id)
 			}
 			recovering := n.recoverAssistantResult(p, ev.IsError, ev.Result, kinds...)
+			var lost string
+			if !recovering && !ev.IsError {
+				lost, _ = p.checkFirstTurn()
+			}
 			n.answerOnly.ObserveResult(p.id, recovering) // a recovery retry keeps the answer-only fence (#33624 R5-P2)
 			if !recovering {
 				n.clearAssistantRecovery(p, !ev.IsError)
@@ -2711,6 +2718,9 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				// line for it at all (a start refused before the model ran).
 				if text, kind := p.startNotice.Wrap(claudeTurnFailure(ev.IsError, ev.Result, kinds)); text != "" {
 					p.turnError, p.turnErrorKind = text, kind
+				}
+				if lost != "" {
+					p.turnError, p.turnErrorKind = lost, proto.TurnErrorUser
 				}
 			}
 			if p.supervisionDecisions.Active() {
@@ -3048,6 +3058,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 			if st, err := pass.stat(path); err == nil {
 				m = n.meta(path, st)
 				s.Title, s.Model, s.LastText, s.Rev = m.title, m.model, snippet(assistantAnswer(m)), st.Size()
+				s.Goal = m.goal
 				n.setSessionContext(&s, m)
 				// Background shells outlive the turn, as in a pane's session: a channel run (Lark) waits for the turn
 				// they start, and a list shows them (channel.Background).
@@ -3079,15 +3090,27 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 			}
 			record.set(&s)
 		}
-		if p.agent == "codex" && p.cx != nil {
+		liveCodex := p.agent == "codex" && p.cx != nil
+		if liveCodex {
 			s.Plan = m.plan
 			p.cx.mu.Lock()
 			checklist := p.cx.checklist
+			threadID := p.cx.threadID
 			p.cx.mu.Unlock()
 			checklist.apply(&s, m.codexPlanAt)
 			p.cx.speedRow(&s)
+			// The persistent Codex queue waits while a turn runs and also while an interrupted
+			// thread is paused, so project it whenever the cache has it (never only while busy).
+			if threadID != "" {
+				s.Queued = codexqueue.DisplayTexts(n.codexQueuedTexts(threadID))
+			}
 		}
+		// A queue-only capability set would suppress the headless defaults in assistantRewindCaps.
 		n.decorateIn(&s, pass)
+		if liveCodex && s.Capabilities != nil {
+			s.Capabilities.QueueEdit = proto.Bool(true)
+			s.Capabilities.QueueSendNow = proto.Bool(true)
+		}
 		if s.RequestedModel == nil {
 			model := procModel
 			s.RequestedModel = &model

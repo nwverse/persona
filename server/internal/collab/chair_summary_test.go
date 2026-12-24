@@ -184,6 +184,87 @@ func TestSummarizeRevokesPendingChairTurn(t *testing.T) {
 	}
 }
 
+// The summary that uses up the budget is kept and charged, as any other answer is: the roundtable is over anyway, so
+// there is nothing left to hand on. The next turn is what the budget refuses.
+func TestSummarizeKeepsTheSummaryThatCrossesTheBudget(t *testing.T) {
+	ctx := context.Background()
+	eng := NewEngine(NewMemoryStore(), WithGroupBudget(collabwire.GroupBudget{MaxRunTokens: 1000}))
+	tr := newFakeTransport()
+	tr.answers["bob"], tr.answers["host"] = "monthly", strings.Repeat("Bob objects: monthly. ", 400)
+	x := startExecutor(t, eng, tr)
+	group := newRoundtableGroup(t, eng)
+	run, err := eng.StartRoundtable(ctx, collabwire.StartRoundtableRequest{GroupID: group, Topic: "Cadence", AutoConfirm: true,
+		InitiatedByID: "owner", Policy: collabwire.RunPolicy{Mode: collabwire.RunPolicyModeRoundtable, ChairID: "host",
+			ParticipantOrder: []collabwire.ParticipantID{"bob"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.Wait()
+	before, err := eng.Budget(ctx, group)
+	if err != nil || before.UsedGroupTokens >= 1000 {
+		t.Fatalf("the statement alone used the budget: %+v, %v", before, err)
+	}
+	if err := summaryRun(t, x, group, run.ID); err != nil {
+		t.Fatalf("the finished summary was thrown away: %v", err)
+	}
+	after, err := eng.GetRun(ctx, run.ID)
+	if err != nil || after.Status != collabwire.GroupRunStatusConverged || after.Resolution == nil ||
+		after.Resolution.Summary != strings.TrimSpace(tr.answers["host"]) {
+		t.Fatalf("run after the summary = %+v, %v", after, err)
+	}
+	spent, err := eng.Budget(ctx, group)
+	if err != nil || spent.UsedGroupHops != before.UsedGroupHops+1 || spent.UsedGroupTokens <= 1000 {
+		t.Fatalf("the summary was not charged: %+v → %+v, %v", before, spent, err)
+	}
+}
+
+// What the owner writes while the roundtable runs reaches the chair. Words from before it started, and words another
+// run belongs to, do not.
+func TestSummarizeReadsTheOwnersWordsDuringTheRoundtable(t *testing.T) {
+	ctx := context.Background()
+	eng := NewEngine(NewMemoryStore())
+	tr := newFakeTransport()
+	tr.answers["ann"], tr.answers["bob"], tr.answers["host"] = "earlier answer", "monthly", "Monthly, with the QA week."
+	x := startExecutor(t, eng, tr)
+	group := newRoundtableGroup(t, eng)
+	say := func(text string) {
+		t.Helper()
+		if _, err := eng.PostMessage(ctx, collabwire.PostMessageRequest{GroupID: group, SenderID: "owner", Text: text}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	say("lunch at noon")
+	say("@ann an earlier question")
+	x.Wait()
+	run, err := eng.StartRoundtable(ctx, collabwire.StartRoundtableRequest{GroupID: group, Topic: "Cadence", AutoConfirm: true,
+		InitiatedByID: "owner", Policy: collabwire.RunPolicy{Mode: collabwire.RunPolicyModeRoundtable, ChairID: "host",
+			ParticipantOrder: []collabwire.ParticipantID{"bob"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.Wait()
+	say("keep the QA week in mind")
+	say("@ann this one wakes nobody during a roundtable")
+	x.Wait()
+	if got := tr.dispatched(); len(got) != 2 {
+		t.Fatalf("the owner's words gave someone a turn: %v", got)
+	}
+	if err := summaryRun(t, x, group, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	prompt := tr.prompts["host"]
+	for _, want := range []string{"Bob: monthly", "Owner: keep the QA week in mind", "Owner: @ann this one wakes nobody"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("the chair never saw %q:\n%s", want, prompt)
+		}
+	}
+	for _, not := range []string{"lunch at noon", "an earlier question", "earlier answer"} {
+		if strings.Contains(prompt, not) {
+			t.Errorf("the chair saw %q from outside the roundtable", not)
+		}
+	}
+}
+
 // A chair that answers after the takeover is filed like any late member, and closes nothing.
 func TestLateChairAnswerIsFiledAsALateReply(t *testing.T) {
 	ctx := context.Background()

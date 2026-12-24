@@ -44,7 +44,9 @@ Read this before installing:
 
 ## Local command routes
 
-Keep private routing choices outside the package in `routes.json` in the extension data directory. `LARKX_ROUTES_FILE` overrides that path. Restart the extension after changes. A missing file keeps the built-in behavior. Invalid JSON, unknown top-level fields and duplicate commands fail initialization.
+Keep private routing choices outside the package in `routes.json` in the extension data directory. `LARKX_ROUTES_FILE` overrides that path. A missing file keeps the built-in behavior. Invalid JSON, unknown top-level fields and duplicate commands fail initialization.
+
+Edits are picked up without a restart: the next request or reply after the file changes (atomic replace or in-place write) reloads it. Only a regular file owned by you or root without group or world write access is reloaded. A file that fails to load, or is no longer private, is logged once and the last loaded routes stay in effect; a reply on a route with an `outbound_hook` then fails (and can be retried) instead of going out as unrendered text, until the file loads again. Deleting the file returns to the built-in behavior.
 
 Use `group_chat_filters` for non-DM chats and `dm_chat_filters` for direct chats. To leave a chat to another bot, deny its chat ID in both entries. Filters work without a `routes` array.
 
@@ -62,6 +64,8 @@ Use `group_chat_filters` for non-DM chats and `dm_chat_filters` for direct chats
 ```
 
 `agent` covers the configured assistant prefix and self-mentions. A matched custom command uses `routes`, including direct commands, command threads and commands inside `/agent`. Rejected commands produce no acknowledgement, reaction or Hub request. Inbox collection and separate command hooks are unchanged.
+
+Set `"bypass_chat_filters": true` on a route to let your own command through both filters (for example a command meant for every chat). It never applies to `agent_trusted_rules`: a trusted sender's trigger always honors the filters.
 
 An omitted or null section allows all chats, as does an omitted entry. An `allowlist` admits only listed IDs (none for `[]`). A `denylist` excludes only listed IDs (none for `[]`). IDs are nonblank strings with surrounding whitespace trimmed. Invalid entries log a warning and block that entry. An invalid section blocks both entries for that chat kind.
 
@@ -127,11 +131,12 @@ The hook runs on a channel RPC worker after claiming the ref. `channel.send` han
 - Native preparation errors, upload failures and explicit rejection fall back to the original sender under the same claim. Once a gateway request may have arrived, a timeout or missing message id leaves the claim pending to prevent duplicate replies.
 - Set `plain: true` on a declined or native delivery result to send fallback text literally without Markdown or mentions. Set `fallback_to_inner: true` inside `post` to use its validated inner text if the post is known to be unsent. Invalid content keeps the original fallback. An uncertain delivery is never retried as text.
 - Write `{"handled":false,"fallback_text":"safe text"}` to substitute an adapter-sanitized body. Otherwise the original reply and configured suffix go through the regular sender. A timeout (default 5 seconds, maximum 30), nonzero exit or invalid output also takes this path. Keep stdout within 64 KiB.
+- Set `"fail_closed": true` on the hook (default `false`) so that a hook that cannot answer never lets the original reply out: a timeout, a nonzero exit, stdout over 64 KiB, invalid or empty output (`{}` or no `handled`), an untrusted executable, a `routes.json` that could not be reloaded, is no longer private, or changed while sending, or an unknown chat kind. The reply is then replaced by the optional one-line `fail_closed_text` (up to 500 characters, sent as plain text without the suffix) or, without it, suppressed like `{"handled":true,"suppress":true}`. A native post or image that turns out to be unsendable takes the same path unless `fallback_to_inner` applies. An explicit `{"handled":false}` still sends the original reply, and a chat outside the hook's scopes is not affected. Each closed reply is logged without its content.
 - Deduplicate deliveries by `ref` in the adapter. Set a shorter deadline for external calls. If the external service accepts a message but the adapter loses its response, local claims cannot prevent a second copy via fallback.
 
 ## Send real mentions
 
-The read-only `larkx_history` tool pages through a known chat by position. Follow its exclusive `before` cursor until zero, even across gaps. Backfilled messages support media, replies and reactions without generating archive events or inbox items. `larkx_message_emotions` accepts `include_mine` for the signed-in user's own keys. No participant list is returned. The gated action `larkx_react` sets or clears one reaction and verifies it by reading membership back.
+The read-only `larkx_history` tool pages through a known chat by position. Follow its exclusive `before` cursor until zero, even across gaps. Backfilled messages support media, replies and reactions without generating archive events or inbox items. `larkx_messages` and `larkx_context` include the signed-in user's own reaction keys (`my_reactions=...`) in each message's leading metadata header when present (reusing the local reaction cache and bounded online refresh with no participant identities). `larkx_message_emotions` accepts `include_mine` for the signed-in user's own keys and aggregate counts. No participant list is returned. The gated action `larkx_react` sets or clears one reaction and verifies it by reading membership back.
 
 With user consent, a host can call the `larkx_mark_read` action with `chat` and `message_id` to mark the chat read through an incoming message. Other participants may see the receipt. The connector derives the position from its local copy and rejects unknown or cross-chat targets, outgoing messages, system messages and topic replies. Reuse the same `request_id` for retries. Receiving messages, polling and reading history never trigger this action.
 
@@ -215,9 +220,13 @@ In both groups and direct chats, a new request outside a topic or reply chain st
 
 With `agent_reply_in_thread` disabled, answers outside a topic quote your own request in the main chat stream for either target setting. Requests already inside a topic stay in that topic, and topic groups keep their native topic replies. `agent_group_topics` and channel `thread_mode` control assistant conversation routing independently of Feishu reply placement.
 
+A structured `agent_command_threads` rule can override the global switch for one command with a native boolean `"reply_in_thread"`: `"reply_in_thread": true` opens a thread under that command's request for both its `ack_text` acknowledgement and its final answer, while `"reply_in_thread": false` quotes the request in the main stream. Omit the field (or use a plain `/command` entry) to follow `agent_reply_in_thread`. The value is strict: only JSON `true`/`false` is accepted, and strings, numbers and `null` reject the rule at startup. The `agent_quoted_reply_target` root choice applies to the command-level thread as well, and a request already inside a topic always answers in that topic even when the command sets `reply_in_thread` to `false`.
+
 ## Command hooks
 
 List your own commands, such as `/todo` and `/note`, in **/命令 Hook** (`command_hooks`) and set **Hook 地址** (`command_hook_url`). Your own fresh message that starts with one of them then goes to that address as a JSON POST instead of to the assistant, once per message, without a model call: an `https://` address anywhere, or `http://` on the hub's machine (reached as `host.persona.internal` in the sandbox). The same guards as `/agent` apply: other people's messages, fetched history and AI answers never fire a hook. Set **Hook 签名密钥** (`command_hook_secret`) to sign every request with `X-Larkx-Signature: sha256=<HMAC-SHA256>`; **Hook 附带上文** and **Hook 附带引用** add the messages before the command and the one it replies to. The payload, the signature and the retries are in the [extension guide](../../docs/extensions/larkx.md#command-hooks). A command can also have an address of its own on this machine in **按命令的 Hook 地址** (`command_hook_targets`, one line of JSON per command); with `"reply": true` its answer is posted back to the chat as text or a rich-text `POST` (`{"post": {"title": "…", "content": […]}}`, with optional plain `"text"` fallback), without the AI-answer mark.
+
+Such a target can also list chats in `"forward_from"` (up to 20 chat ids; requires `"reply": true`). Its answer may then be `{"forward": {"message_id": "…"}}`: larkx forwards that message natively, as you, into the chat where you wrote the command (into its topic when the command was in one). The message must already be known to larkx, belong to one of the listed chats, and not be a system, recalled or deleted message; the destination is always the command's own chat. At most one forward or answer goes out per command, and an uncertain result is never retried. A refused or rejected forward posts the usual failure line instead. Targets without `forward_from` treat a forward answer as a failure.
 
 ## Pushes
 

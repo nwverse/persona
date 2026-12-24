@@ -67092,7 +67092,29 @@
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "パスをコピー"
+            "value": "パスコピー"
+          }
+        }
+      }
+    },
+    "Copy Path [Worktree Menu]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy Path"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拷贝路径"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パスコピー"
           }
         }
       }
@@ -182841,7 +182863,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "计划"
+            "value": "执行计划"
           }
         }
       },
@@ -218708,25 +218730,25 @@
         }
       }
     },
-    "Show a progress ring while Main chat and unpinned chats are working, and expand their tasks and agents in the sidebar. Off by default. Saved on this device only.": {
+    "Show a progress ring while Main chat and unpinned chats are working, and expand their tasks and agents in the sidebar. On by default; turn off anytime. Saved on this device only.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Show a progress ring while Main chat and unpinned chats are working, and expand their tasks and agents in the sidebar. Off by default. Saved on this device only."
+            "value": "Show a progress ring while Main chat and unpinned chats are working, and expand their tasks and agents in the sidebar. On by default; turn off anytime. Saved on this device only."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "メインチャットや固定していないチャットの処理中に進捗リングを表示し、サイドバーでタスクやエージェントを展開できます。既定はオフで、このデバイスにのみ保存されます。"
+            "value": "メインチャットや固定していないチャットの処理中に進捗リングを表示し、サイドバーでタスクやエージェントを展開できます。既定はオンで、いつでもオフにできます。このデバイスにのみ保存されます。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "主对话和未置顶对话工作时会显示进度环，也可直接在侧栏展开它们的任务和 Agent。默认关闭，仅保存在此设备上。"
+            "value": "主对话和未置顶对话工作时会显示进度环，也可直接在侧栏展开它们的任务和 Agent。默认开启，可随时关闭，仅保存在此设备上。"
           }
         }
       }
@@ -273061,6 +273083,29 @@
         }
       }
     },
+    "Update Plan": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update Plan"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プランを更新"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新计划"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Update Published Page [Web Publishing]": {
       "extractionState": "manual",
       "localizations": {
@@ -273135,29 +273180,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Update To-Do"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ToDoを更新"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "更新待办"
-          }
-        }
-      },
-      "extractionState": "manual"
-    },
-    "Update To-dos": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Update To-dos"
           }
         },
         "ja": {
@@ -330500,6 +330522,167 @@
         }
       }
     },
+    "To go on: have Persona close this read-only task and start a new one, and confirm the permission yourself on its Start card. Or switch to a launcher it recognizes, such as Claude Code. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To go on: have Persona close this read-only task and start a new one, and confirm the permission yourself on its Start card. Or switch to a launcher it recognizes, such as Claude Code."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "続けるには、Persona にこの読み取り専用タスクを閉じて新しいタスクを始めてもらい、開始カードで権限をご自身で確認してください。または、Claude Code など Persona が判別できるランチャーに切り替えてください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要继续：让 Persona 关掉这项只读任务，另开一个新任务，在启动卡上由你确认权限；或者换成 Claude Code 这类它认得的启动器。"
+          }
+        }
+      }
+    },
+    "This Agent’s own settings decide its permission, so Persona can’t allow it here. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This Agent’s own settings decide its permission, so Persona can’t allow it here."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この Agent の権限は Agent 自身の設定で決まるため、ここから Persona が許可することはできません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个 Agent 的权限由它自己的设置决定，Persona 没法在这里替你放行。"
+          }
+        }
+      }
+    },
+    "To go on: have Persona close this read-only task and start a new one. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To go on: have Persona close this read-only task and start a new one."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "続けるには、Persona にこの読み取り専用タスクを閉じて新しいタスクを始めてもらってください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要继续：让 Persona 关掉这项只读任务，另开一个新任务来做。"
+          }
+        }
+      }
+    },
+    "Choose this once the computer is back. To use another one, have Persona start a new task. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose this once the computer is back. To use another one, have Persona start a new task."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "つながってから選んでください。別のコンピュータを使うには、Persona に新しいタスクを始めてもらってください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等它连上后再选这一项。要换电脑，就让 Persona 另开一个新任务。"
+          }
+        }
+      }
+    },
+    "To go on: have Persona close this read-only task and start a new one that names the computer and folder. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To go on: have Persona close this read-only task and start a new one that names the computer and folder."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "続けるには、Persona にこの読み取り専用タスクを閉じて、コンピュータとフォルダを指定した新しいタスクを始めてもらってください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要继续：让 Persona 关掉这项只读任务，另开一个新任务，说清在哪台电脑、哪个文件夹里做。"
+          }
+        }
+      }
+    },
+    "This card no longer matches the task’s current conversation or folder. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This card no longer matches the task’s current conversation or folder."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このカードは、タスクの現在の会話やフォルダと一致しなくなりました。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这张卡和任务现在的会话或文件夹对不上了。"
+          }
+        }
+      }
+    },
+    "If it still says this after a refresh, ask Persona for a new card. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If it still says this after a refresh, ask Persona for a new card."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新しても変わらない場合は、Persona に新しいカードを出してもらってください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刷新后还是这样，就让 Persona 重新发一张卡。"
+          }
+        }
+      }
+    },
     "Couldn’t verify permissions. Refresh and try again. [Agent Permissions]": {
       "extractionState": "manual",
       "localizations": {
@@ -335139,6 +335322,870 @@
           "stringUnit": {
             "state": "translated",
             "value": "許可されたインストールは、Persona を開いている間、読み取り専用のサマリー、記録、変更、ワークアウトを要求できます。Persona はこのリレーで Apple ヘルスケアに書き込まず、ワークアウトの経路や心拍数の系列を送信しません。"
+          }
+        }
+      }
+    },
+    "This task was canceled. Open To-Do Details to review it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This task was canceled. Open To-Do Details to review it."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这项任务已取消。打开待办详情可查看记录。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このタスクはキャンセルされました。ToDoの詳細を開いて確認できます。"
+          }
+        }
+      }
+    },
+    "This task is complete. Open To-Do Details to review it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This task is complete. Open To-Do Details to review it."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这项任务已完成。打开待办详情可查看记录。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このタスクは完了しました。ToDoの詳細を開いて確認できます。"
+          }
+        }
+      }
+    },
+    "This task is waiting before work continues. Open To-Do Details to inspect it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This task is waiting before work continues. Open To-Do Details to inspect it."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这项任务正在等待继续条件。打开待办详情可查看等待原因。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このタスクは作業を再開する条件を待っています。ToDoの詳細を開いて確認できます。"
+          }
+        }
+      }
+    },
+    "Work is continuing in subtasks. Open To-Do Details to inspect progress.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Work is continuing in subtasks. Open To-Do Details to inspect progress."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "子任务正在推进中。打开待办详情可查看进度。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サブタスクで作業が進行中です。ToDoの詳細を開いて進捗を確認できます。"
+          }
+        }
+      }
+    },
+    "No agent is running for this task yet. Open To-Do Details to view or start it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No agent is running for this task yet. Open To-Do Details to view or start it."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这项任务还没有运行中的 Agent。打开待办详情可查看或启动。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このタスクにはまだ実行中のエージェントがありません。ToDoの詳細を開いて確認または開始できます。"
+          }
+        }
+      }
+    },
+    "Open To-Do Details to review this task or start a new agent.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open To-Do Details to review this task or start a new agent."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开待办详情可查看这项任务，或启动新的 Agent。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ToDoの詳細を開いてこのタスクを確認するか、新しいエージェントを開始できます。"
+          }
+        }
+      }
+    },
+    "Show dispatched Agents only under their conversations": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show dispatched Agents only under their conversations"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅在对话下显示派发的 Agent"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話から派遣した Agent は会話配下のみに表示"
+          }
+        }
+      }
+    },
+    "Saving dispatched Agents display setting…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saving dispatched Agents display setting…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在保存派发 Agent 显示设置…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "派遣 Agent の表示設定を保存中…"
+          }
+        }
+      }
+    },
+    "When enabled, Agents dispatched from conversations stay attached under their owning conversations and tasks and are hidden from the Agents list. You can still view and open them from their conversation or task. Syncs across your devices.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When enabled, Agents dispatched from conversations stay attached under their owning conversations and tasks and are hidden from the Agents list. You can still view and open them from their conversation or task. Syncs across your devices."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启后，由对话派发的 Agent 只附着在所属对话与任务下，不再出现在 Agent 列表中；你仍可在对应对话和任务中查看与打开。此设置会在你的设备间同步。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オンにすると、会話から派遣された Agent は元の会話とタスクの下にのみ表示され、Agent 一覧には表示されなくなります。対象の会話やタスクからは引き続き確認・開くことができます。デバイス間で同期されます。"
+          }
+        }
+      }
+    },
+    "Supervises its own tasks and filed sessions. Every chat already supports task follow-up, project binding, and standing notes—pin a chat to keep it at the top with deletion protection. [Direction Membership]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Supervises its own tasks and filed sessions. Every chat already supports task follow-up, project binding, and standing notes—pin a chat to keep it at the top with deletion protection."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配下のタスクと関連セッションを監督しています。すべてのチャットでタスク追跡・プロジェクト紐付け・専用メモが使えます。ピン留めすると上部に固定され、誤削除からも保護されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在独立跟进其下属任务与关联会话。所有对话都已具备任务跟进、项目绑定和专属说明能力——置顶即可常驻顶部并受防误删保护。"
+          }
+        }
+      }
+    },
+    "Every chat already supports tasks, project binding, and standing notes. Pin it to keep it at the top and protected from accidental deletion. [Direction Membership]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Every chat already supports tasks, project binding, and standing notes. Pin it to keep it at the top and protected from accidental deletion."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべてのチャットでタスク追跡・プロジェクト紐付け・専用メモが使えます。ピン留めすると上部に固定され、誤削除から保護されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所有对话都已具备任务跟进、项目绑定和专属说明能力。置顶即可常驻顶部并受防误删保护。"
+          }
+        }
+      }
+    },
+    "Use a legacy direction when you also want to file other chats or Agents under this chat. [Direction Membership]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use a legacy direction when you also want to file other chats or Agents under this chat."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "他のチャットやエージェントをこのチャット配下にまとめて整理したい場合のみ、従来の方向を使用します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅当需要把其他对话或 Agent 归入该对话名下整理时，才需要设为旧版独立方向。"
+          }
+        }
+      }
+    },
+    "Every chat already supports task follow-up, project binding, and standing notes. Pinning keeps a chat at the top with deletion protection; as a direction, this chat defaults to pinned and can be unpinned anytime without ending it. [Direction Membership]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Every chat already supports task follow-up, project binding, and standing notes. Pinning keeps a chat at the top with deletion protection; as a direction, this chat defaults to pinned and can be unpinned anytime without ending it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべてのチャットでタスク追跡・プロジェクト紐付け・専用メモが使え、ピン留めで上部固定と誤削除防止が有効になります。方向にすると既定でピン留めされ、終了せずにいつでも解除できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所有对话都已支持任务跟进、项目绑定和专属说明，置顶即可常驻顶部并防误删；设为方向后会默认置顶，之后可随时取消置顶而不结束方向。"
+          }
+        }
+      }
+    },
+    "Chat instructions & project [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chat instructions & project"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チャットメモとプロジェクト"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对话说明与项目"
+          }
+        }
+      }
+    },
+    "Standing notes guide this chat and new tasks started from it. Tasks without a project inherit this chat's project. [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Standing notes guide this chat and new tasks started from it. Tasks without a project inherit this chat's project."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "専用メモはこのチャットとそこから始まる新しいタスクに適用されます。プロジェクト未指定のタスクはこのチャットのプロジェクトを引き継ぎます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "专属说明会指导本对话以及它新发起的任务。未指定项目的新任务会自动继承这里绑定的项目。"
+          }
+        }
+      }
+    },
+    "Loading notes… [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading notes…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メモを読み込み中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在加载说明…"
+          }
+        }
+      }
+    },
+    "Couldn't load notes. [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't load notes."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メモを読み込めませんでした。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法加载说明。"
+          }
+        }
+      }
+    },
+    "Couldn't save notes. [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't save notes."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メモを保存できませんでした。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法保存说明。"
+          }
+        }
+      }
+    },
+    "Standing notes [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Standing notes"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "専用メモ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "专属说明"
+          }
+        }
+      }
+    },
+    "Collapse [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Collapse"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "折りたたむ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收起"
+          }
+        }
+      }
+    },
+    "Add [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "追加"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加"
+          }
+        }
+      }
+    },
+    "No standing notes yet. [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No standing notes yet."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "専用メモはまだありません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂未填写专属说明。"
+          }
+        }
+      }
+    },
+    "Notes were updated elsewhere. [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notes were updated elsewhere."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メモは別の場所で更新されました。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "说明已在别处更新。"
+          }
+        }
+      }
+    },
+    "Load latest [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Load latest"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最新を読み込む"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加载最新"
+          }
+        }
+      }
+    },
+    "Overwrite [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Overwrite"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上書き保存"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "覆盖保存"
+          }
+        }
+      }
+    },
+    "Notes saved [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notes saved"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メモを保存しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "说明已保存"
+          }
+        }
+      }
+    },
+    "Loading project… [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading project…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロジェクトを読み込み中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在加载项目…"
+          }
+        }
+      }
+    },
+    "Couldn't load project. [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't load project."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロジェクトを読み込めませんでした。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法加载项目。"
+          }
+        }
+      }
+    },
+    "Couldn't save project. [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't save project."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロジェクトを保存できませんでした。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法保存项目。"
+          }
+        }
+      }
+    },
+    "None [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "None"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "なし"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未绑定"
+          }
+        }
+      }
+    },
+    "Search projects [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search projects"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロジェクトを検索"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索项目"
+          }
+        }
+      }
+    },
+    "No knowledge-base projects yet. [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No knowledge-base projects yet."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ナレッジベースにプロジェクトがありません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "知识库中还没有项目。"
+          }
+        }
+      }
+    },
+    "Suggested [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Suggested"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "候補"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "推荐"
+          }
+        }
+      }
+    },
+    "Remove from project [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove from project"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロジェクトから外す"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移出当前项目"
+          }
+        }
+      }
+    },
+    "Removed from project [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Removed from project"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロジェクトから外しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已移出项目"
+          }
+        }
+      }
+    },
+    "Project updated [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Project updated"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロジェクトを更新しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "项目已更新"
+          }
+        }
+      }
+    },
+    "Chat & direction notes [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chat & direction notes"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チャットと方向のメモ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对话与方向说明"
+          }
+        }
+      }
+    },
+    "Pin a chat to keep it at the top and manage its standing notes here. [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pin a chat to keep it at the top and manage its standing notes here."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チャットをピン留めすると上部に固定され、ここで専用メモをまとめて管理できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "置顶对话后可使其常驻顶部，并在这里统一管理它的专属说明。"
+          }
+        }
+      }
+    },
+    "Standing notes for pinned chats and active directions. Each chat's notes only apply to that chat and new tasks it starts. [Conversation Notes]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Standing notes for pinned chats and active directions. Each chat's notes only apply to that chat and new tasks it starts."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ピン留めしたチャットと進行中の方向の専用メモです。各メモはそのチャットとそこから始まる新しいタスクのみに適用されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "覆盖所有已置顶对话与进行中的方向。每条说明仅作用于对应对话及它新发起的任务。"
           }
         }
       }

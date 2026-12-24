@@ -41,6 +41,17 @@ Changing the default sender cannot broaden a grant bound to another identity.
 A pending send card is also bound to its displayed sender, recipient, and text.
 Changing the default before that card's send begins refuses the old approval.
 
+With `assistant.orchestration_policy` on `autonomous`, a message that a gated
+command sends as the owner still waits for the owner's card.
+`assistant.outbound_user_confirm` is that rule, and it is on by default. With it
+off, a command that is exactly one send or reply and whose whole text the card
+could show goes through the same autonomous checks as other command cards and is
+listed in the autonomous audit. Everything else still asks: scripts, several
+calls in one command, text past the preview limit, mentions of everyone,
+comments, mail, reactions, other outward writes, and `message_send` as the
+owner. So does every message while `assistant.approval_inline_preview` is off.
+Turning the setting on or off always needs the owner's own approval.
+
 When the lark-cli connector is absent or switched off, `message_send` can offer
 the paired bot for a group enabled under **Topic groups**. The bot must be
 connected, in the group and allowed to see and send to it. Persona checks
@@ -2222,6 +2233,10 @@ supervisor's `no_progress` signal nor the owner's question is raised while the l
 escalated during the hold, so the first assessment after the wait turns into `owner_decision` or `owner_action`, ends,
 or passes 72 hours raises both as usual. Failed runs, a paused, cancelled or unlinked schedule and every other
 waiting kind keep the default. The policy is part of the task definition a consent card confirms.
+Under `autonomous`, a to-do its supervisor has parked on something external (`next_actor: external`, `until` still
+ahead) raises no owner question either, whatever the `stall_policy`: that review would replace the park and end the
+wait. The supervisor still gets the `no_progress` signal, and nothing is marked escalated, so a streak that outlives
+the park asks as usual. A to-do whose `waiting_kind` is `owner_decision` or `owner_action` still asks the owner.
 The first escalation attempt's run identity is saved with the assessment before creating its review. If the
 review succeeded but the final escalation-marker write failed, later assessments or restart replays recognize
 that exact pending review and repair the marker without replacing the decision or claiming another owner question.
@@ -3317,7 +3332,7 @@ Assistant MCP tools (`assistant/conversations.go`, descriptions `prompts/mcp/ass
   - `PUT /api/v1/assistant/conversation-groups` also takes `conversation_groups`, the new list. `PUT /api/v1/assistant/conversations/{id}/group` takes `group` and optional `color`; `group: ""` removes group membership. Moving to a new name creates the group and tags the chat in the same transaction. The server chooses a color when none is supplied. `POST /api/v1/assistant/conversation-groups/rename` takes `from` and `to`; it renames the group in the list, filter entries and all tag records, archived chats included. A taken name is 409; a missing source is 404.
   - If the profile or tags change before the save, the manager rejects the write with 409; neither row is partly applied. Refreshing the list on that manager reads the stored groups and membership from a common snapshot, before filtering chats. If that read fails, the list returns 503; it does not discard the last known recording retention for other readers. Seeing the other editor's changes does not make the refused edit succeed. A repeated request carrying the same `X-Persona-Op-Id` can replay the original answer through the hub. Do not retry a refusal against a new manager or a newer list. A conversation that was already deleted returns 410 on tag or move requests. If deletion succeeds but concurrent tag editing prevents cleanup, DELETE returns 409 `cleanup_conflict`; retry DELETE to finish cleanup, not to restore the chat.
   - A manager advertises group editing only if it can include pending channel messages in the same transaction. Renaming also updates the default tags in accepted messages and their saved first turns, so resuming delivery cannot bring the old group back. If the manager loses the commit reply, it reports `assistant_in_doubt` with `delivered: "unknown"` and `retryable: false`. Refresh to read the stored state; the manager does not publish a successful change or repeat the write. If the transaction is still committing or either affected row cannot be read, the list returns 503 rather than caching its previous groups or tags.
-  - A move preserves ordinary tags and their order, subject to the ten-tag limit. On ordinary tag replacement (`conversation_tags_set`, `conversation_new` and the tags route), a newly added group tag wins over a group the chat already carried; ties use list order. The tool reports the actual tags saved. Editing the group list alone preserves existing chat tags, so a chat may already carry several labels that now name groups. It belongs to the first match in list order (`convtags.GroupOf`); its next tag write enforces single membership. Rows need no separate group field.
+  - A move preserves ordinary tags and their order, subject to the ten-tag limit. On ordinary tag replacement (`conversation_tags_set`, `conversation_new` and the tags route), a newly added group tag wins over a group the chat already carried; ties use list order. The tool reports the actual tags saved. Editing the group list alone preserves existing chat tags, so a chat may already carry several labels that now name groups. It belongs to the first match in list order (`convtags.GroupOf`); its next tag write enforces single membership. Rows need no separate group field. The web and the iPhone work the groups and the order around them out by the same cases (`spec/fixtures/sidebar-chats/README.md`); the iPhone reads the groups and does not draw them yet.
 - **Organize chats** (#32854, `assistant/convorganize`, the apply write in `assistant/convtags`): a proposal of groups for the recent chats, saved only when the user confirms it.
   - `POST /api/v1/assistant/conversations/organize` takes `hours` (6, 12 or 24). From the same snapshot `GET /api/v1/assistant` answers, it picks the chats Recent shows that are in no group and were updated in that window: not the main chat, the background supervisor, a direction or a pinned chat; not archived, deleted, in another space, a scheduled task's (`origin: task`) or a side chat (`aside`); and with a title. At most 60, newest first. Fewer than 3 answer an empty `groups` with `considered`, without a model call.
   - Only the chats' titles and the existing groups' names go to the model, in one call on Sorting's model (shared use `assistant.organize`, like `info.tag`). The prompt is `prompts/assistant/organize_chats.md`; group names come in the owner's language. The answer `{hours, considered, groups: [{tag, color, existing, conversations}]}` keeps new groups with at least 2 chats (at most 6), an existing group with one or more, each chat in one group; new groups take the next free colors. No usable model is 503 `organize_no_model`; a failed or unreadable answer is 502 `organize_failed`. Nothing is written either way.

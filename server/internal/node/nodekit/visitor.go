@@ -47,6 +47,14 @@ func WithVisitor(ctx context.Context) context.Context {
 	return context.WithValue(ctx, visitorCtxKey{}, true)
 }
 
+// WithVisitorIf is WithVisitor when visitor, else ctx.
+func WithVisitorIf(ctx context.Context, visitor bool) context.Context {
+	if visitor {
+		return WithVisitor(ctx)
+	}
+	return ctx
+}
+
 // VisitorFrom reports whether ctx carries a hub-endorsed visitor mark.
 func VisitorFrom(ctx context.Context) bool {
 	v, _ := ctx.Value(visitorCtxKey{}).(bool)
