@@ -395,7 +395,7 @@ func TestMatrixJudgesEveryCell(t *testing.T) {
 		}
 		uses[m.ID] = *m.Uses
 	}
-	if want := map[string]int64{"claude-opus-5-5": 0, "gpt-6.1-sol": 12, "gemini-4-neon": 0}; !reflect.DeepEqual(uses, want) || g.UseDays != 30 {
+	if want := map[string]int64{"claude-opus-5-5": 0, "gpt-6.1-sol": 12, "gemini-4-neon": 0}; !reflect.DeepEqual(uses, want) || g.UseDays != 30 || time.Since(g.UsesAt) > time.Minute {
 		t.Errorf("columns %v", uses)
 	}
 	for runtime, own := range map[string]string{"claude": "claude-opus-5-5", "codex": "gpt-6.1-sol"} {

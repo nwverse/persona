@@ -118,6 +118,7 @@
   "matrix_sort_aa": "AA 指数",
   "matrix_uses_other": "{count} 回",
   "matrix_uses_scope": "直近 {days} 日間の全コンピュータでの Agent のリクエスト数。経由したプロバイダは区別しません",
+  "matrix_updated": "{when}に更新",
   "matrix_aa_scope": "Artificial Analysis インテリジェンス指数",
   "matrix_aa_none": "Artificial Analysis インテリジェンス指数: Persona にはまだデータ元がありません",
   "matrix_no_data": "データなし",

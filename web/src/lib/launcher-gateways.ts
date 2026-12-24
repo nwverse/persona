@@ -41,6 +41,8 @@ export interface LauncherGateway {
   models?: GatewayModel[];
   /** How many days `uses` counts. */
   use_days?: number;
+  /** When `uses` was counted. */
+  uses_at?: string;
 }
 
 export type MatrixSort = "uses" | "aa";

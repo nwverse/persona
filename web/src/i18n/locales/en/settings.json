@@ -242,11 +242,11 @@
   "cursor_default_permission_mode_hint": "Used when starting a new Cursor session without an explicit mode. Existing sessions keep their own mode when resumed.",
   "cursor_default_permission_mode_saved": "Saved Cursor default permission mode",
   "harnesses_title": "Engines",
-  "harnesses_note": "They share this provider’s address, key and computers, so nothing is entered again. Turning one on first asks the gateway; no model is run.",
-  "harness_own": "Original",
+  "harnesses_note": "Other engines can use this provider’s address, key and computers; you don’t enter them again. Persona checks with the gateway before turning one on. No model is run.",
+  "harness_own": "Original engine",
   "harness_enable": "Turn on",
   "harness_disable": "Turn off",
   "harness_model": "Default model",
-  "harness_recheck": "Read models again",
+  "harness_recheck": "Refresh models",
   "harness_saved": "Engines saved"
 }

@@ -18,7 +18,7 @@ const { ModelPanel } = await import("./ModelPanel");
 Element.prototype.scrollIntoView ??= () => {};
 
 const gateway: LauncherGateway = {
-  id: "team", name: "Team Gateway", use_days: 30,
+  id: "team", name: "Team Gateway", use_days: 30, uses_at: new Date().toISOString(),
   models: [{ id: "claude-opus-5-5", name: "Opus 5.5", uses: 3 }, { id: "gpt-6.1-sol", name: "GPT-6.1 Sol", uses: 40 }, { id: "gemini-4-neon", name: "Gemini 4 Neon" }],
   harnesses: [
     { runtime: "claude", name: "Claude Code", launcher: "team", state: "ready", cells: {
@@ -96,6 +96,7 @@ describe("the matrix", () => {
     await show();
     expect(columns()).toEqual(["gpt-6.1-sol", "claude-opus-5-5", "gemini-4-neon"]);
     expect(document.querySelector("[data-harness-matrix]")!.textContent).toContain(t("ui-modelpanel.matrix_uses_scope", { days: 30 }));
+    expect(document.querySelector("[data-harness-matrix]")!.textContent).toMatch(new RegExp(t("ui-modelpanel.matrix_updated", { when: ".+" })));
     await act(async () => document.querySelector<HTMLElement>('[data-matrix-sort="aa"]')!.click());
     expect([...document.querySelectorAll("[data-matrix-model]")].every((x) => x.textContent!.includes(t("ui-modelpanel.matrix_no_data")))).toBe(true);
     expect(document.querySelector("[data-harness-matrix]")!.textContent).toContain(t("ui-modelpanel.matrix_aa_none"));

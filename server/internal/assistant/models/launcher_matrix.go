@@ -39,25 +39,26 @@ func matrixKey(id string) string {
 	return key
 }
 
-// modelUses are the requests of the last modelUseDays days by column; nil when they can't be read.
-func (c *Component) modelUses(ctx context.Context) map[string]int64 {
+// modelUses are the requests of the last modelUseDays days by column and when they were counted; nil when they can't be
+// read.
+func (c *Component) modelUses(ctx context.Context) (map[string]int64, time.Time) {
 	st, ok := c.host.Store().(interface {
 		UsageSpans(context.Context, []time.Time, db.UsageBy) ([]db.UsageSpan, error)
 	})
 	if !ok {
-		return nil
+		return nil, time.Time{}
 	}
 	b := &c.modelUse
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := time.Now()
 	if b.uses != nil && now.Sub(b.at) < modelUsesFresh {
-		return b.uses
+		return b.uses, b.at
 	}
 	spans, err := st.UsageSpans(ctx, []time.Time{now.AddDate(0, 0, -modelUseDays), now}, db.UsageByModel)
 	if err != nil {
 		c.host.Logf("models: count uses by model: %v", err)
-		return nil
+		return nil, time.Time{}
 	}
 	uses := map[string]int64{}
 	for _, s := range spans {
@@ -66,7 +67,7 @@ func (c *Component) modelUses(ctx context.Context) map[string]int64 {
 		}
 	}
 	b.uses, b.at = uses, now
-	return uses
+	return uses, now
 }
 
 // fillMatrix gives g its columns, and each harness that can run its cells.
@@ -94,7 +95,8 @@ func (c *Component) fillMatrix(ctx context.Context, d ExecDecl, machine string, 
 			}
 		}
 	}
-	if uses := c.modelUses(ctx); uses != nil {
+	if uses, at := c.modelUses(ctx); uses != nil {
+		g.UsesAt = at
 		for i := range g.Models {
 			n := uses[g.Models[i].ID]
 			g.Models[i].Uses = &n

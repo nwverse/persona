@@ -4,6 +4,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { formatNumber, t } from "../../i18n";
 import { matrixColumns, type GatewayHarness, type GatewayModel, type HarnessCell, type LauncherGateway, type MatrixSort } from "../../lib/launcher-gateways";
+import { ago } from "../../lib/format";
 import { cx } from "../atoms";
 import { Icon } from "../icons";
 import { ProviderMark } from "./ProviderMark";
@@ -74,7 +75,7 @@ export function HarnessMatrix({ gateway, current, frozen, busy, reveal, blocked,
     if (value === undefined || value === null) return t("ui-modelpanel.matrix_no_data");
     return sort === "uses" ? t("ui-modelpanel.matrix_uses", { count: value }) : formatNumber(value, { maximumFractionDigits: 1 });
   };
-  const scope = sort === "uses" ? t("ui-modelpanel.matrix_uses_scope", { days: gateway.use_days ?? 30 })
+  const scope = sort === "uses" ? [t("ui-modelpanel.matrix_uses_scope", { days: gateway.use_days ?? 30 }), gateway.uses_at && t("ui-modelpanel.matrix_updated", { when: ago(gateway.uses_at) })].filter(Boolean).join(" · ")
     : (gateway.models ?? []).some((m) => m.aa_index != null) ? t("ui-modelpanel.matrix_aa_scope") : t("ui-modelpanel.matrix_aa_none");
 
   return (

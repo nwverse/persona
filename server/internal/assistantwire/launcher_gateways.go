@@ -1,5 +1,7 @@
 package assistantwire
 
+import "time"
+
 // A gateway several harnesses run on, as the launcher pickers and Settings read it (docs/integrations/launchers.md
 // "Several harnesses on one gateway"). A client that does not know it goes on listing each launcher.
 
@@ -43,6 +45,8 @@ type LauncherGateway struct {
 	// Models are the matrix's columns, and UseDays how many days their Uses count.
 	Models  []GatewayModel `json:"models,omitempty"`
 	UseDays int            `json:"use_days,omitempty"`
+	// UsesAt is when they were counted; zero: they could not be.
+	UsesAt time.Time `json:"uses_at,omitzero"`
 }
 
 // GatewayModel is one column.
