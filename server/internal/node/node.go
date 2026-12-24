@@ -3169,7 +3169,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 			existing := n.findGuestRoomSession(p.NewSessionID)
 			known := n.knowsConversation(p.NewSessionID)
-			if p.VisitorBind != "" && (known || existing != "") {
+			if p.VisitorBind != "" && (known || existing != "") || p.VisitorRuntime != "" && (existing != "" || known && !n.isVisitorSession(p.NewSessionID)) {
 				return nil, nodekit.ErrVisitorMismatch
 			}
 			if existing != "" {
