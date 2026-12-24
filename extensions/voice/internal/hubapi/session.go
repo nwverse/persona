@@ -52,7 +52,7 @@ type Session struct {
 	// Empty for the agents the apps know (Claude Code, Codex, a compatible CLI).
 	AgentLabel      string `json:"agent_label,omitempty"`
 	Model           string `json:"model,omitempty"`
-	*SessionPending        // One word for both optional switches, inlined on the wire.
+	*SessionPending        // One word for optional changes, inlined on the wire.
 	// Origin is who opened an assistant conversation and OriginRef what of (docs/protocol/protocol.md"Origin of assistant chats"):
 	// user, channel, inbox, task, spawned, lark_agent, extension; "" is the user's. Set by the manager's fleet from
 	// the assistant's snapshot (internal/assistant/fleet.go).
@@ -200,7 +200,7 @@ const (
 	TurnErrorUpstreamInvalidArgument = "upstream_invalid_argument"
 )
 
-// SessionPending holds the optional switches for a session. Both fields are peers on the wire.
+// SessionPending holds the optional switches for a session. Fields are peers on the wire. Copy before writing: session rows share this pointer.
 type SessionPending struct {
 	PendingSwitch *PendingSwitch `json:"pending_switch,omitempty"`
 	PendingModel  *QueuedModel   `json:"pending_model,omitempty"`

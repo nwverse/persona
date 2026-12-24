@@ -1,5 +1,5 @@
 {
-  "source": "1ce3708f6c6c0f8d5e1624190543775dc751a9ba",
+  "source": "d4f64c5ee7a19f93461a82a2368de17484b01b1a",
   "imports": {
     "github.com/nwverse/persona/server/internal/assistantwire": "github.com/nwverse/persona-extensions/extensions/voice/internal/assistantwire",
     "github.com/nwverse/persona/server/internal/channel": "github.com/nwverse/persona-extensions/extensions/voice/internal/channel",

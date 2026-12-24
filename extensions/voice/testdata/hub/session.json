@@ -31,6 +31,7 @@
     "fork": true,
     "answer_questions": true,
     "edit_in_place": true,
+    "idle_compact_if_full": true,
     "model_queue": true,
     "reversible_close": true,
     "close": true,
@@ -98,6 +99,8 @@
   "ultracode": true,
   "ultracode_note": "session.UltracodeNote",
   "ultracode_lost_at": "2026-11-28T16:13:23Z",
+  "pending_permission_mode": "session.SessionPending.PendingPermissionMode",
+  "permission_change_failed": true,
   "pending_switch": {
     "launcher": "session.SessionPending.PendingSwitch.Launcher",
     "model": "session.SessionPending.PendingSwitch.Model",
