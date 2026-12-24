@@ -25,7 +25,8 @@ from .real import (
     HistoryUnreadableError, RateLimitedError, SendPreparationError, SendRejectedError, UploadError,
     _post_blocks, parse_markdown_rich_text,
 )
-from .routes import DIRECT_KINDS, Route
+from .render import HookConfigChanged
+from .routes import DIRECT_KINDS, Route, load_route_config, route_file_signature, routes_path
 from .wire import RpcError
 
 ID = "larkx"
@@ -92,6 +93,8 @@ LINK_WAIT_SECONDS = 5
 CHANNEL = "channel."
 CANNOT_SEND = "cannot_send"
 SUPPRESSED_SEND_RESULT = "__larkx_suppressed__"
+# A command hook's forward that Feishu confirmed without naming the new message's id.
+HOOK_FORWARDED = "__larkx_forwarded__"
 PUSH = "push"
 # /agent: the user's own message starting with it goes to the assistant; the answer comes back in that chat.
 AGENT_PREFIX = "/agent"
@@ -118,6 +121,9 @@ MEMBERS_CACHE_SECONDS = 300
 # comes from its chat info, read at most once per chat every MEMBERS_CACHE_SECONDS (_chat_member_count).
 DIRECT_MEMBERS = 2
 AGENT_RETRY_SECONDS = [2, 5, 15]
+# The hub's code for a visitor's conversation it refused; its message is written for the visitor. Any other failure's
+# text may name the owner's computers, so it is only logged.
+GUEST_START_REFUSED = "guest_start_refused"
 # Reactions the user's own request gets: "on it" as soon as it is handed to the hub, swapped for "done" once an
 # answer went out under it. Feishu's own reaction keys.
 REACT_ON_IT = "OnIt"
@@ -129,6 +135,8 @@ HOOK_REPLY_KEY = "hook-reply:"
 CARD_SECONDS = 86400
 CARD_MOST = 64
 SIGNED_OUT_ERROR = "还没登录飞书"
+# A reply on a route whose outbound hook came from a routes.json that has since changed and could not be reloaded.
+ROUTES_CHANGED_ERROR = "routes.json 已修改但没能重新加载，这条回复没有发出；改好 routes.json 后重试。"
 SIGN_IN_GUIDE = ["在连接器设置里打开「飞书（LarkAgentX）」，用飞书 App 扫码登录。"]
 SEND_SCHEMA = {
     "type": "object",
@@ -184,7 +192,7 @@ TOOLS = [
          "limit": {"type": "integer", "minimum": 1, "maximum": 50},
          "query": {"type": "string", "description": "Only chats whose name contains this."},
          "unread_only": {"type": "boolean", "description": "Only chats that currently have unread messages."}}}},
-    {"name": "larkx_messages", "description": "Read the latest messages of one Feishu chat, oldest first, with each message's id and topic root/parent ids (pass an id to larkx_send's reply_to to answer in that topic). For message search use larkx_search_messages or kb_search.",
+    {"name": "larkx_messages", "description": "Read the latest messages of one Feishu chat, oldest first, with each message's id, non-empty topic root/parent ids (pass an id to larkx_send's reply_to to answer in that topic), and the signed-in user's own reaction keys (my_reactions=...) when present. For aggregate reaction counts or older messages' reactions use larkx_message_emotions; for message search use larkx_search_messages or kb_search.",
      "input_schema": {"type": "object", "properties": {
          "chat": {"type": "string"},
          "limit": {"type": "integer", "minimum": 1, "maximum": 50}}, "required": ["chat"]}},
@@ -192,7 +200,7 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {
          "chat": {"type": "string"}, "before": {"type": "integer", "minimum": 1},
          "limit": {"type": "integer", "minimum": 1, "maximum": 50}}, "required": ["chat"]}},
-    {"name": "larkx_context", "description": "Read messages before and after a specific message (or position) in a Feishu chat, backfilling missing positions from Feishu on demand.",
+    {"name": "larkx_context", "description": "Read messages before and after a specific message (or position) in a Feishu chat, backfilling missing positions from Feishu on demand, with each message's id, topic linkage, and the signed-in user's own reaction keys (my_reactions=...) when present.",
      "input_schema": {"type": "object", "properties": {
          "chat": {"type": "string", "description": "The chat id."},
          "message_id": {"type": "string", "description": "Anchor message id (optional when position is given)."},
@@ -378,6 +386,8 @@ class Connector:
         self.routes = {}
         self.chat_filters = {}
         self._sending = set()
+        # Un-ID'd forwarded echoes kept until their live copy arrives (or expires), so echoed commands never loop.
+        self._pending_forward_echoes = []
         self.retention_days = normalize_retention_days(retention_days)
         self.inbox_triage_chats = frozenset()
         self.inbox_exclude_chats = frozenset()
@@ -431,6 +441,11 @@ class Connector:
         # The user's chat with themself, by account: where pushes go. Emptied at every sign-in and sign-out, so the first
         # push of each sign-in checks the chat again (_own_chat).
         self._own_chats = {}
+        self._open_chat_ids = {}
+        self._routes_stat = None
+        self._routes_stat_ready = False
+        self._routes_rejected = None
+        self._routes_lock = threading.Lock()
         # Group member/bot roster cache, keyed by chat id: (fetched_at, fetched_limit, list[member]).
         # Cleared on sign-in and sign-out; _account_gen prevents an in-flight fetch from repopulating after account change.
         self._members_cache = {}
@@ -552,6 +567,7 @@ class Connector:
             self._own_chats = {}
             self._members_cache = {}
             self._member_counts = {}
+            self._open_chat_ids = {}
             self._account_gen += 1
             self._reaction_failure = None
         if self.messaging and not self.store.get_meta("messaging_owner"):
@@ -822,7 +838,32 @@ class Connector:
         if self.routes and (text in self._acks or text.endswith(self._suffixes)):
             return True
         return (any((message["chat"], source.rstrip()) in self._sending for source in _command_texts(message))
-                or self.store.sent_message(message["id"], message.get("sender")))
+                or self.store.sent_message(message["id"], message.get("sender"))
+                or self._consume_forward_echo(message))
+
+    def _consume_forward_echo(self, message):
+        """Recognize an echoed copy of a forwarded message whose id Feishu did not report, and record its id durably."""
+        sender = message.get("sender")
+        chat = message.get("chat")
+        texts = {source.rstrip() for source in _command_texts(message) if source.rstrip()}
+        if not sender or not chat or not texts:
+            return False
+        now = time.time()
+        matched = False
+        with self._lock:
+            kept = []
+            for entry in self._pending_forward_echoes:
+                if entry["expires"] is not None and entry["expires"] <= now:
+                    continue
+                if not matched and entry["account"] == sender and entry["chat"] == chat and (texts & entry["texts"]):
+                    entry["matched"] = True
+                    matched = True
+                    continue
+                kept.append(entry)
+            self._pending_forward_echoes = kept
+        if matched and message.get("id"):
+            self.store.record_sent_message("forward-echo:" + str(message["id"]), str(message["id"]), sender)
+        return matched
 
     def _external_request(self, source, direct=False):
         for rule in self.routes.values():
@@ -843,12 +884,87 @@ class Connector:
         mode, chat_ids = rule
         return (str(m.get("chat") or "").strip() in chat_ids) == (mode == "allowlist")
 
+    def _routes_data_dir(self):
+        return self.private_dirs[0] if self.private_dirs else ""
+
+    def _routes_path(self):
+        return routes_path(self._routes_data_dir())
+
+    def _remember_routes_stat(self, signature=None):
+        """Record the routes.json signature the loaded routes came from. Initialization passes the signature taken
+        before it read the file, so an edit racing with startup is still picked up by the next reload check."""
+        sig, ok = signature if signature is not None else route_file_signature(self._routes_path())
+        with self._routes_lock:
+            self._routes_stat = sig if ok else ("untrusted",)
+            self._routes_stat_ready = True
+            self._routes_rejected = None
+
+    def _refresh_routes_if_changed(self):
+        """Reload routes.json after an edit. A file that fails to load or is not trusted keeps the last good routes
+        (logged once per version); their outbound hooks then no longer match the file, and _current_route_hook fails
+        those replies instead of sending them raw."""
+        path = self._routes_path()
+        if not path:
+            return
+        sig, ok = route_file_signature(path)
+        if ok and self._routes_stat_ready and sig == self._routes_stat:
+            return
+        with self._routes_lock:
+            sig, ok = route_file_signature(path)
+            if not ok:
+                if self._routes_rejected != ("untrusted",):
+                    self._routes_rejected = ("untrusted",)
+                    self._log("routes.json is not a private regular file; keeping the last loaded routes")
+                return
+            if not self._routes_stat_ready:
+                self._routes_stat = sig
+                self._routes_stat_ready = True
+                return
+            if sig == self._routes_stat or self._routes_rejected == ("failed", sig):
+                return
+            try:
+                routes, chat_filters = load_route_config(self._routes_data_dir(), self.prefix)
+            except (OSError, ValueError) as error:
+                self._routes_rejected = ("failed", sig)
+                self._log("reloading routes failed: %s; keeping the last loaded routes" % type(error).__name__)
+                return
+            self.chat_filters = chat_filters
+            if routes:
+                self.configure_routes(routes)
+            else:
+                self.routes = {}
+                self._acks = set()
+                self._suffixes = ()
+            self._routes_stat = sig
+            self._routes_rejected = None
+
+    def _current_route_hook(self, route):
+        """The outbound hook to run for a reply on route. A hook bound to an older routes.json is replaced by the
+        reloaded route's hook (or by none when the reloaded file dropped the hook or the route); when the file could
+        not be reloaded a fail_closed hook is returned so _render_reply closes the reply, otherwise the reply fails
+        so it can be retried rather than going out as raw text."""
+        hook = route.hook
+        if hook is None or hook.current():
+            return hook
+        self._refresh_routes_if_changed()
+        fresh = self.routes.get(route.command.lower())
+        if not isinstance(fresh, Route):
+            return None
+        if fresh.hook is None or fresh.hook.current():
+            return fresh.hook
+        if fresh.hook.fail_closed:
+            return fresh.hook
+        raise RpcError(ROUTES_CHANGED_ERROR, CANNOT_SEND)
+
     def _resolve_agent_request(self, m, me):
         """Return the request, its trigger, and its custom routing rule, if any."""
+        self._refresh_routes_if_changed()
         resolved = self._match_agent_request(m, me)
         if resolved is None or not self.chat_filters:
             return resolved
         _, trigger, _ = resolved
+        if getattr(resolved[2], "options", {}).get("bypass_chat_filters", False):
+            return resolved
         entry = "agent" if trigger == self.prefix else "routes"
         if not self._chat_filter_allows(m, entry):
             return None
@@ -943,6 +1059,7 @@ class Connector:
         sender_rules = [r for r in self.trusted_rules if r.sender_id == sender_id]
         if not sender_rules:
             return None
+        self._refresh_routes_if_changed()
         if self._is_outgoing(m) or self.store.claimed(HOOK_KEY + msg_id):
             return None
 
@@ -984,6 +1101,7 @@ class Connector:
 
         if best is not None:
             _, task, trigger, route, scope = best
+            # A route's bypass_chat_filters never extends to trusted senders: their triggers always honor the filters.
             entry = "routes" if (route is not None and (not isinstance(route, Route) or bool(route.key))) else "agent"
             if not self._chat_filter_allows(m, entry):
                 return None
@@ -1050,6 +1168,7 @@ class Connector:
 
     def _dispatch_agent_request(self, m, me, request, trigger, route, *, trusted_scope=""):
         custom_thread = ack = ""
+        command_reply_in_thread = None
         fields = {}
         include_context = True
         if route is not None:
@@ -1063,6 +1182,7 @@ class Connector:
                     request, reset = route.request(request)
                     custom_thread = route.thread(self.store, m.get("chat"), m["id"], time.time(), reset)
                     ack = route.ack_text
+                    command_reply_in_thread = route.reply_in_thread
             except (ValueError, sqlite3.Error) as error:
                 self._log("routing %s failed: %s" % (trigger, type(error).__name__))
                 return False
@@ -1078,7 +1198,8 @@ class Connector:
             target=self._hand_over, args=(m, request),
             kwargs={"trigger": trigger, "custom_thread": custom_thread, "ack": ack,
                     "fields": fields, "include_context": include_context,
-                    "trusted_scope": trusted_scope},
+                    "trusted_scope": trusted_scope,
+                    "command_reply_in_thread": command_reply_in_thread},
             daemon=True,
         ).start()
         return True
@@ -1169,6 +1290,8 @@ class Connector:
             except Exception as e:
                 if wait is None:
                     self._log("handing a guest request to the hub failed: %s" % type(e).__name__)
+                    if isinstance(e, RpcError) and e.code == GUEST_START_REFUSED and e.message.strip():
+                        self._send_guest_refusal(m, e.message.strip())
                     return
                 time.sleep(wait)
             else:
@@ -1180,25 +1303,42 @@ class Connector:
                     self._log("recording a guest request failed: %s" % type(e).__name__)
                 return
 
-    def _send_command_ack(self, m, ack, account=None):
+    def _send_guest_refusal(self, m, reason):
+        """Tell the visitor, once and under their request, why the hub did not start their conversation."""
+        with self._lock:
+            me = self._account_id
         root = (m.get("root") or "").strip()
-        target = root if root not in ("", "0") and self._in_topic(m, root) else m["id"]
+        in_topic = root not in ("", "0") and self._in_topic(m, root)
+        try:
+            self._channel_out("guest-refusal:" + m["id"], m["chat"], reason + "\n\n" + self.guest_suffix,
+                              root if in_topic else m["id"], reply_in_thread=in_topic, account=me)
+        except (RpcError, sqlite3.Error) as error:
+            self._log("telling a guest their request was refused failed: %s" % type(error).__name__)
+
+    def _send_command_ack(self, m, ack, account=None, command_reply_in_thread=None):
         if not account:
             with self._lock:
                 account = self._account_id
+        target, reply_in_thread = self._reply_target(m, command_reply_in_thread)
         try:
-            self._channel_out("command-ack:" + m["id"], m["chat"], ack, target, account=account, parent=m["id"])
+            if reply_in_thread:
+                # The historical acknowledgement is a plain reply anchored to the request (or its topic root).
+                self._channel_out("command-ack:" + m["id"], m["chat"], ack, target, account=account, parent=m["id"])
+            else:
+                # Threading is off (globally or for this command): quote the request in the main chat stream.
+                self._channel_out("command-ack:" + m["id"], m["chat"], ack, target,
+                                  reply_in_thread=False, account=account)
         except (RpcError, sqlite3.Error) as error:
             self._log("custom command acknowledgement failed: %s" % type(error).__name__)
 
     def _hand_over(self, m, request, trigger=None, custom_thread="", ack="", fields=None, include_context=True,
-                   trusted_scope=""):
+                   trusted_scope="", command_reply_in_thread=None):
         trigger = trigger or self.prefix
         with self._lock:
             generation = self._account_gen
             me = self._account_id
         if ack:
-            self._send_command_ack(m, ack, account=me)
+            self._send_command_ack(m, ack, account=me, command_reply_in_thread=command_reply_in_thread)
         self._react(m["id"], REACT_ON_IT)
         message = {"id": m["id"], "text": request or (AGENT_EMPTY % trigger)}
         message.update(fields or {})
@@ -1320,6 +1460,10 @@ class Connector:
         root = (m.get("root") or "").strip()
         root = "" if root == "0" else root
         in_topic = self._in_topic(m, root)
+        if isinstance(answer, dict) and "forward" in answer:
+            if self._hook_forward(m, me, answer, in_topic):
+                return
+            answer = answer["failed"]
         if isinstance(answer, dict) and "post" in answer:
             text, render = answer["text"], (lambda post=answer["post"]: {"post": post})
         else:
@@ -1329,6 +1473,68 @@ class Connector:
                               reply_in_thread=in_topic, account=me, render=render)
         except (RpcError, sqlite3.Error) as error:
             self._log("command hook answer not posted (%s)" % type(error).__name__)
+
+    def _hook_forward(self, m, me, answer, in_topic):
+        """Forwards the known message a command hook target asked for into the command's own chat (into its topic when
+        the command was in one), as the user, at most once per command (its send key). Only a target that lists the
+        message's chat in forward_from may ask, never for a system, recalled or deleted message, and never to another
+        chat. False when nothing was forwarded for certain: the caller then posts the target's failure line."""
+        row = self.store.message(answer["forward"])
+        if (row is None or row["chat"] not in answer["forward_from"] or row["type"] == "SYSTEM"
+                or row.get("recalled") or row.get("deleted")):
+            self._log("command hook forward refused: not a known message of an allowed chat")
+            return False
+        key = HOOK_REPLY_KEY + m["id"]
+        owner = secrets.token_hex(16)
+        claimed, _ = self.store.claim_send(key, account=me, owner=owner)
+        if not claimed:
+            return True
+        thread = None
+        if in_topic:
+            thread = str(m.get("topic_id") or m.get("root") or "").strip() or None
+        # The copy that comes back is the user's own message: it must not start a command (_is_outgoing).
+        texts = frozenset(source.rstrip() for source in _command_texts(row) if source.rstrip())
+        echo_entry = {"account": me, "chat": m["chat"], "texts": texts, "matched": False, "expires": None} if texts else None
+        with self._session_lock:
+            if not self._signed_in or self._account_id != me:
+                self.store.release_send(key, owner=owner)
+                self._log("command hook forward not sent: signed out")
+                return True
+            if echo_entry is not None:
+                now = time.time()
+                with self._lock:
+                    self._pending_forward_echoes = [
+                        e for e in self._pending_forward_echoes if e["expires"] is None or e["expires"] > now
+                    ][-255:]
+                    self._pending_forward_echoes.append(echo_entry)
+            try:
+                out = self.forward_message(row["id"], m["chat"], thread_id=thread)
+            except (SendPreparationError, SendRejectedError) as error:
+                if echo_entry is not None:
+                    with self._lock:
+                        self._pending_forward_echoes = [e for e in self._pending_forward_echoes if e is not echo_entry]
+                self.store.release_send(key, owner=owner)
+                self._log("command hook forward not sent (%s)" % type(error).__name__)
+                return False
+            except Exception as error:
+                # The gateway may have forwarded it (including a zero-status response without payload): keep the claim
+                # so it is never forwarded twice, and keep echo suppression active in case a copy arrives.
+                if echo_entry is not None:
+                    with self._lock:
+                        if not echo_entry["matched"]:
+                            echo_entry["expires"] = time.time() + AGENT_FRESH_SECONDS
+                self._log("command hook forward result unknown (%s)" % type(error).__name__)
+                return True
+            ident = str((out or {}).get("message_id") or "").strip()
+            self.store.finish_send(key, ident or HOOK_FORWARDED, owner=owner)
+            if echo_entry is not None:
+                with self._lock:
+                    if ident:
+                        self._pending_forward_echoes = [e for e in self._pending_forward_echoes if e is not echo_entry]
+                    elif not echo_entry["matched"]:
+                        echo_entry["expires"] = time.time() + AGENT_FRESH_SECONDS
+        self._dirty.set()
+        return True
 
     def _hook_payload(self, m, hooks, command, request, raw_text):
         chat = self.store.chat(m["chat"]) or {}
@@ -1418,7 +1624,9 @@ class Connector:
             if cached and now - cached[0] < MEMBERS_CACHE_SECONDS:
                 return cached[1]
         try:
-            count = (self.backend.chat_info(chat_id) or {}).get("members")
+            info = self.backend.chat_info(chat_id) or {}
+            count = info.get("members")
+            open_id = str(info.get("open_chat_id") or "").strip()
         except Exception as e:
             self._log("reading the chat's member count failed: %s" % type(e).__name__)
             return 0
@@ -1426,7 +1634,35 @@ class Connector:
         with self._lock:
             if self._signed_in and self._account_gen == gen:
                 self._member_counts[chat_id] = (now, count)
+                self._open_chat_ids[chat_id] = (now, open_id)
         return count
+
+    def _chat_open_id(self, chat_id):
+        chat_id = str(chat_id or "").strip()
+        if not chat_id:
+            return ""
+        now = time.time()
+        with self._lock:
+            if not self._signed_in:
+                return ""
+            cached = self._open_chat_ids.get(chat_id)
+            if cached and now - cached[0] < MEMBERS_CACHE_SECONDS:
+                return cached[1]
+            if chat_id in self._member_counts and now - self._member_counts[chat_id][0] < MEMBERS_CACHE_SECONDS:
+                return ""
+            gen = self._account_gen
+        try:
+            info = self.backend.chat_info(chat_id) or {}
+            count = info.get("members")
+            count = count if type(count) is int and count > 0 else 0
+            open_id = str(info.get("open_chat_id") or "").strip()
+        except Exception:
+            return ""
+        with self._lock:
+            if self._signed_in and self._account_gen == gen:
+                self._member_counts[chat_id] = (now, count)
+                self._open_chat_ids[chat_id] = (now, open_id)
+        return open_id
 
     def _trusted_requester_notice(self, m, trusted_scope):
         stored = self.store.message(m["id"]) if m.get("id") else None
@@ -1449,7 +1685,11 @@ class Connector:
         lines = ["会话信息：%s" % where]
         if chat_kind == "dm" and chat.get("name"):
             lines.append("私聊对象：%s" % chat["name"])
-        lines.append("chat_id=%s chat_kind=%s" % (m["chat"], routing.get("chat_kind") or ("direct" if chat_kind == "dm" else "group")))
+        open_id = self._chat_open_id(m["chat"]) if chat_kind == "group" and self._signed_in else ""
+        id_line = "chat_id=%s chat_kind=%s" % (m["chat"], routing.get("chat_kind") or ("direct" if chat_kind == "dm" else "group"))
+        if open_id:
+            id_line += " open_chat_id=%s" % open_id
+        lines.append(id_line)
         if routing.get("topic_id"):
             lines.append("topic_id=%s（话题根消息 id=%s）" % (routing["topic_id"], topic_root or routing["topic_id"]))
         if trusted_scope:
@@ -1546,18 +1786,20 @@ class Connector:
         if not signed_in or request is None:
             raise RpcError("没有可以回复的 %s 消息" % self.prefix, CANNOT_SEND)
         if request["sender"] == me:
-            command, route = self._reply_route(request, me)
+            command, route, command_route = self._reply_route(request, me)
         else:
-            command, route = self._trusted_reply_route(request, me)
-        target_root, reply_in_thread = self._reply_target(request)
+            command, route, command_route = self._trusted_reply_route(request, me)
+        command_reply_in_thread = getattr(command_route, "reply_in_thread", None)
+        target_root, reply_in_thread = self._reply_target(request, command_reply_in_thread)
         suffix = route.options.get("suffix", self.suffix).strip() if route else self.suffix
         text = raw + ("\n\n" + suffix if suffix else "")
 
         def render():
             route.invalidate(self.store, request, raw)
-            if not route.hook:
+            hook = self._current_route_hook(route)
+            if not hook:
                 return {}
-            return self._render_reply(route.hook, request, me, {
+            return self._render_reply(hook, request, me, {
                 "ref": ref, "route_prefix": route.command, "command_text": command, "reply_text": raw,
                 "chat_id": request["chat"], "reply_to": request["id"], "root": target_root,
                 "is_async_reply": bool(p.get("is_async_reply")),
@@ -1578,11 +1820,20 @@ class Connector:
             resolved = self._resolve_agent_request(request, me)
             if resolved:
                 command, _, rule = resolved
-                return command, rule if isinstance(rule, Route) else None
+                if isinstance(rule, Route):
+                    return command, rule, None
+                # A structured agent_command_threads rule carries the optional command-level override.
+                return command, None, rule
         else:
             command = self._agent_request(request, me)
             if command is not None:
-                return command, None
+                # Recover the matched structured command rule for its reply override; the command string stays the
+                # primary seam (tests and callers may substitute _agent_request), so a missing rule is non-fatal.
+                command_route = None
+                resolved = self._resolve_agent_request(request, me)
+                if resolved is not None and not isinstance(resolved[2], Route):
+                    command_route = resolved[2]
+                return command, None, command_route
         raise RpcError("没有可以回复的 %s 消息" % self.prefix, CANNOT_SEND)
 
     def _trusted_reply_route(self, request, me):
@@ -1591,6 +1842,7 @@ class Connector:
                 or request["sender"] == me or request.get("recalled")):
             raise RpcError("没有可以回复的 %s 消息" % self.prefix, CANNOT_SEND)
         trigger = trusted.get("trigger") or self.prefix
+        self._refresh_routes_if_changed()
         rule = self.routes.get(trigger.lower()) if self.routes else None
         command_text = request.get("text") or ""
         sources = list(_command_texts(request))
@@ -1607,14 +1859,23 @@ class Connector:
         else:
             if mentioned is not None:
                 command_text = mentioned.strip()
-        return command_text, rule if isinstance(rule, Route) else None
+        # The live dispatch may have matched an agent_command_threads entry instead of routes.json; recover its
+        # command-level reply override for the answer's placement.
+        command_route = None
+        _, matched_rule = self._trusted_route_for_prefix(trigger)
+        if matched_rule is not None and not isinstance(matched_rule, Route):
+            command_route = matched_rule
+        return command_text, rule if isinstance(rule, Route) else None, command_route
 
-    def _reply_target(self, request):
+    def _reply_target(self, request, command_reply_in_thread=None):
         existing_root = (request.get("root") or "").strip()
         if existing_root == "0":
             existing_root = ""
         in_topic = self._in_topic(request, existing_root)
-        reply_in_thread = in_topic or self.reply_in_thread
+        # A command-level boolean overrides the global switch only when explicitly configured; None keeps it.
+        global_reply_in_thread = self.reply_in_thread if command_reply_in_thread is None else command_reply_in_thread
+        # A request already inside a topic always stays in that topic, even when its command opts out of threading.
+        reply_in_thread = in_topic or global_reply_in_thread
         if in_topic:
             target_root = existing_root or request["id"]
         elif reply_in_thread and self.quoted_reply_target == REPLY_TARGET_QUOTED:
@@ -1629,21 +1890,38 @@ class Connector:
         if kind in DIRECT_KINDS:
             kind = "dm"
         elif kind != "group":
-            return {}
+            return self._hook_failed(hook, payload, "unknown chat kind")
         generation = self._account_gen
         try:
             own = kind == "dm" and self._own_chat(account) == request["chat"]
         except RpcError:
-            return {}
+            return self._hook_failed(hook, payload, "own chat unknown")
         if not self._signed_in or self._account_gen != generation or self._account_id != account:
             raise RpcError(SIGNED_OUT_ERROR, CANNOT_SEND)
         payload.update(chat_kind=kind, chat_name=chat.get("name", ""), is_own_chat=own)
         pending = (request["chat"], payload["reply_text"])
         self._sending.add(pending)
         try:
-            return hook.deliver(payload)
+            result = hook.deliver(payload)
+        except HookConfigChanged:
+            if hook.fail_closed:
+                return self._hook_failed(hook, payload, "routes.json changed")
+            raise RpcError(ROUTES_CHANGED_ERROR, CANNOT_SEND) from None
         finally:
             self._sending.discard(pending)
+        if result.pop("failed", False):
+            self._log_hook_closed(payload)
+        return result
+
+    def _hook_failed(self, hook, payload, why):
+        """A reply whose hook cannot even be asked: sent as it is, or closed when the hook has fail_closed."""
+        result = hook.failed()
+        if result.pop("failed", False):
+            self._log_hook_closed(payload, why)
+        return result
+
+    def _log_hook_closed(self, payload, why="no usable answer"):
+        self._log("outbound hook for %s failed (%s); reply closed by fail_closed" % (payload.get("route_prefix"), why))
 
     def _guest_channel_send(self, p, ref, raw, guest, signed_in, me):
         """A hub-authorized answer to a reported visitor request: text only, in that exact DM, under the request's
@@ -1756,15 +2034,23 @@ class Connector:
                         self.store.finish_send(key, ident, owner=owner)
                         return {"message_id": ident}
                     post = result.get("post", {})
+                    inner = None
                     if post.get("fallback_to_inner") is True:
                         try:
-                            text = _post_blocks(post)[2]
+                            inner = _post_blocks(post)[2]
                         except (TypeError, ValueError):
                             pass
-                        else:
-                            mentions = None
-                            pending.add((chat, text.rstrip()))
-                            self._sending.update(pending)
+                    closed = result.get("fail_closed")
+                    if inner is None and isinstance(closed, dict) and closed:
+                        # The hook has fail_closed: an unsendable native delivery never falls back to the raw reply.
+                        if closed.get("suppress") is True:
+                            self.store.finish_send(key, SUPPRESSED_SEND_RESULT, owner=owner)
+                            return {"suppressed": True}
+                        inner, result = closed["fallback_text"], dict(result, plain=True)
+                    if inner is not None:
+                        text, mentions = inner, None
+                        pending.add((chat, text.rstrip()))
+                        self._sending.update(pending)
                 return self._send_channel_claim(key, owner, chat, text, root, mentions, reply_in_thread, parent,
                                                 generation, plain=result.get("plain") is True)
             finally:
@@ -2169,7 +2455,10 @@ class Connector:
                         except Exception as e:
                             self._log("fetching latest messages failed: %s" % type(e).__name__)
                     rows = self.store.messages(chat, 0, limit)
-            return {"text": "\n".join(_message_line(m) for m in rows) or "这个会话还没有消息。"}
+            if not rows:
+                return {"text": "这个会话还没有消息。"}
+            reactions = self._owner_reactions_for_messages(rows)
+            return {"text": "\n".join(_message_line(m, reactions.get(m["id"], ())) for m in rows)}
         if name == "larkx_history":
             with self._history_lock:
                 self._need_signed_in()
@@ -2354,7 +2643,8 @@ class Connector:
             root = _topic_root(target_row)
             if pos <= 0 and root:
                 rows = self.store.topic_messages(chat, root, 0, before + after + 1)
-                return self._format_context_lines(rows, msg_id)
+                reactions = self._owner_reactions_for_messages(rows) if rows else {}
+                return self._format_context_lines(rows, msg_id, owner_reactions=reactions)
         if pos <= 0 and pos_arg is not None:
             if isinstance(pos_arg, bool):
                 raise RpcError("position 要是正整数。", "invalid_params")
@@ -2379,16 +2669,18 @@ class Connector:
                 except Exception as e:
                     self._log("fetching context window failed: %s" % type(e).__name__)
             rows = self.store.messages_range(chat, lo, hi)
-        return self._format_context_lines(rows, msg_id, anchor_pos=pos)
+        reactions = self._owner_reactions_for_messages(rows) if rows else {}
+        return self._format_context_lines(rows, msg_id, anchor_pos=pos, owner_reactions=reactions)
 
     @staticmethod
-    def _format_context_lines(rows, target_id="", anchor_pos=0):
+    def _format_context_lines(rows, target_id="", anchor_pos=0, owner_reactions=None):
         if not rows:
             return "这个位置附近没有可读消息。"
+        reactions = owner_reactions or {}
         lines = []
         for m in rows:
             mark = ">>> " if (target_id and m["id"] == target_id) or (not target_id and anchor_pos and m["position"] == anchor_pos) else "    "
-            lines.append("%s%s" % (mark, _message_line(m)))
+            lines.append("%s%s" % (mark, _message_line(m, reactions.get(m["id"], ()))))
         return "\n".join(lines)
 
     def _tool_search_messages(self, args):
@@ -2971,17 +3263,25 @@ class Connector:
         self._attach_reactions(asking, now)
         return {"things": things}
 
-    def _attach_reactions(self, asking, now):
-        """Hands the user's own reaction on a conversation's unanswered messages to the hub as evidence (owner_response):
-        the newest such message's. Only direct chats and conversations that mention the user are asked about. Reads come
-        from the store, refreshed when stale (older messages less often), in one bounded request per poll that takes the
-        longest unread first. Failed requests are classified and cooled down so a broken upstream does not get queried on
-        every inbox poll."""
-        ids = [m["id"] for _, msgs in asking for m in msgs]
-        if not ids:
-            return
+    def _read_owner_reactions(self, msgs, now, *, drop_stale=False):
+        """Read the signed-in user's own reaction keys for msgs from local SQLite, refreshing stale or missing
+        entries when signed in under the shared REACTION_LOOKUP_MOST cap, freshness intervals, and failure backoff.
+        When drop_stale is True (inbox settlement evidence), unrefreshed stale entries are omitted; when False
+        (chat reading tools), cached entries degrade gracefully on offline or upstream failures."""
+        eligible = []
+        seen = set()
+        for m in msgs:
+            mid = str(m.get("id") or "")
+            if not mid or mid in seen or m.get("type") == "SYSTEM":
+                continue
+            seen.add(mid)
+            eligible.append(m)
+        if not eligible:
+            return {}
+        ids = [str(m["id"]) for m in eligible]
         known = self.store.owner_reactions(ids)
-        sent = {m["id"]: m.get("at") or 0 for _, msgs in asking for m in msgs}
+        sent = {str(m["id"]): m.get("at") or 0 for m in eligible}
+        positions = {str(m["id"]): int(m.get("position") or 0) for m in eligible}
 
         def due(i):
             every = REACTION_OLD_REFRESH_SECONDS if now - sent[i] >= REACTION_OLD_SECONDS else REACTION_REFRESH_SECONDS
@@ -2992,7 +3292,7 @@ class Connector:
         if stale and self._signed_in and lookup:
             # The longest unread first (never read before anything), newer messages before older ones: a bounded
             # request per poll then reaches every candidate in turn instead of the same first ones each time.
-            stale.sort(key=lambda i: (known.get(i, ([], 0))[1], -sent[i]))
+            stale.sort(key=lambda i: (known.get(i, ([], 0))[1], -sent[i], -positions[i]))
             stale = stale[:REACTION_LOOKUP_MOST]
             with self._lock:
                 gen = self._account_gen
@@ -3001,8 +3301,9 @@ class Connector:
                     self._reaction_failure = None
                     failure = None
             if failure and now < failure["next_at"]:
-                for i in stale:
-                    known.pop(i, None)
+                if drop_stale:
+                    for i in stale:
+                        known.pop(i, None)
             else:
                 try:
                     read = lookup(stale) or {}
@@ -3060,11 +3361,28 @@ class Connector:
                         self._log("reading your reactions failed: status=%s category=%s suppressed=%d" % prev_summary)
                     if log_line:
                         self._log(log_line)
-                    for i in stale:
-                        known.pop(i, None)
-        else:
+                    if drop_stale:
+                        for i in stale:
+                            known.pop(i, None)
+        elif drop_stale:
             for i in stale:
                 known.pop(i, None)
+        return known
+
+    def _owner_reactions_for_messages(self, rows):
+        """Return {message_id: [reaction_keys]} for the signed-in user's own reactions on rows."""
+        known = self._read_owner_reactions(rows, time.time(), drop_stale=False)
+        return {mid: types for mid, (types, _) in known.items() if types}
+
+    def _attach_reactions(self, asking, now):
+        """Hands the user's own reaction on a conversation's unanswered messages to the hub as evidence (owner_response):
+        the newest such message's. Only direct chats and conversations that mention the user are asked about. Reads come
+        from the store, refreshed when stale (older messages less often), in one bounded request per poll that takes the
+        longest unread first. Failed requests are classified and cooled down so a broken upstream does not get queried on
+        every inbox poll."""
+        known = self._read_owner_reactions([m for _, msgs in asking for m in msgs], now, drop_stale=True)
+        if not known:
+            return
         for thing, msgs in asking:
             for m in msgs:
                 types = known.get(m["id"], ([], 0))[0]
@@ -3861,6 +4179,7 @@ class Connector:
                 self._own_chats = {}
                 self._members_cache = {}
                 self._member_counts = {}
+                self._open_chat_ids = {}
                 self._history_chats_synced_at = 0.0
                 self._account_gen += 1
                 self._reaction_failure = None
@@ -4212,8 +4531,9 @@ def _inbox_line(m):
     return ("提及：%s\n" % "、".join(names) if names else "") + _line(m)
 
 
-def _message_line(m):
-    """One larkx_messages line: prefixes message id and non-empty topic root/parent ids for reply_to."""
+def _message_line(m, owner_reactions=()):
+    """One larkx_messages / larkx_context line: prefixes message id, non-empty topic root/parent ids for reply_to,
+    and the signed-in user's own reaction keys when present."""
     msg_id = m.get("id") or ""
     root = m.get("root") or ""
     parent = m.get("parent") or ""
@@ -4224,6 +4544,12 @@ def _message_line(m):
         meta.append("root=%s" % root)
     if parent and parent != "0" and parent != root and parent != msg_id:
         meta.append("parent=%s" % parent)
+    reactions = list(dict.fromkeys(
+        k for k in (owner_reactions or ())
+        if isinstance(k, str) and re.fullmatch(r"[a-zA-Z0-9_+-]{1,64}", k)
+    ))
+    if reactions:
+        meta.append("my_reactions=%s" % ",".join(reactions))
     line = _line(m)
     return "[%s] %s" % (" ".join(meta), line) if meta else line
 

@@ -63,6 +63,7 @@
 | [machine-remove](#machine-remove) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [assistant-conversation-delete](#assistant-conversation-delete) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [extension-hosted-connectors](#extension-hosted-connectors) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
+| [machine-op-guard-switch](#machine-op-guard-switch) | `P2` | `feature` | `shipped` | `gap` | `gap` | `gap` | `gap` |
 | [model-names-and-reply-model](#model-names-and-reply-model) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [model-inheritance-catalog](#model-inheritance-catalog) | `P2` | `api-migration` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [model-override-reset-restore](#model-override-reset-restore) | `P2` | `api-migration` | `shipped` | `gap` | `shipped` | `shipped` | `shipped` |
@@ -988,6 +989,26 @@
    - Issues: [#24928](https://github.com/nwverse/persona/issues/24928), [#25439](https://github.com/nwverse/persona/issues/25439), [#28917](https://github.com/nwverse/persona/issues/28917)
    - Paths: `server/internal/extmgr/connectors_list.go`, `server/internal/extmgr/extension_ui.go`, `server/internal/extension/ui.go`, `web/src/lib/extension-ui.ts`, `web/src/views/settings/NativeExtensionUI.tsx`, `apple/Persona/Views/Settings/ConnectorsViews.swift`, `apple/Persona/Views/Settings/ExtensionsViews.swift`, `apple/Persona/Views/Settings/ExtensionUIModel.swift`, `apple/Persona/Views/Settings/ExtensionComponents.swift`, `apple/Persona/App/ExtensionSystemPresentation.swift`, `apple/Packages/PersonaIntegrations/Sources/PersonaIntegrations/IntegrationsClient.swift`, `harmony/entry/src/main/ets/core/IntegrationsV2.ts`, `harmony/entry/src/main/ets/components/IntegrationsV2Page.ets`, `harmony/entry/src/main/ets/core/ExtensionLinks.ts`, `android/feature/settings/src/main/kotlin/persona/feature/settings/IntegrationsState.kt`, `android/feature/settings/src/main/kotlin/persona/feature/settings/ExtensionUiScreen.kt`, `docs/extensions/extensions.md`
 
+### machine-op-guard-switch
+
+**Title:** Per-machine switch for the 1Password CLI guard · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Show the switch per computer from `GET /api/v1/machines/{mid}/op-guard` and change it with `PUT {"on"}`, on by default, with the risk of turning it off in its footer.
+   - Hide the switch when the hub answers 404 (a hub older than the route).
+2. **Impact**: An owner at their desk can let Agents run the 1Password CLI and approve it themselves, while unattended computers keep the guard.
+3. **Rollout**: Additive route and node.configure field; a hub or node that never says keeps the guard on, and the assistant can already change it through `persona_settings` with a phone card.
+4. **Client status**:
+   - **Server** (`shipped`): `devices/op_guard.go` keeps the switch and sends `node.configure op_guard`; `node/secgate/op_guard.go` applies it to the environment, the PATH shim and the PreToolUse gate; `hub/httpauth/self_settings_opguard.go` adds `agents.op_guard`.
+   - **Web** (`gap`): No settings row yet; the switch is reachable through the API and the assistant's `persona_settings`.
+   - **iOS** (`gap`): No settings row yet; the switch is reachable through the API and the assistant's `persona_settings`.
+   - **Android** (`gap`): No settings row yet; the switch is reachable through the API and the assistant's `persona_settings`.
+   - **Harmony** (`gap`): No settings row yet; the switch is reachable through the API and the assistant's `persona_settings`.
+5. **Exit bar**: Every client with machine settings shows the switch for each computer, reads and writes the route, and hides it on a hub without the route.
+6. **Evidence**:
+   - Issues: [#25340](https://github.com/nwverse/persona/issues/25340)
+   - Paths: `server/internal/devices/op_guard.go`, `server/internal/node/secgate/op_guard.go`, `server/internal/hub/httpauth/self_settings_opguard.go`, `docs/extensions/secret-providers.md`
+
 ### model-names-and-reply-model
 
 **Title:** Friendly model names, the answering model on each reply, and switches that are no message · **Priority:** `P2` · **Kind:** `feature`
@@ -995,6 +1016,7 @@
 1. **Client changes** (`feature`):
    - Name models through the shared formatter checked against `spec/fixtures/model-names`; the composer button and lists name the model picked, never the gateway's echo.
    - Under each reply, name the model that answered; its exact reported id and a copy button one tap away; say plainly when it is not the model picked.
+   - Compare each reply with its own optional `turn_model` before using the session request or switch history. A dedicated supervision turn leaves the next message’s pick intact.
    - Draw a `model_switch` notice as "Switched to ..." on the next reply instead of a user message; keep the thinking effort across a switch where the model takes it.
 2. **Impact**: People choose and read models by name, see which model actually answered, and never see a switch as a message they did not type.
 3. **Rollout**: The new `model_switch` notice field is optional; older clients show it as a notice, and newer clients keep drawing an older hub's `/model` user message as before.
@@ -1006,7 +1028,7 @@
    - **Harmony** (`shipped`): The composer names the pick and each reply names the answering model, including switches and fallbacks (#26576, #31228). Node tests cover attribution. The emulator suite verified catalog discovery, handoff confirmation and refusal, then a successful pick. `ohosTest` against live `mock_hub.py` on the API 26 Mate 90 Pro emulator (#37339) passed 2/2 (`VISUAL_PASS`).
 5. **Exit bar**: Every client passes the shared model-names fixture, names the picked model on its composer, labels each reply with the model that answered (loud when it differs from the pick), and draws a switch as a marker on the next reply.
 6. **Evidence**:
-   - Issues: [#26534](https://github.com/nwverse/persona/issues/26534), [#26575](https://github.com/nwverse/persona/issues/26575), [#26576](https://github.com/nwverse/persona/issues/26576), [#31884](https://github.com/nwverse/persona/issues/31884), [#31228](https://github.com/nwverse/persona/issues/31228), [#37339](https://github.com/nwverse/persona/issues/37339)
+   - Issues: [#26534](https://github.com/nwverse/persona/issues/26534), [#26575](https://github.com/nwverse/persona/issues/26575), [#26576](https://github.com/nwverse/persona/issues/26576), [#31884](https://github.com/nwverse/persona/issues/31884), [#31228](https://github.com/nwverse/persona/issues/31228), [#37339](https://github.com/nwverse/persona/issues/37339), [#40370](https://github.com/nwverse/persona/issues/40370)
    - Paths: `apple/Shared/ModelNames.swift`, `apple/Persona/Views/Chat/SessionModes.swift`, `apple/Persona/Views/Chat/ModelChange.swift`, `apple/Persona/Views/Chat/ReplyModelViews.swift`, `apple/Persona/Views/Chat/ChatView.swift`, `apple/Persona/Views/Chat/ReplyUsage.swift`, `apple/PersonaTests/ModelNamesFixtureTests.swift`, `apple/PersonaTests/ReplyModelTests.swift`, `apple/PersonaUITests/ReplyModelUITests.swift`, `harmony/entry/src/main/ets/core/ModelDisplay.ts`, `harmony/entry/src/main/ets/core/ReplyModels.ts`, `harmony/entry/src/main/ets/components/ReplyModelLabel.ets`, `harmony/entry/src/main/ets/components/AssistantModelSheet.ets`, `harmony/entry/src/main/ets/components/ComposerModelLabel.ets`, `harmony/entry/src/main/ets/models/AssistantModelSwitch.ets`, `harmony/entry/src/main/ets/models/ManagementModel.ets`, `harmony/entry/src/ohosTest/ets/test/ModelCatalogSwitchAllE2E.test.ets`, `harmony/tests/wave85-model-catalog-override-switchall-e2e.test.mjs`, `harmony/tests/reply-model.test.mjs`, `spec/fixtures/model-names/names.json`, `server/internal/modelname/modelname.go`, `server/internal/transcript/user_text.go`, `server/internal/devices/sharing.go`, `web/src/lib/model-display.ts`, `web/src/views/chat/ReplyModel.tsx`, `docs/assistant/model-config.md`
 
 ### model-inheritance-catalog

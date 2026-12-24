@@ -259,7 +259,7 @@ func (c *Component) ModelProviderCompatible(p ModelPurpose, v ModelProvider, sto
 					compatible = slices.Contains(v.modelRunMachines, p.MachineID)
 				}
 			} else {
-				compatible = modelRunSourceSupported(v.Source, v.Agent, v.builtinCompanion || v.modelRun) &&
+				compatible = v.modelRunSupported() &&
 					(p.MachineID == "" || len(v.Machines) == 0 || slices.Contains(v.Machines, p.MachineID))
 			}
 		}
@@ -326,7 +326,7 @@ func (c *Component) ModelLauncherCompatible(p ModelPurpose, l assistantwire.Conf
 	if proto.IsExternalLauncher(l.Name) || l.Source == proto.ExternalLauncherSource {
 		return p.ID == "assistant" && p.MachineID != "" && ExternalLauncherError(l.Launcher) == nil
 	}
-	v := ModelProvider{ID: "launcher." + l.Name, Kind: "launcher", Source: l.Source, Agent: cmp.Or(l.AgentType, l.Agent), Model: l.Model, PermissionModes: l.PermissionModes, builtinCompanion: l.BuiltinCompanion, modelRun: l.ModelRun}
+	v := ModelProvider{ID: "launcher." + l.Name, Kind: "launcher", Source: l.Source, Agent: cmp.Or(l.AgentType, l.Agent), Model: l.Model, PermissionModes: l.PermissionModes, builtinCompanion: l.BuiltinCompanion, modelRun: l.ModelRun, remoteAgent: l.RemoteAgent, driver: l.Driver}
 	for _, managed := range stored {
 		if managed.Name == l.Name {
 			v.Kind, v.API = managed.Kind, managed.API
@@ -407,7 +407,8 @@ func (s *Component) TargetMachineLauncher(ctx context.Context, machine, name str
 	}
 	var seen []proto.Launcher
 	foundMachine := false
-	for _, m := range s.ZshrcLaunchers(ctx, false) {
+	launchers, devices := s.zshrcLaunchersRead(ctx, false)
+	for _, m := range launchers {
 		if m.MachineID == machine {
 			seen = m.Launchers
 			foundMachine = true
@@ -432,7 +433,7 @@ func (s *Component) TargetMachineLauncher(ctx context.Context, machine, name str
 	cachedKnown := foundMachine && (name == "claude" || managedInScope || slices.ContainsFunc(seen, func(l proto.Launcher) bool { return l.Name == name }))
 	_, snapshot := inheritanceSnapshotFrom(ctx)
 	if cachedKnown || snapshot {
-		if l, ok := find(s.pickerLaunchersSeen(ctx, machine, seen, false)); ok || snapshot {
+		if l, ok := find(s.pickerLaunchersSeen(ctx, machine, seen, false, devices...)); ok || snapshot {
 			return l, ok
 		}
 	}

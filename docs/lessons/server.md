@@ -76,6 +76,10 @@ reconnect partial lists into repeated bulk mark deletions and recreations.
   and delivered its first list afterward cannot mark a partial snapshot complete; keep incomplete lists off the
   `sessions.patch` base, and log state transitions so chronically unavailable sources remain visible.
 
+An offline session row from a connected runtime can describe a worker that has exited. Carry the runtime connection
+evidence into the interrupted-turn scan so it can resume that session. A channel run with a recent tool result keeps
+its existing in-flight grace across an offline status, giving recovery time to continue the same reply.
+
 ## Compare an applied Inbox delta with a fresh read (#34634)
 
 A tiny reply can still involve sorting the entire list, hashing each row and encoding the result twice at the Hub. Measure the first page, catch-up, idle refresh and edits separately. Check both bytes and CPU. Test a task change without an Inbox write, an item aging out without a write, and an edit between the first page and catch-up. Compare the resulting rows with a fresh list, including removals and manager identity. A fast empty reply can otherwise hide a missed update.
@@ -753,6 +757,8 @@ A node update counted every session on the computer as busy: working, background
 ## A wait for idle that says nothing (2026-12-12, #29965)
 
 An automatic update of a node started over ssh waited for idle, asking every 2 seconds and logging nothing; every hub restart cancelled it with one line ("deferred: context canceled") and the next hub began again. For days the computer stayed on its old build and nobody could tell which session held it: Claude Code in the user's own tmux panes and a Paseo daemon's Agent, none of them a descendant of the node, counted as work the restart would cut because the rule left out only the terminal hosts it named. A wait that can last hours logs when it starts and on whom, when that changes (rate-limited, not every look), and how long it waited and on whom when it ends. And what a restart interrupts is decided by whose process a session is, as the node already says where each one runs (`source_kind`, `host`), not by the hosts the rule happens to list.
+
+On 2026-12-22 (#39198) the same wait went silent again in another way: a stricter rule for interrupted rows (#38517) wanted an offline state that no node ever writes on them, so one session stopped days ago held the update, and the log blamed the node's own check. A rule that asks for evidence names who writes that evidence, and a test feeds it a row as the real producer makes it. Each reason to wait gets its own words in the log.
 
 ## A saved position that fails must be able to expire (2026-11-13, #6310)
 

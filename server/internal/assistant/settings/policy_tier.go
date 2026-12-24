@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -29,8 +30,8 @@ func SettingRiskTier(key, action string, hasFields, payloadGuardOK bool) RiskTie
 	case DeliveryGateKey, ParkWatchAutoApproveKey, OrchestrationPolicyKey,
 		CrossSpaceBorrowKey, DiscoveredOptInKey, LaunchersHiddenKey, AutoApproveReversibleSettingsKey,
 		SpendingCapSettingToolKey, WorkflowBudgetSettingToolKey,
-		"assistant.outbound_privacy", "assistant.outbound_identity", "assistant.outbound_compose_mode", "assistant.outbound_doc_brief_mode", "assistant.agent_communication",
-		"assistant.standing_authorizations", "assistant.modules", "assistant.recording_audio_days",
+		"assistant.outbound_privacy", "assistant.outbound_identity", OutboundUserConfirmKey, "assistant.outbound_compose_mode", "assistant.outbound_doc_brief_mode", "assistant.agent_communication",
+		"assistant.standing_authorizations", "assistant.modules", db.ModulesSettingKey, "assistant.recording_audio_days",
 		"assistant.recording_text_days", "assistant.minutes_days":
 		return Tier3HardRedLine
 	}

@@ -124,6 +124,8 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			recoveryDelivered, _ = (*result.Output).(*compactRecoveryHookOutput)
 		}
 		resp = result
+	} else if !n.bindRequest(ctx, c, &req) {
+		resp = map[bool]any{true: map[string]any{"tools": []proto.Tool{}}, false: toolVisibilityDenied()}[req.Kind == "mcp.tools"]
 	} else {
 		switch req.Kind {
 		case nodeclient.AgyHookKind: // an Antigravity CLI hook's report of the pane's conversation (agyhooks.go)
@@ -359,7 +361,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				// runtime socket: the command gates' tools are its own, as there (runtimehost.go). Claude Code's assistant
 				// runs those commands with Bash, through its hook. Only a full list: an unchanged one keeps what was sent.
 				// shortcut: a gate that comes or goes while the hub's tools stay the same shows at their next change.
-				visibility := discoveryVisibility(res)
+				visibility := localext.DiscoveryVisibility(res)
 				visitor := n.isVisitorSession(session)
 				if res.Tools != nil && rt != nil && !guest && !visitor && req.ToolSet == "" && res.Error == "" {
 					res.Tools = append(res.Tools, visibility.Filter(n.gateTools(), compat.MCPToolIdentity)...)
@@ -592,5 +594,9 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 }
 
 func (n *Node) localOwner(ctx context.Context, c net.Conn) bool {
-	return n.awaitStateLoaded(ctx) == nil && !n.guestCaller(c) && !n.closedRuntimeWorkerCaller(c)
+	if n.awaitStateLoaded(ctx) != nil || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) {
+		return false
+	}
+	visitor, unsure := n.requestOf(c, 0)
+	return visitor == "" && len(unsure) == 0
 }

@@ -623,6 +623,14 @@ func FinalizeItems(items []proto.Item, p Params) []proto.Item {
 }
 
 func finalizeItems(items []proto.Item, p Params, tailTruncated bool) []proto.Item {
+	if models := transcript.ReplyTurnModels(items); len(models) > 0 {
+		items = slices.Clone(items)
+		for i := range items {
+			if model := models[items[i].ID]; model != "" {
+				items[i].TurnModel = model
+			}
+		}
+	}
 	latest := p.Before == nil || *p.Before <= 0
 	if (p.FoldBackground || p.FoldClasses != "") && p.After == nil && p.Through == nil && !p.Strict {
 		opts := backgroundFoldOptions(items, p).WithPageTailTruncated(tailTruncated)
@@ -1513,10 +1521,11 @@ func (c *Component) ForgetMachine(machine string) {
 
 // pruneRemovedWakeMachines drops wake-diff snapshots for machines absent from a complete hub device
 // inventory (devices, their physical aliases, and others), retaining snapshots for ordinary offline
-// machines and whenever the inventory is incomplete or unavailable.
-func (s *Component) pruneRemovedWakeMachines(ctx context.Context) {
+// machines and whenever the inventory is incomplete or unavailable. It returns that inventory's devices for the sweep
+// it is part of, false when it read no complete one.
+func (s *Component) pruneRemovedWakeMachines(ctx context.Context) ([]assistantwire.Device, bool) {
 	if !s.history.wakeDiff.HasMachines() {
-		return
+		return nil, false
 	}
 	callCtx, cancel := context.WithTimeout(ctx, historyDurableReadTimeout)
 	defer cancel()
@@ -1526,7 +1535,7 @@ func (s *Component) pruneRemovedWakeMachines(ctx context.Context) {
 		Others   []string               `json:"others"`
 	}
 	if err := s.host.Call(callCtx, assistantwire.DeviceAll, assistantwire.DeviceDevicesList, map[string]any{}, &res); err != nil || !res.Complete {
-		return
+		return nil, false
 	}
 	known := make(map[string]bool, len(res.Devices)+len(res.Others))
 	for _, d := range res.Devices {
@@ -1546,6 +1555,7 @@ func (s *Component) pruneRemovedWakeMachines(ctx context.Context) {
 		}
 	}
 	s.history.wakeDiff.RetainMachines(func(machine string) bool { return known[machine] })
+	return res.Devices, true
 }
 
 // Wakes is the channel Wake signals; nil before the first Wake.
@@ -1619,8 +1629,11 @@ func (s *Component) Sweep(ctx context.Context, st PageStore) {
 	}
 	shadowed := s.host.Shadows(ctx)
 	quiet := quietBudget{reads: quietReadsPerSweep, checks: quietChecksPerSweep}
-	s.pruneRemovedWakeMachines(ctx)
-	for _, machine := range s.host.DeviceList(ctx) {
+	machines, complete := s.pruneRemovedWakeMachines(ctx)
+	if !complete { // the clean-up's list serves the whole round (#40003); without a complete one the sweep reads its own
+		machines = s.host.DeviceList(ctx)
+	}
+	for _, machine := range machines {
 		if !machine.Online && !machine.Reachable {
 			continue
 		}
