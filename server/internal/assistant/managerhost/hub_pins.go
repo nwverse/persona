@@ -370,34 +370,36 @@ func BeforeDeviceDispatch(ctx context.Context, err error) error {
 
 // FinishLogicalError certifies a logical-call error as not_dispatched only when
 // neither device dispatch nor any durable side effect occurred. Once a durable
-// side effect occurred, any nested single-RPC not_dispatched/not_sent marker is
-// stripped so the overall call stays unknown.
+// or device-level side effect occurred, it strips any not_dispatched/not_sent
+// evidence and explicitly encodes delivered:"unknown" so the hub cannot turn a
+// subsequent transport offline/reconnecting code back into NotSent.
 func FinishLogicalError(err error, dispatched, sideEffect bool) error {
 	if err == nil {
 		return nil
 	}
 	if !dispatched && !sideEffect {
+		if buswire.DeliveredUnknown(err) {
+			return err
+		}
 		return rpc.NotSent(err)
 	}
-	if !sideEffect || !errors.Is(err, rpc.ErrNotSent) && !errors.Is(err, rpc.ErrNotWritten) && !buswire.NotDispatched(err) {
+	if !sideEffect {
 		return err
 	}
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		cp := *re
-		if len(cp.Data) != 0 {
-			var data map[string]json.RawMessage
-			if json.Unmarshal(cp.Data, &data) == nil && data != nil {
-				delete(data, "not_dispatched")
-				if string(data["delivered"]) == `"none"` {
-					data["delivered"] = json.RawMessage(`"unknown"`)
-				}
-				cp.Data, _ = json.Marshal(data)
-			}
-		}
-		return &cp
+	var cp rpc.Error
+	if re, ok := errors.AsType[*rpc.Error](err); ok {
+		cp = *re
+	} else {
+		cp = rpc.Error{Message: err.Error()}
 	}
-	return errors.New(err.Error())
+	data := map[string]json.RawMessage{}
+	if len(cp.Data) != 0 && (json.Unmarshal(cp.Data, &data) != nil || data == nil) {
+		data = map[string]json.RawMessage{}
+	}
+	delete(data, "not_dispatched")
+	data["delivered"] = json.RawMessage(`"unknown"`)
+	cp.Data, _ = json.Marshal(data)
+	return &cp
 }
 
 // ServeRelayedHTTP executes a hub-relayed HTTPRequest against handler s and records the HTTPResponse. In the trace

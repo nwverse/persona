@@ -493,7 +493,7 @@ func (s *Service) observeDecision(ctx context.Context, t Todo, a *acceptAsk, row
 }
 
 func (s *Service) decisionRecipient(ctx context.Context, id string, r decisionAnswerReceipt) (proto.Session, bool) {
-	if r.NeedsLinkCheck() && !s.verifyDecisionEntityOwned(id, r.ProbeMachine, r.ProbeSession, r.OriginalEntity(), r.ProbeLinkedAt) {
+	if r.NeedsLinkCheck() && !s.verifyDecisionEntityOwned(ctx, id, proto.Session{MachineID: r.ProbeMachine, SessionID: r.ProbeSession}, r.OriginalEntity(), r.ProbeLinkedAt, r.TemporaryLinkedAt) {
 		return proto.Session{}, false
 	}
 	return r.RetryTarget(s.decisionRecipientSessions(ctx, r.ProbeMachine))
@@ -525,6 +525,8 @@ func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptAsk, r de
 	var item FeedItem
 	var err error
 	switch {
+	case r.OwnershipBlocked:
+		return decisionAnswerResult(a), nil
 	case r.ProbeID == "":
 		item, err = s.routeToTaskAs(send, t.Origin, t.ID, r.RelayText, relay, r.Answer, guard)
 	case r.Resume.Required:

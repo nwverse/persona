@@ -78,6 +78,9 @@ func ClaimTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipelin
 	turn := &assistantwire.RolePersonalTurn{}
 	if device != "" || p.Stages[p.Current].PersonalAgent.Background {
 		turn.ID, turn.StartedAt = id, now.UTC()
+		if device == "" {
+			turn.RecoveryKey = activePersonalRecoveryKey(p)
+		}
 	}
 	p = Clone(p)
 	p.PersonalTurn = turn
@@ -94,14 +97,14 @@ func ClaimTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipelin
 func sendTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipeline, device string) {
 	sendCtx, cancel := context.WithTimeout(ctx, 16*time.Minute)
 	defer cancel()
+	recoveryKey := p.PersonalTurn.RecoveryKey
 	target, err := Resolve(sendCtx, h, p.Stages[p.Current].PersonalAgent)
 	if err != nil {
 		BlockTurn(ctx, h, p, "Personal Agent unavailable")
 		return
 	}
 	if device == "" && !target.Background {
-		p.PersonalTurn = &assistantwire.RolePersonalTurn{}
-		saveTurn(ctx, h, p)
+		clearPersonalTurnCAS(ctx, h, p, &assistantwire.RolePersonalTurn{}, recoveryKey, true)
 		return
 	}
 	name, key := StartTool, target.SessionKey
@@ -122,11 +125,11 @@ func sendTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipeline
 	if !sameLiveTurn(p, live) || !h.On(ctx) {
 		return
 	}
-	if device == "" && factsBlockAuto(taskFactsOf(h, sendCtx)) {
-		cleared := Clone(live)
-		cleared.PersonalTurn = nil
-		saveTurn(ctx, h, cleared)
-		return
+	if device == "" {
+		if facts := taskFactsOf(h, sendCtx); facts.ReadFailed || factsBlockAuto(facts) {
+			clearPersonalTurnCAS(ctx, h, p, nil, recoveryKey, taskFactsClosed(facts))
+			return
+		}
 	}
 	res, ok := h.Send(sendCtx, name, raw, device)
 	if key == "" {
@@ -137,6 +140,7 @@ func sendTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipeline
 		return
 	}
 	// Only the local write can be retried. The connector has already sent the turn.
+	now := time.Now()
 	for attempt := 0; attempt < casAttempts; attempt++ {
 		if attempt > 0 {
 			live, err = h.Load(ctx)
@@ -147,14 +151,64 @@ func sendTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipeline
 		if !sameLiveTurn(p, live) {
 			return
 		}
+		live = Clone(live)
 		live.PersonalTurn.SessionKey = key
-		_, err = h.Save(ctx, live, live.Revision, time.Now())
+		if recoveryKey != "" {
+			if op := deliveryRecovery(live, proto.StartIdempotencyKey(recoveryKey)); op != nil && op.Pending {
+				op.DeliveredAt, op.DeliveredSession = now, assistantwire.RolePipelineSessionID(key)
+				op.Pending, op.CompletedAt = false, now
+				op.ClaimedAt, op.ClaimUntil = time.Time{}, time.Time{}
+			}
+		}
+		_, err = h.Save(ctx, live, live.Revision, now)
 		if !errors.Is(err, ErrConflict) {
 			break
 		}
 	}
 	if err != nil {
 		h.Logf("task %s: record sent personal Agent turn: %v", p.TodoID, err)
+	}
+}
+
+func activePersonalRecoveryKey(p *assistantwire.RolePipeline) string {
+	for i := len(p.RecoveryOps) - 1; i >= 0; i-- {
+		op := p.RecoveryOps[i]
+		if op.Pending && !op.Stale && op.DeliveredAt.IsZero() &&
+			(op.Action == assistantwire.RolePipelineRecoveryActionRetryStage || op.Action == assistantwire.RolePipelineRecoveryActionUnblock) &&
+			recoveryTargetMatches(p, op) {
+			return op.EffectKey
+		}
+	}
+	return ""
+}
+
+func clearPersonalTurnCAS(ctx context.Context, h PersonalHost, sent *assistantwire.RolePipeline, replacement *assistantwire.RolePersonalTurn, recoveryKey string, stale bool) {
+	now := time.Now()
+	for attempt := 0; attempt < casAttempts; attempt++ {
+		live, err := h.Load(ctx)
+		if err != nil {
+			h.Logf("task %s: reload personal Agent turn: %v", sent.TodoID, err)
+			return
+		}
+		if !sameLiveTurn(sent, live) {
+			return
+		}
+		next := Clone(live)
+		next.PersonalTurn = replacement
+		if recoveryKey != "" {
+			if op := deliveryRecovery(next, proto.StartIdempotencyKey(recoveryKey)); op != nil && op.Pending {
+				op.ClaimedAt, op.ClaimUntil = time.Time{}, time.Time{}
+				if stale {
+					op.Pending, op.Stale = false, true
+				}
+			}
+		}
+		if _, err = h.Save(ctx, next, live.Revision, now); !errors.Is(err, ErrConflict) {
+			if err != nil {
+				h.Logf("task %s: save personal Agent turn: %v", sent.TodoID, err)
+			}
+			return
+		}
 	}
 }
 
@@ -176,7 +230,7 @@ func BlockTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipelin
 
 // FinishTurn applies a receipt bound to p's live turn; a done result that breaks the contract blocks the stage.
 func FinishTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt) {
-	turn := p.PersonalTurn.ID
+	turn, recoveryKey := p.PersonalTurn.ID, p.PersonalTurn.RecoveryKey
 	saved, decision, err := ApplyReceipt(func() (*assistantwire.RolePipeline, error) {
 		cur, err := h.Load(ctx)
 		if err != nil || cur == nil {
@@ -184,6 +238,12 @@ func FinishTurn(ctx context.Context, h PersonalHost, p *assistantwire.RolePipeli
 		}
 		return cur, CheckTurn(cur, turn)
 	}, func(p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error) {
+		if recoveryKey != "" && in.Kind == assistantwire.RoleReceiptBlocked {
+			if op := deliveryRecovery(p, proto.StartIdempotencyKey(recoveryKey)); op != nil && op.Pending && op.DeliveredAt.IsZero() {
+				op.Pending, op.Stale = false, true
+				op.ClaimedAt, op.ClaimUntil = time.Time{}, time.Time{}
+			}
+		}
 		return h.Save(ctx, p, expected, now)
 	}, in, p.Revision, time.Now())
 	if err != nil {

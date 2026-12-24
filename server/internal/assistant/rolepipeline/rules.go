@@ -485,6 +485,9 @@ func PrepareResume(p *assistantwire.RolePipeline, now time.Time) (rework bool, e
 	if n := len(p.Reworks); n > 0 && p.Reworks[n-1].ToStage == p.Current && p.Reworks[n-1].Round == p.ReworkRounds && p.ReworkRounds > 0 {
 		p.State = assistantwire.RolePipelineStateRework
 	}
+	if PersonalStage(p) && !p.Stages[p.Current].PersonalAgent.Background {
+		p.PersonalTurn = &assistantwire.RolePersonalTurn{}
+	}
 	p.UpdatedAt = now
 	return false, nil
 }

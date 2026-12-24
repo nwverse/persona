@@ -494,3 +494,414 @@ func TestResumeParallelRetainsSeatCredentialsAndNeverUnlinksManualRebind(t *test
 		t.Fatalf("resumed parallel stage missing reserved start keys: %+v", after.Stages[1].VerifySeats)
 	}
 }
+
+func waitCondition(cond func() bool) {
+	deadline := time.Now().Add(2 * time.Second)
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for !cond() && time.Now().Before(deadline) {
+		<-tick.C
+	}
+}
+
+// Round-14 P1-5: Async new-seat start exceeding 200ms without a start receipt, zero execution,
+// or unknown start outcome must never return HTTP 200; the pending recovery obligation keeps its EffectKey.
+func TestResumeAsyncWorkerLateStartZeroExecutionAndUnknownResult(t *testing.T) {
+	setupAsync := func(t *testing.T, startFn func(context.Context, string, assistantwire.ResolvedLaunchWire, any, any, string, string, proto.StartIdempotencyKey) (proto.Session, error), resolveErr error, unknown bool) (*resumeRouteFixture, *routeHostAdapter, *http.ServeMux) {
+		t.Helper()
+		now := time.Now().UTC()
+		p := testPipeline(t, 2)
+		p.Current = 1
+		p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now.Add(-time.Minute)
+		BindStageSession(p, assistantwire.RolePipelineStageSession{
+			StageIndex: 0, MachineID: "box", SessionID: "dev-0", Agent: "claude", Cwd: "/repo",
+		}, now.Add(-2*time.Minute))
+		fix := &resumeRouteFixture{
+			testCASStore: newTestCASStore(p),
+			facts:        TaskFacts{Lang: "en"},
+			sendUnknown:  unknown,
+		}
+		mux := http.NewServeMux()
+		h := fix.host(t, mux, "", "")
+		mh := NewManagerHost()
+		mh.OnFn = func(context.Context) bool { return true }
+		mh.LoadFn, mh.LoadReadOnlyFn, mh.SaveFn = h.LoadFn, h.LoadFn, h.SaveFn
+		mh.LogfFn, mh.LangFn = t.Logf, h.LangFn
+		mh.TitleFn = func(string) string { return "Async resume task" }
+		mh.NotesFn = func(string) string { return "" }
+		mh.AgentFn = func(string) (string, string, string, string, bool) { return "", "", "", "", false }
+		mh.ConfirmedFn = func(context.Context, string, assistantwire.RolePipelineStage) (any, string, string, error) {
+			return nil, "", "", nil
+		}
+		mh.NonGitFn = func(context.Context, string, any) bool { return true }
+		mh.ResolvedLaunchForFn = func(string, string) (assistantwire.ResolvedLaunchWire, bool) {
+			return assistantwire.ResolvedLaunchWire{}, false
+		}
+		mh.ObservedModeFn = func(string, string) string { return "" }
+		mh.CheckWorkerModeFn = func(string, string, string, string) error { return nil }
+		mh.ApplyReceiptFn = func(ctx context.Context, id string, in assistantwire.RolePipelineReceipt, exp int64, at time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
+			return ApplyPipelineReceipt(ctx, mh, id, in, exp, at)
+		}
+		mh.NewWorktreeFn = func(_ context.Context, _ string, _ int, _, cwd string, _ WorkspacePermit) (string, error) {
+			return cwd, nil
+		}
+		mh.UnknownFn = func(err error) bool { return err != nil && fix.sendUnknown }
+		mh.DeliveryFn = func(string) DeliveryHost { return &resumeDeliveryHost{fix: fix} }
+		mh.ResolveLaunchFn = func(context.Context, string, assistantwire.LaunchDraftInput, any) (assistantwire.ResolvedLaunchWire, any, error) {
+			if resolveErr != nil {
+				return assistantwire.ResolvedLaunchWire{}, nil, resolveErr
+			}
+			return assistantwire.ResolvedLaunchWire{Machine: "box", Workdir: "/repo", Runtime: "claude"}, nil, nil
+		}
+		mh.StartWorkerFn = startFn
+		h.RedispatchKeyedFn = func(ctx context.Context, id string, doc *assistantwire.RolePipeline, key string, at time.Time) error {
+			return RedispatchStageWithKey(ctx, mh, id, doc, key, at)
+		}
+		return fix, h, mux
+	}
+
+	for _, path := range []string{"/api/v1/todos/t1/pipeline/resume", "/api/v1/tasks/t1/pipeline/resume"} {
+		t.Run("late-start-over-200ms-"+path, func(t *testing.T) {
+			entered := make(chan struct{}, 1)
+			release := make(chan struct{})
+			done := make(chan struct{})
+			var starts atomic.Int32
+			fix, h, mux := setupAsync(t, func(context.Context, string, assistantwire.ResolvedLaunchWire, any, any, string, string, proto.StartIdempotencyKey) (proto.Session, error) {
+				starts.Add(1)
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				<-release
+				defer close(done)
+				return proto.Session{MachineID: "box", SessionID: "worker-late", Agent: "claude", Cwd: "/repo"}, nil
+			}, nil, false)
+
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`)))
+			if w.Code == http.StatusOK {
+				t.Fatalf("POST %s returned HTTP 200 while async worker still starting after 200ms: %s", path, w.Body.String())
+			}
+			if w.Code != http.StatusConflict {
+				t.Fatalf("POST %s status = %d, want 409 Conflict: %s", path, w.Code, w.Body.String())
+			}
+			<-entered
+			mid, _ := fix.load()
+			if len(mid.RecoveryOps) != 1 || !mid.RecoveryOps[0].Pending || mid.Delivery == nil || string(mid.Delivery.Key) != mid.RecoveryOps[0].EffectKey {
+				t.Fatalf("late start lost durable pending recovery op: delivery=%+v ops=%+v", mid.Delivery, mid.RecoveryOps)
+			}
+			effectKey := mid.RecoveryOps[0].EffectKey
+			close(release)
+			<-done
+			waitCondition(func() bool {
+				cur, _ := fix.load()
+				return cur.Delivery == nil && len(cur.RecoveryOps) == 1 && !cur.RecoveryOps[0].DeliveredAt.IsZero()
+			})
+			if err := ReconcileRecovery(t.Context(), h, "t1", time.Now().UTC()); err != nil {
+				t.Fatalf("ReconcileRecovery after late start: %v", err)
+			}
+			after, _ := fix.load()
+			if starts.Load() != 1 || len(after.RecoveryOps) != 1 || after.RecoveryOps[0].Pending ||
+				after.RecoveryOps[0].EffectKey != effectKey || after.RecoveryOps[0].DeliveredSession != "worker-late" {
+				t.Fatalf("late start did not settle cleanly once: starts=%d ops=%+v", starts.Load(), after.RecoveryOps)
+			}
+		})
+	}
+
+	t.Run("zero-execution-refusal-never-returns-200", func(t *testing.T) {
+		var starts atomic.Int32
+		fix, _, mux := setupAsync(t, func(context.Context, string, assistantwire.ResolvedLaunchWire, any, any, string, string, proto.StartIdempotencyKey) (proto.Session, error) {
+			starts.Add(1)
+			return proto.Session{}, nil
+		}, errors.New("launch config refused"), false)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/todos/t1/pipeline/resume", strings.NewReader(`{}`)))
+		if w.Code == http.StatusOK {
+			t.Fatalf("zero-execution async start returned HTTP 200: %s", w.Body.String())
+		}
+		if starts.Load() != 0 {
+			t.Fatalf("StartWorker called %d times on refused resolve, want 0", starts.Load())
+		}
+		got, _ := fix.load()
+		if len(got.RecoveryOps) != 1 || !got.RecoveryOps[0].DeliveredAt.IsZero() {
+			t.Fatalf("zero-execution start recorded delivery: %+v", got.RecoveryOps)
+		}
+	})
+
+	t.Run("unknown-start-result-never-returns-200", func(t *testing.T) {
+		var starts atomic.Int32
+		fix, _, mux := setupAsync(t, func(context.Context, string, assistantwire.ResolvedLaunchWire, any, any, string, string, proto.StartIdempotencyKey) (proto.Session, error) {
+			starts.Add(1)
+			return proto.Session{}, errors.New("transport dropped during start")
+		}, nil, true)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/tasks/t1/pipeline/resume", strings.NewReader(`{}`)))
+		if w.Code == http.StatusOK {
+			t.Fatalf("unknown async start result returned HTTP 200: %s", w.Body.String())
+		}
+		waitCondition(func() bool { return starts.Load() > 0 })
+		got, _ := fix.load()
+		if starts.Load() != 1 || got.Delivery == nil || len(got.RecoveryOps) != 1 || !got.RecoveryOps[0].Pending || string(got.Delivery.Key) != got.RecoveryOps[0].EffectKey {
+			t.Fatalf("unknown async start lost pending recovery claim: starts=%d delivery=%+v ops=%+v", starts.Load(), got.Delivery, got.RecoveryOps)
+		}
+	})
+}
+
+// Round-14 P1-6: Late temporary task gates appearing after save or after Delivery claim
+// must keep the pending recovery op with its original EffectKey (never marking permanently stale
+// and never leaving a zero-send stuck polling echo), then send exactly once when unblocked.
+func TestResumeLateTemporaryGatesPreserveEffectKeyAndSendOnce(t *testing.T) {
+	t.Run("late-gate-after-save", func(t *testing.T) {
+		now := time.Now().UTC()
+		p := testPipeline(t, 2)
+		p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now
+		BindStageSession(p, assistantwire.RolePipelineStageSession{
+			StageIndex: 0, MachineID: "box", SessionID: "dev-1", Agent: "claude", Cwd: "/repo",
+		}, now)
+		fix := &resumeRouteFixture{
+			testCASStore: newTestCASStore(p),
+			factsSeq: []TaskFacts{
+				{Lang: "en"},                // initial Resume CAS check passes
+				{Lang: "en", Waiting: true}, // late temporary gate appears after save, before Delivery claim
+			},
+			facts:      TaskFacts{Lang: "en", Waiting: true},
+			sendResult: proto.SessionSendReceipt{OK: true},
+		}
+		mux := http.NewServeMux()
+		h := fix.host(t, mux, "box", "dev-1")
+
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/todos/t1/pipeline/resume", strings.NewReader(`{}`)))
+		if w.Code != http.StatusConflict {
+			t.Fatalf("late gate after save status = %d, want 409: %s", w.Code, w.Body.String())
+		}
+		mid, _ := fix.load()
+		if len(fix.sends) != 0 || mid.Delivery != nil || len(mid.RecoveryOps) != 1 || !mid.RecoveryOps[0].Pending || mid.RecoveryOps[0].Stale {
+			t.Fatalf("late gate after save broke pending op: sends=%d delivery=%+v ops=%+v", len(fix.sends), mid.Delivery, mid.RecoveryOps)
+		}
+		effectKey := mid.RecoveryOps[0].EffectKey
+
+		// Clear temporary gate and reconcile -> sends exactly once with original EffectKey.
+		fix.mu.Lock()
+		fix.facts = TaskFacts{Lang: "en"}
+		fix.mu.Unlock()
+		if err := ReconcileRecovery(t.Context(), h, "t1", now.Add(time.Second)); err != nil {
+			t.Fatalf("ReconcileRecovery after gate cleared: %v", err)
+		}
+		after, _ := fix.load()
+		if len(fix.sends) != 1 {
+			t.Fatalf("sends after gate cleared = %d, want 1", len(fix.sends))
+		}
+		if gotKey, _ := fix.sends[0]["client_msg_id"].(string); gotKey != effectKey {
+			t.Fatalf("sent client_msg_id=%q != original EffectKey=%q", gotKey, effectKey)
+		}
+		if after.Delivery != nil || after.RecoveryOps[0].Pending || after.RecoveryOps[0].Stale || after.RecoveryOps[0].DeliveredAt.IsZero() {
+			t.Fatalf("op not settled cleanly after gate cleared: delivery=%+v ops=%+v", after.Delivery, after.RecoveryOps)
+		}
+	})
+
+	t.Run("late-gate-after-delivery-claim", func(t *testing.T) {
+		now := time.Now().UTC()
+		p := testPipeline(t, 2)
+		p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now
+		BindStageSession(p, assistantwire.RolePipelineStageSession{
+			StageIndex: 0, MachineID: "box", SessionID: "dev-1", Agent: "claude", Cwd: "/repo",
+		}, now)
+		fix := &resumeRouteFixture{
+			testCASStore: newTestCASStore(p),
+			factsSeq: []TaskFacts{
+				{Lang: "en"},                     // 1. Resume CAS check
+				{Lang: "en"},                     // 2. performRecoverySideEffect
+				{Lang: "en"},                     // 3. claimStageDelivery succeeds (SendPending=true)
+				{Lang: "en", DecisionOpen: true}, // 4. authorizeStageSend sees late temporary gate before RPC
+			},
+			facts:      TaskFacts{Lang: "en", DecisionOpen: true},
+			sendResult: proto.SessionSendReceipt{OK: true},
+		}
+		mux := http.NewServeMux()
+		h := fix.host(t, mux, "box", "dev-1")
+
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/tasks/t1/pipeline/resume", strings.NewReader(`{}`)))
+		if w.Code != http.StatusConflict {
+			t.Fatalf("late gate after delivery claim status = %d, want 409: %s", w.Code, w.Body.String())
+		}
+		mid, _ := fix.load()
+		if len(fix.sends) != 0 || mid.Delivery != nil || len(mid.RecoveryOps) != 1 || !mid.RecoveryOps[0].Pending || mid.RecoveryOps[0].Stale || mid.RecoveryOps[0].DeliveryTarget != nil {
+			t.Fatalf("late gate after claim did not reset unsubmitted delivery cleanly: sends=%d delivery=%+v ops=%+v", len(fix.sends), mid.Delivery, mid.RecoveryOps)
+		}
+		effectKey := mid.RecoveryOps[0].EffectKey
+
+		// Clear temporary gate and reconcile -> sends exactly once with original EffectKey.
+		fix.mu.Lock()
+		fix.facts = TaskFacts{Lang: "en"}
+		fix.mu.Unlock()
+		if err := ReconcileRecovery(t.Context(), h, "t1", now.Add(time.Second)); err != nil {
+			t.Fatalf("ReconcileRecovery after post-claim gate cleared: %v", err)
+		}
+		after, _ := fix.load()
+		if len(fix.sends) != 1 {
+			t.Fatalf("sends after post-claim gate cleared = %d, want 1", len(fix.sends))
+		}
+		if gotKey, _ := fix.sends[0]["client_msg_id"].(string); gotKey != effectKey {
+			t.Fatalf("sent client_msg_id=%q != original EffectKey=%q", gotKey, effectKey)
+		}
+		if after.Delivery != nil || after.RecoveryOps[0].Pending || after.RecoveryOps[0].Stale || after.RecoveryOps[0].DeliveredAt.IsZero() {
+			t.Fatalf("op not settled cleanly after post-claim gate cleared: delivery=%+v ops=%+v", after.Delivery, after.RecoveryOps)
+		}
+	})
+}
+
+// Round-14 P1-7 & P1-8: Background personal Agent resume only settles on actual send confirmation
+// (retaining the pending obligation when a pre-send gate clears the turn on both REST aliases),
+// and non-background personal Agent resume refuses cleanly before mutating state so it never deadlocks.
+func TestResumePersonalAgentConsistencyAndNoDeadlock(t *testing.T) {
+	setupPersonal := func(t *testing.T, background bool, initialTurn *assistantwire.RolePersonalTurn) (*personalGateHost, *routeHostAdapter, *http.ServeMux) {
+		t.Helper()
+		now := time.Now().UTC()
+		p := testPipeline(t, 2)
+		p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now.Add(-time.Minute)
+		p.Stages[0].PersonalAgent = &assistantwire.RolePersonalAgent{AccountID: "b", SessionKey: "check", Background: background}
+		p.PersonalTurn = initialTurn
+		ph := &personalGateHost{testCASStore: newTestCASStore(p), facts: TaskFacts{Lang: "en"}}
+		mux := http.NewServeMux()
+		h := NewRouteHost()
+		h.HandleTodoAndTaskFn = func(todoRoute, taskRoute string, fn http.HandlerFunc) {
+			mux.HandleFunc(todoRoute, fn)
+			mux.HandleFunc(taskRoute, fn)
+		}
+		h.HandleFn = func(pattern string, fn http.HandlerFunc) { mux.HandleFunc(pattern, fn) }
+		h.FullRoleFn = func(*http.Request) bool { return true }
+		h.EnabledFn = func(context.Context) bool { return true }
+		h.EnsureTodosLoadedFn = func(context.Context) error { return nil }
+		h.TodoOpenFn = func(context.Context, string) bool { return true }
+		h.LangFn = func(context.Context) string { return "en" }
+		h.LoadFn = func(context.Context, string) (*assistantwire.RolePipeline, error) { return ph.load() }
+		h.SaveFn = func(_ context.Context, doc *assistantwire.RolePipeline, exp int64, at time.Time) (*assistantwire.RolePipeline, error) {
+			return ph.save(doc, exp, at)
+		}
+		h.TaskFactsFn = func(context.Context, string) TaskFacts { return ph.TaskFactsFor(context.Background()) }
+		h.ProjectFn = func(_ context.Context, _ string, doc *assistantwire.RolePipeline, at time.Time) *assistantwire.RolePipelineSummary {
+			return SummaryWithFacts(doc, nil, at, TaskFacts{Lang: "en"})
+		}
+		var turnSeq atomic.Int32
+		h.BeginPersonalFn = func(ctx context.Context, _ string, doc *assistantwire.RolePipeline, device string) (*assistantwire.RolePipeline, error) {
+			id := assistantwire.RoleTurnID("turn-" + strings.Repeat("a", int(turnSeq.Add(1))))
+			return ClaimTurn(ctx, ph, doc, device, id, time.Now().UTC())
+		}
+		mh := NewManagerHost()
+		mh.OnFn = func(context.Context) bool { return true }
+		mh.LoadFn, mh.LoadReadOnlyFn, mh.SaveFn = h.LoadFn, h.LoadFn, h.SaveFn
+		mh.LogfFn, mh.LangFn = t.Logf, h.LangFn
+		mh.BeginPersonalFn = func(ctx context.Context, id string, doc *assistantwire.RolePipeline) (*assistantwire.RolePipeline, error) {
+			return h.BeginPersonalFn(ctx, id, doc, "")
+		}
+		h.RedispatchKeyedFn = func(ctx context.Context, id string, doc *assistantwire.RolePipeline, key string, at time.Time) error {
+			return RedispatchStageWithKey(ctx, mh, id, doc, key, at)
+		}
+		RegisterRoutes(h, func(s string) string { return s })
+		return ph, h, mux
+	}
+
+	// P1-7: Pre-send gate clears background personal turn -> resume does NOT return 200 and keeps pending obligation;
+	// clearing gate and reconciling sends exactly once on both /todos and /tasks aliases.
+	for _, path := range []string{"/api/v1/todos/t1/pipeline/resume", "/api/v1/tasks/t1/pipeline/resume"} {
+		t.Run("background-pre-send-gate-"+path, func(t *testing.T) {
+			ph, h, mux := setupPersonal(t, true, nil)
+			var gateOnce atomic.Bool
+			gateOnce.Store(true)
+			ph.onResolve = func() {
+				if gateOnce.CompareAndSwap(true, false) {
+					ph.mu.Lock()
+					ph.facts = TaskFacts{Lang: "en", Waiting: true}
+					ph.mu.Unlock()
+				}
+			}
+
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`)))
+			if w.Code == http.StatusOK {
+				t.Fatalf("POST %s returned HTTP 200 despite pre-send gate clearing turn: %s", path, w.Body.String())
+			}
+			// Wait for sendTurn goroutine to clear the turn and retain the pending op.
+			waitCondition(func() bool {
+				cur, _ := ph.load()
+				return cur.PersonalTurn == nil
+			})
+			mid, _ := ph.load()
+			if ph.sendCount.Load() != 0 || mid.PersonalTurn != nil || len(mid.RecoveryOps) != 1 || !mid.RecoveryOps[0].Pending || mid.RecoveryOps[0].Stale {
+				t.Fatalf("pre-send gate did not retain pending obligation: sends=%d turn=%+v ops=%+v", ph.sendCount.Load(), mid.PersonalTurn, mid.RecoveryOps)
+			}
+			effectKey := mid.RecoveryOps[0].EffectKey
+
+			// Clear gate and reconcile -> sends exactly once and settles op with confirmed session key.
+			ph.mu.Lock()
+			ph.facts = TaskFacts{Lang: "en"}
+			ph.mu.Unlock()
+			_ = ReconcileRecovery(t.Context(), h, "t1", time.Now().UTC().Add(time.Second))
+			waitCondition(func() bool {
+				cur, _ := ph.load()
+				return len(cur.RecoveryOps) == 1 && !cur.RecoveryOps[0].Pending
+			})
+			after, _ := ph.load()
+			if ph.sendCount.Load() != 1 || after.PersonalTurn == nil || after.PersonalTurn.SessionKey != "check" ||
+				after.RecoveryOps[0].Pending || after.RecoveryOps[0].Stale || after.RecoveryOps[0].EffectKey != effectKey ||
+				after.RecoveryOps[0].DeliveredAt.IsZero() || after.RecoveryOps[0].DeliveredSession != "check" {
+				t.Fatalf("personal stage did not settle once after gate cleared: sends=%d turn=%+v ops=%+v", ph.sendCount.Load(), after.PersonalTurn, after.RecoveryOps)
+			}
+		})
+	}
+
+	// P1-8: Non-background personal Agent resume refuses cleanly before mutating state (no deadlock).
+	for _, path := range []string{"/api/v1/todos/t1/pipeline/resume", "/api/v1/tasks/t1/pipeline/resume"} {
+		t.Run("non-background-refuses-cleanly-"+path, func(t *testing.T) {
+			ph, _, mux := setupPersonal(t, false, &assistantwire.RolePersonalTurn{})
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`)))
+			if w.Code != http.StatusConflict {
+				t.Fatalf("non-background resume %s status=%d want=409 body=%s", path, w.Code, w.Body.String())
+			}
+			mid, _ := ph.load()
+			if mid.State != assistantwire.RolePipelineNeedsUser || mid.Revision != 0 || mid.PersonalTurn == nil || mid.PersonalTurn.ID != "" || len(mid.RecoveryOps) != 0 || ph.sendCount.Load() != 0 {
+				t.Fatalf("non-background resume mutated document into deadlock: state=%s rev=%d turn=%+v ops=%+v sends=%d",
+					mid.State, mid.Revision, mid.PersonalTurn, mid.RecoveryOps, ph.sendCount.Load())
+			}
+			// Granting background authorization allows subsequent resume to succeed (proving no deadlock).
+			ph.testCASStore.mu.Lock()
+			ph.testCASStore.doc.Stages[0].PersonalAgent.Background = true
+			ph.testCASStore.mu.Unlock()
+			w2 := httptest.NewRecorder()
+			mux.ServeHTTP(w2, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`)))
+			if w2.Code != http.StatusOK {
+				t.Fatalf("retry resume after enabling background auth status=%d body=%s", w2.Code, w2.Body.String())
+			}
+			if ph.sendCount.Load() != 1 {
+				t.Fatalf("sends after retry resume = %d, want 1", ph.sendCount.Load())
+			}
+		})
+	}
+
+	// P1-8 companion: PrepareResume on a non-background personal stage keeps an empty confirmable turn so
+	// POST /pipeline/personal/confirm with a device header remains usable and never deadlocks.
+	t.Run("non-background-prepare-resume-preserves-device-confirm", func(t *testing.T) {
+		ph, _, mux := setupPersonal(t, false, &assistantwire.RolePersonalTurn{})
+		doc, _ := ph.load()
+		if _, err := PrepareResume(doc, time.Now().UTC()); err != nil {
+			t.Fatalf("PrepareResume: %v", err)
+		}
+		if doc.PersonalTurn == nil || doc.PersonalTurn.ID != "" {
+			t.Fatalf("PrepareResume cleared device-confirmable empty turn: %+v", doc.PersonalTurn)
+		}
+		saved, err := ph.save(doc, doc.Revision, time.Now().UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/todos/t1/pipeline/dispatch", strings.NewReader(`{"expected_revision":1}`))
+		req.Header.Set("X-Persona-Device-ID", "iphone-1")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("device confirm after PrepareResume status=%d body=%s (rev=%d)", w.Code, w.Body.String(), saved.Revision)
+		}
+	})
+}

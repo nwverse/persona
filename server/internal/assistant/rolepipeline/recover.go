@@ -269,6 +269,10 @@ func recoveryActionAllowed(p *assistantwire.RolePipeline, action assistantwire.R
 			return actionNotAllowedErr(lang)
 		}
 	}
+	if (action == assistantwire.RolePipelineRecoveryActionRetryStage || action == assistantwire.RolePipelineRecoveryActionUnblock) &&
+		p.Current >= 0 && p.Current < len(p.Stages) && p.Stages[p.Current].PersonalAgent != nil && !p.Stages[p.Current].PersonalAgent.Background {
+		return localizedErr(ErrConflict, lang, "assistant-role_pipeline.err_no_runner")
+	}
 	return nil
 }
 
@@ -706,8 +710,16 @@ func releaseRecoveryClaim(ctx context.Context, host RecoverHost, todoID string, 
 }
 
 func awaitingStageReceipt(p *assistantwire.RolePipeline, op assistantwire.RolePipelineRecoveryOp) bool {
-	return (op.Action == assistantwire.RolePipelineRecoveryActionRetryStage || op.Action == assistantwire.RolePipelineRecoveryActionUnblock) &&
-		p.Delivery != nil && string(p.Delivery.Key) == op.EffectKey && op.DeliveredAt.IsZero()
+	if op.Action != assistantwire.RolePipelineRecoveryActionRetryStage && op.Action != assistantwire.RolePipelineRecoveryActionUnblock {
+		return false
+	}
+	if !op.DeliveredAt.IsZero() {
+		return false
+	}
+	if p.Delivery != nil && string(p.Delivery.Key) == op.EffectKey {
+		return true
+	}
+	return p.PersonalTurn != nil && p.PersonalTurn.ID != "" && p.PersonalTurn.RecoveryKey == op.EffectKey && p.PersonalTurn.SessionKey == ""
 }
 
 // A launch intent (including a legacy "completed" intent) is not a successful
@@ -724,6 +736,9 @@ func stageDeliveryOutcome(p *assistantwire.RolePipeline, op assistantwire.RolePi
 	}
 	if op.DeliveryTarget != nil || op.Pending && (p.Delivery != nil || p.HandedOffToSupervisor) {
 		return recoveryStaleErr(lang)
+	}
+	if p.Current >= 0 && p.Current < len(p.Stages) && p.Stages[p.Current].PersonalAgent != nil {
+		return recoveryInProgressErr(lang)
 	}
 	return nil
 }
@@ -848,10 +863,10 @@ func performRecoverySideEffect(ctx context.Context, host RecoverHost, todoID str
 			return errRecoveryStale
 		}
 		if factsBlockAuto(facts) {
-			if op.DecisionResume && !taskFactsClosed(facts) {
-				return ErrConflict
+			if taskFactsClosed(facts) {
+				return errRecoveryStale
 			}
-			return errRecoveryStale
+			return ErrConflict
 		}
 		if op.DecisionResume {
 			if facts.SessionUnknown {
@@ -1111,7 +1126,18 @@ func ReconcileRecovery(ctx context.Context, host RecoverHost, todoID string, now
 			continue
 		}
 		if awaitingStageReceipt(p, op) {
-			continue // the delivery poller owns the outstanding attempt
+			if p.Delivery != nil && string(p.Delivery.Key) == op.EffectKey && (p.Delivery.SendPending || p.Delivery.DecisionSendPending) {
+				reset, rerr := resetUnsubmittedRecoveryDelivery(ctx, host, todoID, op, now)
+				if rerr != nil {
+					errs = append(errs, rerr)
+					continue
+				}
+				if reset != nil {
+					p = reset
+				}
+			} else {
+				continue // the delivery poller owns the outstanding attempt
+			}
 		}
 		if !claimReady(op, now) {
 			continue
@@ -1126,4 +1152,27 @@ func ReconcileRecovery(ctx context.Context, host RecoverHost, todoID string, now
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func resetUnsubmittedRecoveryDelivery(ctx context.Context, host RecoverHost, todoID string, expected assistantwire.RolePipelineRecoveryOp, now time.Time) (*assistantwire.RolePipeline, error) {
+	for attempt := 0; attempt < 8; attempt++ {
+		cur, err := host.Load(ctx, todoID)
+		if err != nil || cur == nil {
+			return nil, err
+		}
+		if cur.Delivery == nil || string(cur.Delivery.Key) != expected.EffectKey ||
+			(!cur.Delivery.SendPending && !cur.Delivery.DecisionSendPending) {
+			return cur, nil
+		}
+		next := Clone(cur)
+		if idx := recoveryOpIndex(next, expected); idx >= 0 {
+			next.RecoveryOps[idx].DeliveryTarget = nil
+		}
+		next.Delivery = nil
+		saved, err := host.Save(ctx, next, cur.Revision, now)
+		if !errors.Is(err, ErrConflict) {
+			return saved, err
+		}
+	}
+	return nil, ErrConflict
 }

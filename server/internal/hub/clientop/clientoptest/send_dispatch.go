@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -287,30 +288,85 @@ func CheckSendOnceManagerDeletionFault(t *testing.T, send func(map[string]any) e
 	if calls.Load() != before {
 		t.Fatalf("device send calls after blocked retry = %d, want %d", calls.Load(), before)
 	}
+
+	// Round-14 P1-1: After assistant.segment.restore succeeds, node disconnect (machine_offline or node_reconnecting)
+	// before the subsequent send must keep delivered:unknown priority so Hub never rebuilds NotSent or re-runs restore.
+	logical.SetConv(&db.LogicalConversation{
+		MachineID: "box", SessionID: "s1", Epoch: 2,
+		Segments: []logwire.Segment{{ID: "seg1", MachineID: "box", SessionID: "phys-1", Ordinal: 1, State: "active"}},
+	})
+	for _, code := range []string{devicewire.CodeMachineOffline, devicewire.CodeNodeReconnecting} {
+		restoresBefore := logical.RestoreCalls.Load()
+		sendsBefore := calls.Load()
+		logical.SetNextDeviceCode(code)
+		params := map[string]any{"session_id": "s1", "client_msg_id": "mgr-restore-drop-" + code, "text": "nudge"}
+		if err := send(params); err == nil || errors.Is(err, rpc.ErrNotSent) {
+			t.Fatalf("disconnect (%s) after segment restore = %v, want non-NotSent unknown error", code, err)
+		}
+		if logical.RestoreCalls.Load() != restoresBefore+1 {
+			t.Fatalf("disconnect (%s): restore calls = %d, want 1", code, logical.RestoreCalls.Load()-restoresBefore)
+		}
+		if calls.Load() != sendsBefore+1 {
+			t.Fatalf("disconnect (%s): send attempts = %d, want 1", code, calls.Load()-sendsBefore)
+		}
+		if err := send(params); rpcCode(err) != assistantwire.CodeChannelSendInDoubt {
+			t.Fatalf("same-key retry after restore+%s = %v, want %s", code, err, assistantwire.CodeChannelSendInDoubt)
+		}
+		if logical.RestoreCalls.Load() != restoresBefore+1 {
+			t.Fatalf("same-key retry after restore+%s re-ran restore: got %d, want 1", code, logical.RestoreCalls.Load()-restoresBefore)
+		}
+	}
 }
 
 // LogicalFault implements ports.LogicalConversationStore with controllable pre-dispatch read/lease faults.
 type LogicalFault struct {
 	mu              sync.Mutex
 	conv            *db.LogicalConversation
+	nextDeviceCode  string
 	FailRead        atomic.Bool
 	FailLease       atomic.Bool
 	ExpireLeaseOnce atomic.Bool
 	SwitchWrites    atomic.Int32
+	RestoreCalls    atomic.Int32
+}
+
+func (f *LogicalFault) SetNextDeviceCode(code string) {
+	f.mu.Lock()
+	f.nextDeviceCode = code
+	f.mu.Unlock()
+}
+
+func (f *LogicalFault) takeNextDeviceCode() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	code := f.nextDeviceCode
+	f.nextDeviceCode = ""
+	return code
 }
 
 // HandleManagerDeviceCall handles simulated manager-to-device calls for CheckSendOnceManagerDeletionFault.
-func HandleManagerDeviceCall(params json.RawMessage, calls *atomic.Int32, failOnce *atomic.Bool, onCall func()) (any, bool, error) {
+func HandleManagerDeviceCall(params json.RawMessage, calls *atomic.Int32, failOnce *atomic.Bool, logical *LogicalFault, onCall func()) (any, bool, error) {
 	var nc struct {
 		Method string `json:"method"`
 	}
 	if json.Unmarshal(params, &nc) == nil {
+		if nc.Method == "assistant.segment.restore" {
+			if logical != nil {
+				logical.RestoreCalls.Add(1)
+			}
+			return json.RawMessage(`{"ok":true}`), true, nil
+		}
 		if raw, ok := HandleManagerNodeCall(nc.Method); ok {
 			return raw, true, nil
 		}
 	}
 	calls.Add(1)
 	onCall()
+	if logical != nil {
+		if code := logical.takeNextDeviceCode(); code != "" {
+			return nil, true, &rpc.Error{Code: code, Message: code}
+		}
+	}
 	if failOnce.CompareAndSwap(true, false) {
 		return nil, true, errors.New("ambiguous transport failure after dispatch")
 	}

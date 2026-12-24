@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -84,6 +85,130 @@ func PreflightLocalRefusal(ctx context.Context, worker proto.Session, probeSessi
 	return stopped
 }
 
+// PrepareDecisionRelink persists the original target and exact planned temporary relink generation
+// BEFORE the link row is written to the database, eliminating the crash window between link commit
+// and receipt persistence.
+func PrepareDecisionRelink(ctx context.Context, machine, session, entity, id string, origLinkedAt, relinkedAt time.Time) (time.Time, error) {
+	relinkedAt = relinkedAt.Truncate(time.Microsecond)
+	p, ok := ctx.Value(probeKey{}).(decisionProbe)
+	if !ok {
+		return relinkedAt, nil
+	}
+	r := p.receipt
+	if r.OwnershipBlocked || r.HandbackPending() || r.ProbeID != "" && (r.phase() == proto.SessionDeliveryDelivered || r.phase() == proto.SessionDeliveryQueued) {
+		return time.Time{}, ErrDecisionResumePending
+	}
+	agy := IsAGYDecisionAddress(session)
+	if r.ProbeID != "" {
+		if machine != r.ProbeMachine || session != r.ProbeSession || id != r.ProbeID || !r.Resume.Required {
+			return time.Time{}, errors.New("decision relay target changed")
+		}
+		if !r.TemporaryLinkedAt.IsZero() && r.TemporaryLinkedAt.After(origLinkedAt.Truncate(time.Microsecond)) {
+			return r.TemporaryLinkedAt, nil
+		}
+		next := *r
+		next.BindingPending = agy || next.BindingPending
+		next.TemporaryLinkedAt = relinkedAt
+		if err := p.commit(next); err != nil {
+			return time.Time{}, err
+		}
+		return relinkedAt, nil
+	}
+	next := *r
+	next.ProbeMachine, next.ProbeSession, next.ProbeID = machine, session, id
+	next.Resume.Required, next.Resume.Entity = true, wireids.SessionID(entity)
+	next.ProbePhase, next.NeedsReconcile = proto.SessionDeliveryPrepared, true
+	next.BindingPending = agy
+	if agy {
+		next.ProbeLinkedAt = origLinkedAt.Truncate(time.Microsecond)
+	}
+	next.TemporaryLinkedAt = relinkedAt
+	if err := p.commit(next); err != nil {
+		return time.Time{}, err
+	}
+	return relinkedAt, nil
+}
+
+// EnsureOwnerAnswerLink verifies entity ownership (across all known aliases), persists any
+// ownership block or pre-relink intent before mutating task links, and commits controlled relink.
+func EnsureOwnerAnswerLink(ctx context.Context, todoID, machine, session, entity, msgKey string,
+	origLinkedAt time.Time, origReleasedAt *time.Time, addrs []string,
+	openOwner func(addr string) (string, bool),
+	verifyRelink func() error, verifyOwned func() bool,
+	relink func(fixedAt time.Time) (time.Time, error),
+	activeElsewhere func(otherID string) error,
+) (relinkedAt time.Time, relinked bool, err error) {
+	agy := IsAGYDecisionAddress(session)
+	block := func() (time.Time, bool, error) {
+		return time.Time{}, false, BlockDecisionOwnership(ctx, machine, session, entity, msgKey, true, origLinkedAt)
+	}
+	if otherID, open := openOwner(session); open && otherID != todoID {
+		if agy {
+			return block()
+		}
+		return time.Time{}, false, MarkResumePreflight(activeElsewhere(otherID))
+	}
+	if agy {
+		for _, addr := range addrs {
+			if otherID, open := openOwner(addr); open && otherID != todoID {
+				return block()
+			}
+		}
+	}
+	if _, open := openOwner(session); !open {
+		if err := verifyRelink(); err != nil {
+			if errors.Is(err, ErrDecisionResumePending) {
+				return block()
+			}
+			return time.Time{}, false, err
+		}
+		planned, err := PrepareDecisionRelink(ctx, machine, session, entity, msgKey,
+			origLinkedAt, NextTemporaryLinkTime(time.Now(), origLinkedAt, origReleasedAt))
+		if err != nil {
+			return time.Time{}, false, err
+		}
+		committed, err := relink(planned)
+		if err != nil {
+			if errors.Is(err, ErrDecisionResumePending) {
+				return block()
+			}
+			return time.Time{}, false, err
+		}
+		return committed, true, nil
+	}
+	if agy && !verifyOwned() {
+		return block()
+	}
+	return time.Time{}, false, nil
+}
+
+// BlockDecisionOwnership durably records an ownership conflict against the original target,
+// generation, and entity so restarts never fall back to generic first-time routing.
+func BlockDecisionOwnership(ctx context.Context, machine, session, entity, id string, resume bool, origLinkedAt time.Time) error {
+	p, ok := ctx.Value(probeKey{}).(decisionProbe)
+	if !ok {
+		return ErrDecisionResumePending
+	}
+	r := p.receipt
+	if r.OwnershipBlocked || r.HandbackPending() || r.ProbeID != "" && (r.phase() == proto.SessionDeliveryDelivered || r.phase() == proto.SessionDeliveryQueued) ||
+		r.Resume.Submitted || r.Resume.Ready {
+		return ErrDecisionResumePending
+	}
+	next := *r
+	if next.ProbeID == "" {
+		next.ProbeMachine, next.ProbeSession, next.ProbeID = machine, session, id
+		next.Resume.Required, next.Resume.Entity = resume, wireids.SessionID(entity)
+		next.ProbePhase, next.NeedsReconcile = proto.SessionDeliveryPrepared, true
+		next.ProbeLinkedAt = origLinkedAt.Truncate(time.Microsecond)
+	}
+	next.BindingPending, next.OwnershipBlocked = true, true
+	next.TemporaryLinkedAt = time.Time{}
+	if err := p.commit(next); err != nil {
+		return err
+	}
+	return ErrDecisionResumePending
+}
+
 // RefuseDecisionResume records the original target and the handoff obligation
 // together. In particular there must be no prepared wake for a locally
 // forbidden resume, even if admitting the supervisor signal fails next.
@@ -93,10 +218,13 @@ func RefuseDecisionResume(ctx context.Context, machine, session, entity, id stri
 		return nil
 	}
 	next := *p.receipt
+	if next.OwnershipBlocked {
+		return ErrDecisionResumePending
+	}
 	link, _ := ctx.Value(decisionLinkKey{}).(decisionLink)
 	agy := IsAGYDecisionAddress(session)
 	directRefusal := next.CanPreflightLocalRefusal() && entity == next.originalEntity()
-	if agy && (link.linkedAt.IsZero() || !link.current(cmp.Or(entity, next.originalEntity()))) ||
+	if agy && !link.owned(ctx, cmp.Or(entity, next.originalEntity())) ||
 		next.Resume.Submitted || next.Resume.Ready || next.ProbeID != "" && (!next.Resume.Required && !directRefusal ||
 		machine != next.ProbeMachine || session != next.ProbeSession || id != next.ProbeID ||
 		!next.checkLink(ctx) || next.Resume.Entity != "" && entity != string(next.Resume.Entity)) {
@@ -131,6 +259,18 @@ func (p decisionProbe) handback(next decisionAnswerReceipt, reason string) error
 		next.Delivery = "pending"
 	}
 	return p.commit(next)
+}
+
+// CheckDecisionEntityGuard verifies ownership, authoritative inventory match, and todo guard before resume/send.
+func CheckDecisionEntityGuard(ctx context.Context, machine, session, entity string,
+	owned func() bool, list func(context.Context, string) []proto.Session, todoGuard func() error) error {
+	if !owned() {
+		return ErrDecisionResumePending
+	}
+	if _, found := OriginalDecisionSession(list(ctx, machine), machine, session, entity); !found {
+		return ErrDecisionResumePending
+	}
+	return todoGuard()
 }
 
 // CanTakeOverResume accepts a definitive refusal before a write, while leaving

@@ -148,10 +148,11 @@ type RolePersonalAgent struct {
 // The active turn belongs to one dispatch, including across a manager restart.
 type RoleTurnID string
 type RolePersonalTurn struct {
-	ID         RoleTurnID         `json:"id"`
-	SessionKey PersonalSessionKey `json:"session_key,omitempty"`
-	StartedAt  time.Time          `json:"started_at"`
-	Waiting    bool               `json:"waiting,omitempty"`
+	ID          RoleTurnID         `json:"id"`
+	SessionKey  PersonalSessionKey `json:"session_key,omitempty"`
+	StartedAt   time.Time          `json:"started_at"`
+	Waiting     bool               `json:"waiting,omitempty"`
+	RecoveryKey string             `json:"recovery_key,omitempty"`
 }
 
 // RolePipelineVerifySeat is one read-only seat of a parallel verification stage. The stage locks the exact upstream
@@ -303,6 +304,8 @@ type RoleStageDelivery struct {
 	StartAttemptedAt time.Time                 `json:"start_attempted_at,omitzero"`
 	// DecisionSendPending means a decision continuation has not submitted its send.
 	DecisionSendPending bool `json:"decision_send_pending,omitempty"`
+	// SendPending means a bound-session delivery was claimed locally but has not submitted its send RPC yet.
+	SendPending bool `json:"send_pending,omitempty"`
 }
 
 // RolePipelineReceiptNudge tracks the bounded, idempotent automatic reminder for a stage that stopped without a

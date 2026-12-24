@@ -27,7 +27,7 @@ func ownsDelivery(p *assistantwire.RolePipeline, op *assistantwire.RoleStageDeli
 	}
 	target := p.Delivery.Target
 	return p.Delivery.HotSwapKey == op.HotSwapKey && p.Delivery.StartKey == op.StartKey &&
-		p.Delivery.DecisionSendPending == op.DecisionSendPending && p.Delivery.WorkspaceKey == op.WorkspaceKey &&
+		p.Delivery.DecisionSendPending == op.DecisionSendPending && p.Delivery.SendPending == op.SendPending && p.Delivery.WorkspaceKey == op.WorkspaceKey &&
 		p.Delivery.WorkspaceProtocol == op.WorkspaceProtocol &&
 		p.Delivery.WorkspaceLeaseUntil.Equal(op.WorkspaceLeaseUntil) && p.Delivery.WorkspaceReadyAt.Equal(op.WorkspaceReadyAt) &&
 		p.Delivery.StartAttemptedAt.Equal(op.StartAttemptedAt) &&
@@ -181,6 +181,9 @@ func claimStageDelivery(ctx context.Context, h DeliveryHost, p *assistantwire.Ro
 		recovery.DeliveryTarget = &target
 		next.Delivery.DecisionSendPending = recovery.DecisionResume && target.SessionID != ""
 	}
+	if target.SessionID != "" && !next.Delivery.DecisionSendPending {
+		next.Delivery.SendPending = true
+	}
 	if target.SessionID == "" && from.MachineID != "" {
 		next.Delivery.StartFrom = &from
 	}
@@ -309,9 +312,9 @@ func ReconcileDelivery(ctx context.Context, h RecoveryHost, p *assistantwire.Rol
 		return nil
 	}
 	op := p.Delivery
-	if op.DecisionSendPending {
-		// A crash before the final send authorization leaves no device effect.
-		// Restore the pending recovery so it can read the bound session again.
+	if op.DecisionSendPending || op.SendPending {
+		// A crash or late gate before the final send authorization leaves no device effect.
+		// Restore the pending recovery so it can retry under the same key once unblocked.
 		return resetUnsubmittedDecisionSend(ctx, h, p, now)
 	}
 	target := op.Target
@@ -411,14 +414,25 @@ func SendStageWithKey(ctx context.Context, h DeliveryHost, p *assistantwire.Role
 // SendClaimedStage sends the stage message for a delivery claim already persisted with the document. A definite
 // refusal finishes the claim as a blocked receipt; an unknown outcome leaves the claim for ReconcileDelivery.
 func SendClaimedStage(ctx context.Context, h DeliveryHost, op *assistantwire.RoleStageDelivery, text string, unknown func(error) bool) error {
-	if op == nil || !StillClaimed(ctx, h, op) {
+	if op == nil {
 		return ErrConflict
 	}
-	if op.DecisionSendPending {
+	switch {
+	case op.DecisionSendPending:
 		var err error
 		op, err = authorizeDecisionSend(ctx, h, op, time.Now())
 		if err != nil || op == nil {
 			return err
+		}
+	case op.SendPending:
+		var err error
+		op, err = authorizeStageSend(ctx, h, op, time.Now())
+		if err != nil || op == nil {
+			return err
+		}
+	default:
+		if !StillClaimed(ctx, h, op) {
+			return ErrConflict
 		}
 	}
 	target := op.Target
@@ -452,6 +466,40 @@ func resetUnsubmittedDecisionSend(ctx context.Context, h DeliveryHost, p *assist
 	return err
 }
 
+func authorizeStageSend(ctx context.Context, h DeliveryHost, op *assistantwire.RoleStageDelivery, now time.Time) (*assistantwire.RoleStageDelivery, error) {
+	p, err := h.Load(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !h.On(ctx) || !ownsDelivery(p, op) {
+		return nil, ErrConflict
+	}
+	if settled(p) {
+		return nil, errors.Join(errRecoveryStale, resetUnsubmittedDecisionSend(ctx, h, p, now))
+	}
+	if !delivering(p) {
+		return nil, errors.Join(ErrConflict, resetUnsubmittedDecisionSend(ctx, h, p, now))
+	}
+	facts := taskFactsOf(h, ctx)
+	if deliveryBlocked(p, facts) {
+		rerr := resetUnsubmittedDecisionSend(ctx, h, p, now)
+		switch {
+		case facts.ReadFailed:
+			return nil, errors.Join(ErrTaskFactsUnavailable, rerr)
+		case taskFactsClosed(facts):
+			return nil, errors.Join(errRecoveryStale, rerr)
+		default:
+			return nil, errors.Join(ErrConflict, rerr)
+		}
+	}
+	p.Delivery.SendPending = false
+	saved, err := h.Save(ctx, p, p.Revision, now)
+	if err != nil {
+		return nil, err
+	}
+	return saved.Delivery, nil
+}
+
 func authorizeDecisionSend(ctx context.Context, h DeliveryHost, op *assistantwire.RoleStageDelivery, now time.Time) (*assistantwire.RoleStageDelivery, error) {
 	p, err := h.Load(ctx)
 	if err != nil {
@@ -481,6 +529,7 @@ func authorizeDecisionSend(ctx context.Context, h DeliveryHost, op *assistantwir
 		return nil, errors.Join(ErrConflict, err)
 	}
 	p.Delivery.DecisionSendPending = false
+	p.Delivery.SendPending = false
 	saved, err := h.Save(ctx, p, p.Revision, now)
 	if err != nil {
 		return nil, err

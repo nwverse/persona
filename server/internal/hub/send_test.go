@@ -401,6 +401,7 @@ type hubManagerCountingDevices struct {
 	*mirrorDevices
 	calls    atomic.Int32
 	failOnce atomic.Bool
+	logical  *clientoptest.LogicalFault
 	onCall   func()
 }
 
@@ -412,7 +413,7 @@ func (d *hubManagerCountingDevices) CallNode(ctx context.Context, id, method str
 }
 func (d *hubManagerCountingDevices) Request(ctx context.Context, method string, params json.RawMessage) (any, bool, error) {
 	if method == devicewire.MethodCall {
-		return clientoptest.HandleManagerDeviceCall(params, &d.calls, &d.failOnce, d.onCall)
+		return clientoptest.HandleManagerDeviceCall(params, &d.calls, &d.failOnce, d.logical, d.onCall)
 	}
 	return d.mirrorDevices.Request(ctx, method, params)
 }
@@ -425,7 +426,7 @@ func TestSendOnceRealManagerDeletionReadErrorRecoversSameKey(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	st := &hubManagerDeletionFaultStore{Store: newMemStore()}
-	devs := &hubManagerCountingDevices{mirrorDevices: mirrorOf(h), onCall: func() { st.Dispatched.Store(true) }}
+	devs := &hubManagerCountingDevices{mirrorDevices: mirrorOf(h), logical: &st.LogicalFault, onCall: func() { st.Dispatched.Store(true) }}
 	dialAssistantWithStore(t, h, srv.URL, false, st, func(o *assistant.BusOptions) { o.Devices = devs })
 	setBusNodeReady(h)
 	m := h.newManagedMachine(MachineConfig{ID: "box"})

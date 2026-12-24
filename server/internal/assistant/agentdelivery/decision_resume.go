@@ -138,7 +138,7 @@ func StartDecisionSession(ctx context.Context, machine string, params map[string
 	if !ok || !p.receipt.Resume.Required {
 		return call(ctx, machine, method, params, &reply)
 	}
-	if p.receipt.BindingPending {
+	if p.receipt.BindingPending || p.receipt.OwnershipBlocked {
 		return ErrDecisionResumePending
 	}
 	if session, _ := params["resume_session_id"].(string); session != p.receipt.ProbeSession || machine != p.receipt.ProbeMachine || params["prompt"] != nil {

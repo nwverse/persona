@@ -798,6 +798,9 @@ func Resume(ctx context.Context, host RecoverHost, todoID string, now time.Time)
 		if _, err := PrepareResume(next, now); err != nil {
 			return nil, err
 		}
+		if PersonalStage(next) && (next.Stages[next.Current].PersonalAgent == nil || !next.Stages[next.Current].PersonalAgent.Background) {
+			return nil, localizedErr(ErrConflict, lang, "assistant-role_pipeline.err_no_runner")
+		}
 		op = assistantwire.RolePipelineRecoveryOp{
 			Key: key, Action: assistantwire.RolePipelineRecoveryActionRetryStage, Revision: next.Revision,
 			At: now, Pending: true, DocCreatedAt: next.CreatedAt, EffectKey: effectKey,
@@ -880,11 +883,11 @@ func waitAsyncResumeStart(ctx context.Context, host RecoverHost, todoID string, 
 			}
 			return cur, true, nil
 		}
-		if !awaitingStageReceipt(cur, curOp) || cur.Delivery == nil || cur.Delivery.Target.SessionID != "" {
+		if !awaitingStageReceipt(cur, curOp) || cur.Delivery != nil && cur.Delivery.Target.SessionID != "" {
 			return nil, false, nil
 		}
 		if time.Now().After(deadline) {
-			return cur, true, nil
+			return nil, true, recoveryInProgressErr(lang)
 		}
 		select {
 		case <-ctx.Done():

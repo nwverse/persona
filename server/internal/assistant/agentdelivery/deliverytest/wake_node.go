@@ -150,9 +150,10 @@ func CheckStoppedWakeRestart(t *testing.T, mode, fault string, alias bool, live 
 
 // WakeFault interrupts a durable wake or answer at the selected write boundary.
 type WakeFault struct {
-	Mode string
-	Cut  atomic.Bool
-	Key  proto.ResumeIdempotencyKey
+	Mode            string
+	Cut             atomic.Bool
+	FailAfterRelink atomic.Bool
+	Key             proto.ResumeIdempotencyKey
 }
 
 func PutWakeSettings[A any](fault *WakeFault, asks map[string]*A, answer func(*A) *agentdelivery.DecisionAnswerReceipt, persist func() error) error {
@@ -161,6 +162,9 @@ func PutWakeSettings[A any](fault *WakeFault, asks map[string]*A, answer func(*A
 			continue
 		}
 		r := answer(ask)
+		if fault.FailAfterRelink.Load() && !r.TemporaryLinkedAt.IsZero() && !r.BindingPending && fault.Cut.CompareAndSwap(false, true) {
+			return agentdelivery.ErrDecisionResumePending
+		}
 		if fault.Mode == "before-rpc" && r.Resume.Key != "" && r.Resume.Submitted && !r.Resume.Ready && fault.Cut.CompareAndSwap(false, true) {
 			fault.Key = r.Resume.Key
 			if err := persist(); err != nil {

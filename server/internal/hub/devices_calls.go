@@ -160,6 +160,9 @@ func deviceError(id string, err error) error {
 	if !errors.As(err, &re) {
 		return err
 	}
+	if buswire.DeliveredUnknown(err) {
+		return err
+	}
 	switch re.Code {
 	case devicewire.CodeMachineOffline, devicewire.CodeNoDevice:
 		return rpc.NotSent(&nodeError{msg: re.Message, kind: errOffline})

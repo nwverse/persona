@@ -41,3 +41,13 @@ func NotDispatched(err error) bool {
 	re, ok := errors.AsType[*rpc.Error](err)
 	return ok && json.Unmarshal(re.Data, &data) == nil && data.NotDispatched && data.Delivered == "none"
 }
+
+// DeliveredUnknown reports whether err explicitly marks the outcome as unknown
+// (for example after a durable or device-level side effect already occurred).
+func DeliveredUnknown(err error) bool {
+	var data struct {
+		Delivered string `json:"delivered"`
+	}
+	re, ok := errors.AsType[*rpc.Error](err)
+	return ok && len(re.Data) != 0 && json.Unmarshal(re.Data, &data) == nil && data.Delivered == "unknown"
+}

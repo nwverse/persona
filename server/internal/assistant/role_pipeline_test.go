@@ -1802,13 +1802,13 @@ func TestRolePipelinePreservesAutonomousPlanBypassAcrossReadonlyRework(t *testin
 					require(t, err == nil, "stage %d: %v", receipt.StageIndex, err)
 				}
 				if store.failBindings.Store(tc.fail); path == "rework" {
-					s.dispatchRoleStage(ctx, todoNow(s, todo.ID), mustRolePipeline(t, s, todo.ID))
-				} else if _, err = s.resumeRolePipeline(ctx, todo.ID, time.Now()); !tc.refused {
+					err = s.dispatchRoleStage(ctx, todoNow(s, todo.ID), mustRolePipeline(t, s, todo.ID))
+				} else if _, err = rolepipeline.Resume(ctx, s.rolePipelineRouteHost(), todo.ID, time.Now()); !tc.refused {
 					require(t, err == nil, "resume: %v", err)
 				}
 				if tc.refused {
 					p := mustRolePipeline(t, s, todo.ID)
-					require(t, len(startsOf(f)) == 0 && p.State == assistantwire.RolePipelineNeedsUser, "%s with starts %+v", p.State, startsOf(f))
+					require(t, len(startsOf(f)) == 0 && (p.State == assistantwire.RolePipelineNeedsUser || tc.fail && err != nil), "%s err=%v with starts %+v", p.State, err, startsOf(f))
 					return
 				}
 				waitFor(t, "next writer", func() bool { return len(startsOf(f)) == 1 })

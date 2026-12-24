@@ -59,7 +59,13 @@ func TestFinishLogicalError(t *testing.T) {
 		Data:    json.RawMessage(`{"delivered":"none","not_dispatched":true}`),
 	})
 	afterSideEffect := FinishLogicalError(nested, false, true)
-	if errors.Is(afterSideEffect, rpc.ErrNotSent) || buswire.NotDispatched(afterSideEffect) || buswire.NotDispatched(DispatchError(t.Context(), afterSideEffect)) {
+	if errors.Is(afterSideEffect, rpc.ErrNotSent) || buswire.NotDispatched(afterSideEffect) || buswire.NotDispatched(DispatchError(t.Context(), afterSideEffect)) || !buswire.DeliveredUnknown(afterSideEffect) {
 		t.Fatalf("nested not_dispatched after side effect must stay unknown: %v", afterSideEffect)
+	}
+	for _, code := range []string{devicewire.CodeMachineOffline, devicewire.CodeNodeReconnecting, devicewire.CodeNoDevice} {
+		afterRestore := FinishLogicalError(&rpc.Error{Code: code, Message: code}, true, true)
+		if errors.Is(afterRestore, rpc.ErrNotSent) || buswire.NotDispatched(afterRestore) || !buswire.DeliveredUnknown(afterRestore) {
+			t.Fatalf("%s after side effect must encode delivered:unknown, got %v", code, afterRestore)
+		}
 	}
 }

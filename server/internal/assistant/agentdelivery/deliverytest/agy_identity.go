@@ -23,7 +23,7 @@ type AGYDecisionFixture struct {
 	Receipt            func() *agentdelivery.DecisionAnswerReceipt
 	Blocked            func() bool
 	Restart            func()
-	WakeReceiptLost    func() bool
+	Fault              *WakeFault
 	SupervisorAnswer   func(*testing.T)
 	SetLink            func(*testing.T, string, bool)
 	LinkState          func(string) (time.Time, bool)
@@ -69,7 +69,7 @@ func CheckAGYDecisionIdentity(t *testing.T, setup func(*testing.T, string) AGYDe
 		h.List(stopped)
 		wire := InstallWakeNode(t, machine, live, false, "wake", nil, h.OnWake, h.OnNode, func(s proto.Session) { h.List(s) })
 		check(t, h, http.StatusAccepted, true)
-		if !h.WakeReceiptLost() || wire.Calls.Load() != 1 || wire.Wakes.Load() != 1 || wire.Sends.Load() != 0 {
+		if !h.Fault.Cut.Load() || wire.Calls.Load() != 1 || wire.Wakes.Load() != 1 || wire.Sends.Load() != 0 {
 			t.Fatalf("before restart: wake RPCs=%d launches=%d sends=%d", wire.Calls.Load(), wire.Wakes.Load(), wire.Sends.Load())
 		}
 		h.Restart()
@@ -312,7 +312,7 @@ func CheckAGYDecisionIdentity(t *testing.T, setup func(*testing.T, string) AGYDe
 		if r := h.Receipt(); !r.ProbeLinkedAt.Equal(newAt.Truncate(time.Microsecond)) || r.BindingPending {
 			t.Fatalf("controlled relink persisted stale generation: receipt=%+v newAt=%v", r, newAt)
 		}
-		if !h.WakeReceiptLost() || wire.Calls.Load() != 1 || wire.Wakes.Load() != 1 || wire.Sends.Load() != 0 {
+		if !h.Fault.Cut.Load() || wire.Calls.Load() != 1 || wire.Wakes.Load() != 1 || wire.Sends.Load() != 0 {
 			t.Fatalf("before restart: wake RPCs=%d launches=%d sends=%d", wire.Calls.Load(), wire.Wakes.Load(), wire.Sends.Load())
 		}
 		h.Restart()
@@ -658,6 +658,159 @@ func CheckAGYDecisionIdentity(t *testing.T, setup func(*testing.T, string) AGYDe
 			}
 		}
 	})
+	// Round-14 P1-2: Crash window after relink DB commit and before post-relink probe/refusal receipt commit
+	// must still clean up the temporary seat on restart refusal handback.
+	t.Run("released-agy-controlled-relink/crash-after-relink-before-probe-receipt", func(t *testing.T) {
+		h := setup(t, pane)
+		oldAt, _ := h.LinkState(pane)
+		h.SetLink(t, pane, false)
+		stopped := row(entityA, pane)
+		stopped.Status, stopped.State = proto.StatusOffline, ""
+		stopped.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopIdle}
+		h.List(stopped)
+		effects := noAGYEffects(t, h)
+		h.Fault.FailAfterRelink.Store(true)
+		if code, body := h.Answer(); code != http.StatusAccepted {
+			t.Fatalf("crash-window controlled relink status = %d: %s", code, body)
+		}
+		if !h.Fault.Cut.Load() {
+			t.Fatal("expected simulated crash after relink before post-relink probe receipt")
+		}
+		h.Fault.FailAfterRelink.Store(false)
+		h.Restart()
+		relinkedAt, active := h.LinkState(pane)
+		r := h.Receipt()
+		if !active || relinkedAt.IsZero() || relinkedAt.Truncate(time.Microsecond).Equal(oldAt.Truncate(time.Microsecond)) {
+			t.Fatalf("relinked seat must be active across simulated crash: active=%v at=%v old=%v", active, relinkedAt, oldAt)
+		}
+		if r == nil || !r.BindingPending || !r.ProbeLinkedAt.Equal(oldAt.Truncate(time.Microsecond)) ||
+			!r.TemporaryLinkedAt.Equal(relinkedAt.Truncate(time.Microsecond)) || effects.Load() != 0 {
+			t.Fatalf("pre-relink durable intent missing across crash: receipt=%+v effects=%d", r, effects.Load())
+		}
+		refused := row(entityA, pane)
+		refused.Status, refused.State = proto.StatusOffline, ""
+		refused.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopUser}
+		h.List(refused)
+		for range 2 {
+			if err := h.Retry(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := h.Receipt()
+		if got == nil || got.Delivery != "none" || !got.TemporaryLinkedAt.IsZero() || effects.Load() != 0 {
+			t.Fatalf("post-crash refusal handback failed: %+v effects=%d", got, effects.Load())
+		}
+		if _, stillActive := h.LinkState(pane); stillActive {
+			t.Fatal("temporary relinked seat stayed active after post-crash refusal handback")
+		}
+		h.Restart()
+		if _, stillActive := h.LinkState(pane); stillActive {
+			t.Fatal("temporary relinked seat stayed active in Postgres after second restart")
+		}
+		if msgs := h.SupervisorMessages(); len(msgs) != 1 || !strings.Contains(msgs[0], got.Answer) {
+			t.Fatalf("supervisor didn't receive post-crash handback once: %v", msgs)
+		}
+	})
+	// Round-14 P1-3 & P1-4: Reverse claim (original task native UUID -> other task claims pane) and pane switch
+	// block all writes/wakes/sends, persist original target + OwnershipBlocked on first conflict, and never re-route
+	// or hand back to supervisor across two real restarts.
+	const pane2 = "agy-w2-p2"
+	for _, tc := range []struct {
+		name     string
+		origAddr string
+		otherKey string
+		released bool
+		live     bool
+		rowFn    func() proto.Session
+	}{
+		{
+			name: "reverse-claim-native-uuid-to-pane-relink", origAddr: entityA, otherKey: pane2, released: true,
+			rowFn: func() proto.Session {
+				s := row(pane2, entityA)
+				s.Status, s.State = proto.StatusOffline, ""
+				s.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopIdle}
+				return s
+			},
+		},
+		{
+			name: "reverse-claim-native-uuid-to-pane-live", origAddr: entityA, otherKey: pane2, live: true,
+			rowFn: func() proto.Session {
+				s := row(pane2, entityA)
+				s.Status, s.State = proto.StatusWorking, proto.StateWorking
+				return s
+			},
+		},
+		{
+			name: "pane-switch-other-claims-new-pane-relink", origAddr: pane, otherKey: pane2, released: true,
+			rowFn: func() proto.Session {
+				s := row(pane2, entityA)
+				s.SetAliases([]string{entityA, pane})
+				s.Status, s.State = proto.StatusOffline, ""
+				s.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopIdle}
+				return s
+			},
+		},
+		{
+			name: "pane-switch-other-claims-new-pane-live", origAddr: pane, otherKey: pane2, live: true,
+			rowFn: func() proto.Session {
+				s := row(pane2, entityA)
+				s.SetAliases([]string{entityA, pane})
+				s.Status, s.State = proto.StatusWorking, proto.StateWorking
+				return s
+			},
+		},
+	} {
+		t.Run("bidirectional-alias-and-restart-block/"+tc.name, func(t *testing.T) {
+			h := setup(t, tc.origAddr)
+			origAt, _ := h.LinkState(tc.origAddr)
+			if tc.released {
+				h.SetLink(t, tc.origAddr, false)
+			}
+			time.Sleep(2 * time.Millisecond)
+			other := h.OtherTask(t)
+			h.SetTaskLink(t, other, tc.otherKey, true)
+			h.List(tc.rowFn())
+			effects := noAGYEffects(t, h)
+			if code, body := h.Answer(); code != http.StatusAccepted {
+				t.Fatalf("first answer on cross-task alias conflict = HTTP %d: %s", code, body)
+			}
+			first := h.Receipt()
+			if first == nil || first.ProbeID == "" || !first.OwnershipBlocked || first.ProbeSession != tc.origAddr ||
+				!first.ProbeLinkedAt.Equal(origAt.Truncate(time.Microsecond)) || !first.NeedsReconcile {
+				t.Fatalf("first conflict must durably pin original target and OwnershipBlocked: %+v", first)
+			}
+			if tc.released {
+				if _, active := h.LinkState(tc.origAddr); active {
+					t.Fatal("cross-task alias conflict must not relink original task")
+				}
+			}
+			if effects.Load() != 0 || len(h.SupervisorMessages()) != 0 {
+				t.Fatalf("first conflict contacted node (%d) or supervisor (%v)", effects.Load(), h.SupervisorMessages())
+			}
+			// Two real restarts (even if other task releases and a new unrelated worker appears on original task):
+			// blocked receipt must never fall back to generic first-time routing, send, wake, or hand back.
+			h.SetTaskLink(t, other, tc.otherKey, false)
+			for restart := 1; restart <= 2; restart++ {
+				h.Restart()
+				if restart == 2 {
+					h.SetLink(t, entityB, true)
+					peerB := row(entityB, "")
+					peerB.Status, peerB.State = proto.StatusWorking, proto.StateWorking
+					h.List(peerB)
+				}
+				if err := h.Retry(); err != nil {
+					t.Fatalf("restart %d retry: %v", restart, err)
+				}
+				got := h.Receipt()
+				if got == nil || !got.OwnershipBlocked || got.ProbeID != first.ProbeID || got.Delivery != "pending" {
+					t.Fatalf("restart %d mutated blocked receipt: %+v (want %+v)", restart, got, first)
+				}
+				if effects.Load() != 0 || len(h.SupervisorMessages()) != 0 {
+					t.Fatalf("restart %d sent RPC (%d) or handed back to supervisor (%v)", restart, effects.Load(), h.SupervisorMessages())
+				}
+			}
+		})
+	}
 
 }
 

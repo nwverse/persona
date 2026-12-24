@@ -35,6 +35,7 @@ type decisionAnswerReceipt struct {
 	ProbeID               string                     `json:"probe_id,omitempty"`
 	ProbePhase            proto.SessionDeliveryState `json:"probe_phase,omitempty"`
 	BindingPending        bool                       `json:"binding_pending,omitempty"`
+	OwnershipBlocked      bool                       `json:"ownership_blocked,omitempty"`
 	ProbeLinkedAt         time.Time                  `json:"probe_linked_at,omitzero"`
 	TemporaryLinkedAt     time.Time                  `json:"temporary_linked_at,omitzero"`
 	Resume                decisionResume             `json:"resume,omitzero"`
@@ -117,19 +118,41 @@ func prepareDecisionProbe(ctx context.Context, machine, session, msgID string, e
 		return errors.New("decision relay is missing its target or message ID")
 	}
 	r := p.receipt
+	if r.OwnershipBlocked {
+		return ErrDecisionResumePending
+	}
 	link, _ := ctx.Value(decisionLinkKey{}).(decisionLink)
 	agy := IsAGYDecisionAddress(session)
-	if p.retry && r.Resume.Required && !agy && !resume {
+	alreadyBound := p.retry || r.ProbeID != ""
+	if alreadyBound && r.Resume.Required && !agy && !resume {
 		entity = wireids.SessionID(r.recipientEntity())
 	}
-	ready := entity != "" && (!agy || link.confirms(ctx, machine, session, string(entity)))
-	if p.retry {
+	owned := !agy || link.owned(ctx, string(entity))
+	ready := owned && entity != "" && (!agy || link.confirms(ctx, machine, session, string(entity)))
+	if alreadyBound {
 		if r.HandbackPending() || r.phase() == proto.SessionDeliveryDelivered || r.phase() == proto.SessionDeliveryQueued ||
 			machine != r.ProbeMachine || session != r.ProbeSession || msgID != r.ProbeID ||
 			resume && !r.Resume.Required {
 			return errors.New("decision relay target changed")
 		}
+		if !owned {
+			if !r.Resume.Submitted && !r.Resume.Ready {
+				blocked := *r
+				blocked.BindingPending, blocked.OwnershipBlocked = true, true
+				if err := p.commit(blocked); err != nil {
+					return err
+				}
+			}
+			return ErrDecisionResumePending
+		}
 		if !r.checkLink(ctx) || !ready || string(entity) != r.originalEntity() {
+			if r.BindingPending && !r.TemporaryLinkedAt.IsZero() && link.linkedAt.Equal(r.TemporaryLinkedAt) && !r.ProbeLinkedAt.Equal(r.TemporaryLinkedAt) {
+				bound := *r
+				bound.ProbeLinkedAt = r.TemporaryLinkedAt
+				if err := p.commit(bound); err != nil {
+					return err
+				}
+			}
 			return ErrDecisionResumePending
 		}
 		if !r.BindingPending {
@@ -139,6 +162,9 @@ func prepareDecisionProbe(ctx context.Context, machine, session, msgID string, e
 		// observed before the first submission and in the same link generation.
 		bound := *r
 		bound.BindingPending = false
+		if !link.linkedAt.IsZero() && r.MatchesLink(link.linkedAt) {
+			bound.ProbeLinkedAt = link.linkedAt
+		}
 		if bound.TemporaryLinkedAt.IsZero() && !link.temporaryLinkedAt.IsZero() && link.temporaryLinkedAt.Equal(link.linkedAt) {
 			bound.TemporaryLinkedAt = link.temporaryLinkedAt
 		}
@@ -148,7 +174,7 @@ func prepareDecisionProbe(ctx context.Context, machine, session, msgID string, e
 	intent.ProbeMachine, intent.ProbeSession, intent.ProbeID = machine, session, msgID
 	intent.Resume.Required, intent.Resume.Entity = resume, entity
 	intent.ProbePhase, intent.NeedsReconcile = proto.SessionDeliveryPrepared, true
-	intent.BindingPending, intent.ProbeLinkedAt = !ready, link.linkedAt
+	intent.BindingPending, intent.OwnershipBlocked, intent.ProbeLinkedAt = !ready, !owned, link.linkedAt
 	if !link.temporaryLinkedAt.IsZero() && link.temporaryLinkedAt.Equal(link.linkedAt) {
 		intent.TemporaryLinkedAt = link.temporaryLinkedAt
 	}
@@ -323,7 +349,7 @@ func (r *decisionAnswerReceipt) SameAttempt(prev *DecisionAnswerReceipt) bool {
 	if !r.DecisionAskedAt.Equal(prev.DecisionAskedAt) || r.GuardedRetry != prev.GuardedRetry || r.HandbackReason != prev.HandbackReason || r.Resume != prev.Resume ||
 		r.Choice != prev.Choice || r.Delivery != prev.Delivery || r.DecisionBlock != prev.DecisionBlock ||
 		r.PipelineResumePending != prev.PipelineResumePending || r.ProbeID != prev.ProbeID || r.ProbePhase != prev.ProbePhase ||
-		r.ProbeMachine != prev.ProbeMachine || r.ProbeSession != prev.ProbeSession || r.BindingPending != prev.BindingPending || !r.ProbeLinkedAt.Equal(prev.ProbeLinkedAt) || !r.TemporaryLinkedAt.Equal(prev.TemporaryLinkedAt) || !r.UpdatedAt.Equal(prev.UpdatedAt) {
+		r.ProbeMachine != prev.ProbeMachine || r.ProbeSession != prev.ProbeSession || r.BindingPending != prev.BindingPending || r.OwnershipBlocked != prev.OwnershipBlocked || !r.ProbeLinkedAt.Equal(prev.ProbeLinkedAt) || !r.TemporaryLinkedAt.Equal(prev.TemporaryLinkedAt) || !r.UpdatedAt.Equal(prev.UpdatedAt) {
 		return false
 	}
 	if prev.Observed != nil || r.Observed != nil {
@@ -347,7 +373,7 @@ func (r *decisionAnswerReceipt) CanFinish(next *decisionAnswerReceipt) bool {
 	}
 	return r.Delivery == Verifying && next != nil && r.Observed != nil && next.Observed != nil && r.Observed.ID == next.Observed.ID &&
 		r.ProbePhase == next.ProbePhase && r.ProbeMachine == next.ProbeMachine && r.ProbeSession == next.ProbeSession && r.ProbeID == next.ProbeID &&
-		r.BindingPending == next.BindingPending && r.Resume.Entity == next.Resume.Entity && r.ProbeLinkedAt.Equal(next.ProbeLinkedAt) && r.TemporaryLinkedAt.Equal(next.TemporaryLinkedAt)
+		r.BindingPending == next.BindingPending && r.OwnershipBlocked == next.OwnershipBlocked && r.Resume.Entity == next.Resume.Entity && r.ProbeLinkedAt.Equal(next.ProbeLinkedAt) && r.TemporaryLinkedAt.Equal(next.TemporaryLinkedAt)
 }
 
 // AnsweredAt preserves the original owner action even when its ledger entry
@@ -478,7 +504,7 @@ func (r *decisionAnswerReceipt) ConfirmLegacy(ctx context.Context, machine, sess
 // A prepared receipt is itself proof of no submission. The node legitimately
 // has no record of a send interrupted before the submission transition.
 func (r decisionAnswerReceipt) Observation(ctx context.Context, call func(context.Context, string, string, any, any) error) (confirmed, retry bool) {
-	if r.HandbackPending() {
+	if r.HandbackPending() || r.OwnershipBlocked {
 		return false, false
 	}
 	if !r.NeedsReconcile {
@@ -540,7 +566,7 @@ func (r decisionAnswerReceipt) OriginalTarget(agents []proto.Session) (proto.Ses
 }
 
 func (r decisionAnswerReceipt) RequiresRecipientCheck() bool {
-	return r.Resume.Required || r.Resume.Entity != "" || IsAGYDecisionAddress(r.ProbeSession)
+	return !r.OwnershipBlocked && (r.Resume.Required || r.Resume.Entity != "" || IsAGYDecisionAddress(r.ProbeSession))
 }
 
 // DecisionEntity returns the native conversation ID even when a pane is the
@@ -633,7 +659,7 @@ func SendTaskMessageWithReceipt(ctx context.Context, machine, method string, par
 		}
 		return call(ctx, machine, method, params, reply)
 	}
-	if p.receipt.BindingPending {
+	if p.receipt.BindingPending || p.receipt.OwnershipBlocked {
 		return ErrDecisionResumePending
 	}
 	if r := p.receipt; r.Resume.Required || r.Resume.Entity != "" {

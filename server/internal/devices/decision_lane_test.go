@@ -1,4 +1,4 @@
-package devices
+package devices_test
 
 import (
 	"context"
@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -27,18 +28,18 @@ func TestDecisionResumeLaneTimeoutAcrossOldNodeReconnect(t *testing.T) {
 }
 
 func checkDecisionResumeLaneTimeout(t *testing.T, relay, queued bool) {
-	h := startLaneTestHarness(t)
-	pushSessions(t, h.m, proto.Session{SessionID: "worker", Status: proto.StatusDone})
+	h := devices.StartLaneTestHarness(t)
+	h.PushSessions(t, proto.Session{SessionID: "worker", Status: proto.StatusDone})
 	var writes, legacy, answers atomic.Int32
 	entered, release := make(chan struct{}), make(chan struct{})
 	if queued {
-		h.on("session.send", func(context.Context, json.RawMessage) (any, error) {
+		h.On("session.send", func(context.Context, json.RawMessage) (any, error) {
 			close(entered)
 			<-release
 			return proto.SessionSendReceipt{OK: true}, nil
 		})
 	}
-	h.on(devicewire.MethodResumeSessionOnce, func(context.Context, json.RawMessage) (any, error) {
+	h.On(devicewire.MethodResumeSessionOnce, func(context.Context, json.RawMessage) (any, error) {
 		writes.Add(1)
 		if !queued {
 			close(entered)
@@ -48,7 +49,7 @@ func checkDecisionResumeLaneTimeout(t *testing.T, relay, queued bool) {
 	})
 	var prior <-chan error
 	if queued {
-		prior = h.callAsync(t.Context(), "session.send", `{"session_id":"worker","text":"previous"}`)
+		prior = h.CallAsync(t.Context(), "session.send", `{"session_id":"worker","text":"previous"}`)
 		select {
 		case <-entered:
 		case <-time.After(3 * time.Second):
@@ -72,12 +73,12 @@ func checkDecisionResumeLaneTimeout(t *testing.T, relay, queued bool) {
 		}
 		var reply json.RawMessage
 		if relay {
-			reply, err = h.d.Call(ctx, devicewire.NodeCall{MachineID: machine, Method: method, Params: raw})
+			reply, err = h.Devices().Call(ctx, devicewire.NodeCall{MachineID: machine, Method: method, Params: raw})
 			if buswire.NotDispatched(err) {
 				err = rpc.NotSent(err)
 			}
 		} else {
-			reply, err = h.d.CallNode(ctx, machine, method, raw)
+			reply, err = h.Devices().CallNode(ctx, machine, method, raw)
 		}
 		if err != nil {
 			return err
@@ -93,7 +94,7 @@ func checkDecisionResumeLaneTimeout(t *testing.T, relay, queued bool) {
 	done := make(chan error, 1)
 	go func() { done <- wake(wait) }()
 	if queued {
-		h.waitQueue(t, "worker", sessionLaneLifecycle, 1)
+		h.WaitLifecycleQueue(t, "worker", 1)
 	} else {
 		select {
 		case <-entered:
@@ -117,10 +118,10 @@ func checkDecisionResumeLaneTimeout(t *testing.T, relay, queued bool) {
 	}
 	// Reconnect to a node which has no keyed resume method. Only a proven
 	// unwritten first attempt can now use the ordinary resume RPC.
-	h = startLaneTestHarness(t)
+	h = devices.StartLaneTestHarness(t)
 	var handshakes atomic.Int32
 	original := saved.Resume.Key
-	h.on(devicewire.MethodResumeSessionOnce, func(_ context.Context, raw json.RawMessage) (any, error) {
+	h.On(devicewire.MethodResumeSessionOnce, func(_ context.Context, raw json.RawMessage) (any, error) {
 		handshakes.Add(1)
 		var p struct {
 			Key proto.ResumeIdempotencyKey `json:"resume_key"`
@@ -130,7 +131,7 @@ func checkDecisionResumeLaneTimeout(t *testing.T, relay, queued bool) {
 		}
 		return nil, &rpc.Error{Message: "unknown method " + devicewire.MethodResumeSessionOnce}
 	})
-	h.on(assistantwire.DeviceSessionStart, func(_ context.Context, raw json.RawMessage) (any, error) {
+	h.On(assistantwire.DeviceSessionStart, func(_ context.Context, raw json.RawMessage) (any, error) {
 		legacy.Add(1)
 		var p map[string]any
 		if json.Unmarshal(raw, &p) != nil || p["resume_session_id"] != "worker" || p["resume_key"] != nil || p["prompt"] != nil {
@@ -138,7 +139,7 @@ func checkDecisionResumeLaneTimeout(t *testing.T, relay, queued bool) {
 		}
 		return map[string]any{"session": proto.Session{SessionID: "worker"}}, nil
 	})
-	h.on(assistantwire.DeviceSessionSend, func(_ context.Context, raw json.RawMessage) (any, error) {
+	h.On(assistantwire.DeviceSessionSend, func(_ context.Context, raw json.RawMessage) (any, error) {
 		var p map[string]any
 		if json.Unmarshal(raw, &p) != nil || p["client_msg_id"] != "answer-key" || p["session_id"] != "worker" {
 			t.Errorf("answer identity %s", raw)
@@ -167,10 +168,10 @@ func checkDecisionResumeLaneTimeout(t *testing.T, relay, queued bool) {
 }
 
 func TestSessionWritePreflightCoversKeyedAndFollowupMethods(t *testing.T) {
-	d := New(Options{Hub: &fakeHost{}, Store: newMemStore()})
+	d := devices.NewPreflightTestDevices()
 	for _, method := range []string{assistantwire.DeviceSessionSend, devicewire.MethodResumeSessionOnce, devicewire.MethodStartBackendSession, assistantwire.DeviceAssistantAnswerAgain, assistantwire.DeviceAssistantResumeTurn} {
 		t.Run(method, func(t *testing.T) {
-			if _, err := d.CallNode(t.Context(), "absent", method, nil); !errors.Is(err, ErrNoMachine) || !errors.Is(err, rpc.ErrNotSent) {
+			if _, err := d.CallNode(t.Context(), "absent", method, nil); !errors.Is(err, devices.ErrNoMachine) || !errors.Is(err, rpc.ErrNotSent) {
 				t.Fatalf("local preflight: %v", err)
 			}
 			_, err := d.Call(t.Context(), devicewire.NodeCall{MachineID: "absent", Method: method})

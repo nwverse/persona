@@ -498,10 +498,10 @@ func TestRecordedDecisionAGYIdentityAcrossRestart(t *testing.T) {
 				out := answerAsk(s, todo.ID, map[string]string{})
 				return out.Code, out.Body.String()
 			},
-			Receipt:         func() *decisionAnswerReceipt { return askOf(s, todo.ID).Answer },
-			Blocked:         func() bool { return mustRolePipeline(t, s, todo.ID).State == assistantwire.RolePipelineNeedsUser },
-			Restart:         func() { s = newServiceOn(t, f, database); setCollaborationRoles(t, s, true) },
-			WakeReceiptLost: store.Cut.Load,
+			Receipt: func() *decisionAnswerReceipt { return askOf(s, todo.ID).Answer },
+			Blocked: func() bool { return mustRolePipeline(t, s, todo.ID).State == assistantwire.RolePipelineNeedsUser },
+			Restart: func() { s = newServiceOn(t, f, database); setCollaborationRoles(t, s, true) },
+			Fault:   &store.WakeFault,
 			SupervisorAnswer: func(t *testing.T) {
 				deliveredSupervisorChoice(t, s, supervisorRef(), askOf(s, todo.ID).Options[1].Label, "agy-pending-answer")
 			},

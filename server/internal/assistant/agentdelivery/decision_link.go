@@ -21,12 +21,12 @@ type decisionLinkKey struct{}
 type decisionLink struct {
 	linkedAt          time.Time
 	temporaryLinkedAt time.Time
-	current           func(entity string) bool
+	current           func(ctx context.Context, entity string) bool
 	list              func(context.Context, string) []proto.Session
 }
 
 // WithDecisionLink supplies the active membership and authoritative session inventory for a linked address.
-func WithDecisionLink(ctx context.Context, at time.Time, current func(string) bool, list func(context.Context, string) []proto.Session) context.Context {
+func WithDecisionLink(ctx context.Context, at time.Time, current func(context.Context, string) bool, list func(context.Context, string) []proto.Session) context.Context {
 	return context.WithValue(ctx, decisionLinkKey{}, decisionLink{linkedAt: at.Truncate(time.Microsecond), current: current, list: list})
 }
 
@@ -43,10 +43,14 @@ func WithTemporaryDecisionLink(ctx context.Context, at time.Time) context.Contex
 func IsAGYDecisionAddress(id string) bool { return strings.HasPrefix(id, "agy-") }
 
 func (r decisionAnswerReceipt) MatchesLink(at time.Time) bool {
+	t := at.Truncate(time.Microsecond)
+	if !r.TemporaryLinkedAt.IsZero() && r.TemporaryLinkedAt.Equal(t) {
+		return true
+	}
 	if r.ProbeLinkedAt.IsZero() {
 		return !r.BindingPending // old unbound receipts cannot establish ownership of a recycled address
 	}
-	return r.ProbeLinkedAt.Equal(at.Truncate(time.Microsecond))
+	return r.ProbeLinkedAt.Equal(t)
 }
 
 func (r decisionAnswerReceipt) originalEntity() string {
@@ -79,15 +83,19 @@ func (r decisionAnswerReceipt) checkLink(ctx context.Context) bool {
 		return true
 	}
 	link, ok := ctx.Value(decisionLinkKey{}).(decisionLink)
-	return ok && r.MatchesLink(link.linkedAt) && link.current(r.originalEntity())
+	return ok && r.MatchesLink(link.linkedAt) && link.owned(ctx, r.originalEntity())
+}
+
+func (link decisionLink) owned(ctx context.Context, entity string) bool {
+	return !link.linkedAt.IsZero() && link.current != nil && link.current(ctx, entity)
 }
 
 func (link decisionLink) confirms(ctx context.Context, machine, address, entity string) bool {
-	if entity == "" || link.linkedAt.IsZero() || !link.current(entity) {
+	if entity == "" || !link.owned(ctx, entity) {
 		return false
 	}
 	_, ok := OriginalDecisionSession(link.list(ctx, machine), machine, address, entity)
-	return ok && link.current(entity)
+	return ok && link.owned(ctx, entity)
 }
 
 // RetryTarget can present an unbound stopped address to local preflight. It
@@ -191,7 +199,21 @@ func SendKey(id string, askedAt time.Time) string {
 // is still pending on link generation linkedAt and must not have that link rolled back.
 func DecisionProbeRetainsLink(ctx context.Context, linkedAt time.Time) bool {
 	p, ok := ctx.Value(probeKey{}).(decisionProbe)
-	return ok && p.receipt != nil && p.receipt.ProbeID != "" && !p.receipt.HandbackPending() && p.receipt.MatchesLink(linkedAt)
+	return ok && p.receipt != nil && p.receipt.ProbeID != "" && !p.receipt.HandbackPending() && !p.receipt.OwnershipBlocked && p.receipt.MatchesLink(linkedAt)
+}
+
+// NextTemporaryLinkTime picks a microsecond-truncated relink timestamp strictly newer than prior link timestamps.
+func NextTemporaryLinkTime(now, linkedAt time.Time, releasedAt *time.Time) time.Time {
+	t := now.UTC().Truncate(time.Microsecond)
+	if base := linkedAt.Truncate(time.Microsecond); !t.After(base) {
+		t = base.Add(time.Microsecond)
+	}
+	if releasedAt != nil {
+		if rel := releasedAt.Truncate(time.Microsecond); !t.After(rel) {
+			t = rel.Add(time.Microsecond)
+		}
+	}
+	return t
 }
 
 func sameOptLinkTime(a, b *time.Time) bool {
@@ -218,18 +240,67 @@ func HasExactLinkGeneration[T any](links []T, mid, sid string, wantLinkedAt time
 	return false
 }
 
-func sameDecisionSession(session, sid, entity string) bool {
-	return session == sid || entity != "" && session == entity
+// DecisionEntityAddresses resolves every known address (sid, entity, extra aliases, and the authoritative
+// inventory row's SessionID and Aliases) representing the same AGY entity on machine.
+func DecisionEntityAddresses(agents []proto.Session, machine, sid, entity string, extra ...string) []string {
+	addrs := make([]string, 0, 4+len(extra))
+	add := func(id string) {
+		if id != "" && !slices.Contains(addrs, id) {
+			addrs = append(addrs, id)
+		}
+	}
+	add(sid)
+	add(entity)
+	for _, id := range extra {
+		add(id)
+	}
+	agy := IsAGYDecisionAddress(sid) || IsAGYDecisionAddress(entity)
+	for _, id := range extra {
+		agy = agy || IsAGYDecisionAddress(id)
+	}
+	if !agy {
+		return addrs
+	}
+	for range 2 {
+		before := len(addrs)
+		for _, row := range agents {
+			if row.MachineID != machine || row.IsSubagent || row.IsDeleted() {
+				continue
+			}
+			rowEntity := DecisionEntity(row)
+			matched := slices.Contains(addrs, row.SessionID) || rowEntity != "" && slices.Contains(addrs, rowEntity)
+			if !matched {
+				for _, alias := range row.Aliases() {
+					if slices.Contains(addrs, alias) {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				continue
+			}
+			add(row.SessionID)
+			add(rowEntity)
+			for _, alias := range row.Aliases() {
+				add(alias)
+			}
+		}
+		if len(addrs) == before {
+			break
+		}
+	}
+	return addrs
 }
 
 // HasActiveOrNewerEntityLink reports whether links holds an active open-task link or a newer link/release
-// generation for either sid or entity on machine mid.
-func HasActiveOrNewerEntityLink[T any](links []T, open bool, mid, sid, entity string, wantLinkedAt time.Time, wantReleasedAt *time.Time,
+// generation for any address in addrs (excluding skipSid) on machine mid.
+func HasActiveOrNewerEntityLink[T any](links []T, open bool, mid string, addrs []string, skipSid string, wantLinkedAt time.Time, wantReleasedAt *time.Time,
 	meta func(T) (machine, session string, linkedAt time.Time, releasedAt, dismissedAt *time.Time)) bool {
 	wantAt := wantLinkedAt.Truncate(time.Microsecond)
 	for _, item := range links {
 		m, s, at, rel, dis := meta(item)
-		if m != mid || !sameDecisionSession(s, sid, entity) {
+		if m != mid || s == skipSid || !slices.Contains(addrs, s) {
 			continue
 		}
 		if open && rel == nil && dis == nil {
@@ -265,8 +336,8 @@ func NewObservedReceipt(row *db.TodoDecisionRow, option, text string, askedAt ti
 
 // VerifyRelinkGeneration verifies under the write lock that the target task is still open,
 // still holds the exact released link generation read before lock, and no other task owns or has a newer generation
-// for either (mid, sid) or its native entity (mid, entity).
-func VerifyRelinkGeneration[T any](mid, sid, entity, wantMid, wantSid string, curExists, curDone bool, curLinks []T,
+// for any address (pane, native UUID, or alias) in addrs.
+func VerifyRelinkGeneration[T any](mid, sid string, addrs []string, wantMid, wantSid string, curExists, curDone bool, curLinks []T,
 	wantLinkedAt time.Time, wantReleasedAt, wantDismissedAt *time.Time,
 	otherTasks func(visit func(open bool, links []T) bool),
 	meta func(T) (string, string, time.Time, *time.Time, *time.Time)) error {
@@ -282,12 +353,12 @@ func VerifyRelinkGeneration[T any](mid, sid, entity, wantMid, wantSid string, cu
 	if !HasExactLinkGeneration(curLinks, mid, sid, wantLinkedAt, wantReleasedAt, wantDismissedAt, meta) {
 		return ErrDecisionResumePending
 	}
-	if entity != "" && entity != sid && HasActiveOrNewerEntityLink(curLinks, true, mid, entity, "", wantLinkedAt, wantReleasedAt, meta) {
+	if HasActiveOrNewerEntityLink(curLinks, true, mid, addrs, sid, wantLinkedAt, wantReleasedAt, meta) {
 		return ErrDecisionResumePending
 	}
 	claimed := false
 	otherTasks(func(open bool, links []T) bool {
-		if HasActiveOrNewerEntityLink(links, open, mid, sid, entity, wantLinkedAt, wantReleasedAt, meta) {
+		if HasActiveOrNewerEntityLink(links, open, mid, addrs, "", wantLinkedAt, wantReleasedAt, meta) {
 			claimed = true
 			return false
 		}
@@ -299,20 +370,41 @@ func VerifyRelinkGeneration[T any](mid, sid, entity, wantMid, wantSid string, cu
 	return nil
 }
 
-// VerifyDecisionEntityOwned verifies that the open task still owns (mid, sid) at wantLinkedAt and no other task
-// actively owns or has a newer generation for either (mid, sid) or its native entity (mid, entity).
-func VerifyDecisionEntityOwned[T any](mid, sid, entity string, wantLinkedAt time.Time, curOpen bool, curLinks []T,
+// VerifyDecisionEntityOwned verifies that the open task still owns (mid, sid) at wantLinkedAt (or at an
+// in-flight pre-relink generation tempLinkedAt) and no other task actively owns or has a newer generation
+// for any address (pane, native UUID, or alias) in addrs.
+func VerifyDecisionEntityOwned[T any](mid, sid string, addrs []string, wantLinkedAt time.Time, curOpen bool, curLinks []T,
 	otherTasks func(visit func(open bool, links []T) bool),
-	meta func(T) (string, string, time.Time, *time.Time, *time.Time)) bool {
-	if !curOpen || wantLinkedAt.IsZero() || !HasExactLinkGeneration(curLinks, mid, sid, wantLinkedAt, nil, nil, meta) {
+	meta func(T) (string, string, time.Time, *time.Time, *time.Time), tempLinkedAt ...time.Time) bool {
+	if !curOpen || wantLinkedAt.IsZero() {
 		return false
 	}
-	if entity != "" && entity != sid && HasActiveOrNewerEntityLink(curLinks, false, mid, entity, "", wantLinkedAt, nil, meta) {
+	checkAt := wantLinkedAt
+	matched := HasExactLinkGeneration(curLinks, mid, sid, wantLinkedAt, nil, nil, meta)
+	if !matched && len(tempLinkedAt) > 0 && !tempLinkedAt[0].IsZero() {
+		if HasExactLinkGeneration(curLinks, mid, sid, tempLinkedAt[0], nil, nil, meta) {
+			matched, checkAt = true, tempLinkedAt[0]
+		} else {
+			// Crash Point 1: pre-relink intent persisted before DB relink committed; allow only if original released link is intact.
+			wantAt := wantLinkedAt.Truncate(time.Microsecond)
+			for _, item := range curLinks {
+				m, s, at, rel, dis := meta(item)
+				if m == mid && s == sid && dis == nil && rel != nil && at.Truncate(time.Microsecond).Equal(wantAt) {
+					matched = true
+					break
+				}
+			}
+		}
+	}
+	if !matched {
+		return false
+	}
+	if HasActiveOrNewerEntityLink(curLinks, false, mid, addrs, sid, checkAt, nil, meta) {
 		return false
 	}
 	claimed := false
 	otherTasks(func(open bool, links []T) bool {
-		if HasActiveOrNewerEntityLink(links, open, mid, sid, entity, wantLinkedAt, nil, meta) {
+		if HasActiveOrNewerEntityLink(links, open, mid, addrs, "", checkAt, nil, meta) {
 			claimed = true
 			return false
 		}
