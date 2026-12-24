@@ -37,6 +37,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 import persona.feature.settings.detectedPhoneSystem
+import persona.platform.phonetools.control.PhoneControlAccessibilityRecovery
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
 /**
@@ -444,6 +445,9 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         // makes the hub drop this device's pushes and Live Activities; forgetting it here does not. The local cleanup
         // runs either way, so a hub that cannot be reached is not a reason to stay paired.
         revokeOnHubsLocked()
+        // Invalidate the recovery mirror before closing runtimes so a late settings write from the closing
+        // pairing cannot win the race and restore the master switch.
+        PhoneControlAccessibilityRecovery.onPairingClosed(app, null)
         closeAllLocked()
         persona.platform.notify.Notify.disconnect(app)
         ways.retain(emptySet())
@@ -522,6 +526,10 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
                 current.value = null
                 app.showHub(null)
             }
+            // Reject late recovery writes from the removed groups before their runtimes close.
+            leaving.map { it.data?.scope }.filterNotNull().distinct().forEach { scope ->
+                PhoneControlAccessibilityRecovery.onPairingClosed(app, scope)
+            }
             leaving.forEach { beforeClose(it) }
             leaving.forEach { closeLocked(it) }
         }
@@ -530,7 +538,24 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
             val _ = runCatching {
                 persona.feature.chat.PersistentContinuationReceiptStore.of(app).clearScopes(erase.map { it.scope.path })
             }
-            try { dataStore.erase(erase) } catch (_: Exception) { Log.w("ConnectionRuntime", "Erasure deferred until restart") }
+            val erasedScopes = runCatching {
+                dataStore.erase(erase)
+                erase
+            }.getOrElse {
+                Log.w("ConnectionRuntime", "Erasure deferred until restart")
+                emptyList()
+            }
+            // Mirror the full scope erasure for remote-control recovery: a removed group must not leave a stale
+            // switch/intent that restores accessibility after the pairing is gone. The recovery object itself
+            // distinguishes a non-owner scope from the live one and only rejects the removed scope's late writes.
+            erasedScopes.forEach { erasure ->
+                // Only Erase.All means the scope (and its runtime) is gone. Erase.Credentials removes one hub from
+                // a still-live multi-hub group, and Erase.Data moves group data during a merge while the pairing
+                // remains; neither invalidates the pairing-owned recovery mirror.
+                if (erasure.erase == Erase.All) {
+                    PhoneControlAccessibilityRecovery.onPairingClosed(app, erasure.scope.scope)
+                }
+            }
         }
         val pairedHubs = document.groups.flatMap { group -> group.hubs.map { it.hubId } }.toSet()
         pairedTunnels.update { it.filterKeys(pairedHubs::contains) }
