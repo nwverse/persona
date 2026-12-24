@@ -9463,9 +9463,17 @@ its `settings` part goes to `POST /api/v1/templates/settings`, answered by the d
   item: `status` `change` (a dry run: it would change; `text` is the change in the owner's words) or `unchanged` (already
   so), `applied` (written; `text` is what the setter said) or `failed` (`error`), `unsupported` (not one of the manager's
   own settings: the hub's settings app and extensions have their own routes), `not_allowed` (a setting that grants
-  permissions, alters outbound safeguards, or requires an owner approval card: `assistant.standing_authorizations`,
-  `assistant.outbound_identity`, `assistant.outbound_user_confirm`, `assistant.outbound_privacy`,
-  `assistant.agent_communication`, `assistant.inbox_automation`, `tasks.trust`, and direction prompts) or `invalid`
+  permissions, alters outbound safeguards, changes spend/retention/autonomy hard red lines, or requires an owner
+  approval card: every `Tier3HardRedLine` key from `SettingRiskTier` in `policy_tier.go`—including
+  `assistant.delivery_gate` / `assistant.done_needs_delivery`, `assistant.park_watch_auto_approve`,
+  `assistant.orchestration_policy`, `assistant.cross_space_borrow_enabled`, `execution.discovered_opt_in`,
+  `launchers.hidden`, `assistant.auto_approve_reversible_settings`, `assistant.spending_cap`,
+  `assistant.workflow_budget`, `assistant.outbound_privacy`, `assistant.outbound_identity`,
+  `assistant.outbound_user_confirm`, `assistant.outbound_compose_mode`, `assistant.outbound_doc_brief_mode`,
+  `assistant.agent_communication`, `assistant.standing_authorizations`, `modules` / `assistant.modules`,
+  `assistant.recording_audio_days` / `assistant.recording_days`, `assistant.recording_text_days`,
+  `assistant.minutes_days`, and sensitive secret keys—plus `assistant.inbox_automation`, `tasks.trust`, and direction
+  prompts) or `invalid`
   (the setter refused the value or the action; `error` says why). `title` is the setting's name in the owner's language.
 - It is the owner's own action from the settings page, so it takes no card, as every other settings write there; it
   requires `full` (an `answer` credential gets 403) and extension tokens never reach it (`extwire.RouteScopes` does not

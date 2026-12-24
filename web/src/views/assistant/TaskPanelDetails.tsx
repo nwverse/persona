@@ -77,10 +77,7 @@ export default function TaskPanelDetails({ todo, glance, current, decision, veri
       <Icon name="arrowUpRight" size={11} stroke={2.2} className="shrink-0 opacity-75" />
     </a>
   );
-  const origin = (originLink || todo.brief) ? <>
-    {originLink}
-    {todo.brief && <div data-testid="task-panel-brief"><TaskBriefPanel todo={todo} /></div>}
-  </> : undefined;
+  const origin = originLink;
 
   return (
     <div className="min-w-0 space-y-3 p-4" data-testid="task-panel-details">
@@ -88,29 +85,60 @@ export default function TaskPanelDetails({ todo, glance, current, decision, veri
       <TaskStoryScene todo={todo} glance={glance} current={current} decision={decision} origin={origin}
         criteria={!verification && <ReviewChecklist todo={todo} lookup={lookup} compact hideWaitInfo />}>
         {todo.covered_by && <CoveredByLine todo={todo} allTodos={allTodos} />}
-        {waits && <div className="border-y border-line">
-          <DisclosureSection testId="task-panel-wait" lazy headerClassName={FOLD} header={t("task-wait.details")} bodyClassName="pb-2 pl-5">
+        {(waits || todo.brief) && <div className="divide-y divide-line border-y border-line">
+          {waits && <DisclosureSection testId="task-panel-wait" lazy headerClassName={FOLD} header={t("task-wait.details")} bodyClassName="pb-2 pl-5">
             <TaskWaitInfo todo={wait ? { ...todo, wait } : todo} merges={legacyWait ? openMergePRs(todo, Date.now()) : undefined} expanded />
-          </DisclosureSection>
+          </DisclosureSection>}
+          {todo.brief && <DisclosureSection testId="task-panel-brief" lazy headerClassName={FOLD} header={t("assistant-taskbrief.title")} bodyClassName="pb-2">
+            <TaskBriefPanel todo={todo} />
+          </DisclosureSection>}
         </div>}
         <ExternalSourcesEntry manager={manager} kind="todo" id={todo.id} title={todo.title} hideWhenEmpty>
           <TodoRepositoryBindings manager={manager} owner={owner} todoId={todo.id}
             prStatus={todo.pr_status} otherPRs={todo.other_prs} legacyPRs={legacyPR ? [legacyPR] : []}
             version={todo.updated_at} hideWhenEmpty compactEmpty />
         </ExternalSourcesEntry>
-        <div className="flex flex-wrap gap-2">
-          {!verification && (!open || todo.kind !== "concern") && (
-            <Button size="sm" className="touch-hit" icon={open ? "check" : "undo"} onClick={() => void toggleDone(todo, open)}>
-              {t(open ? "todos.complete" : "todos.reopen")}
-            </Button>
+        <div className="space-y-2">
+          {!verification && open && closeGuardOf(todo) && (
+            <p data-testid="task-panel-close-guard" data-close-guard-code={closeGuardOf(todo)!.code}
+              className="flex items-start gap-1.5 text-meta text-ink-2">
+              <Icon name="triangle-alert" size={13} stroke={2} className="mt-0.5 shrink-0 text-orange" />
+              <span>{t(closeGuardMessageKey(closeGuardOf(todo)!.code))}</span>
+            </p>
           )}
-          <Button size="sm" className="touch-hit" tone="quiet" icon="external" href={href({ name: "todos", id: todo.id, manager: todo.manager })}>
-            {t("assistant-taskpanel.open_todo")}
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            {!verification && (!open || todo.kind !== "concern") && ((!open || !closeGuardOf(todo)) ? (
+              <Button size="sm" className="touch-hit" icon={open ? "check" : "undo"} onClick={() => void toggleDone(todo, open)}>
+                {t(open ? "todos.complete" : "todos.reopen")}
+              </Button>
+            ) : null)}
+            <Button size="sm" className="touch-hit" tone="quiet" icon="external" href={href({ name: "todos", id: todo.id, manager: todo.manager })}>
+              {t("assistant-taskpanel.open_todo")}
+            </Button>
+          </div>
         </div>
       </TaskStoryScene>
     </div>
   );
+}
+
+function closeGuardOf(todo: Todo) {
+  return todo.close_guard ?? todo.view?.close_guard;
+}
+
+function closeGuardMessageKey(code: string): string {
+  switch (code) {
+    case "outside_decision_pending":
+      return "assistant-taskpanel.close_guard_outside_decision";
+    case "investigation_review_required":
+      return "assistant-taskpanel.close_guard_investigation_review";
+    case "investigation_findings_open":
+      return "assistant-taskpanel.close_guard_investigation_findings";
+    case "investigation_handoff_open":
+      return "assistant-taskpanel.close_guard_investigation_handoff";
+    default:
+      return "assistant-taskpanel.close_guard_generic";
+  }
 }
 
 /** A folded section's one line: its name, with room for a finger. */
