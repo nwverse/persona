@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -1013,10 +1014,8 @@ func (s *Service) sweepDecisionAges(now time.Time) {
 		}
 		at := now.UTC()
 		t, known := s.todoNow(w.todo)
-		switch again := directionwake.RaiseAgain(a.RecheckAt, now); {
-		case again && directionwake.PutOff(t.SomedayUntil, now):
-			continue
-		case again:
+		switch {
+		case s.raiseAgain(ctx, t, a.RecheckAt, now):
 			at = time.Time{}
 		case !a.RecheckAt.IsZero():
 			s.markDecisionRecheck(ctx, w.todo, a.AskedAt, a.RecheckAt)
@@ -1062,6 +1061,17 @@ func (s *Service) sweepDecisionAges(now time.Time) {
 		s.signal(superviseSignal{Todo: w.todo, Kind: sigRecheck, Key: "recheck@" + a.AskedAt.UTC().Format(time.RFC3339Nano),
 			Minutes: int(now.Sub(a.AskedAt).Minutes()), Decision: s.signalDecision(ctx, &a)})
 	}
+}
+
+// raiseAgain is directionwake.RaiseAgain for task t, whose Agents are asked only once the first day is over; not while
+// the owner put the task off.
+func (s *Service) raiseAgain(ctx context.Context, t Todo, returnedAt, now time.Time) bool {
+	if !directionwake.RaiseAgain(returnedAt, time.Time{}, false, now) || directionwake.PutOff(t.SomedayUntil, now) {
+		return false
+	}
+	e, _ := s.turnOf(ctx, t.ID)
+	working := slices.ContainsFunc(s.taskAgents(ctx, t), func(c proto.Session) bool { return c.State == proto.StateWorking || c.Starting })
+	return directionwake.RaiseAgain(returnedAt, cmp.Or(e.RecoveredEndAt, e.At), working, now)
 }
 
 // undecidableSignal: supervised task t waits for the owner (needs_user) with nothing they can answer — no decision of

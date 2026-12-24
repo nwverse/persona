@@ -1,6 +1,11 @@
 package directionwake
 
-import "time"
+import (
+	"cmp"
+	"slices"
+	"strings"
+	"time"
+)
 
 // Held-decision wait policy (#4930, decision_wait.go). These are pure rules over the facts the
 // root acceptance ledger holds; the root Service keeps the store and delivery.
@@ -23,9 +28,9 @@ const (
 	RaiseAgainAfter = 24 * time.Hour
 	// RemindEvery: a decision that is the owner's again is pushed once, then at most once in this long until answered.
 	RemindEvery = 3 * 24 * time.Hour
-	// RemindGap: two decisions that are the owner's again are not pushed closer together than this, so that several that
-	// came back at once do not ring one after the other.
-	RemindGap = time.Hour
+	// RemindGap: two decisions that are the owner's again are not pushed closer together than this, so that however
+	// many came back at once, the phone rings for them three times a day at most.
+	RemindGap = 8 * time.Hour
 )
 
 // Why a can_wait decision is pushed all the same, in the words task_review answers with.
@@ -122,9 +127,24 @@ func WaitOver(d DecisionFacts, briefed bool, now time.Time) string {
 }
 
 // RaiseAgain says a decision its supervisor has had back since returnedAt (zero: it was not sent back) is the owner's
-// again at now, though its facts were not confirmed: nobody else is going to bring it up.
-func RaiseAgain(returnedAt, now time.Time) bool {
-	return !returnedAt.IsZero() && now.Sub(returnedAt) >= RaiseAgainAfter
+// again at now, though its facts were not confirmed: nobody else is going to bring it up. An Agent of the task that went
+// on may have settled the question: while one works it does not come back, and the day starts anew at turnEnd, the end
+// of the last turn (zero: none known). It comes back after RemindEvery in any case, so that an Agent that never rests
+// does not keep the question from the owner.
+func RaiseAgain(returnedAt, turnEnd time.Time, working bool, now time.Time) bool {
+	switch waited := now.Sub(returnedAt); {
+	case returnedAt.IsZero() || waited < RaiseAgainAfter:
+		return false
+	case waited >= RemindEvery:
+		return true
+	}
+	return !working && now.Sub(turnEnd) >= RaiseAgainAfter
+}
+
+// PushOrder sorts the decisions ids for their pushes: the one least recently pushed (putAt; zero: never) first, so that
+// with RemindGap between two of them each gets its turn.
+func PushOrder(ids []string, putAt func(id string) time.Time) {
+	slices.SortFunc(ids, func(a, b string) int { return cmp.Or(putAt(a).Compare(putAt(b)), strings.Compare(a, b)) })
 }
 
 // PutOff says the owner put the decision's task off until a time after now (nil: they did not): a decision neither

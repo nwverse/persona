@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Stale decisions and their origins (#3804, acceptance AC1 and AC2). All names, ids and texts are placeholders.
@@ -283,6 +284,28 @@ func TestDecisionRefreshGraceDoesNotPushAndFreshReviewAnswers(t *testing.T) {
 	if rec := answerAsk(s, todo.ID, map[string]string{"option": "删掉旧表"}); rec.Code != http.StatusOK {
 		t.Fatalf("the fresh round is not answerable: %d %s", rec.Code, rec.Body.String())
 	}
+}
+
+// An Agent that went on after the hand-back may have settled the question: the decision does not come back while it works
+// nor for a day after its turn ended.
+func TestDecisionRefreshWaitsForTheAgentsTurn(t *testing.T) {
+	s, f, todo := newSupervisedService(t)
+	recheckPendingDecision(t, s, f, todo, dropTableDecision())
+	ageDecision(s, todo.ID, 2*decisionRecheckAfter+time.Hour) // it went back a day ago
+	back := func(when string, want bool) {
+		t.Helper()
+		s.sweepDecisionDeadlines(time.Now())
+		if got := askOf(s, todo.ID).RecheckAt.IsZero(); got != want {
+			t.Fatalf("%s: back with the owner %v, want %v", when, got, want)
+		}
+	}
+	agentTurn(s, f, proto.StatusWorking, "", 0)
+	back("while its Agent works", false)
+	agentTurn(s, f, proto.StatusDone, "The export is ready.", 0)
+	waitFor(t, "the turn's end", func() bool { e, _ := s.turnOf(t.Context(), todo.ID); return time.Since(e.At) < time.Hour })
+	back("as its turn ended", false)
+	ageDecision(s, todo.ID, decisionRecheckAfter)
+	back("a day after its turn", true)
 }
 
 // Let lie by its supervisor, a round is the owner's again in the stored state too, and takes their answer.

@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptexpiry"
 	"github.com/nwverse/persona/server/internal/assistant/acceptfeedback"
+	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -186,6 +187,7 @@ type acceptBook struct {
 	loaded  bool
 	asks    map[string]*acceptAsk       // by todo id
 	outside map[string]*outsideDecision // by outside decision id
+	unsent  directionwake.Said          // the pushes that did not go out, as logged
 }
 
 // loadAcceptLocked reads persisted asks once; failed reads stay unloaded so a later write cannot replace stored cards.

@@ -332,6 +332,11 @@ func TestHeldDecisionIsPushedBeforeItsDefaultIsTaken(t *testing.T) {
 
 // ageDecision makes task id's decision by older, as if that time had passed: the sweeps read the clock themselves.
 func ageDecision(s *Service, id string, by time.Duration) {
+	s.tasks.turns.mu.Lock()
+	turn := s.tasks.turns.doc.Turns[id]
+	turn.At, turn.RecoveredEndAt = turn.At.Add(-by), time.Time{}
+	s.tasks.turns.doc.Turns[id] = turn
+	s.tasks.turns.mu.Unlock()
 	s.accept.mu.Lock()
 	defer s.accept.mu.Unlock()
 	s.todos.mu.Lock()

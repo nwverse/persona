@@ -1,6 +1,8 @@
 package directionwake
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -113,15 +115,20 @@ func TestNoWaitReason(t *testing.T) {
 func TestRaiseAgainAndRemindDue(t *testing.T) {
 	now := time.Now()
 	for _, c := range []struct {
-		name     string
-		returned time.Time
-		want     bool
+		name              string
+		returned, turnEnd time.Time
+		working, want     bool
 	}{
-		{"not sent back", time.Time{}, false},
-		{"sent back 23 hours ago", now.Add(-23 * time.Hour), false},
-		{"sent back a day ago", now.Add(-RaiseAgainAfter), true},
+		{"not sent back", time.Time{}, time.Time{}, false, false},
+		{"sent back 23 hours ago", now.Add(-23 * time.Hour), time.Time{}, false, false},
+		{"sent back a day ago", now.Add(-RaiseAgainAfter), time.Time{}, false, true},
+		{"its Agent's last turn ended before", now.Add(-RaiseAgainAfter), now.Add(-2 * RaiseAgainAfter), false, true},
+		{"its Agent works", now.Add(-2 * RaiseAgainAfter), time.Time{}, true, false},
+		{"its Agent's turn ended an hour ago", now.Add(-2 * RaiseAgainAfter), now.Add(-time.Hour), false, false},
+		{"its Agent's turn ended a day ago", now.Add(-2 * RaiseAgainAfter), now.Add(-RaiseAgainAfter), false, true},
+		{"its Agent never rests", now.Add(-RemindEvery), now, true, true},
 	} {
-		if got := RaiseAgain(c.returned, now); got != c.want {
+		if got := RaiseAgain(c.returned, c.turnEnd, c.working, now); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
 	}
@@ -145,6 +152,66 @@ func TestRaiseAgainAndRemindDue(t *testing.T) {
 	} {
 		if got := RemindDue(c.raised, c.put, c.last, now) != ""; got != c.due {
 			t.Errorf("%s: due %v, want %v", c.name, got, c.due)
+		}
+	}
+}
+
+// Any number of decisions that came back, by themselves or all at once after an upgrade: at most three pushes a day in
+// all, none of one decision within RemindEvery, and each gets its turn before another gets its second.
+func TestReturnedDecisionsTakeTurns(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		start := time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+		n := rapid.IntRange(1, 30).Draw(rt, "decisions")
+		raised, put, pushes := map[string]time.Time{}, map[string]time.Time{}, map[string]int{}
+		var ids []string
+		for i := range n {
+			id := fmt.Sprintf("todo_%02d", i)
+			ids = append(ids, id)
+			raised[id] = start.Add(time.Duration(rapid.IntRange(0, 48).Draw(rt, "hours until it comes back")) * time.Hour)
+		}
+		var last time.Time
+		var all []time.Time
+		for now := start; now.Before(start.Add(time.Duration(n+9) * RemindGap)); now = now.Add(20 * time.Minute) {
+			PushOrder(ids, func(id string) time.Time { return put[id] })
+			for _, id := range ids {
+				if now.Before(raised[id]) || RemindDue(raised[id], put[id], last, now) == "" {
+					continue
+				}
+				if !put[id].IsZero() && now.Sub(put[id]) < RemindEvery {
+					rt.Fatalf("%s pushed again after %v", id, now.Sub(put[id]))
+				}
+				put[id], last, pushes[id] = now, now, pushes[id]+1
+				if all = append(all, now); len(all) > 3 && now.Sub(all[len(all)-4]) < 24*time.Hour {
+					rt.Fatalf("four pushes in %v", now.Sub(all[len(all)-4]))
+				}
+			}
+		}
+		for _, id := range ids {
+			if pushes[id] == 0 {
+				rt.Fatalf("%s had no turn among %d: %v", id, n, pushes)
+			}
+		}
+	})
+}
+
+// The same failure of the same decision is logged once an hour, whatever numbers it carries.
+func TestSaidOnceAnHour(t *testing.T) {
+	var said Said
+	now := time.Now()
+	for _, c := range []struct {
+		name, id, err string
+		at            time.Duration
+		want          bool
+	}{
+		{"the first time", "todo_1", "the hub is away after 12 ms", 0, true},
+		{"a minute later", "todo_1", "the hub is away after 13 ms", time.Minute, false},
+		{"another reason", "todo_1", "refused", time.Minute, true},
+		{"another decision", "todo_2", "the hub is away after 12 ms", time.Minute, true},
+		{"an hour later", "todo_1", "the hub is away after 9 ms", SayEvery, true},
+		{"a minute after that", "todo_1", "the hub is away", SayEvery + time.Minute, true},
+	} {
+		if got := said.Due(c.id, errors.New(c.err), now.Add(c.at)); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
 	}
 }

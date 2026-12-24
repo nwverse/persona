@@ -370,7 +370,9 @@ func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound
 	notifyCtx := withCardLedger(ctx, cardSource, n.SessionID)
 	res, err := s.hub.NotifyRequest(notifyCtx, NotifyRequest{Notification: n})
 	if err != nil {
-		s.logf("task %s: decision push: %v", id, err)
+		if s.accept.unsent.Due(id, err, time.Now()) { // the sweep tries again every minute
+			s.logf("task %s: decision push: %v", id, err)
+		}
 		return false, err
 	}
 	s.noteCardResult(notifyCtx, cardSource, n, res)

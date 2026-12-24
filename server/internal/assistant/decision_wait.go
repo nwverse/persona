@@ -3,7 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"slices"
 	"strings"
 	"time"
 
@@ -98,7 +97,7 @@ func (s *Service) sweepWaitingDecisions(now time.Time) {
 	for id := range held {
 		ids = append(ids, id)
 	}
-	slices.Sort(ids)
+	directionwake.PushOrder(ids, func(id string) time.Time { return held[id].PushedAt })
 	for _, id := range ids {
 		a := held[id]
 		t, ok := s.todoNow(id)
@@ -130,8 +129,7 @@ func (s *Service) sweepWaitingDecisions(now time.Time) {
 		}
 		sent, err := s.pushDecisionErr(ctx, id)
 		if err != nil {
-			s.logf("task %s: its decision is due, %s, but its push did not go out (tried again on the next sweep)", id, why)
-			continue
+			continue // logged where it failed; tried again on the next sweep
 		}
 		if !sent && !a.RaisedAt.IsZero() || !s.endWait(ctx, id, a.AskedAt, now) {
 			continue // back in Needs you of a muted conversation: nothing went out, so it is not counted as pushed
