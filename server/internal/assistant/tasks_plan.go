@@ -250,7 +250,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.Schedule, t.ScheduleTitle, t.ScheduleBasis = "", "", ""
 		// Reroute is hub-owned: drop any reroute a model passes in task_plan args, so healthyPlace seeds it only from a
 		// real health detour and its first-detour guard keeps the true original machine (#2271).
-		t.Reroute, t.Placement = nil, nil
+		t.Reroute, t.Placement, t.Turn1Failover = nil, nil, nil
 		t.Dispatch = nil // the hub's: written by the start that resolves the tier
 		t.Resolved = nil // the hub's: written by launch.Resolve
 		t.Title, t.Prompt, t.Cwd = strings.TrimSpace(t.Title), strings.TrimSpace(t.Prompt), strings.TrimSpace(t.Cwd)
