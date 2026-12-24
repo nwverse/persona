@@ -1848,10 +1848,10 @@ that contributes `text_lookup` (Relingo is the first).
   never looked up.
 - **Hit testing** (`TextLookupViews.swift`): the persona Markdown theme's paragraphs and headings (`lookUpWords(_:)`
   in `MarkdownUI.Theme.persona`, `.larkMessage`) and a few plain `Text`s (`lookUpWords(plain:)`) read where their own
-  `Text` laid out its glyphs (`Text.LayoutKey`, the real layout), map the tapped glyph's character index into the block's
-  plain text (`MarkdownContent.renderPlainText()`, worked out on the tap only) and open the card over the word. When the
-  layout and the plain text are not the same characters (a picture inside the line) no word is guessed. A character in a
-  link or inline code (from the block's Markdown) is never a lookup: the link's own tap stays the link's.
+  `Text` laid out its glyphs (`Text.LayoutKey`, the real layout), map the tapped glyph to its place in the words as they
+  are drawn (`LookupGeometry.glyphs`, `DrawnWords`, worked out on the tap only; a layout counts from 0 again after every
+  line break) and open the card over the word. When the layout and the words are not the same characters no word is
+  guessed. A character in a link or inline code (`DrawnWords.taken`) is never a lookup: the link's own tap stays the link's.
 - **Only on reading surfaces**: `.textLookupSurface(source)` puts the model in the environment; elsewhere (and always
   while lookup is off) the blocks add no modifier at all. The surface changes only an environment value, never the
   view's structure (a branch there rebuilt the whole chat page and dropped its subscription).
