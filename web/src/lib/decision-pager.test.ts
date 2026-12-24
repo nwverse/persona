@@ -208,6 +208,11 @@ describe("assistant decisions", () => {
     expect(blockedDecisionSkip(question("permit", { kind: "permission" }))).toBe("permission");
     expect(blockedDecisionSkip(question("plan", { kind: "plan" }))).toBe("plan");
     expect(blockedDecisionSkip(question("plain"))).toBeUndefined();
+    expect(blockedDecisionSkip(question("hooks", { kind: "screen", terminal_only: true }))).toBeUndefined();
+    expect(blockedDecisionSkip(question("hooks-chat", { kind: "screen", terminal_only: true, dialog: { options: [{ key: "2", label: "Reply in chat", kind: "chat" }] } }))).toBeUndefined();
+    expect(blockedDecisionSkip(question("terminal-only-command", { kind: "screen", terminal_only: true, dialog: { command: "echo example" } }))).toBeUndefined();
+    expect(blockedDecisionSkip(question("terminal-only-permit", { kind: "permission", terminal_only: true }))).toBeUndefined();
+    expect(blockedDecisionSkip(question("terminal-only-plan", { kind: "plan", terminal_only: true }))).toBeUndefined();
   });
 
   it("finds an exact tool call, or the newest question for a terminal-read task", () => {
