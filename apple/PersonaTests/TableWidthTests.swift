@@ -97,15 +97,22 @@ struct TableWidthTests {
         return (drawn.tables, scrolls, FittedTable.recentWidth) // the width the table was offered, before it is put back
     }
 
-    /// A table that does not scroll is drawn inside the reply's text width (its box's, in Persona's boxed reply); one too
-    /// wide for it scrolls sideways, its viewport inside that width.
+    /// A table that does not scroll is drawn inside the reply's text width (its box's, in Persona's boxed reply; clear of
+    /// the mark, in a quote) and fills it, its sentences being wider than any reply; one too wide for it scrolls sideways,
+    /// its viewport inside that width.
     @Test(arguments: Container.allCases, [CGFloat(330), 358])
     func aTableStaysInsideItsReply(container: Container, width: CGFloat) async throws {
         for typeSize in [DynamicTypeSize.large, .accessibility3] {
             let (tables, scrolls, offered) = try await draw(container, width: width, typeSize: typeSize)
-            let edge = width - (container.boxed ? Theme.Space.l : 0)
+            // `ReplyQuote.markRoom`: a quote's words keep clear of its mark on the right, scaled as a caption.
+            let markRoom = UIFontMetrics(forTextStyle: .caption1).scaledValue(
+                for: Theme.Space.xl, compatibleWith: UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(typeSize)))
+            let edge = width - (container.boxed ? Theme.Space.l : 0) - (container == .quote ? markRoom : 0)
             let table = try #require(tables.first, "no table drawn (\(container), \(width) pt, \(typeSize))")
-            if table.maxX <= edge + 0.5 { continue }
+            if table.maxX <= edge + 0.5 {
+                #expect(table.maxX >= edge - 0.5, "drawn to \(table.maxX) pt (from \(table.minX), offered \(offered ?? -1)), short of the reply's \(edge) pt (\(container), \(width) pt, \(typeSize))")
+                continue
+            }
             #expect(!scrolls.isEmpty, "drawn to \(table.maxX) pt (from \(table.minX), \(table.width) wide, offered \(offered ?? -1)) past the reply's \(edge) pt, and it does not scroll (\(container), \(width) pt, \(typeSize))")
             for s in scrolls {
                 #expect(s.maxX <= edge + 0.5, "its scroll view runs to \(s.maxX) pt, past \(edge) pt (\(container), \(width) pt, \(typeSize))")
@@ -114,13 +121,15 @@ struct TableWidthTests {
     }
 
     /// Inline code in a cell is measured in the face and size it is drawn in (the theme's `.code`: monospaced, 0.94 of
-    /// the cell's size), strong text semibold: an unbreakable code word is at least as wide measured as drawn.
-    @Test(arguments: [CGFloat(15), CGFloat(26)])
+    /// the cell's size), strong text semibold: an unbreakable code word is at least as wide measured as drawn. MarkdownUI
+    /// multiplies the ems through and rounds once: at the smallest text size (cells at 12.32 pt) the code is 12 pt, where
+    /// 0.94 of the rounded 12 pt was 11.
+    @Test(arguments: [CGFloat(12.32), CGFloat(15), CGFloat(26)])
     func inlineCodeIsMeasuredAsItIsDrawn(fontSize: CGFloat) {
-        let size = fontSize.rounded()
+        let codeSize = (fontSize * ReplyMetrics.inlineCode).rounded()
         let word = "retry_after_ms"
         let m = MarkdownTableText.measure("| 列 |\n| --- |\n| `\(word)` |", fontSize: fontSize)
-        let code = UIFont.monospacedSystemFont(ofSize: ReplyMetrics.points(ReplyMetrics.inlineCode, of: size), weight: .regular)
+        let code = UIFont.monospacedSystemFont(ofSize: codeSize, weight: .regular)
         let drawn = ceil((word as NSString).size(withAttributes: [.font: code]).width)
         #expect(m.natural[0] >= drawn, "measured \(m.natural[0]) pt, drawn \(drawn) pt")
         // A column's narrowest piece is capped (a longer word wraps): up to the cap, it is the word as drawn.
@@ -128,7 +137,7 @@ struct TableWidthTests {
 
         // In the header row the code is semibold too.
         let header = MarkdownTableText.measure("| `\(word)` |\n| --- |\n| x |", fontSize: fontSize)
-        let strongCode = UIFont.monospacedSystemFont(ofSize: ReplyMetrics.points(ReplyMetrics.inlineCode, of: size), weight: .semibold)
+        let strongCode = UIFont.monospacedSystemFont(ofSize: codeSize, weight: .semibold)
         #expect(header.natural[0] >= ceil((word as NSString).size(withAttributes: [.font: strongCode]).width))
     }
 }

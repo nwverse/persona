@@ -112,6 +112,13 @@ struct TablePlanTests {
         #expect(short.readable[0] == short.natural[0])
     }
 
+    /// A row's cells past the header's are not the table's (cmark drops them): measured from a reply's own text, as the
+    /// picture of a table in a message being selected is, the table has the header's columns.
+    @Test func cellsPastTheHeadersAreNoColumns() {
+        let m = MarkdownTableText.measure("| a | b |\n| --- | --- |\n| 1 | 2 | 3 |", fontSize: 15)
+        #expect(m.natural.count == 2 && m.minimum.count == 2 && m.whole.count == 2 && m.readable.count == 2)
+    }
+
     /// Before the width is known the table fits: it is drawn as the Grid shares whatever width it is offered.
     @Test func fitsBeforeTheWidthIsKnown() {
         let p = TablePlan.fit(natural: Array(repeating: 60, count: 6) + [500], minimum: Array(repeating: 50, count: 7), available: nil)

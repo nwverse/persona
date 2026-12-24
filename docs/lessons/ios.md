@@ -805,7 +805,8 @@ from colliding with its buttons.
   `shouldBreakLineByWordBeforeCharacterAt` holds TextKit to those places (`WordBreaks`, `LiftLayout.follow`).
 - **MarkdownUI draws every font at a whole point.** It sizes a run as `round(size × scale)`, so inline code at 0.88 em of 17 is 15, not
   14.96, and the first heading at 1.3 em is 22. A text view laid out to match it at the unrounded size ended a line of code most of a
-  point short. Size em values with `ReplyMetrics.points`.
+  point short. Size em values with `ReplyMetrics.points`. Nested ems multiply first and round once: code at 0.94 em in a cell at
+  0.88 em is `round(size × 0.88 × 0.94)`, not 0.94 of the rounded cell size (1 pt apart at the smallest text size).
 - **A table that fits gets exact column widths, measured as drawn** (#39801). `FittedTable` planned "fits" when the
   columns' narrowest added up to the width and gave each column a range, its narrowest to its widest, for the Grid to share.
   It does not share it: with a column of one long code word, the Grid drew a short label column near its widest (111 pt
