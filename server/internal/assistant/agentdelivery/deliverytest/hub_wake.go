@@ -48,7 +48,7 @@ func CheckWakeDowngradeThroughHub(t *testing.T, machine string, connect func(*te
 						return nil, &rpc.Error{Message: "unknown method " + method}
 					}
 					return nil, &rpc.Error{Code: proto.CodeStartOutcomeUnknown, Message: "wake reply was lost"}
-				case assistantwire.DeviceSessionStart:
+				case mockSessionStart:
 					legacyOpens.Add(1)
 					if p["resume_session_id"] != recipient || p["resume_key"] != nil || p["prompt"] != nil {
 						t.Errorf("unexpected legacy wake %s", raw)
@@ -87,7 +87,7 @@ func CheckWakeDowngradeThroughHub(t *testing.T, machine string, connect func(*te
 			}
 			afterWrite := func(_ string, err error) error { return err }
 			wake := func(ctx context.Context) error {
-				return agentdelivery.StartDecisionSession(ctx, machine, map[string]any{"resume_session_id": recipient, "resume_automatic": true}, false, call,
+				return agentdelivery.StartDecisionSession(ctx, machine, mockSessionStart, map[string]any{"resume_session_id": recipient, "resume_automatic": true}, false, call,
 					func(err error) bool { return northstar.ErrCode(err) == proto.CodeStartOutcomeUnknown }, afterWrite)
 			}
 			if ambiguous {

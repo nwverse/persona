@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"pgregory.net/rapid"
@@ -34,60 +33,12 @@ func (s *Service) hotSwapRole(ctx context.Context, todoID string, in assistantwi
 	return rolepipeline.HotSwap(ctx, s.rolePipelineRouteHost(), todoID, in, now)
 }
 
-// testModelRoles are the live worker roles pipeline tests start from. They live in /model-roles, the one source
-// (docs/assistant/collaboration-roles.md), and carry real launchers rather than bare runtimes.
-func testModelRoles() map[string]assistantwire.ModelTier {
-	return map[string]assistantwire.ModelTier{
-		"codeinsight": {Launcher: "claude", DisplayName: "Code Insight", Description: "Read-only investigation."},
-		"dev":         {Launcher: "isoline-claude", DisplayName: "Developer", Description: "Implements the change."},
-		"fast":        {Launcher: "codex", DisplayName: "Fast Fixer"},
-		"review":      {Launcher: "claude", DisplayName: "Reviewer", Description: "Checks the exact commit."},
-		"summarizer":  {Launcher: "claude", DisplayName: "Summarizer", PipelineKind: assistantwire.RolePipelineStageKindCustom},
-	}
-}
-
-// seedModelRoles installs roles as the live catalog of s's models component, the way Settings › Models saves them.
-func seedModelRoles(t testing.TB, s *Service, roles map[string]assistantwire.ModelTier) {
-	t.Helper()
-	st := s.store()
-	if st == nil {
-		t.Fatal("seed model roles: no store")
-	}
-	profiles := models.ModelProfiles{Revision: 1, Profiles: []assistantwire.ModelProfile{{ID: "test", Name: "Test", Tiers: roles}}}
-	if err := st.PutSetting(t.Context(), models.ModelProfilesKey, profiles); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.PutSetting(t.Context(), models.ModelProfileStateKey, models.ModelProfileState{Active: "test"}); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // enablePipelineOffline turns the Labs switch on when the service has no settings store; tests that only exercise
 // dispatch save their document with saveTestPipeline instead of normalizing it against a live catalog.
 func enablePipelineOffline(t testing.TB, s *Service) {
 	t.Helper()
 	on := true
 	setSettings(t, s, func(v *Settings) { v.CollaborationRoles = &on })
-}
-
-// saveTestPipeline normalizes stages against the test roles and saves the document, for a service without a store.
-func saveTestPipeline(t testing.TB, s *Service, todo Todo, stages []assistantwire.RolePipelineStage) *assistantwire.RolePipeline {
-	t.Helper()
-	p, err := rolepipeline.Normalize(todo.ID, todo.Title, assistantwire.RolePipelineStartRequest{Stages: stages}, 2, time.Now(), rolepipeline.Catalog(testModelRoles()))
-	require(t, err == nil, "%v", err)
-	saved, err := s.saveRolePipeline(t.Context(), p, 0, time.Now())
-	require(t, err == nil, "%v", err)
-	return saved
-}
-
-// enablePipeline turns the Labs switch on and installs roles (testModelRoles plus extra) as the live catalog.
-func enablePipeline(t testing.TB, s *Service, extra map[string]assistantwire.ModelTier) {
-	t.Helper()
-	on := true
-	setSettings(t, s, func(v *Settings) { v.CollaborationRoles = &on })
-	roles := testModelRoles()
-	maps.Copy(roles, extra)
-	seedModelRoles(t, s, roles)
 }
 
 // pipelineTestStore keeps the pipeline rows of this test across service restarts, as the database does.
@@ -506,12 +457,6 @@ func TestRoleStageHandoffStartsNewRuntimeAndReleasesPrevious(t *testing.T) {
 	require(t, len(starts) == 1, "handoff starts = %+v", starts)
 	prompt, _ := starts[0]["prompt"].(string)
 	require(t, strings.Contains(prompt, "Shape the design on codex."), "missing stage prompt: %q", prompt)
-}
-func mustRolePipeline(t *testing.T, s *Service, todoID string) *assistantwire.RolePipeline {
-	t.Helper()
-	p, err := s.loadRolePipeline(t.Context(), todoID)
-	require(t, err == nil && p != nil, "pipeline %s = %+v %v", todoID, p, err)
-	return p
 }
 func TestAgentStartRolePipelineStartsFirstStage(t *testing.T) {
 	s, f := newQuietService(t)
@@ -1265,12 +1210,6 @@ func TestOwnerUserCheckPassCompletesThePipelineAndCompletedCannotBeCancelled(t *
 	}
 	if p := mustRolePipeline(t, s, todo.ID); p.State != assistantwire.RolePipelineCompleted {
 		t.Fatalf("failed cancel changed the completed pipeline: %+v", p)
-	}
-}
-func require(t testing.TB, ok bool, format string, args ...any) {
-	t.Helper()
-	if !ok {
-		t.Fatalf(format, args...)
 	}
 }
 func parallelDoc(t *testing.T, s *Service, title string) (Todo, string) {

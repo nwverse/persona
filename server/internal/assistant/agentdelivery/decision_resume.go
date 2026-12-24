@@ -10,7 +10,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/runtimebusy"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -126,11 +125,10 @@ func BindLiveDecisionResume(ctx context.Context, worker proto.Session) error {
 // StartDecisionSession commits the wake before the first resume RPC. It can
 // retry an explicit non-execution, or reconcile an unresolved start by a live
 // observation of the exact linked session. A start never submits the answer.
-func StartDecisionSession(ctx context.Context, machine string, params map[string]any, compact bool,
+func StartDecisionSession(ctx context.Context, machine, method string, params map[string]any, compact bool,
 	call func(context.Context, string, string, any, any) error,
 	uncertain func(error) bool, afterWrite func(string, error) error,
 ) error {
-	method := assistantwire.DeviceSessionStart
 	var reply struct {
 		Session proto.Session `json:"session"`
 	}

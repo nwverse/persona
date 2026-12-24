@@ -25,7 +25,10 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-const relayKey = "assistant.relay"
+const (
+	relayKey         = "assistant.relay"
+	mockSessionStart = "session.start" // matches assistantwire.DeviceSessionStart for testkit node stubs
+)
 
 type interruptedRejection struct {
 	database   *db.DB
@@ -106,7 +109,7 @@ func CheckHandbackRestart(t *testing.T, open func(testing.TB) *db.DB, wait func(
 				stop, wantReason, wantSends = proto.StopUser, "resume_not_allowed", 0
 			}
 			h := setup(t, st.database, platformtest.OverrideDB(st.database, st), stop)
-			for _, method := range []string{devicewire.MethodResumeSessionOnce, assistantwire.DeviceSessionStart} {
+			for _, method := range []string{devicewire.MethodResumeSessionOnce, mockSessionStart} {
 				h.OnNode(method, func(machine string, raw json.RawMessage) (any, error) {
 					wakes.Add(1)
 					var params map[string]any

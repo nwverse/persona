@@ -98,15 +98,13 @@ func (r decisionAnswerReceipt) NeedsLinkCheck() bool {
 	return !r.ProbeLinkedAt.IsZero() || r.BindingPending && IsAGYDecisionAddress(r.ProbeSession)
 }
 
-type decisionLinkStatus uint8
-
 const (
-	decisionLinkValid decisionLinkStatus = iota
+	decisionLinkValid = iota
 	decisionLinkIndeterminate
 	decisionLinkConflict
 )
 
-func (r decisionAnswerReceipt) verifyLink(ctx context.Context) decisionLinkStatus {
+func (r decisionAnswerReceipt) verifyLink(ctx context.Context) int {
 	if !r.NeedsLinkCheck() {
 		return decisionLinkValid
 	}
@@ -120,7 +118,7 @@ func (r decisionAnswerReceipt) verifyLink(ctx context.Context) decisionLinkStatu
 	return decisionLinkValid
 }
 
-func (r decisionAnswerReceipt) verifyDispatchLink(ctx context.Context) decisionLinkStatus {
+func (r decisionAnswerReceipt) verifyDispatchLink(ctx context.Context) int {
 	if !r.NeedsLinkCheck() {
 		return decisionLinkValid
 	}

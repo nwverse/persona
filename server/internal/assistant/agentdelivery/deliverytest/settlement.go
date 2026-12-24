@@ -133,7 +133,7 @@ func CheckLocalSettlement(t *testing.T, open func(testing.TB) *db.DB, setup func
 				sends.Add(1)
 				return proto.SessionSendReceipt{OK: true}, nil
 			})
-			for _, method := range []string{proto.MethodSessionSendUnseen, proto.MethodSessionEchoStatus, assistantwire.DeviceSessionStart} {
+			for _, method := range []string{proto.MethodSessionSendUnseen, proto.MethodSessionEchoStatus, mockSessionStart} {
 				h.OnNode(method, func(string, json.RawMessage) (any, error) {
 					t.Errorf("unexpected %s after confirmation", method)
 					return nil, errors.New("unexpected transport")

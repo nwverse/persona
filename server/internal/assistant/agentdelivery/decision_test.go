@@ -222,7 +222,7 @@ func TestDecisionDispatchRechecksOriginalLinkAfterClaim(t *testing.T) {
 				err = agentdelivery.SendTaskMessage(ctx, machine, assistantwire.DeviceSessionSend,
 					map[string]any{"session_id": address, "client_msg_id": key}, call, afterWrite)
 			case "wake":
-				err = agentdelivery.StartDecisionSession(ctx, machine, map[string]any{"resume_session_id": address},
+				err = agentdelivery.StartDecisionSession(ctx, machine, assistantwire.DeviceSessionStart, map[string]any{"resume_session_id": address},
 					false, call, func(error) bool { return false }, afterWrite)
 			case "handback":
 				ctx = withLink(r.WithProbe(t.Context(), persist), at.Add(time.Second))
@@ -287,7 +287,7 @@ func TestFinalSendGateSingleOwnershipReadDoesNotMaskConflict(t *testing.T) {
 				err = agentdelivery.SendTaskMessage(conflictCtx, machine, assistantwire.DeviceSessionSend,
 					map[string]any{"session_id": address, "client_msg_id": key}, call, afterWrite)
 			case "wake":
-				err = agentdelivery.StartDecisionSession(conflictCtx, machine, map[string]any{"resume_session_id": address},
+				err = agentdelivery.StartDecisionSession(conflictCtx, machine, assistantwire.DeviceSessionStart, map[string]any{"resume_session_id": address},
 					false, call, func(error) bool { return false }, afterWrite)
 			case "check_recipient":
 				err = agentdelivery.CheckDecisionRecipient(conflictCtx, func(context.Context, string) []proto.Session { return nil })
@@ -307,7 +307,7 @@ func TestFinalSendGateSingleOwnershipReadDoesNotMaskConflict(t *testing.T) {
 				func(context.Context, string) bool { return true },
 				func(context.Context, string) []proto.Session { return []proto.Session{row} })
 			if gate == "wake" {
-				err = agentdelivery.StartDecisionSession(restartCtx, machine, map[string]any{"resume_session_id": address},
+				err = agentdelivery.StartDecisionSession(restartCtx, machine, assistantwire.DeviceSessionStart, map[string]any{"resume_session_id": address},
 					false, call, func(error) bool { return false }, afterWrite)
 			} else {
 				err = agentdelivery.SendTaskMessage(restartCtx, machine, assistantwire.DeviceSessionSend,

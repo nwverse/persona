@@ -80,7 +80,7 @@ func TestDecisionResumeDowngradeRequiresUnwrittenFirstWake(t *testing.T) {
 			}
 			afterWrite := func(_ string, err error) error { return err }
 			wake := func(ctx context.Context) error {
-				return agentdelivery.StartDecisionSession(ctx, machine, map[string]any{"resume_session_id": address}, false, call,
+				return agentdelivery.StartDecisionSession(ctx, machine, assistantwire.DeviceSessionStart, map[string]any{"resume_session_id": address}, false, call,
 					func(err error) bool { return errors.Is(err, context.DeadlineExceeded) }, afterWrite)
 			}
 			if err := wake(ctx); !errors.Is(err, tc.err) {
@@ -189,7 +189,7 @@ func TestExpiredDecisionWakeRefreshesOnlyWithNoUncertainDispatch(t *testing.T) {
 			}
 			afterWrite := func(_ string, err error) error { return err }
 			wake := func(ctx context.Context) error {
-				return agentdelivery.StartDecisionSession(ctx, machine, map[string]any{"resume_session_id": recipient, "resume_automatic": true},
+				return agentdelivery.StartDecisionSession(ctx, machine, assistantwire.DeviceSessionStart, map[string]any{"resume_session_id": recipient, "resume_automatic": true},
 					false, call, func(error) bool { return false }, afterWrite)
 			}
 			err := wake(ctx)

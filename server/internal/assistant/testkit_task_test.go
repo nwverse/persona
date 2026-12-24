@@ -21,8 +21,10 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -2961,4 +2963,57 @@ func countDeviceCalls(f *fakeHub, device, method string) int {
 		}
 	}
 	return n
+}
+
+func testModelRoles() map[string]assistantwire.ModelTier {
+	return map[string]assistantwire.ModelTier{
+		"codeinsight": {Launcher: "claude", DisplayName: "Code Insight", Description: "Read-only investigation."},
+		"dev":         {Launcher: "isoline-claude", DisplayName: "Developer", Description: "Implements the change."},
+		"fast":        {Launcher: "codex", DisplayName: "Fast Fixer"},
+		"review":      {Launcher: "claude", DisplayName: "Reviewer", Description: "Checks the exact commit."},
+		"summarizer":  {Launcher: "claude", DisplayName: "Summarizer", PipelineKind: assistantwire.RolePipelineStageKindCustom},
+	}
+}
+
+func seedModelRoles(t testing.TB, s *Service, roles map[string]assistantwire.ModelTier) {
+	t.Helper()
+	st := s.store()
+	if st == nil {
+		t.Fatal("seed model roles: no store")
+	}
+	profiles := models.ModelProfiles{Revision: 1, Profiles: []assistantwire.ModelProfile{{ID: "test", Name: "Test", Tiers: roles}}}
+	require(t, st.PutSetting(t.Context(), models.ModelProfilesKey, profiles) == nil, "seed profiles")
+	require(t, st.PutSetting(t.Context(), models.ModelProfileStateKey, models.ModelProfileState{Active: "test"}) == nil, "seed profile state")
+}
+
+func saveTestPipeline(t testing.TB, s *Service, todo Todo, stages []assistantwire.RolePipelineStage) *assistantwire.RolePipeline {
+	t.Helper()
+	p, err := rolepipeline.Normalize(todo.ID, todo.Title, assistantwire.RolePipelineStartRequest{Stages: stages}, 2, time.Now(), rolepipeline.Catalog(testModelRoles()))
+	require(t, err == nil, "%v", err)
+	saved, err := s.saveRolePipeline(t.Context(), p, 0, time.Now())
+	require(t, err == nil, "%v", err)
+	return saved
+}
+
+func enablePipeline(t testing.TB, s *Service, extra map[string]assistantwire.ModelTier) {
+	t.Helper()
+	on := true
+	setSettings(t, s, func(v *Settings) { v.CollaborationRoles = &on })
+	roles := testModelRoles()
+	maps.Copy(roles, extra)
+	seedModelRoles(t, s, roles)
+}
+
+func mustRolePipeline(t *testing.T, s *Service, todoID string) *assistantwire.RolePipeline {
+	t.Helper()
+	p, err := s.loadRolePipeline(t.Context(), todoID)
+	require(t, err == nil && p != nil, "pipeline %s = %+v %v", todoID, p, err)
+	return p
+}
+
+func require(t testing.TB, ok bool, format string, args ...any) {
+	t.Helper()
+	if !ok {
+		t.Fatalf(format, args...)
+	}
 }

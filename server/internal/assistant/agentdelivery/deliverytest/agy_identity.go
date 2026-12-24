@@ -1364,7 +1364,7 @@ func noAGYEffects(t *testing.T, h AGYDecisionFixture) *atomic.Int32 {
 		return nil, errors.New("unproven decision recipient was contacted")
 	}
 	h.OnWake(unexpected)
-	for _, method := range []string{assistantwire.DeviceSessionStart,
+	for _, method := range []string{mockSessionStart,
 		assistantwire.DeviceSessionSend, proto.MethodSessionSendUnseen, proto.MethodSessionEchoStatus} {
 		h.OnNode(method, unexpected)
 	}

@@ -15,17 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func idleDigestSends(f *fakeHub, conversation string) []string {
-	var out []string
-	for _, send := range assistantSendsTo(f, conversation) {
-		text, _ := send["text"].(string)
-		if strings.Contains(text, "signal="+sigIdle) {
-			out = append(out, text)
-		}
-	}
-	return out
-}
-
 func idleWakeSends(f *fakeHub, machine, session, detail string) []string {
 	var out []string
 	for _, text := range sendsTo(f, machine, session) {
