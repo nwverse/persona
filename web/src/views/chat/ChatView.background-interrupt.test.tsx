@@ -946,3 +946,103 @@ describe("STOP_SETTLE_MS and in-flight interrupt sequence isolation (P2)", () =>
     expect(interrupts).toEqual(["/api/v1/sessions/hub/c1/interrupt"]);
   });
 });
+
+describe("foreground work after a background task wakes the Assistant", () => {
+  const wakeAt = "2026-12-24T08:20:00Z";
+  const interruptPath = "/api/v1/sessions/hub/c1/interrupt";
+  const interrupts = vi.fn();
+  const oldTool: Item = {
+    id: "a1#1", seq: 3, role: "assistant", kind: "tool_use", tool_use_id: "old-bash", tool_name: "Bash",
+    tool_input: { command: "sleep 30" },
+  };
+  const interrupted: Item = { id: "n1#0", seq: 4, role: "system", kind: "notice", text: "Interrupted" }; // i18n-ignore: transcript marker
+  const duration: Item = { id: "d1#0", seq: 4, role: "system", kind: "turn_duration" as Item["kind"] };
+  const wake: Item = {
+    id: "w1#0", seq: 5, role: "system", kind: "notice", wake: true, ts: wakeAt,
+    text: "Background timer completed.",
+    task: { kind: "shell", task_id: timerTask.id, status: "completed" },
+  };
+  const checking: Item = {
+    id: "a2#0", seq: 6, role: "assistant", kind: "text", text: "Checking the timer output.",
+  };
+  const newTool: Item = {
+    id: "a2#1", seq: 7, role: "assistant", kind: "tool_use", tool_use_id: "new-bash", tool_name: "Bash",
+    tool_input: { command: "sleep 60" },
+  };
+  const thinking: Item = { id: "a2#0", seq: 6, role: "assistant", kind: "thinking", text: "Reviewing the result." };
+
+  beforeEach(() => {
+    interrupts.mockClear();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/interrupt")) interrupts(String(input), init?.method);
+      return Response.json({ ok: true });
+    }));
+    setSession({
+      ...captured.sessions["hub/c1"]!,
+      assistant: true,
+      status: "working",
+      state: "working",
+      background_working: true,
+      background: [shellTask],
+      capabilities: { send: true, interrupt: true },
+    });
+  });
+
+  const draw = async (...items: Item[]) => {
+    transcript.items = [...transcript.items, ...items];
+    await act(async () => root.render(<ChatView mid="hub" sid="c1" assistant />));
+    await flush();
+  };
+
+  it.each([
+    { ending: "turn_duration", prior: [duration] },
+    { ending: "Interrupted with an unresolved tool", prior: [oldTool, interrupted] },
+  ])("keeps Stop and Esc for a new tool after $ending", async ({ prior }) => {
+    await draw(...prior, wake, checking, newTool);
+
+    expect.soft(visible(stopBtn())).toBe(true);
+    const liveWork = host.querySelector('[data-work-group="live"]');
+    expect.soft(liveWork?.querySelector(":scope > button")?.getAttribute("aria-expanded")).toBe("false");
+    const interimAnswer = host.querySelector('[data-answer][data-items~="a2#0"]');
+    expect.soft(interimAnswer?.closest("[data-segment]")?.querySelector("[data-reply-bar]") ?? null).toBeNull();
+    pressEscape();
+    await flush();
+    expect(interrupts.mock.calls).toEqual([[interruptPath, "POST"]]);
+  });
+
+  it("hides Stop after the woken turn answers and closes, even with an old unresolved tool", async () => {
+    const reply = { ...checking, text: "The timer finished successfully." };
+    await draw(oldTool, interrupted, wake, reply);
+    expect(stopBtn()).toBeNull();
+
+    await draw({ ...duration, id: "d2#0", seq: 7 });
+    expect(stopBtn()).toBeNull();
+    expect(host.querySelector('[data-work-group="live"]')).toBeNull();
+    pressEscape();
+    await flush();
+    expect(interrupts).not.toHaveBeenCalled();
+  });
+
+  it("keeps the foreground live when the woken turn starts thinking while background work remains", async () => {
+    await draw(duration, wake, thinking);
+
+    expect(visible(stopBtn())).toBe(true);
+    expect(host.querySelector('[data-work-group="live"]')).not.toBeNull();
+  });
+
+  it("uses the wake time to wait for a lagging session status", async () => {
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse(wakeAt) + 1_000);
+    transcript.streamEnded = true;
+    transcript.streamEndedThrough = interrupted.seq;
+    setSession({
+      ...captured.sessions["hub/c1"]!,
+      state: "idle",
+      status: "idle",
+      background_working: false,
+    });
+    await draw(oldTool, interrupted, wake, thinking);
+
+    expect(visible(stopBtn())).toBe(true);
+    expect(host.querySelector('[data-work-group="live"]')).not.toBeNull();
+  });
+});
