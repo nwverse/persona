@@ -402,7 +402,7 @@ struct VideoAttachmentsBar: View {
     var body: some View {
         VStack(spacing: Theme.Space.sm) {
             ForEach(videos.items) { item in
-                AttachmentRow(symbol: Theme.Icon.video, name: item.name, status: Self.status(item), progress: Self.progress(item),
+                AttachmentRow(symbol: Theme.Icon.video, symbolTint: FileGlyph.video.tint, name: item.name, status: Self.status(item), progress: Self.progress(item),
                               removeLabel: item.file == nil ? String(localized: "Cancel \(item.name)") : String(localized: "Remove \(item.name) [Beautiful U I Bridge 271f20]")) {
                     videos.remove(item.id)
                 }

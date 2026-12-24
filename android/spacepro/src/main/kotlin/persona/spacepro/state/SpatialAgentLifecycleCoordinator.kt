@@ -82,6 +82,13 @@ object SpatialAgentLifecycleModel {
     fun canClose(session: Session): Boolean =
         !isReadOnlySwarmStub(session) && !session.assistant && !session.archived && session.isLive && session.canClose
 
+    /**
+     * External `claude_cli` rows (including tmux rows with `capabilities.terminal = true`) are closed via
+     * SIGTERM to the Claude process alone while keeping the host terminal shell/pane open.
+     */
+    fun isProcessOnlyExternalClose(session: Session): Boolean =
+        session.sourceKind == "claude_cli"
+
     fun canDelete(session: Session): Boolean =
         !isReadOnlySwarmStub(session) && !session.assistant && !session.archived && session.canDelete
 

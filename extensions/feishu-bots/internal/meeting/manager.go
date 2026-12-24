@@ -33,6 +33,10 @@ const (
 	echoRetentionWindow    = 30 * time.Minute
 	maxEchoEntries         = 64
 
+	externalEventRetention   = 24 * time.Hour
+	maxExternalEventEntries  = 2000
+	codeMeetingAlreadyHasBot = 121007 // Feishu allows only one bot per meeting at a time
+
 	maxInitialTranscriptLines = 120
 	maxInitialTranscriptChars = 12000
 	maxFollowUpTranscriptChar = 8000
@@ -74,12 +78,16 @@ type Manager struct {
 	calendarRefresh  CalendarTokenRefresher
 	tokenRefusedCode map[int]bool
 
-	mu              sync.Mutex
-	activeByMeeting map[string]*activeSession // meetingNo or meetingID -> session
-	activeByBot     map[string]*activeSession // botID -> session
-	seenEvents      map[string]time.Time      // calendar eventID -> joined at
-	botIdentities   map[string]botIdentity    // botID -> Feishu open_id & app_name
-	lastScanByBot   map[string]BotScanStatus  // botID -> most recent ScanAutoJoin status
+	mu                sync.Mutex
+	activeByMeeting   map[string]*activeSession // meetingNo or meetingID -> session
+	activeByBot       map[string]*activeSession // botID -> session
+	joiningByMeeting  map[string]string         // meetingNo or meetingID -> botID currently executing join RPC
+	joiningByBot      map[string]string         // botID -> lockKey currently executing join RPC
+	seenEvents        map[string]time.Time      // calendar eventID -> joined at
+	seenExternalEvts  map[string]time.Time      // external event_key -> processed at
+	inFlightExtEvents map[string]struct{}       // external event_key currently being processed
+	botIdentities     map[string]botIdentity    // botID -> Feishu open_id & app_name
+	lastScanByBot     map[string]BotScanStatus  // botID -> most recent ScanAutoJoin status
 }
 
 type botIdentity struct {
@@ -148,11 +156,15 @@ func NewManager(st *store.Store, hc *hub.Client, logf func(string, ...any)) *Man
 			99991668: true,
 			99991677: true,
 		},
-		activeByMeeting: map[string]*activeSession{},
-		activeByBot:     map[string]*activeSession{},
-		seenEvents:      map[string]time.Time{},
-		botIdentities:   map[string]botIdentity{},
-		lastScanByBot:   map[string]BotScanStatus{},
+		activeByMeeting:   map[string]*activeSession{},
+		activeByBot:       map[string]*activeSession{},
+		joiningByMeeting:  map[string]string{},
+		joiningByBot:      map[string]string{},
+		seenEvents:        map[string]time.Time{},
+		seenExternalEvts:  map[string]time.Time{},
+		inFlightExtEvents: map[string]struct{}{},
+		botIdentities:     map[string]botIdentity{},
+		lastScanByBot:     map[string]BotScanStatus{},
 	}
 }
 
@@ -260,14 +272,35 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 		m.mu.Unlock()
 		return existing.record, fmt.Errorf("bot %q is already attending meeting %s", bot.ID, existing.record.MeetingID)
 	}
+	if _, joining := m.joiningByBot[bot.ID]; joining {
+		m.mu.Unlock()
+		return store.MeetingRecord{}, fmt.Errorf("bot %q is already joining a meeting", bot.ID)
+	}
 	if lockKey != "" {
 		if holder := m.activeByMeeting[lockKey]; holder != nil {
 			m.mu.Unlock()
 			return holder.record, fmt.Errorf("meeting %s is already attended by bot %q (single-bot arbitration)", lockKey, holder.bot.ID)
 		}
+		if holderBot, joining := m.joiningByMeeting[lockKey]; joining {
+			m.mu.Unlock()
+			return store.MeetingRecord{}, fmt.Errorf("meeting %s is already being joined by bot %q (single-bot arbitration)", lockKey, holderBot)
+		}
+	}
+	m.joiningByBot[bot.ID] = lockKey
+	if lockKey != "" {
+		m.joiningByMeeting[lockKey] = bot.ID
 	}
 	id := m.botIdentities[bot.ID]
 	m.mu.Unlock()
+
+	releaseReservation := func() {
+		m.mu.Lock()
+		delete(m.joiningByBot, bot.ID)
+		if lockKey != "" && m.joiningByMeeting[lockKey] == bot.ID {
+			delete(m.joiningByMeeting, lockKey)
+		}
+		m.mu.Unlock()
+	}
 
 	meetingID, err := client.BotJoinMeeting(ctx, callID, meetingNo, password)
 	rec := store.MeetingRecord{
@@ -279,6 +312,7 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 		JoinedAt:  m.now().UTC(),
 	}
 	if err != nil {
+		releaseReservation()
 		rec.Status = "failed"
 		rec.Error = err.Error()
 		rec.EndedAt = m.now().UTC()
@@ -310,6 +344,10 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 	}
 
 	m.mu.Lock()
+	delete(m.joiningByBot, bot.ID)
+	if lockKey != "" && m.joiningByMeeting[lockKey] == bot.ID {
+		delete(m.joiningByMeeting, lockKey)
+	}
 	m.activeByBot[bot.ID] = sess
 	m.activeByMeeting[meetingID] = sess
 	if meetingNo != "" {

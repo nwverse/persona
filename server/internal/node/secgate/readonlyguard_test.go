@@ -231,6 +231,23 @@ func TestReadPaths(t *testing.T) {
 	}
 }
 
+func TestExecutionCwdForBashPermissionRequest(t *testing.T) {
+	cwd := "/work/repo/sub"
+	if got := ExecutionCwdFor("PermissionRequest", "Bash", cwd); got != cwd {
+		t.Fatalf("Bash permission card should carry the real cwd: got %q", got)
+	}
+	for _, tc := range []struct{ event, tool string }{
+		{"PreToolUse", "Bash"},
+		{"PermissionRequest", "Read"},
+		{"PermissionRequest", "mcp__persona__mail_send"},
+		{"PostToolUse", "Bash"},
+	} {
+		if got := ExecutionCwdFor(tc.event, tc.tool, cwd); got != "" {
+			t.Fatalf("ExecutionCwdFor(%q,%q)=%q, want empty", tc.event, tc.tool, got)
+		}
+	}
+}
+
 func TestLoopWithLeadingCommentAndTab(t *testing.T) {
 	if !LoopPaths("Bash", json.RawMessage(`{"command":"# inspect\nfor\tf in a b; do head -n 2 $f; done"}`), t.TempDir()) {
 		t.Fatal("fixed loop not recognized")

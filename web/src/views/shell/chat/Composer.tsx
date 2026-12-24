@@ -1,3 +1,4 @@
+import { countUse, withUse } from "../../../lib/ui-placement-activation";
 import { conversationDeletionScope, conversationKeyDeleted } from "../../../lib/conversation-deleted";
 import { storedValue } from "../../../lib/compatibility";
 // Beautiful UI's Prompt Bar, wired to a session: multi-line input, / commands, @ files and sessions, image attachments
@@ -185,7 +186,7 @@ function ComposerBody({
   needsYou,
   deliveryMode = "send",
   canSteer,
-  followUpMode,
+  followUpMode: rawFollowUpMode,
   disabled,
   keepDraftFocus,
   commands = AGENT_COMMANDS,
@@ -947,12 +948,23 @@ function ComposerBody({
   const quickPrompts = useQuickPrompts(draft.startsWith("/"));
   const activeManager = useShownManager();
   const bottomActionEl = useContext(ComposerBottomActionSlot)?.[0];
+  const actionBase = offeredAction && composerPlacements.trailingActions.has(offeredAction.placementId)
+    ? (composerPlacements.inComposerRight.some(({ id }) => id === offeredAction.placementId) ? offeredAction : { ...offeredAction, primary: false })
+    : undefined;
+  const action = actionBase
+    ? (() => {
+        const next = { ...actionBase };
+        next.onClick = withUse(actionBase.placementId, actionBase.onClick, !composerPlacements.inComposerRight.some(({ id }) => id === actionBase.placementId));
+        return next;
+      })()
+    : undefined;
+  const followUpMode = rawFollowUpMode && {
+    ...rawFollowUpMode,
+    onToggle: withUse("core/composer.follow-up-mode", rawFollowUpMode.onToggle, !composerPlacements.inComposer.some(({ id }) => id === "core/composer.follow-up-mode")),
+  };
   const followUpControl = followUpMode && !editor && !blocked && !disabled
     ? <FollowUpModeToggle key="core/composer.follow-up-mode" {...followUpMode} />
     : null;
-  const action = offeredAction && composerPlacements.trailingActions.has(offeredAction.placementId)
-    ? (composerPlacements.inComposerRight.some(({ id }) => id === offeredAction.placementId) ? offeredAction : { ...offeredAction, primary: false })
-    : undefined;
   const privatePlacements = usePrivateUIPlacements();
   const privateGeneration = usePrivateUIPlacementsGeneration();
   const phoneViewport = useMedia(PHONE);
@@ -1106,18 +1118,22 @@ function ComposerBody({
   };
   const pickPanel = (p: PanelPick, at: MentionToken | null) => {
     if (p.kind === "browse") return replaceAtCaret([p.insert], at);
+    const overflow = !at;
     if (p.kind === "row") {
-      if (!at) setPlusOpen(false);
+      countUse(`core/composer.reference-${p.row.kind}`, overflow);
+      if (overflow) setPlusOpen(false);
       return pickRow(p.row, at);
     }
     if (at) replaceAtCaret([], at);
     else setPlusOpen(false);
     if (p.action === "attach") {
+      countUse("core/composer.attach-local", overflow);
       reselectFile.current = null;
       openFilePicker();
       // from the +, the caret goes back to the box as after any other pick (the dialog hands the focus back to it)
       if (!at && hasFinePointer()) requestAnimationFrame(focusBox);
     } else {
+      countUse("core/composer.attach-plan", overflow);
       planMode?.toggle();
       requestAnimationFrame(focusBox);
     }
@@ -1137,6 +1153,7 @@ function ComposerBody({
   }, []);
   const togglePlus = () => {
     if (plusOpen) return setPlusOpen(false);
+    countUse("core/composer.open-attachments");
     setPlusOpen(true);
     // one panel at a time: the / palette (and a typed @'s panel) close until the box is typed in again
     setDismissed(true);
@@ -1249,6 +1266,7 @@ function ComposerBody({
     if (!alive() || !canWriteDraft()) return;
     if (!input.current) return;
     if (item.manager !== shownManager() || item.generation !== privatePlacementsGeneration()) return;
+    countUse(item.placementId);
     fillDraft(readInlineDraft(item.text), true);
   };
   const typed = Boolean(draft.trim() || pastedBlocks.length || hasAttachments || contexts.length || quote);
@@ -1513,6 +1531,9 @@ function ComposerBody({
       setDraft([]);
       return;
     }
+    if (c.key?.startsWith("saved:") && savedPromptCatalog.manager === shownManager()) {
+      countUse(`saved-prompt/fill_draft/${c.key.slice(6)}`, true);
+    }
     changeText(c.text);
     focusBox();
   };
@@ -1613,6 +1634,7 @@ function ComposerBody({
               const { id } = entry;
               if (id === "module/voice/dictation") return !compact && !editor && !disabled && !blocked && !loadingDraft && (
                 <OverflowDictationButton key={id} onStart={() => {
+                  countUse("module/voice/dictation", true);
                   setPlusOpen(false);
                   setOverflowDictating(true);
                 }} />
@@ -1937,7 +1959,7 @@ function ComposerBody({
             ))}
           </div>
         )}
-        <div data-dictating={dictating || undefined} className={cx("flex items-center gap-1 [@media(pointer:coarse)]:gap-2", composerPlacements.inComposer.some(({ id }) => isStatusControl(id)) && "flex-wrap", dictating && "[&>*:not([data-dictation-control])]:!hidden")}>
+        <div data-composer-toolbar data-dictating={dictating || undefined} className={cx("flex min-w-0 flex-nowrap items-center gap-1 [@media(pointer:coarse)]:gap-2", dictating && "[&>*:not([data-dictation-control])]:!hidden")}>
           <input
             ref={fileInput}
             type="file"
@@ -2031,7 +2053,7 @@ function ComposerBody({
                 {!toolbar.some((e) => e.id === "core/composer.open-attachments") && plusButton}
                 {inComposerLeft.map(({ id }) => slotNode(id))}
                 {/* not overflow-hidden: the chips' tap areas reach past this row (touch-hit); the footer truncates its own text */}
-                <div className="min-w-0 flex-1 px-1 text-[11.5px] whitespace-nowrap text-ink-3">{footer}</div>
+                <div className={cx("min-w-0 flex-1 text-[11.5px] whitespace-nowrap text-ink-3", Boolean(footer) && "px-1")}>{footer}</div>
                 {inComposerRight.map(({ id }) => slotNode(id))}
                 {!toolbar.some((e) => e.id === "module/voice/dictation") && (dictating || overflowDictating) && makeDictationNode(overflowDictating)}
                 {bottomActionEl && actionNode && bottomBar.some((e) => e.id === COMPOSER_VOICE_CALL) ? createPortal(actionNode, bottomActionEl) : null}

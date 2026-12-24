@@ -55,5 +55,5 @@
   "client_coverage_lockout_body": "最低要件を引き上げる前に、このサーバーを管理できる到達可能な手段を確保し、動作を確認してください。",
   "client_coverage_lockout_web": "ブラウザで Hub に同梱された Web 画面を開いてください。ネイティブアプリの最低要件の対象外です。",
   "client_coverage_lockout_local": "Hub マシンで personad upgrade check を実行し、リスクを承認する場合は --allow-client-incompat を付けてローカル切り替えを行ってください。",
-  "client_coverage_lockout_restore": "切り替えが既に行われた場合は、controlled-upgrade ディレクトリのペア回復マニフェストとバックアップから、以前のプログラムとデータベースを復元してください。"
+  "client_coverage_lockout_restore": "切り替えが既に行われた場合は、以前の Hub プログラムを復元して起動してください。この直接経路は controlled-upgrade の回復マニフェストやデータベースバックアップを生成しません。"
 }

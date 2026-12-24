@@ -55,5 +55,5 @@
   "client_coverage_lockout_body": "在抬升门槛前，请保留一个可达的管理途径并确认其可用。",
   "client_coverage_lockout_web": "在浏览器中打开随 Hub 提供的 Web 界面；它不受原生应用最低版本限制。",
   "client_coverage_lockout_local": "在 Hub 机器上运行 personad upgrade check；如接受风险，再用 --allow-client-incompat 执行本机切换。",
-  "client_coverage_lockout_restore": "若切换已经发生，请依据 controlled-upgrade 目录中的成对恢复清单与备份，恢复此前的程序和数据库。"
+  "client_coverage_lockout_restore": "若切换已经发生，请恢复并启动此前版本的 Hub 程序；此直接路径不会生成 controlled-upgrade 恢复清单或数据库备份。"
 }
