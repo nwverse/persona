@@ -19,7 +19,7 @@
   "execution_fallback": "Use “{mode}” for this task",
   "execution_readonly": "This environment is read-only. Choose one that allows edits.",
   "execution_unverified": "Couldn’t verify permissions. Refresh and try again.",
-  "execution_agent_unknown_next": "To go on: have Persona close this read-only task and start a new one, and confirm the permission yourself on its Start card. Or switch to a launcher it recognizes, such as Claude Code or Codex.",
+  "execution_agent_unknown_next": "To go on: have Persona close this read-only task and start a new one, and confirm the permission yourself on its Start card. Or switch to a launcher it recognizes, such as Claude Code.",
   "execution_agent_settings": "This Agent’s own settings decide its permission, so Persona can’t allow it here.",
   "execution_new_task_next": "To go on: have Persona close this read-only task and start a new one.",
   "execution_offline_next": "Choose this once the computer is back. To use another one, have Persona start a new task.",
