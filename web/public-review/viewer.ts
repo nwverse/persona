@@ -96,6 +96,9 @@ const LINK_STATUSES: ReadonlySet<number> = new Set([401, 403, 404, 410]);
 /** The longest comment the hub takes, in characters. */
 export const MAX_COMMENT_CHARS = 4000;
 
+/** `errorCode` beside a first comment whose name did not save, so the comment was never sent. */
+const NAME_NOT_SAVED = "name_not_saved";
+
 /** Failures with no answer from the hub: the comment may have arrived all the same. */
 const UNCONFIRMED: ReadonlySet<string> = new Set(["network_error", "invalid_response"]);
 
@@ -107,7 +110,7 @@ export function sendErrorText(code: string, form: SendForm["form"]): "" | "name_
   if (!code || code === "locked") return "";
   if (code === "rate_limited") return "rate_limited";
   if (code === "invalid_display_name") return "name_invalid";
-  if (form === "name") return "name_failed";
+  if (form === "name" || code === NAME_NOT_SAVED) return "name_failed";
   if (code === "display_name_required") return "name_required";
   if (code === "invalid_comment") return "comment_invalid";
   return UNCONFIRMED.has(code) ? "comment_unconfirmed" : "comment_failed";
@@ -215,35 +218,55 @@ export class ReviewViewerController {
     this.state.errorSeq++;
   }
 
+  /** Moving to `sectionKey` with no reply open: a failed send's note goes with the form it left, but stays for that
+   *  paragraph's own new comment (a send can fail after the reader moved on, and is told when they come back) and for
+   *  the name popover. */
+  private leaveForms(sectionKey: string | null) {
+    const at = this.state.errorAt;
+    if (at?.form === "name" || (sectionKey !== null && isCommentForm(at, sectionKey, null))) return;
+    this.clearError();
+  }
+
   /** Forgets a failed send's note, when its form goes away or is sent again. */
   private clearError() {
     this.state.errorCode = "";
     this.state.errorAt = null;
   }
 
-  /** A comment whose send ended with no answer: the hub may have saved it. The next try of the same comment looks for
-   *  it before sending, so a lost answer does not make two comments. `known`: the comments that were there before. */
-  private unconfirmed: { sectionKey: string; parentId: string | null; body: string; known: Set<string> } | null = null;
+  /** A comment whose send ended with no answer: the hub may have saved it. The next try of the same comment (the same
+   *  place, text and quoted words) looks for it before sending, so a lost answer does not make two comments. `known`:
+   *  the comments that were there before. Kept until that comment is found or gets an answer of its own. */
+  private unconfirmed: { sectionKey: string; parentId: string | null; body: string; quote: string; known: Set<string> } | null = null;
 
-  /** Posts a comment, unless the same one was sent before with no answer and has arrived since: then that one is it. */
+  /** Posts a comment, unless the same one was sent before with no answer and has arrived since: then that one is it.
+   *  Null when looking for it found the link asking for its passcode again: nothing is sent then. */
   private async postComment(sectionKey: string, parentId: string | null, body: string, quote: SelectedQuote | null, displayName?: string): Promise<ReviewCommentItem | null> {
+    const quoted = quote?.text ?? "";
     const lost = this.unconfirmed;
-    if (lost && lost.sectionKey === sectionKey && lost.parentId === parentId && lost.body === body) {
+    const same = !!lost && lost.sectionKey === sectionKey && lost.parentId === parentId && lost.body === body && lost.quote === quoted;
+    if (lost && same) {
       this.applyPayload(await fetchPublicReview(this.token, this.inviteToken));
-      this.unconfirmed = null;
-      if (this.state.phase !== "ready") return null; // the link asks for its passcode again: nothing more to send now
-      const arrived = this.state.comments.find((c) => c.is_mine && !lost.known.has(c.id) && c.section_key === sectionKey && (c.parent_id ?? null) === parentId && c.body === body);
-      if (arrived) return arrived;
+      if (this.state.phase !== "ready") return null;
+      const arrived = this.state.comments.find(
+        (c) => c.is_mine && !lost.known.has(c.id) && c.section_key === sectionKey && (c.parent_id ?? null) === parentId && c.body === body && (c.quote_text ?? "") === quoted,
+      );
+      if (arrived) {
+        this.unconfirmed = null;
+        return arrived;
+      }
+      // the owner locked the review meanwhile: say so without another send
+      if (this.state.review?.locked) throw new ReviewApiError("locked", 423);
     }
-    const known = new Set(this.state.comments.map((c) => c.id));
+    const known = same && lost ? lost.known : new Set(this.state.comments.map((c) => c.id));
     try {
       const res = await createPublicComment(this.token, buildCommentInput(sectionKey, parentId, body, quote, displayName), this.inviteToken);
-      this.unconfirmed = null;
+      if (same) this.unconfirmed = null;
       if (!displayName) this.state.viewer = res.viewer;
       this.state.comments = [...this.state.comments, res.comment];
       return res.comment;
     } catch (err) {
-      this.unconfirmed = !(err instanceof ReviewApiError) || UNCONFIRMED.has(err.code) ? { sectionKey, parentId, body, known } : null;
+      if (!(err instanceof ReviewApiError) || UNCONFIRMED.has(err.code)) this.unconfirmed = { sectionKey, parentId, body, quote: quoted, known };
+      else if (same) this.unconfirmed = null;
       throw err;
     }
   }
@@ -279,7 +302,7 @@ export class ReviewViewerController {
   selectSection(sectionKey: string | null) {
     this.state.activeSection = sectionKey;
     this.state.replyToId = null;
-    this.clearError();
+    this.leaveForms(sectionKey);
     if (!sectionKey || (this.state.selectedQuote && this.state.selectedQuote.sectionKey !== sectionKey)) {
       this.state.selectedQuote = null;
     }
@@ -303,7 +326,7 @@ export class ReviewViewerController {
     this.state.activeSection = quote.sectionKey;
     this.state.replyToId = null;
     this.state.activeHighlightCommentId = null;
-    this.clearError();
+    this.leaveForms(quote.sectionKey);
     this.emit();
   }
 
@@ -316,7 +339,7 @@ export class ReviewViewerController {
     this.state.activeSection = sectionKey;
     this.state.activeHighlightCommentId = commentId;
     this.state.replyToId = null;
-    this.clearError();
+    this.leaveForms(sectionKey);
     this.emit();
   }
 
@@ -352,11 +375,13 @@ export class ReviewViewerController {
     const pending = this.state.nicknamePrompt.pendingSubmit;
     // a failure is told where the name was typed: in the popover, or beside the first comment
     let at: SendForm = this.state.nicknamePrompt.open || !pending ? { form: "name" } : { form: "comment", sectionKey: pending.sectionKey, parentId: pending.parentId };
+    let named = false;
     this.state.busy = true;
     this.clearError();
     this.emit();
     try {
       const { viewer } = await updatePublicProfile(this.token, trimmed, this.inviteToken);
+      named = true;
       this.state.viewer = viewer;
       this.state.comments = this.state.comments.map((c) => (c.is_mine ? { ...c, author_name: viewer.display_name } : c));
       this.state.nicknamePrompt = { open: false };
@@ -369,6 +394,10 @@ export class ReviewViewerController {
       return true;
     } catch (err) {
       this.sendFailed(err, at);
+      // beside a first comment, a name that did not save is the name's failure: the comment was not sent at all
+      if (!named && this.state.errorAt?.form === "comment" && this.state.errorCode !== "rate_limited" && this.state.errorCode !== "invalid_display_name") {
+        this.state.errorCode = NAME_NOT_SAVED;
+      }
       return false;
     } finally {
       this.state.busy = false;

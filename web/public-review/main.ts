@@ -131,7 +131,7 @@ function focusFailedForm() {
     : s.activeSection === at.sectionKey ? root?.querySelector<HTMLElement>(".review-composer-new") : null;
   if (!form) return;
   const text = sendErrorText(s.errorCode, "comment");
-  const name = text === "name_invalid" || text === "name_required" ? form.querySelector<HTMLInputElement>(".review-composer-name") : null;
+  const name = text === "name_invalid" || text === "name_required" || text === "name_failed" ? form.querySelector<HTMLInputElement>(".review-composer-name") : null;
   (name ?? form.querySelector<HTMLTextAreaElement>("textarea"))?.focus({ preventScroll: true });
 }
 let lastPanelKey = "";
@@ -782,6 +782,7 @@ function renderComposer(sectionKey: string, parentId: string | null, replyAuthor
   }
   if (parentId) {
     const cancel = button("review-btn review-btn-quiet", t("public-review.cancel"));
+    cancel.disabled = state.busy; // a reply on its way cannot be called back
     cancel.addEventListener("click", () => controller.setReplyTo(null));
     row.append(cancel);
   }
