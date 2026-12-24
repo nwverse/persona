@@ -40,9 +40,10 @@ final class AppController {
     private var shownSessionRead = 0
     private var sidebarRoster: Data?
     private var sidebarTrees: [Bool: Data] = [:]
-    private lazy var sidebarProjection = LatestProjection(compute: ConversationSidebar.compute) { [weak self] projection in
-        self?.window.conversationsChanged(projection)
-    }
+    private lazy var sidebarProjection = LatestProjection<ConversationSidebar.Input, ConversationSidebar.Projection>(
+        compute: { await ConversationSidebar.compute($0) },
+        deliver: { [weak self] in self?.window.conversationsChanged($0) }
+    )
     private var sidebarTreeRead: Task<Void, Never>?
     private var sidebarTreeRefreshPending = false
     private var sidebarPagesRead: Task<Void, Never>?
@@ -186,7 +187,10 @@ final class AppController {
             self.store.save(current)
             (self.client?.transport as? URLSessionTransport)?.updatePinSet(rotated)
         }
-        socket.onLink = { [weak self] state in self?.linkChanged(state) }
+        socket.onLink = { [weak self, weak socket] state in
+            guard let self, self.socket === socket else { return }
+            self.linkChanged(state)
+        }
         socket.onEvent = { [weak self, weak socket] event in
             guard let self, self.socket === socket else { return }
             self.received(event)
@@ -424,8 +428,9 @@ final class AppController {
         sidebarPagesRead?.cancel()
         guard let client else { return }
         sidebarPagesRead = Task { [weak self] in
-            guard let omitted = try? await client.sidebarOmissions(), !Task.isCancelled else { return }
-            self?.window.sidebarOmissionsChanged(omitted)
+            guard let omitted = try? await client.sidebarOmissions(),
+                  let self, !Task.isCancelled, self.client === client else { return }
+            self.window.sidebarOmissionsChanged(omitted)
         }
     }
 
@@ -551,7 +556,14 @@ final class AppController {
         }
     }
 
+    /// Everything here goes at once, and only then is the hub told, however long it takes: nothing below the wait touches
+    /// this object, which may be paired again by then. What the old hub still answers is dropped, as its client is gone.
     func signOut() async {
+        guard account != nil || client != nil else { return }
+        let pairing = Pairing(store: store)
+        let left = pairing.forget()
+        account = nil
+        client = nil
         socket?.stop()
         socket = nil
         incompatibility = nil
@@ -559,14 +571,12 @@ final class AppController {
         window.hideCompatibilityGuide()
         uiPlacements.reset()
         resetSavedPrompts()
-        await Pairing(store: store).signOut()
-        account = nil
-        client = nil
         sessions = []
         resetConversationSidebar()
         counts = CountsBook()
         countsChanged()
         window.showSetup()
+        if let left { await pairing.revoke(left) }
     }
 
     func settingsValue() -> Value {
