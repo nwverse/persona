@@ -204,7 +204,7 @@ func TestCanStopOutsideProcRapid(t *testing.T) {
 		port.claudeCmd[0] = rapid.Bool().Draw(rt, "claudeCmd")
 		port.same[pid] = rapid.Bool().Draw(rt, "same")
 
-		proc := NewBgProc(pid, id, entrypoint, "/w", "", "", kind, "waiting", 0, "", parkedJobID, spare, startedAt, fileMark, "", 0, "", "/profile/sessions")
+		proc := NewBgProc(pid, id, entrypoint, "/w", "", "", kind, "waiting", 0, parkedJobID, "", spare, startedAt, fileMark, "", 0, "", "/profile/sessions")
 		got := CanStopOutsideProc(proc, port)
 		want := port.stopSupported &&
 			pid > 1 &&

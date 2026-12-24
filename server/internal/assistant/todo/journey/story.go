@@ -107,6 +107,28 @@ func pendingDecisionApplies(in Input) bool {
 	return pending.Ask.Outcome == "cannot" && in.AskWaiting && t.CancelledAt.IsZero() && t.DoneBy != "cancelled"
 }
 
+// closedCannotWaiting says a closed task still has an unanswered cannot conclusion waiting for the owner. It reads the
+// host's wait facts (AskWaiting and AskWaitingCannot), never withheld PendingDecision details, so full, scoped and
+// extension reads agree on the next action; a stale round from before the latest reopen, a cancelled task and a plain
+// closed task never match.
+func closedCannotWaiting(in Input) bool {
+	t := in.Todo
+	if taskOpen(t) || !in.AskWaiting || !t.CancelledAt.IsZero() || t.DoneBy == "cancelled" {
+		return false
+	}
+	askedAt := in.AskAskedAt
+	if in.PendingDecision != nil {
+		askedAt = in.PendingDecision.AskedAt
+	}
+	if !t.ReopenedAt.IsZero() && (askedAt.IsZero() || askedAt.Before(t.ReopenedAt)) {
+		return false
+	}
+	if in.AskWaitingCannot {
+		return true
+	}
+	return in.PendingDecision != nil && in.PendingDecision.Ask.Outcome == "cannot"
+}
+
 func storyBriefRef(t Todo) string {
 	if t.Brief != nil && t.Brief.ID != "" {
 		return "brief:" + string(t.Brief.ID)

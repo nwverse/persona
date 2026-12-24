@@ -11,8 +11,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -324,25 +324,25 @@ func agyPresenceHeldWith(dir, conversation string, companionOwns func(writtenAt,
 		agyPresenceLockProbe, companionOwns)
 }
 
-// agyCompanionTurn tracks the node's own driving work through the Antigravity companion for one conversation so that,
-// where no kernel lock table can be read, the companion's own turns and settling transcript exports are not mistaken
-// for an external terminal agy writing the transcript.
-type agyCompanionTurn struct {
-	inFlight              int
-	active                bool
-	sawWorking, cancelled bool // cancelled: an async stop is acknowledged and the companion is still unwinding
-	ownerSerial           int
-	seq                   uint64
-	endedAt               time.Time
-}
+// agyCompanionTurn is the per-conversation companion driving-turn state machine, owned by agentexec/agy. The root
+// keeps the white-box name and the registry map/lock.
+type agyCompanionTurn = agy.WorkTurn
 
 func agyMethodWritesTranscript(method string) bool {
-	switch method {
-	case "session.send", proto.MethodSessionSendUnseen, "session.queue.send_now",
-		"session.interrupt", "session.fork", "session.rewind":
-		return true
+	return agy.MethodWritesTranscript(method)
+}
+
+// agyWorkEntryLocked returns the registry's turn entry for conversation, creating it. Callers hold b.mu.
+func (b *runtimeRegistry) agyWorkEntryLocked(conversation string) *agyCompanionTurn {
+	if b.agyWork == nil {
+		b.agyWork = map[string]*agyCompanionTurn{}
 	}
-	return false
+	e := b.agyWork[conversation]
+	if e == nil {
+		e = &agyCompanionTurn{}
+		b.agyWork[conversation] = e
+	}
+	return e
 }
 
 // runtimeSessionWorkingLocked reports whether h currently lists id as working or blocked. Callers hold b.mu (never h.mu).
@@ -371,19 +371,8 @@ func (b *runtimeRegistry) agyWorkBegin(h *runtimeConn, method, id string) func(e
 		return func(error, bool) {}
 	}
 	b.mu.Lock()
-	if b.agyWork == nil {
-		b.agyWork = map[string]*agyCompanionTurn{}
-	}
-	e := b.agyWork[conversation]
-	if e == nil {
-		e = &agyCompanionTurn{}
-		b.agyWork[conversation] = e
-	}
-	e.seq++
-	callSeq := e.seq
-	if agyMethodWritesTranscript(method) {
-		e.inFlight++
-	}
+	e := b.agyWorkEntryLocked(conversation)
+	callSeq := e.BeginCall(method)
 	b.mu.Unlock()
 
 	return func(err error, settled bool) {
@@ -394,35 +383,7 @@ func (b *runtimeRegistry) agyWorkBegin(h *runtimeConn, method, id string) func(e
 		if e == nil {
 			return
 		}
-		if agyMethodWritesTranscript(method) && e.inFlight > 0 {
-			e.inFlight--
-		}
-		if err == nil {
-			switch method {
-			case "session.send", proto.MethodSessionSendUnseen, "session.queue.send_now":
-				// Preserve sawWorking if the turn was already confirmed working on this connection, or if the
-				// companion already pushed StatusWorking/StatusBlocked while session.send was in flight.
-				wasWorking := e.active && e.sawWorking && e.ownerSerial == h.serial
-				e.active = true
-				e.ownerSerial = h.serial
-				e.sawWorking, e.cancelled = wasWorking || runtimeSessionWorkingLocked(h, id), false
-				e.endedAt = now
-			case "session.interrupt":
-				e.endedAt = now
-				e.cancelled = callSeq != e.seq && e.cancelled || callSeq == e.seq && !settled
-				// Only clear active when the companion confirmed the turn settled and no newer call superseded it.
-				if settled && callSeq == e.seq {
-					e.active = false
-					e.sawWorking = false
-				}
-			case "session.close":
-				if callSeq == e.seq {
-					e.active, e.sawWorking, e.cancelled = false, false, false
-				}
-			default: // session.fork, session.rewind
-				e.endedAt = now
-			}
-		}
+		e.Finish(method, callSeq, err, settled, h.serial, runtimeSessionWorkingLocked(h, id), now)
 		b.pruneAgyWorkLocked(now)
 	}
 }
@@ -438,15 +399,8 @@ func (b *runtimeRegistry) agyWorkDelta(h *runtimeConn, id string) {
 	}
 	now := agyPresenceNow()
 	b.mu.Lock()
-	if b.agyWork == nil {
-		b.agyWork = map[string]*agyCompanionTurn{}
-	}
-	e := b.agyWork[conversation]
-	if e == nil {
-		e = &agyCompanionTurn{}
-		b.agyWork[conversation] = e
-	}
-	e.endedAt = now
+	e := b.agyWorkEntryLocked(conversation)
+	e.MarkDelta(now)
 	b.pruneAgyWorkLocked(now)
 	b.mu.Unlock()
 }
@@ -463,27 +417,11 @@ func (b *runtimeRegistry) agyWorkObserveSessionsLocked(h *runtimeConn, agent str
 		}
 	}
 	for conv, e := range b.agyWork {
-		if !e.active || e.ownerSerial != h.serial {
+		if !e.Active || e.OwnerSerial != h.serial {
 			continue
 		}
 		status, listed := statusByConv[conv]
-		// Expire an unconfirmed fast turn before inspecting StatusWorking so it can never later latch onto an external
-		// terminal agy's working status. An acknowledged cancel that still reports working is not expired, though.
-		if !e.sawWorking && e.inFlight == 0 && now.Sub(e.endedAt) > agyExportSettleWindow && !(e.cancelled && listed && (status == proto.StatusWorking || status == proto.StatusBlocked)) {
-			e.active, e.cancelled = false, false
-			continue
-		}
-		if listed && (status == proto.StatusWorking || status == proto.StatusBlocked) {
-			e.sawWorking = true
-			e.endedAt = now
-			continue
-		}
-		// An acknowledged cancel ends on the first non-working status the companion pushes, even when StatusWorking
-		// was never seen and the export settle window has not passed.
-		if e.sawWorking || nodekit.CancelledTurnEnds(e.cancelled, listed && (status == proto.StatusWorking || status == proto.StatusBlocked)) || !listed {
-			e.active, e.sawWorking, e.cancelled = false, false, false
-			e.endedAt = now
-		}
+		e.Observe(status, listed, now, agyExportSettleWindow)
 	}
 	b.pruneAgyWorkLocked(now)
 }
@@ -491,26 +429,12 @@ func (b *runtimeRegistry) agyWorkObserveSessionsLocked(h *runtimeConn, agent str
 // agyWorkRemoveConnLocked clears active turns owned by a disconnecting companion connection. Callers hold b.mu.
 func (b *runtimeRegistry) agyWorkRemoveConnLocked(h *runtimeConn, now time.Time) {
 	for _, e := range b.agyWork {
-		if e.active && e.ownerSerial == h.serial {
-			e.active, e.sawWorking, e.cancelled = false, false, false
-			e.endedAt = now
-		}
+		e.DisconnectOwner(h.serial, now)
 	}
 }
 
 func (b *runtimeRegistry) pruneAgyWorkLocked(now time.Time) {
-	if len(b.agyWork) <= maxStarted {
-		return
-	}
-	cutoff := agyPresenceActiveWindow + agyExportSettleWindow
-	for conv, e := range b.agyWork {
-		if e.active && !e.sawWorking && e.inFlight == 0 && now.Sub(e.endedAt) > agyExportSettleWindow {
-			e.active, e.cancelled = false, false
-		}
-		if e.inFlight == 0 && !e.active && (e.endedAt.IsZero() || now.Sub(e.endedAt) > cutoff) {
-			delete(b.agyWork, conv)
-		}
-	}
+	agy.PruneWork(b.agyWork, now, agyPresenceActiveWindow, agyExportSettleWindow, maxStarted)
 }
 
 // agyCompanionOwnsWrite reports whether a transcript write at writtenAt is attributable to the companion's own active
@@ -525,16 +449,7 @@ func (b *runtimeRegistry) agyCompanionOwnsWrite(conversation string, writtenAt, 
 	if e == nil {
 		return false
 	}
-	if e.inFlight > 0 {
-		return true
-	}
-	if e.active {
-		if e.sawWorking || now.Sub(e.endedAt) <= agyExportSettleWindow {
-			return true
-		}
-		e.active, e.cancelled = false, false
-	}
-	return !e.endedAt.IsZero() && !writtenAt.After(e.endedAt.Add(agyExportSettleWindow))
+	return e.OwnsWrite(writtenAt, now, agyExportSettleWindow)
 }
 
 // agyTurnActive reports whether the node currently has an in-flight or unsettled companion driving call for id.
@@ -553,20 +468,7 @@ func (b *runtimeRegistry) agyTurnActive(h *runtimeConn, id string) bool {
 	if e == nil {
 		return false
 	}
-	if e.inFlight > 0 {
-		return true
-	}
-	if !e.active || e.ownerSerial != h.serial {
-		return false
-	}
-	if e.sawWorking {
-		return true
-	}
-	if now.Sub(e.endedAt) <= agyExportSettleWindow {
-		return true
-	}
-	e.active, e.cancelled = false, false
-	return false
+	return e.IsActive(h.serial, now, agyExportSettleWindow)
 }
 
 // agyDrives: the calls that make the companion run agy on a conversation (or change it), as opposed to reading it.
@@ -603,6 +505,7 @@ func (n *Node) agyHeldCall(ctx context.Context, method, id, pane string, a host.
 		}
 	}
 	if pane != "" && (method == "session.send" || method == "session.interrupt") {
+		msg.EchoSession = id
 		if res, err, handled := n.workAgentCalls(ctx, method, pane, a, params, msg); handled {
 			return res, err
 		}

@@ -300,8 +300,7 @@ func (g superviseSignal) level() string {
 	return supervisionTriage
 }
 
-// userLevel reports whether a supervision signal in a side conversation needs user attention (a decision, a review to
-// accept, or an agent waiting for an answer) rather than info-level or routine monitoring updates.
+// userLevel reports whether a supervision signal is an action-level event rather than an info/monitoring update.
 func (g superviseSignal) userLevel() bool {
 	if g.level() == supervisionInfo {
 		return false
@@ -535,7 +534,6 @@ type superviseBook struct {
 	endedUncertainHolds                     map[string]supervisionHold
 	stallsHandled                           map[string]handledStall
 	stallsHandledLoaded, stallsHandledDirty bool
-	sideLinks                               map[string][]string // side conversation → task/conversation links to attach to its user-level supervision push
 	// failSeen: tasks whose failed start a supervision message carried, when, and for which conversation
 	// (start_remedy.go remedyTurnEnded)
 	failSeen map[string]failSeen
@@ -565,11 +563,7 @@ type investigationWakeRecord struct {
 func (b *superviseBook) init() {
 	if b.pending == nil {
 		b.pending, b.sent, b.asks = map[string]superviseSignal{}, map[string]string{}, map[string]string{}
-		b.sideLinks = map[string][]string{}
 		b.legacyBackground = map[string]bool{}
-	}
-	if b.sideLinks == nil {
-		b.sideLinks = map[string][]string{}
 	}
 	if b.failSeen == nil {
 		b.failSeen = map[string]failSeen{}

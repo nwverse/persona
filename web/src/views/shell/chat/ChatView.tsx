@@ -12,7 +12,7 @@ import { taskInConversation } from "../../../lib/task-cards";
 import { byTime } from "../../../lib/times";
 import { decisionLaterKey } from "../../../lib/assistant-entries";
 import { usePromptCacheExpired } from "../../../lib/prompt-cache";
-import { lazy, memo, Suspense, useCallback, useContext, useEffect, useEffectEvent, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from "react";
+import { lazy, memo, Suspense, useCallback, useContext, useEffect, useEffectEvent, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { api, ApiError, errorText, isEdgeAuthError, sessionPath } from "../../../lib/api";
 import type { TextAnchor } from "../../../lib/comments";
@@ -69,6 +69,7 @@ import { isComposerDraftRecovery, markEdgeAuthRejected } from "../../../lib/comp
 import { backgroundSource, projectChatLines, emptyResponseKey, exchangeSteps, freshWords, isUserInput, openRecap, parseUserText, savedReply, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../../lib/turns";
 import { collectBlockedReviewIds } from "../../../lib/internal-card-review";
 import { foldsBackgroundRounds, relayNeedsAttention } from "../../../lib/background-fold";
+import { foregroundTurnOf } from "../../../lib/turns";
 import type { ActivePendingSignals } from "../../../lib/main-chat-fold";
 import type { BackgroundTask, BranchRef, Interaction, Item, Session, Subagent } from "../../../lib/types";
 import { REVIEW_FEATURE, SESSION_REVIEW_FEATURE } from "../../../lib/types";
@@ -374,7 +375,14 @@ const READER_SCROLL_MS = 1_000;
 
 /** Transcript rows in normal flex flow: short conversations, and the fallback shown for the frame the virtualizer chunk
  *  is loading. */
-function TranscriptRowsFlow({ rows }: { rows: readonly VirtualTranscriptRow[] }) {
+function TranscriptRowsFlow({ rows, scrollEl, preview, virtualRef }: {
+  rows: readonly VirtualTranscriptRow[];
+  scrollEl: HTMLElement | null;
+  preview: { heights: Map<string, number> };
+  virtualRef: RefObject<VirtualTranscriptController | null>;
+}) {
+  // Suspense can replace the preview without rendering ActiveChatView again.
+  useFlowRowHeights(scrollEl, preview.heights, virtualRef);
   return (
     <>
       {rows.map((row) => (
@@ -1100,11 +1108,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // the message is in, the hub has not said working yet (#3654): the live row covers that wait too
   const segs = useMemo(() => segments(live.items), [live.items]);
   const lastSeg = segs[segs.length - 1];
+  const activeForeground = useMemo(() => foregroundTurnOf(lastSeg), [lastSeg]);
   // Every tool step across the session's segments, used to assign command-only approval cards once globally.
   const sessionSteps = useMemo(() => segs.flatMap((seg) => exchangeSteps(seg)), [segs]);
   const endedThrough = live.streamEndedThrough;
   const inputAfterPreview = endedThrough !== undefined && endedThrough > 0 &&
-    live.items.some((item) => item.seq > endedThrough && !item.withdrawn && isUserInput(item));
+    live.items.some((item) => item.seq > endedThrough && !item.withdrawn && (isUserInput(item) || item.wake));
   // A replay can bind to the queued follow-up even though the prior segment already shows the same words.
   const queuedUser = lastSeg?.user;
   const progress = assistant && !outgoing && queuedUser?.queued && !lastSeg.answer &&
@@ -1121,20 +1130,23 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // An existing background command can keep the row working before the next foreground turn picks up the echo.
   // background_working alone is not proof the foreground is idle; pickupStateForWait only demotes it while this turn
   // has no foreground activity yet, so a live turn keeps the real working state (review P1).
-  const foregroundActive = Boolean(live.streaming || lastSeg?.answer ||
-    lastSeg?.steps.some((step) => step.kind === "thinking" || (step.kind === "tool" && !step.result)));
-  // An open tool call in the last segment is the transcript's proof that the foreground turn still runs: the hub's
-  // background flag (or a stale view) must not fold the turn while the tool result has not arrived (#40410).
-  const foregroundToolPending = Boolean(lastSeg?.steps.some((step) => step.kind === "tool" && !step.result));
+  const foregroundToolPending = activeForeground?.steps.some((step) => step.kind === "tool" && !step.result);
+  const foregroundThinking = activeForeground?.steps.some((step) => step.kind === "thinking");
+  const foregroundActive = Boolean(replyPreview || activeForeground?.answer || foregroundThinking || foregroundToolPending);
+  // A new tool call or unanswered thought after a turn boundary is foreground work even while the session row
+  // still reports background work. Older unresolved tools and thoughts stay outside this check.
+  const foregroundWorkPending = Boolean(foregroundToolPending ||
+    (lastSeg?.foregroundBoundary && foregroundThinking && !activeForeground?.answer));
   const pickupState = pickupStateForWait(state, session?.background_working, foregroundActive);
-  const inputKey = lastSeg?.user ? `${mid}/${sid}/${lastSeg.user.id}` : undefined;
+  const waitInput = activeForeground?.input;
+  const inputKey = waitInput ? `${mid}/${sid}/${waitInput.id}` : undefined;
   const status = {
     chat: `${mid}/${sid}`, inputKey, since: session?.state_since, updatedAt: session?.updated_at, seenAt: session?.seen_at,
     foreground: state === "working" && !session?.background_working, idle,
   };
   const previousStatus = useRef<(typeof status & { priorWorking: boolean; priorExit: boolean; outcomeSince?: string }) | undefined>(undefined);
   const previous = previousStatus.current?.chat === status.chat ? previousStatus.current : undefined;
-  const newInput = Boolean(inputKey && inputKey !== previous?.inputKey && !lastSeg?.user?.queued);
+  const newInput = Boolean(inputKey && waitInput === lastSeg?.user && inputKey !== previous?.inputKey && !lastSeg?.user?.queued);
   // A new echo while the same foreground run is still working does not take ownership of that run.
   const priorWorking = Boolean(status.foreground && previous?.foreground && status.since === previous.since &&
     (newInput || previous.priorWorking));
@@ -1162,14 +1174,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // The hub can deliver its idle update with the echo or just after it. Wait for it to stay idle
   // through the handoff before offering a retry, since the input and status come from separate streams.
   const idleAt = observedInput && observedKey === inputKey && !priorExit && !live.streaming && status.idle &&
-    (hubStateAt > observedInput.hubStateAt || hubStateAt > Date.parse(lastSeg?.user?.ts ?? ""))
+    (hubStateAt > observedInput.hubStateAt || hubStateAt > Date.parse(waitInput?.ts ?? ""))
     ? observedInput.seenAt + RETRY_IDLE_GRACE_MS : undefined;
   const settled = idleAt !== undefined && awaitNow >= idleAt;
-  const awaitedTurn = awaitingTurn(lastSeg, pickupState, awaitNow, priorExit && !lastSeg?.cut ? undefined : turnFailure, settled) ? lastSeg?.user?.id : undefined;
+  const awaitedTurn = awaitingTurn(activeForeground, pickupState, awaitNow, priorExit && !lastSeg?.cut ? undefined : turnFailure, settled) ? waitInput?.id : undefined;
   const awaiting = awaitedTurn !== undefined && awaitedTurn !== stoppedTurn && !streamEnded;
   const awaitingNow = useRef<string | undefined>(undefined);
   awaitingNow.current = awaiting ? awaitedTurn : undefined;
-  const waitStart = awaitedTurn ? lastSeg?.user?.ts : undefined;
+  const waitStart = awaitedTurn ? waitInput?.ts : undefined;
   const waitUntil = Math.min(Date.parse(waitStart ?? "") + AWAIT_MS, idleAt ?? Infinity);
   useEffect(() => {
     // draw again when the wait runs out, so a message nobody picks up stops looking worked on; once something answers
@@ -1181,7 +1193,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const timer = window.setTimeout(() => setAwaitNow(Date.now()), left + 10);
     return () => clearTimeout(timer);
   }, [waitUntil]);
-  const stopped = Boolean(stoppedTurn && stoppedTurn === lastSeg?.user?.id);
+  const stopped = Boolean(stoppedTurn && stoppedTurn === waitInput?.id);
   const canShowPreview = state !== "offline" && !stopped && !turnFailure;
   const streaming = Boolean(replyPreview) && !streamEnded && (state === "working" || canShowPreview);
   const compacting = session?.compaction?.state === "running";
@@ -2410,6 +2422,16 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       if (!scroller.current) return;
       compensate(segmentChanges(entries, heights.current));
     })), [compensate]);
+  // A flow section can disappear without another ChatView render when the virtualizer
+  // replaces its loading preview. Let React release the observation with the section.
+  const watchSegment = useCallback((section: HTMLElement | null) => {
+    if (!section || section.closest("[data-virtual-row]")) return;
+    const ro = sizes();
+    const h = section.getBoundingClientRect().height;
+    if (h > 0) heights.current.set(section, h);
+    ro.observe(section);
+    return () => ro.unobserve(section);
+  }, [sizes]);
   useEffect(() => {
     const view = scroller.current;
     const el = view?.firstElementChild;
@@ -3216,14 +3238,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // any run's card inside it) instead of keeping the turn's "Working…" clock going: first a workflow (#3434), then
   // background subagents (#5030), commands that only wait (#6045), and finally a real background command or Monitor
   // (#7341). A message of yours on its way, streaming, or an answer being written is a turn again.
-  const backgroundState = backgroundTurn(session, subagents, { streaming, outgoing: outgoing > 0, awaiting, toolPending: foregroundToolPending });
+  const backgroundState = backgroundTurn(session, subagents, { streaming, outgoing: outgoing > 0, awaiting, foregroundPending: foregroundWorkPending });
   const backgroundOnly = backgroundState !== null;
   const isAssistantMode = Boolean(assistant || session?.assistant);
   const roundInput = segs.findLast((seg) => seg.user)?.user;
   const backgroundRound = isAssistantMode && outgoing === 0 && !awaiting &&
     Boolean(roundInput?.source?.kind === "supervision" || roundInput?.rawInput?.some((item) => backgroundSource(item)));
   // Only the session's activity can settle a turn. An injected source changes how the owner's follow-up is sent.
-  const backgroundEnded = !foregroundToolPending && (backgroundOnly ||
+  const backgroundEnded = !foregroundWorkPending && (backgroundOnly ||
     Boolean(!streaming && outgoing === 0 && !awaiting && session && (session.background_working || session.background_waiting || viewOf(session).reason?.kind === "background")));
   const foreground = !backgroundEnded && !backgroundRound;
   const foregroundWorking = !withdrawnTail && ((state === "working" && foreground) || awaiting);
@@ -4201,8 +4223,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // can use that feedback without adding an empty row to the transcript.
   const dockTurnClock = Boolean(chromePlacements.showRunningStatusBar && session && dockBarShown && runningWorking && !backgroundOnly && !wait && !subtasks && !command);
   const ctx = useMemo<ChatContextValue>(
-    () => ({ tasks, subagents: assistant ? NO_SUBAGENTS : (subagents ?? NO_SUBAGENTS), scope: `${mid}/${sid}:`, jumpToCall: jump, workflowCalls: wfCalls, lineStyle, collaborationRoles, manager: skillManager, harness, opening: openingId && openingOrigin ? { id: openingId, origin: openingOrigin, opened_by: openingBy, manager: openingManager } : undefined, closeoutSegment: closeoutSegment?.id, children: places, embedded }),
-    [tasks, subagents, assistant, mid, sid, jump, wfCalls, lineStyle, collaborationRoles, skillManager, harness, openingId, openingOrigin, openingBy, openingManager, closeoutSegment, places, embedded],
+    () => ({ watchSegment, tasks, subagents: assistant ? NO_SUBAGENTS : (subagents ?? NO_SUBAGENTS), scope: `${mid}/${sid}:`, jumpToCall: jump, workflowCalls: wfCalls, lineStyle, collaborationRoles, manager: skillManager, harness, opening: openingId && openingOrigin ? { id: openingId, origin: openingOrigin, opened_by: openingBy, manager: openingManager } : undefined, closeoutSegment: closeoutSegment?.id, children: places, embedded }),
+    [watchSegment, tasks, subagents, assistant, mid, sid, jump, wfCalls, lineStyle, collaborationRoles, skillManager, harness, openingId, openingOrigin, openingBy, openingManager, closeoutSegment, places, embedded],
   );
   // ── "Search in chat" (ChatSearch.tsx, Android ChatSearchState): where the reader was when it opened, going to a hit (the
   // rows that hold it open, search-reveal.ts), lit for HIT_MS, and "Back to where you were" ──
@@ -4769,37 +4791,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const sc = scroller.current;
     if (sc) setScrollTop(sc, top);
   }, [setScrollTop]);
-  // Short transcripts draw in normal flow and never fetch the virtualizer chunk; watch each mounted exchange's own
-  // box so delayed content (opened folds, pictures, attachments) still moves the view by the change above its top
-  // before paint, as VirtualTranscriptRows does for windowed rows. Windowed rows are not watched here (no double
-  // compensation).
-  const flowWatched = useRef(new Map<HTMLElement, () => void>());
   // Hand only the last bounded preview to the window. Its module owns the persistent fold-aware cache.
   const preview = useMemo(() => ({ sessionKey, widthBucket, heights: new Map<string, number>() }), [sessionKey, widthBucket]);
-  useFlowRowHeights(scrollEl, preview.heights, virtualRef);
-  useLayoutEffect(() => {
-    const sc = scrollEl;
-    if (!sc || virtualRef.current) return;
-    const ro = sizes();
-    for (const section of sc.querySelectorAll<HTMLElement>("section[data-segment]")) {
-      if (section.closest("[data-virtual-row]") || flowWatched.current.has(section)) continue;
-      const h = section.getBoundingClientRect().height;
-      if (h > 0) heights.current.set(section, h);
-      ro.observe(section);
-      flowWatched.current.set(section, () => ro.unobserve(section));
-    }
-    for (const [section, stop] of flowWatched.current) {
-      if (!section.isConnected) {
-        stop();
-        flowWatched.current.delete(section);
-      }
-    }
-  });
-  useLayoutEffect(() => {
-    if (!virtualRef.current) return;
-    for (const stop of flowWatched.current.values()) stop();
-    flowWatched.current.clear();
-  });
   // as cindy's: gone once every step is done or a later message of the user's started another turn
   const planPill = plan && planOut && !plan.superseded && !planClosed && plan.done < plan.total ? (
     <Suspense key={plan.id} fallback={null}>
@@ -5730,8 +5723,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                   manualBoundaryRowIndexRef.current = manualBoundaryRowKey
                     ? transcriptRows.findIndex((row) => row.key === manualBoundaryRowKey)
                     : -1;
+                  const flow = { scrollEl, preview, virtualRef };
                   return transcriptRows.length >= VIRTUAL_TRANSCRIPT_MIN_ROWS ? (
-                    <Suspense fallback={<ChatContext.Provider value={{ ...ctx, preparingWindow: true }}><TranscriptRowsFlow rows={transcriptRows.slice(-VIRTUAL_TRANSCRIPT_MIN_ROWS)} /></ChatContext.Provider>}>
+                    <Suspense fallback={<ChatContext.Provider value={{ ...ctx, preparingWindow: true }}><TranscriptRowsFlow {...flow} rows={transcriptRows.slice(-VIRTUAL_TRANSCRIPT_MIN_ROWS)} /></ChatContext.Provider>}>
                       <VirtualTranscriptRows
                         rows={transcriptRows}
                         scroller={scrollEl}
@@ -5746,7 +5740,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                       />
                     </Suspense>
                   ) : (
-                    <TranscriptRowsFlow rows={transcriptRows} />
+                    <TranscriptRowsFlow {...flow} rows={transcriptRows} />
                   );
                 })()}
               </SessionAwaitingProvider>

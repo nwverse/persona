@@ -235,6 +235,13 @@ func (c *Component) ToolScheduleStateSet(ctx context.Context, machine, session s
 		c.logTaskStateRejection("history_unreadable", input.RunKey, history)
 		return "", fmt.Errorf("could not read the current scheduled turn. Retry when the conversation is available")
 	}
+	if idx, current := latestRunPrompt(history.items); idx >= 0 && current != input.RunKey {
+		// An active scheduled prompt exists in this conversation but its key differs from the supplied one: this is
+		// usually a typo, not a stale turn, so tell the model to copy the exact key instead of giving up (#40662).
+		// Never include either key or any fragment of it in the error (#9043).
+		c.logTaskStateRejection("run_key_mismatch", input.RunKey, history)
+		return "", fmt.Errorf("the run key must come from the current scheduled turn: an active scheduled prompt exists in this conversation, but the supplied run_key does not match the run_key in its latest scheduled prompt; check for typos and copy the exact run_key verbatim from the latest scheduled prompt. A supervision wake can continue an open run only while its prompt is still the latest scheduled prompt in recent history. Otherwise stage state on the next scheduled run with its new key")
+	}
 	if !currentTaskStateRun(history.items, input.RunKey) {
 		c.logTaskStateRejection("run_key_not_current", input.RunKey, history)
 		return "", fmt.Errorf("the run key must come from the current scheduled turn. A supervision wake can continue an open run only while its prompt is still the latest scheduled prompt in recent history. Otherwise stage state on the next scheduled run with its new key")
