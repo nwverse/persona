@@ -1,6 +1,6 @@
 //go:build !linux
 
-package sandbox
+package sandboxinit
 
 // procSelfOOMScoreAdj mirrors the Linux procfs test seam so cross-platform tests compile outside Linux.
 var procSelfOOMScoreAdj = "/proc/self/oom_score_adj"

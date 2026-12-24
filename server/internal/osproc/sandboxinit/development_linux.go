@@ -1,6 +1,6 @@
 //go:build persona_dev_resources && linux
 
-package sandbox
+package sandboxinit
 
 import (
 	"fmt"
@@ -16,7 +16,7 @@ import (
 
 // This re-exec helper changes ONLY its own limits immediately before replacing
 // itself with the guest. The manager and the supervising proxy retain their limits.
-func runDevelopmentExec(args []string, stderr io.Writer) int {
+func RunDevelopmentExec(args []string, stderr io.Writer) int {
 	if len(args) < 3 || args[1] != "--" {
 		return 2
 	}
@@ -54,7 +54,7 @@ func runDevelopmentChild(args []string, self string, stderr io.Writer) int {
 	return superviseDevelopmentChild(args, self, stderr, nil)
 }
 
-func runDevelopmentNativeChild(args []string, self string, stderr io.Writer, policy *os.File) int {
+func RunDevelopmentNativeChild(args []string, self string, stderr io.Writer, policy *os.File) int {
 	return superviseDevelopmentChild(args, self, stderr, policy)
 }
 
@@ -71,8 +71,7 @@ func superviseDevelopmentChild(args []string, self string, stderr io.Writer, pol
 	if e1 != nil || e2 != nil || e3 != nil || wall < time.Second.Milliseconds() || wall > (5*time.Minute).Milliseconds() {
 		return 2
 	}
-	d := DevelopmentLimits{CPUSeconds: cpu, RSSMB: rss, Wall: time.Duration(wall) * time.Millisecond}
-	if !d.valid() {
+	if cpu < 1 || cpu > 30 || rss < 96 || rss > 256 {
 		return 2
 	}
 	profile := "engine=deno old_heap_max_mib=64"
@@ -97,7 +96,7 @@ func superviseDevelopmentChild(args []string, self string, stderr io.Writer, pol
 		fmt.Fprintf(stderr, "DEVELOPMENT_ONLY_RESOURCE_FALLBACK observed_peak_rss_kib=%d observed_peak_vm_kib=%d\n", peakRSS, peakVM)
 	}()
 	go func() { done <- cmd.Wait() }()
-	timer := time.NewTimer(d.Wall)
+	timer := time.NewTimer(time.Duration(wall) * time.Millisecond)
 	defer timer.Stop()
 	tick := time.NewTicker(25 * time.Millisecond)
 	defer tick.Stop()
