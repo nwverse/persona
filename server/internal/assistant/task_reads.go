@@ -74,9 +74,10 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 	ext := role == roleExtension
 	cards := fullRole(r) // also when this page has not asked: the list is kept for the ones that do (TaskPage.CacheKey)
 	var partial bool
+	moves := s.tview.moves.Load() // before the kept list is checked: a build is given the runs that the check has read
 	build := func(ctx context.Context) (routes.ListSnapshot, error) {
 		cfg := s.todoListSettings(ctx)
-		gen, writes, moves := s.todoViewGen(), s.trevision.writes.Load(), s.tview.moves.Load()
+		gen, writes := s.todoViewGen(), s.trevision.writes.Load()
 		rows, p, err := s.readTaskListProjection(ctx, cfg)
 		if err != nil {
 			return routes.ListSnapshot{}, err
@@ -134,8 +135,8 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 }
 
 // currentTaskRevision is the revision of the task list as last worked out. A change of the runs that waits to be looked at
-// (todoViewSettle) leaves it unknown, but not for a list built after that change: moves is tview's count of them when the
-// build began.
+// (todoViewSettle) leaves it unknown, but not for a list built after that change: moves is tview's count of them before
+// anything was read for that list.
 func (s *Service) currentTaskRevision(ctx context.Context, cfg Settings, moves uint64) string {
 	b := &s.tview
 	b.mu.Lock()

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -54,7 +55,7 @@ type buildHook struct {
 	do     func()
 }
 
-var buildMoments = []string{"the states are read", "the runs were read", "the runs are on the rows"}
+var buildMoments = []string{"the states are read", "the runs were read", "the list is built"}
 
 func (h *buildHook) set(moment string, do func()) {
 	h.mu.Lock()
@@ -87,17 +88,22 @@ func (h *buildHook) at(moment string) {
 // runsStore counts the lists that are built and has their moments.
 type runsStore struct {
 	workspaceReadStore
-	during *buildHook
+	during   *buildHook
+	building atomic.Bool
 }
 
 func (s *runsStore) ListTodoStateChanges(ctx context.Context, ids []string, known map[string]string) (map[string]db.TodoStateRow, map[string]string, error) {
 	s.during.at("the states are read")
+	s.building.Store(true)
 	return s.workspaceReadStore.ListTodoStateChanges(ctx, ids, known)
 }
 
-func (s *runsStore) TodoRolePipelines(ctx context.Context, ids []string) ([]*db.TodoRolePipelineRow, error) {
-	s.during.at("the runs are on the rows") // which these come after
-	return s.workspaceReadStore.TodoRolePipelines(ctx, ids)
+// TodoListSourceVersion is read once more after a build, before its list is kept.
+func (s *runsStore) TodoListSourceVersion(ctx context.Context) (string, error) {
+	if s.building.Swap(false) {
+		s.during.at("the list is built")
+	}
+	return s.workspaceReadStore.TodoListSourceVersion(ctx)
 }
 
 // runsReader reads the task list of a manager whose Agents move, on fake time that starts now: what a change of the runs
@@ -148,6 +154,9 @@ func (r *runsReader) set(id, what string) {
 	}
 	r.node.mu.Lock()
 	defer r.node.mu.Unlock()
+	if was, ok := r.node.rows[id]; ok && was.State == row.State {
+		row.StateSince = was.StateSince // one more step of the same turn
+	}
 	if r.node.rows[id] = row; what == "is gone" {
 		delete(r.node.rows, id)
 	}
@@ -165,6 +174,12 @@ func (r *runsReader) read(target, role string) string {
 		r.t.Errorf("%s: %d %s", target, res.Code, res.Body)
 	}
 	return res.Body.String()
+}
+
+func (r *runsReader) write(title string) {
+	if res := r.do(http.MethodPatch, "/api/v1/tasks/todo_003", fmt.Sprintf(`{"title":%q}`, title), "full"); res.Code != http.StatusOK {
+		r.t.Errorf("write: %d %s", res.Code, res.Body)
+	}
 }
 
 // anew is the phone's list worked out for this read alone: no list is kept for a caller that is not the owner's own app.
@@ -206,19 +221,28 @@ func TestListBuiltWhileRunsChangeIsKept(t *testing.T) {
 			check(id+" went on a minute ago", "0+0")
 		}
 		for _, moment := range buildMoments {
-			r.move("run_1", "works")
-			r.store.during.set(moment, func() { r.move("run_2", "works") })
-			check("a run changed when "+moment, "1+1", "0+0")
-			time.Sleep(time.Minute)
+			for _, kept := range []bool{true, false} { // whether there is a list from before, which is checked first
+				if !kept {
+					r.write("Title when " + moment)
+					time.Sleep(time.Minute)
+				}
+				r.move("run_1", "works")
+				r.store.during.set(moment, func() { r.move("run_2", "works") })
+				check(fmt.Sprintf("a run changed when %s, with a list from before %t", moment, kept), "1+1", "0+0")
+				time.Sleep(time.Minute)
+			}
 		}
 	})
 }
+
+// onFakeTime hides the test from rapid, which else ends early: it holds fake time against the test's real deadline.
+type onFakeTime struct{ *testing.T }
 
 // Whatever the runs do, and whenever, a read of the kept list answers what a list built for it alone does.
 func TestKeptTaskListIsTheOneBuiltAnew(t *testing.T) {
 	withRuns(t, func(r *runsReader) {
 		titles := 0
-		rapid.Check(t, func(rt *rapid.T) {
+		rapid.Check(onFakeTime{t}, func(rt *rapid.T) {
 			same := func(what, got string) {
 				if want := r.anew(); got != want {
 					rt.Fatalf("%s: the list read is\n%s\nbuilt anew it is\n%s", what, got, want)
@@ -251,13 +275,11 @@ func TestKeptTaskListIsTheOneBuiltAnew(t *testing.T) {
 					time.AfterFunc(time.Duration(rapid.IntRange(1, 2000).Draw(rt, "ms"))*time.Millisecond, func() { r.tell(); untold-- })
 				case "wait":
 					time.Sleep(rapid.SampledFrom([]time.Duration{time.Millisecond, 500 * time.Millisecond, 999 * time.Millisecond, time.Second,
-						1001 * time.Millisecond, 1100 * time.Millisecond, 3 * time.Second, time.Minute, 25 * time.Hour}).Draw(rt, "for"))
+						1001 * time.Millisecond, 1100 * time.Millisecond, 3 * time.Second, time.Minute}).Draw(rt, "for"))
 					synctest.Wait()
 				case "write":
 					titles++
-					if res := r.do(http.MethodPatch, "/api/v1/tasks/todo_003", fmt.Sprintf(`{"title":"Title %d"}`, titles), "full"); res.Code != http.StatusOK {
-						rt.Fatalf("write: %d %s", res.Code, res.Body)
-					}
+					r.write(fmt.Sprintf("Title %d", titles))
 				case "two reads":
 					var got [2]string
 					var reads sync.WaitGroup
@@ -278,5 +300,16 @@ func TestKeptTaskListIsTheOneBuiltAnew(t *testing.T) {
 			synctest.Wait()
 			same("at the end", r.read(phoneTasksRead, "full"))
 		})
+		for _, what := range runMoves { // and what time alone changes
+			r.move("run_1", what)
+			r.read(phoneTasksRead, "full")
+			for _, wait := range []time.Duration{time.Hour, 25 * time.Hour, 50 * time.Hour} {
+				time.Sleep(wait)
+				synctest.Wait()
+				if got, want := r.read(phoneTasksRead, "full"), r.anew(); got != want {
+					t.Errorf("a run that %s, %v later: the list read is\n%s\nbuilt anew it is\n%s", what, wait, got, want)
+				}
+			}
+		}
 	})
 }
