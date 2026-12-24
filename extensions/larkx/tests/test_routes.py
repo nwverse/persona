@@ -635,3 +635,146 @@ class RoutesTest(unittest.TestCase):
             self.assertEqual(pending.result(), {"message_id": "external"})
         self.assertEqual(len(self.calls.read_text().splitlines()), 1)
         self.assertEqual(self.backend.sent, [])
+
+    def test_fail_closed_options_are_validated(self):
+        hook = self.adapter("pass", allow_dm=True)
+        with mock.patch.dict(os.environ, LARKX_ROUTES_FILE=str(self.config)):
+            for options in ({"fail_closed": "yes"}, {"fail_closed": 1}, {"fail_closed_text": "hidden"},
+                            {"fail_closed": False, "fail_closed_text": "hidden"},
+                            {"fail_closed": True, "fail_closed_text": ""}, {"fail_closed": True, "fail_closed_text": "  "},
+                            {"fail_closed": True, "fail_closed_text": "two\nlines"},
+                            {"fail_closed": True, "fail_closed_text": "x" * 501},
+                            {"fail_closed": True, "fail_closed_text": 1}, {"fail_closed": True, "fail_open": True}):
+                with self.subTest(options=options):
+                    self.config.write_text(json.dumps({"routes": [{"prefix": "/quick", "outbound_hook": dict(hook, **options)}]}))
+                    self.config.chmod(0o600)
+                    with self.assertRaises(ValueError):
+                        load_routes(self.root, "/agent")
+            self.config.write_text(json.dumps({"routes": [{"prefix": "/quick", "outbound_hook": dict(
+                hook, fail_closed=True, fail_closed_text=" [hidden] ")}]}))
+            self.config.chmod(0o600)
+            parsed = load_routes(self.root, "/agent")["/quick"].hook
+            self.assertEqual((parsed.fail_closed, parsed.fail_closed_text), (True, "[hidden]"))
+            self.config.write_text(json.dumps({"routes": [{"prefix": "/quick", "outbound_hook": hook}]}))
+            self.config.chmod(0o600)
+            self.assertFalse(load_routes(self.root, "/agent")["/quick"].hook.fail_closed)
+
+    def test_fail_closed_suppresses_every_hook_failure(self):
+        self.delivery("pass", fail_closed=True)
+        failures = ("pass", "print('invalid')", "sys.exit(3)", "print('{}')", "print('[]')",
+                    "print(json.dumps(dict(plain=True)))", "print(json.dumps(dict(handled=True)))",
+                    "print(json.dumps(dict(handled=True, image_path='relative')))",
+                    "print(json.dumps(dict(handled=True, message_id='-x')))",
+                    "print('x' * 70000)", "time.sleep(10)")
+        with mock.patch.object(self.c, "_log") as log:
+            for index, body in enumerate(failures):
+                with self.subTest(body=body):
+                    self.adapter(body)
+                    started = time.monotonic()
+                    self.assertEqual(self.c.channel_send(dict(self.params, ref=str(index))), {"suppressed": True})
+                    self.assertLess(time.monotonic() - started, 5)
+                    # Terminal like a hook's own suppress: a retried ref does not run the hook again.
+                    self.assertEqual(self.c.channel_send(dict(self.params, ref=str(index))), {"suppressed": True})
+        self.assertEqual(self.backend.sent, [])
+        self.assertEqual(len(self.calls.read_text().splitlines()), len(failures))
+        lines = [call.args[0] for call in log.call_args_list]
+        self.assertEqual(lines, ["outbound hook for /quick failed (no usable answer); reply closed by fail_closed"]
+                         * len(failures))
+        self.assertNotIn("body", str(lines))
+
+    def test_fail_closed_text_replaces_the_reply_as_plain_text(self):
+        self.delivery("sys.exit(1)", fail_closed=True, fail_closed_text="[reply withheld]")
+        with mock.patch.object(self.backend, "send", return_value="sent") as send:
+            self.assertEqual(self.c.channel_send(dict(self.params, text="**secret** body")), {"message_id": "sent"})
+            send.assert_called_once_with("direct", "[reply withheld]", "request",
+                                         reply_in_thread=self.c.reply_in_thread, plain=True)
+
+    def test_fail_closed_covers_untrusted_executable_and_changed_routes_file(self):
+        self.delivery("print(json.dumps(dict(handled=True, message_id='external')))", fail_closed=True)
+        self.script.chmod(0o777)
+        self.assertEqual(self.c.channel_send(dict(self.params, ref="unsafe")), {"suppressed": True})
+        self.script.chmod(0o700)
+        self.assertEqual(self.c.channel_send(dict(self.params, ref="ok")), {"message_id": "external"})
+        # A valid private routes.json change hot-reloads cleanly and keeps running the hook.
+        self.config.chmod(0o600)
+        self.assertEqual(self.c.channel_send(dict(self.params, ref="reloaded")), {"message_id": "external"})
+        # A broken or untrusted routes.json cannot be reloaded: fail_closed closes instead of leaking raw text.
+        saved = self.config.read_text(encoding="utf-8")
+        self.config.write_text("{broken", encoding="utf-8")
+        with mock.patch.object(self.c, "_log") as log:
+            self.assertEqual(self.c.channel_send(dict(self.params, ref="broken")), {"suppressed": True})
+        self.assertTrue(any("routes.json changed" in call.args[0] and "fail_closed" in call.args[0]
+                            for call in log.call_args_list))
+        # Fixing the file hot-reloads and resumes normal hook execution.
+        self.replace_config(json.loads(saved))
+        self.assertEqual(self.c.channel_send(dict(self.params, ref="fixed")), {"message_id": "external"})
+        # Making routes.json non-private closes the reply until it is private again.
+        self.config.chmod(0o660)
+        self.assertEqual(self.c.channel_send(dict(self.params, ref="untrusted")), {"suppressed": True})
+        self.config.chmod(0o600)
+        # If routes.json changes mid-send after _current_route_hook, fail_closed still closes instead of sending raw text.
+        route = self.c.routes["/quick"]
+        self.config.chmod(0o600)
+        with mock.patch.object(self.c, "_current_route_hook", return_value=route.hook):
+            self.assertEqual(self.c.channel_send(dict(self.params, ref="stale-race")), {"suppressed": True})
+        self.assertEqual(self.backend.sent, [])
+        self.assertEqual(len(self.calls.read_text().splitlines()), 3)
+
+    def test_fail_closed_hook_from_a_routes_file_that_is_not_private_never_runs(self):
+        hook = self.adapter("print(json.dumps(dict(handled=True, message_id='external')))", allow_dm=True,
+                            fail_closed=True)
+        self.config.write_text(json.dumps({"routes": [{"prefix": "/quick", "direct": True, "outbound_hook": hook}]}))
+        self.config.chmod(0o660)
+        test_agent.CommandThreadTest.initialize(self, data_dir=str(self.root))
+        self.receive(self.request())
+        self.assertEqual(self.c.channel_send(self.params), {"suppressed": True})
+        self.assertFalse(self.calls.exists())
+        # Once routes.json is private again, hot-reload picks it up and runs the hook for a new ref.
+        self.config.chmod(0o600)
+        self.assertEqual(self.c.channel_send(dict(self.params, ref="after-chmod")), {"message_id": "external"})
+        self.assertEqual(len(self.calls.read_text().splitlines()), 1)
+        # Without fail_closed such a hook is dropped at load, as before.
+        self.config.write_text(json.dumps({"routes": [{"prefix": "/quick", "direct": True,
+                                                       "outbound_hook": dict(hook, fail_closed=False)}]}))
+        self.config.chmod(0o660)
+        self.assertIsNone(load_routes(self.root, "/agent")["/quick"].hook)
+
+    def test_fail_closed_keeps_explicit_decisions_and_scopes(self):
+        self.delivery('print(json.dumps(dict(handled=False)))', fail_closed=True)
+        self.c.channel_send(dict(self.params, ref="declined"))
+        self.adapter('print(json.dumps(dict(handled=False, fallback_text="safe")))')
+        self.c.channel_send(dict(self.params, ref="replaced"))
+        self.adapter('print(json.dumps(dict(handled=True, suppress=True)))')
+        self.assertEqual(self.c.channel_send(dict(self.params, ref="suppressed")), {"suppressed": True})
+        # A group chat is outside this hook's scopes (allow_dm only): the hook is not asked and nothing closes.
+        self.receive(self.request(ident="group", chat="team", kind="group"))
+        self.c.channel_send(dict(self.params, ref="group", reply_to="group"))
+        self.assertEqual(self.backend.sent, [("direct", "body", "request"), ("direct", "safe", "request"),
+                                             ("team", "body", "group")])
+        self.assertEqual(len(self.calls.read_text().splitlines()), 3)
+
+    def test_fail_closed_unknown_chat_kind_closes_without_running_the_hook(self):
+        self.delivery("print(json.dumps(dict(handled=True, message_id='external')))", fail_closed=True)
+        with mock.patch.object(self.c.store, "chat", return_value={}), mock.patch.object(self.c, "_log") as log:
+            self.assertEqual(self.c.channel_send(self.params), {"suppressed": True})
+        self.assertFalse(self.calls.exists())
+        self.assertEqual(log.call_args.args[0],
+                         "outbound hook for /quick failed (unknown chat kind); reply closed by fail_closed")
+        self.assertEqual(self.backend.sent, [])
+
+    def test_fail_closed_unsendable_native_post_never_falls_back_to_the_reply(self):
+        post = {"title": "Result", "content": [[{"tag": "text", "text": "rendered"}]]}
+        inner = dict(post, fallback_to_inner=True)
+        cases = (({"fail_closed": True}, post, {"suppressed": True}, None),
+                 ({"fail_closed": True, "fail_closed_text": "[withheld]"}, post, {"message_id": "sent"}, "[withheld]"),
+                 ({"fail_closed": True}, inner, {"message_id": "sent"}, "rendered"),
+                 ({}, post, {"message_id": "sent"}, "body"))
+        for index, (options, rendered, want, text) in enumerate(cases):
+            with self.subTest(options=options, inner="fallback_to_inner" in rendered):
+                hook = self.adapter(f"print(json.dumps(dict(handled=True, post={rendered!r})))", allow_dm=True, **options)
+                self.start({"prefix": "/quick", "direct": True, "suffix": "", "outbound_hook": hook})
+                self.receive(self.request(ident="r%d" % index))
+                with mock.patch.object(self.backend, "send_post", create=True, side_effect=SendRejectedError()), \
+                        mock.patch.object(self.backend, "send", return_value="sent") as send:
+                    self.assertEqual(self.c.channel_send(dict(self.params, ref=str(index), reply_to="r%d" % index)), want)
+                    self.assertEqual([call.args[1] for call in send.call_args_list], [text] if text else [])

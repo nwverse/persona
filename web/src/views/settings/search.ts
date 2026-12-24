@@ -59,6 +59,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "general", group: t("settings.main_chat_return_position"), hint: words(t("settings.main_chat_return_latest"), t("settings.main_chat_return_restore")), anchor: "main-chat-return-position" },
   { tab: "general", group: t("settings.start_page"), anchor: "start-page" },
   { tab: "general", group: t("settings.start_page_open_on"), hint: t("settings.start_page_main"), anchor: "open-on" },
+  { tab: "general", group: t("settings-templates.title"), hint: words(t("settings-templates.default_name"), t("settings-templates.import")), anchor: "templates" },
   { tab: "general", group: t("settings.sidebar_pages"), anchor: "sidebar-pages" },
   // Appearance
   { tab: "appearance", group: t("settings.appearance"), anchor: "appearance" },
@@ -284,6 +285,18 @@ const SHARED_INDEX: SearchGroup[] = [
   },
   { tab: "persona", group: t("settings-standing.title"), anchor: "standing-authorizations" },
   { tab: "integrations", sub: "builtin_module:recording", group: t("settings-assistantsettings.meeting_attendance"), hint: t("settings-assistantsettings.meetings_title"), anchor: "meetings" },
+  {
+    tab: "integrations",
+    sub: "builtin_module:recording",
+    group: t("settings-assistantsettings.meeting_companion_title"),
+    hint: words(
+      t("settings-assistantsettings.meeting_live_explainer"),
+      t("settings-assistantsettings.meeting_live_explainer_context"),
+      t("settings-assistantsettings.meeting_private_ask_enabled"),
+      t("settings-assistantsettings.meeting_private_ask_mode"),
+    ),
+    anchor: "meeting-companion",
+  },
   { tab: "integrations", sub: "builtin_module:recording", group: t("settings-assistantsettings.meeting_quiet_reminder"), hint: t("settings-assistantsettings.meeting_reminders_title"), anchor: "meeting-reminders" },
   { tab: "integrations", sub: "builtin_module:recording", group: t("settings-assistantsettings.meeting_limit_reminder"), hint: t("settings-assistantsettings.meeting_reminders_title"), anchor: "meeting-reminders" },
   { tab: "integrations", sub: "builtin_module:recording", group: t("settings-assistantsettings.meeting_quiet_auto_end"), hint: t("settings-assistantsettings.meeting_reminders_title"), anchor: "meeting-reminders" },

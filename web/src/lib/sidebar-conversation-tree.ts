@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { storedValue } from "./compatibility";
 
 const KEY = "persona.sidebar-conversation-tree";
 // Records that this browser profile has already settled the default-on upgrade (#40317), so a pre-upgrade
@@ -7,6 +8,7 @@ const MIGRATED_KEY = "persona.sidebar-conversation-tree.v2";
 const LEGACY_PROFILE_KEYS = [
   "persona.token",
   "persona.tokenId",
+  "persona.lastSignOut",
   "persona.theme",
   "persona.accent",
   "persona.uiPreset",
@@ -20,7 +22,7 @@ const listeners = new Set<() => void>();
 
 function hasLegacyBrowserProfile(): boolean {
   for (const probe of LEGACY_PROFILE_KEYS) {
-    if (localStorage.getItem(probe) !== null) return true;
+    if (storedValue(probe) !== null) return true;
   }
   return false;
 }
@@ -36,7 +38,19 @@ function resolveStoredValue(): boolean {
     localStorage.setItem(MIGRATED_KEY, "1");
     return false;
   }
+  // Pin fresh profiles as migrated right away so subsequent sign-in (writing persona.token) or theme edits
+  // never reclassify this new profile as a pre-upgrade browser.
+  localStorage.setItem(MIGRATED_KEY, "1");
   return true;
+}
+
+/** Settles the v2 profile migration before sign-in writes new credentials (safe no-op if already migrated). */
+export function settleSidebarConversationTreeMigration(): void {
+  try {
+    resolveStoredValue();
+  } catch {
+    // Storage may be unavailable.
+  }
 }
 
 export function readSidebarConversationTreeEnabled(): boolean {
