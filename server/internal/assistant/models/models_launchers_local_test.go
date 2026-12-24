@@ -3,6 +3,7 @@ package models
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -316,5 +317,71 @@ func TestLocalLauncherOnAnOutdatedComputer(t *testing.T) {
 			setLocalDevs(f, localDevs{old: map[string]bool{"server": true}})
 			refused("back online", s.LauncherScopeErr(ctx, "server", name))
 		})
+	}
+}
+
+// Registering the computer's own CLI changes no switch: from and to it, a conversation moves as it did with the
+// computer's launcher by that name, and it keeps no private profile (#4406).
+func TestLocalLauncherSwitchesAsAShellLauncher(t *testing.T) {
+	for _, name := range localNames {
+		for _, share := range []string{"all", "selected"} {
+			t.Run(name+"/"+share, func(t *testing.T) {
+				s, f := localFixture(t)
+				ctx := t.Context()
+				for _, machine := range []string{"server", "mac"} {
+					f.zshrc[machine] = append(f.zshrc[machine], proto.Launcher{Name: "claude", Agent: "claude"})
+				}
+				savedLauncherView(t, s, "POST", "/api/v1/launchers",
+					`{"name":"gw","base_url":"https://gateway.example.com","api_key":"sk-test-000000000","model":"claude-sonnet-4-5","share":"all"}`)
+				other := localNames[1]
+				if name == other {
+					other = localNames[0]
+				}
+				levels := func() (out []string) {
+					d := s.ExecDecl(ctx)
+					for _, machine := range []string{"server", "mac"} {
+						for _, target := range []string{"claude", other, "gw"} {
+							for _, p := range [][2]string{{name, target}, {target, name}} {
+								before, after := ConversationExecution{Machine: machine, Launcher: p[0]}, ConversationExecution{Machine: machine, Launcher: p[1]}
+								out = append(out, fmt.Sprintf("%s %s>%s %s %v", machine, p[0], p[1], d.ClassifySwitch(before, after),
+									s.LeavesPrivateProfile(ctx, ModelPick{Launcher: p[0]}, ModelPick{Launcher: p[1]})))
+							}
+						}
+					}
+					return out
+				}
+				was := levels()
+				scope := `"share":"all"`
+				if share == "selected" {
+					scope = `"share":"selected","scope_machines":["server"]`
+				}
+				savedLauncherView(t, s, "POST", "/api/v1/launchers",
+					`{"name":"`+name+`","local":true,"model":"vendor/registered",`+scope+`}`)
+				if now := levels(); !slices.Equal(now, was) {
+					t.Fatalf("switches changed:\n%s\nwas:\n%s", strings.Join(now, "\n"), strings.Join(was, "\n"))
+				}
+				d := s.ExecDecl(ctx)
+				i := slices.IndexFunc(d.Aliases, func(a ExecAlias) bool { return a.Name == name })
+				if i < 0 || d.Aliases[i].Spec.Channel != proto.ShellChannel(name) || d.Aliases[i].Spec.Model != "" ||
+					d.Channels[proto.ShellChannel(name)].Kind != proto.ChannelExternalShell {
+					t.Fatalf("declared as %+v", d.Aliases)
+				}
+			})
+		}
+	}
+}
+
+// A computer with no claude of its own runs the registered one: its channel and runtime are ready there.
+func TestLocalLauncherMakesClaudeReady(t *testing.T) {
+	name := localNames[0]
+	s, f := localFixture(t)
+	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "runtime-one", Source: "dsh"}}, "mac": {{Name: "runtime-one", Source: "dsh"}}}
+	saveLocal(t, s, name, "")
+	d := s.ExecDecl(t.Context())
+	for machine, want := range map[string]bool{"server": true, "mac": false} {
+		mr := d.Machines[machine]
+		if got := slices.Contains(mr.Channels, proto.ShellChannel(name)) && slices.Contains(mr.Runtimes, "claude"); got != want {
+			t.Fatalf("%s: channels %v runtimes %v", machine, mr.Channels, mr.Runtimes)
+		}
 	}
 }

@@ -52,7 +52,11 @@ var names = []string{"mycc", "alt-wrapper"}
 const fakeClaude = `#!/bin/sh
 case " $* " in
   *" --version "*|*" -v "*) echo "${FAKE_VERSION:-2.1.308} (Claude Code)"; exit 0 ;;
-  *" auth status "*) echo '{"loggedIn": true, "authMethod": "claude.ai"}'; exit 0 ;;
+  *" auth status "*)
+    if [ -e "$FAKE_DIR/signed-out" ] && [ "$CLAUDE_CONFIG_DIR" = "$(cat "$FAKE_DIR/signed-out")" ]; then
+      echo '{"loggedIn": false, "authMethod": "none"}'; exit 1
+    fi
+    echo '{"loggedIn": true, "authMethod": "claude.ai"}'; exit 0 ;;
 esac
 run="$FAKE_DIR/run-$$"
 printf '%s\0' "$0" "$@" > "$run.args"
@@ -127,6 +131,13 @@ func write(t *testing.T, path, body string, mode os.FileMode) {
 // PATH, with the launchers given registered as the hub sends them.
 func start(t *testing.T, name string, launchers ...proto.ManagedLauncher) *harness {
 	t.Helper()
+	return startWith(t, name, nil, launchers...)
+}
+
+// startWith is start on a computer with earlier conversations: seed writes what they left and returns the node's
+// stored sessions.
+func startWith(t *testing.T, name string, seed func(*harness) map[string]any, launchers ...proto.ManagedLauncher) *harness {
+	t.Helper()
 	root, err := os.MkdirTemp("", "lc-*") // short: the node's socket lives under it
 	if err != nil {
 		t.Fatal(err)
@@ -144,8 +155,8 @@ func start(t *testing.T, name string, launchers ...proto.ManagedLauncher) *harne
 		}
 	}
 	fakeexe.WriteMode(t, filepath.Join(real, "bin", "claude"), fakeClaude, 0o700)
-	// The claude on PATH is not the one the script runs: a start that used it would not be the launcher's.
-	fakeexe.WriteMode(t, filepath.Join(bin, "claude"), "#!/bin/sh\ncase \"$*\" in *--version*) echo \"${FAKE_VERSION:-2.1.308} (Claude Code)\";; *) echo \"$*\" >> \""+h.fakeDir+"/decoy-runs\";; esac\n", 0o700)
+	// The claude on PATH is plain claude, not the one the script runs: a run's first argument says which ran.
+	fakeexe.WriteMode(t, filepath.Join(bin, "claude"), fakeClaude, 0o700)
 	fakeexe.WriteMode(t, h.script, wrapper("first"), 0o700)
 	write(t, filepath.Join(real, "lib", "common.sh"), "export ANTHROPIC_BASE_URL=https://script-gateway.example.com\n", 0o600)
 	if err := os.Symlink(h.script, filepath.Join(bin, name)); err != nil {
@@ -165,6 +176,10 @@ func start(t *testing.T, name string, launchers ...proto.ManagedLauncher) *harne
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", filepath.Join(root, "plugin-skills"))
 	t.Setenv("CODEX_HOME", filepath.Join(root, "codex"))
 
+	sessions := map[string]any{}
+	if seed != nil {
+		sessions = seed(h)
+	}
 	n, err := node.New("0.15.0-test")
 	if err != nil {
 		t.Fatalf("node.New: %v", err)
@@ -181,7 +196,7 @@ func start(t *testing.T, name string, launchers ...proto.ManagedLauncher) *harne
 		switch method {
 		case "state.load":
 			readyOnce.Do(func() { close(stateReady) })
-			return map[string]any{"sessions": map[string]any{}}, nil
+			return map[string]any{"sessions": sessions}, nil
 		case "launchers.pull":
 			var p struct {
 				Name string `json:"name"`
@@ -346,7 +361,7 @@ func settingsOf(t *testing.T, r run) map[string]any {
 }
 
 func local(name string) proto.ManagedLauncher {
-	return proto.ManagedLauncher{Name: name, Agent: "claude", Local: true, Program: name}
+	return proto.ManagedLauncher{Name: name, Agent: "claude", Local: true, Program: name, Delivery: proto.DeliveryOnDemand}
 }
 
 // The registered script starts the main chat: no probe, nothing of Persona's in its environment or settings (#4406).
@@ -410,9 +425,6 @@ func TestLocalLauncherRunsItsScriptAsTheShellWould(t *testing.T) {
 				}
 				if len(flagValue(r.args, "--model")) != 0 {
 					t.Fatalf("no model is registered or picked: %q", r.args)
-				}
-				if _, err := os.Stat(filepath.Join(h.fakeDir, "decoy-runs")); err == nil {
-					t.Fatal("the claude on PATH ran a session")
 				}
 			})
 		}
@@ -482,5 +494,84 @@ func TestLocalLauncherRunsTheFileAsItIsNow(t *testing.T) {
 	h.launch(name)
 	if got := h.waitRuns(2)[1].env["MYCC_SCRIPT"]; got != "second" {
 		t.Fatalf("ran %q, want the script as it is now", got)
+	}
+}
+
+// oldSession seeds conversation id as an earlier version left it: started on launcher, in config directory dir.
+func (h *harness) oldSession(id, launcher, dir string) map[string]any {
+	h.t.Helper()
+	cwd := filepath.Join(h.home, ".p", "assistant")
+	b, err := json.Marshal(cwd)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	write(h.t, filepath.Join(dir, "projects", "-assistant", id+".jsonl"),
+		`{"type":"user","cwd":`+string(b)+`,"message":{"role":"user","content":"earlier"}}`+"\n", 0o600)
+	return map[string]any{"launcher": launcher, "cwd": cwd, "config_dir": dir, "origin_known": true}
+}
+
+// resume sends a message to conversation id on launcher and returns the run that resumed it.
+func (h *harness) resume(launcher, id string) run {
+	h.t.Helper()
+	before := len(h.runs())
+	var res map[string]any
+	h.call("assistant.send", map[string]any{"launcher": launcher, "cwd": filepath.Join(h.home, ".p", "assistant"),
+		"text": "go on", "session_id": id, "model_fingerprint": "local-" + launcher + id}, &res)
+	r := h.waitRuns(before + 1)[before]
+	if got := flagValue(r.args, "--resume"); !slices.Equal(got, []string{id}) {
+		h.t.Fatalf("--resume %v, want %s: %q", got, id, r.args)
+	}
+	return r
+}
+
+// Conversations from before the registration go on where they are: in Persona's own directory for the name, or in the
+// one the script chose.
+func TestLocalLauncherResumesEarlierConversations(t *testing.T) {
+	const private, own = "a4406000-0000-4000-8000-000000000011", "a4406000-0000-4000-8000-000000000012"
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			h := startWith(t, name, func(h *harness) map[string]any {
+				return map[string]any{
+					private: h.oldSession(private, name, filepath.Join(h.home, ".p", "profiles", name)),
+					own:     h.oldSession(own, name, filepath.Join(h.home, ".claude-own")),
+				}
+			}, local(name))
+			for id, dir := range map[string]string{private: filepath.Join(h.home, ".p", "profiles", name), own: filepath.Join(h.home, ".claude-own")} {
+				if got := h.resume(name, id).env["CLAUDE_CONFIG_DIR"]; got != dir {
+					t.Fatalf("resumed in %q, want %q", got, dir)
+				}
+			}
+		})
+	}
+}
+
+// Switching an earlier conversation from a local launcher to claude works as from the computer's own launcher by that
+// name: signed out of its directory, claude goes on where it is signed in. The launcher's settings are held on demand:
+// the switch reads its directory from them first, never having started it.
+func TestLocalLauncherConversationSwitchesToClaude(t *testing.T) {
+	const id = "a4406000-0000-4000-8000-000000000013"
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			l := local(name)
+			l.Env = "CLAUDE_CONFIG_DIR=~/.claude-registered"
+			var registered string
+			h := startWith(t, name, func(h *harness) map[string]any {
+				registered = filepath.Join(h.home, ".claude-registered")
+				write(t, filepath.Join(h.fakeDir, "signed-out"), registered, 0o600)
+				return map[string]any{id: h.oldSession(id, name, registered)}
+			}, l)
+			r := h.resume("claude", id)
+			if r.args[0] == filepath.Join(h.home, "real", "bin", "claude") {
+				t.Fatalf("ran the script's claude: %q", r.args)
+			}
+			if got := r.env["CLAUDE_CONFIG_DIR"]; got == registered {
+				t.Fatalf("claude resumed in the signed-out directory %q", got)
+			}
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if !slices.Contains(h.pulled, name) {
+				t.Fatalf("pulled %v, want %s", h.pulled, name)
+			}
+		})
 	}
 }

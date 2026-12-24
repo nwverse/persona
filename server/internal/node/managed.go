@@ -144,6 +144,23 @@ func (n *Node) localLauncher(name string) bool {
 	return ok && l.Local
 }
 
+// gatewayManaged says whether name is a launcher Persona runs on a gateway and key of its own. A local launcher signs
+// in as the computer's own does, and switching a conversation treats it as one.
+func (n *Node) gatewayManaged(name string) bool {
+	l, ok := n.managedLauncher(name)
+	return ok && !l.Local
+}
+
+// readyLocalLauncher pulls the settings of name when it is a local launcher held without them (on demand, after a
+// restart): its config directory is in them, and a switch that does not know it would resume in the wrong place.
+func (n *Node) readyLocalLauncher(ctx context.Context, name string) error {
+	if l, ok := n.managedLauncher(name); ok && l.Local && l.Withheld {
+		_, err := n.readyManagedLauncher(ctx, name)
+		return err
+	}
+	return nil
+}
+
 func errManagerAway(name string) error {
 	return fmt.Errorf("cannot reach the hub to fetch the settings of %s; they come when it is back "+
 		"(for launches while the hub is away, turn on “Keep a copy on each computer” in the provider's Devices)", name)
