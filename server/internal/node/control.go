@@ -642,7 +642,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		return nil, b.CwdMismatch()
 	}
 	n.bindPane(pane, id)
-	n.state.confirmPaneRun(id, pane, n.bootAt)
+	n.state.confirmPaneRun(id, pane, n.boot.node)
 	n.starts.recovered(id)
 	_ = launch.NameAgent(ctx, created.Pane, "j-"+id[:6])
 	spec.Mode, spec.PlanThen, spec.DispatchReadonly, spec.Visitor = resumeMode, planThen, enforceReadonly, visitor // it resumes in the mode it started in (claudeResumeArgv, #18250)
