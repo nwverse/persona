@@ -94,6 +94,12 @@ export const SHORT_SETTINGS_IDS: ReadonlySet<string> = new Set([
   "hub",
 ]);
 
+/** Whether a sidebar page group stays visible in the Agents-only sidebar (#16898, #40459): only extension-owned
+ *  page groups stay; the top-level Pages section (`""`) and user-created custom groups (`"u:…"`) are hidden. */
+export function isExtensionPageGroupId(id: string): boolean {
+  return Boolean(id) && !id.startsWith("u:");
+}
+
 /** The Agents running now (#16898, `agents_view: "active"`): those a terminal engine (herdr and the other terminal
  *  hosts) still has a pane for, on a computer that is online. Not one a restart stopped (it can be resumed but is not
  *  running), one whose host is not known, nor a session with no pane: a desktop app's chat, a Feishu topic's, or a

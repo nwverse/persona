@@ -25,7 +25,7 @@ import (
 
 const (
 	// ToolMatcher registers the built-ins that ordinary Persona hooks intercept on PreToolUse.
-	ToolMatcher = "PowerShell|Write|Edit|MultiEdit|NotebookEdit|ExitPlanMode"
+	ToolMatcher = "PowerShell|Write|Edit|MultiEdit|NotebookEdit|EnterPlanMode|ExitPlanMode"
 	// DispatchMatcher routes every tool call on an enforced read-only dispatch through PreToolUse
 	// so built-ins, third-party MCPs, and future tools enforce default-deny before execution.
 	DispatchMatcher = "*"

@@ -107,6 +107,7 @@ go server/cmd/persona-link core
 go server/cmd/persona-manager core
 go server/cmd/persona-memory-eval core
 go server/cmd/persona-node core
+go server/cmd/persona-sandbox-init core
 go server/cmd/personad core
 go server/cmd/second-opinion second-opinion
 go server/cmd/voicelint core
@@ -1034,6 +1035,7 @@ go server/internal/orcart core
 go server/internal/orcart/orcarttest core
 go server/internal/osproc core
 go server/internal/osproc/osproctest core
+go server/internal/osproc/sandboxinit core
 go server/internal/outboxcli core
 go server/internal/outboundcompose core
 go server/internal/outboundhook core

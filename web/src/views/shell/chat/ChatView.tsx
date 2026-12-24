@@ -5877,7 +5877,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               decisionScroll={decisionScroll} jump={jumpByDecision ? inlineJump : undefined}
               replying={foregroundWorking || (streaming && foreground)} onDecisionCardShownChange={setAssistantDecisionCardShown} onTrayOpenChange={setTrayOpen}
               plain={plain} />
-            {!takeover && <RouteChip conversation={sid} plain={plain} />}
+            {!takeover && <RouteChip conversation={sid} />}
             {/* items handed to this conversation that are still open ("Wrap up", #5932) are an entry in the capsule
                 row above, not a second row of chips of their own (#24989) */}
           </>

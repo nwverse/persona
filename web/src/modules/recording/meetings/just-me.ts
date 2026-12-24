@@ -40,7 +40,7 @@ export interface JustMeAsk {
 
 export interface JustMeResponse {
   mode?: string;
-  ask?: PrivateAsk;
+  private_ask?: PrivateAsk;
   conversation?: { machine_id?: string; session_id?: string };
   client_msg_id?: string;
 }
@@ -94,8 +94,27 @@ function refFromHub(p: PrivateAsk): JustMeRef | undefined {
   };
 }
 
-function askFromHub(p: PrivateAsk): JustMeAsk {
-  const ref = refFromHub(p);
+function askFromHub(p: PrivateAsk, existing?: JustMeAsk): JustMeAsk {
+  const ref = refFromHub(p) ?? existing?.ref;
+  const mode: "direct" | "main_chat" =
+    p.mode === "main_chat" || (!p.mode && existing?.mode === "main_chat") ? "main_chat" : "direct";
+  if (mode === "main_chat") {
+    const conv =
+      p.conversation?.machine_id && p.conversation?.session_id
+        ? { machine_id: p.conversation.machine_id, session_id: p.conversation.session_id }
+        : existing?.conversation;
+    const clientMsgId = p.client_msg_id || existing?.clientMsgId || `just-me-${p.id}`;
+    return {
+      id: p.id,
+      text: p.question,
+      state: p.state === "failed" ? "failed" : "sent",
+      mode: "main_chat",
+      ...(conv ? { conversation: conv } : {}),
+      clientMsgId,
+      ...(p.error ? { error: p.error } : {}),
+      ...(ref ? { ref } : {}),
+    };
+  }
   const state: JustMeAsk["state"] = p.state === "answered" ? "answered" : p.state === "failed" ? "failed" : "sent";
   return {
     id: p.id,
@@ -109,20 +128,24 @@ function askFromHub(p: PrivateAsk): JustMeAsk {
   };
 }
 
-/** Merges hub-persisted direct private Q&As into the current meeting's list (handles refresh & async completion). */
+/** Merges hub-persisted private Q&As into the current meeting's list while preserving main_chat coordinates. */
 export function syncDirectPrivateAsks(recording: string, hubAsks: readonly PrivateAsk[] | null | undefined): void {
   if (!recording || !Array.isArray(hubAsks)) return;
   if (recording !== recordingId) {
-    asks = hubAsks.map(askFromHub);
+    asks = hubAsks.map((h) => askFromHub(h));
     recordingId = recording;
     notify();
     return;
+  }
+  const prevById = new Map<string, JustMeAsk>();
+  for (const local of asks) {
+    prevById.set(local.id.toLowerCase(), local);
   }
   const byId = new Map<string, JustMeAsk>();
   const order: string[] = [];
   for (const h of hubAsks) {
     const key = h.id.toLowerCase();
-    byId.set(key, askFromHub(h));
+    byId.set(key, askFromHub(h, prevById.get(key)));
     order.push(key);
   }
   const merged: JustMeAsk[] = [];
@@ -142,10 +165,14 @@ export function syncDirectPrivateAsks(recording: string, hubAsks: readonly Priva
     merged.length === asks.length &&
     merged.every((m, i) =>
       m.id === asks[i].id &&
+      m.mode === asks[i].mode &&
       m.state === asks[i].state &&
       m.answer === asks[i].answer &&
       m.error === asks[i].error &&
-      m.model === asks[i].model
+      m.model === asks[i].model &&
+      m.conversation?.machine_id === asks[i].conversation?.machine_id &&
+      m.conversation?.session_id === asks[i].conversation?.session_id &&
+      m.clientMsgId === asks[i].clientMsgId
     )
   ) {
     return;
@@ -155,7 +182,7 @@ export function syncDirectPrivateAsks(recording: string, hubAsks: readonly Priva
 }
 
 function buildPayload(ask: JustMeAsk): Record<string, unknown> {
-  const body: Record<string, unknown> = { id: ask.id, text: ask.text };
+  const body: Record<string, unknown> = { id: ask.id, text: ask.text, accept_direct: true };
   if (ask.ref?.explanationId) body.ref_explanation_id = ask.ref.explanationId;
   if (ask.ref?.term) body.ref_term = ask.ref.term;
   if (typeof ask.ref?.at === "number" && Number.isFinite(ask.ref.at)) body.ref_at = ask.ref.at;
@@ -166,8 +193,8 @@ async function send(recording: string, ask: JustMeAsk) {
   try {
     const r = await deps.post(recording, buildPayload(ask));
     if (recording !== recordingId) return;
-    if (r.mode === "direct" || r.ask) {
-      const a = r.ask;
+    if (r.mode === "direct" || (r.private_ask && r.private_ask.mode !== "main_chat" && !r.conversation)) {
+      const a = r.private_ask;
       const state: JustMeAsk["state"] = a?.state === "answered" ? "answered" : a?.state === "failed" ? "failed" : "sent";
       update(ask.id, {
         state,
@@ -182,6 +209,7 @@ async function send(recording: string, ask: JustMeAsk) {
     const sid = r.conversation?.session_id ?? "";
     update(ask.id, {
       state: "sent",
+      mode: "main_chat",
       conversation: mid && sid ? { machine_id: mid, session_id: sid } : undefined,
       clientMsgId: r.client_msg_id || `just-me-${ask.id}`,
     });

@@ -3,6 +3,7 @@ package recordingext
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -311,7 +312,13 @@ func TestExplainerDefaultOffToggleDedupAndEmptySkip(t *testing.T) {
 			case policyChecked <- struct{}{}:
 			default:
 			}
-			return sessionport.PolicySnapshot{LiveExplainerEnabled: false, PrivateAskEnabled: boolPtr(true), PrivateAskMode: "direct"}, nil
+			return sessionport.PolicySnapshot{
+				LiveExplainerSupported: true,
+				LiveExplainerEnabled:   false,
+				PrivateAskSupported:    true,
+				PrivateAskEnabled:      sessionport.OptionalBoolOf(true),
+				PrivateAskMode:         "direct",
+			}, nil
 		},
 		apiBroadcast: func(_ context.Context, _ string, payload any) error {
 			if ev, ok := payload.(liveAPIEvent); ok {
@@ -450,7 +457,13 @@ func TestExplainerAndDirectPrivateAskRunTrulyInParallel(t *testing.T) {
 		privateAskHold:    2 * time.Second,
 		privateAskTimeout: 5 * time.Second,
 		policySnapshot: func(context.Context, string) (sessionport.PolicySnapshot, error) {
-			return sessionport.PolicySnapshot{LiveExplainerEnabled: true, PrivateAskEnabled: boolPtr(true), PrivateAskMode: "direct"}, nil
+			return sessionport.PolicySnapshot{
+				LiveExplainerSupported: true,
+				LiveExplainerEnabled:   true,
+				PrivateAskSupported:    true,
+				PrivateAskEnabled:      sessionport.OptionalBoolOf(true),
+				PrivateAskMode:         "direct",
+			}, nil
 		},
 	}
 	handler := newRecordingAPI(app)
@@ -466,7 +479,7 @@ func TestExplainerAndDirectPrivateAskRunTrulyInParallel(t *testing.T) {
 	// While Pipeline A is blocked, fire Pipeline B (direct private ask) — it MUST finish without blocking on Pipeline A!
 	askID := "11111111-2222-4333-8444-555555555555"
 	req := httptest.NewRequest(http.MethodPost, recordingAPIPrefix+"/"+httpContractID+"/just-me",
-		strings.NewReader(`{"id":"`+askID+`","text":"Why does FlashAttention reduce HBM traffic?"}`))
+		strings.NewReader(`{"id":"`+askID+`","text":"Why does FlashAttention reduce HBM traffic?","accept_direct":true}`))
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -521,8 +534,13 @@ func TestPrivateAskDisabledAndFollowUpRefAndMainChatMode(t *testing.T) {
 		},
 	}}
 
-	// 1. Disabled in settings -> 403 private_ask_disabled.
-	policy := sessionport.PolicySnapshot{PrivateAskEnabled: boolPtr(false), PrivateAskMode: "direct"}
+	// 1. Disabled in settings -> 403 private_ask_disabled (both direct-capable and legacy clients).
+	policy := sessionport.PolicySnapshot{
+		LiveExplainerSupported: true,
+		PrivateAskSupported:    true,
+		PrivateAskEnabled:      sessionport.OptionalBoolOf(false),
+		PrivateAskMode:         "direct",
+	}
 	app := &runtimeApp{
 		docs:              docs,
 		sessions:          client,
@@ -533,17 +551,22 @@ func TestPrivateAskDisabledAndFollowUpRefAndMainChatMode(t *testing.T) {
 	}
 	handler := newRecordingAPI(app)
 	req := httptest.NewRequest(http.MethodPost, recordingAPIPrefix+"/"+httpContractID+"/just-me",
-		strings.NewReader(`{"id":"aaaaaaaa-1111-4222-8333-444444444444","text":"Explain this"}`))
+		strings.NewReader(`{"id":"aaaaaaaa-1111-4222-8333-444444444444","text":"Explain this","accept_direct":true}`))
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden || decodeAPIError(t, rec).Code != "private_ask_disabled" {
 		t.Fatalf("disabled private ask = %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 2. Enabled in direct mode with follow-up ref_explanation_id.
-	policy = sessionport.PolicySnapshot{PrivateAskEnabled: boolPtr(true), PrivateAskMode: "direct"}
+	// 2. Enabled in direct mode with accept_direct=true and follow-up ref_explanation_id.
+	policy = sessionport.PolicySnapshot{
+		LiveExplainerSupported: true,
+		PrivateAskSupported:    true,
+		PrivateAskEnabled:      sessionport.OptionalBoolOf(true),
+		PrivateAskMode:         "direct",
+	}
 	req2 := httptest.NewRequest(http.MethodPost, recordingAPIPrefix+"/"+httpContractID+"/just-me",
-		strings.NewReader(`{"id":"aaaaaaaa-1111-4222-8333-444444444445","text":"Can you give a concrete example?","ref_explanation_id":"exp_card1"}`))
+		strings.NewReader(`{"id":"aaaaaaaa-1111-4222-8333-444444444445","text":"Can you give a concrete example?","ref_explanation_id":"exp_card1","accept_direct":true}`))
 	rec2 := httptest.NewRecorder()
 	handler.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "PagedAttention eliminates") {
@@ -553,11 +576,13 @@ func TestPrivateAskDisabledAndFollowUpRefAndMainChatMode(t *testing.T) {
 		t.Fatalf("follow-up prompt did not highlight card: %s", srv.lastPrivateUser)
 	}
 
-	// 3. Explicit main_chat mode delegates to rooms.JustMeSend.
+	// 3. Explicit main_chat mode delegates to rooms.JustMeSend and persists conversation + client_msg_id.
 	policy = sessionport.PolicySnapshot{
-		Main:              &sessionport.PolicySessionRef{MachineID: "m1", SessionID: "s-main"},
-		PrivateAskEnabled: boolPtr(true),
-		PrivateAskMode:    "main_chat",
+		Main:                   &sessionport.PolicySessionRef{MachineID: "m1", SessionID: "s-main"},
+		LiveExplainerSupported: true,
+		PrivateAskSupported:    true,
+		PrivateAskEnabled:      sessionport.OptionalBoolOf(true),
+		PrivateAskMode:         "main_chat",
 	}
 	app.rooms = meetingroom.New(
 		meetingroom.WithSessions(client),
@@ -565,10 +590,148 @@ func TestPrivateAskDisabledAndFollowUpRefAndMainChatMode(t *testing.T) {
 		meetingroom.WithAgents(&sessionAgentPort{app: app}),
 	)
 	req3 := httptest.NewRequest(http.MethodPost, recordingAPIPrefix+"/"+httpContractID+"/just-me",
-		strings.NewReader(`{"id":"aaaaaaaa-1111-4222-8333-444444444446","text":"Check my calendar later"}`))
+		strings.NewReader(`{"id":"aaaaaaaa-1111-4222-8333-444444444446","text":"Check my calendar later","accept_direct":true}`))
 	rec3 := httptest.NewRecorder()
 	handler.ServeHTTP(rec3, req3)
 	if rec3.Code != http.StatusOK || !strings.Contains(rec3.Body.String(), `"mode":"main_chat"`) || !strings.Contains(rec3.Body.String(), `"session_id":"s-main"`) {
 		t.Fatalf("main_chat fallback = %d %s", rec3.Code, rec3.Body.String())
+	}
+	docs.mu.Lock()
+	var savedMain *docwriter.PrivateAsk
+	for i := range docs.live.PrivateAsks {
+		if docs.live.PrivateAsks[i].ID == "aaaaaaaa-1111-4222-8333-444444444446" {
+			cp := docs.live.PrivateAsks[i]
+			savedMain = &cp
+		}
+	}
+	docs.mu.Unlock()
+	if savedMain == nil || savedMain.Mode != "main_chat" || savedMain.Conversation == nil || savedMain.Conversation.SessionID != "s-main" || savedMain.ClientMsgID == "" {
+		t.Fatalf("persisted main_chat record missing coordinates: %+v", savedMain)
+	}
+}
+
+func TestJustMeCompatibilityNegotiationAndFailClosedPolicy(t *testing.T) {
+	srv := &companionSessionServer{
+		privateReply: func(_ int, _ string) string { return "Direct reply" },
+	}
+	client := startCompanionSessionServer(t, srv)
+	docs := &companionFakeDocs{fakeStateDocs: fakeStateDocs{
+		meta:           &docwriter.Meta{ID: docwriter.RecordID(httpContractID), Kind: "meeting", StartedAt: time.Now().Add(-time.Minute)},
+		attendanceRole: "listener",
+	}}
+	var policy sessionport.PolicySnapshot
+	var policyErr error
+	app := &runtimeApp{
+		docs:              docs,
+		sessions:          client,
+		zone:              time.UTC,
+		privateAskHold:    2 * time.Second,
+		privateAskTimeout: 2 * time.Second,
+		policySnapshot:    func(context.Context, string) (sessionport.PolicySnapshot, error) { return policy, policyErr },
+	}
+	app.rooms = meetingroom.New(
+		meetingroom.WithSessions(client),
+		meetingroom.WithSettings(&sessionSettings{app: app}),
+		meetingroom.WithAgents(&sessionAgentPort{app: app}),
+	)
+	handler := newRecordingAPI(app)
+
+	// 1. Legacy client (no accept_direct, e.g. existing iOS / older Web) against modern direct-mode Manager
+	// MUST receive the legacy main_chat response with required conversation coordinates.
+	policy = sessionport.PolicySnapshot{
+		Main:                   &sessionport.PolicySessionRef{MachineID: "m1", SessionID: "s-main"},
+		LiveExplainerSupported: true,
+		PrivateAskSupported:    true,
+		PrivateAskEnabled:      sessionport.OptionalBoolOf(true),
+		PrivateAskMode:         "direct",
+	}
+	legacyReq := httptest.NewRequest(http.MethodPost, recordingAPIPrefix+"/"+httpContractID+"/just-me",
+		strings.NewReader(`{"id":"bbbbbbbb-1111-4222-8333-444444444441","text":"Legacy iOS ask"}`))
+	legacyRec := httptest.NewRecorder()
+	handler.ServeHTTP(legacyRec, legacyReq)
+	if legacyRec.Code != http.StatusOK || !strings.Contains(legacyRec.Body.String(), `"conversation":{"machine_id":"m1","session_id":"s-main"}`) {
+		t.Fatalf("legacy client negotiation failed: %d %s", legacyRec.Code, legacyRec.Body.String())
+	}
+	srv.mu.Lock()
+	if srv.privateAskCalls != 0 {
+		t.Fatalf("legacy client without accept_direct called direct model %d times", srv.privateAskCalls)
+	}
+	srv.mu.Unlock()
+
+	// 2. Older Manager omits companion capability fields (PrivateAskSupported=false, LiveExplainerSupported=false):
+	// modern client with accept_direct=true smoothly falls back to main_chat without calling private_ask slot,
+	// GET /live omits explainer, and PUT /explainer returns 501 explainer_unsupported.
+	policy = sessionport.PolicySnapshot{
+		Main: &sessionport.PolicySessionRef{MachineID: "m1", SessionID: "s-main"},
+	}
+	oldMgrReq := httptest.NewRequest(http.MethodPost, recordingAPIPrefix+"/"+httpContractID+"/just-me",
+		strings.NewReader(`{"id":"bbbbbbbb-1111-4222-8333-444444444442","text":"Ask against older manager","accept_direct":true}`))
+	oldMgrRec := httptest.NewRecorder()
+	handler.ServeHTTP(oldMgrRec, oldMgrReq)
+	if oldMgrRec.Code != http.StatusOK || !strings.Contains(oldMgrRec.Body.String(), `"mode":"main_chat"`) || !strings.Contains(oldMgrRec.Body.String(), `"session_id":"s-main"`) {
+		t.Fatalf("older manager fallback failed: %d %s", oldMgrRec.Code, oldMgrRec.Body.String())
+	}
+	srv.mu.Lock()
+	if srv.privateAskCalls != 0 {
+		t.Fatalf("older manager should never receive private_ask model slot, got %d calls", srv.privateAskCalls)
+	}
+	srv.mu.Unlock()
+
+	liveReq := httptest.NewRequest(http.MethodGet, recordingAPIPrefix+"/"+httpContractID+"/live?parts=explainer,private_asks", nil)
+	liveRec := httptest.NewRecorder()
+	handler.ServeHTTP(liveRec, liveReq)
+	if liveRec.Code != http.StatusOK || strings.Contains(liveRec.Body.String(), `"explainer"`) || !strings.Contains(liveRec.Body.String(), `"private_ask_mode":"main_chat"`) {
+		t.Fatalf("older manager GET /live = %d %s", liveRec.Code, liveRec.Body.String())
+	}
+
+	putOldReq := httptest.NewRequest(http.MethodPut, recordingAPIPrefix+"/"+httpContractID+"/explainer", strings.NewReader(`{"enabled":true}`))
+	putOldRec := httptest.NewRecorder()
+	handler.ServeHTTP(putOldRec, putOldReq)
+	if putOldRec.Code != http.StatusNotImplemented || decodeAPIError(t, putOldRec).Code != "explainer_unsupported" {
+		t.Fatalf("older manager PUT /explainer = %d %s", putOldRec.Code, putOldRec.Body.String())
+	}
+
+	// 2b. N-1 Manager that predates private_ask_supported but explicitly emits private_ask_enabled=false:
+	// MUST honor explicit false on both POST /just-me (403) and GET /live (private_ask_enabled=false).
+	var nMinusOneSnap sessionport.PolicySnapshot
+	if err := json.Unmarshal([]byte(`{"main":{"machine_id":"m1","session_id":"s-main"},"private_ask_enabled":false,"private_ask_mode":"direct"}`), &nMinusOneSnap); err != nil {
+		t.Fatalf("unmarshal N-1 manager snapshot: %v", err)
+	}
+	policy = nMinusOneSnap
+	nMinusOneReq := httptest.NewRequest(http.MethodPost, recordingAPIPrefix+"/"+httpContractID+"/just-me",
+		strings.NewReader(`{"id":"bbbbbbbb-1111-4222-8333-444444444449","text":"Must be refused","accept_direct":true}`))
+	nMinusOneRec := httptest.NewRecorder()
+	handler.ServeHTTP(nMinusOneRec, nMinusOneReq)
+	if nMinusOneRec.Code != http.StatusForbidden || decodeAPIError(t, nMinusOneRec).Code != "private_ask_disabled" {
+		t.Fatalf("N-1 manager explicit false not honored on /just-me: %d %s", nMinusOneRec.Code, nMinusOneRec.Body.String())
+	}
+	nMinusOneLiveReq := httptest.NewRequest(http.MethodGet, recordingAPIPrefix+"/"+httpContractID+"/live?parts=private_asks", nil)
+	nMinusOneLiveRec := httptest.NewRecorder()
+	handler.ServeHTTP(nMinusOneLiveRec, nMinusOneLiveReq)
+	if nMinusOneLiveRec.Code != http.StatusOK || !strings.Contains(nMinusOneLiveRec.Body.String(), `"private_ask_enabled":false`) {
+		t.Fatalf("N-1 manager explicit false not honored on GET /live: %d %s", nMinusOneLiveRec.Code, nMinusOneLiveRec.Body.String())
+	}
+
+	// 3. Transient PolicySnapshot read failure MUST fail closed on POST /just-me and PUT /explainer,
+	// and MUST NOT fabricate private_ask_enabled=true on GET /live.
+	policyErr = errors.New("settings store unavailable")
+	failReq := httptest.NewRequest(http.MethodPost, recordingAPIPrefix+"/"+httpContractID+"/just-me",
+		strings.NewReader(`{"id":"bbbbbbbb-1111-4222-8333-444444444443","text":"Should fail closed","accept_direct":true}`))
+	failRec := httptest.NewRecorder()
+	handler.ServeHTTP(failRec, failReq)
+	if failRec.Code != http.StatusServiceUnavailable || decodeAPIError(t, failRec).Code != "policy_unavailable" {
+		t.Fatalf("policy failure did not fail closed on /just-me: %d %s", failRec.Code, failRec.Body.String())
+	}
+	putFailReq := httptest.NewRequest(http.MethodPut, recordingAPIPrefix+"/"+httpContractID+"/explainer", strings.NewReader(`{"enabled":true}`))
+	putFailRec := httptest.NewRecorder()
+	handler.ServeHTTP(putFailRec, putFailReq)
+	if putFailRec.Code != http.StatusServiceUnavailable || decodeAPIError(t, putFailRec).Code != "policy_unavailable" {
+		t.Fatalf("policy failure did not fail closed on /explainer: %d %s", putFailRec.Code, putFailRec.Body.String())
+	}
+	liveFailReq := httptest.NewRequest(http.MethodGet, recordingAPIPrefix+"/"+httpContractID+"/live?parts=explainer,private_asks", nil)
+	liveFailRec := httptest.NewRecorder()
+	handler.ServeHTTP(liveFailRec, liveFailReq)
+	if liveFailRec.Code != http.StatusOK || strings.Contains(liveFailRec.Body.String(), `"explainer"`) || strings.Contains(liveFailRec.Body.String(), `"private_ask_enabled"`) {
+		t.Fatalf("policy failure leaked fabricated companion policy on GET /live: %d %s", liveFailRec.Code, liveFailRec.Body.String())
 	}
 }

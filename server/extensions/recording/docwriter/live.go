@@ -126,18 +126,20 @@ type liveExplanation struct {
 type LiveExplanation = liveExplanation
 
 type privateAsk struct {
-	ID               string     `json:"id"`
-	Question         string     `json:"question"`
-	Mode             string     `json:"mode"`
-	State            string     `json:"state"`
-	Answer           string     `json:"answer,omitempty"`
-	Error            string     `json:"error,omitempty"`
-	Model            string     `json:"model,omitempty"`
-	RefExplanationID string     `json:"ref_explanation_id,omitempty"`
-	RefTerm          string     `json:"ref_term,omitempty"`
-	RefAt            *float64   `json:"ref_at,omitempty"`
-	AskedAt          time.Time  `json:"asked_at,omitzero"`
-	AnsweredAt       *time.Time `json:"answered_at,omitempty"`
+	ID               string      `json:"id"`
+	Question         string      `json:"question"`
+	Mode             string      `json:"mode"`
+	State            string      `json:"state"`
+	Answer           string      `json:"answer,omitempty"`
+	Error            string      `json:"error,omitempty"`
+	Model            string      `json:"model,omitempty"`
+	Conversation     *SessionRef `json:"conversation,omitempty"`
+	ClientMsgID      string      `json:"client_msg_id,omitempty"`
+	RefExplanationID string      `json:"ref_explanation_id,omitempty"`
+	RefTerm          string      `json:"ref_term,omitempty"`
+	RefAt            *float64    `json:"ref_at,omitempty"`
+	AskedAt          time.Time   `json:"asked_at,omitzero"`
+	AnsweredAt       time.Time   `json:"answered_at,omitzero"`
 }
 
 // PrivateAsk is the exported alias of one owner-private in-meeting Q&A record.

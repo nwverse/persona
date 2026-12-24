@@ -475,6 +475,8 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     const detailRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/tasks.detail-toolbar")!;
     expect(Object.fromEntries(detailRegion.items.filter((i) => !i.hostProtected).map((i) => [i.id, i.defaultVisibility]))).toMatchObject({
       "core/tasks.role-pipeline": "hidden",
+      "core/tasks.story-diagram": "hidden",
+      "core/tasks.story-claim-link": "hidden",
       "core/tasks.watch-info": "pinned",
     });
     const footerRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/message.footer")!;
@@ -2437,7 +2439,8 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // core/files.touched-only, the chat header tag group, core/agents.row-select and draft preview each add one,
     // graduating core/agents.launch-bar (#40162) lowers its 3 secondary options to hidden by default,
     // and core/navigation.conversation-create-direction adds 1 opt-in hidden sidebar entry.
-    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("24");
+    // Fourteen opt-in Task Story evidence/history controls add fourteen more.
+    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("38");
     expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
     // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, Keep in Unread, and Select are all opt-in.
     expect(host.querySelector('[data-vis-btn="core/agents.row-promote-unread:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
