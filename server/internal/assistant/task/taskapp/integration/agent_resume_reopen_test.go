@@ -364,6 +364,19 @@ func (h *resumeFakeHub) DeviceCall(_ context.Context, p assistant.DeviceCall) (j
 	case assistantwire.DeviceSessionsList:
 		b, _ := json.Marshal(map[string]any{"sessions": h.sessions[p.Device]})
 		return b, nil
+	case assistantwire.DeviceSessionGet:
+		var args struct {
+			SessionID string `json:"session_id"`
+		}
+		b, _ := json.Marshal(p.Params)
+		_ = json.Unmarshal(b, &args)
+		for _, s := range h.sessions[p.Device] {
+			if s.SessionID == args.SessionID {
+				out, _ := json.Marshal(map[string]any{"session": s, "ok": true})
+				return out, nil
+			}
+		}
+		return json.RawMessage(`{"ok":false}`), nil
 	case assistantwire.DeviceSessionStart:
 		var m map[string]any
 		b, _ := json.Marshal(p.Params)
@@ -471,7 +484,9 @@ func (h *resumeFakeHub) answerNextCard(t *testing.T, s *assistant.Service, allow
 func runToolJSON(t *testing.T, s *assistant.Service, conv, name string, args map[string]any) (string, error) {
 	t.Helper()
 	b, _ := json.Marshal(args)
-	res := s.Tool(t.Context(), assistant.ToolCall{MachineID: "server", SessionID: conv, Name: name, Arguments: b})
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	res := s.Tool(ctx, assistant.ToolCall{MachineID: "server", SessionID: conv, Name: name, Arguments: b})
 	text := ""
 	if len(res.Content) > 0 {
 		text = res.Content[0].Text

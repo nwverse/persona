@@ -91,7 +91,8 @@ func TestAgentStartAndAgentSendPropagateTransitiveContentTaint(t *testing.T) {
 	base.setSessions("box",
 		proto.Session{
 			SessionID: liveWorkerID, MachineID: "box", Agent: "codex", SourceKind: "codex_app_server",
-			Title: "Live Worker", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
+			StartedByPersona: true,
+			Title:            "Live Worker", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
 			Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: now, Rev: 10,
 		},
 		proto.Session{

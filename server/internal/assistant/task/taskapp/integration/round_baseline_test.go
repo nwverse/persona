@@ -69,7 +69,8 @@ func backdatedTask(t *testing.T, createdAt time.Time) (*assistant.Service, *rrHu
 	hub.setConnectedAt("box", createdAt.Add(-time.Minute))
 	hub.setSessions("box", proto.Session{
 		SessionID: parentID, MachineID: "box", Agent: "codex", SourceKind: "codex_app_server",
-		Title: "Codex parent", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
+		StartedByPersona: true,
+		Title:            "Codex parent", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
 		Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: createdAt, Rev: 10,
 	})
 	hub.setItems(parentID, closedCodexItems(createdAt.Add(time.Second), "turn-init", "Initial turn.")...)

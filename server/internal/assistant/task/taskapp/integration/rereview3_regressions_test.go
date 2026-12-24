@@ -359,7 +359,8 @@ func TestRR3LogicalRootAwayStillReached(t *testing.T) {
 	hub.setSessions("origin-mac")
 	hub.setSessions("target-box", proto.Session{
 		SessionID: "phys-target", MachineID: "target-box", Agent: "codex", SourceKind: "codex_app_server",
-		Title: "Switched worker", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
+		StartedByPersona: true,
+		Title:            "Switched worker", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
 		Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: now, Rev: 10,
 	})
 	hub.setItems("phys-target", closedCodexItems(now, "sw-1", "Done on target-box.")...)

@@ -89,6 +89,18 @@ func (d *legacyFindingsDevices) Sessions(id string) ([]proto.Session, bool) {
 	defer d.hub.mu.Unlock()
 	return append([]proto.Session(nil), d.hub.sessions[id]...), true
 }
+func (d *legacyFindingsDevices) Session(id, sid string) (proto.Session, bool) {
+	list, ok := d.Sessions(id)
+	if !ok {
+		return proto.Session{}, false
+	}
+	for _, s := range list {
+		if s.SessionID == sid {
+			return s, true
+		}
+	}
+	return proto.Session{}, false
+}
 func (d *legacyFindingsDevices) Call(ctx context.Context, id, method string, params any) (json.RawMessage, error) {
 	raw, _ := json.Marshal(params)
 	return d.hub.DeviceCall(ctx, assistant.DeviceCall{Device: id, Method: method, Params: raw})

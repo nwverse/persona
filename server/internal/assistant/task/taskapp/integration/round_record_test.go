@@ -678,7 +678,8 @@ func TestRoundStartWriteFailureAcrossRestart(t *testing.T) {
 		childID := "01a27901-r5adv5a-child"
 		hub.setSessions("box", proto.Session{
 			SessionID: parentID, MachineID: "box", Agent: "codex", SourceKind: "codex_app_server",
-			Title: "Codex parent", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
+			StartedByPersona: true,
+			Title:            "Codex parent", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
 			Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: conn1, Rev: 10,
 		})
 		hub.setItems(parentID)

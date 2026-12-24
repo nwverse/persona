@@ -63,7 +63,7 @@ func rr5LinkPeer(t *testing.T, s *assistant.Service, todoID, machine, childID, t
 
 func rr5Codex(sid, machine, title, status, state string, at time.Time, rev int64) proto.Session {
 	return proto.Session{
-		SessionID: sid, MachineID: machine, Agent: "codex", SourceKind: "codex_app_server", Title: title,
+		SessionID: sid, MachineID: machine, Agent: "codex", SourceKind: "codex_app_server", StartedByPersona: true, Title: title,
 		Status: status, State: state, Cwd: "/code/app",
 		Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: at, Rev: rev,
 	}

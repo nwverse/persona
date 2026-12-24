@@ -70,6 +70,19 @@ func (d *waitUntilDevices) Sessions(id string) ([]proto.Session, bool) {
 	return slices.Clone(s), ok
 }
 
+func (d *waitUntilDevices) Session(id, sid string) (proto.Session, bool) {
+	list, ok := d.Sessions(id)
+	if !ok {
+		return proto.Session{}, false
+	}
+	for _, s := range list {
+		if s.SessionID == sid {
+			return s, true
+		}
+	}
+	return proto.Session{}, false
+}
+
 type waitUntilIntegrationStore struct {
 	*larkGrantStore
 	watchMu   sync.Mutex

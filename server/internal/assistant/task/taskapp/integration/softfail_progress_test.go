@@ -31,7 +31,8 @@ func setupSoftFailService(t *testing.T, mode string) (*assistant.Service, *rrHub
 	now := time.Now().UTC()
 	hub.setSessions("box", proto.Session{
 		SessionID: workerID, MachineID: "box", Agent: "codex", SourceKind: "codex_app_server",
-		Title: "SoftFail Worker", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
+		StartedByPersona: true,
+		Title:            "SoftFail Worker", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
 		Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: now, Rev: 10,
 	})
 	s := assistant.New(assistant.Options{Hub: hub, Logf: safeTestLogf(t)})
@@ -277,7 +278,8 @@ func TestSoftFailObserveVsEnforceNoticeDedupAndOwnerDecidesIntact(t *testing.T) 
 		now := time.Now().UTC()
 		hub.setSessions("box", proto.Session{
 			SessionID: workerID, MachineID: "box", Agent: "codex", SourceKind: "codex_app_server",
-			Title: "Leader Session", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
+			StartedByPersona: true,
+			Title:            "Leader Session", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
 			Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: now, Rev: 10,
 		})
 		s := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return st }, Logf: safeTestLogf(t)})
@@ -344,7 +346,8 @@ func TestSoftFailObserveVsEnforceNoticeDedupAndOwnerDecidesIntact(t *testing.T) 
 		now := time.Now().UTC()
 		baseHub.setSessions("box", proto.Session{
 			SessionID: workerID, MachineID: "box", Agent: "codex", SourceKind: "codex_app_server",
-			Title: "ClosedWhileRead Worker", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
+			StartedByPersona: true,
+			Title:            "ClosedWhileRead Worker", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
 			Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: now, Rev: 10,
 		})
 		var closeOnce sync.Once

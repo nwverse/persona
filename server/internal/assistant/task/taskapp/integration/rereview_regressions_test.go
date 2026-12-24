@@ -147,7 +147,8 @@ func setupRRTaskWithDB(t *testing.T, withFleet bool) (*assistant.Service, *rrHub
 	now := time.Now().UTC()
 	hub.setSessions("box", proto.Session{
 		SessionID: parentID, MachineID: "box", Agent: "codex", SourceKind: "codex_app_server",
-		Title: "Codex parent", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
+		StartedByPersona: true,
+		Title:            "Codex parent", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
 		Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: now, Rev: 10,
 	})
 	hub.setItems(parentID, closedCodexItems(now, "turn-1", "Round 1 done.")...)
