@@ -6,9 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -51,7 +54,7 @@ func TestDecisionThatCanWaitIsNotPushed(t *testing.T) {
 // can_wait is ignored for a decision that is never taken by default, one whose deadline is near, and when the daily
 // briefing on is not due while the owner would still have 12 hours to answer (the answer says why:
 // testdata/prompts/tool_results/task_review.golden); without can_wait nothing changes. (With no briefing on at all it is
-// held: TestDecisionThatCanWaitWithoutABriefingIsNeverPushed.)
+// held: TestDecisionThatCanWaitIsPushedBeforeItGoesBack.)
 func TestDecisionThatCannotWaitIsPushedAsBefore(t *testing.T) {
 	needsLarkLayer(t)
 	on := func(s *Service) { briefingOn(s, true) }
@@ -198,28 +201,6 @@ func TestBriefingListsADecisionThatWaited(t *testing.T) {
 	}
 }
 
-// A held decision whose briefing is switched off stays held and is not pushed: Needs you is where the owner
-// answers it then, as with no briefing from the start.
-func TestHeldDecisionStaysHeldWhenItsBriefingIsSwitchedOff(t *testing.T) {
-	s, f, todo, posts, _ := conclusionService(t, false)
-	briefingOn(s, true)
-	waitsForReview(t, s, f, todo.ID, "两种走法。")
-	reviewTask(t, s, todo.ID, waitingDecision())
-	s.accept.mu.Lock()
-	s.accept.asks[todo.ID].Deadline = time.Time{}
-	s.accept.mu.Unlock()
-	briefingOn(s, false)
-	for _, later := range []time.Duration{time.Minute, 25 * time.Hour} {
-		s.sweepWaitingDecisions(time.Now().Add(later))
-	}
-	if a := askOf(s, todo.ID); a == nil || !a.ForBriefing || deadlinePushes(f, todo.ID) != 0 {
-		t.Fatalf("pushed or no longer held: %+v", a)
-	}
-	if cards := cardsWith(posts(), rolloutReason); len(cards) != 0 {
-		t.Fatalf("a card went out: %q", cards)
-	}
-}
-
 // A held decision the briefing that is on did not list is pushed after all, once, with its card: none ran within 24
 // hours.
 func TestHeldDecisionIsPushedWhenNoBriefingListsIt(t *testing.T) {
@@ -236,13 +217,6 @@ func TestHeldDecisionIsPushedWhenNoBriefingListsIt(t *testing.T) {
 		t.Fatalf("pushed while a briefing was still to come")
 	}
 	at := time.Now().Add(directionwake.WaitFor)
-	if !briefingCompiled() {
-		s.sweepWaitingDecisions(at)
-		if !askOf(s, todo.ID).ForBriefing || deadlinePushes(f, todo.ID) != 0 || len(cardsWith(posts(), rolloutReason)) != 0 {
-			t.Fatal("without a briefing the decision should stay in Needs you without a push or card")
-		}
-		return
-	}
 	f.mu.Lock()
 	f.failNotify = 1 // the hub does not take the first push: the decision stays held and the next sweep pushes it
 	f.mu.Unlock()
@@ -352,30 +326,51 @@ func TestHeldDecisionIsPushedBeforeItsDefaultIsTaken(t *testing.T) {
 	}
 }
 
-// With no daily briefing with facts on, a decision that can wait is never pushed:
-// it is in Needs you at once, no card goes out, and no sweep pushes it later, a day on or
-// near its deadline. The answer says it stays in Needs you. One that cannot be undone is pushed as before.
-func TestDecisionThatCanWaitWithoutABriefingIsNeverPushed(t *testing.T) {
-	s, f, todo, posts, _ := conclusionService(t, false)
-	briefingOn(s, false)
-	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
-	reviewTask(t, s, todo.ID, waitingDecision())
-	a := askOf(s, todo.ID)
-	if a == nil || !a.ForBriefing || !a.NoCard || a.MessageID != "" {
-		t.Fatalf("ask %+v", a)
-	}
-	if ask, ok := s.todoAsks(context.Background())[todo.ID]; !ok || !ask.ForBriefing {
-		t.Fatalf("not in Needs you: %+v", ask)
-	}
-	for _, later := range []time.Duration{time.Hour, 25 * time.Hour, a.Deadline.Sub(time.Now()) - time.Hour} {
-		s.sweepWaitingDecisions(time.Now().Add(later))
-	}
-	if n := deadlinePushes(f, todo.ID); n != 0 {
-		t.Fatalf("%d pushes, want none", n)
-	}
-	if cards := cardsWith(posts(), rolloutReason); len(cards) != 0 {
-		t.Fatalf("a card went out: %q", cards)
-	}
+// A decision that can wait is in Needs you at once and leaves it for its supervisor only after the owner was told of it
+// and had WaitNotice to answer, whatever its deadline and recommendation, with the briefing on, off or switched
+// meanwhile, and with pushes the hub does not take. It is pushed once at most, and not in its first 13 hours.
+func TestDecisionThatCanWaitIsPushedBeforeItGoesBack(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		s, f, todo, posts, _ := conclusionService(t, false)
+		on := rapid.Bool().Draw(rt, "a briefing is on")
+		briefingOn(s, on)
+		waitsForReview(t, s, f, todo.ID, "两种走法。")
+		args, days := waitingDecision(), rapid.IntRange(0, 4).Draw(rt, "days to its own deadline")
+		if grant := rapid.Bool().Draw(rt, "recommends a grant"); grant { // never taken by default
+			args["options"] = []map[string]any{{"label": "先灰度 10%", "leads_to": "x", "grants_execute": true}, {"label": "直接全量", "leads_to": "y"}}
+		} else if days > 0 {
+			args["deadline"], args["reversible"] = fmt.Sprint(24*days, "h"), true
+		}
+		reviewTask(t, s, todo.ID, args)
+		var told time.Time
+		for h := range 24 * 5 {
+			now := askOf(s, todo.ID).AskedAt.Add(time.Duration(h) * time.Hour)
+			if rapid.IntRange(0, 9).Draw(rt, "the briefing is switched") == 0 {
+				on = !on
+				briefingOn(s, on)
+			}
+			f.mu.Lock()
+			f.failNotify = rapid.IntRange(0, 1).Draw(rt, "the hub does not take a push")
+			f.mu.Unlock()
+			s.sweepDecisionDeadlines(now)
+			a, pushes := askOf(s, todo.ID), deadlinePushes(f, todo.ID)
+			if pushes > 0 && told.IsZero() {
+				told = now
+			}
+			_, listed := s.todoAsks(context.Background())[todo.ID]
+			switch back := !a.RecheckAt.IsZero(); {
+			case !a.AcceptedAt.IsZero():
+				return // its default was taken
+			case back == listed, back && (told.IsZero() || now.Sub(told) < directionwake.WaitNotice):
+				rt.Fatalf("hour %d: back with its supervisor %v, in Needs you %v, the owner told at %v", h, back, listed, told)
+			case pushes > 1, h < 13 && (pushes > 0 || len(cardsWith(posts(), rolloutReason)) > 0):
+				rt.Fatalf("hour %d: %d pushes", h, pushes)
+			case back:
+				return
+			}
+		}
+		rt.Fatal("nobody answered it for five days and it never went back")
+	})
 }
 
 // With no briefing on, a decision that cannot be undone is still pushed as before.

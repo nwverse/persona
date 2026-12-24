@@ -14,8 +14,9 @@ import (
 
 // Decisions that can wait (#4930, docs/assistant/todos.md "Decisions that can wait"): a supervisor's needs_user review
 // may say its decision can wait (task_review can_wait). It is kept as an acceptAsk with ForBriefing set, listed in the
-// next briefing, and pushed by sweepWaitingDecisions when no briefing brought it in time; its default, recheck and
-// owner's fixed answers are unchanged. With briefings off it stays in Needs you and ages per the Can wait SLA.
+// next briefing, and pushed by sweepWaitingDecisions when no briefing brought it in time, always before it goes back to
+// its supervisor for its age (sweepDecisionAges); its default and the owner's fixed answers are unchanged. With
+// briefings off it stays in Needs you and ages per the Can wait SLA.
 
 // decisionWaits says a decision marked can_wait is held for the briefing when raised at now: why
 // only the owner decides (why), its deadline (zero: none) and whether taking its recommendation at
@@ -41,14 +42,12 @@ func (s *Service) briefingDue(ctx context.Context, now time.Time) time.Time {
 	return schedule.FirstFactsDailyRun(sc.Tasks, now, loc)
 }
 
-// waitOver keeps the root name for the sweep; the pure rule is directionwake.WaitOver.
-func waitOver(a *acceptAsk, briefed bool, now time.Time) string {
-	return directionwake.WaitOver(
-		directionwake.NewDecisionFacts(a.AskedAt, a.Deadline, a.DueAt, a.AcceptedAt, a.MainToldAt, a.AgentReply != nil, a.ForBriefing),
-		briefed, now)
+// waitFacts is what the wait rules (directionwake.WaitOver, WithOwner) read of a.
+func waitFacts(a *acceptAsk) directionwake.DecisionFacts {
+	return directionwake.NewDecisionFacts(a.AskedAt, a.Deadline, a.DueAt, a.AcceptedAt, a.MainToldAt, a.AgentReply != nil, a.ForBriefing)
 }
 
-// sweepWaitingDecisions pushes each decision held for a briefing that none brought to the owner in time (waitOver).
+// sweepWaitingDecisions pushes each decision held for a briefing that none brought to the owner in time (WaitOver).
 // The hold ends once the hub took the push (or none is due: a muted or health conversation's); a push the hub did not
 // take leaves it held, and the next sweep tries again. Its card is then due as when a decision is raised
 // (retryAcceptance, counted from the push), and a leader's is told to the main conversation now, not when it was
@@ -84,15 +83,12 @@ func (s *Service) sweepWaitingDecisions(now time.Time) {
 		if !ok || acceptAskEnded(&a, t) || acceptAskStale(&a, t) || !a.RecheckAt.IsZero() {
 			continue // it is over, or is back with its supervisor for fresh facts
 		}
-		if !briefed {
-			// No briefing on: the decision stays in Needs you and is never pushed, but after a
-			// long enough hold main is told once (#33596 B), still without a phone push.
-			s.heldMainFallbackNotify(ctx, id, &a, t, now)
+		why := directionwake.WaitOver(waitFacts(&a), briefed, now)
+		if why == "" { // it still waits
+			if !briefed { // in Needs you without a push: after a long enough hold main is told once (#33596 B)
+				s.heldMainFallbackNotify(ctx, id, &a, t, now)
+			}
 			continue
-		}
-		why := waitOver(&a, briefed, now)
-		if why == "" {
-			continue // it still waits
 		}
 		dismissed, err := s.decisionDismissed(ctx, t)
 		if err != nil {
@@ -157,7 +153,8 @@ func (s *Service) endWait(ctx context.Context, id string, asked, pushed time.Tim
 }
 
 // briefListed: a briefing reached the owner and listed every row of f; its held decisions were put to the owner,
-// so they are not pushed later (sweepWaitingDecisions). Only the round the row was made for counts.
+// so they are not pushed later (sweepWaitingDecisions) nor sent back at once (WithOwner). Only the round the row was
+// made for counts.
 func (s *Service) briefListed(f *briefFacts) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -166,7 +163,7 @@ func (s *Service) briefListed(f *briefFacts) {
 	if s.loadAcceptLocked(ctx) {
 		for _, r := range f.Accept {
 			if a := b.asks[r.ID]; a != nil && a.ForBriefing && a.AskedAt.Equal(r.Asked) {
-				a.ForBriefing = false
+				a.ForBriefing, a.PushedAt = false, time.Now().UTC()
 			}
 		}
 		s.saveAcceptLocked(ctx)

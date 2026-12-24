@@ -165,8 +165,8 @@ func NeedsUserReviewReply(
 	pushed := ""
 	switch {
 	case deadlineStr == "":
-		pushed = " It is never taken by default (" + whyOwner + "): the hub raises it to the user again once a day, and hands it " +
-			"back to you after a day to confirm its facts still hold."
+		pushed = " It is never taken by default (" + whyOwner + "): if the user has not answered after a day, the hub hands it back " +
+			"to you to confirm its facts still hold, and it leaves their Needs you until you raise it again."
 	case reversible:
 		pushed = fmt.Sprintf(" If the user has not answered by %s, the hub takes the recommendation by default (it goes to the agent and is "+
 			"recorded on the to-do as taken at the deadline). Their answer on the card, the push or the to-do ends that; if they answer you "+
@@ -193,13 +193,18 @@ func NeedsUserReviewReply(
 		if over {
 			was = overLabel()
 		}
-		where := "the next daily briefing lists it with your recommendation, where they answer it; if no briefing reaches them " +
-			"with it within 24 hours, or by 11 hours before its deadline, the hub pushes it after all"
-		if !briefingOn {
-			where = "no daily briefing is on, so it is never pushed: they answer it there when they look"
+		where := "the next daily briefing lists it with your recommendation, where they answer it; if no briefing reaches them "
+		switch {
+		case !briefingOn:
+			where = "no daily briefing is on, so it is not pushed in its first 24 hours: they answer it there when they look"
 			if !grants {
 				where += ", and a reversible default is taken at its deadline"
 			}
+			where += "; one still open after that is pushed once"
+		case deadlineStr == "":
+			where += "with it within 13 hours, the hub pushes it after all"
+		default:
+			where += "with it within 24 hours, or by 11 hours before its deadline, the hub pushes it after all"
 		}
 		return fmt.Sprintf("Task %s%s waits for the user (needs_user), and its decision can wait (can_wait): no push and no card went out. "+
 			"It is in their Needs you now, and %s. Don't ask them or push it yourself; review it once the agent stops.%s%s",
