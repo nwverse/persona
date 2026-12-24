@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -950,4 +951,84 @@ func TestAVisitorsProcessIsKnownAsItsSessionIsListed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A runtime that lists a visitor's session as not running says nothing of where else it runs: its commands stay its own, in
+// a Pi that has yet to come back after the node started again and in Claude Code. Once the session has really ended, the
+// owner's requests are theirs, whatever still lists it as not running.
+func TestAVisitorsSessionListedElsewhereAsNotRunning(t *testing.T) {
+	const claude = "9e1a2b3c-4d5e-4f6a-8b9c-0d1e2f3a4b5c"
+	notRunning := func(rt *rpc.Peer, id string) {
+		t.Helper()
+		if err := rt.Notify("runtime.sessions", map[string]any{"sessions": []any{map[string]any{"session_id": id, "agent": "pi", "status": proto.StatusOffline}}}); err != nil {
+			t.Fatal(err)
+		}
+		_ = rt.Call(t.Context(), "test.taken", nil, nil) // refused, after the node has taken the list
+	}
+	check := func(w *toolHub, p *testProc, session, when string) {
+		t.Helper()
+		if as := w.calls(p, "", piOwners); !all(as, session) {
+			t.Errorf("%s: asked as %q, want %q", when, as, session)
+		}
+	}
+	t.Run("Pi, after the node started again", func(t *testing.T) {
+		procs := newTestProcs(t)
+		pi, terminal := procs.start("pi"), procs.start("terminal")
+		command := pi.child("command")
+		w := watchTools(newVisitorNodeHarnessOn(t, realHome(t), map[string]json.RawMessage{piOwners: json.RawMessage(`{"launcher":"pi"}`)}, true))
+		w.h.disconnect() // the node has yet to read its records when the other lists its sessions
+		web, _ := w.piRuntime(procs.start("pi-web"), "pi-web")
+		notRunning(web, piVisitor)
+		w.h.mu.Lock()
+		w.h.savedStates[piVisitor] = json.RawMessage(fmt.Sprintf(`{"visitor":true,"launcher":"pi","visitor_process":"%d true %s"}`, pi.pid, procinfo.StartMark(pi.pid)))
+		w.h.mu.Unlock()
+		w.h.connect()
+		w = watchTools(w.h)
+		check(w, command, piVisitor, "while its Pi is not back")
+		if st := string(w.h.state(piVisitor)); !strings.Contains(st, `"visitor_process":"`+strconv.Itoa(pi.pid)) {
+			t.Errorf("the process kept for it is gone: %s", st)
+		}
+		rt, _ := w.piRuntime(pi, "pi-4242")
+		w.runs(rt, proto.StatusWorking, time.Now(), piVisitor)
+		check(w, command, piVisitor, "once its Pi is back")
+		w.runs(rt, proto.StatusWorking, time.Now(), piOwners)
+		if as := w.calls(command, piOwners); !all(as, piOwners) {
+			t.Errorf("once its Pi runs the owner's session: asked as %q", as)
+		}
+		if as := w.calls(terminal, ""); !all(as, "") {
+			t.Errorf("the owner's terminal asked as %q", as)
+		}
+	})
+	t.Run("Claude Code", func(t *testing.T) {
+		home, procs := realHome(t), newTestProcs(t)
+		w := watchTools(newVisitorNodeHarness(t, home, map[string]json.RawMessage{piOwners: json.RawMessage(`{"launcher":"pi"}`), claude: json.RawMessage(`{"visitor":true,"launcher":"claude"}`)}))
+		terminal := procs.start("terminal")
+		visitors := terminal.child("visitors-claude")
+		visitors.asClaude(home, claude)
+		inside, _ := w.runtimeOf(visitors.child("runtime"), "other", "other")
+		notRunning(inside, claude)
+		check(w, visitors.child("command"), claude, "beside a runtime that lists it as not running")
+		if res := callFrom(t, inside, ""); !res.IsError {
+			t.Errorf("that runtime itself: %+v", res)
+		}
+		if as := w.calls(terminal, ""); !all(as, "") {
+			t.Errorf("the owner's terminal beside it asked as %q", as)
+		}
+		notRunning(inside, piMadeUp)
+		web, _ := w.runtimeOf(procs.start("web"), "web", "other")
+		notRunning(web, claude)
+		if err := syscall.Kill(visitors.pid, syscall.SIGKILL); err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, "Claude Code has ended", func() bool { return procinfo.StartMark(visitors.pid) == "" })
+		for _, p := range []*testProc{terminal, terminal.child("later")} {
+			if as := w.calls(p, ""); !all(as, "") {
+				t.Errorf("once the session has ended, the owner's %s asked as %q", p.name, as)
+			}
+			w.checkLocal(p, false, "once the session has ended")
+		}
+		if res := callFrom(t, web, ""); res.IsError {
+			t.Errorf("once the session has ended, the runtime that lists it as not running: %+v", res)
+		}
+	})
 }

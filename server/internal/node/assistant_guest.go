@@ -831,7 +831,7 @@ func (n *Node) visitorsNow() (at nodekit.VisitorProcesses, live bool) {
 			if at.Add(runtimeConnPID(h), id, false); h.id() == "pi-files" { // sent to by the companion; pi-web has yet to say so
 				at.Add(n.runtimes.pidOf("pi-web"), id, false)
 			}
-		} else if !live && h == nil { // a conversation runs while the node has its process; an Agent until it is known to have ended
+		} else if !live { // a conversation runs while the node has its process; an Agent until it is known to have ended
 			_, live = n.agent(id)
 			live = live || n.localSessionProc(id) != nil || !nodekit.Ended(st.StopCause) && !n.isAssistantSession(id)
 		}
@@ -842,9 +842,8 @@ func (n *Node) visitorsNow() (at nodekit.VisitorProcesses, live bool) {
 // noteVisitorProcesses keeps where each visitor's session runs, for when the node starts again.
 func (n *Node) noteVisitorProcesses() {
 	for id, st := range n.state.visitors() {
-		if now := n.runtimes.runsIn(id, st.VisitorProcess); now != st.VisitorProcess {
-			n.state.update(id, func(st *sessionState) bool { st.VisitorProcess = now; return true })
-		}
+		now := n.runtimes.runsIn(id, st.VisitorProcess)
+		n.state.update(id, func(st *sessionState) bool { was := st.VisitorProcess; st.VisitorProcess = now; return now != was })
 	}
 }
 

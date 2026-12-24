@@ -54,6 +54,9 @@ func TestSessionProcesses(t *testing.T) {
 		{"kept from before, its runtime runs it no more", []list{{pi, true, []proto.Session{second}}}, visitorProcess(parent, true), 0, false},
 		{"kept from before, listed by a command's runtime", []list{{of(child, parent), false, []proto.Session{runs}}}, visitorProcess(parent, true), parent, true},
 		{"kept from before, moved since", []list{{of(other), false, []proto.Session{runs}}}, visitorProcess(parent, true), other, false},
+		{"kept from before, listed elsewhere as not running", []list{{of(other), false, []proto.Session{not}}}, visitorProcess(parent, true), parent, true},
+		{"kept from before, listed elsewhere as not running, then by its own", []list{{of(other), false, []proto.Session{not}}, {pi, true, []proto.Session{runs}}}, visitorProcess(parent, true), parent, true},
+		{"kept from before, listed elsewhere as not running, its runtime runs it no more", []list{{of(other), false, []proto.Session{not}}, {pi, true, []proto.Session{second}}}, visitorProcess(parent, true), 0, false},
 		{"a process the system does not tell", []list{{of(0), false, []proto.Session{runs}}, {RuntimeProcess{}, false, []proto.Session{runs}}}, "", 0, false},
 	} {
 		var s SessionProcesses
@@ -90,4 +93,41 @@ func TestSessionProcessThatHasEnded(t *testing.T) {
 
 func listOf(rows []proto.Session) func(add func([]proto.Session)) {
 	return func(add func([]proto.Session)) { add(rows) }
+}
+
+// What is recorded of a process goes once that has ended, and does not stand before one kept from before that runs.
+func TestSessionProcessesOfThoseThatEndedGo(t *testing.T) {
+	start := func() *exec.Cmd {
+		cmd := exec.Command("sleep", "60")
+		if err := cmd.Start(); err != nil {
+			t.Skip(err)
+		}
+		return cmd
+	}
+	end := func(cmd *exec.Cmd) { _ = cmd.Process.Kill(); _ = cmd.Wait() }
+	row := func(id string) func(func([]proto.Session)) {
+		return listOf([]proto.Session{{SessionID: id, Status: proto.StatusWorking}})
+	}
+	lasting := testProcess(t)
+	var s SessionProcesses
+	s.List(NewRuntimeProcess([]int{lasting}), true, row("lasting"))
+	for i := range 10 {
+		cmd := start()
+		s.List(NewRuntimeProcess([]int{cmd.Process.Pid}), true, row(strconv.Itoa(i)))
+		end(cmd)
+	}
+	s.List(NewRuntimeProcess([]int{testProcess(t)}), true, row("last"))
+	if len(s.at) != 2 || len(s.heard) != 2 {
+		t.Errorf("keeps %d sessions of %d processes, want those of the 2 that run", len(s.at), len(s.heard))
+	}
+	if pid, _ := VisitorProcessRunning(s.Where("lasting", "")); pid != lasting {
+		t.Errorf("the one that runs is in %d, want %d", pid, lasting)
+	}
+	cmd := start()
+	s.List(NewRuntimeProcess([]int{cmd.Process.Pid}), true, row("moved"))
+	end(cmd)
+	before := visitorProcess(testProcess(t), true)
+	if got := s.Where("moved", before); got != before {
+		t.Errorf("in %q, want the one kept from before that runs, %q", got, before)
+	}
 }

@@ -1,6 +1,7 @@
 package nodekit
 
 import (
+	"maps"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -93,7 +94,10 @@ func (s *SessionProcesses) List(p RuntimeProcess, own bool, lists func(add func(
 		}
 	})
 	shared := visitorProcess(pid, false)
-	s.heard[shared] = true
+	if !s.heard[shared] { // a runtime's process that is new here: what has ended since the last one goes
+		s.sweep()
+		s.heard[shared] = true
+	}
 	for id, was := range s.at {
 		if was.pid != pid {
 			continue
@@ -106,19 +110,37 @@ func (s *SessionProcesses) List(p RuntimeProcess, own bool, lists func(add func(
 	}
 }
 
+// sweep drops what is recorded of processes that have ended.
+func (s *SessionProcesses) sweep() {
+	runs := map[string]bool{}
+	ended := func(kept string) bool {
+		if _, asked := runs[kept]; !asked {
+			pid, _ := VisitorProcessRunning(kept)
+			runs[kept] = pid > 0
+		}
+		return !runs[kept]
+	}
+	maps.DeleteFunc(s.at, func(_ string, at sessionProcess) bool { return ended(at.kept) })
+	maps.DeleteFunc(s.heard, func(kept string, _ bool) bool { return ended(kept) })
+}
+
 // Where is the process session runs in, as visitorProcess says it ("" none known). kept is what its record says from
 // before, as after the node started again: it holds while that process runs, until its runtime lists its sessions here, or
-// another process that was not started from there has the session.
+// another process that was not started from there runs the session.
 func (s *SessionProcesses) Where(session, kept string) string {
 	now, known := s.at[session]
-	if pid, _ := VisitorProcessRunning(kept); pid > 0 && pid != now.pid && (!known || slices.Contains(now.parents, pid)) && !s.heard[visitorProcess(pid, false)] {
+	if pid, _ := VisitorProcessRunning(now.kept); known && pid == 0 { // it has ended
+		delete(s.at, session)
+		now, known = sessionProcess{}, false
+	}
+	if pid, _ := VisitorProcessRunning(kept); pid > 0 && pid != now.pid && (!now.live || slices.Contains(now.parents, pid)) && !s.heard[visitorProcess(pid, false)] {
 		now = sessionProcess{kept: kept, pid: pid, live: true}
 		if s.at == nil {
 			s.at, s.heard = map[string]sessionProcess{}, map[string]bool{}
 		}
 		s.at[session] = now
 	}
-	if pid, _ := VisitorProcessRunning(now.kept); pid == 0 || !now.live {
+	if !now.live {
 		return ""
 	}
 	return now.kept
