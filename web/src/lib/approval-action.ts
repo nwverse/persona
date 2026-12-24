@@ -337,21 +337,26 @@ function replaceLiteralGitCommitHeredocs(source: string): string {
   return out;
 }
 
+/** Preprocesses a shell command string by folding unquoted POSIX backslash line continuations and replacing
+ *  strictly literal single-quoted `git commit` message heredocs before redirect scanning and tokenization. */
+function normalizeActionSource(source: string): string | null {
+  const folded = foldUnquotedLineContinuations(source);
+  if (folded === null) return null;
+  return replaceLiteralGitCommitHeredocs(folded);
+}
+
 /** Tokenizes literal shell commands for presentation and proportional confirmation, allowing home-relative `~` paths,
  *  unquoted backslash line continuations, literal single-quoted `git commit` heredoc messages, and output-to-null /
  *  descriptor redirections while rejecting arbitrary substitution, real-file redirection, and shell evaluation. */
 function literalActionCommands(source: string): string[][] | null {
-  const folded = foldUnquotedLineContinuations(source);
-  if (folded === null) return null;
-  const normalized = replaceLiteralGitCommitHeredocs(folded);
-  if (hasUnsafeRedirect(normalized)) return null;
+  if (hasUnsafeRedirect(source)) return null;
   // The benign-redirection alternative consumes the whole construct (operator plus exact target) as one token so it can
   // be skipped without treating /dev/null or &1 as a command word. The strict lookahead rejects any adjacent suffix.
   const tokens = /[ \t]+|&&|\|\||[;|\n]|(?:\d+&?|&)?>{1,2}\s*(?:\/dev\/null|&[12])(?=$|[\s;|&<>])|(?:[\w~./:@%,+=*-]+|'[^']*'|"[^"\\$`]*"|\\[\w-])+/gy;
   const commands: string[][] = [];
   let words: string[] = [];
   let offset = 0;
-  for (const [token] of normalized.matchAll(tokens)) {
+  for (const [token] of source.matchAll(tokens)) {
     offset += token.length;
     if (/^[ \t]/.test(token)) continue;
     if (/^(?:\d+&?|&)?>{1,2}\s*(?:\/dev\/null|&[12])$/.test(token)) continue;
@@ -363,7 +368,7 @@ function literalActionCommands(source: string): string[][] | null {
       words.push(token.replace(/'([^']*)'|"([^"]*)"|\\([\w-])/g, (_, single, double, escaped) => single ?? double ?? escaped));
     }
   }
-  if (offset !== normalized.length || (!words.length && !normalized.endsWith(";"))) return null;
+  if (offset !== source.length || (!words.length && !source.endsWith(";"))) return null;
   if (words.length) commands.push(words);
   return commands;
 }
@@ -561,7 +566,8 @@ function commandActions(ix: Interaction): Action[] {
   if (!command || ix.tool_input?.env || ix.tool_input?.shell) return [unknown];
   const wrapped = Array.isArray(command) && command.length === 3 && shells.includes(basename(command[0])) && /^-l?c$/.test(command[1]);
   const source = typeof command === "string" ? command : wrapped ? command[2] : undefined;
-  const commands = source === undefined ? [command as string[]] : literalActionCommands(source.trim());
+  const normalized = source === undefined ? undefined : normalizeActionSource(source.trim());
+  const commands = source === undefined ? [command as string[]] : normalized === null ? null : literalActionCommands(normalized);
   if (!commands?.length) return [unknown];
   const hasRemoteFetch = commands.some(([prog]) => ["curl", "wget"].includes(basename(prog)));
   const hasShellExec = commands.some(([prog]) => shells.includes(basename(prog)));
