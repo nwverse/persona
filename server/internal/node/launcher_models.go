@@ -77,7 +77,7 @@ var launcherModelsCache = struct {
 // machine config); empty: what it runs. A launcher whose agent has no list to ask for (a compatible CLI, a runtime's) answers
 // with its agent and no models.
 func (n *Node) launcherModels(ctx context.Context, name, agentType string, refresh bool) (proto.LauncherModels, error) {
-	if !n.validModelLauncherName(name) {
+	if name != "claude" && !validNodeLauncherName(name) && n.runtimeOf(name) == nil {
 		return proto.LauncherModels{}, fmt.Errorf("invalid launcher %q", name)
 	}
 	if proto.IsExternalLauncher(name) {
