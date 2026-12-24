@@ -2,6 +2,7 @@ package larkxdm
 
 import (
 	"context"
+	"strings"
 	"testing"
 )
 
@@ -104,6 +105,31 @@ func TestStartDuplicateRequestRetriesThreadBinding(t *testing.T) {
 	}
 	if len(h.threadBindings) != 2 {
 		t.Fatalf("expected the binding to be retried on the duplicate hand-over, got %+v", h.threadBindings)
+	}
+}
+
+// A malformed topic root never becomes the route key: empty, "0", separator-bearing and overlong values fall back
+// to the request id that roots the answer topic.
+func TestGuestTopicRootValidation(t *testing.T) {
+	const requestID = "om_request"
+	cases := []struct {
+		name string
+		root string
+		want string
+	}{
+		{"empty falls back", "", requestID},
+		{"whitespace falls back", "   ", requestID},
+		{"zero placeholder falls back", "0", requestID},
+		{"colon separator falls back", "oc_chat:om_other", requestID},
+		{"embedded newline falls back", "om_other\nx", requestID},
+		{"overlong falls back", strings.Repeat("r", maxGuestTopicRootLen+1), requestID},
+		{"valid root is kept", "om_existing_root", "om_existing_root"},
+		{"boundary length is kept", strings.Repeat("r", maxGuestTopicRootLen), strings.Repeat("r", maxGuestTopicRootLen)},
+	}
+	for _, tc := range cases {
+		if got := guestTopicRoot(requestID, tc.root); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }
 

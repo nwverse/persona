@@ -135,6 +135,21 @@ func hash(text string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
+// guestTopicRoot accepts only a syntactically usable topic root supplied by the extension. It names a route key,
+// never authority: an empty/"0" id, a value containing the route key separator, or an overlong id is treated as
+// absent so the request id (the root of the answer topic) is used instead. Membership in the same chat is verified
+// by the extension against its message store; the hub has no message database and the admitted chat id already
+// scopes the key, so a bad root can at most alias another topic of that same private chat.
+func guestTopicRoot(requestID, topicRoot string) string {
+	root := strings.TrimSpace(topicRoot)
+	if root == "" || root == "0" || len(root) > maxGuestTopicRootLen || strings.ContainsAny(root, ":\r\n") {
+		return requestID
+	}
+	return root
+}
+
+const maxGuestTopicRootLen = 256
+
 // Start accepts one manager-admitted request. It starts or resumes only the visitor's own session and returns after
 // the message is queued; the reply tool performs delivery later.
 func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn) error {
@@ -142,10 +157,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	requestID, chatID, senderID := string(turn.RequestID), string(turn.ChatID), string(turn.SenderID)
 	// A request inside an existing topic is answered under that topic's root; otherwise the request itself roots
 	// the new topic the answer starts.
-	threadRoot := strings.TrimSpace(turn.TopicRoot)
-	if threadRoot == "" {
-		threadRoot = requestID
-	}
+	threadRoot := guestTopicRoot(requestID, turn.TopicRoot)
 	k := key(senderID, chatID)
 	b := s.larkxDMBook()
 	b.mu.Lock()
