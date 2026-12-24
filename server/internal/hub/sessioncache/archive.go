@@ -131,3 +131,37 @@ func MachineDisplayName(name, id, hubName, hubID string, multipleHubs bool) stri
 	}
 	return name
 }
+
+// ArchivedInfo is info, a session's as its computer says it, with what the hub has of its archived row (OverlayArchivedInfo); nil
+// when info is no object.
+func ArchivedInfo(info json.RawMessage, row proto.Session, machineID, sessionID string) map[string]any {
+	var obj map[string]any
+	if json.Unmarshal(info, &obj) != nil || obj == nil {
+		return nil
+	}
+	OverlayArchivedInfo(obj, row, machineID, sessionID)
+	return obj
+}
+
+// OverlayArchivedInfo merges the hub's authoritative archive snapshot into a node session.info object. "archived" is
+// always true and archive_source always comes from the hub; identity/title/read-only fields and archive_changed_at
+// only fill an absent or empty node value, so a newer node answer wins. The caller has already established that the
+// session is an archived, visible Agent row and that the node answer is a JSON object.
+func OverlayArchivedInfo(obj map[string]any, row proto.Session, machineID, sessionID string) {
+	setIfEmpty := func(k, v string) {
+		if v != "" && (obj[k] == nil || obj[k] == "") {
+			obj[k] = v
+		}
+	}
+	obj["archived"] = true
+	setIfEmpty("machine_id", machineID)
+	setIfEmpty("session_id", sessionID)
+	setIfEmpty("title", row.Title)
+	if row.ArchiveChangedAt != nil && !row.ArchiveChangedAt.IsZero() {
+		obj["archive_changed_at"] = row.ArchiveChangedAt
+	}
+	if src := row.ArchiveSource(); src != nil {
+		obj["archive_source"] = src
+	}
+	setIfEmpty("read_only_reason", row.ReadOnlyReason)
+}

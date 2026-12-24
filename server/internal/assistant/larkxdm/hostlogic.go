@@ -1,9 +1,12 @@
 package larkxdm
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -17,13 +20,66 @@ func newGuestSessionID() string {
 	return id[:8] + "-" + id[8:12] + "-" + id[12:16] + "-" + id[16:20] + "-" + id[20:]
 }
 
+// GuestSessionEntry is the minimal guest-book projection needed to verify narrow DM session ownership and
+// runtime session-ID adoption without coupling larkxdm to the meetingsession package.
+type GuestSessionEntry struct {
+	MachineID      string
+	Kind           string
+	LarkxDM        string
+	RuntimeSession string
+	Tools          []string
+}
+
+// GuestSessionLookup reads one guest-book entry by session ID.
+type GuestSessionLookup func(id string) (GuestSessionEntry, bool)
+
 // SessionMatches reports whether a guest session belongs to the same DM key,
 // allowing either the pre-adoption placeholder id or the runtime session id.
 func SessionMatches(key, requestSession, session, kind, larkxKey, runtimeSession string) bool {
+	if session == "" || requestSession == "" {
+		return false
+	}
 	if session == requestSession {
 		return true
 	}
-	return kind == GuestKind && larkxKey == key && (runtimeSession == session || session == requestSession)
+	return kind == GuestKind && larkxKey == key && runtimeSession == session
+}
+
+// KnowsGuestSession reports whether session belongs to the same DM guest conversation as requestSession.
+// It checks both placeholder->runtime (during turn-1 before the DM record stores the runtime ID) and
+// runtime<-placeholder (on MCP callbacks where the node reports the prebound placeholder ID after adoption).
+func KnowsGuestSession(key, requestSession, session string, lookup GuestSessionLookup) bool {
+	if session == "" || requestSession == "" {
+		return false
+	}
+	if session == requestSession {
+		return true
+	}
+	if lookup == nil {
+		return false
+	}
+	if rec, ok := lookup(requestSession); ok && SessionMatches(key, requestSession, session, rec.Kind, rec.LarkxDM, rec.RuntimeSession) {
+		return true
+	}
+	if rec, ok := lookup(session); ok && SessionMatches(key, session, requestSession, rec.Kind, rec.LarkxDM, rec.RuntimeSession) {
+		return true
+	}
+	return false
+}
+
+// GuestRuntimeAdopted reports whether runtimeID is durably adopted onto placeholderID for this narrow DM guest,
+// verifying both the placeholder->runtime link and the mirrored runtime entry with the exact GuestTools allowlist.
+func GuestRuntimeAdopted(machine, key, placeholderID, runtimeID string, tools []string, lookup GuestSessionLookup) bool {
+	if machine == "" || key == "" || placeholderID == "" || runtimeID == "" || lookup == nil {
+		return false
+	}
+	placeholder, pOK := lookup(placeholderID)
+	runtimeRec, rOK := lookup(runtimeID)
+	return pOK && rOK &&
+		placeholder.MachineID == machine && placeholder.Kind == GuestKind && placeholder.LarkxDM == key &&
+		placeholder.RuntimeSession == runtimeID && slices.Equal(placeholder.Tools, tools) &&
+		runtimeRec.MachineID == machine && runtimeRec.Kind == GuestKind && runtimeRec.LarkxDM == key &&
+		runtimeRec.RuntimeSession == "" && slices.Equal(runtimeRec.Tools, tools)
 }
 
 // AuditPayload builds the metadata-only audit params for the manager.
@@ -60,6 +116,21 @@ func DecisionCaller() (string, assistantwire.OutsideDecisionSourceKind) {
 // any other transport failure is retryable (the durable pending flag is kept).
 func StopOutcome(err error, retired bool) bool {
 	return err == nil || retired
+}
+
+// StopRevokedGuest runs the bounded session.stop call for a revoked research guest, logging retryable transport failures.
+func StopRevokedGuest(ctx context.Context, machine, session string, stop func(context.Context) error, retired func(error) bool, logf func(string, ...any)) bool {
+	if machine == "" || session == "" {
+		return true
+	}
+	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	err := stop(stopCtx)
+	if StopOutcome(err, retired(err)) {
+		return true
+	}
+	logf("larkx dm: stop revoked guest %s on %s failed (revision checks still fail closed): %v", session, machine, err)
+	return false
 }
 
 // DecodeMemoryList invokes the assistant memory list RPC and returns a name -> content map.

@@ -137,6 +137,10 @@ const (
 	CapabilityHTTPBodyStream = "http_body_stream"
 	// CapabilityExtensionInfoAccessScoped: the manager includes its own trust verdict with recognized extension tokens.
 	CapabilityExtensionInfoAccessScoped = "extension_info_access_scoped"
+	// CapabilityQuickActions: the manager accepts typed quick-action discovery and calls (`?quick=1`,
+	// prepare/execute/receipt) and binds tickets and occurrences. The hub forwards it only from the live default
+	// manager, so an older manager keeps explicitly negotiating the legacy client flow.
+	CapabilityQuickActions = "quick_actions"
 	// CapabilityMCPWait: the manager accepts enum-only mcp.wait updates through devices.notify for an explicitly
 	// opted-in MCP call. The hub sends them only when this capability and the call's opaque id are both present.
 	CapabilityMCPWait = "mcp_wait_v1"
@@ -344,6 +348,10 @@ const (
 	// the hub sent it (the north star's availability, docs/assistant/north-star.md). An older manager ignores it.
 	EventConversationSent = "session.assistant_sent"
 
+	// EventInputQueued (InputQueued): a send the hub delivered that the node answered queued, told to the machine's
+	// manager (the one session.user_spoke goes to), never to the node.
+	EventInputQueued = "session.input_queued"
+
 	// EventPushDeliveryFailed (PushDeliveryFailed): an alert push targeted at least one APNs/relay device, finished
 	// with zero devices accepting (every device refused or unknown), and no live WebSocket or Web Push delivery took it.
 	// An older manager ignores it.
@@ -416,8 +424,12 @@ type HTTPRequest struct {
 	ModeActor *devicewire.Actor `json:"mode_actor,omitempty"`
 	// OwnerAnswer is the hub's verified full-device provenance for a relayed card answer.
 	// It never comes from HTTP headers or the resolution body.
-	OwnerAnswer             bool                                `json:"owner_answer,omitempty"`
-	Caller                  *devicewire.Caller                  `json:"caller,omitempty"`
+	OwnerAnswer bool               `json:"owner_answer,omitempty"`
+	Caller      *devicewire.Caller `json:"caller,omitempty"`
+	// RouteScopes are the hub-authenticated scopes for a scoped device or extension credential, never client headers.
+	// RouteScopesKnown distinguishes an older hub that authorized the route but did not forward its scope inventory.
+	RouteScopes             []string                            `json:"route_scopes,omitempty"`
+	RouteScopesKnown        bool                                `json:"route_scopes_known,omitempty"`
 	ShareAuthority          *devicewire.ShareAuthority          `json:"share_authority,omitempty"`
 	AssistantShareAuthority *devicewire.AssistantShareAuthority `json:"assistant_share_authority,omitempty"`
 	SessionHandoff          *SessionHandoff                     `json:"session_handoff,omitempty"`
@@ -451,6 +463,7 @@ type HTTPRequest struct {
 
 // WithContext applies the trusted hub-authenticated fields of p onto ctx.
 func (p HTTPRequest) WithContext(ctx context.Context) context.Context {
+	ctx = WithHTTPRelayPrincipal(ctx, HTTPRelayPrincipal{Scopes: p.RouteScopes, ScopesKnown: p.RouteScopesKnown})
 	if p.Caller != nil {
 		ctx = devicewire.WithCaller(ctx, *p.Caller)
 	}

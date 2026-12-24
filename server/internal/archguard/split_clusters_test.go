@@ -38,9 +38,9 @@ var movedClusters = []struct {
 	// carry converged into bridgehub.Registry, Entry and the Key/StateAs helpers. runtimehost.go stays as the root side
 	// (the RuntimeHost struct, the bridges field, registerBridges and the typed paseo/orca/cindy/t3code/agy accessors)
 	// and runtimehost_hubwait.go keeps the hub-wait wiring; neither declares a bridgehub export again. W8-2c (#33387)
-	// folded the flat node/bridgehub micro-package into the agentexec domain as agentexec/bridgehub; the cluster stays
-	// out of the node root and the guard now pins its coarse-domain home.
-	{"node", "agentexec/bridgehub", nil, nil},
+	// folded the flat node/bridgehub micro-package into the agentexec domain as node/agentexec/bridgehub; the cluster
+	// stays out of the node root and the guard now pins its coarse-domain home.
+	{"node", "node/agentexec/bridgehub", nil, nil},
 	// The secure per-plugin runtime relay socket, short-lived tickets and namespace/pool (W7-2b #34718, review fixes
 	// #34738), with the flat remote-driver wire in node/agentexec/remotedriver. The root keeps the wiring: plugins.go holds
 	// the runtimeRelay field, plugins_run.go leases and starts a plugin relay, and runtimehost.go resolves the hello.
@@ -59,9 +59,9 @@ var movedClusters = []struct {
 	// Registry and the orthogonal capability interfaces (ModelInvoker, Starter, Sender, Discoverer, HistoryReader,
 	// UsageReader, HookInstaller, Checkpointer, Restorer, …). node root consumes them through eleven files (modelrun.go
 	// wires the registry) and keeps the *Node-coupled dispatch; the contract names must not be re-declared in the root.
-	// The adapter families live below this package (agentexec/codex, node/agentexec/claude, agentexec/agy, …) and are locked
+	// The adapter families live below this package (agentexec/codex, node/agentexec/claude, node/agentexec/agy, …) and are locked
 	// by their own rows where the root no longer declares their exports.
-	{"node", "agentexec", nil, nil},
+	{"node", "node/agentexec", nil, nil},
 	// The flat remote-driver bridge over the runtime relay (W7-2b #34718/#34738): Conn, Driver, Cap* capability
 	// descriptors and the wire/error types. runtimehost.go is the root caller; the package's New collides with the node
 	// constructor and is the exempt component name, so the automatic export check covers the rest.
@@ -70,7 +70,7 @@ var movedClusters = []struct {
 	// The root declares none of the detector exports; registration is composed in nodecmd/node.go
 	// (RegisterBuiltinTerminalDetectors), and node root reaches the arbitrator through agentexec, so no detector name
 	// flows back into the node package.
-	{"node", "agentexec/terminaldetectors", nil, nil},
+	{"node", "node/agentexec/terminaldetectors", nil, nil},
 	// The pure assistant-recovery strategy, next-model selection, fallback-hold/window timing and usage repair (W5-2
 	// #34554). The root keeps the node shell files that adapt the strategy to *Node: assistant_recovery.go,
 	// assistant_model_recovery.go, assistant_fallback_hold.go, assistant_fallback_window.go and assistant_usage.go (the
@@ -97,10 +97,10 @@ var movedClusters = []struct {
 	// --- Agent execution families extracted from the node root in Waves 4-7 (#33387) ---
 	// The codex adapter family (Wave 4 #34516, #34245): the whole codexask/catalog/discovery/hierarchy/hooks/history/
 	// live-tools/models/projects/question/remote-asks/terminal-modes/waiting/approval and global-hooks/traex files moved
-	// into agentexec/codex (with deeper codex/* cores). Every moved basename survives in root only as a *_shim.go
+	// into node/agentexec/codex (with deeper codex/* cores). Every moved basename survives in root only as a *_shim.go
 	// delegation shell, so the prefixes use the exact moved ".go" names: the dot breaks HasPrefix against the "_shim.go"
 	// files, while a returned codexask.go would still match. codex_backoff/capability/effort/request_ids/speed stay.
-	{"node", "agentexec/codex", []string{"codex_apphistory.go", "codex_approval_screen.go", "codexask.go",
+	{"node", "node/agentexec/codex", []string{"codex_apphistory.go", "codex_approval_screen.go", "codexask.go",
 		"codex_catalog.go", "codex_discovery.go", "codex_hierarchy.go", "codex_history_lineage.go",
 		"codex_instance_claims.go", "codex_question_delivery.go", "codex_question_facts.go", "codex_remote_asks.go",
 		"codex_terminal_modes.go", "codex_waiting.go", "codexhook_runner.go", "codexhook_runner_windows.go",
@@ -129,18 +129,18 @@ var movedClusters = []struct {
 	// stems are not prefixes; the exact moved names and the claudepeer_ family are.
 	{"node", "node/agentexec/claude", []string{"claude_desktop_envs.go", "claudepeer_other.go",
 		"claudepeer_windows.go", "claudepeer_"}, nil},
-	// The AGY transcript file and the model-run account-stat platform files moved into agentexec/agy (#34235, #34336).
+	// The AGY transcript file and the model-run account-stat platform files moved into node/agentexec/agy (#34235, #34336).
 	// The root keeps modelrun_agy_pool.go and agyaliases.go as wiring; W6-5 (#33387) deleted the
 	// modelrun_agy_account.go pure-alias shell and call sites bind the leaf directly (agy.X), with the node GOOS
 	// composition agyEffectiveSignInStamp retained in launchercheck.go. The exact moved basenames are the prefixes.
-	{"node", "agentexec/agy", []string{"agytranscript.go", "modelrun_agy_stat_unix.go",
+	{"node", "node/agentexec/agy", []string{"agytranscript.go", "modelrun_agy_stat_unix.go",
 		"modelrun_agy_stat_other.go"}, nil},
 	// The Hermdr/ORCA terminal host stream/launch/layout/sessions/watch and the orca close platform files moved into
-	// agentexec/termhost (#34375, #34250). The root keeps hostherdr.go, hostherdrcore*.go, herdrinstall.go,
+	// node/agentexec/termhost (#34375, #34250). The root keeps hostherdr.go, hostherdrcore*.go, herdrinstall.go,
 	// hostorca_procs.go and orca_terminal_close.go as wiring; the W6-5 orca_close_shim*.go forwarders were removed
 	// and hostorca.go/launcher_refresh_darwin.go call termhost directly, so the hostherdr/orca_close stems are
 	// unsafe; only the exact moved basenames are prefixes.
-	{"node", "agentexec/termhost", []string{"hostherdrcore_stream.go", "hostherdrcore_launch.go",
+	{"node", "node/agentexec/termhost", []string{"hostherdrcore_stream.go", "hostherdrcore_launch.go",
 		"hostherdr_launch.go", "hostherdr_layout.go", "hostherdr_sessions.go", "hostherdr_stream.go",
 		"hostherdr_watch.go", "orca_close_darwin.go", "orca_close_linux.go", "orca_close_other.go"}, nil},
 	// The lightweight provider/companion/discovery/disk/family/history/pane/resume/transcript cores (#34242) were
@@ -149,17 +149,17 @@ var movedClusters = []struct {
 	// omp_history.go, ompresume.go and omp_transcript.go, so no broad family prefix is used; the export check locks the
 	// moved names without touching those retained bridges.
 	{"node", "node/agentexec/light", nil, nil},
-	// The built-in terminal detector/descriptor helpers (#34575) and the agentutil primitives (#34235) are new
-	// agentexec cores consumed by the root wiring close_occupant.go, modes.go and start_agent.go; the root declares none
+	// The agentutil primitives (#34235) are agentexec cores consumed by the root
+	// wiring close_occupant.go, modes.go and start_agent.go; the root declares none
 	// of their exports, so the automatic check locks them.
-	{"node", "agentexec/builtin", nil, nil},
-	{"node", "agentexec/agentutil", nil, nil},
+	{"node", "node/agentexec/agentutil", nil, nil},
 	// The session-execution / runner-handover split (#33560): routes, queues, deliveries, receipt and stream types and
-	// the runner constructors moved to the sibling internal/sessionexec. Eighteen node-root files import it
+	// the runner constructors moved to internal/node/sessionexec (W10-2g #33387, from the former top-level
+	// internal/sessionexec). Eighteen node-root files import it
 	// (assistant_runner.go, runner_handover.go, node.go, node_methods.go, gateproxy.go and the route_* files). The root
 	// keeps its own Admission request descriptor in node_methods.go:28, a separate root-side admission type, so
 	// Admission is in autoScanNameSkip; every other immediate export is auto-checked.
-	{"node", "sessionexec", nil, nil},
+	{"node", "node/sessionexec", nil, nil},
 	// The Wave-4 Lark gateway extraction (#34265, #33387) moved thirteen root files into the sibling
 	// internal/larkgate, now internal/node/larkgate after W10-2c. The root keeps the larkgate.go entry plus the
 	// shim/seam/edit/env/host-method/message-preview/refresh/usage files and larkcli_runtime.go, so the broad
@@ -182,7 +182,7 @@ var movedClusters = []struct {
 	{"node", "node/netdiag", nil, nil},
 	// The display inventory moved whole as displays.go into displays (#32156); browser.go, computer.go and
 	// lcu_status.go stay as root callers. W8-2c (#33387) folded node/displays into machineops/displays.
-	{"node", "machineops/displays", []string{"displays"}, nil},
+	{"node", "node/machineops/displays", []string{"displays"}, nil},
 	// The background match helper moved whole from bgmatch.go (#32970); bgscan.go stays as the root scanner caller.
 	// W8-2c (#33387) folded node/bgmatch into the transcript leaf domain as transcript/bgmatch.
 	{"node", "transcript/bgmatch", []string{"bgmatch"}, nil},
@@ -201,8 +201,8 @@ var movedClusters = []struct {
 	// Compaction liveness (#33733) extracted from the retained compact_before_send.go.
 	{"node", "node/compactliveness", nil, nil},
 	// Goal-pause coordination (#33849/#33940) extracted from the retained codex_goal_sync.go. W8-2c (#33387) folded
-	// node/goalpause into sessionexec/goalpause.
-	{"node", "sessionexec/goalpause", nil, nil},
+	// node/goalpause into sessionexec/goalpause; W10-2g moved it to node/sessionexec/goalpause.
+	{"node", "node/sessionexec/goalpause", nil, nil},
 	// Hub watch stdio-silence / transcript rendering (#30709); stdio_stop.go and node.go stay root.
 	{"node", "node/hubwatch", nil, nil},
 	// Checkpoint rewind (#32176) extracted from the retained checkpoint.go and its platform process files.
@@ -262,8 +262,9 @@ var movedClusters = []struct {
 	{"node", "node/workspace", nil, nil},
 	// Transcript index store (#33309) and tail reader (#8026) extracted while the root transcript files remain callers.
 	{"node", "node/transcriptindex", nil, nil},
-	// W8-2c (#33387) folded the flat node/transcripttail reader into sessionexec/transcripttail.
-	{"node", "sessionexec/transcripttail", nil, nil},
+	// W8-2c (#33387) folded the flat node/transcripttail reader into sessionexec/transcripttail; W10-2g moved it to
+	// node/sessionexec/transcripttail.
+	{"node", "node/sessionexec/transcripttail", nil, nil},
 	// Assistant TUI submit (#33116) extracted from the retained assistant_tui_*.go family.
 	{"node", "node/tuisubmit", nil, nil},
 	// Scoped memory selection (#29628) moved into the coarse node/localext domain by W8-1b (#33387); the localext row
@@ -272,13 +273,13 @@ var movedClusters = []struct {
 	{"node", "node/localext", nil, nil},
 	// Terminal /model pick (#34244) and Claude session discovery (#32762) extracted from the retained claude root files.
 	// The discovery helpers now share node/mcpcatalog with the startup Persona-MCP recovery state (#35329). W8-2c
-	// (#33387) folded node/claudemodelpick into agentexec/modelswitch/claudemodelpick.
-	{"node", "agentexec/modelswitch/claudemodelpick", nil, nil},
+	// (#33387) folded node/claudemodelpick into node/agentexec/modelswitch/claudemodelpick.
+	{"node", "node/agentexec/modelswitch/claudemodelpick", nil, nil},
 	{"node", "node/mcpcatalog", nil, nil},
 	// Codex Desktop queue/Windows pipe (#32992), in-place rewrite (#32987) and recycled spare (#32756) extracted while the
 	// many retained codex_desktop*.go / codex root files and assistant.go stay as wiring. W8-2c (#33387) deleted the
-	// node/codexdesktop compatibility shell: callers now import the implementation directly at agentexec/codex/codexdesktop.
-	{"node", "agentexec/codex/codexdesktop", nil, nil},
+	// node/codexdesktop compatibility shell: callers now import the implementation directly at node/agentexec/codex/codexdesktop.
+	{"node", "node/agentexec/codex/codexdesktop", nil, nil},
 	{"node", "node/codexrewrite", nil, nil},
 	{"node", "node/codexspare", nil, nil},
 	// Echo matching (#34102), git hunk staging (#33223), exact batch-approval gate (#33796), optional launch hook
@@ -312,8 +313,8 @@ var movedClusters = []struct {
 	// name is a prefix, so kb.go and the service files are listed by their own names, not only by the kb_ prefix.
 	{"assistant", "assistant/knowledge", []string{"kb_", "kb.go", "kbhistory_service", "kbrecovery_service"}, nil},
 	// The models component (#23574): the models and launcher clusters, the model execution and the launch catalog.
-	// The files of those clusters that stay in the root (the model tools, the sources' model, models_wire.go) match
-	// none of these prefixes.
+	// The files of those clusters that stay in the root (the model tools, the sources' model, and the construction in
+	// agents_start.go) match none of these prefixes.
 	{"assistant", "assistant/models", []string{"candidate_", "execution_", "keyrotate", "launch_catalog", "launcher_balance",
 		"launcher_fit", "launcher_health", "launcher_kind", "launcher_mainchat", "launcher_model_", "launcher_modes",
 		"launcher_purpose", "launcher_repair", "launcher_replacement", "launcher_secrets", "launcher_speed",
@@ -324,7 +325,7 @@ var movedClusters = []struct {
 		"models_room", "models_routes", "models_run", "models_tier_", "models_via", "capacity.go", "compatibility.go",
 		"profile_trial", "purpose_circuit", "schedule_view_memo", "switch_level", "tier_pick"}, nil},
 	// The views component (#23800): the cards, the pages and the timeline's highlights and importance judge. The pages'
-	// routines went to assistant/pageroutine (the row below); views_wire.go stays in the root and matches none of these
+	// routines went to assistant/pageroutine (the row below); the views construction in bus.go matches none of these
 	// prefixes.
 	{"assistant", "assistant/views", []string{"pages_actions", "pages_alert", "pages_events", "pages_from_view",
 		"pages_history", "pages_overview", "pages_patch", "pages_tool", "pages_ui", "pages_watch_ui", "timeline_highlights",
@@ -340,103 +341,112 @@ var movedClusters = []struct {
 		"schedule_push", "schedule_quiet", "schedule_skip_next", "schedule_space", "schedule_state", "schedule_streak",
 		"schedule_tier", "schedule_todo.go", "schedule_wake_on", "delayed_waits"}, nil},
 	// The availability component (#24055): the owner's wait for a reply, what the rounds are spent on, the queue
-	// waits, who answers the cards and what supervision costs. availability_wire.go is the root's side of that
-	// boundary (the acceptance book's answered cards, the open to-dos, the queued conversations, the window's work
-	// events and the rounds the manager saw) and matches neither of these names.
+	// waits, who answers the cards and what supervision costs. kernel/assembly supplies the Host and registers the
+	// route; the root's acceptance-book reads and round ledger stay in acceptance.go and conversations.go, matching
+	// neither of these names.
 	{"assistant", "assistant/availability", []string{"availability.go", "availability_supervision.go"}, nil},
 	// The outbound text checks: the @mention parsing and validation of a message_send, the display sanitizing and the
 	// size limits, a library with no Host. outbound_privacy.go stays in the root with the privacy screen's setting
 	// and model check; only its text rule moved.
 	{"assistant", "assistant/outboundtext", []string{"outbound_mentions"}, nil},
 	// The translation component (#7891): short texts, a mail by reference and a reply block by block.
-	// inboxtranslate_wire.go is the root's side of that boundary (the inbox's background pass and the translations its
-	// items keep) and matches no prefix here.
+	// The inbox's background pass and job checks stay in inbox_collect.go, and the locked stored-translation read and
+	// construction port stay in inbox_hub.go; neither matches a prefix here. kernel/assembly supplies the Host.
 	{"assistant", "assistant/inboxtranslate", []string{"inbox_translate"}, nil},
 	// Durable conversation history (#7891): the reads answered from the database, the stores, the sweep, the archived
-	// generation's repair and the routes. durablehistory_wire.go is the root's side (the Host, the forwarders the rest
-	// of the package reads it by, the page meta and the loop that also runs the logical sweeps) and matches no prefix.
+	// generation's repair and the routes. kernel/assembly supplies the Host and the background loop. The root's
+	// construction, short-name aliases, forwarders and page meta live in logicalhistory_compat.go, and its session and
+	// eligibility reads in logical_aliases.go; neither matches a prefix.
 	{"assistant", "assistant/durablehistory", []string{"conversation_history"}, nil},
 	// Urgent calls (#7891): the settings and their routes, the urgent_call tool and its gates, the ring, the phones'
 	// reports and the loop that rings again and reminds. urgent_call_rules.go (the owner's "what counts as urgent"
-	// list in persona_settings, built from the settings tool's types) and urgentcall_wire.go stay in the root and
-	// match none of these names.
+	// list in persona_settings, built from the settings tool's types, plus construction and presence) stays in the
+	// root and matches none of these names. kernel/assembly supplies the Host and registers routes, tool and loop.
 	{"assistant", "assistant/urgentcall", []string{"urgent_call.go", "urgent_call_loop", "urgent_call_tool"}, nil},
 	// The agent naming component (#7891): the background pass, a requested name, the agent_autoname tool and its
-	// receipt, a desktop start's name and the ledger. agent_naming_settings.go (the settings' bounds) and
-	// agentnaming_wire.go are the root's side of that boundary and match none of these prefixes. Neither does a new
-	// root agent_naming_<x>.go: no prefix keeps it out while agent_naming_settings.go shares the stem, so only a name
-	// the component exports, declared again in the root, fails here.
+	// receipt, a desktop start's name and the ledger. The naming settings stay in profile.go and profile_write.go;
+	// kernel/assembly supplies the Host and registers the route. Neither does a new root agent_naming_<x>.go: no prefix
+	// keeps it out, so only a name the component exports, declared again in the root, fails here.
 	{"assistant", "assistant/agentnaming", []string{"agent_naming.go", "agent_naming_receipt", "agent_naming_request",
 		"agent_naming_tool", "desktop_start_naming"}, nil},
 	// The owner style component (#7891): the owner's own words as style samples for a reply draft and the outbound
-	// tone adaptation. ownerstyle_wire.go is the root's side (the Host over the inbox's visibility rules and config)
-	// and matches neither prefix; the root's integration tests of both keep their files' names.
+	// tone adaptation. inbox_visibility.go keeps the accessor and the inbox's visibility rules, and kernel/assembly
+	// supplies the Host and registers the tone route through kernel/seam; neither matches a prefix. The root's
+	// integration tests of both keep their files' names.
 	{"assistant", "assistant/ownerstyle", []string{"owner_style_samples", "outbound_tone"}, nil},
 	// The conversation topics (#7891): the board, its organization after settled turns, its routes and events, the
 	// context section, the recovery entry and the list's summaries. The root keeps the topics' reads of the to-do and
-	// direction state (conversation_topics_todo_*.go) and topics_wire.go, which match none of these prefixes.
+	// direction state (conversation_topics_todo_*.go), plus the accessor and port construction in service.go; the typed
+	// ports and Host adapter live in kernel/assembly/topics.go. None matches these prefixes.
 	{"assistant", "assistant/topics", []string{"conversation_topics.go", "conversation_topics_context",
 		"conversation_topics_evidence", "conversation_topics_list", "conversation_topics_routes",
 		"conversation_topics_worker"}, nil},
 	// Logical history (#7891): a logical conversation's history read across its segments, its navigation reads (the
 	// user-input previews and the window of items), and the branches a rewind or an edit leaves. Stage 2 (LOGICAL-1,
 	// #34788) converged the devices/index state, the clear receipt, the authority/node dispatch, the node events, the
-	// undelivered projection, the physical delivery and the held lease into the same component. logicalhistory_wire.go
-	// and logicalhistory_write_wire.go are the root's side (the Host/WritePort adapter and the forwarders the files of
-	// #19908's lane and the conversation topics still read it by) and match none of these prefixes; logical_switch.go and
-	// logical_calls.go stay in the root for the later LOGICAL-2 cut and match none of the exact moved basenames.
+	// undelivered projection, the physical delivery and the held lease into the same component. kernel/assembly supplies
+	// the Host/WritePort adapter and registers the two read routes through kernel/seam; logical_calls.go keeps lazy
+	// construction and the forwarders the files of #19908's lane and the conversation topics still read it by, and matches
+	// none of these prefixes; logical_switch.go stays in the root for the later LOGICAL-2 cut and matches none of the
+	// exact moved basenames.
 	{"assistant", "assistant/logicalhistory", []string{"logical_history", "logical_navigation",
 		"conversation_branches", "logical_devices.go", "logical_clear.go", "logical_authority.go",
 		"logical_events.go", "logical_undelivered.go", "logical_delivery.go", "logical_lease.go"}, nil},
 	// The managed rulebooks (#7891): the rulebooks' and factbooks' settings, the extensions' managed calls, the
-	// rulebook_read tool, the rendering and the copies on computers. leader_rulebooks.go (the root's forwarders of a
-	// leader's rulebooks in its context) and rulebooks_wire.go stay in the root and match none of these prefixes.
+	// rulebook_read tool, the rendering and the copies on computers. settings_tool.go keeps construction and the
+	// settings forwarders in the root, kernel/assembly supplies the Host and registers the module, and none matches
+	// these prefixes.
 	{"assistant", "assistant/rulebooks", []string{"rulebook_", "rulebooks.go", "rulebooks_rpc"}, nil},
 	// The conversation switch book (#7891): the conversations_switch tool and routes, the durable batches of logical
-	// switches, restore and cancel, the wake, and the marks the automatic batches carry. convswitch_wire.go is the
-	// root's side of that boundary, and the automatic batches that stay in the root (limit_fallback.go,
+	// switches, restore and cancel, the wake, and the marks the automatic batches carry. logical_switch.go keeps the
+	// root construction and logical-switch binding; kernel/assembly supplies the Host and registers the routes and
+	// tool. The automatic batches that stay in the root (limit_fallback.go,
 	// machine_fallback.go; the idle rotation is assistant/autofresh's, an existing Lark /agent conversation's runtime
 	// change assistant/larkagentmodel's) match no prefix; the root's conversations_switch_*_test.go integration tests
 	// are tests, which this check does not read.
 	{"assistant", "assistant/convswitch", []string{"conversations_switch"}, nil},
 	// The chat search index (#7891): the index, its sweep and reads, the dropped conversations' rows and the search
-	// route. searchindex_wire.go matches none of these prefixes; emptying the index from the command line went to
+	// route. conversation_delete.go keeps construction and the deletion ledger, and kernel/assembly supplies the Host
+	// and registers the route and sweep; emptying the index from the command line went to
 	// assistant/owndb (its row below), and the root's integration tests keep their files' names.
 	{"assistant", "assistant/searchindex", []string{"search_deleted", "search_index", "search_routes"}, nil},
 	// The main conversation's readiness (#7891): its steps, the probe and its target, the evidence of a reply, the
-	// record and its routes. readiness_wire.go (the Host, the main conversation as its machine lists it, and the
-	// forwarders profile.go and spawned.go call) is the root's side and matches none of these prefixes; the root's
+	// record and its routes. kernel/assembly supplies the Host and registers the routes; readinessMain stays in
+	// fleet_machines.go as the main conversation as its machine lists it, and matches none of these prefixes; the root's
 	// integration tests keep their files' names.
 	{"assistant", "assistant/readiness", []string{"readiness.go", "readiness_probe_target", "readiness_success"}, nil},
 	// The external sources (#7891): the bindings, their policies, routes and tools, the write's durable approval, and
-	// the watch rules with their tool and routes. externalsources_wire.go is the root's side, and the Inbox's delivery
-	// of a watch's matches (inbox_external_watch.go) stays in the root; neither matches these prefixes.
+	// the watch rules with their tool and routes. fleet_tools.go keeps construction, the tools' forwarders and the
+	// watches' change event in the root, kernel/assembly supplies the Host and registers the two route modules, and
+	// the Inbox's delivery of a watch's matches (inbox_external_watch.go) stays in the root; none matches these prefixes.
 	{"assistant", "assistant/externalsources", []string{"external_sources.go", "external_sources_durable",
 		"external_sources_tools", "external_watch_tools", "external_watches_routes"}, nil},
 	// The north star (#7891): what the manager records for it, the readout, its route, the briefing's opening lines
 	// and the north-star command. The weekly readout (north_star_weekly.go), which counts the to-do, task and
-	// supervise records in their own types, and northstar_wire.go are the root's side and match neither prefix.
+	// supervise records in their own types, and the send/weekly-command assembly stays in bus.go and
+	// north_star_weekly.go and matches neither prefix. kernel/assembly supplies the Host and registers the route.
 	{"assistant", "assistant/northstar", []string{"north_star.go", "north_star_cli"}, nil},
 	// The kept owner messages (#7891): an owner's message the hub could not hand a conversation, saved, sent once the
 	// conversation can start, looked for when its first attempt's outcome is unknown, and its retry and drop routes.
-	// undelivered_wire.go is the root's side (the Host, the shared lock and the forwarders) and matches no prefix.
+	// relay_later.go keeps construction, the shared lock and the supervisor-settle entries; kernel/assembly supplies
+	// the Host and registers the routes and loop through kernel/seam. None matches a prefix.
 	{"assistant", "assistant/undelivered", []string{"undelivered.go"}, nil},
 	// The notifications log (#7891): the durable log of notify_user's and the scheduled tasks' pushes, the scheduled
 	// runs merged into it, the owner's handled state, the hub's late delivery failures and the two routes.
-	// notifylog_wire.go (the book's lock and records, the entry the root's writers fill, the Host) and the delivery
-	// follow-ups, owner quotes and snapshot read that share the book match no prefix; the root's integration tests
-	// keep their files' names.
+	// push_delivery_followup.go keeps the book's lock and records, the entry the root's writers fill and lazy construction;
+	// kernel/assembly supplies the Host and registers the routes through kernel/seam. The delivery follow-ups, owner
+	// quotes and snapshot read that share the book match no prefix; the root's integration tests keep their files' names.
 	{"assistant", "assistant/notifylog", []string{"notifications_log"}, nil},
 	// A conversation feed's pages and what an extension's token is shown of it (#7891): the window, the cursor and the
 	// open cards of a read, and the scope of the conversations, a feed, its items, plans, digests and task cards.
-	// feed_wire.go (the Host, the clear window and the feed as the apps read it, and the forwarders tasks.go and
-	// profile.go call) is the root's side and matches neither prefix; the root's integration tests keep their files'
-	// names.
+	// interruptions.go keeps construction, the clear window and the feed as the apps read it, and the forwarders
+	// tasks.go and profile.go call; kernel/assembly supplies the Host. None matches these prefixes; the root's
+	// integration tests keep their files' names.
 	{"assistant", "assistant/feed", []string{"feed_scope", "feed_pagination"}, nil},
 	// The fleet's live content (#7891): the Live Activity's content and the island's numbers, Persona Link's "Needs
-	// you" summary and the counts view's fill of the same agents. fleetlive_wire.go (the Host, the book of the counts
-	// view and the trays, and the forwarders task_close_work.go and fleet_sessions.go call) and fleet_snapshot.go (the
-	// session lists' report) stay in the root and match neither prefix; the root's integration tests keep their names.
+	// you" summary and the counts view's fill of the same agents. kernel/assembly supplies the Host; liveState and the
+	// counts/trays tellers stay in counts_view.go, and fleet_snapshot.go (the session lists' report) stays in the root
+	// and matches neither prefix; the root's integration tests keep their names.
 	{"assistant", "assistant/fleetlive", []string{"fleet_live", "fleet_attention"}, nil},
 	// The knowledge component's second move (#7891): the knowledge history import's layer, its tools and the module's
 	// host, and the remote knowledge folders' tools. knowledge_wire.go (the Host, with the day marks and the import's
@@ -522,9 +532,9 @@ var movedClusters = []struct {
 	// the root and matches neither prefix; the root's integration tests keep their files' names.
 	{"assistant", "assistant/inboxvisibility", []string{"inbox_visibility_tools", "inbox_visibility_results"}, nil},
 	// The memory dreaming (#7891): the loop that settles the runs a restart left open and runs the preferences and the
-	// style passes, and the review routes of the runs and the proposals. memorydream_wire.go (the Host, the two privacy
-	// gates, the settings switch and the forwarders service_run.go, profile.go and settings_tool.go call) is the
-	// root's side and matches no prefix; the root's integration tests keep their files' names. The names are the
+	// style passes, and the review routes of the runs and the proposals. kernel/assembly supplies the Host and registers
+	// the routes and loop; the two privacy gates stay in memory_entity.go and the settings switch and construction stay
+	// in memory_rpc.go, matching no prefix. The root's integration tests keep their files' names. The names are the
 	// set's own in the root: the component exports Store and Snapshot, which the root also declares (the platform's
 	// Store, the hub's Snapshot).
 	{"assistant", "assistant/memorydream", []string{"memory_dream"}, []string{
@@ -541,22 +551,23 @@ var movedClusters = []struct {
 		"expandDreamStylePeopleSiblingsStrict", "verifyDreamStyleProposalRecord", "listMemoryDreamProposals",
 		"approveMemoryDreamProposal", "rejectMemoryDreamProposal", "dreamStyleCheckpointKey", "dreamStyleMaxEntities"}},
 	// The memory merge report (#7891, #9440): the loop that asks the assistant's computer for its memory-merge runs,
-	// writes memory-merge.md and pushes once. memorymerge_wire.go (the Host, the push with its card source and the
-	// forwarder service_run.go calls) matches no prefix. The names are the set's own top-level ones (the check skips
-	// methods), which the component keeps unexported under the same names, so the root may not declare them again.
+	// writes memory-merge.md and pushes once. kernel/assembly supplies the Host and registers the loop through the
+	// kernel; no root wire file or Service.Run line names it. The names are the set's own top-level ones (the check
+	// skips methods), which the component keeps unexported under the same names, so the root may not declare them again.
 	{"assistant", "assistant/memorymerge", []string{"memory_merge"}, []string{
 		"memoryMergeKey", "memoryMergeReportName", "memoryMergeEvery", "memoryMergeProgress", "memoryMergeConflict",
 		"memoryMergeRun", "memoryMergeReport", "memoryMergeFence"}},
 	// The main conversation's silent-round unread cache (#7891): the cache, the bounded scan of the conversation's tail
-	// off the node's read loop, and the main row's decoration from a verdict. convattention_wire.go (the Host, the
-	// accessor and the scan's page bound under the name supervise_owner_result.go reads) and conversation_fanout.go stay
-	// in the root and match no prefix here; the root's integration tests keep their files' names.
+	// off the node's read loop, and the main row's decoration from a verdict. fleet_sessions.go keeps the accessor and
+	// the scan's page bound under the name supervise_owner_result.go reads; kernel/assembly supplies the Host. The
+	// fan-out of conversation_fanout.go also stays in the root and matches no prefix here; the root's integration
+	// tests keep their files' names.
 	{"assistant", "assistant/convattention", []string{"conversation_attention"}, nil},
 	// The idle fresh_segment rotation (#7891): the minute loop and its sweep, the fences, the segment probe, the
-	// automatic switch batch, what a settled batch leaves and the last rotation's receipt. autofresh_wire.go (the Host,
-	// the policy read from the settings and the manager's config, and the loop's forwarder) and
-	// auto_fresh_segment_settings.go stay in the root and match no prefix; the root's integration tests keep their
-	// files' names.
+	// automatic switch batch, what a settled batch leaves and the last rotation's receipt.
+	// auto_fresh_segment_settings.go keeps construction and the policy read from the settings and the manager's
+	// config; kernel/assembly supplies the Host and registers the loop. None matches a prefix; the root's integration
+	// tests keep their files' names.
 	{"assistant", "assistant/autofresh", []string{"auto_fresh_segment.go"}, nil},
 	// The independent session review (#7891, #1808): the book, its two routes, the tick, the reviewer's turn end and
 	// the result card's Send and Dismiss. sessionreview_wire.go (the accessor whose routes service.go binds, the Host,
@@ -566,14 +577,14 @@ var movedClusters = []struct {
 	{"assistant", "assistant/sessionreview", []string{"agents_session_review"}, nil},
 	// A dashboard page's bound routine (#7891, #13020): the routine following its page, the data grant a routine's run
 	// gets for its own page, the run's header and skip checks, and the routine's rule in the owner's words.
-	// pageroutine_wire.go (the Host, the origin book's read and the forwarders orchestration_policy.go, tools.go,
-	// tool_loading.go and four other root files call) matches no prefix; the root's integration tests keep their files'
-	// names.
+	// origins.go keeps construction and the origin/task entries, start.go, schedule_wire.go, dispatch_guard.go and
+	// mcp_tools_changes.go keep the other root entries, and kernel/assembly supplies the Host. None matches a prefix;
+	// the root's integration tests keep their files' names.
 	{"assistant", "assistant/pageroutine", []string{"pages_routine"}, nil},
 	// The view errors a conversation's next message tells (#7891): the block built from the view errors its replies drew,
 	// peeked for the next message and acked once it is delivered, and the scrub the inline views run on a problem
-	// before they record it. They joined the views component as views/view_errors.go; views_wire.go keeps the two
-	// forwarders context.go calls and matches no prefix. The names are the set's own, which the component keeps
+	// before they record it. They joined the views component as views/view_errors.go; context.go keeps the two
+	// forwarders and matches no prefix. The names are the set's own, which the component keeps
 	// unexported under the same names, so the root may not declare them again.
 	{"assistant", "assistant/views", []string{"context_view_errors"}, []string{"viewErrorStore", "viewErrorReplies",
 		"viewErrorLines", "viewErrorRunes", "quotedValue", "plainName", "longToken", "scrubViewError", "viewErrorLine"}},
@@ -589,17 +600,17 @@ var movedClusters = []struct {
 	// their files' names.
 	{"assistant", "assistant/task/routes", []string{"task_writes", "task_links"}, nil},
 	// Tell Health (#7891, #14714): the receipt route, the training chat's pointer and the single worker that delivers
-	// the sentences in order. healthtell_wire.go (the accessor whose route service.go binds, the Host, and the failure
-	// push with its card source) matches no prefix, and health_layer.go (the Health module's adapter) stays in the
-	// root; the root's integration tests keep their files' names.
+	// the sentences in order. kernel/assembly supplies the Host, failure push and conditional route registration;
+	// health.go keeps the accessor and training-chat read, and health_layer.go the Health module's adapter. Neither
+	// matches the moved prefix; the root's integration tests keep their files' names.
 	{"assistant", "assistant/healthtell", []string{"health_tell"}, nil},
 	// The development update (#7891): the loop with which a manager that runs on its own follows its node's
 	// development build and stages its manager program, a leaf package with no Host; main.go calls devupdate.Follow.
 	{"assistant", "assistant/devupdate", []string{"development_update"}, nil},
 	// The entity graph (#7891): the peer resources and links with the parent links' cycle check, the routes under
-	// /api/v1/entities/ and the links a session start asks for. entitylinks_wire.go (the accessor whose routes
-	// service.go binds, the Host, with the session lists' rule for hiding a session, and the forwarders bus.go calls)
-	// matches no prefix; the root's integration tests keep their file's name.
+	// /api/v1/entities/ and the links a session start asks for. kernel/assembly supplies the Host, registers the
+	// routes and the entities.session_links bus method, and keeps the session lists' hiding rule behind a narrow root
+	// function; the root's integration tests keep their file's name.
 	{"assistant", "assistant/entitylinks", []string{"entity_links"}, nil},
 	// The Task Workspace board's projection (#7891; step 2 of the move plan on #19908): the status groups with goal
 	// folding, the direction groups, the sidebar tree and counts, the project groups and a to-do's effective direction.
@@ -629,20 +640,20 @@ var movedClusters = []struct {
 	{"assistant", "assistant/task/recovery", []string{"todo_recovery"}, nil},
 	// The notify decision gate (#7891): which notify_user and phone_notify calls may ring the phone, under push
 	// grading too, the internal schedule callers, phone_notify's gate arguments and its held answer; then the hub's
-	// low-distraction switch and a track's push_cap. notifygate_wire.go (the Host, the owner quotes' bookkeeping on the
-	// notifications book, and the forwarders fleet_tools.go and tools.go call), push_quiet.go and track_attention.go
-	// (the switch's type and the forwarders under their old names) match no prefix; the root's integration tests keep
-	// their file's name.
+	// low-distraction switch and a track's push_cap. kernel/assembly supplies the Host; push_quiet.go keeps construction,
+	// the forwarders fleet_tools.go and tools.go call and the switch's type, while push_delivery_followup.go keeps the
+	// owner quotes' bookkeeping on the notifications book; track_attention.go (the forwarders under their old names)
+	// matches no prefix. The root's integration tests keep their file's name.
 	{"assistant", "assistant/notifygate", []string{"notify_decision_gate"}, nil},
 	// The information tagging (#7891): a conversation's categories, the tagging of each turn after it ends and of a text
-	// on its way out, with the answers kept and the wait a send settles. infotag_wire.go (the Host, and the forwarders
-	// that service.go, memory_assemble_entry.go, the extensions' trust and the exit tagging call) matches no prefix;
-	// info_use.go (the uses of what was tagged) and the root's integration tests keep their files' names.
+	// on its way out, with the answers kept and the wait a send settles. kernel/assembly supplies the Host; info_use.go
+	// keeps construction, the turn/category entries and the uses of what was tagged, track_registry.go keeps category
+	// normalization and track focus, and memory_assemble_entry.go names the component's store types directly. None
+	// matches a prefix; the root's integration tests keep their files' names.
 	{"assistant", "assistant/infotag", []string{"info_tag"}, nil},
 	// The next-message suggestion (#7891): each session's suggestion after a turn, from the agent's final work report
-	// or the small model, and how the session lists show it. suggestnext_wire.go (the accessor, the Host and the
-	// forwarders fleet_sessions.go and service.go call) matches no prefix; the root's integration tests keep their
-	// file's name.
+	// or the small model, and how the session lists show it. kernel/assembly supplies the Host; the root calls the
+	// component directly from fleet_sessions.go and service.go, and its integration tests keep their file's name.
 	{"assistant", "assistant/suggestnext", []string{"suggest_next"}, nil},
 	// The supervision's routine digest policy (#7891, #24025; the first part of step 5 of the move plan on #19908): the
 	// settings that make the policy, the small model's fail-open urgency verdict, a to-do's P0 priority and when the
@@ -666,27 +677,30 @@ var movedClusters = []struct {
 		"todoCategoryQueueLimit", "todoCategoryStoreWait", "todoCategoryTimeout", "errTodoCategoriesStale",
 		"errTodoCategoriesUnavailable", "errTodoCategoryRuleGone", "errTodoCategoryUnknown"}},
 	// manager.json's reader (#7891): the sections of the manager's manager.json that the hub's hello used to carry,
-	// read, checked and laid over the hello, with the project review's section. managerjson_wire.go (the root's names
-	// that main.go, service.go, bus.go and the root's tests read it by) matches no prefix; the root's tests that go
+	// read, checked and laid over the hello, with the project review's section. main.go, service.go, bus.go, the other
+	// callers and the root's tests call ownconfig.Read and ReadCommandGatePolicy directly; the root's tests that go
 	// through BusHub or the Service keep ownconfig_test.go.
 	{"assistant", "assistant/ownconfig", []string{"ownconfig"}, nil},
 	// The transcription for extensions (#7891, #8485): an extension's own audio on the chosen contribution's replay,
-	// its jobs, and the job dial the meetings and dictation use too. exttranscribe_wire.go (the Host, the aliases of the
-	// Service's two fields' types, and the forwarders bus.go, sockets.go and recording_host.go call) matches no prefix;
+	// its jobs, and the job dial the meetings and dictation use too. extensions.go keeps construction and the bus
+	// request entry, the Service's fields use the component's job and transcriber types directly, and bus.go,
+	// sockets.go and recording_host.go call the component; kernel/assembly supplies the Host. None matches a prefix;
 	// the root's integration tests keep their file's name. The prefixes are the moved files' whole names rather than
 	// "meeting_transcribe", which names no cluster of its own.
 	{"assistant", "assistant/exttranscribe", []string{"extension_transcribe", "meeting_transcribe_ext",
 		"meeting_transcribe_job"}, nil},
 	// The workout uploads (#7891): the phone's report of a finished workout, its checks, the report task in the Health
-	// space with its receipt, and the strength report's prompt assembled when the task runs. healthworkouts_wire.go
-	// (the accessor whose route service.go binds, and the Host) matches no prefix, and health_layer.go (the Health
-	// module's adapter) stays in the root; the root's integration tests keep their file's name.
+	// space with its receipt, and the strength report's prompt assembled when the task runs. health.go makes the
+	// component and kernel/assembly supplies its Host and registers RoutesOn while Health is enabled; neither adds a
+	// root workouts_ file. health_layer.go (the Health module's adapter) stays in the root; the root's integration tests
+	// keep their file's name.
 	{"assistant", "assistant/workouts", []string{"workouts"}, nil},
 	// The secret cards (#7891): the password card, whose commands the target computer's node runs with the password the
-	// user typed, and the 1Password store's one approved write of sealed fields. secrets_wire.go (the Host, the alias of
-	// the approved writes the Service keeps, the password card's wait the root's tests shorten, and the forwarders
-	// tools.go, fleet_tools.go, fleet_ix.go and fleet_routes.go call) matches neither prefix; the root's integration
-	// tests keep their files' names, and secret_fill.go and secret_handoff.go (the hand-off types) stay in the root.
+	// user typed, and the 1Password store's one approved write of sealed fields. secret_handoff.go keeps construction,
+	// the tool entries, the password card's wait the root's tests shorten and the environment refusal;
+	// fleet_sessions.go keeps the session-ledger check, and kernel/assembly supplies the Host. None matches a prefix;
+	// the root's integration tests keep their files' names, and secret_fill.go and secret_handoff.go (the hand-off
+	// types) stay in the root.
 	{"assistant", "assistant/secrets", []string{"secret_store", "secret_run"}, nil},
 	// The built-in manager's own database (#7891): where it runs, the provisioning of its database, the one move of its
 	// data with the free-space check, the share a manager on the hub's database holds, drop-shared-tables' drop, and
@@ -702,8 +716,9 @@ var movedClusters = []struct {
 	{"assistant", "assistant/dbpools", []string{"health_deep"}, nil},
 	// The calls going on now on the owner's devices (#7891, #21320): the registry, its routes, the review meeting's call
 	// the urgent calls register and the sweep. livecalls_wire.go (the accessor whose routes service.go binds, the Host
-	// with the apps' live_calls message, the alias of the registry the Service keeps, and the forwarder
-	// urgentcall_wire.go calls) matches no prefix; the root's integration tests keep their file's name.
+	// with the apps' live_calls message, the alias of the registry the Service keeps, and the forwarder the
+	// urgent-call review callback in urgent_call_rules.go calls) matches no prefix; the root's integration tests keep
+	// their file's name.
 	{"assistant", "assistant/livecalls", []string{"live_calls"}, nil},
 	// The saved places (#7891, #1598): the places the user names with their coordinates and reminder radius, the routes
 	// the app keeps them with and the list_places and save_place tools. savedplaces_wire.go (the accessor whose routes
@@ -712,15 +727,15 @@ var movedClusters = []struct {
 	{"assistant", "assistant/savedplaces", []string{"places"}, nil},
 	// An existing Lark /agent conversation following its purpose's model (#7891): the purpose's binding applied to a
 	// new input on the same execution, or one automatic switch onto the purpose's launcher queued in the conversation
-	// switch book. larkagentmodel_wire.go (the Host, the two origin reads it asks for and the names start.go and
-	// logical_calls.go call) matches no prefix; the root's models_lark_agent_existing_test.go is a test, which this
-	// check does not read.
+	// switch book. origins.go keeps the two origin reads, logical_switch.go keeps construction and the logical-engine
+	// adaptation, and logical_calls.go keeps the inherited-model key; kernel/assembly supplies the Host. None matches
+	// a prefix; the root's models_lark_agent_existing_test.go is a test, which this check does not read.
 	{"assistant", "assistant/larkagentmodel", []string{"models_lark_agent_existing"}, nil},
 	// The Orca chat default (#7891, #17650): a person's New Agent start that keeps New Agent's default sent to the
 	// computer's Orca chat launcher, and default_opens on New Agent's launchers route, in the models component beside
-	// the launchers it reads. models_wire.go (the OrcaChats interface service.go names, the devices' switch as the
-	// Host's OrcaChatStarts and the forwarder agents_start.go calls) matches no prefix; the root's integration tests
-	// keep their file's name.
+	// the launchers it reads. service.go keeps the OrcaChats interface, kernel/assembly/models.go carries the
+	// devices' switch as the Host's OrcaChatStarts, and agents_start.go calls RouteOrcaChat directly. None matches a
+	// prefix; the root's integration tests keep their file's name.
 	{"assistant", "assistant/models", []string{"orca_chat_default"}, nil},
 	// The start routes (#7891): GET /api/v1/assistant/worker-presets (the Agent presets a computer can start, which
 	// agent_presets.go reads through MachinePresets) and a launcher's start options, in the models component
@@ -731,8 +746,8 @@ var movedClusters = []struct {
 	// component beside MachinePresets and the launch catalog they read. agent_presets.go moved whole (dispatchRetry,
 	// the a2a store's read, went to a2a.go first); the root's agent_presets_test.go and agent_presets_rows_test.go keep
 	// their names (the check does not read tests). The row lists the top-level names that left without a forwarder or
-	// an alias: models_wire.go keeps writePresets as a forwarder and a2aComputer as an alias, and presetsOn,
-	// a2aComputers and a2aLaunchWhere were Service methods, which the check does not read.
+	// an alias: a2a_tools.go keeps the a2aComputer alias, dispatch.go calls PresetsOn and models.WritePresets directly,
+	// and presetsOn, a2aComputers and a2aLaunchWhere were Service methods, which the check does not read.
 	{"assistant", "assistant/models", []string{"agent_presets"}, []string{"presetsWait", "computerPresets"}},
 	// The shared web font choices (#7891, #14476): GET and PUT /api/v1/settings/web-fonts with the two settings they
 	// keep and the check of a choice, a leaf with no Host that New binds on s.handle and the store. The row lists the
@@ -781,10 +796,10 @@ var movedClusters = []struct {
 			"agentsHideAgentIntroducedUnreadKey", "agentsDisplay", "readAgentsListView", "hideAgentIntroSharedTTL",
 			"hubDeletedEqual"}},
 	// The question rail's read marks (#7891, #13021): GET and POST /api/v1/sessions/{mid}/{sid}/question-reads, a
-	// component on platform.Base. The root keeps the file's name, question_reads.go, for its side (the question cancel's
-	// error, the accessor, the Host adapter and the routes' forwarder), so the row has no prefix. It lists the set's own
-	// top-level names that left, which the package keeps unexported; the rest were Service methods, which the check
-	// does not read.
+	// component on platform.Base. kernel/assembly supplies the Host and registers the routes; the question cancel's
+	// root callers use cardanswer.ErrInvalidQuestionCancel directly. The row has no prefix because the root's test file
+	// keeps its name. It lists the set's own top-level names that left, which the package keeps unexported; the rest
+	// were Service methods, which the check does not read.
 	{"assistant", "assistant/questionreads", nil, []string{"questionReadsPerPost", "questionReadMaxLen",
 		"questionReadStore", "errNoQuestionReads", "validQuestionReads"}},
 	// The missing reply recovery (#7891): an Assistant conversation whose turn settled with no written answer is asked
@@ -865,7 +880,7 @@ var movedClusters = []struct {
 		"replaceAttachmentPaths", "isPicturePath"}},
 	// The skill import (#7891): a skill ZIP previewed, installed, cancelled, undone or looked up on the assistant's
 	// computer, from POST /api/v1/skills/import and the MCP tool skill_import, a component on platform.Base whose
-	// accessor, Host adapter and two forwarders are in skillimport_wire.go (which neither prefix matches). The root's
+	// construction and kernel registration are in kernel/assembly; skill_mentions.go keeps the root accessor. The root's
 	// skills_import*_test.go and skill_import_tool_test.go keep their names (the check does not read tests). The row
 	// lists the set's own top-level names that left, which the package keeps unexported (hooks.go gives the root's tool
 	// test the arguments and the answer under other names); the rest were Service methods, which the check does not
@@ -874,8 +889,10 @@ var movedClusters = []struct {
 		"skillImportOutput", "skillImportTarget", "validSkillImport", "cleanSkillImportError", "writeSkillImportError",
 		"skillImportArguments", "skillImportToolError"}},
 	// The machine handoff (#7891): POST /api/v1/assistant/machine-handoffs and the loop that moves the owner's agents to
-	// another computer, a component whose accessor, Host adapter and forwarders are in machinehandoff_wire.go, beside
-	// the to-do book's read (machineHandoffOwnsAgent) and the main conversation's reservation (handoffMain), which stay.
+	// another computer, a component whose typed ports and Host adapter are in kernel/assembly/machinehandoff.go and
+	// whose root accessor and forwarders are in service.go, beside the to-do book's read
+	// (machineHandoffOwnsAgent in agent_control.go) and the main conversation's reservation (handoffMain in start.go),
+	// which stay.
 	// The prefix is the moved file's full name, so the root's machine_*.go files stay out of it. The row lists the set's
 	// own top-level names that left, which the package keeps unexported (it exports Store, which the root declares as
 	// its alias of platform.Store, and machineHandoffStore is the root's alias of it); the rest were Service methods,
@@ -978,7 +995,7 @@ var movedClusters = []struct {
 	// cards, in the feed component beside the scope that reads the same spaces and conversations.
 	// interaction_history.go moved whole and no root file keeps its stem (the root's interaction_history_test.go
 	// keeps its name; the check does not read tests). The row lists the top-level names that left; the rest were
-	// Service methods, which the check does not read (feed_wire.go keeps serveInteractionHistory as a forwarder).
+	// Service methods, which the check does not read (interruptions.go keeps serveInteractionHistory as a forwarder).
 	{"assistant", "assistant/feed", []string{"interaction_history"}, []string{"historyRecord", "historyTime",
 		"reanswerable"}},
 	// The secret fill (#7891, #20352): whether a computer can take a fill of secrets into a page or an app now, why its
@@ -1088,7 +1105,8 @@ var movedClusters = []struct {
 	// The information-use rules (#7891, docs/assistant/health.md "Using information by scene"): the scenes, the
 	// rules, what the rules know of a piece of information and the assistant's own rule for each scene, with a
 	// track's rules on top, a library with no Host. usage.go moved whole and the root keeps no file of that name (its
-	// side is sceneuse_wire.go), so the prefix is the file's full name; the root's usage_test.go keeps its name (the
+	// aliases and usage wiring live in track_kinds.go, extensionGrant in extension_trust.go and policyOf in
+	// track_registry.go), so the prefix is the file's full name; the root's usage_test.go keeps its name (the
 	// check does not read tests). The row lists the root's top-level name that left, tightened: the root keeps the
 	// others under their names, as aliases (scene, usageRule, infoUse, the scenes and the rules), the list scenes and
 	// the forwarders usage and baseUsage, and extensionGrant and policyOf stay.
@@ -1218,17 +1236,17 @@ var movedClusters = []struct {
 	// stay in the root for the HTTP handlers, *Hub state/Store/locks, routing and origin-target orchestration, and
 	// call the package through its exported CanonicalOrigin/IsPublicOrigin/ShareHeaders/InjectPageMeta/... entry
 	// points. The shared public-IP classifier moved with the origin rule as PublicIP; private_network.go calls it.
-	// The wire prefix stays as the root publicSharePrefix alias of publicshare.AgentSharePrefix, so it is not in
-	// the locked name list. The row lists the top-level names that left under their old names.
+	// The wire prefix is publicshare.AgentSharePrefix at every root use site; the old root alias is gone, so it is
+	// not in the locked name list. The row lists the top-level names that left under their old names.
 	//
 	// SHARE-1 (#34788, Stage 2 stateful single-writer takeover) then moved the stateful sharing/site/admin/caller
 	// cores of sharing_http.go, sharing_site.go, sharing_admin_assistant.go, sharing_caller.go and
 	// sharing_authority.go into this same package as the publicshare.Sharing service behind a leaf-only Host port.
-	// The root keeps thin same-name forwarders (sharing_shell.go), the shared ingress/slots runtime
-	// (sharing_runtime.go, also used by review_shares.go), the root store interfaces/fakes and the literal route
-	// registrations the route guards read; those root-held names (sharingSiteView alias, managerOwnerStore,
-	// shareRoutingStore, hashToken, publicSharePrefix, ...) are therefore intentionally not listed here. The names
-	// below are the free DTOs/state/helpers that no longer exist at the root and must not flow back.
+	// The root keeps the lazy service constructor and root store interfaces (sharing_host.go), the shared
+	// ingress/slots runtime (sharing_runtime.go, also used by review_shares.go) and the root store fakes; the
+	// frozen route patterns are registered by the subpackage's own registrars, which mountedRouteSourceDirs
+	// scans. Those root-held names (shareRoutingStore, hashToken, ...) are therefore intentionally not listed
+	// here. The names below are the free DTOs/state/helpers that no longer exist at the root and must not flow back.
 	{"hub", "hub/publicshare", nil, []string{
 		"canonicalShareOrigin", "isPublicShareOrigin", "originFromPublicURL", "shareOriginRank",
 		"normalizeSharingSite", "matchesShareOriginHost", "isSharePath", "exactPublicShare",
@@ -1293,7 +1311,18 @@ var movedClusters = []struct {
 		// are locked here; the moved standalone TestIsPublicArtifactStateRoute moved to state_route_test.go.
 		"artifactStateItemOf", "artifactStateListOf", "injectArtifactBanner", "artifactBannerHTML",
 		"isLoopbackArtifactHost",
-	}},
+	}}, {
+		// Phase 2 Hub artifact state convergence (#34788): the pending-confirmation dual index, page-state commands,
+		// blob/upload storage, view-count recovery, assistant draft submission, owner draft lifecycle, version and
+		// restore orchestration, owner projections and conversation listing moved into hub/artifacts/app. The root
+		// keeps HTTP decoding, owner admission, bus/mesh transport and narrow dependency adapters; the old file stems
+		// remain as those adapters, so only the moved entry-point names are locked against flowing back.
+		"hub", "hub/artifacts/app", nil, []string{
+			"SubmitDraft", "ListConversations", "MatchesCallerSession",
+			"ListOwnerDrafts", "GetOwnerDraft", "CreateOwnerDraft", "PublishOwnerDraft",
+			"NewOwnerPages", "OwnerPages", "UpdateInput", "VersionDTO",
+			"NewPresenter", "Presenter", "Pending", "Operation", "Blobs", "Uploads", "Views", "NewPage",
+		}},
 	// The Feishu/Lark liaison's stateless rules (#34788, Lane M2 Wave 1) moved from the three
 	// collab_lark*.go manager files into the existing collabport neutral port as Lark* rules
 	// (command/interjection parsing, mention/seat/roster selection, pair/digest fingerprints,
@@ -1388,12 +1417,13 @@ var movedClusters = []struct {
 	// rate/coalesce limits and owner-turn hop verification (a2a_wake.go) and the in-session routing book
 	// (a2a_inturn.go). Those four root files are deleted, so their exact prefixes are locked against return.
 	// The root keeps a thin compatibility bridge: type aliases (a2aTask = a2ahop.Task, a2aWakeBook = a2ahop.WakeBook,
-	// inTurnNote = a2ahop.Note, ...), shared error/sentinel variables, status/window constants, the a2ahop.Deps
-	// adapter over *Service and the historical *Service delegators in a2ahop_wire.go / a2ahop_delegators.go, plus the
-	// not-yet-moved HTTP/tools/resolve/read entry points (A2A-2). The names below left under their old root names and
-	// must not be redeclared; names that remain as aliases or lowercase forwarders are intentionally omitted. The old
-	// mutable a2aWakeSenderMax package variable became a2ahop.WakeSenderMax (overridable via WakeBook.SenderMax for
-	// tests), so its old root name is locked too.
+	// inTurnNote = a2ahop.Note, ...), shared error/sentinel variables, status/window constants and the historical
+	// *Service delegators in a2ahop_delegators.go. kernel/assembly/a2ahop.go owns the a2ahop.Deps adapter over typed
+	// function ports; the root supplies those ports beside the aliases, including the relay-book bodies that must
+	// stay under the root's single relay lock. The not-yet-moved HTTP/tools/resolve/read entry points remain too
+	// (A2A-2). The names below are left under their old root names and must not be redeclared; names that remain as
+	// aliases or lowercase forwarders are intentionally omitted. The old mutable a2aWakeSenderMax package variable
+	// became a2ahop.WakeSenderMax (overridable via WakeBook.SenderMax for tests), so its old root name is locked too.
 	{"assistant", "assistant/a2ahop", []string{
 		"a2a_delivery.go", "a2a.go", "a2a_wake.go", "a2a_inturn.go",
 	}, []string{
@@ -1409,6 +1439,13 @@ var movedClusters = []struct {
 	// exported aliases, so the automatic export cross-check locks the capitalized
 	// surface while lowercase root aliases keep call sites compiling.
 	{"hub", "hub/federation", nil, nil},
+	// Hub PR 6 (#34788, PR #39211): markdown section parsing and comment-label enrichment moved from
+	// review_sections.go into the nested hub/reviewshares/reviewsections leaf; neither the old file stem
+	// nor its helpers may flow back to the hub root.
+	{"hub", "hub/reviewshares/reviewsections", []string{"review_sections"}, []string{
+		"reviewSectionLabels", "enrichCommentsSectionLabels",
+		"parseReviewMarkdownBlocks", "resolveCommentSectionLabelFromBlocks",
+	}},
 }
 
 const clusterHint = "put the code in the subpackage instead (docs/server/architecture.md, tracking issue #7891)"
@@ -1697,7 +1734,7 @@ var autoScanNameSkip = map[string]map[string]bool{
 	"node/agentexec/cursor": {"Launch": true},                                                             // cursor export.go Launch is the ACP launch constructor alias; root managed.go Launch is the managed launch entry
 	"node/runtimerelay":     {"Relay": true},                                                              // subpkg Relay is the relay connection type; root attach.go Relay is the byte-copy pipe helper
 	"node/localext":         {"Probe": true, "MemoryFile": true},                                          // localext.Probe is the catalog probe func (absorbed mcpcatalog); root launcherprobe.go Probe is the launcher probe struct. localext.MemoryFile is the card engine's alias to its unexported shape; root memory.go keeps the manager-facing JSON wire record MemoryFile (frozen node record baseline) and converts at the seam.
-	"sessionexec":           {"Admission": true},                                                          // subpkg Admission is the route admission; root node_methods.go Admission is the root request descriptor
+	"node/sessionexec":      {"Admission": true},                                                          // subpkg Admission is the route admission; root node_methods.go Admission is the root request descriptor
 	"hub/updateprogram":     {"AdmitDirectSwitch": true},                                                  // package AdmitDirectSwitch is the home-rooted rule; root AdmitDirectSwitch is the public hubcli entry delegating to it
 	"hub/httpauth":          {"AdminCommand": true, "AdminConfig": true, "Machine": true, "Device": true}, // AdminCommand is the public hubcli CLI wrapper delegating to the package; AdminConfig is the root config alias ~20 test/config sites construct; Machine/Device are pre-existing root core types the moved wire aliases share names with
 }

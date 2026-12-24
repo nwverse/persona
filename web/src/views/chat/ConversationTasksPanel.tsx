@@ -26,6 +26,7 @@ export function conversationTasks(todos: readonly Todo[], sid: string, manager: 
 
 export function ConversationTasksPanel({ sid, manager, onClose }: { sid: string; manager: string; onClose: () => void }) {
   const rpgIcons = useRpgRoleIcons();
+  const main = useStore((s) => s.assistant?.main);
   const allTodos = useStore((s) => s.todos);
   const todos = useMemo(
     () => conversationTasks(allTodos, sid, manager, defaultManager()),
@@ -39,11 +40,11 @@ export function ConversationTasksPanel({ sid, manager, onClose }: { sid: string;
   const interactions = useStore((s) => s.interactions);
   const deferred = useFeed((s) => s.later);
   const needsYou = useMemo(() => assistantEntries({
-    conversation: sid, todos, sessions: [], interactions, plans, feed: [], lookup, deferred,
+    conversation: sid, main, manager, todos, sessions: [], interactions, plans, feed: [], lookup, deferred,
     cards: todos.map((todo) => ({
       id: `task:${todo.id}`, todo_id: todo.id, at: todo.created_at, updated_at: todo.updated_at, state: "not_started",
     })),
-  }).needsYou, [sid, todos, interactions, plans, lookup, deferred]);
+  }).needsYou, [sid, main, manager, todos, interactions, plans, lookup, deferred]);
   const rows = useMemo(() => {
     const waiting = new Set(needsYou.flatMap((item) => item.kind === "task" ? [item.todo.id] : []));
     return todos.filter((todo) => !waiting.has(todo.id))
@@ -69,7 +70,7 @@ export function ConversationTasksPanel({ sid, manager, onClose }: { sid: string;
               const status = statusOf(todo, lookup, plans);
               const session = mostUrgentAgent(todo, lookup)?.session;
               const summary = todo.wait != null ? todo.wait.reason : reportText(todo.supervision, false) || progressOf(session)?.text || todo.start_error;
-              const look = taskStateLook(todo, status, lookup);
+              const look = taskStateLook(todo, status, lookup, plans);
               return <li key={todo.id}>
                 <TaskRowFrame
                   data-conversation-task={todo.id}
@@ -77,7 +78,7 @@ export function ConversationTasksPanel({ sid, manager, onClose }: { sid: string;
                   markAttrs={{ "data-task-mark": status }}
                   mark={rpgIcons && (session || todo.agents?.length)
                     ? <rpgIcons.RpgRoleIcon role={rpgIcons.taskRpgRole(session, todo.agents, todos.some((child) => child.part_of === todo.id))} size={20} />
-                    : <TaskMark status={status} />}
+                    : <TaskMark status={status} starting={look.starting} />}
                   title={todo.title}
                   titleTooltip={todo.title}
                   line={summary ? <TaskRowLine title={summary}>{summary}</TaskRowLine> : undefined}

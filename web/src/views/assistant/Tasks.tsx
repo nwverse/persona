@@ -5,11 +5,11 @@
 // dock and the tasks' questions are in TaskRows.tsx, which only lazy parts load: the chat reaches this file from the
 // first screen, so nothing here may import it.
 import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, Component, type ErrorInfo, type ReactNode } from "react";
-import { isOpenPipelineState, rolePipelineEffectiveState } from "./role-pipeline-status";
+import { isOpenPipelineState, rolePipelineEffectiveState } from "./role-pipeline-open";
 import { assistantEntries, entryStatus } from "../../lib/assistant-entries";
 import { withTrayFinished, withTrayRunning } from "../../lib/conversation-tray";
 import { tellHubOfKeptRestores } from "../../lib/todo-restore";
-import {  type TaskCardMetadata } from "../../lib/task-cards";
+import { taskInConversation, type TaskCardMetadata } from "../../lib/task-cards";
 import { directUserInteraction, directUserWaiting, projectDirectWaiting, takeDirectWaitingRequest } from "../../lib/direct-waiting";
 import { useRestoredTodos } from "../../lib/todo-restore";
 import { parkedTaskRoots } from "../../lib/parked-task-roots";
@@ -168,15 +168,15 @@ export function useTodo(id: string | undefined, manager?: string): Todo | undefi
 export const statusOf = entryStatus;
 
 /** The task's state as an agent state, for its dot and tone. `starting`: a not-started task's Agent is being started
- *  (startInFlight); one nobody dispatched is still, as on the To-dos page (#7552). */
-function dotState(st: TodoStatus, starting = true): AgentState {
+ *  (lib/start-retry beingStarted); one nobody dispatched is still, as on the To-dos page (#7552), and so is one nobody says it of. */
+function dotState(st: TodoStatus, starting = false): AgentState {
   return st === "needs_you" || st === "interrupted" ? "needs_you" : st === "usage_limit" ? "idle" : st === "working" || st === "waiting" || (st === "not_started" && starting) ? "working" : st === "unread" ? "unread" : st === "follow_up" ? "idle" : "offline"; // done, failed, not started
 }
 
 function TaskMark({ status, size = 9, starting }: { status: TodoStatus; size?: number; starting?: boolean }) {
   if (status === "usage_limit") return <Icon name="clock" size={size + 4} stroke={2.4} className="text-orange" />;
   if (status === "waiting") return <Icon name="clock" size={size + 4} stroke={2.4} className="text-ink-2" />;
-  if (status === "failed" || status === "interrupted") return <Icon name="info" size={size + 4} stroke={2.4} className="text-red" />;
+  if (status === "failed" || status === "interrupted") return <Icon name="x" size={size + 4} stroke={2.4} className="text-red" />;
   if (status === "done" || status === "unread")
     return <Icon name="check" size={size + 4} stroke={2.4} className={status === "done" ? "text-ink-3" : "text-green"} />;
   return <StatusMark state={dotState(status, starting)} />;
@@ -605,7 +605,8 @@ export type AssistantTray = "needs" | "verify" | "running" | "parked" | "review"
  *  To verify (`user_check`) is calm orange apart from red Needs you; Persona reviewing is neutral, since nothing in it
  *  is the user's (#8678); Finished is the green of a finished row's check (#10922). An open entry keeps its mark
  *  (#24551). */
-const TRAY_DOT: Record<AssistantTray, string> = { needs: "bg-status-needs", verify: "bg-orange", running: "bg-orange", parked: "bg-ink-3", review: "bg-ink-3", finished: "bg-green", wrapup: "bg-ink-3", summary: "bg-(--hue-purple)" };
+export const TRAY_VISUAL_DOT: Record<AssistantTray, string> = { needs: "bg-status-needs", verify: "bg-orange", running: "bg-orange", parked: "bg-ink-3", review: "bg-ink-3", finished: "bg-green", wrapup: "bg-ink-3", summary: "bg-(--hue-purple)" };
+const TRAY_DOT = TRAY_VISUAL_DOT;
 const EMPTY_FEED: FeedItem[] = [];
 const EMPTY_CARDS: TaskCardMetadata[] = [];
 
@@ -740,13 +741,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
       if (!todo.role_pipeline || !isOpenPipelineState(state)) return false;
       if (todo.done_at && state !== "failed") return false;
       if (manager && !sameManager(todo.manager, manager)) return false;
-      if (directWaiting) return true;
-      return (
-        todo.effective_direction_id === conversation ||
-        todo.direction_id === conversation ||
-        todo.supervision?.supervisor === conversation ||
-        todo.origin === conversation
-      );
+      return taskInConversation(todo, conversation, directWaiting);
     }),
   );
   const [pipelineMounted, setPipelineMounted] = useState(false);

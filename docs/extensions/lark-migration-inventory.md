@@ -114,6 +114,8 @@ B-L06 owns frame intake in `feishubot/conn.go`. The existing `botEventFrom` disp
 | B-L08 | extmgr/bots_chat.go | botEventFrom/botcard.EventMeetingInvited, botEventFrom/botcard.EventMeetingEnded | `vc.bot.meeting_invited_v1` and `vc.bot.meeting_ended_v1` require source checks and event deduplication across invite, meeting ID assignment and recovery. |
 | B-L07 | card_actions.go | botCardAction/ix, botCardAction/rd, botCardAction/accept, botCardAction/batch_decide, botCardAction/second_opinion, botCardAction/later_done, botCardAction/nop | Resolve once or honor the legacy no-op. Keep held group answers private until approved. |
 | B-L12a | card_actions.go | botCardAction/switch, botCardAction/start_form, botCardAction/start, botCardAction/stop, botCardAction/pvact | Check the active target and turn. Refuse stale stop buttons. A persona-view reply button delivers its bounded reply as the owner's message to the card's bound conversation. |
+| B-L12a | card_actions.go | botCardAction/refusal | Act only while the conversation is still stopped on a safeguards refusal. Switch the model, then send the owner's refused message again at most once per card. |
+| B-L12a | models.go | refusalChat.Claim, refusalChat.Seen, refusalChat.Read, refusalChat.Resend | The chat's side of a refusal press (botcard/refusal.go): the durable message record, the owner's message read again and sent again, without the command before its words. |
 | B-L11 | card_actions.go | botCardAction/nav, botCardAction/ib | Workbench navigation and Inbox actions consume the current projection. |
 
 B-L06 separately owns `event.lark.messages`. B-L03 commits the outbox before publication. Send only
@@ -172,7 +174,7 @@ the node's confirmation path for suspected outbound writes.
 | A-L04 | extensions/lark/larkauth/persist.go | RefreshToken, PersistToken, SealTokenPair | Detach in-flight rotated refresh-token exchange and persistence from parent cancellation with bounded timeouts and retries, and seal rotated token pairs. |
 | A-L04 | extensions/lark/larkauth/cli.go | CLIBrand, DecodeCLI | Select the profile cloud and interpret CLI login and refresh expiry. |
 | A-L04 | larkauth/larkauth.go | NewUserAuth, UserAuth.AuthorizeURL, Challenge | Build an authorization request with a proof challenge. |
-| A-L04 | larkauth/configure.go | UserAuth.ConfigureRedirect | Configure the app redirect on the selected cloud. |
+| A-L04 | larkauth/configure.go | UserAuth.ConfigureRedirect, UserAuth.GrantedUserScopes | Configure the app redirect on the selected cloud, and read the user scopes the app was granted. |
 | A-L04 | larkauth/device.go | UserAuth.DeviceBegin, UserAuth.DevicePoll | Begin and poll the same device authorization. |
 | A-L04 | larkauth/token.go | UserAuth.Exchange, UserAuth.Refresh | Exchange or refresh under the binding lock. Never share a rotating grant with the CLI. |
 | A-L04 | extmgr/larkcli_profile.go | larkCLIRecovery.clock, Manager.deferLarkCLIRecovery, Manager.requestLarkCLIRecovery | Allow one recovery at a time with a cooldown. |
@@ -265,7 +267,7 @@ the node's confirmation path for suspected outbound writes.
 | B-L06 | feishubot/conn.go | NewConn, Conn.State, Conn.Run | Run one connection and acknowledge each assembled callback. |
 | B-L06 | feishubot/register.go | NewRegistrar, Registrar.WithHost, Registrar.Begin, Registrar.BeginWith, Registrar.Poll | Register one app or add scopes to that app, then poll its ticket. |
 | B-L06 | feishubot/configure.go | Client.AutoConfigure, Client.ConfigureMeeting | Configure callbacks and meeting scopes for that app. |
-| B-L06 | feishubot/user_access.go | Client.WithConsole, Client.ConfigureUserAccess | Configure user scopes on the correct cloud. |
+| B-L06 | feishubot/user_access.go | Client.WithConsole, Client.ConfigureUserAccess, Client.GrantedUserScopes | Configure and read user scopes on the correct cloud. |
 | A-L06 | feishubot/frame.go | UnmarshalFrame | Keep the client entry point and alias the frame and header types. |
 | A-L06 | extensions/lark/botcodec/internal/wire/types.go | PayloadType.Valid | Identify known payload types without discarding future values. |
 | A-L06 | extensions/lark/botcodec/frame.go | Frame.Header, Frame.HeaderInt, Frame.Marshal, UnmarshalFrame | Preserve the frame bytes and header order, including unknown payload types. |
@@ -329,8 +331,8 @@ use. An extension cannot authorize itself or bypass the host's caller check.
 | B-L09 | meetingbot/meeting_join.go | Service.AskCalendarGrant | Join or start the owner's calendar authorization. |
 | B-L09 | meetingbot/meeting_provider.go | feishuProvider.AskCalendarGrant | Ask for the calendar authorization through the same grant. |
 | B-L09 | extmgr/larkmeeting_host.go | ownerCalendarToken, larkMeetingHost.pairedGrants, larkMeetingHost.OwnerCalendarToken | Check the complete calendar scope set through the primary grant holder. |
-| B-L09 | extmgr/larkmeeting_host.go | larkMeetingHost.OwnerCalendarGrantLink, larkMeetingHost.CanAskOwnerCalendar, larkMeetingHost.AskOwnerCalendarGrant | Keep a pending grant lookup read-only and delegate explicit requests to the shared poller. |
-| B-L09 | larksync/meeting_grant.go | Service.OwnerAskLink, Service.CanAskOwner | Check availability and return a pending link only for the matching owner and scope. |
+| B-L09 | extmgr/larkmeeting_host.go | larkMeetingHost.OwnerCalendarGrantLink, larkMeetingHost.CanAskOwnerCalendar, larkMeetingHost.CalendarGrantReason, larkMeetingHost.AskOwnerCalendarGrant | Keep a pending grant lookup read-only and delegate explicit requests to the shared poller or browser OAuth fallback. |
+| B-L09 | larksync/meeting_grant.go | Service.OwnerAskLink, Service.CanAskOwner, Service.CanAskOwnerInBrowser, Service.AskOwnerInBrowser | Check device or browser grant availability, start browser OAuth for calendar scope, and return a pending link for the matching owner and scope. |
 
 ### Meeting capture and materials
 

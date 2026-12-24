@@ -66,19 +66,33 @@ func TestStandardBuiltinInstallation(t *testing.T) {
 		return registry.Get(id).Record
 	}
 	first := load("1.0.0", true)
-	if first.InstalledAt.IsZero() || !first.UsesPublicRuntime() || first.UpdatedAt != store.rows[id].UpdatedAt {
-		t.Fatal("no durable installation for the default-on program")
+	if first.InstalledAt.IsZero() || first.UpdatedAt.IsZero() || !first.UsesPublicRuntime() || !first.MemoryOnlyBuiltin() || len(store.rows) != 0 {
+		t.Fatalf("default-on program did not stay memory-only: %+v, rows %d", first, len(store.rows))
 	}
-	if again := load("1.0.0", false); !again.Enabled || again.UpdatedAt != first.UpdatedAt {
-		t.Fatal("reloading changed the switch or rewrote the installation")
+	if again := load("1.0.0", true); !again.Enabled || !again.MemoryOnlyBuiltin() || len(store.rows) != 0 {
+		t.Fatal("reloading a fresh slot wrote a default row or changed the switch")
 	}
-	if next := load("1.1.0", false); next.InstalledAt != first.InstalledAt || !next.UpdatedAt.After(first.UpdatedAt) || store.rows[id].Version != next.Version {
-		t.Fatal("new build did not refresh the same installation")
+	// The first owner edit inserts once, keeping the runtime generation and advancing the revision.
+	if err := registry.SetEnabled(t.Context(), id, false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	written := registry.Get(id).Record
+	if written.MemoryOnlyBuiltin() || store.rows[id].InstalledAt != written.InstalledAt || store.rows[id].Enabled {
+		t.Fatalf("first edit did not insert the installation: %+v", store.rows[id])
+	}
+	if next := load("1.1.0", false); next.InstalledAt != written.InstalledAt || next.Enabled {
+		t.Fatal("the persisted owner choice was not restored")
+	}
+	if err := registry.SetEnabled(t.Context(), id, true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if next := load("1.2.0", false); !next.Enabled || !next.UpdatedAt.After(written.UpdatedAt) || store.rows[id].Version != "1.2.0" {
+		t.Fatal("new build did not refresh the enabled installation")
 	}
 	if err := registry.SetEnabled(t.Context(), id, false, "test"); err != nil {
 		t.Fatal(err)
 	}
-	if current := load("1.2.0", true); current.Enabled || current.UpdatedAt != store.rows[id].UpdatedAt || store.rows[id].Version != "1.1.0" {
+	if current := load("1.2.0", true); current.Enabled || current.UpdatedAt != store.rows[id].UpdatedAt || store.rows[id].Version != "1.2.0" {
 		t.Fatal("new build overwrote the owner's disabled installation")
 	}
 }
@@ -120,6 +134,12 @@ func (s *memStore) PutExtensionPlan(_ context.Context, records []Record) error {
 		s.rows[r.StorageKey()] = r
 		for _, name := range deleted {
 			delete(s.secrets[r.StorageKey()], name)
+		}
+		for name, sealed := range r.PutSecrets {
+			if s.secrets[r.StorageKey()] == nil {
+				s.secrets[r.StorageKey()] = map[string]string{}
+			}
+			s.secrets[r.StorageKey()][name] = sealed
 		}
 	}
 	return nil
@@ -1166,7 +1186,7 @@ func TestMoveBackRefusesOtherPaths(t *testing.T) {
 			t.Fatal(from, "is not x's own directory")
 		}
 	}
-	if !ownDir("x", "tools/x") || !ownDir("x", "data/x") || !ownDir("x", "installed/x") || ownDir("..", "data/..") {
+	if !ownDir("x", "tools/x") || ownDir("x", "machine-tools/x") || !ownDir("x", "data/x") || !ownDir("x", "installed/x") || ownDir("..", "data/..") {
 		t.Fatal("ownDir")
 	}
 }
@@ -1177,8 +1197,11 @@ func TestUninstallMovesToolsAndPreviewSweepSparesIt(t *testing.T) {
 	r, _, _ := newTestRegistry(t)
 	installNotes(t, r)
 	tools := r.ToolsDir("example-notes")
-	if err := os.MkdirAll(tools, 0o700); err != nil {
-		t.Fatal(err)
+	machineTools := r.MachineToolsDir("example-notes")
+	for _, d := range []string{tools, machineTools} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	aside, err := r.moveAside(r.Get("example-notes").Record, []string{filepath.Join("tools", "example-notes")})
 	if err != nil || aside == "" {
@@ -1186,6 +1209,10 @@ func TestUninstallMovesToolsAndPreviewSweepSparesIt(t *testing.T) {
 	}
 	if _, err := os.Stat(tools); !os.IsNotExist(err) {
 		t.Fatal("tools moved:", err)
+	}
+	// machine-tools is never moved into staging/uninstall-* so external host symlinks cannot enter backup-included staging.
+	if _, err := os.Stat(machineTools); err != nil {
+		t.Fatal("machine-tools should remain outside staging:", err)
 	}
 	old := time.Now().Add(-48 * time.Hour)
 	_ = os.Chtimes(aside, old, old)
@@ -1200,8 +1227,10 @@ func TestUninstallMovesToolsAndPreviewSweepSparesIt(t *testing.T) {
 	if err := r.Uninstall(ctx, "example-notes", false, "cli"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(tools); !os.IsNotExist(err) {
-		t.Fatal("tools left after uninstall:", err)
+	for _, d := range []string{tools, machineTools} {
+		if _, err := os.Stat(d); !os.IsNotExist(err) {
+			t.Fatal(d, "left after uninstall:", err)
+		}
 	}
 }
 

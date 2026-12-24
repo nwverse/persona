@@ -355,10 +355,13 @@ var AgentForksMethod = buswire.Method[AgentForksParams, AgentForksResult]{Name: 
 
 // AgentForksParams is the session asked of, and the start the hub makes from it once it may (Start: a branch, a side
 // chat, a cleared session; none for a check alone), which the manager notes as the owner's start under way on its
-// computer until the hub's start_ended of that start names the session it made.
+// computer until the hub's start_ended of that start names the session it made. FirstMessage: that start is a plain
+// message to a row its computer lists as awaiting_first_message, which begins that row's thread (not a clear, a switch's
+// message or any other start from it; false from an older hub).
 type AgentForksParams struct {
 	SessionRef
-	Start StartKey `json:"start,omitempty"`
+	Start        StartKey `json:"start,omitempty"`
+	FirstMessage bool     `json:"first_message,omitempty"`
 }
 
 // StartKey names one start the hub makes for an app, from agents.start_params (or agents.forks) to its
@@ -369,7 +372,8 @@ type StartKey string
 // AgentForksResult says whether a new session may carry a session's conversation: not when it is a private-DM
 // visitor's (their full session, or what it opened or started), nor while whose it is cannot be told.
 type AgentForksResult struct {
-	Forks bool `json:"forks"`
+	Forks  bool `json:"forks"`
+	Unsure bool `json:"unsure,omitempty"`
 }
 
 // AgentExternalOriginRole classifies a non-owner token role that started an Agent session.
@@ -482,6 +486,7 @@ type AgentStartPlan struct {
 	ModelFingerprint string            `json:"model_fingerprint,omitempty"`
 	ProcFingerprint  string            `json:"proc_fingerprint,omitempty"`
 	EnforceReadonly  bool              `json:"enforce_readonly,omitempty"`
+	Visitor          bool              `json:"visitor,omitempty"`
 	PlanThen         string            `json:"plan_then,omitempty"`
 	LauncherNote     string            `json:"launcher_note,omitempty"`
 }
@@ -573,6 +578,31 @@ var agentRoutes = []string{
 }
 
 func init() { Routes = append(Routes, agentRoutes...) }
+
+// CommunicationAuthorizationID identifies a standing grant for one agent.
+type CommunicationAuthorizationID string
+
+// AgentSendInput holds the agent_send arguments shared by admission, the approval card and delivery.
+type AgentSendInput struct {
+	CommunicationAuthorizationID CommunicationAuthorizationID `json:"communication_authorization_id"`
+	Machine                      string                       `json:"machine"`
+	SessionID                    wireids.SessionID            `json:"session_id"`
+	Text                         string                       `json:"text"`
+	Effort                       string                       `json:"effort"`
+	InboxItem                    string                       `json:"inbox_item"`
+	// DismissNotice: close a notice that Enter only closes (no options) before sending; any other dialog
+	// still refuses the send.
+	DismissNotice bool `json:"dismiss_notice"`
+	// Attachments: the user's pictures and files, by their paths on this conversation's computer (#2437).
+	Attachments []string `json:"attachments"`
+	// Resume: resume a stopped agent with its context, as the user's Resume does, with ResumeWhy said to the
+	// user (agent_resume.go, #8099). Ignored for an agent that runs.
+	Resume    bool   `json:"resume"`
+	ResumeWhy string `json:"resume_why"`
+	// ResumeTodoID: with resume, re-link this stopped agent onto the still-open to-do it last worked on,
+	// instead of adopting it as a new task (agent_resume.go, #13192).
+	ResumeTodoID wireids.TodoID `json:"todo_id"`
+}
 
 // AgentStartInput holds the launch arguments shared across runtime choices.
 type AgentStartInput struct {

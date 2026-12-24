@@ -60,7 +60,7 @@ import { WorktreeActionsHost } from "./views/WorktreeActions";
 import { openWorktreeActions } from "./lib/worktree-actions";
 import { stagedNewAgentLabOn, stagedNewAgentRouteNode } from "./pages/staged-new-agent/StagedNewAgentEntry";
 import { selectWorkspace } from "./lib/workspace-selection";
-import { locateInSidebar, onSidebarLocate, setAgentGrouping, sidebarLocateTarget } from "./lib/sidebar-api";
+import { locateInSidebar, onSidebarLocate, setWorkspaceTree, sidebarLocateTarget } from "./lib/sidebar-api";
 import type { WorkspaceTarget } from "./lib/workspace-target";
 import { ForwardHost } from "./views/shell/chat/ForwardHost";
 import { onOpenNewAgent, type NewAgentPreset } from "./lib/new-agent-open";
@@ -229,7 +229,7 @@ if (typeof window !== "undefined") window.addEventListener("hashchange", takeImp
 const workspaceActions = { onWorkspaceMenu: openWorktreeActions };
 function openWorkspaceInTree(target: WorkspaceTarget) {
   selectWorkspace(target);
-  setAgentGrouping("repo");
+  setWorkspaceTree(true);
   navigate({ name: "agent-list" });
 }
 
@@ -886,7 +886,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
     case "tasks":
       main = route.conversation || route.direction
         ? <ScopedTasksPage route={route} onToggleSidebar={toggle} />
-        : <TasksBasicPage selectedId={route.id} manager={route.manager} onToggleSidebar={toggle} />;
+        : <TasksBasicPage selectedId={route.id} manager={route.manager} standalone={route.standalone} onToggleSidebar={toggle} />;
       break;
     case "agents":
       main = <AgentsView key={route.id ?? ""} id={route.id} onToggleSidebar={toggle} />;

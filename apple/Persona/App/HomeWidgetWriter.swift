@@ -359,8 +359,8 @@ extension AppModel {
         s.health = data.health
         s.intake = data.intake
         s.activity = data.activity
-        // Only said when off, so the file is what it was with the module on (#15214).
-        if RecordingModule.allowance == .off { s.recordingModule = .off }
+        // Write both states explicitly: an absent word never grants access.
+        s.recordingModule = RecordingModule.allowance.forWatch
         return s
     }
 
@@ -504,7 +504,7 @@ enum HomeUsage {
         return .init(accounts: accounts.prefix(kept).map { a in
             .init(id: a.id, name: a.name, windows: a.windows.map {
                 .init(label: $0.label, minutes: $0.windowMinutes, percent: $0.usedPercent, resetsAt: $0.resetsAt?.timeIntervalSince1970)
-            }, stale: a.stale)
+            }, stale: a.stale, hideAt: a.hideStaleWindows ? a.staleAt?.timeIntervalSince1970 : nil)
         }, tokensToday: tokens, tpm: tpm, hourly: hourly, costToday: spent)
     }
 

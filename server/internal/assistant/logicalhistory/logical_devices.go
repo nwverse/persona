@@ -15,9 +15,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -42,6 +44,8 @@ type LogicalDeviceState struct {
 	running    map[[2]string]bool
 	sweepAfter [2]string
 	watches    map[[2]string]json.RawMessage
+	// subagentWatches and subagentFollows are bound by public id (logical_subagents.go).
+	subagentWatches, subagentFollows map[[2]string]subagentBinding
 	// handoffs holds back, for a while, a handoff for the defaults that failed (follow_handoff.go).
 	handoffs convswitch.FollowHandoffs
 }
@@ -170,7 +174,7 @@ func (s *Component) NodeSessionNoDB(machine, session string) (proto.Session, boo
 	_, index := s.LogicalIndexCached()
 	if index != nil {
 		if c, err := s.w.PhysicalLogicalIndex(index, machine, session); err == nil && c != nil {
-			if machine != c.MachineID || session != c.SessionID {
+			if !ld.namesRoot(c, machine, session) {
 				return proto.Session{}, false
 			}
 			return ld.logicalRow(c, false)
@@ -180,13 +184,16 @@ func (s *Component) NodeSessionNoDB(machine, session string) (proto.Session, boo
 }
 
 // logicalDevices is s.devs when the store keeps logical conversations. Embedding the Devices interface promotes only
-// its methods, so an optional capability (nodeAnnouncer, mcpWaitNotifier, machineRedeployer, ReportState) is asked of
-// physicalDevices(): asked of s.devs it would never be found (#12928). It is unexported; LogicalDevices is its
-// exported alias so the application package declares no exported record with an exported field.
+// its methods, so optional capabilities (nodeAnnouncer, mcpWaitNotifier, machineRedeployer, ReportState) are asked of
+// PhysicalDevices(): asked of s.devs they would never be found (#12928). QueryNodeTraces is explicitly forwarded so
+// bus.NodeTraceQuerier assertions through BusOptions.Devices keep working (#39717). It is unexported; LogicalDevices is
+// its exported alias so the application package declares no exported record with an exported field.
 type logicalDevices struct {
 	ports.Devices
 	s *Component
 }
+
+var _ bus.NodeTraceQuerier = (*logicalDevices)(nil)
 
 // LogicalDevices is the exported name for the logical device wrapper the root builds and type-asserts.
 type LogicalDevices = logicalDevices
@@ -196,11 +203,124 @@ func NewLogicalDevices(devices ports.Devices, c *Component) *LogicalDevices {
 	return &logicalDevices{Devices: devices, s: c}
 }
 
+// QueryNodeTraces delegates node-level causal trace fan-out to the wrapped physical devices so
+// bus.NodeTraceQuerier assertions through logicalDevices preserve node spans and source statuses.
+func (d *logicalDevices) QueryNodeTraces(ctx context.Context, q assistantwire.TraceQuery) ([]assistantwire.TraceSpan, []assistantwire.TraceSourceStatus, bool) {
+	if d == nil {
+		return nil, nil, false
+	}
+	if tq, ok := d.Devices.(bus.NodeTraceQuerier); ok {
+		return tq.QueryNodeTraces(ctx, q)
+	}
+	return nil, nil, false
+}
+
 func (c *Component) PhysicalDevices() ports.Devices {
 	if d, ok := c.w.DeviceLayer().(*LogicalDevices); ok {
 		return d.Devices
 	}
 	return c.w.DeviceLayer()
+}
+
+// RootMachine is the id c is registered under when machine names the same computer (conversationhistory.RootMachine).
+func (c *Component) RootMachine(root *db.LogicalConversation, machine, session string) string {
+	return conversationhistory.RootMachine(c.PhysicalDevices(), root, machine, session)
+}
+
+// ReadRootMachine returns the registered id if unambiguous, or the requested id otherwise.
+// Callers that need to know whether the index was readable also get the read error.
+func (s *Component) ReadRootMachine(machine, session string) (string, error) {
+	_, index, err := s.ReadLogicalIndex(false)
+	if err != nil {
+		return machine, err
+	}
+	return s.indexedRootMachine(index, machine, session), nil
+}
+
+func (s *Component) indexedRootMachine(index map[[2]string]*db.LogicalConversation, machine, session string) string {
+	c, _ := s.w.PhysicalLogicalIndex(index, machine, session)
+	return s.RootMachine(c, machine, session)
+}
+
+// SameConversationMachine says whether a and b name the computer of conversation session: one id, or two ids of the
+// computer its one root is on. While the index cannot be read, only one id is the same.
+func (s *Component) SameConversationMachine(session, a, b string) bool {
+	if a == b || a == "" || b == "" {
+		return a == b
+	}
+	_, index, err := s.ReadLogicalIndex(false)
+	return err == nil && s.indexedRootMachine(index, a, session) == s.indexedRootMachine(index, b, session)
+}
+
+// SwitchMachine resolves the public root before looking up a durable operation.
+// Only a session with no logical record may proceed under its original id for adoption.
+func (s *Component) SwitchMachine(ctx context.Context, machine, session string) (string, error) {
+	_, index, err := s.ReadLogicalIndex(false)
+	if err != nil {
+		return "", err
+	}
+	root, err := s.w.PhysicalLogicalIndex(index, machine, session)
+	if err != nil || root == nil {
+		return machine, err
+	}
+	if root.Deleted || root.SessionID != session || s.RootMachine(root, machine, session) != root.MachineID {
+		return "", s.host.Refusal(ctx, "private_segment")
+	}
+	return root.MachineID, nil
+}
+
+// SwitchInputPending checks the same queue as the switch even when a saved
+// batch names the computer by a different id.
+func (s *Component) SwitchInputPending(ctx context.Context, st LogicalSwitchStore, machine, session string) (bool, error) {
+	root, err := s.SwitchMachine(ctx, machine, session)
+	if err != nil {
+		return false, err
+	}
+	return st.ConversationInputPending(ctx, root, session)
+}
+
+// SwitchSource also checks the durable rows before inspection or replay. Unlike the
+// live index, the store includes deleted roots and may already reflect a new segment.
+func (s *Component) SwitchSource(ctx context.Context, st LogicalConversationStore, machine, session string) (string, *db.LogicalConversation, error) {
+	root, err := s.SwitchMachine(ctx, machine, session)
+	if err != nil {
+		return "", nil, err
+	}
+	c, err := s.host.LogicalConversation(ctx, st, root, session)
+	if err != nil {
+		return "", nil, err
+	}
+	if c != nil && (c.MachineID != root || c.SessionID != session || c.Deleted) {
+		return "", nil, s.host.Refusal(ctx, "private_segment")
+	}
+	return root, c, nil
+}
+
+// SessionRoot maps a physical segment on machines to its public root; ordinary or unreadable ids stay as-is.
+func (c *Component) SessionRoot(machines []string, session string) string {
+	d := c.PhysicalDevices()
+	aliases := func(machine string) []string { return conversationhistory.PhysicalAliases(d, machine) }
+	same := func(a, b string) bool { return conversationhistory.SamePhysicalMachine(d, a, b) }
+	if _, index, err := c.ReadLogicalIndex(false); err == nil {
+		root, err := conversationhistory.ResolveLogicalRoot(conversationhistory.IndexLookup(index, aliases), same, machines, session)
+		if err == nil && root != nil {
+			return root.SessionID
+		}
+	}
+	return session
+}
+
+// LinkMachine is the id a link names machine by: the computer's current one. Opening either id reaches the conversation.
+func (c *Component) LinkMachine(machine string) string {
+	if d := c.PhysicalDevices(); d != nil {
+		return d.Canonical(machine)
+	}
+	return machine
+}
+
+// ConversationLink is manager's link to a conversation, by its computer's current id.
+func (c *Component) ConversationLink(session, machine, manager string) string {
+	return deeplink.ConversationOf(session, c.LinkMachine(machine), manager)
 }
 
 func (d *logicalDevices) Has(machine string) bool {
@@ -453,7 +573,14 @@ func (d *logicalDevices) logicalRow(c *db.LogicalConversation, resolveSpace bool
 			row.Space = sp
 		}
 	}
+	row.Subagents = d.projectSubagents(c, row.Subagents)
 	return row, true
+}
+
+// namesRoot says whether machine, by any id of its computer, and session name root c itself, not one of its private
+// segments.
+func (d *logicalDevices) namesRoot(c *db.LogicalConversation, machine, session string) bool {
+	return conversationhistory.RootMachine(d.Devices, c, machine, session) == c.MachineID && c.SessionID == session
 }
 
 func (d *logicalDevices) Session(machine, session string) (proto.Session, bool) {
@@ -472,7 +599,7 @@ func (d *logicalDevices) ReadSession(machine, session string, useLastGood bool) 
 		return proto.Session{}, false, err
 	}
 	if c != nil {
-		if machine != c.MachineID || session != c.SessionID {
+		if !d.namesRoot(c, machine, session) {
 			return proto.Session{}, false, nil
 		}
 		row, ok := d.logicalRow(c, true)
@@ -583,14 +710,17 @@ func (d *logicalDevices) SessionsWhere(machine string, keep func(*proto.Session)
 
 func (d *logicalDevices) Watched(machine, session string) bool {
 	d.s.logical.mu.Lock()
-	_, ok := d.s.logical.watches[[2]string{machine, session}]
+	key := [2]string{machine, session}
+	_, ok := d.s.logical.watches[key]
+	_, sub := d.s.logical.subagentWatches[key]
+	_, followed := d.s.logical.subagentFollows[key]
 	d.s.logical.mu.Unlock()
-	return ok || d.Devices.Watched(machine, session)
+	return ok || sub || followed || d.Devices.Watched(machine, session)
 }
 
 func (d *logicalDevices) CallNode(ctx context.Context, machine, method string, raw json.RawMessage) (json.RawMessage, error) {
 	if ctx.Value(histguard.LogicalSourceKey{}) == nil {
-		if out, handled, err := d.s.w.LogicalCall(ctx, machine, method, raw); handled {
+		if out, handled, err := d.s.logicalCall(ctx, machine, method, raw); handled {
 			return out, err
 		}
 	}
@@ -606,7 +736,7 @@ func (d *logicalDevices) Request(ctx context.Context, method string, raw json.Ra
 		if method == devicewire.MethodRetireCall && !nodeproto.SupportsRetireCancel(p.Method) {
 			return nil, true, &rpc.Error{Code: bus.CodeInvalidParams, Message: "devices.retire_call requires a cancellable retirement method"}
 		}
-		if out, handled, err := d.s.w.LogicalCall(WithLogicalTransport(ctx, method, p), p.MachineID, p.Method, p.Params); handled {
+		if out, handled, err := d.s.logicalCall(WithLogicalTransport(ctx, method, p), p.MachineID, p.Method, p.Params); handled {
 			return out, true, err
 		}
 	}
@@ -618,6 +748,9 @@ func (d *logicalDevices) Follow(ctx context.Context, machine, session string, on
 	if !ok {
 		return d.Devices.Follow(ctx, machine, session, on)
 	}
+	if parent, agent, ok := splitSubagent(session); ok {
+		return d.followSubagent(ctx, st, machine, session, parent, agent, on)
+	}
 	c, err := d.s.host.LogicalConversation(ctx, st, machine, session)
 	if err != nil {
 		return err
@@ -628,7 +761,7 @@ func (d *logicalDevices) Follow(ctx context.Context, machine, session string, on
 	if c.Deleted {
 		return db.ErrConversationDeleted
 	}
-	if c.MachineID != machine || c.SessionID != session {
+	if !d.namesRoot(c, machine, session) {
 		return d.s.host.Refusal(ctx, "private_segment")
 	}
 	a, ok := c.Active()
@@ -719,6 +852,68 @@ func IsMissingTranscriptErr(err error) bool {
 	}
 	code, coded := supervisequeue.ErrorCode(err)
 	return coded && code == codeSessionNotFound
+}
+
+// IdleSwitchTarget reports whether the target can be configured before its first input. The switch stays
+// open for first-turn rollback unless the owner explicitly chooses another target.
+func (s *Component) IdleSwitchTarget(ctx context.Context, c *db.LogicalConversation, book *convswitch.Component) bool {
+	active, ok := c.Active()
+	op := c.Switch
+	if !ok || op == nil || op.Phase != "active" || op.ExpectedEpoch+1 != c.Epoch || op.TargetSegment != active.ID ||
+		ClearIntent(op) != nil || !s.IsZeroTurnPreparedSegment(ctx, c, active) {
+		return false
+	}
+	// A batch owns its own settlement. In particular a usage-limit fallback
+	// must wait for the first real input, even on a pristine target.
+	state, _, err := book.Load(ctx)
+	if err != nil {
+		return false
+	}
+	for _, batch := range state.Batches {
+		for _, item := range batch.Items {
+			if item.Machine == c.MachineID && item.ConversationID == c.SessionID && item.OperationID == op.OperationID {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// CheckSwitchControl runs on the conversation read under the execution lease.
+// An idle mode change keeps the first-turn receipt and rollback path intact.
+func (s *Component) CheckSwitchControl(ctx context.Context, c *db.LogicalConversation, method string, book *convswitch.Component, busy func(string, string, proto.Session) bool) error {
+	switch method {
+	case "session.switch", "session.resume", assistantwire.DeviceAssistantWarm:
+		if c.Switch != nil {
+			return s.host.Refusal(ctx, "busy")
+		}
+	case "session.modes":
+		if c.Switch == nil {
+			return nil
+		}
+		row, known := s.host.Session(ctx, c.MachineID, c.SessionID)
+		queue, ok := s.host.Store().(LogicalSwitchStore)
+		if !ok || !known || busy(c.MachineID, c.SessionID, row) || !s.IdleSwitchTarget(ctx, c, book) {
+			return s.host.Refusal(ctx, "busy")
+		}
+		if pending, err := queue.ConversationInputPending(ctx, c.MachineID, c.SessionID); err != nil {
+			return err
+		} else if pending {
+			return s.host.Refusal(ctx, "busy")
+		}
+	case assistantwire.DeviceSessionRewind:
+		if c.Switch != nil && c.Switch.Phase != "active" {
+			return &rpc.Error{Code: "rewind_busy", Message: "Wait for the conversation switch to finish before rewinding."}
+		}
+		if queue, ok := s.host.Store().(LogicalSwitchStore); ok {
+			if pending, err := queue.ConversationInputPending(ctx, c.MachineID, c.SessionID); err != nil {
+				return err
+			} else if pending {
+				return &rpc.Error{Code: "rewind_busy", Message: "Wait for queued messages before rewinding."}
+			}
+		}
+	}
+	return nil
 }
 
 // Empty runtime generations are not model turns. Recovery needs explicit

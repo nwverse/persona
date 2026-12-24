@@ -28,6 +28,9 @@ func (c *Component) LeavesPrivateProfile(ctx context.Context, from, to ModelPick
 	exec := func(p ModelPick) ConversationExecution {
 		return ConversationExecution{Launcher: p.Launcher, Runtime: p.Runtime, Channel: p.Channel, Model: p.Model, Effort: p.Effort}
 	}
+	if c.execDeclStored(ctx).sameManagedChannel(exec(from), exec(to)) {
+		return false // no profile to leave, and no computer to read
+	}
 	return c.ExecDecl(ctx).LeavesPrivateProfile(exec(from), exec(to))
 }
 
@@ -80,6 +83,19 @@ func (c *Component) StalePickRefusal(ctx context.Context, machine, sid string, p
 	data, _ := json.Marshal(map[string]string{"delivered": "none", "launcher": pick.Launcher, "previous": row.Launcher})
 	return &rpc.Error{Code: assistantwire.CodeBadRequest, Data: data, Message: i18n.T(lang, "assistant-conversation_segments.profile_pick_stale",
 		i18n.Args{"launcher": pick.Launcher, "previous": row.Launcher})}
+}
+
+// DefaultChangesLauncher reports whether def resolves to a different launcher than current.
+func (c *Component) DefaultChangesLauncher(ctx context.Context, def *Default, current string) bool {
+	if current == "" || def == nil {
+		return false
+	}
+	b, err := def.resolve(ctx)
+	if err != nil {
+		return false
+	}
+	target, ok := strings.CutPrefix(b.Provider, "launcher.")
+	return ok && target != "" && target != current
 }
 
 // DefaultLeavesProfile reports whether following def, a purpose's default, would move a conversation on machine running

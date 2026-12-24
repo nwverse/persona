@@ -144,6 +144,16 @@ describe("OverviewNeedsYouDecisions", () => {
       supervision: { supervisor: "dir-ops", state: "needs_user", reviews: [{ at, verdict: "needs_user", reason: "No chat card sent; confirm plan" }] },
     };
 
+    const scoped: Todo = {
+      ...irreversible, id: "todo_scope",
+      ask: { outcome: "decide", asked_at: at, verdict: "Review findings",
+        options: [{ label: "Stop", leads_to: "", drops_findings: ["logs"] }, { label: "Keep", leads_to: "" }] },
+    };
+    act(() => root.render(<OverviewNeedsYouDecisions todos={[scoped]} />));
+    const scope = host.querySelector('[data-overview-decision="todo_scope"]')!;
+    expect(scope.textContent).not.toContain("Stop");
+    expect(scope.textContent).toContain(t("approval-impact.review"));
+
     act(() => root.render(<OverviewNeedsYouDecisions todos={[irreversible, reviewOnly]} />));
 
     const irrevCard = host.querySelector('[data-overview-decision="todo_irrev"]')!;
@@ -478,5 +488,45 @@ describe("OverviewNeedsYouDecisions", () => {
 
     act(() => root.render(<OverviewNeedsYouDecisions todos={[{ ...todo, delivery_gate: "merged" }]} />));
     expect(host.querySelector("[data-overview-pr-auth-missing]")).not.toBeNull();
+  });
+
+  it("renders clickable external http(s) links on overview needs-you cards and filters unsafe or self links", () => {
+    const withLink: Todo = {
+      id: "todo_oauth",
+      title: "Authorize connector",
+      created_at: at,
+      updated_at: at,
+      supervision: { supervisor: "main", state: "needs_user", reviews: [{ at, verdict: "needs_user" }] },
+      ask: {
+        outcome: "decide",
+        asked_at: at,
+        verdict: "Open the link to authorize",
+        recommend: "Authorized, continue",
+        link: "https://example.com/oauth/bind",
+        options: [{ label: "Authorized, continue", leads_to: "" }, { label: "Cancel", leads_to: "" }],
+      },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+    };
+    const withUnsafeLink: Todo = {
+      ...withLink,
+      id: "todo_unsafe",
+      ask: { ...withLink.ask!, link: "javascript:alert(1)" },
+    };
+    const withoutLink: Todo = {
+      ...withLink,
+      id: "todo_plain",
+      ask: { ...withLink.ask!, link: undefined },
+    };
+
+    act(() => root.render(<OverviewNeedsYouDecisions todos={[withLink, withUnsafeLink, withoutLink]} />));
+
+    const validAnchor = host.querySelector<HTMLAnchorElement>('[data-overview-decision="todo_oauth"] a[data-decision-link="external"]');
+    expect(validAnchor).not.toBeNull();
+    expect(validAnchor?.getAttribute("href")).toBe("https://example.com/oauth/bind");
+    expect(validAnchor?.getAttribute("target")).toBe("_blank");
+    expect(validAnchor?.getAttribute("rel")).toBe("noopener noreferrer");
+
+    expect(host.querySelector('[data-overview-decision="todo_unsafe"] a[data-decision-link]')).toBeNull();
+    expect(host.querySelector('[data-overview-decision="todo_plain"] [data-overview-decision-links]')).toBeNull();
   });
 });

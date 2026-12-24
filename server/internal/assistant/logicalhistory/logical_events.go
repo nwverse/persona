@@ -70,11 +70,15 @@ func (s *Component) NodeEvent(machine, event string, raw json.RawMessage) bool {
 		if err != nil {
 			return false
 		}
+		hasPendingLogical := false
 		roots := map[string]bool{machine: true}
 		for _, c := range rows {
 			for _, seg := range c.Segments {
 				if s.w.PhysicalSameMachine(seg.MachineID, machine) {
 					roots[c.MachineID] = true
+					if c.Switch != nil || seg.ClosePending {
+						hasPendingLogical = true
+					}
 				}
 			}
 		}
@@ -86,13 +90,17 @@ func (s *Component) NodeEvent(machine, event string, raw json.RawMessage) bool {
 				return list, known
 			}
 		}
+		delivered := false
 		for root := range roots {
 			if list, known := sessions(root); known {
+				delivered = true
 				s.settleReplyMarks(root, list)
 				s.w.SetSessions(root, list)
 			}
 		}
-		s.w.HistoryWake()
+		if hasPendingLogical || !delivered {
+			s.w.HistoryWake()
+		}
 		return false
 	}
 	if event == "sessions.revs" {
@@ -135,6 +143,9 @@ func (s *Component) NodeEvent(machine, event string, raw json.RawMessage) bool {
 	_ = json.Unmarshal(p["session_id"], &sid)
 	if sid == "" {
 		return s.w.NodeEvent(machine, event, raw)
+	}
+	if parent, agent, ok := splitSubagent(sid); ok {
+		return s.subagentEvent(st, machine, event, raw, parent, agent, p)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -227,6 +238,7 @@ func (s *Component) LogicalRebind(ctx context.Context, c *db.LogicalConversation
 	if s.w.Followed(c.MachineID, c.SessionID) {
 		_ = s.PhysicalDevices().Follow(ctx, a.MachineID, a.SessionID, true)
 	}
+	s.rebindSubagents(ctx, c, a)
 	s.LogicalEmit(c.MachineID, "session.items", histguard.BridgeEvent(c.SessionID, c.History, a.Offset, c.ClearFloorSeq))
 	if s.w.DeviceLayer() != nil {
 		if list, known := s.w.DeviceLayer().Sessions(c.MachineID); known {

@@ -12,7 +12,7 @@ import {
 } from "../../lib/hub-update";
 import {
   applyHubUpdateBackup, canCheckHubUpdate, cancelHubUpdate, channelTitle, checkHubUpdate, dockerSteps, hubUpdateBackups, hubUpdateHistory,
-  latestWarning, recordTitle, recordTone, runningChannelOf, shouldAutoCheckAfterSourceSwitch, startLatestHubUpdate, updateFinished,
+  latestWarning, recordTitle, recordTone, runningChannelOf, shouldAutoCheckAfterSourceSwitch, shouldAutoCheckOnOpen, startLatestHubUpdate, updateFinished,
   updateGuidance, updateView, updateWorking, type UpdateGuidance,
 } from "../../lib/hub-update-settings";
 import { machineDeployment } from "../../lib/machine-deploy";
@@ -53,7 +53,9 @@ function updateDate(value?: string): string {
 }
 
 function datedCommit(commit?: string, date?: string): string {
-  return commit ? `${updateDate(date)} · ${commit.slice(0, 12)}` : t("settings-hubsettings.unknown");
+  if (!commit) return t("settings-hubsettings.unknown");
+  const short = commit.slice(0, 12);
+  return date ? `${updateDate(date)} · ${short}` : short;
 }
 
 export function HubSettings({ onOpenRecovery }: { onOpenRecovery?: () => void }) {
@@ -217,7 +219,7 @@ function HubUpdates() {
   useEffect(() => {
     if (!status || opened.current) return;
     opened.current = true;
-    if (status.source !== "web-dev" || !status.supports_preview || status.state === "checking" || updateWorking(status)) return;
+    if (!shouldAutoCheckOnOpen(status)) return;
     void runCheck(true, "web-dev");
   }, [runCheck, status]);
 
@@ -493,7 +495,7 @@ function HubUpdates() {
           <SettingsHint>{t("settings-hubsettings.dev_scope")}</SettingsHint>
           <Row label={t("settings-hubsettings.branch")} wrapValue>{status.development?.branch}</Row>
           <Row label={t("settings-hubsettings.current_commit")} mono wrapValue>
-            <span className="break-normal tabular-nums">{datedCommit(status.development?.current_commit, status.development?.current_updated_at)}</span>
+            <span className="break-normal tabular-nums">{datedCommit(status.development?.current_commit, status.development?.current_commit_at)}</span>
           </Row>
           <Row label={t("settings-hubsettings.latest_commit")} mono wrapValue>
             <span className="break-normal tabular-nums">{status.latest?.backup_id ? t("settings-hubsettings.unknown") : datedCommit(status.latest?.commit, status.latest?.updated_at)}</span>

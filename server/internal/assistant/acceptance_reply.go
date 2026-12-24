@@ -128,7 +128,7 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		s.noteAlreadyHandled(ctx, messageID, l, id, ids...)
 		return true
 	}
-	if _, findingDrop := findingDropID(ask.Reason); findingDrop && ask.OutsideID == "" {
+	if findingDropCard(ask.Reason, ask.Options) && ask.OutsideID == "" {
 		s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.Localize(errFindingDropOwnerRequired, l))
 		return true
 	}
@@ -465,6 +465,7 @@ func (s *Service) answeredInWordsErr(ctx context.Context, id string, askedAt tim
 		return fmt.Errorf("%w: %w", errAcceptStore, err)
 	}
 	b.mu.Unlock()
+	s.askChanged(ctx) // answered: no longer held for a briefing
 	if decision {
 		s.todoPushOver(id) // answered: its next push may ring
 	}
@@ -578,10 +579,7 @@ func (s *Service) applyAcceptanceLocked(ctx context.Context, id, card string, as
 		return acceptResult{}, errAcceptStore
 	}
 	a, ok := b.asks[id]
-	findingDrop := false
-	if a != nil {
-		_, findingDrop = findingDropID(a.Reason)
-	}
+	findingDrop := a != nil && findingDropCard(a.Reason, a.Options)
 	resumeOwnerPass := ok && todoOK && ownerPassPending(a, t)
 	ownerCheck := todoOK && t.Supervision != nil && (t.Supervision.State == reviewUserCheck || resumeOwnerPass)
 	if !ok || a.AskedAt.IsZero() || !askedAt.IsZero() && !a.AskedAt.Equal(askedAt) ||

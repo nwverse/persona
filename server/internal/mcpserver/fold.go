@@ -31,6 +31,9 @@ const (
 	foldSearchTool = "persona_tools_search"
 	// foldCallTool is the dispatch meta-tool (prompt: prompts/mcp/fold/persona_tool_call.md).
 	foldCallTool = "persona_tool_call"
+	// codeExecTool is the local read-only code aggregation tool (prompt: prompts/mcp/code/code_exec.md),
+	// advertised only when the manager projects code_mode:true for this owner session.
+	codeExecTool = "code_exec"
 	// legacyAgyCallName is the Antigravity proxy's historical dispatch name, accepted as an input alias.
 	legacyAgyCallName = "persona_call"
 )
@@ -59,7 +62,17 @@ var foldGroupVocabulary = []string{
 	"agents", "tasks", "todo", "knowledge", "conversations", "schedule", "inbox", "mail", "lark", "github",
 	"imessage", "files", "repositories", "resources", "a2a", "spaces", "phone", "health", "browser", "computer",
 	"machines", "meeting", "subscriptions", "voice", "places", "decisions", "settings", "workspace", "dispatch",
-	"orca", "assistant", "other",
+	"orca", "assistant", "code", "other",
+}
+
+// codeExecKeywords are the localized and English trigger aliases that make the
+// code_exec aggregation tool recallable from everyday queries. The description
+// stays English single-source; the lexical index carries the Chinese triggers
+// the P0 zero-call review found missing (aggregation/statistics/dedupe/batch).
+var codeExecKeywords = []string{
+	"code_exec", "code mode", "codemode", "aggregate", "aggregation", "dedupe", "dedup", "batch",
+	"multi-query", "multi query", "multi-source", "cross-project", "statistics", "summarize",
+	"聚合", "统计", "汇总", "去重", "多关键词", "多源", "跨项目", "跨会话", "批量查询", "批量", "简报",
 }
 
 // foldGroup assigns a deterministic navigation group to a folded tool name. It is a pure name classification for
@@ -67,6 +80,8 @@ var foldGroupVocabulary = []string{
 // stable prefix group.
 func foldGroup(name string) string {
 	switch {
+	case name == codeExecTool || strings.HasPrefix(name, "codemode_"):
+		return "code"
 	case strings.HasPrefix(name, "phone_") || strings.HasPrefix(name, "iphone_"):
 		return "phone"
 	case strings.HasPrefix(name, "mail_"):
@@ -198,6 +213,31 @@ func foldMetaTool(name string) map[string]any {
 
 const foldCallInstructionExample = ` Example: {"name":"task_get","arguments":{"id":"todo_..."}}.`
 
+// codeExecUsageInstruction is appended to initialize.instructions only when the
+// manager projects code_mode:true (the code_exec tool is then advertised). It gives
+// the deterministic selection rule the P0 zero-call review found missing.
+const codeExecUsageInstruction = " For 3 or more same-shape read-only queries, multi-source or multi-keyword " +
+	"checks, cross-project/cross-conversation counts, or large payloads that need filter/dedupe/statistics, use code_exec " +
+	"to run one bounded aggregation script; use ordinary tools directly for 1-2 small point lookups. In write or primary, " +
+	"request one serialized write with requestWrite or collect exact writes with plan.add and plan.prepare. Approval remains " +
+	"the original tool's normal path, and a pending approval ends the script."
+
+// codeExecToolDef builds the advertised code_exec tool definition from its prompt file.
+func codeExecToolDef() map[string]any {
+	t := prompts.Tool(codeExecTool)
+	tool := map[string]any{"name": t.Name, "description": t.Description, "inputSchema": toolschema.Portable(t.InputSchema)}
+	if isAssistant() {
+		tool["_meta"] = map[string]any{"anthropic/alwaysLoad": true}
+	}
+	return tool
+}
+
+// codeExecEntry builds the search-index entry carrying the localized trigger words.
+func codeExecEntry() toolfold.Entry {
+	t := prompts.Tool(codeExecTool)
+	return toolfold.NewEntry(codeExecTool, foldGroup(codeExecTool), t.Description, toolschema.Portable(t.InputSchema)).WithKeywords(codeExecKeywords...)
+}
+
 // foldUsageInstruction is appended to initialize.instructions only when the live list reply engages folding.
 const foldUsageInstruction = " This server advertises a small fixed core set plus two meta-tools: persona_tools_search and persona_tool_call. " +
 	"To use any other Persona tool, call persona_tools_search with a query or exact names to obtain its full input schema, " +
@@ -224,6 +264,9 @@ func initializeInstructions(ctx context.Context, base, client string) string {
 		base += " Use persona_tools_search to open deferred tools. Call their original names after the tool list refreshes, or use persona_tool_call with the tool name and arguments." + foldCallInstructionExample + prompts.MCPLanguageGuidance(snap.ToolLanguage)
 	} else if snap.Fold != nil {
 		base += foldUsageInstruction
+	}
+	if snap.CodeMode {
+		base += " " + prompts.RenderCodeModeGuidance()
 	}
 	base += assistantFoldedGroupHint(snap.Fold)
 	// The isolated Claude Code pilot verified English guidance in initialize.instructions.
@@ -286,6 +329,28 @@ func directToolEntries(tools []map[string]any) []toolfold.Entry {
 		entries = append(entries, toolfold.NewEntry(name, foldGroup(name), desc, schema))
 	}
 	return entries
+}
+
+// withSearchableCore returns st with every direct core tool this session's snapshot holds added as search entries, or
+// st itself when it holds none. A model that cannot see a tool searches for it by name, so a named or query search
+// finds core tools too, with the schema tools/list advertises and a "direct" marker in the reply; the model must call
+// them by their own names. Only tools this session's snapshot carries as core are added; the group index (no names,
+// no query) is unchanged.
+func withSearchableCore(st *foldState, tools []map[string]any) *foldState {
+	var extra []map[string]any
+	for _, tool := range tools {
+		name, _ := tool["name"].(string)
+		if !st.core[name] {
+			continue
+		}
+		if _, folded := st.byName[name]; !folded {
+			extra = append(extra, tool)
+		}
+	}
+	if len(extra) == 0 {
+		return st
+	}
+	return newFoldState(append(slices.Clip(st.entries), directToolEntries(extra)...), st.core, st.readHints...)
 }
 
 // foldRoute is the outcome of trying the protocol-layer meta-tool dispatch in tools/call.
@@ -351,12 +416,16 @@ func foldSearchRoute(ctx context.Context, rawArgs json.RawMessage, alias bool) f
 		direct := newFoldState(directToolEntries(snap.Tools), nil)
 		return foldRoute{matched: true, answer: renderFoldSearch(direct, in.Query, in.Names, in.Limit, compact)}
 	}
+	searched := st
+	if len(in.Names) > 0 || strings.TrimSpace(in.Query) != "" {
+		searched = withSearchableCore(st, snap.Tools)
+	}
 	render := func(promoted []string) map[string]any {
-		result := renderFoldSearchWithPromotion(st, in.Query, in.Names, in.Limit, compact, promoted)
+		result := renderFoldSearchWithPromotion(searched, in.Query, in.Names, in.Limit, compact, promoted)
 		stageSearch(ctx, result, snap.SOTA != nil)
 		return result
 	}
-	if stageFoldPromotion(ctx, snap, in.Query, in.Names, in.Limit, render) {
+	if stageFoldPromotion(ctx, snap, searched, in.Query, in.Names, in.Limit, compact, render) {
 		return foldRoute{matched: true, deferredAnswer: true}
 	}
 	return foldRoute{matched: true, answer: render(nil)}
@@ -617,7 +686,11 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 			"Unknown or unavailable tool "+inner+": it is not in this session's permitted tool set. Use persona_tools_search to inspect available tools.", true))}
 	}
 	if inner == "" {
-		result := renderFoldSearch(st, env.Query, nil, 0, true)
+		searched := st
+		if strings.TrimSpace(env.Query) != "" {
+			searched = withSearchableCore(st, snap.Tools)
+		}
+		result := renderFoldSearch(searched, env.Query, nil, 0, true)
 		stageSearch(ctx, result, snap.SOTA != nil)
 		return foldRoute{matched: true, answer: result}
 	}
@@ -630,7 +703,8 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 	// the supervising supplement's, which come and go with the conversation's open tasks (toolfold.FoldCallableCore).
 	if st.core[inner] && !toolfold.FoldCallableCore(inner) {
 		return foldRoute{matched: true, answer: toolResult(proto.TextResult(
-			inner+" is a core tool advertised directly in tools/list; call "+inner+" directly instead of through persona_tool_call.", true))}
+			inner+" is a core tool advertised directly in tools/list; call "+inner+" directly instead of through persona_tool_call. "+
+				"Search results mark it \"direct\": true; a wrapper retry is refused again.", true))}
 	} else if st.core[inner] {
 		return foldRoute{matched: true, inner: inner, args: innerArgs, schema: advertisedSchema(snap.Tools, inner), via: assistantwire.MCPCallViaFold,
 			compactSurface: snap.SOTA != nil}
@@ -705,10 +779,18 @@ func renderFoldSearch(st *foldState, query string, names []string, limit int, co
 }
 
 func renderFoldSearchWithPromotion(st *foldState, query string, names []string, limit int, compact bool, promoted []string) map[string]any {
+	result, _ := renderFoldSearchReply(st, query, names, limit, compact, promoted)
+	return result
+}
+
+// renderFoldSearchReply returns the reply and the folded tool names that survive its limit and byte cap. Promotion
+// must use these names, not a separate search over the folded entries: direct core hits share the same limit and
+// budget, and a promoted tool must always be one the reply actually returned.
+func renderFoldSearchReply(st *foldState, query string, names []string, limit int, compact bool, promoted []string) (map[string]any, []string) {
 	q := strings.TrimSpace(query)
 	if len(names) == 0 && q == "" {
 		// Deterministic group -> names index, bounded to GroupIndexMaxBytes by the library (whole groups drop last).
-		return toolResult(proto.TextResult(string(toolfold.EncodeGroupIndex(st.entries, toolfold.GroupIndexMaxBytes)), false))
+		return toolResult(proto.TextResult(string(toolfold.EncodeGroupIndex(st.entries, toolfold.GroupIndexMaxBytes)), false)), nil
 	}
 	var hits []toolfold.Entry
 	maxBytes := toolfold.SearchResultMaxBytes
@@ -722,22 +804,47 @@ func renderFoldSearchWithPromotion(st *foldState, query string, names []string, 
 	for _, e := range hits {
 		// Entry.Schema is plain []byte; wrap it as json.RawMessage so the schema is emitted as a JSON object,
 		// not a base64 string (the same Portable bytes the direct list advertises when full).
-		tools = append(tools, map[string]any{
+		entry := map[string]any{
 			"name":        e.Name(),
 			"description": e.Description(),
 			"inputSchema": json.RawMessage(e.Schema()),
-		})
+		}
+		// A core tool held by the snapshot is already advertised in tools/list; mark it so the model calls it by its
+		// own name instead of wrapping it in persona_tool_call.
+		if st != nil && st.core[e.Name()] {
+			entry["direct"] = true
+		}
+		tools = append(tools, entry)
 	}
 	more := 0
 	if len(names) == 0 {
 		more = max(0, toolfold.MatchCount(st.entries, query)-len(hits))
 	}
-	return toolResult(proto.TextResult(encodeFoldSearchReply(tools, more, compact, maxBytes, promoted...), false))
+	encoded, kept := encodeFoldSearchReply(tools, more, compact, maxBytes, promoted...)
+	folded := make([]string, 0, kept)
+	for _, e := range hits[:kept] {
+		if st == nil || !st.core[e.Name()] {
+			folded = append(folded, e.Name())
+		}
+	}
+	return toolResult(proto.TextResult(encoded, false)), folded
+}
+
+// foldSearchPromotionCandidates accounts for the promoted field itself before staging. The accepted promotion is a
+// subset of the first candidate list, so its field is no larger than the trial render; any folded hit retained by that
+// render therefore remains in the final reply. A second expansion is never requested for an unreturned tool.
+func foldSearchPromotionCandidates(st *foldState, query string, names []string, limit int, compact bool) []string {
+	_, candidates := renderFoldSearchReply(st, query, names, limit, compact, nil)
+	if len(candidates) == 0 {
+		return nil
+	}
+	_, returned := renderFoldSearchReply(st, query, names, limit, compact, candidates)
+	return returned
 }
 
 // encodeFoldSearchReply marshals the {"tools":[…],"more":n} text (with "compact":true in compact mode) and trims
-// trailing entries if the framing ever exceeds maxBytes.
-func encodeFoldSearchReply(tools []map[string]any, more int, compact bool, maxBytes int, promoted ...string) string {
+// trailing entries if the framing ever exceeds maxBytes. It also reports how many leading entries remain.
+func encodeFoldSearchReply(tools []map[string]any, more int, compact bool, maxBytes int, promoted ...string) (string, int) {
 	build := func(items []map[string]any, remaining int) map[string]any {
 		m := map[string]any{"tools": items, "more": remaining}
 		if compact {
@@ -752,11 +859,11 @@ func encodeFoldSearchReply(tools []map[string]any, more int, compact bool, maxBy
 	for len(tools) > 0 {
 		raw, err := json.Marshal(build(tools, more+dropped))
 		if err == nil && len(raw) <= maxBytes {
-			return string(raw)
+			return string(raw), len(tools)
 		}
 		tools = tools[:len(tools)-1]
 		dropped++
 	}
 	raw, _ := json.Marshal(build([]map[string]any{}, more+dropped))
-	return string(raw)
+	return string(raw), 0
 }

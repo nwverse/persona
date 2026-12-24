@@ -94,6 +94,7 @@ type developmentView struct {
 	BackupRetain             int    `json:"backup_retain,omitempty"`
 	BuiltinQuiesce           bool   `json:"builtin_quiesce,omitempty"`
 	CurrentCommit            string `json:"current_commit,omitempty"`
+	CurrentCommitAt          string `json:"current_commit_at,omitempty"`
 	CurrentUpdatedAt         string `json:"current_updated_at,omitempty"`
 }
 
@@ -121,6 +122,7 @@ const (
 	BusyConversationTurn     = "conversation_turn"
 	BusyConversationNeedsYou = "conversation_needs_you"
 	BusyMachineRedeploying   = "machine_redeploying"
+	BusyOther                = "other"
 )
 
 var (
@@ -297,7 +299,7 @@ func PublicUpdateView(v StatusView, lang i18n.Lang) StatusView {
 		// Only the count and a row identity are needed in the shared event. The authorized read can name the work.
 		out.Busy[i] = BusyItem{SessionID: strconv.Itoa(i + 1), Title: updateText(lang, "broadcast_busy")}
 		switch code := v.Busy[i].Code; code {
-		case BusyConversationTurn, BusyConversationNeedsYou, BusyMachineRedeploying:
+		case BusyConversationTurn, BusyConversationNeedsYou, BusyMachineRedeploying, BusyOther:
 			out.Busy[i].Code = code
 		}
 	}
@@ -320,6 +322,7 @@ func PublicUpdateView(v StatusView, lang i18n.Lang) StatusView {
 	if d := v.Development; d != nil {
 		out.Development = &DevelopmentView{Configured: d.Configured, Branch: "main", BackupRetain: d.BackupRetain,
 			BackupDirectoryIsDefault: d.BackupDirectoryIsDefault, BuiltinQuiesce: d.BuiltinQuiesce,
+			CurrentCommitAt:  PublicUpdateTimestamp(d.CurrentCommitAt),
 			CurrentUpdatedAt: PublicUpdateTimestamp(d.CurrentUpdatedAt)}
 		if updatePublicCommit.MatchString(d.CurrentCommit) {
 			out.Development.CurrentCommit = d.CurrentCommit

@@ -878,6 +878,55 @@ class ShardTests(unittest.TestCase):
         self.assertEqual(workflow.count("actions/cache/save@v4"), len(jobs))
         self.assertEqual(len(set(keys)), len(keys), keys)
 
+    def test_the_growing_server_go_cache_is_trimmed_before_it_is_saved(self):
+        # Restored, added to and saved whole, the build job's cache grew by 0.5 GB a run. The trim runs exactly when the
+        # save does, right before it, and may fail without failing the job.
+        job = (ROOT / ".github/workflows/server-test.yml").read_text().split("\n  build:\n", 1)[1]
+        trim, save = job.split("- name: Drop unused Go cache entries", 1)[1].split("- name: Save shard Go caches", 1)
+        condition = next(line for line in trim.splitlines() if line.strip().startswith("if: "))
+        self.assertIn(condition, save.splitlines())
+        self.assertIn("continue-on-error: true", trim)
+        self.assertIn("timeout-minutes: 5\n", trim)
+        self.assertEqual(trim.count("run: "), 1)
+        self.assertIn("run: scripts/ci/trim-go-cache.sh\n", trim)
+        # What a job used is at most an hour older than its start (Go refreshes an entry once an hour), so the script
+        # keeps 60 minutes and the longest the job may run.
+        minutes = int(re.search(r"minutes=\$\{2:-(\d+)\}", (ROOT / "scripts/ci/trim-go-cache.sh").read_text()).group(1))
+        self.assertGreaterEqual(minutes, 60 + int(re.search(r"timeout-minutes: (\d+)", job).group(1)))
+
+    def test_trim_go_cache_keeps_what_was_used_and_the_cache_itself(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            cache = Path(temporary) / "go-build"
+            now = time.time()
+
+            def entry(name, minutes, folder=False, text="x"):
+                path = cache / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if folder:  # a cached program: the folder is dated, the file in it stays as old as it was
+                    path.mkdir()
+                    (path / "program").write_text("x")
+                    os.utime(path / "program", (now - 9000 * 60, now - 9000 * 60))
+                else:
+                    path.write_text(text)
+                os.utime(path, (now - minutes * 60, now - minutes * 60))
+                return path
+
+            # Go leaves data it already has as it is, old date and all, and only writes the result that names it.
+            same = "ab" + "0" * 62
+            result = f"v1 {'cd' * 32} {same} {1:20} {1:20}\n"
+            kept = [entry("cd/new-result-a", 1, text=result), entry(f"ab/{same}-d", 125), entry("ff/program-d", 5, folder=True),
+                    entry("00/written-now-a", 0), entry("0a/used-early-d", 118),
+                    entry("README", 9000), entry("trim.txt", 9000), entry("testexpire.txt", 9000)]
+            gone = [entry("cd/old-result-a", 125, text=result.replace(same, "ff" + same[2:])), entry(f"ff/ff{same[2:]}-d", 125),
+                    entry("00/last-round-a", 125), entry("ff/old-d", 9000), entry("ab/old-program-d", 125, folder=True)]
+            script = ROOT / "scripts/ci/trim-go-cache.sh"
+            subprocess.run(["bash", str(script), str(cache)], check=True, capture_output=True, timeout=30)
+            self.assertEqual([path.name for path in kept if not path.exists()], [])
+            self.assertTrue((kept[2] / "program").exists())
+            self.assertEqual([path.name for path in gone if path.exists()], [])
+            # No cache yet is no error.
+            subprocess.run(["bash", str(script), str(cache / "missing")], check=True, capture_output=True, timeout=30)
+
 
 # Synthetic go -> compile process tree for the group-reaping tests. The driver stands in for the `go test` wrapper
 # child: it records its own pid/pgid and spawns a `python3 -c` grandchild standing in for the compile worker, which
@@ -1270,6 +1319,97 @@ class ServerShardPanicContinuationTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(len(spawned), 1)
         lister.assert_not_called()
+
+    def test_test_process_replaced_mid_test_fails_and_reruns_remaining_tests(self):
+        # What `go test -json` prints when a test execs a program that exits 0: the final "ok" and "pass" name the test
+        # that was running, the package has no result, and go test exits 0.
+        spawned = []
+        first_events = [
+            '{"Action":"start","Package":"example/server/internal/hub"}',
+            '{"Action":"run","Package":"example/server/internal/hub","Test":"TestA"}',
+            '{"Action":"fail","Package":"example/server/internal/hub","Test":"TestA","Elapsed":0.1}',
+            '{"Action":"run","Package":"example/server/internal/hub","Test":"TestExec"}',
+            '{"Action":"output","Package":"example/server/internal/hub","Test":"TestExec","Output":"ok  \\thub\\t0.2s\\n"}',
+            '{"Action":"pass","Package":"example/server/internal/hub","Test":"TestExec","Elapsed":0.2}',
+        ]
+        second_events = [
+            '{"Action":"run","Package":"example/server/internal/hub","Test":"TestLater"}',
+            '{"Action":"pass","Package":"example/server/internal/hub","Test":"TestLater","Elapsed":0.1}',
+            '{"Action":"pass","Package":"example/server/internal/hub","Elapsed":0.1}',
+        ]
+
+        def fake_spawn(command, **kwargs):
+            spawned.append(command)
+            return self._fake_process(first_events if len(spawned) == 1 else second_events, 0)
+
+        cmd = ["go", "test", "-json", "-run", "^(TestA|TestExec|TestLater)$", "./internal/hub"]
+        results = server.Results()
+        with mock.patch.object(server, "spawn_group", side_effect=fake_spawn), \
+                mock.patch.object(server, "reap_group"), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            status = server.run_commands([cmd], results)
+        self.assertEqual(status, 1)
+        self.assertEqual([command[4] for command in spawned[1:]], ["^(TestLater)$"])
+        self.assertIn("exited 0 without a package result", out.getvalue())
+        self.assertIn("the last test it started: TestExec", out.getvalue())
+
+    def test_test_process_replaced_beside_a_failing_package_is_reported_and_rerun(self):
+        # One go test process runs both packages: kb fails normally, so go test exits 1, and hub's process is replaced.
+        spawned = []
+        first_events = [
+            '{"Action":"run","Package":"example/kb","Test":"TestKB"}',
+            '{"Action":"run","Package":"example/hub","Test":"TestExec"}',
+            '{"Action":"fail","Package":"example/kb","Test":"TestKB","Elapsed":0.1}',
+            '{"Action":"fail","Package":"example/kb","Elapsed":0.1}',
+            '{"Action":"pass","Package":"example/hub","Test":"TestExec","Elapsed":0.2}',
+        ]
+        second_events = [
+            '{"Action":"run","Package":"example/hub","Test":"TestLater"}',
+            '{"Action":"pass","Package":"example/hub","Test":"TestLater","Elapsed":0.1}',
+            '{"Action":"pass","Package":"example/hub","Elapsed":0.1}',
+        ]
+        code = 1
+
+        def fake_spawn(command, **kwargs):
+            spawned.append(command)
+            return self._fake_process(first_events, code) if len(spawned) == 1 else self._fake_process(second_events, 0)
+
+        cmd = ["go", "test", "-json", "-count=1", "example/kb", "example/hub"]
+        lister = mock.Mock(return_value=["TestExec", "TestLater"])
+        results = server.Results()
+        with mock.patch.object(server, "spawn_group", side_effect=fake_spawn), \
+                mock.patch.object(server, "reap_group"), \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(server.run_commands([cmd], results, list_tests=lister), 1)
+            self.assertEqual(spawned[1:], [["go", "test", "-json", "-count=1", "-run", "^(TestLater)$", "example/hub"]])
+            lister.assert_called_once_with(cmd, "example/hub")
+            self.assertIn("exited 0 without a package result", "\n".join(results.failures()))
+            # A go test that was killed or timed out leaves packages without a result too; those did not exit 0.
+            for code in (-9, 137, server.GROUP_TIMEOUT_EXIT):
+                spawned.clear()
+                results = server.Results()
+                self.assertEqual(server.run_commands([cmd], results, list_tests=lister), code)
+                self.assertEqual(len(spawned), 1)
+                self.assertNotIn("exited 0", "\n".join(results.failures()))
+
+    def test_test_process_replaced_after_a_failed_test_stays_in_the_failure_summary(self):
+        events = [
+            '{"Action":"run","Package":"example/hub","Test":"TestA"}',
+            '{"Action":"output","Package":"example/hub","Test":"TestA","Output":"    a_test.go:1: boom\\n"}',
+            '{"Action":"fail","Package":"example/hub","Test":"TestA","Elapsed":0.1}',
+            '{"Action":"run","Package":"example/hub","Test":"TestExec"}',
+            '{"Action":"pass","Package":"example/hub","Test":"TestExec","Elapsed":0.2}',
+        ]
+        results = server.Results()
+        with mock.patch.object(server, "spawn_group", side_effect=lambda *a, **k: self._fake_process(events, 0)), \
+                mock.patch.object(server, "reap_group"), \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            status = server.run_commands([["go", "test", "-json", "-run", "^(TestA|TestExec)$", "example/hub"]], results)
+        self.assertEqual(status, 1)
+        summary = "\n".join(results.failures())
+        self.assertIn("--- FAIL: TestA (example/hub, ", summary)
+        self.assertIn("--- FAIL: TestExec (example/hub, ", summary)
+        self.assertIn("exited 0 without a package result", summary)
 
     def test_panic_follow_ups_stop_at_round_cap(self):
         spawned = []

@@ -495,11 +495,10 @@ export function computeReconnectDelayMs(attempt) {
   return Math.min(30000, 1000 * Math.pow(2, Math.min(5, safe)));
 }
 
-/** Follow upstream HubModules (#15978 / #15985): off only when `modules` is announced without `module.recording`. */
+/** Strict opt-in recording gate: allowed ONLY when live features explicitly announce BOTH `modules` and `module.recording`. */
 export function isHubRecordingAllowed(features) {
-  if (!Array.isArray(features) || features.length === 0) return true;
-  if (!features.includes('modules')) return true;
-  return features.includes('module.recording');
+  if (!Array.isArray(features) || features.length === 0) return false;
+  return features.includes('modules') && features.includes('module.recording');
 }
 
 export function sanitizePrompt(raw) {
@@ -631,7 +630,7 @@ export class PersonaHubClient {
       'X-Persona-Source': this.sourceHeader
     };
     if (path !== '/api/v1/health') {
-      headers['X-Persona-Client-Protocol'] = '2';
+      headers['X-Persona-Client-Protocol'] = '3';
       headers['X-Persona-Min-Hub-Protocol'] = '1';
     }
     if (includeManager && this.manager) headers['X-Persona-Manager'] = this.manager;

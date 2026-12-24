@@ -29,10 +29,10 @@ export interface ChatAgent {
 
 const CHAT_AGENT_RANK: Partial<Record<AgentPhase, number>> = { needs_you: 0, working: 1 };
 
-/** A Persona chat's to-dos: the ones it opened or supervises, of its manager (`fallbackManager` stands for a to-do that
- *  names none). The membership predicate is the exact same one as the chat's Tasks panel
- *  (views/chat/ConversationTasksPanel.tsx conversationTasks → `todoBelongsToConversation`, #1617), kept here so neither
- *  ChatView nor the side panel loads that panel's chunk; a test holds the two equal. */
+/** A Persona chat's to-dos: the ones it opened, supervises, or owns as a direction, of its manager
+ *  (`fallbackManager` stands for a to-do that names none). The membership predicate is the exact same one as the
+ *  chat's Tasks panel (views/chat/ConversationTasksPanel.tsx conversationTasks → `todoBelongsToConversation`,
+ *  #1617/#40157), kept here so neither ChatView nor the side panel loads that panel's chunk; a test holds the two equal. */
 export function chatTasks<T extends ConversationMembership & { manager?: string }>(
   todos: readonly T[], sid: string, manager: string, fallbackManager: string,
 ): T[] {

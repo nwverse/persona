@@ -42,11 +42,12 @@ const (
 	ToolRoleLeader     ToolVisibilityRole = "leader"
 	ToolRoleBackground ToolVisibilityRole = "background"
 	ToolRoleOrdinary   ToolVisibilityRole = "ordinary"
+	ToolRoleRouter     ToolVisibilityRole = "router"
 )
 
 func (r ToolVisibilityRole) Valid() bool {
 	switch r {
-	case ToolRoleMain, ToolRoleLeader, ToolRoleBackground, ToolRoleOrdinary:
+	case ToolRoleMain, ToolRoleLeader, ToolRoleBackground, ToolRoleOrdinary, ToolRoleRouter:
 		return true
 	default:
 		return false
@@ -144,6 +145,13 @@ type MCPToolsQuery struct {
 	// New nodes overwrite both from local state before sending; neither a runtime nor a model tool argument supplies them.
 	ModelSourceKnown   bool   `json:"model_source_known,omitempty"`
 	ModelSourceRoutine string `json:"model_source_routine,omitempty"`
+	// SessionProfile, RouterStartOpID, and RouterPreassignedSession are the node's attestation of its own
+	// router session state. New nodes overwrite all three from local state before sending so neither a
+	// runtime nor a model can forge or strip router isolation, allowing the manager to verify and durably
+	// recover finalID != preassignedID bindings after an outcome-unknown start RPC.
+	SessionProfile           SessionProfile    `json:"session_profile,omitempty"`
+	RouterStartOpID          proto.StartOpID   `json:"router_start_op_id,omitempty"`
+	RouterPreassignedSession wireids.SessionID `json:"router_preassigned_session,omitempty"`
 }
 
 type MCPToolsReply struct {
@@ -161,6 +169,14 @@ type MCPToolsReply struct {
 	SOTAScene   string            `json:"sota_scene,omitempty"`
 	SOTALoading []SOTALoadingHint `json:"sota_loading,omitempty"`
 	Folding     bool              `json:"folding,omitempty"`
+	// CodeMode is true when the owner has enabled assistant.code_mode and this
+	// discovery is an owner, non-guest, full tool set. The personad mcp server
+	// advertises the local code_exec aggregation tool only for such replies.
+	// Absent (older manager) reads as false.
+	CodeMode bool `json:"code_mode,omitempty"`
+	// CodeModeLevel is the V2 capability projection. Older peers ignore it and
+	// continue using CodeMode's boolean compatibility projection.
+	CodeModeLevel CodeModeLevel `json:"code_mode_level,omitempty"`
 	// SOTABudgets carries the manager's saved compact-surface byte budgets; absent keeps the shipped defaults.
 	SOTABudgets    *SOTAToolBudgets        `json:"sota_budgets,omitempty"`
 	Error          MCPDiscoveryFailure     `json:"error,omitempty"`
@@ -207,6 +223,8 @@ type MCPLocalToolsReply struct {
 	MCPToolsReply
 	Session        wireids.SessionID `json:"session"`
 	HideWorkSearch bool              `json:"hide_work_search,omitempty"`
+	// Space is true when the caller is a conversation in a Space: its list must carry the Space tools.
+	Space bool `json:"space,omitempty"`
 }
 
 type MCPDiscoveryFailure string

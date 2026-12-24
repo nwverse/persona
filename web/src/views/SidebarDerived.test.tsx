@@ -278,6 +278,15 @@ describe("Sidebar Labs gating (sidebar-derived-nav)", () => {
     expect(newChat.getAttribute("aria-label")).toBe(t("sidebar.new_chat"));
     expect(newChat.className).toContain("[@media(pointer:coarse)]:size-11");
 
+    // Trailing actions beside Main Chat sit in a row-height centered slot rather than sticking to the top edge.
+    const actionsSlot = host.querySelector<HTMLElement>("[data-conv-actions]")!;
+    expect(actionsSlot).not.toBeNull();
+    expect(actionsSlot.className).toContain("sidebar-row");
+    expect(actionsSlot.className).toContain("items-center");
+    expect(actionsSlot.className).toContain("[@media(pointer:coarse)]:h-11");
+    expect(actionsSlot.contains(newChat)).toBe(true);
+    expect(actionsSlot.querySelector("[data-sidebar-row-display-btn]")).not.toBeNull();
+
     const refBox = document.createElement("div");
     const refRoot = createRoot(refBox);
     act(() => refRoot.render(<Icon name="plus" size={12} stroke={2} />));
@@ -482,7 +491,7 @@ describe("SidebarDerived pinned directions and expansion", () => {
     await settle();
 
     expect(expandBtn.getAttribute("aria-expanded")).toBe("true");
-    expect(dir.querySelector('a[href="/todos?id=todo-1"]')).not.toBeNull();
+    expect(dir.querySelector('a[href^="/todos?id=todo-1"]')?.getAttribute("href")).toBe("/todos?id=todo-1&standalone=1");
     expect(document.body.querySelector('[aria-haspopup="dialog"][aria-expanded="true"]')).toBeNull();
 
     const taskExpandBtn = dir.querySelector<HTMLButtonElement>(`button[aria-label="${t("sidebar.task_agents", { name: "Rebalance ETFs" })}"]`)!;
@@ -719,10 +728,10 @@ describe("SidebarDerived click-popover preference", () => {
     expect(link.getAttribute("aria-expanded")).toBeNull();
     expect(document.body.querySelector("[data-derived-chats]")).toBeNull();
 
-    const entry = link.querySelector<HTMLElement>("[data-derived-open]")!;
-    expect(entry).not.toBeNull();
+    const entry = host.querySelector<HTMLElement>("[data-derived-open]")!;
     expect(entry.getAttribute("role")).toBe("button");
-    expect(entry.getAttribute("tabindex")).toBe("0");
+    expect(entry.closest("a")).toBeNull();
+    expect(entry.tabIndex).toBe(0);
     expect(entry.textContent).toContain("1");
 
     plainClick(entry);
@@ -731,13 +740,18 @@ describe("SidebarDerived click-popover preference", () => {
   });
 
   it("opens the popover from the count entry with the keyboard when click-popover is off", async () => {
-    const link = await mountWithDerivedChild("0");
-    const entry = link.querySelector<HTMLElement>("[data-derived-open]")!;
+    await mountWithDerivedChild("0");
+    const entry = host.querySelector<HTMLElement>("[data-derived-open]")!;
     await act(async () => {
+      entry.focus();
       entry.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
     });
     await settle();
-    expect(document.body.querySelector("[data-derived-chats]")).not.toBeNull();
+    const search = document.body.querySelector<HTMLInputElement>("[data-derived-chats] input")!;
+    expect(document.activeElement).toBe(search);
+    act(() => { search.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+    expect(document.body.querySelector("[data-derived-chats]")).toBeNull();
+    expect(document.activeElement).toBe(entry);
   });
 });
 
@@ -804,6 +818,8 @@ describe("SidebarDerived View all chats footer", () => {
     onNavigate?: () => void;
     route?: Parameters<typeof Sidebar>[0]["route"];
     classic?: boolean;
+    /** The background supervisor asks something: the main chat's count takes it in, its own session does not. */
+    supervisorAsks?: boolean;
   }) => {
     const conversations = opts?.conversations ?? [
       conv("main", "Main"),
@@ -821,6 +837,7 @@ describe("SidebarDerived View all chats footer", () => {
             main: "main",
             name: "Assistant",
             conversations,
+            background_supervisor: opts?.supervisorAsks ? "supervisor" : undefined,
             sidebar: opts?.unarchivedCount !== undefined ? { unarchived_chat_count: opts.unarchivedCount } : undefined,
           }
           : path === "/api/v1/machines"
@@ -831,6 +848,9 @@ describe("SidebarDerived View all chats footer", () => {
     );
     localStorage.setItem("persona.sidebarPrimaryTab", "chats");
     await refreshAssistant();
+    getState().interactions = opts?.supervisorAsks
+      ? [{ id: "ask", kind: "question", machine_id: "m1", session_id: "supervisor", created_at: "2026-12-09T09:00:00Z" } as never]
+      : [];
     writeSidebarDerivedNav(!opts?.classic);
     const route = opts?.route ?? { name: "persona" as const };
     await act(async () => {
@@ -874,14 +894,17 @@ describe("SidebarDerived View all chats footer", () => {
       conv("main", "Main", { updated_at: "2026-12-09T09:00:00Z" }),
       ...(ordinary ? [conv("notes", "Project notes")] : []),
     ];
-    await mountDerived({ classic, conversations, unarchivedCount: conversations.length });
+    await mountDerived({ classic, conversations, unarchivedCount: conversations.length, supervisorAsks: true });
     const viewAll = host.querySelector<HTMLAnchorElement>(`[data-ui-placement="${NAV_CONVERSATION_VIEW_ALL}"]`)!;
     expect(viewAll.textContent).toContain(String(conversations.length));
     act(() => { viewAll.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, detail: 1 })); });
     await settle();
 
-    const titles = [...document.body.querySelectorAll('[data-all-chats] [role="option"] .truncate')].map((el) => el.textContent);
+    const titles = [...document.body.querySelectorAll('[data-all-chats] [role="option"]')].map((el) => el.querySelector(".truncate")?.textContent);
     expect(titles).toEqual([t("sidebar.main_chat"), ...(ordinary ? ["Project notes"] : [])]);
+    // and with the count its sidebar row shows (#38161)
+    expect(host.querySelector("[data-main-chat-row]")?.getAttribute("data-main-waiting")).toBe("1");
+    expect(document.body.querySelector('[data-all-chats] [role="option"] .rounded-full [aria-hidden]')?.textContent).toBe("1");
   });
 
   it("renders View all chats with unarchived count across chat sub-tabs and when Mine is empty", async () => {

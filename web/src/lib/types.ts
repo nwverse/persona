@@ -395,6 +395,10 @@ export interface Session {
   pending_switch?: PendingSwitch;
   /** A model picked while it works, for after this turn (`capabilities.model_queue`, #38181). */
   pending_model?: QueuedModel;
+  pending_permission_mode?: string;
+  permission_change_failed?: boolean;
+  pending_effort?: string;
+  effort_change_failed?: boolean;
   /** The model its transcript says answered, which a gateway may name otherwise than the one asked for. */
   model?: string;
   /** A Persona-managed session: the last model ID its process was started with, "" its launcher's default; absent from
@@ -1179,6 +1183,8 @@ export interface Injected {
 
 export interface ItemsPage {
   items: Item[];
+  /** Source-authoritative display metadata, present only for a negotiated timeline read. */
+  timeline_entries?: import("./assistant-timeline-wire").TimelineEntryMeta[];
   clear_floor_seq?: number;
   has_more?: boolean;
   more_after?: boolean;
@@ -1530,6 +1536,8 @@ export interface Launcher {
   /** How its last check or start went on the computer the list is for (GET /machines/{mid}/launchers,
    *  docs/server/launcher-health.md); absent: never checked, a failure too old to count, or an older hub. */
   health?: LauncherHealth;
+  /** Structured native sign-in status ("not_logged_in" when known signed out); absent when authenticated or unknown. */
+  auth_status?: string;
   /** A Persona-managed provider pi on this computer can use too (docs/integrations/pi.md "Persona's model providers");
    *  absent for every other launcher and from an older hub. */
   pi?: boolean;
@@ -1776,6 +1784,8 @@ export interface GitHubAuthStatus {
 }
 
 export interface AssistantInfo extends TodoReadMetadata {
+  /** Which supervision messages are sent: `all`, `outcomes` or `off` (#16417). Absent from an older hub. */
+  auto_supervision_mode?: string;
   /** Omitted by older hubs; zero is an authoritative empty list. */
   sidebar?: { unarchived_chat_count: number } | null;
   /** The assistant can save and track an owner-confirmed move in its main chat. */
@@ -1788,6 +1798,10 @@ export interface AssistantInfo extends TodoReadMetadata {
   health_main_chat?: UILabChoice;
   sidebar_keep_place?: UILabChoice;
   code_projects?: UILabChoice;
+  kb_topic_tree?: UILabChoice;
+  side_workspace?: UILabChoice;
+  session_insights?: UILabChoice;
+  selection_menu?: UILabChoice;
   /** Hide the pinned Focused/Full log switch bar in direction conversations (#33228); null until a choice is saved. */
   hide_leader_view_bar?: UILabChoice;
   /** Derived-sidebar chat rows open the derived work popover on plain click; null means the historical default (on). */
@@ -1817,6 +1831,7 @@ export interface AssistantInfo extends TodoReadMetadata {
   /** Starting sections within the same chat. Older managers omit the setting. */
   auto_fresh_segment?: AutoFreshSegmentSettings;
   timezone?: string;
+  timezone_picked?: boolean;
   notes?: string;
   notes_effective?: string;
   /** The current directions' opaque ids, in hub order: a conversation-backed id indexes `conversations`; an external
@@ -1883,6 +1898,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   workspace_checkpoint_rewind?: boolean;
   /** Covered-by task relation (#31238); off by default and absent from older hubs. */
   covered_by_task?: boolean;
+  /** Off by default. Older assistants omit the field. */
+  switch_reference_handoff?: boolean;
   /** Experimental Agents Highlights tab Labs toggle (#18803, #18807); off by default and absent from older hubs. */
   agents_highlights?: boolean;
   /** null until saved, absent on managers without this UI lab. */

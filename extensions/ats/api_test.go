@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -66,7 +67,7 @@ func taskOf(t *testing.T, ans apiAnswer) map[string]any {
 	return task
 }
 
-const validTask = `{"todo_id":"todo_1","title":"Fix the login page","prompt":"Fix it","repo":"/srv/code/app","acceptance":"go test ./..."}`
+const validTask = `{"todo_id":"todo_1","title":"Review the login page","prompt":"Review it","repo":"/srv/code/app"}`
 
 func TestPostTaskQueuesAReadOnlyTaskForTheTodo(t *testing.T) {
 	a := newTestApp(t)
@@ -77,7 +78,7 @@ func TestPostTaskQueuesAReadOnlyTaskForTheTodo(t *testing.T) {
 	task := taskOf(t, ans)
 	if task["state"] != StateQueued || task["permission_profile"] != PermissionReadonly || task["todo_id"] != "todo_1" ||
 		task["priority"] != PriorityP2 || task["repo"] != "/srv/code/app" || task["ref"] != "HEAD" ||
-		task["acceptance"] != "go test ./..." || task["agent_type"] != AgentClaude {
+		task["acceptance"] != nil || task["agent_type"] != AgentClaude {
 		t.Fatalf("task: %v", task)
 	}
 	stored, err := a.queue.GetTask(task["id"].(string))
@@ -85,15 +86,18 @@ func TestPostTaskQueuesAReadOnlyTaskForTheTodo(t *testing.T) {
 		t.Fatalf("stored: %+v %v", stored, err)
 	}
 
+	if rejected := call(t, a, "POST", "/tasks", strings.TrimSuffix(validTask, "}")+`,"acceptance":"touch marker"}`); rejected.Status != http.StatusBadRequest {
+		t.Fatalf("read-only shell acceptance was not rejected: %d", rejected.Status)
+	}
 	// The same idempotency key: the same task, not a second one.
-	keyed := `{"todo_id":"todo_1","prompt":"Again","repo":"~/work/site","permission_profile":"default","priority":"p0","difficulty":"hard","idempotency_key":"k1"}`
+	keyed := `{"todo_id":"todo_1","prompt":"Again","repo":"~/work/site","permission_profile":"default","acceptance":"go test ./...","priority":"p0","difficulty":"hard","idempotency_key":"k1"}`
 	first := call(t, a, "POST", "/tasks", keyed)
 	second := call(t, a, "POST", "/tasks", keyed)
 	if first.Status != http.StatusCreated || second.Status != http.StatusOK || second.Body["created"] != false ||
 		taskOf(t, first)["id"] != taskOf(t, second)["id"] {
 		t.Fatalf("replay: %d then %d %v", first.Status, second.Status, second.Body)
 	}
-	if w := taskOf(t, first); w["permission_profile"] != PermissionDefault || w["priority"] != PriorityP0 || w["model_tier"] != TierStrong {
+	if w := taskOf(t, first); w["permission_profile"] != PermissionDefault || w["acceptance"] != "go test ./..." || w["priority"] != PriorityP0 || w["model_tier"] != TierStrong {
 		t.Fatalf("a writing task: %v", w)
 	}
 }
@@ -446,7 +450,8 @@ func TestTaskAPIReportsDirtyOnlyAfterInspection(t *testing.T) {
 		edit, failPrepare            bool
 		wantDirty                    *bool
 	}{
-		{name: "clean readonly", acceptance: "true", wantDirty: &clean},
+		{name: "clean readonly", wantDirty: &clean},
+		{name: "clean writable with acceptance", permission: PermissionDefault, acceptance: "true", wantDirty: &clean},
 		{name: "dirty readonly", edit: true, wantDirty: &dirty},
 		{name: "clean writable without acceptance", permission: PermissionDefault, wantDirty: &clean},
 		{name: "uninspected failure", failPrepare: true},
@@ -467,6 +472,7 @@ func TestTaskAPIReportsDirtyOnlyAfterInspection(t *testing.T) {
 					t.Fatalf("task did not start: %+v", e)
 				}
 				if tc.edit {
+					wantState, wantVerdict = StateFailed, VerdictFail
 					if err := os.WriteFile(filepath.Join(e.Worktree, "draft.txt"), []byte("draft\n"), 0o644); err != nil {
 						t.Fatal(err)
 					}
@@ -713,7 +719,7 @@ func TestReadingTasksAndEvidence(t *testing.T) {
 	a := newTestApp(t)
 	q := a.queue
 	zero := 0
-	done := mustEnqueue(t, q, EnqueueInput{Title: "done", Prompt: "Do it well", AcceptanceCommand: "make check", Labels: map[string]string{PersonaTodoLabel: "todo_1"}})
+	done := mustEnqueue(t, q, EnqueueInput{Title: "done", Prompt: "Do it well", PermissionProfile: PermissionDefault, AcceptanceCommand: "make check", Labels: map[string]string{PersonaTodoLabel: "todo_1"}})
 	_, att, err := q.LeaseTask(done.ID, "dispatcher", testMachine, testStart)
 	if err != nil {
 		t.Fatal(err)
@@ -814,17 +820,20 @@ func TestGateAsksBeforeQueueingAndRefusesTheRest(t *testing.T) {
 		t.Fatal(err)
 	}
 	var gate struct {
-		Command string   `json:"command"`
-		Script  string   `json:"script"`
-		Env     []string `json:"env"`
-		BaseEnv string   `json:"base_env"`
-		Secret  []string `json:"secret"`
-		Rules   []struct{ Method, Path, Action string }
+		Command   string   `json:"command"`
+		Script    string   `json:"script"`
+		Env       []string `json:"env"`
+		BaseEnv   string   `json:"base_env"`
+		SocketEnv string   `json:"socket_env"`
+		Secret    []string `json:"secret"`
+		Rules     []struct{ Method, Path, Action string }
 	}
 	if err := json.Unmarshal(raw, &gate); err != nil {
 		t.Fatal(err)
 	}
-	if gate.Command != "ats" || gate.BaseEnv != "ATS_BASE" || !slices.Equal(gate.Secret, []string{"ATS_TOKEN"}) {
+	if gate.Command != "ats" || gate.BaseEnv != "ATS_BASE" || gate.SocketEnv != "ATS_SOCKET" ||
+		!slices.Equal(gate.Secret, []string{"ATS_TOKEN"}) ||
+		!slices.Equal(gate.Env, []string{"ATS_BASE", "ATS_SOCKET", "ATS_TOKEN"}) {
 		t.Fatalf("gate: %+v", gate)
 	}
 	if info, err := os.Stat("skills/" + gate.Script); err != nil || info.Mode()&0o111 == 0 {
@@ -846,8 +855,11 @@ func TestGateAsksBeforeQueueingAndRefusesTheRest(t *testing.T) {
 		t.Fatal("queueing a task does not ask the user")
 	}
 
-	// The credentials the gate asks the program for name exactly the gate's variables.
+	// The credentials the gate asks the program for stay within gate.Env: relayed Unix socket when running
+	// under `ext.Main` (leaving ATS_BASE empty so nodes inject their own proxy URL and remote machines use
+	// `gate.relay`), or ATS_BASE when only a hub URL is configured.
 	a := newTestApp(t)
+	a.socket = ""
 	if _, err := a.assistant(t.Context(), "credentials", nil); err == nil {
 		t.Fatal("credentials were given before the hub gave a token")
 	}
@@ -857,11 +869,78 @@ func TestGateAsksBeforeQueueingAndRefusesTheRest(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := out.(map[string]any)["env"].(map[string]string)
-	if env["ATS_BASE"] != "http://127.0.0.1:1/api/v1/extensions/ats" || env["ATS_TOKEN"] != "test-token" || len(env) != len(gate.Env) {
-		t.Fatalf("credentials: %v", env)
+	if env["ATS_BASE"] != "http://127.0.0.1:1/api/v1/extensions/ats" || env["ATS_TOKEN"] != "test-token" || len(env) != 2 {
+		t.Fatalf("credentials without socket: %v", env)
+	}
+	for k := range env {
+		if !slices.Contains(gate.Env, k) {
+			t.Fatalf("credential %q missing from gate.Env %v", k, gate.Env)
+		}
+	}
+	a.socket = "/tmp/ats-http.sock"
+	out, err = a.assistant(t.Context(), "credentials", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env = out.(map[string]any)["env"].(map[string]string)
+	if env["ATS_SOCKET"] != "/tmp/ats-http.sock" || env["ATS_TOKEN"] != "test-token" || env["ATS_BASE"] != "" || len(env) != 2 {
+		t.Fatalf("credentials with socket: %v", env)
+	}
+	for k := range env {
+		if !slices.Contains(gate.Env, k) {
+			t.Fatalf("credential %q missing from gate.Env %v", k, gate.Env)
+		}
 	}
 	if _, err := a.assistant(t.Context(), "anything", nil); err == nil {
 		t.Fatal("an unknown assistant method was answered")
+	}
+}
+
+func TestGateScriptUsesBaseOrUnixSocketFallback(t *testing.T) {
+	type capturedRequest struct{ auth, method, path string }
+	requests := make(chan capturedRequest, 2)
+	mux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- capturedRequest{auth: r.Header.Get("Authorization"), method: r.Method, path: r.URL.RequestURI()}
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	cmd := exec.Command("bash", "skills/ats-todo/scripts/api.sh", "GET", "/tasks")
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "ATS_BASE=" + srv.URL}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("api.sh with ATS_BASE failed: %v\n%s", err, out)
+	}
+	got := <-requests
+	if got.method != "GET" || got.path != "/tasks" || got.auth != "" {
+		t.Fatalf("base call got method=%q path=%q auth=%q", got.method, got.path, got.auth)
+	}
+
+	sockDir, err := os.MkdirTemp("/tmp", "ats-sock-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "ats.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	us := &http.Server{Handler: mux}
+	defer us.Close()
+	go func() { _ = us.Serve(ln) }()
+
+	cmd = exec.Command("bash", "skills/ats-todo/scripts/api.sh", "GET", "/tasks?limit=1")
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "ATS_SOCKET=" + sock, "ATS_TOKEN=secret-tok"}
+	out, err = cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("api.sh with ATS_SOCKET failed: %v\n%s", err, out)
+	}
+	got = <-requests
+	if got.method != "GET" || got.path != "/tasks?limit=1" || got.auth != "Bearer secret-tok" {
+		t.Fatalf("socket call got method=%q path=%q auth=%q", got.method, got.path, got.auth)
 	}
 }
 
@@ -1058,7 +1137,7 @@ func TestAcceptanceResultArrivesAsANodeEventOrByAsking(t *testing.T) {
 		}
 	}
 	r.nodes.fail["ats.accept_status"] = errors.New("not asked in this test")
-	task := r.enqueue(EnqueueInput{AcceptanceCommand: "echo by event"})
+	task := r.enqueue(EnqueueInput{PermissionProfile: PermissionDefault, AcceptanceCommand: "echo by event"})
 	r.tick()
 	r.hub.turnEnds("session-1", "u1", "done")
 	r.tick()
@@ -1075,7 +1154,7 @@ func TestAcceptanceResultArrivesAsANodeEventOrByAsking(t *testing.T) {
 	// The event is lost (the hub program was restarting): the dispatcher asks.
 	r = newRig(t)
 	r.worker.notify = nil
-	task = r.enqueue(EnqueueInput{AcceptanceCommand: "echo by asking"})
+	task = r.enqueue(EnqueueInput{PermissionProfile: PermissionDefault, AcceptanceCommand: "echo by asking"})
 	r.tick()
 	r.hub.turnEnds("session-1", "u1", "done")
 	r.tick()
@@ -1148,7 +1227,7 @@ func TestEvidencePutsTheConclusionFirstAndCutsTheOutput(t *testing.T) {
 	q := a.queue
 	one := 1
 	output := "验收命令退出码 1\n" + strings.Repeat("ok  \tpkg\t0.1s\n", 200) + "--- FAIL: TestLogin\nFAIL"
-	task := mustEnqueue(t, q, EnqueueInput{Title: "t", Prompt: "p", Repo: "/srv/code/app", AcceptanceCommand: "make check", Now: testStart})
+	task := mustEnqueue(t, q, EnqueueInput{Title: "t", Prompt: "p", Repo: "/srv/code/app", PermissionProfile: PermissionDefault, AcceptanceCommand: "make check", Now: testStart})
 	for i := range 2 {
 		_, att, err := q.LeaseTask(task.ID, "dispatcher", testMachine, testStart.Add(time.Duration(i)*time.Hour))
 		if err != nil {
@@ -1233,10 +1312,10 @@ func TestOutputEnd(t *testing.T) {
 func TestListShowsTasksInShortUnlessAskedForAll(t *testing.T) {
 	a := newTestApp(t)
 	q := a.queue
-	plain := mustEnqueue(t, q, EnqueueInput{Title: "plain", Repo: "/srv/code/app", AcceptanceCommand: "make check",
+	plain := mustEnqueue(t, q, EnqueueInput{Title: "plain", Repo: "/srv/code/app",
 		Labels: map[string]string{PersonaTodoLabel: "todo_1"}, Now: testStart})
 	special := mustEnqueue(t, q, EnqueueInput{Title: "special", Repo: "/srv/code/app", Priority: PriorityP0, PermissionProfile: PermissionDefault,
-		AgentType: "codex", Labels: map[string]string{PersonaTodoLabel: "todo_1"}, Now: testStart.Add(time.Second)})
+		AgentType: "codex", AcceptanceCommand: "make check", Labels: map[string]string{PersonaTodoLabel: "todo_1"}, Now: testStart.Add(time.Second)})
 	zero := 0
 	for i := range 2 { // fails once, then passes on its second attempt
 		_, att, err := q.LeaseTask(special.ID, "dispatcher", testMachine, testStart.Add(time.Duration(i)*time.Hour))
@@ -1279,9 +1358,10 @@ func TestListShowsTasksInShortUnlessAskedForAll(t *testing.T) {
 		t.Fatalf("a task in its to-do's list: %v", p)
 	}
 
-	p := byID("/tasks?view=full")[plain.ID]
+	full := byID("/tasks?view=full")
+	p := full[plain.ID]
 	if p["priority"] != PriorityP2 || p["permission_profile"] != PermissionReadonly || p["agent_type"] != AgentClaude || p["verdict"] != VerdictUnverified ||
-		p["repo"] != "/srv/code/app" || p["acceptance"] != "make check" || p["todo_id"] != "todo_1" || p["attempt_no"] != float64(0) {
+		p["repo"] != "/srv/code/app" || full[special.ID]["acceptance"] != "make check" || p["todo_id"] != "todo_1" || p["attempt_no"] != float64(0) {
 		t.Fatalf("view=full: %v", p)
 	}
 	if ans := call(t, a, "GET", "/tasks?view=short", ""); ans.Status != 400 || ans.Code != "invalid_view" {

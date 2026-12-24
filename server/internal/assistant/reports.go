@@ -715,7 +715,8 @@ func (s *Service) writeTaskStage(ctx context.Context, id, stage, pr, kind string
 		t.Delivery = cur.Delivery
 		cur.applyRuntime(t)
 	}
-	s.todos.unlockMutated()
+	s.todos.unlockMutated(id)
+	s.syncTaskRuntimeWork(ctx, id, cur)
 	s.todosChanged(ctx)
 	return true
 }
@@ -874,19 +875,16 @@ func (s *Service) sendReports() {
 		}
 		keep = append(keep, it)
 	}
+	for _, list := range [][]*reportItem{keep, asks} { // pending is a map: a deferred decision's card keeps its place too
+		sort.SliceStable(list, func(i, j int) bool {
+			a, b := list[i], list[j] // identical timestamps stay in a stable, repost-safe order
+			return cmp.Or(cmp.Compare(reportOrder[a.state], reportOrder[b.state]), a.at.Compare(b.at), cmp.Compare(a.todo, b.todo)) < 0
+		})
+	}
 	if len(keep) == 0 {
 		s.requeueReports(s.postReportAsks(asks), false)
 		return
 	}
-	sort.SliceStable(keep, func(i, j int) bool {
-		if a, b := reportOrder[keep[i].state], reportOrder[keep[j].state]; a != b {
-			return a < b
-		}
-		if !keep[i].at.Equal(keep[j].at) {
-			return keep[i].at.Before(keep[j].at)
-		}
-		return keep[i].todo < keep[j].todo // identical timestamps stay in a stable, repost-safe order
-	})
 	var cards []*botcard.Card
 	var fallbacks []string
 	if f.ReportSteps {

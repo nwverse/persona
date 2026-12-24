@@ -2446,6 +2446,24 @@ nonisolated struct APIClient: Sendable {
     }
 
     struct AssistantState: Codable, Equatable, Sendable {
+        /// The same optional payload on the main-space snapshot and sidebar-only settings pushes (#26180).
+        /// A malformed total must not drop the rest of the snapshot or an unrelated event with a sidebar key.
+        struct Sidebar: Codable, Equatable, Sendable {
+            let unarchivedChatCount: Int?
+
+            enum CodingKeys: String, CodingKey {
+                case unarchivedChatCount = "unarchived_chat_count"
+            }
+
+            init(from decoder: Decoder) throws {
+                let fields = try? decoder.container(keyedBy: CodingKeys.self)
+                let count = try? fields?.decode(Int.self, forKey: .unarchivedChatCount)
+                unarchivedChatCount = count.flatMap { $0 >= 0 ? $0 : nil }
+            }
+        }
+
+        var sidebar: Sidebar?
+
         /// One ordinary pinned conversation entry from `GET /api/v1/assistant` (#31269).
         struct ConversationPin: Codable, Hashable, Equatable, Sendable {
             var conversationId: String
@@ -2491,6 +2509,8 @@ nonisolated struct APIClient: Sendable {
         /// without the setting, which hides the switch and folds as if on (`backgroundFolded`).
         var mainBackgroundFolded: Bool?
         var foldRoutineRelayReplies: Bool?
+        /// Background activity moved to Notifications; nil (off) from older hubs.
+        var mainBackgroundToNotifications: Bool?
         /// Show Scheduled Task Chats in the sidebar's Recent (#8324): the chats a scheduled task or the background
         /// supervisor started are listed there too. The value in effect, one for all of the user's devices; nil from a
         /// hub without the setting, which hides the switch and keeps them out of Recent, as before.
@@ -2625,13 +2645,14 @@ nonisolated struct APIClient: Sendable {
         var agentCardSupervision: String?
         var agentCardsToOwner: Bool?
         enum CodingKeys: String, CodingKey {
-            case launcher, cwd, conversations, timezone, main, leaders, manager, dashboards
+            case launcher, cwd, conversations, timezone, main, leaders, manager, dashboards, sidebar
             case defaultPermissionMode = "default_permission_mode"
             case agentCardSupervision = "agent_card_supervision"
             case agentCardsToOwner = "agent_cards_to_owner"
             case machineID = "machine_id", mainMachineID = "main_machine_id", notes = "notes_effective", mainTasksQuiet = "main_tasks_quiet"
             case foldRoutineRelayReplies = "fold_routine_relay_replies"
             case mainBackgroundFolded = "main_background_folded", recentTaskChats = "recent_task_chats"
+            case mainBackgroundToNotifications = "main_background_to_notifications"
             case conversationOrder = "conversation_order"
             case meetingAttendanceDefault = "meeting_attendance_default", timezonePicked = "timezone_picked"
             case mainSupervisesOwnTasks = "main_supervises_own_tasks", backgroundSupervisor = "background_supervisor"
@@ -2675,10 +2696,10 @@ nonisolated struct APIClient: Sendable {
             case conversationPinsOrthogonal = "conversation_pins_orthogonal"
         }
 
-        /// Strips read-only conversation pin capability flags before saving to or restoring from local disk snapshots
-        /// (#32533) so a cached snapshot from a newer hub never leaks capability bits on reload or hub downgrade.
-        func strippingReadOnlyPinCapabilities() -> AssistantState {
+        /// Neither the live total nor the pin capabilities are confirmed by a disk snapshot after a restart or downgrade.
+        func strippingLiveFields() -> AssistantState {
             var copy = self
+            copy.sidebar = nil
             copy.conversationPinsSupported = false
             copy.conversationPinsOrthogonal = false
             return copy
@@ -2712,6 +2733,16 @@ nonisolated struct APIClient: Sendable {
         if !includingDeleted { state.conversations.removeAll { $0.deleted == true } }
         return state
     }
+    /// A reconnect only needs the total. Skip decoding and stamping every conversation again.
+    struct AssistantSidebarSnapshot: Decodable, Sendable {
+        var manager: String?
+        var sidebar: AssistantState.Sidebar?
+    }
+
+    func assistantSidebar() async throws -> AssistantSidebarSnapshot {
+        try await getDecodedOffMain("/api/v1/assistant")
+    }
+
     /// A direction as `GET /api/v1/assistant/leaders` lists it (#3519, #3695, #8236): its opaque direction id and
     /// display name. Conversation-backed directions use their leader conversation's id; outside ones have no Persona
     /// conversation and may carry a complete coding-Agent target used only for navigation.

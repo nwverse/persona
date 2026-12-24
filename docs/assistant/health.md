@@ -160,7 +160,7 @@ Collecting is not limited by track: every assistant conversation is tagged with 
 
 ## Using information by scene (#13246)
 
-What a piece of information may do is decided where it is used, by one function, `Tables.Usage` (`server/internal/assistant/sceneuse/usage.go`, which the assistant root package calls through its `usage`, in `server/internal/assistant/sceneuse_wire.go`), from what it is (its categories, whether they are all known, the track it came from) and where it goes. It never reads a track's name or kind: a track takes part only through its default categories, which everything from it carries.
+What a piece of information may do is decided where it is used, by one function, `Tables.Usage` (`server/internal/assistant/sceneuse/usage.go`, which the assistant root package calls through its `usage`, in `server/internal/assistant/track_kinds.go`), from what it is (its categories, whether they are all known, the track it came from) and where it goes. It never reads a track's name or kind: a track takes part only through its default categories, which everything from it carries.
 
 | # | Scene | General | Sensitive (any category, or not known) |
 | --- | --- | --- | --- |
@@ -304,8 +304,9 @@ attempts, a fixed notification says delivery could not be confirmed; at most one
 newly failed sentences. It includes no sentence content and the stored originals are retained. Claude Code starts
 can reuse a reserved conversation ID after a restart. Other launchers may choose their own IDs: a reported uncertain
 start is abandoned, but a manager restart after the chat starts and before delivery is recorded can repeat the sentence
-once. Tell Health remains available when the Health data module is absent or off, including the
-`health_tell` capability; the strength report and plan guidance require the module and an added strength item.
+once. Tell Health and the `health_tell` capability are available only while the Health data module is present and
+enabled; without it the route is absent, but stored receipts and conversations stay readable. The strength report and
+plan guidance require the module and an added strength item.
 
 For the exact protocol, see the "Assistant" table in `docs/protocol/protocol.md`.
 

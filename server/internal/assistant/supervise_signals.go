@@ -141,6 +141,8 @@ type superviseSignal struct {
 	WakeDelivery    *stuckWakeDelivery `json:"wake_delivery,omitempty"`
 	WorkerSet       string             `json:"worker_set,omitempty"` // accepted child generation of an orphaned leader
 	Todo, Kind, Key string
+	// DecisionAskedAt identifies the decision even when a newer signal inherits an older queue position.
+	DecisionAskedAt time.Time `json:"decision_asked_at,omitzero"`
 	// Held marks a sigEscalated whose decision is still held for the briefing (can_wait, no phone
 	// push and no card yet): the main digest renders the not-pushed variant (#33596). HeldTimeout
 	// marks the 2h no-briefing fallback rather than a decision blocking the direction's only work.
@@ -219,7 +221,7 @@ type superviseSignal struct {
 	// OriginOnly records that this signal reached its dispatcher through the no-main fallback. The queue preserves
 	// that delivery provenance so restoring it after main returns cannot turn it into a legacy closeout grant.
 	OriginOnly bool `json:",omitempty"`
-	// Cards: the exact rendered cards in an ask delivery, or the cards handed to the owner by ask_escalate.
+	// Cards: the exact rendered cards in an ask delivery, or legacy ask_escalate receipts already handed to the owner.
 	Cards []prompts.SuperviseAsk
 	// Decision: the decision a recheck or an owner_cannot_answer signal is about, as it was asked (decision.go); for
 	// owner_cannot_answer Detail is the owner's answer (decide_yourself, not_what_i_asked, explain_first).
@@ -463,6 +465,7 @@ type superviseBook struct {
 	parkWatchAsking sync.Mutex   // serialize watch approval cards across reviews
 	progress        progressBook // progress watches have their own lock (supervise_progress.go)
 	routingMu       sync.RWMutex // moves and card creation exclude routing/delivery; ordinary deliveries may run concurrently
+	askTickMu       sync.Mutex   // one askTick pass at a time: a refusal starts a pass of its own beside the tick (#38697)
 	mu              sync.Mutex
 	writeMu         sync.Mutex // one ledger write at a time (updateSupervision)
 	sentinelMu      sync.Mutex // serializes read-modify-write of the #18675 sentinel recovery budget document
@@ -493,6 +496,7 @@ type superviseBook struct {
 	pendingLoaded       bool                         // the durable pending has been merged into pending
 	sent                map[string]string            // todo|kind → the key last told
 	taken               map[string]string            // todo|kind → the key a running digest took and has not marked sent yet (#17838)
+	heldBack            supervisequeue.HeldBack      // the to-dos signalAgain held a signal back for in this pass
 	asks                map[string]string            // todo → what its agent last asked (InteractionRaised)
 	last                time.Time                    // when the last supervision message went out
 	queued              map[string][]superviseSignal // conversation → the signals of the message still waiting in its queue
@@ -1727,13 +1731,7 @@ func reviewKey(v *Supervision) string {
 	if r := v.externalPRWake(); r != nil {
 		return externalPRReviewPrefix + r.At.UTC().Format(time.RFC3339Nano)
 	}
-	return ordinaryReviewKey(v.UpdatedAt)
-}
-
-// updated_at is a PostgreSQL timestamptz. A review raised before restarting must have the same
-// identity as the watch obtains after reading that timestamp back at microsecond precision.
-func ordinaryReviewKey(at time.Time) string {
-	return "review@" + at.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
+	return taskapp.OrdinaryReviewKey(v.UpdatedAt)
 }
 
 // stallAfter / silentAfter are the root names for the shared stallpolicy thresholds.
@@ -1812,6 +1810,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	}
 	lists := machineSessions{}                 // each machine listed once for all the supervised tasks (#3029)
 	history := s.planHistoryOnce()             // and the plans read once, when a task's start needs them (start_remedy.go)
+	_, _ = loadTodoPlans(ctx, s, tasks)        // batch open tasks' plans once for remedyWatch and stuckWatch
 	sentinelDoc := s.loadSentinelRecovery(ctx) // #18675: the sentinel budget is one shared settings row; read once per sweep
 	var remediedPlans []string                 // plan ids remedied this sweep, so the stuck watch sees post-remedy history
 	s.backfillBriefs(ctx, tasks)               // tasks from before briefs get one from what they still have (task_brief.go)
@@ -1900,29 +1899,21 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 			}
 			allStopped = allStopped || g.Kind == sigAllStopped
 			stalled[g.Session] = stalled[g.Session] || g.Kind == sigStalled
-			if g.Kind == sigStalled {
-				if handled, known := s.stalledHandled(ctx, g.Todo, sigStalled, g.Session, g.Key); known && handled {
-					continue
-				}
-			}
 			if g.Kind == sigNeedsYou && (routed[[2]string{g.Machine, g.Session}] || escalated[[2]string{g.Machine, g.Session}]) {
 				continue // its card is with the supervisor as an ask or already escalated to the user
 			}
-			s.signal(g)
+			s.signalAgain(ctx, g, now)
 		}
 		if !allStopped && t.Supervision.state(t) == "" { // going on: neither parked nor with the owner nor waiting for review
 			for _, c := range currentTaskAgents(agents, supersededAgents(t, agents)) {
 				if g, ok := s.noProgressSignal(t, c, now); ok && !stalled[c.SessionID] {
 					s.projectReviewStall(ctx, g, []proto.Session{c})
-					if handled, known := s.stalledHandled(ctx, g.Todo, sigNoProgress, g.Session, g.Key); known && handled {
-						continue
-					}
-					s.signal(g)
+					s.signalAgain(ctx, g, now)
 				}
 			}
 		}
 		if g, ok := s.orphanSignal(t); ok && !allStopped { // a fresh complete group outranks the minute pass's orphan snapshot
-			s.signal(g)
+			s.signalAgain(ctx, g, now)
 		}
 		ownerEvidencePending := s.parkDecidedRetry(ctx, t) // a stored owner answer outranks legacy reconciliation
 		t = s.reconcileLegacyOwnerPriority(ctx, t, ownerEvidencePending)
@@ -2048,7 +2039,7 @@ func (s *Service) sweepMatters(ctx context.Context, now time.Time, lists machine
 			sweep.Follow(f.TodoID, f.At)
 		}
 	}
-	pendingWake := map[string]bool{}
+	pendingWake := s.supervise.heldBack.Take()
 	s.supervise.mu.Lock()
 	for _, g := range s.supervise.pending {
 		if g.Todo != "" && !g.matterWake() && g.level() != supervisionInfo {

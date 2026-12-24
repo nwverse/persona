@@ -124,6 +124,8 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			recoveryDelivered, _ = (*result.Output).(*compactRecoveryHookOutput)
 		}
 		resp = result
+	} else if !n.bindRequest(ctx, c, &req) {
+		resp = map[bool]any{true: map[string]any{"tools": []proto.Tool{}}, false: toolVisibilityDenied()}[req.Kind == "mcp.tools"]
 	} else {
 		switch req.Kind {
 		case nodeclient.AgyHookKind: // an Antigravity CLI hook's report of the pane's conversation (agyhooks.go)
@@ -210,12 +212,12 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				break
 			}
 			resp = n.handleDecision(ctx, req) // personad decision: non-blocking, never spooled
-		case nodeclient.KBPutDocKind: // personad kb put-doc (kb_cli.go): owner write forwarded to the manager's knowledge module
+		case assistantwire.MethodKBSearch, assistantwire.MethodKBList, assistantwire.MethodKBGet, nodeclient.KBPutDocKind: // personad kb read commands and put-doc
 			if !n.localOwner(ctx, c) {
-				resp = kbPutDocSockReply{OK: false, Code: "unavailable", Error: asideScriptRefusal}
+				resp = kbCLISockReply{OK: false, Code: "unavailable", Error: asideScriptRefusal}
 				break
 			}
-			resp = n.handleKBPutDocCLI(ctx, req)
+			resp = n.handleKBCLI(ctx, req)
 		case "launcher.env": // personad launch <name>
 			if n.guestOrUnloadedAssistantSockCaller(ctx, c) {
 				p, ok := n.localGuestLauncherBootstrap(ctx, c, req.Name)
@@ -360,7 +362,8 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				// runs those commands with Bash, through its hook. Only a full list: an unchanged one keeps what was sent.
 				// shortcut: a gate that comes or goes while the hub's tools stay the same shows at their next change.
 				visibility := discoveryVisibility(res)
-				if res.Tools != nil && rt != nil && !guest && req.ToolSet == "" && res.Error == "" {
+				visitor := n.isVisitorSession(session)
+				if res.Tools != nil && rt != nil && !guest && !visitor && req.ToolSet == "" && res.Error == "" {
 					res.Tools = append(res.Tools, visibility.Filter(n.gateTools(), compat.MCPToolIdentity)...)
 				}
 				if res.Tools != nil && detectedGuest {
@@ -374,7 +377,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				}
 				res.ToolVisibility = nil // decision metadata stays between the manager and node
 				resp = assistantwire.MCPLocalToolsReply{
-					MCPToolsReply: res, Session: wireids.SessionID(session), HideWorkSearch: !visibility.Allows(assistantwire.MCPWorkSearchTool),
+					MCPToolsReply: res, Session: wireids.SessionID(session), HideWorkSearch: !visibility.Allows(assistantwire.MCPWorkSearchTool), Space: assistant && !guest && !visitor && assistantSpace(callerCwd) != spaceMain,
 				}
 			}
 		case nodeclient.ReportSubmit:
@@ -388,7 +391,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			}
 			req.Name = compat.MCPToolIdentity(req.Name)
 			if req.A2AToken != "" {
-				if !n.localOwner(ctx, c) {
+				if req.CodeWriteHash != "" || !n.localOwner(ctx, c) {
 					resp = proto.TextResult("A2A requires the runtime to own this session", true)
 					break
 				}
@@ -503,7 +506,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				resp = toolVisibilityDenied()
 				break
 			}
-			if !detectedGuest && n.guestCaller(c) {
+			if !detectedGuest && n.guestCaller(c) || req.CodeWriteHash != "" && (!req.CodeWriteSessionAllowed(sid, assistant, guest) || req.Name == toolMailSaveAttachment || n.gateTool(req.Name) != nil) {
 				resp = toolVisibilityDenied()
 				break
 			}
@@ -546,6 +549,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			if origin := n.assistantOrigin(sid); origin != "" {
 				params["origin"] = origin
 			}
+			n.routerMCPAttestation(sid).ApplyCallParams(params, !guest && sid != "")
 			if req.WaitUpdates {
 				waitID, wait = n.beginMCPWait(c)
 				if wait != nil {
@@ -590,5 +594,9 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 }
 
 func (n *Node) localOwner(ctx context.Context, c net.Conn) bool {
-	return n.awaitStateLoaded(ctx) == nil && !n.guestCaller(c) && !n.closedRuntimeWorkerCaller(c)
+	if n.awaitStateLoaded(ctx) != nil || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) {
+		return false
+	}
+	visitor, unsure := n.requestOf(c, 0)
+	return visitor == "" && len(unsure) == 0
 }

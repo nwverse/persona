@@ -1,5 +1,19 @@
 # Lessons: hub / node and networking
 
+## A write to a long-closed to-do must name it (#39374)
+
+The superseded cutoffs (`server/internal/assistant/fleetstate/cutoff_index.go`) are kept between changes of the to-do
+book. After a change they read again only the to-dos that are open, closed within seven days, or named by a write since.
+What an older closed to-do adds is kept until a write names it.
+
+- Moving the book's generation is enough for a change the cutoffs do not read, such as a title or a stage.
+- A write that changes a to-do's Agent links, or closes, reopens, adds or removes it, goes through `indexTodoLocked`,
+  `touched(id)` or `unlockMutated(id)` with the book locked. Without ids, the next read walks the whole book once: that
+  is safe, and it is the old cost.
+- Leaving old to-dos out of the walk without keeping what they add is wrong. An old session's stale wait would then ask
+  for the owner again.
+- `TestCutoffsFollowWritersOfALongClosedTodo` runs the writers against a whole walk. Add a new writer there.
+
 ## Metered totals and confirmed attribution need separate checkpoints (#38369)
 
 A provenance lookup failure is missing evidence, not proof of an unknown or manual owner. Advancing persisted
@@ -460,7 +474,7 @@ A UDP "connect" towards a far address reports the source address of the route it
 address (`utun*` on macOS), and many VPN clients give the tunnel a new one on every reconnect. `hub setup` wrote it into
 `public_url` and `public.tls_listen` as the LAN address, so after the next reconnect the TLS port refused everyone, LAN
 clients included. Before an address goes into config as the LAN address, check the interface it is on: up, not
-loopback, not virtual (`pickLANIPv4` in `server/internal/hub/setup_machine.go`), else take the first private IPv4 on
+loopback, not virtual (`pickLANIPv4` in `server/internal/netaddr/setup_ipv4.go`), else take the first private IPv4 on
 such an interface.
 
 ## A cancelled RPC test must acknowledge cancellation before releasing work (#10342)
@@ -739,6 +753,8 @@ A node update counted every session on the computer as busy: working, background
 ## A wait for idle that says nothing (2026-12-12, #29965)
 
 An automatic update of a node started over ssh waited for idle, asking every 2 seconds and logging nothing; every hub restart cancelled it with one line ("deferred: context canceled") and the next hub began again. For days the computer stayed on its old build and nobody could tell which session held it: Claude Code in the user's own tmux panes and a Paseo daemon's Agent, none of them a descendant of the node, counted as work the restart would cut because the rule left out only the terminal hosts it named. A wait that can last hours logs when it starts and on whom, when that changes (rate-limited, not every look), and how long it waited and on whom when it ends. And what a restart interrupts is decided by whose process a session is, as the node already says where each one runs (`source_kind`, `host`), not by the hosts the rule happens to list.
+
+On 2026-12-22 (#39198) the same wait went silent again in another way: a stricter rule for interrupted rows (#38517) wanted an offline state that no node ever writes on them, so one session stopped days ago held the update, and the log blamed the node's own check. A rule that asks for evidence names who writes that evidence, and a test feeds it a row as the real producer makes it. Each reason to wait gets its own words in the log.
 
 ## A saved position that fails must be able to expire (2026-11-13, #6310)
 
@@ -1292,7 +1308,7 @@ A working inference base need not expose model discovery beneath it: DeepSeek do
 
 ## Gateway model metadata: read shapes, keep "none" apart from "unknown" (#8778)
 
-- **One gateway, several list shapes.** A gateway may answer `GET /v1/models` in Anthropic's paginated envelope whenever the request carries any `anthropic-*` header (discovery always sends `anthropic-version`), a Codex manifest when asked with `?client_version=`, and its own flat list otherwise. The envelope carries no thinking levels, so levels for such a gateway come only from its separate capability report. Read every field by shape and test each shape with synthetic fixtures; never branch on which gateway answered.
+- **One gateway, several list shapes.** A gateway may answer `GET /v1/models` in Anthropic's paginated envelope whenever the request carries any `anthropic-*` header (only Anthropic Messages discovery sends `anthropic-version`; Responses, Chat Completions and Codex discovery omit it so multi-protocol gateways such as NewAPI do not filter out OpenAI-only models), a Codex manifest when asked with `?client_version=`, and its own flat list otherwise. The envelope carries no thinking levels, so levels for such a gateway come only from its separate capability report. Read every field by shape and test each shape with synthetic fixtures; never branch on which gateway answered.
 - **An empty list is an answer.** `reasoning_levels: []`, `reasoning: false` or a capability status `unsupported` say the model takes no level, while a missing field says nothing. `efforts` alone cannot carry that difference (empty there has always meant "unknown, offer every level", and older clients still read it so), hence `no_effort`. Catalog enrichment must check it before filling levels, and a catalog default must be one of the levels the gateway reported, or saving refuses the model.
 - **`max_tokens` is not an output limit everywhere.** Some lists use it for the whole context; one that pairs it with `max_input_tokens` may fill both with stand-ins for a model it doesn't know, which the list can't tell apart from real values. Read only names that mean one thing (`max_output_tokens`, `max_completion_tokens`, `limit.output`).
 - **An extra request breaks request-counting tests.** Adding the capability report changed the calls and headers several existing tests counted or asserted per path; route the new path explicitly in fixtures instead of loosening the counts.
@@ -3356,7 +3372,7 @@ On TestFlight 224 an extension's **Review** spun for two minutes and then failed
 ## A fact about a directory does not go on every row in it (2026-11-13, #994)
 
 - #4637 put a project identity on each session (`inventory` on `proto.Session`, more attributes on `sessionlist.Item`) so the paged list could group a repository across computers. `Item` went from 200 to 328 bytes, a 150-row reindex allocated 17% more, two allocation guards failed, and it was reverted the same day (#4744). `proto.Session` is at 1,528 bytes with one spare byte, so a new string there costs every row copied anywhere 256 bytes.
-- A repository's remote is the same for every row in a directory and changes about never. The catalog (`server/internal/hub/sessions_catalog.go`) keeps it per directory instead: the index counts the filtered rows by machine and project in one scan when a client asks, and the hub asks each directory's computer what it holds (`git.status` with `identity_only`, which the nodes already answer), remembering the answer for 30 minutes. No row, item, push or page changed, and the allocation guards did not move.
+- A repository's remote is the same for every row in a directory and changes about never. The catalog (`server/internal/hub/sessions_read.go`) keeps it per directory instead: the index counts the filtered rows by machine and project in one scan when a client asks, and the hub asks each directory's computer what it holds (`git.status` with `identity_only`, which the nodes already answer), remembering the answer for 30 minutes. No row, item, push or page changed, and the allocation guards did not move.
 - Before adding a per-row attribute, ask what it is a fact about. If many rows share it through something they already carry (a directory, a machine, a space), keep it beside that key and look it up where it is shown.
 
 ## What the port relay costs, hop by hop (2026-11-10, #3067)
@@ -3448,8 +3464,10 @@ computer every 2 s): the manager allocated 555 MB and used about 2.1 s of CPU a 
   What makes that safe is stated in the code and pinned by tests: every row is overwritten whole before it is
   decorated, so no decoration carries over; rows a shorter list leaves behind are cleared; one goroutine owns the
   arrays; and nothing built from a round keeps a row (`TestLiveRoundsOverKeptListsAreFreshRounds` runs every round
-  both ways and marshals each round's results again after the arrays were rewritten). Give the arrays back on the
-  slow tick, or a fleet gone quiet holds a second copy of its lists for good.
+  both ways and marshals each round's results again after the arrays were rewritten). The slow tick keeps them too
+  (#39826): giving them back there made a quiet fleet copy every list into new arrays every 15 s, the loop's main
+  allocation while nothing changed. What bounds the copy a quiet fleet holds is `keepList`, which gives back an array
+  more than twice its list, so it never stays sized for a larger fleet than the one there is now.
 
 ## The manager read its own session lists through their JSON (2026-11-13, #3197)
 
@@ -3900,6 +3918,14 @@ and mounts; test the actual runtime stage as a non-root user with no outer
 capabilities. Merely finding `bwrap` on PATH or skipping an unavailable real test
 is not evidence of isolation.
 
+A probe killed by its own deadline is not a refusal: on a loaded machine it kept every sandboxed extension stopped
+until someone restarted it. Keep "cut short" apart from "no", retry it, and never keep it for the process's life
+(`sync.Once`). Nor keep a success of which one part was cut short: extensions then ran without their resource limits.
+Only the deadline, SIGKILL and SIGTERM are "cut short"; SIGSYS or a crash comes again on every try. A retry that waited
+must check that it is still current under the same lock it acts under. The manager serves no route before every
+extension was applied, so a slow check in one extension's start holds every extension endpoint, also those that never
+run the check.
+
 ## Shared runner mirrors
 
 - Versioned queue output can retain incomplete entries during a rolling upgrade. Preserve empty ticket, tag and commit fields as unknown; do not reject the whole snapshot or deduplicate an empty commit. Track an external lease by its stable run name when present: a legacy waiting ticket may be absent once that same run enters a slot. Keep the original ticket for display. A v1 result with null exit and empty run/finish time means no known result, not exit zero. Cover both transitions with synthetic fixtures.
@@ -4236,5 +4262,5 @@ The root-size ratchet counts test lines with plain newline counts and, under `CI
 base's actual count (`min(baseline ceiling, base count)`). Rewriting aliases to qualified leaf names adds one import line
 per touched test file, which can raise `test_lines` even as deleting the alias file removes hundreds of source lines.
 Offset it by moving pure leaf tests to the owning package (the `KeepsFileSignIn` filesystem test moved to
-`agentexec/agy`) or compacting the guarded reads; do not edit `testdata/node_root.txt` to make room — the baseline only
+`node/agentexec/agy`) or compacting the guarded reads; do not edit `testdata/node_root.txt` to make room — the baseline only
 falls, and the global tightening is tracked separately.

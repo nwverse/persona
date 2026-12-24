@@ -3,7 +3,7 @@ import { type SignOutDiagnostics, type SignOutReason, storedCredentials, storeCr
 
 import { MANAGER_HEADER, defaultManager, managerHeaderFor, shownManager } from "./manager-choice";
 import { BASE } from "./base";
-import { edgeAuthStatus, hubAuthRejected, hubRequestId, intercepted, reloadForSignIn, responseContentType } from "./edge-auth";
+import { EDGE_AUTH_ERROR_CODE, edgeAuthStatus, hubAuthRejected, hubRequestId, intercepted, reloadForSignIn, responseContentType } from "./edge-auth";
 import { requestCrumb } from "./error-hook";
 import { currentLanguage, t } from "../i18n";
 import { HubUnreachableError, isNetworkFailure, isProgramError } from "./network-failure";
@@ -351,6 +351,14 @@ export const pastHub = (hubMs: number): number => hubMs + 5_000;
  *  None under Vitest, whose stub hubs answer once and whose failures would otherwise all wait these out. */
 const readRetryMs = () => (import.meta.env.MODE === "test" ? [] : [300, 1_000]);
 
+/** Equal-jitter delay in [round(baseMs * 0.5), round(baseMs)] so retries spread out without exceeding baseMs. */
+export function jitteredDelay(baseMs: number, random: () => number = Math.random): number {
+  if (!Number.isFinite(baseMs) || baseMs <= 0) return 0;
+  const r = Math.min(1, Math.max(0, random()));
+  const half = baseMs * 0.5;
+  return Math.max(1, Math.round(half + half * r));
+}
+
 /** The hub did not answer a read within its time (`api`'s `timeout`). */
 export class HubTimeoutError extends Error {
   constructor() {
@@ -536,7 +544,7 @@ async function runRequest<T>(path: string, init: ApiOptions, binary: boolean, re
         // asking again is safe for a read: a gap gets a couple more tries, all inside the read's own time limit
         if (!read || tries >= readRetryMs().length || !isTransient(e)) throw e;
         if (isRequestBlockedByCompat(init.method ?? "GET", path)) throw compatBlockedError(path);
-        await pause(readRetryMs()[tries], controller.signal);
+        await pause(jitteredDelay(readRetryMs()[tries]), controller.signal);
       }
     }
   } catch (e) {
@@ -644,10 +652,20 @@ function authMatches(owner: string | undefined, token: string | undefined, allow
   return owner === credentialOwner() && (token === undefined || token === getToken());
 }
 
+/** True when an upstream sign-in layer intercepted the request before it reached the hub. */
+export function isEdgeAuthError(e: unknown): e is ApiError {
+  return e instanceof ApiError && e.code === EDGE_AUTH_ERROR_CODE;
+}
+
 function throwIntercepted(method: string, path: string, res: Response, owner: string | undefined, token: string | undefined, isAuthContextCurrent?: () => boolean): never {
   requestCrumb(method, path, res.status);
-  if (authMatches(owner, token, true, isAuthContextCurrent)) reloadForSignIn();
-  throw new ApiError(res.status || 401, t("lib-api.hub_no_response"), {}, false);
+  const reloading = authMatches(owner, token, true, isAuthContextCurrent) ? reloadForSignIn() : false;
+  throw new ApiError(
+    res.status || 401,
+    t("lib-api.edge_auth_expired"),
+    { code: EDGE_AUTH_ERROR_CODE, ...(reloading ? { reloading: true } : {}) },
+    false,
+  );
 }
 
 function parseResponseBody(text: string): { data: Record<string, unknown>; isJson: boolean } {
@@ -706,7 +724,7 @@ async function runSharedGet(key: string, entry: InFlightGet, path: string, init:
         }
         const { text, readFailed } = await bodyText(res);
         const { data, isJson } = parseResponseBody(text);
-        if (!notModified && !allowHtmlResponse && edgeAuthStatus(res.status) && !isJson && intercepted(res)) {
+        if (!notModified && !allowHtmlResponse && !readFailed && edgeAuthStatus(res.status) && !isJson && intercepted(res)) {
           throwIntercepted(method, path, res, owner, init.token);
         }
         if (!res.ok && !notModified) {
@@ -718,7 +736,7 @@ async function runSharedGet(key: string, entry: InFlightGet, path: string, init:
         if (isAbort(e)) throw e;
         if (tries >= readRetryMs().length || !isTransient(e)) throw e;
         if (isRequestBlockedByCompat(method, path)) throw compatBlockedError(path);
-        await pause(readRetryMs()[tries], entry.controller.signal);
+        await pause(jitteredDelay(readRetryMs()[tries]), entry.controller.signal);
       }
     }
   } finally {
@@ -760,7 +778,7 @@ async function request<T>(path: string, init: ApiOptions, binary = false): Promi
   }
   const { text, readFailed } = await bodyText(res);
   const { data, isJson } = parseResponseBody(text);
-  if (!notModified && !allowHtmlResponse && edgeAuthStatus(res.status) && !isJson && intercepted(res)) {
+  if (!notModified && !allowHtmlResponse && !readFailed && edgeAuthStatus(res.status) && !isJson && intercepted(res)) {
     throwIntercepted(method, path, res, owner, init.token, isAuthContextCurrent);
   }
   if (!res.ok && !notModified) {
@@ -809,8 +827,10 @@ export async function visualizationHTML(mid: string, sid: string, itemID: string
 
 /** Tokenless machine file download route (docs/protocol/protocol.md "File preview"): fetch callers send Authorization
  * headers, while browser links/media use short-lived single-file signed URLs (`lib/url-sign.ts`). */
-export function fileDownloadURL(mid: string, path: string, cwd?: string, opts: { inline?: boolean } = {}) {
-  return `${BASE}/api/v1/machines/${enc(mid)}/file/download?path=${enc(path)}&cwd=${enc(cwd ?? "")}${opts.inline ? "&inline=1" : ""}`;
+/** `within`: folders the computer confines the read to (an HTML page's files, docs/protocol/protocol.md `file/download`). */
+export function fileDownloadURL(mid: string, path: string, cwd?: string, opts: { inline?: boolean; within?: readonly string[] } = {}) {
+  const within = (opts.within ?? []).map((dir) => `&within=${enc(dir)}`).join("");
+  return `${BASE}/api/v1/machines/${enc(mid)}/file/download?path=${enc(path)}&cwd=${enc(cwd ?? "")}${opts.inline ? "&inline=1" : ""}${within}`;
 }
 
 /** Tokenless machine file thumbnail route, at most `size` px on its long side, or 404 `no_thumbnail`.
@@ -834,6 +854,7 @@ export function isTransient(e: unknown): boolean {
 /** A coded business refusal is an answer, not evidence of a hub outage. `delivered: none` marks a plainly offline
  * computer where nothing went out. Original fields stay on ApiError for diagnostics, never interpolated here. */
 function businessFailureText(e: ApiError): string | undefined {
+  if (e.code === EDGE_AUTH_ERROR_CODE) return t("lib-api.edge_auth_expired");
   if (e.code === "kb_disabled") return t("lib-api.knowledge_disabled");
   if (e.code === "kb_unavailable") return t("lib-api.knowledge_unavailable");
   if (e.code === "kb_read_only") return t("lib-api.knowledge_read_only");

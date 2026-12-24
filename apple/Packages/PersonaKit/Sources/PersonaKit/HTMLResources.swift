@@ -6,12 +6,14 @@ import Foundation
 /// left as they are, and so is a module script (`type="module"`): its own relative `import`s would resolve against a
 /// data: URL, so it loads from the page's address instead (`HTMLPageSite`, #38241). At most `maxFiles` files, each up to
 /// `maxFileBytes`, `maxTotalBytes` in all; what is past that, missing or unreadable stays a reference that does not load.
+/// With the page's scripts and network both on, only what its `HTMLReadScope` allows is read; the rest stays as written.
 public nonisolated enum HTMLResources {
     public static let maxFiles = 64
     public static let maxFileBytes = 8 << 20
     public static let maxTotalBytes = 24 << 20
 
-    /// Reads a file on the machine by its absolute path; nil when it is not there.
+    /// Reads a file on the machine by its path (absolute, or written from the home folder, `~/…`, for a page read with no
+    /// read scope and the home folder unknown); nil when it is not there.
     public typealias Fetch = @Sendable (String) async -> Data?
 
     public struct Result: Sendable, Equatable {
@@ -34,16 +36,10 @@ public nonisolated enum HTMLResources {
         tag.lowercased().hasPrefix("<script") && attribute("type", in: tag)?.trimmingCharacters(in: .whitespaces).lowercased() == "module"
     }
 
-    /// Where a relative reference points from the folder `dir` ("a/../b.png?v=1" → "dir/b.png").
+    /// Where a relative reference points from the folder `dir` ("a/../b.png?v=1" → "dir/b.png"), as
+    /// `HTMLReadScope.localPath` reads it; "" when it is no local file.
     public static func resolve(_ dir: String, _ ref: String) -> String {
-        var clean = ref.trimmingCharacters(in: .whitespaces)
-        if let cut = clean.firstIndex(where: { $0 == "?" || $0 == "#" }) { clean = String(clean[..<cut]) }
-        clean = clean.removingPercentEncoding ?? clean
-        var parts = dir.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
-        for seg in clean.split(separator: "/", omittingEmptySubsequences: true) {
-            if seg == ".." { if !parts.isEmpty { parts.removeLast() } } else if seg != "." { parts.append(String(seg)) }
-        }
-        return "/" + parts.joined(separator: "/")
+        HTMLReadScope.localPath(dir: HTMLReadScope.normalize(dir), ref: ref) ?? ""
     }
 
     public static func mime(_ path: String) -> String {
@@ -82,59 +78,80 @@ public nonisolated enum HTMLResources {
         }
     }
 
-    /// The page with its files beside it read in; `dir` is the page's folder on the machine.
-    public static func inline(_ html: String, dir: String, fetch: @escaping Fetch) async -> Result {
-        let reader = Reader(fetch: fetch)
+    /// The page with its files beside it read in; `dir` is the page's folder on the machine, and when it is nil or no
+    /// computer's absolute path nothing beside the page is read. `scope`: only the files it allows are read (scripts
+    /// and network both on); nil reads any file beside the page, as with either switch off, and then `dir` may also be
+    /// written from the home folder (`~/…`, `HTMLReadScope.unscopedPageFolder`), its files asked for as written.
+    public static func inline(_ html: String, dir: String?, scope: HTMLReadScope? = nil, fetch: @escaping Fetch) async -> Result {
+        let reader = Reader(fetch: fetch, scope: scope)
+        let unscoped = scope == nil
+        // As its computer writes it, or with no scope from the home folder (`~/…`); nil: nothing beside the page is read.
+        let dir = unscoped && dir.map(HTMLReadScope.fromHome) == true ? dir : HTMLReadScope.normalize(dir)
         var out = html
         // Style sheets first (a <link> becomes a <style> with its own references read in), then the attributes.
         for (tag, href) in matches(#"<link\b[^>]*>"#, in: out).compactMap({ t in attribute("href", in: t).map { (t, $0) } })
         where isRelative(href) && (attribute("rel", in: tag)?.lowercased().contains("stylesheet") ?? false) {
-            let path = resolve(dir, href)
-            guard let css = await reader.text(path) else { continue }
-            let sheet = await inlineCSS(css, dir: (path as NSString).deletingLastPathComponent, reader: reader, depth: 0)
+            guard let path = Self.path(dir, href, unscoped: unscoped), let css = await reader.text(path) else { continue }
+            let sheet = await inlineCSS(css, dir: Self.folder(path, unscoped: unscoped), unscoped: unscoped, reader: reader, depth: 0)
             out = out.replacingOccurrences(of: tag, with: "<style>\n" + sheet.replacingOccurrences(of: "</style", with: "<\\/style") + "\n</style>")
         }
         for (tag, src) in matches(#"<(?:img|script|source|audio|video|input)\b[^>]*>"#, in: out).compactMap({ t in attribute("src", in: t).map { (t, $0) } })
         where isRelative(src) && !isModule(tag) {
-            guard let url = await reader.dataURL(resolve(dir, src)) else { continue }
+            guard let path = Self.path(dir, src, unscoped: unscoped), let url = await reader.dataURL(path) else { continue }
             out = out.replacingOccurrences(of: tag, with: replaceAttribute("src", in: tag, with: url))
         }
         for block in matches(#"<style\b[^>]*>[\s\S]*?</style>"#, in: out) {
-            let sheet = await inlineCSS(block, dir: dir, reader: reader, depth: 0)
+            let sheet = await inlineCSS(block, dir: dir, unscoped: unscoped, reader: reader, depth: 0)
             if sheet != block { out = out.replacingOccurrences(of: block, with: sheet) }
         }
         return Result(html: out, loaded: await reader.loaded, missing: await reader.missing)
     }
 
+    /// Where `ref` points from `dir`: with a scope as the scope reads paths, with none also from the home folder (`~/…`).
+    private static func path(_ dir: String?, _ ref: String, unscoped: Bool) -> String? {
+        unscoped ? HTMLReadScope.unscopedPath(dir: dir, ref: ref) : HTMLReadScope.localPath(dir: dir, ref: ref)
+    }
+
+    /// The folder of a file read in, for the references it makes itself (a style sheet's `url()` and `@import`).
+    private static func folder(_ path: String, unscoped: Bool) -> String? {
+        unscoped ? HTMLReadScope.unscopedPageFolder(path, home: nil) : HTMLReadScope.pageFolder(path, home: nil)
+    }
+
     /// A style sheet's url(…) read in, its @import "x.css" put in its place (three levels deep at most).
-    private static func inlineCSS(_ css: String, dir: String, reader: Reader, depth: Int) async -> String {
+    private static func inlineCSS(_ css: String, dir: String?, unscoped: Bool, reader: Reader, depth: Int) async -> String {
         var out = css
         if depth < 3 {
             for (rule, ref) in groups(#"@import\s+(?:url\(\s*)?["']?([^"')\s;]+)["']?\s*\)?[^;]*;"#, in: out) where isRelative(ref) {
-                let path = resolve(dir, ref)
-                guard let sub = await reader.text(path) else { continue }
-                let inner = await inlineCSS(sub, dir: (path as NSString).deletingLastPathComponent, reader: reader, depth: depth + 1)
+                guard let path = Self.path(dir, ref, unscoped: unscoped), let sub = await reader.text(path) else { continue }
+                let inner = await inlineCSS(sub, dir: Self.folder(path, unscoped: unscoped), unscoped: unscoped, reader: reader, depth: depth + 1)
                 out = out.replacingOccurrences(of: rule, with: inner)
             }
         }
         for (whole, ref) in groups(#"url\(\s*["']?([^"')]+)["']?\s*\)"#, in: out) where isRelative(ref) {
-            guard let url = await reader.dataURL(resolve(dir, ref)) else { continue }
+            guard let path = Self.path(dir, ref, unscoped: unscoped), let url = await reader.dataURL(path) else { continue }
             out = out.replacingOccurrences(of: whole, with: "url(\"\(url)\")")
         }
         return out
     }
 
-    /// Reads each file once, within the limits.
+    /// Reads each file once, within the limits and the scope.
     private actor Reader {
         let fetch: Fetch
+        let scope: HTMLReadScope?
         var cache: [String: Data?] = [:]
+        /// Paths the scope does not allow: never read, counted missing once, outside the file budget.
+        var refused: Set<String> = []
         var total = 0
         var loaded = 0
         var missing = 0
-        init(fetch: @escaping Fetch) { self.fetch = fetch }
+        init(fetch: @escaping Fetch, scope: HTMLReadScope?) { self.fetch = fetch; self.scope = scope }
 
         func data(_ path: String) async -> Data? {
             if let hit = cache[path] { return hit }
+            if let scope, !scope.reads(path) {
+                if refused.insert(path).inserted { missing += 1 }
+                return nil
+            }
             guard cache.count < HTMLResources.maxFiles, total < HTMLResources.maxTotalBytes else {
                 missing += 1
                 return nil

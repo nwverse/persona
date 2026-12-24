@@ -39,6 +39,7 @@ import { refresh, reset } from "../lib/store";
 import { href } from "../lib/router";
 import type { Machine, Session } from "../lib/types";
 import { Toasts } from "../ui/atoms";
+import { Icon } from "../ui/icons";
 import { Sidebar, SidebarRail, useNavPages } from "./shell/navigation/Sidebar";
 import { SidebarNavVisibilityGroup } from "./settings/SidebarNavVisibility";
 
@@ -317,6 +318,25 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     const trigger = () => host.querySelector<HTMLButtonElement>("[data-sidebar-row-display-btn]")!;
     // a ⌄ on a filled square, so the heading's fold chevron stays hidden until the row is hovered
     expect(trigger().className).toContain("bg-field");
+    expect(trigger().className).toContain("bg-hover");
+    expect(trigger().className).toContain("border-line-strong");
+    expect(trigger().className).toContain("size-5");
+    expect(trigger().className).toContain("pointer-coarse:size-7");
+    expect(trigger().className).toContain("rounded-chip");
+    expect(trigger().className).toContain("touch-hit");
+
+    // chevron glyph matches sibling SectionAdd's 12px icon scale for crisp centering
+    const refBox = document.createElement("div");
+    const refRoot = createRoot(refBox);
+    act(() => refRoot.render(<Icon name="chevron" size={12} stroke={2} />));
+    const expectedSvg = refBox.querySelector("svg")!;
+    const actualSvg = trigger().querySelector("svg")!;
+    expect(actualSvg.innerHTML).toBe(expectedSvg.innerHTML);
+    expect(actualSvg.getAttribute("width")).toBe("12");
+    expect(actualSvg.getAttribute("height")).toBe("12");
+    expect(actualSvg.getAttribute("stroke-width")).toBe("2");
+    act(() => refRoot.unmount());
+
     const heading = trigger().closest(".group\\/sec")!.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
     expect(heading.querySelector("svg")!.getAttribute("class")).toContain("opacity-0");
     // folded, the chevron is the only way to see the section opens again: always drawn
@@ -376,7 +396,7 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
 
     expect(group().querySelector("[data-group-title]")?.textContent).toBe(t("sidebar-display.nav_header"));
     // every page has its check, on by default, and nothing to reset yet
-    expect(check("review-center").getAttribute("aria-checked")).toBe("true");
+    expect(check("routines").getAttribute("aria-checked")).toBe("true");
     expect(check(extKey).getAttribute("aria-checked")).toBe("true");
     expect(check(extKey).textContent).toContain("Demo Board");
     expect(resetButton()).toBeUndefined();
@@ -385,7 +405,7 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     const heading = [...group().querySelectorAll("h3")].find((h) => h.textContent === t("sidebar-display.extensions_group"))!;
     expect(heading).toBeDefined();
     expect(heading.compareDocumentPosition(check(extKey)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(heading.compareDocumentPosition(check("review-center")) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+    expect(heading.compareDocumentPosition(check("routines")) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
 
     // Settings is required: checked, disabled, says so, and a click changes nothing
     expect(check("settings").getAttribute("aria-checked")).toBe("true");
@@ -396,37 +416,37 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     expect(check("settings").getAttribute("aria-checked")).toBe("true");
     expect(localStorage.getItem(HIDDEN_NAV_PAGES_KEY)).toBeNull();
 
-    // External Reviews and the extension's page are under More by default
+    // Routines and the extension's page are under More by default
     act(() => moreFold()!.querySelector<HTMLButtonElement>(":scope > button[aria-expanded]")!.click());
     await flush();
-    expect(moreLinks()).toContain("/review-center");
+    expect(moreLinks()).toContain("/routines");
     expect(moreLinks()).toContain(extHref);
 
     // unchecking them in Settings takes them out of the sidebar at once
-    act(() => check("review-center").click());
+    act(() => check("routines").click());
     act(() => check(extKey).click());
     await flush();
-    expect(check("review-center").getAttribute("aria-checked")).toBe("false");
+    expect(check("routines").getAttribute("aria-checked")).toBe("false");
     expect(check(extKey).getAttribute("aria-checked")).toBe("false");
-    expect(moreLinks()).not.toContain("/review-center");
+    expect(moreLinks()).not.toContain("/routines");
     expect(moreLinks()).not.toContain(extHref);
     // ⌘K Quick Search and direct routes still have them
-    expect(latestNav!.all.some((p) => p.k === "review-center")).toBe(true);
+    expect(latestNav!.all.some((p) => p.k === "routines")).toBe(true);
     expect(latestNav!.all.some((p) => p.k === extKey)).toBe(true);
     // the same browser storage as before the move
-    expect(localStorage.getItem(HIDDEN_NAV_PAGES_KEY)).toContain("review-center");
+    expect(localStorage.getItem(HIDDEN_NAV_PAGES_KEY)).toContain("routines");
     expect(localStorage.getItem(HIDDEN_NAV_PAGES_KEY)).toContain(extKey);
     expect(resetButton()).toBeDefined();
 
     // with Settings moved to the list and the rest of More hidden, More goes away
     act(() => setPageShown("settings", true));
     await flush();
-    for (const k of ["routines", "kb", "machines"]) act(() => check(k).click());
+    for (const k of ["kb", "machines"]) act(() => check(k).click());
     await flush();
     expect(moreFold()).toBeNull();
 
     // checking one again brings More back
-    act(() => check("review-center").click());
+    act(() => check("routines").click());
     await flush();
     expect(moreFold()).not.toBeNull();
 

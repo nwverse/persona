@@ -3,6 +3,7 @@
 import { act, Suspense } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../../i18n";
 import { collaborationRoleSlug, rolePipelineStageID, type RolePipelineSummary } from "../../lib/task-core-wire";
 import type { Todo } from "../../lib/todos";
 
@@ -499,6 +500,25 @@ describe("Blind-spot fixes", () => {
     expect(ids).not.toContain("t-other");
   });
 
+  it("takes All tasks in an ordinary conversation's panel to that conversation's tasks, and the main chat's to every task (#32798)", () => {
+    history.replaceState(null, "", "/");
+    Object.assign(getState(), {
+      todos: [
+        makeTodo("t-origin", "Origin pipeline", makeSummary({ current: 0 }), { origin: "conv-side" }),
+        makeTodo("t-second", "Second pipeline", makeSummary({ current: 1 }), { origin: "conv-side" }),
+      ],
+    });
+    const allTasks = () => [...host.querySelectorAll<HTMLButtonElement>('[data-pipeline-dock-panel="multi"] button')]
+      .find((button) => button.textContent?.includes(t("role-pipeline.dock_all_tasks")))!;
+    renderDock({ mode: "panel", conversation: "conv-side", isMain: false, open: true });
+    act(() => allTasks().click());
+    expect(location.pathname + location.search).toBe("/todos?view=list&conversation=conv-side&manager=assistant");
+    renderDock({ mode: "panel", conversation: "conv-main", isMain: true, open: true });
+    act(() => allTasks().click());
+    expect(location.pathname + location.search).toBe("/todos?view=list");
+    history.replaceState(null, "", "/");
+  });
+
   it("keeps MainPipelineDock pipeline-only while AssistantTrayContents running tray shows mixed tasks with accurate pulse count", async () => {
     const normalTodo = makeTodo("t-normal", "Update API error docs", undefined, {
       origin: "conv-side",
@@ -667,6 +687,36 @@ describe("Blocked pipeline projection", () => {
     expect(host.textContent).not.toContain("需要你决定");
     expect(host.querySelector('[data-dock-stage="1"]')?.textContent).toContain("!");
     expect(host.querySelector("[data-pipeline-dock-panel='single']")?.textContent).toContain("编排受阻");
+    expect(host.querySelector('[data-testid="pipeline-dock-swap"]')).toBeNull();
+    expect(host.querySelector('[data-testid="pipeline-dock-cancel"]')).not.toBeNull();
+    const resumeBtn = host.querySelector<HTMLButtonElement>('[data-testid="pipeline-dock-resume"]');
+    expect(resumeBtn?.textContent).toContain("重试当前阶段");
+  });
+
+  it("offers continue-rework and cancel on rework-exhausted blocked dock cards and calls resume/cancel APIs", async () => {
+    const pipeline = { todo_id: "t-exhausted", state: "running", stages: [], max_rework_rounds: 2, current: 0, rework_rounds: 2, created_at: "", updated_at: "" };
+    const blockedTodo = makeTodo("t-exhausted", "Exhausted pipeline", makeSummary({
+      state: "needs_user", effective_state: "blocked", current: 1, rework_rounds: 2, max_rework_rounds: 2,
+      last_finding: "阻塞 1 | 修复边界检查",
+      stages: [
+        { id: rolePipelineStageID("implement"), kind: "implement", role: collaborationRoleSlug("@dev"), done: true },
+        { id: rolePipelineStageID("review"), kind: "review", role: collaborationRoleSlug("@core"), current: true },
+      ],
+    }));
+    api.mockImplementation(async (path: string) => (path === "/todos" ? { todos: [blockedTodo] } : { pipeline }));
+    Object.assign(getState(), { todos: [blockedTodo] });
+    renderDock({ mode: "panel", open: true });
+    expect(host.querySelector('[data-testid="pipeline-dock-swap"]')).toBeNull();
+    const resumeBtn = host.querySelector<HTMLButtonElement>('[data-testid="pipeline-dock-resume"]');
+    expect(resumeBtn?.textContent).toContain("继续返工");
+    await act(async () => { resumeBtn!.click(); });
+    expect(api).toHaveBeenCalledWith("/tasks/t-exhausted/pipeline/resume", expect.objectContaining({ method: "POST" }));
+
+    renderDock({ mode: "panel", open: true });
+    const cancelBtn = host.querySelector<HTMLButtonElement>('[data-testid="pipeline-dock-cancel"]');
+    expect(cancelBtn).not.toBeNull();
+    await act(async () => { cancelBtn!.click(); });
+    expect(api).toHaveBeenCalledWith("/tasks/t-exhausted/pipeline/cancel", expect.objectContaining({ method: "POST" }));
   });
 
   it("does not count blocked pipelines as needs-you in the multi-pipeline capsule", () => {

@@ -30,6 +30,7 @@ func globalAgentBuckets() []assistantwire.UIPlacementBucket {
 				web("core/agents.row-open-spatial", more),
 				web("core/agents.row-open-split", more),
 				hostedPlacement("core/agents.row-pin", more, "web", "android", "harmony", "ios"),
+				web("core/agents.row-select", hidden),
 				hostedPlacement("core/agents.row-rename", more, "web", "android", "harmony", "ios"),
 				hostedPlacement("core/agents.row-mute", more, "web", "android", "harmony", "ios"),
 				hostedPlacement("core/agents.row-hand-off", more, "web", "android", "ios"),
@@ -78,6 +79,19 @@ func globalAgentBuckets() []assistantwire.UIPlacementBucket {
 				hostedPlacement("core/agents.board-pin", more, "web", "android"),
 				hostedPlacement("core/agents.board-rename", more, "web", "android"),
 				hostedPlacement("core/agents.board-reorder", more, "web", "android"),
+			},
+		},
+		{
+			Scope: "global", RegionID: "core/agents.launch-bar",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/agents.launch-machine", pinned),
+				web("core/agents.launch-workspace", pinned),
+				web("core/agents.launch-empty-start", pinned),
+				web("core/agents.launch-recent-setups", pinned),
+				web("core/agents.launch-worktree", more),
+				web("core/agents.launch-compare-runs", more),
+				web("core/agents.launch-project-document", more),
+				web("core/agents.launch-engine-host", more),
 			},
 		},
 	}

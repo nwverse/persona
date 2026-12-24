@@ -155,10 +155,11 @@ Extraction is meant to reduce the root package's coupling, not to scatter it int
   it also edits the ceiling. The ceilings are the measured counts on `main` when the guards landed:
   `internal/assistant` 344 and `internal/hub` 31. Wave 10 re-based the `internal/node` guard from raw direct children
   (the W8-0 line of 49) to **canonical device domain groups**: the same group is recognized at its legacy top-level
-  root and at its new `internal/node/<group>` home: `internal/node/hooks`, `internal/node/execpolicy` and
-  `internal/node/larkgate` have moved, while `internal/agentexec`, `internal/sessionexec` and
-  `internal/machineops` still use their legacy roots during the hybrid window, so the W10-1/W10-2 relocation
-  counts once (ceiling 55 at W10-1a0). A coarse
+  root and at its new `internal/node/<group>` home: `internal/node/hooks`, `internal/node/execpolicy`,
+  `internal/node/larkgate`, `internal/node/machineops`, `internal/node/sessionexec` and
+  `internal/node/agentexec` have moved, completing the W10-2 relocation of all eight legacy
+  device-plane roots; W10-1/W10-2 counting keeps a former root and its destination in one group
+  (ceiling 55 at W10-1a0). A coarse
   domain package is allowed only when it folds at least as many fragmented children; a convergence that lowers the
   count is what lowers the ceiling.
 - **Boundaries follow cohesion and ownership, not a size cap.** Split a subpackage only when it forms a clear bounded

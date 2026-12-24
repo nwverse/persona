@@ -32,6 +32,9 @@ func sotaCatalog(ctx context.Context, snapshot toolSnapshot, scene toolfold.Scen
 	for _, tool := range catalog.meta {
 		catalog.reserved += definitionSize(tool)
 	}
+	if snapshot.CodeMode {
+		catalog.reserved += definitionSize(codeExecToolDef())
+	}
 	hints := make(map[string]assistantwire.SOTALoadingHint, len(loading))
 	for _, hint := range loading {
 		hints[hint.Name] = hint
@@ -91,24 +94,30 @@ func (s toolSnapshot) withPromotion(clientBytes int, requested []string, startup
 	if plan.HasMeta() {
 		s.Tools = append(s.Tools, s.SOTA.meta...)
 	}
+	if s.CodeMode {
+		s.Tools = append(s.Tools, codeExecToolDef())
+		folded = append(folded, codeExecEntry())
+	}
 	// The compatibility envelope remains valid for promoted entries, as a peer
 	// might receive search results but never issue a fresh tools/list.
 	s.Fold = newFoldState(folded, core)
 	return s
 }
 
-func stageFoldPromotion(ctx context.Context, snap toolSnapshot, query string, names []string, limit int, render func([]string) map[string]any) bool {
+func stageFoldPromotion(ctx context.Context, snap toolSnapshot, searched *foldState, query string, names []string, limit int, compact bool, render func([]string) map[string]any) bool {
 	stage, _ := ctx.Value(sotaPromotionKey{}).(func(sotaPromotion))
 	if stage == nil || snap.SOTA == nil || snap.Session == "" || len(names) == 0 && strings.TrimSpace(query) == "" ||
 		sotaState(ctx).keepsListStatic() {
 		return false
 	}
 	// Search may return another result later, but only the current expansion is
-	// advertised. The fallback remains valid for an older or slower client.
-	matches := toolfold.SearchCompact(snap.Fold.entries, query, names, limit)
-	requested := make([]string, 0, len(matches))
-	for _, entry := range matches {
-		requested = append(requested, entry.Name())
+	// advertised. The fallback remains valid for an older or slower client. Only
+	// folded entries returned by the reply are promoted: direct core hits share
+	// its limit and byte budget, and a core-only or empty reply must leave an
+	// earlier expansion untouched.
+	requested := foldSearchPromotionCandidates(searched, query, names, limit, compact)
+	if len(requested) == 0 {
+		return false
 	}
 	// A cancelled search must leave the visible list and any earlier expansion intact.
 	stage(sotaPromotion{source: snap, requested: requested, render: render})

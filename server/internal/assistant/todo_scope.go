@@ -3,13 +3,15 @@ package assistant
 import (
 	"context"
 	"errors"
-	"maps"
 	"net/http"
 	"slices"
-	"strconv"
+	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/routes"
 	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/timelinewire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -27,7 +29,7 @@ import (
 // events wait, its routes answer 503 to be tried again and the list leaves it out marked partial, so an extension that
 // mirrors the to-dos does not take it for one deleted (#12216); a store that cannot tell answers 503. A to-do is
 // hidden with any of its steps, whose asks and line its row's view carries, and with any to-do on its brief, whose log
-// and lineage its row carries, so every row an extension is shown is a device's, byte for byte; the list's counts are
+// and lineage its row carries, so every row an extension is shown is a device's but for what forExtension leaves out; the list's counts are
 // a device's. Nor can an extension take a run in the space, or one off a to-do it is not shown, onto one of its own
 // (todoTakeRefused), and what told a to-do's history stays: a link keeps a directory in the space
 // (writeTodoAgentLink), and a space's unlink, move or void releases such a link rather than delete it, in the same
@@ -52,10 +54,6 @@ const todoTakeRetrySeconds = 2
 
 // todoTakeOfflineRetrySeconds is the Retry-After of an extension's take of a run on a computer that is off now.
 const todoTakeOfflineRetrySeconds = 60
-
-// todoUntoldRetrySeconds is the Retry-After of an extension's route of a to-do it cannot be told about yet: what waits
-// for its verdict is judged again after 30 seconds (todoChangedFlush).
-const todoUntoldRetrySeconds = 30
 
 // todoEvidence is what of one to-do todosHidden decides by, copied under the to-dos' lock.
 type todoEvidence struct {
@@ -134,7 +132,18 @@ func (s *Service) todoVerdicts(ctx context.Context, ids []string, gone map[strin
 // history (todoFeedConversations): a store-wide failure, which leaves every to-do it would have read on todoUntold
 // rather than one to-do's (#12216).
 func (s *Service) todoVerdictsRead(ctx context.Context, ids []string, gone map[string]Todo, read map[[2]string]proto.Session) (map[string]todoVerdict, error) {
-	return s.todoVerdictsReadFor(ctx, ids, gone, read, func(p TrackPolicy) bool { return p.HideFromExtensions })
+	v, err := s.todoVerdictsReadFor(ctx, ids, gone, read, func(p TrackPolicy) bool { return p.HideFromExtensions })
+	judge(ctx, ids, v)
+	return v, err
+}
+
+// judge keeps the verdicts on ids for the answer to ctx's request (extensionNames).
+func judge(ctx context.Context, ids []string, verdicts map[string]todoVerdict) {
+	for _, id := range ids {
+		if v, decided := verdicts[id]; decided {
+			taskview.Judge(ctx, id, v == todoShown)
+		}
+	}
 }
 
 // todoVerdictsFor is todoVerdicts parameterized by the track-policy predicate blocked (HideFromExtensions for extension
@@ -151,45 +160,11 @@ func (s *Service) todoVerdictsReadFor(ctx context.Context, ids []string, gone ma
 }
 
 func (s *Service) todoVerdictsWithCopies(ctx context.Context, ids []string, gone, copied map[string]Todo, read map[[2]string]proto.Session, blocked func(TrackPolicy) bool) (map[string]todoVerdict, error) {
-	briefs := s.briefLinksNow()
 	asked := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		asked[id] = true
 	}
-	// The to-dos to decide: those asked about, and to each its steps and the to-dos on its brief, until none is new.
-	ev := map[string]*todoEvidence{} // nil: one not kept
-	steps := map[string][]string{}   // by the to-do they are steps of
-	s.todos.mu.RLock()
-	for id, t := range s.todos.todos {
-		if t.PartOf != "" {
-			steps[t.PartOf] = append(steps[t.PartOf], id)
-		}
-	}
-	for queue := slices.Clone(ids); len(queue) > 0; queue = queue[1:] {
-		id := queue[0]
-		if _, ok := ev[id]; ok {
-			continue
-		}
-		if t, ok := s.todos.todos[id]; ok {
-			ev[id] = evidenceOf(t)
-		} else if t, ok := gone[id]; ok {
-			ev[id] = evidenceOf(&t)
-		} else {
-			ev[id] = nil
-			continue
-		}
-		if cp, ok := copied[id]; ok {
-			mergeEvidence(ev[id], &cp)
-		}
-		if cs := briefs.Convs[briefs.Of[id]]; len(cs) > 0 {
-			ev[id].conversations = append(ev[id].conversations, cs...)
-		}
-		queue = append(queue, steps[id]...)
-		for mate := range briefs.On[briefs.Of[id]] {
-			queue = append(queue, mate)
-		}
-	}
-	s.todos.mu.RUnlock()
+	ev, kin := s.todoEvidenceNow(ids, gone, copied)
 	decided := make([]string, 0, len(ev))
 	for id := range ev {
 		decided = append(decided, id)
@@ -299,27 +274,108 @@ func (s *Service) todoVerdictsWithCopies(ctx context.Context, ids []string, gone
 	}
 
 	// A to-do is hidden with its steps and the to-dos on its brief, as each of them is.
-	verdicts := maps.Clone(own)
-	for changed := true; changed; {
-		changed = false
-		for _, id := range decided {
-			if ev[id] == nil {
-				continue
-			}
-			v := verdicts[id]
-			for _, c := range steps[id] {
-				v = max(v, verdicts[c])
-			}
-			for mate := range briefs.On[briefs.Of[id]] {
-				v = max(v, verdicts[mate])
-			}
-			if v != verdicts[id] {
-				verdicts[id], changed = v, true
-			}
+	return fleetinventory.WithKin(decided, own, kin), storeErr
+}
+
+// todoEvidenceNow is the evidence of the to-dos to decide: ids, and to each its steps and the to-dos on its brief (kin), until
+// none is new. nil is one not kept.
+func (s *Service) todoEvidenceNow(ids []string, gone, copied map[string]Todo) (ev map[string]*todoEvidence, kin func(id string, each func(string))) {
+	briefs := s.briefLinksNow()
+	ev = map[string]*todoEvidence{}
+	var steps map[string][]string // by the to-do they are steps of
+	kin = func(id string, each func(string)) {
+		if ev[id] == nil {
+			return
+		}
+		for _, c := range steps[id] {
+			each(c)
+		}
+		for mate := range briefs.On[briefs.Of[id]] {
+			each(mate)
 		}
 	}
-	return verdicts, storeErr
+	s.todos.mu.RLock()
+	defer s.todos.mu.RUnlock()
+	steps = fleetinventory.Steps(s.todos.todos, gone, func(t *Todo) string { return t.PartOf }, func(t Todo) string { return t.PartOf })
+	for queue := slices.Clone(ids); len(queue) > 0; queue = queue[1:] {
+		id := queue[0]
+		if _, ok := ev[id]; ok {
+			continue
+		}
+		if t, ok := s.todos.todos[id]; ok {
+			ev[id] = evidenceOf(t)
+		} else if t, ok := gone[id]; ok {
+			ev[id] = evidenceOf(&t)
+		} else {
+			ev[id] = nil
+			continue
+		}
+		if cp, ok := copied[id]; ok {
+			mergeEvidence(ev[id], &cp)
+		}
+		ev[id].conversations = append(ev[id].conversations, briefs.Convs[briefs.Of[id]]...)
+		kin(id, func(k string) { queue = append(queue, k) })
+	}
+	return ev, kin
 }
+
+// toldHost is what the book of the to-dos extensions may be told of by name on sessions and cards asks (fleetinventory.ToldBook).
+type toldHost struct{ s *Service }
+
+func (h toldHost) Evidence(ids []string, e *fleetinventory.ToldEvidence) {
+	ev, kin := h.s.todoEvidenceNow(ids, nil, nil)
+	for id, t := range ev {
+		if t == nil {
+			continue
+		}
+		e.Todo(id, t.open, t.conversations, kin)
+		for _, a := range t.links {
+			e.Run(id, h.s.canonical(a.MachineID), a.SessionID, identity.SpaceAt(a.Cwd), a.Cwd != "", a.active())
+		}
+	}
+}
+
+func (h toldHost) Dirs(sessions map[string]bool) map[string][]string {
+	return h.s.sessionRuns(sessions).Spaces()
+}
+
+func (h toldHost) History(ctx context.Context, ids []string) (map[string][]string, error) {
+	return h.s.todoFeedConversations(ctx, ids)
+}
+
+func (h toldHost) Judge(ctx context.Context, ids []string) map[string]bool {
+	return fleetinventory.Shown(ids, h.s.todoVerdicts(ctx, ids, nil, nil), todoShown, todoUntold)
+}
+
+func (h toldHost) ShownSpaces(ctx context.Context) (map[string]bool, bool) {
+	shown := fleetinventory.ShownSpaces(h.s.tracks(ctx), func(e trackEntry) (string, bool) { return e.Slug, !e.policy().HideFromExtensions })
+	r := &h.s.trackReg
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return shown, r.list != nil // it keeps none when the store cannot be read
+}
+
+func (h toldHost) Cards(machine string) []string {
+	f := &h.s.fleet
+	f.mu.Lock()
+	cards := fleetinventory.CardsOn(machine, f.interactions, func(p *pending) proto.Interaction { return p.ix })
+	f.mu.Unlock()
+	return fleetinventory.CardTodos(cards, h.s.sessionRuns)
+}
+
+func (h toldHost) Retell(machine string) {
+	f := &h.s.fleet
+	f.sentMu.Lock()
+	whole := f.sent.TellAgain(machine, f.told.Again(h, machine), h.s.hello(h.Context()).TodosTold, h.s.hub.Tell)
+	f.sentMu.Unlock()
+	if whole {
+		h.s.publishSessions(machine)
+	}
+}
+
+func (h toldHost) Context() context.Context { return h.s.runCtx() }
+
+func (h toldHost) Later(d time.Duration, f func()) { h.s.tevents.later(d, f) }
 
 // unshownConversations are those of conversations (a to-do's origin, supervisor or history; "" the assistant's own)
 // that are of a space hidden from extensions (true) or whose space cannot be told (false), as conversationSpaces tells
@@ -354,21 +410,9 @@ func (s *Service) todoFeedConversations(ctx context.Context, ids []string) (map[
 		}
 		return fc.FeedConversations(ctx, ids, kinds)
 	}
-	want := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		want[id] = true
-	}
-	out := map[string][]string{}
 	s.tasks.mu.Lock()
-	for _, list := range s.tasks.feed {
-		for _, it := range list {
-			if want[it.Ref] && slices.Contains(kinds, it.Kind) && !slices.Contains(out[it.Ref], it.Conversation) {
-				out[it.Ref] = append(out[it.Ref], it.Conversation)
-			}
-		}
-	}
-	s.tasks.mu.Unlock()
-	return out, nil
+	defer s.tasks.mu.Unlock()
+	return feedwindow.ConversationsAbout(s.tasks.feed, ids, kinds), nil
 }
 
 // extensionRows are the rows of list (GET /api/v1/todos, p its projection) an extension's token is shown: those of
@@ -386,7 +430,7 @@ func (s *Service) extensionRows(ctx context.Context, list []listedTodo, p todoPr
 	for i := range list {
 		ids[i] = list[i].ID
 	}
-	verdicts, storeErr := s.todoVerdictsReadFor(ctx, ids, nil, read, func(p TrackPolicy) bool { return p.HideFromExtensions })
+	verdicts, storeErr := s.todoVerdictsRead(ctx, ids, nil, read)
 	out := make([]listedTodo, 0, len(list))
 	for _, t := range list {
 		switch v, decided := verdicts[t.ID]; {
@@ -394,14 +438,7 @@ func (s *Service) extensionRows(ctx context.Context, list []listedTodo, p todoPr
 		case v == todoUntold:
 			partial = true
 		default:
-			t.DecisionLater = nil
-			t.EffectiveDirectionID, t.EffectiveDirectionName = "", "" // extensions never receive the owner's direction topology
-			if t.Ask != nil {
-				ask := *t.Ask            // copy: Ask is a pointer into the shared read snapshot
-				ask.AskConversation = "" // web-only home hint; extensions keep the ask itself, not the owner's session id
-				t.Ask = &ask
-			}
-			out = append(out, t)
+			out = append(out, t.forExtension())
 		}
 	}
 	if partial && storeErr != nil {
@@ -410,48 +447,68 @@ func (s *Service) extensionRows(ctx context.Context, list []listedTodo, p todoPr
 	return out, partial, nil
 }
 
-// writeTodoScopeRefusal writes an extension's refusal for a non-shown to-do verdict and reports whether it wrote one.
-func writeTodoScopeRefusal(w http.ResponseWriter, v todoVerdict, decided bool, storeErr error) bool {
-	return writeTaskSubjectRefusal(w, v, decided, storeErr, "todo_not_found", i18n.Err("assistant-todos.not_found"))
+// forExtension is row t as an extension's token is shown it: without the owner's deferral and direction topology. What it
+// names of other to-dos is left out of the finished answer (serveTold).
+func (t listedTodo) forExtension() listedTodo {
+	t.DecisionLater, t.EffectiveDirectionID, t.EffectiveDirectionName = nil, "", ""
+	if t.Ask != nil {
+		ask := *t.Ask            // copy: Ask is a pointer into the shared read snapshot
+		ask.AskConversation = "" // web-only home hint; extensions keep the ask itself, not the owner's session id
+		t.Ask = &ask
+	}
+	return t
 }
 
-func writeTaskSubjectRefusal(w http.ResponseWriter, v todoVerdict, decided bool, storeErr error, missingCode string, missing error) bool {
-	switch {
-	case !decided || v == todoHidden:
-		apierr.WriteCode(w, http.StatusNotFound, missingCode, missing)
-		return true
-	case v == todoShown:
-		return false
-	case storeErr != nil:
-		apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
-		return true
-	default:
-		writeTodoUntold(w)
-		return true
+// serveTold serves r with next. An answer to an extension's token, and a chat's feed to a read-only device, names no to-do
+// the reader is not shown (routes.Unnamed). The files the owner keeps are read as they are: a reader writes them back.
+func (s *Service) serveTold(w http.ResponseWriter, r *http.Request, next http.HandlerFunc) {
+	path, role := strings.TrimPrefix(r.URL.Path, "/api/v1/"), r.Header.Get(RoleHeader)
+	r = s.extensionReaderRequest(r)
+	if role != roleExtension && (role != "readonly" || !strings.HasSuffix(path, "/feed")) ||
+		strings.HasPrefix(path, "kb") || strings.HasPrefix(path, "assistant/tracks/") {
+		next(w, r)
+		return
 	}
+	routes.Unnamed(w, r, next, func(ctx context.Context, subject, tokens []string) taskview.Names {
+		names := s.extensionNames(ctx, subject, tokens)
+		if strings.HasPrefix(path, "inbox") {
+			return names.Quoting()
+		}
+		return names
+	})
 }
 
-func writeTodoUntold(w http.ResponseWriter) {
-	w.Header().Set("Retry-After", strconv.Itoa(todoUntoldRetrySeconds))
-	apierr.WriteCode(w, http.StatusServiceUnavailable, "todo_not_told_yet", i18n.Err("assistant-todos.not_told_yet"))
+// toldEvent is params, those of an event about a to-do extensions are shown, without the name of one they are not.
+func (s *Service) toldEvent(params any) any {
+	ctx, cancel := context.WithTimeout(s.runCtx(), todoNoticeTimeout)
+	defer cancel()
+	return taskview.Told(params, func(tokens []string) taskview.Names { return s.extensionNames(ctx, nil, tokens) })
 }
 
-func sessionsReadMap(sessions []proto.Session) map[[2]string]proto.Session {
-	if len(sessions) == 0 {
-		return nil
-	}
-	read := make(map[[2]string]proto.Session, len(sessions))
-	for _, c := range sessions {
-		read[[2]string{c.MachineID, c.SessionID}] = c
-	}
-	return read
+// extensionNames are the Names of an extension's token for an answer about the to-dos subject, whose words tokens may
+// be ids of to-dos.
+func (s *Service) extensionNames(ctx context.Context, subject, tokens []string) taskview.Names {
+	_ = s.ensureTodosLoaded(ctx) // when they cannot be read, none is known to be shown
+	return taskview.NamesFor(ctx, subject, tokens, func(id string) (title string, record any, kept bool) {
+		t, kept := s.todoNow(id)
+		return t.Title, t, kept || s.todos.deleted.Untold(id)
+	}, func(ids []string) map[string]bool { return s.todosHidden(ctx, ids, nil) }, i18n.T(s.lang(ctx), "assistant-tasks.linked_task"))
+}
+
+// todoRefusal and taskRefusal answer an extension's request about a to-do it is not shown, or not told about yet.
+func todoRefusal() routes.Refusal {
+	return routes.NewRefusal("todo_not_found", i18n.Err("assistant-todos.not_found"), errTodosUnavailable)
+}
+
+func taskRefusal() routes.Refusal {
+	return routes.NewRefusal(assistantwire.CodeTaskNotFound, i18n.Err("assistant-task_reads.not_found"), errTodosUnavailable)
 }
 
 // extensionTodoAllowed judges to-do id (including copied, if already copied for a response) for an extension caller,
 // writing the refusal (404 todo_not_found, 503 todo_not_told_yet, or 503 store error) when it is not todoShown.
 func (s *Service) extensionTodoAllowed(ctx context.Context, w http.ResponseWriter, id string, copied *Todo, read map[[2]string]proto.Session) bool {
 	v, decided, storeErr := s.extensionTodoVerdict(ctx, id, copied, read)
-	return !writeTodoScopeRefusal(w, v, decided, storeErr)
+	return !todoRefusal().Refuse(w, !decided || v == todoHidden, v == todoUntold, storeErr)
 }
 
 func (s *Service) extensionTodoVerdict(ctx context.Context, id string, copied *Todo, read map[[2]string]proto.Session) (todoVerdict, bool, error) {
@@ -460,6 +517,7 @@ func (s *Service) extensionTodoVerdict(ctx context.Context, id string, copied *T
 		copies = map[string]Todo{id: *copied}
 	}
 	verdicts, storeErr := s.todoVerdictsWithCopies(ctx, []string{id}, nil, copies, read, func(p TrackPolicy) bool { return p.HideFromExtensions })
+	judge(ctx, []string{id}, verdicts)
 	v, decided := verdicts[id]
 	return v, decided, storeErr
 }

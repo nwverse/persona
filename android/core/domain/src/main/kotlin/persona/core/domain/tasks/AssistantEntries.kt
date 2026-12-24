@@ -112,6 +112,14 @@ fun Todo.awaitsDecision(now: Long): Boolean {
     return openAsk != null || supervision?.state == "needs_user" || supervision?.state == "user_check"
 }
 
+/** A decision held for the next briefing (`ask.for_briefing`): listed in To-dos and the briefing, never a conversation Needs you row. Once the hub sends a view, `owner_decides` means the hold ended (for example at the Can wait SLA). */
+fun Todo.heldForBriefing(): Boolean {
+    if (isDone || isCancelled) return false
+    val ask = openAsk ?: return false
+    if (ask.outcome != "decide" || !ask.forBriefing) return false
+    return view?.reason != TodoReason.OwnerDecides
+}
+
 /** Nothing of the task runs or asks (the web's `awaitsReview` statuses). */
 private val RESTING = setOf(TriageStatus.FollowUp, TriageStatus.Unread, TriageStatus.NotStarted)
 
@@ -234,6 +242,16 @@ private fun Todo.entryRank(status: TriageStatus): Int {
     }
 }
 
+/** Whether [this] belongs in [conversation]'s tray: its origin, its current supervisor, or its direction. */
+internal fun Todo.belongsToConversation(conversation: String, everyTodo: Boolean = false): Boolean {
+    if (everyTodo) return true
+    if (conversation.isEmpty()) return false
+    return origin == conversation ||
+        supervision?.supervisor == conversation ||
+        effectiveDirectionId == conversation ||
+        directionId == conversation
+}
+
 fun assistantEntries(
     conversation: String, main: String?, todos: List<Todo>, sessions: List<Session>, interactions: List<Interaction>,
     plans: Collection<TaskPlan>, feed: List<FeedItem>, now: Long, restored: Map<String, Long> = emptyMap(),
@@ -260,8 +278,8 @@ fun assistantEntries(
     val byTodo = todos.associateBy { it.id }
     // failed starts whose work finished in a related to-do: closed, as the To-dos page has them (#3713)
     val superseded = supersededFailedStarts(todos)
-    // the main conversation watches every task (docs/assistant/unified-entry.md); another one the tasks it dispatched or supervises
-    val listed = todos.filter { isMain || it.origin == conversation || it.supervision?.supervisor == conversation }
+    // the main conversation watches every task (docs/assistant/unified-entry.md); another one the tasks it dispatched, supervises, or owns as a direction
+    val listed = todos.filter { it.belongsToConversation(conversation, isMain) }
     // One home per request: prefer the task the hub ties the session to, else the first current task listing it.
     // Other tasks neither repeat its cards nor wait on the user for them (web `assistantEntries`, #7531).
     val listing = mutableMapOf<SessionKey, MutableSet<String>>()
@@ -285,6 +303,13 @@ fun assistantEntries(
             activeSubtaskStatus(todo.id, todos, lookup, now, pendingCards) ?: rawStatus
         } else rawStatus
         val asks = own.flatMap { asksOf[GroupKeys.rawKey(it.key)].orEmpty() }
+        // A decision held for the briefing stays in To-dos and the briefing; a live Agent card or running
+        // Agent still keeps its conversation entry (the held decision's own pending row is dropped below).
+        val briefingHeld = todo.heldForBriefing() && asks.isEmpty() && todo.hold?.unblock != HoldUnblock.User
+        if (briefingHeld && !todo.runsLive(status, lookup)) {
+            folded += active.map { it.key }
+            continue
+        }
         val placed = todo.triage(lookup, now, restored[todo.id] ?: 0L, superseded = todo.id in superseded, pendingCards = pendingCards)
         val supervisorHandling = ownTodo.isSupervisorHandling(status, pendingCards)
         val bucket = when {
@@ -293,9 +318,9 @@ fun assistantEntries(
             else -> TodoBucket.Closed
         }
         // a failed start carries done_at (the hub ends it), yet it is the user's to retry while its bucket says open
-        val waits = if (status == TriageStatus.Failed) bucket == TodoBucket.Open
+        val waits = if (briefingHeld) false else if (status == TriageStatus.Failed) bucket == TodoBucket.Open
             else !todo.isDone && (status == TriageStatus.NeedsYou || status == TriageStatus.Interrupted)
-        val decision = todo.awaitsDecision(now)
+        val decision = todo.awaitsDecision(now) && !briefingHeld
         val deliveryApproval = todo.hold?.unblock == HoldUnblock.User
         when {
             asks.isNotEmpty() -> asking += NeedsYouEntry.Task(todo, status, asks)

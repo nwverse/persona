@@ -96,7 +96,7 @@ import {
   AGENTS_LAUNCH_PROJECT_DOCUMENT,
   AGENTS_LAUNCH_WORKSPACE,
   AGENTS_LAUNCH_WORKTREE,
-  DEFAULT_LAUNCH_BAR_LAYOUT,
+  projectAgentsLaunchBar,
   type AgentsLaunchBarControlID,
 } from "./launch-bar-layout";
 import { MachineRecommendationStrip, MachineSelector, type MachineChipOption } from "./MachinePopover";
@@ -398,7 +398,7 @@ export function StagedNewAgentPage({
   const placements = usePublicUIPlacements();
   const compact = useMedia(PHONE);
   const formFactor: UIPlacementFormFactor = compact ? "compact" : "regular";
-  const launchBar = DEFAULT_LAUNCH_BAR_LAYOUT;
+  const launchBar = useMemo(() => projectAgentsLaunchBar(placements, formFactor), [placements, formFactor]);
   const composerPlan = useMemo(() => resolveComposerLayout(placements, formFactor, "standalone"), [placements, formFactor]);
 
   // Auto-grow composer textarea smoothly up to 220px.
@@ -1352,10 +1352,7 @@ export function StagedNewAgentPage({
   const activeAutoSummary = formatRecommendationSummary(activeAutoRec);
   const selectedRec = dispatchRecs?.find((r) => r.machine_id === mid);
   const selectedRecSummary = formatRecommendationSummary(selectedRec);
-  const showMachineRecommendation = Boolean(
-    !(workspace && !workspacePicked)
-    && (dispatchState.status === "loading" || dispatchState.status === "error" || dispatchData !== null),
-  );
+  const showMachineRecommendation = !(workspace && !workspacePicked);
 
   const clearSentPrompt = (revision: number) => {
     if (promptRevision.current !== revision) return;
@@ -1535,11 +1532,18 @@ export function StagedNewAgentPage({
   const showQuickEmptyStart = !hasComposerContent && !needsFirst && !startBlocker && runCount === 1;
   const hasStagedHeader = forwards.length > 0 || Boolean(continuationTodo) || attachments.length > 0 || Boolean(projectDocument);
 
+  const canWorktree = worktreeOffered && !desktopScratch;
+  const canHosts = !desktopStart && !workspace && hosts.length > 1;
+  const canProjectDoc = Boolean(displayedDocumentScope || projectDocument);
+
   // Fail-closed reachability overrides: hiding a launch-bar control in the UI Console must never
-  // deadlock Start when a blocker requires fixing that field or a preset explicitly targets a workspace.
+  // deadlock Start when a blocker requires fixing that field, a preset targets a workspace, or an
+  // active non-default launch option (worktree / multi-run / non-default host) would be stranded.
   const machineMustShow = startBlocker?.code === "machine_missing" || startBlocker?.code === "machine_offline";
   const workspaceMustShow = Boolean(folderHighlighted || workspaceHighlighted || preset?.workspace || workspace);
-  const worktreeMustShow = Boolean(worktreeHighlighted || wtError);
+  const worktreeMustShow = Boolean(worktreeHighlighted || wtError || (inWorktree && canWorktree));
+  const runsMustShow = runCount > 1 && runsOffered;
+  const hostMustShow = Boolean(canHosts && host && host !== hostDefault);
 
   const effectivePinned: AgentsLaunchBarControlID[] = [...launchBar.pinnedBar];
   const effectiveMore: AgentsLaunchBarControlID[] = [...launchBar.secondaryControls];
@@ -1551,6 +1555,12 @@ export function StagedNewAgentPage({
   }
   if (worktreeMustShow && !effectivePinned.includes(AGENTS_LAUNCH_WORKTREE) && !effectiveMore.includes(AGENTS_LAUNCH_WORKTREE)) {
     effectiveMore.unshift(AGENTS_LAUNCH_WORKTREE);
+  }
+  if (runsMustShow && !effectivePinned.includes(AGENTS_LAUNCH_COMPARE_RUNS) && !effectiveMore.includes(AGENTS_LAUNCH_COMPARE_RUNS)) {
+    effectiveMore.push(AGENTS_LAUNCH_COMPARE_RUNS);
+  }
+  if (hostMustShow && !effectivePinned.includes(AGENTS_LAUNCH_ENGINE_HOST) && !effectiveMore.includes(AGENTS_LAUNCH_ENGINE_HOST)) {
+    effectiveMore.push(AGENTS_LAUNCH_ENGINE_HOST);
   }
   const pinnedSet = new Set<AgentsLaunchBarControlID>(effectivePinned);
   const machinePinned = pinnedSet.has(AGENTS_LAUNCH_MACHINE);
@@ -1571,10 +1581,6 @@ export function StagedNewAgentPage({
   const showPermissionAction = composerPlan.visibility["core/composer.permission-mode"] !== "hidden";
   const showModelAction = composerPlan.visibility["core/composer.model"] !== "hidden";
 
-  const canWorktree = worktreeOffered && !desktopScratch;
-  const canHosts = !desktopStart && !workspace && hosts.length > 1;
-  const canProjectDoc = Boolean(displayedDocumentScope || projectDocument);
-
   const machineSelectorEl = (
     <MachineSelector
       open={openPopover === "machine"}
@@ -1590,8 +1596,8 @@ export function StagedNewAgentPage({
       autoMachine={autoMachine}
       showAutoChoice={showAutoChoice}
       autoTargetName={autoTargetName}
-      hubFallback={Boolean(dispatchData?.hub_fallback)}
       selectedRec={selectedRec}
+      headroomSummary={showAutoChoice && autoMachine ? activeAutoSummary : selectedRecSummary}
       workspaceLocked={workspaceLocked}
       onSelectMachine={(nextId) => {
         if (workspacePicked) clearWorkspace();
@@ -1669,7 +1675,7 @@ export function StagedNewAgentPage({
             disabled={wtBusy}
             title={t("newagent.quick_empty_start_hint")}
             onClick={() => start({ empty: true })}
-            className="touch-hit inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 text-label font-medium whitespace-nowrap text-ink-2 transition-colors duration-150 enabled:hover:border-line-strong enabled:hover:bg-hover enabled:hover:text-ink disabled:opacity-45"
+            className="touch-hit inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-2 text-label font-medium whitespace-nowrap text-ink-2 transition-colors duration-150 enabled:hover:bg-hover enabled:hover:text-ink disabled:opacity-45"
           >
             <Icon name="terminal" size={13} stroke={2} className="shrink-0 text-ink-3" />
             <span>{t("newagent.quick_empty_start")}</span>
@@ -1685,12 +1691,12 @@ export function StagedNewAgentPage({
             title={t("newagent.worktree_hint")}
             onClick={() => setInWorktree((on) => !on)}
             className={cx(
-              "touch-hit inline-flex h-8 max-w-44 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-label font-medium whitespace-nowrap transition-colors duration-150",
+              "touch-hit inline-flex h-7 max-w-44 shrink-0 items-center gap-1.5 rounded-lg px-2 text-label font-medium whitespace-nowrap transition-colors duration-150",
               worktreeHighlighted
-                ? "border-red bg-surface text-red"
+                ? "bg-surface text-red ring-1 ring-red"
                 : inWorktree
-                  ? "border-accent/40 bg-accent-tint text-accent-ink hover:border-accent"
-                  : "border-line bg-surface text-ink-2 hover:border-line-strong hover:bg-hover hover:text-ink",
+                  ? "bg-accent-tint/80 text-accent-ink hover:bg-accent-tint"
+                  : "text-ink-2 hover:bg-hover hover:text-ink",
             )}
           >
             <Icon name="branch" size={12} stroke={2.2} className="shrink-0" />
@@ -1709,10 +1715,12 @@ export function StagedNewAgentPage({
               aria-expanded={openPopover === "runs"}
               onClick={() => setOpenPopover((p) => (p === "runs" ? null : "runs"))}
               className={cx(
-                "touch-hit inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2.5 text-label font-medium whitespace-nowrap transition-colors duration-150",
+                "touch-hit inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-label font-medium whitespace-nowrap transition-colors duration-150",
                 runCount > 1
-                  ? "border-accent/40 bg-accent-tint text-accent-ink hover:border-accent"
-                  : "border-line bg-surface text-ink-2 hover:border-line-strong hover:bg-hover hover:text-ink",
+                  ? "bg-accent-tint/80 text-accent-ink hover:bg-accent-tint"
+                  : openPopover === "runs"
+                    ? "bg-hover text-ink"
+                    : "text-ink-2 hover:bg-hover hover:text-ink",
               )}
             >
               <Icon name="layers" size={12} stroke={2.2} className="shrink-0" />
@@ -1766,13 +1774,15 @@ export function StagedNewAgentPage({
               aria-expanded={openPopover === "host"}
               onClick={() => setOpenPopover((p) => (p === "host" ? null : "host"))}
               className={cx(
-                "touch-hit inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2.5 text-label font-medium whitespace-nowrap transition-colors duration-150",
+                "touch-hit inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-label font-medium whitespace-nowrap transition-colors duration-150",
                 host && host !== hostDefault
-                  ? "border-line-strong bg-field text-ink hover:bg-hover"
-                  : "border-line bg-surface text-ink-2 hover:border-line-strong hover:bg-hover hover:text-ink",
+                  ? "bg-accent-tint/80 text-accent-ink hover:bg-accent-tint"
+                  : openPopover === "host"
+                    ? "bg-hover text-ink"
+                    : "text-ink-2 hover:bg-hover hover:text-ink",
               )}
             >
-              <Icon name="terminal" size={12} stroke={2} className="shrink-0 text-ink-3" />
+              <Icon name="terminal" size={12} stroke={2} className={cx("shrink-0", host && host !== hostDefault ? "" : "text-ink-3")} />
               <span>{engineName(host || hostDefault, picked)}</span>
               <Icon name="chevron" size={12} stroke={2.2} className="shrink-0 text-ink-3" />
             </button>
@@ -1814,10 +1824,10 @@ export function StagedNewAgentPage({
             data-ui-placement={AGENTS_LAUNCH_PROJECT_DOCUMENT}
             onClick={() => setOpenPopover((p) => (p === "more" ? null : "more"))}
             className={cx(
-              "touch-hit inline-flex h-8 max-w-44 shrink-0 items-center gap-1 rounded-full border px-2.5 text-label font-medium whitespace-nowrap transition-colors duration-150",
+              "touch-hit inline-flex h-7 max-w-44 shrink-0 items-center gap-1 rounded-lg px-2 text-label font-medium whitespace-nowrap transition-colors duration-150",
               projectDocument
-                ? "border-accent/40 bg-accent-tint text-accent-ink hover:border-accent"
-                : "border-line bg-surface text-ink-2 hover:border-line-strong hover:bg-hover hover:text-ink",
+                ? "bg-accent-tint/80 text-accent-ink hover:bg-accent-tint"
+                : "text-ink-2 hover:bg-hover hover:text-ink",
             )}
           >
             <Icon name="file-text" size={12} stroke={2} className="shrink-0" />
@@ -1863,11 +1873,11 @@ export function StagedNewAgentPage({
         {/* Centered scrollable empty-state stage */}
         <div ref={stageScrollRef} data-new-agent-scroll className="flex min-h-0 flex-1 flex-col overflow-y-auto [overflow-anchor:none]">
           <div
-            className="mx-auto my-auto flex w-full max-w-168 shrink-0 flex-col items-center gap-6 px-4 pt-6 pb-[10vh]"
+            className="mx-auto my-auto flex w-full max-w-168 shrink-0 flex-col items-center gap-5 px-4 pt-6 pb-[10vh]"
             style={{ animation: `fade-up 160ms ${EASE} backwards` }}
           >
             <div className="flex flex-col items-center text-center">
-              <span className="mb-3.5 flex size-12 items-center justify-center rounded-card border border-line bg-surface text-ink shadow-card">
+              <span className="mb-3 flex size-11 items-center justify-center rounded-2xl bg-field/70 text-ink-2">
                 <Icon name="agent" size={22} stroke={1.8} />
               </span>
               <h1 className="text-xl font-semibold tracking-tight text-ink">
@@ -2093,30 +2103,10 @@ export function StagedNewAgentPage({
             </div>
           </div>
 
-          {showMachineRecommendation && (
-            <MachineRecommendationStrip
-              dispatchState={dispatchState}
-              showAutoChoice={showAutoChoice}
-              autoMachine={autoMachine}
-              autoTargetId={autoTargetId}
-              autoTargetName={autoTargetName}
-              mid={mid}
-              activeAutoSummary={activeAutoSummary}
-              selectedRec={selectedRec}
-              selectedRecSummary={selectedRecSummary}
-              workspaceLocked={workspaceLocked}
-              onSelectAuto={() => {
-                if (workspacePicked) clearWorkspace();
-                resetDriveChoices();
-                setMid(AUTO_MACHINE);
-              }}
-            />
-          )}
-
           {/* Pre-session Config Strip governed by core/agents.launch-bar */}
           <div
             data-testid="new-agent-config-strip"
-            className="flex flex-wrap items-center gap-1.5"
+            className="flex flex-wrap items-center gap-1 px-0.5"
           >
             {effectivePinned.filter((id) => id !== AGENTS_LAUNCH_EMPTY_START).map((id) => (
               <Fragment key={id}>{renderPinnedControl(id)}</Fragment>
@@ -2165,9 +2155,6 @@ export function StagedNewAgentPage({
               host={host}
               hostDefault={hostDefault}
               setHost={setHost}
-              efforts={efforts}
-              effort={effort}
-              onEffortChange={(nextEffort) => pickModel({ launcher, model, effort: nextEffort, ...(explicitRoute ? executionRoute : {}) })}
               attachedDocument={projectDocument?.snapshot ?? null}
               hasDocumentScope={Boolean(displayedDocumentScope)}
               extensionSlot={newAgentSlots.slot}
@@ -2179,6 +2166,25 @@ export function StagedNewAgentPage({
               </div>
             )}
           </div>
+
+          {showMachineRecommendation && (
+            <MachineRecommendationStrip
+              dispatchState={dispatchState}
+              showAutoChoice={showAutoChoice}
+              autoMachine={autoMachine}
+              autoTargetId={autoTargetId}
+              autoTargetName={autoTargetName}
+              mid={mid}
+              selectedRec={selectedRec}
+              selectedRecSummary={selectedRecSummary}
+              workspaceLocked={workspaceLocked}
+              onSelectAuto={() => {
+                if (workspacePicked) clearWorkspace();
+                resetDriveChoices();
+                setMid(AUTO_MACHINE);
+              }}
+            />
+          )}
 
           {/* Below-composer status, notes, orchestrator pickers, and execution checks */}
           {(startBlocker || desktopScratch || presetUnavailable || (presetProject && !desktopProjectId)) && (
@@ -2297,6 +2303,7 @@ export function StagedNewAgentPage({
 
           <div data-testid="new-agent-execution" className="empty:hidden">
             <ExecutionCheck
+              compact
               machine={mid}
               launcher={runs}
               runtime={explicitRoute ? executionRoute.runtime : undefined}
