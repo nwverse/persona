@@ -71,7 +71,6 @@ var (
 	// decisionSettle: how long after its review (or after its ask was taken) a needs_user task may be without an ask
 	// before that counts as undecidable: the ask is being written, or the answer is on its way to the agent.
 	decisionSettle = 10 * time.Minute
-	grantsByPress  = permconfirm.GrantsByPress // a recommendation only the owner's press can grant: never taken by default
 )
 
 // DecisionOption is one option of a decision: its optional stable id, its
@@ -131,6 +130,11 @@ func decisionPushLevel(why string) string { return cardburst.DecisionPushLevel(w
 
 // neverDefault: the decision is never taken by default (it cannot be undone, or other people will see it).
 func neverDefault(why string) bool { return why == whyIrreversible || why == whyVisible }
+
+// grantsByPress: nor is a recommendation that only the owner's press can grant.
+func grantsByPress(options []DecisionOption, recommend string) bool {
+	return permconfirm.GrantsByPress(options, recommend)
+}
 
 // decisionElse is what a refused needs_user is told to do instead.
 const decisionElse = "When nothing needs the user, don't use needs_user: decide it yourself and send the agent on (agent_send), " +
