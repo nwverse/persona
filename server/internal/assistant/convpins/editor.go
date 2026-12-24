@@ -145,6 +145,14 @@ func pinRef(id, machine string) assistantwire.ConversationPin {
 	return assistantwire.ConversationPin{ConversationID: wireids.ConversationID(id), MachineID: wireids.MachineID(machine)}
 }
 
+// EndRecord marks an existing or new direction record as ended at now by the user.
+func EndRecord(endedAt **time.Time, by *string, userBy string, now time.Time) {
+	if *endedAt == nil {
+		*endedAt = &now
+	}
+	*by = userBy
+}
+
 // DirectionLimitError returns the localized refusal when active directions reach maxLeaders.
 func DirectionLimitError(maxLeaders int) error {
 	return i18n.Err("assistant-conversations.direction_limit", i18n.Args{"max": maxLeaders})

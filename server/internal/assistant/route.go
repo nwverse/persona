@@ -298,16 +298,12 @@ func (s *Service) finishEndedDirection(ctx context.Context, id string) {
 	var cp *direction
 	if s.directionsLocked(ctx) {
 		now := b.clock()
-		record := b.m[id]
-		if record == nil {
-			record = &direction{At: now, EndedAt: &now}
-			b.m[id] = record
-		} else if record.EndedAt == nil {
-			record.EndedAt = &now
+		if b.m[id] == nil {
+			b.m[id] = &direction{At: now}
 		}
-		record.By = directionByUser
+		convpins.EndRecord(&b.m[id].EndedAt, &b.m[id].By, directionByUser, now)
 		s.saveDirectionsLocked(ctx)
-		copy := *record
+		copy := *b.m[id]
 		cp = &copy
 	}
 	b.mu.Unlock()
@@ -362,8 +358,7 @@ func (s *Service) preserveDirectionTitleLockedCopy(ctx context.Context, cfg Sett
 // Ending the direction or approving its removal from assistant.leaders authorizes the transfer.
 // Each task moves as it would through agent_transfer (transferTaskLocked). Its new assignment survives restarts,
 // its supervisor-held cards and queued signals follow it, and owner-escalated cards keep their state.
-// Making the same chat a direction again leaves those tasks with main.
-// Pinning an ordinary chat never triggers a transfer; unpinning an active direction ends it and hands back its open tasks.
+// Making the same chat a direction again leaves those tasks with main. Unpinning an active direction ends it too.
 //
 // Its open tasks are the ones whose ledger names id (planned by it, transferred to it, or assigned to it by hand) and
 // that are not closed for good: a failed start still waits on the owner (the To-dos SOP keeps it open). The ledger's
