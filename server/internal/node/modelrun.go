@@ -105,12 +105,16 @@ func (n *Node) modelRun(ctx context.Context, params json.RawMessage) (any, error
 	_, managed := n.managedLauncher(p.Launcher)
 	rt := n.runtimeOf(p.Launcher)
 	builtinAgyBacked := false
-	// Permit runtime-backed execution only for the verified built-in Antigravity companion (which wraps the local `agy`
-	// CLI directly) and an external one verified to be the node's own local agy sign-in (localAgyAccount, #28936):
-	// either way the run is the node's own agy. Refuse all other non-managed runtimes (external agy runtimes on
-	// another account, Paseo, DSH, etc.) so model.run never silently executes on a different local account or
-	// unsupported runtime backend.
+	// A live dynamic descriptor+invoker dispatches through driver.invoke. Without it, runtime-backed execution stays
+	// limited to the verified built-in Antigravity companion and an external one on the node's own agy sign-in: either
+	// way the run is the node's own agy. Refuse all other runtimes so model.run never silently uses another account or
+	// an unsupported backend.
 	if rt != nil && !managed {
+		if runtimeID, current := n.runtimes.currentModelRunRuntimeID(rt); current {
+			if answer, handled, err := modelrunreg.CallDynamic(ctx, n.modelRunRegistry(), runtimeID, agent, n, p, timedOut); handled {
+				return answer, err
+			}
+		}
 		if agent != agyAgent || !n.isBuiltinAgyRuntime(rt) && !rt.localAgyRuntime() {
 			return nil, fmt.Errorf("model.run: %s runs on runtime %s, which can't answer these requests: choose a Claude Code, Codex, or Antigravity launcher", p.Launcher, rt.label())
 		}

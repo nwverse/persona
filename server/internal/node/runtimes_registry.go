@@ -535,6 +535,21 @@ func (b *runtimeRegistry) byRuntime(rt string) *runtimeConn {
 	return best
 }
 
+// currentModelRunRuntimeID verifies h is the newest ready, non-superseded
+// connection for its runtime id and returns that authoritative id.
+func (b *runtimeRegistry) currentModelRunRuntimeID(h *runtimeConn) (string, bool) {
+	if b == nil || h == nil {
+		return "", false
+	}
+	id := h.id()
+	if id == "" {
+		return "", false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return id, b.byRuntime(id) == h
+}
+
 // connected: a runtime that said hello as rt is connected now.
 func (b *runtimeRegistry) connected(rt string) bool {
 	if b == nil || rt == "" {
