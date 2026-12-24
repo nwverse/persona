@@ -83,6 +83,20 @@ func TestUIPlacementsFixedOwner(t *testing.T) {
 		requireEqual(t, code, http.StatusOK, method)
 		requireEqual[any](t, body["manager"], b.id, "explicit private route owner")
 	}
+	code, _ = call(t, mux, http.MethodPost, path+"/usage", h.cfg.Token, "{}")
+	requireEqual(t, code, http.StatusServiceUnavailable, "layout support alone does not enable usage")
+	for _, m := range []*guardManager{b, a} {
+		requireNoError(t, m.call(t, busHello, map[string]any{"id": m.id, "capabilities": []string{assistantwire.CapabilityConfigOwn, assistantwire.CapabilityUIPlacementsV1, assistantwire.CapabilityUIPlacementsUsageV1}}, nil))
+		requireEqual(t, slices.Contains(h.features(), assistantwire.CapabilityUIPlacementsUsageV1), m == a, "usage follows the public owner")
+	}
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPatch, http.MethodDelete} {
+		code, body := call(t, mux, method, path+"/usage", h.cfg.Token, "{}")
+		requireEqual(t, code, http.StatusOK, method)
+		requireEqual[any](t, body["manager"], a.id, "usage stays on the public owner")
+		code, body = call(t, mux, method, private+"/usage", h.cfg.Token, "{}")
+		requireEqual(t, code, http.StatusOK, method)
+		requireEqual[any](t, body["manager"], b.id, "usage stays on the private owner")
+	}
 	code, _ = call(t, mux, http.MethodPatch, path, h.cfg.Token, strings.Repeat(" ", assistantwire.UIPlacementBodyMax+1))
 	requireEqual(t, code, http.StatusRequestEntityTooLarge, "oversized request at the Hub")
 	code, _ = call(t, mux, http.MethodGet, private, "", "")

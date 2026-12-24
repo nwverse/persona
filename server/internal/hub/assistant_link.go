@@ -68,13 +68,13 @@ var taskSettleDelay = func(c NotifyConfig) time.Duration { return c.doneDelay() 
 // caller's role goes with them); while it is not connected they are answered 503 assistant_offline.
 func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range assistantwire.Routes {
+		if isUIPlacementsRoute(pattern) {
+			api.HandleFunc(pattern, h.forwardUIPlacements)
+			continue
+		}
 		switch pattern {
 		case assistantwire.RouteHealthCatalogMedia:
 			api.HandleFunc(pattern, h.forwardHealthCatalogMedia)
-			continue
-		case assistantwire.RouteUIPlacementsGet, assistantwire.RouteUIPlacementsPatch,
-			assistantwire.RoutePrivatePlacementsGet, assistantwire.RoutePrivatePlacementsPatch:
-			api.HandleFunc(pattern, h.forwardUIPlacements)
 			continue
 		case assistantwire.RouteCapabilityInspect:
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
@@ -752,6 +752,7 @@ func busCodedError(err error) error {
 // managerHelloFor builds manager.hello's answer for manager id with its placement and per-manager effective push grading.
 func (h *Hub) managerHelloFor(ctx context.Context, id string) assistantwire.Hello {
 	hello := h.placedFor(assistantLink{h}.helloBase(), id)
+	hello.UIPlacementHubScope = h.hubID()
 	if id == h.uiPlacementsOwner() {
 		hello.UIPlacementsOwner = h.publicUIPlacementOwner()
 	}

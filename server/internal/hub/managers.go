@@ -122,7 +122,8 @@ type managerInfo struct {
 	AssistantSegments       bool `json:"assistant_segments"`
 	AssistantDirectionClear bool `json:"assistant_direction_clear"`
 	// UIPlacementsV1 is this manager's private placement read/write support on its current connection.
-	UIPlacementsV1 bool `json:"ui_placements_v1,omitempty"`
+	UIPlacementsV1      bool `json:"ui_placements_v1,omitempty"`
+	UIPlacementsUsageV1 bool `json:"ui_placements_usage_v1"`
 	// TasksContractsV1 is this manager's active Core Task contract.
 	TasksContractsV1 bool `json:"tasks_contracts_v1,omitempty"`
 	// TasksWriteRoutesV1 is this manager's active Core Task command surface.
@@ -238,6 +239,7 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 			m.AssistantSegments = slices.Contains(p.Capabilities, assistantwire.CapabilityAssistantSegments)
 			m.AssistantDirectionClear = slices.Contains(p.Capabilities, assistantwire.CapabilityAssistantDirectionClear)
 			m.UIPlacementsV1 = slices.Contains(p.Capabilities, assistantwire.CapabilityUIPlacementsV1)
+			m.UIPlacementsUsageV1 = m.UIPlacementsV1 && slices.Contains(p.Capabilities, assistantwire.CapabilityUIPlacementsUsageV1)
 			m.ModuleFeatures = h.managerModuleFeatures(p)
 			m.SessionsContentSearch = slices.Contains(p.Capabilities, devicewire.ContentSearchCapability)
 		}
