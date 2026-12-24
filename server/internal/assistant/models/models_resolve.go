@@ -388,6 +388,10 @@ func (s *Component) apiConfig(ctx context.Context, b assistantwire.ModelBinding,
 			// is an error (#12027).
 			viaMachine := s.host.Settings(ctx).machineID
 			if connect && name != "claude" {
+				// A node too old for a local launcher would run its own launcher of the name.
+				if err := s.LauncherScopeErr(ctx, viaMachine, name); LocalNodeRefused(err) {
+					return c, err
+				}
 				status := s.modelRunView(ctx, name, viaMachine)
 				if status != modelRunViewSupported {
 					if viaMachine != "" && (status == modelRunViewUnavailable || status == modelRunViewUnlisted) {

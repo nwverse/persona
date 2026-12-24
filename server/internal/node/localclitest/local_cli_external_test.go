@@ -835,6 +835,37 @@ func TestLocalLauncherCheckReadsEveryModelThatAnswered(t *testing.T) {
 	}
 }
 
+// The check shows the run's main model wherever it fits the one asked for, not a helper model that fits too. Another
+// launcher always shows the main model, whatever was asked.
+func TestLauncherCheckShowsTheMainModel(t *testing.T) {
+	name := names[0]
+	gateway := proto.ManagedLauncher{Name: "gateway-one", Agent: "claude", BaseURL: "https://gateway.example.com",
+		APIKey: "test-key", Delivery: proto.DeliveryOnDemand}
+	h := start(t, name, local(name), gateway)
+	write(t, filepath.Join(h.home, ".claude.json"), `{"hasCompletedOnboarding":true}`, 0o600)
+	answer := func(usage string) {
+		script := "#!/bin/sh\n" + `echo '{"type":"result","subtype":"success","result":"ok","modelUsage":{` + usage + `}}'` + "\n"
+		fakeexe.WriteMode(t, h.script, script, 0o700)
+		fakeexe.WriteMode(t, filepath.Join(h.home, "bin", "claude"), script, 0o700)
+	}
+	shown := func(launcher, asked, want string) {
+		t.Helper()
+		var res proto.LauncherCheck
+		h.call("launchers.check", map[string]any{"name": launcher, "model": asked}, &res)
+		if res.Model != want {
+			t.Fatalf("%s asked %s: %+v, want %s", launcher, asked, res, want)
+		}
+	}
+	const main = "vendor-main-model-with-the-longest-name"
+	answer(`"a-small":{},"claude-haiku-4-5-20251001":{},"` + main + `":{}`)
+	for _, launcher := range []string{name, gateway.Name} {
+		for _, asked := range []string{"default", "opus"} {
+			shown(launcher, asked, main)
+		}
+	}
+	shown(gateway.Name, "haiku", main)
+}
+
 // A work session on a local launcher needs the registered program, not a claude on PATH.
 func TestLocalLauncherStartsWorkWithoutAClaudeOnPath(t *testing.T) {
 	name := names[0]

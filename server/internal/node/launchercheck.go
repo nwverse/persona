@@ -278,7 +278,10 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 	if agent == "claude" {
 		if r, ok := modelpool.ParseClaudeResult(text); ok {
 			isError := r.IsError()
-			res.Model, res.Answer = r.Answered(func(m string) bool { return ranModel(m, o.model) }), clipText(textfmt.StripTerminalEscapes(r.Result()), 200)
+			res.Model, res.Answer = r.Model(), clipText(textfmt.StripTerminalEscapes(r.Result()), 200)
+			if n.localLauncher(name) { // any model of the run may be the one asked for
+				res.Model = r.Answered(func(m string) bool { return ranModel(m, o.model) })
+			}
 			if turn.on && r.Subtype() == "error_max_turns" {
 				// The model answered with a tool call, which the one turn allowed did not run: the request went through.
 				isError, res.Answer = false, ""

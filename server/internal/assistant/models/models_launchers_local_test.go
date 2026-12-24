@@ -499,6 +499,15 @@ func TestLocalLauncherAnswersBackgroundUsesByItsCLI(t *testing.T) {
 			if usable() {
 				t.Fatal("offered on a computer too old to run it")
 			}
+			// Its node was never told of the registration and would run its own launcher of the name: no connection
+			// is handed out, so no model.run is sent.
+			if cfg, err := s.ApiConfig(ctx, binding); !LocalNodeRefused(err) {
+				t.Fatalf("background use on an outdated computer: %+v, %v", cfg, err)
+			}
+			setLocalDevs(f, localDevs{offline: map[string]bool{"server": true}})
+			if _, err := s.ApiConfig(ctx, binding); LocalNodeRefused(err) {
+				t.Fatalf("offline is not old: %v", err)
+			}
 			setLocalDevs(f, localDevs{})
 			savedLauncherView(t, s, "PUT", "/api/v1/launchers/"+name, `{"name":"`+name+`","scope_machines":["mac"],"share":"selected"}`)
 			run() // the assistant's computer has its own launcher of the name

@@ -30,10 +30,12 @@ func (r ClaudeResult) Model() string       { return r.model }
 func (r ClaudeResult) Millis() int         { return r.millis }
 func (r ClaudeResult) Usage() aiwire.Usage { return r.usage }
 
-// Answered is the first of the run's models match accepts, else Model.
+// Answered is Model where match accepts it, else the first of the run's other models it accepts, else Model.
 func (r ClaudeResult) Answered(match func(string) bool) string {
-	if i := slices.IndexFunc(r.models, match); i >= 0 {
-		return r.models[i]
+	if !match(r.model) {
+		if i := slices.IndexFunc(r.models, match); i >= 0 {
+			return r.models[i]
+		}
 	}
 	return r.model
 }
