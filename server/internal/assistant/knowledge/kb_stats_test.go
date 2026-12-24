@@ -46,25 +46,37 @@ func waitKBCountsRefresh(t *testing.T, s *Component) {
 	}
 }
 
-// readyKBStats GETs /kb/stats until the first asynchronous count snapshot is available.
+// readyKBStats GETs /kb/stats until the first asynchronous count snapshot is available. Each attempt waits on the
+// real refresh completion channel; a lock/error cooldown is cleared only in this fixture so a transient deferral
+// does not turn into a wall-clock sleep or a 30-second test wait.
 func readyKBStats(t *testing.T, s *Component) assistantwire.KBStats {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	var body []byte
+	for range 8 {
 		rr := httptest.NewRecorder()
 		serveHTTP(s, rr, httptest.NewRequest(http.MethodGet, "/api/v1/kb/stats", nil))
+		body = rr.Body.Bytes()
 		var stats assistantwire.KBStats
-		if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &stats) != nil {
-			t.Fatalf("stats: %d %s", rr.Code, rr.Body)
+		if rr.Code != http.StatusOK || json.Unmarshal(body, &stats) != nil {
+			t.Fatalf("stats: %d %s", rr.Code, body)
 		}
 		if stats.CountsReady {
 			return stats
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("counts did not become ready: %s", rr.Body)
+		if ch := s.kbCounts.waitRefresh(); ch != nil {
+			select {
+			case <-ch:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for background kb counts refresh")
+			}
 		}
-		time.Sleep(20 * time.Millisecond)
+		s.kbCounts.mu.Lock()
+		s.kbCounts.lastBusy = time.Time{}
+		s.kbCounts.lastFailed = time.Time{}
+		s.kbCounts.mu.Unlock()
 	}
+	t.Fatalf("counts did not become ready: %s", body)
+	return assistantwire.KBStats{}
 }
 
 // GET /api/v1/kb/stats counts what each kind's list shows, returns the latest disk snapshot in O(1), refreshes disk
@@ -121,24 +133,7 @@ func TestKBStats(t *testing.T) {
 	if cold.Search.Ready || !cold.Search.UpdatedAt.IsZero() || strings.Contains(string(raw["search_index"]), "updated_at") {
 		t.Fatalf("cold index %+v (%s)", cold.Search, raw["search_index"])
 	}
-	waitKBCountsRefresh(t, s)
-	// Another archive lane may briefly hold the heavy-disk lock; retry through the stats route until the first
-	// snapshot is ready rather than treating a lock deferral as a wrong count.
-	deadline := time.Now().Add(5 * time.Second)
-	var out assistantwire.KBStats
-	for {
-		code, out, raw = get()
-		if code != http.StatusOK {
-			t.Fatalf("stats status = %d", code)
-		}
-		if out.CountsReady {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("first counts did not become ready: %+v", out)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	out := readyKBStats(t, s)
 	if out.CountsPending || out.Entries != want {
 		t.Fatalf("entries %+v ready=%v pending=%v, want %+v", out.Entries, out.CountsReady, out.CountsPending, want)
 	}
