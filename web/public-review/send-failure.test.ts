@@ -93,6 +93,33 @@ describe("a comment that fails to send on the shared review page", () => {
     expect(fetchMock.mock.calls.map(method)).toEqual(["GET", "POST", "POST"]);
   });
 
+  it("sends again for the same words quoted at another place", async () => {
+    const { ctrl, fetchMock } = await open(true, new TypeError("Failed to fetch"), posted("c2", null));
+    ctrl.setQuoteSelection({ sectionKey: "sec-1", text: "Text", start: 7, end: 11 });
+    expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(false);
+    ctrl.setQuoteSelection({ sectionKey: "sec-1", text: "Text", start: 40, end: 44 });
+    expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(true);
+    expect(fetchMock.mock.calls.map(method)).toEqual(["GET", "POST", "POST"]);
+  });
+
+  it("remembers each comment that got no answer", async () => {
+    // A is lost but arrived, B is lost too; trying A again finds it instead of sending it a second time
+    const { ctrl, fetchMock } = await open(true, new TypeError("Failed to fetch"), new TypeError("Failed to fetch"), opened(true, mine("c1", null, "First")));
+    expect(await ctrl.submitComment("sec-1", "First", null)).toBe(false);
+    expect(await ctrl.submitComment("sec-1", "Second", null)).toBe(false);
+    expect(await ctrl.submitComment("sec-1", "First", null)).toBe(true);
+    expect(fetchMock.mock.calls.map(method)).toEqual(["GET", "POST", "POST", "GET"]);
+    expect(ctrl.state.comments.map((c) => c.id)).toEqual(["c0", "c1"]);
+  });
+
+  it("still says it cannot confirm when looking for the lost comment fails", async () => {
+    const { ctrl } = await open(true, new TypeError("Failed to fetch"), jsonResponse(503, { code: "unavailable" }));
+    expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(false);
+    expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(false);
+    expect(ctrl.state.phase).toBe("ready");
+    expect(sendErrorText(ctrl.state.errorCode, "comment")).toBe("comment_unconfirmed");
+  });
+
   it("does not send again when looking for a lost comment finds the review locked", async () => {
     const locked = jsonResponse(200, { status: "locked", requires_passcode: false, unlocked: true, review: { ...review, locked: true }, comments: [earlier], viewer: { display_name: "Dee", has_name: true } });
     const { ctrl, fetchMock } = await open(true, new TypeError("Failed to fetch"), locked);
@@ -121,7 +148,27 @@ describe("a comment that fails to send on the shared review page", () => {
     ctrl.closeNicknameModal();
     expect(sendErrorText(ctrl.state.errorCode, "comment")).toBe("comment_failed");
     expect(ctrl.state.errorSeq).toBe(seq);
+  });
 
+  it("keeps a reply's late failure for when its form is opened again", async () => {
+    const { ctrl } = await open(true, jsonResponse(503, { code: "unavailable" }));
+    ctrl.selectSection("sec-1");
+    ctrl.setReplyTo("c0");
+    const sending = ctrl.submitComment("sec-1", "Agreed", "c0");
+    ctrl.selectSection("sec-2");
+    expect(await sending).toBe(false);
+    ctrl.selectSection("sec-1");
+    ctrl.setReplyTo("c0");
+    expect(isCommentForm(ctrl.state.errorAt, "sec-1", "c0")).toBe(true);
+    expect(sendErrorText(ctrl.state.errorCode, "comment")).toBe("comment_failed");
+    ctrl.setReplyTo(null);
+    expect(ctrl.state.errorAt).toBeNull();
+  });
+
+  it("drops a note when the reader leaves its paragraph", async () => {
+    const { ctrl } = await open(true, jsonResponse(503, { code: "unavailable" }));
+    ctrl.selectSection("sec-1");
+    expect(await ctrl.submitComment("sec-1", "Looks good", null)).toBe(false);
     // coming back to the paragraph still finds the note; leaving it takes the note away
     ctrl.selectSection("sec-1");
     expect(isCommentForm(ctrl.state.errorAt, "sec-1", null)).toBe(true);
