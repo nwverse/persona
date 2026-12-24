@@ -1,4 +1,4 @@
-package node
+package assistant
 
 import (
 	"os"
@@ -9,13 +9,13 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 )
 
-// spaceSystemDenyRules protect a Space conversation's own control files from its native file tools (including those
+// SpaceSystemDenyRules protect a Space conversation's own control files from its native file tools (including those
 // of the subagents it launches): the Space's instruction files and its manager-owned .space state. Ordinary user
 // directories in the Space stay writable, and SPACE.md remains available through the normal space-state flow.
 //
 // As with healthDenyRules, these are absolute Edit rules: they hold over allow and bypass-permissions choices. Bash
 // is not covered by path permission rules; the command gate and the runtime write boundary remain separate layers.
-func spaceSystemDenyRules(cwd string) []string {
+func SpaceSystemDenyRules(cwd string) []string {
 	if cwd == "" {
 		return nil
 	}
