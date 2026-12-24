@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -43,14 +44,34 @@ const (
 )
 
 // templateExcludedKeys are settings a template may not carry: they grant permissions, alter outbound safeguards,
-// or require dedicated owner approval cards / explicit confirmation, so they stay changes the owner makes one by one.
+// change spend/retention/autonomy hard red lines, or require dedicated owner approval cards / explicit confirmation,
+// so they stay changes the owner makes one by one. IsTemplateExcluded also rejects every Tier3HardRedLine key
+// (from SettingRiskTier) so future Tier 3 additions cannot be bypassed through templates.
 var templateExcludedKeys = map[string]bool{
+	DeliveryGateKey:                     true,
+	DoneNeedsDeliveryKey:                true,
+	ParkWatchAutoApproveKey:             true,
+	OrchestrationPolicyKey:              true,
+	CrossSpaceBorrowKey:                 true,
+	DiscoveredOptInKey:                  true,
+	LaunchersHiddenKey:                  true,
+	AutoApproveReversibleSettingsKey:    true,
+	SpendingCapSettingToolKey:           true,
+	WorkflowBudgetSettingToolKey:        true,
 	"assistant.standing_authorizations": true,
 	"assistant.outbound_identity":       true,
 	OutboundUserConfirmKey:              true,
 	"assistant.outbound_privacy":        true,
+	"assistant.outbound_compose_mode":   true,
+	"assistant.outbound_doc_brief_mode": true,
 	"assistant.agent_communication":     true,
 	"assistant.inbox_automation":        true,
+	"assistant.modules":                 true,
+	db.ModulesSettingKey:                true,
+	"assistant.recording_audio_days":    true,
+	"assistant.recording_days":          true,
+	"assistant.recording_text_days":     true,
+	"assistant.minutes_days":            true,
 	trustSettingKey:                     true,
 }
 
@@ -212,10 +233,22 @@ func MissingManagedSettingError(key string, errUIUnavailable, errNoDirection err
 }
 
 // IsTemplateExcluded reports whether a template may never carry key.
+// It rejects explicit denylist keys, direction prompts, and every Tier3HardRedLine key from SettingRiskTier
+// (including aliases and sensitive keys) so future Tier 3 safeguards cannot be bypassed through templates.
 func IsTemplateExcluded(key string) bool {
-	canonical := ManagerKey(key)
-	_, directionPrompt := DirectionPromptID(canonical)
-	return templateExcludedKeys[canonical] || directionPrompt
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" {
+		return false
+	}
+	canonical := ManagerKey(trimmed)
+	lower := strings.ToLower(canonical)
+	if _, directionPrompt := DirectionPromptID(lower); directionPrompt {
+		return true
+	}
+	if templateExcludedKeys[canonical] || templateExcludedKeys[lower] || templateExcludedKeys[BatchConflictGroup(lower)] {
+		return true
+	}
+	return SettingRiskTier(canonical, "set", false, true) == Tier3HardRedLine
 }
 
 func runTemplateSetting(ctx context.Context, h TemplateHost, item templateSettingItem, dryRun bool, l i18n.Lang) templateSettingResult {
