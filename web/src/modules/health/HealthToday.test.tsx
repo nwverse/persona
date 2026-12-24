@@ -115,7 +115,7 @@ const type = (input: HTMLInputElement, text: string) => {
 const dialogInput = () => document.body.querySelector<HTMLInputElement>('[data-testid="health-today-amount"]');
 const dialogLog = () => button(document.body, t("health.today_log"));
 const seed = (...rs: Rec[]) => rs.forEach((r) => hub.records.set(r.id, r));
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 beforeEach(() => {
   hub.features = ["health_intake"];
@@ -135,6 +135,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   act(() => root.unmount());
   host.remove();
@@ -210,7 +211,9 @@ describe("Today: what it shows", () => {
 });
 
 describe("Today: logging", () => {
-  it("a glass moves the ring before the hub answers, then takes the hub's total", async () => {
+  it("a glass moves the ring before the hub answers over plain HTTP", async () => {
+    const browserCrypto = globalThis.crypto;
+    vi.stubGlobal("crypto", { getRandomValues: browserCrypto.getRandomValues.bind(browserCrypto) });
     hub.cup = 300; // the hub's cup is not the 250 the page assumes until it has seen one
     await render();
     let release!: () => void;
@@ -234,24 +237,28 @@ describe("Today: logging", () => {
     expect(button(row, t("health.today_undo"))).toBeDefined();
   });
 
-  it("another amount is asked for in a box, and logged as that number of millilitres", async () => {
+  it("logs a custom amount of water in millilitres over plain HTTP", async () => {
+    const browserCrypto = globalThis.crypto;
+    vi.stubGlobal("crypto", { getRandomValues: browserCrypto.getRandomValues.bind(browserCrypto) });
     await render();
     await press(button(ring("water"), t("health.today_other")));
     expect(dialogInput()).not.toBeNull();
     type(dialogInput()!, "330");
     await press(dialogLog());
     expect(posts()).toHaveLength(1);
-    expect(posts()[0].json).toMatchObject({ kind: "water", amount: 330 });
+    expect(posts()[0].json).toMatchObject({ id: expect.stringMatching(UUID), kind: "water", amount: 330 });
     expect(ring("water").textContent).toContain("330");
     expect(dialogInput()).toBeNull(); // the box closes once it is logged
   });
 
-  it("grams of protein are asked for the same way and move only the protein ring", async () => {
+  it("logs grams of protein over plain HTTP and moves only the protein ring", async () => {
+    const browserCrypto = globalThis.crypto;
+    vi.stubGlobal("crypto", { getRandomValues: browserCrypto.getRandomValues.bind(browserCrypto) });
     await render();
     await press(button(ring("protein"), t("health.today_grams")));
     type(dialogInput()!, "32.5");
     await press(dialogLog());
-    expect(posts()[0].json).toMatchObject({ kind: "protein", amount: 32.5 });
+    expect(posts()[0].json).toMatchObject({ id: expect.stringMatching(UUID), kind: "protein", amount: 32.5 });
     expect(ring("protein").textContent).toContain("32.5");
     expect(meter("water").getAttribute("aria-valuenow")).toBe("0");
     expect(newest().textContent).toContain(t("health.today_logged_protein", { amount: "32.5" }));

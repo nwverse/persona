@@ -5,6 +5,7 @@
 // the Persona page shows (docs/assistant/managers.md "Clients"), and lib/manager-choice.ts `managerHeaderFor` adds the
 // shown manager's header to an /assistant request unless it carries `space=`.
 import { api, enc } from "../../lib/api";
+import { uuid } from "../../lib/format";
 
 /** The hello feature the default manager's records ride on: without it the hub has no intake, and the page shows none. */
 export const INTAKE_FEATURE = "health_intake";
@@ -63,7 +64,7 @@ export interface IntakeDraft {
 }
 
 export function newDraft(kind: IntakeKind, amount?: number): IntakeDraft {
-  return { id: crypto.randomUUID(), kind, amount, at: new Date().toISOString() };
+  return { id: uuid(), kind, amount, at: new Date().toISOString() };
 }
 
 export function postEntry(d: IntakeDraft): Promise<{ entry: IntakeEntry; today: IntakeTotals }> {
