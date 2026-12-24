@@ -2305,5 +2305,39 @@ class TestP0D2PrivacyCheckRelaxations(unittest.TestCase):
         )
 
 
+class ModulePathTests(unittest.TestCase):
+    MODULES = ["github.com/acme/app-extensions/one", "github.com/acme/app", "github.com/acme/app-extensions/two",
+               "github.com/Acme/App/sdk", "solo", "github.com/acme/app/server", "example.com/toy", "solo"]
+
+    def module_paths(self, modules):
+        with tempfile.TemporaryDirectory() as root:
+            names = []
+            for n, module in enumerate(modules):
+                names.append("m%d/go.mod" % n)
+                os.mkdir(os.path.join(root, "m%d" % n))
+                Path(root, names[-1]).write_text("module %s\n" % module, encoding="utf-8")
+            with patch.object(pc, "ROOT", root), patch.object(pc, "git", return_value="\0".join(names).encode()):
+                return pc.module_paths()
+
+    def test_each_prefix_is_one_branch_in_first_seen_order(self):
+        prefixes = ["github.com/acme/app-extensions", "github.com/acme/app", "github.com/Acme/App", "solo",
+                    "example.com/toy"]
+        self.assertEqual(self.module_paths(self.MODULES).pattern, "|".join(map(re.escape, prefixes)))
+
+    def test_strips_exactly_what_one_branch_per_module_did(self):
+        every = re.compile("|".join(re.escape("/".join(m.split("/")[0:3])) for m in self.MODULES), re.I)
+        deduplicated = self.module_paths(self.MODULES)
+        texts = ['import "github.com/acme/app/server/internal"', "github.com/acme/app-extensions/one/pkg",
+                 "GITHUB.COM/ACME/APP-EXTENSIONS and Github.com/acme/App", "github.com/acme/application",
+                 "github.com/acme/app-extension", "solosolo example.com/toy example.com/other", "github.com/acme",
+                 "github.com/github.com/acme/app/acme/app\nsolo\n", ""]
+        for text in texts:
+            with self.subTest(text=text):
+                self.assertEqual(deduplicated.subn("", text), every.subn("", text))
+
+    def test_no_modules(self):
+        self.assertIsNone(self.module_paths([]))
+
+
 if __name__ == "__main__":
     unittest.main()
