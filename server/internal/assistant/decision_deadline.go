@@ -431,7 +431,7 @@ func (s *Service) askExpiredResult(ctx context.Context, ix proto.Interaction, t 
 	// The card waited until the deadline (it may end a moment before it).
 	choices := s.askTodoDue(ctx, t.ID, true, maxTime(now, d.At))
 	if choices == nil {
-		moved.Overdue = !d.Reversible
+		moved.Overdue, moved.OwnerOnly = !d.Reversible, askround.GrantCard(ix)
 		return prompts.RenderQuestionMovedToTodo(moved)
 	}
 	q := prompts.QuestionDefaulted{Deadline: d.At.In(loc).Format("01-02 15:04"), TodoID: t.ID}

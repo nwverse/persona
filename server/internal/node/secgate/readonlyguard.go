@@ -424,6 +424,18 @@ func WorkspaceWrite(mode, tool string, raw json.RawMessage, cwd string) bool {
 	return false
 }
 
+// ExecutionCwdFor reports the real shell cwd to carry on a Bash permission
+// card. The card's display cwd stays pinned to the launch root; the Hub needs
+// the actual (possibly drifted into a subdirectory) cwd to resolve a literal
+// `cd` chain from the right starting directory. Other tools and hook events
+// keep the field empty so their existing card identity is unchanged.
+func ExecutionCwdFor(event, tool, cwd string) string {
+	if event == "PermissionRequest" && tool == "Bash" {
+		return cwd
+	}
+	return ""
+}
+
 // ReadPaths proves a Bash inspection where it runs, for a card asked from
 // cardCwd: loop covers fixed loop operands, read every path the command names.
 func ReadPaths(tool string, raw json.RawMessage, cwd, cardCwd string) (loop, read bool) {

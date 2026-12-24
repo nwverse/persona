@@ -703,6 +703,8 @@ export function useTitleEdit(node: OutlineNode, rename: (n: OutlineNode, title: 
 
 // 24 px to look at; touch-hit gives each a 44 × 44 target on touch screens (DESIGN_SYSTEM.md 6.3).
 const ACTION = "touch-hit flex size-6 shrink-0 items-center justify-center rounded-control text-ink-3 transition-colors hover:bg-hover hover:text-ink";
+// The ✎ beside a title: found by hover or the keyboard, and always shown on touch screens, where there is no hover.
+const PENCIL = "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100";
 // The ⋮⋮ handle: narrow to look at, 44 × 44 on touch screens, where it always shows (there is no hover to find it).
 const HANDLE = "touch-hit flex h-6 w-3.5 shrink-0 cursor-grab touch-none items-center justify-center rounded-control text-ink-3 opacity-0 transition-opacity hover:text-ink group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100";
 
@@ -752,7 +754,7 @@ function GroupRow({ node, rename, drag, mergeTargets, merge }: { node: OutlineNo
         {!draft && (
           <button type="button" {...edit.pencil} data-outline-group-rename=""
             aria-label={t("direction-outline.rename_group", { title: node.title })} title={t("direction-outline.rename_group", { title: node.title })}
-            className={`${ACTION} opacity-0 group-hover:opacity-100 focus-visible:opacity-100`}>
+            className={`${ACTION} ${PENCIL}`}>
             <Icon name="pencil" size={13} aria-hidden />
           </button>
         )}
@@ -848,7 +850,7 @@ function LeafRow({ node, view, now, undos, onOpen, toggleRead, readAndClear, cle
             {node.read ? <DoubleCheck /> : <Icon name="check" size={13} aria-hidden />}
           </button>
           <button type="button" {...edit.pencil} aria-label={t("direction-outline.rename")} title={t("direction-outline.rename")}
-            className={`${ACTION} opacity-0 group-hover:opacity-100 focus-visible:opacity-100`}>
+            className={`${ACTION} ${PENCIL}`}>
             <Icon name="pencil" size={13} aria-hidden />
           </button>
           <button type="button" onClick={() => clearOne(node)} aria-label={t("direction-outline.clear_item")} title={t("direction-outline.clear_item")} className={ACTION}>

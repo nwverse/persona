@@ -158,11 +158,7 @@ func isAssistantSocket(r *http.Request) bool {
 	return pattern != ""
 }
 
-// managerBotConflict identifies the managers sharing a bot, without exposing the bot's account ID to clients.
-type managerBotConflict struct {
-	Platform string   `json:"platform"`
-	Managers []string `json:"managers"`
-}
+// managerBotConflict is the federation wire record aliased in managers.go.
 
 // managerBotConflicts compares the last reports of installed managers, including offline ones. Reports from
 // removed managers and repeated identities within one manager cannot create a warning.

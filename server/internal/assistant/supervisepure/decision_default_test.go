@@ -1,6 +1,7 @@
 package supervisepure_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -40,4 +41,26 @@ func TestDecisionDefault(t *testing.T) {
 			r.Fatalf("taken %v for reversible %v, deadline named %v", taken, reversible, !asked.IsZero())
 		}
 	})
+}
+
+// What task_review answers about a card that grants execution never says a default is taken or that it cannot be undone,
+// held for a briefing or not; a card that grants nothing keeps its words.
+func TestReplyAboutAGrant(t *testing.T) {
+	const why = "only the user's own press grants execution"
+	reply := func(deadline string, grants, held bool) string {
+		return supervisepure.NeedsUserReviewReply("todo_1", deadline, why, "", "", "", false, grants, false, false, held, false, false, false, false, true, false, 0, 0, 0)
+	}
+	const later, taken = "12-25 09:00", "a reversible default is taken"
+	if got := reply("", true, true); strings.Contains(got, taken) || !strings.Contains(got, why) {
+		t.Errorf("held: %q", got)
+	}
+	if got := reply(later, true, false); strings.Contains(got, "cannot be undone") || !strings.Contains(got, why) {
+		t.Errorf("not held: %q", got)
+	}
+	if got := reply(later, false, false); !strings.Contains(got, "cannot be undone") {
+		t.Errorf("a card that grants nothing: %q", got)
+	}
+	if got := reply("", false, true); !strings.Contains(got, taken) {
+		t.Errorf("held without a grant: %q", got)
+	}
 }

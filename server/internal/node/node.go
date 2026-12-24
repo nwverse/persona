@@ -4734,7 +4734,11 @@ func claudeVersion(ctx context.Context) string {
 }
 
 func claudeProbe(ctx context.Context) (version string, missing bool) {
-	return nodekit.ClaudeProbe(ctx, func(c context.Context) ([]byte, error) { return loginShell(c, localClaudeVersionCommand()).Output() }, claudeProbeResult)
+	return nodekit.ClaudeProbe(ctx, func(c context.Context) ([]byte, error) {
+		cmd := loginShell(c, localClaudeVersionCommand())
+		killGroupOnCancel(cmd) // and does not wait on for a child that keeps the output open
+		return cmd.Output()
+	}, claudeProbeResult)
 }
 
 func claudeProbeResult(out []byte, err error, timedOut bool) (string, bool) {

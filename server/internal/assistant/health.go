@@ -65,7 +65,7 @@ func (s *Service) workouts() *workouts.Component {
 		HealthWorkoutReport:   s.healthWorkoutReport,
 		HealthClaimed:         s.healthClaimed,
 		HealthWorkoutsBlocked: func(ctx context.Context) bool { return healthhost.WorkoutsBlocked(s.healthProjection(ctx, false)) },
-		HealthExtensions:      s.ext,
+		HealthExtensions:      healthhost.NewClaimedWorkouts(s.ext),
 		LockedSchedule:        func(ctx context.Context) (*schedule.Schedule, error) { return s.schedule().LockedSchedule(ctx) },
 		SaveLocked:            func(sc *schedule.Schedule, tasks []schedule.Task) error { return s.schedule().SaveLocked(sc, tasks) },
 	})

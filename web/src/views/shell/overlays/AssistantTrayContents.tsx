@@ -20,7 +20,8 @@ import { EDITABLE } from "../../../lib/shortcuts";
 import { stateName } from "../../../lib/state-labels";
 import { useStore } from "../../../lib/store";
 import { openAsk, personalVerificationAsk } from "../../../lib/todos";
-import { answerableDecisionAsk, ownerDeliveryApproval } from "../../../lib/todo-triage";
+import { rowDecisionAsk } from "../../../lib/decision-card";
+import { ownerDeliveryApproval } from "../../../lib/todo-triage";
 import { latestReview, reviewState } from "../../../lib/supervision";
 import { acceptanceRecheckText } from "../../assistant/acceptance-recheck";
 import { useCachedDirectionNames } from "../../../lib/direction-names";
@@ -65,7 +66,7 @@ function foldedRow(item: NeedsYouItem, calmVerify = false): { title: string; lin
   if (item.kind === "agent") return item.asks.length ? { title: waitingSessionTitle(item.session), line: cardLine(item.asks[0]), kicker: interactionKicker(item.asks[0]) } : undefined;
   if (item.asks.length) return { title: item.todo.title, line: cardLine(item.asks[0]), kicker: interactionKicker(item.asks[0]) };
   if (!item.approvalElsewhere && ownerDeliveryApproval(item.todo)) {
-    const decision = answerableDecisionAsk(item.todo, item.decisionDeferred);
+    const decision = rowDecisionAsk(item.todo, item.decisionDeferred);
     return decision
       ? { title: item.todo.title, line: decision.verdict, kicker: stateName("needs_you") }
       : { title: item.todo.title, line: item.todo.delivery?.gate, kicker: t("assistant-tasks.delivery_ok") };
@@ -199,7 +200,7 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
   const line = !open && folded.line && folded.line !== folded.kicker ? folded.line : undefined;
   const lineTone = folded.confidence === "reported" ? "text-orange" : folded.confidence === "unknown" ? "text-ink-3" : "text-ink-2";
   const delivery = shown.kind === "task" && ownerDeliveryApproval(shown.todo);
-  const deliveryDecision = delivery && !shown.approvalElsewhere && answerableDecisionAsk(shown.todo, shown.decisionDeferred);
+  const deliveryDecision = delivery && !shown.approvalElsewhere && rowDecisionAsk(shown.todo, shown.decisionDeferred);
   const time = !open && (!delivery || deliveryDecision || shown.asks.length) ? needsYouTime(shown) : undefined;
   const decisionTitle = open && shown.kind === "task" && isDecision(shown.todo) && (!delivery || Boolean(deliveryDecision));
   const choiceStart = decisionTitle && shown.kind === "task" && shown.asks.length === 0 &&
