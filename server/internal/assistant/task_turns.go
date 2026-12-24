@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -1552,7 +1553,9 @@ func deferUnconfirmedListStart(ctx context.Context, s *Service, t Todo, mid, sid
 			_, endedAt, _, hasTimer := s.tasks.settle.Lookup(SessionRef{MachineID: s.canonical(mid), SessionID: sid})
 			k, at, _ := supervisionTimes(cur.Supervision)
 			return heard || s.startBeforeTakenTurn(t.ID, mid, sid, row), hasTimer && !endedAt.Before(deferAt), k, at
-		}, func() { s.cancelTaskSettleTimer(mid, sid) }, func(pctx context.Context) { s.clearDoneProgress(pctx, cur.ID) }, func(pctx context.Context) { s.taskWorks(pctx, cur, row.NativeLoop || row.GoalTurn, false, time.Time{}) })
+		}, func() { s.cancelTaskSettleTimer(mid, sid) }, func(pctx context.Context) { s.clearDoneProgress(pctx, cur.ID) }, func(pctx context.Context) {
+			s.taskWorks(codereview.WithTurnStartSource(pctx, mid, sid), cur, row.NativeLoop || row.GoalTurn, false, time.Time{})
+		})
 }
 func sessionBlocksResumed(ctx context.Context, s *Service, c proto.Session, now time.Time) bool {
 	return taskapp.SessionBlocksResumedRecovery(c, logicalrow.HasPendingInput(&c) || s.queuedFor(c.SessionID) > 0, limitTakenUp(c, now), transientRateLimited(c), s.endHeld(ctx, c.MachineID, c.SessionID))
@@ -1703,7 +1706,11 @@ func reconcileStoppedResumedForAccept(ctx context.Context, s *Service, t Todo, r
 					raw, gone = r, supersededAgents(t, r)
 				}
 				return ok && len(activeUnsupersededAgents(t, gone)) > 0, ok
-			}, func() { finishStoppedResumedAccept(ctx, s, t, resumedAt, checkWork, progKind, progAt, checkCovers) }, func() {
+			}, func() {
+				if !s.resumedRoundStop(ctx, t, resumedAt).Refuses() {
+					finishStoppedResumedAccept(ctx, s, t, resumedAt, checkWork, progKind, progAt, checkCovers)
+				}
+			}, func() {
 				listed, active := currentTaskAgents(raw, gone), activeUnsupersededAgents(t, gone)
 				unlisted := roundbind.UnlistedIndices(len(active), func(i int) (string, string) { return active[i].MachineID, active[i].SessionID }, listed)
 				roundbind.ReconcileResumedWithUnlisted(len(listed) > 0, len(unlisted), checkCovers, checkAt, s.taskWorkCurrent(t.ID, checkAt), s.tasks.turns.judging.Stopped, func(i int) (bool, bool, bool, time.Time, bool, bool, []proto.Item, bool, bool, bool, bool, func()) {
@@ -2013,7 +2020,11 @@ func startMissedTurn(ctx context.Context, s *Service, id string, nativeLoop bool
 	s.tasks.completionMu.Lock()
 	defer s.tasks.completionMu.Unlock()
 	t, ok := s.todoNow(id)
-	if !ok || t.DoneAt != nil || closed && ((t.Supervision == nil || t.Supervision.ResumedAt == nil) && roundbind.TurnPredatesRound(end.At, roundOpens(t)...) || turnClosedEarlier(ctx, s, t, source, end)) {
+	var resumedAt *time.Time
+	if t.Supervision != nil {
+		resumedAt = t.Supervision.ResumedAt
+	}
+	if !ok || t.DoneAt != nil || closed && (roundbind.MissedTurnPredatesRound(end.At, resumedAt, roundOpens(t)...) || turnClosedEarlier(ctx, s, t, source, end)) {
 		return time.Time{}, false
 	}
 	keepWait := t.waitReportedInTurn(items)
@@ -2024,11 +2035,8 @@ func startMissedTurn(ctx context.Context, s *Service, id string, nativeLoop bool
 	if closed && t.automaticReviewFollowsTurn(end.At) {
 		recoveredEndAt = end.At
 	}
-	s.taskWorks(ctx, t, nativeLoop, keepWait, recoveredEndAt, reserved)
-	s.tasks.mu.Lock()
-	started := s.tasks.working[id]
-	s.tasks.mu.Unlock()
-	return started, true
+	s.taskWorks(codereview.WithTurnStartSource(ctx, source.MachineID, source.SessionID), t, nativeLoop, keepWait, recoveredEndAt, reserved)
+	return taskWorkAt(s, id), true
 }
 
 func (t Todo) automaticReviewFollowsTurn(endAt time.Time, excludeWaitForWork ...time.Time) bool {

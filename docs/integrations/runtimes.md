@@ -646,7 +646,7 @@ On Windows the node cannot tell which process is calling (#40033), so a visitor'
 refused there (`visitor_system_unsupported`). The visitor is told why in their language.
 
 These runtimes have no isolation: a visitor there can read and write files and run commands on that computer as the owner.
-The description of the visitors' model setting says so (`desc_larkx_guest`).
+The descriptions of the two visitor model settings say so (`desc_larkx_guest`, `desc_larkx_guest_agent`).
 
 ## Existing runtimes
 

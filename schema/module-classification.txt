@@ -107,7 +107,6 @@ go server/cmd/persona-link core
 go server/cmd/persona-manager core
 go server/cmd/persona-memory-eval core
 go server/cmd/persona-node core
-go server/cmd/persona-projects core
 go server/cmd/personad core
 go server/cmd/second-opinion second-opinion
 go server/cmd/voicelint core
@@ -597,6 +596,7 @@ go server/internal/assistant/todo/mergetrain core
 go server/internal/assistant/todo/journey core
 go server/internal/assistant/todo/journey/integration core
 go server/internal/assistant/todo/projection core
+go server/internal/assistant/todo/projecttodo core
 go server/internal/assistant/todo/queuedplans core
 go server/internal/assistant/todo/roundread core
 go server/internal/assistant/todo/radar core
@@ -1106,7 +1106,6 @@ go server/internal/supervise core
 go server/internal/supervise/liveness core
 go server/internal/sysmon core
 go server/internal/taskworkspace core
-go server/internal/teamdocs core
 go server/internal/telemetry core
 go server/internal/telemetry/webindex core
 go server/internal/terminalmaintenance core
