@@ -11,8 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// The agent digest keeps the #19008 timings under their historical names (the tests pin them); the
-// values are the shared digest window/renotify/most used by the task digest too.
+// The agent digest preserves the #19008 timing names; the values are shared with the task digest.
 const (
 	agentDigestWindow   = digestWindow
 	agentDigestRenotify = digestRenotify
@@ -27,17 +26,17 @@ type agentDigestEntry struct {
 	machine, session       string
 	head, text, place      string
 	secondary, threadTitle string
+	storyText, taskLink    string
 }
 
-// digestAgentDone records a routine background-Agent completion in the shared keyed coalescer's
-// single agent window. The coalescer preserves the #19008 behavior: the first completion uses the
-// ordinary single-Agent card, later ones edit it into a summary, a fresh summary is reposted after
-// agentDigestRenotify or via the debounced trailing flush, with the same rate-limit/gone fallbacks.
+// digestAgentDone uses the shared coalescer: the first card is single-Agent, later ones edit it into a summary;
+// renotify/trailing flush and rate-limit/gone fallbacks retain the #19008 behavior.
 func (l *Layer) digestAgentDone(ctx context.Context, to assistantwire.SessionRef, v assistantwire.LarkAgentDone) {
 	l.done.Add(ctx, agentDigestKey, agentDigestEntry{
 		machine: to.MachineID, session: to.SessionID,
 		head: v.Head, text: v.Text, place: v.Place,
 		secondary: v.Secondary, threadTitle: v.ThreadTitle,
+		storyText: v.StoryText, taskLink: v.TaskLink,
 	})
 }
 
@@ -59,6 +58,7 @@ func (d agentDigestDriver) renderFirst(ctx context.Context, _ string, e agentDig
 	v := assistantwire.LarkAgentDone{
 		Head: e.head, Text: e.text, Place: e.place,
 		Secondary: e.secondary, ThreadTitle: e.threadTitle,
+		StoryText: e.storyText, TaskLink: e.taskLink,
 	}
 	return agentDoneCard(s.botLang(ctx), v, s.openButton(ctx, e.machine, e.session))
 }

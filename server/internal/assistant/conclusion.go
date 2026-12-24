@@ -217,12 +217,8 @@ func (s *Service) conclusionCard(ctx context.Context, t Todo, a acceptAsk) *botc
 	return c.Note(i18n.T(l, "assistant-reports.verdict_reply_hint"))
 }
 
-// decisionConclusionCard builds a Feishu/Lark decision card with distinct decision header/tag,
-// decoupled first-screen budgets for headline (<= decisionHeadlineMaxRunes), options
-// (<= decisionCardOptionsMaxRunes), and compact meta (<= decisionCardMetaMaxRunes) so options are
-// never starved into fragments while primary buttons stay reachable on mobile first screen, plus
-// a bordered botcard.Panel with chevron icon for evidence_detail, full option details, historical
-// request context, and raw evidence URLs.
+// decisionConclusionCard budgets headline, options and meta separately; pending story context follows the buttons so it cannot displace them.
+// Full evidence, option details and historical context stay in the bordered collapsible panel.
 func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAsk) *botcard.Card {
 	l := s.botLang(ctx)
 	loc := s.location(ctx)
@@ -262,7 +258,9 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		}
 	}
 	c.Markdown(botcard.EscapeMarkdown(verdictLine))
-	c.Note(a.Story.Text(l))
+	if !a.AcceptedAt.IsZero() {
+		c.Note(a.Story.Text(l))
+	}
 
 	optionsNeedDetail := hasOptionLeadsOverflow(&a)
 	var clippedRecommend string
@@ -435,6 +433,7 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		hint = "assistant-reports.verdict_decide_hint"
 	}
 	c.Buttons(decisionformat.CardActions(l, t.ID, a.Recommend, a.Options, ownerResponses)...)
+	c.Note(a.Story.Text(l))
 	if followUpNotice != "" {
 		c.Note(followUpNotice)
 	}

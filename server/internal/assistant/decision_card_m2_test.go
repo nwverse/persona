@@ -113,12 +113,11 @@ func TestDecisionCardM2WorstCaseFirstScreenAndCollapsible(t *testing.T) {
 			s.todos.todos[todo.ID].Title = tc.taskTitle
 			s.todos.mu.Unlock()
 
-			// Inject the 7-topic historical brief.Request.Text and active Stands to verify neither
-			// dumps inline onto the first screen.
+			// Inject historical and active context; neither may dump inline onto the first screen.
 			askedAt := time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)
 			s.tbriefs.mu.Lock()
 			if tb := s.tbriefs.briefs[s.tbriefs.links[todo.ID].Brief]; tb != nil {
-				tb.rec.StartedBy = briefByOwner
+				tb.rec.StartedBy, tb.rec.Goal, tb.rec.Reason = briefByOwner, "story-note-head "+strings.Repeat("Long goal context. ", 12), "story-tail-sentinel "+strings.Repeat("Why now context. ", 12)
 				tb.rec.Request = &BriefRequest{Text: historicalDump, At: askedAt}
 			}
 			s.tbriefs.mu.Unlock()
@@ -156,11 +155,10 @@ func TestDecisionCardM2WorstCaseFirstScreenAndCollapsible(t *testing.T) {
 				t.Errorf("header tag truncated: %q", card.Header.TextTagList[0].Text.Content)
 			}
 
-			// 2. Inspect element layout: decoupled headline/options/meta budgets before buttons, buttons
-			// reachable, bordered collapsible_panel with chevron icon collapsed by default holding metrics
-			// + raw URL + historical request.
+			// Inspect decoupled budgets, reachable buttons and the collapsed evidence/history panel.
 			decisioncard.AssertStyledDecisionPanelAndCardLimits(t, after[0], true)
 			btnIdx, panelIdx := -1, -1
+			storyNoteAfterButtons := false
 			visibleRunes := 0
 			var visibleTexts []string
 			var panelContent string
@@ -171,11 +169,13 @@ func TestDecisionCardM2WorstCaseFirstScreenAndCollapsible(t *testing.T) {
 			for i, el := range card.Body.Elements {
 				tag, _ := el["tag"].(string)
 				switch tag {
-				case "markdown":
-					content, _ := el["content"].(string)
+				case "markdown", "div":
+					content, runes := decisioncard.VisibleCardElementText(el)
 					if btnIdx < 0 {
-						visibleRunes += decisioncard.VisibleCardMarkdownRunes(content)
+						visibleRunes += runes
 						visibleTexts = append(visibleTexts, content)
+					} else if tag == "div" && strings.Contains(content, "story-note-head") && strings.Contains(content, "story-tail-sentinel") {
+						storyNoteAfterButtons = true
 					}
 				case "column_set":
 					if btnIdx < 0 {
@@ -223,6 +223,9 @@ func TestDecisionCardM2WorstCaseFirstScreenAndCollapsible(t *testing.T) {
 			if btnIdx < 0 {
 				t.Fatalf("decision card missing action buttons row:\n%s", after[0])
 			}
+			if !storyNoteAfterButtons {
+				t.Errorf("full story note must follow the action buttons, not displace them:\n%s", after[0])
+			}
 			if panelIdx < 0 {
 				t.Fatalf("decision card missing collapsible_panel:\n%s", after[0])
 			}
@@ -260,8 +263,7 @@ func TestDecisionCardM2WorstCaseFirstScreenAndCollapsible(t *testing.T) {
 				decisioncard.AssertNoMidWordCut(t, "button label", bl, allSource)
 			}
 
-			// Verify historical multi-topic dump, raw URL, and metrics are NEVER inline on first screen,
-			// and ALL live safely inside collapsible_panel without mid-word cuts!
+			// Historical dumps, raw URLs and metrics stay in the panel without mid-word cuts.
 			firstScreenJoined := strings.Join(visibleTexts, "\n")
 			for _, forbidden := range []string{"Callback gateway MR", "Migration track B", "1,516/1,516", "1.0.0.29", mrURL} {
 				if strings.Contains(firstScreenJoined, forbidden) {
