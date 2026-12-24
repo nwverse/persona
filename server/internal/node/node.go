@@ -3755,7 +3755,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return n.splitPane(ctx, p.Pane, p.Direction)
 	case "panes.agent": // "Run agent here…": a launcher's agent in a plain shell pane (panes_actions.go)
 		before := n.sessionsBefore(p.Visitor)
-		s, err := n.runAgentInPane(ctx, p.Pane, p.Launcher)
+		s, err := n.runAgentInPane(nodekit.WithVisitorIf(ctx, p.Visitor), p.Pane, p.Launcher)
 		if err != nil {
 			return nil, err
 		}

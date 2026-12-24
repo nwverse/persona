@@ -76,6 +76,7 @@
   "entry_var_context_ring": "リング",
   "entry_var_model_compact": "コンパクト",
   "entry_var_model_full": "標準",
+  "entry_var_model_only": "モデルのみ",
   "entry_var_permission_compact": "アイコンのみ",
   "entry_var_permission_label": "ラベル付き",
   "entry_var_quota_percent": "パーセント",

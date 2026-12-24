@@ -273,23 +273,27 @@ func (s *outsideTodoStore) CreateOutsideDirection(context.Context, string, db.Ou
 	return nil
 }
 
+type storedProfileSnapshot struct {
+	ActiveDirections    []string            `json:"leaders"`
+	PinnedConversations []w.ConversationPin `json:"pinned_conversations"`
+}
+
 func TestDeleteActiveDirectionWithEndDirection(t *testing.T) {
 	ctx := t.Context()
 
 	t.Run("ends pinned active direction, hands back supervised task, and is idempotent", func(t *testing.T) {
 		st := newMemTodoStore()
-		seedProfileRaw(t, st, "main-0001", []string{"lead-0001"})
 		g.Put(t, st, settings.DirectionsKey, map[string]any{
 			"lead-0001": map[string]any{"machine_id": "mac", "by": "user", "at": time.Now().UTC()},
 		})
-		g.Put(t, st, settings.ProfileKey, assistant.Settings{
-			MachineID: "mac",
-			Main:      "main-0001",
-			Leaders:   []string{"lead-0001"},
-			PinnedConversations: []w.ConversationPin{
+		g.Put(t, st, settings.ProfileKey, map[string]any{
+			"machine_id": "mac",
+			"main":       "main-0001",
+			"leaders":    []string{"lead-0001"},
+			"pinned_conversations": []w.ConversationPin{
 				{ConversationID: "lead-0001", MachineID: "mac"},
 			},
-			PinnedDirectionsMigrated: true,
+			"pinned_directions_migrated": true,
 		})
 		// A task originated by another chat and supervised by lead-0001 can be handed back to main.
 		st.todos["todo_sup"] = db.TodoRow{ID: "todo_sup", Title: "Supervised task", Origin: "other-0001", DirectionID: "lead-0001", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}
@@ -316,9 +320,9 @@ func TestDeleteActiveDirectionWithEndDirection(t *testing.T) {
 		if err := json.Unmarshal(okRec.Body.Bytes(), &resp); okRec.Code != http.StatusOK || err != nil || !resp.OK || !resp.Deleted || !resp.DirectionEnded {
 			t.Fatalf("with end_direction = %d %s (err=%v)", okRec.Code, okRec.Body, err)
 		}
-		saved := g.Read[assistant.Settings](t, st, settings.ProfileKey)
-		if slices.Contains(saved.Leaders, "lead-0001") || convpins.HasPin(saved.PinnedConversations, "lead-0001") {
-			t.Fatalf("leader/pin not cleared: leaders=%v pins=%v", saved.Leaders, saved.PinnedConversations)
+		saved := g.Read[storedProfileSnapshot](t, st, settings.ProfileKey)
+		if slices.Contains(saved.ActiveDirections, "lead-0001") || convpins.HasPin(saved.PinnedConversations, "lead-0001") {
+			t.Fatalf("leader/pin not cleared: leaders=%v pins=%v", saved.ActiveDirections, saved.PinnedConversations)
 		}
 		if sup := st.sups["todo_sup"]; sup.Supervisor != "main-0001" {
 			t.Fatalf("supervised task not handed back to main: %+v", sup)
@@ -340,17 +344,17 @@ func TestDeleteActiveDirectionWithEndDirection(t *testing.T) {
 			memTodoStore: base,
 			outside:      map[string]db.OutsideDirection{"out-0001": {MachineID: "mac", SessionID: "ext-1"}},
 		}
-		g.Put(t, st, settings.ProfileKey, assistant.Settings{
-			MachineID:            "mac",
-			Main:                 "main-0001",
-			BackgroundSupervisor: "bg-0001",
-			Leaders:              []string{"busy-0001", "orig-0001", "out-0001"},
-			PinnedConversations: []w.ConversationPin{
+		g.Put(t, st, settings.ProfileKey, map[string]any{
+			"machine_id":            "mac",
+			"main":                  "main-0001",
+			"background_supervisor": "bg-0001",
+			"leaders":               []string{"busy-0001", "orig-0001", "out-0001"},
+			"pinned_conversations": []w.ConversationPin{
 				{ConversationID: "pin-0001", MachineID: "mac"},
 				{ConversationID: "busy-0001", MachineID: "mac"},
 				{ConversationID: "orig-0001", MachineID: "mac"},
 			},
-			PinnedDirectionsMigrated: true,
+			"pinned_directions_migrated": true,
 		})
 		g.Put(t, st, settings.DirectionsKey, map[string]any{
 			"busy-0001": map[string]any{"machine_id": "mac", "by": "user", "at": time.Now().UTC()},
@@ -393,10 +397,10 @@ func TestDeleteActiveDirectionWithEndDirection(t *testing.T) {
 		}
 
 		// None of the refused directions may have been ended or unpinned.
-		saved := g.Read[assistant.Settings](t, st, settings.ProfileKey)
+		saved := g.Read[storedProfileSnapshot](t, st, settings.ProfileKey)
 		for _, lead := range []string{"busy-0001", "orig-0001", "out-0001"} {
-			if !slices.Contains(saved.Leaders, lead) {
-				t.Fatalf("refused delete ended direction %s: leaders=%v", lead, saved.Leaders)
+			if !slices.Contains(saved.ActiveDirections, lead) {
+				t.Fatalf("refused delete ended direction %s: leaders=%v", lead, saved.ActiveDirections)
 			}
 		}
 		for _, pinned := range []string{"pin-0001", "busy-0001", "orig-0001"} {
@@ -414,6 +418,59 @@ func TestDeleteActiveDirectionWithEndDirection(t *testing.T) {
 		svc.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, g.Root+"/conversations/plain-0001", strings.NewReader(`{"machine_id":"mac","end_direction":true}`)))
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"deleted":true`) || strings.Contains(rec.Body.String(), "direction_ended") {
 			t.Fatalf("ordinary delete with end_direction = %d %s", rec.Code, rec.Body)
+		}
+	})
+
+	t.Run("retries hand-back for an already-ended direction with remaining supervised task", func(t *testing.T) {
+		st := newMemTodoStore()
+		endedAt := time.Now().UTC().Add(-time.Minute)
+		g.Put(t, st, settings.ProfileKey, map[string]any{
+			"machine_id":                 "mac",
+			"main":                       "main-0001",
+			"pinned_directions_migrated": true,
+		})
+		g.Put(t, st, settings.DirectionsKey, map[string]any{
+			"ended-0001": map[string]any{"machine_id": "mac", "by": "user", "at": endedAt.Add(-time.Hour), "ended_at": endedAt},
+		})
+		// Residual supervised task originated by another chat after the direction had already left leaders.
+		st.todos["todo_retry"] = db.TodoRow{ID: "todo_retry", Title: "Residual supervised task", Origin: "other-0001", DirectionID: "ended-0001", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}
+		st.sups["todo_retry"] = db.TodoSupervisionRow{TodoID: "todo_retry", Supervisor: "ended-0001", SupervisorSource: "explicit", UpdatedAt: time.Now().UTC()}
+
+		// Ordinary conversation with an active supervised task must never auto-hand-back even with end_direction: true.
+		st.todos["todo_plain_sup"] = db.TodoRow{ID: "todo_plain_sup", Title: "Ordinary supervised task", Origin: "other-0001", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}
+		st.sups["todo_plain_sup"] = db.TodoSupervisionRow{TodoID: "todo_plain_sup", Supervisor: "plain-sup-0001", SupervisorSource: "explicit", UpdatedAt: time.Now().UTC()}
+
+		svc, _ := newHandoffService(t, st, idleAssistant("main-0001"), idleAssistant("ended-0001"), idleAssistant("plain-sup-0001"))
+		endedPath := g.Root + "/conversations/ended-0001"
+
+		// Without end_direction, the residual supervised task still blocks deletion with 409 conversation_busy.
+		withoutFlag := httptest.NewRecorder()
+		svc.ServeHTTP(withoutFlag, httptest.NewRequest(http.MethodDelete, endedPath, strings.NewReader(`{"machine_id":"mac"}`)))
+		if withoutFlag.Code != http.StatusConflict || !strings.Contains(withoutFlag.Body.String(), `"conversation_busy"`) {
+			t.Fatalf("ended direction without end_direction = %d %s, want 409 conversation_busy", withoutFlag.Code, withoutFlag.Body)
+		}
+		if sup := st.sups["todo_retry"]; sup.Supervisor != "ended-0001" {
+			t.Fatalf("delete without end_direction mutated supervisor: %+v", sup)
+		}
+
+		// An ordinary non-direction conversation with a supervised task still returns 409 even with end_direction: true.
+		plainRec := httptest.NewRecorder()
+		svc.ServeHTTP(plainRec, httptest.NewRequest(http.MethodDelete, g.Root+"/conversations/plain-sup-0001", strings.NewReader(`{"machine_id":"mac","end_direction":true}`)))
+		if plainRec.Code != http.StatusConflict || !strings.Contains(plainRec.Body.String(), `"conversation_busy"`) {
+			t.Fatalf("ordinary supervised chat with end_direction = %d %s, want 409 conversation_busy", plainRec.Code, plainRec.Body)
+		}
+		if sup := st.sups["todo_plain_sup"]; sup.Supervisor != "plain-sup-0001" {
+			t.Fatalf("ordinary supervised chat mutated supervisor: %+v", sup)
+		}
+
+		// Retrying DELETE with end_direction: true hands the residual task back to main and deletes the conversation.
+		retryRec := httptest.NewRecorder()
+		svc.ServeHTTP(retryRec, httptest.NewRequest(http.MethodDelete, endedPath, strings.NewReader(`{"machine_id":"mac","end_direction":true}`)))
+		if retryRec.Code != http.StatusOK || !strings.Contains(retryRec.Body.String(), `"deleted":true`) || strings.Contains(retryRec.Body.String(), "direction_ended") {
+			t.Fatalf("ended direction retry with end_direction = %d %s", retryRec.Code, retryRec.Body)
+		}
+		if sup := st.sups["todo_retry"]; sup.Supervisor != "main-0001" {
+			t.Fatalf("residual supervised task not handed back to main: %+v", sup)
 		}
 	})
 }

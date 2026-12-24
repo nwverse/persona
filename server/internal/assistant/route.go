@@ -381,7 +381,24 @@ func (s *Service) directionTodoOps() convpins.DirectionTodoOps {
 			return err
 		},
 		s.logf,
-	)
+	).WithAfterClaim(func(ctx context.Context, dirID string, claimed []string) {
+		cfg, lists := s.settings(ctx), machineSessions{}
+		convpins.SuperviseClaimedDirectionTasks(ctx, dirID, claimed,
+			s.runtimeWithoutSupervisionPolicy(ctx, s.directionMachine(ctx, cfg, dirID), dirID),
+			func(tid string) (bool, bool, bool, bool, bool, bool) {
+				cur, ok := s.todoNow(tid)
+				_, rep := s.reporterOf(ctx, cur.Origin)
+				return cur.Supervision != nil, cur.DoneAt != nil, cur.Cancelled(), slices.ContainsFunc(cur.Agents, func(a TodoAgent) bool { return a.active() }), rep, ok
+			},
+			func(ctx context.Context, tid, dir string) error {
+				return s.superviseTodo(ctx, tid, dir, nil, 0, "plan")
+			},
+			func(ctx context.Context, tid string) {
+				if updated, ok := s.todoNow(tid); ok && updated.DoneAt == nil {
+					s.watchTurn(ctx, updated, s.taskAgentsIn(ctx, updated, lists))
+				}
+			})
+	})
 }
 
 func (s *Service) handBackDirectionTasks(ctx context.Context, id string) int {
