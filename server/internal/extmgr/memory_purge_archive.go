@@ -43,10 +43,6 @@ func (a archiveMemoryPurge) run(ctx context.Context, t assistantwire.PurgeTombst
 	if !found || i.Tombstone.Epoch != t.Epoch || !i.LocalSettled() {
 		return 0, 0, memorypurge.ErrReadback
 	}
-	// Node memory files have no route into the archive retain grant.
-	if i.Tombstone.Selector.Artifact != nil {
-		return 0, 0, nil
-	}
 	if i.ArchiveScope == nil {
 		return 0, 0, memorypurge.ErrReadback
 	}

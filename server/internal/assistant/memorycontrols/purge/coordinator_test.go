@@ -205,3 +205,44 @@ func TestPurgeRestoreMergesNewerTombstones(t *testing.T) {
 		t.Fatalf("merge: %+v %v", merged, err)
 	}
 }
+
+func TestPurgeArtifactRequiresNoEngineReceipt(t *testing.T) {
+	ctx := t.Context()
+	note := assistantwire.PurgeSelector{Artifact: &assistantwire.PurgeArtifact{ID: "note", Machine: "example", Scope: "default", Name: "note.md"}}
+	first := assistantwire.PurgeTarget{Installation: "one", Dataset: "memory"}
+	later := assistantwire.PurgeTarget{Installation: "two", Dataset: "memory"}
+	st := &ledgerStore{}
+	i, err := Accept(ctx, st, "note", note, []assistantwire.PurgeTarget{first})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if i, err = ArtifactDone(ctx, st, i.Tombstone); err != nil || i.Phase != assistantwire.PurgeComplete {
+		t.Fatalf("local file purge: %+v %v", i, err)
+	}
+	if err := Register(ctx, st, []assistantwire.PurgeTarget{later}); err != nil {
+		t.Fatal(err)
+	}
+	l, err := Load(ctx, st)
+	if err != nil || SourcePurged(l) || l.Intents["note"].Pending() || len(l.Intents["note"].Receipts) != 0 {
+		t.Fatalf("new installation inherited a local file purge: %+v %v", l, err)
+	}
+	// An earlier build stored receipts for a local file. They no longer block.
+	old := l.Intents["note"]
+	old.Phase = assistantwire.PurgeEnginePending
+	old.Receipts = []assistantwire.PurgeReceipt{{Target: first, ID: "note", Epoch: old.Tombstone.Epoch, Pending: 1}}
+	l.Intents["note"] = old
+	if old.Pending() || TargetBlocked(l, first) {
+		t.Fatalf("an earlier local file purge still blocks: %+v", old)
+	}
+	merged, err := assistantwire.MergePurgeRestore(assistantwire.PurgeLedger{}, l)
+	if err != nil || TargetBlocked(merged, first) || !ArtifactPending(merged, "note") {
+		t.Fatalf("restore: %+v %v", merged, err)
+	}
+	if _, err := Accept(ctx, st, "connector", assistantwire.PurgeSelector{Source: "connector"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	l, err = Load(ctx, st)
+	if err != nil || !SourcePurged(l) || !TargetBlocked(l, first) || !TargetBlocked(l, later) {
+		t.Fatalf("connector deletion did not fence every dataset: %+v %v", l, err)
+	}
+}

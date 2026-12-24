@@ -1902,6 +1902,9 @@ and `conflict` means that it tracks the document without a verified copy, which 
 `purge_id` and can carry a higher `source_revision`. A completed purge covers the whole document at any revision. Recall
 and retain stay closed for the dataset until every document is verified.
 
+A v1 memory source offers no such proof, so it stays closed after any connector's data is deleted. Forgetting one local
+memory file closes no memory source: those files are never sent to an extension.
+
 `kb_search` validates the primary provider's semantic matches against the caller's space, the requested source kind,
 and source sensitivity. A retained match is dropped once its local
 document or entity is deleted. It packs deduplicated matches in the provider's relevance order within a 3 KiB JSON budget.

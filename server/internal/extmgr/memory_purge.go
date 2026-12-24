@@ -209,8 +209,8 @@ func (h *Manager) retryMemoryPurges(ctx context.Context, st memorypurge.Store) {
 			continue
 		}
 		t := intent.Tombstone
-		if t.Selector.Artifact != nil && !intent.LocalSettled() {
-			// The provenance service owns node file cleanup.
+		if t.Selector.Artifact != nil {
+			// The provenance service owns node file cleanup, and no engine holds a copy.
 			continue
 		}
 		finish := func() {}
@@ -235,11 +235,7 @@ func (h *Manager) retryMemoryPurges(ctx context.Context, st memorypurge.Store) {
 		if err == nil {
 			if i, ok := current.Intents[t.ID]; ok && i.Pending() {
 				round, cancel := context.WithTimeout(ctx, kbForgetWait)
-				if i.Tombstone.Selector.Artifact != nil {
-					_, _ = memorypurge.ResumeEngines(round, st, i, h.resolvePurgeEngine)
-				} else {
-					_, _ = h.resumeConnectorPurge(round, st, i, false)
-				}
+				_, _ = h.resumeConnectorPurge(round, st, i, false)
 				cancel()
 			}
 		}

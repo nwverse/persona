@@ -125,8 +125,23 @@ func (s PurgeSelector) Equal(other PurgeSelector) bool {
 		slices.Equal(s.ArchiveSources, other.ArchiveSources) && reflect.DeepEqual(s.Artifact, other.Artifact)
 }
 
-func (t PurgeTombstone) PendingReceipt(target PurgeTarget) PurgeReceipt {
-	return PurgeReceipt{Target: target, ID: t.ID, Epoch: t.Epoch, Pending: 1}
+// Require adds a pending receipt for each dataset that can hold copies of the deleted source. Node memory files are
+// never sent to an extension, so forgetting one requires nothing from them.
+func (i *PurgeIntent) Require(targets ...PurgeTarget) {
+	if i.Tombstone.Selector.Artifact != nil {
+		return
+	}
+	for _, target := range targets {
+		i.Receipts = append(i.Receipts, PurgeReceipt{Target: target, ID: i.Tombstone.ID, Epoch: i.Tombstone.Epoch, Pending: 1})
+	}
+}
+
+// Blocks reports whether target still has to prove this deletion. An empty target asks for any dataset. Earlier
+// ledgers can hold receipts for a memory file, which never block.
+func (i PurgeIntent) Blocks(target PurgeTarget) bool {
+	return i.Tombstone.Selector.Artifact == nil && slices.ContainsFunc(i.Receipts, func(r PurgeReceipt) bool {
+		return !r.Verified && (target == PurgeTarget{} || r.Target == target)
+	})
 }
 
 func (i PurgeIntent) LocalSettled() bool {
@@ -137,7 +152,7 @@ func (i PurgeIntent) LocalSettled() bool {
 }
 
 func (i PurgeIntent) Pending() bool {
-	return !i.LocalSettled() || slices.ContainsFunc(i.Receipts, func(r PurgeReceipt) bool { return !r.Verified })
+	return !i.LocalSettled() || i.Blocks(PurgeTarget{})
 }
 
 // Advance projects the persisted obligations onto their lifecycle phase.
@@ -165,7 +180,7 @@ func (l *PurgeLedger) RegisterTargets(targets []PurgeTarget) bool {
 		l.Installations = append(l.Installations, target)
 		changed = true
 		for id, intent := range l.Intents {
-			intent.Receipts = append(intent.Receipts, intent.Tombstone.PendingReceipt(target))
+			intent.Require(target)
 			if intent.LocalSettled() {
 				intent.Advance()
 			}
@@ -193,9 +208,7 @@ func MergePurgeRestore(saved, current PurgeLedger) (PurgeLedger, error) {
 		}
 		t := live.Tombstone
 		i := PurgeIntent{Tombstone: t, Phase: PurgeFenced, InboxDone: !t.Selector.IncludeInbox, ArchiveScope: live.ArchiveScope}
-		for _, target := range saved.Installations {
-			i.Receipts = append(i.Receipts, t.PendingReceipt(target))
-		}
+		i.Require(saved.Installations...)
 		saved.Intents[id] = i
 	}
 	if len(saved.Intents) != 0 {

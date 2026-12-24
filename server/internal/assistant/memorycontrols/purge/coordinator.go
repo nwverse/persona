@@ -179,9 +179,7 @@ func Accept(ctx context.Context, st Store, id assistantwire.PurgeID, selector as
 		l.Epoch++
 		t := assistantwire.PurgeTombstone{ID: requestID, Selector: selector, Epoch: l.Epoch}
 		intent := assistantwire.PurgeIntent{Tombstone: t, Phase: assistantwire.PurgeAccepted, InboxDone: !selector.IncludeInbox}
-		for _, target := range l.Installations {
-			intent.Receipts = append(intent.Receipts, t.PendingReceipt(target))
-		}
+		intent.Require(l.Installations...)
 		// Accepted and fenced are deliberately in the same durable update:
 		// there is no committed window in which a deletion can still recall.
 		intent.Phase = assistantwire.PurgeFenced
@@ -324,10 +322,18 @@ func SourceBlocked(l assistantwire.PurgeLedger, source string, inbox bool) bool 
 
 func TargetBlocked(l assistantwire.PurgeLedger, target assistantwire.PurgeTarget) bool {
 	for _, i := range l.Intents {
-		for _, r := range i.Receipts {
-			if r.Target == target && !r.Verified {
-				return true
-			}
+		if i.Blocks(target) {
+			return true
+		}
+	}
+	return false
+}
+
+// SourcePurged reports whether any connector source was ever deleted. Forgotten memory files do not count.
+func SourcePurged(l assistantwire.PurgeLedger) bool {
+	for _, i := range l.Intents {
+		if i.Tombstone.Selector.Artifact == nil {
+			return true
 		}
 	}
 	return false

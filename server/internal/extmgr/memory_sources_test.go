@@ -58,6 +58,43 @@ func TestMemorySourcePurgeQuarantinesLegacyRecall(t *testing.T) {
 	}
 }
 
+func TestMemorySourceForgettingLocalFileKeepsLegacyRecall(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	installForTest(t, h, memorySourcePackage(t))
+	ctx := t.Context()
+	bounds := MemoryReadBounds{PageLimit: 200, ReadTimeout: time.Second * 10, TotalMost: 1 << 20, CallTimeout: time.Second * 3, AnswerMost: 1 << 20}
+	available := func() bool {
+		reads := h.MemorySourceReads(ctx, bounds)
+		return len(reads) == 1 && reads[0].Err == nil && len(reads[0].Pages) > 0
+	}
+	waitLong(t, "memory source read", available)
+	st := memorypurge.StoreOf(h.store)
+	i, err := memorypurge.Accept(ctx, st, "forget-note", assistantwire.PurgeSelector{
+		Artifact: &assistantwire.PurgeArtifact{ID: "note", Machine: "example", Scope: "default", Name: "note.md"},
+	}, h.memoryPurgeInventory())
+	if err != nil || len(i.Receipts) != 0 {
+		t.Fatalf("a local file required an extension receipt: %+v %v", i, err)
+	}
+	if !available() {
+		t.Fatal("legacy source was quarantined while the local file was being removed")
+	}
+	i, err = memorypurge.ArtifactDone(ctx, st, i.Tombstone)
+	if err != nil || i.Phase != assistantwire.PurgeComplete || !available() {
+		t.Fatalf("legacy source was quarantined after the local file was removed: %+v %v", i, err)
+	}
+	// A connector deletion still quarantines the same source.
+	c, err := memorypurge.Accept(ctx, st, "forget-connector", assistantwire.PurgeSelector{Source: "connector"}, h.memoryPurgeInventory())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := memorypurge.ArchiveDone(ctx, st, c.Tombstone, assistantwire.KBForgotten{}); err != nil {
+		t.Fatal(err)
+	}
+	if reads := h.MemorySourceReads(ctx, bounds); len(reads) != 1 || !errors.Is(reads[0].Err, memorypurge.ErrRevoked) {
+		t.Fatalf("legacy source recalled after a connector deletion: %+v", reads)
+	}
+}
+
 // serveMemorySourceExtensionForTest is a fake memory extension's program: memory.entries answers two pages of fake
 // entries, the second after the cursor "page-2".
 func serveMemorySourceExtensionForTest() {

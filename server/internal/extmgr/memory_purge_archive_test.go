@@ -3,7 +3,6 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"testing"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -36,13 +35,12 @@ func TestMemoryPurgeUnrelatedArtifactKeepsPrimaryAvailable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := read(); !errors.Is(got.Err, memorypurge.ErrRevoked) {
-		t.Fatalf("fence not held before cleanup: %+v", got)
-	}
-	if _, err := memorypurge.ArtifactDone(ctx, st, intent.Tombstone); err != nil {
-		t.Fatal(err)
-	}
-	for range 5 {
+	for _, settled := range []bool{false, true, true} {
+		if settled {
+			if intent, err = memorypurge.ArtifactDone(ctx, st, intent.Tombstone); err != nil || intent.Phase != assistantwire.PurgeComplete {
+				t.Fatalf("forgotten note waited for an engine: %+v %v", intent, err)
+			}
+		}
 		h.retryMemoryPurges(ctx, st)
 		if got := read(); got.Err != nil || len(got.Pages) == 0 || got.Pages[0].Entries[0].Text != "assistant-only v2 pool" {
 			t.Fatalf("primary failed to recall its scoped data: %+v", got)
@@ -55,8 +53,8 @@ func TestMemoryPurgeUnrelatedArtifactKeepsPrimaryAvailable(t *testing.T) {
 	grant, _ := h.memoryRetainGrant()
 	legacy := grant.target
 	legacy.Dataset = binding.Contribution
-	if err != nil || memorypurge.TargetBlocked(ledger, grant.target) || !memorypurge.TargetBlocked(ledger, legacy) {
-		t.Fatalf("scoped and legacy fences did not settle independently: %v %+v", err, ledger.Intents)
+	if err != nil || memorypurge.TargetBlocked(ledger, grant.target) || memorypurge.TargetBlocked(ledger, legacy) {
+		t.Fatalf("a local memory file fenced an extension dataset: %v %+v", err, ledger.Intents)
 	}
 }
 

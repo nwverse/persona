@@ -548,7 +548,7 @@ func (ps *extensions) memoryPurgeReadPolicy(ledger assistantwire.PurgeLedger, ta
 			candidate.Dataset = target.binding.Dataset
 			if archive, ok := ps.retainPurgeTarget(p); ok && archive == candidate && target.source.SupportsMethod(extension.MemorySourceRetainMethod) {
 				// A legacy pool cannot substitute for a separately verified scoped dataset.
-				return slices.Contains(ledger.Installations, candidate) && !memorypurge.TargetBlocked(ledger, candidate), legacyAllowed && len(ledger.Intents) == 0
+				return slices.Contains(ledger.Installations, candidate) && !memorypurge.TargetBlocked(ledger, candidate), legacyAllowed && !memorypurge.SourcePurged(ledger)
 			}
 			return legacyAllowed && !memorypurge.TargetBlocked(ledger, candidate), legacyAllowed
 		}
