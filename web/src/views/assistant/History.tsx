@@ -55,6 +55,9 @@ import { HealthArchiveLink } from "../spaces/HealthArchiveLink";
 const NONE: Session[] = [];
 // A row's line under its title: the matching words of a search, or else its last message.
 const ROW_LINE = "mt-0.5 block truncate text-[12px] text-ink-3";
+// The row's More button from `sm` up: hidden until the row is hovered or the button has keyboard focus, and always shown where
+// the device cannot hover, since `group-hover` never matches there and nothing else would reveal it (#40784).
+const ROW_MORE_REVEAL = "sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100 [@media(hover:none)]:opacity-100";
 // The pill beside a row's title ("Main chat", "Built in"): one shape, each in its own colors.
 const pill = (bg: string, ink: string) => `inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-full ${bg} px-2 text-[11px] font-medium ${ink}`;
 // The /history/archived address opens the dedicated Archived view (#21060). It is not an origin filter:
@@ -739,7 +742,7 @@ function ConvRow({ s, main, now, said, fit, order, taskChats, onRename, onArchiv
         label={t("assistant-history.more")}
         onClick={menu.open}
         active={!!menu.anchor}
-        className={menu.anchor ? "" : "sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"}
+        className={menu.anchor ? "" : ROW_MORE_REVEAL}
       />
       {deleting && <ConversationDeleteConfirmation s={s} onClose={() => setDeleting(false)} />}
       {managingDirection && (
