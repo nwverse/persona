@@ -82,6 +82,14 @@ func AgyAssistantPrewarmQuery(session string) assistantwire.MCPToolsQuery {
 	}
 }
 
+// AgyPrewarmQuery returns the Antigravity prewarm query matching local_routes for assistant or coding-agent sessions.
+func AgyPrewarmQuery(session string, assistant bool) assistantwire.MCPToolsQuery {
+	if assistant {
+		return AgyAssistantPrewarmQuery(session)
+	}
+	return PrewarmQuery(session, false)
+}
+
 func Clone(res assistantwire.MCPToolsReply) assistantwire.MCPToolsReply {
 	out := res
 	out.SOTALoading = slices.Clone(res.SOTALoading)

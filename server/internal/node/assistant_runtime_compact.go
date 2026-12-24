@@ -191,13 +191,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 		return nil, err
 	}
 	if host != nil && host.agent() == agyAgent && id != "" && !noOwnerData {
-		// Idle compactions run after >=10 idle minutes, past the 5-minute MCP snapshot cache TTL.
-		// Warm the hub tool snapshot before session.send so agy's preload hits cache or joins the in-flight RPC.
-		if isAssistant || isInbox {
-			n.prewarmMCPDiscovery(id, true, localext.AgyAssistantPrewarmQuery(id))
-		} else {
-			n.prewarmMCPDiscovery(id, false)
-		}
+		n.prewarmMCPDiscovery(id, isAssistant || isInbox, localext.AgyPrewarmQuery(id, isAssistant || isInbox))
 	}
 	var agyCompaction *agyCompactionCursor
 	localAgy := localAgyCompactionRuntime(host)
