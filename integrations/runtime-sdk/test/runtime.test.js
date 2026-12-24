@@ -227,6 +227,24 @@ test('assistant worker PID snapshots report updates and replay only live workers
   await until('empty snapshot', () => Object.keys(node.last('runtime.assistant_pids').pids).length === 0)
 })
 
+test('assistantPid reports write_sandboxed and write_profiles snapshot when assistantWriteBoundary is enabled', async (t) => {
+  const node = await startFakeNode(t, { features: ['assistant_pids'] })
+  const rt = createRuntime(minimal({ start: async () => ({}), send: async () => {} }), { runtime: 'toy', assistant: true, assistantEnvironment: true, assistantWriteBoundary: true, socketPath: node.path, refreshMs: 0 })
+  t.after(() => rt.stop())
+  await rt.start()
+  rt.assistantPid('s1', 110, { writeSandboxed: true, writeProfile: 'prof-1' })
+  await until('sandboxed worker', () => node.last('runtime.assistant_pids')?.write_profiles?.s1 === 'prof-1')
+  assert.deepEqual(node.last('runtime.assistant_pids'), { pids: { s1: 110 }, write_sandboxed: { s1: true }, write_profiles: { s1: 'prof-1' } })
+  rt.assistantPid('s1', 110, { writeSandboxed: true, writeProfile: 'prof-2' })
+  await until('updated profile', () => node.last('runtime.assistant_pids')?.write_profiles?.s1 === 'prof-2')
+  assert.deepEqual(node.last('runtime.assistant_pids'), { pids: { s1: 110 }, write_sandboxed: { s1: true }, write_profiles: { s1: 'prof-2' } })
+  rt.assistantPid('s1', 110, { writeSandboxed: false })
+  await until('unsandboxed clears', () => node.last('runtime.assistant_pids')?.write_sandboxed?.s1 === undefined && node.last('runtime.assistant_pids')?.write_profiles?.s1 === undefined)
+  rt.assistantPid('s1', 0)
+  await until('exit clears both', () => Object.keys(node.last('runtime.assistant_pids').pids).length === 0)
+  assert.deepEqual(node.last('runtime.assistant_pids'), { pids: {}, write_sandboxed: {}, write_profiles: {} })
+})
+
 test('the last assistant worker exiting while the hub is down replays an empty snapshot when it returns', async (t) => {
   const node = await startFakeNode(t, { features: ['assistant_pids'] })
   const rt = createRuntime(minimal({ start: async () => ({}), send: async () => {} }), {
@@ -975,6 +993,26 @@ test('live text is throttled to the latest whole text, and ends empty', async (t
   assert.ok(!n.all('session.delta').some((d) => d.text.startsWith('ignored')), 'unwatched sessions get no deltas')
   rt.streamEnd('s1')
   await until('end', () => n.last('session.delta')?.text === '')
+})
+
+test('a replacement node gets the active stream once, even before another token', async (t) => {
+  const n = await startFakeNode(t)
+  const rt = createRuntime(minimal({ close: async () => {} }), { runtime: 'toy', socketPath: n.path, retryMs: 20 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  const session = { session_id: 's1' }
+  await n.peer.call('session.watch', session)
+  rt.stream('s1', 'first')
+  await until('first snapshot', () => n.last('session.delta')?.text === 'first')
+  n.peer.close(new Error('node restarting'))
+  await until('runtime reconnects', () => n.hellos === 2)
+  rt.stream('s1', 'first part')
+  await n.peer.call('session.watch', { ...session, transcript: true })
+  await n.peer.call('session.watch', session)
+  await n.peer.call('session.close', session)
+  await n.peer.call('session.watch', session)
+  assert.deepEqual(n.all('session.delta').map(d => d.text), ['first', 'first part', 'first part', ''])
 })
 
 test('a stream ending after unwatch clears the published text and cancels its pending batch', async (t) => {

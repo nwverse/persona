@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -213,7 +214,7 @@ func (c *Component) applyBinding(ctx context.Context, id string, p ModelPurpose,
 			b.Model = "" // the parent explicitly ran without a model override
 		}
 	}
-	if id != "agent.new" {
+	if id != "agent.new" && id != PurposeLarkxGuestAgent {
 		if rt, _ := params["runtime"].(string); rt == "agentsdk" || rt == "cli" {
 			delete(params, "runtime")
 		}
@@ -231,7 +232,7 @@ func (c *Component) applyBinding(ctx context.Context, id string, p ModelPurpose,
 	}
 	if effort, _ := params["effort"].(string); strings.TrimSpace(effort) != "" {
 		b.Effort = strings.TrimSpace(effort)
-	} else if native, _ := params["launcher_default_effort"].(bool); id == "agent.new" && native && launcher != "" {
+	} else if native, _ := params["launcher_default_effort"].(bool); (id == "agent.new" || id == PurposeLarkxGuestAgent) && native && launcher != "" {
 		b.Effort = ""
 	} else if modelOverridden {
 		// An explicit model override different from the purpose's configured model must not inherit that
@@ -430,7 +431,12 @@ func (c *Component) FinishModel(ctx context.Context, id string, params map[strin
 	for _, provider := range c.StoredLaunchers(ctx) {
 		if provider.Name == name && b.Model == "" {
 			if model, unlisted := UnlistedGatewayModel(provider, ""); unlisted {
-				return i18n.Err("assistant-model_profiles.err_tier_model_not_listed", i18n.Args{"launcher": provider.Name, "model": model})
+				if refreshed := c.refreshExpiredGatewayCatalog(ctx, provider); refreshed.GatewayCatalog != provider.GatewayCatalog {
+					model, unlisted = UnlistedGatewayModel(refreshed, "")
+				}
+				if unlisted {
+					return i18n.Err("assistant-model_profiles.err_tier_model_not_listed", i18n.Args{"launcher": provider.Name, "model": model})
+				}
 			}
 		}
 		// A direct API provider speaking Messages starts Claude on its gateway (node, contract #2455 §2);
@@ -530,12 +536,23 @@ func (c *Component) resolveFallbackLauncherBinding(ctx context.Context, purposeI
 	}
 	now := time.Now()
 	providers := c.ModelProviders(ctx)
+	type evaluatedTarget struct {
+		target proto.FallbackTarget
+		reason string
+	}
+	var evaluated []evaluatedTarget
 	chosen, ok := fallback.SelectLauncher(fallback.Expand(managedLaunchersOf(stored), name, "", ""), b, func(t proto.FallbackTarget) (bool, bool, bool) {
+		reason := ""
+		defer func() {
+			evaluated = append(evaluated, evaluatedTarget{target: t, reason: reason})
+		}()
 		ln, isL := strings.CutPrefix(t.Provider, "launcher.")
 		if !isL || ln == "" || proto.IsExternalLauncher(ln) {
+			reason = "non_launcher"
 			return false, false, false
 		}
 		if _, unlisted := unlistedFallbackTarget(stored, t, b.Model); unlisted {
+			reason = "unlisted"
 			return false, false, false
 		}
 		var managedEntry *StoredLauncher
@@ -546,15 +563,18 @@ func (c *Component) resolveFallbackLauncherBinding(ctx context.Context, purposeI
 			}
 		}
 		if managedEntry != nil && managedEntry.Kind == "api" && !MessagesAPI(managedEntry.API) {
+			reason = "unsupported_api"
 			return false, false, false
 		}
 		sub, found := lookupFallbackSubProvider(t.Provider, providers, stored)
 		if !found {
+			reason = "missing_provider"
 			return false, false, false
 		}
 		if p.ID == kb.PurposeMeetingRoom {
 			rm, ok, isolated := onRoomMachine(sub, stored, roomHere)
 			if !ok {
+				reason = "room_incompatible"
 				return false, false, false
 			}
 			if isolated {
@@ -564,22 +584,26 @@ func (c *Component) resolveFallbackLauncherBinding(ctx context.Context, purposeI
 			sub = rm
 		}
 		if !c.ModelProviderCompatible(p, sub, stored) {
+			reason = "provider_incompatible"
 			return false, false, false
 		}
 		target := proto.Launcher{Name: ln}
 		if managedEntry != nil && managedEntry.Kind == "api" && MessagesAPI(managedEntry.API) {
 			if machine != "" && !c.UsableOn(ctx, *managedEntry, machine) {
+				reason = "unusable_on_machine"
 				return false, false, false
 			}
 			target = proto.Launcher{Name: managedEntry.Name, BaseURL: managedEntry.BaseURL, Model: managedEntry.Model, Source: "persona"}
 		} else if hereKnown {
 			idx := slices.IndexFunc(here, func(l proto.Launcher) bool { return l.Name == ln })
 			if idx < 0 {
+				reason = "missing_on_machine"
 				return false, false, false
 			}
 			target = here[idx]
 			cfgL := assistantwire.ConfiguredLauncher{Launcher: target, AgentType: cmp.Or(sub.Agent, viewAgent(LauncherView{Name: target.Name, Agent: target.Agent}))}
 			if !c.ModelLauncherCompatible(p, cfgL, stored) {
+				reason = "launcher_incompatible"
 				return false, false, false
 			}
 		}
@@ -587,15 +611,55 @@ func (c *Component) resolveFallbackLauncherBinding(ctx context.Context, purposeI
 		if machine != "" {
 			if _, bad := c.LauncherUnusable(ctx, machine, ln); bad {
 				healthy = false
+				reason = "launcher_unhealthy"
 			}
 		}
 		saturated := false
 		if healthy && machine != "" && len(accounts) > 0 {
 			h := c.candidateHeadroom(ctx, accounts, machine, target, cmp.Or(t.Model, b.Model), now, CandidatePolicyOrdered)
 			saturated = h.Known && h.H <= 0
+			if saturated {
+				reason = "quota_saturated"
+			}
 		}
 		return true, healthy, saturated
 	})
+	// SelectLauncher can return an earlier degraded candidate only after evaluating later targets. Attribute after
+	// selection so that a last-resort winner is never mislabeled as skipped.
+	skipped := make([]string, 0, len(evaluated))
+	selectedReason := ""
+	for _, candidate := range evaluated {
+		model := cmp.Or(candidate.target.Model, b.Model)
+		if ok && chosen.Provider == candidate.target.Provider && chosen.Model == model && chosen.Effort == cmp.Or(candidate.target.Effort, b.Effort) {
+			selectedReason = candidate.reason
+			continue
+		}
+		if candidate.reason == "" {
+			continue
+		}
+		target := candidate.target.Provider
+		if model != "" {
+			target += "/" + model
+		}
+		skipped = append(skipped, target+":"+candidate.reason)
+	}
+	if !ok || len(skipped) > 0 || selectedReason != "" {
+		level := slog.LevelInfo
+		selectedProvider, selectedModel := "", ""
+		if ok {
+			selectedProvider, selectedModel = chosen.Provider, chosen.Model
+		} else {
+			level = slog.LevelWarn
+		}
+		slog.Log(ctx, level, "composite fallback launcher selection",
+			"purpose", purposeID,
+			"machine", machine,
+			"fallback_launcher", name,
+			"selected_provider", selectedProvider,
+			"selected_model", selectedModel,
+			"skipped_targets", skipped,
+		)
+	}
 	if !ok {
 		return b, true, i18n.Err("assistant-models_launchers.err_fallback_no_target", i18n.Args{"name": name})
 	}

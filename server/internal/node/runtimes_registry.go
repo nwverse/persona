@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -1015,6 +1015,22 @@ func (b *runtimeRegistry) sessionForPID(h *runtimeConn, pid int) string {
 	return sid
 }
 
+// listing are the connected runtimes that run agent and have said which sessions they run, by process.
+func (b *runtimeRegistry) listing(agent string) map[int]*runtimeConn {
+	out := map[int]*runtimeConn{}
+	if b != nil {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		for _, h := range b.conns {
+			if h.mu.Lock(); !h.superseded && h.sessionsListed && h.hello.Agent == agent {
+				out[h.pid] = h
+			}
+			h.mu.Unlock()
+		}
+	}
+	return out
+}
+
 // localIn is the connected local (non-daemon) runtime whose process (or verified sibling host PID
 // or per-session worker PID) is a strict ancestor of pids[0], along with its index in pids,
 // or (nil, -1) when none is.
@@ -1378,10 +1394,6 @@ func (b *runtimeRegistry) originQueueTTLLocked() time.Duration {
 	return runtimereg.DefaultOriginQueuedTTL
 }
 
-func (b *runtimeRegistry) pruneExpiredOriginStartsLocked(now time.Time) {
-	runtimereg.PruneExpired(b.originStarts, now)
-}
-
 func (b *runtimeRegistry) pruneIdleOriginEpochsLocked() {
 	if len(b.originEpoch) <= runtimereg.MaxOriginEpochs {
 		return
@@ -1570,10 +1582,6 @@ func (b *runtimeRegistry) attestedSessionOf(rec *pendingOriginStart) (string, bo
 // canonicalGuestTools is the node-local spelling of the runtimereg normalizer.
 func canonicalGuestTools(tools []string) []string {
 	return runtimereg.CanonicalTools(tools)
-}
-
-func (b *runtimeRegistry) pruneExpiredGuestStartsLocked(now time.Time) {
-	runtimereg.PruneExpired(b.guestStarts, now)
 }
 
 func (b *runtimeRegistry) revokeGuestStartsForSessionLocked(h *runtimeConn, sessionID string) {
@@ -2377,6 +2385,7 @@ func (b *runtimeRegistry) takeSessionList(h *runtimeConn, list []proto.Session, 
 	}
 	h.mu.Lock()
 	h.sessions = list
+	h.sessionsGen.Add(1)
 	if !h.sessionsListed {
 		b.initialListGen++
 		b.lastFirstListed = cmp.Or(h.hello.Name, h.hello.Runtime)
@@ -3063,6 +3072,9 @@ func (b *runtimeRegistry) markClosedAtGen(h *runtimeConn, id string, expectGen u
 		}
 		h.closed[id] = true
 		h.closeGen[id]++
+		if c := b.compactions[id]; c != nil && c.runtime == h && c.generation != "" {
+			c.settle("the session closed during compaction")
+		}
 		return true
 	})
 }
@@ -3072,7 +3084,7 @@ func (b *runtimeRegistry) setSessionManualTitleAtGen(h *runtimeConn, id string, 
 		return false
 	}
 	return b.mutateConnAtGen(h, expectGen, checkGen, false, func() bool {
-		h.setSessionManualTitleLocked(id, title)
+		h.sessions = runtimeextras.SetRowManualTitle(h.sessions, id, title)
 		return true
 	})
 }
@@ -3154,25 +3166,21 @@ func (b *runtimeRegistry) clearCloseStateAtGen(h *runtimeConn, id string, expect
 	})
 }
 
-// setSessionManualTitle updates h's cached row title after session.rename succeeds so list reads reflect it immediately
-// without waiting for the runtime's next asynchronous runtime.sessions push.
+// setSessionManualTitle updates h's cached row title immediately after session.rename succeeds.
 func (h *runtimeConn) setSessionManualTitle(id, title string) {
 	if h == nil || id == "" || title == "" {
 		return
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.setSessionManualTitleLocked(id, title)
+	h.sessions = runtimeextras.SetRowManualTitle(h.sessions, id, title)
+	h.mu.Unlock()
 }
 
-func (h *runtimeConn) setSessionManualTitleLocked(id, title string) {
-	for i := range h.sessions {
-		if h.sessions[i].SessionID == id {
-			next := slices.Clone(h.sessions)
-			next[i].Title, next[i].TitleManual, next[i].TitleSource = title, true, proto.TitleSourceManual
-			h.sessions = next
-			return
-		}
+func (h *runtimeConn) clearSessionQueueIfUnchanged(id string, gen uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.sessionsGen.Load() == gen {
+		h.sessions, _ = runtimeextras.ClearRowQueue(h.sessions, id)
 	}
 }
 

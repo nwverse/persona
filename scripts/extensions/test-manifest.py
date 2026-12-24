@@ -123,7 +123,10 @@ class JunkTests(unittest.TestCase):
             'example': {'type': 'string', 'section': 'connection'},
         }})
         market = {'extensions': [{'manifest': prior}]}
-        with mock.patch.object(manifest.catalog, 'verified', return_value=(b'', market)):
+        catalog_path = root / 'persona-extensions.json'
+        catalog_path.write_text('')
+        with mock.patch.object(manifest.catalog, 'CATALOG', catalog_path), \
+                mock.patch.object(manifest.catalog, 'verified', return_value=(b'', market)):
             path.write_text(json.dumps(source))
             with redirect_stderr(io.StringIO()) as stderr:
                 self.assertFalse(manifest.check())
@@ -268,19 +271,34 @@ class ReservedIdTests(unittest.TestCase):
         return ''.join('/%s @maintainer\n' % d for d in dirs)
 
     def test_office_is_reserved_with_the_handed_off_built_ins(self):
-        self.assertEqual(set(manifest.RESERVED_IDS), {'imessage', 'office', 'voice', 'volc'})
+        self.assertEqual(set(manifest.RESERVED_IDS), {'imessage', 'office', 'voice', 'volc', 'github', 'mail'})
         self.assertIn('extensions/office/', manifest.CODEOWNED)
 
     def test_imessage_is_reserved_before_any_package_is_merged(self):
         # nwverse/persona#16271 E0: the first-party Messages id is reserved with the same protection as office,
         # voice and volc, before any package of that id can be merged and signed.
-        self.assertEqual(manifest.RESERVED_IDS, ('imessage', 'office', 'voice', 'volc'))
+        self.assertEqual(manifest.RESERVED_IDS, ('imessage', 'office', 'voice', 'volc', 'github', 'mail'))
         self.assertIn('extensions/imessage/', manifest.CODEOWNED)
         self.assertEqual(
             manifest.check_reserved('squat', {'id': 'squat', 'replaces': 'imessage'}),
             ["extensions/squat: replaces the reserved first-party id 'imessage'; "
              "only its own extensions/imessage/ carries it"],
         )
+
+    def test_github_and_mail_are_reserved_before_their_sensitive_handoffs(self):
+        # nwverse/persona#38964: a third-party package cannot take either sensitive connector's name through
+        # "replaces", and adding the top-level directory itself needs the same code-owner review as the other
+        # first-party ids.
+        for reserved in ('github', 'mail'):
+            with self.subTest(reserved=reserved):
+                directory = 'extensions/%s/' % reserved
+                self.assertIn(reserved, manifest.RESERVED_IDS)
+                self.assertIn(directory, manifest.CODEOWNED)
+                self.assertEqual(
+                    manifest.check_reserved('squat', {'id': 'squat', 'replaces': reserved}),
+                    ["extensions/squat: replaces the reserved first-party id %r; only its own %s carries it"
+                     % (reserved, directory)],
+                )
 
     def test_the_repository_codeowners_owns_every_reserved_path(self):
         self.assertEqual(manifest.check_codeowners(), [])
@@ -326,9 +344,27 @@ class ReservedIdTests(unittest.TestCase):
             self.assertFalse(manifest.check())
         self.assertIn("replaces the reserved first-party id 'imessage'", stderr.getvalue())
 
+    def test_replacing_github_or_mail_fails_the_check(self):
+        # The full check, not only the helper, refuses a spoofed predecessor for either sensitive id.
+        old = manifest.ROOT
+        self.addCleanup(setattr, manifest, 'ROOT', old)
+        for reserved in ('github', 'mail'):
+            with self.subTest(reserved=reserved):
+                d = pathlib.Path(tempfile.mkdtemp())
+                self.addCleanup(shutil.rmtree, d)
+                ext = d / 'extensions' / 'squat'
+                ext.mkdir(parents=True)
+                (ext / manifest.NEW).write_text(
+                    json.dumps({'id': 'squat', 'version': '0.1.0', 'replaces': reserved}))
+                manifest.ROOT = str(d)
+                with redirect_stderr(io.StringIO()) as stderr:
+                    self.assertFalse(manifest.check())
+                self.assertIn("replaces the reserved first-party id %r" % reserved, stderr.getvalue())
+
     def test_a_missing_reserved_rule_is_named(self):
         self.codeowners('# owners\n\n' + self.rules('.github/', 'scripts/', 'extensions/imessage/',
-                                                      'extensions/voice/', 'extensions/volc/'))
+                                                      'extensions/voice/', 'extensions/volc/',
+                                                      'extensions/github/', 'extensions/mail/'))
         bad = manifest.check_codeowners()
         self.assertEqual(len(bad), 1, bad)
         self.assertIn('no rule owns /extensions/office/', bad[0])
@@ -339,13 +375,23 @@ class ReservedIdTests(unittest.TestCase):
     def test_a_missing_imessage_rule_is_named(self):
         # The CODEOWNERS check must require the imessage rule exactly as it requires the office rule.
         self.codeowners('# owners\n\n' + self.rules('.github/', 'scripts/', 'extensions/office/',
-                                                      'extensions/voice/', 'extensions/volc/'))
+                                                      'extensions/voice/', 'extensions/volc/',
+                                                      'extensions/github/', 'extensions/mail/'))
         bad = manifest.check_codeowners()
         self.assertEqual(len(bad), 1, bad)
         self.assertIn('no rule owns /extensions/imessage/', bad[0])
         with redirect_stderr(io.StringIO()) as stderr:
             self.assertFalse(manifest.check())
         self.assertIn('no rule owns /extensions/imessage/', stderr.getvalue())
+
+    def test_a_missing_github_or_mail_rule_is_named(self):
+        for missing in ('github', 'mail'):
+            with self.subTest(missing=missing):
+                owned = [i for i in manifest.RESERVED_IDS if i != missing]
+                self.codeowners(self.rules('.github/', 'scripts/', *('extensions/%s/' % i for i in owned)))
+                bad = manifest.check_codeowners()
+                self.assertEqual(len(bad), 1, bad)
+                self.assertIn('no rule owns /extensions/%s/' % missing, bad[0])
 
     def test_a_missing_file_fails_for_every_path(self):
         self.codeowners('')
@@ -358,20 +404,268 @@ class ReservedIdTests(unittest.TestCase):
         self.assertEqual(manifest.check_codeowners(), [])
 
     def test_patterns_and_owners_it_cannot_evaluate_are_refused(self):
-        for line in ('* @maintainer', '/extensions/office/** @maintainer', 'extensions/office/ @maintainer',
-                     '/extensions/office @maintainer', '/extensions/../office/ @maintainer', '/extensions/office/',
-                     '/extensions/office/ maintainer', '/extensions/office/ me@example.com'):
-            self.codeowners(self.rules('.github/', 'scripts/', 'extensions/voice/', 'extensions/volc/') + line + '\n')
+        rules = self.rules('.github/', 'scripts/', 'extensions/voice/', 'extensions/volc/',
+                           'extensions/github/', 'extensions/mail/')
+        location = 'CODEOWNERS:%d:' % (len(rules.splitlines()) + 1)
+        for line, rule_error, missing in (
+                ('* @maintainer', True, ('office', 'imessage')),
+                ('/extensions/office/** @maintainer', False, ('imessage',)),
+                ('extensions/office/ @maintainer', True, ('office', 'imessage')),
+                ('/extensions/office @maintainer', False, ('imessage',)),
+                ('/extensions/../office/ @maintainer', True, ('office', 'imessage')),
+                ('/extensions/off?ce/ @maintainer', True, ('office', 'imessage')),
+                ('/extensions/[o]ffice/ @maintainer', True, ('office', 'imessage')),
+                ('/extensions/office/', False, ('office', 'imessage')),
+                ('/extensions/office/ maintainer', True, ('office', 'imessage')),
+                ('/extensions/office/ me@example.com', True, ('office', 'imessage'))):
+            self.codeowners(rules + line + '\n')
             bad = manifest.check_codeowners()
-            # The unevaluable line itself, plus the office and imessage reserved rules the synthetic file omits.
-            self.assertEqual(len(bad), 3, (line, bad))
-            self.assertIn('CODEOWNERS:5:', bad[0])
+            # Invalid paths and owners add a line diagnostic. Valid rules that cover the office directory satisfy the
+            # reserved directory check; ownerless resets leave it without an owner.
+            self.assertEqual(len(bad), (1 if rule_error else 0) + len(missing), (line, bad))
             joined = '\n'.join(bad)
-            self.assertIn('no rule owns /extensions/office/', joined)
-            self.assertIn('no rule owns /extensions/imessage/', joined)
+            if rule_error:
+                self.assertIn(location, bad[0])
+            else:
+                self.assertNotIn(location, joined)
+            for name in missing:
+                self.assertIn('no rule owns /extensions/%s/' % name, joined)
+
+    def test_anchored_wildcard_reset_and_restore(self):
+        base = self.rules('.github/', 'scripts/', 'extensions/')
+        self.codeowners(base)
+        self.assertEqual(manifest.check_codeowners(), [])
+        # `/extensions/*/` covers each reserved extension directory (not .github/ or scripts/extensions/).
+        self.codeowners(base + '/extensions/*/\n')
+        bad = manifest.check_codeowners()
+        self.assertEqual(len(bad), len(manifest.RESERVED_IDS), bad)
+        joined = '\n'.join(bad)
+        for reserved in manifest.RESERVED_IDS:
+            self.assertIn('no rule owns /extensions/%s/' % reserved, joined)
+        self.assertNotIn('/scripts/extensions/', joined)
+        self.assertNotIn('/.github/', joined)
+        # Re-authorizing the same wildcard restores every reserved extension directory.
+        self.codeowners(base + '/extensions/*/\n/extensions/*/ @maintainer\n')
+        self.assertEqual(manifest.check_codeowners(), [])
+        # `/extensions/office/**` covers everything inside the office directory.
+        self.codeowners(base + '/extensions/office/**\n')
+        bad = manifest.check_codeowners()
+        self.assertEqual(len(bad), 1, bad)
+        self.assertIn('no rule owns /extensions/office/', bad[0])
+        self.codeowners(base + '/extensions/office/**\n/extensions/office/** @maintainer\n')
+        self.assertEqual(manifest.check_codeowners(), [])
+        # A no-trailing-slash anchored rule matches the directory too.
+        self.codeowners(base + '/extensions/office\n')
+        bad = manifest.check_codeowners()
+        self.assertEqual(len(bad), 1, bad)
+        self.assertIn('no rule owns /extensions/office/', bad[0])
+        self.codeowners(base + '/extensions/office\n/extensions/office @maintainer\n')
+        self.assertEqual(manifest.check_codeowners(), [])
+        self.codeowners(base + '/extensions/office\n/extensions/office/ @maintainer\n')
+        self.assertEqual(manifest.check_codeowners(), [])
+
+    def test_internal_reset_and_restore(self):
+        base = self.rules('.github/', 'scripts/', 'extensions/')
+        # A reset that only reaches inside the office directory loses ownership even though the directory rule remains.
+        for reset, restore in (
+                ('/extensions/office/*', '/extensions/office/* @team'),
+                ('/extensions/office/go.mod', '/extensions/office/go.mod @team'),
+                ('/extensions/office/internal/', '/extensions/office/internal/ @team'),
+                ('/extensions/office/**/*.go', '/extensions/office/**/*.go @team')):
+            with self.subTest(reset=reset):
+                self.codeowners(base + reset + '\n')
+                bad = manifest.check_codeowners()
+                self.assertEqual(len(bad), 1, bad)
+                self.assertIn('/extensions/office/', bad[0])
+                self.codeowners(base + reset + '\n' + restore + '\n')
+                self.assertEqual(manifest.check_codeowners(), [])
+                self.codeowners(base + reset + '\n/extensions/office/ @team\n')
+                self.assertEqual(manifest.check_codeowners(), [])
+        # A narrow file rule cannot restore a wildcard reset; the same pattern or the whole directory can.
+        self.codeowners(base + '/extensions/office/*\n/extensions/office/README.md @team\n')
+        self.assertTrue(manifest.check_codeowners())
+        # A directory-only or trailing-/** rule never restores a same-named non-directory file gap.
+        for restore in ('/extensions/office/go.mod/', '/extensions/office/go.mod/**'):
+            self.codeowners(base + '/extensions/office/go.mod\n' + restore + ' @chyroc\n')
+            bad = manifest.check_codeowners()
+            self.assertEqual(len(bad), 1, (restore, bad))
+            self.assertIn('/extensions/office/', bad[0])
+        for restore in ('/extensions/office/go.mod @chyroc', '/extensions/office/ @chyroc'):
+            self.codeowners(base + '/extensions/office/go.mod\n' + restore + '\n')
+            self.assertEqual(manifest.check_codeowners(), [], restore)
+        # A trailing /** owner covers the whole strict subtree, including every directory/file gap form inside it.
+        for gap in ('/extensions/office/internal/', '/extensions/office/internal/**',
+                    '/extensions/office/internal/*', '/extensions/office/internal/sub/x.go',
+                    '/extensions/office/internal/**/*.go'):
+            self.codeowners(base + gap + '\n/extensions/office/internal/** @team\n')
+            self.assertEqual(manifest.check_codeowners(), [], gap)
+        # It never covers the same-named non-directory file path itself.
+        self.codeowners(base + '/extensions/office/internal\n/extensions/office/internal/** @team\n')
+        self.assertTrue(manifest.check_codeowners())
+        # One-level wildcards never restore the whole directory or a deeper subtree gap.
+        self.codeowners(base + '/extensions/office/\n/extensions/office/* @team\n')
+        self.assertTrue(manifest.check_codeowners())
+        self.codeowners(base + '/extensions/office/internal/\n/extensions/office/internal/* @team\n')
+        self.assertTrue(manifest.check_codeowners())
+        # A bare-name reset can hit a go.mod inside any reserved directory; restoring one directory is not enough.
+        self.codeowners(base + 'go.mod\n')
+        bad = manifest.check_codeowners()
+        self.assertEqual(len(bad), len(manifest.CODEOWNED), bad)
+        self.assertTrue(all('go.mod' in message for message in bad), bad)
+        self.codeowners(base + 'go.mod\n/extensions/office/ @team\n')
+        bad = manifest.check_codeowners()
+        self.assertEqual(len(bad), len(manifest.CODEOWNED) - 1, bad)
+        self.assertFalse(any('/extensions/office/ lost' in message for message in bad), bad)
+        self.codeowners(base + 'go.mod\n/extensions/office/ @team\ngo.mod @team\n')
+        self.assertEqual(manifest.check_codeowners(), [])
+
+    def test_bare_name_reset_applies_to_every_reserved_tree(self):
+        base = self.rules('.github/', 'scripts/', 'extensions/')
+        self.codeowners(base + 'office\n/extensions/office/ @team\n')
+        bad = manifest.check_codeowners()
+        self.assertEqual(len(bad), len(manifest.CODEOWNED) - 1, bad)
+        self.assertTrue(any('/extensions/mail/ lost ownership inside' in message for message in bad), bad)
+        self.assertFalse(any('/extensions/office/ lost ownership inside' in message for message in bad), bad)
+        self.codeowners(base + 'office\n/extensions/office/ @team\noffice @team\n')
+        self.assertEqual(manifest.check_codeowners(), [])
+        self.codeowners(base + 'extensions\n/extensions/ @team\n/scripts/extensions/ @team\n')
+        bad = manifest.check_codeowners()
+        self.assertEqual(len(bad), 1, bad)
+        self.assertIn('/.github/ lost ownership inside', bad[0])
+        self.codeowners(base + 'extensions\n/extensions/ @team\n/scripts/extensions/ @team\nextensions @team\n')
+        self.assertEqual(manifest.check_codeowners(), [])
+
+    def test_single_level_wildcard_owner_is_not_whole_tree(self):
+        d = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        office = d / 'extensions' / 'office'
+        office.mkdir(parents=True)
+        newfile = office / 'newfile.go'
+        old_root = manifest.ROOT
+        manifest.ROOT = str(d)
+        self.addCleanup(setattr, manifest, 'ROOT', old_root)
+        base = self.rules('.github/', 'scripts/', 'extensions/')
+        negatives = (
+            '/extensions/office/newfile.go\n/extensions/* @chyroc\n',
+            '/extensions/office/newfile.go\n/* @chyroc\n',
+            '/extensions/office/newfile.go\n/extensions/off* @chyroc\n',
+            '/extensions/office/newfile.go\n/extensions/office/* @chyroc\n',
+            '/extensions/office/newfile.go\n/extensions/office/**/ @chyroc\n',
+            '/extensions/office/newfile.go\n/extensions/office/*/ @chyroc\n',
+            '/extensions/office/\n/extensions/* @chyroc\n',
+            '/extensions/office/\n/* @chyroc\n',
+        )
+        positives = (
+            '/extensions/office/newfile.go\n/extensions/*/ @chyroc\n',
+            '/extensions/office/newfile.go\n/extensions/**/ @chyroc\n',
+            '/extensions/office/newfile.go\n/extensions/** @chyroc\n',
+            '/extensions/office/newfile.go\n/extensions/office/** @chyroc\n',
+            '/extensions/office/newfile.go\n/extensions/office/ @chyroc\n',
+        )
+        for created in (False, True):
+            if created:
+                newfile.write_text('package x\n', encoding='utf-8')
+            for extra in negatives:
+                with self.subTest(extra=extra, created=created):
+                    self.codeowners(base + extra)
+                    self.assertTrue(manifest.check_codeowners())
+            for extra in positives:
+                with self.subTest(extra=extra, created=created):
+                    self.codeowners(base + extra)
+                    self.assertEqual(manifest.check_codeowners(), [])
+
+    def test_repository_codeowners_owns_every_existing_reserved_file(self):
+        self.assertEqual(manifest.check_codeowners(), [])
+        rules = manifest.codeowners()[0]
+        for d in manifest.CODEOWNED:
+            self.assertEqual(manifest._unowned_reserved_files(rules, d), [], d)
+        office = manifest._reserved_files('extensions/office/')
+        self.assertIn('extensions/office/go.mod', office)
+        self.assertIn('extensions/office/internal/lazyre/gate.go', office)
+        out = subprocess.run(['git', '-C', manifest.ROOT, 'ls-files', '-z', '--', 'extensions/office/'],
+                             check=True, capture_output=True).stdout
+        tracked = sorted(p.decode('utf-8') for p in out.split(b'\0') if p)
+        self.assertEqual(sorted(office), tracked)
+
+    def test_repository_reserved_paths_match_git_ls_files(self):
+        got = sorted(path for d in manifest.CODEOWNED for path in manifest._reserved_files(d))
+        out = subprocess.run(['git', '-C', manifest.ROOT, 'ls-files', '-z', '--', *manifest.CODEOWNED],
+                             check=True, capture_output=True).stdout
+        tracked = sorted(p.decode('utf-8') for p in out.split(b'\0') if p)
+        self.assertEqual(got, tracked)
+        self.assertIn('extensions/imessage/internal/imessage/testdata', got)  # tracked directory symlink leaf
+
+    def test_directory_symlink_is_a_checked_leaf_not_followed(self):
+        d = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        office = d / 'extensions' / 'office'
+        (office / 'target').mkdir(parents=True)
+        (office / 'target' / 'inside.go').write_text('package x\n', encoding='utf-8')
+        (office / 'linked-dir').symlink_to('target', target_is_directory=True)
+        old_root = manifest.ROOT
+        manifest.ROOT = str(d)
+        self.addCleanup(setattr, manifest, 'ROOT', old_root)
+        self.assertEqual(manifest._reserved_files('extensions/office/'),
+                         ['extensions/office/linked-dir', 'extensions/office/target/inside.go'])
+        self.codeowners(self.rules('.github/', 'scripts/', 'extensions/') + '/extensions/office/linked-dir\n')
+        rules = manifest.codeowners()[0]
+        self.assertIn('extensions/office/linked-dir',
+                      manifest._unowned_reserved_files(rules, 'extensions/office/'))
+        bad = manifest.check_codeowners()
+        self.assertTrue(bad)
+        self.assertTrue(any('extensions/office/linked-dir' in message for message in bad), bad)
 
     def test_team_owners_are_accepted(self):
         self.codeowners(self.rules('.github/', 'scripts/') + '/extensions/ @nwverse/maintainers @someone\n')
+        self.assertEqual(manifest.check_codeowners(), [])
+
+    def test_unanchored_exact_names_are_accepted(self):
+        # GitHub CODEOWNERS: a pattern with no slash (REVIEW.md in the review-arbiter block) matches a file or directory
+        # of that exact name at any depth and owns reserved paths whose segments include it.
+        self.codeowners(self.rules('.github/', 'scripts/', 'extensions/') + 'REVIEW.md @maintainer\n/docs/review/ @maintainer\n')
+        self.assertEqual(manifest.check_codeowners(), [])
+        self.codeowners('extensions @maintainer\n.github @maintainer\n')
+        self.assertEqual(manifest.check_codeowners(), [])
+
+    def test_later_ownerless_rule_clears_reserved_ownership(self):
+        # Last match wins: an ownerless rule after the owner (anchored or bare name) leaves the reserved path un-owned.
+        base = self.rules('.github/', 'scripts/', 'extensions/')
+        self.codeowners(base)
+        self.assertEqual(manifest.check_codeowners(), [])
+        for reset, whole_missing, internal in (
+                ('/extensions/office/', ['extensions/office/'], []),
+                ('office', ['extensions/office/'],
+                 [d for d in manifest.CODEOWNED if d != 'extensions/office/']),
+                ('extensions', [d for d in manifest.CODEOWNED if d != '.github/'], ['.github/'])):
+            with self.subTest(reset=reset):
+                self.codeowners(base + reset + '\n')
+                bad = manifest.check_codeowners()
+                joined = '\n'.join(bad)
+                self.assertEqual(len(bad), len(whole_missing) + len(internal), bad)
+                for d in whole_missing:
+                    self.assertIn('no rule owns /%s' % d, joined)
+                for d in internal:
+                    self.assertIn('/%s lost ownership inside' % d, joined)
+
+    def test_later_rule_restores_ownership_after_reset(self):
+        base = self.rules('.github/', 'scripts/', 'extensions/')
+        for lines in (
+                '/extensions/office/\n/extensions/office/ @maintainer\n',
+                '/extensions/office/\noffice @maintainer\n'):  # a later bare name re-owns the directory
+            with self.subTest(lines=lines):
+                self.codeowners(base + lines)
+                self.assertEqual(manifest.check_codeowners(), [])
+
+    def test_unanchored_name_matches_exact_segments_only(self):
+        self.assertTrue(manifest._owns_reserved('extensions/office/', 'office'))
+        self.assertFalse(manifest._owns_reserved('extensions/office-tools/', 'office'))
+        self.assertTrue(manifest._owns_reserved('scripts/extensions/', 'extensions'))
+        self.assertFalse(manifest._owns_reserved('.github/', 'extensions'))
+        base = self.rules('.github/', 'scripts/', 'extensions/')
+        # A later anchored reset beats an earlier bare owner; a later bare owner beats an earlier anchored reset.
+        self.codeowners(base + 'office @maintainer\n/extensions/office/\n')
+        self.assertIn('no rule owns /extensions/office/', '\n'.join(manifest.check_codeowners()))
+        self.codeowners(base + '/extensions/office/\noffice @maintainer\n')
         self.assertEqual(manifest.check_codeowners(), [])
 
 

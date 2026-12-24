@@ -3,9 +3,9 @@
 // never from what an agent says about itself. The rules are the SOP's table, in its order; the first that holds wins.
 
 import { acceptanceStands, decisionDismissed, latestReview, reviewState } from "./supervision";
-import { activeDecisionLater, heldDelivery, isCancelled, isClosedForHistory, isSupersededFailedStart, normalizedPR, openAsk, openMergePRs, PR_STATUS_FRESH_MS, todoDueBy, todoStatus, waitsForOwner, type PRFacts, type SessionLookup, type Todo, type TodoStatus } from "./todos";
+import { CORE_TASK_PHASES } from "./task-core-wire";
+import { activeDecisionLater, askOptions, coreAgentAsks, failedToStart, heldDelivery, heldForBriefing, isCancelled, isClosedForHistory, isSupersededFailedStart, normalizedPR, openAsk, openMergePRs, PR_STATUS_FRESH_MS, readableTodoView, todoDueBy, todoStatus, waitsForOwner, type PRFacts, type SessionLookup, type Todo, type TodoStatus } from "./todos";
 export { normalizedPR, openMergePRs, PR_STATUS_FRESH_MS };
-import { TODO_LIST_SECTIONS, TODO_REASONS } from "./todo-view-wire";
 
 /** Where a to-do shows: merge waits join explicit holds on the web (#9325); cancelled stays apart from Done (#5732). */
 export type TriageSection = "waiting" | "working" | "parked" | "just_done" | "check" | "other" | "shelved" | "done" | "cancelled" | "can_wait" | "todo";
@@ -36,11 +36,11 @@ export function sectionStartsFolded(section: TriageSection, groups: readonly { l
 
 /** True only for a fresh open non-draft PR of the to-do with no active agent or owner decision. */
 export function waitingForMerge(todo: Todo, lookup: SessionLookup | undefined, now: number): boolean {
-  if (todo.done_at || !openMergePRs(todo, now).length) return false;
+  if (isClosedForHistory(todo) || !openMergePRs(todo, now).length) return false;
   const status = todoStatus(todo, lookup);
   if (status === "failed" || status === "needs_you" || status === "interrupted" || status === "working" || status === "waiting") return false;
   if (hasActiveAgentWork(todo, lookup)) return false;
-  if (!activeDecisionLater(todo) && reviewState(todo) === "user_check") return false;
+  if (!activeDecisionLater(todo) && todo.supervision?.state === "user_check") return false;
   if (!decisionDismissed(todo) && waitsForOwner(todo)) return false;
   return true;
 }
@@ -159,6 +159,7 @@ function shelvable(todo: Todo, now: number): boolean {
 export function triage(todo: Todo, lookup: SessionLookup | undefined, now: number, restoredAt = 0, superseded = false): Triage {
   const last = lastActivity(todo, lookup, restoredAt);
   const status: TodoStatus = todoStatus(todo, lookup);
+  const closed = isClosedForHistory(todo);
   const review = reviewState(todo);
   // Seen files an unsupervised finished turn (#5707), never a task that still needs acceptance (#5732).
   // Explicit closure and acceptance are already Done; Seen does not move them through awaiting review.
@@ -179,13 +180,13 @@ export function triage(todo: Todo, lookup: SessionLookup | undefined, now: numbe
     return at("done", "failed_start");
   }
   if (status === "needs_you" || status === "interrupted") return at("waiting", "agent_asks");
-  if (!todo.done_at && !activeDecisionLater(todo) && reviewState(todo) === "user_check") return at("waiting", "owner_decides");
+  if (!closed && !activeDecisionLater(todo) && todo.supervision?.state === "user_check") return at("waiting", "owner_decides");
   // a decision the owner chose Don't handle on no longer waits on them (decisionDismissed)
   if (!decisionDismissed(todo) && waitsForOwner(todo)) return at("waiting", "owner_decides");
   if (heldDelivery(todo)?.unblock === "user") return at("waiting", "delivery_ok");
   // A projected wait includes run, step and active-blocker waits that have no local park or PR record.
   // Live owner requests above still have an actionable home.
-  if (todo.wait != null && !todo.done_at) return at("parked", todo.wait.kind === "pr_merge" ? "pr_open" : "parked");
+  if (todo.wait != null && !closed) return at("parked", todo.wait.kind === "pr_merge" ? "pr_open" : "parked");
   // rule 8's signals, read here so rule 9 yields to them: a turn or review still awaiting acceptance stays Just finished
   const finished = status === "unread" || review === "pending_review" || (ask && !ask.outcome) || ask?.outcome === "done";
   const acceptanceRequired = review === "pending_review" || Boolean(todo.supervision?.supervisor);
@@ -197,7 +198,7 @@ export function triage(todo: Todo, lookup: SessionLookup | undefined, now: numbe
     return at("parked", "pr_open");
   }
   if (status === "working" || status === "waiting") return at("working", "agent_running");
-  if (todo.done_at) return at(todo.kind === "concern" && fresh(ms(todo.done_at)) ? "just_done" : "done", "closed");
+  if (closed) return at(todo.kind === "concern" && fresh(ms(todo.done_at)) ? "just_done" : "done", "closed");
   if (!settled && hasActiveAgentWork(todo, lookup)) return at("working", "agent_running");
   // A fallback date is not a state transition: keep overdue waits visible until the hub actually wakes them.
   if (review === "parked") return at("parked", "parked");
@@ -233,7 +234,7 @@ export function finishedAt(todo: Todo, t: Triage): number {
 export function countsAsOpen(todo: Todo, t: Triage): boolean {
   // a failed start has done_at too (the hub ends it), yet while it waits on the owner it is theirs to retry: open
   if (t.rule === "failed_start") return t.section === "waiting";
-  if (todo.done_at || t.section === "cancelled" || t.section === "shelved" || t.section === "done") return false;
+  if (isClosedForHistory(todo) || t.section === "cancelled" || t.section === "shelved" || t.section === "done") return false;
   return t.rule !== "accepted";
 }
 
@@ -284,18 +285,17 @@ export function agentOnIt(t: Triage): boolean {
  *  the mark keep one rule. */
 export type OwnerNeed = OwnerWait | "unattended";
 
-const VIEW_SECTIONS: ReadonlySet<string> = new Set(TODO_LIST_SECTIONS);
-const VIEW_REASONS: ReadonlySet<string> = new Set(TODO_REASONS);
-
 /**
  * What a to-do waits on its owner for by the hub's view of it (`view`, #10226), when the hub sent one this web knows:
  * Needs you only, and Can wait's own decisions. The view already leaves with their supervisor what a supervising
  * conversation handles (a supervised task's failed start, a card its supervisor holds): those wait on Persona, not on
- * the owner. undefined: no view this web can read, so the web's own triage decides (waitsOnOwner).
+ * the owner. A Core summary row, which has no view, waits by its needs_you phase (coreWaitsOnOwner). undefined: no
+ * view this web can read and no Core phase, so the web's own triage decides (waitsOnOwner).
  */
 export function viewWaitsOnOwner(todo: Todo): OwnerWait | null | undefined {
-  const v = todo.view;
-  if (!v || !VIEW_SECTIONS.has(v.section) || !VIEW_REASONS.has(v.reason)) return undefined;
+  if (!todo.view) return coreWaitsOnOwner(todo);
+  const v = readableTodoView(todo.view);
+  if (!v) return undefined;
   if (v.reason === "finished_unseen") return null;
   if (heldDelivery(todo)?.unblock === "user" && v.phase === "needs_you") return "delivery_ok";
   if (v.section === "can_wait") return v.reason === "can_wait" ? "owner_decides" : null;
@@ -335,22 +335,77 @@ export function viewWaitsOnOwner(todo: Todo): OwnerWait | null | undefined {
     case "rest":
       return "owner_decides";
   }
-  // TodoReason is closed and VIEW_REASONS let through only its values: a new one fails to compile above.
+  // TodoReason is closed: a new value fails to compile above.
   const exhaustive: never = v.reason;
   return exhaustive;
 }
 
 /**
+ * Whether the hub's own projection files this to-do under Needs you, before the quiet, closure and parent rules: a
+ * legacy view whose section is Needs you, or a Core summary/detail row with no view whose manager phase is needs_you.
+ * The one rule shared by `hubNeedsYou` and the main-chat quiet decision projection (`assistant-entries`,
+ * `direct-waiting`). An absent or unrecognized projection leaves the result undefined.
+ */
+export function hubNeedsYouSection(todo: Pick<Todo, "view" | "phase">): boolean | undefined {
+  if (todo.view) {
+    const view = readableTodoView(todo.view);
+    return view && view.section === "needs_you";
+  }
+  return CORE_TASK_PHASES.some((phase) => phase === todo.phase) ? todo.phase === "needs_you" : undefined;
+}
+
+/** Core uses pending_review for user_check even when the delivery still requires the owner. */
+export function ownerDeliveryApproval(todo: Todo): boolean {
+  if (heldDelivery(todo)?.unblock !== "user" || isCancelled(todo) || isClosedForHistory(todo)) return false;
+  return hubNeedsYouSection(todo) !== false || (!todo.view && todo.phase === "pending_review" && reviewState(todo) === "user_check");
+}
+
+/** A quiet task's owner request follows its supervisor even when its section is unreadable. */
+export function quietOwnerRequestSupervisor(todo: Todo): string | undefined {
+  if (!todo.quiet || todo.done_at || isCancelled(todo) || isClosedForHistory(todo)) return undefined;
+  const ask = openAsk(todo);
+  if (ownerDeliveryApproval(todo) || reviewState(todo) === "needs_user" || ask?.outcome === "decide" || ask?.outcome === "cannot") {
+    return todo.supervision?.supervisor;
+  }
+}
+
+/** Main gathers requests across Assistant unless Main itself handed this task to someone else. */
+export function ownerRequestElsewhere(todo: Todo, conversation: string, isMain = false): boolean {
+  const supervisor = quietOwnerRequestSupervisor(todo);
+  return Boolean(supervisor && supervisor !== conversation && (!isMain || todo.origin === conversation));
+}
+
+/** The current decision with an answer the owner can submit from the task row. */
+export function answerableDecisionAsk(todo: Todo, locallyDeferred = false) {
+  if (todo.done_at || isCancelled(todo) || locallyDeferred || decisionDismissed(todo) || activeDecisionLater(todo) || heldForBriefing(todo)) return undefined;
+  const ask = openAsk(todo);
+  if (ask?.outcome === "decide" && (ask.questions?.length || askOptions(ask).length || ask.recommend)) return ask;
+}
+
+/**
  * Whether the hub counts this to-do in its `needs_you` (projection Counts, `GET todos` counts.needs_you): its view's
  * section is Needs you, it is not quiet, and it is not a step an open parent carries (a step is counted with its
- * parent; a to-do the owner answers on its own, `todo_od_…`, never is). undefined: no view this web can read.
+ * parent; a to-do the owner answers on its own, `todo_od_…`, never is). A Core summary row, which has no view, is
+ * counted by its needs_you phase. An unreadable projection leaves the result undefined.
  * `open` says whether a to-do of this list is still open by its view, for the parent test.
  */
 export function hubNeedsYou(todo: Todo, open: (id: string) => boolean): boolean | undefined {
-  const v = todo.view;
-  if (!v || !VIEW_SECTIONS.has(v.section) || !VIEW_REASONS.has(v.reason)) return undefined;
-  if (v.section !== "needs_you" || todo.quiet || isClosedForHistory(todo)) return false;
+  const needsYou = hubNeedsYouSection(todo);
+  if (needsYou === undefined) return undefined;
+  if (!needsYou || todo.quiet || isClosedForHistory(todo)) return false;
   return !(todo.part_of && todo.part_of !== todo.id && !todo.id.startsWith("todo_od_") && open(todo.part_of));
+}
+
+/** viewWaitsOnOwner for a Core summary row with no view, by the manager's needs_you phase and what it asks (#38669):
+ *  a failed start to retry, its Agent's ask, a hold for the owner's OK, else the task's own decision. undefined for a
+ *  row that is not one. */
+function coreWaitsOnOwner(todo: Todo): OwnerWait | null | undefined {
+  const needsYou = hubNeedsYouSection(todo);
+  if (needsYou === undefined) return undefined;
+  if (!needsYou || isClosedForHistory(todo)) return null;
+  if (failedToStart(todo)) return "failed_start";
+  if (heldDelivery(todo)?.unblock === "user") return "delivery_ok";
+  return coreAgentAsks(todo) ? "agent_asks" : "owner_decides";
 }
 
 /** The open test hubNeedsYou takes, over a list: a to-do's view is not Done (one with no view: not done_at). */
@@ -454,9 +509,8 @@ export function ownerBadge(todos: Todo[], lookup: SessionLookup | undefined, now
  *  start the hub clears its start error, so it moves to Just finished); unticking a closed one reopens it. */
 export function checksAsOpen(todo: Todo, section?: TriageSection): boolean {
   if (isSupersededFailedStart(todo)) return false;
-  if (todo.start_error && section === "done") return false;
-  if (!todo.done_at) return true;
-  return Boolean(todo.start_error) && section === "waiting";
+  if (failedToStart(todo) && section === "done") return false;
+  return !isClosedForHistory(todo);
 }
 
 // ── Related to-dos ────────────────────────────────────────────
@@ -509,9 +563,9 @@ function relatedRoots(list: Todo[], placed?: ReadonlyMap<string, Triage>): (id: 
     const tr = placed?.get(td.id);
     const side = isCancelled(td)
       ? "x"
-      : td.start_error
+      : failedToStart(td)
         ? (tr ? (countsAsOpen(td, tr) ? "f" : "c") : (td.done_at ? "c" : "f"))
-        : td.done_at
+        : isClosedForHistory(td)
           ? "c"
           : "o";
     for (const k of relatedKeys(td)) {
@@ -534,11 +588,11 @@ function isCancelledForSupersede(td: Todo): boolean {
 }
 
 function isFailedStartForSupersede(td: Todo): boolean {
-  return Boolean(td.start_error) || td.view?.reason === "failed_start" || isSupersededFailedStart(td);
+  return failedToStart(td) || td.view?.reason === "failed_start" || isSupersededFailedStart(td);
 }
 
 function isFinishedReplacement(td: Todo): boolean {
-  return !isCancelledForSupersede(td) && !isFailedStartForSupersede(td) && (Boolean(td.done_at) || td.view?.phase === "done");
+  return !isCancelledForSupersede(td) && !isFailedStartForSupersede(td) && (isClosedForHistory(td) || td.view?.phase === "done");
 }
 
 function isSomedayForSupersede(td: Todo, now: number): boolean {

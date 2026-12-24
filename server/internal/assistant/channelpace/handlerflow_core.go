@@ -3,6 +3,8 @@ package channelpace
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
@@ -19,6 +21,10 @@ import (
 // in-flight device call.
 var ErrMessageNotOwner = errors.New("the message is not from the owner")
 
+// notOwners reports whether m says somebody else wrote it. A visitor's descriptor says so whatever owner says: visitors
+// have a route of their own (extmgr's guestdm), and this one never takes the descriptor as the owner's.
+func notOwners(m channel.Message) bool { return m.Guest != nil || m.Owner != nil && !*m.Owner }
+
 // ReceiveMessage validates and normalizes one channels.receive payload before
 // admission: the JSON must be a channel message with an id, a non-owner
 // message is rejected, and default tags are normalized. Every returned error
@@ -32,7 +38,7 @@ func ReceiveMessage(raw json.RawMessage) (channel.Message, error) {
 	if m.ID == "" {
 		return m, errors.New("a message without an id")
 	}
-	if m.Owner != nil && !*m.Owner {
+	if notOwners(m) {
 		return m, ErrMessageNotOwner
 	}
 	if len(m.DefaultTags) > 0 {
@@ -41,6 +47,16 @@ func ReceiveMessage(raw json.RawMessage) (channel.Message, error) {
 			return m, err
 		}
 		m.DefaultTags = tags
+	}
+	m.Purpose = strings.TrimSpace(m.Purpose)
+	if !channel.AllowedChannelPurpose(m.Purpose) {
+		return m, fmt.Errorf("purpose %q: lark.agent or assistant", m.Purpose)
+	}
+	m.ModelOverride = m.ModelOverride.Normalized()
+	if m.TargetOverride != nil {
+		if err := m.TargetOverride.Check(); err != nil {
+			return m, err
+		}
 	}
 	return m, nil
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -644,7 +645,11 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 			return "", err
 		}
 	}
-	var e db.TodoEdit
+	expected, err := ownercard.ClaimTaskEdit(ctx, machine, self, ownercard.LegacyTodoUpdateTool, args)
+	if err != nil {
+		return "", err
+	}
+	e := db.TodoEdit{ExpectedUpdatedAt: expected}
 	changed := false
 	for _, f := range []struct {
 		name string
@@ -1157,6 +1162,9 @@ func (s *Service) todoMatchesConversation(ctx context.Context, t Todo, convID st
 		return false
 	}
 	for _, a := range t.Agents {
+		if ctx.Err() != nil {
+			return false
+		}
 		if a.MachineID != "" && a.SessionID != "" && s.custodyIsDescendant(ctx, "", convID, a.MachineID, a.SessionID) {
 			return true
 		}

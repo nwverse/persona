@@ -2,13 +2,18 @@ package assistant
 
 import (
 	"context"
+	"errors"
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/undeliveredbg"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -47,6 +52,39 @@ func sendNotTaken(err error) bool {
 
 var relayErrCode = supervisequeue.ErrorCode
 
+// viewActionRetryable reports whether a failed view-action send was refused before anything was typed and should stay
+// pending for retry, together with the localized waiting reason shown on the card.
+func viewActionRetryable(lang i18n.Lang, err error) (bool, string) {
+	if err == nil {
+		return false, ""
+	}
+	if errors.Is(err, apierr.ErrOffline) || errors.Is(err, ErrNoDevice) {
+		return true, i18n.T(lang, "assistant-view_actions.waiting_machine")
+	}
+	code, coded := relayErrCode(err)
+	if !coded {
+		return false, ""
+	}
+	switch code {
+	case assistantwire.CodeConversationBusy, "adapter_busy":
+		if undeliveredbg.ErrReason(err) == logicalSwitchingReason {
+			return true, i18n.T(lang, "assistant-undelivered.switch_pending")
+		}
+		if blocker, tasks, count := undeliveredbg.ErrBackgroundTasks(err); blocker == proto.UndeliveredBlockerBackgroundTasks {
+			return true, undeliveredbg.BackgroundTasksReason(lang, tasks, count, time.Now().UTC())
+		}
+		return true, i18n.T(lang, "assistant-undelivered.busy")
+	case assistantwire.CodeConversationCompacting:
+		return true, i18n.T(lang, "assistant-undelivered.compacting")
+	case assistantwire.CodeUndeliveredAhead:
+		return true, i18n.T(lang, "assistant-undelivered.behind")
+	case CodeMachineOffline, assistantwire.CodeNoDevice, devicewire.CodeNodeReconnecting, "node_restarting", "runtime_away", "handover":
+		return true, i18n.T(lang, "assistant-view_actions.waiting_machine")
+	default:
+		return false, ""
+	}
+}
+
 // roleChangeBusy is the node's specific refusal to replace a still-working process after its task-follow-up role
 // changed. Other busy codes (compaction, an adapter, a hand-over) keep their ordinary retry behavior.
 func roleChangeBusy(err error) bool { return supervisequeue.IsConversationBusy(err) }
@@ -66,13 +104,17 @@ func (s *Service) relayRefused(machine, to string, head *relayMsg, err error) (s
 	msg := *head
 	code, _ := relayErrCode(err)
 	ctx := context.Background()
+	if supervisequeue.FoldsRefusalNotice(code) { // it takes no message at all: the cards waiting on it move on now (#38697)
+		s.relays.setup.Unreachable().Note(to, code)
+		go s.askTick(time.Now())
+	}
 	what := "it leaves the queue; the owner is told"
 	defer func() { s.logf("relay %s to %s: refused for good (%s): %s", msg.Tool, short(to), code, what) }()
 	push := func(ctx context.Context) { s.reportRelayRefused(ctx, machine, to, msg.Tool, code) }
 	switch {
 	case msg.standalonePermission():
 		s.workEvent(machine, to, "ask_internal_delivery_failed", map[string]any{"id": msg.Card, "to": to, "code": code})
-		what = "the card can return to the app when its hold ends"
+		what = "its card moves on when its hold ends, or now when the conversation takes no message"
 		return false, nil
 	case msg.Tool == superviseTool:
 		what = "delivery stopped; the owner is told"
@@ -125,7 +167,7 @@ func (s *Service) relayRefused(machine, to string, head *relayMsg, err error) (s
 		}
 	case msg.Tool == "conversation_send" || msg.Tool == "conversation_new":
 		what = "its sender is told"
-		s.handoverEnded(msg.Handover, code) // a hand-over of the owner's words it carried (relay_handover.go)
+		s.handovers.Ended(msg.Handover, code) // a hand-over of the owner's words it carried (relayfold/handover.go)
 		return false, func(ctx context.Context) { s.tellRelayRefused(ctx, machine, to, msg, code) }
 	case msg.Tool == noticeTool && strings.HasPrefix(msg.From, coordWakeFrom):
 		what = "it leaves the queue; silent coordination wake does not push"
@@ -302,6 +344,12 @@ func (s *Service) quietNoticeRefused(ctx context.Context, msg relayMsg) {
 	}
 }
 
+// unroutedCard: p is a pending card no supervisor route holds that a refused notice may stand for. An internal question
+// the owner was never told of is not one: it waits in the app without ringing, and must not hide the card that is.
+func unroutedCard(p *pending) bool {
+	return p != nil && !p.claimed && p.route == nil && !p.ix.Delegating && (p.told || !cardpolicy.InternalQuestion(p.ix))
+}
+
 // pendingUnroutedIx returns a still-pending card that is neither claimed nor held by a supervisor route.
 func (s *Service) pendingUnroutedIx(id string) (proto.Interaction, bool) {
 	if id == "" {
@@ -310,7 +358,7 @@ func (s *Service) pendingUnroutedIx(id string) (proto.Interaction, bool) {
 	s.fleet.mu.Lock()
 	defer s.fleet.mu.Unlock()
 	p := s.fleet.interactions[id]
-	if p == nil || p.claimed || p.route != nil || p.ix.Delegating {
+	if !unroutedCard(p) {
 		return proto.Interaction{}, false
 	}
 	return p.ix, true
@@ -333,7 +381,7 @@ func (s *Service) newestUnroutedTaskCard(t Todo) (proto.Interaction, bool) {
 	s.fleet.mu.Lock()
 	defer s.fleet.mu.Unlock()
 	for _, p := range s.fleet.interactions {
-		if p == nil || p.claimed || p.route != nil || p.ix.Delegating {
+		if !unroutedCard(p) {
 			continue
 		}
 		if !want[p.ix.MachineID][p.ix.SessionID] {

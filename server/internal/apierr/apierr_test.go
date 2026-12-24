@@ -75,6 +75,24 @@ func TestCallNotFoundIs404(t *testing.T) {
 	}
 }
 
+func TestCallSessionImageMissingItem(t *testing.T) {
+	for _, tc := range []struct {
+		code   string
+		status int
+	}{
+		{proto.CodeNotFound, http.StatusNotFound},
+		{"", http.StatusBadGateway},
+		{"deadline", http.StatusGatewayTimeout},
+	} {
+		rec := httptest.NewRecorder()
+		err := fmt.Errorf("session.image: %w", &rpc.Error{Code: tc.code, Message: "item 5#media0 not found"})
+		body := call(t, rec, rec, err)
+		if rec.Code != tc.status || tc.code == proto.CodeNotFound && (body["code"] != tc.code || body["retryable"] != false) {
+			t.Errorf("code %q: got %d %v, want %d", tc.code, rec.Code, body, tc.status)
+		}
+	}
+}
+
 // A session's history the node can't read says why (data.reason, #11388): reason stays in the body, error is the
 // sentence for it in the request's language and detail the node's words; with no language the node's words stay the
 // error. A not_found with no or an unknown reason (an older node, a runtime's own answer, a missing file) keeps the
@@ -167,6 +185,19 @@ func TestAgyCompanionLauncherRefusalLocalization(t *testing.T) {
 		body := CallStatusBody(langWriter{httptest.NewRecorder(), lang}, http.StatusConflict, refusal)
 		if want == "" || want == "rpc-errors."+reason || body["error"] != want || body["reason"] != reason || body["delivered"] != "none" {
 			t.Errorf("%s companion refusal = %v, want %q", lang, body, want)
+		}
+	}
+}
+
+func TestAssistantAgentSwitchNewConversationRefusalLocalization(t *testing.T) {
+	const reason = "assistant_agent_switch_new_conversation"
+	refusal := &rpc.Error{Code: proto.CodeLauncherIncompatible, Message: "node diagnostic",
+		Data: json.RawMessage(`{"reason":"assistant_agent_switch_new_conversation","delivered":"none"}`)}
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		want := i18n.T(lang, "rpc-errors."+reason)
+		body := CallStatusBody(langWriter{httptest.NewRecorder(), lang}, http.StatusConflict, refusal)
+		if want == "" || want == "rpc-errors."+reason || body["error"] != want || body["code"] != proto.CodeLauncherIncompatible || body["reason"] != reason || body["delivered"] != "none" {
+			t.Errorf("%s agent-switch refusal = %v, want %q", lang, body, want)
 		}
 	}
 }

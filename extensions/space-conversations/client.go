@@ -52,8 +52,9 @@ type SpaceMD struct {
 
 // TrackLaunchers is GET /api/v1/assistant/tracks/launchers's answer.
 type TrackLaunchers struct {
-	Default   TrackLauncherDefault `json:"default"`
-	Launchers []TrackLauncher      `json:"launchers"`
+	Default     TrackLauncherDefault       `json:"default"`
+	Launchers   []TrackLauncher            `json:"launchers"`
+	Unavailable []TrackUnavailableLauncher `json:"unavailable,omitempty"`
 }
 
 type TrackLauncherDefault struct {
@@ -68,6 +69,14 @@ type TrackLauncher struct {
 	Agent        string   `json:"agent,omitempty"`
 	DefaultModel string   `json:"default_model,omitempty"`
 	Models       []string `json:"models,omitempty"`
+}
+
+type TrackUnavailableLauncher struct {
+	Name        string `json:"name"`
+	DisplayName string `json:"display_name,omitempty"`
+	Agent       string `json:"agent,omitempty"`
+	AuthStatus  string `json:"auth_status,omitempty"`
+	Reason      string `json:"reason,omitempty"`
 }
 
 // StartOptions holds optional launcher, model and effort overrides for a new space conversation.
@@ -111,7 +120,14 @@ type Client struct {
 }
 
 func NewClient(base, token string) *Client {
-	return &Client{base: strings.TrimRight(base, "/"), token: token, http: &http.Client{Timeout: 30 * time.Second}}
+	httpClient := &http.Client{
+		Timeout: 30 * time.Second,
+		// The Hub never legitimately redirects API calls. Following a 3xx could
+		// forward the Bearer token to another listener on the same host, so hand
+		// the redirect response back so call returns it as a non-2xx error.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return &Client{base: strings.TrimRight(base, "/"), token: token, http: httpClient}
 }
 
 const maxResponseBytes = 2 << 20

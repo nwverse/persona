@@ -3,12 +3,13 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../i18n";
+import { registerModule, resetModulesForTest } from "../core/module-host";
+import { externalReview } from "../test/external-review-fixture";
+import { optInModules } from "../test/opt-in-modules";
+import { reset as resetStore } from "../lib/store";
 import { clientCompatRefusal, resetClientCompatRefusal, setToken } from "../lib/api";
 import { defaultReviewTitle, extractLocalReviewAssets, resolveLocalReviewAssets } from "./review-assets";
 import { parse, routePath } from "../lib/router";
-import { connectModuleHub, MODULES_FEATURE, registerModule, resetModulesForTest } from "../core/module-host";
-import { weeklyReview } from "../modules/weekly-review/module";
-import { getState, reset as resetStore, subscribe } from "../lib/store";
 import {
   buildSignedInviteURL,
   createReviewInvite,
@@ -34,6 +35,9 @@ function jsonResp(data: unknown, status = 200) {
 
 beforeEach(async () => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  resetModulesForTest();
+  registerModule(externalReview);
+  optInModules("external-review");
   await initI18n("en");
   setToken("owner-token-1");
 });
@@ -42,6 +46,8 @@ afterEach(async () => {
   resetClientCompatRefusal();
   setToken("");
   resetReviewsUnreadForTest();
+  resetModulesForTest();
+  resetStore();
   await initI18n("zh-Hans");
 });
 
@@ -538,38 +544,13 @@ describe("review snapshot assets & owner dialog", () => {
     c2.remove();
   });
 
-  it("maps section titles, renders unread comment badge, marks seen on open, and supports /reviews routes even when weekly-review is enabled", async () => {
-    connectModuleHub(getState, subscribe);
-    resetModulesForTest();
-    registerModule(weeklyReview);
-    Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE, "module.weekly-review"] });
-    try {
-      expect(parse("/review-center")).toEqual({ name: "review-center" });
-      expect(parse("/review-center/rev-70")).toEqual({ name: "review-center", id: "rev-70" });
-      expect(parse("/reviews")).toEqual({ name: "review-center" });
-      expect(parse("/reviews/rev-70")).toEqual({ name: "review-center", id: "rev-70" });
-      expect(parse("/reviews/f835f68147ed149955bd4b18c776d269")).toEqual({
-        name: "review-center",
-        id: "f835f68147ed149955bd4b18c776d269",
-      });
-      expect(parse("/reviews/2026-W49")).toEqual({
-        name: "module",
-        module: "weekly-review",
-        base: "reviews",
-        path: ["2026-W49"],
-      });
-      expect(parse("/reviews/2026-W49/call/call_9")).toEqual({
-        name: "module",
-        module: "weekly-review",
-        base: "reviews",
-        path: ["2026-W49", "call", "call_9"],
-      });
-      expect(routePath({ name: "review-center" })).toBe("/review-center");
-      expect(routePath({ name: "review-center", id: "rev-70" })).toBe("/review-center/rev-70");
-    } finally {
-      resetModulesForTest();
-      resetStore();
-    }
+  it("maps section titles, renders unread comment badge, marks seen on open, and supports /reviews routes", async () => {
+    expect(parse("/review-center")).toEqual({ name: "review-center" });
+    expect(parse("/review-center/rev-70")).toEqual({ name: "review-center", id: "rev-70" });
+    expect(parse("/reviews")).toEqual({ name: "review-center" });
+    expect(parse("/reviews/rev-70")).toEqual({ name: "review-center", id: "rev-70" });
+    expect(routePath({ name: "review-center" })).toBe("/review-center");
+    expect(routePath({ name: "review-center", id: "rev-70" })).toBe("/review-center/rev-70");
 
     expect(
       sumUnreadReviewComments([

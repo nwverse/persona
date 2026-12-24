@@ -36,7 +36,7 @@ nonisolated enum TodoStage: String, CaseIterable, Sendable {
 }
 
 nonisolated extension TodoItem {
-    var isDone: Bool { doneAt != nil }
+    var isDone: Bool { effectiveDoneAt != nil }
 
     /// The stage the hub sent (`stage`), none when it sent none or one this build does not know (#2776), and none for
     /// general work (`stage_kind`, #3380), whose status already says how it goes, as on the web and Android.
@@ -347,7 +347,7 @@ nonisolated enum TodosLogic {
             if session.waitsToBeWoken { waiting = true; return nil }
             return session.state
         }
-        let state = TaskState(todo: todo, agents: states, waiting: waiting)
+        let state = TaskState(todo: todo, agents: states, waiting: waiting, view: view, lookup: lookup)
         if state == .notStarted, !todo.isDone, !todo.isCancelled, let rolled = view?.activeStepTaskState {
             return rolled
         }
@@ -441,7 +441,7 @@ nonisolated enum TodosLogic {
         lookup: SessionLookup? = nil,
         views: [String: TodoSummary] = [:]
     ) -> TaskState {
-        let own = todoStatus(todo, lookup: lookup)
+        let own = todoStatus(todo, lookup: lookup, view: views[todo.id])
         guard own == .notStarted, !todo.isDone, !todo.isCancelled else { return own }
         let viewState = views[todo.id]?.activeStepTaskState
         let childState = activeSubtaskStatus(for: todo.id, in: todos, lookup: lookup, views: views)
@@ -919,9 +919,10 @@ extension APIClient {
             let data = try await request("PATCH", "/api/v1/todos/\(encId)", body: change)
             return try checkedTodoIdentity(try JSON.decoder.decode(TodoResponse.self, from: data).todo, expected: id)
         case .personal:
-            // The Personal module rejects unknown fields: `project` belongs to Core Tasks and is never sent here.
+            // The Personal module rejects unknown fields: `project` belongs to Core Tasks and is never sent there.
+            // The legacy `/todos` route accepted project on ordinary rows, so N-1 keeps that behavior.
             var personalChange = change
-            personalChange.project = nil
+            if taskRouteFeatures.personalTodosRoute != .legacy { personalChange.project = nil }
             return try await TaskRouteFallback.personalWrite(api: self) {
                 let data = try await request("PATCH", "/api/v1/modules/personal-todos/items/\(encId)", body: personalChange)
                 let item = try JSON.decoder.decode(PersonalTodoReplyWire.self, from: data).item

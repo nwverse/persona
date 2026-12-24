@@ -6,6 +6,52 @@ import UIKit
 import UserNotifications
 import PersonaWire
 
+/// One account and socket lifetime. The roster or the first default GET identifies the owner of unstamped
+/// totals. Keep early named pushes separate until then, even if the roster and the GET are still in flight.
+@Observable
+final class AssistantSidebarTotals {
+    private var counts: [String: Int] = [:]
+    private var confirmedDefault: String?
+    @ObservationIgnored private var versions: [String: Int] = [:]
+    @ObservationIgnored private var lastDefaultRead = 0
+
+    func count(manager: String?, defaultID: String?) -> Int? {
+        counts[manager ?? defaultID ?? confirmedDefault ?? ""]
+    }
+
+    func push(_ count: Int, manager: String?, defaultID: String?, sequence: Int) {
+        let owner = manager?.isEmpty == false ? manager : nil
+        store(count, for: owner ?? defaultID ?? confirmedDefault ?? "", sequence: sequence)
+    }
+
+    func snapshot(_ sidebar: APIClient.AssistantState.Sidebar?, from reply: String?, requested: String?,
+                  defaultID: String?, sequence: Int) {
+        let owner = reply.flatMap { $0.isEmpty ? nil : $0 }
+        if let expected = requested ?? defaultID, let owner, expected != owner { return }
+        if requested == nil {
+            guard sequence >= lastDefaultRead else { return }
+            lastDefaultRead = sequence
+            if let id = defaultID ?? owner { identifyDefault(id) }
+        }
+        store(sidebar?.unarchivedChatCount, for: requested ?? confirmedDefault ?? "", sequence: sequence)
+    }
+
+    /// A default push can precede both the roster and the first snapshot.
+    func identifyDefault(_ id: String) {
+        if confirmedDefault != id { confirmedDefault = id }
+        if let version = versions.removeValue(forKey: "") {
+            store(counts.removeValue(forKey: ""), for: id, sequence: version)
+        }
+    }
+
+    private func store(_ count: Int?, for owner: String, sequence: Int) {
+        guard sequence >= versions[owner, default: 0] else { return }
+        // A repeated number and a newer snapshot with an omitted field both fence older responses.
+        versions[owner] = sequence
+        if counts[owner] != count { counts[owner] = count }
+    }
+}
+
 /// App-wide state: server pairing, live connection, machines, sessions, interactions and per-session chats.
 @Observable
 final class AppModel {
@@ -684,7 +730,8 @@ final class AppModel {
             ShellTrace.shared.note("tab \(oldValue)->\(selectedTab)")
             #endif
             // The shell routes it now, not when a view is next drawn (docs/apple/shell.md).
-            if selectedTab != oldValue { tabRouter?.route(selectedTab, in: self) }
+            // Forward same-tab assignments while the router covers the tab with More or a pinned place (#39284).
+            if selectedTab != oldValue || tabRouter?.isCoveringTab == true { tabRouter?.route(selectedTab, in: self) }
             // A to-dos push held while the Persona tab was not in front is read as it comes back.
             if selectedTab != oldValue { TodoStore.frontChanged() }
             #if os(visionOS)
@@ -797,6 +844,10 @@ final class AppModel {
     /// Confirmed by the current assistant; a cached snapshot does not start role requests.
     private(set) var collaborationRolesManager: String?
     var collaborationRolesEnabled: Bool { collaborationRolesManager != nil }
+    /// Never derive this from the partial list or use the copy held in settings.
+    var sidebarUnarchivedChatCount: Int? {
+        hub?.sidebarTotals.count(manager: assistantManagerID, defaultID: managerRoster?.defaultID)
+    }
     @ObservationIgnored private var assistantSettingsReadSequence = 0
     @ObservationIgnored private var collaborationRolesAppliedSequence = 0
     @ObservationIgnored private var assistantRoleSnapshotSequence = 0
@@ -1294,6 +1345,7 @@ final class AppModel {
                 let previous = DeviceCredentialTrade.current(had.fallback, traded: tradedTokens)
                 if previous.token != primary.config.token {
                     had.assistantModelPanels = AssistantModelPanelStore()
+                    had.sidebarTotals = AssistantSidebarTotals()
                 }
                 had.fallback = primary.config
                 link = had
@@ -1373,6 +1425,14 @@ final class AppModel {
             guard let self, self.rosterAnswered(for: group), let roster = self.managerRosters[group] else { return nil }
             return roster
         }
+        link.healthRelayDeviceID = { [weak self, weak link] in
+            guard let self, let link else { return nil }
+            let peers = self.registry.hubs.filter { $0.group == group }
+            let on = link.config
+            return (peers.first { $0.config == on }
+                ?? peers.first { !($0.hubID?.isEmpty ?? true) && $0.hubID == link.hello.hubID }
+                ?? self.registry.primary(group))?.deviceID
+        }
         link.live.onEvent = { [weak self, weak link] ev in
             guard let self, let link, self.link(group) === link else { return }
             self.handle(ev.stamped(group), group: group)
@@ -1389,9 +1449,15 @@ final class AppModel {
         #endif
         link.live.prepareEvent = { Self.prepare($0) }
         link.live.onConnected = { [weak self] in self?.didConnect(group) }
-        link.live.onChange = { [weak self] in
+        link.live.onChange = { [weak self, weak link] in
+            if let link, link.live.state != .connected,
+               link.live.state != .connecting || link.refreshSidebarOnConnect {
+                link.sidebarTotals = AssistantSidebarTotals()
+                link.refreshSidebarOnConnect = true
+            }
             self?.connection.update()
             self?.socketChanged(group)
+            self?.link(group)?.refreshHealthRelay()
             #if DEBUG
             self?.traceLink(group)
             #endif
@@ -1997,7 +2063,10 @@ final class AppModel {
         #if DEBUG && os(iOS)
         ProductionContinuityShadow.shared.closeAll()
         #endif
-        for link in links { link.live.disconnect() }
+        for link in links {
+            link.stopHealthRelay(notifyHub: false, forgetConsent: true)
+            link.live.disconnect()
+        }
         closeAllTunnels() // no hub left to route through a tunnel (also drops HubTransport's routes)
         PortForwarder.shared.closeAll() // no hub left for a forwarded port to reach
         LoopbackCertificateTrustStore.shared.reset()
@@ -2199,6 +2268,11 @@ final class AppModel {
     /// The health space's open conversations the hub has pushed, newest first (Health; `HealthModel` adds the hub's list).
     var healthConversations: [Session] { assistantLists(for: hub?.group ?? "").health }
 
+    /// Reuse the same destination for history. Existing conversations never grant access to the composer.
+    var showsHealthDestination: Bool {
+        Modules.registry.shellPage(id: SidebarRoute.healthPage) != nil || !healthConversations.isEmpty
+    }
+
     /// The domain spaces' open conversations the hub has pushed, newest first (`SpaceHomeModel` adds each space's list).
     var spaceConversations: [Session] { assistantLists(for: hub?.group ?? "").spaces }
 
@@ -2231,11 +2305,16 @@ final class AppModel {
     func refreshAssistant() async {
         guard let api else { return }
         let generation = assistantPageGeneration
+        let totals = hub?.sidebarTotals
         let settingsRead = beginAssistantSettingsRead()
         func isCurrent() -> Bool { generation == assistantPageGeneration && showsPage(of: api) }
         do {
             var st = try await api.assistant(includingDeleted: true)
             guard isCurrent() else { return } // another group or manager was picked meanwhile
+            // The captured store is retired on disconnect or account replacement. Pushes update only the number.
+            totals?.snapshot(st.sidebar, from: st.manager, requested: api.shownManager,
+                             defaultID: managerRoster?.defaultID, sequence: settingsRead)
+            st.sidebar = nil
             let rows = api.stamp(st.conversations.map { row in
                 var row = row
                 if row.machineID.isEmpty { row.machineID = st.machineID }
@@ -2762,6 +2841,8 @@ final class AppModel {
             assistantRoleSnapshotApplied = sequence
             assistantRoleSnapshotSequence &+= 1
         }
+        var st = st
+        st.sidebar = nil // Settings saves are not main-space reads and must never replace a newer live count.
         if assistantConfig != st {
             assistantConfig = st
             if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
@@ -3680,6 +3761,7 @@ final class AppModel {
     func features(_ group: String) -> Set<String> { link(group)?.features ?? [] }
     /// What the hub-level group's hub listed (hub-level pages: connectors, skills…).
     var hubFeatures: Set<String> { hub?.features ?? [] }
+    var loadsHealth: Bool { hub?.loadsHealth == true }
     /// The pictures a message may carry on `group`'s hub (nil: the hub-level one) to a session of `agent`: its hello's
     /// `image_limits` (#12973), the standard ones from a hub before them.
     func imageLimits(_ group: String? = nil, agent: String? = nil) -> ImageLimits {
@@ -3700,7 +3782,16 @@ final class AppModel {
     var managersRevision = 0
     /// Each group's hub's managers, as `AppModel+Managers.swift` reads them; a group without one: a hub from before
     /// managers, or not read yet.
-    var managerRosters: [String: ManagerRoster] = [:]
+    var managerRosters: [String: ManagerRoster] = [:] {
+        didSet {
+            for link in links {
+                if let id = managerRosters[link.group]?.defaultID, id != oldValue[link.group]?.defaultID {
+                    link.sidebarTotals.identifyDefault(id)
+                }
+            }
+            refreshHealthRelays()
+        }
+    }
     /// Each group's latest roster read: an earlier one answering after it is dropped.
     @ObservationIgnored var managerRosterReads: [String: Int] = [:]
     /// The groups whose roster in `managerRosters` is the one the last launch kept (`restoreSnapshot`), until the hub
@@ -4558,6 +4649,22 @@ final class AppModel {
         let plan = ReconnectPlan(resumed: link.live.resumed)
         // Manual mark as read (#7356): each hub's own switch, read again on every connect (another device may have flipped it)
         Task { await refreshReadSettings(group) }
+        // A resumed socket can have missed the last total too. Reserve the read before the first replayed push.
+        if link.refreshSidebarOnConnect {
+            let totals = AssistantSidebarTotals()
+            link.sidebarTotals = totals
+            if group == hub?.group, let api {
+                let sequence = beginAssistantSettingsRead()
+                let generation = assistantPageGeneration
+                Task {
+                    guard let state = try? await api.assistantSidebar(),
+                          generation == assistantPageGeneration, showsPage(of: api) else { return }
+                    totals.snapshot(state.sidebar, from: state.manager, requested: api.shownManager,
+                                    defaultID: managerRoster?.defaultID, sequence: sequence)
+                }
+            }
+        }
+        link.refreshSidebarOnConnect = true
         if group == hub?.group {
             #if os(iOS)
             refreshStarred()
@@ -4569,7 +4676,7 @@ final class AppModel {
                 Task { await personas.refresh(api) }
                 LarkSync.shared.reconnected()
                 InboxStore.shared.reload()
-                TodoStore.shared.reload()
+                TodoStore.shared.reloadAutomatically() // a reconnect is not the owner's read
                 TasksStore.shared.reconnected()
                 SavedPromptStore.shared.reload()
             }
@@ -4780,7 +4887,19 @@ final class AppModel {
 
     /// Offers this phone's tools to every group's hub (their assistants may call them).
     func registerPhone() {
+        refreshHealthRelays()
         for link in links { registerPhone(link) }
+    }
+
+    func refreshHealthRelays() {
+        let active = hub?.group
+        for link in links {
+            if link.group == active {
+                link.refreshHealthRelay()
+            } else {
+                link.stopHealthRelay(notifyHub: true, forgetConsent: true)
+            }
+        }
     }
 
     private func registerPhone(_ link: HubLink) {
@@ -4791,7 +4910,7 @@ final class AppModel {
             // EventKit is asked off the main thread (#1337); a newer registration (a switch turned meanwhile) wins.
             let eventKit = await CalendarAccess.statusesOffMain()
             guard phoneRegistrations[link.group] == mine else { return }
-            sendPhoneRegistration(link, tools: PhoneToolRegistry.enabledSpecs(eventKit: eventKit))
+            sendPhoneRegistration(link, tools: PhoneToolRegistry.enabledSpecs(eventKit: eventKit, healthLoaded: link.loadsHealth))
         }
     }
 
@@ -5185,6 +5304,7 @@ final class AppModel {
             #endif
             #endif
             let previousSurfaceCapabilities = extensionSurfaceCapabilities
+            let hadHealth = link(group)?.loadsHealth
             link(group)?.received(hello)
             #if os(iOS)
             if isHub { refreshSavedPromptPlacements(reconnect: true) }
@@ -5197,6 +5317,10 @@ final class AppModel {
             if isHub { RecordingModule.tellSurfaces() } // the watch, the widgets and the control follow the recording module too (#15214)
             #if os(iOS)
             if isHub {
+                HealthSampleWatcher.shared.start()
+                if loadsHealth, hadHealth != true {
+                    Task { await HealthSampleWatcher.shared.foreground() }
+                }
                 workoutReports.handleHello(model: self)
                 Task { await HealthIntakeSync.shared.refresh(model: self) }
             }
@@ -5252,9 +5376,13 @@ final class AppModel {
             }
             if isHub { flushErrorReports(group) } // the feature may have come or gone with this hello (#5621)
             if isHub, link(group)?.isDemo == false { learnedRecordingDay(hello) }
-            #if DEBUG && (os(iOS) || os(visionOS))
-            // Registered on connect, before this hello said whether the hub keeps the runtime CLI from the agents.
-            if RuntimeCLI.overHub, let link = link(group) { registerPhone(link) }
+            #if os(iOS) || os(visionOS)
+            // The first registration may precede hello. Revoke as well as add health tools on changes.
+            var refreshPhone = hadHealth != link(group)?.loadsHealth
+            #if DEBUG
+            refreshPhone = refreshPhone || RuntimeCLI.overHub
+            #endif
+            if refreshPhone, let link = link(group) { registerPhone(link) }
             #endif
             #if DEBUG
             // `-showDesktopSample YES|link|links|both`: a Mac signed in, Persona Link on one computer, Persona Link on two, or a Mac
@@ -5386,6 +5514,9 @@ final class AppModel {
                 features: features(group),
                 api: api(group)
             )
+        case .assistantSidebar(let manager, let count):
+            link(group)?.sidebarTotals.push(count, manager: manager, defaultID: managerRosters[group]?.defaultID,
+                                            sequence: beginAssistantSettingsRead())
         case .assistantSettings(let manager):
             link(group)?.refreshBackgroundActivityPlacement()
             if isHub { assistantSettingsChanged(manager: manager) }
@@ -5690,7 +5821,7 @@ final class AppModel {
         case .assistantWatches: "assistant_watches"
         case .pushGrading: "push_grading"
         case .conversationTopics: "conversation_topics"
-        case .assistantSettings: "assistant_settings"
+        case .assistantSettings, .assistantSidebar: "assistant_settings"
         case .modelProfile: "model_profile"
         case .textLookupChanged: "text_lookup_changed"
         case .personas: "personas"
@@ -5750,7 +5881,8 @@ final class AppModel {
             return
         }
         #endif
-        let (content, isError) = await PhoneToolRegistry.call(name: name, args: args, autonomous: autonomous) { [weak self] summary in
+        let (content, isError) = await PhoneToolRegistry.call(name: name, args: args, autonomous: autonomous,
+            healthLoaded: { self.link(group)?.loadsHealth == true }) { [weak self] summary in
             await self?.confirm(summary) ?? false
         }
         guard let data = try? JSON.encoder.encode(content), let arr = try? JSONSerialization.jsonObject(with: data) else { return }
@@ -6317,7 +6449,7 @@ final class AppModel {
     /// Check at dispatch time too: capabilities can change while a menu or outbox bubble is on screen.
     func allowSend(_ key: SessionKey, forMessage: Bool = false) -> Bool {
         guard let s = session(key) else { return false }
-        guard s.canSend else {
+        guard s.canSend, !s.isHealth || link(key.group)?.loadsHealth == true else {
             toast = Toast(s.sourceSubtitle ?? String(localized: "This session is view-only"), style: .error)
             return false
         }
@@ -7572,10 +7704,10 @@ final class AppModel {
             try values.encode(machines, forKey: .machines)
             try values.encode(sessions.map { NativeSessionEnvelope(session: $0) }, forKey: .sessions)
             try values.encode(interactions, forKey: .interactions)
-            try values.encodeIfPresent(assistant?.strippingReadOnlyPinCapabilities(), forKey: .assistant)
+            try values.encodeIfPresent(assistant?.strippingLiveFields(), forKey: .assistant)
             try values.encodeIfPresent(managers, forKey: .managers)
             try values.encodeIfPresent(defaultManager, forKey: .defaultManager)
-            try values.encodeIfPresent(picked?.strippingReadOnlyPinCapabilities(), forKey: .picked)
+            try values.encodeIfPresent(picked?.strippingLiveFields(), forKey: .picked)
             try values.encodeIfPresent(pickedManager, forKey: .pickedManager)
         }
     }
@@ -7614,7 +7746,7 @@ final class AppModel {
             allMachines += snap.machines.map { var m = $0; m.group = g; return m }
             allSessions += snap.sessions.map { var s = $0; s.group = g; return s }
             allInteractions += snap.interactions.map { var i = $0; i.group = g; return i }
-            if let a = snap.assistant { assistantByGroup[g] = a.strippingReadOnlyPinCapabilities() }
+            if let a = snap.assistant { assistantByGroup[g] = a.strippingLiveFields() }
             // The roster and the current assistant's settings as they were: the pages start on the assistant picked
             // before, not on the default until the hub's roster is read again.
             if let managers = snap.managers, managerRosters[g] == nil {
@@ -7622,7 +7754,7 @@ final class AppModel {
                 rostersKept.insert(g)
             }
             if let a = snap.picked, let m = snap.pickedManager {
-                assistantByManager[Self.managerKey(g, m)] = a.strippingReadOnlyPinCapabilities()
+                assistantByManager[Self.managerKey(g, m)] = a.strippingLiveFields()
             }
         }
         machines = allMachines
@@ -7691,6 +7823,7 @@ final class AppModel {
         if let k = openChat, gone.contains(k.group) { openChat = nil }
         if let k = assistantCurrent, gone.contains(k.group) { assistantCurrent = nil }
         for g in gone {
+            link(g)?.stopHealthRelay(notifyHub: false, forgetConsent: true)
             StateCache.remove(Self.snapshotName(g), in: stateFolder)
             PinsStore.forget(suffix: g)
             AgentsDisplayStore.forget(group: g, in: stateFolder)
@@ -7716,7 +7849,7 @@ final class AppModel {
         setCollaborationRolesManager(nil)
         directionsReadFor = []
         directionNames = [:]
-        ModuleState.shared.follow(hub?.group ?? "", features: hub?.features ?? []) // the modules this hub allows (#13849)
+        ModuleState.shared.follow(hub?.group ?? "", features: hub?.currentFeatures ?? []) // the modules this hub allows (#13849)
         RecordingModule.tellSurfaces()
         if let g = hub?.group {
             assistantConfig = heldAssistant(g)
@@ -7739,6 +7872,7 @@ final class AppModel {
         SavedPromptStore.shared.forget()
         #if os(iOS)
         LarkMeetingJoinModel.shared.syncHubState()
+        HealthSampleWatcher.shared.start()
         workoutReports.handleHubChanged(model: self)
         refreshSavedPromptPlacements()
         #endif
@@ -8229,6 +8363,7 @@ final class AppModel {
 
     /// Archives an assistant conversation or brings it back: shown at once, the hub's push confirms it.
     func archiveConversation(_ k: SessionKey, _ archived: Bool) async {
+        guard session(k)?.isHealth != true || link(k.group)?.loadsHealth == true else { return }
         guard !isDeletedConversation(k), !deletingConversations.contains(k), let api = api(k.group) else { return }
         guard !archived || k != assistantMain else { return } // the hub refuses the main one too
         edit(machine: k.machineRef) { s in if s.sessionID == k.sessionID { s.archived = archived } }
@@ -8268,6 +8403,7 @@ final class AppModel {
 
     func canDeleteAssistantConversation(_ row: Session) -> Bool {
         let key = row.key
+        guard !row.isHealth || link(key.group)?.loadsHealth == true else { return false }
         guard !deletingConversations.contains(key), !isDeletedConversation(key) else { return false }
         let defaultState = assistantByGroup[key.group]
         let owner = row.manager ?? assistantItemManagers[key]
@@ -8423,6 +8559,7 @@ final class AppModel {
     /// What the watch's summary and the Home Screen widgets show may have changed: the watch gets the summary, and
     /// the widgets' snapshot is written soon, coalesced (`HomeWidgetWriter`, docs/apple/home-widgets.md).
     func summariesChanged() {
+        TodoStore.appInteractionsChanged()
         WatchSync.shared.push(summary: watchSummary())
         #if os(iOS)
         HomeWidgetWriter.shared.schedule()
@@ -8518,7 +8655,7 @@ extension AppModel {
     /// in the background, told to the watch (`recordingDayHub`, with the consent and `recordingDayKeepDays`), and the
     /// upload tries a day an older manager or a refusal stopped once more.
     func learnedRecordingDay(_ hello: HubHello) {
-        let offered = hello.features.contains(RecordingDayContract.feature)
+        let offered = RecordingModule.allowance.offersWrites && hello.features.contains(RecordingDayContract.feature)
         let changed = RecordingDayDefaults.offered([]) != offered
         RecordingDayDefaults.remember(offered: offered)
         RecordingDayPhoneCapabilities.shared.hubChanged(offered: offered)
@@ -8656,6 +8793,13 @@ nonisolated struct TabBadges: Equatable, Sendable {
 @MainActor protocol TabRouter: AnyObject {
     func route(_ tab: AppTab, in model: AppModel)
     func show(_ page: ShellPage)
+    /// True while a surface outside `AppTab` (More or a pinned tab) is in front, so routing back to the already
+    /// selected tab must still reach `route(_:in:)` (#39284).
+    var isCoveringTab: Bool { get }
+}
+
+extension TabRouter {
+    var isCoveringTab: Bool { false }
 }
 
 /// The Persona conversations of one group, newest first: open and archived (`AppModel.assistantConversations`), and

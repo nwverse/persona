@@ -259,7 +259,28 @@ describe("core/agents.directory-actions DOM hosts", () => {
     expect(toolbarIds).toEqual([AGENTS_DIR_NEW_TERMINAL, AGENTS_DIR_NEW_AGENT]);
   });
 
-  it("reorders and hides AgentsAdd menu rows and respects AgentFilterMenu style/filter visibility", async () => {
+  it.each([false, true])("opens the staged composer directly from + by default (header: %s)", async (header) => {
+    const launch = vi.fn();
+    mediaState.compact = header;
+    await act(async () => root.render(<AgentsAdd header={header} onNewAgent={launch} />));
+    const click = () => host.querySelector<HTMLButtonElement>("button")!.click();
+    await act(async () => click());
+    expect(launch).toHaveBeenCalledOnce();
+    expect(document.querySelector('[role="menu"], [role="dialog"]')).toBeNull();
+  });
+
+  it("does not turn a terminal-only placement into a new Agent shortcut", async () => {
+    placementsState.set(makeSnapshot([{
+      region_id: AGENTS_DIRECTORY_REGION,
+      scope: uIPlacementScope("web:regular"),
+      entries: [{ id: uIPlacementID(AGENTS_DIR_NEW_AGENT), visibility: "hidden" }],
+    }]));
+    await act(async () => root.render(<AgentsAdd onNewAgent={vi.fn()} />));
+    expect(host.querySelector("button")).toBeNull();
+  });
+
+  it("respects AgentFilterMenu style/filter visibility while AgentsAdd launches directly", async () => {
+    const launch = vi.fn();
     const anchor = document.createElement("button");
     document.body.append(anchor);
     placementsState.set(
@@ -279,7 +300,7 @@ describe("core/agents.directory-actions DOM hosts", () => {
     await act(async () => {
       root.render(
         <div>
-          <AgentsAdd header onNewAgent={() => {}} />
+          <AgentsAdd header onNewAgent={launch} />
           <AgentFilterMenu
             anchor={anchor}
             filters={DEFAULT_DIMENSION_FILTERS}
@@ -294,15 +315,10 @@ describe("core/agents.directory-actions DOM hosts", () => {
       );
     });
 
-    // Open AgentsAdd menu and verify reordered items (New shell before New agent) with shell hidden.
     const plusBtn = host.querySelector<HTMLButtonElement>("button")!;
     await act(async () => plusBtn.click());
+    expect(launch).toHaveBeenCalledOnce();
     const menuButtons = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((el) => el.textContent?.trim() ?? "");
-    const shellIdx = menuButtons.findIndex((text) => /new shell/i.test(text));
-    const agentIdx = menuButtons.findIndex((text) => /new agent/i.test(text));
-    expect(shellIdx).toBeGreaterThanOrEqual(0);
-    expect(agentIdx).toBeGreaterThan(shellIdx);
-    expect(menuButtons.some((text) => /^terminals$/i.test(text) || /open terminals/i.test(text))).toBe(false);
     // FilterMenu had filters hidden but style kept (`more`), so chat-list toggle stays while search scope is hidden.
     expect(menuButtons.some((text) => /chat list/i.test(text))).toBe(true);
     expect(menuButtons.some((text) => /search in/i.test(text))).toBe(false);

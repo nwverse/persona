@@ -3,6 +3,7 @@ package settings
 import (
 	"maps"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
@@ -10,6 +11,7 @@ import (
 type MCPToolSettings struct {
 	toolFolding, loadAllTools, workGuide, dashboards          bool
 	ownerReplyApproval, waitUntil, externalDeploymentWaits    bool
+	codeModeLevel                                             assistantwire.CodeModeLevel
 	machine, main, mainMachine, background, backgroundMachine string
 	leaders                                                   map[string]struct{}
 	toolStartup, toolDiscovery, skillSummary, skillItem       int
@@ -18,6 +20,17 @@ type MCPToolSettings struct {
 // WithBudgets records the effective tool and pinned skill budget values, so a change rotates the discovery cursor.
 func (s MCPToolSettings) WithBudgets(toolStartup, toolDiscovery, skillSummary, skillItem int) MCPToolSettings {
 	s.toolStartup, s.toolDiscovery, s.skillSummary, s.skillItem = toolStartup, toolDiscovery, skillSummary, skillItem
+	return s
+}
+
+// WithCodeMode records the assistant.code_mode projection, so toggling the switch rotates the discovery cursor.
+func (s MCPToolSettings) WithCodeMode(on bool) MCPToolSettings {
+	return s.WithCodeModeLevel(assistantwire.ResolveCodeMode("", &on))
+}
+
+// WithCodeModeLevel rotates the cursor even between two enabled levels.
+func (s MCPToolSettings) WithCodeModeLevel(level assistantwire.CodeModeLevel) MCPToolSettings {
+	s.codeModeLevel = assistantwire.ResolveCodeMode(level, nil)
 	return s
 }
 
@@ -42,7 +55,8 @@ func NewMCPToolSettings(toolFolding, loadAllTools, workGuide, dashboards, ownerR
 		toolFolding: toolfold.ToolFoldingEnabled(toolFolding), loadAllTools: BoolOn(loadAllTools), workGuide: workGuide == nil || *workGuide,
 		dashboards: BoolOn(dashboards), ownerReplyApproval: BoolOn(ownerReplyApproval),
 		waitUntil: waitUntil, externalDeploymentWaits: waitUntil && externalDeploy,
-		machine: machine, main: main, mainMachine: mainMachine,
+		codeModeLevel: assistantwire.CodeModeLevelOff,
+		machine:       machine, main: main, mainMachine: mainMachine,
 		background: background, backgroundMachine: backgroundMachine, leaders: leaderSet,
 	}
 }
@@ -51,7 +65,7 @@ func NewMCPToolSettings(toolFolding, loadAllTools, workGuide, dashboards, ownerR
 func (s MCPToolSettings) Changed(next MCPToolSettings) bool {
 	return s.toolFolding != next.toolFolding || s.loadAllTools != next.loadAllTools || s.workGuide != next.workGuide ||
 		s.dashboards != next.dashboards || s.ownerReplyApproval != next.ownerReplyApproval ||
-		s.waitUntil != next.waitUntil || s.externalDeploymentWaits != next.externalDeploymentWaits || s.machine != next.machine ||
+		s.waitUntil != next.waitUntil || s.externalDeploymentWaits != next.externalDeploymentWaits || s.codeModeLevel != next.codeModeLevel || s.machine != next.machine ||
 		s.main != next.main || s.mainMachine != next.mainMachine || s.background != next.background ||
 		s.backgroundMachine != next.backgroundMachine || !maps.Equal(s.leaders, next.leaders) ||
 		s.toolStartup != next.toolStartup || s.toolDiscovery != next.toolDiscovery ||

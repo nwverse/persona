@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import io
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
 spec = importlib.util.spec_from_file_location("assistant_token_report", Path(__file__).with_name("assistant_token_report.py"))
 report = importlib.util.module_from_spec(spec)
@@ -97,6 +97,28 @@ class ReportTests(unittest.TestCase):
                                            "CLAUDE_CONFIG_DIR": str(config), "CODEX_HOME": str(codex)}):
                 self.assertCountEqual(report.default_paths(), list(map(str, projects)))
                 self.assertEqual(list(report.default_codex_files()), [str(rollout)])
+
+    def test_cli_rejects_missing_inputs_before_reading_any_transcript(self):
+        with tempfile.TemporaryDirectory() as d:
+            valid = Path(d) / "session.jsonl"
+            valid.write_text(json.dumps(reply("m", output=17)) + "\n")
+            missing = Path(d) / "private-missing.jsonl"
+            for args, position in [([str(missing)], 1), (["--json", str(valid), str(missing)], 2)]:
+                with self.subTest(position=position), patch.object(report.Report, "add_file") as read:
+                    with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                        with self.assertRaises(SystemExit) as error:
+                            report.main(args)
+                    self.assertEqual(error.exception.code, 2)
+                    read.assert_not_called()
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertIn(f"input {position}", err.getvalue())
+                    self.assertNotIn(missing.name, err.getvalue())
+                    self.assertNotIn(d, err.getvalue())
+
+    def test_cli_accepts_an_empty_transcript_directory(self):
+        with tempfile.TemporaryDirectory() as d, redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(report.main(["--json", d]), 0)
+            self.assertEqual(json.loads(out.getvalue())["files"], 0)
 
     def test_cli_counts_each_resolved_transcript_path_once(self):
         with tempfile.TemporaryDirectory() as d:
@@ -304,6 +326,38 @@ class ReportTests(unittest.TestCase):
         self.assertIsNone(s["total"]["cache_creation_input_tokens"])
         self.assertIsNone(sup["cache_creation_input_tokens"])
         self.assertNotIn("private", json.dumps(s))
+
+    def test_codex_cache_writes_match_the_usage_meter(self):
+        # Same request as usageparse.TestCodexParser, followed by a repeated rate-limit update.
+        last = {"input_tokens": 800, "cached_input_tokens": 500, "cache_write_input_tokens": 200,
+                "output_tokens": 100, "reasoning_output_tokens": 60}
+        usage = {"type": "event_msg", "payload": {"type": "token_count", "info": {
+            "total_token_usage": {"total_tokens": 1000}, "last_token_usage": last}}}
+        rows = [{"type": "session_meta", "payload": {}},
+                {"type": "event_msg", "payload": {"type": "user_message", "message": "hello"}}, usage, usage]
+        result = self.run_lines(rows)
+        for counts in (result["total"], result["by_kind"]["owner"]):
+            self.assertEqual((counts["model_calls"], counts["input_tokens"], counts["cache_read_input_tokens"],
+                              counts["cache_creation_input_tokens"], counts["output_tokens"]), (1, 100, 500, 200, 100))
+        self.assertEqual(result["by_kind"]["owner"]["cache_creation_input_tokens_share"], 1.0)
+
+        last["cache_write_input_tokens"] = 400
+        self.assertEqual(self.run_lines(rows)["total"]["input_tokens"], 0)
+
+    def test_codex_zero_missing_and_invalid_cache_writes(self):
+        for fields, fresh, written in (({}, 20, None), ({"cache_write_input_tokens": 0}, 20, 0),
+                                       ({"cache_write_input_tokens": True}, None, None),
+                                       ({"cache_write_input_tokens": -1}, None, None)):
+            with self.subTest(fields=fields):
+                last = {"input_tokens": 100, "cached_input_tokens": 80, "output_tokens": 5, **fields}
+                result = self.run_lines([
+                    {"type": "session_meta", "payload": {}},
+                    {"type": "event_msg", "payload": {"type": "token_count", "info": {
+                        "total_token_usage": {"total_tokens": 105}, "last_token_usage": last}}},
+                ])
+                total = result["total"]
+                self.assertEqual((total["input_tokens"], total["cache_creation_input_tokens"]), (fresh, written))
+                self.assertEqual((total["cache_read_input_tokens"], total["output_tokens"]), (80, 5))
 
     def test_codex_since_and_unknown_fields(self):
         def ev(ts, payload):

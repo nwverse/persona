@@ -6,8 +6,10 @@
 // 2. The paged session tally row ("N sessions") shares the px-2 horizontal rail with group headers and session rows.
 // 3. Group header counts use a 16px right-aligned tabular slot (min-w-4 text-right tabular-nums), matching SourceTag.
 import { act } from "react";
+import { loadPages } from "../lib/lazy-page";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 // the screen's width, read through matchMedia (lib/viewport.ts keeps one list per query and reads `matches` each time):
 // wide unless a test makes it a phone's
 const screen = vi.hoisted(() => ({ narrow: false }));
@@ -59,8 +61,10 @@ const flush = async () => {
   for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); });
 };
 
+beforeAll(loadPages); // the paged list is a chunk of its own (views/agents/paged-list.ts)
 beforeEach(() => {
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   reset();
   setSidebarCollapsed(false);
   FakeSocket.all = [];
@@ -99,8 +103,8 @@ describe("sidebar alignment (#14892)", () => {
     expect(more).not.toBeNull();
     expect(more.textContent?.trim()).toBe(t("sidebar.more_pages"));
     expect(more.textContent).not.toMatch(/\d/);
-    // inbox + todos (explicitly hidden) and review-center + routines + kb + machines + settings (tucked by default)
-    expect(more.getAttribute("aria-label")).toBe(t("sidebar.more_pages_count", { count: 7 }));
+    // inbox + todos (explicitly hidden) and routines + kb + machines + settings (tucked by default; review-center is opt-in)
+    expect(more.getAttribute("aria-label")).toBe(t("sidebar.more_pages_count", { count: 6 }));
     expect(more.querySelectorAll("svg").length).toBe(1);
     expect(grid.querySelector('a[href="/inbox"]')).toBeNull();
     expect(grid.querySelector('a[href="/todos"]')).toBeNull();
@@ -108,7 +112,8 @@ describe("sidebar alignment (#14892)", () => {
     act(() => more.click());
     expect(more.getAttribute("aria-expanded")).toBe("true");
     const items = [...document.querySelectorAll('[role="menu"] [role="menuitem"]')].map((el) => el.textContent);
-    expect(items).toEqual(expect.arrayContaining([t("sidebar.nav_inbox"), t("sidebar.nav_todos"), t("review-sharing.nav_title"), t("sidebar.nav_kb"), t("sidebar.nav_routines"), t("sidebar.nav_machines"), t("sidebar.nav_settings")]));
+    expect(items).toEqual(expect.arrayContaining([t("sidebar.nav_inbox"), t("sidebar.nav_todos"), t("sidebar.nav_kb"), t("sidebar.nav_routines"), t("sidebar.nav_machines"), t("sidebar.nav_settings")]));
+    expect(items).not.toContain(t("review-sharing.nav_title"));
     act(() => void window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
     await flush();
 

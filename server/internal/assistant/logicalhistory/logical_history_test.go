@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestSegmentStarredItemIDs(t *testing.T) {
@@ -117,6 +118,34 @@ func (h frozenInputHost) HistoryAnswer(ctx context.Context, _, _ string, raw jso
 	}
 	// An older source can ignore before_seq and return a position in its private tail.
 	return json.RawMessage(`{"total":2,"inputs":[{"id":"reply","seq":2},{"id":"late","seq":3}]}`), true, nil
+}
+
+// goneTranscriptHost answers a retired segment only from its truncated stored rows; the transcript itself is gone.
+type goneTranscriptHost struct{ fakeHost }
+
+func (goneTranscriptHost) MissingTranscript(err error) bool { return IsMissingTranscriptErr(err) }
+
+func (goneTranscriptHost) HistoryAnswer(ctx context.Context, _, _ string, _ json.RawMessage) (json.RawMessage, bool, error) {
+	if !db.TruncatedNavigation(ctx) {
+		return nil, true, &rpc.Error{Code: codeSessionNotFound, Message: "transcript not found"}
+	}
+	return json.RawMessage(`{"total":1,"inputs":[{"id":"ask","seq":1}]}`), true, nil
+}
+
+func TestUserInputsOfARetiredSegmentWithoutItsTranscript(t *testing.T) {
+	conv := &db.LogicalConversation{Segments: []logwire.Segment{
+		{ID: "one", Ordinal: 1, State: "retired", SessionID: "old", FrozenEnd: new(2)},
+	}}
+	c := New(goneTranscriptHost{fakeHost{platformtest.NewBase(t)}}, nil)
+	raw, err := c.logicalUserInputs(t.Context(), inputStore{conv: conv}, conv, durablehistory.Params{MetaOnly: true})
+	var got proto.UserInputIndex
+	if err != nil || json.Unmarshal(raw, &got) != nil || got.Total != 1 || got.Inputs[0].Seq != 1 {
+		t.Fatalf("index %s, err %v; want the stored position", raw, err)
+	}
+	conv.Segments[0].FrozenEnd, conv.Segments[0].State = nil, "active"
+	if _, err := c.logicalUserInputs(t.Context(), inputStore{conv: conv}, conv, durablehistory.Params{MetaOnly: true}); err == nil {
+		t.Fatal("a live segment without its transcript must stay an error")
+	}
 }
 
 func TestStarredInputsStopAtFrozenEnd(t *testing.T) {
@@ -225,6 +254,90 @@ func logicalPageJSON(history string, from, to int, items []proto.Item) string {
 
 func (narrowPageHost) Handoff(_ string, recent []prompts.HandoffTurn, _ bool) (json.RawMessage, error) {
 	return json.Marshal(recent)
+}
+
+func TestHandoffSkipsWholeBackgroundRoundsBeforeClipping(t *testing.T) {
+	conv := &db.LogicalConversation{
+		MachineID: "server", SessionID: "main-chat", History: "logical:h1",
+		Segments: []logwire.Segment{{ID: "one", Ordinal: 1, MachineID: "server", SessionID: "live", Engine: "codex", SourceHistory: "h1", State: "active"}},
+	}
+	const pair = "@[/.persona-snapshot]@[/.persona-snapshot (editor contents)]"
+	noise := strings.Repeat("noise ", segmentrotate.RecentTotalMaxBytes)
+	items := []proto.Item{
+		{ID: "u1", Seq: 1, Kind: proto.KindText, Role: "user", Text: "Check @[report.pdf]" + pair},
+		{ID: "a1", Seq: 2, Kind: proto.KindText, Role: "assistant", Text: "Ready"},
+		{ID: "u2", Seq: 3, Kind: proto.KindText, Role: "user", Text: noise, Source: &proto.MessageSource{Kind: proto.SourcePatrol}},
+		{ID: "a2", Seq: 4, Kind: proto.KindText, Role: "assistant", Text: noise},
+		{ID: "u3", Seq: 5, Kind: proto.KindText, Role: "user", Text: "<persona-supervision level=\"triage\" />\n" + noise},
+		{ID: "a3", Seq: 6, Kind: proto.KindText, Role: "assistant", Text: noise},
+		{ID: "u4", Seq: 7, Kind: proto.KindText, Role: "user", Text: "Keep @[/.persona-snapshot] here. Continue@[/.persona-snapshot]"},
+	}
+	host := narrowPageHost{fakeHost{platformtest.NewBase(t)}, map[string]string{}}
+	component, st := New(host, nil), &narrowLogicalStore{conv: conv}
+	read := func(items []proto.Item) []prompts.HandoffTurn {
+		t.Helper()
+		host.pages["live"] = logicalPageJSON("h1", 0, items[len(items)-1].Seq, items)
+		raw, err := component.Call(t.Context(), st, conv, assistantwire.DeviceAssistantHandoff, json.RawMessage(`{"skip_background":true,"reference_only":true}`))
+		var turns []prompts.HandoffTurn
+		if err != nil || json.Unmarshal(raw, &turns) != nil {
+			t.Fatalf("handoff: %s (%v)", raw, err)
+		}
+		return turns
+	}
+	want := []prompts.HandoffTurn{{Role: "user", Text: "Check @[report.pdf]"}, {Role: "assistant", Text: "Ready"}, {Role: "user", Text: "Keep @[/.persona-snapshot] here. Continue"}}
+	if got := read(items); !slices.Equal(got, want) {
+		t.Fatalf("recent turns: %+v", got)
+	}
+	if got := read(items[2:6]); len(got) != 0 {
+		t.Fatalf("background-only handoff: %+v", got)
+	}
+}
+
+type referenceHost struct {
+	fakeHost
+	t *testing.T
+}
+
+func (h referenceHost) HistoryAnswer(_ context.Context, machine, method string, raw json.RawMessage) (json.RawMessage, bool, error) {
+	var p struct {
+		Session       string `json:"session_id"`
+		ReferenceOnly bool   `json:"reference_only"`
+	}
+	if json.Unmarshal(raw, &p) != nil || !p.ReferenceOnly || method != assistantwire.DeviceAssistantHandoff || machine != "local" || p.Session != "alias" {
+		h.t.Fatalf("unexpected lookup on %s: %s %s", machine, method, raw)
+	}
+	return json.RawMessage(`{"native_session_id":"native","transcript_path":"/example/older.jsonl","summary":"stale"}`), true, nil
+}
+
+func TestHandoffHistoryFloorAndMachine(t *testing.T) {
+	active := logwire.Segment{Ordinal: 8, State: "active", MachineID: "local", SessionID: "current", Engine: "codex"}
+	conv := &db.LogicalConversation{Segments: []logwire.Segment{
+		{Ordinal: 1, State: "retired", MachineID: "local", SessionID: "too-old"},
+		{Ordinal: 2, State: "retired", MachineID: "remote", SessionID: "two", Engine: "codex"},
+		{Ordinal: 3, State: "retired", MachineID: "remote", SessionID: "three", Engine: "codex"},
+		{Ordinal: 4, State: "prepared", MachineID: "local", SessionID: "uncommitted"},
+		{Ordinal: 5, State: "retired", MachineID: "remote", SessionID: "agy-five", Engine: "agy"},
+		{Ordinal: 6, State: "retired", MachineID: "local", SessionID: "alias", Engine: "claude"},
+		active,
+	}}
+	component := New(referenceHost{fakeHost{platformtest.NewBase(t)}, t}, nil)
+	want := []prompts.EngineHandoffTranscript{
+		{Engine: "claude", Session: "native", Path: "/example/older.jsonl"},
+		{Engine: "agy", Session: "five"},
+		{Engine: "codex", Session: "three"},
+		{Engine: "codex", Session: "two"},
+	}
+	if got := component.OlderReferences(t.Context(), conv, active, "local"); !slices.Equal(got, want) {
+		t.Fatalf("older sessions: %+v", got)
+	}
+	conv.ClearFloorOrdinal = 5
+	if got := component.OlderReferences(t.Context(), conv, active, "local"); !slices.Equal(got, want[:2]) {
+		t.Fatalf("post-clear sessions: %+v", got)
+	}
+	want[0] = prompts.EngineHandoffTranscript{Engine: "claude", Session: "alias"}
+	if got := component.OlderReferences(t.Context(), conv, active, "remote"); !slices.Equal(got, want[:2]) {
+		t.Fatalf("cross-machine sessions: %+v", got)
+	}
 }
 
 func TestAgyHandoffUserText(t *testing.T) {

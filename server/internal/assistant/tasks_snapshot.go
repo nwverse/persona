@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"sort"
 	"time"
@@ -304,10 +305,10 @@ func (s *Service) snapshotTasksIncludingRecent(ctx context.Context, web string, 
 			task.SupervisedElsewhere = true
 		}
 		if t.Cancelled() {
-			task.CancelledReason = clip(oneLine(t.DoneReason), 80)
-			if v := t.Supervision; v != nil {
-				for i := len(v.Reviews) - 1; i >= 0; i-- {
-					if r := v.Reviews[i]; r.Verdict == reviewCancelled && r.Note != "" {
+			task.CancelledReason = clip(oneLine(cmp.Or(t.CancelledReason, t.DoneReason)), 80)
+			if !projection.DirectCancelOverride(t.DoneBy, t.DoneReason) && t.Supervision != nil {
+				for i := len(t.Supervision.Reviews) - 1; i >= 0; i-- {
+					if r := t.Supervision.Reviews[i]; r.Verdict == reviewCancelled && r.Note != "" && projection.ReviewCancelApplies(r.At, t.ReopenedAt) {
 						task.CancelledReason = clip(oneLine(r.Note), 80)
 						break
 					}
@@ -393,12 +394,20 @@ func (s *Service) taskStartInFlight(id string) bool {
 	if id == "" {
 		return false
 	}
-	if s.taskStartOnWay(id) {
+	s.tasks.mu.Lock()
+	busy := s.tasks.retrying[id] != nil || s.tasks.planTaskStarting[id] > 0 || s.tasks.admissionDispatching[id] > 0
+	s.tasks.mu.Unlock()
+	if busy {
 		return true
 	}
-	s.tasks.mu.Lock()
-	defer s.tasks.mu.Unlock()
-	return s.tasks.planTaskStarting[id] > 0
+	s.rolePipelines.mu.Lock()
+	defer s.rolePipelines.mu.Unlock()
+	for k, on := range s.rolePipelines.starting {
+		if on && k.todoID == id {
+			return true
+		}
+	}
+	return false
 }
 
 func snapshotTask(t Todo, st string, agents []proto.Session, now time.Time) prompts.SnapshotTask {

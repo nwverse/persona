@@ -280,6 +280,10 @@ func (c *Component) ModelProviderCompatible(p ModelPurpose, v ModelProvider, sto
 				compatible = !RuntimeSource(v.Source) && traexChatPurpose(p.ID) && (slices.Contains(v.assistantMachines, p.MachineID) || p.MachineID == "" && len(v.assistantMachines) > 0)
 				break
 			}
+			if v.Agent == "cursor" {
+				compatible = !RuntimeSource(v.Source) && dispatchcap.CursorAssistantPurpose(p.ID) && (slices.Contains(v.assistantMachines, p.MachineID) || p.MachineID == "" && len(v.assistantMachines) > 0)
+				break
+			}
 			compatible = dispatchcap.HeadlessAgent(v.Agent)
 			if compatible && (dispatchcap.NeedsAssistantBackend(v.Agent) || RuntimeSource(v.Source)) {
 				if v.assistantCheckedMachines != nil {
@@ -336,6 +340,9 @@ func (c *Component) ModelLauncherCompatible(p ModelPurpose, l assistantwire.Conf
 		v.Agent = viewAgent(LauncherView{Name: l.Name, Agent: v.Agent})
 	}
 	if dispatchcap.UsesChatModes(v.Agent) && dispatchcap.UsesChatModes(l.Agent) && l.Assistant && !RuntimeSource(l.Source) {
+		v.assistantMachines = []string{cmp.Or(p.MachineID, "_")}
+	}
+	if v.Agent == "cursor" && l.Agent == "cursor" && l.Assistant && !RuntimeSource(l.Source) {
 		v.assistantMachines = []string{cmp.Or(p.MachineID, "_")}
 	}
 	runtime := RuntimeSource(l.Source)
@@ -400,7 +407,8 @@ func (s *Component) TargetMachineLauncher(ctx context.Context, machine, name str
 	}
 	var seen []proto.Launcher
 	foundMachine := false
-	for _, m := range s.ZshrcLaunchers(ctx, false) {
+	launchers, devices := s.zshrcLaunchersRead(ctx, false)
+	for _, m := range launchers {
 		if m.MachineID == machine {
 			seen = m.Launchers
 			foundMachine = true
@@ -425,7 +433,7 @@ func (s *Component) TargetMachineLauncher(ctx context.Context, machine, name str
 	cachedKnown := foundMachine && (name == "claude" || managedInScope || slices.ContainsFunc(seen, func(l proto.Launcher) bool { return l.Name == name }))
 	_, snapshot := inheritanceSnapshotFrom(ctx)
 	if cachedKnown || snapshot {
-		if l, ok := find(s.pickerLaunchersSeen(ctx, machine, seen, false)); ok || snapshot {
+		if l, ok := find(s.pickerLaunchersSeen(ctx, machine, seen, false, devices...)); ok || snapshot {
 			return l, ok
 		}
 	}
@@ -565,6 +573,10 @@ func (c *Component) purposeProviderTypeCompatible(p ModelPurpose, v ModelProvide
 	default:
 		if dispatchcap.UsesChatModes(v.Agent) {
 			return traexChatPurpose(p.ID) && !RuntimeSource(v.Source) && len(v.assistantMachines) > 0 &&
+				(p.MachineID == "" || !slices.Contains(v.Machines, p.MachineID) || slices.Contains(v.assistantMachines, p.MachineID))
+		}
+		if v.Agent == "cursor" {
+			return dispatchcap.CursorAssistantPurpose(p.ID) && !RuntimeSource(v.Source) && len(v.assistantMachines) > 0 &&
 				(p.MachineID == "" || !slices.Contains(v.Machines, p.MachineID) || slices.Contains(v.assistantMachines, p.MachineID))
 		}
 		if !dispatchcap.HeadlessAgent(v.Agent) {

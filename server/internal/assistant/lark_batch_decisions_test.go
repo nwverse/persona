@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/decisioncard"
 )
 
 // extractBatchButtons parses a rendered CardKit 2.0 JSON string and returns all "batch_decide"
@@ -60,7 +61,7 @@ func assertStyledBatchPanel(t *testing.T, p parsedCollapsible) {
 	}
 }
 
-func inspectBatchCardJSON(t *testing.T, raw string) (card renderedCard, buttons []parsedBatchButton, panels []parsedCollapsible, allMarkdown string) {
+func inspectBatchCardJSON(t *testing.T, raw string) (card decisioncard.RenderedCard, buttons []parsedBatchButton, panels []parsedCollapsible, allMarkdown string) {
 	t.Helper()
 	if err := botcard.ValidateOverflowActions(raw); err != nil {
 		t.Fatalf("batch card violated overflow invariant: %v\n%s", err, raw)
@@ -75,7 +76,7 @@ func inspectBatchCardJSON(t *testing.T, raw string) (card renderedCard, buttons 
 	if err := json.Unmarshal([]byte(raw), &root); err == nil {
 		if body, ok := root["body"].(map[string]any); ok {
 			if bodyEls, ok := body["elements"].([]any); ok {
-				if total := countFeishuCardComponents(bodyEls); total > 200 {
+				if total := decisioncard.CountFeishuCardComponents(bodyEls); total > 200 {
 					t.Fatalf("batch card component count = %d, exceeds Feishu limit 200", total)
 				}
 			}
@@ -450,7 +451,7 @@ func TestLarkBatchDecisionGroupingAndSafetyIsolation(t *testing.T) {
 		}
 	}
 	source := longDetail + " " + waitCost + " Enable incremental cache warmup on staging worker pool? Switch nightly benchmark threshold to p95 comparison? Drop legacy migration table in production? Post incident postmortem summary to the partner channel? Which billing account should own the sandbox budget? Accept the final deliverable for Milestone A? Rotate legacy signing key immediately? Choose default theme palette for preview docs?"
-	assertNoMidWordCut(t, "batch card markdown", allMD, source)
+	decisioncard.AssertNoMidWordCut(t, "batch card markdown", allMD, source)
 }
 
 // TestLarkBatchDecisionCallbackHappyPathAndRedraw verifies clicking the grouped confirm button
@@ -1312,43 +1313,6 @@ func TestLarkBatchDecisionSharedBlockerGrouping(t *testing.T) {
 	}
 	if !foundBlocker {
 		t.Fatalf("todos_v2=true should group by shared_blocker: %+v", onGroups.Groups)
-	}
-}
-
-// TestLarkBatchDecisionCollapsiblePreservesValidTagsAndMarkdown verifies that appendBoundedCollapsible
-// drops whole sections/lines first and sanitizes any single-line clip so CardKit <text_tag>, links,
-// and bold markers never break under tight byte budgets.
-func TestLarkBatchDecisionCollapsiblePreservesValidTagsAndMarkdown(t *testing.T) {
-	// Case 1: multiple sections exceed budget -> trailing section dropped whole, kept sections intact.
-	c := botcard.NewCard("Pending", botcard.Orange, "Pending")
-	c.Markdown(strings.Repeat("x", botcard.MaxBytes-1300))
-	sec1 := "**Task A**\n" + botcard.InlineTag("Irreversible", botcard.Red) + "\n[Take a look](https://example.com/a)"
-	sec2 := "**Task B**\n" + botcard.InlineTag("Visible to others", botcard.Red) + "\n" + strings.Repeat("details ", 160)
-	appendBoundedCollapsible(c, i18n.En, []string{sec1, sec2})
-	js := c.JSON()
-	if len(js) > botcard.MaxBytes {
-		t.Fatalf("card exceeds MaxBytes: %d > %d", len(js), botcard.MaxBytes)
-	}
-	_, _, panels, _ := inspectBatchCardJSON(t, js)
-	if len(panels) != 1 {
-		t.Fatalf("expected 1 collapsible panel, got %d", len(panels))
-	}
-	assertStyledBatchPanel(t, panels[0])
-	if !strings.Contains(panels[0].markdown, sec1) || strings.Contains(panels[0].markdown, "Task B") {
-		t.Fatalf("expected sec1 intact and sec2 dropped whole:\n%s", panels[0].markdown)
-	}
-
-	// Case 2: single line with trailing <text_tag> and markdown link clipped under tight budget -> tags stay balanced.
-	sanitized := sanitizeTruncatedMarkdown("**Important** context <text_tag color='red'>Irrevers")
-	if strings.Count(sanitized, "<text_tag") != strings.Count(sanitized, "</text_tag>") {
-		t.Fatalf("unbalanced text_tag after sanitize: %q", sanitized)
-	}
-	if strings.Count(sanitized, "**")%2 != 0 {
-		t.Fatalf("unbalanced bold markers after sanitize: %q", sanitized)
-	}
-	sanitizedLink := sanitizeTruncatedMarkdown("**Note** details [Open](https://example.com/very/long")
-	if strings.Contains(sanitizedLink, "[Open](") {
-		t.Fatalf("broken markdown link survived sanitize: %q", sanitizedLink)
 	}
 }
 

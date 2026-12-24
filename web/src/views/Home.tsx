@@ -15,6 +15,7 @@ import { homeKey } from "../lib/folded-rows";
 import { agentKey } from "../lib/pins";
 import * as projection from "./overview/overview-actions";
 import { homeTasks } from "../lib/home-tasks";
+import { useDirectionOutlineLab } from "../lib/labs";
 import { lazyPage } from "../lib/lazy-page";
 import { disconnectExpected } from "../lib/machine-connection-state";
 import { stampedHeaders, chosenManager } from "../lib/manager-choice";
@@ -31,15 +32,21 @@ import { usePublicUIPlacements } from "../lib/ui-placements-client";
 import { NARROW, useMedia } from "../lib/viewport";
 import { IconButton, Loading } from "../ui/atoms";
 import { Icon } from "../ui/icons";
+import { scrollBehavior } from "../ui/stream/motion";
 import { OverviewArrangeButton } from "./extensions/ExtensionPlaces";
+import { OVERVIEW_HEADER_CLASS, OverviewHeadlineAtom } from "./overview-atoms";
 import { projectOverviewHeader } from "./overview-header-placements";
 import { OverviewBody, type OverviewSections } from "./OverviewBody";
 // Keep the existing routines chunk in its original position in the first-screen preload map.
 import { Computers, Knowledge, PersonaRunning, Tokens } from "./overview/MorningSystem";
-import { FollowUps, Today, Yesterday } from "./overview/MorningStory";
+import { Today, Yesterday } from "./overview/MorningStory";
 import { AttentionCard } from "./overview/attention/AttentionCard.lazy";
-import { OverviewDigest } from "./overview/digest/OverviewDigest";
 
+// With its Labs switch on, the direction question outline (#38708) replaces the follow-up list and the Top-N digest.
+const OverviewOutline = lazyPage(() => import("../pages/direction-outline/OverviewOutline").then((m) => m.default));
+// Without the outline lab, Overview keeps the follow-up list and the Top-N digest it had before the outline.
+const FollowUps = lazyPage(() => import("./overview/MorningStory").then((m) => m.FollowUps));
+const OverviewDigest = lazyPage(() => import("./overview/digest/OverviewDigest").then((m) => m.OverviewDigest));
 const SupervisorProgress = lazyPage(() => import("./overview/SupervisorProgress").then((m) => m.default));
 
 const OverviewRequests = lazyPage(() => import("./overview/OverviewRequests").then((m) => m.default));
@@ -79,6 +86,7 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const taskRows = useStore((s) => s.taskRows);
   const routines = useRoutines();
   const main = useStore((s) => s.assistant?.main);
+  const directionOutlineOn = useDirectionOutlineLab();
 
   // the briefing routines' chats hold this morning's brief; the main chat holds today's card (made on the first ask)
   const briefChats = useMemo(() => briefConversations(routines ?? []), [routines]);
@@ -104,12 +112,13 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
       !handled.has(todo.id) && !todo.view?.asks?.some((a) => a.interaction && pending.has(a.interaction)) &&
       !todo.agents?.some((a) => !a.released_at && waiting.has(agentKey(a))));
   }, [todos, taskSessions, taskRows, cards, dialogs, current, recheck]);
-  const recap = useMemo(() => recapRows(brief, today), [brief, today]);
+  const recap = useMemo(() => recapRows(brief, today, routines ?? []), [brief, today, routines]);
   const follow = useMemo(() => followRows(tasks, now), [tasks, todayDate]); // eslint-disable-line react-hooks/exhaustive-deps -- by the day
   const agenda = agendaRows(today, todos, routines ?? [], now);
 
   const scroller = useRef<HTMLDivElement>(null);
   useScrollMemory(scroller, "/overview");
+  const { target, link } = useStoryJumps(scroller, directionOutlineOn);
   const [arranging, setArranging] = useState(false);
   const publicPlacements = usePublicUIPlacements();
   const narrow = useMedia(NARROW);
@@ -119,7 +128,8 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   );
 
   const done = recap.filter((r) => r.ok).length;
-  const failed = recap.length - done;
+  // a switched-off routine's failure stays in the list as history but is not one to see to now
+  const failed = recap.filter((r) => !r.ok && !r.stopped).length;
   const meetings = agenda.filter((r) => r.kind === "meeting").length;
   const pressing = failed > 0 || needs > 0 || follow.rows.some((r) => r.due === "today" || r.due === "overdue");
   // the page's light takes the colour of what matters most this morning: something to see to, else all calm
@@ -134,7 +144,7 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
 
   return (
     <div className="flex h-full flex-col" style={{ background: `radial-gradient(1000px 360px at 8% -10%, color-mix(in srgb, ${glow} 12%, transparent), transparent 72%)` }}>
-      <header className="flex h-14 shrink-0 items-center gap-2 px-3 sm:px-4">
+      <header className={OVERVIEW_HEADER_CLASS}>
         {/* keeps the sidebar reachable on narrow Overview screens */}
         <IconButton icon="sidebar" label={t("home.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         <span className="flex-1" />
@@ -152,31 +162,45 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
       </header>
       <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex max-w-6xl flex-col px-5 pt-2 pb-16 sm:px-10">
-          <Headline greeting={greeting(now)} date={now} done={done} meetings={meetings} follow={follow.rows.length} failed={failed} needs={needs} loading={loading || error} />
+          <Headline link={link} greeting={greeting(now)} date={now} done={done} meetings={meetings} follow={follow.rows.length} failed={failed} needs={needs} loading={loading || error} />
+          {directionOutlineOn && (
+            <div data-overview-outline className="pb-10">
+              <Suspense fallback={null}><OverviewOutline /></Suspense>
+            </div>
+          )}
           <div className="grid gap-x-10 gap-y-10 lg:grid-cols-5">
             <div className="flex min-w-0 flex-col gap-10 lg:col-span-3">
-              {(needs > 0 || loading || error) && (
-                <Suspense fallback={<Loading />}>
-                  <OverviewRequests overview={overview} showFollowAll={overviewHeaderPlacement.showFollowAll}>
-                    {current.length > 0 && <OverviewNeedsYouDecisions todos={current} interactions={interactions} />}
-                  </OverviewRequests>
-                </Suspense>
+              {/* with the outline on it is drawn for Follow all too: with nothing waiting it still leads to every to-do */}
+              {(needs > 0 || loading || error || (directionOutlineOn && overviewHeaderPlacement.showFollowAll)) && (
+                <div {...target("needs")}>
+                  <Suspense fallback={<Loading />}>
+                    <OverviewRequests overview={overview} showFollowAll={overviewHeaderPlacement.showFollowAll} outline={directionOutlineOn}>
+                      {current.length > 0 && <OverviewNeedsYouDecisions todos={current} interactions={interactions} />}
+                    </OverviewRequests>
+                  </Suspense>
+                </div>
               )}
               {recheck.length > 0 && (
                 <Suspense fallback={<Loading />}>
                   <DecisionRevalidationGroup todos={recheck} interactions={interactions} />
                 </Suspense>
               )}
-              <Yesterday rows={recap} fromBrief={Boolean(brief)} />
-              <FollowUps rows={follow.rows} moreOverdue={follow.moreOverdue} showFollowAll={overviewHeaderPlacement.showFollowAll} />
-              <Today rows={agenda} now={now} />
+              <div {...target("yesterday")}><Yesterday rows={recap} fromBrief={Boolean(brief)} now={now} /></div>
+              {!directionOutlineOn && (
+                <div {...target("follow")}>
+                  <Suspense fallback={<Loading />}>
+                    <FollowUps rows={follow.rows} moreOverdue={follow.moreOverdue} showFollowAll={overviewHeaderPlacement.showFollowAll} />
+                  </Suspense>
+                </div>
+              )}
+              <div {...target("today")}><Today rows={agenda} now={now} /></div>
             </div>
             <div className="@container flex min-w-0 flex-col gap-10 lg:col-span-2 lg:border-l lg:border-line lg:pl-10">
               <OverviewBody editing={arranging} onDone={() => setArranging(false)} sections={sections} />
             </div>
           </div>
           <Suspense fallback={null}><SupervisorProgress /></Suspense>
-          <OverviewDigest />
+          {!directionOutlineOn && <Suspense fallback={null}><OverviewDigest /></Suspense>}
           <Suspense fallback={null}>
             <AttentionCard />
           </Suspense>
@@ -186,33 +210,89 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   );
 }
 
+type StorySection = "needs" | "yesterday" | "follow" | "today";
+
+// Keep the targets outside Suspense so a jump also reaches a section that is still loading.
+function useStoryJumps(scroller: React.RefObject<HTMLDivElement | null>, outline: boolean) {
+  const [highlight, setHighlight] = useState<StorySection>();
+  const timer = useRef<number>(undefined);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+
+  const target = (name: StorySection) => ({
+    id: `overview-${name}`,
+    tabIndex: -1,
+    className: "scroll-mt-4 rounded-card outline-offset-4" + (highlight === name ? " outline-2 outline-accent/50" : ""),
+  });
+
+  // Inline links wrap like the original sentence, even halfway through a translated phrase.
+  function link(name: StorySection, label: React.ReactNode, className = "") {
+    const todos = name === "follow" && outline;
+    const hash = `#overview-${name}`;
+    return (
+      <a
+        href={todos ? href({ name: "todos" }) : href({ name: "home" }) + hash}
+        className={`hover:underline focus-visible:underline ${className}`}
+        onKeyDown={(e) => {
+          if (e.key !== " ") return;
+          e.preventDefault();
+          if (!e.repeat) e.currentTarget.click();
+        }}
+        onClick={(e) => {
+          const section = scroller.current?.querySelector<HTMLElement>(hash);
+          if (todos || (!section && name === "follow")) return onLinkClick(e, { name: "todos" });
+          if (!section || e.metaKey || e.ctrlKey || e.shiftKey) return;
+          e.preventDefault();
+          section.focus({ preventScroll: true });
+          section.scrollIntoView({ block: "start", behavior: scrollBehavior() });
+          window.clearTimeout(timer.current);
+          setHighlight(name);
+          timer.current = window.setTimeout(() => setHighlight(undefined), 1500);
+        }}
+      >
+        {label}
+      </a>
+    );
+  }
+  return { target, link };
+}
+
 /** The page's sentence: what got done since yesterday, today's meetings and what to follow up (the numbers in their
  *  colours), or a calm start; with current requests first and failed work below. */
-function Headline({ greeting, date, done, meetings, follow, failed, needs, loading }: { greeting: string; date: Date; done: number; meetings: number; follow: number; failed: number; needs: number; loading: boolean }) {
+function Headline({ link, greeting, date, done, meetings, follow, failed, needs, loading }: {
+  link: ReturnType<typeof useStoryJumps>["link"];
+  greeting: string; date: Date; done: number; meetings: number; follow: number; failed: number; needs: number; loading: boolean;
+}) {
   const n = (count: number, tone: string) => <span className={tone}>{count}</span>;
   const parts = [
-    needs > 0 && (
+    needs > 0 && link("needs",
       <span className="text-status-needs-ink">
         <span aria-hidden className="mr-1.5 inline-block size-1.5 rounded-full bg-status-needs align-middle" />
         {t("overview-morning.needs", { count: needs })}
       </span>
     ),
-    done > 0 && tRich("overview-morning.head_done", { count: done, n: n(done, "text-green") }),
-    meetings > 0 && tRich("overview-morning.head_meetings", { count: meetings, n: n(meetings, "text-accent") }),
-    follow > 0 && tRich("overview-morning.head_follow", { count: follow, n: n(follow, "text-attention") }),
+    done > 0 && link("yesterday", tRich("overview-morning.head_done", { count: done, n: n(done, "text-green") })),
+    meetings > 0 && link("today", tRich("overview-morning.head_meetings", { count: meetings, n: n(meetings, "text-accent") })),
+    follow > 0 && link("follow", tRich("overview-morning.head_follow", { count: follow, n: n(follow, "text-attention") })),
   ].filter((x) => x !== false);
   return (
-    <div className="mb-10">
-      <p className="text-meta text-ink-3">{greeting} · {formatDate(date, { month: "long", day: "numeric", weekday: "long" })}</p>
-      <h1 className="mt-1.5 text-2xl leading-snug font-semibold tracking-tight text-ink">
-        {parts.length ? parts.map((p, i) => <span key={i}>{i > 0 && t("overview-morning.head_separator")}{p}</span>) : loading ? t("lib-state-labels.needs_you") : t("overview-morning.head_quiet")}
-      </h1>
-      {failed > 0 && (
-        <span className="mt-3 inline-flex items-center gap-1.5 text-meta text-ink-2">
-          <Icon name="x" size={13} stroke={2.6} className="text-red" />{t("overview-morning.failed", { count: failed })}
-        </span>
-      )}
-    </div>
+    <OverviewHeadlineAtom
+      eyebrow={<>{greeting} · {formatDate(date, { month: "long", day: "numeric", weekday: "long" })}</>}
+      headline={
+        parts.length
+          ? parts.map((p, i) => <span key={i}>{i > 0 && t("overview-morning.head_separator")}{p}</span>)
+          : loading
+            ? t("lib-state-labels.needs_you")
+            : t("overview-morning.head_quiet")
+      }
+      footnote={
+        failed > 0 ? link("yesterday",
+          <>
+            <Icon name="x" size={13} stroke={2.6} className="text-red" />{t("overview-morning.failed", { count: failed })}
+          </>,
+          "mt-3 inline-flex items-center gap-1.5 text-meta text-ink-2",
+        ) : undefined
+      }
+    />
   );
 }
 

@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	mcpDiscoverFlightTimeout = 15 * time.Second
+	mcpDiscoverFlightTimeout = 45 * time.Second
 	mcpPrewarmTimeout        = 10 * time.Second
 	mcpPrewarmMaxFlights     = 16
 )
@@ -64,6 +64,7 @@ func (n *Node) normalizeMCPQuery(params assistantwire.MCPToolsQuery) assistantwi
 	if routine, known := n.assistantRoutineAttestation(params.SessionID.String()); known {
 		params.ModelSourceKnown, params.ModelSourceRoutine = true, routine
 	}
+	n.routerMCPAttestation(params.SessionID.String()).ApplyQuery(&params)
 	return params
 }
 

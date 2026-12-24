@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/nodeupdate"
+	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/owndb"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/reviews"
@@ -173,10 +174,6 @@ func MainWith(ctx context.Context, build update.Build, stdin io.Reader, h MainHo
 	return run(ctx, build, o)
 }
 
-func tokenTaken(ctx context.Context, hub, token string, client *http.Client, logf func(string, ...any)) error {
-	return managerhost.TokenTaken(ctx, hub, token, client, logf)
-}
-
 // DeployService is PERSONA_ASSISTANT_DEPLOY for the built-in manager as a service of its own on the hub's machine
 // (its unit sets it): the binding in its manager.json, no token on stdin, hub.json's sections its own to take over
 // (the same machine, as for the hub's child).
@@ -205,7 +202,7 @@ func moveConfig(hubDir, file string, drop []string, logf func(string, ...any)) (
 	if err != nil {
 		return nil, fmt.Errorf("configuration: %w (%s)", err, notStarting)
 	}
-	if _, err := readOwnConfig(file); err != nil {
+	if _, err := ownconfig.Read(file, maxSupervisionBatchMinutes); err != nil {
 		return nil, fmt.Errorf("configuration: %s: %w (%s)", file, err, notStarting)
 	}
 	return cfg, nil
@@ -358,7 +355,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	// ConfigFile: its usage section (the account-pool gateways and their keys) is the devices', read and written there.
 	peers, devs := managerhost.New(devices.Options{Edition: build.Edition, PackageHub: func() *bus.Client { return bh.Client() }, Store: database, ConfigFile: o.ConfigFile, SecretKey: o.SecretKey, TailcatKey: o.TailcatKey, ManagerID: o.ID,
 		MachineAliases: machineAliases,
-		UsageOwners:    func(ctx context.Context) (devices.UsageOwnerLookup, error) { return svc.usageOwners(ctx) },
+		UsageOwners:    managerhost.DeferredUsageOwners(&svc, (*Service).usageOwners),
 		OnSessionUsage: func(ctx context.Context, machine wireids.MachineID, session wireids.SessionID, _ string, byModel map[string]proto.UsageCounts, incremental bool) {
 			budgetRuntime(svc).RecordSessionUsage(ctx, machine, session, byModel, incremental)
 		},
@@ -375,13 +372,8 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 				svc.nodeAnswering.Add(1)
 				defer svc.nodeAnswering.Add(-1)
 			}
-			if err := svc.machineTrust(ctx, machine); err != nil { // not confirmed yet: nothing of the assistant's (machine_trust.go)
-				return nil, true, err
-			}
-			if out, ok, err := svc.logicalHistory().NodeAnswer(ctx, machine, method, params); ok {
-				return out, ok, err
-			}
-			return svc.logicalHistory().NodeRequest(ctx, machine, method, params) // the interactions, the MCP tools (fleet_events.go)
+			// Not confirmed yet: nothing of the assistant's (machine_trust.go). Past that, the interactions and the MCP tools too (fleet_events.go).
+			return svc.logicalHistory().AnswerNode(ctx, machine, method, params, svc.machineTrust)
 		},
 		Event: func(machine, event string, params json.RawMessage) bool {
 			return svc.logicalHistory().NodeEvent(machine, event, params)
@@ -431,7 +423,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	assistantStore := repositorystore.New(database)
 	modulesOff := ReadModuleSwitch(ctx, assistantStore, logf)
 	var stopForRestart func()
-	if managerRestartSupervised(o.ID, deploy, os.Getpid()) {
+	if managerhost.RestartSupervised(o.ID, deploy, os.Getpid()) {
 		stopForRestart = stop
 	}
 	var restoredHandoverGen atomic.Int64
@@ -440,7 +432,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	var onFirstHello func(context.Context)
 	if inProbation {
 		onProbationReady = func(cctx context.Context) error {
-			return dbpools.ConfirmMainProbation(cctx, database, leaseSession, handoverGen, restoredHandoverGen.Load(),
+			return dbpools.ConfirmMainProbationWithHealth(cctx, database, leaseSession, handoverGen, restoredHandoverGen.Load(),
 				func(sctx context.Context, g int64) error { return ConfirmHandoverSnapshot(sctx, svc, g) },
 				bh.SendManagerHandover, bh.CloseConn, devs.BroadcastHandover, logf)
 		}
@@ -504,8 +496,8 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		Lang:         func() i18n.Lang { return svc.lang(context.Background()) },
 		Timezone:     svc.userTZ,
 		OnSendFact:   svc.approvalDurable().NotifySentRow,
-		DRQuarantine: bh.drQuarantined,
-		Pages:        pages, LegacyUIPlaces: legacyUIPlacementFeed, PublicURL: func() string { return svc.hello(context.Background()).PublicURL }}, bh, svc)
+		DRQuarantine: bh.drQuarantined, RestartManager: stopForRestart,
+		Pages: pages, LegacyUIPlaces: legacyUIPlacementFeed, PublicURL: func() string { return svc.hello(context.Background()).PublicURL }}, bh, svc)
 	bh.opts.Extensions = ext.SocketRelay(extmgr.Options{DialRelay: dialRelay, AssistantSocket: svc.ServeSocket, Logf: logf})
 	if ext != nil {
 		svc.SetExtensions(ext)
@@ -538,7 +530,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 			return out.RolledBack(), out.RolledBack() || !errors.Is(herr, dbpools.ErrHandoverTakeBackFailed), herr
 		})
 	}
-	restoredGen, err := dbpools.SettleMainHandoverRestore(ctx, database, database, leaseSession, leaseStart,
+	restoredGen, err := dbpools.SettleMainHandoverRestoreWithHealth(ctx, database, database, leaseSession, leaseStart,
 		func(rctx context.Context) (int64, error) { return RestoreHandoverSnapshot(rctx, svc) },
 		func(cctx context.Context, g int64) error { return ConfirmHandoverSnapshot(cctx, svc, g) }, logf)
 	if err != nil {
@@ -658,11 +650,6 @@ func readHubConfigAt(home string) (hubConfig, error) {
 	return hubConfig{DatabaseURL: url, Listen: listen}, err
 }
 
-func externalHub(deploy, listen string) (hub, fingerprint string, err error) {
-	hub, fingerprint, _, err = managerhost.ExternalHub(deploy, listen)
-	return hub, fingerprint, err
-}
-
 // errorTee is the manager process's log writer: lines go to stderr, and its error lines become the manager's error
 // reports while an extension takes them (ext is set once the manager exists).
 type errorTee struct {
@@ -683,7 +670,7 @@ func newErrorTee(build update.Build) *errorTee {
 
 // usageOwners snapshots the same books the direction tree uses, once per
 // background write batch. It never asks a node or reads a transcript.
-func (s *Service) usageOwners(ctx context.Context) (devices.UsageOwnerLookup, error) {
+func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string) (devices.UsageOwnerLookup, error) {
 	saved, ok := s.settingsLastGood(ctx)
 	if !ok {
 		return nil, errAssistantSettingsUnread
@@ -709,7 +696,10 @@ func (s *Service) usageOwners(ctx context.Context) (devices.UsageOwnerLookup, er
 			delete(special, key) // registered for workers, no leader conversation
 		}
 	}
-	owners := managerhost.NewUsageMembership(cfg.Main, special, known)
+	owners, err := managerhost.NewUsageMembershipWithStore(ctx, s.store(), cfg.Main, special, known, sessions, s.physicalAliases)
+	if err != nil {
+		return nil, err
+	}
 	for key, e := range s.directionEntries(records) {
 		owners.File(key, e.Direction, e.live())
 	}

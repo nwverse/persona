@@ -31,7 +31,7 @@ func TestMainEntityMemoryTriggersAndGuards(t *testing.T) {
 		{ID: "qa-person", Text: "qa: 甲某负责发布评审", Subjects: []string{"甲某"}, Rank: 750, Status: "active"}, // i18n-ignore: test fixture
 		{ID: "qa-sensitive", Text: "qa: acme-gateway private billing account", Subjects: []string{"acme-gateway"}, Categories: []string{categoryFinance}, OriginSpace: "qa-finance", Rank: 999, Status: "active"},
 	}}
-	s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf([]wire.MemoryEntriesResult{page})}
+	s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{page})}
 	got := s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-main", Query: "帮我看一下 acme-gateway 和甲某最近的安排"}).Text // i18n-ignore: test fixture
 	if !strings.Contains(got, "qa: acme-gateway runs on port 8443") || !strings.Contains(got, "qa: 甲某负责发布评审") {                    // i18n-ignore: test fixture
 		t.Fatalf("main context missing entity entries:\n%s", got)
@@ -88,7 +88,7 @@ func TestMainEntityMemoryRespectsBudget(t *testing.T) {
 			Status:   "active",
 		})
 	}
-	s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf([]wire.MemoryEntriesResult{{Tagged: true, Entries: entries}})}
+	s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{{Tagged: true, Entries: entries}})}
 	section := s.entityMemorySection(ctx, "qa-machine", "qa-main", "check buildbox status")
 	if section == "" {
 		t.Fatal("expected entity memory section")
@@ -355,9 +355,9 @@ func TestSnapshotEntityMemoryKBCommunicationStyle(t *testing.T) {
 	// 3e. Active Just me turn suppresses KB style notes (when recording module is present).
 	t.Run("just_me_suppresses_kb_style", func(t *testing.T) {
 		needsRecordingModule(t)
-		s.justMeSent("qa-machine", "qa-main")
-		s.justMeStarted("qa-machine", "qa-main", true, false)
-		if !s.justMeNow("qa-machine", "qa-main") {
+		s.meetingHooks().JustMeSent("qa-machine", "qa-main")
+		s.meetingHooks().JustMeStarted("qa-machine", "qa-main", true, false)
+		if !s.meetingHooks().JustMeNow("qa-machine", "qa-main") {
 			t.Fatal("fixture did not activate Just me turn")
 		}
 		if jm := s.entityMemorySection(ctx, "qa-machine", "qa-main", "问下林晨和发布评审群"); jm != "" { // i18n-ignore: test fixture
@@ -468,7 +468,7 @@ func TestEntityProvenanceTailAndWholeLineBudget(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.Main = "qa-main"; v.MemoryApplicability = &on })
 	where := &wire.MemoryWhere{Mode: "unstated", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "qa-origin", Name: "QA Origin"}}}
 	setEntry := func(text string) {
-		s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf([]wire.MemoryEntriesResult{{Tagged: true,
+		s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{{Tagged: true,
 			Entries: []wire.MemoryEntry{{ID: "qa-tail", Text: text, Subjects: []string{"qa-origin"}, Status: "active", Where: where}}}})}
 	}
 	setEntry("qa origin rule")

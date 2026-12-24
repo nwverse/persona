@@ -321,6 +321,7 @@ function scope(body, offers) {
   const values = new Map(), writes = new Map(), returns = [];
   let projected = false;
   function visit(node, guarded) {
+    if (ts.isFunctionDeclaration(node) && node.name && node.body) values.set(node.name.text, node);
     if (functionNode(node) || jsx(node)) return;
     if (ts.isVariableDeclaration(node) && node.initializer) values.set(node.name.text, node.initializer);
     if (ts.isReturnStatement(node)) { returns.push([node.expression, guarded]); return; }
@@ -705,6 +706,60 @@ function inPlaceTitleEditor(node, functions) {
   return !type || (ts.isStringLiteralLike(type) && type.text === "text");
 }
 
+// Drawing a registered conversation row again is not a new entry (#39098). The parser reports only the shape of
+// the mount and of the row's file; reused_row() in web_host_guard.py decides, by what the trusted base registers.
+//
+// A call that adds nothing to the component it mounts: self-closing, every prop written out, no handler, menu, action,
+// slot or placement of its own, and no element or inline function handed in.
+const REUSE_REFUSED = /^on[A-Z]|actions?$|menu|^(?:children|leading|trailing|role|href|id|slot|placementId|data-ui-placement)$/i;
+function plainMount(node) {
+  return ts.isJsxSelfClosingElement(node) && node.attributes.properties.every(field =>
+    ts.isJsxAttribute(field) && !REUSE_REFUSED.test(field.name.getText()) && !holds(field, n =>
+      jsx(n) || ts.isJsxFragment(n) || valueFunctionLike(n)));
+}
+function holds(node, test) {
+  return test(node) || Boolean(ts.forEachChild(node, child => holds(child, test) || undefined));
+}
+// The whole content of one list option, repeated over data: `list.map((x) => <div key={x.id} role="option">…</div>)`.
+// The option may follow the pointer to move the selection; any other handler makes it a control of its own.
+function onlyInOption(node, mapInstance) {
+  const option = node.parent;
+  if (!ts.isJsxElement(option) || !/^(?:div|li)$/.test(ref(option.openingElement.tagName))) return false;
+  if (option.children.some(child => child !== node && !(ts.isJsxText(child) && !child.text.trim()))) return false;
+  const attributes = option.openingElement.attributes.properties, fields = props(option);
+  return attributes.every(field => ts.isJsxAttribute(field) &&
+      !/^(?:on(?!MouseMove$)[A-Z]\w*|data-ui-placement|placementId)$/.test(field.name.getText())) &&
+    ref(fields.role) === "option" && Boolean(fields.key) && ts.isPropertyAccessExpression(fields.key) &&
+    Boolean(mapInstance(option, fields)?.stable);
+}
+// A component that is only words: one returned tree of plain <span>s holding text, with no hook, call, handler, role,
+// link or placement. Calls are fine in an attribute (`className={cx(…)}`), not as content, where they could draw anything.
+function textOnly(component) {
+  const body = component.body, only = ts.isBlock(body) ? body.statements : undefined;
+  if (only && !(only.length === 1 && ts.isReturnStatement(only[0]) && only[0].expression)) return false;
+  const drawn = unwrap(only ? only[0].expression : body);
+  if (!drawn || !jsx(drawn)) return false;
+  return !component.parameters.some(parameter => holds(parameter, n => jsx(n) || ts.isJsxFragment(n) || valueFunctionLike(n))) &&
+    !holds(drawn, n => {
+      if (jsx(n)) return ref(opening(n).tagName) !== "span" || !opening(n).attributes.properties.every(field =>
+        ts.isJsxAttribute(field) && /^(?:className|style|title|lang|dir|aria-[\w-]+|data-(?!ui-placement$|badge$)[\w-]+)$/.test(field.name.getText()));
+      if (ts.isJsxFragment(n) || valueFunctionLike(n)) return true;
+      return (ts.isCallExpression(n) || ts.isNewExpression(n) || ts.isTaggedTemplateExpression(n)) &&
+        !ts.findAncestor(n, ts.isJsxAttribute);
+    });
+}
+// For each component of a row's file: the file's own components it mounts, and whether it is only words.
+function rowComponents(functions) {
+  return Object.fromEntries([...functions].filter(([name]) => /^[A-Z]/.test(name)).map(([name, component]) => {
+    const mounts = new Set();
+    holds(component.body, n => {
+      if (jsx(n) && functions.has(ref(opening(n).tagName))) mounts.add(ref(opening(n).tagName));
+      return false;
+    });
+    return [name, { mounts: [...mounts], text: textOnly(component) }];
+  }));
+}
+
 // The page owns the strips above the chat pane, including children supplied to the frame.
 // Do not treat the message stream or the dock as banners.
 function bannerOwner(node, banners) {
@@ -962,11 +1017,17 @@ function discover(source, imports, line, offers, config, facts = {}) {
     // control. A bare index key or a static duplicate is not credited by the checker.
     const instance = mapInstance(node, fields);
     if (instance) entry.dataInstance = instance;
+    if (kind === "mount" && imports[local] && plainMount(node))
+      entry.reuse = onlyInOption(node, mapInstance) ? "option" : "plain";
     // An <option> without its own operation inside a placement-credentialed <select>
     // is enumeration datum of that one selector control.
     if (local === "option" && !operation(fields)) entry.enumerationOf = selectContainerPlacement(node);
     entries.push(entry);
     if (kind === "button" && fields["data-ui-placement"]) entries.at(-1).preview = previewChoice(node, fields);
+    if (jsx(node)) {
+      const sample = previewZoneSample(node, kind, local, fields);
+      if (sample) entries.at(-1).previewSample = sample;
+    }
   }
   // Find the nearest <select data-ui-placement=…> container of an <option>. Options
   // carry no independent operation here; they are enumeration data of the selector.
@@ -1024,6 +1085,135 @@ function discover(source, imports, line, offers, config, facts = {}) {
     if (ts.isStringLiteralLike(key)) return { key: key.text, stable: true };
     return null;
   }
+  // Resolve a string literal directly or through local/module const bindings.
+  function moduleConstValues() {
+    const map = new Map();
+    for (const stmt of source.statements) {
+      if (!ts.isVariableStatement(stmt)) continue;
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.initializer) map.set(decl.name.text, decl.initializer);
+      }
+    }
+    return map;
+  }
+  let topValues;
+  function resolveString(expr, values, depth = 0) {
+    if (!expr || depth > 4) return null;
+    const node = unwrap(expr);
+    if (ts.isStringLiteralLike(node)) return node.text;
+    if (ts.isIdentifier(node)) {
+      const bound = values?.get(node.text) ?? (topValues ??= moduleConstValues()).get(node.text);
+      if (bound) return resolveString(bound, values, depth + 1);
+    }
+    return null;
+  }
+  function hasDisallowedProps(node, allowedHandlers) {
+    return opening(node).attributes.properties.some(
+      p => !p.name?.text || (p.name.text.startsWith("on") && !allowedHandlers.has(p.name.text)),
+    );
+  }
+  function isNoopFunction(expr) {
+    const node = unwrap(expr);
+    if (!node || (!ts.isArrowFunction(node) && !ts.isFunctionExpression(node))) return false;
+    return ts.isBlock(node.body) && node.body.statements.length === 0;
+  }
+  function tracePreviewRegion(expr, values, depth = 0) {
+    if (!expr || depth > 10) return null;
+    const node = unwrap(expr);
+    if (ts.isCallExpression(node)) {
+      const callee = ref(node.expression);
+      if (callee === "regionsById.get" && node.arguments.length >= 1) return resolveString(node.arguments[0], values);
+      if (callee === "visibleForBar" && node.arguments.length >= 1) return tracePreviewRegion(node.arguments[0], values, depth + 1);
+      if (ts.isPropertyAccessExpression(node.expression) &&
+          /^(filter|slice)$/.test(node.expression.name.text)) {
+        return tracePreviewRegion(node.expression.expression, values, depth + 1);
+      }
+      return null;
+    }
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) {
+      return tracePreviewRegion(node.left, values, depth + 1);
+    }
+    if (ts.isPropertyAccessExpression(node) && /^(exposed|overflow|items)$/.test(node.name.text)) {
+      return tracePreviewRegion(node.expression, values, depth + 1);
+    }
+    if (ts.isIdentifier(node)) {
+      const bound = values?.get(node.text);
+      if (bound) return tracePreviewRegion(bound, values, depth + 1);
+    }
+    return null;
+  }
+  function previewZoneRegion(zoneNode, values) {
+    if (!jsx(zoneNode) || ref(opening(zoneNode).tagName) !== "PreviewZone") return null;
+    if (imports.PreviewZone?.[0] !== "../previewShared" || imports.PreviewZone[1] !== "PreviewZone") return null;
+    const zf = props(zoneNode);
+    if (hasDisallowedProps(zoneNode, new Set(["onSelectZone"])) || ref(zf.onSelectZone) !== "onSelectZone") return null;
+    return resolveString(zf.regionId, values);
+  }
+  function previewZoneItemRegion(itemNode, values) {
+    if (!jsx(itemNode)) return null;
+    const tag = ref(opening(itemNode).tagName);
+    if (tag !== "div" && tag !== "button") return null;
+    const itemFields = props(itemNode);
+    const idAttr = itemFields["data-ui-placement"], click = itemFields.onClick;
+    if (!idAttr || !click || !ts.isCallExpression(click) || ref(click.expression) !== "pickItem" ||
+        click.arguments.length !== 2 || hasDisallowedProps(itemNode, new Set(["onClick"]))) return null;
+    if (tag === "button" && ref(itemFields.type) !== "button") return null;
+    if (imports.createPickItem?.[0] !== "../previewShared" || imports.createPickItem[1] !== "createPickItem") return null;
+    const picker = values.get("pickItem");
+    if (!picker || compact(picker) !== "createPickItem(onSelectItem)") return null;
+    const zoneNode = ts.findAncestor(itemNode.parent, p => jsx(p) && ref(opening(p).tagName) === "PreviewZone");
+    const zoneRegion = zoneNode ? previewZoneRegion(zoneNode, values) : null;
+    if (!zoneRegion || resolveString(click.arguments[0], values) !== zoneRegion) return null;
+    if (compact(click.arguments[1]) !== compact(idAttr)) return null;
+    // Verify the mapped item variable comes from regionsById.get(zoneRegion).
+    let cb = itemNode.parent;
+    while (cb && !ts.isArrowFunction(cb) && !ts.isFunctionExpression(cb)) cb = cb.parent;
+    if (!cb || !ts.isCallExpression(cb.parent) || !ts.isPropertyAccessExpression(cb.parent.expression) ||
+        cb.parent.expression.name.text !== "map") return null;
+    const paramName = cb.parameters[0]?.name?.text;
+    if (!paramName || compact(idAttr) !== `${paramName}.item.id`) return null;
+    return tracePreviewRegion(cb.parent.expression.expression, values) === zoneRegion ? zoneRegion : null;
+  }
+  function previewZoneSample(node, kind, local, fields) {
+    const scene = ts.findAncestor(node, p => functionNode(p) && p.name && /Scene$/.test(ref(p.name)));
+    if (!scene) return null;
+    const { values } = scope(scene.body);
+    if (kind === "mount" && local === "PreviewZone") {
+      const region = previewZoneRegion(node, values);
+      return region ? { role: "zone", region } : null;
+    }
+    if ((kind === "div" || kind === "button") && fields["data-ui-placement"]) {
+      const region = previewZoneItemRegion(node, values);
+      return region ? { role: "item", region } : null;
+    }
+    if (kind === "IconButton" && !hasDisallowedProps(node, new Set(["onClick"])) && isNoopFunction(fields.onClick)) {
+      const wrapper = ts.findAncestor(node.parent, p => jsx(p) && /^(?:div|button)$/.test(ref(opening(p).tagName)));
+      const region = wrapper ? previewZoneItemRegion(wrapper, values) : null;
+      return region ? { role: "icon", region } : null;
+    }
+    return null;
+  }
+  function workbenchRegionDescriptor(fields, list) {
+    if (list !== "WORKBENCH_REGIONS" || !ts.isStringLiteralLike(fields.id) ||
+        !fields.clients || !ts.isArrayLiteralExpression(fields.clients) ||
+        !fields.items || !ts.isArrayLiteralExpression(fields.items)) return null;
+    if (fields.click || fields.onSelect || fields.onClick || fields.onPress ||
+        fields.action || fields.run || fields.href || fields.role) return null;
+    const clients = [];
+    for (const el of fields.clients.elements) {
+      if (!ts.isStringLiteralLike(el)) return null;
+      clients.push(el.text);
+    }
+    const items = [];
+    for (const el of fields.items.elements) {
+      if (!ts.isObjectLiteralExpression(el)) return null;
+      const f = props(el);
+      if (!ts.isStringLiteralLike(f.id) || f.click || f.onSelect || f.onClick || f.onPress ||
+          f.action || f.run || f.href || f.role || f.hostProtected) return null;
+      items.push(f.id.text);
+    }
+    return { region: fields.id.text, clients, items };
+  }
   // The workbench renders a selectable sample of the registered entry.
   // Keep the button in the comparison and distinguish direct selection from execution.
   function previewChoice(node, fields) {
@@ -1034,7 +1224,7 @@ function discover(source, imports, line, offers, config, facts = {}) {
         ref(fields.type) !== "button" ||
         opening(node).attributes.properties.some(p => !p.name?.text || (p.name.text.startsWith("on") && p.name.text !== "onClick"))) return;
     const scene = ts.findAncestor(node, functionNode);
-    if (ref(scene?.name) !== "ChatScene" || imports.createPickItem?.[0] !== "../previewShared" ||
+    if (!scene?.name || !/Scene$/.test(ref(scene.name)) || imports.createPickItem?.[0] !== "../previewShared" ||
         imports.createPickItem[1] !== "createPickItem") return;
     const gate = ts.findAncestor(node, branch);
     if (gate?.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandToken ||
@@ -1045,7 +1235,7 @@ function discover(source, imports, line, offers, config, facts = {}) {
         !ts.isCallExpression(entry) || ref(entry.expression) !== "entryOf" || ref(entry.arguments[1]) !== id.text) return;
     const region = unwrap(values.get(ref(entry.arguments[0])));
     if (region && ts.isCallExpression(region) && ref(region.expression) === "regionsById.get" &&
-        ref(region.arguments[0]) === click.arguments[0].text) return [click.arguments[0].text, id.text];
+        resolveString(region.arguments[0], values) === click.arguments[0].text) return [click.arguments[0].text, id.text];
   }
   // True when an array literal is the dependency-array argument of a React hook
   // call (useMemo/useEffect/useCallback/…), as opposed to a list the hook returns.
@@ -1366,11 +1556,16 @@ function discover(source, imports, line, offers, config, facts = {}) {
           (fields.label || fields.title) && (fields.action || fields.run || fields.href || fields.role) ||
           lists.test(list) && (fields.key || fields.id || fields.value || fields.action || fields.run) ||
           fields.id && (fields.clients || fields.hosts || fields.surfaces || fields.positions)) {
+        const wbRegion = workbenchRegionDescriptor(fields, list);
         add(node, "item " + list, fields);
+        if (wbRegion) entries.at(-1).workbenchRegion = wbRegion;
         for (const prop of ["clients", "hosts", "surfaces", "positions", "platforms", "formFactors"]) {
           const values = fields[prop];
           if (values && ts.isArrayLiteralExpression(values))
-            for (const item of values.elements) add(item, prop + " " + key(fields, ["id", "key"]), {}, ref(item));
+            for (const item of values.elements) {
+              add(item, prop + " " + key(fields, ["id", "key"]), {}, ref(item));
+              if (wbRegion && prop === "clients") entries.at(-1).workbenchRegion = wbRegion;
+            }
         }
       }
     } else if (ts.isArrayLiteralExpression(node) || ts.isCallExpression(node) &&
@@ -1470,11 +1665,32 @@ function analyze(path, text, config, optional, files = { [path]: text }, cache =
   const transparent = name => /^(React\.)?(Suspense|Fragment)$/.test(name);
 
   function collect(body, slots, array) {
-    const { values, writes, returns, projected } = scope(body, builders.offers);
+    const outer = scope(body, builders.offers);
+    const { returns, projected } = outer;
+    const nested = new Map();
+    // Follow lexical parents so a helper captures its own bindings, even when called from a map callback.
+    function bindingsAt(node, name) {
+      for (let parent = node.parent; parent && parent !== body; parent = parent.parent) {
+        const local = nested.get(parent);
+        if (local && (local.values.has(name) || local.writes.has(name) ||
+            parent.parameters.some(param => bindsName(param.name, name)))) return local;
+      }
+      return outer;
+    }
+    function renderer(call) {
+      const callee = unwrap(call.expression);
+      if (functionNode(callee)) return callee;
+      if (!ts.isIdentifier(callee)) return;
+      const local = bindingsAt(call, callee.text);
+      if (local === outer) return;
+      const value = unwrap(local.values.get(callee.text));
+      if (value && functionNode(value)) return value;
+    }
     // `const View = VIEWS[kind]; return <View {...props} />` mounts whichever component the key picks, so a tag bound
     // to a lookup in a module-level component table mounts each of the table's components. Imports and local
     // components named like the tag keep their usual meaning.
-    function tableChoice(local) {
+    function tableChoice(node, local) {
+      const { values } = bindingsAt(node, local);
       if (!/^[A-Z]/.test(local) || imports[local] || functions.has(local) || !values.has(local)) return [];
       const members = new Set();
       (function pick(node) {
@@ -1498,7 +1714,10 @@ function analyze(path, text, config, optional, files = { [path]: text }, cache =
       node = unwrap(node);
       if (!node) return;
       const next = (child, conditional = guarded) => walk(child, conditional, surface);
-      if (ts.isConditionalExpression(node)) {
+      const invoked = ts.isCallExpression(node) && renderer(node);
+      if (invoked) {
+        follow(invoked);
+      } else if (ts.isConditionalExpression(node)) {
         next(node.whenTrue, true);
         next(node.whenFalse, true);
       } else if (branch(node)) {
@@ -1506,7 +1725,7 @@ function analyze(path, text, config, optional, files = { [path]: text }, cache =
       } else if (ts.isIdentifier(node)) {
         if (slots && surface && node.text === builders.offers) {
           entries.push({ surface, name: "action", id: "unfiltered offers", guarded, line: line(node) });
-        } else if (!slots || !surface || !roots.has(node.text)) variable(node.text, guarded, surface);
+        } else if (!slots || !surface || !roots.has(node.text)) variable(node.text, guarded, surface, bindingsAt(node, node.text));
       } else if (ts.isArrayLiteralExpression(node)) {
         node.elements.forEach(item => next(item));
       } else if (ts.isSpreadElement(node)) {
@@ -1516,9 +1735,7 @@ function analyze(path, text, config, optional, files = { [path]: text }, cache =
         node.arguments.forEach(item => next(item));
       } else if (ts.isCallExpression(node) && ["map", "flatMap"].includes(node.expression.name?.text)) {
         const callback = node.arguments[0];
-        if (callback && functionNode(callback)) {
-          for (const [result, condition] of scope(callback.body).returns) next(result, guarded || condition);
-        }
+        if (callback && functionNode(callback)) follow(callback);
       } else if (surface === "overflow" && ts.isCallExpression(node) && ts.isIdentifier(node.expression) &&
                  (ts.isArrayLiteralExpression(node.parent) || ts.isCallExpression(node.parent))) {
         entries.push({ surface, name: "action", id: `factory=${ref(node.expression)}`, guarded, line: line(node) });
@@ -1567,7 +1784,7 @@ function analyze(path, text, config, optional, files = { [path]: text }, cache =
         if (!transparent(name) && (interactive || /^[A-Z]/.test(name))) {
           const id = key(fields, ["data-ui-placement", "placementId", "id", "key"]);
           const primitive = controls.has(name) || [display.menu, display.toolbar, display.shell].includes(name);
-          const chosen = tableChoice(local);
+          const chosen = tableChoice(node, local);
           for (const member of chosen.length ? chosen : [local]) {
             const imported = imports[member]?.[1];
             const mount = { name: !chosen.length ? name : imported && imported !== "default" ? imported : member,
@@ -1590,13 +1807,25 @@ function analyze(path, text, config, optional, files = { [path]: text }, cache =
         else if (!controls.has(name)) children.forEach(child => next(child));
         for (const mount of mounts) mount.wrapper = entries.length > start;
       }
+
+      // Only returned expressions contribute mounts. Leave handlers and unused declarations alone.
+      function follow(fn) {
+        if (resolving.has(fn) || fn.asteriskToken) return;
+        resolving.add(fn);
+        const local = scope(fn.body);
+        nested.set(fn, local);
+        for (const [result, condition] of local.returns) next(result, guarded || condition);
+        nested.delete(fn);
+        resolving.delete(fn);
+      }
     }
-    function variable(name, guarded, surface) {
-      if (resolving.has(name)) return;
-      resolving.add(name);
+    function variable(name, guarded, surface, { values, writes } = outer) {
+      const binding = values.get(name) ?? writes.get(name);
+      if (!binding || resolving.has(binding)) return;
+      resolving.add(binding);
       walk(values.get(name), guarded, surface);
       for (const [arg, conditional] of writes.get(name) ?? []) walk(arg, guarded || conditional, surface);
-      resolving.delete(name);
+      resolving.delete(binding);
     }
     if (array) {
       variable(array, false, "actions");
@@ -1659,7 +1888,7 @@ function analyze(path, text, config, optional, files = { [path]: text }, cache =
   const missingSeams = [...seamMissing];
   return { imports, exports, stars, components, slot, supplied, registered, constants, hookAliases, missingSeams,
     projectionBindings, projectionGates: gateInfo.gates, projectionBuilders: gateInfo.builders,
-    projectionVars,
+    projectionVars, rowComponents: config.rowHosts?.[path] ? rowComponents(functions) : undefined,
     ...discover(source, imports, line, offers, config, { projectionVars }) };
 }
 

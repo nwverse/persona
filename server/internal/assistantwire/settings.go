@@ -85,6 +85,10 @@ type SettingsEventType string
 
 const SettingsChangedEventType SettingsEventType = "assistant_settings"
 
+// RecordingDayAudioChangedEventType is the legacy event the recording sync clients re-read after the day-audio
+// upload switch changes. It rides the same typed SettingsChangedEvent envelope; the value stays for older clients.
+const RecordingDayAudioChangedEventType SettingsEventType = "assistant_settings_changed"
+
 // SettingsChangedEvent signals that clients can re-read the manager's saved settings.
 type SettingsChangedEvent struct {
 	Type    SettingsEventType `json:"type"`
@@ -214,6 +218,10 @@ type StartParams struct {
 	// Space: "health" starts it in the health space (its own directory, instructions and memory, docs/assistant/health.md);
 	// "" is the assistant's own.
 	Space string `json:"space,omitempty"`
+	// SessionProfile selects an explicit session profile ("" default, "router" independent router session).
+	SessionProfile SessionProfile `json:"session_profile,omitempty"`
+	// SystemPrompt is an optional custom system prompt appendix valid only when SessionProfile is "router".
+	SystemPrompt string `json:"system_prompt,omitempty"`
 	// Main: it becomes the main conversation (what the old one left goes before Text).
 	Main bool `json:"main,omitempty"`
 	// Public: the first message answers in someone else's chat. It suppresses the owner's live snapshot for this turn

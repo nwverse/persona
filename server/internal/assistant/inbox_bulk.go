@@ -419,7 +419,8 @@ func taskInboxArchive(it *InboxItem, task string) string {
 }
 
 func (s *Service) inboxReconcileTools(ctx context.Context, machine, session string) []proto.Tool {
-	if machine == "" || session == "" || s.isPageRoutineConversation(ctx, machine, session) || s.isGuest(ctx, machine, session) || s.isInboxModelCall(ctx, machine, session, "") {
+	start, identified, pending := s.startingToolCatalog(ctx, machine, session)
+	if machine == "" || session == "" || pending && (!identified || start.Origin() == OriginInbox) || s.isPageRoutineConversation(ctx, machine, session) || s.isGuest(ctx, machine, session) || s.isInboxModelCall(ctx, machine, session, "") {
 		return nil
 	}
 	return localizedMCPTools(toolsNamed([]string{inboxreconcile.ToolName}), s.toolLanguage(ctx))
@@ -443,10 +444,16 @@ func (s *Service) inboxReadTools(ctx context.Context, machine, session string, a
 }
 
 func inboxReadItemLocked(b *inboxBook, it *InboxItem) inboxreconcile.ReadItem {
+	body := it.Body
+	if body == "" {
+		body = inboxReadContextLocked(b, it)
+	}
 	r := inboxreconcile.NewReadItem(it.ID, it.Source, b.sourceName(it.Source), it.Kind, it.Title, it.Sender, it.Where, it.Folder, it.Tier, it.Status, it.Now, inboxreconcile.ItemVersion(it.ID, it.Last)).
 		WithFlags(it.open(), it.Urgent, it.Mentioned, it.Read, it.Count).
 		WithLifecycle(it.DoneBy, it.DoneAt, it.StartedAt, it.UpdatedAt).
-		WithText(it.Summary, it.Recap, it.Preview, firstNonEmpty(it.Body, it.Context), it.Reason)
+		WithText(it.Summary, it.Recap, it.Preview, body, it.Reason).
+		WithMailText(it.sourcePreviewFromMail()).
+		WithMailBody(false)
 	if it.Handling != nil {
 		r = r.WithHandling(it.Handling.State, it.Handling.Error)
 	}
@@ -461,6 +468,18 @@ func inboxReadItemLocked(b *inboxBook, it *InboxItem) inboxreconcile.ReadItem {
 		parentKind, parentID = it.Parent.Kind, it.Parent.ID
 	}
 	return r.WithLinks(followNext, parentKind, parentID)
+}
+
+func inboxReadContextLocked(b *inboxBook, it *InboxItem) string {
+	segments := make([]inboxreconcile.MailContextSegment, 0, len(it.MergedFrom))
+	for _, ref := range it.MergedFrom {
+		member := b.items[ref.ID]
+		if member == nil || member.Context == "" {
+			continue
+		}
+		segments = append(segments, inboxreconcile.NewMailContextSegment(member.Context, member.sourcePreviewFromMail()))
+	}
+	return inboxreconcile.CleanMailContext(it.Context, segments, it.sourcePreviewFromMail())
 }
 
 func (s *Service) inboxVisibleReadItemsLocked(vis *assistantwire.InboxVisibilityConfig, skipMerged bool) []inboxreconcile.ReadItem {

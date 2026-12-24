@@ -71,6 +71,14 @@ func (m Module) Register(h modapi.Host) error {
 	if err := addWorkspaceRoutes(h, config, governance, governanceRoutes(governance)); err != nil {
 		return err
 	}
+	okr := newOKRStore(h.Records())
+	okr.directionsRequired = true
+	if config != nil {
+		okr.directions = config
+	}
+	if err := addWorkspaceRoutes(h, config, okr, okrRoutes(okr)); err != nil {
+		return err
+	}
 	var tools []modapi.MCPTool
 	if config != nil {
 		tools = workspaceTools(config, h.Prompts())
@@ -80,6 +88,9 @@ func (m Module) Register(h modapi.Host) error {
 	}
 	if governance != nil {
 		tools = append(tools, governanceTools(governance, h.Prompts())...)
+	}
+	if prompts := h.Prompts(); prompts != nil { // nil in registration-only tests (modapi.Host)
+		tools = append(tools, okrTools(okr, prompts)...)
 	}
 	for _, tool := range tools {
 		if err := h.AddMCPTool(tool); err != nil {

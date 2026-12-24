@@ -34,7 +34,7 @@ func TestSOTAProxyHarness(t *testing.T) {
 		t.Fatal("fixture requires a scene")
 	}
 	names := append(slices.DeleteFunc(toolfold.SOTACoreForScene(scene), func(name string) bool { return name == toolfold.DispatchTool }),
-		"task_plan", "schedule_routine", "conversation_new", "ask_escalate")
+		"task_plan", "schedule_routine", "conversation_new")
 	base := prompts.LocalizeWireTools(prompts.WireTools(names, true), lang)
 	var tools []foldNodeTool
 	for _, tool := range foldadapt.Surface(scene, base, lang) {
@@ -193,7 +193,7 @@ func testSOTAThroughAntigravityProxy(t *testing.T, scene toolfold.Scene, lang st
 			t.Fatalf("proxy lost core declaration %q", name)
 		}
 	}
-	for _, name := range []string{"conversation_new", "ask_escalate"} {
+	for _, name := range []string{"conversation_new"} {
 		if slices.Contains(names, name) {
 			t.Fatalf("default list eagerly loaded %q", name)
 		}
@@ -231,8 +231,8 @@ func testSOTAThroughAntigravityProxy(t *testing.T, scene toolfold.Scene, lang st
 	fields := len(taskFields) + len(typed["properties"].(map[string]any))
 	// Count both agent_notes in each task and preview_parents at the top level, plus role_pipeline, read_scopes
 	// and runtime (#35061) in each task (the role-dispatch schema renders with collaboration roles on and execution pools off).
-	if !reflect.DeepEqual(typed, expected) || fields != 53 {
-		t.Fatalf("the proxy did not preserve the 53-field typed schema (got %d fields)", fields)
+	if !reflect.DeepEqual(typed, expected) || fields != 54 {
+		t.Fatalf("the proxy did not preserve the 54-field typed schema (got %d fields)", fields)
 	}
 	// No tools/list_changed follows the search: the next line is this call's reply (#36669).
 	send(`{"jsonrpc":"2.0","method":"tools/call","id":8,"params":{"name":"task_plan","arguments":{"wait_seconds":0}}}`)
@@ -305,13 +305,195 @@ func prepareTestPromotion(t *testing.T, ctx context.Context, first toolSnapshot)
 	t.Helper()
 	var staged sotaPromotion
 	ctx = context.WithValue(ctx, sotaPromotionKey{}, func(p sotaPromotion) { staged = p })
-	stageFoldPromotion(ctx, first, "", []string{"task_plan"}, 0, func(names []string) map[string]any {
+	stageFoldPromotion(ctx, first, withSearchableCore(first.Fold, first.Tools), "", []string{"task_plan"}, 0, false, func(names []string) map[string]any {
 		return map[string]any{"promoted": names}
 	})
 	if staged.render == nil {
 		t.Fatal("task_plan promotion was not staged")
 	}
 	return staged
+}
+
+// A search that matches only direct core tools (or nothing) must not restage the surface, which would recompute the
+// startup plan and drop an earlier expansion. Only folded matches stage a promotion; a mixed search stages just the
+// folded names.
+func TestSOTASearchForDirectCoreDoesNotRestagePromotion(t *testing.T) {
+	t.Setenv("PERSONA_ASSISTANT", "1")
+	oldDial := dialNode
+	t.Cleanup(func() { dialNode = oldDial })
+	dialNode = func(context.Context, any) ([]byte, error) { return sotaSessionCatalog("rev", "main"), nil }
+	state := &sotaConnection{}
+	ctx := context.WithValue(t.Context(), sotaConnectionKey{}, state)
+	first, err := listToolsOnce(ctx, toolSnapshot{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !state.finishPromotion(prepareTestPromotion(t, ctx, first), func(any) bool { return true }) {
+		t.Fatal("initial task_plan promotion did not activate")
+	}
+	before := state.current()
+	if !slices.Equal(before.Promoted, []string{"task_plan"}) {
+		t.Fatalf("initial promotion = %v, want [task_plan]", before.Promoted)
+	}
+	stage := func(names []string) *sotaPromotion {
+		var staged *sotaPromotion
+		searchCtx := context.WithValue(ctx, sotaPromotionKey{}, func(p sotaPromotion) { staged = &p })
+		if stageFoldPromotion(searchCtx, first, withSearchableCore(first.Fold, first.Tools), "", names, 0, false, func([]string) map[string]any { return nil }) {
+			if staged == nil {
+				t.Fatal("stageFoldPromotion returned true without staging")
+			}
+			return staged
+		}
+		if staged != nil {
+			t.Fatalf("search for %v staged a promotion: %+v", names, staged)
+		}
+		return nil
+	}
+	for _, names := range [][]string{{"ask_user"}, {"no_such_tool"}} {
+		if staged := stage(names); staged != nil {
+			t.Fatalf("search for %v staged a promotion", names)
+		}
+	}
+	if after := state.current(); !slices.Equal(after.Promoted, before.Promoted) {
+		t.Fatalf("core-only search changed the promotion: %v -> %v", before.Promoted, after.Promoted)
+	}
+	staged := stage([]string{"ask_user", "task_plan"})
+	if staged == nil || !slices.Equal(staged.requested, []string{"task_plan"}) {
+		t.Fatalf("mixed search staged %+v, want only folded task_plan", staged)
+	}
+	// A folded hit that cannot be admitted (code_exec or an oversized declaration) must not erase the valid expansion.
+	var rendered []string
+	unpromotable := sotaPromotion{source: first, requested: []string{"code_exec"}, render: func(names []string) map[string]any {
+		rendered = names
+		return nil
+	}}
+	if state.finishPromotion(unpromotable, func(any) bool { return true }) {
+		t.Fatal("an unpromotable search committed a new surface")
+	}
+	if len(rendered) != 0 || !slices.Equal(state.current().Promoted, before.Promoted) {
+		t.Fatalf("unpromotable search changed the expansion: rendered %v, current %v", rendered, state.current().Promoted)
+	}
+}
+
+func TestFoldSearchPromotionCandidatesUseReturnedByteCappedHits(t *testing.T) {
+	schema := []byte(`{"type":"object","properties":{"blob":{"type":"string","description":"` + strings.Repeat("x", 2800) + `"}}}`)
+	entries := []toolfold.Entry{toolfold.NewEntry("core_direct", "other", "core", schema)}
+	names := []string{"core_direct"}
+	for i := 0; i < 12; i++ {
+		name := fmt.Sprintf("folded_%02d", i)
+		entries = append(entries, toolfold.NewEntry(name, "other", "folded", schema))
+		names = append(names, name)
+	}
+	st := newFoldState(entries, map[string]bool{"core_direct": true})
+	candidates := foldSearchPromotionCandidates(st, "", names, 10, false)
+	if len(candidates) == 0 || len(candidates) >= len(names)-1 {
+		t.Fatalf("byte cap did not limit folded promotion candidates: %v", candidates)
+	}
+	result, returned := renderFoldSearchReply(st, "", names, 10, false, candidates)
+	if !slices.Equal(returned, candidates) {
+		t.Fatalf("promoted %v, returned folded %v", candidates, returned)
+	}
+	text, isError := foldResultText(t, result)
+	if isError || len(text) > toolfold.SearchResultMaxBytes {
+		t.Fatalf("promotion reply isError=%v bytes=%d", isError, len(text))
+	}
+}
+
+func TestSOTAServeSearchPromotionMatchesReturnedHits(t *testing.T) {
+	t.Setenv("PERSONA_ASSISTANT", "1")
+	oldDial := dialNode
+	t.Cleanup(func() { dialNode = oldDial })
+	dialNode = func(context.Context, any) ([]byte, error) {
+		return []byte(`{"revision":"rev","session":"main","folding":true,"sota_surface":true,"tools":[` +
+			`{"name":"ask_user"},` +
+			`{"name":"ask_user_withdraw","defer_loading":true},` +
+			`{"name":"task_plan","defer_loading":true}]}`), nil
+	}
+	c := newSOTATestClient(t)
+	type hit struct {
+		Name   string `json:"name"`
+		Direct *bool  `json:"direct"`
+	}
+	type searchReply struct {
+		Tools    []hit    `json:"tools"`
+		Promoted []string `json:"promoted"`
+	}
+	search := func(id int, args string) searchReply {
+		t.Helper()
+		res := c.request(id, "tools/call", `{"name":"persona_tools_search","arguments":`+args+`}`)
+		if len(res.Result.Content) != 1 {
+			t.Fatalf("search %d: %+v", id, res.Result)
+		}
+		var reply searchReply
+		if err := json.Unmarshal([]byte(res.Result.Content[0].Text), &reply); err != nil {
+			t.Fatalf("search %d: %s (%v)", id, res.Result.Content[0].Text, err)
+		}
+		returned := make(map[string]bool, len(reply.Tools))
+		for _, tool := range reply.Tools {
+			returned[tool.Name] = true
+		}
+		for _, name := range reply.Promoted {
+			if !returned[name] {
+				t.Fatalf("search %d promoted unreturned tool %s: %+v", id, name, reply)
+			}
+		}
+		return reply
+	}
+	hasTool := func(id int, name string, want bool) {
+		t.Helper()
+		reply := c.request(id, "tools/list", `{}`)
+		got := slices.ContainsFunc(reply.Result.Tools, func(tool sotaListedTool) bool { return tool.Name == name })
+		if got != want {
+			t.Fatalf("list %d: %s present = %v, want %v (%+v)", id, name, got, want, reply.Result.Tools)
+		}
+	}
+
+	c.hasTaskPlan(1, false)
+	if got := search(2, `{"names":["task_plan"]}`); !slices.Equal(got.Promoted, []string{"task_plan"}) {
+		t.Fatalf("initial promotion = %+v", got)
+	}
+	c.listChanged()
+	hasTool(3, "task_plan", true)
+
+	// A core-only name search neither restages the surface nor emits list_changed; the following list proves both.
+	got := search(4, `{"names":["ask_user"]}`)
+	if len(got.Tools) != 1 || got.Tools[0].Direct == nil || !*got.Tools[0].Direct || len(got.Promoted) != 0 {
+		t.Fatalf("core-only name search = %+v", got)
+	}
+	hasTool(5, "task_plan", true)
+
+	// Core tools consume the same limit as folded hits. task_plan must not be promoted when the reply omits it.
+	got = search(6, `{"names":["ask_user","task_plan"],"limit":1}`)
+	if len(got.Tools) != 1 || got.Tools[0].Name != "ask_user" || len(got.Promoted) != 0 {
+		t.Fatalf("core-filled name search = %+v", got)
+	}
+	hasTool(7, "task_plan", true)
+
+	// The query equivalent has folded ask_user_withdraw at rank 1, outside the returned limit-1 reply.
+	got = search(8, `{"query":"ask_user","limit":1}`)
+	if len(got.Tools) != 1 || got.Tools[0].Name != "ask_user" || len(got.Promoted) != 0 {
+		t.Fatalf("core-filled query search = %+v", got)
+	}
+	hasTool(9, "task_plan", true)
+
+	// With room for both, only the returned folded tool is promoted; the direct core hit is not.
+	got = search(10, `{"query":"ask_user","limit":2}`)
+	if len(got.Tools) != 2 || got.Tools[0].Name != "ask_user" || got.Tools[1].Name != "ask_user_withdraw" ||
+		got.Tools[1].Direct != nil || !slices.Equal(got.Promoted, []string{"ask_user_withdraw"}) {
+		t.Fatalf("mixed query search = %+v", got)
+	}
+	c.listChanged()
+	hasTool(11, "ask_user_withdraw", true)
+	c.hasTaskPlan(12, false)
+
+	// A mixed exact-name search follows the same rule and replaces the expansion with its returned folded hit.
+	got = search(13, `{"names":["ask_user","task_plan"],"limit":2}`)
+	if len(got.Tools) != 2 || got.Tools[1].Name != "task_plan" || !slices.Equal(got.Promoted, []string{"task_plan"}) {
+		t.Fatalf("mixed name search = %+v", got)
+	}
+	c.listChanged()
+	c.hasTaskPlan(14, true)
+	hasTool(15, "ask_user_withdraw", false)
 }
 
 func TestSOTASearchAndConcurrentHeartbeatShareOneNotification(t *testing.T) {

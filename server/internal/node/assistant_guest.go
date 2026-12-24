@@ -12,11 +12,14 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Guest conversations (the hub's assistant/guest.go, docs/assistant/assistant.md ("Guest conversations")): an assistant conversation that
@@ -70,18 +73,17 @@ type guestRuntimePolicy struct {
 // owner's Claude Code setup in any of its processes (guestSettingArgs).
 const guestMeeting = assistant.GuestMeeting
 
+// guestVisitor is the runtime guest_policy.kind used to isolate a visitor session on a caps.guest_isolation runtime.
+const guestVisitor = assistant.GuestVisitor
+
+// guestVisitorAgentRoom marks beginGuestStart tokens issued for a visitor-spawned Agent (session.start) so
+// attestSessionGuest persists Visitor=true without setting RuntimeAssistant=true.
+const guestVisitorAgentRoom = "visitor_agent"
+
 // guestRuntimeKind returns the non-empty kind sent in guest_policy and registered with beginGuestStart.
 // Call validateGuestRuntimePolicy before defaulting so meeting-room kind mismatches still fail closed.
 func guestRuntimeKind(kind string) string {
 	return assistant.GuestRuntimeKind(kind)
-}
-
-type guestKey struct{}
-
-type guestStart struct {
-	tools   []string
-	kind    string
-	webRead *bool
 }
 
 // withGuest marks ctx's assistant.send as starting a guest conversation with tools.
@@ -96,27 +98,13 @@ func withGuestKind(ctx context.Context, tools []string, kind string) context.Con
 
 // withGuestSpec is withGuestKind with an explicit optional web_read setting (honored for guestMeeting only).
 func withGuestSpec(ctx context.Context, tools []string, kind string, webRead *bool) context.Context {
-	var wr *bool
-	if webRead != nil {
-		v := *webRead
-		wr = &v
-	}
-	return context.WithValue(ctx, guestKey{}, guestStart{tools: tools, kind: kind, webRead: wr})
+	return nodekit.WithGuestSpec(ctx, tools, kind, webRead)
 }
 
-func guestFrom(ctx context.Context) []string {
-	g, _ := ctx.Value(guestKey{}).(guestStart)
-	return g.tools
-}
-
-func guestKindFrom(ctx context.Context) string {
-	g, _ := ctx.Value(guestKey{}).(guestStart)
-	return g.kind
-}
-
+func guestFrom(ctx context.Context) []string   { return nodekit.GuestToolsFrom(ctx) }
+func guestKindFrom(ctx context.Context) string { return nodekit.GuestKindFrom(ctx) }
 func guestWebReadFrom(ctx context.Context) *bool {
-	g, _ := ctx.Value(guestKey{}).(guestStart)
-	return g.webRead
+	return nodekit.GuestWebReadFrom(ctx)
 }
 
 func meetingWebReadAllowed(kind string, webRead *bool) bool {
@@ -139,10 +127,13 @@ func newIDFrom(ctx context.Context) string {
 // conversation, not a second one. A state alone is not: a guest's is written before its first process starts, and
 // one that failed to start left nothing to resume; its start asked again starts it.
 func (n *Node) knowsConversation(id string) bool {
+	return n.localSessionProc(id) != nil || n.transcriptPath(id) != ""
+}
+
+func (n *Node) localSessionProc(id string) *assistantProc {
 	n.mu.Lock()
-	p := n.processes.Session(id)
-	n.mu.Unlock()
-	return p != nil || n.transcriptPath(id) != ""
+	defer n.mu.Unlock()
+	return n.processes.Session(id)
 }
 
 // errGuestAgent refuses a guest conversation anything but Claude Code on the CLI.
@@ -153,48 +144,21 @@ var errGuestAgent = errors.New("a guest conversation runs on Claude Code only (i
 // node starts rooms ("kind", "start_ids": a start under a given session id), which a hub needs before it opens one:
 // an older node answers neither.
 func (n *Node) assistantGuestPrepare(params json.RawMessage) (any, error) {
-	var a struct {
-		Dir      string `json:"dir"`
-		ClaudeMD string `json:"claude_md"`
-		Kind     string `json:"kind"`
+	relDir, claudeMD, kind, err := nodekit.ParseGuestPrepare(params, guestMeeting, meetingRoomDir)
+	if err != nil || filepath.IsAbs(relDir) {
+		return nil, cmp.Or(err, errors.New("bad guest dir"))
 	}
-	if err := json.Unmarshal(params, &a); err != nil || a.Dir == "" || strings.Contains(a.Dir, "..") || filepath.IsAbs(a.Dir) {
-		return nil, errors.New("bad guest dir")
-	}
-	switch a.Kind {
-	case "":
-	case guestMeeting:
-		if !meetingRoomDir(a.Dir) {
-			return nil, errors.New("bad guest dir")
-		}
-	default:
-		return nil, fmt.Errorf("unknown guest kind %q", a.Kind)
-	}
-	dir, err := n.preparedDir(a.Dir)
+	dir, err := n.preparedDir(relDir)
 	if err != nil {
 		return nil, err
 	}
 	if n.isOwnerAssistantOrSpacePath(dir) {
 		return nil, errors.New("bad guest dir")
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := nodekit.WriteGuestInstructions(dir, claudeMD); err != nil {
 		return nil, err
 	}
-	for _, name := range []string{"CLAUDE.md", "AGENTS.md"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(a.ClaudeMD), 0o600); err != nil {
-			return nil, err
-		}
-	}
-	if a.Kind == guestMeeting {
-		return map[string]any{
-			"cwd":       dir,
-			"kind":      guestMeeting,
-			"start_ids": true,
-			"max_tools": maxMeetingGuestTools,
-			"web_read":  true,
-		}, nil
-	}
-	return map[string]any{"cwd": dir}, nil
+	return nodekit.GuestPrepareReply(dir, kind, guestMeeting, maxMeetingGuestTools), nil
 }
 
 // meetingRoomDir: rel names one room's directory, guest-meeting/<recording id> (in either spelling of the state
@@ -217,85 +181,57 @@ func (n *Node) assistantGuestDeleteCtx(ctx context.Context, params json.RawMessa
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return nil, err
 	}
-	var a struct {
-		Dir       string `json:"dir"`
-		SessionID string `json:"session_id"`
+	rawDir, sessionID, err := nodekit.ParseGuestDelete(params, meetingRoomDir, validID, runtimeSessionID)
+	if err != nil {
+		return nil, err
 	}
-	if err := json.Unmarshal(params, &a); err != nil || !meetingRoomDir(a.Dir) || (!validID(a.SessionID) && !runtimeSessionID(a.SessionID)) {
-		return nil, errors.New("bad room")
-	}
-	dir := n.assistantDirOf(a.Dir)
-	isRuntime := runtimeSessionID(a.SessionID)
+	dir := n.assistantDirOf(rawDir)
+	isRuntime := runtimeSessionID(sessionID)
 	transcript := ""
 	if !isRuntime {
-		transcript = n.transcriptPath(a.SessionID)
+		transcript = n.transcriptPath(sessionID)
 	}
 	var st sessionState
 	var known bool
+	var revokedInfo func() (string, string, bool)
 	if n.state != nil {
-		st, known = n.state.get(a.SessionID)
+		st, known = n.state.get(sessionID)
+		revokedInfo = func() (string, string, bool) { return n.state.revokedGuestInfo(sessionID) }
 	}
-	listedMatched := false
-	listedRowCwd := ""
-	revokedMatched := false
-	switch {
-	case known && n.roomState(st) && foldGuestPath(st.Cwd) == foldGuestPath(dir):
-	case known:
-		return nil, errors.New("not this meeting's room")
-	case isRuntime:
-		if n.state != nil {
-			if rk, rcwd, isRev := n.state.revokedGuestInfo(a.SessionID); isRev {
-				if rk != guestMeeting || rcwd == "" || foldGuestPath(rcwd) != foldGuestPath(dir) {
-					return nil, errors.New("not this meeting's room")
-				}
-				revokedMatched = true
+	var listedInfo func() (string, bool, bool)
+	if n.runtimes != nil {
+		listedInfo = func() (string, bool, bool) {
+			if row, _, hasRow := n.runtimes.rowOf(sessionID); hasRow {
+				return row.Cwd, true, true
 			}
+			h, _, _ := n.runtimes.belongs(sessionID)
+			return "", false, h != nil
 		}
-		if !revokedMatched && n.runtimes != nil {
-			if row, _, hasRow := n.runtimes.rowOf(a.SessionID); hasRow {
-				if foldGuestPath(row.Cwd) != foldGuestPath(dir) {
-					return nil, errors.New("not this meeting's room")
-				}
-				listedMatched = true
-				listedRowCwd = row.Cwd
-			} else if h, _, _ := n.runtimes.belongs(a.SessionID); h != nil {
-				return nil, errors.New("not this meeting's room")
-			}
-		}
-	case !isRuntime && transcript != "" && !strings.EqualFold(filepath.Base(filepath.Dir(transcript)), claudeProjectName(dir)):
-		return nil, errors.New("not this meeting's room")
+	}
+	listedMatched, listedRowCwd, revokedMatched, err := nodekit.CheckGuestDeleteRoom(dir, guestMeeting, transcript, claudeProjectName(dir), isRuntime, known, n.roomState(st), st.Cwd, revokedInfo, listedInfo, foldGuestPath)
+	if err != nil {
+		return nil, err
 	}
 	// Claude Code writes its last lines into the transcript as it exits (the last prompt, its costs): removed before
 	// then, the file came back with the owner's last question in it (#4665). One still running is asked again.
-	n.cancelAssistantRecovery(a.SessionID)
+	n.cancelAssistantRecovery(sessionID)
 	if isRuntime {
 		if known || listedMatched || revokedMatched {
 			if n.state != nil {
-				n.state.revokeGuestWithCwd(a.SessionID, guestMeeting, cmp.Or(st.Cwd, listedRowCwd, dir))
+				n.state.revokeGuestWithCwd(sessionID, guestMeeting, cmp.Or(st.Cwd, listedRowCwd, dir))
 			}
 			if n.runtimes != nil {
-				n.runtimes.revokeGuestStartsForSession(nil, a.SessionID)
-				h, _, _ := n.runtimes.belongs(a.SessionID)
-				n.closeUnattestedRuntimeSession(context.Background(), h, a.SessionID)
+				n.runtimes.revokeGuestStartsForSession(nil, sessionID)
+				h, _, _ := n.runtimes.belongs(sessionID)
+				n.closeUnattestedRuntimeSession(context.Background(), h, sessionID)
 			}
 		}
 	} else {
-		if p := n.takeAssistant(a.SessionID); p != nil && stopAndWait([]*assistantProc{p}) > 0 {
+		if p := n.takeAssistant(sessionID); p != nil && stopAndWait([]*assistantProc{p}) > 0 {
 			return nil, errors.New("the room's process is still running")
 		}
-		if transcript != "" {
-			if err := os.Remove(transcript); err != nil && !os.IsNotExist(err) {
-				return nil, err
-			}
-			// What Claude Code keeps beside it (tool results, subagents), and its folder for the session in the profile.
-			if err := os.RemoveAll(strings.TrimSuffix(transcript, ".jsonl")); err != nil {
-				return nil, err
-			}
-			if projects := filepath.Dir(filepath.Dir(transcript)); filepath.Base(projects) == "projects" {
-				if err := os.RemoveAll(filepath.Join(filepath.Dir(projects), "session-env", a.SessionID)); err != nil {
-					return nil, err
-				}
-			}
+		if err := nodekit.RemoveClaudeTranscriptFiles(transcript, sessionID); err != nil {
+			return nil, err
 		}
 	}
 	if err := os.RemoveAll(dir); err != nil {
@@ -354,37 +290,45 @@ func (n *Node) awaitStateLoaded(ctx context.Context) error {
 			return err
 		}
 	}
-	if n.stateReady != nil {
-		select {
-		case <-n.stateReady:
-			return nil
-		default:
-		}
-		if n.stateMissed != nil {
-			select {
-			case <-n.stateMissed:
-				return errors.New("session state unavailable while reloading from hub")
-			default:
-			}
-		}
-		select {
-		case <-n.stateReady:
-			return nil
-		case <-n.stateMissed:
-			return errors.New("session state unavailable while reloading from hub")
-		case <-ctx.Done():
-			return ctx.Err()
+	return nodekit.AwaitStateChannels(ctx, n.stateReady, n.stateMissed)
+}
+
+// checkAgentVisitor applies the same ownership checks on dispatch and at
+// the runtime boundary. A guest or meeting room cannot become an Agent.
+func (n *Node) checkAgentVisitor(ctx context.Context, resume, given, cwd string, marked bool) (bool, error) {
+	if resume != "" || given != "" || marked {
+		if err := n.awaitStateLoaded(ctx); err != nil {
+			return false, err
 		}
 	}
-	return nil
+	if marked && (n.state == nil || resume != "" && !n.isVisitorSession(resume)) {
+		return false, nodekit.ErrVisitorMismatch
+	}
+	if marked && resume == "" && given != "" {
+		if st, ok := n.state.get(given); ok && (!st.Visitor || nodekit.VisitorBinding(ctx) != "") {
+			return false, nodekit.ErrVisitorMismatch
+		}
+	}
+	for _, id := range []string{resume, given} {
+		if guest, room, _, _, _ := n.guestSessionInfo(id, cwd); guest {
+			if room {
+				return false, errRoomRecord
+			}
+			return false, errGuestAgent
+		}
+		if given == "" {
+			break
+		}
+	}
+	return resume == "" && marked || n.isVisitorSession(resume) || n.isVisitorSession(given), nil
 }
 
 // guestDirMemo keeps guest-directory answers by working directory and root spellings by kind for one list pass.
 // A nil memo uses current filesystem results.
 type guestDirMemo struct {
-	pass  *codexListPass
-	seen  map[guestDirKey]bool
-	roots map[string][][]string // by guest directory name: each state root's spelling as given and resolved, split
+	pass *codexListPass
+	seen map[guestDirKey]bool
+	memo assistant.GuestDirMemo
 }
 
 type guestDirKey struct{ name, cwd string }
@@ -404,32 +348,16 @@ func (m *guestDirMemo) of(n *Node, name, cwd string, check func(string, []string
 		return false
 	}
 	var pass *codexListPass
-	key := guestDirKey{name, cwd}
+	var inner *assistant.GuestDirMemo
 	if m != nil {
-		if v, ok := m.seen[key]; ok {
+		if v, ok := m.seen[guestDirKey{name, cwd}]; ok {
 			return v
 		}
-		pass = m.pass
+		pass, inner = m.pass, &m.memo
 	}
-	bases := pass.ownPersona(n).dirs
-	var roots [][]string
-	var ok bool
+	v := inner.Match(name, cwd, pass.ownPersona(n).dirs, guestPathResolver(pass), identity.NodePath, func(c string, bases []string) bool { return check(c, bases, pass) })
 	if m != nil {
-		roots, ok = m.roots[name]
-	}
-	if !ok {
-		for _, r := range guestRootSpellings(bases, name, pass) {
-			roots = append(roots, splitGuestPath(r))
-		}
-		if m != nil {
-			m.roots[name] = roots
-		}
-	}
-	clean := filepath.Clean(identity.NodePath(cwd))
-	cands := [][]string{splitGuestPath(clean), splitGuestPath(pass.realPath(clean))}
-	v := anyFoldPrefix(cands, roots) && check(cwd, bases, pass)
-	if m != nil {
-		m.seen[key] = v
+		m.seen[guestDirKey{name, cwd}] = v
 	}
 	return v
 }
@@ -440,162 +368,43 @@ func (n *Node) guestSessionInfoLookup(id, fallbackCwd string, lookDisk bool, pas
 	if parent, _, ok := strings.Cut(id, subagentSep); ok {
 		id = parent
 	}
+	var revokedKind func(string) (string, bool)
+	var stateOf func(string) (string, string, []string, bool, bool)
+	var hasRoomID func(string) (string, string, bool)
 	if n.state != nil {
-		if id != "" {
-			if rk, revoked := n.state.revokedGuestKind(id); revoked {
-				return true, rk == guestMeeting || dirs.room(n, fallbackCwd), cmp.Or(rk, func() string {
-					if dirs.room(n, fallbackCwd) {
-						return guestMeeting
-					}
-					return ""
-				}()), nil, strings.TrimSpace(fallbackCwd)
-			}
+		revokedKind = n.state.revokedGuestKind
+		stateOf = func(sid string) (string, string, []string, bool, bool) {
+			st, ok := n.state.get(sid)
+			return st.Cwd, st.GuestKind, st.Guest, n.roomState(st), ok
 		}
-		if origID != "" && origID != id {
-			if rk, revoked := n.state.revokedGuestKind(origID); revoked {
-				return true, rk == guestMeeting || dirs.room(n, fallbackCwd), cmp.Or(rk, func() string {
-					if dirs.room(n, fallbackCwd) {
-						return guestMeeting
-					}
-					return ""
-				}()), nil, strings.TrimSpace(fallbackCwd)
-			}
+		hasRoomID = func(sid string) (string, string, bool) {
+			rv, ok := n.state.hasGuestRoomID(sid)
+			return rv.GuestKind, rv.Cwd, ok
 		}
 	}
-	var st sessionState
-	if n.state != nil && id != "" {
-		st, _ = n.state.get(id)
-	}
-	var candidates []string
-	addCwd := func(c string) {
-		c = strings.TrimSpace(c)
-		if c != "" && !slices.Contains(candidates, c) {
-			candidates = append(candidates, c)
-		}
-	}
-	addCwd(st.Cwd)
-	addCwd(fallbackCwd)
+	var runtimeCwd, runtimeTranscript func(string) string
 	if n.runtimes != nil {
-		if id != "" {
-			if row, _, ok := n.runtimes.rowOf(id); ok {
-				addCwd(row.Cwd)
+		runtimeCwd = func(sid string) string {
+			if row, _, ok := n.runtimes.rowOf(sid); ok {
+				return row.Cwd
 			}
+			return ""
 		}
-		if origID != "" && origID != id {
-			if row, _, ok := n.runtimes.rowOf(origID); ok {
-				addCwd(row.Cwd)
+		runtimeTranscript = n.runtimes.transcriptOf
+	}
+	return assistant.ResolveGuestSessionInfo(id, origID, fallbackCwd, revokedKind, stateOf, runtimeCwd, hasRoomID, runtimeTranscript,
+		func(c string) bool { return dirs.room(n, c) },
+		func(c string) bool { return dirs.ext(n, c) },
+		func(tid string) (bool, bool) {
+			if !validID(tid) {
+				return false, false
 			}
-		}
-	}
-	if len(candidates) > 0 {
-		cwd = candidates[0]
-	}
-	stKind := strings.TrimSpace(st.GuestKind)
-	isRoom = stKind == guestMeeting
-	isGuestDir := false
-	for _, c := range candidates {
-		if dirs.room(n, c) {
-			isRoom = true
-			cwd = c
-		}
-		if dirs.ext(n, c) {
-			isGuestDir = true
-			if !isRoom {
-				cwd = c
-			}
-		}
-	}
-	kind = stKind
-	if isRoom && kind == "" {
-		kind = guestMeeting
-	}
-	isGuest = st.Guest != nil || kind != "" || isRoom || isGuestDir
-	if !isGuest && n.state != nil && id != "" {
-		if rv, ok := n.state.hasGuestRoomID(id); ok {
-			return true, true, cmp.Or(strings.TrimSpace(rv.GuestKind), guestMeeting), nil, cmp.Or(cwd, strings.TrimSpace(rv.Cwd))
-		}
-	}
-	if st.Guest != nil && len(st.Guest) == 0 {
-		return true, isRoom, cmp.Or(kind, "revoked"), nil, cwd
-	}
-	tools = canonicalGuestTools(st.Guest)
-	checkTranscript := func(tid string) {
-		if tid == "" || !validID(tid) {
-			return
-		}
-		if guest, room := n.guestTranscriptPathIn(n.claudeTranscript(tid, lookDisk), pass); guest {
-			isGuest = true
-			if room {
-				isRoom = true
-				if kind == "" {
-					kind = guestMeeting
-				}
-			}
-		}
-	}
-	if !isRoom {
-		checkTranscript(id)
-	}
-	if n.runtimes != nil {
-		t := ""
-		if id != "" {
-			t = n.runtimes.transcriptOf(id)
-		}
-		if t == "" && origID != "" && origID != id {
-			t = n.runtimes.transcriptOf(origID)
-		}
-		if t != "" && t != id {
-			if n.state != nil {
-				if rk, revoked := n.state.revokedGuestKind(t); revoked {
-					return true, rk == guestMeeting || isRoom, cmp.Or(rk, kind), nil, cwd
-				}
-				if stT, ok := n.state.get(t); ok {
-					tKind := strings.TrimSpace(stT.GuestKind)
-					tRoom := n.roomState(stT) || dirs.room(n, stT.Cwd)
-					tGuestDir := dirs.ext(n, stT.Cwd)
-					if stT.Guest != nil || tKind != "" || tRoom || tGuestDir {
-						isGuest = true
-						if tRoom {
-							isRoom = true
-						}
-						if kind == "" {
-							kind = cmp.Or(tKind, func() string {
-								if tRoom {
-									return guestMeeting
-								}
-								return ""
-							}())
-						}
-						// Never borrow stT.Guest onto a distinct runtime session id: fail closed.
-						tools = nil
-						if cwd == "" {
-							cwd = strings.TrimSpace(stT.Cwd)
-						}
-					}
-				}
-				if !isGuest {
-					if rv, ok := n.state.hasGuestRoomID(t); ok {
-						return true, true, cmp.Or(strings.TrimSpace(rv.GuestKind), guestMeeting), nil, cmp.Or(cwd, strings.TrimSpace(rv.Cwd))
-					}
-				}
-			}
-			if !isRoom {
-				wasGuest := isGuest
-				checkTranscript(t)
-				if !wasGuest && isGuest {
-					tools = nil
-				}
-			}
-		}
-	}
-	return isGuest, isRoom, kind, tools, cwd
+			return n.guestTranscriptPathIn(n.claudeTranscript(tid, lookDisk), pass)
+		})
 }
 
 func (n *Node) validateGuestRuntimePolicy(isRoom bool, kind string, tools []string, cwd string) error {
-	cwd = strings.TrimSpace(cwd)
-	kind = strings.TrimSpace(kind)
-	if checkGuestToolsForKind(kind, tools) != nil || (isRoom && kind != guestMeeting) || (kind != "" && !guestToolName.MatchString(kind)) ||
-		cwd == "" || !filepath.IsAbs(cwd) || n.isOwnerAssistantOrSpacePath(cwd) {
+	if !assistant.ValidateGuestRuntimePolicy(isRoom, kind, tools, cwd, n.isOwnerAssistantOrSpacePath) {
 		if isRoom {
 			return errRoomRecord
 		}
@@ -630,75 +439,23 @@ func guestPathCandidatesIn(p string, pass *codexListPass) []string {
 	return assistant.GuestPathCandidates(p, guestPathResolver(pass))
 }
 
-func isOwnerStateDirCaseFolded(dir string) bool {
-	return assistant.IsOwnerStateDirCaseFolded(dir)
-}
-
 // isOwnerAssistantOrSpacePath reports whether cwd (or any of its ancestors, before or after symlink/case resolution) is an
 // owner assistant directory, multi-manager assistant directory, or space/track directory.
 func (n *Node) isOwnerAssistantOrSpacePath(cwd string) bool {
-	if cwd == "" {
-		return false
+	trackMap := identity.TrackDirs()
+	tracks := make([]string, 0, len(trackMap))
+	for td := range trackMap {
+		tracks = append(tracks, td)
 	}
-	candidates := guestPathCandidates(cwd)
-	trackDirs := identity.TrackDirs()
-	for _, cand := range candidates {
-		for dir := cand; ; {
-			if identity.IsAssistantDir(dir) || identity.InSpace(dir) || isOwnerStateDirCaseFolded(dir) {
-				return true
-			}
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
-			}
-			dir = parent
-		}
-		for td := range trackDirs {
-			if pathEqualOrUnder(cand, td) {
-				return true
-			}
-			if rtd := realPath(td); rtd != "" && pathEqualOrUnder(cand, rtd) {
-				return true
-			}
-		}
-		if n.isInsideOwnerAssistantDir(cand) {
-			return true
-		}
-	}
-	return false
+	return assistant.IsOwnerAssistantOrSpacePath(cwd, tracks, n.ownPersonaOf().dirs, identity.SpaceHealth, func(dir string) bool {
+		return identity.IsAssistantDir(dir) || identity.InSpace(dir)
+	}, realPath, guestPathResolver(nil))
 }
 
 // isInsideOwnerAssistantDir reports whether cwd is equal to or nested inside one of this node's owner assistant or
 // space directories (never matching guest or guest-meeting directories).
 func (n *Node) isInsideOwnerAssistantDir(cwd string) bool {
-	if cwd == "" {
-		return false
-	}
-	candidates := guestPathCandidates(cwd)
-	for _, rawRoot := range n.ownPersonaOf().dirs {
-		if rawRoot == "" {
-			continue
-		}
-		for _, root := range guestPathCandidates(rawRoot) {
-			foldRoot := foldGuestPath(root)
-			for _, cand := range candidates {
-				relPath, err := filepath.Rel(foldRoot, foldGuestPath(cand))
-				if err != nil || relPath == "." || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
-					continue
-				}
-				first, _, _ := strings.Cut(relPath, string(filepath.Separator))
-				if guestPathCaseFold() {
-					first = strings.ToLower(first)
-				}
-				if first == "assistant" || strings.HasPrefix(first, "assistant-m-") ||
-					first == identity.SpaceHealth || strings.HasPrefix(first, identity.SpaceHealth+"-m-") ||
-					first == "tracks" || strings.HasPrefix(first, "tracks-m-") {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	return assistant.IsInsideOwnerAssistantDir(cwd, n.ownPersonaOf().dirs, identity.SpaceHealth, guestPathResolver(nil))
 }
 
 func pathEqualOrUnder(candidate, target string) bool {
@@ -709,8 +466,6 @@ func pathEqualOrUnder(candidate, target string) bool {
 func guestRootSpellings(dirs []string, name string, pass *codexListPass) []string {
 	return assistant.GuestRootSpellings(dirs, name, guestPathResolver(pass))
 }
-
-func splitGuestPath(p string) []string { return assistant.SplitGuestPath(p) }
 
 // anyFoldPrefix: some path of cands is one of roots or under it, each component compared with strings.EqualFold.
 func anyFoldPrefix(cands, roots [][]string) bool {
@@ -777,6 +532,9 @@ func (n *Node) peerInAssistantOrRuntimeTree(c net.Conn) bool {
 	if _, ok := assistantIn(line, n.localAssistantRoots()); ok {
 		return true
 	}
+	if slices.ContainsFunc(line[1:], func(p int) bool { _, ok := n.liveClaudeForPID(p); return ok || len(n.panesForKnownPID(p)) > 0 }) {
+		return true // an Agent's
+	}
 	if n.runtimes != nil {
 		if n.runtimes.assistantIn(line) != nil {
 			return true
@@ -792,19 +550,24 @@ func (n *Node) peerInAssistantOrRuntimeTree(c net.Conn) bool {
 // closed/revoked runtime workers, and assistant/runtime peers whose session state has not finished loading yet,
 // without blocking unrelated terminal launchers while hub state reloads.
 func (n *Node) guestOrUnloadedAssistantSockCaller(ctx context.Context, c net.Conn) bool {
-	if n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) {
+	if n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) || n.visitorCommand(c) {
 		return true
 	}
-	if n.state == nil || n.recordsLoaded() {
-		return false
-	}
-	if !n.peerInAssistantOrRuntimeTree(c) {
+	if n.state == nil || n.recordsLoaded() || !n.peerInAssistantOrRuntimeTree(c) {
 		return false
 	}
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return true
 	}
-	return n.guestCaller(c) || n.closedRuntimeWorkerCaller(c)
+	return n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) || n.visitorCommand(c)
+}
+
+// visitorCommand says whether the process at c is a command in a visitor's session: not the session's own process, nor
+// what starts it (personad launch, before the conversation's process is ready).
+func (n *Node) visitorCommand(c net.Conn) bool {
+	id, unsure := n.requestOf(c, 1)
+	p := n.localSessionProc(id)
+	return len(unsure) > 0 || id != "" && (p == nil || p.hasStarted())
 }
 
 // localGuestLauncherBootstrap reports whether c is the initial `personad launch` bootstrap of a local Claude guest
@@ -830,9 +593,7 @@ func (n *Node) localGuestLauncherBootstrap(ctx context.Context, c net.Conn, laun
 	if !ok || !local || id == "" {
 		return nil, false
 	}
-	n.mu.Lock()
-	p := n.processes.Session(id)
-	n.mu.Unlock()
+	p := n.localSessionProc(id)
 	if p == nil || !p.guest || p.agent != "claude" || !p.attributable() || p.hasStarted() || p.guestLaunchDone.Load() {
 		return nil, false
 	}
@@ -916,14 +677,7 @@ func guestSettingArgs() []string {
 // ~/.claude/CLAUDE.md and every ~/.claude/rules file (#5786), which claudeMdExcludes takes as paths or globs. AGENTS.md
 // is read in place of CLAUDE.md where the guest's directory has none of its own.
 func guestIsolation(s map[string]any, cwd, home, configDir string) {
-	excludes := assistant.ClaudeMdExcludeFiles(cwd, home, configDir, realPath, os.Getenv("CLAUDE_CONFIG_DIR"))
-	s["claudeMdExcludes"] = excludes
-	env, _ := s["env"].(map[string]any)
-	if env == nil {
-		env = map[string]any{}
-	}
-	env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
-	s["env"] = env
+	nodekit.ApplyGuestIsolation(s, assistant.ClaudeMdExcludeFiles(cwd, home, configDir, realPath, os.Getenv("CLAUDE_CONFIG_DIR")))
 }
 
 // guestSettingsKeys are what a guest's settings keep of the start's (a launcher's own --settings merged with Persona's)
@@ -938,23 +692,7 @@ var guestSettingsKeys = assistant.GuestSettingsKeys
 // setup — a guest conversation, the usage probe in a config directory — keeps of a settings file to sign in the way a
 // start there does, since flag settings load whatever --setting-sources says (#3862, #25907).
 func keepGuestSettings(s, from map[string]any) {
-	for _, k := range guestSettingsKeys {
-		v, ok := from[k]
-		if !ok {
-			continue
-		}
-		if env, isEnv := v.(map[string]any); isEnv && k == "env" {
-			merged, _ := s["env"].(map[string]any)
-			if merged == nil {
-				merged = map[string]any{}
-			}
-			for name, value := range env {
-				merged[name] = value
-			}
-			v = merged
-		}
-		s[k] = v
-	}
+	nodekit.KeepGuestSettings(s, from, guestSettingsKeys)
 }
 
 // meetingRoomProfile is the profile a new room of a node with no session scope signs in with when its start names
@@ -978,41 +716,204 @@ func (n *Node) startProfile(asked, guestKind string, resume bool) string {
 // hooks when they go in --settings (personaHooks: no plugin carries them) and guestIsolation. A room's file is named
 // for the room, another guest's for the guest.
 func (n *Node) guestSettingsFile(id, cwd, configDir, settings string, personaHooks bool) (string, error) {
-	s := map[string]any{}
-	if configDir != "" {
-		// Anything wrong with it: none of it, as Claude Code would start without it too.
-		if user, err := readLauncherSettings(filepath.Join(configDir, "settings.json"), cwd, n.home); err == nil {
-			keepGuestSettings(s, user)
-		}
+	return n.isolatedSettingsFile(id, cwd, configDir, settings, personaHooks, false)
+}
+func (n *Node) visitorSettingsFile(id, cwd, configDir, settings string, personaHooks bool) (string, error) {
+	return n.isolatedSettingsFile(id, cwd, configDir, settings, personaHooks, true)
+}
+
+func (n *Node) isolatedSettingsFile(id, cwd, configDir, settings string, personaHooks, visitor bool) (string, error) {
+	hookPath := ""
+	if personaHooks {
+		hookPath = filepath.Join(n.dir, map[bool]string{true: "claude-settings.json", false: "assistant-settings.json"}[visitor && !n.isAssistantSession(id)])
 	}
-	if settings != "" {
-		start, err := readLauncherSettings(settings, cwd, n.home)
-		if err != nil && !os.IsNotExist(err) {
-			return "", err
-		}
-		keepGuestSettings(s, start)
+	excludeFn := assistant.ClaudeMdExcludeFiles
+	if visitor {
+		excludeFn = assistant.VisitorClaudeMdExcludeFiles
 	}
-	if personaHooks { // from Persona's own file: the merged one holds the launcher's hooks too
-		if ours, err := readLauncherSettings(filepath.Join(n.dir, "assistant-settings.json"), cwd, n.home); err == nil && ours["hooks"] != nil {
-			s["hooks"] = ours["hooks"]
-		} else if err != nil && !os.IsNotExist(err) {
-			return "", err
-		}
-	}
-	guestIsolation(s, cwd, n.home, configDir)
-	b, err := json.Marshal(s)
+	b, err := nodekit.BuildIsolatedSettings(configDir, settings, hookPath, cwd, n.home, guestSettingsKeys, excludeFn(cwd, n.home, configDir, realPath, os.Getenv("CLAUDE_CONFIG_DIR")), visitor, readLauncherSettings)
 	if err != nil {
 		return "", err
 	}
-	dir := n.dir
-	if dir == "" {
-		dir = filepath.Join(n.home, ".persona")
+	return writeSettings(cmp.Or(n.dir, filepath.Join(n.home, ".persona")), nodekit.IsolatedSettingsName(id, visitor, n.guestKindOf(id) == guestMeeting), b)
+}
+
+func (n *Node) sessionFlag(id string, fromState func(sessionState) bool, fromProc func(*assistantProc) bool) bool {
+	if n == nil || id == "" {
+		return false
 	}
-	name := "assistant-guest-" + id + ".json"
-	if n.guestKindOf(id) == guestMeeting {
-		name = "assistant-room-" + id + ".json"
+	id, _, _ = strings.Cut(id, subagentSep)
+	if n.state != nil {
+		if st, ok := n.state.get(id); ok && fromState(st) {
+			return true
+		}
 	}
-	return writeSettings(dir, name, b)
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if p := n.processes.Session(id); p != nil && fromProc(p) {
+		return true
+	}
+	for _, p := range n.processes.Keys() {
+		if p.cx != nil && p.cx.visitorID == id {
+			return true
+		}
+	}
+	p := n.processes.Provisional(id)
+	return p != nil && fromProc(p)
+}
+
+func (n *Node) isVisitorSession(id string) bool {
+	return n.sessionFlag(id, func(st sessionState) bool { return st.Visitor }, func(p *assistantProc) bool { return p.visitor })
+}
+
+// visitorIn says which visitor's session a request from line (the process that asks, then its parents) is of: session; or
+// unsure, those it may be of. self is a runtime's own process, whose requests are not a command's (0 none).
+func (n *Node) visitorIn(line []int, self int) (session string, unsure []string) {
+	at, live := n.visitorsNow()
+	if !live {
+		return "", nil
+	}
+	n.mu.Lock()
+	started := n.lastPanes == nil // the terminals have yet to be listed
+	n.mu.Unlock()
+	if started {
+		_ = n.refreshHosts(context.Background())
+	}
+	delete(at, self)
+	line, roots := nodekit.Below(line, nodeLineage()), n.localAssistantRoots()
+	for _, pid := range line {
+		ids := []string{roots[pid]}
+		if c, ok := n.liveClaudeForPID(pid); ok {
+			ids = append(ids, c.SessionID)
+		}
+		for _, pane := range n.panesForKnownPID(pid) {
+			ids = append(ids, n.paneCaller(pane))
+		}
+		if i := slices.IndexFunc(ids, n.isVisitorSession); i >= 0 {
+			return ids[i], nil
+		}
+	}
+	if id, _, ok := n.runtimeWorkerSessionInLine(line, nil, parentPID); ok && n.isVisitorSession(id) {
+		return id, nil
+	}
+	for id := range n.state.visitors() { // a terminal of which its engine alone tells what runs there
+		if a, runs := n.agent(id); runs && n.paneMatchesHostProcesses(context.Background(), a.PaneID, line) {
+			return id, nil
+		}
+	}
+	return at.Of(line)
+}
+
+// requestOf is visitorIn for the process at c, or for its parents alone (from 1).
+func (n *Node) requestOf(c net.Conn, from int) (session string, unsure []string) {
+	if pid, err := peerPID(c); err == nil {
+		line := lineage(pid, parentPID)
+		return n.visitorIn(line[min(from, len(line)):], 0)
+	}
+	return "", nil
+}
+
+// visitorsNow are the processes in which Pi runs visitors' sessions now, and whether any visitor's session may be running.
+func (n *Node) visitorsNow() (at nodekit.VisitorProcesses, live bool) {
+	at = nodekit.VisitorProcesses{}
+	pis := n.runtimes.listing(piAgent)
+	for id, st := range n.state.visitors() {
+		row, h, listed := n.runtimes.rowOf(id)
+		listed = listed && row.Status != proto.StatusOffline
+		switch pid, alone := nodekit.VisitorProcessRunning(st.VisitorProcess); {
+		case listed && h.agent() == piAgent && h.id() == "pi-files": // sent to by the companion; pi-web has yet to say so
+			live = true
+			for pid, web := range pis {
+				if web.id() == "pi-web" {
+					at.Add(pid, id, false)
+				}
+			}
+		case listed:
+			at.Keep(st.VisitorProcess, id, lineage(runtimeConnPID(h), parentPID))
+			if live = true; h.agent() == piAgent { // another's worker has a process of its own
+				at.Add(runtimeConnPID(h), id, nodekit.OwnPi(h.agent(), h.id()) && h.listLen() == 1)
+			}
+		case pis[pid] != nil: // that process runs it no more
+		case pid > 0:
+			live = true
+			at.Add(pid, id, alone)
+		case !live && h == nil: // a conversation runs while the node has its process; an Agent until it is known to have ended
+			_, live = n.agent(id)
+			live = live || n.localSessionProc(id) != nil || !nodekit.Ended(st.StopCause) && !n.isAssistantSession(id)
+		}
+	}
+	return at, live
+}
+
+// noteVisitorProcesses keeps where Pi runs each visitor's session, for when it is not connected.
+func (n *Node) noteVisitorProcesses() {
+	at, _ := n.visitorsNow()
+	for id, st := range n.state.visitors() {
+		if now := at.Where(id, st.VisitorProcess); now != st.VisitorProcess {
+			n.state.update(id, func(st *sessionState) bool { st.VisitorProcess = now; return true })
+		}
+	}
+}
+
+// visitors are the records of the visitors' sessions.
+func (s *stateFile) visitors() map[string]sessionState {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return nodekit.Select(s.Sessions, func(st sessionState) bool { return st.Visitor })
+}
+
+// bindRequest makes req, a request for tools from c, one of the visitor's session it comes from, whatever it names; false
+// when it may be of a visitor's and does not name that one.
+func (n *Node) bindRequest(ctx context.Context, c net.Conn, req *sockRequest) bool {
+	if req.Kind != "mcp.tools" && req.Kind != "mcp.call" && req.Kind != "cli.call" {
+		return true
+	} else if n.awaitStateLoaded(ctx) != nil {
+		return req.Kind == "mcp.tools" // which says itself that the records are not there
+	}
+	id, unsure := n.requestOf(c, 0)
+	if len(unsure) == 1 && req.SessionID == unsure[0] {
+		id, unsure = unsure[0], nil
+	}
+	if id != "" {
+		req.SessionID = id
+		if n.paneCaller(req.Pane) != id {
+			req.Pane = ""
+		}
+		if n.taskCodexCaller(req.CodexThreadID) != id {
+			req.CodexThreadID = ""
+		}
+	}
+	return len(unsure) == 0
+}
+
+// runtimeMayAsk says whether runtime h may ask for tools as session: inside a visitor's session, only as that one; and
+// not for a session it does not run, or none, while it runs a visitor's (unnamed: that is asked too).
+func (n *Node) runtimeMayAsk(ctx context.Context, h *runtimeConn, session string, unnamed bool) bool {
+	if n.awaitStateLoaded(ctx) != nil {
+		return false
+	}
+	pid := runtimeConnPID(h)
+	if id, unsure := n.visitorIn(lineage(pid, parentPID), pid); len(unsure) > 0 || id != "" && !(session == id && n.runtimes.owns(h, id)) {
+		return false
+	}
+	at, _ := n.visitorsNow()
+	return !unnamed || h.agent() != piAgent || at[pid] == nil || n.runtimes.owns(h, session)
+}
+
+func (n *Node) isRouterSession(id string) bool {
+	return n.sessionFlag(id, func(st sessionState) bool { return st.SessionProfile != "" }, func(p *assistantProc) bool { return p.model.SessionProfile != assistantwire.SessionProfileDefault })
+}
+
+func (n *Node) routerMCPAttestation(id string) nodekit.RouterMCPAttestation {
+	base, _, _ := strings.Cut(id, subagentSep)
+	var st sessionState
+	if n.state != nil {
+		st, _ = n.state.get(base)
+	}
+	return nodekit.NewSessionProfileAttestation(st.SessionProfile, n.isRouterSession(id), st.StartOpID, st.RouterPreassignedID)
 }
 
 // guestOf is conversation id's guest tools (nil: not a guest).
@@ -1020,9 +921,7 @@ func (n *Node) guestOf(id string) []string {
 	if id == "" || n.state == nil {
 		return nil
 	}
-	if parent, _, ok := strings.Cut(id, subagentSep); ok {
-		id = parent
-	}
+	id, _, _ = strings.Cut(id, subagentSep)
 	st, _ := n.state.get(id)
 	return st.Guest
 }
@@ -1034,14 +933,9 @@ func (n *Node) guestMCPSessionID(id string) string {
 	if id == "" || n.state == nil {
 		return id
 	}
-	lookupID := id
-	if parent, _, ok := strings.Cut(id, subagentSep); ok {
-		lookupID = parent
-	}
+	lookupID, _, _ := strings.Cut(id, subagentSep)
 	if st, ok := n.state.get(lookupID); ok && len(st.Guest) > 0 {
-		if roomID := cmp.Or(st.GuestRoomID, n.state.provisionalGuestRoom(lookupID)); roomID != "" {
-			return roomID
-		}
+		return cmp.Or(st.GuestRoomID, n.state.provisionalGuestRoom(lookupID), id)
 	}
 	return id
 }
@@ -1049,13 +943,7 @@ func (n *Node) guestMCPSessionID(id string) string {
 // guestToolAllowed reports whether toolName is permitted for a guest session (defense-in-depth on node).
 func (n *Node) guestToolAllowed(id, toolName string) bool {
 	isGuest, _, kind, tools, _ := n.guestSessionInfo(id, "")
-	if !isGuest {
-		return true
-	}
-	if checkGuestToolsForKind(kind, tools) != nil {
-		return false
-	}
-	return slices.Contains(tools, compat.MCPToolIdentity(toolName))
+	return !isGuest || checkGuestToolsForKind(kind, tools) == nil && slices.Contains(tools, compat.MCPToolIdentity(toolName))
 }
 
 // findGuestRoomSession returns an existing runtime guest room session ID created for deterministic roomID, or "".
@@ -1063,10 +951,7 @@ func (n *Node) findGuestRoomSession(roomID string) string {
 	if roomID == "" || n.state == nil {
 		return ""
 	}
-	id, _, ok := n.state.byGuestRoom(roomID)
-	if !ok {
-		return ""
-	}
+	id, _, _ := n.state.byGuestRoom(roomID)
 	return id
 }
 
@@ -1075,21 +960,133 @@ func (n *Node) findGuestRoomSession(roomID string) string {
 // explicitly requests web_read=true; ordinary guests always keep --tools empty, and local shell, file, edit,
 // agent, and skill tools always remain stripped.
 func (n *Node) guestMCPAndTools(id, kind string, tools []string, webRead bool, legacyMCP bool) []string {
-	env := assistantMCPEnv(id, n.dir)
-	env["PERSONA_GUEST"] = "1"
-	mcp, _ := json.Marshal(map[string]any{"mcpServers": compat.MCPRegistrationServers(map[string]any{"persona": map[string]any{"command": n.bin, "args": []string{"mcp"}, "env": env}}, legacyMCP)})
-	allowed := compat.MCPAllowedToolNames(tools, legacyMCP)
-	builtins := ""
-	if kind == guestMeeting {
-		if webRead {
-			builtins = meetingGuestWebReadBuiltinTools
-			allowed = append(allowed, "WebSearch", "WebFetch")
-		} else {
-			builtins = meetingGuestDefaultBuiltinTools
-			allowed = append(allowed, "WebSearch")
+	return nodekit.GuestMCPFlags(n.bin, nodekit.AssistantMCPEnv(id, n.dir), kind, meetingGuestDefaultBuiltinTools, meetingGuestWebReadBuiltinTools, tools, webRead, kind == guestMeeting, legacyMCP)
+}
+func (n *Node) logVisitorWithoutIsolation(id, runtime string) {
+	n.logf("%s", nodekit.VisitorUnisolatedLog(id, runtime))
+}
+func (n *Node) visitorRuntimeTools(ctx context.Context, id string) []string {
+	return n.visitorRuntimeToolsFor(ctx, id, true)
+}
+func (n *Node) visitorRuntimeToolsFor(ctx context.Context, id string, asAssistant bool) []string {
+	var names []string
+	if res, err := n.discoverMCP(ctx, assistantwire.MCPToolsQuery{SessionID: wireids.SessionID(id), Assistant: asAssistant, WithVisibility: true}); err == nil && res.Error == "" {
+		for _, tool := range res.Tools {
+			names = append(names, tool.Name)
 		}
 	}
-	return []string{"--mcp-config", string(mcp), "--strict-mcp-config", "--tools", builtins, "--allowedTools", strings.Join(allowed, ",")}
+	return nodekit.FilterVisitorRuntimeTools(names, guestToolName.MatchString)
+}
+
+func (n *Node) sessionsBefore(capture bool) map[string]bool {
+	if !capture {
+		return nil
+	}
+	known := map[string]bool{}
+	if n.state != nil {
+		n.state.mu.Lock()
+		for id := range n.state.Sessions {
+			known[id] = true
+		}
+		n.state.mu.Unlock()
+	}
+	n.mu.Lock()
+	for id := range n.agents {
+		known[id] = true
+	}
+	for _, w := range n.codexWaiting {
+		if w != nil && w.id != "" {
+			known[w.id] = true
+		}
+	}
+	n.mu.Unlock()
+	if n.runtimes != nil {
+		n.runtimes.mu.Lock()
+		for _, h := range n.runtimes.conns {
+			h.mu.Lock()
+			for _, s := range h.sessions {
+				known[s.SessionID] = true
+			}
+			h.mu.Unlock()
+		}
+		n.runtimes.mu.Unlock()
+	}
+	return known
+}
+
+func (n *Node) isKnownOwnerSession(pending *pendingGuestStart, sid string) bool {
+	if sid == "" {
+		return false
+	}
+	if n.state != nil {
+		if st, ok := n.state.get(sid); ok {
+			return !st.Visitor && st.Guest == nil && strings.TrimSpace(st.GuestKind) == "" && !n.roomState(st)
+		}
+	}
+	return pending.KnownBefore(sid)
+}
+
+func (n *Node) noteUnisolatedVisitorStart(before map[string]bool, visitor bool, s *proto.Session, err error, runtime string) error {
+	if !visitor || err != nil || s == nil || s.SessionID == "" {
+		return err
+	}
+	if n.state != nil {
+		if before[s.SessionID] && !n.isVisitorSession(s.SessionID) {
+			return nodekit.ErrVisitorMismatch
+		}
+		conflict := false
+		n.state.updateOrCreate(s.SessionID, sessionState{Cwd: s.Cwd, Launcher: s.Launcher, Visitor: true}, func(st *sessionState) bool {
+			if conflict = !st.Visitor && before[s.SessionID]; conflict {
+				return false
+			}
+			st.Visitor = true
+			return true
+		})
+		if conflict {
+			return nodekit.ErrVisitorMismatch
+		}
+	}
+	n.logVisitorWithoutIsolation(s.SessionID, cmp.Or(runtime, s.Agent, s.Launcher, "unknown"))
+	return nil
+}
+
+func (n *Node) beginRuntimeGuestPolicy(h *runtimeConn, params map[string]any, kind string, tools []string, launcher, cwd, roomID, expectedID string, forceDefaultMode bool) *pendingGuestStart {
+	token := randHex(16)
+	pending := n.runtimes.beginGuestStart(h, token, kind, tools, launcher, cwd, roomID, expectedID)
+	if expectedID == "" {
+		pending.SetKnownBefore(n.sessionsBefore(true))
+	}
+	var env map[string]string
+	if forceDefaultMode {
+		env = n.guestEnvForRuntime(h)
+	}
+	nodekit.ApplyGuestPolicyParams(params, token, guestRuntimePolicy{Kind: kind, Tools: slices.Clone(tools), Cwd: cwd, StripBuiltinTools: true, IsolateOwnerSetup: true}, env, forceDefaultMode)
+	return pending
+}
+
+func (n *Node) abortUnattestedGuest(ctx context.Context, h *runtimeConn, pending *pendingGuestStart, revokeKind string) {
+	if pending == nil {
+		return
+	}
+	if sid, ok := n.runtimes.abortGuestStartIfUnattested(pending); ok && sid != "" && !n.isKnownOwnerSession(pending, sid) {
+		if revokeKind != "" && n.state != nil {
+			n.state.revokeGuest(sid, revokeKind)
+		}
+		n.closeUnattestedRuntimeSession(ctx, h, sid)
+	}
+}
+
+func (n *Node) verifyAttestedGuestStart(ctx context.Context, h *runtimeConn, pending *pendingGuestStart, s proto.Session, revokeKind string) error {
+	attestedID, attested := n.runtimes.attestedGuestSessionOf(pending)
+	return nodekit.CheckAttestedGuestStart(attestedID, attested, s.SessionID, s.PermissionMode,
+		func() (string, bool) { return n.runtimes.abortGuestStartIfUnattested(pending) },
+		func(sid string) bool { return n.isKnownOwnerSession(pending, sid) },
+		func(sid string) {
+			if revokeKind != "" && n.state != nil {
+				n.state.revokeGuest(sid, revokeKind)
+			}
+		},
+		func(sid string) { n.closeUnattestedRuntimeSession(ctx, h, sid) })
 }
 
 // assistantDirOf is where a directory the hub names relative to HOME for the assistant (".persona/assistant",

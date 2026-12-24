@@ -1,5 +1,6 @@
 import { agentApprovalModeTitle, CODING_AGENT_PERMISSION_ANCHOR, ROLE_PERMISSIONS_ANCHOR } from "../../lib/agent-permission-copy";
 import { mailReading } from "../../lib/mail";
+import { REPLY_HIGHLIGHTS } from "../../ui/look";
 import { t } from "../../i18n";
 import { LOCAL_SHORTCUTS, SHORTCUTS } from "../../lib/shortcut-catalog";
 import { enabledSettingsSearch } from "../../core/module-settings";
@@ -64,7 +65,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "appearance", group: words(t("settings.theme_light"), t("settings.theme_dark")), hint: t("language.system"), anchor: "theme" },
   { tab: "appearance", group: t("ui-look.surface_style"), hint: words(t("ui-look.surface_default"), t("ui-look.surface_liquid_glass"), t("ui-look.glass_translucency")), anchor: "surface-style" },
   { tab: "appearance", group: t("ui-look.accent"), anchor: "theme-color" },
-  { tab: "appearance", group: t("ui-look.reply_highlight"), hint: words(t("ui-look.reply_highlight_hint"), t("ui-look.reply_highlight_auto")), anchor: "reply-highlight" },
+  { tab: "appearance", group: t("ui-look.reply_highlight"), hint: words(t("ui-look.reply_highlight_hint"), ...REPLY_HIGHLIGHTS.map((v) => t(`ui-look.reply_highlight_${v}`))), anchor: "reply-highlight" },
   { tab: "appearance", group: t("ui-extensionthemepicker.label"), anchor: "extension-theme" },
   { tab: "appearance", group: t("ui-look.typography"), anchor: "typography" },
   { tab: "appearance", group: t("ui-look.text_size"), anchor: "text-size" },
@@ -305,7 +306,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "persona", group: t("settings-assistantsettings.cwd"), anchor: "runs-on-cwd" },
   { tab: "persona", group: t("settings-assistantsettings.main_place"), anchor: "runs-on" },
   { tab: "persona", group: t("settings-assistantsettings.main_runtime"), anchor: "runs-on" },
-  { tab: "persona", group: t("settings-assistantsettings.timezone"), anchor: "runs-on" },
+  { tab: "persona", group: t("settings-assistantsettings.timezone"), hint: words(t("settings-assistantsettings.timezone_follow"), t("settings-assistantsettings.timezone_hint")), anchor: "runs-on" },
   // the assistant's profile › Session triage
   { tab: "persona", group: t("settings-triagesettings.title"), anchor: "triage" },
   { tab: "persona", group: t("settings-triagesettings.decide"), anchor: "triage-decide" },
@@ -323,6 +324,7 @@ const SHARED_INDEX: SearchGroup[] = [
   // a provider's key is "API Key" in every language, and people call it a key or a secret too
   { tab: "models", group: t("settings.add_provider"), hint: words("API Key", t("settings.search_key_words"), t("settings-providerimport.import")), anchor: "settings-providers" },
   { tab: "models", group: t("settings-nav.tab_model_config"), anchor: "settings-model-config" },
+  { tab: "models", group: path(t("settings-nav.tab_model_config"), t("settings-modelconfiguration.voice_model")), hint: words(t("settings-modelconfiguration.voice_extension"), "voice"), anchor: "settings-voice-model" },
   { tab: "models", group: path(t("settings-nav.tab_model_config"), t("settings-modelconfiguration.effort")), hint: words(t("settings-modelconfiguration.model_provider"), t("settings-modelconfiguration.model"), t("settings-modelconfiguration.search_effort_words")), anchor: "settings-model-config" },
   { tab: "models", group: t("execution.runtimes_title"), anchor: "settings-runtimes" },
   { tab: "models", group: t("execution.channels_title"), hint: words(t("execution.channel_base_url"), t("execution.rollback")), anchor: "settings-execution-channels" },
@@ -389,8 +391,8 @@ const SHARED_INDEX: SearchGroup[] = [
   // This hub
   { tab: "hub", group: t("settings-hubsettings.sharing_title"), hint: words(t("settings-hubsettings.sharing_address"), t("settings-hubsettings.sharing_address_hint")), anchor: "hub-sharing-site" },
   { tab: "hub", group: t("settings-recovery.title"), hint: t("settings-recovery.entry_hint"), anchor: "hub-recovery" },
-  { tab: "hub", group: t("settings-hubsettings.version"), hint: words(t("settings-hubsettings.last_check"), t("settings-hubsettings.branch"), t("settings-hubsettings.current_commit"), t("settings-hubsettings.latest_commit")), anchor: "hub-version" },
-  { tab: "hub", group: t("settings-hubsettings.channel"), hint: words(t("settings-hubsettings.source"), t("settings-hubsettings.web_dev")), anchor: "hub-channel" },
+  { tab: "hub", group: t("settings-hubsettings.version"), hint: t("settings-hubsettings.last_check"), anchor: "hub-version" },
+  { tab: "hub", group: t("settings-hubsettings.channel"), hint: words(t("settings-hubsettings.source"), t("settings-hubsettings.web_dev"), t("settings-hubsettings.branch"), t("settings-hubsettings.current_commit"), t("settings-hubsettings.latest_commit")), anchor: "hub-channel" },
   { tab: "hub", group: t("settings-hubsettings.update"), hint: words(t("settings-hubsettings.update_version"), t("settings-hubsettings.target_commit"), t("settings-hubsettings.backup_created_at")), anchor: "hub-update" },
   { tab: "hub", group: t("settings-hubsettings.auto_update"), hint: t("settings-hubsettings.computer_auto"), anchor: "hub-auto-update" },
   { tab: "hub", group: t("settings-hubsettings.hide_update_notice"), anchor: "hub-hide-update-notice" },

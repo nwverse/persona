@@ -8,6 +8,39 @@ import (
 	"github.com/nwverse/persona/server/internal/sessionlist"
 )
 
+// ResolveArchivedExact resolves an exact machine_id + session_id lookup against an archived session row,
+// enforcing IncludeArchived, manager-ownership, told-filtering, and MatchesExact visibility checks.
+func ResolveArchivedExact(opts sessionlist.Options, mid, owner, sid string, row proto.Session, found bool) (any, bool) {
+	if !opts.IncludeArchived || opts.Machine == "" || sid == "" || mid == "" || !found || (opts.Manager != "" && owner != opts.Manager) {
+		return nil, false
+	}
+	item, ok := ArchivedListItem(mid, owner, row)
+	if !ok || !opts.MatchesExact(item, owner) {
+		return nil, false
+	}
+	if opts.Summary {
+		return item.Summary, true
+	}
+	return item.Full, true
+}
+
+// ArchivedSearchItems collects visible archived Agent rows and encodes each as a sessionlist.ArchivedItem.
+func ArchivedSearchItems(sources []ArchiveSource, manager string, allowedMachines []string, filter func(mid string, row proto.Session) proto.Session) []sessionlist.ArchivedItem {
+	rows := CollectArchiveRows(sources, manager, allowedMachines)
+	out := make([]sessionlist.ArchivedItem, 0, len(rows))
+	for _, row := range rows {
+		if filter != nil {
+			row = filter(row.MachineID, row)
+		}
+		item, ok := ArchivedListItem(row.MachineID, row.Manager, row)
+		if !ok {
+			continue
+		}
+		out = append(out, sessionlist.NewArchivedItem(item, row.Manager))
+	}
+	return out
+}
+
 // ArchivedListItem builds a sessionlist.Item for an archived Agent row using the same wire encoding as active
 // rows. The caller has already applied the manager/owner and deletion/assistant/archived filters.
 func ArchivedListItem(mid, owner string, row proto.Session) (sessionlist.Item, bool) {
@@ -130,4 +163,38 @@ func MachineDisplayName(name, id, hubName, hubID string, multipleHubs bool) stri
 		}
 	}
 	return name
+}
+
+// ArchivedInfo is info, a session's as its computer says it, with what the hub has of its archived row (OverlayArchivedInfo); nil
+// when info is no object.
+func ArchivedInfo(info json.RawMessage, row proto.Session, machineID, sessionID string) map[string]any {
+	var obj map[string]any
+	if json.Unmarshal(info, &obj) != nil || obj == nil {
+		return nil
+	}
+	OverlayArchivedInfo(obj, row, machineID, sessionID)
+	return obj
+}
+
+// OverlayArchivedInfo merges the hub's authoritative archive snapshot into a node session.info object. "archived" is
+// always true and archive_source always comes from the hub; identity/title/read-only fields and archive_changed_at
+// only fill an absent or empty node value, so a newer node answer wins. The caller has already established that the
+// session is an archived, visible Agent row and that the node answer is a JSON object.
+func OverlayArchivedInfo(obj map[string]any, row proto.Session, machineID, sessionID string) {
+	setIfEmpty := func(k, v string) {
+		if v != "" && (obj[k] == nil || obj[k] == "") {
+			obj[k] = v
+		}
+	}
+	obj["archived"] = true
+	setIfEmpty("machine_id", machineID)
+	setIfEmpty("session_id", sessionID)
+	setIfEmpty("title", row.Title)
+	if row.ArchiveChangedAt != nil && !row.ArchiveChangedAt.IsZero() {
+		obj["archive_changed_at"] = row.ArchiveChangedAt
+	}
+	if src := row.ArchiveSource(); src != nil {
+		obj["archive_source"] = src
+	}
+	setIfEmpty("read_only_reason", row.ReadOnlyReason)
 }

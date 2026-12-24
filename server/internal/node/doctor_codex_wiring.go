@@ -8,9 +8,9 @@ import (
 	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
@@ -126,7 +126,7 @@ func (n *Node) fixCodexHooks(_ context.Context) (bool, error) {
 		}
 		homes = []string{h}
 	}
-	return fixCodexHooksInHomes(homes, n.dir, n.bin)
+	return fixCodexHooksInHomes(homes, n.home, n.dir, n.bin)
 }
 
 func codexHooksFixFor(home, dir, bin string) func(context.Context) (bool, error) {
@@ -135,11 +135,14 @@ func codexHooksFixFor(home, dir, bin string) func(context.Context) (bool, error)
 	}
 }
 
-func fixCodexHooksInHomes(homes []string, dir, bin string) (bool, error) {
+func fixCodexHooksInHomes(homes []string, home, dir, bin string) (bool, error) {
 	if dir == "" || bin == "" || !codexHookBinary(bin) {
 		return false, nil
 	}
-	command := codexHookCommandLine(dir, bin)
+	command, err := codexHookCommandLine(home, dir, bin)
+	if err != nil || command == "" {
+		return false, err
+	}
 	fixedAny := false
 	for _, home := range homes {
 		res, ok := codexHookHomes.probe(home, time.Now().Add(codexHomeScanWait), func() []string {

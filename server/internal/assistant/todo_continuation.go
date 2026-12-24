@@ -154,6 +154,7 @@ func (s *Service) prepareOwnerTodoHandoff(ctx context.Context, todo Todo, req to
 }
 
 func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, req todoHandoffPostRequest) (*TodoContextHandoff, int, string, error) {
+	markUnchanged := s.todos.marks.Unchanged(todoID)
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return nil, http.StatusServiceUnavailable, "todos_unavailable", errTodosUnavailable
 	}
@@ -213,6 +214,9 @@ func (s *Service) executeOwnerTodoHandoff(ctx context.Context, todoID string, re
 		return nil, status, code, err
 	}
 	task := &plan.task
+	if req.ownerTakesUp {
+		task.handedOver = func(Todo) bool { return markUnchanged() } // a mark put on since the owner asked stays
+	}
 	if req.Rerun {
 		original, err := s.todoRerunPrompt(ctx, todo)
 		if err != nil {
@@ -401,19 +405,19 @@ func (s *Service) prepareContinuationHandoff(ctx context.Context, task *PlanTask
 	agent := s.models().LauncherAgent(ctx, task.Machine, launcher)
 	model := strings.TrimSpace(task.Model)
 	tier := task.Tier
-	if task.Resolved != nil {
-		launcher = cmp.Or(task.Resolved.LegacyLauncher, task.Resolved.Runtime, launcher)
-		agent = cmp.Or(task.Resolved.Runtime, agent)
-		model = cmp.Or(task.Resolved.EffectiveModel(), model)
-		tier = cmp.Or(task.Resolved.Preset, tier)
-	} else if task.Tier != "" {
-		resolved, _, _, _, err := s.resolvePlanTask(ctx, task, launchadapt.DraftFromTaskPlan, s.taskKeep(ctx, task))
+	if keep := s.taskKeep(ctx, task); keep != nil || (task.Resolved == nil && task.Tier != "") {
+		resolved, _, _, _, err := s.resolvePlanTask(ctx, task, launchadapt.DraftFromTaskPlan, keep)
 		if err != nil {
 			return nil, err
 		}
 		launcher, agent = cmp.Or(resolved.LegacyLauncher, resolved.Runtime, launcher), cmp.Or(resolved.Runtime, agent)
 		model = cmp.Or(resolved.EffectiveModel(), model)
 		tier = cmp.Or(resolved.Preset, tier)
+	} else if task.Resolved != nil {
+		launcher = cmp.Or(task.Resolved.LegacyLauncher, task.Resolved.Runtime, launcher)
+		agent = cmp.Or(task.Resolved.Runtime, agent)
+		model = cmp.Or(task.Resolved.EffectiveModel(), model)
+		tier = cmp.Or(task.Resolved.Preset, tier)
 	}
 	opID, refresh := task.HandoffOperationID, false
 	if opID == "" {

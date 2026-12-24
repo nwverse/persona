@@ -17,7 +17,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -57,6 +58,8 @@ type agyBridge struct {
 	pid         int
 	bin         string
 	hello       companionHello
+	childStart  string
+	reconnectBy time.Time
 	wakeCh      chan struct{}
 	yieldGrace  time.Duration
 	takeover    sync.Mutex
@@ -136,30 +139,33 @@ func (n *Node) agyChannelFor(ctx context.Context, launcher string) (*agyChannelS
 	if len(rawEnv) == 0 && l.APIKey == "" {
 		return nil, nil
 	}
-	envMap := make(map[string]string, len(rawEnv)+1)
-	for _, kv := range rawEnv {
-		if k, v, ok := strings.Cut(kv, "="); ok && k != "" {
-			envMap[k] = v
-		}
-	}
-	return buildAgyChannelSpec(l.Name, l.Rev, envMap), nil
+	return panebind.NewChannelSpecFromEnvList(l.Name, l.Rev, rawEnv), nil
 }
 
 // agyChannelForRuntime keeps shell account settings on the local companion selected for Assistant.
 func (n *Node) agyChannelForRuntime(ctx context.Context, h *runtimeConn, launcher string) (*agyChannelSpec, error) {
+	var ch *agyChannelSpec
+	var err error
 	if strings.HasPrefix(launcher, agyProfilePrefix) {
 		if h != nil && !n.isBuiltinAgyRuntime(h) && !h.localAgyRuntime() {
 			return nil, errors.New("agy-profile: a local Antigravity companion is required")
 		}
-		return n.agyChannelFor(ctx, launcher)
-	}
-	if env, ok := discoveredAgyWrapperEnv(launcher); ok {
+		ch, err = n.agyChannelFor(ctx, launcher)
+	} else if env, ok := discoveredAgyWrapperEnv(launcher); ok {
 		if h == nil || h != n.runtimes.discoveredAgyAssistant() {
 			return nil, nil
 		}
-		return buildAgyChannelSpec(launcher, "", env), nil
+		ch = buildAgyChannelSpec(launcher, "", env)
+	} else {
+		ch, err = n.agyChannelFor(ctx, launcher)
 	}
-	return n.agyChannelFor(ctx, launcher)
+	if err != nil || ch == nil {
+		return ch, err
+	}
+	if src := sourceproxy.SourceFrom(ctx); src.Role != "" && h.supportsChannelScope() {
+		return panebind.ApplyChannelSource(n.sourceProxyLazy(), ch, src), nil
+	}
+	return ch, nil
 }
 
 func buildAgyChannelSpec(id, rev string, envMap map[string]string) *agyChannelSpec {
@@ -179,6 +185,15 @@ func (rh *RuntimeHost) noteAgyHello(instance string) {
 	if rh.agy().instance == instance {
 		rh.agy().hello.receive()
 	}
+}
+
+// Only the inherited process may vouch for its MCP descendants before its first hello.
+func (rh *RuntimeHost) reconnectingAgy(line []int) bool {
+	b := rh.agy()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.cancel != nil && !b.hello.received && b.pid > 1 && b.childStart != "" &&
+		time.Now().Before(b.reconnectBy) && slices.Contains(line, b.pid) && procStartMarkOf(b.pid) == b.childStart
 }
 
 func (rh *RuntimeHost) builtinAgyPID() int {
@@ -244,7 +259,7 @@ func (rh *RuntimeHost) setAgyBridge(on bool) {
 			}
 		default:
 		}
-		b.adopted, b.expected = nil, ""
+		b.adopted, b.expected, b.childStart = nil, "", ""
 		return
 	}
 	ctx, cancel := rh.bridgeContext()
@@ -519,7 +534,7 @@ func (rh *RuntimeHost) clearAgyCompanion(instance string) {
 	rh.agy().mu.Lock()
 	defer rh.agy().mu.Unlock()
 	if rh.agy().instance == instance {
-		rh.agy().instance, rh.agy().pid, rh.agy().bin = "", 0, ""
+		rh.agy().instance, rh.agy().pid, rh.agy().bin, rh.agy().childStart = "", 0, "", ""
 		rh.agy().hello = companionHello{}
 	}
 }

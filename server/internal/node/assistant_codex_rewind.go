@@ -102,6 +102,7 @@ func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts
 			SupervisionInstructions: st.SupervisionInstructions,
 			SupervisionRole:         st.SupervisionRole,
 			StyleInstructions:       st.StyleInstructions,
+			SystemPrompt:            st.SystemPrompt,
 			Origin:                  st.Origin,
 			OriginKnown:             st.OriginKnown,
 			FollowsSetting:          st.FollowsSetting,
@@ -227,6 +228,7 @@ func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts
 	n.mu.Unlock()
 	p.mu.Lock()
 	p.partial.Reset()
+	p.supervisionDecisions.Reset()
 	p.turnError, p.turnErrorKind, p.turnInterrupted = "", "", false
 	p.mu.Unlock()
 

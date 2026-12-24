@@ -115,6 +115,7 @@ CLASSIFICATION: dict[str, object] = {
     "todo_bindings": KEEP,
     "agy_hooks_opt_out": KEEP,
     "cursor_hooks_opt_out": KEEP,
+    "cursor_usage_opt_out": KEEP,
     "phone_screen": KEEP,
     "node_daemons": KEEP,
     "managed_agents": KEEP,
@@ -126,6 +127,7 @@ CLASSIFICATION: dict[str, object] = {
     # Programs, caches and generated files.
     "active_web": Skip("web/", REBUILT),
     "installed_program_directory": Skip("bin/", REBUILT),
+    "manager_programs": Skip("managers/*/bin/", REBUILT),
     "previous_web": Skip("web.prev/", REBUILT),
     "deployed_web_previous": Skip("web.old/", REBUILT),
     "client_apps": Skip("apps/", REBUILT),
@@ -134,18 +136,23 @@ CLASSIFICATION: dict[str, object] = {
     "docker_other": Skip("docker/*", REBUILT),
     "runtime_cache": Skip("cache/", REBUILT),
     "extension_cache": Skip("extensions/cache/", REBUILT),
+    "extension_machine_tools": Skip("extensions/machine-tools/", REBUILT),
     "legacy_extension_cache": Skip("plugins/cache/", REBUILT),
+    "legacy_extension_machine_tools": Skip("plugins/machine-tools/", REBUILT),
     "health_catalog": Skip("health-assets/catalog/", REBUILT),
     "manager_health_catalog": Skip("managers/*/health-assets/catalog/", REBUILT),
     "manager_cache": Skip("managers/*/cache/", REBUILT),
     "manager_extension_cache": Skip("managers/*/extensions/cache/", REBUILT),
+    "manager_extension_machine_tools": Skip("managers/*/extensions/machine-tools/", REBUILT),
     "manager_legacy_extension_cache": Skip("managers/*/plugins/cache/", REBUILT),
+    "manager_legacy_extension_machine_tools": Skip("managers/*/plugins/machine-tools/", REBUILT),
     "node_runtime_packages": Skip("runtime-packages/", REBUILT),
     "assistant_bin": Skip("assistant-bin/", REBUILT),
     "assistant_bins": Skip("assistant-bins/", REBUILT),
     "generated_launcher_settings": Skip("launcher-settings/", REBUILT),
     "agent_plugin": Skip("agent-plugin/", REBUILT),
     "node_mcp_allow_config": Skip("mcp-allow-*.json", REBUILT),
+    "node_op_guard": Skip("op-guard/", REBUILT),  # the hub sends the owner's choice again when the node connects
     "agent_claude_hooks": Skip("claude-hooks/", REBUILT),
     "agent_claude_settings": Skip("claude-settings.json", REBUILT),
     "claude_live_replies": Skip("claude-live-replies/", REBUILT),
@@ -173,8 +180,12 @@ CLASSIFICATION: dict[str, object] = {
     "locks": Skip("*.lock", PROCESS),
     "run_markers": Skip("*.run", PROCESS),
     "node_attach": Skip("node-attach.*", PROCESS),
+    "manager_node_attach": Skip("managers/*/node-attach.*", PROCESS),
+    "manager_node_sockets": Skip("managers/*/*.sock", PROCESS),
+    "manager_runtime_processes": Skip("managers/*/run/", PROCESS),
     "runtime_pipe": Skip("runtime.pipe", PROCESS),
     "runtime_pipe_staging": Skip("runtime.pipe.tmp-*", PROCESS),
+    "host_pressure_snapshot": Skip(".heavy-disk-pressure.json*", PROCESS),
     "hub_config_staging": Skip("hub.json.tmp-*", PROCESS),
     "container_config_staging": Skip("hub.json.new", PROCESS),
     "portable_backup_staging": Skip(".persona-backup-stage-*/", PROCESS),
@@ -182,6 +193,7 @@ CLASSIFICATION: dict[str, object] = {
     "node_package_publication": Skip(".node-packages.*/", PROCESS),
     "deployed_web_staging": Skip("web.new/", PROCESS),
     "knowledge_lock": Skip(".lock", PROCESS, "knowledge"),
+    "knowledge_heavy_disk_lock": Skip(".heavy-disk.lock", PROCESS, "knowledge"),
     # Diagnostics.
     "manager_logs": Skip("managers/*/manager.log*", LOGS),
     "runtime_logs": Skip("logs/", LOGS),
@@ -244,6 +256,11 @@ CLASSIFICATION: dict[str, object] = {
     "worker_report_outbox": Skip("report-outbox/", QUEUE),
     "node_spool": Skip("node-spool.jsonl*", QUEUE),
     "node_owner_lines": Skip("owner-lines.json*", QUEUE),
+    "manager_node_spool": Skip("managers/*/node-spool.jsonl*", QUEUE),
+    "manager_node_owner_lines": Skip("managers/*/owner-lines.json*", QUEUE),
+    "manager_worker_report_outbox": Skip("managers/*/report-outbox/", QUEUE),
+    "manager_start_requests": Skip("managers/*/start-requests/", QUEUE),
+    "manager_finished_terminal_tails": Skip("managers/*/finished-terminal-tails/", QUEUE),
     # Privacy.
     "meeting_audio": Skip("recordings/*/attachments/audio/", PRIVACY, "knowledge"),
 }
@@ -575,7 +592,36 @@ def is_within(child: Path, parent: Path) -> bool:
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Running restic
+# Running restic (with automatic low-priority I/O & CPU throttling outside systemd)
+
+
+def in_systemd_scope(env: dict[str, str] | None = None) -> bool:
+    """Return True when running inside a systemd unit/scope that already governs scheduling priority."""
+    source = os.environ if env is None else env
+    return bool(source.get("INVOCATION_ID", "").strip())
+
+
+def low_priority_prefix(env: dict[str, str] | None = None) -> list[str]:
+    """Build ['ionice', '-c3', 'nice', '-n', '19'] (using available tools) when running outside systemd."""
+    if in_systemd_scope(env):
+        return []
+    prefix: list[str] = []
+    ionice = shutil.which("ionice")
+    if ionice:
+        prefix.extend([ionice, "-c3"])
+    nice = shutil.which("nice")
+    if nice:
+        prefix.extend([nice, "-n", "19"])
+    return prefix
+
+
+def wrap_low_priority(cmd: list[str], env: dict[str, str] | None = None) -> list[str]:
+    """Prefix a heavy I/O or compression command with ionice/nice outside systemd without double-wrapping."""
+    if not cmd:
+        return list(cmd)
+    if Path(cmd[0]).name in ("ionice", "nice"):
+        return list(cmd)
+    return [*low_priority_prefix(env), *cmd]
 
 
 class Runner:
@@ -600,7 +646,7 @@ class Runner:
 
     def args(self, *rest: str) -> list[str]:
         options = list(self.offsite.options) if self.offsite else []
-        return [self.cfg.restic, *options, *rest]
+        return wrap_low_priority([self.cfg.restic, *options, *rest])
 
     def redact(self, text: str) -> str:
         for secret in self.secrets:
@@ -850,8 +896,10 @@ def cmd_dr_daily(cfg: Config, args: argparse.Namespace) -> dict:
     staging.mkdir(mode=0o700)
     try:
         archive = staging / DR_ARCHIVE_NAME
-        proc = subprocess.run([cfg.personad, "dr", "backup", "--home", str(cfg.persona_home), "--output", str(archive),
-                               "--key-file", str(cfg.dr_key_file), "--json"], text=True, capture_output=True)
+        proc = subprocess.run(
+            wrap_low_priority([cfg.personad, "dr", "backup", "--home", str(cfg.persona_home), "--output", str(archive),
+                               "--key-file", str(cfg.dr_key_file), "--json"]),
+            text=True, capture_output=True)
         if proc.returncode != 0:
             raise BackupError(f"personad dr backup exited {proc.returncode}: {(proc.stderr or '').strip()[-800:]}")
         size = archive.stat().st_size
@@ -986,7 +1034,7 @@ def cmd_drill(cfg: Config, args: argparse.Namespace) -> dict:
                       "--key-file", str(cfg.dr_key_file), "--json"]
             if args.record_drill:
                 verify += ["--record-drill", "--operator", "persona-backup"]
-            result = subprocess.run(verify, text=True, capture_output=True)
+            result = subprocess.run(wrap_low_priority(verify), text=True, capture_output=True)
             if result.returncode != 0:
                 raise BackupError(f"personad dr verify exited {result.returncode}: {(result.stderr or '').strip()[-800:]}")
             details["dr_verify"] = "ok"
@@ -1003,7 +1051,8 @@ def check_dump(cfg: Config, runner: Runner, part: str) -> int:
         dump = subprocess.Popen(runner.args("dump", "latest", "--host", cfg.host, "--tag", f"{DB_TAG},{part}",
                                             f"/{part}.pgdump"), env=runner.env(), stdout=subprocess.PIPE,
                                 stderr=dump_log)
-        restore = subprocess.Popen([cfg.pg_restore, "--file=/dev/null"], stdin=subprocess.PIPE, stderr=restore_log)
+        restore = subprocess.Popen(wrap_low_priority([cfg.pg_restore, "--file=/dev/null"]),
+                                   stdin=subprocess.PIPE, stderr=restore_log)
         assert dump.stdout is not None and restore.stdin is not None
         try:
             while True:

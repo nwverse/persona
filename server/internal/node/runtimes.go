@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
@@ -120,6 +121,9 @@ type runtimeHello struct {
 		// GuestIsolation: verified runtime enforces Guest isolation (stripped tools, isolated setup, strict MCP allowlist,
 		// clean teardown) for guest conversations such as meeting.room (#20011). Opt-in; default false.
 		GuestIsolation bool `json:"guest_isolation,omitempty"`
+		// RouterIsolation: runtime enforces router session isolation (empty builtin_tools, default permission_mode,
+		// and explicit router_isolated confirmation on session.start/session.send). Opt-in; default false.
+		RouterIsolation bool `json:"router_isolation,omitempty"`
 		// AssistantEnvironment: the local runtime applies the generic Assistant env (session-scoped gate proxy
 		// addresses, never Auth credentials/raw sockets) only to dedicated Assistant workers and replacements.
 		AssistantEnvironment   bool `json:"assistant_environment"`
@@ -127,6 +131,8 @@ type runtimeHello struct {
 		AssistantWriteProfiles bool `json:"assistant_write_profiles,omitempty"`
 		// EnforceReadonly reports whether a local Antigravity runtime enforces OS-sandboxed read-only sessions.
 		EnforceReadonly bool `json:"enforce_readonly,omitempty"`
+		// ChannelScope reports whether the runtime isolates ACP pools by channel.scope without superseding peers.
+		ChannelScope bool `json:"channel_scope,omitempty"`
 		// Execution reports the actual per-session execution environment via session.execution.
 		Execution bool `json:"execution"`
 		// Modes: the phone's permission mode and effort for its sessions go to it (session.modes).
@@ -178,10 +184,11 @@ type runtimeConn struct {
 
 	mu sync.Mutex
 	// drop ends the connection (RuntimeHost.serve's); nil in tests that make connections by hand.
-	drop     func()
-	hello    runtimeHello
-	ready    bool            // runtime.hello arrived
-	sessions []proto.Session // its last runtime.sessions
+	drop        func()
+	hello       runtimeHello
+	ready       bool            // runtime.hello arrived
+	sessions    []proto.Session // its last runtime.sessions
+	sessionsGen atomic.Uint64   // incremented on each runtime.sessions delivery; guards stale local cache clears
 	// observedModes suppresses unchanged observed_mode reports, read only by this connection's event loop.
 	observedModes runtimeextras.ModeBaseline
 	// sessionsListed is true once this connection has pushed its first runtime.sessions list.
@@ -252,9 +259,10 @@ type runtimeConn struct {
 	localAgy bool
 	// updateOnly is true when an outdated external agy companion advertising a self-updatable package completed an
 	// update-only hello without registering: it may fetch updatePackage via runtime.package while events are ignored and other RPCs refused.
-	updateOnly    bool
-	updatePackage string
-	updateRuntime string
+	updateOnly     bool
+	updatePackage  string
+	updateRuntime  string
+	writeSandboxed sync.Map
 	// pid is the process at the other end of the socket; 0 when unknown (daemon link, Orca bridge, non-disclosing system).
 	// An assistant runtime vouches for descendants' MCP servers (mcpAssistantOf); hostPIDs records verified sibling desktop PIDs.
 	pid            int
@@ -511,6 +519,12 @@ func (h *runtimeConn) supervisionPolicyRotates() bool {
 	return h.hello.Caps.Assistant && h.hello.Caps.SupervisionPolicy && h.hello.Caps.SupervisionPolicyRotates
 }
 
+func (h *runtimeConn) routerIsolation() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hello.Caps.Assistant && h.hello.Caps.RouterIsolation
+}
+
 // inboxPolicyLocked reports whether h is a verified built-in Antigravity companion that satisfies Persona's full Inbox
 // isolation policy trust boundary. Callers hold h.mu.
 func (h *runtimeConn) inboxPolicyLocked() bool {
@@ -624,6 +638,15 @@ func (n *Node) runtimeSupportsEnforcedReadonly(h *runtimeConn) bool {
 	return h.supportsEnforcedReadonlyLocked()
 }
 
+func (h *runtimeConn) supportsChannelScope() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hello.Caps.ChannelScope
+}
+
 func (n *Node) applyAgySessionParams(ctx context.Context, h *runtimeConn, sid, launcher string, params map[string]any, forceRO, setChannel bool) error {
 	if h == nil || h.agent() != agyAgent {
 		return nil
@@ -632,6 +655,7 @@ func (n *Node) applyAgySessionParams(ctx context.Context, h *runtimeConn, sid, l
 	if enforceRO && !n.runtimeSupportsEnforcedReadonly(h) {
 		return readonlyStartUnsupported()
 	}
+	ctx = n.withSessionAgySource(ctx, sid)
 	var ch *agyChannelSpec
 	if launcher != "" && (setChannel || enforceRO) {
 		var err error

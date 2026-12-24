@@ -103,6 +103,8 @@ export interface ClientConnectionHost {
   sideViews: () => Set<ClientModel>;
   peerConnection: (view: ClientModel) => ClientConnectionController;
   vault: () => CredentialVault | undefined;
+  setSessionToken: (token: string) => void;
+  sessionMatches: (token: string) => boolean;
   repository: (view?: ClientModel) => HubRepository | undefined;
   connectHubSocket: (transport: HubTransport, hubId: string, owns: () => boolean, confirm: (() => boolean) | undefined, dialFailure: (cause: Error) => void) => Promise<boolean>;
   clearPendingDecisions: () => void;
@@ -139,7 +141,7 @@ export interface ClientConnectionHost {
   countsViewsKey: (hubId: string) => string;
   agentsDisplayKey: (hubId: string) => string;
   restoreSnapshot: (generation: number, scope: string) => Promise<void>;
-  connectionFailure: (error: Error) => void;
+  connectionFailure: (error: Error, anonymousProbe?: boolean) => void;
   applyCountsRosterReconcile: (hub: string) => void;
   flushNotification: () => Promise<void>;
   transcriptKey: () => string;
@@ -415,7 +417,7 @@ export class ClientConnectionController {
       if (candidates.length < 2 || !candidates.some((candidate: MeshRouteCandidate): boolean => canonicalUrlKey(candidate.url) === active)) return false;
       let access: HubAccess | undefined;
       const token = await this.vault?.get(targetProfile.id, (value: HubAccess | undefined): void => { access = value; });
-      if (!current() || this.hasInFlightRouteWrites() || !token) return false;
+      if (!current() || this.hasInFlightRouteWrites() || !token || !this.host.sessionMatches(token)) return false;
       const attempts = await Pairing.measureRoutes(candidates, targetProfile.hubId, current, access);
       if (!current()) return false;
       if (this.hasInFlightRouteWrites()) { this.routePreferences.resetRecheck(); return false; }
@@ -584,6 +586,8 @@ export class ClientConnectionController {
         return;
       }
       this.model.error = 'hub_identity_error';
+    } else if (code === 'cloudflare_access_required' || code === 'cloudflare_access_rejected') {
+      this.model.error = code;
     } else if (error instanceof HttpFailure && (error.status === 401 || error.status === 403)) {
       this.pairingRequired = error.status === 401;
       this.model.error = this.pairingRequired ? 'workspace_pair_again' : 'permission_denied';
@@ -614,6 +618,7 @@ export class ClientConnectionController {
     const config = new EndpointConfig(profile.baseUrl, '', spec.token, '', profile.manager);
     config.debugLoopbackMock = true;
     const repo = new HubRepository(config, this.host.local());
+    repo.setPersonalModuleProbe((): boolean => (this.model.features || []).includes('module.personal-todos'));
     this.repository = repo;
     await repo.mutations?.load();
     if (this.host.retired()) return;
@@ -680,6 +685,7 @@ export class ClientConnectionController {
     try {
       await this.model.retryCleanup();
       const active = Wire.text(saved, 'active');
+      if (active === 'demo') { await this.model.useDemo(true); return; }
       const profile = this.model.profiles.find((item: HubProfile): boolean => item.id === active) || this.model.profiles.find((item: HubProfile): boolean => !this.host.cleanupProfiles().has(item.id));
       if (profile) { if (this.foreground) await this.model.selectProfile(profile); else this.model.profile = profile; }
     } finally {
@@ -1121,12 +1127,14 @@ export class ClientConnectionController {
       this.model.activeUrl = activeAddress;
       this.model.activeRouteVia = activeIsVia;
       this.activeRouteProxied = !!proxy;
-    } catch (error) { if (current()) this.host.connectionFailure(error as Error); return; }
+    } catch (error) { if (current()) this.host.connectionFailure(error as Error, true); return; }
     if (!current()) return;
     const routeKey = canonicalUrlKey(activeAddress);
     const dialFailure = (error: Error): void => {
       const compatCode = error instanceof HttpFailure ? hubCompatFromErrorCode(error.code) : hubCompatFromErrorCode(error.message);
-      if (compatCode || this.model.hubCompat === 'appTooOld') {
+      if (compatCode || this.model.hubCompat === 'appTooOld' ||
+        (error instanceof HttpFailure && (error.status === 401 || error.status === 403 ||
+          error.code === 'cloudflare_access_required' || error.code === 'cloudflare_access_rejected'))) {
         this.host.connectionFailure(error);
         return;
       }
@@ -1142,6 +1150,7 @@ export class ClientConnectionController {
       this.host.connectionFailure(error);
     };
     let defaultOwner = '';
+    this.host.setSessionToken(token);
     const probe = new HubTransport(new EndpointConfig(activeAddress, profile.hubId, token, activePin, '', [], proxy, access));
     try {
       const roster = Wire.parse(await probe.request('/api/v1/managers'));
@@ -1166,6 +1175,20 @@ export class ClientConnectionController {
     if (!current()) return;
     const config = new EndpointConfig(activeAddress, profile.hubId, token, activePin, profile.manager, [], proxy, access);
     const repository = new HubRepository(config, this.host.local(), (): void => { if (this.model.owns(generation, scope)) this.model.unresolvedWrites = this.repository?.mutations?.blocked() || []; }, defaultOwner);
+    // Keep the generic todo list domain-consistent with the write path: merge the personal module page only when
+    // this manager/Hub advertises it (roster module_features authoritative, hello features fallback).
+    repository.setPersonalModuleProbe((): boolean => {
+      const manager = this.model.profile.manager || this.model.rosterDefaultId || '';
+      const roster = this.model.managers || [];
+      if (roster.length > 0) {
+        const entry = roster.find((row: ResourceRow): boolean => row.id === manager);
+        const features = entry ? Wire.strings(entry.data(), 'module_features') : [];
+        if (features.includes('module.personal-todos')) return true;
+        if (features.includes('modules')) return false;
+      }
+      const isDefault = !manager || manager === this.model.rosterDefaultId || roster.length === 0;
+      return isDefault && (this.model.features || []).includes('module.personal-todos');
+    });
     if (!automaticRoute) this.repository = repository;
     await repository.mutations?.load(); if (!current()) { repository.close(); return; }
     this.model.unresolvedWrites = repository.mutations?.blocked() || [];
@@ -1640,7 +1663,10 @@ export class ClientConnectionController {
         if (Object.keys(data).every((key: string): boolean => ['type', 'manager', 'sidebar', 'event_seq'].includes(key))) return;
       }
       this.host.workspace()?.onEvent(data);
-      if (type === 'tool_call' && !this.model.profile.debugMock) this.host.dispatchDeviceEvent(payload);
+      const deviceRelayFrame = type === 'device_relay_call' || type === 'device_relay_cancel';
+      if ((type === 'tool_call' || deviceRelayFrame) && !this.model.profile.debugMock) {
+        this.host.dispatchDeviceEvent(payload);
+      }
       if ((type === 'urgent_call' || type === 'live_calls' ||
         (type === 'conversation_deleted' && (!Wire.text(data, 'manager') || Wire.text(data, 'manager') === this.model.profile.manager))) &&
         !this.model.isDetached()) this.host.dispatchCallEvent(type, data);
@@ -1825,7 +1851,15 @@ export class ClientConnectionController {
           }
           this.host.queueRefresh(true);
         }
-      } else if (['interaction', 'interactions', 'interaction_resolved', 'session', 'sessions', 'sessions_delta', 'item', 'items', 'session_delta', 'todo', 'inbox', 'task_plan', 'assistant_feed', 'managers', 'machines'].includes(type)) {
+      } else if (type === 'todo' || type === 'todos' || type === 'task' || type === 'tasks') {
+        this.invalidateTaskReads();
+        for (const view of this.host.sideViews()) {
+          if (!this.host.retired(view) && view.profile.id === this.model.profile.id) {
+            this.host.peerConnection(view).invalidateTaskReads();
+          }
+        }
+        this.host.queueRefresh(true);
+      } else if (['interaction', 'interactions', 'interaction_resolved', 'session', 'sessions', 'sessions_delta', 'item', 'items', 'session_delta', 'inbox', 'task_plan', 'assistant_feed', 'managers', 'machines'].includes(type)) {
         if (type === 'interaction' || type === 'interactions') {
           this.host.invalidateInteractionReads();
           this.rawPendingInteractionsLoaded = false;
@@ -1838,14 +1872,16 @@ export class ClientConnectionController {
           this.host.inboxRead().change++;
           this.repository?.invalidateInFlightGets?.('/api/v1/inbox');
         }
-        if (type === 'todo' || type === 'todos' || type === 'task' || type === 'tasks') {
-          this.host.todoRead().change++;
-          this.repository?.invalidateInFlightGets?.('/api/v1/todos');
-          this.repository?.invalidateInFlightGets?.('/api/v1/tasks');
-        }
-        this.host.queueRefresh(['session','sessions','sessions_delta','session_delta','machines','managers','todo','todos','task','tasks','inbox'].includes(type));
+        this.host.queueRefresh(['session','sessions','sessions_delta','session_delta','machines','managers','inbox'].includes(type));
       }
     } catch (_) { this.model.error = 'failed'; }
+  }
+  private invalidateTaskReads(): void {
+    this.host.todoRead().change++;
+    this.repository?.invalidateInFlightGets?.('/api/v1/todos');
+    this.repository?.invalidateInFlightGets?.('/api/v1/tasks');
+    this.repository?.invalidateInFlightGets?.('/api/v1/modules/personal-todos/items');
+    this.model.taskChangeRevision++;
   }
   async openNotification(target: Record<string, Object>): Promise<void> {
     const id = Wire.text(target, 'profile'), manager = Wire.text(target, 'manager'), machine = Wire.text(target, 'machine'), session = Wire.text(target, 'session');

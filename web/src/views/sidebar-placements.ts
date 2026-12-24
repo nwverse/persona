@@ -19,11 +19,16 @@ import type {
 } from "../lib/ui-placements-wire";
 
 export type SidebarHeaderVariant = "icon" | "icon-label";
+export type SidebarConversationVariant = "three-column" | "default" | "compact";
 export type SidebarSpacesVariant = "icon-label" | "icon" | "icon-badge";
 export type SidebarUsageVariant = "summary" | "compact" | "icon";
 
 export function normalizeSidebarHeaderVariant(variant?: string): SidebarHeaderVariant {
   return variant === "icon-label" ? "icon-label" : "icon";
+}
+
+export function normalizeSidebarConversationVariant(variant?: string): SidebarConversationVariant {
+  return variant === "three-column" || variant === "compact" ? variant : "default";
 }
 
 export function normalizeSidebarSpacesVariant(variant?: string): SidebarSpacesVariant {
@@ -105,11 +110,11 @@ export const sidebarConversationsPlacementBinding = {
     [NAV_CONVERSATION_DIRECTION_TODOS]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [NAV_CONVERSATION_DIRECTION_DETAILS]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [NAV_CONVERSATION_ROW_TODO_TAG]: { defaultVisibility: "pinned" as UIPlacementVisibility },
-    [NAV_CONVERSATION_ROW_MACHINE]: { defaultVisibility: "pinned" as UIPlacementVisibility },
+    [NAV_CONVERSATION_ROW_MACHINE]: { defaultVisibility: "hidden" as UIPlacementVisibility },
     [NAV_CONVERSATION_ROW_ORIGIN]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [NAV_CONVERSATION_ROW_TIMESTAMP]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [NAV_CONVERSATION_ROW_SECONDARY_HINTS]: { defaultVisibility: "pinned" as UIPlacementVisibility },
-    [NAV_CONVERSATION_ROW_DIRECTION_BADGE]: { defaultVisibility: "hidden" as UIPlacementVisibility },
+    [NAV_CONVERSATION_ROW_DIRECTION_BADGE]: { defaultVisibility: "pinned" as UIPlacementVisibility },
   },
 } as const;
 
@@ -313,6 +318,8 @@ export interface ProjectedSidebarConversations {
   recentLimit: number;
   /** Raw projected placement limit when available (`undefined` if unconfigured). */
   limit?: number;
+  /** Effective sidebar conversation layout style (`"default"` until initialized or opted into `"three-column"` / `"compact"`). */
+  variant: SidebarConversationVariant;
   /** Effective scoped list indentation in 4px units and alignment anchor. */
   indent: SidebarConversationIndent;
 }
@@ -333,6 +340,7 @@ export const DEFAULT_SIDEBAR_CONVERSATIONS: ProjectedSidebarConversations = {
   showDirectionDetails: true,
   rowDisplay: DEFAULT_ROW_DISPLAY,
   recentLimit: RECENT_DEFAULT,
+  variant: "default",
   indent: DEFAULT_SIDEBAR_CONVERSATION_INDENT,
 };
 
@@ -383,14 +391,15 @@ export function projectSidebarConversations(
     showDirectionDetails: on(NAV_CONVERSATION_DIRECTION_DETAILS),
     rowDisplay: {
       todoTag: on(NAV_CONVERSATION_ROW_TODO_TAG),
-      directionBadge: pinnedOnly(NAV_CONVERSATION_ROW_DIRECTION_BADGE),
-      machineBadge: on(NAV_CONVERSATION_ROW_MACHINE),
+      directionBadge: on(NAV_CONVERSATION_ROW_DIRECTION_BADGE),
+      machineBadge: pinnedOnly(NAV_CONVERSATION_ROW_MACHINE),
       originMark: on(NAV_CONVERSATION_ROW_ORIGIN),
       timestamp: on(NAV_CONVERSATION_ROW_TIMESTAMP),
       secondaryHints: on(NAV_CONVERSATION_ROW_SECONDARY_HINTS),
     },
     recentLimit: limit === 0 ? Number.MAX_SAFE_INTEGER : limit ?? defaultLimit,
     limit,
+    variant: normalizeSidebarConversationVariant(bucket.variant),
     indent: resolveSidebarConversationIndent(bucket.indent, choice),
   };
 }

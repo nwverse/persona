@@ -12,12 +12,6 @@ import (
 
 type AssistantSelectedFile struct{ Name, Path string }
 
-func RenderTaskConversationContext(language, id, title, notes, state string) string {
-	return render("assistant/task_conversation_context", struct {
-		Language, ID, Title, Notes, State string
-	}{language, ContextBody(id), ContextBody(title), ContextBody(notes), state})
-}
-
 func RenderAssistantSelectedFiles(files []AssistantSelectedFile, language string) string {
 	quoted := make([]AssistantSelectedFile, len(files))
 	for i, file := range files {
@@ -444,6 +438,9 @@ type Snapshot struct {
 	Language           string
 	CollaborationRoles bool
 	Roles              []SnapshotRole
+	// BriefingHints is the compact direct-profile view of roles with a non-default briefing style: one short line
+	// only, so autonomous/direct conversations see brief: outcome/guided without the full role catalog.
+	BriefingHints      []BriefingHint
 	DefaultRole        string // effective role for dispatch without a tier
 	SourceSyncHeading  string
 	SourceSync         []string
@@ -724,7 +721,11 @@ func FormerMorningRoutines() []string {
 	}
 }
 func FormerEveningRoutines() []string {
-	return []string{render("assistant/routine_evening_former1", nil), render("assistant/routine_evening_former2", nil)}
+	return []string{
+		render("assistant/routine_evening_former1", nil),
+		render("assistant/routine_evening_former2", nil),
+		compat.FormerEveningRoutine3(),
+	}
 }
 
 // RenderLostTasks tells an assistant conversation that a restart stopped its background tasks (assistant/lost_tasks).
@@ -1491,6 +1492,7 @@ func RenderTodoDirection(d DirectionNotes) string {
 // SegmentHandoff continues the same logical conversation on a new engine.
 type SegmentHandoff struct {
 	Previous          EngineHandoffTranscript
+	Older             []EngineHandoffTranscript
 	Language          string
 	FromLauncher      string
 	FromModel         string
