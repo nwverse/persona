@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import type { Item, Session } from "../../lib/types";
-import RewindDialog, { type RewindRequest } from "./RewindDialog";
+import RewindPicker, { type RewindRequest } from "./RewindPicker";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -68,11 +68,11 @@ async function show(node: ReactNode) {
 const rows = () => [...document.querySelectorAll<HTMLElement>("[data-rewind-row]")];
 const button = (words: string) => [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === words);
 const click = async (el: HTMLElement | undefined | null) => { expect(el).toBeTruthy(); act(() => el!.click()); await settle(); };
-const dialog = (over: Partial<Parameters<typeof RewindDialog>[0]> = {}) => (
-  <RewindDialog mid="m1" sid="s1" session={session()} speaker="Persona" liveItems={newest} onRewind={async () => {}} onClose={() => {}} {...over} />
+const dialog = (over: Partial<Parameters<typeof RewindPicker>[0]> = {}) => (
+  <RewindPicker mid="m1" sid="s1" session={session()} speaker="Persona" liveItems={newest} onRewind={async () => {}} onClose={() => {}} {...over} />
 );
 
-describe("RewindDialog", () => {
+describe("RewindPicker", () => {
   it("lists the turns newest first with their source, and rewinds the chosen one once confirmed", async () => {
     const asked: RewindRequest[] = [];
     let closed = 0;
@@ -154,6 +154,14 @@ describe("RewindDialog", () => {
     expect(document.querySelector("[data-rewind-confirm]")!.textContent).toContain(t("chat-rewind-list.removes", { count: 2 }));
     await click(button(t("chat-rewind-list.rewind")));
     expect(asked[0]).toMatchObject({ itemId: "own#0", anyPoint: false, stop: false });
+  });
+
+  it("leads from a message's confirmation to the list of every turn", async () => {
+    await show(dialog({ start: "supA#0" }));
+    expect(pages).toEqual([]);
+    await click(button(t("chat-rewind-list.back")));
+    expect(rows().map((r) => r.dataset.rewindRow)).toEqual(["sup#0", "own#0"]);
+    expect(pages).toHaveLength(1);
   });
 
   it("moves through the rows with the arrow keys", async () => {

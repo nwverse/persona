@@ -34,7 +34,7 @@ import { summarizeBackgroundRound } from "./background-round-summary";
 
 export const APIErrorDetails = lazyPage(() => import("./APIErrorDetails").then((m) => m.APIErrorDetails));
 export const RefusalNotice = lazyPage(() => import("./RefusalNotice").then((m) => m.RefusalNotice));
-const RefusedTurnActions = lazy(() => import("./RewindHere").then((m) => ({ default: m.RefusedTurnActions })));
+const RefusedTurnRecovery = lazy(() => import("./RewindHere").then((m) => ({ default: m.RefusedTurnRecovery })));
 const RewindHere = lazy(() => import("./RewindHere").then((m) => ({ default: m.RewindHere })));
 const EmptyResponse = lazy(() => import("./EmptyResponse"));
 const SupervisionTrace = lazy(() => import("./SupervisionTrace"));
@@ -499,7 +499,7 @@ function APIErrorCard({ info, count, at, onRetry, onEditLastMessage, onCompactAn
               {t("rewind.edit_last")}
             </Button>
           )}
-          {info.code === "safeguards" && <Suspense fallback={null}><RefusedTurnActions itemId={refusedAt} rewind={rewind} /></Suspense>}
+          {info.code === "safeguards" && <Suspense fallback={null}><RefusedTurnRecovery itemId={refusedAt} rewind={rewind} /></Suspense>}
         </>
       }
       details={

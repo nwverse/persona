@@ -72,7 +72,6 @@ export const headerOverflowPlacementBinding = {
     "core/conversation.preview": "hidden",
     "core/conversation.open-in-lark": { key: "feishu", defaultVisibility: "hidden" },
     "core/conversation.important-turns": "hidden",
-    "core/conversation.rewind": "hidden",
     "core/conversation.session-info": { key: "info", defaultVisibility: "hidden" },
     "core/conversation.rename-space": { key: "space", defaultVisibility: "hidden" },
     "core/conversation.copy-folder": { key: "cwd", defaultVisibility: "hidden" },

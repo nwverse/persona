@@ -152,6 +152,10 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       migratedHosts: ["web/src/views/chat/CheckpointForkBar.tsx"],
     },
     {
+      ...items("core/conversation.rewind", "core/conversation.rewind-turn"),
+      migratedHosts: ["web/src/views/chat/RewindHere.tsx"],
+    },
+    {
       ...items(
         "core/conversation.background-drawer",
         "core/conversation.background-mark-seen",
@@ -237,7 +241,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       "core/conversation.review-session",
       "core/conversation.review-session-with", "core/conversation.compare-runs", "core/conversation.preview",
       "core/conversation.open-in-lark",
-      "core/conversation.important-turns", "core/conversation.rewind", "core/conversation.session-info",
+      "core/conversation.important-turns", "core/conversation.session-info",
       "core/conversation.rename-space",
       "core/conversation.copy-folder", "core/conversation.copy-resume-command",
       "core/conversation.restore", "core/conversation.close",
@@ -275,6 +279,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/conversation.move-direction",
         "core/conversation.background-activity",
         "core/conversation.direction-handoff",
+        "core/conversation.rewind-list",
         "core/conversation.chat-width",
       ),
       migratedHosts: ["web/src/views/shell/chat/ChatHeaderActions.tsx"],

@@ -136,6 +136,7 @@ import {
   CONVERSATION_BACKGROUND_ACTIVITY,
   CONVERSATION_CHAT_WIDTH,
   CONVERSATION_DIRECTION_HANDOFF,
+  CONVERSATION_REWIND_LIST,
   CONVERSATION_CLEAR,
   CONVERSATION_COMPACT,
   CONVERSATION_NEW_SEGMENT,
@@ -350,8 +351,7 @@ const AgyQuotaNotice = lazy(() => import("../../chat/AgyQuotaNotice").then((m) =
 // a conversation that holds one (#10357). Until they are in it shows as the owner's bubble alone, so it never blinks out.
 const SessionReviewMenuItem = lazyPage(() => import("../../chat/SessionReviewMenuItem").then((m) => m.SessionReviewMenuItem));
 const TimelineHighlightsMenuItem = lazyPage(() => import("../../chat/TimelineHighlightsMenuItem").then((m) => m.default));
-const RewindMenuItem = lazyPage(() => import("../../chat/RewindMenuItem").then((m) => m.default));
-const RewindDialog = lazyPage(() => import("../../chat/RewindDialog").then((m) => m.default));
+const RewindPicker = lazyPage(() => import("../../../pages/rewind/RewindPicker").then((m) => m.default));
 const FormerMainMenuLoader = lazyPage(() => import("../../chat/FormerMainMenuLoader").then((m) => m.FormerMainMenuLoader));
 const UndeliveredBubble = lazyPage(() => import("../../chat/UndeliveredBubbles").then((m) => m.UndeliveredBubble));
 const DeliveryBanner = lazyPage(() => import("../../chat/UndeliveredBubbles").then((m) => m.DeliveryBanner));
@@ -1378,7 +1378,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     setReIntent(next);
   }, []);
   const viewingHistory = Boolean(reCtl?.viewingHistory);
-  // The list of turns and the confirmation (RewindDialog): one entry in ⋯, and every "Rewind to here" where any point can be chosen.
+  // The list of turns and the confirmation (pages/rewind): "Rewind…" in ⋯ once it is turned on, and every "Rewind to here" where any point can be chosen.
   const [rewindAt, setRewindAt] = useState<{ chat: string; item?: string } | null>(null);
   const openRewind = useCallback((item?: string) => setRewindAt({ chat: draftKey, item }), [draftKey]);
   const openRewindList = useCallback(() => openRewind(), [openRewind]);
@@ -5498,7 +5498,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       )}
       {rewindAt?.chat === draftKey && rewindListOn && session && (
         <Suspense fallback={null}>
-          <RewindDialog
+          <RewindPicker
             key={rewindAt.item ?? "list"}
             mid={mid}
             sid={sid}
@@ -6614,7 +6614,6 @@ export const Header = memo(function Header({
   const reviews = useStore((s) => hubHas(s.features, REVIEW_FEATURE));
   const [sessionReviewItems, setSessionReviewItems] = useState<MenuItem[]>([]);
   const [importantItems, setImportantItems] = useState<MenuItem[]>([]);
-  const [rewindItems, setRewindItems] = useState<MenuItem[]>([]);
   // the comparison this Agent is a run of (#8916, kept in this browser): its module and words load after the first screen,
   // long before ⋯ opens; re-read with the header
   const [compareOf, setCompareOf] = useState<null | ((s: Session) => { id: string; label: string } | undefined)>(null);
@@ -6792,6 +6791,12 @@ export const Header = memo(function Header({
       id: CONVERSATION_ASK_ON_SIDE,
       menuKey: "side-chat",
       onSelect: () => { void openSideQuestion(session); },
+    });
+  }
+  if (onRewind) {
+    offeredHeaderActions.push({
+      id: CONVERSATION_REWIND_LIST,
+      onSelect: onRewind,
     });
   }
   if (canRename) {
@@ -7153,7 +7158,6 @@ export const Header = memo(function Header({
         ...(allowed.includes("stop") ? [{ key: "stop", label: t("chat-chatview.interrupt"), icon: "stop" as const, hint: "Esc", onSelect: onInterrupt }] : []),
         ...(feishu ? [{ key: "feishu", label: t("chat-chatview.open_in_lark"), icon: "external" as const, onSelect: () => openLink(feishu) }] : []),
         ...importantItems,
-        ...rewindItems,
         { key: "info", label: t("chat-chatview.session_info"), icon: "info", onSelect: () => setDialog("info") },
         // an Orca native chat's space is its Orca worktree, renamed there like a terminal's (#17053)
         ...(!assistant && session.space_id && !homeSession(session) && (!session.source_kind || orcaChatRenamesSpace(session)) ? [{ key: "space", label: t("chat-chatview.rename_space"), icon: "folder" as const, onSelect: () => setDialog("space") }] : []),
@@ -7248,11 +7252,6 @@ export const Header = memo(function Header({
       {menu.anchor && onImportantTurns && fixed.menu.has("important-turns") && (
         <Suspense fallback={null}>
           <TimelineHighlightsMenuItem onItem={setImportantItems} onOpen={onImportantTurns} />
-        </Suspense>
-      )}
-      {menu.anchor && onRewind && fixed.menu.has("rewind") && (
-        <Suspense fallback={null}>
-          <RewindMenuItem onItem={setRewindItems} onOpen={onRewind} />
         </Suspense>
       )}
       {menu.anchor && mainContextMenuOn && (

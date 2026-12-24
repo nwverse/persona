@@ -20,7 +20,7 @@
   "blocked_not_yours": "这段对话里只能回退你自己发的消息，可以选它之前的一条。",
   "blocked_state": "现在不行（{reason}）",
   "branch": "从这里分支到新对话",
-  "back": "返回列表",
+  "back": "选择其他轮次",
   "confirm_title": "回退到这之前？",
   "reading": "正在查看会移除哪些内容…",
   "point_turn": "对话会回到这条消息之前。",
@@ -45,7 +45,6 @@
   "stop_and_rewind": "停止并回退",
   "done": "对话已回退",
   "refused_action": "回退到这一轮之前",
-  "refused_more": "回退到更早…",
   "error_changed": "对话在此期间有变化，请重新查看。",
   "check_again": "重新查看"
 }

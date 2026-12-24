@@ -16,7 +16,7 @@ const AGENT_PRIMARY = ["open-tab", "back-to-chat", "stop", "seen", "rename", "au
 /** The top level's rows, More and the way out counted (#13396). */
 const AGENT_TOP_LIMIT = 7;
 const AGENT_SECTIONS: { heading: string; keys: string[] }[] = [
-  { heading: "agentmenus.section_conversation", keys: ["share", "search", "side-chat", "export", "clear", "important-turns", "rewind", "session-review", "session-review-with", "review-shares"] },
+  { heading: "agentmenus.section_conversation", keys: ["share", "search", "side-chat", "export", "clear", "important-turns", "session-review", "session-review-with", "review-shares"] },
   { heading: "agentmenus.section_view", keys: ["files", "git", "review", "preview", "background-activity", "sides", "space-agents", "compare", "feishu", "open-split", "open-spatial"] },
   { heading: "agentmenus.section_terminal", keys: ["terminal", "resume-terminal", "attach", "takeover", "takeover-continue"] },
   { heading: "agentmenus.section_organize", keys: ["auto-rename", "todo-detail", "relink-todo", "link-todo", "unlink-todo", "move-to-direction", "persona", "space", "mute", "mark-read"] },
@@ -216,7 +216,7 @@ export function groupAssistantMenu(items: MenuItem[], options?: AssistantMenuLay
   const back = take("main");
   const places = [
     ...share,
-    ...take("kb", "profile", "background-activity", "search", "important-turns", "rewind", CONVERSATION_TASKS, "sides",
+    ...take("kb", "profile", "background-activity", "search", "important-turns", CONVERSATION_TASKS, "sides",
       "files", "git", "review", "preview", "todo-detail", "relink-todo", "unlink-todo", "link-todo", "move-to-direction", "attach", "feishu"),
     ...take(...[...remaining.keys()].filter((key) => isHeaderPlacementID(key) || ASSISTANT_PLACES.has(key))),
     ...back,

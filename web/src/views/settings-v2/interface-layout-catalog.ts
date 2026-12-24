@@ -1030,6 +1030,13 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         defaultVisibility: "hidden",
       },
       {
+        id: "core/conversation.rewind-list",
+        titleKey: "settings-ui-layout.item_header_rewind",
+        descKey: "settings-ui-layout.item_header_rewind_desc",
+        icon: "undo",
+        defaultVisibility: "hidden",
+      },
+      {
         id: "core/conversation.chat-width",
         titleKey: "settings-ui-layout.item_header_chat_width",
         descKey: "settings-ui-layout.item_header_chat_width_desc",
@@ -1471,6 +1478,21 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     items: [
       { id: "core/conversation.checkpoint-fork-adopt", titleKey: "settings-ui-layout.item_checkpoint_adopt", descKey: "settings-ui-layout.item_checkpoint_adopt_desc", icon: "check", defaultVisibility: "hidden", releasedVisibility: "pinned" },
       { id: "core/conversation.checkpoint-fork-discard", titleKey: "settings-ui-layout.item_checkpoint_discard", descKey: "settings-ui-layout.item_checkpoint_discard_desc", icon: "x", defaultVisibility: "hidden", releasedVisibility: "pinned" },
+    ],
+  },
+  {
+    id: "core/conversation.rewind",
+    domain: "chat",
+    scene: "chat",
+    containerKind: "ordered_pinned",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_rewind",
+    descKey: "settings-ui-layout.slot_rewind_desc",
+    icon: "undo",
+    clients: ["web"],
+    variants: [],
+    items: [
+      { id: "core/conversation.rewind-turn", titleKey: "settings-ui-layout.item_rewind_turn", descKey: "settings-ui-layout.item_rewind_turn_desc", icon: "undo", defaultVisibility: "hidden" },
     ],
   },
   {

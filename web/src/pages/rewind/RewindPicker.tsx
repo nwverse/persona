@@ -1,16 +1,14 @@
-// "Rewind…" in a Persona conversation: the list of turns, newest first, and the confirmation that says what a rewind removes.
-// Opened from the chat's ⋯ menu (the list), a message's menu or a refused turn (straight at the confirmation). A chunk of its own.
+// Choosing where a Persona conversation goes back to: the list of turns, newest first, and the confirmation that says what a rewind
+// removes. "Rewind to here" and a refused turn open the confirmation, whose "Choose another turn" leads to the list. A chunk of its own.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
 import { activityOf, when, whenExact } from "../../lib/format";
 import { rewindBlockReasonText, turnsAfterMessage } from "../../lib/rewind-edit";
-import {
-  evaluateRewindPoint, previewRewind, readRewindTurns, rewindPointFailure, rewindTurns,
-  type RewindPoint, type RewindPointInput, type RewindPreview, type RewindTurn,
-} from "../../lib/rewind-points";
+import { evaluateRewindPoint, previewRewind, rewindPointFailure, type RewindPoint, type RewindPointInput, type RewindPreview } from "../../lib/rewind-points";
 import type { Item, Session } from "../../lib/types";
 import { Button, Dialog, Spinner } from "../../ui/atoms";
+import { readRewindTurns, rewindTurns, type RewindTurn } from "./turns";
 
 export interface RewindRequest {
   itemId: string;
@@ -49,7 +47,7 @@ function blockText(point: RewindPoint): string {
   }
 }
 
-export default function RewindDialog({ mid, sid, session, speaker, start, liveItems, onRewind, onFork, onClose }: {
+export default function RewindPicker({ mid, sid, session, speaker, start, liveItems, onRewind, onFork, onClose }: {
   mid: string;
   sid: string;
   session: Session;
@@ -63,9 +61,10 @@ export default function RewindDialog({ mid, sid, session, speaker, start, liveIt
   onClose: () => void;
 }) {
   const anyPoint = session.capabilities?.rewind_any_point === true;
-  const list = useTurnPages(mid, sid, !start);
+  const [listed, setListed] = useState(!start); // the list was asked for: its pages are read from then on
+  const list = useTurnPages(mid, sid, listed);
   // the list shows its own pages only: the chat behind it may hold more or fewer turns, and rows would come and go
-  const items = start ? liveItems : list.items;
+  const items = listed ? list.items : liveItems;
   const turns = useMemo(() => rewindTurns(items), [items]);
   const [point, setPoint] = useState<Point | null>(start ? { id: start } : null);
   const [running, setRunning] = useState(false);
@@ -90,8 +89,7 @@ export default function RewindDialog({ mid, sid, session, speaker, start, liveIt
   return (
     <Dialog open onClose={close} title={heading} width={520} footer={point ? (
       <>
-        {!start && <Button tone="quiet" disabled={running} onClick={() => { setPoint(null); setFailure(""); }}>{t("chat-rewind-list.back")}</Button>}
-        {start && <Button tone="quiet" disabled={running} onClick={close}>{t("common.cancel")}</Button>}
+        <Button tone="quiet" disabled={running} testId="rewind-choose" onClick={() => { setPoint(null); setFailure(""); setListed(true); }}>{t("chat-rewind-list.back")}</Button>
         {failed && anyPoint
           ? <Button tone="primary" onClick={() => { setFailure(""); setAttempt((n) => n + 1); }}>{t("chat-rewind-list.check_again")}</Button>
           : <Button tone="danger" busy={running} disabled={!ready} onClick={run} testId="rewind-confirm">{t(stop ? "chat-rewind-list.stop_and_rewind" : "chat-rewind-list.rewind")}</Button>}
@@ -133,7 +131,7 @@ interface TurnPages { items: Item[]; more: boolean; loading: boolean; error: str
 
 /** The conversation read page by page for the list, apart from the transcript behind it, which may fold or window its turns. */
 function useTurnPages(mid: string, sid: string, enabled: boolean): TurnPages {
-  const [state, setState] = useState<{ items: Item[]; before?: number; more: boolean; loading: boolean; error: string }>({ items: [], more: enabled, loading: false, error: "" });
+  const [state, setState] = useState<{ items: Item[]; before?: number; more: boolean; loading: boolean; error: string }>({ items: [], more: true, loading: false, error: "" });
   const ctl = useRef<AbortController | null>(null);
   const now = useRef(state);
   now.current = state;

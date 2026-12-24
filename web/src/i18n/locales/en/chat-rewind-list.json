@@ -20,7 +20,7 @@
   "blocked_not_yours": "Only your own messages can be rewound in this chat. Pick one before this.",
   "blocked_state": "Not right now ({reason})",
   "branch": "Branch to new chat from here",
-  "back": "Back to the list",
+  "back": "Choose another turn",
   "confirm_title": "Rewind to before this?",
   "reading": "Checking what this removes…",
   "point_turn": "The chat goes back to before this message.",
@@ -45,7 +45,6 @@
   "stop_and_rewind": "Stop and rewind",
   "done": "Chat rewound",
   "refused_action": "Rewind to before this turn",
-  "refused_more": "Go further back…",
   "error_changed": "The chat changed in the meantime. Check again.",
   "check_again": "Check again"
 }
