@@ -96,11 +96,11 @@
 
 ### rewind-any-point
 
-**Title:** Rewind a Persona conversation to any turn, reply or step · **Priority:** `P2` · **Kind:** `feature`
+**Title:** Rewind a Persona conversation to any turn or reply · **Priority:** `P2` · **Kind:** `feature`
 
 1. **Client changes** (`feature`):
    - Read capabilities.rewind_any_point and replay spec/fixtures/rewind-edit/rewind_points.json beside eligibility.json.
-   - Offer rewind on every turn, reply and tool step, with a preview before confirming and Stop and rewind on a running turn.
+   - Offer rewind on every turn and reply, with a preview before confirming, a new check when the conversation moves on meanwhile, and Stop and rewind on a running turn. (The server also takes a single tool step; no client offers one.)
    - Add the list of turns, and Rewind to before this turn under a refused turn, whose confirmation leads to the list.
 2. **Impact**: A conversation whose turns are refused can be brought back from any point, not only from a message the owner typed.
 3. **Rollout**: Clients without the change keep rewinding the owner's own messages of an idle conversation.

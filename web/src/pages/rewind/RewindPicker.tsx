@@ -6,6 +6,7 @@ import { errorText } from "../../lib/api";
 import { activityOf, when, whenExact } from "../../lib/format";
 import { rewindBlockReasonText, turnsAfterMessage } from "../../lib/rewind-edit";
 import { evaluateRewindPoint, previewRewind, rewindPointFailure, type RewindPoint, type RewindPointInput, type RewindPreview } from "../../lib/rewind-points";
+import { isUserInput } from "../../lib/turns";
 import type { Item, Session } from "../../lib/types";
 import { Button, Dialog, Spinner } from "../../ui/atoms";
 import { readRewindTurns, rewindTurns, type RewindTurn } from "./turns";
@@ -16,9 +17,13 @@ export interface RewindRequest {
   text: string;
   stop: boolean;
   anyPoint: boolean;
+  /** The transcript's token when what goes was counted: the rewind is refused once it is another one. */
+  history: string;
+  /** Without anyPoint: the messages it was counted in, which reach further back than the chat behind the dialog. */
+  items?: readonly Item[];
 }
 
-interface Point { id: string; turn?: RewindTurn }
+interface Point { id: string; turn?: RewindTurn; /** The chat when it was chosen (chatMark). */ mark: string }
 
 function pointInput(session: Session, turn: RewindTurn): RewindPointInput {
   return {
@@ -47,7 +52,7 @@ function blockText(point: RewindPoint): string {
   }
 }
 
-export default function RewindPicker({ mid, sid, session, speaker, start, liveItems, onRewind, onFork, onClose }: {
+export default function RewindPicker({ mid, sid, session, speaker, start, liveItems, history, onRewind, onFork, onClose }: {
   mid: string;
   sid: string;
   session: Session;
@@ -56,36 +61,52 @@ export default function RewindPicker({ mid, sid, session, speaker, start, liveIt
   /** Go straight to the confirmation of this item; without it, the list. */
   start?: string;
   liveItems: readonly Item[];
+  /** The chat's transcript token. */
+  history: string;
   onRewind: (request: RewindRequest) => Promise<void>;
   onFork?: (itemId: string) => void;
   onClose: () => void;
 }) {
   const anyPoint = session.capabilities?.rewind_any_point === true;
   const [listed, setListed] = useState(!start); // the list was asked for: its pages are read from then on
-  const list = useTurnPages(mid, sid, listed);
+  const [running, setRunning] = useState(false);
+  // Its own rewind moves the chat too: what was confirmed stands while it runs.
+  const current = chatMark(session, history, liveItems);
+  const held = useRef(current);
+  if (!running) held.current = current;
+  const mark = held.current;
+  const list = useTurnPages(mid, sid, listed, mark);
   // the list shows its own pages only: the chat behind it may hold more or fewer turns, and rows would come and go
   const items = listed ? list.items : liveItems;
   const turns = useMemo(() => rewindTurns(items), [items]);
-  const [point, setPoint] = useState<Point | null>(start ? { id: start } : null);
-  const [running, setRunning] = useState(false);
+  const [point, setPoint] = useState<Point | null>(start ? { id: start, mark } : null);
   const [failure, setFailure] = useState("");
   const [attempt, setAttempt] = useState(0);
-  const confirm = usePreview(mid, sid, point?.id, anyPoint, attempt);
+  const confirm = usePreview(mid, sid, point?.id, anyPoint, attempt, mark, history);
   const heading = point ? t("chat-rewind-list.confirm_title") : t("chat-rewind-list.title");
   const chosen = point && (point.turn ?? turnAt(turns, liveItems, point.id));
   const own = chosen && chosen.source === "you" && chosen.id.split("#")[0] === point.id.split("#")[0] ? chosen.text : "";
   const stop = Boolean(confirm.preview?.working);
-  const ready = anyPoint ? Boolean(confirm.preview) : Boolean(point);
+  // Without a preview the count is made here, over the list's pages once they are those of the chat as it is now.
+  const counted = !anyPoint && list.mark === mark && !list.loading;
+  const gone = Boolean(point) && counted && !list.items.some((it) => it.id === point!.id);
+  const ready = anyPoint ? Boolean(confirm.preview) : Boolean(point) && counted && !gone;
+  const sent = useRef(false); // a second press before the button turns busy
   const close = () => { if (!running) onClose(); };
   const run = () => {
-    if (!point || running || !ready) return;
+    if (!point || sent.current || !ready) return;
+    sent.current = true;
     setRunning(true);
     setFailure("");
     // the point the owner was shown, so what goes is exactly what the confirmation said
-    void onRewind({ itemId: confirm.preview?.target_item_id || point.id, text: confirm.preview?.moved ? "" : own, stop, anyPoint })
-      .then(onClose, (e: unknown) => { setFailure(e instanceof Error ? e.message : errorText(e)); setRunning(false); });
+    void onRewind({
+      itemId: confirm.preview?.target_item_id || point.id, text: confirm.preview?.moved ? "" : own, stop, anyPoint,
+      history: anyPoint ? confirm.history : list.history, items: anyPoint ? undefined : list.items,
+    }).then(onClose, (e: unknown) => { sent.current = false; setFailure(e instanceof Error ? e.message : errorText(e)); setRunning(false); });
   };
-  const failed = failure || confirm.error;
+  const choose = (turn: RewindTurn) => { setFailure(""); setPoint({ id: turn.id, turn, mark }); };
+  const checkAgain = () => { setFailure(""); if (anyPoint) setAttempt((n) => n + 1); else list.refresh(); };
+  const failed = failure || (anyPoint ? confirm.error : point ? list.error || (gone ? t("chat-rewind-list.error_changed") : "") : "");
   // The button that led from one step to the other goes with its step, and the focus with it: keep it in the dialog, for the keys.
   const body = useRef<HTMLDivElement>(null);
   const step = Boolean(point);
@@ -97,14 +118,14 @@ export default function RewindPicker({ mid, sid, session, speaker, start, liveIt
     <Dialog open onClose={close} title={heading} width={520} footer={point ? (
       <>
         <Button tone="quiet" disabled={running} testId="rewind-choose" onClick={() => { setPoint(null); setFailure(""); setListed(true); }}>{t("chat-rewind-list.back")}</Button>
-        {failed && anyPoint
-          ? <Button tone="primary" onClick={() => { setFailure(""); setAttempt((n) => n + 1); }}>{t("chat-rewind-list.check_again")}</Button>
+        {failed
+          ? <Button tone="primary" onClick={checkAgain}>{t("chat-rewind-list.check_again")}</Button>
           : <Button tone="danger" busy={running} disabled={!ready} onClick={run} testId="rewind-confirm">{t(stop ? "chat-rewind-list.stop_and_rewind" : "chat-rewind-list.rewind")}</Button>}
       </>
     ) : undefined}>
       <div ref={body} tabIndex={-1} className="outline-none">{point
-        ? <Confirmation point={point} chosen={chosen || undefined} items={items} liveItems={liveItems} turns={turns} preview={confirm.preview} loading={anyPoint && !confirm.preview && !failed} error={failed} anyPoint={anyPoint} speaker={speaker} />
-        : <TurnList session={session} turns={turns} list={list} onPick={(turn) => setPoint({ id: turn.id, turn })} onFork={onFork && ((id) => { onClose(); onFork(id); })} />}</div>
+        ? <Confirmation point={point} chosen={chosen || undefined} items={items} liveItems={liveItems} turns={turns} preview={confirm.preview} loading={!ready && !failed} error={failed} changed={mark !== point.mark} anyPoint={anyPoint} speaker={speaker} onWholeTurn={choose} />
+        : <TurnList session={session} turns={turns} list={list} onPick={choose} onFork={onFork && ((id) => { onClose(); onFork(id); })} />}</div>
     </Dialog>
   );
 }
@@ -119,55 +140,94 @@ function turnAt(turns: readonly RewindTurn[], liveItems: readonly Item[], id: st
   return seq === undefined ? undefined : all.findLast((turn) => turn.seq <= seq);
 }
 
-function usePreview(mid: string, sid: string, itemId: string | undefined, enabled: boolean, attempt: number) {
-  const [state, setState] = useState<{ key: string; preview?: RewindPreview; error?: string }>({ key: "" });
-  const key = `${itemId ?? ""}/${attempt}`;
+function usePreview(mid: string, sid: string, itemId: string | undefined, enabled: boolean, attempt: number, mark: string, history: string) {
+  const [state, setState] = useState<{ key: string; history: string; preview?: RewindPreview; error?: string }>({ key: "", history: "" });
+  const key = `${itemId ?? ""}/${attempt}/${mark}`;
+  const historyNow = useRef(history);
+  historyNow.current = history;
   useEffect(() => {
     if (!itemId || !enabled) return;
     const ctl = new AbortController();
+    const asked = historyNow.current; // what the rewind is held to: the chat as it was when this was asked
     previewRewind(mid, sid, itemId, ctl.signal).then(
-      (preview) => { if (!ctl.signal.aborted) setState({ key, preview }); },
-      (e: unknown) => { if (!ctl.signal.aborted) setState({ key, error: rewindPointFailure(e) }); },
+      (preview) => { if (!ctl.signal.aborted) setState({ key, history: asked, preview }); },
+      (e: unknown) => { if (!ctl.signal.aborted) setState({ key, history: asked, error: rewindPointFailure(e) }); },
     );
     return () => ctl.abort();
   }, [mid, sid, itemId, enabled, key]);
-  return state.key === key ? { preview: state.preview, error: state.error ?? "" } : { preview: undefined, error: "" };
+  return state.key === key ? { preview: state.preview, error: state.error ?? "", history: state.history } : { preview: undefined, error: "", history: "" };
 }
 
-interface TurnPages { items: Item[]; more: boolean; loading: boolean; error: string; loadOlder: () => void }
+/** What a confirmation was checked against: the transcript's token, whether a turn runs, what waits, and where the chat ends. The
+ *  token stays the same when a turn is only added, so the end is compared too. While a turn runs its own steps keep coming and
+ *  go with it, as the confirmation says: only a turn after it counts then. */
+function chatMark(session: Session, history: string, items: readonly Item[]): string {
+  const state = activityOf(session);
+  const running = state === "working" || state === "needs_you" || Boolean(session.starting);
+  const end = running ? items.findLast((it) => (isUserInput(it) || it.wake) && !it.queued && !it.withdrawn) : items.at(-1);
+  return [history, running ? "running" : "", session.queued?.length ?? 0, end?.id ?? ""].join("|");
+}
 
-/** The conversation read page by page for the list, apart from the transcript behind it, which may fold or window its turns. */
-function useTurnPages(mid: string, sid: string, enabled: boolean): TurnPages {
-  const [state, setState] = useState<{ items: Item[]; before?: number; more: boolean; loading: boolean; error: string }>({ items: [], more: true, loading: false, error: "" });
+interface TurnPages {
+  items: Item[]; more: boolean; loading: boolean; error: string;
+  /** The transcript token of the newest page, and what the chat was when it was read (chatMark). */
+  history: string; mark: string;
+  loadOlder: () => void;
+  /** Reads the newest page again; the older ones stay when they still belong to it. */
+  refresh: () => void;
+}
+
+/** The conversation read page by page for the list, apart from the transcript behind it, which may fold or window its turns. The
+ *  newest page is read again whenever the chat moves on (`mark`). */
+function useTurnPages(mid: string, sid: string, enabled: boolean, mark: string): TurnPages {
+  const [state, setState] = useState<{ items: Item[]; before?: number; more: boolean; loading: boolean; error: string; history: string; mark: string }>(
+    { items: [], more: true, loading: false, error: "", history: "", mark: "" });
   const ctl = useRef<AbortController | null>(null);
   const now = useRef(state);
   now.current = state;
-  const loadOlder = useCallback(() => {
+  const markNow = useRef(mark);
+  markNow.current = mark;
+  const read = useCallback((older: boolean) => {
     const cur = now.current;
-    if (!cur.more || ctl.current) return;
+    ctl.current?.abort();
     const own = new AbortController();
     ctl.current = own;
+    const asked = markNow.current;
     setState((s) => ({ ...s, loading: true, error: "" }));
-    readRewindTurns(mid, sid, cur.before, own.signal).then((page) => {
+    readRewindTurns(mid, sid, older ? cur.before : undefined, own.signal).then((page) => {
       if (own.signal.aborted) return;
       ctl.current = null;
-      const older = page.items ?? [];
-      const known = new Set(cur.items.map((it) => it.id));
-      const first = older[0]?.seq;
-      // a page that moves the cursor nowhere ends the list rather than asking for itself again
-      const moved = first !== undefined && (cur.before === undefined || first < cur.before);
-      setState((s) => ({ items: [...older.filter((it) => !known.has(it.id)), ...s.items], before: moved ? first : s.before, more: Boolean(page.has_more) && moved, loading: false, error: "" }));
+      const got = page.items ?? [];
+      const first = got[0]?.seq;
+      setState((s) => {
+        if (older) {
+          const known = new Set(s.items.map((it) => it.id));
+          // a page that moves the cursor nowhere ends the list rather than asking for itself again
+          const moved = first !== undefined && (s.before === undefined || first < s.before);
+          return { ...s, items: [...got.filter((it) => !known.has(it.id)), ...s.items], before: moved ? first : s.before, more: Boolean(page.has_more) && moved, loading: false };
+        }
+        // the older pages stay when the transcript is the same one and they still meet this page
+        const meets = s.items.length > 0 && first !== undefined && (page.history ?? "") === s.history && (s.items.at(-1)?.seq ?? -1) >= first;
+        return {
+          items: meets ? [...s.items.filter((it) => it.seq < first), ...got] : got, before: meets ? s.before : first, more: meets ? s.more : Boolean(page.has_more) && first !== undefined,
+          loading: false, error: "", history: page.history ?? "", mark: asked,
+        };
+      });
     }, (e: unknown) => {
       if (own.signal.aborted) return;
       ctl.current = null;
       setState((s) => ({ ...s, loading: false, error: errorText(e) }));
     });
   }, [mid, sid]);
+  const loadOlder = useCallback(() => {
+    if (!ctl.current && now.current.more) read(now.current.before !== undefined);
+  }, [read]);
+  const refresh = useCallback(() => read(false), [read]);
   useEffect(() => {
-    if (enabled) loadOlder();
+    if (enabled) refresh();
     return () => { ctl.current?.abort(); ctl.current = null; };
-  }, [enabled, loadOlder]);
-  return { items: state.items, more: state.more, loading: state.loading, error: state.error, loadOlder };
+  }, [enabled, refresh, mark]);
+  return { items: state.items, more: state.more, loading: state.loading, error: state.error, history: state.history, mark: state.mark, loadOlder, refresh };
 }
 
 function TurnList({ session, turns, list, onPick, onFork }: {
@@ -252,18 +312,22 @@ function TurnRow({ turn, point, onPick, onFork }: { turn: RewindTurn; point: Rew
     );
   }
   return (
-    <li data-rewind-row={turn.id} data-source={turn.source} data-blocked={point.block_reason} aria-disabled="true" className="flex min-w-0 flex-col gap-0.5 px-2 py-2">
+    <li data-rewind-row={turn.id} data-source={turn.source} data-blocked={point.block_reason} className="flex min-w-0 flex-col gap-0.5 px-2 py-2">
       <div className="flex min-w-0 flex-col gap-0.5 opacity-60">{body}</div>
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-label text-ink-2">
         <span>{point.block_reason === "before_compact" && !branchAt ? t("chat-rewind-list.blocked_before_compact_first") : blockText(point)}</span>
-        {branchAt && <Button size="sm" icon="branch" onClick={() => onFork?.(branchAt)}>{t("chat-rewind-list.branch")}</Button>}
+        {branchAt && <Button size="sm" icon="branch" className="min-h-11" aria-label={`${t("chat-rewind-list.branch")}: ${t("chat-rewind-list.row_label", { source, time: when(turn.ts), preview })}`} onClick={() => onFork?.(branchAt)}>{t("chat-rewind-list.branch")}</Button>}
       </div>
     </li>
   );
 }
 
-function Confirmation({ point, chosen, items, liveItems, turns, preview, loading, error, anyPoint, speaker }: {
+function Confirmation({ point, chosen, items, liveItems, turns, preview, loading, error, changed, anyPoint, speaker, onWholeTurn }: {
   speaker: string;
+  /** The chat moved on after the point was chosen: what is said was checked again. */
+  changed: boolean;
+  /** Goes back to before the message that started the turn instead of a reply in it. */
+  onWholeTurn: (turn: RewindTurn) => void;
   point: Point;
   chosen?: RewindTurn;
   items: readonly Item[];
@@ -281,9 +345,9 @@ function Confirmation({ point, chosen, items, liveItems, turns, preview, loading
   const words = reply ? (cut?.text || cut?.tool_name || "").replace(/\s+/g, " ").trim().slice(0, 200) : cutTurn?.preview;
   const older = useMemo(() => {
     if (anyPoint) return undefined;
-    const after = turnsAfterMessage(liveItems, point.id);
+    const after = turnsAfterMessage(items, point.id);
     return after.turnsAfter + after.backgroundTurnsAfter + 1;
-  }, [anyPoint, liveItems, point.id]);
+  }, [anyPoint, items, point.id]);
   const count = preview?.turns ?? older ?? 0;
   const removes = preview?.mid_turn
     ? count > 0 ? t("chat-rewind-list.removes_rest", { count }) : t("chat-rewind-list.removes_rest_only")
@@ -298,6 +362,7 @@ function Confirmation({ point, chosen, items, liveItems, turns, preview, loading
       {error && <p role="alert" className="text-red">{error}</p>}
       {!loading && !error && (
         <>
+          {changed && <p role="status" data-rewind-changed>{t("chat-rewind-list.changed")}</p>}
           <p>{t(preview?.moved ? "chat-rewind-list.point_moved" : reply ? "chat-rewind-list.point_reply" : "chat-rewind-list.point_turn")}</p>
           <div className="flex min-w-0 flex-col gap-0.5 rounded-control bg-field px-3 py-2" data-rewind-point={cutId}>
             <span className="flex min-w-0 items-baseline gap-2 text-label text-ink-2">
@@ -306,6 +371,11 @@ function Confirmation({ point, chosen, items, liveItems, turns, preview, loading
             </span>
             <span className="line-clamp-2 [overflow-wrap:anywhere]">{words || t("chat-rewind-list.attachment_only")}</span>
           </div>
+          {reply && cutTurn && (
+            <Button size="sm" icon="undo" testId="rewind-whole-turn" className="min-h-11 max-w-full self-start" onClick={() => onWholeTurn(cutTurn)}>
+              <span className="truncate">{t("chat-rewind-list.whole_turn", { source: t(`chat-rewind-list.source_${cutTurn.source}`) })}</span>
+            </Button>
+          )}
           <ul className="flex list-disc flex-col gap-1.5 ps-5 text-ink-2">
             <li data-rewind-count={count}>{removes}{preview?.first_message ? ` ${t("chat-rewind-list.first_message")}` : ""}</li>
             {delivered.length > 0 && <li data-rewind-delivered>{[...delivered, t("chat-rewind-list.not_sent_again")].join(" ")}</li>}

@@ -1,18 +1,16 @@
-// "Rewind to here" outside a message's own menu: on a message Persona drew without one (task supervision, a relayed message, a
-// schedule) once it is turned on in Interface Layout, where the conversation can be rewound to any point.
-import { useMemo } from "react";
+// "Rewind to here" on a message Persona drew without a menu (task supervision, a relayed message, a schedule), where the conversation
+// can be rewound to any point. Off until it is turned on in Interface Layout: the chat works that out once for all its messages
+// (`rewind.onMessages`), and none of them mounts this until then.
 import { t } from "../../i18n";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { Button } from "../../ui/atoms";
-import { NARROW_QUERY, useMedia } from "../../ui/overlay";
 import { useChatActions } from "./chat-actions";
 import { projectRewind, REWIND_TURN } from "./rewind-placements";
 
 export function RewindHere({ itemId }: { itemId?: string }) {
-  const open = useChatActions()?.rewind?.open;
-  const publicPlacements = usePublicUIPlacements();
-  const narrow = useMedia(NARROW_QUERY);
-  const placement = useMemo(() => projectRewind(publicPlacements, narrow ? "compact" : "regular"), [publicPlacements, narrow]);
+  const rewind = useChatActions()?.rewind;
+  const placement = projectRewind(usePublicUIPlacements(), rewind?.onMessages ?? "regular");
+  const open = rewind?.open;
   if (!open || !itemId || itemId.startsWith("line") || !itemId.includes("#")) return null;
   return (
     <>

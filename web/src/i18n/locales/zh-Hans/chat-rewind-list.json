@@ -23,6 +23,8 @@
   "back": "选择其他轮次",
   "confirm_title": "回退到这之前？",
   "reading": "正在查看会移除哪些内容…",
+  "changed": "打开期间对话有变化，已经重新核对。",
+  "whole_turn": "回退整轮（{source}）",
   "point_turn": "对话会回到这条消息之前。",
   "point_reply": "对话会回到这条回复之前。",
   "point_moved": "这一处不能直接截断，所以会再往前一点，回到下面这处之前。",

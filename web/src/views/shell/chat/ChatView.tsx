@@ -189,6 +189,7 @@ import { statusWords } from "../../chat/running-status-words";
 import { TurnStatusCapsule } from "../../chat/TurnStatusCapsule";
 import { useAssistantTokenSpeed } from "../../../lib/assistant-token-speed";
 import { latestPlan, usePlanClosed, usePlanOutOfView, withSessionPlan } from "../../chat/latest-plan";
+import { projectRewind } from "../../chat/rewind-placements";
 import { ApprovalHostChat, ChatContext, collaborationRolesEnabled, LiveClockContext, type ChatContextValue } from "../../chat/chat-context";
 import { addFreshWords, resetFreshWords } from "../../chat/fresh-words";
 import { activeBackgroundCommands, backgroundCount, backgroundLine, backgroundWaitLine, heldBackgroundCommands, workflowAgentFor, workflowCalls, workflowCallsKey } from "../../../lib/workflow-reads";
@@ -1384,6 +1385,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const openRewindList = useCallback(() => openRewind(), [openRewind]);
   const rewindListOn = isAssistantChat && canRewind && !viewingHistory;
   const openRewindAt = rewindListOn && session?.capabilities?.rewind_any_point === true ? openRewind : undefined;
+  const rewindForm = narrowPage ? "compact" : "regular";
+  const rewindOnMessages = openRewindAt && projectRewind(publicPlacements, rewindForm).showTurn ? rewindForm : undefined;
   const composerLockedByHistory = Boolean(reCtl?.composerLocked);
   const editingLast = Boolean(reCtl?.editingSubmitting);
   const startInPlaceEdit = useCallback((msg: UserMessage, editText?: string) => {
@@ -1447,6 +1450,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     editInPlace: editInPlaceCap,
     assistant: isAssistantChat,
     open: openRewindAt,
+    onMessages: rewindOnMessages,
     run: (messageId, text, restore) => openRewindAt ? Promise.resolve(openRewindAt(messageId))
       : new Promise<void>((resolve, reject) => dispatchReIntent({ kind: "rewind_to", messageId, text, restore, resolve, reject })),
     checkpointFork: (turn: number) => {
@@ -1462,7 +1466,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         (e: unknown) => toast(errorText(e), "error"),
       );
     },
-  } : undefined), [canRewind, openRewindAt, detached, viewingHistory, rewindLive, rewindCode, editInPlaceCap, isAssistantChat, dispatchReIntent, mid, sid, session?.manager, mainCache?.manager, assistant]);
+  } : undefined), [canRewind, openRewindAt, rewindOnMessages, detached, viewingHistory, rewindLive, rewindCode, editInPlaceCap, isAssistantChat, dispatchReIntent, mid, sid, session?.manager, mainCache?.manager, assistant]);
   const actions = useMemo<ChatActions>(
     () => ({
       draftKey,
@@ -5508,9 +5512,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             speaker={persona.name}
             start={rewindAt.item}
             liveItems={live.items}
+            history={live.history ?? ""}
             onRewind={(r) => new Promise<void>((resolve, reject) => dispatchReIntent(r.anyPoint
-              ? { kind: "rewind_point", itemId: r.itemId, text: r.text, stop: r.stop, resolve, reject }
-              : { kind: "rewind_to", messageId: r.itemId, text: r.text, restore: "conversation", resolve, reject }))}
+              ? { kind: "rewind_point", itemId: r.itemId, text: r.text, stop: r.stop, history: r.history, resolve, reject }
+              : { kind: "rewind_to", messageId: r.itemId, text: r.text, restore: "conversation", items: r.items, history: r.history, resolve, reject }))}
             onFork={actions.fork}
             onClose={() => setRewindAt(null)}
           />

@@ -38,8 +38,10 @@ export type RewindEditIntent =
   | { kind: "edit"; msg: UserMessage; editText?: string }
   | { kind: "edit_last" }
   | { kind: "open_branch"; ref: BranchRef; resolve?: (ok: boolean) => void }
-  | { kind: "rewind_point"; itemId: string; text: string; stop: boolean; resolve: () => void; reject: (err: unknown) => void }
-  | { kind: "rewind_to"; messageId: string; text: string; restore: RewindRestore; resolve: () => void; reject: (err: unknown) => void };
+  | { kind: "rewind_point"; itemId: string; text: string; stop: boolean; /** The token the confirmation was checked against. */ history?: string; resolve: () => void; reject: (err: unknown) => void }
+  | { kind: "rewind_to"; messageId: string; text: string; restore: RewindRestore;
+    /** From the list of turns: the messages the target was counted in, and their token. Else the chat as it is. */
+    items?: readonly Item[]; history?: string; resolve: () => void; reject: (err: unknown) => void };
 
 export type DeliverWithMeta = (
   out: Outgoing,
@@ -465,7 +467,7 @@ export default function RewindEditController({
         void openBranch({ group_id: intent.ref.group_id, branch_id: intent.ref.branch_id }).then((ok) => intent.resolve?.(ok));
         break;
       case "rewind_point":
-        void import("../../lib/rewind-points").then((m) => m.rewindToPoint(mid, sid, intent.itemId, { stop: intent.stop, history: historyRef.current || undefined })).then((res) => {
+        void import("../../lib/rewind-points").then((m) => m.rewindToPoint(mid, sid, intent.itemId, { stop: intent.stop, history: intent.history || undefined })).then((res) => {
           if (chatKeyRef.current === draftKey) {
             // what went leaves the screen now, not when the rewritten transcript arrives
             const cut = itemsRef.current.find((it) => it.id === intent.itemId);
@@ -473,9 +475,9 @@ export default function RewindEditController({
             if (res.branch_id) setPendingSync({ key: draftKey, kind: "tail", branchId: res.branch_id });
             else liveRefreshRef.current?.();
           }
+          toast(t("chat-rewind-list.done"), "ok");
           // `prompt` is there only when the message was the owner's own
           if (res.prompt && intent.text.trim()) sendDraft(draftKey, { type: "replace", text: intent.text });
-          toast(t("chat-rewind-list.done"), "ok");
           intent.resolve();
         }).catch(intent.reject);
         break;
@@ -484,14 +486,14 @@ export default function RewindEditController({
           mid,
           sid,
           draftKey,
-          items: itemsRef.current,
+          items: intent.items ?? itemsRef.current,
           messageId: intent.messageId,
           text: intent.text,
           restore: intent.restore,
           declared: rewindDeclared,
           assistant,
           allowImageOnly: editInPlaceCap,
-          expectedHistory: historyRef.current || undefined,
+          expectedHistory: (intent.history ?? historyRef.current) || undefined,
         }).then((res) => {
           if (chatKeyRef.current === draftKey && res.branch_id) {
             setPendingSync({ key: draftKey, kind: "tail", branchId: res.branch_id });

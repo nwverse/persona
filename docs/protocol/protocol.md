@@ -5885,6 +5885,8 @@ Claude Code Assistant conversations with `capabilities.rewind_any_point: true`. 
   after the rewind, in order; one that had started is not sent again. In a logical conversation, inputs that only wait
   (`queued`) stay behind the rewind, while one that is on its way or may have arrived (`sending`, `in_doubt`) still answers `rewind_busy`.
 - `prompt` in the answer is empty unless the target is the owner's own message; clients put nothing in the composer then.
+- `expected_history` is the transcript's token when the preview was asked for. It changes when the transcript is rewritten, not when a
+  turn is only added, so a client that shows a confirmation also compares where the conversation ends and asks for the preview again.
 
 **Where the conversation is cut** (`transcript/rewind_point.go`; measured on Claude Code 2.1.353): only where a model message starts, after a
 user line whose tool results are complete. A tool call or its result moves to the start of the model message that made the call, and

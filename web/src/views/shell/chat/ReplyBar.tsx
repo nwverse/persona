@@ -216,6 +216,8 @@ export function rewindActions(
     checkpointKey?: string;
     checkpointFork?: (turn: number) => void;
     run: Rewind["run"];
+    /** The conversation goes back to any point: the row opens the confirmation itself, which has the one choice there is. */
+    open?: Rewind["open"];
   } | undefined,
 ): Action[] {
   if (!messageId || !rewind || (!text.trim() && !rewind.allowImageOnly)) return [];
@@ -271,8 +273,8 @@ export function rewindActions(
       icon: "undo",
       hint: blockText || undefined,
       disabled: Boolean(blockText),
-      onSelect: () => {},
-      children: [
+      onSelect: rewind.open ? go("conversation") : () => {},
+      children: rewind.open ? undefined : [
         // restores the conversation from the rewind submenu
         {
           key: "rewind-conversation",
@@ -572,7 +574,7 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
         allowImageOnly: Boolean(rewind.open || (imageOnly && rewind.editInPlace)),
         checkpoint: messageId && chat?.draftKey ? checkpointInSession(chat.draftKey, messageId) : null,
         checkpointsUnreadable: Boolean(chat?.draftKey && checkpointsUnreadable(chat.draftKey)),
-        checkpointKey: chat?.draftKey, checkpointFork: rewind.checkpointFork, run: rewind.run,
+        checkpointKey: chat?.draftKey, checkpointFork: rewind.checkpointFork, run: rewind.run, open: rewind.open,
       },
     )[0];
     const rewindChildPlacement = (key: string): MessageFooterEntryID | undefined =>
@@ -588,7 +590,7 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
       .sort((a, b) => (orderIndex.get(rewindChildPlacement(a.key)!) ?? 0) - (orderIndex.get(rewindChildPlacement(b.key)!) ?? 0));
     const rewindSubmenu: Action | undefined = rewindBase && rewindChildren.length > 0
       ? { ...rewindBase, children: rewindChildren }
-      : undefined;
+      : rewind?.open && orderIndex.has("core/message.rewind-conversation") ? rewindBase : undefined;
     const selectAdopted = placements.adopted.has("core/message.select-text");
     const managedOrdered: Action[] = [];
     let rewindEmitted = false;
@@ -628,7 +630,7 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
       ...rewindActions(rewindId, rewindText, rewind && { block: rewindBlock, code: rewind.code, assistant: rewind.assistant ?? chat?.assistant, allowImageOnly: Boolean(rewind.open || (imageOnly && rewind.editInPlace)),
         checkpoint: messageId && chat?.draftKey ? checkpointInSession(chat.draftKey, messageId) : null,
         checkpointsUnreadable: Boolean(chat?.draftKey && checkpointsUnreadable(chat.draftKey)),
-        checkpointKey: chat?.draftKey, checkpointFork: rewind.checkpointFork, run: rewind.run }),
+        checkpointKey: chat?.draftKey, checkpointFork: rewind.checkpointFork, run: rewind.run, open: rewind.open }),
       ...saveActions,
       ...delActions,
     ];

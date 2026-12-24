@@ -23,6 +23,8 @@
   "back": "Choose another turn",
   "confirm_title": "Rewind to before this?",
   "reading": "Checking what this removes…",
+  "changed": "The chat changed while this was open, so it was checked again.",
+  "whole_turn": "Rewind the whole turn ({source})",
   "point_turn": "The chat goes back to before this message.",
   "point_reply": "The chat goes back to before this reply.",
   "point_moved": "This exact point can't be cut, so the chat goes back a little further, to before this.",

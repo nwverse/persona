@@ -696,7 +696,7 @@ export const SegmentView = memo(function SegmentView({
   // short-lived owner. Reserve its collapsed height until the permanent row takes over.
   const mounted = !preparingWindow || !internalReview || live;
   const [reviewOpen, setReviewOpen] = useExpanded(`${scope}review:${seg.id}`);
-  const rewindsAnywhere = Boolean(useChatActions()?.rewind?.open);
+  const rewindsHere = Boolean(useChatActions()?.rewind?.onMessages);
   useReveal(scope, internalReview ? revealIds : [], () => {
     if (reviewOpen) return;
     setReviewOpen(true);
@@ -713,7 +713,7 @@ export const SegmentView = memo(function SegmentView({
   const automated = seg.user && (seg.user.source || seg.user.injected || seg.user.from || isLoopTick(seg.user));
   const inside = seg.user?.promotedRelay || Boolean(collaborationRoles && seg.user?.source?.kind === "supervision" && !seg.user.compactAutomated);
   const corner = !inside && !trace;
-  const rewindHere = rewindsAnywhere && automated && !approvalResult
+  const rewindHere = rewindsHere && automated && !approvalResult
     ? <Suspense fallback={null}><RewindSlot itemId={seg.user?.id} corner={corner} /></Suspense> : null;
   const rewindable = (message: ReactNode) => (rewindHere && corner ? <div className="group/rewind relative min-w-0">{message}{rewindHere}</div> : message);
   const segmentBody = (

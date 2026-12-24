@@ -72,12 +72,16 @@ describe("the message menu's Rewind to here", () => {
     expect(rewindTarget(undefined, undefined, "a1#0")).toBeUndefined();
   });
 
-  it("opens the confirmation from the row every message already has", async () => {
-    const [row] = rewindActions("a1#0", "", { block: "", assistant: true, allowImageOnly: true, run: async (id) => open(id) });
+  it("opens the confirmation at once: one row, no submenu with a single choice", async () => {
+    const [row, ...rest] = rewindActions("a1#0", "", { block: "", assistant: true, allowImageOnly: true, run: async (id) => open(id), open });
     expect(row).toMatchObject({ key: "rewind", label: t("rewind.menu"), disabled: false });
-    const [only, ...rest] = row.children as { key: string; onSelect: () => unknown }[];
-    expect([only.key, rest]).toEqual(["rewind-conversation", []]);
-    await only.onSelect();
+    expect([row.children, rest]).toEqual([undefined, []]);
+    await row.onSelect();
     expect(opened).toEqual(["a1#0"]);
+  });
+
+  it("keeps the choices where only the owner's messages can be rewound", () => {
+    const [row] = rewindActions("u1#0", "words", { block: "", run: async () => {} });
+    expect((row.children as { key: string }[]).map((c) => c.key)).toEqual(["rewind-conversation", "rewind-code"]);
   });
 });

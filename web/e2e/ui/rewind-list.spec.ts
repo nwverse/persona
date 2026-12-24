@@ -33,21 +33,35 @@ const REFUSED: Row[] = [
   { id: "badA#0", seq: 51, role: "assistant", kind: "text", is_error: true, ts: at(51), text: "API Error: The model can't help with this. Start a new session to continue.\n\nMessage ID: msg_1" },
 ];
 
-interface Hub { posts: Record<string, unknown>[]; pages: string[] }
+interface Hub {
+  posts: Record<string, unknown>[]; pages: string[];
+  /** The conversation after its pages: turns that came later, and the transcript's token. */
+  added: Row[]; history: string;
+  send?: (message: Record<string, unknown>) => void;
+}
 
-function hubFor({ capabilities = {}, session = {}, refused = false, preview = {} }: {
+function hubFor({ capabilities = {}, session = {}, refused = false, preview = {}, latest: recent = LATEST, earlier = EARLIER }: {
+  latest?: Row[]; earlier?: Row[];
   capabilities?: Record<string, unknown>; session?: Record<string, unknown>; refused?: boolean; preview?: Record<string, unknown>;
 }) {
-  const state: Hub = { posts: [], pages: [] };
+  const state: Hub = { posts: [], pages: [], added: [], history: "h1" };
   const row = {
     ...MAIN_SESSION, agent: "claude", can_fork: true, ...session,
     capabilities: { read: true, send: true, interrupt: true, approve: true, rewind: true, rewind_code: false, edit_in_place: true, rewind_any_point: true, ...capabilities },
   };
   let gone: string | undefined;
   const latest = () => {
-    const all = refused ? [...LATEST, ...REFUSED] : LATEST;
+    const all = [...recent, ...(refused ? REFUSED : []), ...state.added];
     const cut = gone ? all.findIndex((it) => it.id === gone) : -1;
     return cut < 0 ? all : all.slice(0, cut);
+  };
+  // What the server says goes: the turns that start at the target or after it, and the rest of the turn a reply is in.
+  const previewOf = (target: string) => {
+    const all = latest();
+    const going = all.slice(all.findIndex((it) => it.id === target));
+    const started = going.filter((it) => it.role === "user");
+    const by = (kind: string) => started.filter((it) => (it.source as { kind?: string } | undefined)?.kind === kind).length || undefined;
+    return { target_item_id: target, mid_turn: going[0].role === "assistant" || undefined, turns: started.length, supervision: by("supervision"), relayed: by("conversation") };
   };
   const items = `/sessions/${MACHINE.id}/${MAIN_ID}`;
   const api = ({ path, method, body, search }: { path: string; method: string; body: unknown; search: string }) => {
@@ -58,21 +72,30 @@ function hubFor({ capabilities = {}, session = {}, refused = false, preview = {}
     if (path === `${items}/items`) {
       const query = new URLSearchParams(search);
       if (query.get("turns") === "20") state.pages.push(search);
-      if (query.get("user_inputs")) return { body: { total: 0, inputs: [], history: gone ? "h2" : "h1" } };
+      if (query.get("user_inputs")) return { body: { total: 0, inputs: [], history: gone ? "h2" : state.history } };
       return query.get("before_seq")
-        ? { body: { items: EARLIER, has_more: false, history: gone ? "h2" : "h1", from_seq: 0, to_seq: 9 } }
-        : { body: { items: latest(), has_more: true, history: gone ? "h2" : "h1", from_seq: 8, to_seq: 52 } };
+        ? { body: { items: earlier, has_more: false, history: gone ? "h2" : state.history, from_seq: 0, to_seq: (recent[0]?.seq ?? 1) - 1 } }
+        : { body: { items: latest(), has_more: true, history: gone ? "h2" : state.history, from_seq: recent[0]?.seq ?? 0, to_seq: latest().at(-1)?.seq ?? 0 } };
     }
     if (path === `${items}/rewind` && method === "POST") {
       const b = body as Record<string, unknown>;
       state.posts.push(b);
-      if (b.restore === "preview") return { body: { target_item_id: b.target_item_id, turns: 1, ...preview } };
+      if (b.restore === "preview") return { body: { ...previewOf(String(b.target_item_id)), ...preview } };
       gone = String(b.target_item_id);
       return { body: { prompt: "", restore: "conversation", code_restored: false, input_cleared: true, history: "h2" } };
     }
     return undefined;
   };
-  return { state, api };
+  const onSocketMessage = (message: Record<string, unknown>, send: (m: Record<string, unknown>) => void) => { if (message.type === "subscribe") state.send = send; };
+  /** A turn arrives while the page is open: `history` other than now when the transcript was rewritten, not only added to. */
+  const arrive = (rows: Row[], history = state.history) => {
+    const rewritten = history !== state.history;
+    state.added.push(...rows);
+    state.history = history;
+    const items = rewritten ? latest() : rows;
+    state.send?.({ type: "items", machine_id: MACHINE.id, session_id: MAIN_ID, items, from_seq: items[0].seq, to_seq: items.at(-1)!.seq, ...(rewritten ? { history, has_more: false } : {}) });
+  };
+  return { state, api, onSocketMessage, arrive };
 }
 
 async function shot(page: Page, name: string) {
@@ -97,8 +120,7 @@ const ON = { features: ["ui_placements_v1", "ui_placements_entry_presentation_v1
 /** "Rewind to here" in a message's own menu, as it is before anything is turned on. */
 async function rewindTo(page: Page, words: string) {
   await page.getByText(words).click({ button: "right" });
-  await page.getByRole("menuitem", { name: "Rewind to here", exact: true }).click();
-  await page.getByRole("menuitem", { name: /^Conversation only/ }).click();
+  await page.getByRole("menuitem", { name: "Rewind to here", exact: true }).click(); // straight to the confirmation, no submenu
 }
 
 async function openList(page: Page) {
@@ -176,6 +198,75 @@ for (const v of [
     // the cause may be an earlier turn: the confirmation leads further back
     await page.getByTestId("rewind-choose").click();
     await expect(page.locator("[data-rewind-row]").first()).toBeVisible();
+  });
+}
+
+for (const v of [{ mode: "desktop", viewport: DESKTOP }, { mode: "phone-390", viewport: PHONE }] as const) {
+  test(`by default a supervision turn goes in four steps, from its reply, ${v.mode}`, async ({ openApp }) => {
+    const { state, api } = hubFor({ preview: {} });
+    const page = await openApp({ viewport: v.viewport, api });
+    await page.getByText("I checked the first one and sent it back.").click({ button: "right" }); // 1
+    await expect(page.getByRole("menuitem", { name: "Rewind to here", exact: true })).toBeVisible();
+    await shot(page, `supervision-reply-menu-${v.mode}`);
+    await page.getByRole("menuitem", { name: "Rewind to here", exact: true }).click(); // 2
+    await expect(page.getByTestId("rewind-whole-turn")).toHaveText("Rewind the whole turn (Task supervision)");
+    await shot(page, `supervision-reply-confirm-${v.mode}`);
+    await page.getByTestId("rewind-whole-turn").click(); // 3
+    await expect(page.locator("[data-rewind-point]")).toHaveAttribute("data-rewind-point", "sup#0");
+    await shot(page, `supervision-whole-turn-${v.mode}`);
+    await page.getByTestId("rewind-confirm").click(); // 4
+    await expect.poll(() => state.posts.at(-1)).toMatchObject({ target_item_id: "sup#0", restore: "conversation" });
+  });
+
+  test(`turned on, a supervision message has Rewind to here itself, ${v.mode}`, async ({ openApp }) => {
+    const { state, api } = hubFor({});
+    const page = await openApp({ viewport: v.viewport, api, ...ON });
+    const message = page.locator('[data-items~="sup#0"]').first();
+    await message.hover();
+    await shot(page, `supervision-message-turned-on-${v.mode}`);
+    await page.locator(".group\\/rewind", { has: message }).getByTestId("rewind-here").click(); // 1
+    await page.getByTestId("rewind-confirm").click(); // 2
+    await expect.poll(() => state.posts.at(-1)).toMatchObject({ target_item_id: "sup#0", restore: "conversation" });
+  });
+}
+
+for (const rewritten of [false, true]) {
+  test(`a turn that comes while the confirmation is open is shown before it can go, ${rewritten ? "transcript rewritten" : "only added"}`, async ({ openApp }) => {
+    const { state, api, onSocketMessage, arrive } = hubFor({});
+    const page = await openApp({ viewport: DESKTOP, api, onSocketMessage });
+    await rewindTo(page, "Book the second hotel, please.");
+    const count = page.locator("[data-rewind-count]");
+    await expect(count).toHaveText("Removes 1 turn, this one included.");
+    await expect(page.locator("[data-rewind-changed]")).toHaveCount(0);
+    arrive(turn(50, "late", "One more task needs a look.", "Handed on.", { source: SUPERVISED }), rewritten ? "h1b" : undefined);
+    await expect(count).toHaveText("Removes 2 turns, this one included.");
+    await expect(page.locator("[data-rewind-changed]")).toHaveText("The chat changed while this was open, so it was checked again.");
+    if (!rewritten) await shot(page, "chat-changed-desktop-light");
+    await page.getByTestId("rewind-confirm").click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    expect(state.posts.map((p) => [p.restore, p.expected_history])).toEqual([["preview", undefined], ["preview", undefined], ["conversation", rewritten ? "h1b" : "h1"]]);
+  });
+}
+
+for (const agent of ["codex", "agy"]) {
+  test(`an earlier page's own message is counted and rewound right without the capability, ${agent}`, async ({ openApp }) => {
+    const recent = Array.from({ length: 25 }, (_, i) => turn(2 * i + 21, `new${i}`, `Recent message ${i}, long enough to fill the height of the window with the others.`, `Recent reply ${i}, also with enough words to need some room of its own.`, i % 2 ? { source: SUPERVISED } : {})).flat();
+    const early = Array.from({ length: 5 }, (_, i) => turn(2 * i + 1, `old${i}`, `Early message ${i}`, `Early reply ${i}`)).flat();
+    const { state, api } = hubFor({ session: { agent, can_fork: false }, capabilities: { rewind_any_point: undefined }, latest: recent, earlier: early });
+    const page = await openApp({ viewport: DESKTOP, api, ...ON });
+    await expect(page.getByText("Recent reply 24,")).toBeVisible();
+    await expect(page.getByText("Early message 2")).toHaveCount(0); // the chat itself has not loaded it
+    await openListFromHeader(page);
+    const row = page.locator('[data-rewind-row="old2#0"] button');
+    await expect.poll(async () => {
+      await page.locator("[data-rewind-list]").evaluate((el) => { el.scrollTop = el.scrollHeight; });
+      return row.count();
+    }).toBe(1);
+    await row.click();
+    await expect(page.locator("[data-rewind-count]")).toHaveText("Removes 28 turns, this one included.");
+    await page.getByTestId("rewind-confirm").click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    expect(state.posts).toMatchObject([{ target_item_id: "old2#0", prompt: "Early message 2", occurrence: 1, prompts_after: 27, expected_history: "h1" }]);
   });
 }
 
