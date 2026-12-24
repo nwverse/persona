@@ -207,10 +207,11 @@ nonisolated enum SDKEnvelope {
     /// is the system's (the keyboard's haptic patterns, text services' settings, input profiles: about two thirds of the
     /// iPhone's spans, 2026-12-23), or a document the user picked in Files (iCloud Drive or another app's provider), and
     /// its span is not sent; the app's own stay. Only path prefixes are compared, off the main thread (`EnvelopeProtocol`),
-    /// with `/private` dropped from both sides as the system may name either. An update moves the app's container and
-    /// bundle to a new UUID while envelopes written before it are still waiting to go, so those two match their kind of
-    /// container with any UUID (only the app's sandbox is readable there); the App Group's keeps its UUID across updates
-    /// and is matched exactly, as the system's own groups sit beside it.
+    /// with `/private` dropped from both sides as the system may name either. An update can move the app's bundle to a
+    /// new UUID while envelopes written before it are still waiting to go, so the bundle matches any UUID in its place
+    /// followed by the app's own bundle name. The container and the App Group's are matched exactly: a document the user
+    /// picks from another app's folder is read where it is, in that app's container beside ours, and the system's own
+    /// groups sit beside the App Group's.
     struct OwnFiles: Sendable {
         /// A root: the text before its container's UUID and after it (`/`, or `/Persona.app/` for the bundle), or a
         /// plain prefix (`tail` nil).
@@ -246,7 +247,7 @@ nonisolated enum SDKEnvelope {
                let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: name) {
                 group.append(url.path)
             }
-            return OwnFiles(roots: group, anyUUID: [NSHomeDirectory(), Bundle.main.bundlePath])
+            return OwnFiles(roots: [NSHomeDirectory()] + group, anyUUID: [Bundle.main.bundlePath])
         }()
 
         static func plain(_ path: String) -> String { path.hasPrefix("/private/") ? String(path.dropFirst(8)) : path }
