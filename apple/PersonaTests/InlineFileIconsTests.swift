@@ -83,14 +83,21 @@ struct InlineFileIconsTests {
         v.layoutIfNeeded()
         let line = "看 \(PathMarkdown.mark)a.md 里", length = line.utf16.count
         #expect(v.text.hasPrefix(line))
-        func range(_ to: Int) throws -> UITextRange {
-            let end = try #require(v.position(from: v.beginningOfDocument, offset: to))
-            return try #require(v.textRange(from: v.beginningOfDocument, to: end))
+        func range(_ from: Int, _ to: Int) throws -> UITextRange {
+            let start = try #require(v.position(from: v.beginningOfDocument, offset: from)), end = try #require(v.position(from: v.beginningOfDocument, offset: to))
+            return try #require(v.textRange(from: start, to: end))
         }
         v.selectedRange = NSRange(location: 0, length: length)
-        #expect(try v.text(in: range(length)) == "看 a.md 里")
-        #expect(try v.text(in: range(length - 1)) == String(line.dropLast()), "the view finds its words by what is laid out")
-        #expect(try v.copied(range((v.text as NSString).length)) == written.replacing("看 `/work/a.md`", with: "看 a.md"))
+        #expect(try v.text(in: range(0, length)) == "看 a.md 里")
+        #expect(try v.attributedText(in: range(0, length)).string == "看 a.md 里")
+        #expect(try v.text(in: range(0, length - 1)) == String(line.dropLast()), "any other range is as it is laid out")
+        // Look Up reads the words up to the selection and after it too.
+        v.selectedRange = NSRange(location: length - 1, length: 1)
+        #expect(try v.text(in: range(0, length - 1)) == "看 a.md ")
+        v.selectedRange = NSRange(location: 0, length: 1)
+        #expect(try v.text(in: range(1, length)) == " a.md 里")
+        #expect(v.textDragDelegate === v)
+        #expect(try ReplyText.copyText(v.part(range(0, (v.text as NSString).length))) == written.replacing("看 `/work/a.md`", with: "看 a.md"))
     }
 
     /// A block, and where the places of its icons are in its words as drawn.

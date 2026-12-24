@@ -951,23 +951,31 @@ final class LiftUITextView: UITextView, UITextViewDelegate, UIEditMenuInteractio
         return UIMenu(children: [UIMenu(options: .displayInline, children: items)] + suggestedActions)
     }
 
-    /// What the system's own actions take of the selection (Share, Translate, Look Up): without the room kept beside code and
-    /// for a file's icon. Any other range is as laid out: the view finds words and lines by it.
+    /// What the system's own actions take, the selection (Share, Translate, Look Up) and the words up to it and after it (Look Up
+    /// reads them too): without the room kept beside code and for a file's icon. Any other range is as laid out.
     override func text(in range: UITextRange) -> String? {
-        guard !range.isEmpty, let picked = selectedTextRange, compare(range.start, to: picked.start) == .orderedSame,
-              compare(range.end, to: picked.end) == .orderedSame else { return super.text(in: range) }
-        return ReplyText.withoutRoom(attributedText.attributedSubstring(from: selectedRange))
+        givenOut(range) ? ReplyText.withoutRoom(part(range)).string : super.text(in: range)
+    }
+
+    override func attributedText(in range: UITextRange) -> NSAttributedString {
+        givenOut(range) ? ReplyText.withoutRoom(part(range)) : super.attributedText(in: range)
+    }
+
+    private func givenOut(_ range: UITextRange) -> Bool {
+        guard !range.isEmpty, let picked = selectedTextRange, !picked.isEmpty else { return false }
+        func same(_ a: UITextPosition, _ b: UITextPosition) -> Bool { compare(a, to: b) == .orderedSame }
+        return same(range.start, picked.start) && same(range.end, picked.end) || same(range.end, picked.start) || same(range.start, picked.end)
     }
 
     /// Dragged out: what Copy copies.
     func textDraggableView(_ textDraggableView: any UIView & UITextDraggable, itemsForDrag dragRequest: any UITextDragRequest) -> [UIDragItem] {
-        let words = copied(dragRequest.dragRange)
+        let words = ReplyText.copyText(part(dragRequest.dragRange))
         return words.isEmpty ? [] : [UIDragItem(itemProvider: NSItemProvider(object: words as NSString))]
     }
 
-    func copied(_ range: UITextRange) -> String {
-        let part = NSRange(location: offset(from: beginningOfDocument, to: range.start), length: offset(from: range.start, to: range.end))
-        return ReplyText.copyText(attributedText.attributedSubstring(from: part))
+    func part(_ range: UITextRange) -> NSAttributedString {
+        attributedText.attributedSubstring(from: NSRange(location: offset(from: beginningOfDocument, to: range.start),
+                                                         length: offset(from: range.start, to: range.end)))
     }
 
     /// The words as the chat shows them; a table in it as its Markdown.
@@ -1324,10 +1332,10 @@ enum ReplyText {
     }
 
     /// Without the characters that copy as nothing: the room beside code and for a file's icon.
-    static func withoutRoom(_ part: NSAttributedString) -> String {
-        var out = ""
-        part.enumerateAttribute(.replySource, in: NSRange(location: 0, length: part.length)) { value, range, _ in
-            if value as? String != "" { out += (part.string as NSString).substring(with: range) }
+    static func withoutRoom(_ part: NSAttributedString) -> NSAttributedString {
+        let out = NSMutableAttributedString(attributedString: part)
+        part.enumerateAttribute(.replySource, in: NSRange(location: 0, length: part.length), options: .reverse) { value, range, _ in
+            if value as? String == "" { out.deleteCharacters(in: range) }
         }
         return out
     }
