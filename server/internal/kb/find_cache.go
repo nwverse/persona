@@ -14,20 +14,20 @@ import (
 )
 
 // Cache byte limits bound findCache's live heap across file texts, known entry snapshots and directory listings.
-// File texts use a scan-resistant admit-until-full policy (default 24 MiB) so sequential full-archive searches do
-// not evict hot entries; directory listings stay resident across walks while their combined estimate fits the
-// 12 MiB directory budget. Limits can be overridden with KB_FIND_*_CACHE_BYTES or Engine.SetFindCacheLimits /
-// SetFindDirsCacheBytes.
+// The defaults leave headroom above the observed search working set: reducing them caused cold rereads and slow
+// knowledge search. Directory listings and the assembled walk share a 48 MiB planning budget; the walk is never
+// dropped merely because it was idle. Limits can be overridden with KB_FIND_*_CACHE_BYTES or
+// Engine.SetFindCacheLimits / SetFindDirsCacheBytes.
 const (
-	findCacheBytes             = 24 << 20
-	defaultFindKnownCacheBytes = int64(32 << 20)
-	defaultFindDirsCacheBytes  = int64(12 << 20)
+	findCacheBytes             = 56 << 20
+	defaultFindKnownCacheBytes = int64(128 << 20)
+	defaultFindDirsCacheBytes  = int64(48 << 20)
 	findTextCacheEnvBytes      = "KB_FIND_TEXT_CACHE_BYTES"
 	findKnownCacheEnvBytes     = "KB_FIND_KNOWN_CACHE_BYTES"
 	findDirsCacheEnvBytes      = "KB_FIND_DIRS_CACHE_BYTES"
-	findWalkIdleAfter          = 10 * time.Minute
 	findDirListingFixedBytes   = int64(160)
 	findDirEntryFixedBytes     = int64(64)
+	findWalkFixedBytes         = int64(512)
 )
 
 // findSettle: a file changed this recently is not kept. A write within the same mtime tick and of the same size
@@ -73,16 +73,14 @@ type findCache struct {
 
 	// The walk (files): each directory's listing while its mtime holds (adding, removing or renaming an entry
 	// changes it), and the sorted result while no listing changed.
-	walkMu   sync.Mutex
-	walkGen  uint64
-	dirs     map[string]*dirListing
-	dirBytes int64 // under walkMu: estimated bytes held by dirs
-	walked   bool
-	walk     *dirWalk
-	// walkAt is when the last walk/search finished using walk and scratch. Idle trimming drops both without
-	// discarding the bounded dirs map.
-	walkAt  time.Time
-	scratch [2][]*dirEnt // the files and days a walk gathers, reused by the next one
+	walkMu    sync.Mutex
+	walkGen   uint64
+	dirs      map[string]*dirListing
+	dirBytes  int64 // under walkMu: estimated bytes held by dirs
+	walked    bool
+	walk      *dirWalk
+	walkBytes int64        // under walkMu: retained pointer arrays in walk and scratch
+	scratch   [2][]*dirEnt // the files and days a walk gathers, reused by the next one
 
 	// reads counts the files text read from disk (tests tell by it what a search did not have to read).
 	reads atomic.Int64
@@ -130,8 +128,55 @@ func (c *findCache) dirsLimit() int64 {
 	return defaultFindDirsCacheBytes
 }
 
-// SetFindDirsCacheBytes sets the byte cap for cached directory listings, immediately trimming older listings above
-// it. Non-positive values restore the default. Call it before or during searches; it takes the walk lock briefly.
+// dirsBudgetLocked leaves room for the retained walk's pointer arrays inside the shared 48 MiB budget. walkMu is
+// held. The relative-path strings themselves are accounted to the directory listings.
+func (c *findCache) dirsBudgetLocked() int64 {
+	budget := c.dirsLimit() - c.walkBytes
+	if budget < 0 {
+		return 0
+	}
+	return budget
+}
+
+// trimToWalkBudgetLocked keeps the retained dirs+walk estimate under the cap. A walk larger than the whole budget is
+// not pinned between searches; otherwise both stay resident and only excess directory listings are evicted. This is
+// not idle unloading: a walk that fits is kept indefinitely to avoid cold search rereads.
+func (c *findCache) trimToWalkBudgetLocked() {
+	limit := c.dirsLimit()
+	if c.walkBytes > limit {
+		c.walk = nil
+		c.walked = false
+		c.walkBytes = 0
+		c.scratch = [2][]*dirEnt{}
+	}
+	target := limit - c.walkBytes
+	for c.dirBytes > target && c.evictDirLocked("") {
+	}
+}
+
+// accountWalkLocked estimates the pointer arrays retained by the walk, its search order and the reusable scratch.
+func (c *findCache) accountWalkLocked(w *dirWalk) {
+	n := findWalkFixedBytes
+	adding := func(entries []*dirEnt) { n += int64(cap(entries)) * 8 }
+	if w != nil {
+		adding(w.files)
+		adding(w.days)
+		adding(w.all)
+		adding(w.walkDays)
+		if w.search != nil {
+			adding(w.search.files)
+			adding(w.search.days)
+			adding(w.search.moments)
+		}
+	}
+	adding(c.scratch[0])
+	adding(c.scratch[1])
+	c.walkBytes = n
+	c.trimToWalkBudgetLocked()
+}
+
+// SetFindDirsCacheBytes sets the shared byte cap for cached directory listings and the retained walk, immediately
+// trimming excess state above it. Non-positive values restore the default. It takes the walk lock briefly.
 func (e *Engine) SetFindDirsCacheBytes(maxBytes int64) {
 	if maxBytes <= 0 {
 		maxBytes = defaultFindDirsCacheBytes
@@ -141,42 +186,7 @@ func (e *Engine) SetFindDirsCacheBytes(maxBytes int64) {
 	c.ensureEnvLimits()
 	c.walkMu.Lock()
 	defer c.walkMu.Unlock()
-	for c.dirBytes > maxBytes && c.evictDirLocked("") {
-	}
-}
-
-// touchWalkLocked records that a walk or ranked directory scan just used the cache. walkMu is held.
-func (c *findCache) touchWalkLocked() {
-	c.walkAt = time.Now()
-}
-
-// trimWalkIdle releases the assembled walk and its reusable scratch slices after findWalkIdleAfter without dropping
-// the bounded directory listing cache. A search that is walking holds walkMu, so it is never interrupted; the next
-// walk rebuilds the assembled result from the cached listings.
-func (c *findCache) trimWalkIdle(now time.Time) {
-	if !c.walkMu.TryLock() {
-		return
-	}
-	defer c.walkMu.Unlock()
-	if c.walkAt.IsZero() || now.Sub(c.walkAt) < findWalkIdleAfter {
-		return
-	}
-	c.walk = nil
-	c.walked = false
-	c.scratch = [2][]*dirEnt{}
-	c.walkAt = time.Time{}
-}
-
-// TrimIdleCaches releases large assembled read state after a period without searches: the find walk/scratch and the
-// search index's in-memory snapshot. Segment and log files on disk are untouched and the next search reloads them.
-func (e *Engine) TrimIdleCaches(now time.Time) {
-	if e == nil {
-		return
-	}
-	e.find.trimWalkIdle(now)
-	if e.Store != nil {
-		e.Store.search.unloadIdle(now)
-	}
+	c.trimToWalkBudgetLocked()
 }
 
 // SetFindCacheLimits configures byte caps for findCache's file text and known-entry caches, immediately trimming
@@ -361,11 +371,11 @@ func (c *findCache) keepDir(dir string, l *dirListing) bool {
 	}
 	// Replace an older listing of this directory before budgeting the new one.
 	c.removeDirLocked(dir)
-	if l.bytes <= c.dirsLimit() {
-		for c.dirBytes+l.bytes > c.dirsLimit() && c.evictDirLocked(dir) {
+	if l.bytes <= c.dirsBudgetLocked() {
+		for c.dirBytes+l.bytes > c.dirsBudgetLocked() && c.evictDirLocked(dir) {
 		}
 	}
-	if c.dirBytes+l.bytes > c.dirsLimit() {
+	if c.dirBytes+l.bytes > c.dirsBudgetLocked() {
 		// The cap is not allowed to change walk results: this listing is used by the current walk but not retained,
 		// and "changed" makes the caller rebuild the assembled walk instead of treating it as unchanged.
 		return true

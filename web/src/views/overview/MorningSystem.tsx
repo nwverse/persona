@@ -14,7 +14,7 @@ import { machineWithHub } from "../../lib/mesh";
 import { href, onLinkClick, type Route } from "../../lib/router";
 import { lastRunText, nextText, type Task } from "../../lib/routines";
 import { formatTokens } from "../../lib/tokens";
-import { ago, bytes } from "../../lib/format";
+import { ago } from "../../lib/format";
 import { useStore } from "../../lib/store";
 import { dayTotal, fetchUsageDays, type UsageDay } from "../../lib/usage-history";
 import { displayUsageAccounts, remainingTone, tightestRemaining, useUsageWindows } from "../../lib/usage-windows";
@@ -23,7 +23,8 @@ import { cx } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { lazyDialog } from "../LazyOverlay";
 import { clock, loadTone, Quiet, Rule } from "./MorningParts";
-import { kbCountLabel, kbCountsPending, type KBStats } from "./kb-stats";
+import { KBStatsSummary } from "./KBStatsSummary";
+import { kbCountsPending, type KBStats } from "./kb-stats";
 import { FleetCpuChart } from "./charts/FleetCpuChart";
 import { PushGradingChart } from "./charts/PushGradingChart";
 import { TodoStatusChart } from "./charts/TodoStatusChart";
@@ -294,11 +295,7 @@ export function Knowledge() {
           })}
         </>
       ))}
-      {stats && (
-        <p className="mt-2 text-label text-ink-3">
-          {[kbCountLabel(stats, t("overview-morning.kb_counting"), (count) => t("overview-morning.kb_total", { count })), stats.disk && bytes(stats.disk.bytes), stats.search_index?.updated_at && t("overview-morning.kb_indexed", { time: ago(stats.search_index.updated_at) })].filter(Boolean).join(" · ")}
-        </p>
-      )}
+      {stats && <KBStatsSummary stats={stats} />}
     </section>
   );
 }

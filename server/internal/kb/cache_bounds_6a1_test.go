@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 // EntryCountsWithYield reaches its cooperative checkpoint after 256 chats and propagates the yield's cancellation.
@@ -37,9 +36,23 @@ func TestEntryCountsWithYieldChecksDuringChatScan(t *testing.T) {
 	}
 }
 
+// The search hot working set keeps headroom above the observed ~35-40 MiB use; these caps prevent unbounded growth
+// without forcing cold rereads. The walk is retained when it fits rather than unloaded on an idle timer.
+func TestFindSearchCacheDefaultsProtectWarmReads(t *testing.T) {
+	if findCacheBytes < 56<<20 {
+		t.Fatalf("find text cap = %d, want >= 56 MiB", findCacheBytes)
+	}
+	if defaultFindKnownCacheBytes < 128<<20 {
+		t.Fatalf("find known cap = %d, want >= 128 MiB", defaultFindKnownCacheBytes)
+	}
+	if defaultFindDirsCacheBytes < 48<<20 {
+		t.Fatalf("dirs+walk cap = %d, want >= 48 MiB", defaultFindDirsCacheBytes)
+	}
+}
+
 // Ten thousand synthetic directory listings must stay under the configured byte ceiling instead of accumulating
 // forever. A single listing larger than the cap is used by the current walk but not retained.
-func TestFindDirsCacheByteCapAndIdleWalkRelease(t *testing.T) {
+func TestFindDirsCacheByteCap(t *testing.T) {
 	c := &findCache{}
 	const limit = int64(256 << 10)
 	c.maxDirBytes.Store(limit)
@@ -69,18 +82,6 @@ func TestFindDirsCacheByteCapAndIdleWalkRelease(t *testing.T) {
 	c.keepDir(bigDir, big)
 	if _, ok := c.dirs[bigDir]; ok {
 		t.Fatal("a listing larger than the cap was retained")
-	}
-
-	c.walk = &dirWalk{files: []*dirEnt{{rel: "cached"}}}
-	c.scratch[0] = []*dirEnt{{rel: "scratch"}}
-	c.walkAt = time.Now().Add(-time.Hour)
-	dirsBefore := len(c.dirs)
-	c.trimWalkIdle(time.Now())
-	if c.walk != nil || len(c.scratch[0]) != 0 || len(c.scratch[1]) != 0 {
-		t.Fatalf("idle walk not released: walk=%v scratch=%v", c.walk, c.scratch)
-	}
-	if len(c.dirs) != dirsBefore {
-		t.Fatalf("idle trim dropped bounded dirs: %d -> %d", dirsBefore, len(c.dirs))
 	}
 }
 
@@ -196,30 +197,5 @@ func TestItemAliasSnapshotByteCap(t *testing.T) {
 	a.publish(0, 0, map[string]string{"one": "doc-1"})
 	if snap := a.snapshot[0].Load(); snap == nil || len(snap.names) != 1 {
 		t.Fatal("small alias snapshot was not retained")
-	}
-}
-
-// An idle search snapshot is dropped from memory while its files remain; the next search reloads transparently.
-func TestSearchSnapshotIdleUnloadAndReload(t *testing.T) {
-	dir := t.TempDir()
-	sentinel := filepath.Join(dir, "segment.synthetic")
-	if err := os.WriteFile(sentinel, []byte("synthetic segment"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ix := &searchIndex{}
-	ix.state.Store(&indexState{snap: &searchSnap{}})
-	ix.lastUsed.Store(time.Now().Add(-time.Hour).UnixNano())
-	ix.unloadIdle(time.Now())
-	if ix.state.Load() != nil {
-		t.Fatal("idle search snapshot still published")
-	}
-	if _, err := os.Stat(sentinel); err != nil {
-		t.Fatalf("idle unload touched a segment file: %v", err)
-	}
-	if snap := ix.snapshot(dir, false); snap == nil {
-		t.Fatal("next search did not reload an index snapshot")
-	}
-	if ix.state.Load() == nil {
-		t.Fatal("reloaded snapshot was not published")
 	}
 }

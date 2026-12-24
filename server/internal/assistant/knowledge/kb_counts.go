@@ -153,17 +153,6 @@ func (c *Component) runKBCountsRefresh(
 		u.mu.Unlock()
 		close(done)
 	}()
-	// Counts go first: they answer the overview's primary number and are usually much cheaper than the directory
-	// walk. Trigger a due disk measurement when this scan ends as well, for callers that started only counts.
-	defer func() {
-		if ctx.Err() == nil {
-			now := time.Now()
-			if fn := c.kbDisk.nowFn; fn != nil {
-				now = fn()
-			}
-			c.maybeRefreshKBDisk(context.Background(), e, now)
-		}
-	}()
 
 	yield := c.kbStatsYield(ctx, e, maxYield)
 	if err := yield(ctx); err != nil {

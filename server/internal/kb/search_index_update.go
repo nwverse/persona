@@ -728,7 +728,6 @@ func (u *indexUpdate) publish(next *searchSnap, logLen int64) error {
 	u.snap, u.logLen = next, logLen
 	u.ix.mu.Lock()
 	u.ix.state.Store(&indexState{snap: next, man: u.man, logLen: logLen, logOld: u.logOld, manStat: statFile(manifest)})
-	u.ix.lastUsed.Store(time.Now().UnixNano())
 	u.ix.ready.Store(u.man.Complete)
 	u.ix.mu.Unlock()
 	return nil

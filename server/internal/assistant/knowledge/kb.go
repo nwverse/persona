@@ -477,7 +477,6 @@ func (c *Component) loop(ctx context.Context) {
 			if e, err := c.Get(ctx); err == nil {
 				c.TakeWaiting(e) // turns that came while it could not open, also when another call opened it
 				c.maybeRefreshKBStats(ctx, e, time.Now())
-				e.TrimIdleCaches(time.Now())
 				var policy kbPressurePolicy
 				policyKnown := false
 				lanes.startDueAdmitted(func() bool { return c.kbPrepare(ctx, e) }, func(_ *Lane, running int) bool {

@@ -535,7 +535,6 @@ func (e *Engine) filesContext(ctx context.Context) *dirWalk {
 // child's relative path and kind, and the lists are gathered into scratch slices, copied only when something changed.
 func (e *Engine) walkLocked() *dirWalk {
 	c := &e.find
-	defer c.touchWalkLocked()
 	c.walkGen++
 	changed := false
 	files, days := c.scratch[0][:0], c.scratch[1][:0]
@@ -569,6 +568,7 @@ func (e *Engine) walkLocked() *dirWalk {
 	sort.SliceStable(w.days, func(i, j int) bool { return w.days[i].name > w.days[j].name })
 	w.all = append(slices.Clip(w.files), w.days...)
 	c.walk, c.walked = w, !changed
+	c.accountWalkLocked(w)
 	return w
 }
 
@@ -616,6 +616,7 @@ func (e *Engine) searchFilesContext(ctx context.Context) *searchOrder {
 	sort.Slice(o.days, func(i, j int) bool { return o.days[i].name > o.days[j].name })
 	sort.Slice(o.moments, func(i, j int) bool { return o.moments[i].rel > o.moments[j].rel }) // newer post ids first
 	w.search = o
+	c.accountWalkLocked(w)
 	return o
 }
 
