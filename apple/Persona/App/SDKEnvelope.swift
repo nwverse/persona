@@ -205,26 +205,53 @@ nonisolated enum SDKEnvelope {
 
     /// Where the app's own files are: its container, its App Group's and its bundle. A file read or written anywhere else
     /// is the system's (the keyboard's haptic patterns, text services' settings, input profiles: about two thirds of the
-    /// iPhone's spans, 2026-12-23) and its span is not sent; the app's own stay. Only path prefixes are compared, off
-    /// the main thread (`EnvelopeProtocol`), with `/private` dropped from both sides as the system may name either.
+    /// iPhone's spans, 2026-12-23), or a document the user picked in Files (iCloud Drive or another app's provider), and
+    /// its span is not sent; the app's own stay. Only path prefixes are compared, off the main thread (`EnvelopeProtocol`),
+    /// with `/private` dropped from both sides as the system may name either. An update moves the app's container and
+    /// bundle to a new UUID while envelopes written before it are still waiting to go, so those two match their kind of
+    /// container with any UUID (only the app's sandbox is readable there); the App Group's keeps its UUID across updates
+    /// and is matched exactly, as the system's own groups sit beside it.
     struct OwnFiles: Sendable {
-        let roots: [String]
+        /// A root: the text before its container's UUID and after it (`/`, or `/Persona.app/` for the bundle), or a
+        /// plain prefix (`tail` nil).
+        struct Root: Sendable, Equatable {
+            let head: String
+            let tail: String?
 
-        init(roots: [String]) {
-            self.roots = roots.map { Self.plain($0).hasSuffix("/") ? Self.plain($0) : Self.plain($0) + "/" }
+            func holds(_ file: String) -> Bool {
+                guard file.hasPrefix(head) else { return false }
+                guard let tail else { return true }
+                let rest = file.dropFirst(head.count)
+                return UUID(uuidString: String(rest.prefix(36))) != nil && rest.dropFirst(36).hasPrefix(tail)
+            }
+        }
+
+        let roots: [Root]
+
+        /// `roots` are matched as they are; `anyUUID` with their last UUID standing for any UUID.
+        init(roots: [String], anyUUID: [String] = []) {
+            self.roots = roots.map { Root(head: Self.directory($0), tail: nil) } + anyUUID.map { path in
+                let parts = Self.directory(path).split(separator: "/", omittingEmptySubsequences: false)
+                guard let at = parts.lastIndex(where: { UUID(uuidString: String($0)) != nil }) else {
+                    return Root(head: Self.directory(path), tail: nil)
+                }
+                return Root(head: parts[..<at].joined(separator: "/") + "/", tail: "/" + parts[(at + 1)...].joined(separator: "/"))
+            }
         }
 
         /// The app's: worked out once, the first time an envelope goes (on `EnvelopeProtocol`'s task).
         static let app: OwnFiles = {
-            var roots = [NSHomeDirectory(), Bundle.main.bundlePath]
-            if let group = Bundle.main.object(forInfoDictionaryKey: "PersonaAppGroup") as? String, !group.isEmpty,
-               let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) {
-                roots.append(url.path)
+            var group: [String] = []
+            if let name = NativeStateMigration.infoString("PersonaAppGroup"),
+               let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: name) {
+                group.append(url.path)
             }
-            return OwnFiles(roots: roots)
+            return OwnFiles(roots: group, anyUUID: [NSHomeDirectory(), Bundle.main.bundlePath])
         }()
 
         static func plain(_ path: String) -> String { path.hasPrefix("/private/") ? String(path.dropFirst(8)) : path }
+
+        static func directory(_ path: String) -> String { plain(path).hasSuffix("/") ? plain(path) : plain(path) + "/" }
 
         /// Whether `s` may leave: any span but a file read or write, and one of those when its file is the app's or its
         /// path is not known.
@@ -232,7 +259,7 @@ nonisolated enum SDKEnvelope {
             guard let op = s["op"] as? String, op == "file.read" || op == "file.write",
                   let path = (s["data"] as? [String: Any])?["file.path"] as? String, !path.isEmpty else { return true }
             let file = Self.plain(path)
-            return roots.contains { file.hasPrefix($0) }
+            return roots.contains { $0.holds(file) }
         }
     }
 
