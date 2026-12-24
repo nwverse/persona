@@ -91,8 +91,7 @@ func TestAgentStartAndAgentSendPropagateTransitiveContentTaint(t *testing.T) {
 	base.setSessions("box",
 		proto.Session{
 			SessionID: liveWorkerID, MachineID: "box", Agent: "codex", SourceKind: "codex_app_server",
-			StartedByPersona: true,
-			Title:            "Live Worker", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
+			Title: "Live Worker", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
 			Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: now, Rev: 10,
 		},
 		proto.Session{
@@ -102,7 +101,7 @@ func TestAgentStartAndAgentSendPropagateTransitiveContentTaint(t *testing.T) {
 		},
 	)
 
-	s := assistant.New(assistant.Options{Hub: hub, Logf: safeTestLogf(t)})
+	s := newService(assistant.Options{Hub: hub, Logf: safeTestLogf(t)})
 	t.Cleanup(s.Close)
 	requireCleanupHTTP(t, s, http.MethodPut, "/api/v1/assistant", map[string]any{
 		"machine_id": "server", "main": "main0001", "done_delay_ms": 1,

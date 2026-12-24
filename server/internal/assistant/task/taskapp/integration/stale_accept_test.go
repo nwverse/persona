@@ -158,6 +158,11 @@ func (d *staleAcceptDevices) ConnectedNodeIDs() []string { return []string{"serv
 func (d *staleAcceptDevices) Shown(id string) (devices.Shown, bool) {
 	return devices.Shown{Listed: d.Has(id)}, d.Has(id)
 }
+func (d *staleAcceptDevices) Session(id, sid string) (proto.Session, bool) {
+	rows, ok := d.Sessions(id)
+	return sessionIn(rows, ok, sid)
+}
+
 func (d *staleAcceptDevices) Sessions(id string) ([]proto.Session, bool) {
 	if !d.Has(id) {
 		return nil, false
@@ -165,18 +170,6 @@ func (d *staleAcceptDevices) Sessions(id string) ([]proto.Session, bool) {
 	d.hub.mu.Lock()
 	defer d.hub.mu.Unlock()
 	return append([]proto.Session(nil), d.hub.sessions[id]...), true
-}
-func (d *staleAcceptDevices) Session(id, sid string) (proto.Session, bool) {
-	list, ok := d.Sessions(id)
-	if !ok {
-		return proto.Session{}, false
-	}
-	for _, s := range list {
-		if s.SessionID == sid {
-			return s, true
-		}
-	}
-	return proto.Session{}, false
 }
 func (d *staleAcceptDevices) Call(ctx context.Context, id, method string, params any) (json.RawMessage, error) {
 	raw, _ := json.Marshal(params)
@@ -278,9 +271,7 @@ func runToolOn(t *testing.T, s *assistant.Service, machine, session, name string
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
-	res := s.Tool(ctx, assistant.ToolCall{Name: name, MachineID: machine, SessionID: session, Arguments: raw})
+	res := s.Tool(t.Context(), assistant.ToolCall{Name: name, MachineID: machine, SessionID: session, Arguments: raw})
 	text := ""
 	if len(res.Content) > 0 {
 		text = res.Content[0].Text
@@ -341,7 +332,7 @@ func setupSupervisedStaleEnv(t *testing.T, initialJudge string) (*assistant.Serv
 		SessionID: "wrk00001", MachineID: "box", Agent: "claude",
 		Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app", UpdatedAt: time.Now(),
 	})
-	s := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return st }, Logf: safeTestLogf(t)})
+	s := newService(assistant.Options{Hub: hub, Store: func() assistant.Store { return st }, Logf: safeTestLogf(t)})
 	t.Cleanup(s.Close)
 	if _, err := runToolOn(t, s, "server", "main0001", "agent_send", map[string]any{
 		"machine": "box", "session_id": "wrk00001", "text": "Fix the bug",
@@ -501,7 +492,7 @@ func TestStaleAcceptRefusedForTaskLeaderWorker(t *testing.T) {
 		Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app", PaneID: "%1", UpdatedAt: time.Now(),
 	})
 	devs := &staleAcceptDevices{Devices: devices.New(devices.Options{}), hub: hub}
-	s := assistant.New(assistant.Options{Hub: hub, Devices: devs, Store: func() assistant.Store { return st }, Logf: safeTestLogf(t)})
+	s := newService(assistant.Options{Hub: hub, Devices: devs, Store: func() assistant.Store { return st }, Logf: safeTestLogf(t)})
 	t.Cleanup(s.Close)
 	ctx := t.Context()
 

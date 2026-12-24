@@ -640,7 +640,7 @@ func (w *failingRoundStore) PutSetting(ctx context.Context, key string, v any) e
 func restartOnStore(t *testing.T, hub *rrHub, st assistant.Store) *assistant.Service {
 	t.Helper()
 	base := &settleIntegrationDevices{Devices: devices.New(devices.Options{}), hub: hub.settleIntegrationHub}
-	s := assistant.New(assistant.Options{
+	s := newService(assistant.Options{
 		Hub:     hub,
 		Devices: &rrDevices{settleIntegrationDevices: base, rr: hub},
 		Store:   func() assistant.Store { return st },
@@ -678,8 +678,7 @@ func TestRoundStartWriteFailureAcrossRestart(t *testing.T) {
 		childID := "01a27901-r5adv5a-child"
 		hub.setSessions("box", proto.Session{
 			SessionID: parentID, MachineID: "box", Agent: "codex", SourceKind: "codex_app_server",
-			StartedByPersona: true,
-			Title:            "Codex parent", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
+			Title: "Codex parent", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
 			Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: conn1, Rev: 10,
 		})
 		hub.setItems(parentID)

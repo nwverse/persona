@@ -81,6 +81,11 @@ func (d *legacyFindingsDevices) ConnectedNodeIDs() []string { return []string{"s
 func (d *legacyFindingsDevices) Shown(id string) (devices.Shown, bool) {
 	return devices.Shown{Listed: d.Has(id)}, d.Has(id)
 }
+func (d *legacyFindingsDevices) Session(id, sid string) (proto.Session, bool) {
+	rows, ok := d.Sessions(id)
+	return sessionIn(rows, ok, sid)
+}
+
 func (d *legacyFindingsDevices) Sessions(id string) ([]proto.Session, bool) {
 	if !d.Has(id) {
 		return nil, false
@@ -88,18 +93,6 @@ func (d *legacyFindingsDevices) Sessions(id string) ([]proto.Session, bool) {
 	d.hub.mu.Lock()
 	defer d.hub.mu.Unlock()
 	return append([]proto.Session(nil), d.hub.sessions[id]...), true
-}
-func (d *legacyFindingsDevices) Session(id, sid string) (proto.Session, bool) {
-	list, ok := d.Sessions(id)
-	if !ok {
-		return proto.Session{}, false
-	}
-	for _, s := range list {
-		if s.SessionID == sid {
-			return s, true
-		}
-	}
-	return proto.Session{}, false
 }
 func (d *legacyFindingsDevices) Call(ctx context.Context, id, method string, params any) (json.RawMessage, error) {
 	raw, _ := json.Marshal(params)
@@ -110,7 +103,7 @@ func newLegacyFindingsFixture(t *testing.T) (*dispositionFixture, *legacyFinding
 	t.Helper()
 	store := &legacyFindingsStore{dispositionTestStore: newDispositionTestStore()}
 	fx := newDispositionFixture(t)
-	fx.s = assistant.New(assistant.Options{
+	fx.s = newService(assistant.Options{
 		Hub:     fx.hub,
 		Devices: &legacyFindingsDevices{Devices: devices.New(devices.Options{}), hub: fx.hub},
 		Store:   func() assistant.Store { return store },
@@ -188,7 +181,7 @@ func legacyParkArgs(todoID string) map[string]any {
 
 func newServiceWithStore(t *testing.T, fx *dispositionFixture, store *legacyFindingsStore) *assistant.Service {
 	t.Helper()
-	return assistant.New(assistant.Options{
+	return newService(assistant.Options{
 		Hub:     fx.hub,
 		Devices: &legacyFindingsDevices{Devices: devices.New(devices.Options{}), hub: fx.hub},
 		Store:   func() assistant.Store { return store },

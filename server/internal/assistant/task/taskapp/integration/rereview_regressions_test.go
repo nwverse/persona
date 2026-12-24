@@ -147,8 +147,7 @@ func setupRRTaskWithDB(t *testing.T, withFleet bool) (*assistant.Service, *rrHub
 	now := time.Now().UTC()
 	hub.setSessions("box", proto.Session{
 		SessionID: parentID, MachineID: "box", Agent: "codex", SourceKind: "codex_app_server",
-		StartedByPersona: true,
-		Title:            "Codex parent", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
+		Title: "Codex parent", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
 		Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: now, Rev: 10,
 	})
 	hub.setItems(parentID, closedCodexItems(now, "turn-1", "Round 1 done.")...)
@@ -162,7 +161,7 @@ func setupRRTaskWithDB(t *testing.T, withFleet bool) (*assistant.Service, *rrHub
 		baseDevs := &settleIntegrationDevices{Devices: devices.New(devices.Options{}), hub: hub.settleIntegrationHub}
 		opts.Devices = &rrDevices{settleIntegrationDevices: baseDevs, rr: hub}
 	}
-	s := assistant.New(opts)
+	s := newService(opts)
 	t.Cleanup(s.Close)
 	if _, err := runToolOn(t, s, "server", "main0001", "agent_send", map[string]any{
 		"machine": "box", "session_id": parentID, "text": "Fix the bug",
@@ -685,7 +684,7 @@ func TestRRReadFailureToOpenReconnectPG(t *testing.T) {
 	}
 
 	baseDevs2 := &settleIntegrationDevices{Devices: devices.New(devices.Options{}), hub: hub.settleIntegrationHub}
-	s2 := assistant.New(assistant.Options{
+	s2 := newService(assistant.Options{
 		Hub:     hub,
 		Store:   func() assistant.Store { return database },
 		Devices: &rrDevices{settleIntegrationDevices: baseDevs2, rr: hub},
