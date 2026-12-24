@@ -22,7 +22,7 @@ func TestMeetingCompanionDefaultsAndProjection(t *testing.T) {
 	if !view.MeetingPrivateAskEnabled {
 		t.Fatal("meeting_private_ask_enabled must default to true for backward compatibility")
 	}
-	if view.MeetingPrivateAskMode != assistantwire.PrivateAskModeDirect {
+	if view.MeetingPrivateAskMode != string(assistantwire.PrivateAskModeDirect) {
 		t.Fatalf("meeting_private_ask_mode default = %q, want %q", view.MeetingPrivateAskMode, assistantwire.PrivateAskModeDirect)
 	}
 }
@@ -42,7 +42,7 @@ func TestDecodeMeetingCompanionPatch(t *testing.T) {
 	var saved MeetingCompanionSettings
 	ApplyMeetingCompanionPatch(&saved, dst)
 	view := MeetingCompanionProjection(saved)
-	if !view.MeetingLiveExplainer || view.MeetingPrivateAskEnabled || view.MeetingPrivateAskMode != assistantwire.PrivateAskModeMainChat {
+	if !view.MeetingLiveExplainer || view.MeetingPrivateAskEnabled || view.MeetingPrivateAskMode != string(assistantwire.PrivateAskModeMainChat) {
 		t.Fatalf("unexpected projection: %+v", view)
 	}
 	if view.MeetingLiveExplainerContext != "Focus on distributed consensus\nand storage engines" {
@@ -57,7 +57,7 @@ func TestDecodeMeetingCompanionPatch(t *testing.T) {
 	}
 	ApplyMeetingCompanionPatch(&saved, partial)
 	view = MeetingCompanionProjection(saved)
-	if !view.MeetingLiveExplainer || view.MeetingPrivateAskEnabled || view.MeetingPrivateAskMode != assistantwire.PrivateAskModeDirect {
+	if !view.MeetingLiveExplainer || view.MeetingPrivateAskEnabled || view.MeetingPrivateAskMode != string(assistantwire.PrivateAskModeDirect) {
 		t.Fatalf("partial projection mutated untouched fields: %+v", view)
 	}
 

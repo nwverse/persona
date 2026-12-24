@@ -34,6 +34,7 @@ type privateAskRunKey struct {
 }
 
 type privateAskRefInput struct {
+	AcceptDirect     bool     `json:"accept_direct,omitempty"`
 	RefExplanationID string   `json:"ref_explanation_id,omitempty"`
 	RefTerm          string   `json:"ref_term,omitempty"`
 	RefAt            *float64 `json:"ref_at,omitempty"`
@@ -53,18 +54,22 @@ func (a *runtimeApp) privateAskTimeoutOr() time.Duration {
 	return defaultPrivateAskTimeout
 }
 
+// privateAskEnabledFromPolicy reports whether private questions are permitted by the policy snapshot.
+// An older Manager that omits PrivateAskSupported preserves legacy Just Me (via main_chat only).
 func privateAskEnabledFromPolicy(snap sessionport.PolicySnapshot) bool {
-	if snap.PrivateAskEnabled == nil {
+	if !snap.PrivateAskSupported {
 		return true
 	}
-	return *snap.PrivateAskEnabled
+	return snap.PrivateAskEnabled
 }
 
+// privateAskModeFromPolicy selects direct mode ONLY when a supporting Manager explicitly announces direct mode.
+// Older Managers lacking PrivateAskSupported (or omitting the mode) fall back smoothly to main_chat.
 func privateAskModeFromPolicy(snap sessionport.PolicySnapshot) string {
-	if snap.PrivateAskMode == privateAskModeMainChat {
-		return privateAskModeMainChat
+	if snap.PrivateAskSupported && snap.PrivateAskMode == privateAskModeDirect {
+		return privateAskModeDirect
 	}
-	return privateAskModeDirect
+	return privateAskModeMainChat
 }
 
 func parsePrivateAskRef(raw []byte) privateAskRefInput {
@@ -120,7 +125,7 @@ func (a *recordingAPI) settleStalePrivateAsks(ctx context.Context, id string, li
 				return docwriter.ErrLiveStale
 			}
 			cur.State, cur.Error, cur.Answer = "failed", "interrupted", ""
-			cur.AnsweredAt = nil
+			cur.AnsweredAt = time.Time{}
 			return nil
 		})
 		switch {
@@ -328,7 +333,7 @@ func (a *recordingAPI) runDirectPrivateAskModel(ctx context.Context, id string, 
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			code = meetingroom.AskErrorModelTimeout
 		}
-		ask.State, ask.Error, ask.Answer, ask.AnsweredAt = "failed", code, "", nil
+		ask.State, ask.Error, ask.Answer, ask.AnsweredAt = "failed", code, "", time.Time{}
 		return ask
 	}
 	if a.app.sessions == nil {
@@ -435,6 +440,6 @@ func (a *recordingAPI) runDirectPrivateAskModel(ctx context.Context, id string, 
 	ask.Answer = answer
 	ask.Error = ""
 	ask.Model = res.Model
-	ask.AnsweredAt = &now
+	ask.AnsweredAt = now
 	return ask
 }

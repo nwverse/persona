@@ -117,7 +117,7 @@ func CheckMeetingGuard(quiet, limit *int) error {
 
 // MeetingLiveExplainerOn returns whether real-time auto-explanation defaults to on (default false).
 func MeetingLiveExplainerOn(c MeetingCompanionSettings) bool {
-	return c.MeetingLiveExplainer != nil && *c.MeetingLiveExplainer
+	return c.MeetingLiveExplainer.Bool()
 }
 
 // MeetingLiveExplainerContext returns the cleaned default context/filter guidance (default empty).
@@ -134,15 +134,15 @@ func MeetingLiveExplainerContext(c MeetingCompanionSettings) string {
 
 // MeetingPrivateAskEnabled returns whether in-meeting private questions are enabled (default true).
 func MeetingPrivateAskEnabled(c MeetingCompanionSettings) bool {
-	return c.MeetingPrivateAskEnabled == nil || *c.MeetingPrivateAskEnabled
+	return !c.MeetingPrivateAskEnabled.Set() || c.MeetingPrivateAskEnabled.Bool()
 }
 
 // MeetingPrivateAskMode returns the effective private-question channel ("direct" by default, or "main_chat").
 func MeetingPrivateAskMode(c MeetingCompanionSettings) string {
-	if c.MeetingPrivateAskMode != nil && *c.MeetingPrivateAskMode == assistantwire.PrivateAskModeMainChat {
-		return assistantwire.PrivateAskModeMainChat
+	if c.MeetingPrivateAskMode == assistantwire.PrivateAskModeMainChat {
+		return string(assistantwire.PrivateAskModeMainChat)
 	}
-	return assistantwire.PrivateAskModeDirect
+	return string(assistantwire.PrivateAskModeDirect)
 }
 
 // MeetingCompanionProjection resolves persisted companion settings to their effective view values.
@@ -168,18 +168,18 @@ func CleanMeetingExplainerContext(raw string) (string, error) {
 
 // ValidMeetingPrivateAskMode reports whether mode is a supported private-question channel.
 func ValidMeetingPrivateAskMode(mode string) bool {
-	return mode == assistantwire.PrivateAskModeDirect || mode == assistantwire.PrivateAskModeMainChat
+	return assistantwire.PrivateAskMode(mode).Valid()
 }
 
 // DecodeMeetingCompanionPatch strictly validates and decodes raw JSON patch fields into dst.
-// Missing fields are left nil/unchanged; explicit null or wrong JSON types return an error code.
+// Missing fields are left unset/unchanged; explicit null or wrong JSON types return an error code.
 func DecodeMeetingCompanionPatch(dst *MeetingCompanionSettings, explainer, explainerCtx, privateAskEnabled, privateAskMode json.RawMessage) (string, error) {
 	if explainer != nil {
 		var b *bool
 		if err := json.Unmarshal(explainer, &b); err != nil || b == nil {
 			return CodeBadMeetingExplainer, i18n.Err("assistant-meeting.bad_live_explainer")
 		}
-		dst.MeetingLiveExplainer = b
+		dst.MeetingLiveExplainer = assistantwire.CompanionToggleOf(*b)
 	}
 	if explainerCtx != nil {
 		var s *string
@@ -197,7 +197,7 @@ func DecodeMeetingCompanionPatch(dst *MeetingCompanionSettings, explainer, expla
 		if err := json.Unmarshal(privateAskEnabled, &b); err != nil || b == nil {
 			return CodeBadMeetingPrivateAsk, i18n.Err("assistant-meeting.bad_private_ask_enabled")
 		}
-		dst.MeetingPrivateAskEnabled = b
+		dst.MeetingPrivateAskEnabled = assistantwire.CompanionToggleOf(*b)
 	}
 	if privateAskMode != nil {
 		var s *string
@@ -208,23 +208,23 @@ func DecodeMeetingCompanionPatch(dst *MeetingCompanionSettings, explainer, expla
 		if !ValidMeetingPrivateAskMode(mode) {
 			return CodeBadMeetingPrivateAsk, i18n.Err("assistant-meeting.bad_private_ask_mode")
 		}
-		dst.MeetingPrivateAskMode = &mode
+		dst.MeetingPrivateAskMode = assistantwire.PrivateAskMode(mode)
 	}
 	return "", nil
 }
 
-// ApplyMeetingCompanionPatch copies non-nil fields from patch into dst.
+// ApplyMeetingCompanionPatch copies explicitly set fields from patch into dst.
 func ApplyMeetingCompanionPatch(dst *MeetingCompanionSettings, patch MeetingCompanionSettings) {
-	if patch.MeetingLiveExplainer != nil {
+	if patch.MeetingLiveExplainer.Set() {
 		dst.MeetingLiveExplainer = patch.MeetingLiveExplainer
 	}
 	if patch.MeetingLiveExplainerContext != nil {
 		dst.MeetingLiveExplainerContext = patch.MeetingLiveExplainerContext
 	}
-	if patch.MeetingPrivateAskEnabled != nil {
+	if patch.MeetingPrivateAskEnabled.Set() {
 		dst.MeetingPrivateAskEnabled = patch.MeetingPrivateAskEnabled
 	}
-	if patch.MeetingPrivateAskMode != nil {
+	if patch.MeetingPrivateAskMode != assistantwire.PrivateAskModeUnset {
 		dst.MeetingPrivateAskMode = patch.MeetingPrivateAskMode
 	}
 }
@@ -347,9 +347,9 @@ func SetMeetingCompanionSetting(
 		apply = func(ctx context.Context) (string, error) {
 			if err := save(ctx, func(dst *MeetingCompanionSettings) {
 				if key == MeetingLiveExplainerKey {
-					dst.MeetingLiveExplainer = &next
+					dst.MeetingLiveExplainer = assistantwire.CompanionToggleOf(next)
 				} else {
-					dst.MeetingPrivateAskEnabled = &next
+					dst.MeetingPrivateAskEnabled = assistantwire.CompanionToggleOf(next)
 				}
 			}); err != nil {
 				return "", err
@@ -406,7 +406,7 @@ func SetMeetingCompanionSetting(
 			})
 		}
 		apply = func(ctx context.Context) (string, error) {
-			if err := save(ctx, func(dst *MeetingCompanionSettings) { dst.MeetingPrivateAskMode = &mode }); err != nil {
+			if err := save(ctx, func(dst *MeetingCompanionSettings) { dst.MeetingPrivateAskMode = assistantwire.PrivateAskMode(mode) }); err != nil {
 				return "", err
 			}
 			return fmt.Sprintf("%s is %s now.", key, mode), nil
