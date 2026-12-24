@@ -69,7 +69,7 @@ nonisolated enum AgentPermissionCopy {
             return (launcher.isEmpty
                     ? String(localized: "Persona can’t tell which Agent this task’s launcher runs, so it can’t check this permission for you. [Agent Permissions]")
                     : String(localized: "Persona can’t tell which Agent the launcher “\(launcher)” runs, so it can’t check this permission for you. [Agent Permissions]"),
-                    String(localized: "Tell Persona to close this read-only task and start a new one, then confirm the permission yourself on its Start card. Or ask it to switch to a launcher it recognizes, such as Claude Code or Codex. [Agent Permissions]"))
+                    String(localized: "To go on: have Persona close this read-only task and start a new one, and confirm the permission yourself on its Start card. Or switch to a launcher it recognizes, such as Claude Code or Codex. [Agent Permissions]"))
         case (_, "agent_settings"):
             return (String(localized: "This Agent’s own settings decide its permission, so Persona can’t allow it here. [Agent Permissions]"),
                     String(localized: "Tell Persona to close this read-only task and start a new one. [Agent Permissions]"))

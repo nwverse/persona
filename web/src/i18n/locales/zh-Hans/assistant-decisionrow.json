@@ -19,7 +19,7 @@
   "execution_fallback": "仅本次改用「{mode}」",
   "execution_readonly": "当前执行环境只允许读取。请选择可写的环境。",
   "execution_unverified": "暂时无法确认执行权限，请刷新后重试。",
-  "execution_agent_unknown_next": "可以跟 Persona 说：关掉这项只读任务，另开一个新任务来做，再到启动卡上亲自确认权限。也可以让它换成 Claude Code 或 Codex 这类认得出的启动器。",
+  "execution_agent_unknown_next": "要继续：让 Persona 关掉这项只读任务，另开一个新任务，在启动卡上由你确认权限；或者换成 Claude Code、Codex 这类它认得的启动器。",
   "execution_agent_settings": "这个 Agent 的权限由它自己的设置决定，Persona 没法在这里替你放行。",
   "execution_new_task_next": "可以跟 Persona 说：关掉这项只读任务，另开一个新任务来做。",
   "execution_offline_next": "等它连上后再选这一项，或者跟 Persona 说换一台电脑。",

@@ -330500,25 +330500,25 @@
         }
       }
     },
-    "Tell Persona to close this read-only task and start a new one, then confirm the permission yourself on its Start card. Or ask it to switch to a launcher it recognizes, such as Claude Code or Codex. [Agent Permissions]": {
+    "To go on: have Persona close this read-only task and start a new one, and confirm the permission yourself on its Start card. Or switch to a launcher it recognizes, such as Claude Code or Codex. [Agent Permissions]": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tell Persona to close this read-only task and start a new one, then confirm the permission yourself on its Start card. Or ask it to switch to a launcher it recognizes, such as Claude Code or Codex."
+            "value": "To go on: have Persona close this read-only task and start a new one, and confirm the permission yourself on its Start card. Or switch to a launcher it recognizes, such as Claude Code or Codex."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "この読み取り専用タスクを閉じて新しいタスクで進めるよう Persona に伝え、開始カードで権限をご自身で確認してください。Claude Code や Codex など判別できるランチャーに切り替えるよう頼むこともできます。"
+            "value": "続けるには、Persona にこの読み取り専用タスクを閉じて新しいタスクを始めてもらい、開始カードで権限をご自身で確認してください。または、Claude Code や Codex など Persona が判別できるランチャーに切り替えてください。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "可以跟 Persona 说：关掉这项只读任务，另开一个新任务来做，再到启动卡上亲自确认权限。也可以让它换成 Claude Code 或 Codex 这类认得出的启动器。"
+            "value": "要继续：让 Persona 关掉这项只读任务，另开一个新任务，在启动卡上由你确认权限；或者换成 Claude Code、Codex 这类它认得的启动器。"
           }
         }
       }

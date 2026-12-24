@@ -19,7 +19,7 @@
   "execution_fallback": "今回のみ「{mode}」に変更",
   "execution_readonly": "この環境は読み取り専用です。編集できる環境を選んでください。",
   "execution_unverified": "実行権限を確認できません。更新してから再度お試しください。",
-  "execution_agent_unknown_next": "この読み取り専用タスクを閉じて新しいタスクで進めるよう Persona に伝え、開始カードで権限をご自身で確認してください。Claude Code や Codex など判別できるランチャーに切り替えるよう頼むこともできます。",
+  "execution_agent_unknown_next": "続けるには、Persona にこの読み取り専用タスクを閉じて新しいタスクを始めてもらい、開始カードで権限をご自身で確認してください。または、Claude Code や Codex など Persona が判別できるランチャーに切り替えてください。",
   "execution_agent_settings": "この Agent の権限は Agent 自身の設定で決まるため、ここから Persona が許可することはできません。",
   "execution_new_task_next": "この読み取り専用タスクを閉じて、新しいタスクで進めるよう Persona に伝えてください。",
   "execution_offline_next": "つながってから選ぶか、別のコンピュータを使うよう Persona に伝えてください。",
