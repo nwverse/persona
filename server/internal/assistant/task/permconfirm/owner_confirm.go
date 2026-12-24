@@ -16,11 +16,12 @@ import (
 // Nothing else starts such a row: an automatic start and a start without the confirmation still defer it.
 const OwnerConfirmedSource = "owner_confirmed"
 
-// The causes of an unverified row (unverified_cause), so the plan card can say what to do about it.
+// The causes of an unverified row or offer (unverified_cause), so its card can say what to do about it.
 const (
 	CauseAgentUnknown     = "agent_unknown"     // the target resolved; nothing proves which agent its launcher runs
 	CauseComputerOffline  = "computer_offline"  // its computer is not connected
 	CauseTargetUnresolved = "target_unresolved" // its computer, folder, launcher or role steps could not be settled
+	CauseAgentSettings    = "agent_settings"    // on a decision card only: the agent's own settings decide its permission
 )
 
 // Unverified is p blocked as unverified for cause.

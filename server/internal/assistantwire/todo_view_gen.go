@@ -346,8 +346,15 @@ type TodoExecutionPermission struct {
 	Source       string   `json:"source"`
 	AllowedModes []string `json:"allowed_modes"`
 	Reason       string   `json:"reason,omitempty"`
-	Workspace    string   `json:"workspace,omitempty"`
-	RoleLabel    string   `json:"role_label,omitempty"`
+	// Why an offer whose reason is unverified could not be verified, so the card can say what to do: agent_unknown (its
+	// computer, launcher and workspace resolved but nothing proves which agent the launcher runs), agent_settings (the
+	// agent's own settings decide its permission, so there is no mode Persona could grant), computer_offline (its
+	// computer is not connected), target_unresolved (its computer, folder, launcher or conversation could not be
+	// settled, or changed since the card). Omitted for any other reason; a client shows its generic sentence for a value
+	// it does not know.
+	UnverifiedCause string `json:"unverified_cause,omitempty"`
+	Workspace       string `json:"workspace,omitempty"`
+	RoleLabel       string `json:"role_label,omitempty"`
 }
 
 // OwnerAskOption: one option of a decision, as its card lists it.

@@ -466,6 +466,15 @@ data class TodoExecutionPermission(
     val source: String = "",
     @SerialName("allowed_modes") val allowedModes: List<String> = emptyList(),
     val reason: String? = null,
+    /**
+     * Why an offer whose reason is unverified could not be verified, so the card can say what to do: agent_unknown
+     * (its computer, launcher and workspace resolved but nothing proves which agent the launcher runs),
+     * agent_settings (the agent's own settings decide its permission, so there is no mode Persona could grant),
+     * computer_offline (its computer is not connected), target_unresolved (its computer, folder, launcher or
+     * conversation could not be settled, or changed since the card). Omitted for any other reason; a client shows its
+     * generic sentence for a value it does not know.
+     */
+    @SerialName("unverified_cause") val unverifiedCause: String? = null,
     val workspace: String? = null,
     @SerialName("role_label") val roleLabel: String? = null,
 )
