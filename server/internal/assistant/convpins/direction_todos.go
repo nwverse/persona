@@ -3,6 +3,7 @@ package convpins
 import (
 	"cmp"
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -10,16 +11,19 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
+// ErrDirectionClaimStale is returned by editDirChecked when a candidate to-do ceased to satisfy direction claim or
+// clear preconditions before the to-do write lock was acquired.
+var ErrDirectionClaimStale = errors.New("direction to-do edit preconditions changed")
+
 // DirectionTodoOps wires the assistant root's to-do reads and writes into direction lifecycle transitions.
 type DirectionTodoOps struct {
-	ensureLoaded func(context.Context) error
-	isLeader     func(context.Context, string) bool
-	candidates   func() []tododir.ClaimCandidate
-	clearable    func(string) []string
-	stillOpen    func(string) (string, bool)
-	stillClear   func(string, string) bool
-	editDir      func(context.Context, string, db.TodoEdit) error
-	logf         func(string, ...any)
+	ensureLoaded   func(context.Context) error
+	isLeader       func(context.Context, string) bool
+	candidates     func() []tododir.ClaimCandidate
+	clearable      func(string) []string
+	stillClear     func(string, string) bool
+	editDirChecked func(context.Context, string, db.TodoEdit, func() error) error
+	logf           func(string, ...any)
 }
 
 // NewDirectionTodoOps constructs DirectionTodoOps without exposing mutable record fields.
@@ -28,20 +32,18 @@ func NewDirectionTodoOps(
 	isLeader func(context.Context, string) bool,
 	candidates func() []tododir.ClaimCandidate,
 	clearable func(string) []string,
-	stillOpen func(string) (string, bool),
 	stillClear func(string, string) bool,
-	editDir func(context.Context, string, db.TodoEdit) error,
+	editDirChecked func(context.Context, string, db.TodoEdit, func() error) error,
 	logf func(string, ...any),
 ) DirectionTodoOps {
 	return DirectionTodoOps{
-		ensureLoaded: ensureLoaded,
-		isLeader:     isLeader,
-		candidates:   candidates,
-		clearable:    clearable,
-		stillOpen:    stillOpen,
-		stillClear:   stillClear,
-		editDir:      editDir,
-		logf:         logf,
+		ensureLoaded:   ensureLoaded,
+		isLeader:       isLeader,
+		candidates:     candidates,
+		clearable:      clearable,
+		stillClear:     stillClear,
+		editDirChecked: editDirChecked,
+		logf:           logf,
 	}
 }
 
@@ -93,10 +95,13 @@ func ClearEndedDirectionLabels(ctx context.Context, id, shortID string, ops Dire
 	}
 	none := ""
 	for _, tid := range ops.clearable(id) {
-		if !ops.stillClear(tid, id) {
-			continue
-		}
-		if err := ops.editDir(ctx, tid, db.TodoEdit{DirectionID: &none}); err != nil {
+		err := ops.editDirChecked(ctx, tid, db.TodoEdit{DirectionID: &none}, func() error {
+			if !ops.stillClear(tid, id) {
+				return ErrDirectionClaimStale
+			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, ErrDirectionClaimStale) {
 			ops.logf("direction %s ended: to-do %s keeps its label: %v", shortID, tid, err)
 		}
 	}
@@ -128,12 +133,16 @@ func ClaimPromotedDirectionTodos(ctx context.Context, id, shortID string, previo
 	claimed := 0
 	dir := id
 	for _, tid := range ids {
-		curDir, ok := ops.stillOpen(tid)
-		if !ok || strings.TrimSpace(curDir) != "" {
-			continue
-		}
-		if err := ops.editDir(ctx, tid, db.TodoEdit{DirectionID: &dir}); err != nil {
-			ops.logf("direction %s promoted: to-do %s kept unassigned direction: %v", shortID, tid, err)
+		err := ops.editDirChecked(ctx, tid, db.TodoEdit{DirectionID: &dir}, func() error {
+			if !ops.isLeader(ctx, id) || !tododir.CanClaimPromotedDirection(id, tid, ops.candidates(), endedNS, promotedNS) {
+				return ErrDirectionClaimStale
+			}
+			return nil
+		})
+		if err != nil {
+			if !errors.Is(err, ErrDirectionClaimStale) {
+				ops.logf("direction %s promoted: to-do %s kept unassigned direction: %v", shortID, tid, err)
+			}
 			continue
 		}
 		claimed++
@@ -145,25 +154,50 @@ func ClaimPromotedDirectionTodos(ctx context.Context, id, shortID string, previo
 }
 
 // BackfillPromotedDirectionTodos reconciles pre-existing stranded open to-dos for already-active directions on to-do load,
-// fencing by each direction's promotion timestamp so post-promotion manual direction_id clears are preserved.
+// fencing by each direction's promotion timestamp and prior end timestamp (when reopened) so post-promotion manual
+// direction_id clears and ended-direction detachments are preserved across restarts.
 func BackfillPromotedDirectionTodos(
 	ctx context.Context,
 	mainID string,
 	leaders []string,
 	shortID func(string) string,
-	promotedAt func(context.Context, string) (time.Time, bool),
+	fences func(context.Context, string) (promotedAt, previouslyEndedAt time.Time, ok bool),
 	ops DirectionTodoOps,
 ) {
 	for _, id := range leaders {
 		if id == "" || id == mainID {
 			continue
 		}
-		at, ok := promotedAt(ctx, id)
+		at, prevEnded, ok := fences(ctx, id)
 		if !ok || at.IsZero() {
 			continue
 		}
-		ClaimPromotedDirectionTodos(ctx, id, shortID(id), time.Time{}, at, true, ops)
+		ClaimPromotedDirectionTodos(ctx, id, shortID(id), prevEnded, at, true, ops)
 	}
+}
+
+// ReopenDirectionFence updates a direction's prior-end fence and clears EndedAt when an ended direction becomes active
+// again, returning the recorded prior end timestamp (or zero if it was not ended). When resetAt is true, *at is moved
+// to now to match makeDirection's active-since timestamp.
+func ReopenDirectionFence(endedAt, lastEndedAt **time.Time, at *time.Time, now time.Time, resetAt bool) time.Time {
+	if *endedAt == nil {
+		return time.Time{}
+	}
+	prev := **endedAt
+	*lastEndedAt = &prev
+	*endedAt = nil
+	if resetAt && at != nil {
+		*at = now
+	}
+	return prev
+}
+
+// DerefTime returns *t or the zero time when t is nil.
+func DerefTime(t *time.Time) time.Time {
+	if t == nil {
+		return time.Time{}
+	}
+	return *t
 }
 
 // PreserveDirectionTitle copies a direction's current display name back to assistant.titles when it leaves
