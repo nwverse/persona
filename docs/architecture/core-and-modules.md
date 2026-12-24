@@ -117,10 +117,10 @@ missing quietly.
 | `mcp_tools` | Yes | `Host.AddMCPTool(modapi.MCPTool)`: the assistant lists and dispatches the declared tool only while the module is loaded ("Assistant tools" below). The history import retains its existing host commands through `knowledgeuihost.Tools` |
 | `background_jobs` | Yes | `Host.AddBackgroundJob(name, run)`: all jobs of one module share a child context of `Service.Run`. When a module is unloaded, the manager withdraws its contributions, cancels the jobs, and waits for them to exit before it can start that owner again |
 | `record_collections` | Yes | `Host.Records()` serves `Get`, ordered/cursor-paginated `Scan` and atomic version-checked `Commit` for exactly the manifest's collection names. Built-in modules share the extension `storage_records` engine and its bounds, quotas, concurrency gate, revision checks and idempotent batches, but each manager and `module:<id>` owner has its own storage space. An undeclared collection is refused before storage, and a module with no list loads unchanged with no record access. No module-owned table or migration is involved |
-| `schedules`: `facts` | No | The daily briefing is a standard extension. The existing scheduler supplies occurrences, not a module registration. |
-| `schedules` (others), `prompt_sections`, `db_migrations`, `i18n_namespaces`, `node_programs`, `channel_kinds`, `frame_handlers`, `push_categories`, `shell_places`, `chat_card_kinds`, `composer_actions`, `chat_accessories` | Not yet | Declared but not served: each gets a `Host` method when its first module moves (#13408 remaining work, #13400 to #13403) |
+| `schedules` (module-owned slots) | Yes | `Host.Schedules()`: the module names its slots in `schedules` and registers one occurrence consumer per name while loaded. The manager owns the schedule store and gates every `EnsureTask`/`Inspect`/`SetEnabled`/`Retire` call to the calling module and to a consumer live in the current kernel generation; occurrences dispatch only to that registered consumer. Task Workspace's `okr-collection` is the first consumer. The daily briefing's `facts` routine stays a standard extension supplied by the existing scheduler, not a module slot |
+| `prompt_sections`, `db_migrations`, `i18n_namespaces`, `node_programs`, `channel_kinds`, `frame_handlers`, `push_categories`, `shell_places`, `chat_card_kinds`, `composer_actions`, `chat_accessories` | Not yet | Declared but not served: each gets a `Host` method when its first module moves (#13408 remaining work, #13400 to #13403) |
 
-Extensions get the same-purpose capabilities as extension points rather than module slots: an extension declares `schedules` jobs (armed and paused with the extension by the extension manager, #13402) and `notification_categories` alert kinds (#13402), while the `schedules` and `push_categories` module slots in the table stay unserved for built-in modules.
+Extensions get the same-purpose capabilities as extension points rather than module slots: an extension declares `schedules` jobs (armed and paused with the extension by the extension manager, #13402) and `notification_categories` alert kinds (#13402). The built-in module `schedules` slot above is a separate module-owned registration, while the `push_categories` module slot stays unserved for built-in modules.
 
 Route validation uses the real `http.ServeMux` conflict rules, including equivalent wildcard patterns, against the core
 and previously accepted modules. The reserved tool names include conditional core tools and compatibility aliases. A
@@ -264,7 +264,7 @@ What switched off means, by seam (each port follows `Set.On`; a build without th
 
 | Seam | Module | While switched off |
 | --- | --- | --- |
-| Kernel slots (`settings`, `feature`, `hub_routes`, `mcp_tools`, `background_jobs`, `record_collections`, schedule facts) | every module | Not loaded: no setting, route, tool, job or record access, and its `module.<id>` flag is gone from the hello |
+| Kernel slots (`settings`, `feature`, `hub_routes`, `mcp_tools`, `background_jobs`, `record_collections`, module schedules) | every module | Not loaded: no setting, route, tool, job, schedule registration or record access, and its `module.<id>` flag is gone from the hello |
 | `server/internal/builtinext` (`RegisterStandard`, `ProvideVoice`) | `volc`, `voice` | The built-in extension is not registered or started; no meeting transcribes with it |
 | `server/internal/builtinext` (`AddProgram`) | `volc`, `voice` | The extension host starts no `personad volc` / `personad voice`, a `hub.json` entry's included (`ProgramOff`: it fails as the unknown subcommand would). The subcommand stays in the binary |
 | `server/internal/builtinext` (`RegisterBuiltinProgramModulePresent`) | `computer-use` | The extension manager withdraws the programs the module owns (`ego`, `cua`): their tools and surfaces go, as in a build without the module, where the tag-free ownership finds no provider present |
@@ -705,9 +705,10 @@ manifest declares `feature: module.recording`, which the kernel announces while 
 
 - **The seam**: the core reaches it through `server/internal/recordinghost`, in the core's own terms (`Layer`: what
   the core asks of it; `Host`: what it asks of the core). `server/internal/modules/all/recording.go` provides it under
-  `!persona_without_recording && !persona_core_only`; the assistant makes one layer per manager before it registers
-  the knowledge base's routes (`internal/assistant/recording.go`, `loadRecording`), unless the `modules` row switches
-  it off. The routes, room tools and loops stay on this seam rather than the kernel's `hub_routes`, `mcp_tools` and
+  `!persona_without_recording && !persona_core_only`; the assistant makes a legacy layer per manager before it registers
+  the knowledge base's routes (`internal/assistant/recording.go`, `loadRecording`) only when the explicit
+  `assistant.recording_writer` selection is `legacy`, and never in the default `candidate` mode. The routes, room
+  tools and loops stay on this seam rather than the kernel's `hub_routes`, `mcp_tools` and
   `background_jobs` slots: the routes are registered with the knowledge base's route guard, the room tools are guest
   tools (not assistant tools) and the loops run on the knowledge base's own schedule, so each moves when the kernel
   can carry those.
@@ -727,10 +728,11 @@ manifest declares `feature: module.recording`, which the kernel announces while 
   `server/extensions/recording` module (its own Go module, 60 production files) imports only the public SDK and the
   standard library — never `server/internal` — and carries `kbport`, `sessionport` and the pure `echo`, `livealgo`,
   `materialalgo`, `minutesalgo` and `recapalgo` rule packages; the module's writers call the same `kbport.Store` through
-  `core.KBDoc()`. The extension stays bundled but off by default. The heavy runtime cutover — writers and write path,
-  the HTTP routes and the audio WebSocket moving behind these ports, and retiring `internal/modules/recording` — is
-  tracked separately as Wave C; until then the recordinghost seam and the module above stay the active path and the
-  Core read routes keep recordings readable with the module off.
+  `core.KBDoc()`. From Wave C5e the extension is bundled and enabled by default as the `candidate` writer when
+  `assistant.recording_writer` is absent or empty. An explicit `legacy` selection keeps the recordinghost module as
+  the single writer and supports same-directory rollback; Wave C7 retires that module and its host seam after
+  candidate-mode production paths have zero legacy calls. Until then the Core read routes keep recordings readable
+  with the module off.
 - **Times as configuration**: the module's times (its `timings.go`, pinned by `TestDefaultTimings`) and the
   attending feeder's clock and timer come through `Host.Timings` and `Host.FeedClock` from
   `assistant.Options.RecordingTimings`, `RecordingTimingLists`, `RecordingFeedNow` and `RecordingFeedAfter`: a test and

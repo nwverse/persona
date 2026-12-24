@@ -26,6 +26,13 @@ type Options struct {
 	// manager-resolved installation on every call; a different generation revokes old occurrences.
 	InstallationID string
 	DefaultItems   []ItemID
+	// SendAllowed is the host-owned enablement/notification gate checked before
+	// every reminder round. Nil means allowed (standalone tests). A false result
+	// skips the round without consuming or failing the persisted occurrence.
+	SendAllowed func(context.Context) bool
+	// GatePollInterval overrides the suppressed-state poll interval. Production
+	// leaves it at the host-state cache interval; tests shorten it.
+	GatePollInterval time.Duration
 }
 
 // Intake is one Health intake feature. It implements healthapi.Page,
@@ -39,6 +46,8 @@ type Intake struct {
 	locale       string
 	installation string
 	defaultItems []ItemID
+	sendAllowed  func(context.Context) bool
+	gatePoll     time.Duration
 
 	commandMu sync.Mutex
 	sendMu    sync.Mutex
@@ -81,6 +90,8 @@ func New(options Options) (*Intake, error) {
 		locale:       locale,
 		installation: options.InstallationID,
 		defaultItems: cloneIDs(defaults),
+		sendAllowed:  options.SendAllowed,
+		gatePoll:     options.GatePollInterval,
 		wake:         make(chan struct{}, 1),
 	}, nil
 }
@@ -277,6 +288,56 @@ func (in *Intake) ListEntries(ctx context.Context, from, until time.Time) ([]Ent
 		return nil, ErrInvalidEntry
 	}
 	return in.store.EntriesBetween(ctx, from, until)
+}
+
+// ChangePage is one sequence-ordered entry change page, including tombstones.
+// Next is the sequence to pass as after for the following page.
+type ChangePage struct {
+	Changes []Entry
+	Next    int64
+	HasMore bool
+}
+
+// EntryChangeStore is the narrow ordered-scan capability used by the legacy
+// compatibility feed. Stores that cannot scan by sequence fail as unavailable
+// rather than pretending that a time-range query is a change cursor.
+type EntryChangeStore interface {
+	EntryChanges(ctx context.Context, after int64, limit int) ([]Entry, error)
+}
+
+// Changes returns entries and tombstones strictly after seq. A zero after
+// starts at the beginning of the entry collection.
+func (in *Intake) Changes(ctx context.Context, after int64, limit int) (ChangePage, error) {
+	if in.store == nil {
+		return ChangePage{}, ErrUnavailable
+	}
+	if after < 0 {
+		return ChangePage{}, ErrInvalidEntry
+	}
+	if limit == 0 {
+		limit = 100
+	}
+	if limit < 1 || limit > 1000 {
+		return ChangePage{}, ErrInvalidEntry
+	}
+	store, ok := in.store.(EntryChangeStore)
+	if !ok {
+		return ChangePage{}, ErrUnavailable
+	}
+	rows, err := store.EntryChanges(ctx, after, limit+1)
+	if err != nil {
+		return ChangePage{}, err
+	}
+	page := ChangePage{Changes: []Entry{}, Next: after}
+	if len(rows) > limit {
+		page.HasMore = true
+		rows = rows[:limit]
+	}
+	if len(rows) > 0 {
+		page.Changes = rows
+		page.Next = rows[len(rows)-1].Seq
+	}
+	return page, nil
 }
 
 // Dashboard returns a bounded local-calendar view for the owner location.

@@ -22,7 +22,9 @@ import (
 type Hello struct {
 	// UIPlacementsOwner is present only on the manager serving the hub's shared Interface Layout.
 	UIPlacementsOwner UIPlacementOwnerRef `json:"ui_placements_owner,omitzero"`
-	Owner             string              `json:"owner"`
+	// UIPlacementHubScope binds private usage reads to this Manager connection.
+	UIPlacementHubScope string `json:"ui_placement_hub_scope,omitempty"`
+	Owner               string `json:"owner"`
 	// OwnerNotes is manager.json's assistant.notes: what the assistant knows about the user until "About me" is edited.
 	OwnerNotes string `json:"owner_notes"`
 	// AssistantName is what the owner calls this assistant (a custom name, else the chosen look's), which its prompts
@@ -84,6 +86,9 @@ type Hello struct {
 	// SessionsPatch: the hub takes incremental machine lists (EventFleetSessionsPatch, #24003). An older hub
 	// omits it, and the manager tells whole lists as before.
 	SessionsPatch bool `json:"sessions_patch,omitempty"`
+	// TodosTold: the hub leaves out of what an extension reads the to-dos a list does not name in TodosTold, and takes a patch of
+	// that field alone without touching the rows. An older hub never sends it; a manager then does not say which may be named.
+	TodosTold bool `json:"todos_told,omitempty"`
 	// ApprovalMirrors: the hub validates deterministic display copies, normalizes their actions to the authoritative
 	// interaction and withdraws them with it. An older hub omits this; the manager then sends only authoritative cards.
 	ApprovalMirrors bool `json:"approval_mirrors,omitempty"`

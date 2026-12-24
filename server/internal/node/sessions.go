@@ -87,7 +87,7 @@ func (n *Node) sessionListIncompleteWithWriters(pass *codexListPass, recordLog, 
 	unavailableHomes := 0
 	var snap runtimeListSnapshot
 	if pass != nil {
-		unavailableHomes = len(pass.unavailableHomes)
+		unavailableHomes = pass.coverage.Missing(pass.unavailableHomes)
 		snap = pass.runtimeSnap
 	}
 	unlistedName, unlistedRuntime := n.runtimes.incompleteSince(snap)

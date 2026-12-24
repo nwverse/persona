@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -378,7 +379,7 @@ func (s *Service) openPlans(ctx context.Context, conversation string, since time
 	if st := s.store(); st == nil {
 		s.tasks.mu.Lock()
 		for _, p := range s.tasks.plans {
-			if p.Conversation == conversation {
+			if p.Conversation == conversation && p.State == planOpen {
 				cp := *p
 				cp.Tasks = slices.Clone(p.Tasks)
 				all = append(all, &cp)
@@ -386,15 +387,14 @@ func (s *Service) openPlans(ctx context.Context, conversation string, since time
 		}
 		s.tasks.mu.Unlock()
 	} else {
-		rows, err := st.TaskPlans(ctx, conversation)
-		if err != nil {
-			return nil
-		}
-		for _, r := range rows {
-			all = append(all, planFromRow(r))
+		rows, err := db.OpenTaskPlansForConversation(ctx, st, conversation)
+		if err == nil {
+			for _, r := range rows {
+				all = append(all, planFromRow(r))
+			}
 		}
 	}
-	out := slices.DeleteFunc(all, func(p *TaskPlan) bool { return p.State != planOpen || len(p.Tasks) == 0 || !p.CreatedAt.After(since) })
+	out := slices.DeleteFunc(all, func(p *TaskPlan) bool { return len(p.Tasks) == 0 || !p.CreatedAt.After(since) })
 	slices.SortFunc(out, func(a, b *TaskPlan) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	return out
 }
@@ -504,12 +504,8 @@ func leaderReportText(l i18n.Lang, kind string, t Todo, note, section string) st
 func (s *Service) directionIdleSync(ctx context.Context, now time.Time) {
 	cfg := s.settings(ctx)
 	_, quiet := autopullInQuietHours(cfg, now)
-	h := &directionIdleHost{Base: s, s: s, names: map[string]string{}}
-	if leads, ok := s.directionLeadIDs(ctx); ok {
-		h.names = s.leaderNames(ctx, leads)
-	}
-	directionidle.Run(ctx, now, directionidle.NewConfig(cfg.DirectionIdleHours, quiet,
-		cfg.Main, cfg.BackgroundSupervisor), h)
+	h := &directionIdleHost{Base: s, s: s} // names are resolved by the first raise (Seat), not by every sweep (#39826)
+	directionidle.Run(ctx, now, directionidle.NewConfig(cfg.DirectionIdleHours, quiet, cfg.Main, cfg.BackgroundSupervisor), h)
 }
 
 type directionIdleHost struct {
@@ -554,6 +550,10 @@ func (h *directionIdleHost) LastTurnEnd(ctx context.Context, lead string) (time.
 func (h *directionIdleHost) Seat(ctx context.Context, lead string) (string, string) {
 	// A direction seat carries no space_slug (assistant_supervisors CHECK): its conversation's, as a caller's (#33595).
 	// None told is "", which the digest re-reads and takes as private when still unknown (noticePrivate, #34853).
+	if h.names == nil {
+		leads, _ := h.Leads(ctx) // unreadable: no names, so the sweep falls back to the id as before
+		h.names = h.s.leaderNames(ctx, leads)
+	}
 	return h.names[lead], h.s.agentCallerSpace(ctx, h.s.directionMachineNow(ctx, lead), lead)
 }
 

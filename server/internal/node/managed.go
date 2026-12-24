@@ -136,6 +136,30 @@ func (n *Node) managedCatalog(name string) (proto.ManagedLauncher, bool) {
 	return l, ok
 }
 
+// localLauncher says whether name is a launcher that is this computer's own CLI (proto.ManagedLauncher.Local):
+// Persona adds no environment or settings of its own to it.
+func (n *Node) localLauncher(name string) bool {
+	l, ok := n.managedLauncher(name)
+	return ok && l.Local
+}
+
+// gatewayManaged says whether name is a launcher Persona runs on a gateway and key of its own. A local launcher signs
+// in as the computer's own does, and switching a conversation treats it as one.
+func (n *Node) gatewayManaged(name string) bool {
+	l, ok := n.managedLauncher(name)
+	return ok && !l.Local
+}
+
+// readyLocalLauncher pulls the settings of name when it is a local launcher held without them (on demand, after a
+// restart): its config directory is in them, and a switch that does not know it would resume in the wrong place.
+func (n *Node) readyLocalLauncher(ctx context.Context, name string) error {
+	if l, ok := n.managedLauncher(name); ok && l.Local && l.Withheld {
+		_, err := n.readyManagedLauncher(ctx, name)
+		return err
+	}
+	return nil
+}
+
 // errManagerAway: a withheld provider's secrets were never fetched and the manager cannot be asked now.
 func errManagerAway(name string) error {
 	return fmt.Errorf("cannot reach the hub to fetch the settings of %s; they come when it is back "+
@@ -239,6 +263,9 @@ func (n *Node) launcherCommandQ(name string, q func(string) string) string {
 		if len(words) == 1 && filepath.IsAbs(words[0]) { // the ChatGPT app's codex, which the shell does not find
 			return q(words[0])
 		}
+	}
+	if filepath.IsAbs(name) {
+		return q(name)
 	}
 	return name
 }
@@ -496,6 +523,10 @@ func canProbeManagedDirectly(agent string) bool {
 }
 
 type launcherEnvResponse struct {
+	// Local and Program: a launcher that is the computer's own CLI (proto.ManagedLauncher.Local) and the program it
+	// runs. An older node sends neither, and is never given one.
+	Local         bool              `json:"local"`
+	Program       string            `json:"program"`
 	Agent         string            `json:"agent"`
 	Model         string            `json:"model"`
 	Effort        string            `json:"effort"`
@@ -526,6 +557,9 @@ type launcherEnvResponse struct {
 
 func (resp *launcherEnvResponse) claudeArgs(args []string, nodeDir string, warn func(string)) ([]string, error) {
 	launcherArgs := nodekit.LauncherArgsBesidePromptFile(runtime.GOOS, nodeDir, resp.Args, args)
+	if resp.Local {
+		return resp.localClaudeArgv(args, launcherArgs), nil // no --settings of Persona's, as a shell launcher gets none
+	}
 	// Translate gateway tiers before assembling the command, then use the arguments Claude will actually see.
 	args = gatewayModelArgsFor(args, resp.Env, resp.DisableOneMillionSuffix, warn)
 	launcherArgs = gatewayModelArgsFor(launcherArgs, resp.Env, resp.DisableOneMillionSuffix, warn)
@@ -539,6 +573,34 @@ func (resp *launcherEnvResponse) claudeArgs(args []string, nodeDir string, warn 
 	resp.Env, resp.Clear = sessionOutput(env, resp.Clear, resp.MaxOutput, model)
 	effort := launchEffort(resp.Effort, resp.NoEffort, model)
 	return claudePowerShellArgs(context.Background(), nodeDir, claudeEffortArgs(argv, len(argv)-len(args), effort))
+}
+
+// localClaudeArgv is the command line of a local launcher: its program, the registered arguments, the registered
+// model when neither they nor the caller name one, and the caller's arguments as given. No tier alias is rewritten
+// and no setting is touched: the program answers for its own gateway and models.
+func (resp *launcherEnvResponse) localClaudeArgv(args, launcherArgs []string) []string {
+	argv := launchArgv("claude", args, launcherArgs, "", "", nil, "")
+	argv[0] = cmp.Or(resp.Program, "claude")
+	own := len(argv) - len(args) // where the caller's arguments start
+	if resp.Model != "" && modelArg(argv[1:]) == "" {
+		argv = slices.Insert(argv, own, "--model", resp.Model)
+		own += 2
+	}
+	return claudeEffortArgs(argv, own, resp.Effort)
+}
+
+// localProgram is the file a local launcher runs: its program's name on this process's PATH, or the path given (a "~/"
+// one in this computer's home). Only a file: a shell function or alias of the same name is never run, so a function
+// that calls the launcher cannot recurse.
+func localProgram(program string) (string, error) {
+	if rest, ok := strings.CutPrefix(program, "~/"); ok {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		program = filepath.Join(home, rest)
+	}
+	return exec.LookPath(cmp.Or(program, "claude"))
 }
 
 // Launch is `personad launch [--ticket <ticket>] <name> [claude args…]`: the managed launcher's settings from the
@@ -560,7 +622,11 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 		agent = "claude"
 	}
 	var exe string
-	if os.Getenv(managedModelProbeEnv) == "1" {
+	if resp.Local {
+		if exe, err = localProgram(resp.Program); err != nil {
+			return errors.New(nodekit.LocalProgramLine(name, cmp.Or(resp.Program, "claude"), err))
+		}
+	} else if os.Getenv(managedModelProbeEnv) == "1" {
 		// Prefer the probe's on-disk CLI before agentExecutable would look in the user's shell.
 		exe = managedProbeExecutable(agent)
 	}
@@ -581,7 +647,7 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 	if agent == "claude" {
 		if runtime.GOOS == "windows" {
 		}
-		if len(resp.Clear) == 0 {
+		if len(resp.Clear) == 0 && !resp.Local {
 			resp.Clear = legacyEnvClear
 		}
 		warn := func(msg string) { fmt.Fprintf(os.Stderr, "personad launch %s: %s\n", name, msg) }
@@ -589,22 +655,27 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 		if err != nil {
 			return fmt.Errorf("personad launch %s: %w", name, err)
 		}
-		resp.Clear = inheritedOutputClear(resp.Clear, resp.Env, os.Getenv) // a session Persona launched runs this one
+		if !resp.Local {
+			resp.Clear = inheritedOutputClear(resp.Clear, resp.Env, os.Getenv) // a session Persona launched runs this one
+		}
 		resp.Clear, resp.Env = launchEnvFor(resp.Clear, resp.Env, os.Getenv("PERSONA_ASSISTANT") == "1")
 		if resp.NoProxyMerge != nil { // the inherited bypasses still hold for what claude runs
 			resp.Env = withInheritedNoProxy(resp.Env, func(k string) string { return cmp.Or(resp.NoProxyMerge[k], os.Getenv(k)) })
 		}
 		env = append(withoutEnv(os.Environ(), resp.Clear), resp.Env...)
-		// A proxy the shell still names that no longer answers would hold every request (deadproxy.go, #5953).
-		env = netdiag.WithoutDeadProxies(env, resp.Env, envValue(resp.Env, "ANTHROPIC_BASE_URL"),
-			func(msg string) { fmt.Fprintf(os.Stderr, "personad launch %s: %s\n", name, msg) })
-		if os.Getenv("PERSONA_ASSISTANT") == "1" {
+		// A proxy the shell still names that no longer answers would hold every request (deadproxy.go, #5953). A local
+		// launcher's program keeps the shell's environment as it is: its proxies, its cache and its key are its own.
+		if !resp.Local {
+			env = netdiag.WithoutDeadProxies(env, resp.Env, envValue(resp.Env, "ANTHROPIC_BASE_URL"),
+				func(msg string) { fmt.Fprintf(os.Stderr, "personad launch %s: %s\n", name, msg) })
+		}
+		if os.Getenv("PERSONA_ASSISTANT") == "1" && !resp.Local {
 			argv, env, err = applyCacheProxyNoProxy(argv, env, resp.Clear, resp.NoProxyMerge, nodeDir, os.Getenv)
 			if err != nil {
 				return fmt.Errorf("personad launch %s: %w", name, err)
 			}
 		}
-		if !crossManagedProfileEnv(env, name, nodeDir) {
+		if !resp.Local && !crossManagedProfileEnv(env, name, nodeDir) {
 			if err := approveClaudeAPIKey(env); err != nil { // apikeyapproval.go: else Claude asks whether to use the key, default No
 				fmt.Fprintf(os.Stderr, "personad launch %s: could not mark the API key as approved for Claude Code: %v\n", name, err)
 			}
@@ -1062,9 +1133,14 @@ func (n *Node) launcherEnv(name string) map[string]any {
 	}
 	env := managedEnv(l)
 	out := map[string]any{"env": env, "clear": envClearFor(l), "args": l.Args, "agent": l.AgentType(), "model": l.Model}
+	if l.Local {
+		out["local"], out["program"] = true, l.ProgramName()
+	}
 	if l.AgentType() == "claude" {
 		out["config_fingerprint"] = managedClaudeFingerprint(l)
-		out["model_defaults"] = managedClaudeModelDefaults(l, env)
+		if !l.Local {
+			out["model_defaults"] = managedClaudeModelDefaults(l, env)
+		}
 		if l.DisableOneMillionSuffix {
 			out["disable_one_million_suffix"] = true
 		}

@@ -46,6 +46,10 @@ type Host interface {
 	Canonical(machine string) string
 	// ConversationMachine is Service.conversationMachine.
 	ConversationMachine(ctx context.Context, sid string, machine string) string
+	// RootMachine is Service.rootMachine.
+	RootMachine(sid, machine string) string
+	// SameConversationMachine is Service.sameConversationMachine.
+	SameConversationMachine(sid, a, b string) bool
 	// DeviceLayer is Service.devs.
 	DeviceLayer() DeviceLayer
 	// ExternalScope is Service.externalScope.
@@ -197,6 +201,7 @@ type Component struct {
 	agyRunCooling      agyRunCooldowns   // Antigravity accounts a model.run found out of quota (agy_run_rotation.go)
 	// cursorPushMu sends one Cursor CLI history switch to the computers at a time (discovered_cursor_history.go).
 	cursorPushMu sync.Mutex
+	dispatch     dispatchAnswers // the overlap check's answers of the last minutes (judge_dispatch.go)
 }
 
 // New is the models component on h, its books empty as the Service's were.

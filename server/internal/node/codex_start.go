@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/startreceipt"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
@@ -202,14 +203,22 @@ func codexExecutionArgs(argv []string, e modelExecution) []string {
 // given (adoptedPane: a switch from Claude Code, engine_switch.go) it starts there, and a start that fails leaves that
 // pane open: what it left in front is for the caller to clear.
 func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launcher string, argv []string, execution modelExecution, prompt, ws, tabName, mode string) (*proto.Session, error) {
-	if runtime.GOOS == "windows" && codexModeIsReadOnly(mode) && codexOnRemote(argv) {
+	remote, hookActive := codexOnRemote(argv), launchhook.Configured(os.Environ())
+	doubt, script := n.codexWrapperDoubt(launcher, argv, false)
+	if runtime.GOOS == "windows" && codexModeIsReadOnly(mode) && (remote || doubt != "") {
 		return nil, fmt.Errorf("%s", i18n.T(i18n.From(ctx), "node-codex-start.readonly_remote"))
+	}
+	if hookActive && remote {
+		return nil, fmt.Errorf("codex --remote connects to an external app-server and cannot run while %s is active", launchhook.EnvVar)
+	}
+	if err := nodekit.CodexWrapperStartRefusal(doubt, script, hookActive, codexModeIsReadOnly(mode) || execution.EnforceReadonly || execution.Visitor); err != nil {
+		return nil, err
 	}
 	if execution.Source.Role == "" {
 		execution.Source.Role = "task_agent"
 	}
 	execution.Source.Session = "" // a fresh Codex thread has no Persona session ID yet
-	if execution.Model == "" && !codexOnRemote(argv) && !codexArgvHasModelOrProfile(argv) {
+	if execution.Model == "" && !remote && !codexArgvHasModelOrProfile(argv) {
 		if codexHome, ok := n.codexConfigHomeForArgv(argv); ok {
 			if err := validateCodexConfigModel(codexHome); err != nil {
 				return nil, err
@@ -267,13 +276,12 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	// Read-only Windows tools authenticate against the local Codex process.
 	// A prepared shared thread would put its tool descendants under a daemon.
 	// When an external launch-exec hook is active, skip prepared shared threads for the same reason.
-	hookActive := launchhook.Configured(os.Environ())
 	dedicatedInstructions := execution.TaskInstructions != "" && slices.Contains(argv, codexTaskConfig(execution.TaskInstructions))
 	// A visitor must start with its own process configuration, never a
 	// thread prepared on the shared daemon.
 	if execution.Visitor || execution.CodexEffortFallback == proto.CodexFallbackAnnounced {
 		runs.Effort = execution.Effort
-	} else if !hookActive && !(runtime.GOOS == "windows" && codexModeIsReadOnly(mode) && !codexOnRemote(argv)) && (clearingSession(ctx) != nil || execution.CompactHandoffID != "" || shouldPrepareCodexThread(argv, cwd, runs, dedicatedInstructions)) {
+	} else if !hookActive && !(runtime.GOOS == "windows" && codexModeIsReadOnly(mode) && !remote) && (clearingSession(ctx) != nil || execution.CompactHandoffID != "" || shouldPrepareCodexThread(argv, cwd, runs, dedicatedInstructions)) {
 		var err error
 		prepared, err = n.prepareCodexEffort(ctx, launch, argv, cwd, execution, reportToken)
 		if err != nil {
@@ -285,7 +293,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			}
 			return nil, err
 		}
-		if prepared == nil && runs.Effort != "" && execution.CodexEffortFallback == proto.CodexFallbackNotify && !codexOnRemote(argv) {
+		if prepared == nil && runs.Effort != "" && execution.CodexEffortFallback == proto.CodexFallbackNotify && !remote {
 			return nil, refusal(proto.CodeCodexEffortTerminal, i18n.T(i18n.From(ctx), "assistant-tasks.codex_effort_terminal"), nil)
 		}
 	}
@@ -319,16 +327,13 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		if localReports {
 			argv = insertBeforeDashDash(argv, readonlyreport.Args(n.bin))
 		}
-		if hookActive && codexOnRemote(argv) {
-			return nil, fmt.Errorf("codex --remote connects to an external app-server and cannot run while %s is active", launchhook.EnvVar)
-		}
 		if n.codexOnSharedDaemon(argv) && !hookActive {
 			home, _ := n.codexConfigHomeForArgv(argv)
 			if err := n.healCodexDaemonSocket(ctx, firstNonEmpty(home, n.codexHome())); err != nil {
 				return nil, err // a new tab would only show Codex failing to connect after the startup wait
 			}
 		}
-		if codexOnRemote(argv) {
+		if remote {
 			// A launcher on an explicit app-server (--remote) sends no directory unless told one.
 			argv = append(argv, "-C", cwd)
 		}
@@ -565,6 +570,27 @@ func (n *Node) codexStartAgent(ctx context.Context, id, pane, cwd, status string
 // codexOnRemote: the launcher attaches to an app-server of its own (--remote).
 func codexOnRemote(argv []string) bool { return codexstart.OnRemote(argv) }
 
+// codexScriptRemote reports whether launcher (or an absolute script path in argv) is a
+// wrapper script that passes remote flags or contains an invocation that cannot be statically audited.
+func (n *Node) codexScriptRemote(launcher string, argv []string) bool {
+	doubt, _ := n.codexWrapperDoubt(launcher, argv, false)
+	return doubt != ""
+}
+
+func (n *Node) codexWrapperDoubt(launcher string, argv []string, readOnly bool) (reason, where string) {
+	if _, managed := n.managedLauncher(launcher); managed {
+		return "", ""
+	}
+	return nodekit.CodexWrapperDoubt(launcher, argv, n.bin, n.home, scriptMaxSize, readOnly, codexCLIExecutable,
+		func(p string) (bool, bool, bool, bool) { return codexScriptStaticAudit(p, n.home) },
+		n.codexScriptProgram, n.cachedScriptLauncher(launcher), n.codexCanonicalBin())
+}
+
+func (n *Node) codexScriptProgram(path string) (string, string, bool) {
+	sp, err := scriptProbeIn(path, n.home, nil)
+	return sp.Agent, sp.program, err == nil
+}
+
 // claimCodexThread reserves a matched public thread ID for pane. Another pane's binding or in-flight claim wins without
 // making this waiter stop: it keeps scanning for the next matching rollout instead.
 func (n *Node) claimCodexThread(pane, id string) bool {
@@ -762,7 +788,7 @@ func codexShellEnvCarriers(assignments []string) (args, env []string) {
 const codexNativeStartScript = `
 builtin cd -- "$1" || exit
 shift
-` + codexShellRestoreEnv + opGuardShellRestorePathSnippet + `
+` + codexShellRestoreEnv + secgate.OpGuardShellRestorePathSnippet + `
 if [[ -n "${PERSONA_MODEL_SOURCE_BIN-}" && -n "${PERSONA_MODEL_SOURCE_HOSTS-}" ]]; then
   function __persona_source_codex { "${PERSONA_MODEL_SOURCE_BIN}" model-source codex "$@"; }
   if [[ -n "${ZSH_VERSION-}" ]] && (( $+functions[codex] )); then
@@ -816,11 +842,11 @@ func codexRunnerPorts() codexstart.RunnerPorts {
 		ShellProgram:           codexStartShellProgram,
 		ShellFlag:              shellFlag,
 		NativeScript:           codexNativeStartScript,
-		OpGuardActive:          opGuardActive,
+		OpGuardActive:          secgate.OpGuardActive,
 		OpGuardEnv:             withOpGuardEnv,
-		OpGuardList:            opGuardEnvList,
-		OpGuardCarrier:         func() string { return opGuardBinCarrierEnv },
-		OpGuardBinDir:          opGuardBinDir,
+		OpGuardList:            secgate.OpGuardEnvList,
+		OpGuardCarrier:         func() string { return secgate.OpGuardBinCarrierEnv },
+		OpGuardBinDir:          secgate.OpGuardBinDir,
 		NodeDataDir:            nodeclient.DataDir,
 		ModelSourceEnv:         modelSourceEnvironment,
 		AdoptSourceHosts:       adoptSourceHosts,

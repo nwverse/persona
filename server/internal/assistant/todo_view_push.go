@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
@@ -61,6 +62,7 @@ type todoViewBook struct {
 	settle     *time.Timer     // its real-clock timer
 	rechecking bool            // a todoRunsRecheck runs: one at a time
 	again      bool            // todoViewSettle passed while it ran: it checks the machines once more
+	moves      atomic.Uint64   // the changes of the runs so far: a task list built since the last one shows them all
 
 	wakeAt  time.Time   // when the clock's check is due; zero: none waits
 	wakeSeq uint64      // the waiting check's: one replaced does nothing
@@ -164,7 +166,7 @@ func (s *Service) todoViewsSeen(gen, writes uint64, p todoProjection, ids map[st
 		if i < len(p.tasks) {
 			task := &p.tasks[i]
 			pipeline = task.summary.RolePipeline
-			if task.listed {
+			if task.listed || task.own {
 				row.task = taskview.Fingerprint(task.summary)
 				row.taskNextChangeAt = task.nextChangeAt
 			}
@@ -260,6 +262,7 @@ func (s *Service) todoRunsChanged(machine string, refreshTree bool) {
 		b.machines = map[string]bool{}
 	}
 	b.machines[machine] = true
+	b.moves.Add(1)
 	s.todoViewSettleLocked()
 	b.mu.Unlock()
 	if refreshTree {

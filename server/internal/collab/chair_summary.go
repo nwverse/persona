@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/collabwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -17,9 +16,6 @@ import (
 
 // ErrNoChair is a summary asked of a run that has no chair to write it.
 var ErrNoChair = errors.New("collab: the run has no chair")
-
-// summaryWait bounds how long the chair may take over a summary.
-const summaryWait = 10 * time.Minute
 
 // PostChairSummary appends text as the chair's summary of runID, without changing the run.
 func (e *Engine) PostChairSummary(ctx context.Context, groupID collabwire.GroupID, runID collabwire.GroupRunID, chairID collabwire.ParticipantID, text string) (collabwire.GroupMessage, error) {
@@ -117,9 +113,7 @@ func (x *Executor) Summarize(groupID collabwire.GroupID, runID collabwire.GroupR
 }
 
 func (x *Executor) summarize(groupID collabwire.GroupID, runID collabwire.GroupRunID, language string) (result error) {
-	ctx, cancel := context.WithTimeout(x.ctx, summaryWait)
-	defer cancel()
-	e := x.engine
+	ctx, e := x.ctx, x.engine
 	run, err := e.GetRun(ctx, runID)
 	if err != nil {
 		return err
@@ -164,8 +158,8 @@ func (x *Executor) summarize(groupID collabwire.GroupID, runID collabwire.GroupR
 	if !budget.Allowed {
 		return ErrGuardrailTripped
 	}
-	turnCtx, stop := context.WithDeadline(ctx, budget.Deadline)
-	defer stop()
+	turnCtx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
 	t := &inflightTurn{permit: permit, member: chair, cancel: stop}
 	if !x.track(t) {
 		return ErrStaleTurnPermit
@@ -175,20 +169,26 @@ func (x *Executor) summarize(groupID collabwire.GroupID, runID collabwire.GroupR
 	if err != nil {
 		return err
 	}
-	msgs, err := e.listRunMessagesLocked(turnCtx, groupID, runID)
+	msgs, err := e.roundtableMessages(turnCtx, run)
 	if err != nil {
 		return err
 	}
 	prompt := renderChairSummaryPrompt(g, run, chair, members, permit, msgs, language)
-	out, err := x.transport.DispatchTurn(turnCtx, collabwire.TurnDispatchRequest{Permit: permit, Member: chair, Prompt: prompt,
+	out, err := x.send(turnCtx, collabwire.TurnDispatchRequest{Permit: permit, Member: chair, Prompt: prompt,
 		Context: collabwire.TurnContextPack{Permit: permit, GroupName: g.Name, Topic: run.Topic, Agenda: run.Agenda}})
+	if err != nil && errors.Is(context.Cause(turnCtx), collabwire.ErrOwnerTookOver) {
+		return fmt.Errorf("%w: %w", collabwire.ErrOwnerTookOver, err)
+	}
 	if err != nil {
 		return err
+	}
+	text := strings.TrimSpace(out.Text)
+	if errors.Is(context.Cause(turnCtx), collabwire.ErrOwnerTookOver) {
+		return x.fileLateSummary(permit, text)
 	}
 	if err := turnCtx.Err(); err != nil {
 		return err
 	}
-	text := strings.TrimSpace(out.Text)
 	if text == "" {
 		return fmt.Errorf("%w: the chair gave no summary", ErrInvalidInput)
 	}
@@ -196,7 +196,37 @@ func (x *Executor) summarize(groupID collabwire.GroupID, runID collabwire.GroupR
 	if tokens <= 0 {
 		tokens = EstimateTokens(prompt) + EstimateTokens(text)
 	}
-	return e.commitChair(turnCtx, permit, text, tokens)
+	if err := e.commitChair(turnCtx, permit, text, tokens); !errors.Is(err, ErrStaleTurnPermit) {
+		return err
+	}
+	return x.fileLateSummary(permit, text) // the takeover was saved while the answer was on its way here
+}
+
+// fileLateSummary keeps what the chair answered after the owner took over: a late reply like any member's, never a
+// summary. The engine accepts it only from the turn the takeover revoked.
+func (x *Executor) fileLateSummary(permit collabwire.TurnPermit, text string) error {
+	if text != "" {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(x.ctx), cancelTimeout)
+		defer cancel()
+		if _, err := x.engine.SubmitTurn(ctx, collabwire.SubmitTurnRequest{Permit: permit, Text: text}); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: %w", collabwire.ErrOwnerTookOver, context.Canceled)
+}
+
+// roundtableMessages is what the chair sums up: run's own messages, and what the owner wrote in the group while it ran.
+// A message posted during a roundtable starts no turn, so it carries no run; the speakers already read it as a recent
+// group message. Messages of other runs, and from before this one started, stay out.
+func (e *Engine) roundtableMessages(ctx context.Context, run collabwire.GroupRun) ([]collabwire.GroupMessage, error) {
+	all, err := e.listAllMessages(ctx, run.GroupID)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(all, func(m collabwire.GroupMessage) bool {
+		during := m.RunID == "" && m.SenderKind == collabwire.ParticipantKindHuman && !m.CreatedAt.Before(run.StartedAt)
+		return m.RunID != run.ID && !during
+	}), nil
 }
 
 // The summary is dispatched by Summarize, so notify observers without issuing a
@@ -240,19 +270,18 @@ func (e *Engine) commitChair(ctx context.Context, permit collabwire.TurnPermit, 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if over, err := e.chargeBudgetLocked(ctx, permit.GroupID, permit.RunID, tokens, e.now()); err != nil {
+		// A summary that crosses the budget is kept and charged, as a member's answer is: it ends the run, so nothing
+		// is handed on, and the group's next turn is refused before it is dispatched.
+		if _, err := e.chargeBudgetLocked(ctx, permit.GroupID, permit.RunID, tokens, e.now()); err != nil {
 			return err
-		} else if over {
-			return ErrGuardrailTripped
 		}
 		_, err = e.chairEvaluateLocked(ctx, collabwire.ChairDecisionRequest{GroupID: permit.GroupID, RunID: permit.RunID, ChairID: permit.SpeakerID, Converged: true, Summary: text}, permit.TurnID)
 		return err
 	})
 }
 
-// renderChairSummaryPrompt is the chair's summary prompt over the group's messages since the roundtable started: its
-// statements, the owner's words, the hand-offs the owner asked for after a takeover and earlier summaries; never relay
-// drafts, system lines or replies that came back after a takeover.
+// renderChairSummaryPrompt is the chair's summary prompt over roundtableMessages: the statements, the owner's words and
+// earlier summaries; never relay drafts, system lines or replies that came back after a takeover.
 func renderChairSummaryPrompt(g collabwire.Group, run collabwire.GroupRun, chair collabwire.GroupMember, members []collabwire.GroupMember,
 	permit collabwire.TurnPermit, msgs []collabwire.GroupMessage, language string) string {
 	names := map[collabwire.ParticipantID]string{}

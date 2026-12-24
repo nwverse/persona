@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/cardreport"
+	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/todo/boardview"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
@@ -223,7 +224,7 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 				}
 			}
 			if w.ask.Answer == nil {
-				a.Options = permconfirm.RefreshAskOptionOffers(a.Options, func() *assistantwire.TodoExecutionPermission {
+				a.Options = permconfirm.RefreshAskOptionOffers(ctx, w.todo, a.Options, func() *assistantwire.TodoExecutionPermission {
 					task, _ := s.todoNow(w.todo)
 					return s.executionOffer(ctx, task)
 				})
@@ -236,7 +237,7 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 				a.Suggestion = boardview.DecisionSuggestion(*suggestion)
 			}
 			switch {
-			case !findingDropCard(w.ask.Reason, w.ask.Options) && !w.ask.Deadline.IsZero() && w.ask.Reversible && w.ask.DueAt.IsZero() && a.Recommend != "" && !w.ask.manualTerminalRecommendation(agents) && !answerBlocked(&w.ask):
+			case !findingDropCard(w.ask.Reason, w.ask.Options) && !grantsByPress(w.ask.Options, w.ask.Recommend) && !w.ask.Deadline.IsZero() && w.ask.Reversible && w.ask.DueAt.IsZero() && a.Recommend != "" && !w.ask.manualTerminalRecommendation(agents) && !answerBlocked(&w.ask):
 				a.Deadline, a.Default = w.ask.Deadline, defaultTaken
 			case w.ask.WhyOwner != "" || !w.ask.Deadline.IsZero():
 				// Never taken: it cannot be undone, others will see it, the owner asked for the background first, its
@@ -260,10 +261,10 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 
 // askRisk is open when answering requires the owner's terminal, cannot be undone, is visible to others,
 // triggers a composite follow-up send, or attaches visual evidence requiring visual inspection.
-// cannotUndo uses the raw deadline, including after the list stops showing it. The list's ask carries it and the view's decision reads it from there (todo/projection), so whatever answers a
+// CannotUndo uses the raw deadline, including after the list stops showing it. The list's ask carries it and the view's decision reads it from there (todo/projection), so whatever answers a
 // decision, a row or a push about it, can keep this one rule.
 func askRisk(a *acceptAsk, agents []TodoAgent) string {
-	if findingDropCard(a.Reason, a.Options) || a.manualTerminalRecommendation(agents) || a.OutsideID != "" && !a.Reversible || cannotUndo(a.WhyOwner, a.Deadline, a.Reversible) || hasOptionFollowUps(a) || a.VisualEvidence.HasAny() {
+	if findingDropCard(a.Reason, a.Options) || a.manualTerminalRecommendation(agents) || a.OutsideID != "" && !a.Reversible || directionwake.CannotUndo(a.Deadline, a.Reversible, neverDefault(a.WhyOwner)) || hasOptionFollowUps(a) || a.VisualEvidence.HasAny() {
 		return assistantwire.OwnerAskRiskOpen
 	}
 	return assistantwire.OwnerAskRiskSafe
@@ -292,18 +293,12 @@ func (s *Service) askChanged(ctx context.Context) {
 	}
 }
 
-// pushDecision pushes task id's decision that waits for the owner and recommends an option (a "decide" push): what is to
+// pushDecisionErr pushes task id's decision that waits for the owner and recommends an option (a "decide" push): what is to
 // be decided and the option, in the words of its card, what the notification's OK needs to take it (the to-do, the
 // round), and how its push may answer it (the view's ask and lock-screen rule). True when the hub took it. None for a
 // decision without a recommendation (nothing for OK to take), for a task from a conversation of a space that redacts
-// (the lock screen says nothing of those) or a muted one.
-func (s *Service) pushDecision(ctx context.Context, id string) bool {
-	sent, _ := s.pushDecisionErr(ctx, id)
-	return sent
-}
-
-// pushDecisionErr is pushDecision that tells a push the hub did not take (the error: it may take it later) from one
-// that is not due (false, nil).
+// (the lock screen says nothing of those) or a muted one: those are not due (false, nil), and a push the hub did not
+// take is the error (it may take it later).
 func (s *Service) pushDecisionErr(ctx context.Context, id string) (bool, error) {
 	return s.pushDecisionAbout(ctx, id, time.Time{})
 }
@@ -375,7 +370,9 @@ func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound
 	notifyCtx := withCardLedger(ctx, cardSource, n.SessionID)
 	res, err := s.hub.NotifyRequest(notifyCtx, NotifyRequest{Notification: n})
 	if err != nil {
-		s.logf("task %s: decision push: %v", id, err)
+		if s.accept.unsent.Due(id, err, time.Now()) { // the sweep tries again every minute
+			s.logf("task %s: decision push: %v", id, err)
+		}
 		return false, err
 	}
 	s.noteCardResult(notifyCtx, cardSource, n, res)

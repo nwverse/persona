@@ -149,6 +149,15 @@ read wins over that older response. Keep this compatibility path while older man
 
 The baseline `/api/v1/…` entry points, ordinary WebSocket `type` values and node/manager RPC methods are not renamed wholesale because of the product-name switch; new business capabilities still follow their own negotiation rules. The protocol version was not raised by this compatibility layer. Native identities such as registered Bundle IDs and system controls/Intents are recorded by the previous tracker's #6152 and the previous tracker's #6192; this checklist does not substitute server tests for their system-upgrade evidence.
 
+### Local launchers (#4406)
+
+A managed launcher with `local: true` is the computer's own CLI: no gateway, no key (`docs/integrations/launchers.md` "This computer's CLI").
+
+- **Old node, new manager.** A node that does not announce `local_launchers_v1` would ignore `local` and start the entry as a gateway launcher with no gateway, so the manager never sends it one and refuses its uses there with `node_outdated`. Nor is the computer's shell launcher of the same name run in its place.
+- **New node, old manager.** An old manager sends no `local`; nothing changes.
+- **Old clients.** They send neither `local` nor `program` when they edit a launcher, so both are kept.
+- **Going back to an older manager.** It does not know `local` and would treat the record as a gateway launcher. Delete local registrations first.
+
 ### Unified integrations and channel settings
 
 [#22476](https://github.com/nwverse/persona/issues/22476) graduates Server and Web and retires the four legacy Web
@@ -1311,7 +1320,7 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 | New manager and older node | The node does not read `manager_features` for patches and writes whole lists as before; the manager takes them as before and keeps their rows unused. |
 | Older manager and new node | The manager does not announce `session_list_patch_v1`, so the node writes whole `sessions.changed` lists, byte for byte as before, and never `sessions.patch`. |
 
-On the independent manager-to-hub hop (#24003), the hub's `manager.hello` answer advertises `sessions_patch: true`. A capable manager sends a whole `fleet.sessions` for each machine after the handshake, then uses `fleet.sessions_patch` for changes against that list. `fleet.sessions_resync` restarts that machine's stream with a whole list. An older hub omits the flag, and an older manager ignores it. Either pair uses whole `fleet.sessions`. The hub takes the rebuilt list through its whole-list path for every client and keeps `fleet.archived` separate.
+On the independent manager-to-hub hop (#24003), the hub's `manager.hello` answer advertises `sessions_patch: true`. A capable manager sends a whole `fleet.sessions` for each machine after the handshake, then uses `fleet.sessions_patch` for changes against that list. `fleet.sessions_resync` restarts that machine's stream with a whole list. An older hub omits the flag, and an older manager ignores it. Either pair uses whole `fleet.sessions`. `todos_told: true` in the same answer says that the hub reads which to-dos extensions may be told of: to a hub without it the manager sends the lists and patches it sent before, and with an older manager no to-do is named to an extension. The hub takes the rebuilt list through its whole-list path for every client and keeps `fleet.archived` separate.
 
 ### The owner's close while an Agent still runs (#25811)
 

@@ -302,7 +302,10 @@ func (slot *Installation) dispatch(out http.ResponseWriter, req *http.Request, p
 	if programs.runtimeAt(row.ID) != runtime || programs.reg.SettingsMoved(row.ID, slot.epoch) || !slot.matchesRun(runtime) {
 		return storage.ErrStale
 	}
-	slot.host.setCallerHeaders(forward)
+	if forward.Context().Value(internalHTTPKey{}) == nil {
+		// Ordinary extension requests retain the authenticated caller; the trusted internal bridge supplies none.
+		slot.host.setCallerHeaders(forward)
+	}
 	runtime.serveExtensionHTTP(out, forward)
 	return nil
 }
@@ -327,13 +330,27 @@ func (manager *Manager) installationRequest(req *http.Request, path string) (*ht
 	}
 	ctx := context.WithValue(withPrincipal(req.Context(), caller), installationHTTP{}, true)
 	forward := req.Clone(ctx)
+	internalRequest, internal := ctx.Value(internalHTTPKey{}).(internalHTTP)
 	forward.URL = &url.URL{Path: path}
+	if internal {
+		// A trusted internal route table has already rebuilt its allowlisted query keys. Ordinary extension dispatch
+		// keeps its previous path handling.
+		forward.URL.RawQuery = req.URL.RawQuery
+	}
 	forward.RequestURI = path
 	lang := manager.requestLang(forward)
 	forward.Header = make(http.Header)
 	forward.Header.Set("Content-Type", "application/json")
 	forward.Header.Set("Accept-Language", string(lang))
-	if condition := req.Header.Get("If-Match"); condition != "" {
+	if internal {
+		// The trusted bridge supplied this explicit protocol header set in its context. Raw request headers, including
+		// client identity, are never copied in internal mode.
+		for key, values := range internalRequest.header {
+			if len(values) > 0 {
+				forward.Header[key] = slices.Clone(values)
+			}
+		}
+	} else if condition := req.Header.Get("If-Match"); condition != "" {
 		forward.Header.Set("If-Match", condition)
 	}
 	forward.Trailer = nil

@@ -265,8 +265,9 @@ var movedClusters = []struct {
 	// W8-2c (#33387) folded the flat node/transcripttail reader into sessionexec/transcripttail; W10-2g moved it to
 	// node/sessionexec/transcripttail.
 	{"node", "node/sessionexec/transcripttail", nil, nil},
-	// Assistant TUI submit (#33116) extracted from the retained assistant_tui_*.go family.
-	{"node", "node/tuisubmit", nil, nil},
+	// Assistant TUI submit (#33116) extracted from the retained assistant_tui_*.go family; W12-1 (#40559, Refs #33387)
+	// folded it into the coarse node/assistant domain as assistant/tuisubmit.
+	{"node", "node/assistant/tuisubmit", nil, nil},
 	// Scoped memory selection (#29628) moved into the coarse node/localext domain by W8-1b (#33387); the localext row
 	// above locks its List/File exports out of the root. The visualization guard (#33227) was folded into node/secgate
 	// by W8-1d #33387 (see the node/secgate row above).
@@ -325,7 +326,7 @@ var movedClusters = []struct {
 		"models_room", "models_routes", "models_run", "models_tier_", "models_via", "capacity.go", "compatibility.go",
 		"profile_trial", "purpose_circuit", "schedule_view_memo", "switch_level", "tier_pick"}, nil},
 	// The views component (#23800): the cards, the pages and the timeline's highlights and importance judge. The pages'
-	// routines went to assistant/pageroutine (the row below); views_wire.go stays in the root and matches none of these
+	// routines went to assistant/pageroutine (the row below); the views construction in bus.go matches none of these
 	// prefixes.
 	{"assistant", "assistant/views", []string{"pages_actions", "pages_alert", "pages_events", "pages_from_view",
 		"pages_history", "pages_overview", "pages_patch", "pages_tool", "pages_ui", "pages_watch_ui", "timeline_highlights",
@@ -376,7 +377,8 @@ var movedClusters = []struct {
 	{"assistant", "assistant/ownerstyle", []string{"owner_style_samples", "outbound_tone"}, nil},
 	// The conversation topics (#7891): the board, its organization after settled turns, its routes and events, the
 	// context section, the recovery entry and the list's summaries. The root keeps the topics' reads of the to-do and
-	// direction state (conversation_topics_todo_*.go) and topics_wire.go, which match none of these prefixes.
+	// direction state (conversation_topics_todo_*.go), plus the accessor and port construction in service.go; the typed
+	// ports and Host adapter live in kernel/assembly/topics.go. None matches these prefixes.
 	{"assistant", "assistant/topics", []string{"conversation_topics.go", "conversation_topics_context",
 		"conversation_topics_evidence", "conversation_topics_list", "conversation_topics_routes",
 		"conversation_topics_worker"}, nil},
@@ -582,8 +584,8 @@ var movedClusters = []struct {
 	{"assistant", "assistant/pageroutine", []string{"pages_routine"}, nil},
 	// The view errors a conversation's next message tells (#7891): the block built from the view errors its replies drew,
 	// peeked for the next message and acked once it is delivered, and the scrub the inline views run on a problem
-	// before they record it. They joined the views component as views/view_errors.go; views_wire.go keeps the two
-	// forwarders context.go calls and matches no prefix. The names are the set's own, which the component keeps
+	// before they record it. They joined the views component as views/view_errors.go; context.go keeps the two
+	// forwarders and matches no prefix. The names are the set's own, which the component keeps
 	// unexported under the same names, so the root may not declare them again.
 	{"assistant", "assistant/views", []string{"context_view_errors"}, []string{"viewErrorStore", "viewErrorReplies",
 		"viewErrorLines", "viewErrorRunes", "quotedValue", "plainName", "longToken", "scrubViewError", "viewErrorLine"}},
@@ -888,8 +890,10 @@ var movedClusters = []struct {
 		"skillImportOutput", "skillImportTarget", "validSkillImport", "cleanSkillImportError", "writeSkillImportError",
 		"skillImportArguments", "skillImportToolError"}},
 	// The machine handoff (#7891): POST /api/v1/assistant/machine-handoffs and the loop that moves the owner's agents to
-	// another computer, a component whose accessor, Host adapter and forwarders are in machinehandoff_wire.go, beside
-	// the to-do book's read (machineHandoffOwnsAgent) and the main conversation's reservation (handoffMain), which stay.
+	// another computer, a component whose typed ports and Host adapter are in kernel/assembly/machinehandoff.go and
+	// whose root accessor and forwarders are in service.go, beside the to-do book's read
+	// (machineHandoffOwnsAgent in agent_control.go) and the main conversation's reservation (handoffMain in start.go),
+	// which stay.
 	// The prefix is the moved file's full name, so the root's machine_*.go files stay out of it. The row lists the set's
 	// own top-level names that left, which the package keeps unexported (it exports Store, which the root declares as
 	// its alias of platform.Store, and machineHandoffStore is the root's alias of it); the rest were Service methods,
@@ -1102,7 +1106,8 @@ var movedClusters = []struct {
 	// The information-use rules (#7891, docs/assistant/health.md "Using information by scene"): the scenes, the
 	// rules, what the rules know of a piece of information and the assistant's own rule for each scene, with a
 	// track's rules on top, a library with no Host. usage.go moved whole and the root keeps no file of that name (its
-	// side is sceneuse_wire.go), so the prefix is the file's full name; the root's usage_test.go keeps its name (the
+	// aliases and usage wiring live in track_kinds.go, extensionGrant in extension_trust.go and policyOf in
+	// track_registry.go), so the prefix is the file's full name; the root's usage_test.go keeps its name (the
 	// check does not read tests). The row lists the root's top-level name that left, tightened: the root keeps the
 	// others under their names, as aliases (scene, usageRule, infoUse, the scenes and the rules), the list scenes and
 	// the forwarders usage and baseUsage, and extensionGrant and policyOf stay.
@@ -1413,12 +1418,13 @@ var movedClusters = []struct {
 	// rate/coalesce limits and owner-turn hop verification (a2a_wake.go) and the in-session routing book
 	// (a2a_inturn.go). Those four root files are deleted, so their exact prefixes are locked against return.
 	// The root keeps a thin compatibility bridge: type aliases (a2aTask = a2ahop.Task, a2aWakeBook = a2ahop.WakeBook,
-	// inTurnNote = a2ahop.Note, ...), shared error/sentinel variables, status/window constants, the a2ahop.Deps
-	// adapter over *Service and the historical *Service delegators in a2ahop_wire.go / a2ahop_delegators.go, plus the
-	// not-yet-moved HTTP/tools/resolve/read entry points (A2A-2). The names below left under their old root names and
-	// must not be redeclared; names that remain as aliases or lowercase forwarders are intentionally omitted. The old
-	// mutable a2aWakeSenderMax package variable became a2ahop.WakeSenderMax (overridable via WakeBook.SenderMax for
-	// tests), so its old root name is locked too.
+	// inTurnNote = a2ahop.Note, ...), shared error/sentinel variables, status/window constants and the historical
+	// *Service delegators in a2ahop_delegators.go. kernel/assembly/a2ahop.go owns the a2ahop.Deps adapter over typed
+	// function ports; the root supplies those ports beside the aliases, including the relay-book bodies that must
+	// stay under the root's single relay lock. The not-yet-moved HTTP/tools/resolve/read entry points remain too
+	// (A2A-2). The names below are left under their old root names and must not be redeclared; names that remain as
+	// aliases or lowercase forwarders are intentionally omitted. The old mutable a2aWakeSenderMax package variable
+	// became a2ahop.WakeSenderMax (overridable via WakeBook.SenderMax for tests), so its old root name is locked too.
 	{"assistant", "assistant/a2ahop", []string{
 		"a2a_delivery.go", "a2a.go", "a2a_wake.go", "a2a_inturn.go",
 	}, []string{

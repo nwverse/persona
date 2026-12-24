@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -433,6 +434,41 @@ func TestRecoverOneSupportsAgyAndCodexEngines(t *testing.T) {
 	}
 }
 
+// The continuation the recovery really sends is told apart by who started the turn it carries on.
+func TestResumedForOwner(t *testing.T) {
+	for _, owner := range []bool{true, false} {
+		store := newFakeTurnStore(nil)
+		host := &fakeTurnHost{store: store, historyOK: true, historyRow: proto.Session{Assistant: true, Agent: "codex", Launcher: "codex"},
+			execution: proto.AssistantExecution{State: proto.ExecutionStopped, Source: "native", Harness: "codex"},
+			items: []proto.Item{
+				{ID: "u1#0", Seq: 10, Role: "user", Kind: proto.KindText, Text: "check logs", ClientMsgID: "m-1"},
+				{ID: "a1#0", Seq: 11, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "t1", ToolName: "Read"},
+				{ID: "r1#0", Seq: 12, Role: "user", Kind: proto.KindToolResult, ToolUseID: "t1", Text: "ok"},
+			}}
+		comp, ctx, params := New(host), context.Background(), map[string]any{"launcher": "codex"}
+		if owner {
+			comp.RecordOwner(ctx, "m1", "s1", "m-1", "check logs", params)
+		} else {
+			comp.RecordSystem(ctx, "m1", "s1", "m-1", "check logs", params)
+		}
+		for _, row := range store.rows {
+			comp.RecoverOne(ctx, *row)
+		}
+		if len(host.sentParams) != 1 {
+			t.Fatalf("owner=%v: %d continuations sent, want one", owner, len(host.sentParams))
+		}
+		id, _ := host.sentParams[0]["client_msg_id"].(string)
+		if got := comp.ResumedForOwner(ctx, "s1", id); got != owner {
+			t.Errorf("owner=%v: the resumed turn counts as the owner's: %v", owner, got)
+		}
+		for _, other := range []string{"turn-resume:", "turn-resume:unknown", "m-1", ""} {
+			if comp.ResumedForOwner(ctx, "s1", other) {
+				t.Errorf("%q counts as a resumed owner turn", other)
+			}
+		}
+	}
+}
+
 func TestRecoverOneAbsorbedOwnerInput(t *testing.T) {
 	const text = "check the build log"
 	for _, tc := range []struct {
@@ -478,24 +514,48 @@ func TestRecoverOneAbsorbedOwnerInput(t *testing.T) {
 	}
 }
 
-func TestRecoverOneWaitsWhenAgyRuntimeOffline(t *testing.T) {
-	conv := &db.LogicalConversation{
-		MachineID: "m1", SessionID: "agy-1", Epoch: 1,
-		Segments: []logwire.Segment{{
-			ID: "seg-1", MachineID: "m1", SessionID: "agy-1", State: "active", Engine: "agy|runtime:antigravity", Launcher: "agy",
-		}},
-	}
-	store := newFakeTurnStore(conv)
+func TestSweepResumesAgyChannelFirstTurnAfterRuntimeReconnect(t *testing.T) {
+	const prompt = "check the build log"
+	store := newFakeTurnStore(nil)
 	host := &fakeTurnHost{
 		store:     store,
-		execution: proto.AssistantExecution{State: proto.ExecutionOffline, Source: "runtime", Harness: "agy"},
-		items:     []proto.Item{{ID: "u1#0", Seq: 10, Role: "user", Kind: proto.KindText, Text: "hi", ClientMsgID: "m-1"}},
+		execution: proto.AssistantExecution{Source: "runtime", Harness: "agy"},
+		historyRow: proto.Session{Assistant: true, Agent: "agy", SourceKind: proto.SourceRuntime,
+			SourceInstanceID: "antigravity", Launcher: "agy"},
+		historyOK: true,
+		items: []proto.Item{
+			{ID: "u1#0", Seq: 10, Role: "user", Kind: proto.KindText, Text: prompt},
+			{ID: "a1#0", Seq: 11, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "t1", ToolName: "Read"},
+			{ID: "r1#0", Seq: 12, Role: "user", Kind: proto.KindToolResult, ToolUseID: "t1", Text: "ok"},
+		},
 	}
 	comp := New(host)
-	comp.RecordOwner(context.Background(), "m1", "agy-1", "m-1", "hi", nil)
-	comp.RecoverOne(context.Background(), *store.rows["m-1"])
-	if store.claimCalls != 0 || len(host.sentMethods) != 0 {
-		t.Fatalf("offline runtime must wait without consuming budget: claims=%d sends=%v", store.claimCalls, host.sentMethods)
+	clientID := channel.ClientMsgID("larkx", "om_1")
+	comp.RecordChannelFirstTurn(t.Context(), "m1", "agy-1", clientID, prompt)
+	row := store.rows[clientID]
+	if row == nil || !host.adopted || store.ownerCalls != 1 {
+		t.Fatalf("channel start was not adopted and recorded once: adopted=%v records=%d", host.adopted, store.ownerCalls)
+	}
+	started := time.Now()
+	row.CreatedAt = started.Add(-time.Minute)
+	row.UpdatedAt = started.Add(-turnResumeMinAge - time.Second)
+	for _, state := range []string{proto.ExecutionRunning, proto.ExecutionStarting, proto.ExecutionUnknown, proto.ExecutionOffline} {
+		host.execution.State = state
+		host.execution.RuntimeConnected = state != proto.ExecutionOffline
+		comp.Sweep(t.Context(), started)
+		if store.claimCalls != 0 || len(host.sentMethods) != 0 || row.AutoResumeCount != 0 || row.State != db.TurnPending {
+			t.Fatalf("execution %q must wait: claims=%d sends=%v state=%s budget=%d", state, store.claimCalls, host.sentMethods, row.State, row.AutoResumeCount)
+		}
+	}
+	host.execution.RuntimeConnected = true
+	comp.Sweep(t.Context(), started)
+	comp.Sweep(t.Context(), started)
+	if len(host.sentMethods) != 1 || host.sentMethods[0] != assistantwire.DeviceSessionSendOnce || store.claimCalls != 1 {
+		t.Fatalf("connected runtime with an offline session must resume once: claims=%d sends=%v", store.claimCalls, host.sentMethods)
+	}
+	id, _ := host.sentParams[0]["client_msg_id"].(string)
+	if !transcript.IsAutoResumeContinuationID(id) || host.sentParams[0]["session_id"] != "agy-1" || row.CheckpointSeq != 12 || row.AutoResumeCount != 1 {
+		t.Fatalf("wrong continuation: params=%v checkpoint=%d budget=%d", host.sentParams[0], row.CheckpointSeq, row.AutoResumeCount)
 	}
 }
 

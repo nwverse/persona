@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -178,7 +179,7 @@ func AgentManagedPermission(ctx context.Context, modelSvc *models.Component, def
 			}
 		}
 	}
-	b, err := modelSvc.ResolveModel(ctx, "agent.new")
+	b, err := modelSvc.ResolveModel(ctx, models.AgentDefaultPurpose(ctx))
 	return err == nil && b.PermissionMode == ""
 }
 
@@ -188,14 +189,15 @@ func BuildExecutionOffer(preview assistantwire.TaskPermissionPreview, sessionID 
 		Mode: cmp.Or(preview.Effective, preview.Requested, proto.ModeDefault), Source: preview.Source,
 		RoleLabel: preview.RoleLabel, RoleHandle: preview.RoleHandle, Machine: preview.Machine, Launcher: preview.Launcher,
 		Agent: preview.Agent, Host: preview.Host, Workspace: preview.Workspace, Reason: preview.Reason,
-		AllowedModes: preview.AllowedModes,
+		AllowedModes: preview.AllowedModes, UnverifiedCause: offerCause(unverifiedCause(preview)),
 	}
 	switch {
 	case preview.Source == "native":
 		// A new writable grant always needs a verifiable explicit mode.
 		offer.Reason, offer.AllowedModes = "unverified", []string{}
+		offer.UnverifiedCause = cmp.Or(offerCause(preview.UnverifiedCause), assistantwire.OfferUnverifiedCauseAgentSettings)
 	case offer.Mode == proto.ModePlan || offer.Reason == "readonly":
-		offer.Reason, offer.AllowedModes = "readonly", []string{}
+		offer.Reason, offer.AllowedModes, offer.UnverifiedCause = "readonly", []string{}, ""
 	case offer.Reason == "unsupported" && slices.Contains(offer.AllowedModes, proto.ModeDefault):
 		// A narrower alternative requires its own explicit selection.
 		offer.AllowedModes = []string{proto.ModeDefault}
@@ -206,17 +208,22 @@ func BuildExecutionOffer(preview assistantwire.TaskPermissionPreview, sessionID 
 	return offer
 }
 
-// RefreshAskOptionOffers re-evaluates pending decision option permission offers against live settings.
-func RefreshAskOptionOffers(options []assistantwire.TodoDecisionOption, fetchOffer func() *assistantwire.TodoExecutionPermission) []assistantwire.TodoDecisionOption {
+// RefreshAskOptionOffers re-evaluates pending decision option permission offers against live settings. A list that works
+// out the offer of to-do todo to check what it kept does not work it out again for its new answer (todolist.Once).
+func RefreshAskOptionOffers(ctx context.Context, todo string, options []assistantwire.TodoDecisionOption, fetchOffer func() *assistantwire.TodoExecutionPermission) []assistantwire.TodoDecisionOption {
 	if !slices.ContainsFunc(options, func(o assistantwire.TodoDecisionOption) bool { return o.ExecutionPermission != nil }) {
 		return options
 	}
-	offer := fetchOffer()
+	offer := todolist.Once(ctx, "execution offer of "+todo, func() (*assistantwire.TodoExecutionPermission, bool) {
+		offer := fetchOffer()
+		// None may be a failed read, and "device" is a launch that could not be checked: the new answer tries again.
+		return offer, offer != nil && offer.Source != "device"
+	})
 	cloned := slices.Clone(options)
 	for i, o := range cloned {
 		if o.ExecutionPermission != nil {
 			if offer == nil || offer.Workspace != o.ExecutionPermission.Workspace {
-				cloned[i].ExecutionPermission = &assistantwire.TodoExecutionPermission{Mode: proto.ModeDefault, Source: "device", Reason: "unverified", AllowedModes: []string{}}
+				cloned[i].ExecutionPermission = &assistantwire.TodoExecutionPermission{Mode: proto.ModeDefault, Source: "device", Reason: "unverified", UnverifiedCause: assistantwire.OfferUnverifiedCauseCardOutdated, AllowedModes: []string{}}
 			} else {
 				cloned[i].ExecutionPermission = offer
 			}
@@ -395,9 +402,10 @@ func EvaluateResolvedPermission(
 		// (OwnerConfirmable), not a default guessed from the unproven agent; a read-only task's stays as it was.
 		if agentManagedFn() {
 			MarkAgentManaged(p)
+			p.UnverifiedCause = assistantwire.PlanUnverifiedCauseAgentUnknown // a plan row starts as it is; a decision card's offer says why it cannot
 			return
 		}
-		if *p = Unverified(*p, CauseAgentUnknown); !readonlyIntent {
+		if *p = Unverified(*p, assistantwire.PlanUnverifiedCauseAgentUnknown); !readonlyIntent {
 			p.Requested = cmp.Or(taskPerm, dispatchcap.TaskWorkspaceMode(taskCap, r, callerPerm, false), r.ConfiguredLegacyMode())
 		}
 		// A mode no start would take reads unsupported, as on the verified path below, so the owner is never offered a
@@ -580,7 +588,7 @@ func acceptedCapabilities(modes []string) string {
 // UnverifiedPreview builds an unverified preview for a task whose target cannot be verified ahead of start.
 func UnverifiedPreview(title, prompt, machine, cwd string, workspace any, launcher, runDir, requested string, rolePipeline any) assistantwire.TaskPermissionPreview {
 	return assistantwire.TaskPermissionPreview{
-		Requested: requested, Reason: "unverified", UnverifiedCause: CauseTargetUnresolved, Machine: machine,
+		Requested: requested, Reason: "unverified", UnverifiedCause: assistantwire.PlanUnverifiedCauseTargetUnresolved, Machine: machine,
 		Launcher: launcher, Workspace: runDir, AllowedModes: []string{},
 		Revision: Revision([]any{title, prompt, machine, cwd, workspace, launcher, requested, rolePipeline}),
 	}

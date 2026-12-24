@@ -273,6 +273,12 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 			},
 		},
 		{
+			Scope: "global", RegionID: "core/composer.draft-tools",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/composer.draft-preview", hidden),
+			},
+		},
+		{
 			Scope: "global", RegionID: "core/composer.trailing-actions",
 			Entries: []assistantwire.UIPlacementEntry{
 				web("module/voice/call", hidden),
@@ -350,7 +356,7 @@ func presentationRecommendation(public assistantwire.UIPlacementRecommendation, 
 		call := assistantwire.UIPlacementBucket{Scope: scope, RegionID: "core/composer.trailing-actions"}
 		if composerSlots {
 			add(&composer, "core/composer.open-attachments", "in-composer-left", menu)
-			add(&composer, "core/composer.model", "in-composer-right", menu, "full", "compact")
+			add(&composer, "core/composer.model", "in-composer-right", menu, "full", "model", "compact")
 			add(&composer, "module/voice/dictation", "in-composer-right", menu)
 			add(&composer, "core/composer.context-meter", "bottom-bar", menu, "bar", "ring", "percent")
 			add(&composer, "core/composer.attach-local", "in-composer-right", menu)
@@ -366,7 +372,7 @@ func presentationRecommendation(public assistantwire.UIPlacementRecommendation, 
 			add(&call, "module/voice/call", "in-composer-right", menu)
 		} else {
 			add(&composer, "core/composer.context-meter", "bottom-bar", menu, "bar", "ring", "percent")
-			add(&composer, "core/composer.model", "in-composer", menu, "full", "compact")
+			add(&composer, "core/composer.model", "in-composer", menu, "full", "model", "compact")
 			add(&composer, "core/composer.status-quota", "bottom-bar", menu, "summary", "percent")
 			add(&composer, "core/composer.status-workspace", "bottom-bar", menu, "workspace-branch", "branch", "compact")
 			add(&composer, "core/composer.status-source", "bottom-bar", menu, "label", "icon")

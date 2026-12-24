@@ -58,12 +58,15 @@ private struct TextLookupSurface: ViewModifier {
 enum LookupSource {
     case markdown(MarkdownContent)
     case plain(String)
+    /// Words with their links, as they are drawn (`PathText`).
+    case linked(AttributedString)
 
     /// The characters the block's `Text` draws, worked out on a tap, never in `body` (P4).
     var plainText: String {
         switch self {
         case .markdown(let content): content.renderPlainText()
         case .plain(let text): text
+        case .linked(let words): String(words.characters)
         }
     }
 
@@ -178,11 +181,7 @@ struct PlacedLayouts: Equatable {
 
 /// Glyph geometry over `Text.Layout`.
 enum LookupGeometry {
-    /// A character index as an offset into the text's characters (UTF-16, as the layout counts them).
-    static func offset(_ i: Text.Layout.CharacterIndex) -> Int {
-        // `CharacterIndex` is a frozen wrapper of one Int (its offset); there is no public accessor.
-        unsafeBitCast(i, to: Int.self)
-    }
+    nonisolated static func offset(_ i: Text.Layout.CharacterIndex) -> Int { DrawnPlaces.offset(i) }
 
     /// The character under `point`, if a glyph is there: the line whose box holds the point, then the glyph across it.
     static func characterIndex(at point: CGPoint, in placed: [(origin: CGPoint, layout: Text.Layout)]) -> Int? {

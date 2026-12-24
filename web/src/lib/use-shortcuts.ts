@@ -13,10 +13,11 @@ import { closePalette, getPalette, togglePalette, type PaletteMode } from "./pal
 import { closePanel, getPanel, openPanel, type Panel } from "./panel";
 import { splitSubagentLink } from "./subagent-link";
 import { inWorkView, navigate, withWorkView, type Route } from "./router";
+import { agentDefaultView } from "./agent-default-view";
 import { canShowTerminal, readView, rememberView, resolveView } from "./session-view";
 import { cycleGrouping, groupingLabel, locateInSidebar, setAllFolded, stepSidebarRow, type SidebarLocateTarget } from "./sidebar-api";
 import { focusWaitingCard } from "./waiting-card-focus";
-import { COMPOSER_INPUT } from "./dock-focus";
+import { COMPOSER_INPUT, focusComposerInput } from "./dock-focus";
 import { dispatchKey, registerShortcut } from "./shortcuts";
 import { HOME_FEATURE } from "./shell-entry";
 import { getSession, getState } from "./store";
@@ -97,7 +98,7 @@ function focusInput(route: Route): boolean {
   }
   const el = box ?? [...document.querySelectorAll<HTMLTextAreaElement>(".xterm-helper-textarea")].find((t) => visible(t.closest(".xterm") ?? t));
   if (!el) return false;
-  el.focus();
+  focusComposerInput(el);
   return true;
 }
 
@@ -140,9 +141,9 @@ export function useShortcuts(ctx: ShortcutContext) {
         const inWork = inWorkView(route);
         const can = !!pane && canShowTerminal(getSession(pane.mid, pane.sid)) && (!inWork || workPaneAvailable?.(pane) === true);
         const url = route.name === "session" || route.name === "tab" ? route.view : undefined;
-        const to = terminalChat(route, pane ? resolveView(url, readView(pane.mid, pane.sid), can) : "chat", can);
+        const to = terminalChat(route, pane ? resolveView(url, readView(pane.mid, pane.sid), can, agentDefaultView()) : "chat", can);
         if (!to) return false;
-        if (inWork && pane && (to.go.name === "session" || to.go.name === "tab") && to.go.view) rememberView(pane.mid, pane.sid, to.go.view);
+        if (pane && (to.go.name === "session" || to.go.name === "tab") && to.go.view) rememberView(pane.mid, pane.sid, to.go.view);
         // on an agent's page the view changes in place: Back leaves the page, it does not undo each ⌘J
         navigate(to.go, route.name === "session" || route.name === "tab");
       }),

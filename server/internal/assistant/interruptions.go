@@ -417,7 +417,7 @@ func feedOf(s *Service) *feed.Component {
 		RoutineSessions:     s.feedRoutineSessions,
 		SessionTodos:        s.feedSessionTodos,
 		Shown:               s.feedShown,
-		TodoOpen:            s.feedTodoOpen,
+		Todo:                s.feedTodo,
 		TodosHidden: func(ctx context.Context, ids []string) map[string]bool {
 			return s.todosHidden(ctx, ids, nil)
 		},
@@ -594,17 +594,15 @@ func (s *Service) feedShown(ctx context.Context, conversation string, items []Fe
 	return s.logicalHistory().FilterArchivedFeed(ctx, conversation, items)
 }
 
-func (s *Service) feedTodoOpen(id string) bool {
-	todo, ok := s.todoNow(id)
-	return ok && todo.DoneAt == nil
+func (s *Service) feedTodo(id string) (kept, open bool) {
+	todo, kept := s.todoNow(id)
+	return kept, kept && todo.DoneAt == nil
 }
 
 func (s *Service) todosSaid(texts []string) [][]string {
 	s.todos.mu.RLock()
-	titles := make(map[string]string, len(s.todos.todos))
-	for id, t := range s.todos.todos {
-		titles[id] = t.Title
-	}
+	titles := taskview.TitlesOf(s.todos.todos, func(t *Todo) string { return t.Title })
 	s.todos.mu.RUnlock()
+	s.todos.deleted.Unnamed(titles)
 	return taskview.Said(texts, maps.All(titles))
 }

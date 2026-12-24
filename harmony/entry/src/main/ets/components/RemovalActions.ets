@@ -15,9 +15,11 @@ import {
   applyPinChangeToSidebarConfig,
   conversationPinsOrthogonal,
   conversationPinsSupported,
+  effectiveConversationPins,
   isConversationPinned,
   isDirectionLeader,
-  mapConversationPinErrorCode
+  mapConversationPinErrorCode,
+  matchesConversationPin
 } from '../core/ConversationPins';
 import type { ChatActionEntry } from './SessionReviewMenu';
 import { deviceLookInterfaceTint, deviceLookSelectedFilterInk, deviceLookSurface, usesSystemStyleColors } from '../core/DeviceLook';
@@ -74,6 +76,7 @@ export function canDeleteConversationRecord(
   const isBgSupervisor = (!!bgSupervisor && sid === bgSupervisor) ||
     Wire.text(data, 'role') === 'background_supervisor' || Wire.bool(data, 'background_supervisor');
   const isDirLead = leaders.includes(sid) || Wire.bool(data, 'direction_lead') || Wire.text(data, 'role') === 'direction_lead';
+  const isPinned = matchesConversationPin(effectiveConversationPins(cfg), sid, row.machine);
   const rawQueued = data['queued'];
   const hasQueued = (Array.isArray(rawQueued) && (rawQueued as Object[]).length > 0) ||
     Wire.number(data, 'queued', 0) > 0 || Wire.bool(data, 'queued');
@@ -86,6 +89,7 @@ export function canDeleteConversationRecord(
     isMain,
     isBackgroundSupervisor: isBgSupervisor,
     isDirectionLead: isDirLead,
+    isPinned,
     state: row.state || Wire.text(data, 'state'),
     status: Wire.text(data, 'status'),
     busy: extraBusy,
@@ -190,7 +194,9 @@ export function buildWave40ChatActions(
         }
       });
     }
+    const hasDirections = Wire.strings(cfg, 'leaders').some((id: string) => id && id !== sid && id !== owner.mainId);
     if (!isDir) {
+      if (!orthogonal || hasDirections) {
       sheets.push({
         title: tr(orthogonal ? 'phone_chat_direction_settings' : 'phone_chat_make_direction'),
         identity: 'chat.actions.make_direction',
@@ -261,6 +267,7 @@ export function buildWave40ChatActions(
           });
         }
       });
+      }
     } else {
       if (pinsOk && !orthogonal && !isExternal) {
         sheets.push({

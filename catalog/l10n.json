@@ -86,7 +86,7 @@
   "feishu-bots": {
     "en": {
       "name": "Feishu Multi-Bot",
-      "description": "Publish and manage multiple independent Feishu/Lark bots inside one Persona: per-bot dedicated system prompt and isolated non-main conversations, 4-tier proactive group rules (L1 shadow research, L2 owner confirm card, L2.5 smart triage NO_REPLY, L3 auto reply), wildcard dynamic groups, non-owner permit cards, and rule-based Feishu VC meeting auto-join.",
+      "description": "Publish and manage multiple independent Feishu/Lark bots inside one Persona: one-click Feishu device-code app creation, auto-configuration and publishing, per-bot dedicated system prompt and isolated non-main conversations, 4-tier proactive group rules (L1 shadow research, L2 owner confirm card, L2.5 smart triage NO_REPLY, L3 auto reply), wildcard dynamic groups, non-owner permit cards, and rule-based Feishu VC meeting auto-join.",
       "tags": [
         "Feishu",
         "Bots",
@@ -97,7 +97,7 @@
     },
     "ja": {
       "name": "Feishu マルチボット",
-      "description": "1 つの Persona 上で複数の独立した Feishu/Lark ボットを公開・管理します。ボットごとの専用システムプロンプトとメイン会話から分離されたセッション、L1/L2/L2.5/L3 のプロアクティブ振り分け、動的グループ、非オーナー承認カード、Feishu 会議への自動参加に対応します。",
+      "description": "1 つの Persona 上で複数の独立した Feishu/Lark ボットを公開・管理します。ワンクリックの Feishu デバイスコード認証によるアプリ自動作成・長接続イベント設定・公開、ボットごとの専用システムプロンプトとメイン会話から分離されたセッション、L1/L2/L2.5/L3 のプロアクティブ振り分け、動的グループ、非オーナー承認カード、Feishu 会議への自動参加に対応します。",
       "tags": [
         "Feishu",
         "ボット",
@@ -1516,7 +1516,7 @@
   "linear": {
     "en": {
       "name": "Linear Work Items",
-      "description": "Work with Linear in Persona: your in-progress assigned items with statuses and priorities by team workflow, plus details and discussions. Create items, change status or assignee and post comments after confirmation on your phone. A personal API key is encrypted in the Hub; it runs no arbitrary GraphQL.",
+      "description": "Work with Linear in Persona: your in-progress assigned items with statuses and priorities by team workflow, plus details and discussions. Create items, change status or assignee and post comments; whether the assistant asks first follows your autonomy setting. Optionally keep your Persona to-dos in step with a team, and bind projects to directions (off by default). A personal API key is encrypted in the Hub; it runs no arbitrary GraphQL.",
       "tags": [
         "Linear",
         "Projects",
@@ -1526,7 +1526,7 @@
     },
     "ja": {
       "name": "Linear 課題",
-      "description": "Persona で Linear の作業を処理します。自分に割り当てられた進行中項目をチームのワークフローに沿った状態・優先度で確認し、詳細とディスカッションを読めます。項目作成、状態・担当者変更、コメント投稿はスマホ確認後です。個人 API キーは Hub に暗号化保存され、任意の GraphQL は実行しません。",
+      "description": "Persona で Linear の作業を処理します。自分に割り当てられた進行中項目をチームのワークフローに沿った状態・優先度で確認し、詳細とディスカッションを読めます。項目作成、状態・担当者変更、コメント投稿ができ、アシスタントが事前に確認するかは自律性の設定に従います。Persona の ToDo とチームの課題を同期し、プロジェクトを方向に結び付けることもできます（初期設定はオフ）。個人 API キーは Hub に暗号化保存され、任意の GraphQL は実行しません。",
       "tags": [
         "Linear",
         "プロジェクト",

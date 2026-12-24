@@ -3,11 +3,12 @@ package node
 import (
 	"context"
 	"errors"
-	"os"
 	"os/exec"
+	"path/filepath"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
 const codexDaemonRestartInterval = codexdaemon.RestartInterval
@@ -26,11 +27,7 @@ func (n *Node) restartCodexDaemon(ctx context.Context, home string) error {
 	if cli == "" {
 		return exec.ErrNotFound
 	}
-	cmd := exec.CommandContext(ctx, cli, "app-server", "daemon", "restart")
-	cmd.Dir = dir
-	cmd.Env = codexdaemon.RestartEnv(os.Environ(), home)
-	cmd.WaitDelay = time.Second
-	return cmd.Run()
+	return codexdaemon.RestartDaemon(ctx, cli, dir, home)
 }
 
 // Keep the original refusal on any uncertainty. Reserve even failed attempts so discovery cannot loop.
@@ -104,6 +101,9 @@ func (n *Node) healCodexDaemonSocket(ctx context.Context, home string) error {
 // flags that keep it in its own process, and not on an app-server of its own). A managed launcher (personad launch)
 // passes its provider with -c and runs in its own process.
 func (n *Node) codexOnSharedDaemon(argv []string) bool {
+	if len(argv) > 0 && filepath.Base(argv[0]) != "codex" && !shellcmd.AssignRe.MatchString(argv[0]) {
+		return false
+	}
 	return codexdaemon.OnSharedDaemon(argv, n.bin, codexOwnProcess(argv), codexOnRemote(argv))
 }
 
