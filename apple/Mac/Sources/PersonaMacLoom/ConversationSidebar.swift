@@ -248,7 +248,8 @@ public enum ConversationSidebar {
     /// The fleet's Agents the rows given do not carry, whatever the work setting is: as on the web, the Agents section is
     /// about every Agent. The same sessions as the Agents page, in the manager's order. Every Agent in a state the section
     /// counts is here; the quiet ones stop at 30. A session the manager folds under another one listed here is part of that
-    /// row, and one the owner's folder rules hide (`hidden_by_directory`) is in no list or count.
+    /// row, unless it has a request of its own its parent on another computer does not count (docs/protocol/agent-states.md,
+    /// "Per computer"), and one the owner's folder rules hide (`hidden_by_directory`) is in no list or count.
     private static func ownAgents(_ agents: [ListedAgent], besides rows: [Value]) -> [Value] {
         var seen = Set<String>()
         for row in rows.map(\.sidebarFields) {
@@ -263,7 +264,8 @@ public enum ConversationSidebar {
         for agent in listed {
             let fields = agent.fields
             if let parent = nonblank(fields["folded_under"]), let machine = nonblank(fields["folded_under_machine_id"]) ?? nonblank(fields["machine_id"]),
-               own.contains(AppRoute.sessionPath(machineID: machine, sessionID: parent)) { continue }
+               own.contains(AppRoute.sessionPath(machineID: machine, sessionID: parent)),
+               !(agent.hasView && agent.counted && machine != nonblank(fields["machine_id"])) { continue }
             if seen.insert(agent.path).inserted { shown.append(agent) }
         }
         shown.sort { $0.goesBefore($1) }

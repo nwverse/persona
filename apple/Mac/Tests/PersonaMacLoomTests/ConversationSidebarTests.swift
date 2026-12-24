@@ -607,6 +607,27 @@ final class ConversationSidebarTests: XCTestCase {
         XCTAssertEqual(rows(held["agents"]).map { $0["id"] }, [.string("/s/m/helper")])
     }
 
+    func testARequestCountedOnAChildOfAnotherComputerKeepsItsRow() throws {
+        func child(_ id: String, on machine: String, counted: Bool) throws -> Value {
+            try value(#"""
+            {"machine_id":"\#(machine)","session_id":"\#(id)","state":"needs_you","folded_under":"lead","folded_under_machine_id":"m",
+             "view":{"phase":"needs_you","reason":{"kind":"cards","n":1},"counted":\#(counted),"rank":\#(counted ? 10 : 11)}}
+            """#)
+        }
+        let quietLead = try value(#"{"machine_id":"m","session_id":"lead","state":"idle","view":{"phase":"idle","reason":{"kind":"seen"},"counted":false,"rank":40}}"#)
+        let far = try [quietLead, child("asks", on: "m2", counted: true), child("muted", on: "m2", counted: false)]
+        let shown = rows(fields(project(expanded: nil, enabled: true, sessions: far))["agents"])
+        XCTAssertEqual(shown.map { $0["id"] }, [.string("/s/m2/asks"), .string("/s/m/lead")])
+        XCTAssertEqual(shown.map { $0["counted"] }, [.bool(true), .bool(false)])
+
+        // On one computer the parent's own view counts the request, once.
+        let askedLead = try value(#"{"machine_id":"m","session_id":"lead","state":"idle","children":{"total":1,"needs_you":1},"view":{"phase":"needs_you","reason":{"kind":"cards","n":1},"counted":true,"rank":10}}"#)
+        let near = try [askedLead, child("asks", on: "m", counted: true)]
+        let folded = rows(fields(project(expanded: nil, enabled: true, sessions: near))["agents"])
+        XCTAssertEqual(folded.map { $0["id"] }, [.string("/s/m/lead")])
+        XCTAssertEqual(folded.map { $0["counted"] }, [.bool(true)])
+    }
+
     private func agent(_ id: String, state: String, view: LoomRecord = [:]) -> Value {
         .record(["machine_id": .string("m"), "session_id": .string(id), "title": .string("Agent \(id)"),
                  "state": .string(state), "view": .record(view)])
