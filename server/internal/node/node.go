@@ -621,9 +621,10 @@ type Node struct {
 	// herdrBlockedIDs: session ID -> named herdr session for sessions seen inside a blocked herdr session (herdrsessions.go)
 	herdrBlockedIDs map[string]string
 
-	restores    restoreMarks     // "back to the configured model" asked, until newer model evidence (model_restore.go)
-	hookFlights hookFlights      // hook calls in progress by session: their process waits on them (model_restore.go)
-	activeAsks  hooks.ActiveAsks // blocking interaction.create RPCs in progress by session and question call (hooks.go)
+	restores    restoreMarks      // "back to the configured model" asked, until newer model evidence (model_restore.go)
+	hookFlights hookFlights       // hook calls in progress by session: their process waits on them (model_restore.go)
+	rewindHeld  sessionexec.Queue // one conversation's held messages go in again one at a time (sendHeld)
+	activeAsks  hooks.ActiveAsks  // blocking interaction.create RPCs in progress by session and question call (hooks.go)
 	// activeAsksShared is the process-long table bound from Resident for a
 	// resident Node. When set, production ask/status paths use it so a reconnect
 	// generation observes the same pending questions; nil keeps the per-Node

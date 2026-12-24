@@ -479,7 +479,7 @@ export default function RewindEditController({
   const rewindPicked = useCallback(async (r: RewindRequest) => {
     if (r.kind === "own_message") return rewindTo(r.itemId, r.text, "conversation", r.items, r.history);
     const { rewindToPoint } = await import("../../lib/rewind-points");
-    const res = await rewindToPoint(mid, sid, r.itemId, { stop: r.stop, history: r.history || undefined });
+    const res = await rewindToPoint(mid, sid, r.itemId, { stop: r.stop, history: r.history || undefined, boundary: r.boundary });
     if (chatKeyRef.current === draftKey) {
       // what went leaves the screen now, not when the rewritten transcript arrives
       const cut = itemsRef.current.find((it) => it.id === r.itemId);

@@ -599,7 +599,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 			return logicalSwitchingRefusal(ctx, current)
 		}
 		if current.Switch != nil || method == assistantwire.DeviceSessionRewind {
-			if err := s.logicalHistory().CheckSwitchControl(ctx, current, method, p["stop"] == true, s.convswitch(), s.conversationSwitchBusy); err != nil {
+			if err := s.logicalHistory().CheckSwitchControl(ctx, current, method, logicalhistory.RewindOverQueue(p), s.convswitch(), s.conversationSwitchBusy); err != nil {
 				return err
 			}
 		}
@@ -856,7 +856,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	}
 	// Control replies may contain the physical session row. Only the public root
 	// is returned to the application; source references stay inside the manager.
-	return logicalhistory.PublicRewindPreview(method, active, publicLogicalReply(out, c)), true, nil
+	return s.logicalHistory().PublicRewindPreview(ctx, method, machine, id, active, publicLogicalReply(out, c)), true, nil
 }
 
 func (s *Service) applyPreparedPolicyToDirectInput(ctx context.Context, st logicalhistory.LogicalSwitchStore, c *db.LogicalConversation, segment string, params map[string]any) (bool, error) {

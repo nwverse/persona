@@ -5876,28 +5876,39 @@ Claude Code Assistant conversations with `capabilities.rewind_any_point: true`. 
   that reply. `prompt` and `occurrence` are not needed. `reason: "edit"` still takes only the owner's own messages, and so does a
   request without `target_item_id`, whose counting did not change.
 - `restore: "preview"` changes nothing and answers what the rewind would do: `{target_item_id, moved?, mid_turn?, turns,
-  first_message?, supervision?, relayed?, working?, waiting?}`. `target_item_id` is the first item that goes; `moved` says it is earlier
+  first_message?, supervision?, relayed?, working?, waiting?, boundary?}`. `target_item_id` is the first item that goes; `moved` says it is earlier
   than the one asked for; `mid_turn` that the turn it is in keeps its beginning; `turns` how many turns start in what goes, `supervision`
   and `relayed` how many of them a task supervision message or a message from another conversation started; `waiting` how many
-  messages wait. It is a value of `restore` so that a hub from before it answers 400 instead of rewinding, and a node method of its
+  messages wait, in Claude Code's queue and in the conversation's own (`queued` inputs of a logical one); `boundary` is the last line that
+  goes. It is a value of `restore` so that a hub from before it answers 400 instead of rewinding, and a node method of its
   own (`session.rewind_preview`), so that an older node answers `node_outdated`.
-- `stop: true` stops a running turn first. The node holds the conversation's locks from before the stop until the rewind is recorded, so
+- `expected_boundary` (optional) is the preview's `boundary`, sent back: a rewind that would take away more than was confirmed answers
+  `rewind_mismatch` and changes nothing. Checked before anything is stopped and again once the process has exited. While a running turn
+  is stopped, the lines it was still writing go with it, and so may a message that was waiting then (it goes in again); a new message
+  or a turn Claude Code started by itself does not. When the second check refuses, the turn is stopped and nothing is rewound.
+- `stop: true` stops a running turn first, or a subagent, a hook or an open request after one. The node holds the conversation's locks from before the stop until the rewind is recorded, so
   no message starts in between. It takes the messages Claude Code still held back with `cancel_async_message` and sends them again
-  after the rewind, in order; one that had started is not sent again. In a logical conversation, inputs that only wait
-  (`queued`) stay behind the rewind, while one that is on its way or may have arrived (`sending`, `in_doubt`) still answers `rewind_busy`.
+  after the rewind, in order. One that started before its cancel came is sent again too when the rewind cuts it; one that was already the
+  running turn is not. Until they went in, the session state keeps them (`rewind_held`), and every other send waits behind them, also after a
+  restart. A process that does not exit in time answers `rewind_busy`: nothing is rewound, it stays the conversation's process, and what was
+  taken back goes in once it is gone.
+- In a logical conversation, inputs that only wait (`queued`) stay behind the rewind, with or without `stop`, while one that is on its way
+  or may have arrived (`sending`, `in_doubt`) still answers `rewind_busy`.
 - `prompt` in the answer is empty unless the target is the owner's own message; clients put nothing in the composer then.
 - `expected_history` is the transcript's token when the preview was asked for. It changes when the transcript is rewritten, not when a
   turn is only added, so a client that shows a confirmation also compares where the conversation ends and asks for the preview again.
 
 **Where the conversation is cut** (`transcript/rewind_point.go`; measured on Claude Code 2.1.353): only where a model message starts, after a
 user line whose tool results are complete. A tool call or its result moves to the start of the model message that made the call, and
-the record of a refusal to the start of the refused turn. A cut inside a model message resumes correctly once, but the next plain
+the record of a refusal to the start of the refused turn; so does a refusal with words, which stands under the model's own name with
+`stop_reason: "refusal"`. A cut inside a model message resumes correctly once, but the next plain
 `--resume` joins that message's lines again and the removed calls return. A point before the last `compact_boundary` cannot be
 resumed at all (`No message found with message.uuid`), so it stays `rewind_before_compact`, and clients offer a branch instead.
 
 **What the node remembers**: the pending rewind (`pending_rewind_cut`: its first and last line) until the next message resumed at the anchor,
 and after that (`rewind_cuts`) the cuts a later reader could not see in the file: a turn the owner did not type, a point inside a turn,
-supervision rounds. A file cut short by the pruning of a refused turn keeps what is left of them. While a rewind is pending that
+supervision rounds. A second rewind before that message keeps the first one's cut too. A line copied further down with the same uuid
+neither opens a cut again nor ends it early: the first one counts. A file cut short by the pruning of a refused turn keeps what is left of them. While a rewind is pending that
 pruning does not run: the refused turn is already left out, and the resume point may lie inside it.
 
 **Delivered messages**: a supervision or relayed message counts as delivered when its send was accepted and its line was seen. Rewinding its

@@ -11,10 +11,10 @@ import type { Item, Session } from "../../lib/types";
 import { Button, Dialog, Spinner } from "../../ui/atoms";
 import { readRewindTurns, rewindTurns, type RewindTurn } from "./turns";
 
-/** What the chat is asked to do. `text`: the owner's words, for the composer; "" when the message is not theirs. `history`: the
- *  transcript's token when what goes was counted, so the rewind is refused once it is another one. */
+/** What the chat is asked to do. `text`: the owner's words, for the composer; "" when the message is not theirs. `history` and
+ *  `boundary`: the transcript's token and its last line when what goes was counted, so the rewind is refused once either says more. */
 export type RewindRequest =
-  | { kind: "point"; itemId: string; text: string; stop: boolean; history: string }
+  | { kind: "point"; itemId: string; text: string; stop: boolean; history: string; boundary?: string }
   /** Without rewind_any_point: `items` are the messages the point was counted in, which reach further back than the chat behind. */
   | { kind: "own_message"; itemId: string; text: string; history: string; items: readonly Item[] };
 
@@ -95,7 +95,7 @@ export default function RewindPicker({ mid, sid, session, speaker, start, liveIt
     setFailure("");
     // the point the owner was shown, so what goes is exactly what the confirmation said
     void onRewind(anyPoint
-      ? { kind: "point", itemId: confirm.preview?.target_item_id || point.id, text: confirm.preview?.moved ? "" : own, stop, history: confirm.history }
+      ? { kind: "point", itemId: confirm.preview?.target_item_id || point.id, text: confirm.preview?.moved ? "" : own, stop, history: confirm.history, boundary: confirm.preview?.boundary }
       : { kind: "own_message", itemId: point.id, text: own, history: list.history, items: list.items },
     ).then(onClose, (e: unknown) => { sent.current = false; setFailure(e instanceof Error ? e.message : errorText(e)); setRunning(false); });
   };

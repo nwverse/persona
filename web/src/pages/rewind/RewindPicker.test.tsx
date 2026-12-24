@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { rewindTargetForItem } from "../../lib/rewind-edit";
+import { rewindToPoint } from "../../lib/rewind-points";
 import type { Item, Session } from "../../lib/types";
 import RewindPicker, { type RewindRequest } from "./RewindPicker";
 
@@ -38,7 +39,7 @@ beforeEach(() => {
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
-  preview = { target_item_id: "sup#0", turns: 1, supervision: 1 };
+  preview = { target_item_id: "sup#0", turns: 1, supervision: 1, boundary: "supA" };
   posts = [];
   pages = [];
   hub = { newest, history: "h1" };
@@ -90,7 +91,7 @@ describe("RewindPicker", () => {
     expect(text).toContain(t("chat-rewind-list.not_undone"));
     expect(asked).toEqual([]);
     await click(button(t("chat-rewind-list.rewind")));
-    expect(asked).toEqual([{ kind: "point", itemId: "sup#0", text: "", stop: false, history: "h1" }]);
+    expect(asked).toEqual([{ kind: "point", itemId: "sup#0", text: "", stop: false, history: "h1", boundary: "supA" }]);
     expect(closed).toBe(1);
   });
 
@@ -192,7 +193,7 @@ describe("RewindPicker", () => {
       const open = (more: Partial<Parameters<typeof RewindPicker>[0]> = {}) => dialog({ start: "sup#0", onRewind: async (r) => { asked.push(r); }, ...more });
       await show(open());
       expect(document.querySelector("[data-rewind-changed]")).toBeNull();
-      preview = { target_item_id: "sup#0", turns: 2, supervision: 1, relayed: 1 };
+      preview = { target_item_id: "sup#0", turns: 2, supervision: 1, relayed: 1, boundary: "rel2" };
       act(() => root.render(open(over)));
       const confirm = button(t("chat-rewind-list.rewind"))!;
       expect(confirm.disabled).toBe(true); // the old numbers cannot be confirmed any more
@@ -204,9 +205,24 @@ describe("RewindPicker", () => {
       expect(text).toContain(t("chat-rewind-list.changed"));
       expect(text).toContain(t("chat-rewind-list.removes", { count: 2 }));
       await click(button(t("chat-rewind-list.rewind")));
-      expect(asked).toMatchObject([{ itemId: "sup#0", history: "history" in over ? over.history : "h1" }]);
+      expect(asked).toMatchObject([{ itemId: "sup#0", history: "history" in over ? over.history : "h1", boundary: "rel2" }]);
     });
   }
+
+  it("is refused for a turn the browser has not got yet, and counts again", async () => {
+    const send = async (r: RewindRequest) => { if (r.kind === "point") await rewindToPoint("m1", "s1", r.itemId, r); };
+    await show(dialog({ start: "sup#0", onRewind: send }));
+    const counted = preview;
+    preview = { status: 409, code: "rewind_mismatch" };
+    await click(button(t("chat-rewind-list.rewind")));
+    expect(posts.at(-1)).toMatchObject({ target_item_id: "sup#0", restore: "conversation", expected_boundary: "supA" });
+    expect(document.querySelector('[role="dialog"]')!.textContent).toContain(t("chat-rewind-list.error_changed"));
+    preview = { ...counted, turns: 2, boundary: "late" };
+    await click(button(t("chat-rewind-list.check_again")));
+    expect(document.querySelector("[data-rewind-confirm]")!.textContent).toContain(t("chat-rewind-list.removes", { count: 2 }));
+    await click(button(t("chat-rewind-list.rewind")));
+    expect(posts.at(-1)).toMatchObject({ restore: "conversation", expected_boundary: "late" });
+  });
 
   it("is held to the transcript it was checked against, not to the one at the press", async () => {
     const asked: RewindRequest[] = [];

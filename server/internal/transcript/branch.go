@@ -169,8 +169,12 @@ func (t *branchTree) add(r treeRec) (drop bool, newly []string) {
 	if r.system {
 		t.systems[r.uuid] = true
 	}
-	if last, ok := t.cuts[r.uuid]; ok && t.manual[r.uuid] && t.openTo == "" {
-		t.openTo = last
+	// A cut is entered at its first line, once: a resume copies lines, and a copy of that line further on is no second cut. One
+	// whose last line was read before it (a copy again) is that first line and what grew from it.
+	if last, ok := t.cuts[r.uuid]; ok && t.manual[r.uuid] && t.openTo == "" && t.index[r.uuid] == len(t.recs)-1 {
+		if at, read := t.index[last]; !read || at == len(t.recs)-1 {
+			t.openTo = last
+		}
 	}
 	if t.openTo != "" { // read again (a rebuild): every line of a cut stays out, whatever it hangs from
 		if r.uuid == t.openTo {
@@ -1151,8 +1155,9 @@ type RewindPlan struct {
 	found         bool
 	history       string
 	// Set by PlanRewindPoint only (rewind_point.go).
-	lastUUID string // the last line cut
-	turns    int    // how many turns start in what is cut
+	lastUUID string     // the last line cut
+	tail     []tailLine // every line cut
+	turns    int        // how many turns start in what is cut
 	// supervision and relayed count those of the turns a delivered message started: task supervision, and a message relayed
 	// from another conversation. They are not sent again.
 	supervision, relayed int

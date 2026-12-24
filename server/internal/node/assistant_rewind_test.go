@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -783,4 +785,51 @@ func TestRewindAnyPointIsClaudeOnly(t *testing.T) {
 			t.Fatalf("%+v: %+v", tc, s.Capabilities)
 		}
 	}
+}
+
+// cancelsEverything is the input of a Claude Code that answers every cancel with yes, and never exits.
+type cancelsEverything struct{ p *assistantProc }
+
+func (c cancelsEverything) Close() error { return nil }
+func (c cancelsEverything) Write(b []byte) (int, error) {
+	var r assistantControlResponse
+	if json.Unmarshal(b, &r) == nil && r.RequestID != "" {
+		c.p.mu.Lock()
+		answer := c.p.controls[r.RequestID]
+		c.p.mu.Unlock()
+		go func() {
+			answer <- assistantControlResponse{RequestID: r.RequestID, Subtype: "success", Response: json.RawMessage(`{"cancelled":true}`)}
+		}()
+	}
+	return len(b), nil
+}
+
+// A process that does not exit in time could still write and answer: nothing is rewound, it stays the conversation's process, and
+// the messages already taken back from it are kept.
+func TestRewindRefusesWhenTheTurnDoesNotStop(t *testing.T) {
+	grace, kill := keeperStopGrace, keeperKillWait
+	keeperStopGrace, keeperKillWait = 20*time.Millisecond, 20*time.Millisecond
+	t.Cleanup(func() { keeperStopGrace, keeperKillWait = grace, kill })
+	n, _, input := claudeRewindTestNode(t, rewindAssistantTranscript("2.1.353"), false)
+	cmd := exec.Command("sleep", "60")
+	cmd.SysProcAttr = osproc.GroupAttr()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := n.state.get(roundConversation)
+	p := &assistantProc{id: roundConversation, agent: "claude", launcher: "claude", cwd: st.Cwd, claudeVersion: "2.1.353", busy: true, lifecycle: true, cmd: cmd,
+		exited: make(chan struct{}), controls: map[string]chan assistantControlResponse{}, written: []assistantInput{{id: "q1", text: "KEPT", queued: true, at: time.Now()}}}
+	p.stdin = cancelsEverything{p}
+	n.publishSession(p)
+	_, err := n.rewind(context.Background(), roundConversation, rewindOpts{TargetItemID: "u2#0", Restore: RestoreConversation, Reason: proto.RewindReasonRewind, Stop: true})
+	if code := rewindRPCErrorCode(t, err); code != rewindBusy {
+		t.Fatalf("error code %q (%v)", code, err)
+	}
+	st, _ = n.state.get(roundConversation)
+	if n.processes.Session(roundConversation) != p || st.hasRewound() || st.PendingRewindAnchor != "" || len(st.RewindHeld) != 1 {
+		t.Fatalf("something was rewound or lost: %+v", st)
+	}
+	_ = cmd.Wait()
+	close(p.exited)
+	waitFor(t, "the message taken back to go in", func() bool { b, _ := os.ReadFile(input); return strings.Contains(string(b), "KEPT") })
 }

@@ -153,7 +153,7 @@ func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts
 	if len(turns) == 0 {
 		return nil, rewindError(rewindNothing, "There is no message to rewind to.")
 	}
-	target, prompt, err := codexresume.PlanAssistantTarget(codexTurns(turns), codexresume.NewOptions(resolved.Prompt, resolved.Occurrence, resolved.PromptsAfter))
+	target, prompt, err := codexresume.PlanAssistantTarget(codexresume.Turns(turns), codexresume.NewOptions(resolved.Prompt, resolved.Occurrence, resolved.PromptsAfter))
 	if err != nil {
 		return nil, err
 	}

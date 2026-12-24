@@ -233,6 +233,19 @@ func TestPreviewNeverRewinds(t *testing.T) {
 	}
 }
 
+// The boundary of the preview the owner confirmed goes with the rewind, and only when the app sent one.
+func TestRewindPassesTheConfirmedBoundary(t *testing.T) {
+	for body, want := range map[string]any{
+		`{"target_item_id":"u2#0","restore":"conversation","expected_boundary":"a3"}`: "a3",
+		`{"target_item_id":"u2#0","restore":"conversation"}`:                          nil,
+	} {
+		f := &fakeNode{convAnswer: map[string]any{}}
+		if w := post(t, f, body); w.Code != http.StatusOK || f.params[0]["expected_boundary"] != want {
+			t.Fatalf("%s: %d, node got %v", body, w.Code, f.params)
+		}
+	}
+}
+
 // stop reaches the node only when the app asked for it.
 func TestStopIsPassedOn(t *testing.T) {
 	for body, want := range map[string]any{

@@ -43,6 +43,7 @@ type assistantInput struct {
 	beforeWrite func() error
 	// urgent: inserted through the opt-in urgent A2A channel so subsequent normal inputs stay behind it.
 	urgent bool
+	back   bool                    // taken back before it started (stopForRewind)
 	turn   runtimeextras.TurnInput // the message it carries, for the report of the turn that runs it (turnStarted)
 }
 

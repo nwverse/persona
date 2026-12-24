@@ -39,17 +39,7 @@ func (n *Node) codexRewindRow(id string, s *proto.Session) {
 	s.Capabilities.EditInPlace = can
 }
 
-type codexRewindTurn struct {
-	ID     string `json:"id"`
-	Status string `json:"status"`
-	Items  []struct {
-		Type    string `json:"type"`
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-	} `json:"items"`
-}
+type codexRewindTurn = codexresume.Row
 
 func codexMethodMissing(err error) bool {
 	var native *codexError
@@ -123,7 +113,7 @@ func (n *Node) rewindCodex(ctx context.Context, id string, o rewindOpts) (map[st
 		}
 		resolved.Prompt, resolved.Occurrence, resolved.PromptsAfter = pText, occ, &after
 	}
-	target, prompt, err := codexresume.PlanTarget(codexTurns(turns), codexresume.NewOptions(resolved.Prompt, resolved.Occurrence, resolved.PromptsAfter))
+	target, prompt, err := codexresume.PlanTarget(codexresume.Turns(turns), codexresume.NewOptions(resolved.Prompt, resolved.Occurrence, resolved.PromptsAfter))
 	if err != nil {
 		return nil, err
 	}
@@ -204,26 +194,4 @@ func (n *Node) rewindCodex(ctx context.Context, id string, o rewindOpts) (map[st
 	n.emitDelta(id, "")
 	n.notifyCodex()
 	return map[string]any{"prompt": prompt, "restore": RestoreConversation, "code_restored": false, "input_cleared": true}, nil
-}
-
-// codexTurns is the node's rows as the planning reads them.
-func codexTurns(turns []codexRewindTurn) []codexresume.Turn {
-	core := make([]codexresume.Turn, 0, len(turns))
-	for _, turn := range turns {
-		var texts []string
-		for _, item := range turn.Items {
-			if item.Type != "userMessage" {
-				continue
-			}
-			var parts []string
-			for _, part := range item.Content {
-				if part.Type == "text" {
-					parts = append(parts, part.Text)
-				}
-			}
-			texts = append(texts, strings.Join(parts, "\n"))
-		}
-		core = append(core, codexresume.NewTurn(turn.ID, turn.Status, texts))
-	}
-	return core
 }

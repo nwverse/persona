@@ -3,6 +3,7 @@ package transcript
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Going back to any point of a headless Claude conversation, not only to one of the user's own messages: a turn a
@@ -35,6 +37,7 @@ type stepLine struct {
 	calls   []string // the tool calls it makes
 	results []string // the tool calls it answers
 	refusal bool     // it records that the model's safeguards refused the turn
+	source  string   // a message taken in midway: the id it was sent with, which its line does not have
 }
 
 // readSteps reads the lines of the transcript at path that belong to a model message or answer a tool call.
@@ -61,7 +64,8 @@ func readSteps(path string) (map[string]stepLine, error) {
 }
 
 func parseStep(line []byte) (uuid string, s stepLine, ok bool) {
-	if !bytes.Contains(line, []byte(`"assistant"`)) && !bytes.Contains(line, []byte(`"tool_result"`)) && !bytes.Contains(line, []byte(`"model_refusal_no_fallback"`)) {
+	if !bytes.Contains(line, []byte(`"assistant"`)) && !bytes.Contains(line, []byte(`"tool_result"`)) && !bytes.Contains(line, []byte(`"model_refusal_no_fallback"`)) &&
+		!bytes.Contains(line, []byte(`"queued_command"`)) {
 		return "", s, false
 	}
 	var e struct {
@@ -78,6 +82,10 @@ func parseStep(line []byte) (uuid string, s stepLine, ok bool) {
 			} `json:"stop_details"`
 			Content json.RawMessage `json:"content"`
 		} `json:"message"`
+		Attachment struct {
+			Type   string `json:"type"`
+			Source string `json:"source_uuid"`
+		} `json:"attachment"`
 	}
 	if json.Unmarshal(line, &e) != nil || e.UUID == "" || e.Sidechain {
 		return "", s, false
@@ -88,7 +96,12 @@ func parseStep(line []byte) (uuid string, s stepLine, ok bool) {
 		return e.UUID, s, s.refusal
 	case "assistant":
 		s.message = e.Message.ID
-		s.refusal = e.Message.Model == "<synthetic>" && (e.Message.StopReason == "refusal" || e.Message.StopDetails.Type == "refusal")
+		// Whoever is named as its writer: a refusal with words is under the model's own name, and only the last line, which
+		// says that the turn failed, under "<synthetic>" (testdata/rewind/refusal-text.jsonl).
+		s.refusal = e.Message.StopReason == "refusal" || e.Message.StopDetails.Type == "refusal"
+	case "attachment":
+		s.source = e.Attachment.Source
+		return e.UUID, s, e.Attachment.Type == "queued_command" && s.source != ""
 	case "user":
 	default:
 		return "", s, false
@@ -324,7 +337,8 @@ func (f *File) PlanRewindPoint(targetItemID string) (RewindPlan, error) {
 	}
 	plan.targetUUID = s.uuid(cut)
 	plan.targetItemID = s.itemID(cut, targetItemID)
-	plan.lastUUID = s.uuid(len(s.tree.recs) - 1)
+	plan.tail = s.tail(cut)
+	plan.lastUUID = plan.tail[len(plan.tail)-1].uuid
 	plan.anchorUUID, plan.firstMessage = anchor, anchor == ""
 	plan.midTurn = !s.startsTurn(cut)
 	for i := cut; i < len(s.tree.recs); i++ {
@@ -358,6 +372,78 @@ func (s *rewindSteps) itemID(i int, fallback string) string {
 	return fallback
 }
 
+// tailLine is one line of what a plan leaves out. sent is the id a message was sent with, for one that started a turn or was
+// taken into one midway; spoken says it is a line of the conversation, not a record beside it.
+type tailLine struct {
+	uuid, sent string
+	spoken     bool
+}
+
+// tail is every line from line i on. A line repeated later in the file (a resume copies lines) is where it was first.
+func (s *rewindSteps) tail(i int) []tailLine {
+	var out []tailLine
+	for ; i < len(s.tree.recs); i++ {
+		r := s.tree.recs[i]
+		if s.tree.index[r.uuid] != i {
+			continue
+		}
+		line := tailLine{uuid: r.uuid}
+		if s.visible(i) {
+			line.spoken = r.reply || r.user
+			midway := slices.ContainsFunc(s.items[r.uuid], func(it proto.Item) bool { return it.Queued && it.Role == "user" })
+			if s.startsTurn(i) || midway {
+				line.sent = cmp.Or(s.steps[r.uuid].source, r.uuid)
+			}
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+// Removes says whether the message sent with this id is among what the plan leaves out.
+func (p RewindPlan) Removes(sent string) bool {
+	return slices.ContainsFunc(p.tail, func(l tailLine) bool { return l.sent != "" && l.sent == sent })
+}
+
+// Since is what the plan leaves out beyond boundary, the last line an earlier plan went to (Preview): the messages that arrived
+// after it, each by the id it was sent with, and whether anything else was said. ok is false when the plan does not reach
+// from boundary on, so nothing can be said about it.
+func (p RewindPlan) Since(boundary string) (arrived []string, spoken, ok bool) {
+	at := slices.IndexFunc(p.tail, func(l tailLine) bool { return l.uuid == boundary })
+	if at < 0 {
+		return nil, false, false
+	}
+	for _, l := range p.tail[at+1:] {
+		if l.sent != "" {
+			arrived = append(arrived, l.sent)
+		}
+		spoken = spoken || l.spoken
+	}
+	return arrived, spoken, true
+}
+
+// Refusal is why the plan is not carried out, with the code and the words a client shows, or nil. With a boundary (Preview) it is
+// refused when more came than was confirmed: a message, but for those in again, which are sent again after the rewind, or,
+// unless a running turn is stopped for it (stop), anything else that was said.
+func (p RewindPlan) Refusal(boundary string, stop bool, again []string) error {
+	switch {
+	case !p.found:
+		return &rpc.Error{Code: "rewind_mismatch", Message: "The selected message was not found in the active conversation."}
+	case p.nonUser:
+		return &rpc.Error{Code: "rewind_unsupported", Message: "Only your own messages can be edited."}
+	case p.beforeCompact:
+		return &rpc.Error{Code: proto.CodeRewindBeforeCompact, Message: "Messages before a context compaction cannot be rewound. You can branch to a new chat from there instead."}
+	case boundary == "":
+		return nil
+	}
+	arrived, spoken, ok := p.Since(boundary)
+	arrived = slices.DeleteFunc(arrived, func(sent string) bool { return slices.Contains(again, sent) })
+	if !ok || len(arrived) > 0 || spoken && !stop {
+		return &rpc.Error{Code: "rewind_mismatch", Message: "The conversation changed before rewinding. Reload and try again."}
+	}
+	return nil
+}
+
 // inferred says a later reader of the file alone leaves out exactly what is cut from line i on (branchTree.add), once the next
 // message is written: one of the user's own messages, answered, with everything after it grown from it.
 func (s *rewindSteps) inferred(i int) bool {
@@ -368,9 +454,10 @@ func (s *rewindSteps) inferred(i int) bool {
 	if answered, _ := s.tree.answered(r.uuid); !answered {
 		return false
 	}
+	// A line that is already left out counts too: an earlier rewind took it, and a reader of the file does not know of that.
 	grown := setOf(s.tree.subtree(r.uuid))
-	for j := i; j < len(s.tree.recs); j++ {
-		if s.visible(j) && !grown[s.uuid(j)] {
+	for _, l := range s.tail(i) {
+		if !grown[l.uuid] {
 			return false
 		}
 	}
@@ -419,7 +506,7 @@ func (f *File) RestoreRewinds(kept []assistantwire.RewindCut, pending *assistant
 // Preview is what the plan leaves out; whether a turn runs and what waits is the caller's to add.
 func (p RewindPlan) Preview() assistantwire.RewindPreview {
 	return assistantwire.RewindPreview{TargetItemID: proto.ItemID(p.targetItemID), Moved: p.moved, MidTurn: p.midTurn, Turns: p.turns, FirstMessage: p.firstMessage,
-		Supervision: p.supervision, Relayed: p.relayed}
+		Supervision: p.supervision, Relayed: p.relayed, Boundary: p.lastUUID}
 }
 
 // RestoreCuts tells a file just opened of the cuts RewoundFrom made in an earlier life of the node (each its first and

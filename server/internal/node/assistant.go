@@ -672,6 +672,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if err := n.awaitStateLoaded(ctx); err != nil {
 			return "", err
 		}
+		n.sendHeld(ctx, id)
 	}
 	strictRuntime := n.strictRuntimeSession(id, executionOption(options).Strict)
 	if id != "" && !validID(id) && !n.runtimeAssistant(id) && !strictRuntime {
@@ -2893,6 +2894,9 @@ func (n *Node) recoverAssistantTaskBatch(ctx context.Context, send func(id, text
 	for id, st := range n.state.Sessions {
 		if len(st.Tasks) > 0 && !attempted[id] {
 			lost[id] = st
+		}
+		if len(st.RewindHeld) > 0 {
+			go n.sendHeld(ctx, id)
 		}
 	}
 	n.state.mu.Unlock()

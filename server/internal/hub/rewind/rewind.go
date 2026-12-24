@@ -62,6 +62,8 @@ type request struct {
 	Reason          proto.RewindReason `json:"reason"`
 	// Stop asks to stop a turn that is still running first (capabilities.rewind_any_point).
 	Stop bool `json:"stop"`
+	// ExpectedBoundary is the boundary a preview answered: more than was confirmed is not rewound.
+	ExpectedBoundary string `json:"expected_boundary"`
 	// CheckpointTurn is the turn whose captured working tree goes back with the conversation (the atomic
 	// checkpoint path); 0 is the node's own code rewind, as before.
 	CheckpointTurn int64 `json:"checkpoint_turn"`
@@ -148,8 +150,8 @@ func Handler(d Port) http.HandlerFunc {
 		case !body.Reason.Valid():
 			d.WriteErr(w, http.StatusBadRequest, errors.New("reason must be rewind or edit"))
 			return
-		case len(body.ExpectedHistory) > 512:
-			d.WriteErr(w, http.StatusBadRequest, errors.New("expected_history is too long"))
+		case len(body.ExpectedHistory) > 512 || len(body.ExpectedBoundary) > 512:
+			d.WriteErr(w, http.StatusBadRequest, errors.New("expected_history or expected_boundary is too long"))
 			return
 		case body.CheckpointTurn < 0 || body.CheckpointTurn > MaxCount:
 			d.WriteErr(w, http.StatusBadRequest, errors.New("checkpoint_turn is out of range"))
@@ -287,6 +289,9 @@ func conversationParams(sid string, body request) map[string]any {
 	}
 	if body.Stop {
 		params["stop"] = true
+	}
+	if body.ExpectedBoundary != "" {
+		params["expected_boundary"] = body.ExpectedBoundary
 	}
 	return params
 }

@@ -73,15 +73,16 @@ type branchBook struct {
 }
 
 type rewindCallParams struct {
-	SessionID       wireids.SessionID  `json:"session_id"`
-	TargetItemID    proto.ItemID       `json:"target_item_id,omitempty"`
-	Prompt          string             `json:"prompt,omitempty"`
-	Occurrence      int                `json:"occurrence,omitempty"`
-	PromptsAfter    *int               `json:"prompts_after,omitempty"`
-	Restore         string             `json:"restore,omitempty"`
-	ExpectedHistory string             `json:"expected_history,omitempty"`
-	Reason          proto.RewindReason `json:"reason,omitempty"`
-	Stop            bool               `json:"stop,omitempty"`
+	SessionID        wireids.SessionID  `json:"session_id"`
+	TargetItemID     proto.ItemID       `json:"target_item_id,omitempty"`
+	Prompt           string             `json:"prompt,omitempty"`
+	Occurrence       int                `json:"occurrence,omitempty"`
+	PromptsAfter     *int               `json:"prompts_after,omitempty"`
+	Restore          string             `json:"restore,omitempty"`
+	ExpectedHistory  string             `json:"expected_history,omitempty"`
+	Reason           proto.RewindReason `json:"reason,omitempty"`
+	Stop             bool               `json:"stop,omitempty"`
+	ExpectedBoundary string             `json:"expected_boundary,omitempty"`
 }
 
 type sendEditGroupParams struct {
@@ -233,7 +234,7 @@ func (s *Component) Rewind(ctx context.Context, machine string, call devicewire.
 			if c.Switch != nil && c.Switch.Phase != "active" {
 				return nil, &rpc.Error{Code: "rewind_busy", Message: "Wait for the conversation switch to finish before rewinding."}
 			}
-			if err := s.rewindInputGate(ctx, machine, sid, req.Stop); err != nil {
+			if err := s.rewindInputGate(ctx, machine, sid, req.Stop || req.ExpectedBoundary != ""); err != nil {
 				return nil, err
 			}
 			active, ok := c.Active()
@@ -340,19 +341,28 @@ func (s *Component) Rewind(ctx context.Context, machine string, call devicewire.
 	return out, nil
 }
 
-// PublicRewindPreview names the item a preview answers as the conversation shows it: the computer knows it by the id of its own
-// transcript, the conversation by that id under the active segment. An answer to any other method is left as it is.
-func PublicRewindPreview(method string, active logwire.Segment, raw json.RawMessage) json.RawMessage {
+// PublicRewindPreview is a preview as the conversation shows it: the computer names the item by the id of its own transcript, the
+// conversation by that id under the active segment, and to what waits on the computer comes what waits in the conversation's own
+// queue. An answer to any other method is left as it is.
+func (s *Component) PublicRewindPreview(ctx context.Context, method, machine, session string, active logwire.Segment, raw json.RawMessage) json.RawMessage {
 	var doc map[string]json.RawMessage
-	var item string
-	if method != assistantwire.DeviceSessionRewindPreview || active.Ordinal <= 1 || json.Unmarshal(raw, &doc) != nil || json.Unmarshal(doc["target_item_id"], &item) != nil || item == "" {
+	if method != assistantwire.DeviceSessionRewindPreview || json.Unmarshal(raw, &doc) != nil {
 		return raw
 	}
-	named, err := json.Marshal(proto.SegmentItemID(active.ID, item))
-	if err != nil {
+	var preview assistantwire.RewindPreview
+	if json.Unmarshal(raw, &preview) != nil {
 		return raw
 	}
-	doc["target_item_id"] = named
+	if st, ok := s.host.Store().(WaitingInputStore); ok {
+		if queued, err := st.ConversationInputsWaiting(ctx, machine, session); err != nil {
+			s.host.Logf("rewind preview %s: messages that wait: %v", textfmt.Short(session), err)
+		} else if queued > 0 {
+			doc["waiting"], _ = json.Marshal(preview.Waiting + queued)
+		}
+	}
+	if active.Ordinal > 1 && preview.TargetItemID != "" {
+		doc["target_item_id"], _ = json.Marshal(proto.SegmentItemID(active.ID, string(preview.TargetItemID)))
+	}
 	out, err := json.Marshal(doc)
 	if err != nil {
 		return raw

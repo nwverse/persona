@@ -36,10 +36,10 @@ describe("the calls", () => {
 
   it("names the point by its id alone and asks to stop only a running turn", async () => {
     const sent = capture();
-    await rewindToPoint("m1", "s1", "u2#0", { stop: false, history: "h1" });
+    await rewindToPoint("m1", "s1", "u2#0", { stop: false, history: "h1", boundary: "last" });
     await rewindToPoint("m1", "s1", "u2#0", { stop: true });
     expect(sent.map((s) => s.body)).toEqual([
-      { target_item_id: "u2#0", restore: "conversation", reason: "rewind", expected_history: "h1" },
+      { target_item_id: "u2#0", restore: "conversation", reason: "rewind", expected_history: "h1", expected_boundary: "last" },
       { target_item_id: "u2#0", restore: "conversation", reason: "rewind", stop: true },
     ]);
   });

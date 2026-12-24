@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -71,6 +72,9 @@ func TestRewindPointsOnRecordedTranscripts(t *testing.T) {
 		{"the refused message", "refusal.jsonl", "f40aec32", "f40aec32", "264919d6", false, false, 2},
 		{"the refusal itself goes back before the refused message", "refusal.jsonl", "36db6527", "f40aec32", "264919d6", true, false, 2},
 		{"the refusal's own record", "refusal.jsonl", "b6040915", "f40aec32", "264919d6", true, false, 2},
+		{"a refusal with words, under the model's name", "refusal-text.jsonl", "8c6dc3ab", "43002598", "87c3e0f4", true, false, 1},
+		{"the second one, after the retry note", "refusal-text.jsonl", "6a139ffa", "43002598", "87c3e0f4", true, false, 1},
+		{"the line that says the turn failed after them", "refusal-text.jsonl", "bce11290", "43002598", "87c3e0f4", true, false, 1},
 		{"a message after a refused turn does not leave the refused one", "refusal.jsonl", "9ebffdf9", "f40aec32", "264919d6", true, false, 2},
 		{"the second of two parallel calls", "parallel-tools.jsonl", "e87cea83", "90b77456", "824d2d36", true, true, 1},
 		{"the first result of two parallel calls", "parallel-tools.jsonl", "f1321cf4", "90b77456", "824d2d36", true, true, 1},
@@ -283,6 +287,121 @@ func TestRestoreCutsWithoutTheLastLineKeepsLaterTurns(t *testing.T) {
 	f := openRewound(t, writeLines(t, l))
 	f.RestoreCuts([]assistantwire.RewindCut{{From: "u2", Last: "gone"}})
 	want(t, allItems(f), "one", "first", "three", "third")
+}
+
+// Rewinding twice before the next message: the second cut starts earlier and takes the first one's lines with it. A reader of the
+// file alone would find neither, since the supervision round hangs beside the owner's turn, so it has to be remembered.
+func TestSecondRewindBeforeTheNextMessageIsRemembered(t *testing.T) {
+	l := &tline{}
+	l.user("u0", "", "start", 1)
+	l.reply("a0", "u0", "ok", 2)
+	l.user("u1", "a0", "owner question", 10)
+	l.reply("a1", "u1", "ok1", 11)
+	l.user("r1", "a0", roundText(1, true), 20)
+	l.reply("r1a", "r1", "done", 21)
+	path := writeLines(t, l)
+	f := openRewound(t, path)
+	from, last, keep := planPoint(t, f, "r1#0").Cut()
+	if _, ok := f.RewoundFrom(from, last); !ok || !keep {
+		t.Fatalf("the round: cut %v, keep %v", ok, keep)
+	}
+	from, last, keep = planPoint(t, f, "u1#0").Cut()
+	if _, ok := f.RewoundFrom(from, last); !ok || !keep {
+		t.Fatalf("the turn before it: cut %v, keep %v", ok, keep)
+	}
+	more := &tline{}
+	more.user("u2", "a0", "instead", 30)
+	more.reply("a2", "u2", "ok2", 31)
+	appendLines(t, path, more)
+	again := openRewound(t, path)
+	again.RestoreRewinds([]assistantwire.RewindCut{{From: from, Last: last, Keep: keep}}, nil, "")
+	if got := ids(allItems(again)); got != "u0#0 a0#0 u2#0 a2#0" {
+		t.Fatalf("opened again: %s", got)
+	}
+}
+
+// A resume copies lines. A copy of a cut's first line further on opens no second cut, whose end is long past.
+func TestRepeatedFirstLineOfACutHidesNothingLater(t *testing.T) {
+	l := &tline{}
+	l.user("u1", "", "one", 1)
+	l.reply("a1", "u1", "first", 2)
+	l.user("u2", "a1", "two", 3)
+	l.reply("a2", "u2", "second", 4)
+	l.user("u3", "a2", "three", 5)
+	l.reply("a3", "u3", "third", 6)
+	l.user("v3", "u2", "three again", 7)
+	l.reply("b3", "v3", "third again", 8)
+	l.reply("a2", "u2", "second", 9)
+	l.user("u4", "b3", "four", 10)
+	l.reply("a4", "u4", "fourth", 11)
+	f := NewFile(writeLines(t, l))
+	f.RestoreCuts([]assistantwire.RewindCut{{From: "a2", Last: "a3", Keep: true}})
+	if _, _, err := f.RefreshSpan(); err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(allItems(f)); got != "u1#0 a1#0 u2#0 v3#0 b3#0 u4#0 a4#0" {
+		t.Fatalf("shows %s", got)
+	}
+}
+
+// A copy of an early line at the end of the file is not where the cut ends.
+func TestRepeatedLastLineStillCutsToTheEnd(t *testing.T) {
+	l := &tline{}
+	l.user("u0", "", "start", 1)
+	l.reply("a0", "u0", "ok", 2)
+	l.user("r1", "a0", roundText(1, true), 10)
+	l.reply("r1a", "r1", "done 1", 11)
+	l.user("r2", "a0", roundText(2, true), 20)
+	l.reply("r2a", "r2", "done 2", 21)
+	l.user("u0", "", "start", 22)
+	path := writeLines(t, l)
+	f := openRewound(t, path)
+	from, last, keep := planPoint(t, f, "r1#0").Cut()
+	f.RewoundFrom(from, last)
+	again := openRewound(t, path)
+	again.RestoreCuts([]assistantwire.RewindCut{{From: from, Last: last, Keep: keep}})
+	for name, g := range map[string]*File{"cut": f, "opened again": again} {
+		if got := ids(allItems(g)); last != "r2a" || got != "u0#0 a0#0 u0#0" { // the copy itself is shown, cut or not
+			t.Fatalf("%s: to %s, shows %s", name, last, got)
+		}
+	}
+}
+
+// What a plan says has come since an earlier one: the token of the transcript does not change when lines are only added.
+func TestPlanSaysWhatArrivedSinceABoundary(t *testing.T) {
+	l := &tline{}
+	l.user("u1", "", "one", 1)
+	l.reply("a1", "u1", "first", 2)
+	l.user("u2", "a1", "two", 3)
+	path := writeLines(t, l)
+	f := openRewound(t, path)
+	history, boundary := f.End().History, planPoint(t, f, "u2#0").Preview().Boundary
+	since := func(add func(*tline)) ([]string, bool, bool) {
+		more := &tline{}
+		add(more)
+		appendLines(t, path, more)
+		if _, _, err := f.RefreshSpan(); err != nil {
+			t.Fatal(err)
+		}
+		return planPoint(t, f, "u2#0").Since(boundary)
+	}
+	if arrived, spoken, ok := since(func(m *tline) { m.turnEnd("e1", "u2", 4) }); len(arrived) != 0 || spoken || !ok {
+		t.Fatalf("a record beside the conversation: %v %v %v", arrived, spoken, ok)
+	}
+	if arrived, spoken, ok := since(func(m *tline) { m.reply("a2", "u2", "second", 5) }); len(arrived) != 0 || !spoken || !ok {
+		t.Fatalf("the turn goes on: %v %v %v", arrived, spoken, ok)
+	}
+	midway := `{"type":"attachment","uuid":"q1","parentUuid":"a2","timestamp":"2026-12-24T08:00:06Z","attachment":{"type":"queued_command","source_uuid":"sent-1","commandMode":"prompt","prompt":"taken in midway"}}`
+	if arrived, _, ok := since(func(m *tline) { m.add(midway); m.user("u3", "a2", "three", 7) }); !slices.Equal(arrived, []string{"sent-1", "u3"}) || !ok {
+		t.Fatalf("two messages came: %v %v", arrived, ok)
+	}
+	plan := planPoint(t, f, "u2#0")
+	if f.End().History != history || !plan.Removes("sent-1") || !plan.Removes("u3") || plan.Removes("u1") {
+		t.Fatalf("history %s, was %s; removes %v %v %v", f.End().History, history, plan.Removes("sent-1"), plan.Removes("u3"), plan.Removes("u1"))
+	}
+	if _, _, ok := plan.Since("gone"); ok {
+		t.Fatal("a line the file does not have")
+	}
 }
 
 func ids(items []proto.Item) string {

@@ -56,6 +56,8 @@ type rewindOpts struct {
 	// Stop asks to stop a turn that is still running first and then rewind (Claude Code Assistant conversations). An
 	// older node does not know it and refuses a working session as before.
 	Stop bool `json:"stop,omitempty"`
+	// ExpectedBoundary is the preview's Boundary: a rewind that would take more than was confirmed is refused.
+	ExpectedBoundary string `json:"expected_boundary,omitempty"`
 }
 
 // How long the steps wait for the TUI. Variables so the tests need not wait.

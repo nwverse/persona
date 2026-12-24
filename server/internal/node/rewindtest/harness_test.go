@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node"
@@ -72,7 +73,9 @@ func argAfter(argv []string, flag string) string {
 
 // fakeClaude is `claude -p` with stream-json both ways. It answers each message at once, writing it and a reply to the transcript as
 // children of the line it resumed at. With a "hold" file in home, a run without a rewind point leaves its first message running, so
-// the ones after it wait, as they do in Claude Code's queue.
+// the ones after it wait, as they do in Claude Code's queue. While it runs, "late" has a line written just before the first cancel is
+// answered, which is then too late: that very message ("waiting") or one Claude Code started itself ("other"); and with "deaf" it
+// says nothing of a message that arrives and answers no cancel.
 func fakeClaude(home string, argv []string) int {
 	if slices.Contains(argv, "--version") {
 		fmt.Println(claudeVersion + " (Claude Code)")
@@ -108,6 +111,8 @@ func fakeClaude(home string, argv []string) int {
 		_ = out.Encode(map[string]any{"type": "command_lifecycle", "command_uuid": uuid, "state": state})
 	}
 	running := ""
+	knob := func(name string) string { raw, _ := os.ReadFile(filepath.Join(home, name)); return string(raw) }
+	texts := map[string]json.RawMessage{}
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(nil, 16<<20)
 	for in.Scan() {
@@ -126,9 +131,26 @@ func fakeClaude(home string, argv []string) int {
 		}
 		switch m.Type {
 		case "control_request":
+			cancel := m.Request.Subtype == "cancel_async_message"
+			if cancel && knob("deaf") != "" {
+				continue
+			}
+			cancelled := cancel && m.Request.Message != running
+			if late := knob("late"); cancel && late != "" {
+				_ = os.Remove(filepath.Join(home, "late"))
+				started := line("user", "auto", parent, "started by itself")
+				if late == "waiting" {
+					started["uuid"], started["message"], cancelled = m.Request.Message, texts[m.Request.Message], false
+				}
+				appendLine(path, started)
+			}
 			_ = out.Encode(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": m.RequestID,
-				"response": map[string]any{"cancelled": m.Request.Subtype == "cancel_async_message" && m.Request.Message != running}}})
+				"response": map[string]any{"cancelled": cancelled}}})
 		case "user":
+			texts[m.UUID] = m.Message
+			if running != "" && knob("deaf") != "" {
+				continue
+			}
 			lifecycle(m.UUID, "queued")
 			if running != "" {
 				continue
@@ -177,6 +199,7 @@ type computer struct {
 	mu     sync.Mutex
 	stored map[string]json.RawMessage
 	rows   map[string]proto.Session
+	gate   chan struct{} // when set, the hub answers assistant.model once it is closed
 
 	peer *rpc.Peer
 	stop func()
@@ -226,7 +249,7 @@ func (c *computer) start() {
 	loaded := make(chan struct{})
 	var once sync.Once
 	c.peer = rpc.New("hub", cHub)
-	c.peer.OnRequest = func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+	c.peer.OnRequest = func(ctx context.Context, method string, _ json.RawMessage) (any, error) {
 		switch method {
 		case "state.load":
 			defer once.Do(func() { close(loaded) })
@@ -238,6 +261,16 @@ func (c *computer) start() {
 			}
 			return map[string]any{"sessions": sessions}, nil
 		case "assistant.model":
+			c.mu.Lock()
+			gate := c.gate
+			c.mu.Unlock()
+			if gate != nil {
+				select {
+				case <-gate:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
 			return map[string]any{"launcher": "claude", "origin": "user", "origin_known": true, "supervision_role_known": true, "supervision_resolved": true}, nil
 		case "assistant.context":
 			return map[string]any{"context": ""}, nil
@@ -310,13 +343,45 @@ type rewindAnswer struct {
 	FirstMessage bool   `json:"first_message"`
 }
 
-func (c *computer) rewind(target string, stop bool) (out rewindAnswer, err error) {
+// rewind goes back to target; confirmed is the boundary of the preview the owner confirmed, "" for a client that sends none.
+func (c *computer) rewind(target string, stop bool, confirmed string) (out rewindAnswer, err error) {
 	params := map[string]any{"session_id": conversation, "target_item_id": target + "#0", "restore": "conversation", "reason": "rewind"}
+	if confirmed != "" {
+		params["expected_boundary"] = confirmed
+	}
 	if stop {
 		params["stop"] = true
 	}
 	err = c.try("session.rewind", params, &out)
 	return out, err
+}
+
+func (c *computer) preview(target string) (p assistantwire.RewindPreview) {
+	c.t.Helper()
+	c.call("session.rewind_preview", map[string]any{"session_id": conversation, "target_item_id": target + "#0"}, &p)
+	return p
+}
+
+// put writes a file the stand-in for Claude Code goes by (fakeClaude).
+func (c *computer) put(name, text string) {
+	c.t.Helper()
+	if err := os.WriteFile(filepath.Join(c.home, name), []byte(text), 0o600); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+// hold makes the hub keep every assistant.model waiting until the returned func is called.
+func (c *computer) hold() (release func()) {
+	gate := make(chan struct{})
+	c.mu.Lock()
+	c.gate = gate
+	c.mu.Unlock()
+	return sync.OnceFunc(func() {
+		c.mu.Lock()
+		c.gate = nil
+		c.mu.Unlock()
+		close(gate)
+	})
 }
 
 // lines are the transcript lines the conversation shows, without a turn's end mark: whether one shows is not the point here.

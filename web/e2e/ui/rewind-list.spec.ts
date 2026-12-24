@@ -61,7 +61,7 @@ function hubFor({ capabilities = {}, session = {}, refused = false, preview = {}
     const going = all.slice(all.findIndex((it) => it.id === target));
     const started = going.filter((it) => it.role === "user");
     const by = (kind: string) => started.filter((it) => (it.source as { kind?: string } | undefined)?.kind === kind).length || undefined;
-    return { target_item_id: target, mid_turn: going[0].role === "assistant" || undefined, turns: started.length, supervision: by("supervision"), relayed: by("conversation") };
+    return { target_item_id: target, mid_turn: going[0].role === "assistant" || undefined, turns: started.length, supervision: by("supervision"), relayed: by("conversation"), boundary: all.at(-1)!.id.split("#")[0] };
   };
   const items = `/sessions/${MACHINE.id}/${MAIN_ID}`;
   const api = ({ path, method, body, search }: { path: string; method: string; body: unknown; search: string }) => {
@@ -172,7 +172,7 @@ for (const v of [
     expect(state.posts).toEqual([
       { target_item_id: "ask#0", restore: "preview" },
       { target_item_id: "sup#0", restore: "preview" },
-      { target_item_id: "sup#0", restore: "conversation", reason: "rewind", expected_history: "h1" },
+      { target_item_id: "sup#0", restore: "conversation", reason: "rewind", expected_history: "h1", expected_boundary: LATEST.at(-1)!.id.split("#")[0] },
     ]);
     expect(state.pages[1]).toContain("before_seq=9");
     // somebody else's words never land in the composer
@@ -279,7 +279,7 @@ test("a running turn is stopped by the rewind, and what waits is named", async (
   await expect(page.locator("[data-rewind-confirm]")).toContainText("1 waiting message stays queued");
   await shot(page, "stop-and-rewind-desktop-light");
   await page.getByTestId("rewind-confirm").click();
-  await expect.poll(() => state.posts.at(-1)).toEqual({ target_item_id: "relay#0", restore: "conversation", reason: "rewind", stop: true, expected_history: "h1" });
+  await expect.poll(() => state.posts.at(-1)).toEqual({ target_item_id: "relay#0", restore: "conversation", reason: "rewind", stop: true, expected_history: "h1", expected_boundary: LATEST.at(-1)!.id.split("#")[0] });
 });
 
 test("nothing new shows until it is turned on in Interface Layout", async ({ openApp }) => {

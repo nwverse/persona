@@ -890,48 +890,43 @@ func TestConversationBranchesLogicalRetiredSegmentAndBusyGuardsPostgres(t *testi
 		t.Fatalf("expected %s for retired segment item, got %v", proto.CodeRewindRetiredSegment, err)
 	}
 
-	// A preview of an active item asks the computer by its own id, answers by the conversation's, and saves no branch.
+	// The conversation is idle with a message in its queue. A preview asks the computer by its own id, answers by the
+	// conversation's, counts that message, and saves no branch.
+	if err := database.EnqueueConversationInput(ctx, "server", "main-chat", "waiting-1", 2, json.RawMessage(`{"text":"later"}`)); err != nil {
+		t.Fatal(err)
+	}
 	previewRaw, err := busNodeCall(t, bh, "server", assistantwire.DeviceSessionRewindPreview, map[string]any{
 		"session_id": "main-chat", "target_item_id": wantActiveID,
 	})
-	if err != nil {
-		t.Fatalf("preview: %v", err)
-	}
-	if !strings.Contains(string(previewRaw), wantActiveID) || len(node.rewindCalls) != 0 {
-		t.Fatalf("preview %s, rewinds %v", previewRaw, node.rewindCalls)
+	if err != nil || !strings.Contains(string(previewRaw), wantActiveID) || !strings.Contains(string(previewRaw), `"waiting":1`) || len(node.rewindCalls) != 0 {
+		t.Fatalf("preview %s, %v, rewinds %v", previewRaw, err, node.rewindCalls)
 	}
 	if saved, err := database.ListCommittedBranches(ctx, "server", "main-chat"); err != nil || len(saved) != 0 {
 		t.Fatalf("a preview saved branches: %+v, %v", saved, err)
 	}
 
-	// A message that waits refuses the rewind of an older client. One that stops the turn first goes ahead below: the message
-	// stays queued behind it.
-	if err := database.EnqueueConversationInput(ctx, "server", "main-chat", "waiting-1", 2, json.RawMessage(`{"text":"later"}`)); err != nil {
-		t.Fatal(err)
-	}
-	if pending, err := database.ConversationInputPending(ctx, "server", "main-chat"); err != nil || !pending {
-		t.Fatalf("queued input pending %v, %v", pending, err)
-	}
-	if unsettled, err := database.ConversationInputUnsettled(ctx, "server", "main-chat"); err != nil || unsettled {
-		t.Fatalf("a message that waits counts as on its way: %v, %v", unsettled, err)
-	}
+	// The message refuses the rewind of an older client. One that showed it (it names the preview's boundary) goes ahead below,
+	// with nothing to stop, and the message stays queued behind it.
 	_, err = busNodeCall(t, bh, "server", assistantwire.DeviceSessionRewind, map[string]any{
 		"session_id": "main-chat", "target_item_id": wantActiveID, "restore": "conversation",
 	})
 	if !errors.As(err, &rpcErr) || rpcErr.Code != "rewind_busy" || len(node.rewindCalls) != 0 {
-		t.Fatalf("a waiting message, no stop asked: %v", err)
+		t.Fatalf("a waiting message, no boundary: %v", err)
 	}
 	// Rewinding an active segment item translates segment:seg2:u2#0 -> u2#0 for physical node and commits snapshot under public ID.
 	rewRaw, err := busNodeCall(t, bh, "server", assistantwire.DeviceSessionRewind, map[string]any{
-		"session_id":       "main-chat",
-		"target_item_id":   wantActiveID,
-		"expected_history": page.History,
-		"restore":          "conversation",
-		"reason":           "edit",
-		"stop":             true,
+		"session_id":        "main-chat",
+		"target_item_id":    wantActiveID,
+		"expected_history":  page.History,
+		"restore":           "conversation",
+		"reason":            "edit",
+		"expected_boundary": "a2",
 	})
 	if err != nil {
 		t.Fatalf("active segment rewind failed: %v", err)
+	}
+	if n, err := database.ConversationInputsWaiting(ctx, "server", "main-chat"); err != nil || n != 1 || node.rewindCalls[0]["expected_boundary"] != "a2" {
+		t.Fatalf("after the rewind %d message(s) wait, %v; asked %v", n, err, node.rewindCalls)
 	}
 	if len(node.rewindCalls) != 1 || node.rewindCalls[0]["session_id"] != "seg-two" || node.rewindCalls[0]["target_item_id"] != "u2#0" {
 		t.Fatalf("unexpected physical rewind params: %+v", node.rewindCalls)

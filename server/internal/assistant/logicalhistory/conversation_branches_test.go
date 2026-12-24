@@ -75,9 +75,13 @@ func TestBranchesSuppressInterruptOnlyVersions(t *testing.T) {
 // The computer answers a preview by its own transcript's id; the conversation names it under the active segment. What else the
 // preview says goes through as it is, fields this version does not know included.
 func TestPublicRewindPreviewNamesTheActiveSegment(t *testing.T) {
-	raw := json.RawMessage(`{"target_item_id":"u2#0","turns":3,"later":true}`)
+	c := New(branchHost{fakeHost{platformtest.NewBase(t)}, &branchNode{}}, nil)
+	public := func(method string, active logwire.Segment, raw json.RawMessage) json.RawMessage {
+		return c.PublicRewindPreview(t.Context(), method, "server", "chat", active, raw)
+	}
+	raw := json.RawMessage(`{"later":true,"target_item_id":"u2#0","turns":3}`)
 	first := logwire.Segment{ID: "seg1", Ordinal: 1}
-	if got := PublicRewindPreview(assistantwire.DeviceSessionRewindPreview, first, raw); !bytes.Equal(got, raw) {
+	if got := public(assistantwire.DeviceSessionRewindPreview, first, raw); !bytes.Equal(got, raw) {
 		t.Fatalf("the first segment: %s", got)
 	}
 	var got struct {
@@ -86,16 +90,16 @@ func TestPublicRewindPreviewNamesTheActiveSegment(t *testing.T) {
 		Later        bool   `json:"later"`
 	}
 	second := logwire.Segment{ID: "seg2", Ordinal: 2}
-	if err := json.Unmarshal(PublicRewindPreview(assistantwire.DeviceSessionRewindPreview, second, raw), &got); err != nil {
+	if err := json.Unmarshal(public(assistantwire.DeviceSessionRewindPreview, second, raw), &got); err != nil {
 		t.Fatal(err)
 	}
 	if got.TargetItemID != proto.SegmentItemID("seg2", "u2#0") || got.Turns != 3 || !got.Later {
 		t.Fatalf("a later segment: %+v", got)
 	}
-	if got := PublicRewindPreview(assistantwire.DeviceSessionRewind, second, raw); !bytes.Equal(got, raw) {
+	if got := public(assistantwire.DeviceSessionRewind, second, raw); !bytes.Equal(got, raw) {
 		t.Fatalf("another method's answer: %s", got)
 	}
-	if odd := json.RawMessage(`[]`); !bytes.Equal(PublicRewindPreview(assistantwire.DeviceSessionRewindPreview, second, odd), odd) {
+	if odd := json.RawMessage(`[]`); !bytes.Equal(public(assistantwire.DeviceSessionRewindPreview, second, odd), odd) {
 		t.Fatal("an answer of another shape was changed")
 	}
 }

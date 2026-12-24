@@ -430,6 +430,9 @@ func TestConversationDeliveryWaitsOutAShortRowLock(t *testing.T) {
 	if unsettled, err := d.ConversationInputUnsettled(ctx, "root", "chat"); err != nil || !unsettled {
 		t.Fatalf("an input on its way is settled: %v %v", unsettled, err)
 	}
+	if n, err := d.ConversationInputsWaiting(ctx, "root", "chat"); err != nil || n != 0 {
+		t.Fatalf("an input on its way still waits: %d %v", n, err)
+	}
 
 	tx = hold()
 	resolved := make(chan error, 1)
@@ -449,6 +452,9 @@ func TestConversationDeliveryWaitsOutAShortRowLock(t *testing.T) {
 	}
 	if unsettled, err := d.ConversationInputUnsettled(ctx, "root", "chat"); err != nil || unsettled {
 		t.Fatalf("an input that only waits is on its way: %v %v", unsettled, err)
+	}
+	if n, err := d.ConversationInputsWaiting(ctx, "root", "chat"); err != nil || n != 1 {
+		t.Fatalf("%d input(s) wait, %v", n, err)
 	}
 	tx = hold()
 	_, err = d.ClaimConversationInput(ctx, "root", "chat", 1)

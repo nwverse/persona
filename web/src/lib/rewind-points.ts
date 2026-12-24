@@ -66,6 +66,8 @@ export interface RewindPreview {
   relayed?: number;
   working?: boolean;
   waiting?: number;
+  /** The last line it takes away: sent back with the rewind, which is refused once more has come. */
+  boundary?: string;
 }
 
 /** What a rewind to an item would do. `restore: "preview"` is a value older hubs refuse, so they never take it for a rewind. */
@@ -74,11 +76,11 @@ export function previewRewind(mid: string, sid: string, itemId: string, signal?:
 }
 
 /** Rewinds to before an item named by its exact id. Rejects with the reason in the error's message. */
-export async function rewindToPoint(mid: string, sid: string, itemId: string, opts: { stop: boolean; history?: string }): Promise<RewindResult> {
+export async function rewindToPoint(mid: string, sid: string, itemId: string, opts: { stop: boolean; history?: string; boundary?: string }): Promise<RewindResult> {
   try {
     return await api<RewindResult>(`${sessionPath(mid, sid)}/rewind`, {
       method: "POST",
-      json: { target_item_id: itemId, restore: "conversation", reason: "rewind", ...(opts.stop ? { stop: true } : {}), ...(opts.history ? { expected_history: opts.history } : {}) },
+      json: { target_item_id: itemId, restore: "conversation", reason: "rewind", ...(opts.stop ? { stop: true } : {}), ...(opts.history ? { expected_history: opts.history } : {}), ...(opts.boundary ? { expected_boundary: opts.boundary } : {}) },
     });
   } catch (e) {
     throw new Error(rewindPointFailure(e));

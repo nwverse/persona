@@ -166,18 +166,17 @@ func (n *Node) rewindClaudeAssistant(ctx context.Context, id string, o rewindOpt
 	if recovering {
 		return nil, rewindError(rewindBusy, "Wait for the session to become idle before rewinding.")
 	}
-	version := ""
-	busy := false
-	if p != nil && p.alive() {
+	version, alive, busy := "", p != nil && p.alive(), false
+	if alive {
 		p.mu.Lock()
 		other := p.agent != "claude"
-		busy = p.workingLocked() || len(p.queuedLocked()) > 0
+		busy = len(p.queuedLocked()) > 0
 		version = p.claudeVersion
 		p.mu.Unlock()
 		if other {
 			return nil, rewindError(rewindUnsupported, "This assistant launcher does not support rewinding yet.")
 		}
-		if busy && !o.Stop {
+		if busy = busy || n.occupied(p); busy && !o.Stop {
 			return nil, rewindError(rewindBusy, "Wait for the session to become idle before rewinding.")
 		}
 	}
@@ -207,29 +206,37 @@ func (n *Node) rewindClaudeAssistant(ctx context.Context, id string, o rewindOpt
 		}
 	}
 
-	plan, err := claudeRewindPlan(f, o)
+	plan, err := claudeRewindPlan(f, o, nil)
 	if err != nil {
 		return nil, err
 	}
 
-	// Stop the process only after all validations passed. A running turn writes until it is stopped, so what is left out is
-	// planned again once it is; no message goes in meanwhile, since every send waits for the locks held here.
-	if busy {
-		held := n.stopForRewind(ctx, id, p)
-		if len(held) > 0 {
-			defer func() { go n.sendHeldAgain(id, held) }()
-		}
-		if _, _, err := f.RefreshSpan(); err != nil {
-			return nil, rewindError(rewindFailed, "Could not read the conversation history: %v", err)
-		}
-		if plan, err = claudeRewindPlan(f, o); err != nil {
-			return nil, err
-		}
-	} else if p != nil && p.alive() {
-		if !n.stopSettled(ctx, p) {
-			return nil, rewindError(rewindBusy, "Wait for the session to become idle before rewinding.")
+	// Stop the process only after all validations passed. It writes until it is stopped, so what is left out is planned again
+	// once it is; no message goes in meanwhile, since every send waits for the locks held here.
+	if alive {
+		var waiting []assistantInput
+		if busy || !n.stopSettled(ctx, p) {
+			if !o.Stop {
+				return nil, rewindError(rewindBusy, "Wait for the session to become idle before rewinding.")
+			}
+			if waiting, err = n.stopForRewind(ctx, id, p); err != nil {
+				return nil, err
+			}
 		}
 		n.rememberTasks(id, nil)
+		shown := plan
+		if _, _, err = f.RefreshSpan(); err != nil {
+			err = rewindError(rewindFailed, "Could not read the conversation history: %v", err)
+		} else {
+			plan, err = claudeRewindPlan(f, o, waiting)
+		}
+		// One that started after all goes in again too when it is cut: it was waiting when the owner confirmed.
+		n.holdForRewind(id, slices.DeleteFunc(waiting, func(w assistantInput) bool {
+			return !w.back && (shown.Removes(w.id) || err != nil && plan.Removes(w.id))
+		}))
+		if err != nil {
+			return nil, err
+		}
 	}
 	n.forgetCacheWarm(id)
 	n.mu.Lock()
@@ -252,6 +259,9 @@ func (n *Node) rewindClaudeAssistant(ctx context.Context, id string, o rewindOpt
 			st.PendingRewindAnchor = ""
 			if !st.PendingRewindReset {
 				st.PendingRewindAnchor = plan.AnchorUUID()
+			}
+			if c := st.PendingRewindCut; c != nil && c.Keep { // an earlier rewind, with no message since: this one need not cover it
+				st.RewindCuts = append(slices.Clone(st.RewindCuts), *c)
 			}
 			st.PendingRewindCut = nil
 			if last != "" {
@@ -294,26 +304,21 @@ func (n *Node) rewindClaudeAssistant(ctx context.Context, id string, o rewindOpt
 }
 
 // claudeRewindPlan finds where to cut. Rewinding goes by the exact item, whoever wrote it. An edit replaces one of the owner's
-// own messages, and a request that names its message by words (an older client) keeps counting only those.
-func claudeRewindPlan(f *transcript.File, o rewindOpts) (transcript.RewindPlan, error) {
-	var plan transcript.RewindPlan
+// own messages, and a request that names its message by words (an older client) keeps counting only those. waiting: the messages
+// that go in again after it, wherever they are by now.
+func claudeRewindPlan(f *transcript.File, o rewindOpts, waiting []assistantInput) (plan transcript.RewindPlan, err error) {
 	if o.Reason != proto.RewindReasonEdit && strings.TrimSpace(o.TargetItemID) != "" {
-		var err error
 		if plan, err = f.PlanRewindPoint(o.TargetItemID); err != nil {
 			return plan, rewindError(rewindFailed, "Could not read the conversation history: %v", err)
 		}
 	} else {
 		plan = f.PlanRewind(o.TargetItemID, o.Prompt, o.Occurrence, o.PromptsAfter)
 	}
-	switch {
-	case !plan.Found():
-		return plan, rewindError(rewindMismatch, "The selected message was not found in the active conversation.")
-	case plan.NonUser():
-		return plan, rewindError(rewindUnsupported, "Only your own messages can be edited.")
-	case plan.BeforeCompact():
-		return plan, rewindError(proto.CodeRewindBeforeCompact, "Messages before a context compaction cannot be rewound. You can branch to a new chat from there instead.")
+	again := make([]string, len(waiting))
+	for i, w := range waiting {
+		again[i] = w.id
 	}
-	return plan, nil
+	return plan, plan.Refusal(o.ExpectedBoundary, o.Stop, again)
 }
 
 // prepareClaudePendingRewind consumes any persisted pending rewind state before spawning a Claude assistant turn.
@@ -607,55 +612,93 @@ func (n *Node) rewindPending(id string) bool {
 // rewindTakeBackWait bounds taking the waiting messages back from Claude Code before it is stopped.
 const rewindTakeBackWait = 5 * time.Second
 
-// stopForRewind stops conversation id's process p in the middle of its turn, as Stop does, and returns once it exited.
-// The messages Claude Code still held are taken back first, by its own cancel, which says for each whether it had started:
-// one that had is part of what is rewound or kept, and is not sent again. The caller holds the conversation's typing and
-// lifecycle locks, so none starts before the rewind is done, and sends them again after (sendHeldAgain).
-func (n *Node) stopForRewind(ctx context.Context, id string, p *assistantProc) []assistantInput {
+// occupied says stopping p would cut something off: a turn, a subagent, a hook or a request that waits for its answer.
+func (n *Node) occupied(p *assistantProc) bool {
+	subagent := n.hasRunningSubagent(p.id)
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return subagent || n.hookFlights.active(p.id) || p.workingLocked() || len(p.controls) > 0
+}
+
+// stopForRewind stops conversation id's process p in the middle of its turn, as Stop does, and returns once it exited, with the
+// messages Claude Code may still have held. They are taken back first, by its own cancel, which says for each whether it had
+// started (back: it had not). The caller holds the conversation's typing and lifecycle locks, so none starts before the rewind
+// is done. When p does not exit in time nothing is rewound, and p stays the conversation's process until it does.
+func (n *Node) stopForRewind(ctx context.Context, id string, p *assistantProc) ([]assistantInput, error) {
 	n.cancelAssistantRecovery(id)
 	p.mu.Lock()
 	waiting := slices.DeleteFunc(slices.Clone(p.written), func(w assistantInput) bool { return !p.holdsLocked(w) })
 	p.mu.Unlock()
 	cctx, cancel := context.WithTimeout(ctx, rewindTakeBackWait)
 	defer cancel()
-	var held []assistantInput
-	for _, w := range waiting {
-		back, err := p.cancelQueued(cctx, w.id)
-		if back || err != nil && w.queued { // it does not answer: what it said last is that the message waits
-			held = append(held, w)
-		}
+	for i := range waiting {
+		waiting[i].back, _ = p.cancelQueued(cctx, waiting[i].id) // no answer: whether it started is read off the transcript
 	}
 	n.mu.Lock()
 	current := n.takeAssistantLocked(id)
 	n.mu.Unlock()
 	n.retireAuthority(true, current, false)
-	p.forgetTaskInventory()
 	if left := stopAndWait([]*assistantProc{p}); left > 0 {
-		n.logf("assistant %s: the process stopped for a rewind has not exited yet", short(id))
+		n.mu.Lock()
+		if !n.processes.Has(id) {
+			n.processes.Register(id, "", p)
+		}
+		n.mu.Unlock()
+		n.keepHeld(id, slices.DeleteFunc(waiting, func(w assistantInput) bool { return !w.back }))
+		go func() { <-p.exited; n.sendHeld(context.Background(), id) }()
+		return nil, rewindError(rewindBusy, "The running turn did not stop in time. Try again.")
 	}
-	n.rememberTasks(id, nil)
-	n.logf("assistant %s: stopped its turn to rewind (%d message(s) held for after)", short(id), len(held))
-	return held
+	p.forgetTaskInventory()
+	n.logf("assistant %s: stopped its turn to rewind (%d message(s) waited)", short(id), len(waiting))
+	return waiting, nil
 }
 
-// sendHeldAgain gives conversation id the messages it had not started when a rewind stopped it, in their order. The first
-// one starts the conversation again from the rewind point; the ones behind it wait in Claude Code's queue as before.
-func (n *Node) sendHeldAgain(id string, held []assistantInput) {
-	for i, w := range held {
-		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second) // as recoverAssistantSend
-		launcher, execution, err := n.recoveryExecution(ctx, id)
+// keepHeld stores the messages that go in again after a rewind, behind any that still wait for that.
+func (n *Node) keepHeld(id string, held []assistantInput) {
+	n.state.update(id, func(st *sessionState) bool {
+		st.RewindHeld = slices.Clone(st.RewindHeld)
+		for _, w := range held {
+			st.RewindHeld = append(st.RewindHeld, runtimeextras.Hold(w.text, w.images, w.supervision, w.turn))
+		}
+		return len(held) > 0
+	})
+}
+
+func (n *Node) holdForRewind(id string, held []assistantInput) {
+	n.keepHeld(id, held)
+	go n.sendHeld(context.Background(), id)
+}
+
+// sendHeld gives conversation id the messages a rewind took back, in their order. The first one starts the conversation again
+// from the rewind point; the ones behind it wait in Claude Code's queue as before. Every send comes through here first
+// (assistantSend), so a newer message waits for them; one that does not go in stays for the next send or connection.
+func (n *Node) sendHeld(ctx context.Context, id string) {
+	if st, _ := n.state.get(id); len(st.RewindHeld) == 0 || runtimeextras.SendingHeld(ctx) {
+		return
+	}
+	defer n.rewindHeld.Take(id)()
+	for {
+		st, _ := n.state.get(id)
+		if len(st.RewindHeld) == 0 {
+			return
+		}
+		held := st.RewindHeld[0]
+		sctx, cancel := context.WithTimeout(runtimeextras.WithSendingHeld(context.Background()), 150*time.Second) // as recoverAssistantSend
+		launcher, execution, err := n.recoveryExecution(sctx, id)
 		if err == nil {
-			if w.supervision {
-				ctx = context.WithValue(ctx, supervisionDeliveryKey{}, true)
+			if held.Supervision {
+				sctx = context.WithValue(sctx, supervisionDeliveryKey{}, true)
 			}
-			ctx = runtimeextras.WithInput(ctx, w.turn, withClientMsgID)
-			_, err = n.assistantSend(ctx, id, "", launcher, w.text, w.images, "", "", execution)
+			_, err = n.assistantSend(runtimeextras.WithInput(sctx, held.Input(), withClientMsgID), id, "", launcher, held.Text, held.Images, "", "", execution)
 		}
 		cancel()
 		if err != nil {
-			n.logf("assistant %s: %d message(s) held for a rewind did not go in again: %v", short(id), len(held)-i, err)
+			n.logf("assistant %s: %d message(s) held for a rewind did not go in again yet: %v", short(id), len(st.RewindHeld), err)
 			return
 		}
+		n.state.update(id, func(st *sessionState) bool { st.RewindHeld = slices.Clone(st.RewindHeld[1:]); return true })
 	}
 }
 
@@ -678,7 +721,7 @@ func (n *Node) previewRewind(ctx context.Context, id, target string) (assistantw
 		return assistantwire.RewindPreview{}, rewindError(rewindNothing, "There is no message to rewind to.")
 	}
 	n.refresh(id, f) // the lines it reads are pushed, not lost to the clients watching
-	plan, err := claudeRewindPlan(f, rewindOpts{TargetItemID: target})
+	plan, err := claudeRewindPlan(f, rewindOpts{TargetItemID: target}, nil)
 	if err != nil {
 		return assistantwire.RewindPreview{}, err
 	}
@@ -687,8 +730,8 @@ func (n *Node) previewRewind(ctx context.Context, id, target string) (assistantw
 	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if p != nil && p.alive() {
+		out.Working = n.occupied(p)
 		p.mu.Lock()
-		out.Working = p.workingLocked()
 		for _, w := range p.written {
 			if p.holdsLocked(w) {
 				out.Waiting++

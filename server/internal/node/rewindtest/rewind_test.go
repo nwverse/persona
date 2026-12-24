@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -46,7 +47,7 @@ func TestRewindToATurnNobodyTyped(t *testing.T) {
 	} {
 		t.Run(tc.target, func(t *testing.T) {
 			c := newComputer(t, sourced())
-			res, err := c.rewind(tc.target, false)
+			res, err := c.rewind(tc.target, false, "")
 			if err != nil || res.Prompt != "" || res.Anchor != tc.anchor {
 				t.Fatalf("answer %+v, %v", res, err)
 			}
@@ -105,7 +106,7 @@ func TestRewindOutOfARefusedTurn(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newComputer(t, refused(t, false))
-			if _, err := c.rewind(tc.target, false); err != nil {
+			if _, err := c.rewind(tc.target, false, ""); err != nil {
 				t.Fatal(err)
 			}
 			c.restart()
@@ -129,10 +130,34 @@ func TestRewindOutOfARefusedTurn(t *testing.T) {
 	}
 }
 
+// A refusal with words is written under the model's name, not as an API error: going back from it leaves out the refused message
+// too, before and after the node restarts.
+func TestRewindOutOfATurnRefusedWithWords(t *testing.T) {
+	const message, answer = "43002598-4c39-47b3-a542-e0a63ee2b051", "87c3e0f4-e374-4e1d-82a5-38a1fb2c37fa"
+	c := newComputer(t, readLines[any](t, filepath.Join("..", "..", "transcript", "testdata", "rewind", "refusal-text.jsonl")))
+	refusal := c.lines()[3]
+	p := c.preview(refusal)
+	if !p.Moved || string(p.TargetItemID) != message+"#0" {
+		t.Fatalf("preview of %s: %+v", refusal, p)
+	}
+	if res, err := c.rewind(refusal, false, p.Boundary); err != nil || !strings.HasPrefix(res.Anchor, answer) {
+		t.Fatalf("answer %+v, %v", res, err)
+	}
+	c.restart()
+	c.send("go on without it")
+	c.until("the next message", func() bool { return len(c.taken()) == 1 })
+	if starts := c.starts(); argAfter(starts[len(starts)-1], "--resume-session-at") != answer {
+		t.Fatalf("starts %v", starts)
+	}
+	if slices.Contains(c.lines(), message) {
+		t.Fatal("the refused message is still shown")
+	}
+}
+
 // The first message of a conversation refused: going back before it starts the conversation afresh.
 func TestRewindOutOfARefusedFirstTurn(t *testing.T) {
 	c := newComputer(t, refused(t, true))
-	res, err := c.rewind(refusal, false)
+	res, err := c.rewind(refusal, false, "")
 	if err != nil || !res.FirstMessage {
 		t.Fatalf("answer %+v, %v", res, err)
 	}
@@ -144,36 +169,50 @@ func TestRewindOutOfARefusedFirstTurn(t *testing.T) {
 	}
 }
 
+// running is sourced's conversation with a turn that does not end, and messages that wait behind it.
+func running(t *testing.T, waiting ...string) *computer {
+	t.Helper()
+	c := newComputer(t, sourced())
+	c.put("hold", "")
+	c.send("the running question")
+	c.until("the running turn", func() bool { return len(c.taken()) == 1 })
+	for _, text := range waiting {
+		c.send(text)
+	}
+	c.until("the messages to wait", func() bool { return c.preview("sch").Waiting == len(waiting) })
+	return c
+}
+
+// got waits for the model to have as many messages as want has, and checks each holds its words.
+func (c *computer) got(want ...string) {
+	c.t.Helper()
+	c.until("the messages to go in", func() bool { return len(c.taken()) >= len(want) })
+	taken := c.taken()
+	if len(taken) != len(want) {
+		c.t.Fatalf("the model got %v, want %v", taken, want)
+	}
+	for i, w := range want {
+		if !strings.Contains(taken[i], w) {
+			c.t.Fatalf("the model got %v, want %v", taken, want)
+		}
+	}
+}
+
 // A rewind that asks for it stops the running turn. The messages that had not started are kept through it and go in after, once
 // and in order, the first one resuming at the rewind point; the one Claude Code had taken in is not sent again.
 func TestStopAndRewindKeepsWaitingMessages(t *testing.T) {
-	c := newComputer(t, sourced())
-	if err := os.WriteFile(filepath.Join(c.home, "hold"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	c.send("the running question")
-	c.until("the running turn", func() bool { return len(c.taken()) == 1 })
-	c.send("a waiting message")
-	c.send("the owner's next question")
-	preview := func() (p assistantwire.RewindPreview) {
-		c.call("session.rewind_preview", map[string]any{"session_id": conversation, "target_item_id": "sch#0"}, &p)
-		return p
-	}
-	c.until("both messages to wait", func() bool { return preview().Waiting == 2 })
-	if p := preview(); !p.Working || p.Turns != 2 {
+	c := running(t, "a waiting message", "the owner's next question")
+	p := c.preview("sch")
+	if !p.Working || p.Turns != 2 {
 		t.Fatalf("preview %+v", p)
 	}
-	if _, err := c.rewind("sch", false); codeOf(err) != "rewind_busy" {
+	if _, err := c.rewind("sch", false, p.Boundary); codeOf(err) != "rewind_busy" {
 		t.Fatalf("a client that does not ask to stop: %v", err)
 	}
-	if res, err := c.rewind("sch", true); err != nil || res.Anchor != "relA" {
+	if res, err := c.rewind("sch", true, p.Boundary); err != nil || res.Anchor != "relA" {
 		t.Fatalf("answer %+v, %v", res, err)
 	}
-	c.until("the waiting messages", func() bool { return len(c.taken()) == 3 })
-	taken := c.taken()
-	if !strings.Contains(taken[0], "the running question") || !strings.Contains(taken[1], "a waiting message") || !strings.Contains(taken[2], "the owner's next question") {
-		t.Fatalf("the model got %v", taken)
-	}
+	c.got("the running question", "a waiting message", "the owner's next question")
 	if starts := c.starts(); len(starts) != 2 || argAfter(starts[1], "--resume-session-at") != "relA" {
 		t.Fatalf("starts %v", starts)
 	}
@@ -183,11 +222,161 @@ func TestStopAndRewindKeepsWaitingMessages(t *testing.T) {
 	}
 }
 
+// A message that waited when the owner confirmed and started before Claude Code got its cancel is cut with the turn, so it goes in
+// again. So does one Claude Code had not said anything of yet, when it answers no cancel.
+func TestStopAndRewindSendsAgainWhatCouldNotBeCancelled(t *testing.T) {
+	for _, tc := range []struct{ name, knob, value string }{
+		{"it had just started", "late", "waiting"},
+		{"it was not acknowledged", "deaf", "yes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := running(t)
+			c.put(tc.knob, tc.value)
+			c.send("a waiting message")
+			c.until("the message to wait", func() bool { return c.preview("sch").Waiting == 1 })
+			if _, err := c.rewind("sch", true, c.preview("sch").Boundary); err != nil {
+				t.Fatal(err)
+			}
+			c.got("the running question", "a waiting message")
+			if starts := c.starts(); argAfter(starts[len(starts)-1], "--resume-session-at") != "relA" {
+				t.Fatalf("starts %v", starts)
+			}
+			c.until("its answer", func() bool { return len(c.lines()) == 8 })
+		})
+	}
+}
+
+// A turn that arrived after the preview the owner confirmed is not rewound over: nothing changes and the client is told to look again.
+func TestRewindRefusesWhatArrivedSinceThePreview(t *testing.T) {
+	c := newComputer(t, sourced())
+	confirmed := c.preview("sup")
+	c.send("a new message")
+	c.until("its answer", func() bool { return len(c.lines()) == 10 })
+	all := c.lines()
+	for _, stop := range []bool{false, true} {
+		if _, err := c.rewind("sup", stop, confirmed.Boundary); codeOf(err) != "rewind_mismatch" {
+			t.Fatalf("stop %v: %v", stop, err)
+		}
+		c.shows("refused", all...)
+	}
+	again := c.preview("sup")
+	if again.Turns != confirmed.Turns+1 {
+		t.Fatalf("preview %+v after %+v", again, confirmed)
+	}
+	c.until("the conversation to settle", func() bool { _, err := c.rewind("sup", false, again.Boundary); return err == nil })
+	c.shows("rewound", "own", "ownA")
+}
+
+// One that starts while the running turn is stopped is not rewound over either, and the messages taken back by then still go in.
+func TestStopAndRewindRefusesWhatStartedMeanwhile(t *testing.T) {
+	c := running(t, "a waiting message")
+	c.put("late", "other")
+	if _, err := c.rewind("sch", true, c.preview("sch").Boundary); codeOf(err) != "rewind_mismatch" {
+		t.Fatalf("answer %v", err)
+	}
+	c.got("the running question", "a waiting message")
+	if starts := c.starts(); argAfter(starts[len(starts)-1], "--resume-session-at") != "" {
+		t.Fatalf("it went on from a rewind: %v", starts)
+	}
+	if lines := c.lines(); !slices.Contains(lines, "sch") || !slices.Contains(lines, "auto") {
+		t.Fatalf("shows %v", lines)
+	}
+}
+
+// The messages taken back go in ahead of a newer one, also when the node died before they did.
+func TestHeldMessagesGoInFirst(t *testing.T) {
+	c := running(t, "the first one", "the second one")
+	release := c.hold()
+	defer release()
+	if _, err := c.rewind("sch", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	stored := func() string { c.mu.Lock(); defer c.mu.Unlock(); return string(c.stored[conversation]) }
+	c.until("the hub to have them", func() bool { return strings.Contains(stored(), "the second one") })
+	died, transcript := stored(), readLines[any](t, transcriptPath(c.home))
+
+	sent := make(chan error, 1)
+	go func() { sent <- c.try("assistant.send", newer, nil) }()
+	time.Sleep(300 * time.Millisecond) // enough for it to go in when nothing holds it back
+	release()
+	if err := <-sent; err != nil {
+		t.Fatal(err)
+	}
+	c.got("the running question", "the first one", "the second one", "a newer one")
+	c.stop()
+
+	next := newComputer(t, transcript) // what the node that died before sending them left
+	next.stop()
+	next.stored[conversation] = json.RawMessage(strings.ReplaceAll(died, c.home, next.home))
+	next.start()
+	next.call("assistant.send", newer, nil)
+	next.got("the first one", "the second one", "a newer one")
+	if starts := next.starts(); argAfter(starts[0], "--resume-session-at") != "relA" {
+		t.Fatalf("starts %v", starts)
+	}
+}
+
+var newer = map[string]any{"session_id": conversation, "launcher": "claude", "text": "a newer one", "origin_known": true}
+
+// A subagent still at work makes the conversation busy after its turn ended: the preview says so, and asking to stop is enough.
+func TestStopAndRewindWithASubagentAtWork(t *testing.T) {
+	c := newComputer(t, sourced())
+	c.send("start a subagent")
+	c.until("its answer", func() bool { return len(c.lines()) == 10 })
+	dir := filepath.Join(strings.TrimSuffix(transcriptPath(c.home), ".jsonl"), "subagents")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	appendLine(filepath.Join(dir, "agent-a1.meta.json"), map[string]any{"agentType": "general-purpose", "description": "looks around", "toolUseId": "toolu_1"})
+	p := c.preview("sch")
+	if !p.Working {
+		t.Fatalf("preview %+v", p)
+	}
+	if _, err := c.rewind("sch", false, p.Boundary); codeOf(err) != "rewind_busy" {
+		t.Fatalf("without stopping: %v", err)
+	}
+	if _, err := c.rewind("sch", true, p.Boundary); err != nil {
+		t.Fatal(err)
+	}
+	c.shows("rewound", "own", "ownA", "sup", "supA", "rel", "relA")
+}
+
+// Going further back before the next message is sent leaves out both turns for good. The second one goes to a message of the
+// owner's, which a reader of the file could find out by itself if the first one had not been.
+func TestRewindTwiceBeforeTheNextMessage(t *testing.T) {
+	lines := sourced()
+	round := prompts.RenderSupervise(prompts.Supervise{Leader: true, Background: true, Fresh: true, Entries: []prompts.SuperviseEntry{{ID: "t1", Title: "Check", Kind: "idle"}}})
+	lines = append(lines, line("user", "more", "schT", "one more question"), line("assistant", "moreA", "more", "ok"),
+		line("user", "again", "schT", round), line("assistant", "againA", "again", "ok")) // a round hangs beside the turn before it
+	c := newComputer(t, lines)
+	if all := c.lines(); len(all) != 12 {
+		t.Fatalf("shows %v", all)
+	}
+	for _, target := range []string{"again", "more"} {
+		if _, err := c.rewind(target, false, c.preview(target).Boundary); err != nil {
+			t.Fatal(err)
+		}
+	}
+	left := []string{"own", "ownA", "sup", "supA", "rel", "relA", "sch", "schA"}
+	c.shows("rewound", left...)
+	c.restart()
+	c.shows("after a restart", left...)
+	c.send("go on")
+	c.until("the next message", func() bool { return len(c.taken()) == 1 && len(c.lines()) == len(left)+2 })
+	all := c.lines()
+	c.restart()
+	c.shows("after the next message and a restart", all...)
+}
+
 func TestRewindPreviewChangesNothing(t *testing.T) {
 	c := newComputer(t, sourced())
 	before := c.lines()
 	var got assistantwire.RewindPreview
 	c.call("session.rewind_preview", map[string]any{"session_id": conversation, "target_item_id": "sup#0"}, &got)
+	if got.Boundary == "" {
+		t.Fatal("no boundary")
+	}
+	got.Boundary = ""
 	if got != (assistantwire.RewindPreview{TargetItemID: "sup#0", Turns: 3, Supervision: 1, Relayed: 1}) {
 		t.Fatalf("preview %+v", got)
 	}

@@ -1710,11 +1710,16 @@ Measured with the CLI against a local stand-in for the model API that logs each 
   `system/model_refusal_no_fallback`, and a `<synthetic>` reply with `stop_reason: "refusal"`. The session row is then `done` with
   `turn_error` and no kind: nothing about it is busy. The CLI leaves the refused message out of the next request by itself, but when the
   cause is an earlier turn every later one is refused, and only going back before the cause helps.
+- **A refusal with words** is written under the model's own name with `stop_reason: "refusal"`, once before and once after that `isMeta` line; the
+  `<synthetic>` line follows. Telling a refusal by `<synthetic>` alone missed it, and the refused message stayed in the context.
 - Pruning a refused turn off the file (`PruneClaudeRefusalFile`) must not run while a rewind waits for its next message: the line to resume at
   may be inside that turn, and without it every send fails.
 - A cut in the middle of a turn, or before a message the owner did not type, cannot be read off the file later: the tree rule needs two of the
   user's messages under one parent. The node remembers those cuts (`rewind_cuts`).
 - Messages Claude Code holds in its queue die with the process. `cancel_async_message` before the stop says for each whether it had started.
+  "Not cancelled" is no reason to drop it: the stop cuts it off right after.
+- A message sent over stream-json keeps its `uuid` as its line's uuid. One taken into a running turn is no user line but an `attachment` of type
+  `queued_command` with a uuid of its own and the sent one in `source_uuid`.
 
 ## Paseo's rewind of a Claude Code agent forks its session (2026-11-12, #6293, Paseo 0.14)
 

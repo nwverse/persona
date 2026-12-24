@@ -93,4 +93,6 @@ type RewindPreview struct {
 	Supervision  int          `json:"supervision,omitempty"`   // of what goes: task supervision messages, not sent again
 	Relayed      int          `json:"relayed,omitempty"`       // and messages relayed from another conversation
 	Waiting      int          `json:"waiting,omitempty"`       // messages not started yet, sent again after the rewind
+	// Boundary is how far this looked: the rewind sends it back (expected_boundary) and is refused when more came since.
+	Boundary string `json:"boundary,omitempty"`
 }
