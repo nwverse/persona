@@ -33,6 +33,7 @@ import (
 	srcs "github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/sources"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/speaker"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/triage"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/voice"
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -359,6 +360,9 @@ type Unit struct {
 	// StaleFetchedAt is populated when the KB completeness envelope reports a stale body
 	// (body_source_updated_at or modified_at > body_fetched_at) and propagated into Evidence.Note.
 	StaleFetchedAt string
+	// ObsFP and ObsHash are, for a document or meeting unit, its entry's fingerprint and its content's hash: what the
+	// commit of the day's daily pass records (docobserved.go) so a later day's pickup of it can be told unchanged.
+	ObsFP, ObsHash string
 }
 
 func (c *Curator) recordBodyStateSkip(ref, state string) {
@@ -827,11 +831,37 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 	var out []Unit
 	refusedSkipped := 0
 	seenRecs := map[string]bool{}
+	pickups, pickupsCapped, pickupsUnchanged := 0, 0, 0
 	for _, e := range entries {
 		kind := e.Kind
 		byDay := kind == "chats" || srcs.DayKind(kind) // read with Day: listed whenever active since the day began
 		if kind == "" || !slices.Contains(unitKinds, kind) || (!byDay && !e.Updated.Before(end)) || (keep != nil && !keep(kind, e.ID)) {
 			continue
+		}
+		// A document or meeting the hub listed only because it took it in on or after this day, though it was written
+		// before the day began (a pickup): it belongs to the day it was taken in, is not read again while it stays as
+		// it was read, and no more than docObsPickupCap are read of a day that have never been read.
+		pickup := isDocPickup(kind, e, start)
+		var fp string
+		if pickup {
+			if !kbsrc.ObservedAt(e).Before(end) {
+				continue // taken in on a later day: that day reads it
+			}
+			fp = entryFingerprint(e)
+			rec := c.docObsOf(kind + "/" + e.ID)
+			if rec != nil && rec.fp == fp && rec.day != day {
+				pickupsUnchanged++
+				continue
+			}
+			if rec == nil {
+				if pickups >= docObsPickupCap {
+					pickupsCapped++
+					continue
+				}
+				pickups++
+			}
+		} else if slices.Contains(kbsrc.ObservedKinds, kind) {
+			fp = entryFingerprint(e)
 		}
 		if err := yieldStep(ctx); err != nil {
 			return nil, 0, err
@@ -851,9 +881,21 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 			}
 			return nil, refusedSkipped, err
 		}
+		if ok && fp != "" && u.ObsHash != "" {
+			u.ObsFP = fp
+			if pickup {
+				if rec := c.docObsOf(u.Ref); rec != nil && rec.hash == u.ObsHash && rec.day != day {
+					pickupsUnchanged++ // the entry moved, the text did not
+					continue
+				}
+			}
+		}
 		if ok {
 			out = append(out, u)
 		}
+	}
+	if pickupsUnchanged > 0 || pickupsCapped > 0 {
+		c.logf("read %s: document pickups skipped: unchanged=%d over_cap=%d", day, pickupsUnchanged, pickupsCapped)
 	}
 	if keep == nil || keep("recordings", "") {
 		extraRecs, err := c.scanRecordingUnitsWithResolutions(ctx, day, keep, seenRecs, resolutions)
@@ -940,9 +982,20 @@ func (c *Curator) unitWithResolutions(ctx context.Context, kind string, e wire.K
 		// A document, meeting, or event: render its summary/recent plus structured meta.json fields
 		// (title, at, where, url, projects, signals, note, content) so single-file KB items with empty
 		// d.Summary/d.Recent are never silently dropped.
-		rendered := extractMetaEntityLines(d, c.loc())
+		rendered, own := renderMetaEntity(d, c.loc())
+		// A document the user wrote: its own body lines are the user's words (norm.Me, so voice.Role is RoleUser and
+		// speaker.Resolve gives WhoSelf). Quoted passages, forwarded messages, chat excerpts and the hub's summary
+		// lines stay unattributed; every other document's lines have no speaker, as before.
+		authored := kind == "docs" && triage.IsAuthoredDoc(u.Meta.Signals)
 		for i, l := range rendered {
-			u.Lines = append(u.Lines, norm.Line{N: i + 1, Body: l})
+			line := norm.Line{N: i + 1, Body: l}
+			if authored && own[i] {
+				line.Speaker = norm.Me
+			}
+			u.Lines = append(u.Lines, line)
+		}
+		if slices.Contains(kbsrc.ObservedKinds, kind) {
+			u.ObsHash = docContentHash(d, u.Meta)
 		}
 		return u, len(u.Lines) > 0, nil
 	}
@@ -2081,6 +2134,14 @@ func decodeRecapPoints(raw json.RawMessage) []recapPointLine {
 // extractMetaEntityLines renders docs, meetings, and events from d.Summary/d.Recent and/or d.Meta JSON fields
 // (title, at, where, url, projects, signals, note, content) with a 12,000-rune safety cap.
 func extractMetaEntityLines(d wire.KBDetail, loc *time.Location) []string {
+	lines, _ := renderMetaEntity(d, loc)
+	return lines
+}
+
+// renderMetaEntity is extractMetaEntityLines, also saying for each rendered line whether it is the author's own
+// body text: a body line (the content field's) that no quote, forwarded message or chat excerpt of the raw body
+// covers (speaker.OwnBodyLines). Hub summary lines, titles, notes and the other metadata lines are never own text.
+func renderMetaEntity(d wire.KBDetail, loc *time.Location) ([]string, []bool) {
 	var m struct {
 		Title    string   `json:"title"`
 		Name     string   `json:"name"`
@@ -2095,6 +2156,19 @@ func extractMetaEntityLines(d wire.KBDetail, loc *time.Location) []string {
 	_ = json.Unmarshal(d.Meta, &m)
 
 	var lines []string
+	bodyAt := -1 // where the body lines start in lines
+	finish := func() ([]string, []bool) {
+		lines = clipRenderedLines(lines, maxMetaEntityRunes)
+		own := make([]bool, len(lines))
+		if bodyAt >= 0 {
+			for i, isOwn := range speaker.OwnBodyLines(m.Content) {
+				if bodyAt+i < len(own) {
+					own[bodyAt+i] = isOwn
+				}
+			}
+		}
+		return lines, own
+	}
 	hasBase := strings.TrimSpace(d.Summary) != "" || strings.TrimSpace(d.Recent) != ""
 	if hasBase {
 		lines = append(lines, splitNonEmpty(d.Summary)...)
@@ -2105,11 +2179,12 @@ func extractMetaEntityLines(d wire.KBDetail, loc *time.Location) []string {
 			}
 		}
 		if content := strings.TrimSpace(m.Content); content != "" && !strings.Contains(d.Summary, content) {
+			bodyAt = len(lines)
 			for _, l := range splitNonEmpty(content) {
 				lines = append(lines, "正文："+l)
 			}
 		}
-		return clipRenderedLines(lines, maxMetaEntityRunes)
+		return finish()
 	}
 
 	if title := firstNonEmptyStr(m.Title, m.Name); title != "" {
@@ -2136,10 +2211,11 @@ func extractMetaEntityLines(d wire.KBDetail, loc *time.Location) []string {
 	for _, l := range splitNonEmpty(m.Note) {
 		lines = append(lines, "备注："+l)
 	}
+	bodyAt = len(lines)
 	for _, l := range splitNonEmpty(m.Content) {
 		lines = append(lines, "正文："+l)
 	}
-	return clipRenderedLines(lines, maxMetaEntityRunes)
+	return finish()
 }
 
 func (c *Curator) resolveAttendeePeople(ctx context.Context, attendees, existing []string) []string {

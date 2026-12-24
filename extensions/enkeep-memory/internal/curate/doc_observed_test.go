@@ -1,0 +1,331 @@
+package curate
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/speaker"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/stub"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/triage"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/voice"
+	"github.com/nwverse/persona/sdk/go/wire"
+)
+
+var (
+	obsDay1 = time.Date(2026, 3, 10, 0, 0, 0, 0, time.UTC)
+	obsDay2 = obsDay1.AddDate(0, 0, 1)
+	obsOld  = obsDay1.AddDate(0, 0, -6)
+)
+
+func obsCurator(t *testing.T, kb *syntheticKB) *Curator {
+	t.Helper()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Defaults()
+	cfg.AdmitAllBelowTokens = 0
+	now := obsDay2.AddDate(0, 0, 2).Add(4 * time.Hour)
+	return &Curator{Src: kb, St: st, Cfg: cfg, Loc: time.UTC, Now: func() time.Time { return now }}
+}
+
+// docSpec is one synthetic document: its own time, when the hub first stored it, when it fetched the body, its body.
+type docSpec struct {
+	id       string
+	updated  time.Time
+	seen     time.Time
+	fetched  time.Time
+	revision int64
+	signals  []string
+	content  string
+	summary  string
+}
+
+func (d docSpec) entry() wire.KBEntry {
+	return wire.KBEntry{Kind: "docs", ID: d.id, Name: d.id, Updated: d.updated, Seen: d.seen, BodyFetchedAt: d.fetched, Revision: d.revision, BodyState: "full", BodyBytes: len(d.content)}
+}
+
+func docKB(specs ...docSpec) *syntheticKB {
+	kb := &syntheticKB{details: map[string]wire.KBDetail{}}
+	for _, d := range specs {
+		kb.recent = append(kb.recent, d.entry())
+		kb.details["docs/"+d.id] = wire.KBDetail{Kind: "docs", ID: d.id, Summary: d.summary, Meta: mustJSON(map[string]any{
+			"id": d.id, "title": "Title of " + d.id, "signals": d.signals, "content": d.content, "body_state": "full",
+		})}
+	}
+	return kb
+}
+
+func unitRefs(us []Unit) map[string]Unit {
+	m := map[string]Unit{}
+	for _, u := range us {
+		m[u.Ref] = u
+	}
+	return m
+}
+
+// E1: a document written days ago and stored on the day is read on that day, not on a day before it was stored
+// (a later day reads it when it comes to it).
+func TestPickupBelongsToTheDayTheHubStoredIt(t *testing.T) {
+	kb := docKB(
+		docSpec{id: "stored-today", updated: obsOld, seen: obsDay1.Add(9 * time.Hour), content: "Compost notes."},
+		docSpec{id: "stored-tomorrow", updated: obsOld, seen: obsDay2.Add(9 * time.Hour), content: "Trellis notes."},
+		docSpec{id: "written-today", updated: obsDay1.Add(3 * time.Hour), content: "Mulch notes."},
+	)
+	c := obsCurator(t, kb)
+	us, err := c.units(context.Background(), "2026-03-10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := unitRefs(us)
+	if _, ok := got["docs/stored-today"]; !ok {
+		t.Errorf("a document stored on the day was not read: %v", got)
+	}
+	if _, ok := got["docs/written-today"]; !ok {
+		t.Errorf("a document written on the day was not read: %v", got)
+	}
+	if _, ok := got["docs/stored-tomorrow"]; ok {
+		t.Errorf("a document stored on a later day was read on this one")
+	}
+}
+
+// E1: a pickup read and committed is not read again while it is as it was, however often the hub fetches its body; a
+// change (a new revision with other text) reads it once more; the day that read it may be read again.
+func TestPickupIsReadOnceUntilItChanges(t *testing.T) {
+	ctx := context.Background()
+	fetched := func(day time.Time) docSpec {
+		return docSpec{id: "late-doc", updated: obsOld, seen: obsDay1.Add(9 * time.Hour), fetched: day.Add(8 * time.Hour), revision: 1, content: "Seed catalog notes for the cold frame."}
+	}
+	c := obsCurator(t, docKB(fetched(obsDay1)))
+	us, err := c.units(ctx, "2026-03-10")
+	if err != nil || len(us) != 1 {
+		t.Fatalf("first read: %d units, err %v", len(us), err)
+	}
+	if us[0].ObsFP == "" || us[0].ObsHash == "" {
+		t.Fatalf("a document unit carries no fingerprint or content hash: %+v", us[0])
+	}
+	c.commitDocObserved("2026-03-10", docObservations(us))
+	if _, ok := c.St.S.Cursors[docObsKey("docs/late-doc")]; !ok {
+		t.Fatalf("nothing recorded: %v", c.St.S.Cursors)
+	}
+
+	// Next day: the hub fetched the same body again (BodyFetchedAt moved), nothing else did.
+	c.Src = docKB(fetched(obsDay2))
+	if us, err = c.units(ctx, "2026-03-11"); err != nil || len(us) != 0 {
+		t.Errorf("an unchanged pickup was read again: %d units, err %v", len(us), err)
+	}
+	// The day that read it, read again (a rerun), reads it.
+	c.Src = docKB(fetched(obsDay1))
+	if us, err = c.units(ctx, "2026-03-10"); err != nil || len(us) != 1 {
+		t.Errorf("a rerun of the same day lost the document: %d units, err %v", len(us), err)
+	}
+	// A new revision, other text: read again on the day it comes in.
+	changed := fetched(obsDay2)
+	changed.revision, changed.content = 2, "Seed catalog notes, rewritten for the cold frame and the shade house."
+	c.Src = docKB(changed)
+	if us, err = c.units(ctx, "2026-03-11"); err != nil || len(us) != 1 {
+		t.Errorf("a changed pickup was not read: %d units, err %v", len(us), err)
+	}
+	// A new revision with the very same text: the entry moved, the text did not.
+	same := fetched(obsDay2)
+	same.revision = 3
+	c.Src = docKB(same)
+	if us, err = c.units(ctx, "2026-03-11"); err != nil || len(us) != 0 {
+		t.Errorf("a pickup with the same text was read again: %d units, err %v", len(us), err)
+	}
+}
+
+// E1: what a normal day read is recorded too, so a later pickup of the same document is not read twice.
+func TestDocumentReadOnItsOwnDayIsNotReadAgainAsAPickup(t *testing.T) {
+	ctx := context.Background()
+	spec := docSpec{id: "plain-doc", updated: obsDay1.Add(5 * time.Hour), revision: 1, content: "Bed rotation plan for the new year."}
+	c := obsCurator(t, docKB(spec))
+	us, err := c.units(ctx, "2026-03-10")
+	if err != nil || len(us) != 1 {
+		t.Fatalf("units: %d, %v", len(us), err)
+	}
+	c.commitDocObserved("2026-03-10", docObservations(us))
+	spec.fetched = obsDay2.Add(7 * time.Hour) // the hub fetched the body again the next day
+	c.Src = docKB(spec)
+	if us, err = c.units(ctx, "2026-03-11"); err != nil || len(us) != 0 {
+		t.Errorf("a document read the day it was written came back as a pickup: %d units, err %v", len(us), err)
+	}
+}
+
+// E1: a day reads no more than docObsPickupCap pickups it has no record of, so a hub that fetched many old bodies at
+// once cannot flood it; the documents written that day are not counted.
+func TestPickupsWithoutRecordAreBoundedPerDay(t *testing.T) {
+	var specs []docSpec
+	for i := 0; i < docObsPickupCap+25; i++ {
+		specs = append(specs, docSpec{id: fmt.Sprintf("old-%03d", i), updated: obsOld, seen: obsDay1.Add(time.Hour), content: fmt.Sprintf("Note number %d about the orchard.", i)})
+	}
+	specs = append(specs, docSpec{id: "written-today", updated: obsDay1.Add(2 * time.Hour), content: "Today's note."})
+	c := obsCurator(t, docKB(specs...))
+	us, err := c.units(context.Background(), "2026-03-10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := docObsPickupCap + 1; len(us) != want {
+		t.Errorf("read %d units, want %d (the cap plus the document written that day)", len(us), want)
+	}
+}
+
+// The records are bounded: those past the keeping days or the count go, the newest stay.
+func TestDocObservedRecordsAreBounded(t *testing.T) {
+	c := obsCurator(t, docKB())
+	day := "2026-06-01"
+	c.St.S.Cursors = map[string]string{
+		docObsKey("docs/ancient"):  "fp|hash|" + addDays(day, -docObsKeepDays-1),
+		docObsKey("docs/garbled"):  "not a record",
+		"S11/recording-1":          "rev-1",
+		docObsKey("docs/recent-a"): "fp|hash|" + addDays(day, -3),
+	}
+	c.commitDocObserved(day, nil)
+	if _, ok := c.St.S.Cursors[docObsKey("docs/ancient")]; ok {
+		t.Error("a record past the keeping days stayed")
+	}
+	if _, ok := c.St.S.Cursors[docObsKey("docs/garbled")]; ok {
+		t.Error("a record that cannot be read stayed")
+	}
+	if c.St.S.Cursors["S11/recording-1"] != "rev-1" || c.St.S.Cursors[docObsKey("docs/recent-a")] == "" {
+		t.Errorf("a record that should stay was dropped: %v", c.St.S.Cursors)
+	}
+	c.St.S.Cursors = map[string]string{}
+	for i := 0; i < docObsMaxEntries+10; i++ {
+		c.St.S.Cursors[docObsKey(fmt.Sprintf("docs/n-%05d", i))] = "fp|hash|" + addDays(day, -(i%20))
+	}
+	c.commitDocObserved(day, nil)
+	n := 0
+	for k := range c.St.S.Cursors {
+		if strings.HasPrefix(k, docObsPrefix) {
+			n++
+		}
+	}
+	if n != docObsMaxEntries {
+		t.Errorf("%d records kept, want the bound %d", n, docObsMaxEntries)
+	}
+}
+
+// E1 end to end: a daily pass for each of two days. The document stored on the first is read there; the second day
+// finds the same document with its body fetched again and does not read it.
+func TestDailyDoesNotReadAPickupTwice(t *testing.T) {
+	ctx := context.Background()
+	spec := docSpec{id: "late-doc", updated: obsOld, seen: obsDay1.Add(9 * time.Hour), fetched: obsDay1.Add(9 * time.Hour), revision: 1,
+		content: "Notes on the greenhouse vents and the cold frame schedule."}
+	c := obsCurator(t, docKB(spec))
+	c.Model = &stub.Model{}
+	c.Cfg.Mode = "shadow"
+	if _, err := c.RunDaily(ctx, "2026-03-10", false); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.St.S.Funnel["2026-03-10"].Chats[triage.DDoc+funnelSep+triage.Include]; got != 1 {
+		t.Fatalf("day one read %d documents, want 1 (funnel %v)", got, c.St.S.Funnel["2026-03-10"].Chats)
+	}
+	if c.St.S.Cursors[docObsKey("docs/late-doc")] == "" {
+		t.Fatalf("the pass recorded nothing: %v", c.St.S.Cursors)
+	}
+	spec.fetched = obsDay2.Add(8 * time.Hour)
+	c.Src = docKB(spec)
+	if _, err := c.RunDaily(ctx, "2026-03-11", false); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.St.S.Funnel["2026-03-11"].Chats[triage.DDoc+funnelSep+triage.Include]; got != 0 {
+		t.Errorf("day two read the same document again (funnel %v)", c.St.S.Funnel["2026-03-11"].Chats)
+	}
+}
+
+// funnelSep joins a rule and an action in the funnel's keys (an arrow).
+const funnelSep = "\u2192"
+
+const ownBody = "My plan for the herb bed starts with basil.\n" +
+	"\n" +
+	"> The handbook says to sow herbs in spring.\n" +
+	"> Keep the soil moist.\n" +
+	"\n" +
+	"The second paragraph is my own conclusion.\n" +
+	"10:02 Sam Example: sow in april"
+
+func authoredUnit(t *testing.T, signals []string, summary string) Unit {
+	t.Helper()
+	kb := docKB(docSpec{id: "herb-plan", updated: obsDay1.Add(time.Hour), signals: signals, content: ownBody, summary: summary})
+	us, err := obsCurator(t, kb).units(context.Background(), "2026-03-10")
+	if err != nil || len(us) != 1 {
+		t.Fatalf("units: %d, %v", len(us), err)
+	}
+	return us[0]
+}
+
+func lineWith(t *testing.T, u Unit, sub string) norm.Line {
+	t.Helper()
+	for _, l := range u.Lines {
+		if strings.Contains(l.Body, sub) {
+			return l
+		}
+	}
+	t.Fatalf("no line with %q in %v", sub, u.Lines)
+	return norm.Line{}
+}
+
+// E2: in a document the user wrote, the user's own body lines are the user's (WhoSelf, RoleUser, a direct statement);
+// a quote block, a chat excerpt and the hub's summary line never are.
+func TestAuthoredDocOwnLinesAreTheUsersAndQuotesAreNot(t *testing.T) {
+	u := authoredUnit(t, []string{"authored"}, "Hub summary: a herb bed plan.")
+	for _, sub := range []string{"herb bed starts with basil", "second paragraph is my own"} {
+		l := lineWith(t, u, sub)
+		if u.Who[l.N] != entry.WhoSelf || u.WhoWhy[l.N] != speaker.WhySelf || u.WhoAuthority[l.N] != entry.AuthDirectSelfStatement {
+			t.Errorf("%q: who %q why %q authority %q", sub, u.Who[l.N], u.WhoWhy[l.N], u.WhoAuthority[l.N])
+		}
+		if r := voice.Role(l, ""); r != voice.RoleUser {
+			t.Errorf("%q: role %q, want user", sub, r)
+		}
+	}
+	for _, sub := range []string{"handbook says to sow", "Keep the soil moist", "Sam Example: sow in april", "Hub summary"} {
+		l := lineWith(t, u, sub)
+		if u.Who[l.N] != "" || voice.Role(l, "") == voice.RoleUser || l.Speaker != "" {
+			t.Errorf("%q was taken for the user's: who %q speaker %q role %q", sub, u.Who[l.N], l.Speaker, voice.Role(l, ""))
+		}
+	}
+}
+
+// Documents the user did not write keep every line unattributed, as before.
+func TestNonAuthoredDocLinesStayUnattributed(t *testing.T) {
+	for _, signals := range [][]string{{"mentions"}, {"viewed"}, {"comment_mentions", "viewed"}, nil} {
+		u := authoredUnit(t, signals, "")
+		for _, l := range u.Lines {
+			if l.Speaker != "" || u.Who[l.N] == entry.WhoSelf || voice.Role(l, "") == voice.RoleUser {
+				t.Errorf("signals %v: line %q was attributed to the user", signals, l.Body)
+			}
+		}
+	}
+}
+
+// When the hub's summary already carries the whole body, the lines are the hub's wording, not the author's.
+func TestAuthoredDocWithBodyOnlyInHubSummaryHasNoOwnLines(t *testing.T) {
+	u := authoredUnit(t, []string{"authored"}, ownBody)
+	for _, l := range u.Lines {
+		if l.Speaker == norm.Me || u.Who[l.N] == entry.WhoSelf {
+			t.Errorf("a hub summary line was taken for the user's: %q", l.Body)
+		}
+	}
+}
+
+// The tier follows: the same unit decided by the triage is the user's own writing only when authored with a body.
+func TestAuthoredDocUnitIsTierOwn(t *testing.T) {
+	tcfg := Defaults().triage()
+	for _, tc := range []struct {
+		signals []string
+		tier    string
+	}{{[]string{"authored"}, triage.TierOwn}, {[]string{"mentions"}, triage.TierEngaged}, {nil, triage.TierEngaged}} {
+		u := authoredUnit(t, tc.signals, "")
+		d := triage.Decide(triage.Chat{Entity: u.Entity, Meta: u.Meta, Lines: u.Lines, Who: u.Who}, tcfg)
+		if d.Tier != tc.tier || d.Action != triage.Include {
+			t.Errorf("signals %v: tier %q action %q, want %q include", tc.signals, d.Tier, d.Action, tc.tier)
+		}
+	}
+}

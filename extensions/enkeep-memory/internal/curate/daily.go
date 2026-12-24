@@ -793,6 +793,7 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	owner = nil
 	cfg = triage.Config{}
 	nUnits := len(units)
+	docObserved := docObservations(units) // recorded at the commit: what this pass read of the documents and meetings
 	units = nil
 	byRef = nil
 	admitted = nil
@@ -934,6 +935,7 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		// Commit source cursors and ActiveDays only after the whole day completed. In particular, the model-down return
 		// above leaves them untouched so a retry rereads everything the model could not summarize.
 		c.collectEnd(day, nUnits)
+		c.commitDocObserved(day, docObserved)
 	}
 	if metered != nil {
 		run.Counts["model_calls"] = metered.Calls

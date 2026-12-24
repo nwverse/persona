@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -164,15 +166,46 @@ func (h Hub) Recent(ctx context.Context, since, until time.Time) ([]wire.KBEntry
 	return h.RecentForKinds(ctx, since, until, nil)
 }
 
-// RecentForKinds queries kb.recent restricted to kinds (nil or empty queries all KB kinds).
+// RecentForKinds queries kb.recent restricted to kinds (nil or empty queries all KB kinds). For documents and
+// meetings it then asks for what the hub first stored in the window as well (see recentObserved): their own time is
+// when they were written, which says nothing of when they reached the knowledge base.
 func (h Hub) RecentForKinds(ctx context.Context, since, until time.Time, kinds []string) ([]wire.KBEntry, error) {
+	out, err := h.recentPaged(ctx, recentParams{KBRecentParams: recentBase(since, until, kinds)})
+	if err != nil {
+		return out, err
+	}
+	obs := observedKindsOf(kinds)
+	if len(obs) == 0 {
+		return out, nil
+	}
+	extra, err := h.recentObserved(ctx, since, until, obs, out)
+	if err != nil {
+		return out, err
+	}
+	return dedupe(append(out, extra...)), nil
+}
+
+// recentParams is kb.recent's parameters with by_observed, which the SDK's wire type does not carry yet.
+type recentParams struct {
+	wire.KBRecentParams
+	// ByObserved: filter and sort by when the hub first stored an entry or last fetched its body (the later of that and
+	// its own time) instead of its own time. A hub before the field refuses it as an unknown parameter.
+	ByObserved bool `json:"by_observed,omitempty"`
+}
+
+func recentBase(since, until time.Time, kinds []string) wire.KBRecentParams {
 	p := wire.KBRecentParams{Since: since.UTC().Format(time.RFC3339), Kinds: kinds, Limit: 200}
 	if !until.IsZero() {
 		p.Until = until.UTC().Format(time.RFC3339)
 	}
+	return p
+}
+
+func (h Hub) recentPaged(ctx context.Context, p recentParams) ([]wire.KBEntry, error) {
 	var out []wire.KBEntry
 	for {
-		r, err := h.H.KBRecent(ctx, p)
+		var r wire.KBRecentResult
+		err := h.H.Call(ctx, "kb.recent", p, &r)
 		if err != nil {
 			return out, mapErr(err)
 		}
@@ -182,6 +215,127 @@ func (h Hub) RecentForKinds(ctx context.Context, since, until time.Time, kinds [
 		}
 		p.Offset = *r.NextOffset
 	}
+}
+
+// ObservedKinds are the kinds listed by when the hub observed them as well as by their own time.
+var ObservedKinds = []string{"docs", "meetings"}
+
+func observedKindsOf(kinds []string) []string {
+	if len(kinds) == 0 {
+		return ObservedKinds
+	}
+	var out []string
+	for _, k := range ObservedKinds {
+		if slices.Contains(kinds, k) {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+const (
+	// ObservedBackfillCap is the most entries one read adds through the fallback for a hub without by_observed: the
+	// newest observed first. It bounds one day's extra reads, so a hub that stored a large import at once cannot
+	// flood a day's pass.
+	ObservedBackfillCap = 30
+	// observedBackfillPages bounds the fallback's kb.list paging (200 entries a page).
+	observedBackfillPages = 5
+	// observedUnsupportedFor is how long a hub's refusal of by_observed is remembered before it is tried again (the
+	// hub may be upgraded meanwhile).
+	observedUnsupportedFor = 30 * time.Minute
+)
+
+// observedUnsupported remembers the hubs (by connection) that refused by_observed, until when.
+var observedUnsupported sync.Map // *ext.Hub to time.Time
+
+func observedRefused(h *ext.Hub) bool {
+	v, ok := observedUnsupported.Load(h)
+	if !ok {
+		return false
+	}
+	if time.Now().Before(v.(time.Time)) {
+		return true
+	}
+	observedUnsupported.Delete(h)
+	return false
+}
+
+// recentObserved adds, for documents and meetings, the entries the hub stored in [since, until) although their own
+// time is earlier (a document written the day before and synced today). A hub with by_observed lists them by
+// kb.recent. A hub before it refuses the parameter (invalid_params); the call is then not repeated for a while and
+// kb.list's observed_since stands in for it: bounded (ObservedBackfillCap entries, a few pages) and not repeating
+// what base, the plain kb.recent answer, already has. A refusal of that too (a hub even older) adds nothing.
+func (h Hub) recentObserved(ctx context.Context, since, until time.Time, kinds []string, base []wire.KBEntry) ([]wire.KBEntry, error) {
+	if !observedRefused(h.H) {
+		p := recentParams{KBRecentParams: recentBase(since, until, kinds), ByObserved: true}
+		items, err := h.recentPaged(ctx, p)
+		if err == nil {
+			return items, nil
+		}
+		if !invalidParams(err) {
+			return nil, err
+		}
+		observedUnsupported.Store(h.H, time.Now().Add(observedUnsupportedFor))
+	}
+	have := make(map[string]bool, len(base))
+	for _, e := range base {
+		have[e.Kind+"/"+e.ID] = true
+	}
+	var extra []wire.KBEntry
+	for _, kind := range kinds {
+		offset := 0
+		for page := 0; page < observedBackfillPages; page++ {
+			r, err := h.H.KBList(ctx, wire.KBListParams{Kind: kind, Limit: 200, Offset: offset, ObservedSince: since.UTC().Format(time.RFC3339)})
+			if err != nil {
+				if invalidParams(err) {
+					return nil, nil
+				}
+				return nil, mapErr(err)
+			}
+			for _, e := range r.Items {
+				if e.Kind == "" {
+					e.Kind = kind
+				}
+				if have[e.Kind+"/"+e.ID] || (!until.IsZero() && !ObservedAt(e).Before(until)) {
+					continue
+				}
+				have[e.Kind+"/"+e.ID] = true
+				extra = append(extra, e)
+			}
+			if r.NextOffset == nil || *r.NextOffset <= offset {
+				break
+			}
+			offset = *r.NextOffset
+		}
+	}
+	sort.SliceStable(extra, func(i, j int) bool {
+		if ti, tj := ObservedAt(extra[i]), ObservedAt(extra[j]); !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return extra[i].Kind+"/"+extra[i].ID < extra[j].Kind+"/"+extra[j].ID
+	})
+	if len(extra) > ObservedBackfillCap {
+		extra = extra[:ObservedBackfillCap]
+	}
+	return extra, nil
+}
+
+// ObservedAt is when the hub last took in an entry: the latest of its own time, when it was first stored and when
+// its body was last fetched.
+func ObservedAt(e wire.KBEntry) time.Time {
+	t := e.Updated
+	if e.Seen.After(t) {
+		t = e.Seen
+	}
+	if e.BodyFetchedAt.After(t) {
+		t = e.BodyFetchedAt
+	}
+	return t
+}
+
+func invalidParams(err error) bool {
+	var e *ext.Error
+	return errors.As(err, &e) && e.Code == wire.KBErrorCodeInvalidParams
 }
 
 func (h Hub) Day(ctx context.Context, chat, day string) (wire.KBDayResult, error) {

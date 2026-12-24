@@ -139,6 +139,10 @@ func (c *Curator) attribute(ctx context.Context, u *Unit) {
 	r := speaker.Resolve(su, o)
 	u.Who, u.WhoWhy = r.Who, r.Why
 	u.SelfOff = speaker.SelfOff(su, o)
+	if u.Entity == "docs" && len(r.Authority) > 0 {
+		// An authored document's own lines are the user's direct statements (speaker.AuthDirectSelfStatement).
+		u.WhoAuthority, u.WhoReportedBy = r.Authority, r.ReportedBy
+	}
 }
 
 // unitSource is a unit's connector: lark, mail, wechat, github, persona…; recordings and documents by kind.

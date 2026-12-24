@@ -180,7 +180,15 @@ func tierOf(d Decision, c Chat) string {
 			return TierOwn // the user's own conversation with a bot
 		}
 		return TierBackground
-	case RActive, RMention, RParticipant, RIntersect, MOther, MFinance, DMeeting, DEvent, DDoc:
+	case DDoc:
+		// A document the user wrote (the "authored" signal) and that has a readable body is the user's own writing:
+		// every layer may take from it. Collaborative, view-only or mention-only documents, and authored ones whose
+		// body is empty, stay with what concerns the user.
+		if IsAuthoredDoc(c.Meta.Signals) && docHasContent(c.Meta, c.Lines) {
+			return TierOwn
+		}
+		return TierEngaged
+	case RActive, RMention, RParticipant, RIntersect, MOther, MFinance, DMeeting, DEvent:
 		return TierEngaged
 	}
 	return TierBackground
@@ -244,12 +252,20 @@ func decide(c Chat, cfg Config) Decision {
 		}
 		return set(DEvent, DigestOnly, 15, "普通日程：只进周级")
 	case "docs":
-		hasContent := meaningfulText(m.Content) || hasLabeledLine(lines, "正文：")
+		hasContent := docHasContent(m, lines)
 		strongSig := hasStrongDocSignal(m.Signals)
 		viewedOnly := isViewedOnlyDoc(m.Signals)
 		switch {
 		case viewedOnly && !hasContent && m.Importance != "P0" && m.Importance != "P1":
 			return set(DDoc, DigestOnly, 15, "仅浏览且无正文的文档：降级防噪")
+		case IsAuthoredDoc(m.Signals) && hasContent:
+			// The user's own writing with a body is worth more than the hub's relevance guess says (that guess
+			// moves from run to run): a fixed base keeps it ahead of mention-only and view-only documents, so the
+			// stance's per-run unit cap does not cut it. A substantial body ranks with a direct chat.
+			if docContentBytes(m, lines) >= AuthoredLongDocBytes {
+				return set(DDoc, Include, AuthoredLongDocScore, "authored document with a substantial body")
+			}
+			return set(DDoc, Include, AuthoredDocScore, "authored document with a body")
 		case strongSig && hasContent:
 			return set(DDoc, Include, 65, "含正文且本人参与/被提及的文档")
 		case strongSig:
@@ -534,6 +550,41 @@ func hasLabeledLine(lines []norm.Line, prefixes ...string) bool {
 		}
 	}
 	return false
+}
+
+// Base scores of an authored document that has a body (E3). A direct chat is 80; the score is then raised by the
+// hub's relevance like every other rule's. A substantial body is one of AuthoredLongDocBytes or more.
+const (
+	AuthoredDocScore     = 75
+	AuthoredLongDocScore = 80
+	AuthoredLongDocBytes = 1024
+)
+
+// docBodyLabel is the label the curator puts before each line of a document's body in the unit's lines.
+const docBodyLabel = "正文："
+
+// docHasContent says whether a document has a readable body: a meaningful content field or a labeled body line.
+func docHasContent(m kbsrc.Meta, lines []norm.Line) bool {
+	return meaningfulText(m.Content) || hasLabeledLine(lines, docBodyLabel)
+}
+
+// docContentBytes is the size of a document's body: the content field, else the labeled body lines.
+func docContentBytes(m kbsrc.Meta, lines []norm.Line) int {
+	if meaningfulText(m.Content) {
+		return len(strings.TrimSpace(m.Content))
+	}
+	n := 0
+	for _, l := range lines {
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(l.Body), docBodyLabel); ok && meaningfulText(rest) {
+			n += len(strings.TrimSpace(rest))
+		}
+	}
+	return n
+}
+
+// IsAuthoredDoc says whether the user wrote the document: the source's "authored" signal.
+func IsAuthoredDoc(signals []string) bool {
+	return slices.ContainsFunc(signals, func(s string) bool { return strings.EqualFold(strings.TrimSpace(s), "authored") })
 }
 
 func hasStrongDocSignal(signals []string) bool {
