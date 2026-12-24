@@ -73,6 +73,15 @@ func TestLauncherProbeOverWhatAFileDrops(t *testing.T) {
 		{name: "unset -f", head: "unset -f A" + run, want: fn},
 		{name: "unset of a name in a variable", head: "unset \"$NAME\"" + run, want: fn, unsure: true},
 		{name: "unset of a pattern", head: "unset -m 'A*'" + run, want: fn, unsure: true},
+		{name: "assigned without export", head: "A=/one" + run, want: fn, unsure: true},
+		{name: "declared without export", head: "declare A=/one" + run, want: fn, unsure: true},
+		{name: "typeset -x", head: "typeset -x A=/one" + run, want: fn, unsure: true},
+		{name: "appended to", head: "A+=x" + run, want: fn, unsure: true},
+		{name: "appended to and exported", head: "export A+=x" + run, want: fn, unsure: true},
+		{name: "a variable it was not given", head: "D=/one\nexport E=\"$HOME\"" + run, want: fn},
+		{name: "exported, then appended to", head: "export A=/one\nA+=x" + run, script: map[string]string{"A": "/one"}, want: map[string]string{"A": "/one", "B": "fn"}, unsure: true},
+		{name: "exported, then typeset", head: "export A=/one\ntypeset -x A=/two" + run, script: map[string]string{"A": "/one"}, want: map[string]string{"A": "/one", "B": "fn"}, unsure: true},
+		{name: "exported, then assigned", head: "export A=/one\nA=/two" + run, script: map[string]string{"A": "/two"}, want: map[string]string{"A": "/two", "B": "fn"}},
 		{name: "export -n", head: "export -n A" + run, want: onlyB, unsure: true},
 
 		// env and exec, on the agent's command only.
